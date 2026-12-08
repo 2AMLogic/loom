@@ -603,3 +603,87 @@ fn run_bounded_to_file_timeout_terminates_descendants_and_preserves_partial_outp
     drop(out);
     assert!(!path.exists(), "temp file must be unlinked on drop after timeout");
 }
+
+/// A host at its task limit refuses a new thread with `EAGAIN`. As a
+/// `thread::spawn` panic that refusal unwound the work finder's tick for good
+/// and left its child a zombie (#17310): it must fail the call instead, and
+/// reap the child first.
+#[test]
+#[cfg(unix)]
+fn a_refused_reader_thread_fails_the_call_and_reaps_the_child_instead_of_panicking() {
+    crate::exec_test_support::refuse_reader_starts([true, true]);
+    let mut observed = None;
+    let mut cmd = Command::new("/bin/sleep");
+    cmd.arg("30");
+    let result = run_bounded_observed(cmd, GENEROUS, |pid| {
+        observed = Some((pid, proc_start_time(pid)));
+    });
+    let Err(ExecError::Collect(error)) = result else {
+        panic!("a refused reader thread is a collection failure, got {result:?}");
+    };
+    assert_eq!(error.raw_os_error(), Some(libc::EAGAIN));
+    assert_reaped(observed);
+}
+
+/// The stdout reader started and only the stderr one was refused: the same
+/// failure, so the started reader is not left behind on a child nobody waits
+/// for.
+#[test]
+#[cfg(unix)]
+fn a_refused_stderr_reader_fails_the_call_the_same_way() {
+    crate::exec_test_support::refuse_reader_starts([false, true]);
+    let mut observed = None;
+    let mut cmd = Command::new("/bin/sleep");
+    cmd.arg("30");
+    let result = run_bounded_observed(cmd, GENEROUS, |pid| {
+        observed = Some((pid, proc_start_time(pid)));
+    });
+    let Err(ExecError::Collect(error)) = result else {
+        panic!("a refused reader thread is a collection failure, got {result:?}");
+    };
+    assert_eq!(error.raw_os_error(), Some(libc::EAGAIN));
+    assert_reaped(observed);
+}
+
+/// A reader that was refused must not poison the ones after it.
+#[test]
+#[cfg(unix)]
+fn a_reader_start_after_a_refusal_proceeds_normally() {
+    crate::exec_test_support::refuse_reader_starts([true]);
+    assert!(run_bounded(Command::new("/bin/true"), GENEROUS).is_err());
+    let mut cmd = Command::new("/bin/echo");
+    cmd.arg("back");
+    let Completion::Exited(output) = run_bounded(cmd, GENEROUS).expect("echo should spawn") else {
+        panic!("a fast command must not time out");
+    };
+    assert_eq!(output.stdout, b"back\n");
+}
+
+/// `/proc/<pid>/stat`'s start time (field 22): the identity of whatever runs
+/// as `pid`, so a reaped pid reused by a newer process is not mistaken for the
+/// child. `None` when nothing runs as `pid`, or off Linux.
+#[cfg(target_os = "linux")]
+fn proc_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    // Fields from `state` (3rd) on: the start time is the 20th of them.
+    after_comm.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// The child observed at spawn is gone: `wait` returned, so it is not a
+/// zombie either. Off Linux only the call's return is proof.
+#[cfg(unix)]
+fn assert_reaped(observed: Option<(u32, Option<u64>)>) {
+    let (pid, started) = observed.expect("the child started before its readers were refused");
+    #[cfg(target_os = "linux")]
+    {
+        assert!(started.is_some(), "the running child's start time must be readable");
+        assert_ne!(
+            proc_start_time(pid),
+            started,
+            "pid {pid} is still the child: it was left unreaped"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (pid, started);
+}
