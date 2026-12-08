@@ -326,12 +326,32 @@ assert_ask "#17135: A hyphenated quoted delimiter is not trusted for masking (ma
 systemctl restart nginx
 DOC-END'
 
-assert_ask "#17135: A live restart AFTER the real terminator of a hyphenated-delimiter heredoc stays visible" \
+assert_ask "#17135: A masker-visible DOC line BEFORE the real DOC-END terminator does not hide a later restart (safe-direction boundary pin)" \
     'cat > /tmp/report-17135-g.md <<'"'"'DOC-END'"'"'
 inert prose
 DOC
 DOC-END
 systemctl restart nginx'
+
+# The UNSAFE direction (#17146 review, verdict 7491015605): the masker's early `DOC`
+# line comes AFTER bash's real `DOC-END` terminator, so a masker that truncates the
+# delimiter to DOC would blank the live restart between them. Allowed at c361f3124
+# (the defect), ask at the merge base and at the fix -- this row pins the
+# `^[A-Za-z0-9_]+$` delimiter gate shut.
+assert_ask "#17135: A live restart between the real DOC-END terminator and a later DOC line stays visible (hyphenated delimiter)" \
+    'cat > /tmp/report-17135-h.md <<'"'"'DOC-END'"'"'
+inert
+DOC-END
+systemctl restart nginx
+DOC'
+
+assert_ask "#17135: The same hyphenated-delimiter shape inside a --body capture stays visible" \
+    'gh pr comment 1 --body "$(cat <<'"'"'DOC-END'"'"'
+inert
+DOC-END
+systemctl restart nginx
+DOC
+)"'
 
 # An UNQUOTED cat-heredoc redirected to a file sits outside the #6056 capture
 # allowlist, so its body stays visible by design (mirrors the #6056 pin above).
