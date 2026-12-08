@@ -254,6 +254,58 @@ fn sweep_identity_precedence() {
     // A live pid gives the stable attended id `lease ensure` uses.
     let me = std::process::id();
     assert!(resolve_sweep(None, Some(me), env(&[])).starts_with(&format!("sweep-insession-s{me}-")));
+
+    // Distinct Antigravity conversations sharing one watch_pid get distinct sweep IDs,
+    // while explicit overrides still outrank the conversation discriminator.
+    let conv_a = resolve_sweep(
+        None,
+        Some(me),
+        env(&[
+            ("ANTIGRAVITY_AGENT", "1"),
+            ("ANTIGRAVITY_CONVERSATION_ID", "11111111-2222-3333-4444-555555555555"),
+        ]),
+    );
+    let conv_b = resolve_sweep(
+        None,
+        Some(me),
+        env(&[
+            ("ANTIGRAVITY_AGENT", "1"),
+            ("ANTIGRAVITY_CONVERSATION_ID", "99999999-2222-3333-4444-555555555555"),
+        ]),
+    );
+    assert!(conv_a.starts_with(&format!("sweep-insession-s{me}-")), "{conv_a}");
+    assert!(conv_b.starts_with(&format!("sweep-insession-s{me}-")), "{conv_b}");
+    assert_ne!(conv_a, conv_b);
+    assert_eq!(
+        resolve_sweep(
+            Some("explicit"),
+            Some(me),
+            env(&[("ANTIGRAVITY_CONVERSATION_ID", "11111111-2222-3333-4444-555555555555")]),
+        ),
+        "explicit"
+    );
+    assert_eq!(
+        resolve_sweep(
+            None,
+            Some(me),
+            env(&[
+                ("LOOM_SWEEP_RUN_ID", "r"),
+                ("ANTIGRAVITY_CONVERSATION_ID", "11111111-2222-3333-4444-555555555555"),
+            ]),
+        ),
+        "r"
+    );
+    assert_eq!(
+        resolve_sweep(
+            None,
+            Some(me),
+            env(&[
+                ("LOOM_TERMINAL_ID", "daemon-d"),
+                ("ANTIGRAVITY_CONVERSATION_ID", "11111111-2222-3333-4444-555555555555"),
+            ]),
+        ),
+        "d"
+    );
 }
 
 #[test]
@@ -2776,4 +2828,66 @@ fn a_ci_pending_release_on_a_required_context_that_never_registered_is_recorded(
             "{why}: the base's rules were read"
         );
     }
+}
+
+#[test]
+fn antigravity_judge_claim_check_and_release_match_across_direct_and_child_script_pids() {
+    use crate::cli::lease_ensure::session::{resolve_optional_watch_pid_with, ProcInfo};
+
+    let agy_pid = std::process::id();
+    let zsh_pid = agy_pid + 100_000;
+    let fake_tree = |pid: u32| -> Option<ProcInfo> {
+        if pid == zsh_pid {
+            Some(ProcInfo {
+                ppid: agy_pid,
+                comm: "zsh".into(),
+            })
+        } else if pid == agy_pid {
+            Some(ProcInfo {
+                ppid: 1,
+                comm: "agy".into(),
+            })
+        } else {
+            None
+        }
+    };
+    let conv_a = "11111111-2222-3333-4444-555555555555";
+    let conv_b = "99999999-2222-3333-4444-555555555555";
+    let env_a = |k: &str| match k {
+        "ANTIGRAVITY_AGENT" => Some("1".into()),
+        "ANTIGRAVITY_CONVERSATION_ID" => Some(conv_a.into()),
+        _ => None,
+    };
+    let env_b = |k: &str| match k {
+        "ANTIGRAVITY_AGENT" => Some("1".into()),
+        "ANTIGRAVITY_CONVERSATION_ID" => Some(conv_b.into()),
+        _ => None,
+    };
+
+    // Judge claims directly in `run_command` (`$PPID == agy_pid`).
+    let claim_pid = resolve_optional_watch_pid_with(Some(agy_pid), agy_pid, true, env_a, fake_tree);
+    let claim_sweep = resolve_sweep(None, claim_pid, env_a);
+
+    // `post-verdict.sh` checks & releases from inside a child bash script (`$PPID == zsh_pid`).
+    let check_pid = resolve_optional_watch_pid_with(Some(zsh_pid), zsh_pid, true, env_a, fake_tree);
+    let check_sweep = resolve_sweep(None, check_pid, env_a);
+    assert_eq!(claim_pid, Some(agy_pid));
+    assert_eq!(check_pid, Some(agy_pid));
+    assert_eq!(claim_sweep, check_sweep);
+
+    // Parallel subagent sharing `agy_pid` has a distinct sweep ID and sees HeldByPeer.
+    let peer_pid = resolve_optional_watch_pid_with(Some(agy_pid), agy_pid, true, env_b, fake_tree);
+    let peer_sweep = resolve_sweep(None, peer_pid, env_b);
+    assert_ne!(claim_sweep, peer_sweep);
+
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let judge_claim = on(&published_host(), &claim_sweep);
+    let judge_check = on(&published_host(), &check_sweep);
+    let judge_peer = on(&published_host(), &peer_sweep);
+
+    assert_eq!(ctx(dir.path(), judge_claim).claim(), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), judge_check.clone()).check(), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), judge_peer).claim(), EXIT_PEER);
+    assert_eq!(ctx(dir.path(), judge_check).release(None, None, None), EXIT_HELD);
 }

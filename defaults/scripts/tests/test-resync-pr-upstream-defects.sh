@@ -64,6 +64,13 @@
 #      read the deletion PAYLOAD. Paired with the real dry-run, which refuses
 #      that removal at the base; end to end, the PR is no longer waived.
 #
+#  10. (#17295) runs the other pin call site against the same predicate:
+#      resync_agent_skills() pins a skill as "agents-skills/<name>/SKILL.md",
+#      a spelling _resync_hit never tried, so a pinned fork read PAYLOAD and
+#      its hand overwrite was waived. Paired with the real dry-run, which
+#      skips the pinned fork at the base; end to end, the PR is no longer
+#      waived.
+#
 # Usage: ./.loom/scripts/tests/test-resync-pr-upstream-defects.sh
 
 set -uo pipefail
@@ -567,14 +574,16 @@ assert_eq OFF_SURFACE "$(sk_cls "$RM_OLD" "$OLD" "$SBASE" "$WORKDIR/no-such-rele
 # so a pin written ".loom/agents-skills/<name>/SKILL.md" held the installer
 # back and not the classifier: a deletion the installer refuses to make read
 # PAYLOAD, and the waiver covered it (#17293). Each spelling is proven on the
-# installer's own predicate before the classifier is asked.
+# installer's own predicate before the classifier is asked. With the spelling
+# _resync_hit adds for a generated skill (#17295, below), every one of them
+# now reads REPO_OWNED.
 mkdir -p "$HS/.loom"
 for pin in 'agents-skills/loom-old/SKILL.md' './agents-skills/loom-old/SKILL.md' \
            '.loom/agents-skills/loom-old/SKILL.md' './.loom/agents-skills/loom-old/SKILL.md'; do
     printf '%s\n' "$pin" > "$HS/.loom/resync-ignore"
     assert_eq yes "$(installer_honours "$HS/.loom/resync-ignore" 'agents-skills/loom-old/SKILL.md')" "fixture: the installer honours the pin ($pin) and does not retire the skill"
     OUT="$(sk "$RM_OLD")"
-    assert_eq OFF_SURFACE "$(cls_of "$OUT" "$OLD")" "a pin ($pin) on the retired skill -> not PAYLOAD"
+    assert_eq REPO_OWNED "$(cls_of "$OUT" "$OLD")" "a pin ($pin) on the retired skill -> REPO_OWNED: the repo's own, not PAYLOAD"
     assert_eq dirty "$(last "$OUT")" "and the diff is dirty"
 done
 printf '.agents/skills/loom-old/SKILL.md\n' > "$HS/.loom/resync-ignore"
@@ -582,6 +591,52 @@ assert_eq no "$(installer_honours "$HS/.loom/resync-ignore" 'agents-skills/loom-
 assert_eq REPO_OWNED "$(sk_cls "$RM_OLD" "$OLD")" "a repo-relative pin on the retired skill -> REPO_OWNED"
 printf 'docs/d.md\n' > "$HS/.loom/resync-ignore"
 assert_eq PAYLOAD "$(sk_cls "$RM_OLD" "$OLD")" "a pin on a file the diff does not touch leaves the removal PAYLOAD"
+rm -f "$HS/.loom/resync-ignore"
+
+# The same spelling, the other direction (#17295). resync_agent_skills()
+# hands sync_one() "agents-skills/<name>/SKILL.md", the form its report prints,
+# so a consumer who pins a forked skill that way keeps the installer off it.
+# The REPO_OWNED check tried the repo-relative path and its ".agents/"-stripped
+# form, never the installer's own spelling: the pinned fork read PAYLOAD, and
+# a resync-titled PR that overwrote it by hand was waived. The consumer's
+# loom-judge here is a fork of the one the release ships (one release behind
+# in content); the PR head now replaces it with the release's bytes -- without
+# the pin, the installer's own work.
+JUDGE='.agents/skills/loom-judge/SKILL.md'
+cp "$REL7/defaults/.agents/skills/loom-judge/SKILL.md" "$HS/$JUDGE"
+git -C "$HS" add -- "$JUDGE"
+git -C "$HS" commit -qm "$T_DAEMON" >/dev/null 2>&1
+MOD_JUDGE=$'modified\t'"$JUDGE"
+assert_eq PAYLOAD "$(sk_cls "$MOD_JUDGE" "$JUDGE")" "a copied skill the release ships -> PAYLOAD"
+for pin in 'agents-skills/loom-judge/SKILL.md' './agents-skills/loom-judge/SKILL.md' \
+           '.loom/agents-skills/loom-judge/SKILL.md' './.loom/agents-skills/loom-judge/SKILL.md'; do
+    printf '%s\n' "$pin" > "$HS/.loom/resync-ignore"
+    assert_eq yes "$(installer_honours "$HS/.loom/resync-ignore" 'agents-skills/loom-judge/SKILL.md')" "fixture: the installer honours the pin ($pin) and leaves the fork alone"
+    OUT="$(sk "$MOD_JUDGE")"
+    assert_eq REPO_OWNED "$(cls_of "$OUT" "$JUDGE")" "a modified generated skill under a pin ($pin) in the installer's spelling -> REPO_OWNED"
+    assert_eq dirty "$(last "$OUT")" "and the diff is dirty"
+done
+printf 'agents-skills/loom-judge/SKILL.md\n' > "$HS/.loom/resync-ignore"
+assert_eq REPO_OWNED "$(sk_cls $'added\t'"$JUDGE" "$JUDGE")" "the pin does not depend on the change's status: added -> REPO_OWNED"
+
+# No other path gains the spelling: with that pin in place, each of these
+# still reads as it does without it.
+NO_NEEDLE=(
+    $'added\t.agents/skills/loom-dir/README.md\tPAYLOAD'       # another skill the release ships: the resync's own work
+    $'modified\t.claude/commands/loom/judge.md\tPAYLOAD'       # a surface whose installer spelling is a plain strip
+    $'modified\t.loom/docs/d.md\tPAYLOAD'
+    $'modified\t.agents/skills/loom-judge/OTHER.md\tOFF_SURFACE'   # a sibling of the pinned file
+    $'added\t.agents/skills/loom-judge/sub/SKILL.md\tOFF_SURFACE'  # under it, not it
+    $'modified\t.agents/skillsx/loom-judge/SKILL.md\tOFF_SURFACE'  # a like-named directory is not the surface
+)
+for case_line in "${NO_NEEDLE[@]}"; do
+    tsv="${case_line%$'\t'*}" want="${case_line##*$'\t'}" path="${tsv#*$'\t'}"
+    assert_eq "$want" "$(sk_cls "$tsv" "$path")" "under the installer-spelled pin, $(printf '%s' "$tsv" | tr '\t' ' ') still reads $want"
+done
+# The spelling maps a LEADING .agents/skills/ only: the same pin under sub/
+# names nothing the installer asks for, so it pins nothing.
+printf 'sub/agents-skills/loom-judge/SKILL.md\n' > "$HS/.loom/resync-ignore"
+assert_eq OFF_SURFACE "$(sk_cls $'modified\tsub/.agents/skills/loom-judge/SKILL.md' sub/.agents/skills/loom-judge/SKILL.md)" "a pin matching only after a non-leading .agents/skills/ -> no needle"
 rm -f "$HS/.loom/resync-ignore"
 assert_eq "" "$(git -C "$HS" status --short)" "the proof leaves the PR head checkout untouched"
 
@@ -701,6 +756,7 @@ for needle in 'RESYNC_PR_SCOPE=clean' 'repo-owned-files.md' '2AMLogic/loom' \
               'doctor-handback' 'disputed' 'Do not route it to the operator' 'never pin the file' \
               'would prune manifest entry' 'ensure_project_hook_wiring' 'DIFF_BASE' \
               'retire_agent_skills' 'loom-managed-skill' \
+              'resync_agent_skills' 'agents-skills/<name>/SKILL.md' \
               'An added, removed or renamed settings file never qualifies'; do
     assert_contains "$SEC" "$needle" "resync-pr-upstream-defects.md: $needle"
     assert_contains "$SSEC" "$needle" "shared skill twin: $needle"
@@ -1051,6 +1107,27 @@ assert_not_contains "$OUT_BASE" "would remove agents-skills/loom-old/SKILL.md" "
 ( cd "$WORKDIR/p-pinned" && bash "$RESYNC" --dry-run --output "$WORKDIR/stg9-head" --source "$REL8" ) >/dev/null 2>&1; RC_PINNED=$?
 assert_eq 0 "$RC_PINNED" "at that head the dry-run exits 0: the bytes proof alone would wave the pinned skill's deletion through"
 assert_eq "blocking: scope" "$(decide pinned "$T_DAEMON" "$WORKDIR/p-pinned" "$REL8")" "so the scope proof is what blocks it (RESYNC_PR_SCOPE=dirty)"
+
+# =====================================================================
+# 10. A PR that overwrites a pinned generated skill is not waived (#17295)
+# =====================================================================
+# The installer pins a generated skill as "agents-skills/<name>/SKILL.md", the
+# rel its report prints. The classifier's pin check tried the repo-relative
+# path and its ".agents/"-stripped form, never that spelling, so a pin in it
+# held the installer back and not the classifier: this PR -- the release's
+# bytes written over a forked, pinned skill by hand, a write the installer
+# itself skips -- read RESYNC_PR_SCOPE=clean. The bytes proof cannot catch it
+# either: at the head the file already matches the release. The fixture is
+# proven on the real installer before it is decided.
+echo "pinned skill PR (#17295)"
+skill_fixture pinned-skill 'agents-skills/loom-judge/SKILL.md'
+OUT_BASE="$(cd "$WORKDIR/c-pinned-skill" && bash "$RESYNC" --dry-run --output "$WORKDIR/stg10-base" --source "$REL8" 2>&1)"
+assert_contains "$OUT_BASE" "skipped   agents-skills/loom-judge/SKILL.md (pinned in .loom/resync-ignore)" "fixture: the release's own dry-run at the base leaves the pinned fork alone"
+assert_not_contains "$OUT_BASE" "would update agents-skills/loom-judge/SKILL.md" "and never names the overwrite"
+assert_contains "$OUT_BASE" "would remove agents-skills/loom-old/SKILL.md" "while it still retires the skill that is not pinned"
+( cd "$WORKDIR/p-pinned-skill" && bash "$RESYNC" --dry-run --output "$WORKDIR/stg10-head" --source "$REL8" ) >/dev/null 2>&1; RC_PINNED_SKILL=$?
+assert_eq 0 "$RC_PINNED_SKILL" "at that head the dry-run exits 0: the bytes proof alone would wave the overwrite through"
+assert_eq "blocking: scope" "$(decide pinned-skill "$T_DAEMON" "$WORKDIR/p-pinned-skill" "$REL8")" "so the scope proof is what blocks it (RESYNC_PR_SCOPE=dirty)"
 
 echo
 echo "Ran $TESTS_RUN, failed $TESTS_FAILED"

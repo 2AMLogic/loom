@@ -485,6 +485,77 @@ OUT="$(cd "$C2" && PATH="$WORK/nojq-bin" "$C2/.loom/scripts/resync-installed.sh"
 assert_eq "no jq on PATH: the linked gate still answers (drifted link)" "2" "$RC"
 assert_eq "no jq on PATH: the linked gate names the drifted link" "yes" \
   "$(printf '%s' "$OUT" | grep -qF '.loom/docs is not a symlink' && echo yes || echo no)"
+assert_eq "the restricted PATH has neither jq nor python3" "" \
+  "$(PATH="$WORK/nojq-bin" command -v jq python3)"
+# A link to the wrong directory of the same channel (#17126) is a symlink into
+# the channel and its target exists, so the checks above let it through. Only
+# the target the marker recorded for the link tells it apart: healthy first,
+# then the same consumer with one link redirected, each under both PATHs.
+C12="$WORK/c12"
+make_consumer "$C12" stable
+resync_c12() { (cd "$C12" && PATH="$1" "$C12/.loom/scripts/resync-installed.sh" --dry-run 2>&1); }
+OUT="$(resync_c12 "$PATH")"; RC=$?
+assert_eq "healthy linked consumer (dry run): exit 0" "0" "$RC"
+assert_eq "healthy linked consumer (dry run): nothing to refresh" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF 'linked: nothing to refresh' && echo yes || echo no)"
+OUT="$(resync_c12 "$WORK/nojq-bin")"; RC=$?
+assert_eq "healthy linked consumer, no jq or Python on PATH: exit 0" "0" "$RC"
+assert_eq "healthy linked consumer, no jq or Python on PATH: nothing to refresh" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF 'linked: nothing to refresh' && echo yes || echo no)"
+rm "$C12/.loom/docs" && ln -s "$HOST/stable/roles" "$C12/.loom/docs"
+DIRTY="$(git -C "$C12" status --porcelain)"
+OUT="$(resync_c12 "$PATH")"; RC=$?
+assert_eq "misdirected link: exit 2 (dry run)" "2" "$RC"
+assert_eq "misdirected link: the link, its target and its recorded target are named" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF ".loom/docs points at $HOST/stable/roles, not its recorded target $HOST/stable/docs" && echo yes || echo no)"
+OUT="$(resync_c12 "$WORK/nojq-bin")"; RC=$?
+assert_eq "misdirected link, no jq or Python on PATH: exit 2" "2" "$RC"
+assert_eq "misdirected link, no jq or Python on PATH: the link, its target and its recorded target are named" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF ".loom/docs points at $HOST/stable/roles, not its recorded target $HOST/stable/docs" && echo yes || echo no)"
+assert_eq "misdirected link: the recorded target is still in the marker" "$HOST/stable/docs" \
+  "$(jq -r '.installed_links[] | select(.path == ".loom/docs") | .target' "$C12/.loom/install-metadata.json")"
+assert_eq "misdirected link: both directories are still in the channel" "yes" \
+  "$([[ -d "$HOST/stable/docs" && -d "$HOST/stable/roles" ]] && echo yes || echo no)"
+assert_eq "misdirected link: the link itself is left as it is" "$HOST/stable/roles" "$(readlink "$C12/.loom/docs")"
+assert_eq "misdirected link: a refused resync writes nothing in the consumer" "$DIRTY" "$(git -C "$C12" status --porcelain)"
+# A healthy verdict needs every link's recorded target read AND compared
+# (#17126): an unavailable reader and a path with no recorded target are
+# refusals, never a pass. Each case redirects one link, so a gate that skipped
+# the comparison would answer 0.
+C13="$WORK/c13"
+make_consumer "$C13" stable
+rm "$C13/.loom/docs" && ln -s "$HOST/stable/roles" "$C13/.loom/docs"
+mkdir -p "$WORK/nolib/lib"
+cp "$REPO_ROOT/defaults/scripts/resync-installed.sh" "$WORK/nolib/"
+for f in "$REPO_ROOT"/defaults/scripts/lib/*.sh; do
+  [[ "$(basename "$f")" = install-metadata-json.sh ]] || cp "$f" "$WORK/nolib/lib/"
+done
+OUT="$(cd "$C13" && "$WORK/nolib/resync-installed.sh" --dry-run 2>&1)"; RC=$?
+assert_eq "shared reader library missing: refused, exit 1" "1" "$RC"
+assert_eq "shared reader library missing: says the marker cannot be checked" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF 'metadata reader' && echo yes || echo no)"
+OUT="$(cd "$C13" && PATH="$WORK/nojq-bin" "$WORK/nolib/resync-installed.sh" --dry-run 2>&1)"; RC=$?
+assert_eq "shared reader library missing, no jq or Python: refused, exit 1" "1" "$RC"
+# A healthy consumer whose marker lost one link's row from installed_links.
+C14="$WORK/c14"
+make_consumer "$C14" stable
+jq 'del(.installed_links[] | select(.path == ".loom/docs"))' "$C14/.loom/install-metadata.json" \
+  > "$C14/.loom/m.tmp" && mv "$C14/.loom/m.tmp" "$C14/.loom/install-metadata.json"
+OUT="$(cd "$C14" && "$REPO_ROOT/defaults/scripts/resync-installed.sh" --dry-run 2>&1)"; RC=$?
+assert_eq "healthy link with no recorded target: exit 2" "2" "$RC"
+assert_eq "healthy link with no recorded target: the path is named" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF '.loom/docs has no recorded target' && echo yes || echo no)"
+# The same marker with the link redirected (the Judge's partial-read case).
+rm "$C14/.loom/docs" && ln -s "$HOST/stable/roles" "$C14/.loom/docs"
+OUT="$(cd "$C14" && "$REPO_ROOT/defaults/scripts/resync-installed.sh" --dry-run 2>&1)"; RC=$?
+assert_eq "redirected link with no recorded target: exit 2" "2" "$RC"
+# An empty read: no installed_links at all.
+C15="$WORK/c15"
+make_consumer "$C15" stable
+jq 'del(.installed_links)' "$C15/.loom/install-metadata.json" > "$C15/.loom/m.tmp" \
+  && mv "$C15/.loom/m.tmp" "$C15/.loom/install-metadata.json"
+OUT="$(cd "$C15" && "$REPO_ROOT/defaults/scripts/resync-installed.sh" --dry-run 2>&1)"; RC=$?
+assert_eq "no recorded targets at all: exit 2" "2" "$RC"
 
 echo ""
 echo "=== 5. the verdict depends on neither the marker's shape nor the parser (#17125) ==="
