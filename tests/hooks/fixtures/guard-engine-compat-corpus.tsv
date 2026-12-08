@@ -3404,7 +3404,7 @@ deny	write-confinement	command cp src {{REPO}}/defaults/hooks/g		worktree	LOOM_W
 deny	write-confinement	env cp src {{REPO}}/defaults/hooks/g		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16848	env cp wrapper	
 deny	write-confinement	if true; then cp src {{REPO}}/defaults/hooks/g; fi		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16848	cp behind then	
 deny	write-confinement	for f in a; do cp src {{REPO}}/defaults/hooks/g; done		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16848	cp behind do	
-deny	write-confinement	case x in x) cp src {{REPO}}/defaults/hooks/g ;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16848	cp in case arm	
+deny	write-confinement	case x in x) cp src {{REPO}}/defaults/hooks/g ;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}		#16848	cp in case arm	
 deny	mkdir	if true; then mkdir -p {{REPO}}/defaults/hooks/d; fi		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16848	mkdir behind then	
 deny	write-confinement	c''p src {{REPO}}/defaults/hooks/g		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16848	empty-quote-split cp command word	
 deny	write-confinement	if true; then tee {{REPO}}/f <<< x; fi		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16848	tee behind then keyword	
@@ -3889,11 +3889,11 @@ deny	rm-scope	r{{}}m -rf /opt/some-vendor/important		worktree	LOOM_WORKTREE_PATH
 ask	other	systemctl stop loom-daemon		worktree	LOOM_WORKTREE_PATH={{WT}}		#17023	control: bare systemctl stop	
 deny	rm-scope	X=(a b) r{{}}m -rf /opt/some-vendor/important		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17023	array prefix before rm outside repo	
 deny	catastrophic	X=a git push --for{{}}ce origin main		worktree	LOOM_WORKTREE_PATH={{WT}}		#17023	text-anywhere catastrophic pattern still matches behind prefix	
-deny	write-confinement	(cd "{{REPO}}" >/dev/null; case $y in a) ;; esac; echo hi > rel.txt)		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17027	case pattern ) inside subshell is not the subshell close	
-deny	write-confinement	pushd "{{WT}}/src" >/dev/null; (cd "{{REPO}}" >/dev/null; case $y in a) ;; esac; echo hi > rel.txt)		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17027	case pattern ) inside subshell after pushd	
+deny	write-confinement	(cd "{{REPO}}" >/dev/null; case $y in a) ;; esac; echo hi > rel.txt)		worktree	LOOM_WORKTREE_PATH={{WT}}		#17027	case pattern ) inside subshell is not the subshell close	
+deny	write-confinement	pushd "{{WT}}/src" >/dev/null; (cd "{{REPO}}" >/dev/null; case $y in a) ;; esac; echo hi > rel.txt)		worktree	LOOM_WORKTREE_PATH={{WT}}		#17027	case pattern ) inside subshell after pushd	
 deny	write-confinement	(cd "{{REPO}}" >/dev/null; echo hi > rel.txt)		worktree	LOOM_WORKTREE_PATH={{WT}}		#17027	control: plain subshell cd to main	
 allow	write-confinement	( cd "{{REPO}}" >/dev/null; echo hi > /tmp/loom-case-a.txt ); echo hi > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		#17027	real subshell close restores worktree cwd	
-deny	write-confinement	( case $x in y) ;; esac; cd "/tmp/x" ); echo hi > f		main-checkout		open-bug	#17027	case ) closing subshell early must not leak inner cd	
+deny	write-confinement	( case $x in y) ;; esac; cd "/tmp/x" ); echo hi > f		main-checkout			#17027	case ) closing subshell early must not leak inner cd	
 deny	write-confinement	pushd "/tmp/x" >/dev/null; ( cd "/tmp/x"; pushd "/tmp/x" >/dev/null ); popd >/dev/null; echo hi > probe.txt		main-checkout		open-bug	#17038	pushd inside subshell must not outlive its )	
 deny	write-confinement	pushd "/tmp/x" >/dev/null; popd >/dev/null; echo hi > probe.txt		main-checkout			#17038	control: pushd/popd back to main checkout	
 deny	write-confinement	echo hi > probe.txt		main-checkout			#17038	control: relative write in main checkout	
@@ -4096,13 +4096,13 @@ allow	heredoc	cat <<'EOF'{{NL}}# $( git checkout . ){{NL}}EOF		worktree	LOOM_WOR
 allow	heredoc	cat <<EOF{{NL}}# $( echo halt ){{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		#17107	control: halt only as argument inside span	
 allow	heredoc	cat <<EOF{{NL}}# git checkout .{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		#17107	#-led body line without substitution stays inert	
 deny	heredoc	cat <<EOF{{NL}}# cd /tmp{{NL}}EOF{{NL}}cp /tmp/src.txt ../../../pwned.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		#17107	cwd tracker must not follow an inert #-led body cd	
-deny	write-confinement	case a in a) cp x {{REPO}}/evil.sh;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17108	cp in a case arm writes main	
-deny	write-confinement	case a in a) mv x {{REPO}}/evil.sh;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17108	mv in a case arm writes main	
-deny	write-confinement	case a in a) mkdir -p {{REPO}}/evil-dir;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17108	mkdir in a case arm writes main	
-deny	write-confinement	case a in a) sed -i s/x/y/ {{REPO}}/README.md;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17108	sed -i in a case arm writes main	
-deny	write-confinement	case a in a) tee {{REPO}}/evil.sh;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17108	tee in a case arm writes main	
-deny	write-confinement	case $f in (a) cp x {{REPO}}/evil.sh;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17108	parenthesised case pattern before cp	
-deny	write-confinement	case a in a) true;; b) cp x {{REPO}}/evil.sh;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17108	cp in a later case arm	
+deny	write-confinement	case a in a) cp x {{REPO}}/evil.sh;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}		#17108	cp in a case arm writes main	
+deny	write-confinement	case a in a) mv x {{REPO}}/evil.sh;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}		#17108	mv in a case arm writes main	
+deny	write-confinement	case a in a) mkdir -p {{REPO}}/evil-dir;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}		#17108	mkdir in a case arm writes main	
+deny	write-confinement	case a in a) sed -i s/x/y/ {{REPO}}/README.md;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}		#17108	sed -i in a case arm writes main	
+deny	write-confinement	case a in a) tee {{REPO}}/evil.sh;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}		#17108	tee in a case arm writes main	
+deny	write-confinement	case $f in (a) cp x {{REPO}}/evil.sh;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}		#17108	parenthesised case pattern before cp	
+deny	write-confinement	case a in a) true;; b) cp x {{REPO}}/evil.sh;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}		#17108	cp in a later case arm	
 allow	write-confinement	case a in a|b) echo ab;; *) echo other;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}		#17108	ordinary case usage stays allowed	
 allow	write-confinement	case a in a) diff <(sort a) <(sort b);; esac		worktree	LOOM_WORKTREE_PATH={{WT}}		#17108	case arm with process substitutions stays allowed	
 deny	masking	(# don't{{NL}}cp /tmp/a {{REPO}}/b{{NL}})		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17109	# right after ( is a comment; its apostrophe must not hide next-line cp	

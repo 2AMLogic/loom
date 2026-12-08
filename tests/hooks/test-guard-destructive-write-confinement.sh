@@ -3454,6 +3454,140 @@ assert_allow "write-confinement (#17077 control): a process substitution '<(..)'
 assert_deny "write-confinement (#17077 control): an open command substitution is not a subshell opener -- the unknown-cwd deny is unchanged" \
     'x=$(case $y in a) (cd /tmp; echo hi); esac); echo hi > rel.txt' "$WT_LINKED_DIR"
 
+# --- #17300: a cp/mv inside a `case` pattern body is never judged ---
+# qsplit() cuts a command on `;`, `&`, `|` and newlines, not on the `)` that
+# closes a case pattern, so `case y in y) cp /tmp/a MAIN/f ;; esac` reached the
+# write-idiom branches as ONE segment whose command word is `case`. None of the
+# cp / mv / sed -i / mkdir branches is entered on that word and no target is
+# emitted; only the `>` scan, which is not keyed on a command word, judged the
+# same position. Measured on main at 8ae1c6c86 with this fixture (cwd = the
+# linked `.loom-managed` worktree): every row marked NEW DENY below ALLOWED.
+# The control rows keep the verdict they had there.
+#
+# The scan now cuts the segment at the pattern closer and judges what follows
+# as the command list bash runs there. P is the main checkout; F is a hook in
+# it. A cp/mv whose subshell closer is glued to its operands is #16886, not
+# this: no row here puts a spaced `)` after a cp/mv.
+P17300="$WT_REPO_LINKED"
+F17300="$P17300/defaults/hooks/p.sh"
+T17300="/tmp/loom-test-$$-17300"
+
+# 1. The two reproductions of the issue, from the worktree cwd.
+assert_deny_reason_matches "write-confinement (#17300): ( cd <worktree> && case y in y) cp /tmp/a MAIN/defaults/hooks/p.sh ;; esac ) denies, naming the hook -- NEW DENY" \
+    "( cd \"$WT_LINKED_DIR\" && case y in y) cp /tmp/a $F17300 ;; esac )" \
+    "write to '$_C17077_MAIN_RE/defaults/hooks/p\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17300): ( cd <worktree> && case y in (y) cp /tmp/a MAIN/defaults/hooks/p.sh ;; esac ) denies, naming the hook -- a pattern group, NEW DENY" \
+    "( cd \"$WT_LINKED_DIR\" && case y in (y) cp /tmp/a $F17300 ;; esac )" \
+    "write to '$_C17077_MAIN_RE/defaults/hooks/p\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#17300): ( cd <worktree> && case y in y) cp /tmp/a MAIN/defaults/hooks/p.sh ;; esac ) denies with LOOM_WORKTREE_PATH set too -- NEW DENY" \
+    "( cd \"$WT_LINKED_DIR\" && case y in y) cp /tmp/a $F17300 ;; esac )" "$WT_LINKED_DIR"
+
+# 2. Every other write idiom behind the same closer. mkdir and sed -i share
+#    the cp/mv defect (a command-word-keyed branch); tee reached toks[1] only
+#    when a pipe put it in a segment of its own, so it needs no pipe here.
+assert_deny_reason_matches "write-confinement (#17300): case y in y) mv /tmp/a MAIN/defaults/hooks/p.sh ;; esac denies, naming the hook -- NEW DENY" \
+    "case \$y in y) mv /tmp/a $F17300 ;; esac" \
+    "write to '$_C17077_MAIN_RE/defaults/hooks/p\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17300): case y in y) sed -i s/a/b/ MAIN/defaults/hooks/p.sh ;; esac denies, naming the file -- NEW DENY" \
+    "case \$y in y) sed -i s/a/b/ $F17300 ;; esac" \
+    "write to '$_C17077_MAIN_RE/defaults/hooks/p\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17300): case y in y) mkdir -p MAIN/defaults/hooks/d ;; esac denies, naming the directory -- NEW DENY" \
+    "case \$y in y) mkdir -p $P17300/defaults/hooks/d ;; esac" \
+    "write to '$_C17077_MAIN_RE/defaults/hooks/d' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17300): case y in y) tee MAIN/defaults/hooks/p.sh </dev/null ;; esac denies, naming the file -- NEW DENY" \
+    "case \$y in y) tee $F17300 </dev/null ;; esac" \
+    "write to '$_C17077_MAIN_RE/defaults/hooks/p\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 3. The spellings a case is written in.
+assert_deny "write-confinement (#17300): a multi-line case -- the pattern closer starts its own segment -- NEW DENY" \
+    "case \$y in
+y) cp /tmp/a $F17300 ;;
+esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): a multi-line case with a pattern group on the pattern line -- NEW DENY" \
+    "case \$y in
+(y) cp /tmp/a $F17300 ;;
+esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): 'in' on a line of its own -- NEW DENY" \
+    "case \$y
+in
+y) cp /tmp/a $F17300 ;;
+esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): a multi-line case inside a heredoc fed to bash -- NEW DENY" \
+    "bash <<'EOF'
+case \$y in
+  y) cp /tmp/a $F17300 ;;
+esac
+EOF" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): case \$y in y|z) cp -- the pipe of a pattern alternation splits the header -- NEW DENY" \
+    "case \$y in y|z) cp /tmp/a $F17300 ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): case \$y in (y|z) cp -- an alternation inside a pattern group -- NEW DENY" \
+    "case \$y in (y|z) cp /tmp/a $F17300 ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): no space after the closer -- NEW DENY" \
+    "case \$y in y)cp /tmp/a $F17300 ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): a second arm after ;; -- NEW DENY" \
+    "case \$y in a) echo ok ;; b) cp /tmp/a $F17300 ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): a second arm after an empty first one -- NEW DENY" \
+    "case \$y in a) ;; b) mv /tmp/a $F17300 ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): a second arm after the ;& fallthrough -- NEW DENY" \
+    "case \$y in a) echo ok ;& b) cp /tmp/a $F17300 ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): a second arm after ;;& -- NEW DENY" \
+    "case \$y in a) echo ok ;;& b) cp /tmp/a $F17300 ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300 control): a second arm after a subshell arm keeps denying (#17077 shape: the first arm already denied)" \
+    "case \$y in a) (cd \"$P17300\" >/dev/null; echo hi > rel.txt) ;; b) cp /tmp/a $F17300 ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): a nested case -- NEW DENY" \
+    "case \$a in x) case \$b in y) cp /tmp/a $F17300 ;; esac ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): the case inside a subshell -- NEW DENY" \
+    "( case \$y in y) cp /tmp/a $F17300 ;; esac )" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): the case inside a brace group -- NEW DENY" \
+    "{ case \$y in y) cp /tmp/a $F17300 ;; esac; }" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): 'then case' -- the keyword behind a word that takes a command -- NEW DENY" \
+    "if true; then case \$y in y) cp /tmp/a $F17300 ;; esac; fi" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): 'do case' inside a for loop -- NEW DENY" \
+    "for i in 1; do case \$i in 1) cp /tmp/a $F17300 ;; esac; done" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): 'else case' -- NEW DENY" \
+    "if false; then :; else case \$y in y) cp /tmp/a $F17300 ;; esac; fi" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): '! case' -- NEW DENY" \
+    "! case \$y in y) cp /tmp/a $F17300 ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): 'time case' -- NEW DENY" \
+    "time case \$y in y) cp /tmp/a $F17300 ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300): a case behind 'then' nested inside an item -- NEW DENY" \
+    "case \$a in x) if true; then case \$b in y) cp /tmp/a $F17300 ;; esac; fi ;; esac" "$WT_LINKED_DIR"
+
+# 4. Controls: a harmless destination behind the closer, and a case whose body
+#    is not a write, keep allowing.
+assert_allow "write-confinement (#17300 control): a /tmp destination behind the closer still allows" \
+    "case \$y in y) cp /tmp/a $T17300/b ;; esac" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17300 control): a /tmp destination behind a pattern group still allows" \
+    "case \$y in (y) cp /tmp/a $T17300/b ;; esac" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17300 control): a destination inside the worktree behind the closer still allows" \
+    "case \$y in y) cp /tmp/a \"$WT_LINKED_DIR/src/b.sh\" ;; esac" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17300 control): mv to /tmp behind a second arm still allows" \
+    "case \$y in a) echo ok ;; b) mv /tmp/a $T17300/c ;; esac" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17300 control): a case whose body is not a write keeps allowing" \
+    "case \$y in y) echo ok ;; esac" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17300 control): a multi-line case whose body writes inside the worktree keeps allowing" \
+    "case \$y in
+y) echo hi > src/inside.txt ;;
+esac" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17300 control): the words case and in inside quoted data are not keywords" \
+    "echo \"case y in z) cp /tmp/a $F17300\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17300 control): the words then and case in argument position are not keywords" \
+    "echo then case \$y in y) $F17300" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17300 control): a /tmp destination behind 'then case' still allows" \
+    "if true; then case \$y in y) cp /tmp/a $T17300/b ;; esac; fi" "$WT_LINKED_DIR"
+
+# 5. Controls that already denied keep denying: the `>` scan never keyed on
+#    the command word, and a redirection in the header is still judged when
+#    the header is cut away.
+assert_deny "write-confinement (#17300 control): a redirect behind the closer keeps denying" \
+    "case \$y in y) echo hi > $F17300 ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300 control): a redirect in a closed substitution of the cut-away header keeps denying" \
+    "case \$(echo hi > $P17300/outside.txt) in x) cp /tmp/a $T17300/b ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17300 control): a redirect in a multi-line case header keeps denying" \
+    "case \$(echo hi > $P17300/outside.txt) in
+x) echo ok ;;
+esac" "$WT_LINKED_DIR"
+
 rm -rf "$OUT17077"
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"

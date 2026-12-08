@@ -2679,7 +2679,9 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # case arm, and short-circuit control flow (`false && cd /tmp; ...`) are not
 # modelled by these trackers (repo#601). extract_write_targets() keeps its own
 # #12082 subshell/pushd tracking and strips a leading `(` / `{ ` before it
-# calls this recognizer, so a grouped cd it already tracks stays tracked.
+# calls this recognizer, so a grouped cd it already tracks stays tracked; since
+# #17300 it also cuts a case-item header off the segment, so a cd that opens an
+# item is tracked there as well (it used to sit behind the pattern closer).
 #
 # NOTE: this is a SINGLE-QUOTED awk program. Keep comments apostrophe-free.
 # =============================================================================
@@ -12246,11 +12248,170 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
     }
     return 0
 }
+# case_body_open(s, si) -- byte offset (1-based) in segment s of the first
+# character of a case-item command list: the text that follows the `)` closing
+# the item pattern. 0 when the segment holds no such closer (#17300).
+#
+# WHY: qsplit() cuts on `;`, `&`, `|` and newlines only. bash opens a command
+# list in the MIDDLE of a segment when a case pattern closes, with no such
+# operator before it:
+#
+#     case $y in a) cp /tmp/a <main>/defaults/hooks/p.sh ;; esac
+#
+# That is ONE segment whose command word is `case`. The tee / sed -i / cp / mv
+# / mkdir branches are all keyed on toks[1], so none was entered and no target
+# was emitted. Measured on main @ 8ae1c6c86, cwd = a linked `.loom-managed`
+# worktree: the cp above, and mv / sed -i / mkdir / tee behind the same closer,
+# ALLOWED while `cp /tmp/a <main>/defaults/hooks/p.sh` denied. A `>` in the
+# same position denied, because emit_redirs() reads every token.
+#
+# WHAT THIS DOES. The caller cuts the segment at the returned offset, exactly
+# as it does for the #17077 mid-segment subshell `(`, and scans what follows as
+# an ordinary command. The cut header is still read by emit_redirs(), so a real
+# `>` inside a closed substitution there keeps its verdict.
+#
+# A case spans segments: the header may end at a newline, the `|` of a pattern
+# alternation is a qsplit separator, and every item after the first starts at a
+# segment boundary. So the walk keeps three things for the WHOLE command, like
+# the #12082 subshell stack does:
+#   case_depth  open `case` commands
+#   case_stage  1  the `in` keyword is still ahead (the header)
+#               2  the pattern closer `)` is still ahead
+#               3  inside an item command list
+# `case` and `esac` are reserved words bash reads only in command position, so
+# `case` is counted only as the first word of the stripped segment or behind a
+# word that takes a command (`then case`, `do case`, `else case`, `! case`,
+# `time case`; the sw_is_intro() list), and `esac` only as that first word. An
+# item ends at `;;`, `;&` or `;;&`, which qsplit() emits as a `;`, an EMPTY
+# segment and the next operator; that empty segment returns the stage to 2 and
+# the next pattern closer is cut the same way. (`; ;` with nothing between is a
+# bash syntax error -- measured on 5.2.21 at top level, in a subshell and
+# inside a case item -- so the signature is not ambiguous; a bare newline can
+# end only the last item, before `esac`, which needs no closer.)
+#
+# Conservative by construction:
+#   * quotes and backslash escapes are walked character by character, so a
+#     quoted `case` / `in` / `)` is none of them and a partly quoted word is
+#     never a keyword;
+#   * a `(` of `$(` / `((` / `<(` / `>(` opened earlier in the SAME segment is
+#     counted (csd) and its `)` skipped, so `case $(git rev-parse --abbrev-ref
+#     HEAD) in main)` cuts at its own closer;
+#   * an unquoted `(` anywhere else in the header or the pattern leaves the
+#     segment alone and models nothing more of that `case` (an extglob
+#     pattern, `case ${x#(a)} in`): the segment is scanned exactly as before,
+#     and no later segment is cut on behalf of a closer this scan cannot
+#     place. A `)` met before `in` is the closer of a substitution qsplit()
+#     split and closes nothing here.
+#
+# DIRECTION, stated. A cut can only ADD a command word to judge, never remove
+# one: the worst outcome of a wrong cut is one more command scanned. Two
+# measured consequences of the same cut, on main @ 8ae1c6c86 against the
+# pre-fix hook: a `cd` that opens an item is now tracked (it is the command
+# word of its own segment), and a pattern closer no longer reaches the #12082
+# excess-`)` count, so a subshell around a `case` is not restored one segment
+# early. From a worktree cwd both turn ALLOW into DENY for a relative write
+# that lands in the main checkout; from a main-checkout cwd they turn DENY
+# into ALLOW for a relative write after a cd into /tmp, which the pre-fix hook
+# judged against the hook cwd although bash writes it under /tmp (real bash
+# 5.2.21: every such file landed there).
+#
+# NOT modelled, and unchanged: a `case` keyword that does not start its
+# segment once a leading `(`, `{ ` or command-taking word is stripped (a
+# function body, `$(case`, `time -p case`), a command idiom that is itself
+# behind a reserved word or a function header (`case $y in a) then cp ...`,
+# `case $y in a) f() { cp ...; }`), an extglob pattern, and a pattern produced
+# by a substitution qsplit() splits (`case $x in $(a; b))`).
+function case_body_open(s, si,   n, C, i, c, j, lc, q, csd, word, wq, grp, off, w, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    if (case_depth == 0 && index(s, "case") == 0) return 0
+    if (s ~ /^esac([^A-Za-z0-9_]|$)/) {
+        # An `esac` whose `case` this scan never saw closes nothing.
+        if (case_depth > 0) case_depth--
+        case_stage = (case_depth > 0) ? 3 : 0
+        return 0
+    }
+    # The keyword behind a word that takes a command: `then case`, `do case`,
+    # `! case`. Only the sw_is_intro() words, so an argument is never stepped.
+    off = 1
+    while (match(substr(s, off), /^[!A-Za-z]+[ \t]+/)) {
+        w = substr(s, off, RLENGTH)
+        sub(/[ \t]+$/, "", w)
+        if (!sw_is_intro(w)) break
+        off += RLENGTH
+    }
+    if (substr(s, off) ~ /^case([ \t]|$)/) { case_depth++; case_stage = 1 }
+    else if (case_stage == 3) {
+        if (s == "" && qsplit_op[si - 1] == ";" && (qsplit_op[si] == ";" || qsplit_op[si] == "&")) case_stage = 2
+        return 0
+    }
+    if (case_stage == 0) return 0
+    n = split(s, C, "")
+    q = ""; csd = 0; word = ""; wq = 0; lc = ""; grp = 0
+    # word   -- the UNQUOTED characters of the word being walked
+    # wq     -- that word also had a quoted or escaped part
+    # lc     -- its last unquoted character
+    # csd    -- substitutions opened earlier in this segment
+    # grp    -- the next character may be the `(` of a pattern group
+    # off    -- where the `case` keyword starts
+    for (i = off; i <= n; i++) {
+        c = C[i]
+        if (q) {
+            if (c == "\\" && q == DQ && i < n) { i++; wq = 1; continue }
+            if (c == q) q = ""
+            wq = 1
+            continue
+        }
+        if (c == "\\") {
+            if (i < n) { i++; word = word "?"; wq = 1 }
+            continue
+        }
+        if (c == DQ || c == SQ) { q = c; word = word "?"; wq = 1; grp = 0; continue }
+        if (c == " " || c == "\t") {
+            if (case_stage == 1 && csd == 0 && word == "in" && !wq) { case_stage = 2; grp = 1 }
+            word = ""; wq = 0; lc = c
+            continue
+        }
+        if (c == "(") {
+            if (csd > 0) { csd++; continue }            # nested inside a substitution
+            # `in(` opens the pattern group too: bash reads `(` as a metacharacter.
+            if (case_stage == 1 && csd == 0 && word == "in" && !wq) { case_stage = 2; word = ""; wq = 0; lc = c; grp = 0; continue }
+            if (grp) { grp = 0; lc = c; continue }        # case x in (pat)
+            # An unquoted `(` this scan does not model (an extglob pattern,
+            # `case ${x#(a)} in`): leave the segment alone and model nothing
+            # more of this `case`, so no later segment is cut on its behalf.
+            if (lc != "$" && lc != "<" && lc != ">" && lc != "(") { case_stage = 0; return 0 }
+            csd++
+            word = word c; wq = 1; lc = c
+            continue
+        }
+        grp = 0
+        if (c == ")") {
+            if (csd > 0) { csd--; word = word c; wq = 1; lc = c; continue }
+            if (case_stage == 2) {
+                case_stage = 3
+                j = i + 1
+                while (j <= n && (C[j] == " " || C[j] == "\t")) j++
+                return j
+            }
+            # Stage 1: the closer of a substitution qsplit() split, not a case
+            # closer. It ends the word being built.
+            word = ""; wq = 0; lc = c
+            continue
+        }
+        word = word c
+        lc = c
+    }
+    # `case $x in` at a line end: the pattern is the next segment.
+    if (case_stage == 1 && csd == 0 && word == "in" && !wq) case_stage = 2
+    return 0
+}
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
         sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
         pd_poisoned = 0; pd_form = ""                # #16955 counted popd / its shape
+        case_depth = 0; case_stage = 0               # #17300 open `case` commands / where their scan is
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -12375,6 +12536,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # it landed wherever the cd had gone.
             while (1) {
                 while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
+                # A `(` right where a case pattern is expected opens the
+                # pattern group (`case $x in` / newline / `(y) cmd`), not a
+                # subshell: drop it before the segment-start push (#17300).
+                if (case_stage == 2 && !contseg[i] && !testseg[i]) sub(/^\([ \t]*/, "", seg)
                 while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                     sw_depth++
                     sw_stack[sw_depth] = curcwd
@@ -12382,6 +12547,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 }
                 if (contseg[i] || testseg[i]) break
                 _swo = sw_mid_open(seg)
+                # A case pattern closer cuts the segment the same way (#17300,
+                # case_body_open() above): the earlier offset wins.
+                _cbo = case_body_open(seg, i)
+                if (_cbo > 0 && (_swo == 0 || _cbo < _swo)) _swo = _cbo
                 if (_swo == 0) break
                 # The prefix being cut away can hold a REAL redirection inside
                 # a closed substitution (`case $(echo hi > f) in x) (echo ok)`);
