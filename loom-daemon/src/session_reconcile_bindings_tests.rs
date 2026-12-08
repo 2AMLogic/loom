@@ -181,6 +181,7 @@ fn absent_account_wait_transitions_to_the_recorded_seat_and_retains_a_raced_dead
         volume: "volume-alice".into(),
         profile: "/fixture/alice".into(),
         gh_config: None,
+        gh_gateway: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),

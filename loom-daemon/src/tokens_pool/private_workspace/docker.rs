@@ -6,6 +6,7 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use super::super::docker_cli;
+use crate::session_reconcile::skew::DaemonVersion;
 
 /// Budget for the long `exec`s (`setup`, `prepare`): a clone or fetch inside
 /// the session legitimately outlasts a reconcile-sized call.
@@ -206,6 +207,7 @@ pub(super) fn validate_settings(config: &Config, state: &Value) -> Result<()> {
     let expected = 2
         + bundle::PROFILE_CONTROLS.len()
         + usize::from(config.gh_config.is_some())
+        + usize::from(config.gh_gateway.is_some())
         + config.extra_mounts.len()
         // One read-only bind per origin object mirror the container was
         // created with (#14680): each is verified below against its exact
@@ -233,6 +235,11 @@ pub(super) fn validate_settings(config: &Config, state: &Value) -> Result<()> {
                     && mount["RW"] == true
             }
             GH_CONFIG => config.gh_config.as_ref().is_some_and(|path| {
+                mount["Type"] == "bind"
+                    && bind_source_matches(config, mount, path)
+                    && mount["RW"] == false
+            }),
+            GH_GATEWAY => config.gh_gateway.as_ref().is_some_and(|path| {
                 mount["Type"] == "bind"
                     && bind_source_matches(config, mount, path)
                     && mount["RW"] == false
@@ -896,6 +903,14 @@ pub(super) fn create_replacing(config: &Config, image: &str, retained: Option<&s
             format!("GH_CONFIG_DIR={GH_CONFIG}"),
         ]);
     }
+    if let Some(path) = &config.gh_gateway {
+        args.extend([
+            "--mount".into(),
+            format!("type=bind,src={},dst={GH_GATEWAY},readonly", path.display()),
+            "--env".into(),
+            format!("{}={GH_GATEWAY}", crate::forge_gateway::DIR_ENV),
+        ]);
+    }
     if let Some(id) = retained {
         args.extend(["--label".into(), format!("{REPLACES_LABEL}={id}")]);
     }
@@ -1227,10 +1242,53 @@ pub(super) fn recover_target(
         .context("private workspace recover returned an invalid report")
 }
 
+/// The clone-eviction flags the host drives the in-container
+/// `private-workspace seat-reclaim` verb with, in the order their releases
+/// introduced them: `--clone-max-age-secs` (#16005) and
+/// `--clone-remove-after-secs` (#16145). An image older than a flag's release
+/// rejects the whole invocation as an unknown argument — which reached the
+/// host as a failed exec, so every seat on an older image was skipped for
+/// good (#17166) — and the verb is then driven once more with the flags the
+/// container's daemon knows.
+pub(super) const CLONE_FLAG_SINCE: [(&str, &str); 2] = [
+    ("--clone-max-age-secs", "0.20.62"),
+    ("--clone-remove-after-secs", "0.20.67"),
+];
+
+/// The release whose image first shipped the in-container verb (#14678): the
+/// oldest a session image can be and still take the seat pass.
+pub(super) const SEAT_RECLAIM_SINCE: &str = "0.20.14";
+
+/// How long the in-container `loom-daemon --version` probe may take.
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How one `private-workspace seat-reclaim` exec ended.
+enum SeatVerb {
+    /// The verb answered on stdout; its report is the caller's to read.
+    Answered(String),
+    /// `docker exec` exited non-zero: the container's daemon rejected the
+    /// invocation — an image older than a flag refuses the whole command line
+    /// — or the exec failed inside Docker. The reason is on stderr, which the
+    /// host never forwards.
+    Rejected,
+    /// Docker itself could not be asked: unavailable, timed out, interrupted.
+    Unavailable(anyhow::Error),
+}
+
 /// Drive the in-volume `private-workspace seat-reclaim` verb (#14678) under
 /// the credential scope of the account's primary repository — the same exec
 /// shape as [`recover_target`] with **no preparation step**: the verb must
 /// run in a dirty seat too, so nothing here calls [`prepare_target`].
+///
+/// The verb is first driven with both clone-eviction flags. An image older
+/// than one of them refuses the whole command line, which is all the host
+/// learns from the failed exec, so the container's daemon is then probed once
+/// ([`in_container_version`]) and the verb driven **once more** with the
+/// flags that release knows (#17166): scratch and merged-worktree reclaim
+/// keep working on an older image and only clone eviction is lost. Nothing
+/// else is retried — a verb that answered, an engine that could not be
+/// asked, a probe that read no version, a daemon that already accepts every
+/// flag or one older than the verb itself — and the failure names the daemon.
 pub(super) fn seat_reclaim(
     config: &Config,
     max_age_secs: i64,
@@ -1239,10 +1297,62 @@ pub(super) fn seat_reclaim(
     grace_secs: i64,
     auth: &forge_auth::ExecAuth,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome> {
-    let scope = format!("LOOM_PRIVATE_REPOSITORY={}", config.repository);
-    let max_age = max_age_secs.to_string();
     let clone_max_age = clone_max_age_secs.to_string();
     let clone_remove_after = clone_remove_after_secs.to_string();
+    let windows = [clone_max_age.as_str(), clone_remove_after.as_str()];
+    match exec_seat_reclaim(config, auth, &windows, max_age_secs, grace_secs) {
+        SeatVerb::Answered(output) => seat_reclaim_report(&output),
+        SeatVerb::Unavailable(error) => Err(error),
+        SeatVerb::Rejected => {
+            let probed = in_container_version(config);
+            let known = probed.as_ref().and_then(seat_reclaim_fallback);
+            match known {
+                None => Err(seat_reclaim_rejected(probed.as_ref())),
+                Some(known) => {
+                    let retry = exec_seat_reclaim(
+                        config,
+                        auth,
+                        &windows[..known],
+                        max_age_secs,
+                        grace_secs,
+                    );
+                    let outcome = match retry {
+                        SeatVerb::Answered(output) => seat_reclaim_report(&output),
+                        SeatVerb::Unavailable(error) => Err(error),
+                        SeatVerb::Rejected => Err(seat_reclaim_rejected(probed.as_ref())),
+                    };
+                    if let (Ok(_), Some(version)) = (&outcome, &probed) {
+                        let missing: Vec<&str> = CLONE_FLAG_SINCE[known..]
+                            .iter()
+                            .map(|(flag, _)| *flag)
+                            .collect();
+                        log::info!(
+                            "private session {}: drove `private-workspace seat-reclaim` without \
+                             {} — in-container loom-daemon {version} predates them (#17166); \
+                             scratch and merged worktrees are reclaimed, clone eviction waits \
+                             for a session image update",
+                            config.account,
+                            missing.join(" and "),
+                        );
+                    }
+                    outcome
+                }
+            }
+        }
+    }
+}
+
+/// Exec the verb once with `clone_windows`: the value of each of
+/// [`CLONE_FLAG_SINCE`], in that order, as many of them as given.
+fn exec_seat_reclaim(
+    config: &Config,
+    auth: &forge_auth::ExecAuth,
+    clone_windows: &[&str],
+    max_age_secs: i64,
+    grace_secs: i64,
+) -> SeatVerb {
+    let scope = format!("LOOM_PRIVATE_REPOSITORY={}", config.repository);
+    let max_age = max_age_secs.to_string();
     let grace = grace_secs.to_string();
     let mut args = vec!["exec", "--workdir", ROOT, "--env", &scope];
     for name in auth.names() {
@@ -1257,17 +1367,24 @@ pub(super) fn seat_reclaim(
         &config.account,
         "--max-age-secs",
         &max_age,
-        "--clone-max-age-secs",
-        &clone_max_age,
-        "--clone-remove-after-secs",
-        &clone_remove_after,
-        "--grace-secs",
-        &grace,
     ]);
-    let output = command_env(&args, &auth.child_env(), EXEC_TIMEOUT).context(
-        "private workspace endpoint failed; use a current session image supporting private-workspace protocol",
-    )?;
-    let result: Value = serde_json::from_str(&output)
+    for ((flag, _), value) in CLONE_FLAG_SINCE.iter().zip(clone_windows) {
+        args.extend([*flag, *value]);
+    }
+    args.extend(["--grace-secs", &grace]);
+    match command_status_env(&args, &auth.child_env(), EXEC_TIMEOUT) {
+        Ok((true, output)) => SeatVerb::Answered(output),
+        Ok((false, _)) => SeatVerb::Rejected,
+        Err(error) => SeatVerb::Unavailable(error.context(
+            "private workspace endpoint failed; use a current session image supporting \
+             private-workspace protocol",
+        )),
+    }
+}
+
+/// Read the verb's protocol envelope.
+fn seat_reclaim_report(output: &str) -> Result<super::seat_reclaim::SeatReclaimOutcome> {
+    let result: Value = serde_json::from_str(output)
         .context("private workspace endpoint unavailable; update the session image before reuse")?;
     if result["protocol"] != PROTOCOL {
         bail!("private workspace endpoint protocol mismatch; update session image");
@@ -1277,6 +1394,103 @@ pub(super) fn seat_reclaim(
     }
     serde_json::from_value(result["outcome"].clone())
         .context("private workspace seat-reclaim returned an invalid report")
+}
+
+/// The `loom-daemon` release inside the session container, from
+/// `loom-daemon --version` there (the probe of #11727): `None` when it did
+/// not answer a version — the container is gone, or its output names none.
+fn in_container_version(config: &Config) -> Option<DaemonVersion> {
+    let args = [
+        "exec",
+        "--workdir",
+        ROOT,
+        config.container.as_str(),
+        "loom-daemon",
+        "--version",
+    ];
+    let output = command_with(&args, VERSION_PROBE_TIMEOUT).ok()?;
+    DaemonVersion::from_version_output(&output)
+}
+
+/// After a rejected exec, how many of [`CLONE_FLAG_SINCE`] to drive the verb
+/// with once more (#17166): those the container's daemon `version` accepts.
+/// `None` when the rejection is not about the flags: an image older than the
+/// verb, or one that already accepts them all. Pure.
+fn seat_reclaim_fallback(version: &DaemonVersion) -> Option<usize> {
+    let verb = DaemonVersion::parse(SEAT_RECLAIM_SINCE)?;
+    if version < &verb {
+        return None;
+    }
+    let floors: Vec<DaemonVersion> = CLONE_FLAG_SINCE
+        .iter()
+        .map(|(_, since)| DaemonVersion::parse(since))
+        .collect::<Option<_>>()?;
+    let accepted = floors.iter().take_while(|floor| version >= *floor).count();
+    (accepted < floors.len()).then_some(accepted)
+}
+
+/// The error of a `seat-reclaim` exec that exited non-zero — the same for
+/// every rejection, since the reason is on stderr and never reaches the host
+/// — naming the daemon the probe read inside the container (#17166).
+fn seat_reclaim_rejected(version: Option<&DaemonVersion>) -> anyhow::Error {
+    let version = version.map_or_else(|| "version unknown".to_owned(), ToString::to_string);
+    anyhow::anyhow!(
+        "Docker exec failed; inspect the session with Docker locally; in-container loom-daemon \
+         {version}"
+    )
+    .context(
+        "private workspace endpoint failed; use a current session image supporting \
+         private-workspace protocol",
+    )
+}
+
+/// #17166: which clone-eviction flags a rejected exec is retried with.
+#[cfg(test)]
+mod seat_reclaim_fallback_tests {
+    use super::*;
+
+    fn v(text: &str) -> DaemonVersion {
+        DaemonVersion::parse(text).expect("a dotted release")
+    }
+
+    #[test]
+    fn a_rejection_is_retried_with_exactly_the_flags_the_containers_daemon_accepts() {
+        for (version, known) in [
+            ("0.20.14", Some(0)),
+            ("0.20.61", Some(0)),
+            ("0.20.62", Some(1)),
+            ("0.20.66", Some(1)),
+            ("0.20.67", None),
+            ("0.21.0", None),
+            ("1.0.0", None),
+        ] {
+            assert_eq!(seat_reclaim_fallback(&v(version)), known, "{version}");
+        }
+    }
+
+    #[test]
+    fn an_image_older_than_the_verb_is_not_retried() {
+        for version in ["0.20.13", "0.19.1313", "0.9.0"] {
+            assert_eq!(seat_reclaim_fallback(&v(version)), None, "{version}");
+        }
+    }
+
+    #[test]
+    fn the_flag_floors_are_dotted_releases_that_postdate_the_verb_in_order() {
+        let verb = v(SEAT_RECLAIM_SINCE);
+        let floors: Vec<DaemonVersion> = CLONE_FLAG_SINCE
+            .iter()
+            .map(|(flag, since)| {
+                let floor = v(since);
+                assert!(floor > verb, "{flag} postdates the verb");
+                floor
+            })
+            .collect();
+        assert!(
+            floors.windows(2).all(|pair| pair[0] < pair[1]),
+            "in the order their releases introduced them: {floors:?}"
+        );
+    }
 }
 
 /// Drive the in-volume `private-workspace rebind` verb (#14357) under the
