@@ -59,6 +59,7 @@ test-champion-merged-before-hold.sh
 test-champion-merge-queue-step-no-fallthrough.sh
 test-champion-out-of-band-ac-gate-switch.sh
 test-champion-merge-risk-self-release.sh
+test-champion-pr-merge-aged-holds.sh
 test-champion-pr-merge-digest-dedup.sh
 test-champion-pr-merge-hold-release.sh
 test-champion-pr-merge-negation-guard.sh
@@ -173,6 +174,7 @@ test-guide-work-plan-ready-open-pr-exclude.sh
 test-guide-work-plan-roadmap-convention.sh
 test-guide-work-plan-stamp.sh
 test-hard-exclusion-labels.sh
+test-hermit-backlog-candidates.sh
 test-host-sleep-config.sh
 test-install-active-session.sh
 test-install-agents-md-reapply.sh
@@ -316,6 +318,7 @@ tests/hooks/test-guard-destructive-readonly-fastpath.sh
 tests/hooks/test-guard-destructive-rm-scope.sh
 tests/hooks/test-guard-destructive-rw-redirect.sh
 tests/hooks/test-guard-destructive-sed-operands.sh
+tests/hooks/test-guard-destructive-rust-shadow.sh
 tests/hooks/test-guard-destructive-session-scratch.sh
 tests/hooks/test-guard-destructive-stash-scope.sh
 tests/hooks/test-guard-destructive-verdict-telemetry.sh
@@ -406,6 +409,12 @@ test-spawn-claude-oom-policy.sh
 # ram-scope-limit`. Hermetic: daemon/systemd-run/systemctl/claude stubs under
 # mktemp -d; no real daemon, forge or network.
 test-spawn-claude-memory-max.sh
+
+# #17085: headless `-p`/`--print` Claude launches default prompt-cache TTL to
+# 5m (preserving caller overrides) and capability-gate
+# `--exclude-dynamic-system-prompt-sections`. Hermetic: stub `claude` binaries
+# under mktemp -d; no real daemon, forge or network.
+test-spawn-claude-prompt-cache-ttl.sh
 # #11863: prompt-lint that targeted Judge/Curator/Builder invocations repeat
 # discovery gates before the first write. Hermetic: reads files only.
 test-targeted-role-invocation.sh

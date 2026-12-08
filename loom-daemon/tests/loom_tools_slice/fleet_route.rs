@@ -1,17 +1,22 @@
 //! #14465: fleet-mode routing of the two curation workflow writes through
-//! the scoped broker, end to end. A real local HTTP server plays the broker
-//! (the same `/v1/<op>` + bearer-key contract 2am#8397 ships), the fake
-//! published gateway plays the fleet reader, and the assertions a fleet run
-//! must uphold are: the write went to the broker, no mutation ever reached
-//! a `gh` credential, and a broker failure fails closed (curation) or is
-//! reported per dependent (notification) — never a local fallback.
+//! the scoped broker, end to end, from either binary (#15254: the fleet runs
+//! `loom-daemon`, not `loom-tools`). A real local HTTP server plays the
+//! broker (the same `/v1/<op>` + bearer-key contract 2am#8397 ships), the
+//! fake published gateway plays the fleet reader, and the assertions a fleet
+//! run must uphold are: the write went to the broker, no mutation ever
+//! reached a `gh` credential, and a broker failure fails closed (curation) or
+//! is reported per dependent (notification) — never a local fallback.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
-use super::publish_fake_gateway;
 use super::workflow::{Forge, CURATE, NOTIFY, PARK};
+use super::{publish_fake_gateway, DAEMON, TOOLS};
+
+/// Both entry points run the one library gate (#15254), so every fleet-route
+/// assertion holds for `loom-daemon` exactly as for `loom-tools`.
+const BINS: [&str; 2] = [TOOLS, DAEMON];
 
 /// One broker request the fake observed.
 #[derive(Clone, Debug)]
@@ -120,6 +125,7 @@ fn fleet_env<'a>(
 }
 
 fn call_fleet(
+    bin: &str,
     f: &Forge,
     gateway: &std::path::Path,
     broker: &BrokerFake,
@@ -127,7 +133,7 @@ fn call_fleet(
 ) -> std::process::Output {
     let env = fleet_env(gateway, broker, &[]);
     let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    f.call(super::TOOLS, args, &pairs)
+    f.call(bin, args, &pairs)
 }
 
 /// Publish the gateway naming the fixture `gh`, so the routed reads answer
@@ -166,142 +172,157 @@ fn ok_notify(unblocked: bool, replayed: bool) -> (u16, String) {
 
 #[test]
 fn fleet_curation_routes_the_label_projection_through_the_broker() {
-    let f = Forge::new();
-    let gateway = publish(&f);
-    f.set("labels", r#"["points:2","important"]"#);
-    f.set("body", "<!-- loom:points=5 -->");
-    let broker = BrokerFake::start(Arc::new(|path, _| {
-        if path == "/v1/complete_curation" {
-            ok_complete_curation()
-        } else {
-            (404, r#"{"error":"unknown_op"}"#.to_owned())
-        }
-    }));
-    let out = call_fleet(&f, &gateway, &broker, CURATE);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{out:?}\n{stderr}");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains(r#""recorded":true"#) && stdout.contains(r#""points":5"#),
-        "{stdout}"
-    );
+    for bin in BINS {
+        let f = Forge::new();
+        let gateway = publish(&f);
+        f.set("labels", r#"["points:2","important"]"#);
+        f.set("body", "<!-- loom:points=5 -->");
+        let broker = BrokerFake::start(Arc::new(|path, _| {
+            if path == "/v1/complete_curation" {
+                ok_complete_curation()
+            } else {
+                (404, r#"{"error":"unknown_op"}"#.to_owned())
+            }
+        }));
+        let out = call_fleet(bin, &f, &gateway, &broker, CURATE);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{bin}: {out:?}\n{stderr}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(r#""recorded":true"#) && stdout.contains(r#""points":5"#),
+            "{stdout}"
+        );
 
-    let calls = broker.calls();
-    assert_eq!(calls.len(), 1, "{calls:?}");
-    assert_eq!(calls[0].path, "/v1/complete_curation");
-    assert_eq!(calls[0].auth, "Bearer test-key-1");
-    assert_eq!(calls[0].body["repo"], "acme/role-probe");
-    assert_eq!(calls[0].body["number"], 12);
-    assert_eq!(calls[0].body["points"], "5");
-    assert!(calls[0].body["idempotency_key"]
-        .as_str()
-        .is_some_and(|k| !k.is_empty()));
+        let calls = broker.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].path, "/v1/complete_curation");
+        assert_eq!(calls[0].auth, "Bearer test-key-1");
+        assert_eq!(calls[0].body["repo"], "acme/role-probe");
+        assert_eq!(calls[0].body["number"], 12);
+        assert_eq!(calls[0].body["points"], "5");
+        assert!(calls[0].body["idempotency_key"]
+            .as_str()
+            .is_some_and(|k| !k.is_empty()));
 
-    // The label state is the fixture's, untouched: only the broker wrote.
-    assert_eq!(f.get("labels"), r#"["points:2","important"]"#);
-    no_local_writes(&f);
+        // The label state is the fixture's, untouched: only the broker wrote.
+        assert_eq!(f.get("labels"), r#"["points:2","important"]"#);
+        no_local_writes(&f);
+    }
 }
 
 #[test]
 fn fleet_curation_broker_failure_fails_closed_with_no_local_fallback() {
-    let f = Forge::new();
-    let gateway = publish(&f);
-    f.set("labels", r#"["points:2","important"]"#);
-    f.set("body", "<!-- loom:points=5 -->");
-    let broker = BrokerFake::start(Arc::new(|_, _| {
-        (502, r#"{"error":"github_error","status":502}"#.to_owned())
-    }));
-    let out = call_fleet(&f, &gateway, &broker, CURATE);
-    assert!(!out.status.success(), "{out:?}");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("github_error") && stderr.contains("fleet broker"), "{stderr}");
-    assert_eq!(f.get("labels"), r#"["points:2","important"]"#);
-    no_local_writes(&f);
+    for bin in BINS {
+        let f = Forge::new();
+        let gateway = publish(&f);
+        f.set("labels", r#"["points:2","important"]"#);
+        f.set("body", "<!-- loom:points=5 -->");
+        let broker = BrokerFake::start(Arc::new(|_, _| {
+            (502, r#"{"error":"github_error","status":502}"#.to_owned())
+        }));
+        let out = call_fleet(bin, &f, &gateway, &broker, CURATE);
+        assert!(!out.status.success(), "{bin}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("github_error") && stderr.contains("fleet broker"), "{stderr}");
+        assert_eq!(f.get("labels"), r#"["points:2","important"]"#);
+        no_local_writes(&f);
+    }
 }
 
 #[test]
 fn fleet_notification_posts_one_marker_comment_per_closed_blocker() {
-    let f = Forge::new();
-    let gateway = publish(&f);
-    f.set("body", PARK);
-    f.set("labels", r#"["loom:blocked"]"#);
-    let broker = BrokerFake::start(Arc::new(|path, body| {
-        if path == "/v1/notify_cleared_blocker" {
-            assert_eq!(body["closed"], 10, "one call per (dependent, closed)");
-            ok_notify(true, false)
-        } else {
-            (404, r#"{"error":"unknown_op"}"#.to_owned())
-        }
-    }));
-    let out = call_fleet(&f, &gateway, &broker, NOTIFY);
-    assert!(out.status.success(), "{out:?}");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("notified issue #12") && stdout.contains("unparked to loom:curated"),
-        "{stdout}"
-    );
+    for bin in BINS {
+        let f = Forge::new();
+        let gateway = publish(&f);
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked"]"#);
+        let broker = BrokerFake::start(Arc::new(|path, body| {
+            if path == "/v1/notify_cleared_blocker" {
+                assert_eq!(body["closed"], 10, "one call per (dependent, closed)");
+                ok_notify(true, false)
+            } else {
+                (404, r#"{"error":"unknown_op"}"#.to_owned())
+            }
+        }));
+        let out = call_fleet(bin, &f, &gateway, &broker, NOTIFY);
+        assert!(out.status.success(), "{bin}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("notified issue #12") && stdout.contains("unparked to loom:curated"),
+            "{stdout}"
+        );
 
-    let calls = broker.calls();
-    assert_eq!(calls.len(), 1, "{calls:?}");
-    assert_eq!(calls[0].path, "/v1/notify_cleared_blocker");
-    assert_eq!(calls[0].body["repo"], "acme/role-probe");
-    assert_eq!(calls[0].body["number"], 12);
-    assert_eq!(calls[0].body["closed"], 10);
+        let calls = broker.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].path, "/v1/notify_cleared_blocker");
+        assert_eq!(calls[0].body["repo"], "acme/role-probe");
+        assert_eq!(calls[0].body["number"], 12);
+        assert_eq!(calls[0].body["closed"], 10);
 
-    // Neither the comment nor the unpark touched a gh credential.
-    assert!(f.get("comments").is_empty());
-    assert_eq!(f.get("labels"), r#"["loom:blocked"]"#);
-    no_local_writes(&f);
+        // Neither the comment nor the unpark touched a gh credential.
+        assert!(f.get("comments").is_empty());
+        assert_eq!(f.get("labels"), r#"["loom:blocked"]"#);
+        no_local_writes(&f);
 
-    // A retried close event replays the same idempotency key and stays
-    // exactly one comment.
-    let out = call_fleet(&f, &gateway, &broker, NOTIFY);
-    assert!(out.status.success(), "{out:?}");
-    let calls = broker.calls();
-    assert_eq!(calls.len(), 2, "{calls:?}");
-    assert_eq!(calls[0].body["idempotency_key"], calls[1].body["idempotency_key"]);
-    assert!(f.get("comments").is_empty());
+        // A retried close event replays the same idempotency key and stays
+        // exactly one comment.
+        let out = call_fleet(bin, &f, &gateway, &broker, NOTIFY);
+        assert!(out.status.success(), "{bin}: {out:?}");
+        let calls = broker.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0].body["idempotency_key"], calls[1].body["idempotency_key"]);
+        assert!(f.get("comments").is_empty());
+    }
 }
 
 #[test]
 fn fleet_notification_refusal_is_best_effort_and_names_the_reason() {
-    let f = Forge::new();
-    let gateway = publish(&f);
-    f.set("body", PARK);
-    f.set("labels", r#"["loom:blocked"]"#);
-    let broker = BrokerFake::start(Arc::new(|_, _| {
-        (
-            403,
-            r#"{"error":"blocker_not_cited","message":"does not reference #10"}"#.to_owned(),
-        )
-    }));
-    let out = call_fleet(&f, &gateway, &broker, NOTIFY);
-    assert!(out.status.success(), "best-effort: {out:?}");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("FAILED to notify"), "{stderr}");
-    assert!(stderr.contains("blocker_not_cited"), "{stderr}");
-    assert!(f.get("comments").is_empty());
-    assert_eq!(f.get("labels"), r#"["loom:blocked"]"#);
-    no_local_writes(&f);
+    for bin in BINS {
+        let f = Forge::new();
+        let gateway = publish(&f);
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked"]"#);
+        // The broker's one error shape (2am#9336): the reason is `detail`.
+        let broker = BrokerFake::start(Arc::new(|_, _| {
+            (
+                403,
+                r#"{"error":"blocker_not_cited","detail":"acme/role-probe#12 does not reference #10 in its body","status":403,"request_id":"7d0e9f5a-0146-5000-8000-000000000001"}"#.to_owned(),
+            )
+        }));
+        let out = call_fleet(bin, &f, &gateway, &broker, NOTIFY);
+        assert!(out.status.success(), "{bin} best-effort: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("FAILED to notify"), "{stderr}");
+        assert!(stderr.contains("blocker_not_cited"), "{stderr}");
+        assert!(
+            stderr.contains("acme/role-probe#12 does not reference #10 in its body"),
+            "the broker's own reason reaches stderr: {stderr}"
+        );
+        assert!(f.get("comments").is_empty());
+        assert_eq!(f.get("labels"), r#"["loom:blocked"]"#);
+        no_local_writes(&f);
+    }
 }
 
 #[test]
 fn fleet_resweep_failure_reports_the_failed_unpark_with_the_reason() {
-    let f = Forge::new();
-    let gateway = publish(&f);
-    f.set("body", PARK);
-    f.set("labels", r#"["loom:blocked"]"#);
-    let broker = BrokerFake::start(Arc::new(|_, _| {
-        (500, r#"{"error":"github_error","status":500}"#.to_owned())
-    }));
-    let out = call_fleet(&f, &gateway, &broker, &["notify-cleared-blockers", "--resweep"]);
-    assert!(out.status.success(), "best-effort: {out:?}");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("unpark failed; no comment posted"), "{stderr}");
-    assert!(stderr.contains("github_error"), "{stderr}");
-    assert!(f.get("comments").is_empty());
-    assert_eq!(f.get("labels"), r#"["loom:blocked"]"#);
-    no_local_writes(&f);
+    for bin in BINS {
+        let f = Forge::new();
+        let gateway = publish(&f);
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked"]"#);
+        let broker = BrokerFake::start(Arc::new(|_, _| {
+            (500, r#"{"error":"github_error","status":500}"#.to_owned())
+        }));
+        let out = call_fleet(bin, &f, &gateway, &broker, &["notify-cleared-blockers", "--resweep"]);
+        assert!(out.status.success(), "{bin} best-effort: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("unpark failed; no comment posted"), "{stderr}");
+        assert!(stderr.contains("github_error"), "{stderr}");
+        assert!(f.get("comments").is_empty());
+        assert_eq!(f.get("labels"), r#"["loom:blocked"]"#);
+        no_local_writes(&f);
+    }
 }
 
 #[test]
@@ -314,16 +335,55 @@ fn fleet_write_without_a_caller_key_refuses_before_any_forge_call() {
     let env = fleet_env(&gateway, &broker, &[("FLEET_ROLES_GITHUB_WRITE_KEY", "")]);
     // An empty key env falls through to the key file, which is absent too.
     let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    for argv in [CURATE, NOTIFY] {
-        let _ = std::fs::remove_file(f.root().join("calls"));
-        let out = f.call(super::TOOLS, argv, &pairs);
-        assert!(!out.status.success(), "{out:?}");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("FLEET_ROLES_GITHUB_WRITE_KEY") && stderr.contains("fleetroleskey"),
-            "{stderr}"
-        );
-        assert!(!f.root().join("calls").exists(), "no forge call may precede the key refusal");
-        assert!(broker.calls().is_empty());
+    for bin in BINS {
+        for argv in [CURATE, NOTIFY] {
+            let _ = std::fs::remove_file(f.root().join("calls"));
+            let out = f.call(bin, argv, &pairs);
+            assert!(!out.status.success(), "{bin}: {out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("FLEET_ROLES_GITHUB_WRITE_KEY") && stderr.contains("fleetroleskey"),
+                "{stderr}"
+            );
+            assert!(!f.root().join("calls").exists(), "no forge call may precede the key refusal");
+            assert!(broker.calls().is_empty());
+        }
     }
+}
+
+/// #15254: `loom-daemon` predates the `mode` key, and the hosts that run
+/// these two verbs had not rendered one when the broker route reached this
+/// binary. For that entry an unset `mode` is the local route the verbs always
+/// took — never the §7.3 refusal, which would stop every curation on such a
+/// host — while `loom-tools` still refuses rather than guess.
+#[test]
+fn daemon_keeps_its_local_route_while_mode_is_unset() {
+    let curation = Forge::new();
+    let gateway = publish(&curation);
+    curation.set("labels", r#"["points:2","important"]"#);
+    curation.set("body", "<!-- loom:points=5 -->");
+    let broker = BrokerFake::start(Arc::new(|_, _| ok_complete_curation()));
+    // An empty `LOOM_MODE` is unset; the fleet reader's variables are inherited.
+    let env = fleet_env(&gateway, &broker, &[("LOOM_MODE", "")]);
+    let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let out = curation.call(DAEMON, CURATE, &pairs);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(curation.get("labels"), r#"["important", "loom:curated", "points:5"]"#);
+    assert!(broker.calls().is_empty(), "the broker is not the unset-mode route");
+
+    let notice = Forge::new();
+    notice.set("body", PARK);
+    notice.set("labels", r#"["loom:blocked"]"#);
+    // No routing variables at all: the plain local-operator host.
+    let out = notice.call(DAEMON, NOTIFY, &[("LOOM_MODE", "")]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(notice.get("comments").contains("loom:blocker-cleared:#10"));
+    assert!(broker.calls().is_empty());
+
+    let refused = Forge::new();
+    let out = refused.call(TOOLS, CURATE, &pairs);
+    assert!(!out.status.success(), "the tools entry refuses: {out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("`mode` is unset"), "{stderr}");
+    assert!(!refused.root().join("calls").exists(), "no forge call precedes the refusal");
 }

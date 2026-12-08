@@ -25,7 +25,7 @@ pub(crate) mod opencode_version;
 mod phase_run;
 mod profile_check;
 pub(crate) mod profiles;
-mod prompt;
+pub(crate) mod prompt;
 pub(crate) mod rejection;
 pub mod sccache_server;
 
@@ -1490,7 +1490,7 @@ fn run_preflight(
             Some(profile) => crate::runtime_preference::Tap::with_profile(&runtime, profile),
             None => crate::runtime_preference::Tap::runtime(&runtime),
         };
-        let launch = serde_json::json!({"schema":1,"runtime":runtime,"tap":tap.to_string(),"provider":selection.provider,"model":selection.model,"profile":selection.profile,"effort":selection.effort,"credentialSource":credential.source.as_str(),"credentialProvider":credential.provider,"credentialAccount":credential.account,"usage":"native-json-events","billing":"not-measured","llmBilling":llm_billing.billing,"llmCredentialKind":llm_billing.credential_kind,"prompt_bytes":expanded.as_deref().map(str::len)}).to_string();
+        let launch = serde_json::json!({"schema":1,"runtime":runtime,"tap":tap.to_string(),"provider":selection.provider,"model":selection.model,"profile":selection.profile,"effort":selection.effort,"credentialSource":credential.source.as_str(),"credentialProvider":credential.provider,"credentialAccount":credential.account,"credentialPool":credential.site().map(|site| site.origin()),"usage":"native-json-events","billing":"not-measured","llmBilling":llm_billing.billing,"llmCredentialKind":llm_billing.credential_kind,"prompt_bytes":expanded.as_deref().map(str::len)}).to_string();
         writeln!(log, "# LOOM_LAUNCH {launch}")
             .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
         if let Some((prepared, _)) = &prepared {
@@ -1590,19 +1590,7 @@ fn run_preflight(
                         command.env("LOOM_MODEL", model);
                     }
                 }
-                let tap = crate::runtime_preference::Tap::runtime(&runtime).to_string();
-                let launch = serde_json::json!({
-                    "schema": 1,
-                    "runtime": runtime,
-                    "tap": tap,
-                    "model": model,
-                    "credentialSource": "pool",
-                    "credentialProvider": selected.provider,
-                    "credentialAccount": selected.name,
-                    "usage": "none",
-                    "billing": "not-measured",
-                })
-                .to_string();
+                let launch = credential::tier3_launch_record(&runtime, model.as_deref(), &selected);
                 writeln!(log, "# LOOM_LAUNCH {launch}").map_err(|e| {
                     LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
                 })?;
@@ -1840,8 +1828,11 @@ fn run_preflight(
     // #15139: a shared `sccache` server started lazily by this worker's own
     // `cargo` would inherit the per-run TMPDIR the reaper later removes, then
     // fail every compile on the host. Start (or probe) it now under a stable
-    // root instead; a failure is one log line, never a failed launch.
-    let _ = sccache_server::ensure(&mut log);
+    // root instead, and point the worker's `RUSTC_WRAPPER` at a shim that
+    // keeps every later start on that root too (#17211: the server exits on
+    // its idle timeout, long before most workers' first `cargo`). A failure
+    // is one log line, never a failed launch.
+    let _ = sccache_server::ensure(&mut command, &mut log);
     // The other half of #8453, on the same seam and for the same reason
     // (#8458): when the repo opts in (`cargo.perWorktreeTargetDir`), a spawn
     // that OWNS a sweep's claim runs under that issue worktree's own

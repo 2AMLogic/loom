@@ -124,6 +124,12 @@ pub enum SpanName {
     /// its paths or the guard's reason text.
     #[serde(rename = "guard.verdict")]
     GuardVerdict,
+    /// The Rust guard's verdict on one Bash call, evaluated in shadow beside
+    /// the enforcing bash guard (epic #17177): recorded only when the Rust
+    /// guard would act, could not fully read the command, or disagrees with
+    /// bash. Never the command, its paths or a reason text.
+    #[serde(rename = "guard.shadow")]
+    GuardShadow,
     /// One host-side run of `buildGate.command` (Issue #11690): pre-flight's
     /// fast tier or the main-health gate. Stage, tier, outcome, duration and
     /// attempt only — never the command or its output.
@@ -151,6 +157,13 @@ pub enum SpanName {
     /// scratch entry's byte count.
     #[serde(rename = "reaper.removal")]
     ReaperRemoval,
+    /// One seat's attempt in a private-workspace seat-reclaim walk (Issue
+    /// #17217): an instant span, its own root, naming the seat, the host,
+    /// the session image, the outcome, what it freed and how long it took —
+    /// for a seat that ran and for one that was skipped alike. Never a host
+    /// path or a skip's free-text reason.
+    #[serde(rename = "loom.seat_reclaim")]
+    SeatReclaim,
     /// One EC2 spot interruption or rebalance notice (#12876): an instant
     /// span, its own root, naming the kind, the host and the sweeps it ended.
     #[serde(rename = "loom.host.interruption_notice")]
@@ -182,6 +195,18 @@ pub enum SpanName {
     /// `closed_duplicate`) and the repo-level item.
     #[serde(rename = "review_lane.park")]
     ReviewLanePark,
+    /// One cap record the gather posted on a held PR at the multi-reviewer
+    /// thrash bound (Issue #17167): an instant span, its own root, naming the
+    /// repo and PR, the streak's length, the reviewers blocking it and each
+    /// reviewer's blocked-head count.
+    #[serde(rename = "review_thrash.park")]
+    ReviewThrashPark,
+    /// One head of a streak a `review_thrash.park` span records (Issue
+    /// #17167): an instant span, its own root, naming the repo, PR and head,
+    /// its place in the streak, the reviewers blocking it and each reviewer's
+    /// count there.
+    #[serde(rename = "review_thrash.head")]
+    ReviewThrashHead,
 }
 
 impl SpanName {
@@ -216,11 +241,13 @@ impl SpanName {
             Self::EgressRequest => "loom.egress.request",
             Self::GuardCargoTargetDirDenied => "guard.cargo_target_dir.denied",
             Self::GuardVerdict => "guard.verdict",
+            Self::GuardShadow => "guard.shadow",
             Self::BuildGateRun => "build_gate.run",
             Self::MainRedAutofile => "main_red.autofile",
             Self::FleetDispatchCall => "loom.fleet_dispatch.call",
             Self::ReaperPass => "reaper.pass",
             Self::ReaperRemoval => "reaper.removal",
+            Self::SeatReclaim => "loom.seat_reclaim",
             Self::HostInterruptionNotice => "loom.host.interruption_notice",
             Self::WorkspaceResyncLanding => "workspace_resync.landing",
             Self::WorkspaceResyncVerify => "workspace_resync.verify",
@@ -228,6 +255,8 @@ impl SpanName {
             Self::RatificationLaneKey => "ratification_lane.key",
             Self::RatificationLanePostFailed => "ratification_lane.post_failed",
             Self::ReviewLanePark => "review_lane.park",
+            Self::ReviewThrashPark => "review_thrash.park",
+            Self::ReviewThrashHead => "review_thrash.head",
         }
     }
 }

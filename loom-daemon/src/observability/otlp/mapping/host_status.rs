@@ -9,6 +9,18 @@
 //! `Resource` as every other host gauge, so the per-host series is selected by
 //! `host.id` and survives a daemon restart (a new PID on the same host is the
 //! same series). A tick whose read failed has no point.
+//!
+//! `cpu_package_energy_joules` (#17238) is the other one outside the table: a
+//! cumulative counter, exported the way `host.health` exports its own
+//! cumulative counters (`loom.host.swap_in_bytes_total`) — one gauge-typed
+//! point per tick, `loom.host.cpu_package_energy_joules_total`, unit `J`, no
+//! filtered twin and no point for a tick that could not read every package.
+//!
+//! The task counts of #17313 are outside the table for the same reason as the
+//! RSS, and ride the same host `Resource` the same way:
+//! [`HostStatusRecord::daemon_threads`] is `loom.daemon.threads` and
+//! [`HostStatusRecord::user_slice_tasks`] is `loom.host.user_slice_tasks`, one
+//! gauge-typed point per readable tick, no filtered twin.
 
 use std::collections::BTreeMap;
 
@@ -73,6 +85,50 @@ pub(super) fn samples(r: &HostStatusRecord, time_unix_nano: u64) -> Vec<MetricSa
             value: number_data_point::Value::AsDouble(bytes as f64),
             time_unix_nano,
         });
+    }
+    if let Some(joules) = r.cpu_package_energy_joules.filter(|j| j.is_finite()) {
+        out.push(MetricSample {
+            name: "loom.host.cpu_package_energy_joules_total",
+            description: "Cumulative energy drawn by this host's CPU packages (Linux powercap \
+                          intel-rapl:<n> zones, each once), unwrapped across counter wraps; \
+                          never decreases while the daemon runs, and a reset or a gap adds \
+                          nothing for that interval. No point for a tick that could not read \
+                          every package.",
+            unit: "J",
+            attributes: Vec::new(),
+            value: number_data_point::Value::AsDouble(joules),
+            time_unix_nano,
+        });
+    }
+    // The daemon's thread count and its user slice's task count: one
+    // instantaneous, unlabelled gauge each per readable tick.
+    for (name, description, unit, count) in [
+        (
+            "loom.daemon.threads",
+            "Thread count of the loom-daemon process on this host (Threads from /proc/self/status), \
+             sampled instantaneously (not filtered); no point for a tick whose read failed.",
+            "{thread}",
+            r.daemon_threads,
+        ),
+        (
+            "loom.host.user_slice_tasks",
+            "Tasks (processes and threads) charged to the invoking user's systemd slice (cgroup v2 \
+             pids.current of user-<uid>.slice): the daemon and every agent subtree under it, \
+             sampled instantaneously (not filtered); no point for a tick whose read failed.",
+            "{task}",
+            r.user_slice_tasks,
+        ),
+    ] {
+        if let Some(count) = count {
+            out.push(MetricSample {
+                name,
+                description,
+                unit,
+                attributes: Vec::new(),
+                value: number_data_point::Value::AsDouble(count as f64),
+                time_unix_nano,
+            });
+        }
     }
     push_scope(&mut out, SignalScope::Host, &r.raw, &r.filtered, None, time_unix_nano);
     for v in &r.volumes {

@@ -393,6 +393,19 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.guard.category",
     "loom.guard.rule",
     "loom.guard.command_sha",
+    // `guard.shadow` spans (epic #17177): the Rust guard's shadow verdict
+    // beside the bash guard's (`loom.guard.verdict`/`rule`/`category`/
+    // `command_sha` above carry the Rust side): what a log-mode rule would
+    // have done, the parse status and unresolved construct classes (closed
+    // sets), the bash verdict and rule id, whether the two agree, and the
+    // evaluation time. Never the command or a path.
+    "loom.guard.would",
+    "loom.guard.parse",
+    "loom.guard.unresolved",
+    "loom.guard.bash_verdict",
+    "loom.guard.bash_rule",
+    "loom.guard.agree",
+    "loom.guard.eval_us",
     // `build_gate.run` spans (#11690): one host-side run of
     // `buildGate.command` — stage, tier, outcome, duration and attempt.
     "loom.build_gate.stage",
@@ -410,6 +423,19 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.review_lane_park.ci",
     "loom.review_lane_park.holds",
     "loom.review_lane_park.action",
+    // `review_thrash.park` / `review_thrash.head` spans (#17167): a held PR's
+    // streak at the multi-reviewer thrash bound — its length, the reviewers
+    // blocking (the streak's blocked `(head, reviewer)` pairs on a park span,
+    // the reviewers blocking one head on a head span) and each reviewer's
+    // count (blocked heads over the streak; blocking verdicts at a head).
+    // A head's SHA rides the generic `loom.head_sha`.
+    "loom.review_thrash.heads",
+    "loom.review_thrash.index",
+    "loom.review_thrash.blocking",
+    "loom.review_thrash.judge",
+    "loom.review_thrash.ee_key",
+    "loom.review_thrash.market_key",
+    "loom.review_thrash.unattributed",
     // `loom.fleet_dispatch.call` spans (#12449 captain, #12450 worker): one
     // per call on each side — the side, host, endpoint, latency, HTTP status,
     // result, reason, server epoch and assignment id
@@ -482,6 +508,23 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.reaper.removal.branch",
     "loom.reaper.removal.tip",
     "loom.reaper.removal.bytes",
+    // #17217: `loom.seat_reclaim` spans — one per seat a seat-reclaim walk
+    // reached or skipped: the seat's account name (never a host path), the
+    // host, the outcome (`reclaimed` / `skip(<class>)` / `error`), the
+    // session image the container runs (the in-container verb's version
+    // proxy; absent when the walk never inspected the container), the bytes
+    // and the scratch / worktree / tree / clone counts it freed, and the
+    // attempt's wall time in milliseconds.
+    "loom.seat_reclaim.seat",
+    "loom.seat_reclaim.host",
+    "loom.seat_reclaim.outcome",
+    "loom.seat_reclaim.image",
+    "loom.seat_reclaim.bytes",
+    "loom.seat_reclaim.scratch_removed",
+    "loom.seat_reclaim.worktrees_removed",
+    "loom.seat_reclaim.trees_removed",
+    "loom.seat_reclaim.clones_removed",
+    "loom.seat_reclaim.duration_ms",
 ];
 
 /// Longest label value kept, in bytes.
