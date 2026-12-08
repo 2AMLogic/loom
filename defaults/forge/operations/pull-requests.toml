@@ -184,6 +184,9 @@ path = "loom-daemon/src/worktree_ops/linked_pr_listing.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/pr_planning/listing.rs"
+[[operation.callers]]
+kind = "script"
+path = "defaults/scripts/hermit-backlog-candidates.sh"
 
 [[operation]]
 id = "pr.view-state"
