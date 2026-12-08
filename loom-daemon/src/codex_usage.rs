@@ -143,13 +143,15 @@
 //! (every decode failure is treated as "no data", never a panic and never a
 //! fabricated reading).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use chrono::{DateTime, Datelike as _, Duration, NaiveDate, Utc};
 
+use crate::observability::ops::quota::tail::{CursorAction, FileCursor, RangeSamples};
 use crate::script_helpers::sweep_experiment::ModelUsageTotals;
 
 /// The `speed`/`service_tier` bucket every Codex row is grouped under — see
@@ -521,46 +523,127 @@ impl Counters {
     }
 }
 
-struct RolloutRead {
-    lines: Vec<String>,
+/// A bounded read of one open rollout. The cursor describes the descriptor
+/// as it was when opened, even if a writer appended during the read.
+pub(crate) struct RolloutRead {
+    pub(crate) lines: Vec<String>,
+    pub(crate) trailing: Option<String>,
+    pub(crate) cursor: FileCursor,
+    pub(crate) prefix: RangeSamples,
+    pub(crate) was_reset: bool,
+    #[cfg(test)]
+    pub(crate) bytes_parsed: u64,
     complete: bool,
 }
 
-/// Read one rollout file's lines. **The whole file-open surface of this
-/// module** (see the module doc's "Security" section): it refuses any path
-/// [`is_rollout_path`] does not accept, so no credential-bearing sibling of
-/// the `sessions/` tree can be opened even by a caller that constructed a path
-/// by hand.
+/// Read one rollout file's lines starting from `offset`. **The whole file-open
+/// surface of this module** (see the module doc's "Security" section): it
+/// refuses any path [`is_rollout_path`] does not accept, so no
+/// credential-bearing sibling of the `sessions/` tree can be opened even by a
+/// caller that constructed a path by hand.
 ///
 /// `None` when the path is not an authorized rollout or cannot be opened.
 ///
-/// `max_bytes` is a ceiling on what is held in memory: at most
-/// `max_bytes + 1` bytes are read, and a file larger than `max_bytes` yields
-/// `None`, so a rollout that grew past a caller's size check between its
-/// `stat` and this read is still never loaded whole. `u64::MAX` is no ceiling
-/// (the usage path, which streams one file at a time).
-fn read_rollout(codex_home: &Path, path: &Path, max_bytes: u64) -> Option<RolloutRead> {
+/// `max_bytes` caps the size of the open file. Reading through that size
+/// leaves any concurrent append for the next pass.
+fn read_rollout(
+    codex_home: &Path,
+    path: &Path,
+    offset: u64,
+    expected_prefix: Option<RangeSamples>,
+    max_bytes: u64,
+) -> Option<RolloutRead> {
     if !is_rollout_path(codex_home, path) {
         return None;
     }
-    let mut reader = BufReader::new(File::open(path).ok()?.take(max_bytes.saturating_add(1)));
-    let mut complete = true;
-    let lines = reader
-        .by_ref()
-        .lines()
-        .map_while(|line| match line {
-            Ok(line) => Some(line),
-            Err(_) => {
-                complete = false;
-                None
-            }
-        })
-        .collect();
-    if max_bytes != u64::MAX && reader.into_inner().limit() == 0 {
-        // `max_bytes + 1` bytes were read: the file is over the ceiling.
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    read_open_rollout(file, meta, offset, expected_prefix, max_bytes)
+}
+
+fn read_open_rollout(
+    mut file: File,
+    meta: std::fs::Metadata,
+    offset: u64,
+    expected_prefix: Option<RangeSamples>,
+    max_bytes: u64,
+) -> Option<RolloutRead> {
+    if meta.len() > max_bytes {
         return None;
     }
-    Some(RolloutRead { lines, complete })
+    let (start_offset, mut samples) = match expected_prefix {
+        Some(samples)
+            if offset > 0 && offset <= meta.len() && samples.matches(&mut file, offset).ok()? =>
+        {
+            (offset, samples)
+        }
+        _ => {
+            file.rewind().ok()?;
+            (0, RangeSamples::default())
+        }
+    };
+    let length = meta.len() - start_offset;
+    let mut reader = BufReader::new(file.take(length));
+    let mut lines = Vec::new();
+    let mut trailing = None;
+    let mut complete = true;
+    let mut position = start_offset;
+    let mut bytes_read = 0u64;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes_read += n as u64;
+                let ends_with_newline = buf.last() == Some(&b'\n');
+                let trimmed_len = if ends_with_newline {
+                    let len = buf.len() - 1;
+                    if len > 0 && buf[len - 1] == b'\r' {
+                        len - 1
+                    } else {
+                        len
+                    }
+                } else {
+                    buf.len()
+                };
+                match std::str::from_utf8(&buf[..trimmed_len]) {
+                    Ok(line) => {
+                        if ends_with_newline {
+                            position += n as u64;
+                            samples.extend(&buf);
+                            lines.push(line.to_string());
+                        } else {
+                            trailing = Some(line.to_string());
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            Err(_) => {
+                complete = false;
+                break;
+            }
+        }
+    }
+    if complete && bytes_read != length {
+        // A truncation raced the read. Retry from fresh metadata next time.
+        return None;
+    }
+    Some(RolloutRead {
+        lines,
+        trailing,
+        cursor: FileCursor::from_meta(position, &meta),
+        prefix: samples,
+        was_reset: start_offset == 0,
+        #[cfg(test)]
+        bytes_parsed: bytes_read,
+        complete,
+    })
 }
 
 /// One authorized rollout path, paired with the home whose
@@ -584,7 +667,24 @@ impl RolloutPath {
     /// `max_bytes`.
     #[must_use]
     pub fn read_capped(&self, max_bytes: u64) -> Option<Vec<String>> {
-        read_rollout(&self.home, &self.path, max_bytes).map(|read| read.lines)
+        read_rollout(&self.home, &self.path, 0, None, max_bytes).map(|mut read| {
+            if let Some(trailing) = read.trailing {
+                read.lines.push(trailing);
+            }
+            read.lines
+        })
+    }
+
+    /// Incrementally read bytes appended from `offset` through [`read_rollout`]'s
+    /// guard, enforcing `max_bytes` against total file size.
+    #[must_use]
+    pub(crate) fn read_capped_from(
+        &self,
+        offset: u64,
+        expected_prefix: Option<RangeSamples>,
+        max_bytes: u64,
+    ) -> Option<RolloutRead> {
+        read_rollout(&self.home, &self.path, offset, expected_prefix, max_bytes)
     }
 }
 
@@ -633,34 +733,38 @@ struct FoldedRollout {
     rows: Vec<CodexSessionUsage>,
 }
 
-fn fold_rollout_selected(
-    lines: &[String],
-    filter: &SessionFilter,
-    window: Option<(DateTime<Utc>, DateTime<Utc>)>,
-) -> FoldedRollout {
-    let mut directory: Option<String> = None;
-    let mut provider: Option<String> = None;
-    let mut session_id: Option<String> = None;
-    let mut created_at: Option<DateTime<Utc>> = None;
-    let mut model: Option<String> = None;
-    let mut previous = Counters::default();
-    let mut by_model: BTreeMap<String, Counters> = BTreeMap::new();
-    let mut discarded = false;
+/// Incremental per-rollout folding state, independent of `filter` and
+/// `window`, so a rollout file's lines can be folded once and appended to on
+/// subsequent passes as new lines arrive.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RolloutFoldState {
+    pub(crate) directory: Option<String>,
+    provider: Option<String>,
+    pub(crate) session_id: Option<String>,
+    created_at: Option<DateTime<Utc>>,
+    model: Option<String>,
+    previous: Counters,
+    by_model: BTreeMap<String, Counters>,
+    discarded: bool,
+    incomplete: bool,
+}
 
-    for line in lines {
+impl RolloutFoldState {
+    /// Fold one raw JSONL line into this rollout's running state.
+    pub(crate) fn fold_line(&mut self, line: &str) {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            discarded |= !line.trim().is_empty();
-            continue;
+            self.discarded |= !line.trim().is_empty();
+            return;
         };
         let payload = value.get("payload");
         match value.get("type").and_then(serde_json::Value::as_str) {
             Some("session_meta") => {
-                let Some(payload) = payload else { continue };
-                directory = string_field(payload, "cwd");
-                provider = string_field(payload, "model_provider");
-                session_id =
+                let Some(payload) = payload else { return };
+                self.directory = string_field(payload, "cwd");
+                self.provider = string_field(payload, "model_provider");
+                self.session_id =
                     string_field(payload, "session_id").or_else(|| string_field(payload, "id"));
-                created_at = string_field(payload, "timestamp")
+                self.created_at = string_field(payload, "timestamp")
                     .or_else(|| string_field(&value, "timestamp"))
                     .and_then(|ts| parse_instant(&ts));
             }
@@ -670,13 +774,13 @@ fn fold_rollout_selected(
             // guess.
             Some("turn_context") => {
                 if let Some(next) = payload.and_then(|p| string_field(p, "model")) {
-                    model = Some(next);
+                    self.model = Some(next);
                 }
             }
             Some("event_msg") => {
-                let Some(payload) = payload else { continue };
+                let Some(payload) = payload else { return };
                 if payload.get("type").and_then(serde_json::Value::as_str) != Some("token_count") {
-                    continue;
+                    return;
                 }
                 // `info: null` is Codex's own "no usage on this turn" — a
                 // reading of silence, so it advances nothing.
@@ -685,16 +789,16 @@ fn fold_rollout_selected(
                     .and_then(|info| info.get("total_token_usage"))
                     .and_then(Counters::from_total_usage)
                 else {
-                    continue;
+                    return;
                 };
-                let delta = previous.delta(current);
-                previous = current;
+                let delta = self.previous.delta(current);
+                self.previous = current;
                 // Never guess a model name: usage observed before any
                 // `turn_context` named a model is unattributable and dropped.
-                let Some(model) = model.as_ref() else {
-                    continue;
+                let Some(model) = self.model.as_ref() else {
+                    return;
                 };
-                let entry = by_model.entry(model.clone()).or_default();
+                let entry = self.by_model.entry(model.clone()).or_default();
                 entry.input += delta.input;
                 entry.cached_input += delta.cached_input;
                 entry.cache_write += delta.cache_write;
@@ -704,61 +808,212 @@ fn fold_rollout_selected(
         }
     }
 
-    let Some(directory) = directory else {
-        return FoldedRollout {
-            selected: false,
-            discarded,
-            rows: Vec::new(),
-        };
-    };
-    if !filter.matches(&directory, session_id.as_deref()) {
-        return FoldedRollout {
-            selected: false,
-            discarded,
-            rows: Vec::new(),
-        };
-    }
-    // `session_meta.timestamp` is present in every observed rollout; one
-    // without a decodable instant is unattributable to a window, so it is
-    // dropped rather than assumed to be inside it.
-    let Some(created_at) = created_at else {
-        return FoldedRollout {
-            selected: false,
-            discarded,
-            rows: Vec::new(),
-        };
-    };
-    if let Some((start, end)) = window {
-        if created_at < start || created_at > end {
+    /// Project this rollout's folded state against `filter` and `window`.
+    fn select(
+        &self,
+        filter: &SessionFilter,
+        window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    ) -> FoldedRollout {
+        let Some(directory) = self.directory.as_ref() else {
             return FoldedRollout {
                 selected: false,
-                discarded,
+                discarded: self.discarded,
+                rows: Vec::new(),
+            };
+        };
+        if !filter.matches(directory, self.session_id.as_deref()) {
+            return FoldedRollout {
+                selected: false,
+                discarded: self.discarded,
                 rows: Vec::new(),
             };
         }
+        // `session_meta.timestamp` is present in every observed rollout; one
+        // without a decodable instant is unattributable to a window, so it is
+        // dropped rather than assumed to be inside it.
+        let Some(created_at) = self.created_at else {
+            return FoldedRollout {
+                selected: false,
+                discarded: self.discarded,
+                rows: Vec::new(),
+            };
+        };
+        if let Some((start, end)) = window {
+            if created_at < start || created_at > end {
+                return FoldedRollout {
+                    selected: false,
+                    discarded: self.discarded,
+                    rows: Vec::new(),
+                };
+            }
+        }
+        FoldedRollout {
+            selected: true,
+            discarded: self.discarded,
+            rows: self
+                .by_model
+                .iter()
+                .map(|(model, counters)| CodexSessionUsage {
+                    model: model.clone(),
+                    provider: self.provider.clone(),
+                    directory: directory.clone(),
+                    session_id: self.session_id.clone(),
+                    created_at,
+                    // Keep Claude's DISJOINT vocabulary: Codex's `input_tokens`
+                    // includes its `cached_input_tokens`, so the cached part is moved
+                    // to `cache_read` rather than counted twice.
+                    input: counters.uncached_input(),
+                    cache_read: counters.cached_input,
+                    cache_write: counters.cache_write,
+                    output: counters.output,
+                })
+                .filter(|row| !row.is_empty())
+                .collect(),
+        }
     }
-    FoldedRollout {
-        selected: true,
-        discarded,
-        rows: by_model
-            .into_iter()
-            .map(|(model, counters)| CodexSessionUsage {
-                model,
-                provider: provider.clone(),
-                directory: directory.clone(),
-                session_id: session_id.clone(),
-                created_at,
-                // Keep Claude's DISJOINT vocabulary: Codex's `input_tokens`
-                // includes its `cached_input_tokens`, so the cached part is moved
-                // to `cache_read` rather than counted twice.
-                input: counters.uncached_input(),
-                cache_read: counters.cached_input,
-                cache_write: counters.cache_write,
-                output: counters.output,
-            })
-            .filter(|row| !row.is_empty())
-            .collect(),
+
+    /// Per-model usage rows for the rollout's own `cwd` (used by
+    /// `activity::codex_summary` without re-folding from byte 0).
+    pub(crate) fn rows_for_own_directory(&self) -> Vec<CodexSessionUsage> {
+        let Some(cwd) = self.directory.as_deref() else {
+            return Vec::new();
+        };
+        self.select(&SessionFilter::directories(&[cwd.into()]), None)
+            .rows
     }
+}
+
+fn fold_rollout_selected(
+    lines: &[String],
+    filter: &SessionFilter,
+    window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+) -> FoldedRollout {
+    let mut state = RolloutFoldState::default();
+    for line in lines {
+        state.fold_line(line);
+    }
+    state.select(filter, window)
+}
+
+/// Upper bound on cached rollout cursors kept in memory.
+const MAX_CACHED_ROLLOUTS: usize = 16_384;
+
+#[derive(Debug, Clone)]
+struct CachedRollout {
+    cursor: FileCursor,
+    prefix: RangeSamples,
+    state: RolloutFoldState,
+    trailing: Option<String>,
+}
+
+impl CachedRollout {
+    fn effective_state(&self) -> RolloutFoldState {
+        let mut state = self.state.clone();
+        if let Some(trailing) = self.trailing.as_deref() {
+            state.fold_line(trailing);
+        }
+        state
+    }
+}
+
+#[derive(Debug, Default)]
+struct RolloutCursorCache {
+    entries: HashMap<PathBuf, CachedRollout>,
+    #[cfg(test)]
+    opens: u64,
+    #[cfg(test)]
+    bytes_parsed: u64,
+}
+
+impl RolloutCursorCache {
+    fn evict_if_full(&mut self) {
+        if self.entries.len() <= MAX_CACHED_ROLLOUTS {
+            return;
+        }
+        let target = MAX_CACHED_ROLLOUTS / 2;
+        let mut by_age: Vec<(Option<std::time::SystemTime>, PathBuf)> = self
+            .entries
+            .iter()
+            .map(|(k, v)| (v.cursor.mtime, k.clone()))
+            .collect();
+        by_age.sort_by_key(|(mtime, _)| *mtime);
+        let drop_count = self.entries.len().saturating_sub(target);
+        for (_, key) in by_age.into_iter().take(drop_count) {
+            self.entries.remove(&key);
+        }
+    }
+}
+
+static ROLLOUT_CACHE: OnceLock<Mutex<RolloutCursorCache>> = OnceLock::new();
+
+fn rollout_cache() -> &'static Mutex<RolloutCursorCache> {
+    ROLLOUT_CACHE.get_or_init(|| Mutex::new(RolloutCursorCache::default()))
+}
+
+/// Read and incrementally fold one rollout through the process-global
+/// [`FileCursor`] cache: unchanged files are never opened. On growth the cached fold
+/// is reused only after checking samples at both ends of its consumed prefix, then only the suffix is parsed.
+fn read_cached_rollout(codex_home: &Path, path: &Path) -> Option<RolloutFoldState> {
+    read_cached_rollout_in(rollout_cache(), codex_home, path)
+}
+
+fn read_cached_rollout_in(
+    cache_mutex: &Mutex<RolloutCursorCache>,
+    codex_home: &Path,
+    path: &Path,
+) -> Option<RolloutFoldState> {
+    if !is_rollout_path(codex_home, path) {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+
+    let prior = {
+        let cache = cache_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = cache.entries.get(&key);
+        if let Some(old) = entry {
+            if old.cursor.classify(&meta) == CursorAction::Unchanged {
+                return Some(old.effective_state());
+            }
+        }
+        entry.cloned()
+    };
+    let previous_cursor = prior.as_ref().map(|p| p.cursor);
+    let resume = prior.filter(|p| matches!(p.cursor.classify(&meta), CursorAction::Append(_)));
+    let offset = resume.as_ref().map_or(0, |p| p.cursor.offset);
+    let prefix = resume.as_ref().map(|p| p.prefix.clone());
+    let read = read_rollout(codex_home, path, offset, prefix, u64::MAX)?;
+    let mut state = resume
+        .filter(|_| !read.was_reset)
+        .map(|p| p.state)
+        .unwrap_or_default();
+    for line in &read.lines {
+        state.fold_line(line);
+    }
+    // A bad or incomplete line was left at the resume offset and just retried.
+    state.incomplete = !read.complete;
+    let entry = CachedRollout {
+        cursor: read.cursor,
+        prefix: read.prefix,
+        state,
+        trailing: read.trailing,
+    };
+    let result = entry.effective_state();
+    let mut cache = cache_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(test)]
+    {
+        cache.opens += 1;
+        cache.bytes_parsed += read.bytes_parsed;
+    }
+    if cache.entries.get(&key).map(|p| p.cursor) == previous_cursor {
+        cache.entries.insert(key, entry);
+        cache.evict_if_full();
+    }
+    Some(result)
 }
 
 /// A non-empty, trimmed string field, or `None` — the "omit rather than guess"
@@ -798,8 +1053,8 @@ pub fn sessions(
     let mut all: Vec<CodexSessionUsage> = discover_home_rollouts(home, window)
         .0
         .into_iter()
-        .filter_map(|(root, path)| read_rollout(&root, &path, u64::MAX))
-        .flat_map(|read| fold_rollout(&read.lines, filter, window))
+        .filter_map(|(root, path)| read_cached_rollout(&root, &path))
+        .flat_map(|state| state.select(filter, window).rows)
         .collect();
     all.sort_by(|a, b| {
         a.created_at
@@ -883,12 +1138,13 @@ pub fn lookup_ids(
     let (candidates, walk_incomplete) = discover_home_rollouts(home, Some(window));
     read_incomplete |= walk_incomplete;
     for (root, path) in candidates {
-        let Some(read) = read_rollout(&root, &path, u64::MAX).filter(|read| read.complete) else {
+        let Some(state) = read_cached_rollout(&root, &path).filter(|state| !state.incomplete)
+        else {
             read_incomplete = true;
             continue;
         };
         read_any = true;
-        let folded = fold_rollout_selected(&read.lines, &filter, Some(window));
+        let folded = state.select(&filter, Some(window));
         selected |= folded.selected;
         read_incomplete |= folded.discarded;
         rows.extend(folded.rows);

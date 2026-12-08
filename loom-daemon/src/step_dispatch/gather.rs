@@ -881,8 +881,14 @@ fn marker_cache() -> &'static Mutex<MarkerCache> {
 
 /// The hold markers of the `loom:blocked` PRs among `rows`, from their
 /// trusted comments, cached per update time and comment count, and how many reads that
-/// took (`loom.discovery.live_reads.markers`, #12317).
-fn pull_markers(slug: &str, root: &Path, rows: &[RestIssue]) -> (HashMap<u32, PullMarkers>, u64) {
+/// took (`loom.discovery.live_reads.markers`, #12317). `thrash_heads` is the
+/// multi-reviewer thrash bound's streak length (#17167).
+fn pull_markers(
+    slug: &str,
+    root: &Path,
+    rows: &[RestIssue],
+    thrash_heads: usize,
+) -> (HashMap<u32, PullMarkers>, u64) {
     let mut out = HashMap::new();
     let mut reads = 0usize;
     let cache = || {
@@ -923,10 +929,11 @@ fn pull_markers(slug: &str, root: &Path, rows: &[RestIssue]) -> (HashMap<u32, Pu
         ) else {
             continue;
         };
-        let markers = PullMarkers::from_trusted(
+        let markers = PullMarkers::from_trusted_bounded(
             &TrustedComments::filtered(&policy, trusted),
             slug,
             row.number,
+            thrash_heads,
         );
         cache().insert(key, (row.updated_at.clone(), row.comments, markers.clone()));
         out.insert(row.number, markers);
@@ -1199,7 +1206,9 @@ pub fn list(
         .ok_or_else(|| anyhow::anyhow!("open-PR listing unavailable"));
     let (pulls, pulls_complete) = pulls_or_last_good(&slug, pull_listing);
     let full: HashMap<u32, RestPull> = pulls.into_iter().map(|p| (p.number, p)).collect();
-    let (markers, marker_reads) = pull_markers(&slug, root, &rows);
+    // #17167: the thrash bound's streak length, read once per gather.
+    let thrash_heads = crate::hyperparams::review_thrash_heads(root);
+    let (markers, marker_reads) = pull_markers(&slug, root, &rows, thrash_heads);
     let mut pulls: Vec<PullInput> = rows
         .iter()
         .filter(|r| r.is_pull_request)
@@ -1395,6 +1404,16 @@ pub fn list(
         main_red,
         stale_listing,
     );
+    // #17167: the cap record of a held PR at the multi-reviewer thrash
+    // bound. The bound itself already kept Doctor out of this tick's
+    // classification; the record is what parks the PR for the operator.
+    let thrash_records =
+        super::review_thrash::tick(&slug, root, Path::new(&gh_bin), &rows, &markers, stale_listing);
+    if thrash_records > 0 {
+        log::debug!(
+            "work_finder: {slug}: {thrash_records} cap record(s) posted at the review thrash bound"
+        );
+    }
     snapshot.note_live_reads(
         landed_reads,
         marker_reads + backstop_reads.get() + u64::try_from(hold_reads).unwrap_or(u64::MAX),
