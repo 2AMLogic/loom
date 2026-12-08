@@ -30,6 +30,15 @@
 //! (`loom.daemon.threads`) and
 //! [`crate::telemetry::kinds::host_status::HostStatusRecord::user_slice_tasks`]
 //! (`loom.host.user_slice_tasks`).
+//!
+//! Three counters of the cgroup the daemon itself runs in (#17325) ride beside
+//! them as well, exported as read and unfiltered like the task counts:
+//! [`crate::telemetry::kinds::host_status::HostStatusRecord::daemon_unit_pids_current`]
+//! (`loom.daemon.unit_pids_current`),
+//! [`crate::telemetry::kinds::host_status::HostStatusRecord::daemon_unit_pids_max`]
+//! (`loom.daemon.unit_pids_max`) and
+//! [`crate::telemetry::kinds::host_status::HostStatusRecord::daemon_unit_pids_events_max`]
+//! (`loom.daemon.unit_pids_events_max`).
 
 use std::collections::BTreeMap;
 

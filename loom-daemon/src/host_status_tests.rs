@@ -526,8 +526,9 @@ fn own_cgroup_path_is_the_v2_entry_and_only_a_plain_descending_path() {
     );
     // Pure v1: no entry, so nothing to read.
     assert_eq!(parse_own_cgroup_path("4:pids:/foo\n"), None);
-    // A private cgroup namespace shows its own root as `/`: that is the mount
-    // itself (which has no `pids.*` files, so the reads below stay absent).
+    // A private cgroup namespace shows its own root as `/`: the empty path,
+    // which joins to the root of the mount — whichever cgroup the runtime
+    // mounted there (`daemon_unit_pids`).
     assert_eq!(parse_own_cgroup_path("0::/\n"), Some(PathBuf::new()));
     // A cgroup outside the namespace root is spelled with `..`: it cannot be
     // joined to the mount, so it is not guessed at.

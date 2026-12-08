@@ -871,9 +871,15 @@ pub fn read_cgroup_pids(dir: &Path) -> CgroupPids {
 /// The counters of the cgroup this daemon runs in — the unit cgroup that
 /// refuses its threads, agent subtrees included — resolved from
 /// `/proc/self/cgroup` under the cgroup v2 mount. All absent when the platform
-/// has no cgroup v2, or the path cannot be resolved under the mount (a
-/// container whose cgroup namespace root is the mount root resolves to that
-/// root cgroup, which has no `pids.*` files): never `0`.
+/// has no cgroup v2, or the path cannot be resolved under the mount: never
+/// `0`. The `0::` path is relative to the cgroup namespace's root, so a
+/// process at that root sees `0::/`, which joins to the root of the mount.
+/// Which cgroup that is depends on what is mounted there, not on the
+/// namespace: a runtime that mounts the container's own cgroup at
+/// `/sys/fs/cgroup` (`docker --cgroupns=private`) makes it that cgroup, with
+/// every counter present (measured); a namespace entered without such a mount
+/// (`unshare -C` alone) leaves the real root cgroup there, which has no
+/// `pids.*` files, so all three are absent (measured).
 #[must_use]
 pub fn daemon_unit_pids() -> CgroupPids {
     #[cfg(target_os = "linux")]
