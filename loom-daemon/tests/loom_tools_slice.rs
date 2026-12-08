@@ -8,6 +8,7 @@
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const TOOLS: &str = env!("CARGO_BIN_EXE_loom-tools");
@@ -2655,6 +2656,18 @@ exec "$LOCAL_GH" "$@"
         .unwrap();
     }
 
+    /// Make the served number a PR, or an issue again. The reader answers
+    /// both from the same `state` (GitHub's `issues/N` does too); only the
+    /// broker tells them apart, and refuses a PR.
+    fn serve_pr(&self, pr: bool) {
+        let flag = self.state.with_extension("pr");
+        if pr {
+            std::fs::write(&flag, "").unwrap();
+        } else {
+            let _ = std::fs::remove_file(&flag);
+        }
+    }
+
     fn invoke(&self, args: &[&str], stdin: Option<&str>, env: &[(&str, &str)]) -> Output {
         let mut c = base(TOOLS, &self.home, &self.cwd);
         c.env("LOOM_MODE", "fleet")
@@ -2744,20 +2757,46 @@ fn unrelated_text(body: &str) -> String {
         .join("\n")
 }
 
+/// The broker's one error shape (2am#9336): `{error, detail, status,
+/// request_id}`, as the scripted broker answers a refusal before any write.
+fn broker_refusal(status: u16, code: &str, detail: &str) -> (u16, String) {
+    (
+        status,
+        serde_json::json!({
+            "error": code,
+            "detail": detail,
+            "status": status,
+            "request_id": "7d0e9f5a-1446-4000-8000-000000000001",
+        })
+        .to_string(),
+    )
+}
+
 /// The scripted broker's `apply_marker_edit` (#14464), checking what the
-/// scoped operation checks before its first mutation — every label is a
-/// `loom:` label, and the body's non-marker text is unchanged — then applying
-/// the edit to the served issue exactly as asked and answering with the
-/// read-back. A failed check answers 403 with nothing applied; any other
-/// operation is a 404, as the real broker answers an operation it lacks.
-fn marker_edit(state: std::path::PathBuf) -> fleet_route::Answer {
+/// scoped operation checks before its first mutation — the target is an
+/// issue (a PR is refused: the ruling grants existing issues only), every
+/// label is a `loom:` label, and the body's non-marker text is unchanged —
+/// then applying the edit to the served issue exactly as asked and answering
+/// with the read-back. A failed check answers the broker's error shape with
+/// nothing applied; any other operation is a 404, as the real broker answers
+/// an operation it lacks. While `fail_after_body` is set, the body is written
+/// and the edit then answers the 502 the real broker answers when a label
+/// write fails: `applied` names the steps it confirmed.
+fn marker_edit_with(
+    state: std::path::PathBuf,
+    fail_after_body: Arc<AtomicBool>,
+) -> fleet_route::Answer {
     Arc::new(move |path, request| {
         if path != "/v1/apply_marker_edit" {
             return (404, r#"{"error":"unknown_op"}"#.to_owned());
         }
-        let refused = |code: &str, message: &str| {
-            (403, serde_json::json!({ "error": code, "message": message }).to_string())
-        };
+        if state.with_extension("pr").exists() {
+            return broker_refusal(
+                403,
+                "pr_target_rejected",
+                "acme/widgets#7 is a pull request; v1 writes to issues only",
+            );
+        }
         let strings = |key: &str| -> Vec<String> {
             request[key]
                 .as_array()
@@ -2768,7 +2807,11 @@ fn marker_edit(state: std::path::PathBuf) -> fleet_route::Answer {
         };
         let (add, remove) = (strings("add_labels"), strings("remove_labels"));
         if let Some(label) = add.iter().chain(&remove).find(|l| !l.starts_with("loom:")) {
-            return refused("label_refused", &format!("{label} is not a loom: label"));
+            return broker_refusal(
+                403,
+                "label_refused",
+                &format!("{label} is not a loom: label; a marker edit carries loom: labels only"),
+            );
         }
         let served: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
@@ -2776,9 +2819,11 @@ fn marker_edit(state: std::path::PathBuf) -> fleet_route::Answer {
         let mut body = before.clone();
         if let Some(requested) = request["body"].as_str() {
             if unrelated_text(requested) != unrelated_text(&before) {
-                return refused(
+                return broker_refusal(
+                    403,
                     "body_out_of_scope",
-                    "the edit changes text outside the park and decision markers",
+                    "acme/widgets#7: the edit changes text outside park-record and decision \
+                     marker blocks (protected line 1)",
                 );
             }
             body = requested.to_owned();
@@ -2789,6 +2834,31 @@ fn marker_edit(state: std::path::PathBuf) -> fleet_route::Answer {
             .iter()
             .map(|l| l["name"].as_str().unwrap().to_owned())
             .collect();
+        let store = |body: &str, labels: &[String]| {
+            std::fs::write(
+                &state,
+                serde_json::json!({
+                    "body": body,
+                    "labels": labels.iter().map(|l| serde_json::json!({ "name": l })).collect::<Vec<_>>(),
+                    "state": "open",
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        if fail_after_body.load(Ordering::SeqCst) && (!add.is_empty() || !remove.is_empty()) {
+            store(&body, &labels);
+            return (
+                502,
+                serde_json::json!({
+                    "error": "partially_applied",
+                    "status": 502,
+                    "request_id": "7d0e9f5a-1446-4000-8000-000000000002",
+                    "applied": { "body": body != before, "labels_added": [], "labels_removed": [] },
+                })
+                .to_string(),
+            );
+        }
         let mut added = Vec::new();
         for label in add {
             if !labels.contains(&label) {
@@ -2803,16 +2873,7 @@ fn marker_edit(state: std::path::PathBuf) -> fleet_route::Answer {
                 removed.push(label);
             }
         }
-        std::fs::write(
-            &state,
-            serde_json::json!({
-                "body": body,
-                "labels": labels.iter().map(|l| serde_json::json!({ "name": l })).collect::<Vec<_>>(),
-                "state": "open",
-            })
-            .to_string(),
-        )
-        .unwrap();
+        store(&body, &labels);
         (
             200,
             serde_json::json!({
@@ -2825,6 +2886,19 @@ fn marker_edit(state: std::path::PathBuf) -> fleet_route::Answer {
             .to_string(),
         )
     })
+}
+
+fn marker_edit(state: std::path::PathBuf) -> fleet_route::Answer {
+    marker_edit_with(state, Arc::new(AtomicBool::new(false)))
+}
+
+/// A scripted broker that writes the body of every edit and then fails
+/// before its first label, until the flag is cleared.
+fn marker_edit_failing_after_body(
+    state: std::path::PathBuf,
+) -> (fleet_route::Answer, Arc<AtomicBool>) {
+    let fail = Arc::new(AtomicBool::new(true));
+    (marker_edit_with(state, Arc::clone(&fail)), Arc::clone(&fail))
 }
 
 const PARK_APPLY: &[&str] = &[
@@ -3107,8 +3181,13 @@ fn fleet_park_and_decision_edits_go_through_the_scoped_broker() {
     assert_eq!(labels, vec!["loom:operator".to_owned()]);
     route.assert_no_local_write();
 
-    // A PR target is the same operation on the PR's number.
+    // A PR target has no fleet route: the operation is for existing issues
+    // (the ruling of 2026-12-06). The broker is the one that knows what the
+    // number is, refuses it before any write and says why in its own words,
+    // and nothing reaches a local writer.
     route.serve("Some report.", &[]);
+    route.serve_pr(true);
+    let initial = std::fs::read_to_string(&route.state).unwrap();
     let out = route.invoke(
         &[
             "park-record",
@@ -3123,11 +3202,22 @@ fn fleet_park_and_decision_edits_go_through_the_scoped_broker() {
         None,
         &env,
     );
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{err}");
+    assert!(
+        err.contains(
+            "park-record apply: the fleet write to #7 failed: fleet broker refused (403 \
+             pr_target_rejected): acme/widgets#7 is a pull request; v1 writes to issues only"
+        ),
+        "{err}"
+    );
     let calls = broker.calls();
     assert_eq!(calls.len(), 4, "{calls:?}");
     assert_eq!(calls[3].body["number"], 7);
     assert_eq!(calls[3].body["repo"], "acme/widgets");
+    assert_eq!(std::fs::read_to_string(&route.state).unwrap(), initial);
+    route.assert_no_local_write();
+    route.serve_pr(false);
 
     // Without --repo the edit names the repository its unqualified read
     // lands on: the checkout's origin.
@@ -3161,19 +3251,25 @@ fn fleet_park_and_decision_edits_go_through_the_scoped_broker() {
 /// Fail closed, no fallback: a broker refusal, a broker error and an
 /// unreachable broker each fail the edit with its forge exit, leave the
 /// target exactly as it was, make no second attempt, and never turn to the
-/// local credential. A target the reader cannot serve is never sent either.
+/// local credential. The broker's reason reaches stderr as it worded it. A
+/// target the reader cannot serve is never sent either.
 #[test]
 fn fleet_broker_failure_leaves_the_target_untouched_with_no_local_fallback() {
     for (status, answer, expect) in [
         (
             403,
-            r#"{"error":"label_refused","message":"codex-pilot is not a loom: label"}"#,
-            "fleet broker refused (403 label_refused)",
+            r#"{"error":"label_not_found","detail":"loom:never-defined is not a label of acme/widgets; sync the repository's labels, then re-apply","status":403,"request_id":"7d0e9f5a-1446-4000-8000-000000000003"}"#,
+            "fleet broker refused (403 label_not_found): loom:never-defined is not a label of acme/widgets; sync the repository's labels, then re-apply",
+        ),
+        (
+            409,
+            r#"{"error":"marker_edit_conflict","detail":"the issue body changed since this edit; read the current issue and compose a new edit","status":409,"request_id":"7d0e9f5a-1446-4000-8000-000000000004"}"#,
+            "fleet broker refused (409 marker_edit_conflict): the issue body changed since this edit; read the current issue and compose a new edit",
         ),
         (
             502,
-            r#"{"error":"github_error","status":502}"#,
-            "fleet broker refused (502 github_error)",
+            r#"{"error":"github_error","status":502,"request_id":"7d0e9f5a-1446-4000-8000-000000000005"}"#,
+            "fleet broker refused (502 github_error); the broker kept its reason for its log, under request_id 7d0e9f5a-1446-4000-8000-000000000005",
         ),
         (200, "not json at all", "fleet broker answer unreadable"),
     ] {
@@ -3189,9 +3285,9 @@ fn fleet_broker_failure_leaves_the_target_untouched_with_no_local_fallback() {
         let env = route.broker_env(&broker);
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         for (args, stdin, failed) in [
-            (PARK_APPLY, None, "the fleet write to #7 failed"),
-            (RETRACT, None, "park-record retract: body write to #7 failed"),
-            (DECIDE, Some(DECISION), "the fleet write to #7 failed"),
+            (PARK_APPLY, None, "park-record apply: the fleet write to #7 failed: "),
+            (RETRACT, None, "park-record retract: the fleet write to #7 failed: "),
+            (DECIDE, Some(DECISION), "operator-decision: the fleet write to #7 failed: "),
         ] {
             let _ = std::fs::remove_file(&route.reader_log);
             let out = route.invoke(args, stdin, &env);
@@ -3263,6 +3359,71 @@ fn fleet_broker_failure_leaves_the_target_untouched_with_no_local_fallback() {
     assert_eq!(out.status.code(), Some(4), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(broker.calls().is_empty());
     assert_eq!(std::fs::read_to_string(&route.state).unwrap(), initial);
+    route.assert_no_local_write();
+}
+
+/// The one broker failure that follows a write (2am#9336): the body landed
+/// and a label write did not. The command fails with its forge exit, says
+/// exactly what the broker confirmed on the issue and how to finish, writes
+/// nothing itself, and a re-run — which composes from a fresh read — sends
+/// only what is left of the edit.
+#[test]
+fn fleet_marker_edit_that_failed_after_the_body_names_what_landed_and_a_rerun_finishes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let route = FleetRoute::new(tmp.path(), "Some report.");
+    route.serve("Some report.", &["loom:building"]);
+    let (answer, fail) = marker_edit_failing_after_body(route.state.clone());
+    let broker = fleet_route::BrokerFake::start(answer);
+    let env = route.broker_env(&broker);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    // The body is on the issue; no label moved; the command wrote nothing.
+    let out = route.invoke(PARK_APPLY, None, &env);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{err}");
+    assert!(
+        err.contains(
+            "park-record apply: the fleet write to #7 failed: fleet broker refused (502 \
+             partially_applied); the broker kept its reason for its log, under request_id \
+             7d0e9f5a-1446-4000-8000-000000000002; confirmed on the issue before the failure: \
+             body written, labels added [], labels removed []; re-run the command to finish \
+             the edit"
+        ),
+        "{err}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).is_empty(),
+        "a failed edit reports nothing as applied: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let (landed, labels) = route.served();
+    assert!(
+        landed.contains("<!-- loom:park Blocked by: (unstated) by=builder at="),
+        "the body the broker confirmed is on the issue: {landed}"
+    );
+    assert_eq!(labels, vec!["loom:building".to_owned()], "no label was written");
+    assert_eq!(broker.calls().len(), 1, "no retry from the client");
+    route.assert_no_local_write();
+
+    // The broker is whole again: the re-run reads the issue as it is, finds
+    // the record already there, and sends only the labels that are left.
+    fail.store(false, Ordering::SeqCst);
+    let out = route.invoke(PARK_APPLY, None, &env);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        stdout.contains("APPLIED=true\nNUMBER=7\nBODY_CHANGED=false\nLABELS_ADD=loom:blocked\nLABELS_REMOVE=loom:building\n"),
+        "{stdout}"
+    );
+    let calls = broker.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let request = &calls[1].body;
+    assert!(request["body"].is_null(), "the body is already in place: {request}");
+    assert_eq!(request["add_labels"], serde_json::json!(["loom:blocked"]));
+    assert_eq!(request["remove_labels"], serde_json::json!(["loom:building"]));
+    let (finished, labels) = route.served();
+    assert_eq!(finished, landed, "the re-run left the body alone");
+    assert_eq!(labels, vec!["loom:blocked".to_owned()]);
     route.assert_no_local_write();
 }
 
