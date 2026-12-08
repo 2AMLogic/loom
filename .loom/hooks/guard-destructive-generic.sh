@@ -2675,9 +2675,12 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # comments that merely mention a disguised cd (`echo "c''d x"`) stay inert.
 #
 # Scope (documented, deliberately NOT a general shell interpreter): popd,
-# eval/source, functions or aliases defined in the same command, cd inside a
-# case arm, and short-circuit control flow (`false && cd /tmp; ...`) are not
-# modelled by these trackers (repo#601). extract_write_targets() keeps its own
+# eval, aliases defined in the same command, cd inside a case arm, and
+# short-circuit control flow (`false && cd /tmp; ...`) are not modelled by
+# these trackers (repo#601). A function defined in the same command and the
+# dot / source builtins are not followed either, but they are never skipped:
+# a call to such a function, or a source, classifies the cwd as unknown
+# (#17305, cdw_fn_class), so a later relative write fails closed. extract_write_targets() keeps its own
 # #12082 subshell/pushd tracking and strips a leading `(` / `{ ` before it
 # calls this recognizer, so a grouped cd it already tracks stays tracked.
 #
@@ -2735,6 +2738,36 @@ function cmdword_static(tok,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C) {
     if (in_s || in_d) { CMDW_UNKNOWN = 1; return "" }
     return out
 }
+# cdw_fn_class(toks, m, j, cls) -- the non-cd half of cd_word_class() (#17305),
+# for the command word cls found at toks[j]. Bash runs the body of a function
+# and the contents of a sourced file in the PARENT shell, so a cd inside them
+# moves the real cwd while this static scan sees neither body:
+#   f() { cd ~; }; f      f () {..}   function f {..}   function f() {..}
+#   . ./s.sh   source ./s.sh
+# A definition records its name in cdw_fn[] and is not itself a directory
+# change. A call to a name defined EARLIER in this command, and the dot /
+# source builtins, are "unknown" (fail closed: the body is not followed, so
+# the cwd after the call cannot be proven). Order matters, as it does in bash:
+# a call that precedes its definition runs nothing and stays "". The array is
+# per awk process, which is per scanned command.
+function cdw_fn_class(toks, m, j, cls,   name) {
+    if (cls == "." || cls == "source") return "unknown"
+    if (cls in cdw_fn) return "unknown"
+    name = ""
+    if (cls == "function") {
+        if (j < m) name = toks[j + 1]
+    } else if (cls ~ /^[^(]+\(\)$/) {
+        name = cls
+    } else if (j < m && toks[j + 1] ~ /^\(\)/) {
+        name = cls
+    }
+    if (name == "") return ""
+    sub(/\(\)$/, "", name)
+    name = cmdword_static(name)
+    CMDW_UNKNOWN = 0
+    if (name != "") cdw_fn[name] = 1
+    return ""
+}
 function cd_word_class(toks, m, start,   j, w, pre, cls) {
     CDW_IDX = 0
     pre = 0
@@ -2767,7 +2800,11 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
     if (index(w, "/") && w ~ /^"([^"$\\`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*"$/) return ""
     cls = cmdword_static(w)
     if (CMDW_UNKNOWN) return "unknown"
-    if (cls != "cd") return ""
+    # Functions defined in this command and sourced files (#17305): their body
+    # runs in the parent shell, and a cd inside it moves the real cwd. The
+    # body of a definition does not run, so a definition itself is not a
+    # directory change; it only records the name so a later call is unknown.
+    if (cls != "cd") return cdw_fn_class(toks, m, j, cls)
     if (pre) return "unknown"
     CDW_IDX = j
     return "cd"

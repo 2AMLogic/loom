@@ -317,6 +317,37 @@ assert_ask_tag stash-scope:unknown-cwd 'c$()d /tmp && git stash drop' "$PEER_WT1
 assert_ask_tag stash-scope:main-checkout "c''d $PEER_REPO && git stash drop" "$PEER_WT1"
 LOOM_FORCE_SCOPE=protected assert_ask_tag force-op:unknown-cwd 'c$()d /tmp && git push --force origin HEAD' "$PEER_WT1"
 
+echo -e "${YELLOW}--- repo#600 / #17305: a cd inside a function body or a sourced file ---${NC}"
+# Bash runs a function body and a sourced file in the PARENT shell, so a cd in
+# either moves the real cwd. The trackers see neither body, so a call to a
+# function defined earlier in the same command, and the dot / source builtins,
+# leave the cwd unknown. A definition alone, an inert read and a script run as
+# a child process do not.
+for _fn in \
+    "f() { cd $PEER_REPO; }; f && echo x > rel.txt" \
+    "f() { cd $PEER_REPO; }; f; echo x > rel.txt" \
+    "function f { cd $PEER_REPO; }; f && echo x > rel.txt" \
+    "f () { cd $PEER_REPO; }; f && echo x > rel.txt" \
+    "f()
+{ cd $PEER_REPO; }
+f && echo x > rel.txt" \
+    ". ./s.sh && echo x > rel.txt" \
+    "source ./s.sh && echo x > rel.txt"; do
+    assert_deny_reason_matches_env "#17305: ${_fn//$'\n'/ <newline> } then a relative write denies as unknown-cwd" \
+        "$PEER_PIN" "$_fn" 'repo#600' "$PEER_WT1"
+done
+assert_allow_env "#17305 control: a function definition alone, then a relative write, allows" \
+    "$PEER_PIN" "f() { cd $PEER_REPO; }; echo x > rel.txt" "$PEER_WT1"
+assert_allow_env "#17305 control: cat ./s.sh then a relative write allows (a read, not a source)" \
+    "$PEER_PIN" "cat ./s.sh && echo x > rel.txt" "$PEER_WT1"
+assert_allow_env "#17305 control: ./s.sh (a child process) then a relative write allows" \
+    "$PEER_PIN" "./s.sh && echo x > rel.txt" "$PEER_WT1"
+assert_allow_env "#17305 control: an ABSOLUTE cd after a function call replaces the unknown cwd (write lands in /tmp)" \
+    "$PEER_PIN" "f() { cd $PEER_REPO; }; f; cd /tmp; echo x > rel.txt" "$PEER_WT1"
+assert_ask_tag stash-scope:unknown-cwd "f() { cd /tmp; }; f && git stash drop" "$PEER_WT1"
+assert_ask_tag stash-scope:unknown-cwd ". ./s.sh && git stash drop" "$PEER_WT1"
+LOOM_FORCE_SCOPE=protected assert_ask_tag force-op:unknown-cwd 'f() { cd /tmp; }; f && git push --force origin HEAD' "$PEER_WT1"
+
 echo -e "${YELLOW}--- repo#600 review: redirections of a cd command, quoted newlines ---${NC}"
 # A cd command own redirections open in the directory it STARTS in, so they are
 # judged against the incoming cwd and the NEXT command against the new one.

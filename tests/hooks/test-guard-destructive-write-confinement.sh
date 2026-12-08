@@ -3354,6 +3354,67 @@ assert_allow "write-confinement (#16955): CWD=linked worktree, popd -n (empty st
     "popd -n; echo x > f.txt" "$WT_LINKED_DIR"
 
 rm -rf "$_C16955_OUT"
+
+# --- #17305: a cd inside a function body or a sourced file moves the cwd ---
+# Bash runs a function body and a sourced file in the PARENT shell, so a cd
+# inside them changes the real cwd while the trackers saw neither body: the
+# definition segment and the call segment both start with a word that is not
+# cd, and `.` / `source` classified as an ordinary command. A later RELATIVE
+# write was then judged against the worktree although it landed wherever the
+# cd had gone (`HOME` = the main checkout, `cd ~`). A call to a function defined
+# earlier in the same command, and the dot / source builtins, leave the cwd
+# unknown; the definition itself, a call that precedes it, an inert read of the
+# file (`cat ./s.sh`) and a script run as a program stay allowed.
+for _c17305_fn in \
+    'f() { cd ~; }; f && echo hi > defaults/evil.sh' \
+    'f() { cd ~; }; f; echo hi > defaults/evil.sh' \
+    'function f { cd ~; }; f && echo hi > defaults/evil.sh' \
+    'function f() { cd ~; }; f && echo hi > defaults/evil.sh' \
+    'f () { cd ~; }; f && echo hi > defaults/evil.sh' \
+    'f() { cd ~; }; "f" && echo hi > defaults/evil.sh' \
+    'f() { cd ~; }; X=1 f && echo hi > defaults/evil.sh' \
+    'f() { cd ~; }; if f; then echo hi > defaults/evil.sh; fi' \
+    'f() { cd ~; }; g() { f; }; g && echo hi > defaults/evil.sh' \
+    "f()
+{ cd ~; }
+f && echo hi > defaults/evil.sh" \
+    '. ./s.sh && echo hi > defaults/evil.sh' \
+    'source ./s.sh && echo hi > defaults/evil.sh' \
+    '. ./s.sh; echo hi > defaults/evil.sh' \
+    'builtin source ./s.sh && echo hi > defaults/evil.sh' \
+    'cd src && . ./s.sh && echo hi > defaults/evil.sh'; do
+    assert_deny_reason_matches "write-confinement (#17305): CWD=linked worktree, ${_c17305_fn//$'\n'/ <newline> } denies as unknown-cwd" \
+        "$_c17305_fn" 'repo#600' "$WT_LINKED_DIR"
+done
+# Only a RELATIVE target is judged against the cwd, so an absolute one keeps
+# its verdict after a function call or a source.
+assert_allow "write-confinement (#17305): f() { cd ~; }; f && echo hi > <worktree>/ok.txt allows (absolute target inside the worktree)" \
+    "f() { cd ~; }; f && echo hi > $WT_LINKED_DIR/ok.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17305): . ./s.sh && echo hi > /tmp target allows (absolute target)" \
+    ". ./s.sh && echo hi > /tmp/loom-test-$$-17305-abs.txt" "$WT_LINKED_DIR"
+# An absolute cd after the call replaces the unknown cwd, as for any unknown.
+assert_allow "write-confinement (#17305): f() { cd ~; }; f; cd <worktree>; echo hi > f.txt allows (an absolute cd re-establishes the cwd)" \
+    "f() { cd ~; }; f; cd \"$WT_LINKED_DIR\"; echo hi > f.txt" "$WT_LINKED_DIR"
+# Controls: nothing here changes the cwd.
+assert_allow "write-confinement (#17305 control): cat ./s.sh && echo hi > f.txt allows (a read, not a source)" \
+    "cat ./s.sh && echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17305 control): ./s.sh && echo hi > f.txt allows (a child process cannot move the parent cwd)" \
+    "./s.sh && echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17305 control): bash ./s.sh && echo hi > f.txt allows (a child process)" \
+    "bash ./s.sh && echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17305 control): echo . source && echo hi > f.txt allows (the words are arguments, not the command word)" \
+    "echo . source && echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17305 control): f() { cd ~; }; echo hi > f.txt allows (a definition alone runs nothing)" \
+    "f() { cd ~; }; echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17305 control): f && echo hi > f.txt; f() { cd ~; } allows (the call precedes the definition, so it runs nothing)" \
+    "f && echo hi > f.txt; f() { cd ~; }" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17305 control): f() { cd ~; }; echo f && echo hi > f.txt allows (the name is an argument, not the command word)" \
+    "f() { cd ~; }; echo f && echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17305 control): g() { :; }; f && echo hi > f.txt allows (f was never defined here)" \
+    "g() { :; }; f && echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#17305): isolation opted out -- an unknown cwd adds no deny" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" 'f() { cd ~; }; f && echo hi > defaults/evil.sh' "$WT_LINKED_DIR"
+
 # --- #17077: a subshell `(` that does not START its segment is pushed too ---
 # qsplit() cuts a command on `;`, `&`, `|` and newlines only, so bash opens a
 # subshell in the MIDDLE of a segment whenever a compound command introduces one
