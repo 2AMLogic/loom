@@ -12,7 +12,7 @@
 //! * "wired" means some command under the same event contains
 //!   `.loom/hooks/<name>` (and is not the machine-level `defaults/hooks/`
 //!   wrapper). A Repo Skills `.claude/skills/repo/hooks/…` path never matches;
-//! * a missing entry is appended in the launcher form ([`project_command`]),
+//! * a missing entry is appended in the launcher form ([`rules::project_command`]),
 //!   the shape every Loom hook entry routes through
 //!   (`defaults/hooks/hook-wiring.sh`, #7761). Until #15741 this module wrote
 //!   the bare `"${CLAUDE_PROJECT_DIR}/.loom/hooks/<name>"` instead, which runs
@@ -31,8 +31,20 @@
 //!   unbounded;
 //! * a file that is not a JSON object, or whose `hooks` shape is unexpected,
 //!   is left untouched and reported.
+//!
+//! The table and the launcher text are also a *declaration* a daemon can read
+//! back from another release ([`Wiring::parse`]): the resync waiver proves a
+//! consumer's `.claude/settings.json` against what the release it installs
+//! writes, which the daemon landing the PR may be too old to know (#16951).
 
-use serde_json::{json, Map, Value};
+mod rules;
+
+pub(crate) use rules::wire;
+
+/// Exact source of the rules compiled into this reader. A change to either
+/// launcher formatting or application to the base creates a new rules version.
+pub(crate) const RULES_PATH: &str = "loom-daemon/src/init/hook_wiring/rules.rs";
+pub(crate) const KNOWN_RULES: &str = include_str!("hook_wiring/rules.rs");
 
 /// `(event, matcher, script, timeout_s)`; mirrors
 /// `_PHOOK_TYPES/_MATCHERS/_NAMES/_TIMEOUTS`. `timeout_s` is the Claude Code
@@ -78,11 +90,11 @@ pub(crate) enum Wired {
 /// checkout. Mirrors `_PHOOK_FAILOPEN` in `scripts/install/provision-hooks.sh`.
 const FAIL_OPEN: &[&str] = &["roll-pause.sh"];
 
-/// The `bash -c '...'` body of a project hook command ([`project_command`]).
+/// The `bash -c '...'` body of a project hook command ([`rules::project_command`]).
 /// The caller single-quotes it, so it carries no single quote of its own — that
 /// is what lets it survive JSON round-tripping. Every `$` is expanded by the
 /// hook's own shell at hook time, never here. `@EVENT@`, `@NAME@` and `@DENY@`
-/// are filled in by [`project_command`].
+/// are filled in by [`rules::project_command`].
 ///
 /// The ladder, in order (`defaults/hooks/hook-wiring.sh`, whose fallback this
 /// carries inline for a host whose `.loom/hooks/` lags the launcher):
@@ -128,7 +140,7 @@ const DENY: &str = r##"[ "${LOOM_GUARD_WIRING_FAILOPEN:-0}" = "1" ] && exit 0; p
 /// was missing allowed every guard silently — and its inline rung 3 did not
 /// pass `LOOM_PROJECT_ROOT`. Nothing is emitted from it any more; it exists so
 /// [`converge`] recognizes the entries it wrote as Loom's own (whole-command
-/// equality, like [`bare_forms`]) and upgrades them in place instead of
+/// equality, like [`rules::bare_forms`]) and upgrades them in place instead of
 /// leaving every already-wired repo on the fail-open gate.
 const PRIOR_BODY: &str = r##"R=$(git rev-parse --git-common-dir 2>/dev/null); R=${R:+$(cd "$R/.." 2>/dev/null && pwd)}; W=${R:-${CLAUDE_PROJECT_DIR:-$PWD}}; L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" @EVENT@ @NAME@; G=$W/.loom/hooks/@NAME@; [ -x "$G" ] && exec "$G"; [ -r "$G" ] && exec bash "$G"; [ -d "$W/.loom/hooks" ] || exit 0; echo "[loom] BROKEN GUARD INSTALL: @NAME@ is not installed in this Loom workspace ($W/.loom/hooks/@NAME@); re-run scripts/install-loom.sh." >&2; @DENY@exit 0"##;
 
@@ -153,182 +165,535 @@ const PRIOR_16679_BODY: &str = r##"P=${CLAUDE_PROJECT_DIR:-$PWD}; R=$(CDPATH=; c
 /// the target's last byte (#16817).
 const PRIOR_16677_BODY: &str = r##"P=${CLAUDE_PROJECT_DIR:-$PWD}; R=$(CDPATH=; cd -- "$P" 2>/dev/null && D=$(git rev-parse --git-common-dir 2>/dev/null) && [ -n "$D" ] && cd -- "$D/.." 2>/dev/null && pwd); W=${R:-$P}; L=$W/.loom/hooks/hook-wiring.sh; [ -r "$L" ] && LOOM_PROJECT_ROOT=$W exec bash "$L" @EVENT@ @NAME@; G=$W/.loom/hooks/@NAME@; [ -x "$G" ] && LOOM_PROJECT_ROOT=$W exec "$G"; [ -r "$G" ] && LOOM_PROJECT_ROOT=$W exec bash "$G"; [ -d "$W/.loom/hooks" ] || [ -L "$W/.loom/hooks" ] || exit 0; T=""; J=""; if [ -L "$W/.loom/hooks" ] && ! [ -d "$W/.loom/hooks" ]; then T=$(readlink "$W/.loom/hooks" 2>/dev/null; printf .); printf -v C "\\x0a"; T=${T%.}; T=${T%"$C"}; J=${T//\\/\\\\}; J=${J//\"/\\\"}; for c in 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f; do printf -v C "\\x$c"; J=${J//"$C"/\\u00$c}; done; fi; echo "[loom] BROKEN GUARD INSTALL: @NAME@ is not installed in this Loom workspace ($W/.loom/hooks/@NAME@)${T:+; .loom/hooks is a DANGLING SYMLINK whose target is missing: $T}; re-run scripts/install-loom.sh." >&2; @DENY@exit 0"##;
 
-/// The command a project-level `.claude/settings.json` entry runs to execute
-/// `name` on `event`.
+/// Every earlier launcher generation the installer upgrades in place, as
+/// the `(body, deny)` each one wrote. Kept as data, so that a release's
+/// declaration is read whole from this file ([`Wiring::parse`]).
 ///
-/// Byte-identical to `_phook_project_cmd` in
-/// `scripts/install/provision-hooks.sh`, which writes the same entries from the
-/// installer; a test generates every table row through both and compares.
-fn project_command(event: &str, name: &str) -> String {
-    command(BODY, DENY, event, name)
-}
-
-/// Every earlier launcher command [`project_command`] emitted that
-/// [`converge`] upgrades in place:
+/// The generations, in [`rules::prior_project_commands`]' order:
 /// 0. pre-#16394 (byte-identical to `_phook_prior_project_cmd`),
 /// 1. #16394 (v0.20.78; byte-identical to `_phook_prior_project_cmd_16394`),
 /// 2. #16679 (byte-identical to `_phook_prior_16679_project_cmd`),
 /// 3. #16677 (byte-identical to `_phook_prior_16677_project_cmd`).
-fn prior_project_commands(event: &str, name: &str) -> [String; 4] {
-    [
-        command(PRIOR_BODY, PRIOR_DENY, event, name),
-        command(PRIOR_16394_BODY, DENY, event, name),
-        command(PRIOR_16679_BODY, DENY, event, name),
-        command(PRIOR_16677_BODY, DENY, event, name),
-    ]
+const PRIOR_GENERATIONS: [(&str, &str); 4] = [
+    (PRIOR_BODY, PRIOR_DENY),
+    (PRIOR_16394_BODY, DENY),
+    (PRIOR_16679_BODY, DENY),
+    (PRIOR_16677_BODY, DENY),
+];
+
+/// One row of a release's hook table with the commands that release writes
+/// for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Row {
+    event: String,
+    matcher: String,
+    name: String,
+    timeout: Option<u64>,
+    /// What the release appends when the script is not wired.
+    command: String,
+    /// What it rewrites to `command` in place: the command every earlier
+    /// launcher generation wrote for this row.
+    priors: Vec<String>,
 }
 
-fn command(body: &str, deny: &str, event: &str, name: &str) -> String {
-    // The escape hatch is exported inside the hook's own shell, so only that
-    // process sees it — hook-wiring.sh's one committed exception (#10830).
-    let pre = if event == "PreToolUse" && FAIL_OPEN.contains(&name) {
-        "export LOOM_GUARD_WIRING_FAILOPEN=1; "
-    } else {
-        ""
-    };
-    let deny = if event == "PreToolUse" {
-        deny.replace("@EVENT@", event).replace("@NAME@", name)
-    } else {
-        String::new()
-    };
-    let body = body
-        .replace("@DENY@", &deny)
-        .replace("@EVENT@", event)
-        .replace("@NAME@", name);
-    format!("bash -c '{pre}{body}'")
+/// The project hook wiring a Loom release declares: [`HOOKS`], with the
+/// commands its installer writes for each row. [`Wiring::current`] is this
+/// daemon's own, the constants above; [`Wiring::parse`] reads another
+/// release's from its copy of this file, so that a proof can recompute what
+/// that release writes without running any of its code (#16951).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Wiring {
+    rows: Vec<Row>,
 }
 
-/// The bare `${CLAUDE_PROJECT_DIR}` commands pre-#15741 Loom writers emitted
-/// for `name`: quoted since #6544, unquoted before. Together with
-/// [`project_command`]'s and [`prior_project_commands`]'s output, the only
-/// commands that count as Loom-authored.
-fn bare_forms(name: &str) -> [String; 2] {
-    [
-        format!("\"${{CLAUDE_PROJECT_DIR}}/.loom/hooks/{name}\""),
-        format!("${{CLAUDE_PROJECT_DIR}}/.loom/hooks/{name}"),
-    ]
+/// Where a release declares its project hook wiring in `2AMLogic/loom`: this
+/// file, at the same path at every tag.
+pub(crate) const SOURCE: &str = "loom-daemon/src/init/hook_wiring.rs";
+
+impl Wiring {
+    /// The script names of the table, one per row, in order.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.rows.iter().map(|row| row.name.as_str())
+    }
+
+    /// The wiring `src` declares, `src` being this file's text at a release
+    /// tag: the `HOOKS` table, `FAIL_OPEN`, the `BODY` and `DENY` strings and
+    /// the generations named in `PRIOR_GENERATIONS`. It is read as Rust
+    /// tokens, so a comment or a string cannot pose as a declaration, and
+    /// nothing in it runs. Whatever is missing, declared twice or not in the
+    /// shape named here is an error.
+    pub(crate) fn parse(src: &str) -> Result<Self, String> {
+        let tokens = lex(src)?;
+        let body = text(&tokens, "BODY")?;
+        let deny = text(&tokens, "DENY")?;
+        let fail_open = list(&tokens, "FAIL_OPEN", true, |cursor| cursor.string())?;
+        let priors: Vec<(String, String)> = list(&tokens, "PRIOR_GENERATIONS", false, generation)?
+            .into_iter()
+            .map(|(prior_body, prior_deny)| {
+                Ok((text(&tokens, &prior_body)?, text(&tokens, &prior_deny)?))
+            })
+            .collect::<Result<_, String>>()?;
+        let rows = list(&tokens, "HOOKS", true, row)?
+            .into_iter()
+            .map(|row| {
+                let fail_open = fail_open.contains(&row.2);
+                Row::declaring(row, fail_open, (&body, &deny), &priors)
+            })
+            .collect();
+        Ok(Self { rows })
+    }
 }
 
-fn is_wired(entries: &[Value], name: &str) -> bool {
-    let marker = format!(".loom/hooks/{name}");
-    entries
-        .iter()
-        .filter_map(|e| e.get("hooks").and_then(Value::as_array))
-        .flatten()
-        .filter_map(|h| h.get("command").and_then(Value::as_str))
-        .any(|c| c.contains(&marker) && !c.contains("defaults/hooks/"))
+/// One token of the Rust source [`Wiring::parse`] reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    /// A text string literal: a `"…"` with its escapes resolved, or a raw
+    /// `r#"…"#` as written.
+    Str(String),
+    OtherLiteral,
+    Ident(String),
+    Num(u64),
+    /// Any other ASCII character, one per token.
+    Punct(char),
 }
 
-/// Bring the Loom-authored entries for `name` on `event` up to date
-/// (#13959, #15741, #16394, #16679, #16817): a bare-form or prior-launcher
-/// command is
-/// rewritten to the launcher form, and a launcher-form entry of a
-/// timeout-bearing hook gets the table's `timeout`. Returns whether anything
-/// changed. Nothing else is touched: only [`project_command`]'s output,
-/// [`prior_project_commands`]'s and the two [`bare_forms`] are Loom's, so a
-/// hand-written variant that merely references the same script is left alone.
-fn converge(entries: &mut [Value], event: &str, name: &str, timeout: Option<u64>) -> bool {
-    let ours = project_command(event, name);
-    let priors = prior_project_commands(event, name);
-    let bare = bare_forms(name);
-    let mut changed = false;
-    for hook in entries
-        .iter_mut()
-        .filter_map(|e| e.get_mut("hooks").and_then(Value::as_array_mut))
-        .flatten()
-    {
-        let command = hook.get("command").and_then(Value::as_str);
-        let is_bare = bare.iter().any(|b| Some(b.as_str()) == command);
-        let is_prior = priors.iter().any(|p| Some(p.as_str()) == command);
-        if command != Some(ours.as_str()) && !is_bare && !is_prior {
+/// The tokens between the `=` and the `;` of `const NAME`, both outside any
+/// bracket: `None` when the source does not declare it, an error when it
+/// declares it twice or the declaration has no value or does not end.
+fn value<'a>(tokens: &'a [Token], name: &str) -> Result<Option<&'a [Token]>, String> {
+    let mut found = None;
+    for i in 0..tokens.len().saturating_sub(1) {
+        if !is(&tokens[i], "const") || !is(&tokens[i + 1], name) {
             continue;
         }
-        let Some(obj) = hook.as_object_mut() else {
-            continue;
-        };
-        if is_bare || is_prior {
-            obj.insert("command".to_string(), Value::String(ours.clone()));
-            changed = true;
+        if found.is_some() {
+            return Err(format!("`const {name}` appears twice"));
         }
-        if let Some(t) = timeout {
-            if obj.get("timeout").and_then(Value::as_u64) != Some(t) {
-                obj.insert("timeout".to_string(), json!(t));
-                changed = true;
+        let after = &tokens[i + 2..];
+        let (mut depth, mut start, mut end) = (0usize, None, None);
+        for (j, token) in after.iter().enumerate() {
+            match token {
+                Token::Punct('(' | '[' | '{') => depth += 1,
+                Token::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
+                Token::Punct('=') if depth == 0 && start.is_none() => start = Some(j + 1),
+                Token::Punct(';') if depth == 0 => {
+                    end = Some(j);
+                    break;
+                }
+                _ => {}
             }
         }
+        let Some(end) = end else {
+            return Err(format!("`const {name}` does not end"));
+        };
+        let Some(start) = start else {
+            return Err(format!("`const {name}` has no value"));
+        };
+        found = Some(&after[start..end]);
     }
-    changed
+    Ok(found)
 }
 
-/// Add the missing entries for every hook `present` reports to `text`.
-pub(crate) fn wire(text: &str, present: impl Fn(&str) -> bool) -> Wired {
-    let mut root: Value = match serde_json::from_str(text) {
-        Ok(v) => v,
-        Err(e) => return Wired::Unusable(format!("not valid JSON: {e}")),
-    };
-    let Some(obj) = root.as_object_mut() else {
-        return Wired::Unusable("top level is not a JSON object".to_string());
-    };
-    let mut changed = false;
-    for (event, matcher, name, timeout) in HOOKS {
-        if !present(name) {
-            continue;
+/// The text of the string constant `name`.
+fn text(tokens: &[Token], name: &str) -> Result<String, String> {
+    match value(tokens, name)? {
+        None => Err(format!("`const {name}` is not declared")),
+        Some([Token::Str(found)]) => Ok(found.clone()),
+        Some(_) => Err(format!("`const {name}` is not a string literal")),
+    }
+}
+
+/// The items of the list constant `name`, an `&[…]` when `reference` and an
+/// `[…]` otherwise, each as `item` reads it.
+fn list<T>(
+    tokens: &[Token],
+    name: &str,
+    reference: bool,
+    mut item: impl FnMut(&mut Cursor<'_>) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
+    let value = value(tokens, name)?.ok_or_else(|| format!("`const {name}` is not declared"))?;
+    let mut cursor = Cursor::new(value);
+    if reference {
+        cursor.punct('&')?;
+    }
+    cursor.punct('[')?;
+    let mut items = Vec::new();
+    while cursor.peek() != Some(&Token::Punct(']')) {
+        items.push(item(&mut cursor)?);
+        if cursor.peek() == Some(&Token::Punct(',')) {
+            cursor.next();
+        } else {
+            break;
         }
-        let hooks = obj
-            .entry("hooks")
-            .or_insert_with(|| Value::Object(Map::new()));
-        let Some(hooks) = hooks.as_object_mut() else {
-            return Wired::Unusable("`hooks` is not an object".to_string());
-        };
-        let entries = hooks
-            .entry((*event).to_string())
-            .or_insert_with(|| Value::Array(Vec::new()));
-        let Some(entries) = entries.as_array_mut() else {
-            return Wired::Unusable(format!("`hooks.{event}` is not an array"));
-        };
-        if is_wired(entries, name) {
-            changed |= converge(entries, event, name, *timeout);
-            continue;
+    }
+    cursor.punct(']')?;
+    cursor.end()?;
+    Ok(items)
+}
+
+/// One `(event, matcher, script, timeout)` row of [`HOOKS`].
+fn row(cursor: &mut Cursor<'_>) -> Result<(String, String, String, Option<u64>), String> {
+    cursor.punct('(')?;
+    let event = cursor.string()?;
+    cursor.punct(',')?;
+    let matcher = cursor.string()?;
+    cursor.punct(',')?;
+    let name = cursor.string()?;
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return Err(format!("a hook script is a file name, not `{name}`"));
+    }
+    cursor.punct(',')?;
+    let timeout = match cursor.next() {
+        Some(Token::Ident(option)) if option == "None" => None,
+        Some(Token::Ident(option)) if option == "Some" => {
+            cursor.punct('(')?;
+            let seconds = cursor.number()?;
+            cursor.punct(')')?;
+            Some(seconds)
         }
-        let command = project_command(event, name);
-        let new_hook = match timeout {
-            Some(t) => json!({"type": "command", "command": command, "timeout": t}),
-            None => json!({"type": "command", "command": command}),
+        _ => return Err("a row's timeout is `None` or `Some(<seconds>)`".to_string()),
+    };
+    cursor.punct(')')?;
+    Ok((event, matcher, name, timeout))
+}
+
+/// One `(body, deny)` prior generation of [`PRIOR_GENERATIONS`], by the names
+/// of its constants.
+fn generation(cursor: &mut Cursor<'_>) -> Result<(String, String), String> {
+    cursor.punct('(')?;
+    let body = cursor.name()?;
+    cursor.punct(',')?;
+    let deny = cursor.name()?;
+    cursor.punct(')')?;
+    Ok((body, deny))
+}
+
+/// The tokens of one declaration's value, read left to right.
+struct Cursor<'a> {
+    tokens: &'a [Token],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(tokens: &'a [Token]) -> Self {
+        Self { tokens, at: 0 }
+    }
+
+    fn peek(&self) -> Option<&'a Token> {
+        self.tokens.get(self.at)
+    }
+
+    fn next(&mut self) -> Option<&'a Token> {
+        let next = self.peek();
+        if next.is_some() {
+            self.at += 1;
+        }
+        next
+    }
+
+    fn punct(&mut self, expected: char) -> Result<(), String> {
+        match self.next() {
+            Some(Token::Punct(found)) if *found == expected => Ok(()),
+            _ => Err(format!("expected `{expected}`")),
+        }
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        match self.next() {
+            Some(Token::Str(found)) => Ok(found.clone()),
+            _ => Err("expected a string literal".to_string()),
+        }
+    }
+
+    fn name(&mut self) -> Result<String, String> {
+        match self.next() {
+            Some(Token::Ident(found)) => Ok(found.clone()),
+            _ => Err("expected a name".to_string()),
+        }
+    }
+
+    fn number(&mut self) -> Result<u64, String> {
+        match self.next() {
+            Some(Token::Num(found)) => Ok(*found),
+            _ => Err("expected a number".to_string()),
+        }
+    }
+
+    fn end(&self) -> Result<(), String> {
+        if self.at == self.tokens.len() {
+            Ok(())
+        } else {
+            Err("more tokens follow the value".to_string())
+        }
+    }
+}
+
+fn is(token: &Token, ident: &str) -> bool {
+    matches!(token, Token::Ident(found) if found == ident)
+}
+
+/// `src` as tokens. Whitespace, comments, numbers with a
+/// suffix and lifetimes are no token: no value of a declaration is made of
+/// them. Only a malformed literal is an error.
+fn lex(src: &str) -> Result<Vec<Token>, String> {
+    let bytes = src.as_bytes();
+    let (mut i, mut tokens) = (0, Vec::new());
+    while i < bytes.len() {
+        let (token, len) = step(&bytes[i..])?;
+        if let Some(token) = token {
+            tokens.push(token);
+        }
+        i += len;
+    }
+    Ok(tokens)
+}
+
+/// The next token of `src`, when it is one, and how many bytes it takes.
+fn step(src: &[u8]) -> Result<(Option<Token>, usize), String> {
+    let c = src[0];
+    if matches!(c, b'b' | b'c') {
+        let rest = &src[1..];
+        let len = match rest.first() {
+            Some(b'"') => Some(quoted_len(rest, b'"')?),
+            Some(b'\'') if c == b'b' => Some(quoted_len(rest, b'\'')?),
+            _ => raw(rest).transpose()?.map(|(_, len)| len),
         };
-        let slot = entries.iter_mut().find(|e| {
-            e.get("matcher").and_then(Value::as_str).unwrap_or("") == *matcher
-                && e.get("hooks").is_none_or(Value::is_array)
-        });
-        match slot {
-            Some(entry) => {
-                let list = entry
-                    .as_object_mut()
-                    .map(|o| o.entry("hooks").or_insert_with(|| Value::Array(Vec::new())))
-                    .and_then(Value::as_array_mut);
-                match list {
-                    Some(list) => list.push(new_hook),
-                    None => return Wired::Unusable(format!("`hooks.{event}` entry is malformed")),
+        if let Some(len) = len {
+            return Ok((Some(Token::OtherLiteral), len + 1));
+        }
+    }
+    Ok(match c {
+        _ if c.is_ascii_whitespace() => (None, 1),
+        b'/' if src.starts_with(b"//") => {
+            (None, src.iter().position(|&x| x == b'\n').unwrap_or(src.len()))
+        }
+        b'/' if src.starts_with(b"/*") => (None, block(src)?),
+        b'"' => {
+            let (text, len) = quoted(src)?;
+            (Some(Token::Str(text)), len)
+        }
+        b'r' => match raw(src) {
+            Some(Ok((body, len))) => {
+                let text = std::str::from_utf8(body).map_err(|_| "raw string is not UTF-8")?;
+                (Some(Token::Str(text.to_string())), len)
+            }
+            Some(Err(why)) => return Err(why),
+            None => ident(src),
+        },
+        b'\'' => (None, char_like(src)?),
+        _ if c.is_ascii_digit() => number(src),
+        _ if c.is_ascii_alphabetic() || c == b'_' => ident(src),
+        _ if c < 0x80 => (Some(Token::Punct(char::from(c))), 1),
+        _ => (None, 1),
+    })
+}
+
+/// Skip a byte or C literal, whose escaped contents need not be UTF-8.
+fn quoted_len(src: &[u8], delimiter: u8) -> Result<usize, String> {
+    let mut i = 1;
+    while let Some(&byte) = src.get(i) {
+        if byte == delimiter {
+            return Ok(i + 1);
+        }
+        i += if byte == b'\\' { 2 } else { 1 };
+    }
+    Err("unterminated prefixed literal".to_string())
+}
+
+/// The string literal at `src[0] == b'"'`: its text and length.
+fn quoted(src: &[u8]) -> Result<(String, usize), String> {
+    const SIMPLE: [(u8, u8); 7] = [
+        (b'n', b'\n'),
+        (b'r', b'\r'),
+        (b't', b'\t'),
+        (b'0', b'\0'),
+        (b'\\', b'\\'),
+        (b'"', b'"'),
+        (b'\'', b'\''),
+    ];
+    const BAD: &str = "unsupported escape in a string literal";
+    let (mut out, mut i) = (Vec::new(), 1);
+    loop {
+        match src.get(i).copied() {
+            None => return Err("unterminated string literal".to_string()),
+            Some(b'"') => break,
+            Some(b'\\') => {
+                let escape = src.get(i + 1).copied().ok_or(BAD)?;
+                i += 2;
+                match escape {
+                    b'\n' => {
+                        while src.get(i).is_some_and(u8::is_ascii_whitespace) {
+                            i += 1;
+                        }
+                    }
+                    b'x' => {
+                        let digits = src.get(i..i + 2).ok_or(BAD)?;
+                        out.push(u8::try_from(hex(digits)?).map_err(|_| BAD.to_string())?);
+                        i += 2;
+                    }
+                    b'u' if src.get(i) == Some(&b'{') => {
+                        let close = src[i..]
+                            .iter()
+                            .take(9)
+                            .position(|&c| c == b'}')
+                            .ok_or(BAD)?;
+                        let point = char::from_u32(hex(&src[i + 1..i + close])?).ok_or(BAD)?;
+                        let mut buffer = [0; 4];
+                        out.extend_from_slice(point.encode_utf8(&mut buffer).as_bytes());
+                        i += close + 1;
+                    }
+                    simple => match SIMPLE.iter().find(|&&(e, _)| e == simple) {
+                        Some(&(_, c)) => out.push(c),
+                        None => return Err(BAD.to_string()),
+                    },
                 }
             }
-            None => entries.push(json!({"matcher": matcher, "hooks": [new_hook]})),
+            Some(c) => {
+                out.push(c);
+                i += 1;
+            }
         }
-        changed = true;
     }
-    if !changed {
-        return Wired::Unchanged;
+    let text = String::from_utf8(out).map_err(|_| "string literal is not UTF-8".to_string())?;
+    Ok((text, i + 1))
+}
+
+/// `digits` as hexadecimal, every one of them.
+fn hex(digits: &[u8]) -> Result<u32, String> {
+    if digits.is_empty() {
+        return Err("unsupported escape in a string literal".to_string());
     }
-    match serde_json::to_string_pretty(&root) {
-        Ok(mut s) => {
-            s.push('\n');
-            Wired::Changed(s)
+    digits.iter().try_fold(0u32, |value, &d| {
+        let digit = match d {
+            d if d.is_ascii_digit() => u32::from(d - b'0'),
+            b'a'..=b'f' => u32::from(d - b'a' + 10),
+            b'A'..=b'F' => u32::from(d - b'A' + 10),
+            _ => return Err("unsupported escape in a string literal".to_string()),
+        };
+        value
+            .checked_mul(16)
+            .and_then(|value| value.checked_add(digit))
+            .ok_or_else(|| "unsupported escape in a string literal".to_string())
+    })
+}
+
+/// The raw string literal at `src`, when one starts there: `r"…"` or `r#"…"#`
+/// with any number of `#`. Its text and length.
+fn raw(src: &[u8]) -> Option<Result<(&[u8], usize), String>> {
+    if src.first() != Some(&b'r') {
+        return None;
+    }
+    let hashes = src[1..].iter().take_while(|&&c| c == b'#').count();
+    if src.get(1 + hashes) != Some(&b'"') {
+        return None;
+    }
+    let open = 2 + hashes;
+    let body = &src[open..];
+    let end = (0..body.len()).find(|&k| {
+        body[k] == b'"'
+            && body[k + 1..]
+                .iter()
+                .take(hashes)
+                .filter(|&&c| c == b'#')
+                .count()
+                == hashes
+    });
+    match end {
+        None => Some(Err("unterminated raw string".to_string())),
+        Some(k) => Some(Ok((&body[..k], open + k + 1 + hashes))),
+    }
+}
+
+/// The length of the block comment at `src`, nesting included.
+fn block(src: &[u8]) -> Result<usize, String> {
+    let (mut depth, mut i) = (1, 2);
+    while depth > 0 {
+        if i >= src.len() {
+            return Err("unterminated block comment".to_string());
         }
-        Err(e) => Wired::Unusable(format!("cannot serialize: {e}")),
+        if src[i..].starts_with(b"/*") {
+            depth += 1;
+            i += 2;
+        } else if src[i..].starts_with(b"*/") {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
     }
+    Ok(i)
+}
+
+/// The length of the character literal or lifetime at `src[0] == b'\''`.
+fn char_like(src: &[u8]) -> Result<usize, String> {
+    let mut i = 1;
+    match src.get(i).copied() {
+        Some(b'\\') => {
+            let escape = src
+                .get(i + 1)
+                .copied()
+                .ok_or("unterminated character literal")?;
+            i += 2;
+            if escape == b'u' {
+                i += src
+                    .get(i..)
+                    .unwrap_or_default()
+                    .iter()
+                    .take(9)
+                    .position(|&c| c == b'}')
+                    .ok_or("unterminated character literal")?
+                    + 1;
+            }
+            if src.get(i) == Some(&b'\'') {
+                i += 1;
+            }
+        }
+        Some(first) => {
+            let width = match first {
+                0xC0..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xFF => 4,
+                _ => 1,
+            };
+            if src.get(i + width) == Some(&b'\'') {
+                i += width + 1;
+            } else {
+                i += src[i..]
+                    .iter()
+                    .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_')
+                    .count();
+            }
+        }
+        None => {}
+    }
+    Ok(i)
+}
+
+/// The number literal at `src[0]` when it is a plain integer, and its length.
+fn number(src: &[u8]) -> (Option<Token>, usize) {
+    let len = src
+        .iter()
+        .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'.' || c == b'_')
+        .count();
+    let digits = String::from_utf8_lossy(&src[..len]).replace('_', "");
+    let plain = digits.bytes().all(|c| c.is_ascii_digit());
+    (plain.then(|| digits.parse().ok()).flatten().map(Token::Num), len)
+}
+
+/// The identifier at `src[0]` and its length.
+fn ident(src: &[u8]) -> (Option<Token>, usize) {
+    let len = src
+        .iter()
+        .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80)
+        .count();
+    (Some(Token::Ident(String::from_utf8_lossy(&src[..len]).into_owned())), len)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::rules::{bare_forms, prior_project_commands, project_command};
     use super::*;
+    use serde_json::{json, Map, Value};
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::Path;
@@ -624,7 +989,7 @@ mod tests {
     }
 
     /// #15741, #16679: both writers emit the same command for every table row —
-    /// the installer's `_phook_project_cmd` and [`project_command`], plus every
+    /// the installer's `_phook_project_cmd` and [`rules::project_command`], plus every
     /// prior-generation upgrade command — so a resync and an install converge
     /// instead of duplicating.
     #[test]
@@ -1427,5 +1792,168 @@ mod tests {
             stderr.contains(&format!("{project_str}/.loom/hooks/guard-destructive.sh")),
             "stderr names project path, not decoy: {stderr}"
         );
+    }
+
+    /// A declaration as a test reads it back: every lookalike a comment or a
+    /// string can carry, and one of each literal the reader steps over.
+    const DECLARED: &str = r###"
+        //! `const BODY: &str = r##"doc"##;` is prose here.
+        /* as is const HOOKS: &[(&str, &str, &str, Option<u64>)] = &[]; /* nested */ */
+        const LOOKS_LIKE: &str = "const BODY: &str = r##\"in a string\"##;";
+        const FAIL_OPEN: &[&str] = &["roll-pause.sh"];
+        const BODY: &str = r##"body @EVENT@ @NAME@ @DENY@"##;
+        const DENY: &str = r##"deny @EVENT@ @NAME@"##;
+        const OLD_BODY: &str = "old \"quoted\" body @DENY@\n";
+        const PRIOR_GENERATIONS: [(&str, &str); 1] = [(OLD_BODY, DENY)];
+        pub(crate) const HOOKS: &[(&str, &str, &str, Option<u64>)] = &[
+            ("PreToolUse", "Bash", "guard-x.sh", None),
+            ("PreToolUse", "*", "roll-pause.sh", None),
+            ("SessionStart", "", "gh-front-env.sh", Some(10)),
+        ];
+        const OCTETS: &[u8] = b"\xff\"const BODY: still literal";
+        const C_BYTES: &CStr = c"\xff\"const DENY: still literal";
+        const OCTET: u8 = b'\xff';
+        const RAW_C: &CStr = cr#"a "quoted" const BODY: lookalike"#;
+        fn irrelevant(bytes: &[u8], text: &str, flag: bool) -> char {
+            let raw = br#"const HOOKS: &[(&str, &str, &str, Option<u64>)] = &[];"#;
+            let c = c"const DENY: &str = \"c string\";";
+            let lifetime: &'static str = "a lifetime: 'a and 'static";
+            let ch = '\u{1F600}';
+            let quoted = '\n';
+            let r#type = 1.5f64 < 1_000u64;
+            'label: loop { break 'label; }
+            'z'
+        }
+    "###;
+
+    /// #16951: a declaration is read from its tokens. Every lookalike above
+    /// is ignored, escapes are resolved, the fail-open prefix and the deny
+    /// document follow the row's event, and the prior generations are the
+    /// commands of the constants the pairs name.
+    #[test]
+    fn a_declaration_is_read_from_its_tokens() {
+        let declared = Wiring::parse(DECLARED).expect("a declaration");
+        let [guard, pause, front] = declared.rows.as_slice() else {
+            panic!("three rows");
+        };
+        assert_eq!(
+            (guard.event.as_str(), guard.matcher.as_str(), guard.name.as_str(), guard.timeout),
+            ("PreToolUse", "Bash", "guard-x.sh", None)
+        );
+        assert_eq!(
+            guard.command,
+            "bash -c 'body PreToolUse guard-x.sh deny PreToolUse guard-x.sh'"
+        );
+        assert_eq!(guard.priors, ["bash -c 'old \"quoted\" body deny PreToolUse guard-x.sh\n'"]);
+        assert_eq!(
+            pause.command,
+            "bash -c 'export LOOM_GUARD_WIRING_FAILOPEN=1; body PreToolUse roll-pause.sh deny \
+             PreToolUse roll-pause.sh'"
+        );
+        assert_eq!(
+            (front.event.as_str(), front.matcher.as_str(), front.name.as_str(), front.timeout),
+            ("SessionStart", "", "gh-front-env.sh", Some(10))
+        );
+        assert_eq!(front.command, "bash -c 'body SessionStart gh-front-env.sh '");
+        assert_eq!(front.priors, ["bash -c 'old \"quoted\" body \n'"]);
+        assert_eq!(
+            declared.names().collect::<Vec<_>>(),
+            ["guard-x.sh", "roll-pause.sh", "gh-front-env.sh"]
+        );
+    }
+
+    /// #16951: a declaration missing anything, declaring it twice, or in any
+    /// other shape is refused, naming what is wrong.
+    #[test]
+    fn anything_short_of_the_declaration_is_refused() {
+        let body = r###"const BODY: &str = r##"body @EVENT@ @NAME@ @DENY@"##;"###;
+        for (src, why) in [
+            (String::new(), "`const BODY` is not declared"),
+            ("const BODY: &str;".to_string(), "`const BODY` has no value"),
+            ("const BODY: &str = ".to_string(), "`const BODY` does not end"),
+            (
+                DECLARED.replace("const DENY:", "const NO_DENY:"),
+                "`const DENY` is not declared",
+            ),
+            (
+                DECLARED.replace("const FAIL_OPEN:", "const NO_FAIL_OPEN:"),
+                "`const FAIL_OPEN` is not declared",
+            ),
+            (
+                DECLARED.replace("const PRIOR_GENERATIONS:", "const NO_GENERATIONS:"),
+                "`const PRIOR_GENERATIONS` is not declared",
+            ),
+            (
+                DECLARED.replace("const HOOKS:", "const NO_HOOKS:"),
+                "`const HOOKS` is not declared",
+            ),
+            (
+                format!("{DECLARED}\nconst BODY: &str = \"twice\";"),
+                "`const BODY` appears twice",
+            ),
+            (
+                DECLARED.replace(body, "const BODY: &str = concat!(\"a\", \"b\");"),
+                "`const BODY` is not a string literal",
+            ),
+            (
+                DECLARED.replace(body, r#"const BODY: &[u8] = b"\xff";"#),
+                "`const BODY` is not a string literal",
+            ),
+            (
+                DECLARED.replace("(OLD_BODY, DENY)", "(MISSING, DENY)"),
+                "`const MISSING` is not declared",
+            ),
+            (DECLARED.replace("guard-x.sh", "../guard-x.sh"), "a hook script is a file name"),
+            (DECLARED.replace("Some(10)", "Some(\"ten\")"), "expected a number"),
+            (DECLARED.replace("Some(10)", "10"), "a row's timeout"),
+            (
+                DECLARED.replace("\"roll-pause.sh\"", "roll-pause.sh"),
+                "expected a string literal",
+            ),
+            (
+                DECLARED.replace("&[\"roll-pause.sh\"]", "&[\"roll-pause.sh\" \"twice\"]"),
+                "expected `]`",
+            ),
+            (
+                DECLARED.replace("const BODY: &str", "static BODY: &str"),
+                "`const BODY` is not declared",
+            ),
+            ("const BODY: &str = \"unterminated".to_string(), "unterminated"),
+            ("const BODY: &str = r##\"unterminated".to_string(), "unterminated"),
+            ("const BODY: &str = \"bad \\q escape\";".to_string(), "unsupported escape"),
+            ("const BODY: &str = \"short \\x\";".to_string(), "unsupported escape"),
+            ("const BODY: &str = r##\"cut\"#".to_string(), "unterminated raw string"),
+            ("const BODY: &str = r##\"cut\"".to_string(), "unterminated raw string"),
+            ("const X: char = '\\".to_string(), "unterminated character literal"),
+            ("const X: char = '\\u".to_string(), "unterminated character literal"),
+            (r#"const X: &[u8] = b"\xff\""#.to_string(), "unterminated prefixed literal"),
+            (r#"const X: &CStr = c"\xff"#.to_string(), "unterminated prefixed literal"),
+            ("/* never closed".to_string(), "unterminated block comment"),
+        ] {
+            let found = Wiring::parse(&src).expect_err("refused");
+            assert!(found.contains(why), "{why}: {found}");
+        }
+    }
+
+    /// #16951: this file is its own declaration. What a later daemon reads
+    /// back from the tag is exactly what this one compiles, and wires the same.
+    #[test]
+    fn the_compiled_wiring_is_the_one_this_file_declares() {
+        let declared =
+            Wiring::parse(include_str!("hook_wiring.rs")).expect("this file declares the wiring");
+        assert_eq!(&declared, Wiring::current());
+        assert_eq!(declared.names().count(), HOOKS.len());
+        let installed = [
+            bare_install(),
+            prior_launcher_install(0),
+            prior_launcher_install(3),
+        ];
+        for before in ["not json", "[]", "{}", r#"{"hooks":{"Stop":{}}}"#]
+            .iter()
+            .map(ToString::to_string)
+            .chain(installed)
+        {
+            assert_eq!(declared.wire(&before, all), wire(&before, all), "{before}");
+        }
     }
 }
