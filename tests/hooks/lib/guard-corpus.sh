@@ -232,6 +232,10 @@ gc_build_fixture() {
     ln -s "$r/.loom/worktrees/issue-1" "$r/link-to-wt"
     mkdir -p "$d/out"
     ln -s "$r" "$d/out/link-to-repo"
+    # The write-confinement control rows `cd` into these existing /tmp
+    # directories (#16979/#17011/#17066/#17074/#17103/#17139); the guard now
+    # tests that a `cd` target is enterable, so they must exist on the runner.
+    mkdir -p /tmp/x /tmp/loom-probe-x
     if [[ -n "$cfg" ]]; then
         mkdir -p "$d/plain/.loom"
         printf '%s' "$cfg" >"$d/plain/.loom/config.json"
