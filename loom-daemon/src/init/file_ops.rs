@@ -97,7 +97,10 @@ pub fn merge_dir_with_report_filtered(
 /// candidate is now classified by [`OwnershipBoundary`]:
 ///
 /// * shipped by the current `defaults/` tree (`src`) → removed (and re-copied
-///   immediately afterwards, so the on-disk result is unchanged),
+///   immediately afterwards, so the on-disk result is unchanged). This holds
+///   for a pinned path too: the pin cannot hold against the refresh, and a
+///   pinned copy that differed from the shipped bytes is recorded in
+///   `report.discarded_pin_edits` (issue #16917),
 /// * pinned in `.loom/resync-ignore` → preserved, recorded in
 ///   `report.preserved_repo_owned`,
 /// * listed in the previous install's `installed_files` → removed,
@@ -136,8 +139,14 @@ pub fn clean_managed_dir(
             // exactly the behavior we want here.
             let _ = fs::remove_dir(&entry_path);
         } else {
-            match ownership.classify(&rel_path, src_path.is_file()) {
+            let shipped_now = src_path.is_file();
+            match ownership.classify(&rel_path, shipped_now) {
                 Ownership::Loom => {
+                    if shipped_now
+                        && ownership.discarded_pin_edit(&rel_path, &entry_path, &src_path)
+                    {
+                        report.discarded_pin_edits.push(rel_path.clone());
+                    }
                     fs::remove_file(&entry_path)?;
                     report.removed.push(rel_path);
                 }

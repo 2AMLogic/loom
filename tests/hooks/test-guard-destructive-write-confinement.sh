@@ -985,6 +985,132 @@ assert_deny_reason_matches "write-confinement (#6953): plain-literal-valued doub
 # failing these tests too. No separate negative assertion is needed.
 
 # -------------------------------------------------------------------------
+# #16866: match_assignword() tracked quote state with no backslash handling at
+# all -- unlike mask_gt()/mask_ws() (#6472/#8025) and qsplit() (#8166). In
+# `X="a\"b"` the `\"` CLOSED the value, the real closing quote of the value
+# RE-OPENED it, and the walk consumed the WHOLE segment as one assignment
+# word. extract_write_targets() then took its "a segment that was nothing but
+# assignments writes nothing" branch (parse_force_ops() its equivalent), so a
+# main-checkout write from a .loom-managed worktree cwd was ALLOWED -- a
+# worktree-write-confinement bypass (#4178) -- and a prefixed
+# `git reset --hard` / `push --force` was ALLOWED where the bare command asks.
+# Real bash runs every one of them (`X` is `a"b` for the command). cwd is the
+# linked worktree; every target is the MAIN checkout.
+_16866_ASSIGN='X="a\"b"'
+assert_deny "write-confinement (#16866): an escaped double quote inside a quoted assignment value no longer swallows the command -- cat > main-checkout path denies" \
+    "$_16866_ASSIGN cat > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16866): the deny is the worktree-confinement one and names the main-checkout target" \
+    "$_16866_ASSIGN cat > \"$WT_REPO_LINKED/evil.sh\"" \
+    "Bash-tool write to '[^']*/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): the same escaped-quote assignment before cp into the main checkout denies" \
+    "$_16866_ASSIGN cp /etc/hostname \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): the same escaped-quote assignment before tee into the main checkout denies" \
+    "$_16866_ASSIGN tee \"$WT_REPO_LINKED/evil.sh\" < /etc/hostname" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): the same escaped-quote assignment before sed -i on a main-checkout path denies" \
+    "$_16866_ASSIGN sed -i \"s/x/y/\" \"$WT_REPO_LINKED/config.json\"" "$WT_LINKED_DIR"
+assert_ask "write-confinement (#16866): the same escaped-quote assignment before git reset --hard asks again (force-op tier)" \
+    "$_16866_ASSIGN git -C \"$WT_REPO_LINKED\" reset --hard HEAD" "$WT_LINKED_DIR"
+assert_ask "write-confinement (#16866): the same escaped-quote assignment before git push --force asks again (force-op tier)" \
+    "$_16866_ASSIGN git -C \"$WT_REPO_LINKED\" push --force origin main" "$WT_LINKED_DIR"
+
+# Controls: the same write and the same force op behind an escaped-quote-FREE
+# quoted assignment, and the bare force op, keep their verdicts.
+assert_deny "write-confinement (#16866 control): cat > main-checkout path behind an ordinary quoted assignment still denies" \
+    "X=\"ab\" cat > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_ask "write-confinement (#16866 control): git reset --hard behind an ordinary quoted assignment still asks" \
+    "X=\"ab\" git -C \"$WT_REPO_LINKED\" reset --hard HEAD" "$WT_LINKED_DIR"
+assert_ask "write-confinement (#16866 control): the bare git reset --hard still asks" \
+    "git -C \"$WT_REPO_LINKED\" reset --hard HEAD" "$WT_LINKED_DIR"
+
+# Backslash parity. `\\` is ONE escaped backslash, so the quote right after it
+# IS the closer (X is `a\`); three backslashes are `\\` followed by `\"`, an
+# escaped backslash and then an escaped quote, so the value is still open at
+# `b` and ends at its real last quote (X is `a\"b`). Both run the `cat` for
+# real bash.
+assert_deny "write-confinement (#16866): a value ending in an escaped backslash still closes at its real quote -- cat > main-checkout path denies" \
+    'X="a\\" cat > "'"$WT_REPO_LINKED"'/evil.sh"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): an escaped backslash followed by an escaped quote -- cat > main-checkout path denies" \
+    'X="a\\\"b" cat > "'"$WT_REPO_LINKED"'/evil.sh"' "$WT_LINKED_DIR"
+
+# The rule has to hold in UNQUOTED mode as well. An unquoted `\"` is data, and
+# a fix that taught only double-quoted mode about the backslash made these
+# three REGRESS from deny/ask to allow: the unquoted `\"` still opened a span
+# that was then never closed. They deny today only because two mistakes
+# cancel, so they are pinned. (`X` is `""` and `"a"` for real bash.)
+assert_deny "write-confinement (#16866): two escaped quotes in an UNQUOTED value still end the assignment word -- cat > main-checkout path denies" \
+    'X=\"\" cat > "'"$WT_REPO_LINKED"'/evil.sh"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): an empty quoted string followed by two unquoted escaped quotes -- cat > main-checkout path denies" \
+    'X=""\"\" cat > "'"$WT_REPO_LINKED"'/evil.sh"' "$WT_LINKED_DIR"
+assert_ask "write-confinement (#16866): an unquoted escaped quote before git reset --hard still asks" \
+    'X=\"a\" git -C "'"$WT_REPO_LINKED"'" reset --hard HEAD' "$WT_LINKED_DIR"
+# ...and with the rule in unquoted mode, an escaped quote or an escaped space
+# in an unquoted value no longer swallows the command word either. Each ran
+# for real bash while the guard allowed it (`X` is `a"b`, `a'b` and `a b`).
+assert_deny "write-confinement (#16866): an escaped double quote in an UNQUOTED value no longer swallows the command -- cat > main-checkout path denies" \
+    'X=a\"b cat > "'"$WT_REPO_LINKED"'/evil.sh"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): an escaped single quote in an UNQUOTED value -- cat > main-checkout path denies" \
+    "X=a\\'b cat > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_ask "write-confinement (#16866): an escaped double quote in an UNQUOTED value before git reset --hard asks" \
+    'X=a\"b git -C "'"$WT_REPO_LINKED"'" reset --hard HEAD' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): an escaped space in an UNQUOTED value no longer glues the command word onto the assignment -- cp into the main checkout denies" \
+    'X=a\ b cp /etc/hostname "'"$WT_REPO_LINKED"'/evil.sh"' "$WT_LINKED_DIR"
+assert_ask "write-confinement (#16866): an escaped space in an UNQUOTED value before git reset --hard asks" \
+    'X=a\ b git -C "'"$WT_REPO_LINKED"'" reset --hard HEAD' "$WT_LINKED_DIR"
+
+# A GENUINELY unterminated value -- no unescaped closing quote anywhere --
+# still consumes the rest of the segment, exactly as before: nothing is left
+# to scan, and the verdict is today's (allow). Real bash rejects every one of
+# these lines outright (`unexpected EOF while looking for matching '"'`), so
+# nothing is written either way.
+assert_allow "write-confinement (#16866): a genuinely unterminated value that merely looks like a write keeps allowing (today's verdict)" \
+    'X="ab cat > "'"$WT_REPO_LINKED"'/evil.sh"' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16866): the repro with its closing quote moved -- the escaped quote stays inside an unterminated value -- keeps allowing" \
+    'X="a\"b cat > "'"$WT_REPO_LINKED"'/evil.sh"' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16866): a value whose only closing byte is itself escaped is unterminated and keeps allowing" \
+    'X="a\"' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16866): a trailing backslash as the last byte does not run the walk past the end" \
+    'X="abc\' "$WT_LINKED_DIR"
+
+# The fix narrows only the assignment word; the command behind it is scanned by
+# the ordinary rules, so a write INSIDE the acting worktree, a non-writing
+# command and the bare assignment all still allow -- for the unquoted escaped
+# space too (`X=a\ cat > f` is an assignment plus a redirect for real bash).
+assert_allow "write-confinement (#16866): the same escaped-quote assignment before a write inside the acting worktree allows" \
+    "$_16866_ASSIGN cat > \"$WT_LINKED_DIR/src/f.sh\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16866): the escaped-quote assignment before a non-writing command allows" \
+    "$_16866_ASSIGN echo hi" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16866): the escaped-quote assignment on its own allows" \
+    "$_16866_ASSIGN" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16866): the escaped-space assignment before a non-writing command allows" \
+    'X=a\ b echo hi' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16866): the escaped-space assignment with only a redirect into the acting worktree allows" \
+    'X=a\ cat > "'"$WT_LINKED_DIR"'/src/f.sh"' "$WT_LINKED_DIR"
+
+# The same one-line fix restores three neighbouring shapes the six
+# reproductions do not exercise. Each was ALLOWED before it and each is a real
+# write for real bash (the target file lands), so each is pinned here.
+# (1) A DECLARATION keyword: the scan strips `export`/`declare`/`readonly`
+# and then runs the same assignment loop, and a redirect on a declaration-only
+# command really does create or truncate its target.
+assert_deny "write-confinement (#16866): an escaped-quote assignment behind export, the redirect on the declaration -- write to a main-checkout path denies" \
+    "export $_16866_ASSIGN > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): the same behind declare, appending to a main-checkout path, denies" \
+    "declare $_16866_ASSIGN >> \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): the same behind readonly denies" \
+    "readonly $_16866_ASSIGN > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+# (2) TABS as the separators around the assignment word.
+_16866_TAB=$'\t'
+assert_deny "write-confinement (#16866): the escaped-quote assignment separated from the command by tabs -- cat > main-checkout path denies" \
+    "$_16866_ASSIGN${_16866_TAB}cat${_16866_TAB}>${_16866_TAB}\"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+# (3) The assignment as the first word of a group or a subshell. (`X=… (cat >
+# f)` is NOT a valid shell shape -- an assignment needs a command -- so the
+# assignment sits INSIDE the parentheses here.)
+assert_deny "write-confinement (#16866): the escaped-quote assignment opening a brace group -- cat > main-checkout path denies" \
+    "{ $_16866_ASSIGN cat > \"$WT_REPO_LINKED/evil.sh\"; }" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16866): the escaped-quote assignment opening a subshell -- cat > main-checkout path denies" \
+    "( $_16866_ASSIGN cat > \"$WT_REPO_LINKED/evil.sh\" )" "$WT_LINKED_DIR"
+
+# -------------------------------------------------------------------------
 # #7356: Curator-revised diagnosis for the highest-volume guard-decision
 # telemetry pattern -- a real log line (`.loom/logs/guard-decisions.log`,
 # ts=2026-09-08T00:50:21Z) denied `worktree-write-confinement-unresolved-var`
@@ -3338,6 +3464,192 @@ assert_allow_in_worktree "write-confinement (#16923): ... and such a line of quo
     "X=/tmp; echo \"x \$(y
 X=/q b)\"; cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
 
+# --- #16955: only the BARE `popd` changes directory.
+#
+# The `popd` arm of _extract_write_targets_scan() restored the saved cwd for
+# every popd. bash runs `popd -n` without a cd (it drops the stack entry under
+# the top), so after `pushd <main> >/dev/null; popd -n` a relative write was
+# judged against the directory pushd saved -- the worktree -- while it landed
+# in the main checkout. The arm now asks popd_form() what follows the word:
+#   bare, or nothing but redirections  -> drops the top entry and changes to
+#                                         the one under it (as before)
+#   `-n`, then nothing but redirections -> drops the entry under the top, no cd
+#   anything else (a +N / -N count, another option or operand the scan cannot
+#                                         place) -> unknown cwd, fail closed
+# A counted popd is not guessed: which entry it removes depends on the depth
+# of a directory stack the scan cannot see, so it also stops trusting its own
+# tracked stack for the rest of the command (a later bare popd is unknown too).
+#
+# Not proven by the scan, and filed separately: that the redirections on the
+# segment succeed, so that the builtin runs at all (#16979), and that the word
+# is the shell builtin rather than an external command behind sudo (#16978).
+#
+# Fixture = the issue's: the cwd is the builder's linked `.loom-managed`
+# worktree. Verdicts probed on origin/main @ b3902adb2, where the arm read
+# every popd as a plain popd and judged the write against the directory pushd
+# saved:
+#   - of the 32 rows that expect a deny or an unknown-cwd deny, 28 ALLOWED
+#     there; the other four already denied (the control, and three whose
+#     saved cwd is the main checkout anyway: `popd 2>&1` run from the main
+#     checkout, and the two `popd > -n` rows, which pin that a target spelled
+#     -n is not read as the option);
+#   - two of the 22 allow rows DENIED there, false denies run from the main
+#     checkout cwd: `popd -n` after a pushd into /tmp or into the worktree,
+#     judged against the main checkout the popd was thought to return to;
+#   - no row outside this block changed its verdict.
+# Where the write really lands was checked in real bash 5.2.21 for each row:
+# in the main checkout for every plain deny, elsewhere for every allow and
+# every unknown-cwd deny.
+_C16955_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+_C16955_NAMED="write to '$_C16955_MAIN_RE/evil-popd-n\\.sh' resolves to the main repository checkout"
+_C16955_OUT=$(mktemp -d "${TMPDIR:-/tmp}/loom-test-16955-XXXXXX")  # a real directory, so each pushd succeeds
+
+# 1. The issue's two reproductions, each deny naming the target.
+assert_deny_reason_matches "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n; echo hi > evil-popd-n.sh denies and names the target" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n; echo hi > evil-popd-n.sh" \
+    "$_C16955_NAMED" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n; cp /tmp/a.sh evil-popd-n.sh denies and names the target" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n; cp /tmp/a.sh evil-popd-n.sh" \
+    "$_C16955_NAMED" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n; echo hi > evil-popd-n.sh denies with LOOM_WORKTREE_PATH pinned to the worktree" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n; echo hi > evil-popd-n.sh" "$WT_LINKED_DIR"
+
+# 2. The issue's controls keep their verdicts.
+assert_deny "write-confinement (#16955 control): CWD=linked worktree, pushd \"MAIN\" >/dev/null; echo hi > evil.sh still denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16955 control): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd; echo hi > evil.sh still allows" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd; echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16955 control): CWD=linked worktree, pushd /tmp >/dev/null; popd -n; echo hi > f.txt still allows (judged against /tmp)" \
+    "pushd $_C16955_OUT >/dev/null; popd -n; echo hi > f.txt" "$WT_LINKED_DIR"
+
+# 3. Not an echo-only idiom: every write idiom is judged against the
+#    directory popd -n leaves the shell in.
+assert_deny "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n; tee evil-popd-n.sh denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n; echo hi | tee evil-popd-n.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n; sed -i on evil-popd-n.sh denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n; sed -i s/a/b/ evil-popd-n.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n; mkdir evil-popd-n.d denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n; mkdir -p evil-popd-n.d" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n; mv into evil-popd-n.sh denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n; mv /tmp/a.sh evil-popd-n.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n; echo >> evil-popd-n.sh (append) denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n; echo hi >> evil-popd-n.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null && popd -n && echo hi > evil-popd-n.sh denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null && popd -n && echo hi > evil-popd-n.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n; cd defaults && echo hi > evil-popd-n.sh denies (a relative cd from MAIN lands under MAIN)" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n; cd defaults && echo hi > evil-popd-n.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n on one line and the write on the next denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n
+echo hi > evil-popd-n.sh" "$WT_LINKED_DIR"
+
+# 4. `-n` followed by redirections is still `-n`.
+assert_deny "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n >/dev/null; echo hi > evil-popd-n.sh denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n >/dev/null; echo hi > evil-popd-n.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n 2>&1; echo hi > evil-popd-n.sh denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n 2>&1; echo hi > evil-popd-n.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n > /dev/null 2>&1; echo hi > evil-popd-n.sh denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n > /dev/null 2>&1; echo hi > evil-popd-n.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16955): CWD=linked worktree, pushd src >/dev/null; popd -n >/dev/null; echo x > f.txt allows (judged against the worktree subdir)" \
+    "pushd src >/dev/null; popd -n >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16955): CWD=main checkout, pushd <worktree>/src >/dev/null; popd -n; echo hi > f.txt allows (stays in the worktree subdir)" \
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; popd -n; echo hi > f.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16955): CWD=main checkout, pushd /tmp >/dev/null; popd -n; cp /tmp/a.sh f.txt allows (stays in /tmp)" \
+    "pushd $_C16955_OUT >/dev/null; popd -n; cp /tmp/a.sh f.txt" "$WT_REPO_LINKED"
+
+# 5. `popd -n` drops the stack entry under the top and keeps the cwd, so the
+#    bare popd after it finds one entry less.
+assert_deny "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n; popd (stack now empty, bash stays in MAIN); echo x > f.txt denies" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n; popd >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16955): CWD=linked worktree, pushd /tmp >/dev/null; pushd \"MAIN\" >/dev/null; popd -n (drops /tmp); popd (returns to the worktree); echo x > f.txt allows" \
+    "pushd $_C16955_OUT >/dev/null; pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n; popd >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+
+# 6. The bare builtin keeps restoring the saved cwd, whatever redirections
+#    ride on it. bash runs each of these as a plain popd.
+for _c16955_tail in ">/dev/null" "> /dev/null" "2>&1" ">/dev/null 2>&1" "2>& 1" "2>/dev/null" "&>/dev/null" "< /dev/null" "</dev/null" ">&/dev/null" ">& /dev/null" "<> /dev/null" "3<> /dev/null" "<>/dev/null" "3<>/dev/null" \
+    '1>&/dev/null' '01>& /dev/null' '2>&"1"' '0<&0' '2>&-' '3>&2-' '3>&"2"-'; do
+    assert_allow "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd $_c16955_tail; echo x > f.txt allows (redirect-only tail is the bare builtin)" \
+        "pushd \"$WT_REPO_LINKED\" >/dev/null; popd $_c16955_tail; echo x > f.txt" "$WT_LINKED_DIR"
+done
+assert_deny "write-confinement (#16955): CWD=main checkout, pushd /tmp >/dev/null; popd 2>&1; echo x > f.txt denies (the bare popd returned to the main checkout)" \
+    "pushd $_C16955_OUT >/dev/null; popd 2>&1; echo x > f.txt" "$WT_REPO_LINKED"
+# Only stdout supports the filename form of >&. Invalid or unproven
+# duplication operands must not establish a directory change.
+for _c16955_tail in '0>&/dev/null' '2>& /dev/null' '3>&/dev/null' '<&/dev/null' '2>&1-2' '2<&1--' '2>&--' '2>&"1-"' '2>&""-'; do
+    assert_deny_reason_matches "write-confinement (#16955): popd $_c16955_tail leaves cwd unknown" \
+        "pushd src >/dev/null; popd $_c16955_tail; echo hi > local.txt" 'repo#600' "$WT_LINKED_DIR"
+done
+# Redirections consume their own operands. Only the remaining words are
+# builtin arguments, irrespective of where the redirections occurred.
+for _c16955_tail in '>/dev/null -n' '> /dev/null -n' '2>/dev/null -n' '2>&1 -n' \
+    "'-n'" '"-n"' '-n -n' '-n >/dev/null -n' '-n --' '2>&1 "-n" --' '-n>/dev/null'; do
+    assert_allow "write-confinement (#16955): popd $_c16955_tail stays in the worktree subdirectory" \
+        "pushd \"$WT_LINKED_DIR/src\" >/dev/null; popd $_c16955_tail; echo hi > local.txt" "$WT_REPO_LINKED"
+done
+for _c16955_tail in '--' '> /dev/null --' '-- -n'; do
+    assert_allow "write-confinement (#16955): popd $_c16955_tail restores the worktree" \
+        "pushd \"$WT_REPO_LINKED\" >/dev/null; popd $_c16955_tail; echo hi > local.txt" "$WT_LINKED_DIR"
+done
+for _c16955_tail in '2>&1 -n' '2>/dev/null -n'; do
+    assert_deny_reason_matches "write-confinement (#16955): popd $_c16955_tail keeps the resolved checkout target" \
+        "pushd \"$WT_REPO_LINKED\" >/dev/null; popd $_c16955_tail; echo hi > evil-popd-n.sh" "$_C16955_NAMED" "$WT_LINKED_DIR"
+done
+# ...and a redirection TARGET that happens to be spelled -n is not the option.
+#    Read as the option this would be `popd -n`, which stays in the pushed
+#    directory; the bare builtin returns to the main checkout instead.
+assert_deny "write-confinement (#16955): CWD=main checkout, pushd <worktree>/src >/dev/null; popd > -n; echo x > f.txt denies (a bare popd redirected to a file named -n returns to the main checkout)" \
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; popd > -n; echo x > f.txt" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16955): CWD=main checkout, pushd <worktree>/src >/dev/null; popd 2>-n; echo x > f.txt denies (attached target named -n)" \
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; popd 2>-n; echo x > f.txt" "$WT_REPO_LINKED"
+
+# 7. A count (`+N` / `-N`) is not guessed. bash removes the entry it names and
+#    changes directory only when that entry is the top one, which the scan
+#    cannot know: the cwd is unknown and a relative write fails closed, from
+#    a pushd into the main checkout and from a harmless one alike.
+for _c16955_count in "+1" "+0" "-0" "-1" "-n +1" "-- +1"; do
+    assert_deny_reason_matches "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd $_c16955_count; echo hi > evil-popd-n.sh denies as unknown-cwd" \
+        "pushd \"$WT_REPO_LINKED\" >/dev/null; popd $_c16955_count; echo hi > evil-popd-n.sh" 'repo#600' "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#16955): CWD=linked worktree, pushd /tmp >/dev/null; popd +1; echo hi > f.txt denies as unknown-cwd (the scan cannot see the stack depth, so it does not assume bash stayed in /tmp)" \
+    "pushd $_C16955_OUT >/dev/null; popd +1; echo hi > f.txt" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16955): CWD=main checkout, pushd /tmp >/dev/null; popd -1; echo hi > f.txt denies as unknown-cwd" \
+    "pushd $_C16955_OUT >/dev/null; popd -1; echo hi > f.txt" 'repo#600' "$WT_REPO_LINKED"
+# An operand the scan cannot place fails the same way: a process substitution
+# is a WORD of the builtin (bash: `popd: /dev/fd/63: invalid argument`), never
+# a redirection, so it is not read as one.
+assert_deny_reason_matches "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd <(echo -n); echo hi > evil-popd-n.sh denies as unknown-cwd (a process substitution is an operand)" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd <(echo -n); echo hi > evil-popd-n.sh" 'repo#600' "$WT_LINKED_DIR"
+# Absolute targets are not judged against the cwd, so they keep their verdict.
+assert_allow "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd +1; echo hi > <worktree>/ok.txt allows (absolute target inside the worktree)" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd +1; echo hi > $WT_LINKED_DIR/ok.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd +1; echo hi > /tmp target allows" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd +1; echo hi > /tmp/loom-test-$$-16955-abs.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n; echo hi > <worktree>/ok.txt allows" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n; echo hi > $WT_LINKED_DIR/ok.txt" "$WT_LINKED_DIR"
+
+# 8. A counted popd may have removed any stack entry, so the tracked stack is
+#    not trusted for the rest of the command: a later bare popd is unknown
+#    too, even after an absolute cd re-established the cwd.
+assert_deny_reason_matches "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd +1; popd; echo hi > evil-popd-n.sh denies as unknown-cwd (bare popd after a counted one)" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd +1; popd; echo hi > evil-popd-n.sh" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd +1; cd <worktree>; popd; echo hi > f.txt denies as unknown-cwd" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd +1; cd \"$WT_LINKED_DIR\"; popd; echo hi > f.txt" 'repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd +1; cd <worktree>; echo hi > f.txt allows (an absolute cd is exact on its own)" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd +1; cd \"$WT_LINKED_DIR\"; echo hi > f.txt" "$WT_LINKED_DIR"
+# `popd -n` never changes directory, so it must not discard the cwd an absolute
+# cd re-established after an untrusted counted popd.
+assert_allow "write-confinement (#16955): CWD=linked worktree, pushd src; pushd ..; popd +1; cd <worktree>; popd -n; echo hi > local.txt allows (-n keeps the cwd the absolute cd set)" \
+    "pushd src >/dev/null; pushd .. >/dev/null; popd +1; cd \"$WT_LINKED_DIR\"; popd -n; echo hi > local.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd +1; pushd /tmp >/dev/null; echo hi > f.txt allows (a pushd sets the cwd regardless of the stack)" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd +1; pushd $_C16955_OUT >/dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
+
+# 9. A popd with no pushd behind it in this command changes nothing, exactly
+#    as before.
+assert_allow "write-confinement (#16955): CWD=linked worktree, bare popd (empty stack) allows" \
+    "popd" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16955): CWD=linked worktree, popd -n (empty stack) allows" \
+    "popd -n; echo x > f.txt" "$WT_LINKED_DIR"
+
+rm -rf "$_C16955_OUT"
 # --- #17077: a subshell `(` that does not START its segment is pushed too ---
 # qsplit() cuts a command on `;`, `&`, `|` and newlines only, so bash opens a
 # subshell in the MIDDLE of a segment whenever a compound command introduces one
