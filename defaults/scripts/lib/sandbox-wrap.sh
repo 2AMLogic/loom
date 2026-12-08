@@ -105,6 +105,15 @@ loom_sandbox_wrap() {
     fi
 
     scratch_root="${LOOM_GUARD_SCRATCH_ROOT:-}"
+    if [[ -z "$scratch_root" ]]; then
+        # The resolver is only sourced by loom_sandbox_enabled when the flag
+        # came from config; with LOOM_SWEEP_SANDBOX set it is still absent, and
+        # skipping the lookup would silently ignore guards.scratchRoot.
+        if ! declare -F loom_config_get >/dev/null 2>&1 && [[ -f "$(dirname "${BASH_SOURCE[0]}")/config-resolver.sh" ]]; then
+            # shellcheck source=./config-resolver.sh
+            source "$(dirname "${BASH_SOURCE[0]}")/config-resolver.sh"
+        fi
+    fi
     if [[ -z "$scratch_root" ]] && declare -F loom_config_get >/dev/null 2>&1; then
         cfg="$(loom_config_get "$workspace" "guards.scratchRoot" "" 2>/dev/null || true)"
         scratch_root="$cfg"

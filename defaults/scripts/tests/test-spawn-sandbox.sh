@@ -130,6 +130,15 @@ on_env="$(run_codex "$LINKED" LOOM_SWEEP_SANDBOX=1)"
 has "LOOM_SWEEP_SANDBOX=1 over config off: wrapped" "$on_env" "sandbox exec --worktree"
 
 echo ""
+echo "Testing guards.scratchRoot is honoured when the flag is set via env..."
+printf '{"guards":{"scratchRoot":"%s"}}\n' "$WORK/custom-scratch" >"$REPO/.loom/config.json"
+scratch_env="$(run_codex "$LINKED" LOOM_SWEEP_SANDBOX=1)"
+has "env flag on: config guards.scratchRoot is granted" "$scratch_env" \
+    "--scratch $WORK/custom-scratch"
+lacks "env flag on: the default scratch root is not used" "$scratch_env" \
+    "--scratch $WORK/home/.cache/loom/session-scratch"
+
+echo ""
 echo "Testing a primary checkout is skipped, with a marker..."
 set_config true
 skip_out="$(run_codex "$REPO")"
