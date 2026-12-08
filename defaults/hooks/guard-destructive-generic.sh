@@ -4170,7 +4170,7 @@ function _subst_word_hides_shell(tok,   base) {
     if (base == "" || base ~ /[$`]/) return 1
     return (base ~ /^(bash|sh|zsh|dash|ksh|eval|source|\.|env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/)
 }
-function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured, tmp_open, tmp_close, tmp_word) {
+function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen_structured, tmp_open, tmp_close, tmp_word, tmp_rest, tmp_k) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -4212,8 +4212,10 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
             # not close (`V=$(bash --version`, `` V=`bash ``) hides its command
             # word inside the token split; the substitution may run a shell
             # that owns the heredoc. This guard cannot resolve it: fail closed.
+            tmp_rest = toks[j]
+            for (tmp_k = j + 1; tmp_k <= m; tmp_k++) tmp_rest = tmp_rest " " toks[tmp_k]
             if (toks[j] ~ /=.*[$][(]/) {
-                tmp_open = toks[j]; tmp_close = toks[j]
+                tmp_open = tmp_rest; tmp_close = tmp_rest
                 gsub(/[^(]/, "", tmp_open); gsub(/[^)]/, "", tmp_close)
                 if (length(tmp_open) > length(tmp_close)) {
                     tmp_word = toks[j]
@@ -4222,7 +4224,7 @@ function interpreter_opener_kind(line,   n, segs, i, seg, m, toks, j, base, seen
                     if (_subst_word_hides_shell(tmp_word)) return "unresolvable"
                 }
             } else if (toks[j] ~ /=.*`/) {
-                tmp_open = toks[j]
+                tmp_open = tmp_rest
                 gsub(/[^`]/, "", tmp_open)
                 if (length(tmp_open) % 2 == 1) {
                     tmp_word = toks[j]

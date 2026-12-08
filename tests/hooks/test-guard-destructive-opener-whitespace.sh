@@ -174,6 +174,13 @@ $GH17068
 EOF
 )" "$GH17068_PATTERN"
 
+# A CLOSED substitution before a data command stays maskable (parity corpus
+# #16919): the paren balance is read over the whole segment, not one token.
+assert_allow_in_worktree "opener whitespace (#17068, P1 control): 'T=x && R=\$(bash --version) cat <<EOF' with an inert variable write in the body allows" \
+    "T=/tmp/loom-17068-nt && R=\$(bash --version) cat <<'EOF'
+echo x > \$UNSET_17068/f.sh
+EOF" "$WT17068_DIR"
+
 rm -rf "$WT17068_REPO"
 
 echo ""
