@@ -15,6 +15,7 @@ pub mod refusal;
 mod seat_timing;
 #[cfg(target_os = "linux")]
 mod worker;
+mod worker_env;
 
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

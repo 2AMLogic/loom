@@ -1203,6 +1203,7 @@ fn config() -> Config {
         volume: "private-volume".into(),
         profile: "/external/account".into(),
         gh_config: None,
+        gh_gateway: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
@@ -1384,6 +1385,7 @@ fn ambiguous_lease_is_durable_and_stopped_container_recovery_retains_last_owner(
         volume: "volume".into(),
         profile: "/external/profile".into(),
         gh_config: None,
+        gh_gateway: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
@@ -2809,6 +2811,7 @@ fn a_target_without_a_recorded_bind_stays_private() {
         volume: "v".into(),
         profile: PathBuf::from("/nonexistent"),
         gh_config: None,
+        gh_gateway: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: vec![id.slug.clone()],
@@ -2863,6 +2866,7 @@ fn save_writes_pretty_private_json_atomically_and_requires_existing_parent_dir()
         volume: "v".into(),
         profile: PathBuf::from("/nonexistent"),
         gh_config: None,
+        gh_gateway: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
@@ -2961,4 +2965,117 @@ fn save_writes_pretty_private_json_atomically_and_requires_existing_parent_dir()
     let bare_res = save(bare, &first);
     let _ = std::fs::remove_file(bare);
     assert!(bare_res.is_err(), "bare filename with empty parent must be rejected");
+}
+
+/// #17271: a private-clone seat mounts the daemon's `.loom/gh-config-gateway`
+/// read-only at `/run/loom/.loom/gh-config-gateway` (keeping the
+/// `.loom/gh-config-gateway` suffix `safe_base` requires) and exports
+/// `LOOM_GH_GATEWAY_DIR`, while legacy `workspace.json` files without
+/// `gh_gateway` keep deserializing and validating as `None`.
+#[test]
+fn private_workspace_gh_gateway_mount_validation_and_backwards_compat() {
+    let legacy = serde_json::json!({
+        "schema_version": 1,
+        "account": "account",
+        "container": "session",
+        "engine": "engine",
+        "repository": "https://forge.example/a/b.git",
+        "base": "main",
+        "volume": "private-volume",
+        "profile": "/external/account",
+        "gh_config": null
+    });
+    let parsed: Config = serde_json::from_value(legacy).unwrap();
+    assert_eq!(parsed.gh_gateway, None);
+
+    let mut cfg = config();
+    let gw_host = PathBuf::from("/daemon/.loom/gh-config-gateway");
+    cfg.gh_gateway = Some(gw_host.clone());
+
+    let mut state = serde_json::json!({
+        "Config": {
+            "Labels": {
+                "loom.workspace-mode": MODE,
+                "loom.account": cfg.account,
+                "loom.repository": cfg.repository,
+                "loom.workspace": REPO
+            },
+            "User": "1000:1000",
+            "Entrypoint": ["/usr/bin/tini"],
+            "Cmd": ["--", "/bin/sleep", "infinity"]
+        },
+        "HostConfig": {
+            "Privileged": false,
+            "ReadonlyRootfs": true,
+            "CapDrop": ["ALL"],
+            "SecurityOpt": ["no-new-privileges"]
+        },
+        "Mounts": [
+            {"Destination": ROOT, "Type": "volume", "Name": cfg.volume, "RW": true},
+            {"Destination": PROFILE, "Type": "bind", "Source": cfg.profile, "RW": true},
+            {"Destination": GH_GATEWAY, "Type": "bind", "Source": gw_host, "RW": false}
+        ]
+    });
+    for name in bundle::PROFILE_CONTROLS {
+        state["Mounts"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "Destination": bundle::control_destination(name),
+                "Type": "bind",
+                "Source": cfg.profile.join(name),
+                "RW": false,
+            }));
+    }
+    docker::validate_settings(&cfg, &state).unwrap();
+
+    // Writable gateway bind is refused.
+    let mut rw = state.clone();
+    rw["Mounts"][2]["RW"] = serde_json::json!(true);
+    assert!(docker::validate_settings(&cfg, &rw).is_err());
+
+    // Wrong host source is refused.
+    let mut wrong_src = state.clone();
+    wrong_src["Mounts"][2]["Source"] = serde_json::json!("/elsewhere/.loom/gh-config-gateway");
+    assert!(docker::validate_settings(&cfg, &wrong_src).is_err());
+
+    // Missing gateway mount when config expects one is refused.
+    let mut missing = state.clone();
+    missing["Mounts"].as_array_mut().unwrap().remove(2);
+    assert!(docker::validate_settings(&cfg, &missing).is_err());
+    // ...while a legacy config with `gh_gateway: None` validates that same container.
+    assert!(docker::validate_settings(&parsed, &missing).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_gh_gateway_selects_trusted_publication_and_refuses_symlinks() {
+    use std::os::unix::fs::PermissionsExt;
+    let td = tempfile::tempdir().unwrap();
+    let ws = td.path().join("ws");
+    let gw = ws.join(".loom").join(crate::forge_gateway::DIR_NAME);
+    std::fs::create_dir_all(&gw).unwrap();
+    std::fs::set_permissions(&gw, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(gw.join("gh-ok"), "/usr/bin/gh").unwrap();
+    std::fs::set_permissions(gw.join("gh-ok"), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let resolved = lifecycle::resolve_gh_gateway_with(&ws, None, None, None, None).unwrap();
+    assert_eq!(resolved, gw.canonicalize().unwrap());
+
+    // Without gh-ok marker, safe_base fails and nothing is returned.
+    std::fs::remove_file(gw.join("gh-ok")).unwrap();
+    assert!(lifecycle::resolve_gh_gateway_with(&ws, None, None, None, None).is_none());
+
+    // A symlinked `.loom` is never followed even if the target is a valid safe_base.
+    let real = td.path().join("real");
+    let real_gw = real.join(".loom").join(crate::forge_gateway::DIR_NAME);
+    std::fs::create_dir_all(&real_gw).unwrap();
+    std::fs::set_permissions(&real_gw, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(real_gw.join("gh-ok"), "/usr/bin/gh").unwrap();
+    std::fs::set_permissions(real_gw.join("gh-ok"), std::fs::Permissions::from_mode(0o600))
+        .unwrap();
+    let aliased = td.path().join("aliased");
+    std::fs::create_dir_all(&aliased).unwrap();
+    std::os::unix::fs::symlink(real.join(".loom"), aliased.join(".loom")).unwrap();
+    assert!(lifecycle::resolve_gh_gateway_with(&aliased, None, None, None, None).is_none());
 }
