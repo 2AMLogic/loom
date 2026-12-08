@@ -3197,6 +3197,18 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
 # still 1/2 when `seg` runs out) just consumes to the end of `seg`, the same
 # safe "never widen a deny, never mis-split" fallback qsplit()/mask_ws()
 # already use elsewhere in this file.
+#
+# A BACKSLASH ESCAPES THE NEXT BYTE outside single quotes (#16866) -- the
+# rule qsplit()/mask_ws()/mask_gt() already apply; inside single quotes a
+# backslash is literal, as in bash. Without it `X="a\"b"` CLOSED its value
+# at the `\"`, the real closing quote of the value RE-OPENED it, and the walk
+# swallowed the WHOLE segment as one assignment word: both callers then saw
+# "nothing but assignments" and never scanned the command, so a main-checkout
+# write behind that prefix was allowed (#4178) and a prefixed
+# `git reset --hard` stopped asking. The rule must hold in BOTH unquoted and
+# double-quoted mode: applied to double-quoted mode alone, `X=\"\" cat > f`
+# regresses from deny to allow, because the unquoted `\"` still opens a span
+# that is then never closed.
 function match_assignword(seg,   n, i, c, mode) {
     if (!match(seg, /^[A-Za-z_][A-Za-z0-9_]*=/)) return 0
     n = length(seg)
@@ -3204,6 +3216,9 @@ function match_assignword(seg,   n, i, c, mode) {
     mode = 0   # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
     while (i <= n) {
         c = substr(seg, i, 1)
+        # A backslash escapes the next byte (see the header); one at the very
+        # end escapes nothing and is just a byte.
+        if (c == "\\" && mode != 1 && i < n) { i += 2; continue }
         if (mode == 0) {
             if (c == SQ) { mode = 1; i++; continue }
             if (c == DQ) { mode = 2; i++; continue }
@@ -12075,6 +12090,54 @@ function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
         }
     }
 }
+# Bash accepts an fd number, a close (-), or a move (fd followed by an
+# unquoted -). Only stdout also accepts a filename with >&. A leading
+# unquoted - is a close token, so any suffix is not part of a filename.
+function popd_dup_ok(op, raw,   value) {
+    if (raw ~ /^-/) return raw == "-"
+    value = cmdword_static(raw)
+    if (CMDW_UNKNOWN || value == "") return 0
+    if (raw ~ /-$/) return value ~ /^[0-9]+-$/
+    return value ~ /^([0-9]+|-)$/ || op ~ /^(0*1)?>&$/
+}
+# Classify popd after consuming its shell redirections (#16955). Read one
+# operator and operand at a time, so an adjacent redirect starts a new token
+# and a redirect target named -n is never a builtin option. Counts and
+# unrecognized words leave the stack and cwd unknown. Filesystem and fd
+# availability at execution time are outside this syntax check (#16979).
+function popd_form(si, rest,   op, raw, value, nocd, endopts) {
+    while (1) {
+        sub(/^[ \t]+/, "", rest)
+        if (rest == "") return nocd ? "nocd" : "cd"
+        op = ""
+        if (match(rest, /^([0-9]*(<<<|<<-|<<|<>|>>|>\||[<>]&|[<>])|&>>?)/)) {
+            op = substr(rest, 1, RLENGTH)
+            rest = substr(rest, RLENGTH + 1)
+            # qsplit cuts >& and <& at the ampersand. Rejoin only when it
+            # immediately follows the operator; a spaced & is a separator.
+            if (rest == "" && op ~ /^[0-9]*[<>]$/ && qsplit_op[si] == "&" && si < n) {
+                op = op "&"
+                rest = segs[++si]
+            }
+            sub(/^[ \t]+/, "", rest)
+        }
+        # One shell word made up of literal, escaped, or quoted pieces.
+        # Preserve quoting for cmdword_static; a metacharacter outside a
+        # word either starts the next redirect or leaves the form unknown.
+        if (rest ~ /^#/ || !match(rest, /^([^[:space:]\\\047"\140<>()&;|]|\\.|"([^"\\]|\\.)*"|\047[^\047]*\047)+/)) return "other"
+        raw = substr(rest, 1, RLENGTH)
+        rest = substr(rest, RLENGTH + 1)
+        if (op != "") {
+            if (op ~ /[<>]&$/ && !popd_dup_ok(op, raw)) return "other"
+        } else {
+            value = cmdword_static(raw)
+            if (CMDW_UNKNOWN) return "other"
+            if (value == "--") endopts = 1
+            else if (value == "-n") { if (!endopts) nocd = 1 }
+            else return "other"
+        }
+    }
+}
 # sw_is_intro(w) -- a word after which bash expects a command, so that a `(`
 # directly after it opens a subshell (#17077). `{` and `!` count only as whole
 # words; a `)` or `{` that merely ENDS a word (a case-item closer `a)`, a
@@ -12202,6 +12265,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         SEP = sprintf("%c", 31)
         curcwd = startcwd
         sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
+        pd_poisoned = 0; pd_form = ""                # #16955 counted popd / its shape
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -12445,8 +12509,32 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # redirections as writes in the cwd the shell is really in. Only
             # the bare `sudo ` prefix is stripped above, so `sudo -n popd`
             # and a `/usr/bin/sudo popd` never reached this arm either way.
+            # The words after it decide whether
+            # bash changes directory at all (popd_form(), #16955): this arm
+            # used to restore the saved cwd for every popd, so after
+            # `pushd d >/dev/null; popd -n` -- which drops a stack entry and
+            # stays in d -- a relative write was judged against the directory
+            # pushd saved while it landed in d.
             if (!testseg[i] && !seg_sudo && toks[1] == "popd") {
-                if (pd_depth > 0) { curcwd = pd_stack[pd_depth]; pd_depth-- }
+                pd_form = popd_form(i, substr(seg, 5))
+                if (pd_form == "nocd") {
+                    # `popd -n` never changes directory, so the cwd tracked
+                    # (or re-established by an absolute cd) stays valid even
+                    # when the stack is no longer trusted.
+                    if (!pd_poisoned && pd_depth > 0) pd_depth--
+                } else if (pd_form == "other") {
+                    # A counted popd may have removed ANY stack entry, so the
+                    # tracked stack is as unknown as the cwd: a later bare
+                    # popd of this command can return anywhere. The cwd is
+                    # unknown from the next segment on, and the stack is not
+                    # trusted again for the rest of the command.
+                    pd_poisoned = 1
+                    pend_unknown = 1
+                } else if (pd_poisoned) {
+                    pend_unknown = 1
+                } else if (pd_depth > 0) {
+                    curcwd = pd_stack[pd_depth]; pd_depth--
+                }
                 continue
             }
             # COMMAND-WORD RECOGNITION (repo#600): the shared static recognizer
@@ -14139,7 +14227,7 @@ if worktree_isolation_guard_enabled && \
                 strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
                 if [[ "$_wclassify" != /* ]]; then
                     if _wt_isolation_in_play; then
-                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, or a cd inside a conditional), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, a cd inside a conditional, or a popd with an argument this guard cannot place, such as a +N / -N stack count (#16955)), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, use a bare popd or popd -n, or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
                     fi
                     continue
                 fi
