@@ -3842,6 +3842,30 @@ with nothing in it); only an unreadable value is omitted. Additive optional
 fields: no `schema_version` bump, and a record written without them decodes
 with both absent.
 
+**Daemon unit cgroup (Issue #17325).** The two counts above do not name the
+ceiling that refused threads on loom-crew-5: the daemon's own unit cgroup
+(`loom-daemon.service`, `TasksMax`) holds the agent subtrees and sat at its
+`pids.max` while the user slice stayed far below its own. Each record therefore
+also carries three optional counters of the cgroup that `/proc/self/cgroup`
+resolves to (its `0::` entry, under the cgroup v2 mount at `/sys/fs/cgroup`),
+exported the same way — raw, one series per host, no `_ewma_` twin, one
+independent point per counter:
+
+| Field | Gauge | Unit | Source |
+|---|---|---|---|
+| `daemon_unit_pids_current` | `loom.daemon.unit_pids_current` | `{task}` | `pids.current` |
+| `daemon_unit_pids_max` | `loom.daemon.unit_pids_max` | `{task}` | `pids.max` (`TasksMax`) |
+| `daemon_unit_pids_events_max` | `loom.daemon.unit_pids_events_max` | `{event}` | the `max` line of `pids.events`: fork/clone refusals charged to the cgroup |
+
+Each is absent, never `0`, when it cannot be read: not Linux, cgroup v1, or a
+cgroup the daemon cannot resolve under the mount. A `pids.max` of `max`
+(unlimited) is not a number, so it has no point. A private cgroup namespace
+resolves to `0::/`, the mount's own root, which has no `pids.*` files; a path
+spelled with `..` (a cgroup outside the namespace root) is not joined to the
+mount. Both read as absent. `unit_pids_events_max` only grows while the cgroup
+lives; its increase across a window is the number of refusals in it. Additive
+optional fields: no `schema_version` bump.
+
 **CPU package energy (Issue #17238).** On Linux each record also carries the
 optional `cpu_package_energy_joules`: the energy the host's CPU packages have
 drawn, cumulative, in joules. It comes from the kernel's powercap interface:

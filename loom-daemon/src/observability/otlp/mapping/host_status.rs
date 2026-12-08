@@ -100,8 +100,9 @@ pub(super) fn samples(r: &HostStatusRecord, time_unix_nano: u64) -> Vec<MetricSa
             time_unix_nano,
         });
     }
-    // The daemon's thread count and its user slice's task count: one
-    // instantaneous, unlabelled gauge each per readable tick.
+    // The daemon's thread count, its user slice's task count and its own
+    // cgroup's pids counters: one instantaneous, unlabelled gauge each per
+    // readable tick.
     for (name, description, unit, count) in [
         (
             "loom.daemon.threads",
@@ -117,6 +118,30 @@ pub(super) fn samples(r: &HostStatusRecord, time_unix_nano: u64) -> Vec<MetricSa
              sampled instantaneously (not filtered); no point for a tick whose read failed.",
             "{task}",
             r.user_slice_tasks,
+        ),
+        (
+            "loom.daemon.unit_pids_current",
+            "Tasks (processes and threads) charged to the cgroup the loom-daemon process runs in \
+             (cgroup v2 pids.current of the cgroup /proc/self/cgroup resolves to): the daemon unit, \
+             agent subtrees included, sampled instantaneously (not filtered); no point for a tick \
+             whose read failed.",
+            "{task}",
+            r.daemon_unit_pids_current,
+        ),
+        (
+            "loom.daemon.unit_pids_max",
+            "Task limit of the cgroup the loom-daemon process runs in (cgroup v2 pids.max, i.e. \
+             TasksMax); no point when the limit is `max` (unlimited) or the read failed.",
+            "{task}",
+            r.daemon_unit_pids_max,
+        ),
+        (
+            "loom.daemon.unit_pids_events_max",
+            "Fork/clone refusals charged to the cgroup the loom-daemon process runs in (the `max` \
+             counter of cgroup v2 pids.events), as read: it only grows while the cgroup lives; no \
+             point for a tick whose read failed.",
+            "{event}",
+            r.daemon_unit_pids_events_max,
         ),
     ] {
         if let Some(count) = count {

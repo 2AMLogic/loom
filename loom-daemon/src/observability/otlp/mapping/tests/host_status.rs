@@ -16,6 +16,9 @@ fn record() -> HostStatusRecord {
         cpu_package_energy_joules: None,
         daemon_threads: None,
         user_slice_tasks: None,
+        daemon_unit_pids_current: None,
+        daemon_unit_pids_max: None,
+        daemon_unit_pids_events_max: None,
     };
     r.raw.insert("cpu_utilisation".into(), 0.25);
     r.filtered.insert("cpu_utilisation".into(), 0.2);
@@ -328,6 +331,53 @@ fn a_record_without_a_task_count_exports_no_task_gauge() {
     for absent in ["loom.daemon.threads", "loom.host.user_slice_tasks"] {
         assert!(!names.contains(&absent), "{absent} must be absent: {names:?}");
     }
+}
+
+// ---- #17325: the daemon unit's own cgroup pids counters ----
+
+#[test]
+fn unit_pids_are_gauges_and_an_absent_one_leaves_a_gap() {
+    let pinned = HostStatusRecord {
+        daemon_unit_pids_current: Some(70_282),
+        daemon_unit_pids_max: Some(70_282),
+        daemon_unit_pids_events_max: Some(8245),
+        ..record()
+    };
+    // Unlimited unit: no `pids.max` point, but the other two still flow.
+    let unlimited = HostStatusRecord {
+        daemon_unit_pids_current: Some(444),
+        daemon_unit_pids_events_max: Some(0),
+        ..record()
+    };
+    let batch = vec![
+        envelope("host-unit", TelemetryRecord::HostStatus(pinned)),
+        envelope("host-unit", TelemetryRecord::HostStatus(unlimited)),
+        envelope("host-unit", TelemetryRecord::HostStatus(record())),
+    ];
+    let request = build_metrics_request(&batch).expect("host.status is a gauge kind");
+    assert_eq!(
+        count_gauge(&request, "loom.daemon.unit_pids_current"),
+        ("{task}".to_string(), vec![70_282.0, 444.0])
+    );
+    assert_eq!(
+        count_gauge(&request, "loom.daemon.unit_pids_max"),
+        ("{task}".to_string(), vec![70_282.0])
+    );
+    assert_eq!(
+        count_gauge(&request, "loom.daemon.unit_pids_events_max"),
+        ("{event}".to_string(), vec![8245.0, 0.0])
+    );
+    // A record that read none of them exports none of them.
+    let names: Vec<String> = metrics_of(record())
+        .iter()
+        .map(|m| m.name.clone())
+        .collect();
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("loom.daemon.unit_pids_")),
+        "{names:?}"
+    );
 }
 
 // ---- #17238: CPU package energy ----
