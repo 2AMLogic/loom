@@ -1489,10 +1489,19 @@ mod tests {
         assert!(!rendered.contains("1 host(s): 1 up"));
     }
 
+    /// The per-host timeout must classify a hung host `Unreachable` without
+    /// stalling the rest of the fanout. #17290: the budget is a liveness
+    /// bound, not a latency assertion. `fetch_status` runs on tokio's blocking
+    /// pool, so the fast host only resolves `Up` if a second pool thread is
+    /// spawned, scheduled and finished inside the budget — at the original
+    /// 50 ms a loaded CI runner could miss that window and report the fast
+    /// host `Unreachable` too. The budget therefore sits well above
+    /// thread-spawn and scheduling latency, with the hang and the elapsed
+    /// bound scaled to keep the "not stalled by the slow host" separation.
     #[tokio::test]
     async fn per_host_timeout_classifies_unreachable_without_stalling() {
         let mut responses = HashMap::new();
-        responses.insert("slow-host".to_string(), MockOutcome::Hang(Duration::from_millis(500)));
+        responses.insert("slow-host".to_string(), MockOutcome::Hang(Duration::from_millis(1000)));
         responses.insert("fast-host".to_string(), MockOutcome::Output(up_output(r#"{}"#)));
         let source: Arc<dyn HostStatusSource> = Arc::new(MockSource::new(responses));
 
@@ -1502,12 +1511,13 @@ mod tests {
 
         let local = HostReport::local_up(serde_json::json!({}));
         let start = std::time::Instant::now();
-        let report = collect_fleet_report(source, registry, local, Duration::from_millis(50)).await;
+        let report =
+            collect_fleet_report(source, registry, local, Duration::from_millis(250)).await;
         let elapsed = start.elapsed();
 
         // Bounded by the per-host timeout, not the hang duration — the fast
         // host is not stalled by the slow one.
-        assert!(elapsed < Duration::from_millis(400), "elapsed: {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(750), "elapsed: {elapsed:?}");
 
         let slow = report
             .hosts
