@@ -166,15 +166,28 @@ fn every_unverified_private_shape_is_refused_for_a_mutable_role() {
     // Identical manifests and adapters; the ONLY difference is that no Codex
     // account here owns a private clone. Ordinary host admission must be
     // completely unchanged: the same capability refusal, no containment claim.
+    // The pin goes with the accounts: a `LOOM_CODEX_PROFILE` naming an account
+    // this root does not provision is a stale pin, refused for itself and
+    // never walked (#15356), not a bare host.
     {
         let empty = tempfile::tempdir().unwrap();
-        let _no_profiles =
-            Environment::set(&[("LOOM_CODEX_PROFILE_ROOT", Some(empty.path().into()))]);
+        let _no_profiles = Environment::set(&[
+            ("LOOM_CODEX_PROFILE_ROOT", Some(empty.path().into())),
+            ("LOOM_CODEX_PROFILE", None),
+        ]);
         let refused =
             resolve_for_dispatch_with(&root, "builder", Some("codex"), &mut preparer(&root, None))
                 .unwrap_err();
         assert_eq!(refused.unmet_capabilities, vec!["worktreeIsolation"]);
-        assert!(refused.reason.contains("bare-host"), "{}", refused.reason);
+        // A contained draw walks an all-host pool and names the repository no
+        // private clone registers (#14110) rather than a generic answer.
+        assert!(
+            refused
+                .reason
+                .contains("no private-clone account registers"),
+            "{}",
+            refused.reason
+        );
         // And with no preparer at all — every probe and lock-held path — the
         // refusal is byte-for-byte the pre-#8787 one.
         let static_refusal =
