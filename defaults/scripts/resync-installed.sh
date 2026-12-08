@@ -510,9 +510,10 @@
 #       Lets callers (e.g. the #3770 warning) use --dry-run as a cheap check.
 #       Also, in a linked consumer (#16399; dry run or not): the host channel's
 #       layout_version differs from the consumer's, a recorded link is not a
-#       symlink into that channel, or the channel is not on this host. Nothing
-#       was written; re-link the consumer. When the layouts agree the run
-#       prints `linked: nothing to refresh` and exits 0.
+#       symlink into that channel or does not point at its recorded target
+#       (#17126), or the channel is not on this host. Nothing was written;
+#       re-link the consumer. When the layouts agree the run prints
+#       `linked: nothing to refresh` and exits 0.
 #   3 - Applied, but one or more files were HELD BACK by the local-divergence
 #       protection (#7864) and --force was not given (#14434). Everything else
 #       synced; install-metadata.json records the held paths under
@@ -713,7 +714,8 @@ fi
 # directories, and the single-file surfaces would come back as copies beside
 # the links. So the run ends here, before anything is written:
 #   * the consumer's layout_version equals the host channel's, and every link
-#     is a symlink into that channel -> `linked: nothing to refresh`, exit 0;
+#     is a symlink into that channel, pointing where the marker recorded it
+#     -> `linked: nothing to refresh`, exit 0;
 #   * otherwise -> what differs, exit 2, and the operator re-links.
 # The marker is read by the shared structural reader (lib/install-metadata-
 # json.sh: jq, python3, or its awk fallback), never line by line (#17125): read
@@ -754,16 +756,58 @@ if declare -F _parse_metadata_json >/dev/null 2>&1 && [[ -f "$LINKED_METADATA" ]
     elif [[ "$_lk_host_layout" != "$_lk_layout" ]]; then
         _lk_problems+=("this consumer is layout_version $_lk_layout; host channel $_lk_channel serves layout_version $_lk_host_layout")
     fi
+    # The recorded path/target pairs (#17126), read once from the shared
+    # structural reader. Indexed arrays, not an associative one: this runs on
+    # bash 3.2 too. A healthy verdict needs a read AND a comparison for every
+    # path in "links": an unavailable reader or a path with no recorded target
+    # is a refusal, never a pass.
+    _lk_rpaths=()
+    _lk_rtargets=()
+    _lk_reader_ok=1
+    if ! declare -F _parse_metadata_json >/dev/null 2>&1; then
+        _lk_reader_ok=0
+        _lk_problems+=("the shared metadata reader lib/install-metadata-json.sh is not available, so the links' recorded targets cannot be checked")
+    else
+        while IFS= read -r -d '' _lk_path && IFS= read -r -d '' _lk_recorded; do
+            _lk_rpaths+=("$_lk_path")
+            _lk_rtargets+=("$_lk_recorded")
+        done < <(_parse_metadata_json links "$LINKED_METADATA")
+    fi
     _lk_nlinks=0
     while IFS= read -r -d '' _lk_link; do
         [[ -n "$_lk_link" ]] || continue
         _lk_nlinks=$((_lk_nlinks + 1))
         if [[ ! -L "$REPO_ROOT/$_lk_link" ]]; then
             _lk_problems+=("$_lk_link is not a symlink")
+            continue
         elif [[ "$(readlink "$REPO_ROOT/$_lk_link")" != "$_lk_host_dir/"* ]]; then
             _lk_problems+=("$_lk_link points at $(readlink "$REPO_ROOT/$_lk_link"), outside $_lk_host_dir")
         elif [[ ! -d "$REPO_ROOT/$_lk_link" ]]; then
             _lk_problems+=("$_lk_link is a dangling link: its target is not a directory under $_lk_host_dir")
+        fi
+        # Being a symlink into the channel is not enough (#17126): a link to
+        # another directory of the same channel passes the check above, and
+        # that directory exists, so the dangling-link check cannot see it
+        # either. Each link must point where the marker recorded it, compared
+        # as the literal readlink string, as verify-install.sh compares it.
+        [[ "$_lk_reader_ok" = 1 ]] || continue
+        _lk_recorded="" _lk_found=0
+        for _lk_i in "${!_lk_rpaths[@]}"; do
+            if [[ "${_lk_rpaths[$_lk_i]}" == "$_lk_link" ]]; then
+                _lk_recorded="${_lk_rtargets[$_lk_i]}"
+                _lk_found=1
+                break
+            fi
+        done
+        if [[ "$_lk_found" = 0 || -z "$_lk_recorded" ]]; then
+            _lk_problems+=("$_lk_link has no recorded target the marker's reader could supply, so it cannot be compared")
+            continue
+        fi
+        _lk_actual="$(readlink "$REPO_ROOT/$_lk_link"; printf .)"
+        _lk_actual="${_lk_actual%.}"
+        _lk_actual="${_lk_actual%$'\n'}"
+        if [[ "$_lk_actual" != "$_lk_recorded" ]]; then
+            _lk_problems+=("$_lk_link points at $_lk_actual, not its recorded target $_lk_recorded")
         fi
     done < <(_parse_metadata_json strings "$LINKED_METADATA" links)
     if (( _lk_nlinks == 0 )); then
