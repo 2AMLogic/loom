@@ -1106,16 +1106,14 @@ echo -e "${YELLOW}--- #17170: an arithmetic shift is not a heredoc opener (write
 # Fixture: a linked `.loom-managed` worktree, the guard run with cwd = the
 # worktree (the filing's own fixture). $WT17170_REPO is the main checkout.
 #
-# DIRECTION (measured, not assumed). Every row below was run against the
-# pre-fix guard (LOOM_GUARD_OVERRIDE) and against the fixed one. 14 `denies`
-# rows ALLOW before the fix -- the reproduction, every spelling under the
-# banner that says so, and the three marked ALLOWED BEFORE; the other four
-# `denies` rows deny before and after. One `allows` row, marked FALSE DENY
-# BEFORE, DENIES before the fix: the false opener masked the line of a REAL
-# heredoc opener and exposed its body prose. Every other `allows` row allows
-# before and after, and real bash writes nothing into the main checkout in
-# any of them. Over the whole tests/hooks corpus these 15 rows are the only
-# assertions whose verdict moves.
+# DIRECTION (measured, not assumed). The rows are run against the pre-fix
+# guard (LOOM_GUARD_OVERRIDE) and the fixed one: the reproduction, its
+# spelling variants and the `${a[..]}` / assignment-prefix rows are ALLOWED
+# BEFORE the fix and deny after; the controls deny before and after; the
+# `allows` rows (real heredocs, glob brackets) allow before and after except
+# the one marked FALSE DENY BEFORE. The `grep -F a[ <<EOF b]=x` family denies
+# on `main` and must keep doing so. Real bash writes nothing into the main
+# checkout in any `allows` row.
 WT17170_REPO=$(make_wt_repo_linked)
 WT17170_DIR="$WT17170_REPO/.loom/worktrees/issue-1"
 WT17170_NAMES_B="write to '[^']*/b' resolves to the main repository checkout"
@@ -1345,6 +1343,75 @@ a[1 << width]=5
 printf '%s\n' \"first line
 width
 last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): unmatched '[' in an argument word, then ']=x' after the << stays a heredoc" \
+    "grep -F a[ <<EOF b]=x
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): same, '+=' suffix" \
+    "grep -F a[ <<EOF b]+=x
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): same, '==' suffix" \
+    "grep -F a[ <<EOF b]==c
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): same, inert quoted delimiter" \
+    "grep -F a[ <<'EOF' b]=x
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): same, cp with a stray '[' argument" \
+    "cp x[ /tmp/dst <<EOF b]=x
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): same, printf %s v[ prefix" \
+    "printf %s v[ <<EOF b]=x
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): the assignment-prefix '=' arm: FOO=1 a[0]=2 keeps its subscript" \
+    "FOO=1 grep -F a[ <<EOF b]=x
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): an assignment after another assignment, FOO=1 a[1 << width]=5, is still arithmetic" \
+    "width=1
+FOO=1 a[1 << width]=5
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): unquoted \${a[1 << width]} is arithmetic (the \${ arm)" \
+    "width=1
+echo \${a[1 << width]}
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): unquoted \${#a[1 << width]} is arithmetic" \
+    "width=1
+echo \${#a[1 << width]}
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): unquoted \${!a[1 << width]} is arithmetic" \
+    "width=1
+echo \${!a[1 << width]}
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): v=\${a[1 << width]} is arithmetic" \
+    "width=1
+v=\${a[1 << width]}
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_allow "write-confinement (#17170 no false deny): a benign unquoted \${a[0]} before a real heredoc keeps the heredoc an opener" \
+    "echo \${a[0]} <<'EOF'
+a > $WT17170_REPO/prose.txt
+EOF" "$WT17170_DIR"
 assert_allow "write-confinement (#17170 no false deny): a balanced glob bracket is not held for a subscript" \
     "cp src[0-9].c /tmp/loom-test-$$-17170-dst <<'EOF'
 a > $WT17170_REPO/prose.txt

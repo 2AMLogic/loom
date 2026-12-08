@@ -4099,13 +4099,18 @@ function nl_cont_flags(buf, flags,   probe, wnl, n, i, k, B, W, STX) {
 #     substitution holding a subshell and its `<<EOF` is a real heredoc.
 #   * Inside arithmetic, `$(` reopens shell code (`v=$(( $(cat <<EOF` opens a
 #     real heredoc) and a nested `$((` or `((` opens its own arithmetic.
-#   * A `[` directly after an identifier byte opens a subscript (`${a[`,
-#     `a[1]=`) until its `]` or the end of the line, and only when ITS OWN
-#     `]` follows on the line (_hd_closes(): nested pairs are counted, quoted
-#     spans are skipped). A bare `[` (the test builtin, a glob bracket) and an
-#     unclosed one (`cp x[ /dst <<EOF`, `grep -F "tags[" "arr[0]" <<EOF`) do
-#     not: a spurious opener would hide a real heredoc, leave its body
-#     visible and flip the quote parity of the rest of the line (fail-OPEN).
+#   * A `[` directly after an identifier byte opens a subscript until its `]`
+#     or the end of the line, but only when it is real array syntax
+#     (_hd_unq_subscript()): its OWN `]` follows on the line (_hd_closes():
+#     nested pairs are counted, quoted spans are skipped) AND either it follows
+#     `${` / `${#` / `${!` (`${a[`), or it sits in an assignment-prefix word
+#     (`a[1 << w]=5`, `FOO=1 a[0]=2`) whose `]` is directly followed by `=` or
+#     `+=`. A bare `[` (the test builtin, a glob bracket), an unclosed one
+#     (`cp x[ /dst <<EOF`) and an argument-word `[` with a later stray `]=`
+#     (`grep -F a[ <<EOF b]=x`) do not: a spurious opener would hide a real
+#     heredoc, leave its body visible and flip the quote parity of the rest of
+#     the line (fail-OPEN). Inside double quotes (mode 2) the quote itself
+#     bounds the subscript, so `"${a[1 << w]}"` needs no extra test.
 #   * An unquoted `#` that begins a word ends the walk of its line.
 # The walk is carried from line to line, because a `$((` may span lines, and
 # it is NOT carried through a heredoc body, which bash never parses. A block
@@ -4186,18 +4191,36 @@ function _hd_closes(whole, start, mode,   n, j, c, d, q, SQ, DQ) {
 }
 # 1 when the unquoted `[` at byte i of text is real array syntax rather than a
 # glob bracket or a stray `[`: its own `]` exists AND either the identifier run
-# before it follows `${` (`${a[`, `${#a[`, `${!a[`) or that `]` is directly
-# followed by `=` or `+=` (`a[1 << w]=5`). `grep -F a[ <<EOF b]` is neither:
-# the later `]` belongs to no bracket (#17214).
-function _hd_unq_subscript(text, whole, i,   e, k, nx) {
+# before it follows `${` (`${a[`, `${#a[`, `${!a[`) or the `[` sits in an
+# ASSIGNMENT-PREFIX word -- the word starts at the identifier, and every word
+# before it on its command is itself an assignment (`a[1 << w]=5`,
+# `FOO=1 a[0]=2 cmd`) -- and its `]` is directly followed by `=` or `+=`.
+# `grep -F a[ <<EOF b]=x` is neither: the `[` is in an ordinary argument word
+# and the later `]=` belongs to no bracket (#17214). Word position, not bracket
+# content, is what separates them (spaces are legal inside an assignment
+# subscript, so a content rule would drop `a[1 << w]=5`). Any doubt returns 0:
+# the `<<` then stays a heredoc opener, which fails CLOSED.
+function _hd_unq_subscript(text, whole, i,   e, k, s, nx, pre, m, w, j, nw) {
     e = _hd_closes(whole, i + 1, 0)
     if (!e) return 0
-    nx = substr(whole, e + 1, 2)
-    if (substr(nx, 1, 1) == "=" || nx == "+=") return 1
     k = i - 1
     while (k >= 1 && substr(text, k, 1) ~ /^[A-Za-z0-9_]$/) k--
-    if (substr(text, k, 1) == "#" || substr(text, k, 1) == "!") k--
-    return (k >= 1 && substr(text, k, 2) == "${") ? 1 : 0
+    s = k + 1
+    if (k >= 2 && substr(text, k, 1) == "{" && substr(text, k - 1, 1) == "$") return 1
+    if (k >= 3 && (substr(text, k, 1) == "#" || substr(text, k, 1) == "!") && substr(text, k - 2, 2) == "${") return 1
+    nx = substr(whole, e + 1, 2)
+    if (!(substr(nx, 1, 1) == "=" || nx == "+=")) return 0
+    pre = substr(text, 1, s - 1)
+    if (pre != "" && pre !~ /[ \t;&|({]$/) return 0
+    m = 0
+    for (j = length(pre); j >= 1; j--) if (substr(pre, j, 1) ~ /^[;&|({]$/) { m = j; break }
+    pre = substr(pre, m + 1)
+    nw = split(pre, w, /[ \t]+/)
+    for (j = 1; j <= nw; j++) {
+        if (w[j] == "") continue
+        if (w[j] !~ /^[A-Za-z_][A-Za-z0-9_]*([[][^ ]*[]])?[+]?=/) return 0
+    }
+    return 1
 }
 function _hd_walk(text, whole,   n, i, c, nc, pc, SQ, DQ) {
     SQ = sprintf("%c", 39)
@@ -4246,6 +4269,8 @@ function _hd_walk(text, whole,   n, i, c, nc, pc, SQ, DQ) {
             continue
         }
         if (c == "#") {
+            # `${#a[`, `${#var}`: the `#` after `${` is the length operator, not a comment.
+            if (pc == "{" && i >= 3 && substr(text, i - 2, 1) == "$") { pc = c; continue }
             if (_hd_top() != "A" && (pc == "" || pc == " " || pc == "\t" || pc == ";" || pc == "&" || pc == "|" || pc == "(" || pc == "{")) return
             pc = c
             continue
