@@ -101,6 +101,8 @@ const SESSION_MARKERS: &[&str] = &[
     "CLAUDE_CODE_ENTRYPOINT",
     "LOOM_TERMINAL_ID",
     "LOOM_AGENT_SESSION_PID",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
 ];
 
 #[derive(clap::Subcommand)]
@@ -246,6 +248,12 @@ pub(crate) struct SessionEnv {
     /// The forge cannot be read through `gh` (Gitea), so a dispatched claim
     /// keeps the daemon-publish trust it had before strict admission.
     pub(crate) lease_rows_unsupported: bool,
+    /// `ANTIGRAVITY_CONVERSATION_ID`, when non-empty (#17276).
+    pub(crate) conversation_id: Option<String>,
+    /// Whether `ANTIGRAVITY_AGENT` or `ANTIGRAVITY_CONVERSATION_ID` is non-empty (#17276).
+    pub(crate) antigravity_session: bool,
+    /// Whether `LOOM_AGENT_SESSION_PID` or `CLAUDE_PID` is explicitly set (#17276).
+    pub(crate) explicit_session_pid: bool,
 }
 
 impl SessionEnv {
@@ -257,12 +265,17 @@ impl SessionEnv {
     /// injected so the marker decision is testable without mutating global
     /// env state (which is process-wide and therefore race-prone under the
     /// parallel test harness).
-    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+    pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         let non_empty = |key: &str| {
             lookup(key)
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
+        let conversation_id = non_empty("ANTIGRAVITY_CONVERSATION_ID");
+        let antigravity_session =
+            non_empty("ANTIGRAVITY_AGENT").is_some() || conversation_id.is_some();
+        let explicit_session_pid =
+            non_empty("LOOM_AGENT_SESSION_PID").is_some() || non_empty("CLAUDE_PID").is_some();
         Self {
             dispatched_issue: non_empty(DISPATCHED_MARKER),
             session_present: SESSION_MARKERS.iter().any(|k| non_empty(k).is_some()),
@@ -270,7 +283,16 @@ impl SessionEnv {
             lease_rows: None,
             own_sweep: non_empty("LOOM_SWEEP_ID"),
             lease_rows_unsupported: false,
+            conversation_id,
+            antigravity_session,
+            explicit_session_pid,
         }
+    }
+
+    /// Whether an Antigravity session without explicit `LOOM_AGENT_SESSION_PID`
+    /// or `CLAUDE_PID` should normalize `--watch-pid` to its `agy` ancestor.
+    pub(crate) fn should_resolve_agy_ancestor(&self) -> bool {
+        self.antigravity_session && !self.explicit_session_pid
     }
 
     /// Read the issue's lease comments so [`reusable_lease`] can see a lease
@@ -358,14 +380,23 @@ pub(crate) fn dispatched_claimant_outcome(
 /// `None` when the pid's start identity cannot be read; publish then falls
 /// back to its own per-call id.
 pub(crate) fn session_sweep_id(watch_pid: u32) -> Option<String> {
+    session_sweep_id_from_lookup(watch_pid, |k| std::env::var(k).ok())
+}
+
+pub(crate) fn session_sweep_id_from_lookup(
+    watch_pid: u32,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let conv_id = session::non_empty_env(&env, "ANTIGRAVITY_CONVERSATION_ID");
+    session_sweep_id_with_conversation(watch_pid, conv_id.as_deref())
+}
+
+pub(crate) fn session_sweep_id_with_conversation(
+    watch_pid: u32,
+    conversation_id: Option<&str>,
+) -> Option<String> {
     let ident = super::lease_renewer::start_identity(watch_pid)?;
-    let token: String = ident
-        .split_once(':')
-        .map_or(ident.as_str(), |(_, v)| v)
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect();
-    (!token.is_empty()).then(|| format!("sweep-insession-s{watch_pid}-{token}"))
+    session::format_session_sweep_id(watch_pid, &ident, conversation_id)
 }
 
 /// Who owns the claim, as `lease ensure --require-ownership` reports it (#14376).
@@ -530,12 +561,25 @@ impl Outcome {
 }
 
 impl LeaseEnsureArgs {
-    pub(crate) fn run(self) -> Result<()> {
+    fn effective_watch_pid(
+        &self,
+        env: &SessionEnv,
+        proc_lookup: impl FnMut(u32) -> Option<session::ProcInfo>,
+    ) -> u32 {
+        if env.should_resolve_agy_ancestor() {
+            session::find_agy_ancestor_with(self.watch_pid, proc_lookup).unwrap_or(self.watch_pid)
+        } else {
+            self.watch_pid
+        }
+    }
+
+    pub(crate) fn run(mut self) -> Result<()> {
+        let env = SessionEnv::from_process();
+        self.watch_pid = self.effective_watch_pid(&env, session::process_proc_info);
         if self.deferred {
             deferred::run(&self);
             return Ok(());
         }
-        let env = SessionEnv::from_process();
         let strict_dispatched = self.require_ownership && self.names_dispatched(&env);
         let env = if strict_dispatched {
             env.with_lease_rows(&self)
@@ -634,6 +678,16 @@ impl LeaseEnsureArgs {
 
     /// The whole decision, with the environment injected so it is testable.
     pub(crate) fn ensure(&self, env: &SessionEnv) -> Outcome {
+        self.ensure_with_proc(env, session::process_proc_info)
+    }
+
+    /// [`Self::ensure`] with process parent lookup injected so `agy` ancestor
+    /// normalization is unit-testable without spawning real processes.
+    pub(crate) fn ensure_with_proc(
+        &self,
+        env: &SessionEnv,
+        proc_lookup: impl FnMut(u32) -> Option<session::ProcInfo>,
+    ) -> Outcome {
         if let Some(outcome) = self.settled_early(env) {
             return outcome;
         }
@@ -648,6 +702,8 @@ impl LeaseEnsureArgs {
             return Outcome::ScriptsMissing(root);
         }
 
+        let watch_pid = self.effective_watch_pid(env, proc_lookup);
+
         // Same-host fallback is useful for ordinary orchestrator reuse, but
         // is not proof that a fresh Builder owns another session's lease.
         if let Some(rows) = env
@@ -656,7 +712,8 @@ impl LeaseEnsureArgs {
             .filter(|_| !env.run_id_set && !self.require_ownership)
         {
             let ttl = reuse_ttl();
-            let own_id = session_sweep_id(self.watch_pid);
+            let own_id =
+                session_sweep_id_with_conversation(watch_pid, env.conversation_id.as_deref());
             let mine = super::lease_release::my_host_ids();
             if let Some((host, sweep_id)) =
                 reusable_lease(rows, chrono::Utc::now(), ttl, &mine, own_id.as_deref())
@@ -665,8 +722,10 @@ impl LeaseEnsureArgs {
             }
         }
 
-        match self.publish(&publish_script, &root, env) {
-            Ok((host, sweep_id)) => self.start_renewal(&renew_script, &root, &host, &sweep_id),
+        match self.publish(&publish_script, &root, env, watch_pid) {
+            Ok((host, sweep_id)) => {
+                self.start_renewal(&renew_script, &root, &host, &sweep_id, watch_pid)
+            }
             Err(outcome) => outcome,
         }
     }
@@ -684,6 +743,7 @@ impl LeaseEnsureArgs {
         publish_script: &Path,
         root: &Path,
         env: &SessionEnv,
+        watch_pid: u32,
     ) -> Result<(String, String), Outcome> {
         let mut command = Command::new(publish_script);
         command.arg("publish").arg(self.issue.to_string());
@@ -693,7 +753,7 @@ impl LeaseEnsureArgs {
         pin_running_binary(&mut command);
         // An in-session sweep's `LOOM_SWEEP_RUN_ID` wins inside the script.
         if let Some(id) = (!env.run_id_set)
-            .then(|| session_sweep_id(self.watch_pid))
+            .then(|| session_sweep_id_with_conversation(watch_pid, env.conversation_id.as_deref()))
             .flatten()
         {
             command.arg("--sweep-id").arg(id);
@@ -735,6 +795,7 @@ impl LeaseEnsureArgs {
         root: &Path,
         host: &str,
         sweep_id: &str,
+        watch_pid: u32,
     ) -> Outcome {
         mark_inherited_fds_cloexec();
         let mut command = Command::new(renew_script);
@@ -743,7 +804,7 @@ impl LeaseEnsureArgs {
             .arg("start")
             .arg(self.issue.to_string())
             .arg("--watch-pid")
-            .arg(self.watch_pid.to_string())
+            .arg(watch_pid.to_string())
             .arg("--max-age")
             .arg(self.max_age.to_string())
             .arg("--host")
@@ -822,6 +883,7 @@ pub(crate) fn mark_inherited_fds_cloexec() {
 }
 
 pub(crate) mod deferred;
+pub(crate) mod session;
 
 #[cfg(test)]
 mod tests;
