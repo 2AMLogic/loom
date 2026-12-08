@@ -1336,7 +1336,22 @@ CODEX_INVOKE+=(codex ${CODEX_ARGS[@]+"${CODEX_ARGS[@]}"})
 # that boundary (the launcher would only confine the `docker exec` client).
 # Off (the default): SANDBOX_WRAP stays empty and CODEX_INVOKE is unchanged.
 # shellcheck source=lib/sandbox-wrap.sh
-source "${_SCRIPT_DIR}/lib/sandbox-wrap.sh"
+if [[ -r "${_SCRIPT_DIR}/lib/sandbox-wrap.sh" ]]; then
+    source "${_SCRIPT_DIR}/lib/sandbox-wrap.sh"
+else
+    # An installed tree not yet resynced has no lib/sandbox-wrap.sh: fail soft
+    # (no wrap) so the refusal paths and exit codes below stay as designed. An
+    # operator who set the env flag still must not get an unconfined session.
+    loom_sandbox_wrap() {
+        SANDBOX_WRAP=()
+        case "${LOOM_SWEEP_SANDBOX:-}" in
+            1 | true | yes)
+                echo "sandbox-wrap: LOOM_SWEEP_SANDBOX is on but lib/sandbox-wrap.sh is missing; update Loom (resync) or disable the sandbox." >&2
+                return 78 ;;
+        esac
+        return 0
+    }
+fi
 if [[ "$CODEX_SESSION_EXEC" != "true" ]]; then
     loom_sandbox_wrap "$WORKSPACE" || { log_error "spawn-codex: sandbox launcher unavailable (see above)"; exit 78; }
     CODEX_INVOKE=(${SANDBOX_WRAP[@]+"${SANDBOX_WRAP[@]}"} "${CODEX_INVOKE[@]}")

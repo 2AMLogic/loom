@@ -1766,7 +1766,22 @@ fi
 # their own boundary and are not wrapped. Off (the default): SANDBOX_WRAP is
 # empty and both execs keep today's argv byte for byte. See lib/sandbox-wrap.sh.
 # shellcheck source=lib/sandbox-wrap.sh
-source "${_script_dir}/lib/sandbox-wrap.sh"
+if [[ -r "${_script_dir}/lib/sandbox-wrap.sh" ]]; then
+    source "${_script_dir}/lib/sandbox-wrap.sh"
+else
+    # An installed tree not yet resynced has no lib/sandbox-wrap.sh: fail soft
+    # (no wrap) so the refusal paths and exit codes below stay as designed. An
+    # operator who set the env flag still must not get an unconfined session.
+    loom_sandbox_wrap() {
+        SANDBOX_WRAP=()
+        case "${LOOM_SWEEP_SANDBOX:-}" in
+            1 | true | yes)
+                echo "sandbox-wrap: LOOM_SWEEP_SANDBOX is on but lib/sandbox-wrap.sh is missing; update Loom (resync) or disable the sandbox." >&2
+                return 78 ;;
+        esac
+        return 0
+    }
+fi
 loom_sandbox_wrap "$WORKSPACE" || exit $?
 if [[ "$USE_WRAPPER" == "true" ]]; then
     _wrapper="${WORKSPACE}/.loom/scripts/claude-wrapper.sh"
