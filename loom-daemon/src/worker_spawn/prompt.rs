@@ -65,8 +65,11 @@ pub fn expand(root: &Path, prompt: &str) -> Result<String, LaunchError> {
         path: Some(path.clone()),
         bytes: role_text.len(),
     }];
-    let mut expanded =
-        format!("Loom role instructions (source: {}):\n{}", path.display(), role_text);
+    let invocation = invocation_statement(role, arguments);
+    let mut expanded = format!(
+        "{invocation}\n\nLoom role instructions (source: {}), expanded for that invocation:\n{role_text}",
+        path.display()
+    );
     // Both harnesses discover repository rules, but explicit inclusion also covers
     // launches from worktrees whose primary checkout owns the installed role files.
     for file in ["AGENTS.md", "CLAUDE.md"] {
@@ -84,7 +87,16 @@ pub fn expand(root: &Path, prompt: &str) -> Result<String, LaunchError> {
         }
     }
     expanded.push_str("\n\nNative runtime: use loom_read/loom_edit/loom_write/loom_bash and Loom's CLI helpers. Do not invoke model workers or unavailable MCP/Task tools. Execute this role in the current session. Guard denials are failures, not approval prompts.\n");
+    expanded.push_str(&format!("\n{invocation}\n"));
     enforce_size_limit(expanded, &contributions)
+}
+
+fn invocation_statement(role: &str, arguments: &str) -> String {
+    if arguments.is_empty() {
+        format!("This session was invoked as `/loom:{role}`, with no argument.")
+    } else {
+        format!("This session was invoked as `/loom:{role} {arguments}`, with the argument `{arguments}`.")
+    }
 }
 
 /// Fail closed with a classified, actionable error — naming the total size,
@@ -148,6 +160,72 @@ mod tests {
         }
         std::fs::remove_file(root.join(".loom/roles/builder.md")).unwrap();
         assert!(expand_builder().contains("\nproject prompt 42\n"));
+    }
+
+    fn first_and_last_line(expanded: &str) -> (&str, &str) {
+        (expanded.lines().next().unwrap(), expanded.lines().next_back().unwrap())
+    }
+
+    fn repo_with_role_instructions(role: &str) -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        std::fs::create_dir_all(root.join("defaults/roles")).unwrap();
+        std::fs::write(root.join("defaults/roles").join(format!("{role}.md")), "ROLE $ARGUMENTS")
+            .unwrap();
+        std::fs::write(root.join("AGENTS.md"), "AGENTS").unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "CLAUDE").unwrap();
+        repo
+    }
+
+    #[test]
+    fn a_targeted_invocation_is_stated_in_the_first_and_last_line() {
+        let repo = repo_with_role_instructions("builder");
+        let expanded = expand(repo.path(), "/loom:builder 42").unwrap();
+        let (first, last) = first_and_last_line(&expanded);
+        assert!(first.contains("`/loom:builder 42`"), "{first}");
+        assert!(first.contains("`42`"), "{first}");
+        assert_eq!(first, last);
+        assert!(expanded.contains("):\nAGENTS\n"));
+        assert!(expanded.contains("):\nCLAUDE\n"));
+        assert!(expanded.contains("\nROLE 42\n"));
+    }
+
+    #[test]
+    fn an_unnumbered_invocation_says_so_at_both_ends() {
+        let repo = repo_with_role_instructions("champion");
+        let expanded = expand(repo.path(), "/loom:champion").unwrap();
+        let (first, last) = first_and_last_line(&expanded);
+        assert!(first.contains("`/loom:champion`"), "{first}");
+        assert!(first.contains("no argument"), "{first}");
+        assert_eq!(first, last);
+        assert!(expanded.contains("\nROLE \n"));
+    }
+
+    #[test]
+    fn a_flagged_invocation_keeps_its_flags_at_both_ends() {
+        let repo = repo_with_role_instructions("champion");
+        let expanded = expand(repo.path(), "/loom:champion --pr 7").unwrap();
+        let (first, last) = first_and_last_line(&expanded);
+        assert!(first.contains("`/loom:champion --pr 7`"), "{first}");
+        assert!(first.contains("`--pr 7`"), "{first}");
+        assert_eq!(first, last);
+        assert!(expanded.contains("\nROLE --pr 7\n"));
+    }
+
+    #[test]
+    fn a_free_form_prompt_states_no_invocation() {
+        let repo = tempfile::tempdir().unwrap();
+        assert_eq!(expand(repo.path(), "plain text prompt").unwrap(), "plain text prompt");
+    }
+
+    #[test]
+    fn the_checked_in_builder_prompt_opens_and_closes_on_its_invocation() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let expanded = expand(root, "/loom:builder 42").unwrap();
+        let (first, last) = first_and_last_line(&expanded);
+        assert!(first.contains("`/loom:builder 42`"), "{first}");
+        assert_eq!(first, last);
+        assert!(expanded.contains("Native runtime: use loom_read"));
     }
 
     #[test]
