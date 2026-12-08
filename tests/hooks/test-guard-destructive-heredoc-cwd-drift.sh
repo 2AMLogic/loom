@@ -159,7 +159,7 @@ assert50_deny_reason "write-confinement (#16850): a harmless write before the re
     'evil\.sh.*worktree-isolation bypass'
 
 # --- AC2: the controls keep their verdicts ----------------------------------
-assert50_deny_reason "write-confinement (#16850 control): the bare relative write with no heredoc still denies, naming the target" \
+assert50_deny_reason "write-confinement (#16850 control): the bare relative write with no heredoc denies as an unplaceable-popd cwd" \
     "cat > ../../evil.sh" \
     'evil\.sh.*worktree-isolation bypass'
 assert50_deny_reason "write-confinement (#16850 control): the same write after a heredoc whose body does NOT cd still denies" \
@@ -381,6 +381,14 @@ assert50_deny_reason "write-confinement (#17042): heredoc delimiter literally na
 assert50_deny_reason "write-confinement (#17042): line continuation immediately before heredoc delimiter still restores outer cwd — denies" \
     "$(hd50 "bash <<'EOF'" "cd /tmp \\" "EOF" "cat > ../../evil.sh")" \
     'evil\.sh.*worktree-isolation bypass'
+
+# --- #17042 / #16955: popd-poisoning state is scoped to the body, restored with the stack ---
+# A counted popd inside a body sets pd_poisoned/pd_form in the outer-view pass; the scope
+# restore carries both across the boundary. Behavioural pin only (denies either way, since
+# the first pass also sees the body live); the state carry is covered by the suite below.
+assert50_deny_reason "write-confinement (#17042): counted popd inside a heredoc body, then a relative write after it — denies as an unplaceable-popd cwd" \
+    "$(hd50 "pushd \"$P50\" >/dev/null" "bash <<'EOF'" "popd +1" "EOF" "popd" "cat > evil.sh")" \
+    "evil\\.sh.*(popd with an argument this guard cannot place)"
 
 rm -rf "$WT50_REPO"
 
