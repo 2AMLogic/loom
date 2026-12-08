@@ -2679,9 +2679,9 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # case arm, and short-circuit control flow (`false && cd /tmp; ...`) are not
 # modelled by these trackers (repo#601). extract_write_targets() keeps its own
 # #12082 subshell/pushd tracking and strips a leading `(` / `{ ` before it
-# calls this recognizer, so a grouped cd it already tracks stays tracked; since
-# #17300 it also cuts a case-item header off the segment, so a cd that opens an
-# item is tracked there as well (it used to sit behind the pattern closer).
+# calls this recognizer, so a grouped cd it already tracks stays tracked. A cd
+# that opens a case item stays untracked even though #17300 cuts the item header
+# off the segment (#17309): the arm may not run.
 #
 # NOTE: this is a SINGLE-QUOTED awk program. Keep comments apostrophe-free.
 # =============================================================================
@@ -12319,16 +12319,15 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
 #     split and closes nothing here.
 #
 # DIRECTION, stated. A cut can only ADD a command word to judge, never remove
-# one: the worst outcome of a wrong cut is one more command scanned. Two
-# measured consequences of the same cut, on main @ 8ae1c6c86 against the
-# pre-fix hook: a `cd` that opens an item is now tracked (it is the command
-# word of its own segment), and a pattern closer no longer reaches the #12082
-# excess-`)` count, so a subshell around a `case` is not restored one segment
-# early. From a worktree cwd both turn ALLOW into DENY for a relative write
-# that lands in the main checkout; from a main-checkout cwd they turn DENY
-# into ALLOW for a relative write after a cd into /tmp, which the pre-fix hook
-# judged against the hook cwd although bash writes it under /tmp (real bash
-# 5.2.21: every such file landed there).
+# one: the worst outcome of a wrong cut is one more command scanned. The caller
+# does NOT let a cd / pushd / popd that opens an item move the tracked cwd
+# (#17309): which arm runs is decided at run time, and tracking it fails open
+# when the arm is not taken (`case a in b) cd /tmp/x ;; esac; echo hi > ../f`
+# writes into the checkout in real bash). Such a segment keeps only its own
+# redirections, so the cd stays behind the closer exactly as before the cut.
+# The one measured side effect left: a pattern closer no longer reaches the
+# #12082 excess-`)` count, so a subshell around a `case` is not restored one
+# segment early; from a worktree cwd that turns ALLOW into DENY.
 #
 # NOT modelled, and unchanged: a `case` keyword that does not start its
 # segment once a leading `(`, `{ ` or command-taking word is stripped (a
@@ -12550,6 +12549,7 @@ function case_body_open(s, si,   n, C, i, c, j, lc, q, csd, word, wq, grp, off, 
             # only, so the cd inside such a subshell was never tracked and a
             # relative write after it was judged against the hook cwd although
             # it landed wherever the cd had gone.
+            _casecut = 0
             while (1) {
                 while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
                 # A `(` right where a case pattern is expected opens the
@@ -12566,8 +12566,9 @@ function case_body_open(s, si,   n, C, i, c, j, lc, q, csd, word, wq, grp, off, 
                 # A case pattern closer cuts the segment the same way (#17300,
                 # case_body_open() above): the earlier offset wins.
                 _cbo = case_body_open(seg, i)
-                if (_cbo > 0 && (_swo == 0 || _cbo < _swo)) _swo = _cbo
-                if (_swo == 0) break
+                if (_swo == 0 && _cbo == 0) break
+                _casecut = (_cbo > 0 && (_swo == 0 || _cbo < _swo))   # the cut that made this segment
+                if (_casecut) _swo = _cbo
                 # The prefix being cut away can hold a REAL redirection inside
                 # a closed substitution (`case $(echo hi > f) in x) (echo ok)`);
                 # judge it against the cwd it ran in before it is dropped.
@@ -12597,6 +12598,22 @@ function case_body_open(s, si,   n, C, i, c, j, lc, q, csd, word, wq, grp, off, 
             # below splits `X=$(basename $F) cmd` inside the substitution;
             # skip_assign_words() does not.
             cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
+            # A cd / pushd / popd that opens a case item (a segment reached
+            # through a case_body_open() cut) is NOT tracked (#17309): which
+            # arm runs is decided at run time, so assuming it ran moves curcwd
+            # the fail-open way when the arm is not taken (repo#601). Judge it
+            # as before the cut, when it sat behind the pattern closer and
+            # never reached these trackers: only its own redirections count.
+            if (_casecut) {
+                if (cdk == "unknown") cdk = ""
+                if (cdk == "cd" || seg ~ /^(pushd|popd)([ \t]|$)/) {
+                    m = split(substr(wsegs[i], origlen - length(seg) + 1), toks, /[ \t]+/)
+                    for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
+                    mm = split(substr(gsegs[i], origlen - length(seg) + 1), mtoks, /[ \t]+/)
+                    emit_redirs(curcwd)
+                    continue
+                }
+            }
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CT[CDW_IDX + 1] : ""
 

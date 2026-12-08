@@ -3714,6 +3714,41 @@ assert_deny "write-confinement (#17300 control): a redirect in a multi-line case
 x) echo ok ;;
 esac" "$WT_LINKED_DIR"
 
+# 4. A cd / pushd that opens a case item is NOT tracked (#17309). Which arm
+#    runs is decided at run time, so an arm that does not match leaves the cwd
+#    alone: bash writes the relative file into the main checkout (measured on
+#    bash 5.2.21). Each row below was ALLOW on the first #17300 head.
+R17309="../../../defaults/hooks/p.sh"
+assert_deny "write-confinement (#17309): a not-taken case arm cd does not move the tracked cwd (redirect)" \
+    "case a in b) cd $T17300 ;; esac; echo hi > $R17309" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): ... (cp)" \
+    "case a in b) cd $T17300 ;; esac; cp /tmp/a $R17309" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): ... (mv)" \
+    "case a in b) cd $T17300 ;; esac; mv /tmp/a $R17309" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): ... (tee)" \
+    "case a in b) cd $T17300 ;; esac; tee $R17309 </dev/null" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): ... (sed -i)" \
+    "case a in b) cd $T17300 ;; esac; sed -i s/x/y/ $R17309" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): ... (mkdir)" \
+    "case a in b) cd $T17300 ;; esac; mkdir -p ../../../defaults/hooks/d" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): ... (append)" \
+    "case a in b) cd $T17300 ;; esac; echo hi >> $R17309" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): a pattern group before the cd" \
+    "case a in (b) cd $T17300 ;; esac; echo hi > $R17309" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): the cd in a second arm" \
+    "case a in x) : ;; b) cd $T17300 ;; esac; echo hi > $R17309" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): a multi-line spelling" \
+    "case a in
+b) cd $T17300 ;;
+esac
+echo hi > $R17309" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): a pushd in a not-taken arm" \
+    "case a in b) pushd $T17300 >/dev/null ;; esac; echo hi > $R17309" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): a negated cd in an arm does not fail the cwd open" \
+    "case a in b) ! cd $T17300 ;; esac; echo hi > $R17309" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): control: a real cd to the main checkout keeps denying a relative write" \
+    "cd $P17300 && echo hi > defaults/hooks/p.sh" "$WT_LINKED_DIR"
+
 rm -rf "$OUT17077"
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
