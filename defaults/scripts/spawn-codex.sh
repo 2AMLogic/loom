@@ -1271,6 +1271,13 @@ if [[ "$CODEX_DROP_PINNED_MODEL" == "true" ]]; then
 else
     CODEX_ARGS+=(${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"})
 fi
+if [[ "$HAS_PROMPT" == "true" && ( "${LOOM_PROMPT_PROFILE:-stock}" == "minimal" || "${LOOM_PROMPT_PROFILE:-stock}" == "freehand" ) ]]; then
+    if [[ -f "${_SCRIPT_DIR}/lib/expand-role-prompt.sh" ]]; then
+        # shellcheck source=lib/expand-role-prompt.sh
+        source "${_SCRIPT_DIR}/lib/expand-role-prompt.sh"
+        LOOM_PROMPT_PROFILE=minimal PROMPT="$(loom_expand_role_prompt "$PROMPT" "${REPO_ROOT:-$(pwd)}")"
+    fi
+fi
 [[ "$HAS_PROMPT" != "true" ]] || CODEX_ARGS+=(${LOOM_RESUME_SESSION_ID:+"$LOOM_RESUME_SESSION_ID"} "$PROMPT")
 # The resume identity is consumed (argv above); a nested spawn must not inherit it (#10830).
 unset LOOM_RESUME_SESSION_ID LOOM_RESUME_PROMPT

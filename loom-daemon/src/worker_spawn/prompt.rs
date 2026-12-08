@@ -31,6 +31,15 @@ struct Contribution {
 }
 
 pub fn expand(root: &Path, prompt: &str) -> Result<String, LaunchError> {
+    let profile = std::env::var("LOOM_PROMPT_PROFILE").ok();
+    expand_with_profile(root, prompt, profile.as_deref())
+}
+
+pub fn expand_with_profile(
+    root: &Path,
+    prompt: &str,
+    profile: Option<&str>,
+) -> Result<String, LaunchError> {
     let Some((role, arguments)) = role_invocation(prompt) else {
         return enforce_size_limit(
             prompt.to_string(),
@@ -43,6 +52,7 @@ pub fn expand(root: &Path, prompt: &str) -> Result<String, LaunchError> {
     };
     let canonical = crate::runtime_admission::canonical_role(role)
         .ok_or_else(|| LaunchError::config("unknown Loom role in prompt"))?;
+    let minimal_mode = matches!(profile, Some("minimal" | "freehand"));
     let (path, role_text) = if canonical == "sweep-lifecycle" {
         (
             std::path::PathBuf::from("bundled native-sweep.md"),
@@ -50,10 +60,22 @@ pub fn expand(root: &Path, prompt: &str) -> Result<String, LaunchError> {
         )
     } else {
         let file = format!("{canonical}.md");
-        let path = crate::runtime_admission::role_file_candidates(root, &file)
-            .into_iter()
-            .find(|path| path.is_file())
-            .unwrap_or_else(|| root.join("defaults/roles").join(file));
+        let minimal_candidate = minimal_mode
+            .then(|| {
+                [
+                    root.join(".loom/roles-minimal").join(&file),
+                    root.join("defaults/roles-minimal").join(&file),
+                ]
+                .into_iter()
+                .find(|p| p.is_file())
+            })
+            .flatten();
+        let path = minimal_candidate.unwrap_or_else(|| {
+            crate::runtime_admission::role_file_candidates(root, &file)
+                .into_iter()
+                .find(|path| path.is_file())
+                .unwrap_or_else(|| root.join("defaults/roles").join(file))
+        });
         let text = std::fs::read_to_string(&path).map_err(|e| {
             LaunchError::config(format!("cannot read role instructions {}: {e}", path.display()))
         })?;
@@ -282,5 +304,18 @@ mod tests {
             }]
         )
         .is_ok());
+    }
+
+    #[test]
+    fn minimal_profile_prefers_roles_minimal_and_falls_back_cleanly() {
+        let repo = repo_with_role_instructions("builder");
+        let root = repo.path();
+        std::fs::create_dir_all(root.join("defaults/roles-minimal")).unwrap();
+        std::fs::write(root.join("defaults/roles-minimal/builder.md"), "MINIMAL $ARGUMENTS")
+            .unwrap();
+        let min_expanded = expand_with_profile(root, "/loom:builder 77", Some("minimal")).unwrap();
+        assert!(min_expanded.contains("\nMINIMAL 77\n"), "{min_expanded}");
+        let stock_expanded = expand_with_profile(root, "/loom:builder 77", Some("stock")).unwrap();
+        assert!(stock_expanded.contains("\nROLE 77\n"), "{stock_expanded}");
     }
 }

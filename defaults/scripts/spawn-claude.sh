@@ -1506,6 +1506,82 @@ if [[ "$_loom_print_mode" == "true" ]]; then
             ;;
     esac
     unset _loom_excl_dyn
+
+    # --- Minimal / Freehand-style prompt & tool diet (issue #17331) ---
+    # Opt-in (`LOOM_PROMPT_PROFILE=minimal` or `freehand`; default `stock` is
+    # byte-for-byte unchanged):
+    #   1. Pre-expands `/loom:<role> [args]` against `defaults/roles-minimal/`
+    #      (~300-word descriptive contract) before Claude's slash-command
+    #      loader can expand the 75-192 KB stock command file.
+    #   2. Passes `--disable-slash-commands` and (when no `--mcp-config` was
+    #      requested) `--strict-mcp-config` to shed ~15-20K tokens of unused
+    #      skill/MCP tool schemas per turn while keeping PreToolUse hooks active.
+    #   3. Narrows built-in tools to core coding primitives (`Bash,Read,Edit,Write,Grep,Glob`
+    #      for `minimal`, or `Bash` + Freehand's minimal runtime system prompt
+    #      for `freehand`), overridable via `LOOM_CLAUDE_MINIMAL_TOOLS`.
+    if [[ "${LOOM_PROMPT_PROFILE:-stock}" == "minimal" || "${LOOM_PROMPT_PROFILE:-stock}" == "freehand" ]]; then
+        if [[ -f "${_script_dir}/lib/expand-role-prompt.sh" ]]; then
+            # shellcheck source=lib/expand-role-prompt.sh
+            source "${_script_dir}/lib/expand-role-prompt.sh"
+            _min_rewritten=()
+            _min_expect_prompt=false
+            _min_has_mcp=false
+            _min_has_tools=false
+            _min_has_sys=false
+            for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
+                if [[ "$_min_expect_prompt" == "true" ]]; then
+                    _min_expect_prompt=false
+                    LOOM_PROMPT_PROFILE=minimal _arg="$(loom_expand_role_prompt "$_arg" "$WORKSPACE")"
+                    _min_rewritten+=("$_arg")
+                    continue
+                fi
+                case "$_arg" in
+                    -p|--print)
+                        _min_expect_prompt=true
+                        _min_rewritten+=("$_arg")
+                        ;;
+                    --print=*)
+                        _p_val="${_arg#--print=}"
+                        LOOM_PROMPT_PROFILE=minimal _p_val="$(loom_expand_role_prompt "$_p_val" "$WORKSPACE")"
+                        _min_rewritten+=("--print=$_p_val")
+                        ;;
+                    --mcp-config|--mcp-config=*)
+                        _min_has_mcp=true
+                        _min_rewritten+=("$_arg")
+                        ;;
+                    --tools|--tools=*)
+                        _min_has_tools=true
+                        _min_rewritten+=("$_arg")
+                        ;;
+                    --system-prompt|--system-prompt=*|--system-prompt-file|--system-prompt-file=*)
+                        _min_has_sys=true
+                        _min_rewritten+=("$_arg")
+                        ;;
+                    /loom:*)
+                        LOOM_PROMPT_PROFILE=minimal _arg="$(loom_expand_role_prompt "$_arg" "$WORKSPACE")"
+                        _min_rewritten+=("$_arg")
+                        ;;
+                    *)
+                        _min_rewritten+=("$_arg")
+                        ;;
+                esac
+            done
+            PASSTHROUGH_ARGS=(${_min_rewritten[@]+"${_min_rewritten[@]}"})
+            PASSTHROUGH_ARGS+=(--disable-slash-commands)
+            [[ "$_min_has_mcp" == "true" ]] || PASSTHROUGH_ARGS+=(--strict-mcp-config)
+            if [[ "$_min_has_tools" == "false" ]]; then
+                if [[ "${LOOM_PROMPT_PROFILE}" == "freehand" ]]; then
+                    PASSTHROUGH_ARGS+=(--tools "${LOOM_CLAUDE_MINIMAL_TOOLS:-Bash}")
+                else
+                    PASSTHROUGH_ARGS+=(--tools "${LOOM_CLAUDE_MINIMAL_TOOLS:-Bash,Read,Edit,Write,Grep,Glob}")
+                fi
+            fi
+            if [[ "${LOOM_PROMPT_PROFILE}" == "freehand" && "$_min_has_sys" == "false" ]]; then
+                PASSTHROUGH_ARGS+=(--system-prompt "You are a coding agent running inside a minimal framework with one tool (Bash). Nothing else is decided for you: how you inspect files, test, manage context, and complete the task is yours to manage. Complete the task as accurately and efficiently as possible; when done, reply without calling a tool and state what was produced and verified.")
+            fi
+            unset _min_rewritten _min_expect_prompt _min_has_mcp _min_has_tools _min_has_sys _p_val
+        fi
+    fi
 fi
 unset _loom_print_mode
 
