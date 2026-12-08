@@ -2635,6 +2635,11 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #     upstream recognizer still lists a cd inside a case arm as unmodelled
 #     (repo#601). The helpers it adds are cdw_label_end(), cdw_open_subst()
 #     and cdw_tail().
+#   - Loom #17303: the recognizer also reports the command word it resolved
+#     (CDW_CMD) and whether that word sits behind a conditional introducer
+#     (CDW_PRE), so a caller that tracks a command of its own -- the pushd /
+#     popd arms of extract_write_targets() -- reads it behind a case-item
+#     label too, instead of adding a second recognizer.
 #
 # Every cwd tracker in this file (extract_write_targets, parse_force_ops,
 # resolve_stash_cwd) used to recognise a directory change only when the command
@@ -2670,6 +2675,13 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #                    follow.
 #         ""         not a directory change.
 #
+# Whatever the class, the recognizer leaves the command word it resolved for
+# a caller that classifies that word itself (Loom #17303):
+#   CDW_CMD   that word as bash would run it (quote removal only; "" when
+#             none was resolved or it is ambiguous);
+#   CDW_PRE   1 when the word sits behind a grouping / conditional / wrapper
+#             prefix, i.e. it may not run in this segment at all.
+#
 # Callers turn "unknown" into the unknown_cwd() sentinel. It never starts with
 # `/`, so no consumer can mistake it for a real path, and it is STICKY: a
 # relative cd from it stays unknown, only an absolute (or fresh-root `$NAME`)
@@ -2695,6 +2707,12 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # `case`, `in` or the label. The recognizer reads those as introducers of a
 # CONDITIONAL command -- an arm runs only when its pattern matches -- so the
 # cd behind one is "unknown", the answer it gives a cd behind `then`.
+#
+# A pushd / popd behind one of those introducers (Loom #17303) is not modelled
+# here either -- popd stays outside this recognizer -- but extract_write_targets()
+# tracks the directory stack itself and needs to know that the word sits
+# there: it reads CDW_CMD / CDW_PRE, leaves the cwd unknown and stops trusting
+# its stack, the answer it gives a counted popd (#16955).
 #
 # NOTE: this is a SINGLE-QUOTED awk program. Keep comments apostrophe-free.
 # =============================================================================
@@ -2818,6 +2836,7 @@ function cdw_tail(toks, m, j, p,   T, k, n) {
 }
 function cd_word_class(toks, m, start,   j, w, pre, cls, k, p) {
     CDW_IDX = 0
+    CDW_CMD = ""; CDW_PRE = 0
     pre = 0
     j = start
     while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) j++
@@ -2879,7 +2898,14 @@ function cd_word_class(toks, m, start,   j, w, pre, cls, k, p) {
         p = cdw_label_end(w)
         if (p > 0) {
             pre = 1
-            if (length(w) > p) return (cdw_tail(toks, m, j, p) == "") ? "" : "unknown"
+            if (length(w) > p) {
+                # The tail is classified on its own words (Loom #17287), so
+                # CDW_CMD is the word they resolve to -- behind THIS label
+                # whatever the tail found (Loom #17303).
+                cls = cdw_tail(toks, m, j, p)
+                CDW_PRE = 1
+                return (cls == "") ? "" : "unknown"
+            }
             j++
             while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) j++
             continue
@@ -2892,6 +2918,9 @@ function cd_word_class(toks, m, start,   j, w, pre, cls, k, p) {
     if (index(w, "/") && w ~ /^"([^"$\\`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*"$/) return ""
     cls = cmdword_static(w)
     if (CMDW_UNKNOWN) return "unknown"
+    # Loom #17303: report the command word and whether it is conditional,
+    # for a caller that classifies the word itself.
+    CDW_CMD = cls; CDW_PRE = pre
     if (cls != "cd") return ""
     if (pre) return "unknown"
     CDW_IDX = j
@@ -3107,6 +3136,10 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
 # the argument is CT[CDW_IDX + 1].
 function cd_seg_class(mseg,   off, cm, j) {
     split("", CT)
+    # An assignments-only or empty segment returns below without reaching
+    # cd_word_class(): leave no stale CDW_CMD / CDW_PRE from the previous
+    # segment for a caller that reads them (Loom #17303).
+    CDW_CMD = ""; CDW_PRE = 0
     off = skip_assign_words(mseg)
     if (off > length(mseg)) return ""
     cm = split(substr(mseg, off), CT, /[ \t]+/)
@@ -12540,6 +12573,27 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CT[CDW_IDX + 1] : ""
 
+            # DIRECTORY-STACK COMMAND BEHIND AN INTRODUCER (Loom #17303). The
+            # pushd / popd arms below read the first word of the segment, so a
+            # pushd behind a case-item label (`case a in a) pushd MAIN; echo >
+            # rel`), or behind then/do/time/builtin/command/`!`, never reached
+            # them: the directory stack was not touched and a later relative
+            # write was judged against a cwd bash had left (allowed from the
+            # worktree although it landed in the main checkout), or against
+            # the directory a popd had saved although the popd ran. The
+            # recognizer answers for the word: it is conditional, so it is not
+            # followed, the answer a cd behind the same introducer gets. The
+            # cwd is unknown from the next segment on, and the tracked stack
+            # is not trusted again for the rest of the command, because a
+            # later bare popd cannot know whether this one pushed. The
+            # redirections of the command itself still open here, in the
+            # incoming cwd (emit_redirs() below). cont/test segments skip the
+            # recognizer, and its globals would still name the previous word.
+            if (cdk == "" && !contseg[i] && !testseg[i] && CDW_PRE && (CDW_CMD == "pushd" || CDW_CMD == "popd")) {
+                pd_poisoned = 1
+                pend_unknown = 1
+            }
+
             # `NAME=value` assignments in any ordinary shell assignment
             # position (#4881; keyword/multi-assignment shapes added by the
             # #4914 review). Recorded into varmap for LATER write targets in
@@ -12610,7 +12664,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # used to restore the saved cwd for every popd, so after
             # `pushd d >/dev/null; popd -n` -- which drops a stack entry and
             # stays in d -- a relative write was judged against the directory
-            # pushd saved while it landed in d.
+            # pushd saved while it landed in d. Only the literal word at the
+            # head of a segment gets here: a popd behind a case-item label or
+            # another introducer is unknown (#17303, above).
             if (!testseg[i] && toks[1] == "popd") {
                 pd_form = popd_form(i, substr(seg, 5))
                 if (pd_form == "nocd") {
@@ -12638,7 +12694,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # provable spelling of cd (c\d, "c"d, c<APOS><APOS>d) is tracked
             # exactly like the literal word, reading its argument from the
             # token after it (cdtok, computed above). pushd keeps its own
-            # literal-word arm. An unprovable command word sets pend_unknown,
+            # literal-word arm; one behind a case-item label or another
+            # introducer is unknown (#17303, above). An unprovable command
+            # word sets pend_unknown,
             # which turns curcwd into the UNKNOWN sentinel for LATER segments
             # (this segment own redirections open in the old cwd).
             if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {

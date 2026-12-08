@@ -3652,6 +3652,190 @@ assert_allow "write-confinement (#17287 control): case a in a) echo hi;; *) echo
 assert_allow "write-confinement (#17287 control): quoted text that merely mentions a case-arm cd is inert -- allows" \
     "echo \"case a in a) cd /tmp; echo x > rel.txt;; esac\" > src/inside.txt" "$WT_LINKED_DIR"
 
+# --- #17303: a pushd / popd inside a case arm was invisible to the cwd tracker ---
+# The #17287 fix above goes through the shared command-word recognizer, which
+# answers "not a directory change" for every word that is not a cd. pushd and
+# popd never went through it: _extract_write_targets_scan() kept a literal-word
+# arm (`toks[1] == "pushd"` / `"popd"`), and in an arm the first token of the
+# segment is `case`, `in` or the label. The directory stack was not touched, so
+# from the worktree cwd a pushd into the main checkout went unseen and a later
+# relative write was ALLOWED although bash had left for the main checkout --
+# the #4178 escape, the twin of #17287. The reverse shape denied a write that
+# lands in the worktree: the popd that returns to it was not tracked either.
+#
+# The recognizer now reports the command word it resolved and whether that
+# word sits behind a conditional introducer (CDW_CMD / CDW_PRE). A pushd /
+# popd there is conditional -- an arm runs only when its pattern matches --
+# so it is not followed, exactly like a cd behind a label: the cwd is unknown
+# from the next segment on, and the tracked stack is not trusted again for
+# the rest of the command (pd_poisoned, the answer the counted popd of #16955
+# gets), because a later bare popd cannot know whether the arm pushed.
+#
+# Fixture = the issue's: the cwd is the builder's linked `.loom-managed`
+# worktree (WT_LINKED_DIR), P is its main checkout (WT_REPO_LINKED), and O is
+# a real directory outside the repo, so every pushd succeeds. Probed with bash
+# 5.2.21: every row below that expects a deny really writes its target under
+# P unless the description says otherwise. With the #17287 fix alone 39 of the
+# 52 rows failed: every pushd row ALLOWED, the three popd rows behind a label
+# run from the worktree cwd denied against the main checkout (the directory
+# pushd had saved, not the one bash was in), and every popd row run from the
+# main-checkout cwd ALLOWED.
+P17303="$WT_REPO_LINKED"
+_C17303_MAIN_RE=$(printf '%s' "$P17303" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+OUT17303=$(mktemp -d "${TMPDIR:-/tmp}/loom-test-17303-XXXXXX")
+mkdir -p "$OUT17303/a" "$OUT17303/b" "$OUT17303/c"
+
+# 1. The rows of the issue.
+assert_deny "write-confinement (#17303): case a in a) pushd MAIN >/dev/null; echo x > rel.txt;; esac denies" \
+    "case a in a) pushd \"$P17303\" >/dev/null; echo x > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17303): case a in a) pushd MAIN >/dev/null; echo x | tee rel.txt;; esac denies" \
+    "case a in a) pushd \"$P17303\" >/dev/null; echo x | tee rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17303): case a in a) pushd MAIN >/dev/null; echo x > rel.txt;; esac & denies (a background job)" \
+    "case a in a) pushd \"$P17303\" >/dev/null; echo x > rel.txt;; esac &" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#17303): case a in a) pushd MAIN >/dev/null; echo x > rel.txt;; esac denies with LOOM_WORKTREE_PATH set too" \
+    "case a in a) pushd \"$P17303\" >/dev/null; echo x > rel.txt;; esac" "$WT_LINKED_DIR"
+# Through the unknown-cwd fallback: the arm is conditional, so its pushd is
+# not followed.
+assert_deny_reason_matches "write-confinement (#17303): the case-arm pushd leaves the cwd unknown -- the deny names the unknown-cwd route" \
+    "case a in a) pushd \"$P17303\" >/dev/null; echo x > rel.txt;; esac" 'repo#600' "$WT_LINKED_DIR"
+# The popd that returns to the worktree is conditional too. bash writes in
+# the worktree; the scan cannot know the arm ran, so it denies as unknown-cwd
+# instead of judging the write against the directory pushd saved.
+assert_deny_reason_matches "write-confinement (#17303): pushd MAIN >/dev/null; case a in a) popd >/dev/null; echo x > rel.txt;; esac denies as unknown-cwd (bash writes in the worktree)" \
+    "pushd \"$P17303\" >/dev/null; case a in a) popd >/dev/null; echo x > rel.txt;; esac" 'repo#600' "$WT_LINKED_DIR"
+# From the main-checkout cwd: the popd was not tracked, so the write was
+# judged against /tmp and allowed although bash had returned to the main
+# checkout.
+assert_deny "write-confinement (#17303): CWD=main checkout, pushd /tmp >/dev/null; case a in a) popd >/dev/null; echo x > rel.txt;; esac denies" \
+    "pushd /tmp >/dev/null; case a in a) popd >/dev/null; echo x > rel.txt;; esac" "$WT_REPO_LINKED"
+
+# 2. The three controls of the issue keep their verdicts.
+assert_deny "write-confinement (#17303 control): CWD=linked worktree, pushd \"MAIN\" >/dev/null; echo x > rel.txt still denies" \
+    "pushd \"$P17303\" >/dev/null; echo x > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17303 control): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd >/dev/null; echo x > rel.txt still allows" \
+    "pushd \"$P17303\" >/dev/null; popd >/dev/null; echo x > rel.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17303 control): CWD=main checkout, pushd /tmp >/dev/null; popd >/dev/null; echo x > rel.txt still denies" \
+    "pushd /tmp >/dev/null; popd >/dev/null; echo x > rel.txt" "$WT_REPO_LINKED"
+# A brace group at the start of its segment is stripped before the recognizer
+# runs, so its pushd is still tracked: the deny names the target.
+assert_deny_reason_matches "write-confinement (#17303 control): { pushd \"MAIN\" >/dev/null; echo x > rel.txt; } still denies through the tracked pushd" \
+    "{ pushd \"$P17303\" >/dev/null; echo x > rel.txt; }" "write to '$_C17303_MAIN_RE/rel\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 3. Every segment shape that hides the arm's pushd / popd: same defect, same fix.
+assert_deny "write-confinement (#17303): the arm command glued to its label -- case a in a)pushd MAIN >/dev/null; echo x > rel.txt;; esac denies" \
+    "case a in a)pushd \"$P17303\" >/dev/null; echo x > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17303): a later arm -- case b in a) echo hi;; b) pushd MAIN >/dev/null; echo x > rel.txt;; esac denies" \
+    "case b in a) echo hi;; b) pushd \"$P17303\" >/dev/null; echo x > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17303): the default arm -- case a in *) pushd MAIN >/dev/null; echo x > rel.txt;; esac denies" \
+    "case a in *) pushd \"$P17303\" >/dev/null; echo x > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17303): a pattern group -- case a in (a) pushd MAIN >/dev/null; echo x > rel.txt;; esac denies" \
+    "case a in (a) pushd \"$P17303\" >/dev/null; echo x > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17303): an arm on its own line, the pushd on that line denies" \
+    "case a in
+a) pushd \"$P17303\" >/dev/null
+echo hi > rel.txt
+;;
+esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17303): the header and the arm on separate lines deny" \
+    "case a
+in a) pushd \"$P17303\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17303): an assignment prefix on the pushd inside the arm denies" \
+    "case a in a) X=1 pushd \"$P17303\" >/dev/null; echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17303): a popd in a later arm -- pushd MAIN >/dev/null; case b in a) echo hi;; b) popd >/dev/null; echo hi > rel.txt;; esac denies as unknown-cwd" \
+    "pushd \"$P17303\" >/dev/null; case b in a) echo hi;; b) popd >/dev/null; echo hi > rel.txt;; esac" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17303): pushd MAIN >/dev/null; case a in a) popd -n >/dev/null;; esac; echo hi > rel.txt denies as unknown-cwd (popd -n stays in MAIN, and the arm may have run)" \
+    "pushd \"$P17303\" >/dev/null; case a in a) popd -n >/dev/null;; esac; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+# The pushd outlives the case: so does the unknown cwd.
+assert_deny_reason_matches "write-confinement (#17303): case a in a) pushd MAIN >/dev/null;; esac; echo x > rel.txt denies as unknown-cwd (bash is in MAIN)" \
+    "case a in a) pushd \"$P17303\" >/dev/null;; esac; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+# Every other write idiom after the arm's pushd.
+assert_deny "write-confinement (#17303): case-arm pushd + cp destination denies" \
+    "case a in a) pushd \"$P17303\" >/dev/null; cp /etc/hostname rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17303): case-arm pushd + sed -i denies" \
+    "case a in a) pushd \"$P17303\" >/dev/null; sed -i s/a/b/ rel.txt;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17303): case-arm pushd + mkdir denies" \
+    "case a in a) pushd \"$P17303\" >/dev/null; mkdir rel.txt;; esac" "$WT_LINKED_DIR"
+
+# 4. The stack is not trusted again after a conditional pushd / popd. In each
+#    row bash takes the arm, and the bare popd at the end lands in the main
+#    checkout. A scan that only turned the cwd unknown would judge that popd
+#    against the entry it still tracked and allow the write.
+assert_deny_reason_matches "write-confinement (#17303): CWD=main checkout, pushd O/a; pushd O/b; case b in b) popd;; esac; cd O/c; popd; echo hi > rel.txt denies as unknown-cwd (the arm popd put the main checkout on top)" \
+    "pushd \"$OUT17303/a\" >/dev/null; pushd \"$OUT17303/b\" >/dev/null; case b in b) popd >/dev/null;; esac; cd \"$OUT17303/c\"; popd >/dev/null; echo hi > rel.txt" 'repo#600' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17303): CWD=linked worktree, pushd MAIN; case a in a) pushd O;; esac; cd O/c; popd; echo hi > rel.txt denies as unknown-cwd (the arm pushd put the main checkout under the top)" \
+    "pushd \"$P17303\" >/dev/null; case a in a) pushd \"$OUT17303\" >/dev/null;; esac; cd \"$OUT17303/c\"; popd >/dev/null; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+# The first shape from the worktree cwd is harmless (bash ends in the
+# worktree) and fails closed all the same.
+assert_deny_reason_matches "write-confinement (#17303): CWD=linked worktree, pushd O/a; pushd O/b; case b in b) popd;; esac; cd O/c; popd; echo hi > rel.txt denies as unknown-cwd (bash ends in the worktree)" \
+    "pushd \"$OUT17303/a\" >/dev/null; pushd \"$OUT17303/b\" >/dev/null; case b in b) popd >/dev/null;; esac; cd \"$OUT17303/c\"; popd >/dev/null; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+
+# 5. The same pushd / popd behind every other conditional introducer the
+#    recognizer reads: the eleven reproductions of #16989, the neighbour
+#    issue. None was tracked either, bash writes in the main checkout for
+#    each, and one arm covers them all, so that issue lands here too.
+assert_deny "write-confinement (#16989): ! pushd MAIN >/dev/null; echo hi > evil.sh denies (the negation does not stop the pushd)" \
+    "! pushd \"$P17303\" >/dev/null; echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16989): time pushd MAIN >/dev/null && echo hi > evil.sh denies" \
+    "time pushd \"$P17303\" >/dev/null && echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16989): time -p pushd MAIN >/dev/null && echo hi > evil.sh denies" \
+    "time -p pushd \"$P17303\" >/dev/null && echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16989): if true; then pushd MAIN >/dev/null; echo hi > evil.sh; fi denies" \
+    "if true; then pushd \"$P17303\" >/dev/null; echo hi > evil.sh; fi" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16989): if false; then :; else pushd MAIN >/dev/null; echo hi > evil.sh; fi denies" \
+    "if false; then :; else pushd \"$P17303\" >/dev/null; echo hi > evil.sh; fi" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16989): if false; then :; elif true; then pushd MAIN >/dev/null; echo hi > evil.sh; fi denies" \
+    "if false; then :; elif true; then pushd \"$P17303\" >/dev/null; echo hi > evil.sh; fi" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16989): while true; do pushd MAIN >/dev/null; echo hi > evil.sh; break; done denies" \
+    "while true; do pushd \"$P17303\" >/dev/null; echo hi > evil.sh; break; done" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16989): until false; do pushd MAIN >/dev/null; echo hi > evil.sh; break; done denies" \
+    "until false; do pushd \"$P17303\" >/dev/null; echo hi > evil.sh; break; done" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16989): for x in 1; do pushd MAIN >/dev/null; echo hi > evil.sh; done denies" \
+    "for x in 1; do pushd \"$P17303\" >/dev/null; echo hi > evil.sh; done" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16989): CWD=main checkout, pushd /tmp >/dev/null; ! popd >/dev/null; echo hi > rel.txt denies" \
+    "pushd /tmp >/dev/null; ! popd >/dev/null; echo hi > rel.txt" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16989): CWD=main checkout, pushd /tmp >/dev/null; time popd >/dev/null; echo hi > rel.txt denies" \
+    "pushd /tmp >/dev/null; time popd >/dev/null; echo hi > rel.txt" "$WT_REPO_LINKED"
+# The subshell control of #16989 keeps its verdict: a `(` at the head of the
+# segment is a tracked group, not an introducer.
+assert_deny "write-confinement (#16989 control): ( pushd \"MAIN\" >/dev/null; echo hi > evil.sh ) still denies" \
+    "( pushd \"$P17303\" >/dev/null; echo hi > evil.sh )" "$WT_LINKED_DIR"
+# ...and the builtin / command prefixes, which #16962 lists beside them.
+assert_deny "write-confinement (#17303): builtin pushd MAIN >/dev/null; echo hi > rel.txt denies" \
+    "builtin pushd \"$P17303\" >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17303): command pushd MAIN >/dev/null; echo hi > rel.txt denies" \
+    "command pushd \"$P17303\" >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17303): CWD=main checkout, pushd /tmp >/dev/null; builtin popd >/dev/null; cp /tmp/a.sh rel.txt denies" \
+    "pushd /tmp >/dev/null; builtin popd >/dev/null; cp /tmp/a.sh rel.txt" "$WT_REPO_LINKED"
+
+# 6. Fail closed by design, exactly like a cd to a harmless directory inside
+#    an arm (#17287): the scan cannot know whether an arm runs.
+assert_deny_reason_matches "write-confinement (#17303): pushd <outside dir>; echo hi > rel.txt inside an arm denies as unknown-cwd though bash writes outside the repo" \
+    "case a in a) pushd \"$OUT17303\" >/dev/null; echo hi > rel.txt;; esac" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17303): an arm bash skips -- case a in b) pushd MAIN;; esac; echo hi > rel.txt denies as unknown-cwd (bash stays in the worktree)" \
+    "case a in b) pushd \"$P17303\" >/dev/null;; esac; echo hi > rel.txt" 'repo#600' "$WT_LINKED_DIR"
+# Absolute targets are never judged against the cwd, so they keep their verdict.
+assert_allow "write-confinement (#17303): case-arm pushd; echo hi > /tmp target allows" \
+    "case a in a) pushd \"$P17303\" >/dev/null; echo hi > /tmp/loom-test-$$-17303-abs.txt" "$WT_LINKED_DIR"
+
+# 7. No new false positives (all from the same linked-worktree cwd).
+assert_allow "write-confinement (#17303 control): an ordinary case, then a relative write allows" \
+    "case b in a) echo hi;; esac; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17303 control): a pushd in ARGUMENT position inside an arm is not a pushd -- allows" \
+    "case a in a) echo pushd;; esac; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17303 control): an ordinary case, then a tracked pushd out of the repo allows" \
+    "case b in a) echo hi;; esac; pushd \"$OUT17303\" >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17303 control): a pushd tracked BEFORE the case is the cwd of the arm -- pushd /tmp; case a in a) echo hi > rel.txt;; esac allows" \
+    "pushd \"$OUT17303\" >/dev/null; case a in a) echo hi > rel.txt;; esac" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17303 control): quoted text that merely mentions a case-arm pushd is inert -- allows" \
+    "echo \"case a in a) pushd /tmp; echo x > rel.txt;; esac\" > src/inside.txt" "$WT_LINKED_DIR"
+# A subshell in the arm is still tracked precisely (#17077): the subshell is
+# pushed, the pushd inside it tracked, and the deny names the target.
+assert_deny_reason_matches "write-confinement (#17303 control): case-arm subshell -- case a in a) (pushd MAIN >/dev/null; echo hi > rel.txt);; esac denies through the tracked pushd" \
+    "case a in a) (pushd \"$P17303\" >/dev/null; echo hi > rel.txt);; esac" "write to '$_C17303_MAIN_RE/rel\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17303 control): a case-arm subshell pushd does not leak past its closer -- case a in a) (pushd MAIN >/dev/null);; esac; echo hi > b.txt allows" \
+    "case a in a) (pushd \"$P17303\" >/dev/null);; esac; echo hi > b.txt" "$WT_LINKED_DIR"
+
+rm -rf "$OUT17303"
 rm -rf "$OUT17287"
 rm -rf "$OUT17077"
 rm -rf "$HOME_FIXTURE_OUTSIDE"
