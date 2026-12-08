@@ -235,7 +235,13 @@ gc_build_fixture() {
     # The write-confinement control rows `cd` into these existing /tmp
     # directories (#16979/#17011/#17066/#17074/#17103/#17139); the guard now
     # tests that a `cd` target is enterable, so they must exist on the runner.
-    mkdir -p /tmp/x /tmp/loom-probe-x
+    # /tmp/probe is the #12285 corpus rows' target. A path that exists as a
+    # non-directory cannot be made enterable, so say so instead of letting N
+    # control rows FAIL with nothing pointing at the cause.
+    local _gc_d
+    for _gc_d in /tmp/x /tmp/loom-probe-x /tmp/probe; do
+        [[ -d "$_gc_d" ]] || mkdir -p "$_gc_d" || echo "guard-corpus: cannot create $_gc_d (exists as a non-directory?) — write-confinement control rows will fail" >&2
+    done
     if [[ -n "$cfg" ]]; then
         mkdir -p "$d/plain/.loom"
         printf '%s' "$cfg" >"$d/plain/.loom/config.json"
