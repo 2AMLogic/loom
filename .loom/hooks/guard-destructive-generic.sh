@@ -12949,8 +12949,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     # either. A bare operator that ends its segment consumes
                     # nothing: qsplit() cuts at the `&` of `>&2`, which reaches
                     # here as a lone `>`. (It cut at the `|` of `>|` as well
-                    # until #16835: the clobber operator now arrives whole, and
-                    # numfd_redir takes it with its operand.)
+                    # until #16835: the clobber operator now arrives whole. numfd_redir
+                    # takes `[n]>|` with its operand; `{var}>|` is NOT one of its
+                    # spellings, so the two patterns below carry `\|?` themselves.)
                     #
                     # The bare test runs FIRST and the attached one refuses a
                     # second `>`, for the same reason emit_redirs() does: `>>?`
@@ -12967,11 +12968,11 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     # Skipping only REMOVES tokens from the operand list, so the
                     # real destination is what gets judged, and the redirect
                     # target itself is still emitted by emit_redirs().
-                    if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?$/) {
+                    if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?\|?$/) {
                         if (j + 1 <= m && toks[j+1] != "") j++
                         continue
                     }
-                    if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?[^ \t&(>]/) continue
+                    if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?\|?[^ \t&(>]/) continue
                     # Same heredoc/herestring exclusion as the `tee` branch
                     # above (#5232) -- without it a trailing `<<EOF` (or
                     # `<<< word`) after the real cp/mv operands was misread as
