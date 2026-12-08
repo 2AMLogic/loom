@@ -12333,9 +12333,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
 # NOT modelled, and unchanged: a `case` keyword that does not start its
 # segment once a leading `(`, `{ ` or command-taking word is stripped (a
 # function body, `$(case`, `time -p case`), a command idiom that is itself
-# behind a reserved word or a function header (`case $y in a) then cp ...`,
-# `case $y in a) f() { cp ...; }`), an extglob pattern, and a pattern produced
-# by a substitution qsplit() splits (`case $x in $(a; b))`).
+# behind a reserved word or a function header inside an item (`case $y in a)
+# if true; then cp ...; fi`, `case $y in a) f() { cp ...; }`), an extglob
+# pattern, and a pattern produced by a substitution qsplit() splits
+# (`case $x in $(a; b))`). Each was measured ALLOW on both hooks.
 function case_body_open(s, si,   n, C, i, c, j, lc, q, csd, word, wq, grp, off, w, SQ, DQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
