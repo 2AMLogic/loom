@@ -1668,6 +1668,61 @@ v=\${a[1 << width]}
 printf '%s\n' \"first line
 width
 last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): closed-brace \${a[1} with a stray ] after the << is bad substitution, not a subscript" \
+    "echo \${a[1} <<EOF b]
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): same, \${#a[1}" \
+    "echo \${#a[1} <<EOF b]
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): same, \${!a[1}" \
+    "echo \${!a[1} <<EOF b]
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): same, inert quoted delimiter" \
+    "echo \${a[1} <<'EOF' b]
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): same, v=\${a[1}" \
+    "v=\${a[1} <<EOF b]
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): same, && chained" \
+    "echo \${a[1} && cp /tmp/a /tmp/x <<EOF b]
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170 control): no stray ]" \
+    "echo \${a[1} <<EOF
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170 control): stray ] double-quoted" \
+    "echo \${a[1} <<EOF \"b]\"
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170 control): stray ] single-quoted" \
+    "echo \${a[1} <<EOF 'b]'
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): a real subscript with a later } still opens (\${a[1 << w]} then a word with })" \
+    "width=1
+echo \${a[1 << width]} }
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b
+#
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
 assert_allow "write-confinement (#17170 no false deny): a benign unquoted \${a[0]} before a real heredoc keeps the heredoc an opener" \
     "echo \${a[0]} <<'EOF'
 a > $WT17170_REPO/prose.txt

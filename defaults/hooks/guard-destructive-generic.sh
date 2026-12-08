@@ -4169,7 +4169,7 @@ function nl_cont_flags(buf, flags,   probe, wnl, n, i, k, B, W, STX) {
 #     or the end of the line, but only when it is real array syntax
 #     (_hd_unq_subscript()): its OWN `]` follows on the line (_hd_closes():
 #     nested pairs are counted, quoted spans are skipped) AND either it follows
-#     `${` / `${#` / `${!` (`${a[`), or it sits in an assignment-prefix word
+#     `${` / `${#` / `${!` (`${a[`) with its `]` BEFORE the closing `}` of the expansion, or it sits in an assignment-prefix word
 #     (`a[1 << w]=5`, `FOO=1 a[0]=2`) whose `]` is directly followed by `=` or
 #     `+=`. A bare `[` (the test builtin, a glob bracket), an unclosed one
 #     (`cp x[ /dst <<EOF`) and an argument-word `[` with a later stray `]=`
@@ -4255,6 +4255,28 @@ function _hd_closes(whole, start, mode,   n, j, c, d, q, SQ, DQ) {
     }
     return 0
 }
+# 1 when no unquoted `}` closes an enclosing expansion between byte `start` and
+# byte `e` of `whole`: bash requires the `]` of a `${a[..]}` subscript to precede
+# the own closing `}` of the expansion, so `${a[1} <<EOF b]` (bad substitution, a stray `]`
+# later on the line) has no subscript. Nested `{`/`}` pairs (`${a[${i}]}`) are
+# counted and quoted spans are skipped.
+function _hd_brace_ok(whole, start, e,   j, c, d, q, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    d = 0
+    for (j = start; j < e; j++) {
+        c = substr(whole, j, 1)
+        if (c == "\\") { j++; continue }
+        if (c == SQ || c == DQ) {
+            q = c
+            for (j++; j < e && substr(whole, j, 1) != q; j++) if (q == DQ && substr(whole, j, 1) == "\\") j++
+            continue
+        }
+        if (c == "{") d++
+        else if (c == "}") { if (d == 0) return 0; d-- }
+    }
+    return 1
+}
 # 1 when the unquoted `[` at byte i of text is real array syntax rather than a
 # glob bracket or a stray `[`: its own `]` exists AND either the identifier run
 # before it follows `${` (`${a[`, `${#a[`, `${!a[`) or the `[` sits in an
@@ -4272,8 +4294,8 @@ function _hd_unq_subscript(text, whole, i,   e, k, s, nx, pre, m, w, j, nw) {
     k = i - 1
     while (k >= 1 && substr(text, k, 1) ~ /^[A-Za-z0-9_]$/) k--
     s = k + 1
-    if (k >= 2 && substr(text, k, 1) == "{" && substr(text, k - 1, 1) == "$") return 1
-    if (k >= 3 && (substr(text, k, 1) == "#" || substr(text, k, 1) == "!") && substr(text, k - 2, 2) == "${") return 1
+    if (k >= 2 && substr(text, k, 1) == "{" && substr(text, k - 1, 1) == "$") return _hd_brace_ok(whole, i + 1, e)
+    if (k >= 3 && (substr(text, k, 1) == "#" || substr(text, k, 1) == "!") && substr(text, k - 2, 2) == "${") return _hd_brace_ok(whole, i + 1, e)
     nx = substr(whole, e + 1, 2)
     if (!(substr(nx, 1, 1) == "=" || nx == "+=")) return 0
     pre = substr(text, 1, s - 1)
