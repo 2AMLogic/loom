@@ -1039,6 +1039,71 @@ fn test_reinstall_preserves_file_pinned_in_resync_ignore() {
         "declared repo-owned files are reported separately, got: {:?}",
         report.preserved_repo_owned
     );
+    assert!(
+        report.discarded_pin_edits.is_empty(),
+        "an unshipped pin keeps its file, so nothing was discarded: {:?}",
+        report.discarded_pin_edits
+    );
+}
+
+#[test]
+fn test_reinstall_reports_the_edit_it_discards_from_a_pinned_shipped_file() {
+    // Issue #16917: a pin on a path the current defaults/ ships loses to the
+    // clean-then-copy refresh. The file still shows up as removed and added,
+    // so the only trace of the edit that went missing with it is this list.
+    let temp_dir = TempDir::new().unwrap();
+    let workspace = temp_dir.path();
+    let defaults = workspace.join("defaults");
+
+    fs::create_dir(workspace.join(".git")).unwrap();
+    fs::create_dir_all(defaults.join("scripts")).unwrap();
+    fs::write(defaults.join("config.json"), "{}").unwrap();
+    fs::write(defaults.join("scripts").join("worktree.sh"), "shipped").unwrap();
+
+    let scripts = workspace.join(".loom").join("scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    fs::write(scripts.join("worktree.sh"), "pinned edit").unwrap();
+    fs::write(workspace.join(".loom").join("resync-ignore"), "scripts/worktree.sh\n").unwrap();
+
+    let report =
+        initialize_workspace(workspace.to_str().unwrap(), defaults.to_str().unwrap(), false)
+            .expect("init should succeed");
+
+    assert_eq!(fs::read_to_string(scripts.join("worktree.sh")).unwrap(), "shipped");
+    assert!(report
+        .removed
+        .contains(&".loom/scripts/worktree.sh".to_string()));
+    assert!(report.preserved_repo_owned.is_empty(), "{:?}", report.preserved_repo_owned);
+    assert_eq!(report.discarded_pin_edits, vec![".loom/scripts/worktree.sh".to_string()]);
+}
+
+#[test]
+fn test_reinstall_stays_quiet_when_a_pinned_shipped_file_already_matches() {
+    // The refresh rewrote identical bytes: nothing was lost, so the report
+    // that names a lost edit must stay empty.
+    let temp_dir = TempDir::new().unwrap();
+    let workspace = temp_dir.path();
+    let defaults = workspace.join("defaults");
+
+    fs::create_dir(workspace.join(".git")).unwrap();
+    fs::create_dir_all(defaults.join("scripts")).unwrap();
+    fs::write(defaults.join("config.json"), "{}").unwrap();
+    fs::write(defaults.join("scripts").join("worktree.sh"), "shipped").unwrap();
+
+    let scripts = workspace.join(".loom").join("scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    fs::write(scripts.join("worktree.sh"), "shipped").unwrap();
+    fs::write(workspace.join(".loom").join("resync-ignore"), "scripts/worktree.sh\n").unwrap();
+
+    let report =
+        initialize_workspace(workspace.to_str().unwrap(), defaults.to_str().unwrap(), false)
+            .expect("init should succeed");
+
+    assert_eq!(fs::read_to_string(scripts.join("worktree.sh")).unwrap(), "shipped");
+    assert!(report
+        .removed
+        .contains(&".loom/scripts/worktree.sh".to_string()));
+    assert!(report.discarded_pin_edits.is_empty(), "{:?}", report.discarded_pin_edits);
 }
 
 #[test]
@@ -2843,6 +2908,7 @@ fn test_init_skips_symlinked_managed_dirs_and_leaves_read_only_host_identical() 
             .chain(&report.removed)
             .chain(&report.preserved)
             .chain(&report.preserved_repo_owned)
+            .chain(&report.discarded_pin_edits)
             .chain(&report.preserved_unmanaged)
             .cloned()
             .collect();
