@@ -456,7 +456,7 @@ it). It splits "held, clean" (`$HELD_CONFLICTING_CLEAN`) from "held, rotting"
 
 **Step 1c — aged bare sequencing holds (#17035).** A bare `loom:sequenced`
 label — the label with no trusted `<!-- loom:sequence … -->` marker — is a
-human hold ([`merge-sequencing.md`](../../../.loom/docs/merge-sequencing.md)):
+human hold ([`merge-sequencing.md`](../../../../.loom/docs/merge-sequencing.md)):
 the merge-sequencing pass never releases it, and the work finder passes the
 PR over as `sequenced` before it reaches Judge. Nothing else said when such a
 hold had outlived its subject, so on one repository a stacked PR sat held for

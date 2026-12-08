@@ -457,7 +457,22 @@ fn rewrite_prose_line(
         }
     }
 
+    let s = if matches!(from, OutputLocation::Reference { .. }) {
+        deepen_repo_links(&s)
+    } else {
+        s
+    };
     rewrite_slash_commands(&s, top_level)
+}
+
+/// Sources link to repo files (e.g. `.loom/docs/x.md`) with three `../`
+/// (correct at `.claude/commands/loom/` depth, and at `SKILL.md` depth). A
+/// generated `references/*.md` sits one directory deeper, so every such
+/// link needs one more `../` or it resolves under `.agents/` instead of the
+/// repo root. Skill-stem links were already rewritten to their own depth and
+/// never start with three `../`.
+fn deepen_repo_links(line: &str) -> String {
+    line.replace("](../../../", "](../../../../")
 }
 
 /// Rewrite `/loom:<name>` -> `/loom-<name>` when `<name>` is in `top_level`
@@ -1304,6 +1319,35 @@ mod tests {
         ] {
             assert_eq!(strip_leading_frontmatter(src), src);
         }
+    }
+
+    #[test]
+    fn reference_repo_links_get_one_extra_parent_level() {
+        assert_eq!(
+            deepen_repo_links("see [d](../../../.loom/docs/x.md#a)"),
+            "see [d](../../../../.loom/docs/x.md#a)"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let defaults = tmp.path();
+        write(&defaults.join("roles/builder.md"), "symlink-placeholder");
+        write(&defaults.join("roles/builder.json"), r#"{"description":"Builds"}"#);
+        write(
+            &defaults.join(".claude/commands/loom/builder.md"),
+            "# Builder\n\n[d](../../../.loom/docs/x.md) [p](builder-pr.md)\n",
+        );
+        write(
+            &defaults.join(".claude/commands/loom/builder-pr.md"),
+            "---\ndisable-model-invocation: true\n---\n# PR\n\n[d](../../../.loom/docs/x.md) [b](builder.md)\n",
+        );
+        let skills = generate_all(defaults).unwrap();
+        let top = skills.iter().find(|s| s.name == "builder").unwrap();
+        assert!(top.content.contains("](../../../.loom/docs/x.md)"));
+        let r = skills
+            .iter()
+            .find(|s| s.name == "builder/references/builder-pr")
+            .unwrap();
+        assert!(r.content.contains("](../../../../.loom/docs/x.md)"));
+        assert!(r.content.contains("](../SKILL.md)"));
     }
 
     #[test]

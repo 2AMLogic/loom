@@ -153,7 +153,7 @@ These land in the tick log and the end-of-window summary. They do not wake anyon
 
 **How to page**: post the escalation to the operator's channel if one is
 configured (`./.loom/scripts/fleet-send.sh`, see
-[`.loom/docs/safehouse.md`](../../../.loom/docs/safehouse.md)), **and** print it
+[`.loom/docs/safehouse.md`](../../../../.loom/docs/safehouse.md)), **and** print it
 prominently in the session, **and** carry it into the end-of-window summary's
 Incidents section. If no channel is configured, the session output plus the
 summary is the page — never swallow it because the fancy path is unavailable.

@@ -89,7 +89,7 @@ branching from current work?"), it must run its own live check — this
 pre-wave result and the child's own session-start context are both stale by
 construction, not evidence about the present. See
 [`troubleshooting.md` → "The base-branch trap: a session-start git snapshot is
-not evidence about the present"](../../../.loom/docs/troubleshooting.md) for
+not evidence about the present"](../../../../.loom/docs/troubleshooting.md) for
 the three-ref live check every base-branch-trap mention must point to, and for
 why a reported divergence must carry the live command output that established
 it.
@@ -133,7 +133,7 @@ If it warns, the operator (or a later Curator pass on that issue) should drop th
 loom-daemon pr-latency --advise
 ```
 
-Advisory-only: always exits `0`, **must not block** the sweep, strictly **read-only** (never writes a label, never comments). If it warns, the operator should merge the PR, clear the hold, or say why it stands (`./.loom/scripts/merge-pr.sh <PR>`) — it reports the **silence**, never judges the hold. Why the unshipped side needs a view at all, dwell vs. age, the four disjoint populations, and the gated-exclusion rationale: [`pr-latency.md`](../../../.loom/docs/pr-latency.md).
+Advisory-only: always exits `0`, **must not block** the sweep, strictly **read-only** (never writes a label, never comments). If it warns, the operator should merge the PR, clear the hold, or say why it stands (`./.loom/scripts/merge-pr.sh <PR>`) — it reports the **silence**, never judges the hold. Why the unshipped side needs a view at all, dwell vs. age, the four disjoint populations, and the gated-exclusion rationale: [`pr-latency.md`](../../../../.loom/docs/pr-latency.md).
 
 ## Missing Hold / State Labels (#13330)
 
@@ -161,7 +161,7 @@ Every dispatched child of a sweep — Curator/Builder/Judge/Doctor/Champion suba
 - **`.claude*`** config directories, and
 - **`$TMPDIR` / `/private/tmp`** scratch space.
 
-This matters most on macOS running the daemon as a launchd LaunchAgent (#3972): unlike the legacy nohup model, a launchd job is its own TCC-responsible process, so any child that reaches outside this contract into a protected folder (`~/Desktop`, `~/Documents`, `~/Downloads`, `~/Pictures`, `~/Music`, `~/Library/Mobile Documents`/iCloud, …) triggers a fresh macOS permission prompt — see [`.loom/docs/daemon-reference.md` § "macOS TCC hygiene under launchd"](../../../.loom/docs/daemon-reference.md#macos-tcc-hygiene-under-launchd-3980) for the full incident, the fix already applied to `claude-wrapper.sh`'s crash-recovery path, and why Full Disk Access is never the right remediation.
+This matters most on macOS running the daemon as a launchd LaunchAgent (#3972): unlike the legacy nohup model, a launchd job is its own TCC-responsible process, so any child that reaches outside this contract into a protected folder (`~/Desktop`, `~/Documents`, `~/Downloads`, `~/Pictures`, `~/Music`, `~/Library/Mobile Documents`/iCloud, …) triggers a fresh macOS permission prompt — see [`.loom/docs/daemon-reference.md` § "macOS TCC hygiene under launchd"](../../../../.loom/docs/daemon-reference.md#macos-tcc-hygiene-under-launchd-3980) for the full incident, the fix already applied to `claude-wrapper.sh`'s crash-recovery path, and why Full Disk Access is never the right remediation.
 
 Recursive scans that escape this contract — `find ~`, `du -sh ~`, `grep -r` rooted at `$HOME`, a script that `cd`'d to the wrong place before globbing, a test suite writing fixtures to `~/Documents` instead of a tmpdir, a tool resolving an iCloud-synced path — are **out-of-scope defects** in the offending role prompt, hook, or test fixture, not ambient behavior. If a sweep child needs scratch space, it should stay under the workspace root or `$TMPDIR`, never under a bare `$HOME`-relative path.
 
@@ -202,7 +202,7 @@ Do not auto-stop the daemon. Do not block on this warning — proceed with the s
 
 ### Modern daemon coexistence (`autonomous.roleRunner` / champion-on-idle, #4884)
 
-> **This is a different mechanism from "Legacy daemon coexistence" above — do not conflate the two.** The legacy PID-file daemon only ever raced `/loom-sweep` for `loom:issue` **label claims**. The modern Rust `loom-daemon`'s role runner is materially more disruptive: `autonomous.roleRunner.enabled=true` with `champion` in `roleRunner.roles` (interval cadence, every 5-15 min per role) or in `roleRunner.onIdle` (idle-edge cadence, #4364 — the config commonly called "champion-on-idle") periodically dispatches a live Champion subagent that **merges approved PRs and closes issues directly on the forge**, not merely claims labels. See [`.loom/docs/daemon-reference.md`](../../../.loom/docs/daemon-reference.md) for the full `roleRunner` config surface.
+> **This is a different mechanism from "Legacy daemon coexistence" above — do not conflate the two.** The legacy PID-file daemon only ever raced `/loom-sweep` for `loom:issue` **label claims**. The modern Rust `loom-daemon`'s role runner is materially more disruptive: `autonomous.roleRunner.enabled=true` with `champion` in `roleRunner.roles` (interval cadence, every 5-15 min per role) or in `roleRunner.onIdle` (idle-edge cadence, #4364 — the config commonly called "champion-on-idle") periodically dispatches a live Champion subagent that **merges approved PRs and closes issues directly on the forge**, not merely claims labels. See [`.loom/docs/daemon-reference.md`](../../../../.loom/docs/daemon-reference.md) for the full `roleRunner` config surface.
 
 A `/loom-sweep` run sharing a repo with an active role-runner Champion can therefore find its own planned candidates already merged or closed by a later wave — externally completing part of the wave plan the confirmation gate committed to. This is the exact incident #4884 documents: on 2026-07-31, the daemon's role-runner Champion merged 3 PRs and closed 4 issues while a sweep's waves 1-2 were still running, completing the sweep's entire planned wave 4 and part of wave 3 before those waves ever started.
 
@@ -219,7 +219,7 @@ loom-daemon inflight check --command "<the command>" --branch "$(git branch --sh
 loom-daemon inflight list   # everything currently in flight on this host
 ```
 
-Same posture as every other case in this section: **loud but non-blocking**. A `check` hit is advisory — surface it ("already running: <summary>") and let the caller decide whether to wait, skip, or proceed anyway; never auto-skip the verification and never block the sweep on it. `check` alone cannot close the check-then-launch race (two callers can both see clear and both launch); a caller that wants the race actually closed should `claim` instead of `check` before it launches — see [`verification-ownership.md`](../../../.loom/docs/verification-ownership.md) for the `claim`/`release` verbs, the fingerprint (command, tree, branch), and why the race is accepted as best-effort at the `check`/`list` layer rather than fixed there.
+Same posture as every other case in this section: **loud but non-blocking**. A `check` hit is advisory — surface it ("already running: <summary>") and let the caller decide whether to wait, skip, or proceed anyway; never auto-skip the verification and never block the sweep on it. `check` alone cannot close the check-then-launch race (two callers can both see clear and both launch); a caller that wants the race actually closed should `claim` instead of `check` before it launches — see [`verification-ownership.md`](../../../../.loom/docs/verification-ownership.md) for the `claim`/`release` verbs, the fingerprint (command, tree, branch), and why the race is accepted as best-effort at the `check`/`list` layer rather than fixed there.
 
 This is a different failure than staleness or ownership disputes: nobody is misbehaving, and no orchestrator-vs-orchestrator race is in play — it is simply that a coordinator and its subagent, or two sibling subagents, have no shared visibility into what the other is running. `verification-ownership.md` is the full reference for the mechanism and the rule it complements.
 
