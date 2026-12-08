@@ -3859,12 +3859,23 @@ independent point per counter:
 
 Each is absent, never `0`, when it cannot be read: not Linux, cgroup v1, or a
 cgroup the daemon cannot resolve under the mount. A `pids.max` of `max`
-(unlimited) is not a number, so it has no point. A private cgroup namespace
-resolves to `0::/`, the mount's own root, which has no `pids.*` files; a path
-spelled with `..` (a cgroup outside the namespace root) is not joined to the
-mount. Both read as absent. `unit_pids_events_max` only grows while the cgroup
-lives; its increase across a window is the number of refusals in it. Additive
-optional fields: no `schema_version` bump.
+(unlimited) is not a number, so it has no point. A path spelled with `..` (a
+cgroup outside the namespace root) is not joined to the mount, and reads as
+absent. `unit_pids_events_max` only grows while the cgroup lives; its increase
+across a window is the number of refusals in it. Additive optional fields: no
+`schema_version` bump.
+
+A private cgroup namespace does not by itself make them absent. It shows a
+cgroup at its root as `0::/`, which joins to the root of whatever is mounted at
+`/sys/fs/cgroup`; which cgroup that is depends on the mount, not on the
+namespace. A container runtime that mounts the container's own cgroup there
+(Docker's default on cgroup v2, `cgroupns=private`) makes it that cgroup, so
+all three counters are present and describe the container. Measured in
+`docker run --cgroupns=private` on cgroup v2: `pids.max` followed
+`--pids-limit`, and all three equalled the host's own reading of that cgroup. A
+namespace entered without such a mount (`unshare -C` alone) leaves the real
+root cgroup there, which has no `pids.*` files, so all three are absent
+(measured).
 
 **CPU package energy (Issue #17238).** On Linux each record also carries the
 optional `cpu_package_energy_joules`: the energy the host's CPU packages have

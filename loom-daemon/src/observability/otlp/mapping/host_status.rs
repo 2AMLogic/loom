@@ -21,6 +21,16 @@
 //! [`HostStatusRecord::daemon_threads`] is `loom.daemon.threads` and
 //! [`HostStatusRecord::user_slice_tasks`] is `loom.host.user_slice_tasks`, one
 //! gauge-typed point per readable tick, no filtered twin.
+//!
+//! The daemon unit's own cgroup counters (#17325) are too, and ride it the
+//! same way: [`HostStatusRecord::daemon_unit_pids_current`] is
+//! `loom.daemon.unit_pids_current`,
+//! [`HostStatusRecord::daemon_unit_pids_max`] is
+//! `loom.daemon.unit_pids_max` and
+//! [`HostStatusRecord::daemon_unit_pids_events_max`] is
+//! `loom.daemon.unit_pids_events_max`; one gauge-typed point per readable
+//! tick, no filtered twin. A `pids.max` of `max` (unlimited) is not a number
+//! and has no point.
 
 use std::collections::BTreeMap;
 
