@@ -87,6 +87,9 @@ fn readings() -> Readings {
         daemon_rss_bytes: None,
         daemon_threads: None,
         user_slice_tasks: None,
+        daemon_unit_pids_current: None,
+        daemon_unit_pids_max: None,
+        daemon_unit_pids_events_max: None,
         cpu_package_energy: None,
     }
 }
@@ -504,6 +507,116 @@ fn a_pre_change_record_decodes_without_task_counts_and_an_unread_one_is_omitted(
     let back: HostStatusRecord = serde_json::from_value(value).unwrap();
     assert_eq!(back.daemon_threads, Some(87));
     assert_eq!(back.user_slice_tasks, Some(561));
+}
+
+// ---- #17325: the daemon unit's own cgroup pids counters ----
+
+#[test]
+fn own_cgroup_path_is_the_v2_entry_and_only_a_plain_descending_path() {
+    let crew = "0::/app.slice/loom-daemon.service\n";
+    assert_eq!(
+        parse_own_cgroup_path(crew),
+        Some(PathBuf::from("app.slice/loom-daemon.service"))
+    );
+    // A hybrid host lists v1 controllers too; only the `0::` entry counts.
+    let hybrid = "12:pids:/system.slice/x\n0::/user.slice/user-1000.slice/session-3.scope\n";
+    assert_eq!(
+        parse_own_cgroup_path(hybrid),
+        Some(PathBuf::from("user.slice/user-1000.slice/session-3.scope"))
+    );
+    // Pure v1: no entry, so nothing to read.
+    assert_eq!(parse_own_cgroup_path("4:pids:/foo\n"), None);
+    // A private cgroup namespace shows its own root as `/`: that is the mount
+    // itself (which has no `pids.*` files, so the reads below stay absent).
+    assert_eq!(parse_own_cgroup_path("0::/\n"), Some(PathBuf::new()));
+    // A cgroup outside the namespace root is spelled with `..`: it cannot be
+    // joined to the mount, so it is not guessed at.
+    assert_eq!(parse_own_cgroup_path("0::/../../other.slice\n"), None);
+    assert_eq!(parse_own_cgroup_path(""), None);
+}
+
+#[test]
+fn pids_max_and_events_are_numbers_or_absent_never_zero() {
+    assert_eq!(parse_pids_events_max("max 8245\n"), Some(8245));
+    assert_eq!(parse_pids_events_max("max 0\n"), Some(0));
+    assert_eq!(parse_pids_events_max("other 3\nmax 7\n"), Some(7));
+    for bad in ["", "max\n", "max x\n", "max -1\n", "peak 5\n"] {
+        assert_eq!(parse_pids_events_max(bad), None, "{bad:?}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    // Nothing there: every counter is absent.
+    assert_eq!(read_cgroup_pids(dir.path()), CgroupPids::default());
+
+    std::fs::write(dir.path().join("pids.current"), "561\n").unwrap();
+    std::fs::write(dir.path().join("pids.max"), "70282\n").unwrap();
+    std::fs::write(dir.path().join("pids.events"), "max 8245\n").unwrap();
+    assert_eq!(
+        read_cgroup_pids(dir.path()),
+        CgroupPids {
+            current: Some(561),
+            max: Some(70_282),
+            events_max: Some(8245),
+        }
+    );
+
+    // Unlimited reads `max`: not a number, so absent. The others still read.
+    std::fs::write(dir.path().join("pids.max"), "max\n").unwrap();
+    let unlimited = read_cgroup_pids(dir.path());
+    assert_eq!(unlimited.max, None);
+    assert_eq!(unlimited.current, Some(561));
+    assert_eq!(unlimited.events_max, Some(8245));
+}
+
+#[test]
+fn daemon_unit_pids_is_never_a_fabricated_zero() {
+    // Whatever cgroup the test runs in: either a real reading or absent.
+    let live = daemon_unit_pids();
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(live, CgroupPids::default());
+    #[cfg(target_os = "linux")]
+    if let Some(rel) = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|b| parse_own_cgroup_path(&b))
+    {
+        let dir = Path::new("/sys/fs/cgroup").join(rel);
+        assert_eq!(live, read_cgroup_pids(&dir));
+    } else {
+        assert_eq!(live, CgroupPids::default());
+    }
+}
+
+#[test]
+fn unit_pids_ride_the_record_as_read_and_each_failed_read_is_its_own_gap() {
+    let mut s = HostStatusSampler::new(HostStatusConfig::default());
+    let mut pinned = readings();
+    pinned.daemon_unit_pids_current = Some(70_282);
+    pinned.daemon_unit_pids_max = Some(70_282);
+    pinned.daemon_unit_pids_events_max = Some(8245);
+    let r = s.step(&pinned, 0.0);
+    assert_eq!(r.daemon_unit_pids_current, Some(70_282));
+    assert_eq!(r.daemon_unit_pids_max, Some(70_282));
+    assert_eq!(r.daemon_unit_pids_events_max, Some(8245));
+
+    // An unlimited unit: current and events still flow, the limit is a gap.
+    let mut unlimited = readings();
+    unlimited.daemon_unit_pids_current = Some(444);
+    unlimited.daemon_unit_pids_events_max = Some(0);
+    let value = serde_json::to_value(s.step(&unlimited, 5.0)).unwrap();
+    assert_eq!(value["daemon_unit_pids_current"], serde_json::json!(444));
+    assert_eq!(value["daemon_unit_pids_events_max"], serde_json::json!(0));
+    assert!(value.get("daemon_unit_pids_max").is_none(), "{value}");
+
+    // A pre-change record decodes with all three absent.
+    let pre_change = r#"{
+        "captured_at": "2026-12-03T01:00:00Z",
+        "interval_secs": 5,
+        "raw": {}, "filtered": {}, "volumes": []
+    }"#;
+    let r: HostStatusRecord = serde_json::from_str(pre_change).unwrap();
+    assert_eq!(r.daemon_unit_pids_current, None);
+    assert_eq!(r.daemon_unit_pids_max, None);
+    assert_eq!(r.daemon_unit_pids_events_max, None);
 }
 
 // ---- #17238: CPU package energy ----

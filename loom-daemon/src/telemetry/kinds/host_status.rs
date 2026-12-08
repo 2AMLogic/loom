@@ -314,4 +314,19 @@ pub struct HostStatusRecord {
     /// `loom.host.user_slice_tasks`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_slice_tasks: Option<u64>,
+    /// `pids.current` of the cgroup the exporting daemon runs in (its unit,
+    /// agent subtrees included), as read on this tick (#17325). `None` when
+    /// the cgroup cannot be resolved or read: the point is missing, never
+    /// `0`. Maps straight to `loom.daemon.unit_pids_current`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_unit_pids_current: Option<u64>,
+    /// `pids.max` of that cgroup. `None` when unlimited (`max`) or unreadable:
+    /// neither is a number. Maps to `loom.daemon.unit_pids_max`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_unit_pids_max: Option<u64>,
+    /// The `max` counter of that cgroup's `pids.events`: refusals charged to
+    /// it since it was created. `None` when unreadable. Maps to
+    /// `loom.daemon.unit_pids_events_max`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_unit_pids_events_max: Option<u64>,
 }

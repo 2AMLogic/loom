@@ -313,6 +313,9 @@ fn host_record(raw: &[(&str, f64)]) -> crate::telemetry::kinds::host_status::Hos
         cpu_package_energy_joules: None,
         daemon_threads: None,
         user_slice_tasks: None,
+        daemon_unit_pids_current: None,
+        daemon_unit_pids_max: None,
+        daemon_unit_pids_events_max: None,
     }
 }
 

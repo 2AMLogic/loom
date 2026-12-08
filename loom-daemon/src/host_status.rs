@@ -34,6 +34,13 @@
 //! every process and thread that user runs, the daemon and each agent subtree
 //! under it included. Both ride the record beside the RSS, unfiltered.
 //!
+//! Neither is the ceiling that refused the threads on loom-crew-5, though: the
+//! daemon's own unit cgroup (`loom-daemon.service`, `TasksMax`) holds the agent
+//! subtrees and was pinned at its `pids.max` while the user slice sat far
+//! below its own. So the tick also reads that cgroup's counters (#17325) —
+//! `pids.current`, `pids.max` and the `max` line of `pids.events` — for the
+//! cgroup `/proc/self/cgroup` resolves to ([`daemon_unit_pids`]).
+//!
 //! Each tick also accumulates the CPU packages' energy (Issue #17238). On
 //! Linux, [`read_package_energy`] reads the counter of every top-level
 //! `intel-rapl:<n>` zone under `/sys/class/powercap`, once per package (the
@@ -165,6 +172,12 @@ pub struct Readings {
     /// Tasks charged to the invoking user's systemd slice
     /// ([`user_slice_tasks`]).
     pub user_slice_tasks: Option<u64>,
+    /// `pids.current` of the daemon's own cgroup ([`daemon_unit_pids`]).
+    pub daemon_unit_pids_current: Option<u64>,
+    /// `pids.max` of the daemon's own cgroup; absent when unlimited.
+    pub daemon_unit_pids_max: Option<u64>,
+    /// The `max` counter of the daemon's own cgroup `pids.events`.
+    pub daemon_unit_pids_events_max: Option<u64>,
     /// Every CPU package zone (`intel-rapl:<n>`, Linux powercap), keyed by
     /// zone name. `None` when the platform exposes none or any of them is
     /// unreadable: a sum over some of the packages would under-report the
@@ -521,6 +534,9 @@ impl HostStatusSampler {
             daemon_rss_bytes: readings.daemon_rss_bytes,
             daemon_threads: readings.daemon_threads,
             user_slice_tasks: readings.user_slice_tasks,
+            daemon_unit_pids_current: readings.daemon_unit_pids_current,
+            daemon_unit_pids_max: readings.daemon_unit_pids_max,
+            daemon_unit_pids_events_max: readings.daemon_unit_pids_events_max,
             cpu_package_energy_joules: self
                 .cpu_energy
                 .step(readings.cpu_package_energy.as_ref(), t),
@@ -548,6 +564,7 @@ pub fn read_os(workspace_root: &Path) -> Readings {
         .mem_total_bytes
         .zip(pressure.mem_available_bytes)
         .and_then(|(total, avail)| total.checked_sub(avail));
+    let unit = daemon_unit_pids();
     Readings {
         cpu: read_cpu(),
         load_per_core: crate::cpu_headroom::load_per_core(),
@@ -564,6 +581,9 @@ pub fn read_os(workspace_root: &Path) -> Readings {
         daemon_rss_bytes: current_rss_bytes(),
         daemon_threads: current_threads(),
         user_slice_tasks: user_slice_tasks(),
+        daemon_unit_pids_current: unit.current,
+        daemon_unit_pids_max: unit.max,
+        daemon_unit_pids_events_max: unit.events_max,
         cpu_package_energy: read_cpu_package_energy(),
     }
 }
@@ -786,6 +806,88 @@ pub fn read_pids_current(dir: &Path) -> Option<u64> {
 #[must_use]
 pub fn parse_pids_current(text: &str) -> Option<u64> {
     text.trim().parse().ok()
+}
+
+/// The task-count counters of one cgroup, each read on its own: one that
+/// cannot be read is `None`, never `0`, and does not take the others with it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CgroupPids {
+    /// `pids.current`: tasks (processes and threads) charged to the cgroup.
+    pub current: Option<u64>,
+    /// `pids.max`: the limit. `None` when unlimited (`max`) as well as when
+    /// unreadable: neither is a number.
+    pub max: Option<u64>,
+    /// The `max` line of `pids.events`: how many times a fork or clone was
+    /// refused because the cgroup (or an ancestor) was at its limit.
+    pub events_max: Option<u64>,
+}
+
+/// The cgroup v2 path of a `/proc/<pid>/cgroup` body: the `0::<path>` entry,
+/// without its leading `/`. `None` for a body with no v2 entry (cgroup v1), and
+/// for a path that is not a plain descending path (a `..` component appears
+/// when this process sits in a cgroup namespace whose root is not the mount's
+/// root, so the path cannot be joined to the mount): absent, not a guess.
+#[must_use]
+pub fn parse_own_cgroup_path(proc_cgroup: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let path = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
+    let rel = Path::new(path.strip_prefix('/')?);
+    rel.components()
+        .all(|c| matches!(c, Component::Normal(_)))
+        .then(|| rel.to_path_buf())
+}
+
+/// `pids.max` of the cgroup directory `dir`. `None` when the file is missing,
+/// unreadable or reads `max` (no limit): there is no number to export.
+#[must_use]
+pub fn read_pids_max(dir: &Path) -> Option<u64> {
+    parse_pids_current(&std::fs::read_to_string(dir.join("pids.max")).ok()?)
+}
+
+/// The `max` counter of a cgroup v2 `pids.events` body (`max <n>`, one line of
+/// a flat keyed file). `None` when the line is missing or not one non-negative
+/// integer.
+#[must_use]
+pub fn parse_pids_events_max(text: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("max "))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// All three [`CgroupPids`] counters of the cgroup directory `dir`.
+#[must_use]
+pub fn read_cgroup_pids(dir: &Path) -> CgroupPids {
+    CgroupPids {
+        current: read_pids_current(dir),
+        max: read_pids_max(dir),
+        events_max: std::fs::read_to_string(dir.join("pids.events"))
+            .ok()
+            .and_then(|t| parse_pids_events_max(&t)),
+    }
+}
+
+/// The counters of the cgroup this daemon runs in — the unit cgroup that
+/// refuses its threads, agent subtrees included — resolved from
+/// `/proc/self/cgroup` under the cgroup v2 mount. All absent when the platform
+/// has no cgroup v2, or the path cannot be resolved under the mount (a
+/// container whose cgroup namespace root is the mount root resolves to that
+/// root cgroup, which has no `pids.*` files): never `0`.
+#[must_use]
+pub fn daemon_unit_pids() -> CgroupPids {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|body| parse_own_cgroup_path(&body))
+            .map(|rel| read_cgroup_pids(&Path::new("/sys/fs/cgroup").join(rel)))
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        CgroupPids::default()
+    }
 }
 
 /// `PROC_PIDTASKINFO` for the current PID: `pti_resident_size` is already in
