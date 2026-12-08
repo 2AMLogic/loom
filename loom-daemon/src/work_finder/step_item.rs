@@ -314,10 +314,18 @@ pub struct PullMarkers {
     /// A Champion hold stands ([`crate::champion_hold::standing_hold`]).
     #[serde(default)]
     pub champion_hold: bool,
-    /// The Doctor-cycle cap was hit after the latest hold
-    /// ([`crate::champion_hold::doctor_cycle_capped`]).
+    /// Doctor must not be drawn for this held PR: the Doctor-cycle cap was
+    /// hit after the latest hold ([`crate::champion_hold::doctor_cycle_capped`]),
+    /// or the multi-reviewer thrash bound fired on the same comments
+    /// (#17167, [`crate::champion_hold::doctor_stopped`]).
     #[serde(default)]
     pub doctor_cycle_capped: bool,
+    /// The thrash bound fired and no cap record stands for that streak
+    /// (#17167, [`crate::champion_hold::review_thrash::read`]): the gather's
+    /// park pass owes the PR the record
+    /// (`crate::step_dispatch::review_thrash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thrash_record_due: Option<crate::champion_hold::review_thrash::Thrash>,
     /// The head SHA the standing hold recorded
     /// ([`crate::champion_hold::unreleased_hold_head`]); `None` when there is
     /// no parseable record, or a release signal followed it (fail open).
@@ -1261,17 +1269,39 @@ impl IssueMarkers {
 }
 
 impl PullMarkers {
-    /// From a PR's trusted comments.
+    /// From a PR's trusted comments, the thrash bound at its default length
+    /// ([`crate::champion_hold::review_thrash::DEFAULT_HEADS`]).
     #[must_use]
     pub fn from_trusted(trusted: &TrustedComments, nwo: &str, pr: u32) -> Self {
+        Self::from_trusted_bounded(
+            trusted,
+            nwo,
+            pr,
+            crate::champion_hold::review_thrash::DEFAULT_HEADS,
+        )
+    }
+
+    /// From a PR's trusted comments, the thrash bound at `thrash_heads`
+    /// (#17167; `0` leaves the bound off).
+    #[must_use]
+    pub fn from_trusted_bounded(
+        trusted: &TrustedComments,
+        nwo: &str,
+        pr: u32,
+        thrash_heads: usize,
+    ) -> Self {
         use crate::champion_hold;
         let bodies = trusted.bodies();
         let standing = champion_hold::standing_hold(bodies);
         let record = champion_hold::hold_at_reviewed_head(bodies, trusted.records(), nwo, pr);
         let (hold_head, hold_auth) = record.unzip();
+        let thrash = champion_hold::review_thrash::read(bodies, thrash_heads);
+        let stopped = thrash.thrash.is_some();
+        let record_due = thrash.record_due;
         Self {
             champion_hold: standing.is_some(),
-            doctor_cycle_capped: crate::champion_hold::doctor_cycle_capped(bodies),
+            doctor_cycle_capped: champion_hold::doctor_cycle_capped(bodies) || stopped,
+            thrash_record_due: thrash.thrash.filter(|_| record_due),
             hold_head,
             hold_auth: hold_auth.flatten(),
             second_review: crate::verdict_gate::independent::second_review_wanted(

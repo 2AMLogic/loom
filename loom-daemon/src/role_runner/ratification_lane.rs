@@ -3673,8 +3673,8 @@ esac
     /// A `gh` stand-in for the lane's three per-PR reads (#15877): the changed
     /// files page and the comment page answer `--include` requests with a
     /// `200` and an ETag, or a `304` when that ETag is presented; the head
-    /// content answers a raw read. A `fail` file fails the two listings, a
-    /// `failraw` file the raw read.
+    /// content answers a raw read behind an `--include` status block (#15893).
+    /// A `fail` file fails the two listings, a `failraw` file the raw read.
     fn write_lane_gh(
         dir: &std::path::Path,
         files: &str,
@@ -3691,7 +3691,7 @@ printf '%s\n' "$*" >> '{log}'
 case "$*" in
   *'Accept: application/vnd.github.raw'*)
     if test -f '{failraw}'; then echo 'gh: Not Found (HTTP 404)' 1>&2; exit 1; fi
-    cat '{head}'; exit 0 ;;
+    printf 'HTTP/2.0 200 OK\r\n\r\n'; cat '{head}'; exit 0 ;;
 esac
 test "$1" = api && test "$2" = --include || exit 64
 if test -f '{fail}'; then echo 'gh: Something went wrong (HTTP 502)' 1>&2; exit 1; fi
@@ -3826,8 +3826,9 @@ cat "${{0%/*}}/$body"
     /// record (`GET pulls/{n}`), the pin's commit (`GET commits/{sha}`) and
     /// the repo's visibility (`GET repos/{o}/{r}`), plus the instruction
     /// content a resolved pin goes on to read. The record answers only an
-    /// `--include` request, behind its status block (#17244). A `fail` file
-    /// fails them all.
+    /// `--include` request, behind its status block (#17244); the commit and
+    /// visibility reads are also behind one (#15893). A `fail` file fails
+    /// them all.
     fn write_record_gh(dir: &std::path::Path) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         std::fs::write(dir.join("instructions.md"), "Review the key.").unwrap();
@@ -3835,13 +3836,15 @@ cat "${{0%/*}}/$body"
             r#"#!/bin/sh
 if test -f '{fail}'; then echo 'gh: Something went wrong (HTTP 502)' 1>&2; exit 1; fi
 case "$*" in
-  *'Accept: application/vnd.github.raw'*) cat '{instructions}'; exit 0 ;;
+  *'Accept: application/vnd.github.raw'*) printf 'HTTP/2.0 200 OK\r\n\r\n'; cat '{instructions}'; exit 0 ;;
 esac
-case "$2" in
-  --include) test "$3" = repos/o/r/pulls/7 || exit 64
-    printf 'HTTP/2.0 200 OK\r\n\r\n%s' '{{"head":{{"sha":"{sha}"}},"user":{{"login":"fixture-owner","type":"User"}},"author_association":"OWNER"}}' ;;
-  repos/o/instructions/commits/{sha}) printf '%s' '{sha}' ;;
-  repos/o/r) printf 'false' ;;
+case "$*" in
+  *repos/o/instructions/commits/{sha}*) printf 'HTTP/2.0 200 OK\r\n\r\n%s' '{sha}' ;;
+  *'repos/o/r --jq .private') printf 'HTTP/2.0 200 OK\r\n\r\nfalse' ;;
+  *repos/o/r/pulls/7)
+    test "$2" = --include || exit 64
+    printf 'HTTP/2.0 200 OK\r\n\r\n%s' '{{"head":{{"sha":"{sha}"}},"user":{{"login":"fixture-owner","type":"User"}},"author_association":"OWNER"}}'
+    exit 0 ;;
   *) exit 64 ;;
 esac
 "#,
@@ -4223,7 +4226,8 @@ esac"#,
     /// only under `--include`, behind a status block (#17244). Anything else
     /// is a refusal, so a read the test did not plan is loud. A pass that
     /// dispatches (#16859) also reads a pin's commit and the target repo's
-    /// visibility, and its instruction pins are answered by the raw case.
+    /// visibility, and its instruction pins are answered by the raw case —
+    /// those three behind an `--include` status block (#15893).
     fn write_pass_gh(dir: &std::path::Path, comments: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         std::fs::write(
@@ -4243,14 +4247,14 @@ esac"#,
         let script = format!(
             r#"#!/bin/sh
 case "$*" in
-  *'Accept: application/vnd.github.raw'*) cat '{head}'; exit 0 ;;
+  *'Accept: application/vnd.github.raw'*) printf 'HTTP/2.0 200 OK\r\n\r\n'; cat '{head}'; exit 0 ;;
   *'If-None-Match'*) printf 'HTTP/2.0 304 Not Modified\r\n\r\n'; exit 1 ;;
   *'pulls?state=open'*) etag=p1; body=listing.json ;;
   *'/pulls/7/files?'*) etag=f1; body=files.json ;;
   *'/issues/7/comments?'*) etag=c1; body=comments.json ;;
   *repos/o/r/pulls/7/reviews*) test "$2" = --include || exit 64; printf 'HTTP/2.0 200 OK\r\n\r\n[]'; exit 0 ;;
-  *'/commits/'*) printf '%s' '{sha}'; exit 0 ;;
-  *'repos/o/r --jq .private') printf 'false'; exit 0 ;;
+  *'/commits/'*) printf 'HTTP/2.0 200 OK\r\n\r\n%s' '{sha}'; exit 0 ;;
+  *'repos/o/r --jq .private') printf 'HTTP/2.0 200 OK\r\n\r\nfalse'; exit 0 ;;
   *repos/o/r/pulls/7)
     test "$2" = --include || exit 64
     printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{{"head":{{"sha":"{sha}"}},"user":{{"login":"alice","type":"User"}},"author_association":"NONE"}}'

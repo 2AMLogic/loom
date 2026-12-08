@@ -100,6 +100,17 @@ fn record(upstream: &str) -> Record {
     )
 }
 
+/// The pool site of a workspace that need not exist: the attribution under
+/// test below is the account's, not the pool's.
+fn local_site(workspace: &std::path::Path) -> crate::api_keys_pool::fleet::Site {
+    let root = workspace.to_path_buf();
+    crate::api_keys_pool::fleet::Site {
+        workspace: root.clone(),
+        root,
+        link: crate::api_keys_pool::fleet::Link::Local,
+    }
+}
+
 /// A registry with one live record on account `alpha`, rotation enabled.
 fn armed(pool: Arc<dyn AccountPool>, upstream: &str, max: u32) -> (Registry, Placeholder) {
     let registry = Registry::new();
@@ -419,7 +430,7 @@ fn a_record_with_api_keys_pool_attribution_is_never_rotated() {
     registry.insert(
         &placeholder,
         record("https://api.anthropic.com").with_pool_account(
-            std::path::PathBuf::from("/nonexistent"),
+            local_site(std::path::Path::new("/nonexistent")),
             "keyed",
             None,
         ),
