@@ -638,7 +638,7 @@ pub(crate) fn resolve_sweep(
         return s;
     }
     watch_pid
-        .and_then(super::lease_ensure::session_sweep_id)
+        .and_then(|pid| super::lease_ensure::session_sweep_id_from_lookup(pid, &env))
         .unwrap_or_else(|| "pr-lease-unknown".to_string())
 }
 
@@ -1327,6 +1327,22 @@ fn with_context_as(
         eprintln!("lease pr: PR leases are GitHub-only; on Gitea the label claim stands alone");
         return EXIT_HELD;
     }
+    let env_lookup = |k: &str| std::env::var(k).ok();
+    let has_sweep_override = common
+        .sweep_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || super::lease_ensure::session::non_empty_env(&env_lookup, "LOOM_SWEEP_RUN_ID").is_some()
+        || super::lease_ensure::session::non_empty_env(&env_lookup, "LOOM_TERMINAL_ID")
+            .is_some_and(|t| t.starts_with("daemon-") && t.len() > "daemon-".len());
+    let mut common = common.clone();
+    common.watch_pid = super::lease_ensure::session::resolve_optional_watch_pid_with(
+        common.watch_pid,
+        std::process::id(),
+        !has_sweep_override,
+        env_lookup,
+        super::lease_ensure::session::process_proc_info,
+    );
     let sweep =
         resolve_sweep(common.sweep_id.as_deref(), common.watch_pid, |k| std::env::var(k).ok());
     if let Some(w) = unknown_identity_warning(common.role, &sweep) {
@@ -1362,7 +1378,7 @@ fn with_context_as(
         manage_renewer: true,
         lease_file: crate::pr_lease_reap::file_from_env(),
         step_verify_backoff: STEP_VERIFY_BACKOFF,
-        common: common.clone(),
+        common,
     };
     f(&ctx)
 }

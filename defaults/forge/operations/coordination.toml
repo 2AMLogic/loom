@@ -104,6 +104,9 @@ path = "loom-daemon/src/work_finder/main_red_autofile.rs"
 [[operation.callers]]
 kind = "script"
 path = "scripts/version-bump-notify-failure.sh"
+[[operation.callers]]
+kind = "script"
+path = "defaults/scripts/hermit-backlog-candidates.sh"
 
 [[operation]]
 id = "issue.view-state"
