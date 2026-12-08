@@ -3386,6 +3386,10 @@ f && echo hi > defaults/evil.sh" \
     assert_deny_reason_matches "write-confinement (#17305): CWD=linked worktree, ${_c17305_fn//$'\n'/ <newline> } denies as unknown-cwd" \
         "$_c17305_fn" 'repo#600' "$WT_LINKED_DIR"
 done
+assert_deny_reason_matches "write-confinement (#17305): the unknown-cwd deny names a same-command function call or a source as a cause" \
+    'mytool() { echo hi; }; mytool; echo hi > f.txt' 'function defined earlier in this same command or a \. / source of a file' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17305): the unknown-cwd deny names the remedy for a function call or a source" \
+    '. ./s.sh && echo hi > defaults/evil.sh' 'do not call a same-command function or source a file before a relative write' "$WT_LINKED_DIR"
 # Only a RELATIVE target is judged against the cwd, so an absolute one keeps
 # its verdict after a function call or a source.
 assert_allow "write-confinement (#17305): f() { cd ~; }; f && echo hi > <worktree>/ok.txt allows (absolute target inside the worktree)" \

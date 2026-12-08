@@ -2680,9 +2680,10 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # these trackers (repo#601). A function defined in the same command and the
 # dot / source builtins are not followed either, but they are never skipped:
 # a call to such a function, or a source, classifies the cwd as unknown
-# (#17305, cdw_fn_class), so a later relative write fails closed. extract_write_targets() keeps its own
-# #12082 subshell/pushd tracking and strips a leading `(` / `{ ` before it
-# calls this recognizer, so a grouped cd it already tracks stays tracked.
+# (#17305, cdw_fn_class), so a later relative write fails closed.
+# extract_write_targets() keeps its own #12082 subshell/pushd tracking and
+# strips a leading `(` / `{ ` before it calls this recognizer, so a grouped
+# cd it already tracks stays tracked.
 #
 # NOTE: this is a SINGLE-QUOTED awk program. Keep comments apostrophe-free.
 # =============================================================================
@@ -14403,7 +14404,7 @@ if worktree_isolation_guard_enabled && \
                 strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
                 if [[ "$_wclassify" != /* ]]; then
                     if _wt_isolation_in_play; then
-                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, a cd inside a conditional, or a popd with an argument this guard cannot place, such as a +N / -N stack count (#16955)), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, use a bare popd or popd -n, or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+                        deny "BLOCKED: Bash-tool write target '${_wtarget}' is relative, but an earlier command word in this same command could change the working directory in a way this guard cannot resolve statically (a quoted/escaped/expanded spelling of cd such as c''d, c\\d, \"c\"d, c\$()d or \${C:-c}d, a command word built from a variable or glob, a cd inside a conditional, a popd with an argument this guard cannot place, such as a +N / -N stack count (#16955), or a call to a function defined earlier in this same command or a . / source of a file, whose body can contain a cd this guard does not follow (#17305)), so it cannot tell where the write lands — it may resolve inside the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists in this repository. Unknown working directories fail closed (repo#600). Spell cd literally, use a bare popd or popd -n, do not call a same-command function or source a file before a relative write (run the cd in the command itself, or put the write in a separate command), or write to an explicit absolute path — inside your issue worktree ($(_wt_worktree_hint)) for repo files, or a spelled-out /tmp path for scratch. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-unknown-cwd"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
                     fi
                     continue
                 fi
