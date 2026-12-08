@@ -254,6 +254,58 @@ fn sweep_identity_precedence() {
     // A live pid gives the stable attended id `lease ensure` uses.
     let me = std::process::id();
     assert!(resolve_sweep(None, Some(me), env(&[])).starts_with(&format!("sweep-insession-s{me}-")));
+
+    // Distinct Antigravity conversations sharing one watch_pid get distinct sweep IDs,
+    // while explicit overrides still outrank the conversation discriminator.
+    let conv_a = resolve_sweep(
+        None,
+        Some(me),
+        env(&[
+            ("ANTIGRAVITY_AGENT", "1"),
+            ("ANTIGRAVITY_CONVERSATION_ID", "11111111-2222-3333-4444-555555555555"),
+        ]),
+    );
+    let conv_b = resolve_sweep(
+        None,
+        Some(me),
+        env(&[
+            ("ANTIGRAVITY_AGENT", "1"),
+            ("ANTIGRAVITY_CONVERSATION_ID", "99999999-2222-3333-4444-555555555555"),
+        ]),
+    );
+    assert!(conv_a.starts_with(&format!("sweep-insession-s{me}-")), "{conv_a}");
+    assert!(conv_b.starts_with(&format!("sweep-insession-s{me}-")), "{conv_b}");
+    assert_ne!(conv_a, conv_b);
+    assert_eq!(
+        resolve_sweep(
+            Some("explicit"),
+            Some(me),
+            env(&[("ANTIGRAVITY_CONVERSATION_ID", "11111111-2222-3333-4444-555555555555")]),
+        ),
+        "explicit"
+    );
+    assert_eq!(
+        resolve_sweep(
+            None,
+            Some(me),
+            env(&[
+                ("LOOM_SWEEP_RUN_ID", "r"),
+                ("ANTIGRAVITY_CONVERSATION_ID", "11111111-2222-3333-4444-555555555555"),
+            ]),
+        ),
+        "r"
+    );
+    assert_eq!(
+        resolve_sweep(
+            None,
+            Some(me),
+            env(&[
+                ("LOOM_TERMINAL_ID", "daemon-d"),
+                ("ANTIGRAVITY_CONVERSATION_ID", "11111111-2222-3333-4444-555555555555"),
+            ]),
+        ),
+        "d"
+    );
 }
 
 #[test]
@@ -578,13 +630,19 @@ const AUTHOR: &str =
 /// and `<dir>/fail_patch_404` fail it as those statuses (#16621). `<dir>/labels` logs every label
 /// write (the per-head bound's `loom:operator`, #15967); `<dir>/fail_label`
 /// fails each as a 403 and `<dir>/fail_label_404` as a 404 (already absent).
+/// `<dir>/post_id` answers a POST, exit 0, with that file's text in place of
+/// the id (empty: a forge that took the comment and named no number, #17280).
 /// `<dir>/bodies` holds the full body of every POST. `<dir>/reruns` logs each
 /// workflow rerun request (#17037; `<dir>/fail_rerun` fails it with that
 /// file's text as stderr), `<dir>/status` answers the legacy commit-status
 /// read, `<dir>/pullbody` the PR description read and `<dir>/pr_bodies` each
 /// PR description write (`<dir>/fail_pr_patch` fails it as a 403).
 /// Every call runs under a lock, so claimants on several threads see one
-/// consistent comment list, as they would on the forge.
+/// consistent comment list, as they would on the forge. A POST takes its
+/// comment id from `<dir>/next` and advances that counter by rename, so the
+/// file is never seen half-written; a counter it cannot read a number from
+/// fails the POST (exit 1, nothing recorded) rather than answering an empty
+/// id, which `claim` rightly reads as an unverified write (#17280).
 fn fake_gh(dir: &Path) -> PathBuf {
     let d = dir.display();
     let script = format!(
@@ -616,10 +674,13 @@ case " $* " in
     prev=""; body=""
     for a in "$@"; do [ "$prev" = "-f" ] && body="${{a#body=}}"; prev="$a"; done
     first="${{body%%$'\n'*}}"
-    id=$(cat "$D/next"); echo $((id + 1)) > "$D/next"
+    id=$(cat "$D/next")
+    case $id in ''|*[!0-9]*) echo "fake gh: comment id counter unreadable (${{id:-empty}}); comment not posted" >&2; exit 1 ;; esac
+    echo $((id + 1)) > "$D/next.tmp" && mv -f "$D/next.tmp" "$D/next"
     printf '{{"id":%s,"updated_at":"%s","body":"%s",%s}}\n' "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$first" '{AUTHOR}' >> "$D/rows"
     echo "$first" >> "$D/posted"
     printf '%s\n--\n' "$body" >> "$D/bodies"
+    [ -f "$D/post_id" ] && {{ cat "$D/post_id"; echo; exit 0; }}
     echo "$id" ;;
   *" DELETE "*)
     echo "$*" >> "$D/deleted"
@@ -821,6 +882,73 @@ fn a_secondary_or_auth_post_refusal_keeps_its_own_diagnostic() {
             Err(PostFailure::WriterLimited(_)) => panic!("{fixture} must not classify"),
             Ok(_) => panic!("{fixture} must fail"),
         }
+    }
+}
+
+// ---- a POST that names no id (#17280) --------------------------------------
+
+/// A POST the forge accepted whose answer names no numeric id is no claim:
+/// the cause is kept, `claim` exits unverified, and nothing follows the one
+/// write it attempted — the answer CI's race test saw (exit 0, nothing where
+/// `--jq .id` prints), which must keep reading as a stand-down.
+#[test]
+fn a_post_that_names_no_id_takes_no_claim_and_fails_closed() {
+    for (answer, why) in [
+        ("", "the comment id was not a number ()"),
+        ("not-an-id", "the comment id was not a number (not-an-id)"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        fs::write(dir.path().join("post_id"), answer).unwrap();
+        let me = who(Role::Judge, "s");
+        let c = ctx(dir.path(), me.clone());
+        assert_eq!(c.claim(), EXIT_UNVERIFIED, "{answer:?}: no claim taken");
+        assert_eq!(
+            posted(dir.path()),
+            vec![me.lease_marker()],
+            "{answer:?}: no yield, no second post"
+        );
+        assert!(!dir.path().join("labels").exists(), "{answer:?}: no label write");
+        assert_eq!(
+            c.gh.post_detail(77, "x"),
+            Err(PostFailure::Other(why.to_string())),
+            "{answer:?}: the cause is kept"
+        );
+    }
+}
+
+/// The fake never gives that answer itself: an id counter it cannot read
+/// fails the POST, names the counter, and records no comment, so a fault in
+/// the fixture reads as that fault — not as a forge that took a comment and
+/// named no number, which turned a race loser into `EXIT_UNVERIFIED`.
+#[test]
+fn an_unreadable_id_counter_fails_the_post_instead_of_answering_no_id() {
+    for (state, counter, shown) in [
+        ("an empty counter", Some(""), "empty"),
+        ("a non-numeric counter", Some("five hundred"), "five hundred"),
+        ("a missing counter", None, "empty"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        match counter {
+            Some(text) => fs::write(dir.path().join("next"), text).unwrap(),
+            None => fs::remove_file(dir.path().join("next")).unwrap(),
+        }
+        let c = ctx(dir.path(), who(Role::Judge, "s"));
+        assert_eq!(
+            c.gh.post_detail(77, "x"),
+            Err(PostFailure::Other(format!(
+                "fake gh: comment id counter unreadable ({shown}); comment not posted"
+            ))),
+            "{state}: the POST fails and names its cause"
+        );
+        assert!(posted(dir.path()).is_empty(), "{state}: no comment recorded");
+        assert_eq!(fs::read_to_string(dir.path().join("rows")).unwrap(), "", "{state}: no row");
+        assert_eq!(
+            ctx(dir.path(), who(Role::Judge, "s")).claim(),
+            EXIT_UNVERIFIED,
+            "{state}: no claim taken"
+        );
     }
 }
 
@@ -1720,11 +1848,16 @@ fn two_hosts_reclaiming_one_stale_judge_claim_produce_one_winner() {
             .map(|(w, _)| w)
             .collect();
         assert_eq!(winners.len(), 1, "{results:?}");
+        // The fixture state rides along: a stand-down that is neither code
+        // says whether the fake allocated, recorded or printed the id (#17280).
         assert!(
             results
                 .iter()
                 .all(|(_, c)| *c == EXIT_HELD || *c == EXIT_PEER),
-            "{results:?}"
+            "{results:?}; rows: {:?}; posted: {:?}; next: {:?}",
+            fs::read_to_string(dir.path().join("rows")).unwrap_or_default(),
+            posted(dir.path()),
+            fs::read_to_string(dir.path().join("next")).unwrap_or_default()
         );
         // The fences agree: only the winner may write a verdict.
         for (me, _) in &results {
@@ -2695,4 +2828,66 @@ fn a_ci_pending_release_on_a_required_context_that_never_registered_is_recorded(
             "{why}: the base's rules were read"
         );
     }
+}
+
+#[test]
+fn antigravity_judge_claim_check_and_release_match_across_direct_and_child_script_pids() {
+    use crate::cli::lease_ensure::session::{resolve_optional_watch_pid_with, ProcInfo};
+
+    let agy_pid = std::process::id();
+    let zsh_pid = agy_pid + 100_000;
+    let fake_tree = |pid: u32| -> Option<ProcInfo> {
+        if pid == zsh_pid {
+            Some(ProcInfo {
+                ppid: agy_pid,
+                comm: "zsh".into(),
+            })
+        } else if pid == agy_pid {
+            Some(ProcInfo {
+                ppid: 1,
+                comm: "agy".into(),
+            })
+        } else {
+            None
+        }
+    };
+    let conv_a = "11111111-2222-3333-4444-555555555555";
+    let conv_b = "99999999-2222-3333-4444-555555555555";
+    let env_a = |k: &str| match k {
+        "ANTIGRAVITY_AGENT" => Some("1".into()),
+        "ANTIGRAVITY_CONVERSATION_ID" => Some(conv_a.into()),
+        _ => None,
+    };
+    let env_b = |k: &str| match k {
+        "ANTIGRAVITY_AGENT" => Some("1".into()),
+        "ANTIGRAVITY_CONVERSATION_ID" => Some(conv_b.into()),
+        _ => None,
+    };
+
+    // Judge claims directly in `run_command` (`$PPID == agy_pid`).
+    let claim_pid = resolve_optional_watch_pid_with(Some(agy_pid), agy_pid, true, env_a, fake_tree);
+    let claim_sweep = resolve_sweep(None, claim_pid, env_a);
+
+    // `post-verdict.sh` checks & releases from inside a child bash script (`$PPID == zsh_pid`).
+    let check_pid = resolve_optional_watch_pid_with(Some(zsh_pid), zsh_pid, true, env_a, fake_tree);
+    let check_sweep = resolve_sweep(None, check_pid, env_a);
+    assert_eq!(claim_pid, Some(agy_pid));
+    assert_eq!(check_pid, Some(agy_pid));
+    assert_eq!(claim_sweep, check_sweep);
+
+    // Parallel subagent sharing `agy_pid` has a distinct sweep ID and sees HeldByPeer.
+    let peer_pid = resolve_optional_watch_pid_with(Some(agy_pid), agy_pid, true, env_b, fake_tree);
+    let peer_sweep = resolve_sweep(None, peer_pid, env_b);
+    assert_ne!(claim_sweep, peer_sweep);
+
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let judge_claim = on(&published_host(), &claim_sweep);
+    let judge_check = on(&published_host(), &check_sweep);
+    let judge_peer = on(&published_host(), &peer_sweep);
+
+    assert_eq!(ctx(dir.path(), judge_claim).claim(), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), judge_check.clone()).check(), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), judge_peer).claim(), EXIT_PEER);
+    assert_eq!(ctx(dir.path(), judge_check).release(None, None, None), EXIT_HELD);
 }

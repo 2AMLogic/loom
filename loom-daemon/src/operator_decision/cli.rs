@@ -145,12 +145,18 @@ pub(crate) fn apply_in_steps(
 }
 
 /// The fleet route of an [`Edit`] (loom#14464): the whole edit is one scoped
-/// broker operation on `repo`'s issue or PR `number`, and the result is the
+/// broker operation on `repo`'s issue `number`, and the result is the
 /// broker's read-back. An edit that changes nothing sends nothing. An edit the
 /// operation cannot carry — a label outside `loom:` — is refused here, before
 /// the broker is contacted; the broker checks the repository, the target and
 /// the body's marker scope itself before its first mutation. Nothing here
 /// ever falls back to a local `gh` write.
+///
+/// A marker edit the broker could not finish is the one failure after which
+/// something may be on the issue: its answer names the steps it confirmed,
+/// and those label writes are journalled as the step-by-step route journals
+/// each label as it lands ([`apply_in_steps`]), so the role journal never
+/// omits a write the broker confirmed.
 fn edit_through_broker<T: Transport>(
     broker: &Broker<T>,
     repo: &str,
@@ -172,7 +178,12 @@ fn edit_through_broker<T: Transport>(
     }
     let outcome = broker
         .apply_marker_edit(repo, number, edit.body.as_deref(), &edit.add, &edit.remove)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            if let Some(applied) = e.applied() {
+                record_labels(number, applied.labels_added.clone(), applied.labels_removed.clone());
+            }
+            e.to_string()
+        })?;
     // A replay is the recorded result of an earlier call: this one wrote nothing.
     if !outcome.replayed {
         record_labels(number, outcome.labels_added.clone(), outcome.labels_removed.clone());
@@ -1084,7 +1095,7 @@ mod broker_route_tests {
     fn a_broker_refusal_or_outage_is_the_edit_failure_with_no_retry() {
         let refused = Fake::new(vec![Ok((
             403,
-            r#"{"error":"repo_not_allowed","message":"acme/widgets is not in the list"}"#
+            r#"{"error":"repo_not_allowed","detail":"acme/widgets is not in the marker edit op's repo list (marker-edit-policy.json repos)","status":403,"request_id":"6f1c2d0e-0000-4000-8000-000000000001"}"#
                 .to_owned(),
         ))]);
         let edit = Edit {
@@ -1093,12 +1104,112 @@ mod broker_route_tests {
         };
         let err = edit_through_broker(&refused.broker(), "acme/widgets", 7, &edit).unwrap_err();
         assert!(err.contains("fleet broker refused (403 repo_not_allowed)"), "{err}");
+        assert!(
+            err.contains("acme/widgets is not in the marker edit op's repo list"),
+            "the broker's own reason reaches the person: {err}"
+        );
         assert_eq!(refused.requests().len(), 1);
 
         let outage = Fake::new(vec![Err("connection refused".to_owned())]);
         let err = edit_through_broker(&outage.broker(), "acme/widgets", 7, &edit).unwrap_err();
         assert!(err.contains("fleet broker unreachable"), "{err}");
         assert_eq!(outage.requests().len(), 1);
+    }
+
+    /// The broker's one error shape (2am#9336): a 4xx carries its `detail`,
+    /// a 5xx keeps that for its log and names it by `request_id`, and a
+    /// marker edit that failed after a write says what it confirmed. The
+    /// sketch's `message` was never the field's name, so it is not read.
+    #[test]
+    fn a_refusal_carries_the_brokers_detail_request_id_and_confirmed_steps() {
+        let edit = Edit {
+            body: Some("b".into()),
+            add: labels(&["loom:blocked"]),
+            remove: labels(&["loom:building"]),
+        };
+
+        let pr = Fake::new(vec![Ok((
+            403,
+            r#"{"error":"pr_target_rejected","detail":"acme/widgets#7 is a pull request; v1 writes to issues only","status":403,"request_id":"6f1c2d0e-0000-4000-8000-000000000002"}"#
+                .to_owned(),
+        ))]);
+        let err = edit_through_broker(&pr.broker(), "acme/widgets", 7, &edit).unwrap_err();
+        assert!(
+            err.contains(
+                "pr_target_rejected): acme/widgets#7 is a pull request; v1 writes to issues only"
+            ),
+            "{err}"
+        );
+
+        // A failure after the body write: the steps the broker confirmed are
+        // named, with the way to finish the edit.
+        let partial = Fake::new(vec![Ok((
+            502,
+            r#"{"error":"partially_applied","status":502,"request_id":"6f1c2d0e-0000-4000-8000-000000000003","applied":{"body":true,"labels_added":[],"labels_removed":[]}}"#
+                .to_owned(),
+        ))]);
+        let err = edit_through_broker(&partial.broker(), "acme/widgets", 7, &edit).unwrap_err();
+        assert!(err.contains("fleet broker refused (502 partially_applied)"), "{err}");
+        assert!(
+            err.contains("under request_id 6f1c2d0e-0000-4000-8000-000000000003"),
+            "the operator's pointer to the broker's log: {err}"
+        );
+        assert!(
+            err.contains(
+                "confirmed on the issue before the failure: body written, labels added [], \
+                 labels removed []; re-run the command to finish the edit"
+            ),
+            "{err}"
+        );
+
+        let half = Fake::new(vec![Ok((
+            502,
+            r#"{"error":"partially_applied","status":502,"request_id":"6f1c2d0e-0000-4000-8000-000000000004","applied":{"body":true,"labels_added":["loom:blocked"],"labels_removed":[]}}"#
+                .to_owned(),
+        ))]);
+        let err = edit_through_broker(&half.broker(), "acme/widgets", 7, &edit).unwrap_err();
+        assert!(
+            err.contains("body written, labels added [loom:blocked], labels removed []"),
+            "{err}"
+        );
+
+        // A 5xx without confirmed steps keeps its detail for the log: the
+        // person gets the id that finds it.
+        let opaque = Fake::new(vec![Ok((
+            502,
+            r#"{"error":"github_error","status":502,"request_id":"6f1c2d0e-0000-4000-8000-000000000005"}"#
+                .to_owned(),
+        ))]);
+        let err = edit_through_broker(&opaque.broker(), "acme/widgets", 7, &edit).unwrap_err();
+        assert!(
+            err.contains(
+                "fleet broker refused (502 github_error); the broker kept its reason for \
+                          its log, under request_id 6f1c2d0e-0000-4000-8000-000000000005"
+            ),
+            "{err}"
+        );
+
+        // A 409 after a write carries both its reason and the confirmed steps.
+        let conflict = Fake::new(vec![Ok((
+            409,
+            r#"{"error":"marker_edit_not_converged","detail":"label confirmation: not loom:blocked","status":409,"request_id":"6f1c2d0e-0000-4000-8000-000000000006","applied":{"body":true,"labels_added":[],"labels_removed":[]}}"#
+                .to_owned(),
+        ))]);
+        let err = edit_through_broker(&conflict.broker(), "acme/widgets", 7, &edit).unwrap_err();
+        assert!(
+            err.contains("409 marker_edit_not_converged): label confirmation: not loom:blocked")
+                && err.contains("body written"),
+            "{err}"
+        );
+
+        // The sketch's `message` is not the broker's field: nothing is read
+        // into the detail from it.
+        let sketch = Fake::new(vec![Ok((
+            403,
+            r#"{"error":"label_refused","message":"codex-pilot is not a loom: label"}"#.to_owned(),
+        ))]);
+        let err = edit_through_broker(&sketch.broker(), "acme/widgets", 7, &edit).unwrap_err();
+        assert_eq!(err, "fleet broker refused (403 label_refused)");
     }
 
     #[test]
