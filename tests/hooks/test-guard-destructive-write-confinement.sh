@@ -3748,6 +3748,28 @@ assert_deny "write-confinement (#17309): a negated cd in an arm does not fail th
     "case a in b) ! cd $T17300 ;; esac; echo hi > $R17309" "$WT_LINKED_DIR"
 assert_deny "write-confinement (#17309): control: a real cd to the main checkout keeps denying a relative write" \
     "cd $P17300 && echo hi > defaults/hooks/p.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): subshell cd behind a case closer and a brace group: a brace group then a subshell cd (cp)" \
+    "case a in a) { (cd ../../.. && cp /tmp/a defaults/hooks/p.sh); } ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): subshell cd behind a case closer and a brace group: ... (redirect)" \
+    "case a in a) { (cd ../../.. ; echo hi > defaults/hooks/p.sh); } ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): subshell cd behind a case closer and a brace group: ... (mv)" \
+    "case a in a) { (cd ../../.. && mv /tmp/a defaults/hooks/p.sh); } ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): subshell cd behind a case closer and a brace group: ... (tee)" \
+    "case a in a) { (cd ../../.. && tee defaults/hooks/p.sh </dev/null); } ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): subshell cd behind a case closer and a brace group: ... (sed -i)" \
+    "case a in a) { (cd ../../.. && sed -i s/x/y/ defaults/hooks/p.sh); } ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): subshell cd behind a case closer and a brace group: ... (mkdir)" \
+    "case a in a) { (cd ../../.. && mkdir -p defaults/hooks/d); } ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): subshell cd behind a case closer and a brace group: ... (pushd)" \
+    "case a in a) { (pushd ../../.. >/dev/null && cp /tmp/a defaults/hooks/p.sh); } ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): subshell cd behind a case closer and a brace group: nested brace groups" \
+    "case a in a) { { (cd ../../.. && cp /tmp/a defaults/hooks/p.sh); }; } ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): subshell cd behind a case closer and a brace group: a pattern group" \
+    "case a in (a) { (cd ../../.. && cp /tmp/a defaults/hooks/p.sh); } ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): subshell cd behind a case closer and a brace group: a second arm" \
+    "case a in x) : ;; a) { (cd ../../.. && cp /tmp/a defaults/hooks/p.sh); } ;; esac" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17309): subshell cd behind a case closer and a brace group: inside if/then" \
+    "if true; then case a in a) { (cd ../../.. && cp /tmp/a defaults/hooks/p.sh); } ;; esac; fi" "$WT_LINKED_DIR"
 
 rm -rf "$OUT17077"
 rm -rf "$HOME_FIXTURE_OUTSIDE"

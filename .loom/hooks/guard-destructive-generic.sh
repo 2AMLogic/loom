@@ -12713,6 +12713,10 @@ function case_body_open(s, si,   n, C, i, c, j, lc, q, csd, word, wq, grp, off, 
                     sw_depth++
                     sw_stack[sw_depth] = curcwd
                     sub(/^\([ \t]*/, "", seg)
+                    # The command word now belongs to a tracked subshell, not
+                    # to a case item: a flag left by an earlier cut must not
+                    # suppress its cd (#17309).
+                    _casecut = 0
                 }
                 if (contseg[i] || testseg[i]) break
                 _swo = sw_mid_open(seg)
