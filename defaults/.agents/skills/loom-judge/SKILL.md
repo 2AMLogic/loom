@@ -58,6 +58,23 @@ If `<number>` is provided (e.g., `/judge 123`), skip "Finding Work" and gate bef
 
 ## Evaluation Process
 
+### Pre-Iteration Environment Check
+
+**CRITICAL: Verify `gh` is functional before searching for work.** An MCP server failure can silently corrupt the tool environment so `gh` returns empty output even when PRs exist; without this check the judge falsely reports "no work available" and exits, leaving real PRs unreviewed. Run it as **step 0**, before any `gh pr list`:
+
+```bash
+# ALWAYS plain `gh`, never the cached wrapper: this is a liveness probe, and a
+# cached success from a healthy session would defeat it entirely.
+REPO_NAME=$(gh repo view --json name --jq '.name' 2>/dev/null)
+if [ -z "$REPO_NAME" ]; then
+    echo "CRITICAL: gh commands appear non-functional (empty output from gh repo view)"
+    echo "Do NOT conclude 'no work available' — the environment itself may be broken"
+    exit 1
+fi
+```
+
+**When the check fails:** do NOT treat it as "no work available", do NOT update any labels, and exit immediately — the interval runner starts a fresh session. **Symptoms of MCP failure:** the Bash tool shows `(No output)` for commands that should print; the status bar shows `N MCP server failed · /mcp`; several sequential `gh` commands all return empty.
+
 ### Primary Queue (Priority)
 
 0. **Sweep stale verdicts first**: run the Stale-Verdict Sweep ([`judge-claim.md`](./references/judge-claim.md#stale-verdict-sweep-run-before-the-primary-queue-every-pass)).
@@ -130,6 +147,8 @@ Run `verdict-staleness-guard.sh` before Primary Queue on every pass ([`judge-cla
 Update = merge `origin/main` unless `loom-daemon branch-update strategy` prints `rebase` (#10771). `BEHIND` needs no update (#12063). **When `mergeStateStatus` is `DIRTY`**, load [`judge-rebase.md`](./references/judge-rebase.md) for the automated `DIRTY` update (with the `#16226` resync-PR guard and `version-check-gate.sh` — never hand-patch the version-bearing files yourself) and the Simple vs. Complex conflict recipes (#16170).
 
 ## CI Status Check (REQUIRED Before Approval)
+
+**CRITICAL: Never approve a PR until ALL checks on the exact reviewed head pass, required or not (#10485).** `post-verdict.sh ... approved` enforces this itself: it reads the head via `loom-daemon forge wait-checks` and refuses an approval — exit **5** (pending, empty-with-required-contexts, head moved, unreadable reader) or **6** (any red check) — posting nothing. **The script, not you, is the authority:** never approve "because the required checks passed", never accept a red or skipped-for-approval non-required check, never weaken a check to get green. Exit 5: do not add `loom:pr`; follow "When CI is Pending". Exit 6: post `changes-requested` per "When CI Fails" (an external approval-required workflow: say so and point at the operator, not the Doctor). The gate lives in the script, so every approval path (full, Docs-Only, conflict-only, minor-description-fix, trivial-fix) is covered. The `&&` chain means `loom:pr` is unreachable after a refusal.
 
 ### How to Check CI Status
 
