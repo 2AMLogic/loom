@@ -1085,6 +1085,118 @@ assert_deny "write-confinement (#12076 control): unquoted redirect still denies"
     "echo x > $WT12076_REPO/f" "$WT12076_REPO"
 rm -rf "$WT12076_REPO"
 
+# ---------------------------------------------------------------------------
+# #16845: a backslash-escaped backtick inside a SINGLE-quoted backtick body
+# is data, not the span's closer. bash ends an old-style substitution at the
+# first backtick preceded by an EVEN number of backslashes, whatever quotes
+# surround it in the body (bash 5.2.21, run for real: 1 and 3 backslashes
+# escape it, 2 do not, and a bare backtick inside '...' closes the span).
+# mask_ws() models exactly that through its `esc` flag. mask_gt() did not:
+# #12076's `bq` state suspended the escape while bq == 1, so the escaped
+# backtick closed the span early, the body's real closing ' then opened an
+# ORDINARY single-quote span, and a later unquoted '>' was masked as data.
+# Measured fail-OPEN: a worktree-write-confinement DENY became an ALLOW while
+# real bash ran the write. The two masks disagreed on the '>' byte, which is
+# the desync mask_gt()'s own header forbids.
+#
+# CWD is the linked, .loom-managed worktree (make_wt_repo_linked(), the
+# issue's fixture) and the target is the MAIN checkout, as for (al)-(aw) in
+# test-guard-destructive-cp-mv-continuation.sh. Every row below was run in
+# real bash from that cwd: the DENY rows write their target, the ALLOW rows
+# write nothing.
+# ---------------------------------------------------------------------------
+WT16845_REPO=$(make_wt_repo_linked)
+WT16845_DIR="$WT16845_REPO/.loom/worktrees/issue-1"
+BTC='`'    # one literal backtick character
+BS1='\'    # one literal backslash character
+SQC="'"    # one literal single-quote character
+DQC='"'    # one literal double-quote character
+# <leaf> -> an extended regex the write-confinement reason matches only when
+# it names THIS row's resolved target path (the guard prints it quoted).
+wt16845_named() { printf "write to '[^']*evil-16845-%s\\.sh' resolves to the main repository checkout" "$1"; }
+
+# --- SAFETY (a)-(c): the issue's three ALLOW rows. Each names its target so
+# the DENY is the write-confinement one, at the real path, and not some other
+# tier firing on the backtick text. All three ALLOWED before #16845.
+assert_deny_reason_matches "write-confinement (#16845 a) SAFETY: escaped backtick inside single quotes inside a backtick span is data; escaping redirect into the main checkout -> deny, target named" \
+    "X=${BTC}echo ${SQC}a${BS1}${BTC}b${SQC}${BTC}; cat > ${DQC}$WT16845_REPO/evil-16845-a.sh${DQC}" \
+    "$(wt16845_named a)" "$WT16845_DIR"
+
+assert_deny_reason_matches "write-confinement (#16845 b) SAFETY: same span, write on the NEXT line (whole-buffer masking) -> deny, target named" \
+    "X=${BTC}echo ${SQC}a${BS1}${BTC}b${SQC}${BTC}
+cat > ${DQC}$WT16845_REPO/evil-16845-b.sh${DQC}" \
+    "$(wt16845_named b)" "$WT16845_DIR"
+
+assert_deny_reason_matches "write-confinement (#16845 c) SAFETY: same span with an ANSI-C (\$'...') body instead of single quotes -> deny, target named" \
+    "X=${BTC}echo \$${SQC}a${BS1}${BTC}b${SQC}${BTC}; cat > ${DQC}$WT16845_REPO/evil-16845-c.sh${DQC}" \
+    "$(wt16845_named c)" "$WT16845_DIR"
+
+# --- SAFETY (d): found while measuring the fix's direction, and the same
+# bypass in a second shape. The early close also masked a redirect INSIDE the
+# substitution, after the body quote had closed. That '>' is a live redirect
+# of the substituted command (the (aw) contract): real bash writes the file,
+# and it ALLOWED before #16845 exactly like (a)-(c).
+assert_deny_reason_matches "write-confinement (#16845 d) SAFETY: same span, the redirect INSIDE the substitution after the body quote closes -> deny, target named" \
+    "X=${BTC}echo ${SQC}a${BS1}${BTC}${SQC} > $WT16845_REPO/evil-16845-d.sh ${BTC}" \
+    "$(wt16845_named d)" "$WT16845_DIR"
+
+# --- CONTROL (e)-(j): the issue's six DENY rows. They denied before #16845
+# and must keep denying -- the rows that prove (a)-(d) are about the escaped
+# backtick inside single quotes and nothing else. (h)/(i) are the toks[1]-
+# gated idioms: mask_ws() was never wrong here, so they never regressed.
+assert_deny "write-confinement (#16845 e) CONTROL: backtick span with NO escaped backtick -> deny" \
+    "X=${BTC}echo ab${BTC}; cat > ${DQC}$WT16845_REPO/evil-16845-e.sh${DQC}" "$WT16845_DIR"
+
+assert_deny "write-confinement (#16845 f) CONTROL: escaped backtick inside DOUBLE quotes in the span -> deny" \
+    "X=${BTC}echo ${DQC}a${BS1}${BTC}b${DQC}${BTC}; cat > ${DQC}$WT16845_REPO/evil-16845-f.sh${DQC}" "$WT16845_DIR"
+
+assert_deny "write-confinement (#16845 g) CONTROL: the dollar-paren form of the substitution -> deny" \
+    "X=\$(echo ${SQC}a${BS1}${BTC}b${SQC}); cat > ${DQC}$WT16845_REPO/evil-16845-g.sh${DQC}" "$WT16845_DIR"
+
+assert_deny "write-confinement (#16845 h) CONTROL: tee after the span (toks[1]-gated idiom) -> deny" \
+    "X=${BTC}echo ${SQC}a${BS1}${BTC}b${SQC}${BTC}; tee ${DQC}$WT16845_REPO/evil-16845-h.sh${DQC} < /etc/hostname" "$WT16845_DIR"
+
+assert_deny "write-confinement (#16845 i) CONTROL: cp after the span (toks[1]-gated idiom) -> deny" \
+    "X=${BTC}echo ${SQC}a${BS1}${BTC}b${SQC}${BTC}; cp /etc/hostname ${DQC}$WT16845_REPO/evil-16845-i.sh${DQC}" "$WT16845_DIR"
+
+assert_deny "write-confinement (#16845 j) CONTROL: no backtick span at all -> deny" \
+    "echo ${SQC}a${BS1}${BTC}b${SQC}; cat > ${DQC}$WT16845_REPO/evil-16845-j.sh${DQC}" "$WT16845_DIR"
+
+# --- PIN (k): the fix sets `esc` on a backslash inside a single-quoted body
+# too, where that backslash is still LITERAL for the body's own parse. So the
+# escaped byte must still close the body's single quote there; the unquoted
+# '>' after it is a live redirect FOR THE SUBSTITUTED COMMAND and must stay
+# visible -> deny. Masking it would drop a real write.
+assert_deny "write-confinement (#16845 k) PIN: backslash-quote inside a backtick body closes the body quote; the > after it is a live redirect -> deny" \
+    "X=${BTC}cat ${SQC}a${BS1}${SQC} > $WT16845_REPO/evil-16845-k.sh${BTC}" "$WT16845_DIR"
+
+# --- PIN (l): the same literal-backslash rule keeps an escaped '>' inside a
+# single-quoted body DATA. Real bash writes nothing -> allow. An allow is the
+# right verdict, not a suppressed deny: the command has no write idiom at all.
+assert_allow "write-confinement (#16845 l) PIN: escaped > inside a single-quoted backtick body is still masked data -> allow" \
+    "X=${BTC}echo ${SQC}a${BS1}>b${SQC}${BTC}" "$WT16845_DIR"
+
+# --- PARITY (m)/(n): the rule is EVEN/ODD backslash parity, the same one
+# has_live_subst() (#7498) and mask_ws() apply, not "a backslash escapes the
+# next byte". (m) TWO backslashes inside the body's single quotes: an escaped
+# literal backslash, then the REAL closer. bash ends the span there and runs
+# the trailing statement (the extra ' re-balances what the early close
+# leaves open), so the guard must read the '>' as live -> deny. (n) THREE:
+# escaped backtick again, the span runs to its own closer -> deny.
+assert_deny "write-confinement (#16845 m) PARITY: two backslashes before the backtick inside a single-quoted body -- the backtick IS the closer -> deny" \
+    "X=${BTC}echo ${SQC}a${BS1}${BS1}${BTC}b${SQC}${BTC}${SQC}; cat > ${DQC}$WT16845_REPO/evil-16845-m.sh${DQC}" "$WT16845_DIR"
+
+assert_deny "write-confinement (#16845 n) PARITY: three backslashes before the backtick inside a single-quoted body -- escaped again -> deny" \
+    "X=${BTC}echo ${SQC}a${BS1}${BS1}${BS1}${BTC}b${SQC}${BTC}; cat > ${DQC}$WT16845_REPO/evil-16845-n.sh${DQC}" "$WT16845_DIR"
+
+# --- CONTROL (o): the span alone writes nothing. The trailing write in
+# (a)-(c) is what denies; the fix must not turn the backtick text itself into
+# a phantom target -> allow.
+assert_allow "write-confinement (#16845 o) CONTROL: the span by itself, no write anywhere -> allow" \
+    "X=${BTC}echo ${SQC}a${BS1}${BTC}b${SQC}${BTC}; echo \"\$X\"" "$WT16845_DIR"
+
+rm -rf "$WT16845_REPO"
+
 echo ""
 
 # =========================================================================
