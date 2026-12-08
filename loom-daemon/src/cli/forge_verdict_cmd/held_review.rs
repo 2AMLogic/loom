@@ -137,6 +137,7 @@ impl Forge for GhHandback<'_> {
             park_body,
             trusted,
             can_act,
+            thrash_heads: crate::hyperparams::review_thrash_heads(self.root),
         })
     }
 
