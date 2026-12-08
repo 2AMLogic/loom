@@ -267,6 +267,66 @@ fn sequencing_exception_preserves_follower_holds_and_requires_both_labels() {
     }
 }
 
+/// #17167: a held PR whose last five reviewed heads each drew a blocking
+/// verdict is not drawn for Doctor — the thrash bound, with no cap record on
+/// the thread — and its markers carry the streak the gather's park pass
+/// records. A head every reviewer approves ends the streak.
+#[test]
+fn a_thrashing_held_pr_passes_blocked_instead_of_drawing_doctor() {
+    let shape = || labels(&[CHANGES_REQUESTED, "loom:blocked"]);
+    let item = |markers: PullMarkers| {
+        classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 21,
+                labels: shape(),
+                markers,
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        })
+        .remove(0)
+        .verdict
+    };
+    let key = |verdict: &str, head: usize| {
+        format!(
+            "<!-- RATIFY-KEY: ee verdict={verdict} block=o/r#21 sha={head:040x} \
+             reviewer=ratification-ee date=2026-12-06T00:00:00Z -->"
+        )
+    };
+    let mut comments = vec![format!("{MERGE_RISK_HOLD_MARKER}\nheld")];
+    for head in 0..4 {
+        comments.push(key("request-changes", head));
+    }
+    let markers = |comments: &[String]| {
+        let bodies: Vec<&str> = comments.iter().map(String::as_str).collect();
+        PullMarkers::from_trusted(&trusted(&bodies), "o/r", 21)
+    };
+    assert_eq!(item(markers(&comments)), Verdict::Step(Step::Doctor), "four blocked heads");
+
+    comments.push(key("request-changes", 4));
+    let read = markers(&comments);
+    assert!(read.champion_hold && read.doctor_cycle_capped);
+    assert_eq!(read.thrash_record_due.as_ref().map(|t| t.heads.len()), Some(5));
+    assert_eq!(item(read), Verdict::Pass(PassReason::Blocked), "five: Doctor is not drawn");
+
+    // The record stands: nothing more is owed, and a later approving head
+    // does not undo the cap the record is.
+    let thrash = markers(&comments).thrash_record_due.clone().unwrap();
+    comments.push(thrash.cap_comment());
+    let read = markers(&comments);
+    assert!(read.doctor_cycle_capped && read.thrash_record_due.is_none());
+    comments.push(key("approve", 5));
+    assert!(markers(&comments).doctor_cycle_capped);
+
+    // Without the record, the approving head ends the streak.
+    comments.pop();
+    comments.pop();
+    comments.push(key("approve", 5));
+    let read = markers(&comments);
+    assert!(read.champion_hold && !read.doctor_cycle_capped && read.thrash_record_due.is_none());
+    assert_eq!(item(read), Verdict::Step(Step::Doctor));
+}
+
 /// #17037: the Doctor repair of a verified Champion hold is drawn while the
 /// hold is the newest park in the PR body, and passes `blocked` once a newer
 /// reason-only park record (an operator's `by=human` park) supersedes it.
