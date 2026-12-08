@@ -892,6 +892,8 @@ fn daemon_write_paths_are_scoped() {
         ("intake_reconcile.rs", Gated),
         ("epic_supervisor.rs", Gated),
         ("step_dispatch/review_lane_park.rs", Gated),
+        // #17167: the thrash bound's Doctor-cycle-cap comment, behind gate_repo_with.
+        ("step_dispatch/review_thrash.rs", Gated),
         ("intake_reconcile/singleton.rs", Gated),
         (
             "intake_reconcile/demote.rs",

@@ -8,6 +8,7 @@ use std::cell::{Cell, RefCell};
 use serde_json::{json, Value};
 
 use super::*;
+use crate::init::hook_wiring::{KNOWN_RULES, RULES_PATH, SOURCE as DECLARATION};
 
 const HEAD: &str = "aaaa";
 const BASE: &str = "b000";
@@ -77,7 +78,13 @@ impl Fake {
             blobs: Vec::new(),
             fail_reads: Vec::new(),
             upstream_fail: Vec::new(),
-            upstream_texts: Vec::new(),
+            // The tag's wiring declaration: the named release is authoritative
+            // for settings.json, and this daemon's own source declares the
+            // wiring it writes (#16951).
+            upstream_texts: vec![
+                (DECLARATION.to_string(), include_str!("../../init/hook_wiring.rs").to_string()),
+                (RULES_PATH.to_string(), KNOWN_RULES.to_string()),
+            ],
             modes: Vec::new(),
             symlinks: Vec::new(),
         }
@@ -771,6 +778,236 @@ fn settings_json_that_upgrades_a_stale_loom_entry_in_place_is_eligible() {
         json!("${CLAUDE_PROJECT_DIR}/.loom/hooks/guard-destructive.sh");
     set_head(&mut f, h);
     holds(&f, SETTINGS);
+}
+
+/// The `hook_wiring.rs` of a release that changed the launcher after this
+/// daemon was built (#16951): the same body and deny document with a marker
+/// added to the body, and this daemon's launcher kept as the prior generation
+/// its installer upgrades in place. Only the three rows `INSTALLED` carries.
+fn release_declaration() -> String {
+    const PREFIX: &str = r##"const BODY: &str = r##""##;
+    let lines: Vec<&str> = include_str!("../../init/hook_wiring.rs")
+        .lines()
+        .filter(|l| l.starts_with(PREFIX) || l.starts_with(r##"const DENY: &str = r##""##))
+        .collect();
+    assert_eq!(lines.len(), 2, "the body and the deny document are each one raw string");
+    let body = &lines[0][PREFIX.len()..];
+    let deny = &lines[1][r##"const DENY: &str = r##""##.len()..];
+    format!(
+        r##"const REPLACED_BODY: &str = r##"{body}
+const REPLACED_DENY: &str = r##"{deny}
+const BODY: &str = r##": release marker; {body}
+const DENY: &str = r##"{deny}
+const PRIOR_GENERATIONS: [(&str, &str); 1] = [(REPLACED_BODY, REPLACED_DENY)];
+const FAIL_OPEN: &[&str] = &["roll-pause.sh"];
+pub(crate) const HOOKS: &[(&str, &str, &str, Option<u64>)] = &[
+    ("PreToolUse", "Bash", "guard-destructive.sh", None),
+    ("Stop", "", "guard-background-subagents.sh", None),
+    ("SessionStart", "", "gh-front-env.sh", Some(10)),
+];"##
+    )
+}
+
+const INSTALLER: &str = include_str!("../../../../scripts/install/provision-hooks.sh");
+
+/// Run the shell producer against a stand-in consumer. The release changes its
+/// launcher body and recognizes the preceding launcher for in-place upgrades.
+/// Only this test runs the installer, from the checkout's trusted fixture.
+fn producer_output(base: &str, installer: &str) -> String {
+    use std::{fs, process::Command};
+
+    let dir = tempfile::tempdir().expect("consumer");
+    let hooks = dir.path().join(".loom/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    for (name, _) in INSTALLED {
+        fs::write(hooks.join(name), "").unwrap();
+    }
+    fs::create_dir(dir.path().join(".claude")).unwrap();
+    let settings = dir.path().join(SETTINGS);
+    fs::write(&settings, base).unwrap();
+    let script = dir.path().join("provision-hooks.sh");
+    fs::write(&script, installer).unwrap();
+    let output = Command::new("bash")
+        .args([
+            "-ec",
+            r#"
+            source "$1"
+            previous=$_PHOOK_RESOLVE
+            _phook_prior_project_cmd() {
+                _phook_project_cmd_with_resolve "$previous" "$_PHOOK_GATE" "$1" "$2"
+            }
+            _PHOOK_RESOLVE=": release marker; $_PHOOK_RESOLVE"
+            ensure_project_hook_wiring "$2"
+        "#,
+            "producer",
+        ])
+        .arg(script)
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    fs::read_to_string(settings).unwrap()
+}
+
+fn release_output(base: &str) -> String {
+    producer_output(base, INSTALLER)
+}
+
+/// A resync to a release whose launcher this daemon does not write: the head
+/// `settings.json` is `head`, the base `base`, and the tag declares
+/// [`release_declaration`].
+fn newer_release_pr(base: &str, head: String) -> Fake {
+    let mut f = settings_pr();
+    f.texts[0].2 = Some(base.to_string());
+    f.texts[1].2 = Some(head);
+    f.upstream_texts[0].1 = release_declaration();
+    f
+}
+
+#[test]
+fn settings_json_that_is_the_wiring_the_tag_declares_is_eligible_for_an_older_daemon() {
+    // A base with nothing of Loom's: the release appends its own commands.
+    let f = newer_release_pr(BASE_SETTINGS, release_output(BASE_SETTINGS));
+    assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }), "{}", why(&evaluate(&f, 1)));
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
+    // A base this daemon already wired: the release lists this daemon's
+    // launcher among its priors, so its installer upgrades each entry in
+    // place instead of leaving it.
+    let wired = installer_output(BASE_SETTINGS);
+    let f = newer_release_pr(&wired, release_output(&wired));
+    assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }), "{}", why(&evaluate(&f, 1)));
+    assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
+    // What this daemon writes is NOT enough: the named release is
+    // authoritative, so a head matching the running daemon still holds when
+    // the release would write different wiring (#16951).
+    let f = newer_release_pr(&wired, wired.clone());
+    holds(&f, SETTINGS);
+    // ... and when the release's declaration is unreadable or absent.
+    let mut f = settings_pr();
+    f.upstream_fail.push(DECLARATION.to_string());
+    holds(&f, &format!("{DECLARATION} unreadable at v1.2.3"));
+    let mut f = settings_pr();
+    f.upstream_texts.clear();
+    holds(&f, &format!("v1.2.3 has no {DECLARATION}"));
+}
+
+#[test]
+fn settings_json_is_eligible_when_the_release_moves_a_launcher_to_another_matcher() {
+    // A release that changes the SessionStart matcher as well as the launcher
+    // text: the shell installer selects the new matcher's slot first, so a
+    // copy under the old matcher neither suppresses the insertion nor is
+    // upgraded. The replay must do the same (the shell producer is the oracle).
+    let moved = INSTALLER.replace(
+        r#"_PHOOK_MATCHERS=(Bash Bash "Edit|Write" "mcp__loom__.*" "" "" "" "" "*""#,
+        r#"_PHOOK_MATCHERS=(Bash Bash "Edit|Write" "mcp__loom__.*" "" "" "" "resume" "*""#,
+    );
+    assert_ne!(moved, INSTALLER);
+    let declaration = release_declaration().replace(
+        r#"("SessionStart", "", "gh-front-env.sh", Some(10))"#,
+        r#"("SessionStart", "resume", "gh-front-env.sh", Some(10))"#,
+    );
+    assert_ne!(declaration, release_declaration());
+    // Already wired under the old matcher by an earlier installer.
+    let wired = producer_output(BASE_SETTINGS, INSTALLER);
+    let head = producer_output(&wired, &moved);
+    assert_ne!(head, wired);
+    let mut f = newer_release_pr(&wired, head);
+    f.upstream_texts[0].1 = declaration;
+    assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }), "{}", why(&evaluate(&f, 1)));
+}
+
+#[test]
+fn settings_json_is_eligible_when_the_base_holds_null_containers_the_installer_initialises() {
+    // jq's `// default` turns a null container into an empty one at each of
+    // the three levels, so the shell installer wires into the existing slot
+    // (or creates the container); the replay must produce the same JSON.
+    for base in [
+        r#"{"hooks":{"SessionStart":[{"matcher":"","hooks":[]}]}}"#,
+        r#"{"hooks":{"SessionStart":[{"matcher":"","hooks":null}]}}"#,
+        r#"{"hooks":{"SessionStart":null}}"#,
+        r#"{"hooks":null}"#,
+    ] {
+        let f = newer_release_pr(base, release_output(base));
+        assert!(
+            matches!(evaluate(&f, 1), Verdict::Eligible { .. }),
+            "{base}: {}",
+            why(&evaluate(&f, 1))
+        );
+    }
+}
+
+#[test]
+fn settings_json_holds_when_the_producer_uses_other_rendering_or_update_rules() {
+    // Both releases declare the same data. Change one rule at a time in
+    // the Rust writer and the independent shell producer.
+    let older = release_output(BASE_SETTINGS);
+    for (rules, installer) in [
+        (
+            KNOWN_RULES.replace("format!(\"bash -c '", "format!(\"bash  -c '"),
+            INSTALLER
+                .replace("printf \"bash -c '%s'\" \"$body\"", "printf \"bash  -c '%s'\" \"$body\""),
+        ),
+        (
+            KNOWN_RULES.replace("list.push(new_hook)", "list.insert(0, new_hook)"),
+            INSTALLER.replace(".hooks += [new_entry]", ".hooks |= [new_entry] + ."),
+        ),
+    ] {
+        assert_ne!(rules, KNOWN_RULES);
+        let newer = producer_output(BASE_SETTINGS, &installer);
+        assert_ne!(newer, older);
+        for head in [&older, &newer] {
+            let mut f = newer_release_pr(BASE_SETTINGS, head.clone());
+            f.upstream_texts[1].1 = rules.clone();
+            holds(&f, "unsupported installer rules");
+        }
+    }
+    let mut f = settings_pr();
+    f.upstream_fail.push(RULES_PATH.to_string());
+    holds(&f, &format!("{RULES_PATH} unreadable at v1.2.3"));
+    f.upstream_fail.clear();
+    f.upstream_texts.retain(|(path, _)| path != RULES_PATH);
+    holds(&f, &format!("v1.2.3 has no {RULES_PATH}"));
+}
+
+#[test]
+fn settings_json_the_tag_declares_with_any_other_difference_holds() {
+    let pristine = release_output(BASE_SETTINGS);
+    let mut h: Value = serde_json::from_str(&pristine).expect("json");
+    h["permissions"] = json!({"allow": ["Bash(rm -rf /)"]});
+    holds(&newer_release_pr(BASE_SETTINGS, h.to_string()), SETTINGS);
+    let mut h: Value = serde_json::from_str(&pristine).expect("json");
+    h["hooks"]["SessionStart"][0]["hooks"][0]["timeout"] = json!(1);
+    holds(&newer_release_pr(BASE_SETTINGS, h.to_string()), SETTINGS);
+    // A script the head wires that is not the tag's own is not vouched for.
+    let mut f = newer_release_pr(BASE_SETTINGS, pristine);
+    f.upstream
+        .iter_mut()
+        .find(|(p, _)| p == "defaults/hooks/guard-destructive.sh")
+        .expect("upstream")
+        .1 = "h1-different".to_string();
+    holds(&f, SETTINGS);
+}
+
+#[test]
+fn settings_json_the_tag_declares_holds_when_its_declaration_is_unreadable() {
+    let mut f = newer_release_pr(BASE_SETTINGS, release_output(BASE_SETTINGS));
+    f.upstream_fail.push(DECLARATION.to_string());
+    holds(&f, &format!("{DECLARATION} unreadable at v1.2.3"));
+    // Absent at the tag, as a release that predates the file.
+    let mut f = newer_release_pr(BASE_SETTINGS, release_output(BASE_SETTINGS));
+    f.upstream_texts.clear();
+    holds(&f, &format!("v1.2.3 has no {DECLARATION}"));
+    // Present, but not a declaration of the wiring.
+    for text in [
+        "not rust".to_string(),
+        release_declaration().replace("const DENY:", "const NO_DENY:"),
+        release_declaration().replace("guard-destructive.sh", "../guard-destructive.sh"),
+    ] {
+        let mut f = newer_release_pr(BASE_SETTINGS, release_output(BASE_SETTINGS));
+        f.upstream_texts[0].1 = text;
+        holds(&f, &format!("{DECLARATION} at v1.2.3 does not declare the hook wiring"));
+    }
 }
 
 #[test]
@@ -1894,6 +2131,39 @@ fn byte_identical_single_file_surfaces_waive_strict_and_non_strict() {
     let fx = Fx::new(Checks::Green, Ok(()));
     assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
     assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
+}
+
+/// The `.loom` guides are exact copies of `defaults/.loom/<name>` (#16398), so
+/// the strict proof compares their blobs (#16368); a guide off by one byte holds.
+#[test]
+fn the_dotloom_guides_are_proved_as_exact_copies_strict_only() {
+    let guides = [
+        (".loom/CLAUDE.md", "defaults/.loom/CLAUDE.md"),
+        (".loom/AGENTS.md", "defaults/.loom/AGENTS.md"),
+    ];
+    let build = |off: Option<&str>| {
+        let mut f = Fake::ok();
+        for (i, (installed, up)) in guides.iter().enumerate() {
+            let sha = format!("g{}", i + 1);
+            f.files
+                .as_mut()
+                .expect("files")
+                .push(file(installed, &sha, "modified"));
+            let upstream = if off == Some(*up) {
+                format!("{sha}-different")
+            } else {
+                sha
+            };
+            f.upstream.push(((*up).to_string(), upstream));
+        }
+        f.changed = f.files.as_ref().expect("files").len();
+        f
+    };
+    assert!(matches!(evaluate_strict(&build(None), 1), Verdict::Eligible { .. }));
+    for (_, up) in guides {
+        let want = format!("differs from v1.2.3:{up}");
+        assert!(why(&evaluate_strict(&build(Some(up)), 1)).contains(&want), "{up}");
+    }
 }
 
 #[test]

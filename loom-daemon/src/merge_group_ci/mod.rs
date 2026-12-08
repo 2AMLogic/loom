@@ -213,8 +213,8 @@ pub fn render_eligibility(e: &Eligibility) -> String {
     if !e.required_checks.is_empty() {
         let _ = writeln!(out, "{PREFIX} required checks: {}", e.required_checks.join(", "));
     }
-    if let Some(wf) = &e.authorization_workflow {
-        let _ = writeln!(out, "{PREFIX} authorization status workflow: {wf}");
+    if let Some(app) = &e.authorization_source {
+        let _ = writeln!(out, "{PREFIX} authorization status publisher: external writer GitHub App {app} (ruleset-bound)");
     }
     for f in &e.failures {
         let _ = writeln!(out, "{PREFIX} FAILED {}: {}", f.prereq.as_str(), f.detail);
