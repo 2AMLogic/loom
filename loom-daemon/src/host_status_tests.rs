@@ -85,6 +85,8 @@ fn readings() -> Readings {
         volume_free_bytes: Some(1_000_000),
         gpu: None,
         daemon_rss_bytes: None,
+        daemon_threads: None,
+        user_slice_tasks: None,
         cpu_package_energy: None,
     }
 }
@@ -315,6 +317,193 @@ fn a_pre_change_record_decodes_with_rss_absent_and_an_unread_rss_is_omitted() {
     assert_eq!(value["daemon_rss_bytes"], serde_json::json!(1_048_576));
     let back: HostStatusRecord = serde_json::from_value(value).unwrap();
     assert_eq!(back.daemon_rss_bytes, Some(1_048_576));
+}
+
+// ---- #17313: the daemon's threads and its user slice's tasks ----
+
+#[test]
+fn parse_threads_reads_the_thread_count_line_of_a_status_body() {
+    let status = "\
+Name:\tloom-daemon
+Umask:\t0002
+State:\tS (sleeping)
+Pid:\t2294087
+PPid:\t2362
+Threads:\t55
+SigPnd:\t0000000000000000
+";
+    assert_eq!(parse_threads(status), Some(55));
+    // A count of one is a reading, not a stand-in for absence.
+    assert_eq!(parse_threads("Threads:\t1\n"), Some(1));
+}
+
+#[test]
+fn parse_threads_is_absent_for_malformed_input_and_never_reads_another_line() {
+    // No `Threads` line at all: an empty read.
+    assert_eq!(parse_threads(""), None);
+    // Other count lines of the same body stand in for nothing.
+    assert_eq!(parse_threads("SigQ:\t0/7620\nCpus_allowed:\t0-31\nMems_allowed:\t0\n"), None);
+    for malformed in [
+        "Threads:\n",
+        "Threads:\tabsent\n",
+        "Threads:\t-1\n",
+        "Threads:\t1.5\n",
+        "Threads:\t55 threads\n",
+    ] {
+        assert_eq!(parse_threads(malformed), None, "{malformed:?}");
+    }
+    // Larger than a `u64` is absent, not wrapped.
+    let overflow = format!("Threads:\t{}\n", u128::from(u64::MAX) + 1);
+    assert_eq!(parse_threads(&overflow), None);
+    let max = u64::MAX;
+    assert_eq!(parse_threads(&format!("Threads:\t{max}\n")), Some(u64::MAX));
+}
+
+#[test]
+fn current_threads_reads_the_calling_process_and_read_os_carries_it() {
+    let threads = current_threads();
+    #[cfg(target_os = "linux")]
+    {
+        // The count is this process's own, and a process has its calling
+        // thread: at the least it is one, never zero or absent.
+        assert!(threads.is_some_and(|threads| threads >= 1), "{threads:?}");
+        let readings = read_os(Path::new("/nonexistent/loom"));
+        assert!(readings.daemon_threads.is_some(), "read_os must carry the thread read");
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert_eq!(threads, None, "a platform without /proc is honestly absent");
+        assert_eq!(read_os(Path::new("/nonexistent/loom")).daemon_threads, None);
+    }
+}
+
+#[test]
+fn a_pids_current_body_is_one_count_and_anything_else_is_absent() {
+    assert_eq!(parse_pids_current("523\n"), Some(523));
+    assert_eq!(parse_pids_current("0\n"), Some(0), "an empty cgroup reads zero: a real count");
+    for malformed in [
+        "",
+        "max\n",
+        "523 tasks\n",
+        "-1\n",
+        "1.5\n",
+        "18446744073709551616\n",
+    ] {
+        assert_eq!(parse_pids_current(malformed), None, "{malformed:?}");
+    }
+}
+
+#[test]
+fn user_slice_tasks_reads_the_invoking_users_slice_and_is_absent_without_the_file() {
+    let cgroup_root = tempfile::tempdir().unwrap();
+    let slice = user_slice_dir_in(cgroup_root.path(), 1000);
+    assert_eq!(
+        slice,
+        cgroup_root
+            .path()
+            .join("user.slice")
+            .join("user-1000.slice"),
+        "dashes in a slice name encode its parent chain (systemd.slice(5))"
+    );
+    // No file yet: absent, never zero.
+    assert_eq!(read_pids_current(&slice), None);
+
+    std::fs::create_dir_all(&slice).unwrap();
+    std::fs::write(slice.join("pids.current"), "142057\n").unwrap();
+    assert_eq!(read_pids_current(&slice), Some(142_057));
+    // `max` is what `pids.max` reads like; it is not a current count.
+    std::fs::write(slice.join("pids.current"), "max").unwrap();
+    assert_eq!(read_pids_current(&slice), None);
+
+    // The real slice of the user running the test: read when cgroup v2 mounts
+    // it, honestly absent otherwise (never a zero).
+    let live = user_slice_tasks();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata("/proc/self").unwrap().uid();
+        let mounted = user_slice_dir_in(Path::new("/sys/fs/cgroup"), uid)
+            .join("pids.current")
+            .exists();
+        if mounted {
+            // Mounted and readable: a count, whatever its size. A slice with
+            // nothing charged to it reads `0`, which is a reading too — the
+            // test process is not necessarily charged to its own user's slice.
+            assert!(live.is_some(), "a readable user slice reports its task count: {live:?}");
+        } else {
+            assert_eq!(live, None);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert_eq!(live, None, "a platform without cgroup v2 is honestly absent");
+    }
+}
+
+#[test]
+fn task_counts_are_carried_as_read_and_a_failed_read_is_a_missing_point() {
+    let mut s = HostStatusSampler::new(HostStatusConfig::default());
+    let mut high = readings();
+    high.daemon_threads = Some(87);
+    high.user_slice_tasks = Some(561);
+    let r = s.step(&high, 0.0);
+    assert_eq!(r.daemon_threads, Some(87));
+    assert_eq!(r.user_slice_tasks, Some(561));
+
+    // A read that failed is nothing held over, smoothed or zeroed, while
+    // every other host signal is sampled as usual.
+    let r = s.step(&readings(), 5.0);
+    assert_eq!(r.daemon_threads, None);
+    assert_eq!(r.user_slice_tasks, None);
+    assert!(approx(r.raw["mem_used_bytes"], 4_000.0));
+    assert!(r.filtered.contains_key("cpu_load_per_core"));
+
+    // The next read recovers, lower or higher, and a later low value is not a
+    // peak: it is the count as read.
+    let mut low = readings();
+    low.daemon_threads = Some(55);
+    low.user_slice_tasks = Some(444);
+    let r = s.step(&low, 10.0);
+    assert_eq!(r.daemon_threads, Some(55));
+    assert_eq!(r.user_slice_tasks, Some(444));
+    // Not table signals, so neither has a raw or filtered map entry.
+    for key in ["daemon_threads", "user_slice_tasks"] {
+        assert!(
+            !r.raw.contains_key(key) && !r.filtered.contains_key(key),
+            "{key}: {:?}",
+            r.raw.keys().collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn a_pre_change_record_decodes_without_task_counts_and_an_unread_one_is_omitted() {
+    let pre_change = r#"{
+        "captured_at": "2026-12-03T01:00:00Z",
+        "interval_secs": 5,
+        "raw": {"mem_used_bytes": 4000.0},
+        "filtered": {"mem_used_bytes": 4000.0},
+        "volumes": []
+    }"#;
+    let r: HostStatusRecord = serde_json::from_str(pre_change).unwrap();
+    assert_eq!(r.daemon_threads, None);
+    assert_eq!(r.user_slice_tasks, None);
+
+    // A tick whose reads failed serialises exactly as a pre-change record.
+    let mut s = HostStatusSampler::new(HostStatusConfig::default());
+    let unread = serde_json::to_value(s.step(&readings(), 0.0)).unwrap();
+    assert!(unread.get("daemon_threads").is_none(), "{unread}");
+    assert!(unread.get("user_slice_tasks").is_none(), "{unread}");
+    // A read tick carries its exact counts.
+    let mut read = readings();
+    read.daemon_threads = Some(87);
+    read.user_slice_tasks = Some(561);
+    let value = serde_json::to_value(s.step(&read, 5.0)).unwrap();
+    assert_eq!(value["daemon_threads"], serde_json::json!(87));
+    assert_eq!(value["user_slice_tasks"], serde_json::json!(561));
+    let back: HostStatusRecord = serde_json::from_value(value).unwrap();
+    assert_eq!(back.daemon_threads, Some(87));
+    assert_eq!(back.user_slice_tasks, Some(561));
 }
 
 // ---- #17238: CPU package energy ----
