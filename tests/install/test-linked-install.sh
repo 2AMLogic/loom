@@ -24,11 +24,15 @@
 #   4. resync-installed.sh on a linked consumer: exit 0 with `linked: nothing
 #      to refresh` when the layouts agree, exit 2 naming the difference when
 #      they do not, and never a write;
-#   5. verify-install.sh passes an intact linked consumer and fails a drifted
+#   5. that verdict depends on neither the marker's shape nor the parser
+#      (#17125): a marker written on one line and a link root holding a double
+#      quote read the same through the reader's jq, python3 and awk backends,
+#      and a missing reader stops only a marker that may be linked;
+#   6. verify-install.sh passes an intact linked consumer and fails a drifted
 #      one;
-#   6. uninstall removes only the symlinks and leaves the host tree
+#   7. uninstall removes only the symlinks and leaves the host tree
 #      byte-identical;
-#   7. install.sh --host and install.sh --link hand their arguments to the
+#   8. install.sh --host and install.sh --link hand their arguments to the
 #      daemon.
 #
 # The host tree is read-only for most cases and writable for the role runs:
@@ -191,23 +195,24 @@ fingerprint() {
   done)
 }
 
-# make_consumer <dir> <channel> — a linked consumer, as `loom-daemon init
-# --link` leaves one: the eight links, the linked-mode marker and the files
-# it needs to run. Committed. <dir> must not exist yet: a case that rebuilds
-# a consumer another case changed gets that case's fixture, not a fresh one,
-# and `ln -s` onto its links aims at the host tree. Any step that fails ends
-# the run (#16900).
+# make_consumer <dir> <channel> [host] — a linked consumer, as `loom-daemon
+# init --link` leaves one: the eight links, the linked-mode marker and the
+# files it needs to run. Committed. <dir> must not exist yet: a case that
+# rebuilds a consumer another case changed gets that case's fixture, not a
+# fresh one, and `ln -s` onto its links aims at the host tree. <host> is the
+# host install (`<link root>/loom`, $HOST unless given); the marker records
+# that link root. Any step that fails ends the run (#16900).
 make_consumer() {
-  local c="$1" channel="$2" pair version
+  local c="$1" channel="$2" host="${3:-$HOST}" pair version
   [[ ! -e "$c" ]] || fixture_fail "make_consumer $c: it exists already; a case needs a consumer of its own"
   mkdir -p "$c/.loom" "$c/.claude/commands" "$c/.agents/skills" || fixture_fail "make_consumer $c: mkdir"
   git -C "$c" init -q || fixture_fail "make_consumer $c: git init"
   for pair in "${LINKS[@]}"; do
-    ln -s "$HOST/$channel/${pair#*:}" "$c/${pair%%:*}" || fixture_fail "make_consumer $c: ln -s ${pair%%:*}"
+    ln -s "$host/$channel/${pair#*:}" "$c/${pair%%:*}" || fixture_fail "make_consumer $c: ln -s ${pair%%:*}"
   done
-  version=$(cat "$HOST/$channel/VERSION") || fixture_fail "make_consumer $c: read $channel/VERSION"
-  jq -n --arg root "$LINK_ROOT" --arg channel "$channel" --arg version "$version" \
-    --arg host_dir "$HOST/$channel" --args '
+  version=$(cat "$host/$channel/VERSION") || fixture_fail "make_consumer $c: read $channel/VERSION"
+  jq -n --arg root "${host%/*}" --arg channel "$channel" --arg version "$version" \
+    --arg host_dir "$host/$channel" --args '
     $ARGS.positional | map(split(":") | {path: .[0], target: ($host_dir + "/" + .[1])}) |
     {
       mode: "linked",
@@ -480,9 +485,227 @@ OUT="$(cd "$C2" && PATH="$WORK/nojq-bin" "$C2/.loom/scripts/resync-installed.sh"
 assert_eq "no jq on PATH: the linked gate still answers (drifted link)" "2" "$RC"
 assert_eq "no jq on PATH: the linked gate names the drifted link" "yes" \
   "$(printf '%s' "$OUT" | grep -qF '.loom/docs is not a symlink' && echo yes || echo no)"
+assert_eq "the restricted PATH has neither jq nor python3" "" \
+  "$(PATH="$WORK/nojq-bin" command -v jq python3)"
+# A link to the wrong directory of the same channel (#17126) is a symlink into
+# the channel and its target exists, so the checks above let it through. Only
+# the target the marker recorded for the link tells it apart: healthy first,
+# then the same consumer with one link redirected, each under both PATHs.
+C12="$WORK/c12"
+make_consumer "$C12" stable
+resync_c12() { (cd "$C12" && PATH="$1" "$C12/.loom/scripts/resync-installed.sh" --dry-run 2>&1); }
+OUT="$(resync_c12 "$PATH")"; RC=$?
+assert_eq "healthy linked consumer (dry run): exit 0" "0" "$RC"
+assert_eq "healthy linked consumer (dry run): nothing to refresh" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF 'linked: nothing to refresh' && echo yes || echo no)"
+OUT="$(resync_c12 "$WORK/nojq-bin")"; RC=$?
+assert_eq "healthy linked consumer, no jq or Python on PATH: exit 0" "0" "$RC"
+assert_eq "healthy linked consumer, no jq or Python on PATH: nothing to refresh" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF 'linked: nothing to refresh' && echo yes || echo no)"
+rm "$C12/.loom/docs" && ln -s "$HOST/stable/roles" "$C12/.loom/docs"
+DIRTY="$(git -C "$C12" status --porcelain)"
+OUT="$(resync_c12 "$PATH")"; RC=$?
+assert_eq "misdirected link: exit 2 (dry run)" "2" "$RC"
+assert_eq "misdirected link: the link, its target and its recorded target are named" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF ".loom/docs points at $HOST/stable/roles, not its recorded target $HOST/stable/docs" && echo yes || echo no)"
+OUT="$(resync_c12 "$WORK/nojq-bin")"; RC=$?
+assert_eq "misdirected link, no jq or Python on PATH: exit 2" "2" "$RC"
+assert_eq "misdirected link, no jq or Python on PATH: the link, its target and its recorded target are named" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF ".loom/docs points at $HOST/stable/roles, not its recorded target $HOST/stable/docs" && echo yes || echo no)"
+assert_eq "misdirected link: the recorded target is still in the marker" "$HOST/stable/docs" \
+  "$(jq -r '.installed_links[] | select(.path == ".loom/docs") | .target' "$C12/.loom/install-metadata.json")"
+assert_eq "misdirected link: both directories are still in the channel" "yes" \
+  "$([[ -d "$HOST/stable/docs" && -d "$HOST/stable/roles" ]] && echo yes || echo no)"
+assert_eq "misdirected link: the link itself is left as it is" "$HOST/stable/roles" "$(readlink "$C12/.loom/docs")"
+assert_eq "misdirected link: a refused resync writes nothing in the consumer" "$DIRTY" "$(git -C "$C12" status --porcelain)"
+# A healthy verdict needs every link's recorded target read AND compared
+# (#17126): an unavailable reader and a path with no recorded target are
+# refusals, never a pass. Each case redirects one link, so a gate that skipped
+# the comparison would answer 0.
+C13="$WORK/c13"
+make_consumer "$C13" stable
+rm "$C13/.loom/docs" && ln -s "$HOST/stable/roles" "$C13/.loom/docs"
+mkdir -p "$WORK/nolib/lib"
+cp "$REPO_ROOT/defaults/scripts/resync-installed.sh" "$WORK/nolib/"
+for f in "$REPO_ROOT"/defaults/scripts/lib/*.sh; do
+  [[ "$(basename "$f")" = install-metadata-json.sh ]] || cp "$f" "$WORK/nolib/lib/"
+done
+OUT="$(cd "$C13" && "$WORK/nolib/resync-installed.sh" --dry-run 2>&1)"; RC=$?
+assert_eq "shared reader library missing: refused, exit 1" "1" "$RC"
+assert_eq "shared reader library missing: says the marker cannot be checked" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF 'metadata reader' && echo yes || echo no)"
+OUT="$(cd "$C13" && PATH="$WORK/nojq-bin" "$WORK/nolib/resync-installed.sh" --dry-run 2>&1)"; RC=$?
+assert_eq "shared reader library missing, no jq or Python: refused, exit 1" "1" "$RC"
+# A healthy consumer whose marker lost one link's row from installed_links.
+C14="$WORK/c14"
+make_consumer "$C14" stable
+jq 'del(.installed_links[] | select(.path == ".loom/docs"))' "$C14/.loom/install-metadata.json" \
+  > "$C14/.loom/m.tmp" && mv "$C14/.loom/m.tmp" "$C14/.loom/install-metadata.json"
+OUT="$(cd "$C14" && "$REPO_ROOT/defaults/scripts/resync-installed.sh" --dry-run 2>&1)"; RC=$?
+assert_eq "healthy link with no recorded target: exit 2" "2" "$RC"
+assert_eq "healthy link with no recorded target: the path is named" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF '.loom/docs has no recorded target' && echo yes || echo no)"
+# The same marker with the link redirected (the Judge's partial-read case).
+rm "$C14/.loom/docs" && ln -s "$HOST/stable/roles" "$C14/.loom/docs"
+OUT="$(cd "$C14" && "$REPO_ROOT/defaults/scripts/resync-installed.sh" --dry-run 2>&1)"; RC=$?
+assert_eq "redirected link with no recorded target: exit 2" "2" "$RC"
+# An empty read: no installed_links at all.
+C15="$WORK/c15"
+make_consumer "$C15" stable
+jq 'del(.installed_links)' "$C15/.loom/install-metadata.json" > "$C15/.loom/m.tmp" \
+  && mv "$C15/.loom/m.tmp" "$C15/.loom/install-metadata.json"
+OUT="$(cd "$C15" && "$REPO_ROOT/defaults/scripts/resync-installed.sh" --dry-run 2>&1)"; RC=$?
+assert_eq "no recorded targets at all: exit 2" "2" "$RC"
 
 echo ""
-echo "=== 5. verify-install.sh on an intact and a drifted linked consumer ==="
+echo "=== 5. the verdict depends on neither the marker's shape nor the parser (#17125) ==="
+# The gate used to read the marker line by line. A marker written on one line
+# did not match, so the consumer passed for a copy-mode one and the dry run
+# planned a copy-mode refresh beside the links; and a link root holding a
+# double quote, which JSON escapes, lost its fields. The shared reader
+# (lib/install-metadata-json.sh) parses it instead, by whichever of its three
+# parsers the host has: jq (the suite's PATH), python3 where jq is absent, and
+# the awk fallback where neither is.
+mkdir -p "$WORK/python3-bin"
+cp -P "$WORK"/nojq-bin/* "$WORK/python3-bin/" || fixture_fail "the PATH for the python3 parser"
+command -v python3 >/dev/null 2>&1 || fixture_fail "python3: the suite needs it for the reader's python3 parser"
+ln -s "$(command -v python3)" "$WORK/python3-bin/python3" || fixture_fail "the PATH for the python3 parser: python3"
+BACKENDS=("jq=" "python3=$WORK/python3-bin" "awk=$WORK/nojq-bin")
+assert_eq "the awk parser's PATH carries neither jq nor python3" "" \
+  "$(PATH="$WORK/nojq-bin" bash -c 'command -v jq; command -v python3')"
+assert_eq "the python3 parser's PATH carries python3 and no jq" "$WORK/python3-bin/python3" \
+  "$(PATH="$WORK/python3-bin" bash -c 'command -v jq; command -v python3')"
+
+# resync_on <backend> <consumer> [args...] — OUT and RC from the consumer's
+# resync-installed.sh with only that parser's tools on PATH.
+resync_on() {
+  local path="${1#*=}"
+  shift
+  OUT="$(cd "$1" && PATH="${path:-$PATH}" "$1/.loom/scripts/resync-installed.sh" "${@:2}" 2>&1)"; RC=$?
+}
+
+# read_on <backend> <consumer> <mode> <key> — the shared reader's answer for
+# the consumer's marker, one string per line.
+read_on() {
+  local path="${1#*=}"
+  PATH="${path:-$PATH}" bash -c 'source "$1/.loom/scripts/lib/install-metadata-json.sh"; _parse_metadata_json "$2" "$1/.loom/install-metadata.json" "$3"' \
+    _ "$2" "$3" "$4" | tr '\0' '\n'
+}
+
+# compact_marker <consumer> — the same metadata on one line, as `jq -c .`
+# writes it.
+compact_marker() {
+  jq -c . "$1/.loom/install-metadata.json" > "$1/.loom/install-metadata.json.tmp" &&
+    mv "$1/.loom/install-metadata.json.tmp" "$1/.loom/install-metadata.json" ||
+    fixture_fail "compact_marker $1: the one-line marker"
+}
+
+# assert_linked_quiet <label> <consumer> — on every parser, the dry run ends
+# at the linked gate: exit 0, nothing to refresh, no copy-mode update planned.
+# --source is named, as the issue's reproduction names it: with a source to
+# sync from, a run that took the consumer for a copy-mode one gets as far as
+# planning its updates, which is what makes "no update is planned" a result
+# rather than a run that stopped earlier for want of a source.
+assert_linked_quiet() {
+  local label="$1" backend name
+  for backend in "${BACKENDS[@]}"; do
+    name="${backend%%=*}"
+    resync_on "$backend" "$2" --dry-run --source "$REPO_ROOT"
+    assert_eq "$label, $name: the dry run exits 0" "0" "$RC"
+    assert_eq "$label, $name: nothing to refresh" "yes" \
+      "$(printf '%s' "$OUT" | grep -qF 'linked: nothing to refresh' && echo yes || echo no)"
+    assert_eq "$label, $name: no copy-mode update is planned" "no" \
+      "$(printf '%s' "$OUT" | grep -qE 'would be (updated|created|removed)' && echo yes || echo no)"
+  done
+}
+
+# (a) the control: the marker as the installer writes it, pretty-printed.
+assert_linked_quiet "pretty-printed marker" "$C1"
+# (b) the same metadata on one line.
+C8="$WORK/c8"
+make_consumer "$C8" stable
+compact_marker "$C8"
+assert_linked_quiet "one-line marker" "$C8"
+# (c) a link root whose directory name holds a double quote: JSON escapes it
+# in the marker, and the eight links resolve into it.
+QROOT="$WORK/opt-\"2amlogic"
+mkdir -p "$QROOT" || fixture_fail "the quoted link root"
+cp -RP "$HOST" "$QROOT/loom" || fixture_fail "the host tree under the quoted link root"
+C9="$WORK/c9"
+make_consumer "$C9" stable "$QROOT/loom"
+resolved=0
+for pair in "${LINKS[@]}"; do
+  [[ "$(readlink "$C9/${pair%%:*}")" == "$QROOT/loom/stable/${pair#*:}" && -d "$C9/${pair%%:*}" ]] && resolved=$((resolved + 1))
+done
+assert_eq "quoted link root: all eight links resolve to the intended directories" "8" "$resolved"
+assert_eq "quoted link root: the marker records the root, escaped" "1 $QROOT" \
+  "$(grep -c '"link_root": ".*\\"' "$C9/.loom/install-metadata.json") $(jq -r .link_root "$C9/.loom/install-metadata.json")"
+assert_linked_quiet "quoted link root" "$C9"
+compact_marker "$C9"
+assert_linked_quiet "one-line marker with the quoted link root" "$C9"
+# The reader's answers on that marker, one line and escaped, agree across its
+# parsers.
+for backend in "${BACKENDS[@]}"; do
+  name="${backend%%=*}"
+  assert_eq "reader, $name: the mode" "linked" "$(read_on "$backend" "$C9" field mode)"
+  assert_eq "reader, $name: the escaped link root is decoded" "$QROOT" "$(read_on "$backend" "$C9" field link_root)"
+  assert_eq "reader, $name: the layout version stays a number" "1" "$(read_on "$backend" "$C9" number layout_version)"
+  assert_eq "reader, $name: the eight link paths" "$(link_paths)" "$(read_on "$backend" "$C9" strings links)"
+done
+# What differs still does, read from the one-line marker on every parser: a
+# layout the channel no longer serves, then a link into the channel whose
+# target is gone.
+host_writable; printf '2\n' > "$HOST/versions/1.0.1/layout_version"; host_readonly
+for backend in "${BACKENDS[@]}"; do
+  name="${backend%%=*}"
+  resync_on "$backend" "$C8" --dry-run
+  assert_eq "one-line marker, $name: layout mismatch exits 2" "2" "$RC"
+  assert_eq "one-line marker, $name: both versions are named" "yes" \
+    "$(printf '%s' "$OUT" | grep -qF 'this consumer is layout_version 1; host channel stable serves layout_version 2' && echo yes || echo no)"
+done
+host_writable; printf '1\n' > "$HOST/versions/1.0.1/layout_version"; host_readonly
+rm "$C8/.loom/roles" && ln -s "$HOST/stable/nonexistent-subdir" "$C8/.loom/roles" || fixture_fail "c8: the dangling link"
+for backend in "${BACKENDS[@]}"; do
+  name="${backend%%=*}"
+  resync_on "$backend" "$C8" --dry-run
+  assert_eq "one-line marker, $name: dangling link exits 2" "2" "$RC"
+  assert_eq "one-line marker, $name: the dangling path is named" "yes" \
+    "$(printf '%s' "$OUT" | grep -qF '.loom/roles is a dangling link' && echo yes || echo no)"
+done
+# A reader that is not there is not read past. A marker that may be linked is
+# a refusal (exit 1): without the reader nothing could prove this consumer is
+# linked, and it is never resynced unchecked (#16399). Nothing is written, and
+# the reader is named.
+NR="$WORK/noreader"
+mkdir -p "$NR" || fixture_fail "the scripts tree without the reader"
+cp -RL "$HOST/stable/scripts" "$NR/scripts" || fixture_fail "the scripts tree without the reader"
+chmod -R u+w "$NR/scripts" || fixture_fail "the scripts tree without the reader"
+rm -f "$NR/scripts/lib/install-metadata-json.sh" || fixture_fail "the scripts tree without the reader"
+C10="$WORK/c10"
+make_consumer "$C10" stable
+rm "$C10/.loom/scripts" && ln -s "$NR/scripts" "$C10/.loom/scripts" || fixture_fail "c10: the link to the scripts tree without the reader"
+BEFORE="$(git -C "$C10" status --porcelain)"
+resync_on "jq=" "$C10" --dry-run --source "$REPO_ROOT"
+assert_eq "missing reader: exit 1" "1" "$RC"
+assert_eq "missing reader: the reader is named" "yes" \
+  "$(printf '%s' "$OUT" | grep -qF 'lib/install-metadata-json.sh is missing beside this script' && echo yes || echo no)"
+assert_eq "missing reader: no copy-mode update is planned" "no" \
+  "$(printf '%s' "$OUT" | grep -qE 'would be (updated|created|removed)' && echo yes || echo no)"
+assert_eq "missing reader: the consumer is as it was" "$BEFORE" "$(git -C "$C10" status --porcelain)"
+# A marker that is not a linked one does not wait on the reader. A copy-mode
+# consumer with the same gap (a partial install) is resynced as usual, which
+# is what restores the reader (#4669): the same consumer, its marker swapped
+# for a copy-mode one, is not held at the gate and plans a copy-mode run.
+printf '{\n  "loom_version": "0.0.0",\n  "loom_commit": "old",\n  "install_date": "2020-01-01",\n  "installed_files": []\n}\n' \
+  > "$C10/.loom/install-metadata.json" || fixture_fail "c10: the copy-mode marker"
+resync_on "jq=" "$C10" --dry-run --source "$REPO_ROOT"
+assert_eq "missing reader, copy-mode marker: the run is not held at the gate" "no" \
+  "$(printf '%s' "$OUT" | grep -qF 'lib/install-metadata-json.sh is missing beside this script' && echo yes || echo no)"
+assert_eq "missing reader, copy-mode marker: the dry run plans a copy-mode run" "yes" \
+  "$(printf '%s' "$OUT" | grep -qE 'would be (updated|created|removed)' && echo yes || echo no)"
+
+echo ""
+echo "=== 6. verify-install.sh on an intact and a drifted linked consumer ==="
 C4="$WORK/c4"
 make_consumer "$C4" stable
 (cd "$C4" && "$C4/.loom/scripts/verify-install.sh" generate --quiet) >/dev/null 2>&1; RC=$?
@@ -500,7 +723,7 @@ rm "$C4/.loom/bin" && ln -s "$HOST/versions/9.9.9/bin" "$C4/.loom/bin"
 assert_ne "verify: a dangling link fails" "0" "$RC"
 
 echo ""
-echo "=== 6. uninstall removes only the symlinks; the host tree is untouched ==="
+echo "=== 7. uninstall removes only the symlinks; the host tree is untouched ==="
 host_readonly
 HOST_SNAPSHOT="$(fingerprint "$LINK_ROOT")" || fixture_fail "fingerprint the link root before uninstall"
 # A consumer of its own: c5 is section 4's, drifted on purpose.
@@ -526,7 +749,7 @@ assert_eq "uninstall: the consumer stays on the commit it had, minus the staged 
   "$(git -C "$C7" status --porcelain | grep -vc '^D  ' || true)"
 
 echo ""
-echo "=== 7. install.sh --host and --link hand over to loom-daemon ==="
+echo "=== 8. install.sh --host and --link hand over to loom-daemon ==="
 FAKE_TARGET="$WORK/fake-target"
 mkdir -p "$FAKE_TARGET/release"
 cat > "$FAKE_TARGET/release/loom-daemon" <<'EOF'
