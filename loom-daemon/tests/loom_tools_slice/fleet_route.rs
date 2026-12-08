@@ -282,10 +282,11 @@ fn fleet_notification_refusal_is_best_effort_and_names_the_reason() {
         let gateway = publish(&f);
         f.set("body", PARK);
         f.set("labels", r#"["loom:blocked"]"#);
+        // The broker's one error shape (2am#9336): the reason is `detail`.
         let broker = BrokerFake::start(Arc::new(|_, _| {
             (
                 403,
-                r#"{"error":"blocker_not_cited","message":"does not reference #10"}"#.to_owned(),
+                r#"{"error":"blocker_not_cited","detail":"acme/role-probe#12 does not reference #10 in its body","status":403,"request_id":"7d0e9f5a-0146-5000-8000-000000000001"}"#.to_owned(),
             )
         }));
         let out = call_fleet(bin, &f, &gateway, &broker, NOTIFY);
@@ -293,6 +294,10 @@ fn fleet_notification_refusal_is_best_effort_and_names_the_reason() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("FAILED to notify"), "{stderr}");
         assert!(stderr.contains("blocker_not_cited"), "{stderr}");
+        assert!(
+            stderr.contains("acme/role-probe#12 does not reference #10 in its body"),
+            "the broker's own reason reaches stderr: {stderr}"
+        );
         assert!(f.get("comments").is_empty());
         assert_eq!(f.get("labels"), r#"["loom:blocked"]"#);
         no_local_writes(&f);
