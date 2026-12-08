@@ -4165,9 +4165,24 @@ function _hd_closes(whole, start, mode,   n, j, c, d, q, SQ, DQ) {
             continue
         }
         if (c == "[") d++
-        else if (c == "]") { if (d == 0) return 1; d-- }
+        else if (c == "]") { if (d == 0) return j; d-- }
     }
     return 0
+}
+# 1 when the unquoted `[` at byte i of text is real array syntax rather than a
+# glob bracket or a stray `[`: its own `]` exists AND either the identifier run
+# before it follows `${` (`${a[`, `${#a[`, `${!a[`) or that `]` is directly
+# followed by `=` or `+=` (`a[1 << w]=5`). `grep -F a[ <<EOF b]` is neither:
+# the later `]` belongs to no bracket (#17214).
+function _hd_unq_subscript(text, whole, i,   e, k, nx) {
+    e = _hd_closes(whole, i + 1, 0)
+    if (!e) return 0
+    nx = substr(whole, e + 1, 2)
+    if (substr(nx, 1, 1) == "=" || nx == "+=") return 1
+    k = i - 1
+    while (k >= 1 && substr(text, k, 1) ~ /^[A-Za-z0-9_]$/) k--
+    if (substr(text, k, 1) == "#" || substr(text, k, 1) == "!") k--
+    return (k >= 1 && substr(text, k, 2) == "${") ? 1 : 0
 }
 function _hd_walk(text, whole,   n, i, c, nc, pc, SQ, DQ) {
     SQ = sprintf("%c", 39)
@@ -4220,7 +4235,7 @@ function _hd_walk(text, whole,   n, i, c, nc, pc, SQ, DQ) {
             pc = c
             continue
         }
-        if (c == "[") { if (pc ~ /^[A-Za-z0-9_]$/ && _hd_closes(whole, i + 1, 0)) HD_BD++; pc = c; continue }
+        if (c == "[") { if (pc ~ /^[A-Za-z0-9_]$/ && _hd_unq_subscript(text, whole, i)) HD_BD++; pc = c; continue }
         if (c == "]") { if (HD_BD > 0) HD_BD--; pc = c; continue }
         if (c == "(") {
             # `((` is the arithmetic command, except behind `<` or `>` (a

@@ -1304,6 +1304,47 @@ assert_allow "write-confinement (#17170 no false deny): a bare '[' (the test bui
     "[ -f x ] <<'EOF'
 a > $WT17170_REPO/prose.txt
 EOF" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): unquoted unmatched '[' plus a stray ']' after the << stays a heredoc" \
+    "grep -F a[ <<EOF b]
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): same, inert quoted delimiter" \
+    "grep -F a[ <<'EOF' b]
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): same, lone ']' after the operator" \
+    "grep -F a[ <<EOF ]
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): same, closed subscript-looking word then trailing '['" \
+    "grep -F a[0].b[ <<EOF b]
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): control: no unmatched '['" \
+    "grep -F pat <<EOF b]
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): control: stray ']' quoted" \
+    "grep -F a[ <<EOF \"b]\"
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): control: ']' with its own '['" \
+    "grep -F a[ <<EOF b[0]
+don't do this
+EOF
+cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
+assert_deny "write-confinement (#17170): the unquoted assignment subscript a[1 << width]=5 is still arithmetic" \
+    "width=1
+a[1 << width]=5
+printf '%s\n' \"first line
+width
+last line\" ; cp /tmp/a $WT17170_REPO/b" "$WT17170_DIR"
 assert_allow "write-confinement (#17170 no false deny): a balanced glob bracket is not held for a subscript" \
     "cp src[0-9].c /tmp/loom-test-$$-17170-dst <<'EOF'
 a > $WT17170_REPO/prose.txt
