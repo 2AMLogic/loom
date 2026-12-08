@@ -328,6 +328,10 @@ for _fn in \
     "f() { cd $PEER_REPO; }; f; echo x > rel.txt" \
     "function f { cd $PEER_REPO; }; f && echo x > rel.txt" \
     "f () { cd $PEER_REPO; }; f && echo x > rel.txt" \
+    "f ( ) { cd $PEER_REPO; }; f && echo x > rel.txt" \
+    "f( ) { cd $PEER_REPO; }; f && echo x > rel.txt" \
+    "function f ( ) { cd $PEER_REPO; }; f && echo x > rel.txt" \
+    "f (	) { cd $PEER_REPO; }; f && echo x > rel.txt" \
     "f()
 { cd $PEER_REPO; }
 f && echo x > rel.txt" \
@@ -345,6 +349,9 @@ assert_allow_env "#17305 control: ./s.sh (a child process) then a relative write
 assert_allow_env "#17305 control: an ABSOLUTE cd after a function call replaces the unknown cwd (write lands in /tmp)" \
     "$PEER_PIN" "f() { cd $PEER_REPO; }; f; cd /tmp; echo x > rel.txt" "$PEER_WT1"
 assert_ask_tag stash-scope:unknown-cwd "f() { cd /tmp; }; f && git stash drop" "$PEER_WT1"
+assert_ask_tag stash-scope:unknown-cwd "f ( ) { cd /tmp; }; f && git stash drop" "$PEER_WT1"
+assert_ask_tag stash-scope:unknown-cwd "f( ) { cd /tmp; }; f && git stash drop" "$PEER_WT1"
+assert_ask_tag stash-scope:unknown-cwd "function f ( ) { cd /tmp; }; f && git stash drop" "$PEER_WT1"
 assert_ask_tag stash-scope:unknown-cwd ". ./s.sh && git stash drop" "$PEER_WT1"
 LOOM_FORCE_SCOPE=protected assert_ask_tag force-op:unknown-cwd 'f() { cd /tmp; }; f && git push --force origin HEAD' "$PEER_WT1"
 

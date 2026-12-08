@@ -3371,6 +3371,11 @@ for _c17305_fn in \
     'function f { cd ~; }; f && echo hi > defaults/evil.sh' \
     'function f() { cd ~; }; f && echo hi > defaults/evil.sh' \
     'f () { cd ~; }; f && echo hi > defaults/evil.sh' \
+    'f ( ) { cd ~; }; f && echo hi > defaults/evil.sh' \
+    'f( ) { cd ~; }; f && echo hi > defaults/evil.sh' \
+    'function f ( ) { cd ~; }; f && echo hi > defaults/evil.sh' \
+    'function f( ) { cd ~; }; f && echo hi > defaults/evil.sh' \
+    "f (	) { cd ~; }; f && echo hi > defaults/evil.sh" \
     'f() { cd ~; }; "f" && echo hi > defaults/evil.sh' \
     'f() { cd ~; }; X=1 f && echo hi > defaults/evil.sh' \
     'f() { cd ~; }; if f; then echo hi > defaults/evil.sh; fi' \

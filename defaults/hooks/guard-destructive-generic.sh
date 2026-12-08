@@ -2761,9 +2761,14 @@ function cdw_fn_class(toks, m, j, cls,   name) {
         name = cls
     } else if (j < m && toks[j + 1] ~ /^\(\)/) {
         name = cls
+    } else if (cls ~ /^[^(]+\($/ && j < m && toks[j + 1] ~ /^\)/) {
+        name = cls
+    } else if (j + 1 < m && toks[j + 1] == "(" && toks[j + 2] ~ /^\)/) {
+        name = cls
     }
     if (name == "") return ""
     sub(/\(\)$/, "", name)
+    sub(/\($/, "", name)
     name = cmdword_static(name)
     CMDW_UNKNOWN = 0
     if (name != "") cdw_fn[name] = 1
@@ -12381,7 +12386,7 @@ function sw_is_cont(w, prev) {
 #     candidate sits keeps csd > 0, and the candidate is not returned: qsplit()
 #     also splits inside a live substitution, and this scan cannot tell the
 #     closer of a `$(..)` from the closer of a real subshell.
-function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skipname, lc, csd, SQ, DQ) {
+function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skipname, lc, csd, hj, SQ, DQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     n = split(s, C, "")
@@ -12426,8 +12431,12 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             if (csd > 0) { csd++; continue }
             nc = (i < n) ? C[i + 1] : ""
             # `name()` -- the parens of a function header, never an opener.
-            if (nc == ")" && (word == "" || word ~ /^[A-Za-z_][A-Za-z0-9_]*$/)) {
-                word = word "()"; lastc = ")"; i++
+            # Bash lets blanks sit between them (`name ( )`, #17305), so look
+            # past spaces and tabs for the close paren.
+            hj = i + 1
+            while (hj <= n && (C[hj] == " " || C[hj] == "\t")) hj++
+            if (hj <= n && C[hj] == ")" && (word == "" || word ~ /^[A-Za-z_][A-Za-z0-9_]*$/)) {
+                word = word "()"; lastc = ")"; i = hj
                 continue
             }
             if (word != "" || wq) {
