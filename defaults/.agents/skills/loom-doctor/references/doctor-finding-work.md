@@ -202,10 +202,10 @@ fi
 ```
 
 If `UNLABELED_PR` is set, apply
-[PR Branch Isolation](#critical-pr-branch-isolation-always-use-a-worktree)
+[PR Branch Isolation](./doctor-worktree.md#critical-pr-branch-isolation-always-use-a-worktree)
 to it. Only after that selects an editable worktree, check its mergeability.
 For a conflicting PR, pin the head now and run the steps in
-[PR Has Merge Conflicts](#pr-has-merge-conflicts). Comment on the repair without
+[PR Has Merge Conflicts](../SKILL.md#pr-has-merge-conflicts). Comment on the repair without
 changing labels.
 
 ```bash

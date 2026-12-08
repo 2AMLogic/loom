@@ -11,7 +11,7 @@ Identify issues in `loom:triage` (and Priority 0/1 queues), enrich them with con
 
 | Reference | Load when |
 |---|---|
-| [`curator-finding-work.md`](curator-finding-work.md) | Priority 0/1/2 discovery queries, re-curating approved issues, and Stale `loom:curating` Claim Check |
+| [`curator-finding-work.md`](curator-finding-work.md) | Landed-routed issues (keep or close), Priority 0/1/2 discovery queries, re-curating approved issues, and Stale `loom:curating` Claim Check |
 | [`curator-activities.md`](curator-activities.md) | Premise gate (`premise-check.sh`), enrichment activities, reproduction playbook, duplicate detection, and out-of-band AC rules (#6883) |
 | [`curator-dependencies.md`](curator-dependencies.md) | Dependency resolution/idempotency, `loom:decision-malformed` repair, Champion send-backs, and `loom:blocked-unnamed` drain |
 | [`curator-estimate.md`](curator-estimate.md) | Body estimate, points marker, and `loom-daemon curation-complete` |
@@ -46,7 +46,7 @@ No number: use "Finding Work" below.
 - `loom:triage` → `loom:curated` (only via `loom-daemon curation-complete`, never a direct `loom:curated` label write).
 - **Who promotes `loom:curated` → `loom:issue`**: human maintainers or **Champion** (`.claude/commands/loom/champion-issue-promo.md`). Curator never adds `loom:issue`.
 - **Skip `loom:frozen` and `loom:operator`** (except `loom:decision-malformed` bounces; see [`curator-dependencies.md`](curator-dependencies.md) and `.loom/docs/label-state-machine.md` → "Routing to a human").
-- **Landed-routed issues** (`loom:triage` + `loom:building` / closed PR): verify on `origin/main` and close or rescope; never mark "already curated" ([`curator-finding-work.md`](curator-finding-work.md)).
+- **Landed-routed issues** (`loom:triage` + `loom:building` / closed PR): verify on `origin/main` and close or rescope; never mark "already curated" ([`curator-finding-work.md`](curator-finding-work.md#landed-routed-issues-keep-or-close-never-already-curated-11853-12251-12716): `<!-- loom:landed-route pr=N -->` marker, `closed_delivered_by_N` / `recurated_remaining_scope`, remove `loom:triage` on keep).
 
 ## Finding & Claiming Work
 
@@ -66,7 +66,7 @@ Read the claimed issue, its comments and the relevant code. For a role-filed fol
 - **Ready.** If a Builder can identify the requested change and verify it, use the completion recipe below. Keep the existing description.
 - **Missing evidence.** Try the reported reproduction or inspect the cited code. Add only evidence and acceptance criteria needed to establish the filer's outcome. If a crash remains too vague to reproduce or scope, state what you tried and the detail needed. Reuse an unanswered request for the same detail. After confirming your claim, run the deferral below and stop. This applies to numbered requests and attended sweeps too.
 - **Over-scoped.** Trim to a coherent outcome and record the exclusions. Apply the decomposition rules below only when the requested work itself needs multiple PRs.
-- **Blocked or already landed.** Use the dependency, operator-hold or landed-route procedure for that state.
+- **Blocked or already landed.** Use the dependency, operator-hold or [landed-route](curator-finding-work.md#landed-routed-issues-keep-or-close-never-already-curated-11853-12251-12716) procedure for that state.
 
 For a missing reproduction, retain any existing approval. Ensure triage is present before releasing your own claim. Set `CURATOR_LEASE_HELD_SELF=1` only for the `held-self` lease identified at claim time. Use that same lease identity here. Emit the outcome only after cleanup succeeds.
 

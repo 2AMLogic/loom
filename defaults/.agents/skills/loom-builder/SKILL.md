@@ -207,7 +207,7 @@ gh issue list --label="loom:issue" --state=open --limit=500 --json number,title,
 Before opening a PR, complete [Pre-PR checks](./references/builder-pr-checks.md#step-3-pre-pr-verification-checklist): record concrete AC evidence, format/lint, pass fast preflight, include `TDD:` line in Test Plan, and disclose any live-verification gap.
 
 - **Titles & commits**: derive from staged diff using conventional commit prefixes; never include issue numbers or skip-CI markers in titles; never use `--signoff`/`-s` (`Signed-off-by:`); run `.loom/docs/commit-signoff.md` DCO handoff after creation; apply any supplied `Co-authored-by` trailer once per commit.
-- **Issue references**: `Closes #N` for full resolution, or `Part of #N` + `Loom-Issue: owner/repo#N` trailer for multi-PR landings ([rules](./references/builder-pr.md#multi-pr-landings-every-pr-declares-its-issue)).
+- **Issue references**: `Closes #N` for full resolution, or `Part of #N` + `Loom-Issue: owner/repo#N` trailer for multi-PR landings ([rules](./references/builder-pr.md#multi-pr-landings-every-pr-declares-its-issue-9465)).
 - **Fence & create**: run `./.loom/scripts/sweep-lease-fence.sh check "$N" --branch <yours>` before pushing, open via `./.loom/scripts/create-pr.sh` (never bare `gh pr create`) with `loom:review-requested` (+ issue priority labels), and follow [`builder-pr.md`](./references/builder-pr.md). Never use `gh pr merge`.
 
 ## Completion

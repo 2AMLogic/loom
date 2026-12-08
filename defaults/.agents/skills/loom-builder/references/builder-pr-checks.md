@@ -388,7 +388,7 @@ echo "$out"
 
 **Rust Code Changes**
 
-For a Rust change, use the [Builder build verification](../SKILL.md#build-verification-during-implementation) instructions. Run `cargo check`, the project’s CI clippy commands and `cargo fmt --all -- --check`. Record lint results separately from tests.
+For a Rust change, use the [Builder build verification](./builder-workflow.md#build-verification-during-implementation) instructions. Run `cargo check`, the project’s CI clippy commands and `cargo fmt --all -- --check`. Record lint results separately from tests.
 
 ### Red Flags: Don't Create PR Yet
 

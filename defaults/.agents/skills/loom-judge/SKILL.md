@@ -23,8 +23,8 @@ Evaluate `loom:review-requested` PRs in `.loom/worktrees/pr-<N>` (`pr-worktree.s
 | [`judge-worktree.md`](./references/judge-worktree.md) | PR Branch Isolation and `pr-worktree.sh` checkout |
 | [`judge-rebase.md`](./references/judge-rebase.md) | `BEHIND` rule, Simple/Complex rules, Fast-Track |
 | [`judge-evaluation.md`](./references/judge-evaluation.md) | Autonomy, Formal Review (#7647), Focus Areas, TDD, trivial fixes, follow-up issues (`./.loom/scripts/create-issue.sh`), completion |
-| [`judge-ci-red.md`](./references/judge-ci-red.md) | `LOOM-CHECKS-RED` / `post-verdict.sh` exit 6 |
-| [`judge-reference.md`](./references/judge-reference.md) | Scoring rubric, escalation, edge cases |
+| [`judge-ci-red.md`](./references/judge-ci-red.md) | `LOOM-CHECKS-RED` / `post-verdict.sh` exit 6; zero check-runs at head for >2h (2am#6467) |
+| [`judge-reference.md`](./references/judge-reference.md) | Scoring rubric, escalation, edge cases; Stale-Read Gate (`post-verdict.sh` exit 7/8/10, #12614) |
 | [`resync-pr-upstream-defects.md`](./references/resync-pr-upstream-defects.md) | Copied Loom files on `chore: resync...` PRs |
 | [`cargo-target-isolation.md`](./references/cargo-target-isolation.md) | Local `cargo` builds/tests |
 
@@ -54,7 +54,7 @@ If `<number>` is provided (e.g., `/judge 123`), skip "Finding Work" and gate bef
     --body-file "$VERDICT_BODY"
 ```
 
-`post-verdict.sh` applies `loom:pr` / `loom:changes-requested` and strips `loom:reviewing`/`loom:review-requested`. Add only companions (`loom:ci-failure`, `loom:merge-conflict`). See [`judge-claim.md`](./references/judge-claim.md) for Stale-Read Gate (exit 7/8/10) and `LOOM_SWEEP_ID` rules.
+`post-verdict.sh` applies `loom:pr` / `loom:changes-requested` and strips `loom:reviewing`/`loom:review-requested`. Add only companions (`loom:ci-failure`, `loom:merge-conflict`). See [`judge-reference.md`](./references/judge-reference.md#stale-read-gate-12614) for the Stale-Read Gate (exit 7/8/10, `REVIEW_STARTED`, `ISSUE_BODY_ARGS`) and `LOOM_SWEEP_ID` rules.
 
 ## Evaluation Process
 
@@ -150,7 +150,7 @@ Load [`judge-ci-red.md`](./references/judge-ci-red.md) for any `LOOM-CHECKS-RED`
 
 ### When CI is Pending
 
-Reuse the triggering snapshot (make no new CI poll). On `LOOM-CHECKS-HEAD-MOVED*` or pending checks (except >2h zero check-runs, see [`judge-claim.md`](./references/judge-claim.md)), leave `loom:review-requested`, remove `loom:reviewing`, and release with `--skip-reason ci-pending`:
+Reuse the triggering snapshot (make no new CI poll). On `LOOM-CHECKS-HEAD-MOVED*` or pending checks (except >2h zero check-runs, see [`judge-ci-red.md`](./references/judge-ci-red.md#zero-check-runs-at-head-2am6467)), leave `loom:review-requested`, remove `loom:reviewing`, and release with `--skip-reason ci-pending`:
 
 ```bash
 gh pr edit <number> --remove-label "loom:reviewing"

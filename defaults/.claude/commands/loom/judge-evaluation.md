@@ -163,7 +163,7 @@ For a workflow PR with unambiguous intent, you may correct a typo, a closing ref
 
 ## Fixing Trivial Code Issues During Evaluation
 
-An isolated, non-behavioral correction (an unused import, typo or mechanical formatting fix) may be made on a workflow branch that your role is allowed to edit. Use the [verified PR worktree](#worktree-aware-code-access), confirm it is attached to the correct writable branch, and keep the correction in its own commit. For a fallback PR, a detached worktree, a logic/API/test change, or a fix that requires judgment, leave the finding for the author.
+An isolated, non-behavioral correction (an unused import, typo or mechanical formatting fix) may be made on a workflow branch that your role is allowed to edit. Use the [verified PR worktree](judge-worktree.md#worktree-aware-code-access), confirm it is attached to the correct writable branch, and keep the correction in its own commit. For a fallback PR, a detached worktree, a logic/API/test change, or a fix that requires judgment, leave the finding for the author.
 
 Fence the push from that worktree:
 

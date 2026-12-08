@@ -230,7 +230,7 @@ Doctor's "Stale `loom:treating` Claim Check" reclaim; that Doctor claims in
 its own name, checks the feedback against the current head, and completes
 through the gated block above when your pushed fix satisfies it.
 
-Before finishing, verify that the reported result applies to the pushed head. Follow the exit table above and release your PR lease. Include the CI state you observed. Pending CI takes the [post-push handoff path](#step-5-verify-remote-ci-after-push).
+Before finishing, verify that the reported result applies to the pushed head. Follow the exit table above and release your PR lease. Include the CI state you observed. Pending CI takes the [post-push handoff path](doctor.md#step-5-verify-remote-ci-after-push).
 
 ---
 
@@ -295,7 +295,7 @@ Use a separate `loom:triage` issue for a genuine independent prerequisite or rep
 
 ## Best Practices
 
-Read the original requirements and all substantive review feedback before deciding what to change. Make focused commits and run the targeted checks that exercise the repaired behavior.
+Read the original requirements and all substantive review feedback before deciding what to change. Make focused commits and run the targeted checks that exercise the repaired behavior (#11690: never the full suite or `buildGate.command`; remote CI is the verdict).
 
 ### Fixing a Role Prompt or Dispatch Brief
 

@@ -42,7 +42,7 @@ If `<number>` is provided (e.g., `/loom-doctor 123`), fix that PR directly and s
 
 ## Work Process
 
-1. **Find work** via `loom-daemon pr-queue --role doctor` ([`doctor-reference.md`](./references/doctor-reference.md#finding-work); skip `loom:frozen` / `loom:operator`). Check `verdict-staleness-guard.sh` before claiming a verdict-labeled PR.
+1. **Find work** via `loom-daemon pr-queue --role doctor` ([`doctor-reference.md`](./references/doctor-finding-work.md#finding-work); skip `loom:frozen` / `loom:operator`). Check `verdict-staleness-guard.sh` before claiming a verdict-labeled PR.
 2. **Claim PR**: run stale-claim check if `loom:treating` is already set, then take lease + label:
    ```bash
    loom-daemon lease pr claim <number> --role doctor --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"
@@ -58,7 +58,7 @@ If `<number>` is provided (e.g., `/loom-doctor 123`), fix that PR directly and s
 
 ### Stale `loom:treating` Claim Check (Step 2)
 
-If the PR already carries `loom:treating`, evaluate with `eval "$(./.loom/scripts/claim-staleness.sh check --number "$N" --label loom:treating)"`. On `fresh` / `unknown`, record a standdown and skip; on `stale-bounded-fallback` or `stale`, reclaim ([`doctor-reference.md`](./references/doctor-reference.md#stale-loomtreating-claim-check-step-2)):
+If the PR already carries `loom:treating`, evaluate with `eval "$(./.loom/scripts/claim-staleness.sh check --number "$N" --label loom:treating)"`. On `fresh` / `unknown`, record a standdown and skip; on `stale-bounded-fallback` or `stale`, reclaim ([`doctor-reference.md`](./references/doctor-finding-work.md#stale-loomtreating-claim-check-step-2)):
 
 ```bash
 # The lease first: a live peer lease (exit 4) means stand down, label untouched.

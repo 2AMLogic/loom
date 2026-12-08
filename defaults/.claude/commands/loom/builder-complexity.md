@@ -25,7 +25,7 @@ incident citation, and fixes**:
 
 ## Never Abandon Work
 
-Leave a record of the outcome of each claim. Follow the [Builder disposition rules](builder.md#when-you-cant-determine-changes) for an unresolved attempt, a real dependency, a changed scope or a verified no-op. Use this reference when deciding whether to split work.
+Leave a record of the outcome of each claim. Follow the [Builder disposition rules](builder-workflow.md#when-you-cant-determine-changes) for an unresolved attempt, a real dependency, a changed scope or a verified no-op. Use this reference when deciding whether to split work.
 
 > **File issues with `./.loom/scripts/create-issue.sh`, never a bare `gh issue create` (#5047).**
 > `gh issue create` is GraphQL-backed and dies outright once the shared GraphQL pool exhausts —
@@ -298,7 +298,7 @@ Before claiming an issue, estimate the work required:
 
 ### Decision Tree
 
-Prefer one cohesive PR when the scope is clear. Estimate size to choose a delivery approach. Ship dependent increments against the same issue. Split only genuinely independent work and record the child issues in the parent’s park record. When the approved scope needs revision, follow [Builder’s rescope and operator decision rules](builder.md#issues-are-suggestions--close-or-rescope-with-rationale-role-autonomy).
+Prefer one cohesive PR when the scope is clear. Estimate size to choose a delivery approach. Ship dependent increments against the same issue. Split only genuinely independent work and record the child issues in the parent’s park record. When the approved scope needs revision, follow [Builder’s rescope and operator decision rules](builder-workflow.md#issues-are-suggestions--close-or-rescope-with-rationale-role-autonomy).
 
 ### Issue Decomposition Pattern
 

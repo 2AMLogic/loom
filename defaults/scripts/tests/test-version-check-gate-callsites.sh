@@ -166,7 +166,7 @@ OTHER_PRS_SECTION="$(awk '
 ' "$DOCTOR_MD")"
 OTHER_PRS_MSG="doctor.md's unlabeled conflict path delegates to the gated 'PR Has Merge Conflicts' recipe and never pushes directly (#10771)"
 if [[ "$OTHER_PRS_SECTION" == *"gh pr view \"\$UNLABELED_PR\" --json mergeable"* &&
-      "$OTHER_PRS_SECTION" == *'[PR Has Merge Conflicts](#pr-has-merge-conflicts)'* &&
+      "$OTHER_PRS_SECTION" == *'[PR Has Merge Conflicts](doctor.md#pr-has-merge-conflicts)'* &&
       "$OTHER_PRS_SECTION" != *"git push"* ]]; then
   TESTS_RUN=$((TESTS_RUN + 1)); TESTS_PASSED=$((TESTS_PASSED + 1)); echo -e "  ${GREEN}PASS${NC}: $OTHER_PRS_MSG"
 else

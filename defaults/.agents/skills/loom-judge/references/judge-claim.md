@@ -356,9 +356,9 @@ force-push lets Champion auto-merge a tree **nobody approved**.
 tolerate `approve` / `request-changes` in a hand-posted marker (#12104) — never
 emit those spellings yourself.
 
-Use the [verdict writer in Label Workflow](#label-workflow) for every merge-gating decision (#6382). Every **approval** also passes
+Use the [verdict writer in Label Workflow](../SKILL.md#label-workflow) for every merge-gating decision (#6382). Every **approval** also passes
 `--review-started "$REVIEW_STARTED"` and one `--issue-body-sha "N=$HASH"` per linked issue
-(the Stale-Read Gate in Label Workflow, #12614). `$VERDICT_SHA` is the `headRefOid` read
+(the [Stale-Read Gate](./judge-reference.md#stale-read-gate-12614), #12614). `$VERDICT_SHA` is the `headRefOid` read
 in the Verdict-Time CAS Recheck immediately above the write; `post-verdict.sh`
 appends the marker itself —
 
