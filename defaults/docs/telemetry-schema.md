@@ -3821,6 +3821,27 @@ than a `0`; the next successful read is exported as it is, lower or higher.
 Additive optional field: no `schema_version` bump, and a record written
 without it decodes with the field absent.
 
+**Task counts (Issue #17313).** Beside the RSS, each record carries two more
+optional counts, read on the same tick and exported the same way — raw, one
+series per host under the Resource's host identity, no `_ewma_` twin, and no
+point for a tick whose read failed:
+
+| Field | Gauge | Unit | Source |
+|---|---|---|---|
+| `daemon_threads` | `loom.daemon.threads` | `{thread}` | `Threads` from `/proc/self/status` |
+| `user_slice_tasks` | `loom.host.user_slice_tasks` | `{task}` | `pids.current` of the invoking user's systemd slice (`/sys/fs/cgroup/user.slice/user-<uid>.slice`, cgroup v2) |
+
+`daemon_threads` is the exporting `loom-daemon` process's own thread count;
+`user_slice_tasks` counts every task (processes and threads) charged to the
+user's slice — the daemon and each agent subtree under it. Together they time
+a thread-spawn refusal (`EAGAIN`) and place it: a rising `daemon_threads`
+means the daemon itself grew, a rising `user_slice_tasks` over a flat
+`daemon_threads` means something under the daemon did. Both are Linux-only
+and absent on any other platform. A real zero is exported as `0` (a slice
+with nothing in it); only an unreadable value is omitted. Additive optional
+fields: no `schema_version` bump, and a record written without them decodes
+with both absent.
+
 **CPU package energy (Issue #17238).** On Linux each record also carries the
 optional `cpu_package_energy_joules`: the energy the host's CPU packages have
 drawn, cumulative, in joules. It comes from the kernel's powercap interface:

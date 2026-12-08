@@ -23,6 +23,13 @@
 //! value, so it is neither filtered nor given a `_ewma_` twin. The other,
 //! [`HostStatusRecord::cpu_package_energy_joules`] (#17238), is a cumulative
 //! counter exported as `loom.host.cpu_package_energy_joules_total`.
+//!
+//! Two more task counts ride beside them (#17313), likewise instantaneous
+//! and unfiltered:
+//! [`crate::telemetry::kinds::host_status::HostStatusRecord::daemon_threads`]
+//! (`loom.daemon.threads`) and
+//! [`crate::telemetry::kinds::host_status::HostStatusRecord::user_slice_tasks`]
+//! (`loom.host.user_slice_tasks`).
 
 use std::collections::BTreeMap;
 
@@ -293,4 +300,18 @@ pub struct HostStatusRecord {
     /// maps straight to `loom.host.cpu_package_energy_joules_total`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_package_energy_joules: Option<f64>,
+    /// Thread count of the exporting daemon process, as read on this tick
+    /// (#17313). `None` when the read failed: the point is missing, never
+    /// `0`. Instantaneous, so it is not a [`SIGNALS`] entry and maps straight
+    /// to `loom.daemon.threads`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_threads: Option<u64>,
+    /// Tasks (processes and threads) charged to the invoking user's systemd
+    /// slice, as read on this tick (#17313): the daemon and every agent
+    /// subtree under it. `None` when the slice has no readable `pids.current`
+    /// (not Linux, cgroup v1): the point is missing, never `0`. Instantaneous,
+    /// so it is not a [`SIGNALS`] entry and maps straight to
+    /// `loom.host.user_slice_tasks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_slice_tasks: Option<u64>,
 }

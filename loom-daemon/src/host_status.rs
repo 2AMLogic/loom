@@ -27,6 +27,13 @@
 //! unfiltered: one process, one instantaneous value, so there is no EWMA to
 //! keep across a failed read.
 //!
+//! The same tick reads two task counts (#17313), so a refused thread
+//! (`EAGAIN`) can be timed and placed: the daemon's own thread count
+//! ([`current_threads`]) says whether the daemon itself grew, and the tasks
+//! charged to the invoking user's systemd slice ([`user_slice_tasks`]) count
+//! every process and thread that user runs, the daemon and each agent subtree
+//! under it included. Both ride the record beside the RSS, unfiltered.
+//!
 //! Each tick also accumulates the CPU packages' energy (Issue #17238). On
 //! Linux, [`read_package_energy`] reads the counter of every top-level
 //! `intel-rapl:<n>` zone under `/sys/class/powercap`, once per package (the
@@ -35,7 +42,7 @@
 //! total in joules that never decreases while the daemon runs.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -153,6 +160,11 @@ pub struct Readings {
     pub gpu: Option<GpuReadings>,
     /// Resident set size of this daemon process ([`current_rss_bytes`]).
     pub daemon_rss_bytes: Option<u64>,
+    /// Thread count of this daemon process ([`current_threads`]).
+    pub daemon_threads: Option<u64>,
+    /// Tasks charged to the invoking user's systemd slice
+    /// ([`user_slice_tasks`]).
+    pub user_slice_tasks: Option<u64>,
     /// Every CPU package zone (`intel-rapl:<n>`, Linux powercap), keyed by
     /// zone name. `None` when the platform exposes none or any of them is
     /// unreadable: a sum over some of the packages would under-report the
@@ -507,6 +519,8 @@ impl HostStatusSampler {
             filtered,
             volumes,
             daemon_rss_bytes: readings.daemon_rss_bytes,
+            daemon_threads: readings.daemon_threads,
+            user_slice_tasks: readings.user_slice_tasks,
             cpu_package_energy_joules: self
                 .cpu_energy
                 .step(readings.cpu_package_energy.as_ref(), t),
@@ -548,6 +562,8 @@ pub fn read_os(workspace_root: &Path) -> Readings {
         volume_free_bytes: volume_free_bytes(&workspace_root.join(".loom").join("worktrees")),
         gpu: read_gpu(),
         daemon_rss_bytes: current_rss_bytes(),
+        daemon_threads: current_threads(),
+        user_slice_tasks: user_slice_tasks(),
         cpu_package_energy: read_cpu_package_energy(),
     }
 }
@@ -696,6 +712,80 @@ pub fn parse_vm_rss_bytes(status: &str) -> Option<u64> {
         (Some(kib), Some("kB")) => kib.parse::<u64>().ok()?.checked_mul(1024),
         _ => None,
     }
+}
+
+/// Thread count of the calling process — the daemon itself, the calling
+/// thread included — from `Threads` in `/proc/self/status`. `None` when the
+/// platform has no such file (not Linux) or the body does not report the
+/// count: an absent reading is never turned into `0`. Read on every
+/// host-status tick (#17313); any in-process caller that needs the daemon's
+/// current thread count may call it directly, exporter or not.
+#[must_use]
+pub fn current_threads() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| parse_threads(&status))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// `Threads` from a `/proc/<pid>/status` body: the process's thread count as
+/// it is. `None` when the body has no `Threads` line (an empty read), or the
+/// line is not that one non-negative integer: an unreadable sample is absent,
+/// not `0`.
+#[must_use]
+pub fn parse_threads(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The invoking user's systemd slice (`user-<uid>.slice`) under the cgroup v2
+/// mount `cgroup_root`.
+#[must_use]
+pub fn user_slice_dir_in(cgroup_root: &Path, uid: u32) -> PathBuf {
+    cgroup_root.join(format!("user.slice/user-{uid}.slice"))
+}
+
+/// `pids.current` of the invoking user's systemd slice: the tasks — processes
+/// and threads — charged to everything that user runs, this daemon and every
+/// agent subtree under it. `None` when the slice has no readable file (not
+/// Linux, cgroup v1, a container with its own cgroup namespace): an unreadable
+/// count is absent, never `0`.
+#[must_use]
+pub fn user_slice_tasks() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata("/proc/self").ok()?.uid();
+        read_pids_current(&user_slice_dir_in(Path::new("/sys/fs/cgroup"), uid))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// `pids.current` of the cgroup directory `dir`. `None` when the file is
+/// missing, unreadable or malformed.
+#[must_use]
+pub fn read_pids_current(dir: &Path) -> Option<u64> {
+    parse_pids_current(&std::fs::read_to_string(dir.join("pids.current")).ok()?)
+}
+
+/// A cgroup v2 `pids.current` body: one non-negative decimal count with the
+/// kernel's trailing newline. `None` for anything else.
+#[must_use]
+pub fn parse_pids_current(text: &str) -> Option<u64> {
+    text.trim().parse().ok()
 }
 
 /// `PROC_PIDTASKINFO` for the current PID: `pti_resident_size` is already in
