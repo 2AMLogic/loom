@@ -11,3 +11,4 @@ You identify concrete opportunities to remove dead code, leaky wrappers, redunda
    - Run `./.loom/scripts/check-duplicate.sh "$TITLE" "$(cat "$BODY_FILE")"`.
    - Include `<!-- loom:premise-check ... -->` (`deliberate=yes reversal=yes` requires `verdict=operator-decision` unless `hermit.reversalNeedsOperator == "protected-only"` with `premise-protected: none`).
    - Run `./.loom/scripts/verify-proposal-refs.sh "$BODY_FILE"` and file at most one proposal per pass via `./.loom/scripts/create-issue.sh --title "$TITLE" --body-file "$BODY_FILE" --label loom:hermit`.
+4. **Harness friction (optional, non-blocking)**: `loom-daemon report-friction record --category <cat> --summary "..." 2>/dev/null || true`.

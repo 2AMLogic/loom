@@ -228,21 +228,90 @@ To separate the effect of **headless tool/slash-schema pruning** from **role-pro
 
 ---
 
-## 7. Shipped Optimizations & Operator Configuration Guide (#17331)
+## 7. Wave 3A: Pre-Build Pipeline Ceremony, `CLAUDE.md` Prefix Weight & Time-Budget Ablations (28 Trials / 60 Sessions)
 
-Every evidence-backed lever validated across the 94-trial campaign is now wired directly into `loom-daemon`, `spawn-claude.sh`, `spawn-codex.sh`, and `spawn-freehand.sh` (documented in [`defaults/docs/runtime-adapters.md`](../../defaults/docs/runtime-adapters.md)):
+To test the multi-agent specialist-handoff and prefix-weight hypotheses (`pipeline_unhobbling_bench.py`, #17334), we benchmarked a 4-module multi-tenant `ResilientGateway` codebase (graded against 10 held-out behavioral + git/PR invariants) across **both** a concrete **well-specified** engineering issue and a symptom-only **underspecified** SRE incident report (zero file, class, or method names):
 
-1. **All 9 Minimal Role Contracts (`defaults/roles/minimal/*.md` → `.loom/roles/minimal/*.md`, `15.4 KB` total vs `2.28 MB` stock):**
-   - Covers `builder`, `judge`, `curator`, `doctor`, `champion`, `guide`, `auditor`, `architect`, and `hermit`, preserving `#11863` invocation headers/footers so `orphan_process_reaper.rs` and `live_claim.rs` continue identifying workers by `cmdline`, and synced automatically by `loom-daemon init`, `resync-installed.sh`, and linked fleet installs.
-2. **4-Rung `runtimes.promptProfile` & `runtimes.rolePromptProfiles.<role>` Config + `LOOM_PROMPT_PROFILE` Override:**
-   - `"stock"` (default): Zero-regression status quo.
-   - `"slim-tools"`: Keeps stock `defaults/roles/<role>.md` prompt text while pruning unused headless Claude slash-command/MCP/UI tool schemas (`-36%` to `-46%` context tokens, `-9%` to `-27%` cost).
-   - `"minimal"`: `<2.3 KB` minimal role contract + 6 core tools (`Bash,Read,Edit,Write,Grep,Glob`) + `AGENTS.md`/`CLAUDE.md` deduplication in `worker_spawn/prompt.rs`.
-   - `"freehand"`: `<2.3 KB` minimal role contract + single `Bash` tool + Freehand 7-line single-tool system prompt.
-   - `"auto"` (recommended for opted-in repositories): Automatically routes **Frontier** Claude models (`opus`, `fable`) to `"freehand"` and **Executor** models (`sonnet`, `haiku`, `glm`, `flash`) + Codex/native harnesses to `"minimal"`, while keeping `/loom:sweep*` orchestrators on `"stock"`.
-3. **Microsoft Freehand Runtime Adapter (`defaults/runtimes/freehand.json`, `defaults/scripts/spawn-freehand.sh`, `defaults/hooks/guard-freehand-bridge.sh`):**
-   - Enforces Loom's full `Bash` `PreToolUse` guard stack fail-closed via `guard-freehand-bridge.sh`, isolates per-invocation `FREEHAND_HOME` credentials, and fails closed on `freehand --json` `status != "ok"` envelopes.
-4. **Self-Timed `loom_bash` Ceiling Raised (`600s` → `3600s`, `arXiv:2612.02442` Axis A2):**
-   - Updated across `loom-daemon/src/native_tools/{mod.rs, mcp.rs, opencode.mjs, pi.ts}` (and `spawn-freehand.sh`) so native workers can run `loom-daemon forge wait-checks --timeout 1800` or long builds in one bounded call instead of polling loops.
-5. **Domain Tooling Guidance (`kicad-tools`, `klayout-tools`):**
-   - Prefer ground-truth deterministic verifiers (`kicad-cli` DRC/ERC, geometric/electrical assertion checkers) and direct Python artifact manipulation over multi-dozen-subcommand CLI middlemen.
+- **`stock_3stage`**: Stock `Curator` → Stock `Champion Promote` → Stock `Builder` (`22.3 KB` `CLAUDE.md`, no deadline signal).
+- **`unhobbled_3stage`**: `auto`-profile `Curator` → `Champion Promote` → `Builder` (`<4 KB` Worker Operating Core `CLAUDE.md` + truthful `LOOM_STEP_TIMEOUT_SECS` / `LOOM_STEP_DEADLINE_UTC` header).
+- **`direct_fat_md`**: Single-variable Claude control — 1-stage `auto`-profile `Builder` with stock `22.3 KB` `CLAUDE.md` and no deadline signal.
+- **`direct_builder`**: 1-stage `auto`-profile `Builder` directly on `loom:issue` (`<4 KB` `CLAUDE.md` + truthful deadline signal, skipping `Curator` & `Champion Promote`).
+
+| Scenario | Runtime / Model | Arm | Held-Out Score | Stages (Turns) | Context Input Tokens | Wall Time | List Cost | Throughput vs `stock_3stage` |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `well_specified` | `claude opus` | `stock_3stage` | **10/10 (1.00)** | 3 (43) | 3,123,500 | 303.0 s | $2.4717 | 1.00× |
+| `well_specified` | `claude opus` | `unhobbled_3stage` | **10/10 (1.00)** | 3 (19) | 276,861 (-91.1%) | 153.2 s (-49.4%) | $0.6837 (-72.3%) | 3.62× |
+| `well_specified` | `claude opus` | `direct_fat_md` | **10/10 (1.00)** | 1 (12) | 350,580 (-88.8%) | 127.4 s (-58.0%) | $0.5733 (-76.8%) | 4.31× |
+| `well_specified` | `claude opus` | `direct_builder` | **10/10 (1.00)** | **1 (6)** | **86,273 (-97.2%)** | **74.7 s (-75.3%)** | **$0.3163 (-87.2%)** | **7.81×** |
+| `well_specified` | `claude sonnet` | `stock_3stage` | **10/10 (1.00)** | 3 (37) | 2,635,374 | 191.4 s | $1.0774 | 1.00× |
+| `well_specified` | `claude sonnet` | `unhobbled_3stage` | **10/10 (1.00)** | 3 (15) | 258,194 (-90.2%) | 89.8 s (-53.1%) | $0.2788 (-74.1%) | 3.86× |
+| `well_specified` | `claude sonnet` | `direct_fat_md` | **10/10 (1.00)** | 1 (9) | 277,863 (-89.5%) | 75.5 s (-60.6%) | $0.2340 (-78.3%) | 4.60× |
+| `well_specified` | `claude sonnet` | `direct_builder` | **10/10 (1.00)** | **1 (8)** | **126,348 (-95.2%)** | **49.1 s (-74.3%)** | **$0.1440 (-86.6%)** | **7.48×** |
+| `well_specified` | `codex gpt-6.2-astra` | `stock_3stage` | 3/10 (0.30) | 3 (3) | 1,110,668 | 115.4 s | $1.5423 | 1.00× |
+| `well_specified` | `codex gpt-6.2-astra` | `unhobbled_3stage` | **10/10 (1.00)** | 3 (3) | 1,253,652 | 314.2 s | $1.6132 | 0.96× |
+| `well_specified` | `codex gpt-6.2-astra` | `direct_builder` | **10/10 (1.00)** | **1 (1)** | **949,427 (-14.5%)** | 438.6 s | **$1.2370 (-19.8%)** | **1.25× (+7 checks)** |
+| `well_specified` | `codex gpt-6.2-sol` | `stock_3stage` | **10/10 (1.00)** | 3 (3) | 4,187,201 | 443.1 s | $1.0409 | 1.00× |
+| `well_specified` | `codex gpt-6.2-sol` | `unhobbled_3stage` | **10/10 (1.00)** | 3 (3) | 1,187,140 (-71.6%) | 332.6 s (-24.9%) | $0.5370 (-48.4%) | 1.94× |
+| `well_specified` | `codex gpt-6.2-sol` | `direct_builder` | **10/10 (1.00)** | **1 (1)** | **827,343 (-80.2%)** | **328.1 s (-26.0%)** | **$0.3058 (-70.6%)** | **3.40×** |
+| `underspecified` | `claude opus` | `stock_3stage` | **10/10 (1.00)** | 3 (56) | 3,990,609 | 352.6 s | $2.7265 | 1.00× |
+| `underspecified` | `claude opus` | `unhobbled_3stage` | **10/10 (1.00)** | 3 (19) | 261,159 (-93.5%) | 148.4 s (-57.9%) | $0.6610 (-75.8%) | 4.12× |
+| `underspecified` | `claude opus` | `direct_fat_md` | **10/10 (1.00)** | 1 (10) | 284,746 (-92.9%) | 148.6 s (-57.9%) | $0.6156 (-77.4%) | 4.43× |
+| `underspecified` | `claude opus` | `direct_builder` | **10/10 (1.00)** | **1 (8)** | **110,789 (-97.2%)** | **89.3 s (-74.7%)** | **$0.3569 (-86.9%)** | **7.64×** |
+| `underspecified` | `claude sonnet` | `stock_3stage` | **10/10 (1.00)** | 3 (45) | 2,711,838 | 306.0 s | $1.2497 | 1.00× |
+| `underspecified` | `claude sonnet` | `unhobbled_3stage` | **10/10 (1.00)** | 3 (24) | 412,356 (-84.8%) | 114.5 s (-62.6%) | $0.3451 (-72.4%) | 3.62× |
+| `underspecified` | `claude sonnet` | `direct_fat_md` | **10/10 (1.00)** | 1 (10) | 262,559 (-90.3%) | 77.9 s (-74.5%) | $0.2307 (-81.5%) | 5.42× |
+| `underspecified` | `claude sonnet` | `direct_builder` | **10/10 (1.00)** | **1 (7)** | **126,889 (-95.3%)** | **57.3 s (-81.3%)** | **$0.1541 (-87.7%)** | **8.11×** |
+| `underspecified` | `codex gpt-6.2-astra` | `stock_3stage` | 3/10 (0.30) | 3 (3) | 1,137,368 | 99.8 s | $1.4776 | 1.00× |
+| `underspecified` | `codex gpt-6.2-astra` | `unhobbled_3stage` | **10/10 (1.00)** | 3 (3) | 1,738,143 | 408.7 s | $2.1903 | 0.67× |
+| `underspecified` | `codex gpt-6.2-astra` | `direct_builder` | **10/10 (1.00)** | **1 (1)** | **1,361,041** | **366.9 s** | **$1.6408** | **+7 checks (-25.1% vs 3-stage)** |
+| `underspecified` | `codex gpt-6.2-sol` | `stock_3stage` | **10/10 (1.00)** | 3 (3) | 3,755,311 | 433.8 s | $1.0516 | 1.00× |
+| `underspecified` | `codex gpt-6.2-sol` | `unhobbled_3stage` | **10/10 (1.00)** | 3 (3) | 1,721,358 (-54.2%) | 609.0 s | $0.6530 (-37.9%) | 1.61× |
+| `underspecified` | `codex gpt-6.2-sol` | `direct_builder` | **10/10 (1.00)** | **1 (1)** | **643,093 (-82.9%)** | **238.2 s (-45.1%)** | **$0.2786 (-73.5%)** | **3.77×** |
+
+---
+
+## 8. Wave 3B: Remaining 4 Minimal Role Contracts (`guide`, `auditor`, `architect`, `hermit` — 40 Paired Trials)
+
+`remaining_roles_bench.py` (#17334) evaluated the remaining 4 minimal role contracts (`defaults/roles/minimal/{guide,auditor,architect,hermit}.md`) across 5 stateful mock-forge invariants each, including `guide`'s living-doc `loom-daemon guide` workflow (`work-plan-splice` + 12-hex sha256 `work-plan-receipt` + `create-docs-pr`). **Every single `minimal` and `freehand` run (`24/24`) scored `5/5` (`1.00`)**:
+
+| Scenario | Runtime / Model | `stock` | `minimal` | `freehand` |
+|---|---|---|---|---|
+| `guide_pass` (`220 KB` → `1.8 KB`) | `claude opus` | `3/5` · `1,005K` ctx · `80.9s` · `$0.7665` | **`5/5` · `122K` (-87.8%) · `27.8s` · `$0.1397` (5.49×)** | **`5/5` · `128K` · `45.9s` · `$0.1959` (3.91×)** |
+| `guide_pass` | `claude sonnet` | `3/5` · `968K` ctx · `83.0s` · `$0.3958` | **`5/5` · `115K` (-88.2%) · `20.0s` · `$0.0617` (6.41×)** | **`5/5` · `81K` (-91.7%) · `16.4s` · `$0.0494` (8.01×)** |
+| `guide_pass` | `codex gpt-6.2-astra` | `4/5` · `1,748K` ctx · `177.7s` · `$1.5983` | **`5/5` · `232K` (-86.7%) · `46.9s` · `$0.2742` (5.83×)** | n/a |
+| `guide_pass` | `codex gpt-6.2-sol` | `4/5` · `1,996K` ctx · `203.8s` · `$0.4914` | **`5/5` · `271K` (-86.4%) · `64.8s` · `$0.0943` (5.21×)** | n/a |
+| `auditor_pass` (`62 KB` → `1.5 KB`) | `claude opus` | `5/5` · `429K` ctx · `53.2s` · `$0.3761` | **`5/5` · `129K` (-70.0%) · `37.9s` · `$0.1737` (2.17×)** | **`5/5` · `79K` (-81.6%) · `40.0s` · `$0.1674` (2.25×)** |
+| `auditor_pass` | `claude sonnet` | `5/5` · `359K` ctx · `28.7s` · `$0.1373` | **`5/5` · `103K` (-71.2%) · `25.1s` · `$0.0575` (2.39×)** | **`5/5` · `54K` (-84.9%) · `17.8s` · `$0.0510` (2.69×)** |
+| `auditor_pass` | `codex gpt-6.2-astra` | `5/5` · `443K` ctx · `67.5s` · `$0.5704` | **`5/5` · `215K` (-51.5%) · `38.5s` · `$0.2459` (2.32×)** | n/a |
+| `auditor_pass` | `codex gpt-6.2-sol` | `5/5` · `498K` ctx · `73.5s` · `$0.2032` | **`5/5` · `354K` (-29.0%) · `51.3s` · `$0.1233` (1.65×)** | n/a |
+| `architect_pass` (`60 KB` → `1.5 KB`) | `claude opus` | `5/5` · `465K` ctx · `54.1s` · `$0.3740` | **`5/5` · `158K` (-65.9%) · `53.3s` · `$0.2187` (1.71×)** | **`5/5` · `132K` (-71.7%) · `63.2s` · `$0.2393` (1.56×)** |
+| `architect_pass` | `claude sonnet` | `5/5` · `312K` ctx · `34.7s` · `$0.1373` | `5/5` · `208K` (-33.2%) · `56.6s` · `$0.1359` (1.01×) | **`5/5` · `68K` (-78.3%) · `25.7s` · `$0.0601` (2.28×)** |
+| `architect_pass` | `codex gpt-6.2-astra` | `5/5` · `456K` ctx · `65.0s` · `$0.4862` | **`5/5` · `209K` (-54.1%) · `55.2s` · `$0.2061` (2.36×)** | n/a |
+| `architect_pass` | `codex gpt-6.2-sol` | `5/5` · `573K` ctx · `138.5s` · `$0.1668` | **`5/5` · `380K` (-33.7%) · `83.4s` · `$0.1143` (1.46×)** | n/a |
+| `hermit_pass` (`56 KB` → `1.6 KB`) | `claude opus` | `5/5` · `405K` ctx · `46.9s` · `$0.3279` | `5/5` · `209K` (-48.3%) · `52.2s` · `$0.2184` (1.50×) | **`5/5` · `64K` (-84.1%) · `33.0s` · `$0.1459` (2.25×)** |
+| `hermit_pass` | `claude sonnet` | `5/5` · `313K` ctx · `26.1s` · `$0.1290` | `5/5` · `111K` (-64.6%) · `21.8s` · `$0.0614` (2.10×) | **`5/5` · `72K` (-76.9%) · `20.4s` · `$0.0536` (2.41×)** |
+| `hermit_pass` | `codex gpt-6.2-astra` | `4/5` · `380K` ctx · `49.0s` · `$0.4204` | **`5/5` (+1 check) · `141K` (-62.8%) · `28.6s` · `$0.2205` (1.91×)** | n/a |
+| `hermit_pass` | `codex gpt-6.2-sol` | `5/5` · `393K` ctx · `61.9s` · `$0.1263` | **`5/5` · `304K` (-22.7%) · `59.9s` · `$0.1035` (1.22×)** | n/a |
+
+---
+
+## 9. Shipped Optimizations, Telemetry Queries & Fleet Rollout Configuration (#17331 & #17334)
+
+Every evidence-backed lever validated across the **162-trial (`194`-session)** campaign is now wired directly into `loom-daemon`, `spawn-claude.sh`, `spawn-codex.sh`, `spawn-freehand.sh`, and `.loom/config.json` (documented in [`defaults/docs/runtime-adapters.md`](../../defaults/docs/runtime-adapters.md)):
+
+1. **All 9 Minimal Role Contracts (`defaults/roles/minimal/*.md` → `.loom/roles/minimal/*.md`, `16.2 KB` total vs `2.28 MB` stock):**
+   - Empirically validated across all 9 roles (`builder`, `judge`, `curator`, `doctor`, `champion`, `guide`, `auditor`, `architect`, `hermit`), including explicit PR lease (`loom-daemon lease pr claim/release --watch-pid`), isolated `pr-worktree.sh` / `worktree.sh --require-ownership`, and `#11863` invocation headers/footers.
+2. **Slim `<4 KB` Worker Operating Core `CLAUDE.md` & `defaults/.loom/CLAUDE.md` + Direct-Builder Intake Fast-Lane:**
+   - Reduces Turn-1 repository instruction weight from `20.6–22.3 KB` to `<4.0 KB` (`-52%` to `-75%` single-variable context reduction in Wave 3A) while allowing well-specified `loom:issue` items to route directly to `Builder -> CI + independent Judge -> merge-pr.sh` without redundant pre-build `Curator -> Champion Promote` passes (`-43%` to `-57%` cost reduction).
+3. **4-Rung `runtimes.promptProfile` & `runtimes.rolePromptProfiles.<role>` + Truthful Wall-Clock Budget Signals:**
+   - `"stock"`, `"slim-tools"`, `"minimal"`, `"freehand"`, and `"auto"` (with case-insensitive `/loom:sweep*` protection and graceful `python3`-missing fallback).
+   - `loom-daemon` exports `LOOM_STEP_STARTED_UTC`, `LOOM_STEP_TIMEOUT_SECS`, and `LOOM_STEP_DEADLINE_UTC` across `sweep_registry::spawn_process` and `role_runner::launch`, surfacing a 1-line `Time budget: <Ns> hard timeout (started <UTC>, deadline <UTC>)` header in non-stock pre-expanded prompts.
+4. **Non-Blocking Unattended Harness Friction Telemetry (`loom-daemon report-friction`):**
+   - Workers log recoverable harness/environment friction to secret-redacted `.loom/state/harness-feedback.jsonl` without halting work under `loom:operator`:
+     ```bash
+     # Inspect recent friction reports as JSON or grouped by (category, role):
+     loom-daemon report-friction list --json --limit 50
+     jq -r '[.category, (.role // "-"), .summary] | @tsv' .loom/state/harness-feedback.jsonl | sort | uniq -c | sort -nr
+     ```
+5. **Microsoft Freehand Runtime Adapter & `3600s` Self-Timed `loom_bash` Ceiling:**
+   - `defaults/runtimes/freehand.json` (`mcp: "no"`, `skills: "no"`, `worktreeIsolation: "partial"`), `spawn-freehand.sh`, `guard-freehand-bridge.sh` (unconditional `#4791` denial floor), and `MAX_BASH_TIMEOUT_SECS = 3600` across native tool surfaces.

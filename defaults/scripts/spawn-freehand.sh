@@ -230,9 +230,16 @@ chmod 700 "$LAUNCH_HOME"
 cleanup_launch_home() {
     if [[ "${LOOM_FREEHAND_KEEP_HOME:-0}" != "1" ]]; then
         rm -rf -- "$LAUNCH_HOME" 2>/dev/null || true
+    elif [[ "${LOOM_FREEHAND_ALLOW_GH_TOKEN:-0}" == "1" ]]; then
+        # Credential hygiene (#17334): config.json carries GH_TOKEN in shell_environment_policy.set
+        # when LOOM_FREEHAND_ALLOW_GH_TOKEN=1, so never leave that credential-bearing file on disk
+        # even when keeping LAUNCH_HOME for session transcript inspection.
+        rm -f -- "$LAUNCH_HOME/config.json" 2>/dev/null || true
     fi
 }
 trap cleanup_launch_home EXIT
+trap 'cleanup_launch_home; exit 130' INT
+trap 'cleanup_launch_home; exit 143' TERM
 
 if [[ -n "$AUTH_SOURCE_HOME" && -d "$AUTH_SOURCE_HOME" ]]; then
     for fname in auth.json auth.lock host_id models.json; do

@@ -1517,8 +1517,10 @@ if [[ "$_loom_print_mode" == "true" ]]; then
         _prof_req="$(loom_read_configured_prompt_profile "${WORKSPACE:-$(pwd)}" "$_prof_role")"
         _prof_eff="$(loom_resolve_effective_prompt_profile "$_prof_req" "claude" "$_prof_model" "$_prof_prompt")"
         if [[ "$_prof_eff" == "slim-tools" || "$_prof_eff" == "minimal" || "$_prof_eff" == "freehand" ]]; then
-            _exp_mode="minimal"
-            [[ "$_prof_eff" == "slim-tools" ]] && _exp_mode="stock"
+            # Pass $_prof_eff ("slim-tools", "minimal", or "freehand") directly so
+            # slim-tools keeps the stock role prompt body while receiving the 1-line
+            # truthful Time budget header (#17334), matching worker_spawn/prompt.rs.
+            _exp_mode="$_prof_eff"
             _min_rewritten=()
             _min_expect_prompt=false
             _min_has_mcp=false

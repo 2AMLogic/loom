@@ -608,7 +608,11 @@ if [[ "$VERDICT" == "approved" ]]; then
   else
     LEASE_STATE="$(printf '%s\n' "$LEASE_OUT" | sed -n 's/^PR_LEASE_STATE=\([a-z-]*\).*/\1/p' | head -n1)"
     if [[ "$LEASE_STATE" != "held-self" ]]; then
-      echo "post-verdict.sh: REFUSING to post an approval on PR #$PR — the caller does not hold a live Judge lease (PR_LEASE_STATE=${LEASE_STATE:-unknown}, exit $LEASE_RC) (#13055). Nothing was posted. Stand down: do NOT retry; release the lease with the gate-refused reason so the no-verdict backstop holds the PR only briefly (loom-daemon lease pr release $PR --role judge --watch-pid ... --skip-reason gate-refused:lease)." >&2
+      LEASE_CLAIM_HINT=""
+      if [[ "$LEASE_STATE" == "free" ]]; then
+        LEASE_CLAIM_HINT=" (if no lease was claimed before reviewing, a Judge session must claim one first: loom-daemon lease pr claim $PR --role judge --watch-pid \"\${LOOM_AGENT_SESSION_PID:-\${CLAUDE_PID:-\$PPID}}\")"
+      fi
+      echo "post-verdict.sh: REFUSING to post an approval on PR #$PR — the caller does not hold a live Judge lease (PR_LEASE_STATE=${LEASE_STATE:-unknown}, exit $LEASE_RC) (#13055)${LEASE_CLAIM_HINT}. Nothing was posted. Stand down: do NOT retry; release the lease with the gate-refused reason so the no-verdict backstop holds the PR only briefly (loom-daemon lease pr release $PR --role judge --watch-pid ... --skip-reason gate-refused:lease)." >&2
       exit 10
     fi
   fi

@@ -11,3 +11,4 @@ You identify high-leverage architectural improvements that unblock active goals 
    - Run `./.loom/scripts/check-duplicate.sh "$TITLE" "$(cat "$BODY_FILE")"`.
    - Include the required `<!-- loom:premise-check ... -->` block (`verdict=operator-decision` if reversing a deliberate prior decision).
    - Verify all cited paths/counts with `./.loom/scripts/verify-proposal-refs.sh "$BODY_FILE"` (any miss blocks filing), then publish via `./.loom/scripts/create-issue.sh --title "$TITLE" --body-file "$BODY_FILE" --label loom:architect` (or `loom:epic` for `>= 4` dependent phases).
+4. **Harness friction (optional, non-blocking)**: `loom-daemon report-friction record --category <cat> --summary "..." 2>/dev/null || true`.

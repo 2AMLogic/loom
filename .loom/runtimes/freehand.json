@@ -3,10 +3,10 @@
   "tier": 2,
   "tierLabel": "minimalist bash-only harness (arXiv:2612.02442, experimental pilot)",
   "capabilities": {
-    "mcp": "yes",
+    "mcp": "no",
     "subagents": "no",
     "hooks": "yes",
-    "skills": "yes",
+    "skills": "no",
     "worktreeIsolation": "partial",
     "loomControl": "yes"
   },

@@ -90,5 +90,16 @@
         "hermit"
       ]
     }
+  },
+  "runtimes": {
+    "promptProfile": "slim-tools",
+    "rolePromptProfiles": {
+      "curator": "minimal",
+      "champion": "auto",
+      "guide": "minimal",
+      "auditor": "auto",
+      "architect": "auto",
+      "hermit": "auto"
+    }
   }
 }
