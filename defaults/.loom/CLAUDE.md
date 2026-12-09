@@ -13,9 +13,9 @@ This repository uses **Loom** ([2AMLogic/loom](https://github.com/2AMLogic/loom)
 
 Agents coordinate through forge labels (`.github/labels.yml`):
 
-- **Direct-Builder fast-lane (`loom:issue`)**: Well-specified issues with concrete acceptance criteria route directly to `Builder -> CI + independent Judge -> Merge`, avoiding redundant pre-build `Curator -> Champion Promote` passes.
+- **Direct-Builder fast-lane (`loom:issue`)**: Well-specified issues with concrete acceptance criteria route directly to `Builder -> CI + independent Judge -> Merge`, skipping pre-build `Curator -> Champion Promote` passes.
 - **Triage & proposals (`loom:triage`, `loom:architect`, `loom:hermit`, `loom:auditor`)**: Underspecified items run `Curator` (`loom:curated`) -> `Champion` (`loom:issue`); proposals go to `Champion` (`loom:issue`).
-- **Holds & autonomy**: Skip `loom:frozen` and `loom:operator` items (`loom:blocked` waits on dependencies). Issues are hypotheses, not mandates: comment rationale before closing (`--reason "not planned"`) or rescoping; never close a pending human decision.
+- **Holds & autonomy**: Skip `loom:frozen` and `loom:operator` items (`loom:blocked` waits on dependencies). Issues are hypotheses, not mandates: comment rationale before closing (`--reason "not planned"`, incl. Champion `premise-false` closes) or rescoping; never close a pending human decision.
 - **GraphQL exhaustion**: When GitHub GraphQL is rate-limited, use REST (`gh api repos/{owner}/{repo}/issues/<N>`) and `./.loom/scripts/create-issue.sh`: [github-authentication](docs/github-authentication.md).
 
 ## Worktrees & Boundary Commands

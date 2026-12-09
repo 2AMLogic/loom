@@ -1520,17 +1520,45 @@ if [[ "$_loom_print_mode" == "true" ]]; then
             # Pass $_prof_eff ("slim-tools", "minimal", or "freehand") directly so
             # slim-tools keeps the stock role prompt body while receiving the 1-line
             # truthful Time budget header (#17334), matching worker_spawn/prompt.rs.
+            #
+            # Linux MAX_ARG_STRLEN guard: Linux caps any single execve argv[i] at
+            # 131,072 B (128 KiB), whereas stock judge.md / guide-documents.md exceed
+            # 150 KB. When an expanded prompt exceeds LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES
+            # (default 100000 B), keep `/loom:<role> <args>` unexpanded so Claude Code
+            # loads `.claude/commands/loom/<role>.md` in-process, omit
+            # --disable-slash-commands, keep --strict-mcp-config + slim --tools, and
+            # deliver the 1-line Time budget signal via --append-system-prompt.
             _exp_mode="$_prof_eff"
+            _max_argv_bytes="${LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES:-100000}"
+            [[ "$_max_argv_bytes" =~ ^[0-9]+$ ]] || _max_argv_bytes=100000
             _min_rewritten=()
             _min_expect_prompt=false
             _min_has_mcp=false
             _min_has_tools=false
             _min_has_sys=false
+            _min_has_append_sys=false
+            _min_can_disable_slash=true
+            _min_need_budget_append=false
+            _loom_try_expand_argv() {
+                local _orig="$1" _cand _cbytes
+                _cand="$(loom_expand_role_prompt "$_orig" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
+                _cbytes="$(LC_ALL=C; printf '%d' "${#_cand}")"
+                if (( _cbytes <= _max_argv_bytes )); then
+                    printf '%s' "$_cand"
+                    return 0
+                fi
+                return 1
+            }
             for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
                 if [[ "$_min_expect_prompt" == "true" ]]; then
                     if [[ "$_arg" != -* ]]; then
                         _min_expect_prompt=false
-                        _arg="$(loom_expand_role_prompt "$_arg" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
+                        if _exp_ok="$(_loom_try_expand_argv "$_arg")"; then
+                            _arg="$_exp_ok"
+                        else
+                            _min_can_disable_slash=false
+                            _min_need_budget_append=true
+                        fi
                         _min_rewritten+=("$_arg")
                         continue
                     fi
@@ -1543,12 +1571,22 @@ if [[ "$_loom_print_mode" == "true" ]]; then
                         ;;
                     --print=*)
                         _p_val="${_arg#--print=}"
-                        _p_val="$(loom_expand_role_prompt "$_p_val" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
+                        if _exp_ok="$(_loom_try_expand_argv "$_p_val")"; then
+                            _p_val="$_exp_ok"
+                        else
+                            _min_can_disable_slash=false
+                            _min_need_budget_append=true
+                        fi
                         _min_rewritten+=("--print=$_p_val")
                         ;;
                     --prompt=*)
                         _p_val="${_arg#--prompt=}"
-                        _p_val="$(loom_expand_role_prompt "$_p_val" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
+                        if _exp_ok="$(_loom_try_expand_argv "$_p_val")"; then
+                            _p_val="$_exp_ok"
+                        else
+                            _min_can_disable_slash=false
+                            _min_need_budget_append=true
+                        fi
                         _min_rewritten+=("--prompt=$_p_val")
                         ;;
                     --mcp-config|--mcp-config=*)
@@ -1563,8 +1601,17 @@ if [[ "$_loom_print_mode" == "true" ]]; then
                         _min_has_sys=true
                         _min_rewritten+=("$_arg")
                         ;;
+                    --append-system-prompt|--append-system-prompt=*|--append-system-prompt-file|--append-system-prompt-file=*)
+                        _min_has_append_sys=true
+                        _min_rewritten+=("$_arg")
+                        ;;
                     /loom:*)
-                        _arg="$(loom_expand_role_prompt "$_arg" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
+                        if _exp_ok="$(_loom_try_expand_argv "$_arg")"; then
+                            _arg="$_exp_ok"
+                        else
+                            _min_can_disable_slash=false
+                            _min_need_budget_append=true
+                        fi
                         _min_rewritten+=("$_arg")
                         ;;
                     *)
@@ -1573,7 +1620,14 @@ if [[ "$_loom_print_mode" == "true" ]]; then
                 esac
             done
             PASSTHROUGH_ARGS=(${_min_rewritten[@]+"${_min_rewritten[@]}"})
-            PASSTHROUGH_ARGS+=(--disable-slash-commands)
+            if [[ "$_min_can_disable_slash" == "true" ]]; then
+                PASSTHROUGH_ARGS+=(--disable-slash-commands)
+            elif [[ "$_min_need_budget_append" == "true" && "$_min_has_append_sys" == "false" ]] \
+                && declare -F loom_format_time_budget_header >/dev/null 2>&1; then
+                _budget_append="$(loom_format_time_budget_header)"
+                [[ -n "$_budget_append" ]] && PASSTHROUGH_ARGS+=(--append-system-prompt "$_budget_append")
+                unset _budget_append
+            fi
             [[ "$_min_has_mcp" == "true" ]] || PASSTHROUGH_ARGS+=(--strict-mcp-config)
             if [[ "$_min_has_tools" == "false" ]]; then
                 if [[ "$_prof_eff" == "freehand" ]]; then
@@ -1585,7 +1639,8 @@ if [[ "$_loom_print_mode" == "true" ]]; then
             if [[ "$_prof_eff" == "freehand" && "$_min_has_sys" == "false" ]]; then
                 PASSTHROUGH_ARGS+=(--system-prompt "You are a coding agent running inside a minimal framework with one tool (Bash). Nothing else is decided for you: how you inspect files, test, manage context, and complete the task is yours to manage. Complete the task as accurately and efficiently as possible; when done, reply without calling a tool and state what was produced and verified.")
             fi
-            unset _exp_mode _min_rewritten _min_expect_prompt _min_has_mcp _min_has_tools _min_has_sys _p_val
+            unset -f _loom_try_expand_argv
+            unset _exp_mode _max_argv_bytes _exp_ok _min_rewritten _min_expect_prompt _min_has_mcp _min_has_tools _min_has_sys _min_has_append_sys _min_can_disable_slash _min_need_budget_append _p_val
         fi
         unset _prof_prompt _prof_model _prof_next _prof_role _prof_req _prof_eff
     fi

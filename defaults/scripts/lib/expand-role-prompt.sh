@@ -164,6 +164,25 @@ loom_resolve_effective_prompt_profile() {
     esac
 }
 
+# Emit the 1-line truthful wall-clock time-budget header when LOOM_STEP_TIMEOUT_SECS > 0 (#17334).
+loom_format_time_budget_header() {
+    local t_raw="${LOOM_STEP_TIMEOUT_SECS:-}"
+    local s_raw="${LOOM_STEP_STARTED_UTC:-}"
+    local d_raw="${LOOM_STEP_DEADLINE_UTC:-}"
+    t_raw="${t_raw#"${t_raw%%[![:space:]]*}"}"
+    t_raw="${t_raw%"${t_raw##*[![:space:]]}"}"
+    [[ "$t_raw" =~ ^[0-9]+$ ]] || return 0
+    (( 10#$t_raw > 0 )) || return 0
+    local secs=$(( 10#$t_raw ))
+    if [[ -n "$s_raw" && -n "$d_raw" ]]; then
+        printf 'Time budget: %ds hard timeout (started %s, deadline %s). Pace exploration and verification to finish cleanly before the deadline.' "$secs" "$s_raw" "$d_raw"
+    elif [[ -n "$d_raw" ]]; then
+        printf 'Time budget: %ds hard timeout (deadline %s). Pace exploration and verification to finish cleanly before the deadline.' "$secs" "$d_raw"
+    else
+        printf 'Time budget: %ds hard timeout. Pace exploration and verification to finish cleanly before the deadline.' "$secs"
+    fi
+}
+
 loom_expand_role_prompt() {
     local prompt="$1"
     local repo_root="$2"

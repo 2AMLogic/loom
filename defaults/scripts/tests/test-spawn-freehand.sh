@@ -215,31 +215,66 @@ else
     echo "  FAIL: stock prompt unexpectedly included time-budget header" >&2
 fi
 
-# End-to-end spawn-claude.sh slim-tools time-budget parity (#17334)
+# End-to-end spawn-claude.sh slim-tools time-budget parity + Linux MAX_ARG_STRLEN guard (#17334)
 CLAUDE_STUB_DIR="$TMP_ROOT/claude-stub"
-mkdir -p "$CLAUDE_STUB_DIR"
+CLAUDE_TEST_WS="$TMP_ROOT/claude-ws"
+mkdir -p "$CLAUDE_STUB_DIR" "$CLAUDE_TEST_WS/.loom"
+ln -s "$SCRIPTS_DIR" "$CLAUDE_TEST_WS/.loom/scripts"
+ln -s "$SCRIPTS_DIR/../roles" "$CLAUDE_TEST_WS/.loom/roles"
+echo '{"runtimes":{"containment":{"enabled":false},"promptProfile":"slim-tools"}}' >"$CLAUDE_TEST_WS/.loom/config.json"
 cat >"$CLAUDE_STUB_DIR/claude" <<'SH'
 #!/usr/bin/env bash
+if [[ "${1:-}" == "--help" ]]; then
+    echo "Usage: claude [options]"
+    exit 0
+fi
 for a in "$@"; do
+    printf 'ARG_LEN:%d\n' "${#a}"
     printf 'ARG:%s\n' "$a"
 done
 SH
 chmod +x "$CLAUDE_STUB_DIR/claude"
-_claude_slim_out="$(
-    PATH="$CLAUDE_STUB_DIR:$PATH" \
-    CLAUDE_CODE_OAUTH_TOKEN="fake-oauth-token" \
-    LOOM_WORKSPACE="$REPO_ROOT" \
-    LOOM_PROMPT_PROFILE="slim-tools" \
-    LOOM_SWEEP_CPU_QUOTA=0 \
-    LOOM_SWEEP_NICE=0 \
-    LOOM_SWEEP_INFLIGHT_SWEEPS=1 \
-    LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" \
-    LOOM_STEP_TIMEOUT_SECS="1800" \
-    LOOM_STEP_DEADLINE_UTC="2026-12-09T18:30:00Z" \
-    "$REPO_ROOT/defaults/scripts/spawn-claude.sh" -p "/loom:judge 99" 2>/dev/null
-)"
-assert_contains "spawn-claude slim-tools injects Time budget header" "$_claude_slim_out" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
-assert_contains "spawn-claude slim-tools disables slash commands" "$_claude_slim_out" "ARG:--disable-slash-commands"
+
+run_hermetic_spawn_claude() {
+    env -u LOOM_MODEL -u LOOM_EFFORT -u LOOM_SERVICE_TIER \
+        PATH="$CLAUDE_STUB_DIR:$PATH" \
+        CLAUDE_CODE_OAUTH_TOKEN="fake-oauth-token" \
+        LOOM_SPAWN_NO_EXPORT=1 \
+        LOOM_CONFIG_DEFAULTS_FILE="" \
+        LOOM_CLAUDE_SEAT_ROOT="" \
+        LOOM_DAEMON_BIN=/bin/false \
+        LOOM_WORKSPACE="$CLAUDE_TEST_WS" \
+        LOOM_PROMPT_PROFILE="slim-tools" \
+        LOOM_SWEEP_CONTAINERIZED=0 \
+        LOOM_SWEEP_CPU_QUOTA=0 \
+        LOOM_SWEEP_NICE=0 \
+        LOOM_SWEEP_INFLIGHT_SWEEPS=1 \
+        LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" \
+        LOOM_STEP_TIMEOUT_SECS="1800" \
+        LOOM_STEP_DEADLINE_UTC="2026-12-09T18:30:00Z" \
+        "$SCRIPTS_DIR/spawn-claude.sh" "$@" 2>/dev/null
+}
+
+# 1) Normal-sized stock role (builder.md ~51 KB <= 100 KB): pre-expands inline + disables slash commands
+_claude_slim_builder="$(run_hermetic_spawn_claude -p "/loom:builder 99")"
+assert_contains "spawn-claude slim-tools (<=100KB) injects inline Time budget header" "$_claude_slim_builder" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
+assert_contains "spawn-claude slim-tools (<=100KB) disables slash commands" "$_claude_slim_builder" "ARG:--disable-slash-commands"
+
+# 2) Oversized stock role (judge.md ~150 KB > 100 KB Linux MAX_ARG_STRLEN safety ceiling):
+#    keeps /loom:judge 99 unexpanded on argv, omits --disable-slash-commands, keeps --strict-mcp-config,
+#    and delivers Time budget via --append-system-prompt so Linux execve never exits 126 (E2BIG).
+_claude_slim_judge="$(run_hermetic_spawn_claude -p "/loom:judge 99")"
+assert_contains "spawn-claude slim-tools (>100KB) keeps /loom:judge unexpanded on argv" "$_claude_slim_judge" "ARG:/loom:judge 99"
+assert_contains "spawn-claude slim-tools (>100KB) delivers Time budget via --append-system-prompt" "$_claude_slim_judge" "ARG:--append-system-prompt"
+assert_contains "spawn-claude slim-tools (>100KB) carries Time budget text" "$_claude_slim_judge" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
+assert_contains "spawn-claude slim-tools (>100KB) retains --strict-mcp-config" "$_claude_slim_judge" "ARG:--strict-mcp-config"
+if [[ "$_claude_slim_judge" != *"ARG:--disable-slash-commands"* ]]; then
+    PASS=$((PASS + 1))
+    echo "  PASS: spawn-claude slim-tools (>100KB) omits --disable-slash-commands so slash command loads in-process"
+else
+    FAIL=$((FAIL + 1))
+    echo "  FAIL: spawn-claude slim-tools (>100KB) unexpectedly passed --disable-slash-commands" >&2
+fi
 
 # Credential scrub on exit under LOOM_FREEHAND_KEEP_HOME=1 + LOOM_FREEHAND_ALLOW_GH_TOKEN=1 (#17334)
 KEEP_TMP="$TMP_ROOT/keep-home-tmp"
