@@ -752,10 +752,75 @@ fn heredoc_body_is_data_unless_a_shell_or_file_takes_it() {
     assert_clean("cat <<'EOF'\nssh host\nEOF");
     assert_clean("cat <<-EOF\n\tssh host\n\tEOF");
     assert!(hits_cap("bash <<EOF\nssh host\nEOF", "remote-shell"));
+    // Extensionless target: the body may be run later, so it stays live (#17230).
     assert!(hits_cap("cat > /tmp/x <<EOF\nssh host\nEOF", "remote-shell"));
     assert!(hits_cap("cat <<EOF\nhi\nEOF\nssh host", "remote-shell"));
     // Unterminated: the body runs to the end of input and stays data.
     assert_clean("cat <<EOF\nssh host");
+}
+
+/// Heredoc bodies redirected to a data file are inert for a recognised reader
+/// (#17230); every other consumer or target keeps the body live.
+#[test]
+fn heredoc_body_to_a_data_file_is_inert_for_a_reader() {
+    for (gated, cap) in [
+        ("ssh host", "remote-shell"),
+        ("aws s3 ls", "cloud-cli"),
+        ("kubectl get pods", "cloud-cli"),
+    ] {
+        for opener in [
+            "cat > f.md <<'EOF'",
+            "cat <<'EOF' > f.md",
+            "cat >> f.txt <<'EOF'",
+            "cat <<EOF >f.json",
+            "cat <<'EOF' | tee f.txt",
+            "tee f.txt <<'EOF'",
+            "tee -a f.log <<'EOF'",
+            "tee -a -- f.yml <<'EOF'",
+            "printf '%s' > f.json <<'EOF'",
+            "cat > F.MD <<'EOF'",
+            "cat > f.yml <<'EOF'",
+            "X=1 cat > f.md <<'EOF'",
+            "git commit -F - <<'EOF'",
+            "echo x <<'EOF'",
+        ] {
+            let cmd = format!("{opener}\n{gated}\nEOF");
+            assert!(!hits_cap(&cmd, cap), "should be inert: {cmd:?}");
+        }
+        for opener in [
+            "bash <<'EOF'",
+            "sh -s <<EOF",
+            "zsh <<'EOF'",
+            "cat <<'EOF' | bash",
+            "cat > f.md <<'EOF' | bash",
+            "ssh h <<'EOF'",
+            "python3 <<'EOF'",
+            "cat > f.sh <<'EOF'",
+            "cat > f <<'EOF'",
+            "cat > f.md.sh <<'EOF'",
+            "cat > f.md.bak <<'EOF'",
+            "cat > f.md <<'EOF' && bash",
+            "tee f <<'EOF'",
+            "tee f.sh <<'EOF'",
+            "tee -a f.md f.sh <<'EOF'",
+            "tee -- -x.sh <<'EOF'",
+            "tee <<'EOF'\nx\nEOF\ncat > f.sh <<'EOF'",
+            "sudo tee f.md <<'EOF'",
+            "cat > f.md$X <<'EOF'",
+            "git commit -F - <<'EOF' > f.sh",
+            "git -C d commit -F - <<'EOF'",
+            ": <<'EOF'",
+        ] {
+            let cmd = format!("{opener}\n{gated}\nEOF");
+            assert!(hits_cap(&cmd, cap), "should stay live: {cmd:?}");
+        }
+    }
+    // Another command on the same line makes the consumer unclassifiable.
+    assert!(hits_cap("cd d && cat > f.md <<'EOF'\nssh host\nEOF", "remote-shell"));
+    // An unquoted delimiter still scans `$( )` bodies whatever the target.
+    assert!(hits_cap("cat > f.md <<EOF\n$(ssh host)\nEOF", "remote-shell"));
+    // A command after the body is still analysed.
+    assert!(hits_cap("cat > f.md <<'EOF'\nhi\nEOF\nssh host", "remote-shell"));
 }
 
 #[test]

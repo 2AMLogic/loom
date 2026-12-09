@@ -274,6 +274,9 @@ fn lex(input: &str) -> Lexed {
     let mut heredocs: Vec<(String, bool, bool)> = Vec::new();
     // The next segment's stdin is the one just ended (`|`, `|&`).
     let mut pipe_pending = false;
+    // Index into `out.segments` of the first segment on the current line: a
+    // heredoc body belongs to some command on its line, so all of them count.
+    let mut line_start = 0;
     let mut i = 0;
 
     macro_rules! end_word {
@@ -422,9 +425,11 @@ fn lex(input: &str) -> Lexed {
             ' ' | '\t' => end_word!(),
             '\n' if !heredocs.is_empty() => {
                 end_word!();
-                // The body is data unless the command reads it as code (a shell)
-                // or the body is written to a file that may be run later.
-                let live = seg_runs_shell(&seg) || seg.iter().any(is_file_redirect);
+                // The body is data only when every command on the line is a
+                // recognised non-executing reader writing to stdout or a data
+                // file. A shell, a pipe into one, an unknown consumer and a
+                // target that may be run later all keep it live (fail closed).
+                let live = !heredoc_body_inert(&out.segments[line_start..], &seg);
                 i += 1;
                 // The segment this line ends is the one that will be pushed next.
                 let at = out.segments.len();
@@ -444,6 +449,7 @@ fn lex(input: &str) -> Lexed {
                     }
                 }
                 end_segment!();
+                line_start = out.segments.len();
                 continue;
             }
             '(' if next == Some('(') && !in_word && seg.is_empty() => {
@@ -473,6 +479,9 @@ fn lex(input: &str) -> Lexed {
             }
             '\n' | ';' | '&' | '(' | ')' => {
                 end_segment!();
+                if ch == '\n' {
+                    line_start = out.segments.len();
+                }
             }
             '<' | '>' if next == Some('(') => {
                 end_word!();
@@ -516,6 +525,77 @@ fn lex(input: &str) -> Lexed {
     }
     end_segment!();
     out
+}
+
+/// Commands that only copy a heredoc body to stdout or a file, never run it.
+/// `echo` ignores stdin and `git commit` takes the body as a message (#15525
+/// pins both as data); `git` counts only as exactly `git commit …`.
+const HEREDOC_READERS: &[&str] = &["cat", "tee", "printf", "echo"];
+
+fn is_heredoc_reader(seg: &[Word], cmd: usize) -> bool {
+    let name = basename(&seg[cmd].text);
+    HEREDOC_READERS.contains(&name)
+        || (name == "git" && seg.get(cmd + 1).is_some_and(|w| w.text == "commit"))
+}
+
+/// File extensions whose content is data: a body written there is never run by
+/// the shell (a `.sh` or extensionless target may be, so those stay live).
+const DATA_FILE_EXTENSIONS: &[&str] = &[".md", ".txt", ".json", ".yml", ".log"];
+
+fn is_data_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    DATA_FILE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+}
+
+/// Whether a heredoc body opened on a line whose commands are `earlier` plus
+/// `last` is inert data. Every command on the line must be a recognised reader
+/// (`cat`, `tee`, `printf`, `echo`, `git commit`) and every file it names as a
+/// target must be a data file. A shell, a pipe into anything else, an unknown
+/// consumer, a `.sh` or extensionless target, or a line with no command at all
+/// keeps the body live.
+fn heredoc_body_inert(earlier: &[Vec<Word>], last: &[Word]) -> bool {
+    let mut saw_reader = false;
+    for seg in earlier
+        .iter()
+        .map(Vec::as_slice)
+        .chain(std::iter::once(last))
+    {
+        if seg.is_empty() {
+            continue;
+        }
+        let Some(cmd) = seg
+            .iter()
+            .position(|w| w.kind == WordKind::Plain && !is_assignment(&w.text))
+        else {
+            return false;
+        };
+        let name = basename(&seg[cmd].text);
+        if !is_heredoc_reader(seg, cmd) {
+            return false;
+        }
+        if seg
+            .iter()
+            .any(|w| is_file_redirect(w) && !is_data_file(&w.text))
+        {
+            return false;
+        }
+        if name == "tee" {
+            // Every non-option operand of `tee` is a file it writes.
+            let mut options_done = false;
+            for w in seg[cmd + 1..].iter().filter(|w| w.kind == WordKind::Plain) {
+                if !options_done && w.text == "--" {
+                    options_done = true;
+                    continue;
+                }
+                let is_option = !options_done && w.text.starts_with('-') && w.text.len() > 1;
+                if !is_option && !is_data_file(&w.text) {
+                    return false;
+                }
+            }
+        }
+        saw_reader = true;
+    }
+    saw_reader
 }
 
 /// A `>`/`>>` target other than `/dev/…` or an fd: a file the body may land in.
