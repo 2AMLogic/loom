@@ -256,6 +256,8 @@ test-script-helper-version-floor.sh
 test-session-mode.sh
 test-spawn-codex-sandbox-noop.sh
 test-spawn-codex-session-down.sh
+# #17322: spawn-claude/spawn-codex missing-lib sandbox fallback stub refuses when the sandbox is enabled by env or config. Hermetic: temp tree, stubbed binaries, no network.
+test-spawn-sandbox-fallback.sh
 test-spawn-sandbox.sh
 test-stale-claim-standdown-suppression.sh
 test-stop-hook-subcommand-skew.sh
