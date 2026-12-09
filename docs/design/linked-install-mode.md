@@ -1,6 +1,10 @@
 # Linked Install Mode: Layout, `layout_version`, and Agents Decision (Issue #16389, Parent #16387)
 
-**Status:** proposed (layout contract for implementation phases #16390–#16399)
+**Status:** implemented by #16390–#16399 (layout contract). Two clauses are
+recorded but not yet enforced, and say so where they appear: the `min_version`
+gate (`L6`) and the daemon restart on a channel move. The Builder/Judge/Doctor
+qualification of parent #16387 is recorded under
+[Role-surface qualification](#role-surface-qualification-closeout-of-parent-16387-2026-12-08).
 **Date:** 2026-12-01 (verified against `c8263ab50`)
 **Contract alignment:** draft requirements `L1`–`L8` in `INSTALLER-CONTRACT.md` ([2AMLogic/repo#879](https://github.com/2AMLogic/repo/pull/879); reference implementation [2AMLogic/repo#880](https://github.com/2AMLogic/repo/issues/880))
 
@@ -81,6 +85,17 @@ read-only mount inside containers is sufficient).
   and takes no consumer argument. `--channel` defaults to **none**, so
   installing a version does not implicitly activate it. `-y` alone never implies
   `--host`.
+  - **The commands (#16399):** the logic is the daemon's — `loom-daemon
+    linked-install install [--root <dir>] [--channel <name>] [--dry-run]`,
+    `linked-install activate --version <version> --channel <name>`,
+    `linked-install list` and `linked-install prune`. From a source checkout
+    `install.sh --host [ARGS]` builds the binary and hands `ARGS` over
+    (`--host --activate V --channel C` becomes `activate --version V`), and
+    `install.sh --link[=<channel>] [--root <dir>] <consumer>` runs
+    `loom-daemon init --link[=<channel>] --link-root <dir> <consumer>`.
+    The daemon installed into a version tree is the one that ran the command,
+    so a tree's `libexec/loom-daemon` and its payload are one release by
+    construction.
 - **Immutability (`L1`):** once written, a version tree is never mutated in
   place (active sessions may be executing scripts or binaries from it).
   Re-running `--host` for an already-installed `<version>` either verifies the
@@ -119,7 +134,11 @@ read-only mount inside containers is sufficient).
     the host's channel triggers the supervised restart primitive
     ([`supervised-restart-primitive.md`](supervised-restart-primitive.md)) so
     the running daemon and the scripts/hooks seen by every linked consumer
-    always share one release.
+    always share one release. Not yet enforced (#16399): pointing the
+    entrypoint through the channel is the operator's host-provisioning step,
+    and `linked-install activate` moves the pointer and says that a daemon
+    starting through the channel picks the version up on its next restart —
+    it does not restart anything by itself.
   - The existing `~/.local/share/loom-daemon/hooks-home/<version>-<sha>/` unpack
     (`loom-daemon/src/hooks_home.rs`) remains unchanged for copy-mode consumers
     and hosts without `<link-root>`; in linked mode, the immutable version tree
@@ -260,6 +279,10 @@ In linked mode it records:
     ".loom/hooks",
     ".claude/commands/loom",
     ".agents/skills/loom"
+  ],
+  "installed_links": [
+    {"path": ".loom/scripts", "target": "/opt/2amlogic/loom/stable/scripts"},
+    {"path": ".claude/commands/loom", "target": "/opt/2amlogic/loom/stable/commands/loom"}
   ]
 }
 ```
@@ -271,7 +294,8 @@ In linked mode it records:
 | `channel` | string | Host channel name the symlinks traverse (`"stable"` or `"canary"`). |
 | `layout_version` | integer | Consumer's symlink layout version (`1` for this spec). |
 | `min_version` | string | Oldest host Loom version known to work with this consumer's layout and merged wiring (`L5`, `L6`). |
-| `links` | string[] | Exact list of committed payload directory symlinks owned by Loom in this consumer; consumed by `verify-install.sh`, `uninstall-loom.sh`, and stale-sweep safety (#16391). |
+| `links` | string[] | Exact list of committed payload directory symlinks owned by Loom in this consumer; consumed by fleet-sync, `workspace_hold`, `resync-installed.sh` and the installers (#16391, #16392, #16399). |
+| `installed_links` | object[] | The same links as `{"path", "target"}` pairs, each `target` the symlink's literal `readlink` string: the record the shell tools read (#16391). `verify-install.sh` checks it, and `uninstall-loom.sh` and the installer's stale sweep unlink by it. Written beside `links` since #16399, so neither reader needs the other's shape. |
 
 **Forbidden fields in linked mode (`L5`):** linked-mode `install-metadata.json`
 **MUST NOT** contain `loom_version`, `loom_commit`, `install_date`,
@@ -477,6 +501,41 @@ whitespace, drop blank lines).
   git-root `.loom/logs`), never `${SCRIPT_DIR}/../logs`. After any Builder,
   Judge, or Doctor run, `find <link-root> -newer <marker>` is empty.
 
+### Role-surface qualification (closeout of parent #16387, 2026-12-08)
+
+Parent #16387's criteria 2 and 5 asked for a Builder, Judge and Doctor
+session run in a disposable linked consumer, with the host tree compared
+before and after. Per the operator ruling of 2026-12-08 that evidence is a
+hermetic committed test, not live attended sessions: those need cross-repo
+forge access and cannot repeat in CI. The test is section 2 of
+`tests/install/test-linked-install.sh` (`role_run builder`, `judge` and
+`doctor`), which builds the layout from `defaults/` with no binary:
+
+- **Builder:** the PreToolUse guards; `worktree.sh <N>` creating the issue
+  worktree under `<consumer>/.loom/worktrees/`, registered in the consumer's
+  repository, with every root it hands `loom-daemon` being the consumer's;
+  `check-main-clean.sh` and `check-guards-installed.sh`.
+- **Judge:** the guards, including the `gh pr merge` deny.
+- **Doctor:** `verify-install.sh verify` and the `resync-installed.sh` offer.
+
+Two fixture facts keep it hermetic. The consumer's `origin` is a local bare
+repository, which no forge check treats as a forge. The `loom-daemon` that
+`worktree.sh` delegates to records its arguments and refuses each call as a
+daemon too old for the subcommand would, so every call site takes its
+documented fail-open path and no lease or claim reaches a forge.
+
+Around the three runs the suite asserts both halves of criterion 5 on a
+writable host tree: `tar --sort=name --format=gnu -cf - -C "<link-root>" . |
+sha256sum` is identical before and after (where GNU tar is present; a
+portable per-file fingerprint runs everywhere), and `find "<link-root>"
+-newer <stamp>` is empty for a stamp kept outside the root.
+
+Verified against `3390c094b` with the closing PR's suite change applied:
+`bash tests/install/test-linked-install.sh` reports `169 passed, 0 failed`.
+A `worktree.sh` that derived its root from the script's physical location
+fails 12 of those checks: every one that the link root was left unwritten,
+and every one about where the worktree went.
+
 ### Fail closed (`L6`)
 
 - **Dangling `.loom/hooks` link (#16394):** the project-level hook wiring in
@@ -492,7 +551,8 @@ whitespace, drop blank lines).
   compare `<link_root>/loom/<channel>/VERSION` against `min_version` in
   `.loom/install-metadata.json`. If the host version is older (or `VERSION` is
   unreadable), stop with a clear message naming the channel, installed host
-  version, and required `min_version`.
+  version, and required `min_version`. Not yet enforced: the installer records
+  `min_version` (#16399), and no session or workspace check reads it yet.
 - **Hosted CI runners:** hosted CI runners do not mount `<link-root>`.
   Non-safety surfaces (`.loom/docs`, `.claude/commands/loom`,
   `.agents/skills/loom`) dangle harmlessly unless a CI job walks symlinks
@@ -530,7 +590,11 @@ whitespace, drop blank lines).
   - Linked → copy: run `install.sh` in default copy mode (removes the 8 links
     without touching `<link-root>`, copies payload, writes copy-mode
     `install-metadata.json`). Neither transition leaves a mix of copied and
-    linked payload behind.
+    linked payload behind. A bare `loom-daemon init` needs `--force` for this
+    switch and refuses without it, naming the links it would remove: the
+    installers pass `--force` on a reinstall, while an incidental `init`
+    (`workspace add`'s auto-init, a repair on a host without the link root)
+    must never switch a consumer's mode.
 
 ---
 

@@ -132,8 +132,13 @@ fn handle_create_issue(a: CreateIssueCli) -> Result<()> {
         labels: a.labels.clone(),
     };
     match create(&RealGh, &req, &since) {
-        Ok(c) if a.json => println!("{}", serde_json::json!({"number": c.number, "url": c.url})),
-        Ok(c) => println!("{}", c.url),
+        Ok(c) => {
+            if a.json {
+                println!("{}", serde_json::json!({"number": c.number, "url": c.url}));
+            } else {
+                println!("{}", c.url);
+            }
+        }
         Err(e) => fail(&e, a.json),
     }
     Ok(())
@@ -1036,8 +1041,12 @@ pub(crate) enum ForgeAction {
         /// approval is refused.
         #[arg(long)]
         review_started: Option<String>,
-        /// `N=HASH` (repeatable): issue N's body as the Judge reviewed it,
-        /// sha256 of the body without trailing newlines (#12614).
+        /// `N=HASH` or `OWNER/REPO#N=HASH` (repeatable): issue N's body as the
+        /// Judge reviewed it, sha256 of the body without trailing newlines
+        /// (#12614). A bare N is in the PR's own repository; the qualified
+        /// form names an issue another repository tracks the work in, which
+        /// a `Part of OWNER/REPO#N` link in the PR body may also name
+        /// (#16539).
         #[arg(long = "issue-body-sha")]
         issue_body_sha: Vec<String>,
         /// Comment id (repeatable) the Judge re-read and confirmed is
@@ -1264,6 +1273,8 @@ pub(crate) enum ForgeAction {
     /// prints `{"error","message","may_exist"}` on stdout.
     #[command(name = "create-issue")]
     CreateIssue(CreateIssueCli),
+    /// Journal a confirmed Builder PR create on the enclosing role attempt.
+    JournalPrOpened { number: u64 },
 
     /// `forge parent body|link` (#10012 §4) — the logic behind
     /// `create-issue.sh --parent N`: the `loom:parent` marker, the parent's
@@ -1334,6 +1345,11 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             force,
         } => return super::forge_identity_cmd::token(&repo, &access, force),
         ForgeAction::MergeQueue { action } => crate::forge_merge_queue::handle(&action.0),
+        ForgeAction::JournalPrOpened { number } => {
+            use crate::telemetry::trace::journal::forge_output::{record_ambient, ForgeOutput};
+            record_ambient(&ForgeOutput::PrOpened(number));
+            return Ok(());
+        }
         ForgeAction::CreateIssue(a) => return handle_create_issue(a),
         ForgeAction::Parent { action } => return super::forge_parent_cmd::handle(action),
         ForgeAction::PrStack(args) => return crate::forge_pr_stack::cli_entrypoint(&args),

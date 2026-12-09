@@ -267,6 +267,13 @@ fn s(v: &str) -> String {
     v.to_string()
 }
 
+fn confirmed_creation(url: &str) -> Result<Created, CreateError> {
+    use crate::telemetry::trace::journal::forge_output::{record_ambient, ForgeOutput};
+    let issue = created(url)?;
+    record_ambient(&ForgeOutput::IssueCreated(issue.number));
+    Ok(issue)
+}
+
 /// Create the issue. `since` is the RFC 3339 lower bound for the reconcile
 /// listing (taken before the attempt, minus clock skew).
 ///
@@ -291,7 +298,7 @@ pub fn create(gh: &dyn Gh, req: &Request, since: &str) -> Result<Created, Create
     let first = gh.run(&args, None);
     // Exit 0 with empty stdout is NOT a success (#8289).
     if first.ok() && !first.stdout.trim().is_empty() {
-        return created(&first.stdout);
+        return confirmed_creation(&first.stdout);
     }
 
     let rate_limited = is_rate_limit_error(&first.stderr);
@@ -355,7 +362,7 @@ pub fn create(gh: &dyn Gh, req: &Request, since: &str) -> Result<Created, Create
         Some(&payload),
     );
     if post.ok() {
-        return created(&post.stdout);
+        return confirmed_creation(&post.stdout);
     }
     let detail = format!(
         "gh issue create failed ({}), and the REST fallback also failed ({}).",

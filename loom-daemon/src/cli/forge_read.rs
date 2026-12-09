@@ -78,6 +78,7 @@ impl ForgeReadCli {
                 // is a no-op outside a journaled run or on an unknown class;
                 // no forge call (`pick_journal::record_ci_refusal`).
                 | ForgeAction::JournalCiRefusal { .. }
+                | ForgeAction::JournalPrOpened { .. }
         )
     }
 
@@ -160,6 +161,7 @@ impl ForgeAction {
             | Self::PrCongestion { .. }
             | Self::PrStack(_)
             | Self::JournalCiRefusal { .. }
+            | Self::JournalPrOpened { .. }
             | Self::WaitChecks { .. }
             | Self::Rerun { .. }
             | Self::CheckClaim { .. }
@@ -276,6 +278,7 @@ impl ForgeAction {
             Self::Identities { .. } => "identities",
             Self::Comment { .. } => "comment",
             Self::CreateIssue(_) => "create-issue",
+            Self::JournalPrOpened { .. } => "journal-pr-opened",
             Self::Parent { .. } => "parent",
             Self::DashboardLink { .. } => "dashboard-link",
         }

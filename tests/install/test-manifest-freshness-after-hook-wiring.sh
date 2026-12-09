@@ -54,12 +54,14 @@ fi
 
 # Build a minimal synthetic "installed" target: a git repo carrying just
 # .claude/settings.json as the sole Loom-tracked file (via a synthetic
-# install-metadata.json), plus a real copy of verify-install.sh so the
-# extracted function has something real to invoke.
+# install-metadata.json), plus a real copy of verify-install.sh (and the
+# install-metadata reader it sources from lib/) so the extracted function has
+# something real to invoke.
 make_target() {
   local target="$1"
-  mkdir -p "$target/.git" "$target/.claude" "$target/.loom/scripts"
+  mkdir -p "$target/.git" "$target/.claude" "$target/.loom/scripts/lib"
   cp "$VERIFY_INSTALL_SH" "$target/.loom/scripts/verify-install.sh"
+  cp "$REPO_ROOT/defaults/scripts/lib/install-metadata-json.sh" "$target/.loom/scripts/lib/"
   chmod +x "$target/.loom/scripts/verify-install.sh"
   cat > "$target/.loom/install-metadata.json" <<'EOF'
 {"installed_files": [".claude/settings.json"]}

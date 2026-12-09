@@ -126,6 +126,23 @@ pub(crate) enum ScriptPortCommand {
     #[command(subcommand)]
     CargoTargetDir(super::cargo_target_dir::CargoTargetDirCommand),
 
+    /// `loom-daemon scratch dir <name>` (#16718): create this session's
+    /// private directory under the session-scratch root, with the ownership
+    /// marker the rm-scope carve-out (#8460) requires, and print its path.
+    ///
+    /// Creates only; removal stays the guard's decision. New logic, not a shell port.
+    #[command(subcommand)]
+    Scratch(super::scratch::ScratchCommand),
+
+    /// `loom-daemon sandbox exec` (#17185, phase 1 of #17182): run a command
+    /// under a Landlock ruleset — read everywhere, write only to one worktree
+    /// and the directories a Loom agent legitimately writes — then `exec` it in
+    /// the launcher's place. One `# LOOM_SANDBOX status=<…>` line on stderr;
+    /// a kernel without Landlock runs the command unsandboxed, never failing.
+    /// Not a port: brand-new logic, native per the shell-language policy.
+    #[command(subcommand)]
+    Sandbox(super::sandbox_exec::SandboxCommand),
+
     /// `worktree.sh`'s WIP-shelving verbs (#8195, slice 2): `snapshot`,
     /// `stash-push`, `stash-pop`. The part of that script whose entire purpose
     /// is not losing somebody's uncommitted work — and whose `stash-push` runs
@@ -328,14 +345,19 @@ pub(crate) enum ScriptPortCommand {
     #[command(subcommand)]
     WorkDocs(super::work_docs_archive::WorkDocsCommand),
 
-    /// Guide Step 3's WORK_PLAN.md write path (#15219): `work-plan-receipt
-    /// record|reset|read` owns the `.loom-work-plan-receipt` file, and
-    /// `work-plan-splice` replaces the `guide:plan-body` marker region from
-    /// stdin. Behind a verb because the role prompt pastes Step 3 into a
-    /// Bash tool call verbatim: the inline `rm`/redirect/`mktemp` shapes it
-    /// used were denied by the default guard before execution, leaving the
-    /// #13923 provenance gate unreachable from a guarded shell. Not a port:
-    /// the shell it replaces lived inline in the role prompt.
+    /// Guide's document-maintenance phase, behind verbs because the role
+    /// prompt's code blocks are pasted into a Bash tool call verbatim — or,
+    /// on a runtime that reads them as a spec, hand-written around: `guide
+    /// work-plan-receipt record|reset|read` owns the
+    /// `.loom-work-plan-receipt` file and `work-plan-splice` replaces the
+    /// `guide:plan-body` marker region from stdin (Step 3, #15219 — the
+    /// inline `rm`/redirect/`mktemp` shapes it used were denied by the
+    /// default guard before execution, leaving the #13923 provenance gate
+    /// unreachable from a guarded shell); `create-docs-pr` is all of Step 5
+    /// (#15851 — the inline function's commit message, PR body and WORK_PLAN
+    /// receipt line never reached the PR when the tick re-implemented the
+    /// tail by hand). Not a port: the shell they replace lived inline in the
+    /// role prompt.
     #[command(subcommand)]
     Guide(super::guide_work_plan::GuideCommand),
 
@@ -434,7 +456,8 @@ pub(crate) enum ScriptPortCommand {
     /// Guard configuration diagnostics (#10434): `guards status` shows each
     /// guard category's effective value and source, hook wiring, a decision-log
     /// summary, and misconfiguration warnings. Read-only; always exits 0.
-    /// `guards remote-exec` is the remote-fleet-exec hook classifier (#11568).
+    /// `guards remote-exec` is the remote-fleet-exec hook classifier (#11568);
+    /// `guards verdict` journals the generic guard's ask/deny span (#17177).
     #[command(subcommand)]
     Guards(super::guards_status::GuardsCommand),
 
@@ -570,6 +593,14 @@ pub(crate) enum ScriptPortCommand {
     /// shell-language policy.
     HooksHome(super::hooks_home_cmd::HooksHomeArgs),
 
+    /// Linked install mode (#16399): install this release once per machine
+    /// under `<link-root>/loom/versions/<version>/` and point `stable` /
+    /// `canary` channels at it (`install`, `activate`, `list`, `prune`). The
+    /// consumer side is `loom-daemon init --link`. Not a port: brand-new
+    /// logic, native per the shell-language policy.
+    #[command(subcommand)]
+    LinkedInstall(super::linked_install::LinkedCommand),
+
     /// Print this host's identity (#11530): `fleet.hostId` > `LOOM_HOST_ID` >
     /// the persisted `~/.loom/host-id`, never the hostname. One line on
     /// stdout, exit 0; exits non-zero (nothing on stdout) on `unknown-host`.
@@ -608,6 +639,8 @@ impl ScriptPortCommand {
             ScriptPortCommand::MergePrRefs(cmd) => cmd.run(),
             ScriptPortCommand::Worktree(cmd) => cmd.run(),
             ScriptPortCommand::CargoTargetDir(cmd) => cmd.run(),
+            ScriptPortCommand::Scratch(cmd) => cmd.run(),
+            ScriptPortCommand::Sandbox(cmd) => cmd.run(),
             ScriptPortCommand::WorktreeWip(cmd) => cmd.run(),
             ScriptPortCommand::WorktreeReset(args) => args.run(),
             ScriptPortCommand::WorktreeUpstream(args) => args.run(),
@@ -618,6 +651,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::DaemonWatchdog(args) => args.run(),
             ScriptPortCommand::DaemonStart(args) => args.run(),
             ScriptPortCommand::Host(cmd) => cmd.run(),
+            ScriptPortCommand::LinkedInstall(args) => args.run(),
             ScriptPortCommand::DaemonUpdate(args) => args.run(),
             ScriptPortCommand::InstallBinary(cmd) => cmd.run(),
             ScriptPortCommand::FleetSend(args) => args.run(),
@@ -657,7 +691,9 @@ impl ScriptPortCommand {
             ScriptPortCommand::CheckPointsMarker(args) => args.run(),
             ScriptPortCommand::RamScopeLimit(args) => args.run(),
             ScriptPortCommand::SecretScan(args) => args.run(),
-            ScriptPortCommand::NotifyClearedBlockers(args) => args.run(),
+            ScriptPortCommand::NotifyClearedBlockers(args) => {
+                args.run_gated(crate::tools_mode::Entry::Daemon)
+            }
             ScriptPortCommand::LabelDuplicates(args) => args.run(),
             ScriptPortCommand::ForgeInventory(cmd) => cmd.run(),
             ScriptPortCommand::CiDocsOnly(args) => args.run(),
@@ -692,8 +728,10 @@ pub(crate) enum MergePrCommand {
 
     /// Refuse a plain merge whose head has a required context that concluded
     /// red (#10688); hold (exit 3) on a missing/pending one.
-    /// `--allow-red-required <ctx>` overrides named contexts with an audit
-    /// comment. Exit 0 = clean/bypassed, 1 = refuse, 2 = forge unreadable.
+    /// `--allow-red-required <ctx>` overrides named red contexts and
+    /// `--allow-missing-required <ctx>` (#17273) overrides named missing/pending
+    /// contexts, each with an audit comment. Exit 0 = clean/bypassed, 1 = refuse,
+    /// 2 = forge unreadable.
     RequiredChecks(super::merge_pr_required_checks::RequiredChecksArgs),
 
     /// The pre-merge `loom:pr` review-signal guard (#7419): refuse a merge
@@ -735,6 +773,11 @@ pub(crate) enum MergePrCommand {
     /// nothing (#9686) — the read-only replay surface: groups, chain edges,
     /// and what the sequencing pass would apply this tick.
     SequencePlan(super::merge_pr_sequence::SequencePlanArgs),
+
+    /// List, as JSON, the aged bare `loom:sequenced` holds that outlived
+    /// their subject (#17035) — what Champion's operator digest renders.
+    /// Read-only; exit 1 when the open-PR listing fails.
+    AgedHolds(super::merge_pr_sequence::AgedHoldsArgs),
 
     /// Prepare a combined candidate PR from an eligible group of component
     /// PRs (#9688, contract ADR-0023): verify eligibility fresh, construct
@@ -1003,6 +1046,7 @@ impl MergePrCommand {
             MergePrCommand::HoldState(args) => args.run(),
             MergePrCommand::SequenceEval(args) => args.run(),
             MergePrCommand::SequencePlan(args) => args.run(),
+            MergePrCommand::AgedHolds(args) => args.run(),
             MergePrCommand::ConsolidatePrepare(args) => args.run(),
             MergePrCommand::ConsolidateAbort(args) => args.run(),
             MergePrCommand::ConsolidateReconcile(args) => args.run(),

@@ -400,7 +400,11 @@ fn is_issue_create(entity: &str, args: &[String]) -> bool {
     entity == "issue" && args.first().is_some_and(|a| a == "create")
 }
 
+mod passthrough_output;
+
 fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
+    use std::io::{IsTerminal, Write};
+
     decline_gitea(None);
 
     // #5047: `forge issue` is a byte-identical passthrough to `gh issue`, so
@@ -419,6 +423,37 @@ fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
         );
     }
 
+    // #16653: for non-interactive `issue create` / `pr create`, capture stdout
+    // and replay it verbatim so we observe the created item number for the
+    // attempt's `loom.output.*` telemetry. Interactive TTYs keep raw passthrough.
+    let capture_create = matches!(entity, "issue" | "pr")
+        && args.first().is_some_and(|a| a == "create")
+        && !std::io::stdout().is_terminal();
+    if capture_create {
+        let outcome = crate::gh_invocation::GhInvocation::new(
+            crate::gh_invocation::Operation::new("forge.passthrough"),
+            crate::gh_invocation::AccessIntent::Write,
+            crate::gh_invocation::GhTarget::None,
+            FORGE_CMD_TIMEOUT,
+        )
+        .args(std::iter::once(entity).chain(args.iter().map(String::as_str)))
+        .inherit_stdin()
+        .run();
+        match outcome {
+            CmdOutcome::Ran(out) => {
+                let _ = std::io::stdout().write_all(&out.stdout);
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().write_all(&out.stderr);
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    passthrough_output::record_simple(entity, args, Some(&stdout));
+                }
+                std::process::exit(out.status.code().unwrap_or(1));
+            }
+            CmdOutcome::Unavailable(u) => return Err(anyhow!("failed to exec gh: {u}")),
+        }
+    }
+
     // NOT migrated to the shared bounded runner (#7810 PR 2), deliberately.
     //
     // This is an exec-passthrough: `.status()` inherits stdin/stdout/stderr so
@@ -430,6 +465,7 @@ fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
     //
     // #10089: it is still a facade invocation (`.passthrough()` = inherited
     // stdio, no deadline) so the call is counted under `forge.passthrough`.
+    let before = passthrough_output::before_write(entity, args);
     let completion = crate::gh_invocation::GhInvocation::new(
         crate::gh_invocation::Operation::new("forge.passthrough"),
         crate::gh_invocation::AccessIntent::Write,
@@ -443,6 +479,10 @@ fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
     let crate::gh_invocation::GhCompletion::Passthrough(status) = completion else {
         return Err(anyhow!("failed to exec gh: unexpected captured completion"));
     };
+    if status.success() {
+        passthrough_output::record_simple(entity, args, None);
+    }
+    passthrough_output::record_changes(entity, args, before, status.success());
     std::process::exit(status.code().unwrap_or(1));
 }
 

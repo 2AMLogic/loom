@@ -23,10 +23,13 @@
 //! - [`repo_owned`]: Ownership boundary for the reinstall clean sweep (#5971)
 //! - [`payload`]: The install payload embedded in this binary, and the resync
 //!   that diffs and applies it (#10717)
+//! - [`linked`]: Linked install mode (#16399): the host version tree with its
+//!   channels, and the consumer that commits symlinks into one
 
 mod file_ops;
 pub(crate) mod git;
 pub(crate) mod hook_wiring;
+pub(crate) mod linked;
 pub mod payload;
 mod post_init;
 mod repo_owned;
@@ -43,7 +46,7 @@ use serde_json::Value;
 
 use file_ops::{clean_managed_dir, copy_dir_with_report, verify_copied_files, TemplateContext};
 use post_init::{find_overbroad_loom_patterns, generate_manifest, write_install_metadata};
-use repo_owned::OwnershipBoundary;
+use repo_owned::{migrate_repo_owned_to_project, OwnershipBoundary};
 use retired::cleanup_retired_files;
 use scaffolding::setup_repository_scaffolding;
 
@@ -91,6 +94,9 @@ pub struct InitReport {
     /// sweep left alone because the repo declared them repo-owned by pinning
     /// them in `.loom/resync-ignore` (issue #5971).
     pub preserved_repo_owned: Vec<String>,
+    /// Pinned payload files whose installed bytes differed from the shipped
+    /// content written on reinstall (issue #16917).
+    pub discarded_pin_edits: Vec<String>,
     /// Files inside a managed `.loom/` directory that the reinstall clean
     /// sweep left alone because nothing attributes them to Loom: the current
     /// `defaults/` tree does not ship them and the previous install's
@@ -98,6 +104,20 @@ pub struct InitReport {
     /// the operator can decide — pin them in `.loom/resync-ignore` to make the
     /// intent explicit, or delete them by hand.
     pub preserved_unmanaged: Vec<String>,
+    /// Repo-owned files moved out of `.loom/hooks/` and `.loom/roles/` into
+    /// the consumer-owned `.loom-project/` (issue #16396), as
+    /// `<from> -> <to>`. A managed directory cannot be a link while it holds
+    /// the repo's own files, and the resolvers read the new location first.
+    pub migrated_repo_owned: Vec<String>,
+    /// Migrations that found a DIFFERENT file already at the new location
+    /// (issue #16396): both copies were kept and nothing was overwritten.
+    /// Same `<from> -> <to>` form as [`InitReport::migrated_repo_owned`].
+    pub migration_conflicts: Vec<String>,
+    /// Repo-owned files deliberately left at their legacy path (issue #16396)
+    /// because something is wired to that exact path: a pin in
+    /// `.loom/resync-ignore`, or a `.claude/settings*.json` command naming it.
+    /// Each entry is `<from> -> <to>: <why>`.
+    pub migration_kept: Vec<String>,
     /// Managed directories (workspace-relative, e.g. `.loom/scripts`) that
     /// are symlinks — linked install mode (#16390) — and were therefore
     /// neither cleaned, copied, chmod'ed, verified nor removed through. Live
@@ -231,6 +251,22 @@ pub fn initialize_workspace_with_mode(
         return Ok(report);
     }
 
+    // A linked consumer holds no payload to copy: its Loom files are the host
+    // install's, behind the symlinks its marker records (linked install mode,
+    // #16399). Copying in beside those links would leave a consumer half
+    // linked and half copied, and stamping copy-mode metadata over its marker
+    // would hide the links from every later pass. A plain init therefore
+    // leaves it alone; `--force` is the switch back to a copy install — the
+    // links go, and only the links — and the copy flow below does the rest.
+    if let Some(linked) = linked::consumer::linked_consumer(workspace) {
+        if !force {
+            return Err(linked::consumer::refuse_copy(workspace, &linked));
+        }
+        report
+            .removed
+            .extend(linked::consumer::unlink(workspace, &linked)?);
+    }
+
     // Resolve defaults path (development mode or bundled resource)
     let defaults = resolve_defaults_path(defaults_path)?;
     let is_reinstall = loom_path.exists();
@@ -252,6 +288,18 @@ pub fn initialize_workspace_with_mode(
     // not by `install_payload_files` below — that step is also what a daemon
     // resync runs, and it overwrites wholesale. See `install_config_dir_files`.
     install_config_dir_files(&defaults, &loom_path, &mut report)?;
+
+    // Repo-owned files leave the managed directories BEFORE the sync below
+    // (issue #16396): `.loom/hooks/post-worktree.sh` and a custom role have
+    // their home in the consumer-owned `.loom-project/`, which a linked
+    // install never replaces. Runs here, in `init`, and not inside
+    // `install_payload_files`: the daemon's resync stages and diffs only the
+    // `.loom/` roots, so a move performed there would delete the legacy file
+    // and never land the new one. The ownership record is read before
+    // `write_install_metadata` replaces it with a stub, as the sync below
+    // does for its own clean sweep.
+    migrate_repo_owned_files(workspace, &defaults, &mut report)?;
+
     // The Loom payload proper: every file this step writes is a verbatim
     // function of `defaults/` and the previous install's ownership record.
     // `payload::materialize_payload` (#10717) runs this same step into a
@@ -312,6 +360,63 @@ pub fn initialize_workspace_with_mode(
     Ok(report)
 }
 
+/// Move the repo-owned files out of the managed directories and record it
+/// (issue #16396) — see [`repo_owned::migrate_repo_owned_to_project`] for the
+/// rule. A moved file is reported under `migrated_repo_owned`; a file that
+/// found a differing copy already at the new location under
+/// `migration_conflicts`; and one left in place because a pin or a
+/// `.claude/settings*.json` command is wired to that path under
+/// `migration_kept`, with the reason, so the repo can move it by hand.
+fn migrate_repo_owned_files(
+    workspace: &Path,
+    defaults: &Path,
+    report: &mut InitReport,
+) -> Result<(), String> {
+    use repo_owned::Migrated;
+    let ownership = OwnershipBoundary::load(workspace);
+    for migration in migrate_repo_owned_to_project(workspace, defaults, &ownership)? {
+        let entry = format!("{} -> {}", migration.from, migration.to);
+        match migration.outcome {
+            Migrated::Moved | Migrated::Deduplicated => report.migrated_repo_owned.push(entry),
+            Migrated::Conflict => report.migration_conflicts.push(entry),
+            Migrated::KeptIgnoredSource => {
+                report
+                    .migration_kept
+                    .push(format!("{entry}: Git ignores the source"));
+            }
+            Migrated::KeptIgnoredDestination => {
+                report
+                    .migration_kept
+                    .push(format!("{entry}: Git ignores the destination"));
+            }
+            Migrated::KeptLayout => {
+                report
+                    .migration_kept
+                    .push(format!("{entry}: kept the relative layout under .loom"));
+            }
+            Migrated::KeptMarkdown(references) => {
+                report
+                    .migration_kept
+                    .push(format!("{entry}: check Markdown links before moving: {references}"));
+            }
+            Migrated::KeptRegistered => {
+                report.migration_kept.push(format!(
+                    "{entry}: registered by a Claude slash command or a repository symlink"
+                ));
+            }
+            kept @ (Migrated::KeptPinned | Migrated::KeptReferenced) => {
+                let why = if kept == Migrated::KeptPinned {
+                    "pinned in .loom/resync-ignore"
+                } else {
+                    "named by a command in .claude/settings.json"
+                };
+                report.migration_kept.push(format!("{entry}: {why}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Install the Loom payload files into `loom_path` (`<workspace>/.loom`): the
 /// README, the rate card, the managed directories and the `defaults/.loom/`
 /// walk, then the executable bits.
@@ -321,7 +426,10 @@ pub fn initialize_workspace_with_mode(
 /// learn what this binary would install, so the two can never drift apart.
 /// Consumer configuration (`config.json`, and the `config/` directory that
 /// [`install_config_dir_files`] installs) and the template-substituted
-/// scaffolding are deliberately not part of it.
+/// and `install_config_dir_files`) and the template-substituted
+/// scaffolding are deliberately not part of it. In linked install mode the
+/// consumer-owned half runs the same helpers after the payload directories
+/// have become symlinks (`linked::consumer`, #16399).
 fn install_payload_files(
     workspace: &Path,
     defaults: &Path,
@@ -329,7 +437,17 @@ fn install_payload_files(
     is_reinstall: bool,
     report: &mut InitReport,
 ) -> Result<(), String> {
-    copy_single_file(defaults, loom_path, ".loom-README.md", ".loom/README.md", report)?;
+    // Read ownership evidence before writing any payload. The metadata stub
+    // written later has an empty `installed_files` list.
+    let ownership = OwnershipBoundary::load(workspace);
+    copy_single_file(
+        defaults,
+        loom_path,
+        ".loom-README.md",
+        ".loom/README.md",
+        &ownership,
+        report,
+    )?;
 
     // `.loom/pricing.json` (#8177): the model rate card
     // `activity::pricing_card` loads at runtime, so a vendor price change can
@@ -345,13 +463,14 @@ fn install_payload_files(
     // A repo that somehow ends up without it is not broken: loom-daemon falls
     // back to the rate card compiled into the binary and logs the fallback at
     // warn level.
-    copy_single_file(defaults, loom_path, "pricing.json", ".loom/pricing.json", report)?;
-
-    // Ownership evidence for the reinstall clean sweep (issue #5971). Read
-    // BEFORE any sync, because `write_install_metadata` below overwrites
-    // `.loom/install-metadata.json` with a stub whose `installed_files` is
-    // empty — reading it later would discard the previous install's record.
-    let ownership = OwnershipBoundary::load(workspace);
+    copy_single_file(
+        defaults,
+        loom_path,
+        "pricing.json",
+        ".loom/pricing.json",
+        &ownership,
+        report,
+    )?;
 
     // Sync managed directories (clean stale Loom-owned files on reinstall,
     // then copy fresh; repo-owned content is preserved and reported)
@@ -426,6 +545,7 @@ fn copy_single_file(
     loom_path: &Path,
     src_name: &str,
     report_name: &str,
+    ownership: &OwnershipBoundary,
     report: &mut InitReport,
 ) -> Result<(), String> {
     let src = defaults.join(src_name);
@@ -434,7 +554,11 @@ fn copy_single_file(
     let dst = loom_path.join(dst_name);
     if src.exists() {
         let existed = dst.exists();
+        let discarded_pin_edit = ownership.discarded_pin_edit(report_name, &dst, &src);
         fs::copy(&src, &dst).map_err(|e| format!("Failed to copy {src_name}: {e}"))?;
+        if discarded_pin_edit {
+            report.discarded_pin_edits.push(report_name.to_string());
+        }
         if existed {
             report.updated.push(report_name.to_string());
         } else {
@@ -969,7 +1093,7 @@ const LOOM_TREE_SCAFFOLDED_FILES: &[&str] = &["CLAUDE.md", "AGENTS.md"];
 /// `scripts/install/manifest.sh::_emit_installed_files_manifest`. Keeping the
 /// two in step is what lets the copy walk and the manifest walk be compared as
 /// sets (issue #9123); a name excluded here must be excluded there.
-fn is_transient_artifact(name: &str) -> bool {
+pub(crate) fn is_transient_artifact(name: &str) -> bool {
     name == ".DS_Store" || name.ends_with(".log") || name.ends_with(".sock")
 }
 
@@ -1076,7 +1200,7 @@ fn sync_loom_payload_tree_with(
             sync_managed_dir(&src_root, loom_path, &name, is_reinstall, ownership, report)?;
         } else if !scaffolded.contains(&name.as_str()) {
             let rel = format!(".loom/{name}");
-            copy_single_file(defaults, loom_path, &rel, &rel, report)?;
+            copy_single_file(defaults, loom_path, &rel, &rel, ownership, report)?;
         }
     }
 

@@ -356,8 +356,10 @@ impl RoleToolPolicy {
     }
 
     /// The candidate role-JSON paths, in `spawn-claude.sh`'s order:
-    /// `<workspace>/.loom/roles/<role>.json`, then each `roles_dir` sibling
-    /// (`<dir>/<role>.json`) the caller supplied.
+    /// `<workspace>/.loom-project/roles/<role>.json`, then
+    /// `<workspace>/.loom/roles/<role>.json` (consumer-owned first, issue
+    /// #16396), then each `roles_dir` sibling (`<dir>/<role>.json`) the
+    /// caller supplied.
     #[must_use]
     pub fn candidate_paths(
         role: &str,
@@ -365,9 +367,9 @@ impl RoleToolPolicy {
         roles_dirs: &[PathBuf],
     ) -> Vec<PathBuf> {
         let file = format!("{role}.json");
-        let mut out = Vec::with_capacity(1 + roles_dirs.len());
+        let mut out = Vec::with_capacity(2 + roles_dirs.len());
         if let Some(ws) = workspace {
-            out.push(ws.join(".loom").join("roles").join(&file));
+            out.extend(crate::runtime_admission::role_file_candidates(ws, &file));
         }
         out.extend(roles_dirs.iter().map(|d| d.join(&file)));
         out

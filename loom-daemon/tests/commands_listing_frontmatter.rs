@@ -116,7 +116,6 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     "comment-body-literal-path",
     "judge-ci-red",
     "orphan-stack-replacement",
-    "probe-protocol",
     "resync-pr-upstream-defects",
 ];
 

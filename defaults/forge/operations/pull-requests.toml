@@ -46,6 +46,9 @@ unknowns = [
   "the #6074 adoption path: create-pr.sh must treat an already-open PR for the same head as success, which needs a reliable head-branch lookup, not an error-string match",
 ]
 [[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/cli/guide_docs_pr.rs"
+[[operation.callers]]
 kind = "script"
 path = "defaults/scripts/create-pr.sh"
 
@@ -83,6 +86,9 @@ unknowns = [
   "an inconclusive read must stay distinguishable from `confirmed no PR` — #7863 regressed exactly by collapsing those two, and the open-PR leg of `forge check-claim` is a claim guard",
 ]
 notes = "This is the OPEN_PR leg of the pre-claim guard: a false negative duplicates in-flight work."
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/cli/guide_docs_pr.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/forge_check_open_pr.rs"
@@ -168,6 +174,9 @@ caller_integration = "partial"
 notes = "ETag'd REST pages (#10349); an unchanged repo answers with free 304s. A truncated listing is a completeness bug, not a display one. Since #10514 it is also leg 0 of both open-linked-PR probes (body linking phrase or feature/issue-N head); the closes-graph is only their fallback."
 [[operation.callers]]
 kind = "rust"
+path = "loom-daemon/src/cli/guide_docs_pr.rs"
+[[operation.callers]]
+kind = "rust"
 path = "loom-daemon/src/forge_pull_listing.rs"
 [[operation.callers]]
 kind = "rust"
@@ -175,6 +184,9 @@ path = "loom-daemon/src/worktree_ops/linked_pr_listing.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/pr_planning/listing.rs"
+[[operation.callers]]
+kind = "script"
+path = "defaults/scripts/hermit-backlog-candidates.sh"
 
 [[operation]]
 id = "pr.view-state"
@@ -241,6 +253,9 @@ path = "loom-daemon/src/forge_pull_listing.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/forge_grant_widening.rs"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/claim_reconciliation/merge_sequence_aged.rs"
 
 # --- diff-commits-checkout ---------------------------------------------------
 
@@ -355,6 +370,9 @@ path = "defaults/scripts/blame-issue.sh"
 [[operation.callers]]
 kind = "script"
 path = "scripts/ci-image-inputs.sh"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/claim_reconciliation/merge_sequence_aged.rs"
 
 [[operation]]
 id = "git.fetch-branch"
@@ -594,6 +612,9 @@ unknowns = [
   "negative and quoted text handling: a body saying `this does NOT close #N` or quoting `Closes #N` inside a code fence must not produce a closing edge",
 ]
 notes = "`Part of #N` vs `Closes #N` is how a multi-PR landing keeps its parent issue open; a provider that cannot express the distinction forces the body-parsing fallback to become primary."
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/cli/guide_docs_pr.rs"
 [[operation.callers]]
 kind = "script"
 path = "defaults/scripts/lib/forge-helpers.sh"

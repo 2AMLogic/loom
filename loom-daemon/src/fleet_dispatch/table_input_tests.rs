@@ -28,6 +28,7 @@ fn hb(host: &str) -> HeartbeatRequest {
         free_slots: 8,
         roles_ok: ROLES.iter().map(|r| (*r).to_string()).collect(),
         codex_holds: None,
+        codex_releases: None,
     }
 }
 

@@ -291,15 +291,13 @@ jobs:
       - uses: taiki-e/install-action@45fceba0fc176f41d2aee1ca9d6598ba628eea62 # cargo-deny
         with:
           tool: cargo-deny
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "24"
       # deny.toml has existed since the repo's early days and NO job has ever
       # run it (confirmed in the #9065 supply-chain audit, 2026-09-26). Three
       # separate steps (`bans`, `licenses`, `sources`) rather than one
       # `cargo deny check`, so failures cannot hide behind each other and the
-      # tracking issue's excerpt names which check went red. Scheduled Rust
-      # advisory scanning moved to the central fleet check (2AMLogic/2am#9189).
+      # tracking issue's excerpt names which check went red. Scheduled
+      # dependency-advisory scanning (Rust and npm) is Dependabot
+      # (2AMLogic/2am#9189).
       - name: cargo-deny -- bans
         if: ${{ !cancelled() }}
         run: cargo deny check bans
@@ -309,25 +307,6 @@ jobs:
       - name: cargo-deny -- sources
         if: ${{ !cancelled() }}
         run: cargo deny check sources
-      - name: npm audit (every lockfile)
-        if: ${{ !cancelled() }}
-        # Every package-lock.json in the tree, found rather than hand-listed --
-        # a fourth Node package added next month is covered the day it lands.
-        # --audit-level=high: low/moderate transitive advisories in dev-only
-        # tooling are noise at daily cadence; high and critical are not.
-        run: |
-          set -euo pipefail
-          rc=0
-          while IFS= read -r lock; do
-            dir="$(dirname "$lock")"
-            echo "::group::npm audit -- $dir"
-            if ! npm audit --audit-level=high --prefix "$dir"; then
-              echo "::error::npm audit reported a high or critical advisory in $dir"
-              rc=1
-            fi
-            echo "::endgroup::"
-          done < <(git ls-files '*package-lock.json')
-          exit "$rc"
       - name: Every pinned action SHA still resolves
         if: ${{ !cancelled() }}
         env:
@@ -716,9 +695,9 @@ jobs:
         run: cargo test -p loom-daemon --test session_exec_docker -- --ignored --nocapture
       - name: Verify account-private clones and exclusive jobs with Docker fixtures
         if: ${{ !cancelled() }}
-        # Builds a small ubuntu:24.04 fixture image (apt from archive.ubuntu.com);
-        # capped so a mirror stall fails here, not at the 30-min job limit (#10822).
-        timeout-minutes: 10
+        # Within the 60-minute job limit, this step's timeout covers staging,
+        # compilation, image preparation, the full fixture suite, and cleanup.
+        timeout-minutes: 20
         # Owner-only synthetic profiles must belong to the session image's UID.
         # Build as runner; execute only this fixture as UID 1000 with Docker access.
         # Stage public inputs outside the runner's owner-only home. Account

@@ -211,37 +211,58 @@ fn calibration_reports_incomplete_records_alongside_valid_releases() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("PR #170: merge commit unreadable"));
 }
 
+const RATIFICATION: &[&str] = &[
+    "champion-hold",
+    "ratification",
+    "--pr",
+    "12",
+    "--repo",
+    "acme/role-probe",
+];
+
 #[test]
 fn ratification_walks_files_and_trusted_comments_and_refuses_partial_listings() {
-    const ARGV: &[&str] = &[
-        "champion-hold",
-        "ratification",
-        "--pr",
-        "12",
-        "--repo",
-        "acme/role-probe",
-    ];
     const WALK: &[(&str, &str)] = &[("LOOM_GH_PAGE_WALK", "1")];
+    const NOTICE: &str =
+        "<!-- champion:ratification-hold -->\n<!-- champion:hold-state head=abc -->";
     compare(|f, bin| {
-        f.set("paginated-ratification", "");
-        let legacy = f.call(bin, ARGV, &[]);
-        let walked = f.call(bin, ARGV, WALK);
-        assert_eq!(walked, legacy);
+        f.set("paginated-ratification", NOTICE);
+        let refresh = f.call(bin, RATIFICATION, WALK);
+        assert!(refresh.status.success(), "{refresh:?}");
+        let stdout = String::from_utf8_lossy(&refresh.stdout);
+        assert!(
+            stdout.contains("verdict=hold action=hold") && stdout.contains(" held=true "),
+            "{stdout}"
+        );
+        assert!(stdout.contains(" ee=- market=- "), "{stdout}");
+        let stamp = stdout
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix("reviews="))
+            .unwrap();
+
+        f.set(
+            "paginated-ratification",
+            &format!("{NOTICE}\n<!-- champion:ratification-reviews {stamp} -->"),
+        );
+        let paginated = f.call(bin, RATIFICATION, &[]);
+        f.set("calls", "");
+        let walked = f.call(bin, RATIFICATION, WALK);
+        assert_eq!(walked, paginated);
         assert!(walked.status.success(), "{walked:?}");
         let stdout = String::from_utf8_lossy(&walked.stdout);
-        assert!(stdout.contains("verdict=hold action=stands"));
+        assert!(stdout.contains("verdict=hold action=stands"), "{stdout}");
         assert!(stdout.contains("files=spec/workflow.md"));
         let calls = f.get("calls");
         for endpoint in ["pulls/12/files", "issues/12/comments"] {
             assert!(calls.contains(&format!("{endpoint}?per_page=100&page=2")), "{calls}");
         }
-        let mut outputs = vec![walked];
+        let mut outputs = vec![refresh, walked];
         for (failure, diagnostic) in [
             ("fail-files", "file list"),
             ("fail-comments", "trusted comments"),
         ] {
             f.set(failure, "");
-            let out = f.call(bin, ARGV, WALK);
+            let out = f.call(bin, RATIFICATION, WALK);
             assert_eq!(out.status.code(), Some(3), "{out:?}");
             assert!(out.stdout.is_empty());
             assert!(String::from_utf8_lossy(&out.stderr).contains(diagnostic), "{out:?}");
@@ -250,6 +271,67 @@ fn ratification_walks_files_and_trusted_comments_and_refuses_partial_listings() 
         }
         outputs
     });
+}
+
+#[test]
+fn ratification_reads_authors_only_for_a_pending_doctor_handoff() {
+    use serde_json::json;
+    let f = Forge::new();
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let hold =
+        format!("<!-- champion:ratification-hold -->\n<!-- champion:hold-state head={head} -->");
+    let released = format!("<!-- champion:ratification-release-respected -->\n<!-- champion:hold-state head={head} -->");
+    let routed = format!("{released}\n<!-- champion:ratification-doctor head={head} -->");
+    let rejection = format!("<!-- RATIFY-KEY: ee verdict=request-changes block=acme/role-probe#12 sha={head} reviewer=ratification-ee date=2026-12-03T12:00:00Z -->");
+
+    let tick = |declares: bool, history: &[&str], commit_count: u64| {
+        let comments: Vec<_> = history
+            .iter()
+            .enumerate()
+            .map(|(id, body)| {
+                json!({
+                    "id": id + 1, "body": body, "user": {"login": "maintainer"},
+                    "author_association": "OWNER", "created_at": "2026-12-03T12:00:00Z",
+                    "html_url": format!("https://example/pull/12#issuecomment-{}", id + 1),
+                })
+            })
+            .collect();
+        let responses = json!({
+            "pulls/12": {"head": {"sha": head}, "base": {"repo": {"full_name": "acme/role-probe"}},
+                         "user": {"login": "author"}, "commits": commit_count},
+            "pulls/12/files": [{"filename": "spec/workflow.md", "status": "modified"}],
+            "contents/spec/workflow.md": if declares { "Ratified only by the operator." } else { "Draft." },
+            "issues/12/comments": comments,
+            "pulls/12/commits": [{"author": {"login": "author"}}],
+        });
+        f.set("api-responses", &responses.to_string());
+        f.set("calls", "");
+        f.call(DAEMON, RATIFICATION, &[])
+    };
+    let assert_action = |out: &Output, action: &str| {
+        assert!(out.status.success(), "{action}: {out:?}");
+        let line = String::from_utf8_lossy(&out.stdout);
+        assert!(line.contains(&format!(" action={action} ")), "{line}");
+        assert!(line.contains(" ee=request-changes "), "{line}");
+    };
+    let standing = [hold.as_str(), rejection.as_str()];
+    for (declares, history, action) in [
+        (true, &[hold.as_str(), &rejection, "clear the hold"][..], "release"),
+        (true, &[rejection.as_str(), &released], "none"),
+        (true, &[rejection.as_str(), &routed], "routed"),
+        (false, &[rejection.as_str()][..], "none"),
+        (false, standing.as_slice(), "clear"),
+    ] {
+        assert_action(&tick(declares, history, 251), action);
+        assert!(!f.get("calls").contains("/pulls/12/commits"), "{action}");
+    }
+
+    assert_action(&tick(true, &standing, 1), "doctor");
+    assert!(f.get("calls").contains("/pulls/12/commits"));
+    let refused = tick(true, &standing, 251);
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("author set could not be read"));
 }
 
 #[test]
@@ -376,28 +458,39 @@ fn local_override_conflicting_with_fleet_config_refuses_workflow_writes() {
     fs::create_dir(f.root().join(".loom-local")).unwrap();
     f.set(".loom-local/fleet-repo.json", r#"{"mode":"fleet"}"#);
     f.set(".loom-local/local.json", r#"{"mode":"session"}"#);
-    for argv in [CURATE, NOTIFY] {
-        let out = f.call(TOOLS, argv, &[]);
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("conflicting"), "{out:?}");
-        assert!(!f.root().join("calls").exists());
+    // #15254: the `loom-daemon` entry refuses the conflict exactly as the
+    // tools entry does; only an unset mode differs between them.
+    for bin in [TOOLS, DAEMON] {
+        for argv in [CURATE, NOTIFY] {
+            let out = f.call(bin, argv, &[]);
+            assert!(!out.status.success(), "{bin}: {out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("conflicting"), "{out:?}");
+            assert!(!f.root().join("calls").exists());
+        }
     }
 }
 
 /// #15260: the workflow gate resolves the route once per invocation, so the
-/// `LOOM_MODE`-vs-config disagreement note is printed once, not once per call.
+/// `LOOM_MODE`-vs-config disagreement note is printed once, not once per call
+/// — from either binary (#15254).
 #[test]
 fn notify_cleared_blockers_reports_mode_disagreement_once() {
-    for dry_run in [false, true] {
-        let f = Forge::new();
-        fs::create_dir(f.root().join(".loom-local")).unwrap();
-        f.set(".loom-local/local.json", r#"{"mode":"local-daemon"}"#);
-        let mut argv = NOTIFY.to_vec();
-        if dry_run {
-            argv.push("--dry-run");
+    for bin in [TOOLS, DAEMON] {
+        for dry_run in [false, true] {
+            let f = Forge::new();
+            fs::create_dir(f.root().join(".loom-local")).unwrap();
+            f.set(".loom-local/local.json", r#"{"mode":"local-daemon"}"#);
+            let mut argv = NOTIFY.to_vec();
+            if dry_run {
+                argv.push("--dry-run");
+            }
+            let out = f.call(bin, &argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.matches("LOOM_MODE wins").count(),
+                1,
+                "{bin} dry_run={dry_run}: {out:?}"
+            );
         }
-        let out = f.call(TOOLS, &argv, &[]);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(stderr.matches("LOOM_MODE wins").count(), 1, "dry_run={dry_run}: {out:?}");
     }
 }

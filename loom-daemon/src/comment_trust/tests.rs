@@ -258,6 +258,10 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // gh_lifecycle.rs`) filters through `TrustPolicy::for_root` before
         // `extract_latest_verdict_sha` sees a body.
         ("forge_merge_queue/lifecycle_tests.rs", "test fixture"),
+        // #16590: fixture only. Builds a canned verdict-marker body per trusted
+        // issuer to prove the grant and verdict readers follow the target
+        // checkout's comment policy; it reads no forge comments itself.
+        ("forge_merge_queue/authz_tests.rs", "test fixture"),
         // #10156: fixture only. Feeds a human comment carrying a verdict marker
         // through the real `COMMENTS_JQ` to prove the hold's fingerprint filter
         // excludes only its own marker; it reads no forge comments.
@@ -275,6 +279,11 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // sole caller (`PullMarkers::from_trusted`) passes `TrustedComments::bodies()`.
         // It fetches nothing itself.
         ("champion_hold.rs", "parses already-filtered bodies"),
+        // Step discovery, Doctor planning, and held handback all apply
+        // TrustPolicy before passing comment bodies to the thrash detector.
+        ("champion_hold/review_thrash.rs", "parses already-filtered bodies"),
+        ("champion_hold/review_thrash/tests.rs", "test fixture"),
+        ("step_dispatch/review_thrash_tests.rs", "test fixture"),
         // #13517: `--release-hold` eligibility. `evaluate` takes comment bodies on
         // stdin from `merge-pr.sh`'s `_trusted_pr_comments` (trust-filtered; Gitea
         // reads as absent, so it refuses). It fetches nothing itself.

@@ -101,6 +101,7 @@ use crate::telemetry::{
     RepoVisibility, RoleTickActions, RoleTickOutcomeRecord, RoleTickResult, TelemetryEnvelope,
     TelemetryRecord,
 };
+use crate::usage_source::UsageSource;
 
 /// How far outside a tick's `[started_at, ended_at]` window a transcript's
 /// mtime may fall and still be attributed to it.
@@ -275,6 +276,33 @@ pub struct LaunchOutput {
     /// the invocation's region only — a launch on the static path writes no
     /// marker, so the whole per-role log's last one was an earlier tick's.
     pub(crate) metered_backstop: bool,
+    /// Only Agy and Pi use the launch stream itself as their usage store.
+    stream_usage: Option<InvocationUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InvocationUsage {
+    Agy(Option<Vec<ModelUsageTotals>>),
+    Pi(Vec<crate::pi_usage::PiMessageUsage>),
+}
+
+impl InvocationUsage {
+    fn rows(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<ModelUsageTotals>, UsageMissing> {
+        match self {
+            Self::Agy(rows) => rows.clone(),
+            Self::Pi(messages) => crate::pi_usage::fold_messages(
+                messages
+                    .iter()
+                    .filter(|msg| start <= msg.at && msg.at <= end)
+                    .cloned(),
+            ),
+        }
+        .ok_or(UsageMissing::NoAttributableUsage)
+    }
 }
 
 impl LaunchOutput {
@@ -288,12 +316,29 @@ impl LaunchOutput {
         let region = crate::usage_source::invocation_region(output)
             .collect::<Vec<_>>()
             .join("\n");
+        let launch = crate::launch_record::last_launch_runtime(&region);
+        let resolved_runtime = crate::launch_record::last_resolved_runtime(&region);
+        let runtime = crate::usage_source::resolved_usage_runtime(
+            launch.as_ref().map(|record| record.runtime.as_str()),
+            resolved_runtime.clone(),
+        );
+        let stream_usage = match UsageSource::for_runtime(runtime.as_deref()) {
+            UsageSource::AgyLaunchStream => Some(InvocationUsage::Agy(
+                crate::agy_usage::results_in_stream(output)
+                    .and_then(crate::agy_usage::fold_launches),
+            )),
+            UsageSource::PiLaunchStream => {
+                Some(InvocationUsage::Pi(crate::pi_usage::messages_in_stream(output, None)))
+            }
+            _ => None,
+        };
         Self {
             codex_session_id: crate::usage_source::role_tick_codex_session_id(output),
             opencode_session_ids: crate::usage_source::native_session_ids(&region).opencode,
             evidence: crate::usage_source::SessionEvidence::of(Some(&region)),
-            launch: crate::launch_record::last_launch_runtime(&region),
-            resolved_runtime: crate::launch_record::last_resolved_runtime(&region),
+            launch,
+            resolved_runtime,
+            stream_usage,
             metered_backstop: region_records_metered_backstop(&region),
         }
     }
@@ -643,13 +688,8 @@ fn emit_tick(
 /// `/loom:judgement` command that does not exist today but might.
 #[must_use]
 pub fn head_names_role(head: &str, role: &str) -> bool {
-    const NAME_OPEN: &str = "<command-name>/loom:";
-    let Some(at) = head.find(NAME_OPEN) else {
-        return false;
-    };
-    let rest = &head[at + NAME_OPEN.len()..];
-    let name = rest.split('<').next().unwrap_or("").trim();
-    name.eq_ignore_ascii_case(role)
+    crate::transcript_tokens::extract_loom_invocation(head)
+        .is_some_and(|(name, _)| name.eq_ignore_ascii_case(role))
 }
 
 /// Whether `path`'s mtime falls inside `[started_at - slack, ended_at + slack]`.
@@ -1088,6 +1128,58 @@ fn untraced_label(tick: &RoleTickTelemetry) -> String {
     }
 }
 
+/// #16938: one `loom.runtime.finish` span per OpenCode session a step's own
+/// dispatch region names — its final assistant message's finish reason and
+/// reasoning tokens, and what its text said about the outcome line — under
+/// the step's root, so a `no-outcome-line` close splits by cause from the
+/// trace alone. A step on any other runtime, a role tick (which reads its own
+/// invocation, not a dispatch region) or a step whose own log could not be
+/// read journals nothing. With no resolvable trace there is nowhere to hang
+/// the spans, so the daemon warns, naming the run.
+fn journal_step_finish(
+    tick: &RoleTickTelemetry,
+    step_log: Option<&(String, String)>,
+    source: crate::usage_source::UsageSource,
+    runtime: Option<&str>,
+    trace: Option<&crate::observability::lifecycle::RoleTrace>,
+) {
+    if source != crate::usage_source::UsageSource::OpenCodeSessionDb {
+        return;
+    }
+    let Some((_, region)) = step_log else {
+        return;
+    };
+    // The step's own outcome-line test: its role name and item, as
+    // `capture::read_outcome_line` matches a line against them. A Champion
+    // step writes `CHAMPION-STEP` and never a `LOOM_STEP_OUTCOME` line, so
+    // it is asked nothing about one.
+    let outcome = tick
+        .step_item
+        .filter(|_| tick.role != "champion")
+        .map(|(item, _)| (tick.role.as_str(), item));
+    let attempts = crate::opencode_finish::attempts(region, outcome);
+    if attempts.is_empty() {
+        return;
+    }
+    match trace {
+        Some(trace) => crate::opencode_finish::journal_step(
+            &tick.root,
+            trace,
+            &tick.role,
+            tick.ended_at,
+            runtime,
+            &attempts,
+        ),
+        None => log::warn!(
+            "role_tick_telemetry: {} {} named {} OpenCode session(s) and the run has no \
+             resolvable trace to journal their finish spans on (#16938)",
+            tick.role,
+            untraced_label(tick),
+            attempts.len()
+        ),
+    }
+}
+
 /// Append one `role_tick.outcome` envelope for `tick` to the role-tick
 /// journal under its workspace root.
 ///
@@ -1212,15 +1304,23 @@ fn emit_correlated(
                 return (None, Some(UsageMissing::NoStepLog));
             }
             let log = tick.step_log.as_deref().unwrap_or(&role_log);
-            return match crate::usage_source::native_close_usage(
-                usage_runtime_name.as_deref(),
-                &tick.root,
-                tick.step_item,
-                log,
-                Some((tick.started_at, tick.ended_at)),
-                &session_ids,
-                evidence,
-            ) {
+            let usage = match (tick.step_log.as_ref(), source) {
+                (None, UsageSource::AgyLaunchStream | UsageSource::PiLaunchStream) => output
+                    .stream_usage
+                    .as_ref()
+                    .ok_or(UsageMissing::StoreUnreadable)
+                    .and_then(|stream| stream.rows(tick.started_at, tick.ended_at)),
+                _ => crate::usage_source::native_close_usage(
+                    usage_runtime_name.as_deref(),
+                    &tick.root,
+                    tick.step_item,
+                    log,
+                    Some((tick.started_at, tick.ended_at)),
+                    &session_ids,
+                    evidence,
+                ),
+            };
+            return match usage {
                 // Native stores expose model totals, not Claude actions. No
                 // reader returns an empty row set (#15911), but a spawned run
                 // that read one still says so rather than journal nothing.
@@ -1349,6 +1449,15 @@ fn emit_correlated(
         ),
         (_, None, None) => {}
     }
+    // #16938: an OpenCode step's sessions, each with its final assistant
+    // message, under the step's root — independent of whether usage was read.
+    journal_step_finish(
+        tick,
+        step_log.as_ref(),
+        source,
+        usage_runtime_name.as_deref(),
+        usage_trace.as_ref(),
+    );
     // #9231: the tick's terminal transition, mirroring
     // `runtime_usage::finish_sweep` — the usage spans above, then the close of
     // the join entry `lifecycle::role_invocation` opened at dispatch.

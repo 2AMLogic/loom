@@ -104,6 +104,9 @@ path = "loom-daemon/src/work_finder/main_red_autofile.rs"
 [[operation.callers]]
 kind = "script"
 path = "scripts/version-bump-notify-failure.sh"
+[[operation.callers]]
+kind = "script"
+path = "defaults/scripts/hermit-backlog-candidates.sh"
 
 [[operation]]
 id = "issue.view-state"
@@ -445,6 +448,9 @@ unknowns = [
 ]
 notes = "Comments carry leases, verdicts and trusted workflow records — not just prose. Loom's Judge publishes verdicts as comments by design."
 [[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/cli/guide_docs_pr.rs"
+[[operation.callers]]
 kind = "script"
 path = "defaults/scripts/post-verdict.sh"
 [[operation.callers]]
@@ -537,6 +543,9 @@ path = "loom-daemon/src/claim_reconciliation/curating_reclaim.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/forge_pull_listing.rs"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/claim_reconciliation/merge_sequence_aged.rs"
 
 [[operation]]
 id = "comment.edit-delete"
@@ -621,6 +630,9 @@ path = "loom-daemon/src/intake_reconcile/demote.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/merge_pr/post_merge_bookkeeping.rs"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/claim_reconciliation/merge_sequence_aged.rs"
 
 # --- epics-relationships -----------------------------------------------------
 

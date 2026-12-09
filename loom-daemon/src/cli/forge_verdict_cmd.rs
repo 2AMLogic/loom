@@ -7,6 +7,7 @@
 use std::path::Path;
 
 use crate::claim_reconciliation::VerdictKind;
+use crate::telemetry::trace::journal::forge_output::{has_ambient_context, record_labels};
 use crate::verdict_gate::{self as gate, Decision, GateInput};
 use anyhow::Result;
 use serde_json::Value;
@@ -67,13 +68,15 @@ pub(crate) fn verdict_body_check() -> Result<()> {
     std::process::exit(code)
 }
 
-/// The body-edit history of issue `n` (GraphQL `userContentEdits`; REST has no
-/// edit time). `None` when the read failed: never a pass (#12714).
+/// The body-edit history of issue `n` of `repo` (GraphQL `userContentEdits`;
+/// REST has no edit time). `None` when the read failed: never a pass (#12714).
 ///
 /// `n` may name a pull request (`Part of #N` often points at one), so the
 /// field is read through the `Comment` interface both types implement; an
 /// `... on Issue`-only fragment returns no `userContentEdits` for a PR, and
-/// that `None` would refuse every approval linking it, for good.
+/// that `None` would refuse every approval linking it, for good. `repo` may
+/// be another repository than the PR's (#16539): the query is routed to it
+/// and its owner and name are the GraphQL variables.
 fn read_body_edits(repo: &str, n: u64, root: &Path) -> Option<Vec<gate::BodyEdit>> {
     let (owner, name) = repo.split_once('/')?;
     let query = "query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){\
@@ -127,41 +130,68 @@ fn body_edits_use_the_named_repositorys_reader() {
     });
 }
 
+/// #16539: a linked issue in ANOTHER repository has its edit history read
+/// there — the route names that repository, not the PR's.
+#[cfg(test)]
+#[test]
+fn body_edits_of_a_foreign_issue_route_to_that_repository() {
+    let response = serde_json::json!({
+        "data": {"repository": {"issueOrPullRequest": {"userContentEdits": {"nodes": [
+            {"editedAt": "2026-12-02T15:00:00Z", "editor": {"login": "operator", "__typename": "User"}}
+        ]}}}}
+    });
+    crate::gh_invocation::test_routing::assert_pooled_query("target/upstream", &response, |root| {
+        read_body_edits("target/upstream", 42, root)
+            .is_some_and(|edits| edits.len() == 1 && edits[0].editor == "operator")
+    });
+}
+
 /// The issues an approval is checked against for a stale read (#12614): those
-/// the PR body closes plus every `--issue-body-sha N=HASH`, each re-read now.
-/// `None` when the PR itself could not be read.
+/// the PR body links plus every `--issue-body-sha` key, each re-read now, in
+/// its own repository — a bare `#N` in the PR's, an `OWNER/REPO#N` in that
+/// one (#16539). `None` when the PR itself could not be read.
 fn read_linked_issues(
     repo: &str,
     pr: u64,
-    hashes: &[(u64, String)],
+    hashes: &[(gate::IssueRef, String)],
     root: &Path,
 ) -> Option<Vec<gate::IssueSnapshot>> {
     let pr_obj =
         crate::comment_trust::records::fetch_issue_object(repo, &pr.to_string(), root, false)?;
     let body = pr_obj.get("body").and_then(Value::as_str).unwrap_or("");
-    let mut numbers = gate::closing_issues(body);
-    numbers.extend(hashes.iter().map(|(n, _)| *n));
-    numbers.sort_unstable();
-    numbers.dedup();
     Some(
-        numbers
+        gate::linked_targets(body, hashes, repo)
             .into_iter()
-            .map(|n| {
-                let ns = n.to_string();
-                let obj = crate::comment_trust::records::fetch_issue_object(repo, &ns, root, false);
+            .map(|(gate::IssueRef { repo: name, number }, expected_body_sha)| {
+                // Each read goes to the issue's own repository: the PR's for
+                // a bare `#N`, the named one otherwise.
+                let target_repo = name.as_deref().unwrap_or(repo);
+                let ns = number.to_string();
+                let obj = crate::comment_trust::records::fetch_issue_object(
+                    target_repo,
+                    &ns,
+                    root,
+                    false,
+                );
+                let comments = crate::comment_trust::records::fetch_trusted_comments(
+                    target_repo,
+                    &ns,
+                    root,
+                    false,
+                );
+                let edits = read_body_edits(target_repo, number, root);
                 gate::IssueSnapshot {
-                    number: n,
-                    expected_body_sha: hashes.iter().find(|(h, _)| *h == n).map(|(_, v)| v.clone()),
+                    repo: name,
+                    number,
+                    expected_body_sha,
                     body: obj.map(|o| {
                         o.get("body")
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string()
                     }),
-                    comments: crate::comment_trust::records::fetch_trusted_comments(
-                        repo, &ns, root, false,
-                    ),
-                    edits: read_body_edits(repo, n, root),
+                    comments,
+                    edits,
                 }
             })
             .collect(),
@@ -196,17 +226,13 @@ pub(crate) fn verdict_gate(
                 std::process::exit(2)
             })
     });
-    let hashes: Vec<(u64, String)> = issue_body_sha
+    let hashes: Vec<(gate::IssueRef, String)> = issue_body_sha
         .iter()
         .map(|a| {
-            a.split_once('=')
-                .and_then(|(n, h)| {
-                    Some((n.trim().trim_start_matches('#').parse().ok()?, h.trim().to_string()))
-                })
-                .unwrap_or_else(|| {
-                    eprintln!("forge verdict-gate: --issue-body-sha must be N=HASH, got {a:?}");
-                    std::process::exit(2)
-                })
+            gate::parse_issue_body_sha(a).unwrap_or_else(|msg| {
+                eprintln!("forge verdict-gate: {msg}");
+                std::process::exit(2)
+            })
         })
         .collect();
     let comments =
@@ -431,6 +457,11 @@ const VERIFY_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis
 fn apply_labels(pr: u64, repo: &str, kind: VerdictKind, root: &Path) -> Result<(), Vec<String>> {
     let (add, remove) = gate::transition(kind);
     let base = format!("repos/{repo}/issues/{pr}/labels");
+    let before = if has_ambient_context() {
+        read_labels_uncached(repo, pr, root)
+    } else {
+        None
+    };
     // Add first: a failure after this point leaves the verdict label on,
     // never a verdict with no label (#10605).
     let mut args: Vec<String> = vec!["api".into(), "-X".into(), "POST".into(), base.clone()];
@@ -465,7 +496,25 @@ fn apply_labels(pr: u64, repo: &str, kind: VerdictKind, root: &Path) -> Result<(
     let mut problems = Vec::new();
     for attempt in 0..VERIFY_ATTEMPTS {
         problems = match read_labels_uncached(repo, pr, root) {
-            Some(labels) => gate::label_problems(kind, &labels),
+            Some(labels) => {
+                if let Some(before) = &before {
+                    let has = |state: &[String], l: &str| state.iter().any(|name| name == l);
+                    let added = add
+                        .iter()
+                        .copied()
+                        .filter(|l| !has(before, l) && has(&labels, l))
+                        .map(str::to_owned)
+                        .collect();
+                    let removed = remove
+                        .iter()
+                        .copied()
+                        .filter(|l| has(before, l) && !has(&labels, l))
+                        .map(str::to_owned)
+                        .collect();
+                    record_labels(pr, added, removed);
+                }
+                gate::label_problems(kind, &labels)
+            }
             None => vec!["the labels could not be re-read to verify the transition".to_string()],
         };
         if problems.is_empty() {
@@ -504,6 +553,7 @@ struct GhHandback<'a> {
     repo: String,
     pr: u64,
     labels: String,
+    observed_labels: Option<Vec<String>>,
     pull: String,
     root: &'a Path,
     held_gh: std::path::PathBuf,
@@ -523,6 +573,20 @@ struct GhHandback<'a> {
 pub(crate) mod held_review;
 
 impl GhHandback<'_> {
+    fn label_applied(&mut self, label: &str, added: bool) {
+        let Some(labels) = &mut self.observed_labels else {
+            return;
+        };
+        let present = labels.iter().any(|l| l == label);
+        if added && !present {
+            labels.push(label.to_owned());
+            record_labels(self.pr, vec![label.to_owned()], vec![]);
+        } else if !added && present {
+            labels.retain(|l| l != label);
+            record_labels(self.pr, vec![], vec![label.to_owned()]);
+        }
+    }
+
     /// Record a named forge-call failure (#14165).
     fn note(&mut self, call: &str, out: &crate::cmd_out::CmdOutcome) {
         let mut why = out.failure_reason(call);
@@ -559,7 +623,10 @@ impl crate::doctor_handback::Forge for GhHandback<'_> {
             }
         };
         match crate::doctor_handback::snapshot_from_pull(&doc) {
-            Some(s) => Some(s),
+            Some(s) => {
+                self.observed_labels = Some(s.labels.clone());
+                Some(s)
+            }
             None => {
                 self.failure = Some(
                     "pull read (labels+head): the head SHA or labels were absent from the body"
@@ -576,7 +643,9 @@ impl crate::doctor_handback::Forge for GhHandback<'_> {
         let field = format!("labels[]={label}");
         let argv = ["api", "-X", "POST", &self.labels, "-f", &field];
         let out = crate::script_helpers::gh_write("verdict.handback_add", &argv, self.root, false);
-        if !out.succeeded() {
+        if out.succeeded() {
+            self.label_applied(label, true);
+        } else {
             self.note(&format!("label add {label}"), &out);
         }
         out.succeeded()
@@ -589,7 +658,9 @@ impl crate::doctor_handback::Forge for GhHandback<'_> {
             self.root,
             false,
         );
-        if !out.succeeded() {
+        if out.succeeded() {
+            self.label_applied(label, false);
+        } else {
             self.note(&format!("label remove {label}"), &out);
         }
         out.succeeded()

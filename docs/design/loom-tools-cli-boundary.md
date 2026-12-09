@@ -487,7 +487,10 @@ a local mode does not authorize a managed worker to bypass fleet policy"
 
 The unset-mode errors above are scoped to the **tools** path, as the epic
 says. The daemon and the old `loom-daemon <name>` entry keep their current
-behavior throughout (section 7.4), so no deployed behavior changes.
+behavior throughout (section 7.4), so no deployed behavior changes. One
+carve-out (#15254, section 13.9): `loom-daemon curation-complete` and
+`notify-cleared-blockers` run the same gate, but an unset `mode` is the local
+route they always took there, so this row never refuses them.
 
 ### 7.4 Rollout order (nothing switches before step 4)
 
@@ -497,7 +500,9 @@ behavior throughout (section 7.4), so no deployed behavior changes.
 2. **Verify rendering.** `loom-daemon validate` shows no conflict on any
    managed host; hosts without the key are listed.
 3. **Tools path enforces** (7.3 table) only for `loom-tools` commands.
-   `loom-daemon <name>` ignores `mode`.
+   `loom-daemon <name>` ignores `mode`, except the two curation workflow
+   writes (section 13.9, #15254): they honour an explicit `fleet` and are
+   unchanged while `mode` is unset.
 4. **Existing fleet consumers switch** (roles, stubs) only after step 2 is
    clean for every managed host, so no consumer meets "unset + R".
 5. Local operators opt in by writing `mode` to `local.json`.
@@ -947,9 +952,26 @@ wording but not loom's per-reason bullets; the broker's transition gate
 (`loom:blocked` and none of `loom:operator`/`loom:frozen`/`external`) is
 looser than loom's `unpark_eligible`, so a fleet notification may unpark an
 issue a local run would leave held; and one comment lands per closed
-blocker rather than one comment carrying several markers. Everything else —
-`loom-tools`-only mode resolution, the four read-only hold verbs, the
-dry-run preview — is unchanged.
+blocker rather than one comment carrying several markers.
+
+**Both binaries take the fleet route (#15254).** The fleet runs
+`loom-daemon curation-complete` (the Curator role) and `loom-daemon
+notify-cleared-blockers` (`merge-pr.sh`), and workers do not install
+`loom-tools`, so a route reachable only from `loom-tools` was never
+exercised. The gate is one library function (`tools_mode::workflow_gate`,
+with `tools_mode::Entry::{Tools, Daemon}`); the entries differ in one row
+of 7.3 only. For `loom-daemon` an unset `mode` is the local route, not an
+error: the entry predates the key (7.4 step 3), and the hosts that run these
+two verbs had not rendered one when the route reached this binary
+(loom-crew-6, 2026-12-07: `loom-daemon config get mode` → `found: false`
+with both routing variables set), so the refusal would have stopped every
+curation on such a host. An explicit `fleet` takes the broker route, a
+broker failure fails the command as above, and every other refusal — a
+conflict, an invalid value, a fleet mode with no route or no usable reader —
+is the same from either binary. The broker route therefore engages on a host
+only once its tiers or `LOOM_MODE` say `fleet` (rollout order, 7.4).
+Everything else — mode resolution for every other `loom-daemon` command, the
+four read-only hold verbs, the dry-run preview — is unchanged.
 
 ### 13.10 Phase 3c worktree operations (#14474)
 
@@ -1116,6 +1138,11 @@ that can reach the forge. The offline forms work with `mode` unset.
 | `operator-decision apply --new` | yes | files through `create-issue.sh` (duplicate check, filing lock, exit 3 / 75 / 4 unchanged) |
 | `operator-decision resolve` | yes, when it can proceed | a preview reads; a recording run that is not attended, or names an unknown effect, refuses (5 / 2) before any forge call and is not turned into a mode error first |
 
+In fleet mode, the three existing-issue edits in the table are the scoped
+broker operation of §14.3, and only they are: the tools entry points resolve
+the caller key for exactly those forms before any forge read, so a preview, a
+filing and a resolution never need it.
+
 ### 14.3 Filing and write scope
 
 `GhForge::create` now checks the target's write scope before it runs
@@ -1132,13 +1159,64 @@ whatever the shared adapter and the facade's decline already do, identical
 from both roots.
 
 In fleet mode, tools-only park and decision commands read through the fleet
-reader. A missing reader fails the read. When the shared handler needs to
-change a body, label or comment, or invoke nested filing, it returns its forge
-failure (exit 4) before using a local writer. Previews and idempotent calls
-that need only reads can finish. The current fleet role can create issues and
-post statuses. It has no operation to edit an existing issue body. Successful
-scoped writes and integration with the shared filing verb are tracked in
-#14464.
+reader. A missing reader fails the read. Previews and idempotent calls that
+need only reads finish without a writer.
+
+**Fleet writes (the operator ruling of 2026-12-06 on #14464).** The two
+handlers make one write, an `Edit` — the new body when it changes, then the
+labels to add, then the labels to remove — and the route, not the handler,
+carries it. Session and local-daemon modes write it a step at a time on the
+person's own credential. In fleet mode `park-record apply`, a forge
+`park-record retract` and an existing-issue `operator-decision apply` send the
+whole edit to the broker's scoped `POST /v1/apply_marker_edit`
+(`{repo, number, body, add_labels, remove_labels, idempotency_key}`; `body`
+is `null` when it does not change). The operation is limited to park-record
+and decision marker blocks and `loom:` labels on an existing **issue**: the
+broker verifies the caller (`fleet-roles`), the repository, the target and
+that scope before its first mutation, writes the body before any label, and
+answers with what it read back
+(`{number, body_changed, labels_added, labels_removed, replayed}`), which the
+command reports in place of its own plan. **A PR has no fleet route**: the
+ruling's grant is for existing issues, the broker refuses the number with
+`403 pr_target_rejected` before any write, and loom does not second-guess it
+(the reader's `issues/N` answers for a PR too; only the broker knows). A
+`loom:` label the repository does not carry is refused as `label_not_found`,
+never created. There is no write-scope probe on
+this route: it would consult the reader for a credential that never carries
+the write. The repository named is the invocation's `--repo`, else the one its
+unqualified read lands on (the §8.1 resolution), so the write cannot name a
+different repository than the read did.
+
+The caller key resolves before any forge read for an invocation that edits, so
+its absence is the actionable error (the §13.9 names); a preview never needs
+it. An edit naming a label outside `loom:` is refused before the broker is
+contacted, and an edit that changes nothing sends nothing. Fail closed, no
+fallback: a missing key, an unreachable broker, a refusal or an unreadable
+answer is the command's forge failure (exit 4) with the broker's reason on
+stderr, the target is left as it was, and no `gh` credential receives a write.
+
+**The broker's error shape (2am#9336).** Every non-2xx answer is
+`{error, detail, status, request_id}`: a 4xx carries its reason in `detail`,
+a 5xx keeps that for the operator's log and names it by `request_id`, and the
+client reads both, so `label_not_found`, `pr_target_rejected`,
+`repo_not_allowed`, `body_out_of_scope` and `marker_edit_conflict` reach the
+person as the broker worded them. The one failure that follows a write is a
+marker edit the broker could not finish (`502 partially_applied`,
+`applied_unverified`, or a `409` after a write): its answer carries
+`applied: {body, labels_added, labels_removed}`, the steps it confirmed, and
+the error names them and says to re-run. A re-run is safe and finishes the
+edit because every command composes from a fresh read: what landed is already
+in place, so only what is left is sent.
+
+Every other fleet write — `operator-decision resolve`'s comment and release,
+`apply --new`'s nested filing, a bare write step — is not that operation: it
+returns the forge failure (exit 4) before using a local writer. **Broker-side
+status:** the Worker serves `apply_marker_edit` since 2AMLogic/2am#9336
+(merged 2026-12-07; the operation was filed as 2AMLogic/2am#9328 with the
+contract above, and its name and fields are unchanged). Its repository list
+is `marker-edit-policy.json`, which ships empty on purpose: until a reviewed
+2am PR enrolls a repository there, a fleet edit fails closed with `403
+repo_not_allowed` and nothing written.
 
 ### 14.4 Served commands
 
@@ -1270,7 +1348,7 @@ verb, and `loom-tools` reaches the same call because it runs the same
 | `reconcile --mode-only` | none: reads and writes nothing in any mode | none | n/a |
 | `step` | direct mode: none (prints `DIRECT`). Otherwise it runs `reconcile` first, so its check is reconcile's; `handoff` runs only on a first line of `LOOM-MERGE-QUEUE-CONTINUE`, which a denied reconcile never prints | as `reconcile`, then `handoff` | as `reconcile`, exit 3, no handoff |
 | `group-check` | inside the handler, after the clients are built (no forge call) and before the required contexts are read or any status is posted | posts `loom/merge-authorization` on the merge group commit | `UNDETERMINED`, exit 3, nothing posted |
-| `authorize-check` | none, because it never posts: it evaluates the check body for the PR head from forge facts, and any unknown fact, outage or forge error is a failure (exit 1). Posting the check is the caller's job (the `merge_group` workflow, or `group-check`) | none | n/a (a read) |
+| `authorize-check` | none, because it only evaluates the PR head from forge facts. An unknown fact, outage or forge error is a failure (exit 1). The queue-mode daemon publishes the group status through its trusted writer or broker. | none | n/a (a read) |
 | `forecast` (#16047) | none: two GraphQL reads of the queue, then `git merge-tree` in the local checkout | none | n/a (a read); an entry it cannot answer is `unknown` or `stale`, exit 3 |
 
 Evaluating a status (`authorize-check`, the evaluation half of `group-check`) is
@@ -1363,3 +1441,43 @@ uncached fleet-store read through the gateway from a separately launched
 reader on a session-only host (issue #14884's fourth criterion) needs the
 live fleet reader and gateway; it is tracked in 2AMLogic/2am#8152, whose
 receipt the issue accepts.
+
+## 18. Forge-output telemetry on `loom.role_attempt` spans (#16653)
+
+Every forge write performed through the shared `loom-tools` / `loom-daemon`
+dispatcher is recorded against the active enclosing `loom.role_attempt` span in
+the execution's trace journal (`LOOM_TRACE_CONTEXT_FILE`) and carried onto the
+completed span at close (`Journal::finish` / `Journal::finish_abandoned`). No
+`Loom-*` trailer or marker is written to the forge; consumers join on item
+number against GitHub's own state.
+
+### 18.1 Attributes
+
+All six keys are allowlisted in `telemetry::trace::span::bounded_attributes`
+(256-byte cap per value, enforced at fold time) and in the gateway collector's
+span `keep_keys` (`defaults/observability/collector/config.yaml`,
+contract-tested). Every key is absent when empty/zero.
+
+| Attribute | Format | Sources |
+| --- | --- | --- |
+| `loom.output.issues_created` | Comma-separated issue numbers (deduplicated) | `forge create-issue`, `forge issue create` |
+| `loom.output.prs_opened` | Comma-separated PR numbers (deduplicated) | `forge pr create`, `create-pr.sh` after a successful GraphQL or REST create |
+| `loom.output.comments` | Comma-separated item numbers (no body text) | `forge comment`, `forge issue\|pr comment`, `notify-cleared-blockers` |
+| `loom.output.labels` | `<item>:+<add>,-<remove>;…` (merged per item) | `forge verdict-labels`, `forge doctor-handback`, `forge issue\|pr edit`, `curation-complete`, `park-record apply`, `operator-decision apply`, `notify-cleared-blockers` |
+| `loom.output.merges` | Comma-separated PR numbers (deduplicated) | `forge pr merge` (direct merge), `merge-pr merge-exec` (verified merge) |
+| `loom.output.unattributed_writes` | Integer count (absent when `0`) | Direct `gh` forge writes observed by `agent_gh` without `LOOM_GH_BOOKED=1` (writes bypassing the shared dispatcher) |
+
+### 18.2 Journal compatibility and bypass accounting
+
+`Journal::record_forge_output` walks `parent_span_id` from the caller's
+`LOOM_TRACEPARENT` up to its active `loom.role_attempt` ancestor and appends an
+updated `Entry::Started` record (the same backward-compatible mechanism as
+`Journal::annotate_active`, #15418 — no new journal entry variant).
+
+Writes made through the dispatcher run `gh` via `GhInvocation`, which exports
+`LOOM_GH_BOOKED=1`; `agent_gh` skips those and counts only unbooked direct `gh`
+writes (`forge_output::is_gh_write`) as `loom.output.unattributed_writes`.
+Because `forge_call_stats.rs` is a host-wide hourly sink with no trace or
+attempt identity, counting bypasses at `agent_gh` (inside the attempt's own
+process tree with `LOOM_TRACEPARENT` + `LOOM_TRACE_CONTEXT_FILE`) attributes
+each bypass to the exact attempt that ran it.
