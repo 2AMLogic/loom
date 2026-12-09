@@ -1938,10 +1938,21 @@ if [[ -r "${_script_dir}/lib/sandbox-wrap.sh" ]]; then
 else
     # An installed tree not yet resynced has no lib/sandbox-wrap.sh: fail soft
     # (no wrap) so the refusal paths and exit codes below stay as designed. An
-    # operator who set the env flag still must not get an unconfined session.
+    # operator who turned the sandbox on, by the env flag or by
+    # `runtimes.sandbox.enabled`, still must not get an unconfined session
+    # (#17322). The config tier is read only when lib/config-resolver.sh is
+    # readable and the read succeeds: refuse (78) on a positive read, pass on
+    # unknown, as lib/sandbox-wrap.sh treats an unreadable config as off. Kept
+    # inline: the lib is the thing that may be missing.
     loom_sandbox_wrap() {
+        local _sb_flag="${LOOM_SWEEP_SANDBOX:-}" _sb_resolver="${_script_dir}/lib/config-resolver.sh"
         SANDBOX_WRAP=()
-        case "${LOOM_SWEEP_SANDBOX:-}" in
+        if [[ -z "$_sb_flag" && -r "$_sb_resolver" ]]; then
+            # Subshell: sourcing the resolver must not leak into this script.
+            _sb_flag="$(source "$_sb_resolver" 2>/dev/null &&
+                loom_config_get "${1:-}" "runtimes.sandbox.enabled" "" 2>/dev/null)" || _sb_flag=""
+        fi
+        case "$_sb_flag" in
             1 | true | yes)
                 echo "sandbox-wrap: LOOM_SWEEP_SANDBOX is on but lib/sandbox-wrap.sh is missing; update Loom (resync) or disable the sandbox." >&2
                 return 78 ;;
