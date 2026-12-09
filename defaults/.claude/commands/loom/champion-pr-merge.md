@@ -4084,7 +4084,7 @@ which answers "which tree does this verdict describe"; this one answers **"was
 the out-of-band step actually performed, and against which tree"**.
 
 - **Who posts it**: whoever performed the step — the Builder, the operator, or
-  the Judge who witnessed a recorded live run (`judge.md` → "Live Verification
+  the Judge who witnessed a recorded live run (`judge-reference.md` → "Live Verification
   and the Circular-Fixture Smell", form (b)) — and it counts only from a
   **trusted author** (#9548: an outsider's marker is prose).
 - **Where**: a comment on the linked issue or the PR, or the PR body when the
@@ -4167,7 +4167,7 @@ out-of-band requirement stated only in the issue's **prose** rather than as a
 checklist item; one phrased in vocabulary nobody anticipated ("watch it for a
 fortnight"); or a criterion that is CI-checkable **as written** but whose test
 fabricates the external payload it asserts on — that last one is Judge's
-"circular fixture" smell (`judge.md` → "Live Verification and the
+"circular fixture" smell (`judge-reference.md` → "Live Verification and the
 Circular-Fixture Smell"), and the two
 mechanisms are complements, not substitutes. Do not extend the vocabulary to
 chase semantic cases (cf. `sweep.md` → "What this scan does NOT catch"): a
