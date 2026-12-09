@@ -15,9 +15,9 @@
 # This bridge normalizes Freehand's `pre_bash` payload into a Claude-shaped
 # `PreToolUse` `Bash` event and runs Loom's existing shared policy scripts:
 #   1. `guard-loom-workflow.sh` (blocks raw `gh pr merge`, `gh issue create`, etc.)
-#   2. `guard-destructive.sh`   (unless `LOOM_FREEHAND_CONTAINER_SEAT=1`, where
-#                                the hardened container/worktree mount is the
-#                                boundary and regex shell heuristics step aside).
+#   2. `guard-destructive.sh`   (always; the #4791 ungated denial floor cannot be
+#                                skipped by any env var, container seat included —
+#                                forge/network/docker-socket effects escape a mount).
 
 set -uo pipefail
 
@@ -130,8 +130,6 @@ run_claude_guard() {
 
 run_claude_guard "$GUARD_DIR/guard-loom-workflow.sh"
 
-if [[ "${LOOM_FREEHAND_CONTAINER_SEAT:-0}" != "1" ]]; then
-    run_claude_guard "$GUARD_DIR/guard-destructive.sh"
-fi
+run_claude_guard "$GUARD_DIR/guard-destructive.sh"
 
 allow_cmd

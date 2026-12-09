@@ -84,9 +84,18 @@ exit 0
 EOF
 chmod +x "$BAD_GUARDS/guard-loom-workflow.sh"
 printf '{"event":"pre_bash","session":"s1","cwd":"%s","command":"git status"}\n' "$REPO_ROOT" \
-    | LOOM_FREEHAND_BRIDGE_GUARD_DIR="$BAD_GUARDS" LOOM_FREEHAND_CONTAINER_SEAT=1 \
+    | LOOM_FREEHAND_BRIDGE_GUARD_DIR="$BAD_GUARDS" \
       bash "$BRIDGE" --project-root "$REPO_ROOT" 2>"$TMP_ROOT/corrupt.err"
 rc_corrupt=$?
+
+# The #4791 denial floor must survive any env var (no seat bypass exists).
+for floor_cmd in 'rm -rf /' 'git push --force origin main' 'gh repo delete foo/bar --yes'; do
+    jq -nc --arg c "$floor_cmd" --arg d "$REPO_ROOT" \
+        '{event:"pre_bash",session:"s1",cwd:$d,command:$c}' \
+        | LOOM_FREEHAND_CONTAINER_SEAT=1 bash "$BRIDGE" --project-root "$REPO_ROOT" 2>/dev/null
+    rc_floor=$?
+    assert_eq "floor denies '$floor_cmd' even with legacy seat env" "$rc_floor" "1"
+done
 set -e
 
 assert_eq "empty payload fails closed (exit 1)" "$rc_empty" "1"

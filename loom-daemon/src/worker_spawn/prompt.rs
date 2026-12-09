@@ -148,15 +148,12 @@ pub fn expand_with_profile(
     );
     // Both harnesses discover repository rules, and explicit inclusion covers
     // launches from worktrees whose primary checkout owns the installed role files.
-    // Deduplicate identical/symlinked AGENTS.md + CLAUDE.md in all profiles, and
-    // in minimal/freehand/auto mode emit at most one repo guide (`AGENTS.md` first)
-    // to avoid double-injecting 20+ KB of redundant repository boilerplate (#17331).
+    // Deduplicate identical/symlinked AGENTS.md + CLAUDE.md in all profiles (#17331).
+    // Differing guides are both injected: a short `AGENTS.md` pointer must not
+    // displace the `CLAUDE.md` operating guide it points at.
     let mut seen_repo_canon: Vec<PathBuf> = Vec::new();
     let mut seen_repo_texts: Vec<String> = Vec::new();
     for file in ["AGENTS.md", "CLAUDE.md"] {
-        if minimal_mode && !seen_repo_texts.is_empty() {
-            break;
-        }
         let path = root.join(file);
         if path.is_file() {
             if let Ok(canon) = std::fs::canonicalize(&path) {
@@ -388,9 +385,9 @@ mod tests {
         for prof in ["minimal", "freehand", "auto"] {
             let min_expanded = expand_with_profile(root, "/loom:builder 77", Some(prof)).unwrap();
             assert!(min_expanded.contains("\nMINIMAL 77\n"), "{min_expanded}");
-            // Minimal mode injects AGENTS.md once without appending duplicate CLAUDE.md
+            // Differing repo guides are both injected; minimal never omits repo rules.
             assert!(min_expanded.contains("):\nAGENTS\n"), "{min_expanded}");
-            assert!(!min_expanded.contains("):\nCLAUDE\n"), "{min_expanded}");
+            assert!(min_expanded.contains("):\nCLAUDE\n"), "{min_expanded}");
         }
         let stock_expanded = expand_with_profile(root, "/loom:builder 77", Some("stock")).unwrap();
         assert!(stock_expanded.contains("\nROLE 77\n"), "{stock_expanded}");
