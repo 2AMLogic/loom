@@ -1341,6 +1341,33 @@ if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
 fi
 CODEX_INVOKE+=(codex ${CODEX_ARGS[@]+"${CODEX_ARGS[@]}"})
 
+# Landlock write confinement (#17187, phase 2 of #17182), opt-in:
+# `runtimes.sandbox.enabled` (env `LOOM_SWEEP_SANDBOX`). Bare-metal dispatch
+# only: a session-exec dispatch runs `codex` inside its own container, which is
+# that boundary (the launcher would only confine the `docker exec` client).
+# Off (the default): SANDBOX_WRAP stays empty and CODEX_INVOKE is unchanged.
+# shellcheck source=lib/sandbox-wrap.sh
+if [[ -r "${_SCRIPT_DIR}/lib/sandbox-wrap.sh" ]]; then
+    source "${_SCRIPT_DIR}/lib/sandbox-wrap.sh"
+else
+    # An installed tree not yet resynced has no lib/sandbox-wrap.sh: fail soft
+    # (no wrap) so the refusal paths and exit codes below stay as designed. An
+    # operator who set the env flag still must not get an unconfined session.
+    loom_sandbox_wrap() {
+        SANDBOX_WRAP=()
+        case "${LOOM_SWEEP_SANDBOX:-}" in
+            1 | true | yes)
+                echo "sandbox-wrap: LOOM_SWEEP_SANDBOX is on but lib/sandbox-wrap.sh is missing; update Loom (resync) or disable the sandbox." >&2
+                return 78 ;;
+        esac
+        return 0
+    }
+fi
+if [[ "$CODEX_SESSION_EXEC" != "true" ]]; then
+    loom_sandbox_wrap "$WORKSPACE" || { log_error "spawn-codex: sandbox launcher unavailable (see above)"; exit 78; }
+    CODEX_INVOKE=(${SANDBOX_WRAP[@]+"${SANDBOX_WRAP[@]}"} "${CODEX_INVOKE[@]}")
+fi
+
 # --- Test/CI hook: surface the resolved argv without touching the real CLI ---
 # Checked BEFORE the binary check so the mocked test can assert argv assembly on
 # a host with no `codex` (or `docker`) installed at all.

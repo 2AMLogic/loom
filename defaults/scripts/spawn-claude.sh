@@ -1926,13 +1926,37 @@ if [[ "$_CONTAINMENT_CRED_PROXY" == "1" ]]; then
     exec ${SLEEP_INHIBIT_WRAP[@]+"${SLEEP_INHIBIT_WRAP[@]}"} "$_proxy_bin" worker proxy-exec \
         --docker-workspace "$WORKSPACE" -- "${_containment_docker[@]}"
 fi
+# Landlock write confinement (#17187, phase 2 of #17182), opt-in:
+# `runtimes.sandbox.enabled` (env override `LOOM_SWEEP_SANDBOX`). Wraps ONLY the
+# two host terminal execs below — the harness and its whole process tree — and
+# nothing above them; the container, seat and credential-proxy paths above are
+# their own boundary and are not wrapped. Off (the default): SANDBOX_WRAP is
+# empty and both execs keep today's argv byte for byte. See lib/sandbox-wrap.sh.
+# shellcheck source=lib/sandbox-wrap.sh
+if [[ -r "${_script_dir}/lib/sandbox-wrap.sh" ]]; then
+    source "${_script_dir}/lib/sandbox-wrap.sh"
+else
+    # An installed tree not yet resynced has no lib/sandbox-wrap.sh: fail soft
+    # (no wrap) so the refusal paths and exit codes below stay as designed. An
+    # operator who set the env flag still must not get an unconfined session.
+    loom_sandbox_wrap() {
+        SANDBOX_WRAP=()
+        case "${LOOM_SWEEP_SANDBOX:-}" in
+            1 | true | yes)
+                echo "sandbox-wrap: LOOM_SWEEP_SANDBOX is on but lib/sandbox-wrap.sh is missing; update Loom (resync) or disable the sandbox." >&2
+                return 78 ;;
+        esac
+        return 0
+    }
+fi
+loom_sandbox_wrap "$WORKSPACE" || exit $?
 if [[ "$USE_WRAPPER" == "true" ]]; then
     _wrapper="${WORKSPACE}/.loom/scripts/claude-wrapper.sh"
     if [[ ! -x "$_wrapper" ]]; then
         log_error "Cannot find executable claude-wrapper.sh at $_wrapper"
         exit 1
     fi
-    exec ${SLEEP_INHIBIT_WRAP[@]+"${SLEEP_INHIBIT_WRAP[@]}"} ${CPU_QUOTA_WRAP[@]+"${CPU_QUOTA_WRAP[@]}"} "$_wrapper" "${PASSTHROUGH_ARGS[@]}"
+    exec ${SLEEP_INHIBIT_WRAP[@]+"${SLEEP_INHIBIT_WRAP[@]}"} ${CPU_QUOTA_WRAP[@]+"${CPU_QUOTA_WRAP[@]}"} ${SANDBOX_WRAP[@]+"${SANDBOX_WRAP[@]}"} "$_wrapper" "${PASSTHROUGH_ARGS[@]}"
 fi
 
 # Default: exec the `claude` CLI directly.
@@ -1943,4 +1967,4 @@ if ! command -v claude >/dev/null 2>&1; then
 fi
 echo "# LOOM_CLI_START runtime=claude" >&2
 unset LOOM_CLAUDE_SESSION_ID # #10830: pinned via --session-id above; must not reach nested spawns
-exec ${SLEEP_INHIBIT_WRAP[@]+"${SLEEP_INHIBIT_WRAP[@]}"} ${CPU_QUOTA_WRAP[@]+"${CPU_QUOTA_WRAP[@]}"} claude "${PASSTHROUGH_ARGS[@]}"
+exec ${SLEEP_INHIBIT_WRAP[@]+"${SLEEP_INHIBIT_WRAP[@]}"} ${CPU_QUOTA_WRAP[@]+"${CPU_QUOTA_WRAP[@]}"} ${SANDBOX_WRAP[@]+"${SANDBOX_WRAP[@]}"} claude "${PASSTHROUGH_ARGS[@]}"

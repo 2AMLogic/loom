@@ -3404,6 +3404,68 @@ in the following issue — see the next section. Bare-metal dispatch
 the containment check is skipped entirely and every subsequent line of
 `spawn-claude.sh` runs exactly as it did before this mode existed.
 
+### Landlock write sandbox for spawned harnesses (issue #17187, epic #17177 / #17182 phase 2)
+
+Next to the containment keys, and independent of them: **initially OFF**,
+`runtimes.sandbox.enabled` starts the harness under `loom-daemon sandbox exec`
+(#17185), a Landlock ruleset the kernel enforces on the harness and its whole
+process tree — read everywhere, write only to the session worktree, its
+`CARGO_TARGET_DIR`, the session scratch root (`loom-daemon scratch dir`'s root:
+`LOOM_GUARD_SCRATCH_ROOT`, else `guards.scratchRoot`, else
+`$HOME/.cache/loom/session-scratch`), the harness state dirs (`$HOME/.claude`,
+`.codex`, `.gemini`, plus `CODEX_HOME` / `CLAUDE_CONFIG_DIR` when set) and
+`/tmp`. A write anywhere else fails with `EACCES` ("Permission denied") whatever
+command text produced it.
+
+```json
+{ "runtimes": { "sandbox": { "enabled": true } } }
+```
+
+| Precedence | Source |
+|---|---|
+| 1 (highest) | `LOOM_SWEEP_SANDBOX` env var (`1`/`true`/`yes` enables; anything else disables) |
+| 2 | `.loom/config.json` → `runtimes.sandbox.enabled` |
+| 3 (default) | `false` — the harness argv is byte-for-byte what it was before this key existed |
+
+**Wired:** `spawn-claude.sh` (the `claude-wrapper.sh` and direct `claude` execs,
+after the niceness / sleep-inhibit / CPU-quota wrappers) and `spawn-codex.sh`
+(bare-metal dispatch), both through `lib/sandbox-wrap.sh`. **Deliberately not
+wired:** a container, a session-exec or a seat dispatch (each is its own
+boundary and the launcher would only confine the client process); and
+`spawn-gemini.sh`, `spawn-agy.sh`, `spawn-aider.sh`, `spawn-generic.sh`, which
+have no harness-specific need yet and are a one-line follow-up each once the
+canary shows the grant list suffices. There is no opencode spawn script.
+
+**Refusals and skips.** With the flag on, a daemon without `sandbox exec`
+refuses the launch (exit 78, never an unconfined session). A session whose
+worktree is not a *linked* worktree (an orchestrator started in the repo root)
+is not wrapped and logs `# LOOM_SANDBOX status=skipped reason=no-linked-worktree`.
+A kernel without Landlock runs the harness unwrapped-in-effect with
+`status=unsupported`, and the guard hooks stay the only write boundary.
+
+**Telemetry.** The launcher's one `# LOOM_SANDBOX status=<enforced|partial|unsupported>
+abi=… ruleset=…` line lands in the per-sweep log beside `# LOOM_DISPATCH_MODE`
+and is read back at the terminal transition
+(`sweep_registry::containment_signal::parse_sandbox_after`) into the
+`sweep.outcome` record's free-form `config`: `sandbox`, `sandbox_ruleset` and
+`sandbox_denied_writes`. Flag-off records carry none of the three, so "not
+sandboxed" stays distinguishable from `unsupported`. **Denied-write evidence is
+best-effort:** `sandbox_denied_writes` counts log lines containing
+`Permission denied` after the marker, only when the sandbox confined (`enforced`
+or `partial`). A denial the harness kept inside its own transcript or a command
+swallowed is not observable there, and a `Permission denied` unrelated to a write
+is counted. Compare `guard_refused` and step-failure rates grouped by `config.sandbox`
+for the canary.
+
+**Canary.** Turn it on for one crew host first (`LOOM_SWEEP_SANDBOX=1` in that
+host's daemon environment, not the fleet config), let a day of sweeps run, then
+read the `sandbox_denied_writes` of its failed steps. A step that failed with a
+denial on a path it legitimately needs means the launcher's grant list is
+short (a fix to `sandbox_exec.rs`'s policy, not a reason to widen the spawn
+script); widen the fleet only once a day passes with no such denial. On the
+canary, confirm once by hand that an outside write returns `EACCES` while
+`git commit` in the worktree works.
+
 ### Per-sweep resource limits + containment observability (issue #7430, epic #6896 Phase 3)
 
 The second of epic #6896's three sequential Phase 3 issues (mode → **limits**
