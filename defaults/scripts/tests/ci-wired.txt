@@ -444,3 +444,7 @@ test-spawn-agy-daemon-floor.sh
 # jq only. SKIPs (exit 0) in an installed copy, where the repo-root gate is
 # not shipped.
 test-ci-result-gate.sh
+# #17331: spawn-freehand.sh / guard-freehand-bridge.sh contract and security
+# tests plus LOOM_PROMPT_PROFILE=minimal prompt expansion. Hermetic: the
+# `gh pr merge` string is a guard-input fixture, never executed; temp dirs only.
+test-spawn-freehand.sh
