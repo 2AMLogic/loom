@@ -93,6 +93,7 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     "champion-merge-risk-shadow",
     "champion-premise-false-evidence",
     "champion-pr-merge",
+    "champion-protected-merge",
     "champion-ratification-hold",
     "champion-targeted",
     // curator helpers

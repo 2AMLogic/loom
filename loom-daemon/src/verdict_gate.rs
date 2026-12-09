@@ -998,6 +998,25 @@ pub fn decide(input: &GateInput<'_>) -> Decision {
         ));
     }
     if prior.verdict == input.verdict && recent {
+        if approving
+            && input
+                .own_sweep
+                .zip(input.own_runtime)
+                .is_some_and(|(session, runtime)| {
+                    independent::first_bound_review(
+                        input.comments.unwrap_or_default(),
+                        input.labels.unwrap_or_default(),
+                        input.sha,
+                        session,
+                        runtime,
+                    )
+                })
+        {
+            return Decision::Proceed(format!(
+                "first dispatch-bound approval of protected head {}",
+                input.sha
+            ));
+        }
         return Decision::Dedupe(format!(
             "a {} verdict for {} was posted {} ago (window {}s); not posting a second one",
             prior.verdict.marker_token(),
