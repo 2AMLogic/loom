@@ -91,6 +91,9 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// 0.20.106 (`VERSION` + 1, #14985), but that release was cut before the
 /// merge (#17252). Corrected once the verb was on `main` under `VERSION`
 /// 0.20.107, so every release from 0.20.107 on carries it.
+/// `defaults/scripts/lib/sandbox-wrap.sh` calls `sandbox exec` (#17185) when
+/// the opt-in sweep sandbox is on. Its floor is 0.20.109, the first release
+/// cut after that verb merged (v0.20.108 and earlier lack it).
 ///
 /// `resync-installed.sh` moves custom roles to `.loom-project/roles/`
 /// (#16396). Daemon 0.20.93 is the first that reads the prompt and its
@@ -101,7 +104,7 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.107";
+pub const REQUIRES_DAEMON: &str = "0.20.109";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.

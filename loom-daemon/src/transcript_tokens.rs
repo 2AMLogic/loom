@@ -132,6 +132,42 @@ pub fn head_names_sweep_issue(head: &str, issue: u32) -> bool {
         == Some(issue)
 }
 
+/// Extract `(role, args)` from a Claude session transcript head or first user
+/// message, recognizing both Claude Code's native `<command-name>/loom:ROLE</command-name>`
+/// slash-command markup and Loom's pre-expanded `#11863` / `#17331` header
+/// (`This session was invoked as \`/loom:ROLE[ ARGS]\``) used when
+/// `--disable-slash-commands` is active under `slim-tools` / `minimal` / `freehand` / `auto`.
+#[must_use]
+pub(crate) fn extract_loom_invocation(text: &str) -> Option<(&str, &str)> {
+    const NAME_OPEN: &str = "<command-name>/loom:";
+    const ARGS_OPEN: &str = "<command-args>";
+    if let Some(at) = text.find(NAME_OPEN) {
+        let rest = &text[at + NAME_OPEN.len()..];
+        let role = rest.split('<').next().unwrap_or("").trim();
+        let args = rest
+            .split_once("</command-name>")
+            .and_then(|(_, after)| after.split_once(ARGS_OPEN))
+            .map(|(_, a)| a.split("</command-args>").next().unwrap_or(a).trim())
+            .unwrap_or("");
+        if !role.is_empty() {
+            return Some((role, args));
+        }
+    }
+    const PRE_EXPANDED: &str = "This session was invoked as `/loom:";
+    if let Some(at) = text.find(PRE_EXPANDED) {
+        let rest = &text[at + PRE_EXPANDED.len()..];
+        let inside = rest.split('`').next()?;
+        let (role, args) = inside
+            .split_once(char::is_whitespace)
+            .unwrap_or((inside, ""));
+        let role = role.trim();
+        if !role.is_empty() {
+            return Some((role, args.trim()));
+        }
+    }
+    None
+}
+
 /// Whether `head` shows a session launched for `issue` by either the legacy
 /// `/loom:sweep <issue>` orchestrator or a dispatched **step** (#11898), which runs
 /// a bare role command instead: `/loom:builder <issue>`, `/loom:curator <issue>`
@@ -144,22 +180,12 @@ pub fn head_names_issue_session(head: &str, issue: u32) -> bool {
     if head_names_sweep_issue(head, issue) {
         return true;
     }
-    const NAME_OPEN: &str = "<command-name>/loom:";
-    const ARGS_OPEN: &str = "<command-args>";
-    let Some(at) = head.find(NAME_OPEN) else {
+    let Some((role, args)) = extract_loom_invocation(head) else {
         return false;
     };
-    let rest = &head[at + NAME_OPEN.len()..];
-    let Some((role, after)) = rest.split_once("</command-name>") else {
-        return false;
-    };
-    let Some(args) = after.split_once(ARGS_OPEN).map(|(_, a)| a) else {
-        return false;
-    };
-    let args = args.split("</command-args>").next().unwrap_or(args);
     let mut toks = args.split_whitespace();
     let first = toks.next();
-    let subject = match role {
+    let subject = match role.to_ascii_lowercase().as_str() {
         "builder" | "curator" => first,
         "champion" if first == Some("--issue") => toks.next(),
         _ => None,
@@ -171,22 +197,12 @@ pub fn head_names_issue_session(head: &str, issue: u32) -> bool {
 /// Like [`head_names_issue_session`], this matches the exact subject number.
 #[must_use]
 pub fn head_names_pr_session(head: &str, pr: u32) -> bool {
-    const NAME_OPEN: &str = "<command-name>/loom:";
-    const ARGS_OPEN: &str = "<command-args>";
-    let Some(at) = head.find(NAME_OPEN) else {
+    let Some((role, args)) = extract_loom_invocation(head) else {
         return false;
     };
-    let rest = &head[at + NAME_OPEN.len()..];
-    let Some((role, after)) = rest.split_once("</command-name>") else {
-        return false;
-    };
-    let Some(args) = after.split_once(ARGS_OPEN).map(|(_, a)| a) else {
-        return false;
-    };
-    let args = args.split("</command-args>").next().unwrap_or(args);
     let mut toks = args.split_whitespace();
     let first = toks.next();
-    let subject = match role {
+    let subject = match role.to_ascii_lowercase().as_str() {
         "judge" | "doctor" => first,
         "champion" if first == Some("--pr") => toks.next(),
         _ => None,
@@ -906,5 +922,35 @@ mod tests {
             vec![None],
             "an unreadable project directory is unknown for every window"
         );
+    }
+
+    #[test]
+    fn pre_expanded_prompt_profile_headers_attribute_role_issue_and_pr_identically() {
+        let builder_head = r#"{"type":"user","message":{"content":"This session was invoked as `/loom:builder 17331`, with the argument `17331`.\n\n# Loom Builder"}}"#;
+        assert!(head_names_issue_session(builder_head, 17331));
+        assert!(!head_names_issue_session(builder_head, 1733));
+        assert!(crate::role_tick_telemetry::head_names_role(builder_head, "builder"));
+        assert!(!crate::role_tick_telemetry::head_names_role(builder_head, "judge"));
+        assert_eq!(
+            crate::activity::transcript_parse::slash_command_role(builder_head),
+            Some("builder".to_string())
+        );
+        assert_eq!(crate::activity::transcript_parse::attribute_issue(builder_head), Some(17331));
+
+        let judge_head = r#"{"type":"user","message":{"content":"This session was invoked as `/loom:judge 415`, with the argument `415`.\n\n# Loom Judge"}}"#;
+        assert!(head_names_pr_session(judge_head, 415));
+        assert!(!head_names_pr_session(judge_head, 41));
+        assert!(crate::role_tick_telemetry::head_names_role(judge_head, "judge"));
+
+        let champ_pr =
+            "This session was invoked as `/loom:champion --pr 99`, with the argument `--pr 99`.";
+        assert!(head_names_pr_session(champ_pr, 99));
+        let champ_iss = "This session was invoked as `/loom:champion --issue 88`, with the argument `--issue 88`.";
+        assert!(head_names_issue_session(champ_iss, 88));
+
+        // Subagent prose without either marker must never match slash_command_role or head_names_role
+        let subagent = "You are a Judge subagent reviewing PR #415 (/loom:judge prose mention).";
+        assert!(!crate::role_tick_telemetry::head_names_role(subagent, "judge"));
+        assert_eq!(crate::activity::transcript_parse::slash_command_role(subagent), None);
     }
 }
