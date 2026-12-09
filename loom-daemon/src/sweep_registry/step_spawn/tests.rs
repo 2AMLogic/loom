@@ -3568,6 +3568,136 @@ fn builders_completion_section_requires_a_parseable_outcome_line() {
     assert_eq!(parsed.target, 13176);
 }
 
+/// #14841: a Judge step ends on the prompt's `## Completion` section, and a
+/// daemon step takes its "Manual invocation" path. On Claude the session
+/// wrote its outcome line as the `echo` of its last Bash call — which returns
+/// to it as a tool result and is never captured — or a summary with no line
+/// at all, so the step closed `class=none`. The sections that define the line
+/// and that end the reply must name the template, place it in the reply's
+/// own text, and refuse the tool-call shape.
+#[test]
+fn judges_completion_section_requires_the_outcome_line_in_the_final_reply() {
+    let prompt = include_str!("../../../../defaults/.claude/commands/loom/judge.md");
+    let completion = &prompt[prompt.rfind("\n## Completion").expect("Completion section")..];
+    let manual = &completion[..completion
+        .find("\n### Autonomous mode")
+        .expect("the manual path")];
+    let argument = &prompt[prompt
+        .find("## Argument Handling")
+        .expect("Argument Handling")..];
+    let argument = &argument[..argument
+        .find("\n## Label Workflow")
+        .expect("Label Workflow")];
+    let template = |section: &str| {
+        let at = section
+            .find("`LOOM_STEP_OUTCOME role=judge")
+            .expect("names the judge outcome line");
+        let rest = &section[at + 1..];
+        rest[..rest.find('`').expect("the code span closes")].to_string()
+    };
+    for section in [argument, manual] {
+        assert_eq!(
+            template(section),
+            "LOOM_STEP_OUTCOME role=judge target=<n> class=<verdict|noop|refused|failed> reason=<token>",
+            "the contract's own line, in the section that ends the reply"
+        );
+        assert!(section.contains("#14841"), "states the failure it prevents");
+        assert!(
+            section
+                .to_lowercase()
+                .contains("never `echo` or `printf` it from a tool call"),
+            "refuses the shape that never reaches the captured output"
+        );
+        assert!(
+            section.contains("a tool call's output returns to you and is never captured"),
+            "says why"
+        );
+        assert!(section.contains("`class=none`"), "names what the step is counted");
+    }
+    assert!(manual.contains("very last line"), "the line ends the reply, after the summary");
+    let concrete = template(manual)
+        .replace("<n>", "14841")
+        .replace("<verdict|noop|refused|failed>", "verdict")
+        .replace("<token>", "approved");
+    let parsed = parse_outcome_line(&concrete).expect("the template parses once filled");
+    assert_eq!(parsed.role, "judge");
+    assert_eq!(parsed.target, 14841);
+    assert_eq!(parsed.class, StepOutcomeClass::Verdict);
+    assert_eq!(parsed.reason, "approved");
+}
+
+/// #14841: the retained capture of a real Claude Judge step (sanitized) that
+/// posted `changes-requested` and exited 0. Its session did write the outcome
+/// line — as the `echo` of its last Bash call. A tool call's stdout returns
+/// to the model as that call's result; it is never on the step's captured
+/// output, so the log every reader looks at holds the final reply and none
+/// of the line. The parser is not at fault: the very line the session wrote
+/// parses. Only its stream was wrong, and the absent line stays `none`.
+#[test]
+fn a_claude_judge_that_echoed_its_outcome_line_in_a_tool_call_ends_none() {
+    const SWEEP: &str = "step-judge-4242-1795634287";
+    const ITEM: u32 = 4242;
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("step-judge-4242.log");
+    let captured = include_str!("fixtures/claude_judge_final_message_no_line.txt");
+    std::fs::write(&log, captured).unwrap();
+
+    // The negative case: the step's own dispatch section carries no line, so
+    // the capture, its projection and the release all read `none`.
+    assert!(read_outcome_line(&log, SWEEP, StepRole::Judge, ITEM).is_none());
+    assert_eq!(step_outcome_projection(None), ("none".to_string(), String::new()));
+    assert!(section_outcome(&log, SWEEP, StepRole::Judge, ITEM).is_none());
+    assert_eq!(release_class_fallback(&log, SWEEP, StepRole::Judge, ITEM), "failed");
+
+    // The same session's transcript: the line went into its last Bash call …
+    let transcript = include_str!("fixtures/claude_judge_outcome_line_echoed_in_a_tool_call.jsonl");
+    let rows: Vec<serde_json::Value> = transcript
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("a transcript row"))
+        .collect();
+    let block = |row: usize, kind: &str| {
+        rows[row]["message"]["content"]
+            .as_array()
+            .expect("content blocks")
+            .iter()
+            .find(|b| b["type"] == kind)
+            .unwrap_or_else(|| panic!("{kind} block in row {row}"))
+    };
+    assert_eq!(rows[0]["message"]["stop_reason"], "tool_use");
+    assert_eq!(rows[2]["message"]["stop_reason"], "end_turn");
+    let command = block(0, "tool_use")["input"]["command"]
+        .as_str()
+        .expect("the Bash command");
+    let stdout = rows[1]["toolUseResult"]["stdout"]
+        .as_str()
+        .expect("its stdout");
+    let final_text = block(2, "text")["text"].as_str().expect("the final reply");
+
+    // … and came back to the model as that call's result …
+    assert!(
+        stdout.lines().any(
+            |l| l == "LOOM_STEP_OUTCOME role=judge target=4242 class=verdict reason=ci-failure"
+        ),
+        "{stdout}"
+    );
+    // … but never onto the captured output: the log holds the final reply and
+    // nothing of the call.
+    assert!(captured.contains(final_text), "the log is that reply");
+    assert!(!captured.contains("LOOM_STEP_OUTCOME"));
+
+    // The final reply is prose alone: no prefix at all, so an absent line,
+    // not a refused one.
+    assert_eq!(super::capture::outcome_line_verdict(final_text, "judge", ITEM), None);
+
+    // The line the session did write is one the parser accepts: on the
+    // captured output it would have closed the step `verdict`.
+    let echoed = parse_outcome_line(command).expect("the echoed line parses");
+    assert_eq!(echoed.role, "judge");
+    assert_eq!(echoed.target, ITEM);
+    assert_eq!(echoed.class, StepOutcomeClass::Verdict);
+    assert_eq!(echoed.reason, "ci_failure");
+}
+
 #[test]
 fn a_step_prompt_states_its_invocation_in_its_first_and_last_line() {
     let repo = tempdir().unwrap();
