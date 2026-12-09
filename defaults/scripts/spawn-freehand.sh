@@ -176,9 +176,15 @@ if [[ -z "$GUARD_BRIDGE" ]]; then
     exit 78
 fi
 
-# Expand `/loom:<role>` prompt (honoring LOOM_PROMPT_PROFILE=minimal|stock)
+# Resolve effective prompt profile (LOOM_PROMPT_PROFILE > runtimes.rolePromptProfiles > runtimes.promptProfile > stock)
+EFFECTIVE_PROMPT_PROFILE="${LOOM_PROMPT_PROFILE:-stock}"
+if declare -F loom_read_configured_prompt_profile >/dev/null 2>&1; then
+    _fh_role="$(loom_extract_prompt_role "$PROMPT")"
+    _fh_req="$(loom_read_configured_prompt_profile "$REPO_ROOT" "$_fh_role")"
+    EFFECTIVE_PROMPT_PROFILE="$(loom_resolve_effective_prompt_profile "$_fh_req" "freehand" "$MODEL" "$PROMPT")"
+fi
 if [[ "$HAS_PROMPT" == "true" ]] && declare -F loom_expand_role_prompt >/dev/null 2>&1; then
-    PROMPT="$(loom_expand_role_prompt "$PROMPT" "$REPO_ROOT")"
+    PROMPT="$(loom_expand_role_prompt "$PROMPT" "$REPO_ROOT" "$EFFECTIVE_PROMPT_PROFILE")"
 fi
 
 CLI_ARGS=()
@@ -223,7 +229,7 @@ WORK_CWD="$(pwd -P)"
 # Default folder trust: untrusted under LOOM_PROMPT_PROFILE=minimal (avoids
 # dumping 22KB+ repo CLAUDE.md + dozens of skills into Turn 1), trusted under stock.
 DEFAULT_TRUST="trusted"
-[[ "${LOOM_PROMPT_PROFILE:-stock}" == "minimal" ]] && DEFAULT_TRUST="untrusted"
+[[ "$EFFECTIVE_PROMPT_PROFILE" == "minimal" || "$EFFECTIVE_PROMPT_PROFILE" == "freehand" ]] && DEFAULT_TRUST="untrusted"
 TRUST_SETTING="${LOOM_FREEHAND_TRUST_REPO:-}"
 if [[ "$TRUST_SETTING" == "1" || "$TRUST_SETTING" == "true" || "$TRUST_SETTING" == "trusted" ]]; then
     FOLDER_TRUST="trusted"
@@ -233,7 +239,7 @@ else
     FOLDER_TRUST="$DEFAULT_TRUST"
 fi
 
-BASH_TIMEOUT_S="${LOOM_FREEHAND_BASH_TIMEOUT_S:-600}"
+BASH_TIMEOUT_S="${LOOM_FREEHAND_BASH_TIMEOUT_S:-3600}"
 
 python3 - "$LAUNCH_HOME/config.json" "$GUARD_BRIDGE" "$REPO_ROOT" "$WORK_CWD" "$FOLDER_TRUST" "$BASH_TIMEOUT_S" <<'PY'
 import json, os, pathlib, shlex, sys

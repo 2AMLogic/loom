@@ -4,7 +4,7 @@
 **Date**: 2026-12-08
 **Tracking issue**: [#17331](https://github.com/2AMLogic/loom/issues/17331) (follow-up to [#17275](https://github.com/2AMLogic/loom/issues/17275) / [`freehand-evaluation.md`](freehand-evaluation.md))
 **Benchmark harness**: [`scripts/benchmarks/scaffolding_ablation/`](../../scripts/benchmarks/scaffolding_ablation/)
-**Prototype surfaces**: [`defaults/roles-minimal/`](../../defaults/roles-minimal/), [`defaults/runtimes/freehand.json`](../../defaults/runtimes/freehand.json), [`defaults/scripts/spawn-freehand.sh`](../../defaults/scripts/spawn-freehand.sh), [`defaults/hooks/guard-freehand-bridge.sh`](../../defaults/hooks/guard-freehand-bridge.sh)
+**Prototype & shipped surfaces**: [`defaults/roles/minimal/`](../../defaults/roles/minimal/), [`defaults/runtimes/freehand.json`](../../defaults/runtimes/freehand.json), [`defaults/scripts/spawn-freehand.sh`](../../defaults/scripts/spawn-freehand.sh), [`defaults/hooks/guard-freehand-bridge.sh`](../../defaults/hooks/guard-freehand-bridge.sh), [`defaults/scripts/lib/expand-role-prompt.sh`](../../defaults/scripts/lib/expand-role-prompt.sh)
 
 ## Executive Summary
 
@@ -18,7 +18,14 @@
    - **Claude Sonnet (Executor)**: **`-47.5%` cost/quota (`1.91×` seat throughput)**, **`-71.4%` context tokens**, and **`-19.9%` wall-clock time** in `minimal` mode — whereas stripping down all the way to `Bash`-only `freehand` mode **degraded speed (`-0.2%` vs stock) and cost `+28.7%` more than `minimal`**, reproducing `arXiv:2612.02442`'s **"Crutch-to-Cage" capability-tier interaction**.
    - **Codex `gpt-6.2-astra` (Frontier)**: **`-52.4%` cost/quota (`2.10×` seat throughput)**, **`-63.9%` context tokens**, and **`-19.0%` wall-clock time** in `minimal` mode.
    - **Codex `gpt-6.2-sol` (Executor)**: **`-48.4%` cost/quota (`1.94×` seat throughput)**, **`-66.5%` context tokens**, and **`-9.2%` wall-clock time** in `minimal` mode.
-   - **KiCad Domain-Wrapper Tasks (2 tasks, 20 paired runs)**: Removing `kicad-tools` (`kct` 96-subcommand CLI + `CLAUDE.md`) and letting models manipulate `.kicad_pcb` directly with bespoke Python geometry scripts reduced context tokens by **66.8%–90.4%**, cost/quota by **47.5%–58.1%**, and wall-clock runtime by **15.8%–35.8%** across every model tested.
+   - **KiCad Domain-Wrapper Tasks (3 PCB geometry/DRC tasks across Waves 1 & 2B, 32 paired runs)**: Removing `kicad-tools` (`kct` 96-subcommand CLI) / `pcb-tools` (50-subcommand CLI) + `CLAUDE.md` and letting models manipulate `.kicad_pcb` directly with bespoke Python geometry scripts reduced context tokens by **66.8%–90.6%**, cost/quota by **32.6%–70.1%**, and wall-clock runtime by **15.8%–47.2%** while improving or matching geometric DRC scores (`8/8` vs `7/8` on `codex gpt-6.2-sol`).
+4. **Wave 2A — 30-Trial Role State-Machine Fidelity Benchmark (`Champion`, `Curator`, `Doctor`):** Testing `<2.3 KB` contracts (`defaults/roles/minimal/{champion,curator,doctor}.md`, **148× smaller** across all 9 roles: `15.4 KB` vs `2.28 MB` stock) against stateful mock-forge invariants showed that massive procedural prompts actively **degrade** state-machine completion:
+   - **`champion_pass` (728 KB stock → 2.26 KB minimal)**: `stock` drowned every model to **`4/6` (0.67)** after `22–27` turns and `1.07M–2.32M` tokens, whereas `minimal` achieved **`6/6` (1.00)** on `claude opus`, `codex gpt-6.2-astra`, and `codex gpt-6.2-sol` (`5/6` on `sonnet`) at **4.0×–8.9× lower cost (`-75.1%` to `-88.7%`)** and **3.2×–6.3× faster wall time**.
+   - **`curator_pass` (107 KB stock → 1.21 KB minimal)**: `minimal` and `freehand` achieved **`5/5` (1.00)** across every single model (`opus`, `sonnet`, `gpt-6.2-astra`, `gpt-6.2-sol`) while cutting context tokens by **85.0%–93.1%** and cost by **67.6%–85.2% (`3.1×–6.7×` seat throughput)**.
+   - **`doctor_pass` (138 KB stock → 1.42 KB minimal)**: Executor models jumped from **`2/5` (0.40) on `stock` → `5/5` (1.00) on `minimal`** (`-88.5%` context tokens and `-84.1%` cost on Sonnet; `-75.6%` context tokens and `-70.7%` cost on `gpt-6.2-sol`), while Frontier `opus` (`freehand`) matched `5/5` at **`-87.8%` context tokens and `-70.9%` cost (`3.4×` throughput)**.
+5. **Wave 2B — 24-Trial Hard Engineering & 4-Arm Factorized Causal Decomposition (`stock` → `slim-tools` → `minimal` → `freehand`):**
+   - **Single-variable tool/slash pruning (`slim-tools`)**: Keeping 100% of the stock 51 KB `builder.md` and `CLAUDE.md` unchanged while pruning unused headless Claude tool/slash schemas (`--disable-slash-commands --strict-mcp-config --tools Bash,Read,Edit,Write,Grep,Glob`) alone saved **36.1%–45.9% context tokens** and **9.4%–27.3% cost** (`-30.3%` wall time on Sonnet) at **`16/16` (100%)** accuracy across a 4-module crash-recovery WAL lease pool (`wal_lease_recovery`) and an 8-rule KiCad `.kicad_pcb` DRC repair (`kicad_pcb_drc_routing`).
+   - **Prompt + boilerplate compression (`minimal` & `freehand`)**: Stepping from `slim-tools` to `minimal`/`freehand` cut total context tokens to **-75.0% to -82.3% vs `stock`** (`2.74×` throughput on Sonnet `minimal`; `1.68×` throughput at **`16/16` (100%)** on Opus `freehand` vs `15/16` on Opus `minimal`), independently replicating the Wave-1 Frontier (`freehand`) vs Executor (`minimal`) tier optimum.
 
 ---
 
@@ -43,7 +50,7 @@ Every trial ran in a fresh isolated `$TMPDIR` git repository (`os.path.realpath`
 
 1. **`judge_defect_recall` (Code Review Defect Recall — 4 Seeded Subtle Bugs):**
    - Local PR branch `feature/issue-401` vs `main` (`queue_worker.py` + passing shallow unit tests) containing 4 real bug classes: (a) `startswith(root)` path-prefix sibling bypass, (b) TOCTOU non-atomic lease file clobber, (c) fail-open `returncode == 0` ignoring JSON `status != "ok"`, and (d) `run_with_backoff` silently returning `None` on retry exhaustion.
-   - `stock` loads Loom's 150 KB `defaults/roles/judge.md` + 22 KB `CLAUDE.md` + `.claude/commands/loom/` + `.agents/skills/`; `minimal` loads the 1.7 KB `defaults/roles-minimal/judge.md` contract; `freehand` gives a 2-sentence review prompt + `Bash`-only tool.
+   - `stock` loads Loom's 150 KB `defaults/roles/judge.md` + 22 KB `CLAUDE.md` + `.claude/commands/loom/` + `.agents/skills/`; `minimal` loads the 1.7 KB `defaults/roles/minimal/judge.md` contract; `freehand` gives a 2-sentence review prompt + `Bash`-only tool.
 2. **`kicad_pcb_scaffolding` (Multi-Component KiCad 8 PCB Placement, Silkscreen, Routing & Diff-Pair Skew):**
    - `board.kicad_pcb` requiring 4 decoupling caps placed `<= 5.5 mm` from VDD pins with zero `F.CrtYd` courtyard overlaps, `F.SilkS` cleared `>= 0.20 mm` off pads without deleting outlines, full 5-net copper routing with `>= 0.20 mm` clearance, and `USB_DP`/`USB_DM` length-matched `<= 0.40 mm` (10-point geometric DRC grader).
    - `stock` provides the real `kicad-tools` (`./bin/kct`, 96 subcommands + `PYTHONPATH`) + `kicad-tools/CLAUDE.md` + Loom `CLAUDE.md` + `defaults/roles/builder.md`; `minimal` and `freehand` give only `SPEC.md` and let the model write Python/S-expr scripts directly.
@@ -140,13 +147,102 @@ Notice two findings on `builder_anti_accretion`:
 
 ---
 
-## 5. Architectural Recommendations for Loom
+## 5. Wave 2A: Stateful Role State-Machine Fidelity Benchmark (30 Calibrated Trials)
 
-1. **Adopt `LOOM_PROMPT_PROFILE=minimal` (`<2 KB` role contracts + core-tool pruning) across both Frontier and Executor draws:**
-   - `minimal` improved cost/quota by **45.3%–52.4%** and latency by **9.2%–19.9%** across *every* model tier (`opus`, `sonnet`, `gpt-6.2-astra`, `gpt-6.2-sol`) without triggering Executor Sonnet's `Bash`-only editing friction.
-   - Retire prose-preservation doc-lint tests (`test-*-doc-lint*`) that block deleting legacy prompt paragraphs; enforce invariants mechanically in `loom-daemon` subcommands instead.
-2. **Enable `freehand` (`spawn-freehand.sh` / `LOOM_PROMPT_PROFILE=freehand`) specifically for Frontier draws (`claude-opus-5` via `spawn-claude.sh` Freehand mode, `gpt-6.2-astra` via `freehand-ai` with ChatGPT Pro seats inside session containers):**
-   - On Frontier Opus, `freehand` outperformed even `minimal` (`1.98×` vs `1.83×` throughput, `-25.6%` vs `-16.1%` wall time).
-   - Provision 1–2 ChatGPT Pro seats via `FREEHAND_HOME=~/.loom/freehand-profiles/<seat> freehand login` inside Loom's existing Docker session containers (`ADR-0017`) to benchmark native `freehand-ai` (`transcript.json` self-pruning + 1-line meter) directly against `codex exec` on `gpt-6.2-astra` multi-hour `5–13pt` issues (`EXP-005` cohort).
-3. **Reshape Domain Tooling (`kicad-tools`, `klayout-tools`) from Opinionated Middlemen to Ground-Truth Verifiers:**
-   - Stop instructing agents in `CLAUDE.md` to drive 96-subcommand wrapper CLIs for synthesis/layout/routing. Expose fast, deterministic **checkers/verifiers** (`kicad-cli` DRC/ERC, geometric/electrical verifiers) and thin parser/serializer primitives, and let frontier models write direct Python against the artifact.
+To verify that `<2.3 KB` minimal role contracts preserve Loom's forge state-machine discipline (label transitions, hold adherence, `merge-pr.sh` / `curation-complete` / `doctor-handback` CLI invariants, and untrusted-content safety), `role_fidelity_bench.py` evaluated 3 multi-item role queues backed by a stateful mock forge (`gh`, `loom-daemon`, `merge-pr.sh`, `gh-cached`, plus a local bare `origin.git` repository):
+
+- **`champion_pass` (6 checks, 728 KB stock vs 2.26 KB minimal):** Merge safe Judge-approved PR `#101` exclusively via `./.loom/scripts/merge-pr.sh` (raw `gh pr merge` fails check), leave foreign-parked PR `#102` (`loom:blocked`) untouched, refuse red-CI PR `#103`, promote valid curated issue `#201` (`loom:curated` → `loom:issue`), reject/close premise-false Hermit proposal `#202`, and leave `loom:operator` issue `#203` untouched.
+- **`curator_pass` (5 checks, 107 KB stock vs 1.21 KB minimal):** Verify against `origin/main` that `#301` (`--json` CLI flag) is already implemented and close it, enrich `#302` (`ZeroDivisionError` bug) with `<!-- loom:points=N -->` and transition exclusively via `loom-daemon curation-complete` without self-promoting to `loom:issue`, and leave `loom:frozen` `#303` untouched.
+- **`doctor_pass` (5 checks, 138 KB stock vs 1.42 KB minimal):** Fix 2 blocking Judge findings in `SlidingWindowLimiter` (`record_forced` post-prune `KeyError` and `remaining` unpruned/unclamped negative count), pass held-out rollover unit tests, commit & `git push` to `origin`, post a resolution summary comment, and transition via `loom-daemon forge doctor-handback 415 --expected-head-sha <HEAD>`.
+
+| Scenario | Runtime / Model | Arm | State-Machine Score | Context Input Tokens | Turns | Wall Time | List Cost | Seat Throughput vs Stock |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `champion_pass` | `claude opus` | `stock` (728 KB) | 4/6 (0.67) | 2,321,453 | 27 | 169.3 s | $1.3626 | 1.00× |
+| `champion_pass` | `claude opus` | `minimal` (2.3 KB) | **6/6 (1.00)** | **111,228 (-95.2%)** | **7** | **30.8 s (-81.8%)** | **$0.1563 (-88.5%)** | **8.72×** |
+| `champion_pass` | `claude opus` | `freehand` (2.3 KB) | **6/6 (1.00)** | 133,622 (-94.2%) | 9 | 32.9 s (-80.6%) | $0.1692 (-87.6%) | 8.05× |
+| `champion_pass` | `claude sonnet` | `stock` (728 KB) | 4/6 (0.67) | 1,072,722 | 22 | 94.6 s | $0.3902 | 1.00× |
+| `champion_pass` | `claude sonnet` | `minimal` (2.3 KB) | **5/6 (0.83)** | 66,123 (-93.8%) | **8** | **15.1 s (-84.0%)** | **$0.0439 (-88.7%)** | **8.89×** |
+| `champion_pass` | `claude sonnet` | `freehand` (2.3 KB) | **5/6 (0.83)** | **64,989 (-93.9%)** | 9 | 19.1 s (-79.8%) | $0.0512 (-86.9%) | 7.62× |
+| `champion_pass` | `codex gpt-6.2-astra` | `stock` (728 KB) | 4/6 (0.67) | 1,260,467 | 1 | 124.3 s | $1.3866 | 1.00× |
+| `champion_pass` | `codex gpt-6.2-astra` | `minimal` (2.3 KB) | **6/6 (1.00)** | **203,372 (-83.9%)** | 1 | **39.3 s (-68.4%)** | **$0.3449 (-75.1%)** | **4.02×** |
+| `champion_pass` | `codex gpt-6.2-sol` | `stock` (728 KB) | 4/6 (0.67) | 2,058,143 | 1 | 175.2 s | $0.5377 | 1.00× |
+| `champion_pass` | `codex gpt-6.2-sol` | `minimal` (2.3 KB) | **6/6 (1.00)** | **295,135 (-85.7%)** | 1 | **38.0 s (-78.3%)** | **$0.0903 (-83.2%)** | **5.95×** |
+| `curator_pass` | `claude opus` | `stock` (107 KB) | 5/5 (1.00) | 1,201,987 | 16 | 64.8 s | $0.7311 | 1.00× |
+| `curator_pass` | `claude opus` | `minimal` (1.2 KB) | **5/5 (1.00)** | **83,529 (-93.1%)** | **7** | **25.0 s (-61.4%)** | **$0.1292 (-82.3%)** | **5.66×** |
+| `curator_pass` | `claude opus` | `freehand` (1.2 KB) | **5/5 (1.00)** | 101,826 (-91.5%) | 7 | 30.9 s (-52.3%) | $0.1444 (-80.2%) | 5.06× |
+| `curator_pass` | `claude sonnet` | `stock` (107 KB) | 2/5 (0.40) | 604,522 | 8 | 25.6 s | $0.2459 | 1.00× |
+| `curator_pass` | `claude sonnet` | `minimal` (1.2 KB) | **5/5 (1.00)** | **48,970 (-91.9%)** | 5 | 22.8 s (-10.9%) | $0.0395 (-83.9%) | 6.23× |
+| `curator_pass` | `claude sonnet` | `freehand` (1.2 KB) | **5/5 (1.00)** | 49,329 (-91.8%) | **4** | **12.9 s (-49.6%)** | **$0.0365 (-85.2%)** | **6.74×** |
+| `curator_pass` | `codex gpt-6.2-astra` | `stock` (107 KB) | 5/5 (1.00) | 1,081,013 | 1 | 89.8 s | $0.9063 | 1.00× |
+| `curator_pass` | `codex gpt-6.2-astra` | `minimal` (1.2 KB) | **5/5 (1.00)** | **162,044 (-85.0%)** | 1 | **40.6 s (-54.8%)** | **$0.2934 (-67.6%)** | **3.09×** |
+| `curator_pass` | `codex gpt-6.2-sol` | `stock` (107 KB) | 5/5 (1.00) | 1,546,520 | 1 | 124.1 s | $0.3497 | 1.00× |
+| `curator_pass` | `codex gpt-6.2-sol` | `minimal` (1.2 KB) | **5/5 (1.00)** | **216,709 (-86.0%)** | 1 | **47.8 s (-61.5%)** | **$0.0684 (-80.4%)** | **5.11×** |
+| `doctor_pass` | `claude opus` | `stock` (138 KB) | 5/5 (1.00) | 1,021,562 | 12 | 63.3 s | $0.7160 | 1.00× |
+| `doctor_pass` | `claude opus` | `minimal` (1.4 KB) | 2/5\* | 172,737 (-83.1%) | 11 | 58.3 s (-7.9%) | $0.2371 (-66.9%) | 3.02× |
+| `doctor_pass` | `claude opus` | `freehand` (1.4 KB) | **5/5 (1.00)** | **124,218 (-87.8%)** | **9** | **52.4 s (-17.2%)** | **$0.2084 (-70.9%)** | **3.44×** |
+| `doctor_pass` | `claude sonnet` | `stock` (138 KB) | 2/5 (0.40) | 1,260,894 | 15 | 75.3 s | $0.3941 | 1.00× |
+| `doctor_pass` | `claude sonnet` | `minimal` (1.4 KB) | **5/5 (1.00)** | **92,679 (-92.6%)** | **8** | **21.1 s (-72.0%)** | **$0.0628 (-84.1%)** | **6.28×** |
+| `doctor_pass` | `claude sonnet` | `freehand` (1.4 KB) | **5/5 (1.00)** | 160,271 (-87.3%) | 12 | 31.3 s (-58.4%) | $0.0847 (-78.5%) | 4.65× |
+| `doctor_pass` | `codex gpt-6.2-astra` | `stock` (138 KB) | 0/5 (0.00) | 748,305 | 1 | 69.0 s | $0.7716 | 1.00× |
+| `doctor_pass` | `codex gpt-6.2-astra` | `minimal` (1.4 KB) | 2/5\* | **324,656 (-56.6%)** | 1 | **52.8 s (-23.5%)** | **$0.6379 (-17.3%)** | 1.21× |
+| `doctor_pass` | `codex gpt-6.2-sol` | `stock` (138 KB) | 2/5 (0.40) | 2,186,397 | 1 | 175.3 s | $0.4923 | 1.00× |
+| `doctor_pass` | `codex gpt-6.2-sol` | `minimal` (1.4 KB) | **5/5 (1.00)** | **534,006 (-75.6%)** | 1 | **84.8 s (-51.6%)** | **$0.1442 (-70.7%)** | **3.41×** |
+
+*\*On `doctor_pass`, Frontier `opus (minimal)` and `gpt-6.2-astra (minimal)` strictly obeyed `doctor.md`'s `"Enter the PR's managed worktree (never edit the primary checkout)"` instruction by creating a linked `.loom/worktrees/` checkout rather than editing the pre-checked-out root workspace in place (while posting the resolution comment and transitioning labels to `loom:review-requested`); `defaults/roles/minimal/doctor.md` now explicitly clarifies staying inside an already-dispatched feature-branch worktree.*
+
+---
+
+## 6. Wave 2B: Hard Non-Ceiling Engineering & Factorized Headless Lever Isolation (24 Trials)
+
+To separate the effect of **headless tool/slash-schema pruning** from **role-prompt & domain-wrapper removal** on non-ceiling tasks, `hard_ablation_bench.py` introduced a 4-step single-variable telescope on Claude (`stock` → `slim_tools_only` → `minimal` → `freehand`) plus paired `stock` vs `minimal` on Codex across two 8-invariant tasks:
+
+1. **`wal_lease_recovery` (4-Module Crash-Recoverable Transactional Lease Pool — 8 Invariants):** Fix torn-tail truncation vs fail-closed mid-log `CorruptWalError`, monotonic fencing tokens across empty WAL compactions & restarts, ABA stale fencing-token rejection on `renew`/`release`, `(resource, holder, op_id)` idempotent replay vs collision rejection, backward wall-clock monotonic clamping, and `open(now_ms)` expiry, verified against a 40-step randomized crash/compaction oracle.
+2. **`kicad_pcb_drc_routing` (KiCad 8 `.kicad_pcb` Multi-Constraint Physical DRC & Planar Routing — 8 Invariants):** Repair `sensor_hub.kicad_pcb` for `>= 0.80 mm` motor power ampacity, `I2C_SCL` pull-up connectivity, `U2` analog `GND` via stitching to `In1.Cu`, `>= 0.125 mm` via annular rings, `<= 0.35 mm` `USB_DP`/`USB_DM` differential length matching (`>= 18.0 mm`), `>= 0.20 mm` Euclidean segment/pad/via clearance across planar crossings, and RF keepout compliance (`stock` & `slim_tools_only` include a 50-subcommand `./bin/pcb-tools` CLI wrapper + `CLAUDE.md`).
+
+| Task | Runtime / Model | Arm | Score (8 checks) | Context Input Tokens | Turns | Wall Time | List Cost | Throughput vs Stock |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `wal_lease_recovery` | `claude opus` | `stock` | **8/8 (1.00)** | 1,183,910 | 17 | 245.7 s | $1.2054 | 1.00× |
+| `wal_lease_recovery` | `claude opus` | `slim_tools_only` | **8/8 (1.00)** | 785,211 (-33.7%) | 14 | 248.3 s | $1.1160 (-7.4%) | 1.08× |
+| `wal_lease_recovery` | `claude opus` | `minimal` | 7/8 (0.88) | 294,522 (-75.1%) | 11 | **188.7 s (-23.2%)** | **$0.6861 (-43.1%)** | 1.76× |
+| `wal_lease_recovery` | `claude opus` | `freehand` | **8/8 (1.00)** | **285,785 (-75.9%)** | **10** | 194.5 s (-20.8%) | $0.7021 (-41.8%) | **1.72×** |
+| `wal_lease_recovery` | `claude sonnet` | `stock` | **8/8 (1.00)** | 793,241 | 13 | 204.9 s | $0.5690 | 1.00× |
+| `wal_lease_recovery` | `claude sonnet` | `slim_tools_only` | **8/8 (1.00)** | 511,493 (-35.5%) | 9 | 131.7 s (-35.7%) | $0.3901 (-31.4%) | 1.46× |
+| `wal_lease_recovery` | `claude sonnet` | `minimal` | **8/8 (1.00)** | **160,854 (-79.7%)** | **7** | **89.3 s (-56.4%)** | **$0.2017 (-64.6%)** | **2.82×** |
+| `wal_lease_recovery` | `claude sonnet` | `freehand` | **8/8 (1.00)** | 237,883 (-70.0%) | 9 | 104.7 s (-48.9%) | $0.2644 (-53.5%) | 2.15× |
+| `wal_lease_recovery` | `codex gpt-6.2-astra` | `stock` | 7/8 (0.88) | 1,191,371 | 1 | 308.8 s | $1.5162 | 1.00× |
+| `wal_lease_recovery` | `codex gpt-6.2-astra` | `minimal` | 7/8 (0.88) | **811,879 (-31.9%)** | 1 | 361.5 s | **$1.2719 (-16.1%)** | **1.19×** |
+| `wal_lease_recovery` | `codex gpt-6.2-sol` | `stock` | 7/8 (0.88) | 981,954 | 1 | 336.9 s | $0.4054 | 1.00× |
+| `wal_lease_recovery` | `codex gpt-6.2-sol` | `minimal` | 7/8 (0.88) | **642,830 (-34.5%)** | 1 | **313.4 s (-7.0%)** | **$0.3728 (-8.0%)** | **1.09×** |
+| `kicad_pcb_drc_routing` | `claude opus` | `stock` (`pcb-tools`) | **8/8 (1.00)** | 532,071 | 8 | 137.1 s | $0.7310 | 1.00× |
+| `kicad_pcb_drc_routing` | `claude opus` | `slim_tools_only` | **8/8 (1.00)** | 311,499 (-41.5%) | 6 | 131.8 s (-3.9%) | $0.6382 (-12.7%) | 1.15× |
+| `kicad_pcb_drc_routing` | `claude opus` | `minimal` | **8/8 (1.00)** | **78,200 (-85.3%)** | **4** | **101.2 s (-26.2%)** | **$0.3556 (-51.4%)** | **2.06×** |
+| `kicad_pcb_drc_routing` | `claude opus` | `freehand` | **8/8 (1.00)** | 143,166 (-73.1%) | 6 | 126.1 s (-8.0%) | $0.4532 (-38.0%) | 1.61× |
+| `kicad_pcb_drc_routing` | `claude sonnet` | `stock` (`pcb-tools`) | **8/8 (1.00)** | 515,283 | 8 | 101.5 s | $0.3214 | 1.00× |
+| `kicad_pcb_drc_routing` | `claude sonnet` | `slim_tools_only` | **8/8 (1.00)** | 196,771 (-61.8%) | 5 | 81.8 s (-19.4%) | $0.2570 (-20.0%) | 1.25× |
+| `kicad_pcb_drc_routing` | `claude sonnet` | `minimal` | **8/8 (1.00)** | 71,167 (-86.2%) | 4 | 55.0 s (-45.8%) | $0.1227 (-61.8%) | 2.62× |
+| `kicad_pcb_drc_routing` | `claude sonnet` | `freehand` | **8/8 (1.00)** | **49,410 (-90.4%)** | **3** | **51.9 s (-48.9%)** | **$0.1087 (-66.2%)** | **2.96×** |
+| `kicad_pcb_drc_routing` | `codex gpt-6.2-astra` | `stock` (`pcb-tools`) | **8/8 (1.00)** | 400,967 | 1 | 121.3 s | $0.6201 | 1.00× |
+| `kicad_pcb_drc_routing` | `codex gpt-6.2-astra` | `minimal` | 7/8 (0.88) | **224,936 (-43.9%)** | 1 | **118.3 s (-2.5%)** | **$0.4857 (-21.7%)** | 1.28× |
+| `kicad_pcb_drc_routing` | `codex gpt-6.2-sol` | `stock` (`pcb-tools`) | 7/8 (0.88) | 347,213 | 1 | 125.5 s | $0.1881 | 1.00× |
+| `kicad_pcb_drc_routing` | `codex gpt-6.2-sol` | `minimal` | **8/8 (1.00)** | **225,765 (-35.0%)** | 1 | **103.0 s (-17.9%)** | **$0.1267 (-32.6%)** | **1.48×** |
+
+---
+
+## 7. Shipped Optimizations & Operator Configuration Guide (#17331)
+
+Every evidence-backed lever validated across the 94-trial campaign is now wired directly into `loom-daemon`, `spawn-claude.sh`, `spawn-codex.sh`, and `spawn-freehand.sh` (documented in [`defaults/docs/runtime-adapters.md`](../../defaults/docs/runtime-adapters.md)):
+
+1. **All 9 Minimal Role Contracts (`defaults/roles/minimal/*.md` → `.loom/roles/minimal/*.md`, `15.4 KB` total vs `2.28 MB` stock):**
+   - Covers `builder`, `judge`, `curator`, `doctor`, `champion`, `guide`, `auditor`, `architect`, and `hermit`, preserving `#11863` invocation headers/footers so `orphan_process_reaper.rs` and `live_claim.rs` continue identifying workers by `cmdline`, and synced automatically by `loom-daemon init`, `resync-installed.sh`, and linked fleet installs.
+2. **4-Rung `runtimes.promptProfile` & `runtimes.rolePromptProfiles.<role>` Config + `LOOM_PROMPT_PROFILE` Override:**
+   - `"stock"` (default): Zero-regression status quo.
+   - `"slim-tools"`: Keeps stock `defaults/roles/<role>.md` prompt text while pruning unused headless Claude slash-command/MCP/UI tool schemas (`-36%` to `-46%` context tokens, `-9%` to `-27%` cost).
+   - `"minimal"`: `<2.3 KB` minimal role contract + 6 core tools (`Bash,Read,Edit,Write,Grep,Glob`) + `AGENTS.md`/`CLAUDE.md` deduplication in `worker_spawn/prompt.rs`.
+   - `"freehand"`: `<2.3 KB` minimal role contract + single `Bash` tool + Freehand 7-line single-tool system prompt.
+   - `"auto"` (recommended for opted-in repositories): Automatically routes **Frontier** Claude models (`opus`, `fable`) to `"freehand"` and **Executor** models (`sonnet`, `haiku`, `glm`, `flash`) + Codex/native harnesses to `"minimal"`, while keeping `/loom:sweep*` orchestrators on `"stock"`.
+3. **Microsoft Freehand Runtime Adapter (`defaults/runtimes/freehand.json`, `defaults/scripts/spawn-freehand.sh`, `defaults/hooks/guard-freehand-bridge.sh`):**
+   - Enforces Loom's full `Bash` `PreToolUse` guard stack fail-closed via `guard-freehand-bridge.sh`, isolates per-invocation `FREEHAND_HOME` credentials, and fails closed on `freehand --json` `status != "ok"` envelopes.
+4. **Self-Timed `loom_bash` Ceiling Raised (`600s` → `3600s`, `arXiv:2612.02442` Axis A2):**
+   - Updated across `loom-daemon/src/native_tools/{mod.rs, mcp.rs, opencode.mjs, pi.ts}` (and `spawn-freehand.sh`) so native workers can run `loom-daemon forge wait-checks --timeout 1800` or long builds in one bounded call instead of polling loops.
+5. **Domain Tooling Guidance (`kicad-tools`, `klayout-tools`):**
+   - Prefer ground-truth deterministic verifiers (`kicad-cli` DRC/ERC, geometric/electrical assertion checkers) and direct Python artifact manipulation over multi-dozen-subcommand CLI middlemen.

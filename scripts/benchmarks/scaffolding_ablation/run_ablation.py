@@ -9,7 +9,7 @@ using ONLY approved subscription pools:
 Arms:
   - `stock`:    Full Loom workspace (`CLAUDE.md`, `.claude/commands/loom/`, `.agents/skills/`,
                 stock `defaults/roles/*.md` prompt, and on KiCad: `kicad-tools` 96-subcommand CLI + `CLAUDE.md`).
-  - `minimal`:  Lean workspace + `<2 KB` `defaults/roles-minimal/*.md` contract (`LOOM_PROMPT_PROFILE=minimal`,
+  - `minimal`:  Lean workspace + `<2 KB` `defaults/roles/minimal/*.md` contract (`LOOM_PROMPT_PROFILE=minimal`,
                 `--disable-slash-commands --strict-mcp-config --tools Bash,Read,Edit,Write,Grep,Glob` on Claude).
   - `freehand`: Freehand-equivalent minimal environment (`LOOM_PROMPT_PROFILE=freehand`: 7-line runtime prompt,
                 single `Bash` tool, zero repo boilerplate, zero prescribed workflow).

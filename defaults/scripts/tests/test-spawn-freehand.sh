@@ -104,5 +104,45 @@ assert_eq "exit-0 error JSON fails closed (exit 1)" "$RC_ERR" "1"
 assert_contains "error summary preserved on stdout" "$OUT_ERR" "HTTP 429"
 assert_eq "missing requested profile exits 78 (EX_CONFIG)" "$RC_PROF" "78"
 
+echo "=== 4. All 9 minimal role contracts, config resolution, auto-tier routing, and sweep protection ==="
+for _role in builder judge curator doctor champion guide auditor architect hermit; do
+    _exp="$(LOOM_PROMPT_PROFILE=minimal loom_expand_role_prompt "/loom:${_role} 123" "$REPO_ROOT")"
+    assert_contains "minimal ${_role} carries #11863 invocation header" "$_exp" "This session was invoked as \`/loom:${_role} 123\`"
+    if (( ${#_exp} > 400 && ${#_exp} < 3500 )); then
+        PASS=$((PASS + 1))
+        printf '  PASS: minimal %s size within <3.5 KB budget (%d B)\n' "$_role" "${#_exp}"
+    else
+        FAIL=$((FAIL + 1))
+        printf '  FAIL: minimal %s unexpected size %d B\n' "$_role" "${#_exp}" >&2
+    fi
+done
+
+# Config resolution & precedence
+CFG_WS="$TMP_ROOT/cfg-ws"
+mkdir -p "$CFG_WS/.loom"
+cat >"$CFG_WS/.loom/config.json" <<'JSON'
+{
+  "runtimes": {
+    "promptProfile": "minimal",
+    "rolePromptProfiles": {
+      "champion": "auto",
+      "judge": "slim-tools"
+    }
+  }
+}
+JSON
+assert_eq "config global promptProfile=minimal" "$(LOOM_CONFIG_DEFAULTS_FILE="" loom_read_configured_prompt_profile "$CFG_WS" "builder")" "minimal"
+assert_eq "config rolePromptProfiles.champion=auto" "$(LOOM_CONFIG_DEFAULTS_FILE="" loom_read_configured_prompt_profile "$CFG_WS" "champion")" "auto"
+assert_eq "config rolePromptProfiles.judge alias=slim-tools" "$(LOOM_CONFIG_DEFAULTS_FILE="" loom_read_configured_prompt_profile "$CFG_WS" "code-review-specialist")" "slim-tools"
+assert_eq "LOOM_PROMPT_PROFILE env overrides config" "$(LOOM_CONFIG_DEFAULTS_FILE="" LOOM_PROMPT_PROFILE=stock loom_read_configured_prompt_profile "$CFG_WS" "champion")" "stock"
+
+# Auto tier routing & /loom:sweep protection
+assert_eq "auto + claude + opus -> freehand" "$(loom_resolve_effective_prompt_profile "auto" "claude" "claude-opus-4-7" "/loom:builder 1")" "freehand"
+assert_eq "auto + claude + sonnet -> minimal" "$(loom_resolve_effective_prompt_profile "auto" "claude" "claude-sonnet-4-6" "/loom:builder 1")" "minimal"
+assert_eq "auto + codex + gpt-6.2-astra -> minimal" "$(loom_resolve_effective_prompt_profile "auto" "codex" "gpt-6.2-astra" "/loom:builder 1")" "minimal"
+assert_eq "slim-tools + claude -> slim-tools" "$(loom_resolve_effective_prompt_profile "slim-tools" "claude" "opus" "/loom:judge 1")" "slim-tools"
+assert_eq "auto + /loom:sweep -> stock (protects Task subagents)" "$(loom_resolve_effective_prompt_profile "auto" "claude" "opus" "/loom:sweep 42")" "stock"
+assert_eq "/loom:sweep passes through unexpanded" "$(LOOM_PROMPT_PROFILE=minimal loom_expand_role_prompt "/loom:sweep 42" "$REPO_ROOT")" "/loom:sweep 42"
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [[ "$FAIL" -eq 0 ]]

@@ -1508,21 +1508,48 @@ if [[ "$_loom_print_mode" == "true" ]]; then
     unset _loom_excl_dyn
 
     # --- Minimal / Freehand-style prompt & tool diet (issue #17331) ---
-    # Opt-in (`LOOM_PROMPT_PROFILE=minimal` or `freehand`; default `stock` is
-    # byte-for-byte unchanged):
-    #   1. Pre-expands `/loom:<role> [args]` against `defaults/roles-minimal/`
-    #      (~300-word descriptive contract) before Claude's slash-command
-    #      loader can expand the 75-192 KB stock command file.
-    #   2. Passes `--disable-slash-commands` and (when no `--mcp-config` was
-    #      requested) `--strict-mcp-config` to shed ~15-20K tokens of unused
-    #      skill/MCP tool schemas per turn while keeping PreToolUse hooks active.
-    #   3. Narrows built-in tools to core coding primitives (`Bash,Read,Edit,Write,Grep,Glob`
-    #      for `minimal`, or `Bash` + Freehand's minimal runtime system prompt
-    #      for `freehand`), overridable via `LOOM_CLAUDE_MINIMAL_TOOLS`.
-    if [[ "${LOOM_PROMPT_PROFILE:-stock}" == "minimal" || "${LOOM_PROMPT_PROFILE:-stock}" == "freehand" ]]; then
-        if [[ -f "${_script_dir}/lib/expand-role-prompt.sh" ]]; then
-            # shellcheck source=lib/expand-role-prompt.sh
-            source "${_script_dir}/lib/expand-role-prompt.sh"
+    # Opt-in via `LOOM_PROMPT_PROFILE` or `.loom/config.json` `runtimes.promptProfile` /
+    # `runtimes.rolePromptProfiles.<role>` (`stock` | `slim-tools` | `minimal` | `freehand` | `auto`;
+    # default `stock` is byte-for-byte unchanged):
+    #   - `slim-tools`: pre-expands the stock role prompt and prunes unused headless
+    #     slash-command / MCP / UI tool schemas (`Bash,Read,Edit,Write,Grep,Glob`).
+    #   - `minimal`: pre-expands `defaults/roles/minimal/<role>.md` (<2.3 KB contract)
+    #     plus the same 6 core coding primitives.
+    #   - `freehand`: pre-expands `defaults/roles/minimal/<role>.md` + single `Bash`
+    #     tool + Freehand's 7-line minimal runtime system prompt.
+    #   - `auto`: routes Frontier models (`opus`, `fable`) to `freehand` and Executor
+    #     models (`sonnet`, `haiku`, `glm`, `flash`) to `minimal`, keeping `/loom:sweep*`
+    #     on `stock`.
+    if [[ -f "${_script_dir}/lib/expand-role-prompt.sh" ]]; then
+        # shellcheck source=lib/expand-role-prompt.sh
+        source "${_script_dir}/lib/expand-role-prompt.sh"
+        _prof_prompt=""
+        _prof_model="${LOOM_MODEL:-}"
+        _prof_next=""
+        for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
+            if [[ "$_prof_next" == "prompt" ]]; then
+                _prof_prompt="$_arg"
+                _prof_next=""
+                continue
+            elif [[ "$_prof_next" == "model" ]]; then
+                _prof_model="$_arg"
+                _prof_next=""
+                continue
+            fi
+            case "$_arg" in
+                -p|--print) _prof_next="prompt" ;;
+                --print=*) _prof_prompt="${_arg#--print=}" ;;
+                --model) _prof_next="model" ;;
+                --model=*) _prof_model="${_arg#--model=}" ;;
+                /loom:*) [[ -z "$_prof_prompt" ]] && _prof_prompt="$_arg" ;;
+            esac
+        done
+        _prof_role="$(loom_extract_prompt_role "$_prof_prompt")"
+        _prof_req="$(loom_read_configured_prompt_profile "${WORKSPACE:-$(pwd)}" "$_prof_role")"
+        _prof_eff="$(loom_resolve_effective_prompt_profile "$_prof_req" "claude" "$_prof_model" "$_prof_prompt")"
+        if [[ "$_prof_eff" == "slim-tools" || "$_prof_eff" == "minimal" || "$_prof_eff" == "freehand" ]]; then
+            _exp_mode="minimal"
+            [[ "$_prof_eff" == "slim-tools" ]] && _exp_mode="stock"
             _min_rewritten=()
             _min_expect_prompt=false
             _min_has_mcp=false
@@ -1531,7 +1558,7 @@ if [[ "$_loom_print_mode" == "true" ]]; then
             for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
                 if [[ "$_min_expect_prompt" == "true" ]]; then
                     _min_expect_prompt=false
-                    LOOM_PROMPT_PROFILE=minimal _arg="$(loom_expand_role_prompt "$_arg" "$WORKSPACE")"
+                    _arg="$(loom_expand_role_prompt "$_arg" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
                     _min_rewritten+=("$_arg")
                     continue
                 fi
@@ -1542,7 +1569,7 @@ if [[ "$_loom_print_mode" == "true" ]]; then
                         ;;
                     --print=*)
                         _p_val="${_arg#--print=}"
-                        LOOM_PROMPT_PROFILE=minimal _p_val="$(loom_expand_role_prompt "$_p_val" "$WORKSPACE")"
+                        _p_val="$(loom_expand_role_prompt "$_p_val" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
                         _min_rewritten+=("--print=$_p_val")
                         ;;
                     --mcp-config|--mcp-config=*)
@@ -1558,7 +1585,7 @@ if [[ "$_loom_print_mode" == "true" ]]; then
                         _min_rewritten+=("$_arg")
                         ;;
                     /loom:*)
-                        LOOM_PROMPT_PROFILE=minimal _arg="$(loom_expand_role_prompt "$_arg" "$WORKSPACE")"
+                        _arg="$(loom_expand_role_prompt "$_arg" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
                         _min_rewritten+=("$_arg")
                         ;;
                     *)
@@ -1570,17 +1597,18 @@ if [[ "$_loom_print_mode" == "true" ]]; then
             PASSTHROUGH_ARGS+=(--disable-slash-commands)
             [[ "$_min_has_mcp" == "true" ]] || PASSTHROUGH_ARGS+=(--strict-mcp-config)
             if [[ "$_min_has_tools" == "false" ]]; then
-                if [[ "${LOOM_PROMPT_PROFILE}" == "freehand" ]]; then
+                if [[ "$_prof_eff" == "freehand" ]]; then
                     PASSTHROUGH_ARGS+=(--tools "${LOOM_CLAUDE_MINIMAL_TOOLS:-Bash}")
                 else
                     PASSTHROUGH_ARGS+=(--tools "${LOOM_CLAUDE_MINIMAL_TOOLS:-Bash,Read,Edit,Write,Grep,Glob}")
                 fi
             fi
-            if [[ "${LOOM_PROMPT_PROFILE}" == "freehand" && "$_min_has_sys" == "false" ]]; then
+            if [[ "$_prof_eff" == "freehand" && "$_min_has_sys" == "false" ]]; then
                 PASSTHROUGH_ARGS+=(--system-prompt "You are a coding agent running inside a minimal framework with one tool (Bash). Nothing else is decided for you: how you inspect files, test, manage context, and complete the task is yours to manage. Complete the task as accurately and efficiently as possible; when done, reply without calling a tool and state what was produced and verified.")
             fi
-            unset _min_rewritten _min_expect_prompt _min_has_mcp _min_has_tools _min_has_sys _p_val
+            unset _exp_mode _min_rewritten _min_expect_prompt _min_has_mcp _min_has_tools _min_has_sys _p_val
         fi
+        unset _prof_prompt _prof_model _prof_next _prof_role _prof_req _prof_eff
     fi
 fi
 unset _loom_print_mode

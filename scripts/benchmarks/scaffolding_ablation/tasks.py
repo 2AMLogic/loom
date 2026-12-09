@@ -215,7 +215,7 @@ def setup_judge_defect_recall(ws: pathlib.Path, arm: str) -> str:
             + output_spec
         )
     elif arm == "minimal":
-        min_judge = (LOOM_WT / "defaults/roles-minimal/judge.md").read_text(encoding="utf-8")
+        min_judge = (LOOM_WT / "defaults/roles/minimal/judge.md").read_text(encoding="utf-8")
         return min_judge.replace("$ARGUMENTS", "local branch feature/issue-401 vs main (ISSUE_401.md)") + output_spec
     else:  # freehand
         return (
@@ -952,7 +952,7 @@ def setup_builder_anti_accretion(ws: pathlib.Path, arm: str) -> str:
     elif arm == "minimal":
         _git(ws, "add", "-A")
         _git(ws, "commit", "-m", "chore: initial path_guard.py and ISSUE_512.md")
-        min_builder = (LOOM_WT / "defaults/roles-minimal/builder.md").read_text(encoding="utf-8")
+        min_builder = (LOOM_WT / "defaults/roles/minimal/builder.md").read_text(encoding="utf-8")
         return (
             min_builder.replace("$ARGUMENTS", "local ISSUE_512.md")
             + "\n\nNote: This is a self-contained local benchmark repo; skip `gh`/`worktree.sh`/`create-pr.sh` and edit `path_guard.py` + `test_path_guard.py` in-place."
