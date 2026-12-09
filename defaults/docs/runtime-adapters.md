@@ -80,7 +80,7 @@ them but does not decide them.
 | Pi, OpenCode, Kimi Code CLI | native Rust, `loom-daemon/src/worker_spawn/harness.rs` | **2** | [`guardrail-parity-native.md`](guardrail-parity-native.md) (Pi/OpenCode only — Kimi is not covered) | none dedicated (`worker_spawn.rs`/`worker_spawn_kimi.rs` integration tests) | Setup, model profiles and live-canary evidence live in [`runtime-model-trials.md`](runtime-model-trials.md), not here. Kimi (#8561) declares every `defaults/runtimes/kimi.json` capability `"no"` — no guarded `loom_*` tool binding exists yet (#8562) — so it is admitted only for roles with no `runtimeRequirements` (Curator, Guide, Auditor); Pi/OpenCode's `worktreeIsolation`/`loomControl` are `"yes"`. |
 | Aider ([aider.chat](https://aider.chat)) | `defaults/scripts/spawn-aider.sh` (exec stub → `spawn-generic-launch.sh` → `spawn-generic.sh`) | **3** (generic passthrough, unverified) | n/a — tier-3 does not require one | none (no CI leg is required for tier-3; the checker assertion below is a plain `test-*.sh`, not an adapter-admission gate) | **Worked example** for issues #4780 / #8671 — proves the tier-3 mechanism end-to-end, not a vetted integration. Capability manifest `defaults/runtimes/aider.json` declares every capability `"no"`, including `worktreeIsolation: "no"` EXPLICITLY (not `"partial"`), and now carries aider's whole launch shape in its `launch` object. |
 | Gemini CLI ([gemini-cli](https://github.com/google-gemini/gemini-cli)) | `defaults/scripts/spawn-gemini.sh` (exec stub → `spawn-generic-launch.sh` → `spawn-generic.sh`) | **3** (generic passthrough, unverified) | n/a — tier-3 does not require one | none (as Aider — tier-3 requires no CI leg) | Same instantiation shape as the Aider worked example; intended as a [`runtimes.preference`](#ordered-runtime-preference-with-fall-through-issue-8436) fall-through tap (e.g. `["claude", "gemini"]`) for roles with no `runtimeRequirements`, so an exhausted Claude pool does not strand them. Manifest `defaults/runtimes/gemini.json` declares every capability `"no"`, including `worktreeIsolation: "no"` EXPLICITLY — Builder, Doctor and Judge stay refused by construction. |
-| Google Antigravity CLI (`agy`) | `defaults/scripts/spawn-agy.sh` (exec stub → `spawn-generic-launch.sh` → `spawn-generic.sh`) | **3** (generic passthrough, unverified) | n/a — tier-3 does not require one | none (as Aider — tier-3 requires no CI leg); the adapter's own HOME-lifecycle and policy suites are `test-spawn-agy.sh` and the `agy` tests of `worker_spawn_api_keys.rs` | Second route of the [Gemini pilot](#the-pooled-tier-3-pilot-google-antigravity-agy-14945) (#14945) and the one tier-3 runtime that declares a credential pool (`credentialPool: gemini`), which every launch **must** draw from. Unlike the other stubs, `spawn-agy.sh` also builds each launch a fresh isolated `HOME`; see the pilot section for the pool obligation, the `HOME` lifecycle and the unverified flag surface. Since #16158 it is also the one tier-3 runtime that declares `worktreeIsolation`/`loomControl` `"yes"` — on a [worker policy](#the-pooled-tier-3-pilot-google-antigravity-agy-14945) that routes every write and command through Loom's guarded MCP server, **not verified live** — so Builder, Doctor and Judge are admitted on it; the declaration is honest only while that policy stands. |
+| Google Antigravity CLI (`agy`) | `defaults/scripts/spawn-agy.sh` (+ `defaults/hooks/guard-agy-bridge.sh` → `spawn-generic-launch.sh` → `spawn-generic.sh`) | **2** (hook-guarded native harness) | [`guardrail-parity-agy.md`](guardrail-parity-agy.md) | `test-guard-agy-bridge.sh`, `test-spawn-agy.sh`, `test-spawn-agy-daemon-floor.sh`, `test-check-runtime-capabilities.sh`, `worker_spawn_api_keys.rs` | Promoted to Tier-2 (#17277): `guard-agy-bridge.sh` translates Antigravity camelCase `PreToolUse`, `Stop`, and `PreInvocation` payloads through Loom's guards, wired into consumer `.agents/hooks.json` (`../.loom/hooks/guard-agy-bridge.sh`) and per-launch `$AGY_HOME/.gemini/config/hooks.json`. `defaults/runtimes/agy.json` declares `mcp: "yes"`, `subagents: "yes"`, `hooks: "partial"`, `skills: "yes"`, `worktreeIsolation: "yes"`, `loomControl: "yes"`, `effortFlag: "--effort"`, and mandatory `credentialPool: gemini` (with read-only OAuth fallback when `GEMINI_API_KEY` is unset). Legacy `--native-mcp` (#16158) remains opt-in. See [Google Antigravity (`agy`)](#google-antigravity-agy-tier-2-hook-guarded-17277-originally-14945) and [`guardrail-parity-agy.md`](guardrail-parity-agy.md). |
 | Microsoft Freehand CLI (`freehand`) | `defaults/scripts/spawn-freehand.sh` + `defaults/hooks/guard-freehand-bridge.sh` | **2** (experimental minimal harness) | covered below (`guard-freehand-bridge.sh` fail-closed `pre_bash` bridge) | `defaults/scripts/tests/test-spawn-freehand.sh` (mocked; no live calls) | **Shipped** by #17331 (`freehand-ai >= 0.1.3`, `arXiv:2612.02442`). Single `bash` tool + 7-line system prompt (`freehand -p - --json`). Supports ChatGPT subscription OAuth profiles (`~/.loom/freehand-profiles/*/auth.json` or `~/.freehand/auth.json`) and OpenAI-compatible endpoints (`--provider openai-chat`, e.g. Z.ai Coding Plan). Capability manifest `defaults/runtimes/freehand.json` mirrors `codex.json` (`worktreeIsolation: "partial"`, `loomControl: "yes"`, `subagents: "no"`), admitting Judge, Curator, Champion, Guide, Auditor, Architect, and Hermit while failing Builder/Doctor closed on bare metal (`exit 78`). |
 
 ### Tier 3: generic passthrough
@@ -118,7 +118,7 @@ Tier-3 is deliberately a much thinner contract than tier-1/tier-2:
   declares `worktreeIsolation`/`loomControl` `"yes"` on the strength of the
   worker policy its adapter writes, which keeps the native write and command
   denials and carries every write through Loom's guarded MCP server — see
-  [Worker policy](#the-pooled-tier-3-pilot-google-antigravity-agy-14945) in the
+  [Worker policy](#google-antigravity-agy-tier-2-hook-guarded-17277-originally-14945) in the
   pilot section, which also states what that policy has not been verified to
   do. A tier-3 manifest may declare `"yes"` only with a test that fails when
   the adapter stops writing the policy that bought it.
@@ -228,14 +228,27 @@ capabilities honestly (`"partial"` where a real, if incomplete, mechanism
 exists; `"yes"` only where it is fully proven). Promotion is a manifest edit
 plus the missing artifacts, not a rewrite of the adapter shape.
 
-#### The pooled tier-3 pilot: Google Antigravity (`agy`, #14945)
+#### Google Antigravity (`agy`, Tier-2 hook-guarded; #17277, originally #14945)
 
-`agy` is a tier-3 adapter with one extra manifest-declared obligation: its
-launch **must** draw its credential from the API-key account pool. It is the
-second route of the Gemini pilot (2AMLogic/2am `docs/llm-policy.md` rule 6;
-OpenCode's `quick-flash` profile is the first), and the account's
-`maxConcurrent` cap — shared with OpenCode through the same `gemini`
-namespace — is the pilot's spend control.
+`agy` is a **Tier-2 hook-guarded native harness** (`defaults/runtimes/agy.json` +
+`defaults/scripts/spawn-agy.sh` + `defaults/hooks/guard-agy-bridge.sh`, parity
+doc [`guardrail-parity-agy.md`](guardrail-parity-agy.md)) with one extra
+manifest-declared obligation: its launch draws its credential from the `gemini`
+API-key account pool. It is the second route of the Gemini pilot (2AMLogic/2am
+`docs/llm-policy.md` rule 6; OpenCode's `quick-flash` profile is the first), and
+the account's `maxConcurrent` cap — shared with OpenCode through the same
+`gemini` namespace — is the pilot's spend control.
+
+By default (#17277), `spawn-agy.sh` runs in **Tier-2 hook-guarded native mode**:
+it fails closed unless `guard-agy-bridge.sh` is readable, wires `"loom-guards"`
+into `$AGY_HOME/.gemini/config/hooks.json` (complementing `.agents/hooks.json`
+provisioned in consumer repositories), scopes `settings.json` to workspace /
+worktree reads & writes plus guarded `command(*)`, exports
+`LOOM_AGENT_SESSION_PID="$$"`, forwards non-secret git/gh environment
+(`GIT_CONFIG_GLOBAL`, `GH_CONFIG_DIR`, `LOOM_GH_GATEWAY_DIR`, `gh-shim path`),
+and optionally copies `~/.gemini/antigravity-cli/antigravity-oauth-token`
+read-only when `GEMINI_API_KEY` is unset. Legacy `--native-mcp`
+(`LOOM_AGY_CONTAINMENT=native-mcp`, #16158) remains opt-in.
 
 Top-level manifest keys (validated by `loom-daemon`, fail-closed at exit 78
 on a malformed declaration):
@@ -287,37 +300,18 @@ written, so there is no numeric direct-dispatch floor to quote; `git tag
 release that does. A bare `.loom/scripts/spawn-agy.sh` invocation always
 refuses because it cannot establish which worker selected a pool account.
 
-- **Supported roles**: read-only roles as before, and — since #16158, on the
-  worker policy below — Builder, Doctor and Judge are **admitted** but
-  **not verified live** and **not dispatchable**. The capability check does
-  not confine a launch to one task. A role that declares no
-  `runtimeRequirements` is admitted without the manifest's capabilities being
-  read: `check-runtime-capabilities.sh` admits it with `role '<role>' declares
-  no runtimeRequirements`, and `runtime_admission` does the same, and its
-  launch gets the READ-ONLY policy. The empty `runtimeRequirements` list is
-  not unique to the read-only audience (Architect, Champion, Driver, Hermit
-  and `loom` declare none either). Admission is not completion. Curator,
-  Guide and Auditor each finish by executing a command: Curator through
-  `loom-daemon curation-complete`, Guide through `gh`, Auditor through its
-  checks and `./.loom/scripts/create-issue.sh`. The read-only policy denies
-  `command(*)` and `mcp(*)`, so a role drawn onto `agy` under it can produce
-  text and nothing else. On build `1.5.18-6386224290725888` a shell write
-  (`run_command`) was refused with `Matches user-configured deny rule`
-  (#15474; see "Permission policy" below). Builder, Doctor (both
-  `worktreeIsolation` + `loomControl`) and Judge (`loomControl`) are admitted
-  because `defaults/runtimes/agy.json` declares both `"yes"` since #16158 —
-  a declaration the worker policy pays for, not a terminal sandbox — and a
-  launch of theirs REFUSES at 78 unless it names the directory its guarded
-  tools run in through `LOOM_WORKTREE_PATH`. A daemon-dispatched step is
-  pinned to no such variable (a recorded decision, #16159 — see "A
-  worker-role launch must name its worktree" below), so **do not name agy
-  in `runtimes.preference`, `runtimes.rolePreference` or
-  `runtimes.roleDraw`**: the restriction stands until #16159 lifts it with
-  live Builder and Judge evidence, and until then a worker-role launch that
-  reaches the adapter without a worktree path refuses before the CLI runs
-  rather than run unpinned. Narrowing
-  `command(*)` would change the containment policy approved in #15474 and
-  needs its own decision.
+- **Supported roles**: in default Tier-2 hook-guarded mode (#17277), all roles
+  run native Antigravity tools behind `guard-agy-bridge.sh` (with scoped
+  workspace/worktree `read_file`/`write_file` and guarded `command(*)`), so
+  Curator, Guide, Champion, and Auditor can execute `gh` and `loom-daemon`, and
+  Builder, Doctor, and Judge no longer hit the unset `LOOM_WORKTREE_PATH`
+  exit-78 refusal. Under legacy `--native-mcp` (`LOOM_AGY_CONTAINMENT=native-mcp`,
+  #16158), non-worker roles get the read-only policy (`write_file(*)`,
+  `command(*)`, `mcp(*)` denied) while roles declaring non-empty
+  `runtimeRequirements` (Builder, Doctor, Judge) require an explicit
+  `LOOM_WORKTREE_PATH` or refuse at 78. See [`guardrail-parity-agy.md`](guardrail-parity-agy.md)
+  for the full `PreToolUse` / `Stop` / `PreInvocation` enforcement matrix and
+  residual gaps (`hooks: "partial"` due to timeout/`SIGKILL` fail-open).
 - **Pilot invocation**: an explicit
   `LOOM_RUNTIME=agy .loom/scripts/spawn-worker.sh -p "<prompt>"` carrying a
   one-shot read-only prompt or a fixture check. Never a
@@ -555,13 +549,12 @@ refuses because it cannot establish which worker selected a pool account.
   unknown: no marker, or an unreadable or malformed one. A `HOME` written
   before the marker existed is therefore never reclaimed by the sweep and
   stays with the host's own temp-dir policy.
-- **Effort is not mapped** — `agy models` lists `-low/medium/high/xhigh`
-  model variants an operator can pass through explicitly (the canary's
-  listing; key-less on `1.5.18` the subcommand refuses without a sign-in).
-  On `1.5.18` a pooled launch resolved the bare name to `gemini-4-neon-medium`
-  (`Gemini 4 Neon (Medium)` in the CLI log), so a bare `gemini-4-neon` selects
-  the medium effort on that build. The canary's `1.5.14` resolved it with an
-  effort that stays unknown.
+- **Effort mapping (#17277)** — `defaults/runtimes/agy.json` declares
+  `launch.effortFlag: "--effort"`, and `spawn-agy.sh` forwards `--effort <v>`
+  (or `LOOM_EFFORT=<v>`) past `spawn-generic.sh`'s wrapper stripping via `--`.
+  Explicit `-low/medium/high/xhigh` model suffix variants remain usable via
+  `LOOM_MODEL`. On `1.5.18` a bare `gemini-4-neon` resolved to
+  `gemini-4-neon-medium` (`Gemini 4 Neon (Medium)` in the CLI log).
 - **Usage records (#16152)** — **still open on 2026-12-02 (`c0b8082bb`), as
   is #16148 (model on outcome spans): neither is merged**, so #16159 names
   them rather than closes them. An `agy` run is a native usage source of its
@@ -2264,7 +2257,7 @@ known (`LOOM_GENERIC_CLI_BIN`, else the manifest's `launch.cliBin`) and it is
 not an executable file on the daemon's `PATH`, the tap is passed over as
 `unavailable(binary: 'gemini' not found in PATH …)` and the walk continues, or
 holds if nothing below qualifies. `agy` is the exception: it is the one tier-3
-runtime that declares a pool, so [its tap](#the-pooled-tier-3-pilot-google-antigravity-agy-14945)
+runtime that declares a pool, so [its tap](#google-antigravity-agy-tier-2-hook-guarded-17277-originally-14945)
 composes the binary gate with the `api_keys:gemini` pool check
 (`pooled_tier3`), and an unprovisioned, unreadable, exhausted or at-cap pool
 skips it the same way. Without a known name (no `launch.cliBin`) the

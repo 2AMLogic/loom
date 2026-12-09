@@ -2621,3 +2621,129 @@ fn test_scaffolding_labels_unreadable_registry_surfaces_error_intact() {
         assert_eq!(count(&report.preserved, LABELS_YML_REL), 0, "force={force}");
     }
 }
+
+// ---------- #17277 .agents/hooks.json provisioning tests ----------
+
+#[test]
+fn test_agents_hooks_json_fresh_install_when_bridge_shipped() {
+    let temp_dir = TempDir::new().unwrap();
+    let workspace = temp_dir.path().join("ws");
+    let defaults = temp_dir.path().join("defaults");
+    fs::create_dir_all(workspace.join(".git")).unwrap();
+    fs::create_dir_all(defaults.join("hooks")).unwrap();
+    fs::write(defaults.join("hooks/guard-agy-bridge.sh"), "#!/usr/bin/env bash\n").unwrap();
+
+    let mut report = InitReport::default();
+    setup_repository_scaffolding(&workspace, &defaults, false, &mut report).unwrap();
+
+    let hooks_path = workspace.join(".agents/hooks.json");
+    assert!(hooks_path.is_file(), ".agents/hooks.json should be created");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    assert_eq!(
+        parsed["loom-guards"]["PreToolUse"][0]["matcher"], "*",
+        "PreToolUse matcher must be wildcard"
+    );
+    assert_eq!(
+        parsed["loom-guards"]["PreToolUse"][0]["hooks"][0]["command"],
+        "../.loom/hooks/guard-agy-bridge.sh"
+    );
+    assert_eq!(
+        parsed["loom-guards"]["Stop"][0]["command"],
+        "../.loom/hooks/guard-agy-bridge.sh"
+    );
+    assert_eq!(count(&report.added, AGENTS_HOOKS_JSON_REL), 1);
+    assert_eq!(count(&report.preserved, AGENTS_HOOKS_JSON_REL), 0);
+}
+
+#[test]
+fn test_agents_hooks_json_merges_and_preserves_sibling_keys_and_is_idempotent() {
+    let temp_dir = TempDir::new().unwrap();
+    let workspace = temp_dir.path().join("ws");
+    let defaults = temp_dir.path().join("defaults");
+    fs::create_dir_all(workspace.join(".git")).unwrap();
+    fs::create_dir_all(workspace.join(".agents")).unwrap();
+    fs::create_dir_all(defaults.join("hooks")).unwrap();
+    fs::write(defaults.join("hooks/guard-agy-bridge.sh"), "#!/usr/bin/env bash\n").unwrap();
+
+    let existing = serde_json::json!({
+        "repo-skills-handoff": {
+            "Stop": [{"type": "command", "command": "./handoff.sh"}]
+        },
+        "loom-guards": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "stale"}]}]
+        }
+    });
+    fs::write(
+        workspace.join(".agents/hooks.json"),
+        serde_json::to_string_pretty(&existing).unwrap(),
+    )
+    .unwrap();
+
+    let mut report = InitReport::default();
+    setup_repository_scaffolding(&workspace, &defaults, false, &mut report).unwrap();
+
+    let first_write = fs::read_to_string(workspace.join(".agents/hooks.json")).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&first_write).unwrap();
+    assert_eq!(
+        parsed["repo-skills-handoff"]["Stop"][0]["command"], "./handoff.sh",
+        "existing unrelated top-level keys must be preserved"
+    );
+    assert_eq!(
+        parsed["loom-guards"]["PreToolUse"][0]["hooks"][0]["command"],
+        "../.loom/hooks/guard-agy-bridge.sh",
+        "stale loom-guards bundle must be updated"
+    );
+    assert_eq!(count(&report.preserved, AGENTS_HOOKS_JSON_REL), 1);
+
+    // Repeat install must be a byte-identical no-op.
+    let mut report2 = InitReport::default();
+    setup_repository_scaffolding(&workspace, &defaults, true, &mut report2).unwrap();
+    assert_eq!(fs::read_to_string(workspace.join(".agents/hooks.json")).unwrap(), first_write);
+    assert_eq!(count(&report2.preserved, AGENTS_HOOKS_JSON_REL), 1);
+}
+
+#[test]
+fn test_agents_hooks_json_skips_invalid_json_without_clobbering() {
+    let temp_dir = TempDir::new().unwrap();
+    let workspace = temp_dir.path().join("ws");
+    let defaults = temp_dir.path().join("defaults");
+    fs::create_dir_all(workspace.join(".git")).unwrap();
+    fs::create_dir_all(workspace.join(".agents")).unwrap();
+    fs::create_dir_all(defaults.join("hooks")).unwrap();
+    fs::write(defaults.join("hooks/guard-agy-bridge.sh"), "#!/usr/bin/env bash\n").unwrap();
+
+    let raw = "{ invalid json\n";
+    fs::write(workspace.join(".agents/hooks.json"), raw).unwrap();
+
+    let mut report = InitReport::default();
+    setup_repository_scaffolding(&workspace, &defaults, true, &mut report).unwrap();
+    assert_eq!(fs::read_to_string(workspace.join(".agents/hooks.json")).unwrap(), raw);
+    assert_eq!(count(&report.preserved, AGENTS_HOOKS_JSON_REL), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_agents_hooks_json_skips_symlinked_agents_dir() {
+    let temp_dir = TempDir::new().unwrap();
+    let workspace = temp_dir.path().join("ws");
+    let outside = temp_dir.path().join("outside");
+    let defaults = temp_dir.path().join("defaults");
+    fs::create_dir_all(workspace.join(".git")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(defaults.join("hooks")).unwrap();
+    fs::write(defaults.join("hooks/guard-agy-bridge.sh"), "#!/usr/bin/env bash\n").unwrap();
+    std::os::unix::fs::symlink(&outside, workspace.join(".agents")).unwrap();
+
+    let mut report = InitReport::default();
+    setup_repository_scaffolding(&workspace, &defaults, false, &mut report).unwrap();
+    assert!(
+        !outside.join("hooks.json").exists(),
+        "must not write through symlinked .agents directory"
+    );
+    assert!(
+        report.linked.iter().any(|p| p == ".agents"),
+        "expected .agents in report.linked, got {:?}",
+        report.linked
+    );
+}

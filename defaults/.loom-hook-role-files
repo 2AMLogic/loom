@@ -1,4 +1,5 @@
 hooks/gh-front-env.sh
+hooks/guard-agy-bridge.sh
 hooks/guard-background-subagents.sh
 hooks/guard-codex-bridge.sh
 hooks/guard-destructive-generic.sh
