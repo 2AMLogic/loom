@@ -125,7 +125,7 @@ impl EligibilityArgs {
             serde_json::from_str(&text)
                 .unwrap_or_else(|e| could_not_run(&format!("parsing {}: {e}", path.display())))
         } else {
-            eligibility::probe_ambient(self.repo.as_deref(), self.branch.as_deref())
+            eligibility::probe_ambient(&root, self.repo.as_deref(), self.branch.as_deref())
                 .unwrap_or_else(|e| could_not_run(&e))
         };
         let (workflows, bad) =

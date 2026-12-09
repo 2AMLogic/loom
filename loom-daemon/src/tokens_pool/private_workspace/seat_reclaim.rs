@@ -87,6 +87,27 @@
 //! which used to claim every tier had run out of candidates — for any root
 //! whose pass asks, not only the one whose trigger started the walk.
 //!
+//! # An older image is driven with the flags it knows (#17166)
+//!
+//! The host passes the verb its clone-eviction windows (#16005, #16145), and
+//! an image older than either flag refuses the whole command line: every
+//! seat on one stale image was skipped `image` each walk while its volume
+//! filled. A rejected exec is therefore followed by one probe of the
+//! container's own daemon and one more exec with the flags that release
+//! knows ([`super::docker::seat_reclaim`]). Scratch and merged worktrees are
+//! still reclaimed; only clone eviction waits for the image. A skip that
+//! survives names the in-container daemon, and the warning and the alert say
+//! which release the seat pass is written against.
+//!
+//! The same walk exports what it did to the store (#17217): one
+//! `loom.seat_reclaim` span per seat — ran or skipped — with the seat, the
+//! host, the session image (the in-container verb's version proxy), the
+//! outcome, what it freed and how long it took. A host log line was the only
+//! record of days of `skip(image)` walks while seat volumes filled
+//! (2AMLogic/.loom#822); the spans are what "is reclaim running, and what
+//! does it free?" is asked against, and a walk that reached no seat marks
+//! every one of them an error, so one alert rule matches it.
+//!
 //! # Ownership vs per-job preparation (#14483)
 //!
 //! Job preparation (merged #14483) owns the **target clone at admission
@@ -976,7 +997,8 @@ pub enum SeatSkip {
     /// The in-container `private-workspace seat-reclaim` verb could not be
     /// driven to a usable report: the session image predates the verb,
     /// answers in another protocol, or the exec failed. Carries the
-    /// endpoint's own reason, naming the image the container runs.
+    /// endpoint's own reason, naming the image the container runs and —
+    /// after a rejected exec — the daemon the probe read inside it (#17166).
     EndpointUnusable(String),
     /// Any other failure on the way to the verb — containment validation,
     /// lease recovery, a state-dir or container-identity error.
@@ -1015,8 +1037,19 @@ impl std::fmt::Display for SeatSkip {
     }
 }
 
-/// What an endpoint the host could not drive asks of an operator (#15968).
-const IMAGE_CURE: &str = " — the session image may predate the in-container `private-workspace seat-reclaim` verb or answer in another protocol: update the session image";
+/// The releases the seat pass is written against (#17166): the oldest
+/// in-container daemon it drives at all, and the newest whose flag an older
+/// image is driven without. What an operator compares the in-container
+/// version a skip names against before rebuilding the image.
+fn required_releases() -> String {
+    format!(
+        "the seat pass needs in-container loom-daemon {} or newer, {}+ for clone eviction",
+        super::docker::SEAT_RECLAIM_SINCE,
+        super::docker::CLONE_FLAG_SINCE
+            .last()
+            .map_or("", |(_, since)| *since)
+    )
+}
 
 /// The in-container verb's result as a skip class (#15968). Any failure to
 /// drive `private-workspace seat-reclaim` to a usable report is one
@@ -1025,7 +1058,9 @@ const IMAGE_CURE: &str = " — the session image may predate the in-container `p
 /// forwards ([`super::docker::command_env`]), so "no such verb", a protocol
 /// mismatch and a failed exec all reach the host as the same failed call —
 /// and the host says so, with the endpoint's reason and the `image` the
-/// container runs. Pure.
+/// container runs. An image older than the clone-eviction flags but not the
+/// verb never gets here: it is driven once more with the flags its daemon
+/// knows ([`super::docker::seat_reclaim`], #17166). Pure.
 pub(super) fn endpoint_skip(
     result: anyhow::Result<SeatReclaimOutcome>,
     image: Option<&str>,
@@ -1047,6 +1082,67 @@ pub struct SeatWalkResult {
     pub account: String,
     pub result: Result<SeatReclaimOutcome, SeatSkip>,
     pub elapsed: Duration,
+    /// The session image reference the container runs (`Config.Image`), as
+    /// the attempt's own `docker inspect` read it (#17217): the in-container
+    /// verb's version proxy, which no outcome carries. `None` for an attempt
+    /// that returned before the container was inspected — a seat whose
+    /// account lease was busy, or a state-dir error.
+    pub image: Option<String>,
+}
+
+/// The outcome one seat attempt's `loom.seat_reclaim` span carries (#17217):
+/// the completion line's per-seat class as a fixed token. `Ok` is
+/// `reclaimed` whether or not the verb freed anything, so "ran and found
+/// nothing" stays distinguishable from "never ran"; a skip is
+/// `skip(<class>)` for the benign classes and for an image the verb could
+/// not be driven on, and `error` for [`SeatSkip::Other`] — the names the
+/// completion line already prints. Never the skip's free-text reason. Pure.
+#[must_use]
+pub fn seat_outcome(result: &Result<SeatReclaimOutcome, SeatSkip>) -> &'static str {
+    match result {
+        Ok(_) => "reclaimed",
+        Err(SeatSkip::Busy) => "skip(busy)",
+        Err(SeatSkip::Stopped) => "skip(stopped)",
+        Err(SeatSkip::NotIdle) => "skip(not-idle)",
+        Err(SeatSkip::EndpointUnusable(_)) => "skip(image)",
+        Err(SeatSkip::Other(_)) => "error",
+    }
+}
+
+impl SeatWalkResult {
+    /// The attempt as its `loom.seat_reclaim` span carries it (#17217). A
+    /// skipped seat freed nothing, so its bytes and counts are zeros rather
+    /// than absent attributes. `walk_unreachable` is the walk's
+    /// [`SeatReclaimReport::walk_unreachable`], which decides the severity.
+    #[must_use]
+    pub fn span_attempt(
+        &self,
+        walk_unreachable: Option<(usize, usize)>,
+    ) -> crate::observability::ops::reaper::SeatAttempt<'_> {
+        let (bytes, scratch_removed, worktrees_removed, trees_removed, clones_removed) =
+            match &self.result {
+                Ok(outcome) => (
+                    outcome.bytes,
+                    outcome.scratch_removed,
+                    outcome.worktrees_removed,
+                    outcome.trees_removed,
+                    outcome.clones_removed,
+                ),
+                Err(_) => (0, 0, 0, 0, 0),
+            };
+        crate::observability::ops::reaper::SeatAttempt {
+            account: &self.account,
+            outcome: seat_outcome(&self.result),
+            image: self.image.as_deref(),
+            bytes,
+            scratch_removed,
+            worktrees_removed,
+            trees_removed,
+            clones_removed,
+            elapsed: self.elapsed,
+            walk_unreachable,
+        }
+    }
 }
 
 /// One host-wide pass's outcome over every private-workspace seat.
@@ -1198,15 +1294,20 @@ impl SeatReclaimReport {
     #[must_use]
     pub fn unusable_warning(&self) -> Option<String> {
         let line = self.unusable_line()?;
+        let cure = if self.has_unusable_endpoint() {
+            format!(
+                " — the session image may predate the in-container `private-workspace \
+                 seat-reclaim` verb or answer in another protocol ({}): update the session \
+                 image",
+                required_releases()
+            )
+        } else {
+            String::new()
+        };
         Some(format!(
-            "private_workspace seat_reclaim: the seat pass could not reach {} seat(s) (#15968){}: \
+            "private_workspace seat_reclaim: the seat pass could not reach {} seat(s) (#15968){cure}: \
              {line}",
             self.unusable_seats().len(),
-            if self.has_unusable_endpoint() {
-                IMAGE_CURE
-            } else {
-                ""
-            },
         ))
     }
 
@@ -1223,16 +1324,29 @@ impl SeatReclaimReport {
             return None;
         }
         let line = self.unusable_line()?;
+        let cure = if self.has_unusable_endpoint() {
+            format!("; {}: update the session image", required_releases())
+        } else {
+            String::new()
+        };
         Some(format!(
-            "{} of {} seat(s) could not be reached: {line}{}",
+            "{} of {} seat(s) could not be reached: {line}{cure}",
             self.unusable_seats().len(),
             self.seats.len(),
-            if self.has_unusable_endpoint() {
-                "; update the session image"
-            } else {
-                ""
-            },
         ))
+    }
+
+    /// The walk's severity for its `loom.seat_reclaim` spans (#17217):
+    /// `Some((unreachable seats, seats in the walk))` exactly when
+    /// [`Self::unusable_cause`] is `Some` — no seat ran and at least one skip
+    /// needs an operator — so every span of such a walk is an error an alert
+    /// rule can match. That method stays the one definition of "the walk
+    /// could not run"; this only hands its verdict to the spans.
+    #[must_use]
+    pub fn walk_unreachable(&self) -> Option<(usize, usize)> {
+        self.unusable_cause()
+            .is_some()
+            .then(|| (self.unusable_seats().len(), self.seats.len()))
     }
 }
 
@@ -1613,10 +1727,24 @@ impl SeatWalkTrigger {
 /// cooldown, never per seat — then the completion line the #14777 baseline
 /// reads, with each skipped seat's class where a bare `:skip` used to hide
 /// eight days of stale-image skips.
+///
+/// The walk also exports the completion line's facts to the store (#17217):
+/// one `loom.seat_reclaim` span per seat, ran or skipped, since a walk that
+/// skipped every seat freed nothing and, with only a host log line to show
+/// for it, filled three roots to ENOSPC unseen (2AMLogic/.loom#822). The
+/// walk's severity is decided once here, by [`SeatReclaimReport::unusable_cause`].
 fn report_walk(origin: &Path, report: &SeatReclaimReport, elapsed: Duration) {
     if report.skipped.is_some() {
         return;
     }
+    use crate::observability::ops::reaper;
+    let unreachable = report.walk_unreachable();
+    reaper::publish_seat_reclaim(
+        report
+            .seats
+            .iter()
+            .map(|seat| seat.span_attempt(unreachable)),
+    );
     if let Some(warning) = report.unusable_warning() {
         log::warn!("{warning}");
     }
@@ -2609,11 +2737,13 @@ mod tests {
                     account: "agent-1".into(),
                     result: Ok(one),
                     elapsed: std::time::Duration::from_secs(3),
+                    image: Some("ghcr.io/2amlogic/loom-worker-session:0.20.1313".into()),
                 },
                 SeatWalkResult {
                     account: "agent-2".into(),
                     result: Err(SeatSkip::Busy),
                     elapsed: std::time::Duration::from_millis(12),
+                    image: None,
                 },
             ],
         };
@@ -2644,6 +2774,7 @@ mod tests {
                 ..SeatReclaimOutcome::default()
             }),
             elapsed: std::time::Duration::from_secs(4),
+            image: None,
         }]);
         assert_eq!(clones.clones_removed(), 1);
         assert_eq!(clones.trees_removed(), 0);
@@ -2657,6 +2788,7 @@ mod tests {
                 ..SeatReclaimOutcome::default()
             }),
             elapsed: std::time::Duration::from_secs(1),
+            image: None,
         }]);
         assert!(residue.reclaimed_anything(), "a sweep that freed bytes is a reclaim");
     }
@@ -2895,6 +3027,7 @@ mod tests {
             account: account.into(),
             result: Err(skip),
             elapsed: std::time::Duration::from_millis(elapsed_ms),
+            image: None,
         }
     }
 
@@ -2903,7 +3036,15 @@ mod tests {
             account: account.into(),
             result: Ok(SeatReclaimOutcome::default()),
             elapsed: std::time::Duration::from_millis(elapsed_ms),
+            image: None,
         }
+    }
+
+    /// `seat`, on the session image its container runs — the fact the walk's
+    /// `docker inspect` supplies and the span carries (#17217).
+    fn on_image(mut seat: SeatWalkResult, image: &str) -> SeatWalkResult {
+        seat.image = Some(image.into());
+        seat
     }
 
     fn walk(seats: Vec<SeatWalkResult>) -> SeatReclaimReport {
@@ -2915,21 +3056,28 @@ mod tests {
 
     /// The incident's shape: thirteen idle seats, every one skipped because
     /// the image's binary rejected the verb (`agent-1` cost 1.4s, the rest
-    /// 0.8s — the line the issue quotes).
+    /// 0.8s — the line the issue quotes). Each carries the image its
+    /// container runs, as the walk's own inspect read it — a stale seat is
+    /// skipped only after that inspection (#17217).
     fn stale_image_walk() -> SeatReclaimReport {
+        const STALE_IMAGE: &str = "example/private-session:0.19.1313";
         walk(
             (1..=13)
                 .map(|i| {
-                    skipped(
-                    &format!("agent-{i}"),
-                    if i == 1 { 1400 } else { 800 },
-                    SeatSkip::EndpointUnusable(
-                        "private workspace endpoint failed; use a current session image supporting \
-                         private-workspace protocol: Docker exec failed; inspect the session with \
-                         Docker locally (session image example/private-session:0.19.1313)"
-                            .into(),
-                    ),
-                )
+                    on_image(
+                        skipped(
+                            &format!("agent-{i}"),
+                            if i == 1 { 1400 } else { 800 },
+                            SeatSkip::EndpointUnusable(
+                                "private workspace endpoint failed; use a current session image \
+                                 supporting private-workspace protocol: Docker exec failed; inspect \
+                                 the session with Docker locally (session image \
+                                 example/private-session:0.19.1313)"
+                                    .into(),
+                            ),
+                        ),
+                        STALE_IMAGE,
+                    )
                 })
                 .collect(),
         )
@@ -2942,17 +3090,10 @@ mod tests {
             .collect()
     }
 
-    /// The two ways an image that predates the verb reach the host: `docker
-    /// exec` exits non-zero — the in-container binary's rejection is on
-    /// stderr, which the host never forwards — or the verb answers in
-    /// another protocol. Both come back as the one skip class whose cure is
-    /// a newer image, naming the image the container runs; each costs
-    /// exactly the one exec of the verb.
-    #[test]
-    fn an_endpoint_that_rejects_the_verb_or_answers_in_another_protocol_is_one_image_skip() {
-        use super::super::{docker, forge_auth, Config};
-        let workspace = tempfile::tempdir().unwrap();
-        let config = Config {
+    /// A seat whose `seat-reclaim` execs the fake Docker answers (#17166).
+    fn seat_config() -> super::super::Config {
+        use super::super::Config;
+        Config {
             schema_version: 1,
             account: "alice".into(),
             container: "loom-codex-workspace-alice".into(),
@@ -2964,10 +3105,88 @@ mod tests {
             volume: "loom-codex-workspace-alice".into(),
             profile: PathBuf::from("/external/alice"),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
-        };
+        }
+    }
+
+    /// A fake Docker for one seat's execs (#17166): every argv it is asked
+    /// for, in order, in the returned log. The in-container version probe
+    /// (`loom-daemon --version`) answers `version` — `None` fails it too, a
+    /// container that is gone — and every other exec is `verb`'s.
+    fn seat_engine(
+        version: Option<&str>,
+        verb: impl Fn(&[String]) -> (bool, String) + 'static,
+    ) -> (
+        super::super::docker::fake::Guard,
+        std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>>,
+    ) {
+        use super::super::docker;
+        let argv = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = std::rc::Rc::clone(&argv);
+        let version = version.map(str::to_owned);
+        let guard = docker::fake::install_timed(Box::new(move |args, _| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            seen.borrow_mut().push(args.clone());
+            if args.iter().any(|arg| arg == "--version") {
+                return Ok(version
+                    .as_deref()
+                    .map_or((false, String::new()), |version| (true, version.to_owned())));
+            }
+            Ok(verb(&args))
+        }));
+        (guard, argv)
+    }
+
+    /// What an image that knows the verb answers a `seat-reclaim` exec with:
+    /// the protocol envelope reporting one scratch entry removed — or clap's
+    /// non-zero exit with nothing on stdout, when the command line carries a
+    /// clone-eviction flag it predates (`accepts` names the ones it knows).
+    fn an_image_accepting(
+        accepts: &'static [&'static str],
+    ) -> impl Fn(&[String]) -> (bool, String) + 'static {
+        move |args| {
+            let predates = ["--clone-max-age-secs", "--clone-remove-after-secs"]
+                .into_iter()
+                .any(|flag| args.iter().any(|arg| arg == flag) && !accepts.contains(&flag));
+            if predates {
+                return (false, String::new());
+            }
+            (
+                true,
+                serde_json::json!({
+                    "protocol": super::super::PROTOCOL,
+                    "outcome": {
+                        "worktrees_scanned": 0,
+                        "worktrees_removed": 0,
+                        "worktrees_failed": 0,
+                        "preserved": [],
+                        "bytes": 512,
+                        "scratch_removed": 1,
+                        "scratch_scanned": 1,
+                        "scratch_bytes": 512,
+                    },
+                })
+                .to_string(),
+            )
+        }
+    }
+
+    /// The ways an image the seat pass cannot drive reach the host. An image
+    /// that predates the verb: `docker exec` exits non-zero — the rejection
+    /// is on stderr, which the host never forwards — and the version probe
+    /// that follows (#17166) reads a daemon too old for the verb, so nothing
+    /// is retried and the verb itself ran exactly once. An image that knows
+    /// the verb, not this protocol, answers and is not probed at all. Both
+    /// come back as the one skip class whose cure is a newer image, naming
+    /// the image the container runs.
+    #[test]
+    fn an_endpoint_that_rejects_the_verb_or_answers_in_another_protocol_is_one_image_skip() {
+        use super::super::{docker, forge_auth};
+        let workspace = tempfile::tempdir().unwrap();
+        let config = seat_config();
         let auth = forge_auth::ExecAuth::resolve_with(
             workspace.path(),
             &config.repository,
@@ -2978,13 +3197,16 @@ mod tests {
 
         // The image predates the verb: clap rejects `seat-reclaim` and the
         // exec exits non-zero with nothing on stdout.
-        let execs = std::rc::Rc::new(std::cell::Cell::new(0));
-        let counter = std::rc::Rc::clone(&execs);
-        let _stale = docker::fake::install_timed(Box::new(move |args, _| {
-            assert!(args.contains(&"seat-reclaim"), "{args:?}");
-            counter.set(counter.get() + 1);
-            Ok((false, String::new()))
-        }));
+        let (_stale, argv) = seat_engine(
+            Some(
+                "loom-daemon 0.19.1313 (commit 2d5fe17, built 2026-04-01T00:00:00Z, source \
+                  2d5fe17 clean)",
+            ),
+            |args| {
+                assert!(args.iter().any(|arg| arg == "seat-reclaim"), "{args:?}");
+                (false, String::new())
+            },
+        );
         let skip = endpoint_skip(
             docker::seat_reclaim(
                 &config,
@@ -2997,7 +3219,18 @@ mod tests {
             image,
         )
         .unwrap_err();
-        assert_eq!(execs.get(), 1, "one exec: the verb's, no probe before it");
+        let argv = argv.borrow();
+        assert_eq!(
+            argv.len(),
+            2,
+            "the verb's exec, then the probe — never a probe first: {argv:?}"
+        );
+        assert!(
+            argv[0].iter().any(|arg| arg == "seat-reclaim")
+                && argv[1].iter().any(|arg| arg == "--version"),
+            "{argv:?}"
+        );
+        drop(argv);
         assert!(matches!(skip, SeatSkip::EndpointUnusable(_)), "{skip:?}");
         assert_eq!(skip.token(), "image");
         assert!(!skip.is_benign());
@@ -3005,6 +3238,7 @@ mod tests {
         assert!(
             reason.contains("private workspace endpoint failed")
                 && reason.contains("Docker exec failed")
+                && reason.contains("in-container loom-daemon 0.19.1313")
                 && reason.ends_with("(session image example/private-session:0.19.1313)"),
             "{reason}"
         );
@@ -3046,6 +3280,272 @@ mod tests {
         assert_eq!(SeatSkip::Other("x".into()).token(), "error");
         assert!(SeatSkip::Busy.is_benign());
         assert!(!SeatSkip::Other("x".into()).is_benign());
+    }
+
+    /// #17166: an image older than the clone-eviction flags refuses the whole
+    /// command line, so every such seat skipped `image` for good and its
+    /// scratch and merged worktrees were never reclaimed. A rejected exec is
+    /// now followed by one version probe and, when the container's daemon
+    /// predates a flag, exactly one more exec without the flags it cannot
+    /// take: the seat is reclaimed — only clone eviction is lost — and the
+    /// walk reports it as a seat that ran.
+    #[test]
+    fn an_image_that_rejects_a_clone_flag_is_driven_once_more_with_the_flags_it_knows() {
+        use super::super::{docker, forge_auth, ROOT};
+        let workspace = tempfile::tempdir().unwrap();
+        let config = seat_config();
+        let auth = forge_auth::ExecAuth::resolve_with(
+            workspace.path(),
+            &config.repository,
+            &|_| None,
+            &|_| None,
+        );
+        let image = Some("example/private-session:0.20.59");
+        let drive = || {
+            endpoint_skip(docker::seat_reclaim(&config, 3600, 604_800, 2_592_000, 60, &auth), image)
+        };
+
+        // 0.20.59, the incident's image: the verb, and neither clone flag
+        // (#16005 landed in 0.20.62).
+        let mut reclaimed = None;
+        let (_stale, argv) = seat_engine(
+            Some(
+                "loom-daemon 0.20.59 (commit 9f1c2aa, built 2026-11-29T00:00:00Z, source \
+                  9f1c2aa clean)",
+            ),
+            an_image_accepting(&[]),
+        );
+        let logs = crate::test_log_capture::capture_logs(|| reclaimed = Some(drive()));
+        let outcome = reclaimed
+            .expect("the seat was driven")
+            .expect("the seat is reclaimed, not skipped for its image");
+        assert_eq!(outcome.scratch_removed, 1);
+        assert_eq!(
+            (outcome.trees_removed, outcome.clones_removed),
+            (0, 0),
+            "clone eviction is skipped, not an error"
+        );
+        let argv = argv.borrow();
+        assert_eq!(argv.len(), 3, "the verb, the probe, the verb once more: {argv:?}");
+        let line = |n: usize| argv[n].join(" ");
+        assert!(
+            line(0).contains(
+                "seat-reclaim --account alice --max-age-secs 3600 --clone-max-age-secs 604800 \
+                 --clone-remove-after-secs 2592000 --grace-secs 60"
+            ),
+            "{}",
+            line(0)
+        );
+        assert_eq!(
+            argv[1],
+            [
+                "exec",
+                "--workdir",
+                ROOT,
+                config.container.as_str(),
+                "loom-daemon",
+                "--version"
+            ],
+            "the probe reads the container's own daemon, under no credential"
+        );
+        assert!(
+            line(2).contains("seat-reclaim --account alice --max-age-secs 3600 --grace-secs 60"),
+            "base flags only: {}",
+            line(2)
+        );
+        assert!(!line(2).contains("--clone-"), "{}", line(2));
+        let envs = |n: usize| argv[n].iter().filter(|arg| *arg == "--env").count();
+        assert_eq!(envs(2), envs(0), "the retry runs under the verb's own credential scope");
+        let fallback = lines_at(&logs, log::Level::Info);
+        assert_eq!(fallback.len(), 1, "{logs:?}");
+        assert!(
+            fallback[0].contains("in-container loom-daemon 0.20.59")
+                && fallback[0].contains("--clone-max-age-secs")
+                && fallback[0].contains("--clone-remove-after-secs"),
+            "{}",
+            fallback[0]
+        );
+        drop(argv);
+
+        // The walk reports the seat as reclaimed, not `skip(image)`.
+        let report = walk(vec![SeatWalkResult {
+            account: "agent-1".into(),
+            result: Ok(outcome),
+            elapsed: std::time::Duration::from_millis(300),
+            image: None,
+        }]);
+        assert!(report.unusable_cause().is_none() && report.unusable_warning().is_none());
+        let logs = crate::test_log_capture::capture_logs(|| {
+            report_walk(Path::new("/origin"), &report, std::time::Duration::from_secs(1));
+        });
+        assert!(lines_at(&logs, log::Level::Warn).is_empty(), "{logs:?}");
+        let line = lines_at(&logs, log::Level::Info)[0];
+        assert!(
+            line.contains("1 seat(s): 0 worktree(s), 1 scratch entries, 0 tree(s), 0 clone(s)")
+                && line.contains("[agent-1=0.3s:ran]"),
+            "{line}"
+        );
+
+        // An image between the two flags (0.20.62–0.20.66) keeps the one it
+        // knows: the retry carries `--clone-max-age-secs` alone.
+        let (_middle, argv) = seat_engine(
+            Some("loom-daemon 0.20.64 (commit 4d5fe17, built 2026-11-30T00:00:00Z)"),
+            an_image_accepting(&["--clone-max-age-secs"]),
+        );
+        drive().expect("reclaimed without the flag it predates");
+        let argv = argv.borrow();
+        assert_eq!(argv.len(), 3, "{argv:?}");
+        let retry = argv[2].join(" ");
+        assert!(
+            retry.contains("--clone-max-age-secs 604800")
+                && !retry.contains("--clone-remove-after-secs"),
+            "{retry}"
+        );
+    }
+
+    /// #17166: only a flag the container's daemon predates is retried. A
+    /// verb that answers (in another protocol) is not probed; a probe that
+    /// reads nothing (the container is gone), a daemon that already accepts
+    /// every flag, and one older than the verb itself each get no second
+    /// exec; and a Docker that cannot be asked at all is neither. Every one
+    /// is still the `image` skip, naming the daemon the probe read.
+    #[test]
+    fn a_failure_that_is_not_a_rejected_flag_is_never_retried() {
+        use super::super::{docker, forge_auth};
+        let workspace = tempfile::tempdir().unwrap();
+        let config = seat_config();
+        let auth = forge_auth::ExecAuth::resolve_with(
+            workspace.path(),
+            &config.repository,
+            &|_| None,
+            &|_| None,
+        );
+        let image = Some("example/private-session:0.20.70");
+        let drive = || {
+            endpoint_skip(docker::seat_reclaim(&config, 3600, 604_800, 2_592_000, 60, &auth), image)
+        };
+        let rejects = |args: &[String]| {
+            assert!(args.iter().any(|arg| arg == "seat-reclaim"), "{args:?}");
+            (false, String::new())
+        };
+
+        // Another protocol: the verb ran, so there is nothing to probe.
+        let (_fake, argv) = seat_engine(
+            Some("loom-daemon 0.20.70 (commit 4d5fe17, built 2026-12-01T00:00:00Z)"),
+            |_| (true, r#"{"protocol":"loom-private-workspace-v0","outcome":{}}"#.to_string()),
+        );
+        let skip = drive().unwrap_err();
+        assert_eq!(argv.borrow().len(), 1, "no probe, no retry: {:?}", argv.borrow());
+        assert!(
+            matches!(skip, SeatSkip::EndpointUnusable(_))
+                && skip.to_string().contains("protocol mismatch"),
+            "{skip}"
+        );
+
+        // A probe that names nothing to fall back to: no version at all, a
+        // current daemon, one that predates the verb.
+        for (version, named) in [
+            (None, "in-container loom-daemon version unknown".to_string()),
+            (
+                Some("loom-daemon 0.20.103 (commit 93013fd, built 2026-12-07T04:39:34Z)"),
+                "in-container loom-daemon 0.20.103".to_string(),
+            ),
+            (
+                Some("loom-daemon 0.20.3 (commit 8c1d2aa, built 2026-11-20T00:00:00Z)"),
+                "in-container loom-daemon 0.20.3".to_string(),
+            ),
+        ] {
+            let (_fake, argv) = seat_engine(version, rejects);
+            let skip = drive().unwrap_err();
+            assert_eq!(
+                argv.borrow().len(),
+                2,
+                "the verb and the probe, never a second verb: {:?}",
+                argv.borrow()
+            );
+            assert!(matches!(skip, SeatSkip::EndpointUnusable(_)), "{skip}");
+            assert!(skip.to_string().contains(&named), "{}", skip.to_string());
+        }
+
+        // Docker itself is not answering: neither probed nor retried.
+        let execs = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = std::rc::Rc::clone(&execs);
+        let _gone = docker::fake::install_timed(Box::new(move |args, _| {
+            counter.set(counter.get() + 1);
+            assert!(args.contains(&"seat-reclaim"), "{args:?}");
+            Err(anyhow::anyhow!("fake Docker: engine offline"))
+        }));
+        let skip = drive().unwrap_err();
+        assert_eq!(execs.get(), 1, "no probe of an engine that is not answering");
+        assert!(matches!(skip, SeatSkip::EndpointUnusable(_)), "{skip}");
+    }
+
+    /// #17166: a walk no seat of which could be driven is one operator-facing
+    /// failure naming the daemon inside the containers and the release the
+    /// seat pass is written against — the two versions an operator compares
+    /// before rebuilding the image — in its warning and in the cause the
+    /// eager-reclaim alert reads.
+    #[serial_test::serial]
+    #[test]
+    fn a_walk_that_could_drive_no_seat_names_the_in_container_and_the_required_versions() {
+        use super::super::{docker, forge_auth};
+        reset_state_for_test();
+        let workspace = tempfile::tempdir().unwrap();
+        let config = seat_config();
+        let auth = forge_auth::ExecAuth::resolve_with(
+            workspace.path(),
+            &config.repository,
+            &|_| None,
+            &|_| None,
+        );
+        // An image older than the verb itself (#14678).
+        let (_fake, _argv) = seat_engine(
+            Some("loom-daemon 0.20.9 (commit 2d5fe17, built 2026-11-19T00:00:00Z)"),
+            |args| {
+                assert!(args.iter().any(|arg| arg == "seat-reclaim"), "{args:?}");
+                (false, String::new())
+            },
+        );
+        let skip = endpoint_skip(
+            docker::seat_reclaim(
+                &config,
+                3600,
+                DEFAULT_CLONE_MAX_AGE_SECS,
+                DEFAULT_CLONE_REMOVE_AFTER_SECS,
+                60,
+                &auth,
+            ),
+            Some("example/private-session:0.20.9"),
+        )
+        .unwrap_err();
+        assert!(matches!(skip, SeatSkip::EndpointUnusable(_)), "{skip:?}");
+        let report = walk(
+            (1..=2)
+                .map(|i| skipped(&format!("agent-{i}"), 300, skip.clone()))
+                .collect(),
+        );
+
+        // The versions an operator compares, pinned here on purpose: the
+        // incident's in-container daemon, the verb's first release and the
+        // newest flag's.
+        let versions = ["in-container loom-daemon 0.20.9", "0.20.14", "0.20.67"];
+        let warning = report.unusable_warning().expect("the walk warns");
+        for needle in versions
+            .into_iter()
+            .chain(["example/private-session:0.20.9", "update the session image"])
+        {
+            assert!(warning.contains(needle), "warning missing {needle:?}: {warning}");
+        }
+        let cause = report.unusable_cause().expect("no seat ran");
+        for needle in versions {
+            assert!(cause.contains(needle), "cause missing {needle:?}: {cause}");
+        }
+        let logs = crate::test_log_capture::capture_logs(|| {
+            report_walk(Path::new("/origin"), &report, std::time::Duration::from_secs(1));
+        });
+        assert_eq!(lines_at(&logs, log::Level::Warn).len(), 1, "{logs:?}");
+        record_walk_cause(&report);
+        assert!(last_walk_cause().is_some_and(|kept| kept == cause), "{:?}", last_walk_cause());
     }
 
     /// AC: a non-benign skip is a `warn` naming the account, the verb and
@@ -3179,6 +3679,285 @@ mod tests {
             report_walk(Path::new("/origin"), &not_run, std::time::Duration::from_secs(4));
         })
         .is_empty());
+    }
+
+    /// The span's outcome is the completion line's class for every skip, and
+    /// `reclaimed` for a seat that ran whether or not it freed anything
+    /// (#17217). A skipped seat's attempt carries zeros for what it freed and
+    /// no image of its own unless the walk inspected the container.
+    #[test]
+    fn the_span_outcome_is_the_completion_lines_class_per_seat() {
+        for (skip, class) in [
+            (SeatSkip::Busy, "skip(busy)"),
+            (SeatSkip::Stopped, "skip(stopped)"),
+            (SeatSkip::NotIdle, "skip(not-idle)"),
+            (
+                SeatSkip::EndpointUnusable(
+                    "private workspace endpoint protocol mismatch; update session image".into(),
+                ),
+                "skip(image)",
+            ),
+            (SeatSkip::Other("Docker unavailable: no such file".into()), "error"),
+        ] {
+            assert_eq!(seat_outcome(&Err(skip.clone())), class);
+            let seat = skipped("agent-1", 12, skip.clone());
+            let attempt = seat.span_attempt(None);
+            assert_eq!(attempt.outcome, class);
+            assert_eq!(attempt.account, "agent-1");
+            assert_eq!(attempt.image, None);
+            assert_eq!(attempt.walk_unreachable, None);
+            assert_eq!(
+                (
+                    attempt.bytes,
+                    attempt.scratch_removed,
+                    attempt.worktrees_removed,
+                    attempt.trees_removed,
+                    attempt.clones_removed,
+                ),
+                (0, 0, 0, 0, 0),
+                "{class}: a skipped seat freed nothing"
+            );
+            assert_eq!(attempt.elapsed, std::time::Duration::from_millis(12));
+            // Every skip class keeps the token the completion line prints.
+            if !matches!(skip, SeatSkip::Other(_)) {
+                assert_eq!(class, format!("skip({})", skip.token()));
+            }
+        }
+        assert_eq!(seat_outcome(&Ok(SeatReclaimOutcome::default())), "reclaimed");
+        assert_eq!(
+            seat_outcome(&Ok(SeatReclaimOutcome {
+                bytes: 1,
+                ..SeatReclaimOutcome::default()
+            })),
+            "reclaimed"
+        );
+        let seat = on_image(ran("agent-4", 2100), "example/private-session:0.20.59");
+        let attempt = seat.span_attempt(Some((12, 13)));
+        assert_eq!(attempt.outcome, "reclaimed");
+        assert_eq!(attempt.image, Some("example/private-session:0.20.59"));
+        assert_eq!(attempt.walk_unreachable, Some((12, 13)));
+        assert_eq!(attempt.elapsed, std::time::Duration::from_millis(2100));
+    }
+
+    /// The `loom.seat_reclaim` spans one walk exports, through the test
+    /// capture of the ops sink.
+    fn exported_spans(report: &SeatReclaimReport) -> Vec<crate::telemetry::trace::SpanRecord> {
+        crate::observability::ops::capture::capture(|| {
+            report_walk(Path::new("/origin/loom"), report, std::time::Duration::from_secs(4));
+        })
+        .1
+        .spans
+    }
+
+    /// AC (#17217): a walk over `{ran, skip(image), skip(busy)}` exports
+    /// exactly three `loom.seat_reclaim` spans with the right outcome each,
+    /// carrying the seat, the host, the image, the bytes, the four counts and
+    /// the wall time — and neither the origin path nor a skip's wording.
+    #[test]
+    fn a_walk_exports_one_seat_reclaim_span_per_seat_ran_or_skipped() {
+        use crate::telemetry::trace::{SpanName, SpanStatus};
+        let image = "ghcr.io/2amlogic/loom-worker-session:0.20.59";
+        let freed = SeatReclaimOutcome {
+            worktrees_removed: 1,
+            scratch_removed: 2,
+            trees_removed: 3,
+            clones_removed: 4,
+            bytes: 4096,
+            ..SeatReclaimOutcome::default()
+        };
+        let report = walk(vec![
+            on_image(
+                SeatWalkResult {
+                    result: Ok(freed),
+                    ..ran("agent-1", 2100)
+                },
+                image,
+            ),
+            on_image(
+                skipped(
+                    "agent-2",
+                    1400,
+                    SeatSkip::EndpointUnusable(
+                        "private workspace endpoint failed; Docker exec failed; inspect the \
+                         session with Docker locally"
+                            .into(),
+                    ),
+                ),
+                image,
+            ),
+            on_image(skipped("agent-3", 12, SeatSkip::Busy), image),
+        ]);
+        let spans = exported_spans(&report);
+        assert_eq!(spans.len(), 3, "exactly one span per seat: {spans:?}");
+        let host = crate::host_identity::host_identity();
+        let counts = [
+            "loom.seat_reclaim.scratch_removed",
+            "loom.seat_reclaim.worktrees_removed",
+            "loom.seat_reclaim.trees_removed",
+            "loom.seat_reclaim.clones_removed",
+        ];
+        for (span, (seat, outcome, bytes, duration_ms)) in spans.iter().zip([
+            ("agent-1", "reclaimed", "4096", "2100"),
+            ("agent-2", "skip(image)", "0", "1400"),
+            ("agent-3", "skip(busy)", "0", "12"),
+        ]) {
+            assert_eq!(span.name, SpanName::SeatReclaim);
+            assert_eq!(span.status, SpanStatus::Ok, "a seat ran, so the walk is not an error");
+            assert!(span.parent_span_id.is_none(), "its own root");
+            assert!(span.validate().is_ok());
+            // `.bounded()` is what the exporter keeps: every key must survive it.
+            let bounded = span.clone().bounded();
+            for (key, want) in [
+                ("loom.seat_reclaim.seat", seat),
+                ("loom.seat_reclaim.outcome", outcome),
+                ("loom.seat_reclaim.host", host.as_str()),
+                ("loom.seat_reclaim.image", image),
+                ("loom.seat_reclaim.bytes", bytes),
+                ("loom.seat_reclaim.duration_ms", duration_ms),
+            ] {
+                assert_eq!(
+                    bounded.attributes.get(key).map(String::as_str),
+                    Some(want),
+                    "{key} on {span:?}"
+                );
+            }
+            for key in counts {
+                assert!(bounded.attributes.contains_key(key), "{key} is never omitted: {span:?}");
+            }
+            assert!(
+                span.attributes.values().all(|v| !v.contains("/origin")),
+                "never the origin path: {span:?}"
+            );
+            assert!(
+                span.attributes
+                    .values()
+                    .all(|v| !v.contains("Docker exec failed")),
+                "never a skip's wording: {span:?}"
+            );
+        }
+        // The seat that ran carries what it freed; the skipped seats, zeros.
+        for (key, want) in counts.iter().zip(["2", "1", "3", "4"]) {
+            assert_eq!(spans[0].attributes[*key], want);
+        }
+        for span in &spans[1..] {
+            for key in counts {
+                assert_eq!(span.attributes[key], "0", "{key} on {span:?}");
+            }
+        }
+        // One walk, three seats: three traces, one per seat.
+        let traces: BTreeSet<String> = spans
+            .iter()
+            .map(|span| span.context.trace_id.as_str().to_owned())
+            .collect();
+        assert_eq!(traces.len(), 3);
+    }
+
+    /// AC (#17217): a walk where every seat is `skip(image)` exports its
+    /// thirteen spans as errors with one fixed status message — the shape an
+    /// alert rule matches. A walk where a seat ran, or whose skips were all
+    /// benign, exports `ok` spans (the unreachable seat is still told apart
+    /// by its outcome); a walk that did not run and an empty host export
+    /// nothing.
+    #[test]
+    fn only_a_walk_that_reached_no_seat_exports_error_spans() {
+        use crate::telemetry::trace::{SpanName, SpanStatus, STATUS_MESSAGE};
+        let all_stale = exported_spans(&stale_image_walk());
+        assert_eq!(all_stale.len(), 13);
+        assert!(all_stale
+            .iter()
+            .all(|span| span.name == SpanName::SeatReclaim && span.status == SpanStatus::Error));
+        let message = all_stale[0].attributes[STATUS_MESSAGE].clone();
+        assert_eq!(
+            message,
+            "seat reclaim reached no seat: 13 of 13 seat(s) skipped, at least one for a reason \
+             an operator must act on"
+        );
+        assert!(
+            all_stale
+                .iter()
+                .all(|span| span.attributes[STATUS_MESSAGE] == message),
+            "one message for the walk"
+        );
+        assert!(all_stale[0]
+            .clone()
+            .bounded()
+            .attributes
+            .contains_key(STATUS_MESSAGE));
+        assert!(all_stale
+            .iter()
+            .all(|span| span.attributes["loom.seat_reclaim.outcome"] == "skip(image)"));
+        // The stale image the alert has to name is on every span, as its own
+        // attribute — never inside the skip's wording, which never exports.
+        assert!(all_stale
+            .iter()
+            .all(|span| span.attributes["loom.seat_reclaim.image"]
+                == "example/private-session:0.19.1313"));
+        assert!(all_stale.iter().all(|span| !span
+            .attributes
+            .values()
+            .any(|v| v.contains("Docker exec failed"))));
+
+        // An unreachable seat beside one that ran: the walk is not an error,
+        // and the seat's outcome still says it.
+        let mixed = exported_spans(&walk(vec![
+            skipped(
+                "agent-1",
+                900,
+                SeatSkip::EndpointUnusable("protocol mismatch; update session image".into()),
+            ),
+            ran("agent-2", 2100),
+        ]));
+        assert_eq!(mixed.len(), 2);
+        assert!(mixed.iter().all(|span| span.status == SpanStatus::Ok));
+        assert!(mixed
+            .iter()
+            .all(|span| !span.attributes.contains_key(STATUS_MESSAGE)));
+        assert_eq!(mixed[0].attributes["loom.seat_reclaim.outcome"], "skip(image)");
+        assert_eq!(mixed[1].attributes["loom.seat_reclaim.outcome"], "reclaimed");
+        assert!(
+            mixed.iter().all(|span| !span
+                .attributes
+                .values()
+                .any(|v| v.contains("protocol mismatch"))),
+            "never the skip's wording"
+        );
+
+        // Benign skips only: the pass retried, it did not fail.
+        let benign = exported_spans(&walk(vec![
+            skipped("agent-1", 12, SeatSkip::Busy),
+            skipped("agent-2", 0, SeatSkip::Stopped),
+            skipped("agent-3", 1400, SeatSkip::NotIdle),
+        ]));
+        assert_eq!(benign.len(), 3);
+        assert!(benign.iter().all(|span| span.status == SpanStatus::Ok));
+        assert_eq!(benign[2].attributes["loom.seat_reclaim.outcome"], "skip(not-idle)");
+
+        // A walk of `error` seats is just as unreachable, and just as clean.
+        let errors = exported_spans(&walk(vec![skipped(
+            "agent-9",
+            300,
+            SeatSkip::Other("container id unavailable".into()),
+        )]));
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].status, SpanStatus::Error);
+        assert_eq!(errors[0].attributes["loom.seat_reclaim.outcome"], "error");
+        assert!(errors[0]
+            .attributes
+            .values()
+            .all(|v| !v.contains("container id unavailable")));
+
+        let not_run = SeatReclaimReport {
+            skipped: Some("disabled".into()),
+            seats: Vec::new(),
+        };
+        assert!(exported_spans(&not_run).is_empty(), "a walk that did not run");
+        assert!(exported_spans(&walk(Vec::new())).is_empty(), "an empty host");
+        assert_eq!(
+            walk(Vec::new()).walk_unreachable(),
+            None,
+            "`unusable_cause` stays the one definition"
+        );
+        assert_eq!(stale_image_walk().walk_unreachable(), Some((13, 13)));
     }
 
     /// AC: at most one warning per host per cooldown. The warning rides the
@@ -4253,6 +5032,7 @@ mod tests {
                 ..SeatReclaimOutcome::default()
             }),
             elapsed: std::time::Duration::from_secs(2),
+            image: None,
         }])
     }
 

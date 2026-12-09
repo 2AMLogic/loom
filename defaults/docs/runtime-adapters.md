@@ -33,6 +33,7 @@ roles with no `runtimeRequirements`.
 - [Session containers (pointer only)](#session-containers-pointer-only)
 - [Hook settings ownership](#hook-settings-ownership)
 - [Fork mapping table](#fork-mapping-table)
+- [Prompt profiles, minimal role contracts, and the Freehand adapter (#17331)](#prompt-profiles-minimal-role-contracts-and-the-freehand-adapter-17331)
 - [Non-goals](#non-goals)
 - [Related](#related)
 <!-- toc:end -->
@@ -80,6 +81,7 @@ them but does not decide them.
 | Aider ([aider.chat](https://aider.chat)) | `defaults/scripts/spawn-aider.sh` (exec stub → `spawn-generic-launch.sh` → `spawn-generic.sh`) | **3** (generic passthrough, unverified) | n/a — tier-3 does not require one | none (no CI leg is required for tier-3; the checker assertion below is a plain `test-*.sh`, not an adapter-admission gate) | **Worked example** for issues #4780 / #8671 — proves the tier-3 mechanism end-to-end, not a vetted integration. Capability manifest `defaults/runtimes/aider.json` declares every capability `"no"`, including `worktreeIsolation: "no"` EXPLICITLY (not `"partial"`), and now carries aider's whole launch shape in its `launch` object. |
 | Gemini CLI ([gemini-cli](https://github.com/google-gemini/gemini-cli)) | `defaults/scripts/spawn-gemini.sh` (exec stub → `spawn-generic-launch.sh` → `spawn-generic.sh`) | **3** (generic passthrough, unverified) | n/a — tier-3 does not require one | none (as Aider — tier-3 requires no CI leg) | Same instantiation shape as the Aider worked example; intended as a [`runtimes.preference`](#ordered-runtime-preference-with-fall-through-issue-8436) fall-through tap (e.g. `["claude", "gemini"]`) for roles with no `runtimeRequirements`, so an exhausted Claude pool does not strand them. Manifest `defaults/runtimes/gemini.json` declares every capability `"no"`, including `worktreeIsolation: "no"` EXPLICITLY — Builder, Doctor and Judge stay refused by construction. |
 | Google Antigravity CLI (`agy`) | `defaults/scripts/spawn-agy.sh` (exec stub → `spawn-generic-launch.sh` → `spawn-generic.sh`) | **3** (generic passthrough, unverified) | n/a — tier-3 does not require one | none (as Aider — tier-3 requires no CI leg); the adapter's own HOME-lifecycle and policy suites are `test-spawn-agy.sh` and the `agy` tests of `worker_spawn_api_keys.rs` | Second route of the [Gemini pilot](#the-pooled-tier-3-pilot-google-antigravity-agy-14945) (#14945) and the one tier-3 runtime that declares a credential pool (`credentialPool: gemini`), which every launch **must** draw from. Unlike the other stubs, `spawn-agy.sh` also builds each launch a fresh isolated `HOME`; see the pilot section for the pool obligation, the `HOME` lifecycle and the unverified flag surface. Since #16158 it is also the one tier-3 runtime that declares `worktreeIsolation`/`loomControl` `"yes"` — on a [worker policy](#the-pooled-tier-3-pilot-google-antigravity-agy-14945) that routes every write and command through Loom's guarded MCP server, **not verified live** — so Builder, Doctor and Judge are admitted on it; the declaration is honest only while that policy stands. |
+| Microsoft Freehand CLI (`freehand`) | `defaults/scripts/spawn-freehand.sh` + `defaults/hooks/guard-freehand-bridge.sh` | **2** (experimental minimal harness) | covered below (`guard-freehand-bridge.sh` fail-closed `pre_bash` bridge) | `defaults/scripts/tests/test-spawn-freehand.sh` (mocked; no live calls) | **Shipped** by #17331 (`freehand-ai >= 0.1.3`, `arXiv:2612.02442`). Single `bash` tool + 7-line system prompt (`freehand -p - --json`). Supports ChatGPT subscription OAuth profiles (`~/.loom/freehand-profiles/*/auth.json` or `~/.freehand/auth.json`) and OpenAI-compatible endpoints (`--provider openai-chat`, e.g. Z.ai Coding Plan). Capability manifest `defaults/runtimes/freehand.json` mirrors `codex.json` (`worktreeIsolation: "partial"`, `loomControl: "yes"`, `subagents: "no"`), admitting Judge, Curator, Champion, Guide, Auditor, Architect, and Hermit while failing Builder/Doctor closed on bare metal (`exit 78`). |
 
 ### Tier 3: generic passthrough
 
@@ -3402,6 +3404,68 @@ in the following issue — see the next section. Bare-metal dispatch
 the containment check is skipped entirely and every subsequent line of
 `spawn-claude.sh` runs exactly as it did before this mode existed.
 
+### Landlock write sandbox for spawned harnesses (issue #17187, epic #17177 / #17182 phase 2)
+
+Next to the containment keys, and independent of them: **initially OFF**,
+`runtimes.sandbox.enabled` starts the harness under `loom-daemon sandbox exec`
+(#17185), a Landlock ruleset the kernel enforces on the harness and its whole
+process tree — read everywhere, write only to the session worktree, its
+`CARGO_TARGET_DIR`, the session scratch root (`loom-daemon scratch dir`'s root:
+`LOOM_GUARD_SCRATCH_ROOT`, else `guards.scratchRoot`, else
+`$HOME/.cache/loom/session-scratch`), the harness state dirs (`$HOME/.claude`,
+`.codex`, `.gemini`, plus `CODEX_HOME` / `CLAUDE_CONFIG_DIR` when set) and
+`/tmp`. A write anywhere else fails with `EACCES` ("Permission denied") whatever
+command text produced it.
+
+```json
+{ "runtimes": { "sandbox": { "enabled": true } } }
+```
+
+| Precedence | Source |
+|---|---|
+| 1 (highest) | `LOOM_SWEEP_SANDBOX` env var (`1`/`true`/`yes` enables; anything else disables) |
+| 2 | `.loom/config.json` → `runtimes.sandbox.enabled` |
+| 3 (default) | `false` — the harness argv is byte-for-byte what it was before this key existed |
+
+**Wired:** `spawn-claude.sh` (the `claude-wrapper.sh` and direct `claude` execs,
+after the niceness / sleep-inhibit / CPU-quota wrappers) and `spawn-codex.sh`
+(bare-metal dispatch), both through `lib/sandbox-wrap.sh`. **Deliberately not
+wired:** a container, a session-exec or a seat dispatch (each is its own
+boundary and the launcher would only confine the client process); and
+`spawn-gemini.sh`, `spawn-agy.sh`, `spawn-aider.sh`, `spawn-generic.sh`, which
+have no harness-specific need yet and are a one-line follow-up each once the
+canary shows the grant list suffices. There is no opencode spawn script.
+
+**Refusals and skips.** With the flag on, a daemon without `sandbox exec`
+refuses the launch (exit 78, never an unconfined session). A session whose
+worktree is not a *linked* worktree (an orchestrator started in the repo root)
+is not wrapped and logs `# LOOM_SANDBOX status=skipped reason=no-linked-worktree`.
+A kernel without Landlock runs the harness unwrapped-in-effect with
+`status=unsupported`, and the guard hooks stay the only write boundary.
+
+**Telemetry.** The launcher's one `# LOOM_SANDBOX status=<enforced|partial|unsupported>
+abi=… ruleset=…` line lands in the per-sweep log beside `# LOOM_DISPATCH_MODE`
+and is read back at the terminal transition
+(`sweep_registry::containment_signal::parse_sandbox_after`) into the
+`sweep.outcome` record's free-form `config`: `sandbox`, `sandbox_ruleset` and
+`sandbox_denied_writes`. Flag-off records carry none of the three, so "not
+sandboxed" stays distinguishable from `unsupported`. **Denied-write evidence is
+best-effort:** `sandbox_denied_writes` counts log lines containing
+`Permission denied` after the marker, only when the sandbox confined (`enforced`
+or `partial`). A denial the harness kept inside its own transcript or a command
+swallowed is not observable there, and a `Permission denied` unrelated to a write
+is counted. Compare `guard_refused` and step-failure rates grouped by `config.sandbox`
+for the canary.
+
+**Canary.** Turn it on for one crew host first (`LOOM_SWEEP_SANDBOX=1` in that
+host's daemon environment, not the fleet config), let a day of sweeps run, then
+read the `sandbox_denied_writes` of its failed steps. A step that failed with a
+denial on a path it legitimately needs means the launcher's grant list is
+short (a fix to `sandbox_exec.rs`'s policy, not a reason to widen the spawn
+script); widen the fleet only once a day passes with no such denial. On the
+canary, confirm once by hand that an outside write returns `EACCES` while
+`git commit` in the worktree works.
+
 ### Per-sweep resource limits + containment observability (issue #7430, epic #6896 Phase 3)
 
 The second of epic #6896's three sequential Phase 3 issues (mode → **limits**
@@ -3623,6 +3687,52 @@ collaboration:
 | #12, #17 | Provider-aware account pool (per-account provider, waterfall fill, `CODEX_HOME` rotation) | **4. Usage accounting** — provider-aware selection consuming the pool signals | Phase 4. #4468 ships only single-profile `CODEX_HOME` passthrough — no pool, no rotation, no bad-token marking. |
 | #14 | Reusable CI role workflow (`loom-role.yml`) parameterized by runtime | Cross-cutting — the tier-2 CI gate every non-Claude adapter must pass | partially landed: Codex has its own `codex-adapter-smoke` leg in `ci.yml` (#4468); the parameterized reusable workflow is not adopted |
 | #59 | Finding: native Codex agents prohibited for Loom lifecycles | **6/7. Constraint** — encoded in the parity doc + capability matrix | **landed** — recorded as residual gap 9 in the parity doc; `codex.json` declares `subagents: "no"` |
+
+## Prompt profiles, minimal role contracts, and the Freehand adapter (#17331)
+
+Frontier coding models can spend 50%–85% of their context and flat-rate subscription budget digesting multi-hundred-kilobyte procedural role prompts and unused built-in tool schemas before reading code ([`docs/research/scaffolding-ablation-2026-12.md`](https://github.com/2AMLogic/loom/blob/main/docs/research/scaffolding-ablation-2026-12.md)). Loom exposes a runtime-neutral **prompt profile** axis alongside the Microsoft Freehand adapter so repositories can dial down harness scaffolding without weakening Loom's mechanical invariants (`PreToolUse` guards, worktree isolation, CAS verdicts, and `merge-pr.sh`).
+
+### `runtimes.promptProfile` and `runtimes.rolePromptProfiles`
+
+Configure globally or per canonical role in `.loom/config.json` (or any higher config tier), overridable per process via `LOOM_PROMPT_PROFILE`:
+
+```json
+{
+  "runtimes": {
+    "promptProfile": "auto",
+    "rolePromptProfiles": {
+      "champion": "auto",
+      "curator": "minimal",
+      "judge": "auto",
+      "builder": "auto",
+      "doctor": "auto"
+    }
+  }
+}
+```
+
+Precedence: `LOOM_PROMPT_PROFILE` env > `runtimes.rolePromptProfiles.<role>` > `runtimes.promptProfile` > `"stock"` (default, zero-regression status quo).
+
+| Profile | Role prompt source | Claude Code (`spawn-claude.sh`) tool & prompt flags | Codex / Native (`pi`, `opencode`) / `freehand` |
+|---------|--------------------|-----------------------------------------------------|-----------------------------------------------|
+| `"stock"` (default) | `defaults/roles/<role>.md` (`.loom/roles/<role>.md`) | Unchanged stock flags and slash-command expansion | Stock prompt expansion |
+| `"slim-tools"` | `defaults/roles/<role>.md` (stock role prompt preserved) | Pre-expands stock `/loom:<role>`, passes `--disable-slash-commands --strict-mcp-config --tools Bash,Read,Edit,Write,Grep,Glob` (~35%–46% context reduction from tool/slash pruning alone) | Stock prompt expansion |
+| `"minimal"` | `defaults/roles/minimal/<role>.md` (`.loom/roles/minimal/<role>.md`, `<2.3 KB` contract) | Pre-expands `/loom:<role>`, passes `--disable-slash-commands --strict-mcp-config --tools Bash,Read,Edit,Write,Grep,Glob` | Pre-expands minimal contract; injects repo guides (`AGENTS.md`, `CLAUDE.md`), deduplicating only identical/symlinked copies |
+| `"freehand"` | `defaults/roles/minimal/<role>.md` | Pre-expands `/loom:<role>`, passes `--disable-slash-commands --strict-mcp-config --tools Bash` + Freehand 7-line single-tool system prompt | Uses minimal contract (`freehand` runtime is natively `bash`-only) |
+| `"auto"` | `defaults/roles/minimal/<role>.md` | Routes **Frontier** models (`opus`, `fable`) to `"freehand"` (`Bash`-only) and **Executor** models (`sonnet`, `haiku`, `glm`, `flash`) to `"minimal"` (6 core tools), avoiding the sub-frontier `Bash`-only penalty | Resolves to `"minimal"` on Codex and native harnesses, `"freehand"` on `freehand` |
+
+- **`/loom:sweep*` protection**: Orchestrator `/loom:sweep` invocations (case-insensitive) automatically remain on `"stock"` even when `promptProfile` is `"minimal"`, `"freehand"`, or `"auto"`, preserving `Task` subagent and slash-command capabilities. On hosts lacking `python3`, `expand-role-prompt.sh` logs a diagnostic warning and falls back to `"stock"` cleanly.
+- **Process reaper & live-claim parity**: Pre-expanded prompts retain the `#11863` `This session was invoked as \`/loom:<role> ...\`...` header/footer so `orphan_process_reaper.rs` and `live_claim.rs` recognize expanded processes by `cmdline`.
+- **Truthful wall-clock time-budget signals (`#17334`)**: `loom-daemon` exports `LOOM_STEP_STARTED_UTC`, `LOOM_STEP_TIMEOUT_SECS`, and `LOOM_STEP_DEADLINE_UTC` across `sweep_registry::spawn_process` and `role_runner::launch` (`launch_env::apply_time_budget_env`), and pre-expanded non-stock profiles inject a 1-line `Time budget: <Ns> hard timeout (started <UTC>, deadline <UTC>)` header so workers pace exploration and verification against their actual reaper ceiling.
+- **Non-blocking unattended friction telemetry (`#17334`)**: Workers can record recoverable harness or environment friction without parking an item under `loom:operator` via `loom-daemon report-friction record --category <missing-tool|guard-false-positive|prompt-gap|auth|timeout|forge|other> --summary "..." [--command "..."]`. Records are secret-redacted and appended (`0600`) to `.loom/state/harness-feedback.jsonl`; inspect them via `loom-daemon report-friction list --json` (or `jq -r '[.category, .role, .summary] | @tsv' .loom/state/harness-feedback.jsonl`).
+- **Self-timed `loom_bash` ceiling**: Native `loom_bash` (`loom-daemon/src/native_tools/`) permits caller-specified `timeout` values up to **`3600` seconds** (default `120` seconds), enabling single-call `loom-daemon forge wait-checks --timeout 1800` or long builds without polling loops.
+- **Tool-confinement boundary note**: Under `"freehand"` (`--tools Bash`), file edits occur via shell commands rather than Claude's `Edit`/`Write` tools, so `guard-loom-workflow.sh` and `guard-destructive.sh` (`#4791` denial floor) govern every `Bash` call while filesystem isolation on bare-metal hosts relies on worktree branch checks (or container mounts).
+
+### Microsoft Freehand adapter (`spawn-freehand.sh`)
+
+- **Manifest**: `defaults/runtimes/freehand.json` (`worktreeIsolation: "partial"`, `loomControl: "yes"`, `hooks: "yes"`, `mcp: "no"`, `skills: "no"`, `subagents: "no"` — mirroring `codex.json` so non-mutating and control-gated roles admit cleanly while bare-metal Builder/Doctor fail closed with exit `78`).
+- **Guard enforcement**: `spawn-freehand.sh` resolves the trusted primary checkout (`LOOM_WORKSPACE` / `--git-common-dir` parent) and provisions an isolated per-invocation `FREEHAND_HOME` whose `config.json` registers `defaults/hooks/guard-freehand-bridge.sh` on `pre_bash`. The bridge translates Freehand's `{"event":"pre_bash","command":...}` payload to Loom's `Bash` guard stack (`guard-loom-workflow.sh` and `guard-destructive.sh`) and **fails closed** (non-zero exit) on any deny, non-zero sub-guard exit, or malformed/non-JSON output.
+- **Result envelope fail-closed check**: Because `freehand 0.1.3 --json` exits `0` even when its JSON result envelope reports `"status": "error"` (e.g. HTTP 401/429), `spawn-freehand.sh` inspects the terminal JSON event and exits non-zero whenever `status != "ok"`.
 
 ## Non-goals
 

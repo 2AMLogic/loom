@@ -67,13 +67,12 @@
 //! ([`crate::tokens_pool::fleet_probe`]) — absent on an old captain or an
 //! unreachable one, where the worker keeps its own evidence untouched.
 //!
-//! A repo whose live set has not been refreshed for [`live_stale_after`]
-//! (its workspace was deregistered and its reaper aborted, so neither its
-//! next tick nor its steps' ends will come) leaves the table on the next
-//! tick of any other repo, and its grants are released `failed`. Without
-//! that, every later heartbeat would renew its steps and the captain would
-//! keep their items `held` fleet-wide until this daemon restarts: the
-//! captain's TTL backstop (spec §5.4, §6) only fires on rows nobody renews.
+//! If a repo's reaper stops refreshing its live set for longer than
+//! [`live_stale_after`], the next tick of any other repo drops it from the
+//! heartbeat and releases its grants as `failed`. Otherwise each heartbeat
+//! would renew those steps and keep their items `held` until the daemon
+//! restarts. The captain's TTL backstop (spec §5.4, §6) only fires on rows
+//! nobody renews.
 //!
 //! The heartbeat also carries this host's live Codex account holds upward,
 //! and merges the fleet's back into `account-health.json` under a
@@ -262,7 +261,7 @@ struct Assigned {
     root: PathBuf,
     grant: Grant,
     /// When the step was noted spawned: ages out a grant whose repo never
-    /// recorded a live set (deregistered before its first reaper tick).
+    /// recorded a live set (for example, if its reaper never ticked).
     since: Instant,
 }
 
@@ -829,6 +828,7 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
                     free_slots: *free_slots,
                     roles_ok: roles_ok.clone(),
                     codex_holds: None,
+                    codex_releases: None,
                 };
                 s.last_heartbeat = Some(now);
                 Some((url.clone(), request))
@@ -843,9 +843,14 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
     if let Some((url, mut request)) = heartbeat {
         // Read registered workspaces outside the worker state mutex.
         let roots = crate::tokens_pool::health::codex_health_roots(&probe_root);
-        request.codex_holds = crate::tokens_pool::health::live_codex_holds_across(
+        let now = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
+        request.codex_releases =
+            crate::tokens_pool::health::live_codex_releases_across(&roots, now);
+        request.codex_holds = crate::tokens_pool::health::reported_codex_holds(
             &roots,
-            u64::try_from(Utc::now().timestamp()).unwrap_or(0),
+            [],
+            request.codex_releases.as_deref().unwrap_or_default(),
+            now,
         );
         let facts = CallFacts {
             endpoint: proto::HEARTBEAT_PATH,
@@ -857,7 +862,10 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
             request,
             facts,
             move |resp| {
-                if resp.token_probe.is_none() && resp.codex_holds.is_none() {
+                if resp.token_probe.is_none()
+                    && resp.codex_holds.is_none()
+                    && resp.codex_releases.is_none()
+                {
                     return;
                 }
                 // Workspace lock acquisition and file syncs can take seconds.
@@ -873,12 +881,23 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
                         let dir = crate::tokens_pool::paths::resolve_tokens_dir(&probe_root);
                         crate::tokens_pool::fleet_probe::apply_snapshot(&dir, snapshot, Utc::now());
                     }
-                    if let Some(holds) = &resp.codex_holds {
-                        crate::tokens_pool::health::merge_codex_holds_across(
-                            &crate::tokens_pool::health::codex_health_roots(&probe_root),
-                            holds,
-                            u64::try_from(Utc::now().timestamp()).unwrap_or(0),
+                    if resp.codex_holds.is_some() || resp.codex_releases.is_some() {
+                        let roots = crate::tokens_pool::health::codex_health_roots(&probe_root);
+                        let now = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
+                        let releases = resp.codex_releases.as_deref().unwrap_or_default();
+                        // The merge reads accepted release evidence under the
+                        // workspace lock, including evidence from earlier replies.
+                        crate::tokens_pool::health::apply_codex_releases_across(
+                            &roots,
+                            releases,
+                            crate::tokens_pool::health::FLEET_HOLD_PROVENANCE,
+                            now,
                         );
+                        if let Some(holds) = &resp.codex_holds {
+                            crate::tokens_pool::health::merge_codex_holds_across(
+                                &roots, holds, now,
+                            );
+                        }
                     }
                 });
             },
@@ -903,7 +922,7 @@ fn prune_stale(state: &mut State, now: Instant) -> Vec<Grant> {
     for root in &dropped {
         state.live_by_root.remove(root);
         log::warn!(
-            "fleet_dispatch: {} has not refreshed its live steps for over {}s (its workspace was deregistered?); dropping them from the heartbeat and releasing their grants",
+            "fleet_dispatch: {} has not refreshed its live steps for over {}s. Dropping them from the heartbeat and releasing their grants",
             root.display(),
             stale_after.as_secs()
         );

@@ -227,6 +227,37 @@ pub(crate) fn reap_once_releasing_poll_lock(registry: &Arc<Mutex<SweepRegistry>>
     changes
 }
 
+/// The registry lock for one tick of a periodic task, taken on through a
+/// poison (#17313).
+///
+/// A poisoned lock means a task panicked while holding it. That panic is the
+/// task's own failure and is reported where it unwound; what the lock still
+/// holds is the registry. A periodic task that returned here went silent for
+/// the rest of the daemon's life: on a wedged crew host both watchdogs logged
+/// one ERROR and ended, leaving no startup, mid-build-death or review-stall
+/// backstop, and the reaper likewise. So `task` reads on through the recovered
+/// lock, and reports the first poisoned lock it meets once, as a warning: a
+/// trace of the poison in `daemon.log`, without a line per tick.
+pub(super) fn lock_recovering_poison<'a>(
+    registry: &'a Arc<Mutex<SweepRegistry>>,
+    task: &str,
+    poison_reported: &mut bool,
+) -> std::sync::MutexGuard<'a, SweepRegistry> {
+    match registry.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            if !*poison_reported {
+                *poison_reported = true;
+                log::warn!(
+                    "sweep_registry: registry mutex poisoned ({poisoned:?}); the {task} keeps \
+                     running on the recovered lock (#17313)"
+                );
+            }
+            poisoned.into_inner()
+        }
+    }
+}
+
 /// Spawn the long-running reaper task. Returns the task handle so the
 /// daemon can keep it alive for the lifetime of the process.
 ///
@@ -235,12 +266,22 @@ pub(crate) fn reap_once_releasing_poll_lock(registry: &Arc<Mutex<SweepRegistry>>
 /// crash-resume dispatch's account-selection poll (see
 /// [`reap_once_releasing_poll_lock`]).
 pub fn spawn_reaper_task(registry: Arc<Mutex<SweepRegistry>>) -> tokio::task::JoinHandle<()> {
-    let interval = resolve_reaper_interval();
+    spawn_reaper_task_every(registry, resolve_reaper_interval())
+}
+
+/// [`spawn_reaper_task`] ticking every `interval` instead of the configured
+/// one. The loop itself, apart from its cadence; a test drives it with a
+/// short interval rather than wait 30 s per tick.
+fn spawn_reaper_task_every(
+    registry: Arc<Mutex<SweepRegistry>>,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
     log::info!("sweep_registry: starting reaper with interval={}s", interval.as_secs());
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         // First tick fires immediately; skip it so we don't churn at boot.
         ticker.tick().await;
+        let mut poison_reported = false;
         loop {
             ticker.tick().await;
             // Issue #6691: was `registry.lock()` + `r.reap_once()` — a single
@@ -249,17 +290,10 @@ pub fn spawn_reaper_task(registry: Arc<Mutex<SweepRegistry>>) -> tokio::task::Jo
             // releases the mutex for that poll internally, taking/dropping
             // the lock itself as needed.
             let changed = reap_once_releasing_poll_lock(&registry);
-            match registry.lock() {
-                Ok(r) => {
-                    // Fleet dispatch (#12450): the captain's heartbeat rides
-                    // this same 30 s cadence; a no-op with the flag off.
-                    r.fleet_dispatch_heartbeat();
-                }
-                Err(poisoned) => {
-                    log::error!("sweep_registry: mutex poisoned ({poisoned:?})");
-                    return;
-                }
-            }
+            // Fleet dispatch (#12450): the captain's heartbeat rides this same
+            // 30 s cadence; a no-op with the flag off.
+            lock_recovering_poison(&registry, "reaper", &mut poison_reported)
+                .fleet_dispatch_heartbeat();
             if changed > 0 {
                 log::info!(
                     "sweep_registry: reaper changed {changed} entr{}",

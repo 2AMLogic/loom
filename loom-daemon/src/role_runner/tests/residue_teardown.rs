@@ -33,6 +33,7 @@ fn tick(body: &str, timeout: Duration) -> (RoleTickOutcome, u32, Vec<ExitReq>) {
         None,
         None,
         None,
+        &mut crate::role_runner::launch::TickOutput::default(),
     );
     let pid: u32 = fs::read_to_string(&pid_file)
         .unwrap()

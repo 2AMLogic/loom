@@ -284,6 +284,12 @@ if [[ -f "${_SCRIPT_DIR}/lib/locate-daemon-bin.sh" ]]; then
     # shellcheck source=./lib/locate-daemon-bin.sh
     source "${_SCRIPT_DIR}/lib/locate-daemon-bin.sh"
 fi
+# The project-root resolver (lib/repo-root.sh, #16397), for _resolve_workspace's
+# fallback below. Best-effort: with the lib absent that fallback is the cwd.
+if [[ -f "${_SCRIPT_DIR}/lib/repo-root.sh" ]]; then
+    # shellcheck source=./lib/repo-root.sh
+    source "${_SCRIPT_DIR}/lib/repo-root.sh" 2>/dev/null || true
+fi
 
 # --- Repo root resolution (handles worktrees; mirrors spawn-claude.sh) ---
 _resolve_workspace() {
@@ -301,7 +307,10 @@ _resolve_workspace() {
         return
     fi
 
-    cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd
+    # Not a git checkout: the project root from lib/repo-root.sh ($LOOM_PROJECT_ROOT,
+    # else the cwd's git root), else the cwd — never this script's own location,
+    # which in a linked install is the Loom payload (#16420).
+    _find_repo_root 2>/dev/null || echo "$PWD"
 }
 
 WORKSPACE="$(_resolve_workspace)"
@@ -1262,6 +1271,17 @@ if [[ "$CODEX_DROP_PINNED_MODEL" == "true" ]]; then
 else
     CODEX_ARGS+=(${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"})
 fi
+if [[ "$HAS_PROMPT" == "true" && -f "${_SCRIPT_DIR}/lib/expand-role-prompt.sh" ]]; then
+    # shellcheck source=lib/expand-role-prompt.sh
+    source "${_SCRIPT_DIR}/lib/expand-role-prompt.sh"
+    _codex_prof_role="$(loom_extract_prompt_role "$PROMPT")"
+    _codex_prof_req="$(loom_read_configured_prompt_profile "${WORKSPACE:-$(pwd)}" "$_codex_prof_role")"
+    _codex_prof_eff="$(loom_resolve_effective_prompt_profile "$_codex_prof_req" "codex" "${EFFECTIVE_MODEL:-${EXPLICIT_MODEL:-${LOOM_MODEL:-}}}" "$PROMPT")"
+    if [[ "$_codex_prof_eff" == "minimal" ]]; then
+        PROMPT="$(loom_expand_role_prompt "$PROMPT" "${WORKSPACE:-$(pwd)}" "minimal")"
+    fi
+    unset _codex_prof_role _codex_prof_req _codex_prof_eff
+fi
 [[ "$HAS_PROMPT" != "true" ]] || CODEX_ARGS+=(${LOOM_RESUME_SESSION_ID:+"$LOOM_RESUME_SESSION_ID"} "$PROMPT")
 # The resume identity is consumed (argv above); a nested spawn must not inherit it (#10830).
 unset LOOM_RESUME_SESSION_ID LOOM_RESUME_PROMPT
@@ -1320,6 +1340,33 @@ if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
     CODEX_INVOKE+=(--)
 fi
 CODEX_INVOKE+=(codex ${CODEX_ARGS[@]+"${CODEX_ARGS[@]}"})
+
+# Landlock write confinement (#17187, phase 2 of #17182), opt-in:
+# `runtimes.sandbox.enabled` (env `LOOM_SWEEP_SANDBOX`). Bare-metal dispatch
+# only: a session-exec dispatch runs `codex` inside its own container, which is
+# that boundary (the launcher would only confine the `docker exec` client).
+# Off (the default): SANDBOX_WRAP stays empty and CODEX_INVOKE is unchanged.
+# shellcheck source=lib/sandbox-wrap.sh
+if [[ -r "${_SCRIPT_DIR}/lib/sandbox-wrap.sh" ]]; then
+    source "${_SCRIPT_DIR}/lib/sandbox-wrap.sh"
+else
+    # An installed tree not yet resynced has no lib/sandbox-wrap.sh: fail soft
+    # (no wrap) so the refusal paths and exit codes below stay as designed. An
+    # operator who set the env flag still must not get an unconfined session.
+    loom_sandbox_wrap() {
+        SANDBOX_WRAP=()
+        case "${LOOM_SWEEP_SANDBOX:-}" in
+            1 | true | yes)
+                echo "sandbox-wrap: LOOM_SWEEP_SANDBOX is on but lib/sandbox-wrap.sh is missing; update Loom (resync) or disable the sandbox." >&2
+                return 78 ;;
+        esac
+        return 0
+    }
+fi
+if [[ "$CODEX_SESSION_EXEC" != "true" ]]; then
+    loom_sandbox_wrap "$WORKSPACE" || { log_error "spawn-codex: sandbox launcher unavailable (see above)"; exit 78; }
+    CODEX_INVOKE=(${SANDBOX_WRAP[@]+"${SANDBOX_WRAP[@]}"} "${CODEX_INVOKE[@]}")
+fi
 
 # --- Test/CI hook: surface the resolved argv without touching the real CLI ---
 # Checked BEFORE the binary check so the mocked test can assert argv assembly on
