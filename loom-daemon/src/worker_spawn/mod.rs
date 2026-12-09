@@ -1414,10 +1414,15 @@ fn run_preflight(
         // plus the profile name only; never a key, account or path.
         let llm_billing = native_llm_billing(&selection, &config, credential.source.as_str());
         llm_billing.stamp(&mut trace_identity);
+        let effective_prompt_profile = prompt::resolve_prompt_profile(
+            &config,
+            role.as_deref().or(prompt_role),
+            nonempty_env("LOOM_PROMPT_PROFILE").as_deref(),
+        );
         let expanded = options
             .prompt
             .as_deref()
-            .map(|p| prompt::expand(root, p))
+            .map(|p| prompt::expand_with_profile(root, p, Some(&effective_prompt_profile)))
             .transpose()
             .map_err(|e| e.or_stage(LaunchStage::PromptExpansion))?
             // #15017: the one application site for a native harness — after
@@ -1542,6 +1547,32 @@ fn run_preflight(
         }
         let mut command = Command::new(runner);
         command.args(&adapter_args);
+        if nonempty_env("LOOM_PROMPT_PROFILE").is_none() {
+            let env_role = nonempty_env("LOOM_ROLE");
+            let arg_role = adapter_args.iter().enumerate().find_map(|(idx, arg)| {
+                let s = arg.to_str()?;
+                if matches!(s, "-p" | "--prompt" | "--print") {
+                    adapter_args
+                        .get(idx + 1)
+                        .and_then(|v| v.to_str())
+                        .and_then(prompt::role_invocation)
+                        .map(|(r, _)| r)
+                } else if let Some(val) = s
+                    .strip_prefix("-p=")
+                    .or_else(|| s.strip_prefix("--prompt="))
+                    .or_else(|| s.strip_prefix("--print="))
+                {
+                    prompt::role_invocation(val).map(|(r, _)| r)
+                } else {
+                    prompt::role_invocation(s).map(|(r, _)| r)
+                }
+            });
+            let configured_profile =
+                prompt::resolve_prompt_profile(&config, env_role.as_deref().or(arg_role), None);
+            if configured_profile != "stock" {
+                command.env("LOOM_PROMPT_PROFILE", configured_profile);
+            }
+        }
         if runtime == "agy" {
             let worker_exe = std::env::current_exe().map_err(|e| {
                 LaunchError::config(format!(

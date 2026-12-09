@@ -22,7 +22,7 @@ function bind() {
   if (!workspace || !binary) throw new Error("Loom native tool context is missing");
   return (name, input, signal) => new Promise((resolve, reject) => {
     const child = execFile(binary, ["runtime-tool", "--workspace", workspace, "--cwd", cwd],
-      { timeout: 625000, maxBuffer: 1024 * 1024, signal }, (error, stdout) => {
+      { timeout: 3625000, maxBuffer: 1024 * 1024, signal }, (error, stdout) => {
         try {
           const result = JSON.parse(stdout);
           if (error || result.error || typeof result.text !== "string") reject(new Error(result.error || "Loom tool failed"));
@@ -39,7 +39,7 @@ const specs = {
   read: ["Read a UTF-8 file, with optional 1-based offset and line limit", { path: str, offset: num, limit: num }, ["path"]],
   write: ["Write a file inside a Loom-managed worktree", { path: str, content: str }, ["path", "content"]],
   edit: ["Replace exactly one oldText occurrence; read the file first", { path: str, oldText: str, newText: str }, ["path", "oldText", "newText"]],
-  bash: ["Run a shell command through Loom policy; use cd for worktree commands", { command: str, timeout: { type: "number", minimum: 1, maximum: 600 } }, ["command"]],
+  bash: ["Run a shell command through Loom policy; use cd for worktree commands", { command: str, timeout: { type: "number", minimum: 1, maximum: 3600 } }, ["command"]],
 };
 async function server() {
   const run = bind();
@@ -48,7 +48,7 @@ async function server() {
     read: { path: z.string(), offset: z.number().optional(), limit: z.number().optional() },
     write: { path: z.string(), content: z.string() },
     edit: { path: z.string(), oldText: z.string(), newText: z.string() },
-    bash: { command: z.string(), timeout: z.number().min(1).max(600).optional() },
+    bash: { command: z.string(), timeout: z.number().min(1).max(3600).optional() },
   };
   return {
     tool: Object.fromEntries(Object.entries(specs).map(([name, [description]]) => [`loom_${name}`, tool({

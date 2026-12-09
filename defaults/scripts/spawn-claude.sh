@@ -1460,7 +1460,7 @@ export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS
 _loom_print_mode=false
 for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
     case "$_arg" in
-        -p | --print | --print=*) _loom_print_mode=true; break ;;
+        -p | --print | --print=* | --prompt | --prompt=*) _loom_print_mode=true; break ;;
     esac
 done
 if [[ "$_loom_print_mode" == "true" ]]; then
@@ -1477,6 +1477,116 @@ if [[ "$_loom_print_mode" == "true" ]]; then
     : "${CLAUDE_CODE_PROMPT_CACHE_TTL:=5m}"
     : "${CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL:=5m}"
     export CLAUDE_CODE_PROMPT_CACHE_TTL CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL
+
+    # --- Minimal / Freehand-style prompt & tool diet (issue #17331) ---
+    # Runs BEFORE `--exclude-dynamic-system-prompt-sections` so `freehand` mode's
+    # injected `--system-prompt` suppresses dynamic-section exclusion identically
+    # to a caller-supplied `--system-prompt`.
+    # Opt-in via `LOOM_PROMPT_PROFILE` or `.loom/config.json` `runtimes.promptProfile` /
+    # `runtimes.rolePromptProfiles.<role>` (`stock` | `slim-tools` | `minimal` | `freehand` | `auto`;
+    # default `stock` is byte-for-byte unchanged).
+    if [[ -f "${_script_dir}/lib/expand-role-prompt.sh" ]]; then
+        # shellcheck source=lib/expand-role-prompt.sh
+        source "${_script_dir}/lib/expand-role-prompt.sh"
+        _prof_prompt=""
+        _prof_model="${LOOM_MODEL:-}"
+        _prof_next=""
+        for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
+            if [[ "$_prof_next" == "prompt" ]]; then
+                if [[ "$_arg" != -* ]]; then
+                    _prof_prompt="$_arg"
+                    _prof_next=""
+                    continue
+                fi
+                _prof_next=""
+            elif [[ "$_prof_next" == "model" ]]; then
+                _prof_model="$_arg"
+                _prof_next=""
+                continue
+            fi
+            case "$_arg" in
+                -p|--print|--prompt) _prof_next="prompt" ;;
+                --print=*) _prof_prompt="${_arg#--print=}" ;;
+                --prompt=*) _prof_prompt="${_arg#--prompt=}" ;;
+                -m|--model) _prof_next="model" ;;
+                --model=*) _prof_model="${_arg#--model=}" ;;
+                /loom:*) [[ "$_prof_prompt" != /loom:* ]] && _prof_prompt="$_arg" ;;
+            esac
+        done
+        _prof_role="$(loom_extract_prompt_role "$_prof_prompt")"
+        _prof_req="$(loom_read_configured_prompt_profile "${WORKSPACE:-$(pwd)}" "$_prof_role")"
+        _prof_eff="$(loom_resolve_effective_prompt_profile "$_prof_req" "claude" "$_prof_model" "$_prof_prompt")"
+        if [[ "$_prof_eff" == "slim-tools" || "$_prof_eff" == "minimal" || "$_prof_eff" == "freehand" ]]; then
+            _exp_mode="minimal"
+            [[ "$_prof_eff" == "slim-tools" ]] && _exp_mode="stock"
+            _min_rewritten=()
+            _min_expect_prompt=false
+            _min_has_mcp=false
+            _min_has_tools=false
+            _min_has_sys=false
+            for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
+                if [[ "$_min_expect_prompt" == "true" ]]; then
+                    if [[ "$_arg" != -* ]]; then
+                        _min_expect_prompt=false
+                        _arg="$(loom_expand_role_prompt "$_arg" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
+                        _min_rewritten+=("$_arg")
+                        continue
+                    fi
+                    _min_expect_prompt=false
+                fi
+                case "$_arg" in
+                    -p|--print|--prompt)
+                        _min_expect_prompt=true
+                        _min_rewritten+=("$_arg")
+                        ;;
+                    --print=*)
+                        _p_val="${_arg#--print=}"
+                        _p_val="$(loom_expand_role_prompt "$_p_val" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
+                        _min_rewritten+=("--print=$_p_val")
+                        ;;
+                    --prompt=*)
+                        _p_val="${_arg#--prompt=}"
+                        _p_val="$(loom_expand_role_prompt "$_p_val" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
+                        _min_rewritten+=("--prompt=$_p_val")
+                        ;;
+                    --mcp-config|--mcp-config=*)
+                        _min_has_mcp=true
+                        _min_rewritten+=("$_arg")
+                        ;;
+                    --tools|--tools=*)
+                        _min_has_tools=true
+                        _min_rewritten+=("$_arg")
+                        ;;
+                    --system-prompt|--system-prompt=*|--system-prompt-file|--system-prompt-file=*)
+                        _min_has_sys=true
+                        _min_rewritten+=("$_arg")
+                        ;;
+                    /loom:*)
+                        _arg="$(loom_expand_role_prompt "$_arg" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
+                        _min_rewritten+=("$_arg")
+                        ;;
+                    *)
+                        _min_rewritten+=("$_arg")
+                        ;;
+                esac
+            done
+            PASSTHROUGH_ARGS=(${_min_rewritten[@]+"${_min_rewritten[@]}"})
+            PASSTHROUGH_ARGS+=(--disable-slash-commands)
+            [[ "$_min_has_mcp" == "true" ]] || PASSTHROUGH_ARGS+=(--strict-mcp-config)
+            if [[ "$_min_has_tools" == "false" ]]; then
+                if [[ "$_prof_eff" == "freehand" ]]; then
+                    PASSTHROUGH_ARGS+=(--tools "${LOOM_CLAUDE_MINIMAL_TOOLS:-Bash}")
+                else
+                    PASSTHROUGH_ARGS+=(--tools "${LOOM_CLAUDE_MINIMAL_TOOLS:-Bash,Read,Edit,Write,Grep,Glob}")
+                fi
+            fi
+            if [[ "$_prof_eff" == "freehand" && "$_min_has_sys" == "false" ]]; then
+                PASSTHROUGH_ARGS+=(--system-prompt "You are a coding agent running inside a minimal framework with one tool (Bash). Nothing else is decided for you: how you inspect files, test, manage context, and complete the task is yours to manage. Complete the task as accurately and efficiently as possible; when done, reply without calling a tool and state what was produced and verified.")
+            fi
+            unset _exp_mode _min_rewritten _min_expect_prompt _min_has_mcp _min_has_tools _min_has_sys _p_val
+        fi
+        unset _prof_prompt _prof_model _prof_next _prof_role _prof_req _prof_eff
+    fi
 
     # Move dynamic cwd/git-branch sections out of the system prompt into the
     # first user message so cross-repo/cross-worktree launches on the same

@@ -30,7 +30,63 @@ struct Contribution {
     bytes: usize,
 }
 
+#[allow(dead_code)]
 pub fn expand(root: &Path, prompt: &str) -> Result<String, LaunchError> {
+    let profile = std::env::var("LOOM_PROMPT_PROFILE").ok();
+    expand_with_profile(root, prompt, profile.as_deref())
+}
+
+/// Resolve the requested prompt profile (`"stock"`, `"minimal"`, `"freehand"`, or `"auto"`)
+/// with precedence: `env_override` (`LOOM_PROMPT_PROFILE`) > `runtimes.rolePromptProfiles.<role>`
+/// > `runtimes.promptProfile` > `"stock"` (issue #17331).
+pub fn resolve_prompt_profile(
+    config: &serde_json::Value,
+    raw_role: Option<&str>,
+    env_override: Option<&str>,
+) -> String {
+    if let Some(env_val) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return normalize_profile_token(env_val);
+    }
+    let canonical = raw_role.and_then(crate::runtime_admission::canonical_role);
+    if let Some(role) = canonical {
+        if let Some(role_val) = config
+            .get("runtimes")
+            .and_then(|r| r.get("rolePromptProfiles"))
+            .and_then(|rp| rp.get(role))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return normalize_profile_token(role_val);
+        }
+    }
+    if let Some(global_val) = config
+        .get("runtimes")
+        .and_then(|r| r.get("promptProfile"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return normalize_profile_token(global_val);
+    }
+    "stock".to_string()
+}
+
+fn normalize_profile_token(raw: &str) -> String {
+    match raw.to_ascii_lowercase().replace('_', "-").as_str() {
+        "slim-tools" | "slim-tools-only" => "slim-tools".to_string(),
+        "minimal" => "minimal".to_string(),
+        "freehand" => "freehand".to_string(),
+        "auto" => "auto".to_string(),
+        _ => "stock".to_string(),
+    }
+}
+
+pub fn expand_with_profile(
+    root: &Path,
+    prompt: &str,
+    profile: Option<&str>,
+) -> Result<String, LaunchError> {
     let Some((role, arguments)) = role_invocation(prompt) else {
         return enforce_size_limit(
             prompt.to_string(),
@@ -43,6 +99,10 @@ pub fn expand(root: &Path, prompt: &str) -> Result<String, LaunchError> {
     };
     let canonical = crate::runtime_admission::canonical_role(role)
         .ok_or_else(|| LaunchError::config("unknown Loom role in prompt"))?;
+    let normalized_profile = profile.map(normalize_profile_token);
+    let minimal_mode = canonical != "sweep-lifecycle"
+        && !role.starts_with("sweep")
+        && matches!(normalized_profile.as_deref(), Some("minimal" | "freehand" | "auto"));
     let (path, role_text) = if canonical == "sweep-lifecycle" {
         (
             std::path::PathBuf::from("bundled native-sweep.md"),
@@ -50,10 +110,26 @@ pub fn expand(root: &Path, prompt: &str) -> Result<String, LaunchError> {
         )
     } else {
         let file = format!("{canonical}.md");
-        let path = crate::runtime_admission::role_file_candidates(root, &file)
-            .into_iter()
-            .find(|path| path.is_file())
-            .unwrap_or_else(|| root.join("defaults/roles").join(file));
+        let minimal_candidate = minimal_mode
+            .then(|| {
+                [
+                    root.join(".loom-project/roles/minimal").join(&file),
+                    root.join(".loom-project/roles-minimal").join(&file),
+                    root.join(".loom/roles/minimal").join(&file),
+                    root.join(".loom/roles-minimal").join(&file),
+                    root.join("defaults/roles/minimal").join(&file),
+                    root.join("defaults/roles-minimal").join(&file),
+                ]
+                .into_iter()
+                .find(|p| p.is_file())
+            })
+            .flatten();
+        let path = minimal_candidate.unwrap_or_else(|| {
+            crate::runtime_admission::role_file_candidates(root, &file)
+                .into_iter()
+                .find(|path| path.is_file())
+                .unwrap_or_else(|| root.join("defaults/roles").join(file))
+        });
         let text = std::fs::read_to_string(&path).map_err(|e| {
             LaunchError::config(format!("cannot read role instructions {}: {e}", path.display()))
         })?;
@@ -70,13 +146,27 @@ pub fn expand(root: &Path, prompt: &str) -> Result<String, LaunchError> {
         "{invocation}\n\nLoom role instructions (source: {}), expanded for that invocation:\n{role_text}",
         path.display()
     );
-    // Both harnesses discover repository rules, but explicit inclusion also covers
+    // Both harnesses discover repository rules, and explicit inclusion covers
     // launches from worktrees whose primary checkout owns the installed role files.
+    // Deduplicate identical/symlinked AGENTS.md + CLAUDE.md in all profiles (#17331).
+    // Differing guides are both injected: a short `AGENTS.md` pointer must not
+    // displace the `CLAUDE.md` operating guide it points at.
+    let mut seen_repo_canon: Vec<PathBuf> = Vec::new();
+    let mut seen_repo_texts: Vec<String> = Vec::new();
     for file in ["AGENTS.md", "CLAUDE.md"] {
         let path = root.join(file);
         if path.is_file() {
+            if let Ok(canon) = std::fs::canonicalize(&path) {
+                if seen_repo_canon.contains(&canon) {
+                    continue;
+                }
+                seen_repo_canon.push(canon);
+            }
             let text = std::fs::read_to_string(&path)
                 .map_err(|e| LaunchError::config(format!("cannot read {}: {e}", path.display())))?;
+            if seen_repo_texts.iter().any(|prev| prev == &text) {
+                continue;
+            }
             contributions.push(Contribution {
                 label: file,
                 path: Some(path.clone()),
@@ -84,6 +174,7 @@ pub fn expand(root: &Path, prompt: &str) -> Result<String, LaunchError> {
             });
             expanded
                 .push_str(&format!("\n\nRepository instructions ({}):\n{text}", path.display()));
+            seen_repo_texts.push(text);
         }
     }
     expanded.push_str("\n\nNative runtime: use loom_read/loom_edit/loom_write/loom_bash and Loom's CLI helpers. Do not invoke model workers or unavailable MCP/Task tools. Execute this role in the current session. Guard denials are failures, not approval prompts.\n");
@@ -282,5 +373,53 @@ mod tests {
             }]
         )
         .is_ok());
+    }
+
+    #[test]
+    fn minimal_profile_prefers_roles_minimal_and_falls_back_cleanly() {
+        let repo = repo_with_role_instructions("builder");
+        let root = repo.path();
+        std::fs::create_dir_all(root.join("defaults/roles/minimal")).unwrap();
+        std::fs::write(root.join("defaults/roles/minimal/builder.md"), "MINIMAL $ARGUMENTS")
+            .unwrap();
+        for prof in ["minimal", "freehand", "auto"] {
+            let min_expanded = expand_with_profile(root, "/loom:builder 77", Some(prof)).unwrap();
+            assert!(min_expanded.contains("\nMINIMAL 77\n"), "{min_expanded}");
+            // Differing repo guides are both injected; minimal never omits repo rules.
+            assert!(min_expanded.contains("):\nAGENTS\n"), "{min_expanded}");
+            assert!(min_expanded.contains("):\nCLAUDE\n"), "{min_expanded}");
+        }
+        let stock_expanded = expand_with_profile(root, "/loom:builder 77", Some("stock")).unwrap();
+        assert!(stock_expanded.contains("\nROLE 77\n"), "{stock_expanded}");
+        assert!(stock_expanded.contains("):\nAGENTS\n"), "{stock_expanded}");
+        assert!(stock_expanded.contains("):\nCLAUDE\n"), "{stock_expanded}");
+    }
+
+    #[test]
+    fn identical_agents_and_claude_md_are_not_double_injected_in_stock() {
+        let repo = repo_with_role_instructions("judge");
+        let root = repo.path();
+        std::fs::write(root.join("AGENTS.md"), "SAME_GUIDE").unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "SAME_GUIDE").unwrap();
+        let expanded = expand_with_profile(root, "/loom:judge 12", Some("stock")).unwrap();
+        assert_eq!(expanded.matches("SAME_GUIDE").count(), 1, "{expanded}");
+    }
+
+    #[test]
+    fn resolve_prompt_profile_honors_env_then_role_then_global_config() {
+        let cfg = serde_json::json!({
+            "runtimes": {
+                "promptProfile": "minimal",
+                "rolePromptProfiles": {
+                    "champion": "auto",
+                    "judge": "freehand"
+                }
+            }
+        });
+        assert_eq!(resolve_prompt_profile(&cfg, Some("builder"), None), "minimal");
+        assert_eq!(resolve_prompt_profile(&cfg, Some("champion"), None), "auto");
+        assert_eq!(resolve_prompt_profile(&cfg, Some("code-review-specialist"), None), "freehand");
+        assert_eq!(resolve_prompt_profile(&cfg, Some("champion"), Some("stock")), "stock");
+        assert_eq!(resolve_prompt_profile(&serde_json::json!({}), Some("builder"), None), "stock");
     }
 }
