@@ -35,9 +35,8 @@ from run_ablation import (
     CODEX_RATES,
     LOOM_WT,
     SPAWN_CLAUDE,
-    _claude_cycle,
+    _next_claude_seat,
     _next_codex_home,
-    _seat_lock,
 )
 from tasks import _git, _init_git_repo, _populate_heavy_loom_scaffolding
 
@@ -1308,10 +1307,10 @@ HARD_TASKS = {
 
 
 def run_claude_factorized(ws: pathlib.Path, model: str, arm: str, prompt: str, timeout_s: int) -> dict[str, Any]:
-    with _seat_lock:
-        seat = next(_claude_cycle)
+    seat = _next_claude_seat()
     env = os.environ.copy()
-    env["LOOM_RESUME_ACCOUNT"] = seat
+    if seat:
+        env["LOOM_RESUME_ACCOUNT"] = seat
     # For `slim_tools_only`, keep `LOOM_PROMPT_PROFILE=stock` and pass ONLY the headless tool/slash pruning flags!
     env["LOOM_PROMPT_PROFILE"] = "stock" if arm == "slim_tools_only" else arm
     for k in ("LOOM_WORKTREE_PATH", "LOOM_WORKSPACE", "CLAUDECODE", "CLAUDE_PID", "LOOM_RESUME_SESSION_STORE"):

@@ -444,3 +444,7 @@ test-spawn-agy-daemon-floor.sh
 # jq only. SKIPs (exit 0) in an installed copy, where the repo-root gate is
 # not shipped.
 test-ci-result-gate.sh
+# #17331: spawn-freehand.sh, guard-freehand-bridge.sh fail-closed pre_bash hook,
+# all 9 minimal role contracts, and runtimes.promptProfile/rolePromptProfiles
+# resolution. Hermetic: mocked freehand binary + python3/jq fixtures only.
+test-spawn-freehand.sh

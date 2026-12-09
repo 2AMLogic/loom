@@ -1460,7 +1460,7 @@ export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS
 _loom_print_mode=false
 for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
     case "$_arg" in
-        -p | --print | --print=*) _loom_print_mode=true; break ;;
+        -p | --print | --print=* | --prompt | --prompt=*) _loom_print_mode=true; break ;;
     esac
 done
 if [[ "$_loom_print_mode" == "true" ]]; then
@@ -1478,48 +1478,13 @@ if [[ "$_loom_print_mode" == "true" ]]; then
     : "${CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL:=5m}"
     export CLAUDE_CODE_PROMPT_CACHE_TTL CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL
 
-    # Move dynamic cwd/git-branch sections out of the system prompt into the
-    # first user message so cross-repo/cross-worktree launches on the same
-    # account share the ~24-29k static system-prompt + tool-schema prefix.
-    # Probed against `claude --help` so older Claude Code binaries never fail
-    # on an unrecognized flag, and skipped whenever `--system-prompt*` or the
-    # flag itself is already in PASSTHROUGH_ARGS.
-    _loom_excl_dyn="$(printf '%s' "${LOOM_CLAUDE_EXCLUDE_DYNAMIC_SYSTEM_PROMPT:-1}" | tr '[:upper:]' '[:lower:]')"
-    case "$_loom_excl_dyn" in
-        0 | false | no | off) ;;
-        *)
-            _loom_skip_excl_dyn=false
-            for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
-                case "$_arg" in
-                    --exclude-dynamic-system-prompt-sections | --system-prompt | --system-prompt=* | --system-prompt-file | --system-prompt-file=*)
-                        _loom_skip_excl_dyn=true
-                        break
-                        ;;
-                esac
-            done
-            if [[ "$_loom_skip_excl_dyn" == "false" ]] \
-                && command -v claude >/dev/null 2>&1 \
-                && claude --help 2>&1 | grep -q -- '--exclude-dynamic-system-prompt-sections'; then
-                PASSTHROUGH_ARGS+=(--exclude-dynamic-system-prompt-sections)
-            fi
-            unset _loom_skip_excl_dyn
-            ;;
-    esac
-    unset _loom_excl_dyn
-
     # --- Minimal / Freehand-style prompt & tool diet (issue #17331) ---
+    # Runs BEFORE `--exclude-dynamic-system-prompt-sections` so `freehand` mode's
+    # injected `--system-prompt` suppresses dynamic-section exclusion identically
+    # to a caller-supplied `--system-prompt`.
     # Opt-in via `LOOM_PROMPT_PROFILE` or `.loom/config.json` `runtimes.promptProfile` /
     # `runtimes.rolePromptProfiles.<role>` (`stock` | `slim-tools` | `minimal` | `freehand` | `auto`;
-    # default `stock` is byte-for-byte unchanged):
-    #   - `slim-tools`: pre-expands the stock role prompt and prunes unused headless
-    #     slash-command / MCP / UI tool schemas (`Bash,Read,Edit,Write,Grep,Glob`).
-    #   - `minimal`: pre-expands `defaults/roles/minimal/<role>.md` (<2.3 KB contract)
-    #     plus the same 6 core coding primitives.
-    #   - `freehand`: pre-expands `defaults/roles/minimal/<role>.md` + single `Bash`
-    #     tool + Freehand's 7-line minimal runtime system prompt.
-    #   - `auto`: routes Frontier models (`opus`, `fable`) to `freehand` and Executor
-    #     models (`sonnet`, `haiku`, `glm`, `flash`) to `minimal`, keeping `/loom:sweep*`
-    #     on `stock`.
+    # default `stock` is byte-for-byte unchanged).
     if [[ -f "${_script_dir}/lib/expand-role-prompt.sh" ]]; then
         # shellcheck source=lib/expand-role-prompt.sh
         source "${_script_dir}/lib/expand-role-prompt.sh"
@@ -1528,20 +1493,24 @@ if [[ "$_loom_print_mode" == "true" ]]; then
         _prof_next=""
         for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
             if [[ "$_prof_next" == "prompt" ]]; then
-                _prof_prompt="$_arg"
+                if [[ "$_arg" != -* ]]; then
+                    _prof_prompt="$_arg"
+                    _prof_next=""
+                    continue
+                fi
                 _prof_next=""
-                continue
             elif [[ "$_prof_next" == "model" ]]; then
                 _prof_model="$_arg"
                 _prof_next=""
                 continue
             fi
             case "$_arg" in
-                -p|--print) _prof_next="prompt" ;;
+                -p|--print|--prompt) _prof_next="prompt" ;;
                 --print=*) _prof_prompt="${_arg#--print=}" ;;
-                --model) _prof_next="model" ;;
+                --prompt=*) _prof_prompt="${_arg#--prompt=}" ;;
+                -m|--model) _prof_next="model" ;;
                 --model=*) _prof_model="${_arg#--model=}" ;;
-                /loom:*) [[ -z "$_prof_prompt" ]] && _prof_prompt="$_arg" ;;
+                /loom:*) [[ "$_prof_prompt" != /loom:* ]] && _prof_prompt="$_arg" ;;
             esac
         done
         _prof_role="$(loom_extract_prompt_role "$_prof_prompt")"
@@ -1557,13 +1526,16 @@ if [[ "$_loom_print_mode" == "true" ]]; then
             _min_has_sys=false
             for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
                 if [[ "$_min_expect_prompt" == "true" ]]; then
+                    if [[ "$_arg" != -* ]]; then
+                        _min_expect_prompt=false
+                        _arg="$(loom_expand_role_prompt "$_arg" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
+                        _min_rewritten+=("$_arg")
+                        continue
+                    fi
                     _min_expect_prompt=false
-                    _arg="$(loom_expand_role_prompt "$_arg" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
-                    _min_rewritten+=("$_arg")
-                    continue
                 fi
                 case "$_arg" in
-                    -p|--print)
+                    -p|--print|--prompt)
                         _min_expect_prompt=true
                         _min_rewritten+=("$_arg")
                         ;;
@@ -1571,6 +1543,11 @@ if [[ "$_loom_print_mode" == "true" ]]; then
                         _p_val="${_arg#--print=}"
                         _p_val="$(loom_expand_role_prompt "$_p_val" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
                         _min_rewritten+=("--print=$_p_val")
+                        ;;
+                    --prompt=*)
+                        _p_val="${_arg#--prompt=}"
+                        _p_val="$(loom_expand_role_prompt "$_p_val" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
+                        _min_rewritten+=("--prompt=$_p_val")
                         ;;
                     --mcp-config|--mcp-config=*)
                         _min_has_mcp=true
@@ -1610,6 +1587,35 @@ if [[ "$_loom_print_mode" == "true" ]]; then
         fi
         unset _prof_prompt _prof_model _prof_next _prof_role _prof_req _prof_eff
     fi
+
+    # Move dynamic cwd/git-branch sections out of the system prompt into the
+    # first user message so cross-repo/cross-worktree launches on the same
+    # account share the ~24-29k static system-prompt + tool-schema prefix.
+    # Probed against `claude --help` so older Claude Code binaries never fail
+    # on an unrecognized flag, and skipped whenever `--system-prompt*` or the
+    # flag itself is already in PASSTHROUGH_ARGS.
+    _loom_excl_dyn="$(printf '%s' "${LOOM_CLAUDE_EXCLUDE_DYNAMIC_SYSTEM_PROMPT:-1}" | tr '[:upper:]' '[:lower:]')"
+    case "$_loom_excl_dyn" in
+        0 | false | no | off) ;;
+        *)
+            _loom_skip_excl_dyn=false
+            for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
+                case "$_arg" in
+                    --exclude-dynamic-system-prompt-sections | --system-prompt | --system-prompt=* | --system-prompt-file | --system-prompt-file=*)
+                        _loom_skip_excl_dyn=true
+                        break
+                        ;;
+                esac
+            done
+            if [[ "$_loom_skip_excl_dyn" == "false" ]] \
+                && command -v claude >/dev/null 2>&1 \
+                && claude --help 2>&1 | grep -q -- '--exclude-dynamic-system-prompt-sections'; then
+                PASSTHROUGH_ARGS+=(--exclude-dynamic-system-prompt-sections)
+            fi
+            unset _loom_skip_excl_dyn
+            ;;
+    esac
+    unset _loom_excl_dyn
 fi
 unset _loom_print_mode
 

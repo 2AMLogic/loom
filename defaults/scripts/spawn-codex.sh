@@ -1275,10 +1275,10 @@ if [[ "$HAS_PROMPT" == "true" && -f "${_SCRIPT_DIR}/lib/expand-role-prompt.sh" ]
     # shellcheck source=lib/expand-role-prompt.sh
     source "${_SCRIPT_DIR}/lib/expand-role-prompt.sh"
     _codex_prof_role="$(loom_extract_prompt_role "$PROMPT")"
-    _codex_prof_req="$(loom_read_configured_prompt_profile "${REPO_ROOT:-$(pwd)}" "$_codex_prof_role")"
-    _codex_prof_eff="$(loom_resolve_effective_prompt_profile "$_codex_prof_req" "codex" "${EXPLICIT_MODEL:-${LOOM_MODEL:-}}" "$PROMPT")"
+    _codex_prof_req="$(loom_read_configured_prompt_profile "${WORKSPACE:-$(pwd)}" "$_codex_prof_role")"
+    _codex_prof_eff="$(loom_resolve_effective_prompt_profile "$_codex_prof_req" "codex" "${EFFECTIVE_MODEL:-${EXPLICIT_MODEL:-${LOOM_MODEL:-}}}" "$PROMPT")"
     if [[ "$_codex_prof_eff" == "minimal" ]]; then
-        PROMPT="$(loom_expand_role_prompt "$PROMPT" "${REPO_ROOT:-$(pwd)}" "minimal")"
+        PROMPT="$(loom_expand_role_prompt "$PROMPT" "${WORKSPACE:-$(pwd)}" "minimal")"
     fi
     unset _codex_prof_role _codex_prof_req _codex_prof_eff
 fi

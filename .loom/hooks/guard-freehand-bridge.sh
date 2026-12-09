@@ -72,6 +72,10 @@ if ! command -v jq >/dev/null 2>&1; then
     deny_cmd "BLOCKED (Loom Freehand guard bridge, fail-closed): jq is required on PATH."
 fi
 
+if ! printf '%s' "$INPUT" | jq -e -s 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1; then
+    deny_cmd "BLOCKED (Loom Freehand guard bridge, fail-closed): pre_bash payload is not a single JSON object."
+fi
+
 EVENT="$(printf '%s' "$INPUT" | jq -r '.event // empty' 2>/dev/null)" || EVENT=""
 if [[ "$EVENT" != "pre_bash" ]]; then
     deny_cmd "BLOCKED (Loom Freehand guard bridge, fail-closed): expected event 'pre_bash', got '${EVENT:-<missing>}'."
@@ -100,8 +104,16 @@ run_claude_guard() {
         deny_cmd "BLOCKED (Loom Freehand guard bridge, fail-closed): sub-guard $(basename "$guard_script") exited $rc."
     fi
     [[ -z "${out//[[:space:]]/}" ]] && return 0
-    local decision reason
-    decision="$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // .decision // empty' 2>/dev/null)" || decision=""
+    if ! printf '%s' "$out" | jq -e -s 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1; then
+        deny_cmd "BLOCKED (Loom Freehand guard bridge, fail-closed): sub-guard $(basename "$guard_script") emitted malformed JSON."
+    fi
+    local cont decision reason
+    cont="$(printf '%s' "$out" | jq -r 'if .continue == false then "no" else "yes" end' 2>/dev/null)" || cont="no"
+    if [[ "$cont" != "yes" ]]; then
+        reason="$(printf '%s' "$out" | jq -r '.stopReason // .reason // empty' 2>/dev/null)" || reason=""
+        deny_cmd "${reason:-Blocked by $(basename "$guard_script") (continue=false).}"
+    fi
+    decision="$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // .decision // empty' 2>/dev/null)" || deny_cmd "BLOCKED (Loom Freehand guard bridge, fail-closed): unreadable decision from $(basename "$guard_script")."
     reason="$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecisionReason // .reason // empty' 2>/dev/null)" || reason=""
     case "$decision" in
         ""|allow|approve)

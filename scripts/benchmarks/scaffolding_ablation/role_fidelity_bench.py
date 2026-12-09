@@ -676,6 +676,7 @@ def _install_mock_forge(ws: pathlib.Path, state_dir: pathlib.Path, initial_state
     driver.write_text(_MOCK_FORGE_PY, encoding="utf-8")
     driver.chmod(0o755)
 
+    real_daemon = shutil.which("loom-daemon") or "loom-daemon"
     for cmd_name in ("gh", "loom-daemon", "gh-cached", "merge-pr.sh"):
         shim = bin_dir / cmd_name
         if cmd_name == "loom-daemon":
@@ -683,7 +684,7 @@ def _install_mock_forge(ws: pathlib.Path, state_dir: pathlib.Path, initial_state
                 '#!/usr/bin/env bash\n'
                 'case "${1:-}" in\n'
                 '  tokens|runtime-launch-env|role-tool-policy|worker-spawn)\n'
-                '    exec /Users/rwalters/.local/bin/loom-daemon "$@" ;;\n'
+                f'    exec "{real_daemon}" "$@" ;;\n'
                 'esac\n'
                 f'export MOCK_FORGE_STATE_FILE="{state_file}"\n'
                 'export MOCK_FORGE_PROG="loom-daemon"\n'
@@ -1214,7 +1215,7 @@ def _run_with_mock_path(
 ) -> dict[str, Any]:
     """Thread-safe subprocess runner prepending `mock_bin` to PATH without mutating global os.environ."""
     import time
-    from run_ablation import CODEX_RATES, SPAWN_CLAUDE, _claude_cycle, _next_codex_home, _seat_lock
+    from run_ablation import CODEX_RATES, SPAWN_CLAUDE, _next_claude_seat, _next_codex_home
 
     base_env = os.environ.copy()
     base_env["PATH"] = f"{mock_bin}:{base_env.get('PATH', '')}"
@@ -1222,9 +1223,9 @@ def _run_with_mock_path(
     base_env["LOOM_PROMPT_PROFILE"] = arm
 
     if runtime == "claude":
-        with _seat_lock:
-            seat = next(_claude_cycle)
-        base_env["LOOM_RESUME_ACCOUNT"] = seat
+        seat = _next_claude_seat()
+        if seat:
+            base_env["LOOM_RESUME_ACCOUNT"] = seat
         for k in ("LOOM_DAEMON_BIN", "LOOM_DAEMON_SELF_BIN", "LOOM_WORKTREE_PATH", "LOOM_WORKSPACE", "CLAUDECODE", "CLAUDE_PID", "LOOM_RESUME_SESSION_STORE"):
             base_env.pop(k, None)
         cmd = [

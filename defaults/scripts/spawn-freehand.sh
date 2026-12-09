@@ -31,10 +31,27 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/repo-root.sh
 if [[ -f "$SCRIPT_DIR/lib/repo-root.sh" ]]; then
     source "$SCRIPT_DIR/lib/repo-root.sh"
-    REPO_ROOT="$(_find_repo_root 2>/dev/null || pwd)"
-else
-    REPO_ROOT="$(pwd)"
 fi
+
+# Resolve the trusted primary workspace root (NEVER an agent-writable linked worktree,
+# mirroring `spawn-claude.sh` / `spawn-codex.sh` so a worktree cannot tamper with
+# `.loom/hooks/guard-freehand-bridge.sh` or `.loom/config.json` `guards.*`).
+_resolve_trusted_workspace() {
+    if [[ -n "${LOOM_WORKSPACE:-}" && -d "${LOOM_WORKSPACE}" ]]; then
+        (cd "${LOOM_WORKSPACE}" && pwd -P)
+        return 0
+    fi
+    local git_common=""
+    git_common="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+    if [[ -n "$git_common" ]]; then
+        (cd "$git_common/.." 2>/dev/null && pwd -P) && return 0
+    fi
+    if declare -F _find_repo_root >/dev/null 2>&1; then
+        _find_repo_root 2>/dev/null && return 0
+    fi
+    pwd -P
+}
+WORKSPACE="$(_resolve_trusted_workspace)"
 # shellcheck source=lib/expand-role-prompt.sh
 if [[ -f "$SCRIPT_DIR/lib/expand-role-prompt.sh" ]]; then
     source "$SCRIPT_DIR/lib/expand-role-prompt.sh"
@@ -160,11 +177,11 @@ if [[ -n "${LOOM_FREEHAND_AUTH_HOME:-}${LOOM_FREEHAND_PROFILE:-}" ]]; then
     fi
 fi
 
-# Resolve guard bridge path
+# Resolve guard bridge path from the trusted primary workspace or adapter install dir
 GUARD_BRIDGE=""
 for candidate in \
-    "$REPO_ROOT/.loom/hooks/guard-freehand-bridge.sh" \
-    "$REPO_ROOT/defaults/hooks/guard-freehand-bridge.sh" \
+    "$WORKSPACE/.loom/hooks/guard-freehand-bridge.sh" \
+    "$WORKSPACE/defaults/hooks/guard-freehand-bridge.sh" \
     "$SCRIPT_DIR/../hooks/guard-freehand-bridge.sh"; do
     if [[ -f "$candidate" ]]; then
         GUARD_BRIDGE="$(cd "$(dirname "$candidate")" && pwd)/$(basename "$candidate")"
@@ -180,11 +197,11 @@ fi
 EFFECTIVE_PROMPT_PROFILE="${LOOM_PROMPT_PROFILE:-stock}"
 if declare -F loom_read_configured_prompt_profile >/dev/null 2>&1; then
     _fh_role="$(loom_extract_prompt_role "$PROMPT")"
-    _fh_req="$(loom_read_configured_prompt_profile "$REPO_ROOT" "$_fh_role")"
+    _fh_req="$(loom_read_configured_prompt_profile "$WORKSPACE" "$_fh_role")"
     EFFECTIVE_PROMPT_PROFILE="$(loom_resolve_effective_prompt_profile "$_fh_req" "freehand" "$MODEL" "$PROMPT")"
 fi
 if [[ "$HAS_PROMPT" == "true" ]] && declare -F loom_expand_role_prompt >/dev/null 2>&1; then
-    PROMPT="$(loom_expand_role_prompt "$PROMPT" "$REPO_ROOT" "$EFFECTIVE_PROMPT_PROFILE")"
+    PROMPT="$(loom_expand_role_prompt "$PROMPT" "$WORKSPACE" "$EFFECTIVE_PROMPT_PROFILE")"
 fi
 
 CLI_ARGS=()
@@ -241,26 +258,29 @@ fi
 
 BASH_TIMEOUT_S="${LOOM_FREEHAND_BASH_TIMEOUT_S:-3600}"
 
-python3 - "$LAUNCH_HOME/config.json" "$GUARD_BRIDGE" "$REPO_ROOT" "$WORK_CWD" "$FOLDER_TRUST" "$BASH_TIMEOUT_S" <<'PY'
+python3 - "$LAUNCH_HOME/config.json" "$GUARD_BRIDGE" "$WORKSPACE" "$WORK_CWD" "$FOLDER_TRUST" "$BASH_TIMEOUT_S" "${LOOM_FREEHAND_ALLOW_GH_TOKEN:-0}" <<'PY'
 import json, os, pathlib, shlex, sys
 
-cfg_path, bridge, repo_root, cwd, trust, bash_timeout = sys.argv[1:7]
-hook_cmd = f"bash {shlex.quote(bridge)} --project-root {shlex.quote(repo_root)}"
+cfg_path, bridge, workspace, cwd, trust, bash_timeout, allow_gh = sys.argv[1:8]
+hook_cmd = f"bash {shlex.quote(bridge)} --project-root {shlex.quote(workspace)}"
+env_policy = {
+    "inherit": "all",
+    "ignore_default_excludes": False,
+}
+if allow_gh == "1" and os.environ.get("GH_TOKEN"):
+    env_policy["set"] = {"GH_TOKEN": os.environ["GH_TOKEN"]}
 cfg = {
     "bash_timeout_s": int(bash_timeout),
     "notify": "off",
     "session_titles": "off",
     "model_catalog_url": None,
-    "shell_environment_policy": {
-        "inherit": "all",
-        "ignore_default_excludes": False,
-    },
+    "shell_environment_policy": env_policy,
     "hooks": {
         "pre_bash": [{"command": hook_cmd, "timeout_s": 30}]
     },
     "projects": {
         cwd: trust,
-        repo_root: trust,
+        workspace: trust,
     },
 }
 p = pathlib.Path(cfg_path)
@@ -269,7 +289,7 @@ os.chmod(p, 0o600)
 PY
 
 export FREEHAND_HOME="$LAUNCH_HOME"
-log_info "profile=$PROFILE_LABEL model=${MODEL:-default} effort=${EFFORT:-default} provider=${PROVIDER:-default} folder_trust=$FOLDER_TRUST prompt_profile=${LOOM_PROMPT_PROFILE:-stock}"
+log_info "profile=$PROFILE_LABEL model=${MODEL:-default} effort=${EFFORT:-default} provider=${PROVIDER:-default} folder_trust=$FOLDER_TRUST prompt_profile=$EFFECTIVE_PROMPT_PROFILE"
 
 if [[ "$HAS_PROMPT" != "true" ]]; then
     echo "# LOOM_CLI_START runtime=freehand" >&2

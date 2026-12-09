@@ -32,25 +32,53 @@ from typing import Any
 from tasks import LOOM_WT, TASKS
 
 SPAWN_CLAUDE = str(LOOM_WT / "defaults/scripts/spawn-claude.sh")
-CLAUDE_LOW_UTIL_SEATS = [
-    "agent2-2amlogic",
-    "robb-integratedplasmonics",
-    "rjwalters-gmail",
-    "agent17-2amlogic",
+_ENV_CLAUDE_SEATS = [
+    s.strip()
+    for s in os.environ.get("LOOM_BENCH_CLAUDE_SEATS", "").split(",")
+    if s.strip()
 ]
-_claude_cycle = itertools.cycle(CLAUDE_LOW_UTIL_SEATS)
-CODEX_PROFILES = ["agent-6", "agent-8", "agent-9", "agent-12", "agent-16"]
-_codex_cycle = itertools.cycle(CODEX_PROFILES)
+_claude_cycle = itertools.cycle(_ENV_CLAUDE_SEATS) if _ENV_CLAUDE_SEATS else None
+
+
+def _discover_codex_profiles() -> list[str]:
+    override = [
+        s.strip()
+        for s in os.environ.get("LOOM_BENCH_CODEX_PROFILES", "").split(",")
+        if s.strip()
+    ]
+    if override:
+        return override
+    root = pathlib.Path.home() / ".loom/codex-profiles"
+    if not root.is_dir():
+        return []
+    return sorted(
+        d.name
+        for d in root.iterdir()
+        if d.is_dir() and not d.name.startswith(".") and (d / "auth.json").is_file()
+    )
+
+
+CODEX_PROFILES = _discover_codex_profiles()
+_codex_cycle = itertools.cycle(CODEX_PROFILES) if CODEX_PROFILES else None
 _seat_lock = threading.Lock()
 
-# Pinned list-price-equivalent rates per MTok (from 2am/experiments/inputs/EXP-004.yml)
+# Pinned list-price-equivalent rates per MTok
 CODEX_RATES = {
     "gpt-6.2-astra": (8.00, 0.40, 40.00),  # (uncached_in, cached_in, out) $/MTok
     "gpt-6.2-sol": (2.00, 0.10, 10.00),
 }
 
 
+def _next_claude_seat() -> str | None:
+    if _claude_cycle is None:
+        return None
+    with _seat_lock:
+        return next(_claude_cycle)
+
+
 def _next_codex_home() -> tuple[str, str]:
+    if _codex_cycle is None or not CODEX_PROFILES:
+        raise RuntimeError("No usable ~/.loom/codex-profiles/*/auth.json directories found")
     with _seat_lock:
         for _ in range(len(CODEX_PROFILES)):
             prof = next(_codex_cycle)
@@ -61,11 +89,11 @@ def _next_codex_home() -> tuple[str, str]:
 
 
 def run_claude_trial(ws: pathlib.Path, model: str, arm: str, prompt: str, timeout_s: int) -> dict[str, Any]:
-    with _seat_lock:
-        seat = next(_claude_cycle)
+    seat = _next_claude_seat()
     env = os.environ.copy()
     env["LOOM_PROMPT_PROFILE"] = arm  # stock | minimal | freehand
-    env["LOOM_RESUME_ACCOUNT"] = seat
+    if seat:
+        env["LOOM_RESUME_ACCOUNT"] = seat
     # Ensure child scripts don't think they are inside an active primary checkout lease
     for k in ("LOOM_WORKTREE_PATH", "LOOM_WORKSPACE", "CLAUDECODE", "CLAUDE_PID", "LOOM_RESUME_SESSION_STORE"):
         env.pop(k, None)

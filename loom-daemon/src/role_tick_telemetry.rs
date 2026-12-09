@@ -688,13 +688,8 @@ fn emit_tick(
 /// `/loom:judgement` command that does not exist today but might.
 #[must_use]
 pub fn head_names_role(head: &str, role: &str) -> bool {
-    const NAME_OPEN: &str = "<command-name>/loom:";
-    let Some(at) = head.find(NAME_OPEN) else {
-        return false;
-    };
-    let rest = &head[at + NAME_OPEN.len()..];
-    let name = rest.split('<').next().unwrap_or("").trim();
-    name.eq_ignore_ascii_case(role)
+    crate::transcript_tokens::extract_loom_invocation(head)
+        .is_some_and(|(name, _)| name.eq_ignore_ascii_case(role))
 }
 
 /// Whether `path`'s mtime falls inside `[started_at - slack, ended_at + slack]`.

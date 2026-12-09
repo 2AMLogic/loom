@@ -22,8 +22,12 @@ import sys
 import tempfile
 from typing import Any
 
-LOOM_WT = pathlib.Path("/Users/rwalters/2am/loom/.loom/worktrees/issue-17331")
-KICAD_REPO = pathlib.Path("/Users/rwalters/2am/kicad-tools")
+LOOM_WT = pathlib.Path(
+    os.environ.get("LOOM_BENCH_ROOT", str(pathlib.Path(__file__).resolve().parents[3]))
+)
+KICAD_REPO = pathlib.Path(
+    os.environ.get("KICAD_TOOLS_REPO", str(LOOM_WT.parent / "kicad-tools"))
+)
 
 
 def _git(cwd: pathlib.Path, *args: str) -> str:
