@@ -116,7 +116,14 @@ loom_resolve_effective_prompt_profile() {
     local prompt="${4:-}"
 
     requested="$(printf '%s' "$requested" | tr '[:upper:]_' '[:lower:]-')"
-    if [[ "$prompt" == /loom:sweep* ]]; then
+    local prompt_lower
+    prompt_lower="$(printf '%s' "$prompt" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$prompt_lower" == /loom:sweep* ]]; then
+        printf 'stock'
+        return 0
+    fi
+    if [[ "$requested" != "" && "$requested" != "stock" && "$requested" != "default" ]] && ! command -v python3 >/dev/null 2>&1; then
+        echo "[expand-role-prompt] warning: python3 not found on PATH; degrading promptProfile='$requested' to 'stock'" >&2
         printf 'stock'
         return 0
     fi
@@ -157,13 +164,39 @@ loom_resolve_effective_prompt_profile() {
     esac
 }
 
+# Emit the 1-line truthful wall-clock time-budget header when LOOM_STEP_TIMEOUT_SECS > 0 (#17334).
+loom_format_time_budget_header() {
+    local t_raw="${LOOM_STEP_TIMEOUT_SECS:-}"
+    local s_raw="${LOOM_STEP_STARTED_UTC:-}"
+    local d_raw="${LOOM_STEP_DEADLINE_UTC:-}"
+    t_raw="${t_raw#"${t_raw%%[![:space:]]*}"}"
+    t_raw="${t_raw%"${t_raw##*[![:space:]]}"}"
+    [[ "$t_raw" =~ ^[0-9]+$ ]] || return 0
+    (( 10#$t_raw > 0 )) || return 0
+    local secs=$(( 10#$t_raw ))
+    if [[ -n "$s_raw" && -n "$d_raw" ]]; then
+        printf 'Time budget: %ds hard timeout (started %s, deadline %s). Pace exploration and verification to finish cleanly before the deadline.' "$secs" "$s_raw" "$d_raw"
+    elif [[ -n "$d_raw" ]]; then
+        printf 'Time budget: %ds hard timeout (deadline %s). Pace exploration and verification to finish cleanly before the deadline.' "$secs" "$d_raw"
+    else
+        printf 'Time budget: %ds hard timeout. Pace exploration and verification to finish cleanly before the deadline.' "$secs"
+    fi
+}
+
 loom_expand_role_prompt() {
     local prompt="$1"
     local repo_root="$2"
     local profile
     profile="$(printf '%s' "${3:-${LOOM_PROMPT_PROFILE:-stock}}" | tr '[:upper:]_' '[:lower:]-')"
 
-    if [[ "$prompt" != /loom:* || "$prompt" == /loom:sweep* ]]; then
+    local prompt_lower
+    prompt_lower="$(printf '%s' "$prompt" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$prompt" != /loom:* || "$prompt_lower" == /loom:sweep* ]]; then
+        printf '%s' "$prompt"
+        return 0
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "[expand-role-prompt] warning: python3 not found on PATH; returning unexpanded stock prompt" >&2
         printf '%s' "$prompt"
         return 0
     fi
@@ -216,14 +249,26 @@ loom_expand_role_prompt() {
     # Wrap with the exact invocation statement (`worker_spawn/prompt.rs` #11863)
     # so `orphan_process_reaper.rs` (`cmdline.contains("/loom:")`) and
     # `live_claim.rs` continue recognizing live processes by argv.
-    python3 - "$candidate" "$raw_role" "$args" <<'PY'
-import pathlib, sys
-cand, raw_role, args = sys.argv[1], sys.argv[2], sys.argv[3]
+    python3 - "$candidate" "$raw_role" "$args" "$profile" <<'PY'
+import os, pathlib, sys
+cand, raw_role, args, profile = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 if not args:
     inv = f"This session was invoked as `/loom:{raw_role}`, with no argument."
 else:
     inv = f"This session was invoked as `/loom:{raw_role} {args}`, with the argument `{args}`."
+budget_line = ""
+if profile not in ("", "stock", "default"):
+    t_raw = (os.environ.get("LOOM_STEP_TIMEOUT_SECS") or "").strip()
+    if t_raw.isdigit() and int(t_raw) > 0:
+        s_raw = (os.environ.get("LOOM_STEP_STARTED_UTC") or "").strip()
+        d_raw = (os.environ.get("LOOM_STEP_DEADLINE_UTC") or "").strip()
+        if s_raw and d_raw:
+            budget_line = f"\nTime budget: {int(t_raw)}s hard timeout (started {s_raw}, deadline {d_raw}). Pace exploration and verification to finish cleanly before the deadline."
+        elif d_raw:
+            budget_line = f"\nTime budget: {int(t_raw)}s hard timeout (deadline {d_raw}). Pace exploration and verification to finish cleanly before the deadline."
+        else:
+            budget_line = f"\nTime budget: {int(t_raw)}s hard timeout. Pace exploration and verification to finish cleanly before the deadline."
 body = pathlib.Path(cand).read_text(encoding="utf-8").replace("$ARGUMENTS", args).rstrip("\n")
-print(f"{inv}\n\n{body}\n\n{inv}", end="")
+print(f"{inv}{budget_line}\n\n{body}\n\n{inv}", end="")
 PY
 }

@@ -196,7 +196,107 @@ assert_eq "auto + claude + sonnet -> minimal" "$(loom_resolve_effective_prompt_p
 assert_eq "auto + codex + gpt-6.2-astra -> minimal" "$(loom_resolve_effective_prompt_profile "auto" "codex" "gpt-6.2-astra" "/loom:builder 1")" "minimal"
 assert_eq "slim-tools + claude -> slim-tools" "$(loom_resolve_effective_prompt_profile "slim-tools" "claude" "opus" "/loom:judge 1")" "slim-tools"
 assert_eq "auto + /loom:sweep -> stock (protects Task subagents)" "$(loom_resolve_effective_prompt_profile "auto" "claude" "opus" "/loom:sweep 42")" "stock"
+assert_eq "auto + /loom:Sweep (mixed case) -> stock" "$(loom_resolve_effective_prompt_profile "auto" "claude" "opus" "/loom:Sweep 42")" "stock"
 assert_eq "/loom:sweep passes through unexpanded" "$(loom_expand_role_prompt "/loom:sweep 42" "$REPO_ROOT" "minimal")" "/loom:sweep 42"
+assert_eq "/loom:Sweep (mixed case) passes through unexpanded" "$(loom_expand_role_prompt "/loom:Sweep 42" "$REPO_ROOT" "minimal")" "/loom:Sweep 42"
+
+# Time-budget header injection on non-stock profiles (minimal + slim-tools) vs stock
+_budget_exp="$(LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" LOOM_STEP_TIMEOUT_SECS="1800" LOOM_STEP_DEADLINE_UTC="2026-12-09T18:30:00Z" loom_expand_role_prompt "/loom:judge 99" "$REPO_ROOT" "minimal")"
+assert_contains "minimal prompt injects truthful time-budget header" "$_budget_exp" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
+_slim_budget_exp="$(LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" LOOM_STEP_TIMEOUT_SECS="1800" LOOM_STEP_DEADLINE_UTC="2026-12-09T18:30:00Z" loom_expand_role_prompt "/loom:judge 99" "$REPO_ROOT" "slim-tools")"
+assert_contains "slim-tools prompt injects truthful time-budget header" "$_slim_budget_exp" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
+assert_contains "slim-tools prompt retains stock role prompt body" "$_slim_budget_exp" "# Pull Request Judge"
+_stock_budget_exp="$(LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" LOOM_STEP_TIMEOUT_SECS="1800" LOOM_STEP_DEADLINE_UTC="2026-12-09T18:30:00Z" loom_expand_role_prompt "/loom:judge 99" "$REPO_ROOT" "stock")"
+if [[ "$_stock_budget_exp" != *"Time budget:"* ]]; then
+    PASS=$((PASS + 1))
+    echo "  PASS: stock prompt omits time-budget header"
+else
+    FAIL=$((FAIL + 1))
+    echo "  FAIL: stock prompt unexpectedly included time-budget header" >&2
+fi
+
+# End-to-end spawn-claude.sh slim-tools time-budget parity + Linux MAX_ARG_STRLEN guard (#17334)
+CLAUDE_STUB_DIR="$TMP_ROOT/claude-stub"
+CLAUDE_TEST_WS="$TMP_ROOT/claude-ws"
+mkdir -p "$CLAUDE_STUB_DIR" "$CLAUDE_TEST_WS/.loom"
+ln -s "$SCRIPTS_DIR" "$CLAUDE_TEST_WS/.loom/scripts"
+ln -s "$SCRIPTS_DIR/../roles" "$CLAUDE_TEST_WS/.loom/roles"
+echo '{"runtimes":{"containment":{"enabled":false},"promptProfile":"slim-tools"}}' >"$CLAUDE_TEST_WS/.loom/config.json"
+cat >"$CLAUDE_STUB_DIR/claude" <<'SH'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--help" ]]; then
+    echo "Usage: claude [options]"
+    exit 0
+fi
+for a in "$@"; do
+    printf 'ARG_LEN:%d\n' "${#a}"
+    printf 'ARG:%s\n' "$a"
+done
+SH
+chmod +x "$CLAUDE_STUB_DIR/claude"
+
+run_hermetic_spawn_claude() {
+    env -u LOOM_MODEL -u LOOM_EFFORT -u LOOM_SERVICE_TIER \
+        PATH="$CLAUDE_STUB_DIR:$PATH" \
+        CLAUDE_CODE_OAUTH_TOKEN="fake-oauth-token" \
+        LOOM_SPAWN_NO_EXPORT=1 \
+        LOOM_CONFIG_DEFAULTS_FILE="" \
+        LOOM_CLAUDE_SEAT_ROOT="" \
+        LOOM_DAEMON_BIN=/bin/false \
+        LOOM_WORKSPACE="$CLAUDE_TEST_WS" \
+        LOOM_PROMPT_PROFILE="slim-tools" \
+        LOOM_SWEEP_CONTAINERIZED=0 \
+        LOOM_SWEEP_CPU_QUOTA=0 \
+        LOOM_SWEEP_NICE=0 \
+        LOOM_SWEEP_INFLIGHT_SWEEPS=1 \
+        LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" \
+        LOOM_STEP_TIMEOUT_SECS="1800" \
+        LOOM_STEP_DEADLINE_UTC="2026-12-09T18:30:00Z" \
+        "$SCRIPTS_DIR/spawn-claude.sh" "$@" 2>/dev/null
+}
+
+# 1) Normal-sized stock role (builder.md ~51 KB <= 100 KB): pre-expands inline + disables slash commands
+_claude_slim_builder="$(run_hermetic_spawn_claude -p "/loom:builder 99")"
+assert_contains "spawn-claude slim-tools (<=100KB) injects inline Time budget header" "$_claude_slim_builder" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
+assert_contains "spawn-claude slim-tools (<=100KB) disables slash commands" "$_claude_slim_builder" "ARG:--disable-slash-commands"
+
+# 2) Oversized stock role (judge.md ~150 KB > 100 KB Linux MAX_ARG_STRLEN safety ceiling):
+#    keeps /loom:judge 99 unexpanded on argv, omits --disable-slash-commands, keeps --strict-mcp-config,
+#    and delivers Time budget via --append-system-prompt so Linux execve never exits 126 (E2BIG).
+_claude_slim_judge="$(run_hermetic_spawn_claude -p "/loom:judge 99")"
+assert_contains "spawn-claude slim-tools (>100KB) keeps /loom:judge unexpanded on argv" "$_claude_slim_judge" "ARG:/loom:judge 99"
+assert_contains "spawn-claude slim-tools (>100KB) delivers Time budget via --append-system-prompt" "$_claude_slim_judge" "ARG:--append-system-prompt"
+assert_contains "spawn-claude slim-tools (>100KB) carries Time budget text" "$_claude_slim_judge" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
+assert_contains "spawn-claude slim-tools (>100KB) retains --strict-mcp-config" "$_claude_slim_judge" "ARG:--strict-mcp-config"
+if [[ "$_claude_slim_judge" != *"ARG:--disable-slash-commands"* ]]; then
+    PASS=$((PASS + 1))
+    echo "  PASS: spawn-claude slim-tools (>100KB) omits --disable-slash-commands so slash command loads in-process"
+else
+    FAIL=$((FAIL + 1))
+    echo "  FAIL: spawn-claude slim-tools (>100KB) unexpectedly passed --disable-slash-commands" >&2
+fi
+
+# Credential scrub on exit under LOOM_FREEHAND_KEEP_HOME=1 + LOOM_FREEHAND_ALLOW_GH_TOKEN=1 (#17334)
+KEEP_TMP="$TMP_ROOT/keep-home-tmp"
+mkdir -p "$KEEP_TMP"
+GH_TOKEN="ghp_testsecret1234567890abcdefghijkl" \
+    TMPDIR="$KEEP_TMP" \
+    LOOM_FREEHAND_KEEP_HOME=1 \
+    LOOM_FREEHAND_ALLOW_GH_TOKEN=1 \
+    LOOM_FREEHAND_BIN="$MOCK_BIN" \
+    "$SPAWN" -p "scrub-check" >/dev/null 2>&1
+_kept_dir="$(find "$KEEP_TMP" -maxdepth 1 -type d -name 'loom-freehand-*' | head -n 1)"
+if [[ -n "$_kept_dir" && -d "$_kept_dir" && ! -e "$_kept_dir/config.json" ]]; then
+    PASS=$((PASS + 1))
+    echo "  PASS: KEEP_HOME=1 + ALLOW_GH_TOKEN=1 scrubs credential-bearing config.json on exit"
+else
+    FAIL=$((FAIL + 1))
+    echo "  FAIL: expected kept LAUNCH_HOME without config.json (got dir='${_kept_dir:-none}')" >&2
+fi
+
+# Truthful freehand.json capabilities
+assert_eq "freehand.json declares mcp=no" "$(jq -r '.capabilities.mcp' "$REPO_ROOT/defaults/runtimes/freehand.json")" "no"
+assert_eq "freehand.json declares skills=no" "$(jq -r '.capabilities.skills' "$REPO_ROOT/defaults/runtimes/freehand.json")" "no"
 
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [[ "$FAIL" -eq 0 ]]

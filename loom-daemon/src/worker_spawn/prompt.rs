@@ -30,10 +30,38 @@ struct Contribution {
     bytes: usize,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn expand(root: &Path, prompt: &str) -> Result<String, LaunchError> {
     let profile = std::env::var("LOOM_PROMPT_PROFILE").ok();
     expand_with_profile(root, prompt, profile.as_deref())
+}
+
+/// Format a truthful 1-line wall-clock time-budget header when `timeout_secs`
+/// is a positive integer (#17334).
+#[must_use]
+pub fn format_time_budget_header(
+    started_utc: Option<&str>,
+    timeout_secs: Option<&str>,
+    deadline_utc: Option<&str>,
+) -> Option<String> {
+    let secs: u64 = timeout_secs?.trim().parse().ok()?;
+    if secs == 0 {
+        return None;
+    }
+    match (
+        started_utc.map(str::trim).filter(|s| !s.is_empty()),
+        deadline_utc.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(started), Some(deadline)) => Some(format!(
+            "Time budget: {secs}s hard timeout (started {started}, deadline {deadline}). Pace exploration and verification to finish cleanly before the deadline."
+        )),
+        (_, Some(deadline)) => Some(format!(
+            "Time budget: {secs}s hard timeout (deadline {deadline}). Pace exploration and verification to finish cleanly before the deadline."
+        )),
+        _ => Some(format!(
+            "Time budget: {secs}s hard timeout. Pace exploration and verification to finish cleanly before the deadline."
+        )),
+    }
 }
 
 /// Resolve the requested prompt profile (`"stock"`, `"minimal"`, `"freehand"`, or `"auto"`)
@@ -72,6 +100,13 @@ pub fn resolve_prompt_profile(
     "stock".to_string()
 }
 
+fn is_known_profile_token(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().replace('_', "-").as_str(),
+        "stock" | "default" | "slim-tools" | "slim-tools-only" | "minimal" | "freehand" | "auto"
+    )
+}
+
 fn normalize_profile_token(raw: &str) -> String {
     match raw.to_ascii_lowercase().replace('_', "-").as_str() {
         "slim-tools" | "slim-tools-only" => "slim-tools".to_string(),
@@ -82,10 +117,75 @@ fn normalize_profile_token(raw: &str) -> String {
     }
 }
 
+/// Validate `runtimes.promptProfile` and `runtimes.rolePromptProfiles` in
+/// `.loom/config.json` so `loom-daemon validate` catches unknown role keys or
+/// misspelled profile names up front (#17334).
+#[must_use]
+pub fn check_prompt_profiles_config(config: &serde_json::Value) -> Vec<String> {
+    let mut errors = Vec::new();
+    let Some(runtimes) = config.get("runtimes") else {
+        return errors;
+    };
+    if let Some(global) = runtimes.get("promptProfile") {
+        match global.as_str() {
+            Some(s) if is_known_profile_token(s) => {}
+            Some(s) => errors.push(format!(
+                "runtimes.promptProfile: unknown profile {s:?} (expected one of: stock, slim-tools, minimal, freehand, auto)"
+            )),
+            None => errors.push("runtimes.promptProfile: expected a string".to_string()),
+        }
+    }
+    if let Some(per_role) = runtimes.get("rolePromptProfiles") {
+        match per_role.as_object() {
+            Some(map) => {
+                for (role_key, val) in map {
+                    if crate::runtime_admission::canonical_role(role_key).is_none() {
+                        errors.push(format!(
+                            "runtimes.rolePromptProfiles.{role_key}: unknown role {role_key:?}"
+                        ));
+                    }
+                    match val.as_str() {
+                        Some(s) if is_known_profile_token(s) => {}
+                        Some(s) => errors.push(format!(
+                            "runtimes.rolePromptProfiles.{role_key}: unknown profile {s:?} (expected one of: stock, slim-tools, minimal, freehand, auto)"
+                        )),
+                        None => errors.push(format!(
+                            "runtimes.rolePromptProfiles.{role_key}: expected a string"
+                        )),
+                    }
+                }
+            }
+            None => errors.push("runtimes.rolePromptProfiles: expected an object".to_string()),
+        }
+    }
+    errors
+}
+
 pub fn expand_with_profile(
     root: &Path,
     prompt: &str,
     profile: Option<&str>,
+) -> Result<String, LaunchError> {
+    let started = std::env::var(crate::launch_env::STEP_STARTED_UTC_ENV).ok();
+    let timeout = std::env::var(crate::launch_env::STEP_TIMEOUT_SECS_ENV).ok();
+    let deadline = std::env::var(crate::launch_env::STEP_DEADLINE_UTC_ENV).ok();
+    expand_with_profile_and_budget(
+        root,
+        prompt,
+        profile,
+        started.as_deref(),
+        timeout.as_deref(),
+        deadline.as_deref(),
+    )
+}
+
+pub fn expand_with_profile_and_budget(
+    root: &Path,
+    prompt: &str,
+    profile: Option<&str>,
+    started_utc: Option<&str>,
+    timeout_secs: Option<&str>,
+    deadline_utc: Option<&str>,
 ) -> Result<String, LaunchError> {
     let Some((role, arguments)) = role_invocation(prompt) else {
         return enforce_size_limit(
@@ -142,10 +242,22 @@ pub fn expand_with_profile(
         bytes: role_text.len(),
     }];
     let invocation = invocation_statement(role, arguments);
-    let mut expanded = format!(
-        "{invocation}\n\nLoom role instructions (source: {}), expanded for that invocation:\n{role_text}",
-        path.display()
-    );
+    let budget_line = if normalized_profile.as_deref().is_some_and(|p| p != "stock") {
+        format_time_budget_header(started_utc, timeout_secs, deadline_utc)
+    } else {
+        None
+    };
+    let mut expanded = if let Some(budget) = budget_line {
+        format!(
+            "{invocation}\n{budget}\n\nLoom role instructions (source: {}), expanded for that invocation:\n{role_text}",
+            path.display()
+        )
+    } else {
+        format!(
+            "{invocation}\n\nLoom role instructions (source: {}), expanded for that invocation:\n{role_text}",
+            path.display()
+        )
+    };
     // Both harnesses discover repository rules, and explicit inclusion covers
     // launches from worktrees whose primary checkout owns the installed role files.
     // Deduplicate identical/symlinked AGENTS.md + CLAUDE.md in all profiles (#17331).
@@ -421,5 +533,73 @@ mod tests {
         assert_eq!(resolve_prompt_profile(&cfg, Some("code-review-specialist"), None), "freehand");
         assert_eq!(resolve_prompt_profile(&cfg, Some("champion"), Some("stock")), "stock");
         assert_eq!(resolve_prompt_profile(&serde_json::json!({}), Some("builder"), None), "stock");
+    }
+
+    #[test]
+    fn non_stock_profiles_surface_truthful_time_budget_header_while_stock_stays_unchanged() {
+        let repo = repo_with_role_instructions("judge");
+        let root = repo.path();
+        let with_budget = expand_with_profile_and_budget(
+            root,
+            "/loom:judge 88",
+            Some("minimal"),
+            Some("2026-12-09T18:00:00Z"),
+            Some("1800"),
+            Some("2026-12-09T18:30:00Z"),
+        )
+        .unwrap();
+        assert!(
+            with_budget.contains(
+                "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
+            ),
+            "{with_budget}"
+        );
+        let slim = expand_with_profile_and_budget(
+            root,
+            "/loom:judge 88",
+            Some("slim-tools"),
+            Some("2026-12-09T18:00:00Z"),
+            Some("1800"),
+            Some("2026-12-09T18:30:00Z"),
+        )
+        .unwrap();
+        assert!(slim.contains("Time budget: 1800s hard timeout"), "{slim}");
+        let stock = expand_with_profile_and_budget(
+            root,
+            "/loom:judge 88",
+            Some("stock"),
+            Some("2026-12-09T18:00:00Z"),
+            Some("1800"),
+            Some("2026-12-09T18:30:00Z"),
+        )
+        .unwrap();
+        assert!(!stock.contains("Time budget:"), "{stock}");
+    }
+
+    #[test]
+    fn check_prompt_profiles_config_rejects_unknown_roles_and_profiles() {
+        let valid = serde_json::json!({
+            "runtimes": {
+                "promptProfile": "slim-tools",
+                "rolePromptProfiles": {
+                    "curator": "minimal",
+                    "champion": "auto",
+                    "code-review-specialist": "freehand"
+                }
+            }
+        });
+        assert!(check_prompt_profiles_config(&valid).is_empty());
+
+        let invalid = serde_json::json!({
+            "runtimes": {
+                "promptProfile": "minmal",
+                "rolePromptProfiles": {
+                    "not-a-role": "auto",
+                    "judge": "bogus"
+                }
+            }
+        });
+        let errs = check_prompt_profiles_config(&invalid);
+        assert_eq!(errs.len(), 3, "{errs:?}");
     }
 }
