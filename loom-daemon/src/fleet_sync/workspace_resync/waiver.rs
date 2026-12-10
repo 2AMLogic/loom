@@ -56,6 +56,8 @@ pub const KEPT_SET: &[&str] = &[
     "*.loom/config.json",
     "*defaults/config.json",
     "*forge_identity*",
+    "*forge_grant_widening*",
+    "*forge_revert_safety*",
     "*credential*",
     "*tokens*",
     "*github-app-token*",

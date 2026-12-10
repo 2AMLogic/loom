@@ -360,6 +360,13 @@ If a pre-work assertion (steps 3–4) fails, stop writing and repeat [Pre-Work V
 
 For installed-surface changes, read [the resync and upstream-fix instructions](../loom-builder-worktree/SKILL.md#installed-loom-files). Mirror into your worktree explicitly. A bare resync launched inside it still targets the primary checkout.
 
+**`Permission denied` on a write outside your worktree is the sandbox working
+(#17187), not a fault to retry or route around.** When the Landlock sandbox is on
+(`runtimes.sandbox.enabled`), the kernel refuses writes outside the worktree, its
+`CARGO_TARGET_DIR` and the scratch dir by design. Do it from the worktree, put
+scratch files in `loom-daemon scratch dir <name>`, or open a PR for the change;
+never `chmod`/`sudo` around it.
+
 ### Working with gh CLI from a Worktree
 
 **You do NOT need to `cd` to the main repo to use `gh` or `.loom/scripts/`

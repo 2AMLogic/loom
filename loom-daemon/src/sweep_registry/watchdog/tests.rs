@@ -2700,3 +2700,58 @@ fn post_stale_sweep_comment_posts_with_the_expected_marker() {
     let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
     assert!(gh_calls.contains("issue"), "must be a gh issue comment call: {gh_calls:?}");
 }
+
+/// #17313: the watchdog's loop on a registry lock a panicked task has
+/// poisoned. The loop used to log one ERROR and `return` at the poison, so
+/// the daemon then ran with no startup, mid-build-death or review-stall
+/// watchdog for the rest of its life. It now reads on through the recovered
+/// lock: the loop is still ticking intervals later, nothing is logged at
+/// ERROR, and the poison is reported once rather than once per tick.
+#[test]
+fn the_watchdog_loop_keeps_ticking_on_a_poisoned_registry() {
+    let dir = tempdir().unwrap();
+    let registry = poisoned_registry(dir.path());
+    let interval = Duration::from_millis(20);
+
+    // A current-thread runtime keeps the spawned loop on this thread, where
+    // the thread-local log capture can see what it logs. Its paused clock
+    // makes the elapsed intervals a property of the loop rather than of the
+    // host's load: idle time advances straight to the next timer, so eight
+    // intervals pass however busy the machine running the test is.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let logs = crate::test_log_capture::capture_logs(|| {
+        rt.block_on(async {
+            let watchdog = spawn_watchdog_task(
+                std::sync::Arc::clone(&registry),
+                Duration::from_secs(3600),
+                interval,
+                None,
+                None,
+            );
+            // Eight intervals. A loop's next `tick().await` only arms once
+            // the previous tick's body has returned, so a loop that had
+            // returned at its first poisoned lock would be finished here.
+            tokio::time::sleep(interval * 8).await;
+            assert!(
+                !watchdog.is_finished(),
+                "the watchdog loop ended on the poisoned lock instead of ticking on"
+            );
+            watchdog.abort();
+        });
+    });
+
+    assert!(
+        logs.iter().all(|(level, _)| *level != log::Level::Error),
+        "nothing at ERROR once the loop recovers: {logs:?}"
+    );
+    let poison: Vec<_> = logs
+        .iter()
+        .filter(|(_, message)| message.contains("poisoned"))
+        .collect();
+    assert_eq!(poison.len(), 1, "the poison is reported once, not once per tick: {logs:?}");
+    assert_eq!(poison[0].0, log::Level::Warn, "{logs:?}");
+}
