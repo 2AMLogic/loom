@@ -270,6 +270,59 @@ fn a_payload_whose_skills_cannot_be_generated_removes_none() {
 }
 
 #[test]
+fn a_reference_only_payload_leaves_installed_skills_alone() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = current_workspace(tmp.path(), &defaults);
+    let skill_paths: Vec<_> = ["builder", "judge"]
+        .map(|role| {
+            let path = ws.join(format!(".agents/skills/loom-{role}/SKILL.md"));
+            let content = read(&path);
+            assert!(content.contains(crate::agent_skills::MARKER));
+            for relative in [
+                format!("roles/{role}.md"),
+                format!(".claude/commands/loom/{role}.md"),
+            ] {
+                fs::remove_file(defaults.join(relative)).unwrap();
+            }
+            (path, content)
+        })
+        .into();
+    write(
+        &defaults.join(".claude/commands/loom/builder-pr.md"),
+        "---\ndisable-model-invocation: true\n---\n# Builder PR\n",
+    );
+
+    let (added, changed, removed) = diff_paths(&payload(&defaults), &ws);
+    for paths in [added, changed, removed] {
+        assert!(paths.iter().all(|p| !p.starts_with(".agents/")), "{paths:?}");
+    }
+    resync_workspace_with(&payload(&defaults), &ws).unwrap();
+    for (path, content) in skill_paths {
+        assert_eq!(read(&path), content);
+    }
+}
+
+#[test]
+fn an_oversized_skill_aborts_resync_without_touching_the_workspace() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = current_workspace(tmp.path(), &defaults);
+    write(
+        &defaults.join(".claude/commands/loom/judge.md"),
+        &format!(
+            "# Judge\n\nDescription.\n\n{}\n",
+            "x".repeat(crate::agent_skills::MAX_SKILL_BYTES)
+        ),
+    );
+    let before = freeze(&ws);
+    let error = resync_workspace_with(&payload(&defaults), &ws).unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("loom-judge/SKILL.md exceeds size limit"), "{error}");
+    assert_eq!(before, snapshot(&ws));
+}
+
+#[test]
 fn single_file_docs_update_when_present_and_biome_backfills() {
     let tmp = TempDir::new().unwrap();
     let defaults = fake_defaults(tmp.path());

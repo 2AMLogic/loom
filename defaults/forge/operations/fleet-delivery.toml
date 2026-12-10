@@ -826,4 +826,4 @@ unknowns = []
 notes = "Lists NAMES only. A secret value must never appear in evidence, a log, or an issue/PR body."
 [[operation.callers]]
 kind = "role-prompt"
-path = "defaults/.claude/commands/loom/judge.md"
+path = "defaults/.claude/commands/loom/judge-evaluation.md"

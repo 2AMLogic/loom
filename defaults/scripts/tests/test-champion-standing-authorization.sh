@@ -548,7 +548,7 @@ KEPT_REAL_PATHS=(
     defaults/roles/judge.json defaults/roles/judge-reference.md defaults/roles/judge-ci-red.md
     defaults/.claude/agents/loom-champion.md defaults/.claude/agents/loom-judge.md
     defaults/.agents/skills/loom-champion/SKILL.md defaults/.agents/skills/loom-judge/SKILL.md
-    defaults/.agents/skills/loom-judge-ci-red/SKILL.md defaults/.agents/skills/loom-judge-reference/SKILL.md
+    defaults/.agents/skills/loom-judge/references/judge-ci-red.md defaults/.agents/skills/loom-judge/references/judge-reference.md
     loom-daemon/src/judge_backstop.rs defaults/scripts/judge-fallback-guard.sh
     .github/workflows/loom-champion.yml .github/workflows/loom-judge.yml
     loom-daemon/src/daemon_update/mod.rs loom-daemon/src/daemon_update/provision/txn.rs

@@ -52,14 +52,17 @@ CLAIM_STALENESS="$HELPERS_DIR/claim-staleness.sh"
 # symlink back into defaults/), falling back to the defaults/ source-tree path
 # (a bare source checkout with no .claude/commands/loom/ copy yet). See issue
 # #6194 / #6241.
-resolve_role_md() {
-    local role="$1"
-    if [[ -f "$REPO_ROOT/.claude/commands/loom/$role.md" ]]; then
-        echo "$REPO_ROOT/.claude/commands/loom/$role.md"
+ROLE_BUNDLES="$(mktemp -d)"
+trap 'rm -rf "$ROLE_BUNDLES"' EXIT
+resolve_role_dir() {
+    if [[ -d "$REPO_ROOT/.claude/commands/loom" ]]; then
+        echo "$REPO_ROOT/.claude/commands/loom"
     else
-        echo "$REPO_ROOT/defaults/.claude/commands/loom/$role.md"
+        echo "$REPO_ROOT/defaults/.claude/commands/loom"
     fi
 }
+ROLE_DIR="$(resolve_role_dir)"
+resolve_role_md() { echo "$ROLE_DIR/$1.md"; }
 JUDGE_MD="$(resolve_role_md judge)"
 # #13957 split judge.md into an always-read core plus on-demand sub-skills. The
 # claim-arbitration DETAIL (stand-down command, marker rules, bounded fallback,
@@ -69,8 +72,10 @@ JUDGE_MD="$(resolve_role_md judge)"
 # and the pointer. So the judge lane is checked across both files, each for
 # what it must hold, and the "no private re-implementation" bans apply to both.
 JUDGE_CLAIMS_MD="$(resolve_role_md judge-claims)"
-DOCTOR_MD="$(resolve_role_md doctor)"
-CURATOR_MD="$(resolve_role_md curator)"
+# The doctor/curator prompts are split into helper sub-docs (#17278): bundle them.
+DOCTOR_MD="$ROLE_DIR/doctor-finding-work.md"
+cat "$ROLE_DIR/curator.md" "$ROLE_DIR/curator-finding-work.md" "$ROLE_DIR/curator-activities.md" > "$ROLE_BUNDLES/curator.md"
+CURATOR_MD="$ROLE_BUNDLES/curator.md"
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
