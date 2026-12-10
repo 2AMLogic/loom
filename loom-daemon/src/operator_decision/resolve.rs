@@ -157,7 +157,7 @@ fn check_dispatched(dispatched: Option<&'static str>) -> Result<(), Unattended> 
     }
 }
 
-fn dispatched_marker() -> Option<&'static str> {
+pub(crate) fn dispatched_marker() -> Option<&'static str> {
     UNATTENDED_ENV
         .iter()
         .copied()
@@ -189,6 +189,13 @@ pub fn require_attended() -> Result<(), Unattended> {
 /// The dispatched-run marker that is set.
 pub fn require_not_dispatched() -> Result<(), Unattended> {
     check_dispatched(dispatched_marker())
+}
+
+/// Whether the attended-explicit write-scope waiver (#17347) may apply: only
+/// when no dispatched-run marker is set. Pure over the marker so the
+/// security-load-bearing precedence is testable without process environment.
+pub(crate) fn attended_explicit_allowed(dispatched: Option<&'static str>) -> bool {
+    check_dispatched(dispatched).is_ok()
 }
 
 fn one_line(s: &str) -> String {

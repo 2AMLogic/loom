@@ -1611,6 +1611,14 @@ fn a_dispatched_marker_closes_the_attested_gate_too() {
     }
 }
 
+#[test]
+fn the_attended_explicit_waiver_is_closed_by_any_dispatched_marker() {
+    assert!(attended_explicit_allowed(None));
+    for v in UNATTENDED_ENV {
+        assert!(!attended_explicit_allowed(Some(v)), "{v}");
+    }
+}
+
 // --- #16032: `--attended-session`, recording the session's ruling ---
 
 const ROUND_ID: &str = "20261126-r21";

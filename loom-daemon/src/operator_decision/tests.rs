@@ -278,6 +278,7 @@ struct FakeForge {
     calls: Vec<String>,
     fail_body: bool,
     fail_label: bool,
+    fail_premise: bool,
 }
 
 impl FakeForge {
@@ -290,6 +291,12 @@ impl FakeForge {
 }
 
 impl Forge for FakeForge {
+    fn deliberate_reversal(&mut self, _issue: u64, state: &IssueState) -> Result<bool, String> {
+        if self.fail_premise {
+            return Err("HTTP 429".into());
+        }
+        Ok(super::cli::has_deliberate_reversal_premise(&[state.body.as_str()]))
+    }
     fn view(&mut self, issue: u64) -> Result<IssueState, String> {
         self.calls.push(format!("view {issue}"));
         Ok(self.state.clone())
@@ -602,4 +609,15 @@ fn deliberate_reversal_premise_uses_latest_marker_across_body_and_comments() {
         rev,
         "<!-- loom:premise-check exists=broken -->"
     ]));
+}
+
+#[test]
+fn apply_fails_closed_when_the_premise_record_cannot_be_read() {
+    let mut f = FakeForge {
+        fail_premise: true,
+        ..FakeForge::default()
+    };
+    let (code, _, err) = run(&mut f, &decision(2), &req(Target::Existing(7)));
+    assert_eq!(code, exit::FORGE, "{err}");
+    assert!(f.mutations().is_empty(), "{:?}", f.mutations());
 }

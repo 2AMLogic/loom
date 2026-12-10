@@ -224,10 +224,15 @@ pub trait Forge {
     }
     /// Whether `issue` carries a trusted `loom:premise-check` record whose
     /// latest marker declares `deliberate=yes reversal=yes` (#17347). The
-    /// default checks `state.body` alone so in-memory fakes need no comment
-    /// listing unless testing comment records.
-    fn deliberate_reversal(&mut self, _issue: u64, state: &IssueState) -> bool {
-        has_deliberate_reversal_premise(&[state.body.as_str()])
+    /// default checks `state.body` alone with **no trust check**, so it is for
+    /// in-memory fakes only; a real forge must apply `TrustPolicy`.
+    ///
+    /// # Errors
+    ///
+    /// The premise record could not be read. Callers must treat that as
+    /// "unknown", never as "not a reversal" (fail closed).
+    fn deliberate_reversal(&mut self, _issue: u64, state: &IssueState) -> Result<bool, String> {
+        Ok(has_deliberate_reversal_premise(&[state.body.as_str()]))
     }
 }
 
@@ -373,7 +378,22 @@ pub fn apply(
                     return exit::FORGE;
                 }
             };
-            if d.reversal != Some(true) && forge.deliberate_reversal(issue, &state) {
+            let reversal_premise = if d.reversal == Some(true) {
+                false
+            } else {
+                match forge.deliberate_reversal(issue, &state) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = writeln!(
+                            err,
+                            "operator-decision: could not read the premise record on issue \
+                             #{issue}: {e}; nothing was changed"
+                        );
+                        return exit::FORGE;
+                    }
+                }
+            };
+            if reversal_premise {
                 if d.reversal == Some(false) {
                     let _ = writeln!(
                         err,
@@ -825,24 +845,27 @@ impl Forge for GhForge {
         })
     }
 
-    fn deliberate_reversal(&mut self, issue: u64, state: &IssueState) -> bool {
-        let (body_trusted, comment_count) = match self.last_view_meta {
-            Some((seen, trusted, count)) if seen == issue => (trusted, count),
-            _ => (false, 1),
+    fn deliberate_reversal(&mut self, issue: u64, state: &IssueState) -> Result<bool, String> {
+        let Some((_, body_trusted, comment_count)) =
+            self.last_view_meta.filter(|(seen, _, _)| *seen == issue)
+        else {
+            return Err(format!(
+                "no trust metadata for issue #{issue}; cannot tell whether its body is trusted"
+            ));
         };
         let policy = crate::comment_trust::TrustPolicy::for_root(&self.repo_root);
         let comment_bodies: Vec<String> = if comment_count == 0 {
             Vec::new()
         } else {
             let path = format!("{}/comments", self.issue_path(issue));
-            match self
-                .gh(AccessIntent::Read, &["api", &path, "--paginate"])
-                .ok_output()
-                .and_then(|o| policy.trusted_listing(&o.stdout))
-            {
-                Some(records) => crate::comment_trust::records::bodies(&records),
-                None => Vec::new(),
-            }
+            let r = self.gh(AccessIntent::Read, &["api", &path, "--paginate"]);
+            let Some(o) = r.ok_output() else {
+                return Err(r.failure_reason(&format!("gh api {path}")));
+            };
+            let Some(records) = policy.trusted_listing(&o.stdout) else {
+                return Err(format!("could not parse the comment listing of {path}"));
+            };
+            crate::comment_trust::records::bodies(&records)
         };
         let mut chunks: Vec<&str> = Vec::new();
         if body_trusted {
@@ -851,7 +874,7 @@ impl Forge for GhForge {
         for c in &comment_bodies {
             chunks.push(c.as_str());
         }
-        has_deliberate_reversal_premise(&chunks)
+        Ok(has_deliberate_reversal_premise(&chunks))
     }
 
     fn set_body(&mut self, issue: u64, body: &str) -> Result<(), String> {

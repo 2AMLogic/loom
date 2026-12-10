@@ -513,7 +513,9 @@ fn establish_owner_writer(
 /// `is_managed`) applies unchanged.
 #[must_use]
 pub fn may_write_attended_from_at(cwd: &Path, repo: Option<&str>, what: &str) -> Verdict {
-    let attended = crate::operator_decision::resolve::require_not_dispatched().is_ok();
+    let attended = crate::operator_decision::resolve::attended_explicit_allowed(
+        crate::operator_decision::resolve::dispatched_marker(),
+    );
     let (decision, credential_dir, _) =
         may_write_decision_conn_mode(cwd, repo, &default_gh(), attended);
     if !decision.verdict.is_allowed() {

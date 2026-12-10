@@ -72,7 +72,9 @@ loom-daemon operator-decision apply --new --title "Cache backend" \
    the rendered JSON block (and refuses an input that explicitly sets
    `"reversal": false` with `REASON=reversal_mismatch`, #17347), so downstream
    queue readers and `--yolo` gates see the reversal flag without re-scanning
-   comments.
+   comments. `reversal` is deliberately outside the decision digest, so
+   existing resolution receipts stay valid; do not "fix" the canonicalization.
+   If the premise record cannot be read, `apply` exits `4` and writes nothing.
 3. **Writes the body first.** In relabel mode it re-reads the issue right
    before writing. The section goes at the top and the existing body is kept
    under `## Original report`. Re-applying replaces the section rather than
