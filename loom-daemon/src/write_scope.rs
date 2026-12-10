@@ -499,9 +499,11 @@ fn establish_owner_writer(
     }
 }
 
-/// [`may_write_from_at`] for an attended operator command (#17347) that has
-/// already refused dispatched runs and names an explicit `OWNER/REPO`
-/// (`--repo` or a batch `owner/repo#issue` item).
+/// [`may_write_from_at`] for an attended operator command (#17347) that
+/// names an explicit `OWNER/REPO` (`--repo` or a batch `owner/repo#issue`
+/// item). The caller enforces its mode's attendance requirements (terminal
+/// confirmation, signed attestation, or an explicit attended session). This
+/// function independently checks for dispatched-run markers.
 ///
 /// Operator workstations do not clone or daemon-register every fleet
 /// repository locally, so an explicit `OWNER/REPO` from an attended session

@@ -749,6 +749,16 @@ impl GhForge {
         format!("repos/{slug}/issues/{issue}")
     }
 
+    fn issue_comments(&self, issue: u64) -> Result<Vec<serde_json::Value>, String> {
+        let path = format!("{}/comments", self.issue_path(issue));
+        let r = self.gh(AccessIntent::Read, &["api", &path, "--paginate"]);
+        let Some(o) = r.ok_output() else {
+            return Err(r.failure_reason(&format!("gh api {path}")));
+        };
+        crate::comment_trust::parse_listing(&o.stdout)
+            .ok_or_else(|| format!("gh api {path}: unparseable or empty listing"))
+    }
+
     /// `open` / `closed` for issue (or PR) `n`, over REST — `park-record
     /// apply`'s closed-blocker refusal (#10152).
     pub fn issue_state(&self, n: u64) -> Result<String, String> {
@@ -853,19 +863,12 @@ impl Forge for GhForge {
                 "no trust metadata for issue #{issue}; cannot tell whether its body is trusted"
             ));
         };
-        let policy = crate::comment_trust::TrustPolicy::for_root(&self.repo_root);
-        let comment_bodies: Vec<String> = if comment_count == 0 {
+        let comment_bodies = if comment_count == 0 {
             Vec::new()
         } else {
-            let path = format!("{}/comments", self.issue_path(issue));
-            let r = self.gh(AccessIntent::Read, &["api", &path, "--paginate"]);
-            let Some(o) = r.ok_output() else {
-                return Err(r.failure_reason(&format!("gh api {path}")));
-            };
-            let Some(records) = policy.trusted_listing(&o.stdout) else {
-                return Err(format!("could not parse the comment listing of {path}"));
-            };
-            crate::comment_trust::records::bodies(&records)
+            let policy = crate::comment_trust::TrustPolicy::for_root(&self.repo_root);
+            let comments = self.issue_comments(issue)?;
+            crate::comment_trust::records::bodies(&policy.filter(comments))
         };
         let mut chunks: Vec<&str> = Vec::new();
         if body_trusted {
@@ -984,13 +987,7 @@ impl super::resolve::ResolveForge for GhForge {
     }
 
     fn comments(&mut self, issue: u64) -> Result<Vec<serde_json::Value>, String> {
-        let path = format!("{}/comments", self.issue_path(issue));
-        let r = self.gh(AccessIntent::Read, &["api", &path, "--paginate"]);
-        let Some(o) = r.ok_output() else {
-            return Err(r.failure_reason(&format!("gh api {path}")));
-        };
-        crate::comment_trust::parse_listing(&o.stdout)
-            .ok_or_else(|| format!("gh api {path}: unparseable or empty listing"))
+        self.issue_comments(issue)
     }
 
     fn body_history(&mut self, issue: u64) -> Result<Vec<super::resolution::BodyEdit>, String> {

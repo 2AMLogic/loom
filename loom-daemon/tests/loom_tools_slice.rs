@@ -1844,14 +1844,65 @@ fn recording_gh(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     std::fs::write(&issue, json.to_string()).unwrap();
     let script = format!(
         "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$*\" in\n  \
-         *issues/7|*pulls/7) cat '{}';;\n  *) echo '{{}}';;\nesac\n",
+         *issues/7|*pulls/7) cat '{}';;\n  \
+         'api repos/acme/widgets/issues/7/comments --paginate') cat '{}';;\n  \
+         *) echo '{{}}';;\nesac\n",
         log.display(),
-        issue.display()
+        issue.display(),
+        dir.join("comments.json").display()
     );
     let gh = bin.join("gh");
     std::fs::write(&gh, script).unwrap();
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     (bin, log)
+}
+
+#[test]
+fn decision_apply_reads_trusted_comments_across_pages_and_refuses_a_broken_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (shim, _) = recording_gh(dir);
+    std::fs::write(dir.join("issue.json"), r#"{"comments":3}"#).unwrap();
+    let trusted = serde_json::json!({
+        "user": {"login": "maintainer", "type": "User"}, "author_association": "OWNER",
+        "body": "<!-- loom:premise-check exists=yes deliberate=yes reversal=yes verdict=operator-decision -->"
+    });
+    let untrusted = serde_json::json!({
+        "user": {"login": "visitor", "type": "User"}, "author_association": "NONE",
+        "body": "<!-- loom:premise-check exists=yes deliberate=no reversal=no verdict=clear -->"
+    });
+    let apply = || {
+        shim_run(
+            TOOLS,
+            dir,
+            dir,
+            &shim,
+            &[
+                "operator-decision",
+                "apply",
+                "7",
+                "--input",
+                "-",
+                "--repo",
+                "acme/widgets",
+                "--dry-run",
+            ],
+            Some(DECISION),
+        )
+    };
+    let listing = dir.join("comments.json");
+    std::fs::write(&listing, format!("[{untrusted}]\n[{trusted},{untrusted}]")).unwrap();
+    let result = apply();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(
+        body_from_dry_run(&String::from_utf8_lossy(&result.stdout)).contains(r#""reversal": true"#)
+    );
+
+    std::fs::write(&listing, format!("[{trusted}]\n[")).unwrap();
+    let result = apply();
+    assert_eq!(result.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("could not read the premise record"));
+    assert!(result.stdout.is_empty());
 }
 
 /// A recording `gh` for the unverifiable case (#14621): the installation
@@ -2086,6 +2137,9 @@ fn a_denied_target_is_read_but_never_written_on_any_online_form() {
             );
         }
         let calls = std::fs::read_to_string(&log).unwrap();
+        if args.starts_with(&["operator-decision", "apply"]) {
+            assert!(err.contains("not a repository this installation manages"), "{args:?}: {err}");
+        }
         if args[0] == "forge" {
             assert!(calls.is_empty(), "{args:?} made a forge call before the refusal:\n{calls}");
             if !rerun {

@@ -739,6 +739,17 @@ enum SessionForm<'a> {
     Batch { from: &'a Path },
 }
 
+impl SessionForm<'_> {
+    /// The slate always names a repository. Only a batch item or a single
+    /// item with an explicit `--repo` may use it as the forge override.
+    fn explicit_repo(self, item_repo: &str) -> Option<&str> {
+        match self {
+            Self::Single { repo, .. } if repo.is_none_or(|r| r.trim().is_empty()) => None,
+            _ => Some(item_repo),
+        }
+    }
+}
+
 /// `--attended-session` (#16032), either form: a dispatched run is refused
 /// before anything is read (the same gate as `--confirmation`); then the
 /// items are reviewed and recorded with no terminal and no key, every
@@ -812,7 +823,7 @@ fn run_resolve_session(
         Box::new(
             writer
                 .clone()
-                .forge(root.clone(), Some(repo.to_string()))
+                .forge(root.clone(), form.explicit_repo(repo).map(str::to_owned))
                 .with_call_site("operator_decision.resolve")
                 .with_attended_explicit_repo(),
         )
@@ -959,6 +970,23 @@ fn no_trusted_key_refusal(unattended: Option<Unattended>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attended_session_preserves_whether_the_operator_named_the_repository() {
+        let single = |repo| SessionForm::Single {
+            issue: 7,
+            option: "a",
+            repo,
+        };
+        let item_repo = "acme/widgets";
+        assert_eq!(single(None).explicit_repo(item_repo), None);
+        assert_eq!(single(Some(" ")).explicit_repo(item_repo), None);
+        assert_eq!(single(Some("Acme/Widgets")).explicit_repo(item_repo), Some(item_repo));
+        let batch = SessionForm::Batch {
+            from: Path::new("-"),
+        };
+        assert_eq!(batch.explicit_repo(item_repo), Some(item_repo));
+    }
 
     const NO_TERMINAL_CAUSE: &str = "operator-decision: REFUSED - an operator resolution is an \
                                     attended action: stdin/stderr is not a terminal: an operator \
