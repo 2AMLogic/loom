@@ -38,6 +38,8 @@ struct Fake {
     modes: Vec<(String, String, String)>,
     /// `(path, target)` of upstream entries that are symlinks at the tag.
     symlinks: Vec<(String, String)>,
+    /// `(path, mode)` overriding the default `100644` of an upstream file.
+    upstream_modes: Vec<(String, String)>,
 }
 
 fn file(name: &str, sha: &str, status: &str) -> File {
@@ -87,6 +89,7 @@ impl Fake {
             ],
             modes: Vec::new(),
             symlinks: Vec::new(),
+            upstream_modes: Vec::new(),
         }
     }
 }
@@ -141,6 +144,40 @@ impl Source for Fake {
                 .symlinks
                 .iter()
                 .any(|(p, _)| p == path || p.starts_with(&prefix)))
+    }
+    fn upstream_mode(&self, _: Kind, path: &str, _: &str) -> Result<Option<String>, String> {
+        if self.upstream_fail.iter().any(|p| p == path) {
+            return Err("HTTP 502".to_string());
+        }
+        Ok(self
+            .upstream_modes
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, m)| m.clone())
+            .or_else(|| {
+                self.upstream
+                    .iter()
+                    .any(|(p, _)| p == path)
+                    .then(|| "100644".into())
+            }))
+    }
+    fn upstream_children(&self, _: Kind, dir: &str, _: &str) -> Result<Vec<String>, String> {
+        if self.upstream_fail.iter().any(|p| p == dir) {
+            return Err("HTTP 502".to_string());
+        }
+        let prefix = format!("{dir}/");
+        let mut names: Vec<String> = self
+            .upstream
+            .iter()
+            .map(|(p, _)| p)
+            .chain(self.upstream_texts.iter().map(|(p, _)| p))
+            .filter_map(|p| p.strip_prefix(&prefix))
+            .filter_map(|r| r.split('/').next())
+            .map(str::to_string)
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
     }
     fn upstream_symlink(&self, _: Kind, path: &str, _: &str) -> Result<Option<String>, String> {
         if self.upstream_fail.iter().any(|p| p == path) {
@@ -2772,6 +2809,10 @@ fn retired_skill_pr() -> Fake {
     let mut f = Fake::ok();
     f.upstream
         .push(("defaults/.agents/skills/loom-builder/SKILL.md".to_string(), "s1".to_string()));
+    f.upstream_texts.push((
+        "defaults/.agents/skills/loom-builder/SKILL.md".to_string(),
+        format!("---\nname: loom-builder\n---\n{}\n", crate::agent_skills::MARKER),
+    ));
     let files = f.files.as_mut().expect("files");
     files.push(file(RETIRED_SKILL, "s0", "removed"));
     files.push(file(".claude/commands/loom/probe-protocol.md", "c0", "removed"));
@@ -2861,6 +2902,22 @@ fn a_removed_skill_without_the_marker_or_still_shipped_or_unverifiable_holds() {
     assert_eq!(
         why(&evaluate_strict(&f, 1)),
         format!("{RETIRED_SKILL} is removed but {RETIRED_SKILL_DIR} still exists at v1.2.3")
+    );
+
+    // A populated release directory with no marker-bearing skill retires nothing.
+    let mut f = retired_skill_pr();
+    f.upstream_texts
+        .retain(|(p, _)| p != "defaults/.agents/skills/loom-builder/SKILL.md");
+    f.upstream_texts.push((
+        "defaults/.agents/skills/loom-builder/SKILL.md".to_string(),
+        "---\nname: loom-builder\n---\n".to_string(),
+    ));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!(
+            "{SKILLS_UPSTREAM} at v1.2.3 ships no {} skill; the installer retires nothing",
+            crate::agent_skills::MARKER
+        )
     );
 
     // Tag predates or omits defaults/.agents/skills altogether, or tree read fails.
@@ -2961,6 +3018,8 @@ fn a_mode_only_change_whose_pr_listing_omits_the_blob_sha_resolves_it_at_head() 
     // whose blob matches the tag, it is eligible and records the real SHA.
     let mut f = Fake::ok();
     f.files.as_mut().expect("files")[1].sha = String::new();
+    f.upstream_modes
+        .push(("defaults/docs/readme.md".to_string(), "100755".to_string()));
     f.modes
         .push((".loom/docs/readme.md".to_string(), HEAD.to_string(), "100755".to_string()));
     f.blobs
@@ -2979,6 +3038,39 @@ fn a_mode_only_change_whose_pr_listing_omits_the_blob_sha_resolves_it_at_head() 
             retired_removed: Vec::new(),
         }
     );
+
+    // Same blob, opposite executable bit: the installer's file would differ.
+    let mut wrong = Fake::ok();
+    wrong.files.as_mut().expect("files")[1].sha = String::new();
+    wrong
+        .upstream_modes
+        .push(("defaults/docs/readme.md".to_string(), "100755".to_string()));
+    wrong
+        .modes
+        .push((".loom/docs/readme.md".to_string(), HEAD.to_string(), "100644".to_string()));
+    wrong
+        .blobs
+        .push((".loom/docs/readme.md".to_string(), "b2".to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&wrong, 1)),
+        ".loom/docs/readme.md has mode 100644 at head; the installer would produce 100755"
+    );
+    // A non-executable tag file stays executable only if the base already was.
+    let mut plain = Fake::ok();
+    plain.files.as_mut().expect("files")[1].sha = String::new();
+    plain
+        .modes
+        .push((".loom/docs/readme.md".to_string(), HEAD.to_string(), "100755".to_string()));
+    plain
+        .blobs
+        .push((".loom/docs/readme.md".to_string(), "b2".to_string()));
+    assert!(
+        why(&evaluate_strict(&plain, 1)).contains("the installer would produce a non-executable")
+    );
+    plain
+        .modes
+        .push((".loom/docs/readme.md".to_string(), BASE.to_string(), "100755".to_string()));
+    assert!(matches!(evaluate_strict(&plain, 1), Verdict::Eligible { .. }));
 
     // Differing head blob, symlink mode at head, or unreadable head fails closed.
     let mut diff = f;

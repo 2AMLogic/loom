@@ -383,6 +383,13 @@ pub trait Source {
     /// Whether the release tree contains any entry at this path, including a
     /// directory or symlink. An unreadable or incomplete listing is an error.
     fn upstream_exists(&self, kind: Kind, path: &str, tag: &str) -> Result<bool, String>;
+    /// The git tree mode of `path` at `tag` in `kind.upstream()` (`100644`,
+    /// `100755`, `120000`, ...); `None` when nothing is there.
+    fn upstream_mode(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
+    /// The names of the immediate children of directory `dir` at `tag` in
+    /// `kind.upstream()`; empty when it is absent. A truncated or unreadable
+    /// listing is an error.
+    fn upstream_children(&self, kind: Kind, dir: &str, tag: &str) -> Result<Vec<String>, String>;
     /// The text of `path` at `tag` in `kind.upstream()`; `None` when it is not
     /// a file there. `Err` on any other failure.
     fn upstream_text(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
@@ -951,6 +958,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     // The tag's retired list, read once, and only when a removal has to
     // be proved against it (#16535).
     let mut retired = None;
+    let mut release_skills: Option<Result<(), String>> = None;
     for f in &files {
         let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
         if !kind.in_install_set(&f.filename) {
@@ -1023,6 +1031,13 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
                 return no(format!("{} is a removed merge-gate path", f.filename));
             }
             if let Some(skill_dir) = generated_skill_dir(&f.filename) {
+                // The installer removes nothing unless the release ships at
+                // least one marker-bearing skill; prove that once per proof.
+                if let Err(why) =
+                    release_skills.get_or_insert_with(|| release_ships_marked_skill(src, &tag))
+                {
+                    return no(why.clone());
+                }
                 if let Err(why) = retired_skill_removal(src, f, &skill_dir, &tag, &pr.base_sha) {
                     return no(why);
                 }
@@ -1066,7 +1081,12 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             return no(format!("{} has no upstream counterpart", f.filename));
         };
         match upstream_file_blob(src, kind, &up, &tag) {
-            Ok(Some((_, sha))) if !sha.is_empty() && sha == head_blob => {
+            Ok(Some((at, sha))) if !sha.is_empty() && sha == head_blob => {
+                if f.sha.is_empty() {
+                    if let Err(why) = mode_only_matches(src, kind, f, &at, &tag, &pr) {
+                        return no(why);
+                    }
+                }
                 record.push((f.filename.clone(), head_blob));
             }
             Ok(Some((at, _))) => return no(format!("{} differs from {tag}:{at}", f.filename)),
@@ -1127,6 +1147,73 @@ fn head_file_blob(src: &dyn Source, f: &File, head: &str) -> Result<String, Stri
         Ok(_) => Err(format!("{} unreadable at head", f.filename)),
         Err(e) => Err(format!("{} unreadable at head: {e}", f.filename)),
     }
+}
+
+/// A mode-only change carries the same blob under both modes, so the blob
+/// compare cannot prove it. The installer (`resync-installed.sh`) keeps the
+/// installed file's mode, then adds `+x` when the source is executable: the
+/// result is executable iff the tag's file is `100755` (a symlink is judged
+/// by its target, `at` = `path -> target`) or the PR base's copy already was
+/// (a modified file only). The head must have exactly that executable bit.
+fn mode_only_matches(
+    src: &dyn Source,
+    kind: Kind,
+    f: &File,
+    at: &str,
+    tag: &str,
+    pr: &Pr,
+) -> Result<(), String> {
+    let up = at.rsplit(" -> ").next().unwrap_or(at);
+    let exec = |m: &str| m == "100755";
+    let tag_mode = src
+        .upstream_mode(kind, up, tag)
+        .map_err(|e| format!("{up} mode unreadable at {tag}: {e}"))?
+        .ok_or_else(|| format!("{up} absent at {tag}"))?;
+    let mut want = exec(&tag_mode);
+    if !want && f.status == "modified" {
+        if pr.base_sha.is_empty() {
+            return Err(format!("{} mode unverifiable: the PR base is unreadable", f.filename));
+        }
+        match src.repo_mode(&f.filename, &pr.base_sha) {
+            Ok(Some(m)) => want = exec(&m),
+            Ok(None) => {}
+            Err(e) => return Err(format!("{} unreadable at the PR base: {e}", f.filename)),
+        }
+    }
+    match src.repo_mode(&f.filename, &pr.head_sha) {
+        Ok(Some(m)) if REGULAR.contains(&m.as_str()) && exec(&m) == want => Ok(()),
+        Ok(Some(m)) => Err(format!(
+            "{} has mode {m} at head; the installer would produce {}",
+            f.filename,
+            if want {
+                "100755"
+            } else {
+                "a non-executable file"
+            }
+        )),
+        Ok(None) => Err(format!("{} absent at head", f.filename)),
+        Err(e) => Err(format!("{} unreadable at head: {e}", f.filename)),
+    }
+}
+
+/// `retire_agent_skills` does nothing unless the source set holds at least
+/// one readable `loom-*/SKILL.md` carrying [`crate::agent_skills::MARKER`].
+fn release_ships_marked_skill(src: &dyn Source, tag: &str) -> Result<(), String> {
+    let kids = src
+        .upstream_children(Kind::Loom, SKILLS_UPSTREAM, tag)
+        .map_err(|e| format!("{SKILLS_UPSTREAM} unreadable at {tag}: {e}"))?;
+    for name in kids.iter().filter(|n| n.starts_with("loom-")) {
+        let path = format!("{SKILLS_UPSTREAM}/{name}/SKILL.md");
+        if let Ok(Some(text)) = src.upstream_text(Kind::Loom, &path, tag) {
+            if text.contains(crate::agent_skills::MARKER) {
+                return Ok(());
+            }
+        }
+    }
+    Err(format!(
+        "{SKILLS_UPSTREAM} at {tag} ships no {} skill; the installer retires nothing",
+        crate::agent_skills::MARKER
+    ))
 }
 
 /// The strict Loom proof's admission of one removal (#16535): it must be

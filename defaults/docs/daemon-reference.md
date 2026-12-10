@@ -2422,7 +2422,20 @@ complete Git tree listing at the tag confirming `defaults/.agents/skills` is
 present while `defaults/.agents/skills/loom-<name>` is absent, and a regular
 file at the destination in the PR base whose content carries
 `<!-- loom-managed-skill -->` (leaving consumer-authored or detached `SKILL.md`
-files refused).
+files refused). The installer retires nothing unless the release ships at least
+one readable `loom-*/SKILL.md` carrying that marker, so the proof also reads
+the tag's `defaults/.agents/skills/loom-*/SKILL.md` files (once per proof) and
+refuses when none carries it.
+
+**Mode-only changes.** GitHub's `/pulls/{number}/files` omits `"sha"` (`null`)
+for an executable-bit-only update (`100644 -> 100755`). The proof then resolves
+the head blob from the PR head after verifying, from `git/trees`, that the head
+entry is a regular file (never a symlink). Because git gives both modes the same
+blob, it also compares the head's executable bit with what the installer
+produces: executable when the tag's file is `100755` (a symlink is judged by its
+target), or, for a modified file, when the PR base's copy already was (the
+installer keeps the installed mode, then adds `+x` from the source). A head
+whose executable bit differs refuses.
 Everything else refuses, fail closed: a path neither mechanism covers, a
 counterpart still at the tag, a list or tree that is absent or unreadable at the tag, a
 rename, a path with no `defaults/` mapping (the installer retires nothing
