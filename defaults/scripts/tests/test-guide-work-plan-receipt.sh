@@ -369,6 +369,52 @@ assert_contains "$(guide_docs_pr_body)" '- **WORK_PLAN check**: NOT RUN (render-
 assert_eq "$(git -C "$GDP_WT" show --name-only --format= HEAD)" 'WORK_LOG.md' \
     "3b-f: only the work log was committed"
 
+# 3b-g. Git runs clean filters at the worktree root. Exercise both the
+# optional driver's silent fallback and the required driver's hard error
+# when the tracked rules file is missing from the filtering context.
+for required in false true; do
+    tick "filter-$required"
+    printf 'WORK_PLAN.md filter=plan\n' > "$GDP_WT/.gitattributes"
+    printf 's/working title/canonical title/g\n' > "$GDP_WT/plan-clean.sed"
+    git -C "$GDP_WT" config filter.plan.clean 'sed -f plan-clean.sed'
+    git -C "$GDP_WT" config filter.plan.required "$required"
+    printf '<!-- guide:plan-body:start -->\nold title\n<!-- guide:plan-body:end -->\n' > "$GDP_WT/WORK_PLAN.md"
+    git -C "$GDP_WT" add -- .gitattributes plan-clean.sed WORK_PLAN.md
+    git -C "$GDP_WT" commit -qm 'Add plan filter fixture'
+    if ! verb_hash="$(printf '%s\nworking title\n' "$GDP_STAMP" | \
+        "$LOOM_DAEMON_SELF_BIN" guide work-plan-splice --docs-worktree "$GDP_WT")"; then
+        fail "3b-g (required=$required): splice with a repository-local clean filter"
+        continue
+    fi
+    guide_docs_pr_run
+    assert_eq "$GDP_RC" 0 "3b-g (required=$required): create-docs-pr succeeds"
+    oracle_hash="$(judge_head_hash "$GDP_WT")"
+    assert_eq "$oracle_hash" "$(printf 'canonical title\n' | hash_of)" \
+        "3b-g (required=$required): Git committed the filtered plan"
+    assert_eq "$verb_hash" "$oracle_hash" "3b-g (required=$required): splice prints the committed hash"
+    assert_contains "$(guide_docs_pr_body)" "- **WORK_PLAN check**: written (render-hash $oracle_hash, " \
+        "3b-g (required=$required): the PR receipt carries the committed hash"
+done
+
+# If the required filter itself fails, preserve even uncommitted plan text
+# and leave Step 5 with neither an index change nor a stale written receipt.
+printf 'uncommitted footer\n' >> "$GDP_WT/WORK_PLAN.md"
+cp "$GDP_WT/WORK_PLAN.md" "$GDP_SANDBOX/plan-before"
+before_index="$(git -C "$GDP_WT" rev-parse :WORK_PLAN.md)"
+git -C "$GDP_WT" config filter.plan.clean false
+if "$LOOM_DAEMON_SELF_BIN" guide work-plan-splice --docs-worktree "$GDP_WT" <<<"different title" 2>/dev/null; then
+    fail "3b-g: a failed required filter must refuse the splice"
+else
+    pass "3b-g: a failed required filter refuses the splice"
+fi
+if cmp -s "$GDP_SANDBOX/plan-before" "$GDP_WT/WORK_PLAN.md" && [[ ! -e "$GDP_WT/.loom-work-plan-receipt" ]]; then
+    pass "3b-g: filter failure preserves the working plan and clears the previous receipt"
+else
+    fail "3b-g: filter failure must preserve the working plan and clear the previous receipt"
+fi
+assert_eq "$(git -C "$GDP_WT" rev-parse :WORK_PLAN.md)" "$before_index" \
+    "3b-g: the failed preview preserves the real index entry"
+
 # ---------------------------------------------------------------------------
 # Test 4: the no-free-text rule is stated in the role text
 # ---------------------------------------------------------------------------

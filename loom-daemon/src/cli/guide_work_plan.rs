@@ -316,8 +316,9 @@ pub(crate) fn splice_text(plan: &str, body: &str) -> Result<String> {
 /// Returns the derived render hash.
 ///
 /// The previous receipt goes first, so an earlier `written` can never be
-/// read as this call's. Validate and hash the blob Git would stage before
-/// replacing the plan, then publish the receipt only after the replacement.
+/// read as this call's. Stage the new plan privately in the docs worktree
+/// so clean filters see the same files as Step 5. Restore the original
+/// plan if staging, hash derivation or receipt publication fails.
 pub(crate) fn splice_file(docs_worktree: &Path, body: &str) -> Result<String> {
     reset_receipt(docs_worktree)?;
     let plan_path = docs_worktree.join(PLAN_FILE);
@@ -325,38 +326,32 @@ pub(crate) fn splice_file(docs_worktree: &Path, body: &str) -> Result<String> {
         bail!("{} not found in {}", PLAN_FILE, docs_worktree.display());
     };
     let spliced = splice_text(&plan, body)?;
-    let blob = preview_plan_blob(docs_worktree, &spliced)?;
-    let render_hash = written_render_hash(&blob)?;
+    let original = tempfile::NamedTempFile::new_in(docs_worktree)?;
+    fs::copy(&plan_path, original.path()).context("back up WORK_PLAN before staging")?;
     atomic_write(&plan_path, &spliced)?;
-    record_written_receipt(docs_worktree, &render_hash)?;
-    Ok(render_hash)
+    let result = record_spliced_plan_receipt(docs_worktree);
+    if let Err(err) = &result {
+        original.persist(&plan_path).map_err(|mut restore| {
+            restore.file.disable_cleanup(true);
+            anyhow!(
+                "could not restore {PLAN_FILE} after {err}: {} (original kept at {})",
+                restore.error,
+                restore.file.path().display()
+            )
+        })?;
+    }
+    result
 }
 
-/// Stage the candidate in a temporary worktree and index, using the real
-/// repo's config and attributes. `git add` considers the existing index
-/// entry when deciding whether to normalize CRLF with `text=auto`.
-fn preview_plan_blob(docs_worktree: &Path, candidate: &str) -> Result<String> {
+/// Stage the actual file through a copy of the index and record the render hash
+/// of its staged blob. `git add` needs the existing entry for `text=auto`.
+fn record_spliced_plan_receipt(docs_worktree: &Path) -> Result<String> {
     let original_path = |name| {
         plan_git(docs_worktree, |git| {
             git.args(["rev-parse", "--path-format=absolute", "--git-path", name]);
         })
     };
     let scratch = tempfile::tempdir().context("create temporary WORK_PLAN staging directory")?;
-    let worktree = scratch.path().join("worktree");
-    fs::create_dir(&worktree)?;
-    fs::write(worktree.join(PLAN_FILE), candidate)?;
-
-    // Attributes for this root-level path can come from the checkout or, if
-    // that file is absent, from the cloned index. Git ignores symlink attrs.
-    let attrs = docs_worktree.join(".gitattributes");
-    match fs::symlink_metadata(&attrs) {
-        Ok(metadata) if metadata.is_file() => {
-            fs::copy(&attrs, worktree.join(".gitattributes"))?;
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err).context("inspect WORK_PLAN Git attributes"),
-    }
     let index = scratch.path().join("index");
     let index_path = original_path("index")?;
     let index_path = index_path
@@ -375,8 +370,7 @@ fn preview_plan_blob(docs_worktree: &Path, candidate: &str) -> Result<String> {
     fs::write(objects.join("info/alternates"), original_path("objects")?)?;
     let preview = |args: &[&str]| {
         plan_git(docs_worktree, |git| {
-            git.env("GIT_WORK_TREE", &worktree)
-                .env("GIT_INDEX_FILE", &index)
+            git.env("GIT_INDEX_FILE", &index)
                 .env("GIT_OBJECT_DIRECTORY", &objects)
                 .args([
                     "-c",
@@ -390,8 +384,11 @@ fn preview_plan_blob(docs_worktree: &Path, candidate: &str) -> Result<String> {
         })
     };
     preview(&["add", "--", PLAN_FILE])?;
-    String::from_utf8(preview(&["cat-file", "blob", ":WORK_PLAN.md"])?)
-        .context("read staged WORK_PLAN as UTF-8")
+    let blob = String::from_utf8(preview(&["cat-file", "blob", ":WORK_PLAN.md"])?)
+        .context("read staged WORK_PLAN as UTF-8")?;
+    let render_hash = written_render_hash(&blob)?;
+    record_written_receipt(docs_worktree, &render_hash)?;
+    Ok(render_hash)
 }
 
 fn plan_git(docs_worktree: &Path, setup: impl FnOnce(&mut Command)) -> Result<Vec<u8>> {
