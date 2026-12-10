@@ -581,7 +581,8 @@ mod tests {
 
         let judge_text = std::fs::read_to_string(min_dir.join("judge.md")).unwrap();
         assert!(
-            judge_text.contains("| tail -n 1") && !judge_text.contains("--label loom:ci-failure"),
+            judge_text.contains("| tail -n 1")
+                && !judge_text.contains("post-verdict.sh <PR> changes-requested <HEAD_SHA> --label"),
             "judge.md must strip pr-worktree.sh stdout prefix lines and avoid invalid post-verdict.sh --label (#17344)"
         );
 

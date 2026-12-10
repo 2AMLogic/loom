@@ -6,7 +6,7 @@ Evaluate and sharpen an uncurated issue so a Builder can execute it cleanly -- o
 
 ## Curation Bar
 - Verify every claim against current `origin/main` before enriching.
-- **Guard trajectory**: if fixed, duplicate, false premise, or counterproductive bloat, comment evidence and close (`--reason "not planned"` [`verdict` / `closed`]); if blocked by open `#<M>`, park via `loom-daemon park-record apply <N> --blocked-by <M> --by curator --reason "..."` [`verdict` / `parked`]; never close a pending human policy choice (`+loom:operator`).
+- **Guard trajectory**: if fixed, duplicate, false premise, or counterproductive bloat, comment evidence and close (`--reason "not planned"` [`verdict` / `closed`]); if blocked by open `#<M>`, park via `loom-daemon park-record apply --issue <N> --blocked-by <M> --by curator --reason "..."` [`verdict` / `parked`]; never close a pending human policy choice (`+loom:operator`).
 - Keep curated issues concise: clear problem, verified files on `main`, and falsifiable acceptance criteria -- without over-prescribing *how* Builder writes the code.
 
 ## Mechanical State Transitions
@@ -16,7 +16,7 @@ Evaluate and sharpen an uncurated issue so a Builder can execute it cleanly -- o
    - Claim: `loom-daemon lease pr claim <N> --role curator --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"` (exit `4` -> `refused` / `claimed`) and `gh issue edit <N> --add-label "loom:curating"`.
 2. **Enrich, estimate & complete** (always remove `loom:curating` + `loom:triage` and release lease on exit):
    - Update body (`gh issue edit <N> --body-file <body.md>`) with `<!-- loom:points=<1|2|3|5|8|13> -->` and `<!-- loom:estimate lines=<int> files=<int> doctor_risk=<0..1> -->`.
-   - Finalize via `loom-daemon curation-complete --repo <OWNER/REPO> --issue <N> --model <MODEL> --runtime <RUNTIME> --completion-id "$(uuidgen)" --workspace-root "$MAIN_WS"` (primary checkout; never add `loom:curated` via bare `gh issue edit`).
+   - Finalize via `loom-daemon curation-complete --repo <OWNER/REPO> --issue <N> --model <MODEL> --runtime <RUNTIME> --completion-id "$(uuidgen)" --workspace-root "$(pwd)"` (primary checkout; never add `loom:curated` via bare `gh issue edit`).
    - After `curation-complete` succeeds (or after close/park/operator escalation), run `gh issue edit <N> --remove-label "loom:curating" --remove-label "loom:triage"`, then `loom-daemon lease pr release <N> --role curator --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"`.
 3. **Friction (optional)**: `loom-daemon report-friction record --category <cat> --summary "..." 2>/dev/null || true`.
 4. **Step outcome (final reply, last plain line)**: When `Target` names `<N>`, end your final reply -- **never** in a Bash tool call (`#14841`) -- with:
