@@ -78,8 +78,8 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// cut from the commit before #16735 merged, so they lack the verb (#14985,
 /// #16999).
 /// `merge-pr.sh` calls `merge-pr strict-base` (#17231), which no release
-/// before this change has. It is set provisionally to 0.20.111 (`VERSION` + 1,
-/// #14985): v0.20.110 was cut before this merged, so it lacks the verb;
+/// before this change has. It is set provisionally to 0.20.119 (`VERSION` + 1,
+/// #14985): v0.20.118 was cut before this merged, so it lacks the verb;
 /// re-raise it if `main` cuts another release before this merges.
 /// The Guide role's Step 5 requires `guide create-docs-pr` (#15851), whose
 /// floor (0.20.92) the same constant already covers.
@@ -111,7 +111,7 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.118";
+pub const REQUIRES_DAEMON: &str = "0.20.119";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
