@@ -6439,17 +6439,6 @@ concurrency ceiling 5" and share it with the team:
       "archiveDir": "~/.loom/transcript-archives",
       "sinks": ["local"]
     },
-    "ciTelemetry": {
-      "enabled": true,
-      "org": "2amlogic",
-      "intervalSecs": 120,
-      "excludedRepos": [],
-      "logCaptureEnabled": false,
-      "logCaptureMaxBytes": 5242880,
-      "logCaptureExcludedRepos": [],
-      "journalRotateBytes": 268435456,
-      "journalRotateKeep": 2
-    },
     "sweepOutcomeWriteback": {
       "enabled": false
     }
@@ -6615,16 +6604,7 @@ knobs not yet audited here.
 | `autonomous.autoUpdate.pauseRoll.resumeBudgetSecs` | `LOOM_AUTO_UPDATE_PAUSE_ROLL_RESUME_BUDGET_SECS` | `120` | Pause-and-roll H5 resume budget (#10832): how long the relaunch of the paused agents may take once probation has passed. An agent not reached by then is requeued with `resume-timeout`. Read at startup. |
 | `autonomous.autoUpdate.pauseRoll.minResumableAgeSecs` | `LOOM_AUTO_UPDATE_PAUSE_ROLL_MIN_RESUMABLE_AGE_SECS` | `300` (5 min) | Pause-and-roll (#10830, design `docs/design/daemon-roll-pause-resume.md` §2): an agent whose session first started less than this long ago is reset (killed and requeued with reason `young-agent-reset`) at a roll instead of being paused and resumed. The age is measured from the session's first start, carried across earlier roll resumes. `0` disables the rule. Resolved now but **not yet consumed**: no roll pauses agents until #10831/#10832 land |
 | ~~`autonomous.autoUpdate.rollWindowSecs`~~, ~~`autonomous.autoUpdate.rollWindowOffsetSecs`~~, ~~`autonomous.autoUpdate.launchdLiveReload`~~ | ~~`LOOM_AUTO_UPDATE_ROLL_WINDOW_SECS`~~, ~~`LOOM_AUTO_UPDATE_ROLL_WINDOW_OFFSET_SECS`~~, ~~`LOOM_AUTO_UPDATE_LAUNCHD_LIVE_RELOAD`~~ | — | **Removed by #10885.** They scheduled the roll window (#9132), which no longer exists: a roll is a short pause, so nothing batches rolls into a window, and the fleet floor decides when a fleet host moves. All six are accepted and ignored; a host that still sets any of them logs one `auto_update: ignored: …` WARN at startup naming them. Remove them from host configs and the fleet store |
-| `autonomous.ciTelemetry.enabled` | `LOOM_CI_TELEMETRY_ENABLED` | `false` | Periodic GitHub Actions run/job capture (#8824, phase 2 #8825). Read-only observer: it can never change a dispatch, claim, or merge decision. **Restart required** — `spawn_task` resolves the whole block once, before the poller task is spawned; it is never re-read inside the poll loop. See [`ci-observability.md`](ci-observability.md) |
-| `autonomous.ciTelemetry.owners` | `LOOM_CI_TELEMETRY_OWNERS` (comma-separated) | `["2amlogic"]` | Orgs **and user accounts** whose repos are auto-discovered and polled (#9188). Each kind comes from `GET /users/{owner}`, probed once per daemon lifetime. Wins over `org` at the same tier. Empty → unset. **Restart required** — same one-time `spawn_task` resolution as `enabled` |
-| `autonomous.ciTelemetry.org` | `LOOM_CI_TELEMETRY_ORG` | — | Deprecated single-owner alias of `owners`: one declared organization, not probed. Empty → unset. **Restart required** |
-| `autonomous.ciTelemetry.intervalSecs` | `LOOM_CI_TELEMETRY_INTERVAL_SECS` | `120` | Poll cadence. Zero/invalid → default. **Restart required** — the resolved `Duration` is baked into the `tokio::time::interval` ticker at spawn time |
-| `autonomous.ciTelemetry.excludedRepos` | *(config only)* | `[]` | **Log-capture-only** exclusions (phase 2, #8825); each entry needs `repo` **and** a non-empty `reason` — a refused entry logs a `warn!` naming why and excludes nothing. Run/job records and duration metrics are never excludable (#8827's standing policy). **Restart required** — read once by `spawn_task` |
-| `autonomous.ciTelemetry.logCaptureEnabled` | `LOOM_CI_TELEMETRY_LOG_CAPTURE_ENABLED` | `false` | Phase 2 (#8825) gate. **Restart required** — resolved once by `spawn_task` before the poll loop starts |
-| `autonomous.ciTelemetry.logCaptureMaxBytes` | `LOOM_CI_TELEMETRY_LOG_CAPTURE_MAX_BYTES` | `5242880` (5 MiB) | Per-job cap on captured log text. Zero/invalid → default. **Restart required** |
-| `autonomous.ciTelemetry.logCaptureExcludedRepos` | *(config only)* | `[]` | Repos excluded from **log capture only** — their `ci.run`/`ci.job` records and duration metrics are still captured unconditionally, same admission rule (`repo` + non-empty `reason`) as `excludedRepos`. Distinct key from `excludedRepos` deliberately: excluding a repo there would also drop its metrics, which the ci-observability policy forbids. **Restart required** |
-| `autonomous.ciTelemetry.journalRotateBytes` | `LOOM_CI_TELEMETRY_JOURNAL_ROTATE_BYTES` | `268435456` (256 MiB) | Rotate `.loom/logs/ci-telemetry.jsonl` once the export cursor has passed this many bytes **and** every line is exported (#11045). The observability export pass rotates it under `poll.lock`. Zero/invalid → default. Read on every export pass, no restart needed. See [`ci-observability.md`](ci-observability.md#journal-rotation-11045) |
-| `autonomous.ciTelemetry.journalRotateKeep` | `LOOM_CI_TELEMETRY_JOURNAL_ROTATE_KEEP` | `2` | Rotated journals kept (`ci-telemetry.jsonl.1` newest … `.N` oldest; capped at 32). `0` deletes the journal at rotation instead of keeping it. Read on every export pass |
+| `ciTelemetry` (under `autonomous`) | — | — | **Retired by #17199** with the CI telemetry poller it configured: CI telemetry reaches the store through the github-events webhook path. A host config that still carries the block is ignored — nothing reads it, so no restart is owed on its account; delete it. |
 | `autonomous.sweepOutcomeWriteback.enabled` | `LOOM_SWEEP_OUTCOME_WRITEBACK` | `false` | Post-`Success` issue write-back comment (#9056). Opt-in, unlike the safety backstops above — it posts a forge-visible comment, not a dispatch decision. Env truthy (`1`/`true`/`yes`/`on`) enables, any other value disables; wins over config. Resolved fresh at each terminal `Success` transition (not cached at startup), so a config edit takes effect on the very next sweep to finish with no daemon restart. See "Sweep-outcome issue write-back (#9056)" below |
 
 ### Post-roll check: is the work finder on? (#11934)
@@ -6837,8 +6817,8 @@ timeout, or missing repo context
 is logged and swallowed, exactly like the single issue read the record's
 `story_points` rides on (`sweep_registry::outcome_journal::complexity_signal`).
 
-**Deliberately excludes CI minutes.** `loom-daemon ci-telemetry`'s `ci.run`/
-`ci.job` records (see [`ci-observability.md`](ci-observability.md)) are keyed
+**Deliberately excludes CI minutes.** CI records (see
+[`ci-observability.md`](ci-observability.md)) are keyed
 by repo + run id with no existing join to a `sweep_id`/issue/PR — building that
 join is real, separate follow-up work, not yet implemented. The write-back
 comment says so explicitly rather than fabricating or omitting the field
@@ -8458,23 +8438,18 @@ prevent, while one that is late is merely late.
 #8848 shipped the mechanism with no real consumer and no durable
 cross-process arm reporting; #8901 closed both gaps.
 
-**First real job**: [`crate::ci_telemetry`]'s daemon-integrated poller
-(`autonomous.ciTelemetry.enabled`) now re-evaluates
-`fleet_captain::arm_singleton_job("ci-telemetry-poll", …)` every tick and
-skips the cycle when refused — a genuine "forge-wide queue check" (one GitHub
-Actions org, exactly one poller) in this module's own example vocabulary.
-**Any host that enables `ciTelemetry`, single-host setups included, must now
-also declare `fleet.captain`, or the poller runs nowhere.** The original note
-here said "multi-host fleet", which was wrong: `NoCaptainDeclared` refuses on
-every host (#9014). The refusal is not silent: each refused tick is recorded
-in `.loom/state/ci-telemetry/status.json`, so `ci-telemetry status` reads
-`refused` with the reason; a no-captain refusal also appears in
-`host.health.captainless_singleton_jobs` and as a non-green `ci_telemetry`
-section in `loom-daemon health`. See
-`defaults/docs/ci-observability.md`'s "Multiple hosts" note for the full
-migration rationale (this replaced an earlier "runs on every host, dedup by
-stable record identity" posture — that dedup stays as a second line of
-defense, not the primary mechanism).
+**First real job**: #8901's was the CI telemetry poller — a genuine
+"forge-wide queue check" (one GitHub Actions org, exactly one poller) in this
+module's own example vocabulary. It re-evaluated
+`fleet_captain::arm_singleton_job(…)` every tick and skipped the cycle when
+refused. **Any host that enables a singleton job, single-host setups included,
+must also declare `fleet.captain`, or the job runs nowhere.** The original
+note here said "multi-host fleet", which was wrong: `NoCaptainDeclared`
+refuses on every host (#9014). The refusal is not silent: a no-captain refusal
+appears in `host.health.captainless_singleton_jobs`. That poller was retired
+(#17199; CI telemetry reaches the store through the github-events webhook
+path); the intake-reconcile singleton (`fleet.intakeReconcile.singleton`) is
+the live in-daemon consumer.
 
 **Durable shell-arm registry**: a `loom-daemon fleet-captain <job>`
 invocation is its own short-lived process, so it cannot use the
@@ -9114,12 +9089,12 @@ flips spend. A read never goes to it, whatever its class or cause:
   and restores it only on a host with no reader pool, where it is the right
   owner's writer and the only credential there is. A credential declared a
   reader's (`identity_role(Reader)`, a site that routes its own reads, such
-  as the ETag store or `ci_telemetry`) is kept. Two argv shapes are not
+  as the ETag store) is kept. Two argv shapes are not
   forge reads and keep their credential: a command `gh` answers locally
   (`--version`, `auth`, `config`, …) and `gh api rate_limit`, which is free
   and reports the asking credential's own bucket. Reads whose argv names no
   repository the facade can derive (GraphQL, search, `release`) name it
-  with `reader_repo(slug)`; `ci_telemetry`'s owner listings
+  with `reader_repo(slug)`; owner listings
   (`orgs/<o>/repos`, `users/<o>…` and their page links) are routed for the
   owner. The fleet store transport (`fleet_store::gh`) picks its own reader
   and never falls back to the writer: a rate-limited or refused reader is

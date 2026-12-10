@@ -78,8 +78,6 @@ pub const PROTECTION_READ_EFFECTIVE_RULES: ForgeOp =
     ForgeOp::inventoried("protection.read-effective-rules");
 /// Job logs, run artifacts and artifact downloads.
 pub const CI_RUN_LOGS_AND_ARTIFACTS: ForgeOp = ForgeOp::inventoried("ci.run-logs-and-artifacts");
-/// `GET orgs/{o}/repos` / `GET users/{u}/repos`.
-pub const REPO_LIST_FOR_OWNER: ForgeOp = ForgeOp::inventoried("repo.list-for-owner");
 /// `GET installation/repositories` — every repo a credential's App
 /// installation reaches (the W8 per-credential snapshot).
 pub const REPO_LIST_FOR_INSTALLATION: ForgeOp = ForgeOp::inventoried("repo.list-for-installation");
@@ -148,7 +146,6 @@ pub const ALL_INVENTORIED: &[ForgeOp] = &[
     PROTECTION_READ_EFFECTIVE_RULES,
     CI_RUN_LOGS_AND_ARTIFACTS,
     CI_RERUN,
-    REPO_LIST_FOR_OWNER,
     REPO_LIST_FOR_INSTALLATION,
     GIT_READ_OBJECTS,
     GIT_DEFAULT_BRANCH_HEADS,
