@@ -5,7 +5,7 @@ use super::{
     links::{heading_id, headings},
     FenceState,
 };
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -28,6 +28,55 @@ fn prompts() -> BTreeMap<String, String> {
 
 fn family(name: &str) -> &str {
     name.split('-').next().unwrap()
+}
+
+fn spliced_table_rows(body: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut in_table = false;
+    Parser::new_ext(body, Options::ENABLE_TABLES)
+        .into_offset_iter()
+        .filter_map(move |(event, span)| {
+            match event {
+                Event::Start(Tag::Table(_)) => in_table = true,
+                Event::End(TagEnd::Table) => in_table = false,
+                // A bold cell between two pipes belongs in a table, not in prose.
+                // Checking the parsed emphasis also skips inline and fenced code.
+                Event::Start(Tag::Strong)
+                    if !in_table
+                        && body[..span.start].ends_with(" | ")
+                        && body[span.end..].starts_with(" | ") =>
+                {
+                    return Some(body[..span.start].lines().count());
+                }
+                _ => {}
+            }
+            None
+        })
+}
+
+#[test]
+fn table_row_fragments_are_not_spliced_into_role_prose() {
+    let mut spliced = Vec::new();
+    for (name, body) in prompts() {
+        spliced.extend(spliced_table_rows(&body).map(|line| format!("{name}.md:{line}")));
+    }
+    assert!(spliced.is_empty(), "table row fragments in prose:\n{}", spliced.join("\n"));
+}
+
+#[test]
+fn spliced_table_row_audit_ignores_tables_and_code() {
+    let body = "First column | Second column | Third column
+--- | --- | ---
+Cell | **Other cell** | Last cell
+
+`Example | **label** | result`
+
+```text
+Example | **label** | result
+```
+
+5. Evaluate the PR. | **Full suite / build gate** | Forbidden.
+";
+    assert_eq!(spliced_table_rows(body).collect::<Vec<_>>(), [11]);
 }
 
 #[test]

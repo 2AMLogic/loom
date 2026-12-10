@@ -67,8 +67,8 @@ check_wait_output() {
 }
 
 check() {
-    local J="$1" D="$2" where="$3" detail="$4" red="$5"
-    for f in "$J" "$D" "$detail" "$red"; do
+    local J="$1" D="$2" where="$3" detail="$4" red="$5" evaluation="$6"
+    for f in "$J" "$D" "$detail" "$red" "$evaluation"; do
         [[ -f "$f" ]] || { echo -e "${RED}FAIL${NC}: missing $f" >&2; exit 1; }
     done
 
@@ -153,7 +153,7 @@ check() {
         && pass "$where judge: full-suite-only documented repo → verdict names the out-of-bounds documented command" \
         || fail "$where judge: full-suite-only documented repo → verdict names the out-of-bounds documented command"
     local fsrow
-    fsrow="$(grep -F '| **Full suite / build gate** |' "$J")"
+    fsrow="$(grep -E '^\| \*\*Full suite / build gate\*\* \|' "$evaluation")"
     grep -qF 'No-Checks PRs' <<< "$fsrow" \
         && pass "$where judge: Full-suite/build-gate row points -NONE at the no-checks fallback" \
         || fail "$where judge: Full-suite/build-gate row points -NONE at the no-checks fallback"
@@ -222,9 +222,11 @@ C="$REPO_ROOT/defaults/.claude/commands/loom"
 S="$REPO_ROOT/defaults/.agents/skills"
 WAIT_TMP="$(mktemp -d)" || exit 1
 trap 'rm -rf "$WAIT_TMP"' EXIT
-check "$C/judge.md" "$C/doctor.md" "commands" "$C/judge-ci-pending.md" "$C/judge-ci-red.md"
+check "$C/judge.md" "$C/doctor.md" "commands" "$C/judge-ci-pending.md" "$C/judge-ci-red.md" \
+    "$C/judge-evaluation.md"
 check "$S/loom-judge/SKILL.md" "$S/loom-doctor/SKILL.md" "skills" \
-    "$S/loom-judge/references/judge-ci-pending.md" "$S/loom-judge/references/judge-ci-red.md"
+    "$S/loom-judge/references/judge-ci-pending.md" "$S/loom-judge/references/judge-ci-red.md" \
+    "$S/loom-judge/references/judge-evaluation.md"
 
 echo ""
 echo "================================"

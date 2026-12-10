@@ -101,7 +101,7 @@ fi
    FILES=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename') || FILES=""
    ```
 4c. **Conflict-only re-evaluation**: if Doctor posted a trusted `<!-- loom:conflict-only -->` marker, apply [the conflict-only checks](./references/judge-reference.md#conflict-only-re-evaluation) against the reviewed head; otherwise do a full evaluation.
-5. **Access code & Evaluate**: check out `.loom/worktrees/pr-<N>` via `./.loom/scripts/pr-worktree.sh <N>` ([`judge-worktree.md`](./references/judge-worktree.md); verify `HEAD == $REVIEW_HEAD_SHA`), then check focus areas, TDD claims, and reconcile inline threads ([`judge-evaluation.md`](./references/judge-evaluation.md)). | **Full suite / build gate** | Forbidden (#11690) — except `No-Checks PRs` below (run documented targeted command).
+5. **Access code & Evaluate**: check out `.loom/worktrees/pr-<N>` via `./.loom/scripts/pr-worktree.sh <N>` ([`judge-worktree.md`](./references/judge-worktree.md); verify `HEAD == $REVIEW_HEAD_SHA`), then check focus areas, TDD claims, and reconcile inline threads ([`judge-evaluation.md`](./references/judge-evaluation.md)).
 5b. **Environment gap**: if the *environment* cannot run a command you need for a verdict, load [`judge-env-gap.md`](./references/judge-env-gap.md); this never relaxes approval.
 6. **Publish verdict** via Verdict-Time CAS Recheck + `post-verdict.sh`.
 ### Stale `loom:reviewing` Claim Check (Step 2)
