@@ -33,7 +33,7 @@ roles with no `runtimeRequirements`.
 - [Session containers (pointer only)](#session-containers-pointer-only)
 - [Hook settings ownership](#hook-settings-ownership)
 - [Fork mapping table](#fork-mapping-table)
-- [Prompt profiles, minimal role contracts, and the Freehand adapter (#17331)](#prompt-profiles-minimal-role-contracts-and-the-freehand-adapter-17331)
+- [Prompt profiles, minimal role contracts, and the Freehand adapter (#17331, #17334, #17339)](#prompt-profiles-minimal-role-contracts-and-the-freehand-adapter-17331-17334-17339)
 - [Non-goals](#non-goals)
 - [Related](#related)
 <!-- toc:end -->
@@ -3681,9 +3681,9 @@ collaboration:
 | #14 | Reusable CI role workflow (`loom-role.yml`) parameterized by runtime | Cross-cutting — the tier-2 CI gate every non-Claude adapter must pass | partially landed: Codex has its own `codex-adapter-smoke` leg in `ci.yml` (#4468); the parameterized reusable workflow is not adopted |
 | #59 | Finding: native Codex agents prohibited for Loom lifecycles | **6/7. Constraint** — encoded in the parity doc + capability matrix | **landed** — recorded as residual gap 9 in the parity doc; `codex.json` declares `subagents: "no"` |
 
-## Prompt profiles, minimal role contracts, and the Freehand adapter (#17331)
+## Prompt profiles, minimal role contracts, and the Freehand adapter (#17331, #17334, #17339)
 
-Frontier coding models can spend 50%–85% of their context and flat-rate subscription budget digesting multi-hundred-kilobyte procedural role prompts and unused built-in tool schemas before reading code ([`docs/research/scaffolding-ablation-2026-12.md`](https://github.com/2AMLogic/loom/blob/main/docs/research/scaffolding-ablation-2026-12.md)). Loom exposes a runtime-neutral **prompt profile** axis alongside the Microsoft Freehand adapter so repositories can dial down harness scaffolding without weakening Loom's mechanical invariants (`PreToolUse` guards, worktree isolation, CAS verdicts, and `merge-pr.sh`).
+Frontier coding models can spend 50%–95% of their context and flat-rate subscription budget digesting multi-hundred-kilobyte procedural role prompts and unused built-in tool schemas before reading code ([`docs/research/scaffolding-ablation-2026-12.md`](https://github.com/2AMLogic/loom/blob/main/docs/research/scaffolding-ablation-2026-12.md)). Loom exposes a runtime-neutral **prompt profile** axis alongside the Microsoft Freehand adapter so repositories can dial down harness scaffolding without weakening Loom's mechanical invariants (`PreToolUse` guards, worktree isolation, CAS verdicts, `step_dispatch` outcome-ledger accounting, and `merge-pr.sh`).
 
 ### `runtimes.promptProfile` and `runtimes.rolePromptProfiles`
 
@@ -3694,11 +3694,8 @@ Configure globally or per canonical role in `.loom/config.json` (or any higher c
   "runtimes": {
     "promptProfile": "auto",
     "rolePromptProfiles": {
-      "champion": "auto",
       "curator": "minimal",
-      "judge": "auto",
-      "builder": "auto",
-      "doctor": "auto"
+      "guide": "minimal"
     }
   }
 }
@@ -3706,15 +3703,17 @@ Configure globally or per canonical role in `.loom/config.json` (or any higher c
 
 Precedence: `LOOM_PROMPT_PROFILE` env > `runtimes.rolePromptProfiles.<role>` > `runtimes.promptProfile` > `"stock"` (default, zero-regression status quo).
 
-| Profile | Role prompt source | Claude Code (`spawn-claude.sh`) tool & prompt flags | Codex / Native (`pi`, `opencode`) / `freehand` |
+| Profile | Role prompt source | Claude Code (`spawn-claude.sh`) tool & prompt flags | Codex / Tier-3 (`spawn-generic.sh`, `agy`) / Native (`pi`, `opencode`) / `freehand` |
 |---------|--------------------|-----------------------------------------------------|-----------------------------------------------|
-| `"stock"` (default) | `defaults/roles/<role>.md` (`.loom/roles/<role>.md`) | Unchanged stock flags and slash-command expansion | Stock prompt expansion |
-| `"slim-tools"` | `defaults/roles/<role>.md` (stock role prompt preserved) | Pre-expands stock `/loom:<role>`, passes `--disable-slash-commands --strict-mcp-config --tools Bash,Read,Edit,Write,Grep,Glob` (~35%–46% context reduction from tool/slash pruning alone) | Stock prompt expansion |
-| `"minimal"` | `defaults/roles/minimal/<role>.md` (`.loom/roles/minimal/<role>.md`, `<2.3 KB` contract) | Pre-expands `/loom:<role>`, passes `--disable-slash-commands --strict-mcp-config --tools Bash,Read,Edit,Write,Grep,Glob` | Pre-expands minimal contract; injects repo guides (`AGENTS.md`, `CLAUDE.md`), deduplicating only identical/symlinked copies |
-| `"freehand"` | `defaults/roles/minimal/<role>.md` | Pre-expands `/loom:<role>`, passes `--disable-slash-commands --strict-mcp-config --tools Bash` + Freehand 7-line single-tool system prompt | Uses minimal contract (`freehand` runtime is natively `bash`-only) |
-| `"auto"` | `defaults/roles/minimal/<role>.md` | Routes **Frontier** models (`opus`, `fable`) to `"freehand"` (`Bash`-only) and **Executor** models (`sonnet`, `haiku`, `glm`, `flash`) to `"minimal"` (6 core tools), avoiding the sub-frontier `Bash`-only penalty | Resolves to `"minimal"` on Codex and native harnesses, `"freehand"` on `freehand` |
+| `"stock"` (default) | `defaults/roles/<role>.md` (`.loom/roles/<role>.md`) | Unchanged stock flags and slash-command expansion | Stock prompt expansion (`spawn-generic.sh` passes `/loom:<role>` through unchanged) |
+| `"slim-tools"` | `defaults/roles/<role>.md` (stock role prompt preserved) | Pre-expands stock `/loom:<role>` (with `100 KB` `MAX_ARG_STRLEN` ceiling guard), passes `--disable-slash-commands --strict-mcp-config --tools Bash,Read,Edit,Write,Grep,Glob` (~35%–46% context reduction from tool/slash pruning alone) | Stock prompt expansion |
+| `"minimal"` | `defaults/roles/minimal/<role>.md` (`.loom/roles/minimal/<role>.md`, `<3.5 KB` contract) | Pre-expands `/loom:<role>`, passes `--disable-slash-commands --strict-mcp-config --tools Bash,Read,Edit,Write,Grep,Glob` | Pre-expands minimal contract + `Time budget:` header across Codex, Tier-3 (`spawn-generic.sh` / `agy`), and native harnesses |
+| `"freehand"` | `defaults/roles/minimal/<role>.md` | Pre-expands `/loom:<role>`, passes `--disable-slash-commands --strict-mcp-config --tools Bash` + Freehand 7-line single-tool system prompt | Uses minimal contract (`freehand` runtime is natively `bash`-only; Codex & Tier-3 map `"freehand"` to `"minimal"`) |
+| `"auto"` | `defaults/roles/minimal/<role>.md` | Routes **Frontier** models (`opus`, `fable`, `astra`) to `"freehand"` (`Bash`-only) and **Executor** models (`sonnet`, `haiku`, `sol`, `glm`, `flash`, `neon`) to `"minimal"` (6 core tools), avoiding the sub-frontier `Bash`-only penalty | Resolves to `"minimal"` on Codex, Tier-3 (`spawn-generic.sh` / `agy`), and native harnesses; `"freehand"` on `freehand` |
 
-- **`/loom:sweep*` protection**: Orchestrator `/loom:sweep` invocations (case-insensitive) automatically remain on `"stock"` even when `promptProfile` is `"minimal"`, `"freehand"`, or `"auto"`, preserving `Task` subagent and slash-command capabilities. On hosts lacking `python3`, `expand-role-prompt.sh` logs a diagnostic warning and falls back to `"stock"` cleanly.
+- **Canonical Rust resolver & expander (`loom-daemon expand-prompt`, `#17339`)**: `loom-daemon expand-prompt resolve` and `loom-daemon expand-prompt expand` implement the single canonical prompt-profile resolution, model-tier routing, and shell-adapter `/loom:<role> [args]` expansion (without duplicating `CLAUDE.md` or appending native-only `loom_read`/`loom_bash` instructions). `defaults/scripts/lib/expand-role-prompt.sh` (`# requires-daemon: expand-prompt optional`) delegates to `loom-daemon expand-prompt` whenever a capable binary is available and retains a pure shell/python fallback for binary-less hermetic checkouts.
+- **`step_dispatch` outcome-ledger & targeted-gate parity (`#17339`)**: Every targeted minimal contract (`defaults/roles/minimal/{builder,judge,doctor,curator,champion}.md`) embeds both the live pre-claim gates (`forge check-claim`, `forge pr view`, `lease pr claim/release`) and the final-reply `LOOM_STEP_OUTCOME` / `CHAMPION-STEP` templates required by `loom-daemon::step_dispatch::outcome_ledger` (explicitly prohibiting `echo`/`printf` inside Bash tool calls per `#14841`).
+- **`/loom:sweep*` protection**: Orchestrator `/loom:sweep` invocations (case-insensitive) automatically remain on `"stock"` even when `promptProfile` is `"minimal"`, `"freehand"`, or `"auto"`, preserving `Task` subagent and slash-command capabilities. When neither `loom-daemon expand-prompt` nor `python3` is available, `expand-role-prompt.sh` logs a diagnostic warning and falls back to `"stock"` cleanly.
 - **Process reaper & live-claim parity**: Pre-expanded prompts retain the `#11863` `This session was invoked as \`/loom:<role> ...\`...` header/footer so `orphan_process_reaper.rs` and `live_claim.rs` recognize expanded processes by `cmdline`.
 - **Truthful wall-clock time-budget signals (`#17334`)**: `loom-daemon` exports `LOOM_STEP_STARTED_UTC`, `LOOM_STEP_TIMEOUT_SECS`, and `LOOM_STEP_DEADLINE_UTC` across `sweep_registry::spawn_process` and `role_runner::launch` (`launch_env::apply_time_budget_env`), and pre-expanded non-stock profiles inject a 1-line `Time budget: <Ns> hard timeout (started <UTC>, deadline <UTC>)` header so workers pace exploration and verification against their actual reaper ceiling.
 - **Non-blocking unattended friction telemetry (`#17334`)**: Workers can record recoverable harness or environment friction without parking an item under `loom:operator` via `loom-daemon report-friction record --category <missing-tool|guard-false-positive|prompt-gap|auth|timeout|forge|other> --summary "..." [--command "..."]`. Records are secret-redacted and appended (`0600`) to `.loom/state/harness-feedback.jsonl`; inspect them via `loom-daemon report-friction list --json` (or `jq -r '[.category, .role, .summary] | @tsv' .loom/state/harness-feedback.jsonl`).

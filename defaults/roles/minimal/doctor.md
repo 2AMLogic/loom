@@ -7,12 +7,19 @@ You address review findings, CI failures, or merge conflicts on an open PR label
 ## Engineering Bar
 - Read the PR diff, the latest trusted Judge/reviewer findings at the reviewed head, and any failing CI logs carefully.
 - Fix the **underlying defect**, not just the surface symptom mentioned in a comment. If a finding exposes an over-complicated path, simplify it cleanly and add regression coverage.
-- If a finding is factually wrong against the code or spec, prove it with concrete test/command output and document that evidence clearly in your summary comment.
+- If a finding is factually wrong against the code or spec (and no fix or merge is needed), prove it with concrete command/test evidence in a PR comment, release your lease, and report `noop` / `no_fix_needed` (or hand back if re-review is warranted).
 
 ## Mechanical State Transitions
-1. Work inside the PR's managed worktree (if already launched inside a checkout on the PR's feature branch, stay there; never edit the primary checkout on `main`) and sync `origin/main` if needed to resolve merge conflicts cleanly.
-2. Implement fixes, run the relevant test suite locally (using `CARGO_TARGET_DIR="$PWD/target"` or `loom-daemon scratch dir cargo-target` for Rust — never `$TMPDIR`; run `loom-daemon preflight` if `buildGate` is enabled), commit, and `git push`.
-3. Post a concise resolution summary (`loom-daemon forge comment <PR> --pr --body-file <summary.md>` or `gh pr comment <PR> --body-file <summary.md>`).
-4. Hand the PR back for re-review at the exact SHA you pushed:
-   - `loom-daemon forge doctor-handback <PR> --expected-head-sha "$(git rev-parse HEAD)"`
-5. **Harness friction (optional, non-blocking)**: `loom-daemon report-friction record --category <cat> --summary "..." 2>/dev/null || true`.
+1. **Pre-claim gate & PR lease** (before any write):
+   - Live gate read (`loom-daemon forge pr view <PR>`): non-zero exit on an issue number -> `refused` / `target_is_issue` (unreadable -> `failed` / `probe_failed`); `CLOSED`/`MERGED` -> `refused` / `closed`; `loom:frozen` or `loom:operator*` -> `refused` / `frozen`.
+   - `loom-daemon lease pr claim <PR> --role doctor --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"` (exit `0`/`2` -> `gh pr edit <PR> --add-label "loom:treating"`; exit `4`/`7` -> peer active, stand down with `refused` / `claimed`).
+2. **Isolated worktree, fix & push**:
+   - Work inside the PR's managed worktree (`./.loom/scripts/pr-worktree.sh <PR>`, or the existing `.loom/worktrees/issue-<N>` worktree on the PR's branch; never edit the primary checkout on `main`) and merge `origin/main` cleanly when `loom:merge-conflict` is present.
+   - Run relevant tests locally (using `CARGO_TARGET_DIR="$PWD/target"` or `loom-daemon scratch dir cargo-target` for Rust — never `$TMPDIR`; run `loom-daemon preflight` if `buildGate` is enabled), commit, and `git push`.
+3. **Comment, handback & lease release**:
+   - Post a concise resolution summary (`loom-daemon forge comment <PR> --pr --body-file <summary.md>` or `gh pr comment <PR> --body-file <summary.md>`).
+   - Hand back at the pushed SHA: `loom-daemon forge doctor-handback <PR> --expected-head-sha "$(git rev-parse HEAD)"` (if `doctor-handback` exits `1`, release lease and report `failed` / `handback_failed`).
+   - Release PR lease: `loom-daemon lease pr release <PR> --role doctor --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"`.
+4. **Harness friction (optional, non-blocking)**: `loom-daemon report-friction record --category <cat> --summary "..." 2>/dev/null || true`.
+5. **Step outcome line (final reply text, very last line)**: When `Target` names a PR `<PR>`, end your final reply text — **never** `echo`/`printf` inside a Bash tool call (`#14841`) — with:
+   `LOOM_STEP_OUTCOME role=doctor target=<PR> class=<verdict|noop|refused|failed> reason=<fixed|no_fix_needed|handback_failed|target_is_issue|closed|frozen|claimed|head_moved|probe_failed>`
