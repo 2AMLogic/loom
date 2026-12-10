@@ -1378,19 +1378,6 @@ pub(super) fn install_agent_skills(
     workspace_path: &Path,
     report: &mut InitReport,
 ) -> Result<(), String> {
-    install_agent_skills_where(defaults_path, workspace_path, report, &mut |_, _| true)
-}
-
-/// [`install_agent_skills`], for only the skills `usable` accepts. It is
-/// given each destination and its repo-relative name before anything is read
-/// or written there; a skill it rejects is not touched at all. The daemon
-/// resync uses it to step over a destination it cannot write (#10895).
-pub(super) fn install_agent_skills_where(
-    defaults_path: &Path,
-    workspace_path: &Path,
-    report: &mut InitReport,
-    usable: &mut dyn FnMut(&Path, &str) -> bool,
-) -> Result<(), String> {
     // Dogfood detection: `defaults/` sits directly under the target, i.e. this
     // install is writing into the Loom source repo itself. Deliberately a
     // path-shape test rather than a flag — the Rust scaffolding path has no
@@ -1409,16 +1396,44 @@ pub(super) fn install_agent_skills_where(
         }
     }
 
-    let skills = match crate::agent_skills::generate_all(defaults_path) {
-        Ok(skills) => skills,
-        // A defaults/ tree with no roles/ directory (or malformed role
-        // prompts) has nothing to install — soft no-op rather than failing
-        // the whole scaffolding pass over an optional surface.
-        Err(_) => return Ok(()),
+    let Some(skills) = generate_optional_agent_skills(defaults_path)? else {
+        return Ok(());
     };
+    install_agent_skills_where(defaults_path, workspace_path, &skills, report, &mut |_, _| true)
+}
 
+/// Legacy and partial defaults may omit the optional skill sources or their
+/// descriptions. A skill that renders but exceeds a size cap is a payload
+/// error and must be reported before any skills are written or retired.
+pub(super) fn generate_optional_agent_skills(
+    defaults_path: &Path,
+) -> Result<Option<Vec<crate::agent_skills::GeneratedSkill>>, String> {
+    use crate::agent_skills::{generate_all, GenerateError};
+
+    match generate_all(defaults_path) {
+        Ok(skills) => Ok(Some(skills)),
+        Err(err @ GenerateError::SizeLimitExceeded { .. }) => {
+            Err(format!("Failed to generate agent skills: {err}"))
+        }
+        Err(
+            GenerateError::RolesDirUnreadable(_)
+            | GenerateError::MissingSource { .. }
+            | GenerateError::MissingDescription { .. },
+        ) => Ok(None),
+    }
+}
+
+/// Install already generated skills, skipping destinations rejected by
+/// `usable`. Native resync uses this to handle odd destinations (#10895).
+pub(super) fn install_agent_skills_where(
+    defaults_path: &Path,
+    workspace_path: &Path,
+    skills: &[crate::agent_skills::GeneratedSkill],
+    report: &mut InitReport,
+    usable: &mut dyn FnMut(&Path, &str) -> bool,
+) -> Result<(), String> {
     let out_root = defaults_path.join(".agents").join("skills");
-    for skill in &skills {
+    for skill in skills {
         let Ok(rel) = skill.out_path.strip_prefix(&out_root) else {
             continue;
         };

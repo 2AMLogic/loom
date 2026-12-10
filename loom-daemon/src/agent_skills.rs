@@ -39,6 +39,9 @@ mod prompt_audit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 /// The line every generated file carries as its ownership signal (`SKILL.md`
 /// immediately after YAML frontmatter; `references/*.md` on line 1).
@@ -473,17 +476,20 @@ fn rewrite_prose_line(
     rewrite_slash_commands(&s, top_level)
 }
 
-/// Rewrite `/loom:<name>` -> `/loom-<name>` when `<name>` is in `top_level`
-/// and the match ends at a token boundary (not followed by `[a-z0-9_-]`).
+/// Rewrite native skill invocations while preserving the literal commands
+/// passed in Claude's `-p` / `--print` prompt argument.
 fn rewrite_slash_commands(input: &str, top_level: &BTreeSet<String>) -> String {
     const PREFIX: &str = "/loom:";
+    static PRINT_PROMPT_PREFIX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?:^|[\s`])(?:-p|--print)(?:[ \t]+|=)["']?$"#).unwrap());
     if !input.contains(PREFIX) {
         return input.to_string();
     }
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(idx) = rest.find(PREFIX) {
-        out.push_str(&rest[..idx]);
+        let before = &rest[..idx];
+        out.push_str(before);
         let after = &rest[idx + PREFIX.len()..];
         let name_len = after
             .bytes()
@@ -494,8 +500,12 @@ fn rewrite_slash_commands(input: &str, top_level: &BTreeSet<String>) -> String {
         let at_boundary = !matches!(next_byte, Some(b'_' | b'A'..=b'Z'));
         // Preserve the verbatim cross-runtime ownership sentence (`This /loom:sweep pre-flighted #...`, #11863).
         let is_verbatim_sweep_proof =
-            rest[..idx].ends_with("This ") && after.starts_with("sweep pre-flighted");
-        if name_len > 0 && at_boundary && !is_verbatim_sweep_proof && top_level.contains(candidate)
+            before.ends_with("This ") && after.starts_with("sweep pre-flighted");
+        if name_len > 0
+            && at_boundary
+            && top_level.contains(candidate)
+            && !is_verbatim_sweep_proof
+            && !PRINT_PROMPT_PREFIX.is_match(before)
         {
             out.push_str("/loom-");
             out.push_str(candidate);
@@ -1339,6 +1349,34 @@ mod tests {
         assert_eq!(
             got,
             "Run /loom-sweep 42 and /loom-builder, keep loom:issue/loom:building intact."
+        );
+    }
+
+    #[test]
+    fn rendering_keeps_claude_child_invocations_in_prose_and_shell_fences() {
+        let source = r#"Run `/loom:sweep 42`, or launch `claude -p "/loom:sweep 42"`.
+
+```bash
+claude --print '/loom:sweep 42'
+# Child prompt argument: -p "/loom:sweep 42 --claim-owned 42"
+```
+
+```text
+/loom:sweep 42
+```
+"#;
+        let rendered = rewrite_content_for_skill(
+            source,
+            OutputLocation::Reference { owner: "sweep" },
+            &BTreeSet::from(["sweep".to_string()]),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(
+            rendered,
+            source
+                .replace("Run `/loom:sweep", "Run `/loom-sweep")
+                .replace("\n/loom:sweep 42\n", "\n/loom-sweep 42\n")
         );
     }
 

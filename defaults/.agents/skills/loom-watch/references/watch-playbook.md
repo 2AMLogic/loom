@@ -199,7 +199,7 @@ re-arm. Context cost per tick is one probe plus one line.
 > backgrounded session that will not suspend. If that is not true (an
 > interactive laptop session that may sleep, lock, or be closed), prefer mode C
 > instead: a scheduler-driven headless single tick (`cron` →
-> `claude -p "/loom-watch --max-ticks 1"`), so each tick is dispatched fresh by
+> `claude -p "/loom:watch --max-ticks 1"`), so each tick is dispatched fresh by
 > something that does not depend on a session staying alive. Say which mode was
 > chosen, and why, in the tick-0 plan.
 >

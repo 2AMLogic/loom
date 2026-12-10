@@ -169,10 +169,10 @@
 # Mode B confirmation gate (no one to answer the prompt); the pre-approval
 # still prints the full resolved candidate set, overlap/operator-gate
 # advisories, and orphan-claim recovery status before proceeding.
-claude -p "/loom-sweep all loom:curated issues --yes" --dangerously-skip-permissions
+claude -p "/loom:sweep all loom:curated issues --yes" --dangerously-skip-permissions
 
 # Same idea for a Mode C NL description:
-claude -p "/loom-sweep all loom:review-requested PRs --yes" --dangerously-skip-permissions
+claude -p "/loom:sweep all loom:review-requested PRs --yes" --dangerously-skip-permissions
 
 # --dry-run wins over --yes with no special handling: prints the plan and
 # EXITs before the confirmation gate is ever reached.

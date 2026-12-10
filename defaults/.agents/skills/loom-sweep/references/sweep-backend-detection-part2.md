@@ -240,7 +240,7 @@ mcp__loom__dispatch_sweep(kind={"Issue": N}, depends_on=<parent>, workspace_root
 
 This is purely "start populating a parameter that already exists" — the daemon and the `mcp__loom__dispatch_sweep` schema already accept `depends_on` (#3729/#3742), forwarding it to the child as `--depends-on <parent>`, so there is **no daemon-side code change**. Candidates with no detected edge dispatch exactly as today (no `depends_on` argument). To respect the parent-before-child topological ordering on the daemon path, dispatch the reordered candidate list in order (a parent stacked-before its child is dispatched first so its `feature/issue-<parent>` branch exists when the child's Builder resolves the base).
 
-The daemon enqueues the sweep, returns a sweep ID, and the skill logs the dispatch (`Dispatched sweep <sweep-id> for issue #N to daemon`). The daemon's spawn-time logic picks an OAuth token from the rotation pool, detaches a `claude -p "/loom-sweep N"` child, and runs the sweep in that child's session — completely independent of this orchestrator session.
+The daemon enqueues the sweep, returns a sweep ID, and the skill logs the dispatch (`Dispatched sweep <sweep-id> for issue #N to daemon`). The daemon's spawn-time logic picks an OAuth token from the rotation pool, detaches a `claude -p "/loom:sweep N"` child, and runs the sweep in that child's session — completely independent of this orchestrator session.
 
 **Safe burst dispatch (Issue #6592).** Candidate bursts in the 10-15 range are the designed usage of this path (the daemon targets 10-way dispatch concurrency), and issuing the `dispatch_sweep` calls for a candidate set concurrently — in one tool block, rather than one-at-a-time — is intentional and supported: the daemon's IPC handler processes the guard-chain + spawn for each request under a brief lock hold and runs the multi-second account-selection poll **off** the shared registry mutex (`dispatch_sweep_nonblocking` in `loom-daemon/src/ipc.rs`), so a burst's acks no longer serialize behind each other and stay well under the client's 30s deadline. Two things to keep in mind regardless:
 
@@ -360,7 +360,7 @@ These are the AC #3 and AC #4 contracts, written for the operator.
 #   therefore reachable BY CONSTRUCTION — but this child must NOT re-dispatch.
 
 # (the daemon internally runs, for the issue it claimed:)
-#   LOOM_SWEEP_CLAIM_OWNED=123 claude -p "/loom-sweep 123 --claim-owned 123" --dangerously-skip-permissions
+#   LOOM_SWEEP_CLAIM_OWNED=123 claude -p "/loom:sweep 123 --claim-owned 123" --dangerously-skip-permissions
 
 # Expected:
 #   1. Stage -1 sees LOOM_SWEEP_CLAIM_OWNED is set → PROBE_DAEMON skipped entirely

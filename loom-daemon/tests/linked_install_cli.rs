@@ -283,6 +283,39 @@ fn copied_skill_handoff_and_workspace_documentation() {
     assert_installed_skill_paths(&fx.consumer, ".agents/skills");
 }
 
+#[test]
+fn copy_install_reports_an_oversized_skill_without_installing_a_partial_set() {
+    let fx = Scratch::new();
+    let defaults = fx.tmp.path().join("defaults");
+    let roles = defaults.join("roles");
+    let commands = defaults.join(".claude/commands/loom");
+    fs::create_dir_all(&roles).unwrap();
+    fs::create_dir_all(&commands).unwrap();
+    fs::write(roles.join("builder.md"), "placeholder").unwrap();
+    fs::write(roles.join("judge.md"), "placeholder").unwrap();
+    fs::write(commands.join("builder.md"), "# Builder\n\nBuild issues.\n").unwrap();
+    fs::write(
+        commands.join("judge.md"),
+        format!(
+            "# Judge\n\nReview changes.\n\n{}\n",
+            "x".repeat(loom_daemon::agent_skills::MAX_SKILL_BYTES)
+        ),
+    )
+    .unwrap();
+
+    let out = fx.daemon(&[
+        "init",
+        "--defaults",
+        defaults.to_str().unwrap(),
+        fx.consumer.to_str().unwrap(),
+    ]);
+    let result = Scratch::text(&out);
+    assert!(!out.status.success(), "{result}");
+    assert!(result.contains("loom-judge/SKILL.md exceeds size limit"), "{result}");
+    assert!(!fx.consumer.join(".agents/skills").exists());
+    assert!(!fx.consumer.join(".loom/install-metadata.json").exists());
+}
+
 /// The whole flow, once, in the order an operator runs it.
 #[test]
 fn linked_install_through_the_binary() {
