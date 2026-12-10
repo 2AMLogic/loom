@@ -885,8 +885,11 @@ fn is_plan_stamp_line(line: &str) -> bool {
 }
 
 /// Drop line 1 when it is the `_Generated: ...` stamp (#13909 / #15220).
+/// Shared with the `written` receipt's hash derivation
+/// ([`super::guide_work_plan::written_render_hash`], #17358), so the
+/// producer and this check strip the same line.
 #[must_use]
-fn strip_plan_stamp(region: &[String]) -> &[String] {
+pub(super) fn strip_plan_stamp(region: &[String]) -> &[String] {
     match region.first() {
         Some(first) if is_plan_stamp_line(first) => &region[1..],
         _ => region,

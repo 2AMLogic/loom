@@ -97,6 +97,14 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// `defaults/scripts/lib/sandbox-wrap.sh` calls `sandbox exec` (#17185) when
 /// the opt-in sweep sandbox is on. Its floor is 0.20.109, the first release
 /// cut after that verb merged (v0.20.108 and earlier lack it).
+/// The Guide role's Step 3 depends on a changed contract of two `guide`
+/// verbs (#17358): `work-plan-splice` records the `written` receipt with a
+/// render hash it derives from the plan body it wrote, and
+/// `work-plan-receipt record` refuses that outcome. A daemon of 0.20.121 or
+/// older splices and records nothing, so the prompt that no longer records
+/// `written` itself leaves a changed region unreceipted and Step 5 fails it
+/// closed (#16079). Its floor is 0.20.122 (`VERSION` + 1, #14985), the
+/// release this change ships as.
 ///
 /// `resync-installed.sh` moves custom roles to `.loom-project/roles/`
 /// (#16396). Daemon 0.20.93 is the first that reads the prompt and its
@@ -107,7 +115,7 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.118";
+pub const REQUIRES_DAEMON: &str = "0.20.122";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.

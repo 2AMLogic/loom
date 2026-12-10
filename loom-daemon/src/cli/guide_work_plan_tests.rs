@@ -1,9 +1,14 @@
 //! Tests for `loom-daemon guide work-plan-receipt|work-plan-splice`
-//! (issue #15219).
+//! (issue #15219), and for the `written` receipt the splice owns
+//! (issue #17358).
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::cli::guide_docs_pr::{read_work_plan_receipt, render_pr_body};
 
 fn wt() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
@@ -22,7 +27,7 @@ const MARKED_PLAN: &str = "head\n\
 #[test]
 fn record_read_round_trip() {
     let dir = wt();
-    record_receipt(dir.path(), "written", "6c47a827e98f").unwrap();
+    record_written_receipt(dir.path(), "6c47a827e98f").unwrap();
     assert_eq!(read(dir.path(), RECEIPT_FILE), "receipt=written\nrender_hash=6c47a827e98f\n");
     assert_eq!(read_field(dir.path(), "receipt").unwrap().as_deref(), Some("written"));
     assert_eq!(read_field(dir.path(), "render_hash").unwrap().as_deref(), Some("6c47a827e98f"));
@@ -50,7 +55,7 @@ fn record_replaces_previous_content() {
 #[test]
 fn reset_removes_and_is_idempotent() {
     let dir = wt();
-    record_receipt(dir.path(), "written", "h").unwrap();
+    record_written_receipt(dir.path(), "h").unwrap();
     reset_receipt(dir.path()).unwrap();
     assert!(!dir.path().join(RECEIPT_FILE).exists());
     // A second reset (no file) is success, like `rm -f`.
@@ -61,7 +66,7 @@ fn reset_removes_and_is_idempotent() {
 fn read_missing_file_or_key_prints_none() {
     let dir = wt();
     assert!(read_field(dir.path(), "receipt").unwrap().is_none());
-    record_receipt(dir.path(), "written", "h").unwrap();
+    record_written_receipt(dir.path(), "h").unwrap();
     assert!(read_field(dir.path(), "nosuchkey").unwrap().is_none());
 }
 
@@ -129,12 +134,17 @@ fn splice_leaves_no_scratch_behind() {
         .filter(|e| e.file_name().to_string_lossy().starts_with("guide-plan."))
         .collect();
     assert_eq!(before.len(), after.len(), "no guide-plan.* scratch left behind");
-    let names: Vec<String> = fs::read_dir(dir.path())
+    let mut names: Vec<String> = fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names, vec!["WORK_PLAN.md".to_string()], "worktree holds only the plan");
+    names.sort();
+    assert_eq!(
+        names,
+        vec![RECEIPT_FILE.to_string(), "WORK_PLAN.md".to_string()],
+        "worktree holds only the plan and the receipt the verb owns"
+    );
 }
 
 #[test]
@@ -210,4 +220,194 @@ fn receipt_file_name_is_the_documented_one() {
     assert_eq!(RECEIPT_FILE, ".loom-work-plan-receipt");
     assert_eq!(BODY_START, "<!-- guide:plan-body:start -->");
     assert_eq!(BODY_END, "<!-- guide:plan-body:end -->");
+}
+
+// ---------------------------------------------------------------------------
+// The `written` receipt belongs to the splice (#17358)
+// ---------------------------------------------------------------------------
+
+const STAMP: &str = "_Generated: 2026-12-10T09:00:00Z (snapshot; compare against live labels)_";
+const OTHER_STAMP: &str =
+    "_Generated: 2026-12-11T00:00:00Z (snapshot; compare against live labels)_";
+const REGION_BODY: &str = "## Ready\n\n- **#1**: First\n- **#2**: Second";
+
+/// `printf '%s\n' "$1" | sha256sum | cut -c1-12`: the #15220 gate's
+/// arithmetic, computed without the code under test.
+fn gate_hash(text: &str) -> String {
+    let mut digest = hex::encode(Sha256::digest(format!("{text}\n").as_bytes()));
+    digest.truncate(12);
+    digest
+}
+
+fn stamped_region(stamp: &str) -> String {
+    format!("{stamp}\n{REGION_BODY}\n")
+}
+
+fn committed_plan(stamp: &str, body: &str) -> String {
+    format!("# Work Plan\n\n{BODY_START}\n{stamp}\n{body}\n{BODY_END}\n\nFooter.\n")
+}
+
+fn running_as_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[test]
+fn written_render_hash_is_the_stamp_free_sha256_prefix_the_gate_recomputes() {
+    let plan = committed_plan(STAMP, REGION_BODY);
+    let hash = written_render_hash(&plan).unwrap();
+    assert_eq!(hash, gate_hash(REGION_BODY));
+    assert_eq!(hash, "acee8c26a3e6", "pinned: another digest or length cannot pass");
+    assert_ne!(hash, gate_hash(&format!("{STAMP}\n{REGION_BODY}")));
+
+    // A pre-#13909 region carries no stamp and hashes as its bare body.
+    let legacy = format!("# Work Plan\n\n{BODY_START}\n{REGION_BODY}\n{BODY_END}\n");
+    assert_eq!(written_render_hash(&legacy).unwrap(), hash);
+}
+
+#[test]
+fn written_render_hash_keeps_interior_blank_lines_and_trims_trailing_ones() {
+    let interior = committed_plan(STAMP, "A\n\nB");
+    assert_eq!(written_render_hash(&interior).unwrap(), gate_hash("A\n\nB"));
+    assert_ne!(written_render_hash(&interior).unwrap(), gate_hash("A\nB"));
+
+    let trailing = format!("# Work Plan\n\n{BODY_START}\n{STAMP}\nA\nB\n\n\n{BODY_END}\n");
+    assert_eq!(written_render_hash(&trailing).unwrap(), gate_hash("A\nB"));
+
+    let empty = format!("# Work Plan\n\n{BODY_START}\n{STAMP}\n{BODY_END}\n");
+    assert_eq!(written_render_hash(&empty).unwrap(), gate_hash(""));
+}
+
+#[test]
+fn written_render_hash_refuses_a_region_the_gate_cannot_read() {
+    for plan in [
+        "no markers\n".to_string(),
+        format!("head\n{BODY_END}\nmid\n{BODY_START}\ntail\n"),
+        format!("head {BODY_START}\n{BODY_END}\n"),
+        format!("{BODY_START}\n{BODY_START}\n{BODY_END}\n"),
+    ] {
+        let err = written_render_hash(&plan).unwrap_err().to_string();
+        assert!(err.contains("cannot derive"), "{plan:?}: {err}");
+    }
+}
+
+#[test]
+fn splice_records_the_stamp_free_hash_of_the_body_it_wrote() {
+    let dir = wt();
+    fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
+    let derived = splice_file(dir.path(), &stamped_region(STAMP)).unwrap();
+
+    let stamp_free = gate_hash(REGION_BODY);
+    let stamped = gate_hash(&format!("{STAMP}\n{REGION_BODY}"));
+    assert_ne!(stamp_free, stamped, "fixture: the stamp must change the hash");
+    assert_eq!(derived, stamp_free);
+    assert_eq!(
+        read(dir.path(), RECEIPT_FILE),
+        format!("receipt=written\nrender_hash={stamp_free}\n")
+    );
+
+    // What Step 5's PR-body formatter consumes.
+    let receipt = read_work_plan_receipt(dir.path()).unwrap();
+    assert_eq!(receipt.outcome, "written");
+    assert_eq!(receipt.render_hash.as_deref(), Some(stamp_free.as_str()));
+    let pr_body = render_pr_body(Some(&receipt), "2026-12-10T09:00:00Z");
+    assert!(pr_body.contains(&format!(
+        "- **WORK_PLAN check**: written (render-hash {stamp_free}, 2026-12-10T09:00:00Z)"
+    )));
+    assert!(!pr_body.contains(&stamped), "{pr_body}");
+}
+
+#[test]
+fn identical_bodies_with_different_stamps_yield_one_written_hash() {
+    let dir = wt();
+    fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
+    let first = splice_file(dir.path(), &stamped_region(STAMP)).unwrap();
+    let second = splice_file(dir.path(), &stamped_region(OTHER_STAMP)).unwrap();
+    assert_eq!(first, second);
+    let plan = read(dir.path(), PLAN_FILE);
+    assert!(plan.contains(OTHER_STAMP) && !plan.contains(STAMP), "the stamp was rewritten");
+}
+
+#[test]
+fn a_refused_splice_leaves_no_written_receipt_behind() {
+    let dir = wt();
+    // An earlier call's receipt: a later refusal must not leave it to be
+    // read as the refused call's outcome.
+    fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
+    splice_file(dir.path(), &stamped_region(STAMP)).unwrap();
+    assert!(dir.path().join(RECEIPT_FILE).exists());
+
+    for plan in [
+        "no markers at all\n",
+        "start only\n<!-- guide:plan-body:start -->\n",
+    ] {
+        fs::write(dir.path().join(PLAN_FILE), plan).unwrap();
+        assert!(splice_file(dir.path(), "X").is_err(), "refused for {plan:?}");
+        assert_eq!(read(dir.path(), PLAN_FILE), plan, "file untouched");
+        assert!(!dir.path().join(RECEIPT_FILE).exists(), "no receipt survives {plan:?}");
+    }
+}
+
+#[test]
+fn a_splice_whose_hash_cannot_be_derived_writes_nothing_and_publishes_no_written() {
+    let dir = wt();
+    fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
+    splice_file(dir.path(), &stamped_region(STAMP)).unwrap();
+
+    // End before start. The text splice alone accepts this plan and would
+    // drop everything after the start marker; the #15220 gate cannot read
+    // such a region, so it has no hash to receipt.
+    let unordered = format!("head\n{BODY_END}\nmid\n{BODY_START}\ntail\n");
+    assert!(splice_text(&unordered, "NEW").is_ok(), "fixture: the text splice accepts it");
+    fs::write(dir.path().join(PLAN_FILE), &unordered).unwrap();
+    let err = splice_file(dir.path(), "NEW").unwrap_err().to_string();
+    assert!(err.contains("cannot derive"), "{err}");
+    assert_eq!(read(dir.path(), PLAN_FILE), unordered, "file untouched");
+    assert!(!dir.path().join(RECEIPT_FILE).exists(), "the earlier receipt is gone too");
+}
+
+#[test]
+fn a_splice_that_cannot_write_the_plan_publishes_no_written_receipt() {
+    if running_as_root() {
+        return;
+    }
+    let dir = wt();
+    fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+    let result = splice_file(dir.path(), &stamped_region(STAMP));
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(result.is_err());
+    assert_eq!(read(dir.path(), PLAN_FILE), MARKED_PLAN, "file untouched");
+    assert!(!dir.path().join(RECEIPT_FILE).exists());
+}
+
+#[test]
+fn record_refuses_a_caller_supplied_written_receipt() {
+    // A hash of the STAMPED region is what a tick published. It is
+    // syntactically valid, so the outcome is refused outright rather than
+    // the hash validated.
+    let stamped = gate_hash(&format!("{STAMP}\n{REGION_BODY}"));
+    let fresh = wt();
+    let err = record_receipt(fresh.path(), WRITTEN, &stamped)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("work-plan-splice"), "{err}");
+    assert!(!fresh.path().join(RECEIPT_FILE).exists(), "nothing was published");
+
+    // A receipt the splice derived survives the refusal: an older role
+    // prompt still calls `record` after a successful splice.
+    let dir = wt();
+    fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
+    let derived = splice_file(dir.path(), &stamped_region(STAMP)).unwrap();
+    assert!(record_receipt(dir.path(), "written", &stamped).is_err());
+    assert_eq!(read_field(dir.path(), "receipt").unwrap().as_deref(), Some(WRITTEN));
+    assert_eq!(
+        read_field(dir.path(), "render_hash").unwrap().as_deref(),
+        Some(derived.as_str())
+    );
+
+    // Every other classification is still the caller's to record.
+    record_receipt(dir.path(), "current", &stamped).unwrap();
+    assert_eq!(read_field(dir.path(), "receipt").unwrap().as_deref(), Some("current"));
 }

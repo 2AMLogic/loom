@@ -88,8 +88,11 @@
   machine-recorded `WORK_PLAN check:` receipt line** (#14204) —
   `update_work_plan()` (Step 3) classifies its own outcome into
   `WORK_PLAN_RECEIPT` (written / current / debounced / provenance-refused /
-  write-failed) and hashes the rendered body into `WORK_PLAN_RENDER_HASH`;
-  mirrors both into `$DOCS_WT/.loom-work-plan-receipt` (#14259) so a Step 3 /
+  write-failed); for a written plan the splice verb records `written` with
+  the hash it derives from the body it wrote (#17358), and for every other
+  outcome the prompt hashes the rendered body into
+  `WORK_PLAN_RENDER_HASH` and records it through the verb;
+  both land in `$DOCS_WT/.loom-work-plan-receipt` (#14259) so a Step 3 /
   Step 5 split across shell invocations still renders them; Step 5 renders
   those verbatim. Never free-text a claim like "WORK_PLAN.md is
   unchanged/current" anywhere else in the body, and never reintroduce a fixed
