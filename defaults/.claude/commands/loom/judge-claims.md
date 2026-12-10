@@ -71,7 +71,7 @@ with that marker so the next pass can see you are alive. The script prints the
 marker for the live claim, so you never hand-assemble it:
 
 ```bash
-gh pr comment $N --body "Judge: running scoped checks (step 7) — review in progress.
+gh pr comment $N --body "Judge: running scoped checks (step 5) — review in progress.
 $(./.loom/scripts/claim-staleness.sh marker --number "$N" --label loom:reviewing)"
 ```
 
@@ -159,7 +159,7 @@ section](https://github.com/2AMLogic/loom/blob/main/defaults/docs/daemon-referen
 
 **Applies everywhere a Judge claims a PR from a multi-PR pass** — not just
 this single-PR narrative. This same check-then-claim rule governs the batch
-loop in "Autonomous mode (configured with targetInterval)" under [Completion](judge.md#completion), and any cron-invoked pass over `loom:review-requested` PRs: a
+loop in "Autonomous mode (configured with targetInterval)" under [Completion](judge-evaluation.md#completion), and any cron-invoked pass over `loom:review-requested` PRs: a
 cron-invoked Judge and a `/loom:sweep`-dispatched Judge must apply the
 identical rule so neither stomps the other's fresh claim nor stalls behind a
 dead one.

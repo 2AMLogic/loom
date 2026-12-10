@@ -110,7 +110,12 @@ call_site_count() {
 echo "Testing version-check-gate.sh call-site wiring across every direct rebase+push recipe (#7168, #7171, #7341)..."
 echo ""
 
-DOCTOR_MD="$DEFAULTS_DIR/.claude/commands/loom/doctor.md"
+GATE_BUNDLES="$(mktemp -d)"
+trap 'rm -rf "$GATE_BUNDLES"' EXIT
+cat "$DEFAULTS_DIR/.claude/commands/loom/doctor.md" \
+    "$DEFAULTS_DIR/.claude/commands/loom/doctor-finding-work.md" \
+    "$DEFAULTS_DIR/.claude/commands/loom/doctor-reference.md" > "$GATE_BUNDLES/doctor.md"
+DOCTOR_MD="$GATE_BUNDLES/doctor.md"
 # #13957 split judge.md into an always-read core plus on-demand sub-skills.
 # Judge's two direct rebase+push recipes are trigger-gated (DIRTY only) and now
 # ship in judge-merge-conflicts.md, so that is the file whose call sites are
@@ -173,7 +178,7 @@ OTHER_PRS_SECTION="$(awk '
 ' "$DOCTOR_MD")"
 OTHER_PRS_MSG="doctor.md's unlabeled conflict path delegates to the gated 'PR Has Merge Conflicts' recipe and never pushes directly (#10771)"
 if [[ "$OTHER_PRS_SECTION" == *"gh pr view \"\$UNLABELED_PR\" --json mergeable"* &&
-      "$OTHER_PRS_SECTION" == *'[PR Has Merge Conflicts](#pr-has-merge-conflicts)'* &&
+      "$OTHER_PRS_SECTION" == *'[PR Has Merge Conflicts](doctor.md#pr-has-merge-conflicts)'* &&
       "$OTHER_PRS_SECTION" != *"git push"* ]]; then
   TESTS_RUN=$((TESTS_RUN + 1)); TESTS_PASSED=$((TESTS_PASSED + 1)); echo -e "  ${GREEN}PASS${NC}: $OTHER_PRS_MSG"
 else

@@ -17,18 +17,13 @@ On-demand sub-skill of `judge.md` (split out in issue #13957): the core workflow
 
 ### Attended foreground wait
 
-Use this wait only for an attended single-PR review with no `step-judge-*` sweep ID.
+Use this wait only for an attended single-PR review with no `step-judge-*` sweep ID (#14804: a daemon step never waits out CI; it has a step budget).
 
 ```bash
-err="$(mktemp)"; out="$(loom-daemon forge wait-checks <PR_NUMBER> --timeout 1800 --settle-red 2>"$err")"; first="${out%%$'\n'*}"
-case "$first" in
-  LOOM-CHECKS-GREEN*|LOOM-CHECKS-NONE*) ;;   # settled green (-NONE = no checks: "No-Checks PRs" — run the documented test command yourself)
-  LOOM-CHECKS-RED*) cat "$err" ;;            # <name>\t<url>\t<run_id>; "When CI Fails"
-  LOOM-CHECKS-HEAD-MOVED*) ;;   # hand back for review of the new head
-  LOOM-CHECKS-TIMEOUT*|LOOM-CHECKS-ERROR*) ;;   # unsettled: hand back as described below
-  *) gh pr checks <PR_NUMBER> ;;             # no sentinel (older binary / Gitea): one snapshot, no loop
-esac
+loom-daemon forge wait-checks <PR_NUMBER> --timeout 1800 --settle-red
 ```
+
+Keep stdout and stderr visible in the tool result. Follow [How to Check CI Status](judge.md#how-to-check-ci-status) using the first stdout line, including after an `agy` wakeup. For RED, the failing-job details are on stderr.
 
 **Hand back when the head moves or the bounded wait ends with CI still
 pending.** If you report the result in a note, include `<!-- loom:judge-note -->`

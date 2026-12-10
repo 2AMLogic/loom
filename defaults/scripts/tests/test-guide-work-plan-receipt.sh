@@ -368,10 +368,13 @@ echo "Test 7: the loom-guide SKILL.md mirror carries the receipt contract"
 # Same installed-first resolution as guide.md above: the skill mirror ships
 # under defaults/, and a consumer repo's installed copy (if it has one) sits
 # at .agents/skills/. Neither layout present -> nothing to assert here.
-if [[ -f "$REPO_ROOT/.agents/skills/loom-guide-documents/SKILL.md" ]]; then
-    SKILL_MD="$REPO_ROOT/.agents/skills/loom-guide-documents/SKILL.md"
-elif [[ -f "$REPO_ROOT/defaults/.agents/skills/loom-guide-documents/SKILL.md" ]]; then
-    SKILL_MD="$REPO_ROOT/defaults/.agents/skills/loom-guide-documents/SKILL.md"
+SKILL_MD_TMP=""
+if [[ -f "$REPO_ROOT/.agents/skills/loom-guide/references/guide-documents.md" ]]; then
+    SKILL_MD_TMP="$(mktemp)"; cat "$REPO_ROOT/.agents/skills/loom-guide/references"/guide-documents*.md > "$SKILL_MD_TMP"
+    SKILL_MD="$SKILL_MD_TMP"
+elif [[ -f "$REPO_ROOT/defaults/.agents/skills/loom-guide/references/guide-documents.md" ]]; then
+    SKILL_MD_TMP="$(mktemp)"; cat "$REPO_ROOT/defaults/.agents/skills/loom-guide/references"/guide-documents*.md > "$SKILL_MD_TMP"
+    SKILL_MD="$SKILL_MD_TMP"
 else
     echo "SKIP: no loom-guide SKILL.md mirror in this layout" >&2
     SKILL_MD=""
@@ -385,6 +388,7 @@ if [[ -n "$SKILL_MD" ]]; then
         "the generated SKILL.md mirror carries the Step 5 verb call (#15851)"
     assert_doc_lacks "$SKILL_MD" 'create_docs_pr() {' \
         "the generated SKILL.md mirror no longer carries the inline function"
+    rm -f "$SKILL_MD_TMP"
 fi
 
 # ---------------------------------------------------------------------------

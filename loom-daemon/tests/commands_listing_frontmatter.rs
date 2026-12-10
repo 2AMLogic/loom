@@ -58,7 +58,6 @@ const ENTRY_POINTS: &[&str] = &[
     "loom",
     "star",
     "sweep",
-    "sweep-arguments",
     "watch",
 ];
 
@@ -72,6 +71,7 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     "architect-reference",
     "champion-reference",
     "ci-refusals-reference",
+    "doctor-reference",
     "guide-documents",
     "hermit-patterns",
     "judge-docs-only-fast-path",
@@ -80,6 +80,8 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     // builder sub-docs
     "builder-complexity",
     "builder-pr",
+    "builder-pr-checks",
+    "builder-workflow",
     "builder-worktree",
     // champion-* helpers (everything but `champion` itself)
     "champion-common",
@@ -97,11 +99,24 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     "champion-ratification-hold",
     "champion-targeted",
     // curator helpers
+    "curator-activities",
+    "curator-dependencies",
     "curator-estimate",
+    "curator-finding-work",
     "curator-rate-budget",
-    // judge-* on-demand sub-skills (#13957; everything but `judge` itself —
-    // `judge-reference` and `judge-ci-red` are listed in their own groups)
+    // doctor helpers
+    "doctor-finding-work",
+    "doctor-resync-gate",
+    "doctor-worktree",
+    // guide helpers
+    "guide-orphans",
+    "guide-unblocking",
+    "guide-unblocking-pr",
+    // hermit helpers
+    "hermit-templates",
+    // judge helpers
     "judge-ci-pending",
+    "judge-ci-red",
     "judge-claims",
     "judge-env-gap",
     "judge-fallback",
@@ -110,8 +125,12 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     "judge-review-reconciliation",
     "judge-trivial-fixes",
     "judge-verdicts",
-    // sweep-* detail pages (the `sweep` / `sweep-arguments` entry points
-    // excepted)
+    "judge-claim",
+    "judge-evaluation",
+    "judge-rebase",
+    "judge-worktree",
+    // sweep-* detail pages
+    "sweep-arguments",
     "sweep-backend-detection",
     "sweep-doctor-glm-escalation",
     "sweep-dry-run",
@@ -122,10 +141,11 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     "sweep-scheduling-signals",
     "sweep-summary-output",
     "sweep-wave-lifecycle",
+    // watch helpers
+    "watch-playbook",
     // standalone reference pages
     "cargo-target-isolation",
     "comment-body-literal-path",
-    "judge-ci-red",
     "orphan-stack-replacement",
     "resync-pr-upstream-defects",
 ];

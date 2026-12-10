@@ -2010,18 +2010,18 @@ fn prompt_lease_gates_proceed_only_on_exit_0_or_2() {
             2,
         ),
         (
-            "loom-judge-claims/SKILL.md",
-            include_str!("../../../../defaults/.agents/skills/loom-judge-claims/SKILL.md"),
+            "loom-judge/references/judge-claims.md",
+            include_str!("../../../../defaults/.agents/skills/loom-judge/references/judge-claims.md"),
             2,
         ),
         (
-            "loom-judge-merge-conflicts/SKILL.md",
-            include_str!("../../../../defaults/.agents/skills/loom-judge-merge-conflicts/SKILL.md"),
+            "loom-judge/references/judge-merge-conflicts.md",
+            include_str!("../../../../defaults/.agents/skills/loom-judge/references/judge-merge-conflicts.md"),
             2, // the BEHIND push and its fence are gone (#12063 D6)
         ),
         (
-            "loom-judge-trivial-fixes/SKILL.md",
-            include_str!("../../../../defaults/.agents/skills/loom-judge-trivial-fixes/SKILL.md"),
+            "loom-judge/references/judge-trivial-fixes.md",
+            include_str!("../../../../defaults/.agents/skills/loom-judge/references/judge-trivial-fixes.md"),
             1,
         ),
     ];

@@ -1,0 +1,1 @@
+../.claude/commands/loom/hermit-templates.md
