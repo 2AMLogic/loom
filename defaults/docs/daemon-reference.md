@@ -2405,18 +2405,43 @@ the non-strict proof still byte-checks only the kept set. `forge resync-waiver
 the same fields and `retired_removed`.
 
 A **removal** lands on the strict proof only as a retirement the installer
-itself makes (#16535), and only for the Loom kind. `resync-installed.sh`'s
-`remove_retired_files` deletes a path when `defaults/.loom-retired.list` names
-it. The proof requires an entry in the list **at the tag** that resolves to
+itself makes (#16535), and only for the Loom kind. Two installer mechanisms
+retire files: `resync-installed.sh`'s `remove_retired_files`, which deletes a
+path when `defaults/.loom-retired.list` names it, and `retire_agent_skills`
+(#12507), which derives retired `.agents/skills/loom-<name>/SKILL.md` mirrors
+from the `<!-- loom-managed-skill -->` ownership marker without listing them in
+`defaults/.loom-retired.list` (#16670). For a listed payload path, the proof
+requires an entry in `defaults/.loom-retired.list` **at the tag** that resolves to
 the exact installed destination (for example,
-`commands/loom/<f>` maps to `.claude/commands/loom/<f>`). A complete Git tree
-listing at the tag must confirm the absence of its `defaults/` counterpart,
-and the PR **base** must have held a **regular file** at the destination (git mode `100644` or `100755`, read
+`commands/loom/<f>` maps to `.claude/commands/loom/<f>`), a complete Git tree
+listing at the tag confirming the absence of its `defaults/` counterpart,
+and a **regular file** at the destination in the PR **base** (git mode `100644` or `100755`, read
 from the tree — the contents API follows a symlink and calls it a file).
-Everything else refuses, fail closed: a path the list does not name, a
-counterpart still at the tag, a list that is absent or unreadable at the tag, a
+For a `.agents/skills/loom-<name>/SKILL.md` removal, the proof requires a
+complete Git tree listing at the tag confirming `defaults/.agents/skills` is
+present while `defaults/.agents/skills/loom-<name>` is absent, and a regular
+file at the destination in the PR base whose content carries
+`<!-- loom-managed-skill -->` (leaving consumer-authored or detached `SKILL.md`
+files refused). The installer retires nothing unless the release ships at least
+one readable `loom-*/SKILL.md` carrying that marker, so the proof also reads
+the tag's `defaults/.agents/skills/loom-*/SKILL.md` files (once per proof) and
+refuses when none carries it.
+
+**Mode-only changes.** GitHub's `/pulls/{number}/files` omits `"sha"` (`null`)
+for an executable-bit-only update (`100644 -> 100755`). The proof then resolves
+the head blob from the PR head after verifying, from `git/trees`, that the head
+entry is a regular file (never a symlink). Because git gives both modes the same
+blob, it also compares the head's executable bit with what the installer
+produces: the native resync copies the tag file's mode (so a `100755` base
+becomes `100644` when the tag's file is `100644`) and then adds `+x` to every
+`*.sh` under `.loom/hooks`, `.loom/scripts` and `.loom/bin`. The expected result
+is executable when the tag's file is `100755` (a symlink is judged by its
+target) or the path is such a shell script, and the base mode is not consulted. A head
+whose executable bit differs refuses.
+Everything else refuses, fail closed: a path neither mechanism covers, a
+counterpart still at the tag, a list or tree that is absent or unreadable at the tag, a
 rename, a path with no `defaults/` mapping (the installer retires nothing
-else), and a base the proof cannot verify — **absent, unreadable, a submodule,
+else), a `SKILL.md` without the marker, and a base the proof cannot verify — **absent, unreadable, a submodule,
 or a symlink**. A symlink is the case that matters: the installer skips one
 (`-L`) and keeps the consumer's link to a file the release retired, so a PR
 deleting it is a hand removal. A **merge-gate path is never admitted as a
@@ -2424,7 +2449,8 @@ removal** (`*judge*`, `*champion*`, `merge-pr.sh`, …): a gate cannot vouch for
 its own deletion, so `scripts/experiments/judge-fanout-corpus-runner.sh`, which
 the list names, keeps the human hold, while `.loom/scripts/tests/` decides
 nothing at merge time and its retirements land like any other. A retired path
-pinned in `.loom/resync-ignore` holds, as every pinned path does. A verified
+pinned in `.loom/resync-ignore` (including `agents-skills/loom-<name>/SKILL.md`)
+holds, as every pinned path does. A verified
 kept-set retirement can be the PR's only change. The merge comment lists
 each admitted removal as an exception to the byte-identical
 claim and says what proved it instead; a removal is never a `path: sha`
