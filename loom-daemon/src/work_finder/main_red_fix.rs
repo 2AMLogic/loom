@@ -326,8 +326,8 @@ fn classify_alert_run(code: Option<i32>, stderr: &str, issue: u32) -> AlertOutco
     }
 }
 
-/// File the alert as a `loom:operator` issue via `create-issue.sh`, the same
-/// path the CI billing alert uses. The script's duplicate backstop dedups
+/// File the alert as a `loom:operator` issue via `create-issue.sh`. The
+/// script's duplicate backstop dedups
 /// across daemon restarts and hosts, but a similar alert for a *different* fix
 /// can trip it, so a block is accepted only when it names this fix's own alert
 /// (exact title); otherwise the alert is filed with `--force`. Returns whether

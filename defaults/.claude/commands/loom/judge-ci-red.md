@@ -69,7 +69,7 @@ gh api repos/{owner}/{repo}/actions/runs/<run_id>/jobs --jq '.jobs[] | select(.c
   `--allow-escape-sequences` is required: a runner log carries ANSI color
   codes, and without it `gh api` exits 1 printing nothing (measured). A `gh`
   too old for the flag rejects it (`unknown flag`): run the same command
-  without it, as `ci_telemetry` falls back to.
+  without it.
 
 Write down the failing **test** (full path, e.g.
 `observability::sender::tests::a_batch_is_cut_at_the_byte_budget_and_never_below_one_envelope`).
