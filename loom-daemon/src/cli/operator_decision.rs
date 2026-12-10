@@ -393,37 +393,39 @@ impl OperatorDecisionCommand {
     }
 }
 
-/// The forge an attended `resolve` write goes through (#17347). The repository
-/// the receipt names, the write-scope check, and the write itself are bound
-/// to one `OWNER/REPO`: an omitted `repo` is resolved here once and pinned, so
-/// `GH_REPO`/`LOOM_REPO` can never send the write elsewhere. The no-workspace
-/// waiver is only for a target the operator named (`explicit`); an inferred
-/// one keeps full `origin` + managed scope.
+/// Bind the receipt, scope check and forge I/O to the same repository (#17347).
 fn attended_forge(
     writer: &WorkflowWriter,
     root: &Path,
-    repo: Option<String>,
+    repo: &str,
     explicit: bool,
 ) -> crate::operator_decision::cli::GhForge {
-    let named = repo.filter(|r| !r.trim().is_empty());
-    let pinned = match named {
-        Some(r) => Some(r),
-        None => writer
-            .clone()
-            .forge(root.to_path_buf(), None)
-            .repo()
-            .ok()
-            .map(|r| r.to_ascii_lowercase()),
-    };
-    let forge = writer
+    writer
         .clone()
-        .forge(root.to_path_buf(), pinned)
-        .with_call_site("operator_decision.resolve");
-    if explicit {
-        forge.with_attended_explicit_repo()
-    } else {
-        forge
-    }
+        .forge(root.to_path_buf(), Some(repo.to_owned()))
+        .with_call_site("operator_decision.resolve")
+        .with_resolve_repo_selection(explicit)
+}
+
+fn resolve_item_forge<'a>(
+    writer: &'a WorkflowWriter,
+    root: &'a Path,
+) -> impl FnMut(&resolve::ResolveItem) -> Box<dyn resolve::ResolveForge> + 'a {
+    move |item| Box::new(attended_forge(writer, root, &item.repo, item.repo_explicit == Some(true)))
+}
+
+/// Resolve the single-item target once and keep the operator's selection.
+fn single_repo(
+    writer: &WorkflowWriter,
+    root: &Path,
+    repo: Option<&str>,
+) -> Result<(String, bool), String> {
+    let named = repo.map(str::trim).filter(|r| !r.is_empty());
+    let pinned = writer
+        .clone()
+        .forge(root.to_path_buf(), named.map(str::to_owned))
+        .repo()?;
+    Ok((pinned.to_ascii_lowercase(), named.is_some()))
 }
 
 /// The `resolve` shim: parse the effect, insist on an attended session unless
@@ -469,8 +471,14 @@ fn run_resolve(
     }
     let root = default_repo_root();
     let policy = crate::comment_trust::TrustPolicy::for_root(&root);
-    let explicit = repo.as_deref().is_some_and(|r| !r.trim().is_empty());
-    let mut forge = attended_forge(&writer, &root, repo, explicit);
+    let (repo, explicit) = match single_repo(&writer, &root, repo.as_deref()) {
+        Ok(selection) => selection,
+        Err(e) => {
+            let _ = writeln!(err, "operator-decision: could not determine the repository: {e}");
+            return cli::exit::FORGE;
+        }
+    };
+    let mut forge = attended_forge(&writer, &root, &repo, explicit);
     let req = resolve::ResolveRequest {
         issue,
         option,
@@ -537,15 +545,6 @@ fn run_resolve_batch(
     };
     let root = default_repo_root();
     let policy = crate::comment_trust::TrustPolicy::for_root(&root);
-    let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
-        Box::new(
-            writer
-                .clone()
-                .forge(root.clone(), Some(repo.to_string()))
-                .with_call_site("operator_decision.resolve")
-                .with_attended_explicit_repo(),
-        )
-    };
     let req = resolve::BatchRequest {
         items,
         effect,
@@ -557,7 +556,14 @@ fn run_resolve_batch(
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).is_ok() && line.trim() == expected
     };
-    resolve::resolve_batch(&mut forge_for, &policy, &req, &mut confirm, out, err)
+    resolve::resolve_batch(
+        &mut resolve_item_forge(&writer, &root),
+        &policy,
+        &req,
+        &mut confirm,
+        out,
+        err,
+    )
 }
 
 /// `--prepare` on the single form (#15384): review the issue and print its
@@ -581,8 +587,8 @@ fn run_prepare(
         }
     };
     let root = default_repo_root();
-    let repo = match writer.clone().forge(root.clone(), repo).repo() {
-        Ok(r) => r.to_ascii_lowercase(),
+    let (repo, explicit) = match single_repo(&writer, &root, repo.as_deref()) {
+        Ok(selection) => selection,
         Err(e) => {
             let _ = writeln!(err, "operator-decision: could not determine the repository: {e}");
             return cli::exit::FORGE;
@@ -590,6 +596,7 @@ fn run_prepare(
     };
     let item = resolve::ResolveItem {
         repo,
+        repo_explicit: Some(explicit),
         issue,
         option,
     };
@@ -659,16 +666,8 @@ fn run_prepare_items(
         }
     };
     let policy = crate::comment_trust::TrustPolicy::for_root(root);
-    let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
-        Box::new(
-            writer
-                .clone()
-                .forge(root.to_path_buf(), Some(repo.to_string()))
-                .with_call_site("operator_decision.resolve"),
-        )
-    };
     resolve::prepare(
-        &mut forge_for,
+        &mut resolve_item_forge(&writer, root),
         &policy,
         &resolve::PrepareRequest {
             items,
@@ -729,28 +728,19 @@ fn run_resolve_attested(
         }
     };
     let policy = crate::comment_trust::TrustPolicy::for_root(&root);
-    // The slate records only a repository name, not whether the operator named
-    // it. The checkout's own inferred repository therefore keeps full scope;
-    // any other repository on the slate could only have been named.
-    let inferred = {
-        writer
-            .clone()
-            .forge(root.clone(), None)
-            .repo()
-            .ok()
-            .map(|r| r.to_ascii_lowercase())
-    };
-    let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
-        let explicit = inferred
-            .as_deref()
-            .is_none_or(|i| !i.eq_ignore_ascii_case(repo));
-        Box::new(attended_forge(&writer, &root, Some(repo.to_string()), explicit))
-    };
     let checker = attest::Checker {
         key: &key,
         store: &store,
     };
-    resolve::resolve_attested(&mut forge_for, &policy, &checker, &att, attest::now_unix(), out, err)
+    resolve::resolve_attested(
+        &mut resolve_item_forge(&writer, &root),
+        &policy,
+        &checker,
+        &att,
+        attest::now_unix(),
+        out,
+        err,
+    )
 }
 
 /// `--round` / `--question` as a [`resolve::Session`]: both present (clap
@@ -776,17 +766,6 @@ enum SessionForm<'a> {
     },
     /// `resolve --from <FILE|->`.
     Batch { from: &'a Path },
-}
-
-impl SessionForm<'_> {
-    /// The slate always names a repository. Only a batch item or a single
-    /// item with an explicit `--repo` may use it as the forge override.
-    fn explicit_repo(self, item_repo: &str) -> Option<&str> {
-        match self {
-            Self::Single { repo, .. } if repo.is_none_or(|r| r.trim().is_empty()) => None,
-            _ => Some(item_repo),
-        }
-    }
 }
 
 /// `--attended-session` (#16032), either form: a dispatched run is refused
@@ -822,12 +801,8 @@ fn run_resolve_session(
             option,
             repo,
         } => {
-            let repo = match writer
-                .clone()
-                .forge(root.clone(), repo.map(str::to_string))
-                .repo()
-            {
-                Ok(r) => r.to_ascii_lowercase(),
+            let (repo, explicit) = match single_repo(&writer, &root, repo) {
+                Ok(selection) => selection,
                 Err(e) => {
                     let _ =
                         writeln!(err, "operator-decision: could not determine the repository: {e}");
@@ -836,6 +811,7 @@ fn run_resolve_session(
             };
             vec![resolve::ResolveItem {
                 repo,
+                repo_explicit: Some(explicit),
                 issue,
                 option: option.to_string(),
             }]
@@ -858,12 +834,8 @@ fn run_resolve_session(
         }
     };
     let policy = crate::comment_trust::TrustPolicy::for_root(&root);
-    let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
-        let explicit = form.explicit_repo(repo).is_some();
-        Box::new(attended_forge(&writer, &root, Some(repo.to_string()), explicit))
-    };
     resolve::resolve_session(
-        &mut forge_for,
+        &mut resolve_item_forge(&writer, &root),
         &policy,
         &resolve::SessionRequest {
             items,
@@ -1006,20 +978,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attended_session_preserves_whether_the_operator_named_the_repository() {
-        let single = |repo| SessionForm::Single {
-            issue: 7,
-            option: "a",
-            repo,
-        };
-        let item_repo = "acme/widgets";
-        assert_eq!(single(None).explicit_repo(item_repo), None);
-        assert_eq!(single(Some(" ")).explicit_repo(item_repo), None);
-        assert_eq!(single(Some("Acme/Widgets")).explicit_repo(item_repo), Some(item_repo));
-        let batch = SessionForm::Batch {
-            from: Path::new("-"),
-        };
-        assert_eq!(batch.explicit_repo(item_repo), Some(item_repo));
+    fn single_resolve_preserves_whether_the_operator_named_the_repository() {
+        let env = crate::forge_repo_facts::test_support::Env::new(&[]);
+        let root = env.repo("widgets", &[("origin", "https://github.com/acme/widgets.git")]);
+        let single = |repo| single_repo(&WorkflowWriter::Gh, &root, repo);
+        for (input, explicit) in [
+            (None, false),
+            (Some(" "), false),
+            (Some("Acme/Widgets"), true),
+        ] {
+            assert_eq!(single(input), Ok(("acme/widgets".into(), explicit)));
+        }
     }
 
     const NO_TERMINAL_CAUSE: &str = "operator-decision: REFUSED - an operator resolution is an \

@@ -1604,6 +1604,157 @@ fn operator_decision_confirmation_with_a_key_reads_the_attestation() {
     assert!(e.contains("does not parse") && e.contains("nothing was recorded"), "{e}");
 }
 
+#[test]
+fn operator_decision_resolve_keeps_repository_selection_through_confirmation() {
+    use ed25519_dalek::Signer;
+    use loom_daemon::operator_decision::attest::{self, Slate};
+    use loom_daemon::workspace_registry::WorkspaceRegistry;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let target = managed_checkout(root, "https://github.com/acme/widgets.git");
+    let confirming = root.join("no-origin");
+    std::fs::create_dir_all(confirming.join(".loom")).unwrap();
+    worktree_fixture_git(root, &confirming, &["init", "-q"]);
+
+    let registry = root.join("workspaces.json");
+    let mut workspaces = WorkspaceRegistry::default();
+    workspaces.add(&target, None).unwrap();
+    workspaces.save(&registry).unwrap();
+
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let public = hex::encode(key.verifying_key().to_bytes());
+    std::fs::write(
+        confirming.join(".loom/config.json"),
+        format!(
+            r#"{{"operatorDecision":{{"trustedClientKey":{{"id":"test-client","publicKey":"ed25519:{public}"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("issue.json"),
+        serde_json::json!({
+            "title": "Ship or wait",
+            "body": format!("```decision\n{DECISION}\n```\n"),
+            "labels": [{"name": "loom:operator"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let gh = root.join("gh");
+    std::fs::write(
+        &gh,
+        r#"#!/bin/sh
+dir=${0%/*}
+case "$*" in
+  "repo view --json nameWithOwner") echo '{"nameWithOwner":"acme/widgets"}';;
+  *installation/repositories*) exit 1;;
+  *--jq*.permissions*) echo '{"push":true}';;
+  "api repos/acme/widgets/issues/7") cat "$dir/issue.json";;
+  "api repos/acme/widgets/issues/7/comments --paginate")
+    if [ -f "$dir/comment.json" ]; then
+      sed 's/^{/[{"author_association":"OWNER","user":{"login":"fixture"},/;s/}$/}]/' "$dir/comment.json"
+    else
+      echo '[]'
+    fi;;
+  "api -X POST repos/acme/widgets/issues/7/comments --input "*)
+    cat "$6" > "$dir/comment.json";;
+  *) echo "unexpected: $*" >&2; exit 1;;
+esac
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let resolve = |cwd: &Path, args: &[&str]| {
+        let mut command = base(TOOLS, root, cwd);
+        command
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("LOOM_WRITE_SCOPE_CACHE_DIR", root.join("permission-cache"))
+            .env("LOOM_WORKSPACES_PATH", &registry)
+            .args(["operator-decision", "resolve"])
+            .args(args);
+        run(command, None)
+    };
+    let comment = root.join("comment.json");
+    let assert_origin_refusal = |out: Output| {
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{err}");
+        assert!(err.contains("checkout has no origin remote"), "{err}");
+        assert!(!comment.exists());
+    };
+    assert_origin_refusal(resolve(
+        &confirming,
+        &[
+            "7",
+            "--option",
+            "a",
+            "--attended-session",
+            "--round",
+            "round-1",
+            "--question",
+            "q1",
+        ],
+    ));
+
+    let confirmation = root.join("confirmation.txt");
+    let confirm = |slate: &Slate| {
+        let document = slate.document();
+        let signature = hex::encode(
+            key.sign(&attest::signed_message("operator", &document))
+                .to_bytes(),
+        );
+        std::fs::write(
+            &confirmation,
+            format!(
+                "{} v=1 key=test-client nonce={} slate={} response=operator sig={signature} -->\n{document}\n",
+                attest::ATTESTATION_MARKER,
+                slate.nonce,
+                slate.digest()
+            ),
+        )
+        .unwrap();
+        resolve(&confirming, &["--confirmation", confirmation.to_str().unwrap()])
+    };
+    for explicit in [false, true] {
+        let mut args = vec!["7", "--option", "a", "--prepare"];
+        if explicit {
+            args.extend(["--repo", "Acme/Widgets"]);
+        }
+        let prepared = resolve(&target, &args);
+        assert!(prepared.status.success(), "{prepared:?}");
+        let stdout = String::from_utf8(prepared.stdout).unwrap();
+        let (_, slate_block) = stdout.split_once(attest::SLATE_BEGIN).unwrap();
+        let (document, _) = slate_block.split_once(attest::SLATE_END).unwrap();
+        let mut slate = Slate::parse(document.trim()).unwrap();
+        assert_eq!(slate.items[0].repo_explicit, Some(explicit));
+        if explicit {
+            WorkspaceRegistry::default().save(&registry).unwrap();
+            let out = confirm(&slate);
+            assert!(out.status.success(), "{out:?}");
+            assert!(comment.exists());
+        } else {
+            assert_origin_refusal(confirm(&slate));
+
+            // Reissue using the original wire format and verify that a valid
+            // older attestation still requires a matching origin.
+            slate.items[0].repo_explicit = None;
+            let store = attest::NonceStore::at(root.join(".loom/operator-decision-attestations"));
+            store
+                .issue(
+                    |nonce| {
+                        slate.nonce = nonce.to_owned();
+                        slate.digest()
+                    },
+                    attest::now_unix(),
+                )
+                .unwrap();
+            assert_origin_refusal(confirm(&slate));
+        }
+    }
+}
+
 /// The online forms need a forge. With none, both roots fail on the first read
 /// with the handler's own forge-failure code (4) and nothing is written; an
 /// invalid decision is still refused (1) before any forge call.

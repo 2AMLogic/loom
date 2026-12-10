@@ -75,7 +75,8 @@ loom-daemon operator-decision apply --new --title "Cache backend" \
    comments. An explicit `"reversal": true` requests operator attention and
    skips the premise lookup. If a required lookup fails, `apply` exits `4`
    before writing. The decision digest excludes `reversal` so existing
-   resolution receipts stay valid.
+   resolution receipts stay valid. Treat the flag as advisory. A safety gate
+   that relies on it must confirm the trusted premise record.
 3. **Writes the body first.** In relabel mode it re-reads the issue right
    before writing. The section goes at the top and the existing body is kept
    under `## Original report`. Re-applying replaces the section rather than
@@ -291,8 +292,9 @@ The exchange, in order:
 
 1. **`--prepare`** runs the review the terminal path prints, then prints the
    **reviewed slate**: a canonical document binding every item's repository,
-   issue, option id, decision digest, option digest and scope digest, plus
-   the effect, the release choice and a one-time nonce. It records nothing
+   issue, option id, decision digest, option digest, scope digest and whether
+   the operator named the repository, plus the effect, the release choice
+   and a one-time nonce. It records nothing
    and needs no terminal; the only write is the nonce, remembered as
    `nonce → slate digest` in `~/.loom/operator-decision-attestations/` for
    30 minutes. A refused item is left out of the slate and still fails the
@@ -319,6 +321,7 @@ The exchange, in order:
    decision=…
    option-digest=…
    scope=…
+   repo-explicit=false
    end
    # --- END OPERATOR-DECISION SLATE ---
    ```
@@ -354,7 +357,10 @@ The exchange, in order:
 
    The effect and the release choice come from the slate, so `--confirmation`
    takes no `--effect`, `--release`, `--issue`, `--option`, `--from`, `--repo`
-   or `--dry-run`.
+   or `--dry-run`. Only a signed `repo-explicit=true` qualifies the item for
+   the attended cross-repo scope check. Slates prepared with an inferred
+   repository or without the field require a matching checkout origin and a
+   managed repository.
 
 **A refused attestation records nothing, releases nothing and takes nothing**:
 the nonce stays for a valid attestation. Refused with exit `1`: a slate that

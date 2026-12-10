@@ -613,10 +613,13 @@ pub fn resolve(
     record(forge, policy, &r, req.release, out, err)
 }
 
-/// One `--from` line of a batch (#15108): `owner/repo#issue=option-id`.
+/// One item in a batch, prepared slate, or attended session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolveItem {
     pub repo: String,
+    /// An explicit repo was named with `--repo` or in a `--from` line.
+    /// `None` is reserved for confirmations of older slates.
+    pub repo_explicit: Option<bool>,
     pub issue: u64,
     pub option: String,
 }
@@ -668,6 +671,7 @@ pub fn parse_items(text: &str) -> Result<Vec<ResolveItem>, String> {
         }
         items.push(ResolveItem {
             repo,
+            repo_explicit: Some(true),
             issue,
             option: option.to_string(),
         });
@@ -864,9 +868,10 @@ enum Mode<'a> {
 }
 
 /// The slate line for one reviewed item: exactly what its record will carry.
-fn slate_item(r: &Reviewed) -> SlateItem {
+fn slate_item(r: &Reviewed, repo_explicit: Option<bool>) -> SlateItem {
     SlateItem {
         repo: r.resolution.repo.clone(),
+        repo_explicit,
         issue: r.issue,
         option: r.resolution.option.clone(),
         decision: r.resolution.decision.clone(),
@@ -881,13 +886,12 @@ fn write_prepared(
     store: &NonceStore,
     now: u64,
     bind: (Effect, bool),
-    reviewed: &[(usize, Reviewed)],
+    items: Vec<SlateItem>,
     first_bad: Option<i32>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
     let (effect, release) = bind;
-    let items: Vec<SlateItem> = reviewed.iter().map(|(_, r)| slate_item(r)).collect();
     if items.is_empty() {
         return first_bad.unwrap_or(exit::REFUSED);
     }
@@ -956,7 +960,7 @@ struct SlateRun<'a> {
 /// before record-phase ones. `forge_for` builds the forge for one item's
 /// repository.
 fn run_slate(
-    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
+    forge_for: &mut dyn FnMut(&ResolveItem) -> Box<dyn ResolveForge>,
     policy: &TrustPolicy,
     run: SlateRun<'_>,
     out: &mut dyn Write,
@@ -982,7 +986,7 @@ fn run_slate(
     };
     for (i, item) in items.iter().enumerate() {
         let _ = writeln!(out, "ITEM={}/{}", i + 1, n);
-        let mut forge = forge_for(&item.repo);
+        let mut forge = forge_for(item);
         match review_detailed(
             &mut *forge,
             policy,
@@ -994,8 +998,9 @@ fn run_slate(
             err,
         ) {
             Ok(r) => {
-                let approved =
-                    attested.is_none_or(|slate| slate.items.get(i) == Some(&slate_item(&r)));
+                let approved = attested.is_none_or(|slate| {
+                    slate.items.get(i) == Some(&slate_item(&r, item.repo_explicit))
+                });
                 if !approved {
                     let reason = format!(
                         "{}#{}: the decision, the proposal or the option changed after the \
@@ -1040,7 +1045,11 @@ fn run_slate(
             return first_bad.unwrap_or(exit::OK);
         }
         Mode::Prepare(store, now) => {
-            return write_prepared(store, now, (effect, release), &reviewed, first_bad, out, err);
+            let slate_items = reviewed
+                .iter()
+                .map(|(i, r)| slate_item(r, items[*i].repo_explicit))
+                .collect();
+            return write_prepared(store, now, (effect, release), slate_items, first_bad, out, err);
         }
         Mode::Typed(_) | Mode::Attested(_) | Mode::Session(_) => {}
     }
@@ -1084,7 +1093,7 @@ fn run_slate(
     for (i, r) in &reviewed {
         let _ = writeln!(out, "ITEM={}/{}", i + 1, n);
         let item = &items[*i];
-        let mut forge = forge_for(&item.repo);
+        let mut forge = forge_for(item);
         let rec = record_detailed(&mut *forge, policy, r, release, out, err);
         if rec.code != exit::OK {
             first_bad.get_or_insert(rec.code);
@@ -1113,7 +1122,7 @@ fn run_slate(
 /// naming how many were reviewed (`resolve <N>`), then record. Returns the
 /// exit code; [`run_slate`] documents the sequence.
 pub fn resolve_batch(
-    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
+    forge_for: &mut dyn FnMut(&ResolveItem) -> Box<dyn ResolveForge>,
     policy: &TrustPolicy,
     req: &BatchRequest,
     confirm: &mut dyn FnMut(&str) -> bool,
@@ -1154,7 +1163,7 @@ pub struct PrepareRequest {
 /// without `--effect proceed` is a usage error, as everywhere. Returns the
 /// exit code: non-zero when an item was refused at review, as a dry run.
 pub fn prepare(
-    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
+    forge_for: &mut dyn FnMut(&ResolveItem) -> Box<dyn ResolveForge>,
     policy: &TrustPolicy,
     req: &PrepareRequest,
     store: &NonceStore,
@@ -1182,7 +1191,7 @@ pub fn prepare(
 /// items then run the same review, record, read-back and release steps as a
 /// confirmed batch. Returns the exit code.
 pub fn resolve_attested(
-    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
+    forge_for: &mut dyn FnMut(&ResolveItem) -> Box<dyn ResolveForge>,
     policy: &TrustPolicy,
     checker: &Checker,
     att: &Attestation,
@@ -1202,6 +1211,7 @@ pub fn resolve_attested(
         .iter()
         .map(|it| ResolveItem {
             repo: it.repo.clone(),
+            repo_explicit: it.repo_explicit,
             issue: it.issue,
             option: it.option.clone(),
         })
@@ -1237,7 +1247,7 @@ pub struct SessionRequest {
 /// ruling. The caller gates the session with [`require_not_dispatched`]
 /// before the first read; this only records. Returns the exit code.
 pub fn resolve_session(
-    forge_for: &mut dyn FnMut(&str) -> Box<dyn ResolveForge>,
+    forge_for: &mut dyn FnMut(&ResolveItem) -> Box<dyn ResolveForge>,
     policy: &TrustPolicy,
     req: &SessionRequest,
     session: &Session,

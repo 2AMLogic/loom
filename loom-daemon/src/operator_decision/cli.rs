@@ -552,10 +552,9 @@ pub struct GhForge {
     /// off it, and for a fleet invocation that only previews. Never printed —
     /// it carries the caller key.
     broker: Option<Broker>,
-    /// Set on attended `operator-decision resolve` runs (#17347): an explicit
-    /// `OWNER/REPO` vets `Permission::Write` without requiring local daemon
-    /// workspace-registry membership.
-    attended_explicit_repo: bool,
+    /// On `resolve`, whether the operator explicitly selected the pinned repo.
+    /// Other commands use their ordinary scope gate.
+    resolve_repo_explicit: Option<bool>,
     /// `(issue, body_trusted, comment_count)` from the latest `Forge::view`
     /// call, reused by `Forge::deliberate_reversal` to avoid a second issue GET
     /// and skip comment listing when `comment_count == 0` (#17347).
@@ -639,16 +638,18 @@ fn scope_verdict(
     root: &std::path::Path,
     repo: Option<&str>,
     gh: Option<&std::path::Path>,
-    attended_explicit_repo: bool,
+    resolve_repo_explicit: Option<bool>,
     what: &str,
 ) -> crate::write_scope::Verdict {
     match (gh, repo.map(str::trim).filter(|r| !r.is_empty())) {
         (Some(gh), Some(r)) => crate::write_scope::repo_writable_with_at(root, r, gh, what),
         (Some(gh), None) => crate::write_scope::root_writable_with_at(root, gh, what),
-        (None, Some(_)) if attended_explicit_repo => {
-            crate::write_scope::may_write_attended_from_at(root, repo, what)
-        }
-        (None, _) => crate::write_scope::may_write_from_at(root, repo, what),
+        (None, _) => match resolve_repo_explicit {
+            Some(explicit) => {
+                crate::write_scope::may_write_resolve_from_at(root, repo, explicit, what)
+            }
+            None => crate::write_scope::may_write_from_at(root, repo, what),
+        },
     }
 }
 
@@ -663,7 +664,7 @@ impl GhForge {
             call_site: "operator_decision.forge",
             fleet: false,
             broker: None,
-            attended_explicit_repo: false,
+            resolve_repo_explicit: None,
             last_view_meta: None,
         }
     }
@@ -676,12 +677,10 @@ impl GhForge {
         self
     }
 
-    /// Allow an attended operator command's explicit `OWNER/REPO` target to
-    /// pass write-scope on `Permission::Write` without requiring local daemon
-    /// workspace-registry membership (#17347).
+    /// Bind an attended resolution's repo selection to the scope check (#17347).
     #[must_use]
-    pub fn with_attended_explicit_repo(mut self) -> Self {
-        self.attended_explicit_repo = true;
+    pub(crate) fn with_resolve_repo_selection(mut self, explicit: bool) -> Self {
+        self.resolve_repo_explicit = Some(explicit);
         self
     }
 
@@ -699,13 +698,15 @@ impl GhForge {
         }
         let (root, repo) = (&self.repo_root, self.repo.as_deref());
         let gh = self.root_credential_gh.as_deref();
-        let attended = self.attended_explicit_repo;
+        let resolve_repo_explicit = self.resolve_repo_explicit;
         let what = self.call_site;
         self.write_ok
-            .get_or_insert_with(|| match scope_verdict(root, repo, gh, attended, what) {
-                crate::write_scope::Verdict::Allow(_) => Ok(()),
-                crate::write_scope::Verdict::Deny(why) => {
-                    Err(format!("refusing the write (#9548): {why}"))
+            .get_or_insert_with(|| {
+                match scope_verdict(root, repo, gh, resolve_repo_explicit, what) {
+                    crate::write_scope::Verdict::Allow(_) => Ok(()),
+                    crate::write_scope::Verdict::Deny(why) => {
+                        Err(format!("refusing the write (#9548): {why}"))
+                    }
                 }
             })
             .clone()

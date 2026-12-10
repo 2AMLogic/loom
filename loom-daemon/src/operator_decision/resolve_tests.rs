@@ -385,6 +385,7 @@ fn batch(items: &[(u64, &str)], dry_run: bool) -> BatchRequest {
             .iter()
             .map(|(n, opt)| ResolveItem {
                 repo: "acme/widgets".into(),
+                repo_explicit: Some(true),
                 issue: *n,
                 option: (*opt).into(),
             })
@@ -402,7 +403,7 @@ fn run_batch(
 ) -> Out {
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let policy = policy();
-    let mut forge_for = |_: &str| -> Box<dyn ResolveForge> { Box::new(Fake(s.clone())) };
+    let mut forge_for = |_: &ResolveItem| -> Box<dyn ResolveForge> { Box::new(Fake(s.clone())) };
     let code = resolve_batch(&mut forge_for, &policy, req, confirm, &mut o, &mut e);
     Out {
         code,
@@ -487,11 +488,13 @@ fn parse_items_reads_lines_comments_and_blank_lines() {
         vec![
             ResolveItem {
                 repo: "acme/widgets".into(),
+                repo_explicit: Some(true),
                 issue: 7,
                 option: "keep".into()
             },
             ResolveItem {
                 repo: "other/repo".into(),
+                repo_explicit: Some(true),
                 issue: 12,
                 option: "drop".into()
             },
@@ -631,9 +634,9 @@ fn run_multi_batch(
 ) -> Out {
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let policy = policy();
-    let mut forge_for = |repo: &str| -> Box<dyn ResolveForge> {
+    let mut forge_for = |item: &ResolveItem| -> Box<dyn ResolveForge> {
         Box::new(MultiRepoFake {
-            repo: repo.to_string(),
+            repo: item.repo.clone(),
             state: s.clone(),
         })
     };
@@ -650,6 +653,7 @@ fn multi_items(specs: &[(&str, u64, &str)]) -> Vec<ResolveItem> {
         .iter()
         .map(|(repo, issue, opt)| ResolveItem {
             repo: (*repo).to_string(),
+            repo_explicit: Some(true),
             issue: *issue,
             option: (*opt).to_string(),
         })
@@ -1151,11 +1155,13 @@ fn ledger() -> Ledger {
     Ledger { dir, store }
 }
 
-fn multi_forge(s: &Rc<RefCell<MultiRepoState>>) -> impl FnMut(&str) -> Box<dyn ResolveForge> {
+fn multi_forge(
+    s: &Rc<RefCell<MultiRepoState>>,
+) -> impl FnMut(&ResolveItem) -> Box<dyn ResolveForge> {
     let s = s.clone();
-    move |repo: &str| -> Box<dyn ResolveForge> {
+    move |item: &ResolveItem| -> Box<dyn ResolveForge> {
         Box::new(MultiRepoFake {
-            repo: repo.to_string(),
+            repo: item.repo.clone(),
             state: s.clone(),
         })
     }
@@ -1843,10 +1849,10 @@ impl ResolveForge for DriftingFake {
 fn a_session_run_rereads_each_item_and_refuses_one_that_changed() {
     let s = MultiRepoState::with_issues(ROUND_ISSUES, operator());
     let reads = Rc::new(RefCell::new(HashMap::new()));
-    let mut forge_for = |repo: &str| -> Box<dyn ResolveForge> {
+    let mut forge_for = |item: &ResolveItem| -> Box<dyn ResolveForge> {
         Box::new(DriftingFake {
             inner: MultiRepoFake {
-                repo: repo.to_string(),
+                repo: item.repo.clone(),
                 state: s.clone(),
             },
             drift: "acme/beta",

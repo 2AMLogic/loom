@@ -149,26 +149,19 @@ pub(crate) const MARKER_OPEN: &str = "loom:premise-check";
 /// in favour of an older valid one.
 #[must_use]
 pub fn last_chunk_with_marker<'a>(chunks: &[&'a str]) -> Option<&'a str> {
-    chunks.iter().rfind(|c| marker_span(c).is_some()).copied()
+    chunks.iter().rfind(|c| latest_marker(c).is_some()).copied()
 }
 
-/// The `key=value …` interior of the **latest** real
-/// `<!-- loom:premise-check … -->` opener in `chunk`. A prose mention of the
-/// marker name (no `<!--` before it) is skipped, and an older marker in the
-/// same chunk never shadows a later one.
-fn marker_span(chunk: &str) -> Option<&str> {
-    let mut found = None;
-    for (start, _) in chunk.match_indices(MARKER_OPEN) {
-        // The opener must really be an HTML comment, not a prose mention.
-        if !chunk[..start].trim_end().ends_with("<!--") {
-            continue;
-        }
+/// Select the latest HTML comment opener before inspecting its contents.
+fn latest_marker(chunk: &str) -> Option<&str> {
+    chunk.rmatch_indices(MARKER_OPEN).find_map(|(start, _)| {
         let rest = &chunk[start + MARKER_OPEN.len()..];
-        if let Some(end) = rest.find("-->") {
-            found = Some(&rest[..end]);
-        }
-    }
-    found
+        (chunk[..start].trim_end().ends_with("<!--")
+            && (rest.is_empty()
+                || rest.starts_with(char::is_whitespace)
+                || rest.starts_with("-->")))
+        .then_some(rest)
+    })
 }
 
 /// Parse the marker and its companion lines out of one chunk.
@@ -177,8 +170,11 @@ fn marker_span(chunk: &str) -> Option<&str> {
 ///
 /// A human-readable reason, printed verbatim as the caller's `REASON=` line.
 pub fn parse(chunk: &str) -> Result<Record, String> {
-    let span =
-        marker_span(chunk).ok_or_else(|| "no loom:premise-check marker found".to_string())?;
+    let marker = latest_marker(chunk).ok_or("no loom:premise-check marker found")?;
+    let (span, companions) = marker
+        .split_once("-->")
+        .filter(|(span, _)| !span.contains("<!--"))
+        .ok_or("loom:premise-check marker is missing its closing -->")?;
 
     let mut exists = None;
     let mut deliberate = None;
@@ -219,10 +215,10 @@ pub fn parse(chunk: &str) -> Result<Record, String> {
         deliberate: deliberate.ok_or("marker is missing deliberate=")?,
         reversal: reversal.ok_or("marker is missing reversal=")?,
         verdict: verdict.ok_or("marker is missing verdict=")?,
-        evidence: companion_citations(chunk, "premise-evidence:"),
-        searched: companion_citations(chunk, "premise-searched:"),
-        extends: companion_text(chunk, "premise-extends:"),
-        protected: companion_text(chunk, "premise-protected:"),
+        evidence: companion_citations(companions, "premise-evidence:"),
+        searched: companion_citations(companions, "premise-searched:"),
+        extends: companion_text(companions, "premise-extends:"),
+        protected: companion_text(companions, "premise-protected:"),
     })
 }
 

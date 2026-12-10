@@ -218,23 +218,37 @@ use crate::forge_repo_facts::installation;
 
 impl PermissionProbe for GhProbe {
     fn permission(&self, repo: &str) -> Permission {
+        self.probe_permission(repo, installation::lookup)
+    }
+
+    fn current_permission(&self, repo: &str) -> Permission {
+        self.probe_permission(repo, installation::lookup_current)
+    }
+
+    fn cache_scope(&self) -> CacheScope {
+        CacheScope::GitHub
+    }
+}
+
+impl GhProbe {
+    fn probe_permission(
+        &self,
+        repo: &str,
+        lookup: fn(&Path, &installation::Credential, &str) -> installation::Answer,
+    ) -> Permission {
         // W8: the writer's own installation snapshot answers the installation
         // leg; leg 1 runs only for a user token or when it cannot answer.
         let cred = installation::Credential::writer(self.config_dir.clone());
-        let mut snapshot = installation::lookup(&self.gh, &cred, repo);
+        let mut snapshot = lookup(&self.gh, &cred, repo);
         if matches!(snapshot, installation::Answer::Listed(None))
             && remint_writer_token(repo, &cred)
         {
-            snapshot = installation::lookup(&self.gh, &cred, repo);
+            snapshot = lookup(&self.gh, &cred, repo);
         }
         if let Some(p) = super::probe_snapshot::from_snapshot(&snapshot, || self.repo_leg(repo)) {
             return p;
         }
         self.legacy_permission(repo)
-    }
-
-    fn cache_scope(&self) -> CacheScope {
-        CacheScope::GitHub
     }
 }
 
@@ -855,11 +869,18 @@ impl<P: PermissionProbe> Cached<P> {
     /// `live`: skip every cached read and the stale-WRITE grace; the fresh
     /// answer is still filed so later cached reads benefit.
     fn lookup(&self, repo: &str, live: bool) -> Permission {
+        let probe = || {
+            if live {
+                self.inner.current_permission(repo)
+            } else {
+                self.inner.permission(repo)
+            }
+        };
         let Some(key) = cache_key(self.key_dir.as_deref(), &self.inner.cache_scope(), repo) else {
             // No resolved credential: no cache entry may answer for it and no
             // grace may upgrade it. Even a WRITE from such a probe is a
             // contradiction, so it refuses too.
-            return match self.inner.permission(repo) {
+            return match probe() {
                 Permission::Write => {
                     Permission::Unknown("no resolved credential to verify WRITE".into())
                 }
@@ -902,7 +923,7 @@ impl<P: PermissionProbe> Cached<P> {
                 }
             }
         }
-        let p = self.inner.permission(repo);
+        let p = probe();
         // #12074: an Unknown because the work-finder tick's read deadline
         // passed says nothing about the credential; caching it would make
         // passes outside the tick read Deny for a minute.
