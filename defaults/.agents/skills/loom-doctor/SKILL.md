@@ -183,16 +183,15 @@ Never end a headless `-p` turn on an armed `Monitor`/`ScheduleWakeup` or backgro
    - **Attended Antigravity CLI (`agy`, 10s sync cap)**: set `NotificationTimeoutSeconds: 1200` on `run_command`, run `loom-daemon forge wait-checks <PR_NUMBER> --timeout 1200` directly to stdout/stderr (no ephemeral shell variables across background turns), and end your turn for reactive wakeup.
 
 ```bash
-err="$(mktemp)"; out="$(loom-daemon forge wait-checks <PR_NUMBER> --timeout 1200 2>"$err")"; first="${out%%$'\n'*}"
-printf '%s\n' "$first"
-case "$first" in
-  LOOM-CHECKS-GREEN*|LOOM-CHECKS-NONE*) ;;   # checks settled; proceed to handback
-  LOOM-CHECKS-RED*) cat "$err" ;;            # <name>\t<url>\t<run_id>; inspect via `gh run view <run_id> --log-failed` or `actions/jobs/<job_id>/logs`
-  LOOM-CHECKS-HEAD-MOVED*|LOOM-CHECKS-TIMEOUT*|LOOM-CHECKS-ERROR*) ;;
-  *) gh pr checks <PR_NUMBER> ;;
-esac
-rm -f "$err"
+loom-daemon forge wait-checks <PR_NUMBER> --timeout 1200
 ```
+
+Use the first stdout line from the tool result, including after an `agy` wakeup:
+
+- `GREEN` or `NONE`: proceed to handback.
+- `RED`: stderr prints `<name>\t<url>\t<run_id>` per failure. Inspect via `gh run view <run_id> --log-failed` or `actions/jobs/<job_id>/logs`.
+- `HEAD-MOVED`, `TIMEOUT`, `NO-RUN` or `ERROR`: report the unsettled result and follow Step 11's handback rules.
+- No sentinel: run `gh pr checks <PR_NUMBER>` once.
 
 If the required-context lookup fails, `wait-checks` leaves the result *unknown*, never green; treat it as pending and hand back.
 

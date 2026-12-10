@@ -87,7 +87,7 @@ fi
 0. **Sweep stale verdicts first**: run the Stale-Verdict Sweep ([`judge-claim.md`](./references/judge-claim.md#stale-verdict-sweep-run-before-the-primary-queue-every-pass)).
 1. **Find work**: `loom-daemon pr-queue --role judge` (`mode=workflow` here; `mode=fallback` uses the Fallback Queue ([`judge-fallback.md`](./references/judge-fallback.md))).
 2. **Claim PR** (check stale `loom:reviewing` below first): `loom-daemon lease pr claim <number> --role judge --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"; [[ $? =~ ^[02]$ ]] && gh pr edit <number> --add-label "loom:reviewing"`.
-2b. **CI pre-check (before any checkout or test, #11690)**: `err="$(mktemp)"; first="$(loom-daemon forge wait-checks <number> --timeout 20 --settle-red 2>"$err" | head -n1)"` (`LOOM-CHECKS-TIMEOUT*` / `LOOM-CHECKS-HEAD-MOVED*` → "When CI is Pending"; `LOOM-CHECKS-RED*` → "When CI Fails"; `GREEN` / `NONE` → continue, running documented targeted test for `NONE`).
+2b. **CI pre-check (before any checkout or test, #11690)**: `loom-daemon forge wait-checks <number> --timeout 20 --settle-red`. Read the first stdout line and keep stderr in the tool result (`LOOM-CHECKS-TIMEOUT*` / `LOOM-CHECKS-HEAD-MOVED*` / `LOOM-CHECKS-NO-RUN*` → "When CI is Pending"; `LOOM-CHECKS-RED*` → "When CI Fails"; `GREEN` / `NONE` → continue, running documented targeted test for `NONE`).
 3. **Check merge state**: when `mergeStateStatus` is `DIRTY`, load **[judge-merge-conflicts.md](./references/judge-merge-conflicts.md)** (load when DIRTY); review `BEHIND` as-is (never merge or rebase `origin/main` into it).
 4. **Pin commits & read context**: pin `REVIEW_BASE_SHA` / `REVIEW_HEAD_SHA` before Step 4b and reconcile `Closes`/`Fixes`/`Resolves`/`Part of`/`Contributes to` specs ([`judge-evaluation.md`](./references/judge-evaluation.md)):
    ```bash
@@ -148,11 +148,11 @@ Run `verdict-staleness-guard.sh` before Primary Queue on every pass ([`judge-cla
 
 ### How to Check CI Status
 
-Reuse step 2b's snapshot for the same head, or run `loom-daemon forge wait-checks <PR_NUMBER> --timeout 20 --settle-red`:
+Reuse step 2b's snapshot for the same head, or run `loom-daemon forge wait-checks <PR_NUMBER> --timeout 20 --settle-red`. Classify the first stdout line, not the exit code. Leave both streams visible so an `agy` wakeup carries the sentinel, SHA and any failing-job details:
 - `LOOM-CHECKS-GREEN` — continue review gates and approve if sound
 - `LOOM-CHECKS-NONE` (no checks) - Continue the review, but run the repo's documented test command first ("No-Checks PRs" below)
 - `LOOM-CHECKS-RED*` — "When CI Fails" ([`judge-ci-red.md`](./references/judge-ci-red.md))
-- `LOOM-CHECKS-TIMEOUT*` / `LOOM-CHECKS-HEAD-MOVED*` — "When CI is Pending"
+- `LOOM-CHECKS-TIMEOUT*` / `LOOM-CHECKS-HEAD-MOVED*` / `LOOM-CHECKS-NO-RUN*` — "When CI is Pending"
 - `-ERROR` or no sentinel — run `gh pr checks <PR_NUMBER>` once
 
 **Unknown is never green.** Unreadable required contexts report `-TIMEOUT … (required-contexts-unknown)` or `-ERROR` — treat as pending, never guess.
@@ -181,7 +181,7 @@ loom-daemon lease pr release <number> --role judge --watch-pid "${LOOM_AGENT_SES
 
 ```bash
 loom-daemon forge wait-checks <PR_NUMBER> --timeout 1800 --settle-red
-# Branch on first stdout line: GREEN/NONE (run No-Checks test), RED (judge-ci-red.md), HEAD-MOVED/TIMEOUT/ERROR (hand back), or fallback `gh pr checks <PR_NUMBER>`.
+# Use "How to Check CI Status" to interpret the first stdout line. Keep stderr for RED.
 ```
 ## Docs-Only Fast Path (WORK_LOG / WORK_PLAN / README, #6134)
 
