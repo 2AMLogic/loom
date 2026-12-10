@@ -1277,6 +1277,136 @@ fn an_outstanding_run_keeps_the_wait_pending() {
 }
 
 // ---------------------------------------------------------------------------
+// #17354: a later skipped run must not hide an earlier failure
+// ---------------------------------------------------------------------------
+
+const SMOKE: &str = "PDK-gated harness smoke test";
+
+/// The sky130-ldo#982 records: a label-gated job failed on the run its label
+/// fired (48547433580); a later label write ran the workflow again and
+/// skipped the job (48547476435). The newer `skipped` row replaced the failed
+/// one, and the wait settled GREEN on a red head.
+#[test]
+fn a_later_skipped_run_never_hides_an_earlier_failure() {
+    let job_url = "https://github.com/o/r/actions/runs/48547433580/job/1";
+    for old in ["failure", "timed_out"] {
+        for o in [opts(0), settled(0)] {
+            let f = Forge::new();
+            f.runs(
+                SHA,
+                &[
+                    job(SMOKE, old, 1, 48547433580, 1),
+                    job(SMOKE, "skipped", 2, 48547476435, 2),
+                ],
+            );
+            serve_flows(
+                &f,
+                vec![
+                    flow(48547433580, 1, "2026-12-10T10:00:00Z", "completed", Some(old)),
+                    flow(48547476435, 2, "2026-12-10T10:00:05Z", "completed", Some("skipped")),
+                ],
+            );
+            let got = go(&f, Selector::Pr(42), &o, &mut FakeClock::new());
+            assert_eq!(got.sentinel(), format!("LOOM-CHECKS-RED {SHA} {SMOKE}"), "{old}");
+            // The detail names the failed job's own run, not its skipped sibling.
+            assert_eq!(got.detail(), vec![format!("{SMOKE}\t{job_url}\t48547433580")], "{old}");
+        }
+    }
+}
+
+/// Per ROW, not per run: the later run succeeded overall, but skipped the job
+/// that failed. Nothing re-reported that job, so its failure stands.
+#[test]
+fn a_skipped_job_in_a_successful_later_run_still_reads_red() {
+    for flip in [false, true] {
+        let f = Forge::new();
+        let (mut rows, mut flows) = (
+            vec![
+                job(SMOKE, "failure", 1, 100, 1000),
+                job("Lint", "success", 1, 100, 1001),
+                job(SMOKE, "skipped", 2, 101, 1010),
+                job("Lint", "success", 2, 101, 1011),
+            ],
+            vec![
+                flow(100, 1, "2026-12-10T10:00:00Z", "completed", Some("failure")),
+                flow(101, 2, "2026-12-10T10:00:05Z", "completed", Some("success")),
+            ],
+        );
+        if flip {
+            rows.reverse();
+            flows.reverse();
+        }
+        f.runs(SHA, &rows);
+        serve_flows(&f, flows);
+        let got = go(&f, Selector::Pr(42), &settled(0), &mut FakeClock::new());
+        let Outcome::Red { failed, .. } = got else {
+            panic!("expected RED, got {got:?}");
+        };
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!((failed[0].name.as_str(), failed[0].run_id.as_str()), (SMOKE, "100"));
+    }
+}
+
+/// The case #17354 left open, decided: a skipped run is not the re-run that
+/// settles a cancellation. The cancelled row stays and holds the wait —
+/// `TIMEOUT`, never GREEN and never RED — as for any unreplaced cancellation.
+#[test]
+fn a_later_skipped_run_does_not_settle_a_cancellation() {
+    for o in [opts(0), settled(0)] {
+        let f = Forge::new();
+        f.runs(
+            SHA,
+            &[
+                job(SMOKE, "cancelled", 1, 100, 1000),
+                job(SMOKE, "skipped", 2, 101, 1010),
+            ],
+        );
+        serve_flows(
+            &f,
+            vec![
+                flow(100, 1, "2026-12-10T10:00:00Z", "completed", Some("cancelled")),
+                flow(101, 2, "2026-12-10T10:00:05Z", "completed", Some("skipped")),
+            ],
+        );
+        let got = go(&f, Selector::Pr(42), &o, &mut FakeClock::new());
+        assert_eq!(
+            got,
+            Outcome::Timeout {
+                sha: SHA.into(),
+                pending: vec![SMOKE.into()]
+            }
+        );
+    }
+}
+
+/// #14571 still holds beside the new rule: once a later run actually reports
+/// the job green, the cancelled and the skipped rows both stand behind it.
+#[test]
+fn a_real_replacement_still_settles_green_after_a_skipped_run() {
+    let f = Forge::new();
+    f.runs(
+        SHA,
+        &[
+            job(SMOKE, "cancelled", 1, 100, 1000),
+            job(SMOKE, "skipped", 2, 101, 1010),
+            job(SMOKE, "failure", 3, 102, 1020),
+            job(SMOKE, "success", 4, 103, 1030),
+        ],
+    );
+    serve_flows(
+        &f,
+        vec![
+            flow(100, 1, "2026-12-10T10:00:00Z", "completed", Some("cancelled")),
+            flow(101, 2, "2026-12-10T10:00:05Z", "completed", Some("skipped")),
+            flow(102, 3, "2026-12-10T10:00:09Z", "completed", Some("failure")),
+            flow(103, 4, "2026-12-10T10:00:13Z", "completed", Some("success")),
+        ],
+    );
+    let got = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+    assert_eq!(got, Outcome::Green { sha: SHA.into() });
+}
+
+// ---------------------------------------------------------------------------
 // #13940: a startup-failed run owns no check runs — RED, not an absence
 // ---------------------------------------------------------------------------
 
