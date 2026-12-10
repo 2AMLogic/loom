@@ -21,6 +21,7 @@ pub(crate) fn decision(why_a: &str) -> Decision {
         recommended: Some("keep".into()),
         deadline: None,
         context_links: vec![],
+        reversal: None,
     }
 }
 
@@ -595,4 +596,12 @@ fn graphql_editor_permission_controls_history_recovery() {
                 .contains("outside-account"));
         }
     }
+}
+
+#[test]
+fn reversal_flag_round_trips_without_changing_decision_digest() {
+    let plain = decision("why keep");
+    let mut flagged = plain.clone();
+    flagged.reversal = Some(true);
+    assert_eq!(digest_decision(&plain), digest_decision(&flagged));
 }

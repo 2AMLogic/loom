@@ -14,12 +14,12 @@ You address review findings, CI failures, or merge conflicts on an open PR label
    - Live gate read (`loom-daemon forge pr view <PR>`): non-zero exit on an issue number -> `refused` / `target_is_issue` (unreadable -> `failed` / `probe_failed`); `CLOSED`/`MERGED` -> `refused` / `closed`; `loom:frozen` or `loom:operator*` -> `refused` / `frozen`.
    - `loom-daemon lease pr claim <PR> --role doctor --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"` (exit `0`/`2` -> `gh pr edit <PR> --add-label "loom:treating"`; exit `4`/`7` -> peer active, stand down with `refused` / `claimed`).
 2. **Isolated worktree, fix & push**:
-   - Work inside the PR's managed worktree (`./.loom/scripts/pr-worktree.sh <PR>`, or the existing `.loom/worktrees/issue-<N>` worktree on the PR's branch; never edit the primary checkout on `main`) and merge `origin/main` cleanly when `loom:merge-conflict` is present.
-   - Run relevant tests locally (using `CARGO_TARGET_DIR="$PWD/target"` or `loom-daemon scratch dir cargo-target` for Rust — never `$TMPDIR`; run `loom-daemon preflight` if `buildGate` is enabled), commit, and `git push`.
+   - `WT="$(set -o pipefail; ./.loom/scripts/pr-worktree.sh <PR> | tail -n 1)"` (last stdout line). Exit `1`: reuse only the branch holder it names. `git -C "$WT" branch --show-current` must equal the PR's `headRefName`, else stop (`failed` / `handback_failed`). Merge `origin/main` when `loom:merge-conflict` is present.
+   - Tool calls are fresh shells: write the absolute `WT` literally. There run relevant tests (`CARGO_TARGET_DIR="$PWD/target"` for Rust, never `$TMPDIR`; `loom-daemon preflight` if `buildGate`), commit, `git push`, print `git -C <WT> rev-parse HEAD` (failed: stop, `failed` / `handback_failed`).
 3. **Comment, handback & lease release**:
-   - Post a concise resolution summary (`loom-daemon forge comment <PR> --pr --body-file <summary.md>` or `gh pr comment <PR> --body-file <summary.md>`).
-   - Hand back at the pushed SHA: `loom-daemon forge doctor-handback <PR> --expected-head-sha "$(git rev-parse HEAD)"` (if `doctor-handback` exits `1`, release lease and report `failed` / `handback_failed`).
-   - Release PR lease: `loom-daemon lease pr release <PR> --role doctor --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"`.
+   - Post a concise resolution summary (`loom-daemon forge comment <PR> --pr --body-file <summary.md>`).
+   - Hand back at that SHA: `loom-daemon forge doctor-handback <PR> --expected-head-sha <SHA>` (`0`/`10` -> `verdict` / `fixed`; `12` -> `failed` / `head_moved`; else `failed` / `handback_failed`).
+   - Release PR lease on every path before the outcome line: `loom-daemon lease pr release <PR> --role doctor --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"`.
 4. **Harness friction (optional, non-blocking)**: `loom-daemon report-friction record --category <cat> --summary "..." 2>/dev/null || true`.
-5. **Step outcome line (final reply text, very last line)**: When `Target` names a PR `<PR>`, end your final reply text — **never** `echo`/`printf` inside a Bash tool call (`#14841`) — with:
+5. **Step outcome line (final reply text, very last line)**: When `Target` names `<PR>`, end your final reply text — **never** `echo`/`printf` in a Bash tool call (`#14841`) — with:
    `LOOM_STEP_OUTCOME role=doctor target=<PR> class=<verdict|noop|refused|failed> reason=<fixed|no_fix_needed|handback_failed|target_is_issue|closed|frozen|claimed|head_moved|probe_failed>`
