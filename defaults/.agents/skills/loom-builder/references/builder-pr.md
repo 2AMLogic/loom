@@ -401,7 +401,7 @@ When creating a PR, verify:
 7. PR description includes verification table for each criterion
 8. Tests added/updated as needed
 9. Follow the "DCO sign-off" outcome before handoff, pausing on a command error. Verify that no commit carries an agent `Signed-off-by:` trailer.
-10. `## Test Plan` includes a `TDD:` line for any diff touching executing code (see "Test-First Discipline" above) — omit only for docs/config/ADR-only changes
+10. `## Test Plan` includes a `TDD:` line for any diff touching executing code (see [Test-First Discipline](./builder-pr-checks.md#test-first-discipline-tdd-line-required-in-pr-body)) — omit only for docs/config/ADR-only changes
 11. `## Rollout check` section present if the PR is a host-move PR (see "Rollout check" above)
 12. **Synced with latest `origin/main` immediately before push** — "Pre-Push Rebase: Sync with `origin/main`" below
 

@@ -33,6 +33,8 @@
 //! alone.
 
 mod links;
+#[cfg(test)]
+mod prompt_audit;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

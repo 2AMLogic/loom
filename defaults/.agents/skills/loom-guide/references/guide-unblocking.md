@@ -132,7 +132,7 @@ dependency caused a live flip-flop loop on #4492 (Curator repeatedly stripped
 **#7267 extension**: the original check above only looked at the linked PR's
 *labels*. It missed a linked PR's *merge state* — `mergeable ==
 "CONFLICTING"` or `mergeStateStatus` in (`DIRTY`, `CONFLICTING`), which
-`curator.md`'s "When Dependencies Complete" check has always also treated as
+the [When Dependencies Complete](../../loom-curator/references/curator-dependencies.md#when-dependencies-complete) check has always also treated as
 an independent, sufficient block signal — and it missed `loom:operator` (a
 Champion merge-risk hold: a human decision is pending on that PR, so
 restoring `loom:issue` and re-queuing the issue for a **new** Builder is

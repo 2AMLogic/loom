@@ -98,12 +98,6 @@ Check the PR description and linked issue before evaluating the code.
 
 When you spot N-bound build-pipeline code, **measure it or block on it** — do not file it as a non-blocking follow-up. A "several minutes added" note in a Judge review can translate directly into a killed production deploy.
 
-### Infrastructure
-
-- **Does this PR introduce a new required repo secret or variable** (a new `secrets.*` / `vars.*` reference in a workflow, a new required env var in a deploy/build script, a new config field with no default)? If so, is it already provisioned (check with `gh secret list` / `gh variable list` if accessible, or ask the PR description to confirm), or is it explicitly flagged to the operator in the PR description/comments before merge?
-- A merged workflow change that references an unprovisioned secret fails silently in CI/CD until an operator notices — treat an unflagged new-secret requirement as blocking, not a non-blocking note (see #4974, where a landed `dashboard-deploy.yml` needed a new secret discovered only post-merge).
-- If the new secret/var is genuinely fine to provision after merge (e.g. the workflow already fails loudly and files a tracking issue rather than deploying silently), confirm that failure path exists and is forge-visible before approving.
-
 ### Test Plan Execution
 
 When a PR includes a "## Test Plan" section in its description, the Judge should extract and execute the automatable steps.
@@ -157,7 +151,7 @@ Include a "Test Execution" section in your evaluation comment:
 | All test plan steps are observation-only | Document that none were automatable |
 | Test plan step fails | Report the failure; use judgment on whether to block approval |
 
-**Important:** Test plan execution supplements the evaluation — it is not a blocking requirement; use judgment about whether a failure warrants requesting changes or is acceptable with a note. **The one carve-out is the next subsection**, whose live-verification evidence *is* blocking whenever either of its two triggers fires.
+**Important:** Test plan execution supplements the evaluation — it is not a blocking requirement; use judgment about whether a failure warrants requesting changes or is acceptable with a note. The [live-verification exception](./judge-reference.md#live-verification-and-the-circular-fixture-smell) requires evidence whenever either trigger applies.
 
 ## Spec Reconciliation
 
@@ -206,7 +200,7 @@ Define `spec_reconcile` from this block before calling it. Copy its `spec=… co
 
 ## Test-First (TDD) Claim Verification
 
-Builder's PR template (`builder-pr.md` § "Test-First Discipline") asks every
+Builder's PR template ([Test-First Discipline](../../loom-builder/references/builder-pr-checks.md#test-first-discipline-tdd-line-required-in-pr-body)) asks every
 PR touching executing code to carry a `TDD:` line in its `## Test Plan`
 section (#5849, ADR-0015 `docs/adr/0015-builder-test-first-checkpoint.md`).
 That is the maker half of the maker/checker pattern; you are the **checker** —
@@ -335,13 +329,7 @@ Classify each finding by what you observed.
 
 Separate the observed symptom from a hypothesis about its cause. Quote the command and output, cite the source for any numeric bound, and mark an unverified mechanism as such. A later measurement that refutes the hypothesis can close the issue with evidence. Complete the current review before pursuing unrelated findings.
 
-## Mechanical Resync PRs in a Consumer Repo (#16050)
-
-A resync PR (`chore: resync installed Loom surfaces` or the daemon's `chore(loom): resync installed Loom to v`, #17039) whose findings sit in copied Loom files that are byte-identical to the upstream release does not block: the defect is filed on `2AMLogic/loom` and the PR is approved (operator rulings 2026-11-29 and 2026-12-06). The proof and the dispositions are in:
-
-| File | Load when |
-|---|---|
-| [`resync-pr-upstream-defects.md`](./resync-pr-upstream-defects.md) | The PR title begins `chore: resync installed Loom surfaces` or `chore(loom): resync installed Loom to v` and a finding sits in a copied Loom file, before any `changes-requested` verdict on it (or a re-review of one) |
+For copied Loom files on a resync PR, follow [Mechanical Resync PRs in a Consumer Repo](../SKILL.md#mechanical-resync-prs-in-a-consumer-repo-16050).
 
 ## Fleet-Comms Etiquette (optional)
 

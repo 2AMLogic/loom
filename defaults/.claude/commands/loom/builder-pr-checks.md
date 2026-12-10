@@ -425,7 +425,7 @@ retroactively while writing the PR body:**
   code) — then fix — then confirm it passes.
 - If you did this, the `TDD:` line's `<test path>` must be a real path in your
   diff — Judge checks it against the changed-files list (see
-  `judge.md` § "Test-First (TDD) Claim Verification"). Do not write `yes` for
+  [Test-First (TDD) Claim Verification](judge-evaluation.md#test-first-tdd-claim-verification)). Do not write `yes` for
   a test you added *after* confirming the fix already worked; that is exactly
   the unverified self-report this checkpoint exists to catch. If you didn't
   actually write the test first, write `TDD: no` and say why (e.g. "test

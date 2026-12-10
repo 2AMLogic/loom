@@ -578,7 +578,7 @@ GUIDE_DOCS_PR_EXCLUDE='((.headRefName // "") | startswith("docs/guide-update")) 
 # a patch there is exactly what every future resync overwrites (rjwalters/repo
 # #280, restored after being stripped in #391 and #398).
 #
-# Mirrors curator.md's "Multi-phase sweep dependency check" (`git show
+# Mirrors curator-finding-work.md's "Multi-phase sweep dependency check" (`git show
 # origin/main:path` instead of trusting the local checkout) and
 # check-main-freshness.sh's bounded-fetch convention (`timeout 5`, degrade to
 # the local value on any failure — offline, no `timeout` binary, detached

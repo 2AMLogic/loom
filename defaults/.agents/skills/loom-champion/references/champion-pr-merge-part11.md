@@ -341,7 +341,7 @@ The two comments the decision turns on are the **latest** Judge rejection and th
 
 ### Step 3: Apply the forward-progress test
 
-This is the **same test** as the sweep's in-sweep distinct-defect exception (`sweep.md` → "Doctor-cycle cap" → "Distinct-defect exception"), applied at a different decision point: periodic, post-mortem, with the full history instead of the dying sweep's local context.
+This is the **same test** as the sweep's in-sweep distinct-defect exception ([Doctor-cycle cap](../../loom-sweep/references/sweep-execution-model-part2.md#doctor-cycle-cap-sweepmax_doctor_cycles-issue-3668) → "Distinct-defect exception"), applied at a different decision point: periodic, post-mortem, with the full history instead of the dying sweep's local context.
 
 **Grant only when ALL of these hold:**
 

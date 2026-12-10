@@ -66,7 +66,7 @@ runs the same four gates, in the same order, as `guide.md` →
    leaves the hold on; Step 5 without it cleared the hold — and,
    because such an issue carried `loom:issue` before it was built, restored it
    — under a PR that could not land (#15950). `has_superseding_block "$blocked"`
-   is inlined verbatim from `guide.md` → "Superseding Block Check"
+   is inlined verbatim from [Superseding Block Check](../../loom-guide/references/guide-unblocking.md#superseding-block-check-4634-extended-7267)
    (`test-champion-pr-merge-unblock-gates.sh` pins the two copies
    byte-identical); `true` leaves `loom:blocked` in place — no label edit, no
    comment, gates 3–4 unrun.
@@ -79,7 +79,7 @@ runs the same four gates, in the same order, as `guide.md` →
    `loom:issue`: an issue parked by the Curator *before* approval
    (`by=curator`, no `points:N`, no Champion evaluation) would otherwise jump
    straight into the Builder queue. `was_previously_approved "$blocked"` is
-   inlined verbatim from `guide.md` → "Approval Archaeology" (same
+   inlined verbatim from [Approval Archaeology](../../loom-guide/references/guide-unblocking.md#approval-archaeology-restore-vs-dont-grant) (same
    byte-identity pin): `true` restores `loom:issue`; `false` removes only
    `loom:blocked` and the issue re-enters curation/approval.
 
@@ -101,7 +101,7 @@ if [ -z "$BLOCKED_ISSUES" ]; then
   exit 0
 fi
 
-# guide.md → "Superseding Block Check", inlined VERBATIM so Step 5 and Guide's
+# guide-unblocking.md → "Superseding Block Check", inlined VERBATIM so Step 5 and Guide's
 # check_and_unblock cannot diverge on what "blocked for another reason" means
 # (#15950): edit both copies together; test-champion-pr-merge-unblock-gates.sh
 # fails on any drift.
@@ -149,7 +149,7 @@ has_superseding_block() {
   echo "false"
 }
 
-# guide.md → "Approval Archaeology", inlined VERBATIM so Step 5 and Guide's
+# guide-unblocking.md → "Approval Archaeology", inlined VERBATIM so Step 5 and Guide's
 # check_and_unblock cannot diverge on what "previously approved" means
 # (#15942): edit both copies together; test-champion-pr-merge-unblock-gates.sh
 # fails on any drift.

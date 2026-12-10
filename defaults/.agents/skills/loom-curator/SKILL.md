@@ -94,30 +94,7 @@ gh api -X DELETE "repos/{owner}/{repo}/issues/$N/labels/loom%3Acurating" > /dev/
 printf 'LOOM_STEP_OUTCOME role=curator target=%s class=noop reason=needs_reproduction\n' "$N"
 ```
 
-**Completion recipe.** Run the affected-files check and resolve dependencies. Write the trusted points marker and the body estimate, then run `loom-daemon curation-complete` as specified in [curator-estimate.md](./references/curator-estimate.md). The daemon applies `points:N` and `loom:curated` and removes stale points labels. On refusal keep the claim, resolve the error and retry. Only after success remove `loom:curating` and `loom:triage` if present, using individual label DELETEs. Leave approval to the roles listed under “Who promotes.”
-
-> **Verify against build base (origin/main).** You run in the user's working tree (uncommitted files visible); the Builder runs in a fresh worktree off `origin/main`. Before completion, collect every known implementation path from the issue, comments and your draft, including paths mentioned only in prose. In the same shell call as the check below, combine the existing section and inline paths into `AFFECTED_ENTRIES`, one Markdown bullet per path (for example, '- `docs/intro.md`'). Preserve intentional new-file markers. Use a private checklist so a short, ready issue can keep its original wording.
->
-> ```bash
-> BODY_FILE=$(mktemp) || exit 1
-> printf '%s\n' '## Affected Files' "${AFFECTED_ENTRIES[@]}" > "$BODY_FILE" || exit 1
-> rc=0
-> if git fetch origin --quiet; then
->   loom-daemon affected-files check --body-file "$BODY_FILE" || rc=$?
-> else
->   rc=3
-> fi
-> rm -f "$BODY_FILE"
-> printf 'rc=%s\n' "$rc"
-> ```
->
-> Branch on `rc` alone:
-> - **`0`**: proceed. Every listed path is on `origin/main` or marked new. An empty list establishes nothing about a file.
-> - **`11`** (an `uncommitted` path: in your working tree, not on `origin/main`): the Builder's worktree would lack it. Comment naming those paths and the two fixes (commit + push them, or rescope to committed files), then `loom-daemon park-record apply --issue "$N" --reason "uncommitted Affected Files" --by curator`. Do not apply `loom:curated`; stop. The user removes `loom:blocked` once the files are pushed.
-> - **`10`** (an `unknown` path: on neither): a typo, or a file the issue creates that you did not mark. If you can tell which, correct the private entry, record the clarification in your comment and re-run (two fixes at most). Still `10`, or you cannot tell: name the paths in your curator comment, ask which it is, and continue curating. **Never `loom:blocked`**, with one exception: a path an open issue/PR is to create is a dependency, parked with `park-record apply --blocked-by <that number>` (`.loom/docs/park-record.md`).
-> - **anything else** (`3`; `2`/`127` from a daemon without this verb): the check did not run. Say so in your curator comment and continue: never park on it, never report it as passed.
->
-> **Mark a file the issue creates** with `(new)` after its path, or list it under a `### New files` sub-heading; unmarked, it reads as `unknown`.
+**Completion recipe.** Run the [affected-files check against the build base](./references/curator-activities.md#verify-against-build-base) and follow its exit-code rules, then resolve dependencies. Write the trusted points marker and the body estimate, then run `loom-daemon curation-complete` as specified in [curator-estimate.md](./references/curator-estimate.md). The daemon applies `points:N` and `loom:curated` and removes stale points labels. On refusal keep the claim, resolve the error and retry. Only after success remove `loom:curating` and `loom:triage` if present, using individual label DELETEs. Leave approval to the roles listed under “Who promotes.”
 
 ## Decomposing Oversized Issues
 

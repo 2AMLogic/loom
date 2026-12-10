@@ -8,7 +8,7 @@ Evaluate `loom:review-requested` PRs in `.loom/worktrees/pr-<N>` (`pr-worktree.s
 | [`judge-claims.md`](judge-claims.md) | Stale `loom:reviewing` claim evaluation and claim-activity markers |
 | [`judge-fallback.md`](judge-fallback.md) | Fallback Queue (review only) |
 | [`judge-merge-conflicts.md`](judge-merge-conflicts.md) | `DIRTY` PRs: automated update, Simple/Complex conflicts |
-| [`judge-ci-pending.md`](judge-ci-pending.md) | Pending-CI foreground wait and handback |
+| [`judge-ci-pending.md`](judge-ci-pending.md) | Pending-CI foreground wait and zero check-runs at a head older than two hours |
 | [`judge-env-gap.md`](judge-env-gap.md) | Environment cannot verify a needed command |
 | [`judge-pr-linking.md`](judge-pr-linking.md) | PR description / linked-issue checks |
 | [`judge-review-reconciliation.md`](judge-review-reconciliation.md) | Formal review and inline thread reconciliation details |
@@ -17,7 +17,7 @@ Evaluate `loom:review-requested` PRs in `.loom/worktrees/pr-<N>` (`pr-worktree.s
 | [`judge-worktree.md`](judge-worktree.md) | PR Branch Isolation and `pr-worktree.sh` checkout |
 | [`judge-rebase.md`](judge-rebase.md) | Fast-Track (conflict-only) evaluation |
 | [`judge-evaluation.md`](judge-evaluation.md) | Autonomy, Formal Review (#7647), Focus Areas, TDD, trivial fixes, follow-up issues (`./.loom/scripts/create-issue.sh`), completion |
-| [`judge-ci-red.md`](judge-ci-red.md) | `LOOM-CHECKS-RED` / `post-verdict.sh` exit 6; zero check-runs at head for >2h (2am#6467) |
+| [`judge-ci-red.md`](judge-ci-red.md) | `LOOM-CHECKS-RED` / `post-verdict.sh` exit 6 |
 | [`judge-reference.md`](judge-reference.md) | Scoring rubric, escalation, edge cases; Stale-Read Gate (`post-verdict.sh` exit 7/8/10, #12614) |
 | [`resync-pr-upstream-defects.md`](resync-pr-upstream-defects.md) | Copied Loom files on `chore: resync...` PRs |
 | [`cargo-target-isolation.md`](cargo-target-isolation.md) | Local `cargo` builds/tests |
@@ -81,7 +81,7 @@ fi
    IFS=$'\t' read -r REVIEW_BASE_SHA REVIEW_HEAD_SHA <<< "$REVIEW_REFS"
    [[ "$REVIEW_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$REVIEW_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
    ```
-4b. **Check docs-only fast-path eligibility** (load [`judge-docs-only-fast-path.md`](judge-docs-only-fast-path.md) per "Docs-Only Fast Path (WORK_LOG / WORK_PLAN / README, #6134)" below, only when the changed-file list is confined to the allowlist) — if the changed-file list is an exact match against the fast-path allowlist **and the PR has no closing-issue reference** (Step 3 of the sibling, #14182) **and every WORK_LOG record the diff adds verifies against the base repository** (Step 4 of the sibling, #13760) **and any change to WORK_PLAN.md's `guide:plan-body` region carries the machine-rendered `written` receipt with a matching render-hash** (Step 5 of the sibling, #15220), skip steps 5-7b and Evaluation Focus Areas; go straight to CI Status Check, formal-review reconciliation (#7647), and the fast-path approval write. Read the changed-file list **here, always, before the load decision** (never `gh pr view --json files`, which truncates at 100 files, #4613):
+4b. **Check docs-only fast-path eligibility** (load [`judge-docs-only-fast-path.md`](judge-docs-only-fast-path.md) per "Docs-Only Fast Path (WORK_LOG / WORK_PLAN / README, #6134)" below, only when the changed-file list is confined to the allowlist) — if the changed-file list is an exact match against the fast-path allowlist **and the PR has no closing-issue reference** (Step 3 of the sibling, #14182) **and every WORK_LOG record the diff adds verifies against the base repository** (Step 4 of the sibling, #13760) **and any change to WORK_PLAN.md's `guide:plan-body` region carries the machine-rendered `written` receipt with a matching render-hash** (Step 5 of the sibling, #15220), skip the checkout and [Evaluation Focus Areas](judge-evaluation.md#evaluation-focus-areas). Proceed to CI Status Check, formal-review reconciliation (#7647), and the fast-path approval write. Read the changed-file list **here, always, before the load decision** (never `gh pr view --json files`, which truncates at 100 files, #4613):
    ```bash
    FILES=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename') || FILES=""
    ```
@@ -149,7 +149,7 @@ Load [`judge-ci-red.md`](judge-ci-red.md) for any `LOOM-CHECKS-RED` or `post-ver
 
 ### When CI is Pending
 
-Reuse the triggering snapshot (make no new CI poll). On `LOOM-CHECKS-HEAD-MOVED*` or pending checks (except >2h zero check-runs, see [`judge-ci-red.md`](judge-ci-red.md#zero-check-runs-at-head-2am6467)), leave `loom:review-requested`, remove `loom:reviewing`, and release with `--skip-reason ci-pending`:
+Reuse the triggering snapshot (make no new CI poll). On `LOOM-CHECKS-HEAD-MOVED*` or pending checks (except >2h zero check-runs, see [Zero check-runs at the reviewed head](judge-ci-pending.md#zero-check-runs-at-the-reviewed-head)), leave `loom:review-requested`, remove `loom:reviewing`, and release with `--skip-reason ci-pending`:
 
 On `LOOM-CHECKS-TIMEOUT` or `LOOM-CHECKS-NO-RUN` with a head more than two hours old, load [`judge-ci-pending.md`](judge-ci-pending.md) and check for missing CI before releasing.
 
@@ -174,7 +174,7 @@ loom-daemon forge wait-checks <PR_NUMBER> --timeout 1800 --settle-red
 |---|---|
 | [`judge-docs-only-fast-path.md`](judge-docs-only-fast-path.md) | Step 4b's `$FILES` matches only root `WORK_LOG.md` / `WORK_PLAN.md` / `README.md` or rotated archives |
 
-**Fails closed:** without running that sibling, there is no fast path — continue with full evaluation (Evaluation Focus Areas).
+**Fails closed:** without running that sibling, there is no fast path — continue with full evaluation ([Evaluation Focus Areas](judge-evaluation.md#evaluation-focus-areas)).
 
 **Sibling absent (#16205).** When the load condition in the table above is
 met but the sibling is not found where that table points (this repo's
@@ -185,8 +185,7 @@ installed copy of this prompt for the pre-#15236 inlined definition,
 
 - **Present** — the installed surfaces predate #15236: the checks are still
   inlined here; only the sibling's location is new. Report "installed surfaces predate #15236 (fast path still inlined in this repo's prompt); run `./.loom/scripts/resync-installed.sh`"
-  and continue with the full evaluation (steps 5-7b and the Evaluation
-  Focus Areas).
+  and continue with the full evaluation at Primary Queue step 5.
 - **Absent too** — a genuinely missing file: report
   "`judge-docs-only-fast-path.md` isn't installed in this repo" and continue
   with the full evaluation.

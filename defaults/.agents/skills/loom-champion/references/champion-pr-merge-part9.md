@@ -430,7 +430,7 @@ continuation lines, joined into one line.
 
 `## Test Plan` and `## Dependencies` checklists are deliberately **not** swept.
 Test-plan execution is Judge's, and its posture there is explicitly non-blocking
-(`judge.md` → "Test Execution"); folding it in here would hold issues on steps
+([Test Plan Execution](../../loom-judge/references/judge-evaluation.md#test-plan-execution)); folding it in here would hold issues on steps
 this gate has no standing to gate. **An issue with no AC heading at all yields no
 items (exit `10`) and the issue is handled exactly as it was before this gate existed**
 — that is the common case and it must stay a no-op.
@@ -457,7 +457,7 @@ output"), `production` ("production build"), `manual`, `observe`, and
 ordinary acceptance-criteria prose constantly, so a bare-substring vocabulary
 would flag essentially every issue and train its readers to ignore the gate —
 the same instruction-shaped-fragment discipline `warn-operator-gated.sh` applies
-to its own `PHRASES` (see `sweep.md` → "Operator-gate advisory scan").
+to its own `PHRASES` (see [Operator-gate advisory scan](../../loom-sweep/references/sweep-scheduling-signals.md#operator-gate-advisory-scan-body-phrase--title-prefix-detection-5137-extended-6391)).
 
 **One whole-item exemption: the `out-of-band: none` declaration (#16385, #16871).**
 An item whose *entire* text is the bare `out-of-band: none` or the sentence

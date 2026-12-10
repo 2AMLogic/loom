@@ -128,8 +128,7 @@ progress is one item, the root, never one hold per member (the 2026-11-29
 incidents: twelve and eight approved members held one by one, each asking for
 a release that could land nothing, while nobody owned the draft at the
 bottom). The helper below posts one notice per chain, on the root, and
-nothing on the member; **Guide owns the root from there** (`guide.md` →
-"Stack Roots"). Define both helpers before Part 1's block; Part 1c runs the
+nothing on the member; **Guide owns the root from there** ([Stack Roots](guide-unblocking-pr.md#stack-roots-a-chain-whose-root-cannot-progress-15970)). Define both helpers before Part 1's block; Part 1c runs the
 second.
 
 ```bash
@@ -174,7 +173,7 @@ champion_stack_root_notice() {
   PR_STACK_MEMBERS=$(pr_stack_field "$line" members)
   PR_STACK_LINES=$(pr_stack_field "$line" lines)
   PR_STACK_TIP=$(pr_stack_field "$line" tip)
-  # Notice only where Guide acts (guide.md -> "Stack Roots"): an unowned root,
+  # Notice only where Guide acts (guide-unblocking-pr.md -> "Stack Roots"): an unowned root,
   # or a draft root in a lane. held / frozen / external get nothing.
   case "$PR_STACK_LANE" in
     unowned) ;;
@@ -195,7 +194,7 @@ champion_stack_root_notice() {
 
 PR #$pr is one of $PR_STACK_MEMBERS open PRs stacked bottom-up on #$PR_STACK_ROOT. Nothing in the chain can merge until #$PR_STACK_ROOT lands, and it cannot progress on its own right now: it is $why (lane: $PR_STACK_LANE). The chain is $PR_STACK_LINES off the default branch at tip #$PR_STACK_TIP.
 
-This is not a hold: no label was added to any member and nothing needs releasing — Champion does not merge stack members either way. **Guide owns the root** (\`guide.md\` → "Stack Roots"): it marks a ready root ready for review, routes a conflicting one to Doctor, or asks the operator once per chain. Members merge bottom-up as each base is retargeted after its parent lands.
+This is not a hold: no label was added to any member and nothing needs releasing — Champion does not merge stack members either way. **Guide owns the root** (\`guide-unblocking-pr.md\` → "Stack Roots"): it marks a ready root ready for review, routes a conflicting one to Doctor, or asks the operator once per chain. Members merge bottom-up as each base is retargeted after its parent lands.
 
 ---
 *Automated by Champion role*"
@@ -4075,7 +4074,7 @@ continuation lines, joined into one line.
 
 `## Test Plan` and `## Dependencies` checklists are deliberately **not** swept.
 Test-plan execution is Judge's, and its posture there is explicitly non-blocking
-(`judge.md` → "Test Execution"); folding it in here would hold issues on steps
+([Test Plan Execution](judge-evaluation.md#test-plan-execution)); folding it in here would hold issues on steps
 this gate has no standing to gate. **An issue with no AC heading at all yields no
 items (exit `10`) and the issue is handled exactly as it was before this gate existed**
 — that is the common case and it must stay a no-op.
@@ -4102,7 +4101,7 @@ output"), `production` ("production build"), `manual`, `observe`, and
 ordinary acceptance-criteria prose constantly, so a bare-substring vocabulary
 would flag essentially every issue and train its readers to ignore the gate —
 the same instruction-shaped-fragment discipline `warn-operator-gated.sh` applies
-to its own `PHRASES` (see `sweep.md` → "Operator-gate advisory scan").
+to its own `PHRASES` (see [Operator-gate advisory scan](sweep-scheduling-signals.md#operator-gate-advisory-scan-body-phrase--title-prefix-detection-5137-extended-6391)).
 
 **One whole-item exemption: the `out-of-band: none` declaration (#16385, #16871).**
 An item whose *entire* text is the bare `out-of-band: none` or the sentence
@@ -4307,7 +4306,7 @@ runs the same four gates, in the same order, as `guide.md` →
    leaves the hold on; Step 5 without it cleared the hold — and,
    because such an issue carried `loom:issue` before it was built, restored it
    — under a PR that could not land (#15950). `has_superseding_block "$blocked"`
-   is inlined verbatim from `guide.md` → "Superseding Block Check"
+   is inlined verbatim from [Superseding Block Check](guide-unblocking.md#superseding-block-check-4634-extended-7267)
    (`test-champion-pr-merge-unblock-gates.sh` pins the two copies
    byte-identical); `true` leaves `loom:blocked` in place — no label edit, no
    comment, gates 3–4 unrun.
@@ -4320,7 +4319,7 @@ runs the same four gates, in the same order, as `guide.md` →
    `loom:issue`: an issue parked by the Curator *before* approval
    (`by=curator`, no `points:N`, no Champion evaluation) would otherwise jump
    straight into the Builder queue. `was_previously_approved "$blocked"` is
-   inlined verbatim from `guide.md` → "Approval Archaeology" (same
+   inlined verbatim from [Approval Archaeology](guide-unblocking.md#approval-archaeology-restore-vs-dont-grant) (same
    byte-identity pin): `true` restores `loom:issue`; `false` removes only
    `loom:blocked` and the issue re-enters curation/approval.
 
@@ -4342,7 +4341,7 @@ if [ -z "$BLOCKED_ISSUES" ]; then
   exit 0
 fi
 
-# guide.md → "Superseding Block Check", inlined VERBATIM so Step 5 and Guide's
+# guide-unblocking.md → "Superseding Block Check", inlined VERBATIM so Step 5 and Guide's
 # check_and_unblock cannot diverge on what "blocked for another reason" means
 # (#15950): edit both copies together; test-champion-pr-merge-unblock-gates.sh
 # fails on any drift.
@@ -4390,7 +4389,7 @@ has_superseding_block() {
   echo "false"
 }
 
-# guide.md → "Approval Archaeology", inlined VERBATIM so Step 5 and Guide's
+# guide-unblocking.md → "Approval Archaeology", inlined VERBATIM so Step 5 and Guide's
 # check_and_unblock cannot diverge on what "previously approved" means
 # (#15942): edit both copies together; test-champion-pr-merge-unblock-gates.sh
 # fails on any drift.
@@ -4979,7 +4978,7 @@ The two comments the decision turns on are the **latest** Judge rejection and th
 
 ### Step 3: Apply the forward-progress test
 
-This is the **same test** as the sweep's in-sweep distinct-defect exception (`sweep.md` → "Doctor-cycle cap" → "Distinct-defect exception"), applied at a different decision point: periodic, post-mortem, with the full history instead of the dying sweep's local context.
+This is the **same test** as the sweep's in-sweep distinct-defect exception ([Doctor-cycle cap](sweep-execution-model.md#doctor-cycle-cap-sweepmax_doctor_cycles-issue-3668) → "Distinct-defect exception"), applied at a different decision point: periodic, post-mortem, with the full history instead of the dying sweep's local context.
 
 **Grant only when ALL of these hold:**
 

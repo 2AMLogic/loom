@@ -16,7 +16,7 @@ pub(super) struct SectionIndex {
     document_for_part: BTreeMap<PathBuf, usize>,
 }
 
-fn headings(text: &str) -> impl Iterator<Item = &str> {
+pub(super) fn headings(text: &str) -> impl Iterator<Item = &str> {
     let mut fence = FenceState::default();
     text.lines().filter_map(move |line| {
         if fence.step(line) {
@@ -33,7 +33,7 @@ fn headings(text: &str) -> impl Iterator<Item = &str> {
 
 // Match the repository's scripts/check-doc-tocs.sh slug rules. Duplicate
 // headings are numbered in the source document and independently on each page.
-fn heading_id(title: &str, used: &mut BTreeSet<String>) -> String {
+pub(super) fn heading_id(title: &str, used: &mut BTreeSet<String>) -> String {
     static INLINE_LINK: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\[([^\]]*)\]\([^)]*\)").unwrap());
     let label = INLINE_LINK.replace_all(title, "$1");

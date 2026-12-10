@@ -151,8 +151,7 @@ progress is one item, the root, never one hold per member (the 2026-11-29
 incidents: twelve and eight approved members held one by one, each asking for
 a release that could land nothing, while nobody owned the draft at the
 bottom). The helper below posts one notice per chain, on the root, and
-nothing on the member; **Guide owns the root from there** (`guide.md` →
-"Stack Roots"). Define both helpers before Part 1's block; Part 1c runs the
+nothing on the member; **Guide owns the root from there** ([Stack Roots](../../loom-guide/references/guide-unblocking-pr.md#stack-roots-a-chain-whose-root-cannot-progress-15970)). Define both helpers before Part 1's block; Part 1c runs the
 second.
 
 ```bash
@@ -197,7 +196,7 @@ champion_stack_root_notice() {
   PR_STACK_MEMBERS=$(pr_stack_field "$line" members)
   PR_STACK_LINES=$(pr_stack_field "$line" lines)
   PR_STACK_TIP=$(pr_stack_field "$line" tip)
-  # Notice only where Guide acts (guide.md -> "Stack Roots"): an unowned root,
+  # Notice only where Guide acts (guide-unblocking-pr.md -> "Stack Roots"): an unowned root,
   # or a draft root in a lane. held / frozen / external get nothing.
   case "$PR_STACK_LANE" in
     unowned) ;;
@@ -218,7 +217,7 @@ champion_stack_root_notice() {
 
 PR #$pr is one of $PR_STACK_MEMBERS open PRs stacked bottom-up on #$PR_STACK_ROOT. Nothing in the chain can merge until #$PR_STACK_ROOT lands, and it cannot progress on its own right now: it is $why (lane: $PR_STACK_LANE). The chain is $PR_STACK_LINES off the default branch at tip #$PR_STACK_TIP.
 
-This is not a hold: no label was added to any member and nothing needs releasing — Champion does not merge stack members either way. **Guide owns the root** (\`guide.md\` → "Stack Roots"): it marks a ready root ready for review, routes a conflicting one to Doctor, or asks the operator once per chain. Members merge bottom-up as each base is retargeted after its parent lands.
+This is not a hold: no label was added to any member and nothing needs releasing — Champion does not merge stack members either way. **Guide owns the root** (\`guide-unblocking-pr.md\` → "Stack Roots"): it marks a ready root ready for review, routes a conflicting one to Doctor, or asks the operator once per chain. Members merge bottom-up as each base is retargeted after its parent lands.
 
 ---
 *Automated by Champion role*"

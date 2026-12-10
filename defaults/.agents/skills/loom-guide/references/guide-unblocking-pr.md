@@ -184,8 +184,7 @@ guide_stack_roots() {
 A `loom:blocked` **issue** whose park names no blocker and whose reason is only
 "awaiting (Architect) revision" / "awaiting a design epic" is read by no role:
 this sweep needs a named blocker, Curator's queues exclude `loom:blocked`. Move
-it onto the revise path Curator already handles ("Revising a Champion
-send-back" in `curator.md`) — no new label. `convert_awaiting_revision_parks`
+it onto the revise path Curator already handles ([Revising a Champion send-back](../../loom-curator/references/curator-dependencies.md#revising-a-champion-send-back-10753-11860)) — no new label. `convert_awaiting_revision_parks`
 runs right after `check_and_unblock`; it converts in one step (remove
 `loom:blocked`, add `loom:triage`, strip the park record, post the revision ask)
 and leaves **alone** anything that:
@@ -286,9 +285,9 @@ convert_awaiting_revision_parks() {
     awaiting_revision_park "$body" "$blocked_at" || continue
     newbody=$(grep -vE '^[[:space:]]*<!-- loom:park .* -->[[:space:]]*$' <<<"$body")
     gh issue edit "$number" --body "$newbody" && gh issue edit "$number" --remove-label "loom:blocked" --add-label "loom:triage" || continue
-    # Curator keys on the hash of the CURRENT title + body (curator.md "Revising a Champion send-back")
+    # Curator keys on the hash of the CURRENT title + body (curator-dependencies.md "Revising a Champion send-back")
     H=$(printf '%s\n%s' "$title" "$newbody" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-16)
-    ./.loom/scripts/post-comment.sh "$number" --body "**Guide: NEEDS REVISION** — this issue was parked only as awaiting a revision/design epic, with no named blocker, so no role would act on it. Moved to the revise path (\`loom:triage\`, park record removed). Curator: revise the body per the park reason, or split/close/decide per \`curator.md\` \"Revising a Champion send-back\".
+    ./.loom/scripts/post-comment.sh "$number" --body "**Guide: NEEDS REVISION** — this issue was parked only as awaiting a revision/design epic, with no named blocker, so no role would act on it. Moved to the revise path (\`loom:triage\`, park record removed). Curator: revise the body per the park reason, or split/close/decide per \`curator-dependencies.md\` \"Revising a Champion send-back\".
 <!-- champion:revise:body-$H -->"
     echo "Converted #$number to revise path: $title"
   done

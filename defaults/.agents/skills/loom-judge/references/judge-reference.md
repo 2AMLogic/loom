@@ -122,7 +122,7 @@ When nothing ran, say so on the Strategy line (`none (CI is the gate)`).
 
 ### Merge-Base Run for a `TDD: yes` Claim
 
-`judge.md` → "Test-First (TDD) Claim Verification": a `TDD: yes — <path>` claim must be *falsified*, not path-matched — the test must **fail on the merge-base tree**. Build it with `git archive` (no checkout/stash/worktree — safe while the PR branch is checked out elsewhere), add the PR's test file, and run it.
+[Test-First (TDD) Claim Verification](./judge-evaluation.md#test-first-tdd-claim-verification): a `TDD: yes — <path>` claim must be *falsified*, not path-matched — the test must **fail on the merge-base tree**. Build it with `git archive` (no checkout/stash/worktree — safe while the PR branch is checked out elsewhere), add the PR's test file, and run it.
 
 ```bash
 # tdd_merge_base_run <base-ref> <test-path> <run command...>   (#8265)
@@ -254,7 +254,7 @@ failure. Read the linked issue (`gh pr view <number> --json
 closingIssuesReferences`, then `gh issue view <N> --json body`) and treat it as
 this shape when its body contains one of these instruction-shaped fragments,
 case-insensitively — the same "fragments, not bare words" discipline the
-operator-gate scan uses (`sweep.md` → "Operator-gate advisory scan"):
+operator-gate scan uses ([Operator-gate advisory scan](../../loom-sweep/references/sweep-scheduling-signals.md#operator-gate-advisory-scan-body-phrase--title-prefix-detection-5137-extended-6391)):
 
 `silently dropped`, `silently missed`, `silently skipped`, `silently discarded`,
 `silently ignored`, `silently filtered`, `failed silently`, `fails silently`,

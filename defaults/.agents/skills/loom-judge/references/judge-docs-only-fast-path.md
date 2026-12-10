@@ -518,8 +518,8 @@ region the PR created or deleted, malformed markers, an unreadable
 contents/body read, or a duplicated receipt line (#15220)) — **do not use
 this fast path.** Report the
 `NOT ELIGIBLE` reason verbatim in the verdict comment, and proceed with the
-normal Primary Queue steps 5-11 (checkout, quality checks, test plan
-execution, full code evaluation). A refusal prefixed
+normal Primary Queue at step 5 for checkout, quality checks, test plan
+execution, and full code evaluation. A refusal prefixed
 `NOT ELIGIBLE: ENVIRONMENT:` means a `gh` read failed and the check could not
 run — an environment failure, never a passed or waived #13760/#15220 content
 check; report it as such and still take the normal flow.
@@ -530,7 +530,7 @@ When `$ELIGIBILITY` is `ELIGIBLE`:
 
 **1. Skip the expensive steps** — no worktree checkout (judge.md step 5), no quality
 checks (step 5), no test plan execution ([`judge-evaluation.md`](./judge-evaluation.md#test-plan-execution)), and no code evaluation
-(the "Evaluation Focus Areas" sections of judge.md). There is no code to lint,
+([Evaluation Focus Areas](./judge-evaluation.md#evaluation-focus-areas)). There is no code to lint,
 type-check, or functionally test in a diff confined to these three files.
 
 **1b. Still reconcile formal reviews and inline threads** ([`judge-evaluation.md`](./judge-evaluation.md), "Formal
