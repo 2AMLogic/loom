@@ -441,6 +441,27 @@ forge_merge_pr() {
   fi
 }
 
+# Update a Gitea PR branch for sweep overlap revalidation.
+# Usage: forge_update_branch NWO PR_NUMBER (GitHub uses gh pr update-branch).
+forge_update_branch() {
+  local nwo="$1" pr_number="$2" head
+  if [[ "$FORGE_TYPE" != gitea ]]; then
+    echo "Use gh pr update-branch for GitHub." >&2
+    return 1
+  fi
+  nwo="$(loom_write_repo "$nwo")" || return 1
+  if ! head="$(forge_get_pr_nocache "$nwo" "$pr_number" | jq -er '.head.repo.full_name | strings')" ||
+     [[ ! "$head" =~ ^[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]]; then
+    echo "Cannot establish which repository owns the head of $nwo#$pr_number." >&2
+    return 1
+  fi
+  if [[ "${head,,}" != "${nwo,,}" ]]; then
+    loom_write_repo "$head" >/dev/null || return 1
+  fi
+  forge_split_nwo "$nwo"
+  gitea_api POST "repos/$FORGE_OWNER/$FORGE_REPO/pulls/$pr_number/update"
+}
+
 # Automatic strict-base recovery (#17231). The endpoint belongs to the base,
 # but its write targets the head, which can belong to a different repository.
 # Use a distinct helper so older installed files cannot silently drop the pin.

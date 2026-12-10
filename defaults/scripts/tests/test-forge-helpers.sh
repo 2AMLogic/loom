@@ -1023,8 +1023,34 @@ done
 
 rm -rf "$GH_MERGE_STUB_DIR"; rm -f "$GH_MERGE_ARGS_FILE"
 
-# --- Gitea: repo allows only rebase (squash disabled) ---
+# --- Gitea: server-side branch update for wave revalidation ---
 FORGE_TYPE="gitea"
+
+test_gitea_update_branch() (
+  local head_repo="$1"
+  gitea_api() {
+    case "$*" in
+      "GET repos/owner/repo/pulls/42")
+        printf '{"head":{"repo":{"full_name":"%s"}}}\n' "$head_repo" ;;
+      "POST repos/owner/repo/pulls/42/update")
+        printf '%s\n' "$*" ;;
+      *) return 1 ;;
+    esac
+  }
+  forge_update_branch owner/repo 42
+)
+gitea_update_result=$(test_gitea_update_branch owner/repo) || gitea_update_result="branch update failed"
+assert_eq "POST repos/owner/repo/pulls/42/update" "$gitea_update_result" \
+  "forge_update_branch (Gitea) updates the PR for wave revalidation"
+for head_repo in foreign/fork ""; do
+  gitea_update_result=$(test_gitea_update_branch "$head_repo" 2>/dev/null) || {
+    assert_eq "" "$gitea_update_result" "forge_update_branch (Gitea) sends no update for head repo '$head_repo'"
+    continue
+  }
+  fail "forge_update_branch (Gitea) accepted unmanaged or unknown head repo '$head_repo'"
+done
+
+# --- Gitea: repo allows only rebase (squash disabled) ---
 GITEA_MM_SHIM_DIR=$(mktemp -d)
 cat > "$GITEA_MM_SHIM_DIR/curl" <<'SHIM'
 #!/usr/bin/env bash

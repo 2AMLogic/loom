@@ -7,7 +7,7 @@ struct FakeHost {
     gets: RefCell<Vec<String>>,
     sleeps: RefCell<Vec<u64>>,
     merge_calls: RefCell<Vec<(String, String, String, String)>>,
-    updates: RefCell<Vec<Result<(), Vec<u8>>>>,
+    updates: RefCell<Vec<Result<(), UpdateBranchError>>>,
     update_calls: RefCell<Vec<(String, String, String, String)>>,
 }
 
@@ -25,7 +25,7 @@ impl FakeHost {
 
     /// Queue what the pinned branch update answers, in order; an exhausted queue
     /// accepts.
-    fn with_updates(self, results: Vec<Result<(), Vec<u8>>>) -> Self {
+    fn with_updates(self, results: Vec<Result<(), UpdateBranchError>>) -> Self {
         *self.updates.borrow_mut() = results;
         self
     }
@@ -71,7 +71,7 @@ impl Host for FakeHost {
         pr_number: &str,
         head_repo: &str,
         expected_head_sha: &str,
-    ) -> Result<(), Vec<u8>> {
+    ) -> Result<(), UpdateBranchError> {
         self.update_calls.borrow_mut().push((
             repo.to_string(),
             pr_number.to_string(),
@@ -363,9 +363,9 @@ fn strict_base_reread_is_bounded_when_the_head_has_not_moved_yet() {
 #[test]
 fn strict_base_refused_update_exits_1_and_names_the_remedy() {
     let host = FakeHost::new(vec![err_call(STRICT_BASE_REFUSAL)], vec![BEHIND_JSON, BEHIND_JSON])
-        .with_updates(vec![Err(
-            b"HTTP 422: pull request branch is already up to date".to_vec()
-        )]);
+        .with_updates(vec![Err(UpdateBranchError::Failed(
+            b"HTTP 422: pull request branch is already up to date".to_vec(),
+        ))]);
     let res = execute(&strict_inputs(), &host);
     assert_eq!(res.exit_code(), 1);
     assert_eq!(host.update_calls.borrow().len(), 1);
@@ -410,7 +410,9 @@ fn strict_base_requires_both_a_gated_head_and_verifiable_head_metadata() {
 fn strict_base_passes_the_forks_repository_to_the_write_gate() {
     let snapshot = BEHIND_JSON.replace("owner/repo", "fork/project");
     let host = FakeHost::new(vec![err_call(STRICT_BASE_REFUSAL)], vec![&snapshot, &snapshot])
-        .with_updates(vec![Err(b"head outside write scope".to_vec())]);
+        .with_updates(vec![Err(UpdateBranchError::Failed(
+            b"head outside write scope".to_vec(),
+        ))]);
     let res = execute(&strict_inputs(), &host);
     assert_eq!(res.exit_code(), 1);
     assert_eq!(
@@ -426,7 +428,9 @@ fn strict_base_reports_the_head_that_moved_before_or_during_the_update() {
     for (snapshot, expected_updates) in [(already_moved.as_str(), 0), (BEHIND_JSON, 1)] {
         let host =
             FakeHost::new(vec![err_call(STRICT_BASE_REFUSAL)], vec![snapshot, NEW_HEAD_JSON])
-                .with_updates(vec![Err(b"HTTP 422: head changed".to_vec())]);
+                .with_updates(vec![Err(UpdateBranchError::Failed(
+                    b"HTTP 422: head changed".to_vec(),
+                ))]);
         let res = execute(&strict_inputs(), &host);
         assert_eq!(res.exit_code(), 3);
         let Outcome::HeadMoved {
@@ -447,7 +451,9 @@ fn strict_base_reports_the_head_that_moved_before_or_during_the_update() {
 #[test]
 fn strict_base_keeps_the_update_error_when_the_head_reread_fails() {
     let host = FakeHost::new(vec![err_call(STRICT_BASE_REFUSAL)], vec![BEHIND_JSON, "{}"])
-        .with_updates(vec![Err(b"HTTP 403: forbidden".to_vec())]);
+        .with_updates(vec![Err(UpdateBranchError::Failed(
+            b"HTTP 403: forbidden".to_vec(),
+        ))]);
     let res = execute(&strict_inputs(), &host);
     assert_eq!(res.exit_code(), 1);
     let wire = String::from_utf8(res.render_wire()).unwrap();

@@ -24,7 +24,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use loom_daemon::merge_pr::merge_exec::{execute, Host, Inputs, MergeCallResult, Outcome};
+use loom_daemon::merge_pr::merge_exec::{
+    execute, Host, Inputs, MergeCallResult, Outcome, UpdateBranchError,
+};
 
 #[path = "support/traced_attempt.rs"]
 mod traced_attempt;
@@ -249,7 +251,7 @@ impl Host for RecordingHost<'_> {
         _pr_number: &str,
         _head_repo: &str,
         expected_head_sha: &str,
-    ) -> Result<(), Vec<u8>> {
+    ) -> Result<(), UpdateBranchError> {
         // The retired loop had no strict-base arm (#17231), so no corpus
         // scenario reports `behind`; a call here means the Rust side widened.
         self.push_op(&format!("UPDATE-BRANCH {expected_head_sha}"));
@@ -680,7 +682,7 @@ forge_merge_pr() {
       printf 'gh: refused\nLOOM-MERGE-EXEC DONE\n'
       return 1
       ;;
-    strict_behind|strict_update_race)
+    strict_behind|strict_update_race|strict_old_helper)
       # #17231: the refusal the strict incident recorded (sky130-gcedram#341).
       printf '405 Repository rule violations found\n\n4 of 4 required status checks are expected.\n'
       return 1
@@ -696,7 +698,7 @@ forge_get_pr_nocache() {
     ok) echo '{"merged":true,"merged_at":"2026-12-02T12:34:56Z"}' ;;
     bad_state) echo "upstream temporarily unavailable" ;;
     head_moved) echo '{"merged":false,"head":{"sha":"9999888877776666555544443333222211110000"}}' ;;
-    strict_behind|strict_update_race)
+    strict_behind|strict_update_race|strict_old_helper)
       # 1st read: the recheck after the refusal — BEHIND a strict base. 2nd: the re-read after the update.
       local n; n=$(( $(cat "$REPO_ROOT/strict-gets" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$REPO_ROOT/strict-gets"
       if [[ "$n" == "1" ]]; then
@@ -707,13 +709,18 @@ forge_get_pr_nocache() {
     *) echo '{"merged":false}' ;;
   esac
 }
-forge_update_branch_pinned() {
-  echo "update $1 $2 $3 $4" >> "$REPO_ROOT/writes"
-  if [[ "$TEST_MODE" == strict_update_race ]]; then
-    echo "HTTP 422: head changed"
-    return 1
-  fi
+forge_update_branch() {
+  echo "unpinned update $*" >> "$REPO_ROOT/writes"
 }
+if [[ "${TEST_MODE:-}" != strict_old_helper ]]; then
+  forge_update_branch_pinned() {
+    echo "update $1 $2 $3 $4" >> "$REPO_ROOT/writes"
+    if [[ "$TEST_MODE" == strict_update_race ]]; then
+      echo "HTTP 422: head changed"
+      return 125
+    fi
+  }
+fi
 "#;
     fs::write(&path, script).unwrap();
     path
@@ -836,6 +843,33 @@ fn live_wrapper_recovers_a_strict_base_refusal_with_one_update_then_exit_5() {
         "merge\nupdate owner/repo 42 owner/repo aaaa1111bbbb2222cccc3333dddd4444eeee5555\n",
         "exactly one merge call and one update, pinned to the gated head"
     );
+    assert_eq!(attrs.get("loom.output.merges"), None, "nothing merged");
+}
+
+/// v0.20.120's helper has the two-argument update but no pinned update.
+/// A daemon-only upgrade must preserve the hold without using that old write.
+#[test]
+fn live_wrapper_holds_on_strict_refusal_with_older_installed_helpers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let helpers = write_stub_forge_helpers(tmp.path());
+    let real = env!("CARGO_BIN_EXE_loom-daemon");
+    let (out, attrs) = traced_attempt::run_in_attempt(
+        Command::new("bash")
+            .env("LC_ALL", "C")
+            .env_remove("LOOM_GH_BOOKED")
+            .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
+            .arg(merge_pr_path())
+            .arg(&helpers)
+            .arg(tmp.path())
+            .args(["strict_old_helper", real, "-"]),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(5), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("Resync the workspace's installed Loom files"), "{stdout}");
+    assert!(!stdout.contains("FALLBACK_ENTERED"), "{stdout}");
+    assert!(stderr.contains("Exiting 5"), "{stderr}");
+    assert_eq!(fs::read_to_string(tmp.path().join("writes")).unwrap(), "merge\n");
     assert_eq!(attrs.get("loom.output.merges"), None, "nothing merged");
 }
 

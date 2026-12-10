@@ -1,7 +1,9 @@
 //! Recovery for a required-check refusal on a strict base (#17231).
 //! GitHub answers the pinned update asynchronously. Poll only after acceptance.
 
-use super::merge_exec::{head_moved, json_head_sha, response_snippet, Host, Inputs, Outcome};
+use super::merge_exec::{
+    head_moved, json_head_sha, response_snippet, Host, Inputs, Outcome, UpdateBranchError,
+};
 use super::sequence::is_full_sha;
 use serde_json::Value;
 
@@ -47,20 +49,32 @@ pub(super) fn recover(inputs: &Inputs, host: &dyn Host, pr: &Value, response: &[
         return head_moved(inputs, sha.to_owned(), response);
     }
     let read_head = || json_head_sha(&host.get_pr_nocache(&inputs.repo, number));
-    if let Err(diagnostic) = host.update_branch(&inputs.repo, number, head_repo, gated_head) {
-        let current = read_head();
-        if is_full_sha(&current) && current != *gated_head {
-            return head_moved(inputs, current, &diagnostic);
+    match host.update_branch(&inputs.repo, number, head_repo, gated_head) {
+        Ok(()) => {}
+        Err(UpdateBranchError::MissingPinnedHelper) => {
+            return Outcome::HeldRequiredCheck {
+                warning: format!(
+                    "Merge held: PR #{number} is behind its strict base. Resync the workspace's \
+                     installed Loom files to enable SHA-pinned branch updates."
+                )
+                .into_bytes(),
+            };
         }
-        let mut message = format!(
-            "Merge blocked: PR #{number} is behind its base branch and the branch update was refused: "
-        ).into_bytes();
-        message.extend(diagnostic);
-        message.extend_from_slice(
-            format!(" Check the head and update the branch by hand (`gh pr update-branch {number}`) before retrying.")
-                .as_bytes(),
-        );
-        return Outcome::Failed { message };
+        Err(UpdateBranchError::Failed(diagnostic)) => {
+            let current = read_head();
+            if is_full_sha(&current) && current != *gated_head {
+                return head_moved(inputs, current, &diagnostic);
+            }
+            let mut message = format!(
+                "Merge blocked: PR #{number} is behind its base branch and the branch update was refused: "
+            ).into_bytes();
+            message.extend(diagnostic);
+            message.extend_from_slice(
+                format!(" Check the head and update the branch by hand (`gh pr update-branch {number}`) before retrying.")
+                    .as_bytes(),
+            );
+            return Outcome::Failed { message };
+        }
     }
 
     let mut new_head = None;

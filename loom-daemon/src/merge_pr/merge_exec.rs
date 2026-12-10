@@ -50,7 +50,8 @@
 //! pinned branch update, a bounded re-read of the head, then the `HOLD`
 //! sentinel and exit 5, so the new head's CI runs. The wording lives with the
 //! recovery. A refused update triggers a fresh head read for exit 3 (moved)
-//! or exit 1 (failure).
+//! or exit 1 (failure). Installed helpers without pinned-update support
+//! keep the hold and report how to enable recovery.
 //!
 //! # Pattern fidelity (`[Rr]equired status check`)
 //!
@@ -265,6 +266,12 @@ impl ExecutionResult {
     }
 }
 
+/// A pinned branch update could not be performed.
+pub enum UpdateBranchError {
+    MissingPinnedHelper,
+    Failed(Vec<u8>),
+}
+
 /// External side effects performed by [`execute`].
 pub trait Host {
     /// Issue the forge merge request (`forge_merge_pr`).
@@ -287,7 +294,7 @@ pub trait Host {
         pr_number: &str,
         head_repo: &str,
         expected_head_sha: &str,
-    ) -> Result<(), Vec<u8>>;
+    ) -> Result<(), UpdateBranchError>;
 
     /// Sleep for `secs` seconds.
     fn sleep_secs(&self, secs: u64);
@@ -654,8 +661,17 @@ impl Host for SystemHost {
         pr_number: &str,
         head_repo: &str,
         expected_head_sha: &str,
-    ) -> Result<(), Vec<u8>> {
-        let script = r#"unset FORGE_TYPE; source "$1" || exit 127; forge_detect || exit 127; shift; forge_update_branch_pinned "$@" 2>&1"#;
+    ) -> Result<(), UpdateBranchError> {
+        // Reserve 125 for a missing function. A defined helper's failures
+        // keep their diagnostics even if the helper itself exits 125.
+        let script = r#"
+unset FORGE_TYPE
+source "$1" || exit 127
+forge_detect || exit 127
+shift
+declare -F forge_update_branch_pinned >/dev/null || exit 125
+forge_update_branch_pinned "$@" 2>&1 || exit 1
+"#;
         match self
             .helper_cmd(script, &[repo, pr_number, head_repo, expected_head_sha])
             .env(crate::gh_invocation::BOOKED_ENV, "1")
@@ -664,6 +680,9 @@ impl Host for SystemHost {
             .output()
         {
             Ok(out) if out.status.success() => Ok(()),
+            Ok(out) if out.status.code() == Some(125) => {
+                Err(UpdateBranchError::MissingPinnedHelper)
+            }
             Ok(out) => {
                 let mut diagnostic = out.stdout;
                 if !out.stderr.is_empty() {
@@ -672,11 +691,11 @@ impl Host for SystemHost {
                 while diagnostic.last() == Some(&b'\n') {
                     diagnostic.pop();
                 }
-                Err(diagnostic)
+                Err(UpdateBranchError::Failed(diagnostic))
             }
-            Err(e) => {
-                Err(format!("failed to invoke forge_update_branch_pinned helper: {e}").into_bytes())
-            }
+            Err(e) => Err(UpdateBranchError::Failed(
+                format!("failed to invoke forge_update_branch_pinned helper: {e}").into_bytes(),
+            )),
         }
     }
 
