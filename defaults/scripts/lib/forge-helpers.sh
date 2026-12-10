@@ -444,7 +444,7 @@ forge_merge_pr() {
 # Update a Gitea PR branch for sweep overlap revalidation.
 # Usage: forge_update_branch NWO PR_NUMBER (GitHub uses gh pr update-branch).
 forge_update_branch() {
-  local nwo="$1" pr_number="$2" head
+  local nwo="$1" pr_number="$2" head head_lc nwo_lc
   if [[ "$FORGE_TYPE" != gitea ]]; then
     echo "Use gh pr update-branch for GitHub." >&2
     return 1
@@ -455,7 +455,9 @@ forge_update_branch() {
     echo "Cannot establish which repository owns the head of $nwo#$pr_number." >&2
     return 1
   fi
-  if [[ "${head,,}" != "${nwo,,}" ]]; then
+  head_lc="$(printf '%s' "$head" | tr '[:upper:]' '[:lower:]')"
+  nwo_lc="$(printf '%s' "$nwo" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$head_lc" != "$nwo_lc" ]]; then
     loom_write_repo "$head" >/dev/null || return 1
   fi
   forge_split_nwo "$nwo"
@@ -466,13 +468,15 @@ forge_update_branch() {
 # but its write targets the head, which can belong to a different repository.
 # Use a distinct helper so older installed files cannot silently drop the pin.
 forge_update_branch_pinned() {
-  local base="${1:-}" pr="${2:-}" head="${3:-}" sha="${4:-}"
+  local base="${1:-}" pr="${2:-}" head="${3:-}" sha="${4:-}" head_lc base_lc
   if [[ "$FORGE_TYPE" != github || -z "$base" || -z "$head" || ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
     echo "A pinned branch update requires GitHub, both repositories, and the gated head SHA." >&2
     return 1
   fi
   base="$(loom_write_repo "$base")" || return 1
-  if [[ "$head" != "$base" ]]; then
+  head_lc="$(printf '%s' "$head" | tr '[:upper:]' '[:lower:]')"
+  base_lc="$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$head_lc" != "$base_lc" ]]; then
     loom_write_repo "$head" >/dev/null || return 1
   fi
   forge_gh_perm_safe api "repos/$base/pulls/$pr/update-branch" -X PUT -f expected_head_sha="$sha" 2>&1
