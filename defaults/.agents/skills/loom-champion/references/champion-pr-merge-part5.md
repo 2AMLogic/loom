@@ -8,13 +8,6 @@
 
 > **Part 5 of 12** of [`champion-pr-merge.md`](./champion-pr-merge.md).
 
-**The rule**: once `<!-- champion:merge-risk-hold -->` is on a PR, that hold
-**binds every later tick** until a *durable, externally-observable* release
-signal exists. Your own re-read of the same diff is never such a signal.
-
-**Run this precheck before judging the axes** (it also computes the reversal
-block Step 2 is required to post):
-
 ```bash
 PR_NUMBER=<number>
 HOLD_MARKER="<!-- champion:merge-risk-hold -->"
@@ -516,4 +509,3 @@ its critical-file caveat, or its role as sticky-hold release path (a).
 **Rationale**: A raw line count is a poor risk proxy. Every substantive change-plus-tests PR exceeds any tolerable numeric threshold, so a ceiling holds *all* real work while letting through small changes to exactly the high-blast-radius files that most need human eyes (on 2026-07-30 the 200-line ceiling stalled four consecutive Judge-approved, CI-green PRs: #4551, #4558, #4560, #4562). Champion is an LLM agent that has already read the diff and the Judge's review — it can assess actual risk directly. The four axes keep that judgment concrete and checkable rather than a vague "use your best judgment".
 
 **Migration note (retired config knob)**: `champion.auto_merge_max_lines` is **no longer read** — an existing key in `.loom/config.json` is inert and can be deleted. A repo that used a low value to keep Champion conservative should rely instead on this criterion's conservative bias, hold individual PRs by removing `loom:pr`, or stop running the auto-merge pass.
-

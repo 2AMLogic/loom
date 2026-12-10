@@ -31,17 +31,17 @@
 - [Execution Model](#execution-model)
   - [CRITICAL: Only Builders parallelize — issue-creating roles must be serialized (issue #3707)](#critical-only-builders-parallelize--issue-creating-roles-must-be-serialized-issue-3707)
   - [CRITICAL: Subagent dispatch is async-only — you MUST block explicitly (issue #3822)](#critical-subagent-dispatch-is-async-only--you-must-block-explicitly-issue-3822)
-  - [CRITICAL: One level deep — never spawn a nested orchestrator (`/loom-sweep`) as a subagent](#critical-one-level-deep--never-spawn-a-nested-orchestrator-loomsweep-as-a-subagent)
+  - [CRITICAL: One level deep — never spawn a nested orchestrator (`/loom-sweep`) as a subagent](#critical-one-level-deep--never-spawn-a-nested-orchestrator-loom-sweep-as-a-subagent)
   - [Model selection for subagent dispatch (issue #3477, Phase 1)](#model-selection-for-subagent-dispatch-issue-3477-phase-1)
   - [Model escalation on Judge rejection (issue #3481, Phase 2)](#model-escalation-on-judge-rejection-issue-3481-phase-2)
   - [Effort-aware rung grammar, the `fable` rung, and refusal fallback (issue #3702)](#effort-aware-rung-grammar-the-fable-rung-and-refusal-fallback-issue-3702)
-  - [Credit-exhaustion fallback — one rung down, any rung (issue #5687)](#credit-exhaustion-fallback--one-rung-down-any-rung-issue-5687)
-  - [Spend-limit fallback — session-default first, any rung (issue #6518)](#spend-limit-fallback--session-default-first-any-rung-issue-6518)
-  - [Why no pre-resolved chain (issue #5697)](#why-no-pre-resolved-chain-issue-5697)
-  - [Doctor-cycle cap (`sweep.max_doctor_cycles`, issue #3668)](#doctor-cycle-cap-sweepmax_doctor_cycles-issue-3668)
-  - [Model-cost experiment mode (`sweep.modelExperiment` / `LOOM_MODEL_EXPERIMENT`, issue #3725)](#model-cost-experiment-mode-sweepmodelexperiment--loom_model_experiment-issue-3725)
-  - [Other constraints](#other-constraints)
-  - [Cached forge reads (`gh-cached`, #4667)](#cached-forge-reads-gh-cached-4667)
+  - [Credit-exhaustion fallback — one rung down, any rung (issue #5687)](sweep-execution-model-part2.md#credit-exhaustion-fallback--one-rung-down-any-rung-issue-5687)
+  - [Spend-limit fallback — session-default first, any rung (issue #6518)](sweep-execution-model-part2.md#spend-limit-fallback--session-default-first-any-rung-issue-6518)
+  - [Why no pre-resolved chain (issue #5697)](sweep-execution-model-part2.md#why-no-pre-resolved-chain-issue-5697)
+  - [Doctor-cycle cap (`sweep.max_doctor_cycles`, issue #3668)](sweep-execution-model-part2.md#doctor-cycle-cap-sweepmax_doctor_cycles-issue-3668)
+  - [Model-cost experiment mode (`sweep.modelExperiment` / `LOOM_MODEL_EXPERIMENT`, issue #3725)](sweep-execution-model-part2.md#model-cost-experiment-mode-sweepmodelexperiment--loom_model_experiment-issue-3725)
+  - [Other constraints](sweep-execution-model-part2.md#other-constraints)
+  - [Cached forge reads (`gh-cached`, #4667)](sweep-execution-model-part2.md#cached-forge-reads-gh-cached-4667)
 
 ---
 
@@ -69,7 +69,7 @@ file) instead of `git stash` for WIP — see `defaults/roles/builder.md`.
 
 **Never dispatch two or more issue-creating agents concurrently.** Agents that **create issues** — Architect proposals, Curator oversized-issue decomposition, Champion epic-phase creation — mutate the forge's **shared, server-assigned issue-number space** with no client-side coordination, transaction, or idempotency key. When two such agents run `gh issue create` bursts at the same time they **race on issue numbers and cross-contaminate bodies** (one epic's title paired with another's body), and any recovery/retry loop that PATCHes-by-title amplifies the damage by winning every write race against the other still-active filer. This is not hypothetical: it was observed 2026-07-21 on a 4-wide wave (1 builder + 3 architects) — 2 duplicate issues, 3 with mismatched title/body, and a corrupted roadmap comment, all needing manual reconciliation (#3707).
 
-This rule targets roles whose **primary output is an issue-creation burst** — Architect, Curator-decomposition, Champion epic-phase — not any single `create-issue.sh` call anywhere in a wave: a Builder, Judge, or Doctor filing one follow-up issue for an out-of-scope discovery it hit mid-task is not the hazard this section guards against and remains permitted even inside a parallel wave. *Whether* to file at all is each role's own bar (`builder-complexity.md` → "Scope Management", [Handling Minor Concerns](../../loom-judge/SKILL.md#handling-minor-concerns)) — the default is a PR comment, not an issue (#16379).
+This rule targets roles whose **primary output is an issue-creation burst** — Architect, Curator-decomposition, Champion epic-phase — not any single `create-issue.sh` call anywhere in a wave: a Builder, Judge, or Doctor filing one follow-up issue for an out-of-scope discovery it hit mid-task is not the hazard this section guards against and remains permitted even inside a parallel wave. *Whether* to file at all is each role's own bar (`builder-complexity.md` → "Scope Management", [Handling Minor Concerns](../../loom-judge/references/judge-evaluation.md#handling-minor-concerns)) — the default is a PR comment, not an issue (#16379).
 
 Concrete rules for anyone extending this skill or hand-driving a wave:
 
@@ -110,7 +110,7 @@ Therefore, at **every** dispatch site where this skill sequences one phase after
 
 **Do NOT, under any circumstances, dispatch a nested orchestrator skill (`/loom-sweep`) as a subagent from `/loom-sweep`.** That would be two levels deep (parent Claude → `/loom-sweep` Task → builder/judge Task) and triggers the nested-dispatch stall hazard tracked in #3289 (stream-pump dies on parallel grandchildren). The wave loop in this skill is the architectural answer to that race — preserve it.
 
-Concretely, when this skill says "dispatch builders for the wave", that means: in a single tool-call block, invoke `loom-builder` once per issue in the wave (e.g., three parallel `Task` calls if `N=3`). On Antigravity CLI (`agy`), use the unified `invoke_subagent(TypeName="self", Role="Loom <Role>", Prompt="Read .agents/skills/loom-<role>/SKILL.md and execute for #<N> ...")` pattern — `self` inherits full tools and skills, and reactive wakeup delivers its `send_message` completion automatically when you end your turn without polling. It does **not** mean invoke `/loom-sweep` three times.
+Concretely, when this skill says "dispatch builders for the wave", that means: in a single tool-call block, invoke `loom-builder` once per issue in the wave (e.g., three parallel `Task` calls if `N=3`). On Antigravity CLI (`agy`), use the unified `invoke_subagent(TypeName="self", Role="Loom <Role>", Prompt="Open the SKILL.md at the location listed for loom-<role> in your skill catalog and execute it for #<N> ...")` pattern — `self` inherits full tools and skills, and reactive wakeup delivers its `send_message` completion automatically when you end your turn without polling. It does **not** mean invoke `/loom-sweep` three times.
 
 If a future maintainer is tempted to "simplify" by replacing the wave-loop with parallel `/loom-sweep` calls: don't. Read #3289, then read this section again.
 
@@ -250,4 +250,3 @@ The grammar ships either way so configs stay stable across environments: a `sonn
 **Refusal-aware fallback for the `fable` rung.** Fable-class safety classifiers refuse some legitimate security-adjacent work (guard hooks, OAuth token handling, credential scanning) with `stop_reason: "refusal"` — which `classify_error` (`.loom/scripts/lib/classify-error.sh`) reports as `MODEL_REFUSAL`. On a `MODEL_REFUSAL` at a `fable` rung, the orchestrator **re-dispatches the same attempt one rung down** (`fable → opus`) **without consuming a Doctor cycle**. A refusal is a *routing error*, not a quality signal, so it must not eat the escalation / `max_doctor_cycles` budget: the `attempt` counter is unchanged, and the retried Doctor is still the same cycle `k`. This is distinct from a Judge rejection (which advances the attempt and escalates *up*). Only the `fable` rung has a rung below it to fall to; a `MODEL_REFUSAL` at a non-`fable` rung is handled by the normal error path.
 
 **No-Fable-Judge invariant (restated).** Judge dispatch never resolves to `fable`, regardless of ladder contents — see the invariant under "Model selection for subagent dispatch". The ladder here governs only the rejection-triggered Doctor.
-

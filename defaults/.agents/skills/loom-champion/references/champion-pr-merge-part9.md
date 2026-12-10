@@ -603,4 +603,3 @@ Circular-Fixture Smell"), and the two
 mechanisms are complements, not substitutes. Do not extend the vocabulary to
 chase semantic cases (cf. `sweep.md` → "What this scan does NOT catch"): a
 broader list would still miss the next phrasing while flagging ordinary prose.
-

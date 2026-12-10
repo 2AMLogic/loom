@@ -89,7 +89,7 @@ human), and re-queues. It never fires on 3-7.
 Rationale (5's contract, why 3-7 stay silent, 7's old-daemon
 path), the unknown-outcome recipe, and the merge-ancestry trap that defeats
 `git merge-base --is-ancestor` here:
-[`merge-pr-exit-code-exceptions.md`](../../../../.loom/docs/merge-pr-exit-code-exceptions.md).
+`merge-pr-exit-code-exceptions.md` (workspace `.loom/docs/merge-pr-exit-code-exceptions.md`).
 
 ---
 

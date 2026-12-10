@@ -235,4 +235,3 @@ If `loom:evaluating` is no longer present (reclaimed as stale by a concurrent Ch
 Abort the same way if `RECHECK_LABELS` already carries `loom:issue`, `loom:building`, `loom:operator`, `loom:blocked` or `loom:frozen`: another pass wrote a verdict (or a human placed a hold) while you evaluated (#11989), and a second verdict would only duplicate or contradict it, or override the hold. Release your claim first (`gh issue edit "$ISSUE_NUMBER" --remove-label "loom:evaluating"`), then move on.
 
 ---
-

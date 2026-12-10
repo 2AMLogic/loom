@@ -83,6 +83,14 @@ impl AgentSkillsArgs {
             );
         }
 
+        // Check every destination before writing any of them.
+        for skill in &skills {
+            anyhow::ensure!(
+                !agent_skills::output_has_symlink(&defaults_dir, &skill.out_path),
+                "refusing to write through a symlink: {}",
+                skill.out_path.display()
+            );
+        }
         for skill in &skills {
             if let Some(parent) = skill.out_path.parent() {
                 fs::create_dir_all(parent)

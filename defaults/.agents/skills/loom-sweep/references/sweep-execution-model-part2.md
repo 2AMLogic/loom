@@ -254,4 +254,3 @@ sweep, zero API cost) so a later cached read cannot return pre-write state.
 
 Full policy, TTL/invalidation semantics, and manual verification steps:
 `.loom/docs/gh-cached.md` (source: `defaults/docs/gh-cached.md`).
-

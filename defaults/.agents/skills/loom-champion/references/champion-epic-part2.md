@@ -590,4 +590,3 @@ Epic will progress to Phase 2 when all Phase 1 issues are closed.
 ```
 
 3. **Keep epic open** - it tracks progress across all phases.
-

@@ -28,17 +28,17 @@
 
 ## Contents
 
-- [Sweep Run Identity + Peer-`/loom-sweep` Detection (#3768)](#sweep-run-identity--peer-loomsweep-detection-3768)
+- [Sweep Run Identity + Peer-`/loom-sweep` Detection (#3768)](#sweep-run-identity--peer-loom-sweep-detection-3768)
   - [Step 0a: Generate the stable run id (once, at sweep start)](#step-0a-generate-the-stable-run-id-once-at-sweep-start)
-  - [Step 0b: Peer-`/loom-sweep` detection (loud, NON-BLOCKING)](#step-0b-peer-loomsweep-detection-loud-non-blocking)
-- [Stage -1: Backend detection (Phase D of #3449)](#stage--1-backend-detection-phase-d-of-3449)
-  - [Decision tree (the contract)](#decision-tree-the-contract)
-  - [The three probes](#the-three-probes)
-  - [Resolve auto wave size (when `BUILDERS_PER_WAVE = auto`)](#resolve-auto-wave-size-when-builders_per_wave--auto)
-  - [The daemon-dispatch path (when `DECIDE = use_daemon`)](#the-daemon-dispatch-path-when-decide--use_daemon)
-  - [The subagent fallthrough (when `DECIDE = use_subagent`)](#the-subagent-fallthrough-when-decide--use_subagent)
-  - [Smoke tests (documented expectations)](#smoke-tests-documented-expectations)
-  - [What Stage -1 does NOT do](#what-stage--1-does-not-do)
+  - [Step 0b: Peer-`/loom-sweep` detection (loud, NON-BLOCKING)](#step-0b-peer-loom-sweep-detection-loud-non-blocking)
+- [Stage -1: Backend detection (Phase D of #3449)](sweep-backend-detection-part2.md#stage--1-backend-detection-phase-d-of-3449)
+  - [Decision tree (the contract)](sweep-backend-detection-part2.md#decision-tree-the-contract)
+  - [The three probes](sweep-backend-detection-part2.md#the-three-probes)
+  - [Resolve auto wave size (when `BUILDERS_PER_WAVE = auto`)](sweep-backend-detection-part2.md#resolve-auto-wave-size-when-builders_per_wave--auto)
+  - [The daemon-dispatch path (when `DECIDE = use_daemon`)](sweep-backend-detection-part2.md#the-daemon-dispatch-path-when-decide--use_daemon)
+  - [The subagent fallthrough (when `DECIDE = use_subagent`)](sweep-backend-detection-part2.md#the-subagent-fallthrough-when-decide--use_subagent)
+  - [Smoke tests (documented expectations)](sweep-backend-detection-part2.md#smoke-tests-documented-expectations)
+  - [What Stage -1 does NOT do](sweep-backend-detection-part2.md#what-stage--1-does-not-do)
 
 ---
 
@@ -129,4 +129,3 @@ fi
 ```
 
 The `peers` subcommand only reports runs whose recorded PID is still alive (`kill -0`); it prunes any dead-PID entry as a side effect, so a sweep killed with SIGKILL mid-run does not produce a false-positive warning forever. Empty output → no peer → the single-sweep case, no warning printed (byte-for-byte the prior behaviour). Among the entries it does report, `status` distinguishes the two genuinely-active cases (`live` — a different PID, heartbeat fresh; `live-same-pid` — this run's own PID, heartbeat fresh) from the two stale ones: `stale-same-pid:Nm` (the #5896 post-`/clear` zombie, same PID as this run) and `stale-heartbeat:Nm` (#6595 — a different PID that is still alive but has not refreshed in N minutes, typically a sweep interrupted inside a session that stayed open; that entry otherwise warned as a `live` peer for the session's whole lifetime, observed at ~8 hours). Neither stale entry is deleted — PID liveness is ambiguous, and per #4691 only confirmed PID death authorizes removing another run's state — they are only labeled, so a stale label is a strong hint, not proof: confirm before adopting or touching that run's lane. **Do not block, do not auto-stop a genuine peer, do not abort** — a `live`/`live-same-pid` peer sweep is legitimate; this remains situational awareness only for those. See "Coexistence (peer `/loom-sweep` and legacy daemon)" for how this relates to the legacy daemon-PID check.
-

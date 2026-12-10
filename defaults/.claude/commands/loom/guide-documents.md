@@ -629,6 +629,11 @@ last_work_log_write_epoch() {
   date -u -d "$ts" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$ts" +%s 2>/dev/null || echo 0
 }
 
+```
+
+Load the pagination and work-log functions in the same shell.
+
+```bash
 # #6097 BUG, DO NOT REINTRODUCE: bumping `--limit` on the closed-issue query
 # (#6086 raised it 200 -> 1000, believing 1000 was "well above realistic
 # per-window volume") is not a durable fix — this repo's actual 30-day
@@ -1899,6 +1904,11 @@ render_plan_body() {
     "| Active epics | $(count "$epics") |")"
 }
 
+```
+
+Load the plan update and provenance functions in the same shell.
+
+```bash
 # #13909 stamp-on-write, part 1: the generated region's FIRST line is a
 # generated-at stamp in this exact fixed shape (see the "#13909 stamp-on-write"
 # note above Step 3's code). Called ONLY by the splice step at the bottom of

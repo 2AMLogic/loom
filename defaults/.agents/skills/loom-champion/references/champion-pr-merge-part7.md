@@ -197,4 +197,3 @@ Champion hold marker stands. Judge's re-approval restores `loom:pr` +
   not collide with it.
 
 ---
-

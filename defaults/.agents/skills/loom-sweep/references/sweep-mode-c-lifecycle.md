@@ -46,7 +46,7 @@ OPEN_ISSUES_START=$(gh api --paginate "repos/{owner}/{repo}/issues?state=open&pe
 echo "open issues at sweep start: ${OPEN_ISSUES_START} (${SWEEP_START_TS})"
 ```
 
-Carry both forward like `RUN_ID`, and append `role=#M` to `FILED_THIS_RUN` (`judge` / `doctor` / `orchestrator`) whenever a Judge or Doctor subagent's result reports an issue it created (`Filed: #M`) or you file one yourself — a Judge's follow-up still files under its own role's bar ([Handling Minor Concerns](../../loom-judge/SKILL.md#handling-minor-concerns)), a Doctor's under `doctor.md`, and a PR opened during the run is not appended to this candidate list (the set is frozen: `sweep-arguments.md` → "Frozen candidate set"). If the read fails, proceed with `OPEN_ISSUES_START` empty; C3 then prints the end count without the delta.
+Carry both forward like `RUN_ID`, and append `role=#M` to `FILED_THIS_RUN` (`judge` / `doctor` / `orchestrator`) whenever a Judge or Doctor subagent's result reports an issue it created (`Filed: #M`) or you file one yourself — a Judge's follow-up still files under its own role's bar ([Handling Minor Concerns](../../loom-judge/references/judge-evaluation.md#handling-minor-concerns)), a Doctor's under `doctor.md`, and a PR opened during the run is not appended to this candidate list (the set is frozen: `sweep-arguments.md` → "Frozen candidate set"). If the read fails, proceed with `OPEN_ISSUES_START` empty; C3 then prints the end count without the delta.
 
 ### C0. Per-PR pre-flight (before any role dispatch)
 
@@ -164,7 +164,7 @@ Use the merge script (CLAUDE.md "Merging PRs" mandate — never `gh pr merge`):
 ./.loom/scripts/merge-pr.sh P --auto
 ```
 
-That call waits on no checks (#12063), so the default Bash-tool timeout suffices. Why no `CHAMPION-MERGE-OUTCOME` sentinel (#9096): [exit codes](../../../../.loom/docs/merge-pr-exit-code-exceptions.md).
+That call waits on no checks (#12063), so the default Bash-tool timeout suffices. Why no `CHAMPION-MERGE-OUTCOME` sentinel (#9096): exit codes (workspace `.loom/docs/merge-pr-exit-code-exceptions.md`).
 
 It merges via the forge API and cleans up the worktree. `--auto` waits for the head's check-runs to settle, re-validates `loom:pr` and the head SHA against fresh state, then merges **in this process** — never via the server-side queue, which re-reads neither label nor non-required suites once armed (#8410). An already-settled head merges at once, so `--auto` is always safe to pass (#3820); a repo with no workflows (Checks API 404s everywhere) merges straight off, not polling out (#6389). CI outlasting the wait exits 5 — retry next pass.
 

@@ -32,6 +32,8 @@
 //! file — a file without the marker is consumer-authored and must be left
 //! alone.
 
+mod links;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -72,9 +74,18 @@ pub const RETIRED_SUBDOC_SKILL_DIRS: &[&str] = &[
     "loom-curator-rate-budget",
     "loom-guide-documents",
     "loom-hermit-patterns",
+    "loom-judge-ci-pending",
     "loom-judge-ci-red",
+    "loom-judge-claims",
     "loom-judge-docs-only-fast-path",
+    "loom-judge-env-gap",
+    "loom-judge-fallback",
+    "loom-judge-merge-conflicts",
+    "loom-judge-pr-linking",
     "loom-judge-reference",
+    "loom-judge-review-reconciliation",
+    "loom-judge-trivial-fixes",
+    "loom-judge-verdicts",
     "loom-orphan-stack-replacement",
     "loom-resync-pr-upstream-defects",
 ];
@@ -415,7 +426,7 @@ fn rewrite_content_for_skill(
         ));
     }
 
-    out
+    links::workspace_documents(&out)
 }
 
 fn rewrite_prose_line(
@@ -457,22 +468,7 @@ fn rewrite_prose_line(
         }
     }
 
-    let s = if matches!(from, OutputLocation::Reference { .. }) {
-        deepen_repo_links(&s)
-    } else {
-        s
-    };
     rewrite_slash_commands(&s, top_level)
-}
-
-/// Sources link to repo files (e.g. `.loom/docs/x.md`) with three `../`
-/// (correct at `.claude/commands/loom/` depth, and at `SKILL.md` depth). A
-/// generated `references/*.md` sits one directory deeper, so every such
-/// link needs one more `../` or it resolves under `.agents/` instead of the
-/// repo root. Skill-stem links were already rewritten to their own depth and
-/// never start with three `../`.
-fn deepen_repo_links(line: &str) -> String {
-    line.replace("](../../../", "](../../../../")
 }
 
 /// Rewrite `/loom:<name>` -> `/loom-<name>` when `<name>` is in `top_level`
@@ -635,6 +631,7 @@ fn chunk_reference_body(parent: &str, src_name: &str, body: &str) -> Vec<(String
 
     let mut files = Vec::with_capacity(total);
     for (idx, part_body) in packed.into_iter().enumerate() {
+        let part_body = format!("{}\n", part_body.trim_end_matches(['\r', '\n']));
         let part_num = idx + 1;
         if part_num == 1 {
             let with_index = insert_index_after_h1(&part_body, &index_block);
@@ -652,8 +649,15 @@ fn chunk_reference_body(parent: &str, src_name: &str, body: &str) -> Vec<(String
 }
 
 fn insert_index_after_h1(body: &str, index_block: &str) -> String {
-    if let Some(pos) = body.find("\n## ") {
-        let (head, tail) = body.split_at(pos + 1);
+    let mut fence = FenceState::default();
+    let mut lines = body.split_inclusive('\n');
+    let prefix_len: usize = lines
+        .by_ref()
+        .take_while(|line| fence.step(line) || !line.starts_with("## "))
+        .map(str::len)
+        .sum();
+    if prefix_len < body.len() {
+        let (head, tail) = body.split_at(prefix_len);
         return format!("{head}{index_block}\n{tail}");
     }
     format!("{index_block}\n{body}")
@@ -743,167 +747,33 @@ fn split_at_heading_level(text: &str, prefix: &str) -> Vec<String> {
 }
 
 fn split_at_blank_lines(text: &str, max_bytes: usize, max_lines: usize) -> Vec<String> {
-    let mut raw_blocks = Vec::new();
-    let mut cur = String::new();
+    let mut units = Vec::new();
+    let mut paragraph = String::new();
+    let mut lines = 0;
     let mut fence = FenceState::default();
-    for segment in text.split_inclusive('\n') {
-        let fenced = fence.step(segment);
-        cur.push_str(segment);
-        if !fenced && segment.trim().is_empty() && !cur.trim().is_empty() {
-            raw_blocks.push(cur);
-            cur = String::new();
-        }
-    }
-    if !cur.is_empty() {
-        raw_blocks.push(cur);
-    }
-
-    let mut blocks = Vec::new();
-    for block in raw_blocks {
-        if block.len() <= max_bytes && line_count(&block) <= max_lines {
-            blocks.push(block);
-        } else {
-            blocks.extend(split_oversized_block(&block, max_bytes, max_lines));
-        }
-    }
-
-    let mut out = Vec::new();
-    let mut chunk = String::new();
-    let mut chunk_lines = 0usize;
-    for block in blocks {
-        let b_lines = line_count(&block);
-        if !chunk.is_empty()
-            && (chunk.len() + block.len() > max_bytes || chunk_lines + b_lines > max_lines)
-        {
-            out.push(chunk);
-            chunk = String::new();
-            chunk_lines = 0;
-        }
-        chunk.push_str(&block);
-        chunk_lines += b_lines;
-    }
-    if !chunk.is_empty() {
-        out.push(chunk);
-    }
-    out
-}
-
-/// Split a single block (typically an oversized fenced code block such as a
-/// multi-hundred-line shell library in `guide-documents.md`) into valid
-/// standalone pieces under `(max_bytes, max_lines)`, closing and reopening the
-/// code fence around each piece so every generated reference chunk stays valid
-/// Markdown.
-fn split_oversized_block(block: &str, max_bytes: usize, max_lines: usize) -> Vec<String> {
-    let lines: Vec<&str> = block.split_inclusive('\n').collect();
-    let mut fence = FenceState::default();
-    let mut open_idx = None;
-    let mut close_idx = None;
-    for (idx, line) in lines.iter().enumerate() {
-        let was_in = fence.in_fence;
+    for line in text.split_inclusive('\n') {
+        let was_fenced = fence.in_fence;
         let fenced = fence.step(line);
-        if !was_in && fenced && fence.in_fence && open_idx.is_none() {
-            open_idx = Some(idx);
-        } else if was_in && !fence.in_fence && open_idx.is_some() {
-            close_idx = Some(idx);
-            break;
-        }
-    }
-
-    let Some((o_idx, c_idx)) = open_idx.zip(close_idx) else {
-        return pack_plain_lines(&lines, max_bytes, max_lines);
-    };
-
-    let mut out = Vec::new();
-    if o_idx > 0 {
-        out.extend(pack_plain_lines(&lines[..o_idx], max_bytes, max_lines));
-    }
-
-    let open_line = lines[o_idx];
-    let close_raw = lines[c_idx].trim_end_matches(&['\r', '\n'][..]);
-    let close_line = format!("{close_raw}\n");
-    let wrapper_bytes = open_line.len() + close_line.len() + 1;
-    let inner_max_bytes = max_bytes.saturating_sub(wrapper_bytes).max(256);
-    let inner_max_lines = max_lines.saturating_sub(3).max(10);
-
-    // Group inner fence lines into blank-line-separated stanzas so shell
-    // functions stay intact whenever possible, falling back to line boundaries
-    // only if a single function exceeds a whole reference page.
-    let mut stanzas: Vec<String> = Vec::new();
-    let mut stanza = String::new();
-    for &seg in &lines[o_idx + 1..c_idx] {
-        stanza.push_str(seg);
-        if seg.trim().is_empty() {
-            stanzas.push(stanza);
-            stanza = String::new();
-        }
-    }
-    if !stanza.is_empty() {
-        stanzas.push(stanza);
-    }
-
-    let mut units: Vec<String> = Vec::new();
-    for st in stanzas {
-        if st.len() <= inner_max_bytes && line_count(&st) <= inner_max_lines {
-            units.push(st);
-        } else {
-            let st_lines: Vec<&str> = st.split_inclusive('\n').collect();
-            units.extend(pack_plain_lines(&st_lines, inner_max_bytes, inner_max_lines));
-        }
-    }
-
-    let mut cur = String::new();
-    let mut cur_lines = 0usize;
-    for unit in units {
-        let u_lines = line_count(&unit);
-        if !cur.is_empty()
-            && (cur.len() + unit.len() > inner_max_bytes || cur_lines + u_lines > inner_max_lines)
+        // Preserve each fenced example as a single executable unit. Split an
+        // oversized example in its source at a boundary the author controls.
+        if !paragraph.is_empty()
+            && ((fenced && !was_fenced)
+                || (!fenced && (paragraph.len() + line.len() > max_bytes || lines >= max_lines)))
         {
-            if !cur.ends_with('\n') {
-                cur.push('\n');
-            }
-            out.push(format!("{open_line}{cur}{close_line}\n"));
-            cur = String::new();
-            cur_lines = 0;
+            units.push(std::mem::take(&mut paragraph));
+            lines = 0;
         }
-        cur.push_str(&unit);
-        cur_lines += u_lines;
-    }
-    if !cur.is_empty() {
-        if !cur.ends_with('\n') {
-            cur.push('\n');
-        }
-        out.push(format!("{open_line}{cur}{close_line}\n"));
-    }
-
-    if c_idx + 1 < lines.len() {
-        let tail: String = lines[c_idx + 1..].concat();
-        if !tail.trim().is_empty() {
-            out.extend(split_oversized_block(&tail, max_bytes, max_lines));
+        paragraph.push_str(line);
+        lines += 1;
+        if (fenced && !fence.in_fence) || (!fenced && line.trim().is_empty()) {
+            units.push(std::mem::take(&mut paragraph));
+            lines = 0;
         }
     }
-    out
-}
-
-fn pack_plain_lines(lines: &[&str], max_bytes: usize, max_lines: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut cur_lines = 0usize;
-    for &line in lines {
-        let l_lines = line_count(line).max(1);
-        if !cur.is_empty()
-            && (cur.len() + line.len() > max_bytes || cur_lines + l_lines > max_lines)
-        {
-            out.push(cur);
-            cur = String::new();
-            cur_lines = 0;
-        }
-        cur.push_str(line);
-        cur_lines += l_lines;
+    if !paragraph.is_empty() {
+        units.push(paragraph);
     }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
+    units
 }
 
 /// Errors [`generate_all`] can return, distinguished so a caller can decide
@@ -1067,6 +937,7 @@ pub fn generate_all(defaults_dir: &Path) -> Result<Vec<GeneratedSkill>, Generate
     }
 
     let mut out = Vec::new();
+    let mut sections = links::SectionIndex::default();
     for parent in &top_level {
         let src = &sources[parent];
         let json_path = roles_dir.join(format!("{parent}.json"));
@@ -1091,14 +962,17 @@ pub fn generate_all(defaults_dir: &Path) -> Result<Vec<GeneratedSkill>, Generate
         );
         let content = render_skill_md(parent, &description, &body);
         let out_path = out_root.join(format!("loom-{parent}")).join("SKILL.md");
-        validate_size(&out_path, &content, MAX_SKILL_BYTES, MAX_SKILL_LINES)?;
+        let start = out.len();
         out.push(GeneratedSkill {
             name: parent.clone(),
             out_path,
             content,
         });
 
+        sections.add(src.body(), &out[start..]);
+
         for ref_name in local_refs {
+            let start = out.len();
             let ref_src = &sources[ref_name];
             let rewritten_ref_body = rewrite_content_for_skill(
                 ref_src.body(),
@@ -1114,16 +988,25 @@ pub fn generate_all(defaults_dir: &Path) -> Result<Vec<GeneratedSkill>, Generate
                     .join(format!("loom-{parent}"))
                     .join("references")
                     .join(format!("{file_stem}.md"));
-                validate_size(&ref_out_path, &ref_content, MAX_REF_BYTES, MAX_REF_LINES)?;
                 out.push(GeneratedSkill {
                     name: format!("{parent}/references/{file_stem}"),
                     out_path: ref_out_path,
                     content: ref_content,
                 });
             }
+            sections.add(ref_src.body(), &out[start..]);
         }
     }
 
+    for skill in &mut out {
+        skill.content = sections.resolve(skill);
+        let (bytes, lines) = if skill.out_path.ends_with("SKILL.md") {
+            (MAX_SKILL_BYTES, MAX_SKILL_LINES)
+        } else {
+            (MAX_REF_BYTES, MAX_REF_LINES)
+        };
+        validate_size(&skill.out_path, &skill.content, bytes, lines)?;
+    }
     Ok(out)
 }
 
@@ -1191,6 +1074,13 @@ fn mentions_doc(body: &str, doc_stem: &str) -> bool {
         || body.contains(&format!("`{needle}`"))
 }
 
+/// Generated output belongs to this defaults tree only along physical paths.
+pub(crate) fn output_has_symlink(defaults: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .take_while(|p| p.starts_with(defaults))
+        .any(|p| p.is_symlink())
+}
+
 /// Every committed file under `<defaults_dir>/.agents/skills/loom-*/SKILL.md`
 /// or `loom-*/references/*.md` with no matching entry in `skills` — a mirror
 /// left behind by a retired role doc or retired sub-doc skill (#17202, #17278).
@@ -1203,6 +1093,9 @@ pub fn find_orphans(
     skills: &[GeneratedSkill],
 ) -> std::io::Result<Vec<PathBuf>> {
     let out_root = defaults_dir.join(".agents").join("skills");
+    if output_has_symlink(defaults_dir, &out_root) {
+        return Ok(Vec::new());
+    }
     let entries = match fs::read_dir(&out_root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1213,7 +1106,7 @@ pub fn find_orphans(
     for entry in entries {
         let entry = entry?;
         let dir = entry.path();
-        if !dir.is_dir() {
+        if !entry.file_type()?.is_dir() {
             continue;
         }
         let Some(dir_name) = dir.file_name().and_then(|n| n.to_str()) else {
@@ -1223,14 +1116,17 @@ pub fn find_orphans(
             continue;
         }
         let skill_md = dir.join("SKILL.md");
-        if skill_md.is_file() && !expected.contains(skill_md.as_path()) {
+        if fs::symlink_metadata(&skill_md).is_ok_and(|m| m.is_file())
+            && !expected.contains(skill_md.as_path())
+        {
             orphans.push(skill_md);
         }
         let refs_dir = dir.join("references");
-        if refs_dir.is_dir() {
+        if fs::symlink_metadata(&refs_dir).is_ok_and(|m| m.is_dir()) {
             for ref_entry in fs::read_dir(&refs_dir)? {
-                let ref_path = ref_entry?.path();
-                if ref_path.is_file()
+                let ref_entry = ref_entry?;
+                let ref_path = ref_entry.path();
+                if ref_entry.file_type()?.is_file()
                     && ref_path.extension().and_then(|e| e.to_str()) == Some("md")
                     && !expected.contains(ref_path.as_path())
                 {
@@ -1322,11 +1218,7 @@ mod tests {
     }
 
     #[test]
-    fn reference_repo_links_get_one_extra_parent_level() {
-        assert_eq!(
-            deepen_repo_links("see [d](../../../.loom/docs/x.md#a)"),
-            "see [d](../../../../.loom/docs/x.md#a)"
-        );
+    fn repository_documents_use_workspace_paths_in_skills_and_references() {
         let tmp = tempfile::tempdir().unwrap();
         let defaults = tmp.path();
         write(&defaults.join("roles/builder.md"), "symlink-placeholder");
@@ -1341,12 +1233,12 @@ mod tests {
         );
         let skills = generate_all(defaults).unwrap();
         let top = skills.iter().find(|s| s.name == "builder").unwrap();
-        assert!(top.content.contains("](../../../.loom/docs/x.md)"));
+        assert!(top.content.contains("workspace `.loom/docs/x.md`"));
         let r = skills
             .iter()
             .find(|s| s.name == "builder/references/builder-pr")
             .unwrap();
-        assert!(r.content.contains("](../../../../.loom/docs/x.md)"));
+        assert!(r.content.contains("workspace `.loom/docs/x.md`"));
         assert!(r.content.contains("](../SKILL.md)"));
     }
 
@@ -1492,10 +1384,16 @@ mod tests {
         write(&defaults.join("roles/guide.json"), r#"{"description":"Guide"}"#);
         write(
             &defaults.join(".claude/commands/loom/guide.md"),
-            "# Guide\n\nSee [docs](guide-docs.md).\n",
+            "# Guide\n\nSee [section](guide-docs.md#using-loomguide-1).\n",
         );
-        let section_a = format!("## Section A\n\n{}\n", "word ".repeat(5_000));
-        let section_b = format!("## Section B\n\n{}\n", "word ".repeat(5_000));
+        let section_a = format!(
+            "## Using /loom:guide\n\n[Second](#using-loomguide-1)\n\n{}\n",
+            "word ".repeat(5_000)
+        );
+        let section_b = format!(
+            "## Using /loom:guide\n\n[First](#using-loomguide)\n\n{}\n",
+            "word ".repeat(5_000)
+        );
         write(
             &defaults.join(".claude/commands/loom/guide-docs.md"),
             &format!("---\ndisable-model-invocation: true\n---\n# Guide Docs\n\n{section_a}\n{section_b}"),
@@ -1511,6 +1409,15 @@ mod tests {
             assert!(p.content.len() <= MAX_REF_BYTES);
             assert!(line_count(&p.content) <= MAX_REF_LINES);
         }
+        assert!(skills[0]
+            .content
+            .contains("](./references/guide-docs-part2.md#using-loom-guide)"));
+        assert!(parts[0]
+            .content
+            .contains("](guide-docs-part2.md#using-loom-guide)"));
+        assert!(parts[1]
+            .content
+            .contains("](guide-docs.md#using-loom-guide)"));
         assert!(parts[0].content.contains("## Split Reference Parts"));
         assert!(parts[1].content.contains("Part 2 of"));
     }
@@ -1616,7 +1523,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_single_code_fence_in_reference_is_split_cleanly() {
+    fn oversized_indivisible_fence_requires_an_authored_break() {
         let tmp = tempfile::tempdir().unwrap();
         let defaults = tmp.path();
         write(&defaults.join("roles/guide.md"), "symlink-placeholder");
@@ -1636,21 +1543,8 @@ mod tests {
             &format!("---\ndisable-model-invocation: true\n---\n# Guide Big\n\n## Helpers\n\n{bash_body}"),
         );
 
-        let skills = generate_all(defaults).unwrap();
-        let parts: Vec<&GeneratedSkill> = skills
-            .iter()
-            .filter(|s| s.name.starts_with("guide/references/guide-big"))
-            .collect();
-        assert!(parts.len() >= 2);
-        for p in &parts {
-            assert!(p.content.len() <= MAX_REF_BYTES);
-            assert!(line_count(&p.content) <= MAX_REF_LINES);
-            let mut fence = FenceState::default();
-            for l in p.content.lines() {
-                fence.step(l);
-            }
-            assert!(!fence.in_fence, "unclosed fence in {}", p.name);
-        }
+        let err = generate_all(defaults).unwrap_err();
+        assert!(matches!(err, GenerateError::SizeLimitExceeded { .. }));
     }
 
     #[test]

@@ -41,19 +41,19 @@
 - [Wave Lifecycle (Modes A and B only — issue-set)](#wave-lifecycle-modes-a-and-b-only--issue-set)
   - [0. Snapshot the main-worktree baseline (once, before wave 1) (#3648)](#0-snapshot-the-main-worktree-baseline-once-before-wave-1-3648)
   - [Checkpoint-driven resume (#3373)](#checkpoint-driven-resume-3373)
-  - [1. Per-issue pre-flight (still per-issue, before the wave dispatch)](#1-per-issue-pre-flight-still-per-issue-before-the-wave-dispatch)
-  - [2. Curator phase (still per-issue, before the wave dispatch)](#2-curator-phase-still-per-issue-before-the-wave-dispatch)
-  - [3. Approval gate (per-issue)](#3-approval-gate-per-issue)
-  - [4. Builder phase (parallel within the wave)](#4-builder-phase-parallel-within-the-wave)
-  - [Stacked dependency (auto-reconciliation on parent merge) — #3729 (v1), #3747 (v2 items 1 & 2)](#stacked-dependency-auto-reconciliation-on-parent-merge--3729-v1-3747-v2-items-1--2)
-  - [Auto-stack detection and wave ordering (`--auto-stack`, #3759)](#auto-stack-detection-and-wave-ordering---auto-stack-3759)
-  - [Out-of-set dependency detect-and-warn (v2 item 4, #3747)](#out-of-set-dependency-detect-and-warn-v2-item-4-3747)
-  - [5. Judge phase (sequential per PR within the wave)](#5-judge-phase-sequential-per-pr-within-the-wave)
-  - [6. Doctor phase (inline per PR, only if Judge requested changes)](#6-doctor-phase-inline-per-pr-only-if-judge-requested-changes)
-  - [7. Merge (per PR)](#7-merge-per-pr)
-  - [8. Wave settled → post-wave integration gate → advance to next wave](#8-wave-settled--post-wave-integration-gate--advance-to-next-wave)
-  - [8a. Wave-boundary candidate re-verification (daemon/champion-active only, #4884)](#8a-wave-boundary-candidate-re-verification-daemonchampion-active-only-4884)
-  - [8b. Final wave settled → archival hook, then summary (#8110)](#8b-final-wave-settled--archival-hook-then-summary-8110)
+  - [1. Per-issue pre-flight (still per-issue, before the wave dispatch)](sweep-wave-lifecycle-part2.md#1-per-issue-pre-flight-still-per-issue-before-the-wave-dispatch)
+  - [2. Curator phase (still per-issue, before the wave dispatch)](sweep-wave-lifecycle-part2.md#2-curator-phase-still-per-issue-before-the-wave-dispatch)
+  - [3. Approval gate (per-issue)](sweep-wave-lifecycle-part3.md#3-approval-gate-per-issue)
+  - [4. Builder phase (parallel within the wave)](sweep-wave-lifecycle-part3.md#4-builder-phase-parallel-within-the-wave)
+  - [Stacked dependency (auto-reconciliation on parent merge) — #3729 (v1), #3747 (v2 items 1 & 2)](sweep-wave-lifecycle-part3.md#stacked-dependency-auto-reconciliation-on-parent-merge--3729-v1-3747-v2-items-1--2)
+  - [Auto-stack detection and wave ordering (`--auto-stack`, #3759)](sweep-wave-lifecycle-part4.md#auto-stack-detection-and-wave-ordering---auto-stack-3759)
+  - [Out-of-set dependency detect-and-warn (v2 item 4, #3747)](sweep-wave-lifecycle-part4.md#out-of-set-dependency-detect-and-warn-v2-item-4-3747)
+  - [5. Judge phase (sequential per PR within the wave)](sweep-wave-lifecycle-part4.md#5-judge-phase-sequential-per-pr-within-the-wave)
+  - [6. Doctor phase (inline per PR, only if Judge requested changes)](sweep-wave-lifecycle-part4.md#6-doctor-phase-inline-per-pr-only-if-judge-requested-changes)
+  - [7. Merge (per PR)](sweep-wave-lifecycle-part4.md#7-merge-per-pr)
+  - [8. Wave settled → post-wave integration gate → advance to next wave](sweep-wave-lifecycle-part4.md#8-wave-settled--post-wave-integration-gate--advance-to-next-wave)
+  - [8a. Wave-boundary candidate re-verification (daemon/champion-active only, #4884)](sweep-wave-lifecycle-part5.md#8a-wave-boundary-candidate-re-verification-daemonchampion-active-only-4884)
+  - [8b. Final wave settled → archival hook, then summary (#8110)](sweep-wave-lifecycle-part5.md#8b-final-wave-settled--archival-hook-then-summary-8110)
 
 ---
 
@@ -129,4 +129,3 @@ Then **complete only the missing steps** to reach that phase's expected exit sta
 #### Stale-checkpoint cleanup
 
 A "stale checkpoint" is one whose issue is already closed on the forge (e.g., the merge happened in a different sweep invocation, or the issue was closed manually after sweep was killed). Detect and clean these up on entry — see step 1.
-

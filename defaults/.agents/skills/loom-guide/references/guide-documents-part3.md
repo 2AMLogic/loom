@@ -6,81 +6,7 @@
      and re-run the generator; CI (`loom-daemon generate-agent-skills
      --check`) fails if this file is stale. -->
 
-> **Part 3 of 5** of [`guide-documents.md`](./guide-documents.md).
-
-```bash
-  # #13760 PROVENANCE GATE, DO NOT REMOVE: before anything can be written,
-  # compose the exact canonical lines this tick would publish and verify every
-  # reference against the pinned repo — the number exists there, the kind
-  # matches, the title matches (or the row is the withheld-title literal for
-  # a closed issue listed in $WORK_LOG_WITHHELD_TITLES, #16151) — mirroring
-  # the same gate Judge applies independently to the resulting docs PR. Any
-  # foreign/missing/wrong-kind/mismatched/unreadable entry refuses the WHOLE
-  # delta (fail closed, no partial writes) and names it on stderr; write ONLY
-  # the verified lines.
-  local delta
-  delta="$(compose_work_log_delta "$new_prs" "$new_issues" "${WORK_LOG_WITHHELD_TITLES:-}")"
-  if ! verify_work_log_provenance "$delta"; then
-    echo "WORK_LOG.md NOT written: provenance check failed (fail closed) — see the provenance: lines above for the offending entries." >&2
-    return 1
-  fi
-
-  # Group entries by date and prepend them to "$DOCS_WT/WORK_LOG.md" (below the
-  # header/comment block and `## Archives` index, under the `## Entries`
-  # heading, above the newest existing `### ` section; when a file has no
-  # `## Entries` heading, add one after the index first (#15271)).
-  # Format: ### YYYY-MM-DD
-  #         - **PR #N**: Title
-  #         - **Issue #N** (closed): Title
-  #         - **Issue #N** (closed): [title redacted]   (withheld title, #16151)
-  #
-  # Append ONLY the verified delta above — the exact lines
-  # `compose_work_log_delta` produced and `verify_work_log_provenance` passed
-  # — never hand-add a docs PR the filter above removed, and never "helpfully"
-  # log this tick's own PR. A withheld-title row is written exactly as
-  # composed — the literal and nothing after it, never the title — and never
-  # dropped: the row IS the record of the closure.
-  #
-  # Write with the Edit/Write tool against the ABSOLUTE "$DOCS_WT/WORK_LOG.md"
-  # path — a repo-relative `WORK_LOG.md` resolves to the main checkout and is
-  # denied by the worktree-isolation guards (see "Where This Phase Writes").
-  #
-  # No side-car state to update: the newly-written entries themselves are
-  # what the next tick reads back from WORK_LOG.md — PR filtering via the
-  # `work_log_has_pr` presence check (#5516), issue filtering via the
-  # `work_log_has_issue` presence check (#5539), which a `[title redacted]`
-  # row satisfies like any other. Excluded docs PRs are simply
-  # never written, so they are re-queried and re-filtered every tick no
-  # matter how long they sit outside WORK_LOG.md — harmless either way.
-
-  return 0
-}
-```
-
-Set `guide.docsMaintenance.workLogMinEntries` in `.loom/config.json` to a
-positive JSON integer that the shell can compare. An absent or invalid setting
-falls back to 5. A nonempty `LOOM_WORK_LOG_MIN_ENTRIES` still takes precedence.
-
-For example, loom-ui could set `workLogMinEntries` to 12 and
-`workLogDebounceSecs` to 7200. Thirty minutes after a known Guide merge that
-touched WORK_LOG, six pending records would wait, and 12 would be eligible.
-A smaller delta becomes eligible two hours after that merge, on the next
-eligible Guide pass. WORK_PLAN keeps its independent publication window.
-
-**Entry format** (grouped by date, newest first):
-
-```markdown
-### 2026-01-31
-
-- **PR #1803**: Fix Rust clippy errors across loom-daemon and loom-api
-- **PR #1780**: Fix biome lint errors across quickstarts and src/lib
-- **Issue #1770** (closed): Stale heartbeat messages from previous phase
-- **Issue #1769** (closed): [title redacted]
-```
-
-The last row is the withheld-title shape (#16151): the exact literal and
-nothing after it, written in place of a closed issue's title that must not be
-published — never instead of the row.
+> **Part 3 of 6** of [`guide-documents.md`](./guide-documents.md).
 
 ### Step 2b: Rotate WORK_LOG.md Into Archives (#12634)
 
@@ -329,4 +255,3 @@ last_work_plan_write_epoch() {
   date -u -d "$ts" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$ts" +%s 2>/dev/null || echo 0
 }
 ```
-

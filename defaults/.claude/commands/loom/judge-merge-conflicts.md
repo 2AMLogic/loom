@@ -15,7 +15,7 @@ This catches merge conflicts early in the evaluation cycle, preventing wasted ef
 
 > ### ⛔ NEVER mutate the main checkout's real git index, run a throwaway test-merge, or touch the stash stack during a merge simulation or inspection
 >
-> **Your session starts in the shared main checkout**; per [PR Branch Isolation](judge.md#critical-pr-branch-isolation-always-use-a-worktree) you move into an isolated worktree before touching PR code, never `gh pr checkout` in place. You do **not** own a disposable git index, a disposable branch, or a disposable stash stack **in the main checkout itself**. Writing its real index, creating a throwaway test-merge branch, or popping/dropping/clearing its stash destroys shared state for every role after you.
+> **Your session starts in the shared main checkout**; per [PR Branch Isolation](judge-worktree.md#critical-pr-branch-isolation-always-use-a-worktree) you move into an isolated worktree before touching PR code, never `gh pr checkout` in place. You do **not** own a disposable git index, a disposable branch, or a disposable stash stack **in the main checkout itself**. Writing its real index, creating a throwaway test-merge branch, or popping/dropping/clearing its stash destroys shared state for every role after you.
 >
 > **NEVER run any of these against the main checkout** to "simulate a merge", preview a tree, or inspect conflicts:
 >
@@ -93,7 +93,7 @@ MERGE_STATE=$(gh pr view $PR_NUMBER --json mergeStateStatus --jq '.mergeStateSta
 ```
 
 If the merge state is `DIRTY`, run the verified selection in
-[Worktree-Aware Code Access](judge.md#worktree-aware-code-access). Only after success,
+[Worktree-Aware Code Access](judge-worktree.md#worktree-aware-code-access). Only after success,
 continue in the selected worktree:
 
 ```bash

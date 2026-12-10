@@ -21,9 +21,9 @@ This file contains epic evaluation instructions for the Champion role. **Read th
 - [Epic Evaluation Criteria](#epic-evaluation-criteria)
 - [Idempotency Guard for Unrevised Epics (`champion:epic-verdict:body-*`)](#idempotency-guard-for-unrevised-epics-championepic-verdictbody-)
 - [Epic Approval Workflow](#epic-approval-workflow)
-- [Phase Progression](#phase-progression)
-- [Epic Rate Limiting](#epic-rate-limiting)
-- [Return to Main Champion File](#return-to-main-champion-file)
+- [Phase Progression](champion-epic-part3.md#phase-progression)
+- [Epic Rate Limiting](champion-epic-part3.md#epic-rate-limiting)
+- [Return to Main Champion File](champion-epic-part3.md#return-to-main-champion-file)
 <!-- toc:end -->
 
 
@@ -349,4 +349,3 @@ evaluate — **all enter Step 0 and then Step 0.5 first**, because "is it
 finished?" and "is it already decomposed?" are facts about the epic's
 *children*, not its text (#6516, #7666).
 Only after both decline to act do they resume their own behavior.
-

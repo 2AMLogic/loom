@@ -270,4 +270,3 @@ If the block reports unreadable label history on stderr, include that issue’s 
 Decomposition children a Curator files for an oversized candidate are **not** swept by this run: they were created during the run, and the candidate set is frozen ("Frozen candidate set" in [`sweep-arguments.md`](./sweep-arguments.md)). Append each child it filed to `FILED_THIS_RUN` as `curator=#M`; a candidate it closed or parked files nothing.
 
 > **The `check-main-clean.sh` backstop (Builder phase, below) does NOT cover the Curator phase.** It runs after each Builder's `TaskOutput`, so a Curator working in the main checkout (e.g. reproducing a measurement while re-baselining an issue) gets no equivalent check — and a cron Curator outside `/loom-sweep` gets none at all. Curators self-enforce the worktree-or-restore rule in `curator.md` § "Running Measurement / Board-Pipeline Reproductions" (#4991).
-

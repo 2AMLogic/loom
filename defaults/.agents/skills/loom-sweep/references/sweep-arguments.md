@@ -35,8 +35,8 @@
   - [Forge write failure diagnosis (#6425)](#forge-write-failure-diagnosis-6425)
   - [Mode C — PR-set mode (back half of the lifecycle: Judge → Doctor → Merge)](#mode-c--pr-set-mode-back-half-of-the-lifecycle-judge--doctor--merge)
   - [Edge cases (prose rules, applied in either mode but mostly relevant to Mode B)](#edge-cases-prose-rules-applied-in-either-mode-but-mostly-relevant-to-mode-b)
-  - [Optional flags](#optional-flags)
-  - [Validation rules](#validation-rules)
+  - [Optional flags](sweep-arguments-part2.md#optional-flags)
+  - [Validation rules](sweep-arguments-part3.md#validation-rules)
 
 ---
 
@@ -245,4 +245,3 @@ All Mode C safeguards carry over unchanged: deduplicate the resulting PR numbers
 2. **More than the result cap.** `gh issue list` defaults to `--limit 30`; this skill should pass `--limit 100` explicitly. If results still hit the cap (100 candidates), print a warning that the result set was truncated and ask the user to narrow the description before proceeding. Do not silently process only the first 100.
 3. **Out-of-band queries** (anything `gh issue list` cannot express by itself — body-content searches, file-touch queries like "issues touching `loom-daemon`", "issues without tests", repository-diff inspection). These require per-issue body or diff inspection, which is **out of scope for this skill**. Ask the user to clarify or supply explicit issue numbers. Do **not** attempt heuristic per-issue inspection here.
 4. **Ambiguous time windows** ("recent", "lately", "this sprint"). Ask the user to specify a concrete date or duration rather than guessing. The translation table above only covers concrete forms ("last week", "last N days") which compute deterministically.
-

@@ -28,7 +28,7 @@ This step composes with, and does not replace, step 1: every surviving candidate
 
 Step 8 has no next wave once the candidate list is exhausted — a mechanical fact about the plan, not a judgment about how the run feels 20+ turns in. **This step is reached, not recognised.** In order, before your final message:
 
-1. Run the transcript-archival completion hook (#3726) — safe unconditionally, a no-op unless archival is opted in. It is the settle's only durable side effect, and was skipped on 27 of 43 measured settled sweeps while `sweep.md`'s turn-1 load-order list was the only thing naming it ([`prompt-prefix-loading.md`](../../../../.loom/docs/prompt-prefix-loading.md) §8, #8110):
+1. Run the transcript-archival completion hook (#3726) — safe unconditionally, a no-op unless archival is opted in. It is the settle's only durable side effect, and was skipped on 27 of 43 measured settled sweeps while `sweep.md`'s turn-1 load-order list was the only thing naming it (`prompt-prefix-loading.md` (workspace `.loom/docs/prompt-prefix-loading.md`) §8, #8110):
 
    ```bash
    ./.loom/scripts/archive-transcripts.sh

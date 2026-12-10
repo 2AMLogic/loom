@@ -250,6 +250,33 @@ fn install_with_a_channel_on_an_installed_version_activates_it() {
     assert!(fx.channel("stable").exists());
 }
 
+fn assert_installed_skill_paths(workspace: &Path, skills: &str) {
+    let skills = workspace.join(skills);
+    assert!(skills.join("loom-builder/SKILL.md").is_file());
+    let dispatch = read(&skills.join("loom-sweep/references/sweep-execution-model.md"));
+    assert!(dispatch.contains("location listed for loom-<role> in your skill catalog"));
+    let watch = read(&skills.join("loom-watch/SKILL.md"));
+    assert!(watch.contains("workspace `.loom/docs/watch-design-notes.md`"));
+    let doc = regex::Regex::new(r"workspace `(\.loom/docs/[^`]+)`").unwrap();
+    for name in fingerprint(&skills)
+        .keys()
+        .filter(|name| name.ends_with(".md"))
+    {
+        let content = read(&skills.join(name));
+        for m in doc.captures_iter(&content) {
+            assert!(workspace.join(&m[1]).is_file(), "{name} refers to missing {}", &m[1]);
+        }
+    }
+}
+
+#[test]
+fn copied_skill_handoff_and_workspace_documentation() {
+    let fx = Scratch::new();
+    let out = fx.daemon(&["init", fx.consumer.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", Scratch::text(&out));
+    assert_installed_skill_paths(&fx.consumer, ".agents/skills");
+}
+
 /// The whole flow, once, in the order an operator runs it.
 #[test]
 fn linked_install_through_the_binary() {
@@ -319,6 +346,7 @@ fn linked_install_through_the_binary() {
     );
     assert_linked_to(&fx, "stable");
 
+    assert_installed_skill_paths(&fx.consumer, ".agents/skills/loom");
     let index = fx.index();
     let symlinks: Vec<&String> = index
         .iter()

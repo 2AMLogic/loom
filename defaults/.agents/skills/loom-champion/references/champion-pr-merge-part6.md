@@ -508,4 +508,3 @@ echo "PASS: All CI checks passing"
 **Rationale**: Only merge when all automated checks pass or no checks are configured. A read that cannot confirm either state must not be treated as safe to merge.
 
 ---
-

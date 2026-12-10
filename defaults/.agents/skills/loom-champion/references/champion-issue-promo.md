@@ -24,10 +24,10 @@ This file contains issue promotion instructions for the Champion role. **Read th
 - [Pass 0c: Approved-Without-`loom:issue` Reconciliation (#6862)](#pass-0c-approved-without-loomissue-reconciliation-6862)
 - [Evaluation Criteria](#evaluation-criteria)
 - [What NOT to Promote](#what-not-to-promote)
-- [Concurrency Guard and Idempotency (`loom:evaluating`)](#concurrency-guard-and-idempotency-loomevaluating)
-- [Promotion Workflow](#promotion-workflow)
-- [Issue Promotion Batch Processing](#issue-promotion-batch-processing)
-- [Return to Main Champion File](#return-to-main-champion-file)
+- [Concurrency Guard and Idempotency (`loom:evaluating`)](champion-issue-promo-part2.md#concurrency-guard-and-idempotency-loomevaluating)
+- [Promotion Workflow](champion-issue-promo-part3.md#promotion-workflow)
+- [Issue Promotion Batch Processing](champion-issue-promo-part3.md#issue-promotion-batch-processing)
+- [Return to Main Champion File](champion-issue-promo-part3.md#return-to-main-champion-file)
 <!-- toc:end -->
 
 
@@ -658,4 +658,3 @@ evaluation. Nothing lifts the block automatically once the blockers close
 (#11301): a role or a human clears it.
 
 ---
-

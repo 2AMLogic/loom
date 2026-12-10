@@ -126,6 +126,83 @@ fn check_reports_an_orphan_and_a_missing_skill_together() {
     assert_eq!(stdout.lines().count(), 2, "{stdout}");
 }
 
+#[cfg(unix)]
+#[test]
+fn regeneration_preserves_linked_skills_references_and_files() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    seed_in_sync(tmp.path());
+    let defaults = tmp.path().join("defaults");
+    let skills = defaults.join(".agents/skills");
+    let shared = tmp.path().join("shared");
+    let marked = "<!-- loom-managed-skill -->\\nshared copy\\n";
+    write(&shared.join("SKILL.md"), marked);
+    write(&shared.join("references/shared.md"), marked);
+
+    symlink(&shared, skills.join("loom-linked")).unwrap();
+    let local = skills.join("loom-local");
+    std::fs::create_dir(&local).unwrap();
+    symlink(shared.join("SKILL.md"), local.join("SKILL.md")).unwrap();
+    symlink(shared.join("references"), local.join("references")).unwrap();
+    let refs = skills.join("loom-builder/references");
+    std::fs::create_dir(&refs).unwrap();
+    symlink(shared.join("references/shared.md"), refs.join("linked.md")).unwrap();
+    write(&refs.join("retired.md"), marked);
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
+            .arg("generate-agent-skills")
+            .arg("--defaults")
+            .arg(&defaults)
+            .output()
+            .unwrap()
+    };
+
+    let out = run();
+    assert!(out.status.success(), "{}", describe(&out));
+    assert!(!refs.join("retired.md").exists());
+    assert!(local.join("SKILL.md").is_symlink());
+    assert!(refs.join("linked.md").is_symlink());
+    assert_eq!(std::fs::read_to_string(shared.join("SKILL.md")).unwrap(), marked);
+    assert_eq!(std::fs::read_to_string(shared.join("references/shared.md")).unwrap(), marked);
+
+    // An expected output through a linked ancestor must also be protected.
+    std::fs::rename(&skills, tmp.path().join("shared-skills")).unwrap();
+    symlink(tmp.path().join("shared-skills"), &skills).unwrap();
+    let out = run();
+    assert!(!out.status.success(), "{}", describe(&out));
+}
+
+#[test]
+fn guide_work_log_and_plan_examples_parse_as_shipped() {
+    let refs = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../defaults/.agents/skills/loom-guide/references");
+    let bash = regex::Regex::new(r"(?ms)^```bash\\n(.*?)^```$").unwrap();
+    let mut saw_update = false;
+    for entry in std::fs::read_dir(refs).unwrap() {
+        let file = entry.unwrap().path();
+        if !file
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("guide-documents")
+        {
+            continue;
+        }
+        let content = std::fs::read_to_string(&file).unwrap();
+        for block in bash.captures_iter(&content) {
+            let script = &block[1];
+            saw_update |= script.contains("update_work_log() {");
+            let out = Command::new("bash")
+                .args(["-n", "-c", script])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}: {}", file.display(), describe(&out));
+        }
+    }
+    assert!(saw_update, "missing Guide work-log function");
+}
+
 // Fail this test binary on any spawn of the real `gh` (#10225, extends #10138).
 #[allow(dead_code)]
 #[path = "../src/live_gh_guard.rs"]

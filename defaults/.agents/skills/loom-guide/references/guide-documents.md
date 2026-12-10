@@ -16,7 +16,7 @@ Resolve the cached forge reader as described in [the Guide role](../SKILL.md#cac
 **Contents**
 
 - [Document Maintenance](#document-maintenance)
-- [Document maintenance constraints](#document-maintenance-constraints)
+- [Document maintenance constraints](guide-documents-part6.md#document-maintenance-constraints)
 <!-- toc:end -->
 
 
@@ -24,11 +24,12 @@ Resolve the cached forge reader as described in [the Guide role](../SKILL.md#cac
 
 | Part | File | Sections |
 |---|---|---|
-| 1 of 5 | [`guide-documents.md`](./guide-documents.md) | Document Maintenance; WORK_PLAN.md vs a hand-written ROADMAP.md (#14009); Where This Phase Writes (a managed worktree, never the main checkout) |
-| 2 of 5 | [`guide-documents-part2.md`](./guide-documents-part2.md) | (continuation) |
-| 3 of 5 | [`guide-documents-part3.md`](./guide-documents-part3.md) | Step 2b: Rotate WORK_LOG.md Into Archives (#12634); Step 3: Update WORK_PLAN.md |
-| 4 of 5 | [`guide-documents-part4.md`](./guide-documents-part4.md) | (continuation) |
-| 5 of 5 | [`guide-documents-part5.md`](./guide-documents-part5.md) | Step 4: Check README.md Staleness; Step 4b: Check Token-Pool Pressure (#6135); Step 5: Create Bundled Docs PR |
+| 1 of 6 | [`guide-documents.md`](./guide-documents.md) | Document Maintenance; WORK_PLAN.md vs a hand-written ROADMAP.md (#14009); Where This Phase Writes (a managed worktree, never the main checkout) |
+| 2 of 6 | [`guide-documents-part2.md`](./guide-documents-part2.md) | (continuation) |
+| 3 of 6 | [`guide-documents-part3.md`](./guide-documents-part3.md) | Step 2b: Rotate WORK_LOG.md Into Archives (#12634); Step 3: Update WORK_PLAN.md |
+| 4 of 6 | [`guide-documents-part4.md`](./guide-documents-part4.md) | (continuation) |
+| 5 of 6 | [`guide-documents-part5.md`](./guide-documents-part5.md) | Step 4: Check README.md Staleness; Step 4b: Check Token-Pool Pressure (#6135); Step 5: Create Bundled Docs PR |
+| 6 of 6 | [`guide-documents-part6.md`](./guide-documents-part6.md) | Document maintenance constraints |
 
 ## Document Maintenance
 
@@ -543,3 +544,108 @@ records independently from the PR diff (see
 step earlier, before the PR exists. Zero new entries skips the gate trivially
 (a no-op tick stays a no-op).
 
+```bash
+# #5454 BUG, DO NOT REINTRODUCE: this phase's OWN merged PRs must never count as
+# "new content". Every `docs: Guide document maintenance update` PR is itself a
+# merged PR, so if it is allowed into `new_prs`, merging PR N manufactures the
+# very "there is something to append" signal that justifies PR N+1 — the skip
+# branch below can never be true two ticks in a row and the phase emits a PR
+# forever (observed: 23 self-referential PRs, one every ~15-30 min, all carrying
+# zero-information WORK_LOG lines about themselves).
+#
+# Excluded by BOTH identifying marks the phase controls: the head-branch prefix
+# `docs-worktree.sh` creates (`docs/guide-update-<timestamp>` — the same prefix
+# Step 1's open-docs-PR guard matches on) and the exact title
+# `loom-daemon guide create-docs-pr` gives the docs PR in Step 5. Either one
+# alone is enough; requiring only
+# one to match keeps the filter working if a docs PR is ever retitled or lands
+# from a differently-named branch.
+#
+# Keep this expression a single line assigned exactly as written: the regression
+# suite (defaults/scripts/tests/test-guide-work-log-self-loop.sh) extracts THIS
+# line out of THIS file and runs it against fixtures, so the prompt and the test
+# can never drift apart.
+GUIDE_DOCS_PR_EXCLUDE='((.headRefName // "") | startswith("docs/guide-update")) or (.title == "docs: Guide document maintenance update")'
+
+# #6627 BUG, DO NOT REINTRODUCE: the assignment above reflects whatever THIS
+# REPO's installed copy of guide-documents.md (`.claude/commands/loom/guide-documents.md` /
+# `.loom/roles/guide-documents.md`) already contains — which only picks up an upstream
+# fix to this filter once `resync-installed.sh` has run. A repo whose install
+# is one merge behind silently reintroduces the #5454 WORK_LOG self-loop this
+# filter exists to prevent, and can only be recovered by re-running resync.
+# The one-time fix belongs upstream in `defaults/roles/guide-documents.md` (this file's
+# own source of truth), not as a per-consumer patch to the installed copy —
+# a patch there is exactly what every future resync overwrites (rjwalters/repo
+# #280, restored after being stripped in #391 and #398).
+#
+# Mirrors curator.md's "Multi-phase sweep dependency check" (`git show
+# origin/main:path` instead of trusting the local checkout) and
+# check-main-freshness.sh's bounded-fetch convention (`timeout 5`, degrade to
+# the local value on any failure — offline, no `timeout` binary, detached
+# checkout, or the installed file not existing on origin/main). No-ops
+# silently when the local value already matches origin's.
+refresh_docs_pr_exclude_from_origin() {
+  # Resolve the installed path for THIS file (guide-documents.md) the same way
+  # test-guide-work-log-self-loop.sh does (#6194/#6241): the installed path
+  # first (consumer repos, and this repo's own dogfooded install), falling
+  # back to the defaults/ source-tree path (a bare source checkout with no
+  # installed copy yet).
+  local role_path=""
+  if [ -f ".claude/commands/loom/guide-documents.md" ]; then
+    role_path=".claude/commands/loom/guide-documents.md"
+  elif [ -f ".loom/roles/guide-documents.md" ]; then
+    role_path=".loom/roles/guide-documents.md"
+  elif [ -f "defaults/roles/guide-documents.md" ]; then
+    role_path="defaults/roles/guide-documents.md"
+  else
+    return 0
+  fi
+
+  git rev-parse --git-dir >/dev/null 2>&1 || return 0
+
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 5 git fetch origin main --quiet >/dev/null 2>&1 || return 0
+  else
+    # No `timeout` available (e.g. minimal macOS without coreutils). Still
+    # try, but a hung network here is a rare edge — fail open, never block.
+    git fetch origin main --quiet >/dev/null 2>&1 || return 0
+  fi
+
+  local origin_line origin_value
+  origin_line=$(git show "origin/main:$role_path" 2>/dev/null | grep -m1 '^GUIDE_DOCS_PR_EXCLUDE=')
+  [ -z "$origin_line" ] && return 0
+
+  origin_value="${origin_line#GUIDE_DOCS_PR_EXCLUDE=}"
+  origin_value="${origin_value#\'}"
+  origin_value="${origin_value%\'}"
+  [ -z "$origin_value" ] && return 0
+
+  if [ "$origin_value" != "$GUIDE_DOCS_PR_EXCLUDE" ]; then
+    echo "WARNING: GUIDE_DOCS_PR_EXCLUDE is stale (installed copy predates an upstream fix) — using origin/main's value for this run. Run resync-installed.sh to pick it up permanently." >&2
+    GUIDE_DOCS_PR_EXCLUDE="$origin_value"
+  fi
+}
+refresh_docs_pr_exclude_from_origin
+
+# Epoch seconds of the most recently MERGED docs-maintenance PR whose changed
+# files actually included WORK_LOG.md, or 0 if none has ever merged (empty
+# history / query failure). Mirrors `last_work_plan_write_epoch()` (Step 3,
+# #5929) but anchored on WORK_LOG.md instead of WORK_PLAN.md: reuses
+# GUIDE_DOCS_PR_EXCLUDE as the "is this a docs-maintenance PR" predicate
+# rather than redefining it, and additionally requires the merge to have
+# actually touched WORK_LOG.md — a docs-maintenance PR that only touched
+# WORK_PLAN.md (or README.md) must NOT anchor THIS clock, for the identical
+# #5929 reason: otherwise an unrelated WORK_PLAN-only rewrite would reset the
+# WORK_LOG debounce clock and could suppress an overdue WORK_LOG write
+# indefinitely.
+last_work_log_write_epoch() {
+  local ts
+  ts=$("$GH_READ" pr list --state merged --limit 30 --json number,title,mergedAt,headRefName,files \
+    --jq "[.[] | select($GUIDE_DOCS_PR_EXCLUDE) | select([(.files // [])[].path] | index(\"WORK_LOG.md\") != null)] | sort_by(.mergedAt) | reverse | .[0].mergedAt // empty")
+  [ -z "$ts" ] && { echo 0; return; }
+  date -u -d "$ts" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$ts" +%s 2>/dev/null || echo 0
+}
+
+```
+
+Load the pagination and work-log functions in the same shell.
