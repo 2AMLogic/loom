@@ -270,6 +270,40 @@ fn a_payload_whose_skills_cannot_be_generated_removes_none() {
 }
 
 #[test]
+fn a_reference_only_payload_leaves_installed_skills_alone() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = current_workspace(tmp.path(), &defaults);
+    let skill_paths: Vec<_> = ["builder", "judge"]
+        .map(|role| {
+            let path = ws.join(format!(".agents/skills/loom-{role}/SKILL.md"));
+            let content = read(&path);
+            assert!(content.contains(crate::agent_skills::MARKER));
+            for relative in [
+                format!("roles/{role}.md"),
+                format!(".claude/commands/loom/{role}.md"),
+            ] {
+                fs::remove_file(defaults.join(relative)).unwrap();
+            }
+            (path, content)
+        })
+        .into();
+    write(
+        &defaults.join(".claude/commands/loom/builder-pr.md"),
+        "---\ndisable-model-invocation: true\n---\n# Builder PR\n",
+    );
+
+    let (added, changed, removed) = diff_paths(&payload(&defaults), &ws);
+    for paths in [added, changed, removed] {
+        assert!(paths.iter().all(|p| !p.starts_with(".agents/")), "{paths:?}");
+    }
+    resync_workspace_with(&payload(&defaults), &ws).unwrap();
+    for (path, content) in skill_paths {
+        assert_eq!(read(&path), content);
+    }
+}
+
+#[test]
 fn an_oversized_skill_aborts_resync_without_touching_the_workspace() {
     let tmp = TempDir::new().unwrap();
     let defaults = fake_defaults(tmp.path());

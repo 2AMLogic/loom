@@ -41,17 +41,18 @@ fn seed_in_sync(root: &Path) {
     assert!(status.success(), "seeding with the generator failed: {status:?}");
 }
 
-fn run_check(root: &Path) -> Output {
-    let defaults = root.join("defaults");
+fn run_generator(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
-        .args([
-            "generate-agent-skills",
-            "--check",
-            "--defaults",
-            defaults.to_str().unwrap(),
-        ])
+        .arg("generate-agent-skills")
+        .args(args)
+        .arg("--defaults")
+        .arg(root.join("defaults"))
         .output()
         .unwrap()
+}
+
+fn run_check(root: &Path) -> Output {
+    run_generator(root, &["--check"])
 }
 
 fn describe(out: &Output) -> String {
@@ -124,6 +125,93 @@ fn check_reports_an_orphan_and_a_missing_skill_together() {
         "{stdout}"
     );
     assert_eq!(stdout.lines().count(), 2, "{stdout}");
+}
+
+#[test]
+fn empty_or_reference_only_sources_cannot_retire_installed_skills() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_in_sync(tmp.path());
+    let defaults = tmp.path().join("defaults");
+    let skill = defaults.join(".agents/skills/loom-builder");
+    let entry = skill.join("SKILL.md");
+    let original = std::fs::read_to_string(&entry).unwrap();
+    let reference = skill.join("references/builder-pr.md");
+    let marked = "<!-- loom-managed-skill -->\nold reference\n";
+    write(&reference, marked);
+    let local_note = skill.join("references/local.md");
+    write(&local_note, "kept local note\n");
+    std::fs::remove_file(defaults.join("roles/builder.md")).unwrap();
+    std::fs::remove_file(defaults.join(".claude/commands/loom/builder.md")).unwrap();
+
+    for reference_only in [false, true] {
+        if reference_only {
+            write(
+                &defaults.join(".claude/commands/loom/builder-pr.md"),
+                "---\ndisable-model-invocation: true\n---\n# Builder PR\n",
+            );
+        }
+        for args in [&[][..], &["--check"][..]] {
+            let out = run_generator(tmp.path(), args);
+            assert!(!out.status.success(), "{}", describe(&out));
+            assert!(describe(&out).contains("no invocable agent skills"), "{}", describe(&out));
+            assert_eq!(std::fs::read_to_string(&entry).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&reference).unwrap(), marked);
+        }
+    }
+
+    // A valid set with a different active skill still authorizes retirement.
+    write(&defaults.join(".claude/commands/loom/judge.md"), "# Judge\n\nReviews PRs.\n");
+    let out = run_generator(tmp.path(), &[]);
+    assert!(out.status.success(), "{}", describe(&out));
+    assert!(!entry.exists());
+    assert!(!reference.exists());
+    assert_eq!(std::fs::read_to_string(local_note).unwrap(), "kept local note\n");
+}
+
+#[test]
+fn equivalent_shared_links_survive_regeneration_and_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_in_sync(tmp.path());
+    let defaults = tmp.path().join("defaults");
+    let commands = defaults.join(".claude/commands/loom");
+    write(
+        &commands.join("shared-notes.md"),
+        "---\ndisable-model-invocation: true\n---\n# Notes\n\n## Evidence\n",
+    );
+    let skill = defaults.join(".agents/skills/loom-builder");
+    let target = skill.join("references/shared-notes.md");
+    for link in [
+        "[Notes](shared-notes.md#evidence)",
+        "[Notes](./shared-notes.md#evidence)",
+        "[Notes](<./shared-notes.md#evidence>)",
+        "[Notes](./shared-notes.md#evidence \"title\")",
+        "[Notes](<./shared-notes.md#evidence> \"title\")",
+        "[Notes](./shared&#45;notes.md#evidence)",
+        "[Notes][details]\n\n[details]: <./shared-notes.md#evidence> \"title\"",
+    ] {
+        write(&commands.join("builder.md"), &format!("# Builder\n\nRead {link}\n"));
+        let out = run_generator(tmp.path(), &[]);
+        assert!(out.status.success(), "{link}: {}", describe(&out));
+        let generated = std::fs::read_to_string(skill.join("SKILL.md")).unwrap();
+        let (dest, title) = pulldown_cmark::Parser::new_ext(
+            &generated,
+            pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS,
+        )
+        .find_map(|event| match event {
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link {
+                dest_url, title, ..
+            }) => Some((dest_url, title)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no link for {link}: {generated}"));
+        assert_eq!(dest.as_ref(), "./references/shared-notes.md#evidence", "{link}");
+        assert_eq!(title.as_ref(), if link.contains("title") { "title" } else { "" });
+        assert!(std::fs::read_to_string(&target)
+            .unwrap()
+            .contains("## Evidence"));
+        let out = run_check(tmp.path());
+        assert!(out.status.success(), "{link}: {}", describe(&out));
+    }
 }
 
 #[cfg(unix)]

@@ -137,33 +137,115 @@ pub(super) fn workspace_documents(content: &str) -> String {
     })
 }
 
-// Edit only parsed inline links. Keep the original label (including inline
-// code), angle delimiters and optional link title when replacing a fragment.
-fn rewrite_links(
+/// Interpret command paths from the parser's destination, not raw Markdown.
+/// Accept sibling paths and the two workspace spellings used in role prompts.
+pub(super) fn command_destination(dest: &str) -> Option<(String, &str)> {
+    let fragment = dest.find('#').unwrap_or(dest.len());
+    let (file, fragment) = dest.split_at(fragment);
+    if file.contains(':') || file.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in file.split('/') {
+        match part {
+            "." | "" => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    let name = match parts.as_slice() {
+        [name]
+        | [".claude", "commands", "loom", name]
+        | ["defaults", ".claude", "commands", "loom", name] => name.strip_suffix(".md")?,
+        _ => return None,
+    };
+    Some((name.to_owned(), fragment))
+}
+
+fn markdown(content: &str) -> Parser<'_> {
+    Parser::new_ext(content, Options::ENABLE_TABLES)
+}
+
+pub(super) fn command_links(content: &str) -> impl Iterator<Item = String> + '_ {
+    markdown(content).filter_map(|event| {
+        let Event::Start(Tag::Link { dest_url, .. }) = event else {
+            return None;
+        };
+        command_destination(&dest_url).map(|(stem, _)| stem)
+    })
+}
+
+// Work from the parsed URL, but retain the authored label, delimiters and title.
+//
+// Normalize reference-style links to inline when moving their destination. The
+// original definition could land in a different page after reference chunking.
+pub(super) fn rewrite_links(
     content: &str,
     mut replace: impl FnMut(&str, &str, &str, &str) -> Option<String>,
 ) -> String {
     let mut out = String::new();
     let mut copied = 0;
-    for (event, range) in Parser::new_ext(content, Options::ENABLE_TABLES).into_offset_iter() {
+    for (event, range) in markdown(content).into_offset_iter() {
         let Event::Start(Tag::Link {
-            link_type: LinkType::Inline,
+            link_type,
             dest_url,
+            title,
             ..
         }) = event
         else {
             continue;
         };
         let raw = &content[range.clone()];
-        let Some((label, target)) = raw.strip_prefix('[').and_then(|s| s.rsplit_once("](")) else {
+        let Some(raw) = raw.strip_prefix('[') else {
             continue;
         };
-        let prefix_len = target.len() - target.trim_start().trim_start_matches('<').len();
-        let (prefix, value) = target.split_at(prefix_len);
-        let Some(suffix) = value.strip_prefix(dest_url.as_ref()) else {
-            continue;
+        let new_link = match link_type {
+            LinkType::Inline => raw.rmatch_indices("](").find_map(|(i, _)| {
+                let target = &raw[i + 2..];
+                let raw_dest = target
+                    .trim_start()
+                    .strip_prefix('<')
+                    .unwrap_or(target.trim_start());
+                let prefix = &target[..target.len() - raw_dest.len()];
+                if let Some(suffix) = raw_dest
+                    .strip_prefix(dest_url.as_ref())
+                    .filter(|s| s.starts_with([')', '>']) || s.starts_with(char::is_whitespace))
+                {
+                    replace(&raw[..i], &dest_url, prefix, suffix)
+                } else {
+                    // Entities and backslash escapes can change the URL that
+                    // pulldown reports. Confirm the delimiter before rendering
+                    // that link from the parser's decoded values.
+                    let probe = format!("[x]({target}");
+                    let Some((
+                        Event::Start(Tag::Link {
+                            dest_url: url,
+                            title: t,
+                            ..
+                        }),
+                        span,
+                    )) = markdown(&probe).into_offset_iter().nth(1)
+                    else {
+                        return None;
+                    };
+                    (span.end == probe.len() && url == dest_url && t == title)
+                        .then(|| replace(&raw[..i], &dest_url, "<", &inline_suffix(&title, ">")))
+                        .flatten()
+                }
+            }),
+            LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut => {
+                let label = match link_type {
+                    LinkType::Reference => raw.rsplit_once("][").map(|(label, _)| label),
+                    LinkType::Collapsed => raw.strip_suffix("][]"),
+                    _ => raw.strip_suffix(']'),
+                };
+                label.and_then(|label| replace(label, &dest_url, "", &inline_suffix(&title, "")))
+            }
+            _ => None,
         };
-        if let Some(new_link) = replace(label, &dest_url, prefix, suffix) {
+        if let Some(new_link) = new_link {
             out.push_str(&content[copied..range.start]);
             out.push_str(&new_link);
             copied = range.end;
@@ -171,4 +253,16 @@ fn rewrite_links(
     }
     out.push_str(&content[copied..]);
     out
+}
+
+fn inline_suffix(title: &str, closing_delimiter: &str) -> String {
+    if title.is_empty() {
+        format!("{closing_delimiter})")
+    } else {
+        let title = title
+            .replace('&', "&amp;")
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        format!("{closing_delimiter} \"{title}\")")
+    }
 }

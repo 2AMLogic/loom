@@ -376,13 +376,18 @@ fn rewrite_content_for_skill(
     let mut all_stems: Vec<&String> = targets.keys().collect();
     all_stems.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
-    let mut out = String::with_capacity(source_content.len());
+    let linked = links::rewrite_links(source_content, |label, dest, prefix, suffix| {
+        let (stem, fragment) = links::command_destination(dest)?;
+        let path = relative_target_path(from, &stem, targets, local_refs)?;
+        Some(format!("[{label}]({prefix}{path}{fragment}{suffix}"))
+    });
+    let mut out = String::with_capacity(linked.len());
     let mut in_fence = false;
     let mut fence_char = '`';
     let mut fence_len = 0usize;
     let mut is_shell_fence = false;
 
-    for segment in source_content.split_inclusive('\n') {
+    for segment in linked.split_inclusive('\n') {
         let trimmed_start = segment.trim_start_matches(' ');
         let indent = segment.len() - trimmed_start.len();
         let line_no_nl = trimmed_start.trim_end_matches(&['\r', '\n'][..]);
@@ -448,23 +453,7 @@ fn rewrite_prose_line(
         let Some(rel) = relative_target_path(from, stem, targets, local_refs) else {
             continue;
         };
-        // 1. Markdown links ](...) in all three authoring forms.
-        for prefix in [
-            "defaults/.claude/commands/loom/",
-            ".claude/commands/loom/",
-            "",
-        ] {
-            let link_anchor = format!("]({prefix}{stem}.md#");
-            if s.contains(&link_anchor) {
-                s = s.replace(&link_anchor, &format!("]({rel}#"));
-            }
-            let link_plain = format!("]({prefix}{stem}.md)");
-            if s.contains(&link_plain) {
-                s = s.replace(&link_plain, &format!("]({rel})"));
-            }
-        }
-        // 2. Unlinked `.claude/commands/loom/<stem>.md` (and
-        //    `defaults/.claude/commands/loom/<stem>.md`) prose/table references.
+        // Rewrite literal workspace paths in prose, separate from Markdown links.
         for prefix in ["defaults/.claude/commands/loom/", ".claude/commands/loom/"] {
             let pat = format!("{prefix}{stem}.md");
             if s.contains(&pat) {
@@ -794,6 +783,7 @@ fn split_at_blank_lines(text: &str, max_bytes: usize, max_lines: usize) -> Vec<S
 #[derive(Debug)]
 pub enum GenerateError {
     RolesDirUnreadable(String),
+    NoEntryPoints,
     MissingSource {
         name: String,
         path: PathBuf,
@@ -815,6 +805,9 @@ impl std::fmt::Display for GenerateError {
         match self {
             GenerateError::RolesDirUnreadable(e) => {
                 write!(f, "could not read the roles directory: {e}")
+            }
+            GenerateError::NoEntryPoints => {
+                write!(f, "source tree contains no invocable agent skills")
             }
             GenerateError::MissingSource { name, path } => {
                 write!(f, "source not found for '{name}': {}", path.display())
@@ -891,6 +884,10 @@ pub fn generate_all(defaults_dir: &Path) -> Result<Vec<GeneratedSkill>, Generate
         .filter(|s| !s.disable_model_invocation)
         .map(|s| s.name.clone())
         .collect();
+    // An empty or reference-only payload has no authority to retire skills.
+    if top_level.is_empty() {
+        return Err(GenerateError::NoEntryPoints);
+    }
 
     // Classify every sub-document (`disable-model-invocation: true`) into
     // prefix-owned (`<parent>-*`) vs. cross-role shared references.
@@ -913,6 +910,15 @@ pub fn generate_all(defaults_dir: &Path) -> Result<Vec<GeneratedSkill>, Generate
     // For each top-level skill, compute the exact set of sub-documents it
     // bundles in `references/` (prefix-owned + transitive closure of any
     // shared sub-docs referenced by that bundle).
+    let shared_links: BTreeMap<_, BTreeSet<_>> = sources
+        .iter()
+        .map(|(name, src)| {
+            let links = links::command_links(src.body())
+                .filter(|stem| shared_subdocs.contains(stem))
+                .collect();
+            (name.as_str(), links)
+        })
+        .collect();
     let mut skill_refs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for parent in &top_level {
         let mut bundle = prefix_owned.get(parent).cloned().unwrap_or_default();
@@ -922,7 +928,10 @@ pub fn generate_all(defaults_dir: &Path) -> Result<Vec<GeneratedSkill>, Generate
         while let Some(cur_name) = queue.pop() {
             if let Some(cur_src) = sources.get(&cur_name) {
                 for shared in &shared_subdocs {
-                    if !bundle.contains(shared) && mentions_doc(cur_src.body(), shared) {
+                    if !bundle.contains(shared)
+                        && (shared_links[cur_name.as_str()].contains(shared)
+                            || mentions_doc_path(cur_src.body(), shared))
+                    {
                         bundle.insert(shared.clone());
                         subdoc_primary_owner
                             .entry(shared.clone())
@@ -1078,11 +1087,9 @@ fn find_prefix_owner<'a>(subdoc: &str, top_level: &'a BTreeSet<String>) -> Optio
         .map(String::as_str)
 }
 
-fn mentions_doc(body: &str, doc_stem: &str) -> bool {
+fn mentions_doc_path(body: &str, doc_stem: &str) -> bool {
     let needle = format!("{doc_stem}.md");
-    body.contains(&format!("]({needle})"))
-        || body.contains(&format!("]({needle}#"))
-        || body.contains(&format!(".claude/commands/loom/{needle}"))
+    body.contains(&format!(".claude/commands/loom/{needle}"))
         || body.contains(&format!("`{needle}`"))
 }
 
@@ -1476,8 +1483,7 @@ claude --print '/loom:sweep 42'
         let tmp = tempfile::tempdir().unwrap();
         let defaults = tmp.path();
         write(&defaults.join("roles/README.md"), "# index\n");
-        let skills = generate_all(defaults).unwrap();
-        assert!(skills.is_empty());
+        assert!(matches!(generate_all(defaults), Err(GenerateError::NoEntryPoints)));
     }
 
     /// The committed `defaults/.agents/skills/` copies must equal what the

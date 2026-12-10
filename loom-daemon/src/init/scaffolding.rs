@@ -1417,6 +1417,7 @@ pub(super) fn generate_optional_agent_skills(
         }
         Err(
             GenerateError::RolesDirUnreadable(_)
+            | GenerateError::NoEntryPoints
             | GenerateError::MissingSource { .. }
             | GenerateError::MissingDescription { .. },
         ) => Ok(None),
