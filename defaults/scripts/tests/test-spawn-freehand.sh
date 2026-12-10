@@ -433,21 +433,26 @@ assert_contains "minimal doctor expands with the invocation and time-budget head
 Time budget: 1800s hard timeout (started 2026-12-10T10:00:00Z, deadline 2026-12-10T10:30:00Z).'
 # shellcheck disable=SC2016
 assert_contains "minimal doctor pins the PR worktree from pr-worktree.sh's last stdout line, failures kept" "$_min_doctor_doc" \
-    'WT="$(set -o pipefail; ./.loom/scripts/pr-worktree.sh <PR> | tail -n 1)"` (path = last stdout line; helper failure exits non-zero)'
-assert_contains "minimal doctor may reuse the branch's existing managed worktree" "$_min_doctor_doc" \
-    "Exit \`1\` names the branch's existing managed worktree: reuse it as \`WT\`."
+    'WT="$(set -o pipefail; ./.loom/scripts/pr-worktree.sh <PR> | tail -n 1)"` (last stdout line)'
+assert_contains "minimal doctor reuses only the branch holder the helper names" "$_min_doctor_doc" \
+    "Exit \`1\`: reuse only the branch holder it names."
 # shellcheck disable=SC2016
-assert_contains "minimal doctor fixes and pushes from the pinned worktree" "$_min_doctor_doc" \
-    'In `$WT`, run relevant tests locally'
+assert_contains "minimal doctor verifies the PR branch before editing" "$_min_doctor_doc" \
+    '`git -C "$WT" branch --show-current` must equal the PR'"'"'s `headRefName`, else stop (`failed` / `handback_failed`)'
 # shellcheck disable=SC2016
-assert_contains "minimal doctor hands back the PR worktree's HEAD, not the cwd's" "$_min_doctor_doc" \
-    '--expected-head-sha "$(git -C "$WT" rev-parse HEAD)"'
-if [[ "$_min_doctor_doc" == *'$(git rev-parse HEAD)'* ]]; then
+assert_contains "minimal doctor carries the absolute worktree path across tool calls" "$_min_doctor_doc" \
+    'Tool calls are fresh shells: write the absolute `WT` literally.'
+# shellcheck disable=SC2016
+assert_contains "minimal doctor prints the pushed SHA from the worktree and stops on failure" "$_min_doctor_doc" \
+    'print `git -C <WT> rev-parse HEAD` (failed: stop, `failed` / `handback_failed`)'
+assert_contains "minimal doctor hands back the printed SHA, not the cwd's" "$_min_doctor_doc" \
+    'forge doctor-handback <PR> --expected-head-sha <SHA>`'
+if [[ "$_min_doctor_doc" == *'rev-parse HEAD)'* ]]; then
     FAIL=$((FAIL + 1))
-    echo "  FAIL: minimal doctor resolves the handback SHA from the cwd (#17352)" >&2
+    echo "  FAIL: minimal doctor resolves the handback SHA inside the handback call (#17352)" >&2
 else
     PASS=$((PASS + 1))
-    echo "  PASS: minimal doctor never resolves the handback SHA from the cwd"
+    echo "  PASS: minimal doctor never resolves the handback SHA inside the handback call"
 fi
 assert_contains "minimal doctor treats handback exits 0 and 10 as the success path" "$_min_doctor_doc" \
     '(`0`/`10` -> `verdict` / `fixed`;'
@@ -530,19 +535,26 @@ cat >"$STUB_BIN/loom-daemon" <<'SH'
 printf '%s\n' "$@" >"${LOOM_STUB_ARGS:?}"
 SH
 chmod +x "$STUB_BIN/loom-daemon"
+# Three independent shells, as three tool calls: (1) the pin command prints the worktree
+# path, (2) the SHA command runs with that absolute path written literally, (3) the
+# handback command carries the printed SHA literally, from the primary checkout.
+# shellcheck disable=SC2016
+DOCTOR_SHA_CMD="$(sed -n 's/.*`\(git -C <WT> rev-parse HEAD\)`.*/\1/p' "$DOCTOR_MD")"
 # shellcheck disable=SC2016
 DOCTOR_HB_CMD="$(sed -n 's/.*`\(loom-daemon forge doctor-handback <PR> [^`]*\)`.*/\1/p' "$DOCTOR_MD" | sed 's/<PR>/8/g')"
 HB_ARGS="$TMP_ROOT/handback.args"
+SHA_OUT="$(cd "$SHA_REPO" && env -i PATH="$PATH" bash -c "${DOCTOR_SHA_CMD//<WT>/\"\$1\"}" _ "$SHA_WT")"
 set +e
 (
     cd "$SHA_REPO" || exit 1
-    env PATH="$STUB_BIN:$PATH" WT="$SHA_WT" LOOM_STUB_ARGS="$HB_ARGS" bash -c "$DOCTOR_HB_CMD"
+    env -i PATH="$STUB_BIN:$PATH" LOOM_STUB_ARGS="$HB_ARGS" bash -c "${DOCTOR_HB_CMD//<SHA>/$SHA_OUT}"
 )
 RC_HB=$?
 set -e
 # shellcheck disable=SC2016
+assert_eq "doctor SHA command is read from the contract" "$DOCTOR_SHA_CMD" 'git -C <WT> rev-parse HEAD'
 assert_eq "doctor handback command is read from the contract" "$DOCTOR_HB_CMD" \
-    'loom-daemon forge doctor-handback 8 --expected-head-sha "$(git -C "$WT" rev-parse HEAD)"'
+    'loom-daemon forge doctor-handback 8 --expected-head-sha <SHA>'
 if [[ -n "$SHA_PR" && "$SHA_PR" != "$SHA_MAIN" ]]; then
     PASS=$((PASS + 1))
     echo "  PASS: fixture separates the primary checkout's HEAD from the PR worktree's"
@@ -550,9 +562,29 @@ else
     FAIL=$((FAIL + 1))
     echo "  FAIL: fixture HEADs are equal (primary=$SHA_MAIN pr=$SHA_PR); it proves nothing" >&2
 fi
+assert_eq "SHA command printed from the PR worktree is the PR head" "$SHA_OUT" "$SHA_PR"
 assert_eq "handback command run from the primary checkout exits 0" "$RC_HB" "0"
 assert_eq "handback passes --expected-head-sha" "$(tail -n 2 "$HB_ARGS" | head -n 1)" "--expected-head-sha"
 assert_eq "handback passes the PR worktree's HEAD, not the primary checkout's" "$(tail -n 1 "$HB_ARGS")" "$SHA_PR"
+# A missing or wrong path makes the SHA command fail or print nothing useful: it must
+# not fall back to the cwd (the primary checkout).
+set +e
+SHA_BAD="$(cd "$SHA_REPO" && env -i PATH="$PATH" bash -c "${DOCTOR_SHA_CMD//<WT>/\"\$1\"}" _ "$SHA_REPO/.loom/worktrees/missing" 2>/dev/null)"
+RC_BAD=$?
+set -e
+assert_eq "SHA command fails for a path that is not the worktree" "$RC_BAD" "128"
+assert_eq "SHA command prints nothing for a path that is not the worktree" "$SHA_BAD" ""
+
+# The branch check: attached to the PR branch passes, a detached review-only checkout
+# (the helper's primary-holds-the-branch case) does not.
+# shellcheck disable=SC2016
+DOCTOR_BR_CMD="$(sed -n 's/.*`\(git -C "$WT" branch --show-current\)`.*/\1/p' "$DOCTOR_MD")"
+SHA_DET="$SHA_REPO/.loom/worktrees/pr-9-detached"
+git -C "$SHA_REPO" worktree add -q --detach "$SHA_DET" "$SHA_PR"
+BR_OK="$(WT="$SHA_WT" bash -c "$DOCTOR_BR_CMD")"
+BR_DET="$(WT="$SHA_DET" bash -c "$DOCTOR_BR_CMD")"
+assert_eq "branch check names the PR branch in the managed worktree" "$BR_OK" "feature/issue-8"
+assert_eq "branch check is empty for a detached review-only worktree" "$BR_DET" ""
 
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [[ "$FAIL" -eq 0 ]]

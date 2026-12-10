@@ -723,29 +723,37 @@ mod tests {
             repo_root.join("defaults/scripts/pr-worktree.sh").is_file(),
             "doctor.md names a pr-worktree.sh that does not exist"
         );
-        assert!(
-            text.contains(
-                "Exit `1` names the branch's existing managed worktree: reuse it as `WT`."
+        for (needle, why) in [
+            ("Exit `1`: reuse only the branch holder it names.", "reuse only a named holder"),
+            (
+                "`git -C \"$WT\" branch --show-current` must equal the PR's `headRefName`, \
+                 else stop (`failed` / `handback_failed`)",
+                "verify the PR branch before editing",
             ),
-            "doctor.md must let the Doctor reuse the branch's existing managed worktree (#17352)"
-        );
-        assert!(
-            text.contains("In `$WT`, run relevant tests locally"),
-            "doctor.md must fix and push from the pinned worktree (#17352)"
-        );
+            (
+                "Tool calls are fresh shells: write the absolute `WT` literally.",
+                "carry the absolute path across tool calls",
+            ),
+            (
+                "print `git -C <WT> rev-parse HEAD` (failed: stop, `failed` / `handback_failed`)",
+                "print the pushed SHA and stop on failure",
+            ),
+        ] {
+            assert!(text.contains(needle), "doctor.md must {why} (#17352)");
+        }
 
-        // SHA: read through the worktree, never the cwd.
+        // SHA: a literal printed from the worktree, never resolved in the handback call.
         let handback_line = text
             .lines()
             .find(|line| line.contains("forge doctor-handback <PR>"))
             .unwrap_or_else(|| panic!("doctor.md must hand back through forge doctor-handback"));
         assert!(
-            handback_line.contains("--expected-head-sha \"$(git -C \"$WT\" rev-parse HEAD)\""),
-            "doctor.md must resolve the handback SHA from the PR worktree (#17352): {handback_line}"
+            handback_line.contains("forge doctor-handback <PR> --expected-head-sha <SHA>`"),
+            "doctor.md must hand back a literal SHA (#17352): {handback_line}"
         );
         assert!(
-            !text.contains("$(git rev-parse HEAD)"),
-            "doctor.md must not resolve the handback SHA from the cwd (#17352)"
+            !text.contains("rev-parse HEAD)"),
+            "doctor.md must not resolve the handback SHA inside the handback call (#17352)"
         );
 
         // Run from the primary checkout, the contract's SHA argument still names
@@ -770,26 +778,59 @@ mod tests {
         let pr_head = git::commit_file(&pr_wt, "fix.txt", "fix\n", "fix");
         let main_head = git::commit_file(&primary, "README.md", "moved on\n", "main moved on");
         assert_ne!(pr_head, main_head, "the fixture must give the two checkouts different HEADs");
-        let arg_at =
-            handback_line.find("--expected-head-sha ").unwrap() + "--expected-head-sha ".len();
-        let arg = &handback_line
-            [arg_at..arg_at + handback_line[arg_at..].find("HEAD)\"").unwrap() + "HEAD)\"".len()];
+        // Independent processes, as separate tool calls: the SHA command with the
+        // absolute path written literally, run from the primary checkout.
+        let sha_cmd = text
+            .split('`')
+            .find(|span| span.starts_with("git -C <WT> rev-parse HEAD"))
+            .expect("doctor.md names the SHA command")
+            .replace("<WT>", &format!("'{}'", pr_wt.display()));
         let out = Command::new("sh")
-            .args(["-c", &format!("printf '%s' {arg}")])
+            .args(["-c", &sha_cmd])
             .current_dir(&primary)
-            .env("WT", &pr_wt)
+            .output()
+            .expect("sh must spawn");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            pr_head,
+            "the printed SHA must be the PR worktree's HEAD from any cwd"
+        );
+        // A path that is not the worktree fails and prints nothing, never the cwd's HEAD.
+        let bad = Command::new("sh")
+            .args([
+                "-c",
+                &sha_cmd.replace(pr_wt.to_str().unwrap(), "/nonexistent-wt"),
+            ])
+            .current_dir(&primary)
             .output()
             .expect("sh must spawn");
         assert!(
-            out.status.success(),
-            "the contract's SHA argument failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            !bad.status.success() && bad.stdout.is_empty(),
+            "a wrong worktree path must not fall back to the cwd"
         );
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            pr_head,
-            "the handback must pass the PR worktree's HEAD from any cwd"
+        // Branch check: attached passes, a detached review-only checkout is empty.
+        let detached = tmp.path().join("pr-8-detached");
+        git::run(
+            &primary,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                detached.to_str().unwrap(),
+                &pr_head,
+            ],
         );
+        let branch_of = |wt: &Path| {
+            let out = Command::new("git")
+                .args(["-C", wt.to_str().unwrap(), "branch", "--show-current"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(branch_of(&pr_wt), "feature/issue-8");
+        assert_eq!(branch_of(&detached), "", "a detached worktree must fail the branch check");
 
         // Exit mapping, read from the contract and applied to every exit the verb
         // can render: `0`/`10` are the success path, `12` reports `head_moved`,
