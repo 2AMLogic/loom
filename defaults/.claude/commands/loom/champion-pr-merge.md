@@ -5215,7 +5215,10 @@ Never the failure exit **1**; each means "the merge did not happen":
   it never emits 4. Still re-queued if seen, for mixed versions mid-roll.
 - **5** — a required status check is missing or pending on this head (#10688), or
   the forge refused the merge call over a pending/red one (#12063). Nothing
-  waits; re-queuing is cheap.
+  waits; re-queuing is cheap. On a base that requires up-to-date branches
+  (#17231) the script may first have updated the PR branch from base once;
+  the verdict carries across that clean merge (#9416), so the next pass merges
+  the new head once its checks are green.
 - **7** — `merge-pr.sh` ran: a sequencing hold (`LOOM-SEQUENCED-HOLD`,
   #11330), never a stall. Or Step 3's: `merge-queue step` gave no direct
   verdict, so `merge-pr.sh` never ran (#10256). QUEUED / DROPPED / HANDED-OFF /
@@ -5243,7 +5246,9 @@ Never the failure exit **1**; each means "the merge did not happen":
 
 **`loom:pr` left after exit 3 does NOT carry the approval to the new head
 (#5686)**: the next pass's Verdict-State Janitor Part 2 resolves it; never
-re-merge on a later tick without it. Exits 5-7 move no head.
+re-merge on a later tick without it. Exits 6-7 move no head; a 5 moves it only
+when `merge-pr.sh` itself updated the branch from base on a strict base
+(#17231).
 
 **No exit code at all (#9096) is different**: the silence above assumes an
 outcome to be silent about. A killed call (no `CHAMPION-MERGE-OUTCOME`
