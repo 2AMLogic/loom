@@ -556,14 +556,8 @@ fn run_resolve_batch(
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).is_ok() && line.trim() == expected
     };
-    resolve::resolve_batch(
-        &mut resolve_item_forge(&writer, &root),
-        &policy,
-        &req,
-        &mut confirm,
-        out,
-        err,
-    )
+    let mut forge_for = resolve_item_forge(&writer, &root);
+    resolve::resolve_batch(&mut forge_for, &policy, &req, &mut confirm, out, err)
 }
 
 /// `--prepare` on the single form (#15384): review the issue and print its
@@ -732,15 +726,8 @@ fn run_resolve_attested(
         key: &key,
         store: &store,
     };
-    resolve::resolve_attested(
-        &mut resolve_item_forge(&writer, &root),
-        &policy,
-        &checker,
-        &att,
-        attest::now_unix(),
-        out,
-        err,
-    )
+    let mut forge_for = resolve_item_forge(&writer, &root);
+    resolve::resolve_attested(&mut forge_for, &policy, &checker, &att, attest::now_unix(), out, err)
 }
 
 /// `--round` / `--question` as a [`resolve::Session`]: both present (clap
@@ -834,8 +821,9 @@ fn run_resolve_session(
         }
     };
     let policy = crate::comment_trust::TrustPolicy::for_root(&root);
+    let mut forge_for = resolve_item_forge(&writer, &root);
     resolve::resolve_session(
-        &mut resolve_item_forge(&writer, &root),
+        &mut forge_for,
         &policy,
         &resolve::SessionRequest {
             items,
