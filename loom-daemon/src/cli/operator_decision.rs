@@ -393,6 +393,39 @@ impl OperatorDecisionCommand {
     }
 }
 
+/// The forge an attended `resolve` write goes through (#17347). The repository
+/// the receipt names, the write-scope check, and the write itself are bound
+/// to one `OWNER/REPO`: an omitted `repo` is resolved here once and pinned, so
+/// `GH_REPO`/`LOOM_REPO` can never send the write elsewhere. The no-workspace
+/// waiver is only for a target the operator named (`explicit`); an inferred
+/// one keeps full `origin` + managed scope.
+fn attended_forge(
+    writer: &WorkflowWriter,
+    root: &Path,
+    repo: Option<String>,
+    explicit: bool,
+) -> crate::operator_decision::cli::GhForge {
+    let named = repo.filter(|r| !r.trim().is_empty());
+    let pinned = match named {
+        Some(r) => Some(r),
+        None => writer
+            .clone()
+            .forge(root.to_path_buf(), None)
+            .repo()
+            .ok()
+            .map(|r| r.to_ascii_lowercase()),
+    };
+    let forge = writer
+        .clone()
+        .forge(root.to_path_buf(), pinned)
+        .with_call_site("operator_decision.resolve");
+    if explicit {
+        forge.with_attended_explicit_repo()
+    } else {
+        forge
+    }
+}
+
 /// The `resolve` shim: parse the effect, insist on an attended session unless
 /// this is a read-only `--dry-run`, and confirm by having the operator type the
 /// option id.
@@ -436,10 +469,8 @@ fn run_resolve(
     }
     let root = default_repo_root();
     let policy = crate::comment_trust::TrustPolicy::for_root(&root);
-    let mut forge = writer
-        .forge(root, repo)
-        .with_call_site("operator_decision.resolve")
-        .with_attended_explicit_repo();
+    let explicit = repo.as_deref().is_some_and(|r| !r.trim().is_empty());
+    let mut forge = attended_forge(&writer, &root, repo, explicit);
     let req = resolve::ResolveRequest {
         issue,
         option,
@@ -698,14 +729,22 @@ fn run_resolve_attested(
         }
     };
     let policy = crate::comment_trust::TrustPolicy::for_root(&root);
+    // The slate records only a repository name, not whether the operator named
+    // it. The checkout's own inferred repository therefore keeps full scope;
+    // any other repository on the slate could only have been named.
+    let inferred = {
+        writer
+            .clone()
+            .forge(root.clone(), None)
+            .repo()
+            .ok()
+            .map(|r| r.to_ascii_lowercase())
+    };
     let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
-        Box::new(
-            writer
-                .clone()
-                .forge(root.clone(), Some(repo.to_string()))
-                .with_call_site("operator_decision.resolve")
-                .with_attended_explicit_repo(),
-        )
+        let explicit = inferred
+            .as_deref()
+            .is_none_or(|i| !i.eq_ignore_ascii_case(repo));
+        Box::new(attended_forge(&writer, &root, Some(repo.to_string()), explicit))
     };
     let checker = attest::Checker {
         key: &key,
@@ -820,13 +859,8 @@ fn run_resolve_session(
     };
     let policy = crate::comment_trust::TrustPolicy::for_root(&root);
     let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
-        Box::new(
-            writer
-                .clone()
-                .forge(root.clone(), form.explicit_repo(repo).map(str::to_owned))
-                .with_call_site("operator_decision.resolve")
-                .with_attended_explicit_repo(),
-        )
+        let explicit = form.explicit_repo(repo).is_some();
+        Box::new(attended_forge(&writer, &root, Some(repo.to_string()), explicit))
     };
     resolve::resolve_session(
         &mut forge_for,

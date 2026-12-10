@@ -232,19 +232,25 @@ pub trait Forge {
     /// The premise record could not be read. Callers must treat that as
     /// "unknown", never as "not a reversal" (fail closed).
     fn deliberate_reversal(&mut self, _issue: u64, state: &IssueState) -> Result<bool, String> {
-        Ok(has_deliberate_reversal_premise(&[state.body.as_str()]))
+        has_deliberate_reversal_premise(&[state.body.as_str()])
     }
 }
 
 /// Whether the latest `loom:premise-check` marker across `chunks` (oldest
 /// first: trusted body, then trusted comments) parses as
 /// `deliberate=yes reversal=yes` (#17347).
-#[must_use]
-pub fn has_deliberate_reversal_premise(chunks: &[&str]) -> bool {
+///
+/// # Errors
+///
+/// The latest marker is malformed: that is "unknown", never "not a reversal",
+/// matching the premise gate's own `RECORD_MALFORMED` handling.
+pub fn has_deliberate_reversal_premise(chunks: &[&str]) -> Result<bool, String> {
     let Some(chunk) = crate::premise_check::record::last_chunk_with_marker(chunks) else {
-        return false;
+        return Ok(false);
     };
-    crate::premise_check::record::parse(chunk).is_ok_and(|rec| rec.deliberate && rec.reversal)
+    crate::premise_check::record::parse(chunk)
+        .map(|rec| rec.deliberate && rec.reversal)
+        .map_err(|why| format!("latest loom:premise-check record is malformed: {why}"))
 }
 
 /// Where `apply` writes.
@@ -877,7 +883,7 @@ impl Forge for GhForge {
         for c in &comment_bodies {
             chunks.push(c.as_str());
         }
-        Ok(has_deliberate_reversal_premise(&chunks))
+        has_deliberate_reversal_premise(&chunks)
     }
 
     fn set_body(&mut self, issue: u64, body: &str) -> Result<(), String> {

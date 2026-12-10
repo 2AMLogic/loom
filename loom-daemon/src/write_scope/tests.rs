@@ -671,6 +671,55 @@ fn an_unanswerable_reprobe_keeps_a_recent_write_but_not_an_old_one() {
     std::env::remove_var("LOOM_WRITE_SCOPE_CACHE_DIR");
 }
 
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn the_attended_waiver_needs_a_live_write_not_a_cached_or_graced_one() {
+    let dir = tempfile::tempdir().unwrap();
+    std::env::remove_var("LOOM_WRITE_SCOPE_TTL_SECS");
+    std::env::set_var("LOOM_WRITE_SCOPE_CACHE_DIR", dir.path().join("g"));
+    probe::clear_memory();
+    let key_dir = Some(dir.path().join("cred-g"));
+    let hour = std::time::Duration::from_secs(3600);
+    let m = |_: &str| false;
+    let decide_with = |cached: &probe::Cached<FakeProbe>, attended: bool| {
+        decide(
+            &Inputs {
+                target: target("acme/unmanaged"),
+                explicit: true,
+                attended_explicit: attended,
+                origin: Some("2AMLogic/2am"),
+                managed: &m,
+            },
+            cached,
+        )
+    };
+    // A warm WRITE (two hours old) with a currently inconclusive probe: the
+    // normal path keeps the grace, the waiver path refuses.
+    seed_disk(key_dir.as_deref(), "acme/unmanaged", true, 2 * hour);
+    let down = probe::Cached {
+        inner: FakeProbe::new(Permission::Unknown("HTTP 502".into())),
+        key_dir: key_dir.clone(),
+    };
+    assert!(matches!(decide_with(&down, true), Verdict::Deny(_)));
+    // A fresh cached WRITE is not trusted either: the live probe answers.
+    probe::clear_memory();
+    seed_disk(key_dir.as_deref(), "acme/unmanaged", true, std::time::Duration::ZERO);
+    let revoked = probe::Cached {
+        inner: FakeProbe::new(Permission::Insufficient("repository role `pull`".into())),
+        key_dir: key_dir.clone(),
+    };
+    assert!(matches!(decide_with(&revoked, true), Verdict::Deny(_)));
+    assert_eq!(revoked.inner.calls.get(), 1, "the live probe ran");
+    // A live WRITE passes.
+    probe::clear_memory();
+    let ok = probe::Cached {
+        inner: FakeProbe::new(Permission::Write),
+        key_dir,
+    };
+    assert_eq!(decide_with(&ok, true), Verdict::Allow("acme/unmanaged".into()));
+    std::env::remove_var("LOOM_WRITE_SCOPE_CACHE_DIR");
+}
+
 /// Restores what the #17002 tests mutate — the process `TMPDIR` and this
 /// thread's pinned cache root — when dropped, on a failed assertion too: a
 /// leaked `TMPDIR` names a directory that no longer exists, and the next test

@@ -295,7 +295,7 @@ impl Forge for FakeForge {
         if self.fail_premise {
             return Err("HTTP 429".into());
         }
-        Ok(super::cli::has_deliberate_reversal_premise(&[state.body.as_str()]))
+        super::cli::has_deliberate_reversal_premise(&[state.body.as_str()])
     }
     fn view(&mut self, issue: u64) -> Result<IssueState, String> {
         self.calls.push(format!("view {issue}"));
@@ -596,19 +596,55 @@ fn apply_refuses_explicit_reversal_false_on_a_deliberate_reversal_issue() {
 }
 
 #[test]
+fn apply_stamps_reversal_despite_prose_mention_and_refuses_malformed_latest_marker() {
+    let rev = "<!-- loom:premise-check exists=yes deliberate=yes reversal=yes verdict=operator-decision -->";
+    let mut f = FakeForge {
+        state: IssueState {
+            body: format!("Mentions loom:premise-check in prose.\n{rev}\n"),
+            labels: vec![],
+        },
+        ..FakeForge::default()
+    };
+    let (code, _, err) = run(&mut f, &decision(2), &req(Target::Existing(7)));
+    assert_eq!(code, exit::OK, "{err}");
+    assert_eq!(parse_block(&f.state.body).unwrap().reversal, Some(true));
+
+    let mut f = FakeForge {
+        state: IssueState {
+            body: format!("{rev}\n<!-- loom:premise-check exists=broken -->\n"),
+            labels: vec![],
+        },
+        ..FakeForge::default()
+    };
+    let (code, _, err) = run(&mut f, &decision(2), &req(Target::Existing(7)));
+    assert_eq!(code, exit::FORGE, "{err}");
+    assert!(f.mutations().is_empty(), "{:?}", f.mutations());
+}
+
+#[test]
 fn deliberate_reversal_premise_uses_latest_marker_across_body_and_comments() {
     use super::cli::has_deliberate_reversal_premise;
     let clear = "<!-- loom:premise-check exists=yes deliberate=no reversal=no verdict=clear -->";
     let rev =
         "<!-- loom:premise-check exists=yes deliberate=yes reversal=yes verdict=operator-decision -->";
-    assert!(!has_deliberate_reversal_premise(&["plain prose"]));
-    assert!(!has_deliberate_reversal_premise(&[clear]));
-    assert!(has_deliberate_reversal_premise(&[clear, rev]));
-    assert!(!has_deliberate_reversal_premise(&[rev, clear]));
-    assert!(!has_deliberate_reversal_premise(&[
-        rev,
-        "<!-- loom:premise-check exists=broken -->"
-    ]));
+    let ok = |c: &[&str]| has_deliberate_reversal_premise(c).unwrap();
+    assert!(!ok(&["plain prose"]));
+    assert!(!ok(&[clear]));
+    assert!(ok(&[clear, rev]));
+    assert!(!ok(&[rev, clear]));
+    // A prose mention of the marker name before the real marker is ignored.
+    let prose = format!("see loom:premise-check below\n{rev}");
+    assert!(ok(&[prose.as_str()]));
+    // An older clear marker earlier in the same body does not shadow the latest.
+    let both = format!("{clear}\n{rev}");
+    assert!(ok(&[both.as_str()]));
+    let both = format!("{rev}\n{clear}");
+    assert!(!ok(&[both.as_str()]));
+    // A malformed latest marker is unknown, never "not a reversal".
+    let bad = "<!-- loom:premise-check exists=broken -->";
+    assert!(has_deliberate_reversal_premise(&[rev, bad]).is_err());
+    let both = format!("{rev}\n{bad}");
+    assert!(has_deliberate_reversal_premise(&[both.as_str()]).is_err());
 }
 
 #[test]

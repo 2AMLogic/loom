@@ -152,18 +152,23 @@ pub fn last_chunk_with_marker<'a>(chunks: &[&'a str]) -> Option<&'a str> {
     chunks.iter().rfind(|c| marker_span(c).is_some()).copied()
 }
 
-/// The `key=value …` interior of the first `<!-- loom:premise-check … -->` in
-/// `chunk`.
+/// The `key=value …` interior of the **latest** real
+/// `<!-- loom:premise-check … -->` opener in `chunk`. A prose mention of the
+/// marker name (no `<!--` before it) is skipped, and an older marker in the
+/// same chunk never shadows a later one.
 fn marker_span(chunk: &str) -> Option<&str> {
-    let start = chunk.find(MARKER_OPEN)?;
-    // The opener must really be an HTML comment, not a prose mention.
-    let before = chunk[..start].trim_end();
-    if !before.ends_with("<!--") {
-        return None;
+    let mut found = None;
+    for (start, _) in chunk.match_indices(MARKER_OPEN) {
+        // The opener must really be an HTML comment, not a prose mention.
+        if !chunk[..start].trim_end().ends_with("<!--") {
+            continue;
+        }
+        let rest = &chunk[start + MARKER_OPEN.len()..];
+        if let Some(end) = rest.find("-->") {
+            found = Some(&rest[..end]);
+        }
     }
-    let rest = &chunk[start + MARKER_OPEN.len()..];
-    let end = rest.find("-->")?;
-    Some(&rest[..end])
+    found
 }
 
 /// Parse the marker and its companion lines out of one chunk.

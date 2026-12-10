@@ -179,7 +179,14 @@ pub(crate) fn decide_classified(inputs: &Inputs<'_>, probe: &dyn PermissionProbe
             ),
         );
     }
-    match probe.permission(&target.nwo) {
+    // The waiver leaves the probe as the only repository check, so it must be
+    // a current answer, not a cached or stale-graced WRITE (#17347).
+    let answer = if inputs.attended_explicit && inputs.explicit {
+        probe.current_permission(&target.nwo)
+    } else {
+        probe.permission(&target.nwo)
+    };
+    match answer {
         Permission::Write => Decision {
             verdict: Verdict::Allow(target.nwo.clone()),
             class: None,

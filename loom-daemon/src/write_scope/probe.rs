@@ -91,6 +91,14 @@ pub(crate) enum Permission {
 pub(crate) trait PermissionProbe {
     fn permission(&self, repo: &str) -> Permission;
 
+    /// A live answer under the credential in use: never served from a cache
+    /// and never upgraded by the stale-WRITE grace (#17347). Used where the
+    /// permission probe is the *only* repository check. Probes with no cache
+    /// are already live.
+    fn current_permission(&self, repo: &str) -> Permission {
+        self.permission(repo)
+    }
+
     /// The forge, host and credential this probe answers for: the key space
     /// [`Cached`] files its answers under. Required, with no default, so a new
     /// probe cannot silently inherit another forge's cache entries.
@@ -835,6 +843,18 @@ impl<P: PermissionProbe> PermissionProbe for Cached<P> {
     }
 
     fn permission(&self, repo: &str) -> Permission {
+        self.lookup(repo, false)
+    }
+
+    fn current_permission(&self, repo: &str) -> Permission {
+        self.lookup(repo, true)
+    }
+}
+
+impl<P: PermissionProbe> Cached<P> {
+    /// `live`: skip every cached read and the stale-WRITE grace; the fresh
+    /// answer is still filed so later cached reads benefit.
+    fn lookup(&self, repo: &str, live: bool) -> Permission {
         let Some(key) = cache_key(self.key_dir.as_deref(), &self.inner.cache_scope(), repo) else {
             // No resolved credential: no cache entry may answer for it and no
             // grace may upgrade it. Even a WRITE from such a probe is a
@@ -859,13 +879,13 @@ impl<P: PermissionProbe> PermissionProbe for Cached<P> {
         };
         let mem = memory().lock().ok().and_then(|m| m.get(&key).cloned());
         let mut last_write = mem.as_ref().and_then(|e| e.last_write);
-        if let Some(e) = &mem {
+        if let Some(e) = mem.as_ref().filter(|_| !live) {
             if fresh(e.at, &e.p) {
                 return with_grace(e.p.clone(), last_write, now);
             }
         }
         let path = cache_dir().join(format!("{key}.json"));
-        if crate::forge_etag_store::private_dir(&cache_dir(), false) {
+        if !live && crate::forge_etag_store::private_dir(&cache_dir(), false) {
             if let Some(e) = std::fs::read_to_string(&path)
                 .ok()
                 .and_then(|s| serde_json::from_str::<DiskEntry>(&s).ok())
@@ -887,7 +907,11 @@ impl<P: PermissionProbe> PermissionProbe for Cached<P> {
         // passed says nothing about the credential; caching it would make
         // passes outside the tick read Deny for a minute.
         if matches!(p, Permission::Unknown(_)) && crate::gh_invocation::read_deadline::passed() {
-            return with_grace(p, last_write, now);
+            return if live {
+                p
+            } else {
+                with_grace(p, last_write, now)
+            };
         }
         match &p {
             Permission::Write => last_write = Some(now),
@@ -921,7 +945,11 @@ impl<P: PermissionProbe> PermissionProbe for Cached<P> {
                 },
             );
         }
-        with_grace(p, last_write, now)
+        if live {
+            p
+        } else {
+            with_grace(p, last_write, now)
+        }
     }
 }
 
