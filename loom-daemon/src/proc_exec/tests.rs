@@ -670,6 +670,11 @@ fn proc_start_time(pid: u32) -> Option<u64> {
     after_comm.split_whitespace().nth(19)?.parse().ok()
 }
 
+#[cfg(all(unix, not(target_os = "linux")))]
+fn proc_start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
 /// The child observed at spawn is gone: `wait` returned, so it is not a
 /// zombie either. Off Linux only the call's return is proof.
 #[cfg(unix)]
