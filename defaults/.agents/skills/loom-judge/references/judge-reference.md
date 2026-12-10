@@ -254,7 +254,7 @@ failure. Read the linked issue (`gh pr view <number> --json
 closingIssuesReferences`, then `gh issue view <N> --json body`) and treat it as
 this shape when its body contains one of these instruction-shaped fragments,
 case-insensitively — the same "fragments, not bare words" discipline the
-operator-gate scan uses ([Operator-gate advisory scan](../../loom-sweep/references/sweep-scheduling-signals.md#operator-gate-advisory-scan-body-phrase--title-prefix-detection-5137-extended-6391)):
+operator-gate scan uses (`sweep-scheduling-signals.md` → "Operator-gate advisory scan", an operator-command reference not projected into `.loom/roles/`):
 
 `silently dropped`, `silently missed`, `silently skipped`, `silently discarded`,
 `silently ignored`, `silently filtered`, `failed silently`, `fails silently`,
