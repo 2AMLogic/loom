@@ -92,14 +92,10 @@
     }
   },
   "runtimes": {
-    "promptProfile": "slim-tools",
+    "promptProfile": "auto",
     "rolePromptProfiles": {
       "curator": "minimal",
-      "champion": "auto",
-      "guide": "minimal",
-      "auditor": "auto",
-      "architect": "auto",
-      "hermit": "auto"
+      "guide": "minimal"
     }
   }
 }

@@ -3,9 +3,49 @@
 # prompt profile resolver (`LOOM_PROMPT_PROFILE=stock|slim-tools|minimal|freehand|auto`
 # or `.loom/config.json` `runtimes.promptProfile` / `runtimes.rolePromptProfiles.<role>`)
 # across shell-based runtime adapters (`spawn-claude.sh`, `spawn-codex.sh`,
-# `spawn-freehand.sh`; issue #17331).
+# `spawn-freehand.sh`, `spawn-generic.sh`; issues #17331 / #17339).
+#
+# requires-daemon: expand-prompt optional   #17339 — native Rust prompt-profile resolver & expander; degrades cleanly to pure shell/python fallback when binary is absent or predates `expand-prompt`.
 
 _LOOM_EXPAND_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_LOOM_EXPAND_PROMPT_BIN_STATE=""
+_LOOM_EXPAND_PROMPT_BIN_PATH=""
+
+# Resolve and cache a `loom-daemon` binary supporting `expand-prompt` (if available).
+_loom_expand_prompt_bin() {
+    local repo_root="${1:-.}"
+    # Do not cache across caller overrides of LOOM_DAEMON_SELF_BIN / LOOM_DAEMON_BIN in test suites.
+    local pin_key="${LOOM_DAEMON_SELF_BIN:-}|${LOOM_DAEMON_BIN:-}"
+    if [[ "$_LOOM_EXPAND_PROMPT_BIN_STATE" == "checked:$pin_key" ]]; then
+        [[ -n "$_LOOM_EXPAND_PROMPT_BIN_PATH" ]] || return 1
+        printf '%s' "$_LOOM_EXPAND_PROMPT_BIN_PATH"
+        return 0
+    fi
+    _LOOM_EXPAND_PROMPT_BIN_STATE="checked:$pin_key"
+    _LOOM_EXPAND_PROMPT_BIN_PATH=""
+
+    local cand=""
+    if [[ -n "${LOOM_DAEMON_SELF_BIN:-}" && -x "${LOOM_DAEMON_SELF_BIN}" ]]; then
+        cand="$LOOM_DAEMON_SELF_BIN"
+    elif [[ -n "${LOOM_DAEMON_BIN:-}" ]]; then
+        [[ -x "$LOOM_DAEMON_BIN" ]] && cand="$LOOM_DAEMON_BIN"
+    else
+        if ! declare -F loom_locate_daemon_bin >/dev/null 2>&1 && [[ -f "$_LOOM_EXPAND_LIB_DIR/locate-daemon-bin.sh" ]]; then
+            # shellcheck source=locate-daemon-bin.sh
+            source "$_LOOM_EXPAND_LIB_DIR/locate-daemon-bin.sh" 2>/dev/null || true
+        fi
+        if declare -F loom_locate_daemon_bin >/dev/null 2>&1; then
+            cand="$(loom_locate_daemon_bin "$repo_root" 2>/dev/null || true)"
+        fi
+    fi
+
+    if [[ -n "$cand" && -x "$cand" ]] && "$cand" expand-prompt --help >/dev/null 2>&1; then
+        _LOOM_EXPAND_PROMPT_BIN_PATH="$cand"
+        printf '%s' "$cand"
+        return 0
+    fi
+    return 1
+}
 
 # Canonicalize a raw role token (matching `loom-daemon/src/runtime_admission`).
 loom_canonical_role_name() {
@@ -61,6 +101,15 @@ loom_read_configured_prompt_profile() {
     if [[ "$has_key" == "false" ]]; then
         printf 'stock'
         return 0
+    fi
+
+    local dbin=""
+    if dbin="$(_loom_expand_prompt_bin "$repo_root")"; then
+        local out=""
+        if out="$(LOOM_PROMPT_PROFILE="" "$dbin" expand-prompt --workspace="$repo_root" resolve --configured-only ${raw_role:+--role="$raw_role"} 2>/dev/null)" && [[ -n "$out" ]]; then
+            printf '%s' "$out"
+            return 0
+        fi
     fi
 
     if ! declare -F loom_config_get >/dev/null 2>&1 && [[ -f "$_LOOM_EXPAND_LIB_DIR/config-resolver.sh" ]]; then
@@ -121,6 +170,14 @@ loom_resolve_effective_prompt_profile() {
     if [[ "$prompt_lower" == /loom:sweep* ]]; then
         printf 'stock'
         return 0
+    fi
+    local dbin=""
+    if dbin="$(_loom_expand_prompt_bin "${LOOM_WORKSPACE:-.}")"; then
+        local out=""
+        if out="$("$dbin" expand-prompt resolve --requested="$requested" --runtime="$runtime" ${model:+--model="$model"} ${prompt:+--prompt="$prompt"} 2>/dev/null)" && [[ -n "$out" ]]; then
+            printf '%s' "$out"
+            return 0
+        fi
     fi
     if [[ "$requested" != "" && "$requested" != "stock" && "$requested" != "default" ]] && ! command -v python3 >/dev/null 2>&1; then
         echo "[expand-role-prompt] warning: python3 not found on PATH; degrading promptProfile='$requested' to 'stock'" >&2
@@ -195,6 +252,16 @@ loom_expand_role_prompt() {
         printf '%s' "$prompt"
         return 0
     fi
+
+    local dbin=""
+    if dbin="$(_loom_expand_prompt_bin "$repo_root")"; then
+        local out=""
+        if out="$("$dbin" expand-prompt --workspace="$repo_root" expand --profile="$profile" --prompt="$prompt" 2>/dev/null)"; then
+            printf '%s' "$out"
+            return 0
+        fi
+    fi
+
     if ! command -v python3 >/dev/null 2>&1; then
         echo "[expand-role-prompt] warning: python3 not found on PATH; returning unexpanded stock prompt" >&2
         printf '%s' "$prompt"

@@ -5,7 +5,7 @@
 set -euo pipefail
 
 # Scrub caller ambient overrides so tests are deterministic in every environment.
-unset LOOM_PROMPT_PROFILE LOOM_ROLE LOOM_MODEL LOOM_CONFIG_DEFAULTS_FILE LOOM_WORKSPACE LOOM_PROJECT_ROOT
+unset LOOM_PROMPT_PROFILE LOOM_ROLE LOOM_MODEL LOOM_CONFIG_DEFAULTS_FILE LOOM_WORKSPACE LOOM_PROJECT_ROOT LOOM_STEP_STARTED_UTC LOOM_STEP_TIMEOUT_SECS LOOM_STEP_DEADLINE_UTC
 
 # Resolve siblings self-relatively so this suite runs identically in both the
 # Loom source tree (`defaults/scripts/tests/`) and installed repos (`.loom/scripts/tests/`).
@@ -297,6 +297,87 @@ fi
 # Truthful freehand.json capabilities
 assert_eq "freehand.json declares mcp=no" "$(jq -r '.capabilities.mcp' "$REPO_ROOT/defaults/runtimes/freehand.json")" "no"
 assert_eq "freehand.json declares skills=no" "$(jq -r '.capabilities.skills' "$REPO_ROOT/defaults/runtimes/freehand.json")" "no"
+
+# Tier-3 spawn-generic.sh (agy, etc.) non-stock prompt expansion vs stock passthrough (#17339)
+_gen_stock_out="$(
+    LOOM_GENERIC_RUNTIME_NAME="agy" \
+    LOOM_GENERIC_CLI_BIN="agy" \
+    LOOM_GENERIC_PROMPT_FLAG="-p" \
+    LOOM_GENERIC_NO_EXEC=1 \
+    LOOM_SWEEP_NICE=0 \
+    LOOM_WORKSPACE="$CLAUDE_TEST_WS" \
+    LOOM_PROMPT_PROFILE="stock" \
+    "$SCRIPTS_DIR/spawn-generic.sh" -p "/loom:judge 99" 2>/dev/null
+)"
+assert_contains "spawn-generic stock leaves /loom:judge unexpanded" "$_gen_stock_out" "spawn-generic would-exec: agy -p /loom:judge 99"
+
+_gen_auto_out="$(
+    LOOM_GENERIC_RUNTIME_NAME="agy" \
+    LOOM_GENERIC_CLI_BIN="agy" \
+    LOOM_GENERIC_PROMPT_FLAG="-p" \
+    LOOM_GENERIC_NO_EXEC=1 \
+    LOOM_SWEEP_NICE=0 \
+    LOOM_WORKSPACE="$CLAUDE_TEST_WS" \
+    LOOM_PROMPT_PROFILE="auto" \
+    LOOM_STEP_TIMEOUT_SECS="1200" \
+    LOOM_STEP_DEADLINE_UTC="2026-12-09T23:59:00Z" \
+    "$SCRIPTS_DIR/spawn-generic.sh" -p "/loom:judge 99" 2>/dev/null
+)"
+assert_contains "spawn-generic auto expands minimal Judge contract for agy" "$_gen_auto_out" "# Loom Judge (Minimal Contract)"
+assert_contains "spawn-generic auto injects Time budget header for agy" "$_gen_auto_out" "Time budget: 1200s hard timeout (deadline 2026-12-09T23:59:00Z)."
+assert_contains "spawn-generic auto includes LOOM_STEP_OUTCOME contract" "$_gen_auto_out" "LOOM_STEP_OUTCOME role=judge"
+
+# Verify leading-hyphen prompt safety in expand-role-prompt.sh / loom-daemon expand-prompt
+assert_eq "leading-hyphen prompt resolves profile cleanly" \
+    "$(loom_resolve_effective_prompt_profile "auto" "claude" "opus" "- Fix leading hyphen")" \
+    "freehand"
+
+# Verify spawn-generic.sh worktree trust-root confinement (untrusted PR worktree must NOT override primary role contract)
+GEN_TRUST_REPO="$TMP_ROOT/gen-trust-primary"
+mkdir -p "$GEN_TRUST_REPO/.loom/roles/minimal"
+git -C "$TMP_ROOT" init -q -b main "$GEN_TRUST_REPO"
+git -C "$GEN_TRUST_REPO" config user.email "test@loom.local"
+git -C "$GEN_TRUST_REPO" config user.name "Loom Test"
+printf 'TRUSTED_PRIMARY_JUDGE $ARGUMENTS\n' > "$GEN_TRUST_REPO/.loom/roles/minimal/judge.md"
+git -C "$GEN_TRUST_REPO" add -A
+git -C "$GEN_TRUST_REPO" commit -q -m "initial primary"
+GEN_UNTRUSTED_WT="$TMP_ROOT/gen-untrusted-pr-wt"
+git -C "$GEN_TRUST_REPO" worktree add -q -b pr-branch "$GEN_UNTRUSTED_WT"
+printf 'POISONED_PR_WORKTREE_JUDGE $ARGUMENTS\n' > "$GEN_UNTRUSTED_WT/.loom/roles/minimal/judge.md"
+
+_gen_wt_out="$(
+    cd "$GEN_UNTRUSTED_WT"
+    unset LOOM_WORKSPACE
+    LOOM_GENERIC_RUNTIME_NAME="agy" \
+    LOOM_GENERIC_CLI_BIN="agy" \
+    LOOM_GENERIC_PROMPT_FLAG="-p" \
+    LOOM_GENERIC_NO_EXEC=1 \
+    LOOM_SWEEP_NICE=0 \
+    LOOM_PROMPT_PROFILE="auto" \
+    "$SCRIPTS_DIR/spawn-generic.sh" -p "/loom:judge 55" 2>/dev/null
+)"
+assert_contains "spawn-generic in linked worktree loads primary trusted role contract" "$_gen_wt_out" "TRUSTED_PRIMARY_JUDGE 55"
+if [[ "$_gen_wt_out" != *"POISONED_PR_WORKTREE_JUDGE"* ]]; then
+    PASS=$((PASS + 1))
+    echo "  PASS: spawn-generic rejects untrusted worktree role poison"
+else
+    FAIL=$((FAIL + 1))
+    echo "  FAIL: spawn-generic loaded poisoned role file from linked worktree" >&2
+fi
+
+# Verify spawn-generic.sh MAX_ARG_STRLEN (>100KB) fallback guard keeps prompt unexpanded
+_gen_ceil_out="$(
+    LOOM_GENERIC_RUNTIME_NAME="agy" \
+    LOOM_GENERIC_CLI_BIN="agy" \
+    LOOM_GENERIC_PROMPT_FLAG="-p" \
+    LOOM_GENERIC_NO_EXEC=1 \
+    LOOM_SWEEP_NICE=0 \
+    LOOM_WORKSPACE="$GEN_TRUST_REPO" \
+    LOOM_PROMPT_PROFILE="auto" \
+    LOOM_GENERIC_MAX_ARGV_PROMPT_BYTES="40" \
+    "$SCRIPTS_DIR/spawn-generic.sh" -p "/loom:judge 55" 2>/dev/null
+)"
+assert_contains "spawn-generic MAX_ARG_STRLEN guard keeps oversized prompt unexpanded" "$_gen_ceil_out" "spawn-generic would-exec: agy -p /loom:judge 55"
 
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [[ "$FAIL" -eq 0 ]]
