@@ -416,7 +416,7 @@ assert_contains "minimal builder removes both labels on rescope" "$_min_builder_
 assert_contains "minimal builder removes both labels on close" "$_min_builder_doc" \
     'close `--reason "not planned"`, and `gh issue edit <N> --remove-label "loom:building" --remove-label "loom:issue"`'
 assert_contains "minimal builder enters the worktree returned by the ownership-checked helper" "$_min_builder_doc" \
-    'WORKTREE="$(set -o pipefail; ./.loom/scripts/worktree.sh <N> --require-ownership --json | jq -er '\''.worktreePath | strings | select(length > 0)'\'')" && cd "$WORKTREE"'
+    'WORKTREE="$(set -o pipefail; ./.loom/scripts/worktree.sh --json <N> --require-ownership | jq -er '\''.worktreePath | strings | select(length > 0)'\'')" && cd "$WORKTREE"'
 assert_contains "minimal builder places the no-change marker in that worktree" "$_min_builder_doc" \
     'write evidence to `"$WORKTREE/.no-changes-needed"` (`noop` / `no_changes_needed`)'
 

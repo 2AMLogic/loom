@@ -600,7 +600,7 @@ mod tests {
         );
         assert!(
             builder_text.contains(
-                r#"WORKTREE="$(set -o pipefail; ./.loom/scripts/worktree.sh <N> --require-ownership --json | jq -er '.worktreePath | strings | select(length > 0)')" && cd "$WORKTREE""#
+                r#"WORKTREE="$(set -o pipefail; ./.loom/scripts/worktree.sh --json <N> --require-ownership | jq -er '.worktreePath | strings | select(length > 0)')" && cd "$WORKTREE""#
             ) && builder_text.contains(
                 r#"write evidence to `"$WORKTREE/.no-changes-needed"` (`noop` / `no_changes_needed`)"#
             ),
