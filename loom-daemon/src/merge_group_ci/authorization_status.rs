@@ -1,5 +1,10 @@
-//! Recognize Loom's native producer of the merge-group authorization commit status.
-//! CI jobs still require exact check-run name coverage in the ordinary audit.
+//! Recognize an Actions publisher of the merge-group authorization commit
+//! status: a job that runs `forge merge-queue group-check` on a merge-group
+//! event. Since #16590 the daemon's writer is the only publisher and the rules
+//! bind the context to its App, so a workflow matching here fails eligibility
+//! (`Prereq::ActionsAuthorizationPublisher`); the recognizer is kept because
+//! it is what names the offending file. CI jobs still require exact check-run
+//! name coverage in the ordinary audit.
 
 use std::collections::BTreeMap;
 
@@ -8,8 +13,9 @@ use super::context::{Event, EventContext, JobScope, RunState, MG_HEAD_SHA};
 use super::expr::{interpolate, Truth};
 use super::workflow::{Step, Workflow};
 
-/// The workflow must be able to run the publisher on checks_requested. The
-/// ordinary audit independently checks its checkout and workflow_run trust gate.
+/// The first workflow able to run `forge merge-queue group-check` on
+/// `checks_requested` with `statuses: write`, i.e. an Actions publisher of the
+/// authorization status.
 pub(super) fn producer(workflows: &[Workflow]) -> Option<&str> {
     workflows
         .iter()

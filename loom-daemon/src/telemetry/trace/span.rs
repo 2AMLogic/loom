@@ -196,6 +196,18 @@ pub enum SpanName {
     /// `closed_duplicate`) and the repo-level item.
     #[serde(rename = "review_lane.park")]
     ReviewLanePark,
+    /// One cap record the gather posted on a held PR at the multi-reviewer
+    /// thrash bound (Issue #17167): an instant span, its own root, naming the
+    /// repo and PR, the streak's length, the reviewers blocking it and each
+    /// reviewer's blocked-head count.
+    #[serde(rename = "review_thrash.park")]
+    ReviewThrashPark,
+    /// One head of a streak a `review_thrash.park` span records (Issue
+    /// #17167): an instant span, its own root, naming the repo, PR and head,
+    /// its place in the streak, the reviewers blocking it and each reviewer's
+    /// count there.
+    #[serde(rename = "review_thrash.head")]
+    ReviewThrashHead,
 }
 
 impl SpanName {
@@ -244,6 +256,8 @@ impl SpanName {
             Self::RatificationLaneKey => "ratification_lane.key",
             Self::RatificationLanePostFailed => "ratification_lane.post_failed",
             Self::ReviewLanePark => "review_lane.park",
+            Self::ReviewThrashPark => "review_thrash.park",
+            Self::ReviewThrashHead => "review_thrash.head",
         }
     }
 }

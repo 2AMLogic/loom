@@ -14,6 +14,7 @@ use super::file_ops::{
     merge_dir_with_report_filtered,
 };
 use super::git::extract_repo_info;
+use super::repo_owned::OwnershipBoundary;
 use super::templates::{assert_no_placeholders, render_dotloom_guide, LoomMetadata};
 use super::{first_symlink_under, is_linked_out, record_linked, InitReport};
 
@@ -88,6 +89,11 @@ const LABELS_YML_REL: &str = ".github/labels.yml";
 /// another tool, such as Repo Skills' PreToolUse/SessionStart hooks) is deep-
 /// merged with Loom's defaults rather than overwritten (issue #5396).
 const SETTINGS_JSON_REL: &str = ".claude/settings.json";
+
+/// The `.agents`-relative path of Antigravity's repository hook config,
+/// provisioned with `"loom-guards"` pointing at `../.loom/hooks/guard-agy-bridge.sh`
+/// while preserving unrelated top-level keys (issue #17277).
+const AGENTS_HOOKS_JSON_REL: &str = ".agents/hooks.json";
 
 /// Extract the inclusive `# BEGIN LOOM LABELS` … `# END LOOM LABELS` block from
 /// `content`, returning the byte range `[start, end)` that spans from the first
@@ -767,6 +773,34 @@ fn merge_permissions(
     result
 }
 
+/// Write a full guide and report pinned bytes replaced by the rendered content.
+fn write_dotloom_guide(
+    workspace: &Path,
+    guide_path: &str,
+    rendered: &str,
+    ownership: &OwnershipBoundary,
+    report: &mut InitReport,
+) -> Result<(), String> {
+    let loom_dir = workspace.join(".loom");
+    if !loom_dir.exists() {
+        fs::create_dir_all(&loom_dir)
+            .map_err(|e| format!("Failed to create .loom directory: {e}"))?;
+    }
+    let dst = workspace.join(guide_path);
+    let existed = dst.exists();
+    let discarded_pin_edit = ownership.discarded_rendered_pin_edit(guide_path, &dst, rendered);
+    fs::write(&dst, rendered).map_err(|e| format!("Failed to write {guide_path}: {e}"))?;
+    if discarded_pin_edit {
+        report.discarded_pin_edits.push(guide_path.to_string());
+    }
+    if existed {
+        report.updated.push(guide_path.to_string());
+    } else {
+        report.added.push(guide_path.to_string());
+    }
+    Ok(())
+}
+
 /// Setup repository scaffolding files
 ///
 /// Copies CLAUDE.md, AGENTS.md, .claude/, .codex/, and .github/ to the workspace.
@@ -809,6 +843,7 @@ pub fn setup_repository_scaffolding(
 
     // Get Loom installation metadata from environment variables
     let loom_metadata = LoomMetadata::from_env();
+    let ownership = OwnershipBoundary::load(workspace_path);
 
     // Helper to copy directory with force logic and reporting
     // - Fresh install (dst doesn't exist): copy all
@@ -870,22 +905,13 @@ pub fn setup_repository_scaffolding(
             &loom_metadata,
         );
 
-        let loom_dir = workspace_path.join(".loom");
-        // .loom/ should already exist (created earlier in initialize_workspace),
-        // but create it if it doesn't to be safe.
-        if !loom_dir.exists() {
-            fs::create_dir_all(&loom_dir)
-                .map_err(|e| format!("Failed to create .loom directory: {e}"))?;
-        }
-        let loom_claude_md_dst = loom_dir.join("CLAUDE.md");
-        let loom_claude_md_existed = loom_claude_md_dst.exists();
-        fs::write(&loom_claude_md_dst, &loom_claude_md_rendered)
-            .map_err(|e| format!("Failed to write .loom/CLAUDE.md: {e}"))?;
-        if loom_claude_md_existed {
-            report.updated.push(".loom/CLAUDE.md".to_string());
-        } else {
-            report.added.push(".loom/CLAUDE.md".to_string());
-        }
+        write_dotloom_guide(
+            workspace_path,
+            ".loom/CLAUDE.md",
+            &loom_claude_md_rendered,
+            &ownership,
+            report,
+        )?;
 
         // --- Step 2: Inject short pointer into root CLAUDE.md ---
         let claude_md_dst = workspace_path.join("CLAUDE.md");
@@ -1057,20 +1083,13 @@ pub fn setup_repository_scaffolding(
         );
 
         // --- Step 1: Write full guide to .loom/AGENTS.md ---
-        let loom_dir = workspace_path.join(".loom");
-        if !loom_dir.exists() {
-            fs::create_dir_all(&loom_dir)
-                .map_err(|e| format!("Failed to create .loom directory: {e}"))?;
-        }
-        let loom_agents_md_dst = loom_dir.join("AGENTS.md");
-        let loom_agents_md_existed = loom_agents_md_dst.exists();
-        fs::write(&loom_agents_md_dst, &loom_agents_md_rendered)
-            .map_err(|e| format!("Failed to write .loom/AGENTS.md: {e}"))?;
-        if loom_agents_md_existed {
-            report.updated.push(".loom/AGENTS.md".to_string());
-        } else {
-            report.added.push(".loom/AGENTS.md".to_string());
-        }
+        write_dotloom_guide(
+            workspace_path,
+            ".loom/AGENTS.md",
+            &loom_agents_md_rendered,
+            &ownership,
+            report,
+        )?;
 
         // --- Step 2: Inject short pointer into root AGENTS.md ---
         let agents_md_dst = workspace_path.join("AGENTS.md");
@@ -1265,6 +1284,9 @@ pub fn setup_repository_scaffolding(
     // Mistral Vibe, and Grok read natively. Marker-gated rather than a plain
     // `copy_directory` merge: see `install_agent_skills` below for why.
     install_agent_skills(defaults_path, workspace_path, report)?;
+
+    // Provision `.agents/hooks.json` for Antigravity (`agy`, issue #17277).
+    install_agents_hooks(defaults_path, workspace_path, report)?;
 
     // Copy .github/ directory.
     //
@@ -1547,6 +1569,133 @@ fn files_not_in(dir: &Path, other: &Path) -> Result<Vec<String>, String> {
     }
     missing.sort();
     Ok(missing)
+}
+
+/// Canonical `"loom-guards"` bundle written into `.agents/hooks.json`
+/// (issue #17277).
+///
+/// Antigravity executes `.agents/hooks.json` command hooks with working
+/// directory `<repo>/.agents/`, so `../.loom/hooks/guard-agy-bridge.sh`
+/// resolves to `<repo>/.loom/hooks/guard-agy-bridge.sh`. `PreToolUse` is
+/// matcher-grouped; `Stop` is a flat handler array per Antigravity's schema.
+fn canonical_agy_loom_guards_bundle() -> Value {
+    serde_json::json!({
+        "PreToolUse": [
+            {
+                "matcher": "*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "../.loom/hooks/guard-agy-bridge.sh"
+                    }
+                ]
+            }
+        ],
+        "Stop": [
+            {
+                "type": "command",
+                "command": "../.loom/hooks/guard-agy-bridge.sh"
+            }
+        ]
+    })
+}
+
+/// Merge `"loom-guards"` into an existing `.agents/hooks.json` JSON object,
+/// preserving all unrelated top-level keys (issue #17277).
+///
+/// Returns `None` if `"loom-guards"` already equals the canonical bundle (so
+/// repeat installs are no-ops) or if `existing` is not a JSON object.
+fn merge_agents_hooks_json(existing: &Value) -> Option<Value> {
+    let mut map = existing.as_object()?.clone();
+    let bundle = canonical_agy_loom_guards_bundle();
+    if map.get("loom-guards") == Some(&bundle) {
+        return None;
+    }
+    map.insert("loom-guards".to_string(), bundle);
+    Some(Value::Object(map))
+}
+
+/// Provision `.agents/hooks.json` with `"loom-guards"` wired to
+/// `../.loom/hooks/guard-agy-bridge.sh` when `guard-agy-bridge.sh` is shipped
+/// or installed (issue #17277).
+fn install_agents_hooks(
+    defaults_path: &Path,
+    workspace_path: &Path,
+    report: &mut InitReport,
+) -> Result<(), String> {
+    let has_bridge = defaults_path
+        .join("hooks")
+        .join("guard-agy-bridge.sh")
+        .exists()
+        || workspace_path
+            .join(".loom")
+            .join("hooks")
+            .join("guard-agy-bridge.sh")
+            .exists();
+    if !has_bridge {
+        return Ok(());
+    }
+
+    let dst = workspace_path.join(".agents").join("hooks.json");
+    if let Some(link) = first_symlink_under(workspace_path, &dst) {
+        record_linked(
+            report,
+            link.strip_prefix(workspace_path)
+                .unwrap_or(&link)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        return Ok(());
+    }
+
+    match fs::read_to_string(&dst) {
+        Ok(raw) => {
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(existing) if existing.is_object() => {
+                    if let Some(merged) = merge_agents_hooks_json(&existing) {
+                        let mut pretty = serde_json::to_string_pretty(&merged).map_err(|e| {
+                            format!("Failed to serialize {AGENTS_HOOKS_JSON_REL}: {e}")
+                        })?;
+                        pretty.push('\n');
+                        fs::write(&dst, pretty)
+                            .map_err(|e| format!("Failed to write {AGENTS_HOOKS_JSON_REL}: {e}"))?;
+                    }
+                }
+                Ok(_) => {
+                    eprintln!(
+                        "Warning: Skipping {AGENTS_HOOKS_JSON_REL} merge: existing file is not a JSON object"
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Warning: Skipping {AGENTS_HOOKS_JSON_REL} merge: existing file is invalid JSON ({e})"
+                    );
+                }
+            }
+            report.preserved.push(AGENTS_HOOKS_JSON_REL.to_string());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+            }
+            let mut doc = serde_json::Map::new();
+            doc.insert("loom-guards".to_string(), canonical_agy_loom_guards_bundle());
+            let mut pretty = serde_json::to_string_pretty(&Value::Object(doc))
+                .map_err(|e| format!("Failed to serialize {AGENTS_HOOKS_JSON_REL}: {e}"))?;
+            pretty.push('\n');
+            fs::write(&dst, pretty)
+                .map_err(|e| format!("Failed to write {AGENTS_HOOKS_JSON_REL}: {e}"))?;
+            report.added.push(AGENTS_HOOKS_JSON_REL.to_string());
+        }
+        Err(e) => {
+            eprintln!(
+                "Warning: Skipping {AGENTS_HOOKS_JSON_REL} merge: could not read existing file ({e})"
+            );
+            report.preserved.push(AGENTS_HOOKS_JSON_REL.to_string());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

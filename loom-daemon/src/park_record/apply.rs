@@ -452,7 +452,13 @@ pub fn retract(
         remove: Vec::new(),
     };
     if let Err(f) = forge.apply_edit(n, &edit) {
-        let _ = writeln!(err, "park-record retract: body write to #{n} failed: {}", f.message());
+        // The scoped route is one operation, not a body step: the broker's
+        // reason says itself what landed (`park_write_failure`'s wording).
+        let what = match &f {
+            EditError::Scoped(_) => "the fleet write to",
+            EditError::Step { .. } => "body write to",
+        };
+        let _ = writeln!(err, "park-record retract: {what} #{n} failed: {}", f.message());
         return exit::FORGE;
     }
     let _ = writeln!(out, "APPLIED=true");

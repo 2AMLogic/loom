@@ -28,6 +28,8 @@ dirs = "7.0"
 base64 = "0.23"
 rusqlite = { version = "0.43", features = ["bundled"] }
 regex = "1.12"
+# Source ranges distinguish issue declarations from inline and fenced examples.
+pulldown-cmark = { version = "0.13", default-features = false }
 clap = { version = "4.6", features = ["derive", "env"] }
 sha2 = "0.11.0"
 hex = "0.4.3"
@@ -108,6 +110,12 @@ tokio = { workspace = true, features = ["taskdump"] }
 # allocator.
 tikv-jemallocator = { version = "0.6", features = ["stats"] }
 tikv-jemalloc-sys = { version = "0.6", features = ["stats"] }
+# Landlock LSM rulesets behind `sandbox exec` (cli/sandbox_exec.rs, #17185):
+# kernel-enforced write confinement for a harness process tree, replacing the
+# guard's command-text guess with the kernel's own answer. Linux only — the
+# LSM does not exist elsewhere, and the launcher execs unsandboxed there.
+# Pure Rust; no native build requirement and no licence new to `deny.toml`.
+landlock = "0.4.8"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

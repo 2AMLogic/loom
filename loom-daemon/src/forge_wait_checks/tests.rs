@@ -214,6 +214,7 @@ fn opts(timeout: u64) -> Opts {
     Opts {
         timeout: Duration::from_secs(timeout),
         required_only: false,
+        require_configured: false,
         settle_red: false,
         base: None,
         min_interval: DEFAULT_MIN_INTERVAL,
@@ -474,6 +475,35 @@ fn required_only_settles_on_required_checks_and_ignores_informational_red() {
     f.runs(SHA, &[run("Backend", "completed", Some("timed_out"))]);
     let red = go(&f, Selector::Pr(42), &o, &mut FakeClock::new());
     assert_eq!(red.sentinel(), format!("LOOM-CHECKS-RED {SHA} Backend"));
+}
+
+#[test]
+fn protected_ci_requires_a_report_from_every_configured_ci_context() {
+    let f = Forge::new();
+    let mut o = opts(0);
+    o.required_only = true;
+    o.require_configured = true;
+    let auth = crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT;
+    f.runs(
+        SHA,
+        &[
+            run("CI", "completed", Some("success")),
+            run(auth, "completed", Some("failure")),
+        ],
+    );
+    for empty in [&[][..], &[auth][..]] {
+        f.required(empty);
+        assert!(matches!(go(&f, Selector::Pr(42), &o, &mut FakeClock::new()), Outcome::Error(_)));
+    }
+    f.required(&["CI", "lint", auth]);
+    assert!(
+        matches!(go(&f, Selector::Pr(42), &o, &mut FakeClock::new()), Outcome::Timeout { pending, .. } if pending == ["lint"])
+    );
+    f.required(&["CI", auth]);
+    assert_eq!(
+        go(&f, Selector::Pr(42), &o, &mut FakeClock::new()),
+        Outcome::Green { sha: SHA.into() }
+    );
 }
 
 #[test]

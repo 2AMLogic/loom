@@ -1015,6 +1015,10 @@ impl GhInvocation {
         let mut cmd = Command::new(program);
         cmd.args(self.spawn_args());
         cmd.env(BOOKED_ENV, "1");
+        if matches!(self.args.as_slice(), [arg] if arg == "--version") {
+            // A local version probe must not trigger a network update check.
+            cmd.env(crate::forge_gateway::NO_UPDATE_NOTIFIER_ENV, "1");
+        }
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
         }

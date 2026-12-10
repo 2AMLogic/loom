@@ -35,6 +35,7 @@
 pub mod calibration;
 pub mod classify;
 pub mod ratification;
+pub mod review_thrash;
 
 /// The merge-risk hold notice's first line.
 pub const MERGE_RISK_HOLD_MARKER: &str = "<!-- champion:merge-risk-hold -->";
@@ -195,6 +196,63 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
     let body = trusted[at].as_ref();
     let head = crate::merge_pr::hold_state::recorded_head(body)?;
     Some((head, crate::merge_pr::hold_state::recorded_auth(body)))
+}
+
+/// Whether the dispatcher should redraw a standing hold even at its recorded head.
+#[derive(PartialEq, Eq)]
+pub(crate) enum ProtectedHold {
+    /// A legacy notice still needs Champion to classify this hold.
+    Assess,
+    /// Evidence can arrive without a push (CI, Judge approvals, or the revert watch).
+    Waiting(String),
+    /// A separate release condition or an operator decision still binds.
+    Bound,
+}
+
+pub(crate) fn protected_hold<C: AsRef<str>>(trusted: &[C], kind: HoldKind) -> ProtectedHold {
+    let (notice, update) = match kind {
+        HoldKind::MergeRisk => {
+            (MERGE_RISK_HOLD_MARKER, "<!-- champion:protected-assessment kind=merge-risk -->")
+        }
+        HoldKind::CriticalFile => (
+            CRITICAL_FILE_HOLD_MARKER,
+            "<!-- champion:protected-assessment kind=critical-file -->",
+        ),
+        HoldKind::Ratification => return ProtectedHold::Bound,
+    };
+    let Some(start) = trusted.iter().rposition(|c| c.as_ref().starts_with(notice)) else {
+        return ProtectedHold::Bound;
+    };
+    let recorded = crate::merge_pr::hold_state::recorded_head(trusted[start].as_ref());
+    for c in trusted[start..].iter().rev() {
+        let body = c.as_ref();
+        if !body.starts_with(notice) && body.lines().next() != Some(update) {
+            continue;
+        }
+        for line in body.lines() {
+            let Some((state, sha)) = line
+                .strip_prefix("<!-- champion:protected-merge state=")
+                .and_then(|s| s.strip_suffix(" -->"))
+                .and_then(|s| s.split_once(" head="))
+            else {
+                continue;
+            };
+            if !(7..=40).contains(&sha.len())
+                || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+                || recorded
+                    .as_ref()
+                    .is_some_and(|h| !crate::verdict_gate::same_sha(sha, h))
+            {
+                continue;
+            }
+            match state {
+                "waiting" => return ProtectedHold::Waiting(sha.into()),
+                "operator" | "independent" => return ProtectedHold::Bound,
+                _ => {}
+            }
+        }
+    }
+    ProtectedHold::Assess
 }
 
 /// Champion may skip a held head while its ratification notice still covers
@@ -388,6 +446,19 @@ pub fn doctor_cycle_capped<C: AsRef<str>>(trusted: &[C]) -> bool {
     })
 }
 
+/// Whether Doctor must stop working a PR (#11861, #17167): the Doctor-cycle
+/// cap stands after the latest hold notice ([`doctor_cycle_capped`]), or the
+/// multi-reviewer thrash bound fired on the same comments — the last
+/// `thrash_heads` reviewed heads each drew a blocking verdict
+/// ([`review_thrash::read`]; `0` leaves the bound off). The bound is read,
+/// not written: it holds Doctor from the verdict that completes the streak,
+/// before the cap record lands and whatever becomes of that write, and it
+/// outlives the fresh hold notice a new head posts.
+#[must_use]
+pub fn doctor_stopped<C: AsRef<str>>(trusted: &[C], thrash_heads: usize) -> bool {
+    doctor_cycle_capped(trusted) || review_thrash::read(trusted, thrash_heads).thrash.is_some()
+}
+
 /// The Capped-PR Recovery Pass's one recommendation on a Champion-held PR
 /// whose Doctor cycle is capped (`champion-pr-merge.md`). Posted once, with
 /// `loom:operator`, which routes the PR to the operator inbox (#11905).
@@ -443,20 +514,33 @@ pub fn held_approval_shape<L: AsRef<str>>(labels: &[L]) -> bool {
         && !crate::work_finder::is_operator_hold(labels)
 }
 
-/// Whether Doctor may work a PR (#11861): [`doctor_shape`] labels, a Champion
-/// hold standing in its **trusted** comments, the Doctor-cycle cap not hit
-/// since the hold, and no park record in the PR body superseding that hold
-/// ([`superseding_park`], #17037). `body` is the PR description; `None`
-/// reads none, so the trusted comments alone decide.
+/// Whether Doctor may work a PR (#11861) at the default streak length
+/// ([`review_thrash::DEFAULT_HEADS`]): [`doctor_may_work_bounded`].
 #[must_use]
 pub fn doctor_may_work<L: AsRef<str>, C: AsRef<str>>(
     labels: &[L],
     trusted: &[C],
     body: Option<&str>,
 ) -> bool {
+    doctor_may_work_bounded(labels, trusted, body, review_thrash::DEFAULT_HEADS)
+}
+
+/// Whether Doctor may work a PR (#11861): [`doctor_shape`] labels, a Champion
+/// hold standing in its **trusted** comments, Doctor not stopped on it
+/// ([`doctor_stopped`]: the cycle cap, or the thrash bound at `thrash_heads`,
+/// #17167), and no park record in the PR body superseding that hold
+/// ([`superseding_park`], #17037). `body` is the PR description; `None`
+/// reads none, so the trusted comments alone decide.
+#[must_use]
+pub fn doctor_may_work_bounded<L: AsRef<str>, C: AsRef<str>>(
+    labels: &[L],
+    trusted: &[C],
+    body: Option<&str>,
+    thrash_heads: usize,
+) -> bool {
     doctor_shape(labels)
         && standing_hold(trusted).is_some()
-        && !doctor_cycle_capped(trusted)
+        && !doctor_stopped(trusted, thrash_heads)
         && !body.is_some_and(superseding_park)
 }
 
@@ -734,6 +818,44 @@ mod tests {
             "PR #7 blocked: doctor cycle exhausted after 3 Doctor→Judge round(s); human attention required";
         assert!(!doctor_may_work(&shape, &[hold.as_str(), attention], None));
         assert!(doctor_may_work(&shape, &[attention, hold.as_str()], None));
+    }
+
+    /// #17167: a held PR whose last five reviewed heads each drew a blocking
+    /// verdict stops Doctor with no cap record on the thread. The default
+    /// reader and the configured one agree, `0` turns the bound off, and a
+    /// head every reviewer approves ends the streak.
+    #[test]
+    fn a_thrashing_held_pr_is_not_doctor_work() {
+        let hold = format!("{MERGE_RISK_HOLD_MARKER}\nx");
+        let shape = ["loom:changes-requested", "loom:blocked"];
+        let key = |verdict: &str, head: usize| {
+            format!(
+                "<!-- RATIFY-KEY: ee verdict={verdict} block=o/r#7 sha={head:040x} \
+                 reviewer=ratification-ee date=2026-12-06T00:00:00Z -->"
+            )
+        };
+        // A cap record from before this hold episode stops nothing.
+        let mut thread = vec![
+            format!("{DOCTOR_CYCLE_CAP_MARKER}\nparked last episode"),
+            hold,
+        ];
+        for head in 0..4 {
+            thread.push(key("request-changes", head));
+        }
+        assert!(doctor_may_work(&shape, &thread, None), "four blocked heads");
+        thread.push(key("request-changes", 4));
+        assert!(!doctor_may_work(&shape, &thread, None), "five: the bound holds Doctor");
+        assert!(doctor_may_work_bounded(&shape, &thread, None, 0), "0: off");
+        assert!(doctor_may_work_bounded(&shape, &thread, None, 6), "six: not enough heads");
+        assert!(doctor_stopped(&thread, review_thrash::DEFAULT_HEADS));
+        // The marker-based cap alone does not stop Doctor: nothing wrote a
+        // record for this streak.
+        assert!(!doctor_cycle_capped(&thread));
+        assert!(review_thrash::read(&thread, review_thrash::DEFAULT_HEADS).record_due);
+        // A head every reviewer approves ends the streak.
+        thread.push(key("approve", 5));
+        assert!(!doctor_stopped(&thread, review_thrash::DEFAULT_HEADS));
+        assert!(doctor_may_work(&shape, &thread, None));
     }
 
     #[test]

@@ -7,9 +7,13 @@
 //! `forge verdict-labels` appends, and the claim handoff / prompt PR), and the
 //! tail of the role's own log. No forge call, no label read.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Seek};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use super::super::pick_journal::{self, JournalEntry};
+use crate::observability::ops::quota::tail::{CursorAction, FileCursor, RangeSamples};
 use crate::telemetry::JudgeVerdictRecord;
 
 /// `loom.found_work`.
@@ -104,6 +108,21 @@ pub fn from_entries(
     }
 }
 
+/// Parse the `reason=` of one `LOOM_STEP_OUTCOME role=judge` line.
+fn parse_judge_outcome_reason(line: &str) -> Option<String> {
+    let rest = line
+        .trim()
+        .strip_prefix(crate::step_dispatch::outcome_ledger::OUTCOME_LINE_PREFIX)?;
+    let field = |key: &str| {
+        rest.split_whitespace()
+            .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+    };
+    (field("role")? == "judge")
+        .then(|| field("reason").map(str::to_string))
+        .flatten()
+        .filter(|r| !r.is_empty())
+}
+
 /// The `reason=` of the last `LOOM_STEP_OUTCOME role=judge` line in `log`,
 /// searched only after the last `# LOOM_RUNTIME_RESOLVED` marker so an earlier
 /// tick's line is never read as this one's. `None` when there is no marker or
@@ -116,19 +135,181 @@ pub fn session_reason(log: &str) -> Option<String> {
     while !section.is_char_boundary(cut) {
         cut += 1;
     }
-    section[cut..].lines().rev().find_map(|line| {
-        let rest = line
-            .trim()
-            .strip_prefix(crate::step_dispatch::outcome_ledger::OUTCOME_LINE_PREFIX)?;
-        let field = |key: &str| {
-            rest.split_whitespace()
-                .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
-        };
-        (field("role")? == "judge")
-            .then(|| field("reason").map(str::to_string))
-            .flatten()
-            .filter(|r| !r.is_empty())
-    })
+    section[cut..]
+        .lines()
+        .rev()
+        .find_map(parse_judge_outcome_reason)
+}
+
+/// Upper bound on cached `role-judge.log` cursors kept in memory.
+const MAX_CACHED_JUDGE_LOGS: usize = 256;
+
+#[derive(Debug, Clone, Default)]
+struct JudgeLogState {
+    marker_offset: Option<u64>,
+    last_reason: Option<(u64, String)>,
+}
+
+impl JudgeLogState {
+    fn fold_line(&mut self, line_offset: u64, line: &str) {
+        if line.contains(crate::launch_record::RUNTIME_RESOLVED_MARKER) {
+            self.marker_offset = Some(line_offset);
+            self.last_reason = None;
+        }
+        if self.marker_offset.is_some() {
+            if let Some(reason) = parse_judge_outcome_reason(line) {
+                self.last_reason = Some((line_offset, reason));
+            }
+        }
+    }
+
+    fn reason_within_tail(&self, file_len: u64) -> Option<String> {
+        let marker = self.marker_offset?;
+        let (reason_offset, reason) = self.last_reason.as_ref()?;
+        let tail_start = file_len.saturating_sub(MAX_LOG_TAIL as u64).max(marker);
+        (*reason_offset >= tail_start).then(|| reason.clone())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedJudgeLog {
+    cursor: FileCursor,
+    state: JudgeLogState,
+    range: RangeSamples,
+    trailing: Option<(u64, String)>,
+}
+
+impl CachedJudgeLog {
+    fn effective_reason(&self) -> Option<String> {
+        if let Some((offset, trailing)) = self.trailing.as_ref() {
+            let mut state = self.state.clone();
+            state.fold_line(*offset, trailing);
+            state.reason_within_tail(self.cursor.size)
+        } else {
+            self.state.reason_within_tail(self.cursor.size)
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct JudgeLogCursorCache {
+    entries: HashMap<PathBuf, CachedJudgeLog>,
+    #[cfg(test)]
+    opens: u64,
+    #[cfg(test)]
+    bytes_parsed: u64,
+}
+
+static JUDGE_LOG_CACHE: OnceLock<Mutex<JudgeLogCursorCache>> = OnceLock::new();
+
+fn judge_log_cache() -> &'static Mutex<JudgeLogCursorCache> {
+    JUDGE_LOG_CACHE.get_or_init(|| Mutex::new(JudgeLogCursorCache::default()))
+}
+
+fn read_judge_log(path: &Path, prior: Option<&CachedJudgeLog>) -> Option<(CachedJudgeLog, u64)> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let mut position = 0;
+    let mut samples = RangeSamples::default();
+    let mut state = JudgeLogState::default();
+    if let Some(old) = prior {
+        if let CursorAction::Append(offset) = old.cursor.classify(&meta) {
+            if old.range.matches(&mut file, offset).ok()? {
+                position = offset;
+                samples = old.range.clone();
+                state = old.state.clone();
+            }
+        }
+    }
+    if position == 0 {
+        file.rewind().ok()?;
+    }
+    let length = meta.len() - position;
+    let mut reader = BufReader::new(file.take(length));
+    let mut buf = Vec::new();
+    let mut trailing = None;
+    let mut parsed = 0;
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        parsed += n as u64;
+        let line = String::from_utf8_lossy(&buf);
+        if buf.last() != Some(&b'\n') {
+            trailing = Some((position, line.into_owned()));
+            break;
+        }
+        state.fold_line(position, line.trim_end_matches(['\r', '\n']));
+        if state.marker_offset == Some(position) {
+            // The latest runtime marker supersedes every earlier tick.
+            samples = RangeSamples::new(position.saturating_sub(1));
+            if position > 0 {
+                samples.extend(b"\n");
+            }
+        }
+        samples.extend(&buf);
+        position += n as u64;
+    }
+    if parsed != length {
+        return None;
+    }
+    Some((
+        CachedJudgeLog {
+            cursor: FileCursor::from_meta(position, &meta),
+            state,
+            trailing,
+            range: samples,
+        },
+        parsed,
+    ))
+}
+
+fn session_reason_for_log_in(
+    cache_mutex: &Mutex<JudgeLogCursorCache>,
+    path: &Path,
+) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let prior = {
+        let cache = cache_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = cache.entries.get(&key);
+        if let Some(old) = entry {
+            if old.cursor.classify(&meta) == CursorAction::Unchanged {
+                return old.effective_reason();
+            }
+        }
+        entry.cloned()
+    };
+    let (entry, _parsed) = read_judge_log(path, prior.as_ref())?;
+    let reason = entry.effective_reason();
+    let mut cache = cache_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(test)]
+    {
+        cache.opens += 1;
+        cache.bytes_parsed += _parsed;
+    }
+    if cache.entries.get(&key).map(|p| p.cursor) == prior.as_ref().map(|p| p.cursor) {
+        cache.entries.insert(key, entry);
+        if cache.entries.len() > MAX_CACHED_JUDGE_LOGS {
+            let mut by_age: Vec<_> = cache
+                .entries
+                .iter()
+                .map(|(k, v)| (v.cursor.mtime, k.clone()))
+                .collect();
+            by_age.sort_by_key(|(mtime, _)| *mtime);
+            let drop_count = cache.entries.len() - MAX_CACHED_JUDGE_LOGS / 2;
+            for (_, old_key) in by_age.into_iter().take(drop_count) {
+                cache.entries.remove(&old_key);
+            }
+        }
+    }
+    reason
 }
 
 /// Observe the Judge tick that just ran for `root`: its journal is peeked, not
@@ -139,9 +320,7 @@ pub fn observe(root: &Path, claimed_pr: Option<u64>) -> JudgeTick {
         .map(|j| j.entries)
         .unwrap_or_default();
     let log = crate::role_runner::role_log_path(&root.join(".loom").join("logs"), "judge");
-    let reason = std::fs::read_to_string(log)
-        .ok()
-        .and_then(|text| session_reason(&text));
+    let reason = session_reason_for_log_in(judge_log_cache(), &log);
     from_entries(&entries, claimed_pr, reason)
 }
 

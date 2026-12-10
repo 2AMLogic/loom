@@ -184,6 +184,9 @@ path = "loom-daemon/src/worktree_ops/linked_pr_listing.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/pr_planning/listing.rs"
+[[operation.callers]]
+kind = "script"
+path = "defaults/scripts/hermit-backlog-candidates.sh"
 
 [[operation]]
 id = "pr.view-state"
@@ -249,6 +252,9 @@ kind = "rust"
 path = "loom-daemon/src/forge_pull_listing.rs"
 [[operation.callers]]
 kind = "rust"
+path = "loom-daemon/src/forge_grant_widening.rs"
+[[operation.callers]]
+kind = "rust"
 path = "loom-daemon/src/claim_reconciliation/merge_sequence_aged.rs"
 
 # --- diff-commits-checkout ---------------------------------------------------
@@ -310,6 +316,9 @@ path = "loom-daemon/src/forge_additive_migrations.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/forge_locked_deps_only.rs"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/forge_grant_widening.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/cli/merge_pr_workflow_scope.rs"
