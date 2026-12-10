@@ -552,7 +552,7 @@ fn is_data_file(path: &str) -> bool {
 /// (`cat`, `tee`, `printf`, `echo`, `git commit`) and every file it names as a
 /// target must be a data file. A shell, a pipe into anything else, an unknown
 /// consumer, a `.sh` or extensionless target, or a line with no command at all
-/// keeps the body live.
+/// keeps the body live. `git add` is the one neutral companion command.
 fn heredoc_body_inert(earlier: &[Vec<Word>], last: &[Word]) -> bool {
     let mut saw_reader = false;
     for seg in earlier
@@ -570,7 +570,12 @@ fn heredoc_body_inert(earlier: &[Vec<Word>], last: &[Word]) -> bool {
             return false;
         };
         let name = basename(&seg[cmd].text);
-        if !is_heredoc_reader(seg, cmd) {
+        // `git add …` only stages files: it neither runs the body nor makes the
+        // line's consumer ambiguous, so `git add -A && git commit -F - <<'EOF'`
+        // stays inert (#5333 positive control). It is neutral: it never counts
+        // as the reader, and a file redirect on it still keeps the body live.
+        let neutral = name == "git" && seg.get(cmd + 1).is_some_and(|w| w.text == "add");
+        if !neutral && !is_heredoc_reader(seg, cmd) {
             return false;
         }
         if seg
@@ -593,7 +598,9 @@ fn heredoc_body_inert(earlier: &[Vec<Word>], last: &[Word]) -> bool {
                 }
             }
         }
-        saw_reader = true;
+        if !neutral {
+            saw_reader = true;
+        }
     }
     saw_reader
 }

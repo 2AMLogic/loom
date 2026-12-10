@@ -815,6 +815,14 @@ fn heredoc_body_to_a_data_file_is_inert_for_a_reader() {
             assert!(hits_cap(&cmd, cap), "should stay live: {cmd:?}");
         }
     }
+    // `git add` on the line only stages files (#5333): the body stays inert,
+    // but only with a reader present and no redirect to a live target.
+    assert!(!hits_cap(
+        "git add -A && git commit -F - <<'EOF'\nssh host\nEOF",
+        "remote-shell"
+    ));
+    assert!(hits_cap("git add -A && sh <<'EOF'\nssh host\nEOF", "remote-shell"));
+    assert!(hits_cap("git add -A <<'EOF'\nssh host\nEOF", "remote-shell"));
     // Another command on the same line makes the consumer unclassifiable.
     assert!(hits_cap("cd d && cat > f.md <<'EOF'\nssh host\nEOF", "remote-shell"));
     // An unquoted delimiter still scans `$( )` bodies whatever the target.
