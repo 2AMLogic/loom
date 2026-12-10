@@ -212,6 +212,9 @@ pub fn digest_decision(d: &Decision) -> String {
             .iter()
             .map(|l| l.trim().to_string())
             .collect(),
+        // `reversal` is derived premise metadata (#17347), not part of the
+        // ranked choice; omitting it keeps every existing receipt digest stable.
+        reversal: None,
     };
     sha256_hex(&serde_json::to_string(&canon).unwrap_or_default())
 }

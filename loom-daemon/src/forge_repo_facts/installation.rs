@@ -325,6 +325,16 @@ pub(crate) fn forget(cred: &Credential) {
 /// What `cred`'s snapshot says about `owner_repo`, revalidating it (through
 /// `gh`) only when it is older than [`ttl_secs`] and not backing off.
 pub(crate) fn lookup(gh: &Path, cred: &Credential, owner_repo: &str) -> Answer {
+    lookup_with_freshness(gh, cred, owner_repo, false)
+}
+
+/// Require a forge response for this decision, even when a snapshot is warm.
+/// A failed or deferred refresh cannot supply cached installation membership.
+pub(crate) fn lookup_current(gh: &Path, cred: &Credential, owner_repo: &str) -> Answer {
+    lookup_with_freshness(gh, cred, owner_repo, true)
+}
+
+fn lookup_with_freshness(gh: &Path, cred: &Credential, owner_repo: &str, live: bool) -> Answer {
     if !enabled() {
         return Answer::Disabled;
     }
@@ -335,14 +345,14 @@ pub(crate) fn lookup(gh: &Path, cred: &Credential, owner_repo: &str) -> Answer {
     let hot = state::with(|s| {
         s.snapshots
             .get(&key)
-            .filter(|s| s.fresh(now, ttl))
+            .filter(|s| !live && s.fresh(now, ttl))
             .map(|s| s.answer(owner_repo))
     });
     if let Some(answer) = hot.filter(|a| !refresh_on_miss(a, &key, now)) {
         return answer;
     }
     let prior = load(&key, now);
-    if let Some(s) = prior.as_ref().filter(|s| s.fresh(now, ttl)) {
+    if let Some(s) = prior.as_ref().filter(|s| !live && s.fresh(now, ttl)) {
         let answer = s.answer(owner_repo);
         if !refresh_on_miss(&answer, &key, now) {
             if matches!(answer, Answer::Listed(None)) {
@@ -356,12 +366,12 @@ pub(crate) fn lookup(gh: &Path, cred: &Credential, owner_repo: &str) -> Answer {
             return answer;
         }
     }
-    // Reaching here with a fresh snapshot means a miss-triggered refresh. It
-    // must not send the stored validators (#13166): a `304` would re-stamp the
-    // very listing that lacks the repo and re-arm the window for good.
-    let miss_refresh = prior
-        .as_ref()
-        .is_some_and(|s| s.fresh(now, ttl) && s.verified_installation());
+    // A miss-triggered refresh must not send the stored validators (#13166):
+    // a `304` would re-stamp the listing that lacks the repo.
+    let miss_refresh = !live
+        && prior
+            .as_ref()
+            .is_some_and(|s| s.fresh(now, ttl) && s.verified_installation());
     // A credential the endpoint refused stays a user token: a failed recheck
     // keeps the per-repo path rather than inventing an outage.
     let known_user = prior
@@ -386,7 +396,7 @@ pub(crate) fn lookup(gh: &Path, cred: &Credential, owner_repo: &str) -> Answer {
     if crate::rate_limit_breaker::global_skip_pass(SNAPSHOT_CALLER) {
         return unavailable();
     }
-    match revalidate(&request, prior.as_ref(), now, !miss_refresh) {
+    match revalidate(&request, prior.as_ref(), now, !live && !miss_refresh) {
         Ok(snap) => {
             save(&key, &snap);
             note_recovered(&key, cred);
