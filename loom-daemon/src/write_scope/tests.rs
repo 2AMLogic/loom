@@ -121,6 +121,7 @@ fn run(
         &Inputs {
             target: t,
             explicit,
+            attended_explicit: false,
             origin,
             managed: &m,
         },
@@ -157,6 +158,71 @@ fn an_unmanaged_repo_is_refused_even_with_write_access() {
         matches!(&v, Verdict::Deny(w) if w.contains("not a repository this installation manages"))
     );
     assert_eq!(p.calls.get(), 0);
+}
+
+#[test]
+fn an_attended_explicit_repo_is_allowed_when_writable_even_if_unmanaged() {
+    let m = |_: &str| false;
+    let writable = FakeProbe::new(Permission::Write);
+    let v = decide(
+        &Inputs {
+            target: target("2AMLogic/sg13g2-opamp"),
+            explicit: true,
+            attended_explicit: true,
+            origin: Some("2AMLogic/2am"),
+            managed: &m,
+        },
+        &writable,
+    );
+    assert_eq!(v, Verdict::Allow("2AMLogic/sg13g2-opamp".into()));
+    assert_eq!(writable.calls.get(), 1);
+
+    // Public repo without WRITE permission still fails closed under rule 3.
+    let read_only = FakeProbe::new(Permission::Insufficient("repository role `pull`".into()));
+    let denied = decide(
+        &Inputs {
+            target: target("someone/public-repo"),
+            explicit: true,
+            attended_explicit: true,
+            origin: Some("2AMLogic/2am"),
+            managed: &m,
+        },
+        &read_only,
+    );
+    assert!(
+        matches!(denied, Verdict::Deny(ref w) if w.contains("cannot write")),
+        "{denied:?}"
+    );
+
+    // Without an explicit `--repo`, attended_explicit does NOT waive origin or managed rules.
+    let implicit = decide(
+        &Inputs {
+            target: target("2AMLogic/sg13g2-opamp"),
+            explicit: false,
+            attended_explicit: true,
+            origin: Some("2AMLogic/2am"),
+            managed: &m,
+        },
+        &writable,
+    );
+    assert!(
+        matches!(implicit, Verdict::Deny(ref w) if w.contains("not its origin")),
+        "{implicit:?}"
+    );
+    let implicit_same_origin_unmanaged = decide(
+        &Inputs {
+            target: target("2AMLogic/2am"),
+            explicit: false,
+            attended_explicit: true,
+            origin: Some("2AMLogic/2am"),
+            managed: &m,
+        },
+        &writable,
+    );
+    assert!(
+        matches!(implicit_same_origin_unmanaged, Verdict::Deny(ref w) if w.contains("not a repository this installation manages")),
+        "{implicit_same_origin_unmanaged:?}"
+    );
 }
 
 #[test]
@@ -1400,6 +1466,7 @@ fn classified(
         &Inputs {
             target: t,
             explicit,
+            attended_explicit: false,
             origin,
             managed: &m,
         },

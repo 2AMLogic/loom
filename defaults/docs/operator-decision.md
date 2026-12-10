@@ -66,7 +66,13 @@ loom-daemon operator-decision apply --new --title "Cache backend" \
    stderr and exits 1. No forge call is made and nothing changes.
 2. **Renders** a managed section: a fenced ` ```decision ` JSON block (array
    order is the ranking), then a readable numbered list with the first option
-   marked `(recommended)`.
+   marked `(recommended)`. When `apply` updates an existing issue whose latest
+   trusted `loom:premise-check` record (trusted body or trusted comment) carries
+   `deliberate=yes reversal=yes`, it automatically sets `"reversal": true` on
+   the rendered JSON block (and refuses an input that explicitly sets
+   `"reversal": false` with `REASON=reversal_mismatch`, #17347), so downstream
+   queue readers and `--yolo` gates see the reversal flag without re-scanning
+   comments.
 3. **Writes the body first.** In relabel mode it re-reads the issue right
    before writing. The section goes at the top and the existing body is kept
    under `## Original report`. Re-applying replaces the section rather than
@@ -97,6 +103,7 @@ backstop and the filing lock apply. Its exit codes 3 (duplicate) and 75
 | `recommended_missing` | `recommended` is not set |
 | `unknown_recommended` | `recommended` names no option |
 | `recommended_not_first` | `recommended` is not the first (best-ranked) option |
+| `reversal_mismatch` (`apply` only) | `reversal` is `false` on an issue carrying a trusted `deliberate=yes reversal=yes` premise record |
 
 ### Exit codes
 
@@ -123,7 +130,18 @@ loom-daemon operator-decision resolve 1234 --option a --dry-run
 
 # 2. Record (and, once it verifies, drop the loom:operator hold). Attended only.
 loom-daemon operator-decision resolve 1234 --option a --effect proceed --release
+
+# Cross-repo from an operator workstation (no local clone of target repo needed, #17347):
+loom-daemon operator-decision resolve 1234 --repo owner/repo --option a \
+  --attended-session --round 20261210-r34 --question r34-q1 --effect proceed --release
 ```
+
+An attended `resolve` naming an explicit repository (`--repo owner/repo` or
+`owner/repo#1234=a` in `--from`) vets `WRITE` permission on that repository
+under the resolved credential without requiring a local clone or daemon
+workspace registration on the operator workstation (#17347); omitting `--repo`
+or running under any dispatched-run marker keeps the full local workspace scope
+check (#9548).
 
 `resolve` is the only thing that mints the record, and it is attended: it needs
 a terminal on stdin and stderr, makes you type the option id to confirm, and

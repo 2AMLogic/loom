@@ -438,7 +438,8 @@ fn run_resolve(
     let policy = crate::comment_trust::TrustPolicy::for_root(&root);
     let mut forge = writer
         .forge(root, repo)
-        .with_call_site("operator_decision.resolve");
+        .with_call_site("operator_decision.resolve")
+        .with_attended_explicit_repo();
     let req = resolve::ResolveRequest {
         issue,
         option,
@@ -510,7 +511,8 @@ fn run_resolve_batch(
             writer
                 .clone()
                 .forge(root.clone(), Some(repo.to_string()))
-                .with_call_site("operator_decision.resolve"),
+                .with_call_site("operator_decision.resolve")
+                .with_attended_explicit_repo(),
         )
     };
     let req = resolve::BatchRequest {
@@ -701,7 +703,8 @@ fn run_resolve_attested(
             writer
                 .clone()
                 .forge(root.clone(), Some(repo.to_string()))
-                .with_call_site("operator_decision.resolve"),
+                .with_call_site("operator_decision.resolve")
+                .with_attended_explicit_repo(),
         )
     };
     let checker = attest::Checker {
@@ -810,7 +813,8 @@ fn run_resolve_session(
             writer
                 .clone()
                 .forge(root.clone(), Some(repo.to_string()))
-                .with_call_site("operator_decision.resolve"),
+                .with_call_site("operator_decision.resolve")
+                .with_attended_explicit_repo(),
         )
     };
     resolve::resolve_session(

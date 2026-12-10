@@ -88,4 +88,9 @@ pub struct Decision {
     pub deadline: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context_links: Vec<String>,
+    /// True when the decision routes a `deliberate=yes reversal=yes` premise
+    /// record (#17347), so downstream queue readers and `--yolo` gates need not
+    /// re-scan issue comments to suppress auto-selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversal: Option<bool>,
 }

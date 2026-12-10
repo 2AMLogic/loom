@@ -222,6 +222,24 @@ pub trait Forge {
             edit,
         )
     }
+    /// Whether `issue` carries a trusted `loom:premise-check` record whose
+    /// latest marker declares `deliberate=yes reversal=yes` (#17347). The
+    /// default checks `state.body` alone so in-memory fakes need no comment
+    /// listing unless testing comment records.
+    fn deliberate_reversal(&mut self, _issue: u64, state: &IssueState) -> bool {
+        has_deliberate_reversal_premise(&[state.body.as_str()])
+    }
+}
+
+/// Whether the latest `loom:premise-check` marker across `chunks` (oldest
+/// first: trusted body, then trusted comments) parses as
+/// `deliberate=yes reversal=yes` (#17347).
+#[must_use]
+pub fn has_deliberate_reversal_premise(chunks: &[&str]) -> bool {
+    let Some(chunk) = crate::premise_check::record::last_chunk_with_marker(chunks) else {
+        return false;
+    };
+    crate::premise_check::record::parse(chunk).is_ok_and(|rec| rec.deliberate && rec.reversal)
 }
 
 /// Where `apply` writes.
@@ -273,6 +291,9 @@ pub fn validate_cmd(input: &str, out: &mut dyn Write, err: &mut dyn Write) -> i3
             let _ = writeln!(out, "VALID=true");
             let _ = writeln!(out, "OPTIONS={}", d.options.len());
             let _ = writeln!(out, "RECOMMENDED={}", d.recommended.unwrap_or_default());
+            if d.reversal == Some(true) {
+                let _ = writeln!(out, "REVERSAL=true");
+            }
             exit::OK
         }
         Err(code) => {
@@ -310,7 +331,7 @@ pub fn apply(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let d = match check(input, err) {
+    let mut d = match check(input, err) {
         Ok(d) => d,
         Err(code) => return code,
     };
@@ -352,6 +373,23 @@ pub fn apply(
                     return exit::FORGE;
                 }
             };
+            if d.reversal != Some(true) && forge.deliberate_reversal(issue, &state) {
+                if d.reversal == Some(false) {
+                    let _ = writeln!(
+                        err,
+                        "operator-decision: REFUSED - issue #{issue} carries a deliberate=yes \
+                         reversal=yes premise record, so `reversal` cannot be false; nothing was \
+                         changed"
+                    );
+                    let _ = writeln!(
+                        err,
+                        "REASON=reversal_mismatch: issue carries a deliberate=yes reversal=yes \
+                         premise record"
+                    );
+                    return exit::REFUSED;
+                }
+                d.reversal = Some(true);
+            }
             let body = compose_body(&state.body, &d);
             let has = |l: &str| state.labels.iter().any(|x| x == l);
             let add: Vec<String> = wanted.iter().filter(|l| !has(l)).cloned().collect();
@@ -488,6 +526,14 @@ pub struct GhForge {
     /// off it, and for a fleet invocation that only previews. Never printed —
     /// it carries the caller key.
     broker: Option<Broker>,
+    /// Set on attended `operator-decision resolve` runs (#17347): an explicit
+    /// `OWNER/REPO` vets `Permission::Write` without requiring local daemon
+    /// workspace-registry membership.
+    attended_explicit_repo: bool,
+    /// `(issue, body_trusted, comment_count)` from the latest `Forge::view`
+    /// call, reused by `Forge::deliberate_reversal` to avoid a second issue GET
+    /// and skip comment listing when `comment_count == 0` (#17347).
+    last_view_meta: Option<(u64, bool, u64)>,
 }
 
 /// Writer available to the shared park and decision handlers. Session and
@@ -567,11 +613,15 @@ fn scope_verdict(
     root: &std::path::Path,
     repo: Option<&str>,
     gh: Option<&std::path::Path>,
+    attended_explicit_repo: bool,
     what: &str,
 ) -> crate::write_scope::Verdict {
     match (gh, repo.map(str::trim).filter(|r| !r.is_empty())) {
         (Some(gh), Some(r)) => crate::write_scope::repo_writable_with_at(root, r, gh, what),
         (Some(gh), None) => crate::write_scope::root_writable_with_at(root, gh, what),
+        (None, Some(_)) if attended_explicit_repo => {
+            crate::write_scope::may_write_attended_from_at(root, repo, what)
+        }
         (None, _) => crate::write_scope::may_write_from_at(root, repo, what),
     }
 }
@@ -587,6 +637,8 @@ impl GhForge {
             call_site: "operator_decision.forge",
             fleet: false,
             broker: None,
+            attended_explicit_repo: false,
+            last_view_meta: None,
         }
     }
 
@@ -595,6 +647,15 @@ impl GhForge {
     #[must_use]
     pub fn with_call_site(mut self, what: &'static str) -> Self {
         self.call_site = what;
+        self
+    }
+
+    /// Allow an attended operator command's explicit `OWNER/REPO` target to
+    /// pass write-scope on `Permission::Write` without requiring local daemon
+    /// workspace-registry membership (#17347).
+    #[must_use]
+    pub fn with_attended_explicit_repo(mut self) -> Self {
+        self.attended_explicit_repo = true;
         self
     }
 
@@ -612,9 +673,10 @@ impl GhForge {
         }
         let (root, repo) = (&self.repo_root, self.repo.as_deref());
         let gh = self.root_credential_gh.as_deref();
+        let attended = self.attended_explicit_repo;
         let what = self.call_site;
         self.write_ok
-            .get_or_insert_with(|| match scope_verdict(root, repo, gh, what) {
+            .get_or_insert_with(|| match scope_verdict(root, repo, gh, attended, what) {
                 crate::write_scope::Verdict::Allow(_) => Ok(()),
                 crate::write_scope::Verdict::Deny(why) => {
                     Err(format!("refusing the write (#9548): {why}"))
@@ -739,6 +801,8 @@ impl Forge for GhForge {
             body: Option<String>,
             #[serde(default)]
             labels: Vec<RawLabel>,
+            #[serde(default)]
+            comments: u64,
         }
         #[derive(serde::Deserialize)]
         struct RawLabel {
@@ -749,11 +813,45 @@ impl Forge for GhForge {
         let Some(o) = r.ok_output() else {
             return Err(r.failure_reason(&format!("gh api {path}")));
         };
-        let raw: Raw = serde_json::from_slice(&o.stdout).map_err(|e| e.to_string())?;
+        let val: serde_json::Value =
+            serde_json::from_slice(&o.stdout).map_err(|e| e.to_string())?;
+        let policy = crate::comment_trust::TrustPolicy::for_root(&self.repo_root);
+        let body_trusted = policy.trusts_json(&val);
+        let raw: Raw = serde_json::from_value(val).map_err(|e| e.to_string())?;
+        self.last_view_meta = Some((issue, body_trusted, raw.comments));
         Ok(IssueState {
             body: raw.body.unwrap_or_default(),
             labels: raw.labels.into_iter().map(|l| l.name).collect(),
         })
+    }
+
+    fn deliberate_reversal(&mut self, issue: u64, state: &IssueState) -> bool {
+        let (body_trusted, comment_count) = match self.last_view_meta {
+            Some((seen, trusted, count)) if seen == issue => (trusted, count),
+            _ => (false, 1),
+        };
+        let policy = crate::comment_trust::TrustPolicy::for_root(&self.repo_root);
+        let comment_bodies: Vec<String> = if comment_count == 0 {
+            Vec::new()
+        } else {
+            let path = format!("{}/comments", self.issue_path(issue));
+            match self
+                .gh(AccessIntent::Read, &["api", &path, "--paginate"])
+                .ok_output()
+                .and_then(|o| policy.trusted_listing(&o.stdout))
+            {
+                Some(records) => crate::comment_trust::records::bodies(&records),
+                None => Vec::new(),
+            }
+        };
+        let mut chunks: Vec<&str> = Vec::new();
+        if body_trusted {
+            chunks.push(state.body.as_str());
+        }
+        for c in &comment_bodies {
+            chunks.push(c.as_str());
+        }
+        has_deliberate_reversal_premise(&chunks)
     }
 
     fn set_body(&mut self, issue: u64, body: &str) -> Result<(), String> {

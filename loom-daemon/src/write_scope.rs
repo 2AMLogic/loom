@@ -93,6 +93,9 @@ pub(crate) struct Inputs<'a> {
     /// Whether the target was named explicitly (`--repo`) rather than resolved
     /// from the checkout.
     pub(crate) explicit: bool,
+    /// Whether an attended (non-dispatched) operator command explicitly named
+    /// the target repository (#17347).
+    pub(crate) attended_explicit: bool,
     /// The checkout's `origin`, when it has one.
     pub(crate) origin: Option<&'a str>,
     /// Is this repository managed? Lazily evaluated: most calls never need
@@ -165,7 +168,7 @@ pub(crate) fn decide_classified(inputs: &Inputs<'_>, probe: &dyn PermissionProbe
             }
         }
     }
-    if !(inputs.managed)(&target.nwo) {
+    if !(inputs.attended_explicit && inputs.explicit) && !(inputs.managed)(&target.nwo) {
         return Decision::deny(
             RefusalClass::UnmanagedRepo,
             repo,
@@ -496,6 +499,29 @@ fn establish_owner_writer(
     }
 }
 
+/// [`may_write_from_at`] for an attended operator command (#17347) that has
+/// already refused dispatched runs and names an explicit `OWNER/REPO`
+/// (`--repo` or a batch `owner/repo#issue` item).
+///
+/// Operator workstations do not clone or daemon-register every fleet
+/// repository locally, so an explicit `OWNER/REPO` from an attended session
+/// does not require local workspace-registry membership (rule 2); rule 3
+/// (`Permission::Write` under the resolved credential) still vets the target,
+/// so a third-party public repository without `WRITE` permission is still
+/// refused. Whenever `repo` is omitted or any dispatched-run marker is set,
+/// full [`may_write_from_at`] (including rule 1 `origin` match and rule 2
+/// `is_managed`) applies unchanged.
+#[must_use]
+pub fn may_write_attended_from_at(cwd: &Path, repo: Option<&str>, what: &str) -> Verdict {
+    let attended = crate::operator_decision::resolve::require_not_dispatched().is_ok();
+    let (decision, credential_dir, _) =
+        may_write_decision_conn_mode(cwd, repo, &default_gh(), attended);
+    if !decision.verdict.is_allowed() {
+        emit_refused(cwd, credential_dir.as_deref(), &decision, what);
+    }
+    decision.verdict
+}
+
 /// [`may_write_from`]'s decision, run through `gh`, and the per-owner
 /// credential directory it probed (`None`: the process's own).
 pub(crate) fn may_write_decision(
@@ -514,6 +540,15 @@ pub(crate) fn may_write_decision_conn(
     cwd: &Path,
     repo: Option<&str>,
     gh: &Path,
+) -> (Decision, Option<PathBuf>, Option<crate::forge_cmd::GiteaConfig>) {
+    may_write_decision_conn_mode(cwd, repo, gh, false)
+}
+
+fn may_write_decision_conn_mode(
+    cwd: &Path,
+    repo: Option<&str>,
+    gh: &Path,
+    attended_explicit_allowed: bool,
 ) -> (Decision, Option<PathBuf>, Option<crate::forge_cmd::GiteaConfig>) {
     let root = checkout_root(cwd);
     let remotes = target::read_remotes(&root);
@@ -550,6 +585,7 @@ pub(crate) fn may_write_decision_conn(
         &Inputs {
             target,
             explicit: explicit.is_some(),
+            attended_explicit: attended_explicit_allowed && explicit.is_some(),
             origin: origin.as_deref(),
             managed: &managed,
         },
@@ -661,6 +697,7 @@ fn root_decision_with(root: &Path, gh: &Path) -> Decision {
         &Inputs {
             target: target::gh_target(&remotes, gh_repo.as_deref()),
             explicit: false,
+            attended_explicit: false,
             origin: origin.as_deref(),
             managed: &managed,
         },
@@ -720,6 +757,7 @@ fn repo_decision_with(root: &Path, repo: &str, gh: &Path) -> Decision {
                 via: "an explicit repository".into(),
             }),
             explicit: true,
+            attended_explicit: false,
             origin: origin.as_deref(),
             managed: &managed,
         },

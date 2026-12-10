@@ -27,6 +27,7 @@ fn decision(n: usize) -> Decision {
         recommended: Some("a".into()),
         deadline: None,
         context_links: vec![],
+        reversal: None,
     }
 }
 
@@ -515,4 +516,90 @@ fn has_decision_block_reads_the_fence_or_the_managed_section() {
     assert!(has_decision_block(&render_section(&decision(2))));
     assert!(!has_decision_block("prose mentioning ```decision inline"));
     assert!(!has_decision_block("<!-- loom:capability=host-sudo -->"));
+}
+
+#[test]
+fn validate_cmd_prints_reversal_when_true() {
+    let mut d = decision(2);
+    d.reversal = Some(true);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(validate_cmd(&serde_json::to_string(&d).unwrap(), &mut out, &mut err), exit::OK);
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("REVERSAL=true"), "{text}");
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        validate_cmd(&serde_json::to_string(&decision(2)).unwrap(), &mut out, &mut err),
+        exit::OK
+    );
+    assert!(!String::from_utf8_lossy(&out).contains("REVERSAL=true"));
+}
+
+#[test]
+fn apply_stamps_reversal_true_when_issue_carries_deliberate_reversal_premise() {
+    let mut f = FakeForge {
+        state: IssueState {
+            body: "Proposal.\n<!-- loom:premise-check exists=yes deliberate=yes reversal=yes verdict=operator-decision -->\npremise-evidence: src/lib.rs:10 — \"intentional\"\n".into(),
+            labels: vec![],
+        },
+        ..FakeForge::default()
+    };
+    let (code, _, err) = run(&mut f, &decision(2), &req(Target::Existing(7)));
+    assert_eq!(code, exit::OK, "{err}");
+    let parsed = parse_block(&f.state.body).expect("decision block parses");
+    assert_eq!(parsed.reversal, Some(true));
+    assert!(extract_block(&f.state.body)
+        .unwrap()
+        .contains("\"reversal\": true"));
+}
+
+#[test]
+fn apply_leaves_reversal_absent_when_premise_is_not_a_deliberate_reversal() {
+    let mut f = FakeForge {
+        state: IssueState {
+            body: "Proposal.\n<!-- loom:premise-check exists=yes deliberate=no reversal=no verdict=operator-decision -->\npremise-searched: src/lib.rs\n".into(),
+            labels: vec![],
+        },
+        ..FakeForge::default()
+    };
+    let (code, _, err) = run(&mut f, &decision(2), &req(Target::Existing(7)));
+    assert_eq!(code, exit::OK, "{err}");
+    let parsed = parse_block(&f.state.body).expect("decision block parses");
+    assert_eq!(parsed.reversal, None);
+    assert!(!extract_block(&f.state.body)
+        .unwrap()
+        .contains("\"reversal\""));
+}
+
+#[test]
+fn apply_refuses_explicit_reversal_false_on_a_deliberate_reversal_issue() {
+    let mut f = FakeForge {
+        state: IssueState {
+            body: "Proposal.\n<!-- loom:premise-check exists=yes deliberate=yes reversal=yes verdict=operator-decision -->\npremise-evidence: src/lib.rs:10 — \"intentional\"\n".into(),
+            labels: vec![],
+        },
+        ..FakeForge::default()
+    };
+    let mut d = decision(2);
+    d.reversal = Some(false);
+    let (code, _, err) = run(&mut f, &d, &req(Target::Existing(7)));
+    assert_eq!(code, exit::REFUSED);
+    assert!(err.contains("REASON=reversal_mismatch"), "{err}");
+    assert!(f.mutations().is_empty(), "{:?}", f.calls);
+}
+
+#[test]
+fn deliberate_reversal_premise_uses_latest_marker_across_body_and_comments() {
+    use super::cli::has_deliberate_reversal_premise;
+    let clear = "<!-- loom:premise-check exists=yes deliberate=no reversal=no verdict=clear -->";
+    let rev =
+        "<!-- loom:premise-check exists=yes deliberate=yes reversal=yes verdict=operator-decision -->";
+    assert!(!has_deliberate_reversal_premise(&["plain prose"]));
+    assert!(!has_deliberate_reversal_premise(&[clear]));
+    assert!(has_deliberate_reversal_premise(&[clear, rev]));
+    assert!(!has_deliberate_reversal_premise(&[rev, clear]));
+    assert!(!has_deliberate_reversal_premise(&[
+        rev,
+        "<!-- loom:premise-check exists=broken -->"
+    ]));
 }
