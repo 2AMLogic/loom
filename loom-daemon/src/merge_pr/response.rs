@@ -251,24 +251,10 @@ pub enum MergeState {
 }
 
 impl MergeState {
-    /// `.mergeable_state // empty` out of an uncached `GET pulls/{n}` body,
-    /// as `jq -r` reads it; empty when absent or the body is not JSON.
+    /// Read the state from the uncached PR snapshot used for the update.
     #[must_use]
-    pub fn mergeable_state(pr_json: &str) -> String {
-        pr_json
-            .parse::<serde_json::Value>()
-            .ok()
-            .as_ref()
-            .and_then(|v| v.get("mergeable_state"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    }
-
-    /// Read the state out of that PR body.
-    #[must_use]
-    pub fn from_pr_json(pr_json: &str) -> Self {
-        if Self::mergeable_state(pr_json) == "behind" {
+    pub fn from_pr(pr: &serde_json::Value) -> Self {
+        if pr["mergeable_state"] == "behind" {
             Self::Behind
         } else {
             Self::NotBehind

@@ -1001,6 +1001,26 @@ else
     echo -e "  ${RED}FAIL${NC}: forge_merge_pr (GitHub) default-method behavior regressed (argv: $(cat "$GH_MERGE_ARGS_FILE"))"
 fi
 
+# The pinned update addresses the base PR but modifies the head repository.
+gated_sha="aaaa1111bbbb2222cccc3333dddd4444eeee5555"
+: > "$GH_MERGE_ARGS_FILE"
+GH_MERGE_ARGS_FILE="$GH_MERGE_ARGS_FILE" PATH="$GH_MERGE_STUB_DIR:$PATH" \
+  forge_update_branch_pinned owner/repo 42 owner/repo "$gated_sha" >/dev/null
+assert_contains "$(cat "$GH_MERGE_ARGS_FILE")" \
+  "api repos/owner/repo/pulls/42/update-branch -X PUT -f expected_head_sha=$gated_sha" \
+  "the update targets the base PR and pins the gated SHA"
+
+for head_repo in foreign/fork ""; do
+  : > "$GH_MERGE_ARGS_FILE"
+  if GH_MERGE_ARGS_FILE="$GH_MERGE_ARGS_FILE" PATH="$GH_MERGE_STUB_DIR:$PATH" \
+      forge_update_branch_pinned owner/repo 42 "$head_repo" "$gated_sha" >/dev/null 2>&1; then
+    fail "accepted an unmanaged or unknown head repository ($head_repo)"
+  else
+    pass "declined an unmanaged or unknown head repository ($head_repo)"
+  fi
+  assert_not_contains "$(cat "$GH_MERGE_ARGS_FILE")" "update-branch" "no update for head repo '$head_repo'"
+done
+
 rm -rf "$GH_MERGE_STUB_DIR"; rm -f "$GH_MERGE_ARGS_FILE"
 
 # --- Gitea: repo allows only rebase (squash disabled) ---

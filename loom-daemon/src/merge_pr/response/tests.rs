@@ -212,6 +212,10 @@ fn strict_base_stale_needs_the_text_and_a_behind_head() {
     assert_eq!(classify_with_state(b"", MergeState::Behind), MergeResponseKind::Other);
 }
 
+fn reported_state(json: &str) -> MergeState {
+    MergeState::from_pr(&serde_json::from_str(json).unwrap_or_default())
+}
+
 /// A PR that is BEHIND in git terms but whose base is not strict reads
 /// `clean`, so the same words stay the plain required-check hold (#12063's
 /// "a BEHIND PR merges as it is" holds for every non-strict repo).
@@ -223,9 +227,9 @@ fn a_pending_check_on_a_non_strict_base_is_never_strict_base_stale() {
         } else {
             format!(r#"{{"merged":false,"mergeable_state":"{state}"}}"#)
         };
-        assert_eq!(MergeState::from_pr_json(&pr_json), MergeState::NotBehind, "{state}");
+        assert_eq!(reported_state(&pr_json), MergeState::NotBehind, "{state}");
         assert_eq!(
-            classify_with_state(PENDING_CHECK_REFUSAL, MergeState::from_pr_json(&pr_json)),
+            classify_with_state(PENDING_CHECK_REFUSAL, reported_state(&pr_json)),
             MergeResponseKind::Other,
             "{state}"
         );
@@ -259,8 +263,7 @@ fn the_state_never_overrides_an_existing_route() {
 #[test]
 fn mergeable_state_reads_only_a_literal_behind() {
     let behind = r#"{"merged":false,"mergeable_state":"behind","head":{"sha":"abc"}}"#;
-    assert_eq!(MergeState::mergeable_state(behind), "behind");
-    assert_eq!(MergeState::from_pr_json(behind), MergeState::Behind);
+    assert_eq!(reported_state(behind), MergeState::Behind);
 
     for other in [
         r#"{"mergeable_state":"BEHIND"}"#,
@@ -273,18 +276,7 @@ fn mergeable_state_reads_only_a_literal_behind() {
         "not json",
         "",
     ] {
-        assert_eq!(MergeState::from_pr_json(other), MergeState::NotBehind, "{other}");
-        assert_ne!(MergeState::mergeable_state(other), "behind", "{other}");
-    }
-    // Absent or unreadable reads as the empty string, like `jq -r '// empty'`.
-    for unreadable in [
-        r#"{"mergeable_state":true}"#,
-        r#"{"merged":true}"#,
-        "[]",
-        "not json",
-        "",
-    ] {
-        assert_eq!(MergeState::mergeable_state(unreadable), "", "{unreadable}");
+        assert_eq!(reported_state(other), MergeState::NotBehind, "{other}");
     }
 }
 

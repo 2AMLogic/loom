@@ -318,18 +318,12 @@ worktree-contains open -
 pr-state open -
 merge-exec open -
 merge-route open -
-strict-base open -
 workflow-scope open -
 post-merge-cleanup open -
 release-hold open -"
 # post-merge-bookkeeping (#15714) is `open`: it runs only on a host with no
 # live daemon, after the merge, and a binary without the verb changes no
 # issue and names the manual remedy.
-# strict-base (#17231) is `open`: it is the strict-base recovery of the merge-retry
-# ladder, reached only after a failed merge call whose refusal text is a required-check
-# one. A binary without the verb gives no verdict, and _strict_base_recovery then holds
-# on exit 5 exactly as the loop did before the arm existed (nothing merged, no branch
-# updated) and warns that the daemon needs rolling.
 
 # Shared comparison, so the controls below exercise the SAME logic the real
 # assertion does rather than a paraphrase of it. `sort -V` over a here-string

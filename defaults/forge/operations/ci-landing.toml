@@ -283,7 +283,7 @@ summary = "Server-side update of a PR branch from its base."
 profile = "required-ci-landing"
 disposition = "optional"
 class = "write"
-inputs = ["owner", "repo", "number", "expected_head_sha"]
+inputs = ["owner", "repo", "number", "head_repo", "expected_head_sha"]
 outputs = ["message", "url"]
 required_fields = []
 actor = "daemon"
@@ -317,6 +317,11 @@ unknowns = [
 [[operation.callers]]
 kind = "script"
 path = "defaults/scripts/lib/forge-helpers.sh"
+symbol = "forge_update_branch_pinned"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/merge_pr/strict_base.rs"
+symbol = "recover"
 
 [[operation]]
 id = "branch.delete-after-merge"

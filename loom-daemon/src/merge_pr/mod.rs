@@ -190,12 +190,8 @@
 //! PR's live merge state (`behind` — which GitHub reports only under a strict
 //! base) and routes that case to `StrictBaseStale`.
 //!
-//! [`strict_base`] is what that route does: ONE `forge_update_branch` pinned
-//! to the gated head, a bounded re-read of the head, then exit 5 for the new
-//! head's CI. Before it, a strict repo held every BEHIND PR on exit 5 forever
-//! (2AMLogic/2am#7309). A refused update is a loud exit 1, never a re-queue.
-//! `merge-exec` runs it in-process; `merge-pr strict-base` is the shell
-//! fallback loop's reach to the same arm.
+//! The merge executor handles that refusal with one scoped, SHA-pinned update.
+//! It holds for CI after acceptance and checks for a moved head on refusal.
 //!
 //! [`reconcile`] supplies the daemon's merged-stack pass with the decision
 //! to replay a child or defer it while a Builder holds the claim (#3747).
@@ -292,7 +288,7 @@ pub mod retarget_children;
 pub mod sequence;
 pub mod stacked_children;
 pub mod stale_checks;
-pub mod strict_base;
+mod strict_base;
 pub mod superseded_runs;
 pub mod tree_checks;
 pub mod usage;

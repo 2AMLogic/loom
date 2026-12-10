@@ -8,7 +8,7 @@ struct FakeHost {
     sleeps: RefCell<Vec<u64>>,
     merge_calls: RefCell<Vec<(String, String, String, String)>>,
     updates: RefCell<Vec<Result<(), Vec<u8>>>>,
-    update_calls: RefCell<Vec<(String, String, String)>>,
+    update_calls: RefCell<Vec<(String, String, String, String)>>,
 }
 
 impl FakeHost {
@@ -23,7 +23,7 @@ impl FakeHost {
         }
     }
 
-    /// Queue what `forge_update_branch` answers, in order; an exhausted queue
+    /// Queue what the pinned branch update answers, in order; an exhausted queue
     /// accepts.
     fn with_updates(self, results: Vec<Result<(), Vec<u8>>>) -> Self {
         *self.updates.borrow_mut() = results;
@@ -69,11 +69,13 @@ impl Host for FakeHost {
         &self,
         repo: &str,
         pr_number: &str,
+        head_repo: &str,
         expected_head_sha: &str,
     ) -> Result<(), Vec<u8>> {
         self.update_calls.borrow_mut().push((
             repo.to_string(),
             pr_number.to_string(),
+            head_repo.to_string(),
             expected_head_sha.to_string(),
         ));
         let mut q = self.updates.borrow_mut();
@@ -291,9 +293,13 @@ fn await_405_completes_on_recheck_without_second_merge_call() {
 const STRICT_BASE_REFUSAL: &[u8] =
     b"405 Repository rule violations found\n\n4 of 4 required status checks are expected.";
 
-const BEHIND_JSON: &str = r#"{"merged":false,"mergeable_state":"behind","head":{"sha":"abc123"}}"#;
-const NEW_HEAD_JSON: &str =
-    r#"{"merged":false,"mergeable_state":"blocked","head":{"sha":"def456"}}"#;
+const GATED_HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const BEHIND_JSON: &str = r#"{"merged":false,"mergeable_state":"behind","head":{"repo":{"full_name":"owner/repo"},"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#;
+const NEW_HEAD_JSON: &str = r#"{"merged":false,"mergeable_state":"blocked","head":{"repo":{"full_name":"owner/repo"},"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#;
+
+fn strict_inputs() -> Inputs {
+    Inputs::new("owner/repo", "42", GATED_HEAD, "squash")
+}
 
 /// #17231: strict base, BEHIND head. ONE update pinned to the gated head, the
 /// head re-read, exit 5 — and never a second merge call.
@@ -301,12 +307,17 @@ const NEW_HEAD_JSON: &str =
 fn strict_base_refusal_updates_the_branch_once_and_holds_exit_5() {
     let host = FakeHost::new(vec![err_call(STRICT_BASE_REFUSAL)], vec![BEHIND_JSON, NEW_HEAD_JSON])
         .with_updates(vec![Ok(())]);
-    let res = execute(&default_inputs(), &host);
+    let res = execute(&strict_inputs(), &host);
     assert_eq!(res.exit_code(), 5);
     assert_eq!(host.merge_calls.borrow().len(), 1);
     assert_eq!(
         *host.update_calls.borrow(),
-        [("owner/repo".to_string(), "42".to_string(), "abc123".to_string())]
+        [(
+            "owner/repo".to_string(),
+            "42".to_string(),
+            "owner/repo".to_string(),
+            GATED_HEAD.to_string()
+        )]
     );
     assert!(host.sleeps.borrow().is_empty(), "the first re-read already saw the new head");
     let Outcome::StrictBaseUpdated { warning } = &res.outcome else {
@@ -322,7 +333,7 @@ fn strict_base_refusal_updates_the_branch_once_and_holds_exit_5() {
     );
     assert!(warning.contains("4 of 4 required status checks are expected."), "{warning}");
     assert!(
-        warning.contains("Branch updated from base once: head abc123 -> def456."),
+        warning.contains("Branch updated from base once: head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -> bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb."),
         "{warning}"
     );
     let wire = String::from_utf8(res.render_wire()).unwrap();
@@ -334,20 +345,9 @@ fn strict_base_refusal_updates_the_branch_once_and_holds_exit_5() {
 /// the next pass reads the new head. Never a second update.
 #[test]
 fn strict_base_reread_is_bounded_when_the_head_has_not_moved_yet() {
-    let still_old = r#"{"merged":false,"mergeable_state":"behind","head":{"sha":"abc123"}}"#;
-    let host = FakeHost::new(
-        vec![err_call(STRICT_BASE_REFUSAL)],
-        vec![
-            BEHIND_JSON,
-            still_old,
-            still_old,
-            still_old,
-            still_old,
-            "{}",
-        ],
-    )
-    .with_updates(vec![Ok(())]);
-    let res = execute(&default_inputs(), &host);
+    let host = FakeHost::new(vec![err_call(STRICT_BASE_REFUSAL)], vec![BEHIND_JSON; 6])
+        .with_updates(vec![Ok(())]);
+    let res = execute(&strict_inputs(), &host);
     assert_eq!(res.exit_code(), 5);
     assert_eq!(host.update_calls.borrow().len(), 1);
     assert_eq!(*host.sleeps.borrow(), vec![2, 2, 2, 2]);
@@ -355,23 +355,18 @@ fn strict_base_reread_is_bounded_when_the_head_has_not_moved_yet() {
         panic!("expected StrictBaseUpdated, got {:?}", res.outcome);
     };
     let warning = String::from_utf8_lossy(warning);
-    assert!(
-        warning.contains(
-            "the head still read abc123 after 5 re-reads, so the next pass reads the new head"
-        ),
-        "{warning}"
-    );
+    assert!(warning.contains("the new head was not observed after 5 reads"), "{warning}");
 }
 
 /// A refused update is the one strict outcome that must NOT re-queue: exit 1,
 /// naming the remedy, so the stall reaches a human.
 #[test]
 fn strict_base_refused_update_exits_1_and_names_the_remedy() {
-    let host =
-        FakeHost::new(vec![err_call(STRICT_BASE_REFUSAL)], vec![BEHIND_JSON]).with_updates(vec![
-            Err(b"HTTP 422: pull request branch is already up to date".to_vec()),
-        ]);
-    let res = execute(&default_inputs(), &host);
+    let host = FakeHost::new(vec![err_call(STRICT_BASE_REFUSAL)], vec![BEHIND_JSON, BEHIND_JSON])
+        .with_updates(vec![Err(
+            b"HTTP 422: pull request branch is already up to date".to_vec()
+        )]);
+    let res = execute(&strict_inputs(), &host);
     assert_eq!(res.exit_code(), 1);
     assert_eq!(host.update_calls.borrow().len(), 1);
     let Outcome::Failed { message } = &res.outcome else {
@@ -379,7 +374,9 @@ fn strict_base_refused_update_exits_1_and_names_the_remedy() {
     };
     let message = String::from_utf8_lossy(message);
     assert!(
-        message.starts_with("Merge blocked: PR #42 is behind its base branch, which requires branches to be up to date"),
+        message.starts_with(
+            "Merge blocked: PR #42 is behind its base branch and the branch update was refused"
+        ),
         "{message}"
     );
     assert!(
@@ -389,6 +386,73 @@ fn strict_base_refused_update_exits_1_and_names_the_remedy() {
         "{message}"
     );
     assert!(message.contains("gh pr update-branch 42"), "{message}");
+}
+
+#[test]
+fn strict_base_requires_both_a_gated_head_and_verifiable_head_metadata() {
+    for (pin, snapshot) in [
+        ("", BEHIND_JSON.to_string()),
+        ("abc123", BEHIND_JSON.to_string()),
+        (GATED_HEAD, BEHIND_JSON.replace(r#""repo":{"full_name":"owner/repo"},"#, "")),
+        (GATED_HEAD, BEHIND_JSON.replace(r#"{"full_name":"owner/repo"}"#, "null")),
+        (GATED_HEAD, BEHIND_JSON.replace("owner/repo", "")),
+        (GATED_HEAD, BEHIND_JSON.replace("owner/repo", "../repo")),
+        (GATED_HEAD, BEHIND_JSON.replace(GATED_HEAD, "")),
+    ] {
+        let inputs = Inputs::new("owner/repo", "42", pin, "squash");
+        let host = FakeHost::new(vec![err_call(STRICT_BASE_REFUSAL)], vec![&snapshot]);
+        assert_eq!(execute(&inputs, &host).exit_code(), 1, "{snapshot}");
+        assert!(host.update_calls.borrow().is_empty());
+    }
+}
+
+#[test]
+fn strict_base_passes_the_forks_repository_to_the_write_gate() {
+    let snapshot = BEHIND_JSON.replace("owner/repo", "fork/project");
+    let host = FakeHost::new(vec![err_call(STRICT_BASE_REFUSAL)], vec![&snapshot, &snapshot])
+        .with_updates(vec![Err(b"head outside write scope".to_vec())]);
+    let res = execute(&strict_inputs(), &host);
+    assert_eq!(res.exit_code(), 1);
+    assert_eq!(
+        *host.update_calls.borrow(),
+        [("owner/repo".into(), "42".into(), "fork/project".into(), GATED_HEAD.into())]
+    );
+}
+
+#[test]
+fn strict_base_reports_the_head_that_moved_before_or_during_the_update() {
+    let new_head = json_head_sha(NEW_HEAD_JSON);
+    let already_moved = BEHIND_JSON.replace(GATED_HEAD, &new_head);
+    for (snapshot, expected_updates) in [(already_moved.as_str(), 0), (BEHIND_JSON, 1)] {
+        let host =
+            FakeHost::new(vec![err_call(STRICT_BASE_REFUSAL)], vec![snapshot, NEW_HEAD_JSON])
+                .with_updates(vec![Err(b"HTTP 422: head changed".to_vec())]);
+        let res = execute(&strict_inputs(), &host);
+        assert_eq!(res.exit_code(), 3);
+        let Outcome::HeadMoved {
+            stale_sha,
+            current_sha,
+            ..
+        } = res.outcome
+        else {
+            panic!("expected moved head");
+        };
+        assert_eq!(stale_sha, GATED_HEAD);
+        assert_eq!(current_sha, new_head);
+        assert_eq!(host.update_calls.borrow().len(), expected_updates);
+        assert!(host.sleeps.borrow().is_empty());
+    }
+}
+
+#[test]
+fn strict_base_keeps_the_update_error_when_the_head_reread_fails() {
+    let host = FakeHost::new(vec![err_call(STRICT_BASE_REFUSAL)], vec![BEHIND_JSON, "{}"])
+        .with_updates(vec![Err(b"HTTP 403: forbidden".to_vec())]);
+    let res = execute(&strict_inputs(), &host);
+    assert_eq!(res.exit_code(), 1);
+    let wire = String::from_utf8(res.render_wire()).unwrap();
+    assert!(wire.contains("HTTP 403: forbidden"));
+    assert!(!wire.contains("head did not move"));
 }
 
 /// #12063's rule stands wherever the base is not strict: the same refusal

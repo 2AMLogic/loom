@@ -29,7 +29,7 @@ failure — the safe degradation for a caller older than a new code.
 |---|---|---|---|
 | `0` | — | Merged. | Done. |
 | `1` | no | Everything else: a real refusal or failure, including a merge the forge refused as unmergeable (conflict, not allowed), a red required context (#10688; `--allow-red-required <context>` overrides one named context), and — with `--release-hold` only — a newest successful required check that predates the base tip (#16144; `--allow-stale-checks` overrides). | Failure handling (Champion's "Merge Failed" comment). |
-| `3` | yes | The PR's head moved between the fresh head-SHA read and the merge call (#5579) — someone else moved it. | Re-queue; the verdict does not carry to the new head (#5686). |
+| `3` | yes | A fresh read found that the PR head moved during the merge call (#5579) or the pinned strict-base update (#17231). | Re-queue; the verdict does not carry to the new head (#5686). |
 | `4` | yes | Retired (#12063): never emitted. Was the #8508 re-date push. | Re-queue if seen from an older script. |
 | `5` | yes | Held: a required context is missing or pending on this head (#10688, caught before the call so a bypass-capable token cannot walk past it; attended operator override: `--allow-missing-required <context>`, #17273), or the forge refused the merge call because a required status check is pending or red (#12063). `merge-pr.sh` waits for nothing and nobody moved the head — with one exception: on a base whose rules require up-to-date branches, the refusal for a BEHIND head is a strict-base refusal, and the script first updates the branch from base once (#17231), so there the head did move. | Re-queue. |
 | `7` | yes | `merge-pr.sh`: the PR carries `loom:pr` + `loom:sequenced` and no other blocker; stdout carries `LOOM-SEQUENCED-HOLD pr=<N> after=<M>` (#11330). Or *(Champion Step 3 only)* `forge merge-queue step` gave no `LOOM-MERGE-QUEUE-DIRECT` verdict (#10256, #10628). | Re-queue, like 6. The sequencing hold clears when `<M>` lands (`merge-pr sequence-eval`); a queue stall is surfaced by Step 3. |
@@ -222,8 +222,9 @@ guessing from the text:
   Anything else keeps the ordinary hold, so a non-strict repo never updates a
   branch (#12063 stands there).
 
-On that one kind `merge-pr.sh`, through `loom-daemon merge-pr merge-exec` (or
-`merge-pr strict-base` on the shell fallback loop), asks the forge to merge the
+On that one kind `loom-daemon merge-pr merge-exec` checks that the gated
+head SHA is available and that Loom may write both the base repository and
+the repository owning the head. It then asks the forge to merge the
 base into the head **once** — `PUT pulls/{n}/update-branch`, pinned to the head
 the merge was gated on — re-reads the head up to five times two seconds apart
 (the forge answers 202 and merges asynchronously), and **still exits 5**, so the
@@ -237,8 +238,8 @@ daemon's reconcile pass already carry a verdict across (`clean-merge`
 equivalence, #9416) — the same lineage `--release-hold` accepts (#16907). No
 fresh Judge pass is needed; CI does re-run on the new head.
 
-**A refused update is exit 1, not 5.** When the forge will not update the
-branch (a permission failure, a 422), the script refuses with
+**A refused update triggers one fresh head read.** If the head moved, the
+script reports both SHAs and exits 3. Otherwise it exits 1 with
 `Merge blocked: PR #N is behind its base branch … the branch update was
 refused: …` and names `gh pr update-branch N`. That is deliberate: exit 5 is
 silent, and a strict stall that re-queues forever is exactly the failure this
@@ -250,8 +251,7 @@ Caller notes:
 - After a 5 on a strict repo the head may differ from the one the pass
   evaluated. Re-read it on the next pass; never carry `--expected-head` over.
 - The recovery does not apply on Gitea (its PR read carries no merge state),
-  and a daemon predating the arm leaves the plain hold plus a warning naming
-  the roll. On a merge-queue base Champion's Step 3 enqueues instead of
+  and older daemons and the legacy shell loop keep the ordinary hold. On a merge-queue base Champion's Step 3 enqueues instead of
   calling `merge-pr.sh`, so the queue — not this arm — keeps the branch
   current.
 - Repos that want up-to-date merging without anyone updating branches should

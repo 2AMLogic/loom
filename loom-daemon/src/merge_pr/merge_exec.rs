@@ -46,11 +46,11 @@
 //! strict base refusing an out-of-date branch, not a pending check:
 //! [`super::response::classify_with_state`] names it
 //! [`super::response::MergeResponseKind::StrictBaseStale`] and the loop
-//! leaves the ladder for [`super::strict_base::recover`] — one
-//! `forge_update_branch`, a bounded re-read of the head, then the `HOLD`
+//! handles it in `strict_base::recover` with one
+//! pinned branch update, a bounded re-read of the head, then the `HOLD`
 //! sentinel and exit 5, so the new head's CI runs. The wording lives with the
-//! recovery. A refused update is `FAIL` (exit 1): the one strict stall this
-//! arm exists to end must not turn back into a silent re-queue.
+//! recovery. A refused update triggers a fresh head read for exit 3 (moved)
+//! or exit 1 (failure).
 //!
 //! # Pattern fidelity (`[Rr]equired status check`)
 //!
@@ -279,14 +279,13 @@ pub trait Host {
     /// Fresh uncached PR read (`forge_get_pr_nocache ... 2>/dev/null || echo '{}'`).
     fn get_pr_nocache(&self, repo: &str, pr_number: &str) -> String;
 
-    /// Ask the forge to merge the base branch into the PR head
-    /// (`forge_update_branch NWO PR EXPECTED_HEAD_SHA`, #17231): GitHub's
-    /// `PUT pulls/{n}/update-branch`, answered 202 and performed
-    /// asynchronously. `Err` carries the helper's own output verbatim.
+    /// Update the PR through its base repository. Authorize the head repository
+    /// that owns the branch and pin the write to the gated SHA.
     fn update_branch(
         &self,
         repo: &str,
         pr_number: &str,
+        head_repo: &str,
         expected_head_sha: &str,
     ) -> Result<(), Vec<u8>>;
 
@@ -406,6 +405,16 @@ pub fn json_merged_at(raw: &str) -> String {
     }
 }
 
+pub(super) fn head_moved(inputs: &Inputs, current_sha: String, diagnostic: &[u8]) -> Outcome {
+    let mut message = format!("PR #{}: ", inputs.pr_number).into_bytes();
+    message.extend_from_slice(diagnostic);
+    Outcome::HeadMoved {
+        stale_sha: inputs.precondition_sha.clone(),
+        current_sha,
+        message,
+    }
+}
+
 fn to_route_kind(kind: response::MergeResponseKind) -> merge_route::Kind {
     match kind {
         response::MergeResponseKind::MergeInProgress => merge_route::Kind::MergeInProgress,
@@ -454,49 +463,18 @@ fn merge_and_verify(
 
         // Classify in-process (ordered match: MergeInProgress > HeadMismatch > BaseModified > Other),
         // plus the live merge state from the read above for the one route that needs it (#17231).
-        let kind = response::classify_with_state(
-            &call.response,
-            response::MergeState::from_pr_json(&recheck_json),
-        );
+        let pr: Value = serde_json::from_str(&recheck_json).unwrap_or_default();
+        let kind =
+            response::classify_with_state(&call.response, response::MergeState::from_pr(&pr));
 
         // Head-SHA mismatch (#5579/#5714): never retry; re-read current head SHA and exit 3.
         if kind == response::MergeResponseKind::HeadMismatch {
-            let chr_json = host.get_pr_nocache(&inputs.repo, &inputs.pr_number);
-            let current_sha = json_head_sha(&chr_json);
-            let mut message = format!("PR #{}: ", inputs.pr_number).into_bytes();
-            message.extend_from_slice(&call.response);
-            return Ok(Outcome::HeadMoved {
-                stale_sha: inputs.precondition_sha.clone(),
-                current_sha,
-                message,
-            });
+            let current_sha = json_head_sha(&host.get_pr_nocache(&inputs.repo, &inputs.pr_number));
+            return Ok(head_moved(inputs, current_sha, &call.response));
         }
 
-        // Strict base (#17231): one update-branch pinned to the gated head, a bounded re-read, exit 5.
         if kind == response::MergeResponseKind::StrictBaseStale {
-            return Ok(
-                match strict_base::recover(
-                    host,
-                    &inputs.repo,
-                    &inputs.pr_number,
-                    &inputs.precondition_sha,
-                ) {
-                    strict_base::Recovery::Updated(updated) => Outcome::StrictBaseUpdated {
-                        warning: strict_base::updated_warning(
-                            &inputs.pr_number,
-                            &call.response,
-                            &updated,
-                        ),
-                    },
-                    strict_base::Recovery::UpdateFailed { diagnostic } => Outcome::Failed {
-                        message: strict_base::update_failed_message(
-                            &inputs.pr_number,
-                            &call.response,
-                            &diagnostic,
-                        ),
-                    },
-                },
-            );
+            return Ok(strict_base::recover(inputs, host, &pr, &call.response));
         }
 
         // Required status check hold (#12063 slice 2): exit 5, re-queue later.
@@ -674,14 +652,12 @@ impl Host for SystemHost {
         &self,
         repo: &str,
         pr_number: &str,
+        head_repo: &str,
         expected_head_sha: &str,
     ) -> Result<(), Vec<u8>> {
-        // The same write path as `merge_pr`: `forge_update_branch` vets the
-        // repo through the write scope and runs `gh api` through
-        // `forge_gh_perm_safe`, so an update works wherever the merge did.
-        let script = r#"unset FORGE_TYPE; source "$1" || exit 127; forge_detect || exit 127; shift; forge_update_branch "$@" 2>&1"#;
+        let script = r#"unset FORGE_TYPE; source "$1" || exit 127; forge_detect || exit 127; shift; forge_update_branch_pinned "$@" 2>&1"#;
         match self
-            .helper_cmd(script, &[repo, pr_number, expected_head_sha])
+            .helper_cmd(script, &[repo, pr_number, head_repo, expected_head_sha])
             .env(crate::gh_invocation::BOOKED_ENV, "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -698,7 +674,9 @@ impl Host for SystemHost {
                 }
                 Err(diagnostic)
             }
-            Err(e) => Err(format!("failed to invoke forge_update_branch helper: {e}").into_bytes()),
+            Err(e) => {
+                Err(format!("failed to invoke forge_update_branch_pinned helper: {e}").into_bytes())
+            }
         }
     }
 
