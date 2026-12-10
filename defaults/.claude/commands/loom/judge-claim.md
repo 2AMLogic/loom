@@ -137,7 +137,7 @@ For a lost claim, a raced verdict or a moved head, use the marked standing-down 
       and NOT `gh pr review` — it is the sole merge-gating writer (#12136)
 - [ ] I understand `gh pr review --approve` WILL fail with "cannot approve your own PR"
 - [ ] All CI checks pass (verified via `loom-daemon forge wait-checks`)
-- [ ] Merge state is CLEAN or BEHIND (verified via `gh pr view --json mergeStateStatus`; BEHIND is reviewed as-is, see [BEHIND: review as-is](judge-merge-conflicts.md#behind-review-as-is-12063))
+- [ ] I checked `gh pr view --json mergeStateStatus` for `CLEAN` or `BEHIND`. I review a `BEHIND` head as-is without pushing. On a strict base, the merge waits for `merge-pr.sh` to update the branch. [BEHIND guidance](judge-merge-conflicts.md#behind-review-as-is-12063)
 - [ ] I will NEVER call `gh pr review` in any form
 - [ ] `post-verdict.sh` exited 0 (it applied the verdict label; exit 8 = run its repair command)
 - [ ] If my review body came from a scratch file, the filename is namespaced by

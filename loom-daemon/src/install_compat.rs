@@ -77,6 +77,10 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// provisionally to 0.20.97 (`VERSION` + 1), but v0.20.97 and v0.20.98 were
 /// cut from the commit before #16735 merged, so they lack the verb (#14985,
 /// #16999).
+/// The strict-base instructions in the Judge and Champion roles (#17231)
+/// rely on `merge-pr merge-exec` updating a BEHIND branch. The older executor
+/// holds indefinitely. The 0.20.121 build from main (fd239a566) still has
+/// the 0.20.120 executor, making 0.20.122 the provisional floor (#14985).
 /// The Guide role's Step 5 requires `guide create-docs-pr` (#15851), whose
 /// floor (0.20.92) the same constant already covers.
 /// A changed output contract counts like a new verb: 0.20.93 is the first
@@ -107,7 +111,7 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.118";
+pub const REQUIRES_DAEMON: &str = "0.20.122";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.

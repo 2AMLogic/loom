@@ -94,7 +94,7 @@ fi
 1. **Find work**: `loom-daemon pr-queue --role judge` (`mode=workflow` here; `mode=fallback` uses the Fallback Queue ([`judge-fallback.md`](judge-fallback.md))).
 2. **Claim PR** (check stale `loom:reviewing` below first): `loom-daemon lease pr claim <number> --role judge --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"; [[ $? =~ ^[02]$ ]] && gh pr edit <number> --add-label "loom:reviewing"`.
 2b. **CI pre-check (before any checkout or test, #11690)**: `loom-daemon forge wait-checks <number> --timeout 20 --settle-red`. Read the first stdout line and keep stderr in the tool result (`LOOM-CHECKS-TIMEOUT*` / `LOOM-CHECKS-HEAD-MOVED*` / `LOOM-CHECKS-NO-RUN*` → "When CI is Pending"; `LOOM-CHECKS-RED*` → "When CI Fails"; `GREEN` / `NONE` → continue, running documented targeted test for `NONE`).
-3. **Check merge state**: when `mergeStateStatus` is `DIRTY`, load **[judge-merge-conflicts.md](judge-merge-conflicts.md)** (load when DIRTY); review `BEHIND` as-is (never merge or rebase `origin/main` into it).
+3. **Check merge state.** When `mergeStateStatus` is `DIRTY`, load **[judge-merge-conflicts.md](judge-merge-conflicts.md)** (load when DIRTY). Review `BEHIND` as-is without pushing. On a strict base, `merge-pr.sh` updates the branch before merge (#17231).
 4. **Pin commits & read context**: pin `REVIEW_BASE_SHA` / `REVIEW_HEAD_SHA` before Step 4b and reconcile `Closes`/`Fixes`/`Resolves`/`Part of`/`Contributes to` specs ([`judge-evaluation.md`](judge-evaluation.md)):
    ```bash
    PR_NUMBER=${N:?claimed PR number required}

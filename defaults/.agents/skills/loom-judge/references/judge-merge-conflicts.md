@@ -69,7 +69,7 @@ gh pr view <number> --json mergeStateStatus --jq '.mergeStateStatus'
 | Status | Action |
 |--------|--------|
 | `CLEAN` | Continue to evaluation |
-| `BEHIND` | Continue to evaluation, no update push (see BEHIND below) |
+| `BEHIND` | Continue to evaluation, no update push. GitHub reports `BEHIND` only on a base whose rules require up-to-date branches, so this PR cannot merge until its branch is updated — `merge-pr.sh` does that at merge time, not you (#17231; see BEHIND below) |
 | `DIRTY` | Attempt automated rebase (see If DIRTY section below; never on a resync PR) |
 | `BLOCKED`/`UNSTABLE` | Continue to evaluation (CI issue, not branch issue) |
 
@@ -176,12 +176,31 @@ fi
 
 ### BEHIND: review as-is (#12063)
 
-`BEHIND` is not a blocker: the ruleset does not require branches to be up to
-date, so a BEHIND PR merges as it is. Do **not** merge or rebase `origin/main`
-into it: that push moves the head, voids your own verdict and costs a CI run
-for nothing. Review the head in front of you, and do not re-judge an approved
-PR only because `main` moved. Only `DIRTY` (a real conflict) is updated here
-or routed to Doctor.
+Review the head in front of you and never push to it. Do **not** merge or
+rebase `origin/main` into it: that push moves the head, voids your own verdict
+and costs a CI run for nothing. Do not re-judge an approved PR only because
+`main` moved. Only `DIRTY` (a real conflict) is updated here or routed to
+Doctor.
+
+What `BEHIND` means depends on the base branch's rules (#17231):
+
+- **Non-strict base** — the ruleset does not require branches to be up to
+  date, Loom's default. A PR that is merely behind `main` reads `CLEAN`, not
+  `BEHIND`, and merges as it is.
+- **Strict base** — `strict_required_status_checks_policy: true` on a
+  `required_status_checks` rule. Here GitHub reports `BEHIND`, and the PR
+  **cannot merge until its branch is up to date**: the forge refuses it with
+  "N of N required status checks are expected" even when every required check
+  is green on the head. `BEHIND` is the strict base saying so; it is not
+  "behind but fine".
+
+So on a strict base `BEHIND` blocks the merge, and the recovery is not yours:
+`merge-pr.sh` updates the branch from base once, re-reads the head and
+re-queues (exit 5), and your verdict carries across that clean automatic
+merge (`clean-merge` equivalence, #9416) — it needs no fresh Judge pass. Keep
+reviewing the diff as-is, never promise that the head merges untouched, and
+never `update-branch` it yourself *because it is BEHIND* (the CI-never-reported
+retrigger under "Pending is not always running" is its own, separate case).
 
 ### Simple vs Complex Conflicts
 
