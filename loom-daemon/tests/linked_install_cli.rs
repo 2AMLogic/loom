@@ -272,7 +272,13 @@ fn assert_installed_skill_paths(workspace: &Path, skills: &str) {
 #[test]
 fn copied_skill_handoff_and_workspace_documentation() {
     let fx = Scratch::new();
-    let out = fx.daemon(&["init", fx.consumer.to_str().unwrap()]);
+    let defaults = concat!(env!("CARGO_MANIFEST_DIR"), "/../defaults");
+    let out = fx.daemon(&[
+        "init",
+        "--defaults",
+        defaults,
+        fx.consumer.to_str().unwrap(),
+    ]);
     assert!(out.status.success(), "{}", Scratch::text(&out));
     assert_installed_skill_paths(&fx.consumer, ".agents/skills");
 }

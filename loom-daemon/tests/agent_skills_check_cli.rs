@@ -136,7 +136,7 @@ fn regeneration_preserves_linked_skills_references_and_files() {
     let defaults = tmp.path().join("defaults");
     let skills = defaults.join(".agents/skills");
     let shared = tmp.path().join("shared");
-    let marked = "<!-- loom-managed-skill -->\\nshared copy\\n";
+    let marked = "<!-- loom-managed-skill -->\nshared copy\n";
     write(&shared.join("SKILL.md"), marked);
     write(&shared.join("references/shared.md"), marked);
 
@@ -177,7 +177,7 @@ fn regeneration_preserves_linked_skills_references_and_files() {
 fn guide_work_log_and_plan_examples_parse_as_shipped() {
     let refs = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../defaults/.agents/skills/loom-guide/references");
-    let bash = regex::Regex::new(r"(?ms)^```bash\\n(.*?)^```$").unwrap();
+    let bash = regex::Regex::new(r"(?ms)^```bash\n(.*?)^```$").unwrap();
     let mut saw_update = false;
     for entry in std::fs::read_dir(refs).unwrap() {
         let file = entry.unwrap().path();
