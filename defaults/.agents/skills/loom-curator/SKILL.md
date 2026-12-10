@@ -59,7 +59,7 @@ No number: use "Finding Work" below.
 ## Label Workflow
 
 - `loom:triage` → `loom:curated` (only via `loom-daemon curation-complete`, never a direct `loom:curated` label write).
-- **Who promotes `loom:curated` → `loom:issue`**: human maintainers or **Champion** (`../loom-champion/references/champion-issue-promo.md`). Curator never adds `loom:issue`.
+- **Who promotes `loom:curated` → `loom:issue`**: human maintainers or **Champion** (`../loom-champion/references/champion-issue-promo.md`). Also the sweep orchestrator's Approval gate for an already-approved candidate. Curator never adds `loom:issue`. Full rule: [`curator-activities.md`](./references/curator-activities.md) § "Who promotes `loom:curated` → `loom:issue`" (#4163).
 - **Skip `loom:frozen` and `loom:operator`** (except `loom:decision-malformed` bounces; see [`curator-dependencies.md`](./references/curator-dependencies.md) and `.loom/docs/label-state-machine.md` → "Routing to a human").
 - **Landed-routed issues** (`loom:triage` + `loom:building` / closed PR): verify on `origin/main` and close or rescope; never mark "already curated" ([`curator-finding-work.md`](./references/curator-finding-work.md#landed-routed-issues-keep-or-close-never-already-curated-11853-12251-12716): `<!-- loom:landed-route pr=N -->` marker, `closed_delivered_by_N` / `recurated_remaining_scope`, remove `loom:triage` on keep).
 

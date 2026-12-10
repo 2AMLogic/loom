@@ -3578,7 +3578,12 @@ fn builders_completion_section_requires_a_parseable_outcome_line() {
 #[test]
 fn judges_completion_section_requires_the_outcome_line_in_the_final_reply() {
     let prompt = include_str!("../../../../defaults/.claude/commands/loom/judge.md");
-    let completion = &prompt[prompt.rfind("\n## Completion").expect("Completion section")..];
+    // `## Completion` lives in the on-demand `judge-evaluation.md` reference; the
+    // core `judge.md` keeps Argument Handling. Both must carry the template.
+    let evaluation = include_str!("../../../../defaults/.claude/commands/loom/judge-evaluation.md");
+    let completion = &evaluation[evaluation
+        .rfind("\n## Completion")
+        .expect("Completion section")..];
     let manual = &completion[..completion
         .find("\n### Autonomous mode")
         .expect("the manual path")];

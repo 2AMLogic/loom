@@ -402,3 +402,16 @@ Two obligations follow for curation:
 
 The full vocabulary, the marker convention, and what the gate deliberately does
 not catch are in `champion-pr-merge.md` → "Out-of-Band Acceptance-Criteria Gate".
+
+### Who promotes `loom:curated` → `loom:issue`
+
+The single authoritative statement of `loom:issue` promotion ownership (#4163). `.github/labels.yml`'s `Applied by:` and `/loom-sweep`'s Approval gate point back here; if another place disagrees, this section wins — fix the other one.
+
+Three things can add `loom:issue` to a `loom:curated` issue. **The Curator is not one of them:**
+
+1. **A human**, directly, at any time.
+2. **Champion**, during its routine autonomous evaluation pass (`../../loom-champion/references/champion-issue-promo.md`). This repo runs autonomy-by-default (CLAUDE.md § "Issues Are Suggestions") — Champion promoting a well-formed issue on its own judgment is normal operation, not a special case that requires human sign-off.
+3. **The `/loom-sweep` orchestrator's Approval gate**, for an issue already in the sweep's resolved candidate set. The operator approved its inclusion one step earlier (naming the issue, confirming a Mode B/C preview, or triggering the daemon dispatch); the gate *executes* that approval, it does not originate one.
+A priority label (`loom:important` / `loom:very-important`) is not an approval: Guide and Champion may set it, so it changes order only, never who approves (#11103).
+
+A Curator subagent that finds `loom:curated` with no `loom:issue` should do exactly what the rest of this file says elsewhere: leave the label alone and move on — including when the Curator is itself running inside a `/loom-sweep` invocation. Promoting is never the Curator's call.

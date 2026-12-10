@@ -17,7 +17,7 @@ On-demand sub-skill of `judge.md` (split out in issue #13957): the core workflow
 
 ### Attended foreground wait
 
-Use this wait only for an attended single-PR review with no `step-judge-*` sweep ID.
+Use this wait only for an attended single-PR review with no `step-judge-*` sweep ID (#14804: a daemon step never waits out CI; it has a step budget).
 
 ```bash
 err="$(mktemp)"; out="$(loom-daemon forge wait-checks <PR_NUMBER> --timeout 1800 --settle-red 2>"$err")"; first="${out%%$'\n'*}"
