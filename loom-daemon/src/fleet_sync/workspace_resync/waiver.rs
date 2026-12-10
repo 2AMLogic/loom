@@ -137,8 +137,15 @@ const LAUNCHER: &str = ".loom/hooks/hook-wiring.sh";
 
 /// The retired payload list (#5981) at the tag: the report-relative paths
 /// `resync-installed.sh`'s `remove_retired_files` deletes from an installed
-/// repo. The one thing that vouches for a removal (#16535).
+/// repo. One of the two sources that vouch for a removal (#16535); the other
+/// is a marker-carrying generated skill mirror under [`SKILLS_UPSTREAM`] whose
+/// source was retired ([#16670]).
 const RETIRED_LIST: &str = "defaults/.loom-retired.list";
+
+/// The upstream directory holding generated `.agents/skills/loom-<name>/SKILL.md`
+/// mirrors (#8673). `retire_agent_skills` (#12507) acts only when this tree
+/// exists in the release.
+const SKILLS_UPSTREAM: &str = "defaults/.agents/skills";
 
 /// The git tree modes of a regular file. The installer removes nothing else:
 /// a symlink (`120000`) it skips, keeping the consumer's link.
@@ -435,11 +442,15 @@ impl Verdict {
 /// A pin can use either the installed or report-relative path. Accept its
 /// aliases conservatively so the waiver preserves consumer-pinned files.
 fn pinned(entries: &[String], path: &str) -> bool {
+    let agents_skill = path
+        .strip_prefix(".agents/skills/")
+        .map(|rest| format!("agents-skills/{rest}"));
     let forms = [
         Some(path),
         path.strip_prefix(".loom/"),
         path.strip_prefix(".claude/"),
         path.strip_prefix(".agents/"),
+        agents_skill.as_deref(),
         path.strip_prefix('.'),
     ];
     entries.iter().any(|raw| {
@@ -975,7 +986,11 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
                 return no(why);
             }
             if strict || matches_any(KEPT_SET, &f.filename) {
-                record.push((f.filename.clone(), f.sha.clone()));
+                let head_blob = match head_file_blob(src, f, &pr.head_sha) {
+                    Ok(sha) => sha,
+                    Err(why) => return no(why),
+                };
+                record.push((f.filename.clone(), head_blob));
             }
             continue;
         }
@@ -995,7 +1010,10 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             continue;
         }
         // A removal is no byte-copy of anything: it is admitted on being
-        // exactly the retirement the installer makes (#16535).
+        // exactly the retirement the installer makes (#16535) — either a
+        // listed payload path from `defaults/.loom-retired.list` or a
+        // marker-carrying generated `.agents/skills/loom-<name>/SKILL.md`
+        // mirror whose skill directory is gone at the tag (#12507, #16670).
         if strict && kind == Kind::Loom && f.status == "removed" {
             if f.previous_filename.is_some() {
                 return no(format!("{} is renamed", f.filename));
@@ -1003,6 +1021,13 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             // A gate cannot vouch for its own deletion (#12945).
             if gate_hit {
                 return no(format!("{} is a removed merge-gate path", f.filename));
+            }
+            if let Some(skill_dir) = generated_skill_dir(&f.filename) {
+                if let Err(why) = retired_skill_removal(src, f, &skill_dir, &tag, &pr.base_sha) {
+                    return no(why);
+                }
+                retired_removed.push(f.filename.clone());
+                continue;
             }
             let targets = match &retired {
                 Some(targets) => targets,
@@ -1024,21 +1049,25 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         if f.status != "added" && f.status != "modified" {
             return no(format!("{} is {}", f.filename, f.status));
         }
+        let head_blob = match head_file_blob(src, f, &pr.head_sha) {
+            Ok(sha) => sha,
+            Err(why) => return no(why),
+        };
         // The one kept-set file with no `defaults/` counterpart is proved on
         // its diff instead; the record pins the head blob that proof read.
         if kind == Kind::Loom && f.filename == SETTINGS {
             if let Err(why) = settings_wiring(src, &pr.head_sha, &pr.base_sha, &tag) {
                 return no(why);
             }
-            record.push((f.filename.clone(), f.sha.clone()));
+            record.push((f.filename.clone(), head_blob));
             continue;
         }
         let Some(up) = kind.upstream_path(&f.filename) else {
             return no(format!("{} has no upstream counterpart", f.filename));
         };
         match upstream_file_blob(src, kind, &up, &tag) {
-            Ok(Some((_, sha))) if !sha.is_empty() && sha == f.sha => {
-                record.push((f.filename.clone(), f.sha.clone()));
+            Ok(Some((_, sha))) if !sha.is_empty() && sha == head_blob => {
+                record.push((f.filename.clone(), head_blob));
             }
             Ok(Some((at, _))) => return no(format!("{} differs from {tag}:{at}", f.filename)),
             Ok(None) => return no(format!("{} differs from {tag}:{up}", f.filename)),
@@ -1073,6 +1102,30 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             retired_removed,
         },
         _ => no("head moved while reading"),
+    }
+}
+
+/// The blob SHA of an added or modified file at `head`. GitHub's
+/// `/pulls/{number}/files` endpoint omits `"sha"` (`null`, read as `""`) on a
+/// file-mode-only change (`100644 -> 100755`, `changes: 0`), so an empty
+/// listing SHA is resolved from `head` after verifying the tree entry is a
+/// regular file ([`REGULAR`], never a symlink the contents API would follow).
+fn head_file_blob(src: &dyn Source, f: &File, head: &str) -> Result<String, String> {
+    if !f.sha.is_empty() {
+        return Ok(f.sha.clone());
+    }
+    match src.repo_mode(&f.filename, head) {
+        Ok(Some(mode)) if REGULAR.contains(&mode.as_str()) => {}
+        Ok(Some(mode)) => {
+            return Err(format!("{} has mode {mode} at head, not a regular file", f.filename));
+        }
+        Ok(None) => return Err(format!("{} absent at head", f.filename)),
+        Err(e) => return Err(format!("{} unreadable at head: {e}", f.filename)),
+    }
+    match src.repo_blob(&f.filename, head) {
+        Ok(Some(sha)) if !sha.is_empty() => Ok(sha),
+        Ok(_) => Err(format!("{} unreadable at head", f.filename)),
+        Err(e) => Err(format!("{} unreadable at head: {e}", f.filename)),
     }
 }
 
@@ -1120,6 +1173,84 @@ fn retired_removal(
         Ok(None) => Err(format!("{} is removed but absent at the PR base", f.filename)),
         Err(e) => Err(format!("{} unreadable at the PR base: {e}", f.filename)),
     }
+}
+
+/// The `defaults/.agents/skills/loom-<name>` directory of a generated skill
+/// mirror `.agents/skills/loom-<name>/SKILL.md`, or `None` when `installed`
+/// does not have that exact shape.
+fn generated_skill_dir(installed: &str) -> Option<String> {
+    let rest = installed.strip_prefix(".agents/skills/")?;
+    let name = rest.strip_suffix("/SKILL.md")?;
+    (name.starts_with("loom-")
+        && name.len() > "loom-".len()
+        && !name.contains('/')
+        && name != "loom-."
+        && name != "loom-..")
+        .then(|| format!("{SKILLS_UPSTREAM}/{name}"))
+}
+
+/// The strict Loom proof's admission of a generated agent-skill removal:
+/// `retire_agent_skills` (#12507) derives its retirement set (installed minus
+/// shipped, gated on [`crate::agent_skills::MARKER`]), so
+/// `defaults/.loom-retired.list` carries no entry for these mirrors (#16670,
+/// #17282). The proof checks the installer's own predicate:
+/// - [`SKILLS_UPSTREAM`] exists at the tag (an empty or pre-#8673 tree removes
+///   nothing), and `skill_dir` (`defaults/.agents/skills/loom-<name>`) does
+///   not;
+/// - the PR base held a regular file ([`REGULAR`], with no symlinked ancestor
+///   directory) at `f.filename`;
+/// - that base file carries [`crate::agent_skills::MARKER`], proving Loom
+///   generated it and the consumer never detached it.
+///
+/// A pin (including `agents-skills/loom-<name>/SKILL.md`) is checked before
+/// this, and a merge-gate path never reaches it.
+fn retired_skill_removal(
+    src: &dyn Source,
+    f: &File,
+    skill_dir: &str,
+    tag: &str,
+    base: &str,
+) -> Result<(), String> {
+    if !src
+        .upstream_exists(Kind::Loom, SKILLS_UPSTREAM, tag)
+        .map_err(|e| format!("{SKILLS_UPSTREAM} unreadable at {tag}: {e}"))?
+    {
+        return Err(format!("{} is removed but {SKILLS_UPSTREAM} is absent at {tag}", f.filename));
+    }
+    if src
+        .upstream_exists(Kind::Loom, skill_dir, tag)
+        .map_err(|e| format!("{skill_dir} unreadable at {tag}: {e}"))?
+    {
+        return Err(format!("{} is removed but {skill_dir} still exists at {tag}", f.filename));
+    }
+    if base.is_empty() {
+        return Err(format!("{} is removed but the PR base is unreadable", f.filename));
+    }
+    match src.repo_mode(&f.filename, base) {
+        Ok(Some(mode)) if REGULAR.contains(&mode.as_str()) => {}
+        Ok(Some(mode)) => {
+            return Err(format!(
+                "{} is removed but the PR base has mode {mode}, not a regular file",
+                f.filename
+            ));
+        }
+        Ok(None) => return Err(format!("{} is removed but absent at the PR base", f.filename)),
+        Err(e) => return Err(format!("{} unreadable at the PR base: {e}", f.filename)),
+    }
+    let Some(base_text) = src
+        .repo_text(&f.filename, base)
+        .map_err(|e| format!("{} unreadable at the PR base: {e}", f.filename))?
+    else {
+        return Err(format!("{} is removed but absent at the PR base", f.filename));
+    };
+    if !base_text.contains(crate::agent_skills::MARKER) {
+        return Err(format!(
+            "{} is removed but the PR base copy carries no {} marker",
+            f.filename,
+            crate::agent_skills::MARKER
+        ));
+    }
+    Ok(())
 }
 
 /// How the daemon's attempt to land its own resync PR ended.
@@ -1251,21 +1382,45 @@ pub fn record_comment(
     if !retired_removed.is_empty() {
         let names: Vec<&str> = retired_removed.iter().map(String::as_str).collect();
         except.extend(names.iter().copied());
-        proved.push(if retired_removed.len() == 1 {
-            format!(
-                "{} is a removal, not a byte-copy: `{RETIRED_LIST}` at the tag names it, it has \
-                 no `defaults/` counterpart there, and the PR base held a regular file at that \
-                 path, so it is exactly what `resync-installed.sh` removes.",
-                backticked(&names)
-            )
-        } else {
-            format!(
-                "{} are removals, not byte-copies: `{RETIRED_LIST}` at the tag names each, none \
-                 has a `defaults/` counterpart there, and the PR base held a regular file at \
-                 each path, so each is exactly what `resync-installed.sh` removes.",
-                backticked(&names)
-            )
-        });
+        let (skills, listed): (Vec<&str>, Vec<&str>) = names
+            .into_iter()
+            .partition(|p| generated_skill_dir(p).is_some());
+        if !listed.is_empty() {
+            proved.push(if listed.len() == 1 {
+                format!(
+                    "{} is a removal, not a byte-copy: `{RETIRED_LIST}` at the tag names it, it \
+                     has no `defaults/` counterpart there, and the PR base held a regular file at \
+                     that path, so it is exactly what `resync-installed.sh` removes.",
+                    backticked(&listed)
+                )
+            } else {
+                format!(
+                    "{} are removals, not byte-copies: `{RETIRED_LIST}` at the tag names each, \
+                     none has a `defaults/` counterpart there, and the PR base held a regular \
+                     file at each path, so each is exactly what `resync-installed.sh` removes.",
+                    backticked(&listed)
+                )
+            });
+        }
+        if !skills.is_empty() {
+            let marker = crate::agent_skills::MARKER;
+            proved.push(if skills.len() == 1 {
+                format!(
+                    "{} is a removal, not a byte-copy: `{SKILLS_UPSTREAM}` at the tag ships no \
+                     counterpart for it, and the PR base held a regular file carrying `{marker}`, \
+                     so it is a generated skill mirror `retire_agent_skills` removes.",
+                    backticked(&skills)
+                )
+            } else {
+                format!(
+                    "{} are removals, not byte-copies: `{SKILLS_UPSTREAM}` at the tag ships no \
+                     counterpart for any of them, and the PR base held a regular file carrying \
+                     `{marker}` at each path, so each is a generated skill mirror \
+                     `retire_agent_skills` removes.",
+                    backticked(&skills)
+                )
+            });
+        }
     }
     let heading = format!(
         "**Resync waiver (daemon): ELIGIBLE** against `{tag}` at head `{head}` \

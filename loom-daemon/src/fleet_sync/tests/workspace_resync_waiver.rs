@@ -128,9 +128,19 @@ impl Source for Fake {
             .find(|(p, _)| p == path)
             .map(|(_, s)| s.clone()))
     }
-    fn upstream_exists(&self, kind: Kind, path: &str, tag: &str) -> Result<bool, String> {
-        self.upstream_blob(kind, path, tag)
-            .map(|blob| blob.is_some())
+    fn upstream_exists(&self, _: Kind, path: &str, _: &str) -> Result<bool, String> {
+        if self.upstream_fail.iter().any(|p| p == path) {
+            return Err("HTTP 502".to_string());
+        }
+        let prefix = format!("{path}/");
+        Ok(self
+            .upstream
+            .iter()
+            .any(|(p, _)| p == path || p.starts_with(&prefix))
+            || self
+                .symlinks
+                .iter()
+                .any(|(p, _)| p == path || p.starts_with(&prefix)))
     }
     fn upstream_symlink(&self, _: Kind, path: &str, _: &str) -> Result<Option<String>, String> {
         if self.upstream_fail.iter().any(|p| p == path) {
@@ -2749,6 +2759,242 @@ fn the_record_comment_names_retired_removals_as_removals_not_blob_copies() {
         "except `.loom/install-metadata.json` and `.loom/scripts/a.sh` is byte-identical"
     ));
     assert!(both.ends_with("```\n.loom/hooks/guard-x.sh: b1\n```\n"));
+}
+
+const RETIRED_SKILL: &str = ".agents/skills/loom-probe-protocol/SKILL.md";
+const RETIRED_SKILL_DIR: &str = "defaults/.agents/skills/loom-probe-protocol";
+
+/// A resync crossing a retired role (`#16670`): its `commands/loom/` and
+/// `roles/` paths are in `defaults/.loom-retired.list`, while its generated
+/// `.agents/skills/loom-<name>/SKILL.md` mirror is derived by
+/// `retire_agent_skills` from the marker and never listed there.
+fn retired_skill_pr() -> Fake {
+    let mut f = Fake::ok();
+    f.upstream
+        .push(("defaults/.agents/skills/loom-builder/SKILL.md".to_string(), "s1".to_string()));
+    let files = f.files.as_mut().expect("files");
+    files.push(file(RETIRED_SKILL, "s0", "removed"));
+    files.push(file(".claude/commands/loom/probe-protocol.md", "c0", "removed"));
+    files.push(file(".loom/roles/probe-protocol.md", "l0", "removed"));
+    f.changed = files.len();
+    f.upstream_texts.push((
+        RETIRED_LIST.to_string(),
+        "commands/loom/probe-protocol.md\nroles/probe-protocol.md\n".to_string(),
+    ));
+    for path in [
+        RETIRED_SKILL,
+        ".claude/commands/loom/probe-protocol.md",
+        ".loom/roles/probe-protocol.md",
+    ] {
+        f.modes
+            .push((path.to_string(), BASE.to_string(), "100644".to_string()));
+    }
+    f.texts.push((
+        RETIRED_SKILL.to_string(),
+        BASE.to_string(),
+        Some(format!(
+            "---\nname: loom-probe-protocol\ndescription: retired\n---\n{}\n# Probe\n",
+            crate::agent_skills::MARKER
+        )),
+    ));
+    f
+}
+
+#[test]
+fn a_retired_generated_skill_mirror_lands_strict_with_its_marker_proof_in_the_record_comment() {
+    let f = retired_skill_pr();
+    let expected_removed = vec![
+        RETIRED_SKILL.to_string(),
+        ".claude/commands/loom/probe-protocol.md".to_string(),
+        ".loom/roles/probe-protocol.md".to_string(),
+    ];
+    assert!(matches!(
+        evaluate_strict(&f, 1),
+        Verdict::Eligible { retired_removed, .. } if retired_removed == expected_removed
+    ));
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
+    let comment = &fx.comments.borrow()[0];
+    assert!(
+        comment.contains(
+            "`.claude/commands/loom/probe-protocol.md` and `.loom/roles/probe-protocol.md` \
+             are removals, not byte-copies: `defaults/.loom-retired.list` at the tag names each"
+        ),
+        "{comment}"
+    );
+    assert!(
+        comment.contains(
+            "`.agents/skills/loom-probe-protocol/SKILL.md` is a removal, not a byte-copy: \
+             `defaults/.agents/skills` at the tag ships no counterpart for it, and the PR base \
+             held a regular file carrying `<!-- loom-managed-skill -->`, so it is a generated \
+             skill mirror `retire_agent_skills` removes."
+        ),
+        "{comment}"
+    );
+    assert!(!comment.contains("SKILL.md: "), "{comment}");
+}
+
+#[test]
+fn a_removed_skill_without_the_marker_or_still_shipped_or_unverifiable_holds() {
+    // Consumer-authored or detached SKILL.md (no ownership marker at base).
+    let mut f = retired_skill_pr();
+    f.texts[0].2 = Some("---\nname: loom-probe-protocol\n---\n# Custom\n".to_string());
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!(
+            "{RETIRED_SKILL} is removed but the PR base copy carries no {} marker",
+            crate::agent_skills::MARKER
+        )
+    );
+
+    // Still shipped at the tag (regular file or symlink).
+    let mut f = retired_skill_pr();
+    f.upstream
+        .push((format!("{RETIRED_SKILL_DIR}/SKILL.md"), "s2".to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_SKILL} is removed but {RETIRED_SKILL_DIR} still exists at v1.2.3")
+    );
+    let mut f = retired_skill_pr();
+    f.symlinks
+        .push((RETIRED_SKILL_DIR.to_string(), "../other".to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_SKILL} is removed but {RETIRED_SKILL_DIR} still exists at v1.2.3")
+    );
+
+    // Tag predates or omits defaults/.agents/skills altogether, or tree read fails.
+    let mut f = retired_skill_pr();
+    f.upstream
+        .retain(|(p, _)| !p.starts_with("defaults/.agents/skills/"));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_SKILL} is removed but {SKILLS_UPSTREAM} is absent at v1.2.3")
+    );
+    let mut f = retired_skill_pr();
+    f.upstream_fail.push(SKILLS_UPSTREAM.to_string());
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{SKILLS_UPSTREAM} unreadable at v1.2.3: HTTP 502")
+    );
+    let mut f = retired_skill_pr();
+    f.upstream_fail.push(RETIRED_SKILL_DIR.to_string());
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_SKILL_DIR} unreadable at v1.2.3: HTTP 502")
+    );
+
+    // Non-regular base mode (symlink, submodule, directory), absent, or unreadable.
+    for mode in ["120000", "160000", "040000"] {
+        let mut f = retired_skill_pr();
+        f.modes[0].2 = mode.to_string();
+        assert_eq!(
+            why(&evaluate_strict(&f, 1)),
+            format!(
+                "{RETIRED_SKILL} is removed but the PR base has mode {mode}, not a regular file"
+            )
+        );
+    }
+    let mut f = retired_skill_pr();
+    f.modes.retain(|(p, _, _)| p != RETIRED_SKILL);
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_SKILL} is removed but absent at the PR base")
+    );
+    let mut f = retired_skill_pr();
+    f.fail_reads
+        .push((RETIRED_SKILL.to_string(), BASE.to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_SKILL} unreadable at the PR base: HTTP 502")
+    );
+
+    // Non-`loom-*` skill or non-`SKILL.md` file under `.agents/skills/` is not a
+    // generated mirror: falls through to `.loom-retired.list` and holds.
+    for non_mirror in [
+        ".agents/skills/custom-skill/SKILL.md",
+        ".agents/skills/loom-probe-protocol/notes.md",
+    ] {
+        let mut f = retired_skill_pr();
+        f.files.as_mut().expect("files")[2] = file(non_mirror, "x0", "removed");
+        f.modes[0].0 = non_mirror.to_string();
+        assert_eq!(
+            why(&evaluate_strict(&f, 1)),
+            format!("{non_mirror} is removed but not named in {RETIRED_LIST} at v1.2.3")
+        );
+    }
+
+    // A removed merge-gate skill mirror still keeps the human hold (#12945).
+    let gate_skill = ".agents/skills/loom-judge/SKILL.md";
+    let mut f = retired_skill_pr();
+    f.files.as_mut().expect("files")[2] = file(gate_skill, "g0", "removed");
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{gate_skill} is a removed merge-gate path")
+    );
+}
+
+#[test]
+fn every_pin_spelling_blocks_a_retired_generated_skill_removal() {
+    for pin in [
+        RETIRED_SKILL,
+        "agents-skills/loom-probe-protocol/SKILL.md",
+        "./agents-skills/loom-probe-protocol/SKILL.md",
+        ".loom/agents-skills/loom-probe-protocol/SKILL.md",
+        "skills/loom-probe-protocol/SKILL.md",
+        "agents/skills/loom-probe-protocol/SKILL.md",
+    ] {
+        let mut f = retired_skill_pr();
+        f.set_pin_file(&format!("{pin} # keep local skill\n"));
+        assert_eq!(
+            evaluate_strict(&f, 1),
+            Verdict::NotEligible(format!("{RETIRED_SKILL} is pinned in .loom/resync-ignore")),
+            "{pin}"
+        );
+    }
+}
+
+#[test]
+fn a_mode_only_change_whose_pr_listing_omits_the_blob_sha_resolves_it_at_head() {
+    // GitHub's `/pulls/{n}/files` returns `"sha": null` (`""`) on a mode-only
+    // (`100644 -> 100755`) change. When the head tree entry is a regular file
+    // whose blob matches the tag, it is eligible and records the real SHA.
+    let mut f = Fake::ok();
+    f.files.as_mut().expect("files")[1].sha = String::new();
+    f.modes
+        .push((".loom/docs/readme.md".to_string(), HEAD.to_string(), "100755".to_string()));
+    f.blobs
+        .push((".loom/docs/readme.md".to_string(), "b2".to_string()));
+    assert_eq!(
+        evaluate_strict(&f, 1),
+        Verdict::Eligible {
+            tag: "v1.2.3".to_string(),
+            head: HEAD.to_string(),
+            record: vec![
+                (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
+                (".loom/docs/readme.md".to_string(), "b2".to_string()),
+            ],
+            gate_paths_included: false,
+            meta_admitted: None,
+            retired_removed: Vec::new(),
+        }
+    );
+
+    // Differing head blob, symlink mode at head, or unreadable head fails closed.
+    let mut diff = f;
+    diff.blobs[0].1 = "b2-other".to_string();
+    assert!(why(&evaluate_strict(&diff, 1)).contains("differs from v1.2.3:defaults/docs/readme.md"));
+
+    let mut link = Fake::ok();
+    link.files.as_mut().expect("files")[1].sha = String::new();
+    link.modes
+        .push((".loom/docs/readme.md".to_string(), HEAD.to_string(), "120000".to_string()));
+    link.blobs
+        .push((".loom/docs/readme.md".to_string(), "b2".to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&link, 1)),
+        ".loom/docs/readme.md has mode 120000 at head, not a regular file"
+    );
 }
 
 /// The fixture retirements must correspond to destinations in the real release list.
