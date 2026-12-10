@@ -379,5 +379,18 @@ _gen_ceil_out="$(
 )"
 assert_contains "spawn-generic MAX_ARG_STRLEN guard keeps oversized prompt unexpanded" "$_gen_ceil_out" "spawn-generic would-exec: agy -p /loom:judge 55"
 
+# Verify live production contract invariants in minimal curator, champion, and builder (#17345)
+_min_curator_doc="$(loom_expand_role_prompt "/loom:curator 17343" "$REPO_ROOT" "minimal")"
+assert_contains "minimal curator guards nothing_to_add on absence of loom:triage" "$_min_curator_doc" "lacks \`loom:triage\`"
+assert_contains "minimal curator includes loom:estimate forecast marker" "$_min_curator_doc" "<!-- loom:estimate"
+assert_contains "minimal curator removes loom:curating and loom:triage after curation-complete" "$_min_curator_doc" '--remove-label "loom:curating" --remove-label "loom:triage"'
+
+_min_champ_doc="$(loom_expand_role_prompt "/loom:champion --issue 17300" "$REPO_ROOT" "minimal")"
+assert_contains "minimal champion checks blockers via park-record parse on loom:blocked" "$_min_champ_doc" "loom-daemon park-record parse"
+assert_contains "minimal champion releases pre-claimed leases for both champion_merge and champion_promote" "$_min_champ_doc" "<champion_merge|champion_promote>"
+
+_min_builder_doc="$(loom_expand_role_prompt "/loom:builder 17300" "$REPO_ROOT" "minimal")"
+assert_contains "minimal builder documents atomic label cleanup on deliberate non-PR exits" "$_min_builder_doc" '--remove-label "loom:building" --remove-label "loom:issue"'
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [[ "$FAIL" -eq 0 ]]
