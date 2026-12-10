@@ -379,5 +379,46 @@ _gen_ceil_out="$(
 )"
 assert_contains "spawn-generic MAX_ARG_STRLEN guard keeps oversized prompt unexpanded" "$_gen_ceil_out" "spawn-generic would-exec: agy -p /loom:judge 55"
 
+# Verify live production contract invariants in minimal curator, champion, and builder (#17345)
+_min_curator_doc="$(loom_expand_role_prompt "/loom:curator 17343" "$REPO_ROOT" "minimal")"
+assert_contains "minimal curator checks triage and unanswered revisions in the no-op gate" "$_min_curator_doc" \
+    'Return `noop` / `nothing_to_add` only if the issue is already `loom:curated`, complete, lacks `loom:triage`, and has no unanswered `NEEDS REVISION` send-back.'
+assert_contains "minimal curator includes all required estimate fields" "$_min_curator_doc" \
+    '<!-- loom:estimate lines=<int> files=<int> doctor_risk=<0..1> -->'
+assert_contains "minimal curator removes both labels only after a successful transition" "$_min_curator_doc" \
+    'Only after a successful `curation-complete`, close, park, or operator escalation, run `gh issue edit <N> --remove-label "loom:curating" --remove-label "loom:triage"`.'
+assert_contains "minimal curator preserves triage and retries on completion failure" "$_min_curator_doc" \
+    'If `curation-complete` fails, keep `loom:triage`, resolve the error, and retry.'
+
+_min_champ_doc="$(loom_expand_role_prompt "/loom:champion --issue 17300" "$REPO_ROOT" "minimal")"
+assert_contains "minimal champion pipes the issue body into the park parser and propagates fetch errors" "$_min_champ_doc" \
+    '(set -o pipefail; gh issue view <N> --json body --jq .body | loom-daemon park-record parse --json)'
+assert_contains "minimal champion lifts dependency parks only when every blocker is closed or merged" "$_min_champ_doc" \
+    'Keep parked [`blocked`] unless it succeeds and the dependency-only park has nonempty `blockers`, all verified closed issues or merged PRs. Then `gh issue edit <N> --remove-label loom:blocked` and evaluate on success.'
+assert_contains "minimal champion releases pre-claimed leases for both targeted steps" "$_min_champ_doc" \
+    'loom-daemon lease pr release <N> --role champion --step <champion_merge|champion_promote> --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}" --outcome <outcome>'
+assert_contains "minimal champion promotion labels exclude epic-only issues" "$_min_champ_doc" \
+    'Promotion candidates carry `loom:curated`, `loom:architect`, `loom:hermit`, or `loom:auditor`.'
+assert_contains "minimal champion applies promotion eligibility to targeted issues" "$_min_champ_doc" \
+    '`--issue <N>`: only open promotion candidate `<N>`'
+assert_contains "minimal champion applies promotion eligibility to the batch" "$_min_champ_doc" \
+    '`loom-daemon pr-queue --role champion` + open promotion candidates'
+assert_contains "minimal champion keeps epic handling in non-item mode" "$_min_champ_doc" \
+    '`--non-item`: process `loom:epic` as epics'
+
+_min_builder_doc="$(loom_expand_role_prompt "/loom:builder 17300" "$REPO_ROOT" "minimal")"
+assert_contains "minimal builder removes both labels within the park command" "$_min_builder_doc" \
+    '`loom-daemon park-record apply --issue <N> --blocked-by <M> --by builder --reason "..." --remove-label loom:building --remove-label loom:issue`'
+assert_contains "minimal builder removes both labels on operator escalation" "$_min_builder_doc" \
+    '`+loom:operator -loom:building -loom:issue` (`verdict` / `parked`)'
+assert_contains "minimal builder removes both labels on rescope" "$_min_builder_doc" \
+    '`+loom:triage -loom:building -loom:issue` (`verdict` / `rescoped`)'
+assert_contains "minimal builder removes both labels on close" "$_min_builder_doc" \
+    'close `--reason "not planned"`, and `gh issue edit <N> --remove-label "loom:building" --remove-label "loom:issue"`'
+assert_contains "minimal builder enters the worktree returned by the ownership-checked helper" "$_min_builder_doc" \
+    'WORKTREE="$(set -o pipefail; ./.loom/scripts/worktree.sh --json <N> --require-ownership | jq -er '\''.worktreePath | strings | select(length > 0)'\'')" && cd "$WORKTREE"'
+assert_contains "minimal builder places the no-change marker in that worktree" "$_min_builder_doc" \
+    'write evidence to `"$WORKTREE/.no-changes-needed"` (`noop` / `no_changes_needed`)'
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [[ "$FAIL" -eq 0 ]]
