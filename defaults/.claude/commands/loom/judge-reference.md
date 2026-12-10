@@ -168,7 +168,7 @@ The run command is the Step 3 scoped one narrowed to that path (`run-tests.sh <p
 
 `judge.md` step 4: the verdict must name the issue requirements it was reviewed against, so a body rewrite or operator comment that landed after the Builder's claim cannot slip through on the PR's own description (2AMLogic/2am, 2026-10-08). Pipe the **trusted** listing for each `Closes`/`Fixes`/`Resolves`/`Part of`/`Contributes to` reference through the helper and paste its output lines into the verdict body.
 
-The `spec_reconcile` function is defined once, in the core: [`judge.md` § "Spec Reconciliation"](judge.md#spec-reconciliation) (step 4). Do not copy it here.
+The `spec_reconcile` function is defined once, in [`judge-evaluation.md` § "Spec Reconciliation"](judge-evaluation.md#spec-reconciliation) (core step 4 links it). Do not copy it here.
 
 **Reading the result.** `baseline: CHANGED` is a prompt to read the current requirements and name every material difference from the PR's scope, resolved or not; formatting-only edits do not change `spec=` (whitespace is normalized) and need no restart. `baseline: none` is a stated limitation, never a licence to claim a historical diff. A `Part of #N` PR is judged against the part it declares, and that partial scope is recorded as intentional. A changed comment counts as a new revision (`updated_at`). The helper is additive: exact-head CI, `check-review-feedback.sh` and the merge-script gates still apply.
 

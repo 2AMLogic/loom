@@ -50,9 +50,9 @@ source "$EXPANDER"
 MIN_BUILDER="$(loom_expand_role_prompt "/loom:builder 42" "$REPO_ROOT" "minimal")"
 STOCK_BUILDER="$(loom_expand_role_prompt "/loom:builder 42" "$REPO_ROOT" "stock")"
 assert_contains "minimal builder expands target argument" "$MIN_BUILDER" "Target: \`42\`"
-if (( ${#MIN_BUILDER} < 3000 && ${#STOCK_BUILDER} > 30000 )); then
+if (( ${#MIN_BUILDER} < 3000 && ${#STOCK_BUILDER} > 4 * ${#MIN_BUILDER} )); then
     PASS=$((PASS + 1))
-    printf '  PASS: minimal builder is %d B vs stock %d B (>10x smaller)\n' "${#MIN_BUILDER}" "${#STOCK_BUILDER}"
+    printf '  PASS: minimal builder is %d B vs stock %d B (>4x smaller)\n' "${#MIN_BUILDER}" "${#STOCK_BUILDER}"
 else
     FAIL=$((FAIL + 1))
     printf '  FAIL: unexpected sizes minimal=%d stock=%d\n' "${#MIN_BUILDER}" "${#STOCK_BUILDER}" >&2
@@ -205,7 +205,7 @@ _budget_exp="$(LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" LOOM_STEP_TIMEOUT_SE
 assert_contains "minimal prompt injects truthful time-budget header" "$_budget_exp" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
 _slim_budget_exp="$(LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" LOOM_STEP_TIMEOUT_SECS="1800" LOOM_STEP_DEADLINE_UTC="2026-12-09T18:30:00Z" loom_expand_role_prompt "/loom:judge 99" "$REPO_ROOT" "slim-tools")"
 assert_contains "slim-tools prompt injects truthful time-budget header" "$_slim_budget_exp" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
-assert_contains "slim-tools prompt retains stock role prompt body" "$_slim_budget_exp" "# Pull Request Judge"
+assert_contains "slim-tools prompt retains stock role prompt body" "$_slim_budget_exp" "# Pull Request Reviewer (Judge)"
 _stock_budget_exp="$(LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" LOOM_STEP_TIMEOUT_SECS="1800" LOOM_STEP_DEADLINE_UTC="2026-12-09T18:30:00Z" loom_expand_role_prompt "/loom:judge 99" "$REPO_ROOT" "stock")"
 if [[ "$_stock_budget_exp" != *"Time budget:"* ]]; then
     PASS=$((PASS + 1))
@@ -255,15 +255,18 @@ run_hermetic_spawn_claude() {
         "$SCRIPTS_DIR/spawn-claude.sh" "$@" 2>/dev/null
 }
 
-# 1) Normal-sized stock role (builder.md ~51 KB <= 100 KB): pre-expands inline + disables slash commands
+# 1) Normal-sized stock role (builder.md index prompt, well under the 100 KB default ceiling): pre-expands inline + disables slash commands
 _claude_slim_builder="$(run_hermetic_spawn_claude -p "/loom:builder 99")"
 assert_contains "spawn-claude slim-tools (<=100KB) injects inline Time budget header" "$_claude_slim_builder" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
 assert_contains "spawn-claude slim-tools (<=100KB) disables slash commands" "$_claude_slim_builder" "ARG:--disable-slash-commands"
 
-# 2) Oversized stock role (judge.md ~150 KB > 100 KB Linux MAX_ARG_STRLEN safety ceiling):
+# 2) Oversized stock role: the split prompts (#17278) keep every role entry point well under
+#    100 KB, so the guard is exercised by lowering LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES for this one
+#    call (judge.md is far above 1000 B) instead of depending on the real prompt size. This is the
+#    Linux MAX_ARG_STRLEN safety ceiling path:
 #    keeps /loom:judge 99 unexpanded on argv, omits --disable-slash-commands, keeps --strict-mcp-config,
 #    and delivers Time budget via --append-system-prompt so Linux execve never exits 126 (E2BIG).
-_claude_slim_judge="$(run_hermetic_spawn_claude -p "/loom:judge 99")"
+_claude_slim_judge="$(LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES=1000 run_hermetic_spawn_claude -p "/loom:judge 99")"
 assert_contains "spawn-claude slim-tools (>100KB) keeps /loom:judge unexpanded on argv" "$_claude_slim_judge" "ARG:/loom:judge 99"
 assert_contains "spawn-claude slim-tools (>100KB) delivers Time budget via --append-system-prompt" "$_claude_slim_judge" "ARG:--append-system-prompt"
 assert_contains "spawn-claude slim-tools (>100KB) carries Time budget text" "$_claude_slim_judge" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
