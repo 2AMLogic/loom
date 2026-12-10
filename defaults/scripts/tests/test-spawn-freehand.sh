@@ -383,7 +383,8 @@ assert_contains "spawn-generic MAX_ARG_STRLEN guard keeps oversized prompt unexp
 _min_curator_doc="$(loom_expand_role_prompt "/loom:curator 17343" "$REPO_ROOT" "minimal")"
 assert_contains "minimal curator checks triage and unanswered revisions in the no-op gate" "$_min_curator_doc" \
     'Return `noop` / `nothing_to_add` only if the issue is already `loom:curated`, complete, lacks `loom:triage`, and has no unanswered `NEEDS REVISION` send-back.'
-assert_contains "minimal curator includes loom:estimate forecast marker" "$_min_curator_doc" "<!-- loom:estimate"
+assert_contains "minimal curator includes all required estimate fields" "$_min_curator_doc" \
+    '<!-- loom:estimate lines=<int> files=<int> doctor_risk=<0..1> -->'
 assert_contains "minimal curator removes both labels only after a successful transition" "$_min_curator_doc" \
     'Only after a successful `curation-complete`, close, park, or operator escalation, run `gh issue edit <N> --remove-label "loom:curating" --remove-label "loom:triage"`.'
 assert_contains "minimal curator preserves triage and retries on completion failure" "$_min_curator_doc" \
@@ -392,8 +393,8 @@ assert_contains "minimal curator preserves triage and retries on completion fail
 _min_champ_doc="$(loom_expand_role_prompt "/loom:champion --issue 17300" "$REPO_ROOT" "minimal")"
 assert_contains "minimal champion pipes the issue body into the park parser and propagates fetch errors" "$_min_champ_doc" \
     '(set -o pipefail; gh issue view <N> --json body --jq .body | loom-daemon park-record parse --json)'
-assert_contains "minimal champion requires nonempty blockers before lifting a dependency park" "$_min_champ_doc" \
-    'nonempty `blockers`'
+assert_contains "minimal champion lifts dependency parks only when every blocker is closed or merged" "$_min_champ_doc" \
+    'Keep parked [`blocked`] unless it succeeds and the dependency-only park has nonempty `blockers`, all verified closed issues or merged PRs. Then `gh issue edit <N> --remove-label loom:blocked` and evaluate on success.'
 assert_contains "minimal champion releases pre-claimed leases for both targeted steps" "$_min_champ_doc" \
     'loom-daemon lease pr release <N> --role champion --step <champion_merge|champion_promote> --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}" --outcome <outcome>'
 assert_contains "minimal champion promotion labels exclude epic-only issues" "$_min_champ_doc" \
@@ -408,6 +409,16 @@ assert_contains "minimal champion keeps epic handling in non-item mode" "$_min_c
 _min_builder_doc="$(loom_expand_role_prompt "/loom:builder 17300" "$REPO_ROOT" "minimal")"
 assert_contains "minimal builder removes both labels within the park command" "$_min_builder_doc" \
     '`loom-daemon park-record apply --issue <N> --blocked-by <M> --by builder --reason "..." --remove-label loom:building --remove-label loom:issue`'
+assert_contains "minimal builder removes both labels on operator escalation" "$_min_builder_doc" \
+    '`+loom:operator -loom:building -loom:issue` (`verdict` / `parked`)'
+assert_contains "minimal builder removes both labels on rescope" "$_min_builder_doc" \
+    '`+loom:triage -loom:building -loom:issue` (`verdict` / `rescoped`)'
+assert_contains "minimal builder removes both labels on close" "$_min_builder_doc" \
+    'close `--reason "not planned"`, and `gh issue edit <N> --remove-label "loom:building" --remove-label "loom:issue"`'
+assert_contains "minimal builder enters the worktree returned by the ownership-checked helper" "$_min_builder_doc" \
+    'WORKTREE="$(set -o pipefail; ./.loom/scripts/worktree.sh <N> --require-ownership --json | jq -er '\''.worktreePath | strings | select(length > 0)'\'')" && cd "$WORKTREE"'
+assert_contains "minimal builder places the no-change marker in that worktree" "$_min_builder_doc" \
+    'write evidence to `"$WORKTREE/.no-changes-needed"` (`noop` / `no_changes_needed`)'
 
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [[ "$FAIL" -eq 0 ]]

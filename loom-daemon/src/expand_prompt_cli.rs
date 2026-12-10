@@ -566,8 +566,9 @@ mod tests {
             "curator.md must guard the no-op on both triage and pending revisions (#17345)"
         );
         assert!(
-            curator_text.contains("<!-- loom:estimate"),
-            "curator.md must include loom:estimate forecast marker (#17345)"
+            curator_text
+                .contains("<!-- loom:estimate lines=<int> files=<int> doctor_risk=<0..1> -->"),
+            "curator.md must provide all required estimate fields (#17345)"
         );
         assert!(
             curator_text.lines().any(|line| {
@@ -588,8 +589,22 @@ mod tests {
             "builder.md must remove both labels within the park command (#13054 / #17345)"
         );
         assert!(
-            builder_text.contains(".no-changes-needed"),
-            "builder.md must record a deliberate no-op (#17345)"
+            builder_text.contains("`+loom:operator -loom:building -loom:issue` (`verdict` / `parked`)")
+                && builder_text.contains("`+loom:triage -loom:building -loom:issue` (`verdict` / `rescoped`)")
+                && builder_text.contains(concat!(
+                    r#"close `--reason "not planned"`, and `"#,
+                    "gh ",
+                    r#"issue edit <N> --remove-label "loom:building" --remove-label "loom:issue"`"#
+                )),
+            "builder.md must remove both labels on operator escalation, rescope, and close (#17345)"
+        );
+        assert!(
+            builder_text.contains(
+                r#"WORKTREE="$(set -o pipefail; ./.loom/scripts/worktree.sh <N> --require-ownership --json | jq -er '.worktreePath | strings | select(length > 0)')" && cd "$WORKTREE""#
+            ) && builder_text.contains(
+                r#"write evidence to `"$WORKTREE/.no-changes-needed"` (`noop` / `no_changes_needed`)"#
+            ),
+            "builder.md must enter the returned worktree and record a no-op there (#17345)"
         );
 
         let judge_text = std::fs::read_to_string(min_dir.join("judge.md")).unwrap();
@@ -608,8 +623,12 @@ mod tests {
         assert!(
             champ_text.contains(
                 "issue view <N> --json body --jq .body | loom-daemon park-record parse --json"
-            ) && champ_text.contains("nonempty `blockers`"),
-            "champion.md must guard loom:blocked unparking (#17345)"
+            ) && champ_text.contains(concat!(
+                "Keep parked [`blocked`] unless it succeeds and the dependency-only park has nonempty `blockers`, ",
+                "all verified closed issues or merged PRs. Then `",
+                "gh ", "issue edit <N> --remove-label loom:blocked` and evaluate on success."
+            )),
+            "champion.md must verify that every blocker is closed or merged before unparking (#17345)"
         );
         assert!(
             champ_text.split('`').any(|command| {
