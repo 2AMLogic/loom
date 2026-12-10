@@ -382,5 +382,212 @@ _gen_ceil_out="$(
 )"
 assert_contains "spawn-generic MAX_ARG_STRLEN guard keeps oversized prompt unexpanded" "$_gen_ceil_out" "spawn-generic would-exec: agy -p /loom:judge 55"
 
+# Verify live production contract invariants in minimal curator, champion, and builder (#17345)
+_min_curator_doc="$(loom_expand_role_prompt "/loom:curator 17343" "$REPO_ROOT" "minimal")"
+assert_contains "minimal curator checks triage and unanswered revisions in the no-op gate" "$_min_curator_doc" \
+    'Return `noop` / `nothing_to_add` only if the issue is already `loom:curated`, complete, lacks `loom:triage`, and has no unanswered `NEEDS REVISION` send-back.'
+assert_contains "minimal curator includes all required estimate fields" "$_min_curator_doc" \
+    '<!-- loom:estimate lines=<int> files=<int> doctor_risk=<0..1> -->'
+assert_contains "minimal curator removes both labels only after a successful transition" "$_min_curator_doc" \
+    'Only after a successful `curation-complete`, close, park, or operator escalation, run `gh issue edit <N> --remove-label "loom:curating" --remove-label "loom:triage"`.'
+assert_contains "minimal curator preserves triage and retries on completion failure" "$_min_curator_doc" \
+    'If `curation-complete` fails, keep `loom:triage`, resolve the error, and retry.'
+
+_min_champ_doc="$(loom_expand_role_prompt "/loom:champion --issue 17300" "$REPO_ROOT" "minimal")"
+assert_contains "minimal champion pipes the issue body into the park parser and propagates fetch errors" "$_min_champ_doc" \
+    '(set -o pipefail; gh issue view <N> --json body --jq .body | loom-daemon park-record parse --json)'
+assert_contains "minimal champion lifts dependency parks only when every blocker is closed or merged" "$_min_champ_doc" \
+    'Keep parked [`blocked`] unless it succeeds and the dependency-only park has nonempty `blockers`, all verified closed issues or merged PRs. Then `gh issue edit <N> --remove-label loom:blocked` and evaluate on success.'
+assert_contains "minimal champion releases pre-claimed leases for both targeted steps" "$_min_champ_doc" \
+    'loom-daemon lease pr release <N> --role champion --step <champion_merge|champion_promote> --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}" --outcome <outcome>'
+assert_contains "minimal champion promotion labels exclude epic-only issues" "$_min_champ_doc" \
+    'Promotion candidates carry `loom:curated`, `loom:architect`, `loom:hermit`, or `loom:auditor`.'
+assert_contains "minimal champion applies promotion eligibility to targeted issues" "$_min_champ_doc" \
+    '`--issue <N>`: only open promotion candidate `<N>`'
+assert_contains "minimal champion applies promotion eligibility to the batch" "$_min_champ_doc" \
+    '`loom-daemon pr-queue --role champion` + open promotion candidates'
+assert_contains "minimal champion keeps epic handling in non-item mode" "$_min_champ_doc" \
+    '`--non-item`: process `loom:epic` as epics'
+
+_min_builder_doc="$(loom_expand_role_prompt "/loom:builder 17300" "$REPO_ROOT" "minimal")"
+assert_contains "minimal builder removes both labels within the park command" "$_min_builder_doc" \
+    '`loom-daemon park-record apply --issue <N> --blocked-by <M> --by builder --reason "..." --remove-label loom:building --remove-label loom:issue`'
+assert_contains "minimal builder removes both labels on operator escalation" "$_min_builder_doc" \
+    '`+loom:operator -loom:building -loom:issue` (`verdict` / `parked`)'
+assert_contains "minimal builder removes both labels on rescope" "$_min_builder_doc" \
+    '`+loom:triage -loom:building -loom:issue` (`verdict` / `rescoped`)'
+assert_contains "minimal builder removes both labels on close" "$_min_builder_doc" \
+    'close `--reason "not planned"`, and `gh issue edit <N> --remove-label "loom:building" --remove-label "loom:issue"`'
+assert_contains "minimal builder enters the worktree returned by the ownership-checked helper" "$_min_builder_doc" \
+    'WORKTREE="$(set -o pipefail; ./.loom/scripts/worktree.sh --json <N> --require-ownership | jq -er '\''.worktreePath | strings | select(length > 0)'\'')" && cd "$WORKTREE"'
+assert_contains "minimal builder places the no-change marker in that worktree" "$_min_builder_doc" \
+    'write evidence to `"$WORKTREE/.no-changes-needed"` (`noop` / `no_changes_needed`)'
+
+echo "=== 5. Minimal Doctor hands back from the PR worktree it pushed from (#17352) ==="
+# Three Doctor passes resolved `git rev-parse HEAD` in the handback call's own directory
+# (the primary checkout), so the verb answered HEAD-MOVED at a head they had pushed,
+# released `loom:treating` and left the review-failure labels on. The contract pins the
+# worktree, reads the SHA through it and maps the verb's exits; the commands it names are
+# extracted from the contract and executed below.
+DOCTOR_MD="$REPO_ROOT/defaults/roles/minimal/doctor.md"
+_min_doctor_doc="$(LC_ALL=C LOOM_STEP_STARTED_UTC="2026-12-10T10:00:00Z" LOOM_STEP_TIMEOUT_SECS="1800" LOOM_STEP_DEADLINE_UTC="2026-12-10T10:30:00Z" loom_expand_role_prompt "/loom:doctor 17346" "$REPO_ROOT" "minimal")"
+assert_contains "minimal doctor expands with the invocation and time-budget headers" "$_min_doctor_doc" \
+    'This session was invoked as `/loom:doctor 17346`, with the argument `17346`.
+Time budget: 1800s hard timeout (started 2026-12-10T10:00:00Z, deadline 2026-12-10T10:30:00Z).'
+# shellcheck disable=SC2016
+assert_contains "minimal doctor pins the PR worktree from pr-worktree.sh's last stdout line, failures kept" "$_min_doctor_doc" \
+    'WT="$(set -o pipefail; ./.loom/scripts/pr-worktree.sh <PR> | tail -n 1)"` (last stdout line)'
+assert_contains "minimal doctor reuses only the branch holder the helper names" "$_min_doctor_doc" \
+    "Exit \`1\`: reuse only the branch holder it names."
+# shellcheck disable=SC2016
+assert_contains "minimal doctor verifies the PR branch before editing" "$_min_doctor_doc" \
+    '`git -C "$WT" branch --show-current` must equal the PR'"'"'s `headRefName`, else stop (`failed` / `handback_failed`)'
+# shellcheck disable=SC2016
+assert_contains "minimal doctor carries the absolute worktree path across tool calls" "$_min_doctor_doc" \
+    'Tool calls are fresh shells: write the absolute `WT` literally.'
+# shellcheck disable=SC2016
+assert_contains "minimal doctor prints the pushed SHA from the worktree and stops on failure" "$_min_doctor_doc" \
+    'print `git -C <WT> rev-parse HEAD` (failed: stop, `failed` / `handback_failed`)'
+assert_contains "minimal doctor hands back the printed SHA, not the cwd's" "$_min_doctor_doc" \
+    'forge doctor-handback <PR> --expected-head-sha <SHA>`'
+if [[ "$_min_doctor_doc" == *'rev-parse HEAD)'* ]]; then
+    FAIL=$((FAIL + 1))
+    echo "  FAIL: minimal doctor resolves the handback SHA inside the handback call (#17352)" >&2
+else
+    PASS=$((PASS + 1))
+    echo "  PASS: minimal doctor never resolves the handback SHA inside the handback call"
+fi
+assert_contains "minimal doctor treats handback exits 0 and 10 as the success path" "$_min_doctor_doc" \
+    '(`0`/`10` -> `verdict` / `fixed`;'
+assert_contains "minimal doctor reports handback exit 12 as failed head_moved" "$_min_doctor_doc" \
+    '`12` -> `failed` / `head_moved`;'
+assert_contains "minimal doctor reports every other handback exit as failed handback_failed" "$_min_doctor_doc" \
+    'else `failed` / `handback_failed`)'
+if [[ "$_min_doctor_doc" == *'forge doctor-handback <PR>'*'Release PR lease on every path before the outcome line: `loom-daemon lease pr release <PR> --role doctor'*'LOOM_STEP_OUTCOME role=doctor'* ]]; then
+    PASS=$((PASS + 1))
+    echo "  PASS: minimal doctor releases the PR lease on every path, before the outcome line"
+else
+    FAIL=$((FAIL + 1))
+    echo "  FAIL: minimal doctor must release the PR lease before reporting the outcome" >&2
+fi
+_doctor_bytes="$(printf '%s' "$_min_doctor_doc" | LC_ALL=C wc -c)"
+if (( _doctor_bytes > 0 && _doctor_bytes < 3500 )); then
+    PASS=$((PASS + 1))
+    printf '  PASS: minimal doctor expanded prompt is %d B, under the 3,500 B budget\n' "$_doctor_bytes"
+else
+    FAIL=$((FAIL + 1))
+    printf '  FAIL: minimal doctor expanded prompt is %s B; the budget (headers included) is 3,500 B\n' "$_doctor_bytes" >&2
+fi
+
+# The pin command against a stub helper: the path is the helper's LAST stdout line, kept
+# whole, and a helper failure is not masked by `tail -n 1`.
+PIN_REPO="$TMP_ROOT/doctor-pin-repo"
+mkdir -p "$PIN_REPO/.loom/scripts"
+cat >"$PIN_REPO/.loom/scripts/pr-worktree.sh" <<'SH'
+#!/usr/bin/env bash
+echo "info: Creating PR worktree for PR #$1..."
+echo "ok: PR worktree ready"
+echo "$PIN_LAST_LINE"
+exit "${PIN_EXIT:-0}"
+SH
+chmod +x "$PIN_REPO/.loom/scripts/pr-worktree.sh"
+# shellcheck disable=SC2016
+DOCTOR_PIN_CMD="$(sed -n 's/.*`\(WT="[^`]*\)`.*/\1/p' "$DOCTOR_MD" | sed 's/<PR>/7/g')"
+# A fresh shell without this suite's `set -o pipefail`, like an agent's tool call: the
+# command itself must bring `pipefail`, or `tail` masks the helper's failure.
+# shellcheck disable=SC2016
+PIN_RUNNER='set +o pipefail; cd "$1" && eval "$2" && printf "PINNED=%s\n" "$WT"'
+doctor_pin() (
+    bash -c "$PIN_RUNNER" _ "$PIN_REPO" "$DOCTOR_PIN_CMD"
+)
+set +e
+PIN_OK="$(PIN_LAST_LINE="$TMP_ROOT/pr wt with spaces" PIN_EXIT=0 doctor_pin)"
+RC_PIN_OK=$?
+PIN_LAST_LINE="Reuse the existing worktree directly instead: cd '$TMP_ROOT/issue-7'" PIN_EXIT=1 doctor_pin >/dev/null
+RC_PIN_FAIL=$?
+set -e
+# shellcheck disable=SC2016
+assert_eq "doctor pin command is read from the contract" "$DOCTOR_PIN_CMD" \
+    'WT="$(set -o pipefail; ./.loom/scripts/pr-worktree.sh 7 | tail -n 1)"'
+assert_eq "doctor pin exits 0 when the helper succeeds" "$RC_PIN_OK" "0"
+assert_eq "doctor pin takes the path from the helper's last stdout line" "$PIN_OK" "PINNED=$TMP_ROOT/pr wt with spaces"
+assert_eq "doctor pin keeps a failed helper's exit status" "$RC_PIN_FAIL" "1"
+
+# The handback command, run from the PRIMARY checkout while the PR worktree sits at
+# another HEAD: the SHA it passes is the PR worktree's.
+SHA_REPO="$TMP_ROOT/doctor-sha-repo"
+SHA_WT="$SHA_REPO/.loom/worktrees/pr-8"
+mkdir -p "$SHA_REPO"
+git -C "$SHA_REPO" init -q -b main
+git -C "$SHA_REPO" config user.email "ci@loom.test"
+git -C "$SHA_REPO" config user.name "Loom CI"
+printf 'base\n' >"$SHA_REPO/README.md"
+git -C "$SHA_REPO" add README.md
+git -C "$SHA_REPO" -c commit.gpgsign=false commit -q -m "base"
+git -C "$SHA_REPO" worktree add -q -b feature/issue-8 "$SHA_WT"
+printf 'fix\n' >"$SHA_WT/fix.txt"
+git -C "$SHA_WT" add fix.txt
+git -C "$SHA_WT" -c commit.gpgsign=false commit -q -m "fix"
+git -C "$SHA_REPO" -c commit.gpgsign=false commit -q --allow-empty -m "main moved on"
+SHA_MAIN="$(git -C "$SHA_REPO" rev-parse HEAD)"
+SHA_PR="$(git -C "$SHA_WT" rev-parse HEAD)"
+STUB_BIN="$TMP_ROOT/doctor-stub-bin"
+mkdir -p "$STUB_BIN"
+cat >"$STUB_BIN/loom-daemon" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"${LOOM_STUB_ARGS:?}"
+SH
+chmod +x "$STUB_BIN/loom-daemon"
+# Three independent shells, as three tool calls: (1) the pin command prints the worktree
+# path, (2) the SHA command runs with that absolute path written literally, (3) the
+# handback command carries the printed SHA literally, from the primary checkout.
+# shellcheck disable=SC2016
+DOCTOR_SHA_CMD="$(sed -n 's/.*`\(git -C <WT> rev-parse HEAD\)`.*/\1/p' "$DOCTOR_MD")"
+# shellcheck disable=SC2016
+DOCTOR_HB_CMD="$(sed -n 's/.*`\(loom-daemon forge doctor-handback <PR> [^`]*\)`.*/\1/p' "$DOCTOR_MD" | sed 's/<PR>/8/g')"
+HB_ARGS="$TMP_ROOT/handback.args"
+SHA_OUT="$(cd "$SHA_REPO" && env -i PATH="$PATH" bash -c "${DOCTOR_SHA_CMD//<WT>/\"\$1\"}" _ "$SHA_WT")"
+set +e
+(
+    cd "$SHA_REPO" || exit 1
+    env -i PATH="$STUB_BIN:$PATH" LOOM_STUB_ARGS="$HB_ARGS" bash -c "${DOCTOR_HB_CMD//<SHA>/$SHA_OUT}"
+)
+RC_HB=$?
+set -e
+# shellcheck disable=SC2016
+assert_eq "doctor SHA command is read from the contract" "$DOCTOR_SHA_CMD" 'git -C <WT> rev-parse HEAD'
+assert_eq "doctor handback command is read from the contract" "$DOCTOR_HB_CMD" \
+    'loom-daemon forge doctor-handback 8 --expected-head-sha <SHA>'
+if [[ -n "$SHA_PR" && "$SHA_PR" != "$SHA_MAIN" ]]; then
+    PASS=$((PASS + 1))
+    echo "  PASS: fixture separates the primary checkout's HEAD from the PR worktree's"
+else
+    FAIL=$((FAIL + 1))
+    echo "  FAIL: fixture HEADs are equal (primary=$SHA_MAIN pr=$SHA_PR); it proves nothing" >&2
+fi
+assert_eq "SHA command printed from the PR worktree is the PR head" "$SHA_OUT" "$SHA_PR"
+assert_eq "handback command run from the primary checkout exits 0" "$RC_HB" "0"
+assert_eq "handback passes --expected-head-sha" "$(tail -n 2 "$HB_ARGS" | head -n 1)" "--expected-head-sha"
+assert_eq "handback passes the PR worktree's HEAD, not the primary checkout's" "$(tail -n 1 "$HB_ARGS")" "$SHA_PR"
+# A missing or wrong path makes the SHA command fail or print nothing useful: it must
+# not fall back to the cwd (the primary checkout).
+set +e
+SHA_BAD="$(cd "$SHA_REPO" && env -i PATH="$PATH" bash -c "${DOCTOR_SHA_CMD//<WT>/\"\$1\"}" _ "$SHA_REPO/.loom/worktrees/missing" 2>/dev/null)"
+RC_BAD=$?
+set -e
+assert_eq "SHA command fails for a path that is not the worktree" "$RC_BAD" "128"
+assert_eq "SHA command prints nothing for a path that is not the worktree" "$SHA_BAD" ""
+
+# The branch check: attached to the PR branch passes, a detached review-only checkout
+# (the helper's primary-holds-the-branch case) does not.
+# shellcheck disable=SC2016
+DOCTOR_BR_CMD="$(sed -n 's/.*`\(git -C "$WT" branch --show-current\)`.*/\1/p' "$DOCTOR_MD")"
+SHA_DET="$SHA_REPO/.loom/worktrees/pr-9-detached"
+git -C "$SHA_REPO" worktree add -q --detach "$SHA_DET" "$SHA_PR"
+BR_OK="$(WT="$SHA_WT" bash -c "$DOCTOR_BR_CMD")"
+BR_DET="$(WT="$SHA_DET" bash -c "$DOCTOR_BR_CMD")"
+assert_eq "branch check names the PR branch in the managed worktree" "$BR_OK" "feature/issue-8"
+assert_eq "branch check is empty for a detached review-only worktree" "$BR_DET" ""
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [[ "$FAIL" -eq 0 ]]
