@@ -1,8 +1,7 @@
 -- Standing build/CI retro queries (#8826, phase 3 of the build/CI-in-SigNoz set).
 --
--- These answer the standing questions over what `loom-daemon ci-telemetry`
--- (#8824 runs/jobs, #8825 job logs) delivers to SigNoz through the neutral
--- gateway: what took long and where it went slow, whether build time is
+-- These answer the standing questions over the CI telemetry (#8824 runs/jobs,
+-- #8825 job logs) in SigNoz: what took long and where it went slow, whether build time is
 -- trending up, which job regressed and since when, and which runs failed and
 -- why. Policy and pipeline: ../../docs/ci-observability.md.
 --
@@ -102,9 +101,9 @@
 --   top           row cap for the ranked sections 2, 4, 6-7, 10-17
 
 -- 0. Preflight: which CI series and record kinds actually exist. An empty
---    result here means capture is not flowing (poller disabled, exporter not
---    configured, or gateway not forwarding), NOT that CI was idle — check
---    `loom-daemon ci-telemetry status` before reading any section below.
+--    result here means capture is not flowing, NOT that CI was idle — check
+--    that the github-events stream is still delivering before reading any
+--    section below.
 SELECT metric_name, type, temporality, uniqExact(fingerprint) AS series
 FROM signoz_metrics.time_series_v4
 WHERE metric_name LIKE 'loom.ci.%'
@@ -306,8 +305,7 @@ LIMIT {top:UInt32};
 -- 5. Failed run -> logs. Every failed/timed-out run since `since`, each of its
 --    non-successful jobs, and how much of that job's log was captured
 --    (`chunks_present` of `chunk_count`; 0 of 0 means no `ci.job.log` arrived —
---    log capture disabled, the repo log-excluded, or the download still
---    pending/failed per `ci-telemetry status`, never "the log was empty").
+--    or no producer capturing logs, never "the log was empty").
 --    `logs_explorer_filter` is the exact Logs Explorer query for that job's log;
 --    order the result by `loom.ci.chunk_index` ascending to reconstruct it.
 --    Logs-backed: 7 days.

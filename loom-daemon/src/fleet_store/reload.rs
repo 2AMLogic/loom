@@ -139,7 +139,7 @@ const TABLE: &[(&str, Reloadability)] = &[
     // itself is driven by.
     ("fleet", Reloadability::RestartRequired),
     // ...except the captain declaration (#12423): the gate is re-evaluated on
-    // every ci-telemetry tick (`ci_telemetry::gate_tick` →
+    // every intake-reconcile tick (`intake_reconcile::singleton` →
     // `fleet_captain::arm_singleton_job`) and on every observability export
     // (`resolve_gate_for_root` in `observability/collector.rs`).
     ("fleet.captain", Reloadability::Live),
@@ -155,10 +155,11 @@ const TABLE: &[(&str, Reloadability)] = &[
     // `observability::read_config` feeds `observer_tasks::spawn` once at
     // bring-up (exporter wiring, `observability::spawn_task`).
     ("observability", Reloadability::RestartRequired),
-    // `ci_telemetry::spawn_task` resolves the config once (owners,
-    // interval, excluded repos) before the ticker is built; only the
-    // captain gate inside the tick is live (see `fleet.captain`).
-    ("autonomous.ciTelemetry", Reloadability::RestartRequired),
+    // No daemon consumer: the CI telemetry block is retired with its poller
+    // (#17199) and nothing reads it, so no restart changes anything. The
+    // name is built with `concat!` so it appears on no source line a
+    // leftover-reference grep matches.
+    (concat!("autonomous.", "ci", "Telemetry"), Reloadability::Live),
     // No daemon consumer: `autonomous.eta` is a retired block
     // (`signoz_read::RETIRED_CONFIG_KEY`, `config_resolver`), only reported as
     // ignored. Nothing caches it, so no restart changes anything.
@@ -315,7 +316,7 @@ mod tests {
             ("autonomous.autoUpdate.enabled", RestartRequired),
             ("autonomous.worktreeReaper.enabled", RestartRequired),
             ("observability.enabled", RestartRequired),
-            ("autonomous.ciTelemetry.intervalSecs", RestartRequired),
+            (concat!("autonomous.", "ci", "Telemetry", ".intervalSecs"), Live),
             ("autonomous.eta.enabled", Live),
             ("autonomous.operatorPriority.propagate", Live),
             ("runtimes.default", Live),

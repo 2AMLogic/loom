@@ -179,7 +179,7 @@ fn failure_headers_beat_contradictory_full_rate_limit_body() {
         response_head: Some(EXHAUSTED_CORE_HEAD.to_owned()),
         ..installation_ctx()
     };
-    let r = report_failure(&h, PRIMARY_REST, "ci_telemetry", ctx, t(0));
+    let r = report_failure(&h, PRIMARY_REST, "fleet_store", ctx, t(0));
     assert_eq!(until_of(r), t(1500), "X-RateLimit-Reset of the failing response");
     assert_eq!(probe.calls(), 0, "authoritative headers need no probe");
 }
