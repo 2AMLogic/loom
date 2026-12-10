@@ -153,6 +153,9 @@ impl GuideCommand {
         match self {
             Self::WorkPlanReceipt(cmd) => cmd.run(),
             Self::WorkPlanSplice(args) => {
+                // Invalidate before the fallible read: a failed stdin read
+                // must not leave the previous tick's `written` visible.
+                reset_receipt(&args.wt.docs_worktree)?;
                 let mut body = String::new();
                 std::io::stdin()
                     .read_to_string(&mut body)
@@ -197,6 +200,9 @@ fn receipt_path(docs_worktree: &Path) -> PathBuf {
 /// written and carries the hash the #15220 gate recomputes, so only the
 /// write itself can establish it — see [`splice_file`].
 pub(crate) fn record_receipt(docs_worktree: &Path, outcome: &str, render_hash: &str) -> Result<()> {
+    if outcome.contains(['\r', '\n']) || render_hash.contains(['\r', '\n']) {
+        bail!("receipt fields must not contain CR or LF; the existing receipt was left untouched");
+    }
     if outcome == WRITTEN {
         bail!(
             "outcome '{WRITTEN}' cannot be recorded by hand and the existing receipt was left \
@@ -332,13 +338,24 @@ pub(crate) fn splice_file(docs_worktree: &Path, body: &str) -> Result<String> {
 /// Interior blank lines are kept, and the stamp is the only part two
 /// renders of one body differ in, so they hash alike.
 pub(crate) fn written_render_hash(plan: &str) -> Result<String> {
-    let PlanRegion::Present(lines) = extract_plan_region(plan) else {
+    // Judge's shell extraction splits on LF only and keeps any CR, so do the
+    // same: CRLF marker lines are not markers and a CR in a body line is hashed.
+    let mut lf_text = String::with_capacity(plan.len());
+    for line in plan.split('\n') {
+        // `extract_plan_region` splits with `str::lines`, which drops a CR;
+        // escape it so it survives and CRLF markers stop matching.
+        lf_text.push_str(&line.replace('\r', "\u{1}CR\u{1}"));
+        lf_text.push('\n');
+    }
+    let PlanRegion::Present(lines) = extract_plan_region(&lf_text) else {
         bail!(
             "cannot derive the {PLAN_FILE} render hash: its `guide:plan-body` markers are \
              missing, duplicated, unordered or not alone on their lines"
         );
     };
-    let mut body = strip_plan_stamp(&lines).join("\n");
+    let mut body = strip_plan_stamp(&lines)
+        .join("\n")
+        .replace("\u{1}CR\u{1}", "\r");
     body.push('\n');
     let mut digest = hex::encode(Sha256::digest(body.as_bytes()));
     digest.truncate(RENDER_HASH_LEN);

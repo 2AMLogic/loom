@@ -411,3 +411,38 @@ fn record_refuses_a_caller_supplied_written_receipt() {
     record_receipt(dir.path(), "current", &stamped).unwrap();
     assert_eq!(read_field(dir.path(), "receipt").unwrap().as_deref(), Some("current"));
 }
+
+#[test]
+fn record_refuses_line_endings_in_either_field_and_keeps_the_genuine_receipt() {
+    let dir = wt();
+    fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
+    let derived = splice_file(dir.path(), "body\n").unwrap();
+    for (outcome, hash) in [
+        ("current\n", "abc"),
+        ("current\r", "abc"),
+        ("written\n", "abc"),
+        ("current", "abc\ndef"),
+        ("current", "abc\r"),
+    ] {
+        assert!(record_receipt(dir.path(), outcome, hash).is_err(), "{outcome:?} {hash:?}");
+        assert_eq!(read_field(dir.path(), "receipt").unwrap().as_deref(), Some(WRITTEN));
+        assert_eq!(
+            read_field(dir.path(), "render_hash").unwrap().as_deref(),
+            Some(derived.as_str())
+        );
+    }
+}
+
+#[test]
+fn written_render_hash_keeps_a_body_cr_and_refuses_crlf_markers() {
+    // Judge's shell hash splits on LF only: a CR inside a body line is hashed.
+    let lf = splice_text(MARKED_PLAN, "A\r\nB\n").unwrap();
+    let got = written_render_hash(&lf).unwrap();
+    let mut want = hex::encode(Sha256::digest(b"A\r\nB\n"));
+    want.truncate(RENDER_HASH_LEN);
+    assert_eq!(got, want);
+
+    // CRLF marker lines are not markers to Judge's extractor.
+    let crlf = lf.replace('\n', "\r\n");
+    assert!(written_render_hash(&crlf).is_err());
+}
