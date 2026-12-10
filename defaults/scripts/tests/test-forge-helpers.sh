@@ -974,7 +974,11 @@ GH_MERGE_ARGS_FILE=$(mktemp)
 cat > "$GH_MERGE_STUB_DIR/gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$GH_MERGE_ARGS_FILE"
-echo '{"merged":true}'
+if [[ "$*" == "api repos/owner/repo/pulls/42" ]]; then
+  printf '%s\n' "${GH_BRANCH_SNAPSHOT:?}"
+else
+  echo '{"merged":true}'
+fi
 exit 0
 STUB
 chmod +x "$GH_MERGE_STUB_DIR/gh"
@@ -1019,6 +1023,32 @@ for head_repo in foreign/fork ""; do
     pass "declined an unmanaged or unknown head repository ($head_repo)"
   fi
   assert_not_contains "$(cat "$GH_MERGE_ARGS_FILE")" "update-branch" "no update for head repo '$head_repo'"
+done
+
+test_github_update_branch() {
+  : > "$GH_MERGE_ARGS_FILE"
+  GH_BRANCH_SNAPSHOT="$1" GH_MERGE_ARGS_FILE="$GH_MERGE_ARGS_FILE" PATH="$GH_MERGE_STUB_DIR:$PATH" \
+    forge_update_branch owner/repo 42
+}
+
+snapshot=$(jq -nc --arg sha "$gated_sha" '{head:{repo:{full_name:"Owner/Repo"},sha:$sha}}')
+if test_github_update_branch "$snapshot" >/dev/null; then
+  pass "forge_update_branch (GitHub) accepts the two-argument call"
+else
+  fail "forge_update_branch (GitHub) refused the two-argument call"
+fi
+pr_read="api repos/owner/repo/pulls/42"
+assert_eq "$pr_read
+$pr_read/update-branch -X PUT -f expected_head_sha=$gated_sha" "$(cat "$GH_MERGE_ARGS_FILE")" \
+  "forge_update_branch (GitHub) reads once and sends one PUT pinned to that snapshot"
+
+for invalid_head in 'del(.head.sha)' 'del(.head.repo)' '.head.repo.full_name = "foreign/fork"'; do
+  if test_github_update_branch "$(jq -c "$invalid_head" <<<"$snapshot")" >/dev/null 2>&1; then
+    fail "forge_update_branch (GitHub) accepted $invalid_head"
+  else
+    pass "forge_update_branch (GitHub) declined $invalid_head"
+  fi
+  assert_not_contains "$(cat "$GH_MERGE_ARGS_FILE")" "update-branch" "no PUT for $invalid_head"
 done
 
 rm -rf "$GH_MERGE_STUB_DIR"; rm -f "$GH_MERGE_ARGS_FILE"

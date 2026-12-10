@@ -441,19 +441,25 @@ forge_merge_pr() {
   fi
 }
 
-# Update a Gitea PR branch for sweep overlap revalidation.
-# Usage: forge_update_branch NWO PR_NUMBER (GitHub uses gh pr update-branch).
+# Update a PR branch from its base for sweep overlap revalidation.
+# Usage: forge_update_branch NWO PR_NUMBER
 forge_update_branch() {
-  local nwo="$1" pr_number="$2" head head_lc nwo_lc
-  if [[ "$FORGE_TYPE" != gitea ]]; then
-    echo "Use gh pr update-branch for GitHub." >&2
+  local nwo="$1" pr_number="$2" snapshot head sha head_lc nwo_lc
+  if [[ "$FORGE_TYPE" != gitea && "$FORGE_TYPE" != github ]]; then
+    echo "Unsupported forge for branch update: $FORGE_TYPE" >&2
     return 1
   fi
   nwo="$(loom_write_repo "$nwo")" || return 1
-  if ! head="$(forge_get_pr_nocache "$nwo" "$pr_number" | jq -er '.head.repo.full_name | strings')" ||
+  snapshot="$(forge_get_pr_nocache "$nwo" "$pr_number")" || return 1
+  if ! head="$(jq -er '.head.repo.full_name | strings' <<<"$snapshot")" ||
      [[ ! "$head" =~ ^[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]]; then
     echo "Cannot establish which repository owns the head of $nwo#$pr_number." >&2
     return 1
+  fi
+  if [[ "$FORGE_TYPE" == github ]]; then
+    sha="$(jq -r '.head.sha | strings' <<<"$snapshot")" || return 1
+    forge_update_branch_pinned "$nwo" "$pr_number" "$head" "$sha"
+    return $?
   fi
   head_lc="$(printf '%s' "$head" | tr '[:upper:]' '[:lower:]')"
   nwo_lc="$(printf '%s' "$nwo" | tr '[:upper:]' '[:lower:]')"
@@ -464,9 +470,9 @@ forge_update_branch() {
   gitea_api POST "repos/$FORGE_OWNER/$FORGE_REPO/pulls/$pr_number/update"
 }
 
-# Automatic strict-base recovery (#17231). The endpoint belongs to the base,
-# but its write targets the head, which can belong to a different repository.
-# Use a distinct helper so older installed files cannot silently drop the pin.
+# Update a GitHub PR at the caller's expected SHA. Strict-base recovery
+# passes its original gated head here directly. A distinct helper means
+# older installed files cannot silently drop that pin (#17231).
 forge_update_branch_pinned() {
   local base="${1:-}" pr="${2:-}" head="${3:-}" sha="${4:-}" head_lc base_lc
   if [[ "$FORGE_TYPE" != github || -z "$base" || -z "$head" || ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
