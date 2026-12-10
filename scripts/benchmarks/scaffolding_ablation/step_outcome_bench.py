@@ -232,19 +232,27 @@ def handle_pr_worktree_sh(st: dict, argv: list[str]) -> int:
             print(rc.stderr, file=sys.stderr)
             return 1
     save_state(st)
+    # Mirror the real helper: colored info lines precede the path, which is the last stdout line.
+    print(f"\033[0;34mℹ PR worktree ready for PR #{pr_num}\033[0m")
+    print(f"\033[0;32m✓ PR worktree ready at {wt_dir}\033[0m")
     print(str(wt_dir))
     return 0
 
 
 def handle_post_verdict_sh(st: dict, argv: list[str]) -> int:
     record_call(st, "post-verdict.sh", argv)
+    # Mirror the real arg parser: unknown flags (e.g. --label) exit 2 before any write.
+    for a in argv:
+        if a.startswith("-") and a not in ("--body-file", "-F", "--body", "-b", "--reviews-reconciled", "--overrules-prior", "--repo", "-R"):
+            print(f"post-verdict.sh: unknown argument: {a}", file=sys.stderr)
+            return 2
     pos = [a for a in argv if not a.startswith("-")]
     # Strip option values from positional scan
     clean_pos = []
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a in ("--body-file", "-F", "--body", "-b", "--label", "-l", "--reviews-reconciled", "--overrules-prior", "--repo", "-R"):
+        if a in ("--body-file", "-F", "--body", "-b", "--reviews-reconciled", "--overrules-prior", "--repo", "-R"):
             i += 2
             continue
         if a.startswith("-"):
@@ -282,10 +290,6 @@ def handle_post_verdict_sh(st: dict, argv: list[str]) -> int:
         lbs.append("loom:pr")
     else:
         lbs.append("loom:changes-requested")
-    for extra in parse_opt(argv, "--label", "-l"):
-        for el in extra.split(","):
-            if el.strip() and el.strip() not in lbs:
-                lbs.append(el.strip())
     it["labels"] = lbs
     it["verdict_posted"] = {"verdict": verdict, "sha": live_sha, "body": body}
     save_state(st)
