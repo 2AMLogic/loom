@@ -689,4 +689,252 @@ mod tests {
         assert_eq!(issue_promo.class, OutcomeClass::Verdict);
         assert_eq!(issue_promo.reason, "promoted");
     }
+
+    /// #17352: three Doctor passes handed back at `$(git rev-parse HEAD)` of the
+    /// handback call's own directory — the primary checkout — so the verb
+    /// answered `HEAD-MOVED` at a head they had pushed, released `loom:treating`
+    /// and left the review-failure labels on. The contract pins the PR worktree,
+    /// reads the SHA through it and maps the verb's real exit codes.
+    #[test]
+    fn minimal_doctor_contract_hands_back_the_pr_worktree_head() {
+        use crate::doctor_handback::{self as handback, Outcome};
+        use crate::test_git_helpers as git;
+        use std::process::Command;
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let text =
+            std::fs::read_to_string(repo_root.join("defaults/roles/minimal/doctor.md")).unwrap();
+
+        // Worktree path: the pin command takes the helper's last stdout line, and
+        // `pipefail` keeps a failed helper's exit status (a bare `| tail` would
+        // report `tail`'s 0). A failed helper names the branch's existing worktree.
+        let pin = text
+            .split('`')
+            .find(|span| span.starts_with("WT=\"$("))
+            .unwrap_or_else(|| panic!("doctor.md must pin the PR worktree: {text}"));
+        assert_eq!(
+            pin, "WT=\"$(set -o pipefail; ./.loom/scripts/pr-worktree.sh <PR> | tail -n 1)\"",
+            "doctor.md must take the PR worktree path from pr-worktree.sh's last stdout line, \
+             failures kept (#17352)"
+        );
+        assert!(
+            repo_root.join("defaults/scripts/pr-worktree.sh").is_file(),
+            "doctor.md names a pr-worktree.sh that does not exist"
+        );
+        for (needle, why) in [
+            ("Exit `1`: reuse only the branch holder it names.", "reuse only a named holder"),
+            (
+                "`git -C \"$WT\" branch --show-current` must equal the PR's `headRefName`, \
+                 else stop (`failed` / `handback_failed`)",
+                "verify the PR branch before editing",
+            ),
+            (
+                "Tool calls are fresh shells: write the absolute `WT` literally.",
+                "carry the absolute path across tool calls",
+            ),
+            (
+                "print `git -C <WT> rev-parse HEAD` (failed: stop, `failed` / `handback_failed`)",
+                "print the pushed SHA and stop on failure",
+            ),
+        ] {
+            assert!(text.contains(needle), "doctor.md must {why} (#17352)");
+        }
+
+        // SHA: a literal printed from the worktree, never resolved in the handback call.
+        let handback_line = text
+            .lines()
+            .find(|line| line.contains("forge doctor-handback <PR>"))
+            .unwrap_or_else(|| panic!("doctor.md must hand back through forge doctor-handback"));
+        assert!(
+            handback_line.contains("forge doctor-handback <PR> --expected-head-sha <SHA>`"),
+            "doctor.md must hand back a literal SHA (#17352): {handback_line}"
+        );
+        assert!(
+            !text.contains("rev-parse HEAD)"),
+            "doctor.md must not resolve the handback SHA inside the handback call (#17352)"
+        );
+
+        // Run from the primary checkout, the contract's SHA argument still names
+        // the PR worktree's HEAD.
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = tmp.path().join("primary");
+        std::fs::create_dir_all(&primary).unwrap();
+        git::run(&primary, &["init", "-q", "-b", "main"]);
+        git::commit_file(&primary, "README.md", "base\n", "base");
+        let pr_wt = tmp.path().join("pr-8");
+        git::run(
+            &primary,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature/issue-8",
+                pr_wt.to_str().unwrap(),
+            ],
+        );
+        let pr_head = git::commit_file(&pr_wt, "fix.txt", "fix\n", "fix");
+        let main_head = git::commit_file(&primary, "README.md", "moved on\n", "main moved on");
+        assert_ne!(pr_head, main_head, "the fixture must give the two checkouts different HEADs");
+        // Independent processes, as separate tool calls: the SHA command with the
+        // absolute path written literally, run from the primary checkout.
+        let sha_cmd = text
+            .split('`')
+            .find(|span| span.starts_with("git -C <WT> rev-parse HEAD"))
+            .expect("doctor.md names the SHA command")
+            .replace("<WT>", &format!("'{}'", pr_wt.display()));
+        let out = Command::new("sh")
+            .args(["-c", &sha_cmd])
+            .current_dir(&primary)
+            .output()
+            .expect("sh must spawn");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            pr_head,
+            "the printed SHA must be the PR worktree's HEAD from any cwd"
+        );
+        // A path that is not the worktree fails and prints nothing, never the cwd's HEAD.
+        let bad = Command::new("sh")
+            .args([
+                "-c",
+                &sha_cmd.replace(pr_wt.to_str().unwrap(), "/nonexistent-wt"),
+            ])
+            .current_dir(&primary)
+            .output()
+            .expect("sh must spawn");
+        assert!(
+            !bad.status.success() && bad.stdout.is_empty(),
+            "a wrong worktree path must not fall back to the cwd"
+        );
+        // Branch check: attached passes, a detached review-only checkout is empty.
+        let detached = tmp.path().join("pr-8-detached");
+        git::run(
+            &primary,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                detached.to_str().unwrap(),
+                &pr_head,
+            ],
+        );
+        let branch_of = |wt: &Path| {
+            let out = Command::new("git")
+                .args(["-C", wt.to_str().unwrap(), "branch", "--show-current"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(branch_of(&pr_wt), "feature/issue-8");
+        assert_eq!(branch_of(&detached), "", "a detached worktree must fail the branch check");
+
+        // Exit mapping, read from the contract and applied to every exit the verb
+        // can render: `0`/`10` are the success path, `12` reports `head_moved`,
+        // and `else` stays the catch-all after them.
+        let table = handback_line
+            .strip_suffix(").")
+            .and_then(|rest| rest.rfind("(`"))
+            .map(|at| &handback_line[at + 1..handback_line.len() - 2])
+            .unwrap_or_else(|| panic!("doctor.md must map the handback exits: {handback_line}"));
+        // One rule is `` `0`/`10` -> `verdict` / `fixed` ``; the last starts with
+        // `else` and has no arrow.
+        fn rule(text: &str) -> Option<(&str, &str)> {
+            text.split_once(" -> ")
+                .or_else(|| text.strip_prefix("else ").map(|outcome| ("else", outcome)))
+        }
+        let prescribed = |exit: i32| {
+            table
+                .split("; ")
+                .filter_map(rule)
+                .find(|&(exits, _)| {
+                    exits == "else"
+                        || exits
+                            .split('/')
+                            .any(|code| code.trim_matches('`') == exit.to_string())
+                })
+                .map(|(_, outcome)| outcome.to_string())
+                .unwrap_or_else(|| panic!("no rule maps handback exit {exit}: {table}"))
+        };
+        let cases = [
+            (Outcome::HandedBack, "verdict", "fixed"),
+            (Outcome::HeldReview, "verdict", "fixed"),
+            (Outcome::NoHeldReview, "verdict", "fixed"),
+            (Outcome::AlreadyAdvanced(Vec::new()), "verdict", "fixed"),
+            (Outcome::HeadMoved(String::new()), "failed", "head_moved"),
+            (Outcome::ClaimLost, "failed", "handback_failed"),
+            (Outcome::Raced(Vec::new()), "failed", "handback_failed"),
+            (Outcome::Failed(String::new()), "failed", "handback_failed"),
+        ];
+        for (outcome, want_class, want_reason) in cases {
+            let exit = outcome.render().1;
+            assert_eq!(
+                prescribed(exit),
+                format!("`{want_class}` / `{want_reason}`"),
+                "handback exit {exit} ({outcome:?})"
+            );
+            let line = format!(
+                "LOOM_STEP_OUTCOME role=doctor target=4242 class={want_class} reason={want_reason}"
+            );
+            assert!(
+                parse_outcome_line(&line, StepRole::Doctor, 4242).is_some(),
+                "{line} must parse"
+            );
+        }
+        assert_eq!(
+            (
+                Outcome::HandedBack.render().1,
+                Outcome::AlreadyAdvanced(Vec::new()).render().1,
+                Outcome::HeadMoved(String::new()).render().1,
+                handback::EXIT_ALREADY_ADVANCED,
+                handback::EXIT_HEAD_MOVED,
+            ),
+            (0, 10, 12, 10, 12),
+            "the contract names the verb's real exit codes"
+        );
+
+        // The PR lease is released after the handback, on every path, before the
+        // outcome line.
+        let handback_at = text.find("forge doctor-handback <PR>").unwrap();
+        let release_at = text
+            .find("loom-daemon lease pr release <PR> --role doctor")
+            .unwrap();
+        let outcome_at = text.find("LOOM_STEP_OUTCOME role=doctor").unwrap();
+        assert!(
+            handback_at < release_at && release_at < outcome_at,
+            "doctor.md must release the PR lease before reporting the outcome (#17352)"
+        );
+        assert!(
+            text.contains("Release PR lease on every path before the outcome line"),
+            "doctor.md must release the PR lease on every handback path (#17352)"
+        );
+
+        // The fully expanded prompt, invocation and time-budget headers included,
+        // for a five-digit target and both timestamps.
+        let expanded = expand_adapter_role_prompt(
+            repo_root,
+            "/loom:doctor 17346",
+            "minimal",
+            Some("2026-12-10T10:00:00Z"),
+            Some("1800"),
+            Some("2026-12-10T10:30:00Z"),
+        );
+        assert!(
+            expanded.starts_with(concat!(
+                "This session was invoked as `/loom:doctor 17346`, with the argument `17346`.\n",
+                "Time budget: 1800s hard timeout (started 2026-12-10T10:00:00Z, ",
+                "deadline 2026-12-10T10:30:00Z)."
+            )),
+            "the measured prompt must be the fully expanded one, headers included"
+        );
+        assert!(
+            expanded.len() < 3_500,
+            "the expanded minimal Doctor prompt is {} bytes; the budget, headers included, \
+             is 3,500 (#17352)",
+            expanded.len()
+        );
+    }
 }
