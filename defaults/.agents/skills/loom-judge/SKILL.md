@@ -1048,13 +1048,36 @@ The issue can change after the Builder claimed it (2AMLogic/2am, 2026-10-08: a P
 For each declaration outside Markdown code, set `ISSUE_NUMBER` to its number. Set `ISSUE_REPO` to the PR repository for `#N`, or to the named repository for `OWNER/REPO#N`. Read the requirements in the trusted listing and compare them with the implementation. Use a `PRIOR_SPEC` only from a verdict for this same repository and issue number.
 
 ```bash
+# spec_reconcile [prior-spec-line]   (#10862)
+# stdin: `loom-daemon forge trusted-comments --fetch "$ISSUE_NUMBER" --repo "$ISSUE_REPO" --with-body` (REST listing;
+# the issue itself is the one item without `issue_url`, and survives only if trusted).
+# Prints `spec=<16 hex of whitespace-normalized body> comments=<id>@<updated_at>,...`
+# then a `baseline:` line. Pass a `spec=... comments=...` line from an earlier
+# verdict to compare; with none, it says so rather than reconstructing a diff.
+spec_reconcile() {
+    local prior="${1:-}" listing body ids cur
+    listing=$(cat)
+    body=$(printf '%s' "$listing" | jq -r '[.[] | select(has("issue_url") | not)][0].body // "<untrusted-or-absent>"' |
+        tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')
+    ids=$(printf '%s' "$listing" | jq -r '[.[] | select(has("issue_url")) | "\(.id)@\(.updated_at)"] | sort | join(",")')
+    cur="spec=$(printf '%s' "$body" | sha256sum | cut -c1-16) comments=$ids"
+    echo "$cur"
+    if [ -z "$prior" ]; then
+        echo "baseline: none - no earlier spec baseline available; reviewed against current requirements"
+    elif [ "$prior" = "$cur" ]; then
+        echo "baseline: unchanged since $prior"
+    else
+        echo "baseline: CHANGED since [$prior] - reconcile the differences with the PR scope before approving"
+    fi
+}
+
 set -o pipefail
 ISSUE_HASH_N=$(gh api "repos/$ISSUE_REPO/issues/$ISSUE_NUMBER" --jq .body | sha256sum | cut -d' ' -f1) || exit 1
 ISSUE_LISTING=$(loom-daemon forge trusted-comments --fetch "$ISSUE_NUMBER" --repo "$ISSUE_REPO" --with-body) || exit 1
 printf '%s\n' "$ISSUE_LISTING" | spec_reconcile "${PRIOR_SPEC:-}"
 ```
 
-`spec_reconcile` is in `judge-reference.md` § "Spec Reconciliation". Copy its `spec=… comments=…` and `baseline:` lines into the verdict under the issue reference so later reviews can match the baseline to the same issue.
+Define `spec_reconcile` from this block before calling it. Copy its `spec=… comments=…` and `baseline:` lines into the verdict under the issue reference so later reviews can match the baseline to the same issue. How to read the result: `judge-reference.md` § "Spec Reconciliation".
 
 - **Approval requires an explicit reconcile statement.** Name each material difference between the current requirements and the PR's scope or implementation and how it is resolved, or state that none exist. A `Part of #N` PR is judged against the part it declares; record that partial scope as intentional.
 - **An unreconciled material conflict is `changes-requested`** through the existing Doctor path, even with CI green. Formatting-only edits need no restart.
@@ -1081,8 +1104,10 @@ gh pr view <number> --json body --jq '.body' | grep -E '^TDD:'
 gh pr diff <number> --name-only | grep -F "<path from the TDD: yes line>"
 
 # ...then RUN that test against the merge-base tree; it must FAIL there.
-# Prints VERIFIED / CONTRADICTED / UNRUNNABLE. Recipe: judge-reference.md
-# -> "Merge-Base Run for a `TDD: yes` Claim".
+# Prints VERIFIED / CONTRADICTED / UNRUNNABLE.
+# external-fn: tdd_merge_base_run - only when the PR's Test Plan says `TDD: yes`;
+# FIRST load judge-reference.md -> "Merge-Base Run for a `TDD: yes` Claim"
+# and define the function from there (it is not defined in this file).
 tdd_merge_base_run "$(git merge-base origin/main HEAD)" "<path>" <test command>
 ```
 
