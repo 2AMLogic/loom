@@ -386,7 +386,10 @@ assert_contains "minimal curator includes loom:estimate forecast marker" "$_min_
 assert_contains "minimal curator removes loom:curating and loom:triage after curation-complete" "$_min_curator_doc" '--remove-label "loom:curating" --remove-label "loom:triage"'
 
 _min_champ_doc="$(loom_expand_role_prompt "/loom:champion --issue 17300" "$REPO_ROOT" "minimal")"
-assert_contains "minimal champion checks blockers via park-record parse on loom:blocked" "$_min_champ_doc" "loom-daemon park-record parse"
+assert_contains "minimal champion pipes the issue body into the park parser and propagates fetch errors" "$_min_champ_doc" \
+    '(set -o pipefail; gh issue view <N> --json body --jq .body | loom-daemon park-record parse --json)'
+assert_contains "minimal champion requires nonempty blockers before lifting a dependency park" "$_min_champ_doc" \
+    'nonempty `blockers`'
 assert_contains "minimal champion releases pre-claimed leases for both champion_merge and champion_promote" "$_min_champ_doc" "<champion_merge|champion_promote>"
 
 _min_builder_doc="$(loom_expand_role_prompt "/loom:builder 17300" "$REPO_ROOT" "minimal")"

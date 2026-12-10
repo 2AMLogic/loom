@@ -533,7 +533,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing LOOM_STEP_OUTCOME template in {file}"))
                 .trim()
                 .trim_matches('`');
-            // Replace target placeholder, class placeholder, and verify every enumerated reason token
+            // Check template shape and normalization for each listed reason.
+            // The ledger accepts free-form reasons for these roles.
             let filled = tpl
                 .replace(target_ph, "4242")
                 .replace("<verdict|noop|refused|failed>", "verdict");
@@ -541,14 +542,13 @@ mod tests {
             let reason_spec = filled[reason_idx + "reason=".len()..]
                 .trim_start_matches('<')
                 .trim_end_matches('>');
-            let reasons: Vec<&str> = reason_spec.split('|').collect();
-            assert!(!reasons.is_empty(), "empty reason list in {file}");
-            for r_tok in &reasons {
-                let concrete = format!("{}reason={r_tok}", &filled[..reason_idx]);
+            for reason in reason_spec.split('|') {
+                assert!(!reason.is_empty(), "empty reason token in {file}");
+                let concrete = format!("{}reason={reason}", &filled[..reason_idx]);
                 let parsed = parse_outcome_line(&concrete, *role, 4242)
                     .unwrap_or_else(|| panic!("failed to parse {concrete:?} from {file}"));
                 assert_eq!(parsed.class, *want_class);
-                assert_eq!(parsed.reason, r_tok.replace('-', "_"));
+                assert_eq!(parsed.reason, reason.replace('-', "_"));
             }
             let concrete = format!("{}reason={sample_reason}", &filled[..reason_idx]);
             let parsed = parse_outcome_line(&concrete, *role, 4242).unwrap();
@@ -593,7 +593,8 @@ mod tests {
             "champion.md must warn against Bash tool-call echo (#14841)"
         );
         assert!(
-            champ_text.contains("loom-daemon park-record parse")
+            champ_text.contains("gh issue view <N> --json body --jq .body | loom-daemon park-record parse --json")
+                && champ_text.contains("nonempty `blockers`")
                 && champ_text.contains("champion_merge")
                 && champ_text.contains("champion_promote"),
             "champion.md must guard loom:blocked unparking and pre-claimed lease release for both step roles (#17345)"
