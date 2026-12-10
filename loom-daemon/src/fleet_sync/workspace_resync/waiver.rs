@@ -1150,11 +1150,13 @@ fn head_file_blob(src: &dyn Source, f: &File, head: &str) -> Result<String, Stri
 }
 
 /// A mode-only change carries the same blob under both modes, so the blob
-/// compare cannot prove it. The installer (`resync-installed.sh`) keeps the
-/// installed file's mode, then adds `+x` when the source is executable: the
-/// result is executable iff the tag's file is `100755` (a symlink is judged
-/// by its target, `at` = `path -> target`) or the PR base's copy already was
-/// (a modified file only). The head must have exactly that executable bit.
+/// compare cannot prove it. The daemon's native resync (`resync_workspace_with`)
+/// copies the tag file's mode over the installed one (a `100755` base becomes
+/// `100644` when the tag's file is `100644`), then `make_shell_scripts_executable`
+/// adds `+x` to every `*.sh` under `.loom/hooks`, `.loom/scripts` and `.loom/bin`
+/// (recursively). The result is therefore executable iff the tag's file is
+/// `100755` (a symlink is judged by its target, `at` = `path -> target`) or the
+/// path is such a shell script. The head must have exactly that executable bit.
 fn mode_only_matches(
     src: &dyn Source,
     kind: Kind,
@@ -1169,17 +1171,11 @@ fn mode_only_matches(
         .upstream_mode(kind, up, tag)
         .map_err(|e| format!("{up} mode unreadable at {tag}: {e}"))?
         .ok_or_else(|| format!("{up} absent at {tag}"))?;
-    let mut want = exec(&tag_mode);
-    if !want && f.status == "modified" {
-        if pr.base_sha.is_empty() {
-            return Err(format!("{} mode unverifiable: the PR base is unreadable", f.filename));
-        }
-        match src.repo_mode(&f.filename, &pr.base_sha) {
-            Ok(Some(m)) => want = exec(&m),
-            Ok(None) => {}
-            Err(e) => return Err(format!("{} unreadable at the PR base: {e}", f.filename)),
-        }
-    }
+    let made_executable = f.filename.ends_with(".sh")
+        && [".loom/hooks/", ".loom/scripts/", ".loom/bin/"]
+            .iter()
+            .any(|d| f.filename.starts_with(d));
+    let want = exec(&tag_mode) || made_executable;
     match src.repo_mode(&f.filename, &pr.head_sha) {
         Ok(Some(m)) if REGULAR.contains(&m.as_str()) && exec(&m) == want => Ok(()),
         Ok(Some(m)) => Err(format!(

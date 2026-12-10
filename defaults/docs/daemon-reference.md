@@ -2432,9 +2432,11 @@ for an executable-bit-only update (`100644 -> 100755`). The proof then resolves
 the head blob from the PR head after verifying, from `git/trees`, that the head
 entry is a regular file (never a symlink). Because git gives both modes the same
 blob, it also compares the head's executable bit with what the installer
-produces: executable when the tag's file is `100755` (a symlink is judged by its
-target), or, for a modified file, when the PR base's copy already was (the
-installer keeps the installed mode, then adds `+x` from the source). A head
+produces: the native resync copies the tag file's mode (so a `100755` base
+becomes `100644` when the tag's file is `100644`) and then adds `+x` to every
+`*.sh` under `.loom/hooks`, `.loom/scripts` and `.loom/bin`. The expected result
+is executable when the tag's file is `100755` (a symlink is judged by its
+target) or the path is such a shell script, and the base mode is not consulted. A head
 whose executable bit differs refuses.
 Everything else refuses, fail closed: a path neither mechanism covers, a
 counterpart still at the tag, a list or tree that is absent or unreadable at the tag, a

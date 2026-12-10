@@ -3055,22 +3055,53 @@ fn a_mode_only_change_whose_pr_listing_omits_the_blob_sha_resolves_it_at_head() 
         why(&evaluate_strict(&wrong, 1)),
         ".loom/docs/readme.md has mode 100644 at head; the installer would produce 100755"
     );
-    // A non-executable tag file stays executable only if the base already was.
+    // A non-executable tag file installs non-executable, whatever the base
+    // mode was (the native resync copies the tag's mode): a `100755` head is
+    // refused even with a `100755` base, and a `100644` head is accepted.
     let mut plain = Fake::ok();
     plain.files.as_mut().expect("files")[1].sha = String::new();
     plain
         .modes
         .push((".loom/docs/readme.md".to_string(), HEAD.to_string(), "100755".to_string()));
     plain
+        .modes
+        .push((".loom/docs/readme.md".to_string(), BASE.to_string(), "100755".to_string()));
+    plain
         .blobs
         .push((".loom/docs/readme.md".to_string(), "b2".to_string()));
     assert!(
         why(&evaluate_strict(&plain, 1)).contains("the installer would produce a non-executable")
     );
-    plain
-        .modes
-        .push((".loom/docs/readme.md".to_string(), BASE.to_string(), "100755".to_string()));
-    assert!(matches!(evaluate_strict(&plain, 1), Verdict::Eligible { .. }));
+    let mut cleared = Fake::ok();
+    cleared.files.as_mut().expect("files")[1].sha = String::new();
+    cleared.modes.push((
+        ".loom/docs/readme.md".to_string(),
+        HEAD.to_string(),
+        "100644".to_string(),
+    ));
+    cleared.modes.push((
+        ".loom/docs/readme.md".to_string(),
+        BASE.to_string(),
+        "100755".to_string(),
+    ));
+    cleared
+        .blobs
+        .push((".loom/docs/readme.md".to_string(), "b2".to_string()));
+    assert!(matches!(evaluate_strict(&cleared, 1), Verdict::Eligible { .. }));
+
+    // A `*.sh` under `.loom/hooks` is made executable by the installer even
+    // when the tag's file is `100644`: the head must be `100755`.
+    let mut sh = Fake::ok();
+    sh.files.as_mut().expect("files")[0].sha = String::new();
+    sh.upstream_modes
+        .push(("defaults/hooks/guard-x.sh".to_string(), "100644".to_string()));
+    sh.blobs
+        .push((".loom/hooks/guard-x.sh".to_string(), "b1".to_string()));
+    sh.modes
+        .push((".loom/hooks/guard-x.sh".to_string(), HEAD.to_string(), "100644".to_string()));
+    assert!(why(&evaluate_strict(&sh, 1)).contains("the installer would produce 100755"));
+    sh.modes[0].2 = "100755".to_string();
+    assert!(matches!(evaluate_strict(&sh, 1), Verdict::Eligible { .. }));
 
     // Differing head blob, symlink mode at head, or unreadable head fails closed.
     let mut diff = f;
