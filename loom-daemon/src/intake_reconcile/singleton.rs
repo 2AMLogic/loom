@@ -791,7 +791,7 @@ pub fn spawn_task(daemon_root: PathBuf) -> tokio::task::JoinHandle<()> {
         loop {
             ticker.tick().await;
             let root = daemon_root.clone();
-            // Re-resolved every tick, like `ci_telemetry`'s gate (#8848).
+            // Re-resolved every tick (#8848).
             let host_id = crate::sweep_registry::host_identity();
             let mut state = last_pass;
             let ticked = tokio::task::spawn_blocking(move || {

@@ -113,6 +113,8 @@ fn nonce_bytes() -> [u8; 32] {
 pub struct SlateItem {
     /// Lower-case `owner/repo`.
     pub repo: String,
+    /// How the repo was selected at preparation. Legacy slates omit this.
+    pub repo_explicit: Option<bool>,
     pub issue: u64,
     pub option: String,
     /// Decision digest.
@@ -169,6 +171,9 @@ impl Slate {
                 "item\nrepo={}\nissue={}\noption={}\ndecision={}\noption-digest={}\nscope={}\n",
                 it.repo, it.issue, it.option, it.decision, it.option_digest, it.scope
             ));
+            if let Some(explicit) = it.repo_explicit {
+                d.push_str(&format!("repo-explicit={explicit}\n"));
+            }
         }
         d.push_str(SLATE_TAIL);
         d
@@ -225,13 +230,32 @@ impl Slate {
             if !id_is_markable(&option) {
                 return Err(format!("slate: `option={option}` is not a valid option id"));
             }
+            let decision = digest_field(&mut lines, "decision")?;
+            let option_digest = digest_field(&mut lines, "option-digest")?;
+            let scope = digest_field(&mut lines, "scope")?;
+            let repo_explicit = if lines
+                .clone()
+                .next()
+                .is_some_and(|l| l.starts_with("repo-explicit="))
+            {
+                match field(&mut lines, "repo-explicit")?.as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    other => {
+                        return Err(format!("slate: `repo-explicit={other}` (want true|false)"))
+                    }
+                }
+            } else {
+                None
+            };
             items.push(SlateItem {
                 repo,
+                repo_explicit,
                 issue,
                 option,
-                decision: digest_field(&mut lines, "decision")?,
-                option_digest: digest_field(&mut lines, "option-digest")?,
-                scope: digest_field(&mut lines, "scope")?,
+                decision,
+                option_digest,
+                scope,
             });
         }
         if lines.next() != Some(SLATE_TAIL) {
@@ -658,6 +682,7 @@ mod tests {
     fn item(repo: &str, issue: u64, option: &str) -> SlateItem {
         SlateItem {
             repo: repo.into(),
+            repo_explicit: None,
             issue,
             option: option.into(),
             decision: "1".repeat(64),

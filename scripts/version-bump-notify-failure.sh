@@ -83,7 +83,7 @@ if [[ -n "$failed_job_id" ]]; then
     # `gh api` refuses (exit 1, empty body) a log containing terminal escape
     # sequences unless --allow-escape-sequences is passed. A gh that predates
     # the flag rejects it as unknown; key the fallback on that text, not a
-    # version probe (same pattern as loom-daemon ci_telemetry get_document).
+    # version probe.
     if gh api --allow-escape-sequences "repos/${REPO}/actions/jobs/${failed_job_id}/logs" \
         >"$raw_log" 2>"$TMP_DIR/log.err"; then
         log_ok=1

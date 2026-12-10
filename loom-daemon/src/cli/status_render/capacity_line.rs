@@ -21,7 +21,7 @@
 //! A scoped hold never reads as "all dispatch stopped": the line names the
 //! affected scope and keeps "work availability" for the unheld workspaces —
 //! unless every registered workspace is main-red, which is host-wide in
-//! effect. Known gap: the queue's `gate_pending`, `write_scope`, `ci_billing`,
+//! effect. Known gap: the queue's `gate_pending`, `write_scope`,
 //! `install_incompatible` and `daemon_too_old` causes have no projection on
 //! the status wire; all are workspace-scoped, so omitting them can only leave
 //! the "unheld workspaces" clause slightly optimistic, never misname the host.

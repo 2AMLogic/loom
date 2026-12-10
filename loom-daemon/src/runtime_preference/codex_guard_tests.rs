@@ -105,7 +105,9 @@ impl Fixture {
         ] {
             fs::create_dir_all(loom.join(sub)).unwrap();
             for entry in fs::read_dir(repo.join(from)).unwrap().flatten() {
-                fs::copy(entry.path(), loom.join(sub).join(entry.file_name())).unwrap();
+                if entry.path().is_file() {
+                    fs::copy(entry.path(), loom.join(sub).join(entry.file_name())).unwrap();
+                }
             }
         }
         fs::create_dir_all(loom.join("scripts")).unwrap();
