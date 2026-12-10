@@ -23,7 +23,8 @@
 //! - a `completed` run X is **superseded** when some replacement run exists
 //!   that is newer (`created_at`, tie-break `id`) than X, or when X itself
 //!   concluded `cancelled` (then any replacement run counts, whatever its
-//!   age);
+//!   age), or when X failed after starting no job (again any replacement run
+//!   counts, whatever its age — see "#17279" below);
 //! - a run that is not `completed` is never superseded and never a
 //!   replacement, so a still-running twin keeps the wait pending rather than
 //!   letting an older verdict settle it.
@@ -40,11 +41,30 @@
 //! cancelled row. A check-run whose suite maps to no run (a third-party app,
 //! or a payload without suite ids) is always kept.
 //!
+//! # A failed run that started no job (#17279)
+//!
+//! A GitHub re-run keeps `created_at` and only advances `run_started_at`, so
+//! a run created BEFORE a twin can never out-order it by age, however often
+//! it is re-run. When the later-created twin is a `startup_failure` that
+//! registered no job, age alone made it the group's authority for good: it
+//! was never superseded, and the vanished-run fold (#13940) kept injecting it
+//! as a failing check beside the live run's green rows — a head pinned RED
+//! with every real check green. A run that started no job is not a verdict
+//! about the commit when a twin in its group ran to completion, exactly like
+//! a cancelled run: so a failed run that owns no check-run row on the head is
+//! superseded by any replacement run, whatever its age. The head's check-run
+//! rows say who owns a row (the runs payload carries no job count); a row
+//! without a resolvable suite id could be the failed run's own, so that doubt
+//! disables this rule. The verdict is then whatever the twin reported: the
+//! rule only stops a run that reported nothing from overriding a twin that
+//! reported something.
+//!
 //! # Fail direction
 //!
-//! Dropping rows is the only way this module can make a rollup look better,
-//! so every doubt drops nothing: an unreadable or truncated runs payload, or
-//! a run record missing any field the rule reads, is an `Err`, and the caller
+//! Dropping rows, and withholding a run that owns none from the vanished-run
+//! fold, are the only ways this module can make a rollup look better, so
+//! every doubt drops nothing: an unreadable or truncated runs payload, or a
+//! run record missing any field the rule reads, is an `Err`, and the caller
 //! classifies the rollup exactly as before. Nothing here cancels a run
 //! (`ci-principles.md`: a started run is never cancelled; this only reads).
 
@@ -96,6 +116,9 @@ struct Run {
     order: (String, u64),
     completed: bool,
     cancelled: bool,
+    /// A completed failure verdict about the head, by
+    /// [`super::check_runs_rollup::run_failed`].
+    failed: bool,
 }
 
 fn run_of(i: usize, v: &Value) -> Result<Run, String> {
@@ -128,6 +151,7 @@ fn run_of(i: usize, v: &Value) -> Result<Run, String> {
         order: (s("created_at")?, u("id")?),
         completed: status == "completed",
         cancelled: v.get("conclusion").and_then(Value::as_str) == Some("cancelled"),
+        failed: super::check_runs_rollup::run_failed(v),
     })
 }
 
@@ -135,11 +159,19 @@ fn run_of(i: usize, v: &Value) -> Result<Run, String> {
 /// (see the module docs), for a `GET actions/runs?head_sha=` payload,
 /// considering only runs whose `head_sha` is exactly `sha`.
 ///
+/// `rows` are the head's check-run rows (before any twin drop): they say
+/// which run owns a row, so a failed run that owns none — it started no job
+/// — is superseded by any replacement run, whatever its age (#17279).
+///
 /// # Errors
 ///
 /// When the payload is unreadable or truncated, or any run on `sha` lacks a
 /// field the rule reads — the caller then drops nothing.
-pub fn superseded_suites(payload: &Value, sha: &str) -> Result<BTreeMap<u64, Vec<u64>>, String> {
+pub fn superseded_suites(
+    payload: &Value,
+    sha: &str,
+    rows: &[Value],
+) -> Result<BTreeMap<u64, Vec<u64>>, String> {
     let arr = payload
         .get("workflow_runs")
         .and_then(Value::as_array)
@@ -157,13 +189,16 @@ pub fn superseded_suites(payload: &Value, sha: &str) -> Result<BTreeMap<u64, Vec
         let run = run_of(i, v)?;
         groups.entry(run.key.clone()).or_default().push(run);
     }
+    let owned: BTreeSet<u64> = rows.iter().filter_map(suite_of).collect();
+    let jobless_doubt = rows.iter().any(|r| suite_of(r).is_none());
     let mut out = BTreeMap::new();
     for runs in groups.values().filter(|g| g.len() > 1) {
         for run in runs.iter().filter(|r| r.completed) {
+            let jobless = run.failed && !jobless_doubt && !owned.contains(&run.suite);
             let replacements: Vec<u64> = runs
                 .iter()
                 .filter(|r| r.completed && !r.cancelled && r.suite != run.suite)
-                .filter(|r| run.cancelled || r.order > run.order)
+                .filter(|r| run.cancelled || jobless || r.order > run.order)
                 .map(|r| r.suite)
                 .collect();
             if !replacements.is_empty() {

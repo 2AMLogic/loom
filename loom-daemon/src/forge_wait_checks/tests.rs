@@ -1312,17 +1312,22 @@ fn startup_failed_run_with_no_check_runs_is_red_not_none() {
 }
 
 /// The vanished workflow fails the wait beside passing checks from other
-/// workflows: RED names the failed workflow, never GREEN.
+/// workflows: RED names the failed workflow, never GREEN. (The passing run is
+/// of ANOTHER workflow: a completed twin of the failed run's own group
+/// vouches for the commit instead, see
+/// `a_newer_jobless_startup_failure_does_not_pin_a_green_head_red`.)
 #[test]
 fn startup_failed_run_beside_passing_checks_is_red() {
     let f = Forge::new();
     let mut ok = run("build", "completed", Some("success"));
     ok["check_suite"] = json!({"id": 2});
     f.runs(SHA, &[ok]);
+    let mut other_workflow = wrun(300, 2, "completed", Some("success"));
+    other_workflow["workflow_id"] = json!(8);
     f.serve(
         &actions_runs_url(SHA),
         &json!({"total_count": 2, "workflow_runs": [
-            wrun(300, 2, "completed", Some("success")),
+            other_workflow,
             wrun(301, 9, "completed", Some("startup_failure"))]}),
     );
     let o = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
@@ -1387,6 +1392,40 @@ fn startup_failed_twin_superseded_by_a_newer_success_is_not_vanished() {
     );
     let o = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
     assert_eq!(o, Outcome::Green { sha: SHA.into() });
+}
+
+/// #17279: the failed twin is the NEWER run and started no job, and the run
+/// that produces the checks cannot out-order it by age — a re-run keeps
+/// `created_at`. Three heads, one verdict: the live run re-run after the
+/// failed twin was created; before it (the measured shape on
+/// klayout-tools#9368, where the fold pinned a green head RED for good); and
+/// the one-push twin, both created in the same second and the failed run
+/// newer by id. The twin that ran is the verdict.
+#[test]
+fn a_newer_jobless_startup_failure_does_not_pin_a_green_head_red() {
+    for (live_created, live_started) in [
+        ("2026-12-07T19:18:32Z", "2026-12-07T20:20:00Z"),
+        ("2026-12-07T19:18:32Z", "2026-12-07T20:10:05Z"),
+        ("2026-12-07T20:12:38Z", "2026-12-07T20:12:38Z"),
+    ] {
+        let f = Forge::new();
+        let mut ok = run("Daemon Checks", "completed", Some("success"));
+        ok["check_suite"] = json!({"id": 2});
+        f.runs(SHA, &[ok]);
+        let mut live = wrun(200, 2, "completed", Some("success"));
+        live["created_at"] = json!(live_created);
+        live["run_started_at"] = json!(live_started);
+        let mut dead = wrun(201, 9, "completed", Some("startup_failure"));
+        dead["created_at"] = json!("2026-12-07T20:12:38Z");
+        dead["run_started_at"] = json!("2026-12-07T20:12:38Z");
+        f.serve(
+            &actions_runs_url(SHA),
+            &json!({"total_count": 2, "workflow_runs": [live, dead]}),
+        );
+        let o = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+        assert_eq!(o, Outcome::Green { sha: SHA.into() }, "{live_started}");
+        assert_eq!(f.polls(), 1, "{live_started}");
+    }
 }
 
 /// A failed or unreadable workflow-runs read leaves the verdict as it was —
