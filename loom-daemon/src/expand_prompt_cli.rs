@@ -533,17 +533,86 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing LOOM_STEP_OUTCOME template in {file}"))
                 .trim()
                 .trim_matches('`');
-            // Replace target placeholder, class placeholder, and reason placeholder
+            // Check template shape and normalization for each listed reason.
+            // The ledger accepts free-form reasons for these roles.
             let filled = tpl
                 .replace(target_ph, "4242")
                 .replace("<verdict|noop|refused|failed>", "verdict");
             let reason_idx = filled.find("reason=").expect("reason= field in template");
+            let reason_spec = filled[reason_idx + "reason=".len()..]
+                .trim_start_matches('<')
+                .trim_end_matches('>');
+            for reason in reason_spec.split('|') {
+                assert!(!reason.is_empty(), "empty reason token in {file}");
+                let concrete = format!("{}reason={reason}", &filled[..reason_idx]);
+                let parsed = parse_outcome_line(&concrete, *role, 4242)
+                    .unwrap_or_else(|| panic!("failed to parse {concrete:?} from {file}"));
+                assert_eq!(parsed.class, *want_class);
+                assert_eq!(parsed.reason, reason.replace('-', "_"));
+            }
             let concrete = format!("{}reason={sample_reason}", &filled[..reason_idx]);
-            let parsed = parse_outcome_line(&concrete, *role, 4242)
-                .unwrap_or_else(|| panic!("failed to parse {concrete:?} from {file}"));
-            assert_eq!(parsed.class, *want_class);
+            let parsed = parse_outcome_line(&concrete, *role, 4242).unwrap();
             assert_eq!(parsed.reason, *want_reason);
         }
+
+        // Regression guards for live production invariants (#17345)
+        let curator_text = std::fs::read_to_string(min_dir.join("curator.md")).unwrap();
+        assert!(
+            curator_text.lines().any(|line| {
+                line.contains("Return `noop` / `nothing_to_add` only if")
+                    && line.contains("already `loom:curated`, complete, lacks `loom:triage`")
+                    && line.contains("and has no unanswered `NEEDS REVISION`")
+            }),
+            "curator.md must guard the no-op on both triage and pending revisions (#17345)"
+        );
+        assert!(
+            curator_text
+                .contains("<!-- loom:estimate lines=<int> files=<int> doctor_risk=<0..1> -->"),
+            "curator.md must provide all required estimate fields (#17345)"
+        );
+        assert!(
+            curator_text.lines().any(|line| {
+                line.contains("Only after a successful `curation-complete`, close, park, or operator escalation")
+                    && line.contains("--remove-label \"loom:curating\" --remove-label \"loom:triage\"")
+                    && line.contains("If `curation-complete` fails, keep `loom:triage`")
+            }),
+            "curator.md must retain triage on failure and remove both labels after success (#17345)"
+        );
+
+        let builder_text = std::fs::read_to_string(min_dir.join("builder.md")).unwrap();
+        assert!(
+            builder_text.split('`').any(|command| {
+                command.starts_with("loom-daemon park-record apply --issue <N>")
+                    && command.contains("--remove-label loom:building")
+                    && command.contains("--remove-label loom:issue")
+            }),
+            "builder.md must remove both labels within the park command (#13054 / #17345)"
+        );
+        assert!(
+            builder_text.contains("`+loom:operator -loom:building -loom:issue` (`verdict` / `parked`)")
+                && builder_text.contains("`+loom:triage -loom:building -loom:issue` (`verdict` / `rescoped`)")
+                && builder_text.contains(concat!(
+                    r#"close `--reason "not planned"`, and `"#,
+                    "gh ",
+                    r#"issue edit <N> --remove-label "loom:building" --remove-label "loom:issue"`"#
+                )),
+            "builder.md must remove both labels on operator escalation, rescope, and close (#17345)"
+        );
+        assert!(
+            builder_text.contains(
+                r#"WORKTREE="$(set -o pipefail; ./.loom/scripts/worktree.sh --json <N> --require-ownership | jq -er '.worktreePath | strings | select(length > 0)')" && cd "$WORKTREE""#
+            ) && builder_text.contains(
+                r#"write evidence to `"$WORKTREE/.no-changes-needed"` (`noop` / `no_changes_needed`)"#
+            ),
+            "builder.md must enter the returned worktree and record a no-op there (#17345)"
+        );
+
+        let judge_text = std::fs::read_to_string(min_dir.join("judge.md")).unwrap();
+        assert!(
+            judge_text.contains("| tail -n 1")
+                && !judge_text.contains("post-verdict.sh <PR> changes-requested <HEAD_SHA> --label"),
+            "judge.md must strip pr-worktree.sh stdout prefix lines and avoid invalid post-verdict.sh --label (#17344)"
+        );
 
         // Champion targeted contract (`CHAMPION-STEP`)
         let champ_text = std::fs::read_to_string(min_dir.join("champion.md")).unwrap();
@@ -552,9 +621,56 @@ mod tests {
             "champion.md must warn against Bash tool-call echo (#14841)"
         );
         assert!(
-            champ_text.contains("CHAMPION-STEP mode=<pr|issue|non-item>"),
-            "champion.md must carry CHAMPION-STEP template"
+            champ_text.contains(
+                "issue view <N> --json body --jq .body | loom-daemon park-record parse --json"
+            ) && champ_text.contains(concat!(
+                "Keep parked [`blocked`] unless it succeeds and the dependency-only park has nonempty `blockers`, ",
+                "all verified closed issues or merged PRs. Then `",
+                "gh ", "issue edit <N> --remove-label loom:blocked` and evaluate on success."
+            )),
+            "champion.md must verify that every blocker is closed or merged before unparking (#17345)"
         );
+        assert!(
+            champ_text.split('`').any(|command| {
+                command.starts_with("loom-daemon lease pr release <N> --role champion")
+                    && command.contains("--step <champion_merge|champion_promote>")
+                    && command.contains("--outcome <outcome>")
+            }),
+            "champion.md must release the pre-claimed lease for both targeted steps (#17345)"
+        );
+        assert!(
+            champ_text.contains(
+                "Promotion candidates carry `loom:curated`, `loom:architect`, `loom:hermit`, or `loom:auditor`."
+            ) && champ_text.contains("`--issue <N>`: only open promotion candidate `<N>`")
+                && champ_text.contains("+ open promotion candidates")
+                && champ_text.contains("`--non-item`: process `loom:epic` as epics"),
+            "champion.md must reserve epic processing for non-item mode"
+        );
+        let champ_tpl = champ_text
+            .lines()
+            .find(|l| l.contains("CHAMPION-STEP mode=<pr|issue|non-item>"))
+            .expect("champion.md must carry CHAMPION-STEP template");
+        let out_start = champ_tpl
+            .find("outcome=<")
+            .expect("outcome=< in champion.md")
+            + "outcome=<".len();
+        let out_end = champ_tpl[out_start..]
+            .find('>')
+            .expect("closing > for outcome")
+            + out_start;
+        for out_tok in champ_tpl[out_start..out_end].split('|') {
+            if matches!(out_tok, "done" | "idle") {
+                continue; // `--non-item` outcomes handled by step_verdict::champion
+            }
+            let pr_line = format!("CHAMPION-STEP mode=pr item=99 outcome={out_tok}");
+            let iss_line = format!("CHAMPION-STEP mode=issue item=99 outcome={out_tok}");
+            let ok_pr = parse_outcome_line(&pr_line, StepRole::ChampionMerge, 99).is_some();
+            let ok_iss = parse_outcome_line(&iss_line, StepRole::ChampionPromote, 99).is_some();
+            assert!(
+                ok_pr || ok_iss,
+                "champion.md outcome token {out_tok:?} rejected by both ChampionMerge and ChampionPromote"
+            );
+        }
         let pr_merge = parse_outcome_line(
             "CHAMPION-STEP mode=pr item=99 outcome=merged",
             StepRole::ChampionMerge,
