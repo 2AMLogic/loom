@@ -1008,6 +1008,26 @@ fn zai_transient_refusal_then_log_replay_after_expiry() {
         .is_none());
 }
 
+/// A daemon that predates backoff state parses the marks file as a bare array
+/// and treats anything else as unverifiable for the whole pool, so the file
+/// must stay an array once a streak has been saved.
+#[test]
+fn zai_backoff_state_keeps_marks_file_a_bare_array() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    let _clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let contents =
+        log("pool", Some("alpha"), "glm-5", CAPTURED_ZAI_RATE_LIMIT_EVENT).replace(PROVIDER, "zai");
+    ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    let root = pool_root(tmp.path());
+    let dir = crate::api_keys_pool::paths::provider_dir(&root, "zai");
+    let body = std::fs::read_to_string(dir.join(bad_marks::BAD_MARKS_FILE)).unwrap();
+    let legacy: Vec<serde_json::Value> = serde_json::from_str(&body).expect("bare array");
+    assert_eq!(legacy.len(), 1, "{body}");
+    assert!(dir.join(".bad_accounts.backoff.json").exists());
+    assert_eq!(bad_marks::read_marks(&root, "zai").unwrap().len(), 1);
+}
+
 #[test]
 fn zai_identical_log_refusals_count_separately_and_success_resets_once() {
     use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT as REFUSAL;

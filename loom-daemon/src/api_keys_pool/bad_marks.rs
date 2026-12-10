@@ -210,12 +210,21 @@ fn lock_path(root: &Path, provider: &str) -> PathBuf {
     provider_dir(root, provider).join(".bad_accounts.lock")
 }
 
-// Read the original marks array and keep writing it until account-level
-// backoff state is needed. Updating both in one rename makes a refusal atomic.
+// The marks file is always the original bare array, so a daemon that predates
+// backoff state still reads it. Backoff lives in a sibling file; both are
+// written under the pool lock, backoff first, so a crash between the two
+// renames at worst loses one mark or one streak step. Files written by an
+// earlier revision of this change (an object holding both) are still read.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct PoolMarks {
     marks: Vec<BadMark>,
     backoff: BTreeMap<String, backoff::Streak>,
+}
+
+const BACKOFF_FILE: &str = ".bad_accounts.backoff.json";
+
+fn backoff_path(root: &Path, provider: &str) -> PathBuf {
+    provider_dir(root, provider).join(BACKOFF_FILE)
 }
 
 mod backoff;
@@ -254,7 +263,7 @@ fn read_pool_marks(root: &Path, provider: &str) -> Result<PoolMarks, String> {
     } else {
         serde_json::from_str(&body)
     };
-    parsed.map_err(|e| {
+    let mut store = parsed.map_err(|e| {
         format!(
             "{} is not a valid bad-marks file ({:?} error at line {}, column {}); exhaustion \
              state for provider {provider:?} is unknown. Repair the JSON, or delete the file \
@@ -264,7 +273,16 @@ fn read_pool_marks(root: &Path, provider: &str) -> Result<PoolMarks, String> {
             e.line(),
             e.column()
         )
-    })
+    })?;
+    // Backoff state is advisory: an unreadable sibling restarts every streak
+    // rather than withholding accounts.
+    let sibling = std::fs::read_to_string(backoff_path(root, provider))
+        .ok()
+        .and_then(|b| serde_json::from_str::<BTreeMap<String, backoff::Streak>>(&b).ok());
+    if let Some(sibling) = sibling {
+        store.backoff = sibling;
+    }
+    Ok(store)
 }
 
 fn write_marks(root: &Path, provider: &str, store: &PoolMarks) -> Result<(), String> {
@@ -272,12 +290,14 @@ fn write_marks(root: &Path, provider: &str, store: &PoolMarks) -> Result<(), Str
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     restrict_dir(&dir);
     let path = marks_path(root, provider);
-    let body = if store.backoff.is_empty() {
-        serde_json::to_string_pretty(&store.marks)
+    let body = serde_json::to_string_pretty(&store.marks).map_err(|e| e.to_string())?;
+    let sibling = backoff_path(root, provider);
+    if store.backoff.is_empty() {
+        let _ = std::fs::remove_file(&sibling);
     } else {
-        serde_json::to_string_pretty(store)
+        let state = serde_json::to_string_pretty(&store.backoff).map_err(|e| e.to_string())?;
+        write_secret(&sibling, &state)?;
     }
-    .map_err(|e| e.to_string())?;
     // `write_secret`, not `fs::write`: this file holds no key material by
     // construction, but `reason` is free text an operator may well paste a
     // provider error body into, and `health`/`list` only warn about loose
