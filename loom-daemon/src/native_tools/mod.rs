@@ -16,6 +16,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{io::Read, path::PathBuf, process::Command, time::Duration};
 
+/// Maximum caller-requested `loom_bash` command timeout (1 hour, issue #17331).
+/// Allows agents to run bounded long builds or `loom-daemon forge wait-checks --timeout 1800`
+/// in a single self-timed call instead of wasting turns in polling loops.
+pub const MAX_BASH_TIMEOUT_SECS: u64 = 3600;
+
 #[derive(clap::Args)]
 pub struct ToolArgs {
     #[arg(long)]
@@ -126,7 +131,7 @@ fn execute_inner(
                 .get("timeout")
                 .and_then(Value::as_u64)
                 .unwrap_or(120)
-                .clamp(1, 600);
+                .clamp(1, MAX_BASH_TIMEOUT_SECS);
             let mut child = Command::new("bash");
             child.args(["-c", command]).current_dir(cwd);
             // The launcher's installer-only npm config must stop at this boundary.

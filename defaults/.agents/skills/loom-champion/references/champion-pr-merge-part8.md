@@ -27,8 +27,9 @@ A pre-#11861 hold still on `loom:operator` (not yet migrated by `labels migrate
 **A hand-released hold is listed, not dropped (#11416).** A merge-risk hold
 whose `loom:blocked` a human removed is released (precheck (e)) and merges
 next tick unless the `critical-files`, `mergeable`, `recency` and `ci-green` criteria block it; a critical-file one waits for the
-operator's own merge (`champion-critical-file-hold.md`, #9016); a ratification
-one is released only by the operator's own `clear the hold —` comment
+protected-merge safeguards, or for the operator when `forge grant-widening` finds a grant widening
+(`champion-critical-file-hold.md`, #9016, #16712); a ratification
+one is released when both trusted reviewer keys approve the current head, or when a trusted person posts the `clear the hold —` instruction
 (`champion-ratification-hold.md`, #12992) — the label's absence never releases
 it, so `RELEASED` keys on its latest marker being
 `champion:ratification-release-respected` (a still-standing marker gets the

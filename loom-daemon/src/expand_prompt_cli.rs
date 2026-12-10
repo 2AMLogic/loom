@@ -1,0 +1,576 @@
+//! Native CLI subcommand `loom-daemon expand-prompt` (#17339).
+//!
+//! Single canonical Rust implementation of prompt-profile resolution
+//! (`LOOM_PROMPT_PROFILE` > `runtimes.rolePromptProfiles.<role>` >
+//! `runtimes.promptProfile` > `"stock"`), `"auto"` model-tier routing
+//! (`frontier` Claude/Freehand -> `"freehand"`, `executor` & other runtimes ->
+//! `"minimal"`, `/loom:sweep*` -> `"stock"`), and shell-adapter `/loom:<role>`
+//! prompt expansion with the 1-line truthful `Time budget:` header.
+//!
+//! `defaults/scripts/lib/expand-role-prompt.sh` delegates here when a capable
+//! `loom-daemon` binary is available (and retains a pure shell/python fallback
+//! for binary-less hermetic environments), eliminating Rust-vs-Shell drift.
+
+use anyhow::Result;
+use clap::{Args, Subcommand};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use crate::worker_spawn::prompt::{
+    format_time_budget_header, resolve_prompt_profile, role_invocation,
+};
+
+#[derive(Debug, Args)]
+pub struct ExpandPromptArgs {
+    /// Workspace root directory (defaults to `LOOM_WORKSPACE`, else `.`).
+    #[arg(long, global = true)]
+    pub workspace: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub action: ExpandPromptAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ExpandPromptAction {
+    /// Resolve the configured or effective prompt profile (`stock`, `slim-tools`,
+    /// `minimal`, or `freehand`).
+    Resolve(ResolveProfileArgs),
+
+    /// Pre-expand a `/loom:<role> [args]` prompt string for a shell runtime adapter.
+    Expand(ExpandRoleArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ResolveProfileArgs {
+    /// Raw role name (defaults to `LOOM_ROLE`, else extracted from `--prompt`).
+    #[arg(long, allow_hyphen_values = true)]
+    pub role: Option<String>,
+
+    /// Target runtime (`claude`, `codex`, `freehand`, `agy`, etc.).
+    #[arg(long, default_value = "claude", allow_hyphen_values = true)]
+    pub runtime: String,
+
+    /// Model identifier or alias (defaults to `LOOM_MODEL`).
+    #[arg(long, allow_hyphen_values = true)]
+    pub model: Option<String>,
+
+    /// Optional prompt string (used to extract role and protect `/loom:sweep*`).
+    #[arg(long, allow_hyphen_values = true)]
+    pub prompt: Option<String>,
+
+    /// Explicit requested profile override (defaults to `LOOM_PROMPT_PROFILE`, else config).
+    #[arg(long, allow_hyphen_values = true)]
+    pub requested: Option<String>,
+
+    /// Print the raw configured profile token before runtime/model-tier mapping.
+    #[arg(long)]
+    pub configured_only: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ExpandRoleArgs {
+    /// Prompt text to expand (e.g. `/loom:judge 123`).
+    #[arg(long, allow_hyphen_values = true)]
+    pub prompt: String,
+
+    /// Profile to expand under (`stock`, `slim-tools`, `minimal`, `freehand`, `auto`).
+    #[arg(long, allow_hyphen_values = true)]
+    pub profile: Option<String>,
+}
+
+/// Classify a model id or alias into `"frontier"` or `"executor"` (#17331 / #17339).
+#[must_use]
+pub fn classify_model_tier(model: Option<&str>) -> &'static str {
+    let m = model.unwrap_or("").trim().to_ascii_lowercase();
+    if m.contains("opus") || m.contains("fable") || m.contains("astra") {
+        "frontier"
+    } else if m.contains("sonnet")
+        || m.contains("haiku")
+        || m.contains("sol")
+        || m.contains("flash")
+        || m.contains("neon")
+        || m.contains("glm")
+    {
+        "executor"
+    } else {
+        "frontier"
+    }
+}
+
+/// Map a requested profile (`stock`, `slim-tools`, `minimal`, `freehand`, `auto`)
+/// + `(runtime, model, prompt)` to the effective adapter profile.
+///
+/// `/loom:sweep*` (case-insensitive) always stays `"stock"` so Claude Code
+/// retains `Task` subagent tools and slash-command expansion.
+#[must_use]
+pub fn resolve_effective_prompt_profile(
+    requested: &str,
+    runtime: &str,
+    model: Option<&str>,
+    prompt: Option<&str>,
+) -> &'static str {
+    if let Some(p) = prompt {
+        if p.to_ascii_lowercase().starts_with("/loom:sweep") {
+            return "stock";
+        }
+    }
+    let req = requested.trim().to_ascii_lowercase().replace('_', "-");
+    let rt = runtime.trim().to_ascii_lowercase();
+    match req.as_str() {
+        "" | "stock" | "default" => "stock",
+        "slim-tools" | "slim-tools-only" => {
+            if rt == "claude" {
+                "slim-tools"
+            } else {
+                "stock"
+            }
+        }
+        "minimal" => "minimal",
+        "freehand" => {
+            if matches!(rt.as_str(), "claude" | "freehand") {
+                "freehand"
+            } else {
+                "minimal"
+            }
+        }
+        "auto" => {
+            if classify_model_tier(model) == "frontier"
+                && matches!(rt.as_str(), "claude" | "freehand")
+            {
+                "freehand"
+            } else {
+                "minimal"
+            }
+        }
+        _ => "stock",
+    }
+}
+
+/// Expand a `/loom:<role> [args]` prompt for shell runtime adapters (`claude`,
+/// `codex`, `freehand`, `agy`/Tier-3) without duplicating `CLAUDE.md` or
+/// appending native-harness (`loom_read`/`loom_bash`) instructions.
+///
+/// Unknown roles, non-`/loom:*` prompts, and `/loom:sweep*` prompts pass through
+/// byte-for-byte unchanged.
+#[must_use]
+pub fn expand_adapter_role_prompt(
+    repo_root: &Path,
+    prompt: &str,
+    profile: &str,
+    started_utc: Option<&str>,
+    timeout_secs: Option<&str>,
+    deadline_utc: Option<&str>,
+) -> String {
+    if !prompt.starts_with("/loom:") || prompt.to_ascii_lowercase().starts_with("/loom:sweep") {
+        return prompt.to_string();
+    }
+    let Some((raw_role, args)) = role_invocation(prompt) else {
+        return prompt.to_string();
+    };
+    let canonical = crate::runtime_admission::canonical_role(raw_role)
+        .map(str::to_string)
+        .unwrap_or_else(|| raw_role.trim().to_ascii_lowercase().replace('_', "-"));
+    if canonical == "sweep-lifecycle" || canonical.starts_with("sweep") {
+        return prompt.to_string();
+    }
+
+    let prof_norm = profile.trim().to_ascii_lowercase().replace('_', "-");
+    let use_minimal = matches!(prof_norm.as_str(), "minimal" | "freehand" | "auto");
+    let file = format!("{canonical}.md");
+
+    let mut candidate: Option<PathBuf> = None;
+    if use_minimal {
+        candidate = [
+            repo_root.join(".loom-project/roles/minimal").join(&file),
+            repo_root.join(".loom-project/roles-minimal").join(&file),
+            repo_root.join(".loom/roles/minimal").join(&file),
+            repo_root.join(".loom/roles-minimal").join(&file),
+            repo_root.join("defaults/roles/minimal").join(&file),
+            repo_root.join("defaults/roles-minimal").join(&file),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+    }
+    if candidate.is_none() {
+        candidate = [
+            repo_root.join(".loom-project/roles").join(&file),
+            repo_root.join(".loom/roles").join(&file),
+            repo_root.join("defaults/roles").join(&file),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+    }
+
+    let Some(path) = candidate else {
+        return prompt.to_string();
+    };
+    let Ok(raw_body) = std::fs::read_to_string(&path) else {
+        return prompt.to_string();
+    };
+
+    let inv = if args.is_empty() {
+        format!("This session was invoked as `/loom:{raw_role}`, with no argument.")
+    } else {
+        format!(
+            "This session was invoked as `/loom:{raw_role} {args}`, with the argument `{args}`."
+        )
+    };
+
+    let budget_suffix = if matches!(prof_norm.as_str(), "" | "stock" | "default") {
+        String::new()
+    } else {
+        format_time_budget_header(started_utc, timeout_secs, deadline_utc)
+            .map(|line| format!("\n{line}"))
+            .unwrap_or_default()
+    };
+
+    let body = raw_body.replace("$ARGUMENTS", args);
+    let body_trimmed = body.trim_end_matches('\n');
+    format!("{inv}{budget_suffix}\n\n{body_trimmed}\n\n{inv}")
+}
+
+fn resolve_workspace(explicit: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    if let Some(ws) = std::env::var_os("LOOM_WORKSPACE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(ws);
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if let Some(common_git) = crate::git_utils::git_common_dir(&cwd) {
+        if let Some(primary) = common_git.parent() {
+            return primary.to_path_buf();
+        }
+    }
+    cwd
+}
+
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn dispatch(args: ExpandPromptArgs) -> Result<()> {
+    let root = resolve_workspace(args.workspace.as_deref());
+    let mut stdout = io::stdout().lock();
+    match args.action {
+        ExpandPromptAction::Resolve(res) => {
+            let env_profile = res
+                .requested
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| non_empty_env("LOOM_PROMPT_PROFILE"));
+            let inferred_role = res
+                .role
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| non_empty_env("LOOM_ROLE"))
+                .or_else(|| {
+                    res.prompt
+                        .as_deref()
+                        .and_then(role_invocation)
+                        .map(|(r, _)| r.to_string())
+                });
+            let configured = if let Some(ref ov) = env_profile {
+                ov.trim().to_string()
+            } else {
+                let effective_cfg = crate::config_resolver::resolve_effective_config(&root);
+                resolve_prompt_profile(&effective_cfg, inferred_role.as_deref(), None)
+            };
+            if res.configured_only {
+                write!(stdout, "{configured}")?;
+            } else {
+                let model = res
+                    .model
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| non_empty_env("LOOM_MODEL"));
+                let eff = resolve_effective_prompt_profile(
+                    &configured,
+                    &res.runtime,
+                    model.as_deref(),
+                    res.prompt.as_deref(),
+                );
+                write!(stdout, "{eff}")?;
+            }
+            stdout.flush()?;
+            Ok(())
+        }
+        ExpandPromptAction::Expand(exp) => {
+            let profile = exp
+                .profile
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| non_empty_env("LOOM_PROMPT_PROFILE"))
+                .unwrap_or_else(|| {
+                    let role = role_invocation(&exp.prompt).map(|(r, _)| r);
+                    let effective_cfg = crate::config_resolver::resolve_effective_config(&root);
+                    resolve_prompt_profile(&effective_cfg, role, None)
+                });
+            let started = non_empty_env(crate::launch_env::STEP_STARTED_UTC_ENV);
+            let timeout = non_empty_env(crate::launch_env::STEP_TIMEOUT_SECS_ENV);
+            let deadline = non_empty_env(crate::launch_env::STEP_DEADLINE_UTC_ENV);
+            let out = expand_adapter_role_prompt(
+                &root,
+                &exp.prompt,
+                &profile,
+                started.as_deref(),
+                timeout.as_deref(),
+                deadline.as_deref(),
+            );
+            write!(stdout, "{out}")?;
+            stdout.flush()?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::step_dispatch::outcome_ledger::{parse_outcome_line, OutcomeClass};
+    use crate::step_role::StepRole;
+
+    #[test]
+    fn effective_profile_routes_frontier_vs_executor_and_protects_sweep() {
+        assert_eq!(
+            resolve_effective_prompt_profile(
+                "auto",
+                "claude",
+                Some("claude-opus-4-7"),
+                Some("/loom:builder 1")
+            ),
+            "freehand"
+        );
+        assert_eq!(
+            resolve_effective_prompt_profile(
+                "auto",
+                "claude",
+                Some("claude-sonnet-4-6"),
+                Some("/loom:builder 1")
+            ),
+            "minimal"
+        );
+        assert_eq!(
+            resolve_effective_prompt_profile(
+                "auto",
+                "codex",
+                Some("gpt-6.2-astra"),
+                Some("/loom:judge 5")
+            ),
+            "minimal"
+        );
+        assert_eq!(
+            resolve_effective_prompt_profile(
+                "auto",
+                "agy",
+                Some("gemini-4-neon"),
+                Some("/loom:judge 5")
+            ),
+            "minimal"
+        );
+        assert_eq!(
+            resolve_effective_prompt_profile(
+                "auto",
+                "claude",
+                Some("opus"),
+                Some("/loom:Sweep 42")
+            ),
+            "stock"
+        );
+        assert_eq!(
+            resolve_effective_prompt_profile(
+                "slim-tools",
+                "codex",
+                Some("gpt-6.2-sol"),
+                Some("/loom:builder 1")
+            ),
+            "stock"
+        );
+    }
+
+    #[test]
+    fn expand_adapter_role_prompt_matches_shell_wrapper_and_budget_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let min_dir = tmp.path().join("defaults/roles/minimal");
+        let stock_dir = tmp.path().join("defaults/roles");
+        std::fs::create_dir_all(&min_dir).unwrap();
+        std::fs::write(min_dir.join("judge.md"), "MIN_JUDGE $ARGUMENTS\n").unwrap();
+        std::fs::write(stock_dir.join("judge.md"), "STOCK_JUDGE $ARGUMENTS\n").unwrap();
+
+        let min_out = expand_adapter_role_prompt(
+            tmp.path(),
+            "/loom:judge 77",
+            "minimal",
+            Some("2026-12-09T20:00:00Z"),
+            Some("1800"),
+            Some("2026-12-09T20:30:00Z"),
+        );
+        assert!(min_out.starts_with(
+            "This session was invoked as `/loom:judge 77`, with the argument `77`.\nTime budget: 1800s hard timeout"
+        ));
+        assert!(min_out.contains("\n\nMIN_JUDGE 77\n\n"));
+        assert!(!min_out.contains("loom_read/loom_edit"));
+
+        let slim_out = expand_adapter_role_prompt(
+            tmp.path(),
+            "/loom:judge 77",
+            "slim-tools",
+            Some("2026-12-09T20:00:00Z"),
+            Some("1800"),
+            Some("2026-12-09T20:30:00Z"),
+        );
+        assert!(slim_out.contains("Time budget: 1800s hard timeout"));
+        assert!(slim_out.contains("STOCK_JUDGE 77"));
+
+        let stock_out = expand_adapter_role_prompt(
+            tmp.path(),
+            "/loom:judge 77",
+            "stock",
+            Some("2026-12-09T20:00:00Z"),
+            Some("1800"),
+            Some("2026-12-09T20:30:00Z"),
+        );
+        assert!(!stock_out.contains("Time budget:"));
+        assert!(stock_out.contains("STOCK_JUDGE 77"));
+
+        assert_eq!(
+            expand_adapter_role_prompt(
+                tmp.path(),
+                "/loom:Sweep 77",
+                "minimal",
+                None,
+                Some("1800"),
+                None
+            ),
+            "/loom:Sweep 77"
+        );
+        assert_eq!(
+            expand_adapter_role_prompt(
+                tmp.path(),
+                "- Fix foo",
+                "minimal",
+                None,
+                Some("1800"),
+                None
+            ),
+            "- Fix foo"
+        );
+        use clap::Parser;
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: ExpandPromptArgs,
+        }
+        let parsed = TestCli::try_parse_from([
+            "test",
+            "resolve",
+            "--requested",
+            "auto",
+            "--runtime",
+            "claude",
+            "--model",
+            "opus",
+            "--prompt",
+            "- Fix leading hyphen prompt",
+        ])
+        .expect("leading hyphen prompt parses cleanly");
+        match parsed.args.action {
+            ExpandPromptAction::Resolve(r) => {
+                assert_eq!(r.prompt.as_deref(), Some("- Fix leading hyphen prompt"));
+            }
+            ExpandPromptAction::Expand(_) => panic!("expected resolve"),
+        }
+    }
+
+    #[test]
+    fn minimal_step_contracts_carry_valid_outcome_ledger_templates() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let min_dir = repo_root.join("defaults/roles/minimal");
+
+        let cases: &[(&str, StepRole, &str, &str, OutcomeClass, &str)] = &[
+            (
+                "builder.md",
+                StepRole::Builder,
+                "<N>",
+                "pr_opened",
+                OutcomeClass::Verdict,
+                "pr_opened",
+            ),
+            (
+                "judge.md",
+                StepRole::Judge,
+                "<PR>",
+                "approved",
+                OutcomeClass::Verdict,
+                "approved",
+            ),
+            ("doctor.md", StepRole::Doctor, "<PR>", "fixed", OutcomeClass::Verdict, "fixed"),
+            (
+                "curator.md",
+                StepRole::Curator,
+                "<N>",
+                "curated",
+                OutcomeClass::Verdict,
+                "curated",
+            ),
+        ];
+
+        for (file, role, target_ph, sample_reason, want_class, want_reason) in cases {
+            let text = std::fs::read_to_string(min_dir.join(file)).unwrap();
+            assert!(
+                text.contains("#14841"),
+                "{file} must warn against Bash tool-call echo (#14841)"
+            );
+            let tpl = text
+                .lines()
+                .find(|l| l.contains("LOOM_STEP_OUTCOME role="))
+                .unwrap_or_else(|| panic!("missing LOOM_STEP_OUTCOME template in {file}"))
+                .trim()
+                .trim_matches('`');
+            // Replace target placeholder, class placeholder, and reason placeholder
+            let filled = tpl
+                .replace(target_ph, "4242")
+                .replace("<verdict|noop|refused|failed>", "verdict");
+            let reason_idx = filled.find("reason=").expect("reason= field in template");
+            let concrete = format!("{}reason={sample_reason}", &filled[..reason_idx]);
+            let parsed = parse_outcome_line(&concrete, *role, 4242)
+                .unwrap_or_else(|| panic!("failed to parse {concrete:?} from {file}"));
+            assert_eq!(parsed.class, *want_class);
+            assert_eq!(parsed.reason, *want_reason);
+        }
+
+        // Champion targeted contract (`CHAMPION-STEP`)
+        let champ_text = std::fs::read_to_string(min_dir.join("champion.md")).unwrap();
+        assert!(
+            champ_text.contains("#14841"),
+            "champion.md must warn against Bash tool-call echo (#14841)"
+        );
+        assert!(
+            champ_text.contains("CHAMPION-STEP mode=<pr|issue|non-item>"),
+            "champion.md must carry CHAMPION-STEP template"
+        );
+        let pr_merge = parse_outcome_line(
+            "CHAMPION-STEP mode=pr item=99 outcome=merged",
+            StepRole::ChampionMerge,
+            99,
+        )
+        .expect("ChampionMerge line parses");
+        assert_eq!(pr_merge.class, OutcomeClass::Verdict);
+        assert_eq!(pr_merge.reason, "merged");
+
+        let issue_promo = parse_outcome_line(
+            "CHAMPION-STEP mode=issue item=88 outcome=promoted",
+            StepRole::ChampionPromote,
+            88,
+        )
+        .expect("ChampionPromote line parses");
+        assert_eq!(issue_promo.class, OutcomeClass::Verdict);
+        assert_eq!(issue_promo.reason, "promoted");
+    }
+}

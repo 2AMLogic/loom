@@ -16,7 +16,7 @@
 #
 # doctor.md carries a resync drift gate in each of its two push paths (the
 # step-9 "Pin the lease" block and the "PR Has Merge Conflicts" recipe), beside
-# the workflow-lint gate (#13896). judge.md deliberately carries no such gate:
+# the workflow-lint gate (#13896). judge-merge-conflicts.md deliberately carries no such gate:
 # its "For Simple Conflicts (Judge Resolves)" recipe instead stops, first step,
 # on a resync title and routes the PR to Doctor (#16170). Deliberately not a
 # prose-existence assertion: this suite
@@ -32,7 +32,7 @@
 #        a non-resync title                -> skipped: no release is fetched
 #        every "cannot run" shape          -> non-zero (fail closed)
 #        the #16188 race                   -> non-zero, naming the entries
-#   3. extracts judge.md's resync-title guard the same way (the first step of
+#   3. extracts judge-merge-conflicts.md's resync-title guard the same way (the first step of
 #      the simple-conflict recipe, mirrored in its skill twin) and RUNS it:
 #        either resync title               -> non-zero, routed to Doctor
 #        a non-resync title                -> exit 0 (the Simple path goes on)
@@ -89,8 +89,8 @@ DOCTOR_MD="$PROMPT_DIR/doctor.md"
 DOCTOR_GATE_MD="$PROMPT_DIR/doctor-resync-gate.md"
 DOCTOR_SKILL="$SKILLS_DIR/loom-doctor/SKILL.md"
 DOCTOR_GATE_SKILL="$SKILLS_DIR/loom-doctor/references/doctor-resync-gate.md"
-JUDGE_MD="$PROMPT_DIR/judge-rebase.md"
-JUDGE_SKILL="$SKILLS_DIR/loom-judge/references/judge-rebase.md"
+JUDGE_MD="$PROMPT_DIR/judge-merge-conflicts.md"
+JUDGE_SKILL="$SKILLS_DIR/loom-judge/references/judge-merge-conflicts.md"
 RESYNC="$SCRIPTS_DIR/resync-installed.sh"
 
 source "$TEST_DIR/lib/assert.sh"
@@ -514,18 +514,18 @@ chmod +x "$PR/.loom/scripts/resync-installed.sh"
 # =====================================================================
 # 3. Judge's simple-conflict recipe: the resync-title guard, run
 # =====================================================================
-# judge.md has no drift gate and must not grow one: Doctor owns it. Its
+# judge-merge-conflicts.md has no drift gate and must not grow one: Doctor owns it. Its
 # "For Simple Conflicts (Judge Resolves)" recipe instead stops, first step, on
 # a resync title and routes the PR to Doctor (#16170). Same discipline as
 # above: the shipped guard is extracted and RUN, never retyped.
 echo "judge's simple-conflict recipe"
 JUDGE_MARK='# Resync PR guard (#16170)'
 JUDGE_END='# End resync PR guard (#16170)'
-assert_eq 0 "$(grep -cF -- "$GATE_MARK" "$JUDGE_MD")" "judge.md carries no resync drift gate of its own: Doctor owns the gate"
-assert_eq 1 "$(grep -cF -- "$JUDGE_MARK" "$JUDGE_MD")" "judge.md carries the resync-title guard exactly once"
+assert_eq 0 "$(grep -cF -- "$GATE_MARK" "$JUDGE_MD")" "judge-merge-conflicts.md carries no resync drift gate of its own: Doctor owns the gate"
+assert_eq 1 "$(grep -cF -- "$JUDGE_MARK" "$JUDGE_MD")" "judge-merge-conflicts.md carries the resync-title guard exactly once"
 assert_eq 1 "$(grep -cF -- "$JUDGE_END" "$JUDGE_MD")" "and closes it with its end marker"
 JGATE="$(nth_gate "$JUDGE_MD" 1 "$JUDGE_MARK" "$JUDGE_END")"
-[[ -n "$JGATE" ]] || { echo "FATAL: could not extract the resync PR guard from judge.md" >&2; exit 1; }
+[[ -n "$JGATE" ]] || { echo "FATAL: could not extract the resync PR guard from judge-merge-conflicts.md" >&2; exit 1; }
 assert_contains "$JGATE" "$JUDGE_END" "the block runs marker to end marker"
 if ! bash -n <(printf '%s\n' "$JGATE"); then
     echo "FATAL: the shipped guard is not valid bash" >&2
@@ -550,7 +550,7 @@ assert_contains "$JGATE" 'gh pr view "$PR_NUMBER" --json title --jq .title' "the
 
 # The prose rule as well, in the conflict-types list: on the Complex side.
 RULES="$(awk '/^### Simple vs Complex Conflicts$/ { on = 1 } /^### For Simple Conflicts/ { exit } on' "$JUDGE_MD")"
-[[ -n "$RULES" ]] || { echo "FATAL: could not find the Simple vs Complex Conflicts rules in judge.md" >&2; exit 1; }
+[[ -n "$RULES" ]] || { echo "FATAL: could not find the Simple vs Complex Conflicts rules in judge-merge-conflicts.md" >&2; exit 1; }
 SIMPLE="$(awk '/^\*\*Simple conflicts/ { on = 1 } on && /^$/ { exit } on' <<<"$RULES")"
 COMPLEX="$(awk '/^\*\*Complex conflicts/ { on = 1 } on && /^$/ { exit } on' <<<"$RULES")"
 [[ -n "$SIMPLE" && -n "$COMPLEX" ]] || { echo "FATAL: could not find the simple and complex lists" >&2; exit 1; }
@@ -560,7 +560,7 @@ for needle in 'chore(loom): resync installed Loom to v' 'chore: resync installed
 done
 
 echo "the generated skill twin"
-assert_eq "$JGATE" "$(nth_gate "$JUDGE_SKILL" 1 "$JUDGE_MARK" "$JUDGE_END")" "loom-judge/SKILL.md carries the same guard"
+assert_eq "$JGATE" "$(nth_gate "$JUDGE_SKILL" 1 "$JUDGE_MARK" "$JUDGE_END")" "loom-judge/references/judge-merge-conflicts.md carries the same guard"
 assert_eq 1 "$(grep -cF -- "$JUDGE_MARK" "$JUDGE_SKILL")" "exactly once"
 
 # jguard <label> -- run the SHIPPED judge guard with gh stubbed, as the recipe
@@ -630,7 +630,7 @@ done
 echo "judge's DIRTY block"
 DIRTY_MARK='# Resync PR guard (#16226)'
 DIRTY_END='# End resync PR guard (#16226)'
-assert_eq 1 "$(grep -cF -- "$DIRTY_MARK" "$JUDGE_MD")" "judge.md carries the DIRTY-block guard exactly once"
+assert_eq 1 "$(grep -cF -- "$DIRTY_MARK" "$JUDGE_MD")" "judge-merge-conflicts.md carries the DIRTY-block guard exactly once"
 assert_eq 1 "$(grep -cF -- "$DIRTY_END" "$JUDGE_MD")" "and closes it with its end marker"
 
 # indented_block <file> <mark> <end> -- the one block from the line whose
@@ -646,7 +646,7 @@ indented_block() {
     ' "$1"
 }
 DGUARD="$(indented_block "$JUDGE_MD" "$DIRTY_MARK" "$DIRTY_END")"
-[[ -n "$DGUARD" ]] || { echo "FATAL: could not extract the DIRTY-block guard from judge.md" >&2; exit 1; }
+[[ -n "$DGUARD" ]] || { echo "FATAL: could not extract the DIRTY-block guard from judge-merge-conflicts.md" >&2; exit 1; }
 assert_contains "$DGUARD" "$DIRTY_END" "the block runs marker to end marker"
 if ! bash -n <(printf '%s\n' "$DGUARD"); then
     echo "FATAL: the shipped guard is not valid bash" >&2
@@ -693,7 +693,7 @@ assert_contains "$DF" 'gh pr edit $PR_NUMBER --add-label "loom:merge-conflict"' 
     "which routes the PR to Doctor with loom:merge-conflict"
 
 echo "the generated skill twin"
-assert_eq "$DGUARD" "$(indented_block "$JUDGE_SKILL" "$DIRTY_MARK" "$DIRTY_END")" "loom-judge/SKILL.md carries the same guard"
+assert_eq "$DGUARD" "$(indented_block "$JUDGE_SKILL" "$DIRTY_MARK" "$DIRTY_END")" "loom-judge/references/judge-merge-conflicts.md carries the same guard"
 assert_eq 1 "$(grep -cF -- "$DIRTY_MARK" "$JUDGE_SKILL")" "exactly once"
 
 # The hermetic repo: the PR branch one commit past base, origin/main one

@@ -425,6 +425,8 @@ Full convention and rationale: `.loom/docs/untrusted-external-content.md`. A mar
 
 For each `loom:pr` PR, verify ALL of the safety criteria (`judge-approval`, `merge-risk`, `critical-files`, `mergeable`, `recency`, `ci-green`), plus the `ratification` hold. If ANY criterion fails, do NOT merge.
 
+**Load the protected-merge functions first (#16712).** Before the first PR's criteria run, once per pass, read [`champion-protected-merge.md`](./champion-protected-merge.md) and define the functions from both “Seams to the sibling slices” and “The evaluation” in the shell the criteria run in. `merge-risk` and `critical-files` call them; an undefined function holds the PR, so skipping this step is safe but leaves the kept-set path inert.
+
 ### 0. PR facts: one read for every criterion (#12242)
 
 Run this once per PR, after the Verdict-State Janitor and before `judge-approval`.

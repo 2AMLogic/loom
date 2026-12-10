@@ -8,6 +8,13 @@
 
 > **Part 5 of 12** of [`champion-pr-merge.md`](./champion-pr-merge.md).
 
+**The rule**: once `<!-- champion:merge-risk-hold -->` is on a PR, that hold
+**binds every later tick** until a *durable, externally-observable* release
+signal exists. Your own re-read of the same diff is never such a signal.
+
+**Run this precheck before judging the axes** (it also computes the reversal
+block Step 2 is required to post):
+
 ```bash
 PR_NUMBER=<number>
 HOLD_MARKER="<!-- champion:merge-risk-hold -->"
@@ -17,6 +24,8 @@ HOLD_MARKER="<!-- champion:merge-risk-hold -->"
 MERGE_BLOCKED_BY_HOLD=false
 SELF_RELEASE=false   # #12950: set only by "Self-release" below, never by this precheck
 SELF_RELEASE_BLOCK=""
+PROTECTED_MERGE_BLOCK=""   # #16712: set only by "Self-release" step 1 on ADMIT
+PROTECTED_MERGE_NOTE=""    # #16712: set only by "Self-release" step 1 on OPERATOR / WAIT
 
 # "0. PR facts" — this pass's live read, NOT "$GH_READ": it gates the merge.
 # Comments are TRUSTED authors only (#9548, `.loom/docs/comment-trust.md`): an
@@ -258,6 +267,7 @@ fi
 |---|---|
 | `PRIOR_HOLD=false` | Judge the four axes normally. No behavior change from before #4742. |
 | `PRIOR_HOLD=true`, no `RELEASE_REASON`, "Self-release" clears (#12950) | The `merge-risk` criterion **PASS**: no kept-set path is touched and the confidence is at or above the threshold. Continue to `critical-files`. Step 2's reversal block **and** self-release block are **mandatory**. |
+| `PRIOR_HOLD=true`, no `RELEASE_REASON`, kept set, protected-merge `ADMIT` (#16712) | The `merge-risk` criterion **PASS** on mechanical evidence ([`champion-protected-merge.md`](./champion-protected-merge.md)): `RELEASE_REASON` names the safeguards. Step 2's reversal block **and** `PROTECTED_MERGE_BLOCK` are **mandatory**; Step 3 runs with `EXPECTED_HEAD=$PROTECTED_MERGE_HEAD`. `OPERATOR` (a grant widening) or `WAIT` (evidence missing) keeps the hold, and the hold bullet names which. |
 | `PRIOR_HOLD=true`, no `RELEASE_REASON`, "Self-release" does not clear | **HOLD the merge, silently.** The PR is not merged this pass regardless of how the axes read this tick, and no comment is posted (anti-spam guard already covers it). It is **not** skipped, though: `MERGE_BLOCKED_BY_HOLD=true` routes it to the **Held-PR Health Pass** (#6720), which still evaluates the `mergeable`, `recency` and `ci-green` criteria. |
 | `OPEN_CONDITION=true` (#12594), no `loom:auto-merge-ok` | **HOLD the merge** whatever (b)-(e) and the axes say — `PRIOR_HOLD=true`, `RELEASE_REASON=""`, `MERGE_BLOCKED_BY_HOLD=true`, even with no hold marker on the PR. The notice names the condition (once per condition comment). Closed only by a later trusted comment from a person (never an `x[bot]` author, never Champion) that opens with `<!-- loom:release-condition-met -->`, or that is a release instruction (`clear the hold — …`, `override: …`, `ok to merge — …`) citing the condition (the word "condition" in its body); then the rows below apply as usual. A clearing comment that does not cite it releases nothing: the condition is the hold. |
 | `PRIOR_HOLD=true`, released by `loom:auto-merge-ok` (`HOLD_OVERRIDE=true`) | The `merge-risk` criterion **PASS** by override — the axes are not re-scored. Continue to `critical-files`. Step 2's reversal block is **mandatory**. |
@@ -439,7 +449,7 @@ else
 Judge-approved and passing the mechanical safety criteria, but not
 auto-merging:
 
-$CONCERN_BULLET
+$CONCERN_BULLET${PROTECTED_MERGE_NOTE:-}
 
 **Next steps** — this hold stays in force until one of these happens; Champion re-reading the same diff will **not** clear it:
 - A human releases it and merges in one audited step: \`./.loom/scripts/merge-pr.sh $PR_NUMBER --release-hold\` (#13517). It refuses if the head moved since this hold or the Judge approval, and posts a comment naming you and the approved head. Bare \`merge-pr.sh\` still refuses \`loom:pr\` + \`loom:blocked\` together (#8112)

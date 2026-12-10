@@ -85,6 +85,9 @@ fi
 if [ -n "${CRITERION3_WAIVER_ID:-}" ]; then
   CRITICAL_BULLET="Critical-file check (#3) waived by standing authorization class \`$CRITERION3_WAIVER_ID\` (scope: $CRITERION3_WAIVER_SCOPE) — waived files: $CRITERION3_WAIVED_FILES
 <!-- champion:critical-file-waiver class=$CRITERION3_WAIVER_ID -->"
+elif [ -n "${CRITERION3_PROTECTED_FILES:-}" ]; then
+  # #16712: admitted by the protected-merge safeguards, not waived by a class.
+  CRITICAL_BULLET="Critical-file check (#3) passed by the protected-merge safeguards (#16712) — files: $CRITERION3_PROTECTED_FILES"
 else
   CRITICAL_BULLET="No critical files modified"
 fi
@@ -101,6 +104,8 @@ fi
 # held, mandatory when this merge reverses a prior hold (#4742).
 # $SELF_RELEASE_BLOCK (the `merge-risk` criterion's "Self-release", #12950): empty unless
 # Champion cleared the merge-risk judgment on its own confidence.
+# $PROTECTED_MERGE_BLOCK (#16712): empty unless the protected-merge safeguards admitted a
+# kept-set or critical-file PR; it names the evidence and the post-merge revert watch.
 PRE_MERGE_BODY=$(cat <<EOF
 **Champion Auto-Merge**
 
@@ -117,6 +122,7 @@ ${RESYNC_BULLET:+$RESYNC_BULLET
 
 ${SELF_RELEASE_BLOCK:-}
 $HOLD_REVERSAL_BLOCK
+${PROTECTED_MERGE_BLOCK:-}
 **Proceeding with merge...** If this was merged in error, you can revert with:
 \`git revert -m 1 <merge-sha>\`
 
@@ -162,6 +168,8 @@ fi
 ### Step 3: Merge the PR
 
 **Ordering invariant**: Step 2's comment is on the PR before this runs.
+
+**Protected merge (#16712)**: when this pass admitted the PR through the protected-merge safeguards (`PROTECTED_MERGE_RESULT=ADMIT`), prefix this block with `EXPECTED_HEAD=<PROTECTED_MERGE_HEAD>`. The admission, the two Judge approvals and the revert-watch registration are for that head only; the pin makes the direct merge (`--expected-head`) and the queue handoff (`--approved-sha`) refuse anything pushed after it.
 `merge-pr.sh` names no actor, so a merge without Step 2 looks like a human ran
 it (#4742).
 
@@ -507,7 +515,7 @@ which answers "which tree does this verdict describe"; this one answers **"was
 the out-of-band step actually performed, and against which tree"**.
 
 - **Who posts it**: whoever performed the step — the Builder, the operator, or
-  the Judge who witnessed a recorded live run (`judge.md` → "Live Verification
+  the Judge who witnessed a recorded live run (`judge-reference.md` → "Live Verification
   and the Circular-Fixture Smell", form (b)) — and it counts only from a
   **trusted author** (#9548: an outsider's marker is prose).
 - **Where**: a comment on the linked issue or the PR, or the PR body when the
@@ -590,7 +598,7 @@ out-of-band requirement stated only in the issue's **prose** rather than as a
 checklist item; one phrased in vocabulary nobody anticipated ("watch it for a
 fortnight"); or a criterion that is CI-checkable **as written** but whose test
 fabricates the external payload it asserts on — that last one is Judge's
-"circular fixture" smell (`judge.md` → "Live Verification and the
+"circular fixture" smell (`judge-reference.md` → "Live Verification and the
 Circular-Fixture Smell"), and the two
 mechanisms are complements, not substitutes. Do not extend the vocabulary to
 chase semantic cases (cf. `sweep.md` → "What this scan does NOT catch"): a

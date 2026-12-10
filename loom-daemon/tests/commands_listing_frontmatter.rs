@@ -95,6 +95,7 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     "champion-merge-risk-shadow",
     "champion-premise-false-evidence",
     "champion-pr-merge",
+    "champion-protected-merge",
     "champion-ratification-hold",
     "champion-targeted",
     // curator helpers
@@ -114,7 +115,16 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     // hermit helpers
     "hermit-templates",
     // judge helpers
+    "judge-ci-pending",
     "judge-ci-red",
+    "judge-claims",
+    "judge-env-gap",
+    "judge-fallback",
+    "judge-merge-conflicts",
+    "judge-pr-linking",
+    "judge-review-reconciliation",
+    "judge-trivial-fixes",
+    "judge-verdicts",
     "judge-claim",
     "judge-evaluation",
     "judge-rebase",

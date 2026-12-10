@@ -332,6 +332,8 @@ echo "--- judge.md points at the runnable recipe ---"
 
 assert_contains "$(cat "$JUDGE_MD")" "tdd_merge_base_run" \
     "judge.md names the function a Judge is expected to run"
+assert_contains "$(cat "$JUDGE_MD")" "# external-fn: tdd_merge_base_run" \
+    "judge.md's call site carries an explicit external-fn load instruction (#17340)"
 
 echo
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed, $TESTS_FAILED failed"

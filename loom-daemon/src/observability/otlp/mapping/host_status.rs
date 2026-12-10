@@ -15,6 +15,22 @@
 //! cumulative counters (`loom.host.swap_in_bytes_total`) — one gauge-typed
 //! point per tick, `loom.host.cpu_package_energy_joules_total`, unit `J`, no
 //! filtered twin and no point for a tick that could not read every package.
+//!
+//! The task counts of #17313 are outside the table for the same reason as the
+//! RSS, and ride the same host `Resource` the same way:
+//! [`HostStatusRecord::daemon_threads`] is `loom.daemon.threads` and
+//! [`HostStatusRecord::user_slice_tasks`] is `loom.host.user_slice_tasks`, one
+//! gauge-typed point per readable tick, no filtered twin.
+//!
+//! The daemon unit's own cgroup counters (#17325) are too, and ride it the
+//! same way: [`HostStatusRecord::daemon_unit_pids_current`] is
+//! `loom.daemon.unit_pids_current`,
+//! [`HostStatusRecord::daemon_unit_pids_max`] is
+//! `loom.daemon.unit_pids_max` and
+//! [`HostStatusRecord::daemon_unit_pids_events_max`] is
+//! `loom.daemon.unit_pids_events_max`; one gauge-typed point per readable
+//! tick, no filtered twin. A `pids.max` of `max` (unlimited) is not a number
+//! and has no point.
 
 use std::collections::BTreeMap;
 
@@ -93,6 +109,61 @@ pub(super) fn samples(r: &HostStatusRecord, time_unix_nano: u64) -> Vec<MetricSa
             value: number_data_point::Value::AsDouble(joules),
             time_unix_nano,
         });
+    }
+    // The daemon's thread count, its user slice's task count and its own
+    // cgroup's pids counters: one instantaneous, unlabelled gauge each per
+    // readable tick.
+    for (name, description, unit, count) in [
+        (
+            "loom.daemon.threads",
+            "Thread count of the loom-daemon process on this host (Threads from /proc/self/status), \
+             sampled instantaneously (not filtered); no point for a tick whose read failed.",
+            "{thread}",
+            r.daemon_threads,
+        ),
+        (
+            "loom.host.user_slice_tasks",
+            "Tasks (processes and threads) charged to the invoking user's systemd slice (cgroup v2 \
+             pids.current of user-<uid>.slice): the daemon and every agent subtree under it, \
+             sampled instantaneously (not filtered); no point for a tick whose read failed.",
+            "{task}",
+            r.user_slice_tasks,
+        ),
+        (
+            "loom.daemon.unit_pids_current",
+            "Tasks (processes and threads) charged to the cgroup the loom-daemon process runs in \
+             (cgroup v2 pids.current of the cgroup /proc/self/cgroup resolves to): the daemon unit, \
+             agent subtrees included, sampled instantaneously (not filtered); no point for a tick \
+             whose read failed.",
+            "{task}",
+            r.daemon_unit_pids_current,
+        ),
+        (
+            "loom.daemon.unit_pids_max",
+            "Task limit of the cgroup the loom-daemon process runs in (cgroup v2 pids.max, i.e. \
+             TasksMax); no point when the limit is `max` (unlimited) or the read failed.",
+            "{task}",
+            r.daemon_unit_pids_max,
+        ),
+        (
+            "loom.daemon.unit_pids_events_max",
+            "Fork/clone refusals charged to the cgroup the loom-daemon process runs in (the `max` \
+             counter of cgroup v2 pids.events), as read: it only grows while the cgroup lives; no \
+             point for a tick whose read failed.",
+            "{event}",
+            r.daemon_unit_pids_events_max,
+        ),
+    ] {
+        if let Some(count) = count {
+            out.push(MetricSample {
+                name,
+                description,
+                unit,
+                attributes: Vec::new(),
+                value: number_data_point::Value::AsDouble(count as f64),
+                time_unix_nano,
+            });
+        }
     }
     push_scope(&mut out, SignalScope::Host, &r.raw, &r.filtered, None, time_unix_nano);
     for v in &r.volumes {

@@ -61,6 +61,7 @@ use super::table::{ClaimDecision, ExpiredAssignment, Inputs, Mono, Policy, Refus
 use super::telemetry::{self, Call, Counters, HoldFacts};
 use crate::step_role::StepRole;
 use crate::telemetry::ops::MetricPoint;
+use crate::tokens_pool::health::{CodexAccountHold, CodexQuotaRelease};
 
 /// The span reason of a claim refused `held` by a no-progress hold
 /// ([`super::table`], #12541). On the wire it is [`RefusalReason::Cooldown`]
@@ -172,12 +173,15 @@ pub struct Server<I: Identity> {
     /// fleet aggregate. `None` on a server built without one: the answer
     /// still republishes what workers report.
     codex_health: Option<PathBuf>,
-    /// The fleet's Codex holds as workers reported them (#15091): account
-    /// name → the latest-deadline hold. Merged with the captain's own at
-    /// publish; an earlier report never shortens a later one, and entries
-    /// decay by their own deadlines (pruned on ingest and publish).
-    fleet_codex_holds:
-        Mutex<std::collections::BTreeMap<String, crate::tokens_pool::health::CodexAccountHold>>,
+    /// Live worker holds, including shorter plan deadlines observed after a
+    /// longer one. A delayed release may supersede only the older observation.
+    fleet_codex_holds: Mutex<Vec<CodexAccountHold>>,
+    /// The fleet's plan-headroom observations as workers reported them
+    /// (#16472): account name → the newest original observation time. Applied
+    /// to the captain's own workspaces by maintenance, supersedes older plan holds in
+    /// `fleet_codex_holds`, and republished on every answer until it ages out.
+    fleet_codex_releases:
+        Mutex<std::collections::BTreeMap<String, crate::tokens_pool::health::CodexQuotaRelease>>,
     /// Runs the captain's token-pool probe on demand (#13943, part 3 of
     /// #13893): one `tokens refresh --fleet` request probes now instead of
     /// at the next `tokenRankingRefresh` tick. `None` on a server built
@@ -241,7 +245,8 @@ impl<I: Identity> Server<I> {
             token_probe: None,
             last_probe_cycle: Mutex::new(None),
             codex_health: None,
-            fleet_codex_holds: Mutex::new(std::collections::BTreeMap::new()),
+            fleet_codex_holds: Mutex::new(Vec::new()),
+            fleet_codex_releases: Mutex::new(std::collections::BTreeMap::new()),
             token_refresh: None,
             token_refresh_slot: tokio::sync::Mutex::new(TokenRefreshSlot::default()),
             key_marks: Mutex::new(Exchange::new()),
@@ -301,67 +306,141 @@ impl<I: Identity> Server<I> {
         self
     }
 
-    /// Take a worker's reported Codex holds into the fleet aggregate
-    /// (#15091): the later deadline per account wins wholesale, an earlier
-    /// report never shortens a later one, and entries that have expired are
-    /// pruned. A worker that reports an account *without* a hold clears
-    /// nothing — absence is "not learned here", never "recovered".
-    fn ingest_codex_holds(&self, hb: &HeartbeatRequest) {
-        let Some(reported) = &hb.codex_holds else {
-            return;
-        };
-        let now = wall_epoch_now();
-        let mut holds = self
-            .fleet_codex_holds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        holds.retain(|_, hold| hold.cooldown_until > now);
+    /// Drop expired and superseded evidence, then add the worker's observations.
+    /// An omitted hold stays live until its deadline or a measured release.
+    fn ingest_codex_holds(
+        holds: &mut Vec<CodexAccountHold>,
+        reported: &[CodexAccountHold],
+        releases: &[CodexQuotaRelease],
+        now: u64,
+    ) {
+        holds.retain(|hold| {
+            hold.cooldown_until > now && !releases.iter().any(|r| r.supersedes(hold))
+        });
         for hold in reported
             .iter()
             .take(crate::tokens_pool::health::MAX_FLEET_HOLDS)
         {
-            if !hold.is_carriable(now) {
+            if !hold.is_carriable(now) || releases.iter().any(|r| r.supersedes(hold)) {
                 continue;
             }
-            if let Some(current) = holds.remove(&hold.name) {
-                holds.insert(hold.name.clone(), current.relayed(hold.clone()));
-            } else if holds.len() < crate::tokens_pool::health::MAX_FLEET_HOLDS {
-                holds.insert(hold.name.clone(), hold.clone());
-            }
+            hold.clone().merge_into(holds);
         }
     }
 
-    /// The Codex holds to publish (#15091): the captain's own live holds
-    /// merged with the fleet aggregate, later deadlines winning, expired
-    /// pruned, name-sorted. `None` when nothing is live — the field is
-    /// omitted, the exact body an old captain sent.
-    fn codex_holds_snapshot(&self) -> Option<Vec<crate::tokens_pool::health::CodexAccountHold>> {
-        let now = wall_epoch_now();
-        let mut merged: std::collections::BTreeMap<
-            String,
-            crate::tokens_pool::health::CodexAccountHold,
-        > = std::collections::BTreeMap::new();
-        if let Some(workspace) = &self.codex_health {
-            let roots = crate::tokens_pool::health::codex_health_roots(workspace);
-            if let Some(own) = crate::tokens_pool::health::live_codex_holds_across(&roots, now) {
-                for hold in own {
-                    merged.insert(hold.name.clone(), hold);
-                }
-            }
-        }
-        let mut fleet = self
-            .fleet_codex_holds
+    /// Take a worker's reported plan-headroom observations into the fleet
+    /// aggregate (#16472): the newest observation per account wins, aged-out
+    /// entries are pruned, and the aggregate is bounded. Absence in a report clears nothing.
+    fn ingest_codex_releases(&self, hb: &HeartbeatRequest, now: u64) {
+        let Some(reported) = &hb.codex_releases else {
+            return;
+        };
+        let mut known = self
+            .fleet_codex_releases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        fleet.retain(|_, hold| hold.cooldown_until > now);
-        for (name, hold) in fleet.iter() {
+        known.retain(|_, release| release.can_order_holds(now));
+        for release in reported
+            .iter()
+            .take(crate::tokens_pool::health::MAX_FLEET_HOLDS)
+        {
+            if !release.is_carriable(now) {
+                continue;
+            }
+            let newer = known
+                .get(&release.name)
+                .is_none_or(|have| release.observed_at > have.observed_at);
+            if !newer {
+                continue;
+            }
+            if known.len() >= crate::tokens_pool::health::MAX_FLEET_HOLDS
+                && !known.contains_key(&release.name)
+            {
+                continue;
+            }
+            known.insert(release.name.clone(), release.clone());
+        }
+    }
+
+    /// Reconcile the captain's roots from maintenance, including after a
+    /// failed write or a manual release that no peer has reported.
+    fn reconcile_codex_releases(&self) {
+        let Some(workspace) = &self.codex_health else {
+            return;
+        };
+        let now = wall_epoch_now();
+        let roots = crate::tokens_pool::health::codex_health_roots(workspace);
+        let releases = self.known_codex_releases(&roots, now);
+        if releases.is_empty() {
+            return;
+        }
+        crate::tokens_pool::health::reconcile_codex_releases_across(
+            &roots,
+            &releases,
+            crate::tokens_pool::health::FLEET_HOLD_PROVENANCE,
+            now,
+        );
+    }
+
+    /// Every plan-headroom observation the captain knows at `now`: its own
+    /// workspaces' (a release from its session watch or a manual
+    /// `accounts check --live --ranking`) merged with the fleet aggregate,
+    /// newest per account, name-sorted (#16472).
+    fn known_codex_releases(&self, roots: &[PathBuf], now: u64) -> Vec<CodexQuotaRelease> {
+        let mut merged = std::collections::BTreeMap::new();
+        for release in crate::tokens_pool::health::known_codex_releases_across(roots, now) {
+            merged.insert(release.name.clone(), release);
+        }
+        let mut fleet = self
+            .fleet_codex_releases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fleet.retain(|_, release| release.can_order_holds(now));
+        for (name, release) in fleet.iter() {
             let next = match merged.remove(name) {
-                Some(current) => current.relayed(hold.clone()),
-                None => hold.clone(),
+                Some(current) => current.relayed(release.clone()),
+                None => release.clone(),
             };
             merged.insert(name.clone(), next);
         }
-        (!merged.is_empty()).then(|| merged.into_values().collect())
+        merged.into_values().collect()
+    }
+
+    /// Apply a report and take its reply from the same ordered set of
+    /// evidence. An overlapping heartbeat cannot merge a replay into a newer
+    /// hold using a release snapshot taken before the newer hold arrived.
+    fn codex_quota_snapshot(
+        &self,
+        hb: &HeartbeatRequest,
+    ) -> (Option<Vec<CodexAccountHold>>, Option<Vec<CodexQuotaRelease>>) {
+        let roots = self
+            .codex_health
+            .as_deref()
+            .map(crate::tokens_pool::health::codex_health_roots)
+            .unwrap_or_default();
+        let now = wall_epoch_now();
+        let (fleet, releases) = {
+            let mut holds = self
+                .fleet_codex_holds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.ingest_codex_releases(hb, now);
+            let releases = self.known_codex_releases(&roots, now);
+            Self::ingest_codex_holds(
+                &mut holds,
+                hb.codex_holds.as_deref().unwrap_or_default(),
+                &releases,
+                now,
+            );
+            (holds.clone(), releases)
+        };
+        let holds = crate::tokens_pool::health::reported_codex_holds(&roots, fleet, &releases, now);
+        let releases: Vec<_> = releases
+            .into_iter()
+            .filter(|r| r.is_carriable(now))
+            .take(crate::tokens_pool::health::MAX_FLEET_HOLDS)
+            .collect();
+        (holds, (!releases.is_empty()).then_some(releases))
     }
 
     /// Answer `POST /v1/tokens-refresh` by running `probe` on demand
@@ -682,13 +761,14 @@ impl<I: Identity> Server<I> {
     fn heartbeat(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
         let hb: HeartbeatRequest = self.parse(host, body)?;
         let grace = self.with_table(|t, now, _| t.heartbeat(now, host, &hb));
-        self.ingest_codex_holds(&hb);
+        let (codex_holds, codex_releases) = self.codex_quota_snapshot(&hb);
         call.reason = grace.then(|| "grace".to_string());
         Ok(self.ok(&HeartbeatResponse {
             server_epoch: self.epoch.clone(),
             grace,
             token_probe: self.token_probe_snapshot(),
-            codex_holds: self.codex_holds_snapshot(),
+            codex_holds,
+            codex_releases,
         }))
     }
 
@@ -1554,6 +1634,7 @@ pub fn spawn_maintenance<I: Identity>(
     opts: Options,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut reconciliation = tokio::task::JoinSet::new();
         let mut sweep = tokio::time::interval(opts.sweep_interval);
         let mut reload = tokio::time::interval(opts.roster_reload);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1562,7 +1643,18 @@ pub fn spawn_maintenance<I: Identity>(
         reload.tick().await;
         loop {
             tokio::select! {
-                _ = sweep.tick() => server.sweep(),
+                _ = sweep.tick() => {
+                    server.sweep();
+                    // At most one writer, even when several roots are locked.
+                    // Heartbeat replies and sweeps can proceed during a slow write.
+                    if let Some(Err(error)) = reconciliation.try_join_next() {
+                        log::warn!("fleet-dispatch: Codex release reconciliation failed: {error}");
+                    }
+                    if server.codex_health.is_some() && reconciliation.is_empty() {
+                        let server = Arc::clone(&server);
+                        reconciliation.spawn_blocking(move || server.reconcile_codex_releases());
+                    }
+                }
                 _ = reload.tick() => {
                     let source = Arc::clone(&source);
                     match tokio::task::spawn_blocking(move || source.load()).await {

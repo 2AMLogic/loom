@@ -1539,7 +1539,7 @@ the parser accepts all three, one test each). The close carries, beside the
 
 | span attribute | value |
 |---|---|
-| `loom.step.outcome.class` | The step's `LOOM_STEP_OUTCOME` class: `verdict`, `noop`, `refused` or `failed`. **`none`** when the step wrote no parseable outcome line — a countable value, never an absence (#13521 tracks why some steps end without one). A Champion step writes a `CHAMPION-STEP` line instead (#16720): its class is that line's outcome word folded onto the four classes (`merged`/`rejected`/`triaged`/`promoted`/… → `verdict`, `held`/`requeued`/`skipped`/`blocked` → `noop`, `head-moved`/`not-eligible` → `refused`, `failed` → `failed`), read from the step's own dispatch section of its log — the same value its captain release folds, computed once at the end. A Champion step with no matching line in its own section (none, another item or mode, an unknown word, or only an earlier dispatch's line) still closes `none`. Its `pass.verdict` record keeps its own projection. |
+| `loom.step.outcome.class` | The step's `LOOM_STEP_OUTCOME` class: `verdict`, `noop`, `refused` or `failed`. **`none`** when the step wrote no parseable outcome line — a countable value, never an absence (#13521 tracks why some steps end without one). The line is read from the step's captured output, so one a session writes only inside a tool call (a Bash `echo`) is not on it and reads `none` too: measured on one worker over 382 Claude Judge dispatches, 194 read `none` and 117 of those had `echo`ed a parseable line in their last tool call (#14841; the other 77 never wrote one — 49 ended on a prose summary, 27 were killed at the step budget, 1 left no transcript). A Champion step writes a `CHAMPION-STEP` line instead (#16720): its class is that line's outcome word folded onto the four classes (`merged`/`rejected`/`triaged`/`promoted`/… → `verdict`, `held`/`requeued`/`skipped`/`blocked` → `noop`, `head-moved`/`not-eligible` → `refused`, `failed` → `failed`), read from the step's own dispatch section of its log — the same value its captain release folds, computed once at the end. A Champion step with no matching line in its own section (none, another item or mode, an unknown word, or only an earlier dispatch's line) still closes `none`. Its `pass.verdict` record keeps its own projection. |
 | `loom.step.outcome.effective_class` | The step's effective outcome class (`verdict` \| `noop` \| `refused` \| `failed` \| `none`): identical to `loom.step.outcome.class` except when raw `class=none` while a confirmed Judge `loom.step.outcome.verdict` (`approved` or `changes_requested`) was recorded, in which case `effective_class` is `verdict`. Preserves raw `loom.step.outcome.class` for compliance tracking while preventing confirmed Judge verdicts from counting as waste. |
 | `loom.step.outcome.reason` | The line's `reason` token as written (`-` folded to `_`), truncated to 64 `char`s. For a Champion step, its outcome word (`-` folded to `_`: `merged`, `held`, `requeued`, `head_moved`, …), or `broker_unavailable` for a stop that named the placement miss (#16588, #16720). Absent when the class is `none`. A later issue may close the vocabulary. |
 | `loom.step.outcome.gate` | Champion steps only (#16720): the merge gate a `requeued` or `skipped` stop named with `reason=`, bounded by `step_verdict::champion::stop_reason` — a `STOP_REASONS` token (`ci_pending`, `facts_unread`, `janitor_rc3`, …) or `merge_rc<N>`, else `unspecified`. The line's free text never reaches the span. Absent for every other outcome, including a `broker_unavailable` stop (its `reason` already is the gate), and for every non-Champion role. |
@@ -2198,7 +2198,7 @@ Long-running task liveness (Issue #10414, `observability/ops/liveness.rs`).
 `task_alive` is sampled every 60 s on its own ticker, not on the collector's
 pass. `task_faults` is emitted when a fault happens. The `task` label is a
 fixed daemon loop name: `auto_update`, `ci_telemetry`,
-`github_app_refresh` (#15327) or `role_runner.<role>`. It is never a repo, issue or path.
+`github_app_refresh` (#15327), `work_finder` (#17310) or `role_runner.<role>`. It is never a repo, issue or path.
 
 | Metric | Unit | Labels | Meaning |
 |---|---|---|---|
@@ -3820,6 +3820,62 @@ exported. A tick whose read failed omits the field and has no point rather
 than a `0`; the next successful read is exported as it is, lower or higher.
 Additive optional field: no `schema_version` bump, and a record written
 without it decodes with the field absent.
+
+**Task counts (Issue #17313).** Beside the RSS, each record carries two more
+optional counts, read on the same tick and exported the same way — raw, one
+series per host under the Resource's host identity, no `_ewma_` twin, and no
+point for a tick whose read failed:
+
+| Field | Gauge | Unit | Source |
+|---|---|---|---|
+| `daemon_threads` | `loom.daemon.threads` | `{thread}` | `Threads` from `/proc/self/status` |
+| `user_slice_tasks` | `loom.host.user_slice_tasks` | `{task}` | `pids.current` of the invoking user's systemd slice (`/sys/fs/cgroup/user.slice/user-<uid>.slice`, cgroup v2) |
+
+`daemon_threads` is the exporting `loom-daemon` process's own thread count;
+`user_slice_tasks` counts every task (processes and threads) charged to the
+user's slice — the daemon and each agent subtree under it. Together they time
+a thread-spawn refusal (`EAGAIN`) and place it: a rising `daemon_threads`
+means the daemon itself grew, a rising `user_slice_tasks` over a flat
+`daemon_threads` means something under the daemon did. Both are Linux-only
+and absent on any other platform. A real zero is exported as `0` (a slice
+with nothing in it); only an unreadable value is omitted. Additive optional
+fields: no `schema_version` bump, and a record written without them decodes
+with both absent.
+
+**Daemon unit cgroup (Issue #17325).** The two counts above do not name the
+ceiling that refused threads on loom-crew-5: the daemon's own unit cgroup
+(`loom-daemon.service`, `TasksMax`) holds the agent subtrees and sat at its
+`pids.max` while the user slice stayed far below its own. Each record therefore
+also carries three optional counters of the cgroup that `/proc/self/cgroup`
+resolves to (its `0::` entry, under the cgroup v2 mount at `/sys/fs/cgroup`),
+exported the same way — raw, one series per host, no `_ewma_` twin, one
+independent point per counter:
+
+| Field | Gauge | Unit | Source |
+|---|---|---|---|
+| `daemon_unit_pids_current` | `loom.daemon.unit_pids_current` | `{task}` | `pids.current` |
+| `daemon_unit_pids_max` | `loom.daemon.unit_pids_max` | `{task}` | `pids.max` (`TasksMax`) |
+| `daemon_unit_pids_events_max` | `loom.daemon.unit_pids_events_max` | `{event}` | the `max` line of `pids.events`: fork/clone refusals charged to the cgroup |
+
+Each is absent, never `0`, when it cannot be read: not Linux, cgroup v1, or a
+cgroup the daemon cannot resolve under the mount. A `pids.max` of `max`
+(unlimited) is not a number, so it has no point. A path spelled with `..` (a
+cgroup outside the namespace root) is not joined to the mount, and reads as
+absent. `unit_pids_events_max` only grows while the cgroup lives; its increase
+across a window is the number of refusals in it. Additive optional fields: no
+`schema_version` bump.
+
+A private cgroup namespace does not by itself make them absent. It shows a
+cgroup at its root as `0::/`, which joins to the root of whatever is mounted at
+`/sys/fs/cgroup`; which cgroup that is depends on the mount, not on the
+namespace. A container runtime that mounts the container's own cgroup there
+(Docker's default on cgroup v2, `cgroupns=private`) makes it that cgroup, so
+all three counters are present and describe the container. Measured in
+`docker run --cgroupns=private` on cgroup v2: `pids.max` followed
+`--pids-limit`, and all three equalled the host's own reading of that cgroup. A
+namespace entered without such a mount (`unshare -C` alone) leaves the real
+root cgroup there, which has no `pids.*` files, so all three are absent
+(measured).
 
 **CPU package energy (Issue #17238).** On Linux each record also carries the
 optional `cpu_package_energy_joules`: the energy the host's CPU packages have

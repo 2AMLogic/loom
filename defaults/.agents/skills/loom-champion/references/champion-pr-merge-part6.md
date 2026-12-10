@@ -124,6 +124,7 @@ STANDING_AUTH_LOCKED=0
 # pre-merge comment renders its critical-file bullet from these, so a waiver is
 # never reported as "No critical files modified".
 CRITERION3_WAIVER_ID=""; CRITERION3_WAIVER_SCOPE=""; CRITERION3_WAIVED_FILES=""
+CRITERION3_PROTECTED_FILES=""   # #16712: hits the protected-merge safeguards admitted
 
 # Repo-declared extra critical paths (#13542): `champion.extraCriticalPaths`, an
 # array of bash globs matched against the FULL repo path (`*` crosses `/`, so
@@ -170,6 +171,7 @@ extra_critical_hit() {
   return 1
 }
 
+CRITERION3_PROTECTED_RESULT=""
 extra_critical_paths_load
 if [ "${#EXTRA_CRITICAL_PATHS[@]}" -gt 0 ]; then
   # Fresh paginated read, names only (filename + previous_filename). A failed or empty read fails closed.
@@ -233,7 +235,12 @@ while IFS= read -r file; do
         echo "PASS (no suspect line, #12999): $file"
       elif [[ "$file" == *".github/workflows/"* ]] && wf_blast_green; then
         echo "PASS (WF_BLAST=green, #12677): $file"
+      elif protected_merge_admits_critical "$file" <number> 2>/dev/null; then
+        # #16712: champion-protected-merge.md; undefined (an older prompt) = not admitted.
+        CRITERION3_PROTECTED_FILES="${CRITERION3_PROTECTED_FILES:+$CRITERION3_PROTECTED_FILES, }$file"
+        echo "PASS (protected-merge safeguards, #16712): $file -- $PROTECTED_MERGE_RECORD"
       else
+        CRITERION3_PROTECTED_RESULT="${PROTECTED_MERGE_RESULT:-WAIT}"
         echo "FAIL: Critical file modified: $file${CRITERION3_SUSPECT_LINE:+ -- suspect line [$CRITERION3_SUSPECT_SECTION]: $CRITERION3_SUSPECT_LINE}"
         exit 1
       fi
@@ -270,7 +277,9 @@ exactly a version-string line change.
 
 **Declared critical paths (#13542)**: `champion.extraCriticalPaths` in `.loom/config.json` (read via `loom-daemon config get champion.extraCriticalPaths --json`, committed file as the fallback) lets a repo add its own critical paths without editing Loom-managed files. Entries are bash globs matched against the full repo path (`*` crosses `/`; anchored, not substring), for both `filename` and `previous_filename`, so a rename out of a declared path holds. The check runs before `standing_auth_eval critical` and holds on **any** edit: no `standingAuthorizations` class, carve-out (version-only, suspect-line, `WF_BLAST`) or `merge-risk` self-release clears it, and declared paths are never added to `CRITICAL_PATTERNS` or the kept set. It can only add: a built-in pattern still holds with the key set. A non-array value, or an empty or non-string entry, is skipped with a `WARN` line and adds nothing. The FAIL line and the hold comment name the matched glob (`$CRITERION3_DECLARED_PATH`).
 
-**Rationale**: Changes to these files require careful human review due to high impact.
+**Protected-merge safeguards (#16712)**: a critical-file hit that the version-only, suspect-line and `WF_BLAST` carve-outs and every standing class left uncleared is asked of `protected_merge_admits_critical` ([`champion-protected-merge.md`](./champion-protected-merge.md)) before it can FAIL. It passes (`PASS (protected-merge safeguards, #16712)`) only when the whole PR widens no grant (`forge grant-widening`), every changed file is additive or cleanly revertible (`forge revert-safety`: additive SQL migrations only, no label-schema removal, and the executable workflow definition preserved), all required CI is green on the pinned head, two Judges on different runtimes approved that head (#16709) and the post-merge revert watch is registered for it (#16710). Anything else FAILs into the durable hold below, whose notice says whether the PR waits for the operator (`state=operator`, a grant widening) or for evidence (`state=waiting`). A repo-declared path (`champion.extraCriticalPaths`) exits before the loop and never reaches this check.
+
+**Rationale**: Changes to these files have high impact; since #16712 the review that impact needs is two Judges on different runtimes plus a post-merge revert watch, and a human only for a grant widening.
 
 This criterion is deliberately kept **in addition to** the merge-risk judgment in the `merge-risk` criterion, not folded into it: it is a deterministic, wording-independent floor that hard-fails on a known list of filenames no matter how the judgment call goes. The `merge-risk` criterion is the open-ended complement — it covers the high-blast-radius surfaces this list does not enumerate (see Edge Case 10 in `champion-reference.md`: the pattern list is known to miss new critical files). Neither replaces the other, and `loom:auto-merge-ok` overrides only `merge-risk`.
 
@@ -280,7 +289,7 @@ This criterion is deliberately kept **in addition to** the merge-risk judgment i
 
 **Durable hold on FAIL, not a transient retry (#6879, #9016)**: a critical-file FAIL is a **one-way terminal state** — nothing about a diff's critical-file-ness changes without a human decision or a later push that narrows the diff — so it gets its own durable hold, never the shared "Transient failures" template in "PR Rejection Workflow" (`critical-file` is not one of that section's `CRITERION_KEY` values).
 
-Run [`champion-critical-file-hold.md`](./champion-critical-file-hold.md)'s tick immediately after the check-loop above, passing its verdict as `$CRITICAL_FILES_RESULT` (`"FAIL"` if it printed `FAIL: Critical file modified: ...` and would have exited 1; `"PASS"` otherwise), plus `$CRITERION3_SUSPECT_LINE` / `$CRITERION3_SUSPECT_SECTION` when the FAIL named a suspect line. That file owns the whole state machine: the `loom:blocked` label and its reason-only park record (#11861, was `loom:operator`), the hold / release-respected / cleared markers, the head-scoped operator release (#9016 — a hand-removed `loom:blocked` at the held head is a durable release Champion does not override on the next tick, which is what makes the documented `./.loom/scripts/merge-pr.sh <N>` human-merge path actually work against the #8112 contradiction guard), and the automatic clear when a later push narrows the diff.
+Run [`champion-critical-file-hold.md`](./champion-critical-file-hold.md)'s tick immediately after the check-loop above, passing its verdict as `$CRITICAL_FILES_RESULT` (`"FAIL"` if it printed `FAIL: Critical file modified: ...` and would have exited 1; `"PASS"` otherwise), plus `$CRITERION3_SUSPECT_LINE` / `$CRITERION3_SUSPECT_SECTION` when the FAIL named a suspect line, and `$CRITERION3_PROTECTED_RESULT` / `$PROTECTED_MERGE_WHY` when the check-loop asked the protected-merge safeguards (#16712). That file owns the whole state machine: the `loom:blocked` label and its reason-only park record (#11861, was `loom:operator`), the hold / release-respected / cleared markers, the head-scoped operator release (#9016 — a hand-removed `loom:blocked` at the held head is a durable release Champion does not override on the next tick, which is what makes the documented `./.loom/scripts/merge-pr.sh <N>` human-merge path actually work against the #8112 contradiction guard), and the automatic clear when a later push narrows the diff.
 
 A FAIL skips Steps 2-3 for this PR this pass in **every** one of those states, including a released one — releasing the hold hands the merge to the operator, never back to Champion — and `loom:auto-merge-ok` does not release it (that override is scoped to the `merge-risk` criterion). **One exception (#13321)**: when the tick prints `CF-RELEASED-HANDOFF pr=N head=<sha>` (`CF_HANDOFF=1`: a trusted release record at the current head, `loom:blocked` absent, merge-queue mode proven), the PR continues to the remaining criteria and, if they all pass, to Step 3 with `CF_HANDOFF_SHA` as its `EXPECTED_HEAD`. Step 3 is a separate shell, so prefix its block with `CF_HANDOFF=1 CF_HANDOFF_SHA=<sha>` (the tick's variables do not carry over; without them the queue-only guards below are inert); Step 3 then only ever hands it to the merge queue and never merges it directly. Every other state (`held`, `defer`, `stands`, `rearm`, an untrusted marker, direct mode) skips Steps 2-3 exactly as before.
 

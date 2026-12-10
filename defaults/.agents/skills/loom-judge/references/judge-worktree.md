@@ -167,7 +167,7 @@ managed worktree root, keeping the absolute path (the helper's `patchPath`
 output carries the workstation username and directory layout) and the patch
 contents local, never pasted into the PR. Then fall back to read-only
 review (`gh pr diff` / `git merge-tree`) per "PR Branch Isolation", or park the
-PR per "Environment Gap: Cannot Verify Here".
+PR per [judge-env-gap.md](./judge-env-gap.md).
 
 For a fork or a nonstandard head, use the existing `pr-worktree.sh` route and
 check the exact head and clean state there. The named `origin` recovery

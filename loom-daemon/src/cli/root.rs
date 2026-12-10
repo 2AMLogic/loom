@@ -62,6 +62,10 @@ pub enum Commands {
     RuntimeTool(crate::native_tools::ToolArgs),
     /// Serve the guarded native tool surface to an MCP client over stdio.
     NativeMcp(crate::native_tools::mcp::McpArgs),
+    /// Record or inspect non-blocking unattended harness/environment friction (#17334).
+    ReportFriction(crate::report_friction::ReportFrictionArgs),
+    /// Resolve prompt profiles or pre-expand `/loom:<role>` prompts for runtime adapters (#17339).
+    ExpandPrompt(crate::expand_prompt_cli::ExpandPromptArgs),
     /// Initialize a Loom workspace in a target repository
     Init(super::misc_cmds::InitArgs),
 
@@ -2357,6 +2361,8 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             verbose,
         } => handle_validate_command(&workspace, &format, strict, verbose),
         Commands::SweepOutcomes(args) => super::sweep_outcomes_cli::dispatch(args),
+        Commands::ReportFriction(args) => crate::report_friction::dispatch(args),
+        Commands::ExpandPrompt(args) => crate::expand_prompt_cli::dispatch(args),
         Commands::FleetConfig(args) => super::fleet_config::dispatch(args),
         Commands::FleetDispatch(args) => args.run().await,
         Commands::Config(args) => super::config_get::dispatch(args),

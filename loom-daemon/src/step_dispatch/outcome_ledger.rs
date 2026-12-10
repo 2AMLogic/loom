@@ -60,7 +60,8 @@
 //! on the pair arms the same doubling refusal cooldown; it still redraws.
 //!
 //! So does a spawn-time admission refusal (#14032): `runtime_rejected`,
-//! `model_runtime_mismatch` and `admission_refused` map to the ledger's
+//! `model_runtime_mismatch`, `admission_refused` and (#17336)
+//! `runtime_excluded` map to the ledger's
 //! `admission` reason (`step_end::ledger_reason`) and fall through to this
 //! effect — a launch the runtime will not take says the pair cannot run now,
 //! so redrawing it on every tick only burns slots.

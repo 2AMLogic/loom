@@ -326,6 +326,14 @@ behavior is byte-for-byte unchanged from before #6850.
   `previous_filename` of every changed file, so a rename out of a kept-set
   path is caught too. The `merge-risk` criterion's standing-authorization behavior for
   existing classes (including the `guard-hooks` example above) is unchanged.
+  The kept set is no longer an operator-only hold (#16712, ruling of 2026-12-03
+  in #16708): it is satisfied by the **protected-merge safeguards**
+  ([`champion-protected-merge.md`](./champion-protected-merge.md)) — two Judge
+  approvals from different runtimes, all required CI green on the head, an
+  established reversal and a post-merge revert watch — which are mechanical
+  evidence, not a class, so no config can grant them. Only a change that
+  widens a credential, App or token grant (`loom-daemon forge grant-widening`)
+  still needs the operator.
 - **The `critical-files` criterion reads its own file list (#12528).** `standing_auth_eval
   critical "$FILES"` re-reads the PR's files once (slurped, so every page is
   one array) and requires: the count equals the PR's `changed_files`, and the

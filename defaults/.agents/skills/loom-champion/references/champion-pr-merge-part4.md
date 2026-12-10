@@ -276,9 +276,9 @@ echo "WF_BLAST=$WF_BLAST${WF_BLAST_REASON:+ ($WF_BLAST_REASON)}"
 
 **Revertability counts only what happens on merge or roll (#12528).** A one-way effect is red only if it happens **when the PR merges or when hosts roll to it**. It is not red when it happens only because an operator later runs a tool or a runbook by hand: that action is the operator's own decision, taken with the effect in view. A PR that adds or edits a script, workflow step or runbook whose one-way action runs only on an operator's say-so is green on this axis; one that makes hosts perform the action on roll (an installer or updater rewriting installed files) stays red.
 
-**Claim/label machinery is not red by itself (#11416).** Loom's own claim, lease, label-transition, dispatch and hand-back code is judged like any other code. Writing labels or claims *when it runs* is not a one-way action: `git revert` restores the old writer, and the state it wrote is re-derivable (janitors, lease reapers, `loom-recover-orphans` and the next tick repair a stranded claim or misrouted label). "Reverting cannot undo forge labels already changed" or "a defect could strand work fleet-wide" is **not** a red reason. Judge-approved + CI green + revert restores the behavior -> green on blast radius and revertability. "Mediates merging" in the table means the merge-gate entry of the kept set, nothing wider. **Kept set** — only these stay red, held for an operator (name the entry in the hold bullet):
+**Claim/label machinery is not red by itself (#11416).** Loom's own claim, lease, label-transition, dispatch and hand-back code is judged like any other code. Writing labels or claims *when it runs* is not a one-way action: `git revert` restores the old writer, and the state it wrote is re-derivable (janitors, lease reapers, `loom-recover-orphans` and the next tick repair a stranded claim or misrouted label). "Reverting cannot undo forge labels already changed" or "a defect could strand work fleet-wide" is **not** a red reason. Judge-approved + CI green + revert restores the behavior -> green on blast radius and revertability. "Mediates merging" in the table means the merge-gate entry of the kept set, nothing wider. **Kept set** — only these stay red (name the entry in the hold bullet). Red no longer means "held for an operator" (#16712): "Self-release" step 1 sends a kept-set PR to the protected-merge safeguards ([`champion-protected-merge.md`](./champion-protected-merge.md)), which admit it on mechanical evidence, and only a grant widening waits for a human:
 - **Irreversible migration, no rollback step**: a bulk relabel, or a rename/delete in `.github/labels.yml`, of live labels without a restore step; a lease/checkpoint/registry format the previous release cannot read.
-- **The merge gate itself** — code whose output decides *whether a PR merges*: the `judge-approval`, `merge-risk`, `critical-files`, `mergeable`, `recency` and `ci-green` criteria and the sticky-hold logic (this file, `champion-critical-file-hold.md`); `merge-pr.sh`'s verdict/label/ordering guards; any code that writes or invalidates a verdict label or marker (`post-verdict.sh`, `verdict-staleness-guard.sh`, the daemon's `reconcile_pr_verdicts`, `check-review-feedback.sh`) or decides whose markers and comments are trusted (`comment_trust.rs`, `forge trusted-comments`). The gate cannot vouch for a change to itself, except that a Loom resync PR whose every kept-set file byte-matches the upstream tag passes this entry ("Resync waiver", #13096). Writing a verdict label (the Judge's `loom:pr` approval) is part of the gate, not a role hand-back; only routing that cannot make a PR mergeable (Builder/Doctor hand-backs, claims) is outside it.
+- **The merge gate itself** — code whose output decides *whether a PR merges*: the `judge-approval`, `merge-risk`, `critical-files`, `mergeable`, `recency` and `ci-green` criteria and the sticky-hold logic (this file, `champion-critical-file-hold.md`, `champion-protected-merge.md`); `merge-pr.sh`'s verdict/label/ordering guards; any code that writes or invalidates a verdict label or marker (`post-verdict.sh`, `verdict-staleness-guard.sh`, the daemon's `reconcile_pr_verdicts`, `check-review-feedback.sh`) or decides whose markers and comments are trusted (`comment_trust.rs`, `forge trusted-comments`). The gate cannot vouch for a change to itself on one review, so a change to it needs the protected-merge safeguards' second, different-runtime Judge (#16712); in addition a Loom resync PR whose every kept-set file byte-matches the upstream tag passes this entry ("Resync waiver", #13096). Writing a verdict label (the Judge's `loom:pr` approval) is part of the gate, not a role hand-back; only routing that cannot make a PR mergeable (Builder/Doctor hand-backs, claims) is outside it.
 - **The other red entries in the table above**, unchanged. A CI-workflow change with `WF_BLAST=green` (#12677) is not red for being a workflow; the rest of its diff is judged as usual. Critical files fail `critical-files` regardless, except where a `coversCriticalFiles` or `criticalFilesOnly` class applies (see `critical-files` below). A `criticalFilesOnly` class (#12648) does not change this judgment: the PR is judged on these axes as usual.
 
 **A resync PR can pass the kept-set hold, by byte equality only (#13096).** When `resync_waiver_eval` ("Resync waiver for the kept-set hold") returns `ELIGIBLE`, the merge-gate and installer entries are not red for the files it recorded; the other axes are judged as usual. Any difference, missing tag or failed read holds as before.
@@ -303,7 +303,7 @@ Operator direction (2026-10-20): Champion makes the call itself when the answer 
 
 **Order is fixed; each step can only stop the release.**
 
-1. **Kept-set check, deterministic, no judgment.** If any changed file, or any `previous_filename` on a rename, matches `KEPT_SET_PATTERNS` (hardcoded above, so no config can narrow it), or the file list cannot be read, **stop: hold as today.** No confidence is formed, so a high-confidence misjudgment cannot reach a kept-set path. Unmatched but uncertain also holds (the confidence step below).
+1. **Kept-set check, deterministic, no judgment.** If any changed file, or any `previous_filename` on a rename, matches `KEPT_SET_PATTERNS` (hardcoded above, so no config can narrow it), or the file list cannot be read, **no confidence is formed**, so a high-confidence misjudgment cannot reach a kept-set path. Instead the PR goes to the **protected-merge safeguards** ([`champion-protected-merge.md`](./champion-protected-merge.md), #16712, operator ruling 2026-12-03 in #16708): two Judge approvals of the head from different runtimes, all required CI green on it, a reversal `forge revert-safety` establishes and a registered post-merge revert watch admit it (`ADMIT` -> PASS); a grant widening found by `forge grant-widening` holds for the operator (`OPERATOR`); any missing or unreadable evidence holds until it exists (`WAIT`). An operator-named release condition (#12594) still holds first. Unmatched but uncertain also holds (the confidence step below).
 2. **State the confidence** (0-1) that a human would release this PR, from the evidence only: revertability (does `git revert -m 1` undo it), blast radius, Judge review depth (named files, what was run), and cited operator rulings on the same kind of PR (PR or comment links, e.g. a `clear the hold —` comment). A ruling that cannot be linked is not evidence. Name the single axis that was red.
 3. **Compare with the threshold.** `champion.mergeRisk.selfReleaseConfidence`, a number in (0, 1], absent = 0.9, read below. At or above it: self-release. Below it, or when the key is `1.0`: hold exactly as today.
 4. **Validate the record before passing (#16697).** A complete record is a prerequisite: the block (and Step 2's final comment body) must carry `<!-- champion:merge-risk-self-release -->` on its own line plus `- **Confidence**: <0-1> (threshold <0-1>)` matching `calibration.rs::parse_confidence`, with the score clearing the recorded threshold (`self_release_record_valid`). Otherwise treat it as a hold (post nothing, merge nothing). Do not post a standalone self-release marker from any other path.
@@ -352,9 +352,47 @@ kept_set_hit() {
 }
 
 # Only when the axes are red/unsure and no durable release signal fired:
-if kept_set_hit "$PR_NUMBER"; then
+MERGE_RISK_PROTECTED_RESULT=""
+if [ "$OPEN_CONDITION" = true ] && kept_set_hit "$PR_NUMBER"; then
   loom-daemon park-record decision --pr "$PR_NUMBER" --outcome hold >/dev/null 2>&1 || true
-  : # hold as today
+  : # an operator-named release condition (#12594) is the hold, kept set or not
+elif kept_set_hit "$PR_NUMBER"; then
+  # #16712: no confidence is formed for the kept set. The protected-merge safeguards
+  # (champion-protected-merge.md) admit it, or say why not: OPERATOR only for a grant
+  # widening, WAIT for missing evidence. Both hold exactly as today.
+  protected_merge_eval "$PR_NUMBER" "$(jq -r '.headRefOid' <<<"$PR_JSON")"
+  MERGE_RISK_PROTECTED_RESULT="$PROTECTED_MERGE_RESULT"
+  if [ "$PROTECTED_MERGE_RESULT" = ADMIT ]; then
+    if [ "$PRIOR_HOLD" = true ] && [ -z "$RELEASE_REASON" ]; then
+      RELEASE_REASON="protected-merge safeguards (#16712)"
+      MERGE_BLOCKED_BY_HOLD=false
+      HOLD_REVERSAL_BLOCK="<!-- champion:merge-risk-hold-cleared -->
+**Reversing a prior merge-risk hold** (held $HOLD_AT):
+
+- **What released it**: $RELEASE_REASON
+- **Axis that flipped**: blast radius (kept set): $PROTECTED_MERGE_RECORD
+- **Original hold concern**: <QUOTE_THE_AXIS_AND_CONCERN_FROM_THE_HOLD_COMMENT>
+"
+    fi
+    PROTECTED_MERGE_BLOCK="<!-- champion:protected-merge state=admitted head=$PROTECTED_MERGE_HEAD -->
+**Protected merge (#16712)**: $PROTECTED_MERGE_RECORD. A confirmed red required \`main\` run on the landed commit is reverted automatically (#16710); the operator can still revert or reopen after the merge.
+"
+    loom-daemon park-record decision --pr "$PR_NUMBER" --outcome pass --confidence 1 >/dev/null 2>&1 || true
+    # PASS the `merge-risk` criterion; Step 3 runs with EXPECTED_HEAD=$PROTECTED_MERGE_HEAD.
+  else
+    loom-daemon park-record decision --pr "$PR_NUMBER" --outcome hold >/dev/null 2>&1 || true
+    # Hold as today. The notice says which kind of hold it is, so the census can count the
+    # human class (state=operator) apart from PRs waiting for evidence (state=waiting).
+    if [ "$PROTECTED_MERGE_RESULT" = OPERATOR ]; then
+      PROTECTED_MERGE_NOTE="
+<!-- champion:protected-merge state=operator head=$PROTECTED_MERGE_HEAD -->
+- **Permission increase (human approval, #16712)**: $PROTECTED_MERGE_WHY"
+    else
+      PROTECTED_MERGE_NOTE="
+<!-- champion:protected-merge state=waiting head=$PROTECTED_MERGE_HEAD -->
+- **Awaiting automatic safeguards (#16712)**: $PROTECTED_MERGE_WHY. $(case "$PROTECTED_MERGE_WHY" in "reversal not established"*) printf 'This waits for rework or evidence: Champion re-checks every pass, but a reversal that is not established does not resolve by itself.' ;; *) printf 'No operator action is needed; Champion re-checks every pass and merges once the evidence exists.' ;; esac)"
+    fi
+  fi
 elif [ "$OPEN_CONDITION" = true ]; then
   : # an operator-named release condition (#12594) is the hold; Champion never self-releases it
 else
@@ -397,11 +435,15 @@ else
     : # below threshold or disabled: hold as today
   fi
 fi
+if [ "$PRIOR_HOLD" = true ] && [ "$MERGE_BLOCKED_BY_HOLD" = true ]; then
+  protected_merge_record_hold "$PR_NUMBER" merge-risk "$(jq -r '.headRefOid' <<<"$PR_JSON")" \
+    "${MERGE_RISK_PROTECTED_RESULT:-}" "$PR_JSON"
+fi
 ```
 
 **Properties that must hold.**
 
-- **A high confidence never overrides the kept set**, because step 1 runs first and ends the attempt. A kept-set PR is never self-released at any confidence, including `1.0`.
+- **A high confidence never overrides the kept set**, because step 1 runs first and ends the attempt. A kept-set PR is never self-released at any confidence, including `1.0`; only the mechanical protected-merge safeguards (#16712) admit it, and a grant widening never.
 - **`champion.mergeRisk.selfReleaseConfidence=1.0` never self-releases.** `self_release_clears` returns false for any threshold of 1.0.
 - **A complete record is a prerequisite (#16697).** `<!-- champion:merge-risk-self-release -->` is posted only through Step 2's pre-merge comment when `SELF_RELEASE=true` and the shared record check accepts the final comment body (standalone marker plus `- **Confidence**: <0-1> (threshold <0-1>)` clearing its threshold). Without that record, hold instead of posting or merging; never post a standalone marker from any other path.
 - **Nothing is carried over.** The confidence is formed on this pass against this head SHA; a self-release comment on an earlier head is never read as a release (the sticky precheck does not look for it), so a push after a self-release gets a fresh decision. The comment is an audit record of a decision made in the same pass as the merge, in the same comment as the reversal block, so it creates no new trusted-marker input (`comment-trust.md`).
@@ -421,11 +463,4 @@ reversal produced no comment either. On PR #4700 (2026-07-31) a documented hold
 on two red axes was followed ~7h later by a merge with **no** `loom:auto-merge-ok`
 label and **no** comment of any kind: the last comment on the PR is still the
 hold notice. A hold that can silently evaporate is not a hold.
-
-**The rule**: once `<!-- champion:merge-risk-hold -->` is on a PR, that hold
-**binds every later tick** until a *durable, externally-observable* release
-signal exists. Your own re-read of the same diff is never such a signal.
-
-**Run this precheck before judging the axes** (it also computes the reversal
-block Step 2 is required to post):
 

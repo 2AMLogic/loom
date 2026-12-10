@@ -50,6 +50,9 @@ KEPT_SET_PATTERNS=(
   "*merge-pr.sh" "*merge_pr*" "*verdict*" "*check-review-feedback.sh"
   "*comment_trust*" "*trusted_comments*" "*claim_reconciliation*"
   "*version_only_diff*" "*version-only-diff*"
+  # The deterministic protected-merge decision code (grant widening, revert
+  # safety): a later change confined to these files must still hit the kept set.
+  "*forge_grant_widening*" "*forge_revert_safety*"
   # The config that declares the classes: a PR must not widen its own class.
   "*.loom/config.json" "*defaults/config.json"
   # Credential and token selection.

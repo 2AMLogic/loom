@@ -566,6 +566,8 @@ KEPT_REAL_PATHS=(
     loom-daemon/src/cli/labels_migrate.rs loom-daemon/src/cli/labels_migrate_holds.rs
     loom-daemon/src/cli/worktree_remove.rs defaults/scripts/cleanup-branches.sh
     loom-daemon/src/claim_reconciliation.rs
+    loom-daemon/src/forge_grant_widening.rs loom-daemon/src/forge_grant_widening_tests.rs
+    loom-daemon/src/forge_revert_safety.rs
 )
 
 kept_set_hit() {
