@@ -14,6 +14,19 @@ fn wt() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }
 
+fn git_worktree() -> tempfile::TempDir {
+    let dir = wt();
+    for args in [&["init", "-q"][..], &["config", "core.autocrlf", "false"]] {
+        let status = Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    dir
+}
+
 fn read(root: &std::path::Path, rel: &str) -> String {
     fs::read_to_string(root.join(rel)).unwrap()
 }
@@ -79,7 +92,7 @@ fn read_takes_the_first_match_only() {
 
 #[test]
 fn splice_replaces_only_the_marker_region() {
-    let dir = wt();
+    let dir = git_worktree();
     fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
     splice_file(dir.path(), "NEW1\nNEW2").unwrap();
     assert_eq!(
@@ -124,7 +137,7 @@ fn splice_leaves_no_scratch_behind() {
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().starts_with("guide-plan."))
         .collect();
-    let dir = wt();
+    let dir = git_worktree();
     fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
     splice_file(dir.path(), "NEW").unwrap();
     assert!(splice_file(dir.path(), "NEW2").is_ok());
@@ -142,7 +155,11 @@ fn splice_leaves_no_scratch_behind() {
     names.sort();
     assert_eq!(
         names,
-        vec![RECEIPT_FILE.to_string(), "WORK_PLAN.md".to_string()],
+        vec![
+            ".git".to_string(),
+            RECEIPT_FILE.to_string(),
+            "WORK_PLAN.md".to_string()
+        ],
         "worktree holds only the plan and the receipt the verb owns"
     );
 }
@@ -293,7 +310,7 @@ fn written_render_hash_refuses_a_region_the_gate_cannot_read() {
 
 #[test]
 fn splice_records_the_stamp_free_hash_of_the_body_it_wrote() {
-    let dir = wt();
+    let dir = git_worktree();
     fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
     let derived = splice_file(dir.path(), &stamped_region(STAMP)).unwrap();
 
@@ -319,7 +336,7 @@ fn splice_records_the_stamp_free_hash_of_the_body_it_wrote() {
 
 #[test]
 fn identical_bodies_with_different_stamps_yield_one_written_hash() {
-    let dir = wt();
+    let dir = git_worktree();
     fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
     let first = splice_file(dir.path(), &stamped_region(STAMP)).unwrap();
     let second = splice_file(dir.path(), &stamped_region(OTHER_STAMP)).unwrap();
@@ -330,7 +347,7 @@ fn identical_bodies_with_different_stamps_yield_one_written_hash() {
 
 #[test]
 fn a_refused_splice_leaves_no_written_receipt_behind() {
-    let dir = wt();
+    let dir = git_worktree();
     // An earlier call's receipt: a later refusal must not leave it to be
     // read as the refused call's outcome.
     fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
@@ -350,7 +367,7 @@ fn a_refused_splice_leaves_no_written_receipt_behind() {
 
 #[test]
 fn a_splice_whose_hash_cannot_be_derived_writes_nothing_and_publishes_no_written() {
-    let dir = wt();
+    let dir = git_worktree();
     fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
     splice_file(dir.path(), &stamped_region(STAMP)).unwrap();
 
@@ -371,7 +388,7 @@ fn a_splice_that_cannot_write_the_plan_publishes_no_written_receipt() {
     if running_as_root() {
         return;
     }
-    let dir = wt();
+    let dir = git_worktree();
     fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
     let result = splice_file(dir.path(), &stamped_region(STAMP));
@@ -397,7 +414,7 @@ fn record_refuses_a_caller_supplied_written_receipt() {
 
     // A receipt the splice derived survives the refusal: an older role
     // prompt still calls `record` after a successful splice.
-    let dir = wt();
+    let dir = git_worktree();
     fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
     let derived = splice_file(dir.path(), &stamped_region(STAMP)).unwrap();
     assert!(record_receipt(dir.path(), "written", &stamped).is_err());
@@ -414,7 +431,7 @@ fn record_refuses_a_caller_supplied_written_receipt() {
 
 #[test]
 fn record_refuses_line_endings_in_either_field_and_keeps_the_genuine_receipt() {
-    let dir = wt();
+    let dir = git_worktree();
     fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
     let derived = splice_file(dir.path(), "body\n").unwrap();
     for (outcome, hash) in [

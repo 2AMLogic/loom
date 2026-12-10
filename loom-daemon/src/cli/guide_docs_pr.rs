@@ -846,10 +846,16 @@ pub(crate) enum PlanRegion {
 
 #[must_use]
 pub(crate) fn extract_plan_region(text: &str) -> PlanRegion {
+    extract_plan_region_lines(text.lines())
+}
+
+/// Judge splits on LF only. Let the receipt producer pass those lines
+/// directly while keeping the staged-diff check's existing line handling.
+pub(super) fn extract_plan_region_lines<'a>(lines: impl Iterator<Item = &'a str>) -> PlanRegion {
     let mut start_seen = false;
     let mut end_seen = false;
-    let mut lines = Vec::new();
-    for line in text.lines() {
+    let mut region = Vec::new();
+    for line in lines {
         if line == BODY_START {
             if start_seen {
                 return PlanRegion::Malformed;
@@ -861,16 +867,16 @@ pub(crate) fn extract_plan_region(text: &str) -> PlanRegion {
             }
             end_seen = true;
         } else if start_seen && !end_seen {
-            lines.push(line.to_owned());
+            region.push(line.to_owned());
         }
     }
     if !start_seen && !end_seen {
         PlanRegion::Absent
     } else if start_seen && end_seen {
-        while lines.last().is_some_and(String::is_empty) {
-            lines.pop();
+        while region.last().is_some_and(String::is_empty) {
+            region.pop();
         }
-        PlanRegion::Present(lines)
+        PlanRegion::Present(region)
     } else {
         PlanRegion::Malformed
     }

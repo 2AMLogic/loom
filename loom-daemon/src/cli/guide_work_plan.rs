@@ -38,14 +38,18 @@
 //! the hash, and `work-plan-receipt record` refuses `written`. No failure
 //! of the write or of the derivation leaves a `written` receipt behind.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 
-use super::guide_docs_pr::{extract_plan_region, strip_plan_stamp, PlanRegion};
+use super::guide_docs_pr::{extract_plan_region_lines, strip_plan_stamp, PlanRegion};
 use super::work_docs_archive::{atomic_write, read_regular};
 
 pub(crate) const RECEIPT_FILE: &str = ".loom-work-plan-receipt";
@@ -311,12 +315,9 @@ pub(crate) fn splice_text(plan: &str, body: &str) -> Result<String> {
 /// `written` receipt for the plan body that write produced (#17358).
 /// Returns the derived render hash.
 ///
-/// The file is left untouched on any failure (markers missing, file absent,
-/// read error), and no receipt survives one. The previous receipt goes
-/// first, so an earlier `written` can never be read as this call's; the
-/// hash is derived before anything is written, because a region the #15220
-/// gate cannot read has no verifiable hash; the receipt is written only
-/// after the plan is.
+/// The previous receipt goes first, so an earlier `written` can never be
+/// read as this call's. Validate and hash the blob Git would stage before
+/// replacing the plan, then publish the receipt only after the replacement.
 pub(crate) fn splice_file(docs_worktree: &Path, body: &str) -> Result<String> {
     reset_receipt(docs_worktree)?;
     let plan_path = docs_worktree.join(PLAN_FILE);
@@ -324,10 +325,89 @@ pub(crate) fn splice_file(docs_worktree: &Path, body: &str) -> Result<String> {
         bail!("{} not found in {}", PLAN_FILE, docs_worktree.display());
     };
     let spliced = splice_text(&plan, body)?;
-    let render_hash = written_render_hash(&spliced)?;
+    let blob = preview_plan_blob(docs_worktree, &spliced)?;
+    let render_hash = written_render_hash(&blob)?;
     atomic_write(&plan_path, &spliced)?;
     record_written_receipt(docs_worktree, &render_hash)?;
     Ok(render_hash)
+}
+
+/// Stage the candidate in a temporary worktree and index, using the real
+/// repo's config and attributes. `git add` considers the existing index
+/// entry when deciding whether to normalize CRLF with `text=auto`.
+fn preview_plan_blob(docs_worktree: &Path, candidate: &str) -> Result<String> {
+    let original_path = |name| {
+        plan_git(docs_worktree, |git| {
+            git.args(["rev-parse", "--path-format=absolute", "--git-path", name]);
+        })
+    };
+    let scratch = tempfile::tempdir().context("create temporary WORK_PLAN staging directory")?;
+    let worktree = scratch.path().join("worktree");
+    fs::create_dir(&worktree)?;
+    fs::write(worktree.join(PLAN_FILE), candidate)?;
+
+    // Attributes for this root-level path can come from the checkout or, if
+    // that file is absent, from the cloned index. Git ignores symlink attrs.
+    let attrs = docs_worktree.join(".gitattributes");
+    match fs::symlink_metadata(&attrs) {
+        Ok(metadata) if metadata.is_file() => {
+            fs::copy(&attrs, worktree.join(".gitattributes"))?;
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).context("inspect WORK_PLAN Git attributes"),
+    }
+    let index = scratch.path().join("index");
+    let index_path = original_path("index")?;
+    let index_path = index_path
+        .strip_suffix(b"\n")
+        .context("missing Git index path")?;
+    match fs::copy(Path::new(OsStr::from_bytes(index_path)), &index) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).context("copy Git index for WORK_PLAN staging"),
+    }
+
+    // Read existing blobs through the alternate. Candidate blobs and the
+    // temporary index disappear together, even when validation refuses.
+    let objects = scratch.path().join("objects");
+    fs::create_dir_all(objects.join("info"))?;
+    fs::write(objects.join("info/alternates"), original_path("objects")?)?;
+    let preview = |args: &[&str]| {
+        plan_git(docs_worktree, |git| {
+            git.env("GIT_WORK_TREE", &worktree)
+                .env("GIT_INDEX_FILE", &index)
+                .env("GIT_OBJECT_DIRECTORY", &objects)
+                .args([
+                    "-c",
+                    "core.splitIndex=false",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args);
+        })
+    };
+    preview(&["add", "--", PLAN_FILE])?;
+    String::from_utf8(preview(&["cat-file", "blob", ":WORK_PLAN.md"])?)
+        .context("read staged WORK_PLAN as UTF-8")
+}
+
+fn plan_git(docs_worktree: &Path, setup: impl FnOnce(&mut Command)) -> Result<Vec<u8>> {
+    let mut git = Command::new("git");
+    git.current_dir(docs_worktree).stdin(Stdio::null());
+    setup(&mut git);
+    let output = crate::cmd_out::run_command(git, Duration::from_secs(60))
+        .into_result()
+        .map_err(|err| anyhow!("cannot stage a preview of {PLAN_FILE}: {err}"))?;
+    if !output.status.success() {
+        bail!(
+            "cannot stage a preview of {PLAN_FILE}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
 }
 
 /// The render hash of a spliced plan: the first 12 hex of the sha256 of its
@@ -337,25 +417,16 @@ pub(crate) fn splice_file(docs_worktree: &Path, body: &str) -> Result<String> {
 /// the same region extraction and stamp strip the #16079 check uses.
 /// Interior blank lines are kept, and the stamp is the only part two
 /// renders of one body differ in, so they hash alike.
-pub(crate) fn written_render_hash(plan: &str) -> Result<String> {
+pub(super) fn written_render_hash(plan: &str) -> Result<String> {
     // Judge's shell extraction splits on LF only and keeps any CR, so do the
     // same: CRLF marker lines are not markers and a CR in a body line is hashed.
-    let mut lf_text = String::with_capacity(plan.len());
-    for line in plan.split('\n') {
-        // `extract_plan_region` splits with `str::lines`, which drops a CR;
-        // escape it so it survives and CRLF markers stop matching.
-        lf_text.push_str(&line.replace('\r', "\u{1}CR\u{1}"));
-        lf_text.push('\n');
-    }
-    let PlanRegion::Present(lines) = extract_plan_region(&lf_text) else {
+    let PlanRegion::Present(lines) = extract_plan_region_lines(plan.split('\n')) else {
         bail!(
             "cannot derive the {PLAN_FILE} render hash: its `guide:plan-body` markers are \
              missing, duplicated, unordered or not alone on their lines"
         );
     };
-    let mut body = strip_plan_stamp(&lines)
-        .join("\n")
-        .replace("\u{1}CR\u{1}", "\r");
+    let mut body = strip_plan_stamp(&lines).join("\n");
     body.push('\n');
     let mut digest = hex::encode(Sha256::digest(body.as_bytes()));
     digest.truncate(RENDER_HASH_LEN);

@@ -264,6 +264,16 @@ GDP_REGION='## Ready
 - **#2**: Second'
 printf '# Work Plan\n\n<!-- guide:plan-body:start -->\nOLD\n<!-- guide:plan-body:end -->\n' > "$GDP_WT/WORK_PLAN.md"
 hash_of() { { sha256sum 2>/dev/null || shasum -a 256; } 2>/dev/null | cut -c1-12; }
+# Judge's #15220 recomputation (judge-docs-only-fast-path.md, Step 5).
+judge_head_hash() {
+    local region body
+    region="$(git -C "$1" show HEAD:WORK_PLAN.md | awk '/^<!-- guide:plan-body:start -->$/ { if (s) exit 1; s = NR; next }
+         /^<!-- guide:plan-body:end -->$/   { if (!s || e) exit 1; e = NR; next }
+         s && !e { print }
+         END { if (!s || !e) exit 1 }')" || return 1
+    body="$(printf '%s\n' "$region" | sed -e '1{/^_Generated: .* (snapshot; compare against live labels)_$/d;}')"
+    printf '%s\n' "$body" | hash_of
+}
 GDP_STAMP_FREE="$(printf '%s\n' "$GDP_REGION" | hash_of)"
 GDP_STAMPED="$(printf '%s\n%s\n' "$GDP_STAMP" "$GDP_REGION" | hash_of)"
 if [[ "$GDP_STAMP_FREE" != "$GDP_STAMPED" ]]; then
@@ -284,15 +294,7 @@ assert_not_contains "$(guide_docs_pr_body)" "$GDP_STAMPED" \
     "3b-b: the PR body never carries the stamped region's hash"
 assert_eq "$(git -C "$GDP_WT" show --name-only --format= HEAD)" $'WORK_LOG.md\nWORK_PLAN.md' \
     "3b-b: the commit carries the two edited documents and never the receipt file (staging is by exact path)"
-# Judge's #15220 recomputation (judge-docs-only-fast-path.md, Step 5): the
-# lines strictly between the markers of the committed head, stamp stripped,
-# one trailing newline. It must reproduce the receipt hash.
-GDP_HEAD_REGION="$(git -C "$GDP_WT" show HEAD:WORK_PLAN.md | awk '/^<!-- guide:plan-body:start -->$/ { if (s) exit 1; s = NR; next }
-     /^<!-- guide:plan-body:end -->$/   { if (!s || e) exit 1; e = NR; next }
-     s && !e { print }
-     END { if (!s || !e) exit 1 }')"
-GDP_HEAD_BODY="$(printf '%s\n' "$GDP_HEAD_REGION" | sed -e '1{/^_Generated: .* (snapshot; compare against live labels)_$/d;}')"
-assert_eq "$(printf '%s\n' "$GDP_HEAD_BODY" | hash_of)" "$GDP_STAMP_FREE" \
+assert_eq "$(judge_head_hash "$GDP_WT")" "$GDP_STAMP_FREE" \
     "3b-b: Judge's #15220 recomputation of the committed head region reproduces the receipt hash"
 assert_eq "$(grep -c 'lock:release' "$GDP_CALLS")" "1" "3b-b: the verb released the docs-guide lock exactly once"
 assert_eq "yes" "$(awk '/^telemetry:record/{t=NR} /^lock:release/{r=NR} END{print (t && r && t<r) ? "yes" : "no"}' "$GDP_CALLS")" \
@@ -480,7 +482,7 @@ echo "Test 6b: the splice verb derives the same stamp-free hash for a stamped wr
 STAMP_LINE='_Generated: 2026-12-10T09:00:00Z (snapshot; compare against live labels)_'
 STAMPED_HASH="$(printf '%s\n%s\n' "$STAMP_LINE" "$FIXTURE_RENDER" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)"
 SPLICE_WT="$SANDBOX/hash-splice"
-mkdir -p "$SPLICE_WT"
+git init -q "$SPLICE_WT"
 printf 'head\n<!-- guide:plan-body:start -->\nOLD\n<!-- guide:plan-body:end -->\ntail\n' > "$SPLICE_WT/WORK_PLAN.md"
 VERB_HASH="$("$LOOM_DAEMON_SELF_BIN" guide work-plan-splice --docs-worktree "$SPLICE_WT" \
     <<<"$(printf '%s\n%s\n' "$STAMP_LINE" "$FIXTURE_RENDER")")"
@@ -497,6 +499,62 @@ assert_eq "$("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt read --docs-worktre
     "the splice verb recorded outcome 'written' itself"
 assert_eq "$("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt read --docs-worktree "$SPLICE_WT" --field render_hash)" "$VERB_HASH" \
     "the recorded receipt carries the derived stamp-free hash"
+
+# 6c. Compare the public verb with Judge on actual commits. An existing
+# CRLF blob under text=auto is preserved by git add, even though a fresh
+# path under that attribute would be normalized.
+echo ""
+echo "Test 6c: receipt parity with the committed WORK_PLAN.md blob"
+for mode in lf crlf verbatim legacy-auto; do
+    SPLICE_WT="$SANDBOX/hash-$mode"
+    git init -q "$SPLICE_WT"
+    git -C "$SPLICE_WT" config user.name test
+    git -C "$SPLICE_WT" config user.email test@example.com
+    git -C "$SPLICE_WT" config commit.gpgsign false
+    git -C "$SPLICE_WT" config core.autocrlf false
+    git -C "$SPLICE_WT" config core.safecrlf false
+    payload=$'A\r\nB'
+    case "$mode" in
+        lf|crlf) attr="text eol=$mode" ;;
+        verbatim) attr=-text; payload=$'A\001CR\001\r\nB' ;;
+        legacy-auto) attr=-text ;;
+    esac
+    printf 'WORK_PLAN.md %s\n' "$attr" > "$SPLICE_WT/.gitattributes"
+    printf 'head\n<!-- guide:plan-body:start -->\nOLD\r\n<!-- guide:plan-body:end -->\ntail\n' > "$SPLICE_WT/WORK_PLAN.md"
+    git -C "$SPLICE_WT" add -- .gitattributes WORK_PLAN.md
+    git -C "$SPLICE_WT" commit -qm base
+    if [[ "$mode" == crlf ]]; then
+        rm -- "$SPLICE_WT/WORK_PLAN.md"
+        git -C "$SPLICE_WT" checkout-index -- WORK_PLAN.md
+        assert_eq "$(grep -F '<!-- guide:plan-body:start -->' "$SPLICE_WT/WORK_PLAN.md")" \
+            $'<!-- guide:plan-body:start -->\r' "6c ($mode): Git checked out a CRLF marker line"
+    elif [[ "$mode" == legacy-auto ]]; then
+        printf 'WORK_PLAN.md text=auto\n' > "$SPLICE_WT/.gitattributes"
+    fi
+    before_index="$(git -C "$SPLICE_WT" rev-parse :WORK_PLAN.md)"
+    if ! VERB_HASH="$(printf '%s\n%s\n' "$STAMP_LINE" "$payload" | \
+        "$LOOM_DAEMON_SELF_BIN" guide work-plan-splice --docs-worktree "$SPLICE_WT")"; then
+        fail "6c ($mode): the splice must accept these inputs"
+        continue
+    fi
+    assert_eq "$(git -C "$SPLICE_WT" rev-parse :WORK_PLAN.md)" "$before_index" \
+        "6c ($mode): the splice leaves the real Git index untouched"
+    git -C "$SPLICE_WT" add -- WORK_PLAN.md
+    git -C "$SPLICE_WT" commit -qm splice
+    oracle_hash="$(judge_head_hash "$SPLICE_WT")"
+    assert_eq "$VERB_HASH" "$oracle_hash" "6c ($mode): the splice prints Judge's hash of the committed region"
+    assert_eq "$("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt read --docs-worktree "$SPLICE_WT" --field render_hash)" \
+        "$oracle_hash" "6c ($mode): the receipt carries Judge's hash of the committed region"
+done
+
+# A later stdin failure must invalidate the successful CLI receipt.
+if printf '\377' | "$LOOM_DAEMON_SELF_BIN" guide work-plan-splice --docs-worktree "$SPLICE_WT" 2>/dev/null; then
+    fail "6c: invalid UTF-8 on stdin must refuse the splice"
+else
+    pass "6c: invalid UTF-8 on stdin refuses the splice"
+fi
+assert_eq "$("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt read --docs-worktree "$SPLICE_WT" --field receipt)" "" \
+    "6c: invalid UTF-8 leaves no stale written receipt"
 
 # ---------------------------------------------------------------------------
 # Test 7: the generated SKILL.md mirror is in sync (#14204)
