@@ -124,7 +124,7 @@ Check for an argument passed via the slash command:
 If a number is provided (e.g., `/judge 123`), it is the target **PR**: skip "Finding Work", and gate it before any claim, label or comment (#11863):
 1. **Kind and state probe** (live, one REST read): `gh api "repos/{owner}/{repo}/issues/<number>" --jq '[(.pull_request != null), .state, ([.labels[].name] | join(","))] | @tsv'`. Refuse, writing nothing, on `false` (an issue number; Judge is a PR role), `closed`, `loom:frozen`, any `loom:operator*` label (#11861; retired names too), or a failed read. A Gitea checkout has no `gh` to read — `gh` fails there with `none of the git remotes … point to a known GitHub host` — so the probe is instead `loom-daemon forge pr view <number> --json number,state,labels,headRefOid,mergeable` (#14939), served from the Gitea API on the inherited `GITEA_URL` and `GITEA_TOKEN` (`GITEA_USERNAME` for Basic auth). Its non-zero exit is the refusal: it names an issue number, an unknown number, a missing credential or an unreadable answer. On success read the row as the TSV above — refuse on `CLOSED` or `MERGED` state, `loom:frozen`, any `loom:operator*` label, an unreadable field — and keep `.headRefOid` as the head you evaluate and `.mergeable` (`CONFLICTING` is the merge-conflict case below).
 2. **Stage**: `loom:review-requested` (or `loom:reviewing` alone) → claim exactly as Primary Queue step 2 (stale check, PR lease, then the label) and evaluate. A lease held by your own `$LOOM_SWEEP_ID` is yours, not a peer's: a daemon step pre-takes it, and `lease pr claim` re-attaches (exit 0, "already held by this claimant") — continue and add `loom:reviewing` yourself, the same override `LEASE_ALREADY_HELD` has in `builder.md`. Neither those nor a verdict label (e.g. only `loom:important`) → "Fallback Queue" rules (guard, review only, never claim or label). A verdict label without `loom:review-requested` → no-op, unless the operator asked for this re-review (see "Exception"), or this is an independent second review (next).
-   **Independent second review (#16709).** A protected PR (Champion's hold) needs two approvals of one head from two different runtimes, and the daemon draws a Judge step for a `loom:pr` PR whose proof is still one runtime short, on a runtime other than the first. So with `loom:pr` (alone of the verdict labels, `loom:blocked` beside it or not), run `loom-daemon forge verdict-proof <n>`. Its line `LOOM-VERDICT-PROOF INCOMPLETE … head=<sha> runtimes=<list> awaiting-second-runtime…` (exit 10), with `$LOOM_RUNTIME` set and not in `<list>`, makes this pass the second review: claim exactly as step 2 (PR lease, then add `loom:reviewing`), review `<sha>` (the live head; it is the one approved), and post through `post-verdict.sh`, whose gate posts a different-runtime approval of the same head instead of deduping it. Changes requested are posted as usual. Any other answer (COMPLETE, another reason, your runtime listed, no `$LOOM_RUNTIME`, exit 1 or 2) keeps the no-op. Only a daemon-dispatched Judge counts toward the proof: an approval counts only when a daemon Judge step lease on the PR records the session and runtime, so an in-session run reviews for the record but never completes it.
+   **Independent second review (#16709).** A protected PR (Champion's hold) needs two approvals of one head from two different runtimes, and the daemon draws a Judge step for a `loom:pr` PR whose proof is still one runtime short, on a runtime other than the first. So with `loom:pr` (alone of the verdict labels, `loom:blocked` beside it or not), run `loom-daemon forge verdict-proof <n>`. Its line `LOOM-VERDICT-PROOF INCOMPLETE … head=<sha> runtimes=<list> awaiting-second-runtime…` (exit 10), with `$LOOM_RUNTIME` set and not in `<list>`, makes this pass the second review: claim exactly as step 2 (PR lease, then add `loom:reviewing`), review `<sha>` (the live head; it is the one approved), and post through `post-verdict.sh`, whose gate posts a different-runtime approval of the same head instead of deduping it. For a daemon Judge step (`$LOOM_SWEEP_ID` matches `step-judge-<n>-*`) on a protected hold waiting at this head, `runtimes=none no-attributed-approval` (exit 10) requests the first bound review. Verify the waiting hold, live SHA and `loom:pr` before claiming. The next dispatch excludes the runtime of that first bound approval. Changes requested are posted as usual. Any other answer (COMPLETE, another reason, your runtime listed, no `$LOOM_RUNTIME`, exit 1 or 2) keeps the no-op. Only a daemon-dispatched Judge counts toward the proof: an approval counts only when a daemon Judge step lease on the PR records the session and runtime, so an in-session run reviews for the record but never completes it.
 3. End with the outcome line from `.loom/docs/targeted-role-invocation.md`: `LOOM_STEP_OUTCOME role=judge target=<n> class=<verdict|noop|refused|failed> reason=<token>`. It is the **last line of your final reply's text** (`target` is the bare PR number, no `#`). Never `echo` or `printf` it from a tool call: a tool call's output returns to you and is never captured, so a line written only there is a missing line, and the step is counted `class=none` although it ran and posted its verdict (#14841).
 
 If no argument is provided, use the normal finding work workflow below.
@@ -1048,13 +1048,36 @@ The issue can change after the Builder claimed it (2AMLogic/2am, 2026-10-08: a P
 For each declaration outside Markdown code, set `ISSUE_NUMBER` to its number. Set `ISSUE_REPO` to the PR repository for `#N`, or to the named repository for `OWNER/REPO#N`. Read the requirements in the trusted listing and compare them with the implementation. Use a `PRIOR_SPEC` only from a verdict for this same repository and issue number.
 
 ```bash
+# spec_reconcile [prior-spec-line]   (#10862)
+# stdin: `loom-daemon forge trusted-comments --fetch "$ISSUE_NUMBER" --repo "$ISSUE_REPO" --with-body` (REST listing;
+# the issue itself is the one item without `issue_url`, and survives only if trusted).
+# Prints `spec=<16 hex of whitespace-normalized body> comments=<id>@<updated_at>,...`
+# then a `baseline:` line. Pass a `spec=... comments=...` line from an earlier
+# verdict to compare; with none, it says so rather than reconstructing a diff.
+spec_reconcile() {
+    local prior="${1:-}" listing body ids cur
+    listing=$(cat)
+    body=$(printf '%s' "$listing" | jq -r '[.[] | select(has("issue_url") | not)][0].body // "<untrusted-or-absent>"' |
+        tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')
+    ids=$(printf '%s' "$listing" | jq -r '[.[] | select(has("issue_url")) | "\(.id)@\(.updated_at)"] | sort | join(",")')
+    cur="spec=$(printf '%s' "$body" | sha256sum | cut -c1-16) comments=$ids"
+    echo "$cur"
+    if [ -z "$prior" ]; then
+        echo "baseline: none - no earlier spec baseline available; reviewed against current requirements"
+    elif [ "$prior" = "$cur" ]; then
+        echo "baseline: unchanged since $prior"
+    else
+        echo "baseline: CHANGED since [$prior] - reconcile the differences with the PR scope before approving"
+    fi
+}
+
 set -o pipefail
 ISSUE_HASH_N=$(gh api "repos/$ISSUE_REPO/issues/$ISSUE_NUMBER" --jq .body | sha256sum | cut -d' ' -f1) || exit 1
 ISSUE_LISTING=$(loom-daemon forge trusted-comments --fetch "$ISSUE_NUMBER" --repo "$ISSUE_REPO" --with-body) || exit 1
 printf '%s\n' "$ISSUE_LISTING" | spec_reconcile "${PRIOR_SPEC:-}"
 ```
 
-`spec_reconcile` is in `judge-reference.md` § "Spec Reconciliation". Copy its `spec=… comments=…` and `baseline:` lines into the verdict under the issue reference so later reviews can match the baseline to the same issue.
+Define `spec_reconcile` from this block before calling it. Copy its `spec=… comments=…` and `baseline:` lines into the verdict under the issue reference so later reviews can match the baseline to the same issue. How to read the result: `judge-reference.md` § "Spec Reconciliation".
 
 - **Approval requires an explicit reconcile statement.** Name each material difference between the current requirements and the PR's scope or implementation and how it is resolved, or state that none exist. A `Part of #N` PR is judged against the part it declares; record that partial scope as intentional.
 - **An unreconciled material conflict is `changes-requested`** through the existing Doctor path, even with CI green. Formatting-only edits need no restart.
@@ -1081,8 +1104,10 @@ gh pr view <number> --json body --jq '.body' | grep -E '^TDD:'
 gh pr diff <number> --name-only | grep -F "<path from the TDD: yes line>"
 
 # ...then RUN that test against the merge-base tree; it must FAIL there.
-# Prints VERIFIED / CONTRADICTED / UNRUNNABLE. Recipe: judge-reference.md
-# -> "Merge-Base Run for a `TDD: yes` Claim".
+# Prints VERIFIED / CONTRADICTED / UNRUNNABLE.
+# external-fn: tdd_merge_base_run - only when the PR's Test Plan says `TDD: yes`;
+# FIRST load judge-reference.md -> "Merge-Base Run for a `TDD: yes` Claim"
+# and define the function from there (it is not defined in this file).
 tdd_merge_base_run "$(git merge-base origin/main HEAD)" "<path>" <test command>
 ```
 

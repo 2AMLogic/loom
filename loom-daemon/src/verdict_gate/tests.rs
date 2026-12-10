@@ -1283,6 +1283,23 @@ fn an_approval_from_another_runtime_is_not_deduped() {
 }
 
 #[test]
+fn first_bound_review_of_a_waiting_hold_can_follow_a_recent_legacy_approval() {
+    let l = labels(&["loom:blocked", "loom:pr", "loom:reviewing"]);
+    let session = "step-judge-7-2";
+    let records = [
+        comment(HEAD, "approved", "2026-10-06T13:44:00Z"),
+        json!({"body":format!("<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->")}),
+        json!({"id":3, "user":{"type":"Bot"}, "body":format!("<!-- loom:pr-lease role=judge host=h sweep={session} step=judge runtime=codex -->")}),
+    ];
+    let mut i = input(VerdictKind::Approved, Some(&records), Some(&l), "");
+    i.own_sweep = Some(session);
+    i.own_runtime = Some("codex");
+    assert!(matches!(decide(&i), Decision::Proceed(_)));
+    i.own_sweep = Some("unbound");
+    assert!(matches!(decide(&i), Decision::Dedupe(_)));
+}
+
+#[test]
 fn the_pre_16709_dedupe_holds_whenever_either_runtime_is_unknown_or_equal() {
     let l = labels(&["loom:review-requested"]);
     let claude = [attributed(
