@@ -593,7 +593,7 @@ mod tests {
             "champion.md must warn against Bash tool-call echo (#14841)"
         );
         assert!(
-            champ_text.contains("gh issue view <N> --json body --jq .body | loom-daemon park-record parse --json")
+            champ_text.contains("issue view <N> --json body --jq .body | loom-daemon park-record parse --json")
                 && champ_text.contains("nonempty `blockers`")
                 && champ_text.contains("champion_merge")
                 && champ_text.contains("champion_promote"),
