@@ -581,7 +581,15 @@ fn daemon_unit_pids_is_never_a_fabricated_zero() {
         .and_then(|b| parse_own_cgroup_path(&b))
     {
         let dir = Path::new("/sys/fs/cgroup").join(rel);
-        assert_eq!(live, read_cgroup_pids(&dir));
+        let reread = read_cgroup_pids(&dir);
+        assert_eq!(live.max, reread.max);
+        assert_eq!(live.events_max, reread.events_max);
+
+        // pids.current is a live task count and can change between reads.
+        assert_eq!(live.current.is_some(), reread.current.is_some());
+        if let Some(current) = live.current {
+            assert!(current > 0);
+        }
     } else {
         assert_eq!(live, CgroupPids::default());
     }
