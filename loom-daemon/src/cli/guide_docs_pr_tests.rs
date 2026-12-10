@@ -1860,14 +1860,14 @@ fn plan_body_region_changed_with_receipt_proceeds() {
     let fx = Fixture::new();
     commit_plan_in_fixture(&fx, &plan_with_region(STAMP_BASE, REGION_BASE, "Footer."));
     fx.edit("WORK_PLAN.md", &plan_with_region(STAMP_HEAD, REGION_HEAD, "Footer."));
-    fx.receipt("6c47a827e98f");
+    fx.receipt("acee8c26a3e6");
 
     let (result, _) = run(&fx.env());
     result.unwrap();
     assert_eq!(fx.committed_files(), "WORK_PLAN.md\n");
     assert_eq!(
         receipt_lines(&fx.pr_body()),
-        vec!["- **WORK_PLAN check**: written (render-hash 6c47a827e98f".to_string()]
+        vec!["- **WORK_PLAN check**: written (render-hash acee8c26a3e6".to_string()]
     );
     fx.assert_lock_released_once();
 }
@@ -1913,6 +1913,23 @@ fn a_region_step_3_spliced_is_rendered_with_its_stamp_free_render_hash() {
         .find(|line| line.contains("**WORK_PLAN check**"))
         .unwrap();
     assert_eq!(regex.captures(line).unwrap().get(1).unwrap().as_str(), derived);
+    fx.assert_lock_released_once();
+}
+
+#[test]
+#[serial_test::serial]
+fn a_written_receipt_that_staging_invalidated_is_refused() {
+    // #17358: the post-stage hook rewrites the plan after the splice hashed
+    // it, so the receipt no longer describes the blob Step 5 would publish.
+    let fx = Fixture::new();
+    commit_plan_in_fixture(&fx, &plan_with_region(STAMP_BASE, REGION_BASE, "Footer."));
+    splice_file(&fx.wt, &format!("{STAMP_HEAD}\n{REGION_HEAD}\n")).unwrap();
+    fx.hook("sed -i 's/$/ /' WORK_PLAN.md\necho WORK_PLAN.md");
+
+    let (result, _) = run(&fx.env());
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("claims render-hash"), "{error}");
+    assert!(error.contains("#17358"), "{error}");
     fx.assert_lock_released_once();
 }
 

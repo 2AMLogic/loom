@@ -2281,13 +2281,13 @@ itself and prints the hash, which `update_work_plan()` captures into
 therefore hash alike, exactly as the gate computes it.
 `work-plan-receipt record` refuses `written`, so a caller-supplied hash of
 the stamped region can no longer be published as the hash of a successful
-write. The verb clears any earlier receipt before it writes, derives the
-hash before it writes the plan, and records the receipt only after the plan
-is on disk: a refused splice, a region whose hash cannot be derived (markers
-missing, duplicated, unordered or not alone on their lines) or a failed
-write leaves no `written` receipt — fresh or stale — and is classified
-`write-failed`. Every other outcome is still classified and hashed by
-`update_work_plan()` as before.
+write. The verb clears any earlier receipt before it writes, writes the
+plan, derives the hash from the staged result and records the receipt only
+if that succeeds; on any failure it restores the previous plan. A refused
+splice, a region whose hash cannot be derived (markers missing, duplicated,
+unordered or not alone on their lines) or a failed write leaves no `written`
+receipt — fresh or stale — and is classified `write-failed`. Every other
+outcome is still classified and hashed by `update_work_plan()` as before.
 
 ### Step 4: Check README.md Staleness
 

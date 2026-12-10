@@ -1010,7 +1010,46 @@ fn verify_work_plan_region_receipt(
                  update_work_plan() instead of hand-editing {WORK_PLAN_PATH}."
             ),
         ),
-        PlanRegionChange::BodyChanged | PlanRegionChange::MarkersChangedOrMalformed => Ok(()),
+        PlanRegionChange::BodyChanged | PlanRegionChange::MarkersChangedOrMalformed => {
+            verify_written_receipt_hash(env, receipt, staged.as_deref())
+        }
+    }
+}
+
+/// #17358: a `written` receipt is the splice's claim about the plan it wrote.
+/// Step 5 stages the files again (clean filters, the post-stage hook), so
+/// compare the receipt with the stamp-free hash of the blob that will be
+/// published and refuse a mismatch: Judge's #15220 gate recomputes exactly
+/// that hash from the committed head region.
+fn verify_written_receipt_hash(
+    env: &DocsPrEnv,
+    receipt: Option<&WorkPlanReceipt>,
+    staged: Option<&str>,
+) -> Result<()> {
+    let Some(receipt) = receipt.filter(|r| r.outcome == super::guide_work_plan::WRITTEN) else {
+        return Ok(());
+    };
+    let actual = staged.map(super::guide_work_plan::written_render_hash);
+    let claimed = receipt.render_hash.as_deref().unwrap_or("none");
+    match actual {
+        Some(Ok(hash)) if hash == claimed => Ok(()),
+        other => {
+            let found = match other {
+                Some(Ok(hash)) => hash,
+                Some(Err(err)) => format!("underivable ({err})"),
+                None => "no staged plan".to_string(),
+            };
+            fail_closed(
+                env,
+                format!(
+                    "refusing to open docs PR: the `written` {RECEIPT_FILE} claims render-hash \
+                     {claimed} but the staged {WORK_PLAN_PATH} region hashes to {found}, so \
+                     Step 5's staging (a clean filter or the post-stage hook) changed the plan \
+                     after the splice hashed it (#17358). Failing closed: discarding this \
+                     tick's staged docs diff, no docs PR."
+                ),
+            )
+        }
     }
 }
 
