@@ -558,25 +558,38 @@ mod tests {
         // Regression guards for live production invariants (#17345)
         let curator_text = std::fs::read_to_string(min_dir.join("curator.md")).unwrap();
         assert!(
-            curator_text.contains("lacks `loom:triage`"),
-            "curator.md must guard nothing_to_add on absence of loom:triage (#17345)"
+            curator_text.lines().any(|line| {
+                line.contains("Return `noop` / `nothing_to_add` only if")
+                    && line.contains("already `loom:curated`, complete, lacks `loom:triage`")
+                    && line.contains("and has no unanswered `NEEDS REVISION`")
+            }),
+            "curator.md must guard the no-op on both triage and pending revisions (#17345)"
         );
         assert!(
             curator_text.contains("<!-- loom:estimate"),
             "curator.md must include loom:estimate forecast marker (#17345)"
         );
         assert!(
-            curator_text.contains("--remove-label \"loom:curating\" --remove-label \"loom:triage\""),
-            "curator.md must explicitly remove loom:curating and loom:triage after curation-complete (#17345)"
+            curator_text.lines().any(|line| {
+                line.contains("Only after a successful `curation-complete`, close, park, or operator escalation")
+                    && line.contains("--remove-label \"loom:curating\" --remove-label \"loom:triage\"")
+                    && line.contains("If `curation-complete` fails, keep `loom:triage`")
+            }),
+            "curator.md must retain triage on failure and remove both labels after success (#17345)"
         );
 
         let builder_text = std::fs::read_to_string(min_dir.join("builder.md")).unwrap();
         assert!(
-            builder_text.contains("loom-daemon park-record apply")
-                && builder_text
-                    .contains("--remove-label \"loom:building\" --remove-label \"loom:issue\"")
-                && builder_text.contains(".no-changes-needed"),
-            "builder.md must document atomic non-PR exits (#13054 / #17345)"
+            builder_text.split('`').any(|command| {
+                command.starts_with("loom-daemon park-record apply --issue <N>")
+                    && command.contains("--remove-label loom:building")
+                    && command.contains("--remove-label loom:issue")
+            }),
+            "builder.md must remove both labels within the park command (#13054 / #17345)"
+        );
+        assert!(
+            builder_text.contains(".no-changes-needed"),
+            "builder.md must record a deliberate no-op (#17345)"
         );
 
         let judge_text = std::fs::read_to_string(min_dir.join("judge.md")).unwrap();
@@ -593,11 +606,26 @@ mod tests {
             "champion.md must warn against Bash tool-call echo (#14841)"
         );
         assert!(
-            champ_text.contains("issue view <N> --json body --jq .body | loom-daemon park-record parse --json")
-                && champ_text.contains("nonempty `blockers`")
-                && champ_text.contains("champion_merge")
-                && champ_text.contains("champion_promote"),
-            "champion.md must guard loom:blocked unparking and pre-claimed lease release for both step roles (#17345)"
+            champ_text.contains(
+                "issue view <N> --json body --jq .body | loom-daemon park-record parse --json"
+            ) && champ_text.contains("nonempty `blockers`"),
+            "champion.md must guard loom:blocked unparking (#17345)"
+        );
+        assert!(
+            champ_text.split('`').any(|command| {
+                command.starts_with("loom-daemon lease pr release <N> --role champion")
+                    && command.contains("--step <champion_merge|champion_promote>")
+                    && command.contains("--outcome <outcome>")
+            }),
+            "champion.md must release the pre-claimed lease for both targeted steps (#17345)"
+        );
+        assert!(
+            champ_text.contains(
+                "Promotion candidates carry `loom:curated`, `loom:architect`, `loom:hermit`, or `loom:auditor`."
+            ) && champ_text.contains("`--issue <N>`: only open promotion candidate `<N>`")
+                && champ_text.contains("+ open promotion candidates")
+                && champ_text.contains("`--non-item`: process `loom:epic` as epics"),
+            "champion.md must reserve epic processing for non-item mode"
         );
         let champ_tpl = champ_text
             .lines()
