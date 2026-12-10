@@ -104,10 +104,10 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// The Guide role's Step 3 depends on a changed contract of two `guide`
 /// verbs (#17358): `work-plan-splice` records the `written` receipt with a
 /// render hash it derives from the plan body it wrote, and
-/// `work-plan-receipt record` refuses that outcome. A daemon of 0.20.121 or
+/// `work-plan-receipt record` refuses that outcome. A daemon of 0.20.122 or
 /// older splices and records nothing, so the prompt that no longer records
 /// `written` itself leaves a changed region unreceipted and Step 5 fails it
-/// closed (#16079). Its floor is 0.20.122 (`VERSION` + 1, #14985), the
+/// closed (#16079). Its floor is 0.20.123 (`VERSION` + 1, #14985), the
 /// release this change ships as.
 ///
 /// `resync-installed.sh` moves custom roles to `.loom-project/roles/`
@@ -119,7 +119,7 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.122";
+pub const REQUIRES_DAEMON: &str = "0.20.123";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
