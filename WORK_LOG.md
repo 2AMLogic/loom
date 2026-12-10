@@ -19,6 +19,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-10
 
+- **PR #17291**: refactor(skills): package sub-docs in references and enforce <22KB cap
+- **Issue #17278** (closed): refactor(skills): package sub-docs in references/, enforce <22KB cap, and add operator /loom-* skills
 - **PR #17355**: fix: a skipped workflow run no longer replaces an earlier CI result
 - **PR #17353**: fix(minimal-roles): resolve doctor handback SHA from the PR worktree
 - **PR #17349**: feat: allow attended cross-repo decision resolve and stamp reversal flag
