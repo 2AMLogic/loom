@@ -755,6 +755,13 @@ impl GhForge {
         format!("repos/{slug}/issues/{issue}")
     }
 
+    /// Bodies of the issue's comments from trusted authors only (#9548).
+    fn trusted_comment_bodies(&self, issue: u64) -> Result<Vec<String>, String> {
+        let policy = crate::comment_trust::TrustPolicy::for_root(&self.repo_root);
+        let comments = self.issue_comments(issue)?;
+        Ok(crate::comment_trust::records::bodies(&policy.filter(comments)))
+    }
+
     fn issue_comments(&self, issue: u64) -> Result<Vec<serde_json::Value>, String> {
         let path = format!("{}/comments", self.issue_path(issue));
         let r = self.gh(AccessIntent::Read, &["api", &path, "--paginate"]);
@@ -872,9 +879,7 @@ impl Forge for GhForge {
         let comment_bodies = if comment_count == 0 {
             Vec::new()
         } else {
-            let policy = crate::comment_trust::TrustPolicy::for_root(&self.repo_root);
-            let comments = self.issue_comments(issue)?;
-            crate::comment_trust::records::bodies(&policy.filter(comments))
+            self.trusted_comment_bodies(issue)?
         };
         let mut chunks: Vec<&str> = Vec::new();
         if body_trusted {
