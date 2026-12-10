@@ -314,6 +314,9 @@ pub struct PullMarkers {
     /// A Champion hold stands ([`crate::champion_hold::standing_hold`]).
     #[serde(default)]
     pub champion_hold: bool,
+    /// Champion must inspect a legacy hold or retry its same-head safeguards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_protected: bool,
     /// Doctor must not be drawn for this held PR: the Doctor-cycle cap was
     /// hit after the latest hold ([`crate::champion_hold::doctor_cycle_capped`]),
     /// or the multi-reviewer thrash bound fired on the same comments
@@ -1292,7 +1295,9 @@ impl PullMarkers {
     ) -> Self {
         use crate::champion_hold;
         let bodies = trusted.bodies();
+        use crate::champion_hold::{protected_hold, ProtectedHold};
         let standing = champion_hold::standing_hold(bodies);
+        let protected = standing.map_or(ProtectedHold::Bound, |kind| protected_hold(bodies, kind));
         let record = champion_hold::hold_at_reviewed_head(bodies, trusted.records(), nwo, pr);
         let (hold_head, hold_auth) = record.unzip();
         let thrash = champion_hold::review_thrash::read(bodies, thrash_heads);
@@ -1300,13 +1305,17 @@ impl PullMarkers {
         let record_due = thrash.record_due;
         Self {
             champion_hold: standing.is_some(),
+            retry_protected: protected != ProtectedHold::Bound,
             doctor_cycle_capped: champion_hold::doctor_cycle_capped(bodies) || stopped,
             thrash_record_due: thrash.thrash.filter(|_| record_due),
             hold_head,
             hold_auth: hold_auth.flatten(),
-            second_review: crate::verdict_gate::independent::second_review_wanted(
-                trusted.records(),
-            ),
+            second_review: match protected {
+                ProtectedHold::Waiting(head) => {
+                    crate::verdict_gate::independent::second_review_wanted(trusted.records(), &head)
+                }
+                _ => None,
+            },
         }
     }
 }
