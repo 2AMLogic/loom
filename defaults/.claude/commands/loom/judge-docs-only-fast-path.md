@@ -524,18 +524,18 @@ check; report it as such and still take the normal flow.
 When `$ELIGIBILITY` is `ELIGIBLE`:
 
 **1. Skip the expensive steps** — no worktree checkout (judge.md step 5), no quality
-checks (step 7), no test plan execution (step 7b), and no code evaluation
+checks (step 5), no test plan execution ([`judge-evaluation.md`](judge-evaluation.md#test-plan-execution)), and no code evaluation
 (the "Evaluation Focus Areas" sections of judge.md). There is no code to lint,
 type-check, or functionally test in a diff confined to these three files.
 
-**1b. Still reconcile formal reviews and inline threads** (judge.md step 8b, "Formal
+**1b. Still reconcile formal reviews and inline threads** ([`judge-evaluation.md`](judge-evaluation.md), "Formal
 Review & Inline Thread Reconciliation"). Eligibility here is a statement
 about the *diff shape*, not about the *feedback*: anyone can leave a formal
 `CHANGES_REQUESTED` review on a three-file docs PR, and this fast path skips
 code evaluation, never review reconciliation. `post-verdict.sh` enforces it on
 the approval write below regardless (#7647).
 
-**2. Still verify CI status** (judge.md step 8, "CI Status Check") — a docs-only
+**2. Still verify CI status** (judge.md step 2b and "CI Status Check") — a docs-only
 diff can still fail a structural CI job (`agents-md-sync`, `dangling-links`,
 `gitignore-convergence`) even though the build/test matrix is skipped by the
 path filter. Apply the same When CI Fails / When CI is Pending handling as

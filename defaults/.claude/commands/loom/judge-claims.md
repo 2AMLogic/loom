@@ -71,7 +71,7 @@ with that marker so the next pass can see you are alive. The script prints the
 marker for the live claim, so you never hand-assemble it:
 
 ```bash
-gh pr comment $N --body "Judge: running scoped checks (step 7) — review in progress.
+gh pr comment $N --body "Judge: running scoped checks (step 5) — review in progress.
 $(./.loom/scripts/claim-staleness.sh marker --number "$N" --label loom:reviewing)"
 ```
 

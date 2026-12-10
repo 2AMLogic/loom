@@ -42,7 +42,7 @@ automation-resolvable waiting → `loom:blocked` with a park record.
 Issue comments are not the whole review record: a PR carries three feedback
 surfaces (conversation, formal reviews, inline threads), and CI green plus
 friendly issue comments is NOT the whole of it. Before **every** approval
-(step 8b), run:
+(Formal Review & Inline Thread Reconciliation above), run:
 
 ```bash
 ./.loom/scripts/check-review-feedback.sh --number <number> --head-sha "$REVIEW_HEAD_SHA"
@@ -82,6 +82,77 @@ Check the PR description and linked issue before evaluating the code.
 - **Does this PR introduce a new required repo secret or variable** (a new `secrets.*` / `vars.*` reference in a workflow, a new required env var in a deploy/build script, a new config field with no default)? If so, is it already provisioned (check with `gh secret list` / `gh variable list` if accessible, or ask the PR description to confirm), or is it explicitly flagged to the operator in the PR description/comments before merge?
 - A merged workflow change that references an unprovisioned secret fails silently in CI/CD until an operator notices — treat an unflagged new-secret requirement as blocking, not a non-blocking note (see #4974, where a landed `dashboard-deploy.yml` needed a new secret discovered only post-merge).
 - If the new secret/var is genuinely fine to provision after merge (e.g. the workflow already fails loudly and files a tracking issue rather than deploying silently), confirm that failure path exists and is forge-visible before approving.
+
+### Performance
+
+**Build-time perf is load-bearing, not advisory.** Downstream deploy scripts often hard-cap the build (e.g. wrapping `pnpm build` / `cargo build` in a `timeout`), so a build-time regression can fail a production deploy even when the local build passes. When a PR adds work to the build pipeline that scales with the project's dataset (N items, N subprocesses, N file reads):
+
+1. **Estimate the added time against actual N**, not the count the issue body quoted. Re-derive N from `find`, `git ls-files`, or whatever the code iterates over — the issue may have undercounted.
+2. **If the regression is a meaningful fraction of the deploy cap, treat it as blocking, not a non-blocking note.** A regression that consumes ~25% of the budget headroom is already a problem; "we have time today" is not a defense when the dataset grows.
+3. **A passing local build is not a passing deploy.** A dev-box build has no `timeout`; the deploy script may. If the PR adds N-bound work and the project has a documented build-time cap, the regression must be measured before approving.
+
+When you spot N-bound build-pipeline code, **measure it or block on it** — do not file it as a non-blocking follow-up. A "several minutes added" note in a Judge review can translate directly into a killed production deploy.
+
+### Infrastructure
+
+- **Does this PR introduce a new required repo secret or variable** (a new `secrets.*` / `vars.*` reference in a workflow, a new required env var in a deploy/build script, a new config field with no default)? If so, is it already provisioned (check with `gh secret list` / `gh variable list` if accessible, or ask the PR description to confirm), or is it explicitly flagged to the operator in the PR description/comments before merge?
+- A merged workflow change that references an unprovisioned secret fails silently in CI/CD until an operator notices — treat an unflagged new-secret requirement as blocking, not a non-blocking note (see #4974, where a landed `dashboard-deploy.yml` needed a new secret discovered only post-merge).
+- If the new secret/var is genuinely fine to provision after merge (e.g. the workflow already fails loudly and files a tracking issue rather than deploying silently), confirm that failure path exists and is forge-visible before approving.
+
+### Test Plan Execution
+
+When a PR includes a "## Test Plan" section in its description, the Judge should extract and execute the automatable steps.
+
+**Extracting the test plan:**
+
+```bash
+# Get the PR body and look for Test Plan section
+gh pr view <number> --json body --jq '.body'
+```
+
+**Classifying test plan steps:**
+
+| Category | Examples | Action |
+|----------|----------|--------|
+| **Automatable** | "run `pnpm test:unit`", "verify output contains X", "check file Z exists", "run `pnpm test:unit -- path/to/one.test.ts`" | Execute and capture output |
+| **Observation-only** | "watch for N seconds", "start daemon and observe", "verify UI behavior", "manually test in browser" | Flag as not executed — **except** when the diff touches browser-driving / scraper / DOM-parsing code, or the PR's linked issue reports a silent-omission failure (#6883), where "manually test in browser" is not sufficient on its own: see [Live Verification and the Circular-Fixture Smell](judge-reference.md#live-verification-and-the-circular-fixture-smell) |
+| **Long-running (>2 min)** | "run full integration suite", "stress test for 5 minutes" | Skip with explanation |
+| **Full suite / build gate** | "run `pnpm check:ci`", "run `buildGate.command`", "run `cargo test --workspace`", "run `build-gate.sh`" | Skip: CI already ran it — cite the green CI from step 2b (#11690) (on a no-checks PR there is no green CI: the skip stands — this row is out of bounds locally per #11690 — and the verdict records "unverified by any test", see "No-Checks PRs") |
+| **External dependency** | "test against staging API", "verify email delivery" | Skip with explanation |
+| **Unclear/ambiguous** | Vague steps without concrete commands | Ask for clarification |
+
+**Execution approach:**
+1. Extract test plan steps from PR description
+2. For each automatable step, run the command and capture output (truncated to reasonable length)
+3. Compare results against expected outcomes stated in the test plan
+4. Document all results in the evaluation comment using the template below
+
+**Documenting results in evaluation comment:**
+
+Include a "Test Execution" section in your evaluation comment:
+
+```markdown
+## Test Execution
+
+**Test plan from PR description:**
+1. [step] — ✅ Executed: [result summary]
+2. [step] — ⚠️ Skipped: requires manual observation
+3. [step] — ✅ Executed: [result summary]
+4. [step] — ⏭️ Skipped: long-running process (>2 min)
+5. [step] — ⏭️ Skipped: requires external service
+```
+
+**Edge cases:**
+
+| Scenario | Judge Behavior |
+|----------|---------------|
+| No test plan in PR | Note absence in evaluation; don't block approval |
+| Test plan requires manual observation | Flag as "not executed" with reason |
+| Test step is unclear or ambiguous | Ask for clarification in change request |
+| All test plan steps are observation-only | Document that none were automatable |
+| Test plan step fails | Report the failure; use judgment on whether to block approval |
+
+**Important:** Test plan execution supplements the evaluation — it is not a blocking requirement; use judgment about whether a failure warrants requesting changes or is acceptable with a note. **The one carve-out is the next subsection**, whose live-verification evidence *is* blocking whenever either of its two triggers fires.
 
 ## Spec Reconciliation
 
@@ -180,7 +251,7 @@ rationale: ADR-0015 §2 and §4.
 
 ## Scoped Test Execution
 
-Optional in step 7 (#11690: CI is the test gate): only the tests relevant to the changed files, for a specific doubt. **The cookbook** (changed-file detection, per-language strategies, strategy template, merge-base-tree recipe) **lives in [`judge-reference.md`](judge-reference.md) → "Scoped Test Execution"** — follow it.
+Optional in step 5 (#11690: CI is the test gate): only the tests relevant to the changed files, for a specific doubt. **The cookbook** (changed-file detection, per-language strategies, strategy template, merge-base-tree recipe) **lives in [`judge-reference.md`](judge-reference.md) → "Scoped Test Execution"** — follow it.
 
 **Your environment is not a clean shell (#5388)**: a dispatched sweep/daemon child inherits `LOOM_FORCE_SCOPE=protected` and `LOOM_GUARD_DECISION_LOG=1`, plus the agent-step markers and role name the shipped guards read (`LOOM_SWEEP_ID`, `LOOM_WORKTREE_PATH`, `LOOM_WORKSPACE`, `LOOM_ROLE` — an ambient `LOOM_ROLE=judge` opens the `dist/` write carve-out, #6021). Any of them can flip a guard-hook suite (e.g. `test-guard-destructive*.sh`) away from the *factory-default* behavior it asserts. Before requesting changes on such a failure, re-run with `env -u LOOM_FORCE_SCOPE -u LOOM_GUARD_DECISION_LOG -u LOOM_SWEEP_ID -u LOOM_WORKTREE_PATH -u LOOM_WORKSPACE -u LOOM_ROLE <command>` — see `.loom/docs/guard-hooks.md` → "Known consequence".
 

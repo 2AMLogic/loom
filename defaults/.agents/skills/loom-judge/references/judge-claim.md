@@ -101,7 +101,7 @@ auto-merge a PR with an open rejection (see the mutual-exclusion invariant in
 `.github/labels.yml`).
 
 **Immediately before running ANY verdict-label-writing command in this
-document** — the primary approve/reject write (Label Workflow, Step 11), the
+document** — the primary approve/reject write (Label Workflow, Step 6), the
 DIRTY/merge-conflict fallback writes, the CI-failure rejection, the fast-track
 approval, the minor-PR-description-fix approval, and the trivial-fix approval
 — re-read the PR's current labels one more time:

@@ -165,7 +165,7 @@ The run command is the Step 3 scoped one narrowed to that path (`run-tests.sh <p
 | No test framework detected | Note absence in evaluation; check if project has tests at all |
 | PR touches shared utilities | Scoped tools may miss downstream tests — note the risk; suspected missed coverage alone does not block approval |
 
-**Key principle**: Scoped execution is an optimization, not a replacement for CI — the full suite still runs there (step 8 verifies CI status); this just gives the Judge faster local feedback. Duration/confidence comparison: `.loom/docs/judge-reference-rationale.md`.
+**Key principle**: Scoped execution is an optimization, not a replacement for CI — the full suite still runs there (step 2b verifies CI status); this just gives the Judge faster local feedback. Duration/confidence comparison: `.loom/docs/judge-reference-rationale.md`.
 
 ---
 
@@ -316,7 +316,7 @@ not its linked issue happens to use silent-omission phrasing. Trigger (B) only
 **adds** an entry path; it removes nothing.
 
 **Verify it, or block on it — do not file it as a non-blocking follow-up**
-(the same imperative the Performance section applies to N-bound build code). A
+(the same imperative the [Performance section](./judge-evaluation.md#performance) applies to N-bound build code). A
 "worth a live check later" note in a Judge review is exactly how a PR ships
 three separate live defects at once.
 
