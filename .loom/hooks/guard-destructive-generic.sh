@@ -12654,7 +12654,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # `pushd d >/dev/null; popd -n` -- which drops a stack entry and
             # stays in d -- a relative write was judged against the directory
             # pushd saved while it landed in d.
-            if (!testseg[i] && toks[1] == "popd") {
+            # Not on a quoted continuation segment: there the word is data (#16964).
+            if (!contseg[i] && !testseg[i] && toks[1] == "popd") {
                 pd_form = popd_form(i, substr(seg, 5))
                 if (pd_form == "nocd") {
                     # `popd -n` never changes directory, so the cwd tracked
@@ -12681,10 +12682,11 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # provable spelling of cd (c\d, "c"d, c<APOS><APOS>d) is tracked
             # exactly like the literal word, reading its argument from the
             # token after it (cdtok, computed above). pushd keeps its own
-            # literal-word arm. An unprovable command word sets pend_unknown,
+            # literal-word arm, skipped on a quoted continuation segment like
+            # popd (#16964). An unprovable command word sets pend_unknown,
             # which turns curcwd into the UNKNOWN sentinel for LATER segments
             # (this segment own redirections open in the old cwd).
-            if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
+            if (cdk == "cd" || (!contseg[i] && !testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
                 emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
                 if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
                 if (cdtok != "" && cdtok != "-") {
