@@ -1374,6 +1374,47 @@ text
 B
 echo done # ; cp /tmp/src @MAIN@/b'
 
+# An inner newline starts only the inner body. OUT in that body is text,
+# while the outer redirection stays pending through the substitution.
+c16910_allow "a command substitution reads its own heredoc before the outer one" \
+    ': <<OUT $(cat <<IN
+"
+OUT
+IN
+)
+"
+OUT
+printf "%s\n" done # ; git reset --hard'
+c16910_allow "nested command substitutions keep each heredoc queue separate" \
+    ': <<OUT $( ( : <<MID $(cat <<IN
+"
+MID
+OUT
+IN
+)
+"
+MID
+) )
+"
+OUT
+printf "%s\n" done # ; git reset --hard'
+c16910_allow "a process substitution reads its own heredoc before the outer one" \
+    ': <<OUT <(cat <<IN
+"
+OUT
+IN
+)
+"
+OUT
+printf "%s\n" done # ; git reset --hard'
+c16910_allow "an inner newline without a heredoc leaves the outer body pending" \
+    ': <<OUT $(printf "%s\n" first
+:
+)
+"
+OUT
+printf "%s\n" done # ; git reset --hard'
+
 # The shift operand also occurs in a quoted argument. It must have no
 # bearing on where that argument ends or where its trailing comment starts.
 c16910_array_tail='
@@ -1387,6 +1428,18 @@ c16910_allow "a shift in a multiline array expansion leaves a trailing comment i
 c16910_allow "a shift in a multiline array assignment leaves a trailing comment inert" \
     'width=1
 arr[1
+    << width ]=c'"$c16910_array_tail"
+c16910_allow "an input redirection before a multiline array assignment preserves the subscript" \
+    'width=1
+</dev/null arr[1
+    << width ]=c'"$c16910_array_tail"
+c16910_allow "an input redirection after a multiline array assignment preserves the subscript" \
+    'width=1
+arr[1
+    << width ]=c </dev/null'"$c16910_array_tail"
+c16910_allow "multiple prefix redirections with quoted or separated operands preserve the assignment" \
+    'width=1
+3< "/dev/null" < /dev/null arr[1
     << width ]=c'"$c16910_array_tail"
 c16910_allow "a shift in a multiline compound array assignment leaves a trailing comment inert" \
     'width=1

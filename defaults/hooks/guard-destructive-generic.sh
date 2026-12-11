@@ -5683,8 +5683,8 @@ dq_subst_span_text() {
 #   a "b
 #   EOF
 #   echo hi # ; cp /tmp/a "<main>/b"
-# bash queues heredocs until the next shell newline (including after
-# `|`, `&&`, `||`, `&`, `;`, `then`, `(` or an open `$(`). A newline
+# bash queues heredocs until the next shell newline in the same parse
+# context. A command or process substitution has its own queue. A newline
 # inside a quoted word or after a continuation backslash keeps the queue
 # open. The walker resolves an unquoted `<<` with heredoc_delim_at(), the
 # delimiter grammar the heredoc maskers share. At the shell newline it locates
@@ -5787,7 +5787,7 @@ dq_subst_span_text() {
 # =============================================================================
 _MASKCOMMENT_AWK='
 # HEREDOC BODIES (#16910 -- see the header above this awk source). Given the
-# hdn > 0 heredoc delimiters hdd[1..hdn] queued in source order, with the
+# heredoc delimiters hdd[first..last] queued in source order, with the
 # first body starting at physical line `from`: the index of
 # the LAST delimiter line, or 0 when any of them never closes. bash reads the
 # bodies one after another, each ending at the first line equal to its
@@ -5795,9 +5795,9 @@ _MASKCOMMENT_AWK='
 # Only `<<-` strips leading tabs, exactly as bash does: an early reset (a
 # tab-indented delimiter line inside the body of a `<<` heredoc) would hand
 # the walker the rest of the real body as command text.
-function heredoc_bodies_end(lines, nl, from, hdd, hddash, hdq, hdn,   k, j, jj, trimmed, start, closeat) {
+function heredoc_bodies_end(lines, nl, from, hdd, hddash, hdq, first, last,   k, j, jj, trimmed, start, closeat) {
     start = from
-    for (k = 1; k <= hdn; k++) {
+    for (k = first; k <= last; k++) {
         closeat = 0
         for (j = start; j <= nl; j++) {
             trimmed = lines[j]
@@ -5864,9 +5864,13 @@ function named_subscript_at(s, i, assign_start,   p) {
     if (p > 1 && substr(s, p - 1, 1) ~ /[!#]/) p--
     return p > 2 && substr(s, p - 2, 2) == "${" && !bs_odd(s, p - 2)
 }
+function comment_assignment(word) {
+    return word ~ /^[[:alpha:]_][[:alnum:]_]*(\[.*\])?\+?=/
+}
 function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
-                      lines, nl, lstart, ln, k, hd, hdn, hdd, hddash, hdq, inbody, bend,
-                      adepth, bdepth, subdepth, array_parens, assign_start, word, poison) {
+                      lines, nl, lstart, ln, k, hd, hd_top, hd_base, hdd, hddash, hdq, inbody, bend, poison,
+                      adepth, bdepth, subdepth, array_parens, assign_start, redirect_operand, word, op,
+                      depth, parens, outer) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     out = ""
@@ -5875,8 +5879,8 @@ function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
     mode = 0     # 0 = unquoted, 1 = single-quoted, 2 = double-quoted
     prev = ""    # the byte before the next one, for the start-of-line/whitespace test
     # HEREDOC BODIES (#16910): lstart[k] is where physical line k begins, so
-    # the walker always knows which line it is on. hdd/hddash are the
-    # heredocs queued up to the next shell newline; inbody is 1 from the
+    # the walker always knows which line it is on. The pending heredocs for
+    # this context occupy (hd_base[depth], hd_top]; inbody is 1 from the
     # start of their bodies until the walker reaches line `bend`.
     if (index(s, "<<")) {
         nl = split(s, lines, "\n")
@@ -5884,7 +5888,8 @@ function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
         for (k = 2; k <= nl; k++) lstart[k] = lstart[k - 1] + length(lines[k - 1]) + 1
     }
     ln = 1
-    hdn = 0
+    depth = 0
+    hd_top = hd_base[0] = 0
     inbody = 0
     # Arithmetic and subscript context (Judge round 2): adepth is the unquoted
     # paren depth inside an open `((` / `$((` (0 = not in arithmetic); bdepth
@@ -5896,7 +5901,6 @@ function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
     bdepth = 0
     subdepth = 0
     assign_start = 1
-    poison = 0
     while (i <= n) {
         if (ln < nl && i == lstart[ln + 1]) {
             ln++
@@ -5932,34 +5936,81 @@ function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
             while (i <= n && substr(s, i, 1) != "\n") i++
             continue
         } else if (nl && !inbody) {
-            if (c == "<" && substr(s, i + 1, 1) == "<") {
-                # Only queue complete delimiter words outside arithmetic.
-                if (substr(s, i + 2, 1) != "<" && adepth == 0 && bdepth == 0) {
-                    if ((hd = heredoc_delim_at(lines[ln], i - lstart[ln] + 1)) != "" &&
-                        heredoc_opener_ok(lines[ln], i - lstart[ln] + 1, hd)) {
-                        hdn++
-                        hdd[hdn] = hd
-                        hddash[hdn] = (substr(lines[ln], i - lstart[ln] + 3, 1) == "-")
-                        hdq[hdn] = HEREDOC_DELIM_QUOTED
-                    } else {
-                        poison = 1
-                    }
-                }
-                out = out c "<"
-                prev = "<"
+            nx = substr(s, i + 1, 1)
+            if (nx == "(" && ((c == "$" && substr(s, i + 2, 1) != "(") ||
+                              ((c == "<" || c == ">") && !adepth && !bdepth))) {
+                # The parent shell is still reading a word. Keep its queue
+                # and lexer state while the substitution reads a new command.
+                depth++
+                hd_base[depth] = hd_top
+                poison[depth] = parens[depth] = 0
+                outer[depth, "arithmetic"] = adepth
+                outer[depth, "brackets"] = bdepth
+                outer[depth, "subscript"] = subdepth
+                outer[depth, "array"] = array_parens
+                outer[depth, "assignment"] = assign_start
+                outer[depth, "redirect"] = redirect_operand
+                adepth = bdepth = subdepth = array_parens = redirect_operand = 0
+                assign_start = i + 2
+                out = out c nx
+                prev = ""
                 i += 2
                 continue
             }
+            if (!adepth && !bdepth && (c == "<" || c == ">" || (c == "&" && nx == ">"))) {
+                match(substr(s, i, 3), /^(<<<|<<-|<<|<&|<>|<|>>|>&|>\||>|&>>|&>)/)
+                op = substr(s, i, RLENGTH)
+                if (op == "<<" || op == "<<-") {
+                    if ((hd = heredoc_delim_at(lines[ln], i - lstart[ln] + 1)) != "" &&
+                        heredoc_opener_ok(lines[ln], i - lstart[ln] + 1, hd)) {
+                        hdd[++hd_top] = hd
+                        hddash[hd_top] = (op == "<<-")
+                        hdq[hd_top] = HEREDOC_DELIM_QUOTED
+                    } else {
+                        poison[depth] = 1
+                    }
+                }
+                if (assign_start) {
+                    word = substr(s, assign_start, i - assign_start)
+                    if (redirect_operand || word == "" || comment_assignment(word) ||
+                        word ~ /^([0-9]+|\{[[:alpha:]_][[:alnum:]_]*\})$/) {
+                        # The operator and its operand are part of the command
+                        # prefix. Consume the operand before testing for an
+                        # assignment word again.
+                        assign_start = i + length(op)
+                        redirect_operand = 1
+                    } else {
+                        assign_start = 0
+                    }
+                }
+                out = out op
+                prev = substr(op, length(op), 1)
+                i += length(op)
+                continue
+            }
             if (c == "(") {
+                if (depth) parens[depth]++
                 if (array_parens || prev == "=") array_parens++
                 if (adepth > 0) adepth++
                 else if (prev == "(") adepth = 2
             } else if (c == ")") {
-                if (array_parens > 0) array_parens--
-                if (adepth > 0) adepth--
+                if (depth && !parens[depth]) {
+                    hd_top = hd_base[depth]
+                    adepth = outer[depth, "arithmetic"]
+                    bdepth = outer[depth, "brackets"]
+                    subdepth = outer[depth, "subscript"]
+                    array_parens = outer[depth, "array"]
+                    assign_start = outer[depth, "assignment"]
+                    redirect_operand = outer[depth, "redirect"]
+                    depth--
+                } else {
+                    if (depth) parens[depth]--
+                    if (array_parens > 0) array_parens--
+                    if (adepth > 0) adepth--
+                }
             } else if (c == "[") {
                 bdepth++
-                if (subdepth || named_subscript_at(s, i, assign_start) ||
+                if (subdepth || named_subscript_at(s, i, redirect_operand ? 0 : assign_start) ||
                     (array_parens == 1 && prev ~ /[( \t\n]/)) subdepth++
             } else if (c == "]") {
                 if (bdepth > 0) bdepth--
@@ -5968,22 +6019,27 @@ function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
             if (c == "\n" && !subdepth && !adepth) {
                 # Escaped newlines were consumed as pairs above. A newline we
                 # actually visit here terminates even a backslash-ended comment.
-                if (hdn && !poison) {
-                    bend = heredoc_bodies_end(lines, nl, ln + 1, hdd, hddash, hdq, hdn)
+                if (hd_top > hd_base[depth] && !poison[depth]) {
+                    bend = heredoc_bodies_end(lines, nl, ln + 1, hdd, hddash, hdq, hd_base[depth] + 1, hd_top)
                     inbody = (bend > 0)
                 }
-                hdn = 0
-                poison = 0
+                hd_top = hd_base[depth]
+                poison[depth] = 0
             }
-            if (!subdepth) {
+            if (!subdepth && !adepth) {
                 # Track where a named assignment can start. At the top level
                 # of a compound assignment the indexed word starts with [.
-                if (c ~ /[\n;&|(]/) assign_start = (array_parens == 1 ? 0 : i + 1)
-                else if (assign_start && c ~ /[ \t]/) {
+                if (c ~ /[\n;&|(]/) {
+                    assign_start = (array_parens == 1 ? 0 : i + 1)
+                    redirect_operand = 0
+                } else if (assign_start && c ~ /[ \t]/) {
                     word = substr(s, assign_start, i - assign_start)
-                    if (word == "" || word ~ /^[[:alpha:]_][[:alnum:]_]*(\[.*\])?\+?=/ ||
-                        word ~ /^(if|then|elif|else|while|until|do|!|\{)$/) assign_start = i + 1
-                    else assign_start = 0
+                    if (word != "") {
+                        if (!redirect_operand && !comment_assignment(word) &&
+                            word !~ /^(if|then|elif|else|while|until|do|!|\{)$/) assign_start = 0
+                        redirect_operand = 0
+                    }
+                    if (assign_start) assign_start = i + 1
                 }
             }
         }
