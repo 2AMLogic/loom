@@ -453,12 +453,8 @@ JSON
 fi
 
 # =====================================================================
-# 1c. The title trigger: both resync PR forms, and nothing else (#17039)
+# 1c. Installer wiring in .agents/hooks.json (#17377)
 # =====================================================================
-# The title only decides whether the rule is loaded; conditions 2 and 3
-# decide whether it applies. Until 2026-12-06 the rule named the versionless
-# title alone, so a daemon-titled PR with the very same bytes went to the
-# operator. One predicate, shipped once, answers for both forms.
 echo "agents/hooks.json wiring (#17377)"
 if ! command -v jq >/dev/null 2>&1; then
     echo "  SKIP: needs jq"
@@ -471,16 +467,13 @@ else
 
     # Extract ensure_agents_hooks_json from the release fixture to drive real installer behavior.
     AH_FN="$(awk '/^ensure_agents_hooks_json\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$REL_AH/defaults/scripts/resync-installed.sh")"
-    run_ah() {
-        (
-            WRITE_ROOT="$1" DRY_RUN="${2:-0}" GREEN="" NC=""
-            is_ignored() { return 1; }
-            note() { printf '%s\n' "$*"; }
-            warn() { printf 'WARN: %s\n' "$*"; }
-            eval "$AH_FN"
-            ensure_agents_hooks_json
-        )
-    }
+    run_ah() (
+        is_ignored() { return 1; }
+        note() { printf '%s\n' "$*"; }
+        warn() { printf 'WARN: %s\n' "$*"; }
+        eval "$AH_FN"
+        WRITE_ROOT="$1" DRY_RUN="${2:-0}" GREEN="" NC="" ensure_agents_hooks_json
+    )
 
     # Case 1: First-time add (absent at base, created by installer)
     AH_ADD="$WORKDIR/ah-add"
@@ -652,6 +645,13 @@ JSON
     done
 fi
 
+# =====================================================================
+# 1d. The title trigger: both resync PR forms, and nothing else (#17039)
+# =====================================================================
+# The title only decides whether the rule is loaded; conditions 2 and 3
+# decide whether it applies. Until 2026-12-06 the rule named the versionless
+# title alone, so a daemon-titled PR with the very same bytes went to the
+# operator. One predicate, shipped once, answers for both forms.
 echo "title trigger (#17039)"
 if ! declare -F resync_pr_title >/dev/null; then
     echo "FATAL: resync-pr-upstream-defects.md does not ship resync_pr_title()" >&2
@@ -673,7 +673,7 @@ done
 resync_pr_title; assert_eq 1 "$?" "no title at all -> not a resync PR (fail closed)"
 
 # =====================================================================
-# 1d. A removed generated skill: derived, not listed (#17282)
+# 1e. A removed generated skill: derived, not listed (#17282)
 # =====================================================================
 # retire_agent_skills() (#12507) deletes an installed
 # .agents/skills/loom-<name>/SKILL.md that carries the marker once the release
