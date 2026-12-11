@@ -12243,6 +12243,47 @@ function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
         }
     }
 }
+# dirstack_word(toks, m) -- the directory-stack builtin at the command position
+# of the tokenised segment (#16962): "pushd" or "popd", with PDW_IDX the index
+# of that word, else "" for any other command. The word is read through
+# cmdword_static() (the shared static recognizer, repo#600), so a spelling
+# bash proves statically ("pushd", p""ushd, \pushd, a single-quoted split)
+# counts exactly like the bare word: bash runs the same builtin for each. A
+# word that depends on runtime state is not resolved here; it has already
+# made the segment unknown through cd_seg_class(). `builtin` and `command`
+# run the NAMED builtin in the current shell, so they are skipped (with the
+# options `command` takes; -v and -V only print) and the directory change is
+# this shell own, as it is for the bare word.
+function dirstack_word(toks, m,    j, w, o) {
+    PDW_IDX = 0; PDW_UNK = 0
+    for (j = 1; j <= m; j++) {
+        w = cmdword_static(toks[j])
+        if (CMDW_UNKNOWN) return ""
+        if (w == "builtin") continue
+        if (w == "command") {
+            # Options bash accepts for `command` (-p, -v, -V, clusters of
+            # them, `--` ends options). Option words are normalised through
+            # cmdword_static(), so a quoted spelling reads like the bare one.
+            # -v / -V only print (nothing runs); an invalid option is an
+            # error (nothing runs); a word that depends on runtime state
+            # cannot be proven, so the cwd of the segment becomes unknown.
+            while (j < m) {
+                o = cmdword_static(toks[j + 1])
+                if (CMDW_UNKNOWN) { PDW_UNK = 1; return "" }
+                if (o == "--") { j++; break }
+                if (o !~ /^-./) break
+                if (o !~ /^-[pvV]+$/) return ""
+                j++
+                if (o ~ /[vV]/) return ""
+            }
+            continue
+        }
+        break
+    }
+    if (w != "pushd" && w != "popd") return ""
+    PDW_IDX = j
+    return w
+}
 # Bash accepts an fd number, a close (-), or a move (fd followed by an
 # unquoted -). Only stdout also accepts a filename with >&. A leading
 # unquoted - is a close token, so any suffix is not part of a filename.
@@ -12647,15 +12688,24 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             mseg = substr(gsegs[i], stripped + 1)
             mm = split(mseg, mtoks, /[ \t]+/)
 
-            # `popd` undoes the most recent `pushd` of THIS command (#12082) --
-            # only the BARE builtin does. The words after it decide whether
-            # bash changes directory at all (popd_form(), #16955): this arm
-            # used to restore the saved cwd for every popd, so after
-            # `pushd d >/dev/null; popd -n` -- which drops a stack entry and
-            # stays in d -- a relative write was judged against the directory
-            # pushd saved while it landed in d.
-            if (!testseg[i] && toks[1] == "popd") {
-                pd_form = popd_form(i, substr(seg, 5))
+            # DIRECTORY-STACK BUILTINS (#12082, #16962). `popd` undoes the most
+            # recent `pushd` of THIS command. The command position is read by
+            # dirstack_word(), so every spelling bash proves statically is
+            # tracked like the bare word. The literal `toks[1] == "popd"` /
+            # `toks[1] == "pushd"` tests it replaces saw the bare word only:
+            # a quoted, split-quoted or backslash-escaped pushd / popd, and one
+            # behind `builtin` / `command`, changed the real cwd while the
+            # tracker kept the old one, so a later RELATIVE write was judged
+            # against a directory the shell had already left.
+            pdw = dirstack_word(toks, m)
+            if (PDW_UNK) pend_unknown = 1   # unprovable `command` option word
+            if (!testseg[i] && pdw == "popd") {
+                emit_redirs(curcwd)   # this command redirections open in the incoming cwd
+                # The words after the (possibly quoted / prefixed) popd decide
+                # whether bash changes directory at all (popd_form(), #16955).
+                pdrest = ""
+                for (pk = PDW_IDX + 1; pk <= m; pk++) pdrest = pdrest " " toks[pk]
+                pd_form = popd_form(i, pdrest)
                 if (pd_form == "nocd") {
                     # `popd -n` never changes directory, so the cwd tracked
                     # (or re-established by an absolute cd) stays valid even
@@ -12680,13 +12730,16 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # replaces the old literal `toks[1] == "cd"` test. A statically
             # provable spelling of cd (c\d, "c"d, c<APOS><APOS>d) is tracked
             # exactly like the literal word, reading its argument from the
-            # token after it (cdtok, computed above). pushd keeps its own
-            # literal-word arm. An unprovable command word sets pend_unknown,
-            # which turns curcwd into the UNKNOWN sentinel for LATER segments
-            # (this segment own redirections open in the old cwd).
-            if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
+            # token after it (cdtok, computed above). pushd is read through the
+            # same recognizer by dirstack_word() (#16962) and takes its
+            # argument from the token after ITS word. An unprovable command
+            # word sets pend_unknown, which turns curcwd into the UNKNOWN
+            # sentinel for LATER segments (this segment own redirections open
+            # in the old cwd).
+            pdarg = (pdw == "pushd") ? toks[PDW_IDX + 1] : ""
+            if (cdk == "cd" || (!testseg[i] && pdw == "pushd" && PDW_IDX < m && pdarg !~ /^-/)) {
                 emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
-                if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
+                if (pdw == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = pdarg }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
                     # ITSELF (#7294, mirrors parse_force_ops'"'"' identical
