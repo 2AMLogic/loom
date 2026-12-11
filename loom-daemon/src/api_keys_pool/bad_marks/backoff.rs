@@ -9,7 +9,7 @@ use deferred::Receipt;
 const HISTORY: usize = 7; // From the seventh refusal even the minimum jitter reaches the cap.
 const LOCAL_REASON: &str = "rate-limited (local Z.ai exponential backoff)";
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Streak {
     failures: usize,
     #[serde(default)]
@@ -32,7 +32,7 @@ pub(super) struct Streak {
     watched: WatchedLogs,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct WatchedLogs {
     cursors: BTreeMap<String, Cursor>,
     holds: BTreeMap<String, HorizonUpdate>,
@@ -52,7 +52,7 @@ impl WatchedLogs {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 enum HistoryEntry {
     // Earlier stores retained only timestamps. They still contribute to the streak.
@@ -113,16 +113,18 @@ impl HistoryEntry {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 enum Cursor {
     Legacy(usize),
     Response { line: usize, end: usize, at_ms: u64 },
 }
 
-/// How long after its last response a launch's replay position is kept. A
+/// How long after its last response a launch's replay position is kept: the
+/// default launch-log retention (30 days), since identical bytes can be
+/// replayed until the log is deleted. A
 /// replay past the maximum hold plus this grace cannot change a live mark.
-const CURSOR_RETENTION_SECS: u64 = 24 * 60 * 60;
+const CURSOR_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 
 impl Cursor {
     fn expired(&self, now: u64) -> bool {
@@ -268,22 +270,62 @@ pub(super) fn state_exists(root: &Path) -> bool {
     state_path(root).exists() || pending_path(root).exists() || deferred::dir(root).exists()
 }
 
-/// Successes can reset a future streak or shorten an existing hold. The
-/// committed marks remain safe for selection while those resets are waiting.
-pub(super) fn recover_for_read(root: &Path) -> Result<Vec<BadMark>, String> {
+/// Successes can reset a future streak or shorten an existing hold. With the
+/// lock free, install whatever is pending and return `None` (the committed
+/// files are then authoritative). While a peer holds the lock, compute the
+/// answer it will install, in memory and without writing: the journal and
+/// every queued receipt, scoped by account and model class exactly as an
+/// installation would. Returns the full effective marks in that case.
+pub(super) fn recover_for_read(root: &Path) -> Result<Option<Vec<BadMark>>, String> {
     let ids = deferred::ids(root)?;
     let pending = pending_path(root).try_exists().map_err(|e| e.to_string())?;
     if ids.is_empty() && !pending {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    // A read never waits for the pool lock. If a peer holds it, the peer will
-    // install its own journal and receipts; until then withhold each account
-    // that has an unapplied refusal, without failing the whole provider.
     if let Ok(Some(_lock)) = MkdirLock::try_acquire(&lock_path(root, "zai"), STALE_LOCK_THRESHOLD) {
         recover_pending(root)?;
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    deferred::interim_marks(root, &ids)
+    let mut pool = read_state(root)?;
+    // Journal first: it is the oldest uninstalled write and owns its receipt.
+    let mut consumed = None;
+    if let Some(journal) = read_json::<Pending>(&pending_path(root))? {
+        consumed = journal.receipt;
+        apply_in_memory(&mut pool, journal);
+    }
+    for id in ids {
+        if Some(id) == consumed {
+            continue;
+        }
+        let Some(receipt) = deferred::read_receipt(root, id)? else {
+            continue;
+        };
+        if !is_registered(root, "zai", &receipt.account)? {
+            continue;
+        }
+        // Withhold conservatively: assume the longest jitter a real
+        // installation could choose.
+        if let Some((journal, _)) = plan(
+            root,
+            &mut pool,
+            &receipt.account,
+            receipt.class.as_deref(),
+            None,
+            &[(0, ZaiObservation::Response(receipt.response))],
+            || 20,
+            None,
+        ) {
+            apply_in_memory(&mut pool, journal);
+        }
+    }
+    Ok(Some(pool.marks))
+}
+
+fn apply_in_memory(pool: &mut PoolMarks, pending: Pending) {
+    for change in pending.changes {
+        change.replace(&mut pool.marks, &pending.account, false);
+    }
+    pool.backoff.insert(pending.account, pending.streak);
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
@@ -508,7 +550,7 @@ fn random_jitter() -> i32 {
     (uuid::Uuid::new_v4().as_u128() % 41) as i32 - 20
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct HorizonUpdate {
     kind: Classification,
     at_ms: u64,
@@ -628,8 +670,13 @@ impl Streak {
         }
         for id in dropped {
             if !self.cursors.contains_key(&id) && !self.watched.cursors.contains_key(&id) {
-                self.log_holds.remove(&id);
-                self.watched.holds.remove(&id);
+                // A provider deadline outlives its replay cursor; it is
+                // dropped only once it has itself expired.
+                for holds in [&mut self.log_holds, &mut self.watched.holds] {
+                    if holds.get(&id).is_some_and(|h| h.until <= now) {
+                        holds.remove(&id);
+                    }
+                }
                 self.watched.settled.remove(&id);
             }
         }
@@ -909,9 +956,32 @@ fn observe_locked(
     receipt: Option<u128>,
 ) -> Result<Vec<(Classification, MarkWrite)>, String> {
     let mut pool = read_state(root)?;
-    let mut marks = pool.marks;
+    let Some((pending, writes)) =
+        plan(root, &mut pool, name, class, launch, events, jitter, receipt)
+    else {
+        return Ok(Vec::new());
+    };
+    commit(root, pending)?;
+    Ok(writes)
+}
+
+/// Compute the journal for these events against `pool` without writing.
+/// Returns `None` when nothing changed.
+#[allow(clippy::too_many_arguments)]
+fn plan(
+    root: &Path,
+    pool: &mut PoolMarks,
+    name: &str,
+    class: Option<&str>,
+    launch: Option<&str>,
+    events: &[(usize, ZaiObservation)],
+    jitter: impl Fn() -> i32,
+    receipt: Option<u128>,
+) -> Option<(Pending, Vec<(Classification, MarkWrite)>)> {
+    let mut marks = std::mem::take(&mut pool.marks);
+    let before_all = marks.clone();
     marks.retain(|m| m.name == name);
-    let mut streak = pool.backoff.remove(name).unwrap_or_default();
+    let mut streak = pool.backoff.get(name).cloned().unwrap_or_default();
     let now = epoch_now();
     let before = marks.clone();
     streak.restore_independent(name, &mut marks);
@@ -922,7 +992,8 @@ fn observe_locked(
         changed |= streak.apply(*line, event, launch, class, &jitter, &mut updates);
     }
     if !changed {
-        return Ok(Vec::new());
+        pool.marks = before_all;
+        return None;
     }
     let releases = std::cell::LazyCell::new(|| read_releases(root, "zai").unwrap_or_default());
     let mut writes = Vec::new();
@@ -955,16 +1026,16 @@ fn observe_locked(
         matches!(write, MarkWrite::Written(m)
         if changes.iter().any(|c| c.after.as_ref() == Some(m)))
     });
-    commit(
-        root,
+    pool.marks = before_all;
+    Some((
         Pending {
             account: name.to_owned(),
             streak,
             changes,
             receipt,
         },
-    )?;
-    Ok(writes)
+        writes,
+    ))
 }
 
 /// A provider-directed automatic write (e.g. from the proxy) may be hidden by
@@ -1035,6 +1106,140 @@ fn save_pending(root: &Path, pending: &Pending) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::api_keys_pool::registry;
+
+    #[test]
+    fn review_queued_second_refusal_remains_ineligible_while_lock_is_held() {
+        const T: u64 = 1_800_000_000;
+        let clock = test_clock::pin(T - 100);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        registry::add(root, "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+        let eligible = || registry::list_provider(root, "zai").unwrap()[0].selectable();
+        observe(
+            root,
+            "alpha",
+            Some("glm-5"),
+            None,
+            &[(
+                0,
+                ZaiObservation::Response(ZaiResponse::Refusal {
+                    at_ms: (T - 100) * 1000,
+                }),
+            )],
+            || 0,
+        )
+        .unwrap();
+        clock.set(T);
+        assert!(eligible());
+        Receipt {
+            account: "alpha".into(),
+            class: Some("glm-5".into()),
+            response: ZaiResponse::Refusal { at_ms: T * 1000 },
+        }
+        .save(root, 7)
+        .unwrap();
+        clock.set(T + 40);
+        let peer = MkdirLock::try_acquire(&lock_path(root, "zai"), STALE_LOCK_THRESHOLD)
+            .unwrap()
+            .unwrap();
+        let eligible_busy = eligible();
+        drop(peer);
+        let deadline = active_mark_for_class(root, "zai", "alpha", Some("glm-5"), T + 40)
+            .unwrap()
+            .unwrap()
+            .resets_at
+            .unwrap();
+        assert!((48..=72).contains(&(deadline - T)));
+        assert!(
+            !eligible_busy,
+            "key was eligible at T+40 during contention, full mark ends at T+{}",
+            deadline - T
+        );
+    }
+
+    #[test]
+    fn review_pending_log_journal_keeps_refused_account_ineligible() {
+        const T: u64 = 1_800_000_000;
+        let clock = test_clock::pin(T);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        registry::add(root, "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+        let blocked = marks_path(root, "zai");
+        let events = [
+            (1, ZaiObservation::Response(ZaiResponse::Refusal { at_ms: T * 1000 })),
+            (
+                2,
+                ZaiObservation::LogResponse {
+                    observation: RefusalObservation::New,
+                    at_ms: T * 1000,
+                    class: Classification::RateLimited,
+                    evidence: "Retry-After: 1800".into(),
+                    window: None,
+                },
+            ),
+        ];
+        let write = observe(root, "alpha", Some("glm-5"), Some("launch"), &events, || {
+            std::fs::create_dir(&blocked).unwrap();
+            0
+        });
+        assert!(write.is_err());
+        assert!(pending_path(root).is_file());
+        std::fs::remove_dir(&blocked).unwrap();
+        clock.set(T + 100);
+        let peer = MkdirLock::try_acquire(&lock_path(root, "zai"), STALE_LOCK_THRESHOLD)
+            .unwrap()
+            .unwrap();
+        let eligible_busy = registry::list_provider(root, "zai").unwrap()[0].selectable();
+        drop(peer);
+        let after = active_mark_for_class(root, "zai", "alpha", Some("glm-5"), T + 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.resets_at, Some(T + 1800));
+        assert!(
+            !eligible_busy,
+            "key was eligible with 1700 seconds remaining on its prepared hold"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_io_error_on_real_receipt_preserves_eligibility_information() {
+        use std::os::unix::fs::PermissionsExt;
+        const T: u64 = 1_800_000_000;
+        let _clock = test_clock::pin(T);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        registry::add(root, "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+        Receipt {
+            account: "alpha".into(),
+            class: Some("glm-5".into()),
+            response: ZaiResponse::Hold {
+                at_ms: T * 1000,
+                until: T + 1800,
+                kind: Classification::RateLimited,
+                source: reset::CooldownSource::ProviderReset,
+            },
+        }
+        .save(root, 9)
+        .unwrap();
+        let receipt = deferred::dir(root).join(uuid::Uuid::from_u128(9).to_string());
+        let original = std::fs::metadata(&receipt).unwrap().permissions();
+        std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            std::fs::read(&receipt).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let eligible_on_io_error = registry::list_provider(root, "zai").unwrap()[0].selectable();
+        std::fs::set_permissions(&receipt, original).unwrap();
+        let full = active_mark_for_class(root, "zai", "alpha", Some("glm-5"), T)
+            .unwrap()
+            .unwrap();
+        assert_eq!(full.resets_at, Some(T + 1800));
+        assert!(
+            !eligible_on_io_error,
+            "key was available for a real, temporarily unreadable 1800-second provider hold"
+        );
+    }
 
     thread_local! {
         pub(super) static STATE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1392,7 +1597,8 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert_eq!(marks.len(), 1);
         assert_eq!(marks[0].name, "alpha");
-        assert_eq!(marks[0].resets_at, Some(T + 30));
+        // The first refusal's nominal 30s plus the longest (+20%) jitter.
+        assert_eq!(marks[0].resets_at, Some(T + 36));
     }
 
     #[test]

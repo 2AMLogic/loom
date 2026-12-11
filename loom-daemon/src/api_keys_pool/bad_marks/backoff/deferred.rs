@@ -44,13 +44,20 @@ impl Receipt {
 }
 
 /// A corrupt receipt is skipped with a warning rather than failing every
-/// marks read and key selection for the provider.
-fn read_receipt(root: &Path, id: u128) -> Option<Receipt> {
-    match read_json::<Receipt>(&path(root, id)) {
-        Ok(receipt) => receipt,
+/// marks read and key selection. A genuine I/O failure on a recognized
+/// receipt is propagated so eligibility is never reported unverified.
+pub(super) fn read_receipt(root: &Path, id: u128) -> Result<Option<Receipt>, String> {
+    let file = path(root, id);
+    let bytes = match fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", file.display())),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(receipt) => Ok(Some(receipt)),
         Err(error) => {
             log::warn!("ignoring unreadable proxy response receipt: {error}");
-            None
+            Ok(None)
         }
     }
 }
@@ -81,32 +88,6 @@ pub(super) fn ids(root: &Path) -> Result<Vec<u128>, String> {
     Ok(ids)
 }
 
-/// Conservative holds for refusals no lock holder has installed yet, so a
-/// contended read can withhold the refused account without blocking.
-pub(super) fn interim_marks(root: &Path, ids: &[u128]) -> Result<Vec<BadMark>, String> {
-    let mut marks = Vec::new();
-    for &id in ids {
-        let Some(receipt) = read_receipt(root, id) else {
-            continue;
-        };
-        let (at_ms, until) = match receipt.response {
-            ZaiResponse::Success { .. } => continue,
-            ZaiResponse::Refusal { at_ms } => (at_ms, at_ms / 1000 + 30),
-            ZaiResponse::Hold { at_ms, until, .. } => (at_ms, until),
-        };
-        marks.push(BadMark {
-            name: receipt.account,
-            reason: "unapplied Z.ai refusal".into(),
-            marked_at: at_ms / 1000,
-            resets_at: Some(until),
-            model_class: receipt.class,
-            observed_at: Some(at_ms / 1000),
-            operator: None,
-        });
-    }
-    Ok(marks)
-}
-
 // Only the holder of the pool lock consumes receipts. Finish a receipt as
 // part of installing its journal, so an interrupted install cannot count
 // the same response again or choose new jitter on replay.
@@ -134,7 +115,7 @@ pub(super) fn drain(
 ) -> Result<Option<Vec<(Classification, MarkWrite)>>, String> {
     let mut requested_writes = None;
     for id in ids(root)? {
-        if let Some(receipt) = read_receipt(root, id) {
+        if let Some(receipt) = read_receipt(root, id)? {
             if is_registered(root, "zai", &receipt.account)? {
                 let writes = receipt.apply(root, id)?;
                 if Some(id) == requested {

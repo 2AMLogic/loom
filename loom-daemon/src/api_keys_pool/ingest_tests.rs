@@ -997,6 +997,54 @@ fn a_provider_reported_reset_sets_the_horizon_and_the_agents_quote_never_does() 
     assert!(mark.reason.contains("provider-reported reset"), "{}", mark.reason);
 }
 
+#[test]
+fn review_replay_at_one_day_does_not_rearm_an_unchanged_launch_log() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let contents = zai_launch("retained-launch", "opencode", "Error: rate limit reached");
+    let ingest = || {
+        ingest_launch_log(tmp.path(), &contents, "", Some(1))
+            .unwrap()
+            .mark
+    };
+    let first = ingest().unwrap().resets_at.unwrap();
+    assert!((24..=36).contains(&(first - T0)));
+    clock.set(T0 + 86_401);
+    let replay = ingest().and_then(|m| m.resets_at);
+    assert_eq!(
+        replay.map(|t| t - (T0 + 86_401)),
+        None,
+        "seconds imposed by identical retained log"
+    );
+}
+
+#[test]
+fn review_other_model_cannot_release_a_three_day_retry_after() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let select = || {
+        select::select_api_key_for(tmp.path(), "zai", Some("TEST_KEY"), Some("glm-5"), None)
+            .ok()
+            .map(|selected| selected.name)
+    };
+    let original =
+        zai_launch("first-run", "opencode", "Error: rate limit reached\nRetry-After: 259200");
+    let hold = ingest_launch_log(tmp.path(), &original, "", Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert_eq!(hold.resets_at, Some(T0 + 259_200));
+    clock.set(T0 + 86_401);
+    assert_eq!(select(), None);
+    let unrelated =
+        zai_launch("second-run", "opencode", "Error: rate limit reached").replace("glm-5", "glm-4");
+    assert!(ingest_launch_log(tmp.path(), &unrelated, "", Some(1))
+        .unwrap()
+        .mark
+        .is_some());
+    assert_eq!(select(), None, "glm-5 should still be held for 172799s");
+}
+
 fn zai_workspace() -> tempfile::TempDir {
     let tmp = workspace(&[]);
     registry::add(&pool_root(tmp.path()), "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
