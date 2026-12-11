@@ -36,6 +36,10 @@ pub(super) struct Streak {
 struct WatchedLogs {
     cursors: BTreeMap<String, Cursor>,
     holds: BTreeMap<String, HorizonUpdate>,
+    // Earlier live responses have become independent holds. Exit can still
+    // encounter an unobserved response between any two of these positions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    settled: BTreeMap<String, Vec<usize>>,
 }
 
 impl WatchedLogs {
@@ -143,6 +147,7 @@ pub(crate) enum ZaiResponse {
     },
 }
 
+#[derive(Clone)]
 pub(crate) enum ZaiObservation {
     Response(ZaiResponse),
     LogResponse {
@@ -637,14 +642,19 @@ impl Streak {
             ZaiObservation::LogResponse { observation, .. } => *observation,
             _ => RefusalObservation::New,
         };
-        let watched = launch.is_some_and(|id| {
-            self.watched
-                .cursors
-                .get(id)
-                .is_some_and(|c| c.line() == line)
-                || (observation == RefusalObservation::LiveExhaustion
-                    && self.cursors.get(id).is_none_or(|c| c.line() < line))
-        });
+        let watched_line = launch
+            .and_then(|id| self.watched.cursors.get(id))
+            .map(Cursor::line);
+        let live = observation == RefusalObservation::LiveExhaustion;
+        let settled = launch
+            .and_then(|id| self.watched.settled.get(id))
+            .is_some_and(|lines| lines.binary_search(&line).is_ok());
+        if settled || (live && watched_line.is_some_and(|last| line < last)) {
+            return false;
+        }
+        let watched = watched_line == Some(line)
+            || (live
+                && launch.is_some_and(|id| self.cursors.get(id).is_none_or(|c| c.line() < line)));
         let (cursors, holds) = if watched {
             (&mut self.watched.cursors, &mut self.watched.holds)
         } else {
@@ -670,6 +680,13 @@ impl Streak {
             previous_hold = holds.remove(id);
             if !continuation {
                 updates.extend(previous_hold.take());
+                if let Some(last) = watched_line.filter(|_| watched) {
+                    self.watched
+                        .settled
+                        .entry(id.to_owned())
+                        .or_default()
+                        .push(last);
+                }
             }
             cursors.insert(id.to_owned(), Cursor::Response { line, end, at_ms });
         }

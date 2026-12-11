@@ -351,20 +351,20 @@ pub(crate) fn ingest_launch_region(
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
-    ingest_with_site(region, dispatch, LaunchPhase::Exit(exit_code), evidence_at, |record| {
-        record.site(workspace)
-    })
+    ingest_dispatch(workspace, region, dispatch, exit_code, evidence_at, None)
 }
 
-/// Confirm the incremental watcher's decision against the framed output of
-/// the same launch. Only the exhausted response is admitted while it runs.
-pub(crate) fn ingest_live_exhaustion(
+/// Ingest the current dispatch, reusing the observation times of any lines
+/// that the live watcher already consumed from this launch.
+pub(crate) fn ingest_dispatch(
     workspace: &Path,
     region: &str,
     dispatch: &str,
-    expected: &LaunchRecord,
+    exit_code: Option<i32>,
+    evidence_at: Option<u64>,
+    watched: Option<(&ZaiLiveLog, usize)>,
 ) -> Option<LaunchFeedback> {
-    ingest_with_site(region, dispatch, LaunchPhase::Live(expected), None, |record| {
+    ingest_with_site(region, dispatch, exit_code, evidence_at, watched, |record| {
         record.site(workspace)
     })
 }
@@ -377,47 +377,32 @@ pub fn ingest_launch_log_in(
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
-    ingest_with_site(
-        region_after(contents, anchor)?,
-        anchor,
-        LaunchPhase::Exit(exit_code),
-        evidence_at,
-        |_| Ok(site.clone()),
-    )
-}
-
-enum LaunchPhase<'a> {
-    Live(&'a LaunchRecord),
-    Exit(Option<i32>),
+    ingest_with_site(region_after(contents, anchor)?, anchor, exit_code, evidence_at, None, |_| {
+        Ok(site.clone())
+    })
 }
 
 fn ingest_with_site(
     region: &str,
     dispatch: &str,
-    phase: LaunchPhase<'_>,
+    exit_code: Option<i32>,
     evidence_at: Option<u64>,
+    watched: Option<(&ZaiLiveLog, usize)>,
     resolve: impl FnOnce(&LaunchRecord) -> Result<super::fleet::Site, String>,
 ) -> Option<LaunchFeedback> {
     let (record, body, output) = pool_launch(region)?;
     let provider = record.provider.as_deref()?;
     let account = record.account.as_deref()?;
-    let (exit_code, observation) = match phase {
-        LaunchPhase::Live(expected) if expected != &record => return None,
-        LaunchPhase::Live(_) => (None, RefusalObservation::LiveExhaustion),
-        LaunchPhase::Exit(Some(0)) if provider != "zai" => return None,
-        LaunchPhase::Exit(Some(0)) => (Some(0), RefusalObservation::RefineOnly),
-        LaunchPhase::Exit(code) => (code, RefusalObservation::New),
+    let observation = match exit_code {
+        Some(0) if provider != "zai" => return None,
+        Some(0) => RefusalObservation::RefineOnly,
+        _ => RefusalObservation::New,
     };
     let decoded = decoded_log(&record, output);
     let provider_text = provider_lines(&decoded);
     let classification = (exit_code != Some(0))
         .then(|| super::classify::classify_provider_lines(&provider_text, exit_code.unwrap_or(1)))
         .flatten();
-    if observation == RefusalObservation::LiveExhaustion
-        && classification != Some(Classification::Exhausted)
-    {
-        return None;
-    }
     let proxy_at = proxy_observed_at(output);
     let observed_ms = proxy_at
         .or(evidence_at)
@@ -429,9 +414,27 @@ fn ingest_with_site(
         // The final diagnosis determines the feedback. Each distinct
         // provider response contributes its own evidence to the key.
         let result = resolve(&record).and_then(|site| {
-            // Older records have only the usage marker to identify a proxy refusal.
-            if !record.credential_proxied && proxy_at.is_none() {
-                observe_zai_log(&site, &record, body, dispatch, output, observed_ms, observation)?;
+            if !record.credential_proxied
+                && proxy_at.is_none()
+                && !output
+                    .lines()
+                    .take_while(|line| launch_preamble_line(line))
+                    .any(proxy_dispatch_line)
+            {
+                let watched = watched.filter(|(live, first_region_line)| {
+                    let first_output_line =
+                        first_region_line + region[..region.len() - output.len()].lines().count();
+                    live.body == body && live.first_line == first_output_line
+                });
+                let (mut events, _) =
+                    zai_log_events(output, record.runtime.as_deref(), observation, |line| {
+                        watched
+                            .and_then(|(live, _)| live.observed_at(line))
+                            .unwrap_or(observed_ms)
+                    });
+                let launch =
+                    zai_launch_id(&record, body, dispatch, || first_zai_event(&record, output));
+                persist_zai_events(&site, &record, &launch, &mut events)?;
             }
             if classification.is_some_and(|c| c.marks_bad()) {
                 bad_marks::active_mark_for_class(
@@ -486,20 +489,13 @@ fn ingest_with_site(
     Some(feedback)
 }
 
-/// Count each response in an unproxied launch, even when the provider used
-/// identical error text. A proxied launch has already observed the actual
-/// requests (and any account rotation) at the socket.
-fn observe_zai_log(
+/// Write each unproxied response through the same journal at live and exit time.
+fn persist_zai_events(
     site: &super::fleet::Site,
     record: &LaunchRecord,
-    body: &str,
-    anchor: &str,
-    output: &str,
-    observed_ms: u64,
-    observation: RefusalObservation,
-) -> Result<(), String> {
-    use sha2::{Digest, Sha256};
-
+    launch: &str,
+    events: &mut [(usize, bad_marks::ZaiObservation)],
+) -> Result<Vec<(Classification, bad_marks::MarkWrite)>, String> {
     let root = &site.root;
     let name = record
         .account
@@ -509,41 +505,203 @@ fn observe_zai_log(
         .model
         .as_deref()
         .and_then(bad_marks::normalize_model_class);
-    // Older records lack a launch ID. Their dispatch anchor, record and
-    // first provider event (normally timestamped) identify a retained run.
-    let legacy_id;
-    let launch = match record.launch_id.as_deref() {
-        Some(id) => id,
-        None => {
-            let first_event = output
-                .lines()
-                .find(|line| {
-                    legacy_success_line(record.runtime.as_deref(), line)
-                        || super::classify::classify_launch_region(line, 1).is_some()
-                })
-                .unwrap_or("");
-            legacy_id = hex::encode(Sha256::digest(format!("{anchor}\n{body}\n{first_event}")));
-            &legacy_id
-        }
-    };
-    let window = || {
+    let window = std::cell::LazyCell::new(|| {
         reset::configured_window(
             root,
             "zai",
             name,
             &super::limits::ConfiguredLimits::from_workspace(&site.workspace),
         )
-    };
-    let observations =
-        zai_log_events(output, record.runtime.as_deref(), observation, observed_ms, window);
-    for (kind, result) in
-        bad_marks::observe_zai_launch(root, name, class.as_deref(), launch, &observations)?
-    {
-        if let bad_marks::MarkWrite::Written(mark) = result {
-            super::fleet::publish_mark(site, "zai", &mark, kind, super::fleet::Delivery::Detached);
+    });
+    for (_, event) in &mut *events {
+        if let bad_marks::ZaiObservation::LogResponse {
+            class: Classification::Exhausted,
+            window: configured,
+            ..
+        } = event
+        {
+            *configured = *window;
         }
     }
-    Ok(())
+    let writes = bad_marks::observe_zai_launch(root, name, class.as_deref(), launch, events)?;
+    for (kind, result) in &writes {
+        if let bad_marks::MarkWrite::Written(mark) = result {
+            super::fleet::publish_mark(site, "zai", mark, *kind, super::fleet::Delivery::Detached);
+        }
+    }
+    Ok(writes)
+}
+
+fn first_zai_event<'a>(record: &LaunchRecord, output: &'a str) -> &'a str {
+    output
+        .lines()
+        .find(|line| {
+            legacy_success_line(record.runtime.as_deref(), line)
+                || super::classify::classify_launch_region(line, 1).is_some()
+        })
+        .unwrap_or("")
+}
+
+fn zai_launch_id<'a, 'b>(
+    record: &'a LaunchRecord,
+    body: &str,
+    anchor: &str,
+    first_event: impl FnOnce() -> &'b str,
+) -> Cow<'a, str> {
+    use sha2::{Digest, Sha256};
+
+    // Preserve the existing cursor identity for records predating launchId.
+    record.launch_id.as_deref().map_or_else(
+        || Cow::Owned(hex::encode(Sha256::digest(format!("{anchor}\n{body}\n{}", first_event())))),
+        Cow::Borrowed,
+    )
+}
+
+fn launch_preamble_line(line: &str) -> bool {
+    line.starts_with("# LOOM_") || line.trim().is_empty()
+}
+
+fn proxy_dispatch_line(line: &str) -> bool {
+    line.strip_prefix(crate::worker_spawn::egress_proxy::DISPATCH_MARKER_PREFIX)
+        .and_then(|fields| fields.split_whitespace().next())
+        .is_some_and(|launch| !launch.is_empty())
+}
+
+/// The current launch's clock and its still-open response. After each poll
+/// we keep only the response that can receive continuation lines.
+#[derive(Debug)]
+pub(crate) struct ZaiLiveLog {
+    body: String,
+    first_line: usize,
+    lines: usize,
+    // Exclusive line bounds share a timestamp for each incremental read.
+    seen: Vec<(usize, u64)>,
+    first_event: String,
+    pending: String,
+    pending_line: usize,
+    dirty: bool,
+    proxied: bool,
+    in_preamble: bool,
+}
+
+impl ZaiLiveLog {
+    pub(super) fn new(body: String, first_line: usize, proxied: bool) -> Self {
+        Self {
+            body,
+            first_line,
+            lines: 0,
+            seen: Vec::new(),
+            first_event: String::new(),
+            pending: String::new(),
+            pending_line: 0,
+            dirty: false,
+            proxied,
+            in_preamble: true,
+        }
+    }
+
+    pub(super) fn push_line(&mut self, record: &LaunchRecord, line: &str, observed_ms: u64) {
+        self.lines += 1;
+        if let Some((end, _)) = self.seen.last_mut().filter(|(_, at)| *at == observed_ms) {
+            *end = self.lines;
+        } else {
+            self.seen.push((self.lines, observed_ms));
+        }
+        self.in_preamble &= launch_preamble_line(line);
+        if self.proxied
+            || (self.in_preamble && proxy_dispatch_line(line))
+            || proxy_observed_at(line).is_some()
+        {
+            self.proxied = true;
+            self.pending.clear();
+            return;
+        }
+        if record.launch_id.is_none() && self.first_event.is_empty() {
+            self.first_event = first_zai_event(record, line).to_owned();
+        }
+        self.pending.push_str(line);
+        self.dirty = true;
+    }
+
+    fn observed_at(&self, line: usize) -> Option<u64> {
+        self.seen
+            .get(self.seen.partition_point(|(end, _)| *end <= line))
+            .map(|(_, at)| *at)
+    }
+
+    pub(super) fn take_evidence(
+        &mut self,
+        record: &LaunchRecord,
+        anchor: &str,
+        credential_failure: bool,
+    ) -> Option<ZaiLiveEvidence> {
+        if credential_failure {
+            self.pending.clear();
+        }
+        if self.proxied || credential_failure || !std::mem::take(&mut self.dirty) {
+            return None;
+        }
+        let (mut events, tail) = zai_log_events(
+            &self.pending,
+            record.runtime.as_deref(),
+            RefusalObservation::LiveExhaustion,
+            |line| {
+                self.observed_at(self.pending_line + line)
+                    .unwrap_or_else(bad_marks::epoch_now_ms)
+            },
+        );
+        for (line, _) in &mut events {
+            *line += self.pending_line;
+        }
+        let keep = tail.and_then(|line| {
+            let start: usize = self
+                .pending
+                .split_inclusive('\n')
+                .take(line)
+                .map(str::len)
+                .sum();
+            let response = &self.pending[start..];
+            (response.len() <= super::live_watch::MAX_READ_PER_POLL as usize)
+                .then(|| (self.pending_line + line, response.to_owned()))
+        });
+        (self.pending_line, self.pending) = keep.unwrap_or_else(|| (self.lines, String::new()));
+        (!events.is_empty()).then(|| ZaiLiveEvidence {
+            record: record.clone(),
+            launch: zai_launch_id(record, &self.body, anchor, || &self.first_event).into_owned(),
+            events,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ZaiLiveEvidence {
+    record: LaunchRecord,
+    launch: String,
+    events: Vec<(usize, bad_marks::ZaiObservation)>,
+}
+
+impl ZaiLiveEvidence {
+    pub(crate) fn persist(mut self, workspace: &Path) -> Result<Vec<LaunchFeedback>, String> {
+        let site = self.record.site(workspace)?;
+        let writes = persist_zai_events(&site, &self.record, &self.launch, &mut self.events)?;
+        Ok(writes
+            .into_iter()
+            .filter_map(|(kind, write)| {
+                let bad_marks::MarkWrite::Written(mark) = write else {
+                    return None;
+                };
+                Some(LaunchFeedback {
+                    provider: "zai".to_owned(),
+                    account: mark.name.clone(),
+                    model_class: mark.model_class.clone(),
+                    classification: kind,
+                    terminal_rate_limit: false,
+                    detail: format!("api-keys pool: zai/{} held: {}", mark.name, mark.reason),
+                    mark: Some(mark),
+                })
+            })
+            .collect())
+    }
 }
 
 /// Preserve the identity (and cursor) assigned to launch records predating
@@ -648,12 +806,11 @@ fn zai_log_events(
     output: &str,
     runtime: Option<&str>,
     observation: RefusalObservation,
-    observed_ms: u64,
-    configured_window: impl FnOnce() -> Option<u64>,
-) -> Vec<(usize, bad_marks::ZaiObservation)> {
+    observed_at: impl Fn(usize) -> u64,
+) -> (Vec<(usize, bad_marks::ZaiObservation)>, Option<usize>) {
     use bad_marks::ZaiObservation;
-    let window = std::cell::LazyCell::new(configured_window);
     let mut events = Vec::new();
+    let mut tail = None;
     let mut turns = OpenCodeTurns::default();
     let mut lines = zai_log_records(output)
         .map(|record| {
@@ -672,11 +829,12 @@ fn zai_log_events(
         })
         .peekable();
     while let Some((index, line, success, framed)) = lines.next() {
+        tail = None;
         if success {
             if observation == RefusalObservation::LiveExhaustion {
                 continue;
             }
-            let at_ms = response_time_ms(&line, runtime, observed_ms);
+            let at_ms = response_time_ms(&line, runtime, observed_at(index));
             events.push((
                 index + 1,
                 ZaiObservation::Response(bad_marks::ZaiResponse::Success { at_ms }),
@@ -690,10 +848,15 @@ fn zai_log_events(
         {
             continue;
         }
-        let at_ms = response_time_ms(&line, runtime, observed_ms);
+        let at_ms = response_time_ms(&line, runtime, observed_at(index));
         let mut evidence = provider_lines(&line);
         while let Some((_, next, success, _)) = lines.peek() {
-            if framed || *success || is_http_status_line(next) {
+            if framed
+                || *success
+                || is_http_status_line(next)
+                || super::classify::event_kind(next)
+                    == Some(super::classify::EventKind::ModelOutput)
+            {
                 break;
             }
             // A raw JSON body belongs to the preceding HTTP status and headers.
@@ -715,6 +878,9 @@ fn zai_log_events(
             evidence.push_str(&provider_lines(next));
             lines.next();
         }
+        if lines.peek().is_none() {
+            tail = Some(index);
+        }
         let Some(class) =
             super::classify::classify_provider_lines(&evidence, 1).filter(|c| c.marks_bad())
         else {
@@ -730,18 +896,11 @@ fn zai_log_events(
                 at_ms,
                 class,
                 evidence,
-                window: if class == Classification::Exhausted {
-                    *window
-                } else {
-                    None
-                },
+                window: None,
             },
         ));
-        if observation == RefusalObservation::LiveExhaustion {
-            break;
-        }
     }
-    events
+    (events, tail)
 }
 
 struct ZaiLogRecord<'a> {

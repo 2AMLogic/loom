@@ -998,11 +998,110 @@ fn zai_late_trailer_revises_the_watched_account_wide_hold() {
         assert_eq!(zai_deadline(&pool, "other-model"), Some(WATCHED_AT + 21_600));
         clock.set(WATCHED_AT + 10);
         append_to_log(&registry, &sweep_id, WEEKLY_TRAILER);
-        registry.apply_provider_health_feedback(&sweep_id, Some(exit));
+        registry.watch_in_run_exhaustion(&sweep_id);
         assert_eq!(zai_deadline(&pool, "other-model"), Some(WATCHED_AT + 120));
         clock.set(WATCHED_AT + 121);
         assert_eq!(zai_deadline(&pool, "other-model"), None);
+        registry.apply_provider_health_feedback(&sweep_id, Some(exit));
+        assert_eq!(zai_deadline(&pool, "other-model"), None);
     }
+}
+
+#[test]
+fn zai_live_watch_preserves_a_legacy_proxys_deadline() {
+    use crate::api_keys_pool::bad_marks;
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _clock = bad_marks::test_clock::pin(WATCHED_AT);
+    let dir = tempdir().unwrap();
+    let (registry, pool, sweep_id) = live_native_sweep(dir.path(), 16600, "zai");
+    let until = WATCHED_AT + 120;
+    bad_marks::escalate_bad_until_for_class(
+        &pool,
+        "zai",
+        "live-seat",
+        "exhausted (classified at the egress proxy)",
+        until,
+        None,
+        WATCHED_AT,
+    )
+    .unwrap();
+    append_to_log(&registry, &sweep_id, concat!(
+        "# LOOM_EGRESS_PROXY launch=legacy upstream=https://example.invalid bind=127.0.0.1:1 base_url=http://127.0.0.1:1 header=authorization-bearer\n",
+        "Error: Weekly/Monthly Limit Exhausted.\n",
+    ));
+    registry.watch_in_run_exhaustion(&sweep_id);
+    assert_eq!(zai_deadline(&pool, "other-model"), Some(until));
+    // The proxy may omit its exit usage record (for example, a killed launch).
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    assert_eq!(zai_deadline(&pool, "other-model"), Some(until));
+}
+
+#[test]
+fn zai_live_watch_applies_both_scopes_in_one_poll() {
+    use crate::api_keys_pool::bad_marks;
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clock = bad_marks::test_clock::pin(WATCHED_AT);
+    let dir = tempdir().unwrap();
+    let model_hold = "Error: Usage limit reached for 5 hour (1308)\nRetry-After: 240\n";
+    let (registry, pool, sweep_id) = watch_zai_exhaustion(dir.path(), model_hold, WEEKLY_TRAILER);
+    assert_eq!(zai_deadline(&pool, "other-model"), Some(WATCHED_AT + 120));
+    clock.set(WATCHED_AT + 121);
+    assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), Some(WATCHED_AT + 240));
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), Some(WATCHED_AT + 240));
+    assert_eq!(zai_deadline(&pool, "other-model"), None);
+    clock.set(WATCHED_AT + 180);
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), Some(WATCHED_AT + 240));
+}
+
+#[test]
+fn zai_exit_does_not_restart_a_rate_limit_seen_before_a_live_exhaustion() {
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clock = crate::api_keys_pool::bad_marks::test_clock::pin(WATCHED_AT);
+    let dir = tempdir().unwrap();
+    let (registry, pool, sweep_id) = watch_zai_exhaustion(
+        dir.path(),
+        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\n\r\n",
+        WEEKLY_TRAILER,
+    );
+    assert_eq!(zai_deadline(&pool, "other-model"), Some(WATCHED_AT + 120));
+    clock.set(WATCHED_AT + 300);
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), None);
+}
+
+#[test]
+fn zai_live_watch_ignores_bytes_and_refusals_outside_its_dispatch() {
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clock = crate::api_keys_pool::bad_marks::test_clock::pin(WATCHED_AT);
+    let dir = tempdir().unwrap();
+    let (registry, pool, sweep_id) = live_native_sweep(dir.path(), 16600, "zai");
+    let log = &registry.entries[&sweep_id].log_path;
+    let launch = std::fs::read(log).unwrap();
+    let mut bytes = vec![b'x'; crate::api_keys_pool::live_watch::MAX_READ_PER_POLL as usize];
+    bytes[0] = 0xff;
+    bytes.extend_from_slice(b"\nError: Weekly/Monthly Limit Exhausted.\n");
+    bytes.extend_from_slice(&launch);
+    bytes.extend_from_slice(b"Error: Weekly/Monthly Limit Exhausted.\nRetry-After: 120\n");
+    bytes.extend_from_slice(b"==== loom-daemon dispatch: t sweep_id=other issue=16600 ====\n");
+    bytes.extend_from_slice(b"Error: Weekly/Monthly Limit Exhausted.\n");
+    std::fs::write(log, bytes).unwrap();
+    registry.watch_in_run_exhaustion(&sweep_id);
+    assert_eq!(zai_deadline(&pool, "other-model"), None);
+    registry.watch_in_run_exhaustion(&sweep_id);
+    assert_eq!(zai_deadline(&pool, "other-model"), Some(WATCHED_AT + 120));
+    clock.set(WATCHED_AT + 121);
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    assert_eq!(zai_deadline(&pool, "other-model"), None);
 }
 
 #[test]

@@ -98,6 +98,7 @@ pub struct Placeholder(String);
 /// Prefix every placeholder carries. Public so a test — or an operator
 /// grepping a container — can assert on it.
 pub const PLACEHOLDER_PREFIX: &str = "loom-placeholder-";
+pub(crate) const DISPATCH_MARKER_PREFIX: &str = "# LOOM_EGRESS_PROXY launch=";
 
 impl Placeholder {
     #[must_use]
@@ -793,7 +794,7 @@ fn arm(
         assignments.push((name.clone(), base_url.clone()));
     }
     let marker = format!(
-        "# LOOM_EGRESS_PROXY launch={launch_id} upstream={}://{} bind={} base_url={base_url} header={}",
+        "{DISPATCH_MARKER_PREFIX}{launch_id} upstream={}://{} bind={} base_url={base_url} header={}",
         if declared.upstream.starts_with("http://") { "http" } else { "https" },
         upstream.authority(),
         bound.addr(),
