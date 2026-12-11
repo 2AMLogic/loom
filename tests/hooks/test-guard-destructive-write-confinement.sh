@@ -3923,6 +3923,32 @@ cat > \"\$OUT/evil.sh\"
 EOF" \
     '\.loom/evil\.sh' "$WT_LINKED_DIR"
 
+# --- #16923 review 3: opener redirection, repeated prefix name, delimiter shapes.
+# A redirection on the opening command is expanded by the parent: the parent's
+# kept OUT (the main checkout) is the target, not the child's prefix binding.
+assert_deny_reason_matches "write-confinement (#16923 review 3): a redirection on the heredoc opener resolves the parent's OUT" \
+    "OUT=$WT_REPO_LINKED/.loom/parent.txt
+OUT=$WT_LINKED_DIR/src/child.txt bash > \"\$OUT\" <<'EOF'
+true
+EOF" \
+    '\.loom/parent\.txt' "$WT_LINKED_DIR"
+# A name assigned twice in the prefix: the delimiter restores the ORIGINAL.
+assert_deny_reason_matches "write-confinement (#16923 review 3): repeated prefix name restores the parent's original OUT after the delimiter" \
+    "OUT=$WT_REPO_LINKED/.loom/original.txt
+OUT=$WT_LINKED_DIR/src/first.txt OUT=$WT_LINKED_DIR/src/second.txt bash <<'EOF'
+true
+EOF
+cat > \"\$OUT\"" \
+    '\.loom/original\.txt' "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923 review 3): quoted delimiter END-REPORT keeps the child's binding" \
+    "OUT=$WT_LINKED_DIR/src/child.txt bash <<'END-REPORT'
+cat > \"\$OUT\"
+END-REPORT" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923 review 3): quoted numeric delimiter 1 keeps the child's binding" \
+    "OUT=$WT_LINKED_DIR/src/child.txt bash <<'1'
+cat > \"\$OUT\"
+1" "$WT_LINKED_DIR"
+
 rm -rf "$OUT17077"
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"

@@ -12541,7 +12541,7 @@ function _asg_rest_cmd(r,   k, m, t, T) {
 # body; a bare one is expanded by the parent, which ignores the temporary env.
 function _asg_hd_close(i,   s, fh, lead, k, q0) {
     s = segs[i]
-    if (!match(s, /<<-?[ \t]*("[A-Za-z_][A-Za-z0-9_]*"|\047[A-Za-z_][A-Za-z0-9_]*\047|\\?[A-Za-z_][A-Za-z0-9_]*)/)) return 0
+    if (!match(s, /<<-?[ \t]*("[^"]+"|\047[^\047]+\047|\\?[^ \t;&|<>()"\047\\]+)/)) return 0
     fh = substr(s, RSTART, RLENGTH)
     lead = (fh ~ /^<<-/)
     sub(/^<<-?[ \t]*/, "", fh)
@@ -12562,6 +12562,28 @@ function _asg_ov_restore(   k) {
         if (_ov_hadc[k]) vchain[_ov_nm[k]] = _ov_oldc[k]; else delete vchain[_ov_nm[k]]
     }
     _ov_n = 0; _ov_end = 0
+}
+# _asg_ov_install() -- apply the pending temporary environment of a
+# here-document command. The parent binding of a name is saved ONCE (a name
+# assigned twice in the prefix keeps the first save), so the restore at the
+# delimiter puts back the parent own value, not an intermediate one.
+function _asg_ov_install(   k, j, nm, seen) {
+    _ov_end = _pv_end
+    for (k = 1; k <= _pv_n; k++) {
+        nm = substr(_pv_aw[k], 1, index(_pv_aw[k], "=") - 1)
+        seen = 0
+        for (j = 1; j <= _ov_n; j++) if (_ov_nm[j] == nm) { seen = 1; break }
+        if (!seen) {
+            _ov_n++
+            _ov_nm[_ov_n] = nm
+            _ov_hadv[_ov_n] = (nm in varmap); _ov_oldv[_ov_n] = varmap[nm]
+            _ov_hadc[_ov_n] = (nm in vchain); _ov_oldc[_ov_n] = vchain[nm]
+        }
+        delete varmap[nm]; delete vchain[nm]
+        record_assign(_pv_aw[k])
+        vchain[nm] = _pv_chain
+    }
+    _pv_n = 0
 }
 function _asg_prepass(   i, s, kind, fh, base, q0, real, pd, ch, e, k, m, f, lead, closedf, ids) {
     split("", seg_self); split("", seg_of); split("", seg_chain)
@@ -12669,7 +12691,7 @@ function _asg_prepass(   i, s, kind, fh, base, q0, real, pd, ch, e, k, m, f, lea
         s = segs[i]
         if (_asg_blank(s) || _asg_data(i) || seg_inq[i]) continue
         if (s !~ /^[ \t]*eval[ \t]+"?\$\(/) continue
-        if (!match(s, /<<-?[ \t]*("[A-Za-z_][A-Za-z0-9_]*"|\047[A-Za-z_][A-Za-z0-9_]*\047|\\?[A-Za-z_][A-Za-z0-9_]*)/)) continue
+        if (!match(s, /<<-?[ \t]*("[^"]+"|\047[^\047]+\047|\\?[^ \t;&|<>()"\047\\]+)/)) continue
         fh = substr(s, RSTART, RLENGTH)
         lead = (fh ~ /^<<-/)
         sub(/^<<-?[ \t]*/, "", fh); gsub(/["\047\\]/, "", fh)
@@ -12970,10 +12992,11 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         # #16923: the scope of every segment -- which subshells enclose it
         # (see the block comment above _asg_prepass()).
         _asg_prepass()
-        _ov_n = 0; _ov_end = 0
+        _ov_n = 0; _ov_end = 0; _pv_n = 0
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             cur_chain = seg_chain[i]
+            if (_pv_n > 0) _asg_ov_install()
             if (_ov_n > 0 && i >= _ov_end) _asg_ov_restore()
             origlen = length(seg)
             sub(/^[ \t]+/, "", seg)
@@ -13125,18 +13148,15 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     # is what the body sees: the child shell holds it. Overlay
                     # the bindings for the body lines, then restore the
                     # parent own binding (or none) at the delimiter line.
-                    _ov_end = _hdc
+                    # Installed at the NEXT segment: the redirections of the
+                    # opening command (a write to "$OUT" before the here-doc)
+                    # are expanded by the parent, with the parent binding.
+                    _pv_end = _hdc; _pv_chain = cur_chain; _pv_n = 0
                     for (_k = 1; _k <= _naw; _k++) {
                         sub(/[ \t]+$/, "", _aw[_k])
                         _nm = substr(_aw[_k], 1, index(_aw[_k], "=") - 1)
                         if (_nm !~ /^[A-Za-z_][A-Za-z0-9_]*$/) continue
-                        _ov_n++
-                        _ov_nm[_ov_n] = _nm
-                        _ov_hadv[_ov_n] = (_nm in varmap); _ov_oldv[_ov_n] = varmap[_nm]
-                        _ov_hadc[_ov_n] = (_nm in vchain); _ov_oldc[_ov_n] = vchain[_nm]
-                        delete varmap[_nm]; delete vchain[_nm]
-                        record_assign(_aw[_k])
-                        vchain[_nm] = cur_chain
+                        _pv_aw[++_pv_n] = _aw[_k]
                     }
                 }
             }
