@@ -88,6 +88,7 @@
 //! fails once more and marks the second class too), while over-marking idles
 //! an allowance that was never exhausted.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use serde_json::Value;
@@ -278,8 +279,10 @@ pub fn classify_launch_log(
         return None;
     }
     let (record, _, output) = pool_launch(region_after(contents, anchor)?)?;
-    let class =
-        super::classify::classify_provider_lines(&provider_lines(output), exit_code.unwrap_or(1))?;
+    let class = super::classify::classify_provider_lines(
+        &provider_lines(&decoded_log(&record, output)),
+        exit_code.unwrap_or(1),
+    )?;
     Some((record, class))
 }
 
@@ -377,7 +380,8 @@ fn ingest_with_site(
     if exit_code == Some(0) && provider != "zai" {
         return None;
     }
-    let provider_text = provider_lines(output);
+    let decoded = decoded_log(&record, output);
+    let provider_text = provider_lines(&decoded);
     let classification = (exit_code != Some(0))
         .then(|| super::classify::classify_provider_lines(&provider_text, exit_code.unwrap_or(1)))
         .flatten();
@@ -386,14 +390,35 @@ fn ingest_with_site(
         .map_or_else(bad_marks::epoch_now_ms, |s| s.saturating_mul(1000));
     let terminal = classification == Some(Classification::RateLimited)
         && record.runtime.as_deref() == Some("opencode")
-        && rate_limit_is_terminal(output);
+        && rate_limit_is_terminal(&decoded);
     let mut feedback = if provider == "zai"
         && (!record.credential_proxied || classification == Some(Classification::RateLimited))
     {
-        // Account for successful requests independently of the launch's final
-        // diagnosis, including when a later request failed authentication.
+        // The final diagnosis determines the feedback. Each distinct
+        // provider response contributes its own evidence to the key.
         let result = resolve(&record).and_then(|site| {
-            observe_zai_log(&site, &record, body, dispatch, output, observed_ms, classification)
+            if !record.credential_proxied {
+                observe_zai_log(
+                    &site,
+                    &record,
+                    body,
+                    dispatch,
+                    output,
+                    observed_ms,
+                    exit_code != Some(0),
+                )?;
+            }
+            if classification.is_some_and(|c| c.marks_bad()) {
+                bad_marks::active_mark_for_class(
+                    &site.root,
+                    provider,
+                    account,
+                    record.model.as_deref(),
+                    bad_marks::epoch_now(),
+                )
+            } else {
+                Ok(None)
+            }
         });
         if let Err(error) = &result {
             log::warn!("api-keys pool: could not record Z.ai launch observations: {error}");
@@ -446,8 +471,8 @@ fn observe_zai_log(
     anchor: &str,
     output: &str,
     observed_ms: u64,
-    classification: Option<Classification>,
-) -> Result<Option<BadMark>, String> {
+    allow_refusal: bool,
+) -> Result<(), String> {
     use sha2::{Digest, Sha256};
 
     let root = &site.root;
@@ -459,54 +484,41 @@ fn observe_zai_log(
         .model
         .as_deref()
         .and_then(bad_marks::normalize_model_class);
-    if !record.credential_proxied {
-        // Older records lack a launch ID. Their dispatch anchor, record and
-        // first provider event (normally timestamped) identify a retained run.
-        let legacy_id;
-        let launch = match record.launch_id.as_deref() {
-            Some(id) => id,
-            None => {
-                let first_event = output
-                    .lines()
-                    .find(|line| {
-                        legacy_success_line(record.runtime.as_deref(), line)
-                            || super::classify::classify_launch_region(line, 1).is_some()
-                    })
-                    .unwrap_or("");
-                legacy_id = hex::encode(Sha256::digest(format!("{anchor}\n{body}\n{first_event}")));
-                &legacy_id
-            }
-        };
-        let window = if classification == Some(Classification::Exhausted) {
-            reset::configured_window(
-                root,
-                "zai",
-                name,
-                &super::limits::ConfiguredLimits::from_workspace(&site.workspace),
-            )
-        } else {
-            None
-        };
-        let observations =
-            zai_log_events(output, record.runtime.as_deref(), classification, observed_ms, window);
-        for (kind, result) in
-            bad_marks::observe_zai_launch(root, name, class.as_deref(), launch, &observations)?
-        {
-            if let bad_marks::MarkWrite::Written(mark) = result {
-                super::fleet::publish_mark(
-                    site,
-                    "zai",
-                    &mark,
-                    kind,
-                    super::fleet::Delivery::Detached,
-                );
-            }
+    // Older records lack a launch ID. Their dispatch anchor, record and
+    // first provider event (normally timestamped) identify a retained run.
+    let legacy_id;
+    let launch = match record.launch_id.as_deref() {
+        Some(id) => id,
+        None => {
+            let first_event = output
+                .lines()
+                .find(|line| {
+                    legacy_success_line(record.runtime.as_deref(), line)
+                        || super::classify::classify_launch_region(line, 1).is_some()
+                })
+                .unwrap_or("");
+            legacy_id = hex::encode(Sha256::digest(format!("{anchor}\n{body}\n{first_event}")));
+            &legacy_id
+        }
+    };
+    let window = || {
+        reset::configured_window(
+            root,
+            "zai",
+            name,
+            &super::limits::ConfiguredLimits::from_workspace(&site.workspace),
+        )
+    };
+    let observations =
+        zai_log_events(output, record.runtime.as_deref(), allow_refusal, observed_ms, window);
+    for (kind, result) in
+        bad_marks::observe_zai_launch(root, name, class.as_deref(), launch, &observations)?
+    {
+        if let bad_marks::MarkWrite::Written(mark) = result {
+            super::fleet::publish_mark(site, "zai", &mark, kind, super::fleet::Delivery::Detached);
         }
     }
-    if !classification.is_some_and(|c| c.marks_bad()) {
-        return Ok(None);
-    }
-    bad_marks::active_mark_for_class(root, "zai", name, class.as_deref(), bad_marks::epoch_now())
+    Ok(())
 }
 
 /// Preserve the identity (and cursor) assigned to launch records predating
@@ -610,19 +622,19 @@ fn response_time_ms(line: &str, runtime: Option<&str>, observed_ms: u64) -> u64 
 fn zai_log_events(
     output: &str,
     runtime: Option<&str>,
-    classification: Option<Classification>,
+    allow_refusal: bool,
     observed_ms: u64,
-    window: Option<u64>,
+    configured_window: impl FnOnce() -> Option<u64>,
 ) -> Vec<(usize, bad_marks::ZaiObservation)> {
     use bad_marks::ZaiObservation;
-    let allow_refusal = classification.is_some_and(|c| c.marks_bad());
+    let window = std::cell::LazyCell::new(configured_window);
     let mut events = Vec::new();
     let mut turns = OpenCodeTurns::default();
     let mut lines = zai_log_records(output)
         .map(|(index, line, framed)| {
             let success = match runtime {
-                Some("opencode") => turns.first_response_part(line),
-                Some("pi") => pi_success(line),
+                Some("opencode") => turns.first_response_part(&line),
+                Some("pi") => pi_success(&line),
                 _ => false,
             };
             (index, line, success, framed)
@@ -630,7 +642,7 @@ fn zai_log_events(
         .peekable();
     while let Some((index, line, success, framed)) = lines.next() {
         if success {
-            let at_ms = response_time_ms(line, runtime, observed_ms);
+            let at_ms = response_time_ms(&line, runtime, observed_ms);
             events.push((
                 index + 1,
                 ZaiObservation::Response(bad_marks::ZaiResponse::Success { at_ms }),
@@ -640,15 +652,15 @@ fn zai_log_events(
         if !allow_refusal {
             continue;
         }
-        let mut awaiting_http_body = is_http_status_line(line);
+        let mut awaiting_http_body = is_http_status_line(&line);
         if !awaiting_http_body
-            && super::classify::event_kind(line) != Some(super::classify::EventKind::Error)
-            && super::classify::classify_launch_region(line, 1).is_none()
+            && super::classify::event_kind(&line) != Some(super::classify::EventKind::Error)
+            && super::classify::classify_launch_region(&line, 1).is_none()
         {
             continue;
         }
-        let at_ms = response_time_ms(line, runtime, observed_ms);
-        let mut evidence = provider_lines(line);
+        let at_ms = response_time_ms(&line, runtime, observed_ms);
+        let mut evidence = provider_lines(&line);
         while let Some((_, next, success, _)) = lines.peek() {
             if framed || *success || is_http_status_line(next) {
                 break;
@@ -672,7 +684,9 @@ fn zai_log_events(
             evidence.push_str(&provider_lines(next));
             lines.next();
         }
-        let Some(class) = super::classify::classify_provider_lines(&evidence, 1) else {
+        let Some(class) =
+            super::classify::classify_provider_lines(&evidence, 1).filter(|c| c.marks_bad())
+        else {
             continue;
         };
         events.push((
@@ -681,40 +695,67 @@ fn zai_log_events(
                 at_ms,
                 class,
                 evidence,
-                window,
+                window: if class == Classification::Exhausted {
+                    *window
+                } else {
+                    None
+                },
             },
         ));
     }
     events
 }
 
-/// Keep a length-delimited HTTP body with its headers, before the harness
+/// Keep a framed HTTP body with its headers, before the harness
 /// event parser sees any of its lines. Preserve the status line's cursor when
 /// a log is read again after the headers or body have been appended.
-fn zai_log_records(mut log: &str) -> impl Iterator<Item = (usize, &str, bool)> {
+fn zai_log_records(mut log: &str) -> impl Iterator<Item = (usize, Cow<'_, str>, bool)> {
     let mut line_index = 0;
     std::iter::from_fn(move || {
         let line = log.split_inclusive('\n').next()?;
         let payload = if is_http_status_line(line) {
-            http_payload_len(&log[line.len()..])
+            http_payload(log, line.len())
         } else {
             None
         };
-        let (record, rest) = log.split_at(line.len() + payload.unwrap_or(0));
+        let framed = payload.is_some();
+        let (len, decoded) = payload.unwrap_or((line.len(), None));
+        let (record, rest) = log.split_at(len);
         log = rest;
         let index = line_index;
         line_index += record.lines().count();
-        Some((index, record.trim_end_matches(['\r', '\n']), payload.is_some()))
+        let text = decoded
+            .map_or_else(|| Cow::Borrowed(record.trim_end_matches(['\r', '\n'])), Cow::Owned);
+        Some((index, text, framed))
     })
 }
 
-/// Bytes belonging to the response after its status line. Consume exactly
+// Only chunk coding changes the evidence used for the whole-launch diagnosis.
+fn decoded_log<'a>(record: &LaunchRecord, log: &'a str) -> Cow<'a, str> {
+    if record.provider.as_deref() != Some("zai")
+        || !log.lines().any(|line| {
+            line.split_once(':')
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+        })
+    {
+        return Cow::Borrowed(log);
+    }
+    Cow::Owned(
+        zai_log_records(log)
+            .map(|(_, record, _)| record)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// Bytes belonging to the response, including its status line. Consume exactly
 /// Content-Length bytes (or the prefix yet logged). With no declared length,
 /// a JSON content type and a complete value identify the body.
-fn http_payload_len(after_status: &str) -> Option<usize> {
-    let mut body = after_status;
+fn http_payload(log: &str, status_len: usize) -> Option<(usize, Option<String>)> {
+    let mut body = &log[status_len..];
     let mut length: Option<usize> = None;
     let mut json_body = false;
+    let mut chunked = false;
     loop {
         let (line, rest) = body.split_once('\n')?;
         body = rest;
@@ -731,6 +772,12 @@ fn http_payload_len(after_status: &str) -> Option<usize> {
                 return None;
             }
             length = Some(value.trim().parse().ok()?);
+        } else if name.eq_ignore_ascii_case("Transfer-Encoding") {
+            chunked = value
+                .rsplit(',')
+                .next()?
+                .trim()
+                .eq_ignore_ascii_case("chunked");
         } else if name.eq_ignore_ascii_case("Content-Type") {
             let media_type = value.split(';').next()?.trim();
             json_body = media_type.eq_ignore_ascii_case("application/json")
@@ -738,6 +785,11 @@ fn http_payload_len(after_status: &str) -> Option<usize> {
                     .rsplit_once('+')
                     .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("json"));
         }
+    }
+    if chunked {
+        let mut evidence = log[..log.len() - body.len()].to_owned();
+        let rest = decode_logged_chunks(body, &mut evidence);
+        return Some((log.len() - rest.len(), Some(evidence)));
     }
     let body_len = match length {
         Some(len) => len.min(body.len()),
@@ -755,7 +807,46 @@ fn http_payload_len(after_status: &str) -> Option<usize> {
         .strip_prefix("\r\n")
         .or_else(|| rest.strip_prefix('\n'))
         .unwrap_or(rest);
-    Some(after_status.len() - rest.len())
+    Some((log.len() - rest.len(), None))
+}
+
+/// Consume a chunked response through its trailers. A retained log can end
+/// anywhere in the frame. Even a partial chunk belongs to this status line.
+fn decode_logged_chunks<'a>(mut body: &'a str, evidence: &mut String) -> &'a str {
+    while let Some((line, data)) = body.split_once('\n') {
+        let size = line.split(';').next().unwrap_or_default().trim();
+        let Ok(size) = usize::from_str_radix(size, 16) else {
+            return body;
+        };
+        if size == 0 {
+            body = data;
+            while let Some((trailer, rest)) = body.split_once('\n') {
+                if trailer.trim_end_matches('\r').is_empty() {
+                    return rest;
+                }
+                if !trailer.contains(':') {
+                    return body;
+                }
+                evidence.push('\n');
+                evidence.push_str(trailer);
+                body = rest;
+            }
+            break;
+        }
+        let Some((chunk, rest)) = data.split_at_checked(size) else {
+            evidence.push_str(data);
+            break;
+        };
+        evidence.push_str(chunk);
+        let Some(next) = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+        else {
+            return rest.trim_start_matches('\r');
+        };
+        body = next;
+    }
+    ""
 }
 
 fn is_http_status_line(line: &str) -> bool {

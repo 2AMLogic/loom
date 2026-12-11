@@ -94,14 +94,25 @@ pub(super) fn remove(root: &Path, id: u128) -> Result<(), String> {
 }
 
 pub(super) fn recover(root: &Path) -> Result<(), String> {
+    drain(root, None).map(|_| ())
+}
+
+pub(super) fn drain(
+    root: &Path,
+    requested: Option<u128>,
+) -> Result<Option<Vec<(Classification, MarkWrite)>>, String> {
+    let mut requested_writes = None;
     for id in ids(root)? {
         if let Some(receipt) = read_json::<Receipt>(&path(root, id))? {
             if is_registered(root, "zai", &receipt.account)? {
-                receipt.apply(root, id)?;
+                let writes = receipt.apply(root, id)?;
+                if Some(id) == requested {
+                    requested_writes = Some(writes);
+                }
             } else {
                 remove(root, id)?;
             }
         }
     }
-    Ok(())
+    Ok(requested_writes)
 }

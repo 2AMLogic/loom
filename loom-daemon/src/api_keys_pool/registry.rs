@@ -14,6 +14,7 @@
 //! ever hands one back. That is the mechanism behind the "secret-free `list`
 //! and `health`" requirement, rather than a convention reviewers must uphold.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -211,100 +212,114 @@ fn describe(
     path: &Path,
     configured: &limits::ConfiguredLimits,
 ) -> ApiKeyAccount {
-    describe_for_class(root, provider, path, None, configured)
+    PoolSnapshot::read(root, provider, configured).describe(provider, path, None)
 }
 
-/// [`describe`], resolving bad marks for one model class (#8424 item 3).
-///
-/// `model_class = None` is the account-wide question and is exactly
-/// [`describe`]: any active mark makes the account [`Ineligible::Exhausted`].
-/// `Some(class)` narrows to the marks that block that class, so a same-account
-/// allowance for a different class stays selectable.
-fn describe_for_class(
-    root: &Path,
-    provider: &str,
-    path: &Path,
-    model_class: Option<&str>,
-    configured: &limits::ConfiguredLimits,
-) -> ApiKeyAccount {
-    let name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_string();
-    let disabled = read_list(root, provider, DISABLED_FILE);
-    let enabled = disabled.as_ref().is_ok_and(|names| !names.contains(&name));
-    let permissions_ok = permissions_ok(path);
-    let parsed = fs::read_to_string(path)
-        .map_err(|e| format!("unreadable: {}", e.kind()))
-        .and_then(|body| parse_entry(&body));
-    let (env_name, mut problem) = match parsed {
-        Ok(credential) => (Some(credential.env_name), None),
-        Err(problem) => (None, Some(problem)),
-    };
-    let active_mark = bad_marks::active_mark_for_class(
-        root,
-        provider,
-        &name,
-        model_class,
-        bad_marks::epoch_now(),
-    );
-    // One read answers every limit question: `.limits.json` merged with the
-    // workspace's config block (#14932), so a cap either source declares is
-    // enforced, and an entry neither can make sense of withholds.
-    let declared = limits::effective_limits(root, provider, configured)
-        .map(|all| all.get(&name).cloned().unwrap_or_default());
-    let ineligible = if problem.is_some() {
-        Some(Ineligible::Malformed)
-    } else if let Err(unreadable) = &disabled {
-        problem = Some(unreadable.clone());
-        Some(Ineligible::Unverifiable)
-    } else if !enabled {
-        Some(Ineligible::Disabled)
-    } else if let Err(unreadable) = &active_mark {
-        problem = Some(unreadable.clone());
-        Some(Ineligible::Unverifiable)
-    } else if let Err(unreadable) = &declared {
-        // An unreadable `.limits.json` — or a `runtimes.apiKeyLimits` entry
-        // that cannot be parsed — withholds the account for the same reason
-        // an unreadable `.disabled` does: the operator's declared ceiling is
-        // unknown, and guessing "unbounded" would breach it.
-        problem = Some(unreadable.clone());
-        Some(Ineligible::Unverifiable)
-    } else if let Ok(Some(mark)) = &active_mark {
-        problem = Some(format!(
-            "bad-marked — \"{}\"{}{}",
-            mark.reason,
-            mark.class_suffix(),
-            mark.resets_at.map_or(
-                " (no reset horizon; needs `api-keys unblock`)".to_string(),
-                |resets_at| format!(" (resets at unix {resets_at})")
-            )
-        ));
-        Some(Ineligible::Exhausted)
-    } else {
-        None
-    };
-    let known = declared.as_ref().ok().map(|declared| &declared.limits);
-    let source = |pick: fn(&limits::EffectiveLimits) -> limits::LimitSource| {
-        declared.as_ref().map_or(limits::LimitSource::Unknown, pick)
-    };
-    ApiKeyAccount {
-        provider: provider.to_string(),
-        name,
-        env_name,
-        path: path.to_path_buf(),
-        enabled,
-        permissions_ok,
-        ineligible,
-        problem,
-        max_concurrent: known.and_then(|l| l.max_concurrent),
-        exhaustion_window_secs: known.and_then(|l| l.exhaustion_window_secs),
-        plan_token_limit: known.and_then(|l| l.plan_token_limit),
-        max_concurrent_source: source(|d| d.max_concurrent_source),
-        exhaustion_window_secs_source: source(|d| d.exhaustion_window_secs_source),
-        plan_token_limit_source: source(|d| d.plan_token_limit_source),
-        resets_at: active_mark.ok().flatten().and_then(|mark| mark.resets_at),
+/// Read provider-wide eligibility inputs once per selection. A failed read
+/// withholds every account whose eligibility depends on that input.
+struct PoolSnapshot {
+    disabled: Result<Vec<String>, String>,
+    marks: Result<Vec<bad_marks::BadMark>, String>,
+    limits: Result<BTreeMap<String, limits::EffectiveLimits>, String>,
+    now: u64,
+}
+
+impl PoolSnapshot {
+    fn read(root: &Path, provider: &str, configured: &limits::ConfiguredLimits) -> Self {
+        Self {
+            disabled: read_list(root, provider, DISABLED_FILE),
+            marks: bad_marks::read_marks(root, provider),
+            limits: limits::effective_limits(root, provider, configured),
+            now: bad_marks::epoch_now(),
+        }
+    }
+
+    fn describe(
+        &self,
+        provider: &str,
+        path: &Path,
+        normalized_class: Option<&str>,
+    ) -> ApiKeyAccount {
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let enabled = self
+            .disabled
+            .as_ref()
+            .is_ok_and(|names| !names.contains(&name));
+        let permissions_ok = permissions_ok(path);
+        let parsed = fs::read_to_string(path)
+            .map_err(|e| format!("unreadable: {}", e.kind()))
+            .and_then(|body| parse_entry(&body));
+        let (env_name, mut problem) = match parsed {
+            Ok(credential) => (Some(credential.env_name), None),
+            Err(problem) => (None, Some(problem)),
+        };
+        let active_mark = self
+            .marks
+            .as_ref()
+            .map(|marks| bad_marks::blocking_mark(marks, &name, normalized_class, self.now));
+        // One read answers every limit question: `.limits.json` merged with the
+        // workspace's config block (#14932), so a cap either source declares is
+        // enforced, and an entry neither can make sense of withholds.
+        let declared = self
+            .limits
+            .as_ref()
+            .map(|all| all.get(&name).cloned().unwrap_or_default());
+        let ineligible = if problem.is_some() {
+            Some(Ineligible::Malformed)
+        } else if let Err(unreadable) = &self.disabled {
+            problem = Some(unreadable.clone());
+            Some(Ineligible::Unverifiable)
+        } else if !enabled {
+            Some(Ineligible::Disabled)
+        } else if let Err(unreadable) = active_mark {
+            problem = Some(unreadable.clone());
+            Some(Ineligible::Unverifiable)
+        } else if let Err(unreadable) = declared {
+            // An unreadable `.limits.json` — or a `runtimes.apiKeyLimits` entry
+            // that cannot be parsed — withholds the account for the same reason
+            // an unreadable `.disabled` does: the operator's declared ceiling is
+            // unknown, and guessing "unbounded" would breach it.
+            problem = Some(unreadable.clone());
+            Some(Ineligible::Unverifiable)
+        } else if let Ok(Some(mark)) = &active_mark {
+            problem = Some(format!(
+                "bad-marked — \"{}\"{}{}",
+                mark.reason,
+                mark.class_suffix(),
+                mark.resets_at.map_or(
+                    " (no reset horizon; needs `api-keys unblock`)".to_string(),
+                    |resets_at| format!(" (resets at unix {resets_at})")
+                )
+            ));
+            Some(Ineligible::Exhausted)
+        } else {
+            None
+        };
+        let known = declared.as_ref().ok().map(|declared| &declared.limits);
+        let source = |pick: fn(&limits::EffectiveLimits) -> limits::LimitSource| {
+            declared.as_ref().map_or(limits::LimitSource::Unknown, pick)
+        };
+        ApiKeyAccount {
+            provider: provider.to_string(),
+            name,
+            env_name,
+            path: path.to_path_buf(),
+            enabled,
+            permissions_ok,
+            ineligible,
+            problem,
+            max_concurrent: known.and_then(|l| l.max_concurrent),
+            exhaustion_window_secs: known.and_then(|l| l.exhaustion_window_secs),
+            plan_token_limit: known.and_then(|l| l.plan_token_limit),
+            max_concurrent_source: source(|d| d.max_concurrent_source),
+            exhaustion_window_secs_source: source(|d| d.exhaustion_window_secs_source),
+            plan_token_limit_source: source(|d| d.plan_token_limit_source),
+            resets_at: active_mark.ok().flatten().and_then(|mark| mark.resets_at),
+        }
     }
 }
 
@@ -354,9 +369,12 @@ pub fn list_provider_for_class(
     model_class: Option<&str>,
     configured: &limits::ConfiguredLimits,
 ) -> Result<Vec<ApiKeyAccount>, PoolReadError> {
-    Ok(list_account_files(&provider_dir(root, provider))?
+    let files = list_account_files(&provider_dir(root, provider))?;
+    let snapshot = PoolSnapshot::read(root, provider, configured);
+    let class = model_class.and_then(bad_marks::normalize_model_class);
+    Ok(files
         .iter()
-        .map(|path| describe_for_class(root, provider, path, model_class, configured))
+        .map(|path| snapshot.describe(provider, path, class.as_deref()))
         .collect())
 }
 

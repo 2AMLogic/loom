@@ -465,20 +465,13 @@ async fn forward(
                 observe::Tap::new(started, false).finish(status.as_u16(), Some(&error_body));
             (context, observation)
         });
-        // Commit Z.ai's local streak before a reply can trigger the next request.
-        let mut mark = classification.zip(model.as_deref()).map(|(class, model)| {
-            bad_mark_at_proxy(record.clone(), class, reset_text, response_at_ms, model)
-        });
-        let mut publication = None;
-        if record.provider == "zai" {
-            if let Some(mark) = mark.take() {
-                publication = mark.await;
+        let mark = |queued| async move {
+            if let Some((class, model)) = classification.zip(model.as_deref()) {
+                bad_mark_at_proxy(record.clone(), class, reset_text, response_at_ms, model, queued)
+                    .await;
             }
-        }
-        // Reply first, mark second for other providers: the harness gets its 429 without waiting
-        // on the pool's `mkdir` lock, and a client that already hung up still
-        // gets its account marked.
-        let replied = async {
+        };
+        let reply = async {
             let mut out = format!("HTTP/1.1 {} \r\n{header_lines}", status.as_u16());
             out.push_str(&format!(
                 "content-length: {}\r\nconnection: close\r\n\r\n",
@@ -488,22 +481,23 @@ async fn forward(
             stream.write_all(&error_body).await?;
             stream.flush().await?;
             stream.shutdown().await
-        }
-        .await;
+        };
+        let (replied, ()) = if record.provider == "zai" {
+            // The next request can recover the receipt as soon as this reply
+            // arrives. Applying it and publishing it may wait on the pool.
+            let (queued, ready) = tokio::sync::oneshot::channel();
+            tokio::join!(
+                async {
+                    let _ = ready.await;
+                    reply.await
+                },
+                mark(Some(queued))
+            )
+        } else {
+            (reply.await, mark(None).await)
+        };
         if let Some((context, observation)) = &error_observation {
             observe::publish(context, &record.provider, &record.launch_id, observation);
-        }
-        if let Some(mark) = mark {
-            publication = mark.await;
-        }
-        if let Some((site, marks)) = publication {
-            let provider = record.provider.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                for (class, mark) in marks {
-                    fleet::publish_mark(&site, &provider, &mark, class, Delivery::Awaited);
-                }
-            })
-            .await;
         }
         return replied;
     }
@@ -596,6 +590,7 @@ async fn queue_zai_success(record: &Record, at_ms: u64) {
             &account,
             None,
             bad_marks::ZaiResponse::Success { at_ms },
+            || {},
         )
     })
     .await;
@@ -764,45 +759,44 @@ async fn bad_mark_at_proxy(
     reset_text: String,
     response_at_ms: u64,
     model: &str,
-) -> Option<(fleet::Site, Vec<(Classification, bad_marks::BadMark)>)> {
+    queued: Option<tokio::sync::oneshot::Sender<()>>,
+) {
     let observed_at = response_at_ms / 1000;
     use crate::api_keys_pool::{reset, MarkWrite};
     let (Some(site), Some(account)) =
         (record.site().cloned(), record.pool_account().map(str::to_string))
     else {
-        return None;
+        return;
     };
     if !classification.marks_bad() {
-        return None;
+        return;
     }
-    let provider = record.provider.clone();
     let launch_id = record.launch_id.clone();
     // #15572: a weekly/monthly exhaustion is account-wide. A class refusal
     // stays with the model the request actually used.
     let model_class =
         classify::mark_scope_class(classification, &reset_text, Some(model)).map(str::to_string);
-    let (marked_provider, marked_account) = (provider.clone(), account.clone());
-    let publish_site = site.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let provider = &record.provider;
         // The window is read from the host's limits file merged with the
         // launch's workspace config (#14932). Resolved here on the blocking
         // thread, since reading every config tier can shell out to git.
         let window = if classification == Classification::Exhausted {
             let configured =
                 crate::api_keys_pool::limits::ConfiguredLimits::from_workspace(&site.workspace);
-            reset::configured_window(&site.root, &marked_provider, &marked_account, &configured)
+            reset::configured_window(&site.root, provider, &account, &configured)
         } else {
             None
         };
         let Some((cooldown, source)) =
             reset::resolve_cooldown(classification, &reset_text, observed_at, window)
         else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         record.note_bad_mark(model_class.as_deref(), observed_at);
         // The deadline is measured from the answer, as the log ingest's is.
-        if marked_provider == "zai" {
-            let response = if source.uses_zai_backoff(&marked_provider, classification) {
+        let writes = if provider == "zai" {
+            let response = if source.uses_zai_backoff(provider, classification) {
                 bad_marks::ZaiResponse::Refusal {
                     at_ms: response_at_ms,
                 }
@@ -814,50 +808,54 @@ async fn bad_mark_at_proxy(
                     source,
                 }
             };
-            return bad_marks::observe_zai(
+            bad_marks::observe_zai(
                 &site.root,
-                &marked_account,
+                &account,
                 model_class.as_deref(),
                 response,
-            );
+                || {
+                    if let Some(queued) = queued {
+                        let _ = queued.send(());
+                    }
+                },
+            )?
+        } else {
+            let written = bad_marks::escalate_bad_until_for_class(
+                &site.root,
+                provider,
+                &account,
+                &format!(
+                    "{} (classified at the egress proxy; {})",
+                    classification.label(),
+                    source.label()
+                ),
+                observed_at.saturating_add(cooldown),
+                model_class.as_deref(),
+                observed_at,
+            )?;
+            vec![(classification, written)]
+        };
+        let launch_id = &record.launch_id;
+        for (class, write) in writes {
+            match write {
+                MarkWrite::Written(mark) => {
+                    log::warn!("egress-proxy: bad-marked {provider}/{account} as {} launch={launch_id}", class.label());
+                    fleet::publish_mark(&site, provider, &mark, class, Delivery::Awaited);
+                }
+                MarkWrite::AlreadyCovered(_) => log::info!("egress-proxy: {provider}/{account} already bad-marked at least as long as {} — not re-marked launch={launch_id}", class.label()),
+                MarkWrite::Superseded(release) => log::info!("egress-proxy: {provider}/{account} was released at {} after this {} answer ({observed_at}) — not re-marked launch={launch_id}", release.released_at, class.label()),
+            }
         }
-        let written = bad_marks::escalate_bad_until_for_class(
-            &site.root,
-            &marked_provider,
-            &marked_account,
-            &format!(
-                "{} (classified at the egress proxy; {})",
-                classification.label(),
-                source.label()
-            ),
-            observed_at.saturating_add(cooldown),
-            model_class.as_deref(),
-            observed_at,
-        )?;
-        Ok(vec![(classification, written)])
+        Ok(())
     })
     .await;
     match outcome {
-        Ok(Ok(writes)) => {
-            let mut publish = Vec::new();
-            for (class, write) in writes {
-                match write {
-                    MarkWrite::Written(mark) => {
-                        log::warn!("egress-proxy: bad-marked {provider}/{account} as {} launch={launch_id}", class.label());
-                        publish.push((class, mark));
-                    }
-                    MarkWrite::AlreadyCovered(_) => log::info!("egress-proxy: {provider}/{account} already bad-marked at least as long as {} — not re-marked launch={launch_id}", class.label()),
-                    MarkWrite::Superseded(release) => log::info!("egress-proxy: {provider}/{account} was released at {} after this {} answer ({observed_at}) — not re-marked launch={launch_id}", release.released_at, class.label()),
-                }
-            }
-            return (!publish.is_empty()).then_some((publish_site, publish));
-        }
+        Ok(Ok(())) => {}
         Ok(Err(error)) => {
             log::warn!("egress-proxy: could not bad-mark for launch={launch_id}: {error}");
         }
         Err(error) => log::warn!("egress-proxy: bad-mark task failed launch={launch_id}: {error}"),
     }
-    None
 }
 
 /// The provider accepted a request on this launch's pool account (#16597):

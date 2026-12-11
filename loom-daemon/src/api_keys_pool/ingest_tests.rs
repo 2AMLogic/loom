@@ -1309,6 +1309,80 @@ fn zai_framed_typed_error_is_one_refusal() {
 }
 
 #[test]
+fn zai_refusal_before_a_401_counts_once_in_batch_and_incremental_ingest() {
+    for incremental in [false, true] {
+        let tmp = zai_workspace();
+        let clock = bad_marks::test_clock::pin(T0);
+        let refusal = zai_launch("mixed", "opencode", "Error: rate limit reached");
+        if incremental {
+            assert!(ingest_launch_log(tmp.path(), &refusal, "", Some(1))
+                .unwrap()
+                .mark
+                .is_some());
+        }
+        let log = format!("{refusal}{CAPTURED_OPENCODE_AUTH_EVENT}\n");
+        for _ in 0..2 {
+            let feedback = ingest_launch_log(tmp.path(), &log, "", Some(1)).unwrap();
+            assert_eq!(feedback.classification, Classification::CredentialFailure);
+            assert!(feedback.mark.is_none());
+        }
+        clock.set(T0 + 40);
+        let next = zai_launch("next", "opencode", "Error: rate limit reached");
+        let mark = ingest_launch_log(tmp.path(), &next, "", Some(1))
+            .unwrap()
+            .mark
+            .unwrap();
+        assert!((48..=72).contains(&(mark.resets_at.unwrap() - (T0 + 40))), "{mark:?}");
+    }
+}
+
+#[test]
+fn zai_chunked_429_counts_once_across_partial_reads_and_trailers() {
+    let _clock = bad_marks::test_clock::pin(T0);
+    let body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}"#;
+    for newline in ["\r\n", "\n"] {
+        let tmp = zai_workspace();
+        let header = format!(
+            "HTTP/1.1 429 Too Many Requests{newline}Transfer-Encoding: Chunked{newline}{newline}"
+        );
+        let (left, right) = body.split_at(23);
+        let prefix = zai_launch("chunks", "opencode", "").trim_end().to_owned() + "\n" + &header;
+        let ingest = |log: &str| {
+            ingest_launch_log(tmp.path(), log, "", Some(1))
+                .unwrap()
+                .mark
+                .unwrap()
+        };
+        let first = ingest(&prefix);
+        let partial = format!(
+            "{prefix}{:x};ext=a{newline}{left}{newline}{:x}{newline}",
+            left.len(),
+            right.len()
+        );
+        assert_eq!(ingest(&partial), first);
+        let complete = format!("{partial}{right}{newline}0{newline}X-End: yes{newline}{newline}");
+        assert_eq!(ingest(&complete), first);
+        assert!((T0 + 24..=T0 + 36).contains(&first.resets_at.unwrap()));
+        let next = format!("{complete}{body}{newline}");
+        assert!((T0 + 48..=T0 + 72).contains(&ingest(&next).resets_at.unwrap()));
+
+        let tmp = zai_workspace();
+        let single = format!("{prefix}{:x}{newline}{body}{newline}0{newline}", body.len());
+        let first = ingest_launch_log(tmp.path(), &single, "", Some(1))
+            .unwrap()
+            .mark
+            .unwrap();
+        assert!((T0 + 24..=T0 + 36).contains(&first.resets_at.unwrap()));
+        let single = format!("{single}Retry-After: 1800{newline}{newline}");
+        let mark = ingest_launch_log(tmp.path(), &single, "", Some(1))
+            .unwrap()
+            .mark
+            .unwrap();
+        assert_eq!(mark.resets_at, Some(T0 + 1800));
+    }
+}
+
+#[test]
 fn zai_success_on_another_class_resets_the_streak_in_either_delivery_order() {
     let _clock = bad_marks::test_clock::pin(T0 + 4);
     for reverse in [false, true] {

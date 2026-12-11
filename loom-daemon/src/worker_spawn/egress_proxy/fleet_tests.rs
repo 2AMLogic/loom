@@ -544,8 +544,8 @@ async fn a_proxy_refusal_interrupted_after_prepare_is_visible_to_the_first_reade
         std::os::unix::fs::symlink(&pending, &marks).unwrap();
         let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
         assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
-        assert!(pending.is_file());
         assert!(select_api_key_in(&site, PROVIDER, Some(ENV), Some(CLASS), None).is_err());
+        assert!(pending.is_file());
         std::fs::remove_file(marks).unwrap();
         let log = format!("# LOOM_LAUNCH {{\"credentialSource\":\"pool\",\"credentialProvider\":\"zai\",\"credentialAccount\":\"alpha\",\"credentialProxied\":true,\"model\":\"{CLASS}\",\"runtime\":\"opencode\"}}\n{RATE_LIMITED}");
         let replay = || {
@@ -573,6 +573,7 @@ async fn a_contended_pool_forwards_success_and_orders_the_next_refusals() {
         scripted_upstream(vec![(429, RATE_LIMITED), (200, OK), (429, RATE_LIMITED)]).await;
     let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
     assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    captain.reported(1); // The reply can finish before its writer releases the pool lock.
     let lock = site.root.join(PROVIDER).join(".bad_accounts.lock");
     std::fs::create_dir(&lock).unwrap();
     let reply = tokio::time::timeout(Duration::from_secs(2), send(addr, key.as_str())).await;
@@ -591,6 +592,7 @@ async fn a_contended_pool_forwards_success_and_orders_the_next_refusals() {
         "alpha",
         Some("next"),
         bad_marks::ZaiResponse::Refusal { at_ms: refused_at },
+        || {},
     )
     .unwrap();
     let first = active(&site, "alpha", Some("next")).unwrap();
@@ -606,7 +608,7 @@ async fn a_contended_pool_forwards_success_and_orders_the_next_refusals() {
 }
 
 #[tokio::test]
-async fn a_proxy_lock_timeout_replays_the_original_refusal_once() {
+async fn a_contended_pool_forwards_the_refusal_and_replays_it_once() {
     use crate::api_keys_pool::ingest::ingest_launch_log_in;
     let captain = TestCaptain::start();
     let (_dir, site) = host(&captain, "host-a", &["alpha", "beta"]);
@@ -615,7 +617,18 @@ async fn a_proxy_lock_timeout_replays_the_original_refusal_once() {
     let lock = site.root.join(PROVIDER).join(".bad_accounts.lock");
     std::fs::create_dir(&lock).unwrap();
     let started = now();
-    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    let reply = tokio::time::timeout(Duration::from_secs(2), send(addr, key.as_str()))
+        .await
+        .expect("the pool lock must not delay the provider response");
+    assert!(reply.starts_with("HTTP/1.1 429") && reply.contains(RATE_LIMITED), "{reply}");
+    let queue = site.root.join(PROVIDER).join(".bad_accounts.backoff.queue");
+    let receipts: Vec<_> = std::fs::read_dir(&queue)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(receipts.len(), 1, "the refusal is durable before the client gets the reply");
+    let replied_at = now();
+    past(replied_at).await;
     std::fs::remove_dir(lock).unwrap();
     let log = format!("# LOOM_LAUNCH {{\"credentialSource\":\"pool\",\"credentialProvider\":\"zai\",\"credentialAccount\":\"alpha\",\"credentialProxied\":true,\"model\":\"{CLASS}\",\"runtime\":\"opencode\"}}\n{RATE_LIMITED}");
     let replay = || {
@@ -625,11 +638,12 @@ async fn a_proxy_lock_timeout_replays_the_original_refusal_once() {
             .unwrap()
     };
     let first = replay();
-    assert!((started..=now() - 5).contains(&first.observed_at.unwrap()), "{first:?}");
+    assert!((started..=replied_at).contains(&first.observed_at.unwrap()), "{first:?}");
     assert!((24..=36).contains(&(first.resets_at.unwrap() - first.observed_at.unwrap())));
     assert_eq!(chosen(&site, Some(CLASS)), "beta");
     assert_eq!(chosen(&site, Some("other-model")), "alpha");
     assert_eq!(replay(), first);
+    assert_eq!(std::fs::read_dir(queue).unwrap().count(), 0);
     assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
     let second = replay();
     assert!((48..=72).contains(&(second.resets_at.unwrap() - second.observed_at.unwrap())));

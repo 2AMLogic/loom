@@ -1079,13 +1079,19 @@ pub fn active_mark_for_class(
     now: u64,
 ) -> Result<Option<BadMark>, String> {
     let asked = model_class.and_then(normalize_model_class);
-    let mut blocking: Vec<BadMark> = read_marks(root, provider)?
-        .into_iter()
-        .filter(|m| m.name == name && m.is_active_at(now) && m.blocks_class(asked.as_deref()))
-        .collect();
-    // Account-wide (class-less) first, then by class name for determinism.
-    blocking.sort_by(|a, b| a.model_class.cmp(&b.model_class));
-    Ok(blocking.into_iter().next())
+    Ok(blocking_mark(&read_marks(root, provider)?, name, asked.as_deref(), now).cloned())
+}
+
+pub(super) fn blocking_mark<'a>(
+    marks: &'a [BadMark],
+    name: &str,
+    normalized_class: Option<&str>,
+    now: u64,
+) -> Option<&'a BadMark> {
+    marks
+        .iter()
+        .filter(|m| m.name == name && m.is_active_at(now) && m.blocks_class(normalized_class))
+        .min_by(|a, b| a.model_class.cmp(&b.model_class))
 }
 
 /// `true` when `name` is currently bad-marked **for `model_class`** (#8424
