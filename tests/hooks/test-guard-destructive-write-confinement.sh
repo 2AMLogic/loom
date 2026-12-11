@@ -3984,13 +3984,9 @@ assert_deny "write-confinement (#17077 control): an open command substitution is
     'x=$(case $y in a) (cd /tmp; echo hi); esac); echo hi > rel.txt' "$WT_LINKED_DIR"
 
 rm -rf "$OUT17077"
-# --- #16890 review: literal ACK bytes in a filename survive the scope tags ---
-# The heredoc scope tag is ACK<digits>ACK. A legitimate filename may contain the
-# same bytes; they must reach the scan unchanged both with and without an
-# unrelated child heredoc ahead of the write. The first path component below is
-# the literal 4-byte name ACK 1 ACK followed by .. (NOT the parent directory), so the target
-# stays inside the worktree; were the bytes stripped it would read `..` and
-# resolve into the main checkout.
+# Literal ACK bytes must reach the scan unchanged, including after a child
+# heredoc (#16890). The ACK bytes and trailing dots form a literal directory
+# name, keeping the target inside the worktree.
 ACKNAME=$'\006'1$'\006'..
 assert_allow "write-confinement (#16890): literal ACK-digit-ACK filename bytes are kept with no heredoc (control)" \
     "echo hi > \"$WT_LINKED_DIR/${ACKNAME}/../evil.sh\"" "$WT_LINKED_DIR"
@@ -4000,10 +3996,8 @@ echo child
 EOF
 echo hi > \"$WT_LINKED_DIR/${ACKNAME}/../evil.sh\"" "$WT_LINKED_DIR"
 
-# --- #16890 review round 3 ---------------------------------------------------
-# (1) The escape of literal ACK bytes must be decoded whenever it was applied:
-#     with no tag emitted (no heredoc, or an EMPTY child heredoc) the target
-#     named in the deny reason carries the exact filename bytes.
+# A single literal ACK byte must also reach the deny reason unchanged when
+# there is no heredoc or the child heredoc body is empty.
 ACKB=$'\006'
 assert_deny_reason_matches "write-confinement (#16890): literal ACK byte is kept exactly with no heredoc (reason names the exact bytes)" \
     "echo hi > \"$WT_REPO_LINKED/a${ACKB}b.sh\"" "a${ACKB}b\\.sh'" "$WT_LINKED_DIR"
@@ -4011,8 +4005,8 @@ assert_deny_reason_matches "write-confinement (#16890): literal ACK byte is kept
     "bash <<'EOF'
 EOF
 echo hi > \"$WT_REPO_LINKED/a${ACKB}b.sh\"" "a${ACKB}b\\.sh'" "$WT_LINKED_DIR"
-# (2) A descriptor duplication that restores the heredoc stream, and a producer
-#     whose stdout is redirected, must not be classified as proven child/current.
+# A descriptor duplication that restores the heredoc stream, and a producer
+# whose stdout is redirected, both make ownership uncertain.
 #     Outer X is inside the worktree; the body (which bash DOES run in the
 #     current shell) rebinds it to the main checkout -- the write must deny.
 assert_deny "write-confinement (#16890): 'source /dev/stdin <<EOF 3<&0 0<&3' keeps the body's rebinding of \$X (dup restores stdin)" \
@@ -4030,6 +4024,58 @@ X=$WT_LINKED_DIR/src
 EOF
 )\"
 cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+
+# Scope metadata must leave the target bytes identical in both spellings.
+assert_deny_reason_matches "write-confinement (#16890): a heredoc body names the exact report target" \
+    "bash <<'EOF'
+echo sample > $WT_REPO_LINKED/report.txt
+EOF" "/report\\.txt'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16890): the continued spelling names the same report target" \
+    "bash <<'EOF'
+echo sample > $WT_REPO_LINKED/repor\\
+t.txt
+EOF" "/report\\.txt'" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): a continued worktree path still resolves inside the worktree" \
+    "bash <<'EOF'
+echo sample > $WT_REPO_LINKED/.loom/worktrees/iss\\
+ue-1/src/report.txt
+EOF" "$WT_LINKED_DIR"
+
+# These commands are only scanned. REPORT_FILE starts unbound, so it can
+# resolve the later target only when the body contributes a caller binding.
+assert_allow "write-confinement (#16890): captured stdout supplies the eval body" \
+    "eval \"\$(cat <<'EOF'
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+EOF
+)\"
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): stdout redirected before the heredoc does not supply the eval body" \
+    "eval \"\$(cat >/dev/null <<'EOF'
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+EOF
+)\"
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): stdout redirected after the heredoc does not supply the eval body" \
+    "eval \"\$(cat <<'EOF' >/dev/null
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+EOF
+)\"
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): the source builtin binds the caller variable" \
+    "builtin source /dev/stdin <<'EOF'
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+EOF
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): a path to an executable named source does not bind the caller variable" \
+    "./source /dev/stdin <<'EOF'
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+EOF
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): a path to an executable named builtin does not invoke the source builtin" \
+    "./builtin source /dev/stdin <<'EOF'
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+EOF
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
 
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"

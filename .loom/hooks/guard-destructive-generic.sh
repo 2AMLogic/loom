@@ -2246,6 +2246,7 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
     DQ = sprintf("%c", 34)   # double quote
     ob_reset()
     qsplit_nops = 0
+    if (multiline_ops) split("", qsplit_joined_lines)
     n = split(s, C, "")      # C[i] is character i of s; see the note above _HASLIVESUBST_AWK (#16267)
     # OUTPUT IN RUNS, NOT BYTES (#16488). The one-true-awk mallocs and copies
     # the whole left operand at EVERY concatenation, so building `out` one
@@ -2460,6 +2461,9 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
             # directly above consumed every `\\` pair), so this backslash is
             # genuinely the escape character and the newline is genuinely
             # elided by the shell.
+            # Count omitted physical lines for the same segment indexes as
+            # qsplit_op[], so scope metadata can follow the text unchanged.
+            if (multiline_ops) qsplit_joined_lines[qsplit_nops + 1]++
             ob_run(s, C, run, i)
             i += 2
             run = i
@@ -2900,13 +2904,8 @@ function cwd_boundary_text(s,   C, n, i, c, nextc, q, sq, start, run) {
 }
 # Keep qsplit output and its operator table intact for the operation scanners.
 # Only the cwd trackers need to distinguish expression operands from commands.
-# cwd_qsplit_segmented() accepts a buffer already segmented by qsplit(s, 0, 1)
-# so callers that strip line-level markers from the segmented output (#16890)
-# never run qsplit() a second time on an already-split buffer.
-function cwd_qsplit(s, contseg, testseg) {
-    return cwd_qsplit_segmented(qsplit(s, 0, 1), contseg, testseg)
-}
-function cwd_qsplit_segmented(buf, contseg, testseg,   n, a, i, p, words, first, kind, j, depth, endpos, chars, nch, op) {
+function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, j, depth, endpos, chars, nch, op) {
+    buf = qsplit(s, 0, 1)
     nl_cont_flags(buf, contseg)
     if (!index(buf, "[[") && !index(buf, "((")) return buf
     words = cwd_word_list_re()
@@ -4729,7 +4728,8 @@ function _hd_parse_cmd(nt, tok_kind, tok_raw, arg_tidx,   wt, nw, t, wi, w, wf) 
     while (wi <= nw) {
         w = _hd_unquote_static(tok_raw[wt[wi]])
         if (_HD_UNQ_DYN) break
-        sub(/^.*\//, "", w)
+        # Only a bare builtin or command word is a current-shell prefix.
+        # A path names an external executable even if its basename matches.
         if (w == "builtin") {
             wi++
             if (wi <= nw && tok_raw[wt[wi]] == "--") wi++
@@ -4786,7 +4786,7 @@ function _hd_parse_cmd(nt, tok_kind, tok_raw, arg_tidx,   wt, nw, t, wi, w, wf) 
 #               On exit, body-only bindings are dropped (never resolve outer
 #               `$NAME`) AND any pre-existing outer binding changed by the body
 #               is invalidated to AMBIG (never wrongly restored).
-function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub, S, nt, tk, tr, ts, te, tfd, top, in_sub, piped_out, piped_in, bg, ridx, widx, t, my_fd, redir_ambig, arg_tidx, cmd_base, cmd_dyn, eff_start, eff_nargs, fn, matches_fd, inner, inner_p, in2, isegs, isstart, issend, isops, issub, int2, itk, itr, its, ite, itfd, itop, iridx, ir_ambig, iarg, icmd, ia, L, lnt, ltk, ltr, lts, lte, ltfd, ltop, larg, lb, tail, tn2, tsegs, tsstart, tsend, tsops, tssub, tnt, ttk, ttr, tts, tte, ttfd, ttop) {
+function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub, S, nt, tk, tr, ts, te, tfd, top, in_sub, piped_out, piped_in, bg, ridx, widx, t, my_fd, redir_ambig, arg_tidx, cmd, eff_start, eff_nargs, fn, matches_fd, inner, inner_p, in2, isegs, isstart, issend, isops, issub, int2, itk, itr, its, ite, itfd, itop, iridx, iarg, icmd, ia, L, lnt, ltk, ltr, lts, lte, ltfd, ltop, larg, lb, tail, tn2, tsegs, tsstart, tsend, tsops, tssub, tnt, ttk, ttr, tts, tte, ttfd, ttop) {
     n2 = _hd_split_top_segs(line, segs, sstart, send, sops, ssub)
     S = 0
     for (t = 1; t <= n2; t++) {
@@ -4833,17 +4833,15 @@ function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub,
         return "uncertain"
     }
 
-    cmd_base = _hd_unquote_static(tr[_HD_CMD_TIDX])
-    cmd_dyn = _HD_UNQ_DYN
-    sub(/^.*\//, "", cmd_base)
-    if (cmd_dyn || cmd_base == "") {
+    cmd = _hd_unquote_static(tr[_HD_CMD_TIDX])
+    if (_HD_UNQ_DYN || cmd == "") {
         if (in_sub || piped_out || bg || _HD_CMD_LAUNCHER) return "child"
         return "uncertain"
     }
-    if (cmd_base ~ /^(bash|sh|zsh|dash|ksh)$/) return "child"
+    if (cmd ~ /^(bash|sh|zsh|dash|ksh)$/) return "child"
     if (_HD_CMD_LAUNCHER || in_sub || bg) return "child"
 
-    if (cmd_base == "source" || cmd_base == ".") {
+    if (cmd == "source" || cmd == ".") {
         if (piped_out) return "child"
         if (ridx == 0) return "uncertain"
         if (redir_ambig) return "uncertain"
@@ -4858,7 +4856,7 @@ function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub,
         return "uncertain"
     }
 
-    if (cmd_base == "eval") {
+    if (cmd == "eval") {
         if (piped_out) return "child"
         eff_start = 1; eff_nargs = _HD_CMD_NARGS
         if (eff_nargs >= 1 && tr[arg_tidx[1]] == "--") { eff_start++; eff_nargs-- }
@@ -4871,26 +4869,21 @@ function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub,
         if (in2 != 1) return "uncertain"
         int2 = _hd_tokenize_seg(isegs[1], 1, itk, itr, its, ite, itfd, itop)
         if (_HD_SEG_HAS_SUB || issub[1]) return "uncertain"
-        iridx = 0; ir_ambig = 0
+        iridx = 0
         for (t = 1; t <= int2; t++) {
-            if (itk[t] == "redir" && its[t] == inner_p && itop[t] ~ /^<<-?$/) {
-                iridx = t; break
-            }
+            if (itk[t] != "redir") continue
+            # The producer must leave stdout connected to the capture.
+            # Check every redirect, including those before the heredoc.
+            if (itfd[t] == "?" || itfd[t] == "1" || itop[t] ~ /^&>>?$/) return "uncertain"
+            if (its[t] == inner_p && itop[t] ~ /^<<-?$/) iridx = t
         }
         if (iridx == 0 || itfd[iridx] != "0") return "uncertain"
         for (t = iridx + 1; t <= int2; t++) {
-            if (itk[t] != "redir") continue
-            if (itfd[t] == "?") { ir_ambig = 1; continue }
-            if (itfd[t] == "0") {
-                if (itop[t] == "<&" && itr[t] == "0") continue
-                if (itop[t] ~ /^[<>]&$/) return "uncertain"
-                return "child"
-            }
-            # The stdout of the producer must reach the capture: any redirection of
-            # fd 1 (file, /dev/null, dup) means the eval text is not the body.
-            if (itfd[t] == "1" || itop[t] == "&>" || itop[t] == "&>>") return "uncertain"
+            if (itk[t] != "redir" || itfd[t] != "0") continue
+            if (itop[t] == "<&" && itr[t] == "0") continue
+            if (itop[t] ~ /^[<>]&$/) return "uncertain"
+            return "child"
         }
-        if (ir_ambig) return "uncertain"
         _hd_parse_cmd(int2, itk, itr, iarg)
         if (_HD_CMD_QUERY || _HD_CMD_LAUNCHER || _HD_CMD_TIDX == 0) return "uncertain"
         icmd = _hd_unquote_static(itr[_HD_CMD_TIDX])
@@ -4930,19 +4923,10 @@ function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub,
     _hd_parse_cmd(lnt, ltk, ltr, larg)
     if (_HD_CMD_QUERY || _HD_CMD_LAUNCHER || _HD_CMD_TIDX == 0) return "child"
     lb = _hd_unquote_static(ltr[_HD_CMD_TIDX])
-    sub(/^.*\//, "", lb)
     if (_HD_UNQ_DYN || lb == "" || lb == "source" || lb == "." || lb == "eval") return "uncertain"
     return "child"
 }
-# SCOPED HEREDOC BODY LINES (#16890). extract_write_targets() asks the masker
-# (its `mark_child` argument) to record every non-current heredoc body span
-# (child or uncertain, including nested bodies inside child bodies) and prefix
-# each line inside >= 1 span with `<ACK><stack_id><ACK>` after the masker walk
-# finishes. The tag rides through the SINGLE qsplit() call verbatim as ordinary
-# bytes, is mapped to per-segment scope stacks by _hd_strip_child_marks(), and
-# is stripped before cwd_qsplit_segmented() / mask_ws() / mask_gt() see the
-# buffer. Nothing outside that one awk program ever observes it.
-function hd_child_mark() { return sprintf("%c", 6) }
+# Record non-current heredoc body spans, including nested bodies (#16890).
 function _hd_record_span(from, to, kind) {
     if (from > to) return
     _HD_SPAN_N++
@@ -5184,20 +5168,13 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # The INTERPRETER carve-out above (`bash <<'"'"'EOF'"'"'` bodies stay visible) is a
 # different mechanism about the heredoc'"'"'s IMMEDIATE sink and is untouched.
 #
-# mark_child (#16890): an OPTIONAL FOURTH argument, passed as 1 ONLY by the
-# extract_write_targets() write-confinement scan. For a body left VISIBLE
-# here -- interpreter-fed, so scanned as live segments -- it records every
-# non-current scope span ("child" or "uncertain", including nested bodies
-# inside child/uncertain/current bodies) via _hd_body_scope(), then after the
-# walk prefixes each line inside >= 1 span with `<ACK><stack_id><ACK>` so
-# _hd_strip_child_marks() can drive a nested varmap scope stack without
-# altering the masker walk itself. Every caller that leaves it unset gets
-# byte-for-byte the previous output.
-function mask_heredoc_bodies_selective(s, shell_only, orig, mark_child,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, sc, stk, stk_map, s_idx, tagv) {
+# With track_scope (#16890), also return in line_scope the scope stack ID for
+# every physical line inside a visible child or uncertain body. This is
+# metadata for extract_write_targets(); the masked text is the same either way.
+function mask_heredoc_bodies_selective(s, shell_only, orig, track_scope, line_scope,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, sc, stk, stk_map, s_idx, stack_count) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
-    _HD_CHILD_MARKS = 0
     _HD_SPAN_N = 0
-    _HD_STACK_N = 0
+    if (track_scope) split("", line_scope)
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
     for (i = 1; i <= nl; i++) {
@@ -5295,7 +5272,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, mark_child,   out, l
                     gsub(/./, MASKC, body)
                     lines[j] = body
                 }
-            } else if (mark_child) {
+            } else if (track_scope) {
                 # VISIBLE body (#16890, write-confinement caller only): record
                 # this body span when ownership is "child" or "uncertain", and
                 # ALWAYS walk inside the body for nested heredocs (so a nested
@@ -5312,10 +5289,9 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, mark_child,   out, l
             break
         }
     }
-    if (mark_child && _HD_SPAN_N > 0) {
+    if (_HD_SPAN_N > 0) {
         split("", _HD_STACK)
-        split("", stk_map)
-        split("", tagv)
+        stack_count = 0
         for (j = 1; j <= nl; j++) {
             stk = ""
             for (s_idx = 1; s_idx <= _HD_SPAN_N; s_idx++) {
@@ -5324,24 +5300,10 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, mark_child,   out, l
             }
             if (stk == "") continue
             if (!(stk in stk_map)) {
-                _HD_STACK_N++
-                stk_map[stk] = _HD_STACK_N
-                _HD_STACK[_HD_STACK_N] = stk
+                stk_map[stk] = ++stack_count
+                _HD_STACK[stack_count] = stk
             }
-            tagv[j] = hd_child_mark() stk_map[stk] hd_child_mark()
-            _HD_CHILD_MARKS++
-        }
-        # Literal ACK bytes in the command (a legitimate filename may contain
-        # them) must stay distinguishable from the scope tags: escape each
-        # one as ACK "e" ACK, but ONLY when at least one tag is emitted -- the
-        # same condition under which _hd_strip_child_marks() runs and undoes
-        # the escape. Otherwise the bytes pass through untouched.
-        if (_HD_CHILD_MARKS > 0) {
-            for (j = 1; j <= nl; j++) {
-                if (index(lines[j], hd_child_mark()) > 0)
-                    gsub(hd_child_mark(), hd_child_mark() "e" hd_child_mark(), lines[j])
-                if (j in tagv) lines[j] = tagv[j] lines[j]
-            }
+            line_scope[j] = stk_map[stk]
         }
     }
     out = lines[1]
@@ -12923,44 +12885,6 @@ function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
         }
     }
 }
-# _hd_strip_child_marks(marked, scope_out) -- marked is the ALREADY-SEGMENTED
-# output of ONE qsplit(buf, 0, 1) call after mask_heredoc_bodies_selective()
-# prefixed lines inside non-current heredoc bodies with `<ACK><stack_id><ACK>`
-# (#16890). Uses the live qsplit_op[] from that same qsplit() call to populate
-# scope_out[i] (the stack ID, or 0 for top-level) for each segment i = 1..m,
-# strips every tag byte from each segment, and rejoins the exact same m
-# segments without calling qsplit() a second time. Passing that result to
-# cwd_qsplit_segmented() preserves both segment alignment and qsplit_op[].
-function _hd_strip_child_marks(marked, scope_out,   m, L, opsok, i, l, cur_sid, op, MK, rest, p2, sid, istag) {
-    MK = hd_child_mark()
-    m = split(marked, L, "\n")
-    opsok = (qsplit_nops == m - 1)
-    split("", scope_out)
-    cur_sid = 0
-    ob_reset()
-    for (i = 1; i <= m; i++) {
-        l = L[i]
-        op = (i > 1 && opsok) ? qsplit_op[i - 1] : ""
-        istag = 0
-        if (substr(l, 1, 1) == MK) {
-            rest = substr(l, 2)
-            p2 = index(rest, MK)
-            if (p2 > 1) {
-                sid = substr(rest, 1, p2 - 1)
-                if (sid ~ /^[0-9]+$/) { cur_sid = sid + 0; istag = 1 }
-            }
-        }
-        if (!istag && (i == 1 || op == "\n" || op == "quoted-newline")) cur_sid = 0
-        scope_out[i] = cur_sid
-        # Remove only the tag the tagger itself prefixed, then undo the escape
-        # of literal ACK bytes: the bytes of a filename are never stripped.
-        if (istag) l = substr(rest, p2 + 1)
-        if (index(l, MK) > 0) gsub(MK "e" MK, MK, l)
-        if (i > 1) ob_lit("\n")
-        ob_lit(l)
-    }
-    return ob_done()
-}
 # Bash accepts an fd number, a close (-), or a move (fd followed by an
 # unquoted -). Only stdout also accepts a filename with >&. A leading
 # unquoted - is a close token, so any suffix is not part of a filename.
@@ -13184,18 +13108,18 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         # still scans and still denies -- shell_only=1 only removes
         # python[0-9.]*/perl/ruby/node/nodejs from the "leave visible"
         # bucket, per the header comment on is_interpreter_opener().
-        buf = mask_heredoc_bodies_selective(buf, 1, "", 1)
-        # SCOPED HEREDOC BODY LINES (#16890). When the masker tagged lines of
-        # any non-current body ("child" or "uncertain", including nested
-        # bodies), segment ONCE with qsplit(buf, 0, 1), read the per-segment
-        # scope stack IDs into hd_scope[i] while stripping the tags, and pass
-        # that ALREADY-SEGMENTED buffer to cwd_qsplit_segmented() so qsplit_op[]
-        # and segment indices stay 1:1 aligned across contseg/testseg/segs[].
-        if (_HD_CHILD_MARKS) {
-            $0 = _hd_strip_child_marks(qsplit(buf, 0, 1), hd_scope)
-            $0 = cwd_qsplit_segmented($0, contseg, testseg)
-        } else {
-            $0 = cwd_qsplit(buf, contseg, testseg)   # quote-aware segmentation (#3755)
+        buf = mask_heredoc_bodies_selective(buf, 1, "", 1, hd_line_scope)
+        $0 = cwd_qsplit(buf, contseg, testseg)   # quote-aware segmentation (#3755)
+        if (_HD_SPAN_N) {
+            # Use the physical line where each segment starts. Operators
+            # inserted as newlines do not advance the physical line, while a
+            # backslash continuation advances it without creating a segment.
+            hd_line = 1
+            for (i = 1; i <= qsplit_nops + 1; i++) {
+                hd_scope[i] = hd_line_scope[hd_line]
+                hd_line += qsplit_joined_lines[i]
+                if (qsplit_op[i] == "\n" || qsplit_op[i] == "quoted-newline") hd_line++
+            }
         }
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
@@ -13237,7 +13161,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # outer binding whose value changed inside the body. Runs before
             # every `continue` below so skipped/empty segments still track
             # scope boundaries.
-            if (_HD_CHILD_MARKS) {
+            if (_HD_SPAN_N) {
                 hd_sid = hd_scope[i] + 0
                 if (hd_sid != hd_prev_sid) {
                     hd_tn = (hd_sid > 0 && _HD_STACK[hd_sid] != "") ? split(_HD_STACK[hd_sid], hd_tp, ",") : 0
