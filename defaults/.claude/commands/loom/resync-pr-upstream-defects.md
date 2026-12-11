@@ -180,19 +180,22 @@ resync_pr_title() {
 }
 
 # resync_pr_scope <release-tree> [<pr-head-checkout> [<diff-base-commit>]] --
-# stdin: the PR's changed files as "<status>\t<path>" lines. Prints
-# "<class>\t<path>" per file and a final RESYNC_PR_SCOPE=clean|dirty. Fails
-# closed: anything it cannot classify as resync output is dirty.
+# stdin: the PR's changed files as "<status>\t<path>" lines (plus
+# "\t<previous_filename>" for GitHub `renamed` rows). Prints "<class>\t<path>"
+# per file and a final RESYNC_PR_SCOPE=clean|dirty. Fails closed: anything it
+# cannot classify as resync output is dirty.
 #   PAYLOAD      a byte-copy of a defaults/ file at <release-tree>, a
-#                removal its defaults/.loom-retired.list names, or a generated
-#                skill the release's installer retires (_resync_retired_skill)
+#                removal its defaults/.loom-retired.list names, a generated
+#                skill the release's installer retires (_resync_retired_skill),
+#                or a `renamed` row whose destination matches <release-tree>
+#                byte-for-byte and whose source qualifies as a PAYLOAD removal
 #   MANAGED      installer-written housekeeping with no single upstream file,
 #                or a modified .claude/settings.json that _resync_settings_wiring
 #                proves is the installer's hook wiring against <diff-base-commit>
 #   REPO_OWNED   pinned in .loom/resync-ignore, or the repo's Loom config
 #   OFF_SURFACE  anything else: the resync never writes it
 resync_pr_scope() {
-  local rel="${1:?release tree}" root="${2:-.}" base="${3:-}" st p cls up m o pins retired dirty=0 n=0
+  local rel="${1:?release tree}" root="${2:-.}" base="${3:-}" st p prev cls up up_prev m o pins retired dirty=0 n=0
   local managed='.loom/install-metadata.json .gitignore .gitattributes package.json .github/labels.yml .loom/CLAUDE.md .loom/AGENTS.md'
   local owned='.loom/resync-ignore .loom/resync-pin-base .loom/config.json .loom/credentials.md .loom-local/*'
   # installed path -> defaults/ counterpart. Mirrors land-resync-commit.sh's
@@ -203,13 +206,17 @@ resync_pr_scope() {
   read -r -a managed_a <<<"$managed"; read -r -a owned_a <<<"$owned"; read -r -a map_a <<<"$map"
   pins="$(_resync_pins "$root/.loom/resync-ignore")"
   retired="$(_resync_list "$rel/defaults/.loom-retired.list")"
-  while IFS=$'\t' read -r st p; do
+  while IFS=$'\t' read -r st p prev; do
     [[ -n "$p" ]] || continue
     n=$((n + 1)); cls=""
     for o in "${owned_a[@]}"; do [[ "$p" == $o ]] && cls=REPO_OWNED; done
     [[ -z "$cls" ]] && _resync_hit "$pins" "$p" && cls=REPO_OWNED
+    if [[ -z "$cls" && "$st" == renamed && -n "$prev" ]]; then
+      for o in "${owned_a[@]}"; do [[ "$prev" == $o ]] && cls=REPO_OWNED; done
+      [[ -z "$cls" ]] && _resync_hit "$pins" "$prev" && cls=REPO_OWNED
+    fi
     if [[ -z "$cls" ]]; then
-      cls=OFF_SURFACE                                   # a resync only adds, modifies or removes
+      cls=OFF_SURFACE                                   # only add, modify, remove, or a proven rename
       up=""
       for m in "${map_a[@]}"; do case "$p" in "${m%%:*}"*) up="${m#*:}${p#"${m%%:*}"}" ;; esac; done
       case "$st" in
@@ -227,6 +234,19 @@ resync_pr_scope() {
             if _resync_hit "$retired" "$p"; then cls=PAYLOAD
             # A retired generated skill is derived, not listed (#16670).
             elif _resync_retired_skill "$rel" "$root" "$base" "$p"; then cls=PAYLOAD
+            fi
+          fi ;;
+        renamed)
+          # GitHub pairs an installer add + retirement into one `renamed` row (#17374).
+          if [[ -n "$prev" && "$prev" != "$p" && "$prev" != /* && "$prev" != ../* && "$prev" != */../* && "$prev" != */.. && "$prev" != .. ]] \
+             && [[ -n "$up" && -f "$rel/$up" && -f "$root/$p" && ! -L "$root/$p" ]] \
+             && cmp -s "$root/$p" "$rel/$up"; then
+            up_prev=""
+            for m in "${map_a[@]}"; do case "$prev" in "${m%%:*}"*) up_prev="${m#*:}${prev#"${m%%:*}"}" ;; esac; done
+            if [[ -z "$up_prev" || ! -f "$rel/$up_prev" ]]; then
+              if _resync_hit "$retired" "$prev"; then cls=PAYLOAD
+              elif _resync_retired_skill "$rel" "$root" "$base" "$prev"; then cls=PAYLOAD
+              fi
             fi
           fi ;;
       esac
@@ -259,7 +279,7 @@ SCRATCH=$(mktemp -d) && gh api "repos/2AMLogic/loom/tarball/$LOOM_COMMIT" | tar 
 #    unreadable one leaves that file OFF_SURFACE.
 BASE_REF=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER" --jq .base.ref)
 DIFF_BASE=$(gh api "repos/{owner}/{repo}/compare/$BASE_REF...$(git rev-parse HEAD)" --jq .merge_base_commit.sha)
-gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[] | [.status, .filename] | @tsv' | resync_pr_scope "$REL" . "$DIFF_BASE"
+gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[] | [.status, .filename, (.previous_filename // empty)] | @tsv' | resync_pr_scope "$REL" . "$DIFF_BASE"
 # 2. Bytes -- exit 0: every copied file matches the release. Exit 2: read the
 #    final `DRY RUN:` summary line (a counted update/remove/blocked: blocking;
 #    only counted prunes: not). Any other exit: not proven. The rm comes after the
