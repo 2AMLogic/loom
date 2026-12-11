@@ -1150,6 +1150,22 @@ fn the_usage_marker_is_keyed_by_launch_id_and_written_to_the_launch_log() {
     assert!(!line.contains("sk-fake-real-credential"), "{line}");
 }
 
+/// Wait until the proxy's background writer has applied every queued response
+/// and released the pool lock. Marks reads never block on that writer, so a
+/// read taken right after the reply can still see the previous marks.
+async fn settled(pool_dir: &std::path::Path) {
+    let queue = pool_dir.join(".bad_accounts.backoff.queue");
+    let lock = pool_dir.join(".bad_accounts.lock");
+    for _ in 0..500 {
+        let queued = std::fs::read_dir(&queue).map_or(0, Iterator::count);
+        if queued == 0 && !lock.exists() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the proxy writer never settled");
+}
+
 #[tokio::test]
 async fn zai_proxy_counts_requests_and_owns_the_log_replay() {
     use crate::api_keys_pool::{
@@ -1195,6 +1211,7 @@ async fn zai_proxy_counts_requests_and_owns_the_log_replay() {
     };
     for range in [24..=36, 48..=72] {
         assert!(send(&key, "glm-5").await.starts_with("HTTP/1.1 429"));
+        settled(&root.join("zai")).await;
         let m = mark("glm-5");
         assert!(range.contains(&(m.resets_at.unwrap() - m.marked_at)), "{m:?}");
     }
@@ -1208,6 +1225,7 @@ async fn zai_proxy_counts_requests_and_owns_the_log_replay() {
     };
     replay(mark("glm-5").resets_at.unwrap());
     assert!(send(&key, "glm-5").await.starts_with("HTTP/1.1 429"));
+    settled(&root.join("zai")).await;
     let third = mark("glm-5");
     assert!((96..=144).contains(&(third.resets_at.unwrap() - third.marked_at)));
     assert!(send(&register(&success, "glm-5"), "glm-5")

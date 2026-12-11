@@ -178,6 +178,22 @@ async fn send_request(
     .await
 }
 
+/// Wait until the proxy's background writer has applied every queued response
+/// and released the pool lock. Marks reads never block on that writer, so a
+/// read taken right after the reply can still see the previous marks.
+async fn settled(pool_dir: &std::path::Path) {
+    let queue = pool_dir.join(".bad_accounts.backoff.queue");
+    let lock = pool_dir.join(".bad_accounts.lock");
+    for _ in 0..500 {
+        let queued = std::fs::read_dir(&queue).map_or(0, Iterator::count);
+        if queued == 0 && !lock.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the proxy writer never settled");
+}
+
 /// Wait until the wall clock is past `second`.
 async fn past(second: u64) {
     while now() <= second {
@@ -631,6 +647,7 @@ async fn a_contended_pool_forwards_success_and_orders_the_next_refusals() {
     assert!(send_request(addr, key.as_str(), "/v1/messages", "again")
         .await
         .starts_with("HTTP/1.1 429"));
+    settled(&site.root.join(PROVIDER)).await;
     let second = active(&site, "alpha", Some("again")).unwrap();
     assert!(
         (48..=72).contains(&(second.resets_at.unwrap() - second.marked_at)),
@@ -676,6 +693,7 @@ async fn a_contended_pool_forwards_the_refusal_and_replays_it_once() {
     assert_eq!(replay(), first);
     assert_eq!(std::fs::read_dir(queue).unwrap().count(), 0);
     assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    settled(&site.root.join(PROVIDER)).await;
     let second = replay();
     assert!((48..=72).contains(&(second.resets_at.unwrap() - second.observed_at.unwrap())));
 }
