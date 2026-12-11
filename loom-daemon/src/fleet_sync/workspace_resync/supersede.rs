@@ -8,6 +8,10 @@
 //!
 //! Closing is best effort: a failed list, comment, close or branch delete is
 //! logged and the pass outcome is unchanged; the next pass retries.
+//!
+//! The closed history of the resync branch is read here too
+//! ([`closed_for_head`]): a PR that proposed a commit and was closed
+//! adjudicated it, so the same commit is never proposed again (#16556).
 
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
@@ -21,8 +25,9 @@ const TITLE_PREFIX: &str = "chore(loom): resync installed Loom to v";
 
 const PAGE_SIZE: usize = 100;
 
-#[derive(Deserialize)]
-pub(super) struct OpenPull {
+/// One pull request as the list endpoint returns it: open or closed.
+#[derive(Deserialize, Clone)]
+pub(super) struct Pull {
     pub(super) number: u64,
     pub(super) html_url: Option<String>,
     title: String,
@@ -30,22 +35,63 @@ pub(super) struct OpenPull {
     body: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Head {
     #[serde(rename = "ref")]
     branch: String,
+    /// The commit the head branch was at. Absent when the forge does not
+    /// say.
+    sha: Option<String>,
 }
 
-pub(super) fn list_open_pulls(claimant: &Claimant<'_>, query: &str) -> Result<Vec<OpenPull>> {
+impl Pull {
+    /// The commit the PR proposed from its head branch, when the forge says.
+    pub(super) fn head_sha(&self) -> Option<&str> {
+        self.head.sha.as_deref()
+    }
+}
+
+pub(super) fn list_pulls(claimant: &Claimant<'_>, query: &str) -> Result<Vec<Pull>> {
     let path = format!("repos/{}/pulls?{query}", claimant.repo);
     let reply = claimant.read.get(&path, None, None)?;
     ensure!(reply.status == 200, "HTTP {}", reply.status);
     serde_json::from_str(&reply.body).context("invalid pull request list")
 }
 
-fn open_page(claimant: &Claimant<'_>, page: usize) -> Result<Vec<OpenPull>> {
-    list_open_pulls(claimant, &format!("state=open&per_page={PAGE_SIZE}&page={page}"))
+fn open_page(claimant: &Claimant<'_>, page: usize) -> Result<Vec<Pull>> {
+    list_pulls(claimant, &format!("state=open&per_page={PAGE_SIZE}&page={page}"))
         .with_context(|| format!("listing open PRs on page {page}"))
+}
+
+/// The closed PR that proposed `head` from `branch` into `base`, if the
+/// repo's history has one (#16556).
+///
+/// The query narrows the history to that head branch, that base and the
+/// closed state; the commit is compared here, because the forge cannot
+/// filter by it. Every page is read until the list runs out, so a long
+/// history is no hiding place. A page that cannot be read is an error: an
+/// unread history says nothing, and the caller skips creation for that
+/// pass rather than guess.
+pub(super) fn closed_for_head(
+    claimant: &Claimant<'_>,
+    branch: &str,
+    base: &str,
+    head: &str,
+) -> Result<Option<Pull>> {
+    let owner = claimant.repo.split('/').next().unwrap_or_default();
+    let mut page = 1;
+    loop {
+        let query = format!(
+            "head={owner}:{branch}&state=closed&base={base}&per_page={PAGE_SIZE}&page={page}"
+        );
+        let pulls = list_pulls(claimant, &query)
+            .with_context(|| format!("listing closed PRs for {branch} on page {page}"))?;
+        let found = pulls.iter().find(|pr| pr.head_sha() == Some(head)).cloned();
+        if found.is_some() || pulls.len() < PAGE_SIZE {
+            return Ok(found);
+        }
+        page += 1;
+    }
 }
 
 /// A newer open resync blocks both opening and landing this host's older PR.
@@ -74,7 +120,7 @@ pub(super) fn higher_open_resync(
 /// branch [`git::resync_branch`] names for that version, and the version
 /// trailer in its body. The trailer stands in for the author: the daemon's
 /// login is not known here, and nobody else writes it.
-fn resync_version(pr: &OpenPull) -> Option<Version> {
+fn resync_version(pr: &Pull) -> Option<Version> {
     let text = pr.title.strip_prefix(TITLE_PREFIX)?;
     let version = Version::parse(text).filter(|v| v.to_string() == text)?;
     if pr.head.branch != git::resync_branch(&version.to_string()) {
