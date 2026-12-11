@@ -1731,6 +1731,115 @@ mod stale_journals {
         assert_eq!(std::fs::read_to_string(stale.join("j.jsonl")).unwrap(), "keep");
         assert_eq!(std::fs::read_dir(&stale).unwrap().count(), 3);
     }
+
+    struct FailingSink;
+
+    impl super::super::super::queue::QueueSink for FailingSink {
+        fn offer(&self, _: TelemetryEnvelope) {}
+        fn offer_durable(&self, _: TelemetryEnvelope) -> std::io::Result<()> {
+            Err(std::io::Error::other("queue rejected"))
+        }
+    }
+
+    #[test]
+    fn young_corrupt_journal_is_retained_for_retry() {
+        let root = traced_root();
+        let path = dir(root.path()).join("young-corrupt.jsonl");
+        std::fs::write(&path, "not valid json\n").unwrap();
+        age(&path, 2 * 3600);
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        assert!(path.exists());
+        assert!(!dir(root.path()).join("stale").exists());
+    }
+
+    #[test]
+    fn stale_corrupt_journal_is_retired_to_stale_dir() {
+        let root = traced_root();
+        let path = dir(root.path()).join("old-corrupt.jsonl");
+        let json_sidecar = path.with_extension("json");
+        let cursor_sidecar = path.with_extension("cursor");
+        std::fs::write(&path, "not valid json\n").unwrap();
+        std::fs::write(&json_sidecar, "{}").unwrap();
+        std::fs::write(&cursor_sidecar, "0").unwrap();
+        age(&path, 48 * 3600);
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        assert!(!path.exists());
+        assert!(!json_sidecar.exists());
+        assert!(!cursor_sidecar.exists());
+        assert!(!path.with_extension("drain-lock").exists());
+        let stale = dir(root.path()).join("stale");
+        assert!(stale.join("old-corrupt.jsonl").exists());
+        assert!(stale.join("old-corrupt.json").exists());
+        assert!(stale.join("old-corrupt.cursor").exists());
+    }
+
+    #[test]
+    fn queue_rejection_retains_young_and_retires_stale_journal() {
+        let root = traced_root();
+        let span =
+            begin(root.path(), "exec-queue-err", SpanName::Sweep, TraceAttributes::new()).unwrap();
+        let path = span.journal.path().to_path_buf();
+        span.finish("ok", SpanStatus::Ok);
+
+        age(&path, 2 * 3600);
+        assert_eq!(backfill(root.path(), &FailingSink), 0);
+        assert!(path.exists());
+        assert!(!dir(root.path()).join("stale").exists());
+
+        age(&path, 48 * 3600);
+        assert_eq!(backfill(root.path(), &FailingSink), 0);
+        assert!(!path.exists());
+        assert!(!path.with_extension("drain-lock").exists());
+        let stale = dir(root.path()).join("stale");
+        let name = path.file_name().unwrap();
+        assert!(stale.join(name).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn running_step_undrainable_journal_is_retained_when_stale() {
+        let root = traced_root();
+        let sweep_id = "step-builder-61-1";
+        let sweep = begin(
+            root.path(),
+            sweep_id,
+            SpanName::Sweep,
+            attributes(&[("loom.sweep_id", sweep_id)]),
+        )
+        .unwrap();
+        let path = sweep.journal.path().to_path_buf();
+        let child = sweep
+            .journal
+            .start(
+                sweep.context().child(),
+                Some(sweep.context()),
+                SpanName::RoleAttempt,
+                Utc::now(),
+                TraceAttributes::new(),
+            )
+            .unwrap();
+        sweep
+            .journal
+            .finish(&child, Utc::now(), SpanStatus::Ok, TraceAttributes::new())
+            .unwrap();
+
+        let lock = root.path().join(".loom/locks/issue-61");
+        std::fs::create_dir_all(&lock).unwrap();
+        let owner = crate::sweep_registry::LockOwner::new(61, std::process::id(), sweep_id);
+        std::fs::write(lock.join("owner.json"), serde_json::to_string(&owner).unwrap()).unwrap();
+
+        age(&path, 48 * 3600);
+        assert_eq!(backfill(root.path(), &FailingSink), 0);
+        assert!(path.exists());
+        assert!(!dir(root.path()).join("stale").exists());
+
+        std::fs::remove_dir_all(&lock).unwrap();
+        assert_eq!(backfill(root.path(), &FailingSink), 0);
+        assert!(!path.exists());
+        let stale = dir(root.path()).join("stale");
+        let name = path.file_name().unwrap();
+        assert!(stale.join(name).exists());
+    }
 }
 
 /// #13169: a step root names its PR, role and PR head from the moment it

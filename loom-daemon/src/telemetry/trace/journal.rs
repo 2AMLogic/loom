@@ -89,6 +89,11 @@ impl Journal {
     /// from under the descriptor it had just locked (#15911).
     const LINK_RETRIES: usize = 3;
     fn lock(&self) -> Result<File> {
+        let file = self.lock_file()?;
+        anyhow::ensure!(file.metadata()?.len() <= MAX_JOURNAL_BYTES, "trace journal full");
+        Ok(file)
+    }
+    fn lock_file(&self) -> Result<File> {
         let parent = self.path.parent().context("journal has no parent")?;
         std::fs::create_dir_all(parent)?;
         // #15911: `retire_if_drained` unlinks a drained journal while holding
@@ -128,7 +133,6 @@ impl Journal {
                 #[cfg(test)]
                 count_barrier(&PARENT_DIR_SYNCS);
             }
-            anyhow::ensure!(len <= MAX_JOURNAL_BYTES, "trace journal full");
             return Ok(file);
         }
         anyhow::bail!("trace journal retired while being locked")
@@ -621,8 +625,25 @@ impl Journal {
         empty_after: std::time::Duration,
         quarantine_after: std::time::Duration,
     ) -> Result<bool> {
+        self.retire_stale_inner(empty_after, quarantine_after, true)
+    }
+
+    pub fn retire_stale_undrainable(
+        &self,
+        empty_after: std::time::Duration,
+        quarantine_after: std::time::Duration,
+    ) -> Result<bool> {
+        self.retire_stale_inner(empty_after, quarantine_after, false)
+    }
+
+    fn retire_stale_inner(
+        &self,
+        empty_after: std::time::Duration,
+        quarantine_after: std::time::Duration,
+        require_drained: bool,
+    ) -> Result<bool> {
         let _drain_lock = self.drain_lock()?;
-        let file = self.lock()?;
+        let file = self.lock_file()?;
         let meta = file.metadata()?;
         let idle = meta
             .modified()?
@@ -647,11 +668,16 @@ impl Journal {
             File::open(parent)?.sync_all()?;
             return Ok(true);
         }
-        let cursor = std::fs::read_to_string(&cursor_path)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        if idle < quarantine_after || cursor != Some(meta.len()) {
+        if idle < quarantine_after {
             return Ok(false);
+        }
+        if require_drained {
+            let cursor = std::fs::read_to_string(&cursor_path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            if cursor != Some(meta.len()) {
+                return Ok(false);
+            }
         }
         let stale = parent.join("stale");
         std::fs::create_dir_all(&stale)?;

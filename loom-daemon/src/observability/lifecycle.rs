@@ -1477,7 +1477,21 @@ pub fn backfill(root: &Path, queue: &dyn super::queue::QueueSink) -> usize {
                     log::warn!("observability: completed trace journal retained");
                 }
             }
-            Err(_) => log::warn!("observability: trace journal remains pending for retry"),
+            Err(error) => {
+                if !running_step(root, &journal)
+                    && matches!(
+                        journal.retire_stale_undrainable(EMPTY_JOURNAL_GRACE, STALE_JOURNAL_AGE),
+                        Ok(true)
+                    )
+                {
+                    log::warn!(
+                        "observability: retired stale undrainable trace journal {}: {error}",
+                        journal.path().display()
+                    );
+                    continue;
+                }
+                log::warn!("observability: trace journal remains pending for retry");
+            }
         }
     }
     count
