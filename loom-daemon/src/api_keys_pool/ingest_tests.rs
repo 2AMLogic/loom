@@ -1383,6 +1383,132 @@ fn zai_chunked_429_counts_once_across_partial_reads_and_trailers() {
 }
 
 #[test]
+fn zai_chunked_exhaustion_trailer_corrects_only_its_own_hold() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let body = r#"{"error":{"code":"1310","message":"Weekly/Monthly Limit Exhausted."}}"#;
+    let header = "HTTP/1.1 429 Too Many Requests\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let partial =
+        zai_launch("weekly", "opencode", &format!("{header}{:x}\r\n{body}\r\n0\r", body.len()));
+    let complete = format!("{partial}Retry-After: 120\r\n\r\n");
+
+    for (incremental, independent) in [(false, None), (true, None), (true, Some(240))] {
+        clock.set(T0);
+        let tmp = zai_workspace();
+        let ingest = |log: &str| {
+            ingest_launch_log_since(tmp.path(), log, "", Some(1), Some(T0))
+                .unwrap()
+                .mark
+                .unwrap()
+        };
+        if incremental {
+            assert_eq!(ingest(&partial).resets_at, Some(T0 + 21_600));
+        }
+        if let Some(seconds) = independent {
+            ingest(&zai_launch(
+                "independent",
+                "opencode",
+                &format!("HTTP/1.1 429 Too Many Requests\nRetry-After: {seconds}\n{body}"),
+            ));
+        }
+        clock.set(T0 + 1);
+        let deadline = T0 + independent.unwrap_or(120);
+        let mark = ingest(&complete);
+        assert_eq!(mark.resets_at, Some(deadline));
+        assert_eq!(mark.model_class, None);
+        assert_eq!(ingest(&complete), mark);
+        assert!(bad_marks::active_mark_for_class(
+            &pool_root(tmp.path()),
+            "zai",
+            "alpha",
+            Some("glm-5-flash"),
+            deadline + 1,
+        )
+        .unwrap()
+        .is_none());
+    }
+}
+
+#[test]
+fn zai_success_with_unreadable_releases_keeps_the_pool_selectable() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
+    let releases = root.join("zai/.released_accounts.json");
+    std::fs::write(&releases, "{").unwrap();
+    let check_selectable = || {
+        let pool = registry::list_provider(&root, "zai").unwrap();
+        assert_eq!(pool.len(), 2);
+        assert!(pool.iter().all(|a| a.selectable()));
+    };
+    let ingest = |id, event, exit| {
+        ingest_launch_log(tmp.path(), &zai_launch(id, "opencode", event), "", Some(exit))
+    };
+    let success = r#"{"type":"text","part":{"text":"OK"}}"#;
+    check_selectable();
+    assert!(ingest("initial-success", success, 0).is_none());
+    check_selectable();
+    ingest("first", "Error: rate limit reached", 1)
+        .unwrap()
+        .mark
+        .unwrap();
+    clock.set(T0 + 40);
+    assert!(ingest("success", success, 0).is_none());
+    check_selectable();
+    let mark = ingest("next", "Error: rate limit reached", 1)
+        .unwrap()
+        .mark
+        .unwrap();
+    assert!((T0 + 64..=T0 + 76).contains(&mark.resets_at.unwrap()), "{mark:?}");
+    assert_eq!(std::fs::read_to_string(releases).unwrap(), "{");
+}
+
+#[test]
+fn zai_completed_http_generation_resets_once_even_when_ingested_in_parts() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let body = r#"{"object":"chat.completion","choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}"#;
+    for chunked in [false, true] {
+        clock.set(T0);
+        let tmp = zai_workspace();
+        let refuse = |id| {
+            let log = zai_launch(id, "opencode", "Error: rate limit reached");
+            let mark = ingest_launch_log(tmp.path(), &log, "", Some(1))
+                .unwrap()
+                .mark
+                .unwrap();
+            mark.resets_at.unwrap() - bad_marks::epoch_now()
+        };
+        let header = "HTTP/1.1 200 OK\r\n";
+        let frame = |body: &str| {
+            if chunked {
+                format!(
+                    "{header}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                    body.len()
+                )
+            } else {
+                format!("{header}Content-Length: {}\r\n\r\n{body}\n", body.len())
+            }
+        };
+        let first = refuse("first");
+        assert!((24..=36).contains(&first));
+        clock.set(T0 + 40);
+        let health = zai_launch("health", "opencode", &frame(r#"{"status":"ok"}"#));
+        assert!(ingest_launch_log(tmp.path(), &health, "", Some(0)).is_none());
+        let generation = zai_launch("generation", "opencode", &frame(body));
+        let incomplete = &generation[..generation.find(body).unwrap() + body.len() - 1];
+        assert!(ingest_launch_log(tmp.path(), incomplete, "", Some(0)).is_none());
+        assert!((48..=72).contains(&refuse("after-partial")));
+        clock.set(T0 + 120);
+        assert!(ingest_launch_log(tmp.path(), &generation, "", Some(0)).is_none());
+        let first = refuse("after-complete");
+        assert!((24..=36).contains(&first), "refusal after HTTP generation lasted {first}s");
+        clock.set(T0 + 160);
+        assert!(ingest_launch_log(tmp.path(), &generation, "", Some(0)).is_none());
+        assert!((48..=72).contains(&refuse("after-replay")));
+    }
+}
+
+#[test]
 fn zai_success_on_another_class_resets_the_streak_in_either_delivery_order() {
     let _clock = bad_marks::test_clock::pin(T0 + 4);
     for reverse in [false, true] {

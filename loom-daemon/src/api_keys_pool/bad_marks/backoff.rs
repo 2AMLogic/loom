@@ -22,6 +22,9 @@ pub(super) struct Streak {
     prefix_failures: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     provisional: Vec<Change>,
+    // The last response in a launch may still acquire a body or trailers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    log_holds: BTreeMap<String, HorizonUpdate>,
     cursors: BTreeMap<String, Cursor>,
 }
 
@@ -344,8 +347,13 @@ fn install(root: &Path, mut pending: Pending) -> Result<(), String> {
     // A legacy daemon may have written or released a hold since prepare.
     // Persist the reconciled journal before either data file changes, so
     // another interruption can replay it with the same independent holds.
-    if pending.reconcile(&pool.marks, &read_releases(root, "zai")?, epoch_now()) {
-        save_pending(root, &pending)?;
+    if !pending.changes.is_empty() {
+        // Unknown releases leave holds in effect. Installing a journal does
+        // not rewrite the release store.
+        let releases = read_releases(root, "zai").unwrap_or_default();
+        if pending.reconcile(&pool.marks, &releases, epoch_now()) {
+            save_pending(root, &pending)?;
+        }
     }
     let mut changed = false;
     for change in pending.changes {
@@ -426,12 +434,35 @@ fn random_jitter() -> i32 {
     (uuid::Uuid::new_v4().as_u128() % 41) as i32 - 20
 }
 
+#[derive(Serialize, Deserialize)]
 struct HorizonUpdate {
     kind: Classification,
     at_ms: u64,
+    marked_at: u64,
     until: u64,
     class: Option<String>,
     reason: String,
+}
+
+impl HorizonUpdate {
+    fn apply(
+        &self,
+        name: &str,
+        marks: &mut Vec<BadMark>,
+        releases: &[Release],
+        now: u64,
+    ) -> (Classification, MarkWrite) {
+        let mark = BadMark {
+            name: name.to_owned(),
+            reason: self.reason.clone(),
+            marked_at: self.marked_at,
+            resets_at: Some(self.until),
+            model_class: self.class.clone(),
+            observed_at: Some(self.at_ms / 1000),
+            operator: None,
+        };
+        (self.kind, update_mark(marks, releases, mark, now, Evidence::Distinct))
+    }
 }
 
 impl Streak {
@@ -467,6 +498,8 @@ impl Streak {
                         }
                     }
                 }
+                self.log_holds
+                    .retain(|_, hold| hold.class.as_deref() != previous.class());
             }
         }
     }
@@ -566,6 +599,7 @@ impl Streak {
             } => (*at_ms, evidence.len()),
         };
         let mut continuation = false;
+        let mut previous_hold = None;
         if let Some(id) = launch {
             match self.cursors.get(id) {
                 Some(Cursor::Legacy(last)) if line <= *last => return false,
@@ -581,6 +615,10 @@ impl Streak {
                     continuation = true;
                 }
                 _ => {}
+            }
+            previous_hold = self.log_holds.remove(id);
+            if !continuation {
+                updates.extend(previous_hold.take());
             }
             self.cursors
                 .insert(id.to_owned(), Cursor::Response { line, end, at_ms });
@@ -603,6 +641,7 @@ impl Streak {
                 updates.push(HorizonUpdate {
                     kind: *kind,
                     at_ms,
+                    marked_at: epoch_now(),
                     until: *until,
                     class: class.map(str::to_owned),
                     reason: format!(
@@ -632,9 +671,12 @@ impl Streak {
                         });
                     }
                     let scope = super::super::classify::mark_scope_class(*kind, evidence, class);
-                    updates.push(HorizonUpdate {
+                    let hold = HorizonUpdate {
                         kind: *kind,
                         at_ms,
+                        marked_at: previous_hold
+                            .as_ref()
+                            .map_or_else(epoch_now, |h| h.marked_at),
                         until: at.saturating_add(cooldown),
                         class: scope.map(str::to_owned),
                         reason: format!(
@@ -642,7 +684,12 @@ impl Streak {
                             kind.label(),
                             source.label()
                         ),
-                    });
+                    };
+                    if let Some(id) = launch {
+                        self.log_holds.insert(id.to_owned(), hold);
+                    } else {
+                        updates.push(hold);
+                    }
                     return true;
                 }
             }
@@ -702,31 +749,19 @@ fn observe_locked(
     if !changed {
         return Ok(Vec::new());
     }
-    let releases = read_releases(root, "zai").unwrap_or_default();
+    let releases = std::cell::LazyCell::new(|| read_releases(root, "zai").unwrap_or_default());
     let mut writes = Vec::new();
     for update in updates.into_iter().filter(|u| u.until > now) {
-        writes.push((
-            update.kind,
-            update_mark(
-                &mut marks,
-                &releases,
-                BadMark {
-                    name: name.to_owned(),
-                    reason: update.reason,
-                    marked_at: now,
-                    resets_at: Some(update.until),
-                    model_class: update.class,
-                    observed_at: Some(update.at_ms / 1000),
-                    operator: None,
-                },
-                now,
-                Evidence::Distinct,
-            ),
-        ));
+        writes.push(update.apply(name, &mut marks, &releases, now));
     }
-    // Compute the visible mark over independent holds. Keep the displaced
-    // value so a shorter correction restores the strongest other deadline.
+    // Project both kinds of revisable evidence over independent holds. A
+    // continuation can replace its own deadline while the other responses
+    // keep theirs, even when those deadlines are currently hidden.
     let independent = marks.clone();
+    streak.log_holds.retain(|_, hold| hold.until > now);
+    for hold in streak.log_holds.values() {
+        writes.push(hold.apply(name, &mut marks, &releases, now));
+    }
     let (failures, local) = streak.local_holds(name);
     streak.failures = failures;
     for mark in local.into_iter().filter(|m| m.is_active_at(now)) {

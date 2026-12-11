@@ -631,13 +631,19 @@ fn zai_log_events(
     let mut events = Vec::new();
     let mut turns = OpenCodeTurns::default();
     let mut lines = zai_log_records(output)
-        .map(|(index, line, framed)| {
-            let success = match runtime {
-                Some("opencode") => turns.first_response_part(&line),
-                Some("pi") => pi_success(&line),
+        .map(|record| {
+            let ZaiLogRecord {
+                index,
+                text,
+                framed,
+                http_success,
+            } = record;
+            let native_success = match runtime {
+                Some("opencode") => turns.first_response_part(&text),
+                Some("pi") => pi_success(&text),
                 _ => false,
             };
-            (index, line, success, framed)
+            (index, text, http_success || native_success, framed)
         })
         .peekable();
     while let Some((index, line, success, framed)) = lines.next() {
@@ -706,27 +712,35 @@ fn zai_log_events(
     events
 }
 
+struct ZaiLogRecord<'a> {
+    index: usize,
+    text: Cow<'a, str>,
+    framed: bool,
+    http_success: bool,
+}
+
 /// Keep a framed HTTP body with its headers, before the harness
 /// event parser sees any of its lines. Preserve the status line's cursor when
 /// a log is read again after the headers or body have been appended.
-fn zai_log_records(mut log: &str) -> impl Iterator<Item = (usize, Cow<'_, str>, bool)> {
+fn zai_log_records(mut log: &str) -> impl Iterator<Item = ZaiLogRecord<'_>> {
     let mut line_index = 0;
     std::iter::from_fn(move || {
         let line = log.split_inclusive('\n').next()?;
-        let payload = if is_http_status_line(line) {
-            http_payload(log, line.len())
-        } else {
-            None
-        };
+        let payload = http_status(line).and_then(|status| http_payload(log, line.len(), status));
         let framed = payload.is_some();
-        let (len, decoded) = payload.unwrap_or((line.len(), None));
+        let (len, decoded, http_success) = payload.unwrap_or((line.len(), None, false));
         let (record, rest) = log.split_at(len);
         log = rest;
         let index = line_index;
         line_index += record.lines().count();
         let text = decoded
             .map_or_else(|| Cow::Borrowed(record.trim_end_matches(['\r', '\n'])), Cow::Owned);
-        Some((index, text, framed))
+        Some(ZaiLogRecord {
+            index,
+            text,
+            framed,
+            http_success,
+        })
     })
 }
 
@@ -742,7 +756,7 @@ fn decoded_log<'a>(record: &LaunchRecord, log: &'a str) -> Cow<'a, str> {
     }
     Cow::Owned(
         zai_log_records(log)
-            .map(|(_, record, _)| record)
+            .map(|record| record.text)
             .collect::<Vec<_>>()
             .join("\n"),
     )
@@ -751,7 +765,11 @@ fn decoded_log<'a>(record: &LaunchRecord, log: &'a str) -> Cow<'a, str> {
 /// Bytes belonging to the response, including its status line. Consume exactly
 /// Content-Length bytes (or the prefix yet logged). With no declared length,
 /// a JSON content type and a complete value identify the body.
-fn http_payload(log: &str, status_len: usize) -> Option<(usize, Option<String>)> {
+fn http_payload(
+    log: &str,
+    status_len: usize,
+    status: u16,
+) -> Option<(usize, Option<String>, bool)> {
     let mut body = &log[status_len..];
     let mut length: Option<usize> = None;
     let mut json_body = false;
@@ -787,9 +805,12 @@ fn http_payload(log: &str, status_len: usize) -> Option<(usize, Option<String>)>
         }
     }
     if chunked {
-        let mut evidence = log[..log.len() - body.len()].to_owned();
-        let rest = decode_logged_chunks(body, &mut evidence);
-        return Some((log.len() - rest.len(), Some(evidence)));
+        let body_start = log.len() - body.len();
+        let mut evidence = log[..body_start].to_owned();
+        let (rest, body_end) = decode_logged_chunks(body, &mut evidence);
+        let success = body_end
+            .is_some_and(|end| completed_http_generation(status, &evidence[body_start..end]));
+        return Some((log.len() - rest.len(), Some(evidence), success));
     }
     let body_len = match length {
         Some(len) => len.min(body.len()),
@@ -807,25 +828,45 @@ fn http_payload(log: &str, status_len: usize) -> Option<(usize, Option<String>)>
         .strip_prefix("\r\n")
         .or_else(|| rest.strip_prefix('\n'))
         .unwrap_or(rest);
-    Some((log.len() - rest.len(), None))
+    let success = length.is_none_or(|len| len == body_len)
+        && completed_http_generation(status, &body[..body_len]);
+    Some((log.len() - rest.len(), None, success))
+}
+
+/// A 2xx health or metadata response carries no evidence of a generation.
+fn completed_http_generation(status: u16, body: &str) -> bool {
+    (200..300).contains(&status)
+        && serde_json::from_str::<Value>(body).is_ok_and(|response| {
+            response["choices"].as_array().is_some_and(|choices| {
+                choices.iter().any(|choice| {
+                    choice["message"]["role"] == "assistant"
+                        && matches!(
+                            choice["finish_reason"].as_str(),
+                            Some("stop" | "length" | "tool_calls" | "function_call")
+                        )
+                })
+            })
+        })
 }
 
 /// Consume a chunked response through its trailers. A retained log can end
-/// anywhere in the frame. Even a partial chunk belongs to this status line.
-fn decode_logged_chunks<'a>(mut body: &'a str, evidence: &mut String) -> &'a str {
+/// anywhere in the frame. Report the end of the decoded body once the frame
+/// is complete, so a generation check can ignore the trailers.
+fn decode_logged_chunks<'a>(mut body: &'a str, evidence: &mut String) -> (&'a str, Option<usize>) {
     while let Some((line, data)) = body.split_once('\n') {
         let size = line.split(';').next().unwrap_or_default().trim();
         let Ok(size) = usize::from_str_radix(size, 16) else {
-            return body;
+            return (body, None);
         };
         if size == 0 {
+            let body_end = evidence.len();
             body = data;
             while let Some((trailer, rest)) = body.split_once('\n') {
                 if trailer.trim_end_matches('\r').is_empty() {
-                    return rest;
+                    return (rest, Some(body_end));
                 }
                 if !trailer.contains(':') {
-                    return body;
+                    return (body, None);
                 }
                 evidence.push('\n');
                 evidence.push_str(trailer);
@@ -842,21 +883,28 @@ fn decode_logged_chunks<'a>(mut body: &'a str, evidence: &mut String) -> &'a str
             .strip_prefix("\r\n")
             .or_else(|| rest.strip_prefix('\n'))
         else {
-            return rest.trim_start_matches('\r');
+            return (rest.trim_start_matches('\r'), None);
         };
         body = next;
     }
-    ""
+    ("", None)
 }
 
 fn is_http_status_line(line: &str) -> bool {
+    http_status(line).is_some()
+}
+
+fn http_status(line: &str) -> Option<u16> {
     let mut fields = line.split_ascii_whitespace();
-    fields
-        .next()
-        .is_some_and(|s| s == "HTTP" || s.starts_with("HTTP/"))
-        && fields
-            .next()
-            .is_some_and(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+    let version = fields.next()?;
+    let status = fields.next()?;
+    if (version == "HTTP" || version.starts_with("HTTP/"))
+        && status.len() == 3
+        && status.bytes().all(|b| b.is_ascii_digit())
+    {
+        return status.parse().ok();
+    }
+    None
 }
 
 /// When this launch's own egress proxy saw the provider refuse a request
