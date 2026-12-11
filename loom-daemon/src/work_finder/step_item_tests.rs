@@ -956,7 +956,9 @@ fn a_human_superseded_park_on_a_held_pr_skips_the_second_review_judge() {
 }
 
 #[test]
-fn a_ratification_key_rejection_reaches_champion_instead_of_second_review_judge() {
+fn ratification_keys_do_not_intercept_a_second_review_for_a_merge_risk_hold() {
+    use crate::champion_hold::ratification::{review_stamp, trusted_key_status, HOLD_MARKER};
+
     const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
     let record = |id: u64, body: String| {
         serde_json::json!({
@@ -983,13 +985,6 @@ fn a_ratification_key_rejection_reaches_champion_instead_of_second_review_judge(
             "{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"
         ),
     );
-    let ratification_hold = record(
-        25,
-        format!(
-            "{}\n<!-- champion:hold-state head={HEAD} -->",
-            crate::champion_hold::ratification::HOLD_MARKER
-        ),
-    );
     let key = |id: u64, k: &str, verdict: &str, block: &str| {
         record(
             id,
@@ -998,12 +993,14 @@ fn a_ratification_key_rejection_reaches_champion_instead_of_second_review_judge(
             ),
         )
     };
-    let eval = |records: Vec<serde_json::Value>| {
+    let markers = |records: Vec<serde_json::Value>| {
         let bodies = records
             .iter()
             .filter_map(|r| r["body"].as_str().map(str::to_string))
             .collect();
-        let markers = PullMarkers::from_trusted(&TrustedComments(bodies, records), "o/r", 20);
+        PullMarkers::from_trusted(&TrustedComments(bodies, records), "o/r", 20)
+    };
+    let eval = |markers: PullMarkers| {
         classify(&Inputs {
             pulls: vec![PullInput {
                 number: 20,
@@ -1016,48 +1013,51 @@ fn a_ratification_key_rejection_reaches_champion_instead_of_second_review_judge(
         .remove(0)
     };
 
-    let under_ratification = eval(vec![
-        lease.clone(),
-        approval.clone(),
-        waiting_mr.clone(),
-        ratification_hold,
-        key(30, "ee", "request-changes", "o/r#20"),
-    ]);
-    assert_eq!(under_ratification.step(), Some(Step::ChampionHoldReevaluate));
-    assert_eq!(under_ratification.second_review, None);
-
-    for (k, verdict) in [
-        ("ee", "request-changes"),
-        ("market", "escalate"),
-        ("market", "uncompetitive"),
+    let protected = vec![lease, approval, waiting_mr];
+    for (k, verdict, block) in [
+        ("ee", "request-changes", "o/r#20"),
+        ("ee", "request-changes", "o/r#99"),
+        ("market", "escalate", "o/r#20"),
+        ("market", "uncompetitive", "o/r#20"),
     ] {
-        let item = eval(vec![
-            lease.clone(),
-            approval.clone(),
-            waiting_mr.clone(),
-            key(30, k, verdict, "o/r#20"),
-        ]);
-        assert_eq!(item.step(), Some(Step::ChampionHoldReevaluate), "{k}={verdict}");
-        assert_eq!(item.second_review, None, "{k}={verdict}");
+        let mut records = protected.clone();
+        records.push(key(30, k, verdict, block));
+        let marked = markers(records);
+        assert!(marked.retry_protected);
+        let item = eval(marked);
+        assert_eq!(item.step(), Some(Step::Judge), "{k}={verdict} {block}");
+        assert!(item.second_review.is_some());
     }
 
-    let approved = eval(vec![
-        lease.clone(),
-        approval.clone(),
-        waiting_mr.clone(),
-        key(30, "ee", "request-changes", "o/r#20"),
-        key(35, "ee", "approve", "o/r#20"),
-        key(36, "market", "competitive", "o/r#20"),
-    ]);
-    assert_eq!(approved.step(), Some(Step::Judge));
-    assert!(approved.second_review.is_some());
+    let notice = |id, records: &[serde_json::Value]| {
+        let status = trusted_key_status("o/r", 20, HEAD, records).unwrap();
+        let stamp = review_stamp(Some(&status));
+        record(
+            id,
+            format!("{HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:ratification-reviews {stamp} -->"),
+        )
+    };
+    let mut held = protected;
+    held.push(notice(25, &held));
 
-    let other_pr = eval(vec![
-        lease,
-        approval,
-        waiting_mr,
-        key(30, "ee", "request-changes", "o/r#99"),
-    ]);
-    assert_eq!(other_pr.step(), Some(Step::Judge));
-    assert!(other_pr.second_review.is_some());
+    let mut other_pr = held.clone();
+    other_pr.push(key(30, "ee", "request-changes", "o/r#99"));
+    assert_eq!(markers(other_pr).hold_head.as_deref(), Some(HEAD));
+
+    // The active ratification hold takes precedence and a late EE key wakes
+    // Champion, which owns the author/session checks and the Doctor handoff.
+    held.push(key(30, "ee", "request-changes", "o/r#20"));
+    let pending = markers(held.clone());
+    assert!(!pending.retry_protected);
+    assert_eq!(pending.hold_head, None);
+    let item = eval(pending);
+    assert_eq!(item.step(), Some(Step::ChampionHoldReevaluate));
+    assert_eq!(item.second_review, None);
+
+    // If the key is gated, Champion records the reviews in a refreshed
+    // notice. The scheduler can then leave the hold quiet at the same head.
+    held.push(notice(35, &held));
+    let refreshed = markers(held);
+    assert!(!refreshed.retry_protected);
+    assert_eq!(refreshed.hold_head.as_deref(), Some(HEAD));
 }

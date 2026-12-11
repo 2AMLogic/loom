@@ -54,7 +54,7 @@
 //! | PR in GitHub's merge queue | pass `queued` |
 //! | issue's linked PR is another item's | pass `shared_pr` |
 //! | PR `loom:sequenced` without both `loom:changes-requested` and `loom:merge-conflict` | pass `sequenced` |
-//! | PR `loom:pr` + `loom:blocked` + trusted Champion hold marker, no newer park record in the body, Doctor cycle not capped, no rejecting ratification key at the held head, the newest verdict an approval one runtime short of the two-runtime proof (#16709, #17365) | Judge (independent second review, on another runtime) |
+//! | PR `loom:pr` + `loom:blocked` + a waiting protected hold, no newer park record in the body, Doctor cycle not capped, the newest verdict an approval one runtime short of the two-runtime proof (#16709, #17365) | Judge (independent second review, on another runtime) |
 //! | PR `loom:pr` + `loom:blocked` + trusted Champion hold marker, no newer park record in the body | Champion hold re-evaluation |
 //! | PR `loom:changes-requested` + `loom:blocked` + hold marker, Doctor cycle not capped, no newer park record in the body | Doctor |
 //! | PR `loom:review-requested` + `loom:blocked` + hold marker | Judge |
@@ -1304,6 +1304,9 @@ impl PullMarkers {
         let bodies = trusted.bodies();
         use crate::champion_hold::{protected_hold, ProtectedHold};
         let standing = champion_hold::standing_hold(bodies);
+        // A standing ratification hold takes precedence and is Bound.
+        // Its review stamp wakes Champion on new key evidence, and Champion
+        // applies the author/session gate before routing to Doctor.
         let protected = standing.map_or(ProtectedHold::Bound, |kind| protected_hold(bodies, kind));
         let record = champion_hold::hold_at_reviewed_head(bodies, trusted.records(), nwo, pr);
         let (hold_head, hold_auth) = record.unzip();
@@ -1321,35 +1324,11 @@ impl PullMarkers {
             second_review: match protected {
                 ProtectedHold::Waiting(head) if !doctor_cycle_capped => {
                     crate::verdict_gate::independent::second_review_wanted(trusted.records(), &head)
-                        .filter(|review| {
-                            !ratification_key_rejects(nwo, pr, &review.head, trusted.records())
-                        })
                 }
                 _ => None,
             },
         }
     }
-}
-
-fn ratification_key_rejects(nwo: &str, pr: u32, head: &str, records: &[serde_json::Value]) -> bool {
-    let Some(status) =
-        crate::champion_hold::ratification::trusted_key_status(nwo, u64::from(pr), head, records)
-    else {
-        return false;
-    };
-    let ee_rejects = status
-        .ee
-        .effective
-        .as_ref()
-        .and_then(|m| m.verdict.as_deref())
-        .is_some_and(|v| v == "request-changes");
-    let market_rejects = status
-        .market
-        .effective
-        .as_ref()
-        .and_then(|m| m.verdict.as_deref())
-        .is_some_and(|v| matches!(v, "escalate" | "uncompetitive"));
-    ee_rejects || market_rejects
 }
 
 /// Without both fields the pull listing cannot confirm or rule out a
