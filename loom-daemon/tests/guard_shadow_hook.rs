@@ -20,6 +20,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_loom-daemon");
 const HOOK: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../defaults/hooks/guard-destructive-generic.sh");
 const TRACEPARENT: &str = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+const TEST_DEADLINE_MS: &str = "500";
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -64,7 +65,7 @@ impl Fixture {
             .env("LOOM_ROLE", "builder")
             // A debug build on a loaded machine can pass the 50 ms default
             // before it records; the deadline test sets its own.
-            .env("LOOM_GUARD_SHADOW_DEADLINE_MS", "500")
+            .env("LOOM_GUARD_SHADOW_DEADLINE_MS", TEST_DEADLINE_MS)
             .env("LOOM_RUNTIME", "claude")
             .env("LOOM_SWEEP_ID", "step-builder-17177-1")
             .env_remove("LOOM_TRACEPARENT")
@@ -316,11 +317,19 @@ fn an_inherited_huge_deadline_is_clamped() {
 #[test]
 fn a_malformed_env_deadline_still_evaluates() {
     let f = Fixture::new();
-    // A junk value once failed clap's parse, which printed a usage error and
-    // skipped evaluation. It must mean "use the default" instead.
     let mut cmd = f.base(BIN, false);
     cmd.env("LOOM_GUARD_SHADOW_DEADLINE_MS", "not-a-number")
         .args(["guard", "bash"]);
+
+    // With no flag to mask the malformed value, clap used to print a usage
+    // error and exit zero. Empty stdin lets us check parsing on its own.
+    let parsed = cmd.output().unwrap();
+    assert_eq!(parsed.status.code(), Some(0));
+    assert!(parsed.stderr.is_empty(), "{}", String::from_utf8_lossy(&parsed.stderr));
+
+    // The unit test checks the 50 ms fallback. Give the real evaluator the
+    // fixture's usual budget so a busy runner has time to print the decision.
+    cmd.args(["--deadline-ms", TEST_DEADLINE_MS]);
     let out = Fixture::feed(cmd, &f.input(&format!("rm -rf {}", "/")));
     assert_eq!(out.status.code(), Some(0));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
