@@ -609,12 +609,15 @@ pub fn global_export_queue_stats(
         .map(|map| {
             map.iter()
                 .map(|(name, queue)| {
+                    let rewrites = queue.journal_rewrite_stats();
                     (
                         name.clone(),
                         crate::telemetry::kinds::host_export::QueueStats {
                             depth: u64::try_from(queue.len()).unwrap_or(u64::MAX),
                             dropped_total: queue.dropped_total(),
                             dropped_by_reason: queue.dropped_by_reason(),
+                            journal_rewrites: rewrites.rewrites,
+                            journal_rewrite_bytes: rewrites.bytes,
                         },
                     )
                 })

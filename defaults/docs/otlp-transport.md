@@ -45,12 +45,32 @@ rejection, in **signal units** — items, not envelopes), `trace_unmappable`
 counted when the batch's fate is decided — acknowledged or permanently
 dropped — never per retry), `queue_overflow` (capacity eviction) and
 `capacity_shrink` (front-trim on reopen). Each lost envelope is counted under
-exactly one reason. The ledger survives daemon restarts; its sum is `host.export`'s
-`dropped_total` and its map is `dropped_by_reason` (see
+exactly one reason. `queue_overflow` is the one reason not written to the
+ledger per event (#16738). The journal header and each appended operation
+carry the cumulative overflow count. On migration the queue takes that count
+from the legacy ledger. Subsequent reads use the journal for overflow and
+the ledger for other reasons. Their sum is `host.export`'s
+`dropped_total` and their joined map is `dropped_by_reason` (see
 [telemetry-schema.md](telemetry-schema.md) § `host.export`). Each flush with
 losses logs one WARNING naming the reasons and counts. A held batch (401/403,
 transient statuses) is never a loss; a kind OTLP deliberately does not send is
 routing, not loss.
+
+**Rolling back a daemon that writes ack records.** An older reader ignores
+acks and can evict a still-pending bulk record behind an already-sent role
+span. Stop the daemon and any standalone writers, and back up each exporter's
+journal with its sibling `.loss.json` file if present. Include queue-path
+overrides. With the newer binary, run the following command for each existing
+journal, substituting its full path.
+
+```sh
+loom-daemon telemetry-queue-rollback /path/to/observability-queue.jsonl
+```
+
+The command writes the absolute overflow count into the legacy ledger,
+then atomically replaces the journal with its capacity header and pending
+envelopes in FIFO order. It can be retried after an interrupted conversion.
+Start the older daemon only after every journal converts successfully.
 
 `observability_export.signal_counts` in daemon JSON status is keyed by
 `log_records`, `metric_data_points`, and, when emitted, `spans`. Each entry has
@@ -58,7 +78,8 @@ routing, not loss.
 Counters are process-lifetime totals. `retry_scheduled` counts attempted items
 left queued after a transient failure — including a held credential refusal —
 not unique records. Queue-capacity drops and transport-level permanent losses
-are the loss ledger's counts, reported through `host.export`. The older
+are counted by the queue journal and the loss ledger, reported through
+`host.export`. The older
 `records_exported` field counts **fully accepted envelopes**; a partially rejected
 group contributes zero because the receiver does not identify the rejected
 individual envelopes. Use signal counters for actual accepted item counts.
