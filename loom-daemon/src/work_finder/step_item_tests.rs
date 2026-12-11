@@ -956,6 +956,87 @@ fn a_human_superseded_park_on_a_held_pr_skips_the_second_review_judge() {
 }
 
 #[test]
+fn a_rearmed_critical_file_hold_leaves_the_released_human_park_on_the_old_head() {
+    use crate::champion_hold::{CRITICAL_FILE_HOLD_REASON, CRITICAL_FILE_RELEASED_MARKER};
+    use crate::park_record::apply::compose_body;
+    use serde_json::json;
+
+    let old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let at = |minute: u8| format!("2026-12-06T00:{minute:02}:00Z");
+    let notice = |sha: &str| {
+        format!(
+        "{CRITICAL_FILE_HOLD_MARKER}\n<!-- champion:hold-state head={sha} -->\n<!-- champion:protected-merge state=waiting head={sha} -->"
+    )
+    };
+    let record = |minute: u8, body: String| {
+        json!({
+            "id": minute, "created_at": at(minute), "body": body,
+            "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+        })
+    };
+    let park = |body: &str, who, minute, reason| {
+        compose_body(body, &[], Some(who), &at(minute), Some(reason))
+            .unwrap_or_else(|| body.to_string())
+    };
+    let initial = park("PR body", "champion", 1, CRITICAL_FILE_HOLD_REASON);
+    let parked = park(&initial, "human", 2, "operator hold");
+    // Re-applying the same Champion reason can leave the original body intact.
+    let rearmed = park(&parked, "champion", 6, CRITICAL_FILE_HOLD_REASON);
+    let records = vec![
+        record(1, notice(old)),
+        record(3, format!("{CRITICAL_FILE_RELEASED_MARKER}\n<!-- champion:hold-state head={old} -->")),
+        record(4, "<!-- loom:pr-lease-released role=judge host=h sweep=step-judge-24-1 step=judge runtime=claude -->".into()),
+        record(5, format!("<!-- loom:verdict-runtime runtime=claude session=step-judge-24-1 -->\n<!-- loom:verdict-sha sha={head} verdict=approved -->")),
+        record(6, notice(head)),
+    ];
+    let policy = crate::comment_trust::TrustPolicy::new(
+        crate::forge_identity::FleetLogins::of(&crate::forge_identity::Roster::default()),
+        None,
+        Vec::new(),
+    );
+    let classify_at_head = |records: Vec<serde_json::Value>, body: &str| {
+        let trusted = TrustedComments::filtered(&policy, records);
+        let markers = PullMarkers::from_trusted(&trusted, "o/r", 24);
+        classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 24,
+                labels: labels(&[APPROVED, "loom:blocked"]),
+                body: Some(body.to_string()),
+                markers,
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        })
+        .remove(0)
+    };
+
+    let released = classify_at_head(records.clone(), &rearmed);
+    assert_eq!(released.step(), Some(Step::Judge));
+    let review = released.second_review.unwrap();
+    assert_eq!(review.head, head);
+    assert_eq!(review.exclude_runtimes, ["claude"]);
+
+    let mut awaiting_champion = records.clone();
+    awaiting_champion.retain(|c| c["id"] != 5);
+    assert_eq!(
+        classify_at_head(awaiting_champion, &rearmed).step(),
+        Some(Step::ChampionHoldReevaluate)
+    );
+
+    // A fresh notice at another head and an outsider's release cannot lift a person's park.
+    let mut unreleased = records.clone();
+    unreleased[1]["user"] = json!({"login": "outsider", "type": "User"});
+    assert_eq!(
+        classify_at_head(unreleased, &parked).verdict,
+        Verdict::Pass(PassReason::Blocked)
+    );
+
+    let current = park(&rearmed, "human", 7, "waiting on operator sign-off");
+    assert_eq!(classify_at_head(records, &current).verdict, Verdict::Pass(PassReason::Blocked));
+}
+
+#[test]
 fn ratification_keys_do_not_intercept_a_second_review_for_a_merge_risk_hold() {
     use crate::champion_hold::ratification::{review_stamp, trusted_key_status, HOLD_MARKER};
 

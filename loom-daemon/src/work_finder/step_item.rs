@@ -106,10 +106,9 @@
 //!   a dependency record keeps the hold's kind: fail closed.
 //! - **A superseded hold.** A reason-only park record newer than the
 //!   Champion hold in the PR body — an operator's `by=human` park over a
-//!   held PR — is the current hold, so the held-approval rows and the
-//!   authorized Doctor repair are off until a person lifts it
-//!   ([`crate::champion_hold::superseding_park`], #17037, #17365): the row
-//!   passes `blocked`. The hold alone keeps its row.
+//!   held PR — makes the held approval and the Doctor repair pass `blocked`.
+//!   A trusted release acknowledgement followed by a re-armed critical-file
+//!   hold retires parks dated before the release (#17037, #17365).
 //! - **Triage.** An unlabelled PR (hand-opened, or a role stopped before
 //!   labelling it) is Champion's, not Judge's (#12499): Champion adds
 //!   `loom:review-requested`, or blocks it with a reason, or asks the
@@ -315,6 +314,9 @@ pub struct PullMarkers {
     /// A Champion hold stands ([`crate::champion_hold::standing_hold`]).
     #[serde(default)]
     pub champion_hold: bool,
+    /// Latest trusted critical-file acknowledgement of the operator removing `loom:blocked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_release_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Champion must inspect a legacy hold or retry its same-head safeguards.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry_protected: bool,
@@ -963,8 +965,10 @@ fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
     }
     if super::is_blocked_hold(labels) {
         let hold = pr.markers.champion_hold;
-        let superseded =
-            crate::champion_hold::superseding_park(pr.body.as_deref().unwrap_or_default());
+        let superseded = crate::champion_hold::superseding_park_since(
+            pr.body.as_deref().unwrap_or_default(),
+            pr.markers.blocked_release_at,
+        );
         if hold && has(labels, APPROVED) && !changes_requested && !superseded {
             // #16709: a protected PR one runtime short of its two-runtime
             // proof gets the independent second Judge first; once that
@@ -1316,6 +1320,7 @@ impl PullMarkers {
         let doctor_cycle_capped = champion_hold::doctor_cycle_capped(bodies) || stopped;
         Self {
             champion_hold: standing.is_some(),
+            blocked_release_at: champion_hold::blocked_release_at(trusted.records()),
             retry_protected: protected != ProtectedHold::Bound && !doctor_cycle_capped,
             doctor_cycle_capped,
             thrash_record_due: thrash.thrash.filter(|_| record_due),

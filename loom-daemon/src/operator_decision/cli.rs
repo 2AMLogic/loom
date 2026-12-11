@@ -758,9 +758,12 @@ impl GhForge {
 
     /// Bodies of the issue's comments from trusted authors only (#9548).
     fn trusted_comment_bodies(&self, issue: u64) -> Result<Vec<String>, String> {
+        Ok(crate::comment_trust::records::bodies(&self.trusted_comments(issue)?))
+    }
+
+    pub(crate) fn trusted_comments(&self, issue: u64) -> Result<Vec<serde_json::Value>, String> {
         let policy = crate::comment_trust::TrustPolicy::for_root(&self.repo_root);
-        let comments = self.issue_comments(issue)?;
-        Ok(crate::comment_trust::records::bodies(&policy.filter(comments)))
+        Ok(policy.filter(self.issue_comments(issue)?))
     }
 
     fn issue_comments(&self, issue: u64) -> Result<Vec<serde_json::Value>, String> {
