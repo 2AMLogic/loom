@@ -12417,8 +12417,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
-        sw_depth = 0; sw_pending = 0; pd_depth = 0   # #12082 subshell / pushd stacks
-        pd_poisoned = 0; pd_form = ""                # #16955 counted popd / its shape
+        sw_depth = 0; sw_pending = 0; pd_top = 0   # #12082 subshell / pushd stacks
+        pd_poisoned = 0; pd_form = ""              # #16955 counted popd / its shape
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -12522,6 +12522,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # (the main checkout) and was denied although it lands in /tmp/x.
             #   * A subshell `(` saves curcwd on a stack and its matching `)`
             #     restores it, because a cd inside a subshell never leaks out.
+            #     Save the directory stack with the cwd (#17038). Each pushd
+            #     creates an immutable entry linked to the previous top, so
+            #     restoring the saved top restores every parent entry even
+            #     when the subshell popped entries and pushed new ones.
             #     Restoring on an unmatched `)` can only RESTORE the pre-group
             #     cwd, so a miscount errs toward more denials, not fewer.
             #   * A brace group `{ ` runs in the current shell, so it is only
@@ -12529,7 +12533,12 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # Quoted spans are blanked before counting parens so a `(` or `)`
             # inside a string can neither open nor close a group.
             if (sw_pending > 0) {
-                while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; sw_depth--; sw_pending-- }
+                while (sw_pending > 0 && sw_depth > 0) {
+                    curcwd = sw_stack[sw_depth]
+                    pd_top = sw_pd_top[sw_depth]
+                    sw_depth--
+                    sw_pending--
+                }
                 sw_pending = 0
             }
             # The two strips repeat (#17077): qsplit() cuts on `;`, `&`, `|`
@@ -12546,6 +12555,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                     sw_depth++
                     sw_stack[sw_depth] = curcwd
+                    sw_pd_top[sw_depth] = pd_top
                     sub(/^\([ \t]*/, "", seg)
                 }
                 if (contseg[i] || testseg[i]) break
@@ -12660,7 +12670,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     # `popd -n` never changes directory, so the cwd tracked
                     # (or re-established by an absolute cd) stays valid even
                     # when the stack is no longer trusted.
-                    if (!pd_poisoned && pd_depth > 0) pd_depth--
+                    if (!pd_poisoned && pd_top > 0) pd_top = pd_prev[pd_top]
                 } else if (pd_form == "other") {
                     # A counted popd may have removed ANY stack entry, so the
                     # tracked stack is as unknown as the cwd: a later bare
@@ -12671,8 +12681,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     pend_unknown = 1
                 } else if (pd_poisoned) {
                     pend_unknown = 1
-                } else if (pd_depth > 0) {
-                    curcwd = pd_stack[pd_depth]; pd_depth--
+                } else if (pd_top > 0) {
+                    curcwd = pd_cwd[pd_top]
+                    pd_top = pd_prev[pd_top]
                 }
                 continue
             }
@@ -12686,7 +12697,13 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # (this segment own redirections open in the old cwd).
             if (cdk == "cd" || (!testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
                 emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
-                if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
+                if (toks[1] == "pushd") {
+                    # Each segment is visited once, so i is a fresh entry.
+                    pd_cwd[i] = curcwd
+                    pd_prev[i] = pd_top
+                    pd_top = i
+                    cdtok = toks[2]
+                }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
                     # ITSELF (#7294, mirrors parse_force_ops'"'"' identical
