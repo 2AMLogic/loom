@@ -355,7 +355,7 @@ fn a_bound_approval_one_runtime_short_asks_for_a_second_review() {
     let first = verdict(10, HEAD, "approved", Some("claude"), "step-judge-7-100");
     let cs = dispatched(std::slice::from_ref(&first));
     assert_eq!(
-        second_review_wanted(&cs),
+        second_review_wanted(&cs, HEAD),
         Some(SecondReview {
             head: HEAD.into(),
             exclude_runtimes: vec!["claude".into()]
@@ -366,20 +366,27 @@ fn a_bound_approval_one_runtime_short_asks_for_a_second_review() {
         first.clone(),
         verdict(20, HEAD, "approved", Some("codex"), "step-judge-7-200"),
     ]);
-    assert_eq!(second_review_wanted(&cs), None);
+    assert_eq!(second_review_wanted(&cs, HEAD), None);
     // The newest verdict is a rejection: the Doctor's turn, not a Judge's.
     let cs = dispatched(&[
         first.clone(),
         verdict(20, HEAD, "changes-requested", Some("codex"), "step-judge-7-200"),
     ]);
-    assert_eq!(second_review_wanted(&cs), None);
-    // An unbound (attended, legacy) approval asks for nothing.
-    assert_eq!(second_review_wanted(std::slice::from_ref(&first)), None);
-    assert_eq!(second_review_wanted(&[verdict(10, HEAD, "approved", None, "")]), None);
+    assert_eq!(second_review_wanted(&cs, HEAD), None);
+    // A legacy approval needs its first bound review; any runtime can supply it.
+    for unbound in [&first, &verdict(10, HEAD, "approved", None, "")] {
+        assert_eq!(
+            second_review_wanted(std::slice::from_ref(unbound), HEAD),
+            Some(SecondReview {
+                head: HEAD.into(),
+                exclude_runtimes: vec![]
+            })
+        );
+    }
     // The newest approval is of a newer head: asked about that head.
     let cs = dispatched(&[
         verdict(5, OLD, "approved", Some("codex"), "step-judge-7-50"),
         first,
     ]);
-    assert_eq!(second_review_wanted(&cs).map(|r| r.head), Some(HEAD.to_string()));
+    assert_eq!(second_review_wanted(&cs, HEAD).map(|r| r.head), Some(HEAD.to_string()));
 }

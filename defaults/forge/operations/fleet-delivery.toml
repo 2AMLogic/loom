@@ -358,41 +358,6 @@ kind = "script"
 path = "defaults/scripts/lib/source-remote.sh"
 
 [[operation]]
-id = "repo.list-for-owner"
-group = "repository-discovery-creation"
-summary = "List an org's or user's repositories for CI telemetry and fleet onboarding."
-profile = "fleet-bootstrap"
-disposition = "required"
-class = "read"
-inputs = ["owner", "owner_type"]
-outputs = ["full_name", "archived", "default_branch"]
-required_fields = ["full_name"]
-actor = "daemon"
-permissions = ["metadata:read"]
-pagination = "complete-required"
-consistency = "eventual"
-idempotency = "idempotent"
-retry = "backoff-safe"
-version_support = { github = "0", gitea = "1.24" }
-test_id = "forge-probe::fleet-delivery::repo-list-for-owner"
-test_status = "declared"
-owner = "daemon-ci-telemetry"
-risk = "normal"
-github = { commands = [], routes = [
-  "GET users/{owner}/repos",
-  "GET orgs/{owner}/repos",
-] }
-platform_support = "documented"
-adapter_coverage = "partial"
-caller_integration = "partial"
-unknowns = [
-  "an org vs user owner needs different routes on GitHub; a provider that unifies them (or does not distinguish orgs) changes the discovery call",
-]
-[[operation.callers]]
-kind = "rust"
-path = "loom-daemon/src/ci_telemetry/owners.rs"
-
-[[operation]]
 id = "repo.list-for-installation"
 group = "repository-discovery-creation"
 summary = "List every repository a credential's App installation reaches, with its id and visibility."
@@ -623,7 +588,7 @@ retry = "backoff-safe"
 version_support = { github = "0", gitea = "1.24" }
 test_id = "forge-probe::fleet-delivery::ci-run-logs-and-artifacts"
 test_status = "declared"
-owner = "daemon-ci-telemetry"
+owner = "repo-tooling"
 risk = "normal"
 github = { commands = [
   "gh run view --log-failed",
@@ -635,14 +600,11 @@ github = { commands = [
 platform_support = "unknown"
 adapter_coverage = "partial"
 caller_integration = "partial"
-exclusion_reason = "Log and artifact retrieval improves CI diagnosis (ci_telemetry, Doctor's failure reading) but no lifecycle decision blocks on it: the pass/fail verdict comes from `ci.check-runs-for-sha`."
+exclusion_reason = "Log and artifact retrieval improves CI diagnosis (Doctor's failure reading) but no lifecycle decision blocks on it: the pass/fail verdict comes from `ci.check-runs-for-sha`."
 preflight = "warn-and-disable"
 unknowns = [
   "log retention and whether a failed job's log is reachable after the run expires",
 ]
-[[operation.callers]]
-kind = "rust"
-path = "loom-daemon/src/ci_telemetry/logs.rs"
 [[operation.callers]]
 kind = "script"
 path = "scripts/version-bump-notify-failure.sh"
@@ -666,7 +628,7 @@ retry = "no-auto-retry"
 version_support = { github = "0", gitea = "1.24" }
 test_id = "forge-probe::fleet-delivery::ci-rerun"
 test_status = "declared"
-owner = "daemon-ci-telemetry"
+owner = "daemon-forge"
 risk = "normal"
 github = { commands = [
   "gh run rerun",
@@ -864,4 +826,4 @@ unknowns = []
 notes = "Lists NAMES only. A secret value must never appear in evidence, a log, or an issue/PR body."
 [[operation.callers]]
 kind = "role-prompt"
-path = "defaults/.claude/commands/loom/judge.md"
+path = "defaults/.claude/commands/loom/judge-evaluation.md"

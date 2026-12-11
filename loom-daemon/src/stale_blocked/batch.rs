@@ -1157,8 +1157,7 @@ fn owner_name(slug: &str) -> Option<(&str, &str)> {
 }
 
 /// One aliased query (`i<N>: issue(number: N)`), with `gh`'s own
-/// `closedByPullRequestsReferences` arguments. Modelled on
-/// `ci_telemetry::story::closing_refs_query`, which asks the mirror relation.
+/// `closedByPullRequestsReferences` arguments, asking the mirror relation.
 #[must_use]
 pub fn closing_refs_query(owner: &str, name: &str, issues: &[u32]) -> String {
     let fields: String = issues

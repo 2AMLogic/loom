@@ -136,7 +136,15 @@ pub fn forwarded_env_pairs_from(text: &str) -> Vec<(String, String)> {
 #[must_use]
 pub fn is_session_scoped_env_key(key: &str) -> bool {
     key.starts_with("LOOM_SWEEP_")
-        || matches!(key, "LOOM_TERMINAL_ID" | "LOOM_ROLE" | "LOOM_RUNTIME")
+        || matches!(
+            key,
+            "LOOM_TERMINAL_ID"
+                | "LOOM_ROLE"
+                | "LOOM_RUNTIME"
+                | crate::launch_env::STEP_STARTED_UTC_ENV
+                | crate::launch_env::STEP_TIMEOUT_SECS_ENV
+                | crate::launch_env::STEP_DEADLINE_UTC_ENV
+        )
 }
 
 #[cfg(test)]
@@ -229,10 +237,20 @@ mod tests {
             "LOOM_TERMINAL_ID",
             "LOOM_ROLE",
             "LOOM_RUNTIME",
+            "LOOM_STEP_STARTED_UTC",
+            "LOOM_STEP_TIMEOUT_SECS",
+            "LOOM_STEP_DEADLINE_UTC",
         ] {
             assert!(is_session_scoped_env_key(k), "{k}");
         }
-        for k in ["LOOM_SWEEP", "LOOM_ROLES", "LOOM_WORK_FINDER", "GH_TOKEN"] {
+        for k in [
+            "LOOM_SWEEP",
+            "LOOM_ROLES",
+            "LOOM_WORK_FINDER",
+            "GH_TOKEN",
+            "LOOM_STEP_SESSION_RESUME",
+            "LOOM_STEP_LOG_REQUIRE_ARCHIVE",
+        ] {
             assert!(!is_session_scoped_env_key(k), "{k}");
         }
     }

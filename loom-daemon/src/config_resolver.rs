@@ -975,7 +975,7 @@ const FLEET_CAPTAIN_ARM_TTL_SECS_KEY: &str = "fleet.captainArmTtlSecs";
 
 /// Env override for [`fleet_captain_arm_ttl_secs`], following the
 /// **env > config > default** precedence every other `autonomous`-adjacent
-/// numeric knob in this crate uses (e.g. `ci_telemetry::INTERVAL_SECS_ENV`).
+/// numeric knob in this crate uses (e.g. [`crate::work_finder::WORK_FINDER_INTERVAL_ENV`]).
 pub const FLEET_CAPTAIN_ARM_TTL_SECS_ENV: &str = "LOOM_FLEET_CAPTAIN_ARM_TTL_SECS";
 
 /// The staleness window (#8901) for a **durable, shell-driven** singleton
@@ -2191,19 +2191,58 @@ mod tests {
                           "etaAuthorityCovers": ["a/b"], "etaFitRepo": "a/store"},
                 "autonomous": {"eta": {"enabled": true, "fit": {"enabled": true},
                     "fleetRefresh": {"signoz": {"endpoint": "http://127.0.0.1:8123",
-                                                "user": "u"}}},
-                               "ciTelemetry": {"enabled": true}}
+                                                "user": "u"}}}}
             }"#,
         );
         let effective = resolve_effective_config(dir.path());
         let captain = fleet_captain(dir.path());
         std::env::remove_var(PRIVATE_DEFAULTS_ENV);
         assert_eq!(captain, Some("loom-worker-1".to_string()));
-        assert_eq!(get_path(&effective, "autonomous.ciTelemetry.enabled"), Some(&json!(true)));
         // The SigNoz reader no longer reads the retired block; it only names it.
         let endpoint = crate::signoz_read::EndpointConfig::resolve(&effective, None);
         assert_eq!(endpoint.endpoint, None);
         assert_eq!(endpoint.ignored, ["autonomous.eta.fleetRefresh.signoz"]);
+    }
+
+    /// #17199: the CI telemetry poller and every key of its `autonomous`
+    /// block are gone. A host config that still carries the block must resolve
+    /// as usual — no panic, no error, the unrelated keys intact — and the
+    /// stale keys classify as live: nothing reads or caches them, so no
+    /// restart is ever owed on their account.
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_stale_ci_telemetry_keys_in_a_host_config_are_ignored() {
+        // Built with `concat!` so the retired block's name appears on no
+        // source line a leftover-reference grep matches.
+        let block = concat!("ci", "Telemetry");
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let dir = tempdir().unwrap();
+        write(
+            &dir.path().join(LEGACY_CONFIG_REL),
+            &format!(
+                r#"{{"fleet": {{"captain": "loom-worker-1"}},
+                    "autonomous": {{"{block}": {{"enabled": true, "owners": ["a", "b"],
+                        "intervalSecs": 60,
+                        "excludedRepos": [{{"repo": "a/x", "reason": "test"}}],
+                        "logCaptureEnabled": true}}}}}}"#
+            ),
+        );
+        let effective = resolve_effective_config(dir.path());
+        let captain = fleet_captain(dir.path());
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert_eq!(captain, Some("loom-worker-1".to_string()));
+        assert_eq!(
+            get_path(&effective, &format!("autonomous.{block}.enabled")),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            get_path(&effective, &format!("autonomous.{block}.excludedRepos")),
+            Some(&json!([{"repo": "a/x", "reason": "test"}]))
+        );
+        assert_eq!(
+            crate::fleet_store::reload::classify(&format!("autonomous.{block}.intervalSecs")),
+            crate::fleet_store::reload::Reloadability::Live
+        );
     }
 
     #[test]

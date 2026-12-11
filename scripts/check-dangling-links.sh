@@ -82,6 +82,15 @@
 #   they are naturally out of scope here too (their real files live under
 #   `defaults/`, covered structurally above where applicable).
 #
+# Second check (#17340): split-prompt function cross-check. A role core
+# `defaults/.claude/commands/loom/<role>.md` whose code blocks call a shell
+# function that is defined ONLY in a sibling `<role>-*.md` fails at run time
+# with `<fn>: not found` (judge.md step 4 called `spec_reconcile`, defined only
+# in judge-reference.md). A sibling-defined function the core calls is flagged
+# unless the core defines it too, or carries a `# external-fn: <fn> - <trigger>`
+# comment naming the exceptional-state trigger and the explicit load
+# instruction at the call site.
+#
 # Usage:
 #   check-dangling-links.sh [ROOT]
 #     ROOT  Repository root to scan. Defaults to `git rev-parse
@@ -466,6 +475,63 @@ EOF
   return 0
 }
 
+# --- Split-prompt function cross-check (#17340) --------------------------------
+# check_core_function_defs ROOT: for each `<dir>/<role>.md` with siblings
+# `<dir>/<role>-*.md` under defaults/.claude/commands/loom, flag a function
+# defined (`name() {` at line start) only in a sibling yet called in the core's
+# fenced code with no core definition and no `# external-fn: <name>` marker.
+check_core_function_defs() {
+  local root="$1" dir core base sib name rc=0 defs_sib calls
+  dir="$root/defaults/.claude/commands/loom"
+  [[ -d "$dir" ]] || return 0
+  for core in "$dir"/*.md; do
+    base="${core%.md}"
+    [[ "${core##*/}" == *-*.md ]] && continue
+    for sib in "$base"-*.md; do
+      [[ -f "$sib" ]] || continue
+      defs_sib="$(grep -oE '^[a-z_][a-z0-9_]*\(\) \{$' "$sib" | sed 's/() {$//' || true)"
+      while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        grep -qE "^${name}\(\) \{\$" "$core" && continue
+        grep -qE "^# external-fn: ${name}( |\$)" "$core" && continue
+        # a call = the name at a command position inside a fenced block
+        calls="$(awk -v n="$name" '
+          /^```/ { f = !f; next }
+          f && $0 ~ "(^|[ |;(\"$])" n "([ ;)\"]|$)" && $0 !~ /^[[:space:]]*#/ { print FNR }
+        ' "$core" | head -1)"
+        if [[ -n "$calls" ]]; then
+          echo "${core#"$root"/}:${calls}: calls \`${name}\`, defined only in ${sib#"$root"/} — define it in the core or add a \`# external-fn: ${name} - <trigger>\` load instruction" >&2
+          rc=1
+        fi
+      done <<<"$defs_sib"
+    done
+  done
+  return "$rc"
+}
+
+run_self_test_core_function_defs() {
+  local tmp rc=0 d
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' RETURN
+  # A dashed directory in the ROOT path must not make the core look like a sibling.
+  d="$tmp/dashed-root/defaults/.claude/commands/loom"
+  mkdir -p "$d"
+  printf '%s\n' '# core' '```bash' 'echo x | helper_fn' '```' >"$d/r.md"
+  printf '%s\n' '# sib' '```bash' 'helper_fn() {' '  :' '}' '```' >"$d/r-reference.md"
+  echo "check-dangling-links --self-test (function cross-check): asserting a sibling-only function called by the core is flagged..."
+  if check_core_function_defs "$tmp/dashed-root" 2>/dev/null; then
+    echo "  FAIL: sibling-only call was not flagged" >&2; rc=1
+  fi
+  printf '%s\n' '# core' '```bash' '# external-fn: helper_fn - only on trigger X; load r-reference.md first' 'echo x | helper_fn' '```' >"$d/r.md"
+  echo "check-dangling-links --self-test (function cross-check): asserting an external-fn marker is accepted..."
+  check_core_function_defs "$tmp/dashed-root" 2>/dev/null || { echo "  FAIL: marked call was flagged" >&2; rc=1; }
+  printf '%s\n' '# core' '```bash' 'helper_fn() {' '  :' '}' 'echo x | helper_fn' '```' >"$d/r.md"
+  echo "check-dangling-links --self-test (function cross-check): asserting a core-defined function is accepted..."
+  check_core_function_defs "$tmp/dashed-root" 2>/dev/null || { echo "  FAIL: core-defined call was flagged" >&2; rc=1; }
+  if [[ "$rc" -eq 0 ]]; then echo "check-dangling-links --self-test (function cross-check): OK."; else echo "check-dangling-links --self-test (function cross-check): FAIL." >&2; fi
+  return "$rc"
+}
+
 # --- Entry point -------------------------------------------------------------
 if [[ "${1:-}" == "--self-test" ]]; then
   self_test_status=0
@@ -474,6 +540,8 @@ if [[ "${1:-}" == "--self-test" ]]; then
   run_self_test_installed_destination_mode || self_test_status=1
   echo ""
   run_self_test_percent_encoded_space || self_test_status=1
+  echo ""
+  run_self_test_core_function_defs || self_test_status=1
   exit "$self_test_status"
 fi
 
@@ -537,6 +605,8 @@ while IFS= read -r -d '' relfile; do
   files_checked=$((files_checked + 1))
   check_file "$ROOT" "$relfile" || overall_fail=1
 done < <(cd "$ROOT" && git ls-files -z -- '*.md')
+
+check_core_function_defs "$ROOT" || overall_fail=1
 
 if [[ "$overall_fail" -ne 0 ]]; then
   {
