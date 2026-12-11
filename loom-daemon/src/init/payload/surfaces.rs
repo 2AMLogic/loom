@@ -30,7 +30,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use super::super::scaffolding::install_agent_skills_where;
+use super::super::scaffolding::{generate_optional_agent_skills, install_agent_skills_where};
 use super::super::templates::{render_dotloom_guide, LoomMetadata};
 use super::super::{update_gitignore_in, InitReport};
 use super::labels_block;
@@ -529,10 +529,8 @@ fn stage_skills(
     shipped: &mut BTreeSet<String>,
     skipped: &mut Vec<Skipped>,
 ) -> Result<(), String> {
-    // A payload whose skills cannot be generated says nothing about which
-    // skills exist, so nothing is written and (above all) nothing is removed.
-    let Ok(skills) = agent_skills::generate_all(defaults) else {
-        log::debug!("resync: the payload generates no agent skills; {SKILLS_DIR} is left as is");
+    // Without the optional surface the payload cannot say what to retire.
+    let Some(skills) = generate_optional_agent_skills(defaults)? else {
         return Ok(());
     };
     let mut report = InitReport::default();
@@ -551,7 +549,7 @@ fn stage_skills(
         }
         odd.is_none()
     };
-    install_agent_skills_where(defaults, stage, &mut report, &mut usable)?;
+    install_agent_skills_where(defaults, stage, &skills, &mut report, &mut usable)?;
     shipped.extend(report.added.into_iter().chain(report.updated));
 
     let generated: BTreeSet<String> = skills.iter().map(|s| format!("loom-{}", s.name)).collect();

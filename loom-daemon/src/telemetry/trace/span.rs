@@ -41,8 +41,9 @@ pub enum SpanName {
     /// [`Self::CiJob`] span. Built from the JUnit XML
     /// `.config/nextest.toml`'s `ci` profile writes and `ci.yml` uploads —
     /// the only surface that carries per-test durations out of a finished
-    /// runner. Emitted for the leg's slow tail only, never one span per test;
-    /// see `ci_telemetry::nextest`.
+    /// runner. Emitted for the leg's slow tail only, never one span per test.
+    /// Retired with the CI telemetry poller (#17199): no in-repo producer
+    /// emits it; the variant stays so older journals still deserialize.
     #[serde(rename = "loom.ci.test")]
     CiTest,
     /// One work-finder tick (Issue #8860) — its own root trace per tick.
@@ -124,6 +125,12 @@ pub enum SpanName {
     /// its paths or the guard's reason text.
     #[serde(rename = "guard.verdict")]
     GuardVerdict,
+    /// The Rust guard's verdict on one Bash call, evaluated in shadow beside
+    /// the enforcing bash guard (epic #17177): recorded only when the Rust
+    /// guard would act, could not fully read the command, or disagrees with
+    /// bash. Never the command, its paths or a reason text.
+    #[serde(rename = "guard.shadow")]
+    GuardShadow,
     /// One host-side run of `buildGate.command` (Issue #11690): pre-flight's
     /// fast tier or the main-health gate. Stage, tier, outcome, duration and
     /// attempt only — never the command or its output.
@@ -189,6 +196,18 @@ pub enum SpanName {
     /// `closed_duplicate`) and the repo-level item.
     #[serde(rename = "review_lane.park")]
     ReviewLanePark,
+    /// One cap record the gather posted on a held PR at the multi-reviewer
+    /// thrash bound (Issue #17167): an instant span, its own root, naming the
+    /// repo and PR, the streak's length, the reviewers blocking it and each
+    /// reviewer's blocked-head count.
+    #[serde(rename = "review_thrash.park")]
+    ReviewThrashPark,
+    /// One head of a streak a `review_thrash.park` span records (Issue
+    /// #17167): an instant span, its own root, naming the repo, PR and head,
+    /// its place in the streak, the reviewers blocking it and each reviewer's
+    /// count there.
+    #[serde(rename = "review_thrash.head")]
+    ReviewThrashHead,
 }
 
 impl SpanName {
@@ -223,6 +242,7 @@ impl SpanName {
             Self::EgressRequest => "loom.egress.request",
             Self::GuardCargoTargetDirDenied => "guard.cargo_target_dir.denied",
             Self::GuardVerdict => "guard.verdict",
+            Self::GuardShadow => "guard.shadow",
             Self::BuildGateRun => "build_gate.run",
             Self::MainRedAutofile => "main_red.autofile",
             Self::FleetDispatchCall => "loom.fleet_dispatch.call",
@@ -236,6 +256,8 @@ impl SpanName {
             Self::RatificationLaneKey => "ratification_lane.key",
             Self::RatificationLanePostFailed => "ratification_lane.post_failed",
             Self::ReviewLanePark => "review_lane.park",
+            Self::ReviewThrashPark => "review_thrash.park",
+            Self::ReviewThrashHead => "review_thrash.head",
         }
     }
 }

@@ -145,12 +145,18 @@ pub(crate) fn apply_in_steps(
 }
 
 /// The fleet route of an [`Edit`] (loom#14464): the whole edit is one scoped
-/// broker operation on `repo`'s issue or PR `number`, and the result is the
+/// broker operation on `repo`'s issue `number`, and the result is the
 /// broker's read-back. An edit that changes nothing sends nothing. An edit the
 /// operation cannot carry — a label outside `loom:` — is refused here, before
 /// the broker is contacted; the broker checks the repository, the target and
 /// the body's marker scope itself before its first mutation. Nothing here
 /// ever falls back to a local `gh` write.
+///
+/// A marker edit the broker could not finish is the one failure after which
+/// something may be on the issue: its answer names the steps it confirmed,
+/// and those label writes are journalled as the step-by-step route journals
+/// each label as it lands ([`apply_in_steps`]), so the role journal never
+/// omits a write the broker confirmed.
 fn edit_through_broker<T: Transport>(
     broker: &Broker<T>,
     repo: &str,
@@ -172,7 +178,12 @@ fn edit_through_broker<T: Transport>(
     }
     let outcome = broker
         .apply_marker_edit(repo, number, edit.body.as_deref(), &edit.add, &edit.remove)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            if let Some(applied) = e.applied() {
+                record_labels(number, applied.labels_added.clone(), applied.labels_removed.clone());
+            }
+            e.to_string()
+        })?;
     // A replay is the recorded result of an earlier call: this one wrote nothing.
     if !outcome.replayed {
         record_labels(number, outcome.labels_added.clone(), outcome.labels_removed.clone());
@@ -211,6 +222,35 @@ pub trait Forge {
             edit,
         )
     }
+    /// Whether `issue` carries a trusted `loom:premise-check` record whose
+    /// latest marker declares `deliberate=yes reversal=yes` (#17347). The
+    /// default checks `state.body` alone with **no trust check**, so it is for
+    /// in-memory fakes only; a real forge must apply `TrustPolicy`.
+    ///
+    /// # Errors
+    ///
+    /// The premise record could not be read. Callers must treat that as
+    /// "unknown", never as "not a reversal" (fail closed).
+    fn deliberate_reversal(&mut self, _issue: u64, state: &IssueState) -> Result<bool, String> {
+        has_deliberate_reversal_premise(&[state.body.as_str()])
+    }
+}
+
+/// Whether the latest `loom:premise-check` marker across `chunks` (oldest
+/// first: trusted body, then trusted comments) parses as
+/// `deliberate=yes reversal=yes` (#17347).
+///
+/// # Errors
+///
+/// The latest marker is malformed: that is "unknown", never "not a reversal",
+/// matching the premise gate's own `RECORD_MALFORMED` handling.
+pub fn has_deliberate_reversal_premise(chunks: &[&str]) -> Result<bool, String> {
+    let Some(chunk) = crate::premise_check::record::last_chunk_with_marker(chunks) else {
+        return Ok(false);
+    };
+    crate::premise_check::record::parse(chunk)
+        .map(|rec| rec.deliberate && rec.reversal)
+        .map_err(|why| format!("latest loom:premise-check record is malformed: {why}"))
 }
 
 /// Where `apply` writes.
@@ -262,6 +302,9 @@ pub fn validate_cmd(input: &str, out: &mut dyn Write, err: &mut dyn Write) -> i3
             let _ = writeln!(out, "VALID=true");
             let _ = writeln!(out, "OPTIONS={}", d.options.len());
             let _ = writeln!(out, "RECOMMENDED={}", d.recommended.unwrap_or_default());
+            if d.reversal == Some(true) {
+                let _ = writeln!(out, "REVERSAL=true");
+            }
             exit::OK
         }
         Err(code) => {
@@ -299,7 +342,7 @@ pub fn apply(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let d = match check(input, err) {
+    let mut d = match check(input, err) {
         Ok(d) => d,
         Err(code) => return code,
     };
@@ -341,6 +384,38 @@ pub fn apply(
                     return exit::FORGE;
                 }
             };
+            let reversal_premise = if d.reversal == Some(true) {
+                false
+            } else {
+                match forge.deliberate_reversal(issue, &state) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = writeln!(
+                            err,
+                            "operator-decision: could not read the premise record on issue \
+                             #{issue}: {e}; nothing was changed"
+                        );
+                        return exit::FORGE;
+                    }
+                }
+            };
+            if reversal_premise {
+                if d.reversal == Some(false) {
+                    let _ = writeln!(
+                        err,
+                        "operator-decision: REFUSED - issue #{issue} carries a deliberate=yes \
+                         reversal=yes premise record, so `reversal` cannot be false; nothing was \
+                         changed"
+                    );
+                    let _ = writeln!(
+                        err,
+                        "REASON=reversal_mismatch: issue carries a deliberate=yes reversal=yes \
+                         premise record"
+                    );
+                    return exit::REFUSED;
+                }
+                d.reversal = Some(true);
+            }
             let body = compose_body(&state.body, &d);
             let has = |l: &str| state.labels.iter().any(|x| x == l);
             let add: Vec<String> = wanted.iter().filter(|l| !has(l)).cloned().collect();
@@ -477,6 +552,13 @@ pub struct GhForge {
     /// off it, and for a fleet invocation that only previews. Never printed —
     /// it carries the caller key.
     broker: Option<Broker>,
+    /// On `resolve`, whether the operator explicitly selected the pinned repo.
+    /// Other commands use their ordinary scope gate.
+    resolve_repo_explicit: Option<bool>,
+    /// `(issue, body_trusted, comment_count)` from the latest `Forge::view`
+    /// call, reused by `Forge::deliberate_reversal` to avoid a second issue GET
+    /// and skip comment listing when `comment_count == 0` (#17347).
+    last_view_meta: Option<(u64, bool, u64)>,
 }
 
 /// Writer available to the shared park and decision handlers. Session and
@@ -556,12 +638,18 @@ fn scope_verdict(
     root: &std::path::Path,
     repo: Option<&str>,
     gh: Option<&std::path::Path>,
+    resolve_repo_explicit: Option<bool>,
     what: &str,
 ) -> crate::write_scope::Verdict {
     match (gh, repo.map(str::trim).filter(|r| !r.is_empty())) {
         (Some(gh), Some(r)) => crate::write_scope::repo_writable_with_at(root, r, gh, what),
         (Some(gh), None) => crate::write_scope::root_writable_with_at(root, gh, what),
-        (None, _) => crate::write_scope::may_write_from_at(root, repo, what),
+        (None, _) => match resolve_repo_explicit {
+            Some(explicit) => {
+                crate::write_scope::may_write_resolve_from_at(root, repo, explicit, what)
+            }
+            None => crate::write_scope::may_write_from_at(root, repo, what),
+        },
     }
 }
 
@@ -576,6 +664,8 @@ impl GhForge {
             call_site: "operator_decision.forge",
             fleet: false,
             broker: None,
+            resolve_repo_explicit: None,
+            last_view_meta: None,
         }
     }
 
@@ -584,6 +674,13 @@ impl GhForge {
     #[must_use]
     pub fn with_call_site(mut self, what: &'static str) -> Self {
         self.call_site = what;
+        self
+    }
+
+    /// Bind an attended resolution's repo selection to the scope check (#17347).
+    #[must_use]
+    pub(crate) fn with_resolve_repo_selection(mut self, explicit: bool) -> Self {
+        self.resolve_repo_explicit = Some(explicit);
         self
     }
 
@@ -601,12 +698,15 @@ impl GhForge {
         }
         let (root, repo) = (&self.repo_root, self.repo.as_deref());
         let gh = self.root_credential_gh.as_deref();
+        let resolve_repo_explicit = self.resolve_repo_explicit;
         let what = self.call_site;
         self.write_ok
-            .get_or_insert_with(|| match scope_verdict(root, repo, gh, what) {
-                crate::write_scope::Verdict::Allow(_) => Ok(()),
-                crate::write_scope::Verdict::Deny(why) => {
-                    Err(format!("refusing the write (#9548): {why}"))
+            .get_or_insert_with(|| {
+                match scope_verdict(root, repo, gh, resolve_repo_explicit, what) {
+                    crate::write_scope::Verdict::Allow(_) => Ok(()),
+                    crate::write_scope::Verdict::Deny(why) => {
+                        Err(format!("refusing the write (#9548): {why}"))
+                    }
                 }
             })
             .clone()
@@ -654,6 +754,23 @@ impl GhForge {
     fn issue_path(&self, issue: u64) -> String {
         let slug = self.repo.as_deref().unwrap_or("{owner}/{repo}");
         format!("repos/{slug}/issues/{issue}")
+    }
+
+    /// Bodies of the issue's comments from trusted authors only (#9548).
+    fn trusted_comment_bodies(&self, issue: u64) -> Result<Vec<String>, String> {
+        let policy = crate::comment_trust::TrustPolicy::for_root(&self.repo_root);
+        let comments = self.issue_comments(issue)?;
+        Ok(crate::comment_trust::records::bodies(&policy.filter(comments)))
+    }
+
+    fn issue_comments(&self, issue: u64) -> Result<Vec<serde_json::Value>, String> {
+        let path = format!("{}/comments", self.issue_path(issue));
+        let r = self.gh(AccessIntent::Read, &["api", &path, "--paginate"]);
+        let Some(o) = r.ok_output() else {
+            return Err(r.failure_reason(&format!("gh api {path}")));
+        };
+        crate::comment_trust::parse_listing(&o.stdout)
+            .ok_or_else(|| format!("gh api {path}: unparseable or empty listing"))
     }
 
     /// `open` / `closed` for issue (or PR) `n`, over REST — `park-record
@@ -728,6 +845,8 @@ impl Forge for GhForge {
             body: Option<String>,
             #[serde(default)]
             labels: Vec<RawLabel>,
+            #[serde(default)]
+            comments: u64,
         }
         #[derive(serde::Deserialize)]
         struct RawLabel {
@@ -738,11 +857,39 @@ impl Forge for GhForge {
         let Some(o) = r.ok_output() else {
             return Err(r.failure_reason(&format!("gh api {path}")));
         };
-        let raw: Raw = serde_json::from_slice(&o.stdout).map_err(|e| e.to_string())?;
+        let val: serde_json::Value =
+            serde_json::from_slice(&o.stdout).map_err(|e| e.to_string())?;
+        let policy = crate::comment_trust::TrustPolicy::for_root(&self.repo_root);
+        let body_trusted = policy.trusts_json(&val);
+        let raw: Raw = serde_json::from_value(val).map_err(|e| e.to_string())?;
+        self.last_view_meta = Some((issue, body_trusted, raw.comments));
         Ok(IssueState {
             body: raw.body.unwrap_or_default(),
             labels: raw.labels.into_iter().map(|l| l.name).collect(),
         })
+    }
+
+    fn deliberate_reversal(&mut self, issue: u64, state: &IssueState) -> Result<bool, String> {
+        let Some((_, body_trusted, comment_count)) =
+            self.last_view_meta.filter(|(seen, _, _)| *seen == issue)
+        else {
+            return Err(format!(
+                "no trust metadata for issue #{issue}; cannot tell whether its body is trusted"
+            ));
+        };
+        let comment_bodies = if comment_count == 0 {
+            Vec::new()
+        } else {
+            self.trusted_comment_bodies(issue)?
+        };
+        let mut chunks: Vec<&str> = Vec::new();
+        if body_trusted {
+            chunks.push(state.body.as_str());
+        }
+        for c in &comment_bodies {
+            chunks.push(c.as_str());
+        }
+        has_deliberate_reversal_premise(&chunks)
     }
 
     fn set_body(&mut self, issue: u64, body: &str) -> Result<(), String> {
@@ -852,13 +999,7 @@ impl super::resolve::ResolveForge for GhForge {
     }
 
     fn comments(&mut self, issue: u64) -> Result<Vec<serde_json::Value>, String> {
-        let path = format!("{}/comments", self.issue_path(issue));
-        let r = self.gh(AccessIntent::Read, &["api", &path, "--paginate"]);
-        let Some(o) = r.ok_output() else {
-            return Err(r.failure_reason(&format!("gh api {path}")));
-        };
-        crate::comment_trust::parse_listing(&o.stdout)
-            .ok_or_else(|| format!("gh api {path}: unparseable or empty listing"))
+        self.issue_comments(issue)
     }
 
     fn body_history(&mut self, issue: u64) -> Result<Vec<super::resolution::BodyEdit>, String> {
@@ -1084,7 +1225,7 @@ mod broker_route_tests {
     fn a_broker_refusal_or_outage_is_the_edit_failure_with_no_retry() {
         let refused = Fake::new(vec![Ok((
             403,
-            r#"{"error":"repo_not_allowed","message":"acme/widgets is not in the list"}"#
+            r#"{"error":"repo_not_allowed","detail":"acme/widgets is not in the marker edit op's repo list (marker-edit-policy.json repos)","status":403,"request_id":"6f1c2d0e-0000-4000-8000-000000000001"}"#
                 .to_owned(),
         ))]);
         let edit = Edit {
@@ -1093,12 +1234,112 @@ mod broker_route_tests {
         };
         let err = edit_through_broker(&refused.broker(), "acme/widgets", 7, &edit).unwrap_err();
         assert!(err.contains("fleet broker refused (403 repo_not_allowed)"), "{err}");
+        assert!(
+            err.contains("acme/widgets is not in the marker edit op's repo list"),
+            "the broker's own reason reaches the person: {err}"
+        );
         assert_eq!(refused.requests().len(), 1);
 
         let outage = Fake::new(vec![Err("connection refused".to_owned())]);
         let err = edit_through_broker(&outage.broker(), "acme/widgets", 7, &edit).unwrap_err();
         assert!(err.contains("fleet broker unreachable"), "{err}");
         assert_eq!(outage.requests().len(), 1);
+    }
+
+    /// The broker's one error shape (2am#9336): a 4xx carries its `detail`,
+    /// a 5xx keeps that for its log and names it by `request_id`, and a
+    /// marker edit that failed after a write says what it confirmed. The
+    /// sketch's `message` was never the field's name, so it is not read.
+    #[test]
+    fn a_refusal_carries_the_brokers_detail_request_id_and_confirmed_steps() {
+        let edit = Edit {
+            body: Some("b".into()),
+            add: labels(&["loom:blocked"]),
+            remove: labels(&["loom:building"]),
+        };
+
+        let pr = Fake::new(vec![Ok((
+            403,
+            r#"{"error":"pr_target_rejected","detail":"acme/widgets#7 is a pull request; v1 writes to issues only","status":403,"request_id":"6f1c2d0e-0000-4000-8000-000000000002"}"#
+                .to_owned(),
+        ))]);
+        let err = edit_through_broker(&pr.broker(), "acme/widgets", 7, &edit).unwrap_err();
+        assert!(
+            err.contains(
+                "pr_target_rejected): acme/widgets#7 is a pull request; v1 writes to issues only"
+            ),
+            "{err}"
+        );
+
+        // A failure after the body write: the steps the broker confirmed are
+        // named, with the way to finish the edit.
+        let partial = Fake::new(vec![Ok((
+            502,
+            r#"{"error":"partially_applied","status":502,"request_id":"6f1c2d0e-0000-4000-8000-000000000003","applied":{"body":true,"labels_added":[],"labels_removed":[]}}"#
+                .to_owned(),
+        ))]);
+        let err = edit_through_broker(&partial.broker(), "acme/widgets", 7, &edit).unwrap_err();
+        assert!(err.contains("fleet broker refused (502 partially_applied)"), "{err}");
+        assert!(
+            err.contains("under request_id 6f1c2d0e-0000-4000-8000-000000000003"),
+            "the operator's pointer to the broker's log: {err}"
+        );
+        assert!(
+            err.contains(
+                "confirmed on the issue before the failure: body written, labels added [], \
+                 labels removed []; re-run the command to finish the edit"
+            ),
+            "{err}"
+        );
+
+        let half = Fake::new(vec![Ok((
+            502,
+            r#"{"error":"partially_applied","status":502,"request_id":"6f1c2d0e-0000-4000-8000-000000000004","applied":{"body":true,"labels_added":["loom:blocked"],"labels_removed":[]}}"#
+                .to_owned(),
+        ))]);
+        let err = edit_through_broker(&half.broker(), "acme/widgets", 7, &edit).unwrap_err();
+        assert!(
+            err.contains("body written, labels added [loom:blocked], labels removed []"),
+            "{err}"
+        );
+
+        // A 5xx without confirmed steps keeps its detail for the log: the
+        // person gets the id that finds it.
+        let opaque = Fake::new(vec![Ok((
+            502,
+            r#"{"error":"github_error","status":502,"request_id":"6f1c2d0e-0000-4000-8000-000000000005"}"#
+                .to_owned(),
+        ))]);
+        let err = edit_through_broker(&opaque.broker(), "acme/widgets", 7, &edit).unwrap_err();
+        assert!(
+            err.contains(
+                "fleet broker refused (502 github_error); the broker kept its reason for \
+                          its log, under request_id 6f1c2d0e-0000-4000-8000-000000000005"
+            ),
+            "{err}"
+        );
+
+        // A 409 after a write carries both its reason and the confirmed steps.
+        let conflict = Fake::new(vec![Ok((
+            409,
+            r#"{"error":"marker_edit_not_converged","detail":"label confirmation: not loom:blocked","status":409,"request_id":"6f1c2d0e-0000-4000-8000-000000000006","applied":{"body":true,"labels_added":[],"labels_removed":[]}}"#
+                .to_owned(),
+        ))]);
+        let err = edit_through_broker(&conflict.broker(), "acme/widgets", 7, &edit).unwrap_err();
+        assert!(
+            err.contains("409 marker_edit_not_converged): label confirmation: not loom:blocked")
+                && err.contains("body written"),
+            "{err}"
+        );
+
+        // The sketch's `message` is not the broker's field: nothing is read
+        // into the detail from it.
+        let sketch = Fake::new(vec![Ok((
+            403,
+            r#"{"error":"label_refused","message":"codex-pilot is not a loom: label"}"#.to_owned(),
+        ))]);
+        let err = edit_through_broker(&sketch.broker(), "acme/widgets", 7, &edit).unwrap_err();
+        assert_eq!(err, "fleet broker refused (403 label_refused)");
     }
 
     #[test]

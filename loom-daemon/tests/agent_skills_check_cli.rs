@@ -41,17 +41,18 @@ fn seed_in_sync(root: &Path) {
     assert!(status.success(), "seeding with the generator failed: {status:?}");
 }
 
-fn run_check(root: &Path) -> Output {
-    let defaults = root.join("defaults");
+fn run_generator(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
-        .args([
-            "generate-agent-skills",
-            "--check",
-            "--defaults",
-            defaults.to_str().unwrap(),
-        ])
+        .arg("generate-agent-skills")
+        .args(args)
+        .arg("--defaults")
+        .arg(root.join("defaults"))
         .output()
         .unwrap()
+}
+
+fn run_check(root: &Path) -> Output {
+    run_generator(root, &["--check"])
 }
 
 fn describe(out: &Output) -> String {
@@ -124,6 +125,170 @@ fn check_reports_an_orphan_and_a_missing_skill_together() {
         "{stdout}"
     );
     assert_eq!(stdout.lines().count(), 2, "{stdout}");
+}
+
+#[test]
+fn empty_or_reference_only_sources_cannot_retire_installed_skills() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_in_sync(tmp.path());
+    let defaults = tmp.path().join("defaults");
+    let skill = defaults.join(".agents/skills/loom-builder");
+    let entry = skill.join("SKILL.md");
+    let original = std::fs::read_to_string(&entry).unwrap();
+    let reference = skill.join("references/builder-pr.md");
+    let marked = "<!-- loom-managed-skill -->\nold reference\n";
+    write(&reference, marked);
+    let local_note = skill.join("references/local.md");
+    write(&local_note, "kept local note\n");
+    std::fs::remove_file(defaults.join("roles/builder.md")).unwrap();
+    std::fs::remove_file(defaults.join(".claude/commands/loom/builder.md")).unwrap();
+
+    for reference_only in [false, true] {
+        if reference_only {
+            write(
+                &defaults.join(".claude/commands/loom/builder-pr.md"),
+                "---\ndisable-model-invocation: true\n---\n# Builder PR\n",
+            );
+        }
+        for args in [&[][..], &["--check"][..]] {
+            let out = run_generator(tmp.path(), args);
+            assert!(!out.status.success(), "{}", describe(&out));
+            assert!(describe(&out).contains("no invocable agent skills"), "{}", describe(&out));
+            assert_eq!(std::fs::read_to_string(&entry).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&reference).unwrap(), marked);
+        }
+    }
+
+    // A valid set with a different active skill still authorizes retirement.
+    write(&defaults.join(".claude/commands/loom/judge.md"), "# Judge\n\nReviews PRs.\n");
+    let out = run_generator(tmp.path(), &[]);
+    assert!(out.status.success(), "{}", describe(&out));
+    assert!(!entry.exists());
+    assert!(!reference.exists());
+    assert_eq!(std::fs::read_to_string(local_note).unwrap(), "kept local note\n");
+}
+
+#[test]
+fn equivalent_shared_links_survive_regeneration_and_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_in_sync(tmp.path());
+    let defaults = tmp.path().join("defaults");
+    let commands = defaults.join(".claude/commands/loom");
+    write(
+        &commands.join("shared-notes.md"),
+        "---\ndisable-model-invocation: true\n---\n# Notes\n\n## Evidence\n",
+    );
+    let skill = defaults.join(".agents/skills/loom-builder");
+    let target = skill.join("references/shared-notes.md");
+    for link in [
+        "[Notes](shared-notes.md#evidence)",
+        "[Notes](./shared-notes.md#evidence)",
+        "[Notes](<./shared-notes.md#evidence>)",
+        "[Notes](./shared-notes.md#evidence \"title\")",
+        "[Notes](<./shared-notes.md#evidence> \"title\")",
+        "[Notes](./shared&#45;notes.md#evidence)",
+        "[Notes][details]\n\n[details]: <./shared-notes.md#evidence> \"title\"",
+    ] {
+        write(&commands.join("builder.md"), &format!("# Builder\n\nRead {link}\n"));
+        let out = run_generator(tmp.path(), &[]);
+        assert!(out.status.success(), "{link}: {}", describe(&out));
+        let generated = std::fs::read_to_string(skill.join("SKILL.md")).unwrap();
+        let (dest, title) = pulldown_cmark::Parser::new_ext(
+            &generated,
+            pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS,
+        )
+        .find_map(|event| match event {
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link {
+                dest_url, title, ..
+            }) => Some((dest_url, title)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no link for {link}: {generated}"));
+        assert_eq!(dest.as_ref(), "./references/shared-notes.md#evidence", "{link}");
+        assert_eq!(title.as_ref(), if link.contains("title") { "title" } else { "" });
+        assert!(std::fs::read_to_string(&target)
+            .unwrap()
+            .contains("## Evidence"));
+        let out = run_check(tmp.path());
+        assert!(out.status.success(), "{link}: {}", describe(&out));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn regeneration_preserves_linked_skills_references_and_files() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    seed_in_sync(tmp.path());
+    let defaults = tmp.path().join("defaults");
+    let skills = defaults.join(".agents/skills");
+    let shared = tmp.path().join("shared");
+    let marked = "<!-- loom-managed-skill -->\nshared copy\n";
+    write(&shared.join("SKILL.md"), marked);
+    write(&shared.join("references/shared.md"), marked);
+
+    symlink(&shared, skills.join("loom-linked")).unwrap();
+    let local = skills.join("loom-local");
+    std::fs::create_dir(&local).unwrap();
+    symlink(shared.join("SKILL.md"), local.join("SKILL.md")).unwrap();
+    symlink(shared.join("references"), local.join("references")).unwrap();
+    let refs = skills.join("loom-builder/references");
+    std::fs::create_dir(&refs).unwrap();
+    symlink(shared.join("references/shared.md"), refs.join("linked.md")).unwrap();
+    write(&refs.join("retired.md"), marked);
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
+            .arg("generate-agent-skills")
+            .arg("--defaults")
+            .arg(&defaults)
+            .output()
+            .unwrap()
+    };
+
+    let out = run();
+    assert!(out.status.success(), "{}", describe(&out));
+    assert!(!refs.join("retired.md").exists());
+    assert!(local.join("SKILL.md").is_symlink());
+    assert!(refs.join("linked.md").is_symlink());
+    assert_eq!(std::fs::read_to_string(shared.join("SKILL.md")).unwrap(), marked);
+    assert_eq!(std::fs::read_to_string(shared.join("references/shared.md")).unwrap(), marked);
+
+    // An expected output through a linked ancestor must also be protected.
+    std::fs::rename(&skills, tmp.path().join("shared-skills")).unwrap();
+    symlink(tmp.path().join("shared-skills"), &skills).unwrap();
+    let out = run();
+    assert!(!out.status.success(), "{}", describe(&out));
+}
+
+#[test]
+fn guide_work_log_and_plan_examples_parse_as_shipped() {
+    let refs = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../defaults/.agents/skills/loom-guide/references");
+    let bash = regex::Regex::new(r"(?ms)^```bash\n(.*?)^```$").unwrap();
+    let mut saw_update = false;
+    for entry in std::fs::read_dir(refs).unwrap() {
+        let file = entry.unwrap().path();
+        if !file
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("guide-documents")
+        {
+            continue;
+        }
+        let content = std::fs::read_to_string(&file).unwrap();
+        for block in bash.captures_iter(&content) {
+            let script = &block[1];
+            saw_update |= script.contains("update_work_log() {");
+            let out = Command::new("bash")
+                .args(["-n", "-c", script])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}: {}", file.display(), describe(&out));
+        }
+    }
+    assert!(saw_update, "missing Guide work-log function");
 }
 
 // Fail this test binary on any spawn of the real `gh` (#10225, extends #10138).

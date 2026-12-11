@@ -1,0 +1,367 @@
+//! End-to-end: the Rust guard in shadow (epic #17177) — this build's
+//! `loom-daemon guard bash`, on its own and driven by the real
+//! `defaults/hooks/guard-destructive-generic.sh`. Pins what the unit tests in
+//! `guard_shadow/tests.rs` cannot: the subcommand is dispatched before the
+//! runtime and always exits 0, `--shadow` prints nothing, the recording rule
+//! holds against the real journal, the command never lands in it, and the
+//! process stops itself at its deadline.
+
+#![cfg(unix)]
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+const BIN: &str = env!("CARGO_BIN_EXE_loom-daemon");
+const HOOK: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../defaults/hooks/guard-destructive-generic.sh");
+const TRACEPARENT: &str = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+
+struct Fixture {
+    root: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
+        Self { root }
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.root.path().join("repo")
+    }
+
+    fn context_file(&self) -> PathBuf {
+        self.root.path().join("trace/context.json")
+    }
+
+    fn journal(&self) -> PathBuf {
+        self.root.path().join("trace/context.jsonl")
+    }
+
+    fn input(&self, command: &str) -> String {
+        json!({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": self.repo()})
+            .to_string()
+    }
+
+    fn base(&self, program: &str, traced: bool) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env("HOME", self.root.path())
+            .env("LOOM_CONFIG_DEFAULTS_FILE", "")
+            .env("LOOM_GUARD_DECISION_LOG", "0")
+            .env("LOOM_ROLE", "builder")
+            // A debug build on a loaded machine can pass the 50 ms default
+            // before it records; the deadline test sets its own.
+            .env("LOOM_GUARD_SHADOW_DEADLINE_MS", "500")
+            .env("LOOM_RUNTIME", "claude")
+            .env("LOOM_SWEEP_ID", "step-builder-17177-1")
+            .env_remove("LOOM_TRACEPARENT")
+            .env_remove("LOOM_TRACE_CONTEXT_FILE")
+            .env_remove("LOOM_GUARD_RUST_SHADOW")
+            .env_remove("LOOM_FORCE_SCOPE")
+            .env_remove("LOOM_WORKTREE_PATH")
+            .env_remove("LOOM_WORKSPACE")
+            .env_remove("LOOM_REPO")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if traced {
+            cmd.env("LOOM_TRACE_CONTEXT_FILE", self.context_file())
+                .env("LOOM_TRACEPARENT", TRACEPARENT);
+        }
+        cmd
+    }
+
+    fn feed(mut cmd: Command, stdin: &str) -> Output {
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    /// `loom-daemon guard bash <args>` on `command`.
+    fn guard(&self, command: &str, traced: bool, args: &[&str]) -> Output {
+        let mut cmd = self.base(BIN, traced);
+        cmd.args(["guard", "bash"]).args(args);
+        Self::feed(cmd, &self.input(command))
+    }
+
+    /// The real hook, with this build as its daemon; returns the decision.
+    fn hook(&self, command: &str, extra: &[(&str, &str)]) -> String {
+        let mut cmd = self.base("bash", true);
+        cmd.arg(HOOK).env("LOOM_DAEMON_SELF_BIN", BIN);
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        let out = Self::feed(cmd, &self.input(command));
+        assert!(out.status.success(), "hook exit: {:?}", out.status);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if stdout.trim().is_empty() {
+            return "allow".into();
+        }
+        let v: Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("hook output is not one JSON object ({e}): {stdout}"));
+        v["hookSpecificOutput"]["permissionDecision"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn records(&self) -> Vec<Value> {
+        records_in(&self.journal())
+    }
+}
+
+fn records_in(journal: &Path) -> Vec<Value> {
+    let Ok(body) = std::fs::read_to_string(journal) else {
+        return Vec::new();
+    };
+    body.lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v.to_string().contains("\"guard.shadow\""))
+        .collect()
+}
+
+/// The span's attribute map, wherever the journal entry nests it.
+fn attrs(record: &Value) -> &serde_json::Map<String, Value> {
+    fn find(v: &Value) -> Option<&serde_json::Map<String, Value>> {
+        match v {
+            Value::Object(m) => {
+                if let Some(Value::Object(a)) = m.get("attributes") {
+                    if a.contains_key("loom.guard.parse") {
+                        return Some(a);
+                    }
+                }
+                m.values().find_map(find)
+            }
+            Value::Array(a) => a.iter().find_map(find),
+            _ => None,
+        }
+    }
+    find(record).unwrap_or_else(|| panic!("no attributes in {record}"))
+}
+
+fn force_push_main() -> String {
+    // Assembled so this file never holds the literal phrase a guard scans for.
+    format!("git push --force origin {}", "main")
+}
+
+#[test]
+fn enforcing_mode_prints_the_hook_contract_and_exits_zero() {
+    let f = Fixture::new();
+    let out = f.guard(&format!("rm -rf {}", "/"), false, &[]);
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    let out = f.guard("git status", false, &[]);
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn usage_errors_and_bad_input_still_exit_zero() {
+    let f = Fixture::new();
+    // Claude Code reads exit 2 (clap's usage-error code) as a block.
+    let out = f.guard("git status", false, &["--no-such-flag"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    let mut cmd = f.base(BIN, false);
+    cmd.args(["guard", "bash"]);
+    let out = Fixture::feed(cmd, "not json");
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn shadow_records_only_by_the_rule_and_prints_nothing() {
+    let f = Fixture::new();
+    // Clean, agreeing allow: nothing.
+    let out = f.guard("git status", true, &["--shadow", "--bash-verdict", "allow"]);
+    assert!(out.status.success() && out.stdout.is_empty());
+    assert!(f.records().is_empty());
+
+    // Rust enforces a deny (catastrophic tier), bash agrees: recorded, and the
+    // enforcing JSON is NOT printed in shadow mode.
+    let cmd = format!("{} # token=s3cr3t-value", force_push_main());
+    let out = f.guard(
+        &cmd,
+        true,
+        &[
+            "--shadow",
+            "--bash-verdict",
+            "deny",
+            "--bash-rule",
+            r"catastrophic:\bgit\s+push",
+        ],
+    );
+    assert!(
+        out.status.success() && out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let recs = f.records();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    let a = attrs(&recs[0]);
+    assert_eq!(a["loom.guard.verdict"], "deny");
+    assert_eq!(a["loom.guard.bash_verdict"], "deny");
+    assert_eq!(a["loom.guard.agree"], "true");
+    assert_eq!(a["loom.guard.category"], "catastrophic");
+    assert!(a["loom.guard.bash_rule"]
+        .as_str()
+        .unwrap()
+        .starts_with("catastrophic:h"));
+    let body = std::fs::read_to_string(f.journal()).unwrap();
+    assert!(!body.contains("s3cr3t") && !body.contains("push --force"), "{body}");
+
+    // Bash denies what Rust allows cleanly: a disagreement, recorded.
+    let out = f.guard(
+        "git status",
+        true,
+        &[
+            "--shadow",
+            "--bash-verdict",
+            "deny",
+            "--bash-rule",
+            "lifecycle",
+        ],
+    );
+    assert!(out.status.success() && out.stdout.is_empty());
+    let recs = f.records();
+    assert_eq!(recs.len(), 2);
+    let a = attrs(&recs[1]);
+    assert_eq!(a["loom.guard.verdict"], "allow");
+    assert_eq!(a["loom.guard.agree"], "false");
+    assert_eq!(a["loom.guard.bash_rule"], "lifecycle");
+}
+
+#[test]
+fn shadow_outside_a_traced_execution_does_nothing() {
+    let f = Fixture::new();
+    let out = f.guard(&force_push_main(), false, &["--shadow", "--bash-verdict", "allow"]);
+    assert!(out.status.success() && out.stdout.is_empty());
+    assert!(!f.journal().exists());
+}
+
+#[test]
+fn shadow_config_opt_out_is_honoured() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.repo().join(".loom")).unwrap();
+    std::fs::write(f.repo().join(".loom/config.json"), r#"{"guards":{"rustShadow":false}}"#)
+        .unwrap();
+    let out = f.guard(&force_push_main(), true, &["--shadow", "--bash-verdict", "allow"]);
+    assert!(out.status.success() && out.stdout.is_empty());
+    assert!(f.records().is_empty());
+}
+
+#[test]
+fn the_process_stops_itself_at_its_deadline() {
+    let f = Fixture::new();
+    // stdin is never closed, so the read blocks; the deadline ends it.
+    let mut cmd = f.base(BIN, true);
+    cmd.args(["guard", "bash", "--shadow", "--deadline-ms", "50"]);
+    let mut child = cmd.spawn().unwrap();
+    let _stdin = child.stdin.take();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "no exit at the deadline");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(status.code(), Some(0));
+    assert!(f.records().is_empty());
+}
+
+#[test]
+fn an_inherited_huge_deadline_is_clamped() {
+    let f = Fixture::new();
+    // An hour asked for by env: the process must still stop near the 500 ms
+    // cap, or an inherited value would remove the hook's hang protection.
+    let mut cmd = f.base(BIN, true);
+    cmd.env("LOOM_GUARD_SHADOW_DEADLINE_MS", "3600000")
+        .args(["guard", "bash", "--shadow"]);
+    let mut child = cmd.spawn().unwrap();
+    let _stdin = child.stdin.take();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            panic!("deadline not clamped: still running after 5 s");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn a_malformed_env_deadline_still_evaluates() {
+    const ATTEMPTS: usize = 3;
+    let f = Fixture::new();
+    // Make stdin readable before the child's 50 ms fallback watchdog starts.
+    let input = f.root.path().join("deny.json");
+    std::fs::write(&input, f.input(&format!("rm -rf {}", "/"))).unwrap();
+    let mut cmd = f.base(BIN, false);
+    cmd.env("LOOM_GUARD_SHADOW_DEADLINE_MS", "not-a-number")
+        .args(["guard", "bash"]);
+
+    for _ in 0..ATTEMPTS {
+        let out = cmd
+            .stdin(std::fs::File::open(&input).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+        // On a busy runner the watchdog can exit silently before evaluation finishes.
+        if out.stdout.is_empty() {
+            continue;
+        }
+        let decision: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(decision["hookSpecificOutput"]["permissionDecision"], "deny");
+        return;
+    }
+    panic!("guard returned no decision in all {ATTEMPTS} attempts with a malformed deadline");
+}
+
+#[test]
+fn hook_keeps_the_bash_verdict_and_records_beside_it() {
+    let f = Fixture::new();
+    // Bash denies; the shadow records with bash's verdict, beside bash's own
+    // guard.verdict span.
+    assert_eq!(f.hook(&force_push_main(), &[]), "deny");
+    let recs = f.records();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    let a = attrs(&recs[0]);
+    assert_eq!(a["loom.guard.bash_verdict"], "deny");
+    assert_eq!(a["loom.role"], "builder");
+    let body = std::fs::read_to_string(f.journal()).unwrap();
+    assert!(body.contains("\"guard.verdict\""), "bash's own span is still written: {body}");
+
+    // A clean allow both agree on: the verdict is unchanged and nothing lands.
+    std::fs::remove_file(f.journal()).unwrap();
+    assert_eq!(f.hook("git status", &[]), "allow");
+    assert!(f.records().is_empty());
+
+    // The env opt-out stops the spawn.
+    assert_eq!(f.hook(&force_push_main(), &[("LOOM_GUARD_RUST_SHADOW", "0")]), "deny");
+    assert!(f.records().is_empty());
+}

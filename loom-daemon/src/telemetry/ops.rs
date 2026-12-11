@@ -393,6 +393,19 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.guard.category",
     "loom.guard.rule",
     "loom.guard.command_sha",
+    // `guard.shadow` spans (epic #17177): the Rust guard's shadow verdict
+    // beside the bash guard's (`loom.guard.verdict`/`rule`/`category`/
+    // `command_sha` above carry the Rust side): what a log-mode rule would
+    // have done, the parse status and unresolved construct classes (closed
+    // sets), the bash verdict and rule id, whether the two agree, and the
+    // evaluation time. Never the command or a path.
+    "loom.guard.would",
+    "loom.guard.parse",
+    "loom.guard.unresolved",
+    "loom.guard.bash_verdict",
+    "loom.guard.bash_rule",
+    "loom.guard.agree",
+    "loom.guard.eval_us",
     // `build_gate.run` spans (#11690): one host-side run of
     // `buildGate.command` — stage, tier, outcome, duration and attempt.
     "loom.build_gate.stage",
@@ -410,6 +423,19 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.review_lane_park.ci",
     "loom.review_lane_park.holds",
     "loom.review_lane_park.action",
+    // `review_thrash.park` / `review_thrash.head` spans (#17167): a held PR's
+    // streak at the multi-reviewer thrash bound — its length, the reviewers
+    // blocking (the streak's blocked `(head, reviewer)` pairs on a park span,
+    // the reviewers blocking one head on a head span) and each reviewer's
+    // count (blocked heads over the streak; blocking verdicts at a head).
+    // A head's SHA rides the generic `loom.head_sha`.
+    "loom.review_thrash.heads",
+    "loom.review_thrash.index",
+    "loom.review_thrash.blocking",
+    "loom.review_thrash.judge",
+    "loom.review_thrash.ee_key",
+    "loom.review_thrash.market_key",
+    "loom.review_thrash.unattributed",
     // `loom.fleet_dispatch.call` spans (#12449 captain, #12450 worker): one
     // per call on each side — the side, host, endpoint, latency, HTTP status,
     // result, reason, server epoch and assignment id
@@ -936,11 +962,6 @@ macro_rules! metric_name_table {
             /// rate-limit breaker cools, `failed` when the forge read failed), #12152.
             FeedReconcilePasses = "loom.feed.reconcile_passes",
 
-            /// Workflow runs sitting `queued` for a runner in a repo's CI poll window
-            /// at the end of a poll, by `repo` (#11993). A gauge: fleet CI contention
-            /// at that instant, the complement of the per-run `loom.ci.queued_ms`.
-            CiQueueDepth = "loom.ci.queue_depth",
-
             /// Step ticks a fleet-dispatch worker ran in fallback, by `reason` (why
             /// fallback began), #12450. Host-level: the resource names the host.
             FleetDispatchFallbackTicks = "loom.fleet_dispatch.fallback_ticks",
@@ -985,29 +1006,6 @@ macro_rules! metric_name_table {
             /// Seconds the oldest step in a host's last fresh heartbeat has been
             /// running, by `host`; no point when the heartbeat carried no start.
             FleetDispatchOldestLiveAgeSec = "loom.fleet_dispatch.oldest_live_age_sec",
-
-            // ---- CI telemetry poller cycles (Issue #12793) ------------------------
-            /// CI telemetry poll cycles finished since the previous point, by
-            /// `outcome` (`ok`, `busy`, `backing_off`, `rate_limited`,
-            /// `credential_rejected`, `discovery_failed`, `io_failed`, `panicked`).
-            CiTelemetryCycles = "loom.ci_telemetry.cycles",
-
-            /// What finished CI telemetry cycles did since the previous point, by
-            /// `kind` (`repos_polled`, `runs_emitted`, `jobs_emitted`,
-            /// `recovered_units`).
-            CiTelemetryCycleItems = "loom.ci_telemetry.cycle_items",
-
-            /// Wall time of the last finished CI telemetry cycle, by `outcome`.
-            CiTelemetryCycleDuration = "loom.ci_telemetry.cycle_duration",
-
-            /// Size of the CI telemetry local journal.
-            CiTelemetryJournalBytes = "loom.ci_telemetry.journal_bytes",
-
-            /// Journal byte offset of the first line the exporter has not yet offered.
-            CiTelemetryExportCursorOffset = "loom.ci_telemetry.export_cursor_offset",
-
-            /// Age of the oldest journal line not yet exported; `0` when caught up.
-            CiTelemetryExportLag = "loom.ci_telemetry.export_lag",
         }
     };
 }
@@ -1087,8 +1085,6 @@ impl MetricName {
             | Self::FleetDispatchRefusals
             | Self::FleetDispatchExpired
             | Self::FleetDispatchClaimLostAfterGrant
-            | Self::CiTelemetryCycles
-            | Self::CiTelemetryCycleItems
             | Self::CodexSessionResetCreditConsumes => MetricKind::DeltaCounter,
             _ => MetricKind::Gauge,
         }
@@ -1174,11 +1170,6 @@ impl MetricName {
             Self::StageEntryLookups => "{lookup}",
             Self::FeedCompletions => "{completion}",
             Self::FeedReconcilePasses => "{pass}",
-            Self::CiQueueDepth => "{run}",
-            Self::CiTelemetryCycles => "{cycle}",
-            Self::CiTelemetryCycleItems => "{item}",
-            Self::CiTelemetryCycleDuration | Self::CiTelemetryExportLag => "s",
-            Self::CiTelemetryJournalBytes | Self::CiTelemetryExportCursorOffset => "By",
             Self::AgentScopeOomKills => "{kill}",
             Self::FleetDispatchFallbackTicks => "{tick}",
             Self::TokensFleetProbeAccounts => "{account}",
@@ -1380,21 +1371,6 @@ impl MetricName {
             }
             Self::FeedReconcilePasses => {
                 "Merge-reconciliation passes of the narration sink, by outcome."
-            }
-            Self::CiQueueDepth => {
-                "Workflow runs queued for a runner in the CI poll window at the end of a poll, by repo."
-            }
-            Self::CiTelemetryCycles => "CI telemetry poll cycles finished, by outcome.",
-            Self::CiTelemetryCycleItems => {
-                "Repos polled, runs and jobs emitted and units recovered by CI telemetry cycles, by kind."
-            }
-            Self::CiTelemetryCycleDuration => "Wall time of the last CI telemetry cycle, by outcome.",
-            Self::CiTelemetryJournalBytes => "Size of the CI telemetry local journal.",
-            Self::CiTelemetryExportCursorOffset => {
-                "Journal byte offset of the first CI telemetry line not yet exported."
-            }
-            Self::CiTelemetryExportLag => {
-                "Age of the oldest CI telemetry journal line not yet exported; 0 when caught up."
             }
             Self::FleetDispatchFallbackTicks => {
                 "Step ticks run in fleet-dispatch fallback, by the reason fallback began."

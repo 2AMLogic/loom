@@ -1539,7 +1539,7 @@ the parser accepts all three, one test each). The close carries, beside the
 
 | span attribute | value |
 |---|---|
-| `loom.step.outcome.class` | The step's `LOOM_STEP_OUTCOME` class: `verdict`, `noop`, `refused` or `failed`. **`none`** when the step wrote no parseable outcome line — a countable value, never an absence (#13521 tracks why some steps end without one). A Champion step writes a `CHAMPION-STEP` line instead (#16720): its class is that line's outcome word folded onto the four classes (`merged`/`rejected`/`triaged`/`promoted`/… → `verdict`, `held`/`requeued`/`skipped`/`blocked` → `noop`, `head-moved`/`not-eligible` → `refused`, `failed` → `failed`), read from the step's own dispatch section of its log — the same value its captain release folds, computed once at the end. A Champion step with no matching line in its own section (none, another item or mode, an unknown word, or only an earlier dispatch's line) still closes `none`. Its `pass.verdict` record keeps its own projection. |
+| `loom.step.outcome.class` | The step's `LOOM_STEP_OUTCOME` class: `verdict`, `noop`, `refused` or `failed`. **`none`** when the step wrote no parseable outcome line — a countable value, never an absence (#13521 tracks why some steps end without one). The line is read from the step's captured output, so one a session writes only inside a tool call (a Bash `echo`) is not on it and reads `none` too: measured on one worker over 382 Claude Judge dispatches, 194 read `none` and 117 of those had `echo`ed a parseable line in their last tool call (#14841; the other 77 never wrote one — 49 ended on a prose summary, 27 were killed at the step budget, 1 left no transcript). A Champion step writes a `CHAMPION-STEP` line instead (#16720): its class is that line's outcome word folded onto the four classes (`merged`/`rejected`/`triaged`/`promoted`/… → `verdict`, `held`/`requeued`/`skipped`/`blocked` → `noop`, `head-moved`/`not-eligible` → `refused`, `failed` → `failed`), read from the step's own dispatch section of its log — the same value its captain release folds, computed once at the end. A Champion step with no matching line in its own section (none, another item or mode, an unknown word, or only an earlier dispatch's line) still closes `none`. Its `pass.verdict` record keeps its own projection. |
 | `loom.step.outcome.effective_class` | The step's effective outcome class (`verdict` \| `noop` \| `refused` \| `failed` \| `none`): identical to `loom.step.outcome.class` except when raw `class=none` while a confirmed Judge `loom.step.outcome.verdict` (`approved` or `changes_requested`) was recorded, in which case `effective_class` is `verdict`. Preserves raw `loom.step.outcome.class` for compliance tracking while preventing confirmed Judge verdicts from counting as waste. |
 | `loom.step.outcome.reason` | The line's `reason` token as written (`-` folded to `_`), truncated to 64 `char`s. For a Champion step, its outcome word (`-` folded to `_`: `merged`, `held`, `requeued`, `head_moved`, …), or `broker_unavailable` for a stop that named the placement miss (#16588, #16720). Absent when the class is `none`. A later issue may close the vocabulary. |
 | `loom.step.outcome.gate` | Champion steps only (#16720): the merge gate a `requeued` or `skipped` stop named with `reason=`, bounded by `step_verdict::champion::stop_reason` — a `STOP_REASONS` token (`ci_pending`, `facts_unread`, `janitor_rc3`, …) or `merge_rc<N>`, else `unspecified`. The line's free text never reaches the span. Absent for every other outcome, including a `broker_unavailable` stop (its `reason` already is the gate), and for every non-Champion role. |
@@ -1890,8 +1890,10 @@ matches that draft so the later of the two is a deletion, not a conflict.
 
 ### `ci.run` / `ci.job` / `ci.duration`
 
-GitHub Actions telemetry from the `loom-daemon ci-telemetry` poller (#8824).
-One envelope per completed run attempt (`ci.run`) and per completed job
+GitHub Actions telemetry (#8824). The daemon poller that produced these
+records was retired (#17199); the kinds stay in the schema, so a journal
+written before the removal still maps. One envelope per completed run attempt
+(`ci.run`) and per completed job
 (`ci.job`), each paired with a `ci.duration` histogram sample and a
 `loom.ci.run` / `loom.ci.job` span. All three carry `repo` + `visibility`
 (derived from the repo's `private` flag). Since #9089 each **executed step**
@@ -1900,14 +1902,13 @@ its job span, built from the jobs API's `steps[]`), and each shell test suite a
 sharded `Shell Test Suites` leg ran becomes one more (`loom.ci.suite`, also a
 child of that job span, built from the leg's uploaded timings artifact) — both
 span-only, no log record and no metric series, so the record kinds above are
-unchanged. The full field tables, the
-exactly-once ledger contract and the `loom.ci.*` allowlist live in
+unchanged. The full field tables and the `loom.ci.*` allowlist live in
 [`ci-observability.md`](ci-observability.md). They are not duplicated here.
 
 ### `ci.job.log`
 
-One ≤ 8 KiB chunk of one completed job's log text (#8825), emitted only when
-`autonomous.ciTelemetry.logCaptureEnabled` is on. A job's log is reconstructed
+One ≤ 8 KiB chunk of one completed job's log text (#8825). A job's log is
+reconstructed
 by ordering the `chunk_count` records that share a `(repo, job_id)` on
 `chunk_index`.
 
@@ -1928,8 +1929,7 @@ weakened:
   isolation can never look complete; the final marker chunk additionally
   carries `truncation_note` naming the cap.
 
-Field tables, the chunking contract, the scrub-class list and the
-`logs_done` idempotency contract live in
+Field tables, the chunking contract and the scrub-class list live in
 [`ci-observability.md`](ci-observability.md).
 
 ### `metric.points`
@@ -2197,8 +2197,8 @@ retired, not reused.
 Long-running task liveness (Issue #10414, `observability/ops/liveness.rs`).
 `task_alive` is sampled every 60 s on its own ticker, not on the collector's
 pass. `task_faults` is emitted when a fault happens. The `task` label is a
-fixed daemon loop name: `auto_update`, `ci_telemetry`,
-`github_app_refresh` (#15327) or `role_runner.<role>`. It is never a repo, issue or path.
+fixed daemon loop name: `auto_update`,
+`github_app_refresh` (#15327), `work_finder` (#17310) or `role_runner.<role>`. It is never a repo, issue or path.
 
 | Metric | Unit | Labels | Meaning |
 |---|---|---|---|
@@ -2217,28 +2217,6 @@ for the stale-grace window and loom-ui carries `forge.credential-expired`.
 | `loom.daemon.forge_token_age` | `s` | `owner` | seconds since the primary writer token was last published; healthy values stay under ~600 s, a value that keeps growing means rotation stopped |
 | `loom.daemon.forge_token_remaining` | `s` | `owner` | seconds until the published token's `expires_at`, negative once past; absent when the minter gave no parseable expiry |
 | `loom.daemon.forge_token_last_rotation` | `s` | `owner` | unix time of the last publication |
-
-CI telemetry poller cycles (Issue #12793, `ci_telemetry/metrics.rs`). Both
-daemon loops (periodic and feed-driven) call one helper after every
-`run_cycle`; the `loom-daemon ci-telemetry` CLI emits nothing. The
-`ci_telemetry` loop beats on every iteration, including a deliberate
-non-captain skip, so a non-captain host reads `task_alive{task="ci_telemetry"} = 1`.
-"Fetching but committing nothing" is `cycles{outcome="ok"}` with
-`cycle_items{kind="runs_emitted"}` and `kind="jobs_emitted"` at `0` while the
-`export_lag` gauge grows.
-
-| Metric | Kind / unit | Labels | Meaning |
-|---|---|---|---|
-| `loom.ci_telemetry.cycles` | delta counter, `{cycle}` | `outcome` ∈ `ok`, `busy`, `backing_off`, `rate_limited`, `credential_rejected`, `discovery_failed`, `io_failed`, `panicked` | one point per finished cycle |
-| `loom.ci_telemetry.cycle_items` | delta counter, `{item}` | `kind` ∈ `repos_polled`, `runs_emitted`, `jobs_emitted`, `recovered_units` | what the cycle did; emitted for `ok` and for `credential_rejected` (the progress made before the abort), not for other failures |
-| `loom.ci_telemetry.cycle_duration` | gauge, `s` | `outcome` | wall time of the cycle |
-| `loom.ci_telemetry.journal_bytes` | gauge, `By` | none | size of the local journal (`0` when absent) |
-| `loom.ci_telemetry.export_cursor_offset` | gauge, `By` | none | journal byte offset of the first line not yet offered for export |
-| `loom.ci_telemetry.export_lag` | gauge, `s` | none | age of the oldest journal line not yet exported; `0` when caught up |
-
-The three gauges are sampled once per cycle, so they go stale if cycles stop;
-read them with `task_alive`. Unseen/held counts and a ledger units-committed
-total are not exported (they need new instrumentation inside `run_cycle`).
 
 IPC request latency (Issue #10765, `observability/ops/ipc_latency.rs`).
 Each IPC request is timed from its line being read to its response being
@@ -2336,9 +2314,9 @@ admitted for the role) or `other`. A tick with errors of more than one kind read
 no `loom.dispatch.error_kind`.
 A held tick's result names its hold (#11649): when every held workspace has the same cause it is
 `halted_` plus that `HaltCause` token (`halted_main_red`, `halted_weight_zero`, `halted_token_pool`,
-`halted_drain`, `halted_ci_billing` (#10113), …); when the holds have several causes it is `halted`, and
-`loom.dispatch.halt_causes` lists them comma-joined. Before #11649 every hold read `halted_main_red`
-(or `halted_ci_billing`), so older rows with that value may have been held for any reason. Since #11857 a hold names
+`halted_drain`, …); when the holds have several causes it is `halted`, and
+`loom.dispatch.halt_causes` lists them comma-joined. Before #11649 every hold read `halted_main_red`, so older rows
+with that value may have been held for any reason. Since #11857 a hold names
 the result only when it covered the tick's work: every workspace that listed ready candidates was held (a weight-0
 workspace counts as held), or every workspace was held when none listed any. A partial hold, such as one maintain-only
 repo beside healthy repos with nothing dispatchable, falls through to the per-candidate result (`all_skipped`,
@@ -2510,7 +2488,7 @@ its own root. Attributes:
 | `loom.queue.transition` | `changed` (first sight, or the disposition itself changed) / `refresh` (same disposition, resent after the refresh window) / `left_queue` (the row disappeared from a repo whose listing succeeded) |
 | `loom.queue.previous_disposition` | present only on a `changed` transition after the first sighting |
 | `loom.queue.park_label` | only for `parked`/`hard_exclusion`, and only when the label is in the row's closed vocabulary — `PARK_LABELS ∪ SKIP_LABELS` for `parked`, `hard_exclusion::HARD_EXCLUSION_LABELS` (e.g. `external`) for `hard_exclusion` (#9672) — so a span names which rule declined the issue. A repo-configured extra skip label, a rule name outside that set, or any other detail text is never exported |
-| `loom.queue.halt_cause` | only for `workspace_halted`: the closed-vocabulary `work_finder::halt_cause` token (#9017) — `main_red`, `gate_pending`, `token_pool`, `preflight_advisory`, `drain`, `write_scope` (#9673, #9548), `ci_billing` (#10113: owner's Actions jobs blocked by billing/spending limit), `install_incompatible` / `daemon_too_old` (#10719: the workspace's installed Loom cannot work with this daemon, W3 / W4), `maintain_only` (#11186: the workspace is maintain-only, kept current and never dispatched into), `weight_zero` (#11742: the repo's draw weight is 0, so it is never drawn), `link_root_missing` (#16408: the checkout is a linked install whose link root, or the version directory a committed link points at, is missing on this host). `breaker` and `disk_reservation` were removed in #12406 with the host-distress breaker and per-repo disk admission. Absent on a cause-less legacy row; a detail token outside the vocabulary is never exported |
+| `loom.queue.halt_cause` | only for `workspace_halted`: the closed-vocabulary `work_finder::halt_cause` token (#9017) — `main_red`, `gate_pending`, `token_pool`, `preflight_advisory`, `drain`, `write_scope` (#9673, #9548), `install_incompatible` / `daemon_too_old` (#10719: the workspace's installed Loom cannot work with this daemon, W3 / W4), `maintain_only` (#11186: the workspace is maintain-only, kept current and never dispatched into), `weight_zero` (#11742: the repo's draw weight is 0, so it is never drawn), `link_root_missing` (#16408: the checkout is a linked install whose link root, or the version directory a committed link points at, is missing on this host). `breaker` and `disk_reservation` were removed in #12406 with the host-distress breaker and per-repo disk admission. Absent on a cause-less legacy row; a detail token outside the vocabulary is never exported |
 | `loom.pr_number` | only for `open_pr`, parsed from the row's structured detail |
 | `lockout.frozen_candidates_count` | only for `open_pr` (Issue #9674): how many ready issues in this repo the #4123 open-PR guard is currently blocking (`pr-open-skip`) — the repo's frozen backlog |
 | `lockout.frozen_points_sum` | only for `open_pr` (Issue #9674): the summed story points of those blocked issues (`points:*` labels, `crate::story_points`); unsized issues contribute nothing — absent is never `0` |
@@ -2590,11 +2568,14 @@ Guard denies (Issue #11582) and generic-guard verdicts (epic #17177):
 |---|---|---|---|
 | `guard.cargo_target_dir.denied` span | instant; a child of the agent's execution span, delivered through its trace journal (`LOOM_TRACE_CONTEXT_FILE`), so only a session inside a traced execution exports one | `loom.guard.root` (`/tmp`, `$TMPDIR`, `~/.cache`, `~`, `.loom/target-*`), `loom.guard.source` (`inherited`, `inline`, `env`, `export`, `target-dir-flag`, `make-arg`), `loom.role` | one `loom:cargo-target-dir` deny: a cargo build whose target dir was under a root nothing owns ([`guard-hooks.md`](guard-hooks.md#cargo-target-dir-guard-guardscargotargetdir--loom_guard_cargo_target_dir)). Never the path or the command |
 | `guard.verdict` span | instant; one per ask or deny from `guard-destructive-generic.sh`, a child of the agent's execution span, delivered through its trace journal (`LOOM_TRACE_CONTEXT_FILE`) by `loom-daemon guards verdict`, so only a session inside a traced execution exports one (epic #17177) | `loom.guard.verdict` (`ask`, `deny`), `loom.guard.category` (the rule family, a closed set), `loom.guard.rule` (the stable rule tag, a command-derived or pattern suffix replaced by a 12-hex sha256), `loom.guard.command_sha` (12-hex sha256 prefix of the command), `loom.role`, `loom.runtime`, `loom.repo`, `loom.sweep_id` | which generic-guard rule refused or questioned a command ([`guard-hooks.md`](guard-hooks.md#verdict-telemetry-guardverdict-epic-17177)). Never the command, a path or the reason text |
+| `guard.shadow` span | instant; one per Bash call the Rust guard (run in shadow beside the bash guard by `loom-daemon guard bash --shadow`) would act on, could not fully read, or disagrees with bash about — Rust decision not allow, or `would` set, or parse not `understood`, or Rust decision ≠ bash verdict; a child of the agent's execution span through its trace journal, so only a traced execution exports one (epic #17177) | `loom.guard.verdict` (Rust: `allow`, `ask`, `deny`), `loom.guard.rule` and `loom.guard.category` when a rule fired, `loom.guard.would` (`ask`, `deny`), `loom.guard.parse` (`understood`, `unresolved`, `failed`), `loom.guard.unresolved` (construct classes, comma-separated), `loom.guard.command_sha` (joins the bash `guard.verdict` span), `loom.guard.bash_verdict`, `loom.guard.bash_rule`, `loom.guard.agree` (`true` when bash's verdict equals the Rust decision, or its `would` when the decision is allow), `loom.guard.eval_us`, `loom.role`, `loom.runtime`, `loom.repo`, `loom.sweep_id` | how often the Rust guard would act, where it disagrees with bash, and which constructs it cannot read — the evidence for promoting a rule out of `log` mode ([`guard-hooks.md`](guard-hooks.md#rust-guard-shadow-guardshadow-guardsrustshadow-epic-17177)). Never the command, a path or a reason text |
 | `build_gate.run` span | one per host-side run of `buildGate.command`; pre-flight's is a child of the sweep's execution span, delivered through its trace journal (`LOOM_TRACE_CONTEXT_FILE`; an attended session with no `LOOM_TRACEPARENT` emits none), the main-health gate's is its own root through the ops sink | `loom.build_gate.stage` (`preflight` / `main_health`), `loom.build_gate.tier` (`fast` / `full`), `loom.build_gate.outcome` (`pass` / `pass_flaky` / `fail` / `unresolved` / `timeout` / `unevaluated`), `loom.build_gate.duration_ms`, `loom.build_gate.attempt` (1-based within the pre-flight episode; `1` for main-health) | what host-side gating costs and how often it fails, per stage and tier (#11690: CI is the test gate, pre-flight is the fast tier). Status `error` unless `pass` / `pass_flaky`. Never the command, a path or the output |
 | `reaper.pass` span | one per worktree-reaper pass over one repo and worktree class, through the ops sink: an instant span, its own root (#12461) | `loom.repo` (workspace directory name, never a path), `loom.reaper.class` (`issue` / `pr` / `seat` — the last the private-workspace seat pass, whose `loom.repo` is the seat's account name, #14678), `loom.reaper.phase` (`reap` removes worktrees; `reclaim` removes build-artifact directories from kept ones), `loom.reaper.scanned` / `removed` / `failed` / `preserved` (worktrees for `reap`; artifact directories removed and worktrees left whole for `reclaim`), `loom.reaper.bytes` (bytes freed; `reap` measures only while an ops sink is registered), `loom.reaper.preserved.<reason>` with `<reason>` one of `in_use` / `unmanaged` / `editable_install` / `issue_open` / `pr_open` / `pr_unknown` / `not_merged` / `grace` / `uncommitted` / `private_workspace` / `backup_failed` / `other` (the gate's fixed category, never its wording; absent when 0), `loom.reaper.backed_up` (open-item worktrees whose whole state was pushed to a remote backup ref before removal, #12458; always `0` for `reclaim`), `loom.reaper.backup_refs` (those refs, space-separated — `refs/loom/backup/<issue-N or pr-N>/<branch or detached>/<UTC stamp>` on `origin`, the restore handle; absent when none) | what the reaper scanned, removed, kept and freed per pass, where #12453 had only host logs and `du`. Status `error` when a removal failed. Carries the daemon version and full SHA like every span |
 | `loom.seat_reclaim` span | instant, its own root, through the ops sink; one per **seat** a private-workspace seat-reclaim walk reached or skipped — ran and skipped alike (Issue #17217) | `loom.seat_reclaim.seat` (the seat's account name, never a host path), `loom.seat_reclaim.host` (this host's id, the same value as the resource's `host.name`), `loom.seat_reclaim.outcome` (`reclaimed` — the in-container verb ran to a usable report, whether or not it freed anything, so "ran and found nothing" stays distinct from "never ran"; `skip(image)` — the session image predates the verb, answers in another protocol, or the exec failed; `skip(busy)` / `skip(stopped)` / `skip(not-idle)` — the pass working as designed, nothing for an operator to fix; `error` — any other failure on the way to the verb), `loom.seat_reclaim.image` (the session image reference the container runs, `Config.Image` — the in-container verb's version proxy, since a stock release image is tagged with the `loom-daemon` version it ships; compare it with the host daemon's `loom.daemon.version` to spot a stale seat. Absent when the attempt returned before the container was inspected, a busy seat for instance), `loom.seat_reclaim.bytes` (bytes freed; `0` for a skipped seat), `loom.seat_reclaim.scratch_removed` / `.worktrees_removed` / `.trees_removed` / `.clones_removed` (step-scratch entries, linked worktrees, idle clone working trees and idle clones removed; `0` each for a skipped seat, never absent), `loom.seat_reclaim.duration_ms` (the attempt's wall time, a skip's or a run's) | is reclaim running on a host, and what does it free per seat — the store's copy of the walk's completion line, which before #17217 existed only in the host log, so days of `skip(image)` walks went unseen while seat volumes filled to `ENOSPC` (the incident behind #17217). Status `error` on every seat span of a walk that reached **no** seat and had at least one skip an operator must act on (the same predicate as the eager-reclaim alert, `SeatReclaimReport::unusable_cause`), with a fixed status message naming the counts — the shape an alert rule matches; `ok` when any seat ran or every skip was benign. Never the skip's free-text reason, a host path, or the walk's origin. Carries the daemon version and full SHA like every span |
 | `main_red.autofile` span | instant, its own root, through the ops sink; one per change the daemon makes to a red `main`'s auto-filed fix issue (Issue #11766) | `loom.repo`, `loom.issue`, `loom.main_red.sha` (the failing or green SHA, `unknown` when not known), `loom.main_red.action` (`created` / `reused` / `closed` / `closed_duplicate`; `reused` once per issue per daemon process), `loom.main_red.source` (`gate` / `ci`) | when a red `main` got its fix issue, and when it was closed again. Status `ok` |
 | `review_lane.park` span | instant, its own root, through the ops sink; one per change to a repo's parked review lane (Issue #15971: once K of a red repo's PRs are held for one cause, its Judge and Doctor steps leave the draw) | `loom.repo`, `loom.review_lane_park.ci` (the cause's `ci=` token: `p0:<16 hex>`, a digest of the held heads' failing checks), `loom.review_lane_park.holds` (the PRs held on it, on a `parked` action), `loom.review_lane_park.action` (`parked` / `unparked` / `filed` / `closed` / `closed_duplicate`), `loom.issue` (the repo-level item, on the item actions) | when a repo's review lane parked and unparked, and the one `loom:operator` item that names the cause. Status `ok` |
+| `review_thrash.park` span | instant, its own root, through the ops sink; one per cap record the step gather posts on a Champion-held PR at the multi-reviewer thrash bound (Issue #17167: its last `rework.reviewThrashHeads` reviewed heads each drew a blocking verdict, so Doctor is stopped on it and the PR is parked for the operator through the Doctor-cycle-cap record) | `loom.repo`, `loom.pr_number`, `loom.review_thrash.heads` (the streak's length), `loom.review_thrash.blocking` (the `(head, reviewer)` pairs of it that are blocked), and each reviewer's blocked-head count: `loom.review_thrash.judge` (the Judge or the independent second review, #16709), `loom.review_thrash.ee_key`, `loom.review_thrash.market_key`, `loom.review_thrash.unattributed` (a `changes-requested` verdict comment that names no runtime) | which PRs thrashed between reviewers and for how many heads — the loop that ran to 15 Doctor heads on one ratification PR (#17167) with no cap park. Status `ok` |
+| `review_thrash.head` span | instant, its own root, through the ops sink; one per reviewed head of the streak a `review_thrash.park` span records (Issue #17167), oldest first | `loom.repo`, `loom.pr_number`, `loom.head_sha` (the head, as its longest verdict marker names it), `loom.review_thrash.index` (its place in the streak, 1-based), `loom.review_thrash.blocking` (the reviewers blocking it), and each reviewer's count of blocking verdicts there: `loom.review_thrash.judge` (2 when both the Judge and the second review rejected it), `loom.review_thrash.ee_key`, `loom.review_thrash.market_key`, `loom.review_thrash.unattributed` | each head's count of new blocking verdicts per reviewer (0 for a reviewer that approved, did not review that head, or retracted). Status `ok` |
 | `loom.fleet_dispatch.call` span | its own root, through the ops sink; one per call on each side, `loom.fleet_dispatch.side` says which: `captain`, one per request the fleet-dispatch captain (`loom-daemon fleet-dispatch serve`, #12449) answered; `worker`, one per call a worker makes to it (#12450). Spec `docs/design/fleet-captain-dispatch.md` | `loom.fleet_dispatch.side` (`captain` / `worker`), `loom.fleet_dispatch.host` (on the captain the caller's roster host id, `-` before it is identified; on a worker its own), `loom.fleet_dispatch.endpoint` (`/v1/heartbeat` / `/v1/claim` / `/v1/refuse` / `/v1/release`, `other` for a path the captain does not serve), `loom.fleet_dispatch.latency_ms`, `loom.fleet_dispatch.status` (HTTP status; on a worker `0` with no answer), `loom.fleet_dispatch.result` (`granted` / `refused` / `ok` / `error`, the same set on both sides), `loom.fleet_dispatch.reason` (the refusal reason, `refuse` token, release outcome, or the error class: on a worker `transport` / `status_5xx` / `status_4xx` / `malformed`), `loom.fleet_dispatch.server_epoch`, `loom.assignment.id`, `loom.fleet_dispatch.step` (the step's wire name, when the call names an item), and on a refused claim (#12707) `loom.fleet_dispatch.retry_after_s` (integer seconds), `loom.fleet_dispatch.held_by` (the holding host, only when the captain names one: absent on a no-progress hold), `loom.fleet_dispatch.holder_assignment_id` (#12740: the holder's assignment id, on the captain's span only, only on a `held` refusal from a live row, so absent on a no-progress hold; the wire response does not carry it) and, when the refusal is a no-progress hold (`reason` `no_progress_cooldown` on the captain, `cooldown` on a worker), `loom.fleet_dispatch.hold_until` (RFC 3339 UTC wall clock: the span's time plus `retry_after_s`; no monotonic value is exported). The captain's span also carries that hold's `loom.fleet_dispatch.hold_rung` (consecutive no-progress releases), `loom.fleet_dispatch.hold_set_by_outcome` and `loom.fleet_dispatch.hold_set_by_assignment_id` (the release that set it), and `loom.fleet_dispatch.hold_kind` (the step kind, e.g. `champion_hold_reevaluate`, whose inputs the hold stored; absent on a time-only hold, #16722). A claim refused because its inputs are unchanged has `reason` `unchanged_inputs` on the captain and `unchanged` on a worker, with the same hold keys; its `hold_rung` is the rung it re-armed. On a `champion_merge` claim, release or expiry (#13009) the captain's span also carries `loom.fleet_dispatch.merge_slot_holder`: the repo's `champion_merge` holder (an assignment id) after the call, or `none`, so a holder that outlives its release is visible without joining refusals. Key ETA queries on `reason`, not on `held_by`. Each key is emitted only when known. And `loom.repo` with `loom.issue` or `loom.pr_number` (by whether the step acts on a PR) when the call names an item; a worker's span also carries `loom.role` (the step's role name, as on `loom.dispatch.step`) | which host asked for what and what the captain answered, and when a worker could not reach it (design §12). Both sides use the same keys and values, so one query joins them. Status `error` on a captain's non-200 answer and on a worker's call with no usable answer. `loom.dispatch.step` carries the same `loom.assignment.id` on a granted step, and on a step a captain refused `loom.dispatch.held_by`, `loom.dispatch.retry_after_s` and (for `captain_cooldown`, and for `skipped_unchanged`: a claim the captain refused because its inputs equal those of the last no-progress run of its kind, #16722) `loom.dispatch.hold_until` (#12707), and (#12875) on a step the captain granted after an earlier assignment of the same repo, item and step ended: `loom.dispatch.attempt` (how many earlier assignments ended), `loom.dispatch.prev_assignment_id` (join it to the earlier step's `loom.assignment.id`) and `loom.dispatch.prev_end` (`released` / `expired` / `host_lost`, the last when the worker released it because its host was lost to a spot interruption, #12876). A first grant, and a renewed one, carries none of the three. The captain's lineage record is bounded (4096 steps, 24 h) and in memory only: a captain restart resets `attempt`. Each assignment that expires also gets a captain span with `loom.fleet_dispatch.endpoint` `expire`, `loom.fleet_dispatch.result` `expired` and `loom.fleet_dispatch.reason` `lease_expired`, carrying the host, `loom.repo`, `loom.issue` or `loom.pr_number`, `loom.fleet_dispatch.step` and `loom.assignment.id` of the row (a held row's expiry emits none). The captain also hosts the fleet issue-filing lock (#13918): `/v1/filing-lock` (`result` `granted` / `refused`; `reason` `granted`, `refreshed` or `held`, with `held_by` and `retry_after_s` on a refusal) and `/v1/filing-unlock` (`reason` `released`, `not_holder` or `empty`, and `loom.fleet_dispatch.hold_ms`: how long the slot was held, on `released` only), and a hold whose holder never unlocked ends in a captain span with `loom.fleet_dispatch.endpoint` `filing-expire`, `result` `expired`, `reason` `lease_expired` and `hold_ms`. A worker's filing span is one per acquire, whose `latency_ms` is the whole wait: `result` `granted`, `refused` with `reason` `deferred` (the slot stayed held past the bounded wait; the burst did not file), or `error` with `reason` `fallback` or the failed call's token (the burst filed under the host lock alone: the fallback count). The worker side runs in the one-shot `fleet-dispatch filing-lock` subcommand, which registers the standalone ops sink at startup and flushes its queue once at exit (#14129); what a flush could not export within its bound stays queued, retried by the next filing's flush |
 
 GitHub rate limit (Issue #10022):
@@ -2619,7 +2600,6 @@ GitHub rate limit (Issue #10022):
 | `loom.stage_entry.lookups` | delta `Sum` | `{lookup}`; labels `repo`, `kind` | stage-entry times the step engine's provider (`step_dispatch::stage_entry`, #11897) looked up since the previous point, flushed on the same tick, by the source that answered in `kind`: `mirror` (the state mirror's per-item `labels_at`), `events` (the issue's `labeled` events, from the provider's persisted cache or one budgeted read), `created` (the item's creation time) or `none` (not even that). The `mirror` + `events` share is the stage-age coverage the step-dispatch design gates on (#11894). Nothing consumes the provider yet, so the series is empty until the item draw lands. Past 1024 series a new one is counted under `repo` = `overflow`. Accumulated only while an ops sink is registered |
 | `loom.feed.completions` | delta `Sum` | `{completion}`; labels `kind`, `outcome` | Merged-PR reports acknowledged since the previous point. The `kind` is `sweep_exit` (the historical label for a sweep, now recorded at its numbered merge phase), `step` (a Champion merge verdict) or `reconcile` (captain catch-up). The reporter records `outcome=narrated`. The direct measure of merged work reaching the feed: a step emits no `sweep.completed`, so since step dispatch (#12009) that record no longer tracks it. Accumulated only while an ops sink is registered |
 | `loom.feed.reconcile_passes` | delta `Sum` | `{pass}`; label `outcome` | merge-reconciliation ticks of the narration sink that had a workspace to visit (#12152), by `outcome`: `ran` (the forge answered; the workspace's watermark advanced), `deferred` (the rate-limit breaker was cooling; the tick is not spent and the workspace catches up from its watermark later) or `failed` (the forge read failed; the watermark holds). Accumulated only while an ops sink is registered |
-| `loom.ci.queue_depth` | `Gauge` | `{run}`; label `repo` | workflow runs with `status == "queued"` in the page the CI telemetry poll fetched for the repo (#11993), one point per repo per cycle (`0` when none), counted from the run listing `poll_repo` already reads, so it adds no GitHub request. A run older than the rescan floor that is still queued is not counted. Fleet CI contention at that instant, beside the per-run `loom.ci.queued_ms` on `ci.run` / `ci.job` |
 | `loom.fleet_dispatch.fallback_ticks` | `DeltaCounter` | `{tick}`; label `reason` | step ticks a fleet-dispatch worker ran in fallback (Issue #12450), `reason` the failed call's token that entered it (`transport`, `status_5xx`, `status_4xx`, `malformed`). Fallback ticks draw one round with no free `claim_lost`. Host-level: the resource names the host |
 | `loom.fleet_dispatch.refusals` | `Sum` (delta) | `{claim}`; labels `kind` (`claim` / `refuse`), `reason` | claims the captain refused, by reason (`held` / `grace` / `not_eligible` / `cap`, and `no_progress_cooldown` for a refusal by a no-progress hold, #12541; the wire reason is `cooldown`, #12551; `unchanged_inputs` for a claim whose inputs equal those of the last no-progress run of its kind, #16722, wire reason `unchanged`), and workers' `refuse` calls, by token (#12449) |
 | `loom.fleet_dispatch.expired` | `Sum` (delta) | `{assignment}`; label `kind` (`assignment` / `hold`) | captain rows that reached their TTL: a granted or live row nobody renewed, released or refused, or a `claim_lost` hold that ran out (#12449) |
@@ -2659,7 +2639,7 @@ span's `github.account`, `account` is `app-<app id>`,
 `unknown`. `reason` and
 `loom.ratelimit.source` ∈ `work_finder`, `claim_reconciliation`,
 `role_runner`, `epic_supervisor`, `quarantine_reconciliation`,
-`ci_telemetry`, `outcome_journal`, `other` (`star_liveness` until #11104). Names follow the
+`outcome_journal`, `other` (`star_liveness` until #11104). Names follow the
 `github.ratelimit.*` prefix of an external fleet schema.
 
 **Usage spans: scope, sources, and how to total them (#9204, #9303).**
@@ -3685,8 +3665,8 @@ in `daemon-reference.md` for the full design:
   this host (i.e. each one's most recent `fleet_captain::arm_singleton_job`
   call resolved `Armed` here). Omitted/empty on a host that is not the
   captain, on a host with no declared singleton jobs at all, and on a record
-  from a pre-#8848 daemon. The in-daemon job names are `ci-telemetry-poll`
-  and `intake-reconcile` (W7; its absence
+  from a pre-#8848 daemon. The in-daemon job name is `intake-reconcile`
+  (W7; its absence
   on the captain is today's only sign that the fleet has no intake producer).
 - `exporters` / `exported_kinds` (#10196) — export coverage: the exporter names
   that actually started in the emitting process (misconfigured, never-started
@@ -3695,8 +3675,8 @@ in `daemon-reference.md` for the full design:
   no exporter started), never "exports nothing".
 - `captainless_singleton_jobs` (#9014) — in-daemon singleton-job names whose
   most recent gate check was refused because **no** `fleet.captain` is
-  declared at all, so the job runs on no host (e.g. `["ci-telemetry-poll"]`
-  on a host with `autonomous.ciTelemetry.enabled` and no captain). A routine
+  declared at all, so the job runs on no host (e.g. `["intake-reconcile"]`
+  on a host that should be the captain and has no `fleet.captain`). A routine
   not-this-host refusal is not listed. Omitted when empty. It is not yet on
   the public redaction allowlist, so the public view drops it.
 
@@ -3818,15 +3798,141 @@ than a `0`; the next successful read is exported as it is, lower or higher.
 Additive optional field: no `schema_version` bump, and a record written
 without it decodes with the field absent.
 
+**Task counts (Issue #17313).** Beside the RSS, each record carries two more
+optional counts, read on the same tick and exported the same way — raw, one
+series per host under the Resource's host identity, no `_ewma_` twin, and no
+point for a tick whose read failed:
+
+| Field | Gauge | Unit | Source |
+|---|---|---|---|
+| `daemon_threads` | `loom.daemon.threads` | `{thread}` | `Threads` from `/proc/self/status` |
+| `user_slice_tasks` | `loom.host.user_slice_tasks` | `{task}` | `pids.current` of the invoking user's systemd slice (`/sys/fs/cgroup/user.slice/user-<uid>.slice`, cgroup v2) |
+
+`daemon_threads` is the exporting `loom-daemon` process's own thread count;
+`user_slice_tasks` counts every task (processes and threads) charged to the
+user's slice — the daemon and each agent subtree under it. Together they time
+a thread-spawn refusal (`EAGAIN`) and place it: a rising `daemon_threads`
+means the daemon itself grew, a rising `user_slice_tasks` over a flat
+`daemon_threads` means something under the daemon did. Both are Linux-only
+and absent on any other platform. A real zero is exported as `0` (a slice
+with nothing in it); only an unreadable value is omitted. Additive optional
+fields: no `schema_version` bump, and a record written without them decodes
+with both absent.
+
+**Daemon unit cgroup (Issue #17325).** The two counts above do not name the
+ceiling that refused threads on loom-crew-5: the daemon's own unit cgroup
+(`loom-daemon.service`, `TasksMax`) holds the agent subtrees and sat at its
+`pids.max` while the user slice stayed far below its own. Each record therefore
+also carries three optional counters of the cgroup that `/proc/self/cgroup`
+resolves to (its `0::` entry, under the cgroup v2 mount at `/sys/fs/cgroup`),
+exported the same way — raw, one series per host, no `_ewma_` twin, one
+independent point per counter:
+
+| Field | Gauge | Unit | Source |
+|---|---|---|---|
+| `daemon_unit_pids_current` | `loom.daemon.unit_pids_current` | `{task}` | `pids.current` |
+| `daemon_unit_pids_max` | `loom.daemon.unit_pids_max` | `{task}` | `pids.max` (`TasksMax`) |
+| `daemon_unit_pids_events_max` | `loom.daemon.unit_pids_events_max` | `{event}` | the `max` line of `pids.events`: fork/clone refusals charged to the cgroup |
+
+Each is absent, never `0`, when it cannot be read: not Linux, cgroup v1, or a
+cgroup the daemon cannot resolve under the mount. A `pids.max` of `max`
+(unlimited) is not a number, so it has no point. A path spelled with `..` (a
+cgroup outside the namespace root) is not joined to the mount, and reads as
+absent. `unit_pids_events_max` only grows while the cgroup lives; its increase
+across a window is the number of refusals in it. Additive optional fields: no
+`schema_version` bump.
+
+A private cgroup namespace does not by itself make them absent. It shows a
+cgroup at its root as `0::/`, which joins to the root of whatever is mounted at
+`/sys/fs/cgroup`; which cgroup that is depends on the mount, not on the
+namespace. A container runtime that mounts the container's own cgroup there
+(Docker's default on cgroup v2, `cgroupns=private`) makes it that cgroup, so
+all three counters are present and describe the container. Measured in
+`docker run --cgroupns=private` on cgroup v2: `pids.max` followed
+`--pids-limit`, and all three equalled the host's own reading of that cgroup. A
+namespace entered without such a mount (`unshare -C` alone) leaves the real
+root cgroup there, which has no `pids.*` files, so all three are absent
+(measured).
+
+**CPU package energy (Issue #17238).** On Linux each record also carries the
+optional `cpu_package_energy_joules`: the energy the host's CPU packages have
+drawn, cumulative, in joules. It comes from the kernel's powercap interface:
+every top-level `intel-rapl:<n>` zone under `/sys/class/powercap`, read through
+its `energy_uj` (microjoules) and `max_energy_range_uj`, each package once. The
+`core`, `uncore` and `dram` zones (`intel-rapl:<n>:<m>`) are parts of a package
+and are not read, so a package is never counted twice. It is exported raw as
+one gauge-typed series per host, `loom.host.cpu_package_energy_joules_total`
+(unit `J`), the way `host.health` exports its own cumulative counters
+(`loom.host.swap_in_bytes_total`): no `_ewma_` twin and not a `SIGNALS` entry.
+Additive optional field: no `schema_version` bump, and a record written without
+it decodes with the field absent.
+
+**Counter semantics.** The value never decreases while one daemon runs.
+
+- *First read*: the counters as read, summed over the packages. A reading, not a
+  zero baseline.
+- *Every later tick* adds what each package consumed since the previous tick. A
+  package's counter wraps within its own `max_energy_range_uj` (65,532,610,987
+  µJ, about 65.5 kJ, on the host this was built on: every few minutes at server
+  power); the wrap is undone with the reported range, so the total passes the
+  range without a jump.
+- *Reset*: the counter restarts from a lower value, falling by more than a wrap
+  explains. That interval adds nothing: the total holds, and the new reading is
+  the baseline. The test is a ceiling: a decrease counts as a wrap only when the
+  energy it implies is at most 1 kW sustained over the interval between the two
+  reads (`MAX_PACKAGE_WATTS`), well above any shipping server socket's rating. A
+  reset that begins with the counter in the last few kilojoules of its range is
+  indistinguishable from a wrap and is counted as one; the ceiling bounds that
+  mistake to one interval of at most 1 kW per package.
+- *Gap*: a tick that could not read every package has no point, never `0`. When
+  the counters return they are a fresh baseline: what they gained in between is
+  not added, because nothing proves they ran on. A package that appears or
+  disappears mid-run likewise adds or subtracts nothing by itself.
+- *Daemon restart*: the total starts again from the kernel's counters, which
+  are lower by every wrap the last daemon undid, so the series steps down there
+  and a consumer treats it as a reset.
+
+**Absent when unreadable.** The reading is all of the host's packages or none:
+a host with one unreadable package zone exports no point rather than a sum that
+quietly leaves a package out. That is the usual state for a daemon running as
+an ordinary user: on the host this was built on the package zones' `energy_uj`
+is mode `0400` (root only), so the daemon has no reading until an operator
+grants its user read access to those files. No powercap class, no `intel-rapl`
+driver (most VMs, every non-Linux host), or a zone file that is missing or
+malformed is absent the same way.
+
+**From energy to watts.** Watts are a difference of the cumulative value over
+an interval; the absolute value matters only within one daemon run. For points
+`(t_i, E_i)` in seconds and joules over a stated window:
+
+- average watts: `(E_last - E_first) / (t_last - t_first)`
+- peak interval-average watts: the largest `(E_i - E_j) / (t_i - t_j)` over
+  each pair of consecutive points `j`, `i`
+
+Example: one socket sampled every 5 s over a 60 s window, 13 points. The
+counter's gain per interval, in joules, is 750 eight times, then 1200, 600, 900
+and 300; it wrapped once between the 6th and 7th point, which the total does not
+show. The series runs from `41000.0` to `50000.0`. Average watts over the window
+are `(50000 - 41000) / (60 - 0) = 150`; the peak interval-average is
+`1200 / 5 = 240` W, between the 9th and 10th point. An interval that spans a
+reset or a gap reads as low power, never as a spike. (These numbers are the unit
+test `the_documented_window_example_yields_its_mean_and_peak_watts`.)
+
+**Scope.** This is CPU package energy: what the processor packages report
+drawing, not the machine's wall draw. Fans, drives, add-in cards, the power
+supply's own losses and anything on another rail are outside it, and RAPL itself
+is an estimate. Whole-machine power needs an external meter.
+
 **Absent is never zero.** A reading that failed, a counter that went backwards
 (reboot or reset) and the first tick of any rate have no data point, and the
-filter keeps its state instead of taking a fake zero. A volume that is not
-filling has no fill rate above zero and no time-to-full. A filter that has gone
-unread for more than five time constants re-seeds. Linux reads every signal;
-macOS reads load, memory pressure, swap and volume space, and leaves CPU
-utilisation, disk I/O and network absent (no cheap non-blocking source). The
-`volume` label is a closed value, never a path, and is on the collector's
-datapoint allowlist.
+filter keeps its state instead of taking a fake zero. The cumulative package
+energy is the one counter that stays through a reset: it holds its value, as
+above. A volume that is not filling has no fill rate above zero and no
+time-to-full. A filter that has gone unread for more than five time constants
+re-seeds. Linux reads every signal; macOS reads load, memory pressure, swap and
+volume space, and leaves CPU utilisation, disk I/O and network absent (no cheap
+non-blocking source). The `volume` label is a closed value, never a path, and is
+on the collector's datapoint allowlist.
 
 ### `host.export`
 

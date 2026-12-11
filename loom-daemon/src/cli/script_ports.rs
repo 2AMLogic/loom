@@ -134,6 +134,15 @@ pub(crate) enum ScriptPortCommand {
     #[command(subcommand)]
     Scratch(super::scratch::ScratchCommand),
 
+    /// `loom-daemon sandbox exec` (#17185, phase 1 of #17182): run a command
+    /// under a Landlock ruleset — read everywhere, write only to one worktree
+    /// and the directories a Loom agent legitimately writes — then `exec` it in
+    /// the launcher's place. One `# LOOM_SANDBOX status=<…>` line on stderr;
+    /// a kernel without Landlock runs the command unsandboxed, never failing.
+    /// Not a port: brand-new logic, native per the shell-language policy.
+    #[command(subcommand)]
+    Sandbox(super::sandbox_exec::SandboxCommand),
+
     /// `worktree.sh`'s WIP-shelving verbs (#8195, slice 2): `snapshot`,
     /// `stash-push`, `stash-pop`. The part of that script whose entire purpose
     /// is not losing somebody's uncommitted work — and whose `stash-push` runs
@@ -489,6 +498,13 @@ pub(crate) enum ScriptPortCommand {
     /// `contract` script's name, so it lives here, not in the script.
     RamScopeLimit(super::ram_scope_limit::RamScopeLimitArgs),
 
+    /// Resolve the per-agent systemd TasksMax from LOOM_SWEEP_TASKS_MAX.
+    TasksScopeLimit {
+        /// Check that the user manager accepts TasksMax before returning it.
+        #[arg(long)]
+        probe: bool,
+    },
+
     /// Refuse content carrying a credential shape — a Claude OAuth/API key,
     /// GitHub/Tailscale/Slack token, AWS key id, private key — whatever its
     /// path (#9133). Backs the `guard-loom-workflow.sh` commit/push check,
@@ -631,6 +647,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::Worktree(cmd) => cmd.run(),
             ScriptPortCommand::CargoTargetDir(cmd) => cmd.run(),
             ScriptPortCommand::Scratch(cmd) => cmd.run(),
+            ScriptPortCommand::Sandbox(cmd) => cmd.run(),
             ScriptPortCommand::WorktreeWip(cmd) => cmd.run(),
             ScriptPortCommand::WorktreeReset(args) => args.run(),
             ScriptPortCommand::WorktreeUpstream(args) => args.run(),
@@ -680,6 +697,9 @@ impl ScriptPortCommand {
             ScriptPortCommand::ChampionHold(cmd) => cmd.run(),
             ScriptPortCommand::CheckPointsMarker(args) => args.run(),
             ScriptPortCommand::RamScopeLimit(args) => args.run(),
+            ScriptPortCommand::TasksScopeLimit { probe } => {
+                super::ram_scope_limit::run_tasks(probe)
+            }
             ScriptPortCommand::SecretScan(args) => args.run(),
             ScriptPortCommand::NotifyClearedBlockers(args) => {
                 args.run_gated(crate::tools_mode::Entry::Daemon)
@@ -718,8 +738,10 @@ pub(crate) enum MergePrCommand {
 
     /// Refuse a plain merge whose head has a required context that concluded
     /// red (#10688); hold (exit 3) on a missing/pending one.
-    /// `--allow-red-required <ctx>` overrides named contexts with an audit
-    /// comment. Exit 0 = clean/bypassed, 1 = refuse, 2 = forge unreadable.
+    /// `--allow-red-required <ctx>` overrides named red contexts and
+    /// `--allow-missing-required <ctx>` (#17273) overrides named missing/pending
+    /// contexts, each with an audit comment. Exit 0 = clean/bypassed, 1 = refuse,
+    /// 2 = forge unreadable.
     RequiredChecks(super::merge_pr_required_checks::RequiredChecksArgs),
 
     /// The pre-merge `loom:pr` review-signal guard (#7419): refuse a merge

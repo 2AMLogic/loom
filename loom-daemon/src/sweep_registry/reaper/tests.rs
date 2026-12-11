@@ -2772,3 +2772,68 @@ async fn reaper_still_resumes_a_non_clean_exit_with_no_checkpoint_progress() {
     );
     std::env::remove_var("LOOM_REPO");
 }
+
+/// #17313: the reaper's loop on a registry lock a panicked tick has poisoned.
+/// The loop used to log one ERROR and `return` at the poison, so the daemon
+/// then ran without a reaper for the rest of its life. It now reads on
+/// through the recovered lock: the ticks keep coming, nothing is logged at
+/// ERROR, and the poison is reported once rather than once per tick.
+#[test]
+#[serial]
+fn the_reaper_loop_keeps_ticking_on_a_poisoned_registry() {
+    let dir = tempdir().unwrap();
+    let registry = poisoned_registry(dir.path());
+    let interval = Duration::from_millis(20);
+
+    // One signal per tick, fired as the locked reap pass ends: the loop got
+    // through `reap_once` on the poisoned lock and is on its way to take the
+    // lock again for the heartbeat. A single process-wide slot, so the hook
+    // demands `#[serial]` and a guard that clears it on every exit path.
+    let (tick_tx, tick_rx) = std::sync::mpsc::channel();
+    test_hooks::set_entering_unlocked_poll_hook(tick_tx);
+    struct HookGuard;
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            test_hooks::clear_entering_unlocked_poll_hook();
+        }
+    }
+    let _hook_guard = HookGuard;
+
+    // A current-thread runtime keeps the spawned loop on this thread, where
+    // the thread-local log capture can see what it logs. Its paused clock
+    // makes the tick count a property of the loop rather than of the host's
+    // load: idle time advances straight to the next timer, so eight
+    // intervals pass however busy the machine running the test is.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let logs = crate::test_log_capture::capture_logs(|| {
+        rt.block_on(async {
+            let reaper = spawn_reaper_task_every(std::sync::Arc::clone(&registry), interval);
+            // Eight intervals. A loop's next `tick().await` only arms once
+            // the previous tick's body has returned, so a loop that had
+            // returned at its first poisoned lock would be finished here.
+            tokio::time::sleep(interval * 8).await;
+            assert!(
+                !reaper.is_finished(),
+                "the reaper loop ended on the poisoned lock instead of ticking on"
+            );
+            reaper.abort();
+        });
+    });
+    let ticks = tick_rx.try_iter().count();
+    assert!(ticks >= 3, "only {ticks} reaper tick(s) in eight intervals");
+
+    assert!(
+        logs.iter().all(|(level, _)| *level != log::Level::Error),
+        "nothing at ERROR once the loop recovers: {logs:?}"
+    );
+    let poison: Vec<_> = logs
+        .iter()
+        .filter(|(_, message)| message.contains("poisoned"))
+        .collect();
+    assert_eq!(poison.len(), 1, "the poison is reported once, not once per tick: {logs:?}");
+    assert_eq!(poison[0].0, log::Level::Warn, "{logs:?}");
+}

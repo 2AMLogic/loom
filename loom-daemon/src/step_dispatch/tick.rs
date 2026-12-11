@@ -70,6 +70,18 @@
 //! tick at `pass_limit` with its slots empty. The ledger cools each refused
 //! pair, so the same PR is not drawn again before the cooldown ends.
 //!
+//! An **excluded-runtime refusal** ([`REFUSAL_RUNTIME_EXCLUDED`], #17336: an
+//! independent second review drawn on a runtime the first approval already
+//! used, #16709) is a cheap pass on its own bound,
+//! [`MAX_FREE_RUNTIME_EXCLUDED_PER_TICK`]. It is refused at spawn before any
+//! lock, claim or session, and while every other runtime is out of quota the
+//! same Judge PRs stay at the top of the weighted draw: charged as ordinary
+//! passes, ~32 of them ended every tick at `pass_limit` with Claude-eligible
+//! work behind them unreached. The refusal is still counted in
+//! [`TickReport`]'s pass counts and reads as a `HostConstraint` row. The ledger
+//! cools each refused pair (`step_end::ledger_reason`), so steady state is one
+//! draw per pair per cooldown, not one per tick.
+//!
 //! An **unverifiable claim** ([`REFUSAL_CLAIM_UNVERIFIED`]) is the exception
 //! to "draw again" (#12260): the pre-claim's lease reads and post run on the
 //! forge owner's writer installation, so when one cannot be verified (in
@@ -135,6 +147,18 @@ pub const REFUSAL_CI_PENDING: &str = crate::sweep_registry::step_spawn::CI_PENDI
 /// failure (#12700) in another coat. Its own bound: more than a lost claim's
 /// (no claim subprocess), fewer than a captain's (a forge read each).
 pub const MAX_FREE_CI_PENDING_PER_TICK: u32 = 64;
+/// The spawn refusal when no runtime on this host can serve an independent review:
+/// a host constraint, and a cheap pass like a captain refusal (#17336).
+pub const REFUSAL_RUNTIME_EXCLUDED: &str = "runtime_excluded";
+/// At most this many [`REFUSAL_RUNTIME_EXCLUDED`] refusals in one tick are
+/// free (#17336): they spend no pass and no slot draw. The refusal is made
+/// before any lock, claim or forge call, so, like a captain refusal, its bound
+/// is larger than a lost claim's. When every non-Claude runtime is out of
+/// quota the 2026-12-09 incident saw ~80 such PRs per host sit at the top of
+/// the draw; a bound above that reaches the Claude-eligible work behind them,
+/// and draws stay without replacement, so the tick still ends when its pool
+/// drains.
+pub const MAX_FREE_RUNTIME_EXCLUDED_PER_TICK: u32 = 128;
 /// The reason a second Champion merge in one repo is held back (design §6):
 /// the queue row's detail. Since #12494 it is not a pass: the item leaves the
 /// pool before the draw ([`exclude_claimed`], [`ItemDraw::close_steps`]).
@@ -502,7 +526,7 @@ pub fn disposition_of(reason: &str) -> Qd {
         | "no_token_pool"
         | "token_selection_failed"
         | "runtime_rejected"
-        | "runtime_excluded"
+        | REFUSAL_RUNTIME_EXCLUDED
         | "model_runtime_mismatch"
         | "admission_refused" => Qd::HostConstraint,
         "roll_paused" => Qd::DeferredCapacity,
@@ -983,11 +1007,13 @@ pub(crate) fn run_with_role_holds(
     // head of the next round.
     let concurrency = limits.spawn_concurrency.max(1);
     // Each open slot's draws and, of those, the free ones (`claim_lost`,
-    // captain and running-CI refusals), in the order the slots opened.
+    // captain, running-CI and excluded-runtime refusals), in the order the
+    // slots opened.
     let mut open: Vec<(u32, u32)> = Vec::new();
     let mut free_losses = 0u32;
     let mut free_captain = 0u32;
     let mut free_ci_pending = 0u32;
+    let mut free_runtime_excluded = 0u32;
     let mut captain_capped = false;
     let mut gave_up = 0usize;
     let mut opened = 0usize;
@@ -1192,15 +1218,22 @@ pub(crate) fn run_with_role_holds(
                             | REFUSAL_CAPTAIN_NOT_ELIGIBLE
                     );
                     let ci_pending = reason == REFUSAL_CI_PENDING;
+                    // An excluded-runtime refusal (#17336) has its own too.
+                    let runtime_excluded = reason == REFUSAL_RUNTIME_EXCLUDED;
                     let (spent, bound) = if captain {
                         (&mut free_captain, MAX_FREE_CAPTAIN_REFUSALS_PER_TICK)
                     } else if ci_pending {
                         (&mut free_ci_pending, MAX_FREE_CI_PENDING_PER_TICK)
+                    } else if runtime_excluded {
+                        (&mut free_runtime_excluded, MAX_FREE_RUNTIME_EXCLUDED_PER_TICK)
                     } else {
                         (&mut free_losses, MAX_FREE_CLAIM_LOST_PER_TICK)
                     };
                     let free_pass = !limits.fallback
-                        && (captain || ci_pending || reason == REFUSAL_CLAIM_LOST)
+                        && (captain
+                            || ci_pending
+                            || runtime_excluded
+                            || reason == REFUSAL_CLAIM_LOST)
                         && *spent < bound;
                     if free_pass {
                         *spent += 1;

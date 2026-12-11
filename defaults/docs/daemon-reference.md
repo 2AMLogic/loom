@@ -2360,22 +2360,30 @@ listed below (`.loom/roles/<f>` maps to `defaults/roles/<f>`,
 `resync-installed.sh` copies one `sync_one` each included (#16131): each has an
 exact-match entry, and the two whose source is named differently map as
 `.loom/README.md` to `defaults/.loom-README.md` and `.loom/pricing.json` to
-`defaults/pricing.json`. A `defaults/` entry that is a symlink at the tag is
+`defaults/pricing.json`. The two `.loom` guides (`.loom/CLAUDE.md`,
+`.loom/AGENTS.md`) are installed byte for byte from `defaults/.loom/<name>`
+(#16398), so they too are exact-match entries (#16368). A `defaults/` entry that is a symlink at the tag is
 read through the link, to its target's blob (#16338): `resync-installed.sh`
 copies it dereferenced, while the forge reports the link as a file carrying
 the link's own blob, which never equals the copy's. A target outside
 `defaults/`, absent, itself a symlink, or an unreadable link or target holds,
-naming the path. The four paths with no counterpart to
-byte-compare are proved in `waiver.rs::prove` instead, each failing closed
-(a removal or rename of one holds): `.claude/settings.json` is proved to be
-exactly the installer's hook wiring recomputed from the base and compared as
-JSON (`settings_wiring`, #16142); `.github/labels.yml` to be the base with only
-its managed labels block replaced by the tag's own block
-(`labels_block`, #16325); `.gitignore` to be the base plus added lines only,
-each a member of the daemon's `EPHEMERAL_PATTERNS` (`gitignore_additions`,
-#16325); and `.loom/install-metadata.json`, which has no counterpart, is
-admitted when added or modified in place, with its version checked separately
-in `prove` (the head's `loom_version` must equal the PR title's version). The
+naming the path. `waiver.rs::prove` checks four paths that have no counterpart to
+byte-compare. Removing or renaming any of them holds the PR.
+
+- For `.claude/settings.json`, the daemon reads the release's declaration in
+  `hook_wiring.rs` and requires the tag's `hook_wiring/rules.rs` to match its
+  compiled installer rules byte for byte. It applies those rules to the base
+  with the tag's table and launchers, then compares the resulting JSON with
+  the head. Missing, unreadable or unfamiliar rules hold the PR
+  (`settings_wiring`, #16142, #16951).
+- `.github/labels.yml` must match the base with only its managed labels block
+  replaced by the tag's block (`labels_block`, #16325).
+- `.gitignore` may only add lines from the daemon's `EPHEMERAL_PATTERNS`
+  (`gitignore_additions`, #16325).
+- `.loom/install-metadata.json` may be added or modified in place. `prove`
+  checks that the head's `loom_version` matches the version in the PR title.
+
+The
 per-path rules are those in `champion-pr-merge.md` § "Resync waiver for the
 kept-set hold (#13096)". Operator ruling r7-q33
 makes the release tag the review point for gate content, so **byte-identical
@@ -2397,18 +2405,43 @@ the non-strict proof still byte-checks only the kept set. `forge resync-waiver
 the same fields and `retired_removed`.
 
 A **removal** lands on the strict proof only as a retirement the installer
-itself makes (#16535), and only for the Loom kind. `resync-installed.sh`'s
-`remove_retired_files` deletes a path when `defaults/.loom-retired.list` names
-it. The proof requires an entry in the list **at the tag** that resolves to
+itself makes (#16535), and only for the Loom kind. Two installer mechanisms
+retire files: `resync-installed.sh`'s `remove_retired_files`, which deletes a
+path when `defaults/.loom-retired.list` names it, and `retire_agent_skills`
+(#12507), which derives retired `.agents/skills/loom-<name>/SKILL.md` mirrors
+from the `<!-- loom-managed-skill -->` ownership marker without listing them in
+`defaults/.loom-retired.list` (#16670). For a listed payload path, the proof
+requires an entry in `defaults/.loom-retired.list` **at the tag** that resolves to
 the exact installed destination (for example,
-`commands/loom/<f>` maps to `.claude/commands/loom/<f>`). A complete Git tree
-listing at the tag must confirm the absence of its `defaults/` counterpart,
-and the PR **base** must have held a **regular file** at the destination (git mode `100644` or `100755`, read
+`commands/loom/<f>` maps to `.claude/commands/loom/<f>`), a complete Git tree
+listing at the tag confirming the absence of its `defaults/` counterpart,
+and a **regular file** at the destination in the PR **base** (git mode `100644` or `100755`, read
 from the tree — the contents API follows a symlink and calls it a file).
-Everything else refuses, fail closed: a path the list does not name, a
-counterpart still at the tag, a list that is absent or unreadable at the tag, a
+For a `.agents/skills/loom-<name>/SKILL.md` removal, the proof requires a
+complete Git tree listing at the tag confirming `defaults/.agents/skills` is
+present while `defaults/.agents/skills/loom-<name>` is absent, and a regular
+file at the destination in the PR base whose content carries
+`<!-- loom-managed-skill -->` (leaving consumer-authored or detached `SKILL.md`
+files refused). The installer retires nothing unless the release ships at least
+one readable `loom-*/SKILL.md` carrying that marker, so the proof also reads
+the tag's `defaults/.agents/skills/loom-*/SKILL.md` files (once per proof) and
+refuses when none carries it.
+
+**Mode-only changes.** GitHub's `/pulls/{number}/files` omits `"sha"` (`null`)
+for an executable-bit-only update (`100644 -> 100755`). The proof then resolves
+the head blob from the PR head after verifying, from `git/trees`, that the head
+entry is a regular file (never a symlink). Because git gives both modes the same
+blob, it also compares the head's executable bit with what the installer
+produces: the native resync copies the tag file's mode (so a `100755` base
+becomes `100644` when the tag's file is `100644`) and then adds `+x` to every
+`*.sh` under `.loom/hooks`, `.loom/scripts` and `.loom/bin`. The expected result
+is executable when the tag's file is `100755` (a symlink is judged by its
+target) or the path is such a shell script, and the base mode is not consulted. A head
+whose executable bit differs refuses.
+Everything else refuses, fail closed: a path neither mechanism covers, a
+counterpart still at the tag, a list or tree that is absent or unreadable at the tag, a
 rename, a path with no `defaults/` mapping (the installer retires nothing
-else), and a base the proof cannot verify — **absent, unreadable, a submodule,
+else), a `SKILL.md` without the marker, and a base the proof cannot verify — **absent, unreadable, a submodule,
 or a symlink**. A symlink is the case that matters: the installer skips one
 (`-L`) and keeps the consumer's link to a file the release retired, so a PR
 deleting it is a hand removal. A **merge-gate path is never admitted as a
@@ -2416,7 +2449,8 @@ removal** (`*judge*`, `*champion*`, `merge-pr.sh`, …): a gate cannot vouch for
 its own deletion, so `scripts/experiments/judge-fanout-corpus-runner.sh`, which
 the list names, keeps the human hold, while `.loom/scripts/tests/` decides
 nothing at merge time and its retirements land like any other. A retired path
-pinned in `.loom/resync-ignore` holds, as every pinned path does. A verified
+pinned in `.loom/resync-ignore` (including `agents-skills/loom-<name>/SKILL.md`)
+holds, as every pinned path does. A verified
 kept-set retirement can be the PR's only change. The merge comment lists
 each admitted removal as an exception to the byte-identical
 claim and says what proved it instead; a removal is never a `path: sha`
@@ -6431,17 +6465,6 @@ concurrency ceiling 5" and share it with the team:
       "archiveDir": "~/.loom/transcript-archives",
       "sinks": ["local"]
     },
-    "ciTelemetry": {
-      "enabled": true,
-      "org": "2amlogic",
-      "intervalSecs": 120,
-      "excludedRepos": [],
-      "logCaptureEnabled": false,
-      "logCaptureMaxBytes": 5242880,
-      "logCaptureExcludedRepos": [],
-      "journalRotateBytes": 268435456,
-      "journalRotateKeep": 2
-    },
     "sweepOutcomeWriteback": {
       "enabled": false
     }
@@ -6607,16 +6630,7 @@ knobs not yet audited here.
 | `autonomous.autoUpdate.pauseRoll.resumeBudgetSecs` | `LOOM_AUTO_UPDATE_PAUSE_ROLL_RESUME_BUDGET_SECS` | `120` | Pause-and-roll H5 resume budget (#10832): how long the relaunch of the paused agents may take once probation has passed. An agent not reached by then is requeued with `resume-timeout`. Read at startup. |
 | `autonomous.autoUpdate.pauseRoll.minResumableAgeSecs` | `LOOM_AUTO_UPDATE_PAUSE_ROLL_MIN_RESUMABLE_AGE_SECS` | `300` (5 min) | Pause-and-roll (#10830, design `docs/design/daemon-roll-pause-resume.md` §2): an agent whose session first started less than this long ago is reset (killed and requeued with reason `young-agent-reset`) at a roll instead of being paused and resumed. The age is measured from the session's first start, carried across earlier roll resumes. `0` disables the rule. Resolved now but **not yet consumed**: no roll pauses agents until #10831/#10832 land |
 | ~~`autonomous.autoUpdate.rollWindowSecs`~~, ~~`autonomous.autoUpdate.rollWindowOffsetSecs`~~, ~~`autonomous.autoUpdate.launchdLiveReload`~~ | ~~`LOOM_AUTO_UPDATE_ROLL_WINDOW_SECS`~~, ~~`LOOM_AUTO_UPDATE_ROLL_WINDOW_OFFSET_SECS`~~, ~~`LOOM_AUTO_UPDATE_LAUNCHD_LIVE_RELOAD`~~ | — | **Removed by #10885.** They scheduled the roll window (#9132), which no longer exists: a roll is a short pause, so nothing batches rolls into a window, and the fleet floor decides when a fleet host moves. All six are accepted and ignored; a host that still sets any of them logs one `auto_update: ignored: …` WARN at startup naming them. Remove them from host configs and the fleet store |
-| `autonomous.ciTelemetry.enabled` | `LOOM_CI_TELEMETRY_ENABLED` | `false` | Periodic GitHub Actions run/job capture (#8824, phase 2 #8825). Read-only observer: it can never change a dispatch, claim, or merge decision. **Restart required** — `spawn_task` resolves the whole block once, before the poller task is spawned; it is never re-read inside the poll loop. See [`ci-observability.md`](ci-observability.md) |
-| `autonomous.ciTelemetry.owners` | `LOOM_CI_TELEMETRY_OWNERS` (comma-separated) | `["2amlogic"]` | Orgs **and user accounts** whose repos are auto-discovered and polled (#9188). Each kind comes from `GET /users/{owner}`, probed once per daemon lifetime. Wins over `org` at the same tier. Empty → unset. **Restart required** — same one-time `spawn_task` resolution as `enabled` |
-| `autonomous.ciTelemetry.org` | `LOOM_CI_TELEMETRY_ORG` | — | Deprecated single-owner alias of `owners`: one declared organization, not probed. Empty → unset. **Restart required** |
-| `autonomous.ciTelemetry.intervalSecs` | `LOOM_CI_TELEMETRY_INTERVAL_SECS` | `120` | Poll cadence. Zero/invalid → default. **Restart required** — the resolved `Duration` is baked into the `tokio::time::interval` ticker at spawn time |
-| `autonomous.ciTelemetry.excludedRepos` | *(config only)* | `[]` | **Log-capture-only** exclusions (phase 2, #8825); each entry needs `repo` **and** a non-empty `reason` — a refused entry logs a `warn!` naming why and excludes nothing. Run/job records and duration metrics are never excludable (#8827's standing policy). **Restart required** — read once by `spawn_task` |
-| `autonomous.ciTelemetry.logCaptureEnabled` | `LOOM_CI_TELEMETRY_LOG_CAPTURE_ENABLED` | `false` | Phase 2 (#8825) gate. **Restart required** — resolved once by `spawn_task` before the poll loop starts |
-| `autonomous.ciTelemetry.logCaptureMaxBytes` | `LOOM_CI_TELEMETRY_LOG_CAPTURE_MAX_BYTES` | `5242880` (5 MiB) | Per-job cap on captured log text. Zero/invalid → default. **Restart required** |
-| `autonomous.ciTelemetry.logCaptureExcludedRepos` | *(config only)* | `[]` | Repos excluded from **log capture only** — their `ci.run`/`ci.job` records and duration metrics are still captured unconditionally, same admission rule (`repo` + non-empty `reason`) as `excludedRepos`. Distinct key from `excludedRepos` deliberately: excluding a repo there would also drop its metrics, which the ci-observability policy forbids. **Restart required** |
-| `autonomous.ciTelemetry.journalRotateBytes` | `LOOM_CI_TELEMETRY_JOURNAL_ROTATE_BYTES` | `268435456` (256 MiB) | Rotate `.loom/logs/ci-telemetry.jsonl` once the export cursor has passed this many bytes **and** every line is exported (#11045). The observability export pass rotates it under `poll.lock`. Zero/invalid → default. Read on every export pass, no restart needed. See [`ci-observability.md`](ci-observability.md#journal-rotation-11045) |
-| `autonomous.ciTelemetry.journalRotateKeep` | `LOOM_CI_TELEMETRY_JOURNAL_ROTATE_KEEP` | `2` | Rotated journals kept (`ci-telemetry.jsonl.1` newest … `.N` oldest; capped at 32). `0` deletes the journal at rotation instead of keeping it. Read on every export pass |
+| `ciTelemetry` (under `autonomous`) | — | — | **Retired by #17199** with the CI telemetry poller it configured: CI telemetry reaches the store through the github-events webhook path. A host config that still carries the block is ignored — nothing reads it, so no restart is owed on its account; delete it. |
 | `autonomous.sweepOutcomeWriteback.enabled` | `LOOM_SWEEP_OUTCOME_WRITEBACK` | `false` | Post-`Success` issue write-back comment (#9056). Opt-in, unlike the safety backstops above — it posts a forge-visible comment, not a dispatch decision. Env truthy (`1`/`true`/`yes`/`on`) enables, any other value disables; wins over config. Resolved fresh at each terminal `Success` transition (not cached at startup), so a config edit takes effect on the very next sweep to finish with no daemon restart. See "Sweep-outcome issue write-back (#9056)" below |
 
 ### Post-roll check: is the work finder on? (#11934)
@@ -6829,8 +6843,8 @@ timeout, or missing repo context
 is logged and swallowed, exactly like the single issue read the record's
 `story_points` rides on (`sweep_registry::outcome_journal::complexity_signal`).
 
-**Deliberately excludes CI minutes.** `loom-daemon ci-telemetry`'s `ci.run`/
-`ci.job` records (see [`ci-observability.md`](ci-observability.md)) are keyed
+**Deliberately excludes CI minutes.** CI records (see
+[`ci-observability.md`](ci-observability.md)) are keyed
 by repo + run id with no existing join to a `sweep_id`/issue/PR — building that
 join is real, separate follow-up work, not yet implemented. The write-back
 comment says so explicitly rather than fabricating or omitting the field
@@ -8450,23 +8464,18 @@ prevent, while one that is late is merely late.
 #8848 shipped the mechanism with no real consumer and no durable
 cross-process arm reporting; #8901 closed both gaps.
 
-**First real job**: [`crate::ci_telemetry`]'s daemon-integrated poller
-(`autonomous.ciTelemetry.enabled`) now re-evaluates
-`fleet_captain::arm_singleton_job("ci-telemetry-poll", …)` every tick and
-skips the cycle when refused — a genuine "forge-wide queue check" (one GitHub
-Actions org, exactly one poller) in this module's own example vocabulary.
-**Any host that enables `ciTelemetry`, single-host setups included, must now
-also declare `fleet.captain`, or the poller runs nowhere.** The original note
-here said "multi-host fleet", which was wrong: `NoCaptainDeclared` refuses on
-every host (#9014). The refusal is not silent: each refused tick is recorded
-in `.loom/state/ci-telemetry/status.json`, so `ci-telemetry status` reads
-`refused` with the reason; a no-captain refusal also appears in
-`host.health.captainless_singleton_jobs` and as a non-green `ci_telemetry`
-section in `loom-daemon health`. See
-`defaults/docs/ci-observability.md`'s "Multiple hosts" note for the full
-migration rationale (this replaced an earlier "runs on every host, dedup by
-stable record identity" posture — that dedup stays as a second line of
-defense, not the primary mechanism).
+**First real job**: #8901's was the CI telemetry poller — a genuine
+"forge-wide queue check" (one GitHub Actions org, exactly one poller) in this
+module's own example vocabulary. It re-evaluated
+`fleet_captain::arm_singleton_job(…)` every tick and skipped the cycle when
+refused. **Any host that enables a singleton job, single-host setups included,
+must also declare `fleet.captain`, or the job runs nowhere.** The original
+note here said "multi-host fleet", which was wrong: `NoCaptainDeclared`
+refuses on every host (#9014). The refusal is not silent: a no-captain refusal
+appears in `host.health.captainless_singleton_jobs`. That poller was retired
+(#17199; CI telemetry reaches the store through the github-events webhook
+path); the intake-reconcile singleton (`fleet.intakeReconcile.singleton`) is
+the live in-daemon consumer.
 
 **Durable shell-arm registry**: a `loom-daemon fleet-captain <job>`
 invocation is its own short-lived process, so it cannot use the
@@ -9106,12 +9115,12 @@ flips spend. A read never goes to it, whatever its class or cause:
   and restores it only on a host with no reader pool, where it is the right
   owner's writer and the only credential there is. A credential declared a
   reader's (`identity_role(Reader)`, a site that routes its own reads, such
-  as the ETag store or `ci_telemetry`) is kept. Two argv shapes are not
+  as the ETag store) is kept. Two argv shapes are not
   forge reads and keep their credential: a command `gh` answers locally
   (`--version`, `auth`, `config`, …) and `gh api rate_limit`, which is free
   and reports the asking credential's own bucket. Reads whose argv names no
   repository the facade can derive (GraphQL, search, `release`) name it
-  with `reader_repo(slug)`; `ci_telemetry`'s owner listings
+  with `reader_repo(slug)`; owner listings
   (`orgs/<o>/repos`, `users/<o>…` and their page links) are routed for the
   owner. The fleet store transport (`fleet_store::gh`) picks its own reader
   and never falls back to the writer: a rate-limited or refused reader is
@@ -10926,7 +10935,7 @@ through `.loom-local/local.json`):
 |---|---|---|
 | — | `accounts.session.image` | The image a session container is created from, **digest-pinned** (`repo@sha256:<64 hex>`). A tag-only reference is refused at parse. Unset = today's behaviour byte for byte. |
 | — | `accounts.session.extraMounts` | A list of `{ "host": …, "container": … }` bind mounts, **always read-only**. An entry carrying any other key (`rw`/`mode`/…) is refused at parse. A container target must lie outside the mounted workspace (the `--mount-workspace` path, not only the registered repositories beneath it); one inside it is refused at `create`. |
-| — | `accounts.session.objectMirrors` | `true` to create new private-session containers with one read-only bind per registered repository, at `/mirrors/<slug>/objects`, from this host's origin-only object mirror (#14680); each bound clone's sole object alternate names exactly that path. Unset/`false` (the default) keeps fully private clones. A mirror that cannot be proved or fetched skips that repository, never the session. Opting in is one-way per seat: a clone that already borrows keeps needing its bind, so with the flag back off the seat's next recreation carries no bind and preparation refuses fail-closed — "workspace must own a real clone and private Git objects; its object alternate is not authorized for this session (a clone that already borrows needs its mirror bind back: restore the mirror, or re-enable accounts.session.objectMirrors)". The supported remedies are (a) restore the mirror / re-enable the flag, or (b) discard that seat's clone and re-clone; there is no supported un-borrow of a live clone. |
+| — | `accounts.session.objectMirrors` | `true` to create new private-session containers with one read-only bind per registered repository, at `/mirrors/<slug>/objects`, from this host's origin-only object mirror (#14680); each bound clone's sole object alternate names exactly that path. Unset/`false` (the default) keeps fully private clones. A mirror that cannot be proved or fetched skips that repository, never the session — unless the host still holds a store that repository was proved for once: a seat created at that moment binds that store read-only as it stands (#17218), so a clone that already borrows keeps preparing instead of being refused. Objects are immutable and a refresh only adds, so the retained store serves every object such a clone already shed into it; newer ones come from the seat's own fetch until a refresh succeeds. Opting in is one-way per seat: a clone that already borrows keeps needing its bind, so with the flag back off the seat's next recreation carries no bind and preparation refuses fail-closed — "workspace must own a real clone and private Git objects; its object alternate is not authorized for this session (a clone that already borrows needs its mirror bind back: restore the mirror, or re-enable accounts.session.objectMirrors)". The supported remedies are (a) restore the mirror / re-enable the flag, or (b) discard that seat's clone and re-clone; there is no supported un-borrow of a live clone. |
 
 **Precedence**: `accounts session start --image IMAGE` (the operator's own
 invocation) beats `accounts.session.image`, which beats the stock default.

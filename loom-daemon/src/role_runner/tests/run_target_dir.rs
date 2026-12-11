@@ -36,6 +36,7 @@ fn tick(exit: i32) -> (RoleTickOutcome, PathBuf, tempfile::TempDir) {
         None,
         None,
         None,
+        &mut crate::role_runner::launch::TickOutput::default(),
     );
     let dir = PathBuf::from(fs::read_to_string(&seen).unwrap());
     (outcome, dir, tmp)
@@ -95,6 +96,7 @@ fn a_tick_that_leaves_a_live_descendant_keeps_its_run_target_dir() {
         None,
         None,
         None,
+        &mut crate::role_runner::launch::TickOutput::default(),
     );
     let dir = PathBuf::from(fs::read_to_string(&seen).unwrap());
     let pgid: u32 = fs::read_to_string(&pgid_file)

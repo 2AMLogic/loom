@@ -68,12 +68,19 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// which the Judge prompt's independent second review reads (#16709). It was
 /// set provisionally to 0.20.83 (`VERSION` + 1, #14985), but v0.20.83 was cut
 /// from the commit before #16723 merged, so it lacks the verb.
+/// The protected-merge prompts (#16712) require `forge grant-widening`,
+/// `forge revert-safety` and the configured-CI check. Their provisional floor
+/// is 0.20.118 (`VERSION` + 1, #14985): v0.20.117 was published without them.
 /// The Builder, Doctor, Judge, Sweep and cargo-target-isolation prompts call
 /// `scratch dir` (#16718). Its floor is 0.20.99: versions 0.20.85 through
 /// 0.20.98 were cut before #16735 merged and lack the subcommand. It was set
 /// provisionally to 0.20.97 (`VERSION` + 1), but v0.20.97 and v0.20.98 were
 /// cut from the commit before #16735 merged, so they lack the verb (#14985,
 /// #16999).
+/// The strict-base instructions in the Judge and Champion roles (#17231)
+/// rely on `merge-pr merge-exec` updating a BEHIND branch. The older executor
+/// holds indefinitely. The 0.20.121 build from main (fd239a566) still has
+/// the 0.20.120 executor, making 0.20.122 the provisional floor (#14985).
 /// The Guide role's Step 5 requires `guide create-docs-pr` (#15851), whose
 /// floor (0.20.92) the same constant already covers.
 /// A changed output contract counts like a new verb: 0.20.93 is the first
@@ -86,9 +93,22 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// (#17032). The value covers it; `requires_daemon_covers_the_ratification_handoff`
 /// keeps it there.
 /// The Champion merge-digest prompt calls `merge-pr aged-holds` (#17035).
-/// Its provisional floor is 0.20.106 (`VERSION` + 1, #14985). Releases
-/// 0.20.101 through 0.20.105 were all cut before #17086 merged and lack the
-/// verb.
+/// Its floor is 0.20.107: releases 0.20.101 through 0.20.106 were all cut
+/// before #17086 merged and lack the verb. It was set provisionally to
+/// 0.20.106 (`VERSION` + 1, #14985), but that release was cut before the
+/// merge (#17252). Corrected once the verb was on `main` under `VERSION`
+/// 0.20.107, so every release from 0.20.107 on carries it.
+/// `defaults/scripts/lib/sandbox-wrap.sh` calls `sandbox exec` (#17185) when
+/// the opt-in sweep sandbox is on. Its floor is 0.20.109, the first release
+/// cut after that verb merged (v0.20.108 and earlier lack it).
+/// The Guide role's Step 3 depends on a changed contract of two `guide`
+/// verbs (#17358): `work-plan-splice` records the `written` receipt with a
+/// render hash it derives from the plan body it wrote, and
+/// `work-plan-receipt record` refuses that outcome. A daemon of 0.20.122 or
+/// older splices and records nothing, so the prompt that no longer records
+/// `written` itself leaves a changed region unreceipted and Step 5 fails it
+/// closed (#16079). Its floor is 0.20.123 (`VERSION` + 1, #14985), the
+/// release this change ships as.
 ///
 /// `resync-installed.sh` moves custom roles to `.loom-project/roles/`
 /// (#16396). Daemon 0.20.93 is the first that reads the prompt and its
@@ -99,7 +119,7 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.106";
+pub const REQUIRES_DAEMON: &str = "0.20.123";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
@@ -469,6 +489,8 @@ pub const TOOLS_COMMANDS: &[&str] = &[
     "forge version-only-diff",
     "forge additive-migrations",
     "forge locked-deps-only",
+    "forge grant-widening",
+    "forge revert-safety",
     "forge resync-waiver",
     "forge suspect-critical-diff",
     "forge merge-method",

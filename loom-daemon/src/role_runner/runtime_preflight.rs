@@ -141,6 +141,7 @@ pub(crate) fn check(
     admission: Option<&Result<ResolvedRuntime, RuntimeRejection>>,
     containment: &mut dyn crate::runtime_preference::ContainmentPreparer,
     escalation: Option<&crate::step_dispatch::glm_escalation::Escalation>,
+    exclude_runtimes: &[String],
 ) -> Result<crate::runtime_preference::DispatchAdmission, RoleTickOutcome> {
     // `None` ⇒ the caller opted out of admission (a test `spawn_bin`), and
     // with it out of the pool gate AND out of preference resolution: there is
@@ -167,6 +168,7 @@ pub(crate) fn check(
         // `rolePreference` instead of being relaunched every interval.
         role_tick: true,
         escalation,
+        exclude_runtimes,
     };
     let Ok(crate::runtime_preference::Decision::Preference {
         source,
@@ -187,6 +189,11 @@ pub(crate) fn check(
         // force (a pin disables fall-through by design), or the preference
         // config itself is malformed. There is no fall-through, but a
         // host-admitted Codex launch still needs to reserve its seat.
+        if let Some(Err(rejected)) = admission {
+            if exclude_runtimes.contains(&rejected.runtime) {
+                return Err(RoleTickOutcome::RuntimeRejected(rejected.clone()));
+            }
+        }
         gate(admission)?;
         if let Some(Ok(admitted)) = admission {
             containment
@@ -245,7 +252,7 @@ pub(crate) fn check(
             matches!(&skip.reason, crate::runtime_preference::resolve::SkipReason::NotAdmitted { detail, .. }
                 if detail.contains(crate::forge_merge_queue::status_route::HOST_BROKER_CONTAINMENT_NOTE))
         });
-        if !broker_refused && escalation.is_none() {
+        if !broker_refused && escalation.is_none() && exclude_runtimes.is_empty() {
             gate(admission)?;
         }
         note_pre_spawn_skip(logs, role, &exhausted);
