@@ -3904,6 +3904,25 @@ assert_allow_in_worktree "write-confinement (#16923 review): 'OUT=<wt file> 2>/d
     "OUT=$WT_LINKED_DIR/src/report.txt 2>/dev/null mode=local
 cat > \"\$OUT\"" "$WT_LINKED_DIR"
 
+# An UNQUOTED delimiter: the parent shell expands the body and ignores the
+# command's prefix assignment, so the kept OUT is what the write uses.
+assert_deny_in_worktree "write-confinement (#16923 review): unquoted <<EOF body resolves the parent's kept OUT, not the prefix binding" \
+    "OUT=$WT_REPO_LINKED/.loom
+OUT=/tmp bash <<EOF
+cat > \"\$OUT/evil.sh\"
+EOF" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923 review): unquoted <<-EOF spelling resolves the parent's kept OUT" \
+    "OUT=$WT_REPO_LINKED/.loom
+OUT=/tmp bash <<-EOF
+	cat > \"\$OUT/evil.sh\"
+	EOF" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923 review): unquoted <<EOF deny names the resolved <main>/.loom/evil.sh target" \
+    "OUT=$WT_REPO_LINKED/.loom
+OUT=/tmp bash <<EOF
+cat > \"\$OUT/evil.sh\"
+EOF" \
+    '\.loom/evil\.sh' "$WT_LINKED_DIR"
+
 rm -rf "$OUT17077"
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"

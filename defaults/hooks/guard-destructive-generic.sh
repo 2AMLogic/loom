@@ -12536,13 +12536,17 @@ function _asg_rest_cmd(r,   k, m, t, T) {
     return 0
 }
 # _asg_hd_close(i) -- the index of the line that closes the here-document
-# segment i opens (its delimiter line), or 0 when there is none.
+# segment i opens (its delimiter line), or 0 when there is none. Sets
+# _hd_quoted: a quoted/escaped delimiter means the child shell expands the
+# body; a bare one is expanded by the parent, which ignores the temporary env.
 function _asg_hd_close(i,   s, fh, lead, k, q0) {
     s = segs[i]
     if (!match(s, /<<-?[ \t]*("[A-Za-z_][A-Za-z0-9_]*"|\047[A-Za-z_][A-Za-z0-9_]*\047|\\?[A-Za-z_][A-Za-z0-9_]*)/)) return 0
     fh = substr(s, RSTART, RLENGTH)
     lead = (fh ~ /^<<-/)
-    sub(/^<<-?[ \t]*/, "", fh); gsub(/["\047\\]/, "", fh)
+    sub(/^<<-?[ \t]*/, "", fh)
+    _hd_quoted = (fh ~ /["\047\\]/)
+    gsub(/["\047\\]/, "", fh)
     for (k = i + 1; k <= n; k++) {
         q0 = segs[k]
         if (lead) sub(/^\t+/, "", q0)
@@ -13115,7 +13119,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                         _nm = substr(_aw[_k], 1, index(_aw[_k], "=") - 1)
                         vchain[_nm] = ((_nm in vchain) ? vchain[_nm] " " : "") cur_chain
                     }
-                } else if (_ov_n == 0 && (_hdc = _asg_hd_close(i)) > 0) {
+                } else if (_ov_n == 0 && (_hdc = _asg_hd_close(i)) > 0 && _hd_quoted) {
                     # The temporary environment of a command fed a
                     # here-document (`OUT=x bash <<EOF ... > "$OUT" ... EOF`)
                     # is what the body sees: the child shell holds it. Overlay
