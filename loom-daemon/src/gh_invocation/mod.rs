@@ -851,8 +851,8 @@ impl GhInvocation {
     }
 
     /// Record this execution under `role` (#9872) — for a caller that routes
-    /// its own reads (`forge_etag_store`, `ci_telemetry`). The choke point's
-    /// own routing sets it itself.
+    /// its own reads (`forge_etag_store`). The choke point's own routing sets
+    /// it itself.
     #[must_use]
     pub fn identity_role(mut self, role: crate::forge_identity::IdentityRole) -> Self {
         self.role = Some(role);
@@ -1015,6 +1015,10 @@ impl GhInvocation {
         let mut cmd = Command::new(program);
         cmd.args(self.spawn_args());
         cmd.env(BOOKED_ENV, "1");
+        if matches!(self.args.as_slice(), [arg] if arg == "--version") {
+            // A local version probe must not trigger a network update check.
+            cmd.env(crate::forge_gateway::NO_UPDATE_NOTIFIER_ENV, "1");
+        }
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
         }

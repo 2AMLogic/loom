@@ -56,7 +56,7 @@
 //! | PR `loom:sequenced` without both `loom:changes-requested` and `loom:merge-conflict` | pass `sequenced` |
 //! | PR `loom:pr` + `loom:blocked` + trusted Champion hold marker, the newest verdict an approval one runtime short of the two-runtime proof (#16709) | Judge (independent second review, on another runtime) |
 //! | PR `loom:pr` + `loom:blocked` + trusted Champion hold marker | Champion hold re-evaluation |
-//! | PR `loom:changes-requested` + `loom:blocked` + hold marker, Doctor cycle not capped | Doctor |
+//! | PR `loom:changes-requested` + `loom:blocked` + hold marker, Doctor cycle not capped, no newer park record in the body | Doctor |
 //! | PR `loom:review-requested` + `loom:blocked` + hold marker | Judge |
 //! | any other blocked PR | pass `blocked` |
 //! | PR `loom:changes-requested` | Doctor |
@@ -104,6 +104,11 @@
 //!   Champion `--issue`'s "every blocker closed" check would be vacuously true
 //!   for them (`champion-targeted.md`, `--issue` step 1). A hold record beside
 //!   a dependency record keeps the hold's kind: fail closed.
+//! - **A superseded hold.** A reason-only park record newer than the
+//!   Champion hold in the PR body — an operator's `by=human` park over a
+//!   held PR — is the current hold, and the authorized Doctor repair is off
+//!   until a person lifts it ([`crate::champion_hold::superseding_park`],
+//!   #17037): the row passes `blocked`. The hold alone keeps its row.
 //! - **Triage.** An unlabelled PR (hand-opened, or a role stopped before
 //!   labelling it) is Champion's, not Judge's (#12499): Champion adds
 //!   `loom:review-requested`, or blocks it with a reason, or asks the
@@ -309,10 +314,21 @@ pub struct PullMarkers {
     /// A Champion hold stands ([`crate::champion_hold::standing_hold`]).
     #[serde(default)]
     pub champion_hold: bool,
-    /// The Doctor-cycle cap was hit after the latest hold
-    /// ([`crate::champion_hold::doctor_cycle_capped`]).
+    /// Champion must inspect a legacy hold or retry its same-head safeguards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_protected: bool,
+    /// Doctor must not be drawn for this held PR: the Doctor-cycle cap was
+    /// hit after the latest hold ([`crate::champion_hold::doctor_cycle_capped`]),
+    /// or the multi-reviewer thrash bound fired on the same comments
+    /// (#17167, [`crate::champion_hold::doctor_stopped`]).
     #[serde(default)]
     pub doctor_cycle_capped: bool,
+    /// The thrash bound fired and no cap record stands for that streak
+    /// (#17167, [`crate::champion_hold::review_thrash::read`]): the gather's
+    /// park pass owes the PR the record
+    /// (`crate::step_dispatch::review_thrash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thrash_record_due: Option<crate::champion_hold::review_thrash::Thrash>,
     /// The head SHA the standing hold recorded
     /// ([`crate::champion_hold::unreleased_hold_head`]); `None` when there is
     /// no parseable record, or a release signal followed it (fail open).
@@ -956,7 +972,14 @@ fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
             }
             return step(ItemState::Held, Step::ChampionHoldReevaluate);
         }
-        if hold && !pr.markers.doctor_cycle_capped && crate::champion_hold::doctor_shape(labels) {
+        // A newer park record in the body (an operator's `by=human` park)
+        // supersedes the hold: the PR is parked for a person, not repaired
+        // (#17037).
+        if hold
+            && !pr.markers.doctor_cycle_capped
+            && crate::champion_hold::doctor_shape(labels)
+            && !crate::champion_hold::superseding_park(pr.body.as_deref().unwrap_or_default())
+        {
             return step(ItemState::Held, Step::Doctor);
         }
         if hold && crate::champion_hold::judge_shape(labels) {
@@ -1249,22 +1272,50 @@ impl IssueMarkers {
 }
 
 impl PullMarkers {
-    /// From a PR's trusted comments.
+    /// From a PR's trusted comments, the thrash bound at its default length
+    /// ([`crate::champion_hold::review_thrash::DEFAULT_HEADS`]).
     #[must_use]
     pub fn from_trusted(trusted: &TrustedComments, nwo: &str, pr: u32) -> Self {
+        Self::from_trusted_bounded(
+            trusted,
+            nwo,
+            pr,
+            crate::champion_hold::review_thrash::DEFAULT_HEADS,
+        )
+    }
+
+    /// From a PR's trusted comments, the thrash bound at `thrash_heads`
+    /// (#17167; `0` leaves the bound off).
+    #[must_use]
+    pub fn from_trusted_bounded(
+        trusted: &TrustedComments,
+        nwo: &str,
+        pr: u32,
+        thrash_heads: usize,
+    ) -> Self {
         use crate::champion_hold;
         let bodies = trusted.bodies();
+        use crate::champion_hold::{protected_hold, ProtectedHold};
         let standing = champion_hold::standing_hold(bodies);
+        let protected = standing.map_or(ProtectedHold::Bound, |kind| protected_hold(bodies, kind));
         let record = champion_hold::hold_at_reviewed_head(bodies, trusted.records(), nwo, pr);
         let (hold_head, hold_auth) = record.unzip();
+        let thrash = champion_hold::review_thrash::read(bodies, thrash_heads);
+        let stopped = thrash.thrash.is_some();
+        let record_due = thrash.record_due;
         Self {
             champion_hold: standing.is_some(),
-            doctor_cycle_capped: crate::champion_hold::doctor_cycle_capped(bodies),
+            retry_protected: protected != ProtectedHold::Bound,
+            doctor_cycle_capped: champion_hold::doctor_cycle_capped(bodies) || stopped,
+            thrash_record_due: thrash.thrash.filter(|_| record_due),
             hold_head,
             hold_auth: hold_auth.flatten(),
-            second_review: crate::verdict_gate::independent::second_review_wanted(
-                trusted.records(),
-            ),
+            second_review: match protected {
+                ProtectedHold::Waiting(head) => {
+                    crate::verdict_gate::independent::second_review_wanted(trusted.records(), &head)
+                }
+                _ => None,
+            },
         }
     }
 }

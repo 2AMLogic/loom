@@ -56,6 +56,7 @@ impl Forge for Fixture {
             park_body: self.park.clone(),
             trusted: self.trusted.clone(),
             can_act: self.owner == (mode == Mode::Doctor),
+            thrash_heads: champion_hold::review_thrash::DEFAULT_HEADS,
         })
     }
 
@@ -135,6 +136,44 @@ fn verified_held_repairs_take_the_existing_judge_queue_with_the_hold_intact() {
         assert!(champion_hold::judge_may_review(&forge.labels, &trusted));
         assert_eq!(forge.labels, [BLOCKED, QUEUE]);
     }
+}
+
+/// #17167: a held approval whose last five reviewed heads each drew a
+/// blocking verdict is not routed back to Judge — the thrash bound stops
+/// Doctor here as the cycle cap does, with no cap record on the thread. The
+/// approval and the hold stay as they are.
+#[test]
+fn a_thrashing_held_repair_is_not_routed_back_to_judge() {
+    let rejected = |at: usize, head: String| {
+        json!({"id": at, "body": format!(
+            "<!-- loom:verdict-sha sha={head} verdict=changes-requested -->"
+        )})
+    };
+    let blocked = |at: usize, head: &str| {
+        json!({"id": at, "body": format!(
+            "<!-- RATIFY-KEY: ee verdict=request-changes block=o/r#7 sha={head} reviewer=ee \
+             date=2026-12-06T00:00:00Z -->"
+        )})
+    };
+    let thread = || {
+        let mut forge = Fixture::new(HoldKind::Ratification);
+        let mut prior: Vec<Value> = (0..3).map(|n| rejected(n, format!("{n:040x}"))).collect();
+        prior.append(&mut forge.trusted);
+        forge.trusted = prior;
+        forge
+    };
+    // Three rejected heads, the approved head A and a rejected current head
+    // B: A is clear, so no streak, and the repair routes.
+    let mut forge = thread();
+    forge.trusted.push(blocked(10, B));
+    assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Requeued);
+    // The ee key rejected A too: five reviewed heads, each blocked.
+    let mut forge = thread();
+    forge.trusted.push(blocked(10, A));
+    forge.trusted.push(blocked(11, B));
+    assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Ineligible);
+    assert!(forge.writes.is_empty());
+    assert_eq!(forge.labels, [APPROVED, BLOCKED, CLAIM]);
 }
 
 #[test]

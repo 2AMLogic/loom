@@ -8,8 +8,8 @@ description: "Verifies claims made by other agents against runtime reality by bu
      defaults/.claude/commands/loom/auditor.md (the same source Claude Code
      reads as /loom:auditor via .claude/commands/loom/). This is the
      cross-vendor skill-discovery surface (.agents/skills/<name>/SKILL.md)
-     read natively by Codex, Kimi Code, Mistral Vibe, and Grok — see
-     runtime-adapters.md §5. To change this file, edit the source above
+     read natively by Codex, Antigravity, Kimi Code, Mistral Vibe, and Grok —
+     see runtime-adapters.md §5. To change this file, edit the source above
      and re-run the generator; CI (`loom-daemon generate-agent-skills
      --check`) fails if this file is stale. -->
 
@@ -106,7 +106,3 @@ On scheduled passes, read new `loom:changes-requested` label-add events. Pair ea
 ## Report the pass
 
 Give the audit SHA, the local checks and results, exact-commit CI evidence, skipped or unverified checks and why, and links for any issue or substantive comment. A pass with clean checks and an untested GPU path reports both facts. Never mark an unrun check as passed.
-
-## Terminal Probe Protocol
-
-Respond to a probe with `AGENT:Auditor:<brief-task>`. See [probe protocol](../loom-probe-protocol/SKILL.md).

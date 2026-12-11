@@ -372,15 +372,6 @@ fn tick_result_precedence() {
     );
     // #11649: a hold with no named cause no longer guesses `main_red`.
     assert_eq!(with(|r| r.halted = true), "halted");
-    // #10113: a cause-less hold while an owner is billing-blocked keeps its
-    // own result.
-    let held = TickReport {
-        seen: 3,
-        halted: true,
-        ..TickReport::default()
-    };
-    assert_eq!(super::dispatch::tick_result_with(&held, true), "halted_ci_billing");
-    assert_eq!(super::dispatch::tick_result_with(&held, false), "halted");
     // The hold outranks an error.
     assert_eq!(
         with(|r| {
@@ -399,26 +390,23 @@ fn tick_result_precedence() {
 /// drain-held tick is not a red `main` — and several causes read `halted`.
 #[test]
 fn halted_tick_result_names_the_recorded_cause() {
-    use super::dispatch::{halted_result, tick_result_with};
-    let held = |causes: Vec<HaltCause>, billing: bool| {
+    use super::dispatch::{halted_result, tick_result};
+    let held = |causes: Vec<HaltCause>| {
         let report = TickReport {
             seen: 3,
             halted: true,
             halt_causes: causes,
             ..TickReport::default()
         };
-        tick_result_with(&report, billing)
+        tick_result(&report)
     };
-    assert_eq!(held(vec![HaltCause::Drain], false), "halted_drain");
-    assert_eq!(held(vec![HaltCause::TokenPool], false), "halted_token_pool");
-    assert_eq!(held(vec![HaltCause::CiBilling], false), "halted_ci_billing");
-    // A global billing block does not relabel another root's named cause.
-    assert_eq!(held(vec![HaltCause::Drain], true), "halted_drain");
-    assert_eq!(held(vec![HaltCause::MainRed], true), "halted_main_red");
-    assert_eq!(held(vec![HaltCause::MainRed, HaltCause::Drain], false), "halted");
+    assert_eq!(held(vec![HaltCause::Drain]), "halted_drain");
+    assert_eq!(held(vec![HaltCause::TokenPool]), "halted_token_pool");
+    assert_eq!(held(vec![HaltCause::MainRed]), "halted_main_red");
+    assert_eq!(held(vec![HaltCause::MainRed, HaltCause::Drain]), "halted");
     // Every single cause maps to `halted_` + its wire token.
     for cause in HaltCause::ALL {
-        assert_eq!(halted_result(&[cause], false), format!("halted_{}", cause.as_str()));
+        assert_eq!(halted_result(&[cause]), format!("halted_{}", cause.as_str()));
     }
 }
 

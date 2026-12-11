@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 
 use crate::script_helpers;
+use crate::tools_mode::Entry;
 
 use super::CurationCompleteArgs;
 #[path = "record_rework.rs"]
@@ -166,9 +167,6 @@ pub(crate) enum TelemetryCommand {
     /// matching size/mtime on a later run. Opt-in and operator-driven — never
     /// started automatically.
     ArchiveTranscripts(super::transcript_archive_cli::ArchiveTranscriptsArgs),
-
-    // Issue #8824 — help text lives on `CiTelemetryArgs` itself.
-    CiTelemetry(super::ci_telemetry_cli::CiTelemetryArgs),
 }
 
 impl TelemetryCommand {
@@ -180,7 +178,7 @@ impl TelemetryCommand {
     /// it exits with the process code `check-usage.sh` branches on.
     pub(crate) async fn run(self) -> Result<()> {
         match self {
-            TelemetryCommand::CurationComplete(args) => args.run(),
+            TelemetryCommand::CurationComplete(args) => args.run_gated(Entry::Daemon),
             TelemetryCommand::TelemetryLiveCanary(args) => args.run(),
             TelemetryCommand::TelemetryFixture(args) => args.run(),
             TelemetryCommand::TelemetryOverhead(args) => args.run(),
@@ -206,7 +204,6 @@ impl TelemetryCommand {
             TelemetryCommand::CodexUsage(args) => args.run(),
             TelemetryCommand::PiUsage(args) => args.run(),
             TelemetryCommand::ArchiveTranscripts(args) => args.run(),
-            TelemetryCommand::CiTelemetry(args) => args.run(),
         }
     }
 }

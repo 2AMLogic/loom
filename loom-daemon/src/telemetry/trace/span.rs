@@ -41,8 +41,9 @@ pub enum SpanName {
     /// [`Self::CiJob`] span. Built from the JUnit XML
     /// `.config/nextest.toml`'s `ci` profile writes and `ci.yml` uploads —
     /// the only surface that carries per-test durations out of a finished
-    /// runner. Emitted for the leg's slow tail only, never one span per test;
-    /// see `ci_telemetry::nextest`.
+    /// runner. Emitted for the leg's slow tail only, never one span per test.
+    /// Retired with the CI telemetry poller (#17199): no in-repo producer
+    /// emits it; the variant stays so older journals still deserialize.
     #[serde(rename = "loom.ci.test")]
     CiTest,
     /// One work-finder tick (Issue #8860) — its own root trace per tick.
@@ -56,6 +57,11 @@ pub enum SpanName {
     /// `loom.usage.missing_reason`, so the gap is countable.
     #[serde(rename = "loom.runtime.usage_missing")]
     RuntimeUsageMissing,
+    /// One OpenCode session's final assistant message in a step (Issue
+    /// #16938): its finish reason and reasoning tokens, one span per session
+    /// the launch named, a late child of the step's `loom.sweep` root.
+    #[serde(rename = "loom.runtime.finish")]
+    RuntimeFinish,
     /// One pool dispatch hold, from arming to clearing (Issue #8931) — its own
     /// root trace.
     #[serde(rename = "loom.pool.hold")]
@@ -113,6 +119,18 @@ pub enum SpanName {
     /// from — never the command or the path.
     #[serde(rename = "guard.cargo_target_dir.denied")]
     GuardCargoTargetDirDenied,
+    /// One ask or deny from the generic destructive-command guard (epic
+    /// #17177): an instant span naming the verdict, the rule category, a
+    /// stable rule id and a short hash of the command — never the command,
+    /// its paths or the guard's reason text.
+    #[serde(rename = "guard.verdict")]
+    GuardVerdict,
+    /// The Rust guard's verdict on one Bash call, evaluated in shadow beside
+    /// the enforcing bash guard (epic #17177): recorded only when the Rust
+    /// guard would act, could not fully read the command, or disagrees with
+    /// bash. Never the command, its paths or a reason text.
+    #[serde(rename = "guard.shadow")]
+    GuardShadow,
     /// One host-side run of `buildGate.command` (Issue #11690): pre-flight's
     /// fast tier or the main-health gate. Stage, tier, outcome, duration and
     /// attempt only — never the command or its output.
@@ -140,6 +158,13 @@ pub enum SpanName {
     /// scratch entry's byte count.
     #[serde(rename = "reaper.removal")]
     ReaperRemoval,
+    /// One seat's attempt in a private-workspace seat-reclaim walk (Issue
+    /// #17217): an instant span, its own root, naming the seat, the host,
+    /// the session image, the outcome, what it freed and how long it took —
+    /// for a seat that ran and for one that was skipped alike. Never a host
+    /// path or a skip's free-text reason.
+    #[serde(rename = "loom.seat_reclaim")]
+    SeatReclaim,
     /// One EC2 spot interruption or rebalance notice (#12876): an instant
     /// span, its own root, naming the kind, the host and the sweeps it ended.
     #[serde(rename = "loom.host.interruption_notice")]
@@ -160,12 +185,29 @@ pub enum SpanName {
     /// PR, head, key (`ee` / `market`) and outcome.
     #[serde(rename = "ratification_lane.key")]
     RatificationLaneKey,
+    /// One failed ratification-lane marker post the attempt bound counted
+    /// (Issue #15329): an instant span, its own root, naming the repo, PR,
+    /// head and key (`ee` / `market`) of the failure.
+    #[serde(rename = "ratification_lane.post_failed")]
+    RatificationLanePostFailed,
     /// One change to a repo's parked review lane (Issue #15971): an instant
     /// span, its own root, naming the repo, the cause's `ci=` token, how many
     /// PRs it holds, the action (`parked` / `unparked` / `filed` / `closed` /
     /// `closed_duplicate`) and the repo-level item.
     #[serde(rename = "review_lane.park")]
     ReviewLanePark,
+    /// One cap record the gather posted on a held PR at the multi-reviewer
+    /// thrash bound (Issue #17167): an instant span, its own root, naming the
+    /// repo and PR, the streak's length, the reviewers blocking it and each
+    /// reviewer's blocked-head count.
+    #[serde(rename = "review_thrash.park")]
+    ReviewThrashPark,
+    /// One head of a streak a `review_thrash.park` span records (Issue
+    /// #17167): an instant span, its own root, naming the repo, PR and head,
+    /// its place in the streak, the reviewers blocking it and each reviewer's
+    /// count there.
+    #[serde(rename = "review_thrash.head")]
+    ReviewThrashHead,
 }
 
 impl SpanName {
@@ -186,6 +228,7 @@ impl SpanName {
             Self::DispatchTick => "loom.dispatch.tick",
             Self::RuntimeUsage => "loom.runtime.usage",
             Self::RuntimeUsageMissing => "loom.runtime.usage_missing",
+            Self::RuntimeFinish => "loom.runtime.finish",
             Self::PoolHold => "loom.pool.hold",
             Self::DispatchAdmission => "loom.dispatch.admission",
             Self::DispatchDisposition => "loom.dispatch.disposition",
@@ -198,17 +241,23 @@ impl SpanName {
             Self::SafehouseForgeLookupFailed => "safehouse.forge_lookup.failed",
             Self::EgressRequest => "loom.egress.request",
             Self::GuardCargoTargetDirDenied => "guard.cargo_target_dir.denied",
+            Self::GuardVerdict => "guard.verdict",
+            Self::GuardShadow => "guard.shadow",
             Self::BuildGateRun => "build_gate.run",
             Self::MainRedAutofile => "main_red.autofile",
             Self::FleetDispatchCall => "loom.fleet_dispatch.call",
             Self::ReaperPass => "reaper.pass",
             Self::ReaperRemoval => "reaper.removal",
+            Self::SeatReclaim => "loom.seat_reclaim",
             Self::HostInterruptionNotice => "loom.host.interruption_notice",
             Self::WorkspaceResyncLanding => "workspace_resync.landing",
             Self::WorkspaceResyncVerify => "workspace_resync.verify",
             Self::RatificationLaneTick => "ratification_lane.tick",
             Self::RatificationLaneKey => "ratification_lane.key",
+            Self::RatificationLanePostFailed => "ratification_lane.post_failed",
             Self::ReviewLanePark => "review_lane.park",
+            Self::ReviewThrashPark => "review_thrash.park",
+            Self::ReviewThrashHead => "review_thrash.head",
         }
     }
 }
@@ -275,6 +324,7 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     | "loom.base_sha"
                     | "loom.head_sha"
                     | "loom.role"
+                    | "loom.lane"
                     | "loom.phase"
                     | "loom.attempt"
                     | "loom.attempt.worked"
@@ -331,6 +381,7 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     // #14168: a step's outcome line, countable per
                     // runtime/model/role from the `loom.sweep` close.
                     | "loom.step.outcome.class"
+                    | "loom.step.outcome.effective_class"
                     | "loom.step.outcome.reason"
                     // #14234: whether the forge post-state agreed with it.
                     | "loom.step.outcome.agrees"
@@ -352,9 +403,11 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                 || crate::host_loss::KEYS.contains(&key.as_str())
                 || crate::observability::lifecycle::role_runtime::KEYS.contains(&key.as_str())
                 || crate::observability::lifecycle::role_draw::KEYS.contains(&key.as_str())
+                || crate::telemetry::trace::journal::role_session::KEYS.contains(&key.as_str())
                 || crate::role_runner::ratification_lane::KEYS.contains(&key.as_str())
                 // #16859: which key and outcome on a `ratification_lane.key`
                 // span; its repo, PR and head ride the generic keys above.
+                // #15329: the same keys on `ratification_lane.post_failed`.
                 || crate::role_runner::ratification_lane::KEY_SPAN_KEYS.contains(&key.as_str())
                 || super::journal::forge_output::KEYS.contains(&key.as_str())
                 || super::provenance::KEYS.contains(&key.as_str()))

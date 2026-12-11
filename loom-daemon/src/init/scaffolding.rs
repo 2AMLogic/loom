@@ -4,15 +4,17 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::path::Path;
 
 use serde_json::Value;
 
 use super::file_ops::{
-    copy_dir_with_report, copy_dir_with_report_filtered, force_merge_dir_with_report,
-    force_merge_dir_with_report_filtered, merge_dir_with_report,
+    copy_dir_with_report_filtered, force_merge_dir_with_report_filtered,
+    merge_dir_with_report_filtered,
 };
 use super::git::extract_repo_info;
+use super::repo_owned::OwnershipBoundary;
 use super::templates::{assert_no_placeholders, render_dotloom_guide, LoomMetadata};
 use super::{first_symlink_under, is_linked_out, record_linked, InitReport};
 
@@ -76,9 +78,10 @@ pub const LOOM_SECTION_END: &str = "<!-- END LOOM ORCHESTRATION -->";
 pub const LOOM_LABELS_START: &str = "# BEGIN LOOM LABELS";
 pub const LOOM_LABELS_END: &str = "# END LOOM LABELS";
 
-/// The `.github`-relative path of the label registry, special-cased in the
-/// scaffolding copy so its Loom-managed block is merged rather than the whole
-/// file being clobbered (force) or frozen (merge). See [`install_labels_block`].
+/// The workspace-relative path of the label registry, the one file the
+/// scaffolding `.github` copy steps over: [`install_labels_block`] is its only
+/// writer, so the Loom-managed block is merged rather than the whole file
+/// being clobbered (force) or frozen (merge).
 const LABELS_YML_REL: &str = ".github/labels.yml";
 
 /// The `.claude`-relative path of the Claude Code settings file, special-cased
@@ -86,6 +89,11 @@ const LABELS_YML_REL: &str = ".github/labels.yml";
 /// another tool, such as Repo Skills' PreToolUse/SessionStart hooks) is deep-
 /// merged with Loom's defaults rather than overwritten (issue #5396).
 const SETTINGS_JSON_REL: &str = ".claude/settings.json";
+
+/// The `.agents`-relative path of Antigravity's repository hook config,
+/// provisioned with `"loom-guards"` pointing at `../.loom/hooks/guard-agy-bridge.sh`
+/// while preserving unrelated top-level keys (issue #17277).
+const AGENTS_HOOKS_JSON_REL: &str = ".agents/hooks.json";
 
 /// Extract the inclusive `# BEGIN LOOM LABELS` … `# END LOOM LABELS` block from
 /// `content`, returning the byte range `[start, end)` that spans from the first
@@ -258,60 +266,46 @@ fn merge_labels_block<'a>(existing: &'a str, source: &str) -> Option<(String, Ve
 
 /// Install `.github/labels.yml` with Loom-block merge semantics (issue #4187).
 ///
-/// `pre_existing` is the destination's content **before** the enclosing
-/// `.github` directory copy ran (that copy may have clobbered it under `--force`
-/// or left it frozen under merge — either way this function re-derives and writes
-/// the authoritative content). Any label-registry entry the directory copy left
-/// in the report is dropped and replaced with the correct one here.
-fn install_labels_block(
-    src: &Path,
-    dst: &Path,
-    pre_existing: Option<&str>,
-    report: &mut InitReport,
-) -> Result<(), String> {
+/// The registry's only writer (issue #17241): the enclosing `.github` directory
+/// copy steps over [`LABELS_YML_REL`] in every mode — a skipped path is neither
+/// written nor reported — and this function reads the destination as it is on
+/// disk, immediately before writing it. Nothing before it can leave the file
+/// holding only the shipped labels.
+fn install_labels_block(src: &Path, dst: &Path, report: &mut InitReport) -> Result<(), String> {
+    let existing = match fs::read_to_string(dst) {
+        Ok(existing) => existing,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Fresh install: ship the file verbatim (markers included), so the
+            // two registry copies stay byte-identical (#3896). Copied rather
+            // than written from the text, as the directory walk would have, so
+            // the installed file also keeps the shipped file's permission mode.
+            fs::copy(src, dst).map_err(|e| format!("Failed to write labels.yml: {e}"))?;
+            report.added.push(LABELS_YML_REL.to_string());
+            return Ok(());
+        }
+        // A registry that exists but cannot be read is still the consumer's:
+        // never mistaken for a missing one and replaced, it is left intact.
+        Err(e) => return Err(format!("Failed to read existing {}: {e}", dst.display())),
+    };
+
     let source =
         fs::read_to_string(src).map_err(|e| format!("Failed to read labels.yml template: {e}"))?;
-
-    // The directory copy above already recorded labels.yml somewhere — drop that
-    // entry; this function is authoritative for the file.
-    report.added.retain(|f| f != LABELS_YML_REL);
-    report.updated.retain(|f| f != LABELS_YML_REL);
-    report.preserved.retain(|f| f != LABELS_YML_REL);
-
-    match pre_existing {
-        None => {
-            // Fresh install: ship the file verbatim (markers included), so the
-            // two registry copies stay byte-identical (#3896).
-            fs::write(dst, &source).map_err(|e| format!("Failed to write labels.yml: {e}"))?;
-            report.added.push(LABELS_YML_REL.to_string());
-        }
-        Some(existing) => {
-            match merge_labels_block(existing, &source) {
-                Some((merged, absorbed)) => {
-                    fs::write(dst, &merged)
-                        .map_err(|e| format!("Failed to write labels.yml: {e}"))?;
-                    // #8887: the absorption is otherwise silent and
-                    // irreversible — one line per removed legacy duplicate so
-                    // it is visible (and greppable in daemon.log) rather than
-                    // landing as an unremarked scaffolding diff.
-                    for name in absorbed {
-                        eprintln!("absorbed legacy duplicate of '{name}' from {LABELS_YML_REL}");
-                        log::info!("init: {LABELS_YML_REL}: absorbed legacy duplicate of '{name}'");
-                    }
-                }
-                None => {
-                    // Content unchanged — but a `--force` directory copy may have
-                    // overwritten the file, so restore the consumer's version.
-                    fs::write(dst, existing)
-                        .map_err(|e| format!("Failed to write labels.yml: {e}"))?;
-                }
-            }
-            // Consumer-owned file: record as preserved so the post-install byte
-            // verification (which expects installed == source) does not flag the
-            // intentional divergence. See filter_preserved_from_verification_failures.
-            report.preserved.push(LABELS_YML_REL.to_string());
+    // A registry that already holds the right content is left as it is.
+    if let Some((merged, absorbed)) = merge_labels_block(&existing, &source) {
+        fs::write(dst, &merged).map_err(|e| format!("Failed to write labels.yml: {e}"))?;
+        // #8887: the absorption is otherwise silent and
+        // irreversible — one line per removed legacy duplicate so
+        // it is visible (and greppable in daemon.log) rather than
+        // landing as an unremarked scaffolding diff.
+        for name in absorbed {
+            eprintln!("absorbed legacy duplicate of '{name}' from {LABELS_YML_REL}");
+            log::info!("init: {LABELS_YML_REL}: absorbed legacy duplicate of '{name}'");
         }
     }
+    // Consumer-owned file: record as preserved so the post-install byte
+    // verification (which expects installed == source) does not flag the
+    // intentional divergence. See filter_preserved_from_verification_failures.
+    report.preserved.push(LABELS_YML_REL.to_string());
 
     Ok(())
 }
@@ -779,6 +773,34 @@ fn merge_permissions(
     result
 }
 
+/// Write a full guide and report pinned bytes replaced by the rendered content.
+fn write_dotloom_guide(
+    workspace: &Path,
+    guide_path: &str,
+    rendered: &str,
+    ownership: &OwnershipBoundary,
+    report: &mut InitReport,
+) -> Result<(), String> {
+    let loom_dir = workspace.join(".loom");
+    if !loom_dir.exists() {
+        fs::create_dir_all(&loom_dir)
+            .map_err(|e| format!("Failed to create .loom directory: {e}"))?;
+    }
+    let dst = workspace.join(guide_path);
+    let existed = dst.exists();
+    let discarded_pin_edit = ownership.discarded_rendered_pin_edit(guide_path, &dst, rendered);
+    fs::write(&dst, rendered).map_err(|e| format!("Failed to write {guide_path}: {e}"))?;
+    if discarded_pin_edit {
+        report.discarded_pin_edits.push(guide_path.to_string());
+    }
+    if existed {
+        report.updated.push(guide_path.to_string());
+    } else {
+        report.added.push(guide_path.to_string());
+    }
+    Ok(())
+}
+
 /// Setup repository scaffolding files
 ///
 /// Copies CLAUDE.md, AGENTS.md, .claude/, .codex/, and .github/ to the workspace.
@@ -821,30 +843,36 @@ pub fn setup_repository_scaffolding(
 
     // Get Loom installation metadata from environment variables
     let loom_metadata = LoomMetadata::from_env();
+    let ownership = OwnershipBoundary::load(workspace_path);
 
     // Helper to copy directory with force logic and reporting
     // - Fresh install (dst doesn't exist): copy all
     // - Reinstall without force: merge (add new, preserve existing)
     // - Reinstall with force: force-merge (update defaults, preserve custom)
-    let copy_directory =
-        |src: &Path, dst: &Path, name: &str, report: &mut InitReport| -> Result<(), String> {
-            if src.exists() {
-                if !dst.exists() {
-                    // Fresh install: copy all
-                    copy_dir_with_report(src, dst, name, report)
-                        .map_err(|e| format!("Failed to copy {name}: {e}"))?;
-                } else if force {
-                    // Force reinstall: update defaults, preserve custom files
-                    force_merge_dir_with_report(src, dst, name, report)
-                        .map_err(|e| format!("Failed to force-merge {name}: {e}"))?;
-                } else {
-                    // Merge reinstall: add new files only, preserve all existing
-                    merge_dir_with_report(src, dst, name, report)
-                        .map_err(|e| format!("Failed to merge {name}: {e}"))?;
-                }
+    // `skip` applies in every mode: a path it accepts is left to its own writer.
+    let copy_directory = |src: &Path,
+                          dst: &Path,
+                          name: &str,
+                          report: &mut InitReport,
+                          skip: &dyn Fn(&str) -> bool|
+     -> Result<(), String> {
+        if src.exists() {
+            if !dst.exists() {
+                // Fresh install: copy all
+                copy_dir_with_report_filtered(src, dst, name, report, skip)
+                    .map_err(|e| format!("Failed to copy {name}: {e}"))?;
+            } else if force {
+                // Force reinstall: update defaults, preserve custom files
+                force_merge_dir_with_report_filtered(src, dst, name, report, skip)
+                    .map_err(|e| format!("Failed to force-merge {name}: {e}"))?;
+            } else {
+                // Merge reinstall: add new files only, preserve all existing
+                merge_dir_with_report_filtered(src, dst, name, report, skip)
+                    .map_err(|e| format!("Failed to merge {name}: {e}"))?;
             }
-            Ok(())
-        };
+        }
+        Ok(())
+    };
 
     // Handle Loom CLAUDE.md content:
     //
@@ -877,22 +905,13 @@ pub fn setup_repository_scaffolding(
             &loom_metadata,
         );
 
-        let loom_dir = workspace_path.join(".loom");
-        // .loom/ should already exist (created earlier in initialize_workspace),
-        // but create it if it doesn't to be safe.
-        if !loom_dir.exists() {
-            fs::create_dir_all(&loom_dir)
-                .map_err(|e| format!("Failed to create .loom directory: {e}"))?;
-        }
-        let loom_claude_md_dst = loom_dir.join("CLAUDE.md");
-        let loom_claude_md_existed = loom_claude_md_dst.exists();
-        fs::write(&loom_claude_md_dst, &loom_claude_md_rendered)
-            .map_err(|e| format!("Failed to write .loom/CLAUDE.md: {e}"))?;
-        if loom_claude_md_existed {
-            report.updated.push(".loom/CLAUDE.md".to_string());
-        } else {
-            report.added.push(".loom/CLAUDE.md".to_string());
-        }
+        write_dotloom_guide(
+            workspace_path,
+            ".loom/CLAUDE.md",
+            &loom_claude_md_rendered,
+            &ownership,
+            report,
+        )?;
 
         // --- Step 2: Inject short pointer into root CLAUDE.md ---
         let claude_md_dst = workspace_path.join("CLAUDE.md");
@@ -1064,20 +1083,13 @@ pub fn setup_repository_scaffolding(
         );
 
         // --- Step 1: Write full guide to .loom/AGENTS.md ---
-        let loom_dir = workspace_path.join(".loom");
-        if !loom_dir.exists() {
-            fs::create_dir_all(&loom_dir)
-                .map_err(|e| format!("Failed to create .loom directory: {e}"))?;
-        }
-        let loom_agents_md_dst = loom_dir.join("AGENTS.md");
-        let loom_agents_md_existed = loom_agents_md_dst.exists();
-        fs::write(&loom_agents_md_dst, &loom_agents_md_rendered)
-            .map_err(|e| format!("Failed to write .loom/AGENTS.md: {e}"))?;
-        if loom_agents_md_existed {
-            report.updated.push(".loom/AGENTS.md".to_string());
-        } else {
-            report.added.push(".loom/AGENTS.md".to_string());
-        }
+        write_dotloom_guide(
+            workspace_path,
+            ".loom/AGENTS.md",
+            &loom_agents_md_rendered,
+            &ownership,
+            report,
+        )?;
 
         // --- Step 2: Inject short pointer into root AGENTS.md ---
         let agents_md_dst = workspace_path.join("AGENTS.md");
@@ -1243,12 +1255,11 @@ pub fn setup_repository_scaffolding(
                         // Consumer-owned merge target (issue #5396): the directory
                         // copy above already recorded settings.json somewhere
                         // (added/updated) before this merge overwrote it — drop
-                        // that stale entry and record the file as preserved, the
-                        // same pattern install_labels_block uses for
-                        // labels.yml, so the post-install byte verification
-                        // (which expects installed == source) does not flag the
-                        // intentional, legitimate divergence produced by the
-                        // merge (e.g. a co-owner like Repo Skills' hooks).
+                        // that stale entry and record the file as preserved, so
+                        // the post-install byte verification (which expects
+                        // installed == source) does not flag the intentional,
+                        // legitimate divergence produced by the merge (e.g. a
+                        // co-owner like Repo Skills' hooks).
                         report.added.retain(|f| f != SETTINGS_JSON_REL);
                         report.updated.retain(|f| f != SETTINGS_JSON_REL);
                         report.preserved.retain(|f| f != SETTINGS_JSON_REL);
@@ -1265,6 +1276,7 @@ pub fn setup_repository_scaffolding(
         &workspace_path.join(".codex"),
         ".codex",
         report,
+        &|_| false,
     )?;
 
     // Install `.agents/skills/loom-<name>/SKILL.md` (issue #8673, contract
@@ -1273,26 +1285,27 @@ pub fn setup_repository_scaffolding(
     // `copy_directory` merge: see `install_agent_skills` below for why.
     install_agent_skills(defaults_path, workspace_path, report)?;
 
+    // Provision `.agents/hooks.json` for Antigravity (`agy`, issue #17277).
+    install_agents_hooks(defaults_path, workspace_path, report)?;
+
     // Copy .github/ directory.
     //
-    // `.github/labels.yml` is special-cased (issue #4187): capture its
-    // destination content BEFORE the directory copy (which clobbers it under
-    // --force / freezes it under merge), then re-derive the authoritative
-    // content via install_labels_block so only Loom's BEGIN/END LOOM LABELS
-    // block is (re)written and consumer-authored labels outside it survive.
-    let labels_src = defaults_path.join(LABELS_YML_REL);
-    let labels_dst = workspace_path.join(LABELS_YML_REL);
-    let pre_existing_labels = fs::read_to_string(&labels_dst).ok();
-
+    // `.github/labels.yml` is special-cased (issue #4187): the copy steps over
+    // it in every mode and `install_labels_block` below is its only writer
+    // (issue #17241), so only Loom's BEGIN/END LOOM LABELS block is (re)written,
+    // consumer-authored labels outside it survive, and a failed copy leaves the
+    // registry exactly as the consumer had it.
     copy_directory(
         &defaults_path.join(".github"),
         &workspace_path.join(".github"),
         ".github",
         report,
+        &|rel_path| rel_path == LABELS_YML_REL,
     )?;
 
+    let labels_src = defaults_path.join(LABELS_YML_REL);
     if labels_src.exists() {
-        install_labels_block(&labels_src, &labels_dst, pre_existing_labels.as_deref(), report)?;
+        install_labels_block(&labels_src, &workspace_path.join(LABELS_YML_REL), report)?;
     }
 
     // Note: The label-external-issues.yml workflow is no longer installed by default.
@@ -1365,19 +1378,6 @@ pub(super) fn install_agent_skills(
     workspace_path: &Path,
     report: &mut InitReport,
 ) -> Result<(), String> {
-    install_agent_skills_where(defaults_path, workspace_path, report, &mut |_, _| true)
-}
-
-/// [`install_agent_skills`], for only the skills `usable` accepts. It is
-/// given each destination and its repo-relative name before anything is read
-/// or written there; a skill it rejects is not touched at all. The daemon
-/// resync uses it to step over a destination it cannot write (#10895).
-pub(super) fn install_agent_skills_where(
-    defaults_path: &Path,
-    workspace_path: &Path,
-    report: &mut InitReport,
-    usable: &mut dyn FnMut(&Path, &str) -> bool,
-) -> Result<(), String> {
     // Dogfood detection: `defaults/` sits directly under the target, i.e. this
     // install is writing into the Loom source repo itself. Deliberately a
     // path-shape test rather than a flag — the Rust scaffolding path has no
@@ -1396,16 +1396,45 @@ pub(super) fn install_agent_skills_where(
         }
     }
 
-    let skills = match crate::agent_skills::generate_all(defaults_path) {
-        Ok(skills) => skills,
-        // A defaults/ tree with no roles/ directory (or malformed role
-        // prompts) has nothing to install — soft no-op rather than failing
-        // the whole scaffolding pass over an optional surface.
-        Err(_) => return Ok(()),
+    let Some(skills) = generate_optional_agent_skills(defaults_path)? else {
+        return Ok(());
     };
+    install_agent_skills_where(defaults_path, workspace_path, &skills, report, &mut |_, _| true)
+}
 
+/// Legacy and partial defaults may omit the optional skill sources or their
+/// descriptions. A skill that renders but exceeds a size cap is a payload
+/// error and must be reported before any skills are written or retired.
+pub(super) fn generate_optional_agent_skills(
+    defaults_path: &Path,
+) -> Result<Option<Vec<crate::agent_skills::GeneratedSkill>>, String> {
+    use crate::agent_skills::{generate_all, GenerateError};
+
+    match generate_all(defaults_path) {
+        Ok(skills) => Ok(Some(skills)),
+        Err(err @ GenerateError::SizeLimitExceeded { .. }) => {
+            Err(format!("Failed to generate agent skills: {err}"))
+        }
+        Err(
+            GenerateError::RolesDirUnreadable(_)
+            | GenerateError::NoEntryPoints
+            | GenerateError::MissingSource { .. }
+            | GenerateError::MissingDescription { .. },
+        ) => Ok(None),
+    }
+}
+
+/// Install already generated skills, skipping destinations rejected by
+/// `usable`. Native resync uses this to handle odd destinations (#10895).
+pub(super) fn install_agent_skills_where(
+    defaults_path: &Path,
+    workspace_path: &Path,
+    skills: &[crate::agent_skills::GeneratedSkill],
+    report: &mut InitReport,
+    usable: &mut dyn FnMut(&Path, &str) -> bool,
+) -> Result<(), String> {
     let out_root = defaults_path.join(".agents").join("skills");
-    for skill in &skills {
+    for skill in skills {
         let Ok(rel) = skill.out_path.strip_prefix(&out_root) else {
             continue;
         };
@@ -1556,6 +1585,133 @@ fn files_not_in(dir: &Path, other: &Path) -> Result<Vec<String>, String> {
     }
     missing.sort();
     Ok(missing)
+}
+
+/// Canonical `"loom-guards"` bundle written into `.agents/hooks.json`
+/// (issue #17277).
+///
+/// Antigravity executes `.agents/hooks.json` command hooks with working
+/// directory `<repo>/.agents/`, so `../.loom/hooks/guard-agy-bridge.sh`
+/// resolves to `<repo>/.loom/hooks/guard-agy-bridge.sh`. `PreToolUse` is
+/// matcher-grouped; `Stop` is a flat handler array per Antigravity's schema.
+fn canonical_agy_loom_guards_bundle() -> Value {
+    serde_json::json!({
+        "PreToolUse": [
+            {
+                "matcher": "*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "../.loom/hooks/guard-agy-bridge.sh"
+                    }
+                ]
+            }
+        ],
+        "Stop": [
+            {
+                "type": "command",
+                "command": "../.loom/hooks/guard-agy-bridge.sh"
+            }
+        ]
+    })
+}
+
+/// Merge `"loom-guards"` into an existing `.agents/hooks.json` JSON object,
+/// preserving all unrelated top-level keys (issue #17277).
+///
+/// Returns `None` if `"loom-guards"` already equals the canonical bundle (so
+/// repeat installs are no-ops) or if `existing` is not a JSON object.
+fn merge_agents_hooks_json(existing: &Value) -> Option<Value> {
+    let mut map = existing.as_object()?.clone();
+    let bundle = canonical_agy_loom_guards_bundle();
+    if map.get("loom-guards") == Some(&bundle) {
+        return None;
+    }
+    map.insert("loom-guards".to_string(), bundle);
+    Some(Value::Object(map))
+}
+
+/// Provision `.agents/hooks.json` with `"loom-guards"` wired to
+/// `../.loom/hooks/guard-agy-bridge.sh` when `guard-agy-bridge.sh` is shipped
+/// or installed (issue #17277).
+fn install_agents_hooks(
+    defaults_path: &Path,
+    workspace_path: &Path,
+    report: &mut InitReport,
+) -> Result<(), String> {
+    let has_bridge = defaults_path
+        .join("hooks")
+        .join("guard-agy-bridge.sh")
+        .exists()
+        || workspace_path
+            .join(".loom")
+            .join("hooks")
+            .join("guard-agy-bridge.sh")
+            .exists();
+    if !has_bridge {
+        return Ok(());
+    }
+
+    let dst = workspace_path.join(".agents").join("hooks.json");
+    if let Some(link) = first_symlink_under(workspace_path, &dst) {
+        record_linked(
+            report,
+            link.strip_prefix(workspace_path)
+                .unwrap_or(&link)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        return Ok(());
+    }
+
+    match fs::read_to_string(&dst) {
+        Ok(raw) => {
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(existing) if existing.is_object() => {
+                    if let Some(merged) = merge_agents_hooks_json(&existing) {
+                        let mut pretty = serde_json::to_string_pretty(&merged).map_err(|e| {
+                            format!("Failed to serialize {AGENTS_HOOKS_JSON_REL}: {e}")
+                        })?;
+                        pretty.push('\n');
+                        fs::write(&dst, pretty)
+                            .map_err(|e| format!("Failed to write {AGENTS_HOOKS_JSON_REL}: {e}"))?;
+                    }
+                }
+                Ok(_) => {
+                    eprintln!(
+                        "Warning: Skipping {AGENTS_HOOKS_JSON_REL} merge: existing file is not a JSON object"
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Warning: Skipping {AGENTS_HOOKS_JSON_REL} merge: existing file is invalid JSON ({e})"
+                    );
+                }
+            }
+            report.preserved.push(AGENTS_HOOKS_JSON_REL.to_string());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+            }
+            let mut doc = serde_json::Map::new();
+            doc.insert("loom-guards".to_string(), canonical_agy_loom_guards_bundle());
+            let mut pretty = serde_json::to_string_pretty(&Value::Object(doc))
+                .map_err(|e| format!("Failed to serialize {AGENTS_HOOKS_JSON_REL}: {e}"))?;
+            pretty.push('\n');
+            fs::write(&dst, pretty)
+                .map_err(|e| format!("Failed to write {AGENTS_HOOKS_JSON_REL}: {e}"))?;
+            report.added.push(AGENTS_HOOKS_JSON_REL.to_string());
+        }
+        Err(e) => {
+            eprintln!(
+                "Warning: Skipping {AGENTS_HOOKS_JSON_REL} merge: could not read existing file ({e})"
+            );
+            report.preserved.push(AGENTS_HOOKS_JSON_REL.to_string());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,7 +1,10 @@
 //! CI (GitHub Actions) telemetry record kinds (Issue #8824 phase 1, #8825
 //! phase 2, of the build/CI observability work under epic #8522).
 //!
-//! Four record kinds, all produced by `crate::ci_telemetry`'s poller:
+//! Four record kinds. Their only producer — the daemon's CI telemetry
+//! poller — was retired (#17199; CI telemetry reaches the store through the
+//! github-events webhook path instead). The kinds stay as the schema for
+//! `ci.*` records, so a journal written before the removal still maps:
 //!
 //! - `ci.run` ([`CiRunRecord`]) — one completed workflow run.
 //! - `ci.job` ([`CiJobRecord`]) — one completed job of a run (every attempt's
@@ -27,7 +30,7 @@
 //! [`CiJobRecord::log_attributes`] (plus the shared `loom.repo` /
 //! `loom.repo.visibility` keys), metric data points carry exactly
 //! [`CI_METRIC_LABEL_KEYS`], and the gateway collector's `keep_keys` lists are
-//! asserted against these constants by `ci_telemetry`'s contract test — so a
+//! asserted against these constants by `tests/collector_fanout.rs` — so a
 //! new attribute cannot ship without the allowlist moving with it.
 
 use chrono::{DateTime, Utc};
@@ -63,12 +66,10 @@ pub const CI_LOG_ATTRIBUTE_KEYS: &[&str] = &[
     // `ci.job` only (#9089): milliseconds the job spent blocked on its
     // `needs:` predecessors before GitHub created it — `created_at` minus the
     // run attempt's first job creation. Distinct from `loom.ci.queued_ms`,
-    // which starts only once the job exists; see
-    // `ci_telemetry::records::JobCreationBaseline`.
+    // which starts only once the job exists.
     "loom.ci.dependency_wait_ms",
     // `ci.run` only (#9337): why this run attempt happened — `new_commit`,
-    // `stale_main_bump`, `flaky_retry` or `unknown`
-    // (`ci_telemetry::records::TriggerReason`).
+    // `stale_main_bump`, `flaky_retry` or `unknown`.
     "loom.ci.trigger_reason",
     "loom.ci.job_id",
     "loom.ci.job",
@@ -76,7 +77,7 @@ pub const CI_LOG_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.ci.attempts",
     "loom.ci.timed_out",
     // `ci.job` only (#9089): a matrix leg's shard identity, parsed from its
-    // display name — see `ci_telemetry::records::parse_shard`.
+    // display name.
     "loom.ci.shard.index",
     "loom.ci.shard.total",
     "loom.ci.shard.kind",
@@ -157,8 +158,7 @@ pub const CI_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     // trigger attribution, see `CiRunRecord::trigger_reason`.
     "loom.ci.run_attempt",
     "loom.ci.trigger_reason",
-    // Job span only (#9089): a matrix leg's shard identity — see
-    // `ci_telemetry::records::parse_shard`.
+    // Job span only (#9089): a matrix leg's shard identity.
     "loom.ci.shard.index",
     "loom.ci.shard.total",
     "loom.ci.shard.kind",
@@ -252,9 +252,8 @@ pub struct CiRunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_ms: Option<i64>,
     /// Why this run attempt happened (#9337): `new_commit`,
-    /// `stale_main_bump`, `flaky_retry` or `unknown` — see
-    /// `ci_telemetry::records::TriggerReason`. `None` only on a pre-#9337
-    /// journal line.
+    /// `stale_main_bump`, `flaky_retry` or `unknown`. `None` only on a
+    /// pre-#9337 journal line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_reason: Option<String>,
     /// When this daemon observed the record (#10511): the instant it became
@@ -352,8 +351,7 @@ pub struct CiJobRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dependency_wait_ms: Option<i64>,
     /// A matrix leg's 1-based position, parsed from the job's display name
-    /// (#9089; see `ci_telemetry::records::parse_shard`). `None` for an
-    /// unsharded job.
+    /// (#9089). `None` for an unsharded job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shard_index: Option<u32>,
     /// The matrix's total leg count, alongside `shard_index`. `None` for an

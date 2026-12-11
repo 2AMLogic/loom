@@ -359,6 +359,21 @@ fn reassemble(chunks: &[PickDecisionRecord]) -> PickDecisionRecord {
         .iter()
         .find_map(|c| c.item_draw.clone())
         .map(|mut d| {
+            d.repos = sorted
+                .iter()
+                .filter_map(|c| c.item_draw.as_ref())
+                .flat_map(|d| d.repos.iter().cloned())
+                .collect();
+            d.closures = sorted
+                .iter()
+                .filter_map(|c| c.item_draw.as_ref())
+                .flat_map(|d| d.closures.iter().cloned())
+                .collect();
+            d.excluded = sorted
+                .iter()
+                .filter_map(|c| c.item_draw.as_ref())
+                .flat_map(|d| d.excluded.iter().cloned())
+                .collect();
             d.pools = sorted
                 .iter()
                 .filter_map(|c| c.item_draw.as_ref())
@@ -713,4 +728,373 @@ fn an_under_cap_tick_is_one_chunk_and_a_near_cap_entry_stands_alone() {
         assert!(serde_json::to_vec(chunk).unwrap().len() <= CHUNK_BYTES);
     }
     assert_eq!(chunks.iter().map(|c| c.candidates.len()).sum::<usize>(), 2);
+}
+
+/// Regression: a 200-repo fleet produces ~55-68 KB of `item_draw.repos` and
+/// `item_draw.excluded`. Previously both lived in the repeated chunk header,
+/// which collapsed `budget` to 0 and emitted one 60 KB record per single
+/// unit (~235 GB/day uncompressed). Chunking `repos`, `closures` and
+/// `excluded` once keeps every chunk <= CHUNK_BYTES and cuts chunk count by
+/// an order of magnitude while round-tripping losslessly.
+#[test]
+fn item_draw_with_200_repos_stays_within_chunk_bytes_and_round_trips() {
+    let repos: Vec<PickItemRepo> = (0..200usize)
+        .map(|i| PickItemRepo {
+            repo: format!("2amlogic/fleet-service-repository-{i:03}"),
+            weight: 100,
+            in_flight: i % 3,
+            items: 5 + (i % 10),
+            pool_weight: 500,
+        })
+        .collect();
+    let excluded: Vec<PickItemExclusion> = (0..200usize)
+        .map(|i| PickItemExclusion {
+            repo: format!("2amlogic/fleet-service-repository-{i:03}"),
+            reason: "claimed".to_string(),
+            skip_reason: PickSkipReason::InFlight,
+            count: 3,
+        })
+        .collect();
+    let pools: Vec<PickItemPoolEntry> = (0..100u32)
+        .map(|i| PickItemPoolEntry {
+            repo: format!("2amlogic/fleet-service-repository-{:03}", i % 200),
+            index: i,
+            number: 1000 + i,
+            issue: Some(1000 + i),
+            pr: None,
+            step: "builder".to_string(),
+            weight: 100,
+            priority: 1,
+            age_permille: 500,
+            age_source: "events".to_string(),
+        })
+        .collect();
+    let record = PickDecisionRecord::build(tick("work_finder"), Vec::new()).with_item_draw(Some(
+        PickItemDraw {
+            seed_scheme: "loom-draw/v3".to_string(),
+            seed_minute: "29000000".to_string(),
+            seed_host: "host-a".to_string(),
+            tick_counter: "42".to_string(),
+            draws_total: 10,
+            backlog_exponent: "1.0".to_string(),
+            busy_exponent: "1.0".to_string(),
+            repos,
+            closures: vec![PickItemClosure {
+                repo: "2amlogic/fleet-service-repository-000".to_string(),
+                after_draw: 2,
+                steps: Vec::new(),
+            }],
+            excluded,
+            pools,
+            draws: Vec::new(),
+            weight_overflow: Vec::new(),
+        },
+    ));
+    let unchunked_len = serde_json::to_vec(&record).unwrap().len();
+    assert!(unchunked_len > 40_000, "fixture must exceed 40 KB (got {unchunked_len})");
+
+    let chunks = split_into_chunks(record.clone(), CHUNK_BYTES);
+    assert!(
+        chunks.len() <= 12,
+        "200-repo tick should pack into <=12 chunks, got {}",
+        chunks.len()
+    );
+    for chunk in &chunks {
+        let len = serde_json::to_vec(chunk).unwrap().len();
+        assert!(
+            len <= CHUNK_BYTES,
+            "chunk {} is {len} bytes (> {CHUNK_BYTES})",
+            chunk.chunk_index
+        );
+    }
+    assert_eq!(reassemble(&chunks), record, "chunked 200-repo item_draw round-trips losslessly");
+}
+
+/// Regression: sweeping `max_bytes` across a 160-byte quantization window on a
+/// record carrying all five `skip_serializing_if = "Vec::is_empty"` lists
+/// (`very_important_demoted`, `repos`, `closures`, `excluded`, `pools`) must
+/// never produce a chunk exceeding `max_bytes`.
+#[test]
+fn split_into_chunks_never_exceeds_max_bytes_across_wrapper_boundaries() {
+    let record = PickDecisionRecord::build(tick("work_finder"), Vec::new())
+        .with_very_important_demoted(vec![PickViDemotion {
+            repo: "2amlogic/demo-repo".to_string(),
+            number: 7,
+            holder: 1,
+        }])
+        .with_item_draw(Some(PickItemDraw {
+            seed_scheme: "loom-draw/v3".to_string(),
+            seed_minute: "29000000".to_string(),
+            seed_host: "host-a".to_string(),
+            tick_counter: "42".to_string(),
+            draws_total: 2,
+            backlog_exponent: "1.0".to_string(),
+            busy_exponent: "1.0".to_string(),
+            repos: (0..12usize)
+                .map(|i| PickItemRepo {
+                    repo: format!("2amlogic/repo-{i:02}"),
+                    weight: 100,
+                    in_flight: 0,
+                    items: 3,
+                    pool_weight: 300,
+                })
+                .collect(),
+            closures: vec![PickItemClosure {
+                repo: "2amlogic/repo-00".to_string(),
+                after_draw: 1,
+                steps: Vec::new(),
+            }],
+            excluded: (0..12usize)
+                .map(|i| PickItemExclusion {
+                    repo: format!("2amlogic/repo-{i:02}"),
+                    reason: "claimed".to_string(),
+                    skip_reason: PickSkipReason::InFlight,
+                    count: 1,
+                })
+                .collect(),
+            pools: (0..12u32)
+                .map(|i| PickItemPoolEntry {
+                    repo: format!("2amlogic/repo-{i:02}"),
+                    index: i,
+                    number: 100 + i,
+                    issue: Some(100 + i),
+                    pr: None,
+                    step: "builder".to_string(),
+                    weight: 100,
+                    priority: 1,
+                    age_permille: 500,
+                    age_source: "events".to_string(),
+                })
+                .collect(),
+            draws: Vec::new(),
+            weight_overflow: Vec::new(),
+        }));
+
+    for max_bytes in 1_000..=1_160 {
+        let chunks = split_into_chunks(record.clone(), max_bytes);
+        for chunk in &chunks {
+            let len = serde_json::to_vec(chunk).unwrap().len();
+            assert!(
+                len <= max_bytes,
+                "max_bytes={max_bytes} chunk {} emitted {len} bytes (> {max_bytes})",
+                chunk.chunk_index
+            );
+        }
+        assert_eq!(reassemble(&chunks), record, "max_bytes={max_bytes} lossless round-trip");
+    }
+}
+
+/// #13538: a work-finder tick with the shape measured on `loom-crew-6`
+/// (2026-12-07, `loom-daemon` 0.20.101, tick
+/// `work_finder-2026-12-07T10:09:43.373784150Z`): 695 ranked candidates with
+/// as many skips, 17 flood-cap demotions, and an item draw over a 95-repo
+/// pool of 695 items with 94 closures, 552 weight-0 exclusion rows and 4
+/// draws. The entries have the field shapes and sizes of the wire entries (a
+/// candidate is ~200 bytes, an exclusion row ~90).
+fn measured_fleet_tick() -> PickDecisionRecord {
+    const REPOS: usize = 95;
+    const EXCLUSIONS: usize = 552;
+    const ITEMS: usize = 695;
+    let repo = |i: usize| format!("some-organisation/repository-{}", i % REPOS);
+    let skip_dispositions = [
+        QueueDisposition::DeferredCapacity,
+        QueueDisposition::RecheckInterval,
+        QueueDisposition::NoopCooldown,
+    ];
+    let ranked = (0..ITEMS)
+        .map(|i| {
+            let candidate = PickCandidate {
+                rank: u32::try_from(i + 1).unwrap_or(u32::MAX),
+                repo: repo(i),
+                number: u32::try_from(10_000 + i).unwrap_or(u32::MAX),
+                stage: "champion_reevaluate".to_string(),
+                sort_key: Some(PickSortKey {
+                    name: "candidate_cmp".to_string(),
+                    value: format!(
+                        "main_red_fix=false,level=2,created_at=\"2026-10-27T00:51:19Z\",number={}",
+                        10_000 + i
+                    ),
+                }),
+            };
+            let disposition = skip_dispositions[i % skip_dispositions.len()];
+            let verdict = PickVerdict::SkippedQueue(PickQueueSkip {
+                reason: PickSkipReason::from_disposition(disposition)
+                    .unwrap_or(PickSkipReason::Cap),
+                disposition,
+                detail: None,
+                held_until: None,
+            });
+            (candidate, verdict)
+        })
+        .collect::<Vec<_>>();
+    let mut record = PickDecisionRecord::build(tick("work_finder"), ranked)
+        .with_source(source::READY_QUEUE, true)
+        .with_very_important_demoted(
+            (0..17)
+                .map(|i| PickViDemotion {
+                    repo: repo(i),
+                    number: u32::try_from(20_000 + i).unwrap_or(u32::MAX),
+                    holder: u32::try_from(30_000 + i).unwrap_or(u32::MAX),
+                })
+                .collect(),
+        );
+    let exclusion_reasons = [
+        ("blocked", PickSkipReason::Blocked),
+        ("operator", PickSkipReason::OperatorHold),
+        ("cooling_down", PickSkipReason::Backoff),
+        ("tracker", PickSkipReason::NoStep),
+        ("proposal", PickSkipReason::NoStep),
+        ("claimed", PickSkipReason::InFlight),
+    ];
+    record.item_draw = Some(PickItemDraw {
+        seed_scheme: "loom-draw/v3".to_string(),
+        seed_minute: "29943969".to_string(),
+        seed_host: "host-a".to_string(),
+        tick_counter: "48".to_string(),
+        draws_total: 4,
+        backlog_exponent: "0".to_string(),
+        busy_exponent: "0".to_string(),
+        repos: (0..REPOS)
+            .map(|r| PickItemRepo {
+                repo: repo(r),
+                weight: 116,
+                in_flight: 1,
+                items: 7,
+                pool_weight: 129_643,
+            })
+            .collect(),
+        closures: (0..94)
+            .map(|r| PickItemClosure {
+                repo: repo(r),
+                after_draw: 4,
+                steps: Vec::new(),
+            })
+            .collect(),
+        excluded: (0..EXCLUSIONS)
+            .map(|e| {
+                let (reason, skip_reason) = exclusion_reasons[e % exclusion_reasons.len()];
+                PickItemExclusion {
+                    repo: repo(e / 6),
+                    reason: reason.to_string(),
+                    skip_reason,
+                    count: 3,
+                }
+            })
+            .collect(),
+        pools: (0..ITEMS)
+            .map(|i| PickItemPoolEntry {
+                repo: repo(i),
+                index: u32::try_from(i).unwrap_or(u32::MAX),
+                number: u32::try_from(40_000 + i).unwrap_or(u32::MAX),
+                issue: Some(u32::try_from(39_000 + i).unwrap_or(u32::MAX)),
+                pr: Some(u32::try_from(40_000 + i).unwrap_or(u32::MAX)),
+                step: "judge".to_string(),
+                weight: 43_215,
+                priority: 1,
+                age_permille: 1000,
+                age_source: "events".to_string(),
+            })
+            .collect(),
+        draws: (0..4u32)
+            .map(|d| PickItemDrawStep {
+                repo: repo(usize::try_from(d).unwrap_or(0)),
+                draw_index: d,
+                seed: "1234567890123456".to_string(),
+                pool_size: ITEMS,
+                total_weight: 1_000_000_000,
+                roll: u64::from(d) * 1_000,
+                picked_index: usize::try_from(d).unwrap_or(0),
+                number: 40_000 + d,
+                issue: Some(39_000 + d),
+                pr: Some(40_000 + d),
+                step: "judge".to_string(),
+                weight: 43_215,
+                draw_weight: 1_000_000,
+                repo_weight: 116,
+                repo_items: 7,
+                repo_pool_weight: 129_643,
+                in_flight_repo: 1,
+                actionable: 1,
+                priority: 1,
+                level: "default".to_string(),
+                lane: "normal".to_string(),
+                age_permille: 1000,
+                age_minutes: 30,
+                age_source: "events".to_string(),
+            })
+            .collect(),
+        weight_overflow: Vec::new(),
+    });
+    record
+}
+
+/// #13538: the tick that overflowed the export queue on `loom-crew-6`. With
+/// the `item_draw` lists repeated on every chunk its header was 62.7 KB, four
+/// times [`CHUNK_BYTES`], so the packer's budget saturated at zero and every
+/// list entry went out as its own 63 KB chunk: 2,106 records and 133 MB for
+/// one tick, against a 2,000-record queue. Chunked once (#17183), the same
+/// tick is 28 chunks and 440 KB, and nothing is lost. Pinned on the measured
+/// shape rather than a round number: the 200-repo fixture above carries no
+/// candidates, and candidates and skips are most of a real tick.
+#[test]
+fn a_measured_fleet_tick_packs_into_tens_of_chunks_within_the_cap() {
+    let record = measured_fleet_tick();
+    let draw = record.item_draw.as_ref().expect("an item draw");
+    assert_eq!(
+        (
+            record.candidates.len(),
+            record.skipped.len(),
+            draw.repos.len(),
+            draw.closures.len(),
+            draw.excluded.len(),
+            draw.pools.len(),
+            draw.draws.len(),
+        ),
+        (695, 695, 95, 94, 552, 695, 4)
+    );
+    let whole = serde_json::to_vec(&record).unwrap().len();
+    assert!(
+        whole > 20 * CHUNK_BYTES,
+        "the measured tick is {whole} bytes, many chunks' worth"
+    );
+
+    let chunks = split_into_chunks(record.clone(), CHUNK_BYTES);
+    for chunk in &chunks {
+        let len = serde_json::to_vec(chunk).unwrap().len();
+        assert!(len <= CHUNK_BYTES, "chunk {} is {len} bytes", chunk.chunk_index);
+    }
+    assert_eq!(reassemble(&chunks), record, "the union is the original");
+    // Before #17183 this was 2,106: one chunk per list entry. The whole tick
+    // is {whole} bytes, so no split can make it fewer than
+    // `whole / CHUNK_BYTES` chunks; the packed split is 28.
+    let fewest = whole / CHUNK_BYTES;
+    assert!(
+        chunks.len() <= 32,
+        "{} chunks for a {whole}-byte tick (packed floor {fewest})",
+        chunks.len()
+    );
+    // Each chunked header list is carried once across the chunks, not on
+    // every one.
+    let item_draws = || chunks.iter().filter_map(|c| c.item_draw.as_ref());
+    assert_eq!(
+        item_draws().map(|d| d.excluded.len()).sum::<usize>(),
+        552,
+        "every exclusion row exactly once"
+    );
+    assert_eq!(item_draws().map(|d| d.repos.len()).sum::<usize>(), 95);
+    assert_eq!(item_draws().map(|d| d.closures.len()).sum::<usize>(), 94);
+    // The part that does repeat is small, so a chunk is mostly list entries.
+    let mut bare = chunks[0].clone();
+    bare.candidates.clear();
+    bare.skipped.clear();
+    bare.acted.clear();
+    if let Some(d) = bare.item_draw.as_mut() {
+        d.repos.clear();
+        d.closures.clear();
+        d.excluded.clear();
+        d.pools.clear();
+        d.draws.clear();
+    }
+    let header = serde_json::to_vec(&bare).unwrap().len();
+    assert!(header <= CHUNK_BYTES / 8, "the repeated header is {header} bytes");
 }

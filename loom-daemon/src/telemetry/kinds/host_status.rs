@@ -16,11 +16,29 @@
 //! its time constant in its name, which is why the constants are fixed
 //! ([`crate::host_status::HostStatusConfig`]) rather than per-host overrides.
 //!
-//! The one series outside the table is [`HostStatusRecord::daemon_rss_bytes`]
-//! (#16592): the exporting daemon's own resident set size, read every tick
+//! Two series sit outside the table. [`HostStatusRecord::daemon_rss_bytes`]
+//! (#16592) is the exporting daemon's own resident set size, read every tick
 //! and exported raw as `loom.daemon.rss_bytes`. It measures a process, not
 //! the host, and an operator watching memory growth wants the instantaneous
-//! value, so it is neither filtered nor given a `_ewma_` twin.
+//! value, so it is neither filtered nor given a `_ewma_` twin. The other,
+//! [`HostStatusRecord::cpu_package_energy_joules`] (#17238), is a cumulative
+//! counter exported as `loom.host.cpu_package_energy_joules_total`.
+//!
+//! Two more task counts ride beside them (#17313), likewise instantaneous
+//! and unfiltered:
+//! [`crate::telemetry::kinds::host_status::HostStatusRecord::daemon_threads`]
+//! (`loom.daemon.threads`) and
+//! [`crate::telemetry::kinds::host_status::HostStatusRecord::user_slice_tasks`]
+//! (`loom.host.user_slice_tasks`).
+//!
+//! Three counters of the cgroup the daemon itself runs in (#17325) ride beside
+//! them as well, exported as read and unfiltered like the task counts:
+//! [`crate::telemetry::kinds::host_status::HostStatusRecord::daemon_unit_pids_current`]
+//! (`loom.daemon.unit_pids_current`),
+//! [`crate::telemetry::kinds::host_status::HostStatusRecord::daemon_unit_pids_max`]
+//! (`loom.daemon.unit_pids_max`) and
+//! [`crate::telemetry::kinds::host_status::HostStatusRecord::daemon_unit_pids_events_max`]
+//! (`loom.daemon.unit_pids_events_max`).
 
 use std::collections::BTreeMap;
 
@@ -280,4 +298,44 @@ pub struct HostStatusRecord {
     /// filtered) and maps straight to `loom.daemon.rss_bytes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_rss_bytes: Option<u64>,
+    /// Cumulative energy drawn by the host's CPU packages, in joules
+    /// (#17238): the Linux powercap `intel-rapl:<n>` package zones' counters,
+    /// each used once, summed and unwrapped across their wraps by
+    /// [`crate::host_status`]. Never decreasing while the daemon runs; a
+    /// reset, a gap or a package appearing adds nothing for that interval
+    /// rather than a jump. `None` when no package zone is readable (not
+    /// Linux, no RAPL, or a zone this daemon may not read): the point is
+    /// missing, never `0`. A counter, so it is not a [`SIGNALS`] entry and
+    /// maps straight to `loom.host.cpu_package_energy_joules_total`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_package_energy_joules: Option<f64>,
+    /// Thread count of the exporting daemon process, as read on this tick
+    /// (#17313). `None` when the read failed: the point is missing, never
+    /// `0`. Instantaneous, so it is not a [`SIGNALS`] entry and maps straight
+    /// to `loom.daemon.threads`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_threads: Option<u64>,
+    /// Tasks (processes and threads) charged to the invoking user's systemd
+    /// slice, as read on this tick (#17313): the daemon and every agent
+    /// subtree under it. `None` when the slice has no readable `pids.current`
+    /// (not Linux, cgroup v1): the point is missing, never `0`. Instantaneous,
+    /// so it is not a [`SIGNALS`] entry and maps straight to
+    /// `loom.host.user_slice_tasks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_slice_tasks: Option<u64>,
+    /// `pids.current` of the cgroup the exporting daemon runs in (its unit,
+    /// agent subtrees included), as read on this tick (#17325). `None` when
+    /// the cgroup cannot be resolved or read: the point is missing, never
+    /// `0`. Maps straight to `loom.daemon.unit_pids_current`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_unit_pids_current: Option<u64>,
+    /// `pids.max` of that cgroup. `None` when unlimited (`max`) or unreadable:
+    /// neither is a number. Maps to `loom.daemon.unit_pids_max`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_unit_pids_max: Option<u64>,
+    /// The `max` counter of that cgroup's `pids.events`: refusals charged to
+    /// it since it was created. `None` when unreadable. Maps to
+    /// `loom.daemon.unit_pids_events_max`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_unit_pids_events_max: Option<u64>,
 }

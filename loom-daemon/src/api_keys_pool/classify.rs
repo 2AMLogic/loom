@@ -795,6 +795,8 @@ pub fn classify_launch_region(region: &str, exit_code: i32) -> Option<Classifica
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     /// #8699: the egress proxy's per-launch usage line names rate-limit
@@ -1085,6 +1087,39 @@ mod tests {
                 1
             ),
             None
+        );
+    }
+
+    /// #11286: the committed fixtures and the tested constants are the same
+    /// bytes. Each fixture header claims its JSON lines are "byte-for-byte
+    /// identical" to their `CAPTURED_ZAI_*` source; this test is what keeps
+    /// that claim true, so neither side can drift from the other silently.
+    #[test]
+    fn the_committed_zai_capture_fixtures_are_the_tested_constants() {
+        fn payloads(text: &str) -> Vec<&str> {
+            text.lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .filter(|line| !line.trim().is_empty())
+                .collect()
+        }
+        let fixture = |name: &str| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../docs/experiments")
+                .join(name);
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+        };
+        // Observation order, as the fixture header states it.
+        assert_eq!(
+            payloads(&fixture("zai-exhaustion-capture-opencode-exhausted-2026-11-16.txt")),
+            [
+                CAPTURED_ZAI_FIVE_HOUR_LIMIT_EVENT,
+                CAPTURED_ZAI_WEEKLY_LIMIT_EVENT
+            ],
+        );
+        assert_eq!(
+            payloads(&fixture("zai-exhaustion-capture-opencode-rate-limited-2026-11-16.txt")),
+            [CAPTURED_ZAI_RATE_LIMIT_EVENT],
         );
     }
 

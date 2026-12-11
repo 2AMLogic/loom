@@ -2,7 +2,7 @@
 //! (issue #8922).
 //!
 //! Before this pass, `loom:merge-conflict` was only ever applied *beside* a
-//! Judge verdict (judge.md's "If DIRTY" fallback) or stripped by
+//! Judge verdict (judge-merge-conflicts.md's "If DIRTY" fallback) or stripped by
 //! [`super::forge::reconcile_pr_verdicts`] as a per-tree companion of a stale
 //! verdict. Nothing applied it to a `loom:review-requested` PR whose **base**
 //! moved underneath it, so a PR that could not land looked exactly like one
@@ -41,6 +41,14 @@
 //!   its retired names) or `loom:sequenced` gets `loom:merge-conflict` and
 //!   nothing else: no comment, no state swap. When such a PR turns
 //!   `MERGEABLE`, that label alone is removed again.
+//!
+//! - **Stale label at re-review (#17035).** A Doctor hand-back restores
+//!   `loom:review-requested` but leaves `loom:merge-conflict` beside it. On a
+//!   positively `MERGEABLE` head that label alone is removed again — the same
+//!   label-only cleanup the approved-PR path already does, reached from the
+//!   review queue. It is never removed while the orphan-stack pass's
+//!   current-head recovery signal stands ([`orphan_flag_at_head`]), and an
+//!   `UNKNOWN` or still-`CONFLICTING` head keeps it.
 //!
 //! # What it never does
 //!
@@ -171,6 +179,10 @@ pub enum ConflictAction {
     /// A mergeable `loom:pr` PR still carrying a label-only or stale
     /// `loom:merge-conflict`: remove that label and change nothing else.
     LabelClear,
+    /// A mergeable `loom:review-requested` PR still carrying a stale
+    /// `loom:merge-conflict` (a Doctor hand-back left it, #17035): remove that
+    /// label and change nothing else — the review state is already right.
+    RereviewLabelClear,
     /// Mergeable again and carrying `loom:merge-conflict`: return it to review
     /// **if** [`flag_is_latest`] confirms this pass flagged it.
     ClearIfOurs,
@@ -227,6 +239,13 @@ pub fn decide_review_conflict(pr: &ConflictPr) -> ConflictAction {
         // `decide_pr` skips approved PRs carrying the label.
         Mergeable::Mergeable if pr.has(APPROVED) && pr.has(MERGE_CONFLICT) => {
             ConflictAction::LabelClear
+        }
+        // #17035: a hand-back left the conflict label beside the restored
+        // review label, so neither the approved-PR cleanup above nor
+        // `ClearIfOurs` below (which needs `loom:changes-requested`) reached
+        // it. GitHub says this head merges: the label is stale.
+        Mergeable::Mergeable if pr.has(REVIEW_REQUESTED) && pr.has(MERGE_CONFLICT) => {
+            ConflictAction::RereviewLabelClear
         }
         // A held PR is never cleared otherwise.
         Mergeable::Mergeable if operator_only => ConflictAction::Keep(ConflictKeepReason::Held),
@@ -301,6 +320,55 @@ pub fn flag_comment_body_removing(head_sha: &str, removed: &[&str]) -> String {
          ---\n\
          *Automated by loom-daemon claim reconciliation (#8922)*"
     )
+}
+
+/// Does a trusted comment flag THIS head as an orphaned stack child
+/// (`<!-- loom:orphan-stack flagged parent=<N> head=<sha> -->`, #12760)? That
+/// flag puts the same `loom:merge-conflict` on the PR as a recovery signal
+/// for Doctor, so at the head it names the label is not stale. A flag naming
+/// an earlier head is spent: the orphan pass re-evaluates once the head moves.
+#[must_use]
+pub fn orphan_flag_at_head(bodies: &[String], head_sha: &str) -> bool {
+    if head_sha.is_empty() {
+        return false;
+    }
+    let named = format!(" head={head_sha} -->");
+    bodies.iter().any(|body| {
+        body.lines().any(|line| {
+            crate::merge_pr::sequence::html_comment_spans(line)
+                .into_iter()
+                .any(|span| {
+                    // A span is the comment's inner text; the pass's prefix and
+                    // this marker's suffix both include their delimiters.
+                    let comment = format!("<!--{span}-->");
+                    comment.starts_with(super::orphan_stack::FLAGGED_MARKER_PREFIX)
+                        && comment.ends_with(&named)
+                })
+        })
+    })
+}
+
+/// The orphan-stack signal on `pr`, or `true` when it could not be read: an
+/// unreadable thread is never "no signal", so the label stays for this tick.
+/// #10089: the answer is reused until the PR's `updatedAt` moves (a later flag
+/// is a new comment and bumps it).
+fn orphan_signal_or_unknown(gh_bin: &Path, root: &Path, pr: &ConflictPr) -> bool {
+    let key =
+        super::read_cache::key(root, pr.number, "conflict-orphan-signal", pr.updated_at.as_deref());
+    let bin = gh_bin.to_string_lossy();
+    super::read_cache::CONFLICT_ORPHAN_SIGNAL
+        .get_or(key, || {
+            let head = pr.head_sha.as_deref().unwrap_or_default();
+            let bodies = crate::merge_pr::sequence::fetch_trusted_bodies_as(
+                "review_conflict.orphan_signal",
+                &bin,
+                root,
+                "{owner}/{repo}",
+                pr.number,
+            )?;
+            Some(orphan_flag_at_head(&bodies, head))
+        })
+        .unwrap_or(true)
 }
 
 /// Run `gh pr <args…>` in `root` with the per-root credential and `LOOM_REPO`
@@ -440,6 +508,9 @@ pub struct ReviewConflictStats {
     /// `loom:merge-conflict` was removed.
     pub label_cleared: usize,
     pub cleared: usize,
+    /// Mergeable `loom:review-requested` PRs whose stale `loom:merge-conflict`
+    /// (left by a Doctor hand-back) was removed (#17035).
+    pub rereview_cleared: usize,
     /// Base conflicts NOT flagged because the PR is sequenced behind an open
     /// predecessor (#9686): the repair would be redundant until it lands.
     pub deferred: usize,
@@ -654,11 +725,54 @@ pub(super) fn reconcile_review_conflicts_sharing(
                     ),
                 }
             }
+            ConflictAction::RereviewLabelClear => {
+                if orphan_signal_or_unknown(gh_bin, root, pr) {
+                    log::info!(
+                        "claim_reconciliation: PR #{} in {} is MERGEABLE at {} but carries a \
+                         current-head orphan-stack recovery signal — loom:merge-conflict kept \
+                         (#12760)",
+                        pr.number,
+                        root.display(),
+                        pr.head_sha.as_deref().unwrap_or_default()
+                    );
+                    continue;
+                }
+                attempted_write = true;
+                let edit = [
+                    "edit",
+                    &pr.number.to_string(),
+                    "--remove-label",
+                    MERGE_CONFLICT,
+                ];
+                match gh_pr_retrying(gh_bin, root, &edit) {
+                    Ok(_) => {
+                        stats.rereview_cleared += 1;
+                        log::info!(
+                            "claim_reconciliation: PR #{} in {} is MERGEABLE at {} with \
+                             loom:review-requested — removed the stale loom:merge-conflict a \
+                             hand-back left behind (#17035)",
+                            pr.number,
+                            root.display(),
+                            pr.head_sha.as_deref().unwrap_or_default()
+                        );
+                    }
+                    Err(e) => log::warn!(
+                        "claim_reconciliation: failed to remove the stale conflict label on \
+                         PR #{} in {}: {e}",
+                        pr.number,
+                        root.display()
+                    ),
+                }
+            }
             ConflictAction::Keep(_) => {}
         }
     }
     (stats, (!attempted_write).then_some(raw))
 }
+
+#[cfg(test)]
+#[path = "review_conflict_rereview_tests.rs"]
+mod rereview_tests;
 
 #[cfg(test)]
 #[path = "review_conflict_tests.rs"]

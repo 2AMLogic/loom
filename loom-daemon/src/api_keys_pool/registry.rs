@@ -47,6 +47,12 @@ pub enum Ineligible {
     /// this listing asked about**" — the same account is reported selectable
     /// by a listing that asks about another class (#8424 item 3).
     Exhausted,
+    /// A fleet observation holds the account: another host saw the provider
+    /// refuse this shared key, and this host has seen nothing newer (#16597).
+    /// Like [`Self::Exhausted`], it clears at the recorded reset. Set only by
+    /// the selection ladder, which is the only reader of the fleet's
+    /// observations — `list` and `health` describe the host's own pool.
+    FleetHeld,
     /// The account already has [`limits::AccountLimits::max_concurrent`]
     /// spawns in flight (#8424 item 4). Unlike every other variant this is
     /// transient and self-clearing: the moment one of those spawns exits the
@@ -106,7 +112,8 @@ pub struct ApiKeyAccount {
     pub exhaustion_window_secs_source: limits::LimitSource,
     pub plan_token_limit_source: limits::LimitSource,
     /// When the active bad mark that makes this account
-    /// [`Ineligible::Exhausted`] resets (Unix seconds), if it has a horizon.
+    /// [`Ineligible::Exhausted`] — or the fleet observation that makes it
+    /// [`Ineligible::FleetHeld`] — resets (Unix seconds), if it has a horizon.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<u64>,
 }

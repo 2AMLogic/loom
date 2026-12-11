@@ -31,7 +31,7 @@ pub(super) const ADMISSION: &str = "admission.json";
 /// The account is in use (a job holds the lease, or a worker is alive that no
 /// lease names). Typed so an unattended caller can defer — retry on a later
 /// pass — instead of counting a failure; the message is what an operator sees.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AccountBusy(pub &'static str);
 
 impl std::fmt::Display for AccountBusy {

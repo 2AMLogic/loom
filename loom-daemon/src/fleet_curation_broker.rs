@@ -1,22 +1,47 @@
 //! The fleet curation-write broker client (loom#14465; 2am#8390 / 2am#8397).
 //!
-//! In fleet mode `loom-tools curation-complete` and
-//! `loom-tools notify-cleared-blockers` must not run their label edits and
-//! comments on an ambient `gh` credential: the fleet writer Apps hold no
-//! label or conversation scope, and the write-scope probe would consult a
-//! reader that cannot answer for them. The operator ruling of 2026-11-23
-//! (`/fleet:decide` round 20261121-r19, r19-q339) authorized exactly two
-//! purpose-built broker operations for these workflows —
-//! `POST /v1/complete_curation` and `POST /v1/notify_cleared_blocker` on the
-//! `github-write` broker, callable by the `fleet-roles` caller profile only
-//! — and nothing else: no generic label or comment grant.
+//! In fleet mode `curation-complete` and `notify-cleared-blockers` — from
+//! `loom-tools`, and from `loom-daemon` as well (#15254) — must not run
+//! their label edits and comments on an ambient `gh` credential: the fleet
+//! writer Apps hold no label or conversation scope, and the write-scope
+//! probe would consult a reader that cannot answer for them. The operator
+//! ruling of 2026-11-23 (`/fleet:decide` round 20261121-r19, r19-q339)
+//! authorized exactly two purpose-built broker operations for these
+//! workflows — `POST /v1/complete_curation` and
+//! `POST /v1/notify_cleared_blocker` on the `github-write` broker, callable
+//! by the `fleet-roles` caller profile only — and nothing else: no generic
+//! label or comment grant.
+//!
+//! The operator ruling of 2026-12-06 (loom#14464, `/fleet:decide` round
+//! 20261206-r27) adds one more purpose-built operation for the park and
+//! decision workflows: `POST /v1/apply_marker_edit`
+//! ([`Broker::apply_marker_edit`]), limited to park-record and decision
+//! marker blocks in the body of an existing **issue** and to `loom:` labels
+//! on it. A PR is refused (`pr_target_rejected`): the ruling's grant is for
+//! existing issues, and the server is the authority on what the number is.
+//! Loom composes the body itself and sends the whole edit; the server
+//! verifies the caller, the repository, the target and the scope of the edit
+//! before its first mutation, and applies the body before any label. A
+//! resolution comment and a nested filing are not this operation and keep
+//! their refusal.
 //!
 //! **Fail closed, no fallback** (the same contract
 //! `forge.mergeQueue.statusCommand` holds, #12679): a transport failure, a
 //! refusal, or an unreadable answer is an error; nothing here ever retries
 //! as a local `gh` write. The server verifies the caller, the repository
-//! (`curation-policy.json`) and the target before its first mutation, so a
-//! refusal leaves nothing written.
+//! (`curation-policy.json`, or `marker-edit-policy.json` for a marker edit)
+//! and the target before its first mutation, so a refusal leaves nothing
+//! written. The one error that may follow a write is a marker edit the
+//! server could not finish; its answer names the steps it confirmed
+//! ([`AppliedSteps`]), and the error carries them.
+//!
+//! # The error shape (2am#9336)
+//!
+//! Every non-2xx answer is `{error, detail, status, request_id}`: a 4xx
+//! carries its reason in `detail`, and a 5xx keeps that for the operator's
+//! log under `request_id`. A marker edit that failed after its first write
+//! adds `applied`. [`BrokerError::Refused`] reads all three, so a refusal
+//! reaches the person as the broker worded it.
 //!
 //! # Provisioning (the names the merge-queue status poster already uses)
 //!
@@ -113,14 +138,43 @@ pub enum BrokerError {
     /// The broker could not be reached or its answer was transport-level
     /// unusable. Nothing was written.
     Transport(String),
-    /// The broker refused (any non-2xx): `code` is its `error` field.
+    /// The broker refused or failed (any non-2xx): `code` is its `error`
+    /// field. A 4xx carries its reason in `detail`; a 5xx keeps that for the
+    /// operator's log and names it by `request_id` instead. `applied` is
+    /// what a marker edit confirmed on the issue before it failed — the one
+    /// answer after which something was written.
     Refused {
         status: u16,
         code: String,
-        message: String,
+        detail: String,
+        request_id: Option<String>,
+        applied: Option<Box<AppliedSteps>>,
     },
     /// A 2xx whose body is not the documented shape.
     Unreadable(String),
+}
+
+/// What a marker edit confirmed on the issue before it failed: the broker's
+/// `applied` on a `502` after its first write, or on a `409` after one.
+/// `body` is `true` only once the broker observed the requested body in
+/// place — `false` when none was requested or none was confirmed — and the
+/// label lists name only the writes it knows succeeded.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct AppliedSteps {
+    #[serde(default)]
+    pub body: bool,
+    #[serde(default)]
+    pub labels_added: Vec<String>,
+    #[serde(default)]
+    pub labels_removed: Vec<String>,
+}
+
+impl AppliedSteps {
+    /// Whether the broker confirmed any write at all.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.body || !self.labels_added.is_empty() || !self.labels_removed.is_empty()
+    }
 }
 
 impl std::fmt::Display for BrokerError {
@@ -130,15 +184,47 @@ impl std::fmt::Display for BrokerError {
             Self::Refused {
                 status,
                 code,
-                message,
+                detail,
+                request_id,
+                applied,
             } => {
-                if message.is_empty() {
-                    write!(f, "fleet broker refused ({status} {code})")
+                write!(f, "fleet broker refused ({status} {code})")?;
+                if detail.is_empty() {
+                    if let Some(id) = request_id {
+                        write!(
+                            f,
+                            "; the broker kept its reason for its log, under request_id {id}"
+                        )?;
+                    }
                 } else {
-                    write!(f, "fleet broker refused ({status} {code}): {message}")
+                    write!(f, ": {detail}")?;
                 }
+                if let Some(a) = applied.as_ref().filter(|a| a.any()) {
+                    write!(
+                        f,
+                        "; confirmed on the issue before the failure: body {}, labels added \
+                         [{}], labels removed [{}]; re-run the command to finish the edit",
+                        if a.body { "written" } else { "not confirmed" },
+                        a.labels_added.join(","),
+                        a.labels_removed.join(","),
+                    )?;
+                }
+                Ok(())
             }
             Self::Unreadable(why) => write!(f, "fleet broker answer unreadable: {why}"),
+        }
+    }
+}
+
+impl BrokerError {
+    /// What a marker edit confirmed on the issue before it failed, when the
+    /// broker reported any step. `None` for every other outcome, and for a
+    /// failure that confirmed no write.
+    #[must_use]
+    pub fn applied(&self) -> Option<&AppliedSteps> {
+        match self {
+            Self::Refused { applied, .. } => applied.as_deref(),
+            _ => None,
         }
     }
 }
@@ -180,7 +266,26 @@ pub struct CommentRef {
     pub url: String,
 }
 
-/// A broker handle: where it answers and with whose key.
+/// The `apply_marker_edit` outcome (loom#14464), read back by the broker
+/// from GitHub after the edit: what the issue now carries, not what was
+/// asked.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct MarkerEdit {
+    pub number: i64,
+    #[serde(default)]
+    pub body_changed: bool,
+    #[serde(default)]
+    pub labels_added: Vec<String>,
+    #[serde(default)]
+    pub labels_removed: Vec<String>,
+    #[serde(default)]
+    pub replayed: bool,
+}
+
+/// A broker handle: where it answers and with whose key. Cloned only to
+/// hand the same handle to more than one handler; never printed (the key
+/// travels only in the `Authorization` header).
+#[derive(Clone)]
 pub struct Broker<T: Transport = Reqwest> {
     url: String,
     key: String,
@@ -264,6 +369,39 @@ impl<T: Transport> Broker<T> {
         })
     }
 
+    /// Apply one park or decision edit to an existing issue (loom#14464):
+    /// `body` replaces the body when `Some`, then the labels in `add` are
+    /// added and those in `remove` dropped. The broker verifies — before its
+    /// first mutation — that the number is an issue (a PR is refused), that
+    /// the body change touches only park-record and decision marker blocks,
+    /// that every label is a `loom:` label the repository already carries,
+    /// and answers with what it read back. A refused or unreachable broker
+    /// is an error, never a local `gh` write.
+    ///
+    /// # Errors
+    /// See [`BrokerError`]; an answer about another number is `Unreadable`.
+    /// A failed edit that [`AppliedSteps`] accompanies wrote those steps.
+    pub fn apply_marker_edit(
+        &self,
+        repo: &str,
+        number: u64,
+        body: Option<&str>,
+        add: &[String],
+        remove: &[String],
+    ) -> Result<MarkerEdit, BrokerError> {
+        let (request, _replay_key) = marker_edit_request(repo, number, body, add, remove);
+        let outcome: MarkerEdit = self.call(MARKER_EDIT_OP, &request).and_then(|v| {
+            serde_json::from_value(v).map_err(|e| BrokerError::Unreadable(e.to_string()))
+        })?;
+        if outcome.number != i64::try_from(number).unwrap_or(i64::MAX) {
+            return Err(BrokerError::Unreadable(format!(
+                "the answer is about issue {}",
+                outcome.number
+            )));
+        }
+        Ok(outcome)
+    }
+
     fn call(&self, op: &str, request: &Value) -> Result<Value, BrokerError> {
         let url = format!("{}/v1/{op}", self.url.trim_end_matches('/'));
         let (status, text) = self
@@ -273,19 +411,26 @@ impl<T: Transport> Broker<T> {
         if (200..300).contains(&status) {
             serde_json::from_str(&text).map_err(|e| BrokerError::Unreadable(e.to_string()))
         } else {
+            // The broker's one error shape (2am#9336): `{error, detail,
+            // status, request_id}`, plus `applied` on a marker edit that
+            // failed after a write. A 4xx carries `detail`; a 5xx leaves it
+            // out and keeps it for the log. An answer that is not JSON, or
+            // names no `error`, is still a refusal at its status.
             let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let field = |name: &str| {
+                body.get(name)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            };
             Err(BrokerError::Refused {
                 status,
-                code: body
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_owned(),
-                message: body
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                code: field("error").unwrap_or_else(|| "unknown".to_owned()),
+                detail: field("detail").unwrap_or_default(),
+                request_id: field("request_id"),
+                applied: body
+                    .get("applied")
+                    .and_then(|a| serde_json::from_value::<Box<AppliedSteps>>(a.clone()).ok()),
             })
         }
     }
@@ -341,6 +486,44 @@ fn hashed(domain: &[u8], parts: &[&str]) -> String {
         h.update([0]);
     }
     hex::encode(h.finalize())
+}
+
+/// The broker operation that applies a park or decision edit (loom#14464).
+pub const MARKER_EDIT_OP: &str = "apply_marker_edit";
+
+/// The `apply_marker_edit` request and its stable idempotency key (loom#14464).
+/// The key names the whole intended edit — repository, number, body and both
+/// label lists — so a re-send of one edit replays its recorded result, and an
+/// edit that composes a different body (a park carries its own timestamp) is
+/// a new call. `body` is `null` when the edit leaves the body alone.
+#[must_use]
+pub fn marker_edit_request(
+    repo: &str,
+    number: u64,
+    body: Option<&str>,
+    add: &[String],
+    remove: &[String],
+) -> (Value, String) {
+    let repo = repo.to_ascii_lowercase();
+    let number_key = number.to_string();
+    // A label may contain a comma; nothing may contain NUL, the separator
+    // `hashed` already uses between parts.
+    let (added, removed) = (add.join("\0"), remove.join("\0"));
+    let key = hashed(
+        b"loom:apply-marker-edit\0",
+        &[&repo, &number_key, body.unwrap_or(""), &added, &removed],
+    );
+    (
+        serde_json::json!({
+            "repo": repo,
+            "number": number,
+            "body": body,
+            "add_labels": add,
+            "remove_labels": remove,
+            "idempotency_key": key,
+        }),
+        key,
+    )
 }
 
 /// The caller key: the env value when it is non-blank, else the first line

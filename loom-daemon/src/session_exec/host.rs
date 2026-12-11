@@ -74,7 +74,7 @@ impl Probed {
 /// `$PATH` → fallback resolution. Failure is reported as an io `NotFound`
 /// error so the caller's existing not-found arm (exit 127) fires for a
 /// missing docker and a broken explicit override alike.
-fn probe_program() -> Result<std::path::PathBuf> {
+pub(super) fn probe_program() -> Result<std::path::PathBuf> {
     crate::docker_bin::resolve().map_err(|error| {
         anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::NotFound, error.to_string()))
     })
@@ -366,6 +366,9 @@ pub(super) fn seat_context_env() -> Vec<String> {
                         | "LOOM_SERVICE_TIER"
                         | "LOOM_MERGE_QUEUE_BROKER_REQUIRED"
                         | "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
+                        | "CLAUDE_CODE_PROMPT_CACHE_TTL"
+                        | "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"
+                        | "LOOM_CLAUDE_EXCLUDE_DYNAMIC_SYSTEM_PROMPT"
                         | "CARGO_PROFILE_DEV_DEBUG"
                         | "CARGO_PROFILE_TEST_DEBUG"
                 ))
@@ -408,6 +411,47 @@ pub(super) fn git_identity_env() -> Result<GitIdentity> {
         }
     }
     Ok(GitIdentity { env, child_env })
+}
+
+/// Forward `LOOM_GH_GATEWAY_DIR` by name into a non-private-clone session
+/// container (host-mode Codex, Claude seat, OpenCode seat) when the directory
+/// is actually mounted in that container (#17271).
+///
+/// Private-clone containers own their own fixed container path
+/// (`/run/loom/.loom/gh-config-gateway`) set at create time and are left
+/// untouched. Existing live containers created before gateway mounting was
+/// added are never hard-failed: when `LOOM_GH_GATEWAY_DIR` is set on the host
+/// but absent from the container's mounts, this returns a non-fatal warning
+/// naming the container so the operator knows to recreate it.
+pub(super) fn forward_gateway_env(
+    args: &mut HostArgs,
+    state: &Value,
+    gateway_dir: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    if crate::tokens_pool::session_state::is_private_clone(state) {
+        return None;
+    }
+    let dir = gateway_dir
+        .and_then(|v| v.to_str())
+        .filter(|v| !v.is_empty())?;
+    let key = crate::forge_gateway::DIR_ENV;
+    let already_set = args
+        .env
+        .iter()
+        .any(|entry| entry == key || entry.split_once('=').is_some_and(|(k, _)| k == key));
+    if already_set {
+        return None;
+    }
+    if posture::mounted(state, dir) {
+        args.env.push(key.into());
+        None
+    } else {
+        Some(format!(
+            "{key} ({dir}) is not mounted in {} — in-container gh/forge reads will bypass the \
+             github-read gateway until the container is recreated (#17271)",
+            args.container
+        ))
+    }
 }
 
 pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Result<i32> {
@@ -469,11 +513,22 @@ pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Resu
         Ok(inspect) => preflight(&inspect, &args.workdir),
         Err(_) => Preflight::Unknown,
     };
-    match preflight {
+    // #17083: the launch's pick journal, when its container cannot reach the
+    // host's file. The same inspect says which host directories the container
+    // binds at their own paths.
+    let relay = match preflight {
         Preflight::Ready(state) => {
             if let Some(seat) = seat {
                 seat.bind_launch(&mut args, &state)?;
             }
+            if let Some(warning) = forward_gateway_env(
+                &mut args,
+                &state,
+                std::env::var_os(crate::forge_gateway::DIR_ENV).as_deref(),
+            ) {
+                eprintln!("session-exec: {warning}");
+            }
+            super::journal_relay::Relay::bind(&mut args, &state)
         }
         not_ready @ (Preflight::NotRunning | Preflight::Unknown) => {
             if not_ready == Preflight::NotRunning {
@@ -503,7 +558,7 @@ pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Resu
             eprintln!("{}", mount_stale_line(&args.container, &args.workdir, &state));
             return Ok(refusal::REFUSAL_EXIT_CODE);
         }
-    }
+    };
     if probe(
         &[
             "exec",
@@ -535,6 +590,11 @@ pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Resu
         };
         eprintln!("session-exec: refusing dispatch before start (trigger={trigger})");
         return Ok(143);
+    }
+    // #17083: before anything runs, the container's copy of the pick journal
+    // has its directory, so the run's first journal write finds it.
+    if let Some(relay) = &relay {
+        relay.prepare(&args.container, parent);
     }
     let id = uuid::Uuid::new_v4().to_string();
     // Seats only (Claude #14371 AC7, OpenCode #14370 AC6): Codex output stays
@@ -579,6 +639,12 @@ pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Resu
         if let Some(status) = child.try_wait()? {
             let drained =
                 matches!(reader_result.recv_timeout(Duration::from_millis(250)), Ok(Ok(())));
+            // #17083: the exec has ended, so the container's copy of the pick
+            // journal is drained into the host's file before this transport
+            // returns — whatever the acknowledgement below then says.
+            if let Some(relay) = &relay {
+                relay.drain(&args.container, parent);
+            }
             if !drained || !clean.load(Ordering::Acquire) {
                 // Transport failure is NOT a cleanup acknowledgement. Allow
                 // the last lease + TERM grace to expire before returning.

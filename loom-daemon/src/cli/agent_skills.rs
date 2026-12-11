@@ -14,8 +14,9 @@ use std::path::PathBuf;
 
 #[derive(clap::Args)]
 pub(crate) struct AgentSkillsArgs {
-    /// Verify every generated file is up to date; write nothing. Exit 1 (via
-    /// an error) when any file is missing or stale.
+    /// Verify every generated file is up to date and that no `loom-<name>/`
+    /// mirror outlived its role doc; write nothing. Exit 1 (via an error) when
+    /// any file is missing, stale, or orphaned.
     #[arg(long, conflicts_with = "list")]
     pub check: bool,
 
@@ -54,29 +55,42 @@ impl AgentSkillsArgs {
         }
 
         if self.check {
-            let mut stale_paths = Vec::new();
+            let mut problems = Vec::new();
             for skill in &skills {
                 match fs::read_to_string(&skill.out_path) {
                     Ok(existing) if existing == skill.content => {}
-                    Ok(_) => stale_paths.push(("STALE", skill.out_path.clone())),
-                    Err(_) => stale_paths.push(("MISSING", skill.out_path.clone())),
+                    Ok(_) => problems.push(("STALE", skill.out_path.clone())),
+                    Err(_) => problems.push(("MISSING", skill.out_path.clone())),
                 }
             }
-            if stale_paths.is_empty() {
+            let orphans = agent_skills::find_orphans(&defaults_dir, &skills)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            for orphan in orphans {
+                problems.push(("ORPHAN", orphan));
+            }
+            if problems.is_empty() {
                 println!(
-                    "generate-agent-skills: OK — defaults/.agents/skills/loom-*/SKILL.md is in sync with defaults/roles/."
+                    "generate-agent-skills: OK — defaults/.agents/skills/loom-*/ is in sync with defaults/.claude/commands/loom/ and within size caps."
                 );
                 return Ok(());
             }
-            for (verb, path) in &stale_paths {
+            for (verb, path) in &problems {
                 println!("{verb}: {}", path.display());
             }
             anyhow::bail!(
-                "{} generated .agents/skills/loom-<name>/SKILL.md file(s) stale or missing — run `loom-daemon generate-agent-skills` and commit the result",
-                stale_paths.len()
+                "{} generated .agents/skills/loom-*/ file(s) stale, missing or orphaned — run `loom-daemon generate-agent-skills` and commit the result, and `git rm` every ORPHAN (its role/command doc was retired)",
+                problems.len()
             );
         }
 
+        // Check every destination before writing any of them.
+        for skill in &skills {
+            anyhow::ensure!(
+                !agent_skills::output_has_symlink(&defaults_dir, &skill.out_path),
+                "refusing to write through a symlink: {}",
+                skill.out_path.display()
+            );
+        }
         for skill in &skills {
             if let Some(parent) = skill.out_path.parent() {
                 fs::create_dir_all(parent)
@@ -85,6 +99,32 @@ impl AgentSkillsArgs {
             fs::write(&skill.out_path, &skill.content)
                 .with_context(|| format!("failed to write {}", skill.out_path.display()))?;
             eprintln!("generate-agent-skills: wrote {}", skill.out_path.display());
+        }
+
+        // Remove orphaned generated files that carry our ownership marker
+        // (e.g. retired sub-doc skills or stale chunks), then prune empty dirs.
+        let skills_root = defaults_dir.join(".agents").join("skills");
+        let orphans =
+            agent_skills::find_orphans(&defaults_dir, &skills).map_err(|e| anyhow::anyhow!(e))?;
+        for orphan in orphans {
+            let carries_marker = fs::read_to_string(&orphan)
+                .is_ok_and(|content| content.contains(agent_skills::MARKER));
+            if !carries_marker {
+                continue;
+            }
+            fs::remove_file(&orphan)
+                .with_context(|| format!("failed to remove orphan {}", orphan.display()))?;
+            eprintln!("generate-agent-skills: removed orphan {}", orphan.display());
+            let mut dir = orphan.parent();
+            while let Some(d) = dir {
+                if d == skills_root {
+                    break;
+                }
+                if fs::remove_dir(d).is_err() {
+                    break;
+                }
+                dir = d.parent();
+            }
         }
         Ok(())
     }

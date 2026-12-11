@@ -15,7 +15,7 @@ Nothing here is a reason to file. A detection script and a metric produce
 what runs it, what breaks without it). A pass that proves nothing files
 nothing, and that is a complete pass.
 
-**Primary instructions**: See `hermit.md` for core role definition and workflow.
+**Primary instructions**: See `hermit.md` for core role definition and workflow, and [`hermit-templates.md`](hermit-templates.md) for proposal templates filed via `./.loom/scripts/create-issue.sh`.
 
 **Cached forge reads**: the issue/PR **listing** commands below use the one
 documented helper `$GH_READ` instead of a raw `gh issue list` / `gh pr list`.
@@ -40,11 +40,7 @@ Full policy: `.loom/docs/gh-cached.md`.
 - [⚠️ `--body @path` Does NOT Expand — It Posts the Literal String](#---body-path-does-not-expand--it-posts-the-literal-string)
 - [Detailed Code Smell Examples](#detailed-code-smell-examples)
 - [Analysis Scripts](#analysis-scripts)
-- [Random File Review - Detailed Workflow](#random-file-review---detailed-workflow)
-- [Goal Discovery Scripts](#goal-discovery-scripts)
-- [Creating Removal Proposals - Full Templates](#creating-removal-proposals---full-templates)
-- [Example Analysis Session](#example-analysis-session)
-- [Commands Reference](#commands-reference)
+- [Backlog-Pruning Mode](#backlog-pruning-mode)
 <!-- toc:end -->
 
 ## ⚠️ `--body @path` Does NOT Expand — It Posts the Literal String
@@ -628,508 +624,121 @@ date as the reason for a proposal.
 
 ---
 
-## Random File Review - Detailed Workflow
-
-`./.loom/scripts/random-file.sh` picks **where to read**. It never decides
-whether to file: the sampled file gets the same proof as any other finding, and
-most samples end with no proposal.
-
-### What to Skip
-
-- **Tests**: verbosity is acceptable, clarity over brevity
-- **Type definitions and generated code**
-- **Recent files** (under two weeks old): let them settle
-- **Config files**: options are often needed even when unreferenced in code
-- **Already flagged**: search first
-
-```bash
-"$GH_READ" issue list --search "filename.ts" --state=open
-```
-
-### Worked decisions
-
-**Large, and all of it in use: no proposal.**
-
-```bash
-$ wc -l src/lib/data-transformer.ts
-487 src/lib/data-transformer.ts
-$ rg "DataTransformer|transform\(" --type ts -l | wc -l
-9
-# Nine files use it and every public method has a caller. Size alone is not a
-# finding. -> no proposal; end the pass or sample again.
-```
-
-**A wrapper with one caller and no state: proposal, with the proof.**
-
-```bash
-$ rg "class PriceFormatter" -n src/
-src/lib/price-formatter.ts:4:export class PriceFormatter {
-$ rg "this\." src/lib/price-formatter.ts | wc -l
-0
-$ rg "PriceFormatter" --type ts -l
-src/lib/price-formatter.ts
-src/cart/summary.ts
-# One method, no instance state, one caller, no subclass, not a dispatch table
-# (see "Stateless Ceremony" above for the exclusions).
-# -> proposal: replace with a function; cite these three outputs.
-```
-
-**Real but marginal: no proposal.**
-
-```bash
-$ wc -l src/components/Button.tsx
-142 src/components/Button.tsx
-# Could lose about 20 lines, with a UI regression risk.
-# -> no proposal: the saving does not pay for a Builder, a Judge and a merge.
-```
-
-Write a proposal that survives this with the Standalone Issue Template below.
-There is no separate template for sampled files.
-
 ---
 
-## Goal Discovery Scripts
-
-> **Why these scripts are duplicated across role files (intentional).** The
-> `discover_project_goals()` and `check_backlog_balance()` snippets below also
-> appear in `architect-patterns.md` and (a trimmed variant) in `guide.md`. This
-> is deliberate **per-role prompt isolation**, not accidental copy-paste: each
-> role agent loads only its own prompt-file family at runtime (a Hermit reads
-> `hermit.md` + `hermit-patterns.md`; a cron Guide reads only `guide.md`), and
-> there is no shared file an agent can `source`. A cross-file pointer would force
-> a role to load another role's prompt, breaking self-containment. Keep each copy
-> standalone; if you change the goal-discovery logic, update all three.
-
-### Goal Discovery Function
-
-Run goal discovery at the START of every autonomous scan:
-
-```bash
-# ALWAYS run goal discovery before creating proposals
-discover_project_goals() {
-  echo "=== Project Goals Discovery ==="
-
-  # 1. Check README for milestones
-  if [ -f README.md ]; then
-    echo "Current milestone from README:"
-    grep -i "milestone\|current:\|target:" README.md | head -5
-  fi
-
-  # 2. Check roadmap
-  if [ -f docs/roadmap.md ] || [ -f ROADMAP.md ]; then
-    echo "Roadmap deliverables:"
-    grep -E "^- \[.\]|^## M[0-9]" docs/roadmap.md ROADMAP.md 2>/dev/null | head -10
-  fi
-
-  # 3. Current priority work
-  echo "Current priority work:"
-  "$GH_READ" issue list --label="loom:very-important" --search "-label:loom:frozen" --state=open --limit=5
-  "$GH_READ" issue list --label="loom:important" --search "-label:loom:frozen" --state=open --limit=5
-
-  # 4. Summary
-  echo "Simplification proposals should support these focus areas"
-}
-
-# Run goal discovery
-discover_project_goals
-```
-
-### Backlog Balance Check
-
-**Run this before creating proposals** to ensure the backlog has healthy distribution:
-
-```bash
-check_backlog_balance() {
-  echo "=== Backlog Priority Balance ==="
-
-  # Priority is two labels set by Guide/Champion (#11103); count, never apply.
-  vi=$("$GH_READ" issue list --label="loom:very-important" --state=open --json number,labels --jq '[.[] | select(any(.labels[]?.name; . == "loom:frozen") | not)] | length')
-  imp=$("$GH_READ" issue list --label="loom:important" --state=open --json number,labels --jq '[.[] | select(any(.labels[]?.name; . == "loom:frozen") | not)] | length')
-  ready=$("$GH_READ" issue list --label="loom:issue" --state=open --json number,labels --jq '[.[] | select(any(.labels[]?.name; . == "loom:frozen") | not)] | length')
-
-  echo "Very important:     $vi"
-  echo "Important:          $imp"
-  echo "Ready (loom:issue): $ready"
-
-  if [ "$vi" -eq 0 ] && [ "$imp" -eq 0 ] && [ "$ready" -gt 3 ]; then
-    echo ""
-    echo "WARNING: No priority work in the backlog."
-    echo "RECOMMENDATION: Prioritize simplifications that support current milestone work."
-  fi
-}
-
-# Run the check
-check_backlog_balance
-```
-
-**Interpretation**:
-- **Healthy**: some open work carries a priority label
-- **Warning**: none does, so nothing in the backlog is known to advance a goal
-- **Action**: focus simplification proposals on work that benefits active goals
-
-### Check Randomization Across Passes
-
-Hermit runs manually, one pass at a time, with no cron cadence and no
-`loom-hermit.yml` workflow. On each pass, randomly select ONE check so that
-repeated passes cover different pattern classes without re-filing the same
-finding. Randomizing chooses the check; the outcome of a check is whatever the
-evidence supports, and "nothing provable" is the common one.
-
-| Pass picks | Lead | What turns it into a proposal | Otherwise |
-|---|---|---|---|
-| dead-code | an export nothing imports | the runner does not collect or execute it either ("Dead Code Detection") | end the pass |
-| random-file | whatever the sample shows | the proof for the matching pattern above | end the pass |
-| unused-dependencies | `npx depcheck` output | no script, config or dynamic import uses the package | end the pass |
-| parallel-drift | two modules with one purpose | one is referenced only by its own tests | end the pass |
-
-Commented-out code and old `TODO` text are not checks: neither proves that
-anything is unused, and removing a stale comment belongs in a change that
-already touches the file.
-
-> **Never run these passes concurrently.** Issue creation must be serialized
-> (#3707): concurrent `gh issue create` bursts race on server-assigned issue
-> numbers and cross-contaminate bodies. Randomizing the *check* spreads coverage
-> across *sequential* passes; it does not make parallel issue-creating Hermits
-> safe. One issue-creating agent must finish its entire burst before the next
-> starts.
-
+> **Templates, random-file review, goal discovery, and command reference**: see [`hermit-templates.md`](hermit-templates.md).
 ---
 
-## Creating Removal Proposals - Full Templates
+## Backlog-Pruning Mode
 
-> **The templates below are issue bodies, not filing commands.** Save the body
-> to a file and file it through `hermit.md` → "Publish", which runs
-> `verify-proposal-refs.sh` first and requires the premise record. Filing goes
-> through `./.loom/scripts/create-issue.sh`,
-> never a bare `gh issue create` (#5047). `gh issue create` fails outright when
-> GraphQL quota is exhausted, while the independent REST pool sits ~99% unused. The script
-> takes the same flags (`--title`, `--body`/`--body-file`, repeatable `--label`, `--repo`) and
-> prints the same issue URL, but falls back to a single REST POST that applies labels
-> **atomically with creation**. Recipe and rationale: `.loom/docs/gh-issue-create-rest-fallback.md`
-> (or `forge_gh_create_issue_rl_safe` in `lib/forge-helpers.sh` if scripting).
-> `loom-daemon forge issue create` is a byte-identical `gh` passthrough — NOT a fallback.
+When a repository's open non-PR issue backlog grows large, filing more `loom:hermit` code-bloat issues adds to the tail instead of shrinking it. On an autonomous pass (when no explicit operator direction names a specific code area), Hermit runs `./.loom/scripts/hermit-backlog-candidates.sh` before starting code-simplification analysis.
 
-### Standalone Issue Template
+### Configuration
 
-Title: `Remove [specific thing]: [brief reason]`
+Resolved via `loom-daemon config get` (falling back to `.loom/scripts/lib/config-resolver.sh` and defaults when `loom-daemon` is unavailable):
 
-````markdown
-[premise record: see hermit.md, "Emit a Premise Record With the Proposal"]
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `hermit.backlogPrune.threshold` | `100` | Open non-PR issue count at or above which Backlog-Pruning Mode activates. Set to `0` to disable. |
+| `hermit.backlogPrune.maxPerPass` | `5` | Maximum number of issues Hermit may mark or close in a single pass. |
+| `hermit.backlogPrune.mode` | `"propose"` | `"propose"` (default, conservative): posts a single `<!-- loom:hermit-prune-candidate -->` comment per selected candidate, never mutating labels or closing. `"close"` (explicit opt-in): runs a fresh live recheck and closes eligible issues with a rationale comment. Any unrecognized value fails closed to `"propose"`. |
 
-## What to Remove
-
-[Specific file, function, dependency, or feature]
-
-## Why It's Bloat
-
-[Evidence that this is unused, over-engineered, or unnecessary]
-
-Examples:
-- "No imports found outside of its own file" — plus the runner check below (a name grep alone is not wiring evidence)
-- "Dependency not imported anywhere: `rg 'library-name' returned 0 results"
-- "Function defined 6 months ago, never called: `git log` shows no subsequent changes"
-- "3-layer abstraction for what could be a single function"
-
-## Evidence
+### Step 1: Run the Deterministic Gate
 
 ```bash
-# Commands you ran to verify this is bloat
-rg "functionName" --type ts
-# Output: [show the results]
+CANDIDATES_JSON=""
+rc=0
+CANDIDATES_JSON="$(./.loom/scripts/hermit-backlog-candidates.sh)" || rc=$?
+case "$rc" in
+  0) ;; # Backlog-Pruning Mode active — do NOT file new loom:hermit code-bloat issues this pass
+  1) ;; # Disabled or below threshold — proceed with normal code-simplification pass
+  *) ;; # Fail-closed error (e.g. open-PR fetch failed) — report diagnostic and stop without pruning
+esac
 ```
 
-**Dead-code / "run by nothing" claims** must also name which runners were
-checked and how — by explicit reference or by discovery convention
-(`pytest <dir> --collect-only -q | grep <name>`, workflow `on:`/`run:` paths,
-a runner's directory arguments, an adjacent `test_<name>` file). A name grep
-alone is "no explicit reference", not wiring evidence.
+On exit `0`, the JSON payload includes `open_count`, `protected_count`, `eligible_count`, `threshold`, `mode`, `max_per_pass`, and `candidates` sorted oldest-`updated_at` first. The helper deterministically excludes:
 
-## Impact Analysis
+- Any issue carrying a protected label: `loom:building`, `loom:important`, `loom:very-important`, `loom:epic`, `loom:epic-phase`, `loom:frozen`, `loom:operator`, `loom:evaluating`, `loom:curating`, `loom:blocked` (plus retired alias `loom:operator-only`, kept defensively in the script for unmigrated consumer repos).
+- Any issue referenced by an open PR (`Closes`/`Fixes`/`Resolves #N` in PR title/body, `feature/issue-N` head branch, or linked PR references). If open PRs cannot be fetched, the helper fails closed with exit `2`.
+- Any issue cited as `Blocked by #N`, `Depends on #N`, or `Requires #N` in the body of a protected open issue.
 
-**Files Affected**: [list of files that reference this code]
-**Dependencies**: [what depends on this / what this depends on]
-**Breaking Changes**: [Yes/No - explain if yes]
-**Alternative**: [If removing functionality, what's the simpler alternative?]
+### Step 2: Select Up to `max_per_pass` Lowest-Value Candidates
 
-## Benefits of Removal
+Review the oldest-updated `candidates` against active epics, roadmap items, and recent merged PRs. Select at most `max_per_pass` issues with concrete, verifiable pruning evidence:
 
-- **Lines of Code Removed**: ~[estimate]
-- **Dependencies Removed**: [list any npm/cargo packages that can be removed]
-- **Maintenance Burden**: [Reduced complexity, fewer tests to maintain, etc.]
-- **Build Time**: [Any impact on build/test speed]
+- **Superseded**: replaced by an active rewrite or retirement epic (cite the superseding issue/PR).
+- **Already delivered**: underlying work landed and only a stale manual checklist remains (cite the landing PR/commit).
+- **Duplicate / redundant tracker**: tracked identically by another open issue (cite the surviving issue).
+- **Stale low-ROI speculation**: old exploratory/edge-case item with no active consumer, dependent epic, or priority signal.
 
-## Proposed Approach
+Skip any issue whose status is ambiguous or has recent active human discussion. Acting on fewer than `max_per_pass` (including zero) is a valid pass.
 
-1. [Step-by-step plan for removal]
-2. [How to verify nothing breaks]
-3. [Tests to update/remove]
+### Step 3a: Default `"propose"` Mode (Idempotent Comment Only)
 
-## Risk Assessment
-
-**Risk Level**: [Low/Medium/High]
-**Reasoning**: [Why this risk level]
-````
-
-### Example Standalone Issue
-
-Title: `Remove unused UserSerializer class`
-
-````markdown
-<!-- loom:premise-check exists=yes deliberate=no reversal=no verdict=clear -->
-premise-searched: src/lib/serializers/, src/api/
-
-## What to Remove
-
-`src/lib/serializers/user-serializer.ts` - entire file
-
-## Why It's Bloat
-
-This class was created 8 months ago but is never imported or used anywhere in the codebase.
-
-## Evidence
+In `"propose"` mode, **never mutate labels and never close issues**. Before posting on candidate `<N>`, check for an existing marker so repeat passes never double-comment:
 
 ```bash
-# Check for any imports of UserSerializer
-$ rg "UserSerializer" --type ts
-src/lib/serializers/user-serializer.ts:1:export class UserSerializer {
-
-# Only result is the definition itself - no imports
+if gh api --paginate "repos/{owner}/{repo}/issues/${N}/comments" \
+  | jq -s 'map(if type == "array" then . else [.] end) | add // []' \
+  | jq -e 'any(.[]; (.body // "") | contains("<!-- loom:hermit-prune-candidate -->"))' >/dev/null; then
+  echo "Skipping #${N}: already marked as a prune candidate"
+  continue
+fi
 ```
 
-```bash
-# A name grep is not enough: rule out the other ways it could be reached
-$ rg "serializers/user-serializer|from './serializers'" --type ts
-# (no output) - no barrel re-export, no path import
-$ rg "Serializer\b" src/api --type ts | rg -v "^src/lib/serializers"
-# (no output) - no registry or dynamic lookup by name
-$ npx vitest list 2>/dev/null | rg -i "user-serializer"
-# (no output) - the test runner collects nothing for it
-```
-
-```bash
-# Check git history
-$ git log --oneline src/lib/serializers/user-serializer.ts
-a1b2c3d Add UserSerializer for future API work
-# Only 1 commit - added but never used
-```
-
-## Impact Analysis
-
-**Files Affected**: None (no imports)
-**Dependencies**: None
-**Breaking Changes**: No - nothing uses this code
-**Alternative**: Not needed - we serialize users directly in API handlers
-
-## Benefits of Removal
-
-- **Lines of Code Removed**: ~87 lines
-- **Dependencies Removed**: None (but simplifies serializers/ directory)
-- **Maintenance Burden**: One less class to maintain/test
-- **Build Time**: Negligible improvement
-
-## Proposed Approach
-
-1. Delete `src/lib/serializers/user-serializer.ts`
-2. Run `pnpm check:ci` to verify nothing breaks
-3. Remove associated test file if it exists
-4. Commit with message: "Remove unused UserSerializer class"
-
-## Risk Assessment
-
-**Risk Level**: Low
-**Reasoning**: No importer, no registry lookup and nothing collected by the test runner (evidence above).
-````
-
-### Comment Template (for existing issues)
+Post one structured comment using `./.loom/scripts/post-comment.sh` (never `--body @path`):
 
 ````bash
-./.loom/scripts/post-comment.sh <number> --body "$(cat <<'EOF'
-<!-- HERMIT-SUGGESTION -->
-## Simplification Opportunity
+./.loom/scripts/post-comment.sh "$N" --body "$(cat <<'EOF'
+<!-- loom:hermit-prune-candidate -->
+## Hermit Backlog-Pruning Candidate
 
-Reviewing this issue I found bloat to simplify the implementation:
+Open non-PR issue count has reached the repository backlog-pruning threshold. Based on current epics and repository state, this issue looks like a candidate to close:
 
-### What Could Be Removed/Simplified
+- **Category**: [Superseded | Already delivered | Duplicate/redundant | Stale low-ROI]
+- **Evidence**: [Cite superseding epic, landed PR/commit, duplicate issue, or inactivity context]
+- **Suggested close reason**: `not planned` (or `completed` if already delivered)
 
-[Specific code, dependency, or complexity that could be eliminated]
-
-### Why This Simplifies the Issue
-
-[Explain how removing this reduces scope, complexity, or dependencies for this issue]
-
-Examples:
-- "Removing this abstraction layer would eliminate 3 files from this implementation"
-- "This dependency is only used here - removing it reduces the PR scope"
-- "This feature is unused - we don't need to maintain it in this refactor"
-
-### Evidence
-
-```bash
-# Commands you ran to verify this is bloat/unnecessary
-rg "functionName" --type ts
-# Output: [show the results]
-```
-
-### Impact on This Issue
-
-**Current Scope**: [What the issue currently requires]
-**Simplified Scope**: [What it would require if this suggestion is adopted]
-**Lines Saved**: ~[estimate]
-**Complexity Reduction**: [How this makes the issue simpler to implement]
-
-### Recommended Action
-
-1. [How to incorporate this simplification into the issue]
-2. [What to remove from the implementation plan]
-3. [Updated test plan if needed]
-
----
-*This is a Hermit suggestion to reduce complexity. The assignee can choose to adopt, adapt, or ignore this recommendation.*
+No labels or issue state were changed (`hermit.backlogPrune.mode = "propose"`). Close if agreed, or apply a protection label (such as `loom:frozen` or `loom:important`) to keep it out of future pruning passes.
 EOF
 )"
 ````
 
-### Example Comment
+### Step 3b: Opt-in `"close"` Mode (Live Pre-Close Recheck Required)
 
-````bash
-./.loom/scripts/post-comment.sh 42 --body "$(cat <<'EOF'
-<!-- HERMIT-SUGGESTION -->
-## Simplification Opportunity
+Only when the helper's `mode` field is `"close"` (explicit repository opt-in), perform a **fresh live recheck** immediately before closing each selected issue `<N>`:
 
-While reviewing issue #42 (profile editor) I found bloat to simplify the implementation:
+1. **Re-verify live state and labels via REST**:
+   ```bash
+   LIVE="$(gh api "repos/{owner}/{repo}/issues/${N}")" || continue
+   jq -e '
+     .state == "open"
+     and .pull_request == null
+     and ([(.labels // [])[].name]
+          | any(. == "loom:building" or . == "loom:important" or . == "loom:very-important"
+             or . == "loom:epic" or . == "loom:epic-phase" or . == "loom:frozen"
+             or . == "loom:operator" or . == "loom:operator-only"
+             or . == "loom:evaluating" or . == "loom:curating" or . == "loom:blocked")
+          | not)
+   ' <<<"$LIVE" >/dev/null || continue
+   ```
+2. **Re-verify no open PR was opened since discovery** (fail closed — proceed ONLY on exit `1` from `check-open-pr`; exit `0` = open PR, any other exit = probe failed, skip):
+   ```bash
+   pr_rc=0
+   loom-daemon forge check-open-pr "$N" >/dev/null 2>&1 || pr_rc=$?
+   [[ "$pr_rc" -eq 1 ]] || continue
+   ```
+3. **Post rationale comment and close with explicit reason**:
+   ```bash
+   ./.loom/scripts/post-comment.sh "$N" --body "$(cat <<'EOF'
+   <!-- loom:hermit-prune-candidate -->
+   ## Closed by Hermit Backlog-Pruning Mode
 
-### What Could Be Removed/Simplified
+   - **Category**: [Superseded | Already delivered | Duplicate/redundant | Stale low-ROI]
+   - **Evidence**: [Cite superseding epic, landed PR/commit, or duplicate issue]
 
-The `ProfileValidator` class in `src/lib/validators/profile-validator.ts` - this entire abstraction layer
-
-### Why This Simplifies the Issue
-
-This issue proposes adding a user profile editor. The current plan includes creating a `ProfileValidator` class, but we can use inline validation instead, reducing the scope from 3 files to 1.
-
-### Evidence
-
-```bash
-# Check where ProfileValidator would be used
-$ rg "ProfileValidator" --type ts
-# No results - it doesn't exist yet, but the issue proposes creating it
-
-# Check existing validation patterns
-$ rg "validate" src/components/ --type ts
-src/components/LoginForm.tsx:  const isValid = email && password; // inline validation
-src/components/SignupForm.tsx:  const isValid = validateEmail(email); // simple function
-```
-
-We already use inline validation elsewhere. No need for a class-based abstraction.
-
-### Impact on This Issue
-
-**Current Scope**:
-- Create profile form component (1 file)
-- Create ProfileValidator class (1 file)
-- Create ProfileValidator tests (1 file)
-- Integrate validator in form
-
-**Simplified Scope**:
-- Create profile form component with inline validation (1 file)
-- Add validation tests in component tests
-
-**Lines Saved**: ~150 lines (entire validator + tests)
-**Complexity Reduction**: Eliminates class abstraction, reduces PR files from 3 to 1
-
-### Recommended Action
-
-1. Remove ProfileValidator from the implementation plan
-2. Use inline validation in the form component: `const isValid = profile.name && profile.email`
-3. Test validation within component tests
-
----
-*This is a Hermit suggestion to reduce complexity. The assignee can choose to adopt, adapt, or ignore this recommendation.*
-EOF
-)"
-````
-
----
-
-## Example Analysis Session
-
-One pass, four leads, one action. A pass ends in one proposal, one comment, or
-neither (`hermit.md` → "Creating Removal Proposals"), so when two leads both
-survive verification, act on the stronger and leave the other for a later pass.
-The leads that failed verification are part of the result.
-
-```bash
-# 1. Unused dependencies
-$ npx depcheck
-Unused dependencies:
-  * @types/lodash
-  * eslint-plugin-unused-imports
-$ rg "unused-imports" .eslintrc* package.json
-.eslintrc.json:12:    "unused-imports"
-# The plugin is loaded by config, which depcheck does not read. -> not unused.
-$ rg "lodash" --type ts -l; rg "\"lodash\"" package.json
-# no import, and lodash itself is not a dependency
-# -> @types/lodash is provably unused: this is the proposal.
-
-# 2. An export with no importer
-$ rg "formatDate" --type ts
-src/lib/helpers/format-date.ts:7:export function formatDate(date: Date)
-# A name grep shows only that no file names it. Before proposing removal,
-# rule out the other ways code is reached: a barrel re-export
-# (rg "helpers/format-date|from './helpers'"), a template or dynamic lookup,
-# and the test runner's collection.
-$ rg "format-date|helpers'" --type ts -l
-src/lib/index.ts
-# Re-exported from the package entry point: it is public API. -> not dead.
-
-# 3. An open issue that plans more than was asked
-$ gh issue view 42 --comments
-# Plans OAuth, SAML and LDAP. The requester's text asks for OAuth and SAML;
-# nobody asked for LDAP and no config or caller names it.
-# -> a valid scope comment (drop LDAP, quoting the request), but this pass
-#    already has its one action. Not posted; a later pass can pick it up.
-
-# Result: 1 proposal (@types/lodash).
-#         2 leads dropped after verification (eslint plugin, formatDate).
-#         1 verified lead left for a later pass (#42 scope comment).
-```
-
----
-
-## Commands Reference
-
-### Code Analysis Commands
-
-The detection commands live in one place, "Analysis Scripts" and the
-per-pattern "Detection" blocks above. Two tools worth knowing by name:
-
-```bash
-npx depcheck                              # unused npm packages (verify against config)
-npx ts-unused-exports tsconfig.json       # exports with no importer (verify against the runner)
-```
-
-### Issue Management Commands
-
-```bash
-# Find open issues to potentially comment on
-"$GH_READ" issue list --state=open --json number,title,labels \
-  --jq '.[] | select(([.labels[].name] | inside(["loom:hermit"])) | not) | "\(.number): \(.title)"'
-
-# View issue details before commenting
-gh issue view <number> --comments
-
-# Search for issues related to specific topic
-"$GH_READ" issue list --search "authentication" --state=open
-
-# Add simplification comment to issue
-./.loom/scripts/post-comment.sh <number> --body "$(cat <<'EOF'
-<!-- HERMIT-SUGGESTION -->
-...
-EOF
-)"
-
-# Standalone proposal: not from here. Use hermit.md → "Publish" (reference
-# check + premise record, then create-issue.sh).
-
-# Check existing hermit suggestions (loom:frozen counts: dedup)
-"$GH_READ" issue list --label="loom:hermit" --state=open
-```
+   Reopen (and optionally add `loom:frozen` or `loom:important`) if this work is still needed.
+   EOF
+   )"
+   gh issue close "$N" --reason "not planned"   # or --reason "completed" if already delivered
+   ```

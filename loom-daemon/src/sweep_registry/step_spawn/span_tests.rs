@@ -224,7 +224,7 @@ fn a_steps_end_closes_its_sweep_span_with_the_real_outcome() {
     let journal = open_sweep_span(dir.path(), &id, pid);
     assert_eq!(journal.active().unwrap().len(), 1);
 
-    reg.end_step(&id, 12_253, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)));
+    reg.end_step(&id, 12_253, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)), None);
 
     assert!(journal.active().unwrap().is_empty(), "the step's end closed the span");
     let spans = drained(&journal);
@@ -253,7 +253,7 @@ fn a_sized_steps_end_closes_its_sweep_span_with_its_points() {
     reg.step_points.insert(id.clone(), 8);
     let journal = open_sweep_span(dir.path(), &id, pid);
 
-    reg.end_step(&id, 12_957, StepRole::Doctor, Utc::now(), StepEnd::Exited(Some(0)));
+    reg.end_step(&id, 12_957, StepRole::Doctor, Utc::now(), StepEnd::Exited(Some(0)), None);
 
     let spans = drained(&journal);
     assert_eq!(spans.len(), 1);
@@ -269,7 +269,7 @@ fn a_failed_step_closes_as_failure_with_its_class() {
     let id = insert_step(&mut reg, 12_254, StepRole::Builder, pid);
     let journal = open_sweep_span(dir.path(), &id, pid);
 
-    reg.end_step(&id, 12_254, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(2)));
+    reg.end_step(&id, 12_254, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(2)), None);
 
     let spans = drained(&journal);
     assert_eq!(spans.len(), 1);
@@ -289,7 +289,7 @@ fn a_step_a_roll_stopped_closes_as_interrupted_by_roll() {
     let journal = open_sweep_span(dir.path(), &id, pid);
     note_stopped(Some(pid), "item-12255", RollDisposition::Paused);
 
-    reg.end_step(&id, 12_255, StepRole::Doctor, Utc::now(), StepEnd::Cancelled);
+    reg.end_step(&id, 12_255, StepRole::Doctor, Utc::now(), StepEnd::Cancelled, None);
 
     let spans = drained(&journal);
     assert_eq!(spans.len(), 1);
@@ -319,6 +319,99 @@ fn open_step_with_attempt(root: &Path, sweep_id: &str, pid: u32, role: &str) -> 
     Journal::for_context(&TraceStore::new(root).path(root, sweep_id))
 }
 
+/// Both recovery paths must bind the persisted handle to the exact launch,
+/// even though a reconstructed registry has no in-memory session ledger.
+#[test]
+#[serial_test::serial]
+fn reconstruct_preserves_claude_session_on_step_attempt_and_run() {
+    use crate::observability::lifecycle::role_session::{SESSION_ID, SESSION_STORE, SPAN_MARKER};
+    use crate::sweep_registry::resume_handle::ResumeHandle;
+
+    const ID: &str = "823a1f28-c723-4ee6-9524-1295b54dc71d";
+    for role in [StepRole::Doctor, StepRole::Curator] {
+        for live_at_restart in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let (mut registry, _) = fixture_registry(root);
+            traced(root);
+            let _config = crate::env_test_support::EnvGuard::set("CLAUDE_CONFIG_DIR", root);
+            let projects = root.join("projects/test");
+            std::fs::create_dir_all(&projects).unwrap();
+            std::fs::write(projects.join(format!("{ID}.jsonl")), "").unwrap();
+
+            let mut child = Command::new("cat")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let item = 16652;
+            let sweep_id = format!("step-{role}-{item}-1");
+            let mut owner = LockOwner::new(item, child.id(), sweep_id.as_str());
+            owner.resume_handle = Some(ResumeHandle {
+                runtime: "claude".into(),
+                session_id: Some(ID.into()),
+                resume_count: 1,
+                ..Default::default()
+            });
+            let ns = if role.acts_on_pr() { "pr" } else { "issue" };
+            let lock = registry.config.locks_dir().join(format!("{ns}-{item}"));
+            std::fs::create_dir_all(&lock).unwrap();
+            std::fs::write(lock.join("owner.json"), serde_json::to_vec(&owner).unwrap()).unwrap();
+
+            let journal = open_step_with_attempt(root, &sweep_id, child.id(), role.role_name());
+            let attempt = journal
+                .active()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.record.name == SpanName::RoleAttempt)
+                .unwrap()
+                .record
+                .context;
+            let run = journal
+                .start(
+                    attempt.child(),
+                    Some(&attempt),
+                    SpanName::RuntimeRun,
+                    Utc::now(),
+                    lifecycle::attributes(&[("loom.runtime", "claude")]),
+                )
+                .unwrap();
+            let log = registry.compute_step_log_path(item, role);
+            std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+            let traceparent = run.record.context.traceparent();
+            let dispatch = format!(
+                "==== loom-daemon dispatch: t sweep_id={sweep_id} item={item} step={role} ====\n\
+                 {SPAN_MARKER}{traceparent}\n# LOOM_CLI_START runtime=claude\n"
+            );
+            std::fs::write(log, dispatch).unwrap();
+
+            if live_at_restart {
+                assert_eq!(registry.reconstruct().unwrap(), 1);
+            }
+            // wait() closes the child's stdin, allowing cat to exit.
+            assert!(child.wait().unwrap().success());
+            if live_at_restart {
+                assert_eq!(registry.reap_once(), 1);
+            } else {
+                assert_eq!(registry.reconstruct().unwrap(), 0);
+            }
+            assert!(!lock.exists());
+            let spans = drained(&journal);
+            for name in [SpanName::RuntimeRun, SpanName::RoleAttempt] {
+                let span = spans.iter().find(|s| s.name == name).unwrap();
+                assert_eq!(
+                    span.attributes.get(SESSION_ID).map(String::as_str),
+                    Some(ID),
+                    "{role} {name:?} live_at_restart={live_at_restart}"
+                );
+                assert_eq!(
+                    span.attributes.get(SESSION_STORE).map(String::as_str),
+                    Some("claude-projects")
+                );
+            }
+        }
+    }
+}
+
 /// #14407: a step-dispatched attempt on codex whose end was observed carries
 /// the step's result and runtime on its attempt and phase, not `exit_unobserved`.
 #[test]
@@ -332,7 +425,7 @@ fn a_steps_end_gives_its_attempt_and_phase_the_result_and_runtime() {
     let journal = open_step_with_attempt(dir.path(), &id, pid, "builder");
     assert_eq!(journal.active().unwrap().len(), 3);
 
-    reg.end_step(&id, 14_407, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(2)));
+    reg.end_step(&id, 14_407, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(2)), None);
 
     assert!(journal.active().unwrap().is_empty());
     let spans = drained(&journal);
@@ -363,7 +456,7 @@ fn an_observed_failure_class_does_not_require_a_known_runtime() {
     reg.entries.get_mut(&id).unwrap().runtime = "unknown".into();
     let journal = open_step_with_attempt(dir.path(), &id, pid, "judge");
 
-    reg.end_step(&id, 14_737, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(2)));
+    reg.end_step(&id, 14_737, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(2)), None);
 
     let spans = drained(&journal);
     let attempt = spans
@@ -392,7 +485,7 @@ fn an_unknown_runtime_is_not_stamped_and_a_roll_stopped_step_stays_unobserved() 
     let pid = dead_pid();
     let id = insert_step(&mut reg, 14_408, StepRole::Judge, pid);
     let journal = open_step_with_attempt(dir.path(), &id, pid, "judge");
-    reg.end_step(&id, 14_408, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)));
+    reg.end_step(&id, 14_408, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)), None);
     let spans = drained(&journal);
     let attempt = spans
         .iter()
@@ -407,7 +500,7 @@ fn an_unknown_runtime_is_not_stamped_and_a_roll_stopped_step_stays_unobserved() 
     reg.entries.get_mut(&id).unwrap().runtime = "codex".into();
     let journal = open_step_with_attempt(dir.path(), &id, pid, "doctor");
     note_stopped(Some(pid), "item-14409", RollDisposition::Paused);
-    reg.end_step(&id, 14_409, StepRole::Doctor, Utc::now(), StepEnd::Cancelled);
+    reg.end_step(&id, 14_409, StepRole::Doctor, Utc::now(), StepEnd::Cancelled, None);
     let spans = drained(&journal);
     for name in [SpanName::RoleAttempt, SpanName::Phase] {
         let s = spans.iter().find(|s| s.name == name).unwrap();
@@ -767,6 +860,35 @@ mod verdict {
     }
 
     #[test]
+    fn effective_class_recovers_verdict_when_outcome_line_was_omitted() {
+        let p = projection("approved", "judge_v1", Some("bbb222"));
+        let outcome = crate::sweep_registry::step_spawn::capture::tick_outcome(
+            StepRole::Judge,
+            StepEnd::Exited(Some(0)),
+            None,
+        );
+        let (_, c) = sweep_close(
+            StepEnd::Exited(Some(0)),
+            None,
+            &outcome,
+            StepRole::Judge,
+            Some("claude"),
+            Some("claude-opus-5"),
+            None,
+            None,
+            Some(99),
+            None,
+            None,
+            Some(&p),
+            None,
+            None,
+        );
+        assert_eq!(c["loom.step.outcome.class"], "none", "raw line class stays none");
+        assert_eq!(c["loom.step.outcome.effective_class"], "verdict");
+        assert_eq!(c["loom.lane"], "step");
+    }
+
+    #[test]
     fn without_a_projection_no_verdict_attribute_is_fabricated() {
         let c = close_attrs(None);
         for key in [VERDICT, REASON_SET, HEAD] {
@@ -817,7 +939,7 @@ mod verdict {
         .unwrap();
         let span = open_sweep_span(dir.path(), &id, pid);
 
-        reg.end_step(&id, item, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)));
+        reg.end_step(&id, item, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)), None);
 
         assert!(journal.is_file(), "the close peeked the journal, it never took it");
         std::env::remove_var(pick_journal::PICK_JOURNAL_DIR_ENV);
@@ -894,6 +1016,30 @@ mod verdict {
         for key in [VERDICT, REASON_SET, HEAD] {
             assert!(!sweep.attributes.contains_key(key), "{key} with nothing recorded");
         }
+    }
+
+    /// #14841: a real Claude Judge step's final reply — a review summary, the
+    /// verdict posted, no outcome line (its session `echo`ed the line inside
+    /// its last Bash call, which the captured output never includes). The
+    /// close keeps the raw class `none`, the value the live window counts,
+    /// with the verdict of record and the effective class beside it.
+    #[test]
+    #[serial]
+    fn a_real_final_reply_without_the_line_closes_none_with_its_verdict_beside_it() {
+        let capture = include_str!("fixtures/claude_judge_final_message_no_line.txt");
+        // The fixture is one dispatch section: its header names another sweep,
+        // so the replay takes the section's body alone.
+        let section = capture.split_once('\n').expect("a header line").1;
+        assert!(!section.contains("==== loom-daemon dispatch:"));
+        let sweep =
+            closed_step(4242, &[verdict_write(1, 4242, "changes_requested", "abc1234")], section);
+        assert_eq!(sweep.status, SpanStatus::Ok, "it exited 0 after a full review");
+        assert_eq!(sweep.attributes["loom.step.outcome.class"], "none");
+        assert!(!sweep.attributes.contains_key("loom.step.outcome.reason"));
+        assert_eq!(sweep.attributes["loom.step.outcome.effective_class"], "verdict");
+        assert_eq!(sweep.attributes[VERDICT], "changes_requested");
+        assert_eq!(sweep.attributes[REASON_SET], "judge_v1");
+        assert_eq!(sweep.attributes[HEAD], "abc1234");
     }
 
     /// A judge step with no verdict-class projection (here a noop line)
@@ -1011,7 +1157,7 @@ mod champion {
         )
         .unwrap();
         let span = open_sweep_span(dir.path(), &id, pid);
-        reg.end_step(&id, item, role, Utc::now(), StepEnd::Exited(Some(0)));
+        reg.end_step(&id, item, role, Utc::now(), StepEnd::Exited(Some(0)), None);
         drop(span);
         let journal = Journal::for_context(&TraceStore::new(dir.path()).path(dir.path(), &id));
         drained(&journal)

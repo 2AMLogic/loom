@@ -77,7 +77,6 @@ fn jobs_are_a_closed_set_and_sources_classify_into_it() {
             "role_runner",
             "epic_supervisor",
             "quarantine_reconciliation",
-            "ci_telemetry",
             "outcome_journal",
             "other"
         ]
@@ -89,7 +88,6 @@ fn jobs_are_a_closed_set_and_sources_classify_into_it() {
         ("claim_reconciliation", Job::ClaimReconciliation),
         ("quarantine_release", Job::QuarantineReconciliation),
         ("sweep_outcome_points_signal", Job::OutcomeJournal),
-        ("ci_telemetry", Job::CiTelemetry),
         ("work_finderish", Job::Other),
         ("free text from somewhere", Job::Other),
     ] {

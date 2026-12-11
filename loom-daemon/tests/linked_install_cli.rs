@@ -250,6 +250,72 @@ fn install_with_a_channel_on_an_installed_version_activates_it() {
     assert!(fx.channel("stable").exists());
 }
 
+fn assert_installed_skill_paths(workspace: &Path, skills: &str) {
+    let skills = workspace.join(skills);
+    assert!(skills.join("loom-builder/SKILL.md").is_file());
+    let dispatch = read(&skills.join("loom-sweep/references/sweep-execution-model.md"));
+    assert!(dispatch.contains("location listed for loom-<role> in your skill catalog"));
+    let watch = read(&skills.join("loom-watch/SKILL.md"));
+    assert!(watch.contains("workspace `.loom/docs/watch-design-notes.md`"));
+    let doc = regex::Regex::new(r"workspace `(\.loom/docs/[^`]+)`").unwrap();
+    for name in fingerprint(&skills)
+        .keys()
+        .filter(|name| name.ends_with(".md"))
+    {
+        let content = read(&skills.join(name));
+        for m in doc.captures_iter(&content) {
+            assert!(workspace.join(&m[1]).is_file(), "{name} refers to missing {}", &m[1]);
+        }
+    }
+}
+
+#[test]
+fn copied_skill_handoff_and_workspace_documentation() {
+    let fx = Scratch::new();
+    let defaults = concat!(env!("CARGO_MANIFEST_DIR"), "/../defaults");
+    let out = fx.daemon(&[
+        "init",
+        "--defaults",
+        defaults,
+        fx.consumer.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", Scratch::text(&out));
+    assert_installed_skill_paths(&fx.consumer, ".agents/skills");
+}
+
+#[test]
+fn copy_install_reports_an_oversized_skill_without_installing_a_partial_set() {
+    let fx = Scratch::new();
+    let defaults = fx.tmp.path().join("defaults");
+    let roles = defaults.join("roles");
+    let commands = defaults.join(".claude/commands/loom");
+    fs::create_dir_all(&roles).unwrap();
+    fs::create_dir_all(&commands).unwrap();
+    fs::write(roles.join("builder.md"), "placeholder").unwrap();
+    fs::write(roles.join("judge.md"), "placeholder").unwrap();
+    fs::write(commands.join("builder.md"), "# Builder\n\nBuild issues.\n").unwrap();
+    fs::write(
+        commands.join("judge.md"),
+        format!(
+            "# Judge\n\nReview changes.\n\n{}\n",
+            "x".repeat(loom_daemon::agent_skills::MAX_SKILL_BYTES)
+        ),
+    )
+    .unwrap();
+
+    let out = fx.daemon(&[
+        "init",
+        "--defaults",
+        defaults.to_str().unwrap(),
+        fx.consumer.to_str().unwrap(),
+    ]);
+    let result = Scratch::text(&out);
+    assert!(!out.status.success(), "{result}");
+    assert!(result.contains("loom-judge/SKILL.md exceeds size limit"), "{result}");
+    assert!(!fx.consumer.join(".agents/skills").exists());
+    assert!(!fx.consumer.join(".loom/install-metadata.json").exists());
+}
+
 /// The whole flow, once, in the order an operator runs it.
 #[test]
 fn linked_install_through_the_binary() {
@@ -319,6 +385,7 @@ fn linked_install_through_the_binary() {
     );
     assert_linked_to(&fx, "stable");
 
+    assert_installed_skill_paths(&fx.consumer, ".agents/skills/loom");
     let index = fx.index();
     let symlinks: Vec<&String> = index
         .iter()
