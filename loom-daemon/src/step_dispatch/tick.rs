@@ -147,8 +147,7 @@ pub const REFUSAL_CI_PENDING: &str = crate::sweep_registry::step_spawn::CI_PENDI
 /// failure (#12700) in another coat. Its own bound: more than a lost claim's
 /// (no claim subprocess), fewer than a captain's (a forge read each).
 pub const MAX_FREE_CI_PENDING_PER_TICK: u32 = 64;
-/// The spawn refusal of an independent-review Judge step drawn on a runtime
-/// the first approval already used (#16709, `step_spawn::excluded_runtime_refusal`):
+/// The spawn refusal when no runtime on this host can serve an independent review:
 /// a host constraint, and a cheap pass like a captain refusal (#17336).
 pub const REFUSAL_RUNTIME_EXCLUDED: &str = "runtime_excluded";
 /// At most this many [`REFUSAL_RUNTIME_EXCLUDED`] refusals in one tick are

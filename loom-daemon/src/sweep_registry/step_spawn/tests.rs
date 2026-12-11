@@ -403,12 +403,7 @@ fn a_spawned_judge_step_span_carries_the_gates_reading() {
     };
     let request = StepSpawnRequest::new(9_104, StepRole::Judge);
     let (outcome, signals) = capture(|| {
-        let launch = SweepRegistry::resolve_step_launch(
-            &reg.config,
-            StepRole::Judge,
-            &request.kind(),
-            None,
-        )?;
+        let launch = SweepRegistry::resolve_step_launch(&reg.config, &request, None)?;
         let mut prepared = reg.claim_and_launch_step(&request, launch, Some(Box::new(reading)))?;
         let (token_name, runtime, death) = poll_and_classify_spawned_child(
             &mut prepared.child,
@@ -879,6 +874,61 @@ fn the_pre_claim_is_the_role_keyed_lease_with_the_step() {
         "lease pr claim 42 --role judge --step judge --sweep-id step-judge-42-1 --runtime \
          claude --workspace /ws"
     );
+}
+
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn a_second_review_draws_only_from_runtimes_that_can_review_the_head() {
+    use crate::env_test_support::EnvGuard;
+    use crate::runtime_preference::role_draw::with_seed;
+
+    let dir = tempdir().unwrap();
+    let profile = tempdir().unwrap();
+    let _lock = crate::tokens_pool::codex_home_env::lock();
+    let _profile = EnvGuard::set("LOOM_CODEX_HOME", profile.path());
+    let pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (gh, calls) = fake_ci_gh(dir.path());
+    let (reg, child_record) = judge_spawn_registry(dir.path(), gh);
+    write_config(
+        dir.path(),
+        r#"{"runtimes":{"roleDraw":{"judge":{"1":{"claude/opus":999,"codex":1}}}}}"#,
+    );
+
+    let mut request = StepSpawnRequest::new(7, StepRole::Judge);
+    request.exclude_runtimes = vec!["claude".into()];
+    let resolve = |req: &StepSpawnRequest| {
+        with_seed(1, || SweepRegistry::resolve_step_launch(&reg.config, req, None))
+    };
+    let ordinary = StepSpawnRequest::new(request.item, StepRole::Judge);
+    assert_eq!(resolve(&ordinary).unwrap().runtime(), Some("claude"));
+    let launch = resolve(&request).unwrap();
+    assert_eq!(launch.runtime(), Some("codex"));
+    let draw = launch
+        .admission
+        .admitted
+        .unwrap()
+        .preference
+        .unwrap()
+        .draw
+        .unwrap();
+    assert_eq!(draw.table.len(), 1);
+    assert_eq!(draw.table[0].candidate, "codex");
+
+    request.exclude_runtimes.push("codex".into());
+    assert_eq!(resolve(&request).err().unwrap().reason, "runtime_excluded");
+
+    // Claude is now eligible but its only account has exhausted its quota.
+    request.exclude_runtimes = vec!["codex".into()];
+    crate::tokens_pool::bad_tokens::mark_bad_in_dir(pool.path(), "fake", "exhausted").unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let refusal = SweepRegistry::spawn_step_unlocked(&registry, &request)
+        .unwrap_err()
+        .downcast::<StepRefusal>()
+        .unwrap();
+    assert_eq!(refusal.reason, "runtime_excluded", "{refusal}");
+    assert!(!calls.exists(), "refused before the forge claim");
+    assert!(!child_record.exists(), "no Judge session launched");
 }
 
 /// #16709: an independent second-review Judge step refuses a launch on a
