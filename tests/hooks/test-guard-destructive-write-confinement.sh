@@ -2999,6 +2999,34 @@ assert_allow "write-confinement (#16942): a multiline background list keeps its 
 assert_allow "write-confinement (#16942): a background list restores the enclosing cwd after a grouped command" \
     "( > /dev/null pushd \"$WT_REPO_LINKED\"; true ) && true & mkdir -p ." "$WT_LINKED_DIR"
 
+# A stage may be a compound command. Its directory stack lives until the
+# whole stage finishes, on either side of a pipe.
+assert_allow "write-confinement (#16942): pushd feeds the next command inside a piped subshell" \
+    "true | ( pushd \"$WT_LINKED_DIR\" >/dev/null && mkdir -p . )" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): a piped brace group inherits the stack and pops it locally" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; true | { > /dev/null popd && mkdir -p .; }; popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): a left-hand brace stage returns the parent cwd" \
+    "{ true && pushd \"$WT_REPO_LINKED\" >/dev/null; } | true; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): a pipeline builtin opens redirects after fd duplication in its incoming cwd" \
+    "pushd \"$WT_REPO_LINKED\" 2>&1 >local.txt | true; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): the subshell stage opens its output file before its pushd" \
+    "true | ( pushd \"$WT_REPO_LINKED\" >/dev/null && true ) >local.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): the brace stage opens its output file before its pushd" \
+    "true | { pushd \"$WT_REPO_LINKED\" >/dev/null; } >local.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16942): a brace stage returns to its main-checkout parent" \
+    "true | { true && pushd \"$WT_LINKED_DIR\" >/dev/null; }; mkdir -p ." "$WT_REPO_LINKED"
+
+# Each group starts its own AND-OR list. A terminator inside the braces
+# backgrounds that list, while a terminator after the braces belongs outside.
+for _builtin16942 in cd pushd; do
+    assert_allow "write-confinement (#16942): an inner background job preserves an earlier foreground $_builtin16942" \
+        "$_builtin16942 \"$WT_LINKED_DIR\" && { true & wait; }; mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_allow "write-confinement (#16942): nested jobs each restore their own cwd" \
+    "pushd \"$WT_LINKED_DIR\" && { pushd \"$WT_REPO_LINKED\" & wait; mkdir -p .; } & wait" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16942): backgrounding the outer list restores the main-checkout cwd" \
+    "pushd \"$WT_LINKED_DIR\" && { true & wait; } & wait; mkdir -p ." "$WT_REPO_LINKED"
+
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
 # 20261201-r23): `wt_write_tmp_cwd_loop_var_safe()` allows a leaf `$var<suffix>`
