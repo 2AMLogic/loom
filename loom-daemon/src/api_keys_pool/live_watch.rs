@@ -32,13 +32,14 @@
 //!
 //! Every other guard is shared with the exit path rather than re-implemented:
 //! the region is anchored, the `# LOOM_LAUNCH` record must say
-//! `credentialSource: "pool"` (guards 1/2), a credential failure anywhere in
-//! the region suppresses the mark (guard 4), and only provider-written lines
-//! are classified — never the agent's transcript (guard 5).
+//! `credentialSource: "pool"` (guards 1/2), and only provider-written lines
+//! are classified (guard 5). Credential failures suppress the launch-wide
+//! mark for providers that use a single decision (guard 4).
 //!
 //! Z.ai needs response-by-response handling: two exhaustions can have
-//! different scopes, and a later header can refine a provisional deadline.
-//! Other providers still return one exhaustion decision per launch.
+//! different scopes, a later header can refine a provisional deadline, and
+//! an observed success resets the streak. A credential failure does not
+//! invalidate earlier responses.
 
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};

@@ -310,7 +310,8 @@ fn lock_path(root: &Path, provider: &str) -> PathBuf {
 
 mod backoff;
 pub(crate) use backoff::{
-    observe_zai, observe_zai_launch, RefusalObservation, ZaiObservation, ZaiResponse,
+    observe_zai, observe_zai_launch, try_observe_zai_launch, RefusalObservation, ZaiObservation,
+    ZaiResponse,
 };
 
 #[derive(Default, serde::Deserialize)]

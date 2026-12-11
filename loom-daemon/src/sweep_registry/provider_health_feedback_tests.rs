@@ -1077,6 +1077,173 @@ fn zai_exit_does_not_restart_a_rate_limit_seen_before_a_live_exhaustion() {
     assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), None);
 }
 
+const HTTP_RATE_LIMIT: &str =
+    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\n\r\n";
+
+const HTTP_CHAT_RESPONSE: &str = r#"{"choices":[{"message":{"role":"assistant","content":"Weekly/Monthly Limit Exhausted."},"finish_reason":"stop"}]}"#;
+
+#[test]
+fn zai_http_success_keeps_its_headers_across_polls() {
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _clock = crate::api_keys_pool::bad_marks::test_clock::pin(WATCHED_AT);
+    for split_headers in [false, true] {
+        let dir = tempdir().unwrap();
+        let (registry, pool, sweep_id) = live_native_sweep(dir.path(), 16600, "zai");
+        append_to_log(
+            &registry,
+            &sweep_id,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nError: none\r\n",
+        );
+        if split_headers {
+            registry.watch_in_run_exhaustion(&sweep_id);
+        }
+        append_to_log(
+            &registry,
+            &sweep_id,
+            &format!("Content-Length: {}\r\n\r\n{HTTP_CHAT_RESPONSE}\n", HTTP_CHAT_RESPONSE.len()),
+        );
+        registry.watch_in_run_exhaustion(&sweep_id);
+        assert_eq!(zai_deadline(&pool, "other-model"), None);
+        registry.apply_provider_health_feedback(&sweep_id, Some(0));
+        assert_eq!(zai_deadline(&pool, "other-model"), None);
+    }
+}
+
+#[test]
+fn zai_live_http_success_resets_backoff_before_another_launch_refuses() {
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clock = crate::api_keys_pool::bad_marks::test_clock::pin(WATCHED_AT);
+    let dir = tempdir().unwrap();
+    let (mut registry, pool, success) = live_native_sweep(dir.path(), 16600, "zai");
+    let log = std::fs::read_to_string(&registry.entries[&success].log_path).unwrap();
+    let (_, launch) = log.split_once('\n').unwrap();
+    let refuse = |registry: &mut SweepRegistry, issue| {
+        let id = insert_codex_entry_with_log(
+            registry,
+            issue,
+            UNKNOWN_TOKEN_NAME,
+            &format!("{launch}\nError: rate limit reached\n"),
+        );
+        registry.entries.get_mut(&id).unwrap().runtime = "opencode".into();
+        registry.apply_provider_health_feedback(&id, Some(1));
+    };
+    refuse(&mut registry, 16601);
+    clock.set(WATCHED_AT + 40);
+    append_to_log(
+        &registry,
+        &success,
+        &format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{HTTP_CHAT_RESPONSE}\n",
+            HTTP_CHAT_RESPONSE.len()
+        ),
+    );
+    registry.watch_in_run_exhaustion(&success);
+
+    let at = WATCHED_AT + 41;
+    clock.set(at);
+    refuse(&mut registry, 16602);
+    let until = zai_deadline(&pool, "glm-5.3-flash").unwrap();
+    assert!((at + 24..=at + 36).contains(&until), "deadline was {}", until - at);
+    registry.apply_provider_health_feedback(&success, Some(0));
+    assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), Some(until));
+}
+
+#[test]
+fn zai_live_opencode_parts_reset_only_once_per_response() {
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clock = crate::api_keys_pool::bad_marks::test_clock::pin(WATCHED_AT);
+    let dir = tempdir().unwrap();
+    let (mut registry, pool, success) = live_native_sweep(dir.path(), 16600, "zai");
+    let log = std::fs::read_to_string(&registry.entries[&success].log_path).unwrap();
+    let (_, launch) = log.split_once('\n').unwrap();
+    let refuse = |registry: &mut SweepRegistry, issue| {
+        let id = insert_codex_entry_with_log(
+            registry,
+            issue,
+            UNKNOWN_TOKEN_NAME,
+            &format!("{launch}\nError: rate limit reached\n"),
+        );
+        registry.entries.get_mut(&id).unwrap().runtime = "opencode".into();
+        registry.apply_provider_health_feedback(&id, Some(1));
+    };
+    let part = "{\"type\":\"text\",\"part\":{\"messageID\":\"one-response\",\"text\":\"ok\"}}\n";
+    append_to_log(&registry, &success, part);
+    registry.watch_in_run_exhaustion(&success);
+    clock.set(WATCHED_AT + 1);
+    refuse(&mut registry, 16601);
+
+    clock.set(WATCHED_AT + 40);
+    append_to_log(&registry, &success, part);
+    registry.watch_in_run_exhaustion(&success);
+    let at = WATCHED_AT + 41;
+    clock.set(at);
+    refuse(&mut registry, 16602);
+    let until = zai_deadline(&pool, "glm-5.3-flash").unwrap();
+    assert!((at + 48..=at + 72).contains(&until), "deadline was {}", until - at);
+    registry.apply_provider_health_feedback(&success, Some(0));
+    assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), Some(until));
+}
+
+#[test]
+fn zai_live_401_preserves_an_earlier_responses_observation_time() {
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clock = crate::api_keys_pool::bad_marks::test_clock::pin(WATCHED_AT);
+    for rate_limit in [
+        HTTP_RATE_LIMIT,
+        "HTTP/1.1 429 Too Many Requests\nRetry-After: 60\n",
+    ] {
+        clock.set(WATCHED_AT);
+        let dir = tempdir().unwrap();
+        let (registry, pool, sweep_id) = live_native_sweep(dir.path(), 16600, "zai");
+        append_to_log(&registry, &sweep_id, rate_limit);
+        append_to_log(
+            &registry,
+            &sweep_id,
+            "{\"type\":\"error\",\"error\":{\"status\":401,\"message\":\"invalid API key\"}}\n",
+        );
+        registry.watch_in_run_exhaustion(&sweep_id);
+        clock.set(WATCHED_AT + 300);
+        registry.apply_provider_health_feedback(&sweep_id, Some(1));
+        assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), None);
+    }
+}
+
+#[test]
+fn zai_contended_live_write_is_nonblocking_and_keeps_its_original_deadline() {
+    use crate::api_keys_pool::bad_marks;
+    use crate::tokens_pool::locking::MkdirLock;
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clock = bad_marks::test_clock::pin(WATCHED_AT);
+    for exits_before_retry in [false, true] {
+        clock.set(WATCHED_AT);
+        let dir = tempdir().unwrap();
+        let (registry, pool, sweep_id) = live_native_sweep(dir.path(), 16600, "zai");
+        append_to_log(&registry, &sweep_id, HTTP_RATE_LIMIT);
+        let hold = MkdirLock::acquire(&pool.join("zai/.bad_accounts.lock")).unwrap();
+        let started = std::time::Instant::now();
+        registry.watch_in_run_exhaustion(&sweep_id);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        drop(hold);
+
+        clock.set(WATCHED_AT + 20);
+        if !exits_before_retry {
+            registry.watch_in_run_exhaustion(&sweep_id);
+        }
+        registry.apply_provider_health_feedback(&sweep_id, Some(1));
+        assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), Some(WATCHED_AT + 60));
+    }
+}
+
 #[test]
 fn zai_live_and_exit_ignore_quota_text_in_partial_and_complete_http_success() {
     let _serial = LIVE_WATCH_TESTS

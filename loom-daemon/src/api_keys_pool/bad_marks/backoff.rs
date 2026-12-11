@@ -157,6 +157,10 @@ pub(crate) enum ZaiObservation {
     LogSeen {
         at_ms: u64,
     },
+    LogSuccess {
+        at_ms: u64,
+        live: bool,
+    },
     LogResponse {
         observation: RefusalObservation,
         at_ms: u64,
@@ -474,6 +478,27 @@ pub(crate) fn observe_zai_launch(
     observe(root, name, model_class, Some(launch), events, random_jitter)
 }
 
+pub(crate) fn try_observe_zai_launch(
+    root: &Path,
+    name: &str,
+    model_class: Option<&str>,
+    launch: &str,
+    events: &[(usize, ZaiObservation)],
+) -> Result<Option<Vec<(Classification, MarkWrite)>>, String> {
+    if events.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    validate_account(name)?;
+    if !is_registered(root, "zai", name)? {
+        return Err(format!("no such account zai/{name}"));
+    }
+    let Some(_lock) = MkdirLock::try_acquire(&lock_path(root, "zai"), STALE_LOCK_THRESHOLD)? else {
+        return Ok(None);
+    };
+    recover_pending(root)?;
+    observe_locked(root, name, model_class, Some(launch), events, random_jitter, None).map(Some)
+}
+
 fn random_jitter() -> i32 {
     (uuid::Uuid::new_v4().as_u128() % 41) as i32 - 20
 }
@@ -664,6 +689,7 @@ impl Streak {
                 | ZaiResponse::Refusal { at_ms }
                 | ZaiResponse::Hold { at_ms, .. },
             ) => (*at_ms, line),
+            ZaiObservation::LogSuccess { at_ms, .. } => (*at_ms, line),
             ZaiObservation::LogResponse {
                 at_ms, evidence, ..
             } => (*at_ms, evidence.len()),
@@ -673,6 +699,7 @@ impl Streak {
         let mut previous_hold = None;
         let observation = match event {
             ZaiObservation::LogResponse { observation, .. } => *observation,
+            ZaiObservation::LogSuccess { live: true, .. } => RefusalObservation::LiveExhaustion,
             _ => RefusalObservation::New,
         };
         let watched_line = launch
@@ -743,7 +770,8 @@ impl Streak {
         }
         let origin = launch.map(|id| (id.to_owned(), line));
         match event {
-            ZaiObservation::Response(ZaiResponse::Success { .. }) => {
+            ZaiObservation::LogSuccess { .. }
+            | ZaiObservation::Response(ZaiResponse::Success { .. }) => {
                 self.insert(HistoryEntry::Success {
                     success_ms: at_ms,
                     omitted_after: None,

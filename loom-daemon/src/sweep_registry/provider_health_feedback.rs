@@ -36,7 +36,7 @@ struct InRunWatch {
     watch: crate::api_keys_pool::live_watch::LiveWatch,
     marks: Vec<crate::api_keys_pool::BadMark>,
     /// Retry a failed write before consuming another log batch.
-    pending: Option<ZaiLiveEvidence>,
+    pending: Option<Arc<ZaiLiveEvidence>>,
     /// Non-Z.ai holds use this instant again at exit.
     evidence_at: Option<u64>,
 }
@@ -268,6 +268,7 @@ impl SweepRegistry {
             &anchor,
             exit_code,
             live.as_ref().and_then(|live| live.evidence_at),
+            live.as_ref().and_then(|live| live.pending.as_deref()),
         ) else {
             return;
         };
@@ -321,11 +322,20 @@ impl SweepRegistry {
     /// [`crate::api_keys_pool::live_watch`]'s and
     /// [`crate::api_keys_pool::ingest::apply_mark`]'s; this is a call site.
     pub(crate) fn watch_in_run_exhaustion(&self, sweep_id: &SweepId) {
-        let Some(info) = self.entries.get(sweep_id) else {
-            return;
-        };
+        if let Some(pending) = self.poll_in_run_exhaustion(sweep_id) {
+            Self::persist_in_run_zai(&self.config.workspace_root, sweep_id, &pending);
+        }
+    }
+
+    /// Observe now, so a busy pool cannot shift a response's deadline. The
+    /// periodic reaper writes the batch after releasing the registry mutex.
+    pub(in crate::sweep_registry) fn poll_in_run_exhaustion(
+        &self,
+        sweep_id: &SweepId,
+    ) -> Option<Arc<ZaiLiveEvidence>> {
+        let info = self.entries.get(sweep_id)?;
         if !crate::worker_spawn::is_native(&info.runtime) {
-            return;
+            return None;
         }
         let (observation, pending) = {
             let mut watches = IN_RUN_WATCHES
@@ -350,51 +360,42 @@ impl SweepRegistry {
                 });
             let observation = if entry.pending.is_none() {
                 let observation = entry.watch.poll(&info.log_path);
-                entry.pending = entry.watch.take_zai_evidence();
+                entry.pending = entry.watch.take_zai_evidence().map(Arc::new);
                 observation
             } else {
                 None
             };
             (observation, entry.pending.clone())
         };
-        let evidence_at = crate::api_keys_pool::bad_marks::epoch_now();
-        let (feedback, evidence_at) = if let Some(pending) = pending {
-            match pending.persist(&self.config.workspace_root) {
-                Ok(feedback) => (feedback, None),
-                Err(error) => {
-                    log::warn!("sweep_registry: {sweep_id} (in-run) could not record Z.ai responses: {error}");
-                    return;
-                }
-            }
-        } else if let Some(decided) = observation {
-            let feedback = ingest::apply_mark_at(
-                &self.config.workspace_root,
-                decided.record,
-                decided.classification,
-                &decided.provider_text,
-                "the live launch log",
-                evidence_at,
-            );
-            (feedback.into_iter().collect(), Some(evidence_at))
-        } else {
-            return;
-        };
-        for feedback in &feedback {
-            crate::observability::ops::pool_marks::record_api_key(feedback);
-            log::warn!("sweep_registry: {sweep_id} (in-run) {}", feedback.detail);
+        if pending.is_some() {
+            return pending;
         }
-        if let Some(entry) = IN_RUN_WATCHES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(sweep_id.as_str())
-        {
-            entry.pending = None;
-            entry.evidence_at = evidence_at;
-            for mark in feedback.into_iter().filter_map(|feedback| feedback.mark) {
-                entry
-                    .marks
-                    .retain(|previous| previous.model_class != mark.model_class);
-                entry.marks.push(mark);
+        let decided = observation?;
+        let evidence_at = crate::api_keys_pool::bad_marks::epoch_now();
+        let feedback = ingest::apply_mark_at(
+            &self.config.workspace_root,
+            decided.record,
+            decided.classification,
+            &decided.provider_text,
+            "the live launch log",
+            evidence_at,
+        );
+        finish_in_run_feedback(sweep_id, feedback, Some(evidence_at), None);
+        None
+    }
+
+    pub(in crate::sweep_registry) fn persist_in_run_zai(
+        workspace: &Path,
+        sweep_id: &SweepId,
+        pending: &Arc<ZaiLiveEvidence>,
+    ) {
+        match pending.try_persist(workspace) {
+            Ok(Some(feedback)) => finish_in_run_feedback(sweep_id, feedback, None, Some(pending)),
+            Ok(None) => {} // The next poll retries with the same observation times.
+            Err(error) => {
+                log::warn!(
+                    "sweep_registry: {sweep_id} (in-run) could not record Z.ai responses: {error}"
+                );
             }
         }
     }
@@ -414,6 +415,39 @@ impl SweepRegistry {
             reason,
             signature,
         )
+    }
+}
+
+fn finish_in_run_feedback(
+    sweep_id: &SweepId,
+    feedback: impl IntoIterator<Item = ingest::LaunchFeedback>,
+    evidence_at: Option<u64>,
+    pending: Option<&Arc<ZaiLiveEvidence>>,
+) {
+    let mut watches = IN_RUN_WATCHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut entry = watches.get_mut(sweep_id.as_str());
+    for feedback in feedback {
+        crate::observability::ops::pool_marks::record_api_key(&feedback);
+        log::warn!("sweep_registry: {sweep_id} (in-run) {}", feedback.detail);
+        if let (Some(entry), Some(mark)) = (entry.as_deref_mut(), feedback.mark) {
+            entry
+                .marks
+                .retain(|previous| previous.model_class != mark.model_class);
+            entry.marks.push(mark);
+        }
+    }
+    if let Some(entry) = entry {
+        entry.evidence_at = evidence_at;
+        if pending.is_some_and(|batch| {
+            entry
+                .pending
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, batch))
+        }) {
+            entry.pending = None;
+        }
     }
 }
 

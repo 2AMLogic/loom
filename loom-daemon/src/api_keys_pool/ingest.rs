@@ -339,7 +339,14 @@ pub fn ingest_launch_log_since(
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
-    ingest_launch_region(workspace, region_after(contents, anchor)?, anchor, exit_code, evidence_at)
+    ingest_launch_region(
+        workspace,
+        region_after(contents, anchor)?,
+        anchor,
+        exit_code,
+        evidence_at,
+        None,
+    )
 }
 
 /// Ingest an already bounded dispatch section. Its identity still distinguishes
@@ -350,8 +357,11 @@ pub(crate) fn ingest_launch_region(
     dispatch: &str,
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
+    pending: Option<&ZaiLiveEvidence>,
 ) -> Option<LaunchFeedback> {
-    ingest_with_site(region, dispatch, exit_code, evidence_at, |record| record.site(workspace))
+    ingest_with_site(region, dispatch, exit_code, evidence_at, pending, |record| {
+        record.site(workspace)
+    })
 }
 
 /// Ingest into the pool that the caller already resolved for this launch.
@@ -362,7 +372,7 @@ pub fn ingest_launch_log_in(
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
-    ingest_with_site(region_after(contents, anchor)?, anchor, exit_code, evidence_at, |_| {
+    ingest_with_site(region_after(contents, anchor)?, anchor, exit_code, evidence_at, None, |_| {
         Ok(site.clone())
     })
 }
@@ -372,6 +382,7 @@ fn ingest_with_site(
     dispatch: &str,
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
+    pending: Option<&ZaiLiveEvidence>,
     resolve: impl FnOnce(&LaunchRecord) -> Result<super::fleet::Site, String>,
 ) -> Option<LaunchFeedback> {
     let (record, body, output) = pool_launch(region)?;
@@ -405,11 +416,21 @@ fn ingest_with_site(
                     .take_while(|line| launch_preamble_line(line))
                     .any(proxy_dispatch_line)
             {
-                let mut parsed =
-                    zai_log_events(output, record.runtime.as_deref(), observation, observed_ms);
+                let mut parsed = zai_log_events(
+                    output,
+                    record.runtime.as_deref(),
+                    observation,
+                    observed_ms,
+                    &mut OpenCodeTurns::default(),
+                );
                 let launch =
                     zai_launch_id(&record, body, dispatch, || first_zai_event(&record, output));
-                persist_zai_events(&site, &record, &launch, &mut parsed.events)?;
+                if let Some(pending) = pending.filter(|pending| pending.launch == launch) {
+                    // An exit can race a live write or arrive before its retry.
+                    // Apply the observed prefix before replaying the final log.
+                    parsed.events.splice(..0, pending.events.iter().cloned());
+                }
+                persist_zai_events(&site, &record, &launch, &mut parsed.events, false)?;
             }
             if classification.is_some_and(|c| c.marks_bad()) {
                 bad_marks::active_mark_for_class(
@@ -470,7 +491,8 @@ fn persist_zai_events(
     record: &LaunchRecord,
     launch: &str,
     events: &mut [(usize, bad_marks::ZaiObservation)],
-) -> Result<Vec<(Classification, bad_marks::MarkWrite)>, String> {
+    live: bool,
+) -> Result<Option<Vec<(Classification, bad_marks::MarkWrite)>>, String> {
     let root = &site.root;
     let name = record
         .account
@@ -498,13 +520,22 @@ fn persist_zai_events(
             *configured = *window;
         }
     }
-    let writes = bad_marks::observe_zai_launch(root, name, class.as_deref(), launch, events)?;
+    let writes = if live {
+        let Some(writes) =
+            bad_marks::try_observe_zai_launch(root, name, class.as_deref(), launch, events)?
+        else {
+            return Ok(None);
+        };
+        writes
+    } else {
+        bad_marks::observe_zai_launch(root, name, class.as_deref(), launch, events)?
+    };
     for (kind, result) in &writes {
         if let bad_marks::MarkWrite::Written(mark) = result {
             super::fleet::publish_mark(site, "zai", mark, *kind, super::fleet::Delivery::Detached);
         }
     }
-    Ok(writes)
+    Ok(Some(writes))
 }
 
 fn first_zai_event<'a>(record: &LaunchRecord, output: &'a str) -> &'a str {
@@ -554,7 +585,7 @@ pub(crate) struct ZaiLiveLog {
     dirty: bool,
     proxied: bool,
     in_preamble: bool,
-    credential_failure: bool,
+    turns: OpenCodeTurns,
 }
 
 impl ZaiLiveLog {
@@ -568,16 +599,13 @@ impl ZaiLiveLog {
             dirty: false,
             proxied,
             in_preamble: true,
-            credential_failure: false,
+            turns: OpenCodeTurns::default(),
         }
     }
 
     pub(super) fn push_line(&mut self, record: &LaunchRecord, line: &str) {
         self.lines += 1;
         self.in_preamble &= launch_preamble_line(line);
-        if self.credential_failure {
-            return;
-        }
         if self.proxied
             || (self.in_preamble && proxy_dispatch_line(line))
             || proxy_observed_at(line).is_some()
@@ -598,24 +626,16 @@ impl ZaiLiveLog {
         record: &LaunchRecord,
         anchor: &str,
     ) -> Option<ZaiLiveEvidence> {
-        if self.proxied || self.credential_failure || !std::mem::take(&mut self.dirty) {
+        if self.proxied || !std::mem::take(&mut self.dirty) {
             return None;
         }
-        let ZaiLogEvents {
-            mut events,
-            tail,
-            credential_failure,
-        } = zai_log_events(
+        let ZaiLogEvents { mut events, tail } = zai_log_events(
             &self.pending,
             record.runtime.as_deref(),
             RefusalObservation::LiveExhaustion,
             bad_marks::epoch_now_ms(),
+            &mut self.turns,
         );
-        if credential_failure {
-            self.credential_failure = true;
-            self.pending.clear();
-            return None;
-        }
         for (line, _) in &mut events {
             *line += self.pending_line;
         }
@@ -639,7 +659,6 @@ impl ZaiLiveLog {
     }
 }
 
-#[derive(Clone)]
 pub(crate) struct ZaiLiveEvidence {
     record: LaunchRecord,
     launch: String,
@@ -647,26 +666,36 @@ pub(crate) struct ZaiLiveEvidence {
 }
 
 impl ZaiLiveEvidence {
-    pub(crate) fn persist(mut self, workspace: &Path) -> Result<Vec<LaunchFeedback>, String> {
+    pub(crate) fn try_persist(
+        &self,
+        workspace: &Path,
+    ) -> Result<Option<Vec<LaunchFeedback>>, String> {
         let site = self.record.site(workspace)?;
-        let writes = persist_zai_events(&site, &self.record, &self.launch, &mut self.events)?;
-        Ok(writes
-            .into_iter()
-            .filter_map(|(kind, write)| {
-                let bad_marks::MarkWrite::Written(mark) = write else {
-                    return None;
-                };
-                Some(LaunchFeedback {
-                    provider: "zai".to_owned(),
-                    account: mark.name.clone(),
-                    model_class: mark.model_class.clone(),
-                    classification: kind,
-                    terminal_rate_limit: false,
-                    detail: format!("api-keys pool: zai/{} held: {}", mark.name, mark.reason),
-                    mark: Some(mark),
+        let mut events = self.events.clone();
+        let Some(writes) =
+            persist_zai_events(&site, &self.record, &self.launch, &mut events, true)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            writes
+                .into_iter()
+                .filter_map(|(kind, write)| {
+                    let bad_marks::MarkWrite::Written(mark) = write else {
+                        return None;
+                    };
+                    Some(LaunchFeedback {
+                        provider: "zai".to_owned(),
+                        account: mark.name.clone(),
+                        model_class: mark.model_class.clone(),
+                        classification: kind,
+                        terminal_rate_limit: false,
+                        detail: format!("api-keys pool: zai/{} held: {}", mark.name, mark.reason),
+                        mark: Some(mark),
+                    })
                 })
-            })
-            .collect())
+                .collect(),
+        ))
     }
 }
 
@@ -692,7 +721,7 @@ fn pi_success(line: &str) -> bool {
 /// OpenCode emits several parts for one assistant response. Attribute success
 /// to its first provider-produced part. A local tool result can arrive much
 /// later, including after another launch on this key has been refused.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct OpenCodeTurns {
     messages: std::collections::HashSet<String>,
     // A session's current response may start with a part lacking a message ID.
@@ -770,7 +799,6 @@ fn response_time_ms(line: &str, runtime: Option<&str>, observed_ms: u64) -> u64 
 struct ZaiLogEvents {
     events: Vec<(usize, bad_marks::ZaiObservation)>,
     tail: Option<usize>,
-    credential_failure: bool,
 }
 
 /// Resolve each response with its own continuation lines before moving its
@@ -780,11 +808,11 @@ fn zai_log_events(
     runtime: Option<&str>,
     observation: RefusalObservation,
     observed_ms: u64,
+    turns: &mut OpenCodeTurns,
 ) -> ZaiLogEvents {
     use bad_marks::ZaiObservation;
     let mut parsed = ZaiLogEvents::default();
     let live = observation == RefusalObservation::LiveExhaustion;
-    let mut turns = OpenCodeTurns::default();
     let mut lines = zai_log_records(output)
         .filter(|record| !is_sse_line(&record.text))
         .map(|record| {
@@ -803,25 +831,25 @@ fn zai_log_events(
         parsed.tail = None;
         let at_ms = || response_time_ms(line, runtime, observed_ms);
         if success {
-            let at_ms = at_ms();
-            let event = if live {
-                ZaiObservation::LogSeen { at_ms }
-            } else {
-                ZaiObservation::Response(bad_marks::ZaiResponse::Success { at_ms })
-            };
-            parsed.events.push((index + 1, event));
+            parsed.events.push((
+                index + 1,
+                ZaiObservation::LogSuccess {
+                    at_ms: at_ms(),
+                    live,
+                },
+            ));
             continue;
         }
         if record.successful_http {
             // Retain the status and partial body for the next poll. A 2xx
             // body is generation or metadata, never textual refusal evidence.
-            if lines.peek().is_none() {
+            if record.incomplete_http && lines.peek().is_none() {
                 parsed.tail = Some(index);
-            }
-            if live {
-                parsed
-                    .events
-                    .push((index + 1, ZaiObservation::LogSeen { at_ms: at_ms() }));
+                if live {
+                    parsed
+                        .events
+                        .push((index + 1, ZaiObservation::LogSeen { at_ms: at_ms() }));
+                }
             }
             continue;
         }
@@ -866,10 +894,7 @@ fn zai_log_events(
             parsed.tail = Some(index);
         }
         let event = match super::classify::classify_provider_lines(&evidence, 1) {
-            Some(Classification::CredentialFailure) => {
-                parsed.credential_failure = true;
-                continue;
-            }
+            Some(Classification::CredentialFailure) => continue,
             Some(class) if !live || class == Classification::Exhausted => {
                 ZaiObservation::LogResponse {
                     observation,
@@ -879,7 +904,8 @@ fn zai_log_events(
                     window: None,
                 }
             }
-            _ if live => ZaiObservation::LogSeen { at_ms: at_ms() },
+            Some(Classification::RateLimited) if live => ZaiObservation::LogSeen { at_ms: at_ms() },
+            None if live && record.incomplete_http => ZaiObservation::LogSeen { at_ms: at_ms() },
             _ => continue,
         };
         parsed.events.push((index + 1, event));
@@ -893,6 +919,25 @@ struct ZaiLogRecord<'a> {
     framed: bool,
     successful_http: bool,
     completed_generation: bool,
+    incomplete_http: bool,
+}
+
+struct HttpPayload {
+    len: usize,
+    decoded: Option<String>,
+    complete: bool,
+    generation: bool,
+}
+
+impl HttpPayload {
+    fn partial(len: usize) -> Self {
+        Self {
+            len,
+            decoded: None,
+            complete: false,
+            generation: false,
+        }
+    }
 }
 
 /// Keep a framed HTTP body with its headers, before the harness
@@ -905,7 +950,18 @@ fn zai_log_records(mut log: &str) -> impl Iterator<Item = ZaiLogRecord<'_>> {
         let status = http_status(line);
         let payload = status.and_then(|status| http_payload(log, line.len(), status));
         let framed = payload.is_some();
-        let (len, decoded, completed_generation) = payload.unwrap_or((line.len(), None, false));
+        let successful_http = status.is_some_and(|status| (200..300).contains(&status));
+        let HttpPayload {
+            len,
+            decoded,
+            complete,
+            generation,
+        } = payload.unwrap_or_else(|| {
+            // An isolated status can still gain headers in a later poll.
+            let mut payload = HttpPayload::partial(line.len());
+            payload.complete = line.len() != log.len();
+            payload
+        });
         let (record, rest) = log.split_at(len);
         log = rest;
         let index = line_index;
@@ -916,8 +972,9 @@ fn zai_log_records(mut log: &str) -> impl Iterator<Item = ZaiLogRecord<'_>> {
             index,
             text,
             framed,
-            successful_http: status.is_some_and(|status| (200..300).contains(&status)),
-            completed_generation,
+            successful_http,
+            completed_generation: generation,
+            incomplete_http: status.is_some() && !complete,
         })
     })
 }
@@ -944,25 +1001,28 @@ fn decoded_log<'a>(record: &LaunchRecord, log: &'a str) -> Cow<'a, str> {
 /// Bytes belonging to the response, including its status line. Consume exactly
 /// Content-Length bytes (or the prefix yet logged). With no declared length,
 /// a JSON content type and a complete value identify the body.
-fn http_payload(
-    log: &str,
-    status_len: usize,
-    status: u16,
-) -> Option<(usize, Option<String>, bool)> {
+fn http_payload(log: &str, status_len: usize, status: u16) -> Option<HttpPayload> {
     let mut body = &log[status_len..];
     let mut length: Option<usize> = None;
     let mut json_body = false;
     let mut event_stream = false;
     let mut chunked = false;
     loop {
-        let (line, rest) = body.split_once('\n')?;
+        let Some((line, rest)) = body.split_once('\n') else {
+            // A poll may stop between any two headers. Keep the entire
+            // prefix so the next body is still tied to this status.
+            let tail = body.trim_end_matches('\r');
+            let name = tail.split_once(':').map_or(tail, |(name, _)| name);
+            return (tail.is_empty() || http_header_name(name))
+                .then(|| HttpPayload::partial(log.len()));
+        };
         body = rest;
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
             break;
         }
         let (name, value) = line.split_once(':')?;
-        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
+        if !http_header_name(name) {
             return None;
         }
         if name.eq_ignore_ascii_case("Content-Length") {
@@ -992,26 +1052,35 @@ fn http_payload(
         let success = body_end.is_some_and(|end| {
             completed_http_generation(status, &evidence[body_start..end], event_stream)
         });
-        return Some((log.len() - rest.len(), Some(evidence), success));
+        return Some(HttpPayload {
+            len: log.len() - rest.len(),
+            decoded: Some(evidence),
+            complete: body_end.is_some(),
+            generation: success,
+        });
     }
-    let body_len = match length {
-        Some(len) => len.min(body.len()),
+    let (body_len, complete) = match length {
+        Some(len) => (len.min(body.len()), len <= body.len()),
+        None if json_body && body.trim().is_empty() => {
+            return Some(HttpPayload::partial(log.len()));
+        }
         None if json_body && body.trim_start().starts_with('{') => {
             let mut json =
                 serde_json::Deserializer::from_str(body).into_iter::<serde::de::IgnoredAny>();
             match json.next()? {
-                Ok(_) => json.byte_offset(),
-                Err(err) if err.is_eof() => body.len(),
+                Ok(_) => (json.byte_offset(), true),
+                Err(err) if err.is_eof() => (body.len(), false),
                 Err(_) => return None,
             }
         }
         None if event_stream => {
             let (len, complete) = chat_stream_end(body);
-            return Some((
-                log.len() - body.len() + len,
-                None,
-                (200..300).contains(&status) && complete,
-            ));
+            return Some(HttpPayload {
+                len: log.len() - body.len() + len,
+                decoded: None,
+                complete,
+                generation: (200..300).contains(&status) && complete,
+            });
         }
         None => return None,
     };
@@ -1021,9 +1090,19 @@ fn http_payload(
         .strip_prefix("\r\n")
         .or_else(|| rest.strip_prefix('\n'))
         .unwrap_or(rest);
-    let success = length.is_none_or(|len| len == body_len)
-        && completed_http_generation(status, &body[..body_len], event_stream);
-    Some((log.len() - rest.len(), None, success))
+    Some(HttpPayload {
+        len: log.len() - rest.len(),
+        decoded: None,
+        complete,
+        generation: complete && completed_http_generation(status, &body[..body_len], event_stream),
+    })
+}
+
+fn http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&b))
 }
 
 /// A 2xx health or metadata response carries no evidence of a generation.
