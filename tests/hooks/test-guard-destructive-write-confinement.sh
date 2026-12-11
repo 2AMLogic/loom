@@ -3884,6 +3884,26 @@ assert_allow_in_worktree "write-confinement (#16923 x #17077): kept assignment r
 assert_deny_in_worktree "write-confinement (#16923 x #17077): a subshell-scoped assignment does not resolve outside it, and the cd inside is still tracked" \
     "case \$y in a) (PWD=/tmp; cd \"$P17077\" >/dev/null; true) ;; esac; cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #16923 review: a child shell receives its command-prefix assignments, and a
+# redirection between two assignment words is not a command word.
+assert_allow_in_worktree "write-confinement (#16923 review): 'OUT=<wt file> bash <<EOF' body writes \"\$OUT\" -- the child holds the prefix binding" \
+    "OUT=$WT_LINKED_DIR/src/child.txt bash <<'EOF'
+cat > \"\$OUT\"
+EOF" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923 review): a distinct parent OUT is shadowed by the child's prefix binding inside the body" \
+    "OUT=/tmp/parent.txt
+OUT=$WT_LINKED_DIR/src/child.txt bash <<'EOF'
+cat > \"\$OUT\"
+EOF" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923 review): the prefix binding does not outlive the body (no parent OUT: unresolved)" \
+    "OUT=$WT_LINKED_DIR/src/x.txt bash <<'EOF'
+true
+EOF
+cat > \"\$OUT\"" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923 review): 'OUT=<wt file> 2>/dev/null mode=local' is assignment-only; OUT stays recorded" \
+    "OUT=$WT_LINKED_DIR/src/report.txt 2>/dev/null mode=local
+cat > \"\$OUT\"" "$WT_LINKED_DIR"
+
 rm -rf "$OUT17077"
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"

@@ -12528,9 +12528,36 @@ function _asg_rest_cmd(r,   k, m, t, T) {
         if (t ~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\}|&)?(>>?|<|<<-?|<<<|<>)\(/) return 1
         if (t ~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\}|&)?(>>?|<|<<-?|<<<|<>)$/) { k++; continue }
         if (t ~ /^([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\}|&)?(>>?|<|<<-?|<<<|<>)[^ \t]/) continue
+        # A further assignment word is no command word: `A=1 2>/dev/null B=2`
+        # is one assignment-only command, redirection between the words.
+        if (t ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) continue
         return 1
     }
     return 0
+}
+# _asg_hd_close(i) -- the index of the line that closes the here-document
+# segment i opens (its delimiter line), or 0 when there is none.
+function _asg_hd_close(i,   s, fh, lead, k, q0) {
+    s = segs[i]
+    if (!match(s, /<<-?[ \t]*("[A-Za-z_][A-Za-z0-9_]*"|\047[A-Za-z_][A-Za-z0-9_]*\047|\\?[A-Za-z_][A-Za-z0-9_]*)/)) return 0
+    fh = substr(s, RSTART, RLENGTH)
+    lead = (fh ~ /^<<-/)
+    sub(/^<<-?[ \t]*/, "", fh); gsub(/["\047\\]/, "", fh)
+    for (k = i + 1; k <= n; k++) {
+        q0 = segs[k]
+        if (lead) sub(/^\t+/, "", q0)
+        if (q0 == fh) return k
+    }
+    return 0
+}
+# _asg_ov_restore() -- end of a here-document body fed to a command that has a
+# temporary environment: put every overlaid name back as the parent had it.
+function _asg_ov_restore(   k) {
+    for (k = 1; k <= _ov_n; k++) {
+        if (_ov_hadv[k]) varmap[_ov_nm[k]] = _ov_oldv[k]; else delete varmap[_ov_nm[k]]
+        if (_ov_hadc[k]) vchain[_ov_nm[k]] = _ov_oldc[k]; else delete vchain[_ov_nm[k]]
+    }
+    _ov_n = 0; _ov_end = 0
 }
 function _asg_prepass(   i, s, kind, fh, base, q0, real, pd, ch, e, k, m, f, lead, closedf, ids) {
     split("", seg_self); split("", seg_of); split("", seg_chain)
@@ -12939,9 +12966,11 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         # #16923: the scope of every segment -- which subshells enclose it
         # (see the block comment above _asg_prepass()).
         _asg_prepass()
+        _ov_n = 0; _ov_end = 0
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             cur_chain = seg_chain[i]
+            if (_ov_n > 0 && i >= _ov_end) _asg_ov_restore()
             origlen = length(seg)
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
@@ -13085,6 +13114,25 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                         record_assign(_aw[_k])
                         _nm = substr(_aw[_k], 1, index(_aw[_k], "=") - 1)
                         vchain[_nm] = ((_nm in vchain) ? vchain[_nm] " " : "") cur_chain
+                    }
+                } else if (_ov_n == 0 && (_hdc = _asg_hd_close(i)) > 0) {
+                    # The temporary environment of a command fed a
+                    # here-document (`OUT=x bash <<EOF ... > "$OUT" ... EOF`)
+                    # is what the body sees: the child shell holds it. Overlay
+                    # the bindings for the body lines, then restore the
+                    # parent own binding (or none) at the delimiter line.
+                    _ov_end = _hdc
+                    for (_k = 1; _k <= _naw; _k++) {
+                        sub(/[ \t]+$/, "", _aw[_k])
+                        _nm = substr(_aw[_k], 1, index(_aw[_k], "=") - 1)
+                        if (_nm !~ /^[A-Za-z_][A-Za-z0-9_]*$/) continue
+                        _ov_n++
+                        _ov_nm[_ov_n] = _nm
+                        _ov_hadv[_ov_n] = (_nm in varmap); _ov_oldv[_ov_n] = varmap[_nm]
+                        _ov_hadc[_ov_n] = (_nm in vchain); _ov_oldc[_ov_n] = vchain[_nm]
+                        delete varmap[_nm]; delete vchain[_nm]
+                        record_assign(_aw[_k])
+                        vchain[_nm] = cur_chain
                     }
                 }
             }
