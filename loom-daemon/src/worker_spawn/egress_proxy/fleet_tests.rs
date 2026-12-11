@@ -261,7 +261,9 @@ async fn a_refusal_the_proxy_marks_is_published_and_the_next_host_skips_the_key(
     assert_eq!(observation["kind"], "rate_limited");
     assert_eq!(observation["model_class"], CLASS);
     let observed_at = observation["observed_at"].as_u64().unwrap();
-    assert_eq!(observation["resets_at"], observed_at + 60);
+    let deadline = observation["resets_at"].as_u64().unwrap();
+    assert!((24..=36).contains(&(deadline - observed_at)), "{observation}");
+    assert_eq!(active(&a, "alpha", Some(CLASS)).unwrap().resets_at, Some(deadline));
     assert_eq!(
         observation.as_object().unwrap().len(),
         6,
@@ -512,7 +514,9 @@ async fn a_peers_first_success_releases_the_key_and_a_new_refusal_marks_it_again
     let third = reports[2]["observations"][0]["observed_at"]
         .as_u64()
         .unwrap();
-    assert_eq!(reports[2]["observations"][0]["resets_at"], third + 60);
+    let deadline = reports[2]["observations"][0]["resets_at"].as_u64().unwrap();
+    assert!((48..=72).contains(&(deadline - third)), "{reports:?}");
+    assert_eq!(active(&a, "alpha", Some(CLASS)).unwrap().resets_at, Some(deadline));
     past(third).await;
     bad_marks::unmark(&a.root, PROVIDER, "alpha").unwrap();
     past(now()).await;
@@ -522,6 +526,43 @@ async fn a_peers_first_success_releases_the_key_and_a_new_refusal_marks_it_again
     let reports = captain.reported(4);
     assert_eq!(reports[3]["observations"][0]["kind"], "rate_limited");
     assert_eq!(chosen(&b, Some(CLASS)), "beta");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_proxy_refusal_interrupted_after_prepare_is_visible_to_the_first_reader() {
+    use crate::api_keys_pool::ingest::ingest_launch_log_in;
+    let captain = TestCaptain::start();
+    let upstream = scripted_upstream(vec![(429, RATE_LIMITED)]).await;
+    for replay_first in [false, true] {
+        let (_dir, site) = host(&captain, "host-a", &["alpha"]);
+        let dir = site.root.join(PROVIDER);
+        let marks = dir.join(bad_marks::BAD_MARKS_FILE);
+        let pending = dir.join(".bad_accounts.backoff.pending.json");
+        // The marks file reads as absent until prepare, then as an invalid
+        // marks document. This interrupts install without a process-wide fault.
+        std::os::unix::fs::symlink(&pending, &marks).unwrap();
+        let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
+        assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+        assert!(pending.is_file());
+        assert!(select_api_key_in(&site, PROVIDER, Some(ENV), Some(CLASS), None).is_err());
+        std::fs::remove_file(marks).unwrap();
+        let log = format!("# LOOM_LAUNCH {{\"credentialSource\":\"pool\",\"credentialProvider\":\"zai\",\"credentialAccount\":\"alpha\",\"credentialProxied\":true,\"model\":\"{CLASS}\",\"runtime\":\"opencode\"}}\n{RATE_LIMITED}");
+        let replay = || {
+            ingest_launch_log_in(&site, &log, "", Some(1), None)
+                .unwrap()
+                .mark
+                .unwrap()
+        };
+        if replay_first {
+            assert_eq!(replay().model_class.as_deref(), Some(CLASS));
+        }
+        assert!(select_api_key_in(&site, PROVIDER, Some(ENV), Some(CLASS), None).is_err());
+        assert!(!pending.exists());
+        let mark = replay();
+        assert!((24..=36).contains(&(mark.resets_at.unwrap() - mark.observed_at.unwrap())));
+        assert_eq!(active(&site, "alpha", Some(CLASS)), Some(mark));
+    }
 }
 
 #[tokio::test]

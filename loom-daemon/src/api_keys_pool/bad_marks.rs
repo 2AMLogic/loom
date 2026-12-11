@@ -336,6 +336,16 @@ fn releases_path(root: &Path, provider: &str) -> PathBuf {
 /// The message names the path and the *shape* of the failure only — `reason`
 /// is free text, and a parse error's own rendering can quote file contents.
 pub fn read_marks(root: &Path, provider: &str) -> Result<Vec<BadMark>, String> {
+    // Readers normally need only the atomically replaced marks file. A prepared
+    // Z.ai transaction may hold a newer deadline, so finish it before selection.
+    if provider == "zai"
+        && backoff::pending_path(root)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+    {
+        let _lock = lock_store(root, provider)?;
+        return Ok(read_pool_marks(root, provider)?.marks);
+    }
     Ok(read_pool_marks(root, provider)?.marks)
 }
 
@@ -670,7 +680,13 @@ fn write_mark(
         },
         operator: None,
     };
-    let result = update_mark(&mut marks, &releases, mark);
+    if provider == "zai" && mark.is_automatic() {
+        if let Some(result) = backoff::record_independent(root, &mut marks, &mark, &releases, now)?
+        {
+            return Ok(result);
+        }
+    }
+    let result = update_mark(&mut marks, &releases, mark, now, Evidence::PossiblyRepeated);
     if matches!(result, MarkWrite::Written(_)) {
         write_marks(root, provider, &marks)?;
     }
@@ -698,8 +714,21 @@ fn lock_store(root: &Path, provider: &str) -> Result<MkdirLock, String> {
     Ok(lock)
 }
 
-fn update_mark(marks: &mut Vec<BadMark>, releases: &[Release], mut mark: BadMark) -> MarkWrite {
-    let now = mark.marked_at;
+#[derive(Clone, Copy)]
+enum Evidence {
+    // A generic writer may see the same response in both the proxy and the log.
+    PossiblyRepeated,
+    // A response already identified in the per-key backoff history.
+    Distinct,
+}
+
+fn update_mark(
+    marks: &mut Vec<BadMark>,
+    releases: &[Release],
+    mut mark: BadMark,
+    now: u64,
+    evidence: Evidence,
+) -> MarkWrite {
     if let Some(seen) = mark.observed_at {
         if let Some(release) = releases
             .iter()
@@ -717,7 +746,8 @@ fn update_mark(marks: &mut Vec<BadMark>, releases: &[Release], mut mark: BadMark
                 (Some(_), None) => false,
                 (Some(have), Some(want)) => {
                     have >= want
-                        || (existing.observed_at.is_none_or(|previous| seen == previous)
+                        || (matches!(evidence, Evidence::PossiblyRepeated)
+                            && existing.observed_at.is_none_or(|previous| seen == previous)
                             && duplicate_covers(existing, have, want - now, now))
                 }
             };
@@ -957,10 +987,7 @@ pub fn release_for_class(
             && mark.observed_at.is_some()
             && recovery_covers(scope.as_deref(), mark.model_class.as_deref())
     };
-    // A prepared Z.ai mark can still be waiting for the marks-file write.
-    // Finish it under the lock so this later recovery can release it.
-    let pending = provider == "zai" && backoff::pending_path(root).exists();
-    if !pending && !read_marks(root, provider)?.iter().any(&speaking) {
+    if !read_marks(root, provider)?.iter().any(&speaking) {
         return Ok(ReleaseOutcome::Unmarked);
     }
     let _lock = lock_store(root, provider)?;

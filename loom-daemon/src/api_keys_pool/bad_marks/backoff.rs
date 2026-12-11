@@ -8,31 +8,73 @@ const LOCAL_REASON: &str = "rate-limited (local Z.ai exponential backoff)";
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Streak {
-    failures: u8,
+    failures: usize,
     #[serde(default)]
     last_success_ms: u64,
     #[serde(default, rename = "recent_refusals_ms")]
-    recent: Vec<Refusal>,
+    recent: Vec<HistoryEntry>,
+    // The count immediately before the retained history. Older stores saved
+    // only the total and their last few refusals.
+    #[serde(default)]
+    prefix_failures: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    provisional: Vec<Change>,
     cursors: BTreeMap<String, Cursor>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
-enum Refusal {
+enum HistoryEntry {
     // Earlier stores retained only timestamps. They still contribute to the streak.
     Legacy(u64),
+    Success {
+        success_ms: u64,
+    },
     Response {
         at_ms: u64,
         class: Option<String>,
         jitter: i32,
         origin: Option<(String, usize)>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        superseded: bool,
     },
 }
 
-impl Refusal {
+impl HistoryEntry {
+    fn local_mark(&self, name: &str, failures: usize) -> Option<BadMark> {
+        let Self::Response {
+            at_ms,
+            class,
+            jitter,
+            superseded: false,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(BadMark {
+            name: name.to_owned(),
+            reason: LOCAL_REASON.to_owned(),
+            marked_at: at_ms / 1000,
+            resets_at: Some((at_ms / 1000).saturating_add(delay(failures, *jitter))),
+            model_class: class.clone(),
+            observed_at: Some(at_ms / 1000),
+            operator: None,
+        })
+    }
+
+    fn advance(&self, failures: usize) -> usize {
+        match self {
+            Self::Success { .. } => 0,
+            _ => failures.saturating_add(1),
+        }
+    }
+
     fn at_ms(&self) -> u64 {
         match self {
-            Self::Legacy(t) | Self::Response { at_ms: t, .. } => *t,
+            Self::Legacy(t) | Self::Response { at_ms: t, .. } | Self::Success { success_ms: t } => {
+                *t
+            }
         }
     }
 }
@@ -59,15 +101,71 @@ pub(crate) enum ZaiObservation {
     },
 }
 
-fn delay(failures: u8, jitter_percent: i32) -> u64 {
+fn delay(failures: usize, jitter_percent: i32) -> u64 {
     let nominal = 30_u64 << failures.min(6);
     (nominal * (100 + jitter_percent) as u64 / 100).min(900)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Change {
     before: Option<BadMark>,
-    after: BadMark,
+    after: Option<BadMark>,
+}
+
+impl Change {
+    fn class(&self) -> Option<&str> {
+        self.after
+            .as_ref()
+            .or(self.before.as_ref())
+            .and_then(|m| m.model_class.as_deref())
+    }
+
+    // Compare both sides under the pool lock. A legacy daemon or an operator
+    // may have edited this scope since this change was prepared.
+    fn replace(&self, marks: &mut Vec<BadMark>, name: &str, reverse: bool) -> bool {
+        let (expected, replacement) = if reverse {
+            (&self.after, &self.before)
+        } else {
+            (&self.before, &self.after)
+        };
+        let index = marks
+            .iter()
+            .position(|m| m.name == name && m.model_class.as_deref() == self.class());
+        if index.map(|i| &marks[i]) != expected.as_ref() {
+            return false;
+        }
+        match (index, replacement) {
+            (Some(i), Some(mark)) => marks[i] = mark.clone(),
+            (Some(i), None) => {
+                marks.remove(i);
+            }
+            (None, Some(mark)) => marks.push(mark.clone()),
+            (None, None) => return false,
+        }
+        true
+    }
+}
+
+fn changes(name: &str, before: &[BadMark], after: &[BadMark]) -> Vec<Change> {
+    let scopes: std::collections::BTreeSet<_> = before
+        .iter()
+        .chain(after)
+        .filter(|m| m.name == name)
+        .map(|m| &m.model_class)
+        .collect();
+    scopes
+        .into_iter()
+        .filter_map(|class| {
+            let get = |marks: &[BadMark]| {
+                marks
+                    .iter()
+                    .find(|m| m.name == name && &m.model_class == class)
+                    .cloned()
+            };
+            let (before, after) = (get(before), get(after));
+            (before != after).then_some(Change { before, after })
+        })
+        .collect()
 }
 
 // Prepare just this account and the affected scopes. A large unrelated mark need
@@ -130,20 +228,7 @@ fn install(root: &Path, pending: Pending) -> Result<(), String> {
     let mut pool = read_pool_marks(root, "zai")?;
     let mut changed = false;
     for change in pending.changes {
-        let existing = pool
-            .marks
-            .iter_mut()
-            .find(|m| m.name == pending.account && m.model_class == change.after.model_class);
-        // A legacy writer can take the lock between the failure and recovery.
-        // Only install the change over the value it was prepared against.
-        if existing.as_deref() == change.before.as_ref() {
-            if let Some(existing) = existing {
-                *existing = change.after;
-            } else {
-                pool.marks.push(change.after);
-            }
-            changed = true;
-        }
+        changed |= change.replace(&mut pool.marks, &pending.account, false);
     }
     if changed {
         pool.marks
@@ -189,47 +274,85 @@ struct HorizonUpdate {
 }
 
 impl Streak {
-    fn success(&mut self, at_ms: u64) {
-        if at_ms >= self.last_success_ms {
-            self.last_success_ms = at_ms;
-            self.recent.retain(|r| r.at_ms() > at_ms);
-            self.failures = self.recent.len() as u8;
+    fn restore_independent(&mut self, name: &str, marks: &mut Vec<BadMark>) {
+        // Earlier sidecars had the response clock, scope and jitter, but no
+        // saved projection. Identify only deadlines those observations produced.
+        if self.prefix_failures.is_none() {
+            self.prefix_failures = Some(self.failures.saturating_sub(self.recent.len()));
+            let (_, local_marks) = self.local_holds(name);
+            for mark in marks.iter().filter(|m| m.reason == LOCAL_REASON) {
+                let matches = local_marks.iter().any(|local| {
+                    local.model_class == mark.model_class && local.resets_at == mark.resets_at
+                });
+                if matches {
+                    self.provisional.push(Change {
+                        before: mark.operator.as_deref().cloned(),
+                        after: Some(mark.clone()),
+                    });
+                }
+            }
+        }
+        for previous in std::mem::take(&mut self.provisional) {
+            if !previous.replace(marks, name, true) {
+                // That scope was changed outside this transaction (e.g. unblock).
+                // Its old responses count toward the streak but no longer own a hold.
+                for r in &mut self.recent {
+                    if let HistoryEntry::Response {
+                        class, superseded, ..
+                    } = r
+                    {
+                        if class.as_deref() == previous.class() {
+                            *superseded = true;
+                        }
+                    }
+                }
+            }
         }
     }
 
-    fn refusal(&mut self, response: Refusal, updates: &mut Vec<HorizonUpdate>) {
-        if response.at_ms() < self.last_success_ms {
+    fn local_holds(&self, name: &str) -> (usize, Vec<BadMark>) {
+        let mut failures = self.prefix_failures.unwrap_or_default();
+        let mut marks = Vec::new();
+        for entry in &self.recent {
+            if let Some(mark) = entry.local_mark(name, failures) {
+                marks.push(mark);
+            }
+            failures = entry.advance(failures);
+        }
+        (failures, marks)
+    }
+
+    fn insert(&mut self, entry: HistoryEntry) {
+        let at_ms = entry.at_ms();
+        let i = self.recent.partition_point(|e| e.at_ms() <= at_ms);
+        if matches!(entry, HistoryEntry::Success { .. }) {
+            self.last_success_ms = self.last_success_ms.max(at_ms);
+            // Consecutive successes are a single reset. Retain the earliest
+            // boundary for repricing and the latest time for stale evidence.
+            if matches!(self.recent[..i].last(), Some(HistoryEntry::Success { .. })) {
+                return;
+            }
+            if matches!(self.recent.get(i), Some(HistoryEntry::Success { .. })) {
+                self.recent[i] = entry;
+                return;
+            }
+        } else if at_ms < self.last_success_ms {
             return;
         }
-        let prefix = self.failures.saturating_sub(self.recent.len() as u8);
-        let index = self
+        self.recent.insert(i, entry);
+    }
+
+    fn prune(&mut self, now: u64) {
+        // Beyond the maximum hold, only the count can affect selection. Keep
+        // enough preceding refusals and intervening resets to reprice a late
+        // event at the edge of that window.
+        let expired = self
             .recent
-            .partition_point(|r| r.at_ms() <= response.at_ms());
-        self.recent.insert(index, response);
-        // Inserting earlier evidence changes the rank of every later response.
-        // Each keeps its own clock, jitter and model scope.
-        for (i, refusal) in self.recent.iter().enumerate().skip(index) {
-            if let Refusal::Response {
-                at_ms,
-                jitter,
-                class,
-                ..
-            } = refusal
-            {
-                updates.push(HorizonUpdate {
-                    kind: Classification::RateLimited,
-                    at_ms: *at_ms,
-                    until: (at_ms / 1000)
-                        .saturating_add(delay(prefix.saturating_add(i as u8), *jitter)),
-                    class: class.clone(),
-                    reason: LOCAL_REASON.to_string(),
-                });
-            }
+            .partition_point(|e| e.at_ms() / 1000 + 900 <= now);
+        let prefix = self.prefix_failures.get_or_insert(0);
+        for entry in self.recent.drain(..expired.saturating_sub(2 * HISTORY)) {
+            *prefix = entry.advance(*prefix);
         }
-        if self.recent.len() > HISTORY {
-            self.recent.remove(0);
-        }
-        self.failures = self.failures.saturating_add(1).min(2 * HISTORY as u8);
     }
 
     fn apply(
@@ -270,7 +393,7 @@ impl Streak {
         let origin = launch.map(|id| (id.to_owned(), line));
         match event {
             ZaiObservation::Success { .. } => {
-                self.success(at_ms);
+                self.insert(HistoryEntry::Success { success_ms: at_ms });
                 return true;
             }
             ZaiObservation::LogResponse {
@@ -287,13 +410,9 @@ impl Streak {
                 };
                 if !source.uses_zai_backoff("zai", *kind) {
                     if continuation {
-                        let before = self.recent.len();
-                        self.recent.retain(
-                            |r| !matches!(r, Refusal::Response { origin: id, .. } if *id == origin),
-                        );
-                        self.failures = self
-                            .failures
-                            .saturating_sub((before - self.recent.len()) as u8);
+                        self.recent.retain(|entry| {
+                            !matches!(entry, HistoryEntry::Response { origin: id, .. } if *id == origin)
+                        });
                     }
                     let scope = super::super::classify::mark_scope_class(*kind, evidence, class);
                     updates.push(HorizonUpdate {
@@ -313,15 +432,13 @@ impl Streak {
             ZaiObservation::Refusal { .. } => {}
         }
         if !continuation {
-            self.refusal(
-                Refusal::Response {
-                    at_ms,
-                    class: class.map(str::to_owned),
-                    jitter: jitter(),
-                    origin,
-                },
-                updates,
-            );
+            self.insert(HistoryEntry::Response {
+                at_ms,
+                class: class.map(str::to_owned),
+                jitter: jitter(),
+                origin,
+                superseded: false,
+            });
         }
         true
     }
@@ -342,7 +459,12 @@ fn observe(
     let _lock = lock_registered(root, "zai", name)?;
     let mut pool = read_pool_marks(root, "zai")?;
     let mut marks = std::mem::take(&mut pool.marks);
+    marks.retain(|m| m.name == name);
     let mut streak = read_state(root, pool)?.remove(name).unwrap_or_default();
+    let now = epoch_now();
+    let before = marks.clone();
+    streak.restore_independent(name, &mut marks);
+    streak.prune(now);
     let mut updates = Vec::new();
     let mut changed = false;
     for (line, event) in events {
@@ -351,9 +473,7 @@ fn observe(
     if !changed {
         return Ok(Vec::new());
     }
-    let now = epoch_now();
     let releases = read_releases(root, "zai").unwrap_or_default();
-    let before = marks.clone();
     let mut writes = Vec::new();
     for update in updates.into_iter().filter(|u| u.until > now) {
         writes.push((
@@ -370,33 +490,101 @@ fn observe(
                     observed_at: Some(update.at_ms / 1000),
                     operator: None,
                 },
+                now,
+                Evidence::Distinct,
             ),
         ));
     }
-    let changes = marks
-        .into_iter()
-        .filter(|m| m.name == name)
-        .filter_map(|after| {
-            let prior = before
-                .iter()
-                .find(|m| m.name == name && m.model_class == after.model_class);
-            (prior != Some(&after)).then(|| Change {
-                before: prior.cloned(),
-                after,
-            })
-        })
-        .collect();
-    let pending = Pending {
-        account: name.to_owned(),
-        streak,
-        changes,
+    // Compute the visible mark over independent holds. Keep the displaced
+    // value so a shorter correction restores the strongest other deadline.
+    let independent = marks.clone();
+    let (failures, local) = streak.local_holds(name);
+    streak.failures = failures;
+    for mark in local.into_iter().filter(|m| m.is_active_at(now)) {
+        writes.push((
+            Classification::RateLimited,
+            update_mark(&mut marks, &releases, mark, now, Evidence::Distinct),
+        ));
+    }
+    streak.provisional = changes(name, &independent, &marks);
+    let changes = changes(name, &before, &marks);
+    // Publish only final visible writes. Replaying the same provisional hold
+    // while composing another scope must not publish it a second time.
+    writes.retain(|(_, write)| {
+        matches!(write, MarkWrite::Written(m)
+        if changes.iter().any(|c| c.after.as_ref() == Some(m)))
+    });
+    commit(
+        root,
+        Pending {
+            account: name.to_owned(),
+            streak,
+            changes,
+        },
+    )?;
+    Ok(writes)
+}
+
+/// A provider-directed automatic write (e.g. from the proxy) may be hidden by
+/// a longer provisional hold today but outlive its corrected deadline tomorrow.
+pub(super) fn record_independent(
+    root: &Path,
+    marks: &mut Vec<BadMark>,
+    requested: &BadMark,
+    releases: &[Release],
+    now: u64,
+) -> Result<Option<MarkWrite>, String> {
+    let Some(mut accounts) = read_json::<Accounts>(&state_path(root))? else {
+        return Ok(None);
     };
+    let Some(mut streak) = accounts.remove(&requested.name) else {
+        return Ok(None);
+    };
+    let current = marks
+        .iter()
+        .find(|m| m.name == requested.name && m.model_class == requested.model_class);
+    let Some(layer) = streak
+        .provisional
+        .iter_mut()
+        .find(|c| c.after.is_some() && c.after.as_ref() == current)
+    else {
+        return Ok(None);
+    };
+    let result = update_mark(marks, releases, requested.clone(), now, Evidence::PossiblyRepeated);
+    let (MarkWrite::Written(visible) | MarkWrite::AlreadyCovered(visible)) = &result else {
+        return Ok(Some(result));
+    };
+    let mut independent = layer.before.clone().into_iter().collect();
+    update_mark(&mut independent, releases, requested.clone(), now, Evidence::PossiblyRepeated);
+    let baseline = independent.pop();
+    if layer.before != baseline || layer.after.as_ref() != Some(visible) {
+        layer.before = baseline;
+        let before = layer.after.replace(visible.clone());
+        let changes = (before != layer.after)
+            .then(|| Change {
+                before,
+                after: layer.after.clone(),
+            })
+            .into_iter()
+            .collect();
+        commit(
+            root,
+            Pending {
+                account: requested.name.clone(),
+                streak,
+                changes,
+            },
+        )?;
+    }
+    Ok(Some(result))
+}
+
+fn commit(root: &Path, pending: Pending) -> Result<(), String> {
     write_secret(
         &pending_path(root),
         &serde_json::to_string(&pending).map_err(|e| e.to_string())?,
     )?;
-    install(root, pending)?;
-    Ok(writes)
+    install(root, pending)
 }
 
 #[cfg(test)]

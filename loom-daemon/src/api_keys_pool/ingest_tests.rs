@@ -1193,6 +1193,137 @@ fn zai_appended_retry_after_is_anchored_to_the_original_response() {
 }
 
 #[test]
+fn zai_short_provider_correction_replaces_only_its_own_provisional_deadline() {
+    let clock = bad_marks::test_clock::pin(T0);
+    for (independent, arrived_first) in [(false, false), (true, true), (true, false)] {
+        clock.set(T0);
+        let tmp = zai_workspace();
+        let ingest = |log: &str| {
+            ingest_launch_log(tmp.path(), log, "", Some(1))
+                .unwrap()
+                .mark
+        };
+        let partial = zai_launch("partial", "opencode", "Error: rate limit reached");
+        let other =
+            zai_launch("independent", "opencode", "Error: rate limit reached\nRetry-After: 15");
+        if independent && arrived_first {
+            ingest(&other);
+        }
+        assert!((T0 + 24..=T0 + 36).contains(&ingest(&partial).unwrap().resets_at.unwrap()));
+        if independent && !arrived_first {
+            ingest(&other);
+        }
+        clock.set(T0 + 2);
+        let complete = format!("{partial}Retry-After: 5\n");
+        let deadline = T0 + if independent { 15 } else { 5 };
+        assert_eq!(ingest(&complete).unwrap().resets_at, Some(deadline));
+        clock.set(deadline);
+        assert!(ingest(&complete).is_none());
+    }
+
+    // The proxy's provider-directed writer also contributes an independent
+    // deadline, even when it is initially hidden by the local one.
+    clock.set(T0);
+    let tmp = zai_workspace();
+    let partial = zai_launch("proxied-peer", "opencode", "Error: rate limit reached");
+    ingest_launch_log(tmp.path(), &partial, "", Some(1)).unwrap();
+    bad_marks::escalate_bad_until_for_class(
+        &pool_root(tmp.path()),
+        "zai",
+        "alpha",
+        "provider Retry-After",
+        T0 + 15,
+        Some("glm-5"),
+        T0,
+    )
+    .unwrap();
+    let corrected = ingest_launch_log(tmp.path(), &format!("{partial}Retry-After: 5"), "", Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert_eq!(corrected.resets_at, Some(T0 + 15));
+
+    // A header can first arrive after its own deadline but while the local
+    // provisional hold is still active.
+    clock.set(T0);
+    let tmp = zai_workspace();
+    let partial = zai_launch("expired", "opencode", "Error: rate limit reached");
+    ingest_launch_log(tmp.path(), &partial, "", Some(1)).unwrap();
+    clock.set(T0 + 10);
+    assert!(ingest_launch_log(tmp.path(), &format!("{partial}Retry-After: 5"), "", Some(1))
+        .unwrap()
+        .mark
+        .is_none());
+}
+
+#[test]
+fn zai_provider_correction_recognizes_a_provisional_mark_from_the_earlier_sidecar() {
+    let _clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let partial = zai_launch("legacy", "opencode", "Error: rate limit reached");
+    let ingest = |log: &str| {
+        ingest_launch_log(tmp.path(), log, "", Some(1))
+            .unwrap()
+            .mark
+            .unwrap()
+    };
+    let first = ingest(&partial);
+    assert!((T0 + 24..=T0 + 36).contains(&first.resets_at.unwrap()));
+
+    // The reviewed writer stored the rank, original jitter and cursor, without
+    // the independent mark or a count for the discarded prefix.
+    let path = pool_root(tmp.path()).join("zai/.bad_accounts.backoff.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let streak = state["alpha"].as_object_mut().unwrap();
+    streak.remove("provisional").unwrap();
+    streak.remove("prefix_failures").unwrap();
+    std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    assert_eq!(ingest(&format!("{partial}Retry-After: 5")).resets_at, Some(T0 + 5));
+}
+
+#[test]
+fn zai_delayed_success_reprices_the_later_models_existing_mark() {
+    let _clock = bad_marks::test_clock::pin(T0 + 10);
+    for later_success_seen in [false, true] {
+        let tmp = zai_workspace();
+        let later = zai_launch("later", "opencode", "Error: rate limit reached")
+            .replace("glm-5", "model-b");
+        let ingest = |log: &str, at| {
+            ingest_launch_log_since(tmp.path(), log, "", Some(1), Some(at))
+                .unwrap()
+                .mark
+                .unwrap()
+        };
+        ingest(&zai_launch("before", "opencode", "Error: rate limit reached"), T0);
+        let second = ingest(&later, T0 + 2);
+        let second_delay = second.resets_at.unwrap() - (T0 + 2);
+        assert!((48..=72).contains(&second_delay));
+        let success = |id| {
+            zai_launch(id, "opencode", r#"{"type":"text","part":{"text":"OK"}}"#)
+                .replace("glm-5", "model-c")
+        };
+        if later_success_seen {
+            assert!(ingest_launch_log_since(
+                tmp.path(),
+                &success("newer"),
+                "",
+                Some(0),
+                Some(T0 + 5)
+            )
+            .is_none());
+        }
+        assert!(ingest_launch_log_since(tmp.path(), &success("late"), "", Some(0), Some(T0 + 1))
+            .is_none());
+        let repriced = ingest(&later, T0 + 10);
+        assert_eq!(repriced.resets_at, Some(T0 + 2 + second_delay / 2));
+        assert_eq!(repriced.model_class.as_deref(), Some("model-b"));
+        assert_eq!(repriced.observed_at, Some(T0 + 2));
+    }
+}
+
+#[test]
 fn zai_pi_completed_assistant_response_resets_the_key() {
     let clock = bad_marks::test_clock::pin(T0);
     let tmp = zai_workspace();
