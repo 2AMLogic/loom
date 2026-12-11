@@ -5683,14 +5683,12 @@ dq_subst_span_text() {
 #   a "b
 #   EOF
 #   echo hi # ; cp /tmp/a "<main>/b"
-# bash starts every heredoc body on the physical line after the one holding
-# the `<<` operator (measured on bash 5.2.21: also after a line ending in
-# `|`, `&&`, `||`, `&`, `;`, `then`, `(` or an open `$(`), unless that
-# newline is escaped -- inside a quote, or after a backslash. So a `<<` the
-# walker meets UNQUOTED is now resolved by heredoc_delim_at() (the one
-# delimiter grammar every heredoc masker in this file shares). At the end of
-# that line, while still unquoted and not continued, the heredocs it opened
-# are located by heredoc_bodies_end(); when all of them close, the walker's
+# bash queues heredocs until the next shell newline (including after
+# `|`, `&&`, `||`, `&`, `;`, `then`, `(` or an open `$(`). A newline
+# inside a quoted word or after a continuation backslash keeps the queue
+# open. The walker resolves an unquoted `<<` with heredoc_delim_at(), the
+# delimiter grammar the heredoc maskers share. At the shell newline it locates
+# the queued bodies with heredoc_bodies_end(). When all of them close, the walker's
 # quote state is reset to unquoted at the start of the last delimiter line.
 # The body itself is walked exactly as before (a `#` comment line in an
 # interpreter-fed body is still stripped, so nothing new asks), and a `<<`
@@ -5709,9 +5707,7 @@ dq_subst_span_text() {
 # NOT CHANGED HERE. A `<<` met INSIDE a double-quoted span is never an
 # opener for this walker, although bash does open a heredoc for the one in
 # `--body "$(cat <<'EOF' ... EOF)"`, inside the substitution: that body is
-# still threaded, quote for quote (#16981). An opener line that ends inside
-# a quote, or after a backslash, is not a complete line, so the body does not
-# start on the next one and the walker keeps threading there too.
+# still threaded, quote for quote (#16981).
 #
 # mask_comment() walks the string tracking quote state exactly like
 # mask_gt()/strip_target_quoting()/mark_expandable_dollars() elsewhere in
@@ -5781,8 +5777,6 @@ dq_subst_span_text() {
 #     there. Under-stripping: the text stays visible to every scan.
 #   * a backtick is an ordinary byte, so a `#` inside an unquoted `...`
 #     body is read as outer text (#16862).
-#   * a heredoc body is walked as shell code, so a quote in it can leave
-#     the walker unquoted at a `#` in a later argument (#16910).
 # mask_catastrophic_comment_lines(), the catastrophic tier's own whole-line
 # masker further down, has no escape modelling at all and is untouched: a
 # `#` line glued on by a line continuation is live shell text that pass
@@ -5793,8 +5787,8 @@ dq_subst_span_text() {
 # =============================================================================
 _MASKCOMMENT_AWK='
 # HEREDOC BODIES (#16910 -- see the header above this awk source). Given the
-# hdn > 0 heredoc delimiters hdd[1..hdn] opened, left to right, on ONE
-# physical line whose heredoc bodies would start at line `from`: the index of
+# hdn > 0 heredoc delimiters hdd[1..hdn] queued in source order, with the
+# first body starting at physical line `from`: the index of
 # the LAST delimiter line, or 0 when any of them never closes. bash reads the
 # bodies one after another, each ending at the first line equal to its
 # delimiter, so this is the line after which the outer shell parses again.
@@ -5830,7 +5824,7 @@ function heredoc_bodies_end(lines, nl, from, hdd, hddash, hdq, hdn,   k, j, jj, 
 # a body line `END` would then close the body early. Require the COMPLETE
 # delimiter word (the closing quote when quoted, then a blank, end of line or a
 # shell metacharacter). The arithmetic / escape / unparsed-opener contexts are
-# tracked by mask_comment() itself (adepth, bdepth, bs_odd(), poison).
+# tracked by mask_comment() itself.
 function heredoc_opener_ok(line, p, hd,   start, c, q, e, SQ, DQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
@@ -5850,15 +5844,6 @@ function heredoc_opener_ok(line, p, hd,   start, c, q, e, SQ, DQ) {
     if (c != "" && c !~ /[ \t;&|<>()]/) return 0
     return 1
 }
-# True when the delimiter word of the `<<` at line[p] is quoted (`'"'"'E'"'"'`,
-# `"E"`, `\E`): bash then reads the body raw, with no backslash-newline joining.
-function heredoc_quoted(line, p,   start, c) {
-    start = p + 2
-    if (substr(line, start, 1) == "-") start++
-    while (substr(line, start, 1) == " " || substr(line, start, 1) == "\t") start++
-    c = substr(line, start, 1)
-    return (c == sprintf("%c", 39) || c == sprintf("%c", 34) || c == "\\")
-}
 # True when the byte at s[i] is preceded by an ODD run of backslashes, i.e.
 # bash treats it as escaped (`\<<EOF` is a literal `<` and a redirection from a
 # file named EOF; a backslash-newline is a continuation, `\\` + newline is not).
@@ -5867,9 +5852,21 @@ function bs_odd(s, i,   k) {
     while (i - 1 - k >= 1 && substr(s, i - 1 - k, 1) == "\\") k++
     return k % 2
 }
+# A named array subscript can span physical lines. In a parameter expansion
+# the name follows `${`, optionally with ! or #. An indexed assignment starts
+# with the name where an assignment word is accepted. A literal argument
+# such as `printf %s word[` must not carry bracket depth into another command.
+function named_subscript_at(s, i, assign_start,   p) {
+    p = i
+    while (p > 1 && substr(s, p - 1, 1) ~ /[[:alnum:]_]/) p--
+    if (p == i || substr(s, p, 1) !~ /[[:alpha:]_]/) return 0
+    if (p == assign_start) return 1
+    if (p > 1 && substr(s, p - 1, 1) ~ /[!#]/) p--
+    return p > 2 && substr(s, p - 2, 2) == "${" && !bs_odd(s, p - 2)
+}
 function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
                       lines, nl, lstart, ln, k, hd, hdn, hdd, hddash, hdq, inbody, bend,
-                      adepth, bdepth, poison) {
+                      adepth, bdepth, subdepth, array_parens, assign_start, word, poison) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     out = ""
@@ -5879,35 +5876,32 @@ function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
     prev = ""    # the byte before the next one, for the start-of-line/whitespace test
     # HEREDOC BODIES (#16910): lstart[k] is where physical line k begins, so
     # the walker always knows which line it is on. hdd/hddash are the
-    # heredocs opened so far on that line (hdn of them); inbody is 1 from the
+    # heredocs queued up to the next shell newline; inbody is 1 from the
     # start of their bodies until the walker reaches line `bend`.
-    nl = split(s, lines, "\n")
-    lstart[1] = 1
-    for (k = 2; k <= nl; k++) lstart[k] = lstart[k - 1] + length(lines[k - 1]) + 1
+    if (index(s, "<<")) {
+        nl = split(s, lines, "\n")
+        lstart[1] = 1
+        for (k = 2; k <= nl; k++) lstart[k] = lstart[k - 1] + length(lines[k - 1]) + 1
+    }
     ln = 1
     hdn = 0
     inbody = 0
     # Arithmetic and subscript context (Judge round 2): adepth is the unquoted
     # paren depth inside an open `((` / `$((` (0 = not in arithmetic); bdepth
-    # the unquoted `[` depth. A `<<` met inside either is a shift, not an
-    # opener. poison is set by a `<<` on the current line that looks like a
-    # redirection but was NOT recorded (unparsed delimiter word): this line
-    # is not given a body search at all, since a later opener on the same line
-    # would be scanned from the wrong place. Every refusal means "no reset" =
-    # the pre-#16910 walk, never an early reset.
+    # the unquoted `[` depth on the current line. subdepth counts brackets
+    # inside an array subscript that can cross a newline. An unsupported
+    # delimiter (poison) invalidates the whole pending group, since its
+    # remaining bodies cannot be located independently.
     adepth = 0
     bdepth = 0
+    subdepth = 0
+    assign_start = 1
     poison = 0
     while (i <= n) {
         if (ln < nl && i == lstart[ln + 1]) {
-            # A new physical line starts here. Openers belong to one line
-            # only: any left over (their line ended inside a quote) are
-            # dropped, and the walker leaves a body at the last delimiter.
             ln++
-            hdn = 0
-            poison = 0
-            bdepth = 0
-            if (inbody && ln == bend) { mode = 0; inbody = 0; adepth = 0 }
+            bdepth = subdepth
+            if (inbody && ln == bend) { mode = 0; inbody = 0 }
         }
         c = substr(s, i, 1)
         # BACKSLASH ESCAPE (#16892 -- see the header above this awk source).
@@ -5924,25 +5918,29 @@ function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
             nx = substr(s, i + 1, 1)
             out = out c nx
             if (nx != "\n") prev = c
+            else if (assign_start == i) assign_start = i + 2
             i += 2
             continue
         }
-        if (mode == 0) {
-            if (c == SQ) { mode = 1; out = out c; prev = c; i++; continue }
-            if (c == DQ) { mode = 2; out = out c; prev = c; i++; continue }
+        if (mode != 0) {
+            if ((mode == 1 && c == SQ) || (mode == 2 && c == DQ)) mode = 0
+        } else if (c == SQ) {
+            mode = 1
+        } else if (c == DQ) {
+            mode = 2
+        } else if (c == "#" && (prev == "" || prev == "\n" || prev == " " || prev == "\t")) {
+            while (i <= n && substr(s, i, 1) != "\n") i++
+            continue
+        } else if (nl && !inbody) {
             if (c == "<" && substr(s, i + 1, 1) == "<") {
-                # Both bytes are emitted whatever this is. Unquoted, outside
-                # a body, and shaped like a heredoc (`<<<` and a digit
-                # operand are not: heredoc_delim_at()), it is remembered
-                # until the end of its line.
-                if (!inbody && !bs_odd(s, i) && substr(s, i + 2, 1) != "<" &&
-                    adepth == 0 && bdepth == 0) {
+                # Only queue complete delimiter words outside arithmetic.
+                if (substr(s, i + 2, 1) != "<" && adepth == 0 && bdepth == 0) {
                     if ((hd = heredoc_delim_at(lines[ln], i - lstart[ln] + 1)) != "" &&
                         heredoc_opener_ok(lines[ln], i - lstart[ln] + 1, hd)) {
                         hdn++
                         hdd[hdn] = hd
                         hddash[hdn] = (substr(lines[ln], i - lstart[ln] + 3, 1) == "-")
-                        hdq[hdn] = heredoc_quoted(lines[ln], i - lstart[ln] + 1)
+                        hdq[hdn] = HEREDOC_DELIM_QUOTED
                     } else {
                         poison = 1
                     }
@@ -5952,45 +5950,43 @@ function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
                 i += 2
                 continue
             }
-            if (c == "#" && (prev == "" || prev == "\n" || prev == " " || prev == "\t")) {
-                while (i <= n && substr(s, i, 1) != "\n") i++
-                continue
-            }
             if (c == "(") {
+                if (array_parens || prev == "=") array_parens++
                 if (adepth > 0) adepth++
                 else if (prev == "(") adepth = 2
             } else if (c == ")") {
+                if (array_parens > 0) array_parens--
                 if (adepth > 0) adepth--
             } else if (c == "[") {
                 bdepth++
+                if (subdepth || named_subscript_at(s, i, assign_start) ||
+                    (array_parens == 1 && prev ~ /[( \t\n]/)) subdepth++
             } else if (c == "]") {
                 if (bdepth > 0) bdepth--
+                if (subdepth > 0) subdepth--
             }
-            if (c == "\n" && hdn > 0 && !poison && !bs_odd(s, i)) {
-                # The line ends unquoted and not continued, so the heredocs it
-                # opened take the next line as their body. Once all of them
-                # are known to close, whatever their quotes do to the quote
-                # state is undone at the last delimiter line.
-                bend = heredoc_bodies_end(lines, nl, ln + 1, hdd, hddash, hdq, hdn)
-                if (bend > 0) inbody = 1
+            if (c == "\n" && !subdepth && !adepth) {
+                # Escaped newlines were consumed as pairs above. A newline we
+                # actually visit here terminates even a backslash-ended comment.
+                if (hdn && !poison) {
+                    bend = heredoc_bodies_end(lines, nl, ln + 1, hdd, hddash, hdq, hdn)
+                    inbody = (bend > 0)
+                }
                 hdn = 0
+                poison = 0
             }
-            out = out c
-            prev = c
-            i++
-            continue
+            if (!subdepth) {
+                # Track where a named assignment can start. At the top level
+                # of a compound assignment the indexed word starts with [.
+                if (c ~ /[\n;&|(]/) assign_start = (array_parens == 1 ? 0 : i + 1)
+                else if (assign_start && c ~ /[ \t]/) {
+                    word = substr(s, assign_start, i - assign_start)
+                    if (word == "" || word ~ /^[[:alpha:]_][[:alnum:]_]*(\[.*\])?\+?=/ ||
+                        word ~ /^(if|then|elif|else|while|until|do|!|\{)$/) assign_start = i + 1
+                    else assign_start = 0
+                }
+            }
         }
-        if (mode == 1) {
-            # Single-quoted: only the matching quote ends the span; a `#`
-            # here is always literal data, never a comment start.
-            if (c == SQ) mode = 0
-            out = out c
-            prev = c
-            i++
-            continue
-        }
-        # mode == 2 (double-quoted): only the matching quote ends the span.
-        if (c == DQ) mode = 0
         out = out c
         prev = c
         i++

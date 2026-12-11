@@ -1345,6 +1345,71 @@ second "body
 EOF
 printf '"'"'done\n'"'"' # ; git push --force origin feature/example'
 
+# Bash queues both redirections before reading either body. B in the first
+# body is ordinary text, even when the redirections span two physical lines.
+c16910_second='<<"B"
+"
+B
+"
+A
+text
+B
+echo done # ; cp /tmp/src @MAIN@/b'
+c16910_allow "two heredocs on one line ignore the second delimiter inside the first body" \
+    'cat <<"A" '"$c16910_second"
+c16910_allow "two heredocs separated by a continued newline keep their body order" \
+    'cat <<"A" \
+    '"$c16910_second"
+c16910_allow "two heredocs separated by a multiline quoted argument keep their body order" \
+    '<<"A" NOTE="first
+last" cat '"$c16910_second"
+c16910_allow "an unsupported first delimiter invalidates the whole continued group" \
+    'cat <<"A-B" \
+    <<"B"
+"
+B
+"
+A-B
+text
+B
+echo done # ; cp /tmp/src @MAIN@/b'
+
+# The shift operand also occurs in a quoted argument. It must have no
+# bearing on where that argument ends or where its trailing comment starts.
+c16910_array_tail='
+printf "%s\n" "first line
+width
+last line" # ; git reset --hard'
+c16910_allow "a shift in a multiline array expansion leaves a trailing comment inert" \
+    'arr=(a b c); width=1
+: ${arr[1
+    << width ]}'"$c16910_array_tail"
+c16910_allow "a shift in a multiline array assignment leaves a trailing comment inert" \
+    'width=1
+arr[1
+    << width ]=c'"$c16910_array_tail"
+c16910_allow "a shift in a multiline compound array assignment leaves a trailing comment inert" \
+    'width=1
+arr=([1
+    << width ]=c)'"$c16910_array_tail"
+
+# Only a backslash in shell text can continue the opener. A literal open
+# bracket in an earlier printf argument likewise has no effect on this cat.
+c16910_body='
+one "quote
+END
+echo done # ; cp /tmp/src @MAIN@/b'
+c16910_allow "a comment on the opener line permits the heredoc body to start" \
+    'cat <<END # note'"$c16910_body"
+c16910_allow "a trailing backslash in an opener-line comment permits the body to start" \
+    'cat <<END # note \'"$c16910_body"
+c16910_allow "a literal unmatched bracket in a previous command permits the body to start" \
+    'printf "%s\n" word[
+cat <<END'"$c16910_body"
+c16910_allow "a literal bracket before a continuation permits a heredoc on the next line" \
+    'printf "%s\n" word[ \
+    <<END'"$c16910_body"
+
 rm -rf "$C16910_MAIN"
 
 echo ""
