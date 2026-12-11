@@ -40,11 +40,15 @@ struct WatchedLogs {
     // encounter an unobserved response between any two of these positions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     settled: BTreeMap<String, Vec<usize>>,
+    // First observation times for responses whose outcome is left to exit
+    // ingest. Recording their time must not advance either response cursor.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    deferred_at: BTreeMap<String, BTreeMap<usize, u64>>,
 }
 
 impl WatchedLogs {
     fn is_empty(&self) -> bool {
-        self.cursors.is_empty()
+        self.cursors.is_empty() && self.deferred_at.is_empty()
     }
 }
 
@@ -150,6 +154,9 @@ pub(crate) enum ZaiResponse {
 #[derive(Clone)]
 pub(crate) enum ZaiObservation {
     Response(ZaiResponse),
+    LogSeen {
+        at_ms: u64,
+    },
     LogResponse {
         observation: RefusalObservation,
         at_ms: u64,
@@ -626,6 +633,31 @@ impl Streak {
         jitter: &impl Fn() -> i32,
         updates: &mut Vec<HorizonUpdate>,
     ) -> bool {
+        if let ZaiObservation::LogSeen { at_ms } = event {
+            let Some(id) = launch else {
+                return false;
+            };
+            if self.cursors.get(id).is_some_and(|c| line <= c.line())
+                || self
+                    .watched
+                    .cursors
+                    .get(id)
+                    .is_some_and(|c| line == c.line())
+                || self
+                    .watched
+                    .settled
+                    .get(id)
+                    .is_some_and(|lines| lines.binary_search(&line).is_ok())
+            {
+                return false;
+            }
+            let times = self.watched.deferred_at.entry(id.to_owned()).or_default();
+            if let std::collections::btree_map::Entry::Vacant(position) = times.entry(line) {
+                position.insert(*at_ms);
+                return true;
+            }
+            return false;
+        }
         let (mut at_ms, end) = match event {
             ZaiObservation::Response(
                 ZaiResponse::Success { at_ms }
@@ -635,6 +667,7 @@ impl Streak {
             ZaiObservation::LogResponse {
                 at_ms, evidence, ..
             } => (*at_ms, evidence.len()),
+            ZaiObservation::LogSeen { .. } => unreachable!(),
         };
         let mut continuation = false;
         let mut previous_hold = None;
@@ -661,6 +694,14 @@ impl Streak {
             (&mut self.cursors, &mut self.log_holds)
         };
         if let Some(id) = launch {
+            if let Some(original) = self
+                .watched
+                .deferred_at
+                .get(id)
+                .and_then(|times| times.get(&line))
+            {
+                at_ms = *original;
+            }
             match cursors.get(id) {
                 Some(Cursor::Legacy(last)) if line <= *last => return false,
                 Some(Cursor::Response {
@@ -689,6 +730,16 @@ impl Streak {
                 }
             }
             cursors.insert(id.to_owned(), Cursor::Response { line, end, at_ms });
+            if let Some(times) = self.watched.deferred_at.get_mut(id) {
+                if watched {
+                    times.remove(&line);
+                } else {
+                    times.retain(|&position, _| position > line);
+                }
+                if times.is_empty() {
+                    self.watched.deferred_at.remove(id);
+                }
+            }
         }
         let origin = launch.map(|id| (id.to_owned(), line));
         match event {
@@ -761,6 +812,7 @@ impl Streak {
                 }
             }
             ZaiObservation::Response(ZaiResponse::Refusal { .. }) => {}
+            ZaiObservation::LogSeen { .. } => unreachable!(),
         }
         if !continuation {
             self.insert(HistoryEntry::Response {

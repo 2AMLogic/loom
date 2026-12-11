@@ -89,7 +89,6 @@ pub struct LiveWatch {
     /// `(dev, inode)` of the log as last read, so a replacement at least as
     /// long as the old file is still noticed. `None` off unix.
     file_id: Option<(u64, u64)>,
-    lines: usize,
     in_region: bool,
     saw_dispatch_header: bool,
     dispatch_ended: bool,
@@ -158,15 +157,13 @@ impl LiveWatch {
     }
 
     fn feed_bytes(&mut self, appended: &[u8]) {
-        let now = super::bad_marks::epoch_now_ms();
         for part in appended.split_inclusive(|&b| b == b'\n') {
             if self.dispatch_ended {
                 break;
             }
             let complete = part.ends_with(b"\n");
             if complete && self.partial.is_empty() && !self.discarding_line {
-                self.lines += 1;
-                self.feed_line(&String::from_utf8_lossy(part), now);
+                self.feed_line(&String::from_utf8_lossy(part));
                 continue;
             }
             if self.partial.len() + part.len() > MAX_PARTIAL_LINE {
@@ -178,12 +175,11 @@ impl LiveWatch {
             }
             if complete {
                 let mut line = std::mem::take(&mut self.partial);
-                self.lines += 1;
                 if std::mem::take(&mut self.discarding_line) {
                     // Preserve the record index for exit replay.
-                    self.feed_line("\n", now);
+                    self.feed_line("\n");
                 } else {
-                    self.feed_line(&String::from_utf8_lossy(&line), now);
+                    self.feed_line(&String::from_utf8_lossy(&line));
                 }
                 line.clear();
                 self.partial = line;
@@ -191,7 +187,7 @@ impl LiveWatch {
         }
     }
 
-    fn feed_line(&mut self, line: &str, now: u64) {
+    fn feed_line(&mut self, line: &str) {
         if line.starts_with(crate::sweep_registry::DISPATCH_HEADER_MARKER) {
             if self.saw_dispatch_header && self.in_region && !self.anchor.is_empty() {
                 self.dispatch_ended = true;
@@ -220,23 +216,14 @@ impl LiveWatch {
                     && record.is_pool_selected()
                     && record.account.is_some()
                 {
-                    self.zai = Some(ZaiLiveLog::new(
-                        body.to_owned(),
-                        self.lines,
-                        record.credential_proxied,
-                    ));
+                    self.zai = Some(ZaiLiveLog::new(body.to_owned(), record.credential_proxied));
                 }
                 self.record = Some(record);
             }
             return;
         }
         if let (Some(zai), Some(record)) = (&mut self.zai, &self.record) {
-            zai.push_line(record, line, now);
-            if super::classify::classify_launch_region(line, 1)
-                == Some(Classification::CredentialFailure)
-            {
-                self.credential_failure = true;
-            }
+            zai.push_line(record, line);
             return;
         }
         let provider = provider_lines(line);
@@ -272,17 +259,9 @@ impl LiveWatch {
     }
 
     pub(crate) fn take_zai_evidence(&mut self) -> Option<ZaiLiveEvidence> {
-        self.zai.as_mut()?.take_evidence(
-            self.record.as_ref()?,
-            &self.anchor,
-            self.credential_failure,
-        )
-    }
-
-    pub(crate) fn zai_log(&self, meta: &std::fs::Metadata) -> Option<&ZaiLiveLog> {
         self.zai
-            .as_ref()
-            .filter(|_| file_identity(meta) == self.file_id && meta.len() >= self.offset)
+            .as_mut()?
+            .take_evidence(self.record.as_ref()?, &self.anchor)
     }
 
     fn decision(&mut self) -> Option<LiveExhaustion> {

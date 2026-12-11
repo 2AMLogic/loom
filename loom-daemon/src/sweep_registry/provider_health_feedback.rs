@@ -60,23 +60,17 @@ fn api_key_dispatch_region<'a>(
     contents: &'a [u8],
     sweep_id: &str,
     anchor: &str,
-) -> Option<(std::borrow::Cow<'a, str>, usize)> {
+) -> Option<std::borrow::Cow<'a, str>> {
     use crate::step_dispatch::outcome_ledger::{dispatch_bounds, MissingSection};
-    let (text, prefix) = match dispatch_bounds(contents, sweep_id) {
-        Ok(range) => (String::from_utf8_lossy(&contents[range.clone()]), &contents[..range.start]),
-        Err(MissingSection::Absent) => return None,
+    match dispatch_bounds(contents, sweep_id) {
+        Ok(range) => Some(String::from_utf8_lossy(&contents[range])),
+        Err(MissingSection::Absent) => None,
         Err(MissingSection::Headerless) => {
             let text = String::from_utf8_lossy(contents);
             let region = ingest::region_after(&text, anchor)?;
-            let lines = text[..text.len() - region.len()]
-                .bytes()
-                .filter(|&b| b == b'\n')
-                .count();
-            return Some((std::borrow::Cow::Owned(region.to_owned()), lines));
+            Some(std::borrow::Cow::Owned(region.to_owned()))
         }
-    };
-    let lines = prefix.iter().filter(|&&b| b == b'\n').count();
-    Some((text, lines))
+    }
 }
 
 /// The Codex validate-then-write core both dispatch surfaces share — the
@@ -265,21 +259,15 @@ impl SweepRegistry {
             return;
         }
         let anchor = format!("sweep_id={sweep_id}");
-        let Some((region, first_line)) = api_key_dispatch_region(&contents, sweep_id, &anchor)
-        else {
+        let Some(region) = api_key_dispatch_region(&contents, sweep_id, &anchor) else {
             return;
         };
-        let watched = live.as_ref().and_then(|live| {
-            let meta = log.metadata().ok()?;
-            Some((live.watch.zai_log(&meta)?, first_line))
-        });
-        let Some(feedback) = ingest::ingest_dispatch(
+        let Some(feedback) = ingest::ingest_launch_region(
             &self.config.workspace_root,
             &region,
             &anchor,
             exit_code,
             live.as_ref().and_then(|live| live.evidence_at),
-            watched,
         ) else {
             return;
         };

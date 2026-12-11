@@ -1078,6 +1078,66 @@ fn zai_exit_does_not_restart_a_rate_limit_seen_before_a_live_exhaustion() {
 }
 
 #[test]
+fn zai_live_and_exit_ignore_quota_text_in_partial_and_complete_http_success() {
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _clock = crate::api_keys_pool::bad_marks::test_clock::pin(WATCHED_AT);
+    let dir = tempdir().unwrap();
+    let (registry, pool, sweep_id) = live_native_sweep(dir.path(), 16600, "zai");
+    for appended in [
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+        concat!(
+            "data: ",
+            r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"Weekly/Monthly Limit Exhausted."}}]}"#,
+            "\r\n\r\n"
+        ),
+        concat!(
+            "data: ",
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            "\r\n\r\ndata: [DONE]\r\n\r\n"
+        ),
+    ] {
+        append_to_log(&registry, &sweep_id, appended);
+        registry.watch_in_run_exhaustion(&sweep_id);
+        assert_eq!(zai_deadline(&pool, "other-model"), None);
+    }
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    assert_eq!(zai_deadline(&pool, "other-model"), None);
+}
+
+#[test]
+fn zai_restarted_watch_preserves_deferred_deadlines_and_dates_new_responses() {
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clock = crate::api_keys_pool::bad_marks::test_clock::pin(WATCHED_AT);
+    const RATE_LIMIT: &str =
+        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\n\r\n";
+    for poll_after_restart in [false, true] {
+        clock.set(WATCHED_AT);
+        let dir = tempdir().unwrap();
+        let (registry, pool, sweep_id) =
+            watch_zai_exhaustion(dir.path(), RATE_LIMIT, WEEKLY_TRAILER);
+        assert_eq!(zai_deadline(&pool, "other-model"), Some(WATCHED_AT + 120));
+        drop(forget_in_run_watch(&sweep_id));
+
+        clock.set(WATCHED_AT + 300);
+        if poll_after_restart {
+            registry.watch_in_run_exhaustion(&sweep_id);
+        }
+        registry.apply_provider_health_feedback(&sweep_id, Some(1));
+        assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), None);
+        assert_eq!(zai_deadline(&pool, "other-model"), None);
+
+        clock.set(WATCHED_AT + 310);
+        append_to_log(&registry, &sweep_id, RATE_LIMIT);
+        registry.apply_provider_health_feedback(&sweep_id, Some(1));
+        assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), Some(WATCHED_AT + 370));
+    }
+}
+
+#[test]
 fn zai_live_watch_ignores_bytes_and_refusals_outside_its_dispatch() {
     let _serial = LIVE_WATCH_TESTS
         .lock()
