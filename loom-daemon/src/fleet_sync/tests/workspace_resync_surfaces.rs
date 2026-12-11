@@ -156,3 +156,114 @@ fn a_repo_with_symlinked_claude_commands_and_skills_resyncs_once() {
     assert_eq!(only(&host.pass()).state, WState::W0);
     assert_eq!(fx.origin_commits(), commits + 1);
 }
+
+#[test]
+fn fleet_resync_creates_absent_agents_hooks_once() {
+    let fx = Fixture::new(CURRENT);
+    let defaults = fx.tmp.path().canonicalize().unwrap().join("defaults-new");
+    write(&defaults.join("hooks/guard-agy-bridge.sh"), "#!/usr/bin/env bash\n");
+    let payload = payload_from(&defaults);
+
+    fx.push_from_seed("install release with bridge but no .agents/hooks.json", |seed| {
+        let outcome = resync_workspace_with(&payload, seed).unwrap();
+        assert!(matches!(outcome, ResyncOutcome::Applied { .. }), "{outcome:?}");
+        assert!(seed.join(".agents/hooks.json").is_file());
+        fs::remove_file(seed.join(".agents/hooks.json")).unwrap();
+        write(&seed.join(INSTALL_METADATA_PATH), &metadata(CURRENT.version, CURRENT.requires));
+    });
+    let commits = fx.origin_commits();
+
+    let host = Host::running(&fx, "host-a", RUNNING, defaults);
+    let pass = host.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W0, "{report:?}");
+    assert_eq!(fx.origin_commits(), commits + 1);
+    let created: serde_json::Value =
+        serde_json::from_str(&fx.origin_file(".agents/hooks.json")).unwrap();
+    assert_eq!(
+        created["loom-guards"]["PreToolUse"][0]["hooks"][0]["command"],
+        "../.loom/hooks/guard-agy-bridge.sh"
+    );
+    assert_eq!(
+        created["loom-guards"]["Stop"][0]["command"],
+        "../.loom/hooks/guard-agy-bridge.sh"
+    );
+    assert!(!fx
+        .origin_file(INSTALL_METADATA_PATH)
+        .contains(".agents/hooks.json"));
+
+    host.advance(INTERVAL);
+    assert_eq!(only(&host.pass()).state, WState::W0);
+    assert_eq!(fx.origin_commits(), commits + 1);
+}
+
+#[test]
+fn fleet_resync_merges_agents_hooks_preserving_sibling_bundle() {
+    let fx = Fixture::new(CURRENT);
+    let defaults = fx.tmp.path().canonicalize().unwrap().join("defaults-new");
+    write(&defaults.join("hooks/guard-agy-bridge.sh"), "#!/usr/bin/env bash\n");
+    let payload = payload_from(&defaults);
+
+    fx.push_from_seed("install release with sibling-only .agents/hooks.json", |seed| {
+        let outcome = resync_workspace_with(&payload, seed).unwrap();
+        assert!(matches!(outcome, ResyncOutcome::Applied { .. }), "{outcome:?}");
+        write(
+            &seed.join(".agents/hooks.json"),
+            "{\"repo-skills-handoff\":{\"Stop\":[{\"type\":\"command\",\"command\":\"./handoff.sh\"}]}}\n",
+        );
+        write(&seed.join(INSTALL_METADATA_PATH), &metadata(CURRENT.version, CURRENT.requires));
+    });
+    let commits = fx.origin_commits();
+
+    let host = Host::running(&fx, "host-a", RUNNING, defaults);
+    let pass = host.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W0, "{report:?}");
+    assert_eq!(fx.origin_commits(), commits + 1);
+    let merged: serde_json::Value =
+        serde_json::from_str(&fx.origin_file(".agents/hooks.json")).unwrap();
+    assert_eq!(merged["repo-skills-handoff"]["Stop"][0]["command"], "./handoff.sh");
+    assert_eq!(
+        merged["loom-guards"]["PreToolUse"][0]["hooks"][0]["command"],
+        "../.loom/hooks/guard-agy-bridge.sh"
+    );
+    assert!(!fx
+        .origin_file(INSTALL_METADATA_PATH)
+        .contains(".agents/hooks.json"));
+
+    host.advance(INTERVAL);
+    assert_eq!(only(&host.pass()).state, WState::W0);
+    assert_eq!(fx.origin_commits(), commits + 1);
+}
+
+#[test]
+fn fleet_resync_leaves_gitignored_agents_hooks_untouched() {
+    let fx = Fixture::new(CURRENT);
+    let defaults = fx.tmp.path().canonicalize().unwrap().join("defaults-new");
+    write(&defaults.join("hooks/guard-agy-bridge.sh"), "#!/usr/bin/env bash\n");
+    let payload = payload_from(&defaults);
+
+    fx.push_from_seed("install release with gitignored .agents/hooks.json", |seed| {
+        let outcome = resync_workspace_with(&payload, seed).unwrap();
+        assert!(matches!(outcome, ResyncOutcome::Applied { .. }), "{outcome:?}");
+        fs::remove_file(seed.join(".agents/hooks.json")).unwrap();
+        let mut gi = fs::read_to_string(seed.join(".gitignore")).unwrap();
+        gi.push_str(".agents/hooks.json\n");
+        write(&seed.join(".gitignore"), &gi);
+        write(&seed.join(INSTALL_METADATA_PATH), &metadata(CURRENT.version, CURRENT.requires));
+    });
+    let commits = fx.origin_commits();
+
+    let host = Host::running(&fx, "host-a", RUNNING, defaults);
+    let pass = host.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W0, "{report:?}");
+    assert_eq!(fx.origin_commits(), commits);
+    assert!(fx.forge.calls.borrow().is_empty(), "no claim when only change is gitignored");
+    assert!(
+        git(&fx.origin, &["ls-tree", "-r", "--name-only", "refs/heads/main"])
+            .lines()
+            .all(|p| p != ".agents/hooks.json"),
+        "gitignored .agents/hooks.json must never be committed"
+    );
+}

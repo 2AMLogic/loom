@@ -968,3 +968,173 @@ fn hook_wiring_surface_wires_idempotently_and_skips_non_json() {
     assert_eq!(read(&settings), "not json");
     assert!(skipped.iter().any(|s| s.path == ".claude/settings.json"));
 }
+
+#[test]
+fn agents_hooks_absent_creates_canonical_bundle_and_is_idempotent() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = current_workspace(tmp.path(), &defaults);
+
+    assert_eq!(diff_paths(&payload(&defaults), &ws), empty());
+    assert!(!ws.join(AGENTS_HOOKS_JSON_REL).exists());
+
+    write(&defaults.join("hooks/guard-agy-bridge.sh"), "#!/usr/bin/env bash\n");
+    write(&ws.join(".loom/hooks/guard-agy-bridge.sh"), "#!/usr/bin/env bash\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [
+            defaults.join("hooks/guard-agy-bridge.sh"),
+            ws.join(".loom/hooks/guard-agy-bridge.sh"),
+        ] {
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+        }
+    }
+
+    let p = payload(&defaults);
+    let report = super::super::standalone::run_with(&p, &ws, true).unwrap();
+    assert_eq!(report.exit_code(), super::super::standalone::EXIT_DRIFT);
+    let rendered = report.render(&ws);
+    assert!(rendered.contains("  would add .agents/hooks.json\n"), "{rendered}");
+    assert!(!rendered.contains("already in sync"), "{rendered}");
+    assert!(!ws.join(AGENTS_HOOKS_JSON_REL).exists());
+
+    assert_eq!(diff_paths(&p, &ws), (strings(&[AGENTS_HOOKS_JSON_REL]), vec![], vec![]));
+    let outcome = resync_workspace_with(&p, &ws).unwrap();
+    assert!(matches!(outcome, ResyncOutcome::Applied { .. }), "{outcome:?}");
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&read(&ws.join(AGENTS_HOOKS_JSON_REL))).unwrap();
+    assert_eq!(parsed["loom-guards"], canonical_agy_loom_guards_bundle());
+    assert_eq!(
+        parsed["loom-guards"]["PreToolUse"][0]["hooks"][0]["command"],
+        "../.loom/hooks/guard-agy-bridge.sh"
+    );
+    assert_eq!(
+        parsed["loom-guards"]["Stop"][0]["command"],
+        "../.loom/hooks/guard-agy-bridge.sh"
+    );
+    assert!(!installed_files(&ws).contains(&AGENTS_HOOKS_JSON_REL.to_string()));
+
+    let dry_after = super::super::standalone::run_with(&p, &ws, true).unwrap();
+    assert_eq!(dry_after.verdict, super::super::standalone::Verdict::InSync);
+    assert_eq!(dry_after.exit_code(), super::super::standalone::EXIT_OK);
+    assert_eq!(resync_workspace_with(&p, &ws).unwrap(), ResyncOutcome::Unchanged);
+}
+
+#[test]
+fn agents_hooks_merges_sibling_bundle_and_preserves_already_wired_bytes() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    write(&defaults.join("hooks/guard-agy-bridge.sh"), "#!/usr/bin/env bash\n");
+    let ws = current_workspace(tmp.path(), &defaults);
+    write(
+        &ws.join(AGENTS_HOOKS_JSON_REL),
+        r#"{
+  "repo-skills-handoff": {
+    "Stop": [{"type": "command", "command": "./handoff.sh"}]
+  },
+  "loom-guards": {
+    "Stop": [{"type": "command", "command": "./stale.sh"}]
+  }
+}
+"#,
+    );
+
+    let p = payload(&defaults);
+    let report = super::super::standalone::run_with(&p, &ws, true).unwrap();
+    assert_eq!(report.exit_code(), super::super::standalone::EXIT_DRIFT);
+    let rendered = report.render(&ws);
+    assert!(rendered.contains("  would update .agents/hooks.json\n"), "{rendered}");
+    assert!(!rendered.contains("already in sync"), "{rendered}");
+
+    assert_eq!(diff_paths(&p, &ws), (vec![], strings(&[AGENTS_HOOKS_JSON_REL]), vec![]));
+    resync_workspace_with(&p, &ws).unwrap();
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&read(&ws.join(AGENTS_HOOKS_JSON_REL))).unwrap();
+    assert_eq!(parsed["repo-skills-handoff"]["Stop"][0]["command"], "./handoff.sh");
+    assert_eq!(parsed["loom-guards"], canonical_agy_loom_guards_bundle());
+    assert!(!installed_files(&ws).contains(&AGENTS_HOOKS_JSON_REL.to_string()));
+
+    let jq_ordered = "{\"repo-skills-handoff\":{\"Stop\":[{\"type\":\"command\",\"command\":\"./handoff.sh\"}]},\"loom-guards\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"../.loom/hooks/guard-agy-bridge.sh\"}]}],\"Stop\":[{\"type\":\"command\",\"command\":\"../.loom/hooks/guard-agy-bridge.sh\"}]}}\n";
+    write(&ws.join(AGENTS_HOOKS_JSON_REL), jq_ordered);
+    assert_eq!(diff_paths(&p, &ws), empty());
+    assert_eq!(resync_workspace_with(&p, &ws).unwrap(), ResyncOutcome::Unchanged);
+    assert_eq!(read(&ws.join(AGENTS_HOOKS_JSON_REL)), jq_ordered);
+}
+
+#[test]
+fn agents_hooks_skips_invalid_json_non_object_and_pinned() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    write(&defaults.join("hooks/guard-agy-bridge.sh"), "#!/usr/bin/env bash\n");
+    let ws = current_workspace(tmp.path(), &defaults);
+    let p = payload(&defaults);
+
+    for raw in ["{broken\n", "[]\n"] {
+        write(&ws.join(AGENTS_HOOKS_JSON_REL), raw);
+        let diff = materialize_with(&p, &ws).unwrap();
+        assert!(diff.added.is_empty() && diff.changed.is_empty(), "{diff:?}");
+        assert!(
+            diff.skipped_surfaces.iter().any(
+                |s| s.path == AGENTS_HOOKS_JSON_REL && matches!(s.why, SkipReason::Unusable(_))
+            ),
+            "{:?}",
+            diff.skipped_surfaces
+        );
+        assert_eq!(resync_workspace_with(&p, &ws).unwrap(), ResyncOutcome::Unchanged);
+        assert_eq!(read(&ws.join(AGENTS_HOOKS_JSON_REL)), raw);
+    }
+
+    fs::remove_file(ws.join(AGENTS_HOOKS_JSON_REL)).unwrap();
+    write(&ws.join(".loom/resync-ignore"), ".agents/hooks.json\n");
+    let diff = materialize_with(&p, &ws).unwrap();
+    assert!(diff.is_empty(), "{diff:?}");
+    assert!(diff.skipped_surfaces.is_empty(), "{:?}", diff.skipped_surfaces);
+    assert_eq!(resync_workspace_with(&p, &ws).unwrap(), ResyncOutcome::Unchanged);
+    assert!(!ws.join(AGENTS_HOOKS_JSON_REL).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn agents_hooks_leaves_symlinked_file_and_dir_untouched() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    write(&defaults.join("hooks/guard-agy-bridge.sh"), "#!/usr/bin/env bash\n");
+    let ws = current_workspace(tmp.path(), &defaults);
+    let p = payload(&defaults);
+
+    let linked_file = tmp.path().join("external-hooks.json");
+    write(&linked_file, "{}\n");
+    std::os::unix::fs::symlink(&linked_file, ws.join(AGENTS_HOOKS_JSON_REL)).unwrap();
+    assert_eq!(diff_paths(&p, &ws), empty());
+    assert_eq!(resync_workspace_with(&p, &ws).unwrap(), ResyncOutcome::Unchanged);
+    assert_eq!(read(&linked_file), "{}\n");
+
+    fs::remove_dir_all(ws.join(".agents")).unwrap();
+    let outside_dir = tmp.path().join("outside-agents");
+    fs::create_dir_all(&outside_dir).unwrap();
+    std::os::unix::fs::symlink(&outside_dir, ws.join(".agents")).unwrap();
+    let diff = materialize_with(&p, &ws).unwrap();
+    assert!(
+        !diff.added.iter().any(|a| a.contains("hooks.json"))
+            && !diff.changed.iter().any(|c| c.contains("hooks.json")),
+        "{diff:?}"
+    );
+    assert!(!outside_dir.join("hooks.json").exists());
+
+    fs::remove_file(ws.join(".agents")).unwrap();
+    let inside_dir = ws.join("vendor-agents");
+    fs::create_dir_all(&inside_dir).unwrap();
+    std::os::unix::fs::symlink("vendor-agents", ws.join(".agents")).unwrap();
+    let diff = materialize_with(&p, &ws).unwrap();
+    assert!(
+        !diff.added.iter().any(|a| a.contains("hooks.json"))
+            && !diff.changed.iter().any(|c| c.contains("hooks.json")),
+        "{diff:?}"
+    );
+    assert!(!inside_dir.join("hooks.json").exists());
+}

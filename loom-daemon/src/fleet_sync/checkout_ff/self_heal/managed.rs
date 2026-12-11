@@ -89,7 +89,14 @@ fn shipped() -> Option<&'static BTreeSet<String>> {
                 std::fs::write(file, "").ok()?;
             }
             let diff = materialize_with(&payload, dest.path()).ok()?;
-            Some(diff.added.iter().chain(&diff.changed).cloned().collect())
+            Some(
+                diff.added
+                    .iter()
+                    .chain(&diff.changed)
+                    .filter(|p| crate::init::payload::surfaces::records_ownership(p))
+                    .cloned()
+                    .collect(),
+            )
         })
         .as_ref()
 }
@@ -189,6 +196,7 @@ mod tests {
             ".agents/skills/loom-custom/SKILL.md",
             ".loom/config.json",
             ".claude/settings.json",
+            ".agents/hooks.json",
             ".github/workflows/ci.yml",
             "CLAUDE.md",
             "src/lib.rs",

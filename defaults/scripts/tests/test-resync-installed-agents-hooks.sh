@@ -186,16 +186,42 @@ if jq -e '.["repo-skills-handoff"].Stop[0].command == "./handoff.sh" and .["loom
     pass "sibling key repo-skills-handoff preserved alongside loom-guards"
 else fail "hooks=$(cat "$REPO/.agents/hooks.json") out=$OUT"; fi
 
-echo "Case 9: --dry-run previews .agents/hooks.json without writing; invalid JSON, pinned, and symlinked left untouched"
+echo "Case 9: --dry-run previews .agents/hooks.json without writing and reports drift; invalid JSON, pinned, symlinked, and gitignored left untouched"
 make_fixture
 printf '#!/usr/bin/env bash\n' > "$REPO/defaults/hooks/guard-agy-bridge.sh"
 printf '#!/usr/bin/env bash\n' > "$REPO/.loom/hooks/guard-agy-bridge.sh"
 chmod +x "$REPO/defaults/hooks/guard-agy-bridge.sh" "$REPO/.loom/hooks/guard-agy-bridge.sh"
+run
+rm -f "$REPO/.agents/hooks.json"
+git -C "$REPO" add -A >/dev/null 2>&1
+git -C "$REPO" commit -qm "chore: sync everything except .agents/hooks.json" >/dev/null 2>&1
 OUT="$(cd "$REPO" && LOOM_DAEMON_BIN="$FAKE" bash "$RESYNC" --dry-run 2>&1)"; RC=$?
-if [[ "$OUT" == *"would create .agents/hooks.json"* && ! -e "$REPO/.agents/hooks.json" ]]; then
-    pass "--dry-run previews without creating .agents/hooks.json"
+if [[ $RC -eq 2 && "$OUT" == *"would create .agents/hooks.json"* && "$OUT" != *"already in sync"* && ! -e "$REPO/.agents/hooks.json" ]]; then
+    pass "--dry-run reports pending .agents/hooks.json creation as drift (exit 2) without writing"
 else fail "rc=$RC out=$OUT"; fi
 
+mkdir -p "$REPO/.agents"
+cat > "$REPO/.agents/hooks.json" <<'JSON'
+{
+  "repo-skills-handoff": {
+    "Stop": [{"type": "command", "command": "./handoff.sh"}]
+  }
+}
+JSON
+snap="$(cat "$REPO/.agents/hooks.json")"
+OUT="$(cd "$REPO" && LOOM_DAEMON_BIN="$FAKE" bash "$RESYNC" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 2 && "$OUT" == *"would update .agents/hooks.json"* && "$OUT" != *"already in sync"* && "$(cat "$REPO/.agents/hooks.json")" == "$snap" ]]; then
+    pass "--dry-run reports pending sibling merge as drift (exit 2) without writing"
+else fail "rc=$RC out=$OUT"; fi
+
+rm -f "$REPO/.agents/hooks.json" "$REPO/.loom/hooks/guard-agy-bridge.sh"
+OUT="$(cd "$REPO" && LOOM_DAEMON_BIN="$FAKE" bash "$RESYNC" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 2 && "$OUT" == *"would create .agents/hooks.json"* && ! -e "$REPO/.agents/hooks.json" ]]; then
+    pass "--dry-run previews .agents/hooks.json even when guard-agy-bridge.sh is not yet installed"
+else fail "rc=$RC out=$OUT"; fi
+
+printf '#!/usr/bin/env bash\n' > "$REPO/.loom/hooks/guard-agy-bridge.sh"
+chmod +x "$REPO/.loom/hooks/guard-agy-bridge.sh"
 mkdir -p "$REPO/.agents"
 printf '{broken\n' > "$REPO/.agents/hooks.json"
 run
@@ -216,6 +242,17 @@ ln -s "$WORKDIR/linked-agents" "$REPO/.agents"
 run
 if [[ ! -e "$WORKDIR/linked-agents/hooks.json" ]]; then
     pass "symlinked .agents not written through"
+else fail "out=$OUT"; fi
+
+rm -rf "$REPO/.agents"
+printf '.agents/hooks.json\n' > "$REPO/.gitignore"
+OUT="$(cd "$REPO" && LOOM_DAEMON_BIN="$FAKE" bash "$RESYNC" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 0 && "$OUT" == *"already in sync"* && "$OUT" != *".agents/hooks.json"* ]]; then
+    pass "--dry-run leaves gitignored .agents/hooks.json untouched and reports already in sync"
+else fail "rc=$RC out=$OUT"; fi
+run
+if [[ ! -e "$REPO/.agents/hooks.json" ]]; then
+    pass "gitignored .agents/hooks.json not created"
 else fail "out=$OUT"; fi
 
 echo
