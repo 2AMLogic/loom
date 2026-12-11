@@ -1416,6 +1416,26 @@ fn running_step(root: &Path, journal: &Journal) -> bool {
         .is_some_and(|id| crate::sweep_registry::step_spawn::span::step_still_running(root, id))
 }
 
+/// A journal can be unreadable or empty, with no sweep span to name
+/// its owner. Step launches key their context file on the lock's sweep ID.
+fn running_step_owns_path(root: &Path, journal: &Journal) -> bool {
+    let Ok(locks) = std::fs::read_dir(root.join(".loom/locks")) else {
+        return false;
+    };
+    let store = TraceStore::new(root);
+    locks
+        .filter_map(Result::ok)
+        .filter_map(|entry| std::fs::read(entry.path().join("owner.json")).ok())
+        .filter_map(|bytes| serde_json::from_slice::<crate::sweep_registry::LockOwner>(&bytes).ok())
+        .any(|owner| {
+            store.path(root, &owner.sweep_id).with_extension("jsonl") == journal.path()
+                && crate::sweep_registry::step_spawn::span::step_still_running(
+                    root,
+                    &owner.sweep_id,
+                )
+        })
+}
+
 /// The sweep id on a journal's open `loom.sweep` root, when it names a step.
 fn step_sweep_id(active: &[ActiveSpan]) -> Option<&str> {
     active
@@ -1448,24 +1468,30 @@ pub fn backfill(root: &Path, queue: &dyn super::queue::QueueSink) -> usize {
             continue;
         }
         let journal = Journal::from_path(path);
-        if !running_step(root, &journal) {
+        let step_was_running = running_step(root, &journal);
+        if !step_was_running {
             roll_interruption::recover(&journal, &mut rolls);
         }
-        match journal.drain(|span| {
-            let context = span.context.clone();
-            let mut envelope = TelemetryEnvelope::new(
-                crate::sweep_registry::host_identity(),
-                TelemetryRecord::Span(span),
-            );
-            envelope.trace_context = Some(context);
-            queue.offer_durable(envelope)?;
-            Ok(())
-        }) {
-            Ok(n) => {
+        let step_owns_journal = || step_was_running || running_step_owns_path(root, &journal);
+        match journal.drain_or_quarantine(
+            |span| {
+                let context = span.context.clone();
+                let mut envelope = TelemetryEnvelope::new(
+                    crate::sweep_registry::host_identity(),
+                    TelemetryRecord::Span(span),
+                );
+                envelope.trace_context = Some(context);
+                queue.offer_durable(envelope)?;
+                Ok(())
+            },
+            STALE_JOURNAL_AGE,
+            step_owns_journal,
+        ) {
+            Ok(Some(n)) => {
                 count += n;
                 let retired = journal.retire_if_drained();
                 if !matches!(retired, Ok(true))
-                    && !running_step(root, &journal)
+                    && !step_owns_journal()
                     && matches!(
                         journal.retire_stale(EMPTY_JOURNAL_GRACE, STALE_JOURNAL_AGE),
                         Ok(true)
@@ -1477,21 +1503,8 @@ pub fn backfill(root: &Path, queue: &dyn super::queue::QueueSink) -> usize {
                     log::warn!("observability: completed trace journal retained");
                 }
             }
-            Err(error) => {
-                if !running_step(root, &journal)
-                    && matches!(
-                        journal.retire_stale_undrainable(EMPTY_JOURNAL_GRACE, STALE_JOURNAL_AGE),
-                        Ok(true)
-                    )
-                {
-                    log::warn!(
-                        "observability: retired stale undrainable trace journal {}: {error}",
-                        journal.path().display()
-                    );
-                    continue;
-                }
-                log::warn!("observability: trace journal remains pending for retry");
-            }
+            Ok(None) => {}
+            Err(_) => log::warn!("observability: trace journal remains pending for retry"),
         }
     }
     count

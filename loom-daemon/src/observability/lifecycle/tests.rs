@@ -1753,6 +1753,115 @@ mod stale_journals {
     }
 
     #[test]
+    fn empty_journal_with_invalid_cursor_gets_the_full_retry_window() {
+        let root = traced_root();
+        let path = dir(root.path()).join("empty.jsonl");
+        let cursor = path.with_extension("cursor");
+        let context = path.with_extension("json");
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(&cursor, "1").unwrap();
+        std::fs::write(&context, "{}").unwrap();
+
+        age(&path, 2 * 3600);
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        assert!(path.exists());
+        assert_eq!(std::fs::read_to_string(&cursor).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(&context).unwrap(), "{}");
+
+        age(&path, 48 * 3600);
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        let stale = dir(root.path()).join("stale");
+        assert!(!path.exists());
+        assert!(stale.join("empty.jsonl").exists());
+        assert_eq!(std::fs::read_to_string(stale.join("empty.cursor")).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(stale.join("empty.json")).unwrap(), "{}");
+    }
+
+    #[test]
+    fn busy_drainer_leaves_the_next_batch_for_backfill() {
+        let root = traced_root();
+        let sweep =
+            begin(root.path(), "two-batches", SpanName::Sweep, TraceAttributes::new()).unwrap();
+        let child = sweep
+            .child(SpanName::RoleAttempt, TraceAttributes::new())
+            .unwrap();
+        child.finish("ok", SpanStatus::Ok);
+        sweep.finish("ok", SpanStatus::Ok);
+        let journal = &sweep.journal;
+        // Put the child completion at entry 512 and the root completion at 513.
+        let entries = std::fs::read_to_string(journal.path()).unwrap();
+        let first_start = entries.split_inclusive('\n').next().unwrap();
+        std::fs::write(journal.path(), first_start.repeat(509) + &entries).unwrap();
+        age(journal.path(), 48 * 3600);
+
+        let n = journal
+            .drain(|record| {
+                assert_eq!(record.context, *child.context());
+                // The first delivery holds the drain lock throughout the competing
+                // pass. Even checking for retirement here would race its cursor.
+                let error = journal
+                    .drain_or_quarantine(
+                        |_| panic!("the competing pass acquired the drain lock"),
+                        STALE_JOURNAL_AGE,
+                        || panic!("lock contention entered quarantine"),
+                    )
+                    .unwrap_err();
+                assert!(error.is::<std::fs::TryLockError>());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+        let sink = SpanSink::default();
+        assert_eq!(backfill(root.path(), &sink), 1);
+        assert_eq!(sink.0.lock().unwrap()[0].context, *sweep.context());
+        assert!(!dir(root.path()).join("stale").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_journal_is_retained_until_its_step_exits() {
+        use std::io::Write;
+
+        let root = traced_root();
+        let sweep_id = "step-doctor-61-1";
+        let sweep = begin(
+            root.path(),
+            sweep_id,
+            SpanName::Sweep,
+            attributes(&[("loom.sweep_id", sweep_id)]),
+        )
+        .unwrap();
+        let path = sweep.journal.path();
+        let lock = root.path().join(".loom/locks/pr-61");
+        std::fs::create_dir_all(&lock).unwrap();
+        let owner = crate::sweep_registry::LockOwner::new(61, std::process::id(), sweep_id);
+        std::fs::write(lock.join("owner.json"), serde_json::to_vec(&owner).unwrap()).unwrap();
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(file, "malformed").unwrap();
+        drop(file);
+        age(path, 48 * 3600);
+        assert!(sweep.journal.active().is_err());
+
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        assert!(path.exists());
+        assert!(path.with_extension("json").exists());
+        // If the corrupt bytes precede the cursor, drain succeeds at EOF.
+        // Stale cleanup must honor the same owner on that path.
+        let cursor = path.with_extension("cursor");
+        std::fs::write(&cursor, path.metadata().unwrap().len().to_string()).unwrap();
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        assert!(path.exists());
+        std::fs::remove_file(cursor).unwrap();
+        std::fs::remove_dir_all(lock).unwrap();
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        assert!(!path.exists());
+        assert!(dir(root.path())
+            .join("stale")
+            .join(path.file_name().unwrap())
+            .exists());
+    }
+
+    #[test]
     fn stale_corrupt_journal_is_retired_to_stale_dir() {
         let root = traced_root();
         let path = dir(root.path()).join("old-corrupt.jsonl");
