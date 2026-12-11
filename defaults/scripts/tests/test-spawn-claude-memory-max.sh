@@ -30,7 +30,6 @@ SYSTEMD_RUN_LOG="$T/systemd-run.log"
 # STUB_SWAP_REJECT=1 models a host whose user manager refuses MemorySwapMax=0
 # (cgroup v1 without swap accounting, or the memory controller not delegated).
 # STUB_OOM_KILL_REJECT=1 models a host whose user manager refuses OOMPolicy=kill.
-# STUB_TASKS_REJECT=1 models a host whose user manager refuses TasksMax=.
 cat >"$T/bin/systemd-run" <<STUB
 #!/usr/bin/env bash
 echo "\$*" >>"$SYSTEMD_RUN_LOG"
@@ -40,21 +39,21 @@ fi
 if [[ -n "\${STUB_OOM_KILL_REJECT:-}" ]]; then
     for a in "\$@"; do [[ "\$a" == OOMPolicy=kill ]] && exit 1; done
 fi
-if [[ -n "\${STUB_TASKS_REJECT:-}" ]]; then
-    for a in "\$@"; do [[ "\$a" == TasksMax=* ]] && exit 1; done
-fi
 while [[ \$# -gt 0 && "\$1" != "--" ]]; do shift; done
 shift
 exec "\$@"
 STUB
 chmod +x "$T/bin/"*
-# Stub daemon: answers `ram-scope-limit` per STUB_MEM_RC / STUB_MEM_OUT and
-# records its argv; every other subcommand fails (no daemon features needed).
+# Stub each daemon decision independently. The Rust tests cover the limit policy.
 DAEMON_LOG="$T/daemon.log"
 cat >"$T/bin/loom-daemon" <<STUB
 #!/usr/bin/env bash
-[[ "\$1" == ram-scope-limit ]] || exit 2
 echo "\$*" >>"$DAEMON_LOG"
+if [[ "\$1" == tasks-scope-limit ]]; then
+    echo "\${STUB_TASKS_OUT-4096}"
+    exit "\${STUB_TASKS_RC:-0}"
+fi
+[[ "\$1" == ram-scope-limit ]] || exit 2
 [[ -n "\${STUB_MEM_OUT:-}" ]] && echo "\$STUB_MEM_OUT"
 echo "ram-scope-limit: stub-source-line" >&2
 exit "\${STUB_MEM_RC:-0}"
@@ -93,9 +92,9 @@ else bad "OOMPolicy=kill is probed on its own: $(cat "$SYSTEMD_RUN_LOG")"; fi
 if grep -qx -- "--user --scope --quiet -p MemorySwapMax=0 -- true" "$SYSTEMD_RUN_LOG"; then
     ok "MemorySwapMax=0 is probed on its own, before the quota probes"
 else bad "MemorySwapMax=0 is probed on its own: $(cat "$SYSTEMD_RUN_LOG")"; fi
-if grep -qx -- "--user --scope --quiet -p TasksMax=4096 -- true" "$SYSTEMD_RUN_LOG"; then
-    ok "TasksMax=4096 is probed on its own, before the quota probes"
-else bad "TasksMax=4096 is probed on its own: $(cat "$SYSTEMD_RUN_LOG")"; fi
+if grep -qx -- "tasks-scope-limit --probe" "$DAEMON_LOG"; then
+    ok "launcher requests an independent TasksMax probe from the daemon"
+else bad "missing tasks-scope-limit --probe: $(cat "$DAEMON_LOG")"; fi
 if [[ "$(uname -s)" == Linux ]]; then
     ADJ="$(sed -n 's/^oom_score_adj=//p' <<<"$OUT" | head -n1)"
     if [[ "$ADJ" =~ ^[0-9]+$ ]] && (( ADJ >= 200 )); then
@@ -136,30 +135,26 @@ if [[ "$FINAL" == *"-p OOMPolicy=continue"* && "$FINAL" != *"-p OOMPolicy=kill"*
     ok "a rejected OOMPolicy=kill falls back to OOMPolicy=continue: quota, TasksMax and MemoryMax kept"
 else bad "a rejected OOMPolicy=kill falls back to OOMPolicy=continue: $FINAL"; fi
 
-OUT="$(run STUB_MEM_OUT=4096 STUB_MEM_RC=0 STUB_TASKS_REJECT=1)"
+OUT="$(run STUB_MEM_OUT=4096 STUB_MEM_RC=0 STUB_TASKS_RC=3)"
 FINAL="$(tail -n1 "$SYSTEMD_RUN_LOG")"
 if [[ "$FINAL" != *TasksMax* && "$FINAL" == *"-p MemoryMax=4096M"* && "$FINAL" == *"-p OOMPolicy=kill"* \
-    && "$FINAL" == *"-p MemorySwapMax=0"* && "$FINAL" == *"CPUQuota="* && "$OUT" == *"stub-claude ran"* && "$OUT" == *"rejected TasksMax=4096"* ]]; then
+    && "$FINAL" == *"-p MemorySwapMax=0"* && "$FINAL" == *"CPUQuota="* && "$OUT" == *"stub-claude ran"* ]]; then
     ok "a rejected TasksMax is dropped alone: quota, OOMPolicy=kill, MemorySwapMax and MemoryMax kept"
 else bad "a rejected TasksMax is dropped alone: $FINAL"; fi
 
-OUT="$(run STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SWEEP_TASKS_MAX=8192)"
+run STUB_MEM_RC=1 STUB_TASKS_OUT=8192 >/dev/null
 FINAL="$(tail -n1 "$SYSTEMD_RUN_LOG")"
-if [[ "$FINAL" == *"-p TasksMax=8192"* ]]; then
-    ok "LOOM_SWEEP_TASKS_MAX=8192 overrides TasksMax"
-else bad "LOOM_SWEEP_TASKS_MAX=8192 overrides TasksMax: $FINAL"; fi
+if [[ "$FINAL" == *"-p TasksMax=8192"* && "$FINAL" != *MemoryMax* ]]; then
+    ok "the daemon's task limit applies even without MemoryMax"
+else bad "independent TasksMax override: $FINAL"; fi
 
-OUT="$(run STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SWEEP_TASKS_MAX=off)"
-FINAL="$(tail -n1 "$SYSTEMD_RUN_LOG")"
-if [[ "$FINAL" != *TasksMax* && "$OUT" == *"TasksMax disabled"* ]]; then
-    ok "LOOM_SWEEP_TASKS_MAX=off disables TasksMax"
-else bad "LOOM_SWEEP_TASKS_MAX=off disables TasksMax: $FINAL"; fi
-
-OUT="$(run STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SWEEP_TASKS_MAX=0)"
-FINAL="$(tail -n1 "$SYSTEMD_RUN_LOG")"
-if [[ "$FINAL" != *TasksMax* && "$OUT" == *"TasksMax disabled"* ]]; then
-    ok "LOOM_SWEEP_TASKS_MAX=0 disables TasksMax"
-else bad "LOOM_SWEEP_TASKS_MAX=0 disables TasksMax: $FINAL"; fi
+for rc in 1 2; do
+    OUT="$(run STUB_MEM_OUT=4096 STUB_TASKS_RC="$rc")"
+    FINAL="$(tail -n1 "$SYSTEMD_RUN_LOG")"
+    if [[ "$FINAL" != *TasksMax* && "$FINAL" == *"-p MemoryMax=4096M"* && "$OUT" == *"stub-claude ran"* ]]; then
+        ok "disabled or unsupported tasks command (exit $rc) preserves the memory limit and launch"
+    else bad "tasks command exit $rc: $FINAL"; fi
+done
 
 echo "passed=$PASS failed=$FAIL"
 [[ $FAIL -eq 0 ]]

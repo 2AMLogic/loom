@@ -488,9 +488,9 @@ if [[ "${LOOM_SWEEP_CPU_QUOTA:-1}" != "0" ]]; then
         # requires-daemon: ram-scope-limit optional   #11094 — any non-0/3 exit (incl. an older binary's unknown-subcommand error) means the scope runs with no MemoryMax, exactly the pre-#11094 behaviour.
         # shellcheck source=lib/locate-daemon-bin.sh
         source "${_script_dir}/lib/locate-daemon-bin.sh"
-        _mem_bin="$(loom_locate_daemon_bin "$WORKSPACE" 2>/dev/null || true)"
+        _scope_bin="$(loom_locate_daemon_bin "$WORKSPACE" 2>/dev/null || true)"
         _mem_rc=0
-        _mem_max_mb="$([[ -n "$_mem_bin" ]] && "$_mem_bin" ram-scope-limit --workspace "$WORKSPACE" --probe)" || _mem_rc=$?
+        _mem_max_mb="$([[ -n "$_scope_bin" ]] && "$_scope_bin" ram-scope-limit --workspace "$WORKSPACE" --probe)" || _mem_rc=$?
         case "$_mem_rc:$_mem_max_mb" in
             0:[0-9]*) _mem_max_applied="$_mem_max_mb"
                 log_info "spawn-claude: scope MemoryMax=${_mem_max_mb}M (autonomous.agentMemoryMax=off or LOOM_SWEEP_MEMORY_MAX=0 disables; issue #11094)" ;;
@@ -520,30 +520,12 @@ if [[ "${LOOM_SWEEP_CPU_QUOTA:-1}" != "0" ]]; then
         else
             log_warn "spawn-claude: systemd rejected MemorySwapMax=0 (no swap accounting, or the memory controller is not delegated); the scope may use swap (issue #16271)"
         fi
-        # TasksMax (#17367): bound per-scope PIDs/threads well below the host
-        # user slice ceiling so a runaway fork loop fails fast with EAGAIN
-        # instead of starving user@1000.service and loom-daemon. Probed on its
-        # own so a host without pids delegation keeps its other limits.
-        _tasks_max_raw="${LOOM_SWEEP_TASKS_MAX:-4096}"
-        _tasks_max=""
-        case "${_tasks_max_raw,,}" in
-            off|0|false|no)
-                log_info "spawn-claude: scope TasksMax disabled (LOOM_SWEEP_TASKS_MAX=${_tasks_max_raw}; issue #17367)" ;;
-            *)
-                if [[ "$_tasks_max_raw" =~ ^[1-9][0-9]*$ ]]; then
-                    _tasks_max="$_tasks_max_raw"
-                else
-                    log_warn "spawn-claude: ignoring invalid LOOM_SWEEP_TASKS_MAX=${_tasks_max_raw}; using default 4096 (issue #17367)"
-                    _tasks_max="4096"
-                fi ;;
-        esac
-        if [[ -n "$_tasks_max" ]]; then
-            if systemd-run --user --scope --quiet -p "TasksMax=${_tasks_max}" -- true >/dev/null 2>&1; then
-                _cpu_quota_props+=(-p "TasksMax=${_tasks_max}")
-                log_info "spawn-claude: scope TasksMax=${_tasks_max} (LOOM_SWEEP_TASKS_MAX=off or 0 disables; issue #17367)"
-            else
-                log_warn "spawn-claude: systemd rejected TasksMax=${_tasks_max} (pids controller not delegated?); scope runs without a task limit (issue #17367)"
-            fi
+        # requires-daemon: tasks-scope-limit optional   #17367 — an older binary omits TasksMax.
+        # The daemon sizes and probes TasksMax independently of the memory controller.
+        if [[ -n "$_scope_bin" ]] && _tasks_max="$("$_scope_bin" tasks-scope-limit --probe)" \
+            && [[ "$_tasks_max" =~ ^[1-9][0-9]*$ ]]; then
+            _cpu_quota_props+=(-p "TasksMax=${_tasks_max}")
+            log_info "spawn-claude: scope TasksMax=${_tasks_max} (issue #17367)"
         fi
         # oom_score_adj (#16271): the kernel's OOM killer adds it to a
         # process's badness, so the higher a process's value the sooner it
