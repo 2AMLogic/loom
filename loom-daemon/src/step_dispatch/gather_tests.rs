@@ -2043,3 +2043,30 @@ mod judge_inputs {
         }
     }
 }
+
+#[test]
+fn needs_pull_markers_covers_blocked_prs_and_commented_unheld_stacked_prs() {
+    let mut stacked_pull = RestPull::default();
+    stacked_pull.base_ref = Some("feature/issue-17287".to_string());
+    let mut main_pull = RestPull::default();
+    main_pull.base_ref = Some("main".to_string());
+
+    let mut approved_stacked = row(17308, &["loom:pr"], "", true);
+    approved_stacked.comments = 2;
+    assert!(needs_pull_markers(&approved_stacked, Some(&stacked_pull)));
+    assert!(!needs_pull_markers(&approved_stacked, Some(&main_pull)));
+
+    let mut uncommented_stacked = row(17309, &["loom:pr"], "", true);
+    uncommented_stacked.comments = 0;
+    assert!(!needs_pull_markers(&uncommented_stacked, Some(&stacked_pull)));
+
+    for hold in ["loom:operator", "loom:frozen"] {
+        let mut held = row(17310, &["loom:pr", hold], "", true);
+        held.comments = 3;
+        assert!(!needs_pull_markers(&held, Some(&stacked_pull)), "{hold}");
+    }
+
+    let blocked = row(17311, &["loom:pr", "loom:blocked"], "", true);
+    assert!(needs_pull_markers(&blocked, Some(&main_pull)));
+    assert!(!needs_pull_markers(&row(17312, &["loom:blocked"], "", false), None));
+}

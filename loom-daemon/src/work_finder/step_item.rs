@@ -343,6 +343,16 @@ pub struct PullMarkers {
     /// the approved head and the runtimes that already approved it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_review: Option<SecondReview>,
+    /// An active trusted `<!-- loom:orphan-stack flagged parent=<N> head=<sha> -->`
+    /// comment stands on this PR (#12760, #17368), not yet superseded by
+    /// `replaced by=<R>` or `retargeted`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orphan_stack_flagged: bool,
+    /// A trusted `<!-- loom:orphan-stack replaced by=<R> -->` comment stands
+    /// on this PR (#12767, #17368): Doctor already replaced it, so even if it
+    /// remains open for descendants it must not be drawn for Doctor again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orphan_stack_replaced: bool,
 }
 
 pub use crate::verdict_gate::independent::SecondReview;
@@ -977,6 +987,7 @@ fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
         // (#17037).
         if hold
             && !pr.markers.doctor_cycle_capped
+            && !pr.markers.orphan_stack_replaced
             && crate::champion_hold::doctor_shape(labels)
             && !crate::champion_hold::superseding_park(pr.body.as_deref().unwrap_or_default())
         {
@@ -987,22 +998,34 @@ fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
         }
         return (ItemState::Blocked, Verdict::Pass(PassReason::Blocked));
     }
+    let stacked = pr
+        .base_ref
+        .as_deref()
+        .is_some_and(crate::merge_pr::stacked_children::is_stackable_parent_branch);
     // Verdict-label precedence: `loom:pr` always loses to the other verdicts
     // (Champion's Verdict-State Janitor), so a contradictory PR is never merged.
     if changes_requested {
+        if pr.markers.orphan_stack_replaced
+            || (stacked && pr.markers.orphan_stack_flagged && pr.markers.doctor_cycle_capped)
+        {
+            return (ItemState::ChangesRequested, Verdict::Pass(PassReason::Stacked));
+        }
         step(ItemState::ChangesRequested, Step::Doctor)
     } else if has(labels, REVIEW_REQUESTED) {
         step(ItemState::ReviewRequested, Step::Judge)
     } else if has(labels, APPROVED) {
+        if stacked
+            && pr.markers.orphan_stack_flagged
+            && !pr.markers.orphan_stack_replaced
+            && !pr.markers.doctor_cycle_capped
+        {
+            return step(ItemState::Approved, Step::Doctor);
+        }
         if has(labels, MERGE_CONFLICT) {
             return (ItemState::Approved, Verdict::Pass(PassReason::Conflicting));
         }
         // Same predicate the janitor's classifier uses, so they cannot disagree.
-        if pr
-            .base_ref
-            .as_deref()
-            .is_some_and(crate::merge_pr::stacked_children::is_stackable_parent_branch)
-        {
+        if stacked {
             return (ItemState::Approved, Verdict::Pass(PassReason::Stacked));
         }
         step(ItemState::Approved, Step::ChampionMerge)
@@ -1303,6 +1326,9 @@ impl PullMarkers {
         let thrash = champion_hold::review_thrash::read(bodies, thrash_heads);
         let stopped = thrash.thrash.is_some();
         let record_due = thrash.record_due;
+        let orphan_stack_replaced = crate::orphan_replace::replaced_by(bodies).is_some();
+        let orphan_stack_flagged = !orphan_stack_replaced
+            && crate::claim_reconciliation::orphan_stack::active_orphan_flag(bodies);
         Self {
             champion_hold: standing.is_some(),
             retry_protected: protected != ProtectedHold::Bound,
@@ -1316,6 +1342,8 @@ impl PullMarkers {
                 }
                 _ => None,
             },
+            orphan_stack_flagged,
+            orphan_stack_replaced,
         }
     }
 }

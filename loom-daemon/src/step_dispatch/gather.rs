@@ -888,7 +888,28 @@ fn marker_cache() -> &'static Mutex<MarkerCache> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The hold markers of the `loom:blocked` PRs among `rows`, from their
+/// Whether a PR row needs its trusted comments read for [`PullMarkers`]:
+/// every `loom:blocked` PR (Champion holds and Doctor-cycle caps), plus any
+/// unheld open stacked PR with comments (#17368) so `decide_pr` observes active
+/// orphan-stack flag and replacement markers.
+pub(crate) fn needs_pull_markers(row: &RestIssue, pull: Option<&RestPull>) -> bool {
+    if !row.is_pull_request {
+        return false;
+    }
+    if crate::work_finder::is_blocked_hold(&row.labels) {
+        return true;
+    }
+    if row.comments == 0
+        || crate::work_finder::is_operator_hold(&row.labels)
+        || crate::hard_exclusion::is_hard_excluded(&row.labels)
+    {
+        return false;
+    }
+    pull.and_then(|p| p.base_ref.as_deref())
+        .is_some_and(crate::merge_pr::stacked_children::is_stackable_parent_branch)
+}
+
+/// The hold and orphan-stack markers of qualifying PRs among `rows`, from their
 /// trusted comments, cached per update time and comment count, and how many reads that
 /// took (`loom.discovery.live_reads.markers`, #12317). `thrash_heads` is the
 /// multi-reviewer thrash bound's streak length (#17167).
@@ -896,6 +917,7 @@ fn pull_markers(
     slug: &str,
     root: &Path,
     rows: &[RestIssue],
+    full: &HashMap<u32, RestPull>,
     thrash_heads: usize,
 ) -> (HashMap<u32, PullMarkers>, u64) {
     let mut out = HashMap::new();
@@ -910,7 +932,7 @@ fn pull_markers(
     let _discovery = crate::gh_invocation::purpose::discovery();
     for row in rows
         .iter()
-        .filter(|r| r.is_pull_request && crate::work_finder::is_blocked_hold(&r.labels))
+        .filter(|r| needs_pull_markers(r, full.get(&r.number)))
     {
         let key = (slug.to_string(), row.number);
         // The lock is held only for the lookup and the insert, never across
@@ -1217,7 +1239,7 @@ pub fn list(
     let full: HashMap<u32, RestPull> = pulls.into_iter().map(|p| (p.number, p)).collect();
     // #17167: the thrash bound's streak length, read once per gather.
     let thrash_heads = crate::hyperparams::review_thrash_heads(root);
-    let (markers, marker_reads) = pull_markers(&slug, root, &rows, thrash_heads);
+    let (markers, marker_reads) = pull_markers(&slug, root, &rows, &full, thrash_heads);
     let mut pulls: Vec<PullInput> = rows
         .iter()
         .filter(|r| r.is_pull_request)

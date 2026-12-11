@@ -836,3 +836,93 @@ fn a_held_pr_short_one_runtime_draws_the_second_judge() {
     assert!(!marked.retry_protected);
     assert!(marked.second_review.is_none());
 }
+
+#[test]
+fn flagged_approved_stacked_child_routes_to_doctor_until_replaced_blocked_or_capped() {
+    let head = "d".repeat(40);
+    let flag = crate::claim_reconciliation::orphan_stack::flagged_marker(17304, &head);
+    let replaced = crate::orphan_replace::replaced_marker(17500);
+    let retargeted = format!(
+        "{} parent=17304 old={head} new={} -->",
+        crate::claim_reconciliation::orphan_stack::RETARGETED_MARKER_PREFIX,
+        "e".repeat(40)
+    );
+    let cap = crate::champion_hold::DOCTOR_CYCLE_CAP_MARKER.to_string();
+
+    let classify_pr = |ls: &[&str], base: &str, comments: &[&str]| {
+        classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 17308,
+                labels: labels(ls),
+                base_ref: Some(base.to_string()),
+                markers: PullMarkers::from_trusted(&trusted(comments), "o/r", 17308),
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        })
+        .remove(0)
+        .verdict
+    };
+
+    // Unflagged approved stacked child still passes Stacked.
+    assert_eq!(
+        classify_pr(&[APPROVED], "feature/issue-17287", &[]),
+        Verdict::Pass(PassReason::Stacked)
+    );
+
+    // Trusted active orphan-stack flag routes an unheld `loom:pr` stacked child
+    // (with or without `loom:merge-conflict`) to Doctor instead of stalling.
+    assert_eq!(
+        classify_pr(&[APPROVED], "feature/issue-17287", &[&flag]),
+        Verdict::Step(Step::Doctor)
+    );
+    assert_eq!(
+        classify_pr(&[APPROVED, MERGE_CONFLICT], "feature/issue-17287", &[&flag]),
+        Verdict::Step(Step::Doctor)
+    );
+
+    // Once replaced (`replaced by=<R>`), neither `loom:pr` nor
+    // `loom:changes-requested` draws Doctor again.
+    assert_eq!(
+        classify_pr(&[APPROVED], "feature/issue-17287", &[&flag, &replaced]),
+        Verdict::Pass(PassReason::Stacked)
+    );
+    assert_eq!(
+        classify_pr(
+            &[CHANGES_REQUESTED, MERGE_CONFLICT],
+            "feature/issue-17287",
+            &[&flag, &replaced]
+        ),
+        Verdict::Pass(PassReason::Stacked)
+    );
+
+    // Once retargeted, the old flag no longer routes to Doctor.
+    assert_eq!(
+        classify_pr(&[APPROVED], "feature/issue-17287", &[&flag, &retargeted]),
+        Verdict::Pass(PassReason::Stacked)
+    );
+
+    // Holds (`loom:blocked`, `loom:operator`, `loom:frozen`) are respected.
+    assert_eq!(
+        classify_pr(&[APPROVED, "loom:blocked"], "feature/issue-17287", &[&flag]),
+        Verdict::Pass(PassReason::Blocked)
+    );
+    assert_eq!(
+        classify_pr(&[APPROVED, "loom:operator"], "feature/issue-17287", &[&flag]),
+        Verdict::Pass(PassReason::Operator)
+    );
+    assert_eq!(
+        classify_pr(&[APPROVED, "loom:frozen"], "feature/issue-17287", &[&flag]),
+        Verdict::Pass(PassReason::Frozen)
+    );
+
+    // Cycle-capped PRs are not re-drawn for Doctor in a loop.
+    assert_eq!(
+        classify_pr(&[APPROVED], "feature/issue-17287", &[&flag, &cap]),
+        Verdict::Pass(PassReason::Stacked)
+    );
+    assert_eq!(
+        classify_pr(&[CHANGES_REQUESTED, MERGE_CONFLICT], "feature/issue-17287", &[&flag, &cap]),
+        Verdict::Pass(PassReason::Stacked)
+    );
+}

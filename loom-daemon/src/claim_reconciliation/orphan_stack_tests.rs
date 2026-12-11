@@ -893,3 +893,126 @@ fn a_replay_that_drops_a_hand_resolution_is_flagged_and_nothing_is_pushed() {
         posted[0]
     );
 }
+
+#[test]
+fn merge_mode_routes_approved_orphan_to_doctor_and_respects_holds_replacement_and_cap() {
+    let fx = Fixture::new();
+    let a = fx.branch(A, "main", 1, "a.txt", "parent\n");
+    let b = fx.branch(B, A, 2, "b.txt", "child\n");
+    fx.clone_repo();
+
+    // Unheld `loom:pr` stacked child in merge mode: routed to Doctor
+    // (`+loom:merge-conflict`, `+loom:changes-requested`, `-loom:pr`) with a
+    // changes-requested verdict-sha marker so stale-verdict and review-conflict
+    // passes do not undo it.
+    let forge = FakeForge {
+        parents: parents_a(&a),
+        strategy_merge: true,
+        ..FakeForge::default()
+    };
+    let mut approved = open_pr(2, B, &b, A);
+    approved.labels = vec!["loom:pr".to_string()];
+    let stats = reconcile_with(&forge, &fx.repo, "main", &[approved.clone()]);
+    assert_eq!(stats.flagged, 1, "{stats:?}");
+    assert_eq!(
+        *forge.added.borrow(),
+        vec![
+            (2, MERGE_CONFLICT.to_string()),
+            (2, "loom:changes-requested".to_string()),
+        ]
+    );
+    assert_eq!(*forge.removed.borrow(), vec![(2, "loom:pr".to_string())]);
+    let posted = forge.comments.borrow().get(&2).cloned().unwrap_or_default();
+    assert_eq!(posted.len(), 1);
+    assert!(posted[0].starts_with(&flagged_marker(1, &b)));
+    assert!(
+        posted[0].contains(&format!("<!-- loom:verdict-sha sha={b} verdict=changes-requested -->")),
+        "{}",
+        posted[0]
+    );
+
+    // Once on Doctor's queue, a subsequent pass is a no-op.
+    let mut routed = open_pr(2, B, &b, A);
+    routed.labels = vec![
+        "loom:changes-requested".to_string(),
+        MERGE_CONFLICT.to_string(),
+    ];
+    let again = reconcile_with(&forge, &fx.repo, "main", &[routed.clone()]);
+    assert_eq!(again.flagged, 0);
+    assert_eq!(forge.added.borrow().len(), 2);
+    assert_eq!(forge.removed.borrow().len(), 1);
+    assert_eq!(forge.comments.borrow().get(&2).map(Vec::len), Some(1));
+
+    // A PR already flagged before this fix (still carrying `loom:pr` without
+    // `loom:changes-requested`) is repaired onto Doctor's queue on the next pass.
+    let pre_fix = FakeForge {
+        parents: parents_a(&a),
+        strategy_merge: true,
+        ..FakeForge::default()
+    };
+    pre_fix
+        .comments
+        .borrow_mut()
+        .insert(2, vec![flagged_marker(1, &b)]);
+    let stats = reconcile_with(&pre_fix, &fx.repo, "main", &[approved.clone()]);
+    assert_eq!(stats.flagged, 1, "{stats:?}");
+    assert_eq!(
+        *pre_fix.added.borrow(),
+        vec![
+            (2, MERGE_CONFLICT.to_string()),
+            (2, "loom:changes-requested".to_string()),
+        ]
+    );
+    assert_eq!(*pre_fix.removed.borrow(), vec![(2, "loom:pr".to_string())]);
+
+    // Once Doctor posts `replaced by=<R>`, the child is never re-flagged or re-routed.
+    let replaced = FakeForge {
+        parents: parents_a(&a),
+        strategy_merge: true,
+        ..FakeForge::default()
+    };
+    replaced.comments.borrow_mut().insert(
+        2,
+        vec![
+            flagged_marker(1, &b),
+            crate::orphan_replace::replaced_marker(99),
+        ],
+    );
+    let stats = reconcile_with(&replaced, &fx.repo, "main", &[approved.clone()]);
+    assert_eq!(stats.flagged, 0);
+    assert!(replaced.added.borrow().is_empty());
+    assert!(replaced.removed.borrow().is_empty());
+
+    // Holds (`loom:blocked`, `loom:operator`, `loom:frozen`) are never touched.
+    for hold in ["loom:blocked", "loom:operator", "loom:frozen"] {
+        let held_forge = FakeForge {
+            parents: parents_a(&a),
+            strategy_merge: true,
+            ..FakeForge::default()
+        };
+        let mut held = open_pr(2, B, &b, A);
+        held.labels = vec!["loom:pr".to_string(), hold.to_string()];
+        let stats = reconcile_with(&held_forge, &fx.repo, "main", &[held]);
+        assert_eq!(stats.flagged, 0, "{hold}");
+        assert!(held_forge.added.borrow().is_empty(), "{hold}");
+        assert!(held_forge.removed.borrow().is_empty(), "{hold}");
+    }
+
+    // A cycle-capped PR is not routed onto Doctor's queue in a loop.
+    let capped = FakeForge {
+        parents: parents_a(&a),
+        strategy_merge: true,
+        ..FakeForge::default()
+    };
+    capped.comments.borrow_mut().insert(
+        2,
+        vec![
+            flagged_marker(1, &b),
+            crate::champion_hold::DOCTOR_CYCLE_CAP_MARKER.to_string(),
+        ],
+    );
+    let stats = reconcile_with(&capped, &fx.repo, "main", &[approved]);
+    assert_eq!(stats.flagged, 0);
+    assert!(capped.added.borrow().is_empty());
+    assert!(capped.removed.borrow().is_empty());
+}

@@ -129,6 +129,12 @@ pub fn pushed_earlier(bodies: &[String], parent: u32, head: &str) -> Option<Stri
 /// The flag label (existing; see `.github/labels.yml`).
 pub const MERGE_CONFLICT: &str = "loom:merge-conflict";
 
+/// Doctor's queue label applied beside [`MERGE_CONFLICT`] in merge mode (#17368).
+pub const CHANGES_REQUESTED: &str = "loom:changes-requested";
+
+const APPROVED: &str = "loom:pr";
+const REVIEW_REQUESTED: &str = "loom:review-requested";
+
 /// An agent is actively working the PR.
 const IN_FLIGHT_LABELS: [&str; 2] = ["loom:reviewing", "loom:treating"];
 
@@ -288,6 +294,63 @@ pub fn ever_flagged(bodies: &[String]) -> bool {
     bodies.iter().any(|b| b.contains(FLAGGED_MARKER_PREFIX))
 }
 
+fn line_has_flagged_marker(line: &str) -> bool {
+    crate::merge_pr::sequence::html_comment_spans(line)
+        .into_iter()
+        .any(|span| {
+            let comment = format!("<!--{span}-->");
+            let Some(rest) = comment
+                .strip_prefix(FLAGGED_MARKER_PREFIX)
+                .and_then(|s| s.strip_suffix("-->"))
+            else {
+                return false;
+            };
+            let mut parts = rest.split_whitespace();
+            let parent_ok = parts
+                .next()
+                .and_then(|p| p.strip_prefix("parent="))
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|n| n > 0);
+            let head_ok = parts
+                .next()
+                .and_then(|h| h.strip_prefix("head="))
+                .is_some_and(|sha| {
+                    (7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+            parent_ok && head_ok && parts.next().is_none()
+        })
+}
+
+fn line_has_retargeted_marker(line: &str) -> bool {
+    crate::merge_pr::sequence::html_comment_spans(line)
+        .into_iter()
+        .any(|span| format!("<!--{span}-->").starts_with(RETARGETED_MARKER_PREFIX))
+}
+
+/// Whether `bodies` (trusted comments, oldest first) carries an active
+/// `<!-- loom:orphan-stack flagged parent=<N> head=<sha> -->` marker not yet
+/// superseded by `<!-- loom:orphan-stack replaced by=<R> -->` or a newer
+/// `<!-- loom:orphan-stack retargeted ... -->` marker (#17368).
+#[must_use]
+pub fn active_orphan_flag(bodies: &[String]) -> bool {
+    if crate::orphan_replace::replaced_by(bodies).is_some() {
+        return false;
+    }
+    let mut latest_flagged: Option<usize> = None;
+    let mut latest_retargeted: Option<usize> = None;
+    for (idx, body) in bodies.iter().enumerate() {
+        for line in body.lines() {
+            if line_has_flagged_marker(line) {
+                latest_flagged = Some(idx);
+            }
+            if line_has_retargeted_marker(line) {
+                latest_retargeted = Some(idx);
+            }
+        }
+    }
+    latest_flagged.is_some_and(|f| latest_retargeted.is_none_or(|r| f > r))
+}
+
 /// Why a child was flagged instead of restacked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlagReason {
@@ -398,11 +461,11 @@ pub fn flag_comment_body(ctx: &FlagContext<'_>, reason: &FlagReason) -> String {
         // #10771 forbids the rewrite the fix needs; never hand out a
         // force-push recipe as routine in a merge-mode repository.
         FlagReason::MergeMode => format!(
-            "Added `{MERGE_CONFLICT}`. Doctor picks this PR up and opens a replacement PR from \
-             `{}` that carries only this PR's own commits (`{}..{}`), then links the two and \
-             closes this one. This branch is never rewritten, and the closed parent's commits \
-             never reach the default branch. The recipe is in `doctor.md`, \"Orphan-stack \
-             replacement\" (#12767).\n\n",
+            "Added `{CHANGES_REQUESTED}` and `{MERGE_CONFLICT}` (clearing any review or approval \
+             stage label). Doctor picks this PR up and opens a replacement PR from `{}` that \
+             carries only this PR's own commits (`{}..{}`), then links the two and closes this \
+             one. This branch is never rewritten, and the closed parent's commits never reach the \
+             default branch. The recipe is in `doctor.md`, \"Orphan-stack replacement\" (#12767).\n\n",
             ctx.retarget_to.unwrap_or("the default branch"),
             ctx.upstream,
             ctx.head,
@@ -441,8 +504,16 @@ pub fn flag_comment_body(ctx: &FlagContext<'_>, reason: &FlagReason) -> String {
             )
         }
     };
+    let verdict_line = if matches!(reason, FlagReason::MergeMode)
+        && crate::merge_pr::sequence::is_full_sha(ctx.head)
+    {
+        format!("{}{} verdict=changes-requested -->\n", super::VERDICT_MARKER_PREFIX, ctx.head)
+    } else {
+        String::new()
+    };
     format!(
         "{marker}\n\
+         {verdict_line}\
          ## {heading}\n\n\
          {situation}\n\n\
          {why}\n\n\
@@ -601,7 +672,22 @@ pub fn reconcile_with(
             stats.skipped += 1;
             continue;
         };
+        if crate::orphan_replace::replaced_by(&bodies).is_some() {
+            continue;
+        }
         if already_flagged(&bodies, parent.number, head) {
+            if forge.strategy() != Strategy::Rebase
+                && !crate::champion_hold::doctor_cycle_capped(&bodies)
+                && needs_doctor_queue_labels(child)
+            {
+                if stack_reconcile::branch_lease_blocks(branch, |issue| {
+                    forge.issue_lease_fresh(issue).unwrap_or(true)
+                }) {
+                    stats.skipped += 1;
+                    continue;
+                }
+                repair_flagged_merge_mode(forge, child, head, &bodies, &mut stats);
+            }
             continue;
         }
         if stack_reconcile::branch_lease_blocks(branch, |issue| {
@@ -626,20 +712,19 @@ pub fn reconcile_with(
         let display_onto = format!("{}/{default_branch}", git::REMOTE);
 
         if forge.strategy() != Strategy::Rebase {
-            flag(
-                forge,
-                &orphan_ctx(
-                    child.number,
-                    branch,
-                    head,
-                    parent.number,
-                    &display_onto,
-                    upstream_shown,
-                    default_branch,
-                ),
-                &FlagReason::MergeMode,
-                &mut stats,
+            if crate::champion_hold::doctor_cycle_capped(&bodies) {
+                continue;
+            }
+            let ctx = orphan_ctx(
+                child.number,
+                branch,
+                head,
+                parent.number,
+                &display_onto,
+                upstream_shown,
+                default_branch,
             );
+            flag_merge_mode(forge, child, &ctx, &mut stats);
             continue;
         }
         // Only Loom's own branches in this repository are rewritten. A human
@@ -917,6 +1002,94 @@ fn flag(
     log::info!(
         "claim_reconciliation (orphan stack): flagged PR #{} ({MERGE_CONFLICT}) — {reason:?} \
          (#12760)",
+        ctx.pr
+    );
+}
+
+fn needs_doctor_queue_labels(pr: &RestPull) -> bool {
+    !pr.has_label(CHANGES_REQUESTED)
+        || !pr.has_label(MERGE_CONFLICT)
+        || pr.has_label(APPROVED)
+        || pr.has_label(REVIEW_REQUESTED)
+}
+
+fn route_to_doctor_labels(forge: &impl OrphanForge, child: &RestPull) -> bool {
+    for label in [MERGE_CONFLICT, CHANGES_REQUESTED] {
+        if !child.has_label(label) {
+            if let Err(e) = forge.add_label(child.number, label) {
+                log::warn!(
+                    "claim_reconciliation (orphan stack): PR #{}: adding {label} failed: {e}",
+                    child.number
+                );
+                return false;
+            }
+        }
+    }
+    for label in [APPROVED, REVIEW_REQUESTED] {
+        if child.has_label(label) {
+            if let Err(e) = forge.remove_label(child.number, label) {
+                log::warn!(
+                    "claim_reconciliation (orphan stack): PR #{}: removing {label} failed: {e}",
+                    child.number
+                );
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn repair_flagged_merge_mode(
+    forge: &impl OrphanForge,
+    child: &RestPull,
+    head: &str,
+    bodies: &[String],
+    stats: &mut OrphanStats,
+) {
+    if !route_to_doctor_labels(forge, child) {
+        return;
+    }
+    if super::extract_latest_verdict_sha(bodies, super::VerdictKind::ChangesRequested).as_deref()
+        != Some(head)
+    {
+        let anchor = format!(
+            "{}{head} verdict=changes-requested -->\n\
+             Routing orphaned stacked PR #{} to Doctor (`{CHANGES_REQUESTED}` + \
+             `{MERGE_CONFLICT}`) per `orphan-stack-replacement.md` (#12767, #17368).",
+            super::VERDICT_MARKER_PREFIX,
+            child.number,
+        );
+        if let Err(e) = forge.comment(child.number, &anchor) {
+            log::warn!(
+                "claim_reconciliation (orphan stack): PR #{}: verdict anchor comment failed: {e}",
+                child.number
+            );
+        }
+    }
+    stats.flagged += 1;
+}
+
+/// Merge-mode flag (#12760, #17368): transition the unheld child onto Doctor's
+/// queue (`+loom:merge-conflict`, `+loom:changes-requested`, `-loom:pr`,
+/// `-loom:review-requested`) before posting the marker-bearing flag comment so
+/// a failed label write is retried on the next tick.
+fn flag_merge_mode(
+    forge: &impl OrphanForge,
+    child: &RestPull,
+    ctx: &FlagContext<'_>,
+    stats: &mut OrphanStats,
+) {
+    if !route_to_doctor_labels(forge, child) {
+        return;
+    }
+    if let Err(e) = forge.comment(ctx.pr, &flag_comment_body(ctx, &FlagReason::MergeMode)) {
+        log::warn!("claim_reconciliation (orphan stack): PR #{}: flag comment failed: {e}", ctx.pr);
+        return;
+    }
+    stats.flagged += 1;
+    log::info!(
+        "claim_reconciliation (orphan stack): routed PR #{} to Doctor ({CHANGES_REQUESTED} + \
+         {MERGE_CONFLICT}) — MergeMode (#12760, #17368)",
         ctx.pr
     );
 }
