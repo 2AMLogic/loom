@@ -1299,6 +1299,21 @@ mod tests {
     }
 
     #[test]
+    fn foreign_or_corrupt_queue_entries_do_not_stall_marks_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        registry::add(root, "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+        let queue = deferred::dir(root);
+        std::fs::create_dir_all(&queue).unwrap();
+        std::fs::write(queue.join("notes.txt"), "stray").unwrap();
+        let corrupt = uuid::Uuid::new_v4().to_string();
+        std::fs::write(queue.join(&corrupt), "{not json").unwrap();
+        assert_eq!(deferred::ids(root).unwrap().len(), 1);
+        assert!(read_marks(root, "zai").unwrap().is_empty());
+        deferred::recover(root).unwrap();
+    }
+
+    #[test]
     fn queued_responses_keep_their_account_scope_and_original_deadline() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();

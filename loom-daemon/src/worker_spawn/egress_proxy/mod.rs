@@ -60,6 +60,40 @@
 //! installs nothing, and every rotation request there is refused.
 
 #[cfg(test)]
+mod test_support {
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// Wait until the proxy's background writer has applied every queued
+    /// response and released the pool lock. Marks reads never block on that
+    /// writer, so a read taken right after the reply can still see the
+    /// previous marks.
+    pub(super) async fn settled(pool_dir: &Path) {
+        let queue = pool_dir.join(".bad_accounts.backoff.queue");
+        let lock = pool_dir.join(".bad_accounts.lock");
+        for _ in 0..500 {
+            let queued = std::fs::read_dir(&queue).map_or(0, Iterator::count);
+            if queued == 0 && !lock.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the proxy writer never settled");
+    }
+
+    /// Wait until the writer has durably prepared its journal.
+    pub(super) async fn pending_journal(path: &Path) {
+        for _ in 0..500 {
+            if path.is_file() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the proxy writer never prepared its journal");
+    }
+}
+
+#[cfg(test)]
 #[path = "contained_tests.rs"]
 mod contained_tests;
 pub mod exec;

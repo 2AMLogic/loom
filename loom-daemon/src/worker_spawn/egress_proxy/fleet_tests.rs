@@ -10,6 +10,7 @@
 //! outranks ([`past`]).
 
 use super::registry::{Record, Registry};
+use super::test_support::{pending_journal, settled};
 use super::{server, HeaderStyle, Placeholder, Upstream};
 use crate::api_keys_pool::bad_marks;
 use crate::api_keys_pool::fleet::{Captain, Link, Site};
@@ -176,22 +177,6 @@ async fn send_request(
         ),
     )
     .await
-}
-
-/// Wait until the proxy's background writer has applied every queued response
-/// and released the pool lock. Marks reads never block on that writer, so a
-/// read taken right after the reply can still see the previous marks.
-async fn settled(pool_dir: &std::path::Path) {
-    let queue = pool_dir.join(".bad_accounts.backoff.queue");
-    let lock = pool_dir.join(".bad_accounts.lock");
-    for _ in 0..500 {
-        let queued = std::fs::read_dir(&queue).map_or(0, Iterator::count);
-        if queued == 0 && !lock.exists() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the proxy writer never settled");
 }
 
 /// Wait until the wall clock is past `second`.
@@ -591,8 +576,10 @@ async fn a_proxy_refusal_interrupted_after_prepare_is_visible_to_the_first_reade
         std::os::unix::fs::symlink(&pending, &marks).unwrap();
         let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
         assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+        // The reply only waits for the receipt; the journal comes from the
+        // writer, which stops there because the marks file is invalid.
+        pending_journal(&pending).await;
         assert!(select_api_key_in(&site, PROVIDER, Some(ENV), Some(CLASS), None).is_err());
-        assert!(pending.is_file());
         std::fs::remove_file(marks).unwrap();
         let log = format!("# LOOM_LAUNCH {{\"credentialSource\":\"pool\",\"credentialProvider\":\"zai\",\"credentialAccount\":\"alpha\",\"credentialProxied\":true,\"model\":\"{CLASS}\",\"runtime\":\"opencode\"}}\n{RATE_LIMITED}");
         let replay = || {

@@ -12,6 +12,7 @@
 //! reviewer can check without docker, a provider key and a fleet host. The
 //! end-to-end run is the issue's own out-of-band acceptance criterion.
 
+use super::test_support::settled;
 use super::*;
 use crate::worker_spawn::containment;
 use serde_json::json;
@@ -1148,22 +1149,6 @@ fn the_usage_marker_is_keyed_by_launch_id_and_written_to_the_launch_log() {
     assert!(line.ends_with(" x-ratelimit-reset=1_s__x_y"), "{line}");
     assert!(line.contains("account=none"), "{line}");
     assert!(!line.contains("sk-fake-real-credential"), "{line}");
-}
-
-/// Wait until the proxy's background writer has applied every queued response
-/// and released the pool lock. Marks reads never block on that writer, so a
-/// read taken right after the reply can still see the previous marks.
-async fn settled(pool_dir: &std::path::Path) {
-    let queue = pool_dir.join(".bad_accounts.backoff.queue");
-    let lock = pool_dir.join(".bad_accounts.lock");
-    for _ in 0..500 {
-        let queued = std::fs::read_dir(&queue).map_or(0, Iterator::count);
-        if queued == 0 && !lock.exists() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("the proxy writer never settled");
 }
 
 #[tokio::test]

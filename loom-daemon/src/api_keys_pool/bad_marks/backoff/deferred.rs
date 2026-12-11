@@ -43,6 +43,18 @@ impl Receipt {
     }
 }
 
+/// A corrupt receipt is skipped with a warning rather than failing every
+/// marks read and key selection for the provider.
+fn read_receipt(root: &Path, id: u128) -> Option<Receipt> {
+    match read_json::<Receipt>(&path(root, id)) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            log::warn!("ignoring unreadable proxy response receipt: {error}");
+            None
+        }
+    }
+}
+
 pub(super) fn ids(root: &Path) -> Result<Vec<u128>, String> {
     let entries = match fs::read_dir(dir(root)) {
         Ok(entries) => entries,
@@ -53,13 +65,17 @@ pub(super) fn ids(root: &Path) -> Result<Vec<u128>, String> {
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
-        let name = name.to_str().ok_or("invalid proxy response receipt name")?;
-        if !crate::fs_util::is_staging_name(name) {
-            let id = Uuid::parse_str(name).map_err(|_| "invalid proxy response receipt name")?;
-            if id.to_string() != name {
-                return Err("invalid proxy response receipt name".into());
-            }
-            ids.push(id.as_u128());
+        let Some(name) = name.to_str() else {
+            log::warn!("ignoring foreign entry {:?} in {}", entry.file_name(), dir(root).display());
+            continue;
+        };
+        if crate::fs_util::is_staging_name(name) {
+            continue;
+        }
+        match Uuid::parse_str(name) {
+            Ok(id) if id.to_string() == name => ids.push(id.as_u128()),
+            // One foreign file must not stall key selection for the provider.
+            _ => log::warn!("ignoring foreign entry {name:?} in {}", dir(root).display()),
         }
     }
     Ok(ids)
@@ -70,7 +86,7 @@ pub(super) fn ids(root: &Path) -> Result<Vec<u128>, String> {
 pub(super) fn interim_marks(root: &Path, ids: &[u128]) -> Result<Vec<BadMark>, String> {
     let mut marks = Vec::new();
     for &id in ids {
-        let Some(receipt) = read_json::<Receipt>(&path(root, id))? else {
+        let Some(receipt) = read_receipt(root, id) else {
             continue;
         };
         let (at_ms, until) = match receipt.response {
@@ -118,7 +134,7 @@ pub(super) fn drain(
 ) -> Result<Option<Vec<(Classification, MarkWrite)>>, String> {
     let mut requested_writes = None;
     for id in ids(root)? {
-        if let Some(receipt) = read_json::<Receipt>(&path(root, id))? {
+        if let Some(receipt) = read_receipt(root, id) {
             if is_registered(root, "zai", &receipt.account)? {
                 let writes = receipt.apply(root, id)?;
                 if Some(id) == requested {
