@@ -1229,7 +1229,7 @@ fn dispatch_resolve(root: &Path, role: &str) -> Decision {
     let context = super::DispatchContext {
         intent: ceiling::Intent::Dispatch,
         role_tick: false,
-        escalation: None,
+        ..Default::default()
     };
     super::resolve_runtime_for(root, role, None, 0, context).unwrap()
 }

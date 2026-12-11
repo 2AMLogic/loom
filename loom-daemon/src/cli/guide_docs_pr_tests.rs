@@ -23,9 +23,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use chrono::{TimeZone, Utc};
+use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::cli::guide_work_plan::{record_receipt, GuideCommand, RECEIPT_FILE};
+use crate::cli::guide_work_plan::{
+    record_receipt, record_written_receipt, splice_file, written_render_hash, GuideCommand,
+    RECEIPT_FILE,
+};
 
 const GUIDE_MD: &str = include_str!("../../../defaults/.claude/commands/loom/guide-documents.md");
 const BRANCH: &str = "docs/guide-update-20261128-000000";
@@ -399,8 +403,8 @@ impl Fixture {
         fs::write(self.root.join(".loom/config.json"), json).unwrap();
     }
 
-    fn receipt(&self, outcome: &str, render_hash: &str) {
-        record_receipt(&self.wt, outcome, render_hash).unwrap();
+    fn receipt(&self, render_hash: &str) {
+        record_written_receipt(&self.wt, render_hash).unwrap();
     }
 
     /// Changes to tracked files only: `reset --hard` leaves untracked files.
@@ -593,7 +597,7 @@ fn the_receipt_is_read_from_the_file_and_is_always_one_line() {
     let tmp = tempfile::tempdir().unwrap();
     assert_eq!(read_work_plan_receipt(tmp.path()), None, "no file: NOT RUN");
 
-    record_receipt(tmp.path(), "written", "6c47a827e98f").unwrap();
+    record_written_receipt(tmp.path(), "6c47a827e98f").unwrap();
     assert_eq!(
         read_work_plan_receipt(tmp.path()),
         Some(WorkPlanReceipt {
@@ -920,7 +924,7 @@ fn the_verb_is_reachable_as_guide_create_docs_pr() {
 fn a_tick_with_a_delta_commits_rechecks_pushes_and_opens_the_pr_with_the_rendered_body() {
     let fx = Fixture::new();
     fx.edit("WORK_LOG.md", edited_work_log());
-    fx.receipt("written", "6c47a827e98f");
+    fx.receipt("6c47a827e98f");
     let (result, out) = run(&fx.env());
     result.unwrap();
 
@@ -1856,15 +1860,76 @@ fn plan_body_region_changed_with_receipt_proceeds() {
     let fx = Fixture::new();
     commit_plan_in_fixture(&fx, &plan_with_region(STAMP_BASE, REGION_BASE, "Footer."));
     fx.edit("WORK_PLAN.md", &plan_with_region(STAMP_HEAD, REGION_HEAD, "Footer."));
-    fx.receipt("written", "6c47a827e98f");
+    fx.receipt("acee8c26a3e6");
 
     let (result, _) = run(&fx.env());
     result.unwrap();
     assert_eq!(fx.committed_files(), "WORK_PLAN.md\n");
     assert_eq!(
         receipt_lines(&fx.pr_body()),
-        vec!["- **WORK_PLAN check**: written (render-hash 6c47a827e98f".to_string()]
+        vec!["- **WORK_PLAN check**: written (render-hash acee8c26a3e6".to_string()]
     );
+    fx.assert_lock_released_once();
+}
+
+#[test]
+#[serial_test::serial]
+fn a_region_step_3_spliced_is_rendered_with_its_stamp_free_render_hash() {
+    // #17358: Step 3's splice records the `written` receipt itself, with a
+    // hash derived from the plan body it wrote. What reaches the PR body is
+    // that hash — the stamp-free one the #15220 gate recomputes from the
+    // committed head region, never the hash of the stamped region a tick
+    // used to publish.
+    let fx = Fixture::new();
+    commit_plan_in_fixture(&fx, &plan_with_region(STAMP_BASE, REGION_BASE, "Footer."));
+    let derived = splice_file(&fx.wt, &format!("{STAMP_HEAD}\n{REGION_HEAD}\n")).unwrap();
+
+    let (result, _) = run(&fx.env());
+    result.unwrap();
+    assert_eq!(fx.committed_files(), "WORK_PLAN.md\n");
+
+    let gate_hash = |text: &str| {
+        let mut digest = hex::encode(Sha256::digest(format!("{text}\n").as_bytes()));
+        digest.truncate(12);
+        digest
+    };
+    assert_eq!(derived, gate_hash(REGION_HEAD));
+    assert_ne!(derived, gate_hash(&format!("{STAMP_HEAD}\n{REGION_HEAD}")));
+    assert_eq!(
+        written_render_hash(&git(&fx.wt, &["show", "HEAD:WORK_PLAN.md"])).unwrap(),
+        derived,
+        "the receipt still describes the committed head region"
+    );
+    assert_eq!(
+        receipt_lines(&fx.pr_body()),
+        vec![format!(
+            "- **WORK_PLAN check**: written (render-hash {derived}"
+        )]
+    );
+    let regex = regex::Regex::new(REVIEWER_GATE_RECEIPT).unwrap();
+    let pr_body = fx.pr_body();
+    let line = pr_body
+        .lines()
+        .find(|line| line.contains("**WORK_PLAN check**"))
+        .unwrap();
+    assert_eq!(regex.captures(line).unwrap().get(1).unwrap().as_str(), derived);
+    fx.assert_lock_released_once();
+}
+
+#[test]
+#[serial_test::serial]
+fn a_written_receipt_that_staging_invalidated_is_refused() {
+    // #17358: the post-stage hook rewrites the plan after the splice hashed
+    // it, so the receipt no longer describes the blob Step 5 would publish.
+    let fx = Fixture::new();
+    commit_plan_in_fixture(&fx, &plan_with_region(STAMP_BASE, REGION_BASE, "Footer."));
+    splice_file(&fx.wt, &format!("{STAMP_HEAD}\n{REGION_HEAD}\n")).unwrap();
+    fx.hook("sed -i 's/$/ /' WORK_PLAN.md\necho WORK_PLAN.md");
+
+    let (result, _) = run(&fx.env());
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("claims render-hash"), "{error}");
+    assert!(error.contains("#17358"), "{error}");
     fx.assert_lock_released_once();
 }
 
@@ -1924,7 +1989,7 @@ fn stamp_only_edit_to_plan_body_region_is_refused_matching_15220() {
     let fx = Fixture::new();
     commit_plan_in_fixture(&fx, &plan_with_region(STAMP_BASE, REGION_BASE, "Footer."));
     fx.edit("WORK_PLAN.md", &plan_with_region(STAMP_HEAD, REGION_BASE, "Footer."));
-    fx.receipt("written", "6c47a827e98f");
+    fx.receipt("6c47a827e98f");
 
     let (result, _) = run(&fx.env());
     let error = result

@@ -137,6 +137,38 @@ fn the_probe_reads_the_writers_snapshot_once_for_every_repo() {
     assert!(calls[0].contains("cfg-writer"), "{calls:?}");
 }
 
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn live_permission_rechecks_the_writers_warm_installation_snapshot() {
+    use crate::write_scope::probe::Cached;
+
+    let env = Env::new(&[]);
+    let fake = Listing::new(env.tmp.path());
+    fake.set("notmodified", "yes");
+    fake.set("repo", "{}");
+    let config_dir = env.tmp.path().join("cfg-writer");
+    let probe = Cached {
+        inner: GhProbe::new(fake.gh.clone(), Some(config_dir.clone())),
+        key_dir: Some(config_dir),
+    };
+    let repo = "acme/app";
+    fake.set("page1", &page(1, &[(1, repo, true)]));
+    assert_eq!(probe.permission(repo), Permission::Write);
+    assert_eq!(fake.listing_calls(), 1);
+
+    fake.set("page1", &page(0, &[]));
+    assert_eq!(probe.permission(repo), Permission::Write);
+    assert!(matches!(probe.current_permission(repo), Permission::Insufficient(_)));
+    assert_eq!(fake.listing_calls(), 2, "{:?}", fake.calls());
+
+    fake.set("page1", &page(1, &[(1, repo, true)]));
+    assert_eq!(probe.current_permission(repo), Permission::Write);
+    fake.set("mode", "fail");
+    assert!(matches!(probe.current_permission(repo), Permission::Unknown(_)));
+    assert_eq!(fake.listing_calls(), 4, "{:?}", fake.calls());
+    assert!(fake.calls().iter().all(|call| call.contains("cfg-writer")));
+}
+
 /// A user credential keeps its per-repo read (leg 1).
 #[test]
 fn a_user_credential_probe_falls_back_to_leg_one() {

@@ -393,6 +393,41 @@ impl OperatorDecisionCommand {
     }
 }
 
+/// Bind the receipt, scope check and forge I/O to the same repository (#17347).
+fn attended_forge(
+    writer: &WorkflowWriter,
+    root: &Path,
+    repo: &str,
+    explicit: bool,
+) -> crate::operator_decision::cli::GhForge {
+    writer
+        .clone()
+        .forge(root.to_path_buf(), Some(repo.to_owned()))
+        .with_call_site("operator_decision.resolve")
+        .with_resolve_repo_selection(explicit)
+}
+
+fn resolve_item_forge<'a>(
+    writer: &'a WorkflowWriter,
+    root: &'a Path,
+) -> impl FnMut(&resolve::ResolveItem) -> Box<dyn resolve::ResolveForge> + 'a {
+    move |item| Box::new(attended_forge(writer, root, &item.repo, item.repo_explicit == Some(true)))
+}
+
+/// Resolve the single-item target once and keep the operator's selection.
+fn single_repo(
+    writer: &WorkflowWriter,
+    root: &Path,
+    repo: Option<&str>,
+) -> Result<(String, bool), String> {
+    let named = repo.map(str::trim).filter(|r| !r.is_empty());
+    let pinned = writer
+        .clone()
+        .forge(root.to_path_buf(), named.map(str::to_owned))
+        .repo()?;
+    Ok((pinned.to_ascii_lowercase(), named.is_some()))
+}
+
 /// The `resolve` shim: parse the effect, insist on an attended session unless
 /// this is a read-only `--dry-run`, and confirm by having the operator type the
 /// option id.
@@ -436,9 +471,14 @@ fn run_resolve(
     }
     let root = default_repo_root();
     let policy = crate::comment_trust::TrustPolicy::for_root(&root);
-    let mut forge = writer
-        .forge(root, repo)
-        .with_call_site("operator_decision.resolve");
+    let (repo, explicit) = match single_repo(&writer, &root, repo.as_deref()) {
+        Ok(selection) => selection,
+        Err(e) => {
+            let _ = writeln!(err, "operator-decision: could not determine the repository: {e}");
+            return cli::exit::FORGE;
+        }
+    };
+    let mut forge = attended_forge(&writer, &root, &repo, explicit);
     let req = resolve::ResolveRequest {
         issue,
         option,
@@ -505,14 +545,6 @@ fn run_resolve_batch(
     };
     let root = default_repo_root();
     let policy = crate::comment_trust::TrustPolicy::for_root(&root);
-    let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
-        Box::new(
-            writer
-                .clone()
-                .forge(root.clone(), Some(repo.to_string()))
-                .with_call_site("operator_decision.resolve"),
-        )
-    };
     let req = resolve::BatchRequest {
         items,
         effect,
@@ -524,6 +556,7 @@ fn run_resolve_batch(
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).is_ok() && line.trim() == expected
     };
+    let mut forge_for = resolve_item_forge(&writer, &root);
     resolve::resolve_batch(&mut forge_for, &policy, &req, &mut confirm, out, err)
 }
 
@@ -548,8 +581,8 @@ fn run_prepare(
         }
     };
     let root = default_repo_root();
-    let repo = match writer.clone().forge(root.clone(), repo).repo() {
-        Ok(r) => r.to_ascii_lowercase(),
+    let (repo, explicit) = match single_repo(&writer, &root, repo.as_deref()) {
+        Ok(selection) => selection,
         Err(e) => {
             let _ = writeln!(err, "operator-decision: could not determine the repository: {e}");
             return cli::exit::FORGE;
@@ -557,6 +590,7 @@ fn run_prepare(
     };
     let item = resolve::ResolveItem {
         repo,
+        repo_explicit: Some(explicit),
         issue,
         option,
     };
@@ -626,16 +660,8 @@ fn run_prepare_items(
         }
     };
     let policy = crate::comment_trust::TrustPolicy::for_root(root);
-    let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
-        Box::new(
-            writer
-                .clone()
-                .forge(root.to_path_buf(), Some(repo.to_string()))
-                .with_call_site("operator_decision.resolve"),
-        )
-    };
     resolve::prepare(
-        &mut forge_for,
+        &mut resolve_item_forge(&writer, root),
         &policy,
         &resolve::PrepareRequest {
             items,
@@ -696,18 +722,11 @@ fn run_resolve_attested(
         }
     };
     let policy = crate::comment_trust::TrustPolicy::for_root(&root);
-    let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
-        Box::new(
-            writer
-                .clone()
-                .forge(root.clone(), Some(repo.to_string()))
-                .with_call_site("operator_decision.resolve"),
-        )
-    };
     let checker = attest::Checker {
         key: &key,
         store: &store,
     };
+    let mut forge_for = resolve_item_forge(&writer, &root);
     resolve::resolve_attested(&mut forge_for, &policy, &checker, &att, attest::now_unix(), out, err)
 }
 
@@ -769,12 +788,8 @@ fn run_resolve_session(
             option,
             repo,
         } => {
-            let repo = match writer
-                .clone()
-                .forge(root.clone(), repo.map(str::to_string))
-                .repo()
-            {
-                Ok(r) => r.to_ascii_lowercase(),
+            let (repo, explicit) = match single_repo(&writer, &root, repo) {
+                Ok(selection) => selection,
                 Err(e) => {
                     let _ =
                         writeln!(err, "operator-decision: could not determine the repository: {e}");
@@ -783,6 +798,7 @@ fn run_resolve_session(
             };
             vec![resolve::ResolveItem {
                 repo,
+                repo_explicit: Some(explicit),
                 issue,
                 option: option.to_string(),
             }]
@@ -805,14 +821,7 @@ fn run_resolve_session(
         }
     };
     let policy = crate::comment_trust::TrustPolicy::for_root(&root);
-    let mut forge_for = |repo: &str| -> Box<dyn resolve::ResolveForge> {
-        Box::new(
-            writer
-                .clone()
-                .forge(root.clone(), Some(repo.to_string()))
-                .with_call_site("operator_decision.resolve"),
-        )
-    };
+    let mut forge_for = resolve_item_forge(&writer, &root);
     resolve::resolve_session(
         &mut forge_for,
         &policy,
@@ -955,6 +964,20 @@ fn no_trusted_key_refusal(unattended: Option<Unattended>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_resolve_preserves_whether_the_operator_named_the_repository() {
+        let env = crate::forge_repo_facts::test_support::Env::new(&[]);
+        let root = env.repo("widgets", &[("origin", "https://github.com/acme/widgets.git")]);
+        let single = |repo| single_repo(&WorkflowWriter::Gh, &root, repo);
+        for (input, explicit) in [
+            (None, false),
+            (Some(" "), false),
+            (Some("Acme/Widgets"), true),
+        ] {
+            assert_eq!(single(input), Ok(("acme/widgets".into(), explicit)));
+        }
+    }
 
     const NO_TERMINAL_CAUSE: &str = "operator-decision: REFUSED - an operator resolution is an \
                                     attended action: stdin/stderr is not a terminal: an operator \

@@ -851,8 +851,8 @@ impl GhInvocation {
     }
 
     /// Record this execution under `role` (#9872) — for a caller that routes
-    /// its own reads (`forge_etag_store`, `ci_telemetry`). The choke point's
-    /// own routing sets it itself.
+    /// its own reads (`forge_etag_store`). The choke point's own routing sets
+    /// it itself.
     #[must_use]
     pub fn identity_role(mut self, role: crate::forge_identity::IdentityRole) -> Self {
         self.role = Some(role);

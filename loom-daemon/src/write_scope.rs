@@ -93,6 +93,8 @@ pub(crate) struct Inputs<'a> {
     /// Whether the target was named explicitly (`--repo`) rather than resolved
     /// from the checkout.
     pub(crate) explicit: bool,
+    /// Whether attended scope is available for an explicit selection (#17347).
+    pub(crate) attended_explicit: bool,
     /// The checkout's `origin`, when it has one.
     pub(crate) origin: Option<&'a str>,
     /// Is this repository managed? Lazily evaluated: most calls never need
@@ -165,7 +167,7 @@ pub(crate) fn decide_classified(inputs: &Inputs<'_>, probe: &dyn PermissionProbe
             }
         }
     }
-    if !(inputs.managed)(&target.nwo) {
+    if !(inputs.attended_explicit && inputs.explicit) && !(inputs.managed)(&target.nwo) {
         return Decision::deny(
             RefusalClass::UnmanagedRepo,
             repo,
@@ -176,7 +178,14 @@ pub(crate) fn decide_classified(inputs: &Inputs<'_>, probe: &dyn PermissionProbe
             ),
         );
     }
-    match probe.permission(&target.nwo) {
+    // The waiver leaves the probe as the only repository check, so it must be
+    // a current answer, not a cached or stale-graced WRITE (#17347).
+    let answer = if inputs.attended_explicit && inputs.explicit {
+        probe.current_permission(&target.nwo)
+    } else {
+        probe.permission(&target.nwo)
+    };
+    match answer {
         Permission::Write => Decision {
             verdict: Verdict::Allow(target.nwo.clone()),
             class: None,
@@ -496,6 +505,40 @@ fn establish_owner_writer(
     }
 }
 
+/// [`may_write_from_at`] for an attended operator resolution (#17347).
+/// `repo` pins the target used for I/O. `explicit` tracks whether the
+/// operator named it, independently of how the forge receives the target.
+/// The caller enforces its mode's attendance requirements (terminal
+/// confirmation, signed attestation, or an explicit attended session), and
+/// this function independently checks for dispatched-run markers.
+///
+/// Operator workstations do not clone or daemon-register every fleet
+/// repository locally, so an explicit `OWNER/REPO` from an attended session
+/// does not require local workspace-registry membership (rule 2); rule 3
+/// (`Permission::Write` under the resolved credential) still vets the target,
+/// so a third-party public repository without `WRITE` permission is still
+/// refused. Whenever `repo` is omitted or any dispatched-run marker is set,
+/// full [`may_write_from_at`] (including rule 1 `origin` match and rule 2
+/// `is_managed`) applies unchanged.
+#[must_use]
+pub(crate) fn may_write_resolve_from_at(
+    cwd: &Path,
+    repo: Option<&str>,
+    explicit: bool,
+    what: &str,
+) -> Verdict {
+    let selection = RepoSelection::from_arg(repo, explicit);
+    let attended = crate::operator_decision::resolve::attended_explicit_allowed(
+        crate::operator_decision::resolve::dispatched_marker(),
+    );
+    let (decision, credential_dir, _) =
+        may_write_decision_conn_mode(cwd, selection, &default_gh(), attended);
+    if !decision.verdict.is_allowed() {
+        emit_refused(cwd, credential_dir.as_deref(), &decision, what);
+    }
+    decision.verdict
+}
+
 /// [`may_write_from`]'s decision, run through `gh`, and the per-owner
 /// credential directory it probed (`None`: the process's own).
 pub(crate) fn may_write_decision(
@@ -515,41 +558,80 @@ pub(crate) fn may_write_decision_conn(
     repo: Option<&str>,
     gh: &Path,
 ) -> (Decision, Option<PathBuf>, Option<crate::forge_cmd::GiteaConfig>) {
+    may_write_decision_conn_mode(cwd, RepoSelection::from_arg(repo, true), gh, false)
+}
+
+enum RepoSelection<'a> {
+    Unpinned,
+    Explicit(&'a str),
+    Inferred(&'a str),
+}
+
+impl<'a> RepoSelection<'a> {
+    fn from_arg(repo: Option<&'a str>, explicit: bool) -> Self {
+        match repo.map(str::trim).filter(|r| !r.is_empty()) {
+            Some(r) if explicit => Self::Explicit(r),
+            Some(r) => Self::Inferred(r),
+            None => Self::Unpinned,
+        }
+    }
+}
+
+fn may_write_decision_conn_mode(
+    cwd: &Path,
+    selection: RepoSelection<'_>,
+    gh: &Path,
+    attended_explicit_allowed: bool,
+) -> (Decision, Option<PathBuf>, Option<crate::forge_cmd::GiteaConfig>) {
     let root = checkout_root(cwd);
     let remotes = target::read_remotes(&root);
     let origin = target::origin_nwo(&remotes);
-    let explicit = repo.map(str::trim).filter(|r| !r.is_empty());
-    let target = match explicit {
-        Some(r) => match target::nwo_from_repo_arg(r) {
-            Some(nwo) => Some(GhTarget {
-                nwo,
-                via: "--repo".into(),
-            }),
-            None => {
-                return (
-                    Decision::deny(
-                        RefusalClass::NoTarget,
+    let explicit = matches!(selection, RepoSelection::Explicit(_));
+    let target = match selection {
+        RepoSelection::Explicit(r) | RepoSelection::Inferred(r) => {
+            match target::nwo_from_repo_arg(r) {
+                Some(nwo) => Some(GhTarget {
+                    nwo,
+                    via: if explicit {
+                        "--repo"
+                    } else {
+                        "resolved checkout"
+                    }
+                    .into(),
+                }),
+                None => {
+                    return (
+                        Decision::deny(
+                            RefusalClass::NoTarget,
+                            None,
+                            format!("`{r}` is not an OWNER/REPO"),
+                        ),
                         None,
-                        format!("`{r}` is not an OWNER/REPO"),
-                    ),
-                    None,
-                    None,
-                )
+                        None,
+                    )
+                }
             }
-        },
-        None => target::gh_target(&remotes, std::env::var("GH_REPO").ok().as_deref()),
+        }
+        RepoSelection::Unpinned => {
+            target::gh_target(&remotes, std::env::var("GH_REPO").ok().as_deref())
+        }
     };
     // #12606: the write carries the credential the facade resolves for its
     // cwd and its explicit target; vet that one, not the process's.
-    let explicit_nwo = explicit.and(target.as_ref().map(|t| t.nwo.as_str()));
-    let credential_dir =
-        crate::credential_preflight::gh_config_dir_for_call(Some(cwd), explicit_nwo);
+    // A pinned slug is passed to the forge as the request target even if
+    // policy must treat the selection as implicit.
+    let pinned_nwo = match selection {
+        RepoSelection::Unpinned => None,
+        _ => target.as_ref().map(|t| t.nwo.as_str()),
+    };
+    let credential_dir = crate::credential_preflight::gh_config_dir_for_call(Some(cwd), pinned_nwo);
     let managed = |r: &str| is_managed(&root, origin.as_deref(), r);
     let (probe, connection) = probe_for_conn(&root, credential_dir.clone(), gh);
     let decision = decide_classified(
         &Inputs {
             target,
-            explicit: explicit.is_some(),
+            explicit,
+            attended_explicit: attended_explicit_allowed,
             origin: origin.as_deref(),
             managed: &managed,
         },
@@ -661,6 +743,7 @@ fn root_decision_with(root: &Path, gh: &Path) -> Decision {
         &Inputs {
             target: target::gh_target(&remotes, gh_repo.as_deref()),
             explicit: false,
+            attended_explicit: false,
             origin: origin.as_deref(),
             managed: &managed,
         },
@@ -720,6 +803,7 @@ fn repo_decision_with(root: &Path, repo: &str, gh: &Path) -> Decision {
                 via: "an explicit repository".into(),
             }),
             explicit: true,
+            attended_explicit: false,
             origin: origin.as_deref(),
             managed: &managed,
         },
