@@ -309,7 +309,7 @@ fn lock_path(root: &Path, provider: &str) -> PathBuf {
 }
 
 mod backoff;
-pub(crate) use backoff::{observe_zai, observe_zai_launch, ZaiObservation};
+pub(crate) use backoff::{observe_zai, observe_zai_launch, ZaiObservation, ZaiResponse};
 
 #[derive(Default, serde::Deserialize)]
 struct PoolMarks {
@@ -336,13 +336,9 @@ fn releases_path(root: &Path, provider: &str) -> PathBuf {
 /// The message names the path and the *shape* of the failure only — `reason`
 /// is free text, and a parse error's own rendering can quote file contents.
 pub fn read_marks(root: &Path, provider: &str) -> Result<Vec<BadMark>, String> {
-    // Readers normally need only the atomically replaced marks file. A prepared
-    // Z.ai transaction may hold a newer deadline, so finish it before selection.
-    if provider == "zai"
-        && backoff::pending_path(root)
-            .try_exists()
-            .map_err(|e| e.to_string())?
-    {
+    // A queued proxy response or prepared transaction can own a newer
+    // deadline than the marks file. Install it before returning eligibility.
+    if provider == "zai" && backoff::needs_recovery(root)? {
         let _lock = lock_store(root, provider)?;
         return Ok(read_pool_marks(root, provider)?.marks);
     }
@@ -666,7 +662,7 @@ fn write_mark(
     };
     // `?`: refuse to rewrite an unusable file from an empty read, which would
     // permanently drop every other account's mark.
-    let mut marks = read_marks(root, provider)?;
+    let mut marks = read_pool_marks(root, provider)?.marks;
     let releases = read_releases(root, provider).unwrap_or_default();
     let mark = BadMark {
         name: name.to_owned(),
@@ -694,15 +690,18 @@ fn write_mark(
 }
 
 fn lock_registered(root: &Path, provider: &str, name: &str) -> Result<MkdirLock, String> {
-    let dir = provider_dir(root, provider);
-    let registered = list_account_files(&dir).map_err(|e| e.to_string())?;
-    if !registered
-        .iter()
-        .any(|p| p.file_stem().and_then(|s| s.to_str()) == Some(name))
-    {
+    if !is_registered(root, provider, name)? {
         return Err(format!("no such account {provider}/{name}"));
     }
     lock_store(root, provider)
+}
+
+fn is_registered(root: &Path, provider: &str, name: &str) -> Result<bool, String> {
+    let dir = provider_dir(root, provider);
+    let registered = list_account_files(&dir).map_err(|e| e.to_string())?;
+    Ok(registered
+        .iter()
+        .any(|p| p.file_stem().and_then(|s| s.to_str()) == Some(name)))
 }
 
 fn lock_store(root: &Path, provider: &str) -> Result<MkdirLock, String> {
@@ -828,7 +827,7 @@ pub fn unmark_for_class(
         return Err(no_such_mark(provider, name, model_class.as_deref()));
     }
     let _lock = lock_store(root, provider)?;
-    let mut marks = read_marks(root, provider)?;
+    let mut marks = read_pool_marks(root, provider)?.marks;
     // #16597: the unblock is this host's own word that the scope is usable,
     // and it must keep standing once the command returns. Every scope it
     // clears is recorded as released at `now`, so a later automatic signal
@@ -905,7 +904,7 @@ pub(super) fn forget(root: &Path, provider: &str, name: &str) -> Result<(), Stri
         backoff::forget(root, name)?;
     }
     if marks_path(root, provider).exists() {
-        let mut marks = read_marks(root, provider)?;
+        let mut marks = read_pool_marks(root, provider)?.marks;
         let before = marks.len();
         marks.retain(|m| m.name != name);
         if marks.len() != before {
@@ -992,7 +991,7 @@ pub fn release_for_class(
     }
     let _lock = lock_store(root, provider)?;
     let now = epoch_now();
-    let mut marks = read_marks(root, provider)?;
+    let mut marks = read_pool_marks(root, provider)?.marks;
     let mut released = Vec::new();
     let mut outlived = false;
     for mark in marks.iter().filter(|m| speaking(m) && m.is_active_at(now)) {

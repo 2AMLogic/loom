@@ -2,6 +2,8 @@
 use super::*;
 use crate::api_keys_pool::{classify::Classification, reset};
 use serde::{Deserialize, Serialize};
+mod deferred;
+use deferred::Receipt;
 
 const HISTORY: usize = 7; // From the seventh refusal even the minimum jitter reaches the cap.
 const LOCAL_REASON: &str = "rate-limited (local Z.ai exponential backoff)";
@@ -29,6 +31,10 @@ enum HistoryEntry {
     Legacy(u64),
     Success {
         success_ms: u64,
+        // Earlier stores may already have folded refusals after this reset
+        // into their prefix, before the first timestamp they retained.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        omitted_after: Option<usize>,
     },
     Response {
         at_ms: u64,
@@ -65,16 +71,16 @@ impl HistoryEntry {
 
     fn advance(&self, failures: usize) -> usize {
         match self {
-            Self::Success { .. } => 0,
+            Self::Success { omitted_after, .. } => omitted_after.unwrap_or(0),
             _ => failures.saturating_add(1),
         }
     }
 
     fn at_ms(&self) -> u64 {
         match self {
-            Self::Legacy(t) | Self::Response { at_ms: t, .. } | Self::Success { success_ms: t } => {
-                *t
-            }
+            Self::Legacy(t)
+            | Self::Response { at_ms: t, .. }
+            | Self::Success { success_ms: t, .. } => *t,
         }
     }
 }
@@ -86,13 +92,24 @@ enum Cursor {
     Response { line: usize, end: usize, at_ms: u64 },
 }
 
-pub(crate) enum ZaiObservation {
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum ZaiResponse {
     Success {
         at_ms: u64,
     },
     Refusal {
         at_ms: u64,
     },
+    Hold {
+        at_ms: u64,
+        until: u64,
+        kind: Classification,
+        source: reset::CooldownSource,
+    },
+}
+
+pub(crate) enum ZaiObservation {
+    Response(ZaiResponse),
     LogResponse {
         at_ms: u64,
         class: Classification,
@@ -175,6 +192,8 @@ struct Pending {
     account: String,
     streak: Streak,
     changes: Vec<Change>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<u128>,
 }
 
 pub(super) fn state_path(root: &Path) -> PathBuf {
@@ -186,7 +205,12 @@ pub(super) fn pending_path(root: &Path) -> PathBuf {
 }
 
 pub(super) fn state_exists(root: &Path) -> bool {
-    state_path(root).exists() || pending_path(root).exists()
+    state_path(root).exists() || pending_path(root).exists() || deferred::dir(root).exists()
+}
+
+pub(super) fn needs_recovery(root: &Path) -> Result<bool, String> {
+    Ok(pending_path(root).try_exists().map_err(|e| e.to_string())?
+        || !deferred::ids(root)?.is_empty())
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
@@ -221,7 +245,7 @@ pub(super) fn recover_pending(root: &Path) -> Result<(), String> {
     if let Some(pending) = read_json(&pending_path(root))? {
         install(root, pending)?;
     }
-    Ok(())
+    deferred::recover(root)
 }
 
 fn install(root: &Path, pending: Pending) -> Result<(), String> {
@@ -238,6 +262,9 @@ fn install(root: &Path, pending: Pending) -> Result<(), String> {
     let mut accounts = read_state(root, pool)?;
     accounts.insert(pending.account, pending.streak);
     write_state(root, &accounts)?;
+    if let Some(id) = pending.receipt {
+        deferred::remove(root, id)?;
+    }
     let path = pending_path(root);
     std::fs::remove_file(&path).map_err(|e| format!("cannot finish {}: {e}", path.display()))
 }
@@ -246,9 +273,32 @@ pub(crate) fn observe_zai(
     root: &Path,
     name: &str,
     model_class: Option<&str>,
-    observation: ZaiObservation,
+    response: ZaiResponse,
 ) -> Result<Vec<(Classification, MarkWrite)>, String> {
-    observe(root, name, model_class, None, &[(0, observation)], random_jitter)
+    validate_account(name)?;
+    if !is_registered(root, "zai", name)? {
+        return Err(format!("no such account zai/{name}"));
+    }
+    let id = uuid::Uuid::new_v4().as_u128();
+    let receipt = Receipt {
+        account: name.to_owned(),
+        class: model_class.map(str::to_owned),
+        response,
+    };
+    // Keep the lock through the error path: an interrupted install must not
+    // finish before its retry has been made durable.
+    let lock = lock_store(root, "zai");
+    let result = match &lock {
+        Ok(_) => receipt.apply(root, id),
+        Err(error) => Err(error.clone()),
+    };
+    if let Err(error) = result {
+        receipt
+            .save(root, id)
+            .map_err(|e| format!("{error}; could not save proxy response: {e}"))?;
+        return Err(format!("{error}; proxy response queued for recovery"));
+    }
+    result
 }
 
 pub(crate) fn observe_zai_launch(
@@ -326,23 +376,53 @@ impl Streak {
         let at_ms = entry.at_ms();
         let i = self.recent.partition_point(|e| e.at_ms() <= at_ms);
         if matches!(entry, HistoryEntry::Success { .. }) {
+            // A later delivery can put a refusal between two successes.
+            // Only resets at the same instant are interchangeable.
+            if matches!(self.recent[..i].last(), Some(HistoryEntry::Success { success_ms, .. }) if *success_ms == at_ms)
+            {
+                return;
+            }
             self.last_success_ms = self.last_success_ms.max(at_ms);
-            // Consecutive successes are a single reset. Retain the earliest
-            // boundary for repricing and the latest time for stale evidence.
-            if matches!(self.recent[..i].last(), Some(HistoryEntry::Success { .. })) {
-                return;
-            }
-            if matches!(self.recent.get(i), Some(HistoryEntry::Success { .. })) {
-                self.recent[i] = entry;
-                return;
-            }
-        } else if at_ms < self.last_success_ms {
+        } else if at_ms < self.last_success_ms
+            && self
+                .recent
+                .first()
+                .is_none_or(|e| self.last_success_ms < e.at_ms())
+        {
+            // The reset and everything before it have aged out of the history.
             return;
         }
         self.recent.insert(i, entry);
     }
 
     fn prune(&mut self, now: u64) {
+        // Older sidecars coalesced consecutive successes, keeping the last
+        // timestamp separately. Restore it if it can separate a live hold
+        // or two retained events whose order determines the current streak.
+        let last = self.last_success_ms;
+        if last > 0
+            && (last / 1000 + 900 > now || self.recent.first().is_some_and(|e| e.at_ms() <= last))
+        {
+            let i = self.recent.partition_point(|e| e.at_ms() < last);
+            if !self.recent[i..]
+                .iter()
+                .take_while(|e| e.at_ms() == last)
+                .any(|e| matches!(e, HistoryEntry::Success { .. }))
+            {
+                let omitted_after = if i == 0 {
+                    self.prefix_failures.replace(0).filter(|&n| n > 0)
+                } else {
+                    None
+                };
+                self.recent.insert(
+                    i,
+                    HistoryEntry::Success {
+                        success_ms: last,
+                        omitted_after,
+                    },
+                );
+            }
+        }
         // Beyond the maximum hold, only the count can affect selection. Keep
         // enough preceding refusals and intervening resets to reprice a late
         // event at the edge of that window.
@@ -365,7 +445,11 @@ impl Streak {
         updates: &mut Vec<HorizonUpdate>,
     ) -> bool {
         let (mut at_ms, end) = match event {
-            ZaiObservation::Success { at_ms } | ZaiObservation::Refusal { at_ms } => (*at_ms, line),
+            ZaiObservation::Response(
+                ZaiResponse::Success { at_ms }
+                | ZaiResponse::Refusal { at_ms }
+                | ZaiResponse::Hold { at_ms, .. },
+            ) => (*at_ms, line),
             ZaiObservation::LogResponse {
                 at_ms, evidence, ..
             } => (*at_ms, evidence.len()),
@@ -392,8 +476,30 @@ impl Streak {
         }
         let origin = launch.map(|id| (id.to_owned(), line));
         match event {
-            ZaiObservation::Success { .. } => {
-                self.insert(HistoryEntry::Success { success_ms: at_ms });
+            ZaiObservation::Response(ZaiResponse::Success { .. }) => {
+                self.insert(HistoryEntry::Success {
+                    success_ms: at_ms,
+                    omitted_after: None,
+                });
+                return true;
+            }
+            ZaiObservation::Response(ZaiResponse::Hold {
+                until,
+                kind,
+                source,
+                ..
+            }) => {
+                updates.push(HorizonUpdate {
+                    kind: *kind,
+                    at_ms,
+                    until: *until,
+                    class: class.map(str::to_owned),
+                    reason: format!(
+                        "{} (classified at the egress proxy; {})",
+                        kind.label(),
+                        source.label()
+                    ),
+                });
                 return true;
             }
             ZaiObservation::LogResponse {
@@ -429,7 +535,7 @@ impl Streak {
                     return true;
                 }
             }
-            ZaiObservation::Refusal { .. } => {}
+            ZaiObservation::Response(ZaiResponse::Refusal { .. }) => {}
         }
         if !continuation {
             self.insert(HistoryEntry::Response {
@@ -457,6 +563,18 @@ fn observe(
     }
     validate_account(name)?;
     let _lock = lock_registered(root, "zai", name)?;
+    observe_locked(root, name, class, launch, events, jitter, None)
+}
+
+fn observe_locked(
+    root: &Path,
+    name: &str,
+    class: Option<&str>,
+    launch: Option<&str>,
+    events: &[(usize, ZaiObservation)],
+    jitter: impl Fn() -> i32,
+    receipt: Option<u128>,
+) -> Result<Vec<(Classification, MarkWrite)>, String> {
     let mut pool = read_pool_marks(root, "zai")?;
     let mut marks = std::mem::take(&mut pool.marks);
     marks.retain(|m| m.name == name);
@@ -520,6 +638,7 @@ fn observe(
             account: name.to_owned(),
             streak,
             changes,
+            receipt,
         },
     )?;
     Ok(writes)
@@ -573,6 +692,7 @@ pub(super) fn record_independent(
                 account: requested.name.clone(),
                 streak,
                 changes,
+                receipt: None,
             },
         )?;
     }
@@ -606,7 +726,7 @@ mod tests {
             account,
             Some("glm-5"),
             None,
-            &[(0, ZaiObservation::Refusal { at_ms: now * 1000 })],
+            &[(0, ZaiObservation::Response(ZaiResponse::Refusal { at_ms: now * 1000 }))],
             || 0,
         )
         .unwrap()
@@ -623,13 +743,13 @@ mod tests {
             clock.set(now);
         }
         assert_eq!(refusal("beta", now), 30);
-        observe_zai(root, "alpha", None, ZaiObservation::Success { at_ms: now * 1000 }).unwrap();
+        observe_zai(root, "alpha", None, ZaiResponse::Success { at_ms: now * 1000 }).unwrap();
         now += 31;
         clock.set(now);
         assert_eq!(refusal("alpha", now), 30);
         assert_eq!(refusal("beta", now), 60);
         let strong = mark_bad(root, "zai", "alpha", "weekly exhaustion", Some(86400)).unwrap();
-        observe_zai(root, "alpha", Some("glm-5"), ZaiObservation::Refusal { at_ms: now * 1000 })
+        observe_zai(root, "alpha", Some("glm-5"), ZaiResponse::Refusal { at_ms: now * 1000 })
             .unwrap();
         assert!(read_marks(root, "zai").unwrap().contains(&strong));
     }
@@ -651,7 +771,7 @@ mod tests {
                         root,
                         "alpha",
                         Some("glm-5"),
-                        ZaiObservation::Refusal { at_ms: NOW * 1000 },
+                        ZaiResponse::Refusal { at_ms: NOW * 1000 },
                     )
                     .unwrap();
                 });
@@ -670,7 +790,7 @@ mod tests {
             "alpha",
             Some("glm-5"),
             None,
-            &[(0, ZaiObservation::Refusal { at_ms: now * 1000 })],
+            &[(0, ZaiObservation::Response(ZaiResponse::Refusal { at_ms: now * 1000 }))],
             || 0,
         )
         .unwrap();
@@ -694,7 +814,7 @@ mod tests {
             };
             let events = |at_ms| {
                 [
-                    (1, ZaiObservation::Refusal { at_ms }),
+                    (1, ZaiObservation::Response(ZaiResponse::Refusal { at_ms })),
                     (
                         2,
                         ZaiObservation::LogResponse {
@@ -730,6 +850,73 @@ mod tests {
             let accounts: Accounts = read_json(&state_path(root)).unwrap().unwrap();
             assert_eq!(accounts["alpha"].failures, 1);
         }
+    }
+
+    #[test]
+    fn restoring_an_older_sidecars_success_keeps_its_post_reset_count() {
+        // Four refusals after the last success, only the last two timestamped.
+        let mut streak: Streak = serde_json::from_value(serde_json::json!({
+            "failures": 4, "last_success_ms": 10_000, "prefix_failures": 2,
+            "recent_refusals_ms": [13_000, 14_000], "cursors": {},
+        }))
+        .unwrap();
+        streak.prune(16);
+        streak.insert(HistoryEntry::Legacy(9_000));
+        assert_eq!(streak.local_holds("alpha").0, 4);
+    }
+
+    #[test]
+    fn queued_responses_keep_their_account_scope_and_original_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        const T: u64 = 1_800_000_000;
+        let _clock = test_clock::pin(T + 50);
+        for account in ["alpha", "beta"] {
+            registry::add(root, "zai", account, "TEST_KEY", "fake-key", false).unwrap();
+        }
+        // Both requests timed out before the pool was writable. The local
+        // hold has since expired, but still counts toward alpha's next one.
+        for (id, account, response) in [
+            (1, "alpha", ZaiResponse::Refusal { at_ms: T * 1000 }),
+            (
+                2,
+                "beta",
+                ZaiResponse::Hold {
+                    at_ms: T * 1000,
+                    until: T + 1800,
+                    kind: Classification::RateLimited,
+                    source: reset::CooldownSource::ProviderReset,
+                },
+            ),
+        ] {
+            Receipt {
+                account: account.into(),
+                class: Some("glm-5".into()),
+                response,
+            }
+            .save(root, id)
+            .unwrap();
+        }
+        for _ in 0..2 {
+            let marks = read_marks(root, "zai").unwrap();
+            assert_eq!(marks.len(), 1);
+            assert_eq!(marks[0].name, "beta");
+            assert_eq!(marks[0].model_class.as_deref(), Some("glm-5"));
+            assert_eq!(marks[0].observed_at, Some(T));
+            assert_eq!(marks[0].resets_at, Some(T + 1800));
+        }
+        assert!(deferred::ids(root).unwrap().is_empty());
+        observe_zai(
+            root,
+            "alpha",
+            Some("glm-5"),
+            ZaiResponse::Refusal {
+                at_ms: (T + 50) * 1000,
+            },
+        )
+        .unwrap();
+        let next = active_mark(root, "zai", "alpha", T + 50).unwrap().unwrap();
+        assert!((48..=72).contains(&(next.resets_at.unwrap() - (T + 50))));
     }
 
     #[test]

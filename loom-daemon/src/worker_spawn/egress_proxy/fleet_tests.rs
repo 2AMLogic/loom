@@ -566,6 +566,36 @@ async fn a_proxy_refusal_interrupted_after_prepare_is_visible_to_the_first_reade
 }
 
 #[tokio::test]
+async fn a_proxy_lock_timeout_replays_the_original_refusal_once() {
+    use crate::api_keys_pool::ingest::ingest_launch_log_in;
+    let captain = TestCaptain::start();
+    let (_dir, site) = host(&captain, "host-a", &["alpha", "beta"]);
+    let upstream = scripted_upstream(vec![(429, RATE_LIMITED)]).await;
+    let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
+    let lock = site.root.join(PROVIDER).join(".bad_accounts.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let started = now();
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    std::fs::remove_dir(lock).unwrap();
+    let log = format!("# LOOM_LAUNCH {{\"credentialSource\":\"pool\",\"credentialProvider\":\"zai\",\"credentialAccount\":\"alpha\",\"credentialProxied\":true,\"model\":\"{CLASS}\",\"runtime\":\"opencode\"}}\n{RATE_LIMITED}");
+    let replay = || {
+        ingest_launch_log_in(&site, &log, "", Some(1), None)
+            .unwrap()
+            .mark
+            .unwrap()
+    };
+    let first = replay();
+    assert!((started..=now() - 5).contains(&first.observed_at.unwrap()), "{first:?}");
+    assert!((24..=36).contains(&(first.resets_at.unwrap() - first.observed_at.unwrap())));
+    assert_eq!(chosen(&site, Some(CLASS)), "beta");
+    assert_eq!(chosen(&site, Some("other-model")), "alpha");
+    assert_eq!(replay(), first);
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    let second = replay();
+    assert!((48..=72).contains(&(second.resets_at.unwrap() - second.observed_at.unwrap())));
+}
+
+#[tokio::test]
 async fn a_generation_response_only_marks_or_releases_its_own_model() {
     let captain = TestCaptain::start();
     let (_a, a) = host(&captain, "host-a", &["alpha", "beta"]);

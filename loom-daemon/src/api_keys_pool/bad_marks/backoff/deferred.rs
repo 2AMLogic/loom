@@ -1,0 +1,96 @@
+//! Proxy responses that could not be committed, including before the pool
+//! lock was acquired. Each file belongs to one upstream response. Writers
+//! can enqueue concurrently without touching the shared marks or journal.
+use super::*;
+use std::fs;
+use std::io::ErrorKind;
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Receipt {
+    pub(super) account: String,
+    pub(super) class: Option<String>,
+    pub(super) response: ZaiResponse,
+}
+
+pub(super) fn dir(root: &Path) -> PathBuf {
+    provider_dir(root, "zai").join(".bad_accounts.backoff.queue")
+}
+
+fn path(root: &Path, id: u128) -> PathBuf {
+    dir(root).join(Uuid::from_u128(id).to_string())
+}
+
+impl Receipt {
+    pub(super) fn save(&self, root: &Path, id: u128) -> Result<(), String> {
+        write_secret(&path(root, id), &serde_json::to_string(self).map_err(|e| e.to_string())?)
+    }
+
+    pub(super) fn apply(
+        &self,
+        root: &Path,
+        id: u128,
+    ) -> Result<Vec<(Classification, MarkWrite)>, String> {
+        observe_locked(
+            root,
+            &self.account,
+            self.class.as_deref(),
+            None,
+            &[(0, ZaiObservation::Response(self.response))],
+            random_jitter,
+            Some(id),
+        )
+    }
+}
+
+pub(super) fn ids(root: &Path) -> Result<Vec<u128>, String> {
+    let entries = match fs::read_dir(dir(root)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read proxy response queue: {e}")),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or("invalid proxy response receipt name")?;
+        if !crate::fs_util::is_staging_name(name) {
+            let id = Uuid::parse_str(name).map_err(|_| "invalid proxy response receipt name")?;
+            if id.to_string() != name {
+                return Err("invalid proxy response receipt name".into());
+            }
+            ids.push(id.as_u128());
+        }
+    }
+    Ok(ids)
+}
+
+// Only the holder of the pool lock consumes receipts. Finish a receipt as
+// part of installing its journal, so an interrupted install cannot count
+// the same response again or choose new jitter on replay.
+pub(super) fn remove(root: &Path, id: u128) -> Result<(), String> {
+    match fs::remove_file(path(root, id)) {
+        Ok(()) => {
+            #[cfg(unix)]
+            fs::File::open(dir(root))
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot finish proxy response receipt: {e}")),
+    }
+}
+
+pub(super) fn recover(root: &Path) -> Result<(), String> {
+    for id in ids(root)? {
+        if let Some(receipt) = read_json::<Receipt>(&path(root, id))? {
+            if is_registered(root, "zai", &receipt.account)? {
+                receipt.apply(root, id)?;
+            } else {
+                remove(root, id)?;
+            }
+        }
+    }
+    Ok(())
+}

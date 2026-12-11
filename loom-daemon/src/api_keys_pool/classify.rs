@@ -120,7 +120,7 @@ const KIMI_2_0_2_RATE_LIMIT: &str = "kimi 2.0.2 (@moonshot-ai/kimi-code) rate-li
      observed 2026-09-22 (#8561/#8563, docs/experiments/kimi-harness-probe-2026-09-22.json)";
 
 /// What a harness's error text was recognised as.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Classification {
     /// The provider-side allowance for this billing period is used up — no
     /// point retrying before the account's own reset instant.
@@ -631,7 +631,7 @@ pub(super) fn is_model_output(line: &str) -> bool {
     event_kind(line) == Some(EventKind::ModelOutput)
 }
 
-fn event_kind(line: &str) -> Option<EventKind> {
+pub(super) fn event_kind(line: &str) -> Option<EventKind> {
     let line = line.trim();
     if !line.starts_with('{') {
         // An explicit stderr error supersedes an earlier 429 even if the

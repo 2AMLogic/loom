@@ -585,7 +585,7 @@ async fn reset_zai_streak(record: &Record, at_ms: u64) {
             &site.root,
             &account,
             None,
-            bad_marks::ZaiObservation::Success { at_ms },
+            bad_marks::ZaiResponse::Success { at_ms },
         )
     })
     .await;
@@ -791,14 +791,24 @@ async fn bad_mark_at_proxy(
         };
         record.note_bad_mark(model_class.as_deref(), observed_at);
         // The deadline is measured from the answer, as the log ingest's is.
-        if source.uses_zai_backoff(&marked_provider, classification) {
+        if marked_provider == "zai" {
+            let response = if source.uses_zai_backoff(&marked_provider, classification) {
+                bad_marks::ZaiResponse::Refusal {
+                    at_ms: response_at_ms,
+                }
+            } else {
+                bad_marks::ZaiResponse::Hold {
+                    at_ms: response_at_ms,
+                    until: observed_at.saturating_add(cooldown),
+                    kind: classification,
+                    source,
+                }
+            };
             return bad_marks::observe_zai(
                 &site.root,
                 &marked_account,
                 model_class.as_deref(),
-                bad_marks::ZaiObservation::Refusal {
-                    at_ms: response_at_ms,
-                },
+                response,
             );
         }
         let written = bad_marks::escalate_bad_until_for_class(

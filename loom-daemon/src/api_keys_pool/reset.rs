@@ -100,7 +100,7 @@ const RELATIVE_PHRASES: &[&str] = &["retry-after:", "retry-after=", "retry after
 
 /// Where a resolved cooldown came from — rendered into the mark's operator
 /// detail so `api-keys list` can say *why* a seat is held as long as it is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CooldownSource {
     /// The provider printed a reset instant ([`parse_reset_at`]).
     ProviderReset,

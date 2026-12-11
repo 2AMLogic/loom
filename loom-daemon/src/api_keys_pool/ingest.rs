@@ -553,20 +553,40 @@ fn zai_log_events(
     while let Some((index, line)) = lines.next() {
         if is_zai_success(runtime, line) {
             let at_ms = response_time_ms(line, runtime, observed_ms);
-            events.push((index + 1, ZaiObservation::Success { at_ms }));
+            events.push((
+                index + 1,
+                ZaiObservation::Response(bad_marks::ZaiResponse::Success { at_ms }),
+            ));
             continue;
         }
         if !allow_refusal {
             continue;
         }
-        let Some(class) = super::classify::classify_launch_region(line, 1) else {
+        let mut awaiting_http_body = is_http_status_line(line);
+        if !awaiting_http_body
+            && super::classify::event_kind(line) != Some(super::classify::EventKind::Error)
+            && super::classify::classify_launch_region(line, 1).is_none()
+        {
             continue;
-        };
+        }
         let at_ms = response_time_ms(line, runtime, observed_ms);
         let mut evidence = provider_lines(line);
         while let Some((_, next)) = lines.peek() {
-            if is_zai_success(runtime, next)
-                || super::classify::classify_launch_region(next, 1).is_some()
+            if is_zai_success(runtime, next) || is_http_status_line(next) {
+                break;
+            }
+            // A raw JSON body belongs to the preceding HTTP status and headers.
+            // A native harness error is a new response, including a 5xx that
+            // has no pool classification of its own.
+            if awaiting_http_body
+                && next.trim_start().starts_with('{')
+                && serde_json::from_str::<Value>(next)
+                    .is_ok_and(|v| v.is_object() && v.get("type").is_none())
+            {
+                awaiting_http_body = false;
+            } else if super::classify::event_kind(next) == Some(super::classify::EventKind::Error)
+                || (!awaiting_http_body
+                    && super::classify::classify_launch_region(next, 1).is_some())
             {
                 break;
             }
@@ -574,6 +594,9 @@ fn zai_log_events(
             evidence.push_str(&provider_lines(next));
             lines.next();
         }
+        let Some(class) = super::classify::classify_provider_lines(&evidence, 1) else {
+            continue;
+        };
         events.push((
             index + 1,
             ZaiObservation::LogResponse {
@@ -585,6 +608,16 @@ fn zai_log_events(
         ));
     }
     events
+}
+
+fn is_http_status_line(line: &str) -> bool {
+    let mut fields = line.split_ascii_whitespace();
+    fields
+        .next()
+        .is_some_and(|s| s == "HTTP" || s.starts_with("HTTP/"))
+        && fields
+            .next()
+            .is_some_and(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// When this launch's own egress proxy saw the provider refuse a request

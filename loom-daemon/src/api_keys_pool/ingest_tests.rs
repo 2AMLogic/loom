@@ -1143,6 +1143,66 @@ fn zai_launch(id: &str, runtime: &str, event: &str) -> String {
 }
 
 #[test]
+fn zai_framed_http_body_counts_once_and_a_new_error_owns_its_headers() {
+    let _clock = bad_marks::test_clock::pin(T0);
+    let structured = r#"{"type":"error","error":{"status":429}}"#;
+    for (first, rest) in [
+        ("HTTP/1.1 429 Too Many Requests", "Content-Type: application/json\n\n{\"error\":{\"code\":\"1302\",\"message\":\"Rate limit reached for requests\"}}"),
+        (structured, r#"{"type":"error","error":{"status":503,"responseHeaders":{"Retry-After":"1800"}}}"#),
+        (structured, "{\"type\":\"error\",\"error\":{\"status\":503}}\nRetry-After: 1800"),
+    ] {
+        let tmp = zai_workspace();
+        let log = zai_launch("framed", "opencode", first);
+        let ingest = |output: &str| ingest_launch_log(tmp.path(), output, "", Some(1)).unwrap().mark.unwrap();
+        let mark = ingest(&log);
+        assert!((T0 + 24..=T0 + 36).contains(&mark.resets_at.unwrap()), "{mark:?}");
+        assert_eq!(ingest(&format!("{log}{rest}\n")), mark);
+    }
+}
+
+#[test]
+fn zai_success_on_another_class_resets_the_streak_in_either_delivery_order() {
+    let _clock = bad_marks::test_clock::pin(T0 + 4);
+    for reverse in [false, true] {
+        let tmp = zai_workspace();
+        let refusal = zai_launch("refused", "opencode", "Error: rate limit reached");
+        let success = |id| {
+            zai_launch(id, "opencode", r#"{"type":"text","part":{"text":"OK"}}"#)
+                .replace("glm-5", "model-b")
+        };
+        let mut history = [
+            (refusal, 1, T0),
+            (success("ok"), 0, T0 + 1),
+            (success("ok2"), 0, T0 + 3),
+        ];
+        if reverse {
+            history.reverse();
+        }
+        for (log, exit, at) in history {
+            let _ = ingest_launch_log_since(tmp.path(), &log, "", Some(exit), Some(at));
+        }
+        let mark = bad_marks::active_mark_for_class(
+            &pool_root(tmp.path()),
+            "zai",
+            "alpha",
+            Some("glm-5"),
+            T0 + 4,
+        )
+        .unwrap()
+        .expect("the other model's success leaves this class held");
+        assert!((T0 + 24..=T0 + 36).contains(&mark.resets_at.unwrap()));
+        for (id, at) in [("between", T0 + 2), ("next", T0 + 4)] {
+            let log = zai_launch(id, "opencode", "Error: rate limit reached").replace("glm-5", id);
+            let next = ingest_launch_log_since(tmp.path(), &log, "", Some(1), Some(at))
+                .unwrap()
+                .mark
+                .unwrap();
+            assert!((at + 24..=at + 36).contains(&next.resets_at.unwrap()), "{next:?}");
+        }
+    }
+}
+
+#[test]
 fn zai_older_launch_reprices_the_later_refusal_on_its_own_class() {
     let _clock = bad_marks::test_clock::pin(T0 + 1);
     for order in [[0, 1], [1, 0]] {
