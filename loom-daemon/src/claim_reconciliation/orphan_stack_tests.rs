@@ -1102,3 +1102,21 @@ fn merge_mode_reconciles_the_current_stack_and_head() {
     let comments = forge.comments.borrow();
     assert!(comments[&2][1].starts_with(&flagged_marker(1, &new_head)));
 }
+
+#[test]
+fn merge_mode_leaves_an_unlabeled_draft_orphan_off_doctors_queue() {
+    let fx = Fixture::new();
+    let a = fx.branch(A, "main", 1, "a.txt", "parent\n");
+    let b = fx.branch(B, A, 2, "b.txt", "child\n");
+    fx.clone_repo();
+    let forge = FakeForge {
+        parents: parents_a(&a),
+        strategy_merge: true,
+        ..FakeForge::default()
+    };
+    let mut draft = open_pr(2, B, &b, A);
+    draft.draft = true;
+    reconcile_with(&forge, &fx.repo, "main", &[draft]);
+    assert!(forge.added.borrow().is_empty());
+    assert!(forge.comments.borrow().get(&2).is_none_or(Vec::is_empty));
+}

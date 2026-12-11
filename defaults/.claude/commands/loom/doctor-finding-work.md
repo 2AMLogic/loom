@@ -142,7 +142,7 @@ other PR (holds excluded, `loom:treating`), then follow
 never a rewrite of its branch.
 ```bash
 gh pr list --state=open --label=loom:merge-conflict --json number,labels,comments \
-  | jq -r '.[] | select(.labels | all(.name != "loom:operator" and .name != "loom:blocked" and .name != "loom:frozen" and .name != "loom:treating")) | select(any(.comments[]?; .body | contains("<!-- loom:orphan-stack flagged"))) | "#\(.number)"'
+  | jq -r '.[] | select(.labels | all(.name != "loom:operator" and .name != "loom:blocked" and .name != "loom:frozen" and .name != "loom:treating")) | select(any(.comments[]?; .body | contains("<!-- loom:orphan-stack flagged"))) | select(all(.comments[]?; .body | contains("<!-- loom:orphan-stack replaced") | not)) | "#\(.number)"'
 ```
 (A candidate still needs its marker confirmed from a **trusted** author.)
 

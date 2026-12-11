@@ -233,8 +233,13 @@ pub fn fetch_queue(root: &Path, gh: &Path, role: PrRole) -> Result<Vec<Value>> {
             };
             match trusted_comment_bodies(root, gh, number, &trust) {
                 Ok(bodies) => {
+                    let held = crate::work_finder::is_blocked_hold(&row_labels(row));
                     crate::orphan_replace::replaced_by(&bodies).is_none()
-                        && !crate::champion_hold::doctor_stopped(&bodies, thrash_heads)
+                        && if held {
+                            !crate::champion_hold::doctor_stopped(&bodies, thrash_heads)
+                        } else {
+                            !crate::champion_hold::doctor_cycle_capped(&bodies)
+                        }
                 }
                 Err(error) => {
                     log::warn!("pr-queue: deferring stacked conflict PR #{number}: {error}");

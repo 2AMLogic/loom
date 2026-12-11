@@ -27,6 +27,13 @@ pub(crate) struct OrphanArgs {
     /// The child PR's current head (full sha).
     #[arg(long, value_name = "SHA")]
     child_head: String,
+    /// The child PR's current base branch (`baseRefName`). With
+    /// `--parent-branch`, a mismatch refuses `BASE_CHANGED`.
+    #[arg(long, value_name = "BRANCH", requires = "parent_branch")]
+    child_base: Option<String>,
+    /// The closed parent PR's head branch (`headRefName`).
+    #[arg(long, value_name = "BRANCH", requires = "child_base")]
+    parent_branch: Option<String>,
     /// Any working tree of the repository. Defaults to the current directory.
     #[arg(long, value_name = "DIR")]
     repo_dir: Option<PathBuf>,
@@ -39,6 +46,10 @@ impl OrphanArgs {
             parent_head: &self.parent_head,
             child_pr: self.child_pr,
             child_head: &self.child_head,
+            bases: self
+                .child_base
+                .as_deref()
+                .zip(self.parent_branch.as_deref()),
         }
     }
 

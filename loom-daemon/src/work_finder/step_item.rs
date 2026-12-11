@@ -348,6 +348,11 @@ pub struct PullMarkers {
     /// retain both Doctor labels while it remains open for descendants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orphan_stack_replaced: Option<bool>,
+    /// An explicit Doctor-cycle cap record stands (no review-thrash bound).
+    /// Stacked conflict repairs honor only this, so the thrash streak a
+    /// recovery flag completes cannot cancel its own Doctor handoff.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_cycle_cap: bool,
 }
 
 pub use crate::verdict_gate::independent::SecondReview;
@@ -961,7 +966,8 @@ fn decide(
 /// Doctor candidates with a stackable or unknown base need a trusted thread
 /// read to rule out an open, already-replaced orphan.
 pub(crate) fn needs_orphan_stack_markers(labels: &[String], base: Option<&str>) -> bool {
-    has(labels, CHANGES_REQUESTED)
+    // A legacy original can still carry `loom:pr` instead of the verdict label.
+    (has(labels, CHANGES_REQUESTED) || has(labels, APPROVED))
         && has(labels, MERGE_CONFLICT)
         && base.is_none_or(crate::merge_pr::stacked_children::is_stackable_parent_branch)
 }
@@ -1021,7 +1027,7 @@ fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
                 Verdict::Pass(PassReason::OrphanStackMarkersUnknown),
             );
         }
-        if orphan_replaced || (needs_orphan_markers && pr.markers.doctor_cycle_capped) {
+        if orphan_replaced || (needs_orphan_markers && pr.markers.explicit_cycle_cap) {
             return (ItemState::ChangesRequested, Verdict::Pass(PassReason::Stacked));
         }
         step(ItemState::ChangesRequested, Step::Doctor)
@@ -1337,6 +1343,7 @@ impl PullMarkers {
             champion_hold: standing.is_some(),
             retry_protected: protected != ProtectedHold::Bound,
             doctor_cycle_capped: champion_hold::doctor_cycle_capped(bodies) || stopped,
+            explicit_cycle_cap: champion_hold::doctor_cycle_capped(bodies),
             thrash_record_due: thrash.thrash.filter(|_| record_due),
             hold_head,
             hold_auth: hold_auth.flatten(),

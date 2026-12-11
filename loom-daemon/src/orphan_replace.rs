@@ -87,6 +87,10 @@ pub struct Orphan<'a> {
     /// The flagged child PR and its current head.
     pub child_pr: u32,
     pub child_head: &'a str,
+    /// The child's current base branch and the closed parent's head branch,
+    /// when the caller read them. A base-only retarget moves the child onto a
+    /// different parent without moving its head, so a mismatch refuses.
+    pub bases: Option<(&'a str, &'a str)>,
 }
 
 /// Why no replacement was produced. Every variant means nothing was pushed and
@@ -112,6 +116,9 @@ pub enum Refusal {
     Conflict(Vec<String>),
     /// The remote already has the replacement branch at another commit.
     BranchTaken(String),
+    /// The child's base is no longer the closed parent's head branch: it was
+    /// retargeted, so the old flag no longer describes it.
+    BaseChanged { base: String, parent_branch: String },
 }
 
 /// A failure that is not a verdict on the orphan: nothing was pushed and a
@@ -144,6 +151,7 @@ impl Refusal {
             Self::MergeInRange => "MERGE_IN_RANGE",
             Self::Conflict(_) => "CONFLICT",
             Self::BranchTaken(_) => "BRANCH_TAKEN",
+            Self::BaseChanged { .. } => "BASE_CHANGED",
         }
     }
 
@@ -177,6 +185,13 @@ impl Refusal {
                     .join(", ")
             ),
             Self::BranchTaken(why) => why.clone(),
+            Self::BaseChanged {
+                base,
+                parent_branch,
+            } => format!(
+                "this PR's base is now `{base}`, not the closed parent's branch \
+                 `{parent_branch}`: it was retargeted, so the orphan flag is obsolete"
+            ),
         }
     }
 }
@@ -204,6 +219,15 @@ fn head_readable(repo: &Path, pr: u32, sha: &str, what: &str) -> Result<(), Fail
 /// [`Failure::Refused`] when the boundary is not provably the child's own
 /// commits; [`Failure::Transient`] when a fetch or git read failed.
 pub fn verify(repo: &Path, o: &Orphan<'_>) -> Result<Boundary, Failure> {
+    if let Some((base, parent_branch)) = o.bases {
+        if base != parent_branch {
+            return Err(Refusal::BaseChanged {
+                base: base.to_string(),
+                parent_branch: parent_branch.to_string(),
+            }
+            .into());
+        }
+    }
     for sha in [o.parent_head, o.child_head] {
         if !is_full_sha(sha) {
             return Err(Refusal::BadSha(sha.to_string()).into());

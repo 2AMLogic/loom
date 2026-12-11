@@ -28,8 +28,8 @@ Facts first, all from the forge (`<C>` the flagged child, `<P>` the parent the
 flag names, `<D>` the default branch):
 
 ```bash
-gh pr view <C> --json number,headRefName,headRefOid,labels,state,comments
-gh pr view <P> --json number,state,mergedAt,headRefOid     # must be CLOSED, mergedAt null
+gh pr view <C> --json number,headRefName,baseRefName,headRefOid,labels,state,comments
+gh pr view <P> --json number,state,mergedAt,headRefName,headRefOid   # must be CLOSED, mergedAt null
 ```
 
 `<P>`'s `headRefOid` is the parent head. Use the **flag marker's** `parent=<N>`,
@@ -44,6 +44,7 @@ never a number from prose. Only comments from trusted authors count
 
    ```bash
    loom-daemon orphan-replace create --parent-pr <P> --parent-head <parent head> \
+     --child-base <child baseRefName> --parent-branch <parent headRefName> \
      --child-pr <C> --child-head <child head> --default-branch <D>
    ```
 

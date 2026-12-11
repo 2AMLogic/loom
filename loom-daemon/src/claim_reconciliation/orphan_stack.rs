@@ -622,6 +622,16 @@ pub fn reconcile_with(
         if merge_mode && crate::champion_hold::doctor_cycle_capped(&bodies) {
             continue;
         }
+        // An unlabeled draft is not work for anyone yet: routing it would
+        // hand Doctor a PR its author has not opened for review (#17368).
+        if merge_mode
+            && child.draft
+            && ![APPROVED, REVIEW_REQUESTED, CHANGES_REQUESTED]
+                .iter()
+                .any(|l| child.has_label(l))
+        {
+            continue;
+        }
         let needs_flag = !already_flagged(&bodies, parent.number, head)
             || (merge_mode
                 && super::extract_latest_verdict_sha(
