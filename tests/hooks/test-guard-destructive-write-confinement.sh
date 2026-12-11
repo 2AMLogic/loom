@@ -2963,6 +2963,14 @@ for _decl16942 in export readonly declare typeset local; do
 done
 assert_allow "write-confinement (#16942): 'export >/dev/null pushd P' declares a variable and does not push, the write stays in the worktree and allows" \
     "export >/dev/null pushd \"$WT_REPO_LINKED\"; echo hi > decl16942-push.txt" "$WT_LINKED_DIR"
+# A foreground pushd after a background job changes this shell's cwd; a pushd
+# inside a backgrounded AND-OR list does not (the whole list is the job).
+assert_deny "write-confinement (#16942): 'sleep 1 & > /dev/null pushd P' is a foreground pushd and the relative write lands in P, denies" \
+    "sleep 1 & > /dev/null pushd \"$WT_REPO_LINKED\"; echo hi > fg16942a.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): '> /dev/null pushd P && true &' backgrounds the whole list and allows" \
+    "> /dev/null pushd \"$WT_REPO_LINKED\" && true & echo hi > fg16942b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): 'pushd /tmp; true && > /dev/null popd &' backgrounds the whole list, no pop, allows" \
+    "pushd /tmp >/dev/null; true && > /dev/null popd & echo hi > fg16942c.txt" "$WT_REPO_LINKED"
 
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round

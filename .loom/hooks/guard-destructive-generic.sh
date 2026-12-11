@@ -12735,7 +12735,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     gpn = split(gsegs[f - 1], gptoks, /[ \t]+/)
                     if (gpn >= 1 && gptoks[gpn] ~ /^[0-9]*[<>]$/) f--; else break
                 }
-                if (f > 1 && qsplit_op[f - 1] ~ /^[&|]$/) sub_scope = 1
+                # Only a pipe in front of the command puts it in a subshell:
+                # after a background `&` the command is a foreground one.
+                if (f > 1 && qsplit_op[f - 1] == "|") sub_scope = 1
                 # Forward walk, symmetric with the one above: a trailing `2>&1`
                 # / `>&2` cut belongs to the command itself, so step past it
                 # to the operator that really ends the command (#16942).
@@ -12744,7 +12746,19 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     gpn = split(gsegs[g], gptoks, /[ \t]+/)
                     if (gpn >= 1 && gptoks[gpn] ~ /^[0-9]*[<>]$/) g++; else break
                 }
-                if (g < n && qsplit_op[g] ~ /^[&|]$/) sub_scope = 1
+                # A pipe after it, or a `&` ending it, runs it in a subshell.
+                # So does a `&` ending the whole AND-OR list it belongs to
+                # (`pushd D && a &`): bash backgrounds the entire list.
+                while (g < n) {
+                    if (qsplit_op[g] == "|" || qsplit_op[g] == "&") { sub_scope = 1; break }
+                    if (qsplit_op[g] != "&&" && qsplit_op[g] != "||") break
+                    g++
+                    while (g < n && qsplit_op[g] ~ /^[&|]$/) {
+                        gpn = split(gsegs[g], gptoks, /[ \t]+/)
+                        if (gpn >= 1 && gptoks[gpn] ~ /^[0-9]*[<>]$/) g++; else break
+                    }
+                    if (g < n && qsplit_op[g] == "|") { g++; continue }
+                }
             }
 
             # `popd` undoes the most recent `pushd` of THIS command (#12082) --
