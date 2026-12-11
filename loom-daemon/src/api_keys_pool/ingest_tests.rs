@@ -1070,6 +1070,30 @@ fn zai_backoff_state_keeps_marks_file_a_bare_array() {
 }
 
 #[test]
+fn zai_success_only_migrates_the_combined_store_for_all_accounts() {
+    let _clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
+    let marks = paths::provider_dir(&root, "zai").join(bad_marks::BAD_MARKS_FILE);
+    let streak = serde_json::json!({"failures": 1, "cursors": {}});
+    let combined = serde_json::json!({"marks": [], "backoff": {"alpha": streak, "beta": streak}});
+    std::fs::write(&marks, combined.to_string()).unwrap();
+    let success = zai_launch("success", "opencode", r#"{"type":"text","part":{"text":"OK"}}"#);
+    assert!(ingest_launch_log(tmp.path(), &success, "", Some(0)).is_none());
+    let legacy: Vec<BadMark> = serde_json::from_slice(&std::fs::read(marks).unwrap())
+        .expect("legacy reader requires a bare marks array");
+    assert!(legacy.is_empty());
+    let refusal =
+        zai_launch("next", "opencode", "Error: rate limit reached").replace("alpha", "beta");
+    let next = ingest_launch_log(tmp.path(), &refusal, "", Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert!((T0 + 48..=T0 + 72).contains(&next.resets_at.unwrap()), "{next:?}");
+}
+
+#[test]
 fn zai_identical_log_refusals_count_separately_and_success_resets_once() {
     use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT as REFUSAL;
     let clock = bad_marks::test_clock::pin(T0);
@@ -1466,8 +1490,19 @@ fn zai_success_with_unreadable_releases_keeps_the_pool_selectable() {
 #[test]
 fn zai_completed_http_generation_resets_once_even_when_ingested_in_parts() {
     let clock = bad_marks::test_clock::pin(T0);
-    let body = r#"{"object":"chat.completion","choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}"#;
-    for chunked in [false, true] {
+    let json = r#"{"object":"chat.completion","choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}"#;
+    let stream = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"}}]}\r\n\r\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n",
+        "data: [DONE]\r\n\r\n",
+    );
+    for (framing, media, body) in [
+        (Some("length"), "application/json", json),
+        (Some("chunked"), "application/json", json),
+        (Some("chunked"), "text/event-stream", stream),
+        (Some("length"), "text/event-stream", stream),
+        (None, "text/event-stream", stream),
+    ] {
         clock.set(T0);
         let tmp = zai_workspace();
         let refuse = |id| {
@@ -1478,9 +1513,11 @@ fn zai_completed_http_generation_resets_once_even_when_ingested_in_parts() {
                 .unwrap();
             mark.resets_at.unwrap() - bad_marks::epoch_now()
         };
-        let header = "HTTP/1.1 200 OK\r\n";
+        let header = format!("HTTP/1.1 200 OK\r\nContent-Type: {media}\r\n");
         let frame = |body: &str| {
-            if chunked {
+            if framing.is_none() {
+                format!("{header}\r\n{body}")
+            } else if framing == Some("chunked") {
                 format!(
                     "{header}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
                     body.len()
@@ -1494,8 +1531,19 @@ fn zai_completed_http_generation_resets_once_even_when_ingested_in_parts() {
         clock.set(T0 + 40);
         let health = zai_launch("health", "opencode", &frame(r#"{"status":"ok"}"#));
         assert!(ingest_launch_log(tmp.path(), &health, "", Some(0)).is_none());
+        if media == "text/event-stream" {
+            for invalid in [
+                "data: [DONE]\r\n\r\n",
+                stream.split("data: [DONE]").next().unwrap(),
+                &stream.replace("\"stop\"", "\"error\""),
+            ] {
+                let log = zai_launch("incomplete-stream", "opencode", &frame(invalid));
+                assert!(ingest_launch_log(tmp.path(), &log, "", Some(0)).is_none());
+            }
+        }
         let generation = zai_launch("generation", "opencode", &frame(body));
-        let incomplete = &generation[..generation.find(body).unwrap() + body.len() - 1];
+        let partial_len = body.find("[DONE]").unwrap_or(body.len() - 1);
+        let incomplete = &generation[..generation.find(body).unwrap() + partial_len];
         assert!(ingest_launch_log(tmp.path(), incomplete, "", Some(0)).is_none());
         assert!((48..=72).contains(&refuse("after-partial")));
         clock.set(T0 + 120);

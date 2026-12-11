@@ -309,10 +309,16 @@ fn lock_path(root: &Path, provider: &str) -> PathBuf {
 }
 
 mod backoff;
-pub(crate) use backoff::{observe_zai, observe_zai_launch, ZaiObservation, ZaiResponse};
+pub(crate) use backoff::{
+    observe_zai, observe_zai_launch, RefusalObservation, ZaiObservation, ZaiResponse,
+};
 
 #[derive(Default, serde::Deserialize)]
 struct PoolMarks {
+    // The legacy reader accepts only the array form. A journal install also
+    // converts a combined object when only the streak changed.
+    #[serde(skip)]
+    combined: bool,
     marks: Vec<BadMark>,
     backoff: BTreeMap<String, backoff::Streak>,
 }
@@ -361,7 +367,10 @@ fn read_pool_marks(root: &Path, provider: &str) -> Result<PoolMarks, String> {
             ..Default::default()
         })
     } else {
-        serde_json::from_str(&body)
+        serde_json::from_str(&body).map(|pool| PoolMarks {
+            combined: true,
+            ..pool
+        })
     };
     parsed.map_err(|e| {
         format!(

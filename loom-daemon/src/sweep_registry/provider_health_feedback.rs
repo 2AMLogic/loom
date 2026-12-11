@@ -32,9 +32,8 @@ use crate::tokens_pool::codex_reset::exhaustion_reset_horizon_in;
 struct InRunWatch {
     watch: crate::api_keys_pool::live_watch::LiveWatch,
     mark: Option<crate::api_keys_pool::BadMark>,
-    /// When the watcher first acted on the exhaustion evidence — the instant
-    /// its horizon was anchored on, reused at exit so the same evidence
-    /// resolves the same deadline (#11286).
+    /// Non-Z.ai holds use this instant again at exit. Z.ai persists the
+    /// instant with the response it belongs to in the launch journal.
     evidence_at: Option<u64>,
 }
 
@@ -52,6 +51,19 @@ fn forget_in_run_watch(sweep_id: &str) -> (Option<crate::api_keys_pool::BadMark>
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(sweep_id)
         .map_or((None, None), |entry| (entry.mark, entry.evidence_at))
+}
+
+/// Both observers must select the same launch, including when the sweep log
+/// contains a later dispatch or an echo of the sweep ID.
+fn api_key_dispatch_region<'a>(contents: &'a str, sweep_id: &str, anchor: &str) -> Option<&'a str> {
+    use crate::step_dispatch::outcome_ledger::{dispatch_section, DispatchSection};
+    match dispatch_section(contents, sweep_id) {
+        DispatchSection::Section(text) => Some(text),
+        DispatchSection::Absent => None,
+        DispatchSection::Headerless(text) => {
+            crate::api_keys_pool::ingest::region_after(text, anchor)
+        }
+    }
 }
 
 /// The Codex validate-then-write core both dispatch surfaces share — the
@@ -235,24 +247,9 @@ impl SweepRegistry {
         let Ok(contents) = std::fs::read_to_string(log_path) else {
             return;
         };
-        // #16599: read only this dispatch's own section of an append-mode log.
-        // `rfind("sweep_id=<id>")` takes the last mention to EOF, so a tool
-        // result echoing the id hides the current launch and a later dispatch's
-        // refusal can be read as this one's. A log with dispatch headers none
-        // of which names this sweep carries no evidence about it.
         let anchor = format!("sweep_id={sweep_id}");
-        let region = match crate::step_dispatch::outcome_ledger::dispatch_section(
-            &contents,
-            sweep_id.as_str(),
-        ) {
-            crate::step_dispatch::outcome_ledger::DispatchSection::Section(text) => text,
-            crate::step_dispatch::outcome_ledger::DispatchSection::Absent => return,
-            crate::step_dispatch::outcome_ledger::DispatchSection::Headerless(text) => {
-                let Some(region) = crate::api_keys_pool::ingest::region_after(text, &anchor) else {
-                    return;
-                };
-                region
-            }
+        let Some(region) = api_key_dispatch_region(&contents, sweep_id, &anchor) else {
+            return;
         };
         let Some(feedback) = crate::api_keys_pool::ingest::ingest_launch_region(
             &self.config.workspace_root,
@@ -315,7 +312,7 @@ impl SweepRegistry {
         if !crate::worker_spawn::is_native(&info.runtime) {
             return;
         }
-        let decided = {
+        let observation = {
             let mut watches = IN_RUN_WATCHES
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -326,7 +323,7 @@ impl SweepRegistry {
                     .get(id)
                     .is_some_and(|entry| matches!(entry.state, SweepState::Running))
             });
-            watches
+            let entry = watches
                 .entry(sweep_id.to_string())
                 .or_insert_with(|| InRunWatch {
                     watch: crate::api_keys_pool::live_watch::LiveWatch::new(format!(
@@ -334,24 +331,44 @@ impl SweepRegistry {
                     )),
                     mark: None,
                     evidence_at: None,
-                })
-                .watch
-                .poll(&info.log_path)
+                });
+            entry.watch.poll_with_prefix(&info.log_path)
         };
-        let Some(decided) = decided else {
+        let Some((decided, mut prefix)) = observation else {
             return;
         };
         let evidence_at = crate::api_keys_pool::bad_marks::epoch_now();
-        let Some(feedback) = crate::api_keys_pool::ingest::apply_mark_at(
-            &self.config.workspace_root,
-            decided.record,
-            decided.classification,
-            &decided.provider_text,
-            "the live launch log",
-            evidence_at,
-        ) else {
-            return;
+        let zai = decided.record.provider.as_deref() == Some("zai");
+        let feedback = if zai {
+            // Once the incremental scanner detects exhaustion, pass the actual
+            // response framing to the same journal used at exit. Its cursor
+            // owns this response's timestamp, scope and revisable deadline.
+            use std::io::Read;
+            let mut contents = String::new();
+            if prefix.read_to_string(&mut contents).is_err() {
+                return;
+            }
+            let anchor = format!("sweep_id={sweep_id}");
+            let Some(region) = api_key_dispatch_region(&contents, sweep_id, &anchor) else {
+                return;
+            };
+            crate::api_keys_pool::ingest::ingest_live_exhaustion(
+                &self.config.workspace_root,
+                region,
+                &anchor,
+                &decided.record,
+            )
+        } else {
+            crate::api_keys_pool::ingest::apply_mark_at(
+                &self.config.workspace_root,
+                decided.record,
+                decided.classification,
+                &decided.provider_text,
+                "the live launch log",
+                evidence_at,
+            )
         };
+        let Some(feedback) = feedback else { return };
         crate::observability::ops::pool_marks::record_api_key(&feedback);
         log::warn!("sweep_registry: {sweep_id} (in-run) {}", feedback.detail);
         if let Some(entry) = IN_RUN_WATCHES
@@ -360,7 +377,7 @@ impl SweepRegistry {
             .get_mut(sweep_id.as_str())
         {
             entry.mark = feedback.mark;
-            entry.evidence_at = Some(evidence_at);
+            entry.evidence_at = (!zai).then_some(evidence_at);
         }
     }
 

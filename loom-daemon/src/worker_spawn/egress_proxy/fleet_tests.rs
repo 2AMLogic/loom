@@ -301,6 +301,37 @@ async fn a_refusal_the_proxy_marks_is_published_and_the_next_host_skips_the_key(
     assert_eq!(chosen(&b, Some("glm-5.4")), "beta", "an account-wide hold covers every class");
 }
 
+#[tokio::test]
+async fn zai_proxied_weekly_limit_keeps_its_retry_after_on_log_replay() {
+    use crate::api_keys_pool::ingest::ingest_launch_log_in;
+    const BODY: &str = r#"{"error":{"code":"1310","message":"Weekly/Monthly Limit Exhausted."}}"#;
+    let captain = TestCaptain::start();
+    let (_dir, site) = host(&captain, "host-a", &["alpha"]);
+    let (upstream, _) =
+        super::tests::fake_upstream_with(429, &[("Retry-After", "120")], BODY).await;
+    let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    captain.reported(1);
+    let mark = active(&site, "alpha", Some("another-model")).unwrap();
+    let at = mark.observed_at.unwrap();
+    assert_eq!(mark.resets_at, Some(at + 120));
+    let mut launch = json!({"credentialSource":"pool", "credentialProvider":PROVIDER,
+        "credentialAccount":"alpha", "model":CLASS, "launchId":"launch-16597"});
+    for has_proxy_flag in [false, true] {
+        if has_proxy_flag {
+            launch["credentialProxied"] = true.into();
+        }
+        let log = format!("# LOOM_LAUNCH {launch}\n{BODY}\n# LOOM_EGRESS_USAGE launch=launch-16597 provider=zai account=alpha bad_marked=true bad_marked_at={at}\n");
+        assert_eq!(
+            ingest_launch_log_in(&site, &log, "", Some(1), None)
+                .unwrap()
+                .mark
+                .as_ref(),
+            Some(&mark)
+        );
+    }
+}
+
 /// A 2xx the proxy sees after its own refusal releases the mark — the harness
 /// retried and the provider took it — and the fleet's hold with it.
 #[tokio::test]

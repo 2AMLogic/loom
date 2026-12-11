@@ -93,7 +93,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::bad_marks::{self, BadMark};
+use super::bad_marks::{self, BadMark, RefusalObservation};
 use super::classify::{mark_scope_class, provider_lines, rate_limit_is_terminal, Classification};
 use super::reset;
 
@@ -351,7 +351,22 @@ pub(crate) fn ingest_launch_region(
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
-    ingest_with_site(region, dispatch, exit_code, evidence_at, |record| record.site(workspace))
+    ingest_with_site(region, dispatch, LaunchPhase::Exit(exit_code), evidence_at, |record| {
+        record.site(workspace)
+    })
+}
+
+/// Confirm the incremental watcher's decision against the framed output of
+/// the same launch. Only the exhausted response is admitted while it runs.
+pub(crate) fn ingest_live_exhaustion(
+    workspace: &Path,
+    region: &str,
+    dispatch: &str,
+    expected: &LaunchRecord,
+) -> Option<LaunchFeedback> {
+    ingest_with_site(region, dispatch, LaunchPhase::Live(expected), None, |record| {
+        record.site(workspace)
+    })
 }
 
 /// Ingest into the pool that the caller already resolved for this launch.
@@ -362,51 +377,61 @@ pub fn ingest_launch_log_in(
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
-    ingest_with_site(region_after(contents, anchor)?, anchor, exit_code, evidence_at, |_| {
-        Ok(site.clone())
-    })
+    ingest_with_site(
+        region_after(contents, anchor)?,
+        anchor,
+        LaunchPhase::Exit(exit_code),
+        evidence_at,
+        |_| Ok(site.clone()),
+    )
+}
+
+enum LaunchPhase<'a> {
+    Live(&'a LaunchRecord),
+    Exit(Option<i32>),
 }
 
 fn ingest_with_site(
     region: &str,
     dispatch: &str,
-    exit_code: Option<i32>,
+    phase: LaunchPhase<'_>,
     evidence_at: Option<u64>,
     resolve: impl FnOnce(&LaunchRecord) -> Result<super::fleet::Site, String>,
 ) -> Option<LaunchFeedback> {
     let (record, body, output) = pool_launch(region)?;
     let provider = record.provider.as_deref()?;
     let account = record.account.as_deref()?;
-    if exit_code == Some(0) && provider != "zai" {
-        return None;
-    }
+    let (exit_code, observation) = match phase {
+        LaunchPhase::Live(expected) if expected != &record => return None,
+        LaunchPhase::Live(_) => (None, RefusalObservation::LiveExhaustion),
+        LaunchPhase::Exit(Some(0)) if provider != "zai" => return None,
+        LaunchPhase::Exit(Some(0)) => (Some(0), RefusalObservation::RefineOnly),
+        LaunchPhase::Exit(code) => (code, RefusalObservation::New),
+    };
     let decoded = decoded_log(&record, output);
     let provider_text = provider_lines(&decoded);
     let classification = (exit_code != Some(0))
         .then(|| super::classify::classify_provider_lines(&provider_text, exit_code.unwrap_or(1)))
         .flatten();
-    let observed_ms = proxy_observed_at(output)
+    if observation == RefusalObservation::LiveExhaustion
+        && classification != Some(Classification::Exhausted)
+    {
+        return None;
+    }
+    let proxy_at = proxy_observed_at(output);
+    let observed_ms = proxy_at
         .or(evidence_at)
         .map_or_else(bad_marks::epoch_now_ms, |s| s.saturating_mul(1000));
     let terminal = classification == Some(Classification::RateLimited)
         && record.runtime.as_deref() == Some("opencode")
         && rate_limit_is_terminal(&decoded);
-    let mut feedback = if provider == "zai"
-        && (!record.credential_proxied || classification == Some(Classification::RateLimited))
-    {
+    let mut feedback = if provider == "zai" {
         // The final diagnosis determines the feedback. Each distinct
         // provider response contributes its own evidence to the key.
         let result = resolve(&record).and_then(|site| {
-            if !record.credential_proxied {
-                observe_zai_log(
-                    &site,
-                    &record,
-                    body,
-                    dispatch,
-                    output,
-                    observed_ms,
-                    exit_code != Some(0),
-                )?;
+            // Older records have only the usage marker to identify a proxy refusal.
+            if !record.credential_proxied && proxy_at.is_none() {
+                observe_zai_log(&site, &record, body, dispatch, output, observed_ms, observation)?;
             }
             if classification.is_some_and(|c| c.marks_bad()) {
                 bad_marks::active_mark_for_class(
@@ -471,7 +496,7 @@ fn observe_zai_log(
     anchor: &str,
     output: &str,
     observed_ms: u64,
-    allow_refusal: bool,
+    observation: RefusalObservation,
 ) -> Result<(), String> {
     use sha2::{Digest, Sha256};
 
@@ -510,7 +535,7 @@ fn observe_zai_log(
         )
     };
     let observations =
-        zai_log_events(output, record.runtime.as_deref(), allow_refusal, observed_ms, window);
+        zai_log_events(output, record.runtime.as_deref(), observation, observed_ms, window);
     for (kind, result) in
         bad_marks::observe_zai_launch(root, name, class.as_deref(), launch, &observations)?
     {
@@ -622,7 +647,7 @@ fn response_time_ms(line: &str, runtime: Option<&str>, observed_ms: u64) -> u64 
 fn zai_log_events(
     output: &str,
     runtime: Option<&str>,
-    allow_refusal: bool,
+    observation: RefusalObservation,
     observed_ms: u64,
     configured_window: impl FnOnce() -> Option<u64>,
 ) -> Vec<(usize, bad_marks::ZaiObservation)> {
@@ -648,14 +673,14 @@ fn zai_log_events(
         .peekable();
     while let Some((index, line, success, framed)) = lines.next() {
         if success {
+            if observation == RefusalObservation::LiveExhaustion {
+                continue;
+            }
             let at_ms = response_time_ms(&line, runtime, observed_ms);
             events.push((
                 index + 1,
                 ZaiObservation::Response(bad_marks::ZaiResponse::Success { at_ms }),
             ));
-            continue;
-        }
-        if !allow_refusal {
             continue;
         }
         let mut awaiting_http_body = is_http_status_line(&line);
@@ -695,9 +720,13 @@ fn zai_log_events(
         else {
             continue;
         };
+        if observation == RefusalObservation::LiveExhaustion && class != Classification::Exhausted {
+            continue;
+        }
         events.push((
             index + 1,
             ZaiObservation::LogResponse {
+                observation,
                 at_ms,
                 class,
                 evidence,
@@ -708,6 +737,9 @@ fn zai_log_events(
                 },
             },
         ));
+        if observation == RefusalObservation::LiveExhaustion {
+            break;
+        }
     }
     events
 }
@@ -773,6 +805,7 @@ fn http_payload(
     let mut body = &log[status_len..];
     let mut length: Option<usize> = None;
     let mut json_body = false;
+    let mut event_stream = false;
     let mut chunked = false;
     loop {
         let (line, rest) = body.split_once('\n')?;
@@ -798,6 +831,7 @@ fn http_payload(
                 .eq_ignore_ascii_case("chunked");
         } else if name.eq_ignore_ascii_case("Content-Type") {
             let media_type = value.split(';').next()?.trim();
+            event_stream = media_type.eq_ignore_ascii_case("text/event-stream");
             json_body = media_type.eq_ignore_ascii_case("application/json")
                 || media_type
                     .rsplit_once('+')
@@ -808,8 +842,9 @@ fn http_payload(
         let body_start = log.len() - body.len();
         let mut evidence = log[..body_start].to_owned();
         let (rest, body_end) = decode_logged_chunks(body, &mut evidence);
-        let success = body_end
-            .is_some_and(|end| completed_http_generation(status, &evidence[body_start..end]));
+        let success = body_end.is_some_and(|end| {
+            completed_http_generation(status, &evidence[body_start..end], event_stream)
+        });
         return Some((log.len() - rest.len(), Some(evidence), success));
     }
     let body_len = match length {
@@ -820,6 +855,14 @@ fn http_payload(
             json.next()?.ok()?;
             json.byte_offset()
         }
+        None if event_stream => {
+            let (len, complete) = chat_stream_end(body)?;
+            return Some((
+                log.len() - body.len() + len,
+                None,
+                (200..300).contains(&status) && complete,
+            ));
+        }
         None => return None,
     };
     let rest = body.get(body_len..)?;
@@ -829,24 +872,79 @@ fn http_payload(
         .or_else(|| rest.strip_prefix('\n'))
         .unwrap_or(rest);
     let success = length.is_none_or(|len| len == body_len)
-        && completed_http_generation(status, &body[..body_len]);
+        && completed_http_generation(status, &body[..body_len], event_stream);
     Some((log.len() - rest.len(), None, success))
 }
 
 /// A 2xx health or metadata response carries no evidence of a generation.
-fn completed_http_generation(status: u16, body: &str) -> bool {
-    (200..300).contains(&status)
-        && serde_json::from_str::<Value>(body).is_ok_and(|response| {
-            response["choices"].as_array().is_some_and(|choices| {
-                choices.iter().any(|choice| {
-                    choice["message"]["role"] == "assistant"
-                        && matches!(
-                            choice["finish_reason"].as_str(),
-                            Some("stop" | "length" | "tool_calls" | "function_call")
-                        )
-                })
-            })
+fn completed_http_generation(status: u16, body: &str, event_stream: bool) -> bool {
+    if !(200..300).contains(&status) {
+        return false;
+    }
+    if event_stream {
+        return chat_stream_end(body).is_some_and(|(_, complete)| complete);
+    }
+    serde_json::from_str::<Value>(body).is_ok_and(|response| {
+        response["choices"].as_array().is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|choice| choice["message"]["role"] == "assistant" && finished_choice(choice))
         })
+    })
+}
+
+fn finished_choice(choice: &Value) -> bool {
+    matches!(
+        choice["finish_reason"].as_str(),
+        Some("stop" | "length" | "tool_calls" | "function_call")
+    )
+}
+
+/// Return the end of the SSE response and whether any assistant choice finished.
+/// A choice's role, content and finish reason can arrive in separate events.
+fn chat_stream_end(body: &str) -> Option<(usize, bool)> {
+    let mut assistants = std::collections::HashSet::new();
+    let mut complete = false;
+    let mut offset = 0;
+    let mut data = String::new();
+    for line in body.split_inclusive('\n').chain(std::iter::once("")) {
+        offset += line.len();
+        let line = line.trim_end_matches(['\r', '\n']);
+        if let Some(value) = line.strip_prefix("data:") {
+            data.push_str(value.trim_start());
+            data.push('\n');
+        } else if line.is_empty() && !data.is_empty() {
+            if data.trim_end() == "[DONE]" {
+                return Some((offset, complete));
+            }
+            let chunk = serde_json::from_str::<Value>(&data).ok()?;
+            let choices = chunk["choices"].as_array()?;
+            for choice in choices {
+                let index = choice["index"].as_u64().unwrap_or(0);
+                let delta = &choice["delta"];
+                if delta["role"] == "assistant"
+                    || (delta["role"].is_null()
+                        && (delta["content"].is_string()
+                            || delta["tool_calls"].is_array()
+                            || delta["function_call"].is_object()))
+                {
+                    assistants.insert(index);
+                }
+                complete |= assistants.contains(&index) && finished_choice(choice);
+            }
+            data.clear();
+        } else if !line.is_empty()
+            && !line.starts_with([':', ' '])
+            && !matches!(
+                line.split_once(':').map(|(field, _)| field),
+                Some("event" | "id" | "retry")
+            )
+        {
+            // An unframed retained response must not consume the next log record.
+            return None;
+        }
+    }
+    None
 }
 
 /// Consume a chunked response through its trailers. A retained log can end

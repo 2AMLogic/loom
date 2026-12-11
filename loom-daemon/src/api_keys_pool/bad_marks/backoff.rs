@@ -26,6 +26,22 @@ pub(super) struct Streak {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     log_holds: BTreeMap<String, HorizonUpdate>,
     cursors: BTreeMap<String, Cursor>,
+    // An in-run exhaustion may arrive before exit processes the responses
+    // preceding it. Give it a cursor without advancing past that prefix.
+    #[serde(default, skip_serializing_if = "WatchedLogs::is_empty")]
+    watched: WatchedLogs,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct WatchedLogs {
+    cursors: BTreeMap<String, Cursor>,
+    holds: BTreeMap<String, HorizonUpdate>,
+}
+
+impl WatchedLogs {
+    fn is_empty(&self) -> bool {
+        self.cursors.is_empty()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -96,6 +112,21 @@ enum Cursor {
     Response { line: usize, end: usize, at_ms: u64 },
 }
 
+impl Cursor {
+    fn line(&self) -> usize {
+        match self {
+            Self::Legacy(line) | Self::Response { line, .. } => *line,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefusalObservation {
+    New,
+    LiveExhaustion,
+    RefineOnly,
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum ZaiResponse {
     Success {
@@ -115,6 +146,7 @@ pub(crate) enum ZaiResponse {
 pub(crate) enum ZaiObservation {
     Response(ZaiResponse),
     LogResponse {
+        observation: RefusalObservation,
         at_ms: u64,
         class: Classification,
         evidence: String,
@@ -359,7 +391,7 @@ fn install(root: &Path, mut pending: Pending) -> Result<(), String> {
     for change in pending.changes {
         changed |= change.replace(&mut pool.marks, &pending.account, false);
     }
-    if changed {
+    if changed || pool.combined {
         pool.marks
             .sort_by(|a, b| (&a.name, &a.model_class).cmp(&(&b.name, &b.model_class)));
         write_marks(root, "zai", &pool.marks)?;
@@ -498,8 +530,9 @@ impl Streak {
                         }
                     }
                 }
-                self.log_holds
-                    .retain(|_, hold| hold.class.as_deref() != previous.class());
+                for holds in [&mut self.log_holds, &mut self.watched.holds] {
+                    holds.retain(|_, hold| hold.class.as_deref() != previous.class());
+                }
             }
         }
     }
@@ -600,8 +633,25 @@ impl Streak {
         };
         let mut continuation = false;
         let mut previous_hold = None;
+        let observation = match event {
+            ZaiObservation::LogResponse { observation, .. } => *observation,
+            _ => RefusalObservation::New,
+        };
+        let watched = launch.is_some_and(|id| {
+            self.watched
+                .cursors
+                .get(id)
+                .is_some_and(|c| c.line() == line)
+                || (observation == RefusalObservation::LiveExhaustion
+                    && self.cursors.get(id).is_none_or(|c| c.line() < line))
+        });
+        let (cursors, holds) = if watched {
+            (&mut self.watched.cursors, &mut self.watched.holds)
+        } else {
+            (&mut self.cursors, &mut self.log_holds)
+        };
         if let Some(id) = launch {
-            match self.cursors.get(id) {
+            match cursors.get(id) {
                 Some(Cursor::Legacy(last)) if line <= *last => return false,
                 Some(Cursor::Response {
                     line: last,
@@ -614,14 +664,14 @@ impl Streak {
                     at_ms = *original;
                     continuation = true;
                 }
+                _ if observation == RefusalObservation::RefineOnly => return false,
                 _ => {}
             }
-            previous_hold = self.log_holds.remove(id);
+            previous_hold = holds.remove(id);
             if !continuation {
                 updates.extend(previous_hold.take());
             }
-            self.cursors
-                .insert(id.to_owned(), Cursor::Response { line, end, at_ms });
+            cursors.insert(id.to_owned(), Cursor::Response { line, end, at_ms });
         }
         let origin = launch.map(|id| (id.to_owned(), line));
         match event {
@@ -686,7 +736,7 @@ impl Streak {
                         ),
                     };
                     if let Some(id) = launch {
-                        self.log_holds.insert(id.to_owned(), hold);
+                        holds.insert(id.to_owned(), hold);
                     } else {
                         updates.push(hold);
                     }
@@ -758,9 +808,11 @@ fn observe_locked(
     // continuation can replace its own deadline while the other responses
     // keep theirs, even when those deadlines are currently hidden.
     let independent = marks.clone();
-    streak.log_holds.retain(|_, hold| hold.until > now);
-    for hold in streak.log_holds.values() {
-        writes.push(hold.apply(name, &mut marks, &releases, now));
+    for holds in [&mut streak.log_holds, &mut streak.watched.holds] {
+        holds.retain(|_, hold| hold.until > now);
+        for hold in holds.values() {
+            writes.push(hold.apply(name, &mut marks, &releases, now));
+        }
     }
     let (failures, local) = streak.local_holds(name);
     streak.failures = failures;
@@ -1004,6 +1056,7 @@ mod tests {
                     (
                         2,
                         ZaiObservation::LogResponse {
+                            observation: RefusalObservation::New,
                             at_ms,
                             class: Classification::RateLimited,
                             evidence: "Retry-After: 1800".to_owned(),
@@ -1057,6 +1110,7 @@ mod tests {
                 (
                     2,
                     ZaiObservation::LogResponse {
+                        observation: RefusalObservation::New,
                         at_ms: T * 1000,
                         class: Classification::RateLimited,
                         evidence: "Retry-After: 1800".into(),

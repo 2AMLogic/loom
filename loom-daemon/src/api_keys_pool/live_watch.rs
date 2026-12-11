@@ -119,6 +119,15 @@ impl LiveWatch {
     /// decision the first time the current launch reads as exhausted. An
     /// unreadable log is "no opinion" and is retried next poll.
     pub fn poll(&mut self, log: &Path) -> Option<LiveExhaustion> {
+        self.poll_with_prefix(log).map(|(decision, _)| decision)
+    }
+
+    /// Keep the same open file and the examined prefix for a caller that
+    /// needs the exact response framing after an exhaustion decision.
+    pub(crate) fn poll_with_prefix(
+        &mut self,
+        log: &Path,
+    ) -> Option<(LiveExhaustion, std::io::Take<std::fs::File>)> {
         let mut file = std::fs::File::open(log).ok()?;
         let meta = file.metadata().ok()?;
         let len = meta.len();
@@ -131,9 +140,16 @@ impl LiveWatch {
         self.file_id = file_id;
         file.seek(SeekFrom::Start(self.offset)).ok()?;
         let mut bytes = Vec::new();
-        file.take(MAX_READ_PER_POLL).read_to_end(&mut bytes).ok()?;
+        (&mut file)
+            .take(MAX_READ_PER_POLL)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        let start = self.offset;
         self.offset += bytes.len() as u64;
-        self.feed(&String::from_utf8_lossy(&bytes))
+        let decision = self.feed(&String::from_utf8_lossy(&bytes))?;
+        let end = bytes.iter().rposition(|&b| b == b'\n')?;
+        file.rewind().ok()?;
+        Some((decision, file.take(start + end as u64 + 1)))
     }
 
     /// Feed newly appended text (pure half of [`Self::poll`]).

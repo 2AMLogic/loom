@@ -890,15 +890,19 @@ fn exhaustion_and_credential_failure_keep_their_precedence_over_a_rate_limit() {
 /// parallel threads would drop each other's watcher. Serialise them.
 static LIVE_WATCH_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// A live native (`opencode`) sweep on pool seat `loomtest/live-seat`.
-fn live_native_sweep(dir: &Path, issue: u32) -> (SweepRegistry, std::path::PathBuf, SweepId) {
+/// A live native (`opencode`) sweep on the provider’s `live-seat` account.
+fn live_native_sweep(
+    dir: &Path,
+    issue: u32,
+    provider: &str,
+) -> (SweepRegistry, std::path::PathBuf, SweepId) {
     use crate::api_keys_pool::{ingest::LAUNCH_RECORD_PREFIX, paths, registry as keys};
     let (mut registry, _record_log) = fixture_registry(dir);
     let pool = paths::per_repo_api_keys_dir(&registry.config.workspace_root);
-    keys::add(&pool, "loomtest", "live-seat", "LOOM_TEST_KEY_11286", "fake-key", false).unwrap();
+    keys::add(&pool, provider, "live-seat", "LOOM_TEST_KEY_11286", "fake-key", false).unwrap();
     let launch = serde_json::json!({
         "schema": 1, "runtime": "opencode", "model": "glm-5.3-flash",
-        "credentialSource": "pool", "credentialProvider": "loomtest",
+        "credentialSource": "pool", "credentialProvider": provider,
         "credentialAccount": "live-seat",
     });
     let sweep_id = insert_codex_entry_with_log(
@@ -933,7 +937,7 @@ fn a_live_native_sweep_is_marked_in_run_and_counted_once() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempdir().unwrap();
-    let (registry, pool, sweep_id) = live_native_sweep(dir.path(), 75);
+    let (registry, pool, sweep_id) = live_native_sweep(dir.path(), 75, "loomtest");
     let marked = || {
         bad_marks::is_bad_for_class(&pool, "loomtest", "live-seat", None, bad_marks::epoch_now())
             .unwrap()
@@ -958,6 +962,95 @@ fn a_live_native_sweep_is_marked_in_run_and_counted_once() {
     assert!(exit.metrics.is_empty(), "{:?}", exit.metrics);
 }
 
+const WATCHED_AT: u64 = 1_791_590_400;
+const WEEKLY_TRAILER: &str = "Retry-After: 120\r\n\r\n";
+
+fn watch_zai_exhaustion(
+    dir: &Path,
+    prefix: &str,
+    trailer: &str,
+) -> (SweepRegistry, std::path::PathBuf, SweepId) {
+    let (registry, pool, sweep_id) = live_native_sweep(dir, 16600, "zai");
+    let body = r#"{"error":{"code":"1310","message":"Weekly/Monthly Limit Exhausted."}}"#;
+    append_to_log(&registry, &sweep_id, &format!(
+        "{prefix}HTTP/1.1 429 Too Many Requests\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n{trailer}", body.len()
+    ));
+    registry.watch_in_run_exhaustion(&sweep_id);
+    (registry, pool, sweep_id)
+}
+
+fn zai_deadline(pool: &Path, model: &str) -> Option<u64> {
+    use crate::api_keys_pool::bad_marks;
+    bad_marks::active_mark_for_class(pool, "zai", "live-seat", Some(model), bad_marks::epoch_now())
+        .unwrap()
+        .and_then(|mark| mark.resets_at)
+}
+
+#[test]
+fn zai_late_trailer_revises_the_watched_account_wide_hold() {
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for exit in [0, 1] {
+        let clock = crate::api_keys_pool::bad_marks::test_clock::pin(WATCHED_AT);
+        let dir = tempdir().unwrap();
+        let (registry, pool, sweep_id) = watch_zai_exhaustion(dir.path(), "", "");
+        assert_eq!(zai_deadline(&pool, "other-model"), Some(WATCHED_AT + 21_600));
+        clock.set(WATCHED_AT + 10);
+        append_to_log(&registry, &sweep_id, WEEKLY_TRAILER);
+        registry.apply_provider_health_feedback(&sweep_id, Some(exit));
+        assert_eq!(zai_deadline(&pool, "other-model"), Some(WATCHED_AT + 120));
+        clock.set(WATCHED_AT + 121);
+        assert_eq!(zai_deadline(&pool, "other-model"), None);
+    }
+}
+
+#[test]
+fn zai_new_refusal_after_a_watched_exhaustion_uses_its_own_time() {
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clock = crate::api_keys_pool::bad_marks::test_clock::pin(WATCHED_AT);
+    let dir = tempdir().unwrap();
+    let (registry, pool, sweep_id) = watch_zai_exhaustion(dir.path(), "", WEEKLY_TRAILER);
+    assert_eq!(zai_deadline(&pool, "other-model"), Some(WATCHED_AT + 120));
+    clock.set(WATCHED_AT + 300);
+    append_to_log(
+        &registry,
+        &sweep_id,
+        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\n\r\n",
+    );
+    for _ in 0..2 {
+        registry.apply_provider_health_feedback(&sweep_id, Some(1));
+        assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), Some(WATCHED_AT + 360));
+        assert_eq!(zai_deadline(&pool, "other-model"), None);
+    }
+}
+
+#[test]
+fn zai_live_cursor_leaves_earlier_refusals_for_exit_ingest() {
+    use crate::api_keys_pool::bad_marks;
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _clock = bad_marks::test_clock::pin(WATCHED_AT);
+    let dir = tempdir().unwrap();
+    let transient = serde_json::json!({"type":"error", "timestamp":(WATCHED_AT-1)*1000,
+        "error":{"status":429,"message":"rate limit"}});
+    let (registry, pool, sweep_id) =
+        watch_zai_exhaustion(dir.path(), &format!("{transient}\n"), WEEKLY_TRAILER);
+    let marks = || bad_marks::read_marks(&pool, "zai").unwrap();
+    assert_eq!(marks().len(), 1);
+    assert_eq!(marks()[0].model_class, None);
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    let earlier = marks()
+        .into_iter()
+        .find(|m| m.model_class.is_some())
+        .unwrap();
+    assert_eq!(earlier.observed_at, Some(WATCHED_AT - 1));
+    assert!((WATCHED_AT + 23..=WATCHED_AT + 35).contains(&earlier.resets_at.unwrap()));
+}
+
 /// Mark a live sweep in-run at `T`, move the clock to `exit_at`, run the exit
 /// feedback, and return (in-run mark, marks after exit, exit metric count).
 fn mark_live_then_exit(
@@ -968,7 +1061,7 @@ fn mark_live_then_exit(
     use crate::api_keys_pool::bad_marks::test_clock;
     const T: u64 = 1_791_590_400;
     let dir = tempdir().unwrap();
-    let (registry, pool, sweep_id) = live_native_sweep(dir.path(), issue);
+    let (registry, pool, sweep_id) = live_native_sweep(dir.path(), issue, "loomtest");
     let clock = test_clock::pin(T);
     registry.watch_in_run_exhaustion(&sweep_id);
     append_to_log(&registry, &sweep_id, provider_line);
