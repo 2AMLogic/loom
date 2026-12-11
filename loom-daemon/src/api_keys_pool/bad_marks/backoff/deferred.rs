@@ -65,15 +65,30 @@ pub(super) fn ids(root: &Path) -> Result<Vec<u128>, String> {
     Ok(ids)
 }
 
-pub(super) fn has_refusal(root: &Path, ids: &[u128]) -> Result<bool, String> {
+/// Conservative holds for refusals no lock holder has installed yet, so a
+/// contended read can withhold the refused account without blocking.
+pub(super) fn interim_marks(root: &Path, ids: &[u128]) -> Result<Vec<BadMark>, String> {
+    let mut marks = Vec::new();
     for &id in ids {
-        if read_json::<Receipt>(&path(root, id))?
-            .is_some_and(|receipt| !matches!(receipt.response, ZaiResponse::Success { .. }))
-        {
-            return Ok(true);
-        }
+        let Some(receipt) = read_json::<Receipt>(&path(root, id))? else {
+            continue;
+        };
+        let (at_ms, until) = match receipt.response {
+            ZaiResponse::Success { .. } => continue,
+            ZaiResponse::Refusal { at_ms } => (at_ms, at_ms / 1000 + 30),
+            ZaiResponse::Hold { at_ms, until, .. } => (at_ms, until),
+        };
+        marks.push(BadMark {
+            name: receipt.account,
+            reason: "unapplied Z.ai refusal".into(),
+            marked_at: at_ms / 1000,
+            resets_at: Some(until),
+            model_class: receipt.class,
+            observed_at: Some(at_ms / 1000),
+            operator: None,
+        });
     }
-    Ok(false)
+    Ok(marks)
 }
 
 // Only the holder of the pool lock consumes receipts. Finish a receipt as

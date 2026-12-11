@@ -120,7 +120,15 @@ enum Cursor {
     Response { line: usize, end: usize, at_ms: u64 },
 }
 
+/// How long after its last response a launch's replay position is kept. A
+/// replay past the maximum hold plus this grace cannot change a live mark.
+const CURSOR_RETENTION_SECS: u64 = 24 * 60 * 60;
+
 impl Cursor {
+    fn expired(&self, now: u64) -> bool {
+        matches!(self, Self::Response { at_ms, .. } if at_ms / 1000 + CURSOR_RETENTION_SECS < now)
+    }
+
     fn line(&self) -> usize {
         match self {
             Self::Legacy(line) | Self::Response { line, .. } => *line,
@@ -262,23 +270,20 @@ pub(super) fn state_exists(root: &Path) -> bool {
 
 /// Successes can reset a future streak or shorten an existing hold. The
 /// committed marks remain safe for selection while those resets are waiting.
-pub(super) fn recover_for_read(root: &Path) -> Result<(), String> {
+pub(super) fn recover_for_read(root: &Path) -> Result<Vec<BadMark>, String> {
     let ids = deferred::ids(root)?;
-    if !ids.is_empty() {
-        // Most queues can be drained immediately. Inspect the receipts only
-        // if another writer holds the lock.
-        if let Ok(Some(_lock)) =
-            MkdirLock::try_acquire(&lock_path(root, "zai"), STALE_LOCK_THRESHOLD)
-        {
-            return recover_pending(root);
-        }
+    let pending = pending_path(root).try_exists().map_err(|e| e.to_string())?;
+    if ids.is_empty() && !pending {
+        return Ok(Vec::new());
     }
-    if deferred::has_refusal(root, &ids)?
-        || pending_path(root).try_exists().map_err(|e| e.to_string())?
-    {
-        let _lock = lock_store(root, "zai")?;
+    // A read never waits for the pool lock. If a peer holds it, the peer will
+    // install its own journal and receipts; until then withhold each account
+    // that has an unapplied refusal, without failing the whole provider.
+    if let Ok(Some(_lock)) = MkdirLock::try_acquire(&lock_path(root, "zai"), STALE_LOCK_THRESHOLD) {
+        recover_pending(root)?;
+        return Ok(Vec::new());
     }
-    Ok(())
+    deferred::interim_marks(root, &ids)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
@@ -610,6 +615,29 @@ impl Streak {
     }
 
     fn prune(&mut self, now: u64) {
+        // Bound the per-launch replay state by the same clock as `recent`.
+        let mut dropped = Vec::new();
+        for map in [&mut self.cursors, &mut self.watched.cursors] {
+            map.retain(|id, c| {
+                let keep = !c.expired(now);
+                if !keep {
+                    dropped.push(id.clone());
+                }
+                keep
+            });
+        }
+        for id in dropped {
+            if !self.cursors.contains_key(&id) && !self.watched.cursors.contains_key(&id) {
+                self.log_holds.remove(&id);
+                self.watched.holds.remove(&id);
+                self.watched.settled.remove(&id);
+            }
+        }
+        // A seen-but-undecided response only matters until its time passes.
+        self.watched.deferred_at.retain(|_, times| {
+            times.retain(|_, at_ms| *at_ms / 1000 + CURSOR_RETENTION_SECS >= now);
+            !times.is_empty()
+        });
         // Older sidecars coalesced consecutive successes, keeping the last
         // timestamp separately. Restore it if it can separate a live hold
         // or two retained events whose order determines the current streak.
@@ -1323,6 +1351,49 @@ mod tests {
         .unwrap();
         let next = active_mark(root, "zai", "alpha", T + 50).unwrap().unwrap();
         assert!((48..=72).contains(&(next.resets_at.unwrap() - (T + 50))));
+    }
+
+    #[test]
+    fn contended_read_withholds_only_the_refused_account_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        const T: u64 = 1_800_000_000;
+        let _clock = test_clock::pin(T + 1);
+        for account in ["alpha", "beta"] {
+            registry::add(root, "zai", account, "TEST_KEY", "fake-key", false).unwrap();
+        }
+        Receipt {
+            account: "alpha".into(),
+            class: None,
+            response: ZaiResponse::Refusal { at_ms: T * 1000 },
+        }
+        .save(root, 1)
+        .unwrap();
+        let _peer = MkdirLock::try_acquire(&lock_path(root, "zai"), STALE_LOCK_THRESHOLD)
+            .unwrap()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let marks = read_marks(root, "zai").unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].name, "alpha");
+        assert_eq!(marks[0].resets_at, Some(T + 30));
+    }
+
+    #[test]
+    fn replay_positions_expire_with_the_history() {
+        let mut streak: Streak = serde_json::from_str(r#"{"failures":0,"cursors":{}}"#).unwrap();
+        const T: u64 = 1_800_000_000;
+        for (id, at) in [("old", T - 2 * CURSOR_RETENTION_SECS), ("new", T)] {
+            let cursor = Cursor::Response {
+                line: 1,
+                end: 1,
+                at_ms: at * 1000,
+            };
+            streak.cursors.insert(id.into(), cursor);
+        }
+        streak.prune(T + 1);
+        assert_eq!(streak.cursors.keys().collect::<Vec<_>>(), ["new"]);
     }
 
     #[test]
