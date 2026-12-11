@@ -836,3 +836,228 @@ fn a_held_pr_short_one_runtime_draws_the_second_judge() {
     assert!(!marked.retry_protected);
     assert!(marked.second_review.is_none());
 }
+
+#[test]
+fn a_doctor_cycle_capped_held_pr_skips_the_second_review_judge() {
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+    let record = |id: u64, body: String| {
+        serde_json::json!({
+            "id": id,
+            "created_at": format!("2026-12-06T00:00:{id:02}Z"),
+            "html_url": format!("https://example.org/o/r/pull/20#issuecomment-{id}"),
+            "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+            "body": body,
+        })
+    };
+    let records = vec![
+        record(
+            1,
+            "<!-- loom:pr-lease-released role=judge host=h sweep=step-judge-20-1 step=judge runtime=claude -->".into(),
+        ),
+        record(
+            10,
+            format!(
+                "ok\n<!-- loom:verdict-runtime runtime=claude session=step-judge-20-1 -->\n<!-- loom:verdict-sha sha={HEAD} verdict=approved -->"
+            ),
+        ),
+        record(
+            20,
+            format!(
+                "{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"
+            ),
+        ),
+        record(30, format!("{DOCTOR_CYCLE_CAP_MARKER}\ncapped")),
+    ];
+    let bodies = records
+        .iter()
+        .filter_map(|r| r["body"].as_str().map(str::to_string))
+        .collect();
+    let capped = PullMarkers::from_trusted(&TrustedComments(bodies, records), "o/r", 20);
+    assert!(capped.champion_hold && capped.doctor_cycle_capped);
+    assert!(!capped.retry_protected);
+    assert_eq!(capped.second_review, None);
+
+    let classify_pr = |markers: PullMarkers| {
+        classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 20,
+                labels: labels(&[APPROVED, "loom:blocked"]),
+                markers,
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        })
+        .remove(0)
+    };
+    let item = classify_pr(capped);
+    assert_ne!(item.step(), Some(Step::Judge));
+    assert_eq!(item.step(), Some(Step::ChampionHoldReevaluate));
+    assert_eq!(item.second_review, None);
+
+    let direct = classify_pr(PullMarkers {
+        champion_hold: true,
+        doctor_cycle_capped: true,
+        second_review: Some(SecondReview {
+            head: HEAD.into(),
+            exclude_runtimes: vec!["claude".into()],
+        }),
+        ..PullMarkers::default()
+    });
+    assert_ne!(direct.step(), Some(Step::Judge));
+    assert_eq!(direct.step(), Some(Step::ChampionHoldReevaluate));
+    assert_eq!(direct.second_review, None);
+}
+
+#[test]
+fn a_human_superseded_park_on_a_held_pr_skips_the_second_review_judge() {
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+    let rec = |by: &str, at: &str, reason: &str| {
+        crate::park_record::render_park(&[], Some(by), Some(at), Some(reason))
+    };
+    let champion = rec(
+        crate::champion_hold::HOLD_BY,
+        "2026-12-01T00:00:00Z",
+        crate::champion_hold::MERGE_RISK_HOLD_REASON,
+    );
+    let human = rec("human", "2026-12-06T00:00:00Z", "operator hold");
+    let markers = || PullMarkers {
+        champion_hold: true,
+        retry_protected: true,
+        second_review: Some(SecondReview {
+            head: HEAD.into(),
+            exclude_runtimes: vec!["claude".into()],
+        }),
+        ..PullMarkers::default()
+    };
+    let run = |body: Option<String>| {
+        classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 24,
+                labels: labels(&[APPROVED, "loom:blocked"]),
+                body,
+                markers: markers(),
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        })
+        .remove(0)
+    };
+
+    let held = run(Some(format!("PR body\n\n{champion}\n")));
+    assert_eq!(held.step(), Some(Step::Judge));
+    assert!(held.second_review.is_some());
+
+    let parked = run(Some(format!("PR body\n\n{champion}\n\n{human}\n")));
+    assert_eq!(
+        (parked.state, parked.verdict),
+        (ItemState::Blocked, Verdict::Pass(PassReason::Blocked))
+    );
+    assert_eq!(parked.second_review, None);
+}
+
+#[test]
+fn a_ratification_key_rejection_reaches_champion_instead_of_second_review_judge() {
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+    let record = |id: u64, body: String| {
+        serde_json::json!({
+            "id": id,
+            "created_at": format!("2026-12-06T00:00:{id:02}Z"),
+            "html_url": format!("https://example.org/o/r/pull/20#issuecomment-{id}"),
+            "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+            "body": body,
+        })
+    };
+    let lease = record(
+        1,
+        "<!-- loom:pr-lease-released role=judge host=h sweep=step-judge-20-1 step=judge runtime=claude -->".into(),
+    );
+    let approval = record(
+        10,
+        format!(
+            "ok\n<!-- loom:verdict-runtime runtime=claude session=step-judge-20-1 -->\n<!-- loom:verdict-sha sha={HEAD} verdict=approved -->"
+        ),
+    );
+    let waiting_mr = record(
+        20,
+        format!(
+            "{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"
+        ),
+    );
+    let ratification_hold = record(
+        25,
+        format!(
+            "{}\n<!-- champion:hold-state head={HEAD} -->",
+            crate::champion_hold::ratification::HOLD_MARKER
+        ),
+    );
+    let key = |id: u64, k: &str, verdict: &str, block: &str| {
+        record(
+            id,
+            format!(
+                "<!-- RATIFY-KEY: {k} verdict={verdict} block={block} sha={HEAD} reviewer=ratification-{k} date=2026-12-06T00:00:{id:02}Z -->"
+            ),
+        )
+    };
+    let eval = |records: Vec<serde_json::Value>| {
+        let bodies = records
+            .iter()
+            .filter_map(|r| r["body"].as_str().map(str::to_string))
+            .collect();
+        let markers = PullMarkers::from_trusted(&TrustedComments(bodies, records), "o/r", 20);
+        classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 20,
+                labels: labels(&[APPROVED, "loom:blocked"]),
+                markers,
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        })
+        .remove(0)
+    };
+
+    let under_ratification = eval(vec![
+        lease.clone(),
+        approval.clone(),
+        waiting_mr.clone(),
+        ratification_hold,
+        key(30, "ee", "request-changes", "o/r#20"),
+    ]);
+    assert_eq!(under_ratification.step(), Some(Step::ChampionHoldReevaluate));
+    assert_eq!(under_ratification.second_review, None);
+
+    for (k, verdict) in [
+        ("ee", "request-changes"),
+        ("market", "escalate"),
+        ("market", "uncompetitive"),
+    ] {
+        let item = eval(vec![
+            lease.clone(),
+            approval.clone(),
+            waiting_mr.clone(),
+            key(30, k, verdict, "o/r#20"),
+        ]);
+        assert_eq!(item.step(), Some(Step::ChampionHoldReevaluate), "{k}={verdict}");
+        assert_eq!(item.second_review, None, "{k}={verdict}");
+    }
+
+    let approved = eval(vec![
+        lease.clone(),
+        approval.clone(),
+        waiting_mr.clone(),
+        key(30, "ee", "request-changes", "o/r#20"),
+        key(35, "ee", "approve", "o/r#20"),
+        key(36, "market", "competitive", "o/r#20"),
+    ]);
+    assert_eq!(approved.step(), Some(Step::Judge));
+    assert!(approved.second_review.is_some());
+
+    let other_pr = eval(vec![
+        lease,
+        approval,
+        waiting_mr,
+        key(30, "ee", "request-changes", "o/r#99"),
+    ]);
+    assert_eq!(other_pr.step(), Some(Step::Judge));
+    assert!(other_pr.second_review.is_some());
+}

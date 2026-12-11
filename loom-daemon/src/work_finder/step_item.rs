@@ -54,8 +54,8 @@
 //! | PR in GitHub's merge queue | pass `queued` |
 //! | issue's linked PR is another item's | pass `shared_pr` |
 //! | PR `loom:sequenced` without both `loom:changes-requested` and `loom:merge-conflict` | pass `sequenced` |
-//! | PR `loom:pr` + `loom:blocked` + trusted Champion hold marker, the newest verdict an approval one runtime short of the two-runtime proof (#16709) | Judge (independent second review, on another runtime) |
-//! | PR `loom:pr` + `loom:blocked` + trusted Champion hold marker | Champion hold re-evaluation |
+//! | PR `loom:pr` + `loom:blocked` + trusted Champion hold marker, no newer park record in the body, Doctor cycle not capped, no rejecting ratification key at the held head, the newest verdict an approval one runtime short of the two-runtime proof (#16709, #17365) | Judge (independent second review, on another runtime) |
+//! | PR `loom:pr` + `loom:blocked` + trusted Champion hold marker, no newer park record in the body | Champion hold re-evaluation |
 //! | PR `loom:changes-requested` + `loom:blocked` + hold marker, Doctor cycle not capped, no newer park record in the body | Doctor |
 //! | PR `loom:review-requested` + `loom:blocked` + hold marker | Judge |
 //! | any other blocked PR | pass `blocked` |
@@ -106,9 +106,10 @@
 //!   a dependency record keeps the hold's kind: fail closed.
 //! - **A superseded hold.** A reason-only park record newer than the
 //!   Champion hold in the PR body — an operator's `by=human` park over a
-//!   held PR — is the current hold, and the authorized Doctor repair is off
-//!   until a person lifts it ([`crate::champion_hold::superseding_park`],
-//!   #17037): the row passes `blocked`. The hold alone keeps its row.
+//!   held PR — is the current hold, so the held-approval rows and the
+//!   authorized Doctor repair are off until a person lifts it
+//!   ([`crate::champion_hold::superseding_park`], #17037, #17365): the row
+//!   passes `blocked`. The hold alone keeps its row.
 //! - **Triage.** An unlabelled PR (hand-opened, or a role stopped before
 //!   labelling it) is Champion's, not Judge's (#12499): Champion adds
 //!   `loom:review-requested`, or blocks it with a reason, or asks the
@@ -962,12 +963,18 @@ fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
     }
     if super::is_blocked_hold(labels) {
         let hold = pr.markers.champion_hold;
-        if hold && has(labels, APPROVED) && !changes_requested {
+        let superseded =
+            crate::champion_hold::superseding_park(pr.body.as_deref().unwrap_or_default());
+        if hold && has(labels, APPROVED) && !changes_requested && !superseded {
             // #16709: a protected PR one runtime short of its two-runtime
             // proof gets the independent second Judge first; once that
             // verdict lands (a release signal for the hold), Champion
-            // re-evaluates as before.
-            if pr.markers.second_review.is_some() && !has(labels, REVIEW_REQUESTED) {
+            // re-evaluates as before. A Doctor-cycle-capped PR is parked for
+            // operator disposition, not awaiting another Judge review (#17365).
+            if pr.markers.second_review.is_some()
+                && !has(labels, REVIEW_REQUESTED)
+                && !pr.markers.doctor_cycle_capped
+            {
                 return step(ItemState::Held, Step::Judge);
             }
             return step(ItemState::Held, Step::ChampionHoldReevaluate);
@@ -978,7 +985,7 @@ fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
         if hold
             && !pr.markers.doctor_cycle_capped
             && crate::champion_hold::doctor_shape(labels)
-            && !crate::champion_hold::superseding_park(pr.body.as_deref().unwrap_or_default())
+            && !superseded
         {
             return step(ItemState::Held, Step::Doctor);
         }
@@ -1303,21 +1310,46 @@ impl PullMarkers {
         let thrash = champion_hold::review_thrash::read(bodies, thrash_heads);
         let stopped = thrash.thrash.is_some();
         let record_due = thrash.record_due;
+        let doctor_cycle_capped = champion_hold::doctor_cycle_capped(bodies) || stopped;
         Self {
             champion_hold: standing.is_some(),
-            retry_protected: protected != ProtectedHold::Bound,
-            doctor_cycle_capped: champion_hold::doctor_cycle_capped(bodies) || stopped,
+            retry_protected: protected != ProtectedHold::Bound && !doctor_cycle_capped,
+            doctor_cycle_capped,
             thrash_record_due: thrash.thrash.filter(|_| record_due),
             hold_head,
             hold_auth: hold_auth.flatten(),
             second_review: match protected {
-                ProtectedHold::Waiting(head) => {
+                ProtectedHold::Waiting(head) if !doctor_cycle_capped => {
                     crate::verdict_gate::independent::second_review_wanted(trusted.records(), &head)
+                        .filter(|review| {
+                            !ratification_key_rejects(nwo, pr, &review.head, trusted.records())
+                        })
                 }
                 _ => None,
             },
         }
     }
+}
+
+fn ratification_key_rejects(nwo: &str, pr: u32, head: &str, records: &[serde_json::Value]) -> bool {
+    let Some(status) =
+        crate::champion_hold::ratification::trusted_key_status(nwo, u64::from(pr), head, records)
+    else {
+        return false;
+    };
+    let ee_rejects = status
+        .ee
+        .effective
+        .as_ref()
+        .and_then(|m| m.verdict.as_deref())
+        .is_some_and(|v| v == "request-changes");
+    let market_rejects = status
+        .market
+        .effective
+        .as_ref()
+        .and_then(|m| m.verdict.as_deref())
+        .is_some_and(|v| matches!(v, "escalate" | "uncompetitive"));
+    ee_rejects || market_rejects
 }
 
 /// Without both fields the pull listing cannot confirm or rule out a
