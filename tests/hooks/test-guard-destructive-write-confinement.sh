@@ -3168,6 +3168,409 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# -------------------------------------------------------------------------
+# An assignment inside a child-fed heredoc body must not reach the OUTER
+# write scan's variable map (#16890).
+#
+# HISTORY: the write scan reads an interpreter-fed body (`bash <<'EOF'`) as
+# live segments (#5351), so its `NAME=value` words went through
+# record_assign() into the ONE variable map that serves the whole scan. The
+# child kept its assignment to itself, but the scan resolved the OUTER
+# command's later `$NAME` write target through it. From a linked-worktree
+# cwd the scan read `PWD=/tmp` off the body, judged `/tmp/../../evil.sh` and
+# ALLOWed a `cat > "$PWD/../../evil.sh"` that bash expanded to
+# <main>/.loom/evil.sh -- the reproduction below ALLOWed on `main`.
+#
+# The body now gets a scope of its own: a write INSIDE it still resolves
+# through the body's assignments, and nothing the child assigned survives
+# the body. A body the CURRENT shell runs (`eval "$(cat <<EOF ... EOF)"`,
+# `source /dev/stdin <<EOF`) is not a child's: its assignments are the outer
+# shell's own and keep resolving later targets exactly as before.
+
+# (a) The reproduction: denies, and names the target it cannot resolve.
+assert_deny_in_worktree "write-confinement (#16890): an assignment inside a 'bash <<EOF ... EOF' body no longer resolves the OUTER \$PWD write target" \
+    "bash <<'EOF'
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16890): the reproduction denies on the unexpanded target itself" \
+    "bash <<'EOF'
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" \
+    "write target '\\\$PWD/\.\./\.\./evil\\.sh' is an unexpanded shell variable" "$WT_LINKED_DIR"
+
+# (b) The control keeps its verdict: the bare outer write is unresolved
+#     with or without a heredoc in front of it.
+assert_deny "write-confinement (#16890 control): CWD=linked worktree, the bare outer \$PWD write denies" \
+    "cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+
+# (c) An assignment the OUTER command makes before the heredoc still
+#     resolves a later `$NAME` target.
+assert_allow "write-confinement (#16890): an outer assignment before a child-fed heredoc still resolves a later \$NAME target" \
+    "X=/tmp; bash <<'EOF'
+echo body
+EOF
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): a DIFFERENT value for the same name inside the child body no longer poisons the outer one" \
+    "X=/tmp; bash <<'EOF'
+X=/nonexistent
+EOF
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+
+# (d) A body the CURRENT shell runs keeps today's verdicts: its assignments
+#     are the outer shell's own (each allow needs the body assignment --
+#     dropped, the later target would fail closed as unresolvable).
+assert_allow "write-confinement (#16890): 'eval \"\$(cat <<EOF ... EOF)\" body assignment is the outer shell's own -> later \$NAME target resolves" \
+    "eval \"\$(cat <<EOF
+X=/tmp
+EOF
+)\"
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): 'eval \"\$(cat <<'EOF' ... EOF)\" (quoted delimiter) body assignment is the outer shell's own" \
+    "eval \"\$(cat <<'EOF'
+X=/tmp
+EOF
+)\"
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): 'source /dev/stdin <<EOF' body assignment is the outer shell's own" \
+    "source /dev/stdin <<EOF
+X=/tmp
+EOF
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): '. /dev/stdin <<EOF' body assignment is the outer shell's own" \
+    ". /dev/stdin <<'EOF'
+X=/tmp
+EOF
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+
+# (e) The child's own writes are unchanged: a write INSIDE the body still
+#     resolves through the body's assignment.
+assert_allow "write-confinement (#16890): a write inside the child-fed body still resolves through the body's own assignment" \
+    "bash <<'EOF'
+OUT=/tmp/loom-test-\$\$-16890-out.txt
+echo hi > \"\$OUT\"
+EOF" "$WT_LINKED_DIR"
+
+# (f) Every child-fed spelling of the reproduction denies.
+assert_deny "write-confinement (#16890): 'sh <<EOF ... EOF' body assignment does not reach the outer scan" \
+    "sh <<'EOF'
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): body piped into bash ('cat <<EOF | bash') -- assignment does not reach the outer scan" \
+    "cat <<'EOF' | bash
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): an UNQUOTED-delimiter bash body -- assignment does not reach the outer scan" \
+    'bash <<EOF
+PWD=/tmp
+EOF
+cat > "$PWD/../../evil.sh"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): 'timeout 30 bash <<EOF' -- assignment does not reach the outer scan" \
+    "timeout 30 bash <<'EOF'
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): body captured for 'bash -c' (\"bash -c \"\$(cat <<'EOF' ... EOF)\") -- assignment does not reach the outer scan" \
+    'bash -c "$(cat <<'"'"'EOF'"'"'
+PWD=/tmp
+EOF
+)"
+cat > "$PWD/../../evil.sh"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): a child shell INSIDE eval's capture ('eval \"\$(bash <<EOF ... EOF)\"') is still a child" \
+    'eval "$(bash <<'"'"'EOF'"'"'
+PWD=/tmp
+EOF
+)"
+cat > "$PWD/../../evil.sh"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): a child shell piped inside eval's capture ('eval \"\$(cat <<EOF | bash)\"') is still a child" \
+    'eval "$(cat <<'"'"'EOF'"'"' | bash)
+PWD=/tmp
+EOF
+)"
+cat > "$PWD/../../evil.sh"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): an UNRESOLVABLE opener (\$SHELL <<EOF) fails closed -- its body assignment is not the outer shell's" \
+    '$SHELL <<'"'"'EOF'"'"'
+PWD=/tmp
+EOF
+cat > "$PWD/../../evil.sh"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): an EMPTY command word opener fails closed -- its body assignment is not the outer shell's" \
+    "\"\" <<'EOF'
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+
+# (g) It is the command that OWNS the heredoc that decides, not just the
+#     opener line: eval in another statement never runs this body.
+assert_deny "write-confinement (#16890): an inert 'tee <<EOF' body with eval elsewhere on the opener line is not run by eval -- assignment does not reach the outer scan" \
+    "tee /dev/null <<'EOF' ; eval true
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+
+# (h) Robustness of the body's extent: several segments on one body line,
+#     a tab-indented `<<-` body, and a continued line before the opener.
+_T16890=$'\t'
+assert_deny "write-confinement (#16890): an assignment on a multi-segment body line ('cd /tmp; PWD=/tmp') does not reach the outer scan" \
+    "bash <<'EOF'
+cd /tmp; PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): an assignment in a tab-indented '<<-EOF' body does not reach the outer scan" \
+    "bash <<-EOF
+${_T16890}PWD=/tmp
+${_T16890}EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): a backslash-continued line before the opener does not hide the body from the scoping" \
+    'echo a \
+b
+bash <<'"'"'EOF'"'"'
+PWD=/tmp
+EOF
+cat > "$PWD/../../evil.sh"' "$WT_LINKED_DIR"
+
+# (i) The body's assignments resolve nothing later in the OUTER command --
+#     not a `cd` argument either.
+assert_deny "write-confinement (#16890): a body assignment no longer resolves a later OUTER cd argument (relative write after it fails closed)" \
+    "bash <<'EOF'
+D=/tmp
+EOF
+cd \"\$D\" && cat > ../../evil.sh" "$WT_LINKED_DIR"
+
+# (j) A later heredoc of the same opener line, and one nested inside a body
+#     the current shell runs, are scoped the same way.
+assert_deny "write-confinement (#16890): the SECOND of two heredocs on one opener line ('bash <<A <<B') is the child's too" \
+    "bash <<'A' <<'B'
+echo a-body
+A
+PWD=/tmp
+B
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): a current-shell body and a child body on one opener line each keep to their own scope" \
+    "source /dev/stdin <<'A' ; bash <<'B'
+X=/tmp/loom-test-\$\$-16890-outer
+A
+X=/nonexistent
+B
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): a child-fed heredoc NESTED inside a 'source /dev/stdin' body is scoped like a top-level one" \
+    "source /dev/stdin <<'OUTER'
+bash <<'INNER'
+PWD=/tmp
+INNER
+cat > \"\$PWD/../../evil.sh\"
+OUTER" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): ... and its assignment does not outlive the outer body either" \
+    "source /dev/stdin <<'OUTER'
+bash <<'INNER'
+PWD=/tmp
+INNER
+OUTER
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): an assignment the current-shell body makes BEFORE a nested child heredoc still resolves later targets" \
+    "source /dev/stdin <<'OUTER'
+X=/tmp/loom-test-\$\$-16890-nested
+bash <<'INNER'
+X=/nonexistent
+INNER
+cat > \"\$X/y.txt\"
+OUTER" "$WT_LINKED_DIR"
+
+# (k) Deliberate allow -> deny: the outer shell never sees what the child
+#     exported. bash expands that `$OUT` to the empty string, so this is a
+#     target the scan cannot resolve, and it fails closed like (b).
+assert_deny "write-confinement (#16890): an outer write leaning on a variable only the CHILD exported now fails closed" \
+    "bash <<'EOF'
+export OUT=/tmp/loom-test-\$\$-16890-exported.txt
+EOF
+cat > \"\$OUT/y.txt\"" "$WT_LINKED_DIR"
+
+# (l) No regression of the masking fixes around heredoc bodies: an inert
+#     body is still masked, so the very same assignment line in a `cat`
+#     body changes nothing (the outer `$PWD` write denies as in (b)), and a
+#     live write inside a child body still denies (#5351).
+assert_deny "write-confinement (#16890 no-regression): the same assignment inside an INERT 'cat <<EOF > /tmp/note' body stays masked data" \
+    "cat <<'EOF' > /tmp/loom-test-\$\$-16890-note.txt
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890 no-regression, #5351): a write into the main checkout on the line after a body assignment still denies" \
+    "bash <<'EOF'
+X=/tmp
+echo x > $WT_REPO_LINKED/evil.sh
+EOF" "$WT_LINKED_DIR"
+
+# (m) Positional arguments to `source /dev/stdin` and uncertain ownership
+#     invalidation: classify the interpreter separately from its arguments,
+#     and invalidate any outer binding an uncertain body could change.
+assert_deny "write-confinement (#16890): positional \$ARG to 'source /dev/stdin' does not misclassify as child and restore pre-body VALUE" \
+    "VALUE=/tmp
+source /dev/stdin \"\$ARG\" <<'EOF'
+VALUE=/nonexistent
+EOF
+cat > \"\$VALUE/y.txt\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): positional 'bash' arg to 'source /dev/stdin' still runs in current shell and invalidates pre-body VALUE" \
+    "VALUE=/tmp
+source /dev/stdin bash <<'EOF'
+VALUE=/nonexistent
+EOF
+cat > \"\$VALUE/y.txt\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): positional \$ARG to 'source /dev/stdin' still allows a new current-shell binding" \
+    "source /dev/stdin \"\$ARG\" <<'EOF'
+X=/tmp
+EOF
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): dynamic 'source \"\$FILE\" <<EOF' invalidates pre-body VALUE on uncertain ownership" \
+    "VALUE=/tmp
+source \"\$FILE\" <<'EOF'
+VALUE=/nonexistent
+EOF
+cat > \"\$VALUE/y.txt\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): dynamic 'source \"\$FILE\" <<EOF' does not propagate new body binding to outer shell" \
+    "source \"\$FILE\" <<'EOF'
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): unresolvable '\$SHELL <<EOF' invalidates pre-body VALUE on uncertain ownership" \
+    "VALUE=/tmp
+\$SHELL <<'EOF'
+VALUE=/nonexistent
+EOF
+cat > \"\$VALUE/y.txt\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): uncertain body that does not touch an outer variable preserves that outer binding" \
+    "X=/tmp
+source \"\$FILE\" <<'EOF'
+echo hi
+EOF
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+
+# (n) Caller evaluation boundaries: pipelined source/eval, argumentless eval,
+#     superseding stdin redirections, background/subshell, and nested child
+#     scopes inside an enclosing child body.
+assert_deny "write-confinement (#16890): piped-out 'source /dev/stdin <<EOF | cat' runs in a subshell and does not bind outer \$PWD" \
+    "source /dev/stdin <<'EOF' | cat
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): piped-in 'cat <<EOF | source /dev/stdin' does not propagate body binding to outer shell" \
+    "cat <<'EOF' | source /dev/stdin
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): piped-in 'cat <<EOF | source /dev/stdin' invalidates pre-body VALUE (safe under lastpipe)" \
+    "VALUE=/tmp
+cat <<'EOF' | source /dev/stdin
+VALUE=/nonexistent
+EOF
+cat > \"\$VALUE/y.txt\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): argumentless 'eval <<EOF' never reads stdin and does not bind outer \$PWD" \
+    "eval <<'EOF'
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): 'eval true <<EOF' does not propagate stdin body binding to outer shell" \
+    "eval true <<'EOF'
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): 'eval echo \"\$(cat <<EOF)\"' does not propagate body binding to outer shell" \
+    'eval echo "$(cat <<'"'"'EOF'"'"'
+PWD=/tmp
+EOF
+)"
+cat > "$PWD/../../evil.sh"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): multiline 'eval \"\$(cat <<EOF)\" | cat' piped on closing line does not bind outer \$PWD" \
+    'eval "$(cat <<'"'"'EOF'"'"'
+PWD=/tmp
+EOF
+)" | cat
+cat > "$PWD/../../evil.sh"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): 'source /dev/stdin <<EOF </dev/null' superseded stdin does not bind outer \$PWD" \
+    "source /dev/stdin <<'EOF' </dev/null
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): 'source /dev/stdin <<EOF 0</dev/null' explicit fd 0 redir supersedes heredoc" \
+    "source /dev/stdin <<'EOF' 0</dev/null
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): 'source /dev/stdin <<EOF <<<:' here-string supersedes heredoc" \
+    "source /dev/stdin <<'EOF' <<<:
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): 'source /dev/stdin <<A <<B' drops superseded first heredoc A" \
+    "source /dev/stdin <<'A' <<'B'
+PWD=/tmp
+A
+:
+B
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): 'source /dev/stdin <<A <<B' keeps active second heredoc B" \
+    "source /dev/stdin <<'A' <<'B'
+:
+A
+X=/tmp
+B
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): 'source /dev/stdin <<EOF 3</dev/null' non-stdin fd 3 does not supersede fd 0" \
+    "source /dev/stdin <<'EOF' 3</dev/null
+X=/tmp
+EOF
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): backgrounded 'source /dev/stdin <<EOF &' runs in a subshell" \
+    "source /dev/stdin <<'EOF' &
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): subshell '(source /dev/stdin <<EOF)' does not bind outer \$PWD" \
+    "(source /dev/stdin <<'EOF')
+PWD=/tmp
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): nested child 'bash <<INNER' inside enclosing 'bash <<OUTER' does not leak \$PWD into OUTER" \
+    "bash <<'OUTER'
+bash <<'INNER'
+PWD=/tmp
+INNER
+cat > \"\$PWD/../../evil.sh\"
+OUTER" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): nested child 'bash <<INNER' inside enclosing 'bash <<OUTER' does not poison OUTER's own binding" \
+    "bash <<'OUTER'
+X=/tmp
+bash <<'INNER'
+X=/nonexistent
+INNER
+cat > \"\$X/y.txt\"
+OUTER" "$WT_LINKED_DIR"
+
+# (o) Scope-flag / segment alignment across escaped punctuation and operators
+#     (single qsplit() pass preserves qsplit_op[] and segment count 1:1).
+assert_deny "write-confinement (#16890): escaped ';' before marked body keeps scope flags aligned with segments" \
+    'echo a\;b
+bash <<'"'"'EOF'"'"'
+PWD=/tmp
+EOF
+cat > "$PWD/../../evil.sh"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): escaped '|' and '&' with '&&' and ';' before marked body keep scope flags aligned" \
+    'echo a\|b && echo c\&d ; bash <<'"'"'EOF'"'"'
+PWD=/tmp
+EOF
+cat > "$PWD/../../evil.sh"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): escaped ';' inside marked body keeps scope flags aligned" \
+    'bash <<'"'"'EOF'"'"'
+echo a\;b; PWD=/tmp
+EOF
+cat > "$PWD/../../evil.sh"' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): '[[ ... && ... ]]' conditional before marked body keeps operator metadata and scope alignment" \
+    '[[ -d /tmp && /tmp == /tmp ]] && bash <<'"'"'EOF'"'"'
+PWD=/tmp
+EOF
+cat > "$PWD/../../evil.sh"' "$WT_LINKED_DIR"
+
 # --- #16955: only the BARE `popd` changes directory.
 #
 # The `popd` arm of _extract_write_targets_scan() restored the saved cwd for
@@ -3581,6 +3984,99 @@ assert_deny "write-confinement (#17077 control): an open command substitution is
     'x=$(case $y in a) (cd /tmp; echo hi); esac); echo hi > rel.txt' "$WT_LINKED_DIR"
 
 rm -rf "$OUT17077"
+# Literal ACK bytes must reach the scan unchanged, including after a child
+# heredoc (#16890). The ACK bytes and trailing dots form a literal directory
+# name, keeping the target inside the worktree.
+ACKNAME=$'\006'1$'\006'..
+assert_allow "write-confinement (#16890): literal ACK-digit-ACK filename bytes are kept with no heredoc (control)" \
+    "echo hi > \"$WT_LINKED_DIR/${ACKNAME}/../evil.sh\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): literal ACK-digit-ACK filename bytes are kept after an unrelated child heredoc" \
+    "bash <<'EOF'
+echo child
+EOF
+echo hi > \"$WT_LINKED_DIR/${ACKNAME}/../evil.sh\"" "$WT_LINKED_DIR"
+
+# A single literal ACK byte must also reach the deny reason unchanged when
+# there is no heredoc or the child heredoc body is empty.
+ACKB=$'\006'
+assert_deny_reason_matches "write-confinement (#16890): literal ACK byte is kept exactly with no heredoc (reason names the exact bytes)" \
+    "echo hi > \"$WT_REPO_LINKED/a${ACKB}b.sh\"" "a${ACKB}b\\.sh'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16890): literal ACK byte is kept exactly after an EMPTY child heredoc" \
+    "bash <<'EOF'
+EOF
+echo hi > \"$WT_REPO_LINKED/a${ACKB}b.sh\"" "a${ACKB}b\\.sh'" "$WT_LINKED_DIR"
+# A descriptor duplication that restores the heredoc stream, and a producer
+# whose stdout is redirected, both make ownership uncertain.
+#     Outer X is inside the worktree; the body (which bash DOES run in the
+#     current shell) rebinds it to the main checkout -- the write must deny.
+assert_deny "write-confinement (#16890): 'source /dev/stdin <<EOF 3<&0 0<&3' keeps the body's rebinding of \$X (dup restores stdin)" \
+    "X=$WT_LINKED_DIR/src
+source /dev/stdin <<EOF 3<&0 0<&3
+X=$WT_REPO_LINKED
+EOF
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+# Outer X is the main checkout; the capture's stdout is discarded so eval runs
+# nothing and X is unchanged -- the write must deny, not resolve to the body's value.
+assert_deny "write-confinement (#16890): 'eval \"\$(cat <<EOF >/dev/null ...)\"' discards the body, so \$X keeps the outer value" \
+    "X=$WT_REPO_LINKED
+eval \"\$(cat <<EOF >/dev/null
+X=$WT_LINKED_DIR/src
+EOF
+)\"
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+
+# Scope metadata must leave the target bytes identical in both spellings.
+assert_deny_reason_matches "write-confinement (#16890): a heredoc body names the exact report target" \
+    "bash <<'EOF'
+echo sample > $WT_REPO_LINKED/report.txt
+EOF" "/report\\.txt'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16890): the continued spelling names the same report target" \
+    "bash <<'EOF'
+echo sample > $WT_REPO_LINKED/repor\\
+t.txt
+EOF" "/report\\.txt'" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): a continued worktree path still resolves inside the worktree" \
+    "bash <<'EOF'
+echo sample > $WT_REPO_LINKED/.loom/worktrees/iss\\
+ue-1/src/report.txt
+EOF" "$WT_LINKED_DIR"
+
+# These commands are only scanned. REPORT_FILE starts unbound, so it can
+# resolve the later target only when the body contributes a caller binding.
+assert_allow "write-confinement (#16890): captured stdout supplies the eval body" \
+    "eval \"\$(cat <<'EOF'
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+EOF
+)\"
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): stdout redirected before the heredoc does not supply the eval body" \
+    "eval \"\$(cat >/dev/null <<'EOF'
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+EOF
+)\"
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): stdout redirected after the heredoc does not supply the eval body" \
+    "eval \"\$(cat <<'EOF' >/dev/null
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+EOF
+)\"
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): the source builtin binds the caller variable" \
+    "builtin source /dev/stdin <<'EOF'
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+EOF
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): a path to an executable named source does not bind the caller variable" \
+    "./source /dev/stdin <<'EOF'
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+EOF
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): a path to an executable named builtin does not invoke the source builtin" \
+    "./builtin source /dev/stdin <<'EOF'
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+EOF
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
