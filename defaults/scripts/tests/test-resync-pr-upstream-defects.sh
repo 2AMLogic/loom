@@ -698,6 +698,19 @@ OUT="$(rn_scope $'renamed\t.loom/scripts/tool.sh\t.loom/scripts/status.sh')"
 assert_eq PAYLOAD "$(cls_of "$OUT" .loom/scripts/tool.sh)" "listed retirement rename -> PAYLOAD"
 assert_eq clean "$(last "$OUT")" "listed retirement rename -> clean"
 
+# A listed retirement is matched at its installed path (scripts/status.sh ->
+# .loom/scripts/status.sh); a repo-root namesake is the consumer's (#17378).
+mkdir -p "$HR/scripts"; printf 'consumer\n' > "$HR/scripts/status.sh"
+OUT="$(rn_scope $'renamed\t.loom/scripts/tool.sh\tscripts/status.sh')"
+assert_eq OFF_SURFACE "$(cls_of "$OUT" .loom/scripts/tool.sh)" "rename from repo-root namesake of a listed retirement -> OFF_SURFACE"
+assert_eq dirty "$(last "$OUT")" "rename from repo-root namesake of a listed retirement -> dirty"
+OUT="$(printf 'removed\tscripts/status.sh\n' | resync_pr_scope "$RELR" "$HR" "$RN_BASE")"
+assert_eq OFF_SURFACE "$(cls_of "$OUT" scripts/status.sh)" "removal of repo-root namesake of a listed retirement -> OFF_SURFACE"
+assert_eq dirty "$(last "$OUT")" "removal of repo-root namesake of a listed retirement -> dirty"
+OUT="$(printf 'removed\t.loom/scripts/status.sh\n' | resync_pr_scope "$RELR" "$HR" "$RN_BASE")"
+assert_eq PAYLOAD "$(cls_of "$OUT" .loom/scripts/status.sh)" "removal of the installed path of a listed retirement -> PAYLOAD"
+rm -rf "$HR/scripts"
+
 # Rejection cases -> OFF_SURFACE and dirty.
 for rn_case in \
     $'renamed\t.agents/skills/loom-judge/references/judge-reference.md' \

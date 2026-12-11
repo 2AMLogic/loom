@@ -91,6 +91,26 @@ _resync_hit() {
   return 1
 }
 
+# _resync_retired_hit <retired-entries> <path> -- succeed when a listed retirement
+# installs at <path>. Entries are report-relative ("docs/eta.md"); the installer's
+# retired_target_path() maps them to the installed path (".loom/docs/eta.md"), so
+# a GitHub path is compared to that mapping, never to the raw entry: the repo-root
+# "docs/eta.md" is the consumer's and the installer leaves it in place. An entry
+# that maps nowhere names nothing.
+_resync_retired_hit() {
+  local l t
+  while IFS= read -r l; do
+    case "$l" in
+      hooks/*|scripts/*|roles/*|docs/*|runtimes/*|bin/*) t=".loom/$l" ;;
+      commands/loom/*) t=".claude/$l" ;;
+      .claude/README.md|.github/CONFIGURATION.md|.loom/README.md) t="$l" ;;
+      *) continue ;;
+    esac
+    [[ "$t" == "$2" ]] && return 0
+  done <<<"$1"
+  return 1
+}
+
 # _resync_settings_wiring <release-tree> <pr-head-checkout> <diff-base-commit>
 # -- succeed only when .claude/settings.json in the checkout is exactly what the
 # RELEASE's installer writes into the diff base's copy (#16491). The file is
@@ -231,7 +251,7 @@ resync_pr_scope() {
           fi ;;
         removed)
           if [[ -z "$up" || ! -f "$rel/$up" ]]; then
-            if _resync_hit "$retired" "$p"; then cls=PAYLOAD
+            if _resync_retired_hit "$retired" "$p"; then cls=PAYLOAD
             # A retired generated skill is derived, not listed (#16670).
             elif _resync_retired_skill "$rel" "$root" "$base" "$p"; then cls=PAYLOAD
             fi
@@ -244,7 +264,7 @@ resync_pr_scope() {
             up_prev=""
             for m in "${map_a[@]}"; do case "$prev" in "${m%%:*}"*) up_prev="${m#*:}${prev#"${m%%:*}"}" ;; esac; done
             if [[ -z "$up_prev" || ! -f "$rel/$up_prev" ]]; then
-              if _resync_hit "$retired" "$prev"; then cls=PAYLOAD
+              if _resync_retired_hit "$retired" "$prev"; then cls=PAYLOAD
               elif _resync_retired_skill "$rel" "$root" "$base" "$prev"; then cls=PAYLOAD
               fi
             fi
