@@ -542,6 +542,41 @@ assert_ask_reason_matches "stash-scope (#5173): cd into main root then stash pop
 assert_ask_reason_matches "stash-scope (#5173): cd into an unresolvable directory still asks (ambiguous)" \
     "cd /nonexistent-dir-5173-does-not-exist && git stash pop" "could not be resolved" "$CD_ST_REPO"
 
+# #17064: a cd behind a backslash-ESCAPED separator (\; \& \|) is not a cd.
+# qsplit() cuts there too and resolve_stash_cwd() read the tail of the cut as
+# a command, so the stash commands below resolved against the worktree
+# although bash hands `;`, `cd` and the path to echo and runs them in the MAIN
+# checkout -- the verdict of each bare command at the top of this file. Read
+# back under bash 5.2.21; probed on origin/main @ db649a2cf, where the first
+# five rows ALLOWED and the false-ask row ASKED, and every row marked control
+# kept its verdict.
+assert_ask_reason_matches "stash-scope (#17064): 'echo a\; cd <worktree>; git stash pop' runs in the main checkout and asks" \
+    "echo a\; cd $CD_ST_WT_DIR; git stash pop" "MAIN checkout" "$CD_ST_REPO"
+assert_ask_reason_matches "stash-scope (#17064): 'echo a\& cd <worktree>; git stash pop' runs in the main checkout and asks" \
+    "echo a\& cd $CD_ST_WT_DIR; git stash pop" "MAIN checkout" "$CD_ST_REPO"
+assert_ask_reason_matches "stash-scope (#17064): 'echo a\| cd <worktree>; git stash pop' runs in the main checkout and asks" \
+    "echo a\| cd $CD_ST_WT_DIR; git stash pop" "MAIN checkout" "$CD_ST_REPO"
+assert_ask "stash-scope (#17064): 'echo a\; cd <worktree>; git stash drop' asks" \
+    "echo a\; cd $CD_ST_WT_DIR; git stash drop" "$CD_ST_REPO"
+assert_ask "stash-scope (#17064): 'echo a\; cd <worktree>; git stash clear' asks" \
+    "echo a\; cd $CD_ST_WT_DIR; git stash clear" "$CD_ST_REPO"
+# The false ask: cwd = the worktree, so the stash command runs THERE, and the
+# phantom cd into the main checkout no longer sends it there.
+assert_allow "stash-scope (#17064): from the worktree, 'echo a\; cd MAIN; git stash pop' runs in the worktree and allows" \
+    "echo a\; cd $CD_ST_REPO; git stash pop" "$CD_ST_WT_DIR"
+# Controls: the cd is real behind an escaped BACKSLASH ('echo a\\; cd W') and
+# behind a real ';', so the first two keep allowing and the third keeps
+# asking; a quoted ';' is data, so the fourth asks like the bare command.
+# <BS> in a description is one backslash: the harness prints through `echo -e`.
+assert_allow "stash-scope (#17064 control): 'echo a<BS><BS>; cd <worktree> && git stash pop' -- escaped backslash, real ';' -- allows" \
+    "echo a\\\\; cd $CD_ST_WT_DIR && git stash pop" "$CD_ST_REPO"
+assert_allow "stash-scope (#17064 control): 'echo a; cd <worktree> && git stash pop' -- real ';' -- allows" \
+    "echo a; cd $CD_ST_WT_DIR && git stash pop" "$CD_ST_REPO"
+assert_ask_reason_matches "stash-scope (#17064 control): from the worktree, a real ';' before the cd into MAIN ('echo a; cd MAIN && git stash pop') still asks" \
+    "echo a; cd $CD_ST_REPO && git stash pop" "MAIN checkout" "$CD_ST_WT_DIR"
+assert_ask "stash-scope (#17064 control): 'echo \"a; cd <worktree>\"; git stash pop' -- quoted ';' is data -- still asks" \
+    "echo \"a; cd $CD_ST_WT_DIR\"; git stash pop" "$CD_ST_REPO"
+
 # #5315: the SAME cd-tracking here now tilde/$HOME-expands its argument via
 # expand_cd_arg(). With HOME set to the main repo root, `cd ~/.loom/worktrees/
 # issue-1 && git stash pop` must resolve into the worktree exactly like the
