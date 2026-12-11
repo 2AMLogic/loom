@@ -601,6 +601,171 @@ assert_allow "cp-mv-continuation (bk) PIN: cp at the very end of the command, no
     "echo about to run: cp" "$WT_TAB_DIR"
 
 echo ""
+echo -e "${YELLOW}--- qsplit() ESCAPED SEPARATOR: <BS>; / <BS>& / <BS>| do not end the write idiom's operands (#17140) ---${NC}"
+# =========================================================================
+#
+# Fourth sibling of the (p)-(y) / (aa)-(ak) / (al)-(aw) blocks, and the one
+# cut qsplit() still makes on purpose: at a backslash-ESCAPED separator. Its
+# header recorded that over-split as fail-closed, "at worst a false
+# positive". It is not, for the write-target scan. qsplit() cut
+# `cp /tmp/a \; <main>/oos/` into `cp /tmp/a \` and ` <main>/oos/`. The cp/mv
+# branch takes its destination from the LAST non-flag argument, so it judged
+# the lone `\` -- relative to the worktree -- and the real destination sat in
+# the next segment as toks[1], the command word, where no write idiom looks at
+# it. mkdir and tee emit every operand, so they lost only the ones after the
+# cut. Fail-OPEN, measured: from a managed worktree every SAFETY row below
+# ALLOWED before #17140 while real bash 5.2.21 wrote into the main checkout
+# (`cp` / `mv` fail to stat `;` and still copy `a`; `mkdir -p` and `tee`
+# create both operands).
+#
+# The cut STAYS -- the `echo a\; cp …` control denies only because the cut
+# exposes the cp -- so nothing here changes qsplit(). extract_write_targets()
+# instead runs the same scanner once more over an OUTER VIEW of the command,
+# each escaped separator outside quotes replaced by an inert word byte
+# (esc_sep_outer_view()), so the row is one `cp` whose destination is judged.
+# Additive: it can turn an allow into a deny, never the reverse.
+#
+# CWD is the linked managed worktree of the issue's fixture
+# (make_wt_repo_linked); MAIN names the main checkout by absolute path.
+# Every row was read back under bash 5.2.21 in a throwaway sandbox; probed
+# on origin/main @ af7a48857, where every SAFETY row, the three-backslash
+# PARITY row (ca) and the PIN (cl) ALLOWED and every other row already had
+# this verdict. In
+# the descriptions <BS> is one backslash: the harness prints them through
+# `echo -e`, which folds a pair.
+
+WT_ES_REPO=$(make_wt_repo_linked)
+WT_ES_DIR="$WT_ES_REPO/.loom/worktrees/issue-1"
+WT_ES_MAIN_RE=$(printf '%s' "$WT_ES_REPO" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+mkdir -p "$WT_ES_REPO/oos"
+
+# --- SAFETY (bl)-(bq): the issue's six rows. Each allowed before #17140;
+# every one must deny and name the operand in the main checkout.
+assert_deny_reason_matches "cp-mv-continuation (bl) SAFETY: 'cp /tmp/a <BS>; <main>/oos/' -> deny naming the destination" \
+    "cp /tmp/a ${BS1}; $WT_ES_REPO/oos/" \
+    "write to '${WT_ES_MAIN_RE}/oos' resolves to the main repository checkout" "$WT_ES_DIR"
+assert_deny_reason_matches "cp-mv-continuation (bm) SAFETY: 'cp /tmp/a <BS>& <main>/oos/' -> deny naming the destination" \
+    "cp /tmp/a ${BS1}& $WT_ES_REPO/oos/" \
+    "write to '${WT_ES_MAIN_RE}/oos' resolves to the main repository checkout" "$WT_ES_DIR"
+assert_deny_reason_matches "cp-mv-continuation (bn) SAFETY: 'cp /tmp/a <BS>| <main>/oos/' -> deny naming the destination" \
+    "cp /tmp/a ${BS1}| $WT_ES_REPO/oos/" \
+    "write to '${WT_ES_MAIN_RE}/oos' resolves to the main repository checkout" "$WT_ES_DIR"
+assert_deny_reason_matches "cp-mv-continuation (bo) SAFETY: 'mv /tmp/a <BS>; <main>/oos/' -> deny naming the destination" \
+    "mv /tmp/a ${BS1}; $WT_ES_REPO/oos/" \
+    "write to '${WT_ES_MAIN_RE}/oos' resolves to the main repository checkout" "$WT_ES_DIR"
+assert_deny_reason_matches "cp-mv-continuation (bp) SAFETY: 'mkdir -p <BS>; <main>/oos/new' -> deny naming the directory" \
+    "mkdir -p ${BS1}; $WT_ES_REPO/oos/new" \
+    "write to '${WT_ES_MAIN_RE}/oos/new' resolves to the main repository checkout" "$WT_ES_DIR"
+assert_deny_reason_matches "cp-mv-continuation (bq) SAFETY: 'tee <BS>; <main>/oos/t < /dev/null' -> deny naming the file" \
+    "tee ${BS1}; $WT_ES_REPO/oos/t < /dev/null" \
+    "write to '${WT_ES_MAIN_RE}/oos/t' resolves to the main repository checkout" "$WT_ES_DIR"
+
+# --- CONTROL (br)/(bs): the issue's two controls. Both denied before #17140
+# and must keep denying with the same reason, which the first pass supplies.
+assert_deny_reason_matches "cp-mv-continuation (br) CONTROL: 'cp /tmp/a x <main>/oos/' -> deny naming the destination (unchanged baseline)" \
+    "cp /tmp/a x $WT_ES_REPO/oos/" \
+    "write to '${WT_ES_MAIN_RE}/oos' resolves to the main repository checkout" "$WT_ES_DIR"
+assert_deny_reason_matches "cp-mv-continuation (bs) CONTROL: 'echo a<BS>; cp /tmp/a <main>/oos/' runs no cp and still denies (unchanged baseline)" \
+    "echo a${BS1}; cp /tmp/a $WT_ES_REPO/oos/" \
+    "write to '${WT_ES_MAIN_RE}/oos' resolves to the main repository checkout" "$WT_ES_DIR"
+
+# --- SAFETY (bt): sed -i, the other idiom that takes a file after its
+# script. GNU sed reports the missing `;` and still edits the main-checkout
+# file (exit 2).
+assert_deny_reason_matches "cp-mv-continuation (bt) SAFETY: 'sed -i s/a/b/ <BS>; <main>/oos/f' -> deny naming the file" \
+    "sed -i s/a/b/ ${BS1}; $WT_ES_REPO/oos/f" \
+    "write to '${WT_ES_MAIN_RE}/oos/f' resolves to the main repository checkout" "$WT_ES_DIR"
+
+# --- SAFETY (bu)/(bv): the escaped separator need not sit right after the
+# command word, and may be glued into the middle of a word.
+assert_deny_reason_matches "cp-mv-continuation (bu) SAFETY: 'cp -r /tmp/a /tmp/b <BS>; <main>/oos/' -> deny naming the last operand" \
+    "cp -r /tmp/a /tmp/b ${BS1}; $WT_ES_REPO/oos/" \
+    "write to '${WT_ES_MAIN_RE}/oos' resolves to the main repository checkout" "$WT_ES_DIR"
+assert_deny_reason_matches "cp-mv-continuation (bv) SAFETY: 'cp /tmp/a x<BS>;y <main>/oos/' -- the escaped separator is mid-word -> deny naming the destination" \
+    "cp /tmp/a x${BS1};y $WT_ES_REPO/oos/" \
+    "write to '${WT_ES_MAIN_RE}/oos' resolves to the main repository checkout" "$WT_ES_DIR"
+
+# --- SAFETY (bw)/(bx): the destination may be quoted, and may stand behind
+# the same shape via mv with a flag.
+assert_deny_reason_matches "cp-mv-continuation (bw) SAFETY: 'cp /tmp/a <BS>; \"<main>/oos/\"' -- a QUOTED destination -> deny naming it" \
+    "cp /tmp/a ${BS1}; \"$WT_ES_REPO/oos/\"" \
+    "write to '${WT_ES_MAIN_RE}/oos' resolves to the main repository checkout" "$WT_ES_DIR"
+assert_deny_reason_matches "cp-mv-continuation (bx) SAFETY: 'mv -f /tmp/a <BS>; <main>/oos/' -> deny naming the destination" \
+    "mv -f /tmp/a ${BS1}; $WT_ES_REPO/oos/" \
+    "write to '${WT_ES_MAIN_RE}/oos' resolves to the main repository checkout" "$WT_ES_DIR"
+
+# --- PIN (by): an output redirect in the tail was already the second
+# segment's own target. Denied before #17140; must keep denying.
+assert_deny_reason_matches "cp-mv-continuation (by) PIN: 'echo a<BS>; > <main>/oos/r' -> deny naming the redirect target (unchanged baseline)" \
+    "echo a ${BS1}; > $WT_ES_REPO/oos/r" \
+    "write to '${WT_ES_MAIN_RE}/oos/r' resolves to the main repository checkout" "$WT_ES_DIR"
+
+# --- PARITY (bz)/(ca): the ladder. TWO backslashes are an escaped backslash
+# and a REAL `;`, so the walker replaces nothing and the second statement
+# denies on its own, as it did before #17140. THREE are an escaped backslash
+# and an escaped `;`: one command, and the destination is judged.
+assert_deny_reason_matches "cp-mv-continuation (bz) PARITY: 'cp /tmp/a x <BS><BS>; cp /tmp/b <main>/oos/' -- escaped backslash, real ';' -> deny naming the second cp's destination" \
+    "cp /tmp/a x ${BS2}; cp /tmp/b $WT_ES_REPO/oos/" \
+    "write to '${WT_ES_MAIN_RE}/oos' resolves to the main repository checkout" "$WT_ES_DIR"
+assert_deny_reason_matches "cp-mv-continuation (ca) PARITY: 'cp /tmp/a <BS><BS><BS>; <main>/oos/' -- escaped backslash, escaped ';' -> deny naming the destination" \
+    "cp /tmp/a ${BS2}${BS1}; $WT_ES_REPO/oos/" \
+    "write to '${WT_ES_MAIN_RE}/oos' resolves to the main repository checkout" "$WT_ES_DIR"
+
+# --- PIN (cb)/(cc): a `\;` INSIDE a quoted span is data, one operand of a cp
+# whose destination is the worktree. No outer view, and allowed before.
+assert_allow "cp-mv-continuation (cb) PIN: 'cp /tmp/a 'x<BS>;y' <worktree>/src/' -- single-quoted <BS>; is data -> allow" \
+    "cp /tmp/a 'x${BS1};y' $WT_ES_DIR/src/" "$WT_ES_DIR"
+assert_allow "cp-mv-continuation (cc) PIN: 'cp /tmp/a \"x<BS>;y\" <worktree>/src/' -- double-quoted <BS>; is data -> allow" \
+    "cp /tmp/a \"x${BS1};y\" $WT_ES_DIR/src/" "$WT_ES_DIR"
+
+# --- (cd)-(cf): an escaped separator ahead of a destination that is
+# legitimate stays legitimate. The outer view adds no phantom target.
+assert_allow "cp-mv-continuation (cd): 'cp /tmp/a <BS>; <worktree>/src/' -> allow" \
+    "cp /tmp/a ${BS1}; $WT_ES_DIR/src/" "$WT_ES_DIR"
+assert_allow "cp-mv-continuation (ce): 'mkdir -p <BS>; <worktree>/src/new' -> allow" \
+    "mkdir -p ${BS1}; $WT_ES_DIR/src/new" "$WT_ES_DIR"
+assert_allow "cp-mv-continuation (cf): 'cp /tmp/a <BS>; /tmp/loom-17140-cf' -> allow" \
+    "cp /tmp/a ${BS1}; /tmp/loom-17140-cf" "$WT_ES_DIR"
+
+# --- PIN (cg)/(ch): the two common legitimate spellings of an escaped
+# separator. Both allowed before #17140 and neither gains a target.
+assert_allow "cp-mv-continuation (cg) PIN: 'find . -name \"*.txt\" -exec sed -i s/a/b/ {} <BS>;' edits files under the worktree -> allow" \
+    "find . -name '*.txt' -exec sed -i 's/a/b/' {} ${BS1};" "$WT_ES_DIR"
+assert_allow "cp-mv-continuation (ch) PIN: 'grep -E a<BS>|b README.md' -- an unquoted <BS>| in a pattern -> allow" \
+    "grep -E a${BS1}|b README.md" "$WT_ES_DIR"
+
+# --- (ci)/(cj): a REAL statement next to the escaped one is still its own
+# statement -- an in-worktree cp allows, a main-checkout cp denies.
+assert_allow "cp-mv-continuation (ci): 'cp /tmp/a <BS>; <worktree>/src/; echo ok > notes.txt' -> allow" \
+    "cp /tmp/a ${BS1}; $WT_ES_DIR/src/; echo ok > notes.txt" "$WT_ES_DIR"
+assert_deny_reason_matches "cp-mv-continuation (cj): 'echo a<BS>; b; cp /tmp/a <main>/oos/' -- a real ';' after the escaped one -> deny naming the cp destination" \
+    "echo a${BS1}; b; cp /tmp/a $WT_ES_REPO/oos/" \
+    "write to '${WT_ES_MAIN_RE}/oos' resolves to the main repository checkout" "$WT_ES_DIR"
+
+# --- PIN (ck): the whole block is one toggle. With isolation off the row
+# allows, like every other worktree-write-confinement deny.
+assert_allow_env "cp-mv-continuation (ck) PIN: 'cp /tmp/a <BS>; <main>/oos/' with LOOM_GUARD_WORKTREE_ISOLATION=0 -> allow" \
+    "LOOM_GUARD_WORKTREE_ISOLATION=0" "cp /tmp/a ${BS1}; $WT_ES_REPO/oos/" "$WT_ES_DIR"
+
+# --- PIN (cl)/(cm): what the outer view does to a `cd` behind an escaped
+# separator, which bash does not run. The view has no cd there either, so the
+# write is judged in the checkout the shell stands in. From the main checkout
+# that is the verdict of the bare write: (cl) ALLOWED before #17140, because
+# the first pass read the tail of the cut as a real cd and judged README.md
+# against /tmp/x, and bash writes the main checkout. From the worktree the
+# write lands in the worktree and both passes allow. The cwd trackers are
+# #17064's (PR #17082) and are not touched here: the first pass still tracks
+# the phantom cd, so `echo a<BS>; cd <main>; echo ok > src/f.txt` from the
+# worktree keeps its false deny. These two rows pin only this pass's half.
+assert_deny_reason_matches "cp-mv-continuation (cl) PIN: from the main checkout, 'echo a<BS>; cd /tmp/x; echo pwned > README.md' runs no cd -> deny naming README.md" \
+    "echo a${BS1}; cd /tmp/x; echo pwned > README.md" \
+    "write to '${WT_ES_MAIN_RE}/README\\.md' resolves to the main repository checkout" "$WT_ES_REPO"
+assert_allow "cp-mv-continuation (cm) PIN: from the worktree, 'echo a<BS>; cd /tmp/x; echo pwned > README.md' writes the worktree -> allow" \
+    "echo a${BS1}; cd /tmp/x; echo pwned > README.md" "$WT_ES_DIR"
+
+rm -rf "$WT_ES_REPO"
+
+echo ""
 
 # =========================================================================
 

@@ -1407,6 +1407,33 @@ original cwd, so a *relative* target behind an outer `cd`
 (`cd <main> && echo "$(cat > evil.sh)"`) still resolves against the hook cwd.
 Regression coverage: `tests/hooks/test-guard-destructive-dq-subst.sh`.
 
+**A backslash-escaped separator is not a statement boundary (issue #17140).**
+`\;`, `\&` and `\|` outside quotes are literal words to bash — `cp /tmp/a \;
+<main>/oos/` is one `cp` whose operands are `/tmp/a`, `;` and a main-checkout
+path — but the segmenter cut at them all the same, and its header recorded
+that over-split as fail-closed. It was not, for the write-target scan: the
+cut left segment 1 as `cp /tmp/a \`, whose last argument the cp / mv branch
+took for the destination, and stranded the real one in segment 2 as the
+command word, where no write idiom looks at it. From a managed worktree the
+`cp`, `mv`, `mkdir -p` and `tee` rows of that shape ALLOWED while real bash
+wrote into the main checkout. `extract_write_targets()` now runs a further
+independent pass over an **outer view** of the command
+(`esc_sep_outer_view()`), each escaped separator outside quotes replaced by an
+inert word byte, so the idiom's real operand is judged and the deny names it.
+The cut itself stays — `echo a\; cp … <main>/f` denies only because the cut
+exposes the cp — and the pass is additive like #8035 and #16823: it can turn
+an allow into a deny, never the reverse, and a command with no escaped
+separator outside quotes gets no further pass. One consequence stays inside
+that direction: a `cd` behind an escaped separator is as little a cd in the
+view as it is to bash, so a relative write after one is judged in the
+checkout the shell stands in — a row the first pass allowed from the main
+checkout (`echo a\; cd /tmp/x; echo pwned > README.md`) now denies, exactly
+as its bare write always did. Not modelled, each stated with its direction in
+the walker's header: quote state is read flat across a `$( … )` body rather
+than restarted inside it, a legacy backtick body folds one more backslash
+pair than the walker counts, and ANSI-C `$'…'` is read as qsplit() reads it.
+Regression coverage: `tests/hooks/test-guard-destructive-cp-mv-continuation.sh`.
+
 The guard is **on by default**. It is resolved in this order (highest precedence first):
 
 1. **`LOOM_GUARD_WORKTREE_ISOLATION` env var** — `0`/`false`/`no` disables the guard; `1`/`true`/`yes` forces it on. Overrides the config value.
