@@ -69,7 +69,7 @@ _resync_list() {
 # goes through this, so a pin the installer honours holds the classifier back
 # too (#17293): asked for "agents-skills/<name>/SKILL.md" it missed
 # ".loom/agents-skills/<name>/SKILL.md" and read PAYLOAD for a removal the
-# installer refuses to make. The retired list is matched verbatim instead.
+# installer refuses to make. The retired list uses its own path mapping.
 _resync_pins() {
   [[ -f "$1" ]] || return 0
   _resync_list "$1" | awk '{ print; n = $0; sub(/^\.loom\//, "", n); if (n != $0 && n ~ /\//) print n }'
@@ -188,6 +188,47 @@ _resync_retired_skill() {
   git -C "$root" grep -qF -e "$marker" "$base" -- "$p" 2>/dev/null
 }
 
+# _resync_upstream_path <installed-path> <mappings...> -- print its defaults/
+# counterpart if mapped. Directory mappings end in /; files match exactly.
+_resync_upstream_path() {
+  local p="$1" m installed
+  shift
+  for m; do
+    installed="${m%%:*}"
+    if [[ "$p" == "$installed" || ( "$installed" == */ && "$p" == "$installed"* ) ]]; then
+      printf '%s\n' "${m#*:}${p#"$installed"}"
+      return
+    fi
+  done
+}
+
+# _resync_copied_payload <release-tree> <upstream-path> <internal-entries>
+# -- membership in the verbatim copy surface. The path map names the broad
+# directories. The hook walks in resync-installed.sh copy top-level .sh files
+# and the hooks/tests tree. The install manifest excludes hook templates,
+# transient files, and defaults-relative entries in .loom-internal.list.
+_resync_copied_payload() {
+  local rel="$1" up="$2" internal="$3"
+  [[ -n "$up" && -f "$rel/$up" ]] || return 1
+  case "$up" in
+    defaults/hooks/*.template) return 1 ;;
+    defaults/hooks/tests/*) ;;
+    defaults/hooks/*/*) return 1 ;;
+    defaults/hooks/*.sh) ;;
+    defaults/hooks/*) return 1 ;;
+  esac
+  case "${up##*/}" in .DS_Store|*.log|*.sock) return 1 ;; esac
+  ! grep -Fxq -- "${up#defaults/}" <<<"$internal"
+}
+
+# _resync_payload_removal <release-tree> <head-checkout> <diff-base> <path>
+# <upstream-path> <retired-entries> -- absent upstream and proven retired.
+_resync_payload_removal() {
+  local rel="$1" root="$2" base="$3" p="$4" up="$5" retired="$6"
+  [[ -z "$up" || ! -f "$rel/$up" ]] || return 1
+  _resync_retired_hit "$retired" "$p" || _resync_retired_skill "$rel" "$root" "$base" "$p"
+}
+
 # resync_pr_title <title> -- succeed when <title> begins either resync PR
 # form: the versionless `chore: resync installed Loom surfaces` or the
 # daemon's `chore(loom): resync installed Loom to v` (#17039), the two
@@ -204,18 +245,18 @@ resync_pr_title() {
 # "\t<previous_filename>" for GitHub `renamed` rows). Prints "<class>\t<path>"
 # per file and a final RESYNC_PR_SCOPE=clean|dirty. Fails closed: anything it
 # cannot classify as resync output is dirty.
-#   PAYLOAD      a byte-copy of a defaults/ file at <release-tree>, a
+#   PAYLOAD      a copy from the release's installed payload, a
 #                removal its defaults/.loom-retired.list names, a generated
 #                skill the release's installer retires (_resync_retired_skill),
-#                or a `renamed` row whose destination matches <release-tree>
-#                byte-for-byte and whose source qualifies as a PAYLOAD removal
+#                or a `renamed` row whose destination matches the installed
+#                payload byte-for-byte and whose source is a PAYLOAD removal
 #   MANAGED      installer-written housekeeping with no single upstream file,
 #                or a modified .claude/settings.json that _resync_settings_wiring
 #                proves is the installer's hook wiring against <diff-base-commit>
 #   REPO_OWNED   pinned in .loom/resync-ignore, or the repo's Loom config
 #   OFF_SURFACE  anything else: the resync never writes it
 resync_pr_scope() {
-  local rel="${1:?release tree}" root="${2:-.}" base="${3:-}" st p prev cls up up_prev m o pins retired dirty=0 n=0
+  local rel="${1:?release tree}" root="${2:-.}" base="${3:-}" st p prev cls up up_prev o pins retired internal dirty=0 n=0
   local managed='.loom/install-metadata.json .gitignore .gitattributes package.json .github/labels.yml .loom/CLAUDE.md .loom/AGENTS.md'
   local owned='.loom/resync-ignore .loom/resync-pin-base .loom/config.json .loom/credentials.md .loom-local/*'
   # installed path -> defaults/ counterpart. Mirrors land-resync-commit.sh's
@@ -226,6 +267,7 @@ resync_pr_scope() {
   read -r -a managed_a <<<"$managed"; read -r -a owned_a <<<"$owned"; read -r -a map_a <<<"$map"
   pins="$(_resync_pins "$root/.loom/resync-ignore")"
   retired="$(_resync_list "$rel/defaults/.loom-retired.list")"
+  internal="$(_resync_list "$rel/defaults/.loom-internal.list")" || dirty=1
   while IFS=$'\t' read -r st p prev; do
     [[ -n "$p" ]] || continue
     n=$((n + 1)); cls=""
@@ -237,11 +279,10 @@ resync_pr_scope() {
     fi
     if [[ -z "$cls" ]]; then
       cls=OFF_SURFACE                                   # only add, modify, remove, or a proven rename
-      up=""
-      for m in "${map_a[@]}"; do case "$p" in "${m%%:*}"*) up="${m#*:}${p#"${m%%:*}"}" ;; esac; done
+      up="$(_resync_upstream_path "$p" "${map_a[@]}")"
       case "$st" in
         added|modified)
-          if [[ -n "$up" && -f "$rel/$up" ]]; then cls=PAYLOAD
+          if _resync_copied_payload "$rel" "$up" "$internal"; then cls=PAYLOAD
           else
             for o in "${managed_a[@]}"; do [[ "$p" == "$o" ]] && cls=MANAGED; done
             # Only a MODIFIED settings file can be the installer's wiring of an
@@ -250,24 +291,15 @@ resync_pr_scope() {
               && _resync_settings_wiring "$rel" "$root" "$base" && cls=MANAGED
           fi ;;
         removed)
-          if [[ -z "$up" || ! -f "$rel/$up" ]]; then
-            if _resync_retired_hit "$retired" "$p"; then cls=PAYLOAD
-            # A retired generated skill is derived, not listed (#16670).
-            elif _resync_retired_skill "$rel" "$root" "$base" "$p"; then cls=PAYLOAD
-            fi
-          fi ;;
+          _resync_payload_removal "$rel" "$root" "$base" "$p" "$up" "$retired" && cls=PAYLOAD ;;
         renamed)
           # GitHub pairs an installer add + retirement into one `renamed` row (#17374).
-          if [[ -n "$prev" && "$prev" != "$p" && "$prev" != /* && "$prev" != ../* && "$prev" != */../* && "$prev" != */.. && "$prev" != .. ]] \
-             && [[ -n "$up" && -f "$rel/$up" && -f "$root/$p" && ! -L "$root/$p" ]] \
+          if [[ -n "$prev" && "$prev" != "$p" && "$prev" != /* && "/$prev/" != */../* ]] \
+             && _resync_copied_payload "$rel" "$up" "$internal" \
+             && [[ -f "$root/$p" && ! -L "$root/$p" ]] \
              && cmp -s "$root/$p" "$rel/$up"; then
-            up_prev=""
-            for m in "${map_a[@]}"; do case "$prev" in "${m%%:*}"*) up_prev="${m#*:}${prev#"${m%%:*}"}" ;; esac; done
-            if [[ -z "$up_prev" || ! -f "$rel/$up_prev" ]]; then
-              if _resync_retired_hit "$retired" "$prev"; then cls=PAYLOAD
-              elif _resync_retired_skill "$rel" "$root" "$base" "$prev"; then cls=PAYLOAD
-              fi
-            fi
+            up_prev="$(_resync_upstream_path "$prev" "${map_a[@]}")"
+            _resync_payload_removal "$rel" "$root" "$base" "$prev" "$up_prev" "$retired" && cls=PAYLOAD
           fi ;;
       esac
     fi

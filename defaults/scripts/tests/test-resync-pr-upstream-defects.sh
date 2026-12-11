@@ -698,6 +698,36 @@ OUT="$(rn_scope $'renamed\t.loom/scripts/tool.sh\t.loom/scripts/status.sh')"
 assert_eq PAYLOAD "$(cls_of "$OUT" .loom/scripts/tool.sh)" "listed retirement rename -> PAYLOAD"
 assert_eq clean "$(last "$OUT")" "listed retirement rename -> clean"
 
+# A byte-identical defaults file can still be excluded from the installed
+# payload. The same membership rule applies whether GitHub pairs the retirement
+# with an addition or reports the addition on its own.
+printf '  .claude/commands/loom/internal.md  # Loom-only\n' > "$RELR/defaults/.loom-internal.list"
+for dest in \
+    .loom/hooks/example-context/universal.md \
+    .loom/hooks/guard-readonly-dirs.sh.template \
+    .loom/hooks/example-context/example.sh \
+    .claude/commands/loom/internal.md; do
+    src="${dest#.loom/}"
+    mkdir -p "$RELR/defaults/$(dirname "$src")" "$HR/$(dirname "$dest")"
+    printf 'release bytes\n' > "$RELR/defaults/$src"
+    cp "$RELR/defaults/$src" "$HR/$dest"
+    OUT="$(rn_scope "$(printf 'renamed\t%s\t.loom/scripts/status.sh' "$dest")")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" "$dest")" "rename to excluded payload ($dest) -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "rename to excluded payload ($dest) -> dirty"
+    OUT="$(rn_scope "$(printf 'added\t%s' "$dest")")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" "$dest")" "addition to excluded payload ($dest) -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "addition to excluded payload ($dest) -> dirty"
+done
+
+for hook in hooks/guard.sh hooks/tests/test-hook.sh; do
+    mkdir -p "$RELR/defaults/$(dirname "$hook")" "$HR/.loom/$(dirname "$hook")"
+    printf 'release hook\n' > "$RELR/defaults/$hook"
+    cp "$RELR/defaults/$hook" "$HR/.loom/$hook"
+    OUT="$(rn_scope "$(printf 'renamed\t.loom/%s\t.loom/scripts/status.sh' "$hook")")"
+    assert_eq PAYLOAD "$(cls_of "$OUT" ".loom/$hook")" "rename to installed hook ($hook) -> PAYLOAD"
+    assert_eq clean "$(last "$OUT")" "rename to installed hook ($hook) -> clean"
+done
+
 # A listed retirement is matched at its installed path (scripts/status.sh ->
 # .loom/scripts/status.sh); a repo-root namesake is the consumer's (#17378).
 mkdir -p "$HR/scripts"; printf 'consumer\n' > "$HR/scripts/status.sh"
