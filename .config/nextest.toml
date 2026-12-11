@@ -159,11 +159,9 @@ final-status-level = "fail"
 # nextest writes `target/nextest/ci/junit.xml` (the path is relative to the
 # profile's store directory, never to the repo root). `ci.yml`'s two
 # `--partition count:k/N` job families upload it as a `ci-test-timings-*`
-# artifact and `loom-daemon ci-telemetry` turns the slowest entries into
-# `loom.ci.test` spans under that leg's job span — the only way to answer
-# "WHICH tests spent this partition's test-step time", which is what
-# rebalancing `count:k/N` needs. See
-# `defaults/docs/ci-observability.md` §"Per-test spans (#9456)".
+# artifact — the only way to answer "WHICH tests spent this partition's
+# test-step time", which is what rebalancing `count:k/N` needs. (The daemon
+# poller that read it into `loom.ci.test` spans was retired, #17199.)
 #
 # Why only `[profile.ci]`, when the file's rule above says to keep the two
 # profiles identical: that rule is about **overrides**, which a named profile

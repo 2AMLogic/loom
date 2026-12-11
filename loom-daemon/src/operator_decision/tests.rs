@@ -27,6 +27,7 @@ fn decision(n: usize) -> Decision {
         recommended: Some("a".into()),
         deadline: None,
         context_links: vec![],
+        reversal: None,
     }
 }
 
@@ -277,6 +278,7 @@ struct FakeForge {
     calls: Vec<String>,
     fail_body: bool,
     fail_label: bool,
+    fail_premise: bool,
 }
 
 impl FakeForge {
@@ -289,6 +291,12 @@ impl FakeForge {
 }
 
 impl Forge for FakeForge {
+    fn deliberate_reversal(&mut self, _issue: u64, state: &IssueState) -> Result<bool, String> {
+        if self.fail_premise {
+            return Err("HTTP 429".into());
+        }
+        super::cli::has_deliberate_reversal_premise(&[state.body.as_str()])
+    }
     fn view(&mut self, issue: u64) -> Result<IssueState, String> {
         self.calls.push(format!("view {issue}"));
         Ok(self.state.clone())
@@ -515,4 +523,137 @@ fn has_decision_block_reads_the_fence_or_the_managed_section() {
     assert!(has_decision_block(&render_section(&decision(2))));
     assert!(!has_decision_block("prose mentioning ```decision inline"));
     assert!(!has_decision_block("<!-- loom:capability=host-sudo -->"));
+}
+
+#[test]
+fn validate_cmd_prints_reversal_when_true() {
+    let mut d = decision(2);
+    d.reversal = Some(true);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(validate_cmd(&serde_json::to_string(&d).unwrap(), &mut out, &mut err), exit::OK);
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("REVERSAL=true"), "{text}");
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        validate_cmd(&serde_json::to_string(&decision(2)).unwrap(), &mut out, &mut err),
+        exit::OK
+    );
+    assert!(!String::from_utf8_lossy(&out).contains("REVERSAL=true"));
+}
+
+#[test]
+fn apply_stamps_reversal_true_when_issue_carries_deliberate_reversal_premise() {
+    let mut f = FakeForge {
+        state: IssueState {
+            body: "Proposal.\n<!-- loom:premise-check exists=yes deliberate=yes reversal=yes verdict=operator-decision -->\npremise-evidence: src/lib.rs:10 — \"intentional\"\n".into(),
+            labels: vec![],
+        },
+        ..FakeForge::default()
+    };
+    let (code, _, err) = run(&mut f, &decision(2), &req(Target::Existing(7)));
+    assert_eq!(code, exit::OK, "{err}");
+    let parsed = parse_block(&f.state.body).expect("decision block parses");
+    assert_eq!(parsed.reversal, Some(true));
+    assert!(extract_block(&f.state.body)
+        .unwrap()
+        .contains("\"reversal\": true"));
+}
+
+#[test]
+fn apply_leaves_reversal_absent_when_premise_is_not_a_deliberate_reversal() {
+    let mut f = FakeForge {
+        state: IssueState {
+            body: "Proposal.\n<!-- loom:premise-check exists=yes deliberate=no reversal=no verdict=operator-decision -->\npremise-searched: src/lib.rs\n".into(),
+            labels: vec![],
+        },
+        ..FakeForge::default()
+    };
+    let (code, _, err) = run(&mut f, &decision(2), &req(Target::Existing(7)));
+    assert_eq!(code, exit::OK, "{err}");
+    let parsed = parse_block(&f.state.body).expect("decision block parses");
+    assert_eq!(parsed.reversal, None);
+    assert!(!extract_block(&f.state.body)
+        .unwrap()
+        .contains("\"reversal\""));
+}
+
+#[test]
+fn apply_refuses_explicit_reversal_false_on_a_deliberate_reversal_issue() {
+    let mut f = FakeForge {
+        state: IssueState {
+            body: "Proposal.\n<!-- loom:premise-check exists=yes deliberate=yes reversal=yes verdict=operator-decision -->\npremise-evidence: src/lib.rs:10 — \"intentional\"\n".into(),
+            labels: vec![],
+        },
+        ..FakeForge::default()
+    };
+    let mut d = decision(2);
+    d.reversal = Some(false);
+    let (code, _, err) = run(&mut f, &d, &req(Target::Existing(7)));
+    assert_eq!(code, exit::REFUSED);
+    assert!(err.contains("REASON=reversal_mismatch"), "{err}");
+    assert!(f.mutations().is_empty(), "{:?}", f.calls);
+}
+
+#[test]
+fn apply_stamps_reversal_despite_prose_mention_and_refuses_malformed_latest_marker() {
+    let rev = "<!-- loom:premise-check exists=yes deliberate=yes reversal=yes verdict=operator-decision -->";
+    let mut f = FakeForge {
+        state: IssueState {
+            body: format!("Mentions loom:premise-check in prose.\n{rev}\n"),
+            labels: vec![],
+        },
+        ..FakeForge::default()
+    };
+    let (code, _, err) = run(&mut f, &decision(2), &req(Target::Existing(7)));
+    assert_eq!(code, exit::OK, "{err}");
+    assert_eq!(parse_block(&f.state.body).unwrap().reversal, Some(true));
+
+    let mut f = FakeForge {
+        state: IssueState {
+            body: format!("{rev}\n<!-- loom:premise-check exists=broken -->\n"),
+            labels: vec![],
+        },
+        ..FakeForge::default()
+    };
+    let (code, _, err) = run(&mut f, &decision(2), &req(Target::Existing(7)));
+    assert_eq!(code, exit::FORGE, "{err}");
+    assert!(f.mutations().is_empty(), "{:?}", f.mutations());
+}
+
+#[test]
+fn deliberate_reversal_premise_uses_latest_marker_across_body_and_comments() {
+    use super::cli::has_deliberate_reversal_premise;
+    let clear = "<!-- loom:premise-check exists=yes deliberate=no reversal=no verdict=clear -->";
+    let rev =
+        "<!-- loom:premise-check exists=yes deliberate=yes reversal=yes verdict=operator-decision -->";
+    let ok = |c: &[&str]| has_deliberate_reversal_premise(c).unwrap();
+    assert!(!ok(&["plain prose"]));
+    assert!(!ok(&[clear]));
+    assert!(ok(&[clear, rev]));
+    assert!(!ok(&[rev, clear]));
+    // A prose mention of the marker name before the real marker is ignored.
+    let prose = format!("see loom:premise-check below\n{rev}");
+    assert!(ok(&[prose.as_str()]));
+    // An older clear marker earlier in the same body does not shadow the latest.
+    let both = format!("{clear}\n{rev}");
+    assert!(ok(&[both.as_str()]));
+    let both = format!("{rev}\n{clear}");
+    assert!(!ok(&[both.as_str()]));
+    // A malformed latest marker is unknown, never "not a reversal".
+    let bad = "<!-- loom:premise-check exists=broken -->";
+    assert!(has_deliberate_reversal_premise(&[rev, bad]).is_err());
+    let both = format!("{rev}\n{bad}");
+    assert!(has_deliberate_reversal_premise(&[both.as_str()]).is_err());
+}
+
+#[test]
+fn apply_fails_closed_when_the_premise_record_cannot_be_read() {
+    let mut f = FakeForge {
+        fail_premise: true,
+        ..FakeForge::default()
+    };
+    let (code, _, err) = run(&mut f, &decision(2), &req(Target::Existing(7)));
+    assert_eq!(code, exit::FORGE, "{err}");
+    assert!(f.mutations().is_empty(), "{:?}", f.mutations());
 }

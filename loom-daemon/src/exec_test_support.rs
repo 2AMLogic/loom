@@ -111,6 +111,36 @@ pub(crate) fn take_refused_execs() -> usize {
     REFUSED_EXECS.with(|count| count.replace(0))
 }
 
+thread_local! {
+    /// How [`crate::proc_exec`]'s next reader-thread starts on this thread
+    /// end: `true` refused. Set by [`refuse_reader_starts`].
+    static READER_STARTS: std::cell::RefCell<std::collections::VecDeque<bool>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Script the next reader-thread starts on this thread: one entry per start
+/// in order, `true` for a refusal. A host at its task limit refuses a new
+/// thread with `EAGAIN`, and that refusal is what this stands in for (#17310);
+/// the refusal carries the same OS error. Entries run out from the front, and
+/// an unscripted start proceeds normally.
+#[cfg(unix)]
+pub(crate) fn refuse_reader_starts(refused: impl IntoIterator<Item = bool>) {
+    READER_STARTS.with(|starts| starts.borrow_mut().extend(refused));
+}
+
+/// The refusal due for the next reader-thread start on this thread, if the
+/// script has one left.
+#[cfg(unix)]
+pub(crate) fn refused_reader_start() -> Option<io::Error> {
+    READER_STARTS.with(|starts| {
+        starts
+            .borrow_mut()
+            .pop_front()
+            .filter(|refused| *refused)
+            .map(|_| io::Error::from_raw_os_error(libc::EAGAIN))
+    })
+}
+
 /// The body of a script that starts a sleeping grandchild, records its pid in
 /// `pidfile`, then hangs: the fixture for a deadline having to take a whole
 /// process group, not only the child it spawned.

@@ -71,7 +71,6 @@ pub fn decision_counts(report: &TickReport) -> [(&'static str, usize); 22] {
 /// |---|---|
 /// | `dispatched` | at least one sweep started |
 /// | `halted_<cause>` | the hold covered the tick's work (#11857: every workspace with candidates was held, or every workspace when none had any; see [`TickReport::note_halts`]) and every held workspace names one cause, e.g. `halted_main_red`, `halted_drain` (#11649; see [`halted_result`]) |
-/// | `halted_ci_billing` | the `ci_billing` cause, or a cause-less hold while an owner's Actions jobs are billing-blocked (#10113) |
 /// | `halted` | held, but by several causes or by none named (`loom.dispatch.halt_causes` lists them) |
 /// | `error` | a dispatch or listing failed and nothing started |
 /// | `build_backoff_held` | the build back-off (#9410) deferred at least one candidate |
@@ -85,16 +84,10 @@ pub fn decision_counts(report: &TickReport) -> [(&'static str, usize); 22] {
 /// `loom.dispatch.held_roots`.
 #[must_use]
 pub fn tick_result(report: &TickReport) -> &'static str {
-    tick_result_with(report, crate::ci_telemetry::billing::any_blocked())
-}
-
-/// [`tick_result`] with the billing-block signal passed in (a pure seam).
-#[must_use]
-pub fn tick_result_with(report: &TickReport, billing_blocked: bool) -> &'static str {
     if report.dispatched > 0 {
         "dispatched"
     } else if report.halted && !report.halt_partial {
-        halted_result(&report.halt_causes, billing_blocked)
+        halted_result(&report.halt_causes)
     } else if report.errors > 0 {
         "error"
     } else if report.deferred_build_backoff > 0 {
@@ -113,18 +106,16 @@ pub fn tick_result_with(report: &TickReport, billing_blocked: bool) -> &'static 
 }
 
 /// A held tick's result (#11649), from the distinct causes it recorded. Until
-/// #11649 every hold read `halted_main_red` (or `halted_ci_billing`), so a
-/// tick held only by a disk reservation or a drain was reported as a red
-/// `main`. Now one cause names itself, `halted_<cause token>` — so a red
-/// `main` still reads `halted_main_red` and a per-owner billing block
-/// `halted_ci_billing` — and several causes read the neutral `halted`, the
+/// #11649 every hold read `halted_main_red`, so a tick held only by a disk
+/// reservation or a drain was reported as a red `main`. Now one cause names
+/// itself, `halted_<cause token>` — so a red `main` still reads
+/// `halted_main_red` — and several causes read the neutral `halted`, the
 /// causes themselves on `loom.dispatch.halt_causes`. A cause-less hold (a
-/// caller that attributes none) keeps the pre-#11649 billing fallback, else
-/// reads `halted`: it no longer guesses `main_red`.
+/// caller that attributes none) reads `halted` too: it never guesses
+/// `main_red`.
 #[must_use]
-pub fn halted_result(causes: &[HaltCause], billing_blocked: bool) -> &'static str {
+pub fn halted_result(causes: &[HaltCause]) -> &'static str {
     match causes {
-        [] if billing_blocked => "halted_ci_billing",
         [cause] => match cause {
             HaltCause::MainRed => "halted_main_red",
             HaltCause::GatePending => "halted_gate_pending",
@@ -132,7 +123,6 @@ pub fn halted_result(causes: &[HaltCause], billing_blocked: bool) -> &'static st
             HaltCause::PreflightAdvisory => "halted_preflight_advisory",
             HaltCause::Drain => "halted_drain",
             HaltCause::WriteScope => "halted_write_scope",
-            HaltCause::CiBilling => "halted_ci_billing",
             HaltCause::InstallIncompatible => "halted_install_incompatible",
             HaltCause::DaemonTooOld => "halted_daemon_too_old",
             HaltCause::MaintainOnly => "halted_maintain_only",

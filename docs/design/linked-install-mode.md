@@ -2,7 +2,9 @@
 
 **Status:** implemented by #16390–#16399 (layout contract). Two clauses are
 recorded but not yet enforced, and say so where they appear: the `min_version`
-gate (`L6`) and the daemon restart on a channel move.
+gate (`L6`) and the daemon restart on a channel move. The Builder/Judge/Doctor
+qualification of parent #16387 is recorded under
+[Role-surface qualification](#role-surface-qualification-closeout-of-parent-16387-2026-12-08).
 **Date:** 2026-12-01 (verified against `c8263ab50`)
 **Contract alignment:** draft requirements `L1`–`L8` in `INSTALLER-CONTRACT.md` ([2AMLogic/repo#879](https://github.com/2AMLogic/repo/pull/879); reference implementation [2AMLogic/repo#880](https://github.com/2AMLogic/repo/issues/880))
 
@@ -498,6 +500,41 @@ whitespace, drop blank lines).
   decision logs write to `${LOOM_PROJECT_ROOT}/.loom/logs` (or consumer
   git-root `.loom/logs`), never `${SCRIPT_DIR}/../logs`. After any Builder,
   Judge, or Doctor run, `find <link-root> -newer <marker>` is empty.
+
+### Role-surface qualification (closeout of parent #16387, 2026-12-08)
+
+Parent #16387's criteria 2 and 5 asked for a Builder, Judge and Doctor
+session run in a disposable linked consumer, with the host tree compared
+before and after. Per the operator ruling of 2026-12-08 that evidence is a
+hermetic committed test, not live attended sessions: those need cross-repo
+forge access and cannot repeat in CI. The test is section 2 of
+`tests/install/test-linked-install.sh` (`role_run builder`, `judge` and
+`doctor`), which builds the layout from `defaults/` with no binary:
+
+- **Builder:** the PreToolUse guards; `worktree.sh <N>` creating the issue
+  worktree under `<consumer>/.loom/worktrees/`, registered in the consumer's
+  repository, with every root it hands `loom-daemon` being the consumer's;
+  `check-main-clean.sh` and `check-guards-installed.sh`.
+- **Judge:** the guards, including the `gh pr merge` deny.
+- **Doctor:** `verify-install.sh verify` and the `resync-installed.sh` offer.
+
+Two fixture facts keep it hermetic. The consumer's `origin` is a local bare
+repository, which no forge check treats as a forge. The `loom-daemon` that
+`worktree.sh` delegates to records its arguments and refuses each call as a
+daemon too old for the subcommand would, so every call site takes its
+documented fail-open path and no lease or claim reaches a forge.
+
+Around the three runs the suite asserts both halves of criterion 5 on a
+writable host tree: `tar --sort=name --format=gnu -cf - -C "<link-root>" . |
+sha256sum` is identical before and after (where GNU tar is present; a
+portable per-file fingerprint runs everywhere), and `find "<link-root>"
+-newer <stamp>` is empty for a stamp kept outside the root.
+
+Verified against `3390c094b` with the closing PR's suite change applied:
+`bash tests/install/test-linked-install.sh` reports `169 passed, 0 failed`.
+A `worktree.sh` that derived its root from the script's physical location
+fails 12 of those checks: every one that the link root was left unwritten,
+and every one about where the worktree went.
 
 ### Fail closed (`L6`)
 

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use chrono::{TimeZone, Utc};
 
 use super::*;
-use crate::observability::ops::dispatch::tick_result_with;
+use crate::observability::ops::dispatch::tick_result;
 use crate::observability::ops::OpsSink;
 use crate::observability::queue::QueueSink;
 use crate::telemetry::TelemetryEnvelope;
@@ -57,7 +57,7 @@ fn report(rows: &[(u32, QueueDisposition)], set: impl FnOnce(&mut TickReport)) -
 
 /// What `publish_tick` builds: the report's summary, and its result
 /// classified once from the report itself.
-fn record_for(report: &TickReport, billing_blocked: bool) -> PickDecisionRecord {
+fn record_for(report: &TickReport) -> PickDecisionRecord {
     let summary = crate::work_finder::tick_summary(report, 4, at(), &[], None);
     completed_work_finder_record(
         &summary,
@@ -65,7 +65,7 @@ fn record_for(report: &TickReport, billing_blocked: bool) -> PickDecisionRecord 
         (at(), at()),
         (None, &[]),
         &[],
-        tick_result_with(report, billing_blocked),
+        tick_result(report),
     )
 }
 
@@ -74,14 +74,13 @@ fn dispatch_result_matches_the_canonical_tick_result_in_precedence_order() {
     use crate::types::QueueDisposition as Qd;
     use crate::work_finder::halt_cause::HaltCause::{Drain, MainRed};
     let halted_rows = [(1, Qd::WorkspaceHalted), (2, Qd::WorkspaceHalted)];
-    // (case, report, billing_blocked, dispatch_result, legacy outcome)
-    let cases: Vec<(&str, TickReport, bool, &str, &str)> = vec![
+    // (case, report, dispatch_result, legacy outcome)
+    let cases: Vec<(&str, TickReport, &str, &str)> = vec![
         (
             "dispatched wins over a hold and errors",
             report(&[(1, Qd::Dispatched), (2, Qd::DispatchError)], |r| {
                 (r.halted, r.halt_causes, r.errors) = (true, vec![MainRed], 1);
             }),
-            false,
             "dispatched",
             "dispatched",
         ),
@@ -90,7 +89,6 @@ fn dispatch_result_matches_the_canonical_tick_result_in_precedence_order() {
             report(&halted_rows, |r| {
                 (r.halted, r.halt_causes, r.errors) = (true, vec![MainRed], 1);
             }),
-            false,
             "halted_main_red",
             "halted",
         ),
@@ -99,15 +97,13 @@ fn dispatch_result_matches_the_canonical_tick_result_in_precedence_order() {
             report(&halted_rows, |r| {
                 (r.halted, r.halt_causes) = (true, vec![MainRed, Drain]);
             }),
-            false,
             "halted",
             "halted",
         ),
         (
-            "a cause-less hold while billing-blocked",
+            "a cause-less whole hold is neutral",
             report(&halted_rows, |r| r.halted = true),
-            true,
-            "halted_ci_billing",
+            "halted",
             "halted",
         ),
         (
@@ -116,7 +112,6 @@ fn dispatch_result_matches_the_canonical_tick_result_in_precedence_order() {
                 (r.halted, r.halt_partial, r.halt_causes, r.deferred_capacity) =
                     (true, true, vec![Drain], 1);
             }),
-            false,
             "capacity_full",
             "none_dispatched",
         ),
@@ -125,7 +120,6 @@ fn dispatch_result_matches_the_canonical_tick_result_in_precedence_order() {
             report(&[(1, Qd::DispatchError), (2, Qd::DeferredBuildBackoff)], |r| {
                 (r.errors, r.deferred_build_backoff) = (1, 1);
             }),
-            false,
             "error",
             "none_dispatched",
         ),
@@ -134,17 +128,15 @@ fn dispatch_result_matches_the_canonical_tick_result_in_precedence_order() {
             report(&[(1, Qd::DeferredBuildBackoff), (2, Qd::DeferredCapacity)], |r| {
                 (r.deferred_build_backoff, r.deferred_capacity) = (1, 1);
             }),
-            false,
             "build_backoff_held",
             "none_dispatched",
         ),
-        ("an empty queue", report(&[], |_| {}), false, "no_eligible_work", "idle"),
+        ("an empty queue", report(&[], |_| {}), "no_eligible_work", "idle"),
         (
             "capacity deferral",
             report(&[(1, Qd::DeferredCapacity), (2, Qd::Parked)], |r| {
                 (r.deferred_capacity, r.skipped_labeled) = (1, 1);
             }),
-            false,
             "capacity_full",
             "none_dispatched",
         ),
@@ -153,16 +145,15 @@ fn dispatch_result_matches_the_canonical_tick_result_in_precedence_order() {
             report(&[(1, Qd::OpenPr), (2, Qd::Parked)], |r| {
                 (r.skipped_pr_open, r.skipped_labeled) = (1, 1);
             }),
-            false,
             "all_skipped",
             "none_dispatched",
         ),
     ];
-    for (case, report, billing_blocked, result, outcome) in cases {
-        let record = record_for(&report, billing_blocked);
+    for (case, report, result, outcome) in cases {
+        let record = record_for(&report);
         assert_eq!(
             record.dispatch_result.as_deref(),
-            Some(tick_result_with(&report, billing_blocked)),
+            Some(tick_result(&report)),
             "{case}: parity with the canonical classifier"
         );
         assert_eq!(record.dispatch_result.as_deref(), Some(result), "{case}");
@@ -177,7 +168,7 @@ fn every_chunk_repeats_the_dispatch_result_and_no_candidate_is_dropped() {
         .map(|n| (n, QueueDisposition::DeferredCapacity))
         .collect();
     let report = report(&rows, |r| r.deferred_capacity = 300);
-    let record = record_for(&report, false);
+    let record = record_for(&report);
     let chunks = split_into_chunks(record.clone(), 4_000);
     assert!(chunks.len() > 1, "the fixture must split");
     let mut numbers = Vec::new();
@@ -208,7 +199,7 @@ fn role_ticks_and_older_records_carry_no_dispatch_result() {
     assert!(json.get("dispatch_result").is_none(), "absent, not null");
 
     // An older daemon's work-finder record: no field, read back as `None`.
-    let mut old = serde_json::to_value(record_for(&report(&[], |_| {}), false)).unwrap();
+    let mut old = serde_json::to_value(record_for(&report(&[], |_| {}))).unwrap();
     old.as_object_mut().unwrap().remove("dispatch_result");
     let back: PickDecisionRecord = serde_json::from_value(old).unwrap();
     assert_eq!(back.dispatch_result, None);
@@ -235,7 +226,7 @@ fn the_result_is_exported_only_through_a_configured_sink() {
     let report = report(&[(1, QueueDisposition::Dispatched)], |_| {});
     let queue = Arc::new(Recording::default());
     let sink = OpsSink::new(queue.clone(), "host-a");
-    for chunk in split_into_chunks(record_for(&report, false), CHUNK_BYTES) {
+    for chunk in split_into_chunks(record_for(&report), CHUNK_BYTES) {
         sink.emit_record(TelemetryRecord::PickDecision(chunk));
     }
     let got = queue.0.lock().unwrap();

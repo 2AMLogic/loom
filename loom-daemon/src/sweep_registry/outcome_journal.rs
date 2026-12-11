@@ -325,6 +325,23 @@ impl SweepRegistry {
         crate::launch_record::parse_launch_runtime_after(&contents, &format!("sweep_id={sweep_id}"))
     }
 
+    /// What `loom-daemon sandbox exec` reported for this sweep's launch
+    /// (#17187), read off the sweep's own log. `None` when the sandbox flag was
+    /// off, the log is gone, or no `# LOOM_SANDBOX` line follows this sweep's
+    /// header.
+    pub(crate) fn resolve_sandbox_signal(
+        &self,
+        sweep_id: &str,
+        issue: u32,
+    ) -> Option<super::containment_signal::SandboxSignal> {
+        let log_path = self
+            .entries
+            .get(sweep_id)
+            .map_or_else(|| self.compute_log_path(issue), |i| i.log_path.clone());
+        let contents = std::fs::read_to_string(log_path).ok()?;
+        super::containment_signal::parse_sandbox_after(&contents, &format!("sweep_id={sweep_id}"))
+    }
+
     /// The OAuth/token account this sweep actually ran on (Issue #8056), for
     /// both terminal journals' account attribution.
     ///
@@ -492,6 +509,19 @@ impl SweepRegistry {
             }
             if let Some(account) = &credential.account {
                 config.insert("credential_account".to_string(), account.clone());
+            }
+        }
+        // Issue #17187: the Landlock launcher's verdict for this launch, in the
+        // same free-form map (additive per #4703). Keys are omitted when the
+        // sandbox flag was off, so a flag-off record keeps its exact key set and
+        // "not sandboxed" stays distinguishable from `sandbox=unsupported`.
+        if let Some(sandbox) = self.resolve_sandbox_signal(sweep_id, issue) {
+            config.insert("sandbox".to_string(), sandbox.status);
+            if let Some(ruleset) = sandbox.ruleset {
+                config.insert("sandbox_ruleset".to_string(), ruleset);
+            }
+            if let Some(denied) = sandbox.denied_writes {
+                config.insert("sandbox_denied_writes".to_string(), denied.to_string());
             }
         }
         // Issue #8556: the tap this sweep's spend belongs to, plus whatever its
@@ -1635,3 +1665,7 @@ mod tokens_status_tests;
     unused_imports
 )]
 mod pr_link_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, unused_imports)]
+mod sandbox_tests;

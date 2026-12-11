@@ -18,8 +18,9 @@
 //! be wrong: two different workflows may share a job name, and hiding one of
 //! them would hide a real failure. Within a group of two or more runs:
 //!
-//! - a **replacement** run is one that is `completed` and did not conclude
-//!   `cancelled` — a cancelled run is not a verdict about the commit;
+//! - a **replacement** run is one that is `completed` and concluded neither
+//!   `cancelled` nor `skipped` — neither conclusion is a verdict about the
+//!   commit;
 //! - a `completed` run X is **superseded** when some replacement run exists
 //!   that is newer (`created_at`, tie-break `id`) than X, or when X itself
 //!   concluded `cancelled` (then any replacement run counts, whatever its
@@ -30,22 +31,60 @@
 //!
 //! Replacement is resolved **per check NAME** (#14571). A check-run whose
 //! check suite belongs to a superseded run X is dropped ONLY when some
-//! replacement run for X reported a check of the SAME NAME: that run's row
-//! replaces it. A check no replacement reported (a red job unique to the
-//! older run) is kept, because nothing newer vouches for that commit on it.
-//! A newer run that reports only OTHER job names (for example a skipped run
-//! fired by a later `labeled` event) therefore changes nothing for a name an
-//! earlier replacement already covered: choosing one authority for the whole
-//! group let such a run hide the real replacement and resurrect the
-//! cancelled row. A check-run whose suite maps to no run (a third-party app,
-//! or a payload without suite ids) is always kept.
+//! replacement run for X reported a check of the SAME NAME with a **verdict
+//! row** (see below): that run's row replaces it. A check no replacement
+//! reported (a red job unique to the older run) is kept, because nothing
+//! newer vouches for that commit on it. A newer run that reports only OTHER
+//! job names (for example a skipped run fired by a later `labeled` event)
+//! therefore changes nothing for a name an earlier replacement already
+//! covered: choosing one authority for the whole group let such a run hide
+//! the real replacement and resurrect the cancelled row. A check-run whose
+//! suite maps to no run (a third-party app, or a payload without suite ids)
+//! is always kept.
+//!
+//! # A `skipped` row stands in for nothing (#17354)
+//!
+//! A **verdict row** is a check-run that is settled
+//! ([`super::check_runs_rollup::is_settled`]) and carries a conclusion that
+//! is neither `skipped` nor `cancelled`: only such a row reports something
+//! about the commit on its name, so only such a row replaces an earlier one.
+//!
+//! A job whose `if` is false still gets a check run, `skipped`, under its
+//! name, and every classifier reads `skipped` as success. GitHub Actions has
+//! no trigger-level label filter, so each unrelated label write on a PR
+//! (Loom's own `loom:review-requested`, `loom:reviewing`, `loom:pr`, …) can
+//! fire a `pull_request: labeled` workflow again and add a newer `skipped`
+//! row under the name of an earlier real result. Read as a replacement, that
+//! row hid a failed run and `forge wait-checks` reported GREEN for a red head
+//! (2AMLogic/sky130-ldo#982). Hence the rule, by earlier row:
+//!
+//! | earlier row, same name | later `skipped` row | `forge wait-checks` reads |
+//! |---|---|---|
+//! | `failure`, `timed_out`, any other failure verdict | earlier row kept | RED |
+//! | `cancelled` | earlier row kept | held, ending `TIMEOUT` — never GREEN, never RED |
+//! | `success`, `neutral` | both kept | GREEN, on the earlier verdict |
+//!
+//! The `cancelled` row is the case #17354 left open. A cancellation is no
+//! verdict either, and a skipped run is not the re-run that would settle it,
+//! so the row stays exactly as if nothing followed it: the wait holds on it
+//! (#14571) until a run actually reports the job, and
+//! [`super::check_runs_rollup::classify`], which lists a `cancelled` row
+//! among the failing names, lists it again. A `skipped` RUN is likewise no
+//! replacement run at all — it has no verdict row — so a failed run it
+//! follows remains this commit's verdict for
+//! [`super::check_runs_rollup::failed_runs`] too.
+//!
+//! What #14571 fixed is unchanged: a successful replacement still covers a
+//! `cancelled` or failed twin, and a later skipped run changes nothing for a
+//! name an earlier replacement already covered.
 //!
 //! # Fail direction
 //!
 //! Dropping rows is the only way this module can make a rollup look better,
 //! so every doubt drops nothing: an unreadable or truncated runs payload, or
 //! a run record missing any field the rule reads, is an `Err`, and the caller
-//! classifies the rollup exactly as before. Nothing here cancels a run
+//! classifies the rollup exactly as before. A replacement run's row that is
+//! not a verdict row is the same kind of doubt. Nothing here cancels a run
 //! (`ci-principles.md`: a started run is never cancelled; this only reads).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,6 +93,20 @@ use serde_json::Value;
 
 /// Conclusions that count as success for a `completed` check-run.
 const GOOD: [&str; 3] = ["success", "neutral", "skipped"];
+
+/// Conclusions that say nothing about the commit on a check-run's name.
+const NO_VERDICT: [&str; 2] = ["skipped", "cancelled"];
+
+/// Whether a check-run row is a verdict about the commit on its name: settled,
+/// with a conclusion that is neither `skipped` nor `cancelled` (see the
+/// module docs).
+fn is_verdict(row: &Value) -> bool {
+    super::check_runs_rollup::is_settled(row)
+        && row
+            .get("conclusion")
+            .and_then(Value::as_str)
+            .is_some_and(|c| !NO_VERDICT.contains(&c))
+}
 
 /// The check-suite id a check-run row belongs to: GitHub's raw
 /// `check_suite.id`, or the flat `check_suite_id` `forge_get_check_runs`
@@ -96,6 +149,7 @@ struct Run {
     order: (String, u64),
     completed: bool,
     cancelled: bool,
+    skipped: bool,
 }
 
 fn run_of(i: usize, v: &Value) -> Result<Run, String> {
@@ -122,12 +176,14 @@ fn run_of(i: usize, v: &Value) -> Result<Run, String> {
     prs.sort_unstable();
     prs.dedup();
     let status = s("status")?;
+    let conclusion = v.get("conclusion").and_then(Value::as_str);
     Ok(Run {
         suite: u("check_suite_id")?,
         key: (u("workflow_id")?, s("event")?, prs),
         order: (s("created_at")?, u("id")?),
         completed: status == "completed",
-        cancelled: v.get("conclusion").and_then(Value::as_str) == Some("cancelled"),
+        cancelled: conclusion == Some("cancelled"),
+        skipped: conclusion == Some("skipped"),
     })
 }
 
@@ -162,7 +218,7 @@ pub fn superseded_suites(payload: &Value, sha: &str) -> Result<BTreeMap<u64, Vec
         for run in runs.iter().filter(|r| r.completed) {
             let replacements: Vec<u64> = runs
                 .iter()
-                .filter(|r| r.completed && !r.cancelled && r.suite != run.suite)
+                .filter(|r| r.completed && !r.cancelled && !r.skipped && r.suite != run.suite)
                 .filter(|r| run.cancelled || r.order > run.order)
                 .map(|r| r.suite)
                 .collect();
@@ -174,10 +230,12 @@ pub fn superseded_suites(payload: &Value, sha: &str) -> Result<BTreeMap<u64, Vec
     Ok(out)
 }
 
-/// Remove the rows of `doc["check_runs"]` that a newer run replaces: a row
-/// whose suite is a key of `superseded` AND whose name at least one of the
-/// mapped replacement suites also reported. Other rows stay (a check only the older run ran still
-/// counts). Lowers `total_count` by the number removed and returns it.
+/// Remove the rows of `doc["check_runs"]` that a replacement run's verdict row
+/// replaces: a row whose suite is a key of `superseded` AND whose name at
+/// least one of the mapped replacement suites also reported with a verdict
+/// row. Other rows stay (a check only the older run ran, or one the
+/// replacement merely skipped, still counts). Lowers `total_count` by the
+/// number removed and returns it.
 pub fn drop_superseded(doc: &mut Value, superseded: &BTreeMap<u64, Vec<u64>>) -> usize {
     if superseded.is_empty() {
         return 0;
@@ -189,7 +247,7 @@ pub fn drop_superseded(doc: &mut Value, superseded: &BTreeMap<u64, Vec<u64>>) ->
         .iter()
         .filter_map(|r| {
             let name = r.get("name").and_then(Value::as_str)?;
-            Some((suite_of(r)?, name.to_string()))
+            is_verdict(r).then_some((suite_of(r)?, name.to_string()))
         })
         .collect();
     let before = rows.len();
