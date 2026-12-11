@@ -250,6 +250,8 @@ struct FakeForge {
     strategy_merge: bool,
     repo_unknown: bool,
     retarget_failures: std::cell::Cell<u32>,
+    fail_next_comment: std::cell::Cell<bool>,
+    fail_next_doctor_label: std::cell::Cell<bool>,
     lease: Option<Option<bool>>,
     lookups: RefCell<Vec<String>>,
     comments: RefCell<BTreeMap<u32, Vec<String>>>,
@@ -288,6 +290,9 @@ impl OrphanForge for FakeForge {
         Ok(())
     }
     fn add_label(&self, pr: u32, label: &str) -> Result<(), String> {
+        if label == CHANGES_REQUESTED && self.fail_next_doctor_label.replace(false) {
+            return Err("HTTP 502".to_string());
+        }
         self.added.borrow_mut().push((pr, label.to_string()));
         Ok(())
     }
@@ -296,6 +301,9 @@ impl OrphanForge for FakeForge {
         Ok(())
     }
     fn comment(&self, pr: u32, body: &str) -> Result<(), String> {
+        if self.fail_next_comment.replace(false) {
+            return Err("HTTP 502".to_string());
+        }
         self.comments
             .borrow_mut()
             .entry(pr)
@@ -1015,4 +1023,82 @@ fn merge_mode_routes_approved_orphan_to_doctor_and_respects_holds_replacement_an
     assert_eq!(stats.flagged, 0);
     assert!(capped.added.borrow().is_empty());
     assert!(capped.removed.borrow().is_empty());
+}
+
+#[test]
+fn merge_mode_publishes_recovery_before_labels_and_retries_partial_writes() {
+    let parent_head = "a".repeat(40);
+    let head = "b".repeat(40);
+    let forge = FakeForge {
+        parents: parents_a(&parent_head),
+        strategy_merge: true,
+        fail_next_comment: std::cell::Cell::new(true),
+        fail_next_doctor_label: std::cell::Cell::new(true),
+        ..FakeForge::default()
+    };
+    let mut child = open_pr(2, B, &head, A);
+    child.labels = vec![APPROVED.to_string()];
+    let reconcile = |child: &RestPull| {
+        reconcile_with(&forge, Path::new("."), "main", std::slice::from_ref(child))
+    };
+
+    assert_eq!(reconcile(&child).flagged, 0);
+    assert!(forge.comments.borrow().is_empty());
+    assert!(forge.added.borrow().is_empty(), "failed comment must leave labels alone");
+    assert!(forge.removed.borrow().is_empty());
+
+    assert_eq!(reconcile(&child).flagged, 0);
+    assert_eq!(*forge.added.borrow(), [(2, MERGE_CONFLICT.to_string())]);
+    assert!(forge.removed.borrow().is_empty());
+    let posted = forge.comments.borrow().get(&2).cloned().unwrap_or_default();
+    assert_eq!(posted.len(), 1);
+    assert!(posted[0].starts_with(&flagged_marker(1, &head)));
+    assert_eq!(
+        super::super::extract_latest_verdict_sha(
+            &posted,
+            super::super::VerdictKind::ChangesRequested
+        ),
+        Some(head)
+    );
+
+    child.labels.push(MERGE_CONFLICT.to_string());
+    assert_eq!(reconcile(&child).flagged, 1);
+    assert_eq!(
+        *forge.added.borrow(),
+        [
+            (2, MERGE_CONFLICT.to_string()),
+            (2, CHANGES_REQUESTED.to_string())
+        ]
+    );
+    assert_eq!(*forge.removed.borrow(), [(2, APPROVED.to_string())]);
+    assert_eq!(forge.comments.borrow().get(&2), Some(&posted));
+}
+
+#[test]
+fn merge_mode_reconciles_the_current_stack_and_head() {
+    let parent_head = "a".repeat(40);
+    let old_head = "b".repeat(40);
+    let new_head = "c".repeat(40);
+    let forge = FakeForge {
+        parents: parents_a(&parent_head),
+        strategy_merge: true,
+        ..FakeForge::default()
+    };
+    forge
+        .comments
+        .borrow_mut()
+        .insert(2, vec![flagged_marker(1, &old_head)]);
+    let mut child = open_pr(2, B, &new_head, C);
+    child.labels = vec![APPROVED.to_string()];
+    let live_parent = open_pr(3, C, &parent_head, "main");
+
+    let stats = reconcile_with(&forge, Path::new("."), "main", &[child.clone(), live_parent]);
+    assert_eq!(stats.orphans, 0);
+    assert!(forge.added.borrow().is_empty());
+
+    child.base_ref = Some(A.to_string());
+    let stats = reconcile_with(&forge, Path::new("."), "main", &[child]);
+    assert_eq!(stats.flagged, 1);
+    let comments = forge.comments.borrow();
+    assert!(comments[&2][1].starts_with(&flagged_marker(1, &new_head)));
 }

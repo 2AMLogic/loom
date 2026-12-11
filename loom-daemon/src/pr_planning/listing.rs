@@ -219,6 +219,30 @@ pub fn fetch_queue(root: &Path, gh: &Path, role: PrRole) -> Result<Vec<Value>> {
     }
     let trust = TrustPolicy::for_root(root);
     let mut queue = ordered_queue(rows, role, prefer_human_prs(root), &trust);
+    if role == PrRole::Doctor {
+        let thrash_heads = crate::hyperparams::review_thrash_heads(root);
+        queue.retain(|row| {
+            if !crate::work_finder::step_item::needs_orphan_stack_markers(
+                &row_labels(row),
+                row["base"]["ref"].as_str(),
+            ) {
+                return true;
+            }
+            let Some(number) = row["number"].as_u64() else {
+                return false;
+            };
+            match trusted_comment_bodies(root, gh, number, &trust) {
+                Ok(bodies) => {
+                    crate::orphan_replace::replaced_by(&bodies).is_none()
+                        && !crate::champion_hold::doctor_stopped(&bodies, thrash_heads)
+                }
+                Err(error) => {
+                    log::warn!("pr-queue: deferring stacked conflict PR #{number}: {error}");
+                    false
+                }
+            }
+        });
+    }
     if role == PrRole::Judge {
         let mut guarded = Vec::new();
         let mut reads = 0;
