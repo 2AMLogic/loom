@@ -753,7 +753,7 @@ impl Journal {
         }
         self.quarantine()?;
         log::warn!(
-            "observability: retired stale undrainable trace journal {}: {error}",
+            "observability: retired stale undrainable trace journal {}: drain rejected its contents",
             self.path.display()
         );
         Ok(None)

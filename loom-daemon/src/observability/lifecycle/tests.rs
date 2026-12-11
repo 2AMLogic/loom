@@ -1753,6 +1753,25 @@ mod stale_journals {
     }
 
     #[test]
+    fn stale_corrupt_journal_is_retained_when_claim_lookup_is_inconclusive() {
+        let root = traced_root();
+        let path = dir(root.path()).join("stale-corrupt.jsonl");
+        std::fs::write(&path, "not valid json\n").unwrap();
+        age(&path, 48 * 3600);
+        let lock = root.path().join(".loom/locks/pr-9");
+        std::fs::create_dir_all(&lock).unwrap();
+        std::fs::write(lock.join("owner.json"), "{ unreadable").unwrap();
+
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        assert!(path.exists());
+        assert!(!dir(root.path()).join("stale").exists());
+
+        std::fs::remove_dir_all(root.path().join(".loom/locks")).unwrap();
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn empty_journal_with_invalid_cursor_gets_the_full_retry_window() {
         let root = traced_root();
         let path = dir(root.path()).join("empty.jsonl");

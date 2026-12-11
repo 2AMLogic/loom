@@ -1419,21 +1419,33 @@ fn running_step(root: &Path, journal: &Journal) -> bool {
 /// A journal can be unreadable or empty, with no sweep span to name
 /// its owner. Step launches key their context file on the lock's sweep ID.
 fn running_step_owns_path(root: &Path, journal: &Journal) -> bool {
-    let Ok(locks) = std::fs::read_dir(root.join(".loom/locks")) else {
-        return false;
+    let locks = match std::fs::read_dir(root.join(".loom/locks")) {
+        Ok(locks) => locks,
+        // No locks directory means no claims.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        // Ownership cannot be established: keep the journal for retry.
+        Err(_) => return true,
     };
     let store = TraceStore::new(root);
-    locks
-        .filter_map(Result::ok)
-        .filter_map(|entry| std::fs::read(entry.path().join("owner.json")).ok())
-        .filter_map(|bytes| serde_json::from_slice::<crate::sweep_registry::LockOwner>(&bytes).ok())
-        .any(|owner| {
-            store.path(root, &owner.sweep_id).with_extension("jsonl") == journal.path()
-                && crate::sweep_registry::step_spawn::span::step_still_running(
-                    root,
-                    &owner.sweep_id,
-                )
-        })
+    for entry in locks {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let bytes = match std::fs::read(entry.path().join("owner.json")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        };
+        let Ok(owner) = serde_json::from_slice::<crate::sweep_registry::LockOwner>(&bytes) else {
+            return true;
+        };
+        if store.path(root, &owner.sweep_id).with_extension("jsonl") == journal.path()
+            && crate::sweep_registry::step_spawn::span::step_still_running(root, &owner.sweep_id)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// The sweep id on a journal's open `loom.sweep` root, when it names a step.
