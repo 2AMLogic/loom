@@ -277,15 +277,14 @@ pub fn classify_launch_log(
     if exit_code == Some(0) {
         return None;
     }
-    let (record, _, output) = pool_launch(contents, anchor)?;
+    let (record, _, output) = pool_launch(region_after(contents, anchor)?)?;
     let class =
         super::classify::classify_provider_lines(&provider_lines(output), exit_code.unwrap_or(1))?;
     Some((record, class))
 }
 
 /// Select one pool launch and only the evidence following its record.
-fn pool_launch<'a>(contents: &'a str, anchor: &str) -> Option<(LaunchRecord, &'a str, &'a str)> {
-    let region = region_after(contents, anchor)?;
+fn pool_launch(region: &str) -> Option<(LaunchRecord, &str, &str)> {
     // Guard 2 + 1: Loom's own record, and only a pool-selected credential.
     let (body, output) = last_launch_record_and_output(region)?;
     let record = credential_fields(body)?;
@@ -337,7 +336,19 @@ pub fn ingest_launch_log_since(
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
-    ingest_with_site(contents, anchor, exit_code, evidence_at, |record| record.site(workspace))
+    ingest_launch_region(workspace, region_after(contents, anchor)?, anchor, exit_code, evidence_at)
+}
+
+/// Ingest an already bounded dispatch section. Its identity still distinguishes
+/// older launch records even though their dispatch header is outside the section.
+pub(crate) fn ingest_launch_region(
+    workspace: &Path,
+    region: &str,
+    dispatch: &str,
+    exit_code: Option<i32>,
+    evidence_at: Option<u64>,
+) -> Option<LaunchFeedback> {
+    ingest_with_site(region, dispatch, exit_code, evidence_at, |record| record.site(workspace))
 }
 
 /// Ingest into the pool that the caller already resolved for this launch.
@@ -348,17 +359,19 @@ pub fn ingest_launch_log_in(
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
-    ingest_with_site(contents, anchor, exit_code, evidence_at, |_| Ok(site.clone()))
+    ingest_with_site(region_after(contents, anchor)?, anchor, exit_code, evidence_at, |_| {
+        Ok(site.clone())
+    })
 }
 
 fn ingest_with_site(
-    contents: &str,
-    anchor: &str,
+    region: &str,
+    dispatch: &str,
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
     resolve: impl FnOnce(&LaunchRecord) -> Result<super::fleet::Site, String>,
 ) -> Option<LaunchFeedback> {
-    let (record, body, output) = pool_launch(contents, anchor)?;
+    let (record, body, output) = pool_launch(region)?;
     let provider = record.provider.as_deref()?;
     let account = record.account.as_deref()?;
     if exit_code == Some(0) && provider != "zai" {
@@ -380,7 +393,7 @@ fn ingest_with_site(
         // Account for successful requests independently of the launch's final
         // diagnosis, including when a later request failed authentication.
         let result = resolve(&record).and_then(|site| {
-            observe_zai_log(&site, &record, body, anchor, output, observed_ms, classification)
+            observe_zai_log(&site, &record, body, dispatch, output, observed_ms, classification)
         });
         if let Err(error) = &result {
             log::warn!("api-keys pool: could not record Z.ai launch observations: {error}");
@@ -605,19 +618,17 @@ fn zai_log_events(
     let allow_refusal = classification.is_some_and(|c| c.marks_bad());
     let mut events = Vec::new();
     let mut turns = OpenCodeTurns::default();
-    let mut lines = output
-        .lines()
-        .enumerate()
-        .map(|(index, line)| {
+    let mut lines = zai_log_records(output)
+        .map(|(index, line, framed)| {
             let success = match runtime {
                 Some("opencode") => turns.first_response_part(line),
                 Some("pi") => pi_success(line),
                 _ => false,
             };
-            (index, line, success)
+            (index, line, success, framed)
         })
         .peekable();
-    while let Some((index, line, success)) = lines.next() {
+    while let Some((index, line, success, framed)) = lines.next() {
         if success {
             let at_ms = response_time_ms(line, runtime, observed_ms);
             events.push((
@@ -638,8 +649,8 @@ fn zai_log_events(
         }
         let at_ms = response_time_ms(line, runtime, observed_ms);
         let mut evidence = provider_lines(line);
-        while let Some((_, next, success)) = lines.peek() {
-            if *success || is_http_status_line(next) {
+        while let Some((_, next, success, _)) = lines.peek() {
+            if framed || *success || is_http_status_line(next) {
                 break;
             }
             // A raw JSON body belongs to the preceding HTTP status and headers.
@@ -675,6 +686,76 @@ fn zai_log_events(
         ));
     }
     events
+}
+
+/// Keep a length-delimited HTTP body with its headers, before the harness
+/// event parser sees any of its lines. Preserve the status line's cursor when
+/// a log is read again after the headers or body have been appended.
+fn zai_log_records(mut log: &str) -> impl Iterator<Item = (usize, &str, bool)> {
+    let mut line_index = 0;
+    std::iter::from_fn(move || {
+        let line = log.split_inclusive('\n').next()?;
+        let payload = if is_http_status_line(line) {
+            http_payload_len(&log[line.len()..])
+        } else {
+            None
+        };
+        let (record, rest) = log.split_at(line.len() + payload.unwrap_or(0));
+        log = rest;
+        let index = line_index;
+        line_index += record.lines().count();
+        Some((index, record.trim_end_matches(['\r', '\n']), payload.is_some()))
+    })
+}
+
+/// Bytes belonging to the response after its status line. Consume exactly
+/// Content-Length bytes (or the prefix yet logged). With no declared length,
+/// a JSON content type and a complete value identify the body.
+fn http_payload_len(after_status: &str) -> Option<usize> {
+    let mut body = after_status;
+    let mut length: Option<usize> = None;
+    let mut json_body = false;
+    loop {
+        let (line, rest) = body.split_once('\n')?;
+        body = rest;
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':')?;
+        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
+            return None;
+        }
+        if name.eq_ignore_ascii_case("Content-Length") {
+            if length.is_some() {
+                return None;
+            }
+            length = Some(value.trim().parse().ok()?);
+        } else if name.eq_ignore_ascii_case("Content-Type") {
+            let media_type = value.split(';').next()?.trim();
+            json_body = media_type.eq_ignore_ascii_case("application/json")
+                || media_type
+                    .rsplit_once('+')
+                    .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("json"));
+        }
+    }
+    let body_len = match length {
+        Some(len) => len.min(body.len()),
+        None if json_body && body.trim_start().starts_with('{') => {
+            let mut json =
+                serde_json::Deserializer::from_str(body).into_iter::<serde::de::IgnoredAny>();
+            json.next()?.ok()?;
+            json.byte_offset()
+        }
+        None => return None,
+    };
+    let rest = body.get(body_len..)?;
+    // A harness commonly terminates a logged body with its own newline.
+    let rest = rest
+        .strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'))
+        .unwrap_or(rest);
+    Some(after_status.len() - rest.len())
 }
 
 fn is_http_status_line(line: &str) -> bool {

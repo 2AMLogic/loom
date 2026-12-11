@@ -338,9 +338,12 @@ fn releases_path(root: &Path, provider: &str) -> PathBuf {
 pub fn read_marks(root: &Path, provider: &str) -> Result<Vec<BadMark>, String> {
     // A queued proxy response or prepared transaction can own a newer
     // deadline than the marks file. Install it before returning eligibility.
-    if provider == "zai" && backoff::needs_recovery(root)? {
-        let _lock = lock_store(root, provider)?;
-        return Ok(read_pool_marks(root, provider)?.marks);
+    if provider == "zai" {
+        backoff::recover_for_read(root)?;
+        // Ingest needs the history even to reconcile a provider deadline.
+        // A readable marks array alone cannot establish eligibility if an
+        // observation could not be committed against the history.
+        return Ok(backoff::read_state(root)?.marks);
     }
     Ok(read_pool_marks(root, provider)?.marks)
 }

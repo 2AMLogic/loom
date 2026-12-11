@@ -1,6 +1,7 @@
 //! Per-key transient refusal history and idempotent launch-log ingestion.
 use super::*;
 use crate::api_keys_pool::{classify::Classification, reset};
+use crate::tokens_pool::locking::STALE_LOCK_THRESHOLD;
 use serde::{Deserialize, Serialize};
 mod deferred;
 use deferred::Receipt;
@@ -208,9 +209,25 @@ pub(super) fn state_exists(root: &Path) -> bool {
     state_path(root).exists() || pending_path(root).exists() || deferred::dir(root).exists()
 }
 
-pub(super) fn needs_recovery(root: &Path) -> Result<bool, String> {
-    Ok(pending_path(root).try_exists().map_err(|e| e.to_string())?
-        || !deferred::ids(root)?.is_empty())
+/// Successes can reset a future streak or shorten an existing hold. The
+/// committed marks remain safe for selection while those resets are waiting.
+pub(super) fn recover_for_read(root: &Path) -> Result<(), String> {
+    let ids = deferred::ids(root)?;
+    if !ids.is_empty() {
+        // Most queues can be drained immediately. Inspect the receipts only
+        // if another writer holds the lock.
+        if let Ok(Some(_lock)) =
+            MkdirLock::try_acquire(&lock_path(root, "zai"), STALE_LOCK_THRESHOLD)
+        {
+            return recover_pending(root);
+        }
+    }
+    if deferred::has_refusal(root, &ids)?
+        || pending_path(root).try_exists().map_err(|e| e.to_string())?
+    {
+        let _lock = lock_store(root, "zai")?;
+    }
+    Ok(())
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
@@ -225,8 +242,12 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, S
 
 type Accounts = BTreeMap<String, Streak>;
 
-fn read_state(root: &Path, pool: PoolMarks) -> Result<Accounts, String> {
-    Ok(read_json(&state_path(root))?.unwrap_or(pool.backoff))
+pub(super) fn read_state(root: &Path) -> Result<PoolMarks, String> {
+    let mut pool = read_pool_marks(root, "zai")?;
+    if let Some(accounts) = read_json(&state_path(root))? {
+        pool.backoff = accounts;
+    }
+    Ok(pool)
 }
 
 pub(super) fn write_state(root: &Path, accounts: &Accounts) -> Result<(), String> {
@@ -234,7 +255,7 @@ pub(super) fn write_state(root: &Path, accounts: &Accounts) -> Result<(), String
 }
 
 pub(super) fn forget(root: &Path, name: &str) -> Result<(), String> {
-    let mut accounts = read_state(root, read_pool_marks(root, "zai")?)?;
+    let mut accounts = read_state(root)?.backoff;
     if accounts.remove(name).is_some() {
         write_state(root, &accounts)?;
     }
@@ -249,7 +270,7 @@ pub(super) fn recover_pending(root: &Path) -> Result<(), String> {
 }
 
 fn install(root: &Path, pending: Pending) -> Result<(), String> {
-    let mut pool = read_pool_marks(root, "zai")?;
+    let mut pool = read_state(root)?;
     let mut changed = false;
     for change in pending.changes {
         changed |= change.replace(&mut pool.marks, &pending.account, false);
@@ -259,9 +280,8 @@ fn install(root: &Path, pending: Pending) -> Result<(), String> {
             .sort_by(|a, b| (&a.name, &a.model_class).cmp(&(&b.name, &b.model_class)));
         write_marks(root, "zai", &pool.marks)?;
     }
-    let mut accounts = read_state(root, pool)?;
-    accounts.insert(pending.account, pending.streak);
-    write_state(root, &accounts)?;
+    pool.backoff.insert(pending.account, pending.streak);
+    write_state(root, &pool.backoff)?;
     if let Some(id) = pending.receipt {
         deferred::remove(root, id)?;
     }
@@ -582,10 +602,10 @@ fn observe_locked(
     jitter: impl Fn() -> i32,
     receipt: Option<u128>,
 ) -> Result<Vec<(Classification, MarkWrite)>, String> {
-    let mut pool = read_pool_marks(root, "zai")?;
-    let mut marks = std::mem::take(&mut pool.marks);
+    let mut pool = read_state(root)?;
+    let mut marks = pool.marks;
     marks.retain(|m| m.name == name);
-    let mut streak = read_state(root, pool)?.remove(name).unwrap_or_default();
+    let mut streak = pool.backoff.remove(name).unwrap_or_default();
     let now = epoch_now();
     let before = marks.clone();
     streak.restore_independent(name, &mut marks);

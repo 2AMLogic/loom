@@ -1004,6 +1004,33 @@ fn zai_workspace() -> tempfile::TempDir {
 }
 
 #[test]
+fn zai_damaged_history_withholds_an_unverifiable_exhausted_key() {
+    use crate::api_keys_pool::{
+        classify::CAPTURED_ZAI_WEEKLY_LIMIT_EVENT, select::select_api_key_for,
+    };
+    let _clock = bad_marks::test_clock::pin(ZAI_WEEKLY_SEEN);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
+    let state = paths::provider_dir(&root, "zai").join(".bad_accounts.backoff.json");
+    std::fs::write(&state, "{").unwrap();
+    let contents = zai_launch("weekly", "opencode", CAPTURED_ZAI_WEEKLY_LIMIT_EVENT);
+    let ingest = || ingest_launch_log(tmp.path(), &contents, "", Some(1)).unwrap();
+    let feedback = ingest();
+    assert_eq!(feedback.classification, Classification::Exhausted);
+    assert!(feedback.detail.contains("invalid JSON"), "{}", feedback.detail);
+    let select = || select_api_key_for(tmp.path(), "zai", Some("TEST_KEY"), Some("glm-5"), None);
+    assert!(select().is_err());
+    assert_eq!(std::fs::read_to_string(&state).unwrap(), "{");
+
+    std::fs::write(&state, "{}").unwrap();
+    let mark = ingest().mark.unwrap();
+    assert_eq!(mark.model_class, None);
+    assert_eq!(mark.resets_at, Some(ZAI_WEEKLY_SEEN + 3748));
+    assert_eq!(select().unwrap().name, "beta");
+}
+
+#[test]
 fn zai_transient_refusal_then_log_replay_after_expiry() {
     use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
     let clock = bad_marks::test_clock::pin(T0);
@@ -1245,6 +1272,39 @@ fn zai_framed_http_body_counts_once_and_a_new_error_owns_its_headers() {
         let mark = ingest(&log);
         assert!((T0 + 24..=T0 + 36).contains(&mark.resets_at.unwrap()), "{mark:?}");
         assert_eq!(ingest(&format!("{log}{rest}\n")), mark);
+    }
+}
+
+#[test]
+fn zai_framed_typed_error_is_one_refusal() {
+    let _clock = bad_marks::test_clock::pin(T0);
+    let body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}"#;
+    let length = format!("cOnTeNt-LeNgTh: {}", body.len());
+    for (newline, header) in [
+        ("\r\n", length.as_str()),
+        ("\n", length.as_str()),
+        ("\n", "Content-Type: application/json"),
+    ] {
+        let tmp = zai_workspace();
+        let complete = zai_launch(
+            "typed",
+            "opencode",
+            &format!("HTTP/1.1 429 Too Many Requests{newline}{header}{newline}{newline}{body}"),
+        );
+        let (partial, _) = complete.split_once(body).unwrap();
+        let ingest = |log: &str| {
+            ingest_launch_log(tmp.path(), log, "", Some(1))
+                .unwrap()
+                .mark
+                .unwrap()
+        };
+        let first = ingest(partial);
+        assert!((T0 + 24..=T0 + 36).contains(&first.resets_at.unwrap()));
+        assert_eq!(ingest(&complete), first);
+        let next = format!("{complete}{body}{newline}");
+        let second = ingest(&next);
+        assert!((T0 + 48..=T0 + 72).contains(&second.resets_at.unwrap()), "{second:?}");
+        assert_eq!(ingest(&next), second);
     }
 }
 

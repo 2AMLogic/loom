@@ -495,6 +495,35 @@ fn a_native_api_key_mark_emits_exactly_one_reason_classified_point() {
     assert!(!serde_json::to_string(point).unwrap().contains("alpha"));
 }
 
+#[test]
+fn legacy_zai_dispatches_with_identical_records_each_count_once() {
+    use crate::api_keys_pool::{bad_marks, paths, registry as keys};
+    const T: u64 = 1_800_000_000;
+    let clock = bad_marks::test_clock::pin(T);
+    let dir = tempdir().unwrap();
+    let (mut registry, _) = fixture_registry(dir.path());
+    let pool = paths::per_repo_api_keys_dir(&registry.config.workspace_root);
+    keys::add(&pool, "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+    let record = r#"# LOOM_LAUNCH {"runtime":"opencode","model":"glm-5","credentialSource":"pool","credentialProvider":"zai","credentialAccount":"alpha"}"#;
+    let output = format!("{record}\nError: rate limit reached\n");
+    for (issue, now, interval) in [(73, T, 24..=36), (74, T + 40, 48..=72)] {
+        let id = insert_codex_entry_with_log(&mut registry, issue, UNKNOWN_TOKEN_NAME, &output);
+        registry.entries.get_mut(&id).unwrap().runtime = "opencode".into();
+        clock.set(now);
+        registry.apply_provider_health_feedback(&id, Some(1));
+        let active = || {
+            bad_marks::active_mark(&pool, "zai", "alpha", bad_marks::epoch_now())
+                .unwrap()
+                .unwrap()
+        };
+        let mark = active();
+        assert!(interval.contains(&(mark.resets_at.unwrap() - now)), "{mark:?}");
+        clock.set(now + 1);
+        registry.apply_provider_health_feedback(&id, Some(1));
+        assert_eq!(active(), mark);
+    }
+}
+
 /// The Claude insta-crash seam (`quarantine.rs`, frozen — its mark now goes
 /// through [`SweepRegistry::mark_exhausted_account`]): one mark, classified
 /// from the matched signature, never the account name or the banner text.

@@ -65,6 +65,17 @@ pub(super) fn ids(root: &Path) -> Result<Vec<u128>, String> {
     Ok(ids)
 }
 
+pub(super) fn has_refusal(root: &Path, ids: &[u128]) -> Result<bool, String> {
+    for &id in ids {
+        if read_json::<Receipt>(&path(root, id))?
+            .is_some_and(|receipt| !matches!(receipt.response, ZaiResponse::Success { .. }))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // Only the holder of the pool lock consumes receipts. Finish a receipt as
 // part of installing its journal, so an interrupted install cannot count
 // the same response again or choose new jitter on replay.

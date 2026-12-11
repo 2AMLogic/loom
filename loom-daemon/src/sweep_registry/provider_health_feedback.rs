@@ -240,19 +240,21 @@ impl SweepRegistry {
         // result echoing the id hides the current launch and a later dispatch's
         // refusal can be read as this one's. A log with dispatch headers none
         // of which names this sweep carries no evidence about it.
-        let (region, anchor) = match crate::step_dispatch::outcome_ledger::dispatch_section(
+        let anchor = format!("sweep_id={sweep_id}");
+        let region = match crate::step_dispatch::outcome_ledger::dispatch_section(
             &contents,
             sweep_id.as_str(),
         ) {
-            crate::step_dispatch::outcome_ledger::DispatchSection::Section(text) => {
-                (text, String::new())
-            }
+            crate::step_dispatch::outcome_ledger::DispatchSection::Section(text) => text,
             crate::step_dispatch::outcome_ledger::DispatchSection::Absent => return,
             crate::step_dispatch::outcome_ledger::DispatchSection::Headerless(text) => {
-                (text, format!("sweep_id={sweep_id}"))
+                let Some(region) = crate::api_keys_pool::ingest::region_after(text, &anchor) else {
+                    return;
+                };
+                region
             }
         };
-        let Some(feedback) = crate::api_keys_pool::ingest::ingest_launch_log_since(
+        let Some(feedback) = crate::api_keys_pool::ingest::ingest_launch_region(
             &self.config.workspace_root,
             region,
             &anchor,

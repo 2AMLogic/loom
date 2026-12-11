@@ -568,7 +568,7 @@ async fn a_proxy_refusal_interrupted_after_prepare_is_visible_to_the_first_reade
 #[tokio::test]
 async fn a_contended_pool_forwards_success_and_orders_the_next_refusals() {
     let captain = TestCaptain::start();
-    let (_dir, site) = host(&captain, "host-a", &["alpha"]);
+    let (_dir, site) = host(&captain, "host-a", &["alpha", "beta"]);
     let upstream =
         scripted_upstream(vec![(429, RATE_LIMITED), (200, OK), (429, RATE_LIMITED)]).await;
     let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
@@ -576,14 +576,15 @@ async fn a_contended_pool_forwards_success_and_orders_the_next_refusals() {
     let lock = site.root.join(PROVIDER).join(".bad_accounts.lock");
     std::fs::create_dir(&lock).unwrap();
     let reply = tokio::time::timeout(Duration::from_secs(2), send(addr, key.as_str())).await;
+    let reply = reply.expect("the full response must reach the client while the pool lock is held");
+    assert!(reply.starts_with("HTTP/1.1 200") && reply.contains(OK), "{reply}");
+    assert_eq!(chosen(&site, Some(CLASS)), "beta");
     // Another proxy saw a refusal after the 200, but before either writer
     // could acquire the lock. Keep its timestamp distinct from the replay.
     tokio::time::sleep(Duration::from_millis(10)).await;
     let refused_at = bad_marks::epoch_now_ms();
     tokio::time::sleep(Duration::from_millis(10)).await;
     std::fs::remove_dir(lock).unwrap();
-    let reply = reply.expect("the full response must reach the client while the pool lock is held");
-    assert!(reply.starts_with("HTTP/1.1 200") && reply.contains(OK), "{reply}");
     // Use fresh model scopes so the earlier hold cannot mask the new interval.
     bad_marks::observe_zai(
         &site.root,
