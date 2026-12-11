@@ -3478,8 +3478,7 @@ fn a_broker_required_champion_reserves_only_host_seats() {
         .unwrap();
         SweepRegistry::resolve_step_launch(
             &config,
-            role,
-            &crate::types::SweepKind::Step { item: 7, role },
+            &crate::sweep_registry::step_spawn::StepSpawnRequest::new(7, role),
             None,
         )
     };
@@ -3575,7 +3574,7 @@ fn concurrent_judge_draws_share_one_idle_seat() {
                 DispatchContext {
                     intent: Intent::Dispatch,
                     role_tick: true,
-                    escalation: None,
+                    ..Default::default()
                 },
                 &mut preparer,
             )
@@ -3905,7 +3904,7 @@ fn builder_draw(
                 crate::runtime_preference::DispatchContext {
                     intent: crate::runtime_preference::Intent::Dispatch,
                     role_tick: true,
-                    escalation: None,
+                    ..Default::default()
                 },
                 &mut preparer,
             )
@@ -4165,8 +4164,8 @@ fn builder_pool_recovery_backs_off_busy_seats_and_excludes_exhausted_accounts() 
 
     let role = StepRole::Builder;
     let item = 8715;
-    let kind = crate::types::SweepKind::Step { item, role };
-    let refusal = SweepRegistry::resolve_step_launch(reg.config(), role, &kind, None)
+    let request = StepSpawnRequest::new(item, role);
+    let refusal = SweepRegistry::resolve_step_launch(reg.config(), &request, None)
         .err()
         .unwrap();
     assert_eq!(refusal.reason, "pool_exhausted", "{refusal}");
@@ -4174,7 +4173,6 @@ fn builder_pool_recovery_backs_off_busy_seats_and_excludes_exhausted_accounts() 
     reg.record_role_tick_pool_exhausted("builder");
     let registry = Arc::new(Mutex::new(reg));
     let now = chrono::Utc::now();
-    let request = StepSpawnRequest::new(item, role);
     // A busy-seat refusal cools even the first launch, before any probe.
     record_refusal(root, &registry, &request, Some(&refusal), false);
     let cooldowns = registry.lock().unwrap().step_cooldowns(now);
@@ -4427,7 +4425,7 @@ fn judge_draw(
                 crate::runtime_preference::DispatchContext {
                     intent: crate::runtime_preference::Intent::Dispatch,
                     role_tick: true,
-                    escalation: None,
+                    ..Default::default()
                 },
                 &mut preparer,
             )
@@ -4959,7 +4957,7 @@ fn a_judge_draw_on_a_workspace_without_a_writer_keeps_its_earlier_path() {
                 DispatchContext {
                     intent: Intent::Dispatch,
                     role_tick: true,
-                    escalation: None,
+                    ..Default::default()
                 },
                 &mut preparer,
             )
