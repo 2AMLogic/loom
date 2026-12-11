@@ -438,9 +438,6 @@ async fn forward(
         }
     }
 
-    if status.is_success() && record.provider == "zai" && model.is_some() {
-        reset_zai_streak(record, response_at_ms).await;
-    }
     if !status.is_success() {
         // Buffered, not streamed: an error body is small JSON, never a token
         // stream, and this is what lets #8699's classifier read it.
@@ -523,7 +520,7 @@ async fn forward(
     let mut response_bytes: u64 = 0;
     // Usage is recorded after this block whether or not it succeeds, so a
     // client that disconnects mid-stream still has its bytes counted.
-    let streamed = async {
+    let relay = async {
         let mut out = format!("HTTP/1.1 {} \r\n{header_lines}", status.as_u16());
         out.push_str("transfer-encoding: chunked\r\nconnection: close\r\n\r\n");
         stream.write_all(out.as_bytes()).await?;
@@ -553,6 +550,19 @@ async fn forward(
                 }
             }
         }
+        std::io::Result::Ok(())
+    };
+    // Relay headers and body while persisting the small success receipt.
+    // Before signaling end-of-response, make it visible to the next request.
+    // The shared pool lock is only needed when a reader applies the receipt.
+    let receipt = async {
+        if record.provider == "zai" && model.is_some() {
+            queue_zai_success(record, response_at_ms).await;
+        }
+    };
+    let (relayed, ()) = tokio::join!(relay, receipt);
+    let streamed = async {
+        relayed?;
         stream.write_all(b"0\r\n\r\n").await?;
         stream.flush().await?;
         stream.shutdown().await
@@ -574,7 +584,7 @@ async fn forward(
     streamed
 }
 
-async fn reset_zai_streak(record: &Record, at_ms: u64) {
+async fn queue_zai_success(record: &Record, at_ms: u64) {
     let (Some(site), Some(account)) = (record.site(), record.pool_account()) else {
         return;
     };
@@ -591,7 +601,7 @@ async fn reset_zai_streak(record: &Record, at_ms: u64) {
     .await;
     match result {
         Ok(Ok(_)) => {}
-        Ok(Err(error)) => log::warn!("egress-proxy: could not reset Z.ai backoff: {error}"),
+        Ok(Err(error)) => log::warn!("egress-proxy: could not queue Z.ai success: {error}"),
         Err(error) => log::warn!("egress-proxy: Z.ai backoff task failed: {error}"),
     }
 }

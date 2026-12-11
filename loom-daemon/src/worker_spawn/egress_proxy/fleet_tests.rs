@@ -566,6 +566,45 @@ async fn a_proxy_refusal_interrupted_after_prepare_is_visible_to_the_first_reade
 }
 
 #[tokio::test]
+async fn a_contended_pool_forwards_success_and_orders_the_next_refusals() {
+    let captain = TestCaptain::start();
+    let (_dir, site) = host(&captain, "host-a", &["alpha"]);
+    let upstream =
+        scripted_upstream(vec![(429, RATE_LIMITED), (200, OK), (429, RATE_LIMITED)]).await;
+    let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    let lock = site.root.join(PROVIDER).join(".bad_accounts.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(2), send(addr, key.as_str())).await;
+    // Another proxy saw a refusal after the 200, but before either writer
+    // could acquire the lock. Keep its timestamp distinct from the replay.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let refused_at = bad_marks::epoch_now_ms();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    std::fs::remove_dir(lock).unwrap();
+    let reply = reply.expect("the full response must reach the client while the pool lock is held");
+    assert!(reply.starts_with("HTTP/1.1 200") && reply.contains(OK), "{reply}");
+    // Use fresh model scopes so the earlier hold cannot mask the new interval.
+    bad_marks::observe_zai(
+        &site.root,
+        "alpha",
+        Some("next"),
+        bad_marks::ZaiResponse::Refusal { at_ms: refused_at },
+    )
+    .unwrap();
+    let first = active(&site, "alpha", Some("next")).unwrap();
+    assert!((24..=36).contains(&(first.resets_at.unwrap() - refused_at / 1000)), "{first:?}");
+    assert!(send_request(addr, key.as_str(), "/v1/messages", "again")
+        .await
+        .starts_with("HTTP/1.1 429"));
+    let second = active(&site, "alpha", Some("again")).unwrap();
+    assert!(
+        (48..=72).contains(&(second.resets_at.unwrap() - second.marked_at)),
+        "{second:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_proxy_lock_timeout_replays_the_original_refusal_once() {
     use crate::api_keys_pool::ingest::ingest_launch_log_in;
     let captain = TestCaptain::start();

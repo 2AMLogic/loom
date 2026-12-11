@@ -285,6 +285,13 @@ pub(crate) fn observe_zai(
         class: model_class.map(str::to_owned),
         response,
     };
+    if matches!(response, ZaiResponse::Success { .. }) {
+        // Make the admission visible to a request triggered by this reply
+        // without waiting for the pool lock. The next reader or writer
+        // drains the receipt at its original timestamp under that lock.
+        receipt.save(root, id)?;
+        return Ok(Vec::new());
+    }
     // Keep the lock through the error path: an interrupted install must not
     // finish before its retry has been made durable.
     let lock = lock_store(root, "zai");

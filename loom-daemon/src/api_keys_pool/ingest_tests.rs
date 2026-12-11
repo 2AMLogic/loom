@@ -1143,6 +1143,94 @@ fn zai_launch(id: &str, runtime: &str, event: &str) -> String {
 }
 
 #[test]
+fn zai_opencode_turn_resets_once_across_interleaved_launches() {
+    for message_ids in [false, true] {
+        let clock = bad_marks::test_clock::pin(T0);
+        let tmp = zai_workspace();
+        let event = |kind: &str, message: &str| {
+            let mut part = serde_json::json!({});
+            if message_ids {
+                part["messageID"] = message.into();
+            }
+            serde_json::json!({"type": kind, "sessionID": "session", "part": part}).to_string()
+        };
+        let mut log = zai_launch(
+            "assistant",
+            "opencode",
+            r#"{"type":"text","sessionID":"session","part":{"text":"OK"}}"#,
+        );
+        let ingest = |log: &str| ingest_launch_log(tmp.path(), log, "", Some(0));
+        let refuse = |id| {
+            let log = zai_launch(id, "opencode", "Error: rate limit reached");
+            let mark = ingest_launch_log(tmp.path(), &log, "", Some(1))
+                .unwrap()
+                .mark
+                .unwrap();
+            mark.resets_at.unwrap() - bad_marks::epoch_now()
+        };
+        assert!(ingest(&log).is_none());
+        clock.set(T0 + 1);
+        assert!((24..=36).contains(&refuse("refused")));
+        clock.set(T0 + 5);
+        let local = zai_launch("tool-only", "opencode", &event("tool_result", "other"));
+        assert!(ingest(&local).is_none());
+        for kind in ["tool_result", "text", "step_finish"] {
+            log.push_str(&event(kind, "first"));
+            log.push('\n');
+            assert!(ingest(&log).is_none());
+        }
+        clock.set(T0 + 60);
+        let second = refuse("again");
+        assert!((48..=72).contains(&second), "second refusal lasted {second}s");
+        clock.set(T0 + 140);
+        if !message_ids {
+            log.push_str(&event("step_start", "next"));
+            log.push('\n');
+        }
+        log.push_str(&event("text", "next"));
+        assert!(ingest(&log).is_none());
+        clock.set(T0 + 141);
+        assert!((24..=36).contains(&refuse("after-next-turn")));
+    }
+}
+
+#[test]
+fn zai_opencode_success_before_a_401_resets_once_and_preserves_the_diagnosis() {
+    let tmp = zai_workspace();
+    let clock = bad_marks::test_clock::pin(T0);
+    let refuse = |id| {
+        let log = zai_launch(id, "opencode", "Error: rate limit reached");
+        let mark = ingest_launch_log(tmp.path(), &log, "", Some(1))
+            .unwrap()
+            .mark
+            .unwrap();
+        mark.resets_at.unwrap() - bad_marks::epoch_now()
+    };
+    let mixed = zai_launch(
+        "mixed",
+        "opencode",
+        &format!(
+            "{{\"type\":\"text\",\"part\":{{\"text\":\"OK\"}}}}\n{CAPTURED_OPENCODE_AUTH_EVENT}"
+        ),
+    );
+    let diagnose = || {
+        let feedback = ingest_launch_log(tmp.path(), &mixed, "", Some(1)).unwrap();
+        assert_eq!(feedback.classification, Classification::CredentialFailure);
+        assert!(feedback.mark.is_none());
+    };
+    assert!((24..=36).contains(&refuse("before")));
+    clock.set(T0 + 40);
+    diagnose();
+    clock.set(T0 + 41);
+    let first = refuse("after");
+    assert!((24..=36).contains(&first), "first refusal after success lasted {first}s");
+    clock.set(T0 + 80);
+    diagnose();
+    clock.set(T0 + 81);
+    assert!((48..=72).contains(&refuse("after-replay")));
+}
+
+#[test]
 fn zai_framed_http_body_counts_once_and_a_new_error_owns_its_headers() {
     let _clock = bad_marks::test_clock::pin(T0);
     let structured = r#"{"type":"error","error":{"status":429}}"#;

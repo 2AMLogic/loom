@@ -368,26 +368,6 @@ fn ingest_with_site(
     let classification = (exit_code != Some(0))
         .then(|| super::classify::classify_provider_lines(&provider_text, exit_code.unwrap_or(1)))
         .flatten();
-    if let Some(feedback) =
-        classification.and_then(|c| credential_fault(&record, c, &provider_text))
-    {
-        return Some(feedback);
-    }
-    if classification.is_none() && (provider != "zai" || record.credential_proxied) {
-        return None;
-    }
-    let site = match resolve(&record) {
-        Ok(site) => site,
-        Err(error) => {
-            return Some(unmarked(
-                provider,
-                account,
-                mark_scope(&record, classification?, &provider_text),
-                classification?,
-                format!("api-keys pool: could not bad-mark {provider}/{account}: {error}"),
-            ))
-        }
-    };
     let observed_ms = proxy_observed_at(output)
         .or(evidence_at)
         .map_or_else(bad_marks::epoch_now_ms, |s| s.saturating_mul(1000));
@@ -397,12 +377,18 @@ fn ingest_with_site(
     let mut feedback = if provider == "zai"
         && (!record.credential_proxied || classification == Some(Classification::RateLimited))
     {
-        let result =
-            observe_zai_log(&site, &record, body, anchor, output, observed_ms, classification);
+        // Account for successful requests independently of the launch's final
+        // diagnosis, including when a later request failed authentication.
+        let result = resolve(&record).and_then(|site| {
+            observe_zai_log(&site, &record, body, anchor, output, observed_ms, classification)
+        });
         if let Err(error) = &result {
             log::warn!("api-keys pool: could not record Z.ai launch observations: {error}");
         }
         let class = classification?;
+        if let Some(fault) = credential_fault(&record, class, &provider_text) {
+            return Some(fault);
+        }
         let (detail, mark) = match result {
             Ok(Some(mark)) => (
                 format!(
@@ -424,8 +410,8 @@ fn ingest_with_site(
         feedback.mark = mark;
         feedback
     } else {
-        apply_mark_in(
-            &site,
+        apply_mark_resolving(
+            resolve,
             record,
             classification?,
             &provider_text,
@@ -470,7 +456,7 @@ fn observe_zai_log(
                 let first_event = output
                     .lines()
                     .find(|line| {
-                        is_zai_success(record.runtime.as_deref(), line)
+                        legacy_success_line(record.runtime.as_deref(), line)
                             || super::classify::classify_launch_region(line, 1).is_some()
                     })
                     .unwrap_or("");
@@ -504,21 +490,90 @@ fn observe_zai_log(
             }
         }
     }
+    if !classification.is_some_and(|c| c.marks_bad()) {
+        return Ok(None);
+    }
     bad_marks::active_mark_for_class(root, "zai", name, class.as_deref(), bad_marks::epoch_now())
 }
 
-/// A completed assistant message is Pi's response boundary. Its user, tool,
-/// aborted and error messages can all appear in the same retained stream.
-fn is_zai_success(runtime: Option<&str>, line: &str) -> bool {
+/// Preserve the identity (and cursor) assigned to launch records predating
+/// launchId, even when their first transcript event was a local tool result.
+fn legacy_success_line(runtime: Option<&str>, line: &str) -> bool {
     match runtime {
         Some("opencode") => super::classify::is_model_output(line),
-        Some("pi") => serde_json::from_str::<Value>(line).is_ok_and(|event| {
-            let message = &event["message"];
-            event["type"] == "message_end"
-                && message["role"] == "assistant"
-                && matches!(message["stopReason"].as_str(), Some("stop" | "length" | "toolUse"))
-        }),
+        Some("pi") => pi_success(line),
         _ => false,
+    }
+}
+
+fn pi_success(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|event| {
+        let message = &event["message"];
+        event["type"] == "message_end"
+            && message["role"] == "assistant"
+            && matches!(message["stopReason"].as_str(), Some("stop" | "length" | "toolUse"))
+    })
+}
+
+/// OpenCode emits several parts for one assistant response. Attribute success
+/// to its first provider-produced part. A local tool result can arrive much
+/// later, including after another launch on this key has been refused.
+#[derive(Default)]
+struct OpenCodeTurns {
+    messages: std::collections::HashSet<String>,
+    // A session's current response may start with a part lacking a message ID.
+    // False means we've already observed that response, but lack its ID.
+    identified_by_session: std::collections::HashMap<String, bool>,
+}
+
+impl OpenCodeTurns {
+    fn first_response_part(&mut self, line: &str) -> bool {
+        use super::classify::{json_event_kind, EventKind};
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            if !self.identified_by_session.is_empty()
+                && (is_http_status_line(line)
+                    || super::classify::classify_launch_region(line, 1).is_some())
+            {
+                self.identified_by_session.clear();
+            }
+            return false;
+        };
+        let session = event["sessionID"]
+            .as_str()
+            .or_else(|| event["part"]["sessionID"].as_str());
+        let kind = json_event_kind(&event);
+        let part = event["type"].as_str();
+        if kind == Some(EventKind::Error) || matches!(part, Some("step_start" | "step-start")) {
+            if let Some(id) = session {
+                self.identified_by_session.remove(id);
+            } else {
+                self.identified_by_session.clear();
+            }
+            return false;
+        }
+        if kind != Some(EventKind::ModelOutput)
+            || matches!(part, Some("tool_result" | "tool-result"))
+        {
+            return false;
+        }
+        let session = session.unwrap_or_default().to_owned();
+        if let Some(id) = event["part"]["messageID"]
+            .as_str()
+            .or_else(|| event["messageID"].as_str())
+        {
+            if !self.messages.insert(id.to_owned()) {
+                return false;
+            }
+            let previous = self.identified_by_session.insert(session, true);
+            return previous != Some(false);
+        }
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.identified_by_session.entry(session)
+        {
+            entry.insert(false);
+            return true;
+        }
+        false
     }
 }
 
@@ -549,9 +604,21 @@ fn zai_log_events(
     use bad_marks::ZaiObservation;
     let allow_refusal = classification.is_some_and(|c| c.marks_bad());
     let mut events = Vec::new();
-    let mut lines = output.lines().enumerate().peekable();
-    while let Some((index, line)) = lines.next() {
-        if is_zai_success(runtime, line) {
+    let mut turns = OpenCodeTurns::default();
+    let mut lines = output
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            let success = match runtime {
+                Some("opencode") => turns.first_response_part(line),
+                Some("pi") => pi_success(line),
+                _ => false,
+            };
+            (index, line, success)
+        })
+        .peekable();
+    while let Some((index, line, success)) = lines.next() {
+        if success {
             let at_ms = response_time_ms(line, runtime, observed_ms);
             events.push((
                 index + 1,
@@ -571,8 +638,8 @@ fn zai_log_events(
         }
         let at_ms = response_time_ms(line, runtime, observed_ms);
         let mut evidence = provider_lines(line);
-        while let Some((_, next)) = lines.peek() {
-            if is_zai_success(runtime, next) || is_http_status_line(next) {
+        while let Some((_, next, success)) = lines.peek() {
+            if *success || is_http_status_line(next) {
                 break;
             }
             // A raw JSON body belongs to the preceding HTTP status and headers.
@@ -744,6 +811,24 @@ pub fn apply_mark_at(
     origin: &str,
     evidence_at: u64,
 ) -> Option<LaunchFeedback> {
+    apply_mark_resolving(
+        |record| record.site(workspace),
+        record,
+        classification,
+        provider_text,
+        origin,
+        evidence_at,
+    )
+}
+
+fn apply_mark_resolving(
+    resolve: impl FnOnce(&LaunchRecord) -> Result<super::fleet::Site, String>,
+    record: LaunchRecord,
+    classification: Classification,
+    provider_text: &str,
+    origin: &str,
+    evidence_at: u64,
+) -> Option<LaunchFeedback> {
     // The record names its provider and account: `classify_launch_with_evidence`
     // and the in-run watcher only hand over pool-selected records.
     let provider = record.provider.clone()?;
@@ -751,7 +836,7 @@ pub fn apply_mark_at(
     if let Some(feedback) = credential_fault(&record, classification, provider_text) {
         return Some(feedback);
     }
-    match record.site(workspace) {
+    match resolve(&record) {
         Ok(site) => {
             apply_mark_in(&site, record, classification, provider_text, origin, evidence_at)
         }
