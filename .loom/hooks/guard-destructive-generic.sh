@@ -5864,13 +5864,26 @@ function named_subscript_at(s, i, assign_start,   p) {
     if (p > 1 && substr(s, p - 1, 1) ~ /[!#]/) p--
     return p > 2 && substr(s, p - 2, 2) == "${" && !bs_odd(s, p - 2)
 }
+# The command-position keyword (`case` or `esac`) that ends just before s[i],
+# or "". Only a word that starts a command counts, so `echo case` is not one.
+function case_keyword_before(s, i,   e, p, w, q) {
+    e = i - 1
+    p = e
+    while (p >= 1 && substr(s, p, 1) ~ /[a-z]/) p--
+    w = substr(s, p + 1, e - p)
+    if (w != "case" && w != "esac") return ""
+    q = p
+    while (q >= 1 && substr(s, q, 1) ~ /[ \t]/) q--
+    if (q < 1 || substr(s, q, 1) ~ /[\n;&|({]/) return w
+    return ""
+}
 function comment_assignment(word) {
     return word ~ /^[[:alpha:]_][[:alnum:]_]*(\[.*\])?\+?=/
 }
 function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
                       lines, nl, lstart, ln, k, hd, hd_top, hd_base, hdd, hddash, hdq, inbody, bend, poison,
                       adepth, bdepth, subdepth, array_parens, assign_start, redirect_operand, word, op,
-                      depth, parens, outer) {
+                      depth, parens, outer, casedepth, pdepth, kw) {
     SQ = sprintf("%c", 39)    # single quote
     DQ = sprintf("%c", 34)    # double quote
     out = ""
@@ -5900,6 +5913,7 @@ function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
     adepth = 0
     bdepth = 0
     subdepth = 0
+    pdepth = 0
     assign_start = 1
     while (i <= n) {
         if (ln < nl && i == lstart[ln + 1]) {
@@ -5937,13 +5951,28 @@ function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
             continue
         } else if (nl && !inbody) {
             nx = substr(s, i + 1, 1)
+            # A `case` pattern list ends each pattern with an unmatched `)`,
+            # which must not close the enclosing command substitution.
+            if (c ~ /[ \t\n;)]/ && (kw = case_keyword_before(s, i)) != "") {
+                if (kw == "case") casedepth[depth]++
+                else if (casedepth[depth] > 0) casedepth[depth]--
+            }
+            # Inside ${...} a `<` or `>` is parameter text, not a redirection.
+            if (c == "$" && nx == "{") {
+                pdepth++
+                out = out c nx
+                prev = "{"
+                i += 2
+                continue
+            }
+            if (c == "}" && pdepth > 0) pdepth--
             if (nx == "(" && ((c == "$" && substr(s, i + 2, 1) != "(") ||
-                              ((c == "<" || c == ">") && !adepth && !bdepth))) {
+                              ((c == "<" || c == ">") && !adepth && !bdepth && !pdepth))) {
                 # The parent shell is still reading a word. Keep its queue
                 # and lexer state while the substitution reads a new command.
                 depth++
                 hd_base[depth] = hd_top
-                poison[depth] = parens[depth] = 0
+                poison[depth] = parens[depth] = casedepth[depth] = 0
                 outer[depth, "arithmetic"] = adepth
                 outer[depth, "brackets"] = bdepth
                 outer[depth, "subscript"] = subdepth
@@ -5957,7 +5986,7 @@ function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
                 i += 2
                 continue
             }
-            if (!adepth && !bdepth && (c == "<" || c == ">" || (c == "&" && nx == ">"))) {
+            if (!adepth && !bdepth && !pdepth && (c == "<" || c == ">" || (c == "&" && nx == ">"))) {
                 match(substr(s, i, 3), /^(<<<|<<-|<<|<&|<>|<|>>|>&|>\||>|&>>|&>)/)
                 op = substr(s, i, RLENGTH)
                 if (op == "<<" || op == "<<-") {
@@ -5994,7 +6023,10 @@ function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
                 if (adepth > 0) adepth++
                 else if (prev == "(") adepth = 2
             } else if (c == ")") {
-                if (depth && !parens[depth]) {
+                if (depth && !parens[depth] && casedepth[depth] > 0) {
+                    # case pattern terminator, not the end of the substitution
+                } else if (depth && !parens[depth]) {
+                    casedepth[depth] = 0
                     hd_top = hd_base[depth]
                     adepth = outer[depth, "arithmetic"]
                     bdepth = outer[depth, "brackets"]

@@ -1463,6 +1463,30 @@ c16910_allow "a literal bracket before a continuation permits a heredoc on the n
     'printf "%s\n" word[ \
     <<END'"$c16910_body"
 
+# A `<<` inside a parameter expansion is text, and a case pattern's `)` does
+# not end the command substitution that holds it (Judge round 4).
+c16910_sq="'"
+c16910_allow "a shift-like default inside a parameter expansion is not a heredoc" \
+    "label=\${label:-<<missing>>}
+printf ${c16910_sq}%s\n${c16910_sq} \"\$label\" ${c16910_sq}first
+missing
+last${c16910_sq}$c16910_array_tail"
+c16910_case_body="
+        printf ${c16910_sq}%s\n${c16910_sq} ${c16910_sq}first
+END
+last${c16910_sq}
+        ;;
+esac
+)
+END
+printf ${c16910_sq}%s\n${c16910_sq} done$c16910_array_tail"
+c16910_allow "a case pattern without an opening parenthesis keeps the outer heredoc pending" \
+    ": <<END \$(case x in
+    x)$c16910_case_body"
+c16910_allow "a case pattern with an opening parenthesis keeps the outer heredoc pending" \
+    ": <<END \$(case x in
+    (x)$c16910_case_body"
+
 rm -rf "$C16910_MAIN"
 
 echo ""
