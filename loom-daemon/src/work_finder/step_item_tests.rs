@@ -1018,7 +1018,8 @@ fn a_rearmed_critical_file_hold_leaves_the_released_human_park_on_the_old_head()
     assert_eq!(review.exclude_runtimes, ["claude"]);
 
     let mut awaiting_champion = records.clone();
-    awaiting_champion.retain(|c| c["id"] != 5);
+    awaiting_champion.push(record(7, "<!-- loom:pr-lease-released role=judge host=h sweep=step-judge-24-2 step=judge runtime=codex -->".into()));
+    awaiting_champion.push(record(8, format!("<!-- loom:verdict-runtime runtime=codex session=step-judge-24-2 -->\n<!-- loom:verdict-sha sha={head} verdict=approved -->")));
     assert_eq!(
         classify_at_head(awaiting_champion, &rearmed).step(),
         Some(Step::ChampionHoldReevaluate)
