@@ -2910,6 +2910,16 @@ assert_deny "write-confinement (#17011): lastpipe on, but not the last element -
     "cd $X17011 | cat; echo x > rel.txt" "$WT_REPO"
 assert_deny "write-confinement (#17011): a shopt on the same line leaves the stage's shell unresolved -- shopt -u lastpipe; true | cd <dir>; echo > rel denies" \
     "shopt -u lastpipe; true | cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): an unresolved pipeline popd leaves the pushd stack unknown -- pushd <dir> >/dev/null; shopt -s lastpipe; true | popd; popd; echo > rel denies" \
+    "pushd $X17011 >/dev/null; shopt -s lastpipe; true | popd; popd; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): an unresolved pipeline pushd leaves the pushd stack unknown -- shopt -s lastpipe; true | pushd <dir> >/dev/null; popd; echo > rel denies" \
+    "shopt -s lastpipe; true | pushd $X17011 >/dev/null; popd; echo x > rel.txt" "$WT_REPO"
+assert_allow "write-confinement (#17011 control): an unrelated set option leaves lastpipe resolved -- set -e; true | cd <dir>; echo > rel allows" \
+    "set -e; true | cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_allow "write-confinement (#17011 control): quoted text spelling set does not unresolve the pipeline -- echo \"set complete\" | cd <dir>; echo > rel allows" \
+    "echo \"set complete\" | cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): set -m on the same line is unresolved -- set -m; true | cd <dir>; echo > rel denies" \
+    "set -m; true | cd $X17011; echo x > rel.txt" "$WT_REPO"
 GUARD="$GUARD_WRAP_17011/lastpipe-monitor.sh"
 assert_deny "write-confinement (#17011): lastpipe on WITH job control -- true | cd <dir>; echo > rel denies (child shell)" \
     "true | cd $X17011; echo x > rel.txt" "$WT_REPO"

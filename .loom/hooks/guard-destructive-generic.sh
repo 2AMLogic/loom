@@ -3081,8 +3081,44 @@ function cwd_child_seg(i, segs, n, gopen,   f, l, k, e, op, j) {
 # so the shell that runs the element cannot be established.
 function cwd_lastpipe(i, segs,   j) {
     for (j = 1; j < i; j++)
-        if (segs[j] ~ /(^|[^A-Za-z0-9_.\/-])(shopt|set)([ \t]|$)/) return 2
+        if (cwd_pipeopt_seg(segs[j])) return 2
     return ((pipeopts + 0) == 1) ? 0 : 1
+}
+# cwd_pipeopt_seg(seg) -- 1 when the command of this segment is a `shopt` or
+# `set` that may change lastpipe or job control (monitor): `shopt` naming
+# lastpipe, or `set` with a flag cluster holding m, or -o / +o followed by
+# monitor. An unrelated `set -e`, or a quoted argument that only spells the
+# word, is 0.
+function cwd_pipeopt_seg(seg,   w, nw, k, cmd, word, a) {
+    nw = split(seg, w, /[ \t]+/)
+    k = 1
+    while (k <= nw && (w[k] == "" || w[k] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || w[k] == "builtin" || w[k] == "command")) k++
+    cmd = w[k]
+    if (cmd == "shopt") {
+        for (k++; k <= nw; k++) {
+            word = w[k]
+            gsub(/["\047\\]/, "", word)
+            if (word ~ /^[<>&0-9]*[<>]/) break
+            if (word == "lastpipe") return 1
+        }
+        return 0
+    }
+    if (cmd == "set") {
+        for (k++; k <= nw; k++) {
+            word = w[k]
+            gsub(/["\047\\]/, "", word)
+            if (word !~ /^[-+][A-Za-z]+$/) break
+            if (word ~ /m/) return 1
+            if (word ~ /o$/) {
+                a = w[k + 1]
+                gsub(/["\047\\]/, "", a)
+                if (a == "monitor") return 1
+                if (a !~ /^[-+]/) k++
+            }
+        }
+        return 0
+    }
+    return 0
 }
 # cd_seg_class(mseg) -- classify one segment (leading whitespace and sudo
 # already stripped; whitespace inside quotes masked by mask_ws() when the
@@ -12787,7 +12823,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 # the stack copy of a child shell; THIS shell keeps both its
                 # directory and its own stack.
                 _cs = cwd_child_seg(i, segs, n, sw_depth > 0 ? sw_open[sw_depth] : 0)
-                if (_cs == 2) { curcwd = UNK; continue }   # lastpipe state unknown
+                if (_cs == 2) { curcwd = UNK; pd_poisoned = 1; continue }   # lastpipe state unknown
                 if (_cs) continue
                 pd_form = popd_form(i, substr(seg, 5))
                 if (pd_form == "nocd") {
@@ -12826,7 +12862,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 # the pushd stack stay with the child, so neither curcwd nor
                 # pd_stack moves here.
                 _cs = cwd_child_seg(i, segs, n, sw_depth > 0 ? sw_open[sw_depth] : 0)
-                if (_cs == 2) { curcwd = UNK; continue }   # lastpipe state unknown
+                if (_cs == 2) { curcwd = UNK; pd_poisoned = 1; continue }   # lastpipe state unknown
                 if (_cs) continue
                 if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
                 if (cdtok != "" && cdtok != "-") {
