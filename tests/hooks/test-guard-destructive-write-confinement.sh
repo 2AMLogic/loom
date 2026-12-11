@@ -2972,6 +2972,33 @@ assert_allow "write-confinement (#16942): '> /dev/null pushd P && true &' backgr
 assert_allow "write-confinement (#16942): 'pushd /tmp; true && > /dev/null popd &' backgrounds the whole list, no pop, allows" \
     "pushd /tmp >/dev/null; true && > /dev/null popd & echo hi > fg16942c.txt" "$WT_REPO_LINKED"
 
+# A later pipeline is a separate command in the same AND-OR list. Adding a
+# stage must preserve the cwd set by the preceding standalone builtin.
+for _pipe16942 in 'true | true' 'true | true | true'; do
+    assert_allow "write-confinement (#16942): foreground pushd survives a later pipeline ($_pipe16942)" \
+        "> /dev/null pushd \"$WT_LINKED_DIR\" && $_pipe16942; mkdir -p ." "$WT_REPO_LINKED"
+    assert_allow "write-confinement (#16942): foreground popd survives a later pipeline ($_pipe16942)" \
+        "pushd \"$WT_REPO_LINKED\" >/dev/null; > /dev/null popd && $_pipe16942; mkdir -p ." "$WT_LINKED_DIR"
+done
+
+# In the child, succeeding commands inherit the directory change. The parent
+# keeps its own cwd and saved stack entries for the commands after `&`.
+assert_allow "write-confinement (#16942): a background list uses the cwd set by its pushd" \
+    "> /dev/null pushd \"$WT_LINKED_DIR\" && mkdir -p . & wait" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): a background list uses the cwd restored by its popd" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; > /dev/null popd && mkdir -p . & > /dev/null popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): a child reusing a stack slot preserves the parent's saved directory" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; > /dev/null popd && cd \"$WT_REPO_LINKED\" && > /dev/null pushd \"$WT_LINKED_DIR\" & > /dev/null popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): a counted popd in a background list preserves the parent's known stack" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; true && > /dev/null popd +1 & > /dev/null popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): a multiline background list keeps its cwd across a later pipeline" \
+    "false ||
+        2>&1 pushd \"$WT_LINKED_DIR\" &&
+        true |& true |
+        true && mkdir -p . & wait" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): a background list restores the enclosing cwd after a grouped command" \
+    "( > /dev/null pushd \"$WT_REPO_LINKED\"; true ) && true & mkdir -p ." "$WT_LINKED_DIR"
+
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
 # 20261201-r23): `wt_write_tmp_cwd_loop_var_safe()` allows a leaf `$var<suffix>`

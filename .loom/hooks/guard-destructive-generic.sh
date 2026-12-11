@@ -12177,6 +12177,36 @@ function cmd_word_index(k) {
     }
     return k
 }
+# Classify qsplit boundaries once. A pipe scopes only the adjacent commands,
+# including their redirection fragments. A background terminator scopes the
+# whole AND-OR list, across both conditional operators and real pipes.
+function write_command_scopes(   k, op, left_pipe, right_pipe, last_op, job_end) {
+    if (qsplit_nops != n - 1) return
+    for (k = 1; k <= n; k++) {
+        pipeline_stage[k] = left_pipe
+        if (k == n) break
+        op = qsplit_op[k]
+        # qsplit cuts inside fd duplication and the clobber operator.
+        if (op ~ /^[&|]$/ && gsegs[k] ~ /(^|[ \t])[0-9]*[<>]$/) {
+            redir_cut[k] = 1
+            continue
+        }
+        # The ampersand of |& and newlines after a connector add no boundary.
+        if (op == "&" && gsegs[k] == "" && qsplit_op[k - 1] == "|" && !redir_cut[k - 1]) continue
+        if (op == "quoted-newline" ||
+            (op == "\n" && gsegs[k] ~ /^[ \t]*$/ && last_op ~ /^(\||&&|\|\|)$/)) continue
+        scope_op[k] = last_op = op
+        left_pipe = (op == "|")
+    }
+    for (k = n; k >= 1; k--) {
+        op = scope_op[k]
+        if (op != "") right_pipe = (op == "|")
+        pipeline_stage[k] = pipeline_stage[k] || right_pipe
+        if (op == "&") job_end = k
+        else if (op ~ /^(;|\n)$/) job_end = 0
+        background_end[k] = job_end
+    }
+}
 # emit_redirs(cwd) -- print one write target per REAL output redirection of
 # the segment tokenised in the globals toks[] / mtoks[] / m, resolved against
 # `cwd`. Shared by the ordinary scan and by the cd/pushd arm: bash opens a
@@ -12530,6 +12560,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         n = split($0, segs, "\n")
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
+        write_command_scopes()
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             origlen = length(seg)
@@ -12537,22 +12568,19 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
 
-            # For the `glued` test below (#16942): did the previous segment end
-            # in an operator head (`>`, `2>`, `<`) that qsplit() cut from its
-            # operand at a one-byte `&` / `|`? It is read from the RAW masked
-            # segment (gsegs[], whole-buffer mask_gt() output), never from the
-            # tokens: the assignment loop further down may consume that head
-            # before this scan tokenises the segment. It is computed for the
-            # segment right after the cut only, and cmd_seen (whether the
-            # command word of the cut command has been read) is read here and
-            # reset, so none of the `continue`s further down carries it past
-            # the command it belongs to.
-            glue_prev = 0
-            if (i > 1 && qsplit_op[i - 1] ~ /^[&|]$/) {
-                gpn = split(gsegs[i - 1], gptoks, /[ \t]+/)
-                if (gpn >= 1 && gptoks[gpn] ~ /^[0-9]*[<>]$/) glue_prev = 1
-            }
+            # Reset the command-word carry before any segment can continue.
             glue_cmd = cmd_seen; cmd_seen = 0
+
+            # A background list inherits the parent state. Restore it at the
+            # next segment after the list, including any stack slots the child
+            # reused and any uncertainty caused by a counted popd.
+            if (job_until && i > job_until) {
+                curcwd = job_parent_cwd
+                pd_depth = job_parent_depth
+                pd_poisoned = job_parent_poisoned
+                for (j = 1; j <= pd_depth; j++) pd_stack[j] = job_parent_stack[j]
+                pend_unknown = job_until = 0
+            }
 
             # repo#600: the PREVIOUS segment ran a command word this scan
             # cannot resolve (see pend_unknown below), so the cwd for this
@@ -12580,6 +12608,20 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             if (sw_pending > 0) {
                 while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; sw_depth--; sw_pending-- }
                 sw_pending = 0
+                # A compound command can close between the snapshot and the
+                # end of the list. Its enclosing cwd then takes precedence.
+                if (job_until && sw_depth < job_parent_scope) {
+                    job_parent_cwd = curcwd
+                    job_parent_scope = sw_depth
+                }
+            }
+            if (!job_until && background_end[i]) {
+                job_until = background_end[i]
+                job_parent_cwd = curcwd
+                job_parent_scope = sw_depth
+                job_parent_depth = pd_depth
+                job_parent_poisoned = pd_poisoned
+                for (j = 1; j <= pd_depth; j++) job_parent_stack[j] = pd_stack[j]
             }
             # The two strips repeat (#17077): qsplit() cuts on `;`, `&`, `|`
             # and newlines only, so bash also opens a subshell in the MIDDLE
@@ -12701,7 +12743,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # `>&2`, `>|f` and `<&0` reach this scan as TWO segments: qsplit()
             # cuts at the `&` and at the `|`, so the operator head (`>`, `2>`,
             # `<`) ends the previous segment and its operand is the first word
-            # of this one (glue_prev, computed at the top of the loop): on its
+            # of this one (redir_cut, computed by write_command_scopes): on its
             # own (`2>&1 pushd DIR`) or behind redirections of the same command
             # (`> /dev/null 2>&1 pushd DIR`). The first word is then the
             # operand, never the command (cmd_word_index() starts at 2), and a
@@ -12711,7 +12753,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # background `&`) glues nothing. The operator table is trusted only
             # while it still has one entry per segment boundary; otherwise
             # nothing is glued, as before (#16942).
-            glued = (qsplit_nops == n - 1 && glue_prev)
+            glued = redir_cut[i - 1]
             cwi = cmd_word_index(glued ? 2 : 1)
             if (glued && glue_cmd) cwi = m + 1
             # A declaration keyword was stripped above (`export >/dev/null
@@ -12721,44 +12763,15 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             if (decl_stripped) cwi = m + 1
             cmd_seen = decl_stripped || (glued && glue_cmd) || (cwi <= m)
 
-            # A pushd / popd found past token 1 that runs in a pipeline or as a
-            # background job changes the directory stack and cwd of a subshell,
-            # never of this shell (#16942). f = first segment of this command
-            # (walking back over the cuts qsplit() made inside a `2>&1`-style
-            # redirection); the operator before f and the one after this
-            # segment tell a pipe or `&` from `;`, `&&`, `||`. A trailing
-            # operator head (`pushd D 2>&1`) means the next cut is a redirection.
-            sub_scope = 0
-            if (cwi > 1 && cwi <= m && qsplit_nops == n - 1) {
-                f = i
-                while (f > 1 && qsplit_op[f - 1] ~ /^[&|]$/) {
-                    gpn = split(gsegs[f - 1], gptoks, /[ \t]+/)
-                    if (gpn >= 1 && gptoks[gpn] ~ /^[0-9]*[<>]$/) f--; else break
-                }
-                # Only a pipe in front of the command puts it in a subshell:
-                # after a background `&` the command is a foreground one.
-                if (f > 1 && qsplit_op[f - 1] == "|") sub_scope = 1
-                # Forward walk, symmetric with the one above: a trailing `2>&1`
-                # / `>&2` cut belongs to the command itself, so step past it
-                # to the operator that really ends the command (#16942).
-                g = i
-                while (g < n && qsplit_op[g] ~ /^[&|]$/) {
-                    gpn = split(gsegs[g], gptoks, /[ \t]+/)
-                    if (gpn >= 1 && gptoks[gpn] ~ /^[0-9]*[<>]$/) g++; else break
-                }
-                # A pipe after it, or a `&` ending it, runs it in a subshell.
-                # So does a `&` ending the whole AND-OR list it belongs to
-                # (`pushd D && a &`): bash backgrounds the entire list.
-                while (g < n) {
-                    if (qsplit_op[g] == "|" || qsplit_op[g] == "&") { sub_scope = 1; break }
-                    if (qsplit_op[g] != "&&" && qsplit_op[g] != "||") break
-                    g++
-                    while (g < n && qsplit_op[g] ~ /^[&|]$/) {
-                        gpn = split(gsegs[g], gptoks, /[ \t]+/)
-                        if (gpn >= 1 && gptoks[gpn] ~ /^[0-9]*[<>]$/) g++; else break
-                    }
-                    if (g < n && qsplit_op[g] == "|") { g++; continue }
-                }
+            # A simple builtin used as a pipeline stage has no subsequent
+            # commands in its shell. Its redirects still open in the incoming
+            # cwd. A standalone builtin inside a background list updates that
+            # list normally; the scan restores the parent at the list boundary.
+            is_pushd = !testseg[i] && toks[cwi] == "pushd"
+            is_popd = !testseg[i] && toks[cwi] == "popd"
+            if (pipeline_stage[i] && (is_pushd || is_popd)) {
+                emit_redirs(curcwd)
+                continue
             }
 
             # `popd` undoes the most recent `pushd` of THIS command (#12082) --
@@ -12770,13 +12783,12 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # pushd saved while it landed in d. The word is read at cwi, not
             # at toks[1]: it may stand behind a redirection or an assignment
             # (cmd_word_index() above, #16942).
-            if (!testseg[i] && toks[cwi] == "popd") {
+            if (is_popd) {
                 # A popd found past token 1 has redirections in front of it.
                 # Those are write targets like any other, opened in the cwd
                 # the command starts in: they were judged by the ordinary scan
                 # before the popd was recognised here, so they still are.
                 if (cwi > 1) emit_redirs(curcwd)
-                if (sub_scope) continue
                 pd_rest = ""
                 for (pk = cwi + 1; pk <= m; pk++) pd_rest = pd_rest " " toks[pk]
                 pd_form = popd_form(i, pd_rest)
@@ -12809,13 +12821,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # command word sets pend_unknown, which turns curcwd into the
             # UNKNOWN sentinel for LATER segments (this segment own
             # redirections open in the old cwd).
-            if (!testseg[i] && toks[cwi] == "pushd" && sub_scope) {
-                emit_redirs(curcwd)   # #16942: pipeline / background pushd leaves this shell alone
-                continue
-            }
-            if (cdk == "cd" || (!testseg[i] && toks[cwi] == "pushd" && cwi < m && toks[cwi + 1] !~ /^-/)) {
+            if (cdk == "cd" || (is_pushd && cwi < m && toks[cwi + 1] !~ /^-/)) {
                 emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
-                if (toks[cwi] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[cwi + 1] }
+                if (is_pushd) { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[cwi + 1] }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
                     # ITSELF (#7294, mirrors parse_force_ops'"'"' identical
