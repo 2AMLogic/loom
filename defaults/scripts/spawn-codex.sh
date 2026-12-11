@@ -152,6 +152,17 @@
 #   worker cannot `git push` or call `gh`. `LOOM_CODEX_NETWORK=1` adds
 #   `-c sandbox_workspace_write.network_access=true` (workspace-write only).
 #
+# Containment scope (issue #16272):
+#   A bare-metal `codex` runs inside a transient `systemd-run --user --scope`
+#   under loom-agents.slice (`loom-agent-<pid>-<rand>.scope`, MemoryMax +
+#   OOMPolicy=continue) — the scope spawn-claude.sh has always run `claude`
+#   in, built by the one shared helper `lib/agent-scope.sh` — so a run that
+#   outgrows its memory dies inside its own cgroup instead of inside the
+#   daemon's (#16270). `LOOM_AGENT_SCOPE=0` turns it off. With no reachable
+#   systemd --user manager (macOS, a bare SSH login) the launch falls back to
+#   today's plain exec, with a warning. A session-container dispatch is not
+#   wrapped: the hardened container is the boundary (#9979).
+#
 # Session-exec mode (issue #6926, Epic #6896 Phase 2):
 #   A Codex profile ADOPTED by `loom-daemon accounts session start <name>`
 #   (issue #6925) is owned exclusively by that account's long-lived
@@ -1400,6 +1411,29 @@ if [[ "$CODEX_SESSION_EXEC" != "true" ]] && ! command -v codex >/dev/null 2>&1; 
     exit 127
 fi
 
+# --- Per-launch containment scope (issue #16272) ---
+# See the header's "Containment scope". Built here, after the test hook and
+# the binary check, so neither creates a scope for a launch that never runs;
+# prepended to the two bare-metal dispatch sites below. The wrap preserves
+# pid and process group (systemd-run --scope execs its command in place), so
+# the session-id capture's `--watch-pid $$` and the fd-3 tee pipeline are
+# unchanged, and PIPESTATUS[0] is still codex's own exit code.
+LOOM_AGENT_SCOPE_WRAP=()
+if [[ "$CODEX_SESSION_EXEC" != "true" ]]; then
+    _agent_scope_lib="${_SCRIPT_DIR}/lib/agent-scope.sh"
+    if [[ -f "$_agent_scope_lib" ]]; then
+        # shellcheck source=./lib/agent-scope.sh
+        source "$_agent_scope_lib"
+        loom_agent_scope_wrap "spawn-codex"
+        loom_agent_scope_report "spawn-codex"
+        # The unit name is baked into the wrap; left in the environment it
+        # would make a nested spawn reuse, and collide with, this launch's.
+        unset LOOM_AGENT_SCOPE_UNIT
+    else
+        log_warn "spawn-codex: lib/agent-scope.sh not found; running with NO scope, so codex is not memory-contained (issue #16272)"
+    fi
+fi
+
 # --- Dispatch ---
 # Interactive runs (no prompt) and an explicit LOOM_CODEX_NO_CAPTURE keep a
 # plain pid-preserving `exec`. Note stdin is NOT redirected in the interactive
@@ -1407,7 +1441,7 @@ fi
 # LOOM_CODEX_NO_CAPTURE is headless, so it gets /dev/null like the capture path.
 if [[ "$HAS_PROMPT" != "true" || -n "${LOOM_CODEX_NO_CAPTURE:-}" ]]; then
     echo "# LOOM_CLI_START runtime=codex" >&2; [[ "$HAS_PROMPT" == "true" ]] && exec </dev/null
-    exec "${CODEX_INVOKE[@]}"
+    exec ${LOOM_AGENT_SCOPE_WRAP[@]+"${LOOM_AGENT_SCOPE_WRAP[@]}"} "${CODEX_INVOKE[@]}"
 fi
 
 # Headless run. Two live-CLI behaviors force a child (not `exec`) here:
@@ -1454,7 +1488,7 @@ if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
     [[ "$_session_cancelled" -eq 0 ]] || _exit_code="$_session_cancelled"
     trap - TERM INT HUP
 else
-    { "${CODEX_INVOKE[@]}" </dev/null 2>&1 1>&3 3>&- \
+    { ${LOOM_AGENT_SCOPE_WRAP[@]+"${LOOM_AGENT_SCOPE_WRAP[@]}"} "${CODEX_INVOKE[@]}" </dev/null 2>&1 1>&3 3>&- \
         | tee "$_stderr_file" >&2; } 3>&1
     _exit_code=${PIPESTATUS[0]}
 fi

@@ -65,6 +65,16 @@
 #                              spawn-claude.sh / spawn-codex.sh apply it
 #                              (issue #4233) — a runner-level re-exec covers
 #                              the whole tree with no double-apply.
+#   LOOM_AGENT_SCOPE / LOOM_AGENT_SCOPE_UNIT
+#                              Per-launch containment scope (issue #16272): the
+#                              CLI runs inside a transient `systemd-run --user
+#                              --scope` under loom-agents.slice, built by
+#                              lib/agent-scope.sh (the one helper
+#                              spawn-claude.sh and spawn-codex.sh use too).
+#                              `LOOM_AGENT_SCOPE=0` turns it off; with no
+#                              reachable systemd --user manager (macOS) the
+#                              launch falls back to a plain exec, with a
+#                              warning.
 #
 # Usage:
 #   -p "your prompt" / --prompt "your prompt"   Deliver a headless prompt.
@@ -273,11 +283,31 @@ if ! command -v "$CLI_BIN" >/dev/null 2>&1; then
     exit 127
 fi
 
+# --- Per-launch containment scope (issue #16272) ---
+# The CLI runs in a cgroup of its own (loom-agents.slice, loom-agent-*.scope,
+# MemoryMax + OOMPolicy=continue) the way spawn-claude.sh runs `claude` in
+# one, so a tier-3 run that outgrows its memory dies inside its own scope
+# instead of inside the daemon's cgroup (#16270). One shared helper, not a
+# copy of the Claude block. Placed after the test hook and the binary check
+# so neither creates a scope for a launch that never runs.
+LOOM_AGENT_SCOPE_WRAP=()
+if [[ -f "$_SCRIPT_DIR/lib/agent-scope.sh" ]]; then
+    # shellcheck source=./lib/agent-scope.sh
+    source "$_SCRIPT_DIR/lib/agent-scope.sh"
+    loom_agent_scope_wrap "spawn-generic($RUNTIME_NAME)"
+    loom_agent_scope_report "spawn-generic($RUNTIME_NAME)"
+    # The unit name is baked into the wrap; left in the environment it would
+    # make a nested spawn reuse, and collide with, this launch's unit.
+    unset LOOM_AGENT_SCOPE_UNIT
+else
+    log_warn "spawn-generic($RUNTIME_NAME): lib/agent-scope.sh not found; running with NO scope, so the CLI is not memory-contained (issue #16272)"
+fi
+
 # --- Dispatch ---
 # Interactive (no prompt): a plain pid-preserving exec, stdin untouched.
 if [[ "$HAS_PROMPT" != "true" ]]; then
     echo "# LOOM_CLI_START runtime=$RUNTIME_NAME" >&2
-    exec "$CLI_BIN" ${CLI_ARGS[@]+"${CLI_ARGS[@]}"}
+    exec ${LOOM_AGENT_SCOPE_WRAP[@]+"${LOOM_AGENT_SCOPE_WRAP[@]}"} "$CLI_BIN" ${CLI_ARGS[@]+"${CLI_ARGS[@]}"}
 fi
 
 # Headless run: neutralize stdin (a dispatched worker's stdin is a pipe
@@ -294,7 +324,7 @@ fi
 # output rather than guessing which stream carries what.
 set +e
 echo "# LOOM_CLI_START runtime=$RUNTIME_NAME" >&2
-_output="$("$CLI_BIN" ${CLI_ARGS[@]+"${CLI_ARGS[@]}"} </dev/null 2>&1)"
+_output="$(${LOOM_AGENT_SCOPE_WRAP[@]+"${LOOM_AGENT_SCOPE_WRAP[@]}"} "$CLI_BIN" ${CLI_ARGS[@]+"${CLI_ARGS[@]}"} </dev/null 2>&1)"
 _exit_code=$?
 set -e
 printf '%s\n' "$_output"
