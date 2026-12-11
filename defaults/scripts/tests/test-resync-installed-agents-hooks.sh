@@ -220,6 +220,20 @@ if [[ $RC -eq 2 && "$OUT" == *"would create .agents/hooks.json"* && ! -e "$REPO/
     pass "--dry-run previews .agents/hooks.json even when guard-agy-bridge.sh is not yet installed"
 else fail "rc=$RC out=$OUT"; fi
 
+# No installed .loom/hooks/: the hooks walk installs nothing, so the preview
+# must not claim drift that no apply can clear.
+mv "$REPO/.loom/hooks" "$WORKDIR/hooks-stash"
+OUT="$(cd "$REPO" && LOOM_DAEMON_BIN="$FAKE" bash "$RESYNC" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 0 && "$OUT" != *".agents/hooks.json"* ]]; then
+    pass "--dry-run without .loom/hooks/ reports no .agents/hooks.json drift (exit 0)"
+else fail "rc=$RC out=$OUT"; fi
+run
+OUT="$(cd "$REPO" && LOOM_DAEMON_BIN="$FAKE" bash "$RESYNC" --dry-run 2>&1)"; RC=$?
+if [[ ! -e "$REPO/.agents/hooks.json" && $RC -eq 0 ]]; then
+    pass "apply agrees with the dry run: no .agents/hooks.json, still exit 0"
+else fail "rc=$RC out=$OUT"; fi
+mv "$WORKDIR/hooks-stash" "$REPO/.loom/hooks"
+
 printf '#!/usr/bin/env bash\n' > "$REPO/.loom/hooks/guard-agy-bridge.sh"
 chmod +x "$REPO/.loom/hooks/guard-agy-bridge.sh"
 mkdir -p "$REPO/.agents"

@@ -3959,8 +3959,16 @@ ensure_agents_hooks_json() {
     local hooks_dir="$WRITE_ROOT/.agents"
     local hooks_json="$hooks_dir/hooks.json"
     if [[ ! -f "$bridge" ]]; then
-        [[ "$DRY_RUN" -eq 1 && -f "$src_bridge" && ! -L "$WRITE_ROOT/.loom/hooks" && ! -L "$bridge" ]] \
-            && ! is_ignored "$bridge_rel" || return 0
+        # Preview only what the hooks walk will really install: it needs the
+        # shipped source, a real (non-linked) installed hooks dir, and an
+        # unpinned bridge. Without the directory the walk installs nothing.
+        if [[ "$DRY_RUN" -eq 1 && -f "$src_bridge" && -d "$WRITE_ROOT/.loom/hooks" \
+            && ! -L "$WRITE_ROOT/.loom/hooks" && ! -L "$bridge" ]] \
+            && ! is_ignored "$bridge_rel"; then
+            :
+        else
+            return 0
+        fi
     fi
     command -v jq >/dev/null 2>&1 || return 0
     is_ignored ".agents/hooks.json" && return 0
