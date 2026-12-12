@@ -308,11 +308,15 @@ fn lock_path(root: &Path, provider: &str) -> PathBuf {
 }
 
 mod backoff;
-pub(super) use backoff::recover_at_proxy;
+#[cfg(test)]
+pub(crate) use backoff::observe_zai;
+pub(super) use backoff::{apply_proxy_response, replay_proxy_responses, AppliedProxyResponse};
 pub(crate) use backoff::{
-    observe_zai, observe_zai_launch, try_observe_zai_launch, LaunchSource, RefusalObservation,
-    ZaiObservation, ZaiResponse,
+    observe_zai_launch, stage_proxy_response, try_observe_zai_launch, LaunchSource,
+    RefusalObservation, ZaiObservation, ZaiResponse,
 };
+#[cfg(test)]
+pub(in crate::api_keys_pool) use store::BACKOFF_FILE;
 
 fn releases_path(root: &Path, provider: &str) -> PathBuf {
     provider_dir(root, provider).join(RELEASES_FILE)
@@ -333,106 +337,111 @@ fn releases_path(root: &Path, provider: &str) -> PathBuf {
 /// The message names the path and the *shape* of the failure only — `reason`
 /// is free text, and a parse error's own rendering can quote file contents.
 pub fn read_marks(root: &Path, provider: &str) -> Result<Vec<BadMark>, String> {
-    let mut marks: Vec<BadMark> = read_records(root, provider)?;
     if provider == "zai" {
-        marks.retain(|mark| !history_only(mark));
+        return store::read_zai_marks(root);
     }
-    Ok(marks)
+    Ok(read_json(&marks_path(root, provider), "bad-marks file")?.unwrap_or_default())
 }
 
-fn read_records<T: serde::de::DeserializeOwned>(
-    root: &Path,
-    provider: &str,
-) -> Result<Vec<T>, String> {
-    let path = marks_path(root, provider);
-    let body = match std::fs::read(&path) {
-        Ok(body) => body,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("cannot read {} ({:?})", path.display(), e.kind())),
-    };
-    serde_json::from_slice(&body).map_err(|e| {
-        format!(
-            "{} is not a valid bad-marks file ({:?} error at line {}, column {}); exhaustion \
-             state for provider {provider:?} is unknown. Repair the JSON, or delete the file \
-             to discard every mark for this provider",
-            path.display(),
-            e.classify(),
-            e.line(),
-            e.column()
-        )
-    })
+mod store;
+use store::MarksStore;
+
+/// One scope's change, used to replace a projection without overwriting
+/// an intervening edit by an operator or an older daemon.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Change {
+    before: Option<BadMark>,
+    after: Option<BadMark>,
 }
 
-// A released daemon reads Vec<BadMark> and ignores unknown fields. Attach
-// history to one real mark per account; when success clears its last mark,
-// an already-expired row carries the history without withholding the key.
-const HISTORY_REASON: &str = "Z.ai refusal history";
-
-fn history_only(mark: &BadMark) -> bool {
-    mark.resets_at == Some(0) && mark.marked_at == 0 && mark.reason == HISTORY_REASON
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Row {
-    #[serde(flatten)]
-    mark: BadMark,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    backoff: Option<backoff::Streak>,
-}
-
-struct MarksStore {
-    marks: Vec<BadMark>,
-    accounts: std::collections::BTreeMap<String, backoff::Streak>,
-}
-
-impl MarksStore {
-    fn read(root: &Path, provider: &str) -> Result<Self, String> {
-        if provider != "zai" {
-            return Ok(Self {
-                marks: read_records(root, provider)?,
-                accounts: Default::default(),
-            });
-        }
-        let mut marks = Vec::new();
-        let mut accounts = std::collections::BTreeMap::new();
-        for Row { mark, backoff } in read_records(root, "zai")? {
-            if let Some(streak) = backoff {
-                accounts.insert(mark.name.clone(), streak);
-            }
-            if !history_only(&mark) {
-                marks.push(mark);
-            }
-        }
-        Ok(Self { marks, accounts })
+impl Change {
+    fn mark(&self) -> Option<&BadMark> {
+        self.after.as_ref().or(self.before.as_ref())
     }
 
-    fn save(self, root: &Path, provider: &str) -> Result<(), String> {
-        if self.accounts.is_empty() {
-            return write_records(root, provider, &self.marks);
+    fn class(&self) -> Option<&str> {
+        self.mark().and_then(|m| m.model_class.as_deref())
+    }
+
+    fn restore(&self, marks: &mut Vec<BadMark>, name: &str) -> bool {
+        self.replace(marks, name, &self.after, &self.before)
+    }
+
+    fn install(&self, marks: &mut Vec<BadMark>) -> bool {
+        self.mark()
+            .is_some_and(|m| self.replace(marks, &m.name, &self.before, &self.after))
+    }
+
+    fn replace(
+        &self,
+        marks: &mut Vec<BadMark>,
+        name: &str,
+        expected: &Option<BadMark>,
+        replacement: &Option<BadMark>,
+    ) -> bool {
+        let index = marks
+            .iter()
+            .position(|mark| mark.name == name && mark.model_class.as_deref() == self.class());
+        if index.map(|i| &marks[i]) != expected.as_ref() {
+            return false;
         }
-        let mut accounts = self.accounts;
-        let mut rows: Vec<Row> = self
-            .marks
-            .into_iter()
-            .map(|mark| Row {
-                backoff: accounts.remove(&mark.name),
-                mark,
+        match (index, replacement) {
+            (Some(i), Some(mark)) => marks[i] = mark.clone(),
+            (Some(i), None) => {
+                marks.remove(i);
+            }
+            (None, Some(mark)) => marks.push(mark.clone()),
+            (None, None) => return false,
+        }
+        true
+    }
+}
+
+fn changes(before: &[BadMark], after: &[BadMark]) -> Vec<Change> {
+    let scope = |mark: &BadMark| (mark.name.clone(), mark.model_class.clone());
+    let before: std::collections::BTreeMap<_, _> =
+        before.iter().map(|mark| (scope(mark), mark)).collect();
+    let after: std::collections::BTreeMap<_, _> =
+        after.iter().map(|mark| (scope(mark), mark)).collect();
+    let scopes: std::collections::BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    scopes
+        .into_iter()
+        .filter_map(|scope| {
+            let before = before.get(scope).copied();
+            let after = after.get(scope).copied();
+            (before != after).then(|| Change {
+                before: before.cloned(),
+                after: after.cloned(),
             })
-            .collect();
-        rows.extend(accounts.into_iter().map(|(name, streak)| Row {
-            mark: BadMark {
-                name,
-                reason: HISTORY_REASON.to_owned(),
-                marked_at: 0,
-                resets_at: Some(0),
-                model_class: None,
-                observed_at: None,
-                operator: None,
-            },
-            backoff: Some(streak),
-        }));
-        write_records(root, "zai", &rows)
+        })
+        .collect()
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path, kind: &str) -> Result<Option<T>, String> {
+    let Some(body) = read_state_file(path)? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(|e| invalid_state(path, kind, e))
+}
+
+fn read_state_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(body) => Ok(Some(body)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {} ({:?})", path.display(), e.kind())),
     }
+}
+
+fn invalid_state(path: &Path, kind: &str, e: serde_json::Error) -> String {
+    format!(
+        "{} is not a valid {kind} ({:?} error at line {}, column {}); repair the JSON",
+        path.display(),
+        e.classify(),
+        e.line(),
+        e.column()
+    )
 }
 
 fn write_records<T: serde::Serialize>(
@@ -477,6 +486,14 @@ pub fn read_releases(root: &Path, provider: &str) -> Result<Vec<Release>, String
             e.column()
         )
     })
+}
+
+pub(super) fn selection_releases(root: &Path, provider: &str) -> Result<Vec<Release>, String> {
+    let mut releases = read_releases(root, provider)?;
+    if provider == "zai" {
+        releases.extend(store::recovery_releases(root)?);
+    }
+    Ok(releases)
 }
 
 fn write_releases(root: &Path, provider: &str, releases: &[Release]) -> Result<(), String> {
@@ -826,7 +843,10 @@ fn update_mark(
                 }
             };
             if covers_deadline {
-                if existing.observed_at.is_some_and(|previous| previous < seen) {
+                let keeps_same_deadline = existing.resets_at == mark.resets_at;
+                if (matches!(evidence, Evidence::PossiblyRepeated) || keeps_same_deadline)
+                    && existing.observed_at.is_some_and(|previous| previous < seen)
+                {
                     existing.observed_at = Some(seen);
                     return MarkWrite::Written(existing.clone());
                 }
@@ -834,7 +854,9 @@ fn update_mark(
             }
             // Delayed evidence can extend the deadline without moving the
             // observation back past a success that preceded a newer refusal.
-            mark.observed_at = Some(existing.observed_at.unwrap_or(seen).max(seen));
+            if matches!(evidence, Evidence::PossiblyRepeated) {
+                mark.observed_at = Some(existing.observed_at.unwrap_or(seen).max(seen));
+            }
             // A recovery must restore any operator hold displaced by the automatic mark.
             mark.operator = if existing.observed_at.is_none() {
                 Some(Box::new(existing.clone()))

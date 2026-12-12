@@ -444,6 +444,7 @@ fn ingest_with_site(
         // The final diagnosis determines the feedback. Each distinct
         // provider response contributes its own evidence to the key.
         let result = resolve(&record).and_then(|site| {
+            super::fleet::replay_zai_proxy_responses(&site);
             bad_marks::check_zai_registration(&site.root, account, record.generation)?;
             if !record.credential_proxied
                 && proxy_at.is_none()

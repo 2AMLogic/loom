@@ -195,6 +195,9 @@ pub fn select_api_key_in(
     rng: Option<&mut Rng>,
 ) -> Result<SelectedApiKey, EmptyApiKeyPoolError> {
     let root = &site.root;
+    if provider == "zai" {
+        super::fleet::replay_zai_proxy_responses(site);
+    }
     let unreadable = |e: PoolReadError| EmptyApiKeyPoolError(e.to_string());
     // Tier 0's cap is whichever source declares it — the host's
     // `.limits.json` or the workspace's `runtimes.apiKeyLimits` block
@@ -347,7 +350,7 @@ fn hold_for_fleet(
     }
     // A releases file that cannot be read frees nothing: every fleet failure
     // then holds, which is the direction that only ever withholds.
-    let releases = match super::bad_marks::read_releases(&site.root, provider) {
+    let releases = match super::bad_marks::selection_releases(&site.root, provider) {
         Ok(releases) => releases,
         Err(error) => {
             log::warn!(

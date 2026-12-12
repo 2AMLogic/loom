@@ -1127,16 +1127,16 @@ fn zai_cursor_survives_a_retained_log_and_is_collected_after_rotation() {
     std::fs::write(&file, zai_launch("third", "opencode", refusal)).unwrap();
     let third = ingest().unwrap();
     assert!((96..=144).contains(&(third.resets_at.unwrap() - bad_marks::epoch_now())));
-    let saved: Vec<serde_json::Value> = serde_json::from_slice(
+    let saved: serde_json::Value = serde_json::from_slice(
         &std::fs::read(
             pool_root(tmp.path())
                 .join("zai")
-                .join(bad_marks::BAD_MARKS_FILE),
+                .join(bad_marks::BACKOFF_FILE),
         )
         .unwrap(),
     )
     .unwrap();
-    let cursors = saved[0]["backoff"]["launches"].as_object().unwrap();
+    let cursors = saved["accounts"]["alpha"]["launches"].as_object().unwrap();
     #[cfg(unix)] // Inode identity distinguishes the replacement at the same path.
     assert!(!cursors.contains_key("first"));
     assert!(cursors.contains_key("second"));
@@ -1159,11 +1159,83 @@ fn zai_backoff_state_keeps_marks_file_a_bare_array() {
     let body = std::fs::read_to_string(dir.join(bad_marks::BAD_MARKS_FILE)).unwrap();
     let legacy: Vec<serde_json::Value> = serde_json::from_str(&body).expect("bare array");
     assert_eq!(legacy.len(), 1, "{body}");
-    assert!(legacy[0]["backoff"].is_object());
+    assert!(legacy[0].get("backoff").is_none());
     let old_marks: Vec<BadMark> = serde_json::from_str(&body).unwrap();
     assert!(old_marks[0].is_active_at(T0));
     assert!(!old_marks[0].is_active_at(T0 + 37));
     assert_eq!(bad_marks::read_marks(&root, "zai").unwrap().len(), 1);
+}
+
+#[test]
+fn zai_log_replay_survives_a_legacy_writer_replacing_the_marks_array() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
+    let file = root.join("zai").join(bad_marks::BAD_MARKS_FILE);
+    std::fs::write(&file, r#"{"marks":[],"backoff":{}}"#).unwrap();
+    assert!(bad_marks::read_marks(&root, "zai").unwrap().is_empty());
+
+    let log = zai_launch("directed", "opencode", "Error: rate limit reached\nRetry-After: 1800");
+    let replay = || {
+        ingest_launch_log(tmp.path(), &log, "", Some(1))
+            .unwrap()
+            .mark
+    };
+    assert_eq!(replay().unwrap().resets_at, Some(T0 + 1800));
+    clock.set(T0 + 1801);
+    assert!(replay().is_none());
+
+    // An older mark-bad writer reads and serializes only Vec<BadMark> and
+    // modifies beta. No custom fields from the previous array survive.
+    let mut legacy: Vec<BadMark> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    legacy.push(BadMark {
+        name: "beta".into(),
+        reason: "operator hold".into(),
+        marked_at: T0 + 1801,
+        resets_at: None,
+        model_class: None,
+        observed_at: None,
+        operator: None,
+    });
+    std::fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(replay().is_none(), "the identical log cannot restart its hold");
+    assert!(bad_marks::active_mark(&root, "zai", "beta", T0 + 1801)
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn damaged_history_on_beta_does_not_stop_ingest_on_alpha() {
+    let _clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
+    let dir = root.join("zai");
+    std::fs::write(
+        dir.join(bad_marks::BAD_MARKS_FILE),
+        r#"[{"name":"beta","reason":"expired","markedAt":1,"resetsAt":2,"backoff":{}}]"#,
+    )
+    .unwrap();
+    let log = zai_launch("first", "opencode", "Error: rate limit reached\nRetry-After: 1800");
+    assert_eq!(
+        ingest_launch_log(tmp.path(), &log, "", Some(1))
+            .unwrap()
+            .mark
+            .unwrap()
+            .resets_at,
+        Some(T0 + 1800),
+    );
+    std::fs::write(dir.join(bad_marks::BACKOFF_FILE), r#"{"accounts":{"beta":{}}}"#).unwrap();
+    let log = zai_launch("second", "opencode", "Error: rate limit reached\nRetry-After: 3600");
+    assert_eq!(
+        ingest_launch_log(tmp.path(), &log, "", Some(1))
+            .unwrap()
+            .mark
+            .unwrap()
+            .resets_at,
+        Some(T0 + 3600),
+    );
 }
 
 fn launch_with_generation(log: &str, generation: uuid::Uuid) -> String {

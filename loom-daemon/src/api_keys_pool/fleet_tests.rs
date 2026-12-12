@@ -459,6 +459,41 @@ fn a_later_success_on_the_originating_host_releases_its_mark_and_the_fleets_hold
     assert_eq!(captain.reports().len(), 2);
 }
 
+#[test]
+fn unproxied_success_releases_an_acknowledged_refusal_for_the_originating_host() {
+    let captain = TestCaptain::start();
+    let a = Host::fleet(&captain, A, &["alpha", "beta"]);
+    let clock = pin(&captain, T0);
+    let refusal = format!("{RATE_LIMIT}\nRetry-After: 1800");
+    assert_eq!(
+        ingest(&a, "alpha", CLASS, &refusal, Some(T0))
+            .unwrap()
+            .mark
+            .unwrap()
+            .resets_at,
+        Some(T0 + 1800),
+    );
+    captain.reported(1);
+    assert_eq!(a.chosen(Some(CLASS)), "beta");
+
+    clock.set(T0 + 5);
+    captain.set(T0 + 5);
+    let success = json!({
+        "type":"text",
+        "timestamp": (T0 + 5) * 1000,
+        "part":{"type":"text", "messageID":"msg-success", "text":"ready"}
+    });
+    let _ = ingest_launch_log_in(
+        &a.site,
+        &launch_log("alpha", CLASS, &success.to_string(), T0 + 5),
+        ANCHOR,
+        Some(0),
+        None,
+    );
+    assert!(a.active("alpha", Some(CLASS)).is_none());
+    assert_eq!(a.chosen(Some(CLASS)), "alpha");
+}
+
 /// An unrelated success, a generic role exit or a request on a different
 /// account cannot prove recovery.
 #[test]

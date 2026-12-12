@@ -506,17 +506,57 @@ pub fn recovered(
     Ok(report_recovery(site, provider, account, model_class, observed_at, outcome))
 }
 
-pub(crate) fn recovered_zai_response(
+pub(crate) fn flush_zai_proxy_response(site: &Site, id: uuid::Uuid) -> Result<(), String> {
+    if let Some(observation) = bad_marks::apply_proxy_response(&site.root, id)? {
+        report_zai_proxy_response(site, observation, Delivery::Awaited);
+    }
+    Ok(())
+}
+
+pub(super) fn replay_zai_proxy_responses(site: &Site) {
+    match bad_marks::replay_proxy_responses(&site.root) {
+        Ok(responses) => {
+            for observation in responses {
+                report_zai_proxy_response(site, observation, Delivery::Detached);
+            }
+        }
+        Err(error) => log::warn!("api-keys pool: could not replay Z.ai proxy responses: {error}"),
+    }
+}
+
+fn report_zai_proxy_response(
     site: &Site,
-    account: &str,
-    model: &str,
-    at_ms: u64,
-    generation: uuid::Uuid,
-) -> Result<ReleaseOutcome, String> {
-    let class = bad_marks::normalize_model_class(model);
-    let outcome =
-        bad_marks::recover_at_proxy(&site.root, account, generation, class.as_deref(), at_ms)?;
-    Ok(report_recovery(site, "zai", account, class.as_deref(), at_ms / 1000, outcome))
+    observation: bad_marks::AppliedProxyResponse,
+    delivery: Delivery,
+) {
+    // Replaying from another workspace may use the same shared pool but a
+    // different captain. Keep publication tied to the originating launch.
+    let origin;
+    let site = if site.workspace == observation.workspace {
+        site
+    } else {
+        origin = Site {
+            link: Link::for_root(&observation.workspace, &site.root),
+            workspace: observation.workspace,
+            root: site.root.clone(),
+        };
+        &origin
+    };
+    if let Some((observed_at, outcome)) = observation.recovery {
+        report_recovery(
+            site,
+            "zai",
+            &observation.account,
+            observation.class.as_deref(),
+            observed_at,
+            outcome,
+        );
+    }
+    for (kind, write) in observation.writes {
+        if let bad_marks::MarkWrite::Written(mark) = write {
+            publish_mark(site, "zai", &mark, kind, delivery);
+        }
+    }
 }
 
 fn report_recovery(

@@ -464,6 +464,13 @@ async fn forward(
                 observe::Tap::new(started, false).finish(status.as_u16(), Some(&error_body));
             (context, observation)
         });
+        let pending_zai = match (record.provider.as_str(), classification, model.as_deref()) {
+            ("zai", Some(kind), Some(model)) => {
+                stage_zai_response(record, model, response_at_ms, Some((kind, reset_text.clone())))
+                    .await
+            }
+            _ => None,
+        };
         // Reply first, mark second: the harness gets its 429 without waiting
         // on the pool's `mkdir` lock, and a client that already hung up still
         // gets its account marked.
@@ -482,13 +489,19 @@ async fn forward(
         if let Some((context, observation)) = &error_observation {
             observe::publish(context, &record.provider, &record.launch_id, observation);
         }
-        if let (Some(classification), Some(model)) = (classification, model) {
+        if record.provider == "zai" {
+            flush_zai_response(record, pending_zai).await;
+        } else if let (Some(classification), Some(model)) = (classification, model) {
             bad_mark_at_proxy(record.clone(), classification, reset_text, response_at_ms, &model)
                 .await;
         }
         return replied;
     }
 
+    let pending_zai = match (record.provider.as_str(), model.as_deref()) {
+        ("zai", Some(model)) => stage_zai_response(record, model, response_at_ms, None).await,
+        _ => None,
+    };
     // Passive tee (#11300): fed the same chunks the relay writes, never
     // consulted by it.
     let mut tap = record.observe().map(|_| {
@@ -546,7 +559,9 @@ async fn forward(
     // byte the harness sees. This runs whether or not the client is still
     // connected, so a harness that exits on this response still has its
     // success weighed.
-    if let Some(model) = model {
+    if record.provider == "zai" {
+        flush_zai_response(record, pending_zai).await;
+    } else if let Some(model) = model {
         recover_at_proxy(record.clone(), model, response_at_ms).await;
     }
     streamed
@@ -712,7 +727,7 @@ async fn bad_mark_at_proxy(
     model: &str,
 ) {
     let observed_at = response_at_ms / 1000;
-    use crate::api_keys_pool::{reset, MarkWrite};
+    use crate::api_keys_pool::MarkWrite;
     let (Some(site), Some(account)) =
         (record.site().cloned(), record.pool_account().map(str::to_string))
     else {
@@ -728,69 +743,33 @@ async fn bad_mark_at_proxy(
         classify::mark_scope_class(classification, &reset_text, Some(model)).map(str::to_string);
     let outcome = tokio::task::spawn_blocking(move || -> Result<(), String> {
         let provider = &record.provider;
-        // The window is read from the host's limits file merged with the
-        // launch's workspace config (#14932). Resolved here on the blocking
-        // thread, since reading every config tier can shell out to git.
-        let window = if classification == Classification::Exhausted {
-            let configured =
-                crate::api_keys_pool::limits::ConfiguredLimits::from_workspace(&site.workspace);
-            reset::configured_window(&site.root, provider, &account, &configured)
-        } else {
-            None
-        };
         let Some((cooldown, source)) =
-            reset::resolve_cooldown(classification, &reset_text, observed_at, window)
+            proxy_cooldown(&site, provider, &account, classification, &reset_text, observed_at)
         else {
             return Ok(());
         };
         record.note_bad_mark(model_class.as_deref(), observed_at);
-        // The deadline is measured from the answer, as the log ingest's is.
-        let writes = if provider == "zai" {
-            let response = if source.uses_zai_backoff(provider, classification) {
-                bad_marks::ZaiResponse::Refusal {
-                    at_ms: response_at_ms,
-                }
-            } else {
-                bad_marks::ZaiResponse::Hold {
-                    at_ms: response_at_ms,
-                    until: observed_at.saturating_add(cooldown),
-                    kind: classification,
-                    source,
-                }
-            };
-            bad_marks::observe_zai(
-                &site.root,
-                &account,
-                record.pool_generation,
-                model_class.as_deref(),
-                response,
-            )?
-        } else {
-            let written = bad_marks::escalate_bad_until_for_class(
-                &site.root,
-                provider,
-                &account,
-                &format!(
-                    "{} (classified at the egress proxy; {})",
-                    classification.label(),
-                    source.label()
-                ),
-                observed_at.saturating_add(cooldown),
-                model_class.as_deref(),
-                observed_at,
-            )?;
-            vec![(classification, written)]
-        };
+        let written = bad_marks::escalate_bad_until_for_class(
+            &site.root,
+            provider,
+            &account,
+            &format!(
+                "{} (classified at the egress proxy; {})",
+                classification.label(),
+                source.label()
+            ),
+            observed_at.saturating_add(cooldown),
+            model_class.as_deref(),
+            observed_at,
+        )?;
         let launch_id = &record.launch_id;
-        for (class, write) in writes {
-            match write {
-                MarkWrite::Written(mark) => {
-                    log::warn!("egress-proxy: bad-marked {provider}/{account} as {} launch={launch_id}", class.label());
-                    fleet::publish_mark(&site, provider, &mark, class, Delivery::Awaited);
-                }
-                MarkWrite::AlreadyCovered(_) => log::info!("egress-proxy: {provider}/{account} already bad-marked at least as long as {} — not re-marked launch={launch_id}", class.label()),
-                MarkWrite::Superseded(release) => log::info!("egress-proxy: {provider}/{account} was released at {} after this {} answer ({observed_at}) — not re-marked launch={launch_id}", release.released_at, class.label()),
+        match written {
+            MarkWrite::Written(mark) => {
+                log::warn!("egress-proxy: bad-marked {provider}/{account} as {} launch={launch_id}", classification.label());
+                fleet::publish_mark(&site, provider, &mark, classification, Delivery::Awaited);
             }
+            MarkWrite::AlreadyCovered(_) => log::info!("egress-proxy: {provider}/{account} already bad-marked at least as long as {} — not re-marked launch={launch_id}", classification.label()),
+            MarkWrite::Superseded(release) => log::info!("egress-proxy: {provider}/{account} was released at {} after this {} answer ({observed_at}) — not re-marked launch={launch_id}", release.released_at, classification.label()),
         }
         Ok(())
     })
@@ -822,17 +801,7 @@ async fn recover_at_proxy(record: Record, model: String, response_at_ms: u64) {
     let launch_id = record.launch_id.clone();
     let (marked, key) = (provider.clone(), account.clone());
     let outcome = tokio::task::spawn_blocking(move || {
-        if marked == "zai" {
-            fleet::recovered_zai_response(
-                &site,
-                &key,
-                &model,
-                response_at_ms,
-                record.pool_generation,
-            )
-        } else {
-            fleet::recovered(&site, &marked, &key, Some(&model), response_at_ms / 1000)
-        }
+        fleet::recovered(&site, &marked, &key, Some(&model), response_at_ms / 1000)
     })
     .await;
     match outcome {
@@ -845,6 +814,104 @@ async fn recover_at_proxy(record: Record, model: String, response_at_ms: u64) {
         }
         Err(error) => {
             log::warn!("egress-proxy: release task failed launch={launch_id}: {error}");
+        }
+    }
+}
+
+fn proxy_cooldown(
+    site: &fleet::Site,
+    provider: &str,
+    account: &str,
+    classification: Classification,
+    evidence: &str,
+    observed_at: u64,
+) -> Option<(u64, crate::api_keys_pool::reset::CooldownSource)> {
+    use crate::api_keys_pool::{limits::ConfiguredLimits, reset};
+    // Resolving configured limits can shell out to git. Call this on a
+    // blocking thread and only for exhausted (rather than rate-limited) keys.
+    let window = if classification == Classification::Exhausted {
+        let configured = ConfiguredLimits::from_workspace(&site.workspace);
+        reset::configured_window(&site.root, provider, account, &configured)
+    } else {
+        None
+    };
+    reset::resolve_cooldown(classification, evidence, observed_at, window)
+}
+
+/// Put the resolved response on disk before a client can see it and exit.
+/// The staging write is independent of the contended pool lock.
+async fn stage_zai_response(
+    record: &Record,
+    model: &str,
+    at_ms: u64,
+    failure: Option<(Classification, String)>,
+) -> Option<uuid::Uuid> {
+    let (Some(site), Some(account)) =
+        (record.site().cloned(), record.pool_account().map(str::to_owned))
+    else {
+        return None;
+    };
+    let model = model.to_owned();
+    let record = record.clone();
+    let launch_id = record.launch_id.clone();
+    match tokio::task::spawn_blocking(move || {
+        let (class, response) = match failure {
+            Some((kind, evidence)) => {
+                let at = at_ms / 1000;
+                let Some((delay, source)) =
+                    proxy_cooldown(&site, "zai", &account, kind, &evidence, at)
+                else {
+                    return Ok(None);
+                };
+                let class = classify::mark_scope_class(kind, &evidence, Some(&model));
+                record.note_bad_mark(class, at);
+                let response = if source.uses_zai_backoff("zai", kind) {
+                    bad_marks::ZaiResponse::Refusal { at_ms }
+                } else {
+                    bad_marks::ZaiResponse::Hold {
+                        at_ms,
+                        until: at.saturating_add(delay),
+                        kind,
+                        source,
+                    }
+                };
+                (class, response)
+            }
+            None => (Some(model.as_str()), bad_marks::ZaiResponse::Success { at_ms }),
+        };
+        bad_marks::stage_proxy_response(&site, &account, record.pool_generation, class, response)
+            .map(Some)
+    })
+    .await
+    {
+        Ok(Ok(id)) => id,
+        Ok(Err(error)) => {
+            log::warn!(
+                "egress-proxy: could not stage Z.ai response for launch={launch_id}: {error}"
+            );
+            None
+        }
+        Err(error) => {
+            log::warn!(
+                "egress-proxy: Z.ai response staging task failed launch={launch_id}: {error}"
+            );
+            None
+        }
+    }
+}
+
+async fn flush_zai_response(record: &Record, id: Option<uuid::Uuid>) {
+    let (Some(site), Some(id)) = (record.site().cloned(), id) else {
+        return;
+    };
+    let launch_id = &record.launch_id;
+    match tokio::task::spawn_blocking(move || fleet::flush_zai_proxy_response(&site, id)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log::warn!(
+            "egress-proxy: Z.ai response will be replayed for launch={launch_id}: {error}"
+        ),
+        Err(error) => {
+            log::warn!("egress-proxy: Z.ai response task failed launch={launch_id}: {error}")
         }
     }
 }

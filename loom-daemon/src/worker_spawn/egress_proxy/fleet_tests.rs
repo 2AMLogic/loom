@@ -575,7 +575,7 @@ async fn a_proxy_success_prevents_delayed_refusals_from_restoring_its_model_hold
     wait_for(|| {
         site.root
             .join(PROVIDER)
-            .join(bad_marks::BAD_MARKS_FILE)
+            .join(".bad_accounts.backoff.json")
             .is_file()
             .then_some(())
     })
@@ -751,8 +751,18 @@ async fn a_contended_pool_forwards_the_refusal_and_replays_it_once() {
         .await
         .expect("the pool lock must not delay the provider response");
     assert!(reply.starts_with("HTTP/1.1 429") && reply.contains(RATE_LIMITED), "{reply}");
+    assert_eq!(
+        std::fs::read_dir(site.root.join(PROVIDER).join(".proxy-responses"))
+            .unwrap()
+            .count(),
+        1,
+        "the response survives the launcher before the pool writer can take the lock",
+    );
     let replied_at = now();
-    past(replied_at).await;
+    // Past the live writer's five-second timeout. Exit replay is now the
+    // only path that can apply the original response.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(captain.reports().is_empty());
     std::fs::remove_dir(lock).unwrap();
     let log = format!("# LOOM_LAUNCH {{\"credentialSource\":\"pool\",\"credentialProvider\":\"zai\",\"credentialAccount\":\"alpha\",\"credentialProxied\":true,\"model\":\"{CLASS}\",\"runtime\":\"opencode\"}}\n{RATE_LIMITED}");
     let replay = || {
@@ -761,8 +771,8 @@ async fn a_contended_pool_forwards_the_refusal_and_replays_it_once() {
             .mark
             .unwrap()
     };
-    captain.reported(1);
     let first = replay();
+    captain.reported(1);
     assert!((started..=replied_at).contains(&first.observed_at.unwrap()), "{first:?}");
     assert!((24..=36).contains(&(first.resets_at.unwrap() - first.observed_at.unwrap())));
     assert_eq!(chosen(&site, Some(CLASS)), "beta");
