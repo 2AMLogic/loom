@@ -669,6 +669,7 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
                 | PassReason::AuthorGateHeld
                 | PassReason::Conflicting
                 | PassReason::Stacked
+                | PassReason::OrphanStackMarkersUnknown
                 | PassReason::OperatorLinkUnverified
                 | PassReason::QueueMembershipUnknown,
             ) => &mut report.skipped_noop_cooldown,

@@ -37,6 +37,8 @@ pub mod classify;
 pub mod ratification;
 pub mod review_thrash;
 
+use chrono::{DateTime, FixedOffset, Utc};
+
 /// The merge-risk hold notice's first line.
 pub const MERGE_RISK_HOLD_MARKER: &str = "<!-- champion:merge-risk-hold -->";
 /// The reversal block a merge after a merge-risk hold carries.
@@ -538,25 +540,47 @@ pub fn doctor_may_work_bounded<L: AsRef<str>, C: AsRef<str>>(
     body: Option<&str>,
     thrash_heads: usize,
 ) -> bool {
+    doctor_may_work_since_release(labels, trusted, body, thrash_heads, None)
+}
+
+pub(crate) fn doctor_may_work_since_release<L: AsRef<str>, C: AsRef<str>>(
+    labels: &[L],
+    trusted: &[C],
+    body: Option<&str>,
+    thrash_heads: usize,
+    released_at: Option<DateTime<Utc>>,
+) -> bool {
     doctor_shape(labels)
         && standing_hold(trusted).is_some()
         && !doctor_stopped(trusted, thrash_heads)
-        && !body.is_some_and(superseding_park)
+        && !body.is_some_and(|b| superseding_park_since(b, released_at))
 }
 
 /// Whether one park record is a Champion hold's own reason-only record.
 fn is_hold_record(r: &crate::park_record::ParkRecord) -> bool {
-    r.blocker.is_none()
-        && r.reason.as_deref().is_some_and(|x| {
-            x == MERGE_RISK_HOLD_REASON
-                || x == CRITICAL_FILE_HOLD_REASON
-                || x == ratification::HOLD_REASON
-        })
+    r.blocker.is_none() && r.reason.as_deref().is_some_and(is_hold_reason)
 }
 
-fn dated(r: &crate::park_record::ParkRecord) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+pub(crate) fn is_hold_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        MERGE_RISK_HOLD_REASON | CRITICAL_FILE_HOLD_REASON | ratification::HOLD_REASON
+    )
+}
+
+fn dated(r: &crate::park_record::ParkRecord) -> Option<DateTime<FixedOffset>> {
     r.at.as_deref()
-        .and_then(|a| chrono::DateTime::parse_from_rfc3339(a.trim()).ok())
+        .and_then(|a| DateTime::parse_from_rfc3339(a.trim()).ok())
+}
+
+/// Champion posts a critical-file release acknowledgement after observing the
+/// operator remove the shared blocked label. A new hold notice alone, or the
+/// end of a hold that may leave the label applied, cannot retire a human park.
+pub(crate) fn blocked_release_at(trusted: &[serde_json::Value]) -> Option<DateTime<Utc>> {
+    let release = trusted.iter().rfind(|c| {
+        c["body"].as_str().and_then(|b| b.lines().next()) == Some(CRITICAL_FILE_RELEASED_MARKER)
+    })?;
+    crate::comment_trust::records::created_at(release)
 }
 
 /// Whether `body` carries a park record that supersedes the Champion hold in
@@ -575,8 +599,14 @@ fn dated(r: &crate::park_record::ParkRecord) -> Option<chrono::DateTime<chrono::
 /// read.
 #[must_use]
 pub fn superseding_park(body: &str) -> bool {
+    superseding_park_since(body, None)
+}
+
+/// Ignore parks known to predate removal of the blocked label. Re-arming
+/// the same Champion reason can leave its original record in the PR body.
+pub(crate) fn superseding_park_since(body: &str, released_at: Option<DateTime<Utc>>) -> bool {
     let records = crate::park_record::parse(body);
-    let holds: Vec<(usize, Option<chrono::DateTime<chrono::FixedOffset>>)> = records
+    let holds: Vec<_> = records
         .iter()
         .enumerate()
         .filter(|(_, r)| is_hold_record(r))
@@ -590,7 +620,14 @@ pub fn superseding_park(body: &str) -> bool {
         if is_hold_record(r) || r.blocker.is_some() || r.transient.is_some() {
             return false;
         }
-        match (dated(r), hold_at) {
+        let park_at = dated(r);
+        if park_at
+            .zip(released_at)
+            .is_some_and(|(park, release)| park < release)
+        {
+            return false;
+        }
+        match (park_at, hold_at) {
             (Some(t), Some(h)) => t > h,
             _ => i > *hold_pos,
         }

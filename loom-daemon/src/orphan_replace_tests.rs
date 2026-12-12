@@ -27,6 +27,21 @@ fn the_replaced_marker_round_trips_and_the_newest_wins() {
 }
 
 #[test]
+fn quoted_or_malformed_replacement_markers_do_not_remove_an_original() {
+    let marker = replaced_marker(57);
+    for body in [
+        format!("The recipe writes `{marker}`."),
+        format!("> {marker}"),
+        format!("~~~\n{marker}\n~~~"),
+        format!("    {marker}"),
+        "<!-- loom:orphan-stack replaced by=57oops -->".to_string(),
+        "<!-- loom:orphan-stack replaced by=57".to_string(),
+    ] {
+        assert_eq!(replaced_by(std::slice::from_ref(&body)), None, "{body}");
+    }
+}
+
+#[test]
 fn the_replacement_branch_is_a_function_of_the_child_and_not_a_stack_parent() {
     assert_eq!(replacement_branch(12), "orphan-replace/pr-12");
     assert_eq!(replacement_branch(12), replacement_branch(12));
@@ -185,6 +200,7 @@ fn orphan<'a>(parent_head: &'a str, child_head: &'a str) -> Orphan<'a> {
         parent_head,
         child_pr: 2,
         child_head,
+        bases: None,
     }
 }
 
@@ -356,4 +372,14 @@ fn a_child_that_depends_on_the_rejected_parent_conflicts_and_nothing_is_pushed()
     assert!(!fx.origin_has_branch("orphan-replace/pr-2"));
     assert_eq!(fx.worktrees(), 1, "the scratch worktree is removed after a conflict");
     assert_eq!(fx.origin_rev(CHILD), b);
+}
+
+#[test]
+fn a_retargeted_child_is_refused_before_any_git_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let sha = "a".repeat(40);
+    let mut o = orphan(&sha, &sha);
+    o.bases = Some(("feature/new-parent", "feature/old-parent"));
+    let r = expect_refused(verify(dir.path(), &o));
+    assert_eq!(r.token(), "BASE_CHANGED");
 }

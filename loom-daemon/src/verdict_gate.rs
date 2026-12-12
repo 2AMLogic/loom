@@ -523,7 +523,7 @@ pub fn lease_start(pr_comments: &[Value]) -> Option<DateTime<Utc>> {
                 .and_then(Value::as_str)
                 .is_some_and(|b| b.contains("<!-- loom:pr-lease role=judge "))
         })
-        .filter_map(comment_time)
+        .filter_map(crate::comment_trust::records::created_at)
         .max()
 }
 
@@ -735,14 +735,6 @@ pub fn linked_targets(
     targets.into_iter().collect()
 }
 
-fn comment_time(c: &Value) -> Option<DateTime<Utc>> {
-    ["created_at", "createdAt"]
-        .iter()
-        .find_map(|k| c.get(*k).and_then(Value::as_str))
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.with_timezone(&Utc))
-}
-
 /// Comments the stale-read check must not count (#13134): the Judge's own
 /// notes and ones it was told to acknowledge. Neither excuses a body edit or
 /// an `--issue-body-sha` mismatch.
@@ -798,7 +790,7 @@ fn human_comment_after(
                 .is_some_and(|b| b.contains("<!-- loom:"))
         })
         .filter_map(|c| {
-            let at = comment_time(c).filter(|t| *t > started)?;
+            let at = crate::comment_trust::records::created_at(c).filter(|t| *t > started)?;
             let who = c
                 .pointer("/user/login")
                 .and_then(Value::as_str)

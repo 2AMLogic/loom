@@ -93,7 +93,7 @@ const SETTINGS_JSON_REL: &str = ".claude/settings.json";
 /// The `.agents`-relative path of Antigravity's repository hook config,
 /// provisioned with `"loom-guards"` pointing at `../.loom/hooks/guard-agy-bridge.sh`
 /// while preserving unrelated top-level keys (issue #17277).
-const AGENTS_HOOKS_JSON_REL: &str = ".agents/hooks.json";
+pub(super) const AGENTS_HOOKS_JSON_REL: &str = ".agents/hooks.json";
 
 /// Extract the inclusive `# BEGIN LOOM LABELS` … `# END LOOM LABELS` block from
 /// `content`, returning the byte range `[start, end)` that spans from the first
@@ -1594,7 +1594,7 @@ fn files_not_in(dir: &Path, other: &Path) -> Result<Vec<String>, String> {
 /// directory `<repo>/.agents/`, so `../.loom/hooks/guard-agy-bridge.sh`
 /// resolves to `<repo>/.loom/hooks/guard-agy-bridge.sh`. `PreToolUse` is
 /// matcher-grouped; `Stop` is a flat handler array per Antigravity's schema.
-fn canonical_agy_loom_guards_bundle() -> Value {
+pub(super) fn canonical_agy_loom_guards_bundle() -> Value {
     serde_json::json!({
         "PreToolUse": [
             {
@@ -1621,7 +1621,7 @@ fn canonical_agy_loom_guards_bundle() -> Value {
 ///
 /// Returns `None` if `"loom-guards"` already equals the canonical bundle (so
 /// repeat installs are no-ops) or if `existing` is not a JSON object.
-fn merge_agents_hooks_json(existing: &Value) -> Option<Value> {
+pub(super) fn merge_agents_hooks_json(existing: &Value) -> Option<Value> {
     let mut map = existing.as_object()?.clone();
     let bundle = canonical_agy_loom_guards_bundle();
     if map.get("loom-guards") == Some(&bundle) {
