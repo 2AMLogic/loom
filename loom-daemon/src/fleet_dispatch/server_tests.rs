@@ -2458,7 +2458,7 @@ fn replay_after_a_short_failure_expires_does_not_restore_a_long_failure() {
 
         wall.set(T0 + 5);
         assert_eq!(report(&s, A, &[exhausted]), (0, 1));
-        assert!(read(&s, B).is_empty());
+        assert!(read(&s, B).iter().all(|r| r["kind"] == "recovered"));
     }
 }
 
@@ -2568,7 +2568,9 @@ fn a_recovery_clears_a_failure_and_replays_and_empty_reports_change_nothing() {
     );
     assert_eq!(report(&s, B, &[]), (0, 0), "an empty report");
     let records = read(&s, B);
-    assert_eq!(records.len(), 1);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["kind"], "recovered");
+    assert_eq!(records[1]["observed_at"], T0 + 10);
     assert_eq!(records[0]["kind"], json!("exhausted"));
     assert_eq!(records[0]["resets_at"], json!(T0 + 500));
     assert_eq!(records[0]["reported_by"], json!(A));

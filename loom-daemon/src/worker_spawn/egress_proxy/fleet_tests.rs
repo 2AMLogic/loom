@@ -10,6 +10,7 @@
 //! outranks ([`past`]).
 
 use super::registry::{Record, Registry};
+use super::wait_for;
 use super::{server, HeaderStyle, Placeholder, Upstream};
 use crate::api_keys_pool::bad_marks;
 use crate::api_keys_pool::fleet::{Captain, Link, Site};
@@ -261,7 +262,9 @@ async fn a_refusal_the_proxy_marks_is_published_and_the_next_host_skips_the_key(
     assert_eq!(observation["kind"], "rate_limited");
     assert_eq!(observation["model_class"], CLASS);
     let observed_at = observation["observed_at"].as_u64().unwrap();
-    assert_eq!(observation["resets_at"], observed_at + 60);
+    let deadline = observation["resets_at"].as_u64().unwrap();
+    assert!((24..=36).contains(&(deadline - observed_at)), "{observation}");
+    assert_eq!(active(&a, "alpha", Some(CLASS)).unwrap().resets_at, Some(deadline));
     assert_eq!(
         observation.as_object().unwrap().len(),
         6,
@@ -297,6 +300,111 @@ async fn a_refusal_the_proxy_marks_is_published_and_the_next_host_skips_the_key(
     assert!(observation.get("model_class").is_none(), "{observation}");
     assert!(observation["resets_at"].as_u64().unwrap() > now());
     assert_eq!(chosen(&b, Some("glm-5.4")), "beta", "an account-wide hold covers every class");
+}
+
+#[tokio::test]
+async fn zai_proxied_weekly_limit_keeps_its_retry_after_on_log_replay() {
+    use crate::api_keys_pool::ingest::ingest_launch_log_in;
+    const BODY: &str = r#"{"error":{"code":"1310","message":"Weekly/Monthly Limit Exhausted."}}"#;
+    let captain = TestCaptain::start();
+    let (_dir, site) = host(&captain, "host-a", &["alpha"]);
+    let (upstream, _) =
+        super::tests::fake_upstream_with(429, &[("Retry-After", "120")], BODY).await;
+    let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    captain.reported(1);
+    let mark = active(&site, "alpha", Some("another-model")).unwrap();
+    let at = mark.observed_at.unwrap();
+    assert_eq!(mark.resets_at, Some(at + 120));
+    let mut launch = json!({"credentialSource":"pool", "credentialProvider":PROVIDER,
+        "credentialAccount":"alpha", "model":CLASS, "launchId":"launch-16597"});
+    for has_proxy_flag in [false, true] {
+        if has_proxy_flag {
+            launch["credentialProxied"] = true.into();
+        }
+        let log = format!("# LOOM_LAUNCH {launch}\n{BODY}\n# LOOM_EGRESS_USAGE launch=launch-16597 provider=zai account=alpha bad_marked=true bad_marked_at={at}\n");
+        assert_eq!(
+            ingest_launch_log_in(&site, &log, "", Some(1), None)
+                .unwrap()
+                .mark
+                .as_ref(),
+            Some(&mark)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn zai_proxy_commits_a_refusal_when_the_receipt_directory_is_read_only() {
+    use crate::api_keys_pool::ingest::ingest_launch_log_in;
+    use std::os::unix::fs::PermissionsExt;
+
+    let captain = TestCaptain::start();
+    let (_a, site) = host(&captain, "host-a", &["alpha", "beta"]);
+    let (_b, peer) = host(&captain, "host-b", &["alpha", "beta"]);
+    let receipts = site.root.join(PROVIDER).join(".proxy-responses");
+    std::fs::create_dir(&receipts).unwrap();
+    std::fs::set_permissions(&receipts, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let (upstream, _) =
+        super::tests::fake_upstream_with(429, &[("Retry-After", "1800")], RATE_LIMITED).await;
+    let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    // Restore permissions for fixture cleanup after the proxy has handled the response.
+    let mark = wait_for(|| active(&site, "alpha", Some(CLASS))).await;
+    std::fs::set_permissions(&receipts, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(mark.resets_at, Some(mark.observed_at.unwrap() + 1800));
+    let launch = json!({"credentialSource":"pool", "credentialProvider":PROVIDER,
+        "credentialAccount":"alpha", "credentialProxied":true, "model":CLASS,
+        "launchId":"launch-16597"});
+    let log = format!("# LOOM_LAUNCH {launch}\n{RATE_LIMITED}\nRetry-After: 1800\n");
+    assert_eq!(
+        ingest_launch_log_in(&site, &log, "", Some(1), None)
+            .unwrap()
+            .mark,
+        Some(mark)
+    );
+    assert_eq!(captain.reported(1).len(), 1);
+    assert_eq!(std::fs::read_dir(receipts).unwrap().count(), 0);
+    assert_eq!(chosen(&site, Some(CLASS)), "beta");
+    assert_eq!(chosen(&peer, Some(CLASS)), "beta");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn review_zai_proxy_forwards_a_directly_committed_refusal_before_fleet_publication() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::mpsc;
+
+    let (unblock, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let slow = TestServer::start(move |path, _| {
+        assert_eq!(path, KEY_MARKS_PATH);
+        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        (200, json!({"server_epoch":"test","accepted":1,"discarded":0}))
+    });
+    let captain = TestCaptain::start();
+    let (_dir, mut site) = host(&captain, "host-a", &["alpha"]);
+    site.link = Link::Shared(Some(Captain {
+        url: slow.url(),
+        host_id: "host-a".into(),
+    }));
+    let receipts = site.root.join(PROVIDER).join(".proxy-responses");
+    std::fs::create_dir(&receipts).unwrap();
+    std::fs::set_permissions(&receipts, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let (upstream, _) =
+        super::tests::fake_upstream_with(429, &[("Retry-After", "1800")], RATE_LIMITED).await;
+    let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
+
+    let reply = tokio::time::timeout(Duration::from_millis(1500), send(addr, key.as_str())).await;
+    let mark = active(&site, "alpha", Some(CLASS));
+    std::fs::set_permissions(&receipts, std::fs::Permissions::from_mode(0o700)).unwrap();
+    unblock.send(()).unwrap();
+    assert!(reply
+        .expect("proxy waited for the captain")
+        .starts_with("HTTP/1.1 429"));
+    let mark = mark.expect("the fallback must commit locally before replying");
+    assert_eq!(mark.resets_at, Some(mark.observed_at.unwrap() + 1800));
+    wait_for(|| (!slow.requests_to(KEY_MARKS_PATH).is_empty()).then_some(())).await;
 }
 
 /// A 2xx the proxy sees after its own refusal releases the mark — the harness
@@ -512,7 +620,9 @@ async fn a_peers_first_success_releases_the_key_and_a_new_refusal_marks_it_again
     let third = reports[2]["observations"][0]["observed_at"]
         .as_u64()
         .unwrap();
-    assert_eq!(reports[2]["observations"][0]["resets_at"], third + 60);
+    let deadline = reports[2]["observations"][0]["resets_at"].as_u64().unwrap();
+    assert!((48..=72).contains(&(deadline - third)), "{reports:?}");
+    assert_eq!(active(&a, "alpha", Some(CLASS)).unwrap().resets_at, Some(deadline));
     past(third).await;
     bad_marks::unmark(&a.root, PROVIDER, "alpha").unwrap();
     past(now()).await;
@@ -522,6 +632,257 @@ async fn a_peers_first_success_releases_the_key_and_a_new_refusal_marks_it_again
     let reports = captain.reported(4);
     assert_eq!(reports[3]["observations"][0]["kind"], "rate_limited");
     assert_eq!(chosen(&b, Some(CLASS)), "beta");
+}
+
+#[tokio::test]
+async fn a_proxy_success_prevents_delayed_refusals_from_restoring_its_model_hold() {
+    use crate::api_keys_pool::ingest::ingest_launch_log_in;
+
+    let captain = TestCaptain::start();
+    let (_dir, mut site) = host(&captain, "host-a", &["alpha", "beta"]);
+    site.link = Link::Shared(None);
+    let upstream = scripted_upstream(vec![(200, OK), (429, RATE_LIMITED)]).await;
+    let (addr, key) = start_proxy(&site, &upstream, "alpha", Some("configured-model")).await;
+    let before_success = now() - 10;
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 200"));
+
+    wait_for(|| {
+        site.root
+            .join(PROVIDER)
+            .join(".bad_accounts.backoff.json")
+            .is_file()
+            .then_some(())
+    })
+    .await;
+    let ingest = |id: &str, model: &str, evidence: &str, at| {
+        let launch = json!({
+            "launchId": id,
+            "credentialSource": "pool",
+            "credentialProvider": "zai",
+            "credentialAccount": "alpha",
+            "model": model,
+            "runtime": "opencode",
+        });
+        let log = format!("# LOOM_LAUNCH {launch}\n{evidence}");
+        ingest_launch_log_in(&site, &log, "", Some(1), Some(at))
+            .unwrap()
+            .mark
+    };
+    let transient = "Error: rate limit reached";
+    let directed = format!("{transient}\nRetry-After: 1800");
+    assert!(ingest("old-directed", CLASS, &directed, before_success).is_none());
+    for age in 0..4 {
+        assert!(ingest(&format!("old-{age}"), CLASS, transient, before_success - age).is_none());
+    }
+    let other = ingest("other-model", "other", &directed, before_success).unwrap();
+    assert_eq!(other.resets_at, Some(before_success + 1800));
+    assert_eq!(chosen(&site, Some(CLASS)), "alpha");
+    assert_eq!(chosen(&site, Some("other")), "beta");
+
+    past(now()).await;
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    let mark = wait_for(|| active(&site, "alpha", Some(CLASS))).await;
+    assert!((24..=36).contains(&(mark.resets_at.unwrap() - mark.observed_at.unwrap())));
+}
+
+#[tokio::test]
+async fn a_retired_proxys_in_flight_success_preserves_the_replacements_hold() {
+    let captain = TestCaptain::start();
+    let (_dir, site) = host(&captain, "host-a", &["alpha", "beta"]);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let (addr, key) =
+        start_proxy(&site, &listener.local_addr().unwrap().to_string(), "alpha", Some(CLASS)).await;
+    let running = tokio::spawn(async move { send(addr, key.as_str()).await });
+    let (mut stream, _) = listener.accept().await.unwrap();
+    read_request(&mut stream).await;
+
+    crate::api_keys_pool::registry::remove(&site.root, PROVIDER, "alpha").unwrap();
+    add(&site.root, PROVIDER, "alpha", ENV, "fake-replacement", false).unwrap();
+    let generation = crate::api_keys_pool::registry::zai_generation(&site.root, "alpha").unwrap();
+    let t = now() - 2;
+    bad_marks::observe_zai(
+        &site.root,
+        "alpha",
+        generation,
+        Some(CLASS),
+        bad_marks::ZaiResponse::Hold {
+            at_ms: t * 1000,
+            until: t + 1800,
+            kind: crate::api_keys_pool::classify::Classification::RateLimited,
+            source: crate::api_keys_pool::reset::CooldownSource::ProviderReset,
+        },
+    )
+    .unwrap();
+    stream
+        .write_all(
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{OK}", OK.len()).as_bytes(),
+        )
+        .await
+        .unwrap();
+    stream.shutdown().await.unwrap();
+    assert!(running.await.unwrap().starts_with("HTTP/1.1 200"));
+    // A new refusal on the replacement must preserve its provider hold.
+    bad_marks::observe_zai(
+        &site.root,
+        "alpha",
+        generation,
+        Some("other-model"),
+        bad_marks::ZaiResponse::Refusal {
+            at_ms: bad_marks::epoch_now_ms(),
+        },
+    )
+    .unwrap();
+    assert_eq!(active(&site, "alpha", Some(CLASS)).unwrap().resets_at, Some(t + 1800));
+    assert_eq!(chosen(&site, Some(CLASS)), "beta");
+}
+
+#[tokio::test]
+async fn selection_uses_the_installed_mark_until_recovery_commits() {
+    let captain = TestCaptain::start();
+    let (_dir, site) = host(&captain, "host-a", &["alpha", "beta"]);
+    let (failing, _) =
+        super::tests::fake_upstream_with(429, &[("Retry-After", "1800")], RATE_LIMITED).await;
+    let (addr, key) = start_proxy(&site, &failing, "alpha", Some(CLASS)).await;
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    let refusal = captain.reported(1)[0]["observations"][0]["observed_at"]
+        .as_u64()
+        .unwrap();
+    past(refusal).await;
+    let lock = site.root.join(PROVIDER).join(".bad_accounts.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let success = scripted_upstream(vec![(200, OK)]).await;
+    let (addr, key) = start_proxy(&site, &success, "alpha", Some(CLASS)).await;
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(chosen(&site, Some(CLASS)), "beta");
+    std::fs::remove_dir(lock).unwrap();
+    captain.reported(2);
+    assert_eq!(chosen(&site, Some(CLASS)), "alpha");
+}
+
+#[tokio::test]
+async fn a_contended_pool_forwards_success_and_orders_the_next_refusals() {
+    let captain = TestCaptain::start();
+    let (_dir, site) = host(&captain, "host-a", &["alpha", "beta"]);
+    let upstream =
+        scripted_upstream(vec![(429, RATE_LIMITED), (200, OK), (429, RATE_LIMITED)]).await;
+    let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    captain.reported(1); // The reply can finish before its writer releases the pool lock.
+    let lock = site.root.join(PROVIDER).join(".bad_accounts.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        send_request(addr, key.as_str(), "/v1/messages", "healthy-other-model"),
+    )
+    .await;
+    let reply = reply.expect("the full response must reach the client while the pool lock is held");
+    assert!(reply.starts_with("HTTP/1.1 200") && reply.contains(OK), "{reply}");
+    assert_eq!(chosen(&site, Some(CLASS)), "beta");
+    // Another proxy saw a refusal after the 200, but before either writer
+    // could acquire the lock. Keep its timestamp distinct from the replay.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let refused_at = bad_marks::epoch_now_ms();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    std::fs::remove_dir(lock).unwrap();
+    // Use fresh model scopes so the earlier hold cannot mask the new interval.
+    bad_marks::observe_zai(
+        &site.root,
+        "alpha",
+        uuid::Uuid::nil(),
+        Some("next"),
+        bad_marks::ZaiResponse::Refusal { at_ms: refused_at },
+    )
+    .unwrap();
+    let first = wait_for(|| {
+        active(&site, "alpha", Some("next"))
+            .filter(|m| (24..=36).contains(&(m.resets_at.unwrap() - refused_at / 1000)))
+    })
+    .await;
+    assert!((24..=36).contains(&(first.resets_at.unwrap() - refused_at / 1000)), "{first:?}");
+    assert!(send_request(addr, key.as_str(), "/v1/messages", "again")
+        .await
+        .starts_with("HTTP/1.1 429"));
+    let second = wait_for(|| active(&site, "alpha", Some("again"))).await;
+    assert!(
+        (48..=72).contains(&(second.resets_at.unwrap() - second.marked_at)),
+        "{second:?}"
+    );
+}
+
+#[tokio::test]
+async fn durable_refusal_with_retry_after_withholds_only_its_scope_during_contention() {
+    let captain = TestCaptain::start();
+    let (_dir, site) = host(&captain, "host-a", &["alpha", "beta"]);
+    let (upstream, _) =
+        super::tests::fake_upstream_with(429, &[("Retry-After", "1800")], RATE_LIMITED).await;
+    let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
+    let lock = site.root.join(PROVIDER).join(".bad_accounts.lock");
+    std::fs::create_dir(&lock).unwrap();
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    assert_eq!(chosen(&site, Some(CLASS)), "beta");
+    assert_eq!(chosen(&site, Some("other-model")), "alpha");
+    std::fs::remove_dir(lock).unwrap();
+    captain.reported(1);
+    assert_eq!(chosen(&site, Some(CLASS)), "beta");
+}
+
+#[tokio::test]
+async fn a_contended_pool_forwards_the_refusal_and_replays_it_once() {
+    use crate::api_keys_pool::ingest::ingest_launch_log_in;
+    let captain = TestCaptain::start();
+    let (_dir, site) = host(&captain, "host-a", &["alpha", "beta"]);
+    let upstream = scripted_upstream(vec![(429, RATE_LIMITED)]).await;
+    let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
+    let lock = site.root.join(PROVIDER).join(".bad_accounts.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let started = now();
+    let reply = tokio::time::timeout(Duration::from_secs(2), send(addr, key.as_str()))
+        .await
+        .expect("the pool lock must not delay the provider response");
+    assert!(reply.starts_with("HTTP/1.1 429") && reply.contains(RATE_LIMITED), "{reply}");
+    assert_eq!(
+        std::fs::read_dir(site.root.join(PROVIDER).join(".proxy-responses"))
+            .unwrap()
+            .count(),
+        1,
+        "the response survives the launcher before the pool writer can take the lock",
+    );
+    let preview = crate::api_keys_pool::registry::list_provider(&site.root, PROVIDER)
+        .unwrap()
+        .into_iter()
+        .find(|account| account.name == "alpha")
+        .unwrap();
+    assert!(!preview.selectable());
+    let replied_at = now();
+    // Past the live writer's five-second timeout. Exit replay is now the
+    // only path that can apply the original response.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(captain.reports().is_empty());
+    std::fs::remove_dir(lock).unwrap();
+    let log = format!("# LOOM_LAUNCH {{\"credentialSource\":\"pool\",\"credentialProvider\":\"zai\",\"credentialAccount\":\"alpha\",\"credentialProxied\":true,\"model\":\"{CLASS}\",\"runtime\":\"opencode\"}}\n{RATE_LIMITED}");
+    let replay = || {
+        ingest_launch_log_in(&site, &log, "", Some(1), None)
+            .unwrap()
+            .mark
+            .unwrap()
+    };
+    let first = replay();
+    assert_eq!(
+        preview.resets_at, first.resets_at,
+        "committing the receipt preserves its jitter"
+    );
+    captain.reported(1);
+    assert!((started..=replied_at).contains(&first.observed_at.unwrap()), "{first:?}");
+    assert!((24..=36).contains(&(first.resets_at.unwrap() - first.observed_at.unwrap())));
+    assert_eq!(chosen(&site, Some(CLASS)), "beta");
+    assert_eq!(chosen(&site, Some("other-model")), "alpha");
+    assert_eq!(replay(), first);
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    captain.reported(2);
+    let second = replay();
+    assert!((48..=72).contains(&(second.resets_at.unwrap() - second.observed_at.unwrap())));
 }
 
 #[tokio::test]

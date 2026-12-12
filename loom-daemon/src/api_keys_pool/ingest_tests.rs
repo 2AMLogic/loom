@@ -997,6 +997,1497 @@ fn a_provider_reported_reset_sets_the_horizon_and_the_agents_quote_never_does() 
     assert!(mark.reason.contains("provider-reported reset"), "{}", mark.reason);
 }
 
+#[test]
+fn review_replay_at_one_day_does_not_rearm_an_unchanged_launch_log() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let contents = zai_launch("retained-launch", "opencode", "Error: rate limit reached");
+    let ingest = || {
+        ingest_launch_log(tmp.path(), &contents, "", Some(1))
+            .unwrap()
+            .mark
+    };
+    let first = ingest().unwrap().resets_at.unwrap();
+    assert!((24..=36).contains(&(first - T0)));
+    clock.set(T0 + 86_401);
+    let replay = ingest().and_then(|m| m.resets_at);
+    assert_eq!(
+        replay.map(|t| t - (T0 + 86_401)),
+        None,
+        "seconds imposed by identical retained log"
+    );
+}
+
+#[test]
+fn review_other_model_cannot_release_a_three_day_retry_after() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let select = || {
+        select::select_api_key_for(tmp.path(), "zai", Some("TEST_KEY"), Some("glm-5"), None)
+            .ok()
+            .map(|selected| selected.name)
+    };
+    let original =
+        zai_launch("first-run", "opencode", "Error: rate limit reached\nRetry-After: 259200");
+    let hold = ingest_launch_log(tmp.path(), &original, "", Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert_eq!(hold.resets_at, Some(T0 + 259_200));
+    clock.set(T0 + 86_401);
+    assert_eq!(select(), None);
+    let unrelated =
+        zai_launch("second-run", "opencode", "Error: rate limit reached").replace("glm-5", "glm-4");
+    assert!(ingest_launch_log(tmp.path(), &unrelated, "", Some(1))
+        .unwrap()
+        .mark
+        .is_some());
+    assert_eq!(select(), None, "glm-5 should still be held for 172799s");
+}
+
+fn zai_workspace() -> tempfile::TempDir {
+    let tmp = workspace(&[]);
+    registry::add(&pool_root(tmp.path()), "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+    tmp
+}
+
+#[test]
+fn zai_damaged_history_withholds_an_unverifiable_exhausted_key() {
+    use crate::api_keys_pool::{
+        classify::CAPTURED_ZAI_WEEKLY_LIMIT_EVENT, select::select_api_key_for,
+    };
+    let _clock = bad_marks::test_clock::pin(ZAI_WEEKLY_SEEN);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
+    let state = paths::provider_dir(&root, "zai").join(bad_marks::BAD_MARKS_FILE);
+    std::fs::write(&state, "{").unwrap();
+    let contents = zai_launch("weekly", "opencode", CAPTURED_ZAI_WEEKLY_LIMIT_EVENT);
+    let ingest = || ingest_launch_log(tmp.path(), &contents, "", Some(1)).unwrap();
+    let feedback = ingest();
+    assert_eq!(feedback.classification, Classification::Exhausted);
+    assert!(feedback.detail.contains("valid bad-marks file"), "{}", feedback.detail);
+    let select = || select_api_key_for(tmp.path(), "zai", Some("TEST_KEY"), Some("glm-5"), None);
+    assert!(select().is_err());
+    assert_eq!(std::fs::read_to_string(&state).unwrap(), "{");
+
+    std::fs::write(&state, "[]").unwrap();
+    let mark = ingest().mark.unwrap();
+    assert_eq!(mark.model_class, None);
+    assert_eq!(mark.resets_at, Some(ZAI_WEEKLY_SEEN + 3748));
+    assert_eq!(select().unwrap().name, "beta");
+}
+
+#[test]
+fn zai_transient_refusal_then_log_replay_after_expiry() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let contents =
+        log("pool", Some("alpha"), "glm-5", CAPTURED_ZAI_RATE_LIMIT_EVENT).replace(PROVIDER, "zai");
+    let first = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert!((T0 + 24..=T0 + 36).contains(&first.resets_at.unwrap()), "{first:?}");
+    clock.set(T0 + 37);
+    assert!(ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1))
+        .unwrap()
+        .mark
+        .is_none());
+}
+
+#[test]
+fn zai_cursor_survives_a_retained_log_and_is_collected_after_rotation() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    std::fs::write(tmp.path().join(".loom/config.json"), r#"{"logs":{"retentionDays":1}}"#)
+        .unwrap();
+    let file = tmp.path().join("worker.log");
+    let refusal = "Error: rate limit reached";
+    std::fs::write(&file, zai_launch("first", "opencode", refusal)).unwrap();
+    let ingest = || {
+        ingest_launch_log_at(tmp.path(), &file, "", Some(1))
+            .unwrap()
+            .mark
+    };
+    assert!(ingest().is_some());
+
+    clock.set(T0 + 2 * 86400);
+    let second = zai_launch("second", "opencode", refusal);
+    let second_mark = ingest_launch_log(tmp.path(), &second, "", Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert!((48..=72).contains(&(second_mark.resets_at.unwrap() - bad_marks::epoch_now())));
+    clock.set(T0 + 2 * 86400 + 73);
+    assert!(ingest().is_none(), "the first log still exists beyond retention");
+
+    std::fs::rename(&file, tmp.path().join("archived.log")).unwrap();
+    std::fs::write(&file, zai_launch("third", "opencode", refusal)).unwrap();
+    let third = ingest().unwrap();
+    assert!((96..=144).contains(&(third.resets_at.unwrap() - bad_marks::epoch_now())));
+    let saved: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            pool_root(tmp.path())
+                .join("zai")
+                .join(bad_marks::BACKOFF_FILE),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let cursors = saved["accounts"]["alpha"]["launches"].as_object().unwrap();
+    #[cfg(unix)] // Inode identity distinguishes the replacement at the same path.
+    assert!(!cursors.contains_key("first"));
+    assert!(cursors.contains_key("second"));
+    assert!(cursors.contains_key("third"));
+}
+
+/// A daemon that predates backoff state parses the marks file as a bare array
+/// and treats anything else as unverifiable for the whole pool, so the file
+/// must stay an array once a streak has been saved.
+#[test]
+fn zai_backoff_state_keeps_marks_file_a_bare_array() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    let _clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let contents =
+        log("pool", Some("alpha"), "glm-5", CAPTURED_ZAI_RATE_LIMIT_EVENT).replace(PROVIDER, "zai");
+    ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    let root = pool_root(tmp.path());
+    let dir = crate::api_keys_pool::paths::provider_dir(&root, "zai");
+    let body = std::fs::read_to_string(dir.join(bad_marks::BAD_MARKS_FILE)).unwrap();
+    let legacy: Vec<serde_json::Value> = serde_json::from_str(&body).expect("bare array");
+    assert_eq!(legacy.len(), 1, "{body}");
+    assert!(legacy[0].get("backoff").is_none());
+    let old_marks: Vec<BadMark> = serde_json::from_str(&body).unwrap();
+    assert!(old_marks[0].is_active_at(T0));
+    assert!(!old_marks[0].is_active_at(T0 + 37));
+    assert_eq!(bad_marks::read_marks(&root, "zai").unwrap().len(), 1);
+}
+
+#[test]
+fn zai_log_replay_survives_a_legacy_writer_replacing_the_marks_array() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
+    let file = root.join("zai").join(bad_marks::BAD_MARKS_FILE);
+    std::fs::write(&file, r#"{"marks":[],"backoff":{}}"#).unwrap();
+    assert!(bad_marks::read_marks(&root, "zai").unwrap().is_empty());
+
+    let log = zai_launch("directed", "opencode", "Error: rate limit reached\nRetry-After: 1800");
+    let replay = || {
+        ingest_launch_log(tmp.path(), &log, "", Some(1))
+            .unwrap()
+            .mark
+    };
+    assert_eq!(replay().unwrap().resets_at, Some(T0 + 1800));
+    clock.set(T0 + 1801);
+    assert!(replay().is_none());
+
+    // An older mark-bad writer reads and serializes only Vec<BadMark> and
+    // modifies beta. No custom fields from the previous array survive.
+    let mut legacy: Vec<BadMark> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    legacy.push(BadMark {
+        name: "beta".into(),
+        reason: "operator hold".into(),
+        marked_at: T0 + 1801,
+        resets_at: None,
+        model_class: None,
+        observed_at: None,
+        operator: None,
+    });
+    std::fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(replay().is_none(), "the identical log cannot restart its hold");
+    assert!(bad_marks::active_mark(&root, "zai", "beta", T0 + 1801)
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn a_legacy_rewrite_of_an_active_hold_preserves_scoped_recovery() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
+    let refusal =
+        zai_launch("directed", "opencode", "Error: rate limit reached\nRetry-After: 1800");
+    ingest_launch_log(tmp.path(), &refusal, "", Some(1)).unwrap();
+    let file = root.join("zai").join(bad_marks::BAD_MARKS_FILE);
+    let mut rows: Vec<Value> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    // v0.20.59 retains these five fields when updating an unrelated account.
+    rows[0].as_object_mut().unwrap().retain(|key, _| {
+        matches!(key.as_str(), "name" | "reason" | "modelClass" | "markedAt" | "resetsAt")
+    });
+    rows.push(
+        serde_json::json!({"name":"beta","markedAt":T0,"reason":"maintenance","resetsAt":null}),
+    );
+    std::fs::write(file, serde_json::to_vec(&rows).unwrap()).unwrap();
+    clock.set(T0 + 5);
+    let success = zai_launch("recovered", "opencode", r#"{"type":"text","part":{"text":"OK"}}"#);
+    assert!(ingest_launch_log(tmp.path(), &success, "", Some(0)).is_none());
+    assert!(bad_marks::active_mark(&root, "zai", "alpha", T0 + 5)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        bad_marks::active_mark(&root, "zai", "beta", T0 + 5)
+            .unwrap()
+            .unwrap()
+            .reason,
+        "maintenance"
+    );
+}
+
+#[test]
+fn malformed_outer_history_withholds_the_pool_when_a_refusal_cannot_be_recorded() {
+    let tmp = zai_workspace();
+    let file = pool_root(tmp.path())
+        .join("zai")
+        .join(bad_marks::BACKOFF_FILE);
+    std::fs::write(&file, r#"{"accounts":[]}"#).unwrap();
+    let refusal =
+        zai_launch("directed", "opencode", "Error: rate limit reached\nRetry-After: 1800");
+    let feedback = ingest_launch_log(tmp.path(), &refusal, "", Some(1)).unwrap();
+    assert!(feedback.detail.contains("not a valid Z.ai backoff file"), "{}", feedback.detail);
+    assert!(
+        select::select_api_key_for(tmp.path(), "zai", Some("TEST_KEY"), Some("glm-5"), None)
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(file).unwrap(), r#"{"accounts":[]}"#);
+}
+
+#[test]
+fn damaged_history_on_beta_does_not_stop_ingest_on_alpha() {
+    let _clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
+    let dir = root.join("zai");
+    std::fs::write(
+        dir.join(bad_marks::BAD_MARKS_FILE),
+        r#"[{"name":"beta","reason":"expired","markedAt":1,"resetsAt":2,"backoff":{}}]"#,
+    )
+    .unwrap();
+    let log = zai_launch("first", "opencode", "Error: rate limit reached\nRetry-After: 1800");
+    assert_eq!(
+        ingest_launch_log(tmp.path(), &log, "", Some(1))
+            .unwrap()
+            .mark
+            .unwrap()
+            .resets_at,
+        Some(T0 + 1800),
+    );
+    std::fs::write(dir.join(bad_marks::BACKOFF_FILE), r#"{"accounts":{"beta":{}}}"#).unwrap();
+    let log = zai_launch("second", "opencode", "Error: rate limit reached\nRetry-After: 3600");
+    assert_eq!(
+        ingest_launch_log(tmp.path(), &log, "", Some(1))
+            .unwrap()
+            .mark
+            .unwrap()
+            .resets_at,
+        Some(T0 + 3600),
+    );
+}
+
+fn launch_with_generation(log: &str, generation: uuid::Uuid) -> String {
+    let (header, output) = log.split_once('\n').unwrap();
+    let mut record: Value =
+        serde_json::from_str(header.strip_prefix(LAUNCH_RECORD_PREFIX).unwrap()).unwrap();
+    record["credentialGeneration"] = generation.to_string().into();
+    format!("{LAUNCH_RECORD_PREFIX}{record}\n{output}")
+}
+
+#[cfg(unix)]
+#[test]
+fn zai_rotation_isolates_history_and_replayed_launches_for_each_replacement_path() {
+    use crate::api_keys_pool::sync::{sync, SyncOptions};
+
+    let clock = bad_marks::test_clock::pin(T0);
+    for method in ["force", "sync", "remove-add"] {
+        clock.set(T0);
+        let tmp = zai_workspace();
+        let root = pool_root(tmp.path());
+        let refused = |log: &str| {
+            ingest_launch_log(tmp.path(), log, "", Some(1))
+                .unwrap()
+                .mark
+        };
+        let old =
+            zai_launch("old-hold", "opencode", "HTTP/1.1 429 Too Many Requests\nRetry-After: 1800");
+        assert_eq!(refused(&old).unwrap().resets_at, Some(T0 + 1800));
+        for i in 0..6 {
+            clock.set(T0 + 1801 + 901 * i);
+            refused(&zai_launch(&format!("old-{i}"), "opencode", "Error: rate limit reached"))
+                .unwrap();
+        }
+        match method {
+            "force" => {
+                registry::add(&root, "zai", "alpha", "TEST_KEY", "fake-new-key", true).unwrap();
+            }
+            "sync" => {
+                let file = tmp.path().join("source");
+                std::fs::write(&file, "zai/alpha\tTEST_KEY=fake-new-key\n").unwrap();
+                let source = format!("cmd:cat '{}'", file.display());
+                let outcome = sync(&SyncOptions {
+                    root: &root,
+                    source: &source,
+                    dry_run: false,
+                    prune: false,
+                })
+                .unwrap();
+                assert_eq!(outcome.plan.updated, ["zai/alpha"]);
+            }
+            _ => {
+                registry::remove(&root, "zai", "alpha").unwrap();
+                registry::add(&root, "zai", "alpha", "TEST_KEY", "fake-new-key", false).unwrap();
+            }
+        }
+        let key =
+            select::select_api_key_for(tmp.path(), "zai", Some("TEST_KEY"), None, None).unwrap();
+        assert!(!key.generation.is_nil());
+        assert!(refused(&old).is_none(), "{method} accepted a retired launch");
+        let current = launch_with_generation(
+            &zai_launch("new", "opencode", "Error: rate limit reached"),
+            key.generation,
+        );
+        let mark = refused(&current).unwrap();
+        assert!(
+            (24..=36).contains(&(mark.resets_at.unwrap() - bad_marks::epoch_now())),
+            "{method}: {mark:?}"
+        );
+        registry::add(&root, "zai", "alpha", "TEST_KEY", "fake-new-key", true).unwrap();
+        assert_eq!(registry::zai_generation(&root, "alpha").unwrap(), key.generation);
+        assert_eq!(refused(&current), Some(mark));
+    }
+}
+
+#[test]
+fn zai_delayed_refusals_retain_the_intervening_healthy_proxy_success() {
+    let clock = bad_marks::test_clock::pin(T0 + 10);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    for t in [T0, T0 + 10] {
+        bad_marks::observe_zai(
+            &root,
+            "alpha",
+            uuid::Uuid::nil(),
+            Some("glm-5.1"),
+            bad_marks::ZaiResponse::Success { at_ms: t * 1000 },
+        )
+        .unwrap();
+    }
+    for (id, t) in [("before", T0 - 10), ("between", T0 + 5)] {
+        let event = serde_json::json!({"type":"error","timestamp":t * 1000,
+            "error":{"status":429,"message":"rate limit"}});
+        let log = zai_launch(id, "opencode", &event.to_string());
+        let mark = ingest_launch_log(tmp.path(), &log, "", Some(1))
+            .unwrap()
+            .mark
+            .unwrap();
+        assert!((24..=36).contains(&(mark.resets_at.unwrap() - t)), "{id}: {mark:?}");
+    }
+    clock.set(T0 + 5 + 37);
+    assert!(bad_marks::active_mark_for_class(&root, "zai", "alpha", Some("glm-5"), T0 + 42)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn invalid_marks_store_withholds_keys_and_preserves_the_file() {
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    let marks = paths::provider_dir(&root, "zai").join(bad_marks::BAD_MARKS_FILE);
+    let object = r#"{"unrelated":true}"#;
+    std::fs::write(&marks, object).unwrap();
+    assert!(bad_marks::read_marks(&root, "zai").is_err());
+    assert!(bad_marks::mark_bad(&root, "zai", "alpha", "hold", Some(30)).is_err());
+    assert_eq!(std::fs::read_to_string(marks).unwrap(), object);
+}
+
+#[test]
+fn zai_identical_log_refusals_count_separately_and_success_resets_once() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT as REFUSAL;
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let log = log("pool", Some("alpha"), "glm-5", REFUSAL).replace(PROVIDER, "zai");
+    let two = format!("{log}{REFUSAL}\n");
+    let ingest = |log| {
+        ingest_launch_log(tmp.path(), log, ANCHOR, Some(1))
+            .unwrap()
+            .mark
+    };
+    let second = ingest(&two).unwrap();
+    assert!((48..=72).contains(&(second.resets_at.unwrap() - T0)), "{second:?}");
+    clock.set(T0 + 80);
+    assert!(ingest(&two).is_none());
+    let three = format!("{two}{REFUSAL}\n");
+    let third = ingest(&three).unwrap();
+    assert!((96..=144).contains(&(third.resets_at.unwrap() - (T0 + 80))));
+    let recovered = format!("{three}{{\"type\":\"text\",\"part\":{{\"text\":\"OK\"}}}}\n");
+    assert!(ingest_launch_log(tmp.path(), &recovered, ANCHOR, Some(0)).is_none());
+    clock.set(T0 + 300);
+    assert!(ingest(&three).is_none());
+    let next = format!("{recovered}{REFUSAL}\n");
+    let first = ingest(&next).unwrap();
+    assert!((24..=36).contains(&(first.resets_at.unwrap() - (T0 + 300))));
+}
+
+#[test]
+fn zai_provider_deadlines_take_precedence_over_local_backoff() {
+    use crate::api_keys_pool::classify::{
+        CAPTURED_ZAI_FIVE_HOUR_LIMIT_EVENT, CAPTURED_ZAI_WEEKLY_LIMIT_EVENT,
+    };
+    let _clock = bad_marks::test_clock::pin(ZAI_FIVE_HOUR_SEEN);
+    for (event, expected, scoped) in [
+        (
+            r#"{"error":{"status":429,"message":"rate limit","retry-after":1800}}"#,
+            1800,
+            true,
+        ),
+        (CAPTURED_ZAI_FIVE_HOUR_LIMIT_EVENT, 171, true),
+        (
+            CAPTURED_ZAI_WEEKLY_LIMIT_EVENT,
+            ZAI_WEEKLY_SEEN + 3748 - ZAI_FIVE_HOUR_SEEN,
+            false,
+        ),
+    ] {
+        let tmp = zai_workspace();
+        let contents = log("pool", Some("alpha"), "glm-5", event).replace(PROVIDER, "zai");
+        let mark = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1))
+            .unwrap()
+            .mark
+            .unwrap();
+        assert_eq!(mark.resets_at, Some(ZAI_FIVE_HOUR_SEEN + expected), "{mark:?}");
+        assert_eq!(mark.model_class.is_some(), scoped);
+    }
+}
+
+#[test]
+fn zai_retry_after_on_a_separate_line_is_applied_only_to_its_response() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT as REFUSAL;
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let contents =
+        log("pool", Some("alpha"), "glm-5", "Error: rate limit reached\nRetry-After: 1800")
+            .replace(PROVIDER, "zai");
+    let directed = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert_eq!(directed.resets_at, Some(T0 + 1800));
+    // A distinct response with the same header starts its own 1,800 seconds.
+    clock.set(T0 + 10);
+    let contents = format!("{contents}Error: rate limit reached\nRetry-After: 1800\n");
+    let next_deadline = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert_eq!(next_deadline.resets_at, Some(T0 + 1810));
+    clock.set(T0 + 1811);
+    assert!(ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1))
+        .unwrap()
+        .mark
+        .is_none());
+    let next = format!("{contents}{REFUSAL}\n");
+    let mark = ingest_launch_log(tmp.path(), &next, ANCHOR, Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert!((24..=36).contains(&(mark.resets_at.unwrap() - (T0 + 1811))));
+}
+
+fn zai_launch(id: &str, runtime: &str, event: &str) -> String {
+    let record = serde_json::json!({
+        "credentialSource": "pool", "credentialProvider": "zai", "credentialAccount": "alpha",
+        "model": "glm-5", "runtime": runtime, "launchId": id,
+    });
+    format!("{LAUNCH_RECORD_PREFIX}{record}\n{event}\n")
+}
+
+#[test]
+fn zai_opencode_turn_resets_once_across_interleaved_launches() {
+    for message_ids in [false, true] {
+        let clock = bad_marks::test_clock::pin(T0);
+        let tmp = zai_workspace();
+        let event = |kind: &str, message: &str| {
+            let mut part = serde_json::json!({});
+            if message_ids {
+                part["messageID"] = message.into();
+            }
+            serde_json::json!({"type": kind, "sessionID": "session", "part": part}).to_string()
+        };
+        let mut log = zai_launch(
+            "assistant",
+            "opencode",
+            r#"{"type":"text","sessionID":"session","part":{"text":"OK"}}"#,
+        );
+        let ingest = |log: &str| ingest_launch_log(tmp.path(), log, "", Some(0));
+        let refuse = |id| {
+            let log = zai_launch(id, "opencode", "Error: rate limit reached");
+            let mark = ingest_launch_log(tmp.path(), &log, "", Some(1))
+                .unwrap()
+                .mark
+                .unwrap();
+            mark.resets_at.unwrap() - bad_marks::epoch_now()
+        };
+        assert!(ingest(&log).is_none());
+        clock.set(T0 + 1);
+        assert!((24..=36).contains(&refuse("refused")));
+        clock.set(T0 + 5);
+        let local = zai_launch("tool-only", "opencode", &event("tool_result", "other"));
+        assert!(ingest(&local).is_none());
+        for kind in ["tool_result", "text", "step_finish"] {
+            log.push_str(&event(kind, "first"));
+            log.push('\n');
+            assert!(ingest(&log).is_none());
+        }
+        clock.set(T0 + 60);
+        let second = refuse("again");
+        assert!((48..=72).contains(&second), "second refusal lasted {second}s");
+        clock.set(T0 + 140);
+        if !message_ids {
+            log.push_str(&event("step_start", "next"));
+            log.push('\n');
+        }
+        log.push_str(&event("text", "next"));
+        assert!(ingest(&log).is_none());
+        clock.set(T0 + 141);
+        assert!((24..=36).contains(&refuse("after-next-turn")));
+    }
+}
+
+#[test]
+fn zai_opencode_success_before_a_401_resets_once_and_preserves_the_diagnosis() {
+    let tmp = zai_workspace();
+    let clock = bad_marks::test_clock::pin(T0);
+    let refuse = |id| {
+        let log = zai_launch(id, "opencode", "Error: rate limit reached");
+        let mark = ingest_launch_log(tmp.path(), &log, "", Some(1))
+            .unwrap()
+            .mark
+            .unwrap();
+        mark.resets_at.unwrap() - bad_marks::epoch_now()
+    };
+    let mixed = zai_launch(
+        "mixed",
+        "opencode",
+        &format!(
+            "{{\"type\":\"text\",\"part\":{{\"text\":\"OK\"}}}}\n{CAPTURED_OPENCODE_AUTH_EVENT}"
+        ),
+    );
+    let diagnose = || {
+        let feedback = ingest_launch_log(tmp.path(), &mixed, "", Some(1)).unwrap();
+        assert_eq!(feedback.classification, Classification::CredentialFailure);
+        assert!(feedback.mark.is_none());
+    };
+    assert!((24..=36).contains(&refuse("before")));
+    clock.set(T0 + 40);
+    diagnose();
+    clock.set(T0 + 41);
+    let first = refuse("after");
+    assert!((24..=36).contains(&first), "first refusal after success lasted {first}s");
+    clock.set(T0 + 80);
+    diagnose();
+    clock.set(T0 + 81);
+    assert!((48..=72).contains(&refuse("after-replay")));
+}
+
+#[test]
+fn zai_framed_http_body_counts_once_and_a_new_error_owns_its_headers() {
+    let _clock = bad_marks::test_clock::pin(T0);
+    let structured = r#"{"type":"error","error":{"status":429}}"#;
+    for (first, rest) in [
+        ("HTTP/1.1 429 Too Many Requests", "Content-Type: application/json\n\n{\"error\":{\"code\":\"1302\",\"message\":\"Rate limit reached for requests\"}}"),
+        (structured, r#"{"type":"error","error":{"status":503,"responseHeaders":{"Retry-After":"1800"}}}"#),
+        (structured, "{\"type\":\"error\",\"error\":{\"status\":503}}\nRetry-After: 1800"),
+    ] {
+        let tmp = zai_workspace();
+        let log = zai_launch("framed", "opencode", first);
+        let ingest = |output: &str| ingest_launch_log(tmp.path(), output, "", Some(1)).unwrap().mark.unwrap();
+        let mark = ingest(&log);
+        assert!((T0 + 24..=T0 + 36).contains(&mark.resets_at.unwrap()), "{mark:?}");
+        assert_eq!(ingest(&format!("{log}{rest}\n")), mark);
+    }
+}
+
+#[test]
+fn zai_framed_typed_error_is_one_refusal() {
+    let _clock = bad_marks::test_clock::pin(T0);
+    let body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}"#;
+    let length = format!("cOnTeNt-LeNgTh: {}", body.len());
+    for (newline, header) in [
+        ("\r\n", length.as_str()),
+        ("\n", length.as_str()),
+        ("\n", "Content-Type: application/json"),
+    ] {
+        let tmp = zai_workspace();
+        let complete = zai_launch(
+            "typed",
+            "opencode",
+            &format!("HTTP/1.1 429 Too Many Requests{newline}{header}{newline}{newline}{body}"),
+        );
+        let (partial, _) = complete.split_once(body).unwrap();
+        let ingest = |log: &str| {
+            ingest_launch_log(tmp.path(), log, "", Some(1))
+                .unwrap()
+                .mark
+                .unwrap()
+        };
+        let first = ingest(partial);
+        assert!((T0 + 24..=T0 + 36).contains(&first.resets_at.unwrap()));
+        assert_eq!(ingest(&complete), first);
+        let next = format!("{complete}{body}{newline}");
+        let second = ingest(&next);
+        assert!((T0 + 48..=T0 + 72).contains(&second.resets_at.unwrap()), "{second:?}");
+        assert_eq!(ingest(&next), second);
+    }
+}
+
+#[test]
+fn zai_refusal_before_a_401_counts_once_in_batch_and_incremental_ingest() {
+    for incremental in [false, true] {
+        let tmp = zai_workspace();
+        let clock = bad_marks::test_clock::pin(T0);
+        let refusal = zai_launch("mixed", "opencode", "Error: rate limit reached");
+        if incremental {
+            assert!(ingest_launch_log(tmp.path(), &refusal, "", Some(1))
+                .unwrap()
+                .mark
+                .is_some());
+        }
+        let log = format!("{refusal}{CAPTURED_OPENCODE_AUTH_EVENT}\n");
+        for _ in 0..2 {
+            let feedback = ingest_launch_log(tmp.path(), &log, "", Some(1)).unwrap();
+            assert_eq!(feedback.classification, Classification::CredentialFailure);
+            assert!(feedback.mark.is_none());
+        }
+        clock.set(T0 + 40);
+        let next = zai_launch("next", "opencode", "Error: rate limit reached");
+        let mark = ingest_launch_log(tmp.path(), &next, "", Some(1))
+            .unwrap()
+            .mark
+            .unwrap();
+        assert!((48..=72).contains(&(mark.resets_at.unwrap() - (T0 + 40))), "{mark:?}");
+    }
+}
+
+#[test]
+fn zai_chunked_429_counts_once_across_partial_reads_and_trailers() {
+    let _clock = bad_marks::test_clock::pin(T0);
+    let body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}"#;
+    for newline in ["\r\n", "\n"] {
+        let tmp = zai_workspace();
+        let header = format!(
+            "HTTP/1.1 429 Too Many Requests{newline}Transfer-Encoding: Chunked{newline}{newline}"
+        );
+        let (left, right) = body.split_at(23);
+        let prefix = zai_launch("chunks", "opencode", "").trim_end().to_owned() + "\n" + &header;
+        let ingest = |log: &str| {
+            ingest_launch_log(tmp.path(), log, "", Some(1))
+                .unwrap()
+                .mark
+                .unwrap()
+        };
+        let first = ingest(&prefix);
+        let partial = format!(
+            "{prefix}{:x};ext=a{newline}{left}{newline}{:x}{newline}",
+            left.len(),
+            right.len()
+        );
+        assert_eq!(ingest(&partial), first);
+        let complete = format!("{partial}{right}{newline}0{newline}X-End: yes{newline}{newline}");
+        assert_eq!(ingest(&complete), first);
+        assert!((T0 + 24..=T0 + 36).contains(&first.resets_at.unwrap()));
+        let next = format!("{complete}{body}{newline}");
+        assert!((T0 + 48..=T0 + 72).contains(&ingest(&next).resets_at.unwrap()));
+
+        let tmp = zai_workspace();
+        let single = format!("{prefix}{:x}{newline}{body}{newline}0{newline}", body.len());
+        let first = ingest_launch_log(tmp.path(), &single, "", Some(1))
+            .unwrap()
+            .mark
+            .unwrap();
+        assert!((T0 + 24..=T0 + 36).contains(&first.resets_at.unwrap()));
+        let single = format!("{single}Retry-After: 1800{newline}{newline}");
+        let mark = ingest_launch_log(tmp.path(), &single, "", Some(1))
+            .unwrap()
+            .mark
+            .unwrap();
+        assert_eq!(mark.resets_at, Some(T0 + 1800));
+    }
+}
+
+#[test]
+fn zai_chunked_exhaustion_trailer_corrects_only_its_own_hold() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let body = r#"{"error":{"code":"1310","message":"Weekly/Monthly Limit Exhausted."}}"#;
+    let header = "HTTP/1.1 429 Too Many Requests\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let partial =
+        zai_launch("weekly", "opencode", &format!("{header}{:x}\r\n{body}\r\n0\r", body.len()));
+    let complete = format!("{partial}Retry-After: 120\r\n\r\n");
+
+    for (incremental, independent) in [(false, None), (true, None), (true, Some(240))] {
+        clock.set(T0);
+        let tmp = zai_workspace();
+        let ingest = |log: &str| {
+            ingest_launch_log_since(tmp.path(), log, "", Some(1), Some(T0))
+                .unwrap()
+                .mark
+                .unwrap()
+        };
+        if incremental {
+            assert_eq!(ingest(&partial).resets_at, Some(T0 + 21_600));
+        }
+        if let Some(seconds) = independent {
+            ingest(&zai_launch(
+                "independent",
+                "opencode",
+                &format!("HTTP/1.1 429 Too Many Requests\nRetry-After: {seconds}\n{body}"),
+            ));
+        }
+        clock.set(T0 + 1);
+        let deadline = T0 + independent.unwrap_or(120);
+        let mark = ingest(&complete);
+        assert_eq!(mark.resets_at, Some(deadline));
+        assert_eq!(mark.model_class, None);
+        assert_eq!(ingest(&complete), mark);
+        assert!(bad_marks::active_mark_for_class(
+            &pool_root(tmp.path()),
+            "zai",
+            "alpha",
+            Some("glm-5-flash"),
+            deadline + 1,
+        )
+        .unwrap()
+        .is_none());
+    }
+}
+
+#[test]
+fn zai_success_with_unreadable_releases_keeps_the_pool_selectable() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
+    let releases = root.join("zai/.released_accounts.json");
+    std::fs::write(&releases, "{").unwrap();
+    let check_selectable = || {
+        let pool = registry::list_provider(&root, "zai").unwrap();
+        assert_eq!(pool.len(), 2);
+        assert!(pool.iter().all(|a| a.selectable()));
+    };
+    let ingest = |id, event, exit| {
+        ingest_launch_log(tmp.path(), &zai_launch(id, "opencode", event), "", Some(exit))
+    };
+    let success = r#"{"type":"text","part":{"text":"OK"}}"#;
+    check_selectable();
+    assert!(ingest("initial-success", success, 0).is_none());
+    check_selectable();
+    ingest("first", "Error: rate limit reached", 1)
+        .unwrap()
+        .mark
+        .unwrap();
+    clock.set(T0 + 40);
+    assert!(ingest("success", success, 0).is_none());
+    check_selectable();
+    let mark = ingest("next", "Error: rate limit reached", 1)
+        .unwrap()
+        .mark
+        .unwrap();
+    assert!((T0 + 64..=T0 + 76).contains(&mark.resets_at.unwrap()), "{mark:?}");
+    assert_eq!(std::fs::read_to_string(releases).unwrap(), "{");
+}
+
+#[test]
+fn zai_completed_http_generation_resets_once_even_when_ingested_in_parts() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let json = r#"{"object":"chat.completion","choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}"#;
+    let stream = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"}}]}\r\n\r\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n",
+        "data: [DONE]\r\n\r\n",
+    );
+    for (framing, media, body) in [
+        (Some("length"), "application/json", json),
+        (Some("chunked"), "application/json", json),
+        (Some("chunked"), "text/event-stream", stream),
+        (Some("length"), "text/event-stream", stream),
+        (None, "text/event-stream", stream),
+    ] {
+        clock.set(T0);
+        let tmp = zai_workspace();
+        let refuse = |id| {
+            let log = zai_launch(id, "opencode", "Error: rate limit reached");
+            let mark = ingest_launch_log(tmp.path(), &log, "", Some(1))
+                .unwrap()
+                .mark
+                .unwrap();
+            mark.resets_at.unwrap() - bad_marks::epoch_now()
+        };
+        let header = format!("HTTP/1.1 200 OK\r\nContent-Type: {media}\r\n");
+        let frame = |body: &str| {
+            if framing.is_none() {
+                format!("{header}\r\n{body}")
+            } else if framing == Some("chunked") {
+                format!(
+                    "{header}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                    body.len()
+                )
+            } else {
+                format!("{header}Content-Length: {}\r\n\r\n{body}\n", body.len())
+            }
+        };
+        let first = refuse("first");
+        assert!((24..=36).contains(&first));
+        clock.set(T0 + 40);
+        let health = zai_launch("health", "opencode", &frame(r#"{"status":"ok"}"#));
+        assert!(ingest_launch_log(tmp.path(), &health, "", Some(0)).is_none());
+        if media == "text/event-stream" {
+            for invalid in [
+                "data: [DONE]\r\n\r\n",
+                stream.split("data: [DONE]").next().unwrap(),
+                &stream.replace("\"stop\"", "\"error\""),
+            ] {
+                let log = zai_launch("incomplete-stream", "opencode", &frame(invalid));
+                assert!(ingest_launch_log(tmp.path(), &log, "", Some(0)).is_none());
+            }
+        }
+        let generation = zai_launch("generation", "opencode", &frame(body));
+        let partial_len = body.find("[DONE]").unwrap_or(body.len() - 1);
+        let incomplete = &generation[..generation.find(body).unwrap() + partial_len];
+        assert!(ingest_launch_log(tmp.path(), incomplete, "", Some(0)).is_none());
+        assert!((48..=72).contains(&refuse("after-partial")));
+        clock.set(T0 + 120);
+        assert!(ingest_launch_log(tmp.path(), &generation, "", Some(0)).is_none());
+        let first = refuse("after-complete");
+        assert!((24..=36).contains(&first), "refusal after HTTP generation lasted {first}s");
+        clock.set(T0 + 160);
+        assert!(ingest_launch_log(tmp.path(), &generation, "", Some(0)).is_none());
+        assert!((48..=72).contains(&refuse("after-replay")));
+    }
+}
+
+#[test]
+fn zai_success_on_another_class_resets_the_streak_in_either_delivery_order() {
+    let _clock = bad_marks::test_clock::pin(T0 + 4);
+    for reverse in [false, true] {
+        let tmp = zai_workspace();
+        let refusal = zai_launch("refused", "opencode", "Error: rate limit reached");
+        let success = |id| {
+            zai_launch(id, "opencode", r#"{"type":"text","part":{"text":"OK"}}"#)
+                .replace("glm-5", "model-b")
+        };
+        let mut history = [
+            (refusal, 1, T0),
+            (success("ok"), 0, T0 + 1),
+            (success("ok2"), 0, T0 + 3),
+        ];
+        if reverse {
+            history.reverse();
+        }
+        for (log, exit, at) in history {
+            let _ = ingest_launch_log_since(tmp.path(), &log, "", Some(exit), Some(at));
+        }
+        let mark = bad_marks::active_mark_for_class(
+            &pool_root(tmp.path()),
+            "zai",
+            "alpha",
+            Some("glm-5"),
+            T0 + 4,
+        )
+        .unwrap()
+        .expect("the other model's success leaves this class held");
+        assert!((T0 + 24..=T0 + 36).contains(&mark.resets_at.unwrap()));
+        for (id, at) in [("between", T0 + 2), ("next", T0 + 4)] {
+            let log = zai_launch(id, "opencode", "Error: rate limit reached").replace("glm-5", id);
+            let next = ingest_launch_log_since(tmp.path(), &log, "", Some(1), Some(at))
+                .unwrap()
+                .mark
+                .unwrap();
+            assert!((at + 24..=at + 36).contains(&next.resets_at.unwrap()), "{next:?}");
+        }
+    }
+}
+
+#[test]
+fn zai_older_launch_reprices_the_later_refusal_on_its_own_class() {
+    let _clock = bad_marks::test_clock::pin(T0 + 1);
+    for order in [[0, 1], [1, 0]] {
+        let tmp = zai_workspace();
+        for i in order {
+            let class = ["model-a", "model-b"][i];
+            let contents =
+                zai_launch(class, "opencode", "Error: rate limit reached").replace("glm-5", class);
+            ingest_launch_log_since(tmp.path(), &contents, "", Some(1), Some(T0 + i as u64))
+                .unwrap();
+        }
+        for (class, range) in [
+            ("model-a", T0 + 24..=T0 + 36),
+            ("model-b", T0 + 1 + 48..=T0 + 1 + 72),
+        ] {
+            let mark = bad_marks::active_mark_for_class(
+                &pool_root(tmp.path()),
+                "zai",
+                "alpha",
+                Some(class),
+                T0 + 1,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(range.contains(&mark.resets_at.unwrap()), "{order:?}: {mark:?}");
+        }
+    }
+}
+
+#[test]
+fn zai_appended_retry_after_is_anchored_to_the_original_response() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let contents = zai_launch("partial", "opencode", "Error: rate limit reached");
+    let ingest = |log: &str| {
+        ingest_launch_log(tmp.path(), log, "", Some(1))
+            .unwrap()
+            .mark
+    };
+    assert!((T0 + 24..=T0 + 36).contains(&ingest(&contents).unwrap().resets_at.unwrap()));
+    clock.set(T0 + 50);
+    let continued = format!("{contents}Retry-After: 1800\n");
+    assert_eq!(ingest(&continued).unwrap().resets_at, Some(T0 + 1800));
+    clock.set(T0 + 1801);
+    assert!(ingest(&continued).is_none());
+    let next = ingest(&zai_launch("next", "opencode", "Error: rate limit reached")).unwrap();
+    assert!((T0 + 1801 + 24..=T0 + 1801 + 36).contains(&next.resets_at.unwrap()));
+}
+
+#[test]
+fn zai_short_provider_correction_replaces_only_its_own_provisional_deadline() {
+    let clock = bad_marks::test_clock::pin(T0);
+    for (independent, arrived_first) in [(false, false), (true, true), (true, false)] {
+        clock.set(T0);
+        let tmp = zai_workspace();
+        let ingest = |log: &str| {
+            ingest_launch_log(tmp.path(), log, "", Some(1))
+                .unwrap()
+                .mark
+        };
+        let partial = zai_launch("partial", "opencode", "Error: rate limit reached");
+        let other =
+            zai_launch("independent", "opencode", "Error: rate limit reached\nRetry-After: 15");
+        if independent && arrived_first {
+            ingest(&other);
+        }
+        assert!((T0 + 24..=T0 + 36).contains(&ingest(&partial).unwrap().resets_at.unwrap()));
+        if independent && !arrived_first {
+            ingest(&other);
+        }
+        clock.set(T0 + 2);
+        let complete = format!("{partial}Retry-After: 5\n");
+        let deadline = T0 + if independent { 15 } else { 5 };
+        assert_eq!(ingest(&complete).unwrap().resets_at, Some(deadline));
+        clock.set(deadline);
+        assert!(ingest(&complete).is_none());
+    }
+
+    // The proxy's provider-directed writer also contributes an independent
+    // deadline, even when it is initially hidden by the local one.
+    clock.set(T0);
+    let tmp = zai_workspace();
+    let partial = zai_launch("proxied-peer", "opencode", "Error: rate limit reached");
+    ingest_launch_log(tmp.path(), &partial, "", Some(1)).unwrap();
+    bad_marks::escalate_bad_until_for_class(
+        &pool_root(tmp.path()),
+        "zai",
+        "alpha",
+        "provider Retry-After",
+        T0 + 15,
+        Some("glm-5"),
+        T0,
+    )
+    .unwrap();
+    let corrected = ingest_launch_log(tmp.path(), &format!("{partial}Retry-After: 5"), "", Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert_eq!(corrected.resets_at, Some(T0 + 15));
+
+    // A header can first arrive after its own deadline but while the local
+    // provisional hold is still active.
+    clock.set(T0);
+    let tmp = zai_workspace();
+    let partial = zai_launch("expired", "opencode", "Error: rate limit reached");
+    ingest_launch_log(tmp.path(), &partial, "", Some(1)).unwrap();
+    clock.set(T0 + 10);
+    assert!(ingest_launch_log(tmp.path(), &format!("{partial}Retry-After: 5"), "", Some(1))
+        .unwrap()
+        .mark
+        .is_none());
+}
+
+#[test]
+fn zai_delayed_success_reprices_the_later_models_existing_mark() {
+    let _clock = bad_marks::test_clock::pin(T0 + 10);
+    for later_success_seen in [false, true] {
+        let tmp = zai_workspace();
+        let later = zai_launch("later", "opencode", "Error: rate limit reached")
+            .replace("glm-5", "model-b");
+        let ingest = |log: &str, at| {
+            ingest_launch_log_since(tmp.path(), log, "", Some(1), Some(at))
+                .unwrap()
+                .mark
+                .unwrap()
+        };
+        ingest(&zai_launch("before", "opencode", "Error: rate limit reached"), T0);
+        let second = ingest(&later, T0 + 2);
+        let second_delay = second.resets_at.unwrap() - (T0 + 2);
+        assert!((48..=72).contains(&second_delay));
+        let success = |id| {
+            zai_launch(id, "opencode", r#"{"type":"text","part":{"text":"OK"}}"#)
+                .replace("glm-5", "model-c")
+        };
+        if later_success_seen {
+            assert!(ingest_launch_log_since(
+                tmp.path(),
+                &success("newer"),
+                "",
+                Some(0),
+                Some(T0 + 5)
+            )
+            .is_none());
+        }
+        assert!(ingest_launch_log_since(tmp.path(), &success("late"), "", Some(0), Some(T0 + 1))
+            .is_none());
+        let repriced = ingest(&later, T0 + 10);
+        assert_eq!(repriced.resets_at, Some(T0 + 2 + second_delay / 2));
+        assert_eq!(repriced.model_class.as_deref(), Some("model-b"));
+        assert_eq!(repriced.observed_at, Some(T0 + 2));
+    }
+}
+
+#[test]
+fn pi_terminal_refusals_count_each_request_once_on_live_and_exit_scans() {
+    use crate::api_keys_pool::live_watch::LiveWatch;
+    let _clock = bad_marks::test_clock::pin(T0 + 5);
+    for (attempts, live) in [(1, false), (4, false), (4, true)] {
+        let tmp = zai_workspace();
+        let mut output = String::new();
+        for attempt in 0..attempts {
+            let message = serde_json::json!({
+                "role":"assistant", "provider":"zai", "model":"glm-5",
+                "timestamp":(T0 + attempt) * 1000, "stopReason":"error",
+                "errorMessage":r#"429: {"code":"1302","message":"Rate limit reached for requests"}"#
+            });
+            // Pi repeats the failed message in turn_end and agent_end.
+            for event in [
+                serde_json::json!({"type":"message_end","message":message}),
+                serde_json::json!({"type":"turn_end","message":message}),
+                serde_json::json!({"type":"agent_end","messages":[message]}),
+            ] {
+                output.push_str(&format!("{event}\n"));
+            }
+        }
+        let log = zai_launch("pi-retries", "pi", &output);
+        let mark = || {
+            bad_marks::active_mark(&pool_root(tmp.path()), "zai", "alpha", T0 + 5)
+                .unwrap()
+                .unwrap()
+        };
+        let live_mark = live.then(|| {
+            let path = tmp.path().join("pi.log");
+            std::fs::write(&path, &log).unwrap();
+            let mut watch = LiveWatch::new("");
+            watch.poll(&path);
+            watch
+                .take_zai_evidence(&path)
+                .unwrap()
+                .try_persist(tmp.path())
+                .unwrap();
+            mark()
+        });
+        assert!(ingest_launch_log(tmp.path(), &log, "", Some(0)).is_none());
+        let after = mark();
+        let seen = T0 + 5;
+        let nominal = 30 << (attempts - 1);
+        assert_eq!(after.observed_at, Some(seen));
+        assert!((nominal * 8 / 10..=nominal * 12 / 10).contains(&(after.resets_at.unwrap() - seen)));
+        if let Some(live_mark) = live_mark {
+            assert_eq!(after, live_mark);
+        }
+        assert!(ingest_launch_log(tmp.path(), &log, "", Some(0)).is_none());
+        assert_eq!(mark(), after);
+    }
+}
+
+#[test]
+fn zai_pi_preserves_the_provider_deadline_in_its_terminal_error() {
+    use crate::api_keys_pool::live_watch::LiveWatch;
+    let clock = bad_marks::test_clock::pin(T0);
+    for live in [false, true] {
+        let tmp = zai_workspace();
+        clock.set(T0 + 38);
+        let event = serde_json::json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant", "provider": "zai", "timestamp": T0 * 1000,
+                "stopReason": "error",
+                "errorMessage": r#"429: {"code":"1302","message":"Rate limit reached for requests","retry_after":1800}"#
+            }
+        });
+        let log = zai_launch("pi-with-retry", "pi", &event.to_string());
+        if live {
+            let path = tmp.path().join("pi.log");
+            std::fs::write(&path, &log).unwrap();
+            let mut watch = LiveWatch::new("");
+            watch.poll(&path);
+            watch
+                .take_zai_evidence(&path)
+                .unwrap()
+                .try_persist(tmp.path())
+                .unwrap();
+            clock.set(T0 + 75);
+        }
+        ingest_launch_log(tmp.path(), &log, "", Some(1)).unwrap();
+        let root = pool_root(tmp.path());
+        let mark = |now| bad_marks::active_mark(&root, "zai", "alpha", now).unwrap();
+        let until = T0 + 38 + 1800;
+        let held = mark(until - 1).expect("Pi's provider deadline is still active");
+        assert_eq!(held.observed_at, Some(T0 + 38));
+        assert_eq!(held.resets_at, Some(until));
+        assert!(mark(until).is_none());
+    }
+}
+
+#[test]
+fn zai_pi_cooldown_starts_when_the_terminal_refusal_is_observed() {
+    use crate::api_keys_pool::live_watch::LiveWatch;
+    let clock = bad_marks::test_clock::pin(T0);
+    for live in [false, true] {
+        let tmp = zai_workspace();
+        let event = serde_json::json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant", "provider": "zai", "timestamp": T0 * 1000,
+                "stopReason": "error",
+                "errorMessage": r#"429: {"code":"1302","message":"Rate limit reached for requests"}"#
+            }
+        });
+        let log = zai_launch("slow-pi", "pi", &event.to_string());
+        let reply = T0 + 38;
+        clock.set(reply);
+        if live {
+            let path = tmp.path().join("pi.log");
+            std::fs::write(&path, &log).unwrap();
+            let mut watch = LiveWatch::new("");
+            watch.poll(&path);
+            watch
+                .take_zai_evidence(&path)
+                .unwrap()
+                .try_persist(tmp.path())
+                .unwrap();
+        } else {
+            let _ = ingest_launch_log(tmp.path(), &log, "", Some(0));
+        }
+        let root = pool_root(tmp.path());
+        let mark = |now| bad_marks::active_mark(&root, "zai", "alpha", now).unwrap();
+        let first = mark(reply + 1).expect("the slow request must still be held after its reply");
+        assert_eq!(first.observed_at, Some(reply));
+        let until = first.resets_at.unwrap();
+        assert!((reply + 24..=reply + 36).contains(&until));
+
+        clock.set(reply + 20);
+        let _ = ingest_launch_log(tmp.path(), &log, "", Some(0));
+        assert_eq!(mark(reply + 20), Some(first));
+        assert!(mark(until).is_none());
+    }
+}
+
+#[test]
+fn zai_pi_completed_assistant_response_resets_the_key() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let refuse = |id| {
+        ingest_launch_log(
+            tmp.path(),
+            &zai_launch(id, "pi", "Error: rate limit reached"),
+            "",
+            Some(1),
+        )
+        .unwrap()
+        .mark
+        .unwrap()
+        .resets_at
+        .unwrap()
+            - bad_marks::epoch_now()
+    };
+    assert!((24..=36).contains(&refuse("first")));
+    clock.set(T0 + 40);
+    for (role, reason) in [
+        ("user", "stop"),
+        ("assistant", "error"),
+        ("assistant", "aborted"),
+    ] {
+        let event = serde_json::json!({"type":"message_end","message":{"role":role,"provider":"zai","stopReason":reason,"usage":{"input":1,"output":0}}});
+        assert!(ingest_launch_log(
+            tmp.path(),
+            &zai_launch(reason, "pi", &event.to_string()),
+            "",
+            Some(0)
+        )
+        .is_none());
+    }
+    assert!((48..=72).contains(&refuse("second")));
+    clock.set(T0 + 120);
+    let success = r#"{"type":"message_end","message":{"role":"assistant","provider":"zai","stopReason":"stop","usage":{"input":3,"output":2}}}"#;
+    assert!(ingest_launch_log(tmp.path(), &zai_launch("ok", "pi", success), "", Some(0)).is_none());
+    assert!((24..=36).contains(&refuse("third")));
+}
+
+#[test]
+fn review_zai_opencode_uses_retry_after_in_serialized_response_body() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let mut event: serde_json::Value = serde_json::from_str(CAPTURED_ZAI_RATE_LIMIT_EVENT).unwrap();
+    event["timestamp"] = (T0 * 1000).into();
+    let data = &mut event["error"]["data"];
+    let mut body: serde_json::Value =
+        serde_json::from_str(data["responseBody"].as_str().unwrap()).unwrap();
+    body["error"]["retry_after"] = 1800.into();
+    data["responseBody"] = body.to_string().into();
+
+    let log = zai_launch("native-error", "opencode", &event.to_string());
+    let mark = ingest_launch_log(tmp.path(), &log, "", Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert_eq!(mark.resets_at, Some(T0 + 1800));
+    let select = || {
+        crate::api_keys_pool::select::select_api_key_for(
+            tmp.path(),
+            "zai",
+            None,
+            Some("glm-5"),
+            None,
+        )
+    };
+    clock.set(T0 + 37);
+    assert!(select().is_err());
+    clock.set(T0 + 1800);
+    assert_eq!(select().unwrap().name, "alpha");
+}
+
+#[test]
+fn review_zai_pi_only_recovers_on_a_completion_from_zai() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let log =
+        zai_launch("refusal", "opencode", "HTTP/1.1 429 Too Many Requests\nRetry-After: 1800");
+    let mark = ingest_launch_log(tmp.path(), &log, "", Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert_eq!(mark.resets_at, Some(T0 + 1800));
+
+    clock.set(T0 + 11);
+    for (id, provider) in [
+        ("switched", Some("openai")),
+        ("unattributed", None),
+        ("matching", Some("zai")),
+    ] {
+        let mut event = serde_json::json!({"type":"message_end","message":{
+            "role":"assistant","stopReason":"stop","model":"glm-5",
+            "usage":{"input":3,"output":2}
+        }});
+        if let Some(provider) = provider {
+            event["message"]["provider"] = provider.into();
+        }
+        let log = zai_launch(id, "pi", &event.to_string());
+        assert!(ingest_launch_log(tmp.path(), &log, "", Some(0)).is_none());
+        let held = bad_marks::active_mark_for_class(
+            &pool_root(tmp.path()),
+            "zai",
+            "alpha",
+            Some("glm-5"),
+            bad_marks::epoch_now(),
+        )
+        .unwrap();
+        if provider == Some("zai") {
+            assert!(held.is_none());
+        } else {
+            assert_eq!(
+                held.and_then(|mark| mark.resets_at),
+                Some(T0 + 1800),
+                "{id} must leave the Z.ai hold in place",
+            );
+        }
+    }
+}
+
+#[test]
+fn zai_late_success_preserves_only_the_refusals_that_followed_it() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let refuse = |id, at| {
+        ingest_launch_log_since(
+            tmp.path(),
+            &zai_launch(id, "opencode", "Error: rate limit reached"),
+            "",
+            Some(1),
+            Some(at),
+        )
+        .unwrap()
+        .mark
+    };
+    assert!(refuse("before-success", T0).is_some());
+    clock.set(T0 + 100);
+    assert!(refuse("after-success", T0 + 100).is_some());
+    clock.set(T0 + 200);
+    let success = zai_launch("ok", "opencode", r#"{"type":"text","part":{"text":"OK"}}"#);
+    assert!(ingest_launch_log_since(tmp.path(), &success, "", Some(0), Some(T0 + 50)).is_none());
+    let second = refuse("next", T0 + 200).unwrap();
+    assert!((48..=72).contains(&(second.resets_at.unwrap() - (T0 + 200))), "{second:?}");
+    clock.set(T0 + 300);
+    assert!(refuse("late-pre-success-refusal", T0 + 2).is_none());
+    let third = refuse("last", T0 + 300).unwrap();
+    assert!((96..=144).contains(&(third.resets_at.unwrap() - (T0 + 300))), "{third:?}");
+}
+
+#[test]
+fn zai_healthy_proxy_success_preserves_late_launch_hold_for_its_model() {
+    use crate::api_keys_pool::select_api_key_for;
+
+    let _clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
+    bad_marks::observe_zai(
+        &root,
+        "alpha",
+        uuid::Uuid::nil(),
+        Some("glm-5.1"),
+        bad_marks::ZaiResponse::Success { at_ms: T0 * 1000 },
+    )
+    .unwrap();
+
+    let log = zai_launch("late-refusal", "opencode", "Error: rate limit reached");
+    let mark = ingest_launch_log_since(tmp.path(), &log, "", Some(1), Some(T0 - 3))
+        .unwrap()
+        .mark
+        .expect("success must preserve an earlier refusal's model hold");
+    assert!((T0 + 21..=T0 + 33).contains(&mark.resets_at.unwrap()), "{mark:?}");
+    let chosen =
+        select_api_key_for(tmp.path(), "zai", Some("TEST_KEY"), Some("glm-5"), None).unwrap();
+    assert_eq!(chosen.name, "beta");
+    assert!(bad_marks::active_mark_for_class(&root, "zai", "alpha", Some("glm-5.1"), T0)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn zai_healthy_proxy_success_resets_streak_with_earlier_launch_history() {
+    use crate::api_keys_pool::MarkWrite;
+
+    let _clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    let success = zai_launch("old-success", "opencode", r#"{"type":"text","part":{"text":"OK"}}"#);
+    assert!(ingest_launch_log_since(tmp.path(), &success, "", Some(0), Some(T0 - 180)).is_none());
+    bad_marks::observe_zai(
+        &root,
+        "alpha",
+        uuid::Uuid::nil(),
+        Some("glm-5.1"),
+        bad_marks::ZaiResponse::Success { at_ms: T0 * 1000 },
+    )
+    .unwrap();
+
+    let log = zai_launch("late-refusal", "opencode", "Error: rate limit reached");
+    assert!(ingest_launch_log_since(tmp.path(), &log, "", Some(1), Some(T0 - 120))
+        .unwrap()
+        .mark
+        .is_none());
+    let next = bad_marks::observe_zai(
+        &root,
+        "alpha",
+        uuid::Uuid::nil(),
+        Some("glm-5.1"),
+        bad_marks::ZaiResponse::Refusal {
+            at_ms: T0 * 1000 + 1,
+        },
+    )
+    .unwrap();
+    let [(_, MarkWrite::Written(mark))] = next.as_slice() else {
+        panic!("expected one written mark, got {next:?}");
+    };
+    assert!((T0 + 24..=T0 + 36).contains(&mark.resets_at.unwrap()), "{mark:?}");
+}
+
+#[test]
+fn zai_exit_preserves_a_plain_refusal_before_a_timestamped_success() {
+    let clock = bad_marks::test_clock::pin(T0 + 70);
+    let success = serde_json::json!({"type":"text","timestamp":(T0+45)*1000+500,
+        "part":{"text":"OK","messageID":"one"}});
+    let refusals = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1800\r\n\r\n\
+                    HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n";
+    for prior_scan in [false, true] {
+        let tmp = zai_workspace();
+        clock.set(T0 + 70);
+        if prior_scan {
+            let prefix = zai_launch("mixed", "opencode", refusals);
+            let mark = ingest_launch_log(tmp.path(), &prefix, "", Some(1))
+                .unwrap()
+                .mark
+                .unwrap();
+            assert_eq!(mark.resets_at, Some(T0 + 70 + 1800));
+        }
+        let contents = zai_launch(
+            "mixed",
+            "opencode",
+            &format!("{refusals}{success}\nError: connection reset"),
+        );
+        for _ in 0..2 {
+            let _ = ingest_launch_log(tmp.path(), &contents, "", Some(1));
+            assert!(bad_marks::active_mark(&pool_root(tmp.path()), "zai", "alpha", T0 + 70)
+                .unwrap()
+                .is_none());
+        }
+        clock.set(T0 + 150);
+        let next = zai_launch("next", "opencode", "Error: rate limit reached");
+        let mark = ingest_launch_log(tmp.path(), &next, "", Some(1))
+            .unwrap()
+            .mark
+            .unwrap();
+        assert!((24..=36).contains(&(mark.resets_at.unwrap() - (T0 + 150))), "{mark:?}");
+    }
+}
+
+#[test]
+fn zai_delayed_native_events_use_the_response_timestamp() {
+    let clock = bad_marks::test_clock::pin(T0 + 10);
+    let tmp = zai_workspace();
+    let event = serde_json::json!({"type":"error", "timestamp":T0 * 1000 + 900,
+        "error":{"status":429, "message":"rate limit"}});
+    let contents = zai_launch("later", "opencode", &event.to_string());
+    let first = ingest_launch_log(tmp.path(), &contents, "", Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert!((T0 + 24..=T0 + 36).contains(&first.resets_at.unwrap()), "{first:?}");
+
+    clock.set(T0 + 50);
+    let event = serde_json::json!({"type":"message_end","message":{"role":"assistant",
+        "provider":"zai","stopReason":"stop","timestamp":T0 * 1000 + 100,"usage":{"output":1}}});
+    let success = zai_launch("earlier", "pi", &event.to_string());
+    assert!(ingest_launch_log(tmp.path(), &success, "", Some(0)).is_none());
+    let next = zai_launch("next", "opencode", "Error: rate limit reached");
+    let second = ingest_launch_log(tmp.path(), &next, "", Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert!((48..=72).contains(&(second.resets_at.unwrap() - (T0 + 50))), "{second:?}");
+}
+
 /// #16597: a proxied launch's usage marker carries the instant its proxy saw
 /// the provider refuse a request, and the exit-time pass orders its own
 /// evidence by it. A release between that refusal and the run's exit is

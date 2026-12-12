@@ -577,6 +577,7 @@ pub(super) fn run_role_with_timeout(
                 provider_health_feedback::apply_role_tick_provider_health_feedback_in(
                     workspace_root,
                     tick_log,
+                    &log_path,
                     admission,
                     &tick_anchor,
                     status.code(),
@@ -665,6 +666,7 @@ pub(super) fn run_role_with_timeout(
                 provider_health_feedback::apply_role_tick_provider_health_feedback_in(
                     workspace_root,
                     tick_log,
+                    &log_path,
                     admission,
                     &tick_anchor,
                     status.code(),

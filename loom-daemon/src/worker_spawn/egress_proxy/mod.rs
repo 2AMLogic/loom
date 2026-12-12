@@ -59,6 +59,22 @@
 //! `loom-daemon worker proxy-rotate`, [`rotate_client`]). The native path
 //! installs nothing, and every rotation request there is refused.
 
+/// HTTP replies may complete before the local marks writer. Wait for the
+/// specific state transition a loopback test is asserting.
+#[cfg(test)]
+async fn wait_for<T>(mut read: impl FnMut() -> Option<T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(value) = read() {
+                return value;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected proxy observation to commit")
+}
+
 #[cfg(test)]
 #[path = "contained_tests.rs"]
 mod contained_tests;
@@ -98,6 +114,7 @@ pub struct Placeholder(String);
 /// Prefix every placeholder carries. Public so a test — or an operator
 /// grepping a container — can assert on it.
 pub const PLACEHOLDER_PREFIX: &str = "loom-placeholder-";
+pub(crate) const DISPATCH_MARKER_PREFIX: &str = "# LOOM_EGRESS_PROXY launch=";
 
 impl Placeholder {
     #[must_use]
@@ -660,6 +677,7 @@ fn prepare_scoped(
         (Some(site), Some(account)) if resolved.source == credential::Source::Pool => {
             Some(PoolAttribution {
                 site: site.clone(),
+                generation: resolved.generation,
                 account: account.clone(),
                 model_class: bad_marks::normalize_model_class(&selection.model),
             })
@@ -718,6 +736,7 @@ fn observe_context(runtime: &str, selection: &Selection, seat: &str) -> observe:
 struct PoolAttribution {
     /// The pool the credential was selected from, as the selection resolved it.
     site: crate::api_keys_pool::fleet::Site,
+    generation: uuid::Uuid,
     account: String,
     model_class: Option<String>,
 }
@@ -765,6 +784,7 @@ fn arm(
     let mut record =
         Record::new(launch_id.clone(), provider, upstream.clone(), declared.header, secret);
     if let Some(attribution) = pool_attribution {
+        record.pool_generation = attribution.generation;
         record = record.with_pool_account(
             attribution.site,
             attribution.account,
@@ -793,7 +813,7 @@ fn arm(
         assignments.push((name.clone(), base_url.clone()));
     }
     let marker = format!(
-        "# LOOM_EGRESS_PROXY launch={launch_id} upstream={}://{} bind={} base_url={base_url} header={}",
+        "{DISPATCH_MARKER_PREFIX}{launch_id} upstream={}://{} bind={} base_url={base_url} header={}",
         if declared.upstream.starts_with("http://") { "http" } else { "https" },
         upstream.authority(),
         bound.addr(),

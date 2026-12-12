@@ -24,17 +24,21 @@
 //! `tokens_pool::record_terminal_for_model_with_reset`, and the sole producers
 //! for #8058 Phase 2's class-scoped `class_cooldowns` marks.
 
+use std::collections::VecDeque;
+use std::io::Read;
+
 use super::*;
+use crate::api_keys_pool::ingest::{self, ZaiLiveEvidence};
 use crate::sweep_registry::step_spawn::ended::ProviderRefusal;
 use crate::tokens_pool::codex_reset::exhaustion_reset_horizon_in;
 
-/// One live sweep's in-run watcher and the mark it wrote, if any (#11286).
+/// One live sweep's watcher and the marks it reported (#11286).
 struct InRunWatch {
     watch: crate::api_keys_pool::live_watch::LiveWatch,
-    mark: Option<crate::api_keys_pool::BadMark>,
-    /// When the watcher first acted on the exhaustion evidence — the instant
-    /// its horizon was anchored on, reused at exit so the same evidence
-    /// resolves the same deadline (#11286).
+    marks: Vec<crate::api_keys_pool::BadMark>,
+    /// Uncommitted observations, in poll order with their original times.
+    pending: VecDeque<Arc<ZaiLiveEvidence>>,
+    /// Non-Z.ai holds use this instant again at exit.
     evidence_at: Option<u64>,
 }
 
@@ -44,14 +48,30 @@ struct InRunWatch {
 static IN_RUN_WATCHES: std::sync::Mutex<std::collections::BTreeMap<String, InRunWatch>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Drop `sweep_id`'s in-run watcher, returning the mark it wrote (if any)
-/// and the instant its horizon was anchored on.
-fn forget_in_run_watch(sweep_id: &str) -> (Option<crate::api_keys_pool::BadMark>, Option<u64>) {
+fn forget_in_run_watch(sweep_id: &str) -> Option<InRunWatch> {
     IN_RUN_WATCHES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(sweep_id)
-        .map_or((None, None), |entry| (entry.mark, entry.evidence_at))
+}
+
+/// Find the dispatch on raw bytes so an invalid byte elsewhere in an
+/// append-only log cannot prevent us from interpreting this launch.
+fn api_key_dispatch_region<'a>(
+    contents: &'a [u8],
+    sweep_id: &str,
+    anchor: &str,
+) -> Option<std::borrow::Cow<'a, str>> {
+    use crate::step_dispatch::outcome_ledger::{dispatch_bounds, MissingSection};
+    match dispatch_bounds(contents, sweep_id) {
+        Ok(range) => Some(String::from_utf8_lossy(&contents[range])),
+        Err(MissingSection::Absent) => None,
+        Err(MissingSection::Headerless) => {
+            let text = String::from_utf8_lossy(contents);
+            let region = ingest::region_after(&text, anchor)?;
+            Some(std::borrow::Cow::Owned(region.to_owned()))
+        }
+    }
 }
 
 /// The Codex validate-then-write core both dispatch surfaces share — the
@@ -231,33 +251,27 @@ impl SweepRegistry {
         // anchors its horizon on the watcher's instant, so re-reading the
         // same evidence resolves the deadline already written instead of
         // `exit time + window` (which would extend the hold and re-count).
-        let (live_mark, evidence_at) = forget_in_run_watch(sweep_id);
-        let Ok(contents) = std::fs::read_to_string(log_path) else {
+        let mut live = forget_in_run_watch(sweep_id);
+        let Ok(mut log) = std::fs::File::open(log_path) else {
             return;
         };
-        // #16599: read only this dispatch's own section of an append-mode log.
-        // `rfind("sweep_id=<id>")` takes the last mention to EOF, so a tool
-        // result echoing the id hides the current launch and a later dispatch's
-        // refusal can be read as this one's. A log with dispatch headers none
-        // of which names this sweep carries no evidence about it.
-        let (region, anchor) = match crate::step_dispatch::outcome_ledger::dispatch_section(
-            &contents,
-            sweep_id.as_str(),
-        ) {
-            crate::step_dispatch::outcome_ledger::DispatchSection::Section(text) => {
-                (text, String::new())
-            }
-            crate::step_dispatch::outcome_ledger::DispatchSection::Absent => return,
-            crate::step_dispatch::outcome_ledger::DispatchSection::Headerless(text) => {
-                (text, format!("sweep_id={sweep_id}"))
-            }
+        let mut contents = Vec::new();
+        if log.read_to_end(&mut contents).is_err() {
+            return;
+        }
+        let anchor = format!("sweep_id={sweep_id}");
+        let Some(region) = api_key_dispatch_region(&contents, sweep_id, &anchor) else {
+            return;
         };
-        let Some(feedback) = crate::api_keys_pool::ingest::ingest_launch_log_since(
+        let Some(feedback) = ingest::ingest_launch_region(
             &self.config.workspace_root,
-            region,
+            &region,
             &anchor,
             exit_code,
-            evidence_at,
+            live.as_ref().and_then(|live| live.evidence_at),
+            Some(log_path),
+            live.as_mut()
+                .map_or(&[][..], |live| live.pending.make_contiguous()),
         ) else {
             return;
         };
@@ -293,7 +307,11 @@ impl SweepRegistry {
         }
         // `record_api_key` counts only a `Some` mark, so an exit that finds
         // the hold lapsed (`mark: None`) is not counted either.
-        if feedback.mark != live_mark {
+        if !feedback
+            .mark
+            .as_ref()
+            .is_some_and(|mark| live.as_ref().is_some_and(|live| live.marks.contains(mark)))
+        {
             crate::observability::ops::pool_marks::record_api_key(&feedback);
         }
         log::warn!("sweep_registry: {sweep_id} {}", feedback.detail);
@@ -307,13 +325,22 @@ impl SweepRegistry {
     /// [`crate::api_keys_pool::live_watch`]'s and
     /// [`crate::api_keys_pool::ingest::apply_mark`]'s; this is a call site.
     pub(crate) fn watch_in_run_exhaustion(&self, sweep_id: &SweepId) {
-        let Some(info) = self.entries.get(sweep_id) else {
-            return;
-        };
-        if !crate::worker_spawn::is_native(&info.runtime) {
-            return;
+        if let Some(pending) = self.poll_in_run_exhaustion(sweep_id) {
+            Self::persist_in_run_zai(&self.config.workspace_root, sweep_id, &pending);
         }
-        let decided = {
+    }
+
+    /// Observe now, so a busy pool cannot shift a response's deadline. The
+    /// periodic reaper writes the batch after releasing the registry mutex.
+    pub(in crate::sweep_registry) fn poll_in_run_exhaustion(
+        &self,
+        sweep_id: &SweepId,
+    ) -> Option<Arc<ZaiLiveEvidence>> {
+        let info = self.entries.get(sweep_id)?;
+        if !crate::worker_spawn::is_native(&info.runtime) {
+            return None;
+        }
+        let (observation, pending) = {
             let mut watches = IN_RUN_WATCHES
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -324,41 +351,54 @@ impl SweepRegistry {
                     .get(id)
                     .is_some_and(|entry| matches!(entry.state, SweepState::Running))
             });
-            watches
+            let entry = watches
                 .entry(sweep_id.to_string())
                 .or_insert_with(|| InRunWatch {
                     watch: crate::api_keys_pool::live_watch::LiveWatch::new(format!(
                         "sweep_id={sweep_id}"
                     )),
-                    mark: None,
+                    marks: Vec::new(),
+                    pending: VecDeque::new(),
                     evidence_at: None,
-                })
-                .watch
-                .poll(&info.log_path)
+                });
+            let observation = entry.watch.poll(&info.log_path);
+            if let Some(batch) = entry.watch.take_zai_evidence(&info.log_path) {
+                entry.pending.push_back(Arc::new(batch));
+            }
+            (observation, entry.pending.front().cloned())
         };
-        let Some(decided) = decided else {
-            return;
+        let Some(decided) = observation else {
+            return pending;
         };
         let evidence_at = crate::api_keys_pool::bad_marks::epoch_now();
-        let Some(feedback) = crate::api_keys_pool::ingest::apply_mark_at(
+        let feedback = ingest::apply_mark_at(
             &self.config.workspace_root,
             decided.record,
             decided.classification,
             &decided.provider_text,
             "the live launch log",
             evidence_at,
-        ) else {
-            return;
-        };
-        crate::observability::ops::pool_marks::record_api_key(&feedback);
-        log::warn!("sweep_registry: {sweep_id} (in-run) {}", feedback.detail);
-        if let Some(entry) = IN_RUN_WATCHES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(sweep_id.as_str())
-        {
-            entry.mark = feedback.mark;
-            entry.evidence_at = Some(evidence_at);
+        );
+        finish_in_run_feedback(sweep_id, feedback, Some(evidence_at), None);
+        pending
+    }
+
+    pub(in crate::sweep_registry) fn persist_in_run_zai(
+        workspace: &Path,
+        sweep_id: &SweepId,
+        pending: &Arc<ZaiLiveEvidence>,
+    ) {
+        let mut next = Some(Arc::clone(pending));
+        while let Some(batch) = next {
+            match batch.try_persist(workspace) {
+                Ok(feedback) => {
+                    next = finish_in_run_feedback(sweep_id, feedback, None, Some(&batch));
+                }
+                Err(error) => {
+                    log::warn!("sweep_registry: {sweep_id} (in-run) could not record Z.ai responses: {error}");
+                    break;
+                }
+            }
         }
     }
 
@@ -378,6 +418,40 @@ impl SweepRegistry {
             signature,
         )
     }
+}
+
+fn finish_in_run_feedback(
+    sweep_id: &SweepId,
+    feedback: impl IntoIterator<Item = ingest::LaunchFeedback>,
+    evidence_at: Option<u64>,
+    pending: Option<&Arc<ZaiLiveEvidence>>,
+) -> Option<Arc<ZaiLiveEvidence>> {
+    let mut watches = IN_RUN_WATCHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut entry = watches.get_mut(sweep_id.as_str());
+    for feedback in feedback {
+        crate::observability::ops::pool_marks::record_api_key(&feedback);
+        log::warn!("sweep_registry: {sweep_id} (in-run) {}", feedback.detail);
+        if let (Some(entry), Some(mark)) = (entry.as_deref_mut(), feedback.mark) {
+            entry
+                .marks
+                .retain(|previous| previous.model_class != mark.model_class);
+            entry.marks.push(mark);
+        }
+    }
+    let entry = entry?;
+    if evidence_at.is_some() {
+        entry.evidence_at = evidence_at;
+    }
+    if pending
+        .zip(entry.pending.front())
+        .is_some_and(|(sent, front)| Arc::ptr_eq(sent, front))
+    {
+        entry.pending.pop_front();
+        return entry.pending.front().cloned();
+    }
+    None
 }
 
 #[cfg(test)]

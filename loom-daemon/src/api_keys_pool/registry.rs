@@ -14,6 +14,7 @@
 //! ever hands one back. That is the mechanism behind the "secret-free `list`
 //! and `health`" requirement, rather than a convention reviewers must uphold.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -146,10 +147,58 @@ fn account_path(root: &Path, provider: &str, name: &str) -> PathBuf {
     provider_dir(root, provider).join(format!("{name}.{ACCOUNT_FILE_EXT}"))
 }
 
+const REPLACING: &str = "# loom:account-replacement-pending\n";
+const RETIRING: &str = "# loom:account-retirement-pending\n";
+
+pub(super) fn is_retiring(path: &Path) -> Result<bool, String> {
+    let read = || -> std::io::Result<bool> {
+        let metadata = fs::metadata(path)?;
+        if !metadata.is_file()
+            || ![RETIRING.len() as u64, REPLACING.len() as u64].contains(&metadata.len())
+        {
+            return Ok(false);
+        }
+        let body = fs::read(path)?;
+        Ok(body == RETIRING.as_bytes() || body == REPLACING.as_bytes())
+    };
+    match read() {
+        Ok(retiring) => Ok(retiring),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot inspect retirement for {}: {e}", path.display())),
+    }
+}
+
+// A registration predating rotation is generation zero. The random, nonsecret
+// identifier survives removal so a name-only legacy launch can never claim the
+// replacement. Both retirement and replacement hold the marks lock.
+fn generation_path(root: &Path, name: &str) -> PathBuf {
+    provider_dir(root, "zai").join(format!(".{name}.generation"))
+}
+
+pub(crate) fn zai_generation(root: &Path, name: &str) -> Result<uuid::Uuid, String> {
+    validate_account(name)?;
+    match fs::read_to_string(generation_path(root, name)) {
+        Ok(text) => uuid::Uuid::parse_str(&text)
+            .map_err(|_| format!("invalid registration generation for zai/{name}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(uuid::Uuid::nil()),
+        Err(e) => Err(format!("cannot read registration generation for zai/{name}: {e}")),
+    }
+}
+
+fn advance_generation(root: &Path, name: &str) -> Result<(), String> {
+    write_secret(&generation_path(root, name), &uuid::Uuid::new_v4().to_string())
+}
+
 /// Parse an account file body into its single `KEY=value` assignment.
 ///
 /// Errors are shape descriptions only — the body is never echoed.
 fn parse_entry(body: &str) -> Result<Credential, String> {
+    if body == REPLACING {
+        return Err("account replacement pending; retry add --force or sync".into());
+    }
+    if body == RETIRING {
+        return Err("account retirement pending; retry removal".into());
+    }
     let mut found: Option<Credential> = None;
     for line in body.lines() {
         let line = line.trim();
@@ -211,100 +260,118 @@ fn describe(
     path: &Path,
     configured: &limits::ConfiguredLimits,
 ) -> ApiKeyAccount {
-    describe_for_class(root, provider, path, None, configured)
+    PoolSnapshot::read(root, provider, configured).describe(provider, path, None)
 }
 
-/// [`describe`], resolving bad marks for one model class (#8424 item 3).
-///
-/// `model_class = None` is the account-wide question and is exactly
-/// [`describe`]: any active mark makes the account [`Ineligible::Exhausted`].
-/// `Some(class)` narrows to the marks that block that class, so a same-account
-/// allowance for a different class stays selectable.
-fn describe_for_class(
-    root: &Path,
-    provider: &str,
-    path: &Path,
-    model_class: Option<&str>,
-    configured: &limits::ConfiguredLimits,
-) -> ApiKeyAccount {
-    let name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_string();
-    let disabled = read_list(root, provider, DISABLED_FILE);
-    let enabled = disabled.as_ref().is_ok_and(|names| !names.contains(&name));
-    let permissions_ok = permissions_ok(path);
-    let parsed = fs::read_to_string(path)
-        .map_err(|e| format!("unreadable: {}", e.kind()))
-        .and_then(|body| parse_entry(&body));
-    let (env_name, mut problem) = match parsed {
-        Ok(credential) => (Some(credential.env_name), None),
-        Err(problem) => (None, Some(problem)),
-    };
-    let active_mark = bad_marks::active_mark_for_class(
-        root,
-        provider,
-        &name,
-        model_class,
-        bad_marks::epoch_now(),
-    );
-    // One read answers every limit question: `.limits.json` merged with the
-    // workspace's config block (#14932), so a cap either source declares is
-    // enforced, and an entry neither can make sense of withholds.
-    let declared = limits::effective_limits(root, provider, configured)
-        .map(|all| all.get(&name).cloned().unwrap_or_default());
-    let ineligible = if problem.is_some() {
-        Some(Ineligible::Malformed)
-    } else if let Err(unreadable) = &disabled {
-        problem = Some(unreadable.clone());
-        Some(Ineligible::Unverifiable)
-    } else if !enabled {
-        Some(Ineligible::Disabled)
-    } else if let Err(unreadable) = &active_mark {
-        problem = Some(unreadable.clone());
-        Some(Ineligible::Unverifiable)
-    } else if let Err(unreadable) = &declared {
-        // An unreadable `.limits.json` — or a `runtimes.apiKeyLimits` entry
-        // that cannot be parsed — withholds the account for the same reason
-        // an unreadable `.disabled` does: the operator's declared ceiling is
-        // unknown, and guessing "unbounded" would breach it.
-        problem = Some(unreadable.clone());
-        Some(Ineligible::Unverifiable)
-    } else if let Ok(Some(mark)) = &active_mark {
-        problem = Some(format!(
-            "bad-marked — \"{}\"{}{}",
-            mark.reason,
-            mark.class_suffix(),
-            mark.resets_at.map_or(
-                " (no reset horizon; needs `api-keys unblock`)".to_string(),
-                |resets_at| format!(" (resets at unix {resets_at})")
-            )
-        ));
-        Some(Ineligible::Exhausted)
-    } else {
-        None
-    };
-    let known = declared.as_ref().ok().map(|declared| &declared.limits);
-    let source = |pick: fn(&limits::EffectiveLimits) -> limits::LimitSource| {
-        declared.as_ref().map_or(limits::LimitSource::Unknown, pick)
-    };
-    ApiKeyAccount {
-        provider: provider.to_string(),
-        name,
-        env_name,
-        path: path.to_path_buf(),
-        enabled,
-        permissions_ok,
-        ineligible,
-        problem,
-        max_concurrent: known.and_then(|l| l.max_concurrent),
-        exhaustion_window_secs: known.and_then(|l| l.exhaustion_window_secs),
-        plan_token_limit: known.and_then(|l| l.plan_token_limit),
-        max_concurrent_source: source(|d| d.max_concurrent_source),
-        exhaustion_window_secs_source: source(|d| d.exhaustion_window_secs_source),
-        plan_token_limit_source: source(|d| d.plan_token_limit_source),
-        resets_at: active_mark.ok().flatten().and_then(|mark| mark.resets_at),
+/// Read provider-wide eligibility inputs once per selection. A failed read
+/// withholds every account whose eligibility depends on that input.
+struct PoolSnapshot {
+    disabled: Result<Vec<String>, String>,
+    marks: Result<Vec<bad_marks::BadMark>, String>,
+    limits: Result<BTreeMap<String, limits::EffectiveLimits>, String>,
+    now: u64,
+}
+
+impl PoolSnapshot {
+    fn read(root: &Path, provider: &str, configured: &limits::ConfiguredLimits) -> Self {
+        Self {
+            disabled: read_list(root, provider, DISABLED_FILE),
+            marks: if provider == "zai" {
+                bad_marks::selection_marks(root)
+            } else {
+                bad_marks::read_marks(root, provider)
+            },
+            limits: limits::effective_limits(root, provider, configured),
+            now: bad_marks::epoch_now(),
+        }
+    }
+
+    fn describe(
+        &self,
+        provider: &str,
+        path: &Path,
+        normalized_class: Option<&str>,
+    ) -> ApiKeyAccount {
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let enabled = self
+            .disabled
+            .as_ref()
+            .is_ok_and(|names| !names.contains(&name));
+        let permissions_ok = permissions_ok(path);
+        let parsed = fs::read_to_string(path)
+            .map_err(|e| format!("unreadable: {}", e.kind()))
+            .and_then(|body| parse_entry(&body));
+        let (env_name, mut problem) = match parsed {
+            Ok(credential) => (Some(credential.env_name), None),
+            Err(problem) => (None, Some(problem)),
+        };
+        let active_mark = self
+            .marks
+            .as_ref()
+            .map(|marks| bad_marks::blocking_mark(marks, &name, normalized_class, self.now));
+        // One read answers every limit question: `.limits.json` merged with the
+        // workspace's config block (#14932), so a cap either source declares is
+        // enforced, and an entry neither can make sense of withholds.
+        let declared = self
+            .limits
+            .as_ref()
+            .map(|all| all.get(&name).cloned().unwrap_or_default());
+        let ineligible = if problem.is_some() {
+            Some(Ineligible::Malformed)
+        } else if let Err(unreadable) = &self.disabled {
+            problem = Some(unreadable.clone());
+            Some(Ineligible::Unverifiable)
+        } else if !enabled {
+            Some(Ineligible::Disabled)
+        } else if let Err(unreadable) = active_mark {
+            problem = Some(unreadable.clone());
+            Some(Ineligible::Unverifiable)
+        } else if let Err(unreadable) = declared {
+            // An unreadable `.limits.json` — or a `runtimes.apiKeyLimits` entry
+            // that cannot be parsed — withholds the account for the same reason
+            // an unreadable `.disabled` does: the operator's declared ceiling is
+            // unknown, and guessing "unbounded" would breach it.
+            problem = Some(unreadable.clone());
+            Some(Ineligible::Unverifiable)
+        } else if let Ok(Some(mark)) = &active_mark {
+            problem = Some(format!(
+                "bad-marked — \"{}\"{}{}",
+                mark.reason,
+                mark.class_suffix(),
+                mark.resets_at.map_or(
+                    " (no reset horizon; needs `api-keys unblock`)".to_string(),
+                    |resets_at| format!(" (resets at unix {resets_at})")
+                )
+            ));
+            Some(Ineligible::Exhausted)
+        } else {
+            None
+        };
+        let known = declared.as_ref().ok().map(|declared| &declared.limits);
+        let source = |pick: fn(&limits::EffectiveLimits) -> limits::LimitSource| {
+            declared.as_ref().map_or(limits::LimitSource::Unknown, pick)
+        };
+        ApiKeyAccount {
+            provider: provider.to_string(),
+            name,
+            env_name,
+            path: path.to_path_buf(),
+            enabled,
+            permissions_ok,
+            ineligible,
+            problem,
+            max_concurrent: known.and_then(|l| l.max_concurrent),
+            exhaustion_window_secs: known.and_then(|l| l.exhaustion_window_secs),
+            plan_token_limit: known.and_then(|l| l.plan_token_limit),
+            max_concurrent_source: source(|d| d.max_concurrent_source),
+            exhaustion_window_secs_source: source(|d| d.exhaustion_window_secs_source),
+            plan_token_limit_source: source(|d| d.plan_token_limit_source),
+            resets_at: active_mark.ok().flatten().and_then(|mark| mark.resets_at),
+        }
     }
 }
 
@@ -354,9 +421,12 @@ pub fn list_provider_for_class(
     model_class: Option<&str>,
     configured: &limits::ConfiguredLimits,
 ) -> Result<Vec<ApiKeyAccount>, PoolReadError> {
-    Ok(list_account_files(&provider_dir(root, provider))?
+    let files = list_account_files(&provider_dir(root, provider))?;
+    let snapshot = PoolSnapshot::read(root, provider, configured);
+    let class = model_class.and_then(bad_marks::normalize_model_class);
+    Ok(files
         .iter()
-        .map(|path| describe_for_class(root, provider, path, model_class, configured))
+        .map(|path| snapshot.describe(provider, path, class.as_deref()))
         .collect())
 }
 
@@ -395,6 +465,25 @@ pub fn read_credential(root: &Path, provider: &str, name: &str) -> Result<Creden
     parse_entry(&body).map_err(|e| format!("account {provider}/{name}: {e}"))
 }
 
+/// Read the key and registration together without taking a writer lock.
+pub(super) fn read_for_launch(
+    root: &Path,
+    provider: &str,
+    name: &str,
+) -> Result<(Credential, uuid::Uuid), String> {
+    if provider != "zai" {
+        return Ok((read_credential(root, provider, name)?, uuid::Uuid::nil()));
+    }
+    // Writers withhold the old key before advancing the generation and
+    // publish the replacement afterwards. Matching reads bracket one key.
+    let before = zai_generation(root, name)?;
+    let key = read_credential(root, provider, name)?;
+    if zai_generation(root, name)? != before {
+        return Err(format!("registration changed during selection of zai/{name}; retry"));
+    }
+    Ok((key, before))
+}
+
 /// Register a new account. `secret` is written to a `0600` file and is never
 /// returned, logged, or placed on a command line.
 ///
@@ -426,13 +515,40 @@ pub fn add(
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     restrict_dir(&dir);
     let path = account_path(root, provider, name);
-    if path.exists() && !force {
-        return Err(format!(
-            "account {provider}/{name} already exists at {}; pass --force to replace it",
-            path.display()
-        ));
+    {
+        let _locks = (provider == "zai")
+            .then(|| bad_marks::lock_store(root, "zai"))
+            .transpose()?;
+        if path.try_exists().map_err(|e| e.to_string())? {
+            if !force {
+                return Err(format!(
+                    "account {provider}/{name} already exists at {}; pass --force to replace it",
+                    path.display()
+                ));
+            }
+            if provider == "zai" {
+                let old = fs::read(&path)
+                    .map_err(|e| format!("cannot read account {provider}/{name}: {e}"))?;
+                if old == RETIRING.as_bytes() {
+                    return Err(format!(
+                        "retirement of {provider}/{name} is incomplete; retry removal"
+                    ));
+                }
+                if !std::str::from_utf8(&old)
+                    .ok()
+                    .and_then(|body| parse_entry(body).ok())
+                    .is_some_and(|key| key.value == secret)
+                {
+                    // An interrupted replacement stays unselectable. Retrying
+                    // --force (also used by sync) finishes the same cleanup.
+                    write_secret(&path, REPLACING)?;
+                    bad_marks::forget_zai_credential(root, name)?;
+                    advance_generation(root, name)?;
+                }
+            }
+        }
+        write_secret(&path, &format!("{env_name}={secret}\n"))?;
     }
-    write_secret(&path, &format!("{env_name}={secret}\n"))?;
     Ok(describe(root, provider, &path, &limits::ConfiguredLimits::EMPTY))
 }
 
@@ -503,6 +619,9 @@ pub fn remove(root: &Path, provider: &str, name: &str) -> Result<(), String> {
     validate_provider(provider)?;
     validate_account(name)?;
     let path = account_path(root, provider, name);
+    if provider == "zai" {
+        return remove_zai(root, name, &path);
+    }
     if !path.exists() {
         return Err(format!("no such account {provider}/{name}"));
     }
@@ -513,12 +632,37 @@ pub fn remove(root: &Path, provider: &str, name: &str) -> Result<(), String> {
     // disable, operator pin, or exhaustion mark. Best-effort: the key is
     // already gone, and leftover state only ever makes an account LESS
     // eligible, never more.
+    let _ = bad_marks::forget(root, provider, name);
+    forget_settings(root, provider, name);
+    Ok(())
+}
+
+fn remove_zai(root: &Path, name: &str, account: &Path) -> Result<(), String> {
+    let exists = |path: &Path| path.try_exists().map_err(|e| e.to_string());
+    if !exists(account)? {
+        return Err(format!("no such account zai/{name}"));
+    }
+    let _retirement = bad_marks::lock_store(root, "zai")?;
+    if !exists(account)? {
+        return Err(format!("no such account zai/{name}"));
+    }
+    // Leave an unusable entry in the same pool until its history is gone, so
+    // selection withholds it and retrying removal resolves to the same pool.
+    if !is_retiring(account)? {
+        scrub_in_place(account);
+        write_secret(account, RETIRING)?;
+    }
+    bad_marks::forget_locked(root, "zai", name)?;
+    advance_generation(root, name)?;
+    forget_settings(root, "zai", name);
+    fs::remove_file(account).map_err(|e| format!("cannot remove {}: {e}", account.display()))
+}
+
+fn forget_settings(root: &Path, provider: &str, name: &str) {
     let _ = set_listed(root, provider, DISABLED_FILE, name, false);
     let _ = set_listed(root, provider, ALLOWLIST_FILE, name, false);
-    let _ = bad_marks::forget(root, provider, name);
     let _ = limits::forget(root, provider, name);
     inflight::forget(root, provider, name);
-    Ok(())
 }
 
 /// Take an account out of (or back into) selection without touching its key.

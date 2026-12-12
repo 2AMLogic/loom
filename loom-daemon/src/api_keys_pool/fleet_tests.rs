@@ -9,9 +9,7 @@
 
 use super::*;
 use crate::api_keys_pool::bad_marks::{self, test_clock};
-use crate::api_keys_pool::classify::{
-    Classification, CAPTURED_ZAI_RATE_LIMIT_EVENT, CAPTURED_ZAI_WEEKLY_LIMIT_EVENT,
-};
+use crate::api_keys_pool::classify::{Classification, CAPTURED_ZAI_WEEKLY_LIMIT_EVENT};
 use crate::api_keys_pool::ingest::{ingest_launch_log_in, LaunchFeedback, LAUNCH_RECORD_PREFIX};
 use crate::api_keys_pool::registry::{add, set_enabled};
 use crate::api_keys_pool::select::{select_api_key_in, EmptyApiKeyPoolError, SelectedApiKey};
@@ -31,6 +29,8 @@ const A: &str = "host-a";
 const B: &str = "host-b";
 const CLASS: &str = "glm-5.3-flash";
 const OTHER_CLASS: &str = "glm-5.4";
+// Recovery tests exercise releases inside a known provider-directed window.
+const RATE_LIMIT: &str = "Error: rate limit reached\nRetry-After: 60";
 const ANCHOR: &str = "==== loom-daemon dispatch: sweep_id=sweep-16597 ====";
 /// A fixed instant (2027-01-15) the tests pin the clocks to.
 const T0: u64 = 1_800_000_000;
@@ -190,11 +190,12 @@ fn pin(captain: &TestCaptain, now: u64) -> test_clock::Pin {
 
 /// A retained launch log: the dispatch anchor, Loom's own launch record for a
 /// pool-selected run, then the harness's output.
-fn launch_log(account: &str, model: &str, output: &str) -> String {
+fn launch_log(account: &str, model: &str, output: &str, seen: u64) -> String {
     format!(
         "{ANCHOR}\n{LAUNCH_RECORD_PREFIX}{}\n{output}\n",
         serde_json::json!({
             "schema": 1,
+            "launchId": format!("test-{seen}"),
             "runtime": "opencode",
             "provider": "zai-coding-plan",
             "model": model,
@@ -219,13 +220,19 @@ fn ingest(
     output: &str,
     seen: Option<u64>,
 ) -> Option<LaunchFeedback> {
-    ingest_launch_log_in(&host.site, &launch_log(account, model, output), ANCHOR, Some(1), seen)
+    ingest_launch_log_in(
+        &host.site,
+        &launch_log(account, model, output, seen.unwrap_or_else(bad_marks::epoch_now)),
+        ANCHOR,
+        Some(1),
+        seen,
+    )
 }
 
 /// Mark `account` of `host` through the log ingest, the way a failed run on
 /// it does, and return the mark.
 fn ingested(host: &Host, account: &str, seen: u64) -> BadMark {
-    ingest(host, account, CLASS, CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(seen))
+    ingest(host, account, CLASS, RATE_LIMIT, Some(seen))
         .unwrap()
         .mark
         .unwrap()
@@ -272,11 +279,13 @@ fn a_mark_the_log_ingest_writes_is_published_and_the_next_host_skips_the_key() {
     let captain = TestCaptain::start();
     let a = Host::fleet(&captain, A, &["alpha", "beta"]);
     let b = Host::fleet(&captain, B, &["alpha", "beta"]);
-    let _clock = pin(&captain, T0);
+    let captured_at = 1_794_847_779;
+    let _clock = pin(&captain, captured_at);
     assert_eq!(b.chosen(Some(OTHER_CLASS)), "alpha", "nothing is held yet");
 
     // Host A's launch on `alpha` ran out for the week.
-    let feedback = ingest(&a, "alpha", CLASS, CAPTURED_ZAI_WEEKLY_LIMIT_EVENT, Some(T0)).unwrap();
+    let feedback =
+        ingest(&a, "alpha", CLASS, CAPTURED_ZAI_WEEKLY_LIMIT_EVENT, Some(captured_at)).unwrap();
     assert_eq!(feedback.classification, Classification::Exhausted);
     let mark = feedback.mark.unwrap();
     assert_eq!(mark.model_class, None, "a weekly exhaustion is the account's");
@@ -291,7 +300,7 @@ fn a_mark_the_log_ingest_writes_is_published_and_the_next_host_skips_the_key() {
             "account": "alpha",
             "kind": "exhausted",
             "resets_at": mark.resets_at,
-            "observed_at": T0,
+            "observed_at": captured_at,
         }]),
         "the report is the mark's scope, deadline and instant — no reason, no body"
     );
@@ -316,33 +325,34 @@ fn a_class_scoped_hold_leaves_other_classes_available_until_its_reset() {
     let b = Host::fleet(&captain, B, &["alpha"]);
     let clock = pin(&captain, T0);
 
-    let feedback = ingest(&a, "alpha", CLASS, CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(T0)).unwrap();
+    let feedback = ingest(&a, "alpha", CLASS, "Error: rate limit reached", Some(T0)).unwrap();
     assert_eq!(feedback.classification, Classification::RateLimited);
     let mark = feedback.mark.unwrap();
     assert_eq!(mark.model_class.as_deref(), Some(CLASS));
-    assert_eq!(mark.resets_at, Some(T0 + 60));
+    let reset = mark.resets_at.unwrap();
+    assert!((T0 + 24..=T0 + 36).contains(&reset));
     captain.reported(1);
     let reports = captain.reports();
     assert_eq!(reports[0]["observations"][0]["kind"], "rate_limited");
     assert_eq!(reports[0]["observations"][0]["model_class"], CLASS);
-    assert_eq!(reports[0]["observations"][0]["resets_at"], T0 + 60);
+    assert_eq!(reports[0]["observations"][0]["resets_at"], reset);
 
     // The hold is the class's: another class of the same key still launches.
     assert_eq!(b.chosen(Some(OTHER_CLASS)), "alpha");
 
     // One second before the reset the class itself is skipped, and B's own
     // pool says why and until when.
-    clock.set(T0 + 59);
-    captain.set(T0 + 59);
+    clock.set(reset - 1);
+    captain.set(reset - 1);
     let refused = b.refused(Some(CLASS));
     assert!(refused.contains("held by a fleet observation from host-a"), "{refused}");
     assert!(refused.contains("rate-limited [model-class:glm-5.3-flash]"), "{refused}");
-    assert!(refused.contains(&format!("resets at unix {}", T0 + 60)), "{refused}");
+    assert!(refused.contains(&format!("resets at unix {}", reset)), "{refused}");
     assert!(b.active("alpha", Some(CLASS)).is_none(), "B holds no mark of its own");
 
     // Eligible again at the reset instant, with nothing written on B.
-    clock.set(T0 + 60);
-    captain.set(T0 + 60);
+    clock.set(reset);
+    captain.set(reset);
     assert_eq!(b.chosen(Some(CLASS)), "alpha");
     assert!(b.releases().is_empty(), "a lapsed hold releases nothing");
 }
@@ -449,6 +459,147 @@ fn a_later_success_on_the_originating_host_releases_its_mark_and_the_fleets_hold
     assert_eq!(captain.reports().len(), 2);
 }
 
+#[test]
+fn unproxied_success_releases_an_acknowledged_refusal_for_the_originating_host() {
+    let captain = TestCaptain::start();
+    let a = Host::fleet(&captain, A, &["alpha", "beta"]);
+    let clock = pin(&captain, T0);
+    let refusal = format!("{RATE_LIMIT}\nRetry-After: 1800");
+    assert_eq!(
+        ingest(&a, "alpha", CLASS, &refusal, Some(T0))
+            .unwrap()
+            .mark
+            .unwrap()
+            .resets_at,
+        Some(T0 + 1800),
+    );
+    captain.reported(1);
+    assert_eq!(a.chosen(Some(CLASS)), "beta");
+
+    clock.set(T0 + 5);
+    captain.set(T0 + 5);
+    let success = json!({
+        "type":"text",
+        "timestamp": (T0 + 5) * 1000,
+        "part":{"type":"text", "messageID":"msg-success", "text":"ready"}
+    });
+    let _ = ingest_launch_log_in(
+        &a.site,
+        &launch_log("alpha", CLASS, &success.to_string(), T0 + 5),
+        ANCHOR,
+        Some(0),
+        None,
+    );
+    assert!(a.active("alpha", Some(CLASS)).is_none());
+    assert_eq!(a.chosen(Some(CLASS)), "alpha");
+}
+
+#[test]
+fn peer_recovery_restores_a_newer_deadline_hidden_by_an_older_hold() {
+    let captain = TestCaptain::start();
+    let host = Host::fleet(&captain, A, &["alpha", "beta"]);
+    let peer = Host::fleet(&captain, B, &["alpha", "beta"]);
+    let clock = pin(&captain, T0);
+    let long = "Error: rate limit reached\nRetry-After: 1800";
+    ingest(&host, "alpha", CLASS, long, Some(T0)).unwrap();
+    captain.reported(1);
+
+    clock.set(T0 + 10);
+    captain.set(T0 + 10);
+    let visible = ingested(&host, "alpha", T0 + 10);
+    assert_eq!(visible.resets_at, Some(T0 + 1800));
+    let reports = captain.reported(2);
+    assert_eq!(reports[1]["observations"][0]["resets_at"], T0 + 70);
+    assert_eq!(
+        captain
+            .snapshot()
+            .hold(PROVIDER, "alpha", Some(CLASS), T0 + 10, &[])
+            .unwrap()
+            .resets_at,
+        Some(T0 + 1800)
+    );
+
+    clock.set(T0 + 11);
+    captain.set(T0 + 11);
+    let ack = publish(&captain.client(B), vec![recovery("alpha", Some(CLASS), T0 + 5)]).unwrap();
+    assert_eq!(ack.accepted, 1);
+    assert_eq!(host.chosen(Some(CLASS)), "beta");
+    assert_eq!(peer.chosen(Some(CLASS)), "beta");
+    let remaining = host.active("alpha", Some(CLASS)).unwrap();
+    assert_eq!(remaining.observed_at, Some(T0 + 10));
+    assert_eq!(remaining.resets_at, Some(T0 + 70));
+
+    for (now, expected) in [(T0 + 69, "beta"), (T0 + 70, "alpha")] {
+        clock.set(now);
+        captain.set(now);
+        assert_eq!(host.chosen(Some(CLASS)), expected);
+        assert_eq!(peer.chosen(Some(CLASS)), expected);
+    }
+}
+
+#[test]
+fn originating_selector_honors_a_repriced_deadline_and_still_observes_peer_holds() {
+    let captain = TestCaptain::start();
+    let host = Host::fleet(&captain, A, &["alpha", "beta"]);
+    let clock = pin(&captain, T0);
+    ingest(&host, "alpha", CLASS, "Error: rate limit reached", Some(T0)).unwrap();
+    captain.reported(1);
+    clock.set(T0 + 50);
+    captain.set(T0 + 50);
+    let original = ingest(&host, "alpha", CLASS, "Error: rate limit reached", Some(T0 + 50))
+        .unwrap()
+        .mark
+        .unwrap();
+    captain.reported(2);
+    let log = launch_log("alpha", CLASS, r#"{"type":"text","part":{"text":"OK"}}"#, T0 + 40);
+    ingest_launch_log_in(&host.site, &log, ANCHOR, Some(0), Some(T0 + 40));
+    let corrected = host.active("alpha", Some(CLASS)).unwrap();
+    assert!(corrected.resets_at < original.resets_at);
+    assert_eq!(host.chosen(Some(CLASS)), "beta");
+    clock.set(T0 + 87);
+    captain.set(T0 + 87);
+    assert_eq!(host.chosen(Some(CLASS)), "alpha");
+    let peer = Host::fleet(&captain, B, &["alpha"]);
+    ingested(&peer, "alpha", T0 + 87);
+    captain.reported(4);
+    assert_eq!(host.chosen(Some(CLASS)), "beta");
+}
+
+#[test]
+fn exit_replay_commits_receipts_while_the_captain_recovery_lookup_is_blocked() {
+    let (url, accepted) = silent_captain();
+    let host = Host::new(
+        Link::Shared(Some(Captain {
+            url,
+            host_id: A.into(),
+        })),
+        &["alpha"],
+    );
+    for at_ms in [T0 * 1000, T0 * 1000 + 1] {
+        prepare_zai_proxy_response(
+            &host.site,
+            "alpha",
+            uuid::Uuid::nil(),
+            Some(CLASS),
+            bad_marks::ZaiResponse::Success { at_ms },
+        )
+        .unwrap();
+    }
+    let log = launch_log("alpha", CLASS, "", T0);
+    let start = Instant::now();
+    ingest_launch_log_in(&host.site, &log, ANCHOR, Some(0), None);
+    assert!(start.elapsed() < CALL_TIMEOUT, "exit waited for the captain");
+    assert_eq!(
+        std::fs::read_dir(host.site.root.join(PROVIDER).join(".proxy-responses"))
+            .unwrap()
+            .count(),
+        0
+    );
+    accepted
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the recovery lookup was delivered");
+}
+
 /// An unrelated success, a generic role exit or a request on a different
 /// account cannot prove recovery.
 #[test]
@@ -481,7 +632,7 @@ fn an_unrelated_success_a_role_exit_or_another_account_cannot_prove_recovery() {
     unchanged();
     // A role run that merely ended — cleanly, or on something that is not a
     // quota refusal — is not a provider's answer.
-    let log = launch_log("alpha", CLASS, CAPTURED_ZAI_RATE_LIMIT_EVENT);
+    let log = launch_log("alpha", CLASS, RATE_LIMIT, T0);
     assert!(
         ingest_launch_log_in(&a.site, &log, ANCHOR, Some(0), None).is_none(),
         "an exit-0 run is no opinion at all"
@@ -569,7 +720,7 @@ fn a_recovery_another_host_reported_releases_the_originating_hosts_mark_too() {
     );
 
     // Delayed failure delivery: A's exit-time pass over the same launch log.
-    let replay = ingest(&a, "alpha", CLASS, CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(T0)).unwrap();
+    let replay = ingest(&a, "alpha", CLASS, RATE_LIMIT, Some(T0)).unwrap();
     assert!(replay.mark.is_none(), "{replay:?}");
     assert!(replay.detail.contains("NOT re-marked"), "{}", replay.detail);
     assert!(a.active("alpha", Some(CLASS)).is_none());
@@ -869,7 +1020,7 @@ fn an_unblock_on_the_host_that_marked_lets_that_host_launch_again() {
     // What the provider says after the unblock is marked again.
     clock.set(T0 + 20);
     captain.set(T0 + 20);
-    assert!(ingest(&a, "alpha", CLASS, CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(T0 + 20))
+    assert!(ingest(&a, "alpha", CLASS, RATE_LIMIT, Some(T0 + 20))
         .unwrap()
         .mark
         .is_some());

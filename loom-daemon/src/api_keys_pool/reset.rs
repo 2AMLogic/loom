@@ -100,7 +100,7 @@ const RELATIVE_PHRASES: &[&str] = &["retry-after:", "retry-after=", "retry after
 
 /// Where a resolved cooldown came from — rendered into the mark's operator
 /// detail so `api-keys list` can say *why* a seat is held as long as it is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CooldownSource {
     /// The provider printed a reset instant ([`parse_reset_at`]).
     ProviderReset,
@@ -117,6 +117,11 @@ pub enum CooldownSource {
 }
 
 impl CooldownSource {
+    #[must_use]
+    pub(crate) fn uses_zai_backoff(self, provider: &str, class: Classification) -> bool {
+        provider == "zai" && class == Classification::RateLimited && self == Self::Default
+    }
+
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
@@ -142,17 +147,64 @@ pub fn resolve_cooldown(
     now: u64,
     configured_window: Option<u64>,
 ) -> Option<(u64, CooldownSource)> {
+    resolve_horizon(
+        classification,
+        parse_reset_at(provider_text, now),
+        classification == Classification::Exhausted
+            && super::classify::is_monthly_spend_cap(provider_text),
+        now,
+        configured_window,
+    )
+}
+
+/// The cooldown facts a launch receipt can retain without the provider text.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct CooldownEvidence {
+    reset_lines: Vec<ResetLine>,
+    monthly_spend_cap: bool,
+}
+
+impl CooldownEvidence {
+    pub(super) fn from_text(classification: Classification, text: &str) -> Self {
+        let offset = text_wall_clock_offset_secs(text).unwrap_or(0);
+        Self {
+            reset_lines: text
+                .lines()
+                .rev()
+                .filter_map(|line| ResetLine::parse(line, offset))
+                .collect(),
+            monthly_spend_cap: classification == Classification::Exhausted
+                && super::classify::is_monthly_spend_cap(text),
+        }
+    }
+
+    pub(super) fn resolve(
+        &self,
+        classification: Classification,
+        now: u64,
+        configured_window: Option<u64>,
+    ) -> Option<(u64, CooldownSource)> {
+        let reset = self.reset_lines.iter().find_map(|line| line.resolve(now));
+        resolve_horizon(classification, reset, self.monthly_spend_cap, now, configured_window)
+    }
+}
+
+fn resolve_horizon(
+    classification: Classification,
+    provider_reset: Option<u64>,
+    monthly_spend_cap: bool,
+    now: u64,
+    configured_window: Option<u64>,
+) -> Option<(u64, CooldownSource)> {
     let fallback = classification.default_cooldown_secs()?;
-    if let Some(at) = parse_reset_at(provider_text, now) {
+    if let Some(at) = provider_reset {
         return Some(((at - now).max(1), CooldownSource::ProviderReset));
     }
     // A monthly spend-cap refusal recovers at the next UTC month start
     // (#14933), which outranks the configured window: the calendar fact is
     // more specific than a generic configured guess. Computed, never parsed,
     // so `MAX_RESET_HORIZON_SECS` deliberately does not bound it.
-    if classification == Classification::Exhausted
-        && super::classify::is_monthly_spend_cap(provider_text)
-    {
+    if monthly_spend_cap {
         if let Some(at) = next_utc_month_start(now) {
             return Some(((at - now).max(1), CooldownSource::MonthStart));
         }
@@ -213,27 +265,84 @@ pub fn parse_reset_at(text: &str, now: u64) -> Option<u64> {
     let text_offset = text_wall_clock_offset_secs(text).unwrap_or(0);
     text.lines()
         .rev()
-        .find_map(|line| line_reset_at(line, now, text_offset).filter(|at| plausible(*at, now)))
+        .find_map(|line| ResetLine::parse(line, text_offset)?.resolve(now))
 }
 
 fn plausible(at: u64, now: u64) -> bool {
     at > now && at - now <= MAX_RESET_HORIZON_SECS
 }
 
-fn line_reset_at(line: &str, now: u64, text_offset: i64) -> Option<u64> {
-    let trimmed = line.trim();
-    let mut offset = text_offset;
-    if trimmed.starts_with('{') {
-        if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-            offset = wall_clock_offset_secs(&value).unwrap_or(text_offset);
-            if let Some(at) = json_reset_at(&value, now, offset) {
-                return Some(at);
-            }
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+enum ResetDirective {
+    At(u64),
+    After(u64),
+}
+
+impl ResetDirective {
+    fn at(self, now: u64) -> u64 {
+        match self {
+            Self::At(at) => at,
+            Self::After(secs) => now.saturating_add(secs),
         }
     }
-    // The same offset as the structured read: a stamp the event's own clock
-    // puts in the past must not come back as a future instant read as UTC.
-    prose_reset_at(line, now, offset)
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+enum JsonDirective {
+    Plausible(ResetDirective),
+    // A relative field takes precedence over the rest of this line even
+    // when the outer horizon bound rejects it.
+    RelativeField(u64),
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct ResetLine {
+    json: Vec<JsonDirective>,
+    prose: Option<ResetDirective>,
+}
+
+impl ResetLine {
+    fn parse(line: &str, text_offset: i64) -> Option<Self> {
+        let mut offset = text_offset;
+        let mut json = Vec::new();
+        let trimmed = line.trim();
+        if trimmed.starts_with('{') {
+            if let Ok(mut value) = serde_json::from_str::<Value>(trimmed) {
+                offset = wall_clock_offset_secs(&value).unwrap_or(text_offset);
+                // OpenCode puts the raw provider JSON inside its native error
+                // envelope. Keep the envelope's header context for the body.
+                if value["type"] == "error" {
+                    if let Some(encoded) = value.pointer_mut("/error/data/responseBody") {
+                        if let Some(body) = encoded
+                            .as_str()
+                            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                            .filter(Value::is_object)
+                        {
+                            *encoded = body;
+                        }
+                    }
+                }
+                json_directives(&value, offset, &mut json);
+            }
+        }
+        let prose = prose_reset(line, offset);
+        (!json.is_empty() || prose.is_some()).then_some(Self { json, prose })
+    }
+
+    fn resolve(&self, now: u64) -> Option<u64> {
+        let at = self
+            .json
+            .iter()
+            .find_map(|directive| match directive {
+                JsonDirective::Plausible(directive) => {
+                    let at = directive.at(now);
+                    plausible(at, now).then_some(at)
+                }
+                JsonDirective::RelativeField(secs) => Some(now.saturating_add(*secs)),
+            })
+            .or_else(|| self.prose.map(|directive| directive.at(now)))?;
+        plausible(at, now).then_some(at)
+    }
 }
 
 /// Header name of the response time in GMT, and of the provider's log id.
@@ -295,36 +404,37 @@ fn wall_clock_offset_secs(value: &Value) -> Option<i64> {
     }
 }
 
-/// Depth-first, last-key-wins search of a JSON value for a reset field, or for
-/// a string value that states a reset in prose (the live Z.ai shape: the
-/// instant is in `error.data.message`). `naive_offset` is the wall-clock
-/// offset a timezone-less stamp is read in ([`wall_clock_offset_secs`]).
-fn json_reset_at(value: &Value, now: u64, naive_offset: i64) -> Option<u64> {
+/// Depth-first, last-key-first reset candidates. Resolve them later against
+/// this response's original observation time, which may live in a log cursor.
+fn json_directives(value: &Value, naive_offset: i64, directives: &mut Vec<JsonDirective>) {
     match value {
-        Value::Object(map) => map.iter().rev().find_map(|(key, inner)| {
-            let key = key.to_ascii_lowercase();
-            if ABSOLUTE_KEYS.contains(&key.as_str()) {
-                if let Some(at) =
-                    absolute_value(inner, naive_offset).filter(|at| plausible(*at, now))
-                {
-                    return Some(at);
+        Value::Object(map) => {
+            for (key, inner) in map.iter().rev() {
+                let key = key.to_ascii_lowercase();
+                if ABSOLUTE_KEYS.contains(&key.as_str()) {
+                    if let Some(at) = absolute_value(inner, naive_offset) {
+                        directives.push(JsonDirective::Plausible(ResetDirective::At(at)));
+                    }
                 }
-            }
-            if RELATIVE_KEYS.contains(&key.as_str()) {
-                if let Some(at) = relative_value(inner, now) {
-                    return Some(at);
+                if RELATIVE_KEYS.contains(&key.as_str()) {
+                    if let Some(secs) = relative_value(inner) {
+                        directives.push(JsonDirective::RelativeField(secs));
+                    }
                 }
+                json_directives(inner, naive_offset, directives);
             }
-            json_reset_at(inner, now, naive_offset)
-        }),
-        Value::Array(items) => items
-            .iter()
-            .rev()
-            .find_map(|item| json_reset_at(item, now, naive_offset)),
-        Value::String(text) => {
-            prose_reset_at(text, now, naive_offset).filter(|at| plausible(*at, now))
         }
-        _ => None,
+        Value::Array(items) => {
+            for item in items.iter().rev() {
+                json_directives(item, naive_offset, directives);
+            }
+        }
+        Value::String(text) => {
+            if let Some(directive) = prose_reset(text, naive_offset) {
+                directives.push(JsonDirective::Plausible(directive));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -336,13 +446,13 @@ fn absolute_value(value: &Value, naive_offset: i64) -> Option<u64> {
     }
 }
 
-fn relative_value(value: &Value, now: u64) -> Option<u64> {
+fn relative_value(value: &Value) -> Option<u64> {
     let secs = match value {
         Value::Number(n) => n.as_u64()?,
         Value::String(s) => s.trim().parse::<u64>().ok()?,
         _ => return None,
     };
-    (secs > 0).then(|| now.saturating_add(secs))
+    (secs > 0).then_some(secs)
 }
 
 /// An integer that is an absolute instant: epoch milliseconds or seconds. A
@@ -398,7 +508,7 @@ fn stamp_prefix(token: &str) -> &str {
     &token[..end]
 }
 
-fn prose_reset_at(line: &str, now: u64, naive_offset: i64) -> Option<u64> {
+fn prose_reset(line: &str, naive_offset: i64) -> Option<ResetDirective> {
     // `to_ascii_lowercase` is length-preserving, so offsets found in the
     // lowered copy index the original line.
     let lowered = line.to_ascii_lowercase();
@@ -411,7 +521,7 @@ fn prose_reset_at(line: &str, now: u64, naive_offset: i64) -> Option<u64> {
             if let Some(found) = parse_instant(&joined, naive_offset)
                 .or_else(|| parse_instant(tokens.first()?, naive_offset))
             {
-                return Some(found);
+                return Some(ResetDirective::At(found));
             }
         }
     }
@@ -425,7 +535,7 @@ fn prose_reset_at(line: &str, now: u64, naive_offset: i64) -> Option<u64> {
                 .collect();
             if let Ok(secs) = digits.parse::<u64>() {
                 if secs > 0 {
-                    return Some(now.saturating_add(secs));
+                    return Some(ResetDirective::After(secs));
                 }
             }
         }

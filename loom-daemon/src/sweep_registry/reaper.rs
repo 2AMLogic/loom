@@ -136,6 +136,7 @@ pub(crate) struct PendingResumeDispatch {
 pub(crate) struct ReapOnceOutcome {
     pub(crate) changes: usize,
     pub(crate) pending_resumes: Vec<PendingResumeDispatch>,
+    live_zai: Vec<(SweepId, Arc<crate::api_keys_pool::ingest::ZaiLiveEvidence>)>,
 }
 
 /// Issue #6691: extends the #6592 (`ipc.rs::dispatch_sweep_nonblocking`) /
@@ -155,21 +156,18 @@ pub(crate) struct ReapOnceOutcome {
 /// every other reap concern (liveness probes, crash/exit classification,
 /// label restoration, quarantine bookkeeping, event emission) still
 /// completes in that single locked pass exactly as
-/// [`SweepRegistry::reap_once`] itself does — only a resume dispatch that
-/// actually spawned a child has its poll deferred to here, UNLOCKED, then
+/// [`SweepRegistry::reap_once`] itself does. Live Z.ai batches are persisted
+/// after that pass. A resume dispatch that spawned a child polls here, then
 /// finished (`finish_issue_dispatch` plus the same dispatched/failed
 /// logging and `SweepResumeDispatched` event `reap_once`'s own inline path
 /// emits, via the shared [`SweepRegistry::log_and_emit_resume_result`]) under
 /// a freshly re-taken lock.
 pub(crate) fn reap_once_releasing_poll_lock(registry: &Arc<Mutex<SweepRegistry>>) -> usize {
-    let ReapOnceOutcome {
-        changes,
-        pending_resumes,
-    } = {
+    let (outcome, workspace) = {
         let mut r = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        r.reap_once_impl(true)
+        (r.reap_once_impl(true), r.config.workspace_root.clone())
     };
 
     // Issue #6712: test-only synchronization point, fired the instant the
@@ -189,7 +187,11 @@ pub(crate) fn reap_once_releasing_poll_lock(registry: &Arc<Mutex<SweepRegistry>>
     #[cfg(test)]
     test_hooks::fire_entering_unlocked_poll();
 
-    for pending in pending_resumes {
+    for (sweep_id, pending) in outcome.live_zai {
+        SweepRegistry::persist_in_run_zai(&workspace, &sweep_id, &pending);
+    }
+
+    for pending in outcome.pending_resumes {
         let PendingResumeDispatch {
             issue,
             pr,
@@ -224,7 +226,7 @@ pub(crate) fn reap_once_releasing_poll_lock(registry: &Arc<Mutex<SweepRegistry>>
         }
     }
 
-    changes
+    outcome.changes
 }
 
 /// The registry lock for one tick of a periodic task, taken on through a
@@ -925,6 +927,7 @@ impl SweepRegistry {
     fn reap_once_impl(&mut self, defer_resume_poll: bool) -> ReapOnceOutcome {
         let mut changes = 0usize;
         let mut pending_resumes: Vec<PendingResumeDispatch> = Vec::new();
+        let mut live_zai = Vec::new();
 
         // Insta-crash quarantine TTL (#3939): release any issue whose quarantine
         // has aged past the configured window before this tick's work. Cheap
@@ -1003,7 +1006,13 @@ impl SweepRegistry {
             // #11286: a live native sweep's seat is marked the moment its log
             // says the allowance is gone, not only once the run exits.
             if !is_dead {
-                self.watch_in_run_exhaustion(&sweep_id);
+                if defer_resume_poll {
+                    if let Some(batch) = self.poll_in_run_exhaustion(&sweep_id) {
+                        live_zai.push((sweep_id.clone(), batch));
+                    }
+                } else {
+                    self.watch_in_run_exhaustion(&sweep_id);
+                }
             }
             if is_dead {
                 // The claim check and label restore below act for this sweep:
@@ -2203,6 +2212,7 @@ impl SweepRegistry {
         ReapOnceOutcome {
             changes,
             pending_resumes,
+            live_zai,
         }
     }
 

@@ -78,8 +78,8 @@ use crate::tokens_pool::{rng::Rng, rotation::next_rotation_index};
 use super::inflight::{self, Lease};
 use super::paths::{provider_dir, resolve_provider_root, resolve_provider_root_in, PoolReadError};
 use super::registry::{
-    list_provider_for_class, provider_is_pooled, read_credential, ApiKeyAccount, Credential,
-    Ineligible, ALLOWLIST_FILE,
+    list_provider_for_class, provider_is_pooled, ApiKeyAccount, Credential, Ineligible,
+    ALLOWLIST_FILE,
 };
 
 /// Exit code when no account is available (sysexits.h `EX_CONFIG`), identical
@@ -93,6 +93,7 @@ pub struct SelectedApiKey {
     /// a journal, or a log line.
     pub name: String,
     pub credential: Credential,
+    pub(crate) generation: uuid::Uuid,
     pub path: PathBuf,
     /// The pool the account was selected from, with its workspace and fleet
     /// link (#16597): what a later mark, release or publication about this
@@ -194,6 +195,9 @@ pub fn select_api_key_in(
     rng: Option<&mut Rng>,
 ) -> Result<SelectedApiKey, EmptyApiKeyPoolError> {
     let root = &site.root;
+    if provider == "zai" {
+        super::fleet::replay_zai_responses(site);
+    }
     let unreadable = |e: PoolReadError| EmptyApiKeyPoolError(e.to_string());
     // Tier 0's cap is whichever source declares it — the host's
     // `.limits.json` or the workspace's `runtimes.apiKeyLimits` block
@@ -210,7 +214,15 @@ pub fn select_api_key_in(
     // the network is asked, so another local selection is never behind it.
     // A local pool, a host without a captain and any failed read all yield an
     // empty snapshot, which holds nothing and reconciles nothing.
-    let snapshot = super::fleet::Snapshot::fetch(&site.link);
+    let mut snapshot = super::fleet::Snapshot::fetch(&site.link);
+    if let Some(captain) = site.link.captain().filter(|_| provider == "zai") {
+        // The local store owns this host's deadlines. A delayed success can
+        // shorten one without changing the refusal timestamp, for which the
+        // captain keeps the longer report. Continue to import peer failures.
+        snapshot.observations.retain(|observation| {
+            observation.reported_by != captain.host_id || observation.resets_at.is_none()
+        });
+    }
     // What a peer has since proved recovered is let go here first, so the
     // listing below — which reads the marks file — already shows it gone.
     super::fleet::reconcile(site, provider, &snapshot);
@@ -291,8 +303,10 @@ pub fn select_api_key_in(
     let index = next_rotation_index(&dir, candidates.len(), rng);
     let chosen = candidates[index.min(candidates.len() - 1)];
 
-    let credential = read_credential(root, provider, &chosen.name)
-        .map_err(|e| EmptyApiKeyPoolError(format!("selected account became unreadable: {e}")))?;
+    let (credential, generation) = super::registry::read_for_launch(root, provider, &chosen.name)
+        .map_err(|e| {
+        EmptyApiKeyPoolError(format!("selected account became unreadable: {e}"))
+    })?;
     // Re-check against `expected_env` on the value just read, not only on the
     // earlier `describe` pass (issue #8450 item 7): narrows the window against
     // a concurrent `add --force --env-var OTHER` that changes the account's
@@ -316,6 +330,7 @@ pub fn select_api_key_in(
         provider: provider.to_string(),
         name: chosen.name.clone(),
         credential,
+        generation,
         path: chosen.path.clone(),
         site: site.clone(),
         lease,
@@ -343,7 +358,7 @@ fn hold_for_fleet(
     }
     // A releases file that cannot be read frees nothing: every fleet failure
     // then holds, which is the direction that only ever withholds.
-    let releases = match super::bad_marks::read_releases(&site.root, provider) {
+    let releases = match super::bad_marks::selection_releases(&site.root, provider) {
         Ok(releases) => releases,
         Err(error) => {
             log::warn!(

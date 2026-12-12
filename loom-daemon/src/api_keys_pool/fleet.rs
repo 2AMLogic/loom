@@ -224,8 +224,7 @@ impl Site {
     }
 }
 
-/// The captain's live observations, as one host read them (#16596): one record
-/// per scope, the fleet's latest.
+/// The captain's live observations, as one host read them (#16596).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub observations: Vec<ReportedObservation>,
@@ -437,15 +436,15 @@ fn finish<T>(
     }
 }
 
-/// Tell the fleet about `mark`, an automatic mark this host has just written
-/// for `provider` (#16597). A no-op unless the pool is fleet-shared and this
-/// host has a captain.
+/// Tell the fleet about locally committed automatic refusal evidence for
+/// `provider` (#16597). A no-op unless the pool is fleet-shared and this host
+/// has a captain.
 ///
 /// The observation is the mark's own — scope, deadline and the instant its
 /// answer was seen — so the captain orders it by evidence, not arrival
-/// (#16596). Only a written mark is published: one an active mark already
-/// covered was published when it was written. A failed publication changes
-/// nothing else: the mark is this host's and stays in force here.
+/// (#16596). Z.ai also reports responses covered by a longer local hold
+/// because a delayed recovery can clear only the older evidence. A failed
+/// publication leaves the local hold in force.
 pub fn publish_mark(
     site: &Site,
     provider: &str,
@@ -503,6 +502,112 @@ pub fn recovered(
 ) -> Result<ReleaseOutcome, String> {
     let outcome =
         bad_marks::release_for_class(&site.root, provider, account, model_class, observed_at)?;
+    Ok(report_recovery(site, provider, account, model_class, observed_at, outcome))
+}
+
+/// Local evidence is durable before the reply. Fleet delivery can wait
+/// until the proxy has finished forwarding it.
+pub(crate) struct PendingZaiResponse {
+    site: Site,
+    prepared: bad_marks::PreparedResponse,
+}
+
+impl PendingZaiResponse {
+    pub(crate) fn finish(self) -> Result<(), String> {
+        let applied = match self.prepared {
+            bad_marks::PreparedResponse::Staged(id) => {
+                bad_marks::apply_proxy_response(&self.site.root, id)?
+            }
+            bad_marks::PreparedResponse::Committed(applied) => applied,
+        };
+        if let Some(applied) = applied {
+            report_zai_response(&self.site.root, Some(&self.site), applied);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn prepare_zai_proxy_response(
+    site: &Site,
+    account: &str,
+    generation: uuid::Uuid,
+    class: Option<&str>,
+    response: bad_marks::ZaiResponse,
+) -> Result<PendingZaiResponse, String> {
+    let prepared = bad_marks::prepare_proxy_response(site, account, generation, class, response)?;
+    Ok(PendingZaiResponse {
+        site: site.clone(),
+        prepared,
+    })
+}
+
+pub(super) fn replay_zai_responses(site: &Site) {
+    match bad_marks::replay_responses(&site.root) {
+        Ok(responses) => publish_zai_replays(&site.root, Some(site), responses),
+        Err(error) => log::warn!("api-keys pool: could not replay Z.ai responses: {error}"),
+    }
+}
+
+pub(super) fn publish_zai_replays(
+    root: &Path,
+    site: Option<&Site>,
+    responses: Vec<bad_marks::AppliedResponse>,
+) {
+    if responses.is_empty() {
+        return;
+    }
+    // The reaper can hold the sweep registry mutex here. Move peer lookups
+    // and publications off that thread and keep each batch in order.
+    if let Some(runtime) = crate::http_bridge::runtime() {
+        let root = root.to_owned();
+        let site = site.cloned();
+        runtime.spawn_blocking(move || {
+            for observation in responses {
+                report_zai_response(&root, site.as_ref(), observation);
+            }
+        });
+    } else {
+        log::warn!("api-keys pool: HTTP bridge unavailable for Z.ai replay reports");
+    }
+}
+
+fn report_zai_response(root: &Path, site: Option<&Site>, observation: bad_marks::AppliedResponse) {
+    // A shared pool can serve several workspaces with different captains.
+    // Keep publication tied to the workspace that observed the response.
+    let origin;
+    let site = if let Some(site) = site.filter(|site| site.workspace == observation.workspace) {
+        site
+    } else {
+        origin = Site {
+            link: Link::for_root(&observation.workspace, root),
+            workspace: observation.workspace,
+            root: root.to_owned(),
+        };
+        &origin
+    };
+    if let Some((observed_at, outcome)) = observation.recovery {
+        report_recovery(
+            site,
+            "zai",
+            &observation.account,
+            observation.class.as_deref(),
+            observed_at,
+            outcome,
+        );
+    }
+    for (kind, mark) in observation.reports {
+        publish_mark(site, "zai", &mark, kind, Delivery::Awaited);
+    }
+}
+
+fn report_recovery(
+    site: &Site,
+    provider: &str,
+    account: &str,
+    model_class: Option<&str>,
+    observed_at: u64,
+    outcome: ReleaseOutcome,
+) -> ReleaseOutcome {
     let class = model_class.and_then(bad_marks::normalize_model_class);
     match &outcome {
         ReleaseOutcome::Cleared(marks) => {
@@ -522,7 +627,7 @@ pub fn recovered(
             }
         }
     }
-    Ok(outcome)
+    outcome
 }
 
 /// Publish one recovery per scope a success on `class` speaks for.

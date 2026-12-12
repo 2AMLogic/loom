@@ -53,6 +53,7 @@ use crate::tokens_pool::{self, AccountId, AccountProvider};
 pub(super) fn apply_role_tick_provider_health_feedback_in(
     workspace_root: &Path,
     contents: &str,
+    log_path: &Path,
     admission: Option<&crate::runtime_admission::ResolvedRuntime>,
     tick_anchor: &str,
     exit_code: Option<i32>,
@@ -64,6 +65,7 @@ pub(super) fn apply_role_tick_provider_health_feedback_in(
         apply_role_tick_api_key_feedback_in(
             workspace_root,
             contents,
+            log_path,
             admission,
             tick_anchor,
             exit_code,
@@ -113,6 +115,7 @@ pub(super) fn apply_role_tick_provider_health_feedback(
     apply_role_tick_provider_health_feedback_in(
         workspace_root,
         &contents,
+        log_path,
         admission,
         tick_anchor,
         exit_code,
@@ -130,13 +133,15 @@ pub(super) fn apply_role_tick_provider_health_feedback(
 fn apply_role_tick_api_key_feedback_in(
     workspace_root: &Path,
     contents: &str,
+    log_path: &Path,
     admission: &crate::runtime_admission::ResolvedRuntime,
     tick_anchor: &str,
     exit_code: Option<i32>,
 ) {
-    let Some(feedback) = crate::api_keys_pool::ingest::ingest_launch_log_since(
+    let Some(feedback) = crate::api_keys_pool::ingest::ingest_launch_log_from_file(
         workspace_root,
         contents,
+        log_path,
         tick_anchor,
         exit_code,
         None,
