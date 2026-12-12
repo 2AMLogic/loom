@@ -61,12 +61,44 @@ pub fn replaced_marker(by: u32) -> String {
 /// (`.loom/docs/comment-trust.md`): a marker from anyone else is prose.
 #[must_use]
 pub fn replaced_by(bodies: &[String]) -> Option<u32> {
-    bodies.iter().rev().find_map(|b| {
-        let rest = &b[b.find(REPLACED_MARKER_PREFIX)? + REPLACED_MARKER_PREFIX.len()..];
-        let rest = rest.trim_start().strip_prefix("by=")?;
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse().ok().filter(|n| *n > 0)
+    newest_marker(bodies, |line| {
+        let number = line
+            .strip_prefix(REPLACED_MARKER_PREFIX)?
+            .strip_prefix(" by=")?
+            .strip_suffix(" -->")?;
+        pr_number(number)
     })
+    .map(|(number, _)| number)
+}
+
+pub(crate) fn pr_number(digits: &str) -> Option<u32> {
+    if !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|n| *n > 0)
+}
+
+/// Scan complete, unquoted marker lines in trusted threads, newest first.
+/// Return the containing comment as well so routing can identify its own verdict.
+pub(crate) fn newest_marker<T>(
+    bodies: &[String],
+    mut parse: impl FnMut(&str) -> Option<T>,
+) -> Option<(T, &str)> {
+    for body in bodies
+        .iter()
+        .rev()
+        .filter(|b| b.contains("<!-- loom:orphan-stack "))
+    {
+        let visible = crate::park_record::blank_block_code(body);
+        for (line, shown) in body.lines().rev().zip(visible.lines().rev()) {
+            if line == shown {
+                if let Some(marker) = parse(line.trim_end()) {
+                    return Some((marker, body));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The branch the replacement for child PR `child_pr` is pushed to. Derived

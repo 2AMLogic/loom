@@ -258,6 +258,7 @@ struct FakeForge {
     added: RefCell<Vec<(u32, String)>>,
     removed: RefCell<Vec<(u32, String)>>,
     retargets: RefCell<Vec<(u32, String)>>,
+    parked: RefCell<Vec<(u32, u32)>>,
 }
 
 impl OrphanForge for FakeForge {
@@ -280,6 +281,10 @@ impl OrphanForge for FakeForge {
     }
     fn repository(&self) -> Option<String> {
         (!self.repo_unknown).then(|| REPO.to_string())
+    }
+    fn park_replaced(&self, pr: u32, replacement: u32) -> Result<(), String> {
+        self.parked.borrow_mut().push((pr, replacement));
+        Ok(())
     }
     fn retarget(&self, pr: u32, base: &str) -> Result<(), String> {
         self.retargets.borrow_mut().push((pr, base.to_string()));
@@ -988,6 +993,7 @@ fn merge_mode_routes_approved_orphan_to_doctor_and_respects_holds_replacement_an
     );
     let stats = reconcile_with(&replaced, &fx.repo, "main", &[approved.clone()]);
     assert_eq!(stats.flagged, 0);
+    assert_eq!(*replaced.parked.borrow(), [(2, 99)]);
     assert!(replaced.added.borrow().is_empty());
     assert!(replaced.removed.borrow().is_empty());
 
@@ -1101,6 +1107,97 @@ fn merge_mode_reconciles_the_current_stack_and_head() {
     assert_eq!(stats.flagged, 1);
     let comments = forge.comments.borrow();
     assert!(comments[&2][1].starts_with(&flagged_marker(1, &new_head)));
+}
+
+#[test]
+fn base_only_retarget_retires_the_route_and_preserves_independent_review() {
+    let head = "b".repeat(40);
+    let parent_head = "a".repeat(40);
+    for (before, after) in [(false, false), (true, false), (false, true)] {
+        let forge = FakeForge {
+            parents: parents_a(&parent_head),
+            strategy_merge: true,
+            ..FakeForge::default()
+        };
+        let mut child = open_pr(2, B, &head, A);
+        let rejection = format!(
+            "Review findings\n{}{} verdict=changes-requested -->",
+            super::super::VERDICT_MARKER_PREFIX,
+            head
+        );
+        if before {
+            child.labels = vec![CHANGES_REQUESTED.into()];
+            forge
+                .comments
+                .borrow_mut()
+                .insert(2, vec![rejection.clone()]);
+        } else {
+            child.labels = vec![APPROVED.into()];
+        }
+        reconcile_with(&forge, Path::new("."), "main", std::slice::from_ref(&child));
+        if after {
+            forge
+                .comments
+                .borrow_mut()
+                .get_mut(&2)
+                .unwrap()
+                .push(rejection);
+        }
+
+        child.labels = vec![MERGE_CONFLICT.into(), CHANGES_REQUESTED.into()];
+        child.base_ref = Some(C.into());
+        forge.added.borrow_mut().clear();
+        forge.removed.borrow_mut().clear();
+        let live_parent = open_pr(3, C, &parent_head, "main");
+        reconcile_with(&forge, Path::new("."), "main", &[child, live_parent]);
+        assert!(forge.removed.borrow().contains(&(2, MERGE_CONFLICT.into())));
+        assert_eq!(
+            forge
+                .removed
+                .borrow()
+                .contains(&(2, CHANGES_REQUESTED.into())),
+            !before && !after
+        );
+        assert_eq!(forge.added.borrow().contains(&(2, REVIEW_REQUESTED.into())), !before && !after);
+        assert!(!already_flagged(&forge.comments.borrow()[&2], 1, &head));
+    }
+}
+
+#[test]
+fn retarget_mid_handoff_cannot_restore_an_unreviewed_approval() {
+    let parent_head = "a".repeat(40);
+    let forge = FakeForge {
+        parents: parents_a(&parent_head),
+        strategy_merge: true,
+        fail_next_doctor_label: std::cell::Cell::new(true),
+        ..FakeForge::default()
+    };
+    let mut child = open_pr(2, B, &"b".repeat(40), A);
+    child.labels = vec![APPROVED.into()];
+    reconcile_with(&forge, Path::new("."), "main", std::slice::from_ref(&child));
+    assert_eq!(*forge.added.borrow(), [(2, MERGE_CONFLICT.into())]);
+    child.labels.push(MERGE_CONFLICT.into());
+    child.base_ref = Some("main".into());
+    reconcile_with(&forge, Path::new("."), "main", &[child]);
+    assert!(forge.added.borrow().contains(&(2, REVIEW_REQUESTED.into())));
+    assert_eq!(*forge.removed.borrow(), [(2, APPROVED.into()), (2, MERGE_CONFLICT.into())]);
+}
+
+#[test]
+fn previously_replaced_child_is_parked_even_after_retarget_to_main() {
+    let forge = FakeForge {
+        strategy_merge: true,
+        ..FakeForge::default()
+    };
+    let mut child = open_pr(2, B, &"b".repeat(40), "main");
+    child.labels = vec![CHANGES_REQUESTED.into(), MERGE_CONFLICT.into()];
+    forge
+        .comments
+        .borrow_mut()
+        .insert(2, vec![crate::orphan_replace::replaced_marker(9)]);
+    reconcile_with(&forge, Path::new("."), "main", &[child]);
+    assert_eq!(*forge.parked.borrow(), [(2, 9)]);
+    assert!(forge.lookups.borrow().is_empty());
 }
 
 #[test]

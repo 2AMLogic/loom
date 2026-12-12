@@ -58,6 +58,10 @@ const MARKER_FILES: &[(&str, &str)] = &[
         "writer; reader via fetch_comment_bodies",
     ),
     (
+        "claim_reconciliation/orphan_stack.rs",
+        "retire_route preserves base conflicts from GhStackForge::trusted_comments, which uses sequence::fetch_trusted_bodies_as",
+    ),
+    (
         "cli/lease_co_occupancy.rs",
         "lease + lease-yield reader in read_rows (FETCH_SITES, #9631)",
     ),

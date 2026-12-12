@@ -101,6 +101,10 @@ pub const ORPHAN_STACK_ENABLED_ENV: &str = "LOOM_ORPHAN_STACK_RECONCILE";
 /// `<!-- loom:orphan-stack flagged parent=<N> head=<sha> -->`.
 pub const FLAGGED_MARKER_PREFIX: &str = "<!-- loom:orphan-stack flagged";
 
+const RETIRED_MARKER_PREFIX: &str = "<!-- loom:orphan-stack retired";
+const KEEP_CHANGES: &str = "<!-- loom:orphan-stack keep-changes -->";
+const KEEP_CONFLICT: &str = "<!-- loom:orphan-stack keep-conflict -->";
+
 /// Prefix of the marker on the comment that reports a successful retarget.
 pub const RETARGETED_MARKER_PREFIX: &str = "<!-- loom:orphan-stack retargeted";
 
@@ -285,7 +289,30 @@ pub fn flagged_marker(parent: u32, head: &str) -> String {
 /// Has this pass already flagged the child at `head` for `parent`?
 #[must_use]
 pub fn already_flagged(bodies: &[String], parent: u32, head: &str) -> bool {
-    stack_reconcile::already_flagged(FLAGGED_MARKER_PREFIX, bodies, parent, head)
+    active_flag_at_head(bodies, head).is_some_and(|(flagged_parent, _)| flagged_parent == parent)
+}
+
+/// The latest flag still in force on this tree, and the trusted comment that
+/// published it. A base-only retarget retires the flag without changing HEAD.
+pub(super) fn active_flag_at_head<'a>(bodies: &'a [String], head: &str) -> Option<(u32, &'a str)> {
+    active_flag(bodies, Some(head))
+}
+
+fn active_flag<'a>(bodies: &'a [String], head: Option<&str>) -> Option<(u32, &'a str)> {
+    let ((active, parent), body) = crate::orphan_replace::newest_marker(bodies, |line| {
+        let (prefix, sha) = line.strip_suffix(" -->")?.rsplit_once(" head=")?;
+        if !crate::merge_pr::sequence::is_full_sha(sha) || head.is_some_and(|h| h != sha) {
+            return None;
+        }
+        let (kind, parent) = prefix.rsplit_once(" parent=")?;
+        let active = match kind {
+            FLAGGED_MARKER_PREFIX => true,
+            RETIRED_MARKER_PREFIX => false,
+            _ => return None,
+        };
+        Some((active, crate::orphan_replace::pr_number(parent)?))
+    })?;
+    active.then_some((parent, body))
 }
 
 /// Did this pass ever flag the child (any head)?
@@ -512,6 +539,11 @@ pub trait OrphanForge {
     /// This repository's `owner/name`, compared against a PR's `head.repo`.
     /// `None` = could not tell.
     fn repository(&self) -> Option<String>;
+    /// Park a replaced original while it is still open for its descendants.
+    ///
+    /// # Errors
+    /// The park record or label transition failed.
+    fn park_replaced(&self, pr: u32, replacement: u32) -> Result<(), String>;
     /// Change PR `pr`'s base to `base`.
     ///
     /// # Errors
@@ -569,10 +601,14 @@ pub fn reconcile_with(
     // when a rebase-mode orphan needs its head's owner checked.
     let mut repo_identity: Option<Option<String>> = None;
 
-    for child in open
-        .iter()
-        .filter(|p| is_candidate(p, default_branch, &open_heads))
-    {
+    let merge_mode = forge.strategy() != Strategy::Rebase;
+    for child in open.iter().filter(|p| p.state == "open") {
+        let candidate = is_candidate(child, default_branch, &open_heads);
+        // A routed child can leave the discovery set with its head unchanged.
+        // Revisit conflict labels even on the default branch or a live stack.
+        if !candidate && !(merge_mode && child.has_label(MERGE_CONFLICT)) {
+            continue;
+        }
         // The pure gate first: a held or in-flight child costs no forge read.
         if let Some(skip) = gate(child) {
             log::debug!(
@@ -592,33 +628,54 @@ pub fn reconcile_with(
             );
             continue;
         }
-        let base = child.base_ref.as_deref().unwrap_or_default();
-        let parent = match forge.newest_closed_pr_for_head(base) {
-            Ok(p) => p,
-            Err(e) => {
-                log::debug!(
-                    "claim_reconciliation (orphan stack): PR #{}: parent lookup for '{base}' \
-                     failed: {e}",
-                    child.number
-                );
-                continue;
-            }
-        };
-        let ParentState::ClosedUnmerged(parent) = parent_state(&open_heads, base, parent.as_ref())
-        else {
+        let Some(base) = child.base_ref.as_deref().filter(|b| !b.is_empty()) else {
             continue;
         };
-        stats.orphans += 1;
+        let closed = if candidate {
+            match forge.newest_closed_pr_for_head(base) {
+                Ok(parent) => parent,
+                Err(error) => {
+                    log::debug!(
+                        "orphan stack: PR #{}: parent lookup for '{base}' failed: {error}",
+                        child.number
+                    );
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let parent = parent_state(&open_heads, base, closed.as_ref());
+        if matches!(parent, ParentState::ClosedUnmerged(_)) {
+            stats.orphans += 1;
+        } else if !merge_mode || !child.has_label(MERGE_CONFLICT) {
+            continue;
+        }
         let head = child.head_sha.as_deref().unwrap_or_default();
         let branch = child.head_ref.as_deref().unwrap_or_default();
         let Some(bodies) = forge.trusted_comments(child.number) else {
             stats.skipped += 1;
             continue;
         };
-        if crate::orphan_replace::replaced_by(&bodies).is_some() {
+        if let Some(replacement) = crate::orphan_replace::replaced_by(&bodies) {
+            if merge_mode && !lease_blocks(forge, branch) {
+                if let Err(error) = forge.park_replaced(child.number, replacement) {
+                    log::warn!("orphan stack: parking replaced PR #{}: {error}", child.number);
+                }
+            }
             continue;
         }
-        let merge_mode = forge.strategy() != Strategy::Rebase;
+        let ParentState::ClosedUnmerged(parent) = parent else {
+            if let Some((old_parent, flag)) = active_flag_at_head(&bodies, head) {
+                if !lease_blocks(forge, branch) {
+                    if let Err(error) = retire_route(forge, child, &bodies, old_parent, flag, head)
+                    {
+                        log::warn!("orphan stack: retiring PR #{}'s route: {error}", child.number);
+                    }
+                }
+            }
+            continue;
+        };
         if merge_mode && crate::champion_hold::doctor_cycle_capped(&bodies) {
             continue;
         }
@@ -643,9 +700,7 @@ pub fn reconcile_with(
         if !needs_flag && (!merge_mode || !needs_doctor_queue_labels(child)) {
             continue;
         }
-        if stack_reconcile::branch_lease_blocks(branch, |issue| {
-            forge.issue_lease_fresh(issue).unwrap_or(true)
-        }) {
+        if lease_blocks(forge, branch) {
             log::info!(
                 "claim_reconciliation (orphan stack): PR #{} is orphaned by #{} but its issue \
                  lease is fresh or unreadable — left for a later tick",
@@ -674,7 +729,7 @@ pub fn reconcile_with(
                 upstream_shown,
                 default_branch,
             );
-            flag_merge_mode(forge, child, &ctx, needs_flag, &mut stats);
+            flag_merge_mode(forge, child, &ctx, needs_flag, &bodies, &mut stats);
             continue;
         }
         // Only Loom's own branches in this repository are rewritten. A human
@@ -956,6 +1011,77 @@ fn flag(
     );
 }
 
+fn lease_blocks(forge: &impl OrphanForge, branch: &str) -> bool {
+    stack_reconcile::branch_lease_blocks(branch, |issue| {
+        forge.issue_lease_fresh(issue).unwrap_or(true)
+    })
+}
+
+/// Undo only the synthetic rejection. A retarget changes the diff, so send
+/// an orphan-only rejection to Judge instead of reinstating its old approval.
+fn retire_route(
+    forge: &impl OrphanForge,
+    child: &RestPull,
+    bodies: &[String],
+    parent: u32,
+    flag: &str,
+    head: &str,
+) -> Result<(), String> {
+    let rejection = format!("{}{head} verdict=changes-requested -->", super::VERDICT_MARKER_PREFIX);
+    if !flag.lines().any(|line| line == rejection) {
+        // A rebase/cascade flag never owned a Doctor verdict.
+        return Ok(());
+    }
+
+    // Legacy flags did not record the previous labels. A separate trusted
+    // rejection on this head still belongs to Doctor, on either side of the flag.
+    let independent = bodies
+        .iter()
+        .rev()
+        .filter(|b| !b.starts_with(FLAGGED_MARKER_PREFIX))
+        .find_map(|body| {
+            [
+                super::VerdictKind::ChangesRequested,
+                super::VerdictKind::Approved,
+            ]
+            .into_iter()
+            .find(|kind| {
+                super::extract_latest_verdict_sha(std::slice::from_ref(body), *kind).as_deref()
+                    == Some(head)
+            })
+            .map(|kind| (kind, body))
+        });
+    let independent_changes =
+        matches!(independent, Some((super::VerdictKind::ChangesRequested, _)));
+    let keep_changes = independent_changes
+        || flag.lines().any(|l| l == KEEP_CHANGES)
+        || child.has_label("loom:ci-failure");
+    let keep_conflict = flag.lines().any(|l| l == KEEP_CONFLICT)
+        || independent
+            .is_some_and(|(_, body)| body.contains(super::review_conflict::BASE_CONFLICT_MARKER));
+
+    // The base can move midway through the initial label writes. Send an
+    // approval left by that partial transition back through review too.
+    let stays_rejected = keep_changes && child.has_label(CHANGES_REQUESTED);
+    if !stays_rejected
+        && !child.has_label(REVIEW_REQUESTED)
+        && (child.has_label(CHANGES_REQUESTED) || child.has_label(APPROVED))
+    {
+        forge.add_label(child.number, REVIEW_REQUESTED)?;
+    }
+    if child.has_label(CHANGES_REQUESTED) && !keep_changes {
+        forge.remove_label(child.number, CHANGES_REQUESTED)?;
+    }
+    if child.has_label(APPROVED) {
+        forge.remove_label(child.number, APPROVED)?;
+    }
+    if child.has_label(MERGE_CONFLICT) && !keep_conflict {
+        forge.remove_label(child.number, MERGE_CONFLICT)?;
+    }
+    let retired = stack_reconcile::flagged_marker(RETIRED_MARKER_PREFIX, parent, head);
+    forge.comment(child.number, &format!("{retired}\nThe current base no longer requires replacement of this PR for closed parent #{parent}."))
+}
+
 fn needs_doctor_queue_labels(pr: &RestPull) -> bool {
     !pr.has_label(CHANGES_REQUESTED)
         || !pr.has_label(MERGE_CONFLICT)
@@ -997,10 +1123,30 @@ fn flag_merge_mode(
     child: &RestPull,
     ctx: &FlagContext<'_>,
     needs_flag: bool,
+    bodies: &[String],
     stats: &mut OrphanStats,
 ) {
     if needs_flag {
-        if let Err(e) = forge.comment(ctx.pr, &flag_comment_body(ctx, &FlagReason::MergeMode)) {
+        let mut body = flag_comment_body(ctx, &FlagReason::MergeMode);
+        let previous = active_flag(bodies, None);
+        for (label, keep) in [
+            (CHANGES_REQUESTED, KEEP_CHANGES),
+            (MERGE_CONFLICT, KEEP_CONFLICT),
+        ] {
+            // A pre-routing flag already owned its conflict label. Carry prior
+            // ownership forward if the child moves between closed parents.
+            let inherited = previous.is_some_and(|(_, flag)| flag.lines().any(|l| l == keep));
+            let owned = previous.is_some_and(|(_, flag)| {
+                label == MERGE_CONFLICT
+                    || flag
+                        .lines()
+                        .any(|l| l.starts_with(super::VERDICT_MARKER_PREFIX))
+            });
+            if child.has_label(label) && (!owned || inherited) {
+                body.push_str(&format!("\n{keep}"));
+            }
+        }
+        if let Err(e) = forge.comment(ctx.pr, &body) {
             log::warn!(
                 "claim_reconciliation (orphan stack): PR #{}: flag comment failed: {e}",
                 ctx.pr
@@ -1101,6 +1247,41 @@ impl OrphanForge for GhOrphanForge<'_> {
 
     fn repository(&self) -> Option<String> {
         self.shared().repository()
+    }
+
+    fn park_replaced(&self, pr: u32, replacement: u32) -> Result<(), String> {
+        use crate::park_record::apply::{apply, ApplyRequest};
+        let repo = self.repository().ok_or("repository unavailable")?;
+        let mut forge = crate::operator_decision::cli::GhForge::new(
+            self.root.to_path_buf(),
+            Some(repo.clone()),
+        )
+        .with_call_site("orphan_stack.park_replaced");
+        let request = ApplyRequest {
+            number: pr.into(),
+            repo: Some(repo),
+            by: Some("doctor".into()),
+            at: chrono::Utc::now().to_rfc3339(),
+            reason: Some(format!(
+                "Replaced by #{replacement}; original retained for stacked descendants"
+            )),
+            remove_labels: [
+                APPROVED,
+                REVIEW_REQUESTED,
+                CHANGES_REQUESTED,
+                MERGE_CONFLICT,
+            ]
+            .map(str::to_string)
+            .into(),
+            is_pr: true,
+            ..ApplyRequest::default()
+        };
+        let mut error = Vec::new();
+        if apply(&mut forge, &request, &mut std::io::sink(), &mut error) == 0 {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&error).into_owned())
+        }
     }
 
     fn retarget(&self, pr: u32, base: &str) -> Result<(), String> {

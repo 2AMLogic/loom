@@ -201,8 +201,9 @@ pub fn fetch_queue(root: &Path, gh: &Path, role: PrRole) -> Result<Vec<Value>> {
             let Some(number) = row["number"].as_u64() else {
                 return false;
             };
-            match trusted_comment_bodies(root, gh, number, &trust) {
-                Ok(bodies) => {
+            match trusted_comments(root, gh, number, &trust) {
+                Ok(records) => {
+                    let bodies = crate::comment_trust::records::bodies(&records);
                     let held = crate::work_finder::is_blocked_hold(&row_labels(row));
                     crate::orphan_replace::replaced_by(&bodies).is_none()
                         && if held {

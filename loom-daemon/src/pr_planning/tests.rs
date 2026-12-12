@@ -15,7 +15,7 @@ fn doctor_queue_skips_open_replaced_orphans_and_unreadable_threads() {
     let gh = root.join("gh");
     std::fs::write(
         &gh,
-        "#!/bin/sh\nprintf 'HTTP/2 200 OK\\r\\n\\r\\n'\ncd \"$(dirname \"$0\")\"\ncase \"$*\" in\n  *issues/640/comments*) cat replaced.json;;\n  *issues/641/comments*) echo 'unreadable';;\n  *comments*) echo '[]';;\n  *) cat pulls.json;;\nesac\n",
+        "#!/bin/sh\nprintf 'HTTP/2 200 OK\\r\\n\\r\\n'\ncd \"$(dirname \"$0\")\"\ncase \"$*\" in\n  *issues/640/comments*) cat replaced.json;;\n  *issues/641/comments*) echo 'unreadable';;\n  *comments*) cat quoted.json;;\n  *) cat pulls.json;;\nesac\n",
     )
     .unwrap();
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -33,6 +33,12 @@ fn doctor_queue_skips_open_replaced_orphans_and_unreadable_threads() {
     }]);
     std::fs::write(root.join("pulls.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
     std::fs::write(root.join("replaced.json"), replaced.to_string()).unwrap();
+    let marker = crate::orphan_replace::replaced_marker(750);
+    let quoted = json!([
+        {"body": marker, "user":{"login":"visitor","type":"User"}, "author_association":"NONE"},
+        {"body": format!("> {marker}"), "user":{"login":"maintainer","type":"User"}, "author_association":"OWNER"}
+    ]);
+    std::fs::write(root.join("quoted.json"), quoted.to_string()).unwrap();
     assert_eq!(ids(&fetch_queue(root, &gh, PrRole::Doctor).unwrap()), [642]);
 }
 /// A PR row: `interactive` is a human (trusted, non-App) author; anything else

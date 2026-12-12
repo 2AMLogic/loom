@@ -27,6 +27,21 @@ fn the_replaced_marker_round_trips_and_the_newest_wins() {
 }
 
 #[test]
+fn quoted_or_malformed_replacement_markers_do_not_remove_an_original() {
+    let marker = replaced_marker(57);
+    for body in [
+        format!("The recipe writes `{marker}`."),
+        format!("> {marker}"),
+        format!("~~~\n{marker}\n~~~"),
+        format!("    {marker}"),
+        "<!-- loom:orphan-stack replaced by=57oops -->".to_string(),
+        "<!-- loom:orphan-stack replaced by=57".to_string(),
+    ] {
+        assert_eq!(replaced_by(std::slice::from_ref(&body)), None, "{body}");
+    }
+}
+
+#[test]
 fn the_replacement_branch_is_a_function_of_the_child_and_not_a_stack_parent() {
     assert_eq!(replacement_branch(12), "orphan-replace/pr-12");
     assert_eq!(replacement_branch(12), replacement_branch(12));
