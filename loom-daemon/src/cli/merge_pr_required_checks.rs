@@ -266,6 +266,20 @@ mod tests {
         }
     }
 
+    /// #17354: this gate does not share `forge wait-checks`' twin rule
+    /// (`merge_pr::superseded_runs`). It reads no workflow runs and decides a
+    /// context by its latest check run (the #10688 contract), so a required
+    /// job that failed and was skipped by a later label-triggered run reads
+    /// green here while `wait-checks` reads it RED. Pinned so the difference
+    /// between the two readers stays a visible decision.
+    #[test]
+    fn a_later_skipped_run_satisfies_a_required_context() {
+        let raw = r#"{"required":["lint"],"check_runs":[{"name":"lint","status":"completed","conclusion":"failure","started_at":"2026-12-10T10:00:00Z"},{"name":"lint","status":"completed","conclusion":"skipped","started_at":"2026-12-10T10:00:05Z"}]}"#;
+        let (code, stdout, _) = eval(raw);
+        assert_eq!(code, 0, "{stdout}");
+        assert_eq!(stdout, "LOOM-REQUIRED-CHECKS-CLEAN\n");
+    }
+
     #[test]
     fn cli_parses_repeatable_allow_missing_and_allow_red_flags() {
         use clap::Parser;

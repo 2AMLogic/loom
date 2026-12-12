@@ -288,6 +288,12 @@ pub fn validate_from_config(config: &serde_json::Value, mode: ValidationMode) ->
         result.errors.extend(escalation_errors);
     }
 
+    let prompt_profile_errors = crate::worker_spawn::prompt::check_prompt_profiles_config(config);
+    if !prompt_profile_errors.is_empty() {
+        result.valid = false;
+        result.errors.extend(prompt_profile_errors);
+    }
+
     result
 }
 

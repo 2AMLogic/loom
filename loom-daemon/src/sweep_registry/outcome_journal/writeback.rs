@@ -10,8 +10,7 @@
 //! `points:*` estimate (label-sourced, off the record's `story_points`), actual token burn, wall-clock
 //! duration (total and per-phase), Doctor cycle count, and the first-pass
 //! Judge verdict. Deliberately excludes CI minutes — no join between sweep
-//! outcomes and `loom-daemon ci-telemetry`'s `ci.run`/`ci.job` records exists
-//! yet; see `defaults/docs/ci-observability.md`.
+//! outcomes and CI records exists; see `defaults/docs/ci-observability.md`.
 //!
 //! # Opt-in, FLAGS-OFF by default
 //!

@@ -4,6 +4,43 @@ use crate::forge_identity::{FleetLogins, Roster};
 fn policy() -> TrustPolicy {
     TrustPolicy::new(FleetLogins::of(&Roster::default()), None, vec!["session-app[bot]".into()])
 }
+
+#[cfg(unix)]
+#[test]
+fn doctor_queue_skips_open_replaced_orphans_and_unreadable_threads() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let gh = root.join("gh");
+    std::fs::write(
+        &gh,
+        "#!/bin/sh\nprintf 'HTTP/2 200 OK\\r\\n\\r\\n'\ncd \"$(dirname \"$0\")\"\ncase \"$*\" in\n  *issues/640/comments*) cat replaced.json;;\n  *issues/641/comments*) echo 'unreadable';;\n  *comments*) cat quoted.json;;\n  *) cat pulls.json;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let rows: Vec<_> = (640..=642)
+        .map(|n| {
+            let mut row = pr(n, "autonomous", &["loom:changes-requested", "loom:merge-conflict"]);
+            row["base"] = json!({"ref": "feature/issue-123"});
+            row
+        })
+        .collect();
+    let replaced = json!([{
+        "body": crate::orphan_replace::replaced_marker(750),
+        "user": {"login": "maintainer", "type": "User"},
+        "author_association": "OWNER",
+    }]);
+    std::fs::write(root.join("pulls.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
+    std::fs::write(root.join("replaced.json"), replaced.to_string()).unwrap();
+    let marker = crate::orphan_replace::replaced_marker(750);
+    let quoted = json!([
+        {"body": marker, "user":{"login":"visitor","type":"User"}, "author_association":"NONE"},
+        {"body": format!("> {marker}"), "user":{"login":"maintainer","type":"User"}, "author_association":"OWNER"}
+    ]);
+    std::fs::write(root.join("quoted.json"), quoted.to_string()).unwrap();
+    assert_eq!(ids(&fetch_queue(root, &gh, PrRole::Doctor).unwrap()), [642]);
+}
 /// A PR row: `interactive` is a human (trusted, non-App) author; anything else
 /// is opened by a trusted App login, which is never a human.
 fn pr(n: u64, origin: &str, labels: &[&str]) -> Value {

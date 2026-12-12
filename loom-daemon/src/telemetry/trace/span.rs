@@ -41,8 +41,9 @@ pub enum SpanName {
     /// [`Self::CiJob`] span. Built from the JUnit XML
     /// `.config/nextest.toml`'s `ci` profile writes and `ci.yml` uploads —
     /// the only surface that carries per-test durations out of a finished
-    /// runner. Emitted for the leg's slow tail only, never one span per test;
-    /// see `ci_telemetry::nextest`.
+    /// runner. Emitted for the leg's slow tail only, never one span per test.
+    /// Retired with the CI telemetry poller (#17199): no in-repo producer
+    /// emits it; the variant stays so older journals still deserialize.
     #[serde(rename = "loom.ci.test")]
     CiTest,
     /// One work-finder tick (Issue #8860) — its own root trace per tick.

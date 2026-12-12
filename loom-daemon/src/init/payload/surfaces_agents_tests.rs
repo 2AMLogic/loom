@@ -1,26 +1,27 @@
-//! Tests for the `.claude/agents/` surface (#11033), against the real
-//! `defaults/` tree and a bare temp workspace; only the agents paths of each
-//! diff are asserted on.
+//! The shipped `.claude/agents/` surface (#11033) and Antigravity's
+//! co-owned hook registration in a Git consumer (#17375).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
-use super::super::{materialize_with, resync_workspace_with, Payload, Stamp};
+use super::super::{materialize_with, resync_workspace_with, Payload, ResyncOutcome, Stamp};
 use crate::install_compat::{Version, INSTALL_METADATA_PATH};
 
 const CHAMPION: &str = ".claude/agents/loom-champion.md";
 
-fn payload() -> Payload {
-    let defaults: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults");
-    let stamp = Stamp {
+fn stamp() -> Stamp {
+    Stamp {
         version: Version::parse("0.19.990").unwrap(),
         commit: Some("b".repeat(40)),
         requires_daemon: "0.19.772".to_string(),
         release_build: true,
-    };
-    Payload::from_defaults(defaults, stamp)
+    }
+}
+
+fn payload() -> Payload {
+    Payload::from_defaults(Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults"), stamp())
 }
 
 fn workspace(root: &Path) -> PathBuf {
@@ -137,4 +138,82 @@ fn shipped_agents_carry_no_model_frontmatter() {
         checked += 1;
     }
     assert!(checked >= 10, "expected the shipped agent set, found {checked}");
+}
+
+const HOOKS_JSON: &str = ".agents/hooks.json";
+const BRIDGE: &str = ".loom/hooks/guard-agy-bridge.sh";
+
+/// A Git consumer and a release whose only hook is the missing bridge.
+fn workspace_missing_bridge(root: &Path) -> (PathBuf, Payload) {
+    let ws = workspace(root);
+    let ok = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&ws)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let defaults = root.join("defaults");
+    fs::create_dir_all(defaults.join("hooks")).unwrap();
+    fs::write(defaults.join("hooks/guard-agy-bridge.sh"), "#!/bin/sh\n").unwrap();
+    (ws, Payload::from_defaults(defaults, stamp()))
+}
+
+#[test]
+fn resync_preserves_absent_and_existing_gitignored_hooks() {
+    let tmp = TempDir::new().unwrap();
+    let (ws, p) = workspace_missing_bridge(tmp.path());
+    fs::write(ws.join(".gitignore"), ".agents/hooks.json\n").unwrap();
+    resync_workspace_with(&p, &ws).unwrap();
+    assert!(!ws.join(HOOKS_JSON).exists());
+    assert!(ws.join(BRIDGE).is_file());
+
+    let sibling = "{ \"sibling\": {} }\n";
+    fs::create_dir_all(ws.join(".agents")).unwrap();
+    fs::write(ws.join(HOOKS_JSON), sibling).unwrap();
+    let diff = materialize_with(&p, &ws).unwrap();
+    assert!(diff.is_empty(), "{diff:?}");
+    assert_eq!(resync_workspace_with(&p, &ws).unwrap(), ResyncOutcome::Unchanged);
+    assert_eq!(fs::read_to_string(ws.join(HOOKS_JSON)).unwrap(), sibling);
+}
+
+#[test]
+fn an_absent_pinned_bridge_is_not_registered() {
+    let tmp = TempDir::new().unwrap();
+    let (ws, p) = workspace_missing_bridge(tmp.path());
+    for pin in ["hooks/guard-agy-bridge.sh", BRIDGE] {
+        fs::write(ws.join(".loom/resync-ignore"), format!("{pin}\n")).unwrap();
+        let diff = materialize_with(&p, &ws).unwrap();
+        assert!(!diff.added.iter().any(|p| p == HOOKS_JSON || p == BRIDGE), "{pin}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_hooks_file_does_not_stop_the_resync() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let (ws, p) = workspace_missing_bridge(tmp.path());
+    fs::create_dir_all(ws.join(".agents")).unwrap();
+    fs::write(ws.join(HOOKS_JSON), "{}\n").unwrap();
+    fs::set_permissions(ws.join(HOOKS_JSON), fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(ws.join(HOOKS_JSON)).is_ok() {
+        return; // running as root: the file stays readable
+    }
+    let diff = materialize_with(&p, &ws).unwrap();
+    assert!(diff.skipped_surfaces.iter().any(|s| s.path == HOOKS_JSON));
+    assert!(!diff.removed.iter().any(|path| path == HOOKS_JSON));
+    assert!(diff.added.iter().any(|p| p == BRIDGE));
+    resync_workspace_with(&p, &ws).unwrap();
+    assert!(ws.join(BRIDGE).is_file());
+    assert_eq!(
+        fs::metadata(ws.join(HOOKS_JSON))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0
+    );
+    fs::set_permissions(ws.join(HOOKS_JSON), fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(fs::read_to_string(ws.join(HOOKS_JSON)).unwrap(), "{}\n");
 }

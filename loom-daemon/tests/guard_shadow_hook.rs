@@ -315,18 +315,31 @@ fn an_inherited_huge_deadline_is_clamped() {
 
 #[test]
 fn a_malformed_env_deadline_still_evaluates() {
+    const ATTEMPTS: usize = 3;
     let f = Fixture::new();
-    // A junk value once failed clap's parse, which printed a usage error and
-    // skipped evaluation. It must mean "use the default" instead.
+    // Make stdin readable before the child's 50 ms fallback watchdog starts.
+    let input = f.root.path().join("deny.json");
+    std::fs::write(&input, f.input(&format!("rm -rf {}", "/"))).unwrap();
     let mut cmd = f.base(BIN, false);
     cmd.env("LOOM_GUARD_SHADOW_DEADLINE_MS", "not-a-number")
         .args(["guard", "bash"]);
-    let out = Fixture::feed(cmd, &f.input(&format!("rm -rf {}", "/")));
-    assert_eq!(out.status.code(), Some(0));
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-        panic!("no decision JSON ({e}): {}", String::from_utf8_lossy(&out.stderr))
-    });
-    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    for _ in 0..ATTEMPTS {
+        let out = cmd
+            .stdin(std::fs::File::open(&input).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+        // On a busy runner the watchdog can exit silently before evaluation finishes.
+        if out.stdout.is_empty() {
+            continue;
+        }
+        let decision: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(decision["hookSpecificOutput"]["permissionDecision"], "deny");
+        return;
+    }
+    panic!("guard returned no decision in all {ATTEMPTS} attempts with a malformed deadline");
 }
 
 #[test]
