@@ -2769,6 +2769,212 @@ assert_deny "write-confinement (#12082 control): popd restores the pre-pushd cwd
 assert_deny "write-confinement (#12082 control): main-checkout target still denies" \
     "echo hi > $WT_REPO/zz.txt" "$WT_REPO"
 
+# --- #17011: a cd / pushd / popd in a PIPELINE ELEMENT or a BACKGROUND job
+# runs in a child shell, so it moves no directory of the shell that writes.
+# Every cwd tracker used to thread it anyway: from the main checkout
+# `cd <dir> | cat; echo x > rel.txt` was judged against <dir> and ALLOWED
+# although rel.txt lands in the main checkout; from a worktree the same
+# shapes DENIED a harmless write. cwd is the main checkout unless stated.
+# "Lands" below is measured: each command ran under real bash 5.2.21 in a
+# throwaway copy of this fixture, and the location of rel.txt was read back.
+X17011="/tmp/loom-test-$$-17011"
+assert_deny "write-confinement (#17011): pushd <dir> | cat; echo > relative target denies (lands in the main checkout)" \
+    "pushd $X17011 | cat; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): pushd <dir> >/dev/null | cat; echo > relative target denies" \
+    "pushd $X17011 >/dev/null | cat; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): pushd <dir> >/dev/null & echo > relative target denies (background job)" \
+    "pushd $X17011 >/dev/null & echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): cd <dir> | cat; echo > relative target denies" \
+    "cd $X17011 | cat; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): git -C <dir> status | cat; cd <dir> | cat; echo > relative target denies" \
+    "git -C $X17011 status | cat; cd $X17011 | cat; echo x > rel.txt" "$WT_REPO"
+assert_deny_reason_matches "write-confinement (#17011): the deny names the relative target resolved into the main checkout" \
+    "cd $X17011 | cat; echo x > rel.txt" "write to '.*/rel\\.txt' resolves to the main repository checkout" "$WT_REPO"
+
+# A brace group that is itself the pipeline element: the cd runs in the child
+# shell for the whole group, so the directory is unresolved and the write asks.
+assert_deny "write-confinement (#17011): cat | { cd <main>; echo > rel; } from the linked worktree denies (lands in the main checkout)" \
+    "cat /etc/hostname | { cd $WT_REPO_LINKED/defaults/hooks; echo x > f.sh; }" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17011): true | { cd <main>; echo > rel; } from the linked worktree denies" \
+    "true | { cd $WT_REPO_LINKED; echo x > rel.txt; }" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17011): cat | { cd <dir>; echo > rel; } from the main checkout does not allow (unresolved)" \
+    "cat | { cd $X17011; echo x > rel.txt; }" "$WT_REPO"
+
+# The two controls from the issue keep the verdict they had before #17011.
+assert_deny "write-confinement (#17011 control): (cd <dir> | cat); echo > relative target still denies (the subshell group restores the tracked cwd)" \
+    "(cd $X17011 | cat); echo x > rel.txt" "$WT_REPO"
+assert_allow "write-confinement (#17011 control): cd <dir> && echo > relative target still allows (lands in <dir>)" \
+    "cd $X17011 && echo x > rel.txt" "$WT_REPO"
+
+# More spellings of the same child shell, each landing in the main checkout.
+assert_deny "write-confinement (#17011): cd as the LAST pipeline element -- cat | cd <dir>; echo > relative target denies" \
+    "cat | cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): a pipeline that continues on the next line denies" \
+    "cd $X17011 |
+cat; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): the cd after a pipe that continues on the next line denies" \
+    "cat |
+cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): right side of |& denies" \
+    "true |& cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): left side of |& denies" \
+    "cd $X17011 |& cat; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): a comment after the pipe does not end the pipeline -- denies" \
+    "cd $X17011 | # read only
+echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): cd inside a brace group that is a pipeline element denies" \
+    "{ cd $X17011 | cat; }; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): a heredoc feeder piped into the cd denies" \
+    "cat <<EOF | cd $X17011; echo x > rel.txt
+body
+EOF" "$WT_REPO"
+# The pipe on the OTHER side of the cd. qsplit() cuts an escaped separator, an
+# fd duplication and a `>|file` redirect where the shell has no boundary, so
+# the pipe that follows one of them is read after the whole command in front.
+assert_deny "write-confinement (#17011): a real pipe after an escaped one -- echo a\\| | cd <dir>; echo > relative target denies" \
+    "echo a\\| | cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): the pipe after an fd duplication on the feeder -- cat 2>&1 | cd <dir>; echo > relative target denies" \
+    "cat 2>&1 | cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): the pipe after a clobber redirect on the feeder -- echo x >|f | cd <dir>; echo > relative target denies" \
+    "echo x >|f | cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): a comment line inside the pipeline does not end it -- cat | # note, then cd on the next line, denies" \
+    "cat | # note
+cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): blank lines after the pipe do not end it -- cat |, blank lines, cd, denies" \
+    "cat |
+
+
+cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_allow "write-confinement (#17011 control): the list after a background job runs in the parent, across a newline too -- true & then cd <dir> allows" \
+    "true &
+cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_allow "write-confinement (#17011 control): an or-list that continues on the next line runs its cd in the parent -- false || then cd <dir> allows" \
+    "false ||
+cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): popd in a pipeline element does not return THIS shell -- cd <dir>; pushd <main> >/dev/null; popd | cat; echo > relative target denies" \
+    "cd $X17011; pushd $WT_REPO >/dev/null; popd | cat; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011 control): a background pushd then popd in the parent -- the stack is empty and the directory unchanged -- denies" \
+    "pushd $X17011 >/dev/null & popd; echo x > rel.txt" "$WT_REPO"
+
+# qsplit() also cuts where the shell has no command boundary. None of these
+# is a child shell: the cd still moves the shell that writes, and a new
+# false deny here would be a regression of a verdict older than #17011.
+assert_allow "write-confinement (#17011 control): the fd duplication in cd <dir> 2>&1; is not a background job -- allows" \
+    "cd $X17011 2>&1; echo x > rel.txt" "$WT_REPO"
+assert_allow "write-confinement (#17011 control): cd <dir> 2>&1 && echo > relative target allows" \
+    "cd $X17011 2>&1 && echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): ...but piped, the same fd-dup cd is a child shell -- cd <dir> 2>&1 | cat; echo > relative target denies" \
+    "cd $X17011 2>&1 | cat; echo x > rel.txt" "$WT_REPO"
+assert_allow "write-confinement (#17011 control): the clobber redirect in cd <dir> >|f.txt; is not a pipe -- allows" \
+    "cd $X17011 >|f.txt; echo x > rel.txt" "$WT_REPO"
+assert_allow "write-confinement (#17011 control): the writing side of a pipeline inherits the cd -- cd <dir> && echo > rel | cat allows" \
+    "cd $X17011 && echo x > rel.txt | cat" "$WT_REPO"
+assert_allow "write-confinement (#17011 control): an escaped pipe earlier in the command is not a pipeline -- echo a\\|b; cd <dir>; echo > rel allows" \
+    "echo a\\|b; cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_allow "write-confinement (#17011 control): the list after a background job runs in the parent -- cd <dir> & cd <dir>; echo > rel allows" \
+    "cd $X17011 & cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_allow "write-confinement (#17011 control): popd in the parent still returns to <dir> -- cd <dir>; pushd <main> >/dev/null; popd >/dev/null; echo > rel allows" \
+    "cd $X17011; pushd $WT_REPO >/dev/null; popd >/dev/null; echo x > rel.txt" "$WT_REPO"
+
+# The other direction: these were false denials before #17011. The write
+# lands in <dir> / the worktree, and was judged against the directory the
+# child shell entered.
+assert_allow "write-confinement (#17011): popd in a pipeline element pops only the child stack -- pushd <dir> >/dev/null; popd | cat; echo > rel allows" \
+    "pushd $X17011 >/dev/null; popd | cat; echo x > rel.txt" "$WT_REPO"
+assert_allow "write-confinement (#17011): from the worktree cwd, cd <main> | cat; echo > relative target allows (lands in the worktree)" \
+    "cd $WT_REPO | cat; echo x > rel.txt" "$WT_DIR"
+assert_allow "write-confinement (#17011): from the worktree cwd, pushd <main> >/dev/null | cat; echo > relative target allows" \
+    "pushd $WT_REPO >/dev/null | cat; echo x > rel.txt" "$WT_DIR"
+assert_allow "write-confinement (#17011 control): from the worktree cwd, the subshell-group twin was already allowed and still is" \
+    "(cd $WT_REPO | cat); echo x > rel.txt" "$WT_DIR"
+
+# Review of #17066: a group that is itself the pipeline element is the child
+# shell, so its own cd moves the commands inside it until it closes; and the
+# last element of a foreground pipeline runs in the writing shell when the
+# inherited options are lastpipe on, job control off (default options: child).
+assert_allow "write-confinement (#17011): a parenthesized pipeline stage keeps its own cd for the next command inside it -- true | (cd <dir>; echo > rel) allows" \
+    "true | (cd $X17011; echo x > rel.txt)" "$WT_REPO"
+assert_deny "write-confinement (#17011): ...and the parent directory is back once the group closes -- true | (cd <dir>; echo > a); echo > rel denies" \
+    "true | (cd $X17011; echo x > a.txt); echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): a pipe INSIDE the group still makes the cd a child -- (true | cd <dir>; echo > rel) denies" \
+    "(true | cd $X17011; echo x > rel.txt)" "$WT_REPO"
+GUARD_REAL_17011="$GUARD"
+GUARD_WRAP_17011=$(mktemp -d)
+printf '#!/usr/bin/env bash\nexec env BASHOPTS=lastpipe "%s" "$@"\n' "$GUARD_REAL_17011" >"$GUARD_WRAP_17011/lastpipe.sh"
+printf '#!/usr/bin/env bash\nexec env BASHOPTS=lastpipe SHELLOPTS=monitor "%s" "$@"\n' "$GUARD_REAL_17011" >"$GUARD_WRAP_17011/lastpipe-monitor.sh"
+chmod +x "$GUARD_WRAP_17011"/*.sh
+GUARD="$GUARD_WRAP_17011/lastpipe.sh"
+assert_allow "write-confinement (#17011): lastpipe on, job control off -- true | cd <dir>; echo > rel allows (the cd ran in the writing shell)" \
+    "true | cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): lastpipe on, but not the last element -- cd <dir> | cat; echo > rel denies" \
+    "cd $X17011 | cat; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): a shopt on the same line leaves the stage's shell unresolved -- shopt -u lastpipe; true | cd <dir>; echo > rel denies" \
+    "shopt -u lastpipe; true | cd $X17011; echo x > rel.txt" "$WT_REPO"
+# Start with a saved worktree entry. Only a pipeline builtin that may
+# change the saved stack makes a subsequent bare popd unresolved.
+assert_deny_reason_matches "write-confinement (#17011): uncertain popd invalidates a saved entry" \
+    "pushd $WT_REPO_LINKED; shopt -u lastpipe; true | popd; popd; echo x > rel.txt" \
+    "Unknown working directories fail closed" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17011): uncertain pushd invalidates a saved entry" \
+    "pushd $WT_REPO_LINKED; shopt -u lastpipe; true | pushd $WT_LINKED_DIR/src; popd; echo x > rel.txt" \
+    "Unknown working directories fail closed" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17011): bare popd recovers the saved worktree after an uncertain cd" \
+    "pushd $WT_REPO_LINKED; shopt -u lastpipe; true | cd $WT_LINKED_DIR/src; popd; echo x > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17011): uncertain popd -n preserves the current directory" \
+    "pushd $WT_LINKED_DIR/src; shopt -u lastpipe; true | popd -n; echo x > rel.txt" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17011): uncertain popd -n still invalidates the saved entry" \
+    "pushd $WT_LINKED_DIR/src; shopt -u lastpipe; true | popd -n; popd; echo x > rel.txt" \
+    "Unknown working directories fail closed" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17011): a conditional shopt can change which shell runs the final stage" \
+    "if shopt -u lastpipe; then :; fi; true | cd $WT_LINKED_DIR/src; echo x > rel.txt" \
+    "Unknown working directories fail closed" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17011): shopt can change job control through its set -o namespace" \
+    "shopt -so monitor; true | cd $WT_LINKED_DIR/src; echo x > rel.txt" \
+    "Unknown working directories fail closed" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17011): an expanded option name can select monitor" \
+    "set -o \"\$option\"; true | cd $WT_LINKED_DIR/src; echo x > rel.txt" \
+    "Unknown working directories fail closed" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17011): shopt queries preserve inherited lastpipe and monitor" \
+    "shopt -q lastpipe; shopt -po monitor; true | cd $WT_LINKED_DIR; echo x > rel.txt" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17011): a wrapped mutation still sees the option name following a redirection" \
+    "if true; then 'command' -p builtin -- shopt -ou 2>&1 monitor; fi; true | cd $WT_LINKED_DIR/src; echo x > rel.txt" \
+    "Unknown working directories fail closed" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17011): command lookup and positional arguments leave shell options alone" \
+    "command -v shopt; set -- -m; true | cd $WT_LINKED_DIR; echo x > rel.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17011 control): an unrelated set option leaves lastpipe resolved -- set -e; true | cd <dir>; echo > rel allows" \
+    "set -e; true | cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_allow "write-confinement (#17011 control): quoted text spelling set does not unresolve the pipeline -- echo \"set complete\" | cd <dir>; echo > rel allows" \
+    "echo \"set complete\" | cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_deny "write-confinement (#17011): set -m on the same line is unresolved -- set -m; true | cd <dir>; echo > rel denies" \
+    "set -m; true | cd $X17011; echo x > rel.txt" "$WT_REPO"
+GUARD="$GUARD_WRAP_17011/lastpipe-monitor.sh"
+assert_deny "write-confinement (#17011): lastpipe on WITH job control -- true | cd <dir>; echo > rel denies (child shell)" \
+    "true | cd $X17011; echo x > rel.txt" "$WT_REPO"
+GUARD="$GUARD_REAL_17011"
+rm -rf "$GUARD_WRAP_17011"
+assert_deny "write-confinement (#17011 control): default options -- true | cd <dir>; echo > rel denies (child shell)" \
+    "true | cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_allow "write-confinement (#17011): a backgrounded && list is one child shell -- cd <main> && cd <wt/src> &; echo > rel allows from the worktree" \
+    "cd $WT_REPO_LINKED && cd $WT_LINKED_DIR/src & echo x > rel.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17011): a case arm that may change shell options leaves the directory unresolved" \
+    "case x in x) shopt -s lastpipe;; esac; true | cd $WT_LINKED_DIR/src; echo x > rel.txt" \
+    "Unknown working directories fail closed" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17011): a relative write inside a backgrounded cd && job lands in the job's directory" \
+    "cd $WT_LINKED_DIR && printf done > report.txt &" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17011): a relative write after the job's cd on the next line still lands in the job's directory" \
+    "cd $WT_LINKED_DIR &&
+printf done > report.txt &" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17011): after the backgrounded job the parent is back in its own directory" \
+    "cd $WT_LINKED_DIR && printf done > report.txt & wait; echo x > rel.txt" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17011): after a multiline backgrounded job the parent is back in its own directory" \
+    "cd $WT_LINKED_DIR &&
+printf done > report.txt &
+wait; echo x > rel.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17011): a case arm that only prints \"set complete\" leaves the pipeline options alone" \
+    "case x in x) echo \"set complete\";; esac; true | cd $WT_LINKED_DIR/src; echo x > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17011): a case arm that only queries shopt -q lastpipe leaves the pipeline options alone" \
+    "case x in x) shopt -q lastpipe;; esac; true | cd $WT_LINKED_DIR/src; echo x > rel.txt" "$WT_LINKED_DIR"
+
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
 # 20261201-r23): `wt_write_tmp_cwd_loop_var_safe()` allows a leaf `$var<suffix>`

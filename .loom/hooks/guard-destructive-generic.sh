@@ -2735,25 +2735,35 @@ function cmdword_static(tok,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C) {
     if (in_s || in_d) { CMDW_UNKNOWN = 1; return "" }
     return out
 }
-function cd_word_class(toks, m, start,   j, w, pre, cls) {
-    CDW_IDX = 0
-    pre = 0
+# Locate the command once for both cd and the pipeline-option builtins.
+# Keep its original spelling so only unquoted shell keywords act as prefixes.
+function cwd_command_word(toks, m, start, pos,   j, w, pre, literal, opt) {
     j = start
     while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) j++
     while (j <= m) {
         w = toks[j]
         while (substr(w, 1, 1) == "(") { w = substr(w, 2); pre = 1 }
         if (w == "") { j++; continue }
+        # builtin and command are ordinary command words even when quoted.
+        if (w ~ /[\\\047"]/) {
+            literal = cmdword_static(w)
+            if (literal == "builtin" || literal == "command") w = literal
+        }
         if (w == "!" || w == "{" || w == "if" || w == "then" || w == "elif" || \
             w == "else" || w == "do" || w == "while" || w == "until" || \
             w == "time" || w == "builtin" || w == "command") {
             pre = 1
             j++
             if (w == "time" && j <= m && toks[j] == "-p") j++
+            if (w == "time" && j <= m && toks[j] == "--") j++
+            if (w == "builtin" && j <= m && cmdword_static(toks[j]) == "--") j++
             if (w == "command") {
-                while (j <= m && toks[j] ~ /^-/) {
-                    if (toks[j] ~ /[vV]/) return ""
+                while (j <= m) {
+                    opt = cmdword_static(toks[j])
+                    if (opt !~ /^-/) break
+                    if (opt ~ /[vV]/) return ""
                     j++
+                    if (opt == "--") break
                 }
             }
             while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) j++
@@ -2762,14 +2772,26 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
         break
     }
     if (j > m) return ""
+    pos["index"] = j
+    pos["prefixed"] = pre
+    return w
+}
+function cwd_builtin_name(w) {
     # In a quoted word of literals and simple variables, a slash survives
-    # expansion wherever it occurs. The command word must then be a path.
-    if (index(w, "/") && w ~ /^"([^"$\\`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*"$/) return ""
-    cls = cmdword_static(w)
+    # expansion wherever it occurs. A path cannot name a shell builtin.
+    if (index(w, "/") && w ~ /^"([^"$\\`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*"$/) {
+        CMDW_UNKNOWN = 0
+        return ""
+    }
+    return cmdword_static(w)
+}
+function cd_word_class(toks, m, start,   pos, cls) {
+    CDW_IDX = 0
+    cls = cwd_builtin_name(cwd_command_word(toks, m, start, pos))
     if (CMDW_UNKNOWN) return "unknown"
     if (cls != "cd") return ""
-    if (pre) return "unknown"
-    CDW_IDX = j
+    if (pos["prefixed"]) return "unknown"
+    CDW_IDX = pos["index"]
     return "cd"
 }
 # skip_assign_words(s) -- byte offset of the first word of segment s that is
@@ -3177,6 +3199,7 @@ function subst_cont_flags(buf, flags,   SQ, DQ, BT, C, n, i, k, c, sp, st, dep, 
 # Keep qsplit output and its operator table intact for the operation scanners.
 # Only the cwd trackers need to distinguish expression operands from commands.
 function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, j, depth, endpos, chars, nch, op) {
+    cwd_opts_checked = cwd_opts_uncertain = 0
     buf = qsplit(s, 0, 1)
     nl_cont_flags(buf, contseg)
     subst_cont_flags(buf, contseg)
@@ -3251,6 +3274,256 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
         if (op != "&&" && op != "||" && op != "\n" && !((kind == "arith" && op == "&") || op == "|" && (kind == "arith" || kind == "test"))) first = 0
     }
     return buf
+}
+# CHILD-SHELL SEGMENTS (#17011). The three cwd trackers -- the write-
+# confinement scan, parse_force_ops() and resolve_stash_cwd() -- walk the
+# segments qsplit() cuts and thread curcwd through each one as if every one
+# ran in the shell that writes. A PIPELINE ELEMENT or a BACKGROUND job runs in
+# a child shell instead: its cd / pushd / popd moves that child alone, and the
+# writing shell keeps its directory. Tracked regardless, `cd /tmp/x | cat;
+# echo hi > rel.txt` was judged against /tmp/x and ALLOWED from the main
+# checkout, where rel.txt really lands. Each tracker asks this before it
+# threads a directory change and leaves curcwd (and the #12082 pushd stack)
+# as they were when it says yes. The redirections of the segment itself still
+# open in the incoming directory, so they are emitted first as before.
+#
+# cwd_child_seg(i, segs, n) -- 1 when the command of segment i runs in a child
+# shell: a REAL command boundary carrying `|` sits before or after the logical
+# command the segment belongs to, or one carrying `&` sits after it. This is
+# the rule the primary-checkout scanner (pcm_text) already applies to its own
+# context; the rm-scope scanner (scan_rm_line) drops its cd link for the same
+# adjacency.
+#
+# qsplit() also cuts where the shell has NO boundary: an escaped separator,
+# the `&` of an fd duplication (`2>&1`), the `|` of `>|file`, a quoted
+# newline, and twice at `|&` (leaving an empty segment between). The logical
+# command is therefore walked out to its real boundaries first (the three cuts
+# scan_rm_line skips too). Reading the raw neighbour alone would take `cd
+# /tmp/x 2>&1; echo > f` for a background job and newly deny a write that
+# lands in /tmp/x. An operator at the end of a line likewise leaves an empty
+# segment, and so does a comment line inside a pipeline: these trackers read
+# COMMAND_ASK_SCAN, which has the comment stripped already.
+#
+# qsplit() records one operator per emitted newline when it is called with
+# multiline_ops, as cwd_qsplit() does, so the table is complete here. A
+# missing entry would read empty: no child shell, the cd stays tracked, which
+# is the verdict before #17011 -- never a new one.
+#
+# LASTPIPE: with `lastpipe` on and job control off the last element of a
+# foreground pipeline runs in the writing shell, so `true | cd /tmp/x; echo >
+# f` moves it there. The trackers read the options the hook inherited
+# (pipeopts, from BASHOPTS / SHELLOPTS, as the rm-scope scan does); a line that
+# may change either option with `shopt` or `set` ahead of it leaves the directory
+# UNRESOLVED instead. A group that opens in the command (`true | (cd /; pwd)`)
+# is the child shell itself: its own cd is tracked until the group closes. A
+# brace group as a pipeline element leaves the directory UNRESOLVED (not
+# modelled, so it asks rather than allows). Neither is a cd that fails ahead
+# of `||` (repo#601) nor a cd behind an ESCAPED separator, which is no
+# command at all yet is still threaded (#17064).
+function cwd_boundary_real(i, segs,   op) {
+    op = qsplit_op[i]
+    if (op == "quoted-newline") return 0
+    if (match(segs[i], /\\+$/) && RLENGTH % 2) return 0
+    if ((op == "&" || op == "|") && segs[i] ~ /[<>]$/) return 0
+    return 1
+}
+# cwd_run_blank(segs, first, last) -- every segment of one logical command is
+# whitespace only.
+function cwd_run_blank(segs, first, last,   j, t) {
+    for (j = first; j <= last; j++) {
+        t = segs[j]
+        gsub(/^[ \t]+|[ \t]+$/, "", t)
+        if (t != "") return 0
+    }
+    return 1
+}
+# cwd_bg_enter(endi) / cwd_bg_leave(i) -- a cd / pushd inside an `&&` / `||`
+# list that ends in `&` moves the child shell for the rest of that list only.
+# Track it as usual, but save the parent directory and pushd stack on the
+# way in and restore them at the first segment after the job `&`.
+function cwd_bg_enter(endi,   k) {
+    if (cwd_bg_end) return
+    cwd_bg_end = endi
+    cwd_bg_cwd = curcwd
+    cwd_bg_depth = pd_depth + 0
+    cwd_bg_pois = pd_poisoned + 0
+    for (k = 1; k <= cwd_bg_depth; k++) cwd_bg_stk[k] = pd_stack[k]
+}
+function cwd_bg_leave(i,   k) {
+    if (i == 1) cwd_bg_end = 0
+    if (!cwd_bg_end || i <= cwd_bg_end) return
+    curcwd = cwd_bg_cwd
+    pd_depth = cwd_bg_depth
+    pd_poisoned = cwd_bg_pois
+    for (k = 1; k <= cwd_bg_depth; k++) pd_stack[k] = cwd_bg_stk[k]
+    cwd_bg_end = 0
+}
+function cwd_child_seg(i, segs, n, gopen,   f, l, k, e, op, j) {
+    # First and last segment of the logical command segment i belongs to.
+    f = i
+    while (f > 1 && !cwd_boundary_real(f - 1, segs)) f--
+    l = i
+    while (l < n && !cwd_boundary_real(l, segs)) l++
+    op = (l < n) ? qsplit_op[l] : ""
+    if (op == "|" || op == "&") return 1
+    # An `&&` / `||` list that ends in `&` is one background job: every
+    # command of it runs in the child shell, so look ahead to the list end.
+    for (j = l; j < n && (qsplit_op[j] == "&&" || qsplit_op[j] == "||"); ) {
+        j++
+        # A newline after the operator leaves a blank segment before it.
+        while (j < n && qsplit_op[j] == "\n" && segs[j] ~ /^[ \t]*$/) j++
+        while (j < n && !cwd_boundary_real(j, segs)) j++
+        if (j < n && qsplit_op[j] == "&") {
+            # The later commands of the job still see this cd; the parent
+            # directory and pushd stack come back after the job &.
+            cwd_bg_enter(j)
+            return 0
+        }
+    }
+    # The logical command before this one ends at segment f - 1, behind a
+    # real boundary (or the walk to f would have carried on). An operator at
+    # the end of a line and the second cut of `|&` leave a BLANK command
+    # between their two cuts; step past those, whole command by whole command,
+    # to the operator in front of them. Reading the operator after the nearest
+    # non-blank segment instead would stop at a false cut: in `echo a\| | cd
+    # /x` the escaped pipe ends the first segment, and the real pipe follows
+    # the blank tail of that same echo.
+    # A group (subshell) that opens in this very command is itself the child
+    # shell when a pipe sits in front of it: the commands inside it run
+    # together in that shell, so the pipe says nothing about THEIR cd.
+    if (gopen > 0 && gopen >= f) return 0
+    e = f - 1
+    while (e >= 1) {
+        k = e
+        while (k > 1 && !cwd_boundary_real(k - 1, segs)) k--
+        if (!cwd_run_blank(segs, k, e)) {
+            if (qsplit_op[e] != "|") return 0
+            # A brace group that is itself the pipeline element: its cd
+            # moves the child shell for the whole group, and the close of
+            # the group is not tracked here, so leave the directory UNRESOLVED.
+            if (segs[f] ~ /^[ \t]*\{[ \t]/) return 2
+            return cwd_lastpipe(i, segs)
+        }
+        e = k - 1
+    }
+    return 0
+}
+# cwd_lastpipe(i, segs) -- the command of segment i is the LAST element of a
+# foreground pipeline. 1 = a child shell (the default); 0 = it runs in the
+# writing shell (lastpipe on, job control off, from the options the hook
+# inherited, pipeopts bit 1 = lastpipe, bit 2 = monitor); 2 = unresolved: an
+# earlier command of this line is a shopt / set that may change either option,
+# so the shell that runs the element cannot be established.
+function cwd_lastpipe(i, segs,   j, seg, op) {
+    # All three trackers visit segments in order. Inspect each earlier
+    # logical command once, including arguments after fd duplications.
+    while (!cwd_opts_uncertain && cwd_opts_checked < i - 1) {
+        j = ++cwd_opts_checked
+        seg = segs[j]
+        while (cwd_opts_checked < i - 1 && !cwd_boundary_real(cwd_opts_checked, segs)) {
+            op = qsplit_op[cwd_opts_checked]
+            seg = seg (op == "quoted-newline" ? "\n" : op) segs[++cwd_opts_checked]
+        }
+        if (!testseg[j] && !contseg[j]) cwd_opts_uncertain = cwd_pipeopt_seg(seg)
+    }
+    if (cwd_opts_uncertain) return 2
+    return ((pipeopts + 0) == 1) ? 0 : 1
+}
+# Length of one shell word, preserving quoted and escaped pieces for
+# cmdword_static(). A redirect operator or an unquoted parenthesis ends it.
+function cwd_word_length(s) {
+    return match(s, /^([^[:space:]\\\047"\140<>()&;|]|\\.|"([^"\\]|\\.)*"|\047[^\047]*\047)+/) ? RLENGTH : 0
+}
+function cwd_redirect_length(s) {
+    return match(s, /^([0-9]*(<<<|<<-|<<|<>|>>|>\||[<>]&|[<>])|&>>?)/) ? RLENGTH : 0
+}
+# cwd_case_optchange(seg) -- a case statement may carry a shopt / set in an arm.
+# Only a shopt / set in COMMAND position counts (after the start, a list or
+# group operator, the word in, or a closing paren of a pattern), and each is run through the same
+# option classifier, so quoted text and a query (shopt -q lastpipe) do not.
+function cwd_case_optchange(seg,   rest, m, off, r) {
+    rest = seg
+    while (match(rest, /(^|[;&|(){]|\)|[[:space:]]in)[[:space:]]*(shopt|set)([^[:alnum:]_]|$)/)) {
+        m = substr(rest, RSTART, RLENGTH)
+        off = RSTART
+        match(m, /(shopt|set)([^[:alnum:]_]|$)/)
+        rest = substr(rest, off + RSTART - 1)
+        r = rest
+        sub(/[;&|)\n].*$/, "", r)
+        if (cwd_pipeopt_seg(r)) return 1
+        rest = substr(rest, 2)
+    }
+    return 0
+}
+# Collect the positional words of an option command. Redirections, even
+# between options, are shell syntax and never supply a builtin argument.
+function cwd_pipeopt_seg(seg,   w, nw, len, redirect, incomplete, raw, cmd, pos, seg_all) {
+    seg_all = seg
+    seg = substr(seg, skip_assign_words(seg))
+    while (1) {
+        sub(/^[[:space:]]+/, "", seg)
+        if (seg == "" || seg ~ /^\)/) break
+        redirect = cwd_redirect_length(seg)
+        if (redirect) {
+            seg = substr(seg, redirect + 1)
+            sub(/^[[:space:]]+/, "", seg)
+        }
+        len = cwd_word_length(seg)
+        if (!redirect && match(seg, /^\(+/)) len = RLENGTH
+        if (!len) {
+            # The remaining words cannot be resolved literally.
+            incomplete = 1
+            break
+        }
+        if (!redirect) {
+            w[++nw] = substr(seg, 1, len)
+            if (cmd == "") {
+                raw = cwd_command_word(w, nw, 1, pos)
+                if (raw != "") {
+                    cmd = cwd_builtin_name(raw)
+                    if (CMDW_UNKNOWN) return 1
+                    # A case statement may carry a shopt / set in an arm:
+                    # its effect cannot be established, so report it.
+                    if (cmd == "case") return cwd_case_optchange(seg_all)
+                    if (cmd != "shopt" && cmd != "set") return 0
+                }
+            }
+        }
+        seg = substr(seg, len + 1)
+    }
+    return cwd_option_change(cmd, w, pos["index"], nw, incomplete)
+}
+# A possible mutation invalidates the inherited option snapshot. A query or
+# a positional parameter leaves it usable. Only shopt -o uses the set names.
+function cwd_option_change(cmd, w, k, nw, incomplete,   word, a, mutate, oflag, operands) {
+    if (cmd == "shopt") {
+        for (k++; k <= nw; k++) {
+            word = cmdword_static(w[k])
+            if (CMDW_UNKNOWN) return !operands || mutate
+            if (!operands && word == "--") { operands = 1; continue }
+            if (!operands && word ~ /^-[pqosu]+$/) {
+                if (word ~ /[su]/) mutate = 1
+                if (word ~ /o/) oflag = 1
+                continue
+            }
+            operands = 1
+            if (mutate && word == (oflag ? "monitor" : "lastpipe")) return 1
+        }
+        return incomplete && (!operands || mutate)
+    } else if (cmd == "set") {
+        for (k++; k <= nw; k++) {
+            word = cmdword_static(w[k])
+            if (CMDW_UNKNOWN) return 1
+            if (word !~ /^[-+][A-Za-z]+$/) return 0
+            if (word ~ /m/) return 1
+            if (word ~ /o/ && k < nw) {
+                a = cmdword_static(w[k + 1])
+                if (CMDW_UNKNOWN || a == "monitor") return 1
+                if (a !~ /^[-+]/) k++
+            }
+        }
+    }
+    return incomplete
 }
 # cd_seg_class(mseg) -- classify one segment (leading whitespace and sudo
 # already stripped; whitespace inside quotes masked by mask_ws() when the
@@ -6314,7 +6587,7 @@ function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ) {
 #     --force-with-lease` keeps resolving through its existing, separate
 #     code path).
 parse_force_ops() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKWS_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v pipeopts="$(_cwd_pipe_options)" -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKWS_AWK"'
     # #7532: recognize a literal `$(cat <file>)` / `` `cat <file>` `` command
     # substitution (bare or double-quoted as a whole) and return the <file>
     # literal it names (unquoted), or "" if `v` is not that exact shape. Purely
@@ -6594,6 +6867,7 @@ parse_force_ops() {
         buf = cwd_qsplit(buf, contseg, testseg)
         n = split(buf, segs, "\n")
         for (i = 1; i <= n; i++) {
+            cwd_bg_leave(i)   # #17011: the parent resumes after a background list
             if (i > 1 && qsplit_op[i - 1] == "quoted-newline") continue
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
@@ -6744,6 +7018,12 @@ parse_force_ops() {
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
                 ci = CDW_IDX; cdtok = CT[ci + 1]
+                # #17011: a pipeline element / background job runs its cd in a
+                # child shell -- the cwd of the shell that runs the later
+                # segments is unchanged, so curcwd stays as it was.
+                _cs = cwd_child_seg(i, segs, n, sw_depth > 0 ? sw_open[sw_depth] : 0)
+                if (_cs == 2) { curcwd = UNK; continue }   # lastpipe state unknown
+                if (_cs) continue
                 if (cdtok != "" && cdtok != "-") {
                     cdunq = strip_cd_quoting(cdtok)
                     cdresolved = resolve_var(cdunq)
@@ -6892,13 +7172,14 @@ parse_force_ops() {
 # false-NEGATIVE direction out of this issue's scope) — only a `cd <dir>`
 # prefix is.
 resolve_stash_cwd() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKWS_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v pipeopts="$(_cwd_pipe_options)" -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_MASKWS_AWK"'
     BEGIN { curcwd = startcwd; UNK = unknown_cwd() }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         buf = cwd_qsplit(buf, contseg, testseg)
         n = split(mask_ws(buf), segs, "\n")
         for (i = 1; i <= n; i++) {
+            cwd_bg_leave(i)   # #17011: the parent resumes after a background list
             if (i > 1 && qsplit_op[i - 1] == "quoted-newline") continue
             wseg = segs[i]
             sub(/^[ \t]+/, "", wseg)
@@ -6938,6 +7219,12 @@ resolve_stash_cwd() {
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
                 ci = CDW_IDX; cdtok = CT[ci + 1]
+                # #17011: a pipeline element / background job runs its cd in a
+                # child shell -- the cwd of the shell that runs the later
+                # segments is unchanged, so curcwd stays as it was.
+                _cs = cwd_child_seg(i, segs, n, sw_depth > 0 ? sw_open[sw_depth] : 0)
+                if (_cs == 2) { curcwd = UNK; continue }   # lastpipe state unknown
+                if (_cs) continue
                 if (cdtok != "" && cdtok != "-") {
                     cdarg = expand_cd_arg(cdtok, home)   # #5315
                     cdclass = strip_cd_quoting(cdarg)   # #5372
@@ -10491,13 +10778,19 @@ extract_rm_targets() {
     return "$_rm_rc"
 }
 
-_extract_rm_targets_scan() {
-    # Bash runs a final pipeline stage in this shell with lastpipe on and
-    # job control off. The scan follows changes to both inherited settings.
+# _cwd_pipe_options -- the inherited shell options that decide where the last
+# element of a foreground pipeline runs: bit 1 lastpipe, bit 2 monitor (job
+# control). Bash runs it in the writing shell with lastpipe on and monitor off.
+_cwd_pipe_options() {
     local pipeline_options=0
     [[ ":${BASHOPTS:-}:" == *:lastpipe:* ]] && pipeline_options=1
     [[ ":${SHELLOPTS:-}:" == *:monitor:* ]] && pipeline_options=$((pipeline_options + 2))
-    _extract_rm_targets_awk "$1" "$2" "$3" "${4:-0}" "$pipeline_options"
+    printf '%s' "$pipeline_options"
+}
+
+_extract_rm_targets_scan() {
+    # The scan follows changes to both inherited settings.
+    _extract_rm_targets_awk "$1" "$2" "$3" "${4:-0}" "$(_cwd_pipe_options)"
 }
 
 _extract_rm_targets_awk() {
@@ -12414,7 +12707,7 @@ extract_write_targets() {
 }
 
 _extract_write_targets_scan() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v pipeopts="$(_cwd_pipe_options)" -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -12535,14 +12828,15 @@ function popd_dup_ok(op, raw,   value) {
 # and a redirect target named -n is never a builtin option. Counts and
 # unrecognized words leave the stack and cwd unknown. Filesystem and fd
 # availability at execution time are outside this syntax check (#16979).
-function popd_form(si, rest,   op, raw, value, nocd, endopts) {
+function popd_form(si, rest,   op, raw, value, nocd, endopts, len) {
     while (1) {
         sub(/^[ \t]+/, "", rest)
         if (rest == "") return nocd ? "nocd" : "cd"
         op = ""
-        if (match(rest, /^([0-9]*(<<<|<<-|<<|<>|>>|>\||[<>]&|[<>])|&>>?)/)) {
-            op = substr(rest, 1, RLENGTH)
-            rest = substr(rest, RLENGTH + 1)
+        len = cwd_redirect_length(rest)
+        if (len) {
+            op = substr(rest, 1, len)
+            rest = substr(rest, len + 1)
             # qsplit cuts >& and <& at the ampersand. Rejoin only when it
             # immediately follows the operator; a spaced & is a separator.
             if (rest == "" && op ~ /^[0-9]*[<>]$/ && qsplit_op[si] == "&" && si < n) {
@@ -12554,9 +12848,10 @@ function popd_form(si, rest,   op, raw, value, nocd, endopts) {
         # One shell word made up of literal, escaped, or quoted pieces.
         # Preserve quoting for cmdword_static; a metacharacter outside a
         # word either starts the next redirect or leaves the form unknown.
-        if (rest ~ /^#/ || !match(rest, /^([^[:space:]\\\047"\140<>()&;|]|\\.|"([^"\\]|\\.)*"|\047[^\047]*\047)+/)) return "other"
-        raw = substr(rest, 1, RLENGTH)
-        rest = substr(rest, RLENGTH + 1)
+        len = cwd_word_length(rest)
+        if (rest ~ /^#/ || !len) return "other"
+        raw = substr(rest, 1, len)
+        rest = substr(rest, len + 1)
         if (op != "") {
             if (op ~ /[<>]&$/ && !popd_dup_ok(op, raw)) return "other"
         } else {
@@ -12776,6 +13071,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
         for (i = 1; i <= n; i++) {
+            cwd_bg_leave(i)   # #17011: the parent resumes after a background list
             seg = segs[i]
             origlen = length(seg)
             sub(/^[ \t]+/, "", seg)
@@ -12823,6 +13119,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 while (!contseg[i] && !testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
                     sw_depth++
                     sw_stack[sw_depth] = curcwd
+                    sw_open[sw_depth] = i
                     sub(/^\([ \t]*/, "", seg)
                 }
                 if (contseg[i] || testseg[i]) break
@@ -12932,7 +13229,17 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # stays in d -- a relative write was judged against the directory
             # pushd saved while it landed in d.
             if (!contseg[i] && !testseg[i] && toks[1] == "popd") {
+                # #17011: in a pipeline element / background job the popd pops
+                # the stack copy of a child shell; THIS shell keeps both its
+                # directory and its own stack.
+                _cs = cwd_child_seg(i, segs, n, sw_depth > 0 ? sw_open[sw_depth] : 0)
+                if (_cs == 1) continue
                 pd_form = popd_form(i, substr(seg, 5))
+                if (_cs == 2) {
+                    pd_poisoned = 1
+                    if (pd_form != "nocd") curcwd = UNK
+                    continue
+                }
                 if (pd_form == "nocd") {
                     # `popd -n` never changes directory, so the cwd tracked
                     # (or re-established by an absolute cd) stays valid even
@@ -12963,6 +13270,20 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # (this segment own redirections open in the old cwd).
             if (cdk == "cd" || (!contseg[i] && !testseg[i] && toks[1] == "pushd" && m >= 2 && toks[2] !~ /^-/)) {
                 emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
+                # #17011: a pipeline element / background job runs its cd /
+                # pushd in a child shell. The redirections above still open in
+                # the incoming cwd (already emitted); the directory change and
+                # the pushd stack stay with the child, so neither curcwd nor
+                # pd_stack moves here.
+                _cs = cwd_child_seg(i, segs, n, sw_depth > 0 ? sw_open[sw_depth] : 0)
+                if (_cs == 2) {
+                    curcwd = UNK
+                    # cd updates only the current directory. A later popd
+                    # can still restore the entry saved before the pipeline.
+                    if (toks[1] == "pushd") pd_poisoned = 1
+                    continue
+                }
+                if (_cs) continue
                 if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
