@@ -3345,6 +3345,13 @@ function cwd_child_seg(i, segs, n, gopen,   f, l, k, e, op, j) {
     while (l < n && !cwd_boundary_real(l, segs)) l++
     op = (l < n) ? qsplit_op[l] : ""
     if (op == "|" || op == "&") return 1
+    # An `&&` / `||` list that ends in `&` is one background job: every
+    # command of it runs in the child shell, so look ahead to the list end.
+    for (j = l; j < n && (qsplit_op[j] == "&&" || qsplit_op[j] == "||"); ) {
+        j++
+        while (j < n && !cwd_boundary_real(j, segs)) j++
+        if (j < n && qsplit_op[j] == "&") return 1
+    }
     # The logical command before this one ends at segment f - 1, behind a
     # real boundary (or the walk to f would have carried on). An operator at
     # the end of a line and the second cut of `|&` leave a BLANK command
@@ -3404,7 +3411,8 @@ function cwd_redirect_length(s) {
 }
 # Collect the positional words of an option command. Redirections, even
 # between options, are shell syntax and never supply a builtin argument.
-function cwd_pipeopt_seg(seg,   w, nw, len, redirect, incomplete, raw, cmd, pos) {
+function cwd_pipeopt_seg(seg,   w, nw, len, redirect, incomplete, raw, cmd, pos, seg_all) {
+    seg_all = seg
     seg = substr(seg, skip_assign_words(seg))
     while (1) {
         sub(/^[[:space:]]+/, "", seg)
@@ -3428,6 +3436,9 @@ function cwd_pipeopt_seg(seg,   w, nw, len, redirect, incomplete, raw, cmd, pos)
                 if (raw != "") {
                     cmd = cwd_builtin_name(raw)
                     if (CMDW_UNKNOWN) return 1
+                    # A case statement may carry a shopt / set in an arm:
+                    # its effect cannot be established, so report it.
+                    if (cmd == "case") return (seg_all ~ /(^|[^[:alnum:]_])(shopt|set)([^[:alnum:]_]|$)/)
                     if (cmd != "shopt" && cmd != "set") return 0
                 }
             }

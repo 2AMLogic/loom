@@ -2954,6 +2954,11 @@ GUARD="$GUARD_REAL_17011"
 rm -rf "$GUARD_WRAP_17011"
 assert_deny "write-confinement (#17011 control): default options -- true | cd <dir>; echo > rel denies (child shell)" \
     "true | cd $X17011; echo x > rel.txt" "$WT_REPO"
+assert_allow "write-confinement (#17011): a backgrounded && list is one child shell -- cd <main> && cd <wt/src> &; echo > rel allows from the worktree" \
+    "cd $WT_REPO_LINKED && cd $WT_LINKED_DIR/src & echo x > rel.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17011): a case arm that may change shell options leaves the directory unresolved" \
+    "case x in x) shopt -s lastpipe;; esac; true | cd $WT_LINKED_DIR/src; echo x > rel.txt" \
+    "Unknown working directories fail closed" "$WT_LINKED_DIR"
 
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
