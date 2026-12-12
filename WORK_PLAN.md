@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-12T15:02:49Z (snapshot; compare against live labels)_
+_Generated: 2026-12-12T20:36:08Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -56,6 +56,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge
 - **#17177**: Epic: rewrite the destructive-command guard in Rust with a real shell parser that fails closed (retire guard-destructive-generic.sh)
 - **#17273**: merge-pr: add audited --allow-missing-required <context> override for unreported/pending required checks *(held)*
+- **#17393**: docker/session: switch Codex CLI from npm @openai/codex to native standalone installer (chatgpt.com/codex/install.sh)
 
 ## Ready
 
@@ -104,13 +105,16 @@ Issues currently being built (`loom:building`).
 - **#16600**: Increase the local Z.ai key cooldown after consecutive transient refusals
 - **#17303**: guard-destructive-generic.sh: a pushd / popd in a `case` arm is not tracked by the write-confinement cwd tracker (case a in a) pushd MAIN >/dev/null; echo x > rel.txt;; esac allows) (worktree confinement)
 - **#17377**: resync-pr-upstream-defects: resync_pr_scope reads the installer's own .agents/hooks.json registration as OFF_SURFACE, so a faithful v0.20.125 resync PR fails condition 2
+- **#17393**: docker/session: switch Codex CLI from npm @openai/codex to native standalone installer (chatgpt.com/codex/install.sh)
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#14612**: fix: launch eager reclaim detached so it cannot hold back a work-finder tick *(held)*
+- **#16695**: fix: back off transient Z.ai refusals per pool key *(held)*
 - **#17148**: fix(guard): judge write operands behind an escaped separator *(held)*
+- **#17394**: feat(docker/session): switch Codex CLI to native standalone installer (#17393)
 
 ## Approved (Awaiting Merge)
 
@@ -262,6 +266,7 @@ Issues carrying `loom:curated`.
 - **#17303**: guard-destructive-generic.sh: a pushd / popd in a `case` arm is not tracked by the write-confinement cwd tracker (case a in a) pushd MAIN >/dev/null; echo x > rel.txt;; esac allows) (worktree confinement) *(curated)*
 - **#17305**: guard-destructive-generic.sh: a cd inside a sourced file or a same-command function body is not tracked by the cwd trackers (. ./s.sh && echo hi > f allows; f() { cd ~; }; f && echo hi > f too) (worktree confinement) *(curated)* *(held)*
 - **#17377**: resync-pr-upstream-defects: resync_pr_scope reads the installer's own .agents/hooks.json registration as OFF_SURFACE, so a faithful v0.20.125 resync PR fails condition 2 *(curated)*
+- **#17393**: docker/session: switch Codex CLI from npm @openai/codex to native standalone installer (chatgpt.com/codex/install.sh) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -284,13 +289,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 11 |
 | Very important | 4 |
-| Important | 19 |
+| Important | 20 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 5 |
+| In Progress (`loom:building`) | 6 |
 | Held, no other bucket | 32 |
-| PRs awaiting review | 2 |
+| PRs awaiting review | 4 |
 | Approved PRs awaiting merge | 12 |
-| Curated | 129 |
+| Curated | 130 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 8 |
 <!-- guide:plan-body:end -->
