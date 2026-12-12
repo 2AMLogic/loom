@@ -400,6 +400,233 @@ assert_sel_deny_reason "P accepted cost: a repo-LOCAL target-dir is denied maske
 assert_allow_env "P empty mutation list (real awk): allowed, not masker-failed" \
     "LOOM_SWEEP_ID=step-builder-1-1" "foo git commit -m x" "$MF_WT_REPO"
 
+echo ""
+echo -e "${YELLOW}--- Scratch temp-file creation/write failures (#17390) ---${NC}"
+_SCR_BASE=$(mktemp -d 2>/dev/null || mktemp -d -t loom-scratch-17390)
+_SCR_AWK_BIN="$_SCR_BASE/awk-bin"
+_SCR_AWK_TMP="$_SCR_BASE/awk-tmp"
+_SCR_NOENT="$_SCR_BASE/does-not-exist"
+_SCR_RO="$_SCR_BASE/readonly-tmp"
+_SCR_FULL_TMP="$_SCR_BASE/full-tmp"
+_SCR_FULL_BIN="$_SCR_BASE/full-bin"
+_SCR_ROFILE_TMP="$_SCR_BASE/rofile-tmp"
+_SCR_ROFILE_BIN="$_SCR_BASE/rofile-bin"
+_SCR_WARN_TMP="$_SCR_BASE/warn-tmp"
+_SCR_WARN_BIN="$_SCR_BASE/warn-bin"
+mkdir -p "$_SCR_AWK_BIN" "$_SCR_AWK_TMP" "$_SCR_RO" "$_SCR_FULL_TMP" "$_SCR_FULL_BIN" \
+    "$_SCR_ROFILE_TMP" "$_SCR_ROFILE_BIN" "$_SCR_WARN_TMP" "$_SCR_WARN_BIN"
+chmod 555 "$_SCR_RO"
+
+_assert_scratch_diag() {
+    local desc="$1" output="$2" errlog="$3" expected_op="$4" expected_dir="$5" expected_os_err="$6" expected_pass="$7"
+    local reason="" log_text=""
+    TOTAL=$((TOTAL + 1))
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    log_text=$(cat "$errlog" 2>/dev/null || true)
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       printf '%s' "$reason" | grep -Fq "failed to ${expected_op} temporary awk program file" && \
+       printf '%s' "$reason" | grep -Fq "$expected_dir" && \
+       printf '%s' "$reason" | grep -Fq "$expected_os_err" && \
+       printf '%s' "$reason" | grep -Fq "$expected_pass" && \
+       ! printf '%s' "$reason" | grep -Fq "__LOOM_AWK_SCRATCH_ERR__" && \
+       ! printf '%s' "$reason" | grep -qE 'an awk pass of this hook|exited without output|rejected a construct' && \
+       printf '%s' "$log_text" | grep -Fq "$expected_dir" && \
+       printf '%s' "$log_text" | grep -Fq "$expected_os_err" && \
+       ! printf '%s' "$log_text" | grep -qE 'awk pass .* exited [0-9]+ with no output'; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $desc"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $desc"
+        echo -e "       Expected deny with op=${expected_op}, dir=${expected_dir}, err=${expected_os_err}, pass=${expected_pass}"
+        echo -e "       Got output: $output"
+        echo -e "       Got hook-errors.log: $log_text"
+    fi
+}
+
+cat > "$_SCR_WARN_BIN/mktemp" <<'STUB'
+#!/usr/bin/env bash
+: > "$TEST_MKTEMP_CALLED"
+printf '%s\n' 'mktemp audit: creating scratch file' >&2
+exec "$TEST_REAL_MKTEMP" "$@"
+STUB
+chmod +x "$_SCR_WARN_BIN/mktemp"
+_SCR_READ="sed -n '150,345p' file.md"
+_SCR_WARN_RC=0
+_SCR_OUT_WARN=$(make_input "$_SCR_READ" "$MF_CONF_WT" \
+    | env TMPDIR="$_SCR_WARN_TMP" PATH="$_SCR_WARN_BIN:$PATH" \
+      TEST_REAL_MKTEMP="$(command -v mktemp)" TEST_MKTEMP_CALLED="$_SCR_BASE/mktemp-called" \
+      LOOM_WORKTREE_PATH="$MF_CONF_WT" LOOM_PROJECT_ROOT="$_SCR_BASE/log-warn" "$GUARD" 2>&1) || _SCR_WARN_RC=$?
+_SCR_LEAK_WARN=$(find "$_SCR_WARN_TMP" -mindepth 1 -maxdepth 1 -print)
+TOTAL=$((TOTAL + 1))
+if [[ -f "$_SCR_BASE/mktemp-called" && $_SCR_WARN_RC -eq 0 && -z "$_SCR_OUT_WARN" && -z "$_SCR_LEAK_WARN" ]]; then
+    _stub_report pass "S successful mktemp with stderr allows the read and leaves scratch empty" "$_SCR_READ" "$MF_CONF_WT" "" ""
+else
+    _stub_report fail "S successful mktemp with stderr allows the read and leaves scratch empty" "$_SCR_READ" "$MF_CONF_WT" \
+        "allow (exit 0, no output, empty scratch directory)" "exit=$_SCR_WARN_RC output=$_SCR_OUT_WARN remaining=$_SCR_LEAK_WARN"
+fi
+
+cat > "$_SCR_AWK_BIN/awk" <<'STUB'
+#!/usr/bin/env bash
+for arg in "$@"; do
+    if [[ "$arg" == -f ]]; then
+        if [[ -n "${TEST_AWK_FILE_CALLED:-}" ]]; then
+            : > "$TEST_AWK_FILE_CALLED"
+        fi
+        exit "$TEST_AWK_FILE_RC"
+    fi
+done
+exec "$TEST_REAL_AWK" "$@"
+STUB
+chmod +x "$_SCR_AWK_BIN/awk"
+for _SCR_AWK_RC in 2 73 74 126; do
+    _SCR_LOG_AWK="$_SCR_BASE/log-awk-$_SCR_AWK_RC"
+    _SCR_DEC_AWK="$_SCR_BASE/dec-awk-$_SCR_AWK_RC.log"
+    _SCR_OUT_AWK=$(make_input "$_SCR_READ" "$MF_CONF_WT" \
+        | env LC_ALL=C TMPDIR="$_SCR_AWK_TMP" PATH="$_SCR_AWK_BIN:$PATH" \
+          TEST_AWK_FILE_RC="$_SCR_AWK_RC" TEST_REAL_AWK="$REAL_AWK" LOOM_WORKTREE_PATH="$MF_CONF_WT" \
+          LOOM_PROJECT_ROOT="$_SCR_LOG_AWK" LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$_SCR_DEC_AWK" \
+          "$GUARD" 2>&1) || true
+    _SCR_REASON_AWK=$(echo "$_SCR_OUT_AWK" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    _SCR_LOGTXT_AWK=$(cat "$_SCR_LOG_AWK/.loom/logs/hook-errors.log" 2>/dev/null || true)
+    TOTAL=$((TOTAL + 1))
+    if echo "$_SCR_OUT_AWK" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       printf '%s' "$_SCR_REASON_AWK" | grep -qE 'an awk pass of this hook \(.*extract_write_targets.*\) exited without output' && \
+       ! printf '%s' "$_SCR_REASON_AWK" | grep -Fq "temporary awk program file" && \
+       printf '%s' "$_SCR_LOGTXT_AWK" | grep -Fq "awk pass 'extract_write_targets' exited $_SCR_AWK_RC with no output" && \
+       grep -Fq '"pattern":"masker-failed"' "$_SCR_DEC_AWK" 2>/dev/null; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: S awk -f exit $_SCR_AWK_RC keeps the existing masker-failed message, log, and tag"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: S awk -f exit $_SCR_AWK_RC expected the existing masker-failed message, log, and tag"
+        echo -e "       Got output: $_SCR_OUT_AWK"
+        echo -e "       Got log: $_SCR_LOGTXT_AWK"
+        echo -e "       Got decision: $(cat "$_SCR_DEC_AWK" 2>/dev/null || true)"
+    fi
+done
+
+_SCR_LOG_NOENT="$_SCR_BASE/log-noent"
+_SCR_DEC_NOENT="$_SCR_BASE/dec-noent.log"
+_SCR_OUT_NOENT=$(make_input "sed -n '150,345p' .agents/skills/loom-champion/references/champion-issue-promo.md" "$MF_CONF_WT" \
+    | env LC_ALL=C TMPDIR="$_SCR_NOENT" LOOM_WORKTREE_PATH="$MF_CONF_WT" \
+      LOOM_PROJECT_ROOT="$_SCR_LOG_NOENT" LOOM_GUARD_DECISION_LOG=1 LOOM_GUARD_DECISION_LOG_FILE="$_SCR_DEC_NOENT" \
+      "$GUARD" 2>&1) || true
+_assert_scratch_diag \
+    "S nonexistent TMPDIR on sed read (extract_write_targets): denied with scratch dir and ENOENT" \
+    "$_SCR_OUT_NOENT" "$_SCR_LOG_NOENT/.loom/logs/hook-errors.log" \
+    "create" "$_SCR_NOENT" "No such file" "extract_write_targets"
+
+TOTAL=$((TOTAL + 1))
+if grep -Fq '"pattern":"masker-failed:scratch-file"' "$_SCR_DEC_NOENT" 2>/dev/null; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: S nonexistent TMPDIR: decision log records masker-failed:scratch-file tag"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: S nonexistent TMPDIR: expected masker-failed:scratch-file tag in decision log"
+    echo -e "       Got decision: $(cat "$_SCR_DEC_NOENT" 2>/dev/null || true)"
+fi
+
+_SCR_LOG_FORCE="$_SCR_BASE/log-force"
+_SCR_OUT_FORCE=$(make_input "git reset --hard HEAD~1" "$TEST_REPO" \
+    | env LC_ALL=C TMPDIR="$_SCR_NOENT" LOOM_PROJECT_ROOT="$_SCR_LOG_FORCE" "$GUARD" 2>&1) || true
+_assert_scratch_diag \
+    "S nonexistent TMPDIR on parse_force_ops: denied with scratch dir and ENOENT" \
+    "$_SCR_OUT_FORCE" "$_SCR_LOG_FORCE/.loom/logs/hook-errors.log" \
+    "create" "$_SCR_NOENT" "No such file" "parse_force_ops"
+
+if [[ "$(id -u)" -ne 0 ]]; then
+    _SCR_LOG_RO="$_SCR_BASE/log-ro"
+    _SCR_OUT_RO=$(make_input "sed -n '150,345p' file.md" "$MF_CONF_WT" \
+        | env LC_ALL=C TMPDIR="$_SCR_RO" LOOM_WORKTREE_PATH="$MF_CONF_WT" \
+          LOOM_PROJECT_ROOT="$_SCR_LOG_RO" "$GUARD" 2>&1) || true
+    _assert_scratch_diag \
+        "S read-only TMPDIR (chmod 555): denied with scratch dir and Permission denied" \
+        "$_SCR_OUT_RO" "$_SCR_LOG_RO/.loom/logs/hook-errors.log" \
+        "create" "$_SCR_RO" "Permission denied" "extract_write_targets"
+
+    cat > "$_SCR_ROFILE_BIN/mktemp" <<'STUB'
+#!/usr/bin/env bash
+target="${1%XXXXXX}$$"
+: > "$target"
+chmod 444 "$target"
+printf '%s\n' "$target"
+STUB
+    chmod +x "$_SCR_ROFILE_BIN/mktemp"
+    _SCR_LOG_ROFILE="$_SCR_BASE/log-rofile"
+    _SCR_OUT_ROFILE=$(make_input "cat <<'EOF'
+hello
+EOF" "$TEST_REPO" \
+        | env LC_ALL=C TMPDIR="$_SCR_ROFILE_TMP" PATH="$_SCR_ROFILE_BIN:$PATH" \
+          LOOM_PROJECT_ROOT="$_SCR_LOG_ROFILE" "$GUARD" 2>&1) || true
+    _assert_scratch_diag \
+        "S write failure on read-only temp file (ask_scan_heredoc_mask): denied with scratch dir and Permission denied" \
+        "$_SCR_OUT_ROFILE" "$_SCR_LOG_ROFILE/.loom/logs/hook-errors.log" \
+        "write" "$_SCR_ROFILE_TMP" "Permission denied" "ask_scan_heredoc_mask"
+
+    _SCR_LEAK_ROFILE=$(find "$_SCR_ROFILE_TMP" -maxdepth 1 -name 'loom-guard-awk.*' 2>/dev/null)
+    TOTAL=$((TOTAL + 1))
+    if [[ -z "$_SCR_LEAK_ROFILE" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: S write failure (read-only file): no loom-guard-awk.* temp file leaked"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: S write failure (read-only file): leaked temp file: $_SCR_LEAK_ROFILE"
+    fi
+fi
+
+if [[ -c /dev/full ]]; then
+    cat > "$_SCR_FULL_BIN/mktemp" <<'STUB'
+#!/usr/bin/env bash
+if [[ -n "${TEST_FULL_ONCE:-}" ]]; then
+    if [[ -f "$TEST_FULL_ONCE" ]]; then
+        exec "$TEST_REAL_MKTEMP" "$@"
+    fi
+    : > "$TEST_FULL_ONCE"
+fi
+target="${1%XXXXXX}$$"
+ln -sf /dev/full "$target"
+printf '%s\n' "$target"
+STUB
+    chmod +x "$_SCR_FULL_BIN/mktemp"
+    _SCR_LOG_FULL="$_SCR_BASE/log-full"
+    _SCR_OUT_FULL=$(make_input "sed -n '150,345p' .agents/skills/loom-champion/references/champion-issue-promo.md" "$MF_CONF_WT" \
+        | env LC_ALL=C TMPDIR="$_SCR_FULL_TMP" PATH="$_SCR_FULL_BIN:$PATH" \
+          LOOM_WORKTREE_PATH="$MF_CONF_WT" LOOM_PROJECT_ROOT="$_SCR_LOG_FULL" "$GUARD" 2>&1) || true
+    _assert_scratch_diag \
+        "S full scratch filesystem (ENOSPC write via /dev/full): denied with scratch dir and No space left on device" \
+        "$_SCR_OUT_FULL" "$_SCR_LOG_FULL/.loom/logs/hook-errors.log" \
+        "write" "$_SCR_FULL_TMP" "No space left on device" "extract_write_targets"
+
+    _SCR_LEAK_FULL=$(find "$_SCR_FULL_TMP" -maxdepth 1 -name 'loom-guard-awk.*' 2>/dev/null)
+    TOTAL=$((TOTAL + 1))
+    if [[ -z "$_SCR_LEAK_FULL" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: S full scratch filesystem: no loom-guard-awk.* temp file leaked"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: S full scratch filesystem: leaked temp file: $_SCR_LEAK_FULL"
+    fi
+
+    # The first target scan hits ENOSPC. The later double-quote span pass
+    # creates its program successfully and then fails in awk with exit 2.
+    _SCR_LOG_MIXED="$_SCR_BASE/log-mixed"
+    _SCR_OUT_MIXED=$(make_input 'sed -n "150,345p" "$(printf file.md)"' "$MF_CONF_WT" \
+        | env LC_ALL=C TMPDIR="$_SCR_FULL_TMP" PATH="$_SCR_FULL_BIN:$_SCR_AWK_BIN:$PATH" \
+          TEST_FULL_ONCE="$_SCR_BASE/full-once" TEST_REAL_MKTEMP="$(command -v mktemp)" \
+          TEST_AWK_FILE_RC=2 TEST_AWK_FILE_CALLED="$_SCR_BASE/awk-called" TEST_REAL_AWK="$REAL_AWK" \
+          LOOM_GUARD_READONLY_FASTPATH=0 LOOM_WORKTREE_PATH="$MF_CONF_WT" \
+          LOOM_PROJECT_ROOT="$_SCR_LOG_MIXED" "$GUARD" 2>&1) || true
+    _assert_scratch_diag \
+        "S later awk exit 2 preserves the earlier ENOSPC diagnostic for extract_write_targets" \
+        "$_SCR_OUT_MIXED" "$_SCR_LOG_MIXED/.loom/logs/hook-errors.log" \
+        "write" "$_SCR_FULL_TMP" "No space left on device" "extract_write_targets"
+    [[ -f "$_SCR_BASE/awk-called" ]]
+fi
+
+chmod 755 "$_SCR_RO" 2>/dev/null || true
+rm -rf "$_SCR_BASE"
+
 rm -rf "$STUB_AWK_DIR" "$SEL_STUB_DIR" "$MF_WT_REPO" "$MF_CONF_REPO" "$MF_CARGO_REPO" "$MF_CARGO_LOCAL_REPO" /tmp/mf-16331-f.md
 echo ""
 

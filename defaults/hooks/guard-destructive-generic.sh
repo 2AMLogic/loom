@@ -182,7 +182,7 @@ log_hook_error() {
     # Ensure log directory exists
     _loom_hook_log_dir
     mkdir -p "$HOOK_LOG_DIR" 2>/dev/null || true
-    echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [guard-destructive] $msg" >> "$HOOK_LOG_DIR/hook-errors.log" 2>/dev/null || true
+    { echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [guard-destructive] $msg" >> "$HOOK_LOG_DIR/hook-errors.log"; } 2>/dev/null || true
 }
 
 # =============================================================================
@@ -1933,8 +1933,19 @@ resolve_default_branch() {
 # remove the temp file on every exit path without clobbering any outer trap,
 # and awk's exact exit status propagates unchanged so #16331 fail-closed
 # (_mask_failed / masker-failed) keeps working. If temp-file creation or write
-# fails, returns 126 (non-zero -> fail closed).
+# fails, emits a diagnostic for _mask_failed and exits 126 (#17390).
 # =============================================================================
+# The per-invocation marker separates a scratch diagnostic from text returned
+# by the scanners. The terminator also works after a pass with no final newline.
+_AWK_SCRATCH_MARK="__LOOM_AWK_SCRATCH_ERR__$$-$RANDOM-$RANDOM"$'\037'
+_emit_awk_scratch_error() {
+    local _detail="failed to $1 temporary awk program file in scratch directory '$2' ($3)"
+    _detail="${_detail//$'\r'/}"
+    _detail="${_detail//$'\n'/ }"
+    _detail="${_detail//$'\037'/ }"
+    printf '%s%s\037' "$_AWK_SCRATCH_MARK" "$_detail"
+}
+
 _run_awk_prog() {
     local -a _opts=()
     while [[ $# -gt 0 ]]; do
@@ -1951,12 +1962,34 @@ _run_awk_prog() {
     (
         trap - ERR
         _tmpdir="${TMPDIR:-/tmp}"
-        _tmpdir="${_tmpdir%/}"
-        _tmp=$(mktemp "${_tmpdir:-/tmp}/loom-guard-awk.XXXXXX" 2>/dev/null) || exit 126
+        while [[ "$_tmpdir" != "/" && "$_tmpdir" == */ ]]; do
+            _tmpdir="${_tmpdir%/}"
+        done
+        _template="${_tmpdir%/}/loom-guard-awk.XXXXXX"
+        # Send the pathname to the outer capture and hold stderr in the inner
+        # one. Report stderr only when mktemp fails, without another file.
+        _tmp=$(
+            {
+                _mk_err=$(mktemp "$_template" 2>&1 >&3) && exit 0
+                _mk_rc=$?
+                printf '%s%s' "$_AWK_SCRATCH_MARK" "${_mk_err:-mktemp exited $_mk_rc}"
+                exit "$_mk_rc"
+            } 3>&1
+        ) || {
+            _emit_awk_scratch_error create "$_tmpdir" "${_tmp#*"$_AWK_SCRATCH_MARK"}"
+            exit 126
+        }
+        if [[ -z "$_tmp" ]]; then
+            _emit_awk_scratch_error create "$_tmpdir" "mktemp returned empty path"
+            exit 126
+        fi
         trap 'rm -f -- "$_tmp" 2>/dev/null || true' EXIT
         trap 'rm -f -- "$_tmp" 2>/dev/null || true; exit 130' INT
         trap 'rm -f -- "$_tmp" 2>/dev/null || true; exit 143' TERM
-        printf '%s\n' "$_prog" >| "$_tmp" 2>/dev/null || exit 126
+        _write_err=$({ printf '%s\n' "$_prog" >| "$_tmp"; } 2>&1) || {
+            _emit_awk_scratch_error write "$_tmpdir" "${_write_err:-write exited $?}"
+            exit 126
+        }
         if [[ ${#_opts[@]} -gt 0 && $# -gt 0 ]]; then
             awk "${_opts[@]}" -f "$_tmp" "$@"
         elif [[ ${#_opts[@]} -gt 0 ]]; then
@@ -5538,7 +5571,14 @@ heredoc_subst_span_text() {
     esac
     _HD_SPAN_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_HDSUBST_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
-        END { printf "%s", heredoc_unquoted_subst_spans(buf) }')
+        END { printf "%s", heredoc_unquoted_subst_spans(buf) }') || {
+        local _rc=$?
+        if [[ "$_HD_SPAN_TEXT" == "$_AWK_SCRATCH_MARK"* ]]; then
+            printf '%s' "$_HD_SPAN_TEXT"
+            _HD_SPAN_TEXT=""
+        fi
+        return "$_rc"
+    }
 }
 
 # =============================================================================
@@ -5985,7 +6025,14 @@ dq_subst_span_text() {
     esac
     _DQ_SPAN_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_DQSUBST_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
-        END { _DQHAS = 0; _DQSPANS = ""; _dq_t = dq_subst_spans(buf, 0); if (_DQHAS) printf "%s", _dq_t }')
+        END { _DQHAS = 0; _DQSPANS = ""; _dq_t = dq_subst_spans(buf, 0); if (_DQHAS) printf "%s", _dq_t }') || {
+        local _rc=$?
+        if [[ "$_DQ_SPAN_TEXT" == "$_AWK_SCRATCH_MARK"* ]]; then
+            printf '%s' "$_DQ_SPAN_TEXT"
+            _DQ_SPAN_TEXT=""
+        fi
+        return "$_rc"
+    }
 }
 
 
@@ -9501,9 +9548,29 @@ ask() {
 # the cause, so the operator fixes awk rather than the hook.
 # =============================================================================
 _MASKER_FAILED=""
-_mask_failed() {  # <pass-name> <exit-status> -- record a failed awk pass; ALWAYS returns 0
-    _MASKER_FAILED="${_MASKER_FAILED}${_MASKER_FAILED:+,}$1"
-    log_hook_error "awk pass '$1' exited $2 with no output; the command is denied masker-failed (#16331)" || true
+_MASKER_SCRATCH_PASS=""
+_MASKER_SCRATCH_DETAIL=""
+_mask_failed() {
+    local _pass="$1" _rc="$2" _out_var="${3:-}"
+    _MASKER_FAILED="${_MASKER_FAILED}${_MASKER_FAILED:+,}${_pass}"
+    if [[ -n "$_out_var" && "${!_out_var}" == *"$_AWK_SCRATCH_MARK"*$'\037'* ]]; then
+        local _output="${!_out_var}" _record _detail=""
+        # Keep the successful scan output for the existing checks. A later
+        # failing scan can change the exit status, so inspect the records.
+        while [[ "$_output" == *"$_AWK_SCRATCH_MARK"*$'\037'* ]]; do
+            _record="${_output#*"$_AWK_SCRATCH_MARK"}"
+            _detail="${_record%%$'\037'*}"
+            _output="${_output%%"$_AWK_SCRATCH_MARK"*}${_record#*$'\037'}"
+            if [[ -z "$_MASKER_SCRATCH_DETAIL" ]]; then
+                _MASKER_SCRATCH_PASS="$_pass"
+                _MASKER_SCRATCH_DETAIL="$_detail"
+            fi
+            log_hook_error "awk pass '${_pass}' could not run. ${_detail}. The command is denied as masker-failed:scratch-file (#17390)" || true
+        done
+        printf -v "$_out_var" '%s' "$_output"
+        return 0
+    fi
+    log_hook_error "awk pass '${_pass}' exited ${_rc} with no output; the command is denied masker-failed (#16331)" || true
     return 0
 }
 
@@ -9957,7 +10024,7 @@ if [[ "$COMMAND" == *"@"* ]]; then
     if [[ "$COMMAND" == *"<<"* ]]; then
         COMMAND_HEREDOC_MASKED=$(printf '%s' "$COMMAND" | _run_awk_prog -- "$_MASKHEREDOC_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
-        END { printf "%s", mask_heredoc_bodies_selective(buf) }') || _mask_failed mask_heredoc_bodies_selective "$?"
+        END { printf "%s", mask_heredoc_bodies_selective(buf) }') || _mask_failed mask_heredoc_bodies_selective "$?" COMMAND_HEREDOC_MASKED
     else
         COMMAND_HEREDOC_MASKED="$COMMAND"
     fi
@@ -10132,7 +10199,7 @@ if [[ "$COMMAND_ASK_SCAN" == *"<<"* ]]; then
     COMMAND_ASK_SCAN=$(printf '%s' "$COMMAND_ASK_SCAN" | ORIG_COMMAND_FOR_READ_CHECK="$COMMAND" _run_awk_prog -- "$_MASKHEREDOC_AWK"'
     BEGIN { origcmd = ENVIRON["ORIG_COMMAND_FOR_READ_CHECK"] }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
-    END { printf "%s", mask_unquoted_cat_heredoc_bodies(mask_heredoc_bodies_selective(buf, "", origcmd), origcmd) }') || _mask_failed ask_scan_heredoc_mask "$?"
+    END { printf "%s", mask_unquoted_cat_heredoc_bodies(mask_heredoc_bodies_selective(buf, "", origcmd), origcmd) }') || _mask_failed ask_scan_heredoc_mask "$?" COMMAND_ASK_SCAN
 fi
 
 # Stash cwd tracking needs the original directory arguments, with inert
@@ -10535,11 +10602,9 @@ _RM_CD_MARK=$'\037'
 _RM_CDUNRES_MARK=$'\035'
 
 extract_rm_targets() {
-    # Propagate the FIRST awk pass's non-zero exit (#16331). The `return 0`
-    # that used to end this function swallowed it, handing the caller an empty
-    # target list with a clean status -- a silent allow for every rm-scope
-    # deny site below. The caller records the failure with `|| _mask_failed`,
-    # and the final ALLOW at the end of this file refuses to fire.
+    # Remember any failed pass even if a later pass succeeds (#16331). The
+    # caller records the failure with `|| _mask_failed` and still checks the
+    # targets that the successful passes produced.
     local _rm_rc=0
     _extract_rm_targets_scan "$1" "" "$CWD" || _rm_rc=$?
     heredoc_subst_span_text "$1" || _rm_rc=$?
@@ -12481,10 +12546,7 @@ rm_scope_literal_same_command_resolve() {
 # them pays nothing at all.
 # =============================================================================
 extract_write_targets() {
-    # Propagate the FIRST awk pass's non-zero exit (#16331) -- same contract as
-    # extract_rm_targets() just above; a `return 0` here used to hand the
-    # caller an empty list with a clean status (silent allow for every
-    # worktree-write-confinement deny site).
+    # Preserve failures and available targets as in extract_rm_targets().
     local _wt_rc=0
     _extract_write_targets_scan "$1" "$2" || _wt_rc=$?
     heredoc_subst_span_text "$1" || _wt_rc=$?
@@ -14364,13 +14426,13 @@ if [[ "$COMMAND_RM_SCAN" == *"<<"* ]]; then
     COMMAND_RM_SCAN=$(printf '%s' "$COMMAND_RM_SCAN" | ORIG_COMMAND_FOR_READ_CHECK="$COMMAND" _run_awk_prog -- "$_MASKHEREDOC_AWK"'
     BEGIN { origcmd = ENVIRON["ORIG_COMMAND_FOR_READ_CHECK"] }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
-    END { printf "%s", mask_heredoc_bodies_selective(buf, 1, origcmd) }') || _mask_failed rm_scan_heredoc_mask "$?"
+    END { printf "%s", mask_heredoc_bodies_selective(buf, 1, origcmd) }') || _mask_failed rm_scan_heredoc_mask "$?" COMMAND_RM_SCAN
 fi
 if echo "$COMMAND_RM_SCAN" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]'; then
     # Split from `| head -20` (#16331): the pipe handed the guard head's exit
     # status, so a failed awk pass inside extract_rm_targets was invisible
     # even once that function propagated it. Truncate separately below.
-    RM_TARGETS=$(extract_rm_targets "$COMMAND_RM_SCAN") || _mask_failed extract_rm_targets "$?"
+    RM_TARGETS=$(extract_rm_targets "$COMMAND_RM_SCAN") || _mask_failed extract_rm_targets "$?" RM_TARGETS
     RM_TARGETS=$(printf '%s\n' "$RM_TARGETS" | head -20)
 
     for target in $RM_TARGETS; do
@@ -14593,7 +14655,7 @@ if echo "$COMMAND_RM_SCAN" | grep -qE 'rm[[:space:]]+-[a-zA-Z]*[rf]'; then
                         if [[ "$COMMAND_RM_MKTEMP_SCAN" == *"<<"* ]]; then
                             COMMAND_RM_MKTEMP_SCAN=$(printf '%s' "$COMMAND_RM_MKTEMP_SCAN" | _run_awk_prog -- "$_MASKHEREDOC_AWK"'
                             { buf = buf (NR > 1 ? "\n" : "") $0 }
-                            END { printf "%s", mask_heredoc_bodies(buf) }') || _mask_failed mask_heredoc_bodies "$?"
+                            END { printf "%s", mask_heredoc_bodies(buf) }') || _mask_failed mask_heredoc_bodies "$?" COMMAND_RM_MKTEMP_SCAN
                         fi
                     fi
                     if rm_scope_mktemp_same_command_safe "$target" "$COMMAND_RM_MKTEMP_SCAN"; then
@@ -15251,7 +15313,7 @@ if worktree_isolation_guard_enabled && \
     }
 
     # Split from `| head -20` (#16331), same reason as RM_TARGETS above.
-    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?"
+    WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?" WRITE_TARGETS
     WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | head -20)
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
@@ -15419,7 +15481,7 @@ if worktree_isolation_guard_enabled && \
                             if [[ "$COMMAND_WT_MKTEMP_SCAN" == *"<<"* ]]; then
                                 COMMAND_WT_MKTEMP_SCAN=$(printf '%s' "$COMMAND_WT_MKTEMP_SCAN" | _run_awk_prog -- "$_MASKHEREDOC_AWK"'
                                 { buf = buf (NR > 1 ? "\n" : "") $0 }
-                                END { printf "%s", mask_heredoc_bodies(buf) }') || _mask_failed mask_heredoc_bodies "$?"
+                                END { printf "%s", mask_heredoc_bodies(buf) }') || _mask_failed mask_heredoc_bodies "$?" COMMAND_WT_MKTEMP_SCAN
                             fi
                         fi
                         if wt_write_mktemp_same_command_safe "$_wtarget" "$COMMAND_WT_MKTEMP_SCAN"; then
@@ -15478,7 +15540,7 @@ if worktree_isolation_guard_enabled && \
                             if [[ "$COMMAND_WT_MKTEMP_SCAN" == *"<<"* ]]; then
                                 COMMAND_WT_MKTEMP_SCAN=$(printf '%s' "$COMMAND_WT_MKTEMP_SCAN" | _run_awk_prog -- "$_MASKHEREDOC_AWK"'
                                 { buf = buf (NR > 1 ? "\n" : "") $0 }
-                                END { printf "%s", mask_heredoc_bodies(buf) }') || _mask_failed mask_heredoc_bodies "$?"
+                                END { printf "%s", mask_heredoc_bodies(buf) }') || _mask_failed mask_heredoc_bodies "$?" COMMAND_WT_MKTEMP_SCAN
                             fi
                         fi
                         _wcombined="\$${_WT_WRITE_VARNAME}${_WT_WRITE_SUFFIX}/${_wtarget}"
@@ -15722,7 +15784,7 @@ if [[ "$COMMAND_ASK_SCAN" == *git* ]] && \
    echo "$COMMAND_ASK_SCAN" | grep -qE '(--force|--force-with-lease|(^|[[:space:]])-f([[:space:]]|$)|--hard)'; then
     _FORCE_MODE=$(force_scope_mode)
     if [[ "$_FORCE_MODE" != "off" ]]; then
-        _FORCE_OPS=$(parse_force_ops "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed parse_force_ops "$?"
+        _FORCE_OPS=$(parse_force_ops "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed parse_force_ops "$?" _FORCE_OPS
         if [[ -n "$_FORCE_OPS" ]]; then
             if [[ "$_FORCE_MODE" == "all" ]]; then
                 # Preserve pre-#3674 behaviour byte-for-byte: any force op asks.
@@ -17653,7 +17715,7 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
    && stash_scope_guard_enabled; then
     _stash_effective_cwd="$CWD"
     if [[ -n "$CWD" ]]; then
-        _stash_effective_cwd=$(resolve_stash_cwd "$COMMAND_STASH_CWD" "$CWD") || _mask_failed resolve_stash_cwd "$?"
+        _stash_effective_cwd=$(resolve_stash_cwd "$COMMAND_STASH_CWD" "$CWD") || _mask_failed resolve_stash_cwd "$?" _stash_effective_cwd
         [[ -z "$_stash_effective_cwd" ]] && _stash_effective_cwd="$CWD"
     fi
     # repo#600: resolve_stash_cwd() reports the _LOOM_UNKNOWN_CWD sentinel
@@ -17891,6 +17953,9 @@ done
 # copy of $COMMAND.
 # =============================================================================
 if [[ -n "$_MASKER_FAILED" ]]; then
+    if [[ -n "$_MASKER_SCRATCH_DETAIL" ]]; then
+        deny "BLOCKED [masker-failed]: ${_MASKER_SCRATCH_DETAIL} while running hook pass (${_MASKER_SCRATCH_PASS}), so the guard could not finish checking the command. Check free space and permissions on the scratch directory or set TMPDIR to a writable directory (#16331, #17390)." "masker-failed:scratch-file"  # scan-reads: none
+    fi
     deny "BLOCKED [masker-failed]: an awk pass of this hook (${_MASKER_FAILED}) exited without output, so the masked copies and segment parses every check in this guard reads are incomplete and nothing here can be proven safe. Most likely the awk on this host rejected a construct in the hook (a stricter awk than the one it was written against); the command is denied rather than allowed unchecked (#16331)." "masker-failed"  # scan-reads: none
 fi
 
