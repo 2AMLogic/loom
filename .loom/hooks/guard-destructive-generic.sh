@@ -176,13 +176,20 @@ _loom_hook_log_dir() {
 # decision_log_enabled() below.
 DECISION_LOG="${LOOM_GUARD_DECISION_LOG_FILE:-}"
 
+# An append at the file-size limit raises SIGXFSZ. Confine it to the
+# writer and silence both the write error and any redirection error.
+_append_hook_log() (
+    trap '' XFSZ
+    printf '%s\n' "$2" >> "$1" || true
+) 2>/dev/null
+
 # Log a diagnostic error message (best-effort, never fails the script)
 log_hook_error() {
     local msg="$1"
     # Ensure log directory exists
     _loom_hook_log_dir
     mkdir -p "$HOOK_LOG_DIR" 2>/dev/null || true
-    { echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [guard-destructive] $msg" >> "$HOOK_LOG_DIR/hook-errors.log"; } 2>/dev/null || true
+    _append_hook_log "$HOOK_LOG_DIR/hook-errors.log" "[$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)] [guard-destructive] $msg"
 }
 
 # =============================================================================
@@ -291,10 +298,7 @@ log_guard_decision() {
         DECISION_LOG="$HOOK_LOG_DIR/guard-decisions.log"
     fi
     mkdir -p "$(dirname "$DECISION_LOG")" 2>/dev/null || true
-    # Group the append so a FAILED >> redirection (unwritable/nonexistent dir)
-    # has its bash-level error caught by the group's stderr redirect too — a bare
-    # `>> "$f" 2>/dev/null` does not suppress the redirection-open error itself.
-    { printf '%s\n' "$line" >> "$DECISION_LOG"; } 2>/dev/null || true
+    _append_hook_log "$DECISION_LOG" "$line"
     return 0
 }
 

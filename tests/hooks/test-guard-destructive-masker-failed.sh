@@ -469,13 +469,33 @@ fi
 
 _SCR_LOG_LIMIT="$_SCR_BASE/log-limit"
 # The limit allows creating the scratch file but is smaller than the awk program.
-_SCR_OUT_LIMIT=$(make_input "$_SCR_READ" "$MF_CONF_WT" \
-    | (ulimit -Sf 8 && exec env LC_ALL=C TMPDIR="$_SCR_LIMIT_TMP" LOOM_WORKTREE_PATH="$MF_CONF_WT" \
-      LOOM_PROJECT_ROOT="$_SCR_LOG_LIMIT" "$GUARD") 2>&1) || true
+_run_limited_read() {
+    make_input "$_SCR_READ" "$MF_CONF_WT" \
+        | (ulimit -Sf 8 && exec env LC_ALL=C TMPDIR="$_SCR_LIMIT_TMP" LOOM_WORKTREE_PATH="$MF_CONF_WT" \
+          LOOM_PROJECT_ROOT="$1" LOOM_GUARD_DECISION_LOG=1 "$GUARD") 2>&1
+}
+_SCR_OUT_LIMIT=$(_run_limited_read "$_SCR_LOG_LIMIT")
 _assert_scratch_diag \
     "S file-size limit: denied with scratch dir and File too large" \
     "$_SCR_OUT_LIMIT" "$_SCR_LOG_LIMIT/.loom/logs/hook-errors.log" \
     "write" "$_SCR_LIMIT_TMP" "File too large" "extract_write_targets"
+
+# Either best-effort append can hit the limit before the hook emits its decision.
+for _SCR_CAPPED_LOG in hook-errors.log guard-decisions.log; do
+    _SCR_LOG_ROOT="$_SCR_LOG_LIMIT/$_SCR_CAPPED_LOG-case"
+    mkdir -p "$_SCR_LOG_ROOT/.loom/logs"
+    dd if=/dev/zero of="$_SCR_LOG_ROOT/.loom/logs/$_SCR_CAPPED_LOG" bs=1024 count=8 2>/dev/null
+    _SCR_DESC="S file-size limit: a full $_SCR_CAPPED_LOG preserves the scratch denial"
+    TOTAL=$((TOTAL + 1))
+    if _SCR_OUT_LIMIT=$(_run_limited_read "$_SCR_LOG_ROOT") && \
+       jq -es --arg dir "$_SCR_LIMIT_TMP" 'length == 1 and (.[0].hookSpecificOutput |
+           .permissionDecision == "deny" and (.permissionDecisionReason |
+           contains($dir) and contains("File too large")))' <<< "$_SCR_OUT_LIMIT" >/dev/null; then
+        _stub_report pass "$_SCR_DESC" "$_SCR_READ" "$MF_CONF_WT" "" ""
+    else
+        _stub_report fail "$_SCR_DESC" "$_SCR_READ" "$MF_CONF_WT" "exit 0 and one JSON denial with File too large" "$_SCR_OUT_LIMIT"
+    fi
+done
 
 _SCR_LEAK_LIMIT=$(find "$_SCR_LIMIT_TMP" -mindepth 1 -maxdepth 1 -print)
 TOTAL=$((TOTAL + 1))
