@@ -2929,15 +2929,15 @@ function cwd_boundary_text(s,   C, n, i, c, nextc, q, sq, start, run) {
     ob_run(s, C, run, n + 1)
     return ob_done()
 }
-function subst_cont_flags(buf, flags, write_cases,   SQ, DQ, BT, C, n, i, k, c, sp, st, dep, sdep, ctx, cmdpos, incom, word, wlen, wq, wid, wasg, pword, pwlen, pwq, pwid, pwasg, cs, cframe, cstate, cpstart, cpdep, cpesac, inpat, carm, arms) {
+function subst_cont_flags(buf, flags, write_cases, track_write_subst,   SQ, DQ, BT, C, n, i, k, c, sp, st, dep, sdep, ctx, cmdpos, incom, word, wlen, wq, wid, wasg, pword, pwlen, pwq, pwid, pwasg, cs, cframe, cstate, cpstart, cpdep, cpesac, inpat, carm, arms) {
     if (index(buf, "\n") == 0) return
-    if (!write_cases && index(buf, "$(") == 0 && index(buf, "`") == 0) return
+    if (!write_cases && !track_write_subst && index(buf, "$(") == 0 && index(buf, "`") == 0) return
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BT = sprintf("%c", 96)
     n = split(buf, C, "")
     sp = 0
-    st[0] = write_cases ? "c" : "u"
+    st[0] = (write_cases || track_write_subst) ? "c" : "u"
     dep[0] = 0
     cmdpos[0] = 1
     sdep = 0
@@ -2948,6 +2948,7 @@ function subst_cont_flags(buf, flags, write_cases,   SQ, DQ, BT, C, n, i, k, c, 
     i = 1
     while (i <= n) {
         c = C[i]
+        if (track_write_subst && sdep > 0) write_substitution[k] = 1
         if (incom) {
             if (c == "\n") {
                 if (write_cases && sp == 0 && cs > 0 && cframe[cs] == 0) {
@@ -3064,6 +3065,8 @@ function subst_cont_flags(buf, flags, write_cases,   SQ, DQ, BT, C, n, i, k, c, 
             continue
         }
         inpat = (ctx == "c" && cs > 0 && cframe[cs] == sp && cstate[cs] == "p")
+        if (track_write_subst && !inpat && (c == "<" || c == ">") && C[i + 1] == "(")
+            write_substitution[k] = 1
         if (ctx == "c" && !inpat && c == "#" && wlen == 0 && !wq) {
             incom = 1
             i++
@@ -3242,7 +3245,8 @@ function cwd_qsplit(s, contseg, testseg, write_scope,   buf, n, a, i, p, words, 
     nl_cont_flags(buf, contseg)
     # Reuse the case lexer to distinguish command lists from pattern
     # punctuation. The write scan uses the resulting arm IDs as list scopes.
-    subst_cont_flags(buf, contseg, write_scope && index(buf, "case"))
+    subst_cont_flags(buf, contseg, write_scope && index(buf, "case"),
+        write_scope && (index(buf, "$(") || index(buf, sprintf("%c", 96)) || index(buf, "<(") || index(buf, ">(")))
     if (!index(s, "[[") && !index(s, "((")) return buf
     words = cwd_word_list_re()
     n = split(buf, a, "\n")
@@ -12627,6 +12631,25 @@ function write_pipeline_mode(entry) {
     if (entry_lastpipe[entry] == 1 && entry_monitor[entry] == 0) return 1
     return -1
 }
+# An AND continuation only runs after its preceding simple command succeeds.
+# Keep a conditional option change known there and join it back to unknown
+# when the list can resume via a skipped or failed command.
+function assume_write_option_success(scope, change) {
+    if (change == 1 || change == -1) {
+        write_lastpipe = change > 0
+        success_lastpipe[scope] = 1
+    } else {
+        write_monitor = change > 0
+        success_monitor[scope] = 1
+    }
+}
+function join_write_options(scope) {
+    if (success_lastpipe[scope]) write_lastpipe = -1
+    if (success_monitor[scope]) write_monitor = -1
+    delete success_lastpipe[scope]
+    delete success_monitor[scope]
+    delete success_option[scope]
+}
 # Bindings are immutable, so a subshell or background list can restore the
 # names visible at its entry just as it restores the saved directory stack.
 function write_function_binding(name,   binding) {
@@ -12634,6 +12657,16 @@ function write_function_binding(name,   binding) {
         if (function_name[binding] == name) return binding
     }
     return 0
+}
+function bind_write_function(binding) {
+    if (function_conditional[binding])
+        function_alternate[binding] = write_function_binding(function_name[binding])
+    function_previous[binding] = function_top
+    function_top = binding
+}
+function queue_write_alternates(binding, cwd) {
+    for (; binding; binding = function_alternate[binding])
+        if (!function_removed[binding]) queue_write_call(binding, cwd)
 }
 function queue_write_call(binding, cwd,   key, job) {
     key = binding SUBSEP function_top SUBSEP cwd
@@ -12645,11 +12678,53 @@ function queue_write_call(binding, cwd,   key, job) {
     possible_scope[job] = function_top
     possible_cwd[job] = cwd
 }
-# A computed command or shell callback may invoke any visible definition.
-function possible_write_calls(   binding) {
+# An opaque call can reach the current bindings, including any alternatives
+# left by conditional definitions or removals.
+function possible_write_calls(   binding, name, seen) {
     if (opaque_scope[function_top]++) return
-    for (binding = function_top; binding; binding = function_previous[binding])
-        queue_write_call(binding, UNK)
+    for (binding = function_top; binding; binding = function_previous[binding]) {
+        name = function_name[binding]
+        if (name in seen) continue
+        seen[name] = 1
+        queue_write_alternates(binding, UNK)
+    }
+}
+# Read-only attributes can make an unset fail. Exported function bodies can
+# execute in a child shell, so keep the conservative check on actual exports.
+function track_write_function_attributes(verb, words, count, at,   word, functions, readonly, exported, query) {
+    if (verb !~ /^(declare|typeset|readonly|export)$/) return
+    readonly = verb == "readonly"
+    exported = verb == "export"
+    while (at <= count) {
+        word = cmdword_static(words[at])
+        if (word !~ /^-[a-zA-Z]+$/) break
+        if (index(word, "f")) functions = 1
+        if (index(word, "r")) readonly = 1
+        if (index(word, "x")) exported = 1
+        if (index(word, "p") || (verb == "export" && index(word, "n"))) query = 1
+        at++
+    }
+    if (word == "--") at++
+    if (!functions || query || at > count) return
+    if (readonly) function_attributes_unknown = 1
+    if (exported) possible_write_calls()
+}
+function unset_write_functions(words, count, at,   word, conditional, name, binding) {
+    if (cmdword_static(words[at++]) != "-f") return
+    while (at <= count && (word = cmdword_static(words[at])) == "-f") at++
+    if (word == "--") at++
+    else if (CMDW_UNKNOWN || word ~ /^-/) return
+    conditional = function_attributes_unknown || write_is_conditional() || glued || gsegs[i] ~ /[<>]/
+    for (; at <= count; at++) {
+        name = cmdword_static(words[at])
+        if (CMDW_UNKNOWN) conditional = 1
+        if (!write_function_binding(name)) continue
+        binding = ++function_count
+        function_name[binding] = name
+        function_removed[binding] = 1
+        function_conditional[binding] = conditional
+        bind_write_function(binding)
+    }
 }
 # A local declaration shadows the caller until this invocation returns.
 function save_write_local(name) {
@@ -12687,7 +12762,7 @@ function write_is_conditional(   depth, scope) {
     }
     return 0
 }
-function write_command_effect(words, count, at,   raw, verb, binding, previous, wrapped, chars, size, changed, value, conditional) {
+function write_command_effect(words, count, at, simple,   raw, verb, binding, wrapped, chars, size, changed, value, conditional, scope, opaque_call) {
     while (at <= count) {
         raw = words[at++]
         if (raw ~ /[<>()]/) {
@@ -12698,22 +12773,40 @@ function write_command_effect(words, count, at,   raw, verb, binding, previous, 
         if (!wrapped && function_top && CMDW_UNKNOWN && raw ~ /^"?\$[A-Za-z_{]/)
             verb = cmdword_static(resolve_var_q(raw))
         if (!wrapped && (binding = write_function_binding(verb))) {
-            for (previous = function_alternate[binding]; previous; previous = function_alternate[previous])
-                queue_write_call(previous, curcwd)
-            return binding
+            queue_write_alternates(function_alternate[binding], curcwd)
+            if (!function_removed[binding]) return binding
+            if (function_alternate[binding]) {
+                # The removed and retained bindings can have different effects
+                # on subsequent commands. Check the ordinary verb this time too.
+                pend_unknown = 1
+                write_lastpipe = write_monitor = -1
+                return 0
+            }
         }
         if (verb != "command" && verb != "builtin") break
         wrapped = 1
         if (verb == "command" && words[at] == "-p") at++
         if (words[at] == "--") at++
     }
-    if (function_top && (CMDW_UNKNOWN || verb ~ /^(eval|source|\.|trap|coproc|mapfile|readarray|complete|bind)$/))
-        possible_write_calls()
+    if (function_top) {
+        opaque_call = CMDW_UNKNOWN || verb ~ /^(eval|source|\.|trap|coproc|mapfile|readarray|complete|bind)$/
+        if (verb == "unset") unset_write_functions(words, count, at)
+        track_write_function_attributes(verb, words, count, at)
+        if (opaque_call) {
+            function_attributes_unknown = 1
+            possible_write_calls()
+        }
+    }
     if (frame && verb == "return") return_entry[frame,++return_count[frame]] = frame + i
     changed = pipeline_option_change(verb, words, count, at)
     if (!changed) return 0
-    conditional = write_is_conditional() || gsegs[i] ~ /[<>]/
+    conditional = write_is_conditional() || glued || gsegs[i] ~ /[<>]/
     value = (changed > 0)
+    if (simple && conditional && !write_case_list[i] &&
+        ((verb == "shopt" && write_lastpipe != value) || (verb == "set" && write_monitor != value))) {
+        scope = write_list_scope(sw_depth, 0)
+        success_option[scope] = changed
+    }
     if (verb == "shopt" && write_lastpipe != value) write_lastpipe = conditional ? -1 : value
     if (verb == "set" && write_monitor != value) write_monitor = conditional ? -1 : value
     return 0
@@ -12729,7 +12822,7 @@ function write_segment_command(word_index, text,   verb, words, count) {
         count = split(text, words, " ")
         return write_command_effect(words, count, 1)
     }
-    return write_command_effect(toks, m, word_index)
+    return write_command_effect(toks, m, word_index, 1)
 }
 # A case pattern close is grammar, not a subshell close. Preserve offsets
 # while hiding only those parentheses from the group closer scan.
@@ -12766,12 +12859,9 @@ function close_write_groups(k,   entry, binding) {
             defining--
             function_last[binding] = k
         }
+        join_write_options(write_list_scope(sw_depth, 0))
         if (!defining && (group_kind[sw_depth] == "(" || binding)) restore_write_state(entry)
-        if (binding && !defining) {
-            if (function_conditional[binding]) function_alternate[binding] = write_function_binding(function_name[binding])
-            function_previous[binding] = function_top
-            function_top = binding
-        }
+        if (binding && !defining) bind_write_function(binding)
         sw_depth--
         sw_pending--
     }
@@ -12799,6 +12889,12 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry) {
         (op == "\n" && gsegs[k] ~ /^[ \t]*$/ && prev ~ /^(\||&&|\|\|)$/)) return
 
     options_at_entry = write_pipeline_mode(entry)
+    # A skipped OR operand can be followed by &&. A pipeline stage can be
+    # a child or have its exit status inverted by a prefix on the pipeline.
+    if (op == "&&" && prev != "||" && prev != "|" && success_option[scope])
+        assume_write_option_success(scope, success_option[scope])
+    delete success_option[scope]
+    if (op ~ /^(;|&|\n|\|\|)$/) join_write_options(scope)
     if (op == "&") restore_write_state(list_start[scope])
     else if (pipeline_stage_is_child(op, prev == "|", options_at_entry)) {
         if (op != "|" && options_at_entry < 0) merge_write_state(entry)
@@ -13588,8 +13684,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 if (sw_pending > sw_depth - outer_depth) sw_pending = sw_depth - outer_depth
             }
             if (defining || seg == "") continue
-            if (function_top && (contseg[i] || index(seg, sprintf("%c", 96)) || seg ~ /[$<>]\(/ || seg ~ /^(export|declare|typeset)[ \t]+-[^ \t]*f/))
-                possible_write_calls()
+            if (function_top && write_substitution[i]) possible_write_calls()
 
             # repo#600: classify the command position BEFORE the assignment
             # stripping below, on the quote-masked segment, with the shared
@@ -13616,6 +13711,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             decl_stripped = 0
             local_decl = body && seg ~ /^(local|typeset|declare)[ \t]/ && seg !~ /[ \t]-[^ \t]*g/
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
+                if (function_top) {
+                    declaration_count = split(substr(wsegs[i], origlen - length(seg) + 1), declaration_words, " ")
+                    track_write_function_attributes(declaration_words[1], declaration_words, declaration_count, 2)
+                }
                 decl_stripped = 1   # #16942: the command word is the keyword; what follows are its operands
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
                 while (seg ~ /^-/) {

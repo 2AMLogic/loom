@@ -3065,6 +3065,24 @@ assert_allow "write-confinement (#17015): a lastpipe assignment after an unused 
     "greet() { :; }; shopt -s lastpipe; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
 assert_allow "write-confinement (#17015): inspecting a definition does not execute its writes" \
     'prepare() { mkdir -p .; }; type -t prepare' "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): printing a definition does not execute its writes" \
+    'prepare() { mkdir -p .; }; declare -f prepare' "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): printing export attributes does not execute a function" \
+    'prepare() { mkdir -p .; }; export -fp' "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a quoted substitution is data and does not call a function" \
+    "prepare() { mkdir -p .; }; printf '%s' '\$(pwd)' '\`pwd\`' \"\\\$(pwd)\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): an unset function no longer shadows a builtin" \
+    "printf() { mkdir -p .; }; unset -f printf; printf '%s' ready" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): wrapped unset accepts multiple function names" \
+    "printf() { mkdir -p .; }; prepare() { mkdir -p .; }; builtin unset -f -- prepare printf; printf '%s' ready" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a skipped unset leaves the function visible" \
+    "printf() { mkdir -p .; }; false && unset -f printf; printf '%s' ready" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): conflicting unset modes leave the function visible" \
+    "printf() { mkdir -p .; }; unset -f -v printf; printf '%s' ready" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): an unset of a read-only function leaves its body visible" \
+    "printf() { mkdir -p .; }; readonly -f printf; unset -f printf; printf '%s' ready" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): an unset in a subshell leaves the parent binding visible" \
+    "printf() { mkdir -p .; }; ( unset -f printf ); printf '%s' ready" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#17015): a function writes in the worktree from which it is called" \
     "prepare() { mkdir -p .; }; cd \"$WT_LINKED_DIR\" && prepare" "$WT_REPO_LINKED"
 assert_deny "write-confinement (#17015): a second call checks the same writes in its own directory" \
@@ -3113,6 +3131,20 @@ assert_allow "write-confinement (#17015): resetting monitor preserves a known la
     "shopt -s lastpipe; false && set -m; set +m; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
 assert_deny "write-confinement (#17015): a called function can change the caller's pipeline options" \
     "reset_pipeline() { shopt -u lastpipe; }; shopt -s lastpipe; reset_pipeline; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+
+# A redirected option change can fail. The && continuation knows it succeeded.
+assert_allow "write-confinement (#17015): a redirected lastpipe change takes effect in its success branch" \
+    "shopt -s lastpipe >/dev/null && { : | cd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a successful redirected lastpipe change carries across an AND-list" \
+    "shopt -s lastpipe >/dev/null && true && { : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a failed redirected lastpipe change does not reach the OR branch" \
+    "shopt -s lastpipe >/dev/null/missing || { : | cd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a failed redirected lastpipe change can skip the AND-list" \
+    "shopt -s lastpipe >/dev/null/missing && :; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a skipped redirected lastpipe change is not required by the final AND branch" \
+    "true || shopt -s lastpipe >/dev/null && { : | cd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a redirected option change in a pipeline child leaves the parent mode unchanged" \
+    ": | shopt -s lastpipe >/dev/null && { : | cd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
 
 # Following descriptor duplication, a relative redirect still uses the
 # command entry directory. A deny naming the full path checks both fields.
