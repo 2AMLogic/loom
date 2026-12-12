@@ -1310,20 +1310,27 @@ fn zai_exit_keeps_a_contended_refusal_visible_until_it_commits() {
     let select = |model| select_api_key_for(&workspace, "zai", None, Some(model), None);
     assert!(select("glm-5.3-flash").is_err(), "selection must see the pending hold");
     assert!(select("glm-5.4").is_ok(), "another model class can use the key");
-    let [receipt] = std::fs::read_dir(pool.join("zai/.proxy-responses"))
+    let receipts = std::fs::read_dir(pool.join("zai/.proxy-responses"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("one deferred response batch");
-    assert!(!std::fs::read_to_string(receipt)
-        .unwrap()
-        .contains(DIAGNOSTIC));
+        .collect::<Vec<_>>();
+    assert!(!receipts.is_empty(), "the refusal has a durable batch");
+    for receipt in receipts {
+        assert!(!std::fs::read_to_string(receipt)
+            .unwrap()
+            .contains(DIAGNOSTIC));
+    }
     drop(lock);
 
     clock.set(WATCHED_AT + 59);
     assert!(select("glm-5.3-flash").is_err());
     assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), Some(WATCHED_AT + 60));
+    assert_eq!(
+        std::fs::read_dir(pool.join("zai/.proxy-responses"))
+            .unwrap()
+            .count(),
+        0
+    );
     clock.set(WATCHED_AT + 60);
     assert_eq!(select("glm-5.3-flash").unwrap().name, "live-seat");
 }
