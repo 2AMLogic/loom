@@ -3766,6 +3766,80 @@ assert_allow "write-confinement (#17077 control): a process substitution '<(..)'
 assert_deny "write-confinement (#17077 control): an open command substitution is not a subshell opener -- the unknown-cwd deny is unchanged" \
     'x=$(case $y in a) (cd /tmp; echo hi); esac); echo hi > rel.txt' "$WT_LINKED_DIR"
 
+A17376="/tmp/loom-test-$$-17376-a"
+B17376="/tmp/loom-test-$$-17376-b"
+C17376="/tmp/loom-test-$$-17376-c"
+_C17376_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+assert_deny_reason_matches "write-confinement (#17376): x=\$(:; cd B); echo hi > probe.txt denies naming probe.txt" \
+    "x=\$(:; cd $B17376); echo hi > probe.txt" \
+    "write to '$_C17376_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17376): x=\$(:; cd B; :); echo hi > probe.txt denies naming probe.txt" \
+    "x=\$(:; cd $B17376; :); echo hi > probe.txt" \
+    "write to '$_C17376_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17376): pushd A; x=\$(:; pushd B); popd; echo hi > probe.txt denies naming probe.txt" \
+    "pushd $A17376 >/dev/null; x=\$(:; pushd $B17376 >/dev/null); popd >/dev/null; echo hi > probe.txt" \
+    "write to '$_C17376_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17376): pushd A; x=\$(cd B; pushd C); popd; echo hi > probe.txt denies naming probe.txt" \
+    "pushd $A17376 >/dev/null; x=\$(cd $B17376; pushd $C17376 >/dev/null); popd >/dev/null; echo hi > probe.txt" \
+    "write to '$_C17376_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+
+assert_deny_reason_matches "write-confinement (#17376 control): x=\$(cd B); echo hi > probe.txt still denies" \
+    "x=\$(cd $B17376); echo hi > probe.txt" \
+    "probe\\.txt" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17376 control): x=\$(cd B && :); echo hi > probe.txt still denies" \
+    "x=\$(cd $B17376 && :); echo hi > probe.txt" \
+    "probe\\.txt" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17376 control): x=\"\$(cd B; :)\"; echo hi > probe.txt still denies" \
+    "x=\"\$(cd $B17376; :)\"; echo hi > probe.txt" \
+    "probe\\.txt" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17376 control): echo \$(cd B; :); echo hi > probe.txt still denies" \
+    "echo \$(cd $B17376; :); echo hi > probe.txt" \
+    "probe\\.txt" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17376 control): x=\`cd B; :\`; echo hi > probe.txt still denies" \
+    "x=\`cd $B17376; :\`; echo hi > probe.txt" \
+    "probe\\.txt" "$WT_REPO_LINKED"
+
+assert_deny_reason_matches "write-confinement (#17376): backtick interior cd does not move tracked cwd" \
+    "x=\`:; cd $B17376\`; echo hi > probe.txt" \
+    "write to '$_C17376_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17376): backtick interior pushd does not mutate tracked directory stack" \
+    "pushd $A17376 >/dev/null; x=\`:; pushd $B17376 >/dev/null\`; popd >/dev/null; echo hi > probe.txt" \
+    "write to '$_C17376_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17376): popd inside \$(...) does not pop parent directory stack" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; x=\$(:; popd >/dev/null); echo hi > probe.txt" \
+    "write to '$_C17376_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17376): popd inside backticks does not pop parent directory stack" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; x=\`:; popd >/dev/null\`; echo hi > probe.txt" \
+    "write to '$_C17376_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17376): echo \$(:; cd B); echo hi > probe.txt denies" \
+    "echo \$(:; cd $B17376); echo hi > probe.txt" \
+    "write to '$_C17376_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17376): case inside \$(...) does not close substitution early" \
+    "x=\$(case \$y in a) :; cd $B17376 ;; esac); echo hi > probe.txt" \
+    "write to '$_C17376_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17376): parameter expansion with ')' inside \$(...) does not close substitution early" \
+    "x=\$(echo \${foo:-a)b}; cd $B17376); echo hi > probe.txt" \
+    "write to '$_C17376_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17376): nested \$(...) interior cd does not move tracked cwd" \
+    "x=\$(echo \$(:; cd $B17376); cd $C17376); echo hi > probe.txt" \
+    "write to '$_C17376_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17376): multi-line \$(...) interior cd does not move tracked cwd" \
+    "x=\$(
+cd $B17376
+)
+echo hi > probe.txt" \
+    "write to '$_C17376_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+
+assert_allow "write-confinement (#17376 control): cd after closed \$(...) still tracks" \
+    "x=\$(:; echo hi); cd $B17376; echo hi > probe.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17376 control): cd after closed backticks still tracks" \
+    "x=\`:; echo hi\`; cd $B17376; echo hi > probe.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17376 control): cd after closed \$((...)) still tracks" \
+    "x=\$(( 1 + 2 )); cd $B17376; echo hi > probe.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17376 control): interior cd to MAIN inside \$(...) does not leak into worktree write" \
+    "x=\$(:; cd \"$WT_REPO_LINKED\"); echo hi > src/inside.txt" "$WT_LINKED_DIR"
+
 rm -rf "$OUT17077"
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"

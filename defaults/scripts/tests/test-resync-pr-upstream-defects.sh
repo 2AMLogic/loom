@@ -87,18 +87,19 @@ else
     PROMPT_DIR="$(cd "$SCRIPTS_DIR/../.claude/commands/loom" && pwd)"
     SKILLS_DIR="$(cd "$SCRIPTS_DIR/../.agents/skills" && pwd)"
 fi
-JUDGE_MD="$PROMPT_DIR/judge.md"
-DOCTOR_MD="$PROMPT_DIR/doctor.md"
-JUDGE_SKILL="$SKILLS_DIR/loom-judge/SKILL.md"
-DOCTOR_SKILL="$SKILLS_DIR/loom-doctor/SKILL.md"
+JUDGE_RAW_MD="$PROMPT_DIR/judge.md"
+DOCTOR_RAW_MD="$PROMPT_DIR/doctor.md"
+JUDGE_RAW_SKILL="$SKILLS_DIR/loom-judge/SKILL.md"
+DOCTOR_RAW_SKILL="$SKILLS_DIR/loom-doctor/SKILL.md"
 SHARED_MD="$PROMPT_DIR/resync-pr-upstream-defects.md"
-SHARED_SKILL="$SKILLS_DIR/loom-resync-pr-upstream-defects/SKILL.md"
+SHARED_SKILL="$SKILLS_DIR/loom-judge/references/resync-pr-upstream-defects.md"
+DOCTOR_SHARED_SKILL="$SKILLS_DIR/loom-doctor/references/resync-pr-upstream-defects.md"
 LAND_RESYNC="$SCRIPTS_DIR/land-resync-commit.sh"
 RESYNC="$SCRIPTS_DIR/resync-installed.sh"
 
 source "$TEST_DIR/lib/assert.sh"
 
-for f in "$JUDGE_MD" "$DOCTOR_MD" "$JUDGE_SKILL" "$DOCTOR_SKILL" "$SHARED_MD" "$SHARED_SKILL" "$LAND_RESYNC" "$RESYNC"; do
+for f in "$JUDGE_RAW_MD" "$DOCTOR_RAW_MD" "$JUDGE_RAW_SKILL" "$DOCTOR_RAW_SKILL" "$SHARED_MD" "$SHARED_SKILL" "$DOCTOR_SHARED_SKILL" "$LAND_RESYNC" "$RESYNC"; do
     [[ -f "$f" ]] || { echo "FATAL: subject not found: $f" >&2; exit 1; }
 done
 
@@ -148,6 +149,14 @@ WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/test-resync-pr.XXXXXX")"
 # shellcheck disable=SC2329  # invoked indirectly via the EXIT trap below
 cleanup() { rm -rf "$WORKDIR" 2>/dev/null || true; }
 trap cleanup EXIT
+JUDGE_MD="$WORKDIR/judge-bundle.md"
+DOCTOR_MD="$WORKDIR/doctor-bundle.md"
+JUDGE_SKILL="$WORKDIR/judge-skill-bundle.md"
+DOCTOR_SKILL="$WORKDIR/doctor-skill-bundle.md"
+cat "$JUDGE_RAW_MD" "$PROMPT_DIR/judge-rebase.md" > "$JUDGE_MD"
+cat "$DOCTOR_RAW_MD" "$PROMPT_DIR/doctor-worktree.md" "$PROMPT_DIR/doctor-resync-gate.md" > "$DOCTOR_MD"
+cat "$JUDGE_RAW_SKILL" "$SKILLS_DIR/loom-judge/references/judge-rebase.md" > "$JUDGE_SKILL"
+cat "$DOCTOR_RAW_SKILL" "$SKILLS_DIR/loom-doctor/references/doctor-worktree.md" "$SKILLS_DIR/loom-doctor/references/doctor-resync-gate.md" > "$DOCTOR_SKILL"
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
 
@@ -210,7 +219,7 @@ REFUSED=(
     $'modified\t.loom/resync-pin-base\tREPO_OWNED'
     $'added\t.loom/credentials.md\tREPO_OWNED'
     $'modified\t.loom-local/local.json\tREPO_OWNED'
-    $'renamed\t.loom/scripts/new.sh\tOFF_SURFACE'                     # a resync never renames or copies
+    $'renamed\t.loom/scripts/new.sh\tOFF_SURFACE'                     # renamed without previous_filename fails closed (#17374)
     $'copied\t.claude/README.md\tOFF_SURFACE'
     $'changed\t.loom/hooks/guard.sh\tOFF_SURFACE'                     # a status the proof does not know
     $'removed\t.loom/hooks/post-worktree.sh\tOFF_SURFACE'             # a deletion that is not a listed retirement
@@ -641,10 +650,164 @@ rm -f "$HS/.loom/resync-ignore"
 assert_eq "" "$(git -C "$HS" status --short)" "the proof leaves the PR head checkout untouched"
 
 # =====================================================================
+# 1e. GitHub `renamed` rows (#17374)
+# =====================================================================
+echo "renamed entries (#17374)"
+RELR="$WORKDIR/release-rename"
+mkdir -p "$RELR/defaults/.agents/skills/loom-judge/references" "$RELR/defaults/scripts"
+printf '<!-- loom-managed-skill -->\n# judge\n' > "$RELR/defaults/.agents/skills/loom-judge/SKILL.md"
+printf '# judge reference\n' > "$RELR/defaults/.agents/skills/loom-judge/references/judge-reference.md"
+printf 'tool\n' > "$RELR/defaults/scripts/tool.sh"
+printf 'scripts/status.sh\n' > "$RELR/defaults/.loom-retired.list"
+
+HR="$WORKDIR/head-rename"
+mkdir -p "$HR/.agents/skills/loom-judge-reference" "$HR/.agents/skills/loom-custom" "$HR/.loom/scripts"
+printf '<!-- loom-managed-skill -->\n# judge reference\n' > "$HR/.agents/skills/loom-judge-reference/SKILL.md"
+printf '# consumer-authored skill\n' > "$HR/.agents/skills/loom-custom/SKILL.md"
+printf 'old status\n' > "$HR/.loom/scripts/status.sh"
+git -C "$HR" init -q
+git -C "$HR" add -A
+git -C "$HR" commit -q -m "base"
+RN_BASE="$(git -C "$HR" rev-parse HEAD)"
+
+rm -rf "$HR/.agents/skills/loom-judge-reference" "$HR/.agents/skills/loom-custom" "$HR/.loom/scripts/status.sh"
+mkdir -p "$HR/.agents/skills/loom-judge/references"
+cp "$RELR/defaults/.agents/skills/loom-judge/references/judge-reference.md" "$HR/.agents/skills/loom-judge/references/judge-reference.md"
+cp "$RELR/defaults/scripts/tool.sh" "$HR/.loom/scripts/tool.sh"
+git -C "$HR" add -A
+git -C "$HR" commit -q -m "resync"
+
+rn_scope() { printf '%s\n' "$1" | resync_pr_scope "$RELR" "$HR" "${2-$RN_BASE}"; }
+
+# Exact v0.20.125 generated-skill move as the only row -> PAYLOAD and clean.
+OUT="$(rn_scope $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-judge-reference/SKILL.md')"
+assert_eq PAYLOAD "$(cls_of "$OUT" .agents/skills/loom-judge/references/judge-reference.md)" "valid generated-skill rename -> PAYLOAD"
+assert_eq clean "$(last "$OUT")" "valid generated-skill rename as only row -> clean"
+
+# Published jq input shape from the recipe, fed directly into resync_pr_scope.
+if command -v jq >/dev/null 2>&1; then
+    RN_JSON='[{"status":"renamed","filename":".agents/skills/loom-judge/references/judge-reference.md","previous_filename":".agents/skills/loom-judge-reference/SKILL.md"},{"status":"added","filename":".loom/scripts/tool.sh"}]'
+    OUT="$(printf '%s' "$RN_JSON" | jq -r '.[] | [.status, .filename, (.previous_filename // empty)] | @tsv' | resync_pr_scope "$RELR" "$HR" "$RN_BASE")"
+    assert_eq PAYLOAD "$(cls_of "$OUT" .agents/skills/loom-judge/references/judge-reference.md)" "published jq recipe: renamed skill -> PAYLOAD"
+    assert_eq PAYLOAD "$(cls_of "$OUT" .loom/scripts/tool.sh)" "published jq recipe: added file without previous_filename -> PAYLOAD"
+    assert_eq clean "$(last "$OUT")" "published jq recipe: mixed renamed + added -> clean"
+fi
+
+# Listed retirement rename -> PAYLOAD and clean.
+OUT="$(rn_scope $'renamed\t.loom/scripts/tool.sh\t.loom/scripts/status.sh')"
+assert_eq PAYLOAD "$(cls_of "$OUT" .loom/scripts/tool.sh)" "listed retirement rename -> PAYLOAD"
+assert_eq clean "$(last "$OUT")" "listed retirement rename -> clean"
+
+# A byte-identical defaults file can still be excluded from the installed
+# payload. The same membership rule applies whether GitHub pairs the retirement
+# with an addition or reports the addition on its own.
+printf '  .claude/commands/loom/internal.md  # Loom-only\n' > "$RELR/defaults/.loom-internal.list"
+for dest in \
+    .loom/hooks/example-context/universal.md \
+    .loom/hooks/guard-readonly-dirs.sh.template \
+    .loom/hooks/example-context/example.sh \
+    .claude/commands/loom/internal.md; do
+    src="${dest#.loom/}"
+    mkdir -p "$RELR/defaults/$(dirname "$src")" "$HR/$(dirname "$dest")"
+    printf 'release bytes\n' > "$RELR/defaults/$src"
+    cp "$RELR/defaults/$src" "$HR/$dest"
+    OUT="$(rn_scope "$(printf 'renamed\t%s\t.loom/scripts/status.sh' "$dest")")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" "$dest")" "rename to excluded payload ($dest) -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "rename to excluded payload ($dest) -> dirty"
+    OUT="$(rn_scope "$(printf 'added\t%s' "$dest")")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" "$dest")" "addition to excluded payload ($dest) -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "addition to excluded payload ($dest) -> dirty"
+done
+
+for hook in hooks/guard.sh hooks/tests/test-hook.sh; do
+    mkdir -p "$RELR/defaults/$(dirname "$hook")" "$HR/.loom/$(dirname "$hook")"
+    printf 'release hook\n' > "$RELR/defaults/$hook"
+    cp "$RELR/defaults/$hook" "$HR/.loom/$hook"
+    OUT="$(rn_scope "$(printf 'renamed\t.loom/%s\t.loom/scripts/status.sh' "$hook")")"
+    assert_eq PAYLOAD "$(cls_of "$OUT" ".loom/$hook")" "rename to installed hook ($hook) -> PAYLOAD"
+    assert_eq clean "$(last "$OUT")" "rename to installed hook ($hook) -> clean"
+done
+
+# A listed retirement is matched at its installed path (scripts/status.sh ->
+# .loom/scripts/status.sh); a repo-root namesake is the consumer's (#17378).
+mkdir -p "$HR/scripts"; printf 'consumer\n' > "$HR/scripts/status.sh"
+OUT="$(rn_scope $'renamed\t.loom/scripts/tool.sh\tscripts/status.sh')"
+assert_eq OFF_SURFACE "$(cls_of "$OUT" .loom/scripts/tool.sh)" "rename from repo-root namesake of a listed retirement -> OFF_SURFACE"
+assert_eq dirty "$(last "$OUT")" "rename from repo-root namesake of a listed retirement -> dirty"
+OUT="$(printf 'removed\tscripts/status.sh\n' | resync_pr_scope "$RELR" "$HR" "$RN_BASE")"
+assert_eq OFF_SURFACE "$(cls_of "$OUT" scripts/status.sh)" "removal of repo-root namesake of a listed retirement -> OFF_SURFACE"
+assert_eq dirty "$(last "$OUT")" "removal of repo-root namesake of a listed retirement -> dirty"
+OUT="$(printf 'removed\t.loom/scripts/status.sh\n' | resync_pr_scope "$RELR" "$HR" "$RN_BASE")"
+assert_eq PAYLOAD "$(cls_of "$OUT" .loom/scripts/status.sh)" "removal of the installed path of a listed retirement -> PAYLOAD"
+rm -rf "$HR/scripts"
+
+# Rejection cases -> OFF_SURFACE and dirty.
+for rn_case in \
+    $'renamed\t.agents/skills/loom-judge/references/judge-reference.md' \
+    $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-judge/references/judge-reference.md' \
+    $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t/etc/passwd' \
+    $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t../escape' \
+    $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/../loom-judge-reference/SKILL.md' \
+    $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-custom/SKILL.md' \
+    $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-judge/SKILL.md' \
+    $'renamed\tsrc/design.v\t.loom/scripts/status.sh' \
+    $'renamed\t.loom/scripts/unknown.sh\t.loom/scripts/status.sh'; do
+    dest="$(awk -F'\t' '{print $2}' <<<"$rn_case")"
+    OUT="$(rn_scope "$rn_case")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" "$dest")" "rejected rename ($(printf '%s' "$rn_case" | tr '\t' ' ')) -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "rejected rename -> dirty"
+done
+
+# Missing DIFF_BASE leaves marker-proven skill rename unproven -> OFF_SURFACE, dirty.
+OUT="$(rn_scope $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-judge-reference/SKILL.md' '')"
+assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/skills/loom-judge/references/judge-reference.md)" "renamed retired skill without DIFF_BASE -> OFF_SURFACE"
+assert_eq dirty "$(last "$OUT")" "renamed retired skill without DIFF_BASE -> dirty"
+
+# Byte-different destination -> OFF_SURFACE, dirty.
+printf '# drifted\n' > "$HR/.agents/skills/loom-judge/references/judge-reference.md"
+OUT="$(rn_scope $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-judge-reference/SKILL.md')"
+assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/skills/loom-judge/references/judge-reference.md)" "byte-different rename destination -> OFF_SURFACE"
+assert_eq dirty "$(last "$OUT")" "byte-different rename destination -> dirty"
+
+# Symlinked destination -> OFF_SURFACE, dirty.
+ln -sf "$RELR/defaults/.agents/skills/loom-judge/references/judge-reference.md" "$HR/.agents/skills/loom-judge/references/judge-reference.md"
+OUT="$(rn_scope $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-judge-reference/SKILL.md')"
+assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/skills/loom-judge/references/judge-reference.md)" "symlinked rename destination -> OFF_SURFACE"
+assert_eq dirty "$(last "$OUT")" "symlinked rename destination -> dirty"
+
+# Restore faithful destination for pin & repo-owned checks.
+rm -f "$HR/.agents/skills/loom-judge/references/judge-reference.md"
+cp "$RELR/defaults/.agents/skills/loom-judge/references/judge-reference.md" "$HR/.agents/skills/loom-judge/references/judge-reference.md"
+
+# Repo-owned path on either side -> REPO_OWNED, dirty.
+OUT="$(rn_scope $'renamed\t.loom/config.json\t.loom/scripts/status.sh')"
+assert_eq REPO_OWNED "$(cls_of "$OUT" .loom/config.json)" "repo-owned destination -> REPO_OWNED"
+assert_eq dirty "$(last "$OUT")" "repo-owned destination -> dirty"
+OUT="$(rn_scope $'renamed\t.loom/scripts/tool.sh\t.loom/config.json')"
+assert_eq REPO_OWNED "$(cls_of "$OUT" .loom/scripts/tool.sh)" "repo-owned source -> REPO_OWNED"
+assert_eq dirty "$(last "$OUT")" "repo-owned source -> dirty"
+
+# Pins on destination or source, in repo-relative and installer spellings -> REPO_OWNED, dirty.
+for pin in \
+    '.agents/skills/loom-judge/references/judge-reference.md' \
+    'agents-skills/loom-judge/references/judge-reference.md' \
+    '.loom/agents-skills/loom-judge/references/judge-reference.md' \
+    '.agents/skills/loom-judge-reference/SKILL.md' \
+    'agents-skills/loom-judge-reference/SKILL.md' \
+    '.loom/agents-skills/loom-judge-reference/SKILL.md'; do
+    printf '%s\n' "$pin" > "$HR/.loom/resync-ignore"
+    OUT="$(rn_scope $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-judge-reference/SKILL.md')"
+    assert_eq REPO_OWNED "$(cls_of "$OUT" .agents/skills/loom-judge/references/judge-reference.md)" "pin ($pin) on rename -> REPO_OWNED"
+    assert_eq dirty "$(last "$OUT")" "pin ($pin) on rename -> dirty"
+done
+rm -f "$HR/.loom/resync-ignore"
+
+# =====================================================================
 # 2. The two role copies, and the two skill twins, are the same code
 # =====================================================================
 echo "mirrors"
 assert_eq "$SHARED_FN" "$(fence_with "$SHARED_SKILL" 'resync_pr_scope() {')" "the shared skill twin carries the same classifier"
+assert_eq "$SHARED_FN" "$(fence_with "$DOCTOR_SHARED_SKILL" 'resync_pr_scope() {')" "the Doctor shared skill twin carries the same classifier"
 assert_eq "" "$(fence_with "$JUDGE_MD" 'resync_pr_scope() {')$(fence_with "$DOCTOR_MD" 'resync_pr_scope() {')" "judge.md and doctor.md carry no copy of the classifier (one source, load-gated)"
 assert_eq "" "$(fence_with "$JUDGE_MD" 'resync_pr_title() {')$(fence_with "$DOCTOR_MD" 'resync_pr_title() {')" "judge.md and doctor.md carry no copy of the title trigger (one source, load-gated)"
 
@@ -786,7 +949,7 @@ JCMD="$(fence_with "$SHARED_MD" 'resync-installed.sh --dry-run')"
 [[ -n "$JCMD" ]] || { echo "FATAL: the shared file does not prescribe the resync-installed.sh dry-run" >&2; exit 1; }
 assert_contains "$JCMD" 'resync-installed.sh --dry-run --output' "prescribes --dry-run --output (the only form legal from a linked worktree)"
 assert_contains "$JCMD" '--source "$REL"' "prescribes --source naming the release"
-assert_contains "$JCMD" ".[] | [.status, .filename] | @tsv" "feeds the classifier status+path from the paginated files endpoint"
+assert_contains "$JCMD" ".[] | [.status, .filename, (.previous_filename // empty)] | @tsv" "feeds the classifier status+path+previous_filename from the paginated files endpoint"
 assert_contains "$JCMD" '--paginate' "fetches every page of the changed-file list"
 assert_contains "$JCMD" 'repos/2AMLogic/loom/compare/main...$LOOM_COMMIT' "proves the release is in upstream main history"
 assert_contains "$JCMD" 'resync_pr_scope "$REL" . "$DIFF_BASE"' "hands the classifier the PR's diff base (#16491)"
@@ -806,6 +969,7 @@ assert_contains "$JCMD" 'resync-installed.sh --dry-run --output "$SCRATCH/stagin
 assert_contains "$JCMD" 'rm -rf "$SCRATCH"' "removes the scratch parent"
 assert_not_contains "$JCMD" '"$(mktemp -d)' "every scratch directory the recipe creates is named (SCRATCH), so each can be removed"
 assert_eq "$JCMD" "$(fence_with "$SHARED_SKILL" 'resync-installed.sh --dry-run')" "the shared skill twin prescribes the same dry-run"
+assert_eq "$JCMD" "$(fence_with "$DOCTOR_SHARED_SKILL" 'resync-installed.sh --dry-run')" "the Doctor shared skill twin prescribes the same dry-run"
 pass "the shared file pins the dry-run flags"
 
 # recipe_title <title> -- the recipe's own title step, run as written with gh

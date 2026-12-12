@@ -89,7 +89,7 @@ fn input_schema(tool: &str) -> Value {
             "type":"object",
             "properties":{
                 "command":{"type":"string"},
-                "timeout":{"type":"number","minimum":1,"maximum":600}
+                "timeout":{"type":"number","minimum":1,"maximum":super::MAX_BASH_TIMEOUT_SECS}
             },
             "required":["command"],
             "additionalProperties":false
@@ -358,5 +358,17 @@ mod tests {
     fn a_request_without_a_method_is_an_invalid_request() {
         let response = handle(&args(), &json!({"jsonrpc":"2.0","id":5})).unwrap();
         assert_eq!(response["error"]["code"], json!(-32600));
+    }
+
+    #[test]
+    fn loom_bash_schema_advertises_self_timed_3600s_ceiling() {
+        let bash = tool_specs()
+            .into_iter()
+            .find(|t| t["name"] == "loom_bash")
+            .unwrap();
+        assert_eq!(
+            bash["inputSchema"]["properties"]["timeout"]["maximum"],
+            json!(crate::native_tools::MAX_BASH_TIMEOUT_SECS)
+        );
     }
 }

@@ -562,16 +562,23 @@ const ROLE_HEADER_PREFIX: &str = "==== loom-daemon role_runner: ";
 /// Read exactly one tick from the append-only role log, even if the next
 /// tick already wrote its header before this tick's feedback was consumed.
 pub(crate) fn role_log_section<'a>(contents: &'a str, timestamp: &str) -> Option<&'a str> {
+    role_log_invocation(contents, timestamp)?
+        .split_once('\n')
+        .map(|(_, body)| body)
+}
+
+/// Include the matched header for consumers that parse launch metadata.
+pub(crate) fn role_log_invocation<'a>(contents: &'a str, timestamp: &str) -> Option<&'a str> {
     let header = format!("{ROLE_HEADER_PREFIX}{timestamp} role=");
     let (at, _) = contents
         .match_indices(&header)
         .find(|(at, _)| *at == 0 || contents[..*at].ends_with('\n'))?;
-    let (_, body) = contents[at..].split_once('\n')?;
+    let (header_line, body) = contents[at..].split_once('\n')?;
     let end = body
         .match_indices(ROLE_HEADER_PREFIX)
         .find(|(at, _)| *at == 0 || body[..*at].ends_with('\n'))
         .map_or(body.len(), |(at, _)| at);
-    Some(&body[..end])
+    Some(&contents[at..at + header_line.len() + 1 + end])
 }
 
 /// How [`role_log_header`] names a value that was never pinned, so the runtime

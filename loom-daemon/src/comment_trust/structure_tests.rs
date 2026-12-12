@@ -36,6 +36,11 @@ const MARKERS: &[&str] = &[
 /// Every production file whose code names a covered marker.
 const MARKER_FILES: &[(&str, &str)] = &[
     (
+        "operator_decision/cli.rs",
+        "reads the latest loom:premise-check record via trusted_comment_bodies, filtering comments \
+         through TrustPolicy and gating the body on trusts_json (FETCH_SITES, #17347)",
+    ),
+    (
         "operator_decision/resolution.rs",
         "names the premise marker only to skip it when hashing a proposal; resolution comments \
          reach it as Candidates already judged by TrustPolicy::is_operator (#14399)",
@@ -236,6 +241,11 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
         "TrustPolicy::for_root(&forge.root)",
     ),
     ("stale_blocked/batch.rs", "parse_closing_refs", ""),
+    // #17347: `issue_comments` is the raw reader; `trusted_comment_bodies` filters it.
+    ("operator_decision/cli.rs", "issue_comments", ""),
+    ("operator_decision/cli.rs", "trusted_comment_bodies", "policy.filter("),
+    // A write (posts the resolution comment), not a control read.
+    ("operator_decision/cli.rs", "post_comment", ""),
     // #14938: Gitea claim-probe lease reader; every marker row must pass the
     // Gitea trusted-author check before it can block a claim.
     ("gitea_builder.rs", "lease", "trust.contains("),

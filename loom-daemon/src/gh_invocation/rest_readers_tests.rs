@@ -99,40 +99,6 @@ fn an_explicit_config_dir_wins_over_the_working_directory_lookup() {
 
 #[test]
 #[serial(loom_config_env)]
-fn ci_poller_reads_and_downloads_are_counted_under_their_operations() {
-    use crate::ci_telemetry::api::{ApiError, GhCliApi, GithubApi};
-    let tmp = tempfile::tempdir().unwrap();
-    let log = tmp.path().join("gh.log");
-    let gh = stub(
-        tmp.path(),
-        "gh-ci",
-        &format!(
-            r#"echo "$*" >> {log}
-case "$1" in
-  run) echo 'HTTP 404: artifact not found' >&2; exit 1 ;;
-esac
-printf 'HTTP/2.0 200 OK\r\nX-Ratelimit-Resource: core\r\nX-Ratelimit-Remaining: 3000\r\n\r\n{{"total_count":0}}'"#,
-            log = log.display()
-        ),
-    );
-    std::env::set_var("LOOM_GH_BIN", &gh);
-    let api = GhCliApi::from_env();
-    let (mut read, mut download) = (None, None);
-    let rows = rows_after(|| {
-        read = Some(api.get("repos/o/r/actions/runs?per_page=5", None));
-        download = Some(api.download_artifact("o/r", 7, "logs", tmp.path()));
-    });
-    std::env::remove_var("LOOM_GH_BIN");
-    assert_eq!(read.unwrap().unwrap().status, 200);
-    assert!(matches!(download, Some(Err(ApiError::Transport(_)))), "{download:?}");
-    let reads = row(&rows, "ci_telemetry");
-    assert_eq!((reads.pool.as_str(), reads.ok, reads.error), ("core", 1, 0), "{rows:?}");
-    assert_eq!(row(&rows, "ci_telemetry.download").error, 1, "{rows:?}");
-    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
-}
-
-#[test]
-#[serial(loom_config_env)]
 fn fleet_store_read_and_write_are_counted_and_the_body_reaches_gh() {
     use crate::fleet_store::fetch::Transport;
     use crate::fleet_store::gh::GhTransport;

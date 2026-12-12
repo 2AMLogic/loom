@@ -52,6 +52,30 @@ fn include_blocks_give_the_status_and_not_modified() {
     assert_eq!(attrs["github.http.not_modified"], "false");
 }
 
+/// #15893: `github-spend` books an `ok` row whose `github.http.status` is
+/// `unknown` as `unmeasured`, and only `--include` puts a status block on
+/// stdout for the facade to read. A plain `gh api` is that row however well
+/// it is named: sent charged, reported unmeasured.
+#[test]
+fn a_plain_api_read_is_billed_ok_with_an_unknown_status() {
+    let plain = billed(&["api", "repos/acme/widgets"], InvokeOutcome::Ok, &block("200 OK"), "");
+    let attrs: std::collections::BTreeMap<_, _> = plain.attributes().into_iter().collect();
+    assert_eq!(attrs["github.billing"], "ok");
+    assert_eq!(attrs["github.http.status"], "unknown");
+    assert_eq!((plain.status, plain.source), (None, BillingSource::None));
+
+    let included = billed(
+        &["api", "--include", "repos/acme/widgets"],
+        InvokeOutcome::Ok,
+        &block("200 OK"),
+        "",
+    );
+    let attrs: std::collections::BTreeMap<_, _> = included.attributes().into_iter().collect();
+    assert_eq!(attrs["github.billing"], "ok");
+    assert_eq!(attrs["github.http.status"], "200");
+    assert_eq!((included.status, included.source), (Some(200), BillingSource::Headers));
+}
+
 #[test]
 fn stderr_markers_give_the_status_when_no_headers_were_asked_for() {
     let nf = billed(

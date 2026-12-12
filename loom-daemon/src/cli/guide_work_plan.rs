@@ -23,21 +23,43 @@
 //! `<!-- guide:plan-body:start -->` / `<!-- guide:plan-body:end -->` markers
 //! of `<docs-worktree>/WORK_PLAN.md` with the body read on stdin (markers
 //! kept, everything outside untouched). Fails non-zero with the file
-//! untouched when either marker is missing or duplicated; leaves no
-//! scratch file behind on success or failure.
+//! untouched when either marker is missing or duplicated, or when the
+//! spliced plan has no single, in-order, whole-line marker pair to derive a
+//! hash from; leaves no scratch file behind on success or failure.
+//!
+//! `written` receipt ownership (#17358): the role prompt used to hash the
+//! rendered body in inline shell and hand the result to `record`, which
+//! persisted whatever it was given. A tick that hashed the spliced region
+//! instead — its `_Generated:` stamp included — still published a
+//! syntactically valid receipt, and Judge's #15220 gate, which recomputes
+//! the hash stamp-free, refused the docs-only fast path. So the write is
+//! now the only producer of that outcome: `work-plan-splice` derives the
+//! hash from the plan body it wrote, records the receipt itself and prints
+//! the hash, and `work-plan-receipt record` refuses `written`. No failure
+//! of the write or of the derivation leaves a `written` receipt behind.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use sha2::{Digest, Sha256};
 
+use super::guide_docs_pr::{extract_plan_region_lines, strip_plan_stamp, PlanRegion};
 use super::work_docs_archive::{atomic_write, read_regular};
 
 pub(crate) const RECEIPT_FILE: &str = ".loom-work-plan-receipt";
 const PLAN_FILE: &str = "WORK_PLAN.md";
 pub(crate) const BODY_START: &str = "<!-- guide:plan-body:start -->";
 pub(crate) const BODY_END: &str = "<!-- guide:plan-body:end -->";
+/// The outcome `work-plan-splice` records for a plan body it wrote.
+pub(crate) const WRITTEN: &str = "written";
+/// Hex characters of a render hash (`cut -c1-12`).
+const RENDER_HASH_LEN: usize = 12;
 
 #[derive(clap::Subcommand)]
 pub(crate) enum GuideCommand {
@@ -46,13 +68,18 @@ pub(crate) enum GuideCommand {
     /// `read` prints one key's value (nothing when the file or key is
     /// absent). Owns `<docs-worktree>/.loom-work-plan-receipt` so the role
     /// prompt's Step 3 block performs no inline file write (#15219).
+    /// `record` refuses `written`: only `work-plan-splice` records it, with
+    /// a hash it derives from the plan body it wrote (#17358).
     #[command(subcommand)]
     WorkPlanReceipt(WorkPlanReceiptCommand),
     /// Replace the `guide:plan-body` marker region of
     /// `<docs-worktree>/WORK_PLAN.md` with the body read on stdin (#13923).
     /// The verb owns the scratch file and the atomic replace; fails
     /// non-zero with the file untouched when either marker is missing or
-    /// duplicated.
+    /// duplicated. On success it records the `written` receipt with a
+    /// render hash derived from the plan body it wrote — stamp removed,
+    /// one trailing newline, as the #15220 gate recomputes it — and prints
+    /// that hash; no failure leaves a `written` receipt (#17358).
     WorkPlanSplice(WorkPlanSpliceArgs),
     /// Guide Step 5 as one command (#15851): stage the fixed doc paths and
     /// the `work_log/` archives minus evidence-pinned ones, run the repo's
@@ -68,7 +95,8 @@ pub(crate) enum GuideCommand {
 #[derive(clap::Subcommand)]
 pub(crate) enum WorkPlanReceiptCommand {
     /// Write `receipt=<outcome>` and `render_hash=<hash>` to the receipt
-    /// file, replacing any previous content.
+    /// file, replacing any previous content. `written` is refused: it is
+    /// `work-plan-splice`'s to record, with the hash it derives (#17358).
     Record(RecordArgs),
     /// Remove the receipt file (a no-op when absent), so a previous tick's
     /// outcome can never be read as this tick's.
@@ -91,8 +119,9 @@ pub(crate) struct RecordArgs {
     #[command(flatten)]
     wt: DocsWorktreeArgs,
 
-    /// Outcome classification (`written`, `current`, `debounced (...)`,
+    /// Outcome classification (`current`, `debounced (...)`,
     /// `provenance-refused`, `inventory-unreadable`, `write-failed`).
+    /// `written` is refused: `work-plan-splice` records that one itself.
     #[arg(long, value_name = "TEXT")]
     outcome: String,
 
@@ -128,11 +157,16 @@ impl GuideCommand {
         match self {
             Self::WorkPlanReceipt(cmd) => cmd.run(),
             Self::WorkPlanSplice(args) => {
+                // Invalidate before the fallible read: a failed stdin read
+                // must not leave the previous tick's `written` visible.
+                reset_receipt(&args.wt.docs_worktree)?;
                 let mut body = String::new();
                 std::io::stdin()
                     .read_to_string(&mut body)
                     .context("read splice body on stdin")?;
-                splice_file(&args.wt.docs_worktree, &body)
+                let render_hash = splice_file(&args.wt.docs_worktree, &body)?;
+                println!("{render_hash}");
+                Ok(())
             }
             Self::CreateDocsPr(args) => args.run(),
         }
@@ -164,8 +198,32 @@ fn receipt_path(docs_worktree: &Path) -> PathBuf {
     docs_worktree.join(RECEIPT_FILE)
 }
 
-/// Write the two-line receipt, replacing any previous file.
+/// Write the two-line receipt for an outcome the caller classified,
+/// replacing any previous file. `written` is refused and the existing
+/// receipt is left as it is (#17358): that outcome claims a plan body was
+/// written and carries the hash the #15220 gate recomputes, so only the
+/// write itself can establish it — see [`splice_file`].
 pub(crate) fn record_receipt(docs_worktree: &Path, outcome: &str, render_hash: &str) -> Result<()> {
+    if outcome.contains(['\r', '\n']) || render_hash.contains(['\r', '\n']) {
+        bail!("receipt fields must not contain CR or LF; the existing receipt was left untouched");
+    }
+    if outcome == WRITTEN {
+        bail!(
+            "outcome '{WRITTEN}' cannot be recorded by hand and the existing receipt was left \
+             untouched: `loom-daemon guide work-plan-splice` derives the render hash from the \
+             plan body it writes and records that receipt itself (#17358)"
+        );
+    }
+    write_receipt(docs_worktree, outcome, render_hash)
+}
+
+/// Write the `written` receipt for `render_hash`, which the caller derived
+/// from the plan body it wrote ([`splice_file`]).
+pub(crate) fn record_written_receipt(docs_worktree: &Path, render_hash: &str) -> Result<()> {
+    write_receipt(docs_worktree, WRITTEN, render_hash)
+}
+
+fn write_receipt(docs_worktree: &Path, outcome: &str, render_hash: &str) -> Result<()> {
     let text = format!("receipt={outcome}\nrender_hash={render_hash}\n");
     atomic_write(&receipt_path(docs_worktree), &text)
 }
@@ -253,15 +311,123 @@ pub(crate) fn splice_text(plan: &str, body: &str) -> Result<String> {
     Ok(out)
 }
 
-/// Splice `body` into `<docs_worktree>/WORK_PLAN.md`. The file is left
-/// untouched on any failure (markers missing, file absent, read error).
-pub(crate) fn splice_file(docs_worktree: &Path, body: &str) -> Result<()> {
+/// Splice `body` into `<docs_worktree>/WORK_PLAN.md` and record the
+/// `written` receipt for the plan body that write produced (#17358).
+/// Returns the derived render hash.
+///
+/// The previous receipt goes first, so an earlier `written` can never be
+/// read as this call's. Stage the new plan privately in the docs worktree
+/// so clean filters see the same files as Step 5. Restore the original
+/// plan if staging, hash derivation or receipt publication fails.
+pub(crate) fn splice_file(docs_worktree: &Path, body: &str) -> Result<String> {
+    reset_receipt(docs_worktree)?;
     let plan_path = docs_worktree.join(PLAN_FILE);
     let Some(plan) = read_regular(&plan_path)? else {
         bail!("{} not found in {}", PLAN_FILE, docs_worktree.display());
     };
     let spliced = splice_text(&plan, body)?;
-    atomic_write(&plan_path, &spliced)
+    let original = tempfile::NamedTempFile::new_in(docs_worktree)?;
+    fs::copy(&plan_path, original.path()).context("back up WORK_PLAN before staging")?;
+    atomic_write(&plan_path, &spliced)?;
+    let result = record_spliced_plan_receipt(docs_worktree);
+    if let Err(err) = &result {
+        original.persist(&plan_path).map_err(|mut restore| {
+            restore.file.disable_cleanup(true);
+            anyhow!(
+                "could not restore {PLAN_FILE} after {err}: {} (original kept at {})",
+                restore.error,
+                restore.file.path().display()
+            )
+        })?;
+    }
+    result
+}
+
+/// Stage the actual file through a copy of the index and record the render hash
+/// of its staged blob. `git add` needs the existing entry for `text=auto`.
+fn record_spliced_plan_receipt(docs_worktree: &Path) -> Result<String> {
+    let original_path = |name| {
+        plan_git(docs_worktree, |git| {
+            git.args(["rev-parse", "--path-format=absolute", "--git-path", name]);
+        })
+    };
+    let scratch = tempfile::tempdir().context("create temporary WORK_PLAN staging directory")?;
+    let index = scratch.path().join("index");
+    let index_path = original_path("index")?;
+    let index_path = index_path
+        .strip_suffix(b"\n")
+        .context("missing Git index path")?;
+    match fs::copy(Path::new(OsStr::from_bytes(index_path)), &index) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).context("copy Git index for WORK_PLAN staging"),
+    }
+
+    // Read existing blobs through the alternate. Candidate blobs and the
+    // temporary index disappear together, even when validation refuses.
+    let objects = scratch.path().join("objects");
+    fs::create_dir_all(objects.join("info"))?;
+    fs::write(objects.join("info/alternates"), original_path("objects")?)?;
+    let preview = |args: &[&str]| {
+        plan_git(docs_worktree, |git| {
+            git.env("GIT_INDEX_FILE", &index)
+                .env("GIT_OBJECT_DIRECTORY", &objects)
+                .args([
+                    "-c",
+                    "core.splitIndex=false",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args);
+        })
+    };
+    preview(&["add", "--", PLAN_FILE])?;
+    let blob = String::from_utf8(preview(&["cat-file", "blob", ":WORK_PLAN.md"])?)
+        .context("read staged WORK_PLAN as UTF-8")?;
+    let render_hash = written_render_hash(&blob)?;
+    record_written_receipt(docs_worktree, &render_hash)?;
+    Ok(render_hash)
+}
+
+fn plan_git(docs_worktree: &Path, setup: impl FnOnce(&mut Command)) -> Result<Vec<u8>> {
+    let mut git = Command::new("git");
+    git.current_dir(docs_worktree).stdin(Stdio::null());
+    setup(&mut git);
+    let output = crate::cmd_out::run_command(git, Duration::from_secs(60))
+        .into_result()
+        .map_err(|err| anyhow!("cannot stage a preview of {PLAN_FILE}: {err}"))?;
+    if !output.status.success() {
+        bail!(
+            "cannot stage a preview of {PLAN_FILE}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
+}
+
+/// The render hash of a spliced plan: the first 12 hex of the sha256 of its
+/// `guide:plan-body` body, with a leading `_Generated:` stamp removed,
+/// trailing empty lines trimmed and one newline appended — the text Judge's
+/// #15220 gate recomputes from the committed head region, read here through
+/// the same region extraction and stamp strip the #16079 check uses.
+/// Interior blank lines are kept, and the stamp is the only part two
+/// renders of one body differ in, so they hash alike.
+pub(super) fn written_render_hash(plan: &str) -> Result<String> {
+    // Judge's shell extraction splits on LF only and keeps any CR, so do the
+    // same: CRLF marker lines are not markers and a CR in a body line is hashed.
+    let PlanRegion::Present(lines) = extract_plan_region_lines(plan.split('\n')) else {
+        bail!(
+            "cannot derive the {PLAN_FILE} render hash: its `guide:plan-body` markers are \
+             missing, duplicated, unordered or not alone on their lines"
+        );
+    };
+    let mut body = strip_plan_stamp(&lines).join("\n");
+    body.push('\n');
+    let mut digest = hex::encode(Sha256::digest(body.as_bytes()));
+    digest.truncate(RENDER_HASH_LEN);
+    Ok(digest)
 }
 
 #[cfg(test)]

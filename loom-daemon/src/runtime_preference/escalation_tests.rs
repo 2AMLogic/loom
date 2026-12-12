@@ -49,6 +49,7 @@ fn dispatch(dir: &std::path::Path, escalation: Option<&Escalation>) -> Decision 
             intent: Intent::Dispatch,
             role_tick: false,
             escalation,
+            ..Default::default()
         },
     )
     .unwrap()
@@ -169,6 +170,7 @@ fn escalated_on_codex(dir: &std::path::Path, escalation: &Escalation) -> Decisio
             intent: Intent::Dispatch,
             role_tick: false,
             escalation: Some(escalation),
+            ..Default::default()
         },
         &mut CodexSeat,
     )
@@ -268,6 +270,7 @@ fn the_pin_is_the_walks_whatever_the_role() {
             intent: Intent::Dispatch,
             role_tick: false,
             escalation: Some(&escalation),
+            ..Default::default()
         },
     )
     .unwrap()

@@ -90,5 +90,12 @@
         "hermit"
       ]
     }
+  },
+  "runtimes": {
+    "promptProfile": "auto",
+    "rolePromptProfiles": {
+      "curator": "minimal",
+      "guide": "minimal"
+    }
   }
 }

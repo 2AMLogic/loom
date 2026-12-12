@@ -90,6 +90,11 @@ const LABELS_YML_REL: &str = ".github/labels.yml";
 /// merged with Loom's defaults rather than overwritten (issue #5396).
 const SETTINGS_JSON_REL: &str = ".claude/settings.json";
 
+/// The `.agents`-relative path of Antigravity's repository hook config,
+/// provisioned with `"loom-guards"` pointing at `../.loom/hooks/guard-agy-bridge.sh`
+/// while preserving unrelated top-level keys (issue #17277).
+const AGENTS_HOOKS_JSON_REL: &str = ".agents/hooks.json";
+
 /// Extract the inclusive `# BEGIN LOOM LABELS` … `# END LOOM LABELS` block from
 /// `content`, returning the byte range `[start, end)` that spans from the first
 /// character of the BEGIN marker through the last character of the END marker
@@ -1280,6 +1285,9 @@ pub fn setup_repository_scaffolding(
     // `copy_directory` merge: see `install_agent_skills` below for why.
     install_agent_skills(defaults_path, workspace_path, report)?;
 
+    // Provision `.agents/hooks.json` for Antigravity (`agy`, issue #17277).
+    install_agents_hooks(defaults_path, workspace_path, report)?;
+
     // Copy .github/ directory.
     //
     // `.github/labels.yml` is special-cased (issue #4187): the copy steps over
@@ -1370,19 +1378,6 @@ pub(super) fn install_agent_skills(
     workspace_path: &Path,
     report: &mut InitReport,
 ) -> Result<(), String> {
-    install_agent_skills_where(defaults_path, workspace_path, report, &mut |_, _| true)
-}
-
-/// [`install_agent_skills`], for only the skills `usable` accepts. It is
-/// given each destination and its repo-relative name before anything is read
-/// or written there; a skill it rejects is not touched at all. The daemon
-/// resync uses it to step over a destination it cannot write (#10895).
-pub(super) fn install_agent_skills_where(
-    defaults_path: &Path,
-    workspace_path: &Path,
-    report: &mut InitReport,
-    usable: &mut dyn FnMut(&Path, &str) -> bool,
-) -> Result<(), String> {
     // Dogfood detection: `defaults/` sits directly under the target, i.e. this
     // install is writing into the Loom source repo itself. Deliberately a
     // path-shape test rather than a flag — the Rust scaffolding path has no
@@ -1401,16 +1396,45 @@ pub(super) fn install_agent_skills_where(
         }
     }
 
-    let skills = match crate::agent_skills::generate_all(defaults_path) {
-        Ok(skills) => skills,
-        // A defaults/ tree with no roles/ directory (or malformed role
-        // prompts) has nothing to install — soft no-op rather than failing
-        // the whole scaffolding pass over an optional surface.
-        Err(_) => return Ok(()),
+    let Some(skills) = generate_optional_agent_skills(defaults_path)? else {
+        return Ok(());
     };
+    install_agent_skills_where(defaults_path, workspace_path, &skills, report, &mut |_, _| true)
+}
 
+/// Legacy and partial defaults may omit the optional skill sources or their
+/// descriptions. A skill that renders but exceeds a size cap is a payload
+/// error and must be reported before any skills are written or retired.
+pub(super) fn generate_optional_agent_skills(
+    defaults_path: &Path,
+) -> Result<Option<Vec<crate::agent_skills::GeneratedSkill>>, String> {
+    use crate::agent_skills::{generate_all, GenerateError};
+
+    match generate_all(defaults_path) {
+        Ok(skills) => Ok(Some(skills)),
+        Err(err @ GenerateError::SizeLimitExceeded { .. }) => {
+            Err(format!("Failed to generate agent skills: {err}"))
+        }
+        Err(
+            GenerateError::RolesDirUnreadable(_)
+            | GenerateError::NoEntryPoints
+            | GenerateError::MissingSource { .. }
+            | GenerateError::MissingDescription { .. },
+        ) => Ok(None),
+    }
+}
+
+/// Install already generated skills, skipping destinations rejected by
+/// `usable`. Native resync uses this to handle odd destinations (#10895).
+pub(super) fn install_agent_skills_where(
+    defaults_path: &Path,
+    workspace_path: &Path,
+    skills: &[crate::agent_skills::GeneratedSkill],
+    report: &mut InitReport,
+    usable: &mut dyn FnMut(&Path, &str) -> bool,
+) -> Result<(), String> {
     let out_root = defaults_path.join(".agents").join("skills");
-    for skill in &skills {
+    for skill in skills {
         let Ok(rel) = skill.out_path.strip_prefix(&out_root) else {
             continue;
         };
@@ -1561,6 +1585,133 @@ fn files_not_in(dir: &Path, other: &Path) -> Result<Vec<String>, String> {
     }
     missing.sort();
     Ok(missing)
+}
+
+/// Canonical `"loom-guards"` bundle written into `.agents/hooks.json`
+/// (issue #17277).
+///
+/// Antigravity executes `.agents/hooks.json` command hooks with working
+/// directory `<repo>/.agents/`, so `../.loom/hooks/guard-agy-bridge.sh`
+/// resolves to `<repo>/.loom/hooks/guard-agy-bridge.sh`. `PreToolUse` is
+/// matcher-grouped; `Stop` is a flat handler array per Antigravity's schema.
+fn canonical_agy_loom_guards_bundle() -> Value {
+    serde_json::json!({
+        "PreToolUse": [
+            {
+                "matcher": "*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "../.loom/hooks/guard-agy-bridge.sh"
+                    }
+                ]
+            }
+        ],
+        "Stop": [
+            {
+                "type": "command",
+                "command": "../.loom/hooks/guard-agy-bridge.sh"
+            }
+        ]
+    })
+}
+
+/// Merge `"loom-guards"` into an existing `.agents/hooks.json` JSON object,
+/// preserving all unrelated top-level keys (issue #17277).
+///
+/// Returns `None` if `"loom-guards"` already equals the canonical bundle (so
+/// repeat installs are no-ops) or if `existing` is not a JSON object.
+fn merge_agents_hooks_json(existing: &Value) -> Option<Value> {
+    let mut map = existing.as_object()?.clone();
+    let bundle = canonical_agy_loom_guards_bundle();
+    if map.get("loom-guards") == Some(&bundle) {
+        return None;
+    }
+    map.insert("loom-guards".to_string(), bundle);
+    Some(Value::Object(map))
+}
+
+/// Provision `.agents/hooks.json` with `"loom-guards"` wired to
+/// `../.loom/hooks/guard-agy-bridge.sh` when `guard-agy-bridge.sh` is shipped
+/// or installed (issue #17277).
+fn install_agents_hooks(
+    defaults_path: &Path,
+    workspace_path: &Path,
+    report: &mut InitReport,
+) -> Result<(), String> {
+    let has_bridge = defaults_path
+        .join("hooks")
+        .join("guard-agy-bridge.sh")
+        .exists()
+        || workspace_path
+            .join(".loom")
+            .join("hooks")
+            .join("guard-agy-bridge.sh")
+            .exists();
+    if !has_bridge {
+        return Ok(());
+    }
+
+    let dst = workspace_path.join(".agents").join("hooks.json");
+    if let Some(link) = first_symlink_under(workspace_path, &dst) {
+        record_linked(
+            report,
+            link.strip_prefix(workspace_path)
+                .unwrap_or(&link)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        return Ok(());
+    }
+
+    match fs::read_to_string(&dst) {
+        Ok(raw) => {
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(existing) if existing.is_object() => {
+                    if let Some(merged) = merge_agents_hooks_json(&existing) {
+                        let mut pretty = serde_json::to_string_pretty(&merged).map_err(|e| {
+                            format!("Failed to serialize {AGENTS_HOOKS_JSON_REL}: {e}")
+                        })?;
+                        pretty.push('\n');
+                        fs::write(&dst, pretty)
+                            .map_err(|e| format!("Failed to write {AGENTS_HOOKS_JSON_REL}: {e}"))?;
+                    }
+                }
+                Ok(_) => {
+                    eprintln!(
+                        "Warning: Skipping {AGENTS_HOOKS_JSON_REL} merge: existing file is not a JSON object"
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Warning: Skipping {AGENTS_HOOKS_JSON_REL} merge: existing file is invalid JSON ({e})"
+                    );
+                }
+            }
+            report.preserved.push(AGENTS_HOOKS_JSON_REL.to_string());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+            }
+            let mut doc = serde_json::Map::new();
+            doc.insert("loom-guards".to_string(), canonical_agy_loom_guards_bundle());
+            let mut pretty = serde_json::to_string_pretty(&Value::Object(doc))
+                .map_err(|e| format!("Failed to serialize {AGENTS_HOOKS_JSON_REL}: {e}"))?;
+            pretty.push('\n');
+            fs::write(&dst, pretty)
+                .map_err(|e| format!("Failed to write {AGENTS_HOOKS_JSON_REL}: {e}"))?;
+            report.added.push(AGENTS_HOOKS_JSON_REL.to_string());
+        }
+        Err(e) => {
+            eprintln!(
+                "Warning: Skipping {AGENTS_HOOKS_JSON_REL} merge: could not read existing file ({e})"
+            );
+            report.preserved.push(AGENTS_HOOKS_JSON_REL.to_string());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
