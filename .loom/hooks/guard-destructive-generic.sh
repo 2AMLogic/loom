@@ -1986,7 +1986,11 @@ _run_awk_prog() {
         trap 'rm -f -- "$_tmp" 2>/dev/null || true' EXIT
         trap 'rm -f -- "$_tmp" 2>/dev/null || true; exit 130' INT
         trap 'rm -f -- "$_tmp" 2>/dev/null || true; exit 143' TERM
-        _write_err=$({ printf '%s\n' "$_prog" >| "$_tmp"; } 2>&1) || {
+        _write_err=$({
+            # Ignore SIGXFSZ only in the writer so printf can report EFBIG.
+            trap '' XFSZ
+            printf '%s\n' "$_prog" >| "$_tmp"
+        } 2>&1) || {
             _emit_awk_scratch_error write "$_tmpdir" "${_write_err:-write exited $?}"
             exit 126
         }
@@ -17954,7 +17958,7 @@ done
 # =============================================================================
 if [[ -n "$_MASKER_FAILED" ]]; then
     if [[ -n "$_MASKER_SCRATCH_DETAIL" ]]; then
-        deny "BLOCKED [masker-failed]: ${_MASKER_SCRATCH_DETAIL} while running hook pass (${_MASKER_SCRATCH_PASS}), so the guard could not finish checking the command. Check free space and permissions on the scratch directory or set TMPDIR to a writable directory (#16331, #17390)." "masker-failed:scratch-file"  # scan-reads: none
+        deny "BLOCKED [masker-failed]: ${_MASKER_SCRATCH_DETAIL} while running hook pass (${_MASKER_SCRATCH_PASS}), so the guard could not finish checking the command. Depending on the OS error, check the process's file-size limit or the scratch directory's free space and permissions (#16331, #17390)." "masker-failed:scratch-file"  # scan-reads: none
     fi
     deny "BLOCKED [masker-failed]: an awk pass of this hook (${_MASKER_FAILED}) exited without output, so the masked copies and segment parses every check in this guard reads are incomplete and nothing here can be proven safe. Most likely the awk on this host rejected a construct in the hook (a stricter awk than the one it was written against); the command is denied rather than allowed unchecked (#16331)." "masker-failed"  # scan-reads: none
 fi

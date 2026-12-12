@@ -409,11 +409,12 @@ _SCR_NOENT="$_SCR_BASE/does-not-exist"
 _SCR_RO="$_SCR_BASE/readonly-tmp"
 _SCR_FULL_TMP="$_SCR_BASE/full-tmp"
 _SCR_FULL_BIN="$_SCR_BASE/full-bin"
+_SCR_LIMIT_TMP="$_SCR_BASE/limit-tmp"
 _SCR_ROFILE_TMP="$_SCR_BASE/rofile-tmp"
 _SCR_ROFILE_BIN="$_SCR_BASE/rofile-bin"
 _SCR_WARN_TMP="$_SCR_BASE/warn-tmp"
 _SCR_WARN_BIN="$_SCR_BASE/warn-bin"
-mkdir -p "$_SCR_AWK_BIN" "$_SCR_AWK_TMP" "$_SCR_RO" "$_SCR_FULL_TMP" "$_SCR_FULL_BIN" \
+mkdir -p "$_SCR_AWK_BIN" "$_SCR_AWK_TMP" "$_SCR_RO" "$_SCR_FULL_TMP" "$_SCR_FULL_BIN" "$_SCR_LIMIT_TMP" \
     "$_SCR_ROFILE_TMP" "$_SCR_ROFILE_BIN" "$_SCR_WARN_TMP" "$_SCR_WARN_BIN"
 chmod 555 "$_SCR_RO"
 
@@ -464,6 +465,25 @@ if [[ -f "$_SCR_BASE/mktemp-called" && $_SCR_WARN_RC -eq 0 && -z "$_SCR_OUT_WARN
 else
     _stub_report fail "S successful mktemp with stderr allows the read and leaves scratch empty" "$_SCR_READ" "$MF_CONF_WT" \
         "allow (exit 0, no output, empty scratch directory)" "exit=$_SCR_WARN_RC output=$_SCR_OUT_WARN remaining=$_SCR_LEAK_WARN"
+fi
+
+_SCR_LOG_LIMIT="$_SCR_BASE/log-limit"
+# The limit allows creating the scratch file but is smaller than the awk program.
+_SCR_OUT_LIMIT=$(make_input "$_SCR_READ" "$MF_CONF_WT" \
+    | (ulimit -Sf 8 && exec env LC_ALL=C TMPDIR="$_SCR_LIMIT_TMP" LOOM_WORKTREE_PATH="$MF_CONF_WT" \
+      LOOM_PROJECT_ROOT="$_SCR_LOG_LIMIT" "$GUARD") 2>&1) || true
+_assert_scratch_diag \
+    "S file-size limit: denied with scratch dir and File too large" \
+    "$_SCR_OUT_LIMIT" "$_SCR_LOG_LIMIT/.loom/logs/hook-errors.log" \
+    "write" "$_SCR_LIMIT_TMP" "File too large" "extract_write_targets"
+
+_SCR_LEAK_LIMIT=$(find "$_SCR_LIMIT_TMP" -mindepth 1 -maxdepth 1 -print)
+TOTAL=$((TOTAL + 1))
+if [[ -z "$_SCR_LEAK_LIMIT" ]]; then
+    _stub_report pass "S file-size limit: scratch directory stays empty" "$_SCR_READ" "$MF_CONF_WT" "" ""
+else
+    _stub_report fail "S file-size limit: scratch directory stays empty" "$_SCR_READ" "$MF_CONF_WT" \
+        "empty scratch directory" "$_SCR_LEAK_LIMIT"
 fi
 
 cat > "$_SCR_AWK_BIN/awk" <<'STUB'
