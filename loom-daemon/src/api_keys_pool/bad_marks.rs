@@ -59,7 +59,6 @@
 //! timestamp and is never weighed. [`super::fleet`] is where releases travel
 //! between hosts.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -314,16 +313,6 @@ pub(crate) use backoff::{
     ZaiResponse,
 };
 
-#[derive(Default, serde::Deserialize)]
-struct PoolMarks {
-    // The legacy reader accepts only the array form. A journal install also
-    // converts a combined object when only the streak changed.
-    #[serde(skip)]
-    combined: bool,
-    marks: Vec<BadMark>,
-    backoff: BTreeMap<String, backoff::Streak>,
-}
-
 fn releases_path(root: &Path, provider: &str) -> PathBuf {
     provider_dir(root, provider).join(RELEASES_FILE)
 }
@@ -346,35 +335,19 @@ pub fn read_marks(root: &Path, provider: &str) -> Result<Vec<BadMark>, String> {
     // A queued proxy response or prepared transaction can own a newer
     // deadline than the marks file. Install it before returning eligibility.
     if provider == "zai" {
-        let effective = backoff::recover_for_read(root)?;
-        // Ingest needs the history even to reconcile a provider deadline.
-        // A readable marks array alone cannot establish eligibility if an
-        // observation could not be committed against the history.
-        let committed = backoff::read_state(root)?.marks;
-        return Ok(effective.unwrap_or(committed));
+        return backoff::effective_marks(root);
     }
-    Ok(read_pool_marks(root, provider)?.marks)
+    read_pool_marks(root, provider)
 }
 
-fn read_pool_marks(root: &Path, provider: &str) -> Result<PoolMarks, String> {
+fn read_pool_marks(root: &Path, provider: &str) -> Result<Vec<BadMark>, String> {
     let path = marks_path(root, provider);
     let body = match std::fs::read_to_string(&path) {
         Ok(body) => body,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PoolMarks::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("cannot read {} ({:?})", path.display(), e.kind())),
     };
-    let parsed = if body.trim_start().starts_with('[') {
-        serde_json::from_str(&body).map(|marks| PoolMarks {
-            marks,
-            ..Default::default()
-        })
-    } else {
-        serde_json::from_str(&body).map(|pool| PoolMarks {
-            combined: true,
-            ..pool
-        })
-    };
-    parsed.map_err(|e| {
+    serde_json::from_str(&body).map_err(|e| {
         format!(
             "{} is not a valid bad-marks file ({:?} error at line {}, column {}); exhaustion \
              state for provider {provider:?} is unknown. Repair the JSON, or delete the file \
@@ -392,13 +365,6 @@ fn write_marks(root: &Path, provider: &str, marks: &[BadMark]) -> Result<(), Str
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     restrict_dir(&dir);
     let path = marks_path(root, provider);
-    // Preserve an earlier object's streaks before any writer converts it to the legacy array.
-    if provider == "zai" && !backoff::state_path(root).exists() {
-        let legacy = read_pool_marks(root, provider)?.backoff;
-        if !legacy.is_empty() {
-            backoff::write_state(root, &legacy)?;
-        }
-    }
     let body = serde_json::to_string_pretty(marks).map_err(|e| e.to_string())?;
     // `write_secret`, not `fs::write`: this file holds no key material by
     // construction, but `reason` is free text an operator may well paste a
@@ -676,7 +642,7 @@ fn write_mark(
     };
     // `?`: refuse to rewrite an unusable file from an empty read, which would
     // permanently drop every other account's mark.
-    let mut marks = read_pool_marks(root, provider)?.marks;
+    let mut marks = read_pool_marks(root, provider)?;
     let releases = read_releases(root, provider).unwrap_or_default();
     let mark = BadMark {
         name: name.to_owned(),
@@ -719,12 +685,13 @@ fn is_registered(root: &Path, provider: &str, name: &str) -> Result<bool, String
 }
 
 fn lock_store(root: &Path, provider: &str) -> Result<MkdirLock, String> {
-    let lock = MkdirLock::acquire(&lock_path(root, provider))
-        .map_err(|e| format!("cannot lock bad-marks file: {e}"))?;
+    let path = lock_path(root, provider);
     if provider == "zai" {
+        let lock = MkdirLock::acquire_for_journal(&path)?;
         backoff::recover_pending(root)?;
+        return Ok(lock);
     }
-    Ok(lock)
+    MkdirLock::acquire(&path).map_err(|e| format!("cannot lock bad-marks file: {e}"))
 }
 
 #[derive(Clone, Copy)]
@@ -841,7 +808,7 @@ pub fn unmark_for_class(
         return Err(no_such_mark(provider, name, model_class.as_deref()));
     }
     let _lock = lock_store(root, provider)?;
-    let mut marks = read_pool_marks(root, provider)?.marks;
+    let mut marks = read_pool_marks(root, provider)?;
     // #16597: the unblock is this host's own word that the scope is usable,
     // and it must keep standing once the command returns. Every scope it
     // clears is recorded as released at `now`, so a later automatic signal
@@ -918,7 +885,7 @@ pub(super) fn forget(root: &Path, provider: &str, name: &str) -> Result<(), Stri
         backoff::forget(root, name)?;
     }
     if marks_path(root, provider).exists() {
-        let mut marks = read_pool_marks(root, provider)?.marks;
+        let mut marks = read_pool_marks(root, provider)?;
         let before = marks.len();
         marks.retain(|m| m.name != name);
         if marks.len() != before {
@@ -1005,7 +972,7 @@ pub fn release_for_class(
     }
     let _lock = lock_store(root, provider)?;
     let now = epoch_now();
-    let mut marks = read_pool_marks(root, provider)?.marks;
+    let mut marks = read_pool_marks(root, provider)?;
     let mut released = Vec::new();
     let mut outlived = false;
     for mark in marks.iter().filter(|m| speaking(m) && m.is_active_at(now)) {

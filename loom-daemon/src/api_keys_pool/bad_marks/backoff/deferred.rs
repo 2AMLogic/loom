@@ -23,7 +23,22 @@ fn path(root: &Path, id: u128) -> PathBuf {
 
 impl Receipt {
     pub(super) fn save(&self, root: &Path, id: u128) -> Result<(), String> {
-        write_secret(&path(root, id), &serde_json::to_string(self).map_err(|e| e.to_string())?)
+        let path = path(root, id);
+        if matches!(self.response, ZaiResponse::Success { .. }) {
+            // Publish a reset before the next request. It need not survive a
+            // power loss: losing it conservatively keeps the previous streak.
+            let queue = dir(root);
+            fs::create_dir_all(&queue).map_err(|e| e.to_string())?;
+            let mut tmp = tempfile::Builder::new()
+                .prefix(crate::fs_util::STAGING_PREFIX)
+                .rand_bytes(crate::fs_util::STAGING_RAND_LEN)
+                .tempfile_in(queue)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut tmp, self).map_err(|e| e.to_string())?;
+            tmp.persist(path).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        write_secret(&path, &serde_json::to_string(self).map_err(|e| e.to_string())?)
     }
 
     pub(super) fn apply(
@@ -56,7 +71,7 @@ pub(super) fn read_receipt(root: &Path, id: u128) -> Result<Option<Receipt>, Str
     match serde_json::from_slice(&bytes) {
         Ok(receipt) => Ok(Some(receipt)),
         Err(error) => {
-            log::warn!("ignoring unreadable proxy response receipt: {error}");
+            log::warn!("invalid proxy response receipt: {error}");
             Ok(None)
         }
     }
@@ -121,10 +136,12 @@ pub(super) fn drain(
                 if Some(id) == requested {
                     requested_writes = Some(writes);
                 }
-            } else {
-                remove(root, id)?;
+                continue;
             }
         }
+        // A receipt for a removed account or an invalid JSON document cannot
+        // be installed. Only the lock holder disposes of it.
+        remove(root, id)?;
     }
     Ok(requested_writes)
 }

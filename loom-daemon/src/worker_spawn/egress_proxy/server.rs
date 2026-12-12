@@ -546,9 +546,8 @@ async fn forward(
         }
         std::io::Result::Ok(())
     };
-    // Relay headers and body while persisting the small success receipt.
-    // Before signaling end-of-response, make it visible to the next request.
-    // The shared pool lock is only needed when a reader applies the receipt.
+    // Relay immediately. Only a key with a refusal streak needs a reset,
+    // published by rename before the next request can follow this response.
     let receipt = async {
         if record.provider == "zai" && model.is_some() {
             queue_zai_success(record, response_at_ms).await;

@@ -1194,6 +1194,13 @@ async fn zai_proxy_counts_requests_and_owns_the_log_replay() {
             .unwrap()
             .unwrap()
     };
+    let healthy = register(&success, "glm-5");
+    for _ in 0..3 {
+        assert!(send(&healthy, "glm-5").await.starts_with("HTTP/1.1 200"));
+    }
+    assert!(!root.join("zai/.bad_accounts.backoff.queue").exists());
+    assert!(!root.join("zai/.bad_accounts.backoff.json").exists());
+
     for range in [24..=36, 48..=72] {
         assert!(send(&key, "glm-5").await.starts_with("HTTP/1.1 429"));
         settled(&root.join("zai")).await;

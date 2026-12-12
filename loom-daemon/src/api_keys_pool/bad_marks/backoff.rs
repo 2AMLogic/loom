@@ -1,8 +1,8 @@
 //! Per-key transient refusal history and idempotent launch-log ingestion.
 use super::*;
 use crate::api_keys_pool::{classify::Classification, reset};
-use crate::tokens_pool::locking::STALE_LOCK_THRESHOLD;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 mod deferred;
 use deferred::Receipt;
 
@@ -10,63 +10,44 @@ const HISTORY: usize = 7; // From the seventh refusal even the minimum jitter re
 const LOCAL_REASON: &str = "rate-limited (local Z.ai exponential backoff)";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-pub(super) struct Streak {
-    failures: usize,
-    #[serde(default)]
+struct Streak {
     last_success_ms: u64,
-    #[serde(default, rename = "recent_refusals_ms")]
     recent: Vec<HistoryEntry>,
-    // The count immediately before the retained history. Older stores saved
-    // only the total and their last few refusals.
-    #[serde(default)]
-    prefix_failures: Option<usize>,
+    // Refusal count immediately before the retained history.
+    prefix_failures: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     provisional: Vec<Change>,
-    // The last response in a launch may still acquire a body or trailers.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    log_holds: BTreeMap<String, HorizonUpdate>,
-    cursors: BTreeMap<String, Cursor>,
-    // An in-run exhaustion may arrive before exit processes the responses
-    // preceding it. Give it a cursor without advancing past that prefix.
-    #[serde(default, skip_serializing_if = "WatchedLogs::is_empty")]
-    watched: WatchedLogs,
+    launches: BTreeMap<String, LaunchLog>,
 }
 
+// Exit scans in order. Live polling can observe a later exhaustion or success
+// while leaving an intervening 429 undecided until exit.
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct WatchedLogs {
-    cursors: BTreeMap<String, Cursor>,
-    holds: BTreeMap<String, HorizonUpdate>,
-    // Earlier live responses have become independent holds. Exit can still
-    // encounter an unobserved response between any two of these positions.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    settled: BTreeMap<String, Vec<usize>>,
-    // First observation times for responses whose outcome is left to exit
-    // ingest. Recording their time must not advance either response cursor.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    deferred_at: BTreeMap<String, BTreeMap<usize, u64>>,
-}
-
-impl WatchedLogs {
-    fn is_empty(&self) -> bool {
-        self.cursors.is_empty() && self.deferred_at.is_empty()
-    }
+struct LaunchLog {
+    replay_from: usize,
+    lines: BTreeMap<usize, LogPosition>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(untagged)]
+struct LogPosition {
+    at_ms: u64,
+    // None until the response has an attributable outcome. Additional bytes
+    // on an applied response can refine its deadline at the same instant.
+    end: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hold: Option<HorizonUpdate>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 enum HistoryEntry {
-    // Earlier stores retained only timestamps. They still contribute to the streak.
-    Legacy(u64),
     Success {
         success_ms: u64,
-        // Earlier stores may already have folded refusals after this reset
-        // into their prefix, before the first timestamp they retained.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        omitted_after: Option<usize>,
     },
     Response {
         at_ms: u64,
         class: Option<String>,
+        #[serde(deserialize_with = "read_jitter")]
         jitter: i32,
         origin: Option<(String, usize)>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -99,25 +80,17 @@ impl HistoryEntry {
 
     fn advance(&self, failures: usize) -> usize {
         match self {
-            Self::Success { omitted_after, .. } => omitted_after.unwrap_or(0),
+            Self::Success { .. } => 0,
             _ => failures.saturating_add(1),
         }
     }
 
     fn at_ms(&self) -> u64 {
         match self {
-            Self::Legacy(t)
-            | Self::Response { at_ms: t, .. }
-            | Self::Success { success_ms: t, .. } => *t,
+            Self::Response { at_ms, .. } => *at_ms,
+            Self::Success { success_ms } => *success_ms,
         }
     }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-enum Cursor {
-    Legacy(usize),
-    Response { line: usize, end: usize, at_ms: u64 },
 }
 
 /// How long after its last response a launch's replay position is kept: the
@@ -126,16 +99,8 @@ enum Cursor {
 /// replay past the maximum hold plus this grace cannot change a live mark.
 const CURSOR_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 
-impl Cursor {
-    fn expired(&self, now: u64) -> bool {
-        matches!(self, Self::Response { at_ms, .. } if at_ms / 1000 + CURSOR_RETENTION_SECS < now)
-    }
-
-    fn line(&self) -> usize {
-        match self {
-            Self::Legacy(line) | Self::Response { line, .. } => *line,
-        }
-    }
+fn read_jitter<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
+    Ok(i32::deserialize(deserializer)?.clamp(-20, 20))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -270,22 +235,21 @@ pub(super) fn state_exists(root: &Path) -> bool {
     state_path(root).exists() || pending_path(root).exists() || deferred::dir(root).exists()
 }
 
-/// Successes can reset a future streak or shorten an existing hold. With the
-/// lock free, install whatever is pending and return `None` (the committed
-/// files are then authoritative). While a peer holds the lock, compute the
-/// answer it will install, in memory and without writing: the journal and
-/// every queued receipt, scoped by account and model class exactly as an
-/// installation would. Returns the full effective marks in that case.
-pub(super) fn recover_for_read(root: &Path) -> Result<Option<Vec<BadMark>>, String> {
+/// Install queued observations if the lock is available. When contended, use
+/// the projected marks, including provider deadlines and maximum local jitter.
+pub(super) fn effective_marks(root: &Path) -> Result<Vec<BadMark>, String> {
     let ids = deferred::ids(root)?;
-    let pending = pending_path(root).try_exists().map_err(|e| e.to_string())?;
-    if ids.is_empty() && !pending {
-        return Ok(None);
+    if !ids.is_empty() || pending_path(root).try_exists().map_err(|e| e.to_string())? {
+        if let Some(_lock) = MkdirLock::try_acquire_for_journal(&lock_path(root, "zai"))? {
+            recover_pending(root)?;
+        } else {
+            return projected_marks(root, ids);
+        }
     }
-    if let Ok(Some(_lock)) = MkdirLock::try_acquire(&lock_path(root, "zai"), STALE_LOCK_THRESHOLD) {
-        recover_pending(root)?;
-        return Ok(None);
-    }
+    Ok(read_state(root)?.marks)
+}
+
+fn projected_marks(root: &Path, ids: Vec<u128>) -> Result<Vec<BadMark>, String> {
     let mut pool = read_state(root)?;
     // Journal first: it is the oldest uninstalled write and owns its receipt.
     let mut consumed = None;
@@ -318,7 +282,7 @@ pub(super) fn recover_for_read(root: &Path) -> Result<Option<Vec<BadMark>>, Stri
             apply_in_memory(&mut pool, journal);
         }
     }
-    Ok(Some(pool.marks))
+    Ok(pool.marks)
 }
 
 fn apply_in_memory(pool: &mut PoolMarks, pending: Pending) {
@@ -340,17 +304,21 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, S
 
 type Accounts = BTreeMap<String, Streak>;
 
-pub(super) fn read_state(root: &Path) -> Result<PoolMarks, String> {
-    #[cfg(test)]
-    tests::STATE_READS.set(tests::STATE_READS.get() + 1);
-    let mut pool = read_pool_marks(root, "zai")?;
-    if let Some(accounts) = read_json(&state_path(root))? {
-        pool.backoff = accounts;
-    }
-    Ok(pool)
+struct PoolMarks {
+    marks: Vec<BadMark>,
+    backoff: Accounts,
 }
 
-pub(super) fn write_state(root: &Path, accounts: &Accounts) -> Result<(), String> {
+fn read_state(root: &Path) -> Result<PoolMarks, String> {
+    #[cfg(test)]
+    tests::STATE_READS.set(tests::STATE_READS.get() + 1);
+    Ok(PoolMarks {
+        marks: read_pool_marks(root, "zai")?,
+        backoff: read_json(&state_path(root))?.unwrap_or_default(),
+    })
+}
+
+fn write_state(root: &Path, accounts: &Accounts) -> Result<(), String> {
     write_secret(&state_path(root), &serde_json::to_string(accounts).map_err(|e| e.to_string())?)
 }
 
@@ -454,7 +422,7 @@ fn install(root: &Path, mut pending: Pending) -> Result<(), String> {
     for change in pending.changes {
         changed |= change.replace(&mut pool.marks, &pending.account, false);
     }
-    if changed || pool.combined {
+    if changed {
         pool.marks
             .sort_by(|a, b| (&a.name, &a.model_class).cmp(&(&b.name, &b.model_class)));
         write_marks(root, "zai", &pool.marks)?;
@@ -468,6 +436,57 @@ fn install(root: &Path, mut pending: Pending) -> Result<(), String> {
     std::fs::remove_file(&path).map_err(|e| format!("cannot finish {}: {e}", path.display()))
 }
 
+// Healthy proxied accounts need no replay position: the launch log delegates
+// these responses to the proxy. Check queued work too, since a 429 can reach
+// its client before a writer has installed the streak.
+fn needs_proxy_reset(root: &Path, name: &str, at_ms: u64) -> Result<bool, String> {
+    #[derive(Default, Deserialize)]
+    struct History {
+        prefix_failures: usize,
+        recent: Vec<HistoryEntry>,
+    }
+    #[derive(Deserialize)]
+    struct Prepared {
+        account: String,
+        streak: History,
+    }
+
+    // Sample receipts first. A concurrent drain can move an outcome from
+    // queue to journal to history. Seeing it twice gives the same answer.
+    // Only the latest refusal or success at the instant in question matters.
+    let mut queued = None;
+    for id in deferred::ids(root)? {
+        let Some(receipt) = deferred::read_receipt(root, id)? else {
+            continue;
+        };
+        if receipt.account != name {
+            continue;
+        }
+        let (at, refused) = match receipt.response {
+            ZaiResponse::Refusal { at_ms } => (at_ms, true),
+            ZaiResponse::Success { at_ms } => (at_ms, false),
+            ZaiResponse::Hold { .. } => continue,
+        };
+        if at <= at_ms && queued.is_none_or(|(last, _)| at >= last) {
+            queued = Some((at, refused));
+        }
+    }
+    // A reset needs neither marks nor replay positions. Read just the
+    // chronological outcomes, including those prepared for installation.
+    let prepared = read_json::<Prepared>(&pending_path(root))?.filter(|p| p.account == name);
+    let history = match prepared {
+        Some(p) => p.streak,
+        None => read_json::<BTreeMap<String, History>>(&state_path(root))?
+            .and_then(|mut accounts| accounts.remove(name))
+            .unwrap_or_default(),
+    };
+    let last = history.recent.iter().rev().find(|e| e.at_ms() <= at_ms);
+    if let Some((_, refused)) = queued.filter(|(at, _)| last.is_none_or(|e| *at >= e.at_ms())) {
+        return Ok(refused);
+    }
+    Ok(last.map_or(history.prefix_failures > 0, |e| matches!(e, HistoryEntry::Response { .. })))
+}
+
 pub(crate) fn observe_zai(
     root: &Path,
     name: &str,
@@ -478,6 +497,12 @@ pub(crate) fn observe_zai(
     validate_account(name)?;
     if !is_registered(root, "zai", name)? {
         return Err(format!("no such account zai/{name}"));
+    }
+    if let ZaiResponse::Success { at_ms } = response {
+        if !needs_proxy_reset(root, name, at_ms)? {
+            queued();
+            return Ok(Vec::new());
+        }
     }
     let id = uuid::Uuid::new_v4().as_u128();
     let receipt = Receipt {
@@ -495,14 +520,14 @@ pub(crate) fn observe_zai(
         ZaiResponse::Refusal { at_ms } => (at_ms, Classification::RateLimited),
         ZaiResponse::Hold { at_ms, kind, .. } => (at_ms, kind),
     };
-    let _lock = MkdirLock::acquire(&lock_path(root, "zai"))?;
+    let _lock = MkdirLock::acquire_for_journal(&lock_path(root, "zai"))?;
     recover_journal(root)?;
     if let Some(writes) = deferred::drain(root, Some(id))? {
         return Ok(writes);
     }
     // Another reader applied this receipt. Publish its surviving automatic
     // hold with the original deadline, without advancing the streak again.
-    let mark = read_pool_marks(root, "zai")?.marks.into_iter().find(|m| {
+    let mark = read_pool_marks(root, "zai")?.into_iter().find(|m| {
         m.name == name
             && m.model_class.as_deref() == model_class
             && m.observed_at == Some(at_ms / 1000)
@@ -539,7 +564,7 @@ pub(crate) fn try_observe_zai_launch(
     if !is_registered(root, "zai", name)? {
         return Err(format!("no such account zai/{name}"));
     }
-    let Some(_lock) = MkdirLock::try_acquire(&lock_path(root, "zai"), STALE_LOCK_THRESHOLD)? else {
+    let Some(_lock) = MkdirLock::try_acquire_for_journal(&lock_path(root, "zai"))? else {
         return Ok(None);
     };
     recover_pending(root)?;
@@ -583,23 +608,6 @@ impl HorizonUpdate {
 
 impl Streak {
     fn restore_independent(&mut self, name: &str, marks: &mut Vec<BadMark>) {
-        // Earlier sidecars had the response clock, scope and jitter, but no
-        // saved projection. Identify only deadlines those observations produced.
-        if self.prefix_failures.is_none() {
-            self.prefix_failures = Some(self.failures.saturating_sub(self.recent.len()));
-            let (_, local_marks) = self.local_holds(name);
-            for mark in marks.iter().filter(|m| m.reason == LOCAL_REASON) {
-                let matches = local_marks.iter().any(|local| {
-                    local.model_class == mark.model_class && local.resets_at == mark.resets_at
-                });
-                if matches {
-                    self.provisional.push(Change {
-                        before: mark.operator.as_deref().cloned(),
-                        after: Some(mark.clone()),
-                    });
-                }
-            }
-        }
         for previous in std::mem::take(&mut self.provisional) {
             if !previous.replace(marks, name, true) {
                 // That scope was changed outside this transaction (e.g. unblock).
@@ -614,15 +622,25 @@ impl Streak {
                         }
                     }
                 }
-                for holds in [&mut self.log_holds, &mut self.watched.holds] {
-                    holds.retain(|_, hold| hold.class.as_deref() != previous.class());
+                for pos in self
+                    .launches
+                    .values_mut()
+                    .flat_map(|log| log.lines.values_mut())
+                {
+                    if pos
+                        .hold
+                        .as_ref()
+                        .is_some_and(|hold| hold.class.as_deref() == previous.class())
+                    {
+                        pos.hold = None;
+                    }
                 }
             }
         }
     }
 
-    fn local_holds(&self, name: &str) -> (usize, Vec<BadMark>) {
-        let mut failures = self.prefix_failures.unwrap_or_default();
+    fn local_holds(&self, name: &str) -> Vec<BadMark> {
+        let mut failures = self.prefix_failures;
         let mut marks = Vec::new();
         for entry in &self.recent {
             if let Some(mark) = entry.local_mark(name, failures) {
@@ -630,7 +648,7 @@ impl Streak {
             }
             failures = entry.advance(failures);
         }
-        (failures, marks)
+        marks
     }
 
     fn insert(&mut self, entry: HistoryEntry) {
@@ -657,68 +675,20 @@ impl Streak {
     }
 
     fn prune(&mut self, now: u64) {
-        // Bound the per-launch replay state by the same clock as `recent`.
-        let mut dropped = Vec::new();
-        for map in [&mut self.cursors, &mut self.watched.cursors] {
-            map.retain(|id, c| {
-                let keep = !c.expired(now);
-                if !keep {
-                    dropped.push(id.clone());
-                }
-                keep
+        self.launches.retain(|_, log| {
+            log.lines.retain(|_, pos| {
+                pos.at_ms / 1000 + CURSOR_RETENTION_SECS >= now
+                    || pos.hold.as_ref().is_some_and(|h| h.until > now)
             });
-        }
-        for id in dropped {
-            if !self.cursors.contains_key(&id) && !self.watched.cursors.contains_key(&id) {
-                // A provider deadline outlives its replay cursor; it is
-                // dropped only once it has itself expired.
-                for holds in [&mut self.log_holds, &mut self.watched.holds] {
-                    if holds.get(&id).is_some_and(|h| h.until <= now) {
-                        holds.remove(&id);
-                    }
-                }
-                self.watched.settled.remove(&id);
-            }
-        }
-        // A seen-but-undecided response only matters until its time passes.
-        self.watched.deferred_at.retain(|_, times| {
-            times.retain(|_, at_ms| *at_ms / 1000 + CURSOR_RETENTION_SECS >= now);
-            !times.is_empty()
+            !log.lines.is_empty()
         });
-        // Older sidecars coalesced consecutive successes, keeping the last
-        // timestamp separately. Restore it if it can separate a live hold
-        // or two retained events whose order determines the current streak.
-        let last = self.last_success_ms;
-        if last > 0
-            && (last / 1000 + 900 > now || self.recent.first().is_some_and(|e| e.at_ms() <= last))
-        {
-            let i = self.recent.partition_point(|e| e.at_ms() < last);
-            if !self.recent[i..]
-                .iter()
-                .take_while(|e| e.at_ms() == last)
-                .any(|e| matches!(e, HistoryEntry::Success { .. }))
-            {
-                let omitted_after = if i == 0 {
-                    self.prefix_failures.replace(0).filter(|&n| n > 0)
-                } else {
-                    None
-                };
-                self.recent.insert(
-                    i,
-                    HistoryEntry::Success {
-                        success_ms: last,
-                        omitted_after,
-                    },
-                );
-            }
-        }
         // Beyond the maximum hold, only the count can affect selection. Keep
         // enough preceding refusals and intervening resets to reprice a late
         // event at the edge of that window.
         let expired = self
             .recent
             .partition_point(|e| e.at_ms() / 1000 + 900 <= now);
-        let prefix = self.prefix_failures.get_or_insert(0);
+        let prefix = &mut self.prefix_failures;
         for entry in self.recent.drain(..expired.saturating_sub(2 * HISTORY)) {
             *prefix = entry.advance(*prefix);
         }
@@ -734,27 +704,17 @@ impl Streak {
         updates: &mut Vec<HorizonUpdate>,
     ) -> bool {
         if let ZaiObservation::LogSeen { at_ms } = event {
-            let Some(id) = launch else {
-                return false;
-            };
-            if self.cursors.get(id).is_some_and(|c| line <= c.line())
-                || self
-                    .watched
-                    .cursors
-                    .get(id)
-                    .is_some_and(|c| line == c.line())
-                || self
-                    .watched
-                    .settled
-                    .get(id)
-                    .is_some_and(|lines| lines.binary_search(&line).is_ok())
-            {
-                return false;
-            }
-            let times = self.watched.deferred_at.entry(id.to_owned()).or_default();
-            if let std::collections::btree_map::Entry::Vacant(position) = times.entry(line) {
-                position.insert(*at_ms);
-                return true;
+            let Some(id) = launch else { return false };
+            let log = self.launches.entry(id.to_owned()).or_default();
+            if line >= log.replay_from {
+                if let std::collections::btree_map::Entry::Vacant(pos) = log.lines.entry(line) {
+                    pos.insert(LogPosition {
+                        at_ms: *at_ms,
+                        end: None,
+                        hold: None,
+                    });
+                    return true;
+                }
             }
             return false;
         }
@@ -777,80 +737,46 @@ impl Streak {
             ZaiObservation::LogSuccess { live: true, .. } => RefusalObservation::LiveExhaustion,
             _ => RefusalObservation::New,
         };
-        let watched_line = launch
-            .and_then(|id| self.watched.cursors.get(id))
-            .map(Cursor::line);
-        let live = observation == RefusalObservation::LiveExhaustion;
-        let settled = launch
-            .and_then(|id| self.watched.settled.get(id))
-            .is_some_and(|lines| lines.binary_search(&line).is_ok());
-        if settled || (live && watched_line.is_some_and(|last| line < last)) {
-            return false;
-        }
-        let watched = watched_line == Some(line)
-            || (live
-                && launch.is_some_and(|id| self.cursors.get(id).is_none_or(|c| c.line() < line)));
-        let (cursors, holds) = if watched {
-            (&mut self.watched.cursors, &mut self.watched.holds)
-        } else {
-            (&mut self.cursors, &mut self.log_holds)
-        };
+        let mut position = None;
         if let Some(id) = launch {
-            if let Some(original) = self
-                .watched
-                .deferred_at
-                .get(id)
-                .and_then(|times| times.get(&line))
+            let log = self.launches.entry(id.to_owned()).or_default();
+            if line < log.replay_from {
+                return false;
+            }
+            let previous = log.lines.get(&line);
+            if observation == RefusalObservation::RefineOnly
+                && previous.and_then(|p| p.end).is_none()
             {
-                at_ms = *original;
+                return false;
             }
-            match cursors.get(id) {
-                Some(Cursor::Legacy(last)) if line <= *last => return false,
-                Some(Cursor::Response {
-                    line: last,
-                    end: seen,
-                    at_ms: original,
-                }) if line <= *last => {
-                    if line < *last || end <= *seen {
-                        return false;
-                    }
-                    at_ms = *original;
-                    continuation = true;
-                }
-                _ if observation == RefusalObservation::RefineOnly => return false,
-                _ => {}
+            // A complete scan has now visited every earlier line. Its holds
+            // become independent and one high-water mark covers their replay.
+            let advanced =
+                observation != RefusalObservation::LiveExhaustion && line > log.replay_from;
+            if advanced {
+                log.replay_from = line;
+                let retained = log.lines.split_off(&line);
+                let finished = std::mem::replace(&mut log.lines, retained);
+                updates.extend(finished.into_values().filter_map(|p| p.hold));
             }
-            previous_hold = holds.remove(id);
-            if !continuation {
-                updates.extend(previous_hold.take());
-                if let Some(last) = watched_line.filter(|_| watched) {
-                    self.watched
-                        .settled
-                        .entry(id.to_owned())
-                        .or_default()
-                        .push(last);
-                }
+            let pos = log.lines.entry(line).or_insert(LogPosition {
+                at_ms,
+                end: None,
+                hold: None,
+            });
+            if pos.end.is_some_and(|seen| end <= seen) {
+                return advanced;
             }
-            cursors.insert(id.to_owned(), Cursor::Response { line, end, at_ms });
-            if let Some(times) = self.watched.deferred_at.get_mut(id) {
-                if watched {
-                    times.remove(&line);
-                } else {
-                    times.retain(|&position, _| position > line);
-                }
-                if times.is_empty() {
-                    self.watched.deferred_at.remove(id);
-                }
-            }
+            at_ms = pos.at_ms;
+            continuation = pos.end.replace(end).is_some();
+            previous_hold = pos.hold.take();
+            position = Some(pos);
         }
         let origin = launch.map(|id| (id.to_owned(), line));
         match event {
             ZaiObservation::LogSuccess { .. }
             | ZaiObservation::Response(ZaiResponse::Success { .. }) => {
-                self.insert(HistoryEntry::Success {
-                    success_ms: at_ms,
-                    omitted_after: None,
-                });
+                self.insert(HistoryEntry::Success { success_ms: at_ms });
                 return true;
             }
             ZaiObservation::Response(ZaiResponse::Hold {
@@ -906,8 +832,8 @@ impl Streak {
                             source.label()
                         ),
                     };
-                    if let Some(id) = launch {
-                        holds.insert(id.to_owned(), hold);
+                    if let Some(pos) = position {
+                        pos.hold = Some(hold);
                     } else {
                         updates.push(hold);
                     }
@@ -1004,15 +930,24 @@ fn plan(
     // continuation can replace its own deadline while the other responses
     // keep theirs, even when those deadlines are currently hidden.
     let independent = marks.clone();
-    for holds in [&mut streak.log_holds, &mut streak.watched.holds] {
-        holds.retain(|_, hold| hold.until > now);
-        for hold in holds.values() {
-            writes.push(hold.apply(name, &mut marks, &releases, now));
+    for pos in streak
+        .launches
+        .values_mut()
+        .flat_map(|log| log.lines.values_mut())
+    {
+        if let Some(hold) = &pos.hold {
+            if hold.until > now {
+                writes.push(hold.apply(name, &mut marks, &releases, now));
+            } else {
+                pos.hold = None;
+            }
         }
     }
-    let (failures, local) = streak.local_holds(name);
-    streak.failures = failures;
-    for mark in local.into_iter().filter(|m| m.is_active_at(now)) {
+    for mark in streak
+        .local_holds(name)
+        .into_iter()
+        .filter(|m| m.is_active_at(now))
+    {
         writes.push((
             Classification::RateLimited,
             update_mark(&mut marks, &releases, mark, now, Evidence::Distinct),
@@ -1106,6 +1041,7 @@ fn save_pending(root: &Path, pending: &Pending) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::api_keys_pool::registry;
+    use crate::tokens_pool::locking::STALE_LOCK_THRESHOLD;
 
     #[test]
     fn review_queued_second_refusal_remains_ineligible_while_lock_is_held() {
@@ -1254,8 +1190,8 @@ mod tests {
                 .unwrap();
         }
         let history = Streak {
-            cursors: (0..10_000)
-                .map(|i| (format!("launch-{i}"), Cursor::Legacy(i)))
+            launches: (0..10_000)
+                .map(|i| (format!("launch-{i}"), LaunchLog::default()))
                 .collect(),
             ..Default::default()
         };
@@ -1270,6 +1206,48 @@ mod tests {
             assert_eq!(accounts.len(), 8);
             assert!(accounts.iter().all(|a| a.selectable() == valid));
         }
+    }
+
+    #[test]
+    fn proxy_success_only_queues_a_reset_for_a_refused_key() {
+        const T: u64 = 1_800_000_000;
+        let _clock = test_clock::pin(T);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for name in ["alpha", "beta"] {
+            registry::add(root, "zai", name, "TEST_KEY", "fake-key", false).unwrap();
+        }
+        let success = |name, at_ms| {
+            observe_zai(root, name, None, ZaiResponse::Success { at_ms }, || {}).unwrap();
+        };
+        for i in 0..20 {
+            success("alpha", T * 1000 + i);
+        }
+        assert!(!state_exists(root), "healthy traffic created backoff state");
+
+        // The refusal is visible to the client, but still waiting for the pool lock.
+        let peer = MkdirLock::acquire(&lock_path(root, "zai")).unwrap();
+        Receipt {
+            account: "alpha".into(),
+            class: None,
+            response: ZaiResponse::Refusal {
+                at_ms: T * 1000 + 20,
+            },
+        }
+        .save(root, 1)
+        .unwrap();
+        STATE_READS.set(0);
+        for i in 21..41 {
+            success("beta", T * 1000 + i);
+            success("alpha", T * 1000 + i);
+        }
+        assert_eq!(STATE_READS.get(), 0, "success consulted the full marks store");
+        assert_eq!(deferred::ids(root).unwrap().len(), 2, "one refusal and its reset");
+        drop(peer);
+        read_marks(root, "zai").unwrap();
+        assert!(!needs_proxy_reset(root, "alpha", T * 1000 + 42).unwrap());
+        success("alpha", T * 1000 + 42);
+        assert!(deferred::ids(root).unwrap().is_empty());
     }
 
     #[test]
@@ -1417,7 +1395,7 @@ mod tests {
             assert_eq!(mark.resets_at, Some(T + 1800));
             assert!(!pending_path(root).exists());
             let accounts: Accounts = read_json(&state_path(root)).unwrap().unwrap();
-            assert_eq!(accounts["alpha"].failures, 1);
+            assert!(matches!(accounts["alpha"].recent.as_slice(), [HistoryEntry::Response { .. }]));
         }
     }
 
@@ -1486,21 +1464,22 @@ mod tests {
                 assert_eq!(mark.and_then(|m| m.resets_at), expected);
             }
             assert!(!pending_path(root).exists());
-            assert_eq!(read_state(root).unwrap().backoff["alpha"].failures, 1);
+            assert!(matches!(
+                read_state(root).unwrap().backoff["alpha"].recent.as_slice(),
+                [HistoryEntry::Response { .. }]
+            ));
         }
     }
 
     #[test]
-    fn restoring_an_older_sidecars_success_keeps_its_post_reset_count() {
-        // Four refusals after the last success, only the last two timestamped.
-        let mut streak: Streak = serde_json::from_value(serde_json::json!({
-            "failures": 4, "last_success_ms": 10_000, "prefix_failures": 2,
-            "recent_refusals_ms": [13_000, 14_000], "cursors": {},
-        }))
-        .unwrap();
-        streak.prune(16);
-        streak.insert(HistoryEntry::Legacy(9_000));
-        assert_eq!(streak.local_holds("alpha").0, 4);
+    fn stored_jitter_is_bounded_before_computing_a_deadline() {
+        for (stored, expected) in [(i32::MIN, 24), (i32::MAX, 36)] {
+            let raw = serde_json::json!({"Response": {
+                "at_ms": 1000, "class": null, "origin": null, "jitter": stored
+            }});
+            let entry: HistoryEntry = serde_json::from_value(raw).unwrap();
+            assert_eq!(entry.local_mark("alpha", 0).unwrap().resets_at, Some(1 + expected));
+        }
     }
 
     #[test]
@@ -1515,7 +1494,8 @@ mod tests {
         std::fs::write(queue.join(&corrupt), "{not json").unwrap();
         assert_eq!(deferred::ids(root).unwrap().len(), 1);
         assert!(read_marks(root, "zai").unwrap().is_empty());
-        deferred::recover(root).unwrap();
+        assert!(!queue.join(corrupt).exists());
+        assert!(queue.join("notes.txt").is_file());
     }
 
     #[test]
@@ -1593,7 +1573,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let started = std::time::Instant::now();
+        STATE_READS.set(0);
         let marks = read_marks(root, "zai").unwrap();
+        assert_eq!(STATE_READS.get(), 1);
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert_eq!(marks.len(), 1);
         assert_eq!(marks[0].name, "alpha");
@@ -1603,18 +1585,22 @@ mod tests {
 
     #[test]
     fn replay_positions_expire_with_the_history() {
-        let mut streak: Streak = serde_json::from_str(r#"{"failures":0,"cursors":{}}"#).unwrap();
+        let mut streak = Streak::default();
         const T: u64 = 1_800_000_000;
         for (id, at) in [("old", T - 2 * CURSOR_RETENTION_SECS), ("new", T)] {
-            let cursor = Cursor::Response {
-                line: 1,
-                end: 1,
-                at_ms: at * 1000,
-            };
-            streak.cursors.insert(id.into(), cursor);
+            let mut log = LaunchLog::default();
+            log.lines.insert(
+                1,
+                LogPosition {
+                    at_ms: at * 1000,
+                    end: Some(1),
+                    hold: None,
+                },
+            );
+            streak.launches.insert(id.into(), log);
         }
         streak.prune(T + 1);
-        assert_eq!(streak.cursors.keys().collect::<Vec<_>>(), ["new"]);
+        assert_eq!(streak.launches.keys().collect::<Vec<_>>(), ["new"]);
     }
 
     #[test]

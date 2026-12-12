@@ -1118,27 +1118,15 @@ fn zai_backoff_state_keeps_marks_file_a_bare_array() {
 }
 
 #[test]
-fn zai_success_only_migrates_the_combined_store_for_all_accounts() {
-    let _clock = bad_marks::test_clock::pin(T0);
+fn invalid_object_in_marks_store_withholds_keys_and_preserves_the_file() {
     let tmp = zai_workspace();
     let root = pool_root(tmp.path());
-    registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
     let marks = paths::provider_dir(&root, "zai").join(bad_marks::BAD_MARKS_FILE);
-    let streak = serde_json::json!({"failures": 1, "cursors": {}});
-    let combined = serde_json::json!({"marks": [], "backoff": {"alpha": streak, "beta": streak}});
-    std::fs::write(&marks, combined.to_string()).unwrap();
-    let success = zai_launch("success", "opencode", r#"{"type":"text","part":{"text":"OK"}}"#);
-    assert!(ingest_launch_log(tmp.path(), &success, "", Some(0)).is_none());
-    let legacy: Vec<BadMark> = serde_json::from_slice(&std::fs::read(marks).unwrap())
-        .expect("legacy reader requires a bare marks array");
-    assert!(legacy.is_empty());
-    let refusal =
-        zai_launch("next", "opencode", "Error: rate limit reached").replace("alpha", "beta");
-    let next = ingest_launch_log(tmp.path(), &refusal, "", Some(1))
-        .unwrap()
-        .mark
-        .unwrap();
-    assert!((T0 + 48..=T0 + 72).contains(&next.resets_at.unwrap()), "{next:?}");
+    let object = r#"{"marks":[],"backoff":{}}"#;
+    std::fs::write(&marks, object).unwrap();
+    assert!(bad_marks::read_marks(&root, "zai").is_err());
+    assert!(bad_marks::mark_bad(&root, "zai", "alpha", "hold", Some(30)).is_err());
+    assert_eq!(std::fs::read_to_string(marks).unwrap(), object);
 }
 
 #[test]
@@ -1758,33 +1746,6 @@ fn zai_short_provider_correction_replaces_only_its_own_provisional_deadline() {
         .unwrap()
         .mark
         .is_none());
-}
-
-#[test]
-fn zai_provider_correction_recognizes_a_provisional_mark_from_the_earlier_sidecar() {
-    let _clock = bad_marks::test_clock::pin(T0);
-    let tmp = zai_workspace();
-    let partial = zai_launch("legacy", "opencode", "Error: rate limit reached");
-    let ingest = |log: &str| {
-        ingest_launch_log(tmp.path(), log, "", Some(1))
-            .unwrap()
-            .mark
-            .unwrap()
-    };
-    let first = ingest(&partial);
-    assert!((T0 + 24..=T0 + 36).contains(&first.resets_at.unwrap()));
-
-    // The reviewed writer stored the rank, original jitter and cursor, without
-    // the independent mark or a count for the discarded prefix.
-    let path = pool_root(tmp.path()).join("zai/.bad_accounts.backoff.json");
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let streak = state["alpha"].as_object_mut().unwrap();
-    streak.remove("provisional").unwrap();
-    streak.remove("prefix_failures").unwrap();
-    std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
-
-    assert_eq!(ingest(&format!("{partial}Retry-After: 5")).resets_at, Some(T0 + 5));
 }
 
 #[test]
