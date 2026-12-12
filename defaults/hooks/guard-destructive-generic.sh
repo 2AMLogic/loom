@@ -2923,15 +2923,15 @@ function cwd_boundary_text(s,   C, n, i, c, nextc, q, sq, start, run) {
     ob_run(s, C, run, n + 1)
     return ob_done()
 }
-function subst_cont_flags(buf, flags,   SQ, DQ, BT, C, n, i, k, c, sp, st, dep, sdep, ctx, cmdpos, incom, word, wlen, wq, wid, wasg, pword, pwlen, pwq, pwid, pwasg, cs, cframe, cstate, cpstart, cpdep, cpesac, inpat) {
+function subst_cont_flags(buf, flags, write_cases,   SQ, DQ, BT, C, n, i, k, c, sp, st, dep, sdep, ctx, cmdpos, incom, word, wlen, wq, wid, wasg, pword, pwlen, pwq, pwid, pwasg, cs, cframe, cstate, cpstart, cpdep, cpesac, inpat, carm, arms) {
     if (index(buf, "\n") == 0) return
-    if (index(buf, "$(") == 0 && index(buf, "`") == 0) return
+    if (!write_cases && index(buf, "$(") == 0 && index(buf, "`") == 0) return
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BT = sprintf("%c", 96)
     n = split(buf, C, "")
     sp = 0
-    st[0] = "u"
+    st[0] = write_cases ? "c" : "u"
     dep[0] = 0
     cmdpos[0] = 1
     sdep = 0
@@ -2944,6 +2944,10 @@ function subst_cont_flags(buf, flags,   SQ, DQ, BT, C, n, i, k, c, sp, st, dep, 
         c = C[i]
         if (incom) {
             if (c == "\n") {
+                if (write_cases && sp == 0 && cs > 0 && cframe[cs] == 0) {
+                    if (qsplit_op[k] != "\n") write_case_syntax[k] = 1
+                    else if (cstate[cs] == "b") write_case_list[k] = carm[cs]
+                }
                 k++
                 if (sdep > 0) flags[k] = 1
                 if (qsplit_op[k - 1] == "\n" || qsplit_op[k - 1] == "quoted-newline") {
@@ -2979,12 +2983,18 @@ function subst_cont_flags(buf, flags,   SQ, DQ, BT, C, n, i, k, c, sp, st, dep, 
                             cs--
                         }
                     }
+                    if (write_cases && sp == 0 && cs > 0 && cframe[cs] == 0 && cstate[cs] == "b")
+                        write_case_list[k] = carm[cs]
                     if (cs > 0 && cframe[cs] == sp && cstate[cs] == "b" &&
                         qsplit_op[k] == ";" && i < n && C[i + 1] == "\n" &&
                         (qsplit_op[k + 1] == ";" || qsplit_op[k + 1] == "&")) {
                         cstate[cs] = "p"; cpstart[cs] = 1; cpdep[cs] = 0; cpesac[cs] = 1
                     }
                     cmdpos[sp] = 1
+                }
+                if (write_cases && sp == 0 && cs > 0 && cframe[cs] == 0) {
+                    if (!write_case_list[k] && cstate[cs] == "p") write_case_syntax[k] = 1
+                    if (cstate[cs] == "b") write_case_list[k] = carm[cs]
                 }
                 word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
             }
@@ -3113,6 +3123,14 @@ function subst_cont_flags(buf, flags,   SQ, DQ, BT, C, n, i, k, c, sp, st, dep, 
             i += 2; continue
         }
         if (ctx == "c") {
+            # An adjacent redirect can follow the closing reserved word.
+            if (write_cases && sp == 0 && cs > 0 && cframe[cs] == 0 &&
+                (c == "<" || c == ">") && !wq && wlen == 4 && word == "esac" &&
+                (inpat ? cpesac[cs] : cmdpos[sp])) {
+                cs--
+                inpat = 0
+                word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
+            }
             if (c == " " || c == "\t") {
                 if (wlen > 0 || wq) {
                     if (inpat) {
@@ -3146,6 +3164,7 @@ function subst_cont_flags(buf, flags,   SQ, DQ, BT, C, n, i, k, c, sp, st, dep, 
             }
             if (c == "(") {
                 if (inpat) {
+                    if (write_cases && sp == 0) { write_case_paren[i] = 1; write_case_parens[k] = 1 }
                     if (cpstart[cs]) { cpstart[cs] = 0; cpesac[cs] = 0 }
                     else { cpdep[cs]++; cpesac[cs] = 0 }
                 } else {
@@ -3161,10 +3180,18 @@ function subst_cont_flags(buf, flags,   SQ, DQ, BT, C, n, i, k, c, sp, st, dep, 
                         cs--
                         inpat = 0
                     } else if (cpdep[cs] > 0) {
+                        if (write_cases && sp == 0) { write_case_paren[i] = 1; write_case_parens[k] = 1 }
                         cpdep[cs]--
                         word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
                         i++; continue
                     } else {
+                        if (write_cases && sp == 0) {
+                            write_case_paren[i] = 1
+                            write_case_parens[k] = 1
+                            carm[cs] = ++arms
+                            write_case_entry[arms] = k
+                            write_case_body[k] = i + 1
+                        }
                         cstate[cs] = "b"; cmdpos[sp] = 1
                         word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
                         i++; continue
@@ -3175,7 +3202,7 @@ function subst_cont_flags(buf, flags,   SQ, DQ, BT, C, n, i, k, c, sp, st, dep, 
                 word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
                 if (dep[sp] > 0) {
                     dep[sp]--
-                } else {
+                } else if (sp > 0) {
                     while (cs > 0 && cframe[cs] == sp) cs--
                     sp--; sdep--
                     word = pword[sp]; wlen = pwlen[sp]; wq = pwq[sp]; wid = pwid[sp]; wasg = pwasg[sp]
@@ -3207,7 +3234,9 @@ function subst_cont_flags(buf, flags,   SQ, DQ, BT, C, n, i, k, c, sp, st, dep, 
 function cwd_qsplit(s, contseg, testseg, write_scope,   buf, n, a, i, p, words, first, kind, j, depth, endpos, chars, nch, op) {
     buf = qsplit(s, 0, 1, write_scope)
     nl_cont_flags(buf, contseg)
-    subst_cont_flags(buf, contseg)
+    # Reuse the case lexer to distinguish command lists from pattern
+    # punctuation. The write scan uses the resulting arm IDs as list scopes.
+    subst_cont_flags(buf, contseg, write_scope && index(buf, "case"))
     if (!index(s, "[[") && !index(s, "((")) return buf
     words = cwd_word_list_re()
     n = split(buf, a, "\n")
@@ -10521,12 +10550,62 @@ extract_rm_targets() {
     return "$_rm_rc"
 }
 
+# The callers keep pipeline_options local to each scan.
+_read_pipeline_options() {
+    pipeline_options=0
+    if [[ ":${BASHOPTS:-}:" == *:lastpipe:* ]]; then pipeline_options=1; fi
+    if [[ ":${SHELLOPTS:-}:" == *:monitor:* ]]; then pipeline_options=$((pipeline_options + 2)); fi
+}
+
+_PIPELINE_OPTIONS_AWK='
+# Bash runs the final foreground stage in this shell with lastpipe enabled
+# and job control disabled. Earlier stages always run in child shells.
+function pipeline_stage_is_child(op, pipe_rhs, options_at_entry) {
+    return op == "|" || (pipe_rhs && options_at_entry != 1)
+}
+# The sign sets or clears an option bit: 1 for lastpipe, 2 for monitor.
+function apply_pipeline_option(state, change) {
+    if (change == 1 || change == -1) return state - state % 2 + (change > 0)
+    if (change == 2 || change == -2) return state % 2 + 2 * (change > 0)
+    return state
+}
+# shopt consumes a list of names. Flags may be combined or separate.
+function shopt_change(first,   k, word, enable, disable, oflag, hit, names) {
+    for (k = first; k <= m; k++) {
+        word = strip_cd_quoting(toks[k])
+        if (word ~ /^[<>&0-9]*[<>]/) break
+        if (!names && word == "--") { names = 1; continue }
+        if (!names && word ~ /^-/) {
+            if (word !~ /^-[suqpo]+$/) return 0
+            if (word ~ /s/) enable = 1
+            if (word ~ /u/) disable = 1
+            if (word ~ /o/) oflag = 1
+        } else {
+            names = 1
+            if (word == "lastpipe") hit = 1
+        }
+    }
+    if (hit && !oflag && enable != disable) return enable ? 1 : -1
+    return 0
+}
+# set -m / +m and set -o monitor / +o monitor change job control.
+function monitor_change(first,   k, word, enable, change) {
+    for (k = first; k <= m; k++) {
+        word = strip_cd_quoting(toks[k])
+        if (word !~ /^[-+][abefhkmnptuvxBCEHPTo]+$/) break
+        enable = substr(word, 1, 1) == "-"
+        if (word ~ /m/) change = enable ? 2 : -2
+        if (word ~ /o/ && k < m && strip_cd_quoting(toks[k+1]) !~ /^[-+]/) {
+            if (strip_cd_quoting(toks[++k]) == "monitor") change = enable ? 2 : -2
+        }
+    }
+    return change + 0
+}
+'
+
 _extract_rm_targets_scan() {
-    # Bash runs a final pipeline stage in this shell with lastpipe on and
-    # job control off. The scan follows changes to both inherited settings.
-    local pipeline_options=0
-    [[ ":${BASHOPTS:-}:" == *:lastpipe:* ]] && pipeline_options=1
-    [[ ":${SHELLOPTS:-}:" == *:monitor:* ]] && pipeline_options=$((pipeline_options + 2))
+    local pipeline_options
+    _read_pipeline_options
     _extract_rm_targets_awk "$1" "$2" "$3" "${4:-0}" "$pipeline_options"
 }
 
@@ -10566,7 +10645,7 @@ _extract_rm_targets_awk() {
     # Same repair as resolve_primary_mutations() (#16475).
     printf '%s' "$1" | RM_BUILTIN_NAMES="$(compgen -b)" \
         _run_awk_prog -v mark="$2" -v startcwd="$3" -v startunres="${4:-0}" -v home="$HOME" \
-        -v initial_options="$5" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK"'
+        -v initial_options="$5" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_PIPELINE_OPTIONS_AWK"'
     BEGIN {
         scan_env = 0
         builtin_names = ENVIRON["RM_BUILTIN_NAMES"]
@@ -10685,38 +10764,6 @@ _extract_rm_targets_awk() {
             delete changed_name[env,pos]
         }
     }
-    # `shopt [-s|-u] [-q] [-p] name...` as a command of this shell: update the
-    # lastpipe state. The whole option list is consumed, flags may be combined
-    # or separate, and `-s` with `-u` together (a bash error) or `-o` changes
-    # nothing. The enclosing shell scope determines where the change survives.
-    # The sign sets or clears an option bit: 1 for lastpipe, 2 for monitor.
-    function shopt_change(   k, word, set, unset, oflag, hit) {
-        for (k = 2; k <= m; k++) {
-            word = strip_cd_quoting(toks[k])
-            if (word ~ /^-/) {
-                if (word ~ /s/) set = 1
-                if (word ~ /u/) unset = 1
-                if (word ~ /o/) oflag = 1
-            } else if (word ~ /^[<>&0-9]*[<>]/) break
-            else if (word == "lastpipe") hit = 1
-        }
-        if (hit && !oflag && set != unset) return set ? 1 : -1
-        return 0
-    }
-    # set -m / +m and set -o monitor / +o monitor change job control.
-    # Stop at positional arguments, including everything following --.
-    function monitor_change(   k, word, enable, change) {
-        for (k = 2; k <= m; k++) {
-            word = strip_cd_quoting(toks[k])
-            if (word !~ /^[-+][abefhkmnptuvxBCEHPTo]+$/) break
-            enable = substr(word, 1, 1) == "-"
-            if (word ~ /m/) change = enable ? 2 : -2
-            if (word ~ /o/ && k < m && strip_cd_quoting(toks[k+1]) !~ /^[-+]/) {
-                if (strip_cd_quoting(toks[++k]) == "monitor") change = enable ? 2 : -2
-            }
-        }
-        return change + 0
-    }
     function start_fn_list(env,   scope) {
         scope = scopes[env] + 0
         list_dir[env,scope] = cmd_dir[env,scope] = moved_dir[env]
@@ -10738,7 +10785,7 @@ _extract_rm_targets_awk() {
             }
         }
         entry = cmd_options[env,scope]
-        child = op == "|" || (pipe_rhs[env,scope] && entry != 1)
+        child = pipeline_stage_is_child(op, pipe_rhs[env,scope], entry)
         if (child) {
             restore_bindings(env, cmd_bind[env,scope])
             moved_dir[env] = cmd_dir[env,scope]
@@ -10817,8 +10864,7 @@ _extract_rm_targets_awk() {
         if (key != "") {
             result = run_fn(env, active_fn[key], (dir != "" ? dir : active_dir[key]), emit)
             if (result != "") moved_dir[env] = result
-        } else if (change == 1 || change == -1) options[env] = options[env] - options[env] % 2 + (change > 0)
-        else if (change == 2 || change == -2) options[env] = options[env] % 2 + 2 * (change > 0)
+        } else if (change) options[env] = apply_pipeline_option(options[env], change)
         else if (emit && dir != "" && (name in nested_name) && !index("\n" builtin_names "\n", "\n" name "\n"))
             replay_possible_helper(env, name, dir)
         else if (dir != "" && !keeps_cwd(name)) moved_dir[env] = UNRM "c"
@@ -11117,7 +11163,7 @@ _extract_rm_targets_awk() {
                     change = 0
                     if (!sudo && (wd == "set" || wd == "shopt")) {
                         rm_words(rm_command_text(seg))
-                        change = wd == "set" ? monitor_change() : shopt_change()
+                        change = wd == "set" ? monitor_change(2) : shopt_change(2)
                     }
                     # A sudo command cannot change the caller shell. Keep
                     # the operand check and isolate its binding/option effects.
@@ -12444,7 +12490,10 @@ extract_write_targets() {
 }
 
 _extract_write_targets_scan() {
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK"'
+    local pipeline_options
+    _read_pipeline_options
+    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -v initial_options="$pipeline_options" \
+        -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK""$_PIPELINE_OPTIONS_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -12484,18 +12533,68 @@ function cmd_word_index(k) {
     }
     return k
 }
-# Each group has its own command and AND-OR list. Their entry segments
-# identify the directory state to restore after a pipeline stage or job.
+# Each group and case arm owns its command and AND-OR list. Use a unique
+# group ID because consecutive groups can occupy the same nesting depth.
 function open_write_group(kind) {
     sw_depth++
     group_kind[sw_depth] = kind
-    group_start[sw_depth] = command_start[sw_depth] = list_start[sw_depth] = i
-    previous_op[sw_depth] = ""
+    group_start[sw_depth] = i
+    group_id[sw_depth] = ++group_count
 }
-function restore_write_dirs(entry) {
+function write_list_scope(depth, arm,   scope, entry) {
+    scope = group_id[depth] SUBSEP (arm + 0)
+    if (!(scope in list_start)) {
+        entry = group_start[depth]
+        if (arm && write_case_entry[arm] > entry) entry = write_case_entry[arm]
+        command_start[scope] = list_start[scope] = entry
+    }
+    return scope
+}
+function restore_write_state(entry) {
     curcwd = entry_cwd[entry]
     pd_top = entry_top[entry]
     pd_poisoned = entry_poisoned[entry]
+    pipeline_options = entry_options[entry]
+}
+# A conditional option change may leave either pipeline mode in effect.
+# Preserve only the state on which the child and parent paths agree.
+function merge_write_state(entry) {
+    if (curcwd != entry_cwd[entry]) curcwd = UNK
+    if (pd_top != entry_top[entry] || pd_poisoned != entry_poisoned[entry]) pd_poisoned = 1
+    if (pipeline_options != entry_options[entry]) pipeline_options = -1
+}
+function record_write_options(word_index, text,   verb, changed, candidate, depth, scope, conditional) {
+    if (pipeline_options < 0) return
+    verb = cmdword_static(toks[word_index])
+    if (verb != "shopt" && verb != "set") {
+        # This scan does not replay effectful commands behind control
+        # prefixes. If one changes either option, the later stage can run
+        # in either shell. A case label can precede the command on this line.
+        if (write_case_body[i] > segment_start)
+            text = substr(gsegs[i], write_case_body[i] - segment_start)
+        sub(/^[ \t]*((builtin|command|if|then|elif|else|while|until|do|time|!)[ \t]+)*/, "", text)
+        if (text ~ /^shopt[ \t]+.*[ \t]lastpipe([ \t);<>]|$)/ ||
+            text ~ /^set[ \t]+([-+][A-Za-z]*m|[-+][A-Za-z]*o[ \t]+monitor)([ \t);<>]|$)/)
+            pipeline_options = -1
+        return
+    }
+    changed = verb == "shopt" ? shopt_change(word_index + 1) : monitor_change(word_index + 1)
+    candidate = apply_pipeline_option(pipeline_options, changed)
+    if (candidate == pipeline_options) return
+    conditional = option_control_flow || write_case_list[i] || gsegs[i] ~ /[<>]/
+    for (depth = 0; depth <= sw_depth && !conditional; depth++) {
+        scope = write_list_scope(depth, 0)
+        conditional = previous_op[scope] == "&&" || previous_op[scope] == "||"
+    }
+    pipeline_options = conditional ? -1 : candidate
+}
+# A case pattern close is grammar, not a subshell close. Preserve offsets
+# while hiding only those parentheses from the group closer scan.
+function mask_case_parens(s, offset,   chars, count, k, out) {
+    count = split(s, chars, "")
+    for (k = 1; k <= count; k++)
+        out = out ((offset + k) in write_case_paren ? "_" : chars[k])
+    return out
 }
 # A redirect after a group closer opens at group entry. Index closers by
 # the number of tokens to their right, which survives command-prefix stripping.
@@ -12516,15 +12615,15 @@ function write_group_closers(s,   count, words, k, word, balance, before) {
 # Finish the previous segment here so early continues in the write scan
 # cannot skip a boundary. Close groups before consuming the separator that
 # follows them in the enclosing list.
-function write_boundary(k,   op) {
+function write_boundary(k,   op, scope, prev, entry, options_at_entry) {
     while (sw_pending > 0) {
-        if (group_kind[sw_depth] == "(") restore_write_dirs(group_start[sw_depth])
+        if (group_kind[sw_depth] == "(") restore_write_state(group_start[sw_depth])
         sw_depth--
         sw_pending--
     }
     # A split inside a quoted word, substitution or expression exposes text
     # for scanning without ending the enclosing command or list.
-    if (qsplit_nops != n - 1 || contseg[k + 1] || testseg[k] > k) return
+    if (qsplit_nops != n - 1 || contseg[k + 1] || testseg[k] > k || write_case_syntax[k]) return
     op = qsplit_op[k]
     # The lexer marks redirection punctuation even when it is attached to a
     # command word. The parallel mask excludes arithmetic and test operands.
@@ -12533,14 +12632,21 @@ function write_boundary(k,   op) {
         return
     }
     if (op == "&" && gsegs[k] == "" && qsplit_op[k - 1] == "|" && !redir_cut[k - 1]) return
+    scope = write_list_scope(sw_depth, write_case_list[k])
+    prev = previous_op[scope]
     if (op == "quoted-newline" ||
-        (op == "\n" && gsegs[k] ~ /^[ \t]*$/ && previous_op[sw_depth] ~ /^(\||&&|\|\|)$/)) return
+        (op == "\n" && gsegs[k] ~ /^[ \t]*$/ && prev ~ /^(\||&&|\|\|)$/)) return
 
-    if (op == "&") restore_write_dirs(list_start[sw_depth])
-    else if (op == "|" || previous_op[sw_depth] == "|") restore_write_dirs(command_start[sw_depth])
-    command_start[sw_depth] = k + 1
-    if (op ~ /^(;|&|\n)$/) list_start[sw_depth] = k + 1
-    previous_op[sw_depth] = op
+    entry = command_start[scope]
+    options_at_entry = entry_options[entry]
+    if (op == "&") restore_write_state(list_start[scope])
+    else if (pipeline_stage_is_child(op, prev == "|", options_at_entry)) {
+        if (op != "|" && options_at_entry < 0) merge_write_state(entry)
+        else restore_write_state(entry)
+    }
+    command_start[scope] = k + 1
+    if (op ~ /^(;|&|\n)$/) list_start[scope] = k + 1
+    previous_op[scope] = op
 }
 # emit_redirs(cwd) -- print one write target per REAL output redirection of
 # the segment tokenised in the globals toks[] / mtoks[] / m, resolved against
@@ -13089,7 +13195,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         SEP = sprintf("%c", 31)
         curcwd = startcwd
         sw_depth = 0; sw_pending = 0; pd_top = 0
-        command_start[0] = list_start[0] = 1
+        group_start[0] = 1
+        pipeline_options = initial_options + 0
         cmd_seen = 0                                 # #16942 command word read in the cut command
         pd_poisoned = 0; pd_form = ""                # #16955 counted popd / its shape
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
@@ -13179,8 +13286,11 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             segment_start = segment_end
             segment_end += origlen + 1
             sub(/^[ \t]+/, "", seg)
-            sub(/^sudo[ \t]+/, "", seg)
+            sudo_stripped = sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
+            if (!contseg[i] && !testseg[i] &&
+                seg ~ /^((if|then|elif|else|while|until|for|select|function)([ \t]|$)|[A-Za-z_][A-Za-z0-9_]*[ \t]*\(\))/)
+                option_control_flow = 1
 
             # Reset the command-word carry before any segment can continue.
             glue_cmd = cmd_seen; cmd_seen = 0
@@ -13199,6 +13309,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             entry_cwd[i] = curcwd
             entry_top[i] = pd_top
             entry_poisoned[i] = pd_poisoned
+            entry_options[i] = pipeline_options
 
             # Strip group openers to reach the command word. Parentheses run
             # in a child shell; braces share the current directory stack.
@@ -13229,8 +13340,12 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 emit_redirs(curcwd)
                 seg = substr(seg, _swo)
             }
-            if (!testseg[i] && sw_depth > 0 && seg ~ /[)}]/)
-                write_group_closers(substr(wsegs[i], origlen - length(seg) + 1))
+            if (!testseg[i] && sw_depth > 0 && seg ~ /[)}]/) {
+                group_text = substr(wsegs[i], origlen - length(seg) + 1)
+                if (write_case_parens[i])
+                    group_text = mask_case_parens(group_text, segment_start + origlen - length(seg))
+                write_group_closers(group_text)
+            }
             if (seg == "") continue
 
             # repo#600: classify the command position BEFORE the assignment
@@ -13335,6 +13450,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             cmd_seen = decl_stripped || (glued && glue_cmd) || (cwi <= m)
 
             stack_command = !contseg[i] && !testseg[i]
+            if (stack_command && !sudo_stripped && cwi <= m) record_write_options(cwi, mseg)
             is_pushd = stack_command && toks[cwi] == "pushd"
             # `popd` undoes the most recent `pushd` of THIS command (#12082) --
             # only the BARE builtin does. The words after it decide whether

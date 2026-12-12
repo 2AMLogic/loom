@@ -3021,7 +3021,26 @@ assert_deny "write-confinement (#16942): a brace stage returns to its main-check
 for _builtin16942 in cd pushd; do
     assert_allow "write-confinement (#16942): an inner background job preserves an earlier foreground $_builtin16942" \
         "$_builtin16942 \"$WT_LINKED_DIR\" && { true & wait; }; mkdir -p ." "$WT_REPO_LINKED"
+    assert_allow "write-confinement (#16942): a case-arm job preserves an earlier foreground $_builtin16942" \
+        "$_builtin16942 \"$WT_LINKED_DIR\" && case ready in ready) true & wait ;; esac; mkdir -p ." "$WT_REPO_LINKED"
+    assert_allow "write-confinement (#16942): a final foreground pipeline stage runs $_builtin16942 with lastpipe" \
+        "shopt -s lastpipe; : | $_builtin16942 \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
 done
+assert_allow "write-confinement (#16942): a nested case and alternative pattern preserve the earlier pushd" \
+    "pushd \"$WT_LINKED_DIR\" && case ready in
+        pending) : ;;
+        (pending|ready) case inner in inner) true & wait ;; esac ;;
+    esac; mkdir -p .; popd" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): a case pattern close leaves a surrounding subshell open" \
+    "( cd \"$WT_LINKED_DIR\" && case ready in ready) true & wait ;; esac; mkdir -p . )" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): lastpipe preserves a popd in the final brace stage" \
+    "pushd \"$WT_REPO_LINKED\"; shopt -s -q lastpipe; set -m; set +o monitor; : | { popd; }; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): a child cannot disable the parent pipeline setting" \
+    "shopt -s lastpipe; (shopt -u lastpipe); : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16942): job control keeps the lastpipe directory change in the child" \
+    "shopt -s lastpipe; set -o monitor; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16942): a background pipeline keeps the lastpipe directory change in the child" \
+    "shopt -s lastpipe; : | cd \"$WT_LINKED_DIR\" & wait; mkdir -p ." "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16942): nested jobs each restore their own cwd" \
     "pushd \"$WT_LINKED_DIR\" && { pushd \"$WT_REPO_LINKED\" & wait; mkdir -p .; } & wait" "$WT_REPO_LINKED"
 assert_deny "write-confinement (#16942): backgrounding the outer list restores the main-checkout cwd" \
