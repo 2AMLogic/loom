@@ -556,6 +556,9 @@ assert_ask_reason_matches "stash-scope (#17011): cd into worktree as a backgroun
 # asked before #17011.
 assert_allow "stash-scope (#17011): from the worktree cwd, cd into main root in a pipeline element then stash pop allows (the pop runs in the worktree)" \
     "cd $CD_ST_REPO | cat; git stash pop" "$CD_ST_WT_DIR"
+assert_ask_reason_matches "stash-scope (#17011): changing monitor through shopt leaves the stash checkout unresolved" \
+    "shopt -so monitor; true | cd $CD_ST_REPO; git stash pop" \
+    "checkout whose stash stack it touches is unknown" "$CD_ST_WT_DIR"
 
 # #5315: the SAME cd-tracking here now tilde/$HOME-expands its argument via
 # expand_cd_arg(). With HOME set to the main repo root, `cd ~/.loom/worktrees/

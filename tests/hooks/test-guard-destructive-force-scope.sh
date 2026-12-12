@@ -296,6 +296,9 @@ assert_ask "forceScope protected (#17011 control): with no cd at all the same re
 # was asked before #17011.
 assert_allow "forceScope protected (#17011): from the worktree cwd, cd into main root in a pipeline element then reset --hard own branch allows (the reset runs in the worktree)" \
     "cd $FORCE_CD_REPO | cat; git reset --hard HEAD~1" "$FORCE_CD_WT"
+assert_ask_reason_matches "forceScope protected (#17011): conditional lastpipe change leaves the branch unresolved" \
+    "if shopt -s lastpipe; then :; fi; true | cd $FORCE_CD_REPO; git reset --hard HEAD~1" \
+    "branch it acts on is unknown" "$FORCE_CD_WT"
 
 rm -rf "$FORCE_CD_REPO"
 

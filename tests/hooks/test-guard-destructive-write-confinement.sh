@@ -2910,10 +2910,37 @@ assert_deny "write-confinement (#17011): lastpipe on, but not the last element -
     "cd $X17011 | cat; echo x > rel.txt" "$WT_REPO"
 assert_deny "write-confinement (#17011): a shopt on the same line leaves the stage's shell unresolved -- shopt -u lastpipe; true | cd <dir>; echo > rel denies" \
     "shopt -u lastpipe; true | cd $X17011; echo x > rel.txt" "$WT_REPO"
-assert_deny "write-confinement (#17011): an unresolved pipeline popd leaves the pushd stack unknown -- pushd <dir> >/dev/null; shopt -s lastpipe; true | popd; popd; echo > rel denies" \
-    "pushd $X17011 >/dev/null; shopt -s lastpipe; true | popd; popd; echo x > rel.txt" "$WT_REPO"
-assert_deny "write-confinement (#17011): an unresolved pipeline pushd leaves the pushd stack unknown -- shopt -s lastpipe; true | pushd <dir> >/dev/null; popd; echo > rel denies" \
-    "shopt -s lastpipe; true | pushd $X17011 >/dev/null; popd; echo x > rel.txt" "$WT_REPO"
+# Start with a saved worktree entry. Only a pipeline builtin that may
+# change the saved stack makes a subsequent bare popd unresolved.
+assert_deny_reason_matches "write-confinement (#17011): uncertain popd invalidates a saved entry" \
+    "pushd $WT_REPO_LINKED; shopt -u lastpipe; true | popd; popd; echo x > rel.txt" \
+    "Unknown working directories fail closed" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17011): uncertain pushd invalidates a saved entry" \
+    "pushd $WT_REPO_LINKED; shopt -u lastpipe; true | pushd $WT_LINKED_DIR/src; popd; echo x > rel.txt" \
+    "Unknown working directories fail closed" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17011): bare popd recovers the saved worktree after an uncertain cd" \
+    "pushd $WT_REPO_LINKED; shopt -u lastpipe; true | cd $WT_LINKED_DIR/src; popd; echo x > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17011): uncertain popd -n preserves the current directory" \
+    "pushd $WT_LINKED_DIR/src; shopt -u lastpipe; true | popd -n; echo x > rel.txt" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17011): uncertain popd -n still invalidates the saved entry" \
+    "pushd $WT_LINKED_DIR/src; shopt -u lastpipe; true | popd -n; popd; echo x > rel.txt" \
+    "Unknown working directories fail closed" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17011): a conditional shopt can change which shell runs the final stage" \
+    "if shopt -u lastpipe; then :; fi; true | cd $WT_LINKED_DIR/src; echo x > rel.txt" \
+    "Unknown working directories fail closed" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17011): shopt can change job control through its set -o namespace" \
+    "shopt -so monitor; true | cd $WT_LINKED_DIR/src; echo x > rel.txt" \
+    "Unknown working directories fail closed" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17011): an expanded option name can select monitor" \
+    "set -o \"\$option\"; true | cd $WT_LINKED_DIR/src; echo x > rel.txt" \
+    "Unknown working directories fail closed" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17011): shopt queries preserve inherited lastpipe and monitor" \
+    "shopt -q lastpipe; shopt -po monitor; true | cd $WT_LINKED_DIR; echo x > rel.txt" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17011): a wrapped mutation still sees the option name following a redirection" \
+    "if true; then 'command' -p builtin -- shopt -ou 2>&1 monitor; fi; true | cd $WT_LINKED_DIR/src; echo x > rel.txt" \
+    "Unknown working directories fail closed" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17011): command lookup and positional arguments leave shell options alone" \
+    "command -v shopt; set -- -m; true | cd $WT_LINKED_DIR; echo x > rel.txt" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#17011 control): an unrelated set option leaves lastpipe resolved -- set -e; true | cd <dir>; echo > rel allows" \
     "set -e; true | cd $X17011; echo x > rel.txt" "$WT_REPO"
 assert_allow "write-confinement (#17011 control): quoted text spelling set does not unresolve the pipeline -- echo \"set complete\" | cd <dir>; echo > rel allows" \

@@ -2735,25 +2735,35 @@ function cmdword_static(tok,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C) {
     if (in_s || in_d) { CMDW_UNKNOWN = 1; return "" }
     return out
 }
-function cd_word_class(toks, m, start,   j, w, pre, cls) {
-    CDW_IDX = 0
-    pre = 0
+# Locate the command once for both cd and the pipeline-option builtins.
+# Keep its original spelling so only unquoted shell keywords act as prefixes.
+function cwd_command_word(toks, m, start, pos,   j, w, pre, literal, opt) {
     j = start
     while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) j++
     while (j <= m) {
         w = toks[j]
         while (substr(w, 1, 1) == "(") { w = substr(w, 2); pre = 1 }
         if (w == "") { j++; continue }
+        # builtin and command are ordinary command words even when quoted.
+        if (w ~ /[\\\047"]/) {
+            literal = cmdword_static(w)
+            if (literal == "builtin" || literal == "command") w = literal
+        }
         if (w == "!" || w == "{" || w == "if" || w == "then" || w == "elif" || \
             w == "else" || w == "do" || w == "while" || w == "until" || \
             w == "time" || w == "builtin" || w == "command") {
             pre = 1
             j++
             if (w == "time" && j <= m && toks[j] == "-p") j++
+            if (w == "time" && j <= m && toks[j] == "--") j++
+            if (w == "builtin" && j <= m && cmdword_static(toks[j]) == "--") j++
             if (w == "command") {
-                while (j <= m && toks[j] ~ /^-/) {
-                    if (toks[j] ~ /[vV]/) return ""
+                while (j <= m) {
+                    opt = cmdword_static(toks[j])
+                    if (opt !~ /^-/) break
+                    if (opt ~ /[vV]/) return ""
                     j++
+                    if (opt == "--") break
                 }
             }
             while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) j++
@@ -2762,14 +2772,26 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
         break
     }
     if (j > m) return ""
+    pos["index"] = j
+    pos["prefixed"] = pre
+    return w
+}
+function cwd_builtin_name(w) {
     # In a quoted word of literals and simple variables, a slash survives
-    # expansion wherever it occurs. The command word must then be a path.
-    if (index(w, "/") && w ~ /^"([^"$\\`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*"$/) return ""
-    cls = cmdword_static(w)
+    # expansion wherever it occurs. A path cannot name a shell builtin.
+    if (index(w, "/") && w ~ /^"([^"$\\`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*"$/) {
+        CMDW_UNKNOWN = 0
+        return ""
+    }
+    return cmdword_static(w)
+}
+function cd_word_class(toks, m, start,   pos, cls) {
+    CDW_IDX = 0
+    cls = cwd_builtin_name(cwd_command_word(toks, m, start, pos))
     if (CMDW_UNKNOWN) return "unknown"
     if (cls != "cd") return ""
-    if (pre) return "unknown"
-    CDW_IDX = j
+    if (pos["prefixed"]) return "unknown"
+    CDW_IDX = pos["index"]
     return "cd"
 }
 # skip_assign_words(s) -- byte offset of the first word of segment s that is
@@ -2901,6 +2923,7 @@ function cwd_boundary_text(s,   C, n, i, c, nextc, q, sq, start, run) {
 # Keep qsplit output and its operator table intact for the operation scanners.
 # Only the cwd trackers need to distinguish expression operands from commands.
 function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, j, depth, endpos, chars, nch, op) {
+    cwd_opts_checked = cwd_opts_uncertain = 0
     buf = qsplit(s, 0, 1)
     nl_cont_flags(buf, contseg)
     if (!index(s, "[[") && !index(s, "((")) return buf
@@ -3013,7 +3036,7 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
 # foreground pipeline runs in the writing shell, so `true | cd /tmp/x; echo >
 # f` moves it there. The trackers read the options the hook inherited
 # (pipeopts, from BASHOPTS / SHELLOPTS, as the rm-scope scan does); a line that
-# itself runs `shopt` or `set` ahead of such an element leaves the directory
+# may change either option with `shopt` or `set` ahead of it leaves the directory
 # UNRESOLVED instead. A group that opens in the command (`true | (cd /; pwd)`)
 # is the child shell itself: its own cd is tracked until the group closes. A
 # brace group as a pipeline element leaves the directory UNRESOLVED (not
@@ -3079,46 +3102,94 @@ function cwd_child_seg(i, segs, n, gopen,   f, l, k, e, op, j) {
 # inherited, pipeopts bit 1 = lastpipe, bit 2 = monitor); 2 = unresolved: an
 # earlier command of this line is a shopt / set that may change either option,
 # so the shell that runs the element cannot be established.
-function cwd_lastpipe(i, segs,   j) {
-    for (j = 1; j < i; j++)
-        if (cwd_pipeopt_seg(segs[j])) return 2
+function cwd_lastpipe(i, segs,   j, seg, op) {
+    # All three trackers visit segments in order. Inspect each earlier
+    # logical command once, including arguments after fd duplications.
+    while (!cwd_opts_uncertain && cwd_opts_checked < i - 1) {
+        j = ++cwd_opts_checked
+        seg = segs[j]
+        while (cwd_opts_checked < i - 1 && !cwd_boundary_real(cwd_opts_checked, segs)) {
+            op = qsplit_op[cwd_opts_checked]
+            seg = seg (op == "quoted-newline" ? "\n" : op) segs[++cwd_opts_checked]
+        }
+        if (!testseg[j] && !contseg[j]) cwd_opts_uncertain = cwd_pipeopt_seg(seg)
+    }
+    if (cwd_opts_uncertain) return 2
     return ((pipeopts + 0) == 1) ? 0 : 1
 }
-# cwd_pipeopt_seg(seg) -- 1 when the command of this segment is a `shopt` or
-# `set` that may change lastpipe or job control (monitor): `shopt` naming
-# lastpipe, or `set` with a flag cluster holding m, or -o / +o followed by
-# monitor. An unrelated `set -e`, or a quoted argument that only spells the
-# word, is 0.
-function cwd_pipeopt_seg(seg,   w, nw, k, cmd, word, a) {
-    nw = split(seg, w, /[ \t]+/)
-    k = 1
-    while (k <= nw && (w[k] == "" || w[k] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || w[k] == "builtin" || w[k] == "command")) k++
-    cmd = w[k]
+# Length of one shell word, preserving quoted and escaped pieces for
+# cmdword_static(). A redirect operator or an unquoted parenthesis ends it.
+function cwd_word_length(s) {
+    return match(s, /^([^[:space:]\\\047"\140<>()&;|]|\\.|"([^"\\]|\\.)*"|\047[^\047]*\047)+/) ? RLENGTH : 0
+}
+function cwd_redirect_length(s) {
+    return match(s, /^([0-9]*(<<<|<<-|<<|<>|>>|>\||[<>]&|[<>])|&>>?)/) ? RLENGTH : 0
+}
+# Collect the positional words of an option command. Redirections, even
+# between options, are shell syntax and never supply a builtin argument.
+function cwd_pipeopt_seg(seg,   w, nw, len, redirect, incomplete, raw, cmd, pos) {
+    seg = substr(seg, skip_assign_words(seg))
+    while (1) {
+        sub(/^[[:space:]]+/, "", seg)
+        if (seg == "" || seg ~ /^\)/) break
+        redirect = cwd_redirect_length(seg)
+        if (redirect) {
+            seg = substr(seg, redirect + 1)
+            sub(/^[[:space:]]+/, "", seg)
+        }
+        len = cwd_word_length(seg)
+        if (!redirect && match(seg, /^\(+/)) len = RLENGTH
+        if (!len) {
+            # The remaining words cannot be resolved literally.
+            incomplete = 1
+            break
+        }
+        if (!redirect) {
+            w[++nw] = substr(seg, 1, len)
+            if (cmd == "") {
+                raw = cwd_command_word(w, nw, 1, pos)
+                if (raw != "") {
+                    cmd = cwd_builtin_name(raw)
+                    if (CMDW_UNKNOWN) return 1
+                    if (cmd != "shopt" && cmd != "set") return 0
+                }
+            }
+        }
+        seg = substr(seg, len + 1)
+    }
+    return cwd_option_change(cmd, w, pos["index"], nw, incomplete)
+}
+# A possible mutation invalidates the inherited option snapshot. A query or
+# a positional parameter leaves it usable. Only shopt -o uses the set names.
+function cwd_option_change(cmd, w, k, nw, incomplete,   word, a, mutate, oflag, operands) {
     if (cmd == "shopt") {
         for (k++; k <= nw; k++) {
-            word = w[k]
-            gsub(/["\047\\]/, "", word)
-            if (word ~ /^[<>&0-9]*[<>]/) break
-            if (word == "lastpipe") return 1
+            word = cmdword_static(w[k])
+            if (CMDW_UNKNOWN) return !operands || mutate
+            if (!operands && word == "--") { operands = 1; continue }
+            if (!operands && word ~ /^-[pqosu]+$/) {
+                if (word ~ /[su]/) mutate = 1
+                if (word ~ /o/) oflag = 1
+                continue
+            }
+            operands = 1
+            if (mutate && word == (oflag ? "monitor" : "lastpipe")) return 1
         }
-        return 0
-    }
-    if (cmd == "set") {
+        return incomplete && (!operands || mutate)
+    } else if (cmd == "set") {
         for (k++; k <= nw; k++) {
-            word = w[k]
-            gsub(/["\047\\]/, "", word)
-            if (word !~ /^[-+][A-Za-z]+$/) break
+            word = cmdword_static(w[k])
+            if (CMDW_UNKNOWN) return 1
+            if (word !~ /^[-+][A-Za-z]+$/) return 0
             if (word ~ /m/) return 1
-            if (word ~ /o$/) {
-                a = w[k + 1]
-                gsub(/["\047\\]/, "", a)
-                if (a == "monitor") return 1
+            if (word ~ /o/ && k < nw) {
+                a = cmdword_static(w[k + 1])
+                if (CMDW_UNKNOWN || a == "monitor") return 1
                 if (a !~ /^[-+]/) k++
             }
         }
-        return 0
     }
-    return 0
+    return incomplete
 }
 # cd_seg_class(mseg) -- classify one segment (leading whitespace and sudo
 # already stripped; whitespace inside quotes masked by mask_ws() when the
@@ -12421,14 +12492,15 @@ function popd_dup_ok(op, raw,   value) {
 # and a redirect target named -n is never a builtin option. Counts and
 # unrecognized words leave the stack and cwd unknown. Filesystem and fd
 # availability at execution time are outside this syntax check (#16979).
-function popd_form(si, rest,   op, raw, value, nocd, endopts) {
+function popd_form(si, rest,   op, raw, value, nocd, endopts, len) {
     while (1) {
         sub(/^[ \t]+/, "", rest)
         if (rest == "") return nocd ? "nocd" : "cd"
         op = ""
-        if (match(rest, /^([0-9]*(<<<|<<-|<<|<>|>>|>\||[<>]&|[<>])|&>>?)/)) {
-            op = substr(rest, 1, RLENGTH)
-            rest = substr(rest, RLENGTH + 1)
+        len = cwd_redirect_length(rest)
+        if (len) {
+            op = substr(rest, 1, len)
+            rest = substr(rest, len + 1)
             # qsplit cuts >& and <& at the ampersand. Rejoin only when it
             # immediately follows the operator; a spaced & is a separator.
             if (rest == "" && op ~ /^[0-9]*[<>]$/ && qsplit_op[si] == "&" && si < n) {
@@ -12440,9 +12512,10 @@ function popd_form(si, rest,   op, raw, value, nocd, endopts) {
         # One shell word made up of literal, escaped, or quoted pieces.
         # Preserve quoting for cmdword_static; a metacharacter outside a
         # word either starts the next redirect or leaves the form unknown.
-        if (rest ~ /^#/ || !match(rest, /^([^[:space:]\\\047"\140<>()&;|]|\\.|"([^"\\]|\\.)*"|\047[^\047]*\047)+/)) return "other"
-        raw = substr(rest, 1, RLENGTH)
-        rest = substr(rest, RLENGTH + 1)
+        len = cwd_word_length(rest)
+        if (rest ~ /^#/ || !len) return "other"
+        raw = substr(rest, 1, len)
+        rest = substr(rest, len + 1)
         if (op != "") {
             if (op ~ /[<>]&$/ && !popd_dup_ok(op, raw)) return "other"
         } else {
@@ -12823,9 +12896,13 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 # the stack copy of a child shell; THIS shell keeps both its
                 # directory and its own stack.
                 _cs = cwd_child_seg(i, segs, n, sw_depth > 0 ? sw_open[sw_depth] : 0)
-                if (_cs == 2) { curcwd = UNK; pd_poisoned = 1; continue }   # lastpipe state unknown
-                if (_cs) continue
+                if (_cs == 1) continue
                 pd_form = popd_form(i, substr(seg, 5))
+                if (_cs == 2) {
+                    pd_poisoned = 1
+                    if (pd_form != "nocd") curcwd = UNK
+                    continue
+                }
                 if (pd_form == "nocd") {
                     # `popd -n` never changes directory, so the cwd tracked
                     # (or re-established by an absolute cd) stays valid even
@@ -12862,7 +12939,13 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 # the pushd stack stay with the child, so neither curcwd nor
                 # pd_stack moves here.
                 _cs = cwd_child_seg(i, segs, n, sw_depth > 0 ? sw_open[sw_depth] : 0)
-                if (_cs == 2) { curcwd = UNK; pd_poisoned = 1; continue }   # lastpipe state unknown
+                if (_cs == 2) {
+                    curcwd = UNK
+                    # cd updates only the current directory. A later popd
+                    # can still restore the entry saved before the pipeline.
+                    if (toks[1] == "pushd") pd_poisoned = 1
+                    continue
+                }
                 if (_cs) continue
                 if (toks[1] == "pushd") { pd_depth++; pd_stack[pd_depth] = curcwd; cdtok = toks[2] }
                 if (cdtok != "" && cdtok != "-") {
