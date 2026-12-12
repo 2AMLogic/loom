@@ -1096,8 +1096,11 @@ assert_deny "write-confinement (#16866): an escaped-quote assignment behind expo
     "export $_16866_ASSIGN > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 assert_deny "write-confinement (#16866): the same behind declare, appending to a main-checkout path, denies" \
     "declare $_16866_ASSIGN >> \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
-assert_deny "write-confinement (#16866): the same behind readonly denies" \
-    "readonly $_16866_ASSIGN > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16866): readonly names the redirected target in the denial" \
+    "readonly $_16866_ASSIGN > \"$WT_REPO_LINKED/evil.sh\"" \
+    "Bash-tool write to '[^']*/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): a declaration can redirect inside the worktree" \
+    'declare -r label=ready > status' "$WT_LINKED_DIR"
 # (2) TABS as the separators around the assignment word.
 _16866_TAB=$'\t'
 assert_deny "write-confinement (#16866): the escaped-quote assignment separated from the command by tabs -- cat > main-checkout path denies" \
@@ -3124,6 +3127,14 @@ assert_allow "write-confinement (#17015): closing the compound job restores the 
 
 assert_allow "write-confinement (#17015): a print-only function preserves the caller's pipeline mode" \
     "report() { printf '%s\\n' ready; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+for _report17015 in 'printf ready; return 0' 'test -n ready' '/usr/bin/printf ready' 'basename /ready'; do
+    assert_allow "write-confinement (#17015): reporting with $_report17015 preserves pipeline mode" \
+        "report() { $_report17015; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_deny "write-confinement (#17015): a reporting command resolved to a shell function can change pipeline mode" \
+    "report() { basename /ready; }; basename() { shopt -u lastpipe; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): command invokes the external reporter even with a function of the same name" \
+    "report() { command basename /ready; }; basename() { shopt -u lastpipe; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
 assert_deny "write-confinement (#17015): a caller-side printf function can change pipeline mode" \
     "report() { printf '%s\\n' ready; }; printf() { shopt -u lastpipe; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
 assert_allow "write-confinement (#17015): builtin output preserves pipeline mode across a printf shadow" \

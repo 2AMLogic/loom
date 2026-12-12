@@ -12503,7 +12503,8 @@ extract_write_targets() {
 _extract_write_targets_scan() {
     local pipeline_options
     _read_pipeline_options
-    printf '%s' "$1" | _run_awk_prog -v startcwd="$2" -v home="$HOME" -v initial_options="$pipeline_options" \
+    printf '%s' "$1" | WRITE_SHELL_WORDS="$(compgen -A keyword -b)" \
+        _run_awk_prog -v startcwd="$2" -v home="$HOME" -v initial_options="$pipeline_options" \
         -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK""$_PIPELINE_OPTIONS_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
@@ -12686,35 +12687,45 @@ function change_function_binding(verb, words, count, arg, conditional,   flags, 
             record_function_binding(locked ? "readonly" : "unset", name, 0)
     }
 }
-# A straight-line sequence of output and no-op builtins preserves pipeline
-# options. Remember its command names so that lookup uses the bindings at the
-# call site. Other bodies retain the conservative unknown-option result.
-function note_function_command(text,   id, syntax, words, dispatch, verb) {
+# Output and status builtins preserve pipeline options. External programs
+# run in a child process. The shell inventory rules out other builtins and
+# keywords, and an unparsed wrapper option cannot prove an executable name.
+function command_preserves_options(verb) {
+    if (verb ~ /^(:|true|false|test|\[|return|echo|printf|pwd)$/) return 1
+    return shell_words != "" && verb !~ /^-/ && verb ~ /^[[:alnum:]_.\/:+-]+$/ &&
+        !index(shell_words, "\n" verb "\n")
+}
+# Bash resolves the dispatch name at the call site. A function may shadow an
+# external program or a builtin, including the command/builtin wrapper itself.
+function note_function_command(text,   id, syntax, words, count, arg, dispatch, verb) {
     if (group_function[sw_depth] == "" || text ~ /^([ \t]*|}[ \t]*)$/) return
     id = group_id[sw_depth]
     if (group_opaque[id]) return
     syntax = cwd_boundary_text(text)
-    if (sudo_stripped || syntax == "\n" || syntax ~ /[(){}]/ || !write_option_words(text, words)) {
+    if (sudo_stripped || syntax == "\n" || syntax ~ /[(){}]/ || !(count = write_option_words(text, words))) {
         group_opaque[id] = 1
         return
     }
     dispatch = verb = cmdword_static(words[1])
-    if (verb == "command" || verb == "builtin") verb = cmdword_static(words[wrapped_verb_index(words, verb)])
-    if (verb !~ /^(:|true|false|echo|printf|pwd)$/) group_opaque[id] = 1
-    else if (!index(group_builtins[id], " " dispatch " "))
-        group_builtins[id] = group_builtins[id] " " dispatch " "
+    if (verb == "command" || verb == "builtin") {
+        arg = wrapped_verb_index(words, verb, count)
+        verb = arg <= count ? cmdword_static(words[arg]) : ""
+    }
+    if (!command_preserves_options(verb)) group_opaque[id] = 1
+    else if (!index(group_commands[id], " " dispatch " "))
+        group_commands[id] = group_commands[id] " " dispatch " "
 }
 function function_preserves_options(id,   words, count, k) {
     if (function_subshell[id]) return 1
     if (group_opaque[id]) return 0
-    count = split(group_builtins[id], words, " ")
+    count = split(group_commands[id], words, " ")
     for (k = 1; k <= count; k++) if (write_function_binding(words[k]) || binding_uncertain) return 0
     return 1
 }
-function wrapped_verb_index(words, wrapper,   arg) {
+function wrapped_verb_index(words, wrapper, count,   arg) {
     arg = 2
-    if (wrapper == "command" && words[arg] == "-p") arg++
-    if (words[arg] == "--") arg++
+    if (arg <= count && wrapper == "command" && words[arg] == "-p") arg++
+    if (arg <= count && words[arg] == "--") arg++
     return arg
 }
 # Each condition, branch and loop body starts a fresh list. Its closer
@@ -12764,13 +12775,14 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
     }
     return count
 }
-function record_write_command(word_index, declaration,   text, verb, changed, value, depth, scope, conditional, words, count, arg, binding, k, negated) {
-    verb = cmdword_static(toks[word_index])
+function record_write_command(word, text,   verb, changed, value, depth, scope, conditional, words, count, arg, binding, k, negated) {
     if (write_case_body[i] > segment_start) text = substr(wsegs[i], write_case_body[i] - segment_start)
-    else if (declaration != "") text = declaration
-    else if (verb ~ /^(shopt|set|unset|readonly|declare|typeset|eval|source|\.|builtin|command|if|then|elif|else|while|until|do|time|!)$/ ||
-        toks[word_index] ~ /[<>]/ || write_function_binding(verb)) text = substr(wseg, write_command_offset)
-    else return ""
+    else if (text == "") {
+        verb = cmdword_static(word)
+        if (verb !~ /^(shopt|set|unset|readonly|declare|typeset|eval|source|\.|builtin|command|if|then|elif|else|while|until|do|time|!)$/ &&
+            word !~ /[<>]/ && !write_function_binding(verb)) return ""
+        text = substr(wseg, write_command_offset)
+    }
 
     # Rejoin splits inside redirects so option and name operands stay in
     # the same simple command.
@@ -12783,11 +12795,13 @@ function record_write_command(word_index, declaration,   text, verb, changed, va
     }
     text = substr(text, skip_assign_words(text))
     count = write_option_words(text, words)
+    if (!count) return ""
     arg = 2
     verb = cmdword_static(words[1])
     binding = write_function_binding(verb)
     if (!binding && (verb == "builtin" || verb == "command")) {
-        arg = wrapped_verb_index(words, verb)
+        arg = wrapped_verb_index(words, verb, count)
+        if (arg > count) return ""
         verb = cmdword_static(words[arg++])
     }
     if (binding) {
@@ -13456,6 +13470,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         curcwd = startcwd
         control_depth = 0; sw_depth = 0; sw_pending = 0; pd_top = 0
         group_start[0] = 1
+        shell_words = ENVIRON["WRITE_SHELL_WORDS"]
+        if (shell_words != "") shell_words = "\n" shell_words "\n"
         write_lastpipe = initial_options % 2
         write_monitor = int(initial_options / 2)
         cmd_seen = 0                                 # #16942 command word read in the cut command
@@ -13655,11 +13671,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # still scanned for write idioms below (the `A=1 cmd …` env-var
             # prefix shape), so recognizing an assignment never causes a
             # command in the same segment to be skipped.
-            decl_stripped = 0
             declaration = ""
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
                 declaration = substr(wsegs[i], origlen - length(seg) + 1)
-                decl_stripped = 1   # #16942: the command word is the keyword; what follows are its operands
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
                 while (seg ~ /^-/) {
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
@@ -13728,19 +13742,22 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             if (m < 1) continue
             for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
             mm = split(mseg, mtoks, /[ \t]+/)
-            if (glued && glue_cmd) cwi = m + 1
             # A declaration keyword was stripped above (`export >/dev/null
             # popd`): the command word is the keyword, so a pushd / popd word
             # after it is an operand naming a variable, never a directory
             # change (#16942).
-            if (decl_stripped) cwi = m + 1
-            cmd_seen = decl_stripped || (glued && glue_cmd) || (cwi <= m)
+            cmd_seen = declaration != "" || (glued && glue_cmd)
+            command_word = ""
+            if (!cmd_seen && cwi <= m) {
+                command_word = toks[cwi]
+                cmd_seen = 1
+            }
 
             stack_command = !contseg[i] && !testseg[i]
             fn = ""
-            if (stack_command && !sudo_stripped && (cwi <= m || decl_stripped))
-                fn = record_write_command(cwi, declaration)
-            is_pushd = stack_command && fn != "pushd" && toks[cwi] == "pushd"
+            if (stack_command && !sudo_stripped && (command_word != "" || declaration != ""))
+                fn = record_write_command(command_word, declaration)
+            is_pushd = stack_command && fn != "pushd" && command_word == "pushd"
             # `popd` undoes the most recent `pushd` of THIS command (#12082) --
             # only the BARE builtin does. The words after it decide whether
             # bash changes directory at all (popd_form(), #16955): this arm
@@ -13750,7 +13767,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # pushd saved while it landed in d. The word is read at cwi, not
             # at toks[1]: it may stand behind a redirection or an assignment
             # (cmd_word_index() above, #16942).
-            if (stack_command && fn != "popd" && toks[cwi] == "popd") {
+            if (stack_command && fn != "popd" && command_word == "popd") {
                 emit_redirs(redirect_cwd)
                 pd_rest = ""
                 for (pk = cwi + 1; pk <= m; pk++) pd_rest = pd_rest " " toks[pk]
