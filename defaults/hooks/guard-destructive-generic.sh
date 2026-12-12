@@ -13334,6 +13334,20 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # LAST-operand destination of cp/mv (the #5369 displacement, through
             # `<>`). Kind 3 (a form bash rejects) names no file and is marked
             # for the same reason.
+            # An escaped separator stays inside its word for the directory
+            # tracking above (#17140), but the write scan keeps its
+            # conservative match: bash runs no second command after `a\;`,
+            # yet a write verb right behind one is still read as a command
+            # word, as the pre-split scan did. Directory state is already
+            # settled, so only the verb dispatch below sees the shifted words.
+            for (j = 1; j < m; j++) {
+                if (toks[j] ~ /\\[;&|]$/ && toks[j+1] ~ /^(tee|sed|cp|mv|mkdir)$/) {
+                    for (k = j + 1; k <= m; k++) { toks[k - j] = toks[k]; mtoks[k - j] = mtoks[k] }
+                    for (k = m - j + 1; k <= m; k++) { delete toks[k]; delete mtoks[k] }
+                    m -= j; mm = m
+                    break
+                }
+            }
             delete numfd_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
