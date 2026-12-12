@@ -163,6 +163,33 @@ _resync_settings_wiring() {
   return "$rc"
 }
 
+# _resync_replay_agents_hooks <release-tree> <write-root> <dry-run>
+# Run the extracted installer function against a scratch directory or fixture.
+_resync_replay_agents_hooks() (
+  local fn N_FAILED=0
+  fn="$(awk '/^ensure_agents_hooks_json\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$1/defaults/scripts/resync-installed.sh")" || exit 1
+  [[ -n "$fn" ]] || exit 1
+  eval "$fn" || exit 1
+  declare -F ensure_agents_hooks_json >/dev/null 2>&1 || exit 1
+  is_ignored() { return 1; }
+  symlink_ancestor_under_write_root() { return 1; }
+  note() { printf '%s\n' "$*"; }
+  warn() { printf '%s\n' "$*" >&2; }
+  err() { printf '%s\n' "$*" >&2; }
+  record_failure() { N_FAILED=$((N_FAILED + 1)); }
+  cleanup_staged_tmp() {
+    if [[ -n "$STAGED_TMP" && -e "$STAGED_TMP" ]]; then
+      rm -f "$STAGED_TMP" 2>/dev/null
+    fi
+    STAGED_TMP=""
+  }
+  WRITE_ROOT="$2" DEFAULTS_DIR="$1/defaults" DRY_RUN="$3" GREEN="" NC="" \
+    N_UPDATED=0 N_UNCHANGED=0 STAGED_TMP="" ensure_agents_hooks_json || exit 1
+  # Cleanup can return success after a failed write. Check the count the
+  # installer records before trusting any output left in the directory.
+  (( N_FAILED == 0 ))
+)
+
 # _resync_agents_hooks_wiring <release-tree> <pr-head-checkout> <diff-base-commit> <status>
 # -- succeed only when .agents/hooks.json in the checkout is exactly what the
 # RELEASE's installer writes into the diff base's copy (#17377). Like
@@ -174,19 +201,18 @@ _resync_settings_wiring() {
 # The head's .loom/hooks/guard-agy-bridge.sh must be a regular, non-symlink
 # file matching the release's defaults/hooks/guard-agy-bridge.sh byte for byte,
 # and .agents/ and .agents/hooks.json must not be symlinks. Nothing from the
-# checkout is executed and every write lands under the scratch directory. Any
-# read, parse or provenance failure fails: the caller reads that as dirty.
+# checkout is executed and every write lands under the scratch directory.
+# Any read, parse, write or provenance failure makes the diff dirty.
 _resync_agents_hooks_wiring() {
-  local rel root base st inst rel_bridge head head_bridge scratch fn rc=1
+  local rel root base st rel_bridge head head_bridge scratch rc=1
   rel="$(cd "${1:-}" 2>/dev/null && pwd)" && root="$(cd "${2:-}" 2>/dev/null && pwd)" || return 1
   base="${3:-}"; st="${4:-}"
   [[ "$base" =~ ^[0-9a-f]{40,64}$ ]] || return 1             # a full commit id, never an option or a ref
   [[ "$st" == added || "$st" == modified ]] || return 1
-  inst="$rel/defaults/scripts/resync-installed.sh"
   rel_bridge="$rel/defaults/hooks/guard-agy-bridge.sh"
   head="$root/.agents/hooks.json"
   head_bridge="$root/.loom/hooks/guard-agy-bridge.sh"
-  [[ -f "$inst" && -f "$rel_bridge" ]] || return 1
+  [[ -f "$rel_bridge" ]] || return 1
   [[ -f "$head" && ! -L "$head" && ! -L "$root/.agents" ]] || return 1
   [[ -f "$head_bridge" && ! -L "$head_bridge" && ! -L "$root/.loom" && ! -L "$root/.loom/hooks" ]] || return 1
   cmp -s "$head_bridge" "$rel_bridge" || return 1
@@ -204,15 +230,7 @@ _resync_agents_hooks_wiring() {
       jq -e 'type == "object"' .agents/hooks.json >/dev/null 2>&1 || exit 1
     fi
     export HOME="$scratch" TMPDIR="$scratch"
-    WRITE_ROOT="$scratch" DRY_RUN=0 GREEN="" NC=""
-    is_ignored() { return 1; }
-    note() { :; }
-    warn() { :; }
-    fn="$(awk '/^ensure_agents_hooks_json\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$inst")"
-    [[ -n "$fn" ]] || exit 1
-    eval "$fn" || exit 1
-    declare -F ensure_agents_hooks_json >/dev/null 2>&1 || exit 1
-    ensure_agents_hooks_json >/dev/null 2>&1 || exit 1
+    _resync_replay_agents_hooks "$rel" "$scratch" 0 >/dev/null 2>&1 || exit 1
     [[ -f .agents/hooks.json ]] || exit 1
     [[ "$(jq -cS . .agents/hooks.json)" == "$(jq -cS . "$head")" ]]
   ); then rc=0; fi

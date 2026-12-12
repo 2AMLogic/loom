@@ -466,16 +466,6 @@ else
     printf '#!/usr/bin/env bash\n# guard-agy-bridge.sh as released\n' > "$REL_AH/defaults/hooks/guard-agy-bridge.sh"
     chmod +x "$REL_AH/defaults/hooks/guard-agy-bridge.sh"
 
-    # Extract ensure_agents_hooks_json from the release fixture to drive real installer behavior.
-    AH_FN="$(awk '/^ensure_agents_hooks_json\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$REL_AH/defaults/scripts/resync-installed.sh")"
-    run_ah() (
-        is_ignored() { return 1; }
-        note() { printf '%s\n' "$*"; }
-        warn() { printf 'WARN: %s\n' "$*"; }
-        eval "$AH_FN"
-        WRITE_ROOT="$1" DRY_RUN="${2:-0}" GREEN="" NC="" ensure_agents_hooks_json
-    )
-
     # Case 1: First-time add (absent at base, created by installer)
     AH_ADD="$WORKDIR/ah-add"
     mkdir -p "$AH_ADD/.loom/hooks"
@@ -485,11 +475,11 @@ else
     git -C "$AH_ADD" commit -qm "base" >/dev/null 2>&1
     AH_ADD_BASE="$(git -C "$AH_ADD" rev-parse HEAD)"
     cp -p "$REL_AH/defaults/hooks/guard-agy-bridge.sh" "$AH_ADD/.loom/hooks/guard-agy-bridge.sh"
-    run_ah "$AH_ADD" 0 >/dev/null
+    _resync_replay_agents_hooks "$REL_AH" "$AH_ADD" 0 >/dev/null
     git -C "$AH_ADD" add -A >/dev/null 2>&1
     git -C "$AH_ADD" commit -qm "chore: resync installed Loom surfaces" >/dev/null 2>&1
 
-    assert_eq "" "$(run_ah "$AH_ADD" 1)" "fixture: already-wired installer dry-run is a no-op after first-time add"
+    assert_eq "" "$(_resync_replay_agents_hooks "$REL_AH" "$AH_ADD" 1)" "fixture: already-wired installer dry-run is a no-op after first-time add"
     BEFORE="$(git -C "$AH_ADD" status --short; find "$AH_ADD" -path "$AH_ADD/.git" -prune -o -type f -exec cksum {} + | sort)"
     OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_ADD" "$AH_ADD_BASE")"
     assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "first-time add of .agents/hooks.json -> MANAGED"
@@ -521,11 +511,11 @@ JSON
     git -C "$AH_MOD" commit -qm "base" >/dev/null 2>&1
     AH_MOD_BASE="$(git -C "$AH_MOD" rev-parse HEAD)"
     cp -p "$REL_AH/defaults/hooks/guard-agy-bridge.sh" "$AH_MOD/.loom/hooks/guard-agy-bridge.sh"
-    run_ah "$AH_MOD" 0 >/dev/null
+    _resync_replay_agents_hooks "$REL_AH" "$AH_MOD" 0 >/dev/null
     git -C "$AH_MOD" add -A >/dev/null 2>&1
     git -C "$AH_MOD" commit -qm "chore: resync installed Loom surfaces" >/dev/null 2>&1
 
-    assert_eq "" "$(run_ah "$AH_MOD" 1)" "fixture: already-wired installer dry-run is a no-op after merge"
+    assert_eq "" "$(_resync_replay_agents_hooks "$REL_AH" "$AH_MOD" 1)" "fixture: already-wired installer dry-run is a no-op after merge"
     OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_MOD" "$AH_MOD_BASE")"
     assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "merge preserving sibling bundle -> MANAGED"
     assert_eq clean "$(last "$OUT")" "merge preserving sibling bundle as sole diff row -> clean"
@@ -536,6 +526,30 @@ JSON
     OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-mod-keys" "$AH_MOD_BASE")"
     assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "agents/hooks.json: key order is not a difference"
     assert_eq clean "$(last "$OUT")" "agents/hooks.json: key order stays clean"
+
+    # Simulate a failed copy over an existing file, even when run as root.
+    # The PR head simply reformats the base, so comparing after a failed
+    # replay would accept the old JSON without the required bundle.
+    AH_REFORMAT="$WORKDIR/ah-mod-reformatted"
+    cp -a "$AH_MOD" "$AH_REFORMAT"
+    git -C "$AH_MOD" show "$AH_MOD_BASE:.agents/hooks.json" | jq -c . > "$AH_REFORMAT/.agents/hooks.json"
+    with_failed_hooks_copy() (
+        cp() {
+            [[ "${2:-}" != */.agents/hooks.json ]] || return 1
+            command cp "$@"
+        }
+        "$@"
+    )
+    AH_BEFORE="$(<"$AH_REFORMAT/.agents/hooks.json")"
+    AH_COPY_RC=0
+    AH_COPY_OUT="$(with_failed_hooks_copy _resync_replay_agents_hooks "$REL_AH" "$AH_REFORMAT" 0 2>&1)" || AH_COPY_RC=$?
+    assert_contains "$AH_COPY_OUT" "failed to update .agents/hooks.json" "fixture: installer reached the failing copy"
+    assert_eq 1 "$AH_COPY_RC" "fixture: a failed copy makes replay fail"
+    assert_eq "$AH_BEFORE" "$(<"$AH_REFORMAT/.agents/hooks.json")" "fixture: the failed copy leaves the original JSON"
+    assert_eq "" "$(find "$AH_REFORMAT/.agents" -name '.hooks.json.*' -print)" "fixture: the failed copy cleans up the staged file"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | with_failed_hooks_copy resync_pr_scope "$REL_AH" "$AH_REFORMAT" "$AH_MOD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "failed installer copy -> OFF_SURFACE even when base and head JSON match"
+    assert_eq dirty "$(last "$OUT")" "failed installer copy -> dirty"
 
     # Status 'added' when path already exists at diff base -> OFF_SURFACE & dirty
     OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_MOD" "$AH_MOD_BASE")"
