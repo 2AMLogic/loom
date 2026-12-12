@@ -498,6 +498,13 @@ pub(crate) enum ScriptPortCommand {
     /// `contract` script's name, so it lives here, not in the script.
     RamScopeLimit(super::ram_scope_limit::RamScopeLimitArgs),
 
+    /// Resolve the per-agent systemd TasksMax from LOOM_SWEEP_TASKS_MAX.
+    TasksScopeLimit {
+        /// Check that the user manager accepts TasksMax before returning it.
+        #[arg(long)]
+        probe: bool,
+    },
+
     /// Refuse content carrying a credential shape — a Claude OAuth/API key,
     /// GitHub/Tailscale/Slack token, AWS key id, private key — whatever its
     /// path (#9133). Backs the `guard-loom-workflow.sh` commit/push check,
@@ -690,6 +697,9 @@ impl ScriptPortCommand {
             ScriptPortCommand::ChampionHold(cmd) => cmd.run(),
             ScriptPortCommand::CheckPointsMarker(args) => args.run(),
             ScriptPortCommand::RamScopeLimit(args) => args.run(),
+            ScriptPortCommand::TasksScopeLimit { probe } => {
+                super::ram_scope_limit::run_tasks(probe)
+            }
             ScriptPortCommand::SecretScan(args) => args.run(),
             ScriptPortCommand::NotifyClearedBlockers(args) => {
                 args.run_gated(crate::tools_mode::Entry::Daemon)

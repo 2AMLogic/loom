@@ -186,7 +186,7 @@ impl SweepRegistry {
                 None
             };
         let resolved =
-            blocking(|| Self::resolve_step_launch(&config, role, &kind, escalation.as_ref()));
+            blocking(|| Self::resolve_step_launch(&config, request, escalation.as_ref()));
         lap(&mut timings.resolve);
         let launch = match resolved {
             Ok(launch) => launch,
@@ -200,9 +200,6 @@ impl SweepRegistry {
                 return Err(refuse(refusal));
             }
         };
-        if let Some(refusal) = super::excluded_runtime_refusal(request, &launch) {
-            return Err(refuse(refusal));
-        }
         // A Judge step whose head's CI still runs is refused here (#15972):
         // after the launch admission (a busy seat makes no forge call), before
         // any lock, claim or session.

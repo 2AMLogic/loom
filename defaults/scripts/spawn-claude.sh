@@ -469,12 +469,15 @@ if [[ "${LOOM_SWEEP_CPU_QUOTA:-1}" != "0" ]]; then
     fi
 
     if command -v is_linux_systemd >/dev/null 2>&1 && is_linux_systemd; then
-        # OOMPolicy=continue (issue #11076): the systemd default (stop) tears
-        # down the WHOLE scope when the kernel OOM-kills any one child (a
-        # `git`/`rustc`), SIGTERMing the claude CLI; the resilient wrapper then
-        # retries while the daemon has already released the sweep as dead. With
-        # `continue` only the offending command fails and the agent can react.
-        _cpu_quota_props=(-p "CPUQuota=${_cpu_quota_pct}%" -p "OOMPolicy=continue")
+        # OOMPolicy (issues #11076, #17367): default to `continue` when no
+        # MemoryMax is applied (so an OOM-killed child does not SIGTERM the
+        # claude CLI under systemd's default `stop`). When MemoryMax IS applied
+        # and systemd accepts `OOMPolicy=kill` (which sets cgroup v2
+        # `memory.oom.group=1`), upgrade to `kill` so a memcg OOM event
+        # terminates the entire agent scope atomically instead of picking off
+        # leaf children indefinitely while a fork tree stays alive.
+        _oom_policy="continue"
+        _mem_max_applied=""
         # MemoryMax sized by `loom-daemon ram-scope-limit` (issues #11094, #16271):
         # an over-budget build fails inside its own cgroup rather than the
         # kernel's global OOM killer choosing a victim. The policy and the
@@ -485,25 +488,44 @@ if [[ "${LOOM_SWEEP_CPU_QUOTA:-1}" != "0" ]]; then
         # requires-daemon: ram-scope-limit optional   #11094 — any non-0/3 exit (incl. an older binary's unknown-subcommand error) means the scope runs with no MemoryMax, exactly the pre-#11094 behaviour.
         # shellcheck source=lib/locate-daemon-bin.sh
         source "${_script_dir}/lib/locate-daemon-bin.sh"
-        _mem_bin="$(loom_locate_daemon_bin "$WORKSPACE" 2>/dev/null || true)"
+        _scope_bin="$(loom_locate_daemon_bin "$WORKSPACE" 2>/dev/null || true)"
         _mem_rc=0
-        _mem_max_mb="$([[ -n "$_mem_bin" ]] && "$_mem_bin" ram-scope-limit --workspace "$WORKSPACE" --probe)" || _mem_rc=$?
+        _mem_max_mb="$([[ -n "$_scope_bin" ]] && "$_scope_bin" ram-scope-limit --workspace "$WORKSPACE" --probe)" || _mem_rc=$?
         case "$_mem_rc:$_mem_max_mb" in
-            0:[0-9]*) _cpu_quota_props+=(-p "MemoryMax=${_mem_max_mb}M")
+            0:[0-9]*) _mem_max_applied="$_mem_max_mb"
                 log_info "spawn-claude: scope MemoryMax=${_mem_max_mb}M (autonomous.agentMemoryMax=off or LOOM_SWEEP_MEMORY_MAX=0 disables; issue #11094)" ;;
             3:[0-9]*) log_warn "spawn-claude: MemoryMax=${_mem_max_mb}M rejected by systemd (memory controller not delegated?); scope runs without a memory limit (issue #11094)" ;;
         esac
+        if [[ -n "$_mem_max_applied" ]]; then
+            if systemd-run --user --scope --quiet -p "OOMPolicy=kill" -- true >/dev/null 2>&1; then
+                _oom_policy="kill"
+                log_info "spawn-claude: scope OOMPolicy=kill (memory.oom.group=1; whole-scope atomic OOM kill alongside MemoryMax; issue #17367)"
+            else
+                log_warn "spawn-claude: systemd rejected OOMPolicy=kill; falling back to OOMPolicy=continue (issue #17367)"
+            fi
+        fi
+        _cpu_quota_props=(-p "CPUQuota=${_cpu_quota_pct}%" -p "OOMPolicy=${_oom_policy}")
+        if [[ -n "$_mem_max_applied" ]]; then
+            _cpu_quota_props+=(-p "MemoryMax=${_mem_max_applied}M")
+        fi
         # MemorySwapMax=0 (#16271): a scope that runs into its MemoryMax must
         # be killed, not swapped out — on a host with swap an unbounded scope
         # would otherwise push everyone else's pages into swap first. Probed on
         # its own: both quota probes below share this props array, so an
         # unprobed property a host rejects (cgroup v1 without swap accounting,
         # a memory controller that is not delegated) would fail BOTH probes and
-        # cost that host its CPUQuota and OOMPolicy=continue as well.
+        # cost that host its CPUQuota and OOMPolicy as well.
         if systemd-run --user --scope --quiet -p "MemorySwapMax=0" -- true >/dev/null 2>&1; then
             _cpu_quota_props+=(-p "MemorySwapMax=0")
         else
             log_warn "spawn-claude: systemd rejected MemorySwapMax=0 (no swap accounting, or the memory controller is not delegated); the scope may use swap (issue #16271)"
+        fi
+        # requires-daemon: tasks-scope-limit optional   #17367 — an older binary omits TasksMax.
+        # The daemon sizes and probes TasksMax independently of the memory controller.
+        if [[ -n "$_scope_bin" ]] && _tasks_max="$("$_scope_bin" tasks-scope-limit --probe)" \
+            && [[ "$_tasks_max" =~ ^[1-9][0-9]*$ ]]; then
+            _cpu_quota_props+=(-p "TasksMax=${_tasks_max}")
+            log_info "spawn-claude: scope TasksMax=${_tasks_max} (issue #17367)"
         fi
         # oom_score_adj (#16271): the kernel's OOM killer adds it to a
         # process's badness, so the higher a process's value the sooner it
