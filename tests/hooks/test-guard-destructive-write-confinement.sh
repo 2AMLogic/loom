@@ -3016,6 +3016,16 @@ assert_allow "write-confinement (#16942): the brace stage opens its output file 
 assert_deny "write-confinement (#16942): a brace stage returns to its main-checkout parent" \
     "true | { true && pushd \"$WT_LINKED_DIR\" >/dev/null; }; mkdir -p ." "$WT_REPO_LINKED"
 
+# Redirection operators delimit words even with no intervening whitespace.
+for _redirect17015 in '</dev/null> /dev/null' '< /dev/null>/dev/null' \
+    '</dev/null>/dev/null 3</dev/null' '2>&1>/dev/null' '<<< "label<with space">/dev/null' \
+    '<<< label\<>/dev/null'; do
+    assert_allow "write-confinement (#17015): adjacent leading redirects preserve pushd ($_redirect17015)" \
+        "$_redirect17015 pushd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+    assert_allow "write-confinement (#17015): adjacent leading redirects preserve popd ($_redirect17015)" \
+        "pushd \"$WT_REPO_LINKED\" >/dev/null; $_redirect17015 popd; mkdir -p ." "$WT_LINKED_DIR"
+done
+
 # Each group starts its own AND-OR list. A terminator inside the braces
 # backgrounds that list, while a terminator after the braces belongs outside.
 for _builtin16942 in cd pushd; do
@@ -3050,6 +3060,21 @@ for _closed16942 in 'if true; then :; fi' 'for item in one; do if true; then :; 
 done
 assert_deny "write-confinement (#17015): closing the inner if keeps the outer option change conditional" \
     "if false; then if true; then :; fi; shopt -s lastpipe; fi; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+
+assert_allow "write-confinement (#17015): a lastpipe assignment after an unused function takes effect" \
+    "greet() { :; }; shopt -s lastpipe; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): an unused function does not change the caller's lastpipe setting" \
+    "shopt -s lastpipe; function greet { shopt -u lastpipe; }; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a definition in a subshell stays in that shell" \
+    "shopt -s lastpipe; ( printf() { shopt -u lastpipe; }; : ); printf '%s' ready; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a later assignment makes a conditional lastpipe change irrelevant" \
+    "if false; then shopt -s lastpipe; fi; shopt -s lastpipe; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): querying lastpipe in a conditional preserves the setting" \
+    "shopt -s lastpipe; if true; then shopt -q lastpipe; fi; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): resetting monitor preserves a known lastpipe setting" \
+    "shopt -s lastpipe; false && set -m; set +m; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a called function can change the caller's pipeline options" \
+    "reset_pipeline() { shopt -u lastpipe; }; shopt -s lastpipe; reset_pipeline; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
 
 # Following descriptor duplication, a relative redirect still uses the
 # command entry directory. A deny naming the full path checks both fields.
