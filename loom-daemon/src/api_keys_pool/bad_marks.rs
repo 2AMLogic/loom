@@ -310,14 +310,15 @@ fn lock_path(root: &Path, provider: &str) -> PathBuf {
 mod backoff;
 #[cfg(test)]
 pub(crate) use backoff::observe_zai;
+pub(crate) use backoff::ZaiResponse;
 pub(super) use backoff::{
-    apply_proxy_response, replay_responses, selection_marks, AppliedResponse,
+    apply_proxy_response, prepare_proxy_response, replay_responses, selection_marks,
+    AppliedResponse, PreparedResponse,
 };
 pub(super) use backoff::{
     stage_launch_responses, try_observe_zai_launch, LaunchSource, RefusalObservation,
     ZaiObservation,
 };
-pub(crate) use backoff::{stage_proxy_response, ZaiResponse};
 #[cfg(test)]
 pub(in crate::api_keys_pool) use store::BACKOFF_FILE;
 

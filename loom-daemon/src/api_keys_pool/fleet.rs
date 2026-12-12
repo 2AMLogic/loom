@@ -224,8 +224,7 @@ impl Site {
     }
 }
 
-/// The captain's live observations, as one host read them (#16596): one record
-/// per scope, the fleet's latest.
+/// The captain's live observations, as one host read them (#16596).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub observations: Vec<ReportedObservation>,
@@ -437,15 +436,15 @@ fn finish<T>(
     }
 }
 
-/// Tell the fleet about `mark`, an automatic mark this host has just written
-/// for `provider` (#16597). A no-op unless the pool is fleet-shared and this
-/// host has a captain.
+/// Tell the fleet about locally committed automatic refusal evidence for
+/// `provider` (#16597). A no-op unless the pool is fleet-shared and this host
+/// has a captain.
 ///
 /// The observation is the mark's own — scope, deadline and the instant its
 /// answer was seen — so the captain orders it by evidence, not arrival
-/// (#16596). Only a written mark is published: one an active mark already
-/// covered was published when it was written. A failed publication changes
-/// nothing else: the mark is this host's and stays in force here.
+/// (#16596). Z.ai also reports responses covered by a longer local hold
+/// because a delayed recovery can clear only the older evidence. A failed
+/// publication leaves the local hold in force.
 pub fn publish_mark(
     site: &Site,
     provider: &str,
@@ -506,6 +505,24 @@ pub fn recovered(
     Ok(report_recovery(site, provider, account, model_class, observed_at, outcome))
 }
 
+pub(crate) fn prepare_zai_proxy_response(
+    site: &Site,
+    account: &str,
+    generation: uuid::Uuid,
+    class: Option<&str>,
+    response: bad_marks::ZaiResponse,
+) -> Result<Option<uuid::Uuid>, String> {
+    match bad_marks::prepare_proxy_response(site, account, generation, class, response)? {
+        bad_marks::PreparedResponse::Staged(id) => Ok(Some(id)),
+        bad_marks::PreparedResponse::Committed(applied) => {
+            if let Some(applied) = applied {
+                report_zai_response(site, applied);
+            }
+            Ok(None)
+        }
+    }
+}
+
 pub(crate) fn flush_zai_proxy_response(site: &Site, id: uuid::Uuid) -> Result<(), String> {
     if let Some(observation) = bad_marks::apply_proxy_response(&site.root, id)? {
         report_zai_response(site, observation);
@@ -559,10 +576,8 @@ fn report_zai_response(site: &Site, observation: bad_marks::AppliedResponse) {
             outcome,
         );
     }
-    for (kind, write) in observation.writes {
-        if let bad_marks::MarkWrite::Written(mark) = write {
-            publish_mark(site, "zai", &mark, kind, Delivery::Awaited);
-        }
+    for (kind, mark) in observation.reports {
+        publish_mark(site, "zai", &mark, kind, Delivery::Awaited);
     }
 }
 

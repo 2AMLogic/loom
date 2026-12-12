@@ -471,7 +471,7 @@ fn ingest_with_site(
                         .filter(|batch| batch.launch == launch && batch.record == record)
                         .flat_map(|batch| batch.events.iter().cloned()),
                 );
-                persist_zai_events(&site, &record, &launch, log_path, &mut parsed.events, false)?;
+                persist_zai_events(&site, &record, &launch, log_path, &mut parsed.events)?;
             }
             if classification.is_some_and(|c| c.marks_bad()) {
                 bad_marks::active_mark_for_class(
@@ -533,8 +533,7 @@ fn persist_zai_events(
     launch: &str,
     log_path: Option<&Path>,
     events: &mut [(usize, bad_marks::ZaiObservation)],
-    live: bool,
-) -> Result<Option<Vec<(Classification, bad_marks::MarkWrite)>>, String> {
+) -> Result<Vec<(Classification, bad_marks::MarkWrite)>, String> {
     let root = &site.root;
     let name = record
         .account
@@ -563,7 +562,7 @@ fn persist_zai_events(
         }
     }
     if events.is_empty() {
-        return Ok(Some(Vec::new()));
+        return Ok(Vec::new());
     }
     let launch = bad_marks::LaunchSource {
         id: launch,
@@ -581,10 +580,9 @@ fn persist_zai_events(
     );
     let writes = match pending {
         Ok(Some(writes)) => writes,
-        result if live => return result,
         deferred => {
-            // The watcher is retired at exit. Hand its first-observed times and
-            // the final scan to the same durable queue selection already reads.
+            // Selection reads the same queue even while the writer lock is busy.
+            // Keep the first observation time with each staged response.
             bad_marks::stage_launch_responses(
                 site,
                 name,
@@ -596,15 +594,13 @@ fn persist_zai_events(
             if let Err(error) = deferred {
                 log::warn!("api-keys pool: queued Z.ai launch observations for retry: {error}");
             }
-            return Ok(None);
+            return Ok(Vec::new());
         }
     };
-    for (kind, result) in &writes {
-        if let bad_marks::MarkWrite::Written(mark) = result {
-            super::fleet::publish_mark(site, "zai", mark, *kind, super::fleet::Delivery::Detached);
-        }
+    for (kind, mark) in &writes.reports {
+        super::fleet::publish_mark(site, "zai", mark, *kind, super::fleet::Delivery::Detached);
     }
-    Ok(Some(writes))
+    Ok(writes.visible)
 }
 
 fn first_zai_event<'a>(record: &LaunchRecord, output: &'a str) -> &'a str {
@@ -738,42 +734,34 @@ pub(crate) struct ZaiLiveEvidence {
 }
 
 impl ZaiLiveEvidence {
-    pub(crate) fn try_persist(
-        &self,
-        workspace: &Path,
-    ) -> Result<Option<Vec<LaunchFeedback>>, String> {
+    pub(crate) fn try_persist(&self, workspace: &Path) -> Result<Vec<LaunchFeedback>, String> {
         let site = self.record.site(workspace)?;
+        super::fleet::replay_zai_responses(&site);
         let mut events = self.events.clone();
-        let Some(writes) = persist_zai_events(
+        let writes = persist_zai_events(
             &site,
             &self.record,
             &self.launch,
             Some(&self.log_path),
             &mut events,
-            true,
-        )?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(
-            writes
-                .into_iter()
-                .filter_map(|(kind, write)| {
-                    let bad_marks::MarkWrite::Written(mark) = write else {
-                        return None;
-                    };
-                    Some(LaunchFeedback {
-                        provider: "zai".to_owned(),
-                        account: mark.name.clone(),
-                        model_class: mark.model_class.clone(),
-                        classification: kind,
-                        terminal_rate_limit: false,
-                        detail: format!("api-keys pool: zai/{} held: {}", mark.name, mark.reason),
-                        mark: Some(mark),
-                    })
+        )?;
+        Ok(writes
+            .into_iter()
+            .filter_map(|(kind, write)| {
+                let bad_marks::MarkWrite::Written(mark) = write else {
+                    return None;
+                };
+                Some(LaunchFeedback {
+                    provider: "zai".to_owned(),
+                    account: mark.name.clone(),
+                    model_class: mark.model_class.clone(),
+                    classification: kind,
+                    terminal_rate_limit: false,
+                    detail: format!("api-keys pool: zai/{} held: {}", mark.name, mark.reason),
+                    mark: Some(mark),
                 })
-                .collect(),
-        ))
+            })
+            .collect())
     }
 }
 
@@ -805,7 +793,17 @@ fn pi_outcome(line: &str) -> Option<PiOutcome> {
         "stop" | "length" | "toolUse" => Some(PiOutcome::Success),
         "error" if message["provider"] == "zai" => {
             let error = message["errorMessage"].as_str()?;
-            Some(PiOutcome::Error(format!("Provider error: {error}")))
+            let (status, payload) = error
+                .split_once(':')
+                .filter(|(status, _)| status.trim().parse::<u16>().is_ok())
+                .unwrap_or(("", error));
+            // Give the reset parser a complete JSON body on its own line.
+            // The status still contributes to refusal classification.
+            let evidence = match serde_json::from_str::<Value>(payload) {
+                Ok(body @ Value::Object(_)) => format!("Provider error: {status}\n{body}"),
+                _ => format!("Provider error: {error}"),
+            };
+            Some(PiOutcome::Error(evidence))
         }
         _ => None,
     }

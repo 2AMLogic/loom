@@ -471,9 +471,8 @@ async fn forward(
             }
             _ => None,
         };
-        // Reply first, mark second: the harness gets its 429 without waiting
-        // on the pool's `mkdir` lock, and a client that already hung up still
-        // gets its account marked.
+        // Staged responses can be forwarded before the pool lock is free.
+        // Flush after the write attempt even when the client has hung up.
         let replied = async {
             let mut out = format!("HTTP/1.1 {} \r\n{header_lines}", status.as_u16());
             out.push_str(&format!(
@@ -879,8 +878,7 @@ async fn stage_zai_response(
             }
             None => (Some(model.as_str()), bad_marks::ZaiResponse::Success { at_ms }),
         };
-        bad_marks::stage_proxy_response(&site, &account, record.pool_generation, class, response)
-            .map(Some)
+        fleet::prepare_zai_proxy_response(&site, &account, record.pool_generation, class, response)
     })
     .await
     {

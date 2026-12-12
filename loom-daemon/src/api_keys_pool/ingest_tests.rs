@@ -2101,7 +2101,6 @@ fn pi_terminal_refusals_count_each_request_once_on_live_and_exit_scans() {
                 .take_zai_evidence(&path)
                 .unwrap()
                 .try_persist(tmp.path())
-                .unwrap()
                 .unwrap();
             mark()
         });
@@ -2116,6 +2115,45 @@ fn pi_terminal_refusals_count_each_request_once_on_live_and_exit_scans() {
         }
         assert!(ingest_launch_log(tmp.path(), &log, "", Some(0)).is_none());
         assert_eq!(mark(), after);
+    }
+}
+
+#[test]
+fn zai_pi_preserves_the_provider_deadline_in_its_terminal_error() {
+    use crate::api_keys_pool::live_watch::LiveWatch;
+    let clock = bad_marks::test_clock::pin(T0);
+    for live in [false, true] {
+        let tmp = zai_workspace();
+        clock.set(T0 + 38);
+        let event = serde_json::json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant", "provider": "zai", "timestamp": T0 * 1000,
+                "stopReason": "error",
+                "errorMessage": r#"429: {"code":"1302","message":"Rate limit reached for requests","retry_after":1800}"#
+            }
+        });
+        let log = zai_launch("pi-with-retry", "pi", &event.to_string());
+        if live {
+            let path = tmp.path().join("pi.log");
+            std::fs::write(&path, &log).unwrap();
+            let mut watch = LiveWatch::new("");
+            watch.poll(&path);
+            watch
+                .take_zai_evidence(&path)
+                .unwrap()
+                .try_persist(tmp.path())
+                .unwrap();
+            clock.set(T0 + 75);
+        }
+        ingest_launch_log(tmp.path(), &log, "", Some(1)).unwrap();
+        let root = pool_root(tmp.path());
+        let mark = |now| bad_marks::active_mark(&root, "zai", "alpha", now).unwrap();
+        let until = T0 + 38 + 1800;
+        let held = mark(until - 1).expect("Pi's provider deadline is still active");
+        assert_eq!(held.observed_at, Some(T0 + 38));
+        assert_eq!(held.resets_at, Some(until));
+        assert!(mark(until).is_none());
     }
 }
 
@@ -2145,7 +2183,6 @@ fn zai_pi_cooldown_starts_when_the_terminal_refusal_is_observed() {
                 .take_zai_evidence(&path)
                 .unwrap()
                 .try_persist(tmp.path())
-                .unwrap()
                 .unwrap();
         } else {
             let _ = ingest_launch_log(tmp.path(), &log, "", Some(0));

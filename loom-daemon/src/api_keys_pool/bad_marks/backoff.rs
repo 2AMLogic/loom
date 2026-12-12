@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod proxy;
 pub(in crate::api_keys_pool) use proxy::stage_launch_responses;
-pub(crate) use proxy::stage_proxy_response;
 pub(in crate::api_keys_pool) use proxy::{
-    apply_proxy_response, replay_responses, selection_marks, AppliedResponse,
+    apply_proxy_response, prepare_proxy_response, replay_responses, selection_marks,
+    AppliedResponse, PreparedResponse,
 };
 
 const HISTORY: usize = 7; // From the seventh refusal even the minimum jitter reaches the cap.
@@ -360,9 +360,9 @@ pub(in crate::api_keys_pool) fn try_observe_zai_launch(
     model_class: Option<&str>,
     launch: LaunchSource<'_>,
     events: &[(usize, ZaiObservation)],
-) -> Result<Option<Vec<(Classification, MarkWrite)>>, String> {
+) -> Result<Option<ZaiWrites>, String> {
     if events.is_empty() {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(ZaiWrites::default()));
     }
     validate_account(name)?;
     let Some(_lock) = MkdirLock::try_acquire(
@@ -375,11 +375,20 @@ pub(in crate::api_keys_pool) fn try_observe_zai_launch(
     if !current_zai_registration(root, name, generation)? {
         // A retired batch cannot become current on a retry. Consume it so
         // later observations in the same watcher can still be persisted.
-        return Ok(Some(Vec::new()));
+        return Ok(Some(ZaiWrites::default()));
+    }
+    if proxy::has_queued_launch(root, launch.id) {
+        return Ok(None);
     }
     MarksStore::read(root, "zai")?
         .observe(root, name, model_class, Some(launch), events, random_jitter)
         .map(Some)
+}
+
+#[derive(Default)]
+pub(in crate::api_keys_pool) struct ZaiWrites {
+    pub visible: Vec<(Classification, MarkWrite)>,
+    pub reports: Vec<(Classification, BadMark)>,
 }
 
 fn jitter_for(id: uuid::Uuid) -> i32 {
@@ -416,14 +425,8 @@ impl HorizonUpdate {
         self.class == other.class && self.at_ms >= other.at_ms && self.until >= other.until
     }
 
-    fn apply(
-        &self,
-        name: &str,
-        marks: &mut Vec<BadMark>,
-        releases: &[Release],
-        now: u64,
-    ) -> (Classification, MarkWrite) {
-        let mark = BadMark {
+    fn mark(&self, name: &str) -> BadMark {
+        BadMark {
             name: name.to_owned(),
             reason: self.reason.clone(),
             marked_at: self.marked_at,
@@ -431,8 +434,7 @@ impl HorizonUpdate {
             model_class: self.class.clone(),
             observed_at: Some(self.at_ms / 1000),
             operator: None,
-        };
-        (self.kind, update_mark(marks, releases, mark, now, Evidence::Distinct))
+        }
     }
 }
 
@@ -552,48 +554,65 @@ impl Streak {
             }
             true
         });
-        let mut writes = Vec::new();
-        // Project response evidence over independent holds. A
-        // continuation can replace its own deadline while the other responses
-        // keep theirs, even when those deadlines are currently hidden.
         let independent = marks.clone();
-        let mut active = std::mem::take(&mut self.proxy_holds);
-        active
-            .retain(|hold| hold.until > now && !self.recovered(hold.class.as_deref(), hold.at_ms));
-        for hold in &active {
-            writes.push(hold.apply(name, marks, releases, now));
-        }
-        self.proxy_holds = active;
+        // A continuation can replace its own deadline. Other responses
+        // keep theirs even when those deadlines are hidden by a longer hold.
         let successes = &self.scoped_successes;
+        let applies = |hold: &HorizonUpdate| {
+            hold.until > now
+                && !successes.iter().any(|success| {
+                    success.at_ms > hold.at_ms
+                        && recovery_covers(success.class.as_deref(), hold.class.as_deref())
+                })
+        };
+        self.proxy_holds.retain(applies);
         for log in self.launches.values_mut() {
             log.lines.retain(|line, pos| {
-                if let Some(hold) = &pos.hold {
-                    if hold.until > now
-                        && !successes.iter().any(|success| {
-                            success.at_ms > hold.at_ms
-                                && recovery_covers(success.class.as_deref(), hold.class.as_deref())
-                        })
-                    {
-                        writes.push(hold.apply(name, marks, releases, now));
-                    } else {
-                        pos.hold = None;
-                    }
+                if pos.hold.as_ref().is_some_and(|hold| !applies(hold)) {
+                    pos.hold = None;
                 }
                 *line >= log.replay_from || pos.hold.is_some()
             });
         }
-        for mark in self
-            .local_holds(name)
+        let holds = self.reportable_holds(name, releases, now);
+        let writes = holds
             .into_iter()
-            .filter(|m| m.is_active_at(now))
-        {
-            writes.push((
-                Classification::RateLimited,
-                update_mark(marks, releases, mark, now, Evidence::Distinct),
-            ));
-        }
+            .map(|(kind, mark)| (kind, update_mark(marks, releases, mark, now, Evidence::Distinct)))
+            .collect();
         self.provisional = changes(&independent, marks);
         writes
+    }
+
+    fn reportable_holds(
+        &self,
+        name: &str,
+        releases: &[Release],
+        now: u64,
+    ) -> Vec<(Classification, BadMark)> {
+        self.proxy_holds
+            .iter()
+            .chain(
+                self.launches
+                    .values()
+                    .flat_map(|log| log.lines.values().filter_map(|pos| pos.hold.as_ref())),
+            )
+            .map(|hold| (hold.kind, hold.mark(name)))
+            .chain(
+                self.local_holds(name)
+                    .into_iter()
+                    .map(|mark| (Classification::RateLimited, mark)),
+            )
+            .filter(|(_, mark)| {
+                mark.is_active_at(now)
+                    && !releases.iter().any(|release| {
+                        mark.released_by(
+                            &release.name,
+                            release.model_class.as_deref(),
+                            release.released_at,
+                        )
+                    })
+            })
+            .collect()
     }
 
     fn local_holds(&self, name: &str) -> Vec<BadMark> {
@@ -854,7 +873,9 @@ fn observe(
     validate_account(name)?;
     let _lock = lock_registered(root, "zai", name)?;
     check_zai_registration(root, name, generation)?;
-    MarksStore::read(root, "zai")?.observe(root, name, class, launch, events, jitter)
+    MarksStore::read(root, "zai")?
+        .observe(root, name, class, launch, events, jitter)
+        .map(|writes| writes.visible)
 }
 
 impl MarksStore {
@@ -866,10 +887,10 @@ impl MarksStore {
         launch: Option<LaunchSource<'_>>,
         events: &[(usize, ZaiObservation)],
         jitter: impl Fn() -> i32,
-    ) -> Result<Vec<(Classification, MarkWrite)>, String> {
+    ) -> Result<ZaiWrites, String> {
         let releases = read_releases(root, "zai").unwrap_or_default();
         let Some(writes) = self.project(name, class, launch, events, jitter, &releases) else {
-            return Ok(Vec::new());
+            return Ok(ZaiWrites::default());
         };
         self.save(root, "zai")?;
         Ok(writes)
@@ -883,7 +904,7 @@ impl MarksStore {
         events: &[(usize, ZaiObservation)],
         jitter: impl Fn() -> i32,
         releases: &[Release],
-    ) -> Option<Vec<(Classification, MarkWrite)>> {
+    ) -> Option<ZaiWrites> {
         let before: Vec<_> = self
             .marks
             .iter()
@@ -894,6 +915,14 @@ impl MarksStore {
         let mut streak = self.accounts.remove(name).unwrap_or_default();
         let now = epoch_now();
         streak.restore_independent(name, &mut marks);
+        let report_key = |kind: Classification, mark: &BadMark| {
+            (kind.label(), mark.model_class.clone(), mark.observed_at, mark.resets_at)
+        };
+        let mut reported: std::collections::HashSet<_> = streak
+            .reportable_holds(name, releases, now)
+            .iter()
+            .map(|(kind, mark)| report_key(*kind, mark))
+            .collect();
         let pruned = streak.prune(now, launch.map(|source| source.id));
         let mut changed = false;
         for (line, event) in events {
@@ -918,16 +947,22 @@ impl MarksStore {
         }
         let mut writes = streak.project_holds(name, &mut marks, releases, now);
         let changes = changes(&before, &marks);
-        // Publish only final visible writes. Replaying the same provisional hold
-        // while composing another scope must not publish it a second time.
+        // Live feedback describes changes to the local effective marks.
         writes.retain(|(_, write)| {
             matches!(write, MarkWrite::Written(m)
         if changes.iter().any(|c| c.after.as_ref() == Some(m)))
         });
+        // The captain also needs newly learned refusals hidden under longer
+        // deadlines. A later recovery might clear only the older refusal.
+        let mut reports = streak.reportable_holds(name, releases, now);
+        reports.retain(|(kind, mark)| reported.insert(report_key(*kind, mark)));
         self.marks.retain(|m| m.name != name);
         self.marks.extend(marks);
         self.accounts.insert(name.to_owned(), streak);
-        Some(writes)
+        Some(ZaiWrites {
+            visible: writes,
+            reports,
+        })
     }
 }
 

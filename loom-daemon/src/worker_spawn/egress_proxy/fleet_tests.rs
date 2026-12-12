@@ -333,6 +333,42 @@ async fn zai_proxied_weekly_limit_keeps_its_retry_after_on_log_replay() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn zai_proxy_commits_a_refusal_when_the_receipt_directory_is_read_only() {
+    use crate::api_keys_pool::ingest::ingest_launch_log_in;
+    use std::os::unix::fs::PermissionsExt;
+
+    let captain = TestCaptain::start();
+    let (_a, site) = host(&captain, "host-a", &["alpha", "beta"]);
+    let (_b, peer) = host(&captain, "host-b", &["alpha", "beta"]);
+    let receipts = site.root.join(PROVIDER).join(".proxy-responses");
+    std::fs::create_dir(&receipts).unwrap();
+    std::fs::set_permissions(&receipts, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let (upstream, _) =
+        super::tests::fake_upstream_with(429, &[("Retry-After", "1800")], RATE_LIMITED).await;
+    let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    // Restore permissions for fixture cleanup after the proxy has handled the response.
+    let mark = wait_for(|| active(&site, "alpha", Some(CLASS))).await;
+    std::fs::set_permissions(&receipts, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(mark.resets_at, Some(mark.observed_at.unwrap() + 1800));
+    let launch = json!({"credentialSource":"pool", "credentialProvider":PROVIDER,
+        "credentialAccount":"alpha", "credentialProxied":true, "model":CLASS,
+        "launchId":"launch-16597"});
+    let log = format!("# LOOM_LAUNCH {launch}\n{RATE_LIMITED}\nRetry-After: 1800\n");
+    assert_eq!(
+        ingest_launch_log_in(&site, &log, "", Some(1), None)
+            .unwrap()
+            .mark,
+        Some(mark)
+    );
+    assert_eq!(captain.reported(1).len(), 1);
+    assert_eq!(std::fs::read_dir(receipts).unwrap().count(), 0);
+    assert_eq!(chosen(&site, Some(CLASS)), "beta");
+    assert_eq!(chosen(&peer, Some(CLASS)), "beta");
+}
+
 /// A 2xx the proxy sees after its own refusal releases the mark — the harness
 /// retried and the provider took it — and the fleet's hold with it.
 #[tokio::test]

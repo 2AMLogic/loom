@@ -1,6 +1,6 @@
-//! The proxy stages its response before replying. Exit ingestion stages the
-//! launch's remaining responses if the pool writer is busy. Selection honors
-//! either receipt and retries the normal pool writer.
+//! The proxy stages its response before replying. Live and exit ingestion
+//! stage launch observations when the writer is busy. Selection honors all
+//! receipts and retries the normal pool writer.
 use super::*;
 use std::fs;
 use std::io::ErrorKind;
@@ -63,7 +63,7 @@ pub(in crate::api_keys_pool) struct AppliedResponse {
     pub account: String,
     pub class: Option<String>,
     pub recovery: Option<(u64, ReleaseOutcome)>,
-    pub writes: Vec<(Classification, MarkWrite)>,
+    pub reports: Vec<(Classification, BadMark)>,
 }
 
 fn directory(root: &Path) -> PathBuf {
@@ -74,14 +74,36 @@ fn path(root: &Path, id: Uuid) -> PathBuf {
     directory(root).join(id.to_string())
 }
 
-pub(crate) fn stage_proxy_response(
+pub(in crate::api_keys_pool) enum PreparedResponse {
+    Staged(Uuid),
+    Committed(Option<AppliedResponse>),
+}
+
+pub(in crate::api_keys_pool) fn prepare_proxy_response(
     site: &crate::api_keys_pool::fleet::Site,
     account: &str,
     generation: Uuid,
     class: Option<&str>,
     response: ZaiResponse,
-) -> Result<Uuid, String> {
-    stage_receipt(site, account, generation, class, EvidenceBatch::Response(response))
+) -> Result<PreparedResponse, String> {
+    validate_account(account)?;
+    let id = Uuid::new_v4();
+    let receipt = receipt(site, account, generation, class, EvidenceBatch::Response(response));
+    match stage_receipt(&site.root, id, &receipt) {
+        Ok(()) => Ok(PreparedResponse::Staged(id)),
+        Err(error) => {
+            // A failed atomic write did not publish the receipt. Apply the
+            // same typed observation directly under the normal marks lock.
+            log::warn!("api-keys pool: {error}; committing the Z.ai response directly");
+            let apply = || {
+                let _lock = lock_store(&site.root, "zai")?;
+                apply_locked(&site.root, id, receipt)
+            };
+            apply()
+                .map(PreparedResponse::Committed)
+                .map_err(|commit| format!("{error}; direct commit failed: {commit}"))
+        }
+    }
 }
 
 pub(in crate::api_keys_pool) fn stage_launch_responses(
@@ -92,7 +114,8 @@ pub(in crate::api_keys_pool) fn stage_launch_responses(
     launch: LaunchSource<'_>,
     events: &[(usize, ZaiObservation)],
 ) -> Result<(), String> {
-    stage_receipt(
+    validate_account(account)?;
+    let receipt = receipt(
         site,
         account,
         generation,
@@ -103,19 +126,27 @@ pub(in crate::api_keys_pool) fn stage_launch_responses(
             retention_secs: launch.retention_secs,
             events: events.to_vec(),
         }),
-    )?;
-    Ok(())
+    );
+    stage_receipt(&site.root, Uuid::new_v4(), &receipt)
 }
 
-fn stage_receipt(
+fn receipt(
     site: &crate::api_keys_pool::fleet::Site,
     account: &str,
     generation: Uuid,
     class: Option<&str>,
     evidence: EvidenceBatch,
-) -> Result<Uuid, String> {
-    validate_account(account)?;
-    let root = &site.root;
+) -> ResponseReceipt {
+    ResponseReceipt {
+        workspace: site.workspace.clone(),
+        account: account.to_owned(),
+        generation: generation.to_string(),
+        class: class.map(str::to_owned),
+        evidence,
+    }
+}
+
+fn stage_receipt(root: &Path, id: Uuid, receipt: &ResponseReceipt) -> Result<(), String> {
     let dir = directory(root);
     // Registration already created the provider directory. Do not recreate
     // a pool removed while this request was in flight.
@@ -129,15 +160,7 @@ fn stage_receipt(
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
         Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
     }
-    let id = Uuid::new_v4();
-    let body = serde_json::to_vec(&ResponseReceipt {
-        workspace: site.workspace.clone(),
-        account: account.to_owned(),
-        generation: generation.to_string(),
-        class: class.map(str::to_owned),
-        evidence,
-    })
-    .map_err(|e| e.to_string())?;
+    let body = serde_json::to_vec(receipt).map_err(|e| e.to_string())?;
     crate::fs_util::write_atomic_in_existing_dir(
         &path(root, id),
         &body,
@@ -146,8 +169,7 @@ fn stage_receipt(
             sync_dir: true,
         },
     )
-    .map_err(|e| format!("cannot persist Z.ai response receipt: {e}"))?;
-    Ok(id)
+    .map_err(|e| format!("cannot persist Z.ai response receipt: {e}"))
 }
 
 pub(in crate::api_keys_pool) fn apply_proxy_response(
@@ -192,6 +214,18 @@ fn read_receipts(root: &Path, ids: Vec<Uuid>) -> (Vec<(Uuid, ResponseReceipt)>, 
     }
     observations.sort_by_key(|(id, receipt)| (receipt.evidence.at_ms(), *id));
     (observations, unreadable)
+}
+
+// Called under the pool writer lock after the caller tried to replay the
+// queue. If a receipt survived that attempt, stage the new batch too so an
+// exit scan cannot advance its cursor past the first-observed timestamps.
+pub(super) fn has_queued_launch(root: &Path, launch: &str) -> bool {
+    let Ok(ids) = receipt_ids(root) else {
+        return false;
+    };
+    read_receipts(root, ids).0.iter().any(|(_, receipt)| {
+        matches!(&receipt.evidence, EvidenceBatch::Launch(batch) if batch.id == launch)
+    })
 }
 
 /// Eligibility includes durable refusals even while the writer lock is
@@ -336,7 +370,7 @@ fn apply_locked(
                 account,
                 class,
                 recovery: recovery.map(|(release, outcome)| (release.released_at, outcome)),
-                writes,
+                reports: writes.reports,
             })
         } else {
             None

@@ -1245,6 +1245,46 @@ fn zai_contended_live_write_is_nonblocking_and_keeps_its_original_deadline() {
 }
 
 #[test]
+fn zai_live_exhaustion_is_selectable_only_after_its_original_deadline() {
+    use crate::api_keys_pool::{bad_marks, select::select_api_key_for};
+    use crate::tokens_pool::locking::MkdirLock;
+
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clock = bad_marks::test_clock::pin(WATCHED_AT);
+    let dir = tempdir().unwrap();
+    let (registry, pool, sweep_id) = live_native_sweep(dir.path(), 16600, "zai");
+    let body = r#"{"error":{"code":"1310","message":"Weekly/Monthly Limit Exhausted."}}"#;
+    let refusal = format!(
+        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: {}\r\n\r\n{body}\n",
+        body.len()
+    );
+    let lock = MkdirLock::acquire(&pool.join("zai/.bad_accounts.lock")).unwrap();
+    append_to_log(&registry, &sweep_id, &refusal);
+    registry.watch_in_run_exhaustion(&sweep_id);
+    clock.set(WATCHED_AT + 1);
+    let select = || {
+        select_api_key_for(
+            &registry.config.workspace_root,
+            "zai",
+            None,
+            Some("glm-5.3-flash"),
+            None,
+        )
+    };
+    assert!(select().is_err(), "selection sees the staged live exhaustion");
+    drop(lock);
+    assert!(select().is_err(), "selection commits it before another watcher poll");
+    assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), Some(WATCHED_AT + 120));
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    clock.set(WATCHED_AT + 119);
+    assert!(select().is_err());
+    clock.set(WATCHED_AT + 120);
+    assert_eq!(select().unwrap().name, "live-seat");
+}
+
+#[test]
 fn zai_exit_keeps_a_contended_refusal_visible_until_it_commits() {
     use crate::api_keys_pool::{bad_marks, select::select_api_key_for};
     use crate::tokens_pool::locking::MkdirLock;

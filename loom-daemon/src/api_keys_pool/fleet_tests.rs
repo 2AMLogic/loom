@@ -498,6 +498,7 @@ fn unproxied_success_releases_an_acknowledged_refusal_for_the_originating_host()
 fn peer_recovery_restores_a_newer_deadline_hidden_by_an_older_hold() {
     let captain = TestCaptain::start();
     let host = Host::fleet(&captain, A, &["alpha", "beta"]);
+    let peer = Host::fleet(&captain, B, &["alpha", "beta"]);
     let clock = pin(&captain, T0);
     let long = "Error: rate limit reached\nRetry-After: 1800";
     ingest(&host, "alpha", CLASS, long, Some(T0)).unwrap();
@@ -507,12 +508,23 @@ fn peer_recovery_restores_a_newer_deadline_hidden_by_an_older_hold() {
     captain.set(T0 + 10);
     let visible = ingested(&host, "alpha", T0 + 10);
     assert_eq!(visible.resets_at, Some(T0 + 1800));
+    let reports = captain.reported(2);
+    assert_eq!(reports[1]["observations"][0]["resets_at"], T0 + 70);
+    assert_eq!(
+        captain
+            .snapshot()
+            .hold(PROVIDER, "alpha", Some(CLASS), T0 + 10, &[])
+            .unwrap()
+            .resets_at,
+        Some(T0 + 1800)
+    );
 
     clock.set(T0 + 11);
     captain.set(T0 + 11);
     let ack = publish(&captain.client(B), vec![recovery("alpha", Some(CLASS), T0 + 5)]).unwrap();
     assert_eq!(ack.accepted, 1);
     assert_eq!(host.chosen(Some(CLASS)), "beta");
+    assert_eq!(peer.chosen(Some(CLASS)), "beta");
     let remaining = host.active("alpha", Some(CLASS)).unwrap();
     assert_eq!(remaining.observed_at, Some(T0 + 10));
     assert_eq!(remaining.resets_at, Some(T0 + 70));
@@ -521,6 +533,7 @@ fn peer_recovery_restores_a_newer_deadline_hidden_by_an_older_hold() {
         clock.set(now);
         captain.set(now);
         assert_eq!(host.chosen(Some(CLASS)), expected);
+        assert_eq!(peer.chosen(Some(CLASS)), expected);
     }
 }
 
@@ -563,7 +576,7 @@ fn exit_replay_commits_receipts_while_the_captain_recovery_lookup_is_blocked() {
         &["alpha"],
     );
     for at_ms in [T0 * 1000, T0 * 1000 + 1] {
-        bad_marks::stage_proxy_response(
+        prepare_zai_proxy_response(
             &host.site,
             "alpha",
             uuid::Uuid::nil(),

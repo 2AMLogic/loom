@@ -391,10 +391,9 @@ impl SweepRegistry {
         let mut next = Some(Arc::clone(pending));
         while let Some(batch) = next {
             match batch.try_persist(workspace) {
-                Ok(Some(feedback)) => {
+                Ok(feedback) => {
                     next = finish_in_run_feedback(sweep_id, feedback, None, Some(&batch));
                 }
-                Ok(None) => break,
                 Err(error) => {
                     log::warn!("sweep_registry: {sweep_id} (in-run) could not record Z.ai responses: {error}");
                     break;
