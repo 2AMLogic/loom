@@ -434,11 +434,13 @@ struct Candidate {
     commit: String,
 }
 
-/// Why a pass left a stale workspace not resynced, for the one WARN each
-/// such workspace gets per pass (#14848): a dispatch hold names the
-/// workspace, and without this its cause could not be read at any level the
-/// daemon logs by default. The classification half owns [`Self::Budget`];
-/// the rest are the write half's early stops.
+/// Why a pass left a stale workspace not resynced (#14848): every such
+/// workspace records its disposition in `report.reason`. Abnormal stops
+/// ([`Self::Offline`], [`Self::Breaker`], [`Self::Deadline`]) warn per
+/// workspace; routine per-pass pacing ([`Self::Budget`], [`Self::AttemptSlot`])
+/// logs per workspace at DEBUG with one per-pass INFO summary (#17383). The
+/// classification half owns [`Self::Budget`]; the rest are the write half's
+/// early stops.
 #[derive(Debug, Clone, Copy)]
 enum Wait {
     /// The classification budget was spent before this workspace was
@@ -457,8 +459,8 @@ enum Wait {
 }
 
 impl Wait {
-    /// The note for the per-pass WARN; also the report's reason when nothing
-    /// more specific was recorded this pass.
+    /// The disposition text recorded on `report.reason` and logged for this
+    /// deferral.
     fn note(self) -> &'static str {
         match self {
             Self::Budget => {
@@ -667,6 +669,8 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], mode: Mode, memory: &mut Memory) ->
         // Every stale workspace names its disposition, including those
         // classified from local clones while the host gate refused writes.
         let host_refusal = gate.err().map(NotCurrent::host_note);
+        let mut deferred_slot = 0usize;
+        let mut deferred_budget = 0usize;
         for (index, report) in pass.workspaces.iter_mut().enumerate() {
             if !matches!(report.state, WState::W1 | WState::W3) {
                 continue;
@@ -675,6 +679,7 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], mode: Mode, memory: &mut Memory) ->
                 .repo
                 .clone()
                 .unwrap_or_else(|| report.root.display().to_string());
+            let had_reason = report.reason.is_some();
             for note in [wait[index].map(Wait::note), host_refusal.as_deref()]
                 .into_iter()
                 .flatten()
@@ -685,9 +690,33 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], mode: Mode, memory: &mut Memory) ->
                 });
             }
             let why = report.reason.as_deref().unwrap_or("no reason recorded");
-            log::warn!(
+            let level = match (host_refusal.is_none() && !had_reason, wait[index]) {
+                (true, Some(Wait::AttemptSlot)) => {
+                    deferred_slot += 1;
+                    log::Level::Debug
+                }
+                (true, Some(Wait::Budget)) => {
+                    deferred_budget += 1;
+                    log::Level::Debug
+                }
+                _ => log::Level::Warn,
+            };
+            log::log!(
+                level,
                 "workspace_resync: {name}: {}, not resynced this pass: {why}",
                 report.state.as_str()
+            );
+        }
+        let deferred_total = deferred_slot + deferred_budget;
+        if deferred_total > 0 {
+            let detail = match (deferred_slot, deferred_budget) {
+                (s, 0) => format!("{s} attempt-slot"),
+                (0, b) => format!("{b} classification-budget"),
+                (s, b) => format!("{s} attempt-slot, {b} classification-budget"),
+            };
+            log::info!(
+                "workspace_resync: {deferred_total} stale workspace(s) deferred to a later pass \
+                 ({detail})"
             );
         }
     }
