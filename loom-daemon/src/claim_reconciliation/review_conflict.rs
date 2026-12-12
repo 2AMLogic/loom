@@ -329,23 +329,7 @@ pub fn flag_comment_body_removing(head_sha: &str, removed: &[&str]) -> String {
 /// an earlier head is spent: the orphan pass re-evaluates once the head moves.
 #[must_use]
 pub fn orphan_flag_at_head(bodies: &[String], head_sha: &str) -> bool {
-    if head_sha.is_empty() {
-        return false;
-    }
-    let named = format!(" head={head_sha} -->");
-    bodies.iter().any(|body| {
-        body.lines().any(|line| {
-            crate::merge_pr::sequence::html_comment_spans(line)
-                .into_iter()
-                .any(|span| {
-                    // A span is the comment's inner text; the pass's prefix and
-                    // this marker's suffix both include their delimiters.
-                    let comment = format!("<!--{span}-->");
-                    comment.starts_with(super::orphan_stack::FLAGGED_MARKER_PREFIX)
-                        && comment.ends_with(&named)
-                })
-        })
-    })
+    super::orphan_stack::active_flag_at_head(bodies, head_sha).is_some()
 }
 
 /// The orphan-stack signal on `pr`, or `true` when it could not be read: an

@@ -14,7 +14,8 @@
 //!   worklist for every repo. The last good copy of either stands in on a
 //!   failure (#12074), so the Builder branch links as it does in the open-PR
 //!   guard. When the PRs cannot be read, a PR row links by its body alone;
-//! - **hold markers** on `loom:blocked` PRs: their trusted comments, cached
+//! - **hold and replacement markers** on blocked PRs and stacked conflict
+//!   repairs: their trusted comments, cached
 //!   per `(repo, PR, updated_at, comment count)`, at most [`MAX_MARKER_READS`] per tick;
 //! - **landed** `loom:issue` items: the landed pre-filter's batched,
 //!   cached verdicts (`work_finder::landed_prefilter`);
@@ -888,15 +889,34 @@ fn marker_cache() -> &'static Mutex<MarkerCache> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The hold markers of the `loom:blocked` PRs among `rows`, from their
+/// Read trusted comments for Champion holds and for stacked conflict repairs
+/// that may have been replaced (#17368).
+pub(crate) fn needs_pull_markers(row: &RestIssue, pull: Option<&RestPull>) -> bool {
+    if !row.is_pull_request {
+        return false;
+    }
+    let labels = pull.map_or(row.labels.as_slice(), |pr| &pr.labels);
+    if crate::work_finder::is_blocked_hold(labels) {
+        return true;
+    }
+    if crate::work_finder::is_operator_hold(labels)
+        || crate::hard_exclusion::is_hard_excluded(labels)
+    {
+        return false;
+    }
+    step_item::needs_orphan_stack_markers(labels, pull.and_then(|pr| pr.base_ref.as_deref()))
+}
+
+/// The hold and orphan-stack markers of qualifying PRs among `rows`, from their
 /// trusted comments, cached per update time and comment count, and how many reads that
 /// took (`loom.discovery.live_reads.markers`, #12317). `thrash_heads` is the
 /// multi-reviewer thrash bound's streak length (#17167).
 fn pull_markers(
     slug: &str,
-    root: &Path,
     rows: &[RestIssue],
+    full: &HashMap<u32, RestPull>,
     thrash_heads: usize,
+    mut read_thread: impl FnMut(u32) -> Option<TrustedComments>,
 ) -> (HashMap<u32, PullMarkers>, u64) {
     let mut out = HashMap::new();
     let mut reads = 0usize;
@@ -905,12 +925,11 @@ fn pull_markers(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    let policy = crate::comment_trust::TrustPolicy::for_root(root);
     // #12310: the hold-marker comment reads are discovery.
     let _discovery = crate::gh_invocation::purpose::discovery();
     for row in rows
         .iter()
-        .filter(|r| r.is_pull_request && crate::work_finder::is_blocked_hold(&r.labels))
+        .filter(|r| needs_pull_markers(r, full.get(&r.number)))
     {
         let key = (slug.to_string(), row.number);
         // The lock is held only for the lookup and the insert, never across
@@ -930,20 +949,10 @@ fn pull_markers(
         // A review and its hold notice can share a timestamp. On a miss read
         // the live thread, so an older TTL-cached listing cannot be memoized
         // under the new comment count.
-        let Some(trusted) = crate::comment_trust::records::fetch_trusted_comments(
-            slug,
-            &row.number.to_string(),
-            root,
-            false,
-        ) else {
+        let Some(trusted) = read_thread(row.number) else {
             continue;
         };
-        let markers = PullMarkers::from_trusted_bounded(
-            &TrustedComments::filtered(&policy, trusted),
-            slug,
-            row.number,
-            thrash_heads,
-        );
+        let markers = PullMarkers::from_trusted_bounded(&trusted, slug, row.number, thrash_heads);
         cache().insert(key, (row.updated_at.clone(), row.comments, markers.clone()));
         out.insert(row.number, markers);
     }
@@ -1217,7 +1226,15 @@ pub fn list(
     let full: HashMap<u32, RestPull> = pulls.into_iter().map(|p| (p.number, p)).collect();
     // #17167: the thrash bound's streak length, read once per gather.
     let thrash_heads = crate::hyperparams::review_thrash_heads(root);
-    let (markers, marker_reads) = pull_markers(&slug, root, &rows, thrash_heads);
+    let (markers, marker_reads) = pull_markers(&slug, &rows, &full, thrash_heads, |pr| {
+        let comments = crate::comment_trust::records::fetch_trusted_comments(
+            &slug,
+            &pr.to_string(),
+            root,
+            false,
+        )?;
+        Some(TrustedComments::filtered(&policy, comments))
+    });
     let mut pulls: Vec<PullInput> = rows
         .iter()
         .filter(|r| r.is_pull_request)

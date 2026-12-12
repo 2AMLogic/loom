@@ -979,6 +979,11 @@ jobs:
           sys.exit(1 if bad else 0)
           EOF
 
+      # component: Codex Release Checks
+      - name: Test the Codex release fallback and smoke assertions
+        if: ${{ !cancelled() }}
+        run: python3 docker/session/test-codex-release.py
+
       # component: AGENTS.md Sync Check
       # Cheap structural check; always runs. defaults/.loom/AGENTS.md is generated
       # from defaults/.loom/CLAUDE.md's agents-md:include marker ranges — this
@@ -1669,6 +1674,10 @@ jobs:
         # (BSD userland, brew bash) asserts the runtime behaviour. All its
         # inputs are `.sh`, inside this job's `**/*.sh` scanned set. ~4s.
         run: bash defaults/hooks/tests/test-guard-installed-file-writes.sh
+      - name: Run the double-quoted substitution guard suite on macOS
+        if: ${{ !cancelled() }}
+        # #17386. Keep the nightly macOS awk regression visible on PRs.
+        run: bash tests/hooks/test-guard-destructive-dq-subst.sh
 
   native-suites:
     name: Native Port Suites
