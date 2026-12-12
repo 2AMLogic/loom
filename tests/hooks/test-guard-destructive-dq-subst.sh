@@ -386,16 +386,13 @@ echo -e "${YELLOW}--- Span pre-filter vs. the scanner's idioms (drift pin, #1682
 
 # The second scan runs only for a span that dq_span_scanworthy() says could
 # hold a target. That filter is a pure optimization only while it names every
-# command-word idiom the scanner keys on: a new `toks[1] == "…"` write idiom
+# command-word idiom the scanner keys on: a new write idiom in emit_write_verb()
 # added to the scanner without a matching entry there would be skipped
 # silently for every double-quoted substitution. Pinned on the SOURCE, the
 # way test-guard-awk-portability.sh pins its lexer shapes.
-DQ_SCAN_REGION="$(awk '/^function emit_redirs\(cwd/{f=1} f&&/^    \}'"'"'$/{exit} f' "$GUARD")"
-DQ_SCAN_WORDS="$(printf '%s\n' "$DQ_SCAN_REGION" | grep -o -E 'toks\[1\] == "[A-Za-z_]+"' |
+DQ_SCAN_REGION="$(awk '/^function emit_write_verb\(/{f=1} f&&/^}/{exit} f' "$GUARD")"
+DQ_SCAN_WORDS="$(printf '%s\n' "$DQ_SCAN_REGION" | grep -o -E 'verb == "[A-Za-z_]+"' |
     sed -E 's/.*"([A-Za-z_]+)"/\1/' | sort -u)"
-# The words the scanner matches on toks[1] that are NOT write idioms: the
-# cd/pushd/popd cwd tracker.
-DQ_NON_IDIOM=' cd popd pushd '
 DQ_FILTER_LINE="$(grep -E '^    return t ~ /\(\^\|\[\^A-Za-z0-9_\]\)' "$GUARD" | head -1 || true)"
 DQ_FILTER_GROUP="$(printf '%s' "$DQ_FILTER_LINE" | sed -E 's/.*\(([a-z|]+)\).*/\1/')"
 
@@ -407,7 +404,6 @@ if [[ -z "$DQ_FILTER_GROUP" || "$DQ_FILTER_GROUP" == "$DQ_FILTER_LINE" ]]; then
 else
     DQ_MISSING=""
     for DQ_WORD in $DQ_SCAN_WORDS; do
-        [[ "$DQ_NON_IDIOM" == *" $DQ_WORD "* ]] && continue
         [[ "|$DQ_FILTER_GROUP|" == *"|$DQ_WORD|"* ]] && continue
         DQ_MISSING="$DQ_MISSING $DQ_WORD"
     done

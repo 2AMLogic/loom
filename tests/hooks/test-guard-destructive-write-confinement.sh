@@ -3061,6 +3061,23 @@ assert_deny "write-confinement (#16942): the ampersand after an arithmetic comma
 assert_deny "write-confinement (#16942): the ampersand after a substitution backgrounds the enclosing list" \
     "cd \"$WT_LINKED_DIR\" && printf '%s' \"\$(true & wait)\" & wait; mkdir -p ." "$WT_REPO_LINKED"
 
+# Check the full command even when an escaped separator also exposes a
+# conservative write-verb match for #17140.
+assert_deny_reason_matches "write-confinement (#17015): checks stdout redirection before an escaped separator" \
+    "echo hi >\"$WT_REPO_LINKED/redirect-17015.out\" a\\; mkdir local-dir" \
+    "write to '$_C16942_MAIN_RE/redirect-17015\\.out' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17015): checks stderr redirection before an escaped separator" \
+    "echo hi 2> \"$WT_REPO_LINKED/redirect-17015.err\" a\\; cp /tmp/a /tmp/b" \
+    "write to '$_C16942_MAIN_RE/redirect-17015\\.err' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17015): checks the original write verb's operands before an escaped separator" \
+    "mkdir -p \"$WT_REPO_LINKED/dir-17015\" a\\; cp /tmp/a /tmp/b" \
+    "write to '$_C16942_MAIN_RE/dir-17015' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): a local redirect and local operands stay allowed" \
+    "echo hi >local.out a\\; mkdir local-dir" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17140): keeps the conservative match after an attached escaped separator" \
+    "true; echo \"a b\" a\\;cp /tmp/a \"$WT_REPO_LINKED/compat-17015\"" \
+    "write to '$_C16942_MAIN_RE/compat-17015' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
 # 20261201-r23): `wt_write_tmp_cwd_loop_var_safe()` allows a leaf `$var<suffix>`

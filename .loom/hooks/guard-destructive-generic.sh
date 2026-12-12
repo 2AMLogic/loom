@@ -2224,8 +2224,8 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # In multiline mode, qsplit_redir[k] marks a split inside an unquoted
 # descriptor duplication or clobber redirection. The write scan uses it to
 # carry its directory state across the operand without changing segmentation.
-# With write_scope, escaped separators stay in their word. Other callers
-# retain their conservative segmentation for command matching.
+# With write_scope, escaped separators stay in their word. qsplit_escape
+# records their positions in the output for conservative write-verb matching.
 #
 # `&>` / `&>>` IS A REDIRECTION, NOT A SEPARATOR (#16203). bash reads `cmd &>f`
 # and `cmd &>>f` as ONE simple command with a combined stdout+stderr redirect;
@@ -2251,7 +2251,9 @@ function qsplit(s, join_lines_only, multiline_ops, write_scope,   n, i, c, j, qc
     DQ = sprintf("%c", 34)   # double quote
     ob_reset()
     qsplit_nops = 0
+    qsplit_nescapes = 0
     if (multiline_ops) delete qsplit_redir
+    if (write_scope) delete qsplit_escape
     n = split(s, C, "")      # C[i] is character i of s; see the note above _HASLIVESUBST_AWK (#16267)
     # OUTPUT IN RUNS, NOT BYTES (#16488). The one-true-awk mallocs and copies
     # the whole left operand at EVERY concatenation, so building `out` one
@@ -2455,9 +2457,14 @@ function qsplit(s, join_lines_only, multiline_ops, write_scope,   n, i, c, j, qc
             i += 2
             continue
         }
-        if (c == "\\" && ((multiline_ops && C[i + 1] ~ /[<>]/) ||
-                          (write_scope && C[i + 1] ~ /[;&|]/))) {
-            i += 2   # the escaped byte is literal; the next byte can still end the list
+        if (c == "\\" && multiline_ops && (C[i + 1] == "<" || C[i + 1] == ">")) {
+            i += 2
+            continue
+        }
+        if (c == "\\" && write_scope && C[i + 1] != "" && index(";&|", C[i + 1])) {
+            # Include the pending verbatim run in the one-based output position.
+            qsplit_escape[++qsplit_nescapes] = length(_oo) + _obn + i - run + 2
+            i += 2
             continue
         }
         if (c == "\\" && i < n && C[i + 1] == "\n") {
@@ -5619,7 +5626,7 @@ _DQSUBST_AWK='
 # process-substitution form), a heredoc opener (the opaque interpreter-heredoc
 # write marker, which the masker of that scan derives from a "<<" block), or
 # one of the five COMMAND-WORD idioms at a token boundary (tee / sed -i / cp /
-# mv / mkdir are keyed on toks[1], so in the raw text the word is always
+# mv / mkdir are keyed on a command word, so in the raw text it is always
 # delimited by non-word bytes). A span with none of them cannot yield a
 # target and is dropped here, which is what keeps a routine
 # "$(git rev-parse HEAD)" at one small fork instead of a second full scan.
@@ -12630,6 +12637,280 @@ function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
         }
     }
 }
+# Emit targets for a write idiom using operand indexes in the original segment.
+# Return whether the verb was recognized so the legacy match stops at one.
+function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pending, have_script, end_opts, sed_skip, mkdir_skip) {
+    if (verb == "tee") {
+        for (j = first_operand; j <= m; j++) {
+            if (j in stdin_redir) continue
+            if (j in numfd_redir) continue
+            if (toks[j] == "" || toks[j] ~ /^-/) continue
+            # Heredoc/herestring redirection (attached or quoted
+            # delimiter, or the bare double-angle-bracket / dashed
+            # form, plus the triple-angle-bracket herestring) is a
+            # REDIRECTION OPERATOR feeding the tee commands stdin,
+            # never a write-target argument -- but it is still just
+            # another whitespace-bounded non-flag token to this
+            # scanner, so without this exclusion the delimiter (or the
+            # operator itself, in the space-separated bare spelling)
+            # was misread as an extra file target and resolved against
+            # curcwd, producing a bogus "<repo>/<<EOF" write that the
+            # worktree-isolation check below then falsely denied
+            # (#5232). A BARE operator token (`<<`, `<<-`, `<<<` with
+            # no attached delimiter/content) also consumes the ONE
+            # following word -- the heredoc delimiter, or the
+            # herestring content. Consuming exactly one word is
+            # shell-accurate for both: a herestring takes a single
+            # word, so in `tee f <<< a b` the `b` really IS a tee
+            # operand and must still be scanned.
+            if (toks[j] ~ /^<<-?/) {
+                if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
+                continue
+            }
+            print curcwd SEP resolve_var_q(toks[j])
+        }
+    } else if (verb == "sed") {
+        has_i = 0
+        # BSD `-i` SEPARATE-ARGUMENT FORM (#5674): unlike GNU sed
+        # (where the -i option optional backup suffix is always
+        # ATTACHED to the same token -- bare `-i` or `-i.bak` -- so
+        # the very next
+        # non-flag token is always the mandatory SCRIPT argument, not
+        # a file), BSD/macOS sed requires `-i` to take its backup
+        # suffix as a SEPARATE following token, almost always the
+        # empty string (`sed -i` followed by an empty-quote argument
+        # then the script, e.g. `sed -i EMPTYQUOTES s/a/b/ file` --
+        # the idiom every reported false positive used). That
+        # inserts ONE EXTRA
+        # non-file token (the suffix) before the script, so the
+        # "skip exactly nfargs[1]" logic below -- correct for GNU,
+        # where nfargs[1] IS the script -- instead skips the suffix
+        # and lets the SCRIPT (nfargs[2], e.g. `s/a/b/`) fall through
+        # as a phantom file target, resolved against curcwd and
+        # denied as a worktree-confinement bypass for a file that was
+        # never actually written.
+        #
+        # Detected narrowly and safely: only a BARE `-i` token (not
+        # `-i.bak`, which is unambiguous GNU-attached-form and
+        # already handled) immediately followed by a token that,
+        # quote-stripped, is the EMPTY STRING -- never a plausible
+        # relative path and never a meaningful backup suffix on its
+        # own, so treating it purely as "the BSD marker" cannot hide
+        # a real write target. sed_skip then covers both the suffix
+        # AND the script (2 tokens) instead of just the script (1);
+        # every FILE argument after that is still fully scanned, so a
+        # genuine main-checkout target among them still denies.
+        bare_i_pending = 0
+        have_script = 0
+        end_opts = 0
+        sed_skip = 1
+        nf = 0
+        delete nfargs
+        for (j = first_operand; j <= m; j++) {
+            if (j in stdin_redir) continue
+            if (j in numfd_redir) continue
+            # `--` ends options (#11074): every later token -- even one
+            # spelled `-e`/`-f`/`--file=x` -- is an operand, never a
+            # script option that could swallow the next file.
+            if (!end_opts && toks[j] == "--") { end_opts = 1; continue }
+            if (end_opts) {
+                if (toks[j] == "") continue
+                if (toks[j] ~ /^<<-?/) {
+                    if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
+                    continue
+                }
+                nf++
+                nfargs[nf] = toks[j]
+                bare_i_pending = 0
+                continue
+            }
+            if (toks[j] == "-i") { has_i = 1; bare_i_pending = 1; continue }
+            if (toks[j] ~ /^-i/) has_i = 1
+            # Script options (#11074): `-e`/`-f`/`--expression`/`--file`
+            # (or a short cluster ending in e/f with no `i` before it --
+            # after `i` the rest is the backup suffix) take the NEXT
+            # token as script text/file, never a file operand; attached
+            # forms (`-es/a/b/`, `--file=s.sed`) carry it in-token. Either
+            # way there is no positional script: every remaining
+            # non-option token is a file.
+            if (toks[j] == "--expression" || toks[j] == "--file" || toks[j] ~ /^-[^-eif]*[ef]$/) {
+                have_script = 1; bare_i_pending = 0; j++; continue
+            }
+            if (toks[j] ~ /^--(expression|file)=/ || toks[j] ~ /^-[^-eif]*[ef]./) {
+                have_script = 1; bare_i_pending = 0; continue
+            }
+            if (toks[j] ~ /^-/) continue
+            if (toks[j] == "") continue
+            # Same heredoc/herestring exclusion as the `tee` branch
+            # above (#5232) -- a trailing `sed -i ... file <<EOF` (or
+            # `... <<< word`) must not misread the redirection
+            # operator, its delimiter, or the herestring content as an
+            # extra file operand.
+            if (toks[j] ~ /^<<-?/) {
+                if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
+                continue
+            }
+            nf++
+            nfargs[nf] = toks[j]
+            if (bare_i_pending && nf == 1 && strip_cd_quoting(toks[j]) == "") {
+                sed_skip = 2
+            }
+            bare_i_pending = 0
+        }
+        # With -e/-f there is no positional script: only the BSD `-i ''`
+        # suffix token (sed_skip == 2 -> 1) is left to skip.
+        if (have_script) sed_skip = (sed_skip == 2) ? 1 : 0
+        if (has_i && nf > sed_skip) {
+            for (j = sed_skip + 1; j <= nf; j++) print curcwd SEP resolve_var_q(nfargs[j])
+        }
+    } else if (verb == "cp" || verb == "mv") {
+        nf = 0
+        delete nfargs
+        for (j = first_operand; j <= m; j++) {
+            if (j in stdin_redir) continue
+            if (j in numfd_redir) continue
+            if (toks[j] ~ /^-/) continue
+            if (toks[j] == "") continue
+            # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
+            # attached to the command is a REDIRECTION OPERATOR (plus, in
+            # the spaced form, its own operand), never a cp/mv operand:
+            # the rule emit_rm() already applies for `rm`. The cp/mv twin
+            # of the stdin_redir / numfd_redir exclusions above, covering
+            # what those two leave out -- no leading fd digit (`>`, `>>`;
+            # #6326 requires one on purpose), the `&` of `&>`/`&>>`, and
+            # the `{varname}` fd form bash allows in place of digits. The
+            # numbered spellings are matched again on purpose, so the
+            # rule holds in this branch on its own.
+            #
+            # WHY ONLY THIS BRANCH (#6326 left a bare `>` flowing into
+            # the idiom loops on purpose): tee / sed -i / mkdir emit
+            # EVERY operand, so a `>` token and the target after it
+            # still reach the confinement check there as extra targets,
+            # and emit_redirs() judges that target anyway. cp/mv alone
+            # takes the LAST operand as the destination, so a trailing
+            # operator -- spaced form: the operator AND its operand --
+            # DISPLACED the real destination instead: from a managed
+            # worktree, `cp src <main>/defaults/hooks/x.sh > /dev/null`
+            # judged `/dev/null` as the copy destination and ALLOWED a
+            # copy over a guard hook in the main checkout -- the #4178
+            # incident shape, reached with one trailing redirect.
+            #
+            # ATTACHED form (`>/dev/null`, `>>log`, `&>log`): the one
+            # token carries the operator and its target; skip it. BARE
+            # form (`>`, `>>`, `&>`): skip it AND the ONE following
+            # word, its operand. An operand starting with `&` is taken
+            # too (numfd_redir / emit_redirs() leave it: a dup-to-fd
+            # operand is no write TARGET) -- it is no cp/mv operand
+            # either. A bare operator that ends its segment consumes
+            # nothing: qsplit() cuts at the `&` of `>&2` and the `|` of
+            # `>|`, so each reaches here as a lone `>`.
+            #
+            # The bare test runs FIRST and the attached one refuses a
+            # second `>`, for the same reason emit_redirs() does: `>>?`
+            # takes one optional byte, so a lone `>>` would else read as
+            # `>` with an attached `>` and leave its real operand in the
+            # destination slot.
+            #
+            # `>(` is NOT matched: a process substitution is a WORD (for
+            # cp/mv, the destination /dev/fd/N pipe), not an operator --
+            # the carve-out emit_redirs() makes (#13814).
+            #
+            # The MATCH test reads mtoks[] (quote-masked, #4245), so a `>`
+            # that is only quoted DATA is never taken for the operator.
+            # Skipping only REMOVES tokens from the operand list, so the
+            # real destination is what gets judged, and the redirect
+            # target itself is still emitted by emit_redirs().
+            if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?$/) {
+                if (j + 1 <= m && toks[j+1] != "") j++
+                continue
+            }
+            if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?[^ \t&(>]/) continue
+            # Same heredoc/herestring exclusion as the `tee` branch
+            # above (#5232) -- without it a trailing `<<EOF` (or
+            # `<<< word`) after the real cp/mv operands was misread as
+            # the LAST non-flag token (the field this branch treats as
+            # the destination), so it would win over the real
+            # destination entirely.
+            if (toks[j] ~ /^<<-?/) {
+                if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
+                continue
+            }
+            nf++
+            nfargs[nf] = toks[j]
+        }
+        if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
+    } else if (verb == "mkdir") {
+        # `mkdir` (with or without `-p`, and other common flags such
+        # as `-m`) is a write idiom -- it creates a directory -- but
+        # was never recognized here at all (ported from sky130-modexp
+        # fdced41, #7945), so `mkdir -p "../../../pwned-dir"` from
+        # inside a Loom-managed worktree silently ALLOWed directory
+        # creation outside the worktree into the main repo checkout,
+        # with zero ask/deny/telemetry, even though the equivalent
+        # cp/mv/>/tee/sed -i idioms are correctly confined. Every
+        # non-flag argument is a DIRECTORY TARGET (unlike cp/mv,
+        # which take exactly one destination): `mkdir -p dir1 dir2`
+        # really does create BOTH, so every one of them is scanned
+        # and printed here, not just the first or the last -- each
+        # flows through the identical curcwd-join + resolve_var_q()
+        # same-command variable resolution path every other write
+        # idiom uses, then the same worktree-write-confinement check
+        # downstream.
+        delete mkdir_skip
+        for (j = first_operand; j <= m; j++) {
+            if (j in stdin_redir) continue
+            if (j in numfd_redir) continue
+            if (toks[j] == "") continue
+            if (j in mkdir_skip) continue
+            # Same heredoc/herestring exclusion as the `tee`/`cp`/`mv`
+            # branches above (#5232) -- a trailing `<<EOF` (or
+            # `<<< word`) after the real mkdir operands must not be
+            # misread as an extra directory target.
+            if (toks[j] ~ /^<<-?/) {
+                if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
+                continue
+            }
+            if (toks[j] ~ /^-/) {
+                # `-m MODE` / `--mode MODE` (SEPARATE-argument form,
+                # e.g. `mkdir -m 0755 dir`) consumes the NEXT token
+                # as the mode value, not a directory target --
+                # mirrors the `sed -i` BSD-separate-argument handling
+                # above (#5674). The far more common ATTACHED forms
+                # (`-m0755`, `--mode=0755`) are already excluded by
+                # the leading `-` test itself and consume nothing
+                # extra.
+                if (toks[j] == "-m" || toks[j] == "--mode") {
+                    if (j + 1 <= m) mkdir_skip[j + 1] = 1
+                }
+                continue
+            }
+            print curcwd SEP resolve_var_q(toks[j])
+        }
+    } else return 0
+    return 1
+}
+# #17140 keeps a conservative verb match immediately after an escaped
+# separator. Use the lexer positions and the original operands, so this
+# match preserves the redirections and operands of the actual command.
+function emit_escaped_write_verb(   base, cut, j, pos, last, chars) {
+    base = segment_start + stripped
+    while (escape_cursor <= qsplit_nescapes && qsplit_escape[escape_cursor] <= base) escape_cursor++
+    if (escape_cursor > qsplit_nescapes || qsplit_escape[escape_cursor] >= segment_end) return
+
+    split(wseg, chars, "")
+    pos = 1
+    for (j = 1; j <= m && escape_cursor <= qsplit_nescapes; j++) {
+        while (chars[pos] == " " || chars[pos] == "\t") pos++
+        last = pos + length(toks[j]) - 1
+        while (escape_cursor <= qsplit_nescapes && (cut = qsplit_escape[escape_cursor] - base) <= last) {
+            escape_cursor++
+            if (cut == last) {
+                if (j < m && emit_write_verb(toks[j + 1], j + 2)) return
+            } else if (emit_write_verb(substr(toks[j], cut - pos + 2), j + 1)) return
+        }
+        pos = last + 1
+    }
+}
 # Bash accepts an fd number, a close (-), or a move (fd followed by an
 # unquoted -). Only stdout also accepts a filename with >&. A leading
 # unquoted - is a close token, so any suffix is not part of a filename.
@@ -12887,9 +13168,13 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         n = split($0, segs, "\n")
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
+        escape_cursor = 1
+        segment_end = 0
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             origlen = length(seg)
+            segment_start = segment_end
+            segment_end += origlen + 1
             sub(/^[ \t]+/, "", seg)
             sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
@@ -13334,20 +13619,6 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # LAST-operand destination of cp/mv (the #5369 displacement, through
             # `<>`). Kind 3 (a form bash rejects) names no file and is marked
             # for the same reason.
-            # An escaped separator stays inside its word for the directory
-            # tracking above (#17140), but the write scan keeps its
-            # conservative match: bash runs no second command after `a\;`,
-            # yet a write verb right behind one is still read as a command
-            # word, as the pre-split scan did. Directory state is already
-            # settled, so only the verb dispatch below sees the shifted words.
-            for (j = 1; j < m; j++) {
-                if (toks[j] ~ /\\[;&|]$/ && toks[j+1] ~ /^(tee|sed|cp|mv|mkdir)$/) {
-                    for (k = j + 1; k <= m; k++) { toks[k - j] = toks[k]; mtoks[k - j] = mtoks[k] }
-                    for (k = m - j + 1; k <= m; k++) { delete toks[k]; delete mtoks[k] }
-                    m -= j; mm = m
-                    break
-                }
-            }
             delete numfd_redir
             for (j = 1; j <= m; j++) {
                 if (toks[j] == "") continue
@@ -13364,253 +13635,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 if (rw == 1 && j + 1 <= m && toks[j+1] != "") numfd_redir[j+1] = 1
             }
 
-            if (toks[1] == "tee") {
-                for (j = 2; j <= m; j++) {
-                    if (j in stdin_redir) continue
-                    if (j in numfd_redir) continue
-                    if (toks[j] == "" || toks[j] ~ /^-/) continue
-                    # Heredoc/herestring redirection (attached or quoted
-                    # delimiter, or the bare double-angle-bracket / dashed
-                    # form, plus the triple-angle-bracket herestring) is a
-                    # REDIRECTION OPERATOR feeding the tee commands stdin,
-                    # never a write-target argument -- but it is still just
-                    # another whitespace-bounded non-flag token to this
-                    # scanner, so without this exclusion the delimiter (or the
-                    # operator itself, in the space-separated bare spelling)
-                    # was misread as an extra file target and resolved against
-                    # curcwd, producing a bogus "<repo>/<<EOF" write that the
-                    # worktree-isolation check below then falsely denied
-                    # (#5232). A BARE operator token (`<<`, `<<-`, `<<<` with
-                    # no attached delimiter/content) also consumes the ONE
-                    # following word -- the heredoc delimiter, or the
-                    # herestring content. Consuming exactly one word is
-                    # shell-accurate for both: a herestring takes a single
-                    # word, so in `tee f <<< a b` the `b` really IS a tee
-                    # operand and must still be scanned.
-                    if (toks[j] ~ /^<<-?/) {
-                        if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
-                        continue
-                    }
-                    print curcwd SEP resolve_var_q(toks[j])
-                }
-            } else if (toks[1] == "sed") {
-                has_i = 0
-                # BSD `-i` SEPARATE-ARGUMENT FORM (#5674): unlike GNU sed
-                # (where the -i option optional backup suffix is always
-                # ATTACHED to the same token -- bare `-i` or `-i.bak` -- so
-                # the very next
-                # non-flag token is always the mandatory SCRIPT argument, not
-                # a file), BSD/macOS sed requires `-i` to take its backup
-                # suffix as a SEPARATE following token, almost always the
-                # empty string (`sed -i` followed by an empty-quote argument
-                # then the script, e.g. `sed -i EMPTYQUOTES s/a/b/ file` --
-                # the idiom every reported false positive used). That
-                # inserts ONE EXTRA
-                # non-file token (the suffix) before the script, so the
-                # "skip exactly nfargs[1]" logic below -- correct for GNU,
-                # where nfargs[1] IS the script -- instead skips the suffix
-                # and lets the SCRIPT (nfargs[2], e.g. `s/a/b/`) fall through
-                # as a phantom file target, resolved against curcwd and
-                # denied as a worktree-confinement bypass for a file that was
-                # never actually written.
-                #
-                # Detected narrowly and safely: only a BARE `-i` token (not
-                # `-i.bak`, which is unambiguous GNU-attached-form and
-                # already handled) immediately followed by a token that,
-                # quote-stripped, is the EMPTY STRING -- never a plausible
-                # relative path and never a meaningful backup suffix on its
-                # own, so treating it purely as "the BSD marker" cannot hide
-                # a real write target. sed_skip then covers both the suffix
-                # AND the script (2 tokens) instead of just the script (1);
-                # every FILE argument after that is still fully scanned, so a
-                # genuine main-checkout target among them still denies.
-                bare_i_pending = 0
-                have_script = 0
-                end_opts = 0
-                sed_skip = 1
-                nf = 0
-                delete nfargs
-                for (j = 2; j <= m; j++) {
-                    if (j in stdin_redir) continue
-                    if (j in numfd_redir) continue
-                    # `--` ends options (#11074): every later token -- even one
-                    # spelled `-e`/`-f`/`--file=x` -- is an operand, never a
-                    # script option that could swallow the next file.
-                    if (!end_opts && toks[j] == "--") { end_opts = 1; continue }
-                    if (end_opts) {
-                        if (toks[j] == "") continue
-                        if (toks[j] ~ /^<<-?/) {
-                            if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
-                            continue
-                        }
-                        nf++
-                        nfargs[nf] = toks[j]
-                        bare_i_pending = 0
-                        continue
-                    }
-                    if (toks[j] == "-i") { has_i = 1; bare_i_pending = 1; continue }
-                    if (toks[j] ~ /^-i/) has_i = 1
-                    # Script options (#11074): `-e`/`-f`/`--expression`/`--file`
-                    # (or a short cluster ending in e/f with no `i` before it --
-                    # after `i` the rest is the backup suffix) take the NEXT
-                    # token as script text/file, never a file operand; attached
-                    # forms (`-es/a/b/`, `--file=s.sed`) carry it in-token. Either
-                    # way there is no positional script: every remaining
-                    # non-option token is a file.
-                    if (toks[j] == "--expression" || toks[j] == "--file" || toks[j] ~ /^-[^-eif]*[ef]$/) {
-                        have_script = 1; bare_i_pending = 0; j++; continue
-                    }
-                    if (toks[j] ~ /^--(expression|file)=/ || toks[j] ~ /^-[^-eif]*[ef]./) {
-                        have_script = 1; bare_i_pending = 0; continue
-                    }
-                    if (toks[j] ~ /^-/) continue
-                    if (toks[j] == "") continue
-                    # Same heredoc/herestring exclusion as the `tee` branch
-                    # above (#5232) -- a trailing `sed -i ... file <<EOF` (or
-                    # `... <<< word`) must not misread the redirection
-                    # operator, its delimiter, or the herestring content as an
-                    # extra file operand.
-                    if (toks[j] ~ /^<<-?/) {
-                        if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
-                        continue
-                    }
-                    nf++
-                    nfargs[nf] = toks[j]
-                    if (bare_i_pending && nf == 1 && strip_cd_quoting(toks[j]) == "") {
-                        sed_skip = 2
-                    }
-                    bare_i_pending = 0
-                }
-                # With -e/-f there is no positional script: only the BSD `-i ''`
-                # suffix token (sed_skip == 2 -> 1) is left to skip.
-                if (have_script) sed_skip = (sed_skip == 2) ? 1 : 0
-                if (has_i && nf > sed_skip) {
-                    for (j = sed_skip + 1; j <= nf; j++) print curcwd SEP resolve_var_q(nfargs[j])
-                }
-            } else if (toks[1] == "cp" || toks[1] == "mv") {
-                nf = 0
-                delete nfargs
-                for (j = 2; j <= m; j++) {
-                    if (j in stdin_redir) continue
-                    if (j in numfd_redir) continue
-                    if (toks[j] ~ /^-/) continue
-                    if (toks[j] == "") continue
-                    # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
-                    # attached to the command is a REDIRECTION OPERATOR (plus, in
-                    # the spaced form, its own operand), never a cp/mv operand:
-                    # the rule emit_rm() already applies for `rm`. The cp/mv twin
-                    # of the stdin_redir / numfd_redir exclusions above, covering
-                    # what those two leave out -- no leading fd digit (`>`, `>>`;
-                    # #6326 requires one on purpose), the `&` of `&>`/`&>>`, and
-                    # the `{varname}` fd form bash allows in place of digits. The
-                    # numbered spellings are matched again on purpose, so the
-                    # rule holds in this branch on its own.
-                    #
-                    # WHY ONLY THIS BRANCH (#6326 left a bare `>` flowing into
-                    # the idiom loops on purpose): tee / sed -i / mkdir emit
-                    # EVERY operand, so a `>` token and the target after it
-                    # still reach the confinement check there as extra targets,
-                    # and emit_redirs() judges that target anyway. cp/mv alone
-                    # takes the LAST operand as the destination, so a trailing
-                    # operator -- spaced form: the operator AND its operand --
-                    # DISPLACED the real destination instead: from a managed
-                    # worktree, `cp src <main>/defaults/hooks/x.sh > /dev/null`
-                    # judged `/dev/null` as the copy destination and ALLOWED a
-                    # copy over a guard hook in the main checkout -- the #4178
-                    # incident shape, reached with one trailing redirect.
-                    #
-                    # ATTACHED form (`>/dev/null`, `>>log`, `&>log`): the one
-                    # token carries the operator and its target; skip it. BARE
-                    # form (`>`, `>>`, `&>`): skip it AND the ONE following
-                    # word, its operand. An operand starting with `&` is taken
-                    # too (numfd_redir / emit_redirs() leave it: a dup-to-fd
-                    # operand is no write TARGET) -- it is no cp/mv operand
-                    # either. A bare operator that ends its segment consumes
-                    # nothing: qsplit() cuts at the `&` of `>&2` and the `|` of
-                    # `>|`, so each reaches here as a lone `>`.
-                    #
-                    # The bare test runs FIRST and the attached one refuses a
-                    # second `>`, for the same reason emit_redirs() does: `>>?`
-                    # takes one optional byte, so a lone `>>` would else read as
-                    # `>` with an attached `>` and leave its real operand in the
-                    # destination slot.
-                    #
-                    # `>(` is NOT matched: a process substitution is a WORD (for
-                    # cp/mv, the destination /dev/fd/N pipe), not an operator --
-                    # the carve-out emit_redirs() makes (#13814).
-                    #
-                    # The MATCH test reads mtoks[] (quote-masked, #4245), so a `>`
-                    # that is only quoted DATA is never taken for the operator.
-                    # Skipping only REMOVES tokens from the operand list, so the
-                    # real destination is what gets judged, and the redirect
-                    # target itself is still emitted by emit_redirs().
-                    if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?$/) {
-                        if (j + 1 <= m && toks[j+1] != "") j++
-                        continue
-                    }
-                    if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?[^ \t&(>]/) continue
-                    # Same heredoc/herestring exclusion as the `tee` branch
-                    # above (#5232) -- without it a trailing `<<EOF` (or
-                    # `<<< word`) after the real cp/mv operands was misread as
-                    # the LAST non-flag token (the field this branch treats as
-                    # the destination), so it would win over the real
-                    # destination entirely.
-                    if (toks[j] ~ /^<<-?/) {
-                        if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
-                        continue
-                    }
-                    nf++
-                    nfargs[nf] = toks[j]
-                }
-                if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
-            } else if (toks[1] == "mkdir") {
-                # `mkdir` (with or without `-p`, and other common flags such
-                # as `-m`) is a write idiom -- it creates a directory -- but
-                # was never recognized here at all (ported from sky130-modexp
-                # fdced41, #7945), so `mkdir -p "../../../pwned-dir"` from
-                # inside a Loom-managed worktree silently ALLOWed directory
-                # creation outside the worktree into the main repo checkout,
-                # with zero ask/deny/telemetry, even though the equivalent
-                # cp/mv/>/tee/sed -i idioms are correctly confined. Every
-                # non-flag argument is a DIRECTORY TARGET (unlike cp/mv,
-                # which take exactly one destination): `mkdir -p dir1 dir2`
-                # really does create BOTH, so every one of them is scanned
-                # and printed here, not just the first or the last -- each
-                # flows through the identical curcwd-join + resolve_var_q()
-                # same-command variable resolution path every other write
-                # idiom uses, then the same worktree-write-confinement check
-                # downstream.
-                delete mkdir_skip
-                for (j = 2; j <= m; j++) {
-                    if (j in stdin_redir) continue
-                    if (j in numfd_redir) continue
-                    if (toks[j] == "") continue
-                    if (j in mkdir_skip) continue
-                    # Same heredoc/herestring exclusion as the `tee`/`cp`/`mv`
-                    # branches above (#5232) -- a trailing `<<EOF` (or
-                    # `<<< word`) after the real mkdir operands must not be
-                    # misread as an extra directory target.
-                    if (toks[j] ~ /^<<-?/) {
-                        if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
-                        continue
-                    }
-                    if (toks[j] ~ /^-/) {
-                        # `-m MODE` / `--mode MODE` (SEPARATE-argument form,
-                        # e.g. `mkdir -m 0755 dir`) consumes the NEXT token
-                        # as the mode value, not a directory target --
-                        # mirrors the `sed -i` BSD-separate-argument handling
-                        # above (#5674). The far more common ATTACHED forms
-                        # (`-m0755`, `--mode=0755`) are already excluded by
-                        # the leading `-` test itself and consume nothing
-                        # extra.
-                        if (toks[j] == "-m" || toks[j] == "--mode") {
-                            if (j + 1 <= m) mkdir_skip[j + 1] = 1
-                        }
-                        continue
-                    }
-                    print curcwd SEP resolve_var_q(toks[j])
-                }
-            }
+            emit_write_verb(toks[1], 2)
 
             # >/>> (and &>/&>>, #16826) redirection — token-boundary
             # detection only (never a
@@ -13623,6 +13648,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # confirmed. A fragment after an fd redirect still opens its
             # files in the directory where the whole command started.
             emit_redirs(glued ? entry_cwd[command_start[sw_depth]] : curcwd)
+            emit_escaped_write_verb()
         }
     }'
 }
