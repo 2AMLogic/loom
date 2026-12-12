@@ -363,6 +363,31 @@ mod tests {
             ),
             "minimal"
         );
+        assert_eq!(classify_model_tier(Some("gpt-6.3-astra")), "frontier");
+        assert_eq!(classify_model_tier(Some("openai/gpt-6.3-astra")), "frontier");
+        assert_eq!(classify_model_tier(Some("codex/gpt-6.3-astra")), "frontier");
+        assert_eq!(
+            classify_model_tier(Some("gpt-6.3-astra")),
+            classify_model_tier(Some("gpt-6.2-astra"))
+        );
+        assert_eq!(
+            resolve_effective_prompt_profile(
+                "auto",
+                "freehand",
+                Some("gpt-6.3-astra"),
+                Some("/loom:builder 1")
+            ),
+            "freehand"
+        );
+        assert_eq!(
+            resolve_effective_prompt_profile(
+                "auto",
+                "codex",
+                Some("gpt-6.3-astra"),
+                Some("/loom:judge 5")
+            ),
+            "minimal"
+        );
         assert_eq!(
             resolve_effective_prompt_profile(
                 "auto",
