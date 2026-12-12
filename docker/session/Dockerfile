@@ -110,31 +110,38 @@ ENV PATH="/home/loom/.local/bin:${PATH}"
 # rootfs and is never shadowed when a per-account profile volume binds over
 # `/home/loom/.codex-profile`. `install.sh` itself verifies the downloaded
 # platform archive against `codex-package_SHA256SUMS` and the release digest.
+# A checksum mismatch is fatal even when a fallback source is available.
 RUN set -euo pipefail; \
-    RELEASE_JSON="/tmp/codex-release.json"; \
-    INSTALL_SCRIPT="/tmp/codex-install.sh"; \
-    if ! curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 --max-time 60 \
-         "https://releases.openai.com/codex/releases/${CODEX_VERSION}/release.json" \
-         -o "${RELEASE_JSON}"; then \
-      curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 --max-time 60 \
-        "https://api.github.com/repos/openai/codex/releases/tags/rust-v${CODEX_VERSION}" \
-        -o "${RELEASE_JSON}"; \
-    fi; \
-    INSTALL_URL="$(jq -er 'first(.assets[] | select(.name == "install.sh") | .browser_download_url)' "${RELEASE_JSON}")"; \
-    INSTALL_DIGEST="$(jq -er 'first(.assets[] | select(.name == "install.sh") | .digest)' "${RELEASE_JSON}")"; \
-    if [[ ! "${INSTALL_DIGEST}" =~ ^sha256:[0-9a-fA-F]{64}$ ]]; then \
-      echo "FATAL: missing or malformed sha256 digest for Codex ${CODEX_VERSION} install.sh: '${INSTALL_DIGEST}'" >&2; \
+    DOWNLOAD_DIR="$(mktemp -d)"; \
+    trap 'rm -rf -- "$DOWNLOAD_DIR"' EXIT; \
+    RELEASE_JSON="${DOWNLOAD_DIR}/release.json"; \
+    INSTALL_SCRIPT="${DOWNLOAD_DIR}/install.sh"; \
+    CURL=(curl -fsSL --retry 5 --retry-all-errors --retry-max-time 60 --connect-timeout 30 --max-time 60); \
+    fetch_codex_installer() { \
+      local asset url digest; \
+      "${CURL[@]}" --output "${RELEASE_JSON}" "$1" || return; \
+      asset="$(jq -ers 'select(length == 1) | .[0] \
+        | first(.assets[] | select(.name == "install.sh")) \
+        | select((.browser_download_url | strings | test("^https://[^[:space:][:cntrl:]]+\\z")) \
+          and (.digest | strings | test("^sha256:[0-9a-fA-F]{64}\\z"))) \
+        | [.browser_download_url, .digest] | @tsv' "${RELEASE_JSON}")" || { \
+          echo "No install.sh asset with a published SHA-256 in $1" >&2; \
+          return 1; \
+        }; \
+      IFS=$'\t' read -r url digest <<< "$asset"; \
+      "${CURL[@]}" --output "${INSTALL_SCRIPT}" "$url" || return; \
+      INSTALL_SHA256="${digest#sha256:}"; \
+    }; \
+    if ! fetch_codex_installer "https://releases.openai.com/codex/releases/${CODEX_VERSION}/release.json" \
+      && ! fetch_codex_installer "https://api.github.com/repos/openai/codex/releases/tags/rust-v${CODEX_VERSION}"; then \
+      echo "FATAL: could not download Codex ${CODEX_VERSION} install.sh from OpenAI or GitHub" >&2; \
       exit 1; \
     fi; \
-    INSTALL_SHA256="${INSTALL_DIGEST#sha256:}"; \
-    curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 --max-time 60 \
-      "${INSTALL_URL}" -o "${INSTALL_SCRIPT}"; \
-    echo "${INSTALL_SHA256}  ${INSTALL_SCRIPT}" | sha256sum -c -; \
+    printf '%s  %s\n' "${INSTALL_SHA256}" "${INSTALL_SCRIPT}" | sha256sum -c -; \
     CODEX_NON_INTERACTIVE=1 \
       CODEX_HOME=/home/loom/.codex \
       CODEX_INSTALL_DIR=/home/loom/.local/bin \
       sh "${INSTALL_SCRIPT}" --release "${CODEX_VERSION}"; \
-    rm -f "${INSTALL_SCRIPT}" "${RELEASE_JSON}"; \
     if [ -x /home/loom/.codex/packages/standalone/current/bin/codex-code-mode-host ] \
          && [ ! -e /home/loom/.local/bin/codex-code-mode-host ]; then \
       ln -s /home/loom/.codex/packages/standalone/current/bin/codex-code-mode-host \
@@ -144,7 +151,12 @@ RUN set -euo pipefail; \
     test -x /home/loom/.local/bin/codex-code-mode-host; \
     CODEX_VERSION_OUTPUT="$(codex --version)"; \
     echo "Installed: ${CODEX_VERSION_OUTPUT}"; \
-    CODEX_ACTUAL="$(echo "${CODEX_VERSION_OUTPUT}" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"; \
+    CODEX_VERSION_RE='^codex-cli ([0-9]+\.[0-9]+\.[0-9]+)$'; \
+    if [[ ! "${CODEX_VERSION_OUTPUT}" =~ ${CODEX_VERSION_RE} ]]; then \
+      echo "FATAL: unrecognized codex --version output: ${CODEX_VERSION_OUTPUT}" >&2; \
+      exit 1; \
+    fi; \
+    CODEX_ACTUAL="${BASH_REMATCH[1]}"; \
     if [ "${CODEX_ACTUAL}" != "${CODEX_VERSION}" ]; then \
       echo "FATAL: codex ${CODEX_ACTUAL} != pinned ${CODEX_VERSION}" >&2; \
       exit 1; \

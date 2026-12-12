@@ -59,9 +59,11 @@ fi
 # (.loom/docs/runtime-adapters.md). Run as a one-shot container — this does
 # NOT need the persistent session to be up, so it runs before the container
 # under test is started below.
-CODEX_VERSION_OUT=$(docker run --rm --entrypoint bash "$IMAGE" -lc "codex --version" 2>&1)
-CODEX_ACTUAL=$(echo "$CODEX_VERSION_OUT" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
-if [[ -n "$CODEX_ACTUAL" ]]; then
+CODEX_VERSION_RE='^codex-cli ([0-9]+\.[0-9]+\.[0-9]+)$'
+if ! CODEX_VERSION_OUT=$(docker run --rm --entrypoint codex "$IMAGE" --version); then
+    fail "codex --version exited unsuccessfully: $CODEX_VERSION_OUT"
+elif [[ "$CODEX_VERSION_OUT" =~ $CODEX_VERSION_RE ]]; then
+    CODEX_ACTUAL="${BASH_REMATCH[1]}"
     LOWEST=$(printf '%s\n%s\n' "$CODEX_MIN_VERSION" "$CODEX_ACTUAL" | sort -V | head -1)
     if [[ "$LOWEST" == "$CODEX_MIN_VERSION" ]]; then
         pass "codex --version meets the $CODEX_MIN_VERSION floor: $CODEX_ACTUAL"
@@ -80,19 +82,17 @@ if RO_PROFILE_OUT=$(docker run --rm --network none --user 1000:1000 --read-only 
     --tmpfs /tmp:rw,nosuid,nodev,size=64m \
     --tmpfs /home/loom/.codex-profile:rw,nosuid,nodev,size=64m,uid=1000,gid=1000 \
     --env CODEX_HOME=/home/loom/.codex-profile \
-    --entrypoint bash "$IMAGE" -lc 'set -e; printf "%s\n%s\n" "$(codex --version)" "$(readlink -f "$(command -v codex)")"' 2>&1); then
-    RO_PROFILE_LINE1="${RO_PROFILE_OUT%%$'\n'*}"
-    RO_PROFILE_BIN="${RO_PROFILE_OUT##*$'\n'}"
-    RO_PROFILE_BIN="${RO_PROFILE_BIN%$'\r'}"
-    RO_PROFILE_VER=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' <<< "$RO_PROFILE_LINE1" || true)
-    RO_PROFILE_VER="${RO_PROFILE_VER%%$'\n'*}"
-    if [[ -n "$RO_PROFILE_VER" && "$RO_PROFILE_BIN" == /* && "$RO_PROFILE_BIN" != /home/loom/.codex-profile* ]]; then
-        pass "codex --version works with a fresh tmpfs over /home/loom/.codex-profile on --read-only rootfs ($RO_PROFILE_VER -> $RO_PROFILE_BIN)"
+    --entrypoint bash "$IMAGE" -lc 'codex --version && path=$(command -v codex) && readlink -e "$path"'); then
+    RO_PROFILE_VERSION="${RO_PROFILE_OUT%%$'\n'*}"
+    RO_PROFILE_BIN="${RO_PROFILE_OUT#*$'\n'}"
+    if [[ "$RO_PROFILE_VERSION" =~ $CODEX_VERSION_RE \
+        && "$RO_PROFILE_BIN" == /home/loom/.codex/packages/standalone/releases/*/bin/codex ]]; then
+        pass "codex --version works with a fresh tmpfs over /home/loom/.codex-profile on --read-only rootfs (${BASH_REMATCH[1]} -> $RO_PROFILE_BIN)"
     else
-        fail "codex failed or resolved under /home/loom/.codex-profile with a fresh mount on --read-only rootfs: $RO_PROFILE_OUT"
+        fail "expected a Codex version and standalone executable path with a fresh profile on --read-only rootfs: $RO_PROFILE_OUT"
     fi
 else
-    fail "codex --version failed with a fresh tmpfs over /home/loom/.codex-profile on --read-only rootfs: $RO_PROFILE_OUT"
+    fail "codex --version or executable resolution failed with a fresh profile on --read-only rootfs: $RO_PROFILE_OUT"
 fi
 
 # 3. Start the container the way a real session container runs: detached,
@@ -296,8 +296,8 @@ fi
 # so this assertion is what makes "0.149.1 is what the bundle was sealed
 # against" a fact about the image rather than a claim about the Dockerfile.
 SEALED_CLI=$(echo "$CONTROL_MANIFEST" | jq -r '.codex_cli // ""' 2>/dev/null)
-OBSERVED_CLI=$(docker exec "$CONTAINER_NAME" bash -lc 'codex --version' 2>&1 | tr -d '\r')
-if [[ -n "$SEALED_CLI" && "$SEALED_CLI" == "$OBSERVED_CLI" ]]; then
+if OBSERVED_CLI=$(docker exec "$CONTAINER_NAME" codex --version) \
+    && [[ -n "$SEALED_CLI" && "$SEALED_CLI" == "$OBSERVED_CLI" ]]; then
     pass "control bundle was sealed against the Codex CLI this image ships: $SEALED_CLI"
 else
     fail "sealed codex_cli '$SEALED_CLI' does not match the installed '$OBSERVED_CLI'"
@@ -486,8 +486,8 @@ fi
 # Codex bump that changes the wire fails HERE rather than in production.
 # `command -v codex` is the standalone installer's symlink in ~/.local/bin;
 # resolve it to the underlying native ELF binary to inspect its wire markers.
-CODEX_BIN=$(docker exec "$CONTAINER_NAME" bash -lc 'readlink -f "$(command -v codex)"' 2>/dev/null | tr -d '\r')
-if [[ -z "$CODEX_BIN" ]]; then
+if ! CODEX_BIN=$(docker exec "$CONTAINER_NAME" bash -lc 'path=$(command -v codex) && readlink -e "$path"') \
+    || [[ -z "$CODEX_BIN" ]]; then
     fail "could not locate the shipped Codex binary to assert its hook wire contract"
 else
     MISSING_WIRE=""
