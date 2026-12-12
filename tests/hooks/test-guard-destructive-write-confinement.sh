@@ -2779,7 +2779,8 @@ assert_deny "write-confinement (#12082 control): main-checkout target still deni
 # pushd, and a relative write was judged against /tmp while the real shell was
 # back in the main checkout.
 WT17038_REPO=$(make_wt_repo_linked)
-OUT17038="/tmp/loom-test-$$-17038"
+OUT17038=$(mktemp -d "${WT17038_REPO%/*}/loom-test-17038-XXXXXX")
+mkdir -p "$OUT17038/x" "$OUT17038/y"
 assert_deny_reason_matches "write-confinement (#17038): pushd inside a subshell group does not survive its closing paren -- the later popd returns to the main checkout and the relative write denies naming the target" \
     "pushd \"$OUT17038/x\" >/dev/null; ( cd \"$OUT17038/x\"; pushd \"$OUT17038/x\" >/dev/null ); popd >/dev/null; echo hi > probe.txt" \
     'probe\.txt' "$WT17038_REPO"
@@ -2827,7 +2828,7 @@ assert_deny_reason_matches "write-confinement (#17038): leaving an inner group r
      )" \
     '/defaults/inner\.txt' "$WT17038_START"
 
-rm -rf "$WT17038_REPO"
+rm -rf "$WT17038_REPO" "$OUT17038"
 
 # --- #16942: a pushd / popd BEHIND a leading redirection is the same directory
 # change as the bare word. The write-target scan read that word off the first
