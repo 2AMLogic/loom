@@ -3073,6 +3073,14 @@ assert_allow "write-confinement (#17015): a quoted substitution is data and does
     "prepare() { mkdir -p .; }; printf '%s' '\$(pwd)' '\`pwd\`' \"\\\$(pwd)\"" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#17015): an unset function no longer shadows a builtin" \
     "printf() { mkdir -p .; }; unset -f printf; printf '%s' ready" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a pwd substitution does not replay an unrelated function" \
+    "prepare() { mkdir -p .; }; printf '%s\\n' \"\$(pwd)\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): trap -p only prints and does not replay a function" \
+    'prepare() { mkdir -p .; }; trap -p EXIT' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): readonly on one function does not keep another after unset" \
+    "helper() { :; }; readonly -f helper; printf() { mkdir -p .; }; unset -f printf; printf '%s' ready" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a redirection before the shopt option still enables lastpipe" \
+    "shopt >/dev/null -s lastpipe && { : | cd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#17015): wrapped unset accepts multiple function names" \
     "printf() { mkdir -p .; }; prepare() { mkdir -p .; }; builtin unset -f -- prepare printf; printf '%s' ready" "$WT_REPO_LINKED"
 assert_deny "write-confinement (#17015): a skipped unset leaves the function visible" \

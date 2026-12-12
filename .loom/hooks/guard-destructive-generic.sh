@@ -10583,7 +10583,8 @@ function apply_pipeline_option(state, change) {
 function shopt_change(words, count, first,   k, word, enable, disable, oflag, hit, names) {
     for (k = first; k <= count; k++) {
         word = strip_cd_quoting(words[k])
-        if (word ~ /^[<>&0-9]*[<>]/) break
+        if (word ~ /^[0-9]*(&>>?|>>|>\||>&|<&|<>|<<<|<<-?|>|<)$/) { k++; continue }
+        if (word ~ /^[0-9]*&?[<>]/) continue
         if (!names && word == "--") { names = 1; continue }
         if (!names && word ~ /^-/) {
             if (word !~ /^-[suqpo]+$/) return 0
@@ -12678,6 +12679,21 @@ function queue_write_call(binding, cwd,   key, job) {
     possible_scope[job] = function_top
     possible_cwd[job] = cwd
 }
+# True when the text names a visible function as a whole word.
+function mentions_write_function(text,   binding, name, rest, p, before, after) {
+    for (binding = function_top; binding; binding = function_previous[binding]) {
+        name = function_name[binding]
+        if (name == "") continue
+        rest = text
+        while ((p = index(rest, name)) > 0) {
+            before = p > 1 ? substr(rest, p - 1, 1) : " "
+            after = substr(rest, p + length(name), 1)
+            if (before !~ /[A-Za-z0-9_.:@%+-]/ && after !~ /[A-Za-z0-9_.:@%+-]/) return 1
+            rest = substr(rest, p + length(name))
+        }
+    }
+    return 0
+}
 # An opaque call can reach the current bindings, including any alternatives
 # left by conditional definitions or removals.
 function possible_write_calls(   binding, name, seen) {
@@ -12706,10 +12722,16 @@ function track_write_function_attributes(verb, words, count, at,   word, functio
     }
     if (word == "--") at++
     if (!functions || query || at > count) return
-    if (readonly) function_attributes_unknown = 1
+    if (readonly) {
+        for (; at <= count; at++) {
+            word = cmdword_static(words[at])
+            if (CMDW_UNKNOWN) function_attributes_unknown = 1
+            else function_readonly[word] = 1
+        }
+    }
     if (exported) possible_write_calls()
 }
-function unset_write_functions(words, count, at,   word, conditional, name, binding) {
+function unset_write_functions(words, count, at,   word, conditional, cond_name, name, binding) {
     if (cmdword_static(words[at++]) != "-f") return
     while (at <= count && (word = cmdword_static(words[at])) == "-f") at++
     if (word == "--") at++
@@ -12718,11 +12740,12 @@ function unset_write_functions(words, count, at,   word, conditional, name, bind
     for (; at <= count; at++) {
         name = cmdword_static(words[at])
         if (CMDW_UNKNOWN) conditional = 1
+        cond_name = conditional || function_readonly[name]
         if (!write_function_binding(name)) continue
         binding = ++function_count
         function_name[binding] = name
         function_removed[binding] = 1
-        function_conditional[binding] = conditional
+        function_conditional[binding] = cond_name
         bind_write_function(binding)
     }
 }
@@ -12790,6 +12813,7 @@ function write_command_effect(words, count, at, simple,   raw, verb, binding, wr
     }
     if (function_top) {
         opaque_call = CMDW_UNKNOWN || verb ~ /^(eval|source|\.|trap|coproc|mapfile|readarray|complete|bind)$/
+        if (verb == "trap" && (at > count || cmdword_static(words[at]) ~ /^-[pl]+$/)) opaque_call = 0
         if (verb == "unset") unset_write_functions(words, count, at)
         track_write_function_attributes(verb, words, count, at)
         if (opaque_call) {
@@ -13684,7 +13708,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 if (sw_pending > sw_depth - outer_depth) sw_pending = sw_depth - outer_depth
             }
             if (defining || seg == "") continue
-            if (function_top && write_substitution[i]) possible_write_calls()
+            if (function_top && write_substitution[i] && mentions_write_function(wsegs[i])) possible_write_calls()
 
             # repo#600: classify the command position BEFORE the assignment
             # stripping below, on the quote-masked segment, with the shared
