@@ -3027,6 +3027,27 @@ assert_allow "write-confinement (#16942): nested jobs each restore their own cwd
 assert_deny "write-confinement (#16942): backgrounding the outer list restores the main-checkout cwd" \
     "pushd \"$WT_LINKED_DIR\" && { true & wait; } & wait; mkdir -p ." "$WT_REPO_LINKED"
 
+# Descriptor duplication and clobber operators may be attached to the
+# command word. Their punctuation keeps the AND-OR list in the foreground.
+for _redirect16942 in 'true>&2' 'true<&0' 'true>|/dev/null' 'true >&2' 'true <&0' 'true >|/dev/null'; do
+    assert_allow "write-confinement (#16942): a redirection keeps the preceding cd in the foreground ($_redirect16942)" \
+        "cd \"$WT_LINKED_DIR\" && $_redirect16942; mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_allow "write-confinement (#16942): descriptor duplication continues across an escaped newline" \
+    "cd \"$WT_LINKED_DIR\" && true>\\
+&2; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): an escaped angle before a background operator remains literal" \
+    "cd \"$WT_REPO_LINKED\" && printf '%s' \\>& wait; mkdir -p ." "$WT_LINKED_DIR"
+
+# Pipeline prefixes still put the brace group in command position. Its
+# inner background job must restore the group cwd, preserving the outer cd.
+for _prefix16942 in 'time' 'time -p' '!' 'time -p !'; do
+    assert_allow "write-confinement (#16942): $_prefix16942 before a brace group preserves its own background scope" \
+        "cd \"$WT_LINKED_DIR\" && $_prefix16942 { true & wait; }; mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_allow "write-confinement (#16942): a prefix and brace in argument position leave background scope unchanged" \
+    "cd \"$WT_REPO_LINKED\" && printf '%s' time '{' & wait; mkdir -p ." "$WT_LINKED_DIR"
+
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
 # 20261201-r23): `wt_write_tmp_cwd_loop_var_safe()` allows a leaf `$var<suffix>`

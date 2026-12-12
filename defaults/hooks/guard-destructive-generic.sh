@@ -2221,6 +2221,9 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # also records that operator in the global qsplit_op[k] (k = 1..qsplit_nops,
 # reset per call), so qsplit_op[k] is the operator BETWEEN output segments k
 # and k+1. Callers that ignore it are unaffected; parse_force_ops() reads it.
+# In multiline mode, qsplit_redir[k] marks a split inside an unquoted
+# descriptor duplication or clobber redirection. The write scan uses it to
+# carry its directory state across the operand without changing segmentation.
 #
 # `&>` / `&>>` IS A REDIRECTION, NOT A SEPARATOR (#16203). bash reads `cmd &>f`
 # and `cmd &>>f` as ONE simple command with a combined stdout+stderr redirect;
@@ -2241,11 +2244,12 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # target under a cd'd directory.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
-function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run) {
+function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run, redir_at, redir_head) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     ob_reset()
     qsplit_nops = 0
+    if (multiline_ops) delete qsplit_redir
     n = split(s, C, "")      # C[i] is character i of s; see the note above _HASLIVESUBST_AWK (#16267)
     # OUTPUT IN RUNS, NOT BYTES (#16488). The one-true-awk mallocs and copies
     # the whole left operand at EVERY concatenation, so building `out` one
@@ -2449,6 +2453,10 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
             i += 2
             continue
         }
+        if (multiline_ops && c == "\\" && (C[i + 1] == "<" || C[i + 1] == ">")) {
+            i += 2   # an escaped angle is literal, even just before & or |
+            continue
+        }
         if (c == "\\" && i < n && C[i + 1] == "\n") {
             # Unquoted line continuation (see header comment above): the real
             # shell deletes BOTH the backslash and the newline and joins the
@@ -2461,6 +2469,7 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
             # genuinely the escape character and the newline is genuinely
             # elided by the shell.
             ob_run(s, C, run, i)
+            if (redir_at == i) redir_at += 2
             i += 2
             run = i
             continue
@@ -2468,15 +2477,21 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
         # The rm scanner first joins continued physical lines, then uses the
         # operators from a separate qsplit call for each logical line.
         if (join_lines_only) { i++; continue }
+        if (multiline_ops && (c == "<" || c == ">")) {
+            redir_head = (redir_at == i) ? "" : c
+            redir_at = i + 1
+        }
         if (multiline_ops && c == "\n") qsplit_op[++qsplit_nops] = "\n"
         if (c == ";") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = ";"; i++; run = i; continue }
         if (c == "&") {
             if (i < n && C[i + 1] == "&") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&&"; i += 2; run = i; continue }
             if (i < n && C[i + 1] == ">") { i++; continue }   # &> / &>> redirection (#16203, see header)
+            if (redir_at == i && redir_head != "") qsplit_redir[qsplit_nops + 1] = 1
             ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "&"; i++; run = i; continue
         }
         if (c == "|") {
             if (i < n && C[i + 1] == "|") { ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "||"; i += 2; run = i; continue }
+            if (redir_at == i && redir_head == ">") qsplit_redir[qsplit_nops + 1] = 1
             ob_run(s, C, run, i); ob_lit("\n"); qsplit_op[++qsplit_nops] = "|"; i++; run = i; continue
         }
         i++
@@ -12494,8 +12509,9 @@ function write_boundary(k,   op) {
     }
     if (qsplit_nops != n - 1) return
     op = qsplit_op[k]
-    # qsplit cuts inside fd duplication and the clobber operator.
-    if (op ~ /^[&|]$/ && gsegs[k] ~ /(^|[ \t])[0-9]*[<>]$/) {
+    # The lexer marks redirection punctuation even when it is attached to a
+    # command word. The parallel mask excludes arithmetic and test operands.
+    if (qsplit_redir[k] && gsegs[k] ~ /[<>]$/) {
         redir_cut[k] = 1
         return
     }
@@ -12632,7 +12648,7 @@ function popd_form(si, rest,   op, raw, value, nocd, endopts) {
             rest = substr(rest, RLENGTH + 1)
             # qsplit cuts >& and <& at the ampersand. Rejoin only when it
             # immediately follows the operator; a spaced & is a separator.
-            if (rest == "" && op ~ /^[0-9]*[<>]$/ && qsplit_op[si] == "&" && si < n) {
+            if (rest == "" && op ~ /^[0-9]*[<>]$/ && qsplit_redir[si] && qsplit_op[si] == "&" && si < n) {
                 op = op "&"
                 rest = segs[++si]
             }
@@ -12891,7 +12907,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
 
             # Strip group openers to reach the command word. Parentheses run
             # in a child shell; braces share the current directory stack.
-            # Both enclose a new list of commands. qsplit() cuts on ;, &, |
+            # A brace can follow a pipeline prefix at the start of the
+            # segment. Both kinds of group enclose a new list of commands.
+            # qsplit() cuts on ;, &, |
             # and newlines only, so bash also opens a subshell in the MIDDLE
             # of a segment (`case $y in a) (cd ..`, `f() { (cd ..`, `time
             # (cd ..`). sw_mid_open() finds that `(` when it sits in command
@@ -12902,7 +12920,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # it landed wherever the cd had gone.
             while (1) {
                 if (contseg[i] || testseg[i]) break
-                if (sub(/^\{([ \t]+|$)/, "", seg)) { open_write_group("{"); continue }
+                if (sub(/^((time([ \t]+-p)?|!)[ \t]+)*\{([ \t]+|$)/, "", seg)) { open_write_group("{"); continue }
                 if (seg !~ /^\(\(/ && sub(/^\([ \t]*/, "", seg)) { open_write_group("("); continue }
                 _swo = sw_mid_open(seg)
                 if (_swo == 0) break
