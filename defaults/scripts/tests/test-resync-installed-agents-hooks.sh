@@ -295,7 +295,38 @@ if [[ $(id -u) -ne 0 ]]; then
         pass "failed hooks.json write is reported as a failure, not an update"
     else fail "rc=$RC out=$OUT"; fi
     chmod 0644 "$REPO/.agents/hooks.json"
+
+    rm -f "$REPO/.agents/hooks.json"
+    chmod 0555 "$REPO/.agents"
+    run
+    chmod 0755 "$REPO/.agents"
+    if [[ $RC -eq 1 && "$OUT" == *"PARTIAL REFRESH: 1 file(s)"* && ! -e "$REPO/.agents/hooks.json" ]]; then
+        pass "an unwritable hooks directory reports a partial refresh"
+    else fail "rc=$RC out=$OUT"; fi
 fi
+
+# Fail only the final hook-file rename, after the new JSON was generated.
+mkdir -p "$WORKDIR/bin"
+cat > "$WORKDIR/bin/mv" <<'SH'
+#!/usr/bin/env bash
+if [[ "${!#}" == */.agents/hooks.json ]]; then exit 1; fi
+exec "$REAL_MV" "$@"
+SH
+chmod +x "$WORKDIR/bin/mv"
+rm -f "$REPO/.agents/hooks.json"
+printf '#!/usr/bin/env bash\n' > "$REPO/.loom/hooks/guard-agy-bridge.sh"
+REAL_MV="$(command -v mv)" PATH="$WORKDIR/bin:$PATH" run
+if [[ $RC -eq 1 && "$OUT" == *"PARTIAL REFRESH: 1 file(s)"* && "$OUT" != *"created   .agents/hooks.json"* \
+      && ! -e "$REPO/.agents/hooks.json" && -f "$REPO/.loom/.resync-in-progress" ]] \
+      && ! compgen -G "$REPO/.agents/.hooks.json.*" >/dev/null; then
+    pass "failed hook-file rename keeps the partial-refresh marker and cleans up its temp file"
+else fail "rc=$RC out=$OUT"; fi
+
+run
+if [[ $RC -eq 0 && ! -e "$REPO/.loom/.resync-in-progress" ]] \
+      && jq -e 'has("loom-guards")' "$REPO/.agents/hooks.json" >/dev/null; then
+    pass "retry installs the hook bundle and clears the partial-refresh marker"
+else fail "rc=$RC out=$OUT"; fi
 
 echo
 echo "Ran $TESTS_RUN checks, $TESTS_FAILED failed"

@@ -255,10 +255,14 @@ fn fleet_resync_leaves_gitignored_agents_hooks_untouched() {
     let commits = fx.origin_commits();
 
     let host = Host::running(&fx, "host-a", RUNNING, defaults);
+    let local_hooks = host.root.join(".agents/hooks.json");
+    let sibling = "{ \"sibling\": {} }\n";
+    write(&local_hooks, sibling);
     let pass = host.pass();
     let report = only(&pass);
     assert_eq!(report.state, WState::W0, "{report:?}");
     assert_eq!(fx.origin_commits(), commits);
+    assert_eq!(fs::read_to_string(local_hooks).unwrap(), sibling);
     assert!(fx.forge.calls.borrow().is_empty(), "no claim when only change is gitignored");
     assert!(
         git(&fx.origin, &["ls-tree", "-r", "--name-only", "refs/heads/main"])

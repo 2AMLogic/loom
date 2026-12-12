@@ -72,8 +72,9 @@ fn pinned(path: &str, pins: &[String]) -> bool {
     })
 }
 
-/// Every destination the embedded payload ships a file at. `None` when the
-/// payload cannot be staged: nothing is then owned beyond `installed_files`.
+/// Destinations the embedded payload ships and owns outright. A settings or
+/// labels file that Loom merges with repo content stays under repo control.
+/// `None` when the payload cannot be staged.
 fn shipped() -> Option<&'static BTreeSet<String>> {
     static SHIPPED: OnceLock<Option<BTreeSet<String>>> = OnceLock::new();
     SHIPPED
@@ -197,6 +198,7 @@ mod tests {
             ".loom/config.json",
             ".claude/settings.json",
             ".agents/hooks.json",
+            ".github/labels.yml",
             ".github/workflows/ci.yml",
             "CLAUDE.md",
             "src/lib.rs",

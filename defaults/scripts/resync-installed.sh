@@ -3454,24 +3454,6 @@ migrate_repo_owned_to_project
 # process is executing; apply it here, last, via the same atomic staging path.
 apply_deferred_self_sync
 
-# ---------- clear the #5980 crash-detection marker (as soon as it is safe) ----
-#
-# N_FAILED is now fully determined — every sync_one/remove_retired_files call
-# that could ever record a failure has already run above, and nothing below
-# this point writes a payload file. Clear the marker HERE, before
-# refresh_gitignore_block()/audit_untracked_loom_paths() run, rather than
-# waiting for the very end of the script: those two read the CURRENT
-# untracked-and-unignored state of .loom/, and the marker itself is
-# untracked-and-unignored by construction until a consumer's installed
-# .gitignore has caught up to this fix — leaving it in place through the
-# audit would make a routine, fully successful run spuriously warn about its
-# own transient control file. A PARTIAL refresh (N_FAILED > 0, or #7864:
-# N_BLOCKED > 0 — a file withheld by local-divergence protection is just as
-# incomplete a refresh as a copy failure) intentionally skips this — the
-# marker must survive so the crash/partial state stays detectable, exactly as
-# the final summary block does at the bottom of the script.
-[[ "$DRY_RUN" -eq 1 || "$N_FAILED" -gt 0 || "$N_BLOCKED" -gt 0 ]] || clear_resync_marker
-
 # ---------- targeted field edit: loom-workspace package.json version (#4285) ----------
 #
 # defaults/package.json ships without a "version" field — the field was a decoy
@@ -4004,63 +3986,67 @@ ensure_agents_hooks_json() {
                 command: "../.loom/hooks/guard-agy-bridge.sh"
             }
         ]
-    }' 2>/dev/null)" || return 0
+    }' 2>/dev/null)" || {
+        err "failed to generate the .agents/hooks.json bundle"
+        record_failure ".agents/hooks.json"
+        return 1
+    }
 
-    if [[ ! -e "$hooks_json" ]]; then
-        if [[ "$DRY_RUN" -eq 1 ]]; then
-            note "  would create .agents/hooks.json (wiring \"loom-guards\" -> ../.loom/hooks/guard-agy-bridge.sh)"
-            N_UPDATED=$((N_UPDATED + 1))
+    local action=create install_cmd="mv"
+    local jq_input=(-n)
+    if [[ -e "$hooks_json" ]]; then
+        if ! jq -e 'type == "object"' "$hooks_json" >/dev/null 2>&1; then
+            warn ".agents/hooks.json is not a valid JSON object — leaving untouched."
             return 0
         fi
-        mkdir -p "$hooks_dir"
-        local tmp
-        tmp="$(mktemp "$hooks_dir/.hooks.json.XXXXXX")" || return 0
-        if jq --indent 2 -n --argjson bundle "$bundle" '{"loom-guards": $bundle}' > "$tmp" 2>/dev/null; then
-            chmod 0644 "$tmp" 2>/dev/null || true
-            mv "$tmp" "$hooks_json"
-            note "  ${GREEN}created${NC}   .agents/hooks.json (wired \"loom-guards\" -> ../.loom/hooks/guard-agy-bridge.sh)"
-            N_UPDATED=$((N_UPDATED + 1))
-        else
-            rm -f "$tmp"
-            warn "Failed to generate .agents/hooks.json."
+        if jq -e --argjson bundle "$bundle" '.["loom-guards"] == $bundle' "$hooks_json" >/dev/null 2>&1; then
+            N_UNCHANGED=$((N_UNCHANGED + 1))
+            return 0
         fi
-        return 0
+        action=update
+        install_cmd="cp"
+        jq_input=("$hooks_json")
     fi
 
-    if ! jq -e 'type == "object"' "$hooks_json" >/dev/null 2>&1; then
-        warn ".agents/hooks.json is not a valid JSON object — leaving untouched."
-        return 0
-    fi
-
-    if jq -e --argjson bundle "$bundle" '.["loom-guards"] == $bundle' "$hooks_json" >/dev/null 2>&1; then
-        N_UNCHANGED=$((N_UNCHANGED + 1))
-        return 0
-    fi
-
+    local detail='"loom-guards" -> ../.loom/hooks/guard-agy-bridge.sh'
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        note "  would update .agents/hooks.json (merge \"loom-guards\" -> ../.loom/hooks/guard-agy-bridge.sh)"
+        note "  would $action .agents/hooks.json ($detail)"
         N_UPDATED=$((N_UPDATED + 1))
         return 0
     fi
 
-    local tmp
-    tmp="$(mktemp "$hooks_dir/.hooks.json.XXXXXX")" || return 0
-    if jq --indent 2 --argjson bundle "$bundle" '. + {"loom-guards": $bundle}' "$hooks_json" > "$tmp" 2>/dev/null; then
-        if cp "$tmp" "$hooks_json" 2>/dev/null; then
-            rm -f "$tmp"
-            note "  ${GREEN}updated${NC}   .agents/hooks.json (merged \"loom-guards\" -> ../.loom/hooks/guard-agy-bridge.sh)"
-            N_UPDATED=$((N_UPDATED + 1))
-        else
-            rm -f "$tmp"
-            err "failed to update .agents/hooks.json"
-            record_failure ".agents/hooks.json"
-        fi
+    # A new file is published by rename. Copying into an existing co-owned
+    # file preserves its permissions, including a read-only owner's choice.
+    if mkdir -p "$hooks_dir" && STAGED_TMP="$(mktemp "$hooks_dir/.hooks.json.XXXXXX")" \
+        && jq --indent 2 --argjson bundle "$bundle" '. + {"loom-guards": $bundle}' "${jq_input[@]}" > "$STAGED_TMP" \
+        && { [[ "$action" == update ]] || chmod 0644 "$STAGED_TMP"; } \
+        && "$install_cmd" "$STAGED_TMP" "$hooks_json"; then
+        note "  ${GREEN}${action}d${NC}   .agents/hooks.json ($detail)"
+        N_UPDATED=$((N_UPDATED + 1))
     else
-        rm -f "$tmp"
-        warn "Failed to merge \"loom-guards\" into .agents/hooks.json — leaving untouched."
+        err "failed to $action .agents/hooks.json"
+        record_failure ".agents/hooks.json"
     fi
+    cleanup_staged_tmp
 }
 ensure_agents_hooks_json
+
+# ---------- clear the #5980 crash-detection marker (as soon as it is safe) ----
+#
+# N_FAILED is now fully determined — every copy, removal and hook registration
+# that can record a failure has run. Clear the marker HERE, before
+# refresh_gitignore_block()/audit_untracked_loom_paths() run, rather than
+# waiting for the very end of the script: those two read the CURRENT
+# untracked-and-unignored state of .loom/, and the marker itself is
+# untracked-and-unignored by construction until a consumer's installed
+# .gitignore has caught up to this fix — leaving it in place through the
+# audit would make a routine, fully successful run spuriously warn about its
+# own transient control file. A PARTIAL refresh (N_FAILED > 0, or #7864:
+# N_BLOCKED > 0 — a file withheld by local-divergence protection is just as
+# incomplete a refresh as a copy failure) intentionally skips this — the
+# marker must survive so the crash/partial state stays detectable, exactly as
+# the final summary block does at the bottom of the script.
+[[ "$DRY_RUN" -eq 1 || "$N_FAILED" -gt 0 || "$N_BLOCKED" -gt 0 ]] || clear_resync_marker
 
 # normalize_source_remote (#11680) and canonicalize_source_remote (#14222) live
 # in lib/source-remote.sh, shared with the install-time stamp in

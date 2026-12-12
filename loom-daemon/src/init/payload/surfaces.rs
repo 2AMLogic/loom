@@ -319,10 +319,14 @@ pub(super) fn stage_extras(
     defaults: &Path,
     stage: &Path,
     workspace: &Path,
+    excluded: &[String],
     shipped: &mut BTreeSet<String>,
     skipped: &mut Vec<Skipped>,
 ) -> Result<(), String> {
     for surface in EXTRA_SURFACES {
+        if excluded.iter().any(|path| path == surface.path) {
+            continue;
+        }
         let dst = stage.join(surface.path);
         if surface.rule == Rule::MarkerGatedSkills {
             stage_skills(defaults, stage, shipped, skipped)?;
@@ -331,22 +335,6 @@ pub(super) fn stage_extras(
         if surface.rule == Rule::CopyTreeIfDir {
             copy_tree_if_dir(&defaults.join(surface.path), &dst, surface.path, shipped)?;
             continue;
-        }
-        if surface.rule == Rule::AgentsHookWiring {
-            if has_symlink_component(workspace, surface.path)
-                || workspace_ignores(workspace, surface.path)
-            {
-                // A symlinked or gitignored (local-only) hook file is the
-                // workspace's to keep: never create, merge or report it.
-                let _ = fs::remove_file(&dst);
-                continue;
-            }
-            // Present in the workspace but never seeded into staging: it
-            // could not be read. Skip it so the rest of the payload resyncs.
-            if !is_regular_file(&dst) && is_regular_file(&workspace.join(surface.path)) {
-                skipped.push(Skipped::unusable(surface.path, "could not be read"));
-                continue;
-            }
         }
         if let Some(why) = not_a_file(&dst) {
             skipped.push(Skipped::unusable(surface.path, why));
@@ -403,7 +391,7 @@ pub(super) fn stage_extras(
 }
 
 impl Skipped {
-    fn unusable(path: &str, why: &str) -> Self {
+    pub(super) fn unusable(path: &str, why: &str) -> Self {
         Self {
             path: path.to_string(),
             why: SkipReason::Unusable(why.to_string()),
@@ -457,8 +445,8 @@ fn stage_agents_hook_wiring(
     if !is_regular_file(&stage.join(BRIDGE)) {
         return Ok(false);
     }
-    // A pinned bridge is never installed: register it only when the
-    // workspace already has it (following in-repo directory links).
+    // Pins use hooks/guard-agy-bridge.sh (the parser also accepts .loom/).
+    // A pinned bridge is only usable if it already exists in the workspace.
     if super::super::repo_owned::OwnershipBoundary::load(workspace).is_declared_repo_owned(BRIDGE)
         && !fs::metadata(workspace.join(BRIDGE)).is_ok_and(|m| m.is_file())
     {
@@ -506,30 +494,6 @@ fn stage_agents_hook_wiring(
     pretty.push('\n');
     fs::write(dst, pretty).map_err(|e| format!("write {}: {e}", dst.display()))?;
     Ok(true)
-}
-
-/// Does the workspace's git ignore `rel` (the shell's `git check-ignore`)?
-fn workspace_ignores(workspace: &Path, rel: &str) -> bool {
-    std::process::Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(["check-ignore", "-q", "--", rel])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-fn has_symlink_component(root: &Path, rel: &str) -> bool {
-    let mut cur = root.to_path_buf();
-    for component in Path::new(rel).components() {
-        cur.push(component);
-        if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-            return true;
-        }
-    }
-    false
 }
 
 fn is_regular_file(path: &Path) -> bool {

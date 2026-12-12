@@ -949,7 +949,8 @@ fn hook_wiring_surface_wires_idempotently_and_skips_non_json() {
     write(&settings, "{}");
 
     let (mut shipped, mut skipped) = (BTreeSet::new(), Vec::new());
-    stage_extras(defaults.path(), stage.path(), stage.path(), &mut shipped, &mut skipped).unwrap();
+    stage_extras(defaults.path(), stage.path(), stage.path(), &[], &mut shipped, &mut skipped)
+        .unwrap();
     assert!(shipped.contains(".claude/settings.json"), "{shipped:?}");
     let first = read(&settings);
     // #15741: the launcher form resolves the root at run time (`$W`), never
@@ -959,12 +960,14 @@ fn hook_wiring_surface_wires_idempotently_and_skips_non_json() {
     assert!(!first.contains("skill-router.sh"), "absent script must not be wired");
 
     let (mut shipped, mut skipped) = (BTreeSet::new(), Vec::new());
-    stage_extras(defaults.path(), stage.path(), stage.path(), &mut shipped, &mut skipped).unwrap();
+    stage_extras(defaults.path(), stage.path(), stage.path(), &[], &mut shipped, &mut skipped)
+        .unwrap();
     assert!(!shipped.contains(".claude/settings.json"));
     assert_eq!(read(&settings), first);
 
     write(&settings, "not json");
-    stage_extras(defaults.path(), stage.path(), stage.path(), &mut shipped, &mut skipped).unwrap();
+    stage_extras(defaults.path(), stage.path(), stage.path(), &[], &mut shipped, &mut skipped)
+        .unwrap();
     assert_eq!(read(&settings), "not json");
     assert!(skipped.iter().any(|s| s.path == ".claude/settings.json"));
 }
@@ -1112,6 +1115,7 @@ fn agents_hooks_leaves_symlinked_file_and_dir_untouched() {
     std::os::unix::fs::symlink(&linked_file, ws.join(AGENTS_HOOKS_JSON_REL)).unwrap();
     assert_eq!(diff_paths(&p, &ws), empty());
     assert_eq!(resync_workspace_with(&p, &ws).unwrap(), ResyncOutcome::Unchanged);
+    assert_eq!(fs::read_link(ws.join(AGENTS_HOOKS_JSON_REL)).unwrap(), linked_file);
     assert_eq!(read(&linked_file), "{}\n");
 
     fs::remove_dir_all(ws.join(".agents")).unwrap();
@@ -1137,4 +1141,14 @@ fn agents_hooks_leaves_symlinked_file_and_dir_untouched() {
         "{diff:?}"
     );
     assert!(!inside_dir.join("hooks.json").exists());
+
+    let local = "{ \"sibling\": {} }\n";
+    write(&inside_dir.join("hooks.json"), local);
+    let diff = materialize_with(&p, &ws).unwrap();
+    assert!(!diff
+        .removed
+        .iter()
+        .any(|path| path == "vendor-agents/hooks.json"));
+    resync_workspace_with(&p, &ws).unwrap();
+    assert_eq!(read(&inside_dir.join("hooks.json")), local);
 }
