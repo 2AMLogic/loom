@@ -279,6 +279,25 @@ assert_ask "forceScope protected (#5372): unbalanced leading single-quote in cd 
 assert_ask "forceScope protected (#5372): cd quoted main root then reset --hard still asks (hook cwd=worktree)" \
     "cd '$FORCE_CD_REPO' && git reset --hard HEAD~1" "$FORCE_CD_WT"
 
+# #16940: bash takes `cd` options (-L, -P, -e, -@, --) before the directory
+# operand. parse_force_ops() read the word right after `cd` as the directory,
+# so `cd -P <worktree>` fabricated `<cwd>/-P`, whose HEAD resolves to nothing:
+# the own-branch reset ALLOW above turned into an ambiguous ASK, and
+# `cd -P <main root>` asked as "detached or unresolved" instead of for the
+# protected branch it really targets. The operand is now found after the
+# options; each verdict matches its option-less twin above.
+assert_allow "forceScope protected (#16940): cd -P <worktree> then reset --hard own branch allows (hook cwd=main root)" \
+    "cd -P $FORCE_CD_WT && git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+assert_allow "forceScope protected (#16940): cd -- <worktree> then bare force-push allows (hook cwd=main root)" \
+    "cd -- $FORCE_CD_WT && git push --force" "$FORCE_CD_REPO"
+assert_ask_reason_matches "forceScope protected (#16940): cd -P <main root> then reset --hard asks naming the protected branch (hook cwd=worktree)" \
+    "cd -P $FORCE_CD_REPO && git reset --hard HEAD~1" "targets protected branch" "$FORCE_CD_WT"
+assert_ask_reason_matches "forceScope protected (#16940): cd -L -P -- <main root> then reset --hard asks naming the protected branch (hook cwd=worktree)" \
+    "cd -L -P -- $FORCE_CD_REPO && git reset --hard HEAD~1" "targets protected branch" "$FORCE_CD_WT"
+# Fail closed: a cd whose operand the scan cannot place is an unknown cwd.
+assert_ask "forceScope protected (#16940): cd -P \$OPTS <main root> then reset --hard asks (hook cwd=worktree)" \
+    "cd -P \$OPTS $FORCE_CD_REPO && git reset --hard HEAD~1" "$FORCE_CD_WT"
+
 rm -rf "$FORCE_CD_REPO"
 
 # ---- force-op:detached (#5772): a known-safe reset RECOVERY target in a ----

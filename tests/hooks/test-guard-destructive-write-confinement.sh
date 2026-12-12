@@ -3168,6 +3168,113 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #16940: a `cd` with options is tracked by its directory operand, not by
+# the word right after `cd`.
+#
+# bash runs `cd [-L|-P] [-e] [-@] [--] [dir]`: the options come before the
+# operand. All three cwd trackers (extract_write_targets, parse_force_ops,
+# resolve_stash_cwd) read the word right after `cd` as the directory, so
+# `cd -P <main>` fabricated `<cwd>/-P` -- a directory inside the worktree --
+# and the relative write after it was judged in-tree and ALLOWED while the
+# shell wrote into the main checkout. `cd -- <main>` and `cd -L -P -- <main>`
+# fabricated `<cwd>/--`.
+#
+# Fixture = the issue's: the cwd is the builder's linked `.loom-managed`
+# worktree and MAIN is WT_REPO_LINKED. Verdicts probed on origin/main @
+# 7caf30cb8: every deny row below with a literal option before the operand
+# ALLOWED there, and the allow rows marked "false deny" DENIED (judged as
+# `<main>/-P/...`, a main-checkout path).
+_C16940_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+# 1. The issue's three reproductions, each naming the target it blocks.
+for _c16940_opt in '-P' '--' '-L -P --'; do
+    assert_deny_reason_matches "write-confinement (#16940): CWD=linked worktree, cd $_c16940_opt \"MAIN\" && echo hi > evil.sh denies and names the target" \
+        "cd $_c16940_opt \"$WT_REPO_LINKED\" && echo hi > evil.sh" \
+        "write to '$_C16940_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+done
+# Control: the option-less twin already denied and still does.
+assert_deny_reason_matches "write-confinement (#16940 control): CWD=linked worktree, cd \"MAIN\" && echo hi > evil.sh denies and names the target" \
+    "cd \"$WT_REPO_LINKED\" && echo hi > evil.sh" \
+    "write to '$_C16940_MAIN_RE/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 2. Every option bash accepts, in every spelling quote removal produces and
+#    with or without `--`, plus a disguised cd word.
+for _c16940_opt in '-e' '-LP' '-PL' '-P --' '"-P"' "-'P'" '\-P'; do
+    assert_deny "write-confinement (#16940): CWD=linked worktree, cd $_c16940_opt \"MAIN\" && echo hi > evil.sh denies" \
+        "cd $_c16940_opt \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$WT_LINKED_DIR"
+done
+assert_deny "write-confinement (#16940): CWD=linked worktree, c''d -P \"MAIN\" && echo hi > evil.sh denies (disguised cd word, operand still found)" \
+    "c''d -P \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$WT_LINKED_DIR"
+
+# 3. Not an echo-only idiom: the cwd, not the write idiom, was misread.
+assert_deny "write-confinement (#16940): CWD=linked worktree, cd -P \"MAIN\" && echo hi | tee evil.sh denies" \
+    "cd -P \"$WT_REPO_LINKED\" && echo hi | tee evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16940): CWD=linked worktree, cd -P \"MAIN\" && cp /tmp/a.sh evil.sh denies" \
+    "cd -P \"$WT_REPO_LINKED\" && cp /tmp/a.sh evil.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16940): CWD=linked worktree, cd -P \"MAIN\" && sed -i 's/a/b/' evil.sh denies" \
+    "cd -P \"$WT_REPO_LINKED\" && sed -i 's/a/b/' evil.sh" "$WT_LINKED_DIR"
+# A subshell group keeps tracking the cd (#12082) with options in front.
+assert_deny "write-confinement (#16940): CWD=linked worktree, ( cd -P \"MAIN\" && echo hi > evil.sh ) denies" \
+    "( cd -P \"$WT_REPO_LINKED\" && echo hi > evil.sh )" "$WT_LINKED_DIR"
+# A same-command variable resolves as the operand exactly as without options.
+assert_deny "write-confinement (#16940): CWD=linked worktree, MAIN assigned then cd -P \"\$MAIN16940\" && relative write denies" \
+    "MAIN16940=$WT_REPO_LINKED; cd -P \"\$MAIN16940\" && echo x > evil.sh" "$WT_LINKED_DIR"
+
+# 4. The redirection of the cd command itself is judged against the
+#    directory the cd STARTS in (#600), options or not.
+assert_deny "write-confinement (#16940): CWD=main checkout, cd -P <worktree> > rel.txt denies (the cd's own redirect lands in the main checkout)" \
+    "cd -P \"$WT_LINKED_DIR\" > rel.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16940): CWD=linked worktree, cd -P /tmp > rel.txt && echo x > rel2.txt allows (redirect in the worktree, next write in /tmp)" \
+    "cd -P /tmp > rel.txt && echo x > rel2.txt" "$WT_LINKED_DIR"
+
+# 5. Fail closed: only an option this scan can PROVE is stepped over. A word
+#    it cannot resolve is the operand when nothing follows it; with words
+#    after it the real operand may be any of them (`cd $OPTS dir` is
+#    `cd -P dir` when OPTS is set and `cd dir` when it is unset), so the cwd
+#    is unknown (repo#600) and a relative write denies.
+assert_deny_reason_matches "write-confinement (#16940): CWD=linked worktree, O=-P; cd \$O \"MAIN\" && echo hi > evil.sh denies as unknown-cwd (a variable-held option)" \
+    "O=-P; cd \$O \"$WT_REPO_LINKED\" && echo hi > evil.sh" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16940): CWD=linked worktree, cd -P \$OPTS \"MAIN\" && echo hi > evil.sh denies as unknown-cwd" \
+    "cd -P \$OPTS \"$WT_REPO_LINKED\" && echo hi > evil.sh" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16940): CWD=linked worktree, cd -- \$OPTS \"MAIN\" && echo hi > evil.sh denies as unknown-cwd" \
+    "cd -- \$OPTS \"$WT_REPO_LINKED\" && echo hi > evil.sh" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16940): CWD=linked worktree, cd \"\$A\" \"MAIN\" && echo hi > evil.sh denies as unknown-cwd (two operand-position words)" \
+    "cd \"\$A\" \"$WT_REPO_LINKED\" && echo hi > evil.sh" 'repo#600' "$WT_LINKED_DIR"
+# ...and an unknown cwd judges only RELATIVE targets.
+assert_allow "write-confinement (#16940): CWD=linked worktree, cd \$OPTS /tmp && echo x > /tmp/... allows (absolute target)" \
+    "cd \$OPTS /tmp && echo x > /tmp/loom-test-$$-16940-abs.txt" "$WT_LINKED_DIR"
+# An unresolvable operand fails closed as without options (#4933).
+assert_deny "write-confinement (#16940): CWD=linked worktree, cd -P \"\$UNSET16940\" && echo x > f.sh denies (unresolvable operand)" \
+    "cd -P \"\$UNSET16940\" && echo x > f.sh" "$WT_LINKED_DIR"
+# An unknown option letter is stepped over as well: bash rejects it and
+# leaves the cwd alone, so the row denies a write the shell never runs.
+assert_deny "write-confinement (#16940): CWD=linked worktree, cd -Q \"MAIN\" && echo hi > evil.sh denies (unknown option letter)" \
+    "cd -Q \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$WT_LINKED_DIR"
+
+# 6. `--` ends the options: the word after it is the operand even when it
+#    starts with `-` (bash: `cd -- -P` enters a directory named -P).
+assert_allow "write-confinement (#16940): CWD=linked worktree, cd -- -P && echo x > f.sh allows (operand named -P, inside the worktree)" \
+    "cd -- -P && echo x > f.sh" "$WT_LINKED_DIR"
+
+# 7. Must keep allowing: an option before the operand changes nothing else.
+assert_allow "write-confinement (#16940): CWD=linked worktree, cd -P src && echo x > f.sh allows (relative cd inside the worktree)" \
+    "cd -P src && echo x > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16940): CWD=linked worktree, cd -P ../issue-1/src && echo x > f.sh allows (relative cd up and back into the worktree)" \
+    "cd -P ../issue-1/src && echo x > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16940): CWD=main checkout, SUB assigned to a worktree subdir then cd -P \"\$SUB16940\" && relative write allows" \
+    "SUB16940=$WT_LINKED_DIR/src; cd -P \"\$SUB16940\" && echo x > f.sh" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16940, false deny removed): CWD=main checkout, cd -P <worktree> && echo x > src/f.sh allows" \
+    "cd -P \"$WT_LINKED_DIR\" && echo x > src/f.sh" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16940, false deny removed): CWD=main checkout, cd -- <worktree>/src && echo x > f.sh allows" \
+    "cd -- \"$WT_LINKED_DIR/src\" && echo x > f.sh" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16940, false deny removed): CWD=linked worktree, cd -P /tmp && relative write allows" \
+    "cd -P /tmp && echo x > loom-test-$$-16940-rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16940): CWD=linked worktree, cd -P . && echo x > src/f.sh allows" \
+    "cd -P . && echo x > src/f.sh" "$WT_LINKED_DIR"
+
+unset _c16940_opt _C16940_MAIN_RE
+
+
 # --- #16955: only the BARE `popd` changes directory.
 #
 # The `popd` arm of _extract_write_targets_scan() restored the saved cwd for
@@ -3354,6 +3461,7 @@ assert_allow "write-confinement (#16955): CWD=linked worktree, popd -n (empty st
     "popd -n; echo x > f.txt" "$WT_LINKED_DIR"
 
 rm -rf "$_C16955_OUT"
+
 # --- #17077: a subshell `(` that does not START its segment is pushed too ---
 # qsplit() cuts a command on `;`, `&`, `|` and newlines only, so bash opens a
 # subshell in the MIDDLE of a segment whenever a compound command introduces one

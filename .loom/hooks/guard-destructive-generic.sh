@@ -2630,6 +2630,9 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #     skip_assign_words() walks a whole segment);
 #   - cmd_has_unproven_cwd_change() / wt_write_mktemp_cd_chain_ok() (repo#597)
 #     are not ported: this copy has no cd-chain proof for them to harden.
+#   - the directory operand of a cd is NOT toks[CDW_IDX + 1]: bash takes its
+#     options (-L, -P, -e, -@, --) before the operand, so cd_argidx() below
+#     finds it and cd_seg_class() publishes its index as CDW_ARGIDX (#16940).
 #
 # Every cwd tracker in this file (extract_write_targets, parse_force_ops,
 # resolve_stash_cwd) used to recognise a directory change only when the command
@@ -2654,8 +2657,9 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 #
 #   cd_word_class(toks, m, start) -- classifies the COMMAND POSITION of one
 #       segment, starting at toks[start] (leading NAME=value words skipped):
-#         "cd"       a straight-line cd; CDW_IDX is the index of the cd word,
-#                    so the caller reads its argument from toks[CDW_IDX + 1].
+#         "cd"       a straight-line cd; CDW_IDX is the index of the cd word.
+#                    Its directory operand is NOT toks[CDW_IDX + 1] -- see
+#                    cd_argidx() below.
 #         "unknown"  the cwd after this segment cannot be known statically:
 #                    the command word itself is ambiguous (see above), or a
 #                    cd sits behind a grouping / conditional / wrapper prefix
@@ -3255,19 +3259,64 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
     }
     return buf
 }
+# cd_argidx(toks, m, cdw) -- index in toks[] of the DIRECTORY OPERAND of the cd
+# word at toks[cdw], or 0 when the cd has none. Bash runs `cd [-L|-P] [-e]
+# [-@] [--] [dir]` through its own getopt, which never permutes: every word
+# that starts with `-` but is not a lone `-` (OLDPWD) is an option up to `--`,
+# and the first word after the options is the operand (#16940). Reading the
+# word right after `cd` made `cd -P <dir>` (and `cd -- <dir>`, `cd -L -P --
+# <dir>`) fabricate `<cwd>/-P` -- a directory inside the worktree -- while the
+# shell moved to <dir>.
+#   Only an option this scan can PROVE is stepped over: cmdword_static() must
+#   resolve the whole word (a bare, quoted or backslash-escaped -P) without
+#   runtime expansion. A word it cannot resolve is the operand when nothing
+#   follows it (cd "$DIR": the callers keep resolving it exactly as before).
+#   With words after it the real operand may be any of them, or none: `cd
+#   $OPTS dir` is `cd -P dir` when OPTS is set and `cd dir` when it is unset.
+#   That case sets CDW_ARG_UNK and the caller makes the cwd unknown. The
+#   letter after `-` is not checked: bash rejects an unknown option and leaves
+#   the cwd where it was, so stepping over `cd -Q <dir>` only ever denies a
+#   write the shell never runs.
+function cd_argidx(toks, m, cdw,   j, w, noopt, last) {
+    CDW_ARG_UNK = 0
+    noopt = 0
+    # A trailing separator leaves an empty last word in toks[].
+    for (last = m; last > cdw && toks[last] == ""; last--);
+    for (j = cdw + 1; j <= last; j++) {
+        w = cmdword_static(toks[j])
+        if (CMDW_UNKNOWN) {
+            if (j < last) { CDW_ARG_UNK = 1; return 0 }
+            return j
+        }
+        if (noopt) return j
+        if (w == "--") { noopt = 1; continue }
+        if (length(w) > 1 && substr(w, 1, 1) == "-") continue
+        return j
+    }
+    return 0
+}
 # cd_seg_class(mseg) -- classify one segment (leading whitespace and sudo
 # already stripped; whitespace inside quotes masked by mask_ws() when the
 # caller has it, raw otherwise). Same result as cd_word_class(); the words
-# from the command word on are left in the global CT[] (unmasked), so for "cd"
-# the argument is CT[CDW_IDX + 1].
-function cd_seg_class(mseg,   off, cm, j) {
+# from the command word on are left in the global CT[] (unmasked). For "cd"
+# the directory operand is CT[CDW_ARGIDX] (cd_argidx(): options skipped; the
+# empty string when the cd has none), never CT[CDW_IDX + 1], which is an
+# option word in `cd -P <dir>`. A cd whose operand cd_argidx() cannot place
+# comes back "unknown" (CDW_ARG_UNK), exactly like an unresolvable command
+# word.
+function cd_seg_class(mseg,   off, cm, j, cls) {
     split("", CT)
+    CDW_ARGIDX = 0
     off = skip_assign_words(mseg)
     if (off > length(mseg)) return ""
     cm = split(substr(mseg, off), CT, /[ \t]+/)
     if (cm < 1) return ""
     for (j = 1; j <= cm; j++) CT[j] = cmdw_unmask(CT[j])
-    return cd_word_class(CT, cm, 1)
+    cls = cd_word_class(CT, cm, 1)
+    if (cls != "cd") return cls
+    CDW_ARGIDX = cd_argidx(CT, cm, CDW_IDX)
+    if (CDW_ARG_UNK) return "unknown"
+    return cls
 }
 function cmdw_unmask(s) {
     gsub(sprintf("%c", 2), " ", s)
@@ -6746,7 +6795,7 @@ parse_force_ops() {
             cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(mask_ws(seg))
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
-                ci = CDW_IDX; cdtok = CT[ci + 1]
+                cdtok = CT[CDW_ARGIDX]   # directory operand, cd options skipped (#16940)
                 if (cdtok != "" && cdtok != "-") {
                     cdunq = strip_cd_quoting(cdtok)
                     cdresolved = resolve_var(cdunq)
@@ -6940,7 +6989,7 @@ resolve_stash_cwd() {
             cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(wseg)
             if (cdk == "unknown") { curcwd = UNK; continue }
             if (cdk == "cd") {
-                ci = CDW_IDX; cdtok = CT[ci + 1]
+                cdtok = CT[CDW_ARGIDX]   # directory operand, cd options skipped (#16940)
                 if (cdtok != "" && cdtok != "-") {
                     cdarg = expand_cd_arg(cdtok, home)   # #5315
                     cdclass = strip_cd_quoting(cdarg)   # #5372
@@ -12861,7 +12910,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # skip_assign_words() does not.
             cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
             pend_unknown = (cdk == "unknown")
-            cdtok = (cdk == "cd") ? CT[CDW_IDX + 1] : ""
+            cdtok = (cdk == "cd") ? CT[CDW_ARGIDX] : ""
 
             # `NAME=value` assignments in any ordinary shell assignment
             # position (#4881; keyword/multi-assignment shapes added by the
