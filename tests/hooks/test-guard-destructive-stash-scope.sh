@@ -577,6 +577,15 @@ assert_ask_reason_matches "stash-scope (#17064 control): from the worktree, a re
 assert_ask "stash-scope (#17064 control): 'echo \"a; cd <worktree>\"; git stash pop' -- quoted ';' is data -- still asks" \
     "echo \"a; cd $CD_ST_WT_DIR\"; git stash pop" "$CD_ST_REPO"
 
+# The first ampersand is literal. The second backgrounds the no-op, so the
+# foreground shell changes directory before the stash. In the second case,
+# "cd .git" is also an argument to the no-op. Following it would resolve the
+# relative worktree path from the wrong directory.
+assert_allow "stash-scope (#17064): a background separator after a literal ampersand starts the worktree cd" \
+    ': a\&& cd .loom/worktrees/issue-1 && git stash pop' "$CD_ST_REPO"
+assert_allow "stash-scope (#17064): only the foreground cd sets the base for the stash" \
+    ': tag\; cd .git \&& cd .loom/worktrees/issue-1 && git stash pop' "$CD_ST_REPO"
+
 # #5315: the SAME cd-tracking here now tilde/$HOME-expands its argument via
 # expand_cd_arg(). With HOME set to the main repo root, `cd ~/.loom/worktrees/
 # issue-1 && git stash pop` must resolve into the worktree exactly like the

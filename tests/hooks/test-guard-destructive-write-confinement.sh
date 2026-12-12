@@ -3693,7 +3693,6 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' nam
 # db649a2cf; where a section had a different verdict there, its comment says
 # which rows. In the descriptions <BS> is one backslash: the harness prints
 # them through `echo -e`, which folds a pair.
-_OUT17064="/tmp/loom-test-$$-17064"
 _RE17064=$(printf '%s' "$WT_REPO" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
 
 # 1. The issue's rows: the phantom cd is no longer tracked, so the write is
@@ -3732,20 +3731,20 @@ assert_deny "write-confinement (#17064 control): a quoted ';' is data and keeps 
     'echo "a; cd /tmp/x"; echo pwned > README.md' "$WT_REPO"
 
 # 4. Only an ESCAPED separator continues the command. A real one is still a
-#    boundary, so a cd after it is still tracked (the write lands in $OUT).
+#    boundary, so a cd after it still reaches the existing outside directory.
 #    The three-backslash row ALLOWED on origin/main @ db649a2cf.
 assert_allow "write-confinement (#17064 control): 'echo a<BS><BS>; cd OUT; echo ok > f.txt' -- an escaped BACKSLASH, so the ';' and the cd are real" \
-    'echo a\\; cd '"$_OUT17064"' && echo ok > f.txt' "$WT_REPO"
+    'echo a\\; '"cd \"$HOME_FIXTURE_OUTSIDE\" && echo ok > f.txt" "$WT_REPO"
 assert_allow "write-confinement (#17064 control): an escaped byte that is not the separator ('ech\\o a; cd OUT') leaves the cd real" \
-    'ech\o a; cd '"$_OUT17064"' && echo ok > f.txt' "$WT_REPO"
+    'ech\o a; '"cd \"$HOME_FIXTURE_OUTSIDE\" && echo ok > f.txt" "$WT_REPO"
 assert_allow "write-confinement (#17064 control): a real ';' after an escaped one ('echo a\\; b; cd OUT') still starts the cd" \
-    'echo a\; b; cd '"$_OUT17064"' && echo ok > f.txt' "$WT_REPO"
+    'echo a\; b; '"cd \"$HOME_FIXTURE_OUTSIDE\" && echo ok > f.txt" "$WT_REPO"
 assert_allow "write-confinement (#17064 control): a real cd before an escaped separator keeps threading" \
-    'cd '"$_OUT17064"' && echo a\; b && echo ok > f.txt' "$WT_REPO"
+    "cd \"$HOME_FIXTURE_OUTSIDE\" && echo a\; b && echo ok > f.txt" "$WT_REPO"
 assert_allow "write-confinement (#17064 control): a real cd before a phantom cd keeps threading" \
-    'cd '"$_OUT17064"'; echo a\; cd /nonexistent-17064; echo ok > f.txt' "$WT_REPO"
+    "cd \"$HOME_FIXTURE_OUTSIDE\"; echo a\; cd \"$WT_REPO\"; echo ok > f.txt" "$WT_REPO"
 assert_deny "write-confinement (#17064): three backslashes ('echo a<BS><BS><BS>; cd OUT') are an escaped backslash and an escaped ';'" \
-    'echo a\\\; cd '"$_OUT17064"' && echo ok > f.txt' "$WT_REPO"
+    'echo a\\\; '"cd \"$HOME_FIXTURE_OUTSIDE\" && echo ok > f.txt" "$WT_REPO"
 
 # Only the first character is escaped. The next operator starts a real command.
 assert_allow "write-confinement (#17064): a background separator after a literal ampersand starts a cd" \
@@ -3773,7 +3772,7 @@ assert_deny 'write-confinement (#17064): a backtick substitution (echo `x \; cd 
     'echo `x \; cd /tmp/x`; echo pwned > README.md' "$WT_REPO"
 assert_deny "write-confinement (#17064): a line continuation ahead of the escaped separator ('echo a<BS><newline><BS>; cd OUT; echo ok > f.txt')" \
     'echo a\
-\; cd '"$_OUT17064"'; echo ok > f.txt' "$WT_REPO"
+\; '"cd \"$HOME_FIXTURE_OUTSIDE\"; echo ok > f.txt" "$WT_REPO"
 assert_deny "write-confinement (#17064): the body of an interpreter-fed heredoc (bash <<'EOF' with 'echo a\\; cd /tmp/x; echo pwned > README.md' in it)" \
     "bash <<'EOF'
 echo a\; cd /tmp/x; echo pwned > README.md
