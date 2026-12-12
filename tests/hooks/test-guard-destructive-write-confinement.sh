@@ -2959,6 +2959,21 @@ assert_allow "write-confinement (#17011): a backgrounded && list is one child sh
 assert_deny_reason_matches "write-confinement (#17011): a case arm that may change shell options leaves the directory unresolved" \
     "case x in x) shopt -s lastpipe;; esac; true | cd $WT_LINKED_DIR/src; echo x > rel.txt" \
     "Unknown working directories fail closed" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17011): a relative write inside a backgrounded cd && job lands in the job's directory" \
+    "cd $WT_LINKED_DIR && printf done > report.txt &" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17011): a relative write after the job's cd on the next line still lands in the job's directory" \
+    "cd $WT_LINKED_DIR &&
+printf done > report.txt &" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17011): after the backgrounded job the parent is back in its own directory" \
+    "cd $WT_LINKED_DIR && printf done > report.txt & wait; echo x > rel.txt" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17011): after a multiline backgrounded job the parent is back in its own directory" \
+    "cd $WT_LINKED_DIR &&
+printf done > report.txt &
+wait; echo x > rel.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17011): a case arm that only prints \"set complete\" leaves the pipeline options alone" \
+    "case x in x) echo \"set complete\";; esac; true | cd $WT_LINKED_DIR/src; echo x > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17011): a case arm that only queries shopt -q lastpipe leaves the pipeline options alone" \
+    "case x in x) shopt -q lastpipe;; esac; true | cd $WT_LINKED_DIR/src; echo x > rel.txt" "$WT_LINKED_DIR"
 
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round

@@ -3337,6 +3337,27 @@ function cwd_run_blank(segs, first, last,   j, t) {
     }
     return 1
 }
+# cwd_bg_enter(endi) / cwd_bg_leave(i) -- a cd / pushd inside an `&&` / `||`
+# list that ends in `&` moves the child shell for the rest of that list only.
+# Track it as usual, but save the parent directory and pushd stack on the
+# way in and restore them at the first segment after the job `&`.
+function cwd_bg_enter(endi,   k) {
+    if (cwd_bg_end) return
+    cwd_bg_end = endi
+    cwd_bg_cwd = curcwd
+    cwd_bg_depth = pd_depth + 0
+    cwd_bg_pois = pd_poisoned + 0
+    for (k = 1; k <= cwd_bg_depth; k++) cwd_bg_stk[k] = pd_stack[k]
+}
+function cwd_bg_leave(i,   k) {
+    if (i == 1) cwd_bg_end = 0
+    if (!cwd_bg_end || i <= cwd_bg_end) return
+    curcwd = cwd_bg_cwd
+    pd_depth = cwd_bg_depth
+    pd_poisoned = cwd_bg_pois
+    for (k = 1; k <= cwd_bg_depth; k++) pd_stack[k] = cwd_bg_stk[k]
+    cwd_bg_end = 0
+}
 function cwd_child_seg(i, segs, n, gopen,   f, l, k, e, op, j) {
     # First and last segment of the logical command segment i belongs to.
     f = i
@@ -3349,8 +3370,15 @@ function cwd_child_seg(i, segs, n, gopen,   f, l, k, e, op, j) {
     # command of it runs in the child shell, so look ahead to the list end.
     for (j = l; j < n && (qsplit_op[j] == "&&" || qsplit_op[j] == "||"); ) {
         j++
+        # A newline after the operator leaves a blank segment before it.
+        while (j < n && qsplit_op[j] == "\n" && segs[j] ~ /^[ \t]*$/) j++
         while (j < n && !cwd_boundary_real(j, segs)) j++
-        if (j < n && qsplit_op[j] == "&") return 1
+        if (j < n && qsplit_op[j] == "&") {
+            # The later commands of the job still see this cd; the parent
+            # directory and pushd stack come back after the job &.
+            cwd_bg_enter(j)
+            return 0
+        }
     }
     # The logical command before this one ends at segment f - 1, behind a
     # real boundary (or the walk to f would have carried on). An operator at
@@ -3409,6 +3437,24 @@ function cwd_word_length(s) {
 function cwd_redirect_length(s) {
     return match(s, /^([0-9]*(<<<|<<-|<<|<>|>>|>\||[<>]&|[<>])|&>>?)/) ? RLENGTH : 0
 }
+# cwd_case_optchange(seg) -- a case statement may carry a shopt / set in an arm.
+# Only a shopt / set in COMMAND position counts (after the start, a list or
+# group operator, the word in, or a closing paren of a pattern), and each is run through the same
+# option classifier, so quoted text and a query (shopt -q lastpipe) do not.
+function cwd_case_optchange(seg,   rest, m, off, r) {
+    rest = seg
+    while (match(rest, /(^|[;&|(){]|\)|[[:space:]]in)[[:space:]]*(shopt|set)([^[:alnum:]_]|$)/)) {
+        m = substr(rest, RSTART, RLENGTH)
+        off = RSTART
+        match(m, /(shopt|set)([^[:alnum:]_]|$)/)
+        rest = substr(rest, off + RSTART - 1)
+        r = rest
+        sub(/[;&|)\n].*$/, "", r)
+        if (cwd_pipeopt_seg(r)) return 1
+        rest = substr(rest, 2)
+    }
+    return 0
+}
 # Collect the positional words of an option command. Redirections, even
 # between options, are shell syntax and never supply a builtin argument.
 function cwd_pipeopt_seg(seg,   w, nw, len, redirect, incomplete, raw, cmd, pos, seg_all) {
@@ -3438,7 +3484,7 @@ function cwd_pipeopt_seg(seg,   w, nw, len, redirect, incomplete, raw, cmd, pos,
                     if (CMDW_UNKNOWN) return 1
                     # A case statement may carry a shopt / set in an arm:
                     # its effect cannot be established, so report it.
-                    if (cmd == "case") return (seg_all ~ /(^|[^[:alnum:]_])(shopt|set)([^[:alnum:]_]|$)/)
+                    if (cmd == "case") return cwd_case_optchange(seg_all)
                     if (cmd != "shopt" && cmd != "set") return 0
                 }
             }
@@ -6821,6 +6867,7 @@ parse_force_ops() {
         buf = cwd_qsplit(buf, contseg, testseg)
         n = split(buf, segs, "\n")
         for (i = 1; i <= n; i++) {
+            cwd_bg_leave(i)   # #17011: the parent resumes after a background list
             if (i > 1 && qsplit_op[i - 1] == "quoted-newline") continue
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
@@ -7132,6 +7179,7 @@ resolve_stash_cwd() {
         buf = cwd_qsplit(buf, contseg, testseg)
         n = split(mask_ws(buf), segs, "\n")
         for (i = 1; i <= n; i++) {
+            cwd_bg_leave(i)   # #17011: the parent resumes after a background list
             if (i > 1 && qsplit_op[i - 1] == "quoted-newline") continue
             wseg = segs[i]
             sub(/^[ \t]+/, "", wseg)
@@ -13023,6 +13071,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
         for (i = 1; i <= n; i++) {
+            cwd_bg_leave(i)   # #17011: the parent resumes after a background list
             seg = segs[i]
             origlen = length(seg)
             sub(/^[ \t]+/, "", seg)
