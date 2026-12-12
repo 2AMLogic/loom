@@ -38,6 +38,14 @@
 //! The file is removed when the run ends, on every outcome. Everything here
 //! is best-effort: a missing file, an unreadable line or a failed reap leaves
 //! the lease to age out at the TTL, as before.
+//!
+//! A step's end reaps the lease the step engine pre-claimed for it the same
+//! way (`sweep_registry::step_spawn::lease`). A Champion merge step may end
+//! with its lease still listed although it wrote its `CHAMPION-STEP` line —
+//! it can believe the pre-claimed lease is not its own, or die on its
+//! release — and its reap then carries that line's outcome
+//! ([`TypedOutcome`], #17033), so the record on the PR says what the step
+//! decided instead of `outcome=none`.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -109,6 +117,24 @@ pub struct Held {
     pub sweep: String,
 }
 
+/// A dead Champion merge step's own typed outcome, which the daemon read from
+/// the step's log (#17033): the outcome word of its last `CHAMPION-STEP`
+/// line (#12616) and, for a stop, the gate that line named (#12715). A reap
+/// that carries it records that outcome on the lease it releases — the
+/// session wrote the line and ended without releasing — where a reap used to
+/// record `outcome=none` whatever the step had said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedOutcome {
+    /// The PR named by the outcome line.
+    pub pr: u64,
+    /// The dispatch whose log section supplied the line.
+    pub sweep: String,
+    /// The outcome word as the line wrote it (`skipped`, `held`, …).
+    pub word: String,
+    /// The bounded `reason=` gate of a `skipped` / `requeued` stop.
+    pub gate: Option<String>,
+}
+
 impl Held {
     /// `<pr> <role> <host> <sweep>`.
     #[must_use]
@@ -146,10 +172,18 @@ impl Held {
             .all(|f| !f.is_empty() && !f.contains(char::is_whitespace))
     }
 
-    /// The `lease pr reap` argv (after the binary) for this lease.
+    /// The `lease pr reap` argv (after the binary) for this lease. `typed`
+    /// adds the dead Champion step's own outcome (#17033) as `--outcome
+    /// <word> [--gate <token>]`: the release records it, where a reap
+    /// without it records `outcome=none`.
     #[must_use]
-    pub fn reap_args(&self, root: &Path, reason: &str) -> Vec<String> {
-        vec![
+    pub fn reap_args(
+        &self,
+        root: &Path,
+        reason: &str,
+        typed: Option<&TypedOutcome>,
+    ) -> Vec<String> {
+        let mut args = vec![
             "lease".into(),
             "pr".into(),
             "reap".into(),
@@ -162,9 +196,17 @@ impl Held {
             self.sweep.clone(),
             "--reason".into(),
             reason.into(),
-            "--workspace".into(),
-            root.to_string_lossy().into_owned(),
-        ]
+        ];
+        if let Some(typed) = typed.filter(|outcome| {
+            self.role == "champion" && self.pr == outcome.pr && self.sweep == outcome.sweep
+        }) {
+            args.extend(["--outcome".into(), typed.word.clone()]);
+            if let Some(gate) = &typed.gate {
+                args.extend(["--gate".into(), gate.clone()]);
+            }
+        }
+        args.extend(["--workspace".into(), root.to_string_lossy().into_owned()]);
+        args
     }
 }
 
@@ -294,12 +336,19 @@ impl Reaper {
     /// Reap every lease still listed, running `bin lease pr reap …` for each
     /// with `prepare` applied to the command (the per-owner `gh` config, in
     /// production). Returns how many reaps exited 0. A child past
-    /// [`REAP_TIMEOUT`] is killed.
-    pub fn reap(&self, bin: &Path, reason: &str, prepare: impl Fn(&mut Command)) -> usize {
+    /// [`REAP_TIMEOUT`] is killed. `typed`, a dead Champion merge step's own
+    /// outcome (#17033), rides only the Champion lease for that PR and sweep.
+    pub fn reap(
+        &self,
+        bin: &Path,
+        reason: &str,
+        typed: Option<&TypedOutcome>,
+        prepare: impl Fn(&mut Command),
+    ) -> usize {
         let mut ok = 0;
         for held in self.held() {
             let mut cmd = Command::new(bin);
-            cmd.args(held.reap_args(&self.root, reason))
+            cmd.args(held.reap_args(&self.root, reason, typed))
                 .current_dir(&self.root)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -323,7 +372,7 @@ impl Reaper {
     /// [`reap`](Self::reap) through this daemon's own binary, with the
     /// per-owner `gh` config the role child had. A no-op when nothing is
     /// listed (no binary is resolved).
-    pub fn reap_with_daemon(&self, reason: &str) -> usize {
+    pub fn reap_with_daemon(&self, reason: &str, typed: Option<&TypedOutcome>) -> usize {
         if self.held().is_empty() {
             return 0;
         }
@@ -335,7 +384,7 @@ impl Reaper {
             }
         };
         let root = self.root.clone();
-        self.reap(&bin, reason, |cmd| {
+        self.reap(&bin, reason, typed, |cmd| {
             crate::credential_preflight::apply_gh_config_for_root(cmd, &root);
         })
     }
@@ -401,7 +450,7 @@ pub(crate) fn reap_for_roll(root: &Path, held: &Held, gh: &Path) -> bool {
         return false;
     };
     let mut cmd = Command::new(bin);
-    cmd.args(held.reap_args(root, "roll-requeue"))
+    cmd.args(held.reap_args(root, "roll-requeue", None))
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

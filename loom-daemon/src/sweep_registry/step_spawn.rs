@@ -897,7 +897,7 @@ impl SweepRegistry {
                     self.note_label_flip(item);
                     self.yield_finished_builder_lease(item, sweep_id, "spawn_failed");
                 }
-                _ => self.reap_step_leases(sweep_id, "spawn_failed"),
+                _ => self.reap_step_leases(sweep_id, "spawn_failed", None),
             }
         }
         let _ = if role.acts_on_pr() {

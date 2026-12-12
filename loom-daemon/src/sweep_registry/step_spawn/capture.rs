@@ -444,6 +444,35 @@ pub(crate) struct SectionOutcome {
     /// other outcome, `broker_unavailable` included (its reason already is
     /// the gate). The line's free text never rides here.
     pub(crate) gate: Option<String>,
+    /// The outcome word the line wrote, verbatim (#17033), where the fold
+    /// above may have replaced it: what the session's own `lease pr release`
+    /// records on its lease, and so what the daemon's reap of that lease
+    /// records for it.
+    pub(crate) word: String,
+    /// The bounded `reason=` token of a `skipped` / `requeued` stop as the
+    /// line wrote it, the placement stop included; `None` for any other
+    /// outcome, or a stop that named none.
+    pub(crate) stop: Option<String>,
+}
+
+impl SectionOutcome {
+    /// The typed outcome the step's own release would have recorded on its
+    /// PR lease (#12616, #12715): its outcome word and, for a stop, the gate
+    /// it named. The daemon's reap of a Champion merge step's lease carries
+    /// it (#17033), so a session that wrote its `CHAMPION-STEP` line and
+    /// ended without releasing leaves that on the PR, not `outcome=none`.
+    pub(crate) fn lease_outcome(
+        &self,
+        item: u32,
+        sweep_id: &str,
+    ) -> crate::pr_lease_reap::TypedOutcome {
+        crate::pr_lease_reap::TypedOutcome {
+            pr: u64::from(item),
+            sweep: sweep_id.to_owned(),
+            word: self.word.clone(),
+            gate: self.stop.clone(),
+        }
+    }
 }
 
 /// `log`'s outcome for `(role, item)` in `sweep_id`'s own dispatch section
@@ -456,6 +485,7 @@ pub(crate) fn section_outcome(
     role: StepRole,
     item: u32,
 ) -> Option<SectionOutcome> {
+    use crate::observability::step_verdict::champion::stop_reason;
     use crate::step_dispatch::outcome_ledger::{self, DispatchSection};
     let bytes = std::fs::read(log).ok()?;
     let text = String::from_utf8_lossy(&bytes);
@@ -470,13 +500,23 @@ pub(crate) fn section_outcome(
             SectionOutcome {
                 outcome,
                 gate: None,
+                word: String::new(),
+                stop: None,
             }
         });
     }
-    outcome_ledger::parse_champion_line(section, role, item).map(|(outcome, raw)| {
-        let gate = matches!(outcome.reason.as_str(), "requeued" | "skipped")
-            .then(|| crate::observability::step_verdict::champion::stop_reason(raw));
-        SectionOutcome { outcome, gate }
+    outcome_ledger::parse_champion_line_worded(section, role, item).map(|(outcome, raw, word)| {
+        let gate =
+            matches!(outcome.reason.as_str(), "requeued" | "skipped").then(|| stop_reason(raw));
+        let stop = matches!(word, "skipped" | "requeued")
+            .then(|| raw.map(|raw| stop_reason(Some(raw))))
+            .flatten();
+        SectionOutcome {
+            outcome,
+            gate,
+            word: word.to_string(),
+            stop,
+        }
     })
 }
 
@@ -866,14 +906,26 @@ impl SweepRegistry {
             .or(model_limit_kill.then_some(ProviderRefusal::Exhausted));
         let refused =
             provider_refusal.map_or(String::new(), |r| format!(" (provider {})", r.label()));
+        // #16720: a step with no line reads its own section's outcome once;
+        // the end log line, the lease reap, the captain's release and the
+        // span close all take this value.
+        let unlined = line
+            .is_none()
+            .then(|| section_outcome(&log_path, sweep_id, role, item))
+            .flatten();
+        // #17033: a Champion step's word is its `CHAMPION-STEP` line, never a
+        // `LOOM_STEP_OUTCOME` one, so the end log names that section outcome
+        // where it used to log `none` for a step that had reported on its item.
+        let reported = line.as_ref().map_or_else(
+            || {
+                unlined.as_ref().map_or("none".to_string(), |o| {
+                    format!("{} {}", o.outcome.class.as_str(), o.outcome.reason)
+                })
+            },
+            |l| format!("{} {}", l.class.as_str(), l.reason),
+        );
         log::info!(
-            "sweep_registry: {role} step {sweep_id} ended ({end:?}), outcome {}{} (#11906)",
-            line.as_ref().map_or("none".to_string(), |l| format!(
-                "{} {}",
-                l.class.as_str(),
-                l.reason
-            )),
-            refused
+            "sweep_registry: {role} step {sweep_id} ended ({end:?}), outcome {reported}{refused} (#11906)"
         );
         // #12450: a granted step's assignment ends with the step, its outcome
         // class the release's outcome (no line reads as `failed`). A no-op
@@ -913,12 +965,6 @@ impl SweepRegistry {
                 started_at,
             )
             .is_some();
-        // #16720: a step with no line reads its own section's outcome once;
-        // the release below and the span close both take this value.
-        let unlined = line
-            .is_none()
-            .then(|| section_outcome(&log_path, sweep_id, role, item))
-            .flatten();
         let release_class = if let Some(reason) = seat_busy {
             reason
         } else if let Some(refusal) = provider_refusal {
@@ -985,7 +1031,16 @@ impl SweepRegistry {
             if role == StepRole::Builder {
                 self.yield_finished_builder_lease(item, sweep_id, reason);
             }
-            self.reap_step_leases(sweep_id, reason);
+            // #17033: a Champion merge step's own `CHAMPION-STEP` word rides
+            // its reap. The session may end without releasing (it can believe
+            // the pre-claimed lease is not its own, or die on its release);
+            // the lease it leaves must then say what the step decided, not
+            // `outcome=none` — the daemon has already read the line above.
+            let typed = unlined
+                .as_ref()
+                .filter(|_| role == StepRole::ChampionMerge)
+                .map(|outcome| outcome.lease_outcome(item, sweep_id));
+            self.reap_step_leases(sweep_id, reason, typed.as_ref());
         }
         if !self.config.skip_label_flip {
             super::ended::push(

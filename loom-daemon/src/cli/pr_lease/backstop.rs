@@ -356,6 +356,10 @@ pub(crate) fn reaped_release_fields(
 /// `[A-Za-z0-9_-]` is dropped so the word cannot break the marker. `None`
 /// when this release records no typed outcome: another role, a promotion
 /// step, or a merge (the marker keeps only its identity).
+///
+/// A session passes the word it is ending with; the daemon's reap of a
+/// Champion merge step's lease passes the word it read in that step's log
+/// (#17033), or nothing for a step that wrote no line.
 pub(crate) fn champion_outcome(
     role: Role,
     step: Option<StepRole>,
@@ -395,6 +399,20 @@ pub(crate) fn format_champion_outcome(word: &str, reason: Option<&str>) -> Strin
         (w, Some(r)) => format!(" outcome={w} reason={r}"),
         ("none", None) => " outcome=none".to_string(),
         (w, None) => format!(" outcome={w}"),
+    }
+}
+
+/// The bounded reap reason shared by the Champion marker and its visible prose.
+pub(crate) fn champion_reap_reason(reason: &str) -> String {
+    let token: String = reason
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(32)
+        .collect();
+    if token.is_empty() {
+        "unknown".to_string()
+    } else {
+        token
     }
 }
 

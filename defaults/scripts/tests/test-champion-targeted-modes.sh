@@ -196,7 +196,19 @@ check "--pr: the pin records the step's agent process (#11902)" doc_has "$TARGET
 check "--pr: Step 3 must carry the SHA literally (env does not survive tool calls)" \
   doc_has "$TARGETED_MD" 'first line must be `EXPECTED_HEAD=<that SHA, written out literally>`'
 check "--pr: a lost pin is outcome requeued, never merged" doc_has "$TARGETED_MD" '9 (`CHAMPION-PIN-MISSING`): not merged, still approved, no "Merge Failed"'
-check "--pr: the pin file is removed at the end of every step, by a literal command" doc_has "$TARGETED_MD" '`rm -f "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N"`'
+# #17033: the removal is `rm --` behind an existence test, never `rm -f`. The Codex CLI's
+# command review refuses force-style rm, so the first block of a --pr step was rejected on
+# that runtime and approved PRs ended `skipped reason=guard_refused` before any criterion ran.
+check "--pr: the pin file is removed at the end of every step, by a literal command" \
+  doc_has "$TARGETED_MD" '`if [ -e "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" ]; then rm -- "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N"; fi`'
+check "--pr: the step-1 block clears a stale pin the same way, never with rm -f (#17033)" \
+  doc_has "$TARGETED_MD" 'if [ -e "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" ]; then rm -- "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N"; fi'
+check "--pr: no Champion state file is removed with rm -f, which a runtime's command review refuses (#17033)" \
+  doc_lacks "$TARGETED_MD" 'rm -f "/tmp/loom-champion/'
+check "PR facts: no Champion state file is removed with rm -f (#17033)" \
+  doc_lacks "$PR_MERGE_MD" 'rm -f "/tmp/loom-champion/'
+check "PR merge checks and queue step clean up their temporary files without force (#17033)" \
+  doc_lacks "$PR_MERGE_MD" 'rm -f "$'
 check "batch Step 3 never reads a pin it was not given: the guard is a no-op without a pin file" \
   doc_has "$PR_MERGE_MD" 'if [ -n "$PIN" ] && [ "${EXPECTED_HEAD:-}" != "$PIN" ]; then MERGE_RC=9'
 check "--pr: full criteria, sticky holds, merge-risk axes, health pass" \

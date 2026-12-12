@@ -935,6 +935,28 @@ only when an App-authored record like this names its session and runtime.
   immediately. Other live leases and any Judge no-verdict hold still apply. A
   Judge's or a Doctor's release may also write a no-change record, and apply
   the per-head bound's hold (both below).
+- **A Champion merge lease records its step's outcome (#12616, #17033).** A
+  `champion_merge` step's `release` may pass `--outcome <word>` and, for a
+  `requeued` / `skipped` stop, `--reason <gate>`; its released marker carries
+  them (`… step=champion_merge outcome=skipped reason=guard_refused -->`). A
+  merge records only its identity; a release passed no outcome records
+  `outcome=none`. The step engine pre-claims that lease for the session, and a
+  session can end without releasing it — believing the lease is not its own,
+  or dying on its release. The daemon's `reap` then records what the step
+  itself wrote: it reads the step's own `CHAMPION-STEP` line in its dispatch's
+  section of the step log and hands the word and the gate to `lease pr reap`
+  (`--outcome`, `--gate`), and every such reaped record names why the daemon
+  released it, `reaped=<reason>` (`exited`, `timeout`, `cancelled`,
+  `launch_rejected`, `provider_exhausted`, `rate_limited`,
+  `sandbox_unavailable` or `seat_busy`). A step that wrote no line leaves
+  `outcome=none reaped=<reason>`. The visible comment also gives the outcome,
+  any stop reason and the reason for the reap. If the step supplied no outcome,
+  the comment says so. Only the matching PR and sweep receive the step's outcome.
+  A failed release leaves the lease on the daemon's list so it can retry the
+  forge update when the step ends.
+  Readers of the identity read the first three tokens only, and nothing
+  parses these fields back off the forge: the step's journal is the
+  telemetry source, and a reap journals nothing.
 - **`check`** prints `PR_LEASE_STATE=free|held-self|held-peer|unknown`: the
   PR-phase shape of #11118's `claim_state(item)`.
   This read-only command exits 0 for `free` or `held-self`, 4 for `held-peer`

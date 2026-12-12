@@ -2270,6 +2270,126 @@ fn a_judge_step_ending_on_a_rate_limit_reaps_and_queues_as_rate_limited() {
     );
 }
 
+/// #17033: a Champion merge step can end without releasing the lease the
+/// daemon pre-claimed for it — it may believe that lease is not its own, or
+/// die on its release — and its reap used to record `outcome=none` whatever
+/// the step had said. The reap now carries the outcome the step wrote in its
+/// own dispatch's section of the log: its `CHAMPION-STEP` word and, for a
+/// stop, the gate it named, so the record on the PR says why the merge did
+/// not happen. Every gate of the closed set rides it, the placement stop
+/// included; a step that wrote no line, or whose line sits in another
+/// dispatch's section, has nothing to carry and reaps as before.
+#[test]
+#[serial]
+fn a_champion_merge_step_that_stops_at_a_gate_reaps_its_lease_with_its_outcome_and_gate() {
+    use crate::observability::step_verdict::champion::STOP_REASONS;
+    const ITEM: u32 = 17_033;
+    const ID: &str = "step-champion_merge-17033-1";
+    let header = |id: &str| {
+        format!("==== loom-daemon dispatch: t sweep_id={id} item={ITEM} step=champion_merge ====\n")
+    };
+    // End the step over `log` (the per-item log's whole text) with the
+    // Champion lease still listed, and return the reap child's own argv.
+    let reap_argv = |log: &str| -> String {
+        let dir = tempdir().unwrap();
+        let mut reg =
+            crate::sweep_registry::test_support::fixture_registry_with_lease_gh(dir.path(), "", 0);
+        let path = reg.compute_step_log_path(ITEM, StepRole::ChampionMerge);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, log).unwrap();
+        let file = crate::pr_lease_reap::path_for(dir.path(), ID);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!("{ITEM} champion host-a {ID}\n")).unwrap();
+        let argv_log = dir.path().join("reap-argv.log");
+        let fake_daemon = dir.path().join("fake-loom-daemon.sh");
+        std::fs::write(
+            &fake_daemon,
+            format!(
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                argv_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_daemon).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_daemon, perms).unwrap();
+        let _bin = crate::pr_lease_reap::daemon_bin_for_test(fake_daemon);
+
+        let line =
+            reg.end_step(ID, ITEM, StepRole::ChampionMerge, Utc::now(), StepEnd::Exited(Some(0)));
+        assert!(line.is_none(), "a Champion step writes no LOOM_STEP_OUTCOME line: {line:?}");
+        let prefix = format!(
+            "lease pr reap {ITEM} --role champion --host host-a --sweep-id {ID} --reason exited "
+        );
+        assert!(
+            crate::sweep_registry::test_support::wait_for_condition(30_000, || {
+                std::fs::read_to_string(&argv_log)
+                    .unwrap_or_default()
+                    .contains(&prefix)
+            }),
+            "the lease is reaped: {}",
+            std::fs::read_to_string(&argv_log).unwrap_or_default()
+        );
+        std::fs::read_to_string(&argv_log).unwrap()
+    };
+    let reaped_with = |log: &str, outcome: &str, gate: Option<&str>| {
+        let mut want = format!("--reason exited --outcome {outcome} ");
+        if let Some(gate) = gate {
+            want.push_str(&format!("--gate {gate} "));
+        }
+        let argv = reap_argv(log);
+        assert!(argv.contains(&want), "want `{want}`: {argv}");
+        argv
+    };
+
+    // Every stop gate of the closed set, and a `merge-pr.sh` exit code.
+    let mut gates: Vec<&str> = STOP_REASONS.to_vec();
+    gates.extend(["merge_rc3", "merge_rc9"]);
+    for (gate, outcome) in gates
+        .iter()
+        .flat_map(|gate| [(*gate, "skipped"), (*gate, "requeued")])
+    {
+        let log = format!(
+            "{}I did not merge #{ITEM}.\nCHAMPION-STEP mode=pr item={ITEM} outcome={outcome} reason={gate}\n",
+            header(ID)
+        );
+        reaped_with(&log, outcome, Some(gate));
+    }
+    // The word is the session's own: the placement stop's fold replaces it,
+    // the lease keeps it.
+    let log = format!(
+        "{}CHAMPION-STEP mode=pr item={ITEM} outcome=skipped reason=broker_unavailable\n",
+        header(ID)
+    );
+    reaped_with(&log, "skipped", Some("broker_unavailable"));
+    // A non-stop word carries no gate; a runtime's JSON text event wraps the
+    // line and the word still rides.
+    let log = format!(
+        "{}{{\"type\":\"text\",\"text\":\"CHAMPION-STEP mode=pr item={ITEM} outcome=held\"}}\n",
+        header(ID)
+    );
+    let argv = reaped_with(&log, "held", None);
+    assert!(!argv.contains("--gate"), "{argv}");
+
+    // Nothing to carry: no line at all.
+    let argv = reap_argv(&format!("{}the session said nothing\n", header(ID)));
+    assert!(argv.contains("--reason exited --workspace "), "{argv}");
+    assert!(!argv.contains("--outcome"), "{argv}");
+    // A line of an earlier dispatch is not this step's.
+    let argv = reap_argv(&format!(
+        "{}CHAMPION-STEP mode=pr item={ITEM} outcome=skipped reason=guard_refused\n{}",
+        header("step-champion_merge-17033-0"),
+        header(ID)
+    ));
+    assert!(!argv.contains("--outcome"), "{argv}");
+    // Another item's line is not this step's either.
+    let argv = reap_argv(&format!(
+        "{}CHAMPION-STEP mode=pr item=17032 outcome=skipped reason=guard_refused\n",
+        header(ID)
+    ));
+    assert!(!argv.contains("--outcome"), "{argv}");
+}
+
 /// Only a Builder step's child is told the issue claim is its invoker's:
 /// every other step holds the role-keyed lease alone.
 #[test]
