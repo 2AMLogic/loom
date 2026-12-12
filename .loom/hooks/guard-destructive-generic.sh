@@ -2898,11 +2898,288 @@ function cwd_boundary_text(s,   C, n, i, c, nextc, q, sq, start, run) {
     ob_run(s, C, run, n + 1)
     return ob_done()
 }
+function subst_cont_flags(buf, flags,   SQ, DQ, BT, C, n, i, k, c, sp, st, dep, sdep, ctx, cmdpos, incom, word, wlen, wq, wid, wasg, pword, pwlen, pwq, pwid, pwasg, cs, cframe, cstate, cpstart, cpdep, cpesac, inpat) {
+    if (index(buf, "\n") == 0) return
+    if (index(buf, "$(") == 0 && index(buf, "`") == 0) return
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    BT = sprintf("%c", 96)
+    n = split(buf, C, "")
+    sp = 0
+    st[0] = "u"
+    dep[0] = 0
+    cmdpos[0] = 1
+    sdep = 0
+    incom = 0
+    cs = 0
+    word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
+    k = 1
+    i = 1
+    while (i <= n) {
+        c = C[i]
+        if (incom) {
+            if (c == "\n") {
+                k++
+                if (sdep > 0) flags[k] = 1
+                if (qsplit_op[k - 1] == "\n" || qsplit_op[k - 1] == "quoted-newline") {
+                    incom = 0
+                    cmdpos[sp] = 1
+                }
+            }
+            i++
+            continue
+        }
+        if (c == "\n") {
+            ctx = st[sp]
+            if (ctx == "c") {
+                inpat = (cs > 0 && cframe[cs] == sp && cstate[cs] == "p")
+                if (inpat) {
+                    if (cpesac[cs] && !wq && wlen == 4 && word == "esac") {
+                        cs--
+                        cmdpos[sp] = 1
+                    } else if (wlen > 0 || wq) {
+                        cpesac[cs] = 0
+                    }
+                } else {
+                    if (wlen > 0 || wq) {
+                        if (cs > 0 && cframe[cs] == sp && cstate[cs] == "w1") {
+                            cstate[cs] = "w2"
+                        } else if (cs > 0 && cframe[cs] == sp && cstate[cs] == "w2") {
+                            if (!wq && wlen == 2 && word == "in") {
+                                cstate[cs] = "p"; cpstart[cs] = 1; cpdep[cs] = 0; cpesac[cs] = 1
+                            }
+                        } else if (cmdpos[sp] && !wq && wlen == 4 && word == "case") {
+                            cs++; cframe[cs] = sp; cstate[cs] = "w1"
+                        } else if (cmdpos[sp] && !wq && wlen == 4 && word == "esac" && cs > 0 && cframe[cs] == sp) {
+                            cs--
+                        }
+                    }
+                    if (cs > 0 && cframe[cs] == sp && cstate[cs] == "b" &&
+                        qsplit_op[k] == ";" && i < n && C[i + 1] == "\n" &&
+                        (qsplit_op[k + 1] == ";" || qsplit_op[k + 1] == "&")) {
+                        cstate[cs] = "p"; cpstart[cs] = 1; cpdep[cs] = 0; cpesac[cs] = 1
+                    }
+                    cmdpos[sp] = 1
+                }
+                word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
+            }
+            k++
+            if (sdep > 0) flags[k] = 1
+            i++
+            continue
+        }
+        ctx = st[sp]
+        if (ctx == "s") {
+            if (c == SQ) sp--
+            i++
+            continue
+        }
+        if (ctx == "q") {
+            if (c == "\\") { i += (i < n && C[i + 1] != "\n") ? 2 : 1; continue }
+            if (c == SQ) sp--
+            i++
+            continue
+        }
+        if (ctx == "b") {
+            if (c == "\\") { i += (i < n && C[i + 1] != "\n") ? 2 : 1; continue }
+            if (c == BT) { sp--; sdep--; i++; continue }
+            i++
+            continue
+        }
+        if (ctx == "d") {
+            if (c == "\\") { i += (i < n && C[i + 1] != "\n") ? 2 : 1; continue }
+            if (c == DQ) { sp--; i++; continue }
+            if (c == BT) { sp++; st[sp] = "b"; sdep++; i++; continue }
+            if (c == "$" && i < n && C[i + 1] == "$") { i += 2; continue }
+            if (c == "$" && i < n && C[i + 1] == "(") {
+                pword[sp] = word; pwlen[sp] = wlen; pwq[sp] = wq; pwid[sp] = wid; pwasg[sp] = wasg
+                sp++; st[sp] = "c"; dep[sp] = 0; cmdpos[sp] = 1; sdep++
+                word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
+                i += 2; continue
+            }
+            i++
+            continue
+        }
+        if (ctx == "p") {
+            if (c == "\\") { i += (i < n && C[i + 1] != "\n") ? 2 : 1; continue }
+            if (c == SQ) { sp++; st[sp] = "s"; i++; continue }
+            if (c == DQ) { sp++; st[sp] = "d"; i++; continue }
+            if (c == BT) { sp++; st[sp] = "b"; sdep++; i++; continue }
+            if (c == "$" && i < n && C[i + 1] == "$") { i += 2; continue }
+            if (c == "$" && i < n && C[i + 1] == SQ) { sp++; st[sp] = "q"; i += 2; continue }
+            if (c == "$" && i < n && C[i + 1] == "(") {
+                pword[sp] = word; pwlen[sp] = wlen; pwq[sp] = wq; pwid[sp] = wid; pwasg[sp] = wasg
+                sp++; st[sp] = "c"; dep[sp] = 0; cmdpos[sp] = 1; sdep++
+                word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
+                i += 2; continue
+            }
+            if (c == "{") { dep[sp]++; i++; continue }
+            if (c == "}") {
+                if (dep[sp] > 0) dep[sp]--
+                else sp--
+                i++; continue
+            }
+            i++
+            continue
+        }
+        inpat = (ctx == "c" && cs > 0 && cframe[cs] == sp && cstate[cs] == "p")
+        if (ctx == "c" && !inpat && c == "#" && wlen == 0 && !wq) {
+            incom = 1
+            i++
+            continue
+        }
+        if (c == "\\") {
+            if (ctx == "c") {
+                wq = 1; wid = 0
+                if (inpat) { cpstart[cs] = 0; cpesac[cs] = 0 }
+            }
+            i += (i < n && C[i + 1] != "\n") ? 2 : 1
+            continue
+        }
+        if (c == SQ) {
+            if (ctx == "c") {
+                wq = 1; wid = 0
+                if (inpat) { cpstart[cs] = 0; cpesac[cs] = 0 }
+            }
+            sp++; st[sp] = "s"; i++; continue
+        }
+        if (c == DQ) {
+            if (ctx == "c") {
+                wq = 1; wid = 0
+                if (inpat) { cpstart[cs] = 0; cpesac[cs] = 0 }
+            }
+            sp++; st[sp] = "d"; i++; continue
+        }
+        if (c == BT) {
+            if (ctx == "c") {
+                wq = 1; wid = 0
+                if (inpat) { cpstart[cs] = 0; cpesac[cs] = 0 }
+            }
+            sp++; st[sp] = "b"; sdep++; i++; continue
+        }
+        if (c == "$" && i < n && C[i + 1] == "$") {
+            if (ctx == "c") {
+                wq = 1; wid = 0
+                if (inpat) { cpstart[cs] = 0; cpesac[cs] = 0 }
+            }
+            i += 2; continue
+        }
+        if (c == "$" && i < n && C[i + 1] == SQ) {
+            if (ctx == "c") {
+                wq = 1; wid = 0
+                if (inpat) { cpstart[cs] = 0; cpesac[cs] = 0 }
+            }
+            sp++; st[sp] = "q"; i += 2; continue
+        }
+        if (c == "$" && i < n && C[i + 1] == "{" && ctx == "c") {
+            wq = 1; wid = 0
+            if (inpat) { cpstart[cs] = 0; cpesac[cs] = 0 }
+            sp++; st[sp] = "p"; dep[sp] = 0
+            i += 2; continue
+        }
+        if (c == "$" && i < n && C[i + 1] == "(") {
+            if (ctx == "c") {
+                wq = 1; wid = 0
+                if (inpat) { cpstart[cs] = 0; cpesac[cs] = 0 }
+            }
+            pword[sp] = word; pwlen[sp] = wlen; pwq[sp] = wq; pwid[sp] = wid; pwasg[sp] = wasg
+            sp++; st[sp] = "c"; dep[sp] = 0; cmdpos[sp] = 1; sdep++
+            word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
+            i += 2; continue
+        }
+        if (ctx == "c") {
+            if (c == " " || c == "\t") {
+                if (wlen > 0 || wq) {
+                    if (inpat) {
+                        if (cpesac[cs] && !wq && wlen == 4 && word == "esac") {
+                            cs--; cmdpos[sp] = 1
+                        } else {
+                            cpesac[cs] = 0
+                        }
+                    } else if (cs > 0 && cframe[cs] == sp && cstate[cs] == "w1") {
+                        cstate[cs] = "w2"
+                    } else if (cs > 0 && cframe[cs] == sp && cstate[cs] == "w2") {
+                        if (!wq && wlen == 2 && word == "in") {
+                            cstate[cs] = "p"; cpstart[cs] = 1; cpdep[cs] = 0; cpesac[cs] = 1
+                        }
+                    } else if (cmdpos[sp]) {
+                        if (!wq && wlen == 4 && word == "case") {
+                            cs++; cframe[cs] = sp; cstate[cs] = "w1"
+                        } else if (!wq && wlen == 4 && word == "esac" && cs > 0 && cframe[cs] == sp) {
+                            cs--
+                        } else if (!wq && (word == "{" || word == "!" || word == "if" || word == "then" || word == "elif" || word == "else" || word == "while" || word == "until" || word == "do" || word == "time" || word == "coproc")) {
+                            cmdpos[sp] = 1
+                        } else if (wasg) {
+                            cmdpos[sp] = 1
+                        } else {
+                            cmdpos[sp] = 0
+                        }
+                    }
+                    word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
+                }
+                i++; continue
+            }
+            if (c == "(") {
+                if (inpat) {
+                    if (cpstart[cs]) { cpstart[cs] = 0; cpesac[cs] = 0 }
+                    else { cpdep[cs]++; cpesac[cs] = 0 }
+                } else {
+                    dep[sp]++
+                    cmdpos[sp] = 1
+                }
+                word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
+                i++; continue
+            }
+            if (c == ")") {
+                if (inpat) {
+                    if (cpesac[cs] && !wq && wlen == 4 && word == "esac") {
+                        cs--
+                        inpat = 0
+                    } else if (cpdep[cs] > 0) {
+                        cpdep[cs]--
+                        word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
+                        i++; continue
+                    } else {
+                        cstate[cs] = "b"; cmdpos[sp] = 1
+                        word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
+                        i++; continue
+                    }
+                } else if (cmdpos[sp] && !wq && wlen == 4 && word == "esac" && cs > 0 && cframe[cs] == sp) {
+                    cs--
+                }
+                word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
+                if (dep[sp] > 0) {
+                    dep[sp]--
+                } else {
+                    while (cs > 0 && cframe[cs] == sp) cs--
+                    sp--; sdep--
+                    word = pword[sp]; wlen = pwlen[sp]; wq = pwq[sp]; wid = pwid[sp]; wasg = pwasg[sp]
+                }
+                i++; continue
+            }
+            if (inpat) cpstart[cs] = 0
+            if (!wasg) {
+                if (c == "=") {
+                    if (wid && wlen > 0) wasg = 1; else wid = 0
+                } else if (c == "+" && wid && wlen > 0 && i < n && C[i + 1] == "=") {
+                } else if (wid) {
+                    if (wlen == 0) { if (c !~ /^[A-Za-z_]$/) wid = 0 }
+                    else { if (c !~ /^[A-Za-z0-9_]$/) wid = 0 }
+                }
+            }
+            if (wlen < 8) word = word c
+            wlen++
+            i++; continue
+        }
+        i++
+    }
+}
 # Keep qsplit output and its operator table intact for the operation scanners.
 # Only the cwd trackers need to distinguish expression operands from commands.
 function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, j, depth, endpos, chars, nch, op) {
     buf = qsplit(s, 0, 1)
     nl_cont_flags(buf, contseg)
+    subst_cont_flags(buf, contseg)
     if (!index(s, "[[") && !index(s, "((")) return buf
     words = cwd_word_list_re()
     n = split(buf, a, "\n")
@@ -12744,7 +13021,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             if (decl_stripped) cwi = m + 1
             cmd_seen = decl_stripped || (glued && glue_cmd) || (cwi <= m)
 
-            is_pushd = !testseg[i] && toks[cwi] == "pushd"
+            stack_command = !contseg[i] && !testseg[i]
+            is_pushd = stack_command && toks[cwi] == "pushd"
             # `popd` undoes the most recent `pushd` of THIS command (#12082) --
             # only the BARE builtin does. The words after it decide whether
             # bash changes directory at all (popd_form(), #16955): this arm
@@ -12754,7 +13032,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # pushd saved while it landed in d. The word is read at cwi, not
             # at toks[1]: it may stand behind a redirection or an assignment
             # (cmd_word_index() above, #16942).
-            if (!testseg[i] && toks[cwi] == "popd") {
+            if (stack_command && toks[cwi] == "popd") {
                 emit_redirs(curcwd)
                 pd_rest = ""
                 for (pk = cwi + 1; pk <= m; pk++) pd_rest = pd_rest " " toks[pk]
