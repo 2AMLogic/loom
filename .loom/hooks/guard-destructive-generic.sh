@@ -5171,8 +5171,9 @@ function _hd_parse_cmd(nt, tok_kind, tok_raw, arg_tidx,   wt, nw, t, wi, w, wf) 
 #               On exit, body-only bindings are dropped (never resolve outer
 #               `$NAME`) AND any pre-existing outer binding changed by the body
 #               is invalidated to AMBIG (never wrongly restored).
-# `eval` arm of _hd_body_scope (split out: BWK awk caps a function at 50 args).
-function _hd_scope_eval(p, nextline, tr, ts, widx, ridx, piped_out, piped_in, arg_tidx,   t, eff_start, eff_nargs, inner, inner_p, in2, isegs, isstart, issend, isops, issub, int2, itk, itr, its, ite, itfd, itop, iridx, iarg, icmd, ia, tail, tn2, tsegs, tsstart, tsend, tsops, tssub, tnt, ttk, ttr, tts, tte, ttfd, ttop) {
+# BWK awk counts both declared parameters (including locals) and call arguments
+# against its limit of 50. The inner command and its tail are scanned in order.
+function _hd_scope_eval(p, nextline, tr, ts, widx, ridx, piped_out, piped_in, arg_tidx,   t, eff_start, eff_nargs, inner, inner_p, in2, isegs, isstart, issend, isops, issub, int2, itk, itr, its, ite, itfd, itop, iridx, iarg, icmd, ia, tail) {
     if (piped_out) return "child"
     eff_start = 1; eff_nargs = _HD_CMD_NARGS
     if (eff_nargs >= 1 && tr[arg_tidx[1]] == "--") { eff_start++; eff_nargs-- }
@@ -5217,11 +5218,12 @@ function _hd_scope_eval(p, nextline, tr, ts, widx, ridx, piped_out, piped_in, ar
         tail = substr(tail, length(_HD_CS_CLOSE) + 1)
         sub(/^[ \t]+/, "", tail)
         if (tail != "" && substr(tail, 1, 1) != "#") {
-            tn2 = _hd_split_top_segs(tail, tsegs, tsstart, tsend, tsops, tssub)
-            tnt = _hd_tokenize_seg(tsegs[1], 1, ttk, ttr, tts, tte, ttfd, ttop)
-            if (tsops[1] == "|" || tsops[1] == "|&" || tsops[1] == "&") return "child"
-            for (t = 1; t <= tnt; t++) {
-                if (ttk[t] == "word") return "uncertain"
+            # Both helpers clear their output arrays before scanning the tail.
+            _hd_split_top_segs(tail, isegs, isstart, issend, isops, issub)
+            int2 = _hd_tokenize_seg(isegs[1], 1, itk, itr, its, ite, itfd, itop)
+            if (isops[1] == "|" || isops[1] == "|&" || isops[1] == "&") return "child"
+            for (t = 1; t <= int2; t++) {
+                if (itk[t] == "word") return "uncertain"
             }
         }
     }
