@@ -89,6 +89,37 @@ pub(super) fn exited_failure_for_test(
 // against its (workspace, role, tap) launch-failure hold.
 mod hold_feed;
 
+/// One capture shared by the post-exit classifiers and the invocation runner.
+#[derive(Default)]
+pub(super) struct TickOutput {
+    anchor: Option<(crate::observability::ops::quota::tail::FileCursor, String)>,
+    captured: Option<String>,
+}
+
+impl TickOutput {
+    fn read(&mut self, path: &Path) -> &str {
+        self.captured.get_or_insert_with(|| {
+            self.anchor
+                .as_ref()
+                .map_or_else(String::new, |(cursor, anchor)| {
+                    read_role_log_since(path, cursor, anchor)
+                })
+        })
+    }
+
+    pub(super) fn finish(self, path: &Path, before_launch: u64) -> Option<String> {
+        let Some((cursor, anchor)) = self.anchor else {
+            // A pre-launch refusal has no tick header. Preserve its diagnostic
+            // for ratification callers, without borrowing an earlier tick.
+            return super::invocation::read_log_since(path, before_launch);
+        };
+        let text = self
+            .captured
+            .unwrap_or_else(|| read_role_log_since(path, &cursor, &anchor));
+        (!text.is_empty()).then_some(text)
+    }
+}
+
 /// Run `spawn-claude.sh -p "<prompt>" --model <model> [--effort <level>]
 /// --dangerously-skip-permissions` in `workspace_root`, appending combined
 /// output to `<logs_dir>/role-<role>.log` (never a pipe — avoids the pipe-buffer
@@ -112,6 +143,7 @@ pub(super) fn run_role_with_timeout(
     backstop: Option<crate::runtime_preference::Reservation>,
     contained: Option<crate::tokens_pool::private_workspace::dispatch::Selection>,
     resume: Option<&roll_resume::RoleRollResume>,
+    output: &mut TickOutput,
 ) -> RoleTickOutcome {
     // #10832: a saved session only resumes on the runtime that owns it. A role
     // whose binding moved to another runtime since the pause is refused here,
@@ -193,6 +225,16 @@ pub(super) fn run_role_with_timeout(
         role,
         admission.map(|a| a.runtime.as_str()),
     );
+
+    // Snapshot the append-only role log cursor right before writing this
+    // tick's header so post-exit classifiers read only this tick's newly
+    // appended bytes (falling back to byte 0 on truncation/rotation).
+    let log_cursor = std::fs::metadata(&log_path)
+        .map(|meta| {
+            crate::observability::ops::quota::tail::FileCursor::from_meta(meta.len(), &meta)
+        })
+        .unwrap_or_default();
+    output.anchor = Some((log_cursor, tick_anchor.clone()));
 
     {
         use std::io::Write;
@@ -321,6 +363,7 @@ pub(super) fn run_role_with_timeout(
     // divergence. Shared with `sweep_registry::spawn_process`'s identical
     // block — the rationale for each pin lives in `launch_env`'s module doc.
     crate::launch_env::apply_launch_env(&mut cmd, admission, "role_runner");
+    crate::launch_env::apply_time_budget_env(&mut cmd, chrono::Utc::now(), timeout);
     // #9473: same LLM-gateway guard as the sweep spawn — a role tick admitted
     // for Claude or Codex never carries the gateway contract.
     crate::worker_spawn::llm_gateway::guard_dispatch(
@@ -515,6 +558,11 @@ pub(super) fn run_role_with_timeout(
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
+                // Read only the bytes appended to `role-<role>.log` during
+                // this tick once, and share that slice across every post-exit
+                // classifier instead of re-reading the entire append-only log
+                // from byte 0 per check.
+                let tick_log = output.read(&log_path);
                 let evidence = build_session_evidence();
                 let evidence_ref = evidence.as_ref();
                 crate::observability::lifecycle::role_child_exited_with_evidence(
@@ -526,9 +574,9 @@ pub(super) fn run_role_with_timeout(
                 // account health BEFORE reporting success — mirrors the
                 // sweep reaper calling `apply_provider_health_feedback`
                 // ahead of any re-dispatch decision.
-                provider_health_feedback::apply_role_tick_provider_health_feedback(
+                provider_health_feedback::apply_role_tick_provider_health_feedback_in(
                     workspace_root,
-                    &log_path,
+                    tick_log,
                     admission,
                     &tick_anchor,
                     status.code(),
@@ -541,7 +589,8 @@ pub(super) fn run_role_with_timeout(
                 // runtime, an unreadable log, an unparseable stream) leaves
                 // the pre-#8448 behaviour byte-identical — see
                 // `toolless_launch`'s module doc for the four conditions.
-                if let Some(detail) = toolless_launch::detect(&log_path, admission, &tick_anchor) {
+                if let Some(detail) = toolless_launch::detect_in(tick_log, admission, &tick_anchor)
+                {
                     log::warn!("role_runner: {detail}");
                     hold.failure(failure_class::toolless_launch());
                     return RoleTickOutcome::Failure(detail);
@@ -553,7 +602,8 @@ pub(super) fn run_role_with_timeout(
                 // next preference tap; a record of SUCCESS clears that hold.
                 if let Some(admitted) = admission {
                     let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
-                    let verdict = sandbox_noop::detect(&log_path, admission, &tick_anchor);
+                    let verdict =
+                        sandbox_noop::verdict_in(tick_log, &admitted.runtime, &tick_anchor);
                     if let Some(detail) = sandbox_noop::apply(verdict, &admitted.runtime, now) {
                         log::warn!("role_runner: role={role} {detail}");
                         hold.failure(failure_class::sandbox_unavailable());
@@ -563,7 +613,7 @@ pub(super) fn run_role_with_timeout(
                 // Issue #11727: likewise when a guard hook denied every tool
                 // call (role-tool-policy `check` could not answer). The class
                 // is deterministic, so the launch-failure hold skips the tap.
-                if let Some(detail) = hook_denied::detect(&log_path, &tick_anchor) {
+                if let Some(detail) = hook_denied::detect_in(tick_log, &tick_anchor) {
                     log::warn!("role_runner: role={role} {detail}");
                     hold.failure(failure_class::hook_denied());
                     return RoleTickOutcome::Failure(detail);
@@ -576,7 +626,6 @@ pub(super) fn run_role_with_timeout(
                 // (naming the real cause and the role's own log path) over an
                 // arbitrary tail-window fragment of stderr, when one is
                 // present — see `describe_role_failure`.
-                let full_log = read_role_log(&log_path);
                 let evidence = build_session_evidence();
                 let evidence_ref = evidence.as_ref();
                 crate::observability::lifecycle::role_child_exited_with_evidence(
@@ -588,7 +637,10 @@ pub(super) fn run_role_with_timeout(
                     Some(&log_path),
                     Some(&evidence_ref),
                 );
-                let detail = describe_role_failure(&full_log, &log_path, &tick_anchor);
+                // Read only this tick's appended slice once (falls back to
+                // byte 0 on truncation).
+                let tick_log = output.read(&log_path);
+                let detail = describe_role_failure(tick_log, &log_path, &tick_anchor);
                 // #16273: a SIGKILL-shaped death reads its scope's memory
                 // facts (the cgroup, else the last sample) before it is
                 // classified, so a kill at the scope's MemoryMax is
@@ -603,22 +655,22 @@ pub(super) fn run_role_with_timeout(
                     .flatten();
                 hold.failure(failure_class::exited_with_memory(
                     status,
-                    &full_log,
+                    tick_log,
                     &tick_anchor,
                     scope_memory.as_ref(),
                 ));
                 // Issue #8443: same terminal-record feedback on a non-zero
                 // exit — this is the path a `TOKEN_EXHAUSTED` death actually
                 // takes.
-                provider_health_feedback::apply_role_tick_provider_health_feedback(
+                provider_health_feedback::apply_role_tick_provider_health_feedback_in(
                     workspace_root,
-                    &log_path,
+                    tick_log,
                     admission,
                     &tick_anchor,
                     status.code(),
                 );
-                if let Some(reason) = session_down::reason_in(&full_log, &tick_anchor)
-                    .or_else(|| session_mount_stale::reason_in(&full_log, &tick_anchor))
+                if let Some(reason) = session_down::reason_in(tick_log, &tick_anchor)
+                    .or_else(|| session_mount_stale::reason_in(tick_log, &tick_anchor))
                 {
                     // No per-tick WARN here (#10455 N2): the failure goes
                     // through the per-root edge/repeat machine like any other,
@@ -761,6 +813,7 @@ mod tests {
             None,
             None,
             None,
+            &mut crate::role_runner::launch::TickOutput::default(),
         );
         match outcome {
             RoleTickOutcome::Failure(reason) => {
@@ -798,6 +851,7 @@ mod tests {
             None,
             None,
             None,
+            &mut crate::role_runner::launch::TickOutput::default(),
         );
         match outcome {
             RoleTickOutcome::Failure(reason) => {
@@ -866,6 +920,7 @@ mod tests {
             None,
             Some(selection),
             None,
+            &mut crate::role_runner::launch::TickOutput::default(),
         );
         if let RoleTickOutcome::Failure(reason) = &outcome {
             assert!(!reason.contains("busy"), "re-prepared a held seat: {reason}");

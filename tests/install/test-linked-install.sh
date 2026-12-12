@@ -16,9 +16,13 @@
 #      per-file link, and the linked-mode marker with none of the copy-mode
 #      stamps;
 #   2. a Builder, Judge and Doctor session's Loom surface — the PreToolUse
-#      guards, the project-root resolver, the guards-installed and
-#      main-clean checks, verify-install and the resync offer — completes in
-#      the consumer and writes nothing under the link root;
+#      guards, the project-root resolver, worktree.sh creating the Builder's
+#      worktree in the consumer, the guards-installed and main-clean checks,
+#      verify-install and the resync offer — completes in the consumer and
+#      writes nothing under the link root: the root is fingerprinted, and
+#      digested by GNU tar where there is one, before and after, and nothing
+#      under it is newer than a stamp kept outside it (#16387, criteria 2
+#      and 5);
 #   3. activating a newer version leaves the consumer with no diff, no commit
 #      and nothing to refresh;
 #   4. resync-installed.sh on a linked consumer: exit 0 with `linked: nothing
@@ -122,6 +126,38 @@ file_sha256() {
   fi
 }
 
+# stream_sha256 — file_sha256 for what arrives on stdin.
+stream_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  else
+    shasum -a 256 | awk '{print $1}'
+  fi
+}
+
+# phys <dir> — a directory's physical path: `git rev-parse --show-toplevel`
+# answers one (`/tmp` is `/private/tmp` on macOS), and so do the comparisons.
+phys() { (cd "$1" 2>/dev/null && pwd -P); }
+
+# The digest of #16387's closeout procedure: the whole link root as one archive
+# in name order, hashed. It needs GNU tar — `--sort=name` and `--format=gnu`
+# are its (gtar where Homebrew installed it beside bsdtar) — so it is a second
+# leg beside `fingerprint`, which runs everywhere; a host without GNU tar
+# skips this leg and says so.
+GNU_TAR=""
+for candidate in tar gtar; do
+  if command -v "$candidate" >/dev/null 2>&1 && [[ "$("$candidate" --version 2>/dev/null)" == *"GNU tar"* ]]; then
+    GNU_TAR="$(command -v "$candidate")"
+    break
+  fi
+done
+tar_digest() {
+  local digest
+  digest="$(set -o pipefail; "$GNU_TAR" --sort=name --format=gnu -cf - -C "$1" . | stream_sha256)" || return 1
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s\n' "$digest"
+}
+
 # host_readonly / host_writable — the version trees are immutable once
 # written; the `loom/` directory above them stays writable, since a channel
 # pointer is created beside them.
@@ -144,9 +180,13 @@ export HOME="$WORK/home"
 export LOOM_DAEMON_BIN_DIR="$WORK/no-such-bin"
 export GIT_AUTHOR_NAME="test" GIT_AUTHOR_EMAIL="test@example.com"
 export GIT_COMMITTER_NAME="test" GIT_COMMITTER_EMAIL="test@example.com"
+# LOOM_WORKTREE_ROOT, LOOM_DEFAULT_BRANCH and LOOM_BUILDER_CLAIM are three of
+# worktree.sh's inputs: where the worktree goes, which branch it starts from,
+# and whether a strict Builder's ownership is asked (it cannot be, here).
 unset LOOM_FORCE_SCOPE LOOM_GUARD_DECISION_LOG LOOM_SWEEP_ID LOOM_WORKTREE_PATH \
       LOOM_WORKSPACE LOOM_ROLE LOOM_HOOKS_HOME LOOM_NATIVE_GUARD_DIR \
-      LOOM_PROJECT_ROOT CLAUDE_PROJECT_DIR LOOM_RESYNC_FORCE LOOM_RESYNC_OUTPUT
+      LOOM_PROJECT_ROOT CLAUDE_PROJECT_DIR LOOM_RESYNC_FORCE LOOM_RESYNC_OUTPUT \
+      LOOM_WORKTREE_ROOT LOOM_DEFAULT_BRANCH LOOM_BUILDER_CLAIM
 
 # <consumer path>:<directory in the version tree>, in the layout's order.
 LINKS=(
@@ -283,10 +323,16 @@ role_run() {
     [[ $rc -eq 0 && "$(decision "$out")" == "allow" ]] || {
       echo "  $role: $guard did not let a plain command through: rc=$rc out=$out" >&2; return 1; }
   done
-  out="$(guard_input Edit "{\"file_path\": \"$c/README.md\"}" "$c" \
+  # Where the role's edit goes. Until a managed worktree exists that is the
+  # consumer itself; once the Builder's is there, the worktree: from then on
+  # guard-worktree-paths.sh denies the main checkout and allows a worktree
+  # (#4245).
+  local edit="$c/README.md"
+  [[ ! -d "$c/.loom/worktrees/issue-$BUILDER_ISSUE" ]] || edit="$c/.loom/worktrees/issue-$BUILDER_ISSUE/README.md"
+  out="$(guard_input Edit "{\"file_path\": \"$edit\"}" "$c" \
     | run_guard "$c" guard-worktree-paths.sh 2>/dev/null)"; rc=$?
   [[ $rc -eq 0 && "$(decision "$out")" == "allow" ]] || {
-    echo "  $role: guard-worktree-paths.sh did not let an edit in the consumer through: rc=$rc out=$out" >&2
+    echo "  $role: guard-worktree-paths.sh did not let an edit at $edit through: rc=$rc out=$out" >&2
     return 1; }
   out="$(guard_input Bash "$BASH_LS" "$c" | run_guard "$c" hook-wiring.sh PreToolUse guard-destructive.sh 2>/dev/null)"; rc=$?
   [[ $rc -eq 0 ]] || { echo "  $role: hook-wiring.sh rc=$rc out=$out" >&2; return 1; }
@@ -299,6 +345,16 @@ role_run() {
     builder)
       (cd "$c" && "$c/.loom/scripts/check-main-clean.sh") >/dev/null 2>&1 || {
         echo "  builder: check-main-clean.sh failed" >&2; return 1; }
+      # The Builder's first step (builder.md, Pre-Work Validation): a worktree
+      # of this consumer, made through its linked scripts, so their own
+      # location is inside the link root. A standalone call, as worktree.sh
+      # names the fixture case: no claim env, so the lease stays fail-open and
+      # ownership is not asked of a daemon that could not answer.
+      out="$(cd "$c" && LOOM_DAEMON_SELF_BIN="$FAKE_DAEMON" LOOM_DAEMON_BIN="$FAKE_DAEMON" \
+        "$c/.loom/scripts/worktree.sh" "$BUILDER_ISSUE" 2>&1)"; rc=$?
+      [[ $rc -eq 0 && -f "$c/.loom/worktrees/issue-$BUILDER_ISSUE/.loom-managed" ]] || {
+        echo "  builder: worktree.sh $BUILDER_ISSUE created no worktree in the consumer: rc=$rc out=$out" >&2
+        return 1; }
       ;;
     judge)
       out="$(guard_input Bash '{"command": "gh pr merge 123"}' "$c" \
@@ -320,6 +376,20 @@ role_run() {
 
 # newer_than <marker> <dir> — everything under <dir> written after <marker>.
 newer_than() { find "$2" -newer "$1" 2>/dev/null | sort; }
+
+# daemon_roots — every root the recorded daemon was handed (`--repo`,
+# `--repo-root`), physically spelled, once each.
+daemon_roots() {
+  grep -oE -- '--repo(-root)? [^ ]+' "$DAEMON_CALLS" | cut -d' ' -f2 |
+    while IFS= read -r p; do phys "$p"; done | sort -u
+}
+
+# consumer_worktrees — the worktrees the consumer's repository registers
+# (`git worktree list`), physically spelled, one per line.
+consumer_worktrees() {
+  git -C "$C1" worktree list --porcelain | awk '$1 == "worktree" {print $2}' |
+    while IFS= read -r p; do phys "$p"; done
+}
 
 echo ""
 echo "=== 1. a linked consumer commits exactly the layout's symlinks ==="
@@ -367,7 +437,39 @@ echo "=== 2. a Builder, Judge and Doctor session completes and writes nothing un
 # Writable host tree: a write would succeed, so an unchanged tree means none
 # was attempted.
 chmod -R u+w "$HOST"
+# The Builder's worktree starts from origin/<default branch>, so the consumer
+# has an origin: a local bare repository, which is no forge
+# (lib/worktree-forge-pr-check.sh, #7863), so nothing is asked of one. A
+# remote is no change to the tree: the consumer stays as committed.
+ORIGIN="$WORK/origin.git"
+git init -q --bare "$ORIGIN" || fixture_fail "the consumer's origin"
+git -C "$C1" remote add origin "$ORIGIN" || fixture_fail "give the consumer its origin"
+git -C "$C1" push -q origin HEAD:refs/heads/main || fixture_fail "the consumer's commit, on its origin"
+git -C "$ORIGIN" symbolic-ref HEAD refs/heads/main || fixture_fail "the origin's default branch"
+git -C "$C1" fetch -q origin || fixture_fail "origin/main, in the consumer"
+# The daemon those sessions would have. This suite builds none, and the
+# host's own must not be reached: `lease ensure` and `forge check-claim` name
+# an issue. So the one worktree.sh delegates to is recorded here — it logs
+# its arguments and refuses each with exit 2, the answer of a daemon too old
+# for the subcommand, which every call site documents as its fail-open path:
+# the worktree is still created, and no lease or claim is published. Named
+# through the resolver's first tier (lib/locate-daemon-bin.sh), so no PATH
+# entry or repo build of the host's is picked up instead.
+FAKE_DAEMON="$WORK/fake-bin/loom-daemon"
+DAEMON_CALLS="$WORK/daemon-calls"
+mkdir -p "${FAKE_DAEMON%/*}" || fixture_fail "the recorded daemon's directory"
+cat > "$FAKE_DAEMON" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$DAEMON_CALLS"
+exit 2
+EOF
+chmod +x "$FAKE_DAEMON" || fixture_fail "the recorded daemon"
+BUILDER_ISSUE=4242
 HOST_SNAPSHOT="$(fingerprint "$LINK_ROOT")" || fixture_fail "fingerprint the link root before the role runs"
+if [[ -n "$GNU_TAR" ]]; then
+  HOST_TAR="$(tar_digest "$LINK_ROOT")" || fixture_fail "digest the link root before the role runs"
+fi
+# The stamp is kept outside the root: inside it, it would be a write of its own.
 MARKER="$WORK/marker"; sleep 1; touch "$MARKER"
 for role in builder judge doctor; do
   if role_run "$role" "$C1"; then
@@ -376,16 +478,45 @@ for role in builder judge doctor; do
     assert_eq "$role run: the session's Loom surface completed in the linked consumer" 0 1
   fi
 done
+# What the Builder's run left: a worktree of the consumer, whose every root
+# is the consumer's — none under the link root the scripts came from.
+WT="$C1/.loom/worktrees/issue-$BUILDER_ISSUE"
+assert_eq "builder: the consumer's repository registers its checkout and the worktree, nothing else" \
+  "$(phys "$C1")"$'\n'"$(phys "$WT")" "$(consumer_worktrees)"
+assert_eq "builder: the worktree is on its issue branch at the consumer's commit" \
+  "feature/issue-$BUILDER_ISSUE $(git -C "$C1" rev-parse HEAD)" \
+  "$(git -C "$WT" branch --show-current) $(git -C "$WT" rev-parse HEAD)"
+assert_eq "builder: the worktree's repo root is under the consumer" "$(phys "$WT")" \
+  "$(phys "$(git -C "$WT" rev-parse --show-toplevel)")"
+assert_eq "builder: the worktree belongs to the consumer's git directory" "$(phys "$C1/.git")" \
+  "$(phys "$(git -C "$WT" rev-parse --path-format=absolute --git-common-dir)")"
+assert_eq "builder: the worktree gets Loom's payload through the consumer's links, not a copy" "$HOST/stable/scripts" \
+  "$(readlink "$WT/.loom/scripts")"
+assert_eq "builder: every root worktree.sh handed its daemon is the consumer's" "$(phys "$C1")" "$(daemon_roots)"
+# With a managed worktree in the consumer, the guard confines edits to it:
+# its main checkout is denied from now on (#4245). That verdict needs the
+# guard to have looked in the CONSUMER's .loom/worktrees — a guard answered
+# from the payload's own tree would still allow this edit.
+out="$(guard_input Edit "{\"file_path\": \"$C1/README.md\"}" "$C1" \
+  | run_guard "$C1" guard-worktree-paths.sh 2>/dev/null)"
+assert_eq "builder: with the worktree there, the guard denies an edit to the consumer's main checkout" \
+  "deny" "$(decision "$out")"
 sleep 1
 assert_eq "nothing under the link root was written during the runs" "" "$(newer_than "$MARKER" "$LINK_ROOT")"
 AFTER_SNAPSHOT="$(fingerprint "$LINK_ROOT")" || fixture_fail "fingerprint the link root after the role runs"
 assert_eq "the link root is byte-identical after the runs" "$HOST_SNAPSHOT" "$AFTER_SNAPSHOT"
+if [[ -n "$GNU_TAR" ]]; then
+  AFTER_TAR="$(tar_digest "$LINK_ROOT")" || fixture_fail "digest the link root after the role runs"
+  assert_eq "the link root's tar digest is identical after the runs" "$HOST_TAR" "$AFTER_TAR"
+else
+  echo "SKIP: the link root's tar digest (no GNU tar on this host; the fingerprint above is the comparison)"
+fi
 # A guard that records its decisions writes them to the consumer (#16394).
 out="$(cd "$C1" && guard_input Bash '{"command": "gh pr merge 123"}' "$C1" \
   | LOOM_GUARD_DECISION_LOG=1 LOOM_PROJECT_ROOT="$C1" "$C1/.loom/hooks/guard-loom-workflow.sh" 2>/dev/null)"
 assert_eq "a recorded guard decision goes to the consumer's .loom/logs" "yes" \
   "$([[ -f "$C1/.loom/logs/guard-decisions.log" ]] && grep -q deny "$C1/.loom/logs/guard-decisions.log" && echo yes || echo no)"
-assert_eq "the consumer's tree is exactly as committed (the logs are runtime state)" "" \
+assert_eq "the consumer's tree is exactly as committed (the logs and the Builder's worktree are runtime state)" "" \
   "$(git -C "$C1" status --porcelain)"
 assert_eq "no logs directory appeared under the link root" "0" "$(find "$LINK_ROOT" -name logs | wc -l | tr -d ' ')"
 assert_eq "the decision record wrote nothing under the link root" "" "$(newer_than "$MARKER" "$LINK_ROOT")"

@@ -169,6 +169,37 @@ fn bound(
     }
 }
 
+/// A dispatched Judge may replace a legacy approval inside the normal
+/// duplicate window only to supply the missing first bound review of a protected hold.
+pub(super) fn first_bound_review(
+    comments: &[Value],
+    labels: &[String],
+    head: &str,
+    session: &str,
+    runtime: &str,
+) -> bool {
+    use crate::champion_hold::{protected_hold, standing_hold, ProtectedHold};
+    if !labels.iter().any(|l| l == "loom:pr") || !crate::work_finder::is_blocked_hold(labels) {
+        return false;
+    }
+    let bodies = crate::comment_trust::records::bodies(comments);
+    let Some(ProtectedHold::Waiting(waiting)) =
+        standing_hold(&bodies).map(|kind| protected_hold(&bodies, kind))
+    else {
+        return false;
+    };
+    if !same_sha(&waiting, head) {
+        return false;
+    }
+    let records = dispatch_records(comments);
+    let Some(own) = records.get(session) else {
+        return false;
+    };
+    own.len() == 1
+        && own.iter().any(|r| r.runtime == runtime)
+        && second_review_wanted(comments, head).is_some_and(|r| r.exclude_runtimes.is_empty())
+}
+
 /// Who performed one review, as its verdict comment records it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Attribution {
@@ -538,34 +569,24 @@ pub struct SecondReview {
     pub exclude_runtimes: Vec<String>,
 }
 
-/// Does this PR's verdict record call for an independent second review?
-/// Yes when the newest verdict marker (by comment id) is an approval and
-/// [`prove`] at that head is waiting for a second runtime: at least one
-/// approval there is bound to a daemon dispatch, and no second runtime's is.
-/// `None` otherwise, including when the proof is complete, superseded, or
-/// has no bound approval at all (a legacy or attended approval asks for
-/// nothing). The caller pairs the head with the PR's live head. Pure.
+/// Which review a protected hold needs at its recorded head. A legacy approval
+/// (including a label with no verdict marker) needs a first bound review. A
+/// superseding rejection never requests one. Dispatch rechecks the live head.
 #[must_use]
-pub fn second_review_wanted(comments: &[Value]) -> Option<SecondReview> {
-    let re = regex::Regex::new(VERDICT_RE).ok()?;
-    let newest = comments
-        .iter()
-        .filter_map(|c| {
-            let id = c.get("id").and_then(Value::as_u64)?;
-            let body = c.get("body").and_then(Value::as_str)?;
-            let cap = re.captures_iter(body).last()?;
-            Some((id, cap[1].to_string(), cap[2].to_string()))
-        })
-        .max_by_key(|(id, _, _)| *id)?;
-    let (_, sha, verdict) = newest;
-    if parse_verdict(&verdict) != Some(VerdictKind::Approved) {
-        return None;
-    }
-    match prove(Some(comments), Some(&sha), None) {
-        Proof::Incomplete { head, runtimes, .. } if !runtimes.is_empty() => Some(SecondReview {
+pub fn second_review_wanted(comments: &[Value], hold_head: &str) -> Option<SecondReview> {
+    match prove(Some(comments), Some(hold_head), None) {
+        Proof::Incomplete {
             head,
-            exclude_runtimes: runtimes,
-        }),
+            runtimes,
+            reason,
+        } if reason.starts_with("no-attributed-approval:")
+            || reason.starts_with("awaiting-second-runtime:") =>
+        {
+            Some(SecondReview {
+                head,
+                exclude_runtimes: runtimes,
+            })
+        }
         _ => None,
     }
 }

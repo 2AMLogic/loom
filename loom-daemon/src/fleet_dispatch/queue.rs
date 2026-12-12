@@ -93,13 +93,21 @@ pub fn classify_repo(snapshot: &RepoSnapshot) -> Vec<Entry> {
     step_item::classify(&inputs)
         .into_iter()
         .filter_map(|item| {
-            let step = item.step()?;
-            let target = item.target()?;
+            // The mirror carries the durable park on replaced originals. For an
+            // unheld conflict it can offer Doctor provisionally: take_offered
+            // admits the offer only from the worker's trusted-thread-checked
+            // pool, including while old replacements are being backfilled.
+            let (step, target) = match item.verdict {
+                step_item::Verdict::Pass(step_item::PassReason::OrphanStackMarkersUnknown) => {
+                    (StepRole::Doctor, item.pr?)
+                }
+                _ => (item.step()?.into(), item.target()?),
+            };
             let updated_at = at(item.issue).max(at(item.pr))?.to_string();
             Some(Entry {
                 repo: snapshot.slug.to_ascii_lowercase(),
                 item: target,
-                step: step.into(),
+                step,
                 updated_at,
             })
         })

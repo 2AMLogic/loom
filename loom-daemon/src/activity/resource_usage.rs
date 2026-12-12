@@ -233,13 +233,15 @@ impl ModelPricing {
     /// tokens. An API LIST-price estimate, not billed cost; long-context and
     /// Batch/Flex/Fast tiers are not modelled.
     ///
-    /// The `gpt-6.2-astra` row was verified on **2026-11-20** (Issue #14741),
-    /// and `gpt-6.2-sol` on **2026-12-06**. Their published 30-minute write
-    /// prices supply the default estimate in both legacy write fields. The
-    /// 12-hour write tier is not modelled.
+    /// The `gpt-6.3-astra` row was verified on **2026-12-12** (Issue #17392),
+    /// `gpt-6.2-astra` on **2026-11-20** (Issue #14741), and `gpt-6.2-sol` on
+    /// **2026-12-06**. Their published 30-minute write prices supply the
+    /// default estimate in both legacy write fields. The 12-hour write tier is
+    /// not modelled.
     ///
     /// | Row | Input | Output | Cache read | Cache write |
     /// |---|---|---|---|---|
+    /// | `gpt-6.3-astra` | 0.008 | 0.04 | 0.0004 | 0.01 |
     /// | `gpt-6.2-astra` | 0.008 | 0.04 | 0.0004 | 0.01 |
     /// | `gpt-6.2-sol` | 0.002 | 0.01 | 0.0001 | 0.0025 |
     /// | `gpt-6.1-sol` | 0.002 | 0.01 | 0.0001 | 0.0025 |
@@ -420,9 +422,13 @@ impl ModelPricing {
 
         // ---- OpenAI / Codex gpt-6 (Issue #10750) ----------------------------
         // https://platform.openai.com/docs/pricing, Standard tier, short-context
-        // columns, read 2026-10-07 and 2026-11-20 (6.2 Astra). Published $/MTok
-        // / 1000; see the rate-card docs for the write estimate. No trailing
-        // `gpt-6` catch-all: variants differ up to 100x in price.
+        // columns, read 2026-10-07, 2026-11-20 (6.2 Astra), 2026-12-06 (6.2 Sol),
+        // and 2026-12-12 (6.3 Astra). Published $/MTok / 1000; see the rate-card
+        // docs for the write estimate. No trailing `gpt-6` catch-all: variants
+        // differ up to 100x in price.
+        if m.contains("gpt-6.3-astra") {
+            return Some(Self::openai(0.008, 0.04, 0.000_4, 0.01));
+        }
         if m.contains("gpt-6.2-astra") {
             return Some(Self::openai(0.008, 0.04, 0.000_4, 0.01));
         }
@@ -882,6 +888,9 @@ mod tests {
     /// so none of them silently falls through to the Anthropic Sonnet default.
     /// OpenAI/Codex ids (Issue #10750).
     const CODEX_MODEL_IDS: &[&str] = &[
+        "gpt-6.3-astra",
+        "openai/gpt-6.3-astra",
+        "codex/gpt-6.3-astra",
         "gpt-6.2-astra",
         "openai/gpt-6.2-astra",
         "codex/gpt-6.2-astra",
@@ -973,6 +982,38 @@ mod tests {
             assert!((pricing.cache_write_cost_per_1k - 0.01).abs() < f64::EPSILON, "{id}");
             assert!((pricing.cache_write_1h_cost_per_1k - 0.01).abs() < f64::EPSILON, "{id}");
         }
+    }
+
+    #[test]
+    fn gpt_6_3_astra_pricing_uses_its_own_short_context_rates() {
+        let card = PricingCard::load(&pricing_card::shipped_asset_path()).unwrap();
+        for id in [
+            "gpt-6.3-astra",
+            "openai/gpt-6.3-astra",
+            "codex/gpt-6.3-astra",
+        ] {
+            for (tier, pricing) in [
+                ("compiled", ModelPricing::lookup(id).unwrap()),
+                ("asset", card.lookup(id).unwrap()),
+            ] {
+                assert!((pricing.input_cost_per_1k - 0.008).abs() < f64::EPSILON, "{id}/{tier}");
+                assert!((pricing.output_cost_per_1k - 0.04).abs() < f64::EPSILON, "{id}/{tier}");
+                assert!(
+                    (pricing.cache_read_cost_per_1k - 0.000_4).abs() < f64::EPSILON,
+                    "{id}/{tier}"
+                );
+                assert!(
+                    (pricing.cache_write_cost_per_1k - 0.01).abs() < f64::EPSILON,
+                    "{id}/{tier}"
+                );
+                assert!(
+                    (pricing.cache_write_1h_cost_per_1k - 0.01).abs() < f64::EPSILON,
+                    "{id}/{tier}"
+                );
+            }
+        }
+        assert!(ModelPricing::lookup("gpt-6.3-nova").is_none());
+        assert!(card.lookup("gpt-6.3-nova").is_none());
     }
 
     /// The #14842 rows against the 2026-11-21 vendor pages, on BOTH tiers,

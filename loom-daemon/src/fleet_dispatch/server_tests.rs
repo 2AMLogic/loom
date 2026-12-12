@@ -1611,6 +1611,467 @@ fn the_captains_own_holds_publish_beside_the_aggregate() {
 }
 
 // -----------------------------------------------------------------
+// #16472: the heartbeat relays plan-headroom (release) evidence.
+// -----------------------------------------------------------------
+
+fn hb_with(host: &str, holds: Option<Value>, releases: Option<Value>) -> Value {
+    let mut body = hb_body(host, json!([]), 1);
+    if let Some(holds) = holds {
+        body["codex_holds"] = holds;
+    }
+    if let Some(releases) = releases {
+        body["codex_releases"] = releases;
+    }
+    body
+}
+
+fn plan_hold(name: &str, until: u64, learned: u64) -> Value {
+    json!({"name": name, "reason": "plan_exhausted", "cooldown_until": until, "learned_at": learned})
+}
+
+fn codex_agent(name: &str) -> crate::tokens_pool::account_registry::AccountId {
+    crate::tokens_pool::account_registry::AccountId {
+        provider: crate::tokens_pool::AccountProvider::Codex,
+        name: name.to_string(),
+    }
+}
+
+/// A release learned on one worker reaches a second worker through ordinary
+/// heartbeats with its original observation time; an old hold replayed after
+/// it is not republished, a genuinely newer one is; duplicates are
+/// idempotent; and a legacy worker that sends no evidence is unaffected
+/// (#16472 AC2/AC3/AC4).
+#[test]
+fn a_release_rides_the_heartbeats_and_supersedes_only_older_holds() {
+    let base = ahead(0);
+    let s = open_server("node-a");
+    let hold = plan_hold("agent-7", at(base, 90_000), at(base, -600));
+    beat(&s, A, &hb_with(A, Some(json!([hold.clone()])), None));
+    let release = json!([{"name": "agent-7", "observed_at": at(base, -60)}]);
+    let answer = beat(&s, A, &hb_with(A, None, Some(release.clone())));
+    assert_eq!(answer["codex_releases"], release, "the original observation time rides");
+    assert!(answer.get("codex_holds").is_none(), "the superseded hold is not republished");
+
+    // The peer sees the evidence and no hold; a replay of the old hold is dropped.
+    beat(&s, B, &hb_with(B, Some(json!([hold.clone()])), None));
+    let answer = beat(&s, B, &hb_body(B, json!([]), 1));
+    assert_eq!(answer["codex_releases"], release);
+    assert!(answer.get("codex_holds").is_none(), "replay cannot re-arm: {answer}");
+
+    // Duplicate delivery changes nothing.
+    let again = beat(&s, A, &hb_with(A, None, Some(release.clone())));
+    assert_eq!(again["codex_releases"], release);
+
+    // A genuinely newer exhaustion is a hold again; the evidence stays.
+    let newer = plan_hold("agent-7", at(base, 90_000), at(base, -10));
+    beat(&s, B, &hb_with(B, Some(json!([newer])), None));
+    let answer = beat(&s, A, &hb_body(A, json!([]), 1));
+    assert_eq!(answer["codex_holds"][0]["learned_at"], json!(at(base, -10)));
+    assert_eq!(answer["codex_releases"], release);
+
+    // An unrelated hold, equal-time evidence, and an expired observation never
+    // supersede anything, and a report that omits the hold clears nothing.
+    let other = plan_hold("agent-8", at(base, 90_000), at(base, -60));
+    let equal = json!([{"name": "agent-8", "observed_at": at(base, -60)}]);
+    let stale = json!([{"name": "agent-8", "observed_at": at(base, -200_000)}]);
+    beat(&s, A, &hb_with(A, Some(json!([other])), Some(equal)));
+    let answer = beat(&s, A, &hb_with(A, None, Some(stale)));
+    let names: Vec<_> = answer["codex_holds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, ["agent-7", "agent-8"]);
+    let observed: Vec<_> = answer["codex_releases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["observed_at"].as_u64().unwrap())
+        .collect();
+    assert_eq!(observed, [at(base, -60), at(base, -60)], "the expired report is never ingested");
+}
+
+/// A release learned on a worker is applied to the captain's own registered
+/// workspaces, and the captain's own release (a manual ranking run or its
+/// watch) is published to workers (#16472 AC2).
+#[test]
+#[serial_test::serial]
+fn the_captain_applies_and_publishes_releases_in_its_own_workspaces() {
+    let base = ahead(0);
+    let workspace = tempfile::tempdir().unwrap();
+    let _registry = super::super::test_server::RegistryEnv::empty(workspace.path());
+    let hold = |name: &str| {
+        crate::tokens_pool::health::record_terminal_for_class_with_reset_at(
+            workspace.path(),
+            &codex_agent(name),
+            crate::tokens_pool::health::TerminalClassification::TokenExhausted,
+            None,
+            Some(at(base, 90_000)),
+            "adapter_v1",
+            at(base, -600),
+        )
+        .unwrap();
+    };
+    hold("from-worker");
+    hold("own");
+    let clock = Arc::new(ManualClock::default());
+    let s = Arc::new(
+        Server::new(
+            identity("node-a"),
+            clock.clone(),
+            roster(),
+            Policy::default(),
+            "epoch-test".into(),
+        )
+        .with_codex_health(workspace.path().to_path_buf()),
+    );
+    clock.set(91);
+    let before = beat(&s, B, &hb_body(B, json!([]), 1));
+    assert_eq!(before["codex_holds"].as_array().unwrap().len(), 2);
+
+    // A worker's release lifts the captain's own record, and is not republished as a hold.
+    beat(
+        &s,
+        A,
+        &hb_with(A, None, Some(json!([{"name": "from-worker", "observed_at": at(base, -60)}]))),
+    );
+    s.reconcile_codex_releases();
+    let health =
+        crate::tokens_pool::health::account_health(workspace.path(), &codex_agent("from-worker"))
+            .unwrap()
+            .unwrap();
+    assert!(health.is_eligible_at(base));
+    assert_eq!(health.signal_provenance, crate::tokens_pool::health::FLEET_HOLD_PROVENANCE);
+
+    // The captain's own release (here a manual measurement) is published.
+    crate::tokens_pool::health::record_availability_at(
+        workspace.path(),
+        &codex_agent("own"),
+        crate::tokens_pool::health::AvailabilityOutcome::Available {
+            observed_at: at(base, -30),
+        },
+        "quota",
+        at(base, -20),
+    )
+    .unwrap();
+    let answer = beat(&s, B, &hb_body(B, json!([]), 1));
+    assert!(answer.get("codex_holds").is_none(), "{answer}");
+    let names: Vec<_> = answer["codex_releases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["name"].as_str().unwrap().to_string(), r["observed_at"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("from-worker".to_string(), at(base, -60)),
+            ("own".to_string(), at(base, -30))
+        ]
+    );
+}
+
+/// A manual release in one captain root supersedes a worker's long deadline.
+/// A later exhaustion starts a new hold, including on the receiving worker.
+#[test]
+#[serial_test::serial]
+fn a_shorter_hold_after_a_captain_release_expires_at_its_own_deadline() {
+    use crate::tokens_pool::health::{
+        account_health, apply_codex_releases, merge_codex_holds, record_availability_at,
+        AvailabilityOutcome,
+    };
+    let base = ahead(0);
+    let seat = codex_agent("deadline-order");
+    let old = plan_hold("deadline-order", at(base, 86_400), at(base, -300));
+    let shorter = plan_hold("deadline-order", at(base, 60), at(base, -100));
+    for delayed_release in [false, true] {
+        let captain = tempfile::tempdir().unwrap();
+        let peer = tempfile::tempdir().unwrap();
+        let _registry = super::super::test_server::RegistryEnv::empty(captain.path());
+        let s = Arc::new(
+            Server::new(
+                identity("node-a"),
+                Arc::new(ManualClock::default()),
+                roster(),
+                Policy::default(),
+                "e".into(),
+            )
+            .with_codex_health(captain.path().to_owned()),
+        );
+        let deliver = |body: Value| {
+            let response: HeartbeatResponse = serde_json::from_value(beat(&s, A, &body)).unwrap();
+            apply_codex_releases(
+                peer.path(),
+                &response.codex_releases.unwrap_or_default(),
+                "fleet-heartbeat",
+                base,
+            );
+            let holds = response.codex_holds.unwrap_or_default();
+            merge_codex_holds(peer.path(), &holds, base);
+            serde_json::to_value(holds).unwrap()
+        };
+        deliver(hb_with(A, Some(json!([old])), None));
+        if delayed_release {
+            deliver(hb_with(A, Some(json!([shorter])), None));
+            assert_eq!(
+                account_health(peer.path(), &seat)
+                    .unwrap()
+                    .unwrap()
+                    .cooldown_until,
+                Some(at(base, 86_400))
+            );
+        }
+        record_availability_at(
+            captain.path(),
+            &seat,
+            AvailabilityOutcome::Available {
+                observed_at: at(base, -200),
+            },
+            "quota",
+            base,
+        )
+        .unwrap();
+        if !delayed_release {
+            assert_eq!(deliver(hb_body(A, json!([]), 1)), json!([]));
+            deliver(hb_with(A, Some(json!([shorter])), None));
+        }
+        assert_eq!(deliver(hb_body(A, json!([]), 1)), json!([shorter]));
+        let health = account_health(peer.path(), &seat).unwrap().unwrap();
+        assert_eq!(health.cooldown_until, Some(at(base, 60)));
+        assert!(!health.is_eligible_at(at(base, 59)));
+        assert!(health.is_eligible_at(at(base, 61)));
+    }
+}
+
+/// After the release drops off the wire, a returning worker may still replay
+/// a live hold. A newly started captain must filter it for a fresh peer.
+#[test]
+#[serial_test::serial]
+fn a_returning_workers_hold_cannot_outlive_the_captains_release_evidence() {
+    use crate::tokens_pool::health::{
+        account_health, apply_codex_releases, merge_codex_holds, CodexQuotaRelease,
+        RELEASE_EVIDENCE_TTL_SECS,
+    };
+    let now = ahead(0);
+    let observed_at = now - RELEASE_EVIDENCE_TTL_SECS - 1;
+    let captain = tempfile::tempdir().unwrap();
+    let peer = tempfile::tempdir().unwrap();
+    let sibling = tempfile::tempdir().unwrap();
+    let registry_path = captain.path().join("workspaces.json");
+    let mut registry = crate::workspace_registry::WorkspaceRegistry::default();
+    registry.add(captain.path(), None).unwrap();
+    registry.add(sibling.path(), None).unwrap();
+    registry.save(&registry_path).unwrap();
+    let _registry = super::super::test_server::RegistryEnv::set(&registry_path);
+    let old = plan_hold("returning-worker", now + 3600, observed_at - 60);
+    // The sibling saved the release while the captain's own row was still held.
+    assert_eq!(
+        merge_codex_holds(
+            captain.path(),
+            &[serde_json::from_value(old.clone()).unwrap()],
+            observed_at - 60
+        ),
+        1
+    );
+    apply_codex_releases(
+        sibling.path(),
+        &[CodexQuotaRelease {
+            name: "returning-worker".into(),
+            observed_at,
+        }],
+        "watch",
+        observed_at,
+    );
+    let s = Arc::new(
+        Server::new(
+            identity("node-a"),
+            Arc::new(ManualClock::default()),
+            roster(),
+            Policy::default(),
+            "e".into(),
+        )
+        .with_codex_health(captain.path().to_owned()),
+    );
+    beat(&s, A, &hb_with(A, Some(json!([old])), None));
+    let response: HeartbeatResponse =
+        serde_json::from_value(beat(&s, B, &hb_body(B, json!([]), 1))).unwrap();
+    assert!(response.codex_releases.is_none());
+    let holds = response.codex_holds.unwrap_or_default();
+    s.reconcile_codex_releases();
+    assert!(account_health(captain.path(), &codex_agent("returning-worker"))
+        .unwrap()
+        .unwrap()
+        .is_eligible_at(now));
+    let newer = plan_hold("returning-worker", now + 60, observed_at + 1);
+    assert_eq!(
+        beat(&s, A, &hb_with(A, Some(json!([newer])), None))["codex_holds"],
+        json!([newer])
+    );
+    assert_eq!(merge_codex_holds(peer.path(), &holds, now), 0);
+    assert!(account_health(peer.path(), &codex_agent("returning-worker"))
+        .unwrap()
+        .is_none());
+    assert!(holds.is_empty());
+}
+
+/// Local reconciliation retries without another heartbeat. Even while a
+/// captain workspace is locked, the production client receives the release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn the_captain_reconciles_its_own_roots_against_what_it_publishes() {
+    use crate::tokens_pool::health::{account_health, record_availability_at, AvailabilityOutcome};
+    let base = ahead(0);
+    let (one, two, reg_dir) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let reg_file = reg_dir.path().join("workspaces.json");
+    let mut registry = crate::workspace_registry::WorkspaceRegistry::default();
+    registry.add(one.path(), None).unwrap();
+    registry.add(two.path(), None).unwrap();
+    registry.save(&reg_file).unwrap();
+    let _registry = super::super::test_server::RegistryEnv::set(&reg_file);
+    for root in [one.path(), two.path()] {
+        for name in ["own", "from-worker"] {
+            crate::tokens_pool::health::record_terminal_for_class_with_reset_at(
+                root,
+                &codex_agent(name),
+                crate::tokens_pool::health::TerminalClassification::TokenExhausted,
+                None,
+                Some(at(base, 90_000)),
+                "adapter_v1",
+                at(base, -600),
+            )
+            .unwrap();
+        }
+    }
+    let clock = Arc::new(ManualClock::default());
+    let s = Arc::new(
+        Server::new(identity("node-a"), clock.clone(), roster(), Policy::default(), "e".into())
+            .with_codex_health(one.path().to_path_buf()),
+    );
+    clock.set(91);
+    let eligible = |root: &std::path::Path, name: &str| {
+        account_health(root, &codex_agent(name))
+            .unwrap()
+            .unwrap()
+            .is_eligible_at(base)
+    };
+    // The manual run lifts the first root only.
+    record_availability_at(
+        one.path(),
+        &codex_agent("own"),
+        AvailabilityOutcome::Available {
+            observed_at: at(base, -30),
+        },
+        "quota",
+        at(base, -20),
+    )
+    .unwrap();
+    assert!(eligible(one.path(), "own") && !eligible(two.path(), "own"));
+    let answer = beat(&s, B, &hb_body(B, json!([]), 1));
+    assert!(answer["codex_releases"].to_string().contains("own"));
+    s.reconcile_codex_releases();
+    assert!(eligible(two.path(), "own"), "the sibling follows what the captain publishes");
+
+    let lock = crate::tokens_pool::health::lock_path(two.path());
+    std::fs::create_dir(&lock).unwrap();
+    let addr = listen(Arc::clone(&s)).await;
+    let heartbeat = |body| {
+        tokio::task::spawn_blocking(move || {
+            super::super::client::post_blocking::<Value, HeartbeatResponse>(
+                &format!("http://{addr}"),
+                HEARTBEAT_PATH,
+                &body,
+            )
+            .unwrap()
+        })
+    };
+    let release = json!([{"name": "from-worker", "observed_at": at(base, -60)}]);
+    let received = heartbeat(hb_with(A, None, Some(release))).await.unwrap();
+    assert!(received
+        .codex_releases
+        .unwrap()
+        .iter()
+        .any(|r| r.name == "from-worker"));
+
+    // Let a complete reconciliation encounter the locked root. Subsequent
+    // heartbeats can still read the evidence while that root awaits a retry.
+    let retry = Arc::clone(&s);
+    tokio::task::spawn_blocking(move || retry.reconcile_codex_releases())
+        .await
+        .unwrap();
+    assert!(!eligible(two.path(), "from-worker"));
+    let maintenance = spawn_maintenance(
+        Arc::clone(&s),
+        Arc::new(super::super::roster::StaticRoster(roster())),
+        Options {
+            sweep_interval: Duration::from_millis(25),
+            ..Options::default()
+        },
+    );
+    let reply = heartbeat(hb_body(A, json!([]), 1)).await.unwrap();
+    assert!(reply
+        .codex_releases
+        .unwrap()
+        .iter()
+        .any(|r| r.name == "from-worker"));
+    std::fs::remove_dir(&lock).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !eligible(two.path(), "from-worker") {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("maintenance must retry without another heartbeat");
+    assert!(eligible(one.path(), "from-worker"));
+    maintenance.abort();
+    let _ = maintenance.await;
+}
+
+/// Releasing a plan hold keeps a separate, shorter session restriction on the
+/// same account in the published answer: A's long plan hold, B's live session
+/// limit, then A's newer plan release; the next heartbeat still sees the session hold (#16472
+/// review).
+#[test]
+fn a_plan_release_leaves_a_separate_session_restriction_published() {
+    let base = ahead(0);
+    let s = open_server("node-a");
+    let plan = plan_hold("agent-9", at(base, 90_000), at(base, -600));
+    let session = json!({"name": "agent-9", "reason": "session_limit",
+        "cooldown_until": at(base, 600), "learned_at": at(base, -5)});
+    beat(&s, A, &hb_with(A, Some(json!([plan])), None));
+    let overlap = beat(&s, B, &hb_with(B, Some(json!([session.clone()])), None));
+    assert_eq!(overlap["codex_holds"].as_array().unwrap().len(), 2);
+    beat(
+        &s,
+        A,
+        &hb_with(A, None, Some(json!([{"name": "agent-9", "observed_at": at(base, -60)}]))),
+    );
+    let answer = beat(&s, B, &hb_body(B, json!([]), 1));
+    let holds = answer["codex_holds"]
+        .as_array()
+        .expect("the session hold survives");
+    assert_eq!(holds.len(), 1, "{answer}");
+    assert_eq!(holds[0]["reason"], json!("session_limit"));
+    assert_eq!(holds[0]["cooldown_until"], session["cooldown_until"]);
+}
+
+/// An old worker's heartbeat (no release field) and an old captain's answer
+/// (none either) read as before (#16472 AC4).
+#[test]
+fn heartbeats_without_release_evidence_are_unchanged() {
+    let s = open_server("node-a");
+    let answer = beat(&s, A, &hb_body(A, json!([]), 1));
+    assert!(answer.get("codex_releases").is_none());
+    let legacy: crate::fleet_dispatch::proto::HeartbeatResponse =
+        serde_json::from_value(json!({"server_epoch": "e", "grace": false})).unwrap();
+    assert!(legacy.codex_releases.is_none());
+}
+
+// -----------------------------------------------------------------
 // #13943: `POST /v1/tokens-refresh` — the on-demand fleet probe
 // (`tokens refresh --fleet`, part 3 of #13893).
 // -----------------------------------------------------------------
