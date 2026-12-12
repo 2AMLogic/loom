@@ -359,7 +359,7 @@ impl StepLaunch {
 /// non-empty) whose admitted runtime is one it must not run on, or that no
 /// runtime was admitted for, is refused before any lock, claim or session:
 /// the review it is drawn for must come from another runtime. The draw
-/// offers it again; another runtime draw, or another host, takes it. Pure.
+/// can offer it again on a host with an eligible runtime.
 pub(crate) fn excluded_runtime_refusal(
     request: &StepSpawnRequest,
     launch: &StepLaunch,
@@ -370,7 +370,7 @@ pub(crate) fn excluded_runtime_refusal(
     match launch.runtime() {
         Some(r) if !request.exclude_runtimes.iter().any(|x| x == r) => None,
         admitted => Some(StepRefusal::new(
-            "runtime_excluded",
+            crate::step_dispatch::tick::REFUSAL_RUNTIME_EXCLUDED,
             format!(
                 "an independent second review of #{} must run on a runtime other than {} \
                  (admitted: {}, #16709)",
@@ -576,7 +576,7 @@ impl SweepRegistry {
         &mut self,
         request: &StepSpawnRequest,
     ) -> std::result::Result<PreparedStep, StepRefusal> {
-        let (item, role, kind) = (request.item, request.role, request.kind());
+        let (item, role) = (request.item, request.role);
         if role == StepRole::Builder {
             if let Some(pr) = self
                 .open_pr_listing_target()
@@ -590,10 +590,7 @@ impl SweepRegistry {
         let escalation = (role == StepRole::Builder)
             .then(|| self.builder_escalation(item))
             .flatten();
-        let launch = Self::resolve_step_launch(&self.config, role, &kind, escalation.as_ref())?;
-        if let Some(refusal) = excluded_runtime_refusal(request, &launch) {
-            return Err(refusal);
-        }
+        let launch = Self::resolve_step_launch(&self.config, request, escalation.as_ref())?;
         // After the launch admission (a busy seat refuses with no forge call),
         // before any lock, claim or session.
         let ci_gate = (role == StepRole::Judge).then(|| {
@@ -1209,12 +1206,41 @@ impl SweepRegistry {
     /// serve is refused [`glm_escalation::WAIT_REASON`], never on Claude.
     pub(crate) fn resolve_step_launch(
         config: &SweepRegistryConfig,
-        role: StepRole,
-        kind: &SweepKind,
+        request: &StepSpawnRequest,
+        escalation: Option<&Escalation>,
+    ) -> std::result::Result<StepLaunch, StepRefusal> {
+        let launch = Self::admit_step_launch(config, request, escalation).map_err(|refusal| {
+            if !request.exclude_runtimes.is_empty()
+                && matches!(refusal.reason, "runtime_rejected" | "no_token_pool" | "pool_exhausted")
+            {
+                StepRefusal::new(
+                    crate::step_dispatch::tick::REFUSAL_RUNTIME_EXCLUDED,
+                    format!(
+                        "no independent runtime for #{} (excluding {}): {}",
+                        request.item,
+                        request.exclude_runtimes.join(", "),
+                        refusal.detail
+                    ),
+                )
+            } else {
+                refusal
+            }
+        })?;
+        match excluded_runtime_refusal(request, &launch) {
+            Some(refusal) => Err(refusal),
+            None => Ok(launch),
+        }
+    }
+
+    fn admit_step_launch(
+        config: &SweepRegistryConfig,
+        request: &StepSpawnRequest,
         escalation: Option<&Escalation>,
     ) -> std::result::Result<StepLaunch, StepRefusal> {
         use crate::role_runner::model_resolution as models;
         let root = &config.workspace_root;
+        let role = request.role;
+        let kind = &request.kind();
         let name = role.role_name();
         if config.skip_label_flip {
             // No runtime is admitted here, so only the runtime-independent tiers apply.
@@ -1288,13 +1314,15 @@ impl SweepRegistry {
         if broker_target.is_some() {
             containment.bar_containment(HOST_BROKER_CONTAINMENT_NOTE);
         }
-        let statically = match crate::runtime_admission::resolve_and_admit(root, name, None) {
-            Err(rejection) if rejection.containment_eligible() => {
-                use crate::runtime_preference::ContainmentPreparer;
-                containment.contain(name, None, None, rejection)
-            }
-            other => other,
-        };
+        let statically = crate::runtime_preference::admit_static(
+            root,
+            name,
+            None,
+            None,
+            None,
+            &mut containment,
+            &request.exclude_runtimes,
+        );
         let logs = root.join(".loom").join("logs");
         let chosen = crate::role_runner::runtime_preflight::check(
             root,
@@ -1303,6 +1331,7 @@ impl SweepRegistry {
             Some(&statically),
             &mut containment,
             escalation,
+            &request.exclude_runtimes,
         )
         .map_err(|outcome| {
             if matches!(outcome, crate::role_runner::RoleTickOutcome::PoolExhausted { .. }) {

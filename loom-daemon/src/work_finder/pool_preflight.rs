@@ -707,11 +707,18 @@ pub fn preflight_held_causes_per_root(
         .map(|root| {
             let observation = state.observe_root_edge(root, now);
             let pool_held = observation.held;
-            let registry = workspaces.get_or_provision(root);
-            let mut registry = registry
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let gate = registry.preflight_dispatch_gate(now);
+            // The gate is all this needs the registry for. Unlocked before the
+            // decisions below: the write-scope one spawns `git` and `gh`
+            // (bounded, seconds each, per root), and a panic under the lock —
+            // as a refused reader thread once was (#17310) — would poison it
+            // for the reaper, the watchdog and every later tick.
+            let gate = {
+                let registry = workspaces.get_or_provision(root);
+                let mut registry = registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                registry.preflight_dispatch_gate(now)
+            };
             let (held, cause) = if let Some(hold) = crate::workspace_hold::hold_for(root) {
                 (true, Some(hold.kind.halt_cause()))
             } else if !crate::write_scope::gate_root(root, "dispatch") {

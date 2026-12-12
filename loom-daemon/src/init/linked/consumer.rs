@@ -769,19 +769,27 @@ fn apply(
 }
 
 /// The `.agents/skills/loom-<name>/` directories Loom generated, left empty
-/// once their marker files are gone.
+/// once their marker files (including `references/*.md`) are gone.
 fn remove_emptied_skill_dirs(workspace: &Path) {
     let Ok(entries) = fs::read_dir(workspace.join(SKILLS)) else {
         return;
     };
     for entry in entries.flatten() {
         let dir = entry.path();
-        let generated = dir
+        let is_loom_skill_dir = dir
             .file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with("loom-"))
-            && fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir())
-            && fs::read_dir(&dir).is_ok_and(|mut inner| inner.next().is_none());
-        if generated {
+            && fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir());
+        if !is_loom_skill_dir {
+            continue;
+        }
+        let refs = dir.join("references");
+        if fs::symlink_metadata(&refs).is_ok_and(|meta| meta.is_dir())
+            && fs::read_dir(&refs).is_ok_and(|mut inner| inner.next().is_none())
+        {
+            let _ = fs::remove_dir(&refs);
+        }
+        if fs::read_dir(&dir).is_ok_and(|mut inner| inner.next().is_none()) {
             let _ = fs::remove_dir(&dir);
         }
     }

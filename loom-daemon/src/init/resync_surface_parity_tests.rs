@@ -86,6 +86,32 @@ fn resync_installed_surfaces() -> BTreeSet<String> {
     set
 }
 
+/// Literal surface paths checked via `is_ignored "<path>"` in
+/// `resync-installed.sh` outside `collect_resync_dirt()` (such as hook-wiring
+/// configs and install-time-only migrations).
+fn resync_installed_literal_pin_surfaces() -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    for line in RESYNC_INSTALLED.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let mut rest = trimmed;
+        while let Some(idx) = rest.find("is_ignored \"") {
+            let after = &rest[idx + "is_ignored \"".len()..];
+            let Some(end) = after.find('"') else {
+                break;
+            };
+            let arg = &after[..end];
+            if !arg.is_empty() && !arg.contains('$') {
+                set.insert(arg.to_string());
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    set
+}
+
 #[test]
 fn land_allowlist_matches_resync_installed_surfaces() {
     assert_eq!(
@@ -134,7 +160,24 @@ fn every_script_surface_is_covered_by_the_daemon_or_declared_install_time_only()
     let roots = super::payload::resync_roots(&defaults);
     let install_time: BTreeSet<&str> = INSTALL_TIME_ONLY.iter().map(|(p, _)| *p).collect();
 
-    let undecided: Vec<String> = resync_installed_surfaces()
+    let literal_pins = resync_installed_literal_pin_surfaces();
+    for expected in [
+        "package.json",
+        ".claude/settings.json",
+        ".agents/hooks.json",
+    ] {
+        assert!(
+            literal_pins.contains(expected),
+            "expected literal is_ignored surface {expected} in resync-installed.sh: {literal_pins:?}"
+        );
+    }
+
+    let script_surfaces: BTreeSet<String> = resync_installed_surfaces()
+        .into_iter()
+        .chain(literal_pins)
+        .collect();
+
+    let undecided: Vec<String> = script_surfaces
         .into_iter()
         .filter(|p| !daemon_covers(p, &roots) && !install_time.contains(p.as_str()))
         .collect();
@@ -160,6 +203,8 @@ fn every_script_surface_is_covered_by_the_daemon_or_declared_install_time_only()
         ".loom/CLAUDE.md",
         ".claude/biome.jsonc",
         ".claude/agents",
+        ".claude/settings.json",
+        ".agents/hooks.json",
     ] {
         assert!(EXTRA_SURFACES.iter().any(|s| s.path == covered), "{covered}");
     }
@@ -480,6 +525,7 @@ fn the_surfaces_neither_prune_touches_agree() {
         ".gitignore",
         ".github/labels.yml",
         ".claude/settings.json",
+        ".agents/hooks.json",
     ] {
         assert!(!surfaces::manifest_prune_eligible(entry), "the daemon prunes {entry}");
         assert!(!shell_prunes(entry, &shell), "resync-installed.sh prunes {entry}");

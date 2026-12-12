@@ -338,3 +338,114 @@ fn an_outstanding_run_is_never_a_replacement() {
     assert!(superseded_suites(&p, SHA).unwrap().is_empty());
     assert_eq!(failing_after(doc, &p), "Daemon Checks");
 }
+
+// ---------------------------------------------------------------------------
+// #17354: a `skipped` check-run stands in for no earlier result
+// ---------------------------------------------------------------------------
+
+const SMOKE: &str = "PDK-gated harness smoke test";
+
+/// The sky130-ldo#982 shape: one label-gated job that concluded `old` on the
+/// run its label fired, then a later label write ran the workflow again and
+/// skipped the job, publishing a newer `skipped` check run under the same
+/// name.
+fn label_gate_rows(old: &str) -> Value {
+    rollup(vec![row(SMOKE, old, 1), row(SMOKE, "skipped", 2)])
+}
+
+fn label_gate_runs(old: &str) -> Value {
+    runs(vec![
+        wrun(48547433580, 7, 1, "2026-12-10T10:00:00Z", "completed", Some(old)),
+        wrun(48547476435, 7, 2, "2026-12-10T10:00:05Z", "completed", Some("skipped")),
+    ])
+}
+
+#[test]
+fn a_later_skipped_run_never_drops_an_earlier_failure() {
+    for old in ["failure", "timed_out"] {
+        let p = label_gate_runs(old);
+        assert!(superseded_suites(&p, SHA).unwrap().is_empty(), "{old}");
+        assert_eq!(failing_after(label_gate_rows(old), &p), SMOKE, "{old}");
+    }
+}
+
+/// The case #17354 left open, decided: a `skipped` row is no verdict, so it
+/// does not replace a `cancelled` row either. The merge_pr rollup classifies
+/// a kept cancellation as failing (the retired filter's list); `forge
+/// wait-checks` holds on it instead.
+#[test]
+fn a_later_skipped_run_does_not_replace_a_cancelled_row() {
+    let p = label_gate_runs("cancelled");
+    assert!(superseded_suites(&p, SHA).unwrap().is_empty());
+    assert_eq!(failing_after(label_gate_rows("cancelled"), &p), SMOKE);
+}
+
+/// The rule is per ROW: a replacement run that succeeded overall but skipped
+/// this very job vouches for nothing on its name, while the job it did re-run
+/// is covered.
+#[test]
+fn a_skipped_job_in_a_successful_replacement_drops_no_failure() {
+    let doc = rollup(vec![
+        row(SMOKE, "failure", 1),
+        row("Lint", "failure", 1),
+        row(SMOKE, "skipped", 2),
+        row("Lint", "success", 2),
+    ]);
+    let p = runs(vec![
+        wrun(100, 7, 1, "2026-12-10T10:00:00Z", "completed", Some("failure")),
+        wrun(101, 7, 2, "2026-12-10T10:00:05Z", "completed", Some("success")),
+    ]);
+    assert_eq!(superseded_suites(&p, SHA).unwrap(), BTreeMap::from([(1, vec![2])]));
+    assert_eq!(failing_after(doc, &p), SMOKE);
+}
+
+/// #14571's other half still holds: a successful replacement covers a
+/// cancelled or failed twin, whether the skipped run after it reports another
+/// job or the same one.
+#[test]
+fn a_successful_replacement_still_supersedes_a_cancelled_or_failed_twin() {
+    for old in ["cancelled", "failure", "timed_out"] {
+        for later in ["Changelog Gate", SMOKE] {
+            let doc = rollup(vec![
+                row(SMOKE, old, 1),
+                row(SMOKE, "success", 2),
+                row(later, "skipped", 3),
+            ]);
+            let p = runs(vec![
+                wrun(100, 7, 1, "2026-12-10T10:00:00Z", "completed", Some(old)),
+                wrun(101, 7, 2, "2026-12-10T10:00:05Z", "completed", Some("success")),
+                wrun(102, 7, 3, "2026-12-10T10:00:09Z", "completed", Some("skipped")),
+            ]);
+            assert_eq!(failing_after(doc, &p), "", "{old}, then {later}");
+        }
+    }
+}
+
+/// Only a verdict row replaces: a replacement run's row of the same name
+/// that is itself `cancelled`, carries no conclusion, or has not settled
+/// leaves the earlier row in place.
+#[test]
+fn a_replacement_row_without_a_verdict_drops_nothing() {
+    let p = runs(vec![
+        wrun(100, 7, 1, "2026-12-10T10:00:00Z", "completed", Some("failure")),
+        wrun(101, 7, 2, "2026-12-10T10:00:05Z", "completed", Some("success")),
+    ]);
+    assert_eq!(superseded_suites(&p, SHA).unwrap(), BTreeMap::from([(1, vec![2])]));
+    for no_verdict in [
+        json!({"name": SMOKE, "status": "completed", "conclusion": "cancelled",
+               "check_suite": {"id": 2}}),
+        json!({"name": SMOKE, "status": "completed", "conclusion": null,
+               "check_suite": {"id": 2}}),
+        json!({"name": SMOKE, "status": "in_progress", "conclusion": null,
+               "check_suite": {"id": 2}}),
+    ] {
+        let doc = rollup(vec![row(SMOKE, "failure", 1), no_verdict.clone()]);
+        assert_eq!(failing_after(doc, &p), SMOKE, "{no_verdict}");
+    }
+    // #13758's settled row — a conclusion and a `completed_at` under a status
+    // GitHub left at `in_progress` — is a verdict.
+    let settled = json!({"name": SMOKE, "status": "in_progress", "conclusion": "success",
+                         "completed_at": "2026-12-10T10:00:06Z", "check_suite": {"id": 2}});
+    let doc = rollup(vec![row(SMOKE, "failure", 1), settled]);
+    assert_eq!(failing_after(doc, &p), "");
+}

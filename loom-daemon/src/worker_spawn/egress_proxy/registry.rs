@@ -26,9 +26,10 @@
 //! and none of them is ever set from anything the container sent.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+use crate::api_keys_pool::fleet::Site;
 
 /// How a provider expects the real credential to be presented upstream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Deserialize)]
@@ -152,6 +153,11 @@ impl Upstream {
             format!("/{target}")
         };
         format!("{}://{}{}{target}", self.scheme, self.authority(), self.base_path)
+    }
+
+    /// Path prefix fixed by the profile for each proxied request.
+    pub(super) fn base_path(&self) -> &str {
+        &self.base_path
     }
 
     /// Is `requested` (an authority a request named for itself, via an
@@ -279,20 +285,18 @@ pub struct Record {
     /// Claude path (#8697): the proxy bad-marks nothing in either case,
     /// mirroring `ingest::LaunchRecord::is_pool_selected`'s guard.
     pool_account: Option<String>,
-    workspace_root: Option<Arc<PathBuf>>,
-    /// Model class a mark is scoped to (#8424 item 3), normalized the same
-    /// way `ingest::ingest_launch_log` does — so a proxy-side mark and a later
-    /// exit-code-driven mark land on the very same `(account, class)` pair and
-    /// the latter's no-downgrade check (see `api_keys_pool::ingest`) finds
-    /// it instead of writing a second one.
+    /// The pool that account was selected from, with its workspace and fleet
+    /// link (#16597): what a mark, a release or a publication about this
+    /// launch's key speaks for, resolved by the selection itself.
+    site: Option<Site>,
+    /// The launch's configured model class, used only to match class-scoped
+    /// refusals to the launch-log evidence that can replay them.
     model_class: Option<String>,
-    /// The longest cooldown (seconds; `0` = never marked) this launch has
-    /// bad-marked at the proxy. Shared across every clone of this record (one
-    /// per request), so a repeat 429 on the same launch — however many
-    /// requests race it — bad-marks at most once per *strength*, and only
-    /// ever escalates (60s rate-limited → 6h exhausted), never re-marks at
-    /// the same or a weaker level (#8699 AC2).
-    bad_marked: Arc<AtomicU64>,
+    /// Whether the proxy tried to mark any refusal on this launch.
+    bad_marked: Arc<AtomicBool>,
+    /// The latest mark attempt relevant to exit-time ingest, or zero. The
+    /// launch usage marker carries the provider's answer time into that pass.
+    bad_marked_at: Arc<AtomicU64>,
     /// Shared with every clone of this record so a per-request tally lands in
     /// the one instance the launch owns.
     usage: Arc<Mutex<Usage>>,
@@ -334,7 +338,7 @@ impl std::fmt::Debug for Record {
             .field("open", &self.open)
             .field("pool_account", &self.pool_account)
             .field("model_class", &self.model_class)
-            .field("bad_marked", &(self.bad_marked.load(Ordering::Relaxed) > 0))
+            .field("bad_marked", &self.bad_marked.load(Ordering::Relaxed))
             .field("usage", &usage)
             .field("account", &self.account)
             .field("generation", &self.generation)
@@ -360,9 +364,10 @@ impl Record {
             credential: credential.into(),
             open: true,
             pool_account: None,
-            workspace_root: None,
+            site: None,
             model_class: None,
-            bad_marked: Arc::new(AtomicU64::new(0)),
+            bad_marked: Arc::new(AtomicBool::new(false)),
+            bad_marked_at: Arc::new(AtomicU64::new(0)),
             usage: Arc::new(Mutex::new(Usage::default())),
             account: None,
             generation: 0,
@@ -386,17 +391,20 @@ impl Record {
     }
 
     /// Attach the pool attribution the proxy needs to bad-mark this launch's
-    /// account (#8699). Builder method, kept separate from [`Self::new`] so
-    /// every existing caller — and every non-pool launch — is unaffected.
+    /// account (#8699), to release it when the provider accepts a request
+    /// again (#16597), and to tell the fleet either: the account, the class a
+    /// mark is scoped to, and the [`Site`] it was selected from. Builder
+    /// method, kept separate from [`Self::new`] so every existing caller — and
+    /// every non-pool launch — is unaffected.
     #[must_use]
     pub fn with_pool_account(
         mut self,
-        workspace_root: PathBuf,
+        site: Site,
         account: impl Into<String>,
         model_class: Option<String>,
     ) -> Self {
         self.pool_account = Some(account.into());
-        self.workspace_root = Some(Arc::new(workspace_root));
+        self.site = Some(site);
         self.model_class = model_class;
         self
     }
@@ -414,28 +422,20 @@ impl Record {
         self.pool_account.as_deref()
     }
 
-    /// The workspace root whose pool [`Self::pool_account`] belongs to.
+    /// The pool [`Self::pool_account`] was selected from, when the credential
+    /// was pool-selected.
     #[must_use]
-    pub fn workspace_root(&self) -> Option<&std::path::Path> {
-        self.workspace_root.as_deref().map(PathBuf::as_path)
+    pub fn site(&self) -> Option<&Site> {
+        self.site.as_ref()
     }
 
-    /// The model class a mark should be scoped to, when the launch named one.
-    #[must_use]
-    pub fn model_class(&self) -> Option<&str> {
-        self.model_class.as_deref()
-    }
-
-    /// Atomically raises this launch's bad-mark level to `cooldown_secs`
-    /// (`None` = unbounded), returning `true` only when that is strictly
-    /// stronger than anything this launch has already marked. A repeat 429
-    /// at the same or a weaker level — concurrent or sequential — sees
-    /// `false` and does nothing, so a racing pair marks once (#8699 AC2);
-    /// a later, stronger signal (a quota exhaustion after a bare 429) still
-    /// escalates rather than being dropped.
-    pub fn begin_bad_mark(&self, cooldown_secs: Option<u64>) -> bool {
-        let level = cooldown_secs.unwrap_or(u64::MAX).max(1);
-        self.bad_marked.fetch_max(level, Ordering::SeqCst) < level
+    /// Keep the refusal's instant even if marking completed out of order.
+    /// Exit-time ingest uses this when it processes the same launch's log.
+    pub(super) fn note_bad_mark(&self, model_class: Option<&str>, observed_at: u64) {
+        self.bad_marked.store(true, Ordering::SeqCst);
+        if model_class.is_none() || model_class == self.model_class.as_deref() {
+            self.bad_marked_at.fetch_max(observed_at, Ordering::SeqCst);
+        }
     }
 
     /// Add one request/response pair's byte counts to this launch's running
@@ -463,7 +463,8 @@ impl Record {
     /// the launch ends (#8699 AC1's durable surface), keyed by `launch_id`:
     ///
     /// `# LOOM_EGRESS_USAGE launch=<id> provider=<p> account=<name|none>
-    /// request_bytes=<n> response_bytes=<n> bad_marked=<bool> [<header>=<value>]...`
+    /// request_bytes=<n> response_bytes=<n> bad_marked=<bool> bad_marked_at=<unix|0>
+    /// [<header>=<value>]...`
     ///
     /// Built only from fields that are non-secret by construction — never the
     /// credential, never the placeholder (which is the registry's map key and
@@ -473,9 +474,10 @@ impl Record {
     #[must_use]
     pub fn usage_marker(&self) -> String {
         let usage = self.usage();
+        let bad_marked_at = self.bad_marked_at.load(Ordering::SeqCst);
         let mut line = format!(
             "{USAGE_MARKER_PREFIX}launch={} provider={} account={} request_bytes={} \
-             response_bytes={} bad_marked={}",
+             response_bytes={} bad_marked={} bad_marked_at={}",
             marker_value(&self.launch_id),
             marker_value(&self.provider),
             self.pool_account
@@ -483,7 +485,8 @@ impl Record {
                 .map_or_else(|| "none".to_string(), marker_value),
             usage.request_bytes,
             usage.response_bytes,
-            self.bad_marked.load(Ordering::SeqCst) > 0,
+            self.bad_marked.load(Ordering::SeqCst),
+            bad_marked_at,
         );
         for (name, value) in &usage.headers {
             line.push_str(&format!(" {}={}", marker_value(name), marker_value(value)));

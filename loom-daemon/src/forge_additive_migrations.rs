@@ -295,6 +295,19 @@ where
     }
 }
 
+/// [`decide_files`] over an already-read file list, for `forge revert-safety` (#16712), which
+/// asks the same question about a PR's migration files as one of its per-file rules.
+///
+/// # Errors
+///
+/// The reason the PR's migrations are not all additive, as text.
+pub(crate) fn decide_entries<R>(entries: &[FileEntry], read: R) -> Result<(), String>
+where
+    R: FnMut(&str) -> Result<String, String>,
+{
+    decide_files(entries, read).map_err(|r| r.to_string())
+}
+
 /// The whole verdict with the forge reads injected.
 ///
 /// # Errors
