@@ -18,6 +18,10 @@ pub(super) struct Streak {
     // The healthy proxy success already incorporated into this history.
     #[serde(default)]
     applied_proxy_success_ms: u64,
+    // The latest successful answer covering each allowance. The reset of
+    // the key-wide count only needs time, but releases also need scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    scoped_successes: Vec<ScopedSuccess>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     provisional: Vec<Change>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -238,31 +242,54 @@ pub(super) fn pending_path(root: &Path) -> PathBuf {
 /// Install queued observations if the lock is available. When contended, use
 /// the projected marks, including provider deadlines and maximum local jitter.
 pub(super) fn effective_marks(root: &Path) -> Result<Vec<BadMark>, String> {
-    let ids = deferred::ids(root)?;
-    if !ids.is_empty() || pending_path(root).try_exists().map_err(|e| e.to_string())? {
+    if !deferred::ids(root)?.is_empty()
+        || pending_path(root).try_exists().map_err(|e| e.to_string())?
+    {
         if let Some(_lock) = MkdirLock::try_acquire_for_journal(&lock_path(root, "zai"))? {
             recover_pending(root)?;
         } else {
-            return projected_marks(root, ids);
+            return projected_marks(root);
         }
     }
     Ok(read_state(root)?.marks)
 }
 
-fn projected_marks(root: &Path, ids: Vec<u128>) -> Result<Vec<BadMark>, String> {
-    let mut pool = read_state(root)?;
+fn projected_marks(root: &Path) -> Result<Vec<BadMark>, String> {
+    let path = pending_path(root);
+    // A receipt can move through the journal into the marks array while the
+    // lock holder works. Verify the same inputs bracket the state and receipt
+    // reads so a published hold is either projected or already in the array.
+    for _ in 0..4 {
+        let ids = deferred::ids(root)?;
+        let pending = read_bytes(&path)?;
+        let pool = read_state(root)?;
+        let receipts = ids
+            .iter()
+            .map(|&id| deferred::read_receipt(root, id).map(|receipt| (id, receipt)))
+            .collect::<Result<Vec<_>, _>>()?;
+        if pending == read_bytes(&path)? && ids == deferred::ids(root)? {
+            let pending = decode_json(&path, pending)?;
+            return project(root, pool, pending, receipts);
+        }
+    }
+    Err("Z.ai marks changed during selection; retry".into())
+}
+
+fn project(
+    root: &Path,
+    mut pool: PoolMarks,
+    pending: Option<Pending>,
+    receipts: Vec<(u128, Option<Receipt>)>,
+) -> Result<Vec<BadMark>, String> {
     // Journal first: it is the oldest uninstalled write and owns its receipt.
     let mut consumed = None;
-    if let Some(mut journal) = read_json::<Pending>(&pending_path(root))? {
+    if let Some(mut journal) = pending {
         consumed = journal.receipt;
         journal.reconcile_with_store(root, &pool);
         journal.apply_to(&mut pool);
     }
-    for id in ids {
-        if Some(id) == consumed {
-            continue;
-        }
-        let Some(receipt) = deferred::read_receipt(root, id)? else {
+    for (id, receipt) in receipts {
+        let Some(receipt) = receipt.filter(|_| Some(id) != consumed) else {
             continue;
         };
         if !is_registered(root, "zai", &receipt.account)? {
@@ -287,10 +314,24 @@ fn projected_marks(root: &Path, ids: Vec<u128>) -> Result<Vec<BadMark>, String> 
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    decode_json(path, read_bytes(path)?)
+}
+
+fn decode_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    bytes: Option<Vec<u8>>,
+) -> Result<Option<T>, String> {
+    bytes
+        .map(|bytes| {
+            serde_json::from_slice(&bytes)
+                .map_err(|_| format!("invalid JSON in {}", path.display()))
+        })
+        .transpose()
+}
+
+fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|_| format!("invalid JSON in {}", path.display())),
+        Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
@@ -394,6 +435,10 @@ fn read_state(root: &Path) -> Result<PoolMarks, String> {
     tests::STATE_READS.set(tests::STATE_READS.get() + 1);
     let MarksFile { marks, legacy } = read_marks_file(root, "zai")?;
     let backoff = read_accounts(root, legacy.as_ref())?;
+    #[cfg(test)]
+    if let Some(after_read) = tests::AFTER_STATE_READ.take() {
+        after_read();
+    }
     Ok(PoolMarks {
         marks,
         backoff,
@@ -478,7 +523,8 @@ impl Pending {
         if self.changes.is_empty() {
             return false;
         }
-        let releases = read_releases(root, "zai").unwrap_or_default();
+        let mut releases = read_releases(root, "zai").unwrap_or_default();
+        releases.extend(self.streak.releases(&self.account));
         self.reconcile(&pool.marks, &releases, epoch_now())
     }
 
@@ -590,114 +636,74 @@ fn install(root: &Path, mut pending: Pending) -> Result<(), String> {
     std::fs::remove_file(&path).map_err(|e| format!("cannot finish {}: {e}", path.display()))
 }
 
-// Healthy proxied accounts need no replay position: the launch log delegates
-// these responses to the proxy. Check queued work too, since a 429 can reach
-// its client before a writer has installed the streak.
-fn needs_proxy_reset(root: &Path, name: &str, at_ms: u64) -> Result<bool, String> {
-    #[derive(Default, Deserialize)]
-    struct History {
-        prefix_failures: usize,
-        recent: Vec<HistoryEntry>,
-    }
-    #[derive(Deserialize)]
-    struct Prepared {
-        account: String,
-        streak: History,
-    }
-
-    // Sample receipts first. A concurrent drain can move an outcome from
-    // queue to journal to history. Seeing it twice gives the same answer.
-    // Only the latest refusal or success at the instant in question matters.
-    let mut queued = None;
-    for id in deferred::ids(root)? {
-        let Some(receipt) = deferred::read_receipt(root, id)? else {
-            continue;
-        };
-        if receipt.account != name {
-            continue;
-        }
-        let (at, refused) = match receipt.response {
-            ZaiResponse::Refusal { at_ms } => (at_ms, true),
-            ZaiResponse::Success { at_ms } => (at_ms, false),
-            ZaiResponse::Hold { .. } => continue,
-        };
-        if at <= at_ms && queued.is_none_or(|(last, _)| at >= last) {
-            queued = Some((at, refused));
-        }
-    }
-    // A reset needs neither marks nor replay positions. Read just the
-    // chronological outcomes, including those prepared for installation.
-    let prepared = read_json::<Prepared>(&pending_path(root))?.filter(|p| p.account == name);
-    let history = match prepared {
-        Some(p) => p.streak,
-        None => read_json::<BTreeMap<String, History>>(&state_path(root))?
-            .and_then(|mut accounts| accounts.remove(name))
-            .unwrap_or_default(),
-    };
-    let last = history.recent.iter().rev().find(|e| e.at_ms() <= at_ms);
-    if let Some((_, refused)) = queued.filter(|(at, _)| last.is_none_or(|e| *at >= e.at_ms())) {
-        return Ok(refused);
-    }
-    Ok(last.map_or(history.prefix_failures > 0, |e| matches!(e, HistoryEntry::Response { .. })))
-}
-
 fn success_path(root: &Path, name: &str) -> PathBuf {
     provider_dir(root, "zai")
         .join(".bad_accounts.backoff.success")
         .join(name)
 }
 
-/// Earlier builds stored a single decimal timestamp at this path.
-fn noted_successes(path: &Path) -> Result<Vec<u64>, String> {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ScopedSuccess {
+    at_ms: u64,
+    class: Option<String>,
+}
+
+/// Earlier builds stored timestamps alone, either one or in an array.
+fn noted_successes(path: &Path) -> Result<Vec<ScopedSuccess>, String> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Times {
+        Scoped(Vec<ScopedSuccess>),
         Recent(Vec<u64>),
         Latest(u64),
     }
-    Ok(match read_json(path)? {
+    let times = match read_json(path)? {
+        Some(Times::Scoped(successes)) => return Ok(successes),
         Some(Times::Recent(times)) => times,
         Some(Times::Latest(at_ms)) => vec![at_ms],
-        None => Vec::new(),
-    })
+        None => return Ok(Vec::new()),
+    };
+    Ok(times
+        .into_iter()
+        .map(|at_ms| ScopedSuccess { at_ms, class: None })
+        .collect())
 }
 
-// Keep resets throughout the active cooldown window and the last one before
-// it. An older success delivered out of order goes through the receipt queue,
-// since a consumer may have already applied the newest noted timestamp.
-fn note_success(root: &Path, name: &str, at_ms: u64) -> Result<bool, String> {
+// The caller holds the account lock. Keep every reset in the local cooldown
+// window and the latest older one per scope, since provider holds can last
+// longer. Out-of-order answers go through the receipt queue so an imported
+// timestamp cannot hide them.
+fn note_success(root: &Path, name: &str, success: ScopedSuccess) -> Result<bool, String> {
     let path = success_path(root, name);
     let dir = path.parent().expect("success file has a parent");
     let io_error = |e: std::io::Error| format!("cannot record Z.ai success time: {e}");
-    std::fs::create_dir_all(dir).map_err(io_error)?;
-    #[cfg(unix)]
-    let lock = std::fs::File::open(dir).map_err(io_error)?;
-    #[cfg(not(unix))]
-    let lock = std::fs::File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(".lock"))
-        .map_err(io_error)?;
-    lock.lock().map_err(io_error)?;
     let mut times = noted_successes(&path)?;
-    if let Some(&latest) = times.last() {
-        if at_ms <= latest {
-            return Ok(at_ms == latest);
+    if let Some(latest) = times.last() {
+        if success.at_ms <= latest.at_ms {
+            return Ok(success == *latest);
         }
     }
-    times.push(at_ms);
+    times.push(success);
     let cutoff = epoch_now()
         .saturating_sub(MAX_DELAY_SECS)
         .saturating_mul(1000);
-    let expired = times.partition_point(|&at| at <= cutoff);
-    let retained = &times[expired.saturating_sub(1)..];
+    let expired = times.partition_point(|success| success.at_ms <= cutoff);
+    let latest: BTreeMap<_, _> = times[..expired]
+        .iter()
+        .map(|success| (success.class.as_deref(), success.at_ms))
+        .collect();
+    let retained: Vec<_> = times
+        .iter()
+        .filter(|success| {
+            success.at_ms > cutoff || latest.get(&success.class.as_deref()) == Some(&success.at_ms)
+        })
+        .collect();
     let mut tmp = tempfile::Builder::new()
         .prefix(crate::fs_util::STAGING_PREFIX)
         .rand_bytes(crate::fs_util::STAGING_RAND_LEN)
         .tempfile_in(dir)
         .map_err(io_error)?;
-    serde_json::to_writer(&mut tmp, retained).map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut tmp, &retained).map_err(|e| e.to_string())?;
     tmp.persist(&path).map_err(|e| io_error(e.error))?;
     Ok(true)
 }
@@ -710,13 +716,21 @@ pub(crate) fn observe_zai(
     queued: impl FnOnce(),
 ) -> Result<Vec<(Classification, MarkWrite)>, String> {
     validate_account(name)?;
+    let account = lock_zai_account(root, name)?;
     if !is_registered(root, "zai", name)? {
         return Err(format!("no such account zai/{name}"));
     }
     let mut migrate = false;
     if let ZaiResponse::Success { at_ms } = response {
         migrate = combined_marks_file(root)?;
-        if !migrate && !needs_proxy_reset(root, name, at_ms)? && note_success(root, name, at_ms)? {
+        let success = ScopedSuccess {
+            at_ms,
+            class: model_class.map(str::to_owned),
+        };
+        // Publish successful evidence on the per-account path even when
+        // an earlier refusal is still waiting for the store lock.
+        if !migrate && note_success(root, name, success)? {
+            drop(account);
             queued();
             return Ok(Vec::new());
         }
@@ -731,6 +745,7 @@ pub(crate) fn observe_zai(
     // Only the consumer takes a pool lock, so selection can also recover
     // the receipt if this proxy exits as soon as the client disconnects.
     receipt.save(root, id)?;
+    drop(account);
     queued();
     let (at_ms, kind) = match response {
         ZaiResponse::Success { .. } => {
@@ -793,6 +808,9 @@ pub(crate) fn try_observe_zai_launch(
     let Some(_lock) = MkdirLock::try_acquire_for_journal(&lock_path(root, "zai"))? else {
         return Ok(None);
     };
+    if !is_registered(root, "zai", name)? {
+        return Err(format!("no such account zai/{name}"));
+    }
     recover_pending(root)?;
     observe_locked(root, name, model_class, Some(launch), events, random_jitter, None).map(Some)
 }
@@ -833,6 +851,30 @@ impl HorizonUpdate {
 }
 
 impl Streak {
+    fn record_success(&mut self, at_ms: u64, class: Option<&str>) {
+        self.insert(HistoryEntry::Success { success_ms: at_ms });
+        if let Some(previous) = self
+            .scoped_successes
+            .iter_mut()
+            .find(|s| s.class.as_deref() == class)
+        {
+            previous.at_ms = previous.at_ms.max(at_ms);
+        } else {
+            self.scoped_successes.push(ScopedSuccess {
+                at_ms,
+                class: class.map(str::to_owned),
+            });
+        }
+    }
+
+    fn releases<'a>(&'a self, name: &'a str) -> impl Iterator<Item = Release> + 'a {
+        self.scoped_successes.iter().map(|success| Release {
+            name: name.to_owned(),
+            model_class: success.class.clone(),
+            released_at: success.at_ms / 1000,
+        })
+    }
+
     fn merge_replay_positions(&mut self, saved: BTreeMap<String, LaunchLog>) {
         for (launch, old) in saved {
             let log = self.launches.entry(launch).or_default();
@@ -992,7 +1034,7 @@ impl Streak {
         match event {
             ZaiObservation::LogSuccess { .. }
             | ZaiObservation::Response(ZaiResponse::Success { .. }) => {
-                self.insert(HistoryEntry::Success { success_ms: at_ms });
+                self.record_success(at_ms, class);
                 return true;
             }
             ZaiObservation::Response(ZaiResponse::Hold {
@@ -1130,16 +1172,14 @@ fn plan(
         .collect();
     let mut marks = before.clone();
     let mut streak = pool.backoff.get(name).cloned().unwrap_or_default();
-    let first = successes.partition_point(|&t| t <= streak.applied_proxy_success_ms);
+    let first = successes.partition_point(|s| s.at_ms <= streak.applied_proxy_success_ms);
     let new = &successes[first..];
     let mut changed = !new.is_empty();
-    if let Some(&latest) = new.last() {
-        streak.recent.extend(
-            new.iter()
-                .map(|&success_ms| HistoryEntry::Success { success_ms }),
-        );
-        streak.recent.sort_by_key(HistoryEntry::at_ms);
-        streak.applied_proxy_success_ms = latest;
+    if let Some(latest) = new.last() {
+        for success in new {
+            streak.record_success(success.at_ms, success.class.as_deref());
+        }
+        streak.applied_proxy_success_ms = latest.at_ms;
     }
     let now = epoch_now();
     streak.restore_independent(name, &mut marks);
@@ -1151,7 +1191,21 @@ fn plan(
     if !changed {
         return Ok(None);
     }
-    let releases = std::cell::LazyCell::new(|| read_releases(root, "zai").unwrap_or_default());
+    let mut releases = read_releases(root, "zai").unwrap_or_default();
+    marks.retain_mut(|mark| {
+        let recovered = streak
+            .scoped_successes
+            .iter()
+            .any(|success| mark.released_by(name, success.class.as_deref(), success.at_ms / 1000));
+        if recovered {
+            let Some(operator) = mark.operator.take().filter(|m| m.is_active_at(now)) else {
+                return false;
+            };
+            *mark = *operator;
+        }
+        true
+    });
+    releases.extend(streak.releases(name));
     let mut writes = Vec::new();
     for update in updates.into_iter().filter(|u| u.until > now) {
         writes.push(update.apply(name, &mut marks, &releases, now));
@@ -1273,6 +1327,94 @@ mod tests {
     use super::*;
     use crate::api_keys_pool::registry;
     use crate::tokens_pool::locking::STALE_LOCK_THRESHOLD;
+
+    #[test]
+    fn selection_keeps_a_provider_hold_installed_during_its_read() {
+        const T: u64 = 1_800_000_000;
+        let _clock = test_clock::pin(T);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        registry::add(root, "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+        let lock = MkdirLock::acquire_for_journal(&lock_path(root, "zai")).unwrap();
+        Receipt {
+            account: "alpha".into(),
+            class: Some("glm-5".into()),
+            response: ZaiResponse::Hold {
+                at_ms: T * 1000,
+                until: T + 1800,
+                kind: Classification::RateLimited,
+                source: reset::CooldownSource::ProviderReset,
+            },
+        }
+        .save(root, 1)
+        .unwrap();
+        let path = root.to_path_buf();
+        AFTER_STATE_READ.set(Some(Box::new(move || {
+            recover_pending(&path).unwrap();
+            drop(lock);
+        })));
+
+        let mark = active_mark_for_class(root, "zai", "alpha", Some("glm-5"), T).unwrap();
+        assert_eq!(mark.and_then(|mark| mark.resets_at), Some(T + 1800));
+    }
+
+    #[test]
+    fn account_removal_can_retry_after_a_busy_pool_and_resets_the_replacement_streak() {
+        const T: u64 = 1_800_000_000;
+        let clock = test_clock::pin(T);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        registry::add(root, "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+        let refuse = |t| {
+            let writes = observe(
+                root,
+                "alpha",
+                Some("glm-5"),
+                None,
+                &[(0, ZaiObservation::Response(ZaiResponse::Refusal { at_ms: t * 1000 }))],
+                || 0,
+            )
+            .unwrap();
+            let [(_, MarkWrite::Written(mark))] = writes.as_slice() else {
+                panic!("expected a refusal at {t}: {writes:?}");
+            };
+            mark.resets_at.unwrap() - t
+        };
+        for i in 0..6 {
+            clock.set(T + i * 901);
+            refuse(epoch_now());
+        }
+        clock.set(T + 6 * 901);
+        let lock = MkdirLock::acquire_for_journal(&lock_path(root, "zai")).unwrap();
+        assert!(registry::remove(root, "zai", "alpha").is_err());
+        assert!(registry::read_credential(root, "zai", "alpha").is_ok());
+        drop(lock);
+        registry::remove(root, "zai", "alpha").unwrap();
+        registry::add(root, "zai", "alpha", "TEST_KEY", "replacement-fake-key", false).unwrap();
+        assert_eq!(refuse(epoch_now()), 30);
+    }
+
+    #[test]
+    fn a_failed_retirement_blocks_registration_until_cleanup_can_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        registry::add(root, "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+        let blocked = success_path(root, "alpha");
+        std::fs::create_dir(&blocked).unwrap();
+
+        assert!(registry::remove(root, "zai", "alpha").is_err());
+        assert!(registry::read_credential(root, "zai", "alpha").is_err());
+        let accounts = registry::list_provider(root, "zai").unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert!(!accounts[0].selectable());
+        for force in [false, true] {
+            assert!(registry::add(root, "zai", "alpha", "TEST_KEY", "fake-key", force).is_err());
+        }
+
+        std::fs::remove_dir(blocked).unwrap();
+        registry::remove(root, "zai", "alpha").unwrap();
+        assert!(registry::add(root, "zai", "alpha", "TEST_KEY", "fake-key", false).is_ok());
+    }
 
     #[test]
     fn review_queued_second_refusal_remains_ineligible_while_lock_is_held() {
@@ -1410,7 +1552,10 @@ mod tests {
 
     thread_local! {
         pub(super) static STATE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static AFTER_STATE_READ: std::cell::Cell<Option<AfterStateRead>> = const { std::cell::Cell::new(None) };
     }
+
+    type AfterStateRead = Box<dyn FnOnce()>;
 
     #[test]
     fn listing_eight_accounts_validates_the_history_once_even_if_unreadable() {
@@ -1440,7 +1585,7 @@ mod tests {
     }
 
     #[test]
-    fn proxy_success_only_queues_a_reset_for_a_refused_key() {
+    fn proxy_success_does_not_need_to_install_a_refused_keys_reset() {
         const T: u64 = 1_800_000_000;
         let _clock = test_clock::pin(T);
         let tmp = tempfile::tempdir().unwrap();
@@ -1475,10 +1620,14 @@ mod tests {
             success("alpha", T * 1000 + i);
         }
         assert_eq!(STATE_READS.get(), 0, "success consulted the full marks store");
-        assert_eq!(deferred::ids(root).unwrap().len(), 2, "one refusal and its reset");
+        assert_eq!(deferred::ids(root).unwrap(), [1], "only the refusal was queued");
         drop(peer);
         read_marks(root, "zai").unwrap();
-        assert!(!needs_proxy_reset(root, "alpha", T * 1000 + 42).unwrap());
+        let pool = read_state(root).unwrap();
+        assert!(matches!(
+            pool.backoff["alpha"].recent.last(),
+            Some(HistoryEntry::Success { success_ms }) if *success_ms == T * 1000 + 40
+        ));
         success("alpha", T * 1000 + 42);
         assert!(deferred::ids(root).unwrap().is_empty());
     }
@@ -1497,10 +1646,17 @@ mod tests {
                 .unwrap()
         };
         success(T);
-        assert_eq!(noted_successes(&file).unwrap(), [(T - 10) * 1000, T * 1000]);
+        let times = || {
+            noted_successes(&file)
+                .unwrap()
+                .into_iter()
+                .map(|success| success.at_ms)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(times(), [(T - 10) * 1000, T * 1000]);
         clock.set(T + MAX_DELAY_SECS + 1);
         success(T + MAX_DELAY_SECS + 1);
-        assert_eq!(noted_successes(&file).unwrap(), [T * 1000, (T + MAX_DELAY_SECS + 1) * 1000]);
+        assert_eq!(times(), [T * 1000, (T + MAX_DELAY_SECS + 1) * 1000]);
         // Both success times were already imported when an older proxy responds.
         let later = T + MAX_DELAY_SECS;
         let refuse = |t| {
@@ -1526,6 +1682,50 @@ mod tests {
         );
         registry::remove(root, "zai", "alpha").unwrap();
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_scoped_success_outside_the_local_window_still_releases_a_provider_deadline() {
+        const T: u64 = 1_800_000_000;
+        let clock = test_clock::pin(T);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        registry::add(root, "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+        let success = |class, t| {
+            observe_zai(
+                root,
+                "alpha",
+                Some(class),
+                ZaiResponse::Success { at_ms: t * 1000 },
+                || {},
+            )
+            .unwrap();
+        };
+        success("glm-5", T);
+        clock.set(T + MAX_DELAY_SECS + 1);
+        success("other", epoch_now());
+
+        let older = (T - 10) * 1000;
+        for (class, released) in [("glm-5", true), ("unrelated", false)] {
+            let writes = observe(
+                root,
+                "alpha",
+                Some(class),
+                None,
+                &[(
+                    0,
+                    ZaiObservation::Response(ZaiResponse::Hold {
+                        at_ms: older,
+                        until: T + 1790,
+                        kind: Classification::RateLimited,
+                        source: reset::CooldownSource::ProviderReset,
+                    }),
+                )],
+                || 0,
+            )
+            .unwrap();
+            assert_eq!(writes.is_empty(), released);
+        }
     }
 
     #[test]

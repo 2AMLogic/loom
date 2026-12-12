@@ -100,6 +100,7 @@ pub(super) fn ids(root: &Path) -> Result<Vec<u128>, String> {
             _ => log::warn!("ignoring foreign entry {name:?} in {}", dir(root).display()),
         }
     }
+    ids.sort_unstable();
     Ok(ids)
 }
 

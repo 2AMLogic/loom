@@ -733,15 +733,24 @@ fn lock_registered(root: &Path, provider: &str, name: &str) -> Result<MkdirLock,
     if !is_registered(root, provider, name)? {
         return Err(format!("no such account {provider}/{name}"));
     }
-    lock_store(root, provider)
+    let lock = lock_store(root, provider)?;
+    if provider == "zai" && !is_registered(root, provider, name)? {
+        return Err(format!("no such account {provider}/{name}"));
+    }
+    Ok(lock)
 }
 
 fn is_registered(root: &Path, provider: &str, name: &str) -> Result<bool, String> {
     let dir = provider_dir(root, provider);
     let registered = list_account_files(&dir).map_err(|e| e.to_string())?;
-    Ok(registered
+    let account = registered
         .iter()
-        .any(|p| p.file_stem().and_then(|s| s.to_str()) == Some(name)))
+        .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(name));
+    match account {
+        Some(path) if provider == "zai" => Ok(!super::registry::is_retiring(path)?),
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
 }
 
 fn lock_store(root: &Path, provider: &str) -> Result<MkdirLock, String> {
@@ -752,6 +761,35 @@ fn lock_store(root: &Path, provider: &str) -> Result<MkdirLock, String> {
         return Ok(lock);
     }
     MkdirLock::acquire(&path).map_err(|e| format!("cannot lock bad-marks file: {e}"))
+}
+
+pub(super) fn lock_zai_account(root: &Path, name: &str) -> Result<std::fs::File, String> {
+    let dir = provider_dir(root, "zai").join(".bad_accounts.backoff.success");
+    let result = || -> std::io::Result<_> {
+        std::fs::create_dir_all(&dir)?;
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(format!("{name}.lock")))?;
+        lock.lock()?;
+        Ok(lock)
+    };
+    result().map_err(|e| format!("cannot lock Z.ai account {name}: {e}"))
+}
+
+pub(super) fn lock_zai_retirement(
+    root: &Path,
+    name: &str,
+) -> Result<(MkdirLock, std::fs::File), String> {
+    // First reserve the store, then stop new receipts for this account and
+    // drain any already published. Publishers release the account lock before
+    // trying to install receipts under the store lock.
+    let store = MkdirLock::acquire_for_journal(&lock_path(root, "zai"))?;
+    let account = lock_zai_account(root, name)?;
+    backoff::recover_pending(root)?;
+    Ok((store, account))
 }
 
 #[derive(Clone, Copy)]
@@ -935,11 +973,14 @@ fn no_such_mark(provider: &str, name: &str, model_class: Option<&str>) -> String
 /// [`unmark`] for `registry::remove`: drop `name`'s marks and releases if it
 /// has any, and treat "nothing recorded" as success.
 pub(super) fn forget(root: &Path, provider: &str, name: &str) -> Result<(), String> {
-    let releases_there = releases_path(root, provider).exists();
-    if provider != "zai" && !marks_path(root, provider).exists() && !releases_there {
+    if !marks_path(root, provider).exists() && !releases_path(root, provider).exists() {
         return Ok(());
     }
     let _lock = lock_store(root, provider)?;
+    forget_locked(root, provider, name)
+}
+
+pub(super) fn forget_locked(root: &Path, provider: &str, name: &str) -> Result<(), String> {
     if provider == "zai" {
         backoff::forget(root, name)?;
     } else if marks_path(root, provider).exists() {
@@ -950,7 +991,10 @@ pub(super) fn forget(root: &Path, provider: &str, name: &str) -> Result<(), Stri
             write_marks(root, provider, &marks)?;
         }
     }
-    if releases_there {
+    if releases_path(root, provider)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
         // An account registered later under the same name starts clean: a
         // release only ever lets a key go, but it is still the old key's.
         let mut releases = read_releases(root, provider)?;

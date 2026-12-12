@@ -602,6 +602,82 @@ async fn a_proxy_refusal_interrupted_after_prepare_is_visible_to_the_first_reade
 }
 
 #[tokio::test]
+async fn a_proxy_success_prevents_delayed_refusals_from_restoring_its_model_hold() {
+    use crate::api_keys_pool::ingest::ingest_launch_log_in;
+
+    let captain = TestCaptain::start();
+    let (_dir, mut site) = host(&captain, "host-a", &["alpha", "beta"]);
+    site.link = Link::Shared(None);
+    let upstream = scripted_upstream(vec![(200, OK), (429, RATE_LIMITED)]).await;
+    let (addr, key) = start_proxy(&site, &upstream, "alpha", Some("configured-model")).await;
+    let before_success = now() - 10;
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 200"));
+
+    let ingest = |id: &str, model: &str, evidence: &str, at| {
+        let launch = json!({
+            "launchId": id,
+            "credentialSource": "pool",
+            "credentialProvider": "zai",
+            "credentialAccount": "alpha",
+            "model": model,
+            "runtime": "opencode",
+        });
+        let log = format!("# LOOM_LAUNCH {launch}\n{evidence}");
+        ingest_launch_log_in(&site, &log, "", Some(1), Some(at))
+            .unwrap()
+            .mark
+    };
+    let transient = "Error: rate limit reached";
+    let directed = format!("{transient}\nRetry-After: 1800");
+    assert!(ingest("old-directed", CLASS, &directed, before_success).is_none());
+    for age in 0..4 {
+        assert!(ingest(&format!("old-{age}"), CLASS, transient, before_success - age).is_none());
+    }
+    let other = ingest("other-model", "other", &directed, before_success).unwrap();
+    assert_eq!(other.resets_at, Some(before_success + 1800));
+    assert_eq!(chosen(&site, Some(CLASS)), "alpha");
+    assert_eq!(chosen(&site, Some("other")), "beta");
+
+    past(now()).await;
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    settled(&site.root.join(PROVIDER)).await;
+    let mark = active(&site, "alpha", Some(CLASS)).unwrap();
+    assert!((24..=36).contains(&(mark.resets_at.unwrap() - mark.observed_at.unwrap())));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_busy_success_writer_for_alpha_leaves_betas_response_complete() {
+    let captain = TestCaptain::start();
+    let (_dir, site) = host(&captain, "host-a", &["alpha", "beta"]);
+    let upstream = scripted_upstream(vec![(200, OK)]).await;
+    let (alpha_addr, alpha_key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
+    let (beta_addr, beta_key) = start_proxy(&site, &upstream, "beta", Some(CLASS)).await;
+    assert!(send(alpha_addr, alpha_key.as_str())
+        .await
+        .starts_with("HTTP/1.1 200"));
+    let dir = site
+        .root
+        .join(PROVIDER)
+        .join(".bad_accounts.backoff.success");
+    let legacy = std::fs::File::open(&dir).unwrap();
+    legacy.lock().unwrap();
+    let alpha = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("alpha.lock"))
+        .unwrap();
+    alpha.lock().unwrap();
+    let reply =
+        tokio::time::timeout(Duration::from_secs(2), send(beta_addr, beta_key.as_str())).await;
+    drop(alpha);
+    drop(legacy);
+    let reply = reply.expect("beta's HTTP response must finish while alpha's writer is blocked");
+    assert!(reply.starts_with("HTTP/1.1 200") && reply.contains(OK), "{reply}");
+}
+
+#[tokio::test]
 async fn a_contended_pool_forwards_success_and_orders_the_next_refusals() {
     let captain = TestCaptain::start();
     let (_dir, site) = host(&captain, "host-a", &["alpha", "beta"]);
@@ -612,7 +688,11 @@ async fn a_contended_pool_forwards_success_and_orders_the_next_refusals() {
     captain.reported(1); // The reply can finish before its writer releases the pool lock.
     let lock = site.root.join(PROVIDER).join(".bad_accounts.lock");
     std::fs::create_dir(&lock).unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(2), send(addr, key.as_str())).await;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        send_request(addr, key.as_str(), "/v1/messages", "healthy-other-model"),
+    )
+    .await;
     let reply = reply.expect("the full response must reach the client while the pool lock is held");
     assert!(reply.starts_with("HTTP/1.1 200") && reply.contains(OK), "{reply}");
     assert_eq!(chosen(&site, Some(CLASS)), "beta");

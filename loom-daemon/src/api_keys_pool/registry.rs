@@ -147,10 +147,29 @@ fn account_path(root: &Path, provider: &str, name: &str) -> PathBuf {
     provider_dir(root, provider).join(format!("{name}.{ACCOUNT_FILE_EXT}"))
 }
 
+const RETIRING: &str = "# loom:account-retirement-pending\n";
+
+pub(super) fn is_retiring(path: &Path) -> Result<bool, String> {
+    let read = || -> std::io::Result<bool> {
+        let metadata = fs::metadata(path)?;
+        Ok(metadata.is_file()
+            && metadata.len() == RETIRING.len() as u64
+            && fs::read(path)? == RETIRING.as_bytes())
+    };
+    match read() {
+        Ok(retiring) => Ok(retiring),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot inspect retirement for {}: {e}", path.display())),
+    }
+}
+
 /// Parse an account file body into its single `KEY=value` assignment.
 ///
 /// Errors are shape descriptions only — the body is never echoed.
 fn parse_entry(body: &str) -> Result<Credential, String> {
+    if body == RETIRING {
+        return Err("account retirement pending; retry removal".into());
+    }
     let mut found: Option<Credential> = None;
     for line in body.lines() {
         let line = line.trim();
@@ -444,6 +463,15 @@ pub fn add(
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     restrict_dir(&dir);
     let path = account_path(root, provider, name);
+    let zai_lock = if provider == "zai" {
+        let lock = bad_marks::lock_zai_account(root, name)?;
+        if is_retiring(&path)? {
+            return Err(format!("retirement of {provider}/{name} is incomplete; retry removal"));
+        }
+        Some(lock)
+    } else {
+        None
+    };
     if path.exists() && !force {
         return Err(format!(
             "account {provider}/{name} already exists at {}; pass --force to replace it",
@@ -451,6 +479,7 @@ pub fn add(
         ));
     }
     write_secret(&path, &format!("{env_name}={secret}\n"))?;
+    drop(zai_lock);
     Ok(describe(root, provider, &path, &limits::ConfiguredLimits::EMPTY))
 }
 
@@ -521,6 +550,9 @@ pub fn remove(root: &Path, provider: &str, name: &str) -> Result<(), String> {
     validate_provider(provider)?;
     validate_account(name)?;
     let path = account_path(root, provider, name);
+    if provider == "zai" {
+        return remove_zai(root, name, &path);
+    }
     if !path.exists() {
         return Err(format!("no such account {provider}/{name}"));
     }
@@ -531,12 +563,36 @@ pub fn remove(root: &Path, provider: &str, name: &str) -> Result<(), String> {
     // disable, operator pin, or exhaustion mark. Best-effort: the key is
     // already gone, and leftover state only ever makes an account LESS
     // eligible, never more.
+    let _ = bad_marks::forget(root, provider, name);
+    forget_settings(root, provider, name);
+    Ok(())
+}
+
+fn remove_zai(root: &Path, name: &str, account: &Path) -> Result<(), String> {
+    let exists = |path: &Path| path.try_exists().map_err(|e| e.to_string());
+    if !exists(account)? {
+        return Err(format!("no such account zai/{name}"));
+    }
+    let _retirement = bad_marks::lock_zai_retirement(root, name)?;
+    if !exists(account)? {
+        return Err(format!("no such account zai/{name}"));
+    }
+    // Leave an unusable entry in the same pool until its history is gone, so
+    // selection withholds it and retrying removal resolves to the same pool.
+    if !is_retiring(account)? {
+        scrub_in_place(account);
+        write_secret(account, RETIRING)?;
+    }
+    bad_marks::forget_locked(root, "zai", name)?;
+    forget_settings(root, "zai", name);
+    fs::remove_file(account).map_err(|e| format!("cannot remove {}: {e}", account.display()))
+}
+
+fn forget_settings(root: &Path, provider: &str, name: &str) {
     let _ = set_listed(root, provider, DISABLED_FILE, name, false);
     let _ = set_listed(root, provider, ALLOWLIST_FILE, name, false);
-    let _ = bad_marks::forget(root, provider, name);
     let _ = limits::forget(root, provider, name);
     inflight::forget(root, provider, name);
-    Ok(())
 }
 
 /// Take an account out of (or back into) selection without touching its key.

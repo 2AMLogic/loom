@@ -546,11 +546,12 @@ async fn forward(
         }
         std::io::Result::Ok(())
     };
-    // Relay immediately. Only a key with a refusal streak needs a reset,
-    // published by rename before the next request can follow this response.
+    // Relay immediately. Publish successful evidence before the client can
+    // follow this response with another request. Installation and fleet
+    // recovery happen independently of response completion.
     let receipt = async {
-        if record.provider == "zai" && model.is_some() {
-            queue_zai_success(record, response_at_ms).await;
+        if let Some(model) = model.as_deref().filter(|_| record.provider == "zai") {
+            queue_zai_success(record, model, response_at_ms).await;
         }
     };
     let (relayed, ()) = tokio::join!(relay, receipt);
@@ -577,27 +578,28 @@ async fn forward(
     streamed
 }
 
-async fn queue_zai_success(record: &Record, at_ms: u64) {
+async fn queue_zai_success(record: &Record, model: &str, at_ms: u64) {
     let (Some(site), Some(account)) = (record.site(), record.pool_account()) else {
         return;
     };
     let site = site.clone();
     let account = account.to_owned();
-    let result = tokio::task::spawn_blocking(move || {
-        bad_marks::observe_zai(
+    let model = model.to_owned();
+    let (queued, ready) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = bad_marks::observe_zai(
             &site.root,
             &account,
-            None,
+            Some(&model),
             bad_marks::ZaiResponse::Success { at_ms },
-            || {},
-        )
-    })
-    .await;
-    match result {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => log::warn!("egress-proxy: could not queue Z.ai success: {error}"),
-        Err(error) => log::warn!("egress-proxy: Z.ai backoff task failed: {error}"),
-    }
+            || {
+                let _ = queued.send(());
+            },
+        ) {
+            log::warn!("egress-proxy: could not queue Z.ai success: {error}");
+        }
+    });
+    let _ = ready.await;
 }
 
 /// The actual model of a generation request. Metadata, token counts and
