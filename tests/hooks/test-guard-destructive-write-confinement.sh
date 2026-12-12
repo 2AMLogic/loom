@@ -731,7 +731,7 @@ assert_allow "write-confinement (#4881): 'local' assignment inside a function bo
     "f() {
   local SCRATCH=$OUTSIDE_SCRATCH
   cp /tmp/a.sh \$SCRATCH/out.txt
-}" "$WT_REPO"
+}; f" "$WT_REPO"
 assert_allow "write-confinement (#4881): several assignments in one segment resolve outside the repo -> allow" \
     "A=1 SCRATCH=$OUTSIDE_SCRATCH
 mv /tmp/a.sh \$SCRATCH/out.txt" "$WT_REPO"
@@ -755,7 +755,7 @@ assert_deny "write-confinement (#4881): 'local' assignment in a function resolvi
     "f() {
   local SNEAK=$WT_REPO/defaults/hooks
   cp /tmp/a.sh \$SNEAK/evil.sh
-}" "$WT_REPO"
+}; f" "$WT_REPO"
 assert_deny "write-confinement (#4881): multi-assignment segment resolving INSIDE the repo -> still denies" \
     "A=1 SNEAK=$WT_REPO/defaults/hooks
 mv /tmp/a.sh \$SNEAK/evil.sh" "$WT_REPO"
@@ -3063,6 +3063,44 @@ assert_deny "write-confinement (#17015): closing the inner if keeps the outer op
 
 assert_allow "write-confinement (#17015): a lastpipe assignment after an unused function takes effect" \
     "greet() { :; }; shopt -s lastpipe; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): inspecting a definition does not execute its writes" \
+    'prepare() { mkdir -p .; }; type -t prepare' "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a function writes in the worktree from which it is called" \
+    "prepare() { mkdir -p .; }; cd \"$WT_LINKED_DIR\" && prepare" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a second call checks the same writes in its own directory" \
+    "prepare() { :; mkdir -p .; }; prepare; cd \"$WT_REPO_LINKED\" && prepare" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): a function redirection opens in the calling directory" \
+    "function prepare { : > result; }; cd \"$WT_LINKED_DIR\" && prepare" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a subshell-bodied function still checks its caller-relative redirect" \
+    "prepare() ( : > result ); cd \"$WT_REPO_LINKED\" && prepare" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): nested calls resolve a later definition at invocation" \
+    "outer() { inner; }; inner() { mkdir -p .; }; cd \"$WT_LINKED_DIR\" && outer" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a late-bound callee checks the calling directory" \
+    "outer() { inner; }; inner() { mkdir -p .; }; cd \"$WT_REPO_LINKED\" && outer" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17015): a computed function call retains its write check" \
+    'prepare() { mkdir -p .; }; "$name"' "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a resolved function name uses its actual calling directory" \
+    "prepare() { mkdir -p .; }; name=prepare; cd \"$WT_LINKED_DIR\" && \"\$name\"" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a function shadows a write verb at the call site" \
+    'mkdir() { :; }; mkdir -p .' "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a skipped redefinition can leave the earlier function visible" \
+    'prepare() { mkdir -p .; }; if false; then prepare() { :; }; fi; prepare' "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): both alternatives of a redefinition use the calling worktree" \
+    "prepare() { mkdir -p .; }; if false; then prepare() { :; }; fi; cd \"$WT_LINKED_DIR\" && prepare" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a local path binding expires on return" \
+    "dest=\"$WT_REPO_LINKED\"; prepare() { local dest=\"$WT_LINKED_DIR\"; mkdir -p \"\$dest\"; }; prepare; mkdir -p \"\$dest\"" "$WT_LINKED_DIR"
+_calls17015=""
+for (( _i17015=0; _i17015<21; _i17015++ )); do _calls17015+='prepare; '; done
+assert_deny "write-confinement (#17015): a later invocation still checks a different directory" \
+    "prepare() { mkdir -p .; }; ${_calls17015}cd \"$WT_REPO_LINKED\" && prepare" "$WT_LINKED_DIR"
+for _wrapper17015 in builtin command; do
+    assert_allow "write-confinement (#17015): $_wrapper17015 shopt sets lastpipe unconditionally" \
+        "$_wrapper17015 shopt -s lastpipe; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+    assert_deny "write-confinement (#17015): $_wrapper17015 shopt in an AND-list remains conditional" \
+        "false && $_wrapper17015 shopt -s lastpipe; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+    assert_deny "write-confinement (#17015): $_wrapper17015 set enables job control unconditionally" \
+        "shopt -s lastpipe; $_wrapper17015 set -m; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+done
 assert_allow "write-confinement (#17015): an unused function does not change the caller's lastpipe setting" \
     "shopt -s lastpipe; function greet { shopt -u lastpipe; }; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
 assert_allow "write-confinement (#17015): a definition in a subshell stays in that shell" \

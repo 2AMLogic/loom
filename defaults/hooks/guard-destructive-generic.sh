@@ -12567,9 +12567,18 @@ function cmd_word_index(glued,   redirect, assignment, chars, size, pos, end, re
 function open_write_group(kind) {
     sw_depth++
     group_kind[sw_depth] = kind
-    group_start[sw_depth] = i
+    group_start[sw_depth] = frame + i
     group_id[sw_depth] = ++group_count
-    group_function[sw_depth] = pending_function
+    group_function[sw_depth] = 0
+    if (pending_function != "") {
+        group_function[sw_depth] = ++function_count
+        function_name[function_count] = pending_function
+        function_first[function_count] = i
+        function_offset[function_count] = origlen - length(seg)
+        function_kind[function_count] = kind
+        function_conditional[function_count] = write_is_conditional()
+        defining++
+    }
     pending_function = ""
 }
 # Return the length of a declaration header, leaving its group opener for
@@ -12591,7 +12600,7 @@ function write_list_scope(depth, arm,   scope, entry) {
     scope = group_id[depth] SUBSEP (arm + 0)
     if (!(scope in list_start)) {
         entry = group_start[depth]
-        if (arm && write_case_entry[arm] > entry) entry = write_case_entry[arm]
+        if (arm && frame + write_case_entry[arm] > entry) entry = frame + write_case_entry[arm]
         command_start[scope] = list_start[scope] = entry
     }
     return scope
@@ -12626,6 +12635,29 @@ function write_function_binding(name,   binding) {
     }
     return 0
 }
+function queue_write_call(binding, cwd,   key, job) {
+    key = binding SUBSEP function_top SUBSEP cwd
+    if (key in queued_write_calls) return
+    queued_write_calls[key] = 1
+    job = ++possible_count
+    if (job > 32 * n + 256) exit 2
+    possible_binding[job] = binding
+    possible_scope[job] = function_top
+    possible_cwd[job] = cwd
+}
+# A computed command or shell callback may invoke any visible definition.
+function possible_write_calls(   binding) {
+    if (opaque_scope[function_top]++) return
+    for (binding = function_top; binding; binding = function_previous[binding])
+        queue_write_call(binding, UNK)
+}
+# A local declaration shadows the caller until this invocation returns.
+function save_write_local(name) {
+    if ((frame, name) in local_saved) return
+    local_had[frame,name] = name in varmap
+    local_saved[frame,name] = varmap[name]
+    delete varmap[name]
+}
 # Track the active conditional constructs in command position. A nested
 # closer ends just its own construct, so options set later in an enclosing
 # branch are still conditional.
@@ -12647,42 +12679,57 @@ function track_write_option_control(text,   word) {
         sub(/^[ \t]+/, "", text)
     }
 }
-function record_write_options(word_index, text,   verb, changed, value, depth, scope, conditional, words, count, wrapper, binding) {
-    verb = cmdword_static(toks[word_index])
-    binding = write_function_binding(verb)
-    if (!binding && (verb == "shopt" || verb == "set"))
-        changed = pipeline_option_change(verb, toks, m, word_index + 1)
-    else if (!binding) {
-        # Behind a control prefix, the option change may or may not happen.
-        # A case pattern can precede the command in the same segment.
-        if (write_case_body[i] > segment_start)
-            text = substr(gsegs[i], write_case_body[i] - segment_start)
-        else if (verb !~ /^(builtin|command|if|then|elif|else|while|until|do|time|!)$/) return 0
-        sub(/^[ \t]*((if|then|elif|else|while|until|do|time([ \t]+-p)?|!)[ \t]+)*/, "", text)
-        count = split(text, words, " ")
-        verb = cmdword_static(words[1])
-        wrapper = (verb == "builtin" || verb == "command")
-        if (wrapper) verb = cmdword_static(words[2])
-        else binding = write_function_binding(verb)
-        if (!binding) changed = pipeline_option_change(verb, words, count, wrapper ? 3 : 2)
-        conditional = 1
-    }
-    if (binding) {
-        # A call can run in this shell, and the scan does not replay its
-        # body with the call arguments.
-        write_lastpipe = write_monitor = -1
-        return binding
-    }
-    if (!changed) return 0
-    value = (changed > 0)
-    conditional = conditional || option_depth || write_case_list[i] || gsegs[i] ~ /[<>]/
-    for (depth = 0; depth <= sw_depth && !conditional; depth++) {
+function write_is_conditional(   depth, scope) {
+    if (option_depth || write_case_list[i]) return 1
+    for (depth = 0; depth <= sw_depth; depth++) {
         scope = write_list_scope(depth, 0)
-        conditional = previous_op[scope] == "&&" || previous_op[scope] == "||"
+        if (previous_op[scope] == "&&" || previous_op[scope] == "||") return 1
     }
+    return 0
+}
+function write_command_effect(words, count, at,   raw, verb, binding, previous, wrapped, chars, size, changed, value, conditional) {
+    while (at <= count) {
+        raw = words[at++]
+        if (raw ~ /[<>()]/) {
+            size = split(raw, chars, "")
+            raw = substr(raw, 1, shell_word_end(chars, size, 1, 1) - 1)
+        }
+        verb = cmdword_static(raw)
+        if (!wrapped && function_top && CMDW_UNKNOWN && raw ~ /^"?\$[A-Za-z_{]/)
+            verb = cmdword_static(resolve_var_q(raw))
+        if (!wrapped && (binding = write_function_binding(verb))) {
+            for (previous = function_alternate[binding]; previous; previous = function_alternate[previous])
+                queue_write_call(previous, curcwd)
+            return binding
+        }
+        if (verb != "command" && verb != "builtin") break
+        wrapped = 1
+        if (verb == "command" && words[at] == "-p") at++
+        if (words[at] == "--") at++
+    }
+    if (function_top && (CMDW_UNKNOWN || verb ~ /^(eval|source|\.|trap|coproc|mapfile|readarray|complete|bind)$/))
+        possible_write_calls()
+    if (frame && verb == "return") return_entry[frame,++return_count[frame]] = frame + i
+    changed = pipeline_option_change(verb, words, count, at)
+    if (!changed) return 0
+    conditional = write_is_conditional() || gsegs[i] ~ /[<>]/
+    value = (changed > 0)
     if (verb == "shopt" && write_lastpipe != value) write_lastpipe = conditional ? -1 : value
     if (verb == "set" && write_monitor != value) write_monitor = conditional ? -1 : value
     return 0
+}
+function write_segment_command(word_index, text,   verb, words, count) {
+    verb = cmdword_static(toks[word_index])
+    if (write_case_body[i] > segment_start || verb ~ /^(if|then|elif|else|while|until|do|time|!)$/) {
+        if (write_case_body[i] > segment_start)
+            text = substr(gsegs[i], write_case_body[i] - segment_start)
+        sub(/^[ \t]*((if|then|elif|else|while|until|do|time([ \t]+-p)?|!)[ \t]+)*/, "", text)
+        text = substr(text, skip_assign_words(text))
+        if (function_top && text ~ /^([0-9]*[<>]|&>)/) possible_write_calls()
+        count = split(text, words, " ")
+        return write_command_effect(words, count, 1)
+    }
+    return write_command_effect(toks, m, word_index)
 }
 # A case pattern close is grammar, not a subshell close. Preserve offsets
 # while hiding only those parentheses from the group closer scan.
@@ -12711,24 +12758,27 @@ function write_group_closers(s,   count, words, k, word, balance, before) {
 # Finish the previous segment here so early continues in the write scan
 # cannot skip a boundary. Close groups before consuming the separator that
 # follows them in the enclosing list.
-function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, binding) {
+function close_write_groups(k,   entry, binding) {
     while (sw_pending > 0) {
         entry = group_start[sw_depth]
-        fn = group_function[sw_depth]
-        if (fn != "") {
-            binding = ++function_count
-            function_name[binding] = fn
-            function_moves_directory[binding] = group_kind[sw_depth] == "{" &&
-                (curcwd != entry_cwd[entry] || pd_top != entry_top[entry] || pd_poisoned != entry_poisoned[entry])
+        binding = group_function[sw_depth]
+        if (binding) {
+            defining--
+            function_last[binding] = k
         }
-        if (group_kind[sw_depth] == "(" || fn != "") restore_write_state(entry)
-        if (fn != "") {
+        if (!defining && (group_kind[sw_depth] == "(" || binding)) restore_write_state(entry)
+        if (binding && !defining) {
+            if (function_conditional[binding]) function_alternate[binding] = write_function_binding(function_name[binding])
             function_previous[binding] = function_top
             function_top = binding
         }
         sw_depth--
         sw_pending--
     }
+}
+function write_boundary(k,   op, scope, prev, entry, options_at_entry) {
+    close_write_groups(k)
+    if (defining) return
     # A split inside a quoted word, substitution or expression exposes text
     # for scanning without ending the enclosing command or list.
     if (qsplit_nops != n - 1 || contseg[k + 1] || testseg[k] > k || write_case_syntax[k]) return
@@ -12740,10 +12790,10 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, bindi
     if (qsplit_redir[k] && gsegs[k] ~ /[<>]$/) {
         # Carry the command entry across successive cuts so all its redirects
         # use the same directory, including inside a group or case arm.
-        redir_entry[k] = redir_entry[k - 1] ? redir_entry[k - 1] : entry
+        redir_entry[frame + k] = redir_entry[frame + k - 1] ? redir_entry[frame + k - 1] : entry
         return
     }
-    if (op == "&" && gsegs[k] == "" && qsplit_op[k - 1] == "|" && !redir_entry[k - 1]) return
+    if (op == "&" && gsegs[k] == "" && qsplit_op[k - 1] == "|" && !redir_entry[frame + k - 1]) return
     prev = previous_op[scope]
     if (op == "quoted-newline" ||
         (op == "\n" && gsegs[k] ~ /^[ \t]*$/ && prev ~ /^(\||&&|\|\|)$/)) return
@@ -12754,8 +12804,8 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, bindi
         if (op != "|" && options_at_entry < 0) merge_write_state(entry)
         else restore_write_state(entry)
     }
-    command_start[scope] = k + 1
-    if (op ~ /^(;|&|\n)$/) list_start[scope] = k + 1
+    command_start[scope] = frame + k + 1
+    if (op ~ /^(;|&|\n)$/) list_start[scope] = frame + k + 1
     previous_op[scope] = op
 }
 # emit_redirs(cwd) -- print one write target per REAL output redirection of
@@ -13394,13 +13444,76 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         n = split($0, segs, "\n")
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
+        for (i = 1; i <= n; i++) segment_offset[i + 1] = segment_offset[i] + length(segs[i]) + 1
+        replay_budget = 32 * n + 256
+        scan_write_segments(1, n, 0)
+        close_write_groups(n)
+        if (defining) exit 2
+        for (possible = 1; possible <= possible_count; possible++) {
+            curcwd = possible_cwd[possible]
+            pd_top = 0
+            pd_poisoned = 1
+            write_lastpipe = write_monitor = -1
+            function_top = possible_scope[possible]
+            delete varmap
+            run_write_function(possible_binding[possible])
+        }
+    }
+    # Interpret the same source range at each call, including assignments,
+    # nested groups and redirections. Each invocation owns its segment-entry
+    # snapshots, so repeated calls cannot overwrite a saved directory stack.
+    function run_write_function(binding,   caller_i, caller_frame, closers, seen, unknown, depth, caller_escape, cwd, top, poisoned, name, locals, k) {
+        if (++call_depth > 48) exit 2
+        caller_i = i
+        caller_frame = frame
+        caller_escape = escape_cursor
+        closers = sw_pending
+        seen = cmd_seen
+        unknown = pend_unknown
+        depth = sw_depth
+        cwd = curcwd
+        top = pd_top
+        poisoned = pd_poisoned
+        frame = ++call_count * (n + 1)
+        sw_pending = cmd_seen = pend_unknown = 0
+        scan_write_segments(function_first[binding], function_last[binding], binding)
+        if (pend_unknown) curcwd = UNK
+        close_write_groups(function_last[binding])
+        if (defining || sw_depth != depth) exit 2
+        if (function_kind[binding] == "{")
+            for (k = 1; k <= return_count[frame]; k++) merge_write_state(return_entry[frame,k])
+        # A return or conditional can skip a body command. Keep the usual
+        # conservative post-call directory when the body can change it.
+        if (curcwd != cwd) unknown = 1
+        if (pd_top != top || pd_poisoned != poisoned) pd_poisoned = 1
+        for (name in local_saved) {
+            split(name, locals, SUBSEP)
+            if (locals[1] != frame) continue
+            if (local_had[name]) varmap[locals[2]] = local_saved[name]
+            else delete varmap[locals[2]]
+            delete local_had[name]
+            delete local_saved[name]
+        }
+        sw_pending = closers
+        cmd_seen = seen
+        pend_unknown = unknown
+        escape_cursor = caller_escape
+        frame = caller_frame
+        i = caller_i
+        call_depth--
+    }
+    function scan_write_segments(first, last, body,   call, outer_depth) {
+        outer_depth = sw_depth
         escape_cursor = 1
-        segment_end = 0
-        for (i = 1; i <= n; i++) {
+        for (i = first; i <= last + 1; i++) {
+            if (call) { run_write_function(call); call = 0 }
+            if (i > last) break
+            if (body && --replay_budget < 0) exit 2
             seg = segs[i]
             origlen = length(seg)
-            segment_start = segment_end
-            segment_end += origlen + 1
+            segment_start = segment_offset[i]
+            segment_end = segment_offset[i + 1]
+            if (body && i == first) seg = substr(seg, function_offset[body] + 1)
             sub(/^[ \t]+/, "", seg)
             sudo_stripped = sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
@@ -13418,13 +13531,14 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # still replace it with the pre-group cwd (a real restore).
             if (pend_unknown) { curcwd = UNK; pend_unknown = 0 }
 
-            if (i > 1) write_boundary(i - 1)
-            entry_cwd[i] = curcwd
-            entry_top[i] = pd_top
-            entry_poisoned[i] = pd_poisoned
-            entry_lastpipe[i] = write_lastpipe
-            entry_monitor[i] = write_monitor
-            entry_functions[i] = function_top
+            if (i > first) write_boundary(i - 1)
+            entry_cwd[frame + i] = curcwd
+            entry_top[frame + i] = pd_top
+            entry_poisoned[frame + i] = pd_poisoned
+            entry_lastpipe[frame + i] = write_lastpipe
+            entry_monitor[frame + i] = write_monitor
+            entry_functions[frame + i] = function_top
+            if (body && i == first) open_write_group(function_kind[body])
 
             # Strip group openers to reach the command word. Parentheses run
             # in a child shell; braces share the current directory stack.
@@ -13440,7 +13554,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # relative write after it was judged against the hook cwd although
             # it landed wherever the cd had gone.
             while (1) {
-                if (!contseg[i] && testseg[i - 1] < i && !redir_entry[i - 1] &&
+                if (!defining && !contseg[i] && testseg[i - 1] < i && !redir_entry[frame + i - 1] &&
                     (!write_case_syntax[i] || write_case_body[i])) {
                     case_body = write_case_body[i] - segment_start
                     if (case_body > origlen - length(seg) + 1)
@@ -13463,7 +13577,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 m = split(substr(wsegs[i], _swp + 1, _swo - 1), toks, /[ \t]+/)
                 for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
                 mm = split(substr(gsegs[i], _swp + 1, _swo - 1), mtoks, /[ \t]+/)
-                emit_redirs(curcwd)
+                if (!defining) emit_redirs(curcwd)
                 seg = substr(seg, _swo)
             }
             if (!testseg[i] && sw_depth > 0 && seg ~ /[)}]/) {
@@ -13471,8 +13585,11 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 if (write_case_parens[i])
                     group_text = mask_case_parens(group_text, segment_start + origlen - length(seg))
                 write_group_closers(group_text)
+                if (sw_pending > sw_depth - outer_depth) sw_pending = sw_depth - outer_depth
             }
-            if (seg == "") continue
+            if (defining || seg == "") continue
+            if (function_top && (contseg[i] || index(seg, sprintf("%c", 96)) || seg ~ /[$<>]\(/ || seg ~ /^(export|declare|typeset)[ \t]+-[^ \t]*f/))
+                possible_write_calls()
 
             # repo#600: classify the command position BEFORE the assignment
             # stripping below, on the quote-masked segment, with the shared
@@ -13497,6 +13614,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # prefix shape), so recognizing an assignment never causes a
             # command in the same segment to be skipped.
             decl_stripped = 0
+            local_decl = body && seg ~ /^(local|typeset|declare)[ \t]/ && seg !~ /[ \t]-[^ \t]*g/
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
                 decl_stripped = 1   # #16942: the command word is the keyword; what follows are its operands
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
@@ -13504,10 +13622,20 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
-            while ((_alen = match_assignword(seg)) > 0) {
+            while (1) {
+                _alen = match_assignword(seg)
+                if (!_alen) {
+                    if (!local_decl || !match(seg, /^[A-Za-z_][A-Za-z0-9_]*([ \t]+|$)/)) break
+                    name = substr(seg, 1, RLENGTH)
+                    seg = substr(seg, RLENGTH + 1)
+                    sub(/[ \t]+$/, "", name)
+                    save_write_local(name)
+                    continue
+                }
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
+                if (local_decl) save_write_local(substr(assignword, 1, index(assignword, "=") - 1))
                 record_assign(assignword)
             }
             # A segment that was NOTHING but assignments writes nothing.
@@ -13560,7 +13688,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # background `&`) glues nothing. The operator table is trusted only
             # while it still has one entry per segment boundary; otherwise
             # nothing is glued, as before (#16942).
-            glued = redir_entry[i - 1]
+            glued = redir_entry[frame + i - 1]
             redirect_cwd = glued ? entry_cwd[glued] : curcwd
             cwi = cmd_word_index(glued)
             m = split(wseg, toks, /[ \t]+/)
@@ -13578,13 +13706,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             stack_command = !contseg[i] && !testseg[i]
             fn = ""
             if (stack_command && !sudo_stripped && cwi <= m) {
-                called_binding = record_write_options(cwi, mseg)
-                fn = called_binding ? function_name[called_binding] : ""
-                if (function_moves_directory[called_binding] || fn ~ /^(cd|pushd|popd)$/) {
-                    pend_unknown = 1
-                    pd_poisoned = 1
-                    if (fn == "cd") cdk = ""
-                }
+                call = write_segment_command(cwi, mseg)
+                fn = call ? function_name[call] : ""
+                if (fn == "cd") cdk = ""
             }
             is_pushd = stack_command && fn != "pushd" && toks[cwi] == "pushd"
             # `popd` undoes the most recent `pushd` of THIS command (#12082) --
@@ -13636,8 +13760,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 if (is_pushd) {
                     # At most one push per segment. Immutable entries let a
                     # parent recover its stack even if a child pops and pushes.
-                    pd_prev[i] = pd_top
-                    pd_top = i
+                    pd_prev[frame + i] = pd_top
+                    pd_top = frame + i
                     cdtok = toks[cwi + 1]
                 }
                 if (cdtok != "" && cdtok != "-") {
@@ -13889,7 +14013,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 if (rw == 1 && j + 1 <= m && toks[j+1] != "") numfd_redir[j+1] = 1
             }
 
-            emit_write_verb(toks[1], 2)
+            if (!call || function_conditional[call]) emit_write_verb(toks[1], 2)
 
             # >/>> (and &>/&>>, #16826) redirection — token-boundary
             # detection only (never a
@@ -15018,9 +15142,10 @@ if worktree_isolation_guard_enabled && \
         return 1
     }
 
-    # Split from `| head -20` (#16331), same reason as RM_TARGETS above.
+    # A function can write the same operand from several calling directories.
+    # Check every distinct (directory, target) pair, including late calls.
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?"
-    WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | head -20)
+    WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | awk '!seen[$0]++') || _mask_failed deduplicate_write_targets "$?"
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 
