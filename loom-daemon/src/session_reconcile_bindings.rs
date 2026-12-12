@@ -354,6 +354,7 @@ impl WaitReason {
 pub struct State {
     memory: HashMap<(String, String), Memory>,
     skip_logged_until: HashMap<String, u64>,
+    account_absent_warned: HashSet<String>,
     invalid_reported: HashSet<String>,
     drift_reported: HashMap<String, Vec<String>>,
 }
@@ -434,8 +435,10 @@ pub fn converge_pass(
     for (position, binding) in declared.bindings.iter().enumerate() {
         let account = binding.account.as_str();
         let immediate = if index.is_disabled(account) {
+            st.account_absent_warned.remove(account);
             Some(Outcome::Skipped("account disabled"))
         } else if index.is_held(account) {
+            st.account_absent_warned.remove(account);
             Some(Outcome::Skipped("held (operator stop)"))
         } else {
             let mem = st
@@ -497,12 +500,32 @@ pub fn converge_pass(
         results.resize_with(batch.len(), || {
             Err(anyhow::anyhow!("convergence returned no result for this binding"))
         });
+        let mut absent_counts: HashMap<&str, usize> = HashMap::new();
+        for (binding, result) in batch.iter().zip(&results) {
+            if let Err(error) = result {
+                if matches!(WaitReason::from_error(error), Some(WaitReason::AccountAbsent)) {
+                    *absent_counts.entry(binding.account.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
         for (((position, early), binding), result) in members.iter().zip(&batch).zip(results) {
             let mem = st
                 .memory
                 .entry((binding.account.clone(), binding.key.clone()))
                 .or_default();
-            outcomes[*position] = Some(settle(binding, result, mem, now, *early));
+            let absent_count = absent_counts
+                .get(binding.account.as_str())
+                .copied()
+                .unwrap_or(0);
+            outcomes[*position] = Some(settle(
+                binding,
+                result,
+                mem,
+                &mut st.account_absent_warned,
+                absent_count,
+                now,
+                *early,
+            ));
         }
     }
     for (binding, outcome) in declared.bindings.iter().zip(outcomes) {
@@ -530,10 +553,15 @@ fn settle(
     binding: &Binding,
     result: anyhow::Result<Converged>,
     mem: &mut Memory,
+    account_absent_warned: &mut HashSet<String>,
+    absent_count: usize,
     now: u64,
     early: bool,
 ) -> Outcome {
     let account = binding.account.as_str();
+    if absent_count == 0 {
+        account_absent_warned.remove(account);
+    }
     match result {
         Ok(done) => {
             if mem.failures > 0 {
@@ -570,6 +598,7 @@ fn settle(
         Err(error) => {
             let message = format!("{KEY}.{account} ({}): {error:#}", binding.repository);
             let waiting = WaitReason::from_error(&error);
+            let account_absent = matches!(waiting, Some(WaitReason::AccountAbsent));
             // The prerequisite can disappear between the observation and
             // convergence. Keep the original interval if it is still missing.
             if !early || waiting != mem.waiting {
@@ -578,13 +607,24 @@ fn settle(
                 mem.waiting = waiting;
                 mem.positive_consumed = false;
             }
-            if mem.last_error.as_deref() == Some(message.as_str()) {
+            let retry_in = mem.retry_at.saturating_sub(now);
+            if account_absent {
+                if account_absent_warned.insert(binding.account.clone()) {
+                    if absent_count > 1 {
+                        log::warn!(
+                            "session_reconcile: {KEY}.{account} ({absent_count} bindings, first {}): {error:#}; retrying in {retry_in}s",
+                            binding.repository
+                        );
+                    } else {
+                        log::warn!("session_reconcile: {message}; retrying in {retry_in}s");
+                    }
+                } else {
+                    log::debug!("session_reconcile: {message}");
+                }
+            } else if mem.last_error.as_deref() == Some(message.as_str()) {
                 log::debug!("session_reconcile: {message}");
             } else {
-                log::warn!(
-                    "session_reconcile: {message}; retrying in {}s",
-                    mem.retry_at.saturating_sub(now)
-                );
+                log::warn!("session_reconcile: {message}; retrying in {retry_in}s");
             }
             mem.last_error = Some(message.clone());
             Outcome::Failed { error: message }
