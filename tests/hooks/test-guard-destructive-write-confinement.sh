@@ -3041,6 +3041,28 @@ assert_deny "write-confinement (#16942): job control keeps the lastpipe director
     "shopt -s lastpipe; set -o monitor; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
 assert_deny "write-confinement (#16942): a background pipeline keeps the lastpipe directory change in the child" \
     "shopt -s lastpipe; : | cd \"$WT_LINKED_DIR\" & wait; mkdir -p ." "$WT_REPO_LINKED"
+
+# Closed control constructs cannot make a following option change conditional.
+for _closed16942 in 'if true; then :; fi' 'for item in one; do if true; then :; fi; done' \
+    '( if true; then :; fi )' 'if true; then if true; then :; fi; fi'; do
+    assert_allow "write-confinement (#17015): lastpipe after a completed construct ($_closed16942)" \
+        "$_closed16942; shopt -s lastpipe; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_deny "write-confinement (#17015): closing the inner if keeps the outer option change conditional" \
+    "if false; then if true; then :; fi; shopt -s lastpipe; fi; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+
+# Following descriptor duplication, a relative redirect still uses the
+# command entry directory. A deny naming the full path checks both fields.
+assert_deny_reason_matches "write-confinement (#17015): relative output after fd duplication uses the command entry cwd" \
+    'true 2>&1 >relative-17015.log' \
+    "write to '$_C16942_MAIN_RE/relative-17015\\.log' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17015): relative output inside a case arm uses the arm command cwd" \
+    "case ready in ready)
+        cd \"$WT_REPO_LINKED\"; true 2>&1 3>&1 >relative-17015.log ;; esac" \
+    "write to '$_C16942_MAIN_RE/relative-17015\\.log' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): a fd redirect after pushd opens its file in the worktree before pushd runs" \
+    "pushd \"$WT_REPO_LINKED\" 2>&1 >relative-17015.log" "$WT_LINKED_DIR"
+
 assert_allow "write-confinement (#16942): nested jobs each restore their own cwd" \
     "pushd \"$WT_LINKED_DIR\" && { pushd \"$WT_REPO_LINKED\" & wait; mkdir -p .; } & wait" "$WT_REPO_LINKED"
 assert_deny "write-confinement (#16942): backgrounding the outer list restores the main-checkout cwd" \

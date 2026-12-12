@@ -12563,6 +12563,27 @@ function merge_write_state(entry) {
     if (pd_top != entry_top[entry] || pd_poisoned != entry_poisoned[entry]) pd_poisoned = 1
     if (pipeline_options != entry_options[entry]) pipeline_options = -1
 }
+# Track the active conditional constructs in command position. A nested
+# closer ends just its own construct, so options set later in an enclosing
+# branch are still conditional.
+function track_write_option_control(text,   word) {
+    sub(/^[ \t]+/, "", text)
+    while (1) {
+        if (sub(/^((time([ \t]+-p)?|!)[ \t]+)+/, "", text)) continue
+        if (!match(text, /^(if|while|until|for|select|then|elif|else|do|fi|done)([ \t()<>]|$)/)) return
+        word = substr(text, 1, RLENGTH)
+        sub(/[ \t()<>]$/, "", word)
+        if (word == "fi" || word == "done") {
+            if (option_closer[option_depth] == word) option_depth--
+            return
+        }
+        if (word == "if") option_closer[++option_depth] = "fi"
+        if (word ~ /^(while|until|for|select)$/) option_closer[++option_depth] = "done"
+        if (word == "for" || word == "select") return
+        text = substr(text, length(word) + 1)
+        sub(/^[ \t]+/, "", text)
+    }
+}
 function record_write_options(word_index, text,   verb, changed, candidate, depth, scope, conditional) {
     if (pipeline_options < 0) return
     verb = cmdword_static(toks[word_index])
@@ -12581,7 +12602,7 @@ function record_write_options(word_index, text,   verb, changed, candidate, dept
     changed = verb == "shopt" ? shopt_change(word_index + 1) : monitor_change(word_index + 1)
     candidate = apply_pipeline_option(pipeline_options, changed)
     if (candidate == pipeline_options) return
-    conditional = option_control_flow || write_case_list[i] || gsegs[i] ~ /[<>]/
+    conditional = option_depth || option_function_seen || write_case_list[i] || gsegs[i] ~ /[<>]/
     for (depth = 0; depth <= sw_depth && !conditional; depth++) {
         scope = write_list_scope(depth, 0)
         conditional = previous_op[scope] == "&&" || previous_op[scope] == "||"
@@ -12625,19 +12646,21 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry) {
     # for scanning without ending the enclosing command or list.
     if (qsplit_nops != n - 1 || contseg[k + 1] || testseg[k] > k || write_case_syntax[k]) return
     op = qsplit_op[k]
+    scope = write_list_scope(sw_depth, write_case_list[k])
+    entry = command_start[scope]
     # The lexer marks redirection punctuation even when it is attached to a
     # command word. The parallel mask excludes arithmetic and test operands.
     if (qsplit_redir[k] && gsegs[k] ~ /[<>]$/) {
-        redir_cut[k] = 1
+        # Carry the command entry across successive cuts so all its redirects
+        # use the same directory, including inside a group or case arm.
+        redir_entry[k] = redir_entry[k - 1] ? redir_entry[k - 1] : entry
         return
     }
-    if (op == "&" && gsegs[k] == "" && qsplit_op[k - 1] == "|" && !redir_cut[k - 1]) return
-    scope = write_list_scope(sw_depth, write_case_list[k])
+    if (op == "&" && gsegs[k] == "" && qsplit_op[k - 1] == "|" && !redir_entry[k - 1]) return
     prev = previous_op[scope]
     if (op == "quoted-newline" ||
         (op == "\n" && gsegs[k] ~ /^[ \t]*$/ && prev ~ /^(\||&&|\|\|)$/)) return
 
-    entry = command_start[scope]
     options_at_entry = entry_options[entry]
     if (op == "&") restore_write_state(list_start[scope])
     else if (pipeline_stage_is_child(op, prev == "|", options_at_entry)) {
@@ -13289,8 +13312,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             sudo_stripped = sub(/^sudo[ \t]+/, "", seg)
             sub(/^[ \t]+/, "", seg)
             if (!contseg[i] && !testseg[i] &&
-                seg ~ /^((if|then|elif|else|while|until|for|select|function)([ \t]|$)|[A-Za-z_][A-Za-z0-9_]*[ \t]*\(\))/)
-                option_control_flow = 1
+                seg ~ /^(function([ \t]|$)|[A-Za-z_][A-Za-z0-9_]*[ \t]*\(\))/)
+                option_function_seen = 1
 
             # Reset the command-word carry before any segment can continue.
             glue_cmd = cmd_seen; cmd_seen = 0
@@ -13325,6 +13348,14 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # relative write after it was judged against the hook cwd although
             # it landed wherever the cd had gone.
             while (1) {
+                if (!contseg[i] && testseg[i - 1] < i && !redir_entry[i - 1] &&
+                    (!write_case_syntax[i] || write_case_body[i])) {
+                    case_body = write_case_body[i] - segment_start
+                    if (case_body > origlen - length(seg) + 1)
+                        track_write_option_control(substr(segs[i], case_body))
+                    else
+                        track_write_option_control(seg)
+                }
                 if (contseg[i] || testseg[i]) break
                 if (sub(/^((time([ \t]+-p)?|!)[ \t]+)*\{([ \t]+|$)/, "", seg)) { open_write_group("{"); continue }
                 if (seg !~ /^\(\(/ && sub(/^\([ \t]*/, "", seg)) { open_write_group("("); continue }
@@ -13439,7 +13470,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # background `&`) glues nothing. The operator table is trusted only
             # while it still has one entry per segment boundary; otherwise
             # nothing is glued, as before (#16942).
-            glued = redir_cut[i - 1]
+            glued = redir_entry[i - 1]
+            redirect_cwd = glued ? entry_cwd[glued] : curcwd
             cwi = cmd_word_index(glued ? 2 : 1)
             if (glued && glue_cmd) cwi = m + 1
             # A declaration keyword was stripped above (`export >/dev/null
@@ -13462,7 +13494,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # at toks[1]: it may stand behind a redirection or an assignment
             # (cmd_word_index() above, #16942).
             if (stack_command && toks[cwi] == "popd") {
-                emit_redirs(curcwd)
+                emit_redirs(redirect_cwd)
                 pd_rest = ""
                 for (pk = cwi + 1; pk <= m; pk++) pd_rest = pd_rest " " toks[pk]
                 pd_form = popd_form(i, pd_rest)
@@ -13497,7 +13529,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # UNKNOWN sentinel for LATER segments (this segment own
             # redirections open in the old cwd).
             if (cdk == "cd" || (is_pushd && cwi < m && toks[cwi + 1] !~ /^-/)) {
-                emit_redirs(curcwd)   # this command redirections open in the incoming cwd (repo#600 review)
+                emit_redirs(redirect_cwd)   # this command redirections open in the incoming cwd (repo#600 review)
                 if (is_pushd) {
                     # At most one push per segment. Immutable entries let a
                     # parent recover its stack even if a child pops and pushes.
@@ -13766,7 +13798,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # read from the ORIGINAL toks[] (unmasked) once a real operator is
             # confirmed. A fragment after an fd redirect still opens its
             # files in the directory where the whole command started.
-            emit_redirs(glued ? entry_cwd[command_start[sw_depth]] : curcwd)
+            emit_redirs(redirect_cwd)
             emit_escaped_write_verb()
         }
     }'
