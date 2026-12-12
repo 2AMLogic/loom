@@ -3029,6 +3029,50 @@ for _redirect17015 in '</dev/null> /dev/null' '< /dev/null>/dev/null' \
         "pushd \"$WT_REPO_LINKED\" >/dev/null; $_redirect17015 popd; mkdir -p ." "$WT_LINKED_DIR"
 done
 
+# The directory stack belongs to the caller. A helper that only changes the
+# working directory leaves the saved entry available for the next popd.
+mkdir -p "$WT_LINKED_DIR/src/package"
+assert_allow "write-confinement (#17015): popd restores the worktree after a helper uses cd" \
+    'enter_package() { cd package; }; pushd src && enter_package && popd && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17015): popd restores a saved main checkout after a helper uses cd" \
+    "enter_package() { cd package; }; pushd \"$WT_LINKED_DIR/src\" && enter_package && popd && mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a stack-changing helper can leave another entry above the worktree" \
+    "enter_package() { pushd \"$WT_LINKED_DIR/src\"; }; pushd \"$WT_REPO_LINKED\" && enter_package && popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17015): a helper uses the cd binding in effect when called" \
+    "enter_package() { cd package; }; cd() { pushd \"$WT_LINKED_DIR/src\"; }; pushd \"$WT_REPO_LINKED\" && enter_package && popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): a pushd in a helper subshell leaves the caller in its worktree" \
+    "enter_package() { (pushd \"$WT_REPO_LINKED\"); }; enter_package && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): a helper using popd -n changes only the saved stack" \
+    "discard_saved() { popd -n; }; pushd \"$WT_LINKED_DIR\" && discard_saved && mkdir -p ." "$WT_REPO_LINKED"
+
+# A reserved word and its command can occupy the same or separate lines.
+for _after_if17015 in ' ' $'\n' ''; do
+    assert_allow "write-confinement (#17015): redirected pushd in the if condition enters the worktree" \
+        "if${_after_if17015}> /dev/null pushd \"$WT_LINKED_DIR\"; then
+            mkdir -p .
+        else exit 1; fi" "$WT_REPO_LINKED"
+    assert_allow "write-confinement (#17015): redirected popd in the if condition restores the worktree" \
+        "pushd \"$WT_REPO_LINKED\"; if${_after_if17015}> /dev/null popd; then
+            mkdir -p .
+        else exit 1; fi" "$WT_LINKED_DIR"
+done
+assert_allow "write-confinement (#17015): a condition reads the directory operand past a descriptor redirect" \
+    "if 2>&1 pushd >/dev/null \"$WT_LINKED_DIR\"; then
+        mkdir -p .
+     else exit 1; fi" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): the else branch can run in the directory before pushd" \
+    "if >/dev/null pushd \"$WT_LINKED_DIR/missing\"; then :; else
+        mkdir -p .
+    fi" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a skipped then branch leaves the original directory after fi" \
+    "if false; then >/dev/null pushd \"$WT_LINKED_DIR\"; fi; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): the right side of an OR condition can be skipped" \
+    "if true || >/dev/null pushd \"$WT_LINKED_DIR\"; then
+        mkdir -p .
+    fi" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a write sharing the then line uses the directory entered by pushd" \
+    "if >/dev/null pushd \"$WT_REPO_LINKED\"; then mkdir -p .; fi" "$WT_LINKED_DIR"
+
 # Each group starts its own AND-OR list. A terminator inside the braces
 # backgrounds that list, while a terminator after the braces belongs outside.
 for _builtin16942 in cd pushd; do
