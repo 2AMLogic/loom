@@ -487,6 +487,20 @@ else
     AFTER="$(git -C "$AH_ADD" status --short; find "$AH_ADD" -path "$AH_ADD/.git" -prune -o -type f -exec cksum {} + | sort)"
     assert_eq "$BEFORE" "$AFTER" "agents/hooks.json proof leaves the PR head checkout untouched"
 
+    # Change only the Git mode so a proof based on the file bytes or working
+    # tree permissions cannot mistake it for installer output.
+    AH_EXEC="$WORKDIR/ah-executable"
+    cp -a "$AH_ADD" "$AH_EXEC"
+    AH_EXEC_BASE="$(git -C "$AH_EXEC" rev-parse HEAD)"
+    git -C "$AH_EXEC" update-index --chmod=+x -- .agents/hooks.json
+    git -C "$AH_EXEC" commit -qm "mark registration executable"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_EXEC" "$AH_ADD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "first-time registration committed executable -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "first-time registration committed executable -> dirty"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_EXEC" "$AH_EXEC_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "mode-only change to an existing registration -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "mode-only change to an existing registration -> dirty"
+
     # Git ignores an absent registration at the base. The head tracks the
     # exact installer JSON and, in the nested case, drops the ignore rule.
     for AH_IGNORE_FILE in .gitignore .agents/.gitignore; do
@@ -552,6 +566,21 @@ JSON
     OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_MOD" "$AH_MOD_BASE")"
     assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "merge preserving sibling bundle -> MANAGED"
     assert_eq clean "$(last "$OUT")" "merge preserving sibling bundle as sole diff row -> clean"
+
+    # A faithful update preserves an executable mode already present at base.
+    AH_EXEC_MOD="$WORKDIR/ah-mod-executable"
+    cp -a "$AH_MOD" "$AH_EXEC_MOD"
+    git -C "$AH_MOD" show "$AH_MOD_BASE:.agents/hooks.json" > "$AH_EXEC_MOD/.agents/hooks.json"
+    chmod 0755 "$AH_EXEC_MOD/.agents/hooks.json"
+    git -C "$AH_EXEC_MOD" add --chmod=+x -- .agents/hooks.json
+    git -C "$AH_EXEC_MOD" commit -qm "executable base registration"
+    AH_EXEC_MOD_BASE="$(git -C "$AH_EXEC_MOD" rev-parse HEAD)"
+    _resync_replay_agents_hooks "$REL_AH" "$AH_EXEC_MOD" 0 >/dev/null
+    git -C "$AH_EXEC_MOD" add -- .agents/hooks.json
+    git -C "$AH_EXEC_MOD" commit -qm "update executable registration"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_EXEC_MOD" "$AH_EXEC_MOD_BASE")"
+    assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "installer update preserving executable mode -> MANAGED"
+    assert_eq clean "$(last "$OUT")" "installer update preserving executable mode -> clean"
 
     # Key order is not a difference
     rm -rf "$WORKDIR/ah-mod-keys"; cp -a "$AH_MOD" "$WORKDIR/ah-mod-keys"
@@ -633,6 +662,22 @@ JSON
     OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_BADBASE" "$AH_BADBASE_SHA")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "non-object JSON at base -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "non-object JSON at base -> dirty"
+
+    # The contents match a replay that processes each input object separately,
+    # but a registration must be a single JSON document.
+    AH_STREAM="$WORKDIR/ah-json-stream"
+    cp -a "$AH_MOD" "$AH_STREAM"
+    printf '{"first":1}\n{"second":2}\n' > "$AH_STREAM/.agents/hooks.json"
+    git -C "$AH_STREAM" add -- .agents/hooks.json
+    git -C "$AH_STREAM" commit -qm "base with two JSON objects"
+    AH_STREAM_BASE="$(git -C "$AH_STREAM" rev-parse HEAD)"
+    jq -n --slurpfile registration "$AH_ADD/.agents/hooks.json" \
+        '({first: 1}, {second: 2}) + $registration[0]' > "$AH_STREAM/.agents/hooks.json"
+    git -C "$AH_STREAM" add -- .agents/hooks.json
+    git -C "$AH_STREAM" commit -qm "add hooks to both objects"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_STREAM" "$AH_STREAM_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "stream of JSON objects -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "stream of JSON objects -> dirty"
 
     # Symlinked registration paths
     rm -rf "$WORKDIR/ah-symfile"; cp -a "$AH_ADD" "$WORKDIR/ah-symfile"
