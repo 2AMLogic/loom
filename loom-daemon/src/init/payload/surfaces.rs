@@ -30,7 +30,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use super::super::scaffolding::{generate_optional_agent_skills, install_agent_skills_where};
+use super::super::scaffolding::{
+    canonical_agy_loom_guards_bundle, generate_optional_agent_skills, install_agent_skills_where,
+    merge_agents_hooks_json, AGENTS_HOOKS_JSON_REL,
+};
 use super::super::templates::{render_dotloom_guide, LoomMetadata};
 use super::super::{update_gitignore_in, InitReport};
 use super::labels_block;
@@ -75,6 +78,14 @@ pub(crate) enum Rule {
     /// and is a usable JSON object; anything else is skipped and reported.
     /// The repo's own file, so never recorded as Loom-owned.
     HookWiring,
+    /// `.agents/hooks.json` (#17277, #17375): when
+    /// `.loom/hooks/guard-agy-bridge.sh` is staged, creates the file if absent
+    /// or idempotently merges only the top-level `"loom-guards"` bundle while
+    /// preserving sibling keys. Invalid JSON, non-objects, non-UTF-8 files,
+    /// and symlinks (`.agents` or `.agents/hooks.json`) are left untouched;
+    /// unreadable or invalid files are skipped and reported. Co-owned, so
+    /// never recorded as Loom-owned.
+    AgentsHookWiring,
 }
 
 /// One surface the daemon resync refreshes beyond the installer's payload
@@ -139,6 +150,10 @@ pub(crate) const EXTRA_SURFACES: &[Surface] = &[
     Surface {
         path: ".claude/settings.json",
         rule: Rule::HookWiring,
+    },
+    Surface {
+        path: AGENTS_HOOKS_JSON_REL,
+        rule: Rule::AgentsHookWiring,
     },
 ];
 
@@ -217,10 +232,12 @@ fn within(path: &str, root: &str) -> bool {
 /// May a resync record `path` in `installed_files`? That list is deletion
 /// evidence (a later release, or an uninstall, may remove what it names), so
 /// a file the repo owns and Loom only merges a block into is never listed.
-pub(super) fn records_ownership(path: &str) -> bool {
+pub(crate) fn records_ownership(path: &str) -> bool {
     !EXTRA_SURFACES.iter().any(|s| {
-        matches!(s.rule, Rule::GitignoreBlock | Rule::LabelsBlock | Rule::HookWiring)
-            && s.path == path
+        matches!(
+            s.rule,
+            Rule::GitignoreBlock | Rule::LabelsBlock | Rule::HookWiring | Rule::AgentsHookWiring
+        ) && s.path == path
     })
 }
 
@@ -302,10 +319,14 @@ pub(super) fn stage_extras(
     defaults: &Path,
     stage: &Path,
     workspace: &Path,
+    excluded: &[String],
     shipped: &mut BTreeSet<String>,
     skipped: &mut Vec<Skipped>,
 ) -> Result<(), String> {
     for surface in EXTRA_SURFACES {
+        if excluded.iter().any(|path| path == surface.path) {
+            continue;
+        }
         let dst = stage.join(surface.path);
         if surface.rule == Rule::MarkerGatedSkills {
             stage_skills(defaults, stage, shipped, skipped)?;
@@ -323,6 +344,9 @@ pub(super) fn stage_extras(
         let wrote = match surface.rule {
             Rule::MarkerGatedSkills | Rule::CopyTreeIfDir => false,
             Rule::HookWiring => stage_hook_wiring(stage, &dst, surface.path, skipped)?,
+            Rule::AgentsHookWiring => {
+                stage_agents_hook_wiring(stage, workspace, &dst, surface.path, skipped)?
+            }
             Rule::CopyIfPresent => present && copy_file(&defaults.join(surface.path), &dst)?,
             Rule::CopyOrBackfill => copy_file(&defaults.join(surface.path), &dst)?,
             Rule::GitignoreBlock => {
@@ -367,7 +391,7 @@ pub(super) fn stage_extras(
 }
 
 impl Skipped {
-    fn unusable(path: &str, why: &str) -> Self {
+    pub(super) fn unusable(path: &str, why: &str) -> Self {
         Self {
             path: path.to_string(),
             why: SkipReason::Unusable(why.to_string()),
@@ -405,6 +429,71 @@ fn stage_hook_wiring(
             Ok(true)
         }
     }
+}
+
+/// [`Rule::AgentsHookWiring`]: when `.loom/hooks/guard-agy-bridge.sh` is
+/// staged, create `.agents/hooks.json` with `"loom-guards"` if absent or
+/// idempotently merge only `"loom-guards"` into an existing JSON object.
+fn stage_agents_hook_wiring(
+    stage: &Path,
+    workspace: &Path,
+    dst: &Path,
+    rel: &str,
+    skipped: &mut Vec<Skipped>,
+) -> Result<bool, String> {
+    const BRIDGE: &str = ".loom/hooks/guard-agy-bridge.sh";
+    if !is_regular_file(&stage.join(BRIDGE)) {
+        return Ok(false);
+    }
+    // Pins use hooks/guard-agy-bridge.sh (the parser also accepts .loom/).
+    // A pinned bridge is only usable if it already exists in the workspace.
+    if super::super::repo_owned::OwnershipBoundary::load(workspace).is_declared_repo_owned(BRIDGE)
+        && !fs::metadata(workspace.join(BRIDGE)).is_ok_and(|m| m.is_file())
+    {
+        return Ok(false);
+    }
+    if !is_regular_file(dst) {
+        if let Some(parent) = dst.parent() {
+            if fs::symlink_metadata(parent).is_ok_and(|m| !m.is_dir()) {
+                skipped.push(Skipped::unusable(rel, "a file sits where its directory should be"));
+                return Ok(false);
+            }
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let mut doc = serde_json::Map::new();
+        doc.insert("loom-guards".to_string(), canonical_agy_loom_guards_bundle());
+        let mut pretty = serde_json::to_string_pretty(&serde_json::Value::Object(doc))
+            .map_err(|e| format!("serialize {rel}: {e}"))?;
+        pretty.push('\n');
+        fs::write(dst, pretty).map_err(|e| format!("write {}: {e}", dst.display()))?;
+        return Ok(true);
+    }
+    let text = match fs::read_to_string(dst) {
+        Ok(t) => t,
+        Err(e) => {
+            skipped.push(Skipped::unusable(rel, &e.to_string()));
+            return Ok(false);
+        }
+    };
+    let existing = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(v) if v.is_object() => v,
+        Ok(_) => {
+            skipped.push(Skipped::unusable(rel, "not a JSON object"));
+            return Ok(false);
+        }
+        Err(e) => {
+            skipped.push(Skipped::unusable(rel, &format!("invalid JSON: {e}")));
+            return Ok(false);
+        }
+    };
+    let Some(merged) = merge_agents_hooks_json(&existing) else {
+        return Ok(false);
+    };
+    let mut pretty =
+        serde_json::to_string_pretty(&merged).map_err(|e| format!("serialize {rel}: {e}"))?;
+    pretty.push('\n');
+    fs::write(dst, pretty).map_err(|e| format!("write {}: {e}", dst.display()))?;
+    Ok(true)
 }
 
 fn is_regular_file(path: &Path) -> bool {

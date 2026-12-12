@@ -89,6 +89,11 @@ impl Journal {
     /// from under the descriptor it had just locked (#15911).
     const LINK_RETRIES: usize = 3;
     fn lock(&self) -> Result<File> {
+        let file = self.lock_file()?;
+        anyhow::ensure!(file.metadata()?.len() <= MAX_JOURNAL_BYTES, "trace journal full");
+        Ok(file)
+    }
+    fn lock_file(&self) -> Result<File> {
         let parent = self.path.parent().context("journal has no parent")?;
         std::fs::create_dir_all(parent)?;
         // #15911: `retire_if_drained` unlinks a drained journal while holding
@@ -128,7 +133,6 @@ impl Journal {
                 #[cfg(test)]
                 count_barrier(&PARENT_DIR_SYNCS);
             }
-            anyhow::ensure!(len <= MAX_JOURNAL_BYTES, "trace journal full");
             return Ok(file);
         }
         anyhow::bail!("trace journal retired while being locked")
@@ -647,12 +651,22 @@ impl Journal {
             File::open(parent)?.sync_all()?;
             return Ok(true);
         }
+        if idle < quarantine_after {
+            return Ok(false);
+        }
         let cursor = std::fs::read_to_string(&cursor_path)
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok());
-        if idle < quarantine_after || cursor != Some(meta.len()) {
+        if cursor != Some(meta.len()) {
             return Ok(false);
         }
+        self.quarantine()?;
+        Ok(true)
+    }
+
+    /// Move the journal and sidecars together under the drain and writer locks.
+    fn quarantine(&self) -> Result<()> {
+        let parent = self.path.parent().context("journal has no parent")?;
         let stale = parent.join("stale");
         std::fs::create_dir_all(&stale)?;
         let name = self
@@ -665,7 +679,8 @@ impl Journal {
             tag = format!("-{}", Utc::now().timestamp_nanos_opt().unwrap_or_default());
         }
         std::fs::rename(&self.path, stale.join(format!("{name}{tag}.jsonl")))?;
-        for (sidecar, ext) in [(&json_path, "json"), (&cursor_path, "cursor")] {
+        for ext in ["json", "cursor"] {
+            let sidecar = self.path.with_extension(ext);
             match std::fs::rename(sidecar, stale.join(format!("{name}{tag}.{ext}"))) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -674,7 +689,7 @@ impl Journal {
         }
         let _ = std::fs::remove_file(self.path.with_extension("drain-lock"));
         File::open(parent)?.sync_all()?;
-        Ok(true)
+        Ok(())
     }
 
     /// Atomically replace the byte cursor and durably link the replacement:
@@ -706,8 +721,45 @@ impl Journal {
     /// `(kind, sweep_id)` — `trace.span` has no such index, so a replayed span
     /// duplicates its row. The at-most-one-replayed-record contract therefore
     /// stays exactly as it was.
-    pub fn drain(&self, mut accept: impl FnMut(SpanRecord) -> Result<()>) -> Result<usize> {
+    pub fn drain(&self, accept: impl FnMut(SpanRecord) -> Result<()>) -> Result<usize> {
         let _drain_lock = self.drain_lock()?;
+        self.drain_batch(accept)
+    }
+
+    /// Backfill may quarantine a failed drain while it still owns the batch.
+    /// A competing drainer can never advance the cursor between failure and
+    /// quarantine. A lock timeout only defers this pass. Returns `None` when
+    /// the journal was quarantined.
+    pub(crate) fn drain_or_quarantine(
+        &self,
+        accept: impl FnMut(SpanRecord) -> Result<()>,
+        quarantine_after: std::time::Duration,
+        running_step: impl FnOnce() -> bool,
+    ) -> Result<Option<usize>> {
+        let _drain_lock = self.drain_lock()?;
+        let error = match self.drain_batch(accept) {
+            Ok(n) => return Ok(Some(n)),
+            Err(error) if error.is::<std::fs::TryLockError>() => return Err(error),
+            Err(error) => error,
+        };
+
+        // Even an oversized or empty journal can have a failed batch. Keep
+        // the bytes and the cursor together for the full retry window.
+        let file = self.lock_file()?;
+        if file.metadata()?.modified()?.elapsed().unwrap_or_default() < quarantine_after
+            || running_step()
+        {
+            return Err(error);
+        }
+        self.quarantine()?;
+        log::warn!(
+            "observability: retired stale undrainable trace journal {}: drain rejected its contents",
+            self.path.display()
+        );
+        Ok(None)
+    }
+
+    fn drain_batch(&self, mut accept: impl FnMut(SpanRecord) -> Result<()>) -> Result<usize> {
         let mut file = self.lock()?;
         let cursor_path = self.path.with_extension("cursor");
         let cursor = std::fs::read_to_string(&cursor_path)

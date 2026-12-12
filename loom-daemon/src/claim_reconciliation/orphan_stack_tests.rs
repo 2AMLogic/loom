@@ -250,12 +250,15 @@ struct FakeForge {
     strategy_merge: bool,
     repo_unknown: bool,
     retarget_failures: std::cell::Cell<u32>,
+    fail_next_comment: std::cell::Cell<bool>,
+    fail_next_doctor_label: std::cell::Cell<bool>,
     lease: Option<Option<bool>>,
     lookups: RefCell<Vec<String>>,
     comments: RefCell<BTreeMap<u32, Vec<String>>>,
     added: RefCell<Vec<(u32, String)>>,
     removed: RefCell<Vec<(u32, String)>>,
     retargets: RefCell<Vec<(u32, String)>>,
+    parked: RefCell<Vec<(u32, u32)>>,
 }
 
 impl OrphanForge for FakeForge {
@@ -279,6 +282,10 @@ impl OrphanForge for FakeForge {
     fn repository(&self) -> Option<String> {
         (!self.repo_unknown).then(|| REPO.to_string())
     }
+    fn park_replaced(&self, pr: u32, replacement: u32) -> Result<(), String> {
+        self.parked.borrow_mut().push((pr, replacement));
+        Ok(())
+    }
     fn retarget(&self, pr: u32, base: &str) -> Result<(), String> {
         self.retargets.borrow_mut().push((pr, base.to_string()));
         if self.retarget_failures.get() > 0 {
@@ -288,6 +295,9 @@ impl OrphanForge for FakeForge {
         Ok(())
     }
     fn add_label(&self, pr: u32, label: &str) -> Result<(), String> {
+        if label == CHANGES_REQUESTED && self.fail_next_doctor_label.replace(false) {
+            return Err("HTTP 502".to_string());
+        }
         self.added.borrow_mut().push((pr, label.to_string()));
         Ok(())
     }
@@ -296,6 +306,9 @@ impl OrphanForge for FakeForge {
         Ok(())
     }
     fn comment(&self, pr: u32, body: &str) -> Result<(), String> {
+        if self.fail_next_comment.replace(false) {
+            return Err("HTTP 502".to_string());
+        }
         self.comments
             .borrow_mut()
             .entry(pr)
@@ -892,4 +905,315 @@ fn a_replay_that_drops_a_hand_resolution_is_flagged_and_nothing_is_pushed() {
         "{}",
         posted[0]
     );
+}
+
+#[test]
+fn merge_mode_routes_approved_orphan_to_doctor_and_respects_holds_replacement_and_cap() {
+    let fx = Fixture::new();
+    let a = fx.branch(A, "main", 1, "a.txt", "parent\n");
+    let b = fx.branch(B, A, 2, "b.txt", "child\n");
+    fx.clone_repo();
+
+    // Unheld `loom:pr` stacked child in merge mode: routed to Doctor
+    // (`+loom:merge-conflict`, `+loom:changes-requested`, `-loom:pr`) with a
+    // changes-requested verdict-sha marker so stale-verdict and review-conflict
+    // passes do not undo it.
+    let forge = FakeForge {
+        parents: parents_a(&a),
+        strategy_merge: true,
+        ..FakeForge::default()
+    };
+    let mut approved = open_pr(2, B, &b, A);
+    approved.labels = vec!["loom:pr".to_string()];
+    let stats = reconcile_with(&forge, &fx.repo, "main", &[approved.clone()]);
+    assert_eq!(stats.flagged, 1, "{stats:?}");
+    assert_eq!(
+        *forge.added.borrow(),
+        vec![
+            (2, MERGE_CONFLICT.to_string()),
+            (2, "loom:changes-requested".to_string()),
+        ]
+    );
+    assert_eq!(*forge.removed.borrow(), vec![(2, "loom:pr".to_string())]);
+    let posted = forge.comments.borrow().get(&2).cloned().unwrap_or_default();
+    assert_eq!(posted.len(), 1);
+    assert!(posted[0].starts_with(&flagged_marker(1, &b)));
+    assert!(
+        posted[0].contains(&format!("<!-- loom:verdict-sha sha={b} verdict=changes-requested -->")),
+        "{}",
+        posted[0]
+    );
+
+    // Once on Doctor's queue, a subsequent pass is a no-op.
+    let mut routed = open_pr(2, B, &b, A);
+    routed.labels = vec![
+        "loom:changes-requested".to_string(),
+        MERGE_CONFLICT.to_string(),
+    ];
+    let again = reconcile_with(&forge, &fx.repo, "main", &[routed.clone()]);
+    assert_eq!(again.flagged, 0);
+    assert_eq!(forge.added.borrow().len(), 2);
+    assert_eq!(forge.removed.borrow().len(), 1);
+    assert_eq!(forge.comments.borrow().get(&2).map(Vec::len), Some(1));
+
+    // A PR already flagged before this fix (still carrying `loom:pr` without
+    // `loom:changes-requested`) is repaired onto Doctor's queue on the next pass.
+    let pre_fix = FakeForge {
+        parents: parents_a(&a),
+        strategy_merge: true,
+        ..FakeForge::default()
+    };
+    pre_fix
+        .comments
+        .borrow_mut()
+        .insert(2, vec![flagged_marker(1, &b)]);
+    let stats = reconcile_with(&pre_fix, &fx.repo, "main", &[approved.clone()]);
+    assert_eq!(stats.flagged, 1, "{stats:?}");
+    assert_eq!(
+        *pre_fix.added.borrow(),
+        vec![
+            (2, MERGE_CONFLICT.to_string()),
+            (2, "loom:changes-requested".to_string()),
+        ]
+    );
+    assert_eq!(*pre_fix.removed.borrow(), vec![(2, "loom:pr".to_string())]);
+
+    // Once Doctor posts `replaced by=<R>`, the child is never re-flagged or re-routed.
+    let replaced = FakeForge {
+        parents: parents_a(&a),
+        strategy_merge: true,
+        ..FakeForge::default()
+    };
+    replaced.comments.borrow_mut().insert(
+        2,
+        vec![
+            flagged_marker(1, &b),
+            crate::orphan_replace::replaced_marker(99),
+        ],
+    );
+    let stats = reconcile_with(&replaced, &fx.repo, "main", &[approved.clone()]);
+    assert_eq!(stats.flagged, 0);
+    assert_eq!(*replaced.parked.borrow(), [(2, 99)]);
+    assert!(replaced.added.borrow().is_empty());
+    assert!(replaced.removed.borrow().is_empty());
+
+    // Holds (`loom:blocked`, `loom:operator`, `loom:frozen`) are never touched.
+    for hold in ["loom:blocked", "loom:operator", "loom:frozen"] {
+        let held_forge = FakeForge {
+            parents: parents_a(&a),
+            strategy_merge: true,
+            ..FakeForge::default()
+        };
+        let mut held = open_pr(2, B, &b, A);
+        held.labels = vec!["loom:pr".to_string(), hold.to_string()];
+        let stats = reconcile_with(&held_forge, &fx.repo, "main", &[held]);
+        assert_eq!(stats.flagged, 0, "{hold}");
+        assert!(held_forge.added.borrow().is_empty(), "{hold}");
+        assert!(held_forge.removed.borrow().is_empty(), "{hold}");
+    }
+
+    // A cycle-capped PR is not routed onto Doctor's queue in a loop.
+    let capped = FakeForge {
+        parents: parents_a(&a),
+        strategy_merge: true,
+        ..FakeForge::default()
+    };
+    capped.comments.borrow_mut().insert(
+        2,
+        vec![
+            flagged_marker(1, &b),
+            crate::champion_hold::DOCTOR_CYCLE_CAP_MARKER.to_string(),
+        ],
+    );
+    let stats = reconcile_with(&capped, &fx.repo, "main", &[approved]);
+    assert_eq!(stats.flagged, 0);
+    assert!(capped.added.borrow().is_empty());
+    assert!(capped.removed.borrow().is_empty());
+}
+
+#[test]
+fn merge_mode_publishes_recovery_before_labels_and_retries_partial_writes() {
+    let parent_head = "a".repeat(40);
+    let head = "b".repeat(40);
+    let forge = FakeForge {
+        parents: parents_a(&parent_head),
+        strategy_merge: true,
+        fail_next_comment: std::cell::Cell::new(true),
+        fail_next_doctor_label: std::cell::Cell::new(true),
+        ..FakeForge::default()
+    };
+    let mut child = open_pr(2, B, &head, A);
+    child.labels = vec![APPROVED.to_string()];
+    let reconcile = |child: &RestPull| {
+        reconcile_with(&forge, Path::new("."), "main", std::slice::from_ref(child))
+    };
+
+    assert_eq!(reconcile(&child).flagged, 0);
+    assert!(forge.comments.borrow().is_empty());
+    assert!(forge.added.borrow().is_empty(), "failed comment must leave labels alone");
+    assert!(forge.removed.borrow().is_empty());
+
+    assert_eq!(reconcile(&child).flagged, 0);
+    assert_eq!(*forge.added.borrow(), [(2, MERGE_CONFLICT.to_string())]);
+    assert!(forge.removed.borrow().is_empty());
+    let posted = forge.comments.borrow().get(&2).cloned().unwrap_or_default();
+    assert_eq!(posted.len(), 1);
+    assert!(posted[0].starts_with(&flagged_marker(1, &head)));
+    assert_eq!(
+        super::super::extract_latest_verdict_sha(
+            &posted,
+            super::super::VerdictKind::ChangesRequested
+        ),
+        Some(head)
+    );
+
+    child.labels.push(MERGE_CONFLICT.to_string());
+    assert_eq!(reconcile(&child).flagged, 1);
+    assert_eq!(
+        *forge.added.borrow(),
+        [
+            (2, MERGE_CONFLICT.to_string()),
+            (2, CHANGES_REQUESTED.to_string())
+        ]
+    );
+    assert_eq!(*forge.removed.borrow(), [(2, APPROVED.to_string())]);
+    assert_eq!(forge.comments.borrow().get(&2), Some(&posted));
+}
+
+#[test]
+fn merge_mode_reconciles_the_current_stack_and_head() {
+    let parent_head = "a".repeat(40);
+    let old_head = "b".repeat(40);
+    let new_head = "c".repeat(40);
+    let forge = FakeForge {
+        parents: parents_a(&parent_head),
+        strategy_merge: true,
+        ..FakeForge::default()
+    };
+    forge
+        .comments
+        .borrow_mut()
+        .insert(2, vec![flagged_marker(1, &old_head)]);
+    let mut child = open_pr(2, B, &new_head, C);
+    child.labels = vec![APPROVED.to_string()];
+    let live_parent = open_pr(3, C, &parent_head, "main");
+
+    let stats = reconcile_with(&forge, Path::new("."), "main", &[child.clone(), live_parent]);
+    assert_eq!(stats.orphans, 0);
+    assert!(forge.added.borrow().is_empty());
+
+    child.base_ref = Some(A.to_string());
+    let stats = reconcile_with(&forge, Path::new("."), "main", &[child]);
+    assert_eq!(stats.flagged, 1);
+    let comments = forge.comments.borrow();
+    assert!(comments[&2][1].starts_with(&flagged_marker(1, &new_head)));
+}
+
+#[test]
+fn base_only_retarget_retires_the_route_and_preserves_independent_review() {
+    let head = "b".repeat(40);
+    let parent_head = "a".repeat(40);
+    for (before, after) in [(false, false), (true, false), (false, true)] {
+        let forge = FakeForge {
+            parents: parents_a(&parent_head),
+            strategy_merge: true,
+            ..FakeForge::default()
+        };
+        let mut child = open_pr(2, B, &head, A);
+        let rejection = format!(
+            "Review findings\n{}{} verdict=changes-requested -->",
+            super::super::VERDICT_MARKER_PREFIX,
+            head
+        );
+        if before {
+            child.labels = vec![CHANGES_REQUESTED.into()];
+            forge
+                .comments
+                .borrow_mut()
+                .insert(2, vec![rejection.clone()]);
+        } else {
+            child.labels = vec![APPROVED.into()];
+        }
+        reconcile_with(&forge, Path::new("."), "main", std::slice::from_ref(&child));
+        if after {
+            forge
+                .comments
+                .borrow_mut()
+                .get_mut(&2)
+                .unwrap()
+                .push(rejection);
+        }
+
+        child.labels = vec![MERGE_CONFLICT.into(), CHANGES_REQUESTED.into()];
+        child.base_ref = Some(C.into());
+        forge.added.borrow_mut().clear();
+        forge.removed.borrow_mut().clear();
+        let live_parent = open_pr(3, C, &parent_head, "main");
+        reconcile_with(&forge, Path::new("."), "main", &[child, live_parent]);
+        assert!(forge.removed.borrow().contains(&(2, MERGE_CONFLICT.into())));
+        assert_eq!(
+            forge
+                .removed
+                .borrow()
+                .contains(&(2, CHANGES_REQUESTED.into())),
+            !before && !after
+        );
+        assert_eq!(forge.added.borrow().contains(&(2, REVIEW_REQUESTED.into())), !before && !after);
+        assert!(!already_flagged(&forge.comments.borrow()[&2], 1, &head));
+    }
+}
+
+#[test]
+fn retarget_mid_handoff_cannot_restore_an_unreviewed_approval() {
+    let parent_head = "a".repeat(40);
+    let forge = FakeForge {
+        parents: parents_a(&parent_head),
+        strategy_merge: true,
+        fail_next_doctor_label: std::cell::Cell::new(true),
+        ..FakeForge::default()
+    };
+    let mut child = open_pr(2, B, &"b".repeat(40), A);
+    child.labels = vec![APPROVED.into()];
+    reconcile_with(&forge, Path::new("."), "main", std::slice::from_ref(&child));
+    assert_eq!(*forge.added.borrow(), [(2, MERGE_CONFLICT.into())]);
+    child.labels.push(MERGE_CONFLICT.into());
+    child.base_ref = Some("main".into());
+    reconcile_with(&forge, Path::new("."), "main", &[child]);
+    assert!(forge.added.borrow().contains(&(2, REVIEW_REQUESTED.into())));
+    assert_eq!(*forge.removed.borrow(), [(2, APPROVED.into()), (2, MERGE_CONFLICT.into())]);
+}
+
+#[test]
+fn previously_replaced_child_is_parked_even_after_retarget_to_main() {
+    let forge = FakeForge {
+        strategy_merge: true,
+        ..FakeForge::default()
+    };
+    let mut child = open_pr(2, B, &"b".repeat(40), "main");
+    child.labels = vec![CHANGES_REQUESTED.into(), MERGE_CONFLICT.into()];
+    forge
+        .comments
+        .borrow_mut()
+        .insert(2, vec![crate::orphan_replace::replaced_marker(9)]);
+    reconcile_with(&forge, Path::new("."), "main", &[child]);
+    assert_eq!(*forge.parked.borrow(), [(2, 9)]);
+    assert!(forge.lookups.borrow().is_empty());
+}
+
+#[test]
+fn merge_mode_leaves_an_unlabeled_draft_orphan_off_doctors_queue() {
+    let fx = Fixture::new();
+    let a = fx.branch(A, "main", 1, "a.txt", "parent\n");
+    let b = fx.branch(B, A, 2, "b.txt", "child\n");
+    fx.clone_repo();
+    let forge = FakeForge {
+        parents: parents_a(&a),
+        strategy_merge: true,
+        ..FakeForge::default()
+    };
+    let mut draft = open_pr(2, B, &b, A);
+    draft.draft = true;
+    reconcile_with(&forge, &fx.repo, "main", &[draft]);
+    assert!(forge.added.borrow().is_empty());
+    assert!(forge.comments.borrow().get(&2).is_none_or(Vec::is_empty));
 }
