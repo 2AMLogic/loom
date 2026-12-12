@@ -362,11 +362,21 @@ fn read_state(root: &Path) -> Result<PoolMarks, String> {
 }
 
 fn read_accounts(root: &Path, legacy: LegacyAccounts) -> Result<Accounts, String> {
+    use std::collections::btree_map::Entry;
+
     let mut backoff: Accounts = read_json(&state_path(root))?.unwrap_or_default();
-    for (name, streak) in legacy {
-        // A previous install may have saved the new state before replacing
-        // its combined marks file. The sidecar owns the newer record.
-        backoff.entry(name).or_insert_with(|| streak.into());
+    for (name, old) in legacy {
+        let old = Streak::from(old);
+        match backoff.entry(name) {
+            Entry::Vacant(entry) => {
+                entry.insert(old);
+            }
+            Entry::Occupied(mut entry) => {
+                // Keep the newer streak. Older builds could leave the combined
+                // file in place after writing a sidecar without its cursors.
+                entry.get_mut().merge_replay_positions(old.launches);
+            }
+        }
     }
     Ok(backoff)
 }
@@ -486,6 +496,14 @@ fn install(root: &Path, mut pending: Pending) -> Result<(), String> {
     let mut changed = false;
     for change in pending.changes {
         changed |= change.replace(&mut pool.marks, &pending.account, false);
+    }
+    if let Some(saved) = pool
+        .backoff
+        .remove(&pending.account)
+        .filter(|_| pool.combined_format)
+    {
+        // A journal prepared by an older build can also lack these cursors.
+        pending.streak.merge_replay_positions(saved.launches);
     }
     pool.backoff.insert(pending.account, pending.streak);
     // Save every account's migrated state before dropping the combined file.
@@ -723,6 +741,13 @@ impl HorizonUpdate {
 }
 
 impl Streak {
+    fn merge_replay_positions(&mut self, saved: BTreeMap<String, LaunchLog>) {
+        for (launch, old) in saved {
+            let log = self.launches.entry(launch).or_default();
+            log.replay_from = log.replay_from.max(old.replay_from);
+        }
+    }
+
     fn restore_independent(&mut self, name: &str, marks: &mut Vec<BadMark>) {
         for previous in std::mem::take(&mut self.provisional) {
             if !previous.replace(marks, name, true) {

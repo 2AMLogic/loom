@@ -1140,11 +1140,25 @@ fn zai_migration_preserves_inclusive_legacy_launch_cursor() {
     let tmp = zai_workspace();
     let root = pool_root(tmp.path());
     registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
-    let marks = paths::provider_dir(&root, "zai").join(bad_marks::BAD_MARKS_FILE);
+    let dir = paths::provider_dir(&root, "zai");
+    let marks = dir.join(bad_marks::BAD_MARKS_FILE);
     let legacy = serde_json::json!({
         "marks": [], "backoff": {"alpha": {"failures": 1, "cursors": {"existing-run": 1}}}
     });
     std::fs::write(&marks, legacy.to_string()).unwrap();
+    // The preceding implementation could install a sidecar while leaving the
+    // combined file intact, and its decoder dropped the old launch positions.
+    let old_streak = serde_json::json!({"last_success_ms": 0, "recent": [], "prefix_failures": 1});
+    std::fs::write(
+        dir.join(".bad_accounts.backoff.json"),
+        serde_json::json!({"alpha": &old_streak}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".bad_accounts.backoff.pending.json"),
+        serde_json::json!({"account": "alpha", "streak": old_streak, "changes": []}).to_string(),
+    )
+    .unwrap();
     bad_marks::mark_bad(&root, "zai", "beta", "hold", Some(30)).unwrap();
 
     let refusal = "Error: rate limit reached";
@@ -1167,8 +1181,11 @@ fn zai_migration_rewrites_combined_store_on_success_only() {
     registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
     let dir = paths::provider_dir(&root, "zai");
     let marks = dir.join(bad_marks::BAD_MARKS_FILE);
-    std::fs::write(&marks, r#"{"marks":[],"backoff":{"beta":{"failures":1,"cursors":{}}}}"#)
-        .unwrap();
+    std::fs::write(
+        &marks,
+        r#"{"marks":[],"backoff":{"beta":{"failures":1,"cursors":{"old-run":1}}}}"#,
+    )
+    .unwrap();
     let log = zai_launch("success", "opencode", r#"{"type":"text","part":{"text":"OK"}}"#);
     assert!(ingest_launch_log(tmp.path(), &log, "", Some(0)).is_none());
     let body = std::fs::read_to_string(&marks).unwrap();
@@ -1178,6 +1195,7 @@ fn zai_migration_rewrites_combined_store_on_success_only() {
         serde_json::from_slice(&std::fs::read(dir.join(".bad_accounts.backoff.json")).unwrap())
             .unwrap();
     assert_eq!(state["beta"]["prefix_failures"], 1);
+    assert_eq!(state["beta"]["launches"]["old-run"]["replay_from"], 2);
     assert_eq!(state["alpha"]["recent"][0]["Success"]["success_ms"], T0 * 1000);
     let accounts = registry::list_provider(&root, "zai").unwrap();
     assert!(accounts.iter().all(|account| account.selectable()));
