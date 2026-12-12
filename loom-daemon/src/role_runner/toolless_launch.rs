@@ -52,8 +52,8 @@ const GUARDED_TOOLS: &str = "loom_read/loom_write/loom_edit/loom_bash";
 /// should replace [`RoleTickOutcome::Success`]. `None` means "no opinion" —
 /// report success as before.
 ///
-/// Takes the log *contents* rather than a path so it stays a pure function of
-/// its inputs; [`detect`] is the thin filesystem wrapper the call site uses.
+/// Takes the tick's log contents rather than a path so it stays a pure
+/// function of its inputs and never re-reads the append-only role log.
 pub(super) fn detect_in(
     contents: &str,
     admission: Option<&crate::runtime_admission::ResolvedRuntime>,
@@ -72,23 +72,6 @@ pub(super) fn detect_in(
         return None;
     }
     Some(describe(admission, &outcome))
-}
-
-/// Filesystem wrapper over [`detect_in`]: reads the role's own log file, which
-/// the tick's child wrote its native event stream to (`run_role_with_timeout`
-/// redirects the child's stdout/stderr straight at it). An unreadable log is
-/// "no opinion", never a failure.
-pub(super) fn detect(
-    log_path: &Path,
-    admission: Option<&crate::runtime_admission::ResolvedRuntime>,
-    tick_anchor: &str,
-) -> Option<String> {
-    // Cheap pre-check before reading a potentially large role log: a
-    // non-native tick can never produce this verdict.
-    if !admission.is_some_and(|a| crate::worker_spawn::is_native(&a.runtime)) {
-        return None;
-    }
-    detect_in(&read_role_log(log_path), admission, tick_anchor)
 }
 
 fn describe(

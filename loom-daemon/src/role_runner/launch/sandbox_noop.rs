@@ -55,9 +55,7 @@
 //! sandbox registry lock with no exec echoed, and they must not clear a hold a
 //! real no-op armed.
 
-use super::super::read_role_log;
 use crate::tokens_pool::TerminalClassification;
-use std::path::Path;
 
 /// Leading text of every no-op failure detail, so the daemon log, the
 /// `role_tick.outcome` record and `fleet-check` can count these ticks
@@ -82,8 +80,8 @@ pub(super) enum Verdict {
     NoOpinion,
 }
 
-/// Pure core of [`detect`]: classify `contents` (the whole role log) for the
-/// tick whose header carries `tick_anchor`.
+/// Pure classifier: inspect `contents` (this tick's appended slice of the role
+/// log) for the tick whose header carries `tick_anchor`.
 pub(super) fn verdict_in(contents: &str, runtime: &str, tick_anchor: &str) -> Verdict {
     if runtime != "codex" || tick_anchor.is_empty() {
         return Verdict::NoOpinion;
@@ -131,23 +129,6 @@ fn describe(runtime: &str, shape: &str) -> String {
          call, so nothing ran ({shape}) — reported as a failed tick, not a success; {runtime} \
          is passed over by the preference walk until the hold ages out (#10003, cause #9979)"
     )
-}
-
-/// Filesystem wrapper over [`verdict_in`] for a just-exited-0 tick. An
-/// unreadable log is no opinion, never a failure.
-pub(super) fn detect(
-    log_path: &Path,
-    admission: Option<&crate::runtime_admission::ResolvedRuntime>,
-    tick_anchor: &str,
-) -> Verdict {
-    let Some(admission) = admission else {
-        return Verdict::NoOpinion;
-    };
-    // Cheap pre-check before reading a potentially large role log.
-    if admission.runtime != "codex" {
-        return Verdict::NoOpinion;
-    }
-    verdict_in(&read_role_log(log_path), &admission.runtime, tick_anchor)
 }
 
 /// Apply a verdict's side effect on the host-wide sandbox hold and return the

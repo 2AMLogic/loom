@@ -1,6 +1,7 @@
 //! Launch-boundary regression coverage for runtime-dependent model defaults.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::sweep_registry::step_spawn::StepSpawnRequest;
 use crate::sweep_registry::test_support::*;
 use crate::sweep_registry::{DispatchModel, SweepRegistry};
 use crate::types::SweepKind;
@@ -386,11 +387,11 @@ fn step_launch(
 > {
     let (registry, _, _, _ws) = fixture(root, config);
     let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
-    let kind = SweepKind::Step { item: 8715, role };
+    let request = StepSpawnRequest::new(8715, role);
     // The hermetic fixture skips admission; a draw only exists with it.
     let mut step_config = registry.config.clone();
     step_config.skip_label_flip = false;
-    SweepRegistry::resolve_step_launch(&step_config, role, &kind, None)
+    SweepRegistry::resolve_step_launch(&step_config, &request, None)
 }
 
 fn draw_config(model_config: &str, draw: Value) -> Value {
@@ -974,8 +975,7 @@ fn judge_pool_recovery(runtime: &str) {
         role: request.role,
     };
     let reg = registry.lock().unwrap();
-    let launch =
-        SweepRegistry::resolve_step_launch(&reg.config, request.role, &kind, None).unwrap();
+    let launch = SweepRegistry::resolve_step_launch(&reg.config, &request, None).unwrap();
     let admitted = launch.admission.admitted.as_ref().unwrap();
     assert_eq!(admitted.runtime, runtime);
     let stamp = admitted.preference.as_ref().unwrap();
@@ -1043,16 +1043,8 @@ fn escalated_builder_launch(
     let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
     let mut step_config = registry.config.clone();
     step_config.skip_label_flip = false;
-    let kind = SweepKind::Step {
-        item: 8715,
-        role: crate::step_role::StepRole::Builder,
-    };
-    SweepRegistry::resolve_step_launch(
-        &step_config,
-        crate::step_role::StepRole::Builder,
-        &kind,
-        escalation,
-    )
+    let request = StepSpawnRequest::new(8715, crate::step_role::StepRole::Builder);
+    SweepRegistry::resolve_step_launch(&step_config, &request, escalation)
 }
 
 /// An issue whose last two Builder attempts failed on the GLM route draws on

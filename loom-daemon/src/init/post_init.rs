@@ -1358,7 +1358,6 @@ mod tests {
         };
 
         let writers = [
-            crate::ci_telemetry::state_dir(root).join("seen.jsonl"),
             crate::fleet_captain::shell_arm_registry_path(root),
             // A subsystem added after this test: must need no registration.
             root.join(".loom/state/some-future-subsystem/ledger.jsonl"),

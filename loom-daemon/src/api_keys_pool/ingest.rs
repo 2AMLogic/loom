@@ -114,6 +114,23 @@ pub struct LaunchRecord {
     pub account: Option<String>,
     /// The resolved model, used to scope a mark to one model class.
     pub model: Option<String>,
+    /// `credentialPool` — which pool the account was selected from
+    /// ([`super::fleet::ORIGIN_SHARED`] / [`super::fleet::ORIGIN_WORKSPACE`]).
+    /// `None` on a record written before the field existed (#16597).
+    pub pool_origin: Option<String>,
+}
+
+impl LaunchRecord {
+    /// The pool this launch's account came from (#16597): the one its record
+    /// names, never whichever pool holds the name today.
+    fn site(&self, workspace: &Path) -> Result<super::fleet::Site, String> {
+        super::fleet::Site::for_origin(
+            workspace,
+            self.provider.as_deref().unwrap_or_default(),
+            self.account.as_deref().unwrap_or_default(),
+            self.pool_origin.as_deref(),
+        )
+    }
 }
 
 impl LaunchRecord {
@@ -234,6 +251,7 @@ fn credential_fields(body: &str) -> Option<LaunchRecord> {
         provider: string("credentialProvider"),
         account: string("credentialAccount"),
         model: string("model"),
+        pool_origin: string("credentialPool"),
     })
 }
 
@@ -285,8 +303,8 @@ fn classify_launch_with_evidence<'a>(
 ///
 /// `workspace` is the workspace whose effective pool the launch selected from
 /// — the same path `select_api_key` was given, resolved here through
-/// [`super::paths::resolve_provider_root`] so the mark lands in the pool the
-/// spawn actually used (per-repo pool first, then the shared machine pool).
+/// [`super::fleet::Site::resolve`] so the mark lands in the pool the spawn
+/// actually used (per-repo pool first, then the shared machine pool).
 ///
 /// Errors are swallowed into `mark: None` rather than propagated: this runs on
 /// a reaper/role-tick path where nothing can usefully react, and a failed
@@ -307,6 +325,13 @@ pub fn ingest_launch_log(
 /// instant, so the exit-time pass over the same launch asks for the deadline
 /// the watcher already wrote rather than one pushed out by the run's exit
 /// latency. `None` anchors on now.
+///
+/// A proxied launch's own refusal outranks both (#16597): when its egress
+/// proxy bad-marked, the usage marker it wrote at launch end carries the
+/// instant the provider answered, and that is the instant used — exact where
+/// the watcher's is a tick late and `None` is the exit time. The mark is then
+/// ordered against the release of its scope by when the failure really
+/// happened, so a success the proxy saw after it is not undone by this pass.
 #[must_use]
 pub fn ingest_launch_log_since(
     workspace: &Path,
@@ -317,21 +342,157 @@ pub fn ingest_launch_log_since(
 ) -> Option<LaunchFeedback> {
     let (record, classification, provider_text, output) =
         classify_launch_with_evidence(contents, anchor, exit_code)?;
-    let evidence_at = evidence_at.unwrap_or_else(bad_marks::epoch_now);
+    let evidence_at = proxy_observed_at(output).or(evidence_at);
+    // `classify_launch_with_evidence` returned a pool-selected record, which
+    // always names its provider and account.
+    let provider = record.provider.clone()?;
+    let account = record.account.clone()?;
+    // Guard 4 reads no pool, so it is answered before the pool is.
+    if let Some(feedback) = credential_fault(&record, classification, &provider_text) {
+        return Some(feedback);
+    }
+    match record.site(workspace) {
+        Ok(site) => {
+            ingest_classified(&site, record, classification, &provider_text, output, evidence_at)
+        }
+        Err(error) => Some(unmarked(
+            &provider,
+            &account,
+            mark_scope(&record, classification, &provider_text),
+            classification,
+            format!(
+                "api-keys pool: could not bad-mark {provider}/{account} ({}) as {}: {error}",
+                scope_text(mark_scope(&record, classification, &provider_text).as_deref()),
+                classification.label()
+            ),
+        )),
+    }
+}
+
+/// [`ingest_launch_log_since`] over an already-resolved [`super::fleet::Site`].
+#[must_use]
+pub fn ingest_launch_log_in(
+    site: &super::fleet::Site,
+    contents: &str,
+    anchor: &str,
+    exit_code: Option<i32>,
+    evidence_at: Option<u64>,
+) -> Option<LaunchFeedback> {
+    let (record, classification, provider_text, output) =
+        classify_launch_with_evidence(contents, anchor, exit_code)?;
+    let evidence_at = proxy_observed_at(output).or(evidence_at);
+    ingest_classified(site, record, classification, &provider_text, output, evidence_at)
+}
+
+/// [`ingest_launch_log_since`] once the log is classified.
+fn ingest_classified(
+    site: &super::fleet::Site,
+    record: LaunchRecord,
+    classification: Classification,
+    provider_text: &str,
+    output: &str,
+    evidence_at: Option<u64>,
+) -> Option<LaunchFeedback> {
     // Only OpenCode's stream has the event shapes the ordered scan understands.
     let terminal_rate_limit = classification == Classification::RateLimited
         && record.runtime.as_deref() == Some("opencode")
         && rate_limit_is_terminal(output);
-    let mut feedback = apply_mark_at(
-        workspace,
+    let mut feedback = apply_mark_in(
+        site,
         record,
         classification,
-        &provider_text,
+        provider_text,
         "the launch log",
-        evidence_at,
+        evidence_at.unwrap_or_else(bad_marks::epoch_now),
     )?;
     feedback.terminal_rate_limit = terminal_rate_limit;
     Some(feedback)
+}
+
+/// When this launch's own egress proxy saw the provider refuse a request
+/// (#16597): the `bad_marked_at` of the usage marker the proxy writes into
+/// the launch log when the launch ends. `None` when the launch was not
+/// proxied, or its proxy marked nothing.
+#[must_use]
+fn proxy_observed_at(output: &str) -> Option<u64> {
+    let marker = output.lines().rev().find(|line| {
+        line.starts_with(crate::worker_spawn::egress_proxy::registry::USAGE_MARKER_PREFIX)
+    })?;
+    marker
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("bad_marked_at="))
+        .and_then(|at| at.parse().ok())
+        .filter(|at| *at > 0)
+}
+
+/// The class a signal for `record` is scoped to: #15572's decision, that a
+/// weekly/monthly exhaustion belongs to the account whatever class this launch
+/// ran, and everything else keeps the launch's class. The egress proxy makes
+/// the same call.
+fn mark_scope(
+    record: &LaunchRecord,
+    classification: Classification,
+    provider_text: &str,
+) -> Option<String> {
+    let launch_class = record
+        .model
+        .as_deref()
+        .and_then(bad_marks::normalize_model_class);
+    mark_scope_class(classification, provider_text, launch_class.as_deref()).map(str::to_string)
+}
+
+/// A mark scope as an operator reads it: `model class glm-5.3-flash`, or
+/// `account-wide`.
+fn scope_text(model_class: Option<&str>) -> String {
+    model_class.map_or_else(|| "account-wide".to_string(), |class| format!("model class {class}"))
+}
+
+/// Guard 4 from the module docs, ahead of any pool read: a credential or
+/// configuration fault is reported and **never** marked, whether or not the
+/// pool can be read. `None` when `classification` is a quota signal.
+#[must_use]
+fn credential_fault(
+    record: &LaunchRecord,
+    classification: Classification,
+    provider_text: &str,
+) -> Option<LaunchFeedback> {
+    if classification.marks_bad() {
+        return None;
+    }
+    let provider = record.provider.as_deref()?;
+    let account = record.account.as_deref()?;
+    Some(unmarked(
+        provider,
+        account,
+        mark_scope(record, classification, provider_text),
+        classification,
+        format!(
+            "api-keys pool: {provider}/{account} reported a {} — NOT bad-marked (a \
+             credential/configuration fault is not an exhaustion signal; check the provider key \
+             and the launch flags, e.g. #8438's missing --standalone)",
+            classification.label()
+        ),
+    ))
+}
+
+/// A feedback that marks nothing: the classification is still reported, so the
+/// caller can log why.
+fn unmarked(
+    provider: &str,
+    account: &str,
+    model_class: Option<String>,
+    classification: Classification,
+    detail: String,
+) -> LaunchFeedback {
+    LaunchFeedback {
+        detail,
+        provider: provider.to_string(),
+        account: account.to_string(),
+        model_class,
+        classification,
+        terminal_rate_limit: false,
+        mark: None,
+    }
 }
 
 /// Record the bad mark `classification` implies for a pool-selected
@@ -360,6 +521,9 @@ pub fn apply_mark(
 /// later resolves the same deadline (covered, not rewritten) while stronger
 /// evidence still escalates it. A deadline already in the past writes
 /// nothing: replaying lapsed evidence never opens a fresh hold.
+///
+/// `evidence_at` is also the instant the mark is ordered by against a later
+/// release of its scope (#16597, [`apply_mark_in`]).
 #[must_use]
 pub fn apply_mark_at(
     workspace: &Path,
@@ -369,81 +533,77 @@ pub fn apply_mark_at(
     origin: &str,
     evidence_at: u64,
 ) -> Option<LaunchFeedback> {
-    let provider = record.provider?;
-    let account = record.account?;
-    let launch_class = record
-        .model
-        .as_deref()
-        .and_then(bad_marks::normalize_model_class);
-    // #15572: a weekly/monthly exhaustion belongs to the account, so it is
-    // marked account-wide whatever class this launch ran; everything else
-    // keeps the launch's class. Same decision as the egress proxy's.
-    let model_class = mark_scope_class(classification, provider_text, launch_class.as_deref())
-        .map(str::to_string);
-    let scope = model_class
-        .as_deref()
-        .map_or_else(|| "account-wide".to_string(), |class| format!("model class {class}"));
-
-    // Guard 4: a credential/config failure gets no exhaustion horizon.
-    if !classification.marks_bad() {
-        return Some(LaunchFeedback {
-            detail: format!(
-                "api-keys pool: {provider}/{account} reported a {} — NOT bad-marked (a \
-                 credential/configuration fault is not an exhaustion signal; check the \
-                 provider key and the launch flags, e.g. #8438's missing --standalone)",
+    // The record names its provider and account: `classify_launch_with_evidence`
+    // and the in-run watcher only hand over pool-selected records.
+    let provider = record.provider.clone()?;
+    let account = record.account.clone()?;
+    if let Some(feedback) = credential_fault(&record, classification, provider_text) {
+        return Some(feedback);
+    }
+    match record.site(workspace) {
+        Ok(site) => {
+            apply_mark_in(&site, record, classification, provider_text, origin, evidence_at)
+        }
+        Err(error) => Some(unmarked(
+            &provider,
+            &account,
+            mark_scope(&record, classification, provider_text),
+            classification,
+            format!(
+                "api-keys pool: could not bad-mark {provider}/{account} ({}) as {}: {error}",
+                scope_text(mark_scope(&record, classification, provider_text).as_deref()),
                 classification.label()
             ),
-            provider,
-            account,
-            model_class,
-            classification,
-            terminal_rate_limit: false,
-            mark: None,
-        });
+        )),
     }
+}
 
-    let root = match super::paths::resolve_provider_root(workspace, &provider)
-        .map_err(|e| e.to_string())
-    {
-        Ok(root) => root,
-        Err(error) => {
-            return Some(LaunchFeedback {
-                detail: format!(
-                    "api-keys pool: could not bad-mark {provider}/{account} ({scope}) as {}: {error}",
-                    classification.label()
-                ),
-                provider,
-                account,
-                model_class,
-                classification,
-                terminal_rate_limit: false,
-                mark: None,
-            });
-        }
-    };
-    let window = reset::configured_window(
-        &root,
-        &provider,
-        &account,
-        &super::limits::ConfiguredLimits::from_workspace(workspace),
-    );
+/// [`apply_mark_at`] over an already-resolved [`super::fleet::Site`].
+///
+/// What this does with the evidence, in order: apply guard 4 (a credential
+/// fault is never an exhaustion signal), resolve the deadline, write the mark
+/// unless an active one already covers it or the scope has been released
+/// since the evidence was seen (#16597), and — for a fleet-shared pool — tell
+/// the captain, so the next host skips the key without a failed launch of its
+/// own. The publication is handed off ([`super::fleet::Delivery::Detached`]):
+/// this runs on the daemon's reaper and role ticks, which must not wait on the
+/// captain, and the mark is this host's whether or not the captain hears of it.
+#[must_use]
+pub fn apply_mark_in(
+    site: &super::fleet::Site,
+    record: LaunchRecord,
+    classification: Classification,
+    provider_text: &str,
+    origin: &str,
+    evidence_at: u64,
+) -> Option<LaunchFeedback> {
+    // Guard 4: a credential/config failure gets no exhaustion horizon.
+    if let Some(feedback) = credential_fault(&record, classification, provider_text) {
+        return Some(feedback);
+    }
+    let model_class = mark_scope(&record, classification, provider_text);
+    let scope = scope_text(model_class.as_deref());
+    let provider = record.provider?;
+    let account = record.account?;
+
+    let root = &site.root;
+    let configured = super::limits::ConfiguredLimits::from_workspace(&site.workspace);
+    let window = reset::configured_window(root, &provider, &account, &configured);
     let (cooldown, source) =
         reset::resolve_cooldown(classification, provider_text, evidence_at, window)?;
     let resets_at = evidence_at.saturating_add(cooldown);
     if resets_at <= bad_marks::epoch_now() {
-        return Some(LaunchFeedback {
-            detail: format!(
+        return Some(unmarked(
+            &provider,
+            &account,
+            model_class,
+            classification,
+            format!(
                 "api-keys pool: {provider}/{account} ({scope}) {} evidence from {origin} implies \
                  a hold that already lapsed — NOT re-marked",
                 classification.label()
             ),
-            provider,
-            account,
-            model_class,
-            classification,
-            terminal_rate_limit: false,
-            mark: None,
-        });
+        ));
     }
     let reason =
         format!("{} (classified from {origin}; {})", classification.label(), source.label());
@@ -458,14 +618,15 @@ pub fn apply_mark_at(
     // weaker late signal never shortens a stronger mark. The check and the
     // write share one lock, on the proxied and unproxied paths alike.
     let marked = bad_marks::escalate_bad_until_for_class(
-        &root,
+        root,
         &provider,
         &account,
         &reason,
         resets_at,
         model_class.as_deref(),
+        evidence_at,
     );
-    let (detail, mark) = match marked {
+    let (detail, mark) = match &marked {
         Ok(bad_marks::MarkWrite::Written(mark)) => (
             format!(
                 "api-keys pool: bad-marked {provider}/{account} ({scope}) as {} for {cooldown}s \
@@ -473,7 +634,7 @@ pub fn apply_mark_at(
                 classification.label(),
                 source.label()
             ),
-            Some(mark),
+            Some(mark.clone()),
         ),
         Ok(bad_marks::MarkWrite::AlreadyCovered(existing)) => (
             format!(
@@ -483,7 +644,17 @@ pub fn apply_mark_at(
                 existing.reason,
                 classification.label()
             ),
-            Some(existing),
+            Some(existing.clone()),
+        ),
+        Ok(bad_marks::MarkWrite::Superseded(release)) => (
+            format!(
+                "api-keys pool: {provider}/{account} ({scope}) {} evidence from {origin} was \
+                 seen at {evidence_at}, before this host released the key at {} — NOT \
+                 re-marked (#16597)",
+                classification.label(),
+                release.released_at
+            ),
+            None,
         ),
         Err(error) => (
             format!(
@@ -493,14 +664,25 @@ pub fn apply_mark_at(
             None,
         ),
     };
+    // #16597: a mark this host has just written is news for the fleet; one an
+    // active mark already covered was news when that mark was written.
+    if let Ok(bad_marks::MarkWrite::Written(written)) = &marked {
+        super::fleet::publish_mark(
+            site,
+            &provider,
+            written,
+            classification,
+            super::fleet::Delivery::Detached,
+        );
+    }
     Some(LaunchFeedback {
+        detail,
         provider,
         account,
         model_class,
         classification,
         terminal_rate_limit: false,
         mark,
-        detail,
     })
 }
 

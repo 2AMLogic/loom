@@ -104,7 +104,7 @@ pub fn account_state(account: &ApiKeyAccount) -> &'static str {
     match account.ineligible {
         None => STATE_SELECTABLE,
         Some(Ineligible::Disabled) => STATE_DISABLED,
-        Some(Ineligible::Exhausted) => STATE_EXHAUSTED,
+        Some(Ineligible::Exhausted | Ineligible::FleetHeld) => STATE_EXHAUSTED,
         Some(Ineligible::Malformed) => STATE_UNUSABLE,
         Some(Ineligible::AtCapacity) => STATE_AT_CAPACITY,
         Some(Ineligible::Unverifiable) => STATE_WITHHELD,

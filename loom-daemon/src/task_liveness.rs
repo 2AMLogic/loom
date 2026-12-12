@@ -43,8 +43,6 @@ pub const GRACE: Duration = Duration::from_secs(60);
 
 /// Task name of the self-update loop (`auto_update`).
 pub const AUTO_UPDATE: &str = "auto_update";
-/// Task name of the CI telemetry poller (#12793).
-pub const CI_TELEMETRY: &str = "ci_telemetry";
 /// Task name of the Codex session-container watch (#10600): its snapshot is
 /// what dispatch selection and `loom-daemon status` read.
 pub const CODEX_SESSION_WATCH: &str = "codex_session_watch";
@@ -52,6 +50,10 @@ pub const CODEX_SESSION_WATCH: &str = "codex_session_watch";
 pub const GITHUB_APP_REFRESH: &str = "github_app_refresh";
 /// Prefix of the per-role role-runner loops: `role_runner.<role>`.
 pub const ROLE_RUNNER_PREFIX: &str = "role_runner.";
+/// Task name of the work-finder dispatch loop (#17310). Its supervisor
+/// registers it at every (re)spawn and marks it dead when the loop's task
+/// panics; the loop beats at the start of every tick.
+pub const WORK_FINDER: &str = "work_finder";
 
 /// Two intervals plus [`GRACE`].
 #[must_use]

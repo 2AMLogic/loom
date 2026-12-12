@@ -898,6 +898,78 @@ mod held_at_head {
         HashMap::from([(5, v.to_string())])
     }
 
+    #[test]
+    fn protected_wait_reaches_champion_at_the_recorded_head() {
+        use crate::champion_hold::{
+            ratification, CRITICAL_FILE_HOLD_MARKER, MERGE_RISK_HOLD_MARKER,
+        };
+        use step_item::TrustedComments;
+        for (notice, state, expected) in [
+            (MERGE_RISK_HOLD_MARKER, "waiting", true),
+            (CRITICAL_FILE_HOLD_MARKER, "waiting", true),
+            (MERGE_RISK_HOLD_MARKER, "legacy", true),
+            (MERGE_RISK_HOLD_MARKER, "operator", false),
+            (CRITICAL_FILE_HOLD_MARKER, "independent", false),
+            // A ratification hold is not a protected hold: the protected `waiting`
+            // state does not apply, and main's review-coverage rule decides. This
+            // bare notice covers no review, so the hold is re-evaluated (#17167).
+            (ratification::HOLD_MARKER, "waiting", true),
+        ] {
+            let mut note = format!("{notice}\n<!-- champion:hold-state head={HEAD} -->");
+            if state != "legacy" {
+                note.push_str(&format!(
+                    "\n<!-- champion:protected-merge state={state} head={HEAD} -->"
+                ));
+            }
+            let policy = crate::comment_trust::TrustPolicy::new(
+                crate::forge_identity::FleetLogins::of(&crate::forge_identity::Roster::default()),
+                None,
+                vec![],
+            );
+            // Both reviews predate the hold. No later verdict acts as a release signal.
+            let record = |id: u64, body: String| {
+                serde_json::json!({"id":id, "body":body,
+                "user":{"login":"loom-fleet-dispatch[bot]","type":"Bot"}, "author_association":"MEMBER"})
+            };
+            let mut records = vec![];
+            for (id, runtime) in [(1, "claude"), (3, "codex")] {
+                let session = format!("step-judge-5-{id}");
+                records.push(record(id, format!("<!-- loom:pr-lease-released role=judge host=h sweep={session} step=judge runtime={runtime} -->")));
+                records.push(record(id+1, format!("<!-- loom:verdict-runtime runtime={runtime} session={session} -->\n<!-- loom:verdict-sha sha={HEAD} verdict=approved -->")));
+            }
+            records.push(record(5, note));
+            let comments = TrustedComments::filtered(&policy, records);
+            let rows = [row(5, &["loom:pr", "loom:blocked"], "", true)];
+            let pulls = vec![pull_from_row(
+                &rows[0],
+                PullMarkers::from_trusted(&comments, "example-org/tool-repo", 5),
+            )];
+            let suppressed = suppressed_hold_heads(&pulls);
+            let inputs = build_inputs(
+                &rows,
+                pulls,
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            );
+            let mut items = step_item::classify(&inputs);
+            second_review_at_head(&mut items, &map(HEAD));
+            hold_at_recorded_head(
+                &mut items,
+                &map(HEAD),
+                &suppressed,
+                &HashMap::new(),
+                None,
+                &HashSet::new(),
+            );
+            assert_eq!(
+                items[0].step() == Some(Step::ChampionHoldReevaluate),
+                expected,
+                "{notice} / {state}"
+            );
+        }
+    }
+
     /// #16709: the second-review Judge step stands only at the approved head.
     #[test]
     fn a_second_review_stands_only_at_the_approved_head() {
@@ -1970,4 +2042,104 @@ mod judge_inputs {
             }
         }
     }
+}
+
+#[test]
+fn needs_pull_markers_covers_blocked_prs_and_stacked_conflict_repairs() {
+    let repair = row(17308, &["loom:changes-requested", "loom:merge-conflict"], "", true);
+    let stacked = RestPull {
+        base_ref: Some("feature/issue-17287".to_string()),
+        labels: repair.labels.clone(),
+        ..RestPull::default()
+    };
+    let main = RestPull {
+        base_ref: Some("main".to_string()),
+        ..stacked.clone()
+    };
+    assert!(needs_pull_markers(&repair, Some(&stacked)));
+    assert!(needs_pull_markers(&repair, None), "the base was not read");
+    assert!(!needs_pull_markers(&repair, Some(&main)));
+
+    let approved = RestPull {
+        labels: vec!["loom:pr".to_string()],
+        ..stacked.clone()
+    };
+    assert!(!needs_pull_markers(&repair, Some(&approved)));
+
+    for hold in ["loom:operator", "loom:frozen"] {
+        let mut held = stacked.clone();
+        held.labels.push(hold.to_string());
+        assert!(!needs_pull_markers(&repair, Some(&held)), "{hold}");
+    }
+
+    let blocked = row(17311, &["loom:pr", "loom:blocked"], "", true);
+    assert!(needs_pull_markers(&blocked, None));
+    assert!(!needs_pull_markers(&row(17312, &["loom:blocked"], "", false), None));
+}
+
+#[test]
+fn an_open_replaced_orphan_is_skipped_on_budget_exhaustion_and_read_failure() {
+    let slug = "o/replaced-orphan-budget";
+    let original = 17308;
+    let mut rows: Vec<_> = (1..=u32::try_from(MAX_MARKER_READS).unwrap())
+        .map(|pr| row(pr, &["loom:blocked"], "", true))
+        .collect();
+    let mut orphan = row(original, &["loom:changes-requested", "loom:merge-conflict"], "", true);
+    orphan.comments = 2;
+    let pull = RestPull {
+        number: original,
+        state: "open".to_string(),
+        labels: orphan.labels.clone(),
+        base_ref: Some("feature/issue-17287".to_string()),
+        ..RestPull::default()
+    };
+    rows.push(orphan);
+    let full = HashMap::from([(original, pull.clone())]);
+    let policy = crate::comment_trust::TrustPolicy::default();
+    let verdict = |markers: HashMap<u32, PullMarkers>| {
+        let pr = PullInput::from_rest(
+            &pull,
+            slug,
+            &policy,
+            false,
+            markers.get(&original).cloned().unwrap_or_default(),
+        );
+        step_item::classify(&build_inputs(
+            &rows,
+            vec![pr],
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        ))
+        .into_iter()
+        .find(|item| item.pr == Some(original))
+        .unwrap()
+        .verdict
+    };
+
+    let (markers, reads) = pull_markers(slug, &rows, &full, 0, |pr| {
+        assert_ne!(pr, original, "the original is beyond the first tick's budget");
+        Some(TrustedComments::filtered(&policy, Vec::new()))
+    });
+    assert_eq!(reads, MAX_MARKER_READS as u64);
+    assert_eq!(verdict(markers), Verdict::Pass(PassReason::OrphanStackMarkersUnknown));
+
+    let (markers, reads) = pull_markers(slug, &rows, &full, 0, |pr| {
+        assert_eq!(pr, original, "the first eight threads are cached");
+        None
+    });
+    assert_eq!(reads, 1);
+    assert_eq!(verdict(markers), Verdict::Pass(PassReason::OrphanStackMarkersUnknown));
+
+    let (markers, reads) = pull_markers(slug, &rows, &full, 0, |pr| {
+        assert_eq!(pr, original, "a failed read was not cached");
+        let replacement = serde_json::json!({
+            "body": crate::orphan_replace::replaced_marker(17500),
+            "user": {"login": "maintainer"},
+            "author_association": "MEMBER",
+        });
+        Some(TrustedComments::filtered(&policy, vec![replacement]))
+    });
+    assert_eq!(reads, 1);
+    assert_eq!(verdict(markers), Verdict::Pass(PassReason::Stacked));
 }

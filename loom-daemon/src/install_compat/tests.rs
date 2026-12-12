@@ -290,6 +290,19 @@ fn requires_daemon_covers_the_ratification_handoff() {
 }
 
 #[test]
+fn strict_base_install_requires_a_newer_daemon_than_0_20_121() {
+    // main at fd239a566 already built as 0.20.121 and still held a BEHIND
+    // branch without updating it. The installed Judge and Champion rely on that update.
+    let installed = meta(Some(REQUIRES_DAEMON), Some(REQUIRES_DAEMON));
+    let old_executor = DaemonCompat {
+        running: v("0.20.121"),
+        supports_installed: v(SUPPORTS_INSTALLED),
+        floor: None,
+    };
+    assert_eq!(classify(&installed, &old_executor), Compat::NeedsNewerDaemon);
+}
+
+#[test]
 fn requires_daemon_line_keeps_the_shape_the_installer_reads() {
     // scripts/install/loom-source-path.sh reads this line with sed.
     let line = format!("\npub const REQUIRES_DAEMON: &str = \"{REQUIRES_DAEMON}\";\n");

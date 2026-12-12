@@ -75,6 +75,41 @@ fn classifies_per_repo_from_the_worklist() {
 }
 
 #[test]
+fn stacked_conflicts_are_offered_until_the_original_is_parked() {
+    let repair = ["loom:changes-requested", "loom:merge-conflict"];
+    let rows: Vec<_> = [
+        (1, repair.as_slice()),
+        (2, &["loom:blocked"]),
+        (3, &["loom:pr"]),
+    ]
+    .into_iter()
+    .map(|(number, labels)| RestIssue {
+        is_pull_request: true,
+        ..row(number, labels, T1)
+    })
+    .collect();
+    let pulls = rows
+        .iter()
+        .map(|r| RestPull {
+            number: r.number,
+            state: "open".into(),
+            labels: r.labels.clone(),
+            base_ref: Some("feature/issue-42".into()),
+            head_ref: Some(format!("feature/issue-{}", r.number + 100)),
+            head_repo: Some(REPO.into()),
+            ..RestPull::default()
+        })
+        .collect();
+    let snapshot = RepoSnapshot {
+        pulls: Some(pulls),
+        ..snapshot(REPO, rows)
+    };
+    let entries = classify_repo(&snapshot);
+    assert_eq!(entries.len(), 1);
+    assert_eq!((entries[0].item, entries[0].step), (1, StepRole::Doctor));
+}
+
+#[test]
 fn a_held_item_is_not_queued() {
     let mut q = Queue::new(Duration::from_secs(600));
     q.refresh_all(
