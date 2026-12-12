@@ -241,9 +241,10 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
         "TrustPolicy::for_root(&forge.root)",
     ),
     ("stale_blocked/batch.rs", "parse_closing_refs", ""),
-    // #17347: `issue_comments` is the raw reader; `trusted_comment_bodies` filters it.
+    // #17347: the premise check and park renewal share the filtered records.
     ("operator_decision/cli.rs", "issue_comments", ""),
-    ("operator_decision/cli.rs", "trusted_comment_bodies", "policy.filter("),
+    ("operator_decision/cli.rs", "trusted_comment_bodies", "self.trusted_comments("),
+    ("operator_decision/cli.rs", "trusted_comments", "policy.filter("),
     // A write (posts the resolution comment), not a control read.
     ("operator_decision/cli.rs", "post_comment", ""),
     // #14938: Gitea claim-probe lease reader; every marker row must pass the
