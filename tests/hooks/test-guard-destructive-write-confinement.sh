@@ -4460,6 +4460,84 @@ assert_allow_in_worktree "write-confinement (#16923 review 3): quoted numeric de
 cat > \"\$OUT\"
 1" "$WT_LINKED_DIR"
 
+# #16923: assignments retained by the calling shell. Keep the target constant
+# so each pair differs only in how (or whether) OUT reaches the write.
+_write16923='printf ready > "$OUT/build.log"'
+for _decl16923 in 'export OUT' 'readonly OUT' 'builtin export -- OUT' 'declare -x OUT'; do
+    assert_allow_in_worktree "write-confinement (#16923): $_decl16923 retains its named prefix" \
+        "OUT=/tmp $_decl16923; $_write16923" "$WT_LINKED_DIR"
+done
+assert_deny_in_worktree "write-confinement (#16923): exporting a different name leaves the prefix temporary" \
+    "OUT=/tmp export OTHER; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): an unrelated export keeps the known parent value" \
+    "OUT=/tmp; OUT=/elsewhere export OTHER; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a dynamic export operand invalidates a conflicting parent value" \
+    "OUT=/tmp; OUT=/elsewhere export \"\$name\"; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): conflicting retained values use the normal ambiguous-binding rule" \
+    "OUT=/tmp; OUT=/elsewhere export OUT; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a function named export cannot establish the builtin binding" \
+    "export() { :; }; OUT=/tmp export OUT; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): the export value operand sets the final binding" \
+    "OUT=/unused export OUT=/tmp; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): the export command opens redirects before retaining its prefix" \
+    'OUT=/tmp export OUT > "$OUT/build.log"' "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): lastpipe retains a foreground final assignment" \
+    "shopt -s lastpipe; : | OUT=/tmp; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): lastpipe uses the option at entry to a final brace group" \
+    "shopt -s lastpipe; : | { shopt -u lastpipe; OUT=/tmp; }; $_write16923" "$WT_LINKED_DIR"
+for _pipe16923 in 'set -m; : | OUT=/tmp' ': | OUT=/tmp &' ': | OUT=/tmp && : | cat &' \
+    'OUT=/tmp | :' 'shopt -u lastpipe; : | OUT=/tmp'; do
+    assert_deny_in_worktree "write-confinement (#16923): child pipeline assignment stays in its stage ($_pipe16923)" \
+        "shopt -s lastpipe; $_pipe16923
+$_write16923" "$WT_LINKED_DIR"
+done
+assert_deny_in_worktree "write-confinement (#16923): a conditional lastpipe setting cannot establish a binding" \
+    "false && shopt -s lastpipe; : | OUT=/tmp; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): stdin duplication retains an assignment" \
+    "OUT=/tmp 0<&0; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): assignments on either side of a descriptor duplication persist" \
+    "MARK=ready 0<&0 OUT=/tmp; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): child heredoc prefix survives a descriptor split on the opener" \
+    "OUT=/tmp 2>&1 bash <<'EOF'
+$_write16923
+EOF" "$WT_LINKED_DIR"
+for _tail16923 in 'true' '| cat' '&'; do
+    assert_deny_in_worktree "write-confinement (#16923): the command continues beyond a descriptor duplication ($_tail16923)" \
+        "OUT=/tmp 0<&0 $_tail16923
+$_write16923" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#16923): direct function call assigns in the caller" \
+    "prepare() { OUT=/tmp; }; prepare; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a multiline function called with a literal argument sets both globals" \
+    'prepare()
+{
+ROOT=/tmp
+OUT=/tmp
+}
+prepare ready
+printf ready > "$ROOT/build.log" > "$OUT/build.log"' "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): multiline definition alone leaves the caller binding unresolved" \
+    "prepare()
+{
+OUT=/tmp
+}
+$_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): function assignment in a lastpipe final stage reaches the caller" \
+    "prepare() { OUT=/tmp; }; shopt -s lastpipe; : | prepare; $_write16923" "$WT_LINKED_DIR"
+for _call16923 in ':' '( prepare )' 'prepare | cat' 'false && prepare' 'unset -f prepare; prepare' 'true && unset -f prepare; prepare'; do
+    assert_deny_in_worktree "write-confinement (#16923): function binding does not reach caller ($_call16923)" \
+        "prepare() { OUT=/tmp; }; $_call16923; $_write16923" "$WT_LINKED_DIR"
+done
+assert_deny_in_worktree "write-confinement (#16923): function local stays inside the call" \
+    "prepare() { local OUT; OUT=/tmp; }; prepare; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a redefined function uses its current body" \
+    "prepare() { OUT=/tmp; }; prepare() { :; }; prepare; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a function name in child input leaves the parent binding unresolved" \
+    "prepare() { OUT=/tmp; }; bash <<'EOF'
+prepare
+EOF
+$_write16923" "$WT_LINKED_DIR"
+
 A17376="/tmp/loom-test-$$-17376-a"
 B17376="/tmp/loom-test-$$-17376-b"
 C17376="/tmp/loom-test-$$-17376-c"
