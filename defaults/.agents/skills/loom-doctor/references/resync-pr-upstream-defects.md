@@ -204,10 +204,15 @@ _resync_agents_hooks_wiring() {
       jq -e 'type == "object"' .agents/hooks.json >/dev/null 2>&1 || exit 1
     fi
     export HOME="$scratch" TMPDIR="$scratch"
-    WRITE_ROOT="$scratch" DRY_RUN=0 GREEN="" NC=""
+    WRITE_ROOT="$scratch" DEFAULTS_DIR="$rel/defaults" DRY_RUN=0 GREEN="" NC=""
+    N_UPDATED=0 N_UNCHANGED=0 STAGED_TMP=""
     is_ignored() { return 1; }
+    symlink_ancestor_under_write_root() { return 1; }
     note() { :; }
     warn() { :; }
+    err() { :; }
+    record_failure() { return 1; }
+    cleanup_staged_tmp() { [[ -n "$STAGED_TMP" && -e "$STAGED_TMP" ]] && rm -f "$STAGED_TMP" 2>/dev/null; STAGED_TMP=""; return 0; }
     fn="$(awk '/^ensure_agents_hooks_json\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$inst")"
     [[ -n "$fn" ]] || exit 1
     eval "$fn" || exit 1

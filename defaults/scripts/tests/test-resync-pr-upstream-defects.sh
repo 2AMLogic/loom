@@ -469,9 +469,15 @@ else
     # Extract ensure_agents_hooks_json from the release fixture to drive real installer behavior.
     AH_FN="$(awk '/^ensure_agents_hooks_json\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$REL_AH/defaults/scripts/resync-installed.sh")"
     run_ah() (
+        DEFAULTS_DIR="$REL_AH/defaults"
+        N_UPDATED=0 N_UNCHANGED=0 STAGED_TMP=""
         is_ignored() { return 1; }
+        symlink_ancestor_under_write_root() { return 1; }
         note() { printf '%s\n' "$*"; }
         warn() { printf 'WARN: %s\n' "$*"; }
+        err() { printf 'ERR: %s\n' "$*" >&2; }
+        record_failure() { return 1; }
+        cleanup_staged_tmp() { [[ -n "$STAGED_TMP" && -e "$STAGED_TMP" ]] && rm -f "$STAGED_TMP" 2>/dev/null; STAGED_TMP=""; return 0; }
         eval "$AH_FN"
         WRITE_ROOT="$1" DRY_RUN="${2:-0}" GREEN="" NC="" ensure_agents_hooks_json
     )
