@@ -12564,9 +12564,10 @@ function cmd_word_index(glued,   redirect, assignment, chars, size, pos, end, re
     write_command_offset = length(prefix) + 1
     return split(prefix, words, " ") + 1
 }
-# Each group and case arm owns its command and AND-OR list. Use a unique
+# Each compound command owns its command lists. Use a unique
 # group ID because consecutive groups can occupy the same nesting depth.
 function open_write_group(kind) {
+    if (group_function[sw_depth] != "") group_opaque[group_id[sw_depth]] = 1
     sw_depth++
     group_kind[sw_depth] = kind
     group_start[sw_depth] = i
@@ -12589,11 +12590,13 @@ function write_function_header(text,   header, prefix_len, end) {
     pending_function = header
     return prefix_len + end
 }
-function write_list_scope(depth, arm,   scope, entry) {
-    scope = group_id[depth] SUBSEP (arm + 0)
+function write_list_scope(depth, arm,   scope, entry, clause) {
+    clause = control_start[control_depth]
+    scope = group_id[depth] SUBSEP (arm + 0) SUBSEP control_depth SUBSEP clause
     if (!(scope in list_start)) {
         entry = group_start[depth]
         if (arm && write_case_entry[arm] > entry) entry = write_case_entry[arm]
+        if (clause > entry) entry = clause
         command_start[scope] = list_start[scope] = entry
     }
     return scope
@@ -12639,18 +12642,84 @@ function join_write_options(scope) {
     delete success_monitor[scope]
     delete success_option[scope]
 }
-# Bindings are immutable, so a subshell or background list can restore the
-# names visible at its entry just as it restores the saved directory stack.
+# A child restores its entry in the binding journal. Lookup also reports
+# whether a readonly mark or an opaque call can affect the definition.
 function write_function_binding(name,   binding) {
+    binding_locked = binding_uncertain = 0
     for (binding = function_top; binding; binding = function_previous[binding]) {
-        if (function_name[binding] == name) return binding
+        if (binding_event[binding] == "opaque") binding_locked = binding_uncertain = 1
+        else if (binding_event[binding] == "readonly") {
+            if (function_name[binding] == name || function_name[binding] == "") binding_locked = 1
+        } else if (function_name[binding] == name) return function_definition[binding]
     }
     return 0
 }
-# Track the active conditional constructs in command position. A nested
-# closer ends just its own construct, so options set later in an enclosing
-# branch are still conditional.
-function track_write_option_control(text,   word) {
+function record_function_binding(event, name, definition,   binding) {
+    if (event == "opaque" && binding_event[function_top] == event) return
+    binding = ++function_count
+    function_name[binding] = name
+    function_definition[binding] = definition
+    binding_event[binding] = event
+    function_previous[binding] = function_top
+    function_top = binding
+}
+# Only definite removals expose a builtin. A readonly attribute can prevent
+# removal even when the command that set the attribute was conditional.
+function change_function_binding(verb, words, count, arg, conditional,   flags, word, name, locked) {
+    if (!function_top) return
+    locked = verb != "unset"
+    while (arg <= count) {
+        word = cmdword_static(words[arg])
+        if (word == "--") { arg++; break }
+        if (word !~ /^-[a-zA-Z]+$/) break
+        flags = flags substr(word, 2)
+        arg++
+    }
+    if (locked) {
+        if (verb == "readonly" && flags !~ /f/) return
+        if (verb != "readonly" && (flags !~ /[fF]/ || flags !~ /r/ || flags ~ /p/)) return
+    } else if (conditional || flags !~ /^f+$/) return
+    for (; arg <= count; arg++) {
+        name = cmdword_static(words[arg])
+        if (CMDW_UNKNOWN && locked) record_function_binding("readonly", "")
+        else if (write_function_binding(name) && !binding_locked)
+            record_function_binding(locked ? "readonly" : "unset", name, 0)
+    }
+}
+# A straight-line sequence of output and no-op builtins preserves pipeline
+# options. Remember its command names so that lookup uses the bindings at the
+# call site. Other bodies retain the conservative unknown-option result.
+function note_function_command(text,   id, syntax, words, dispatch, verb) {
+    if (group_function[sw_depth] == "" || text ~ /^([ \t]*|}[ \t]*)$/) return
+    id = group_id[sw_depth]
+    if (group_opaque[id]) return
+    syntax = cwd_boundary_text(text)
+    if (sudo_stripped || syntax == "\n" || syntax ~ /[(){}]/ || !write_option_words(text, words)) {
+        group_opaque[id] = 1
+        return
+    }
+    dispatch = verb = cmdword_static(words[1])
+    if (verb == "command" || verb == "builtin") verb = cmdword_static(words[wrapped_verb_index(words, verb)])
+    if (verb !~ /^(:|true|false|echo|printf|pwd)$/) group_opaque[id] = 1
+    else if (!index(group_builtins[id], " " dispatch " "))
+        group_builtins[id] = group_builtins[id] " " dispatch " "
+}
+function function_preserves_options(id,   words, count, k) {
+    if (function_subshell[id]) return 1
+    if (group_opaque[id]) return 0
+    count = split(group_builtins[id], words, " ")
+    for (k = 1; k <= count; k++) if (write_function_binding(words[k]) || binding_uncertain) return 0
+    return 1
+}
+function wrapped_verb_index(words, wrapper,   arg) {
+    arg = 2
+    if (wrapper == "command" && words[arg] == "-p") arg++
+    if (words[arg] == "--") arg++
+    return arg
+}
+# Each condition, branch and loop body starts a fresh list. Its closer
+# returns to the enclosing list before the following separator is handled.
+function track_write_control(text,   word) {
     sub(/^[ \t]+/, "", text)
     while (1) {
         if (sub(/^((time([ \t]+-p)?|!)[ \t]+)+/, "", text)) continue
@@ -12658,11 +12727,12 @@ function track_write_option_control(text,   word) {
         word = substr(text, 1, RLENGTH)
         sub(/[ \t()<>]$/, "", word)
         if (word == "fi" || word == "done") {
-            if (option_closer[option_depth] == word) option_depth--
+            if (control_closer[control_depth] == word) control_depth--
             return
         }
-        if (word == "if") option_closer[++option_depth] = "fi"
-        if (word ~ /^(while|until|for|select)$/) option_closer[++option_depth] = "done"
+        if (word == "if") control_closer[++control_depth] = "fi"
+        if (word ~ /^(while|until|for|select)$/) control_closer[++control_depth] = "done"
+        if (control_depth) control_start[control_depth] = i
         if (word == "for" || word == "select") return
         text = substr(text, length(word) + 1)
         sub(/^[ \t]+/, "", text)
@@ -12694,51 +12764,59 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
     }
     return count
 }
-function record_write_options(word_index,   text, verb, changed, value, depth, scope, conditional, words, count, arg, binding, k, negated) {
+function record_write_command(word_index, declaration,   text, verb, changed, value, depth, scope, conditional, words, count, arg, binding, k, negated) {
     verb = cmdword_static(toks[word_index])
-    binding = write_function_binding(verb)
-    if (!binding) {
-        text = substr(wseg, write_command_offset)
-        if (write_case_body[i] > segment_start)
-            text = substr(wsegs[i], write_case_body[i] - segment_start)
-        else if (verb !~ /^(shopt|set|builtin|command|if|then|elif|else|while|until|do|time|!)$/ &&
-            toks[word_index] !~ /[<>]/) return 0
+    if (write_case_body[i] > segment_start) text = substr(wsegs[i], write_case_body[i] - segment_start)
+    else if (declaration != "") text = declaration
+    else if (verb ~ /^(shopt|set|unset|readonly|declare|typeset|eval|source|\.|builtin|command|if|then|elif|else|while|until|do|time|!)$/ ||
+        toks[word_index] ~ /[<>]/ || write_function_binding(verb)) text = substr(wseg, write_command_offset)
+    else return ""
 
-        # Rejoin only splits inside redirects. The option readers see the
-        # same words when a descriptor duplication precedes an argument.
-        for (k = i; qsplit_nops == n - 1 && qsplit_redir[k] &&
-            !contseg[k + 1] && !testseg[k] && gsegs[k] ~ /[<>]$/; k++)
-            text = text qsplit_op[k] wsegs[k + 1]
-        if (match(text, /^[ \t]*((if|then|elif|else|while|until|do|time([ \t]+-p)?|!)[ \t]+)+/)) {
-            negated = index(substr(text, 1, RLENGTH), "!")
-            text = substr(text, RLENGTH + 1)
-        }
-        text = substr(text, skip_assign_words(text))
-        count = write_option_words(text, words)
-        arg = 1
+    # Rejoin splits inside redirects so option and name operands stay in
+    # the same simple command.
+    for (k = i; qsplit_nops == n - 1 && qsplit_redir[k] &&
+        !contseg[k + 1] && !testseg[k] && gsegs[k] ~ /[<>]$/; k++)
+        text = text qsplit_op[k] wsegs[k + 1]
+    if (match(text, /^[ \t]*((if|then|elif|else|while|until|do|time([ \t]+-p)?|!)[ \t]+)+/)) {
+        negated = index(substr(text, 1, RLENGTH), "!")
+        text = substr(text, RLENGTH + 1)
+    }
+    text = substr(text, skip_assign_words(text))
+    count = write_option_words(text, words)
+    arg = 2
+    verb = cmdword_static(words[1])
+    binding = write_function_binding(verb)
+    if (!binding && (verb == "builtin" || verb == "command")) {
+        arg = wrapped_verb_index(words, verb)
         verb = cmdword_static(words[arg++])
-        binding = write_function_binding(verb)
-        if (!binding && (verb == "builtin" || verb == "command")) {
-            if (verb == "command" && words[arg] == "-p") arg++
-            if (words[arg] == "--") arg++
-            verb = cmdword_static(words[arg++])
-        }
-        if (!binding) changed = pipeline_option_change(verb, words, count, arg)
     }
     if (binding) {
-        # A call can run in this shell, and the scan does not replay its
-        # body with the call arguments.
-        write_lastpipe = write_monitor = -1
-        return binding
+        if (binding_uncertain || !function_preserves_options(binding)) {
+            write_lastpipe = write_monitor = -1
+            record_function_binding("opaque")
+        }
+        if (function_moves_directory[binding] || verb ~ /^(cd|pushd|popd)$/) {
+            pend_unknown = pd_poisoned = 1
+            if (verb == "cd") cdk = ""
+        }
+        return verb
     }
-    if (!changed) return 0
-    value = (changed > 0)
-    conditional = option_depth || write_case_list[i] || write_options_redirected ||
+    if (verb == "eval" || verb == "source" || verb == ".") record_function_binding("opaque")
+    changed = pipeline_option_change(verb, words, count, arg)
+    if (!changed && verb !~ /^(unset|readonly|declare|typeset)$/) return ""
+    conditional = control_depth || write_case_list[i] || write_options_redirected ||
         write_command_offset > 1 || glued || negated
     for (depth = 0; depth <= sw_depth && !conditional; depth++) {
         scope = write_list_scope(depth, 0)
         conditional = previous_op[scope] == "&&" || previous_op[scope] == "||"
+        if (verb == "unset" && previous_op[scope] == "|" && write_pipeline_mode(command_start[scope]) < 0)
+            conditional = 1
     }
+    if (!changed) {
+        change_function_binding(verb, words, count, arg, conditional)
+        return ""
+    }
+    value = (changed > 0)
     if (conditional && !negated && !write_case_list[i] &&
         ((verb == "shopt" && write_lastpipe != value) || (verb == "set" && write_monitor != value))) {
         scope = write_list_scope(sw_depth, 0)
@@ -12746,7 +12824,7 @@ function record_write_options(word_index,   text, verb, changed, value, depth, s
     }
     if (verb == "shopt" && write_lastpipe != value) write_lastpipe = conditional ? -1 : value
     if (verb == "set" && write_monitor != value) write_monitor = conditional ? -1 : value
-    return 0
+    return ""
 }
 # A case pattern close is grammar, not a subshell close. Preserve offsets
 # while hiding only those parentheses from the group closer scan.
@@ -12775,22 +12853,20 @@ function write_group_closers(s,   count, words, k, word, balance, before) {
 # Finish the previous segment here so early continues in the write scan
 # cannot skip a boundary. Close groups before consuming the separator that
 # follows them in the enclosing list.
-function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, binding) {
+function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, definition) {
     while (sw_pending > 0) {
         entry = group_start[sw_depth]
         fn = group_function[sw_depth]
         if (fn != "") {
-            binding = ++function_count
-            function_name[binding] = fn
-            function_moves_directory[binding] = group_kind[sw_depth] == "{" &&
+            definition = group_id[sw_depth]
+            function_subshell[definition] = group_kind[sw_depth] == "("
+            function_moves_directory[definition] = !function_subshell[definition] &&
                 (curcwd != entry_cwd[entry] || pd_top != entry_top[entry] || pd_poisoned != entry_poisoned[entry])
         }
         join_write_options(write_list_scope(sw_depth, 0))
         if (group_kind[sw_depth] == "(" || fn != "") restore_write_state(entry)
-        if (fn != "") {
-            function_previous[binding] = function_top
-            function_top = binding
-        }
+        if (fn != "" && (!write_function_binding(fn) || !binding_locked))
+            record_function_binding("define", fn, definition)
         sw_depth--
         sw_pending--
     }
@@ -13378,7 +13454,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
-        sw_depth = 0; sw_pending = 0; pd_top = 0
+        control_depth = 0; sw_depth = 0; sw_pending = 0; pd_top = 0
         group_start[0] = 1
         write_lastpipe = initial_options % 2
         write_monitor = int(initial_options / 2)
@@ -13514,9 +13590,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     (!write_case_syntax[i] || write_case_body[i])) {
                     case_body = write_case_body[i] - segment_start
                     if (case_body > origlen - length(seg) + 1)
-                        track_write_option_control(substr(segs[i], case_body))
+                        track_write_control(substr(segs[i], case_body))
                     else
-                        track_write_option_control(seg)
+                        track_write_control(seg)
                 }
                 if (contseg[i] || testseg[i]) break
                 fn_header = write_function_header(seg)
@@ -13554,6 +13630,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     group_text = mask_case_parens(group_text, segment_start + origlen - length(seg))
                 write_group_closers(group_text)
             }
+            note_function_command(seg)
             if (seg == "") continue
 
             # repo#600: classify the command position BEFORE the assignment
@@ -13579,7 +13656,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # prefix shape), so recognizing an assignment never causes a
             # command in the same segment to be skipped.
             decl_stripped = 0
+            declaration = ""
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
+                declaration = substr(wsegs[i], origlen - length(seg) + 1)
                 decl_stripped = 1   # #16942: the command word is the keyword; what follows are its operands
                 sub(/^(export|readonly|declare|typeset|local)[ \t]+/, "", seg)
                 while (seg ~ /^-/) {
@@ -13659,15 +13738,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
 
             stack_command = !contseg[i] && !testseg[i]
             fn = ""
-            if (stack_command && !sudo_stripped && cwi <= m) {
-                called_binding = record_write_options(cwi)
-                fn = called_binding ? function_name[called_binding] : ""
-                if (function_moves_directory[called_binding] || fn ~ /^(cd|pushd|popd)$/) {
-                    pend_unknown = 1
-                    pd_poisoned = 1
-                    if (fn == "cd") cdk = ""
-                }
-            }
+            if (stack_command && !sudo_stripped && (cwi <= m || decl_stripped))
+                fn = record_write_command(cwi, declaration)
             is_pushd = stack_command && fn != "pushd" && toks[cwi] == "pushd"
             # `popd` undoes the most recent `pushd` of THIS command (#12082) --
             # only the BARE builtin does. The words after it decide whether

@@ -3085,6 +3085,52 @@ assert_allow "write-confinement (#17015): a child-only function attribute leaves
 assert_deny "write-confinement (#17015): a nested subshell retains its lexical write check" \
     'prepare() { (mkdir -p .); }; type -t prepare' "$WT_REPO_LINKED"
 
+# Removing a function restores ordinary command lookup in the same shell.
+for _builtin17015 in cd pushd; do
+    assert_allow "write-confinement (#17015): removing $_builtin17015 exposes the directory builtin" \
+        "${_builtin17015}() { :; }; unset -f $_builtin17015; $_builtin17015 \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_allow "write-confinement (#17015): removing popd exposes the saved worktree directory" \
+    "pushd \"$WT_REPO_LINKED\"; popd() { :; }; unset -f popd; popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17015): removing a function in a child preserves the parent binding" \
+    "cd() { :; }; (unset -f cd); cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a skipped removal preserves the binding" \
+    "cd() { :; }; false && unset -f cd; cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): removing a readonly function leaves it bound" \
+    "cd() { :; }; readonly -f cd; unset -f cd; cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a child-only readonly attribute permits removal in the parent" \
+    "cd() { :; }; (readonly -f cd); builtin unset -f -- cd; cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a readonly sibling leaves both named functions removable" \
+    "cd() { :; }; pushd() { :; }; log() { :; }; readonly -f log; command unset -f -- 'cd' pushd; cd \"$WT_REPO_LINKED\" && pushd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+for _lock17015 in 'declare -Fr' 'readonly -fp'; do
+    assert_deny "write-confinement (#17015): $_lock17015 locks the named function" \
+        "cd() { :; }; $_lock17015 cd; unset -f cd; cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_deny "write-confinement (#17015): a helper can make a directory function readonly before removal" \
+    "cd() { :; }; lock() { readonly -f cd; }; lock; unset -f cd; cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+
+# A condition and each branch or loop body have their own command lists.
+for _compound17015 in 'if true & wait; then :; fi' \
+    'while true & wait; do break; done' 'until false & wait; do :; done' \
+    'if false; then :; elif true & wait; then true & wait; else :; fi' \
+    'if true; then while true & wait; do break; done; fi'; do
+    assert_allow "write-confinement (#17015): an inner job preserves the foreground cwd ($_compound17015)" \
+        "cd \"$WT_LINKED_DIR\" && $_compound17015; mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_deny "write-confinement (#17015): a job containing the entire conditional restores the outer list" \
+    "cd \"$WT_LINKED_DIR\" && if true & wait; then :; fi & wait; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): closing the compound job restores the preceding foreground list" \
+    "cd \"$WT_LINKED_DIR\"; : && if true & wait; then :; fi & wait; mkdir -p ." "$WT_REPO_LINKED"
+
+assert_allow "write-confinement (#17015): a print-only function preserves the caller's pipeline mode" \
+    "report() { printf '%s\\n' ready; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a caller-side printf function can change pipeline mode" \
+    "report() { printf '%s\\n' ready; }; printf() { shopt -u lastpipe; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): builtin output preserves pipeline mode across a printf shadow" \
+    "report() { echo '(ready)'; builtin printf '%s' \"\$@\"; }; printf() { shopt -u lastpipe; }; shopt -s lastpipe; report ready; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a subshell function leaves the caller's options unchanged" \
+    "report() (shopt -u lastpipe; echo ready); shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+
 # Both option readers use the arguments after shell redirections are removed.
 for _option17015 in 'shopt >/dev/null -s lastpipe' 'shopt -s lastpipe >/dev/null' \
     'builtin shopt 2>&1 -s lastpipe' 'command shopt -s 2>/dev/null lastpipe'; do
