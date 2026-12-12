@@ -5171,7 +5171,80 @@ function _hd_parse_cmd(nt, tok_kind, tok_raw, arg_tidx,   wt, nw, t, wi, w, wf) 
 #               On exit, body-only bindings are dropped (never resolve outer
 #               `$NAME`) AND any pre-existing outer binding changed by the body
 #               is invalidated to AMBIG (never wrongly restored).
-function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub, S, nt, tk, tr, ts, te, tfd, top, in_sub, piped_out, piped_in, bg, ridx, widx, t, my_fd, redir_ambig, arg_tidx, cmd, eff_start, eff_nargs, fn, matches_fd, inner, inner_p, in2, isegs, isstart, issend, isops, issub, int2, itk, itr, its, ite, itfd, itop, iridx, iarg, icmd, ia, L, lnt, ltk, ltr, lts, lte, ltfd, ltop, larg, lb, tail, tn2, tsegs, tsstart, tsend, tsops, tssub, tnt, ttk, ttr, tts, tte, ttfd, ttop) {
+# `eval` arm of _hd_body_scope (split out: BWK awk caps a function at 50 args).
+function _hd_scope_eval(p, nextline, tr, ts, widx, ridx, piped_out, piped_in, arg_tidx,   t, eff_start, eff_nargs, inner, inner_p, in2, isegs, isstart, issend, isops, issub, int2, itk, itr, its, ite, itfd, itop, iridx, iarg, icmd, ia, tail, tn2, tsegs, tsstart, tsend, tsops, tssub, tnt, ttk, ttr, tts, tte, ttfd, ttop) {
+    if (piped_out) return "child"
+    eff_start = 1; eff_nargs = _HD_CMD_NARGS
+    if (eff_nargs >= 1 && tr[arg_tidx[1]] == "--") { eff_start++; eff_nargs-- }
+    if (ridx > 0) return (eff_nargs == 0) ? "child" : "uncertain"
+    if (eff_nargs != 1 || arg_tidx[eff_start] != widx) return "uncertain"
+    inner = _hd_extract_pure_cmdsubst(tr[widx])
+    if (inner == "") return "uncertain"
+    inner_p = p - ts[widx] - _HD_CS_OFF + 1
+    in2 = _hd_split_top_segs(inner, isegs, isstart, issend, isops, issub)
+    if (in2 != 1) return "uncertain"
+    int2 = _hd_tokenize_seg(isegs[1], 1, itk, itr, its, ite, itfd, itop)
+    if (_HD_SEG_HAS_SUB || issub[1]) return "uncertain"
+    iridx = 0
+    for (t = 1; t <= int2; t++) {
+        if (itk[t] != "redir") continue
+        # The producer must leave stdout connected to the capture.
+        # Check every redirect, including those before the heredoc.
+        if (itfd[t] == "?" || itfd[t] == "1" || itop[t] ~ /^&>>?$/) return "uncertain"
+        if (its[t] == inner_p && itop[t] ~ /^<<-?$/) iridx = t
+    }
+    if (iridx == 0 || itfd[iridx] != "0") return "uncertain"
+    for (t = iridx + 1; t <= int2; t++) {
+        if (itk[t] != "redir" || itfd[t] != "0") continue
+        if (itop[t] == "<&" && itr[t] == "0") continue
+        if (itop[t] ~ /^[<>]&$/) return "uncertain"
+        return "child"
+    }
+    _hd_parse_cmd(int2, itk, itr, iarg)
+    if (_HD_CMD_QUERY || _HD_CMD_LAUNCHER || _HD_CMD_TIDX == 0) return "uncertain"
+    icmd = _hd_unquote_static(itr[_HD_CMD_TIDX])
+    if (_HD_UNQ_DYN) return "uncertain"
+    sub(/^.*\//, "", icmd)
+    if (icmd != "cat") return "uncertain"
+    for (t = 1; t <= _HD_CMD_NARGS; t++) {
+        ia = _hd_unquote_static(itr[iarg[t]])
+        if (_HD_UNQ_DYN || (ia != "-" && ia != "--")) return "uncertain"
+    }
+    if (_HD_CS_CLOSE != "") {
+        tail = nextline
+        sub(/^[ \t]+/, "", tail)
+        if (substr(tail, 1, length(_HD_CS_CLOSE)) != _HD_CS_CLOSE) return "uncertain"
+        tail = substr(tail, length(_HD_CS_CLOSE) + 1)
+        sub(/^[ \t]+/, "", tail)
+        if (tail != "" && substr(tail, 1, 1) != "#") {
+            tn2 = _hd_split_top_segs(tail, tsegs, tsstart, tsend, tsops, tssub)
+            tnt = _hd_tokenize_seg(tsegs[1], 1, ttk, ttr, tts, tte, ttfd, ttop)
+            if (tsops[1] == "|" || tsops[1] == "|&" || tsops[1] == "&") return "child"
+            for (t = 1; t <= tnt; t++) {
+                if (ttk[t] == "word") return "uncertain"
+            }
+        }
+    }
+    return piped_in ? "uncertain" : "current"
+}
+
+# Final-pipeline-stage arm of _hd_body_scope (same arg-cap split).
+function _hd_scope_lastpipe(S, n2, segs, sstart, sops, ssub,   L, lnt, ltk, ltr, lts, lte, ltfd, ltop, larg, lb) {
+    # Non-shell producer piped onward (`cat <<EOF | ...`): only the FINAL stage
+    # of a pipeline can ever run in the current shell (under `shopt -s lastpipe`).
+    L = S
+    while (L < n2 && (sops[L] == "|" || sops[L] == "|&")) L++
+    if (sops[L] == "&" || ssub[L]) return "child"
+    lnt = _hd_tokenize_seg(segs[L], sstart[L], ltk, ltr, lts, lte, ltfd, ltop)
+    if (_HD_SEG_HAS_SUB) return "child"
+    _hd_parse_cmd(lnt, ltk, ltr, larg)
+    if (_HD_CMD_QUERY || _HD_CMD_LAUNCHER || _HD_CMD_TIDX == 0) return "child"
+    lb = _hd_unquote_static(ltr[_HD_CMD_TIDX])
+    if (_HD_UNQ_DYN || lb == "" || lb == "source" || lb == "." || lb == "eval") return "uncertain"
+    return "child"
+}
+
+function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub, S, nt, tk, tr, ts, te, tfd, top, in_sub, piped_out, piped_in, bg, ridx, widx, t, my_fd, redir_ambig, arg_tidx, cmd, eff_start, eff_nargs, fn, matches_fd) {
     n2 = _hd_split_top_segs(line, segs, sstart, send, sops, ssub)
     S = 0
     for (t = 1; t <= n2; t++) {
@@ -5242,74 +5315,11 @@ function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub,
     }
 
     if (cmd == "eval") {
-        if (piped_out) return "child"
-        eff_start = 1; eff_nargs = _HD_CMD_NARGS
-        if (eff_nargs >= 1 && tr[arg_tidx[1]] == "--") { eff_start++; eff_nargs-- }
-        if (ridx > 0) return (eff_nargs == 0) ? "child" : "uncertain"
-        if (eff_nargs != 1 || arg_tidx[eff_start] != widx) return "uncertain"
-        inner = _hd_extract_pure_cmdsubst(tr[widx])
-        if (inner == "") return "uncertain"
-        inner_p = p - ts[widx] - _HD_CS_OFF + 1
-        in2 = _hd_split_top_segs(inner, isegs, isstart, issend, isops, issub)
-        if (in2 != 1) return "uncertain"
-        int2 = _hd_tokenize_seg(isegs[1], 1, itk, itr, its, ite, itfd, itop)
-        if (_HD_SEG_HAS_SUB || issub[1]) return "uncertain"
-        iridx = 0
-        for (t = 1; t <= int2; t++) {
-            if (itk[t] != "redir") continue
-            # The producer must leave stdout connected to the capture.
-            # Check every redirect, including those before the heredoc.
-            if (itfd[t] == "?" || itfd[t] == "1" || itop[t] ~ /^&>>?$/) return "uncertain"
-            if (its[t] == inner_p && itop[t] ~ /^<<-?$/) iridx = t
-        }
-        if (iridx == 0 || itfd[iridx] != "0") return "uncertain"
-        for (t = iridx + 1; t <= int2; t++) {
-            if (itk[t] != "redir" || itfd[t] != "0") continue
-            if (itop[t] == "<&" && itr[t] == "0") continue
-            if (itop[t] ~ /^[<>]&$/) return "uncertain"
-            return "child"
-        }
-        _hd_parse_cmd(int2, itk, itr, iarg)
-        if (_HD_CMD_QUERY || _HD_CMD_LAUNCHER || _HD_CMD_TIDX == 0) return "uncertain"
-        icmd = _hd_unquote_static(itr[_HD_CMD_TIDX])
-        if (_HD_UNQ_DYN) return "uncertain"
-        sub(/^.*\//, "", icmd)
-        if (icmd != "cat") return "uncertain"
-        for (t = 1; t <= _HD_CMD_NARGS; t++) {
-            ia = _hd_unquote_static(itr[iarg[t]])
-            if (_HD_UNQ_DYN || (ia != "-" && ia != "--")) return "uncertain"
-        }
-        if (_HD_CS_CLOSE != "") {
-            tail = nextline
-            sub(/^[ \t]+/, "", tail)
-            if (substr(tail, 1, length(_HD_CS_CLOSE)) != _HD_CS_CLOSE) return "uncertain"
-            tail = substr(tail, length(_HD_CS_CLOSE) + 1)
-            sub(/^[ \t]+/, "", tail)
-            if (tail != "" && substr(tail, 1, 1) != "#") {
-                tn2 = _hd_split_top_segs(tail, tsegs, tsstart, tsend, tsops, tssub)
-                tnt = _hd_tokenize_seg(tsegs[1], 1, ttk, ttr, tts, tte, ttfd, ttop)
-                if (tsops[1] == "|" || tsops[1] == "|&" || tsops[1] == "&") return "child"
-                for (t = 1; t <= tnt; t++) {
-                    if (ttk[t] == "word") return "uncertain"
-                }
-            }
-        }
-        return piped_in ? "uncertain" : "current"
+        return _hd_scope_eval(p, nextline, tr, ts, widx, ridx, piped_out, piped_in, arg_tidx)
     }
 
     if (!piped_out) return "child"
-    # Non-shell producer piped onward (`cat <<EOF | ...`): only the FINAL stage
-    # of a pipeline can ever run in the current shell (under `shopt -s lastpipe`).
-    L = S
-    while (L < n2 && (sops[L] == "|" || sops[L] == "|&")) L++
-    if (sops[L] == "&" || ssub[L]) return "child"
-    lnt = _hd_tokenize_seg(segs[L], sstart[L], ltk, ltr, lts, lte, ltfd, ltop)
-    if (_HD_SEG_HAS_SUB) return "child"
-    _hd_parse_cmd(lnt, ltk, ltr, larg)
-    if (_HD_CMD_QUERY || _HD_CMD_LAUNCHER || _HD_CMD_TIDX == 0) return "child"
-    lb = _hd_unquote_static(ltr[_HD_CMD_TIDX])
-    if (_HD_UNQ_DYN || lb == "" || lb == "source" || lb == "." || lb == "eval") return "uncertain"
-    return "child"
+    return _hd_scope_lastpipe(S, n2, segs, sstart, sops, ssub)
 }
 # Record non-current heredoc body spans, including nested bodies (#16890).
 function _hd_record_span(from, to, kind) {
