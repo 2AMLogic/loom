@@ -1128,9 +1128,15 @@ fn payload_surface_covers_everything_the_installer_writes() {
         .collect();
     assert!(
         extra.iter().all(|p| p.starts_with(".agents/skills/loom-")
+            || *p == ".agents/hooks.json"
             || *p == ".claude/biome.jsonc"
             || *p == ".github/labels.yml"),
         "{extra:?}"
+    );
+    assert!(
+        extra.iter().any(|p| *p == ".agents/hooks.json"),
+        "the real payload backfills .agents/hooks.json when guard-agy-bridge.sh is shipped: \
+         {extra:?}"
     );
     assert!(extra.len() > 10, "the real payload backfills its generated skills: {extra:?}");
     for absent in [

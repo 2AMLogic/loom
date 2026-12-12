@@ -137,15 +137,17 @@ fn mark_champion_holds(root: &Path, gh: &Path, role: PrRole, rows: &mut [Value])
         };
         if shape {
             let number = row["number"].as_u64().context("PR number missing")?;
-            let trusted = trusted_comment_bodies(root, gh, number, &policy)?;
+            let records = trusted_comments(root, gh, number, &policy)?;
+            let bodies = crate::comment_trust::records::bodies(&records);
             row[super::CHAMPION_HOLD_FIELD] = Value::Bool(match role {
-                PrRole::Doctor => crate::champion_hold::doctor_may_work_bounded(
+                PrRole::Doctor => crate::champion_hold::doctor_may_work_since_release(
                     &labels,
-                    &trusted,
+                    &bodies,
                     row["body"].as_str(),
                     thrash_heads,
+                    crate::champion_hold::blocked_release_at(&records),
                 ),
-                _ => crate::champion_hold::judge_may_review(&labels, &trusted),
+                _ => crate::champion_hold::judge_may_review(&labels, &bodies),
             });
         }
     }
@@ -162,38 +164,6 @@ fn row_labels(row: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// The trusted comment bodies on PR `number`, oldest first (#9548): every
-/// page of the REST comment listing, filtered by `policy`.
-fn trusted_comment_bodies(
-    root: &Path,
-    gh: &Path,
-    number: u64,
-    policy: &TrustPolicy,
-) -> Result<Vec<String>> {
-    let mut bodies = Vec::new();
-    for page in 1.. {
-        let value = read(
-            root,
-            gh,
-            ops::COMMENT_LIST,
-            &format!("issues/{number}/comments?per_page=100&page={page}"),
-        )?;
-        let batch = value
-            .as_array()
-            .context("comment listing must be an array")?;
-        bodies.extend(
-            policy
-                .filter(batch.clone())
-                .into_iter()
-                .filter_map(|c| c["body"].as_str().map(str::to_string)),
-        );
-        if batch.len() < 100 {
-            break;
-        }
-    }
-    Ok(bodies)
 }
 
 /// Listing and fallback guard failures are errors, never an empty queue.

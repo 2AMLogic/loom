@@ -61,6 +61,14 @@ pub trait ParkForge {
     fn set_body(&mut self, number: u64, body: &str) -> Result<(), String>;
     fn add_labels(&mut self, number: u64, labels: &[String]) -> Result<(), String>;
     fn remove_label(&mut self, number: u64, label: &str) -> Result<(), String>;
+    /// A previous critical-file release, when checking whether a repeated
+    /// human park still stands. Automated park writers need no comment read.
+    fn blocked_release_at(
+        &mut self,
+        _number: u64,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+        Ok(None)
+    }
     /// Apply `edit` in contract order — the body, then the label adds, then
     /// the label removals. The default is the step-by-step route over the
     /// three writes above; [`GhForge`] adds the fleet route.
@@ -78,6 +86,13 @@ pub trait ParkForge {
 }
 
 impl ParkForge for GhForge {
+    fn blocked_release_at(
+        &mut self,
+        number: u64,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+        Ok(crate::champion_hold::blocked_release_at(&self.trusted_comments(number)?))
+    }
+
     fn apply_edit(&mut self, number: u64, edit: &Edit) -> Result<AppliedEdit, EditError> {
         self.edit(number, edit)
     }
@@ -206,12 +221,16 @@ pub fn compose_body(
         }
         render_park(&missing, by, Some(at), reason)
     };
+    Some(append_record(body, &lines))
+}
+
+fn append_record(body: &str, lines: &str) -> String {
     let head = body.trim_end();
-    Some(if head.is_empty() {
+    if head.is_empty() {
         format!("{lines}\n")
     } else {
         format!("{head}\n\n{lines}\n")
-    })
+    }
 }
 
 /// True when `t.until` is more than [`TRANSIENT_CHAIN_RESET_SECS`] before `now`.
@@ -466,6 +485,48 @@ pub fn retract(
     exit::OK
 }
 
+/// A repeated PR park reason can belong to an earlier application of the
+/// shared blocked label. Record the new park if it must take precedence again.
+fn compose_applied_body(
+    forge: &mut dyn ParkForge,
+    state: &IssueState,
+    req: &ApplyRequest,
+) -> Option<String> {
+    use crate::champion_hold::{
+        body_declares_hold, superseding_park, superseding_park_since, CRITICAL_FILE_HOLD_REASON,
+        HOLD_BY,
+    };
+    let by = req.by.as_deref();
+    let reason = req.reason.as_deref();
+    if let Some(cause) = &req.transient {
+        return compose_transient_body(&state.body, cause, by, &req.at, reason, req.jitter);
+    }
+    let body = compose_body(&state.body, &req.blocked_by, by, &req.at, reason);
+    if body.is_some() || !req.is_pr || !req.blocked_by.is_empty() {
+        return body;
+    }
+    let renew = match (by, reason) {
+        (Some(HOLD_BY), Some(CRITICAL_FILE_HOLD_REASON)) => {
+            !state.labels.iter().any(|l| l == BLOCKED_LABEL) && superseding_park(&state.body)
+        }
+        (Some("human"), Some(r))
+            if !crate::champion_hold::is_hold_reason(r) && body_declares_hold(&state.body) =>
+        {
+            // On an unreadable history, record the explicit human park.
+            !forge
+                .blocked_release_at(req.number)
+                .is_ok_and(|release| superseding_park_since(&state.body, release))
+        }
+        _ => false,
+    };
+    if !renew {
+        return None;
+    }
+    let record = render_park(&[], by, Some(&req.at), reason);
+    (parse(&state.body).last() != parse(&record).last())
+        .then(|| append_record(&state.body, &record))
+}
+
 /// Apply the park: refuse, or write the body record(s), then `loom:blocked`,
 /// then drop `remove_labels`.
 pub fn apply(
@@ -511,23 +572,7 @@ pub fn apply(
         return exit::REFUSED;
     }
 
-    let new_body = match req.transient.as_deref() {
-        Some(cause) => compose_transient_body(
-            &state.body,
-            cause,
-            req.by.as_deref(),
-            &req.at,
-            req.reason.as_deref(),
-            req.jitter,
-        ),
-        None => compose_body(
-            &state.body,
-            &req.blocked_by,
-            req.by.as_deref(),
-            &req.at,
-            req.reason.as_deref(),
-        ),
-    };
+    let new_body = compose_applied_body(forge, &state, req);
     let has = |l: &str| state.labels.iter().any(|x| x == l);
     let add: Vec<String> = if has(BLOCKED_LABEL) {
         Vec::new()

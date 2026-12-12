@@ -1085,3 +1085,220 @@ fn a_fallback_only_email_cannot_join_an_acting_seats_batch() {
     );
     assert_eq!(outcomes(&retry), [Outcome::Present, Outcome::Present]);
 }
+
+#[test]
+fn absent_account_across_multiple_bindings_logs_one_warn_on_cold_start_and_recovers() {
+    const THIRD: &str = "https://github.com/acme/sprockets";
+    const FOURTH: &str = "https://github.com/acme/cogs";
+
+    let declared = parse(&config(&json!({
+        "alice": [{"repository": URL}, {"repository": OTHER}, {"repository": THIRD}],
+        "bob": [{"repository": URL}, {"repository": OTHER}],
+    })));
+    let phase = Rc::new(Cell::new(0u8));
+    let current = Rc::clone(&phase);
+    let fake = Fake::new(move |binding| match (current.get(), binding.account.as_str()) {
+        (0, _) => Err(AccountAbsent::ActingRoots.into()),
+        (1, "alice") => Err(AccountAbsent::SelectedRoot.into()),
+        (1, _) => Err(AccountAbsent::ActingRoots.into()),
+        (2, "alice") => Ok(Converged::Registered),
+        (2, _) => Err(AccountAbsent::ActingRoots.into()),
+        (3, "alice") => Err(AccountAbsent::SelectedRoot.into()),
+        _ => Err(AccountAbsent::ActingRoots.into()),
+    });
+    let index = index_of(&[]);
+    let mut state = ReconcileState::default();
+
+    let mut pass = Pass::default();
+    let cold_logs = crate::test_log_capture::capture_logs(|| {
+        pass = fake.run(&declared, &index, &mut state, 1_000);
+    });
+    assert_eq!(pass.reports.len(), 5);
+    assert!(pass
+        .reports
+        .iter()
+        .all(|r| matches!(r.outcome, Outcome::Failed { .. })));
+    assert_eq!(state.bindings.memory.len(), 5);
+    assert!(state.bindings.memory.values().all(|m| {
+        m.failures == 1
+            && m.retry_at == 1_000 + BACKOFF_BASE_SECS
+            && m.waiting == Some(WaitReason::AccountAbsent)
+    }));
+
+    let cold_warns: Vec<&str> = cold_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    let cold_debugs: Vec<&str> = cold_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Debug)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    assert_eq!(cold_warns.len(), 2, "one WARN per absent account: {cold_warns:?}");
+    assert!(
+        cold_warns[0].contains(&format!("{KEY}.alice (3 bindings, first {URL})"))
+            && cold_warns[0].contains("retrying in 120s"),
+        "{}",
+        cold_warns[0]
+    );
+    assert!(
+        cold_warns[1].contains(&format!("{KEY}.bob (2 bindings, first {URL})"))
+            && cold_warns[1].contains("retrying in 120s"),
+        "{}",
+        cold_warns[1]
+    );
+    assert_eq!(cold_debugs.len(), 3, "remaining N-1 bindings at DEBUG: {cold_debugs:?}");
+    assert!(cold_debugs
+        .iter()
+        .any(|m| m.contains(&format!("{KEY}.alice ({OTHER})"))));
+    assert!(cold_debugs
+        .iter()
+        .any(|m| m.contains(&format!("{KEY}.alice ({THIRD})"))));
+    assert!(cold_debugs
+        .iter()
+        .any(|m| m.contains(&format!("{KEY}.bob ({OTHER})"))));
+
+    phase.set(1);
+    let expanded = parse(&config(&json!({
+        "alice": [
+            {"repository": URL},
+            {"repository": OTHER},
+            {"repository": THIRD},
+            {"repository": FOURTH},
+        ],
+        "bob": [{"repository": URL}, {"repository": OTHER}],
+    })));
+    let retry_logs = crate::test_log_capture::capture_logs(|| {
+        pass = fake.run(&expanded, &index, &mut state, 1_000 + BACKOFF_BASE_SECS);
+    });
+    assert!(pass
+        .reports
+        .iter()
+        .all(|r| matches!(r.outcome, Outcome::Failed { .. })));
+    assert!(
+        !retry_logs
+            .iter()
+            .any(|(level, _)| *level == log::Level::Warn),
+        "same episode must not re-WARN on retry or newly added binding: {retry_logs:?}"
+    );
+    let retry_debugs = retry_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Debug)
+        .count();
+    assert_eq!(retry_debugs, 6);
+
+    phase.set(2);
+    let recovered = fake.run_ready(
+        &declared,
+        &index,
+        &mut state,
+        1_000 + BACKOFF_BASE_SECS + 1,
+        &mut |account, _| {
+            if account == "alice" {
+                Ready
+            } else {
+                Missing
+            }
+        },
+    );
+    assert_eq!(
+        outcomes(&recovered)[..3],
+        [
+            Outcome::Registered,
+            Outcome::Registered,
+            Outcome::Registered
+        ]
+    );
+
+    phase.set(3);
+    let new_episode_logs = crate::test_log_capture::capture_logs(|| {
+        pass = fake.run(&declared, &index, &mut state, 1_000 + BACKOFF_BASE_SECS + 2);
+    });
+    let new_warns: Vec<&str> = new_episode_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    let new_debugs: Vec<&str> = new_episode_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Debug)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    assert_eq!(new_warns.len(), 1, "new absence episode warns once: {new_warns:?}");
+    assert!(new_warns[0].contains(&format!("{KEY}.alice (3 bindings, first {URL})")));
+    assert_eq!(new_debugs.len(), 2, "remaining bindings debugged: {new_debugs:?}");
+}
+
+#[test]
+fn distinct_per_repo_failures_for_present_account_still_warn_per_binding() {
+    const THIRD: &str = "https://github.com/acme/sprockets";
+
+    let declared = parse(&config(&json!({
+        "alice": [{"repository": URL}, {"repository": OTHER}, {"repository": THIRD}],
+    })));
+    let phase = Rc::new(Cell::new(0u8));
+    let current = Rc::clone(&phase);
+    let fake = Fake::new(move |binding| match (current.get(), binding.repository.as_str()) {
+        (_, URL) => Err(anyhow::anyhow!("firewalled repository")),
+        (0, OTHER) => Err(anyhow::anyhow!("conflicting base")),
+        (_, OTHER) => Err(anyhow::anyhow!("slug collision")),
+        (_, _) => Err(anyhow::anyhow!("firewalled repository")),
+    });
+    let index = index_of(&[]);
+    let mut state = ReconcileState::default();
+
+    let mut pass = Pass::default();
+    let first_logs = crate::test_log_capture::capture_logs(|| {
+        pass = fake.run(&declared, &index, &mut state, 1_000);
+    });
+    assert!(pass
+        .reports
+        .iter()
+        .all(|r| matches!(r.outcome, Outcome::Failed { .. })));
+    let first_warns: Vec<&str> = first_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    assert_eq!(first_warns.len(), 3, "each binding WARNs on first failure: {first_warns:?}");
+    assert!(first_warns[0].contains(&format!("{KEY}.alice ({URL}): firewalled repository")));
+    assert!(first_warns[1].contains(&format!("{KEY}.alice ({OTHER}): conflicting base")));
+    assert!(first_warns[2].contains(&format!("{KEY}.alice ({THIRD}): firewalled repository")));
+
+    let repeat_logs = crate::test_log_capture::capture_logs(|| {
+        fake.run(&declared, &index, &mut state, 1_000 + BACKOFF_BASE_SECS);
+    });
+    assert!(
+        !repeat_logs
+            .iter()
+            .any(|(level, _)| *level == log::Level::Warn),
+        "unchanged per-repo failures stay at DEBUG: {repeat_logs:?}"
+    );
+    assert_eq!(
+        repeat_logs
+            .iter()
+            .filter(|(level, _)| *level == log::Level::Debug)
+            .count(),
+        3
+    );
+
+    phase.set(1);
+    let changed_logs = crate::test_log_capture::capture_logs(|| {
+        fake.run(&declared, &index, &mut state, 1_000 + BACKOFF_BASE_SECS + 240);
+    });
+    let changed_warns: Vec<&str> = changed_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    assert_eq!(changed_warns.len(), 1, "only the changed repo error WARNs: {changed_warns:?}");
+    assert!(changed_warns[0].contains(&format!("{KEY}.alice ({OTHER}): slug collision")));
+    assert_eq!(
+        changed_logs
+            .iter()
+            .filter(|(level, _)| *level == log::Level::Debug)
+            .count(),
+        2
+    );
+}
