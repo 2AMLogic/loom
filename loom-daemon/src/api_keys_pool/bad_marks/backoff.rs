@@ -11,10 +11,12 @@ const LOCAL_REASON: &str = "rate-limited (local Z.ai exponential backoff)";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Streak {
-    last_success_ms: u64,
     recent: Vec<HistoryEntry>,
     // Refusal count immediately before the retained history.
     prefix_failures: usize,
+    // The healthy proxy success already incorporated into this history.
+    #[serde(default)]
+    applied_proxy_success_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     provisional: Vec<Change>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -306,6 +308,7 @@ type Accounts = BTreeMap<String, Streak>;
 struct PoolMarks {
     marks: Vec<BadMark>,
     backoff: Accounts,
+    combined_format: bool,
 }
 
 /// Streaks as an earlier revision stored them inside the marks object.
@@ -313,7 +316,11 @@ struct PoolMarks {
 #[serde(untagged)]
 pub(super) enum LegacyStreak {
     Current(Streak),
-    Counted { failures: usize },
+    Counted {
+        failures: usize,
+        #[serde(default)]
+        cursors: BTreeMap<String, usize>,
+    },
 }
 
 pub(super) type LegacyAccounts = BTreeMap<String, LegacyStreak>;
@@ -322,8 +329,19 @@ impl From<LegacyStreak> for Streak {
     fn from(legacy: LegacyStreak) -> Self {
         match legacy {
             LegacyStreak::Current(streak) => streak,
-            LegacyStreak::Counted { failures } => Streak {
+            LegacyStreak::Counted { failures, cursors } => Streak {
                 prefix_failures: failures,
+                launches: cursors
+                    .into_iter()
+                    .map(|(launch, last_line)| {
+                        // The old cursor included its last consumed line.
+                        let log = LaunchLog {
+                            replay_from: last_line.saturating_add(1),
+                            ..LaunchLog::default()
+                        };
+                        (launch, log)
+                    })
+                    .collect(),
                 ..Streak::default()
             },
         }
@@ -333,30 +351,35 @@ impl From<LegacyStreak> for Streak {
 fn read_state(root: &Path) -> Result<PoolMarks, String> {
     #[cfg(test)]
     tests::STATE_READS.set(tests::STATE_READS.get() + 1);
-    let marks = read_pool_marks(root, "zai")?;
-    // `read_pool_marks` has validated the file; only the object shape has streaks.
-    let legacy = std::fs::read_to_string(marks_path(root, "zai"))
-        .ok()
-        .and_then(|body| parse_marks(&body).ok())
-        .map(|(_, legacy)| legacy)
-        .unwrap_or_default();
+    let MarksFile { marks, legacy } = read_marks_file(root, "zai")?;
+    let combined_format = legacy.is_some();
+    let backoff = read_accounts(root, legacy.unwrap_or_default())?;
+    Ok(PoolMarks {
+        marks,
+        backoff,
+        combined_format,
+    })
+}
+
+fn read_accounts(root: &Path, legacy: LegacyAccounts) -> Result<Accounts, String> {
     let mut backoff: Accounts = read_json(&state_path(root))?.unwrap_or_default();
     for (name, streak) in legacy {
+        // A previous install may have saved the new state before replacing
+        // its combined marks file. The sidecar owns the newer record.
         backoff.entry(name).or_insert_with(|| streak.into());
     }
-    Ok(PoolMarks { marks, backoff })
+    Ok(backoff)
 }
 
 /// Move streaks saved in the object-shaped marks file to the sibling file.
 pub(super) fn migrate_legacy(root: &Path) -> Result<(), String> {
-    let path = marks_path(root, "zai");
-    let Ok(body) = std::fs::read_to_string(&path) else {
-        return Ok(());
-    };
-    match parse_marks(&body) {
-        Ok((_, legacy)) if !legacy.is_empty() => write_state(root, &read_state(root)?.backoff),
-        _ => Ok(()),
+    if let Some(legacy) = read_marks_file(root, "zai")?
+        .legacy
+        .filter(|legacy| !legacy.is_empty())
+    {
+        write_state(root, &read_accounts(root, legacy)?)?;
     }
+    Ok(())
 }
 
 fn write_state(root: &Path, accounts: &Accounts) -> Result<(), String> {
@@ -464,13 +487,15 @@ fn install(root: &Path, mut pending: Pending) -> Result<(), String> {
     for change in pending.changes {
         changed |= change.replace(&mut pool.marks, &pending.account, false);
     }
-    if changed {
+    pool.backoff.insert(pending.account, pending.streak);
+    // Save every account's migrated state before dropping the combined file.
+    // Keep the journal until both files are installed, including on a retry.
+    write_state(root, &pool.backoff)?;
+    if changed || pool.combined_format {
         pool.marks
             .sort_by(|a, b| (&a.name, &a.model_class).cmp(&(&b.name, &b.model_class)));
-        write_marks(root, "zai", &pool.marks)?;
+        write_marks_array(root, "zai", &pool.marks)?;
     }
-    pool.backoff.insert(pending.account, pending.streak);
-    write_state(root, &pool.backoff)?;
     if let Some(id) = pending.receipt {
         deferred::remove(root, id)?;
     }
@@ -543,15 +568,25 @@ fn noted_success(root: &Path, name: &str) -> u64 {
         .unwrap_or(0)
 }
 
-// Best effort and lock-free: losing it only forgoes ordering a late refusal.
+// Serialize timestamp replacements independently of the pool journal. A
+// delayed success must not overwrite a newer proxy observation.
 fn note_success(root: &Path, name: &str, at_ms: u64) {
-    if noted_success(root, name) >= at_ms {
-        return;
-    }
     let path = success_path(root, name);
     let Some(dir) = path.parent() else { return };
     let write = || -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        let lock = std::fs::File::open(dir)?;
+        #[cfg(not(unix))]
+        let lock = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(".lock"))?;
+        lock.lock()?;
+        if noted_success(root, name) >= at_ms {
+            return Ok(());
+        }
         let mut tmp = tempfile::Builder::new()
             .prefix(crate::fs_util::STAGING_PREFIX)
             .rand_bytes(crate::fs_util::STAGING_RAND_LEN)
@@ -735,21 +770,11 @@ impl Streak {
     fn insert(&mut self, entry: HistoryEntry) {
         let at_ms = entry.at_ms();
         let i = self.recent.partition_point(|e| e.at_ms() <= at_ms);
-        if matches!(entry, HistoryEntry::Success { .. }) {
-            // A later delivery can put a refusal between two successes.
-            // Only resets at the same instant are interchangeable.
-            if matches!(self.recent[..i].last(), Some(HistoryEntry::Success { success_ms, .. }) if *success_ms == at_ms)
-            {
-                return;
-            }
-            self.last_success_ms = self.last_success_ms.max(at_ms);
-        } else if at_ms < self.last_success_ms
-            && self
-                .recent
-                .first()
-                .is_none_or(|e| self.last_success_ms < e.at_ms())
+        // A later delivery can put a refusal between two successes.
+        // Only resets at the same instant are interchangeable.
+        if matches!(entry, HistoryEntry::Success { .. })
+            && matches!(self.recent[..i].last(), Some(HistoryEntry::Success { success_ms }) if *success_ms == at_ms)
         {
-            // The reset and everything before it have aged out of the history.
             return;
         }
         self.recent.insert(i, entry);
@@ -982,13 +1007,19 @@ fn plan(
     let before_all = marks.clone();
     marks.retain(|m| m.name == name);
     let mut streak = pool.backoff.get(name).cloned().unwrap_or_default();
-    streak.last_success_ms = streak.last_success_ms.max(noted_success(root, name));
+    let success_ms = noted_success(root, name);
+    let mut changed = success_ms > streak.applied_proxy_success_ms;
+    if changed {
+        // The success resets the count at its own time. Earlier responses
+        // still contribute their original model-scoped holds.
+        streak.insert(HistoryEntry::Success { success_ms });
+        streak.applied_proxy_success_ms = success_ms;
+    }
     let now = epoch_now();
     let before = marks.clone();
     streak.restore_independent(name, &mut marks);
     streak.prune(now);
     let mut updates = Vec::new();
-    let mut changed = false;
     for (line, event) in events {
         changed |= streak.apply(*line, event, launch, class, &jitter, &mut updates);
     }
@@ -1326,7 +1357,7 @@ mod tests {
     }
 
     #[test]
-    fn a_late_refusal_older_than_a_healthy_success_is_ignored() {
+    fn an_expired_late_refusal_does_not_extend_the_streak_past_proxy_success() {
         const T: u64 = 1_800_000_000;
         let _clock = test_clock::pin(T);
         let tmp = tempfile::tempdir().unwrap();

@@ -341,13 +341,23 @@ pub fn read_marks(root: &Path, provider: &str) -> Result<Vec<BadMark>, String> {
 }
 
 fn read_pool_marks(root: &Path, provider: &str) -> Result<Vec<BadMark>, String> {
+    read_marks_file(root, provider).map(|file| file.marks)
+}
+
+#[derive(Default)]
+struct MarksFile {
+    marks: Vec<BadMark>,
+    legacy: Option<backoff::LegacyAccounts>,
+}
+
+fn read_marks_file(root: &Path, provider: &str) -> Result<MarksFile, String> {
     let path = marks_path(root, provider);
     let body = match std::fs::read_to_string(&path) {
         Ok(body) => body,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MarksFile::default()),
         Err(e) => return Err(format!("cannot read {} ({:?})", path.display(), e.kind())),
     };
-    parse_marks(&body).map(|(marks, _)| marks).map_err(|e| {
+    parse_marks(&body).map_err(|e| {
         format!(
             "{} is not a valid bad-marks file ({:?} error at line {}, column {}); exhaustion \
              state for provider {provider:?} is unknown. Repair the JSON, or delete the file \
@@ -363,7 +373,7 @@ fn read_pool_marks(root: &Path, provider: &str) -> Result<Vec<BadMark>, String> 
 /// The marks file is a bare array. An earlier revision of this change wrote
 /// `{"marks": [...], "backoff": {...}}`; read that shape too, so a rollout can
 /// read both while writing only the array.
-fn parse_marks(body: &str) -> Result<(Vec<BadMark>, backoff::LegacyAccounts), serde_json::Error> {
+fn parse_marks(body: &str) -> Result<MarksFile, serde_json::Error> {
     #[derive(serde::Deserialize)]
     struct Object {
         marks: Vec<BadMark>,
@@ -372,9 +382,15 @@ fn parse_marks(body: &str) -> Result<(Vec<BadMark>, backoff::LegacyAccounts), se
     }
     if body.trim_start().starts_with('{') {
         let object: Object = serde_json::from_str(body)?;
-        return Ok((object.marks, object.backoff));
+        return Ok(MarksFile {
+            marks: object.marks,
+            legacy: Some(object.backoff),
+        });
     }
-    serde_json::from_str(body).map(|marks| (marks, Default::default()))
+    Ok(MarksFile {
+        marks: serde_json::from_str(body)?,
+        legacy: None,
+    })
 }
 
 fn write_marks(root: &Path, provider: &str, marks: &[BadMark]) -> Result<(), String> {
@@ -383,6 +399,10 @@ fn write_marks(root: &Path, provider: &str, marks: &[BadMark]) -> Result<(), Str
         // object shape: move them to the sibling file first.
         backoff::migrate_legacy(root)?;
     }
+    write_marks_array(root, provider, marks)
+}
+
+fn write_marks_array(root: &Path, provider: &str, marks: &[BadMark]) -> Result<(), String> {
     let dir = provider_dir(root, provider);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     restrict_dir(&dir);

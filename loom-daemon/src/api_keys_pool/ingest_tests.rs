@@ -1135,6 +1135,55 @@ fn object_shaped_marks_store_is_read_and_its_streaks_survive_the_next_write() {
 }
 
 #[test]
+fn zai_migration_preserves_inclusive_legacy_launch_cursor() {
+    let _clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
+    let marks = paths::provider_dir(&root, "zai").join(bad_marks::BAD_MARKS_FILE);
+    let legacy = serde_json::json!({
+        "marks": [], "backoff": {"alpha": {"failures": 1, "cursors": {"existing-run": 1}}}
+    });
+    std::fs::write(&marks, legacy.to_string()).unwrap();
+    bad_marks::mark_bad(&root, "zai", "beta", "hold", Some(30)).unwrap();
+
+    let refusal = "Error: rate limit reached";
+    let log = zai_launch("existing-run", "opencode", refusal);
+    let ingest = |log| {
+        ingest_launch_log(tmp.path(), log, "", Some(1))
+            .unwrap()
+            .mark
+    };
+    assert!(ingest(&log).is_none(), "line 1 already counted in the old store");
+    let next = ingest(&format!("{log}{refusal}\n")).unwrap();
+    assert!((T0 + 48..=T0 + 72).contains(&next.resets_at.unwrap()), "{next:?}");
+}
+
+#[test]
+fn zai_migration_rewrites_combined_store_on_success_only() {
+    let _clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
+    let dir = paths::provider_dir(&root, "zai");
+    let marks = dir.join(bad_marks::BAD_MARKS_FILE);
+    std::fs::write(&marks, r#"{"marks":[],"backoff":{"beta":{"failures":1,"cursors":{}}}}"#)
+        .unwrap();
+    let log = zai_launch("success", "opencode", r#"{"type":"text","part":{"text":"OK"}}"#);
+    assert!(ingest_launch_log(tmp.path(), &log, "", Some(0)).is_none());
+    let body = std::fs::read_to_string(&marks).unwrap();
+    let legacy: Vec<serde_json::Value> = serde_json::from_str(&body).expect("bare array");
+    assert!(legacy.is_empty());
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join(".bad_accounts.backoff.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["beta"]["prefix_failures"], 1);
+    assert_eq!(state["alpha"]["recent"][0]["Success"]["success_ms"], T0 * 1000);
+    let accounts = registry::list_provider(&root, "zai").unwrap();
+    assert!(accounts.iter().all(|account| account.selectable()));
+}
+
+#[test]
 fn invalid_marks_store_withholds_keys_and_preserves_the_file() {
     let tmp = zai_workspace();
     let root = pool_root(tmp.path());
@@ -1873,6 +1922,77 @@ fn zai_late_success_preserves_only_the_refusals_that_followed_it() {
     assert!(refuse("late-pre-success-refusal", T0 + 2).is_none());
     let third = refuse("last", T0 + 300).unwrap();
     assert!((96..=144).contains(&(third.resets_at.unwrap() - (T0 + 300))), "{third:?}");
+}
+
+#[test]
+fn zai_healthy_proxy_success_preserves_late_launch_hold_for_its_model() {
+    use crate::api_keys_pool::select_api_key_for;
+
+    let _clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
+    bad_marks::observe_zai(
+        &root,
+        "alpha",
+        Some("glm-5.1"),
+        bad_marks::ZaiResponse::Success { at_ms: T0 * 1000 },
+        || {},
+    )
+    .unwrap();
+
+    let log = zai_launch("late-refusal", "opencode", "Error: rate limit reached");
+    let mark = ingest_launch_log_since(tmp.path(), &log, "", Some(1), Some(T0 - 3))
+        .unwrap()
+        .mark
+        .expect("success must preserve an earlier refusal's model hold");
+    assert!((T0 + 21..=T0 + 33).contains(&mark.resets_at.unwrap()), "{mark:?}");
+    let select = |class| {
+        select_api_key_for(tmp.path(), "zai", Some("TEST_KEY"), Some(class), None)
+            .unwrap()
+            .name
+    };
+    assert_eq!(select("glm-5"), "beta");
+    assert_eq!(select("glm-5.1"), "alpha");
+}
+
+#[test]
+fn zai_healthy_proxy_success_resets_streak_with_earlier_launch_history() {
+    use crate::api_keys_pool::MarkWrite;
+
+    let _clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    let success = zai_launch("old-success", "opencode", r#"{"type":"text","part":{"text":"OK"}}"#);
+    assert!(ingest_launch_log_since(tmp.path(), &success, "", Some(0), Some(T0 - 180)).is_none());
+    bad_marks::observe_zai(
+        &root,
+        "alpha",
+        Some("glm-5.1"),
+        bad_marks::ZaiResponse::Success { at_ms: T0 * 1000 },
+        || {},
+    )
+    .unwrap();
+
+    let log = zai_launch("late-refusal", "opencode", "Error: rate limit reached");
+    assert!(ingest_launch_log_since(tmp.path(), &log, "", Some(1), Some(T0 - 120))
+        .unwrap()
+        .mark
+        .is_none());
+    let next = bad_marks::observe_zai(
+        &root,
+        "alpha",
+        Some("glm-5.1"),
+        bad_marks::ZaiResponse::Refusal {
+            at_ms: T0 * 1000 + 1,
+        },
+        || {},
+    )
+    .unwrap();
+    let [(_, MarkWrite::Written(mark))] = next.as_slice() else {
+        panic!("expected one written mark, got {next:?}");
+    };
+    assert!((T0 + 24..=T0 + 36).contains(&mark.resets_at.unwrap()), "{mark:?}");
 }
 
 #[test]
