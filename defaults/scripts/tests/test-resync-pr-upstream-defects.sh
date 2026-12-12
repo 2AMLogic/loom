@@ -487,6 +487,32 @@ else
     AFTER="$(git -C "$AH_ADD" status --short; find "$AH_ADD" -path "$AH_ADD/.git" -prune -o -type f -exec cksum {} + | sort)"
     assert_eq "$BEFORE" "$AFTER" "agents/hooks.json proof leaves the PR head checkout untouched"
 
+    # The same addition is installer output only when the diff base allows it.
+    AH_IGNORE="$WORKDIR/ah-add-ignored"
+    mkdir -p "$AH_IGNORE/.agents" "$AH_IGNORE/.loom/hooks"
+    git -C "$AH_IGNORE" init -q
+    printf '/.agents/*.json\n' > "$AH_IGNORE/.gitignore"
+    git -C "$AH_IGNORE" add .gitignore
+    git -C "$AH_IGNORE" commit -qm "ignore agent JSON"
+    AH_IGNORED_BASE="$(git -C "$AH_IGNORE" rev-parse HEAD)"
+    cp -p "$REL_AH/defaults/hooks/guard-agy-bridge.sh" "$AH_IGNORE/.loom/hooks/guard-agy-bridge.sh"
+    assert_eq "" "$(_resync_replay_agents_hooks "$REL_AH" "$AH_IGNORE" 1)" "fixture: installer skips the ignored addition at the base"
+
+    printf '!/hooks.json\n' > "$AH_IGNORE/.agents/.gitignore"
+    git -C "$AH_IGNORE" add .agents/.gitignore
+    git -C "$AH_IGNORE" commit -qm "allow the hook registration"
+    AH_UNIGNORED_BASE="$(git -C "$AH_IGNORE" rev-parse HEAD)"
+    assert_contains "$(_resync_replay_agents_hooks "$REL_AH" "$AH_IGNORE" 1)" "would create .agents/hooks.json" "fixture: nested rule allows the installer to create the file"
+    cp "$AH_ADD/.agents/hooks.json" "$AH_IGNORE/.agents/hooks.json"
+    git -C "$AH_IGNORE" add .agents/hooks.json
+    git -C "$AH_IGNORE" commit -qm "add the hook registration"
+
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_IGNORE" "$AH_IGNORED_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "addition ignored at the base but allowed at the head -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "addition ignored at the base -> dirty"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_IGNORE" "$AH_UNIGNORED_BASE")"
+    assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "addition allowed by a nested exception at the base -> MANAGED"
+
     # Add with extra sibling key in head -> OFF_SURFACE & dirty
     rm -rf "$WORKDIR/ah-add-extra"; cp -a "$AH_ADD" "$WORKDIR/ah-add-extra"
     jq '. + {"extra": {}}' "$AH_ADD/.agents/hooks.json" > "$WORKDIR/ah-add-extra/.agents/hooks.json"

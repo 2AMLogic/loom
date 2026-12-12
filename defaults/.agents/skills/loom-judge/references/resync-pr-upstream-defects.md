@@ -195,7 +195,7 @@ _resync_replay_agents_hooks() (
 # RELEASE's installer writes into the diff base's copy (#17377). Like
 # .claude/settings.json, the file is a rendered JSON merge rather than a
 # byte-copy of any defaults/ file: the installer's ensure_agents_hooks_json()
-# creates it on first run (status "added", absent at <diff-base-commit>) or
+# creates it on first run (status "added", absent and unignored at the base) or
 # merges only the top-level "loom-guards" bundle into an existing JSON object
 # (status "modified", preserving every sibling key from <diff-base-commit>).
 # The head's .loom/hooks/guard-agy-bridge.sh must be a regular, non-symlink
@@ -224,7 +224,23 @@ _resync_agents_hooks_wiring() {
     cp "$rel_bridge" .loom/hooks/guard-agy-bridge.sh || exit 1
     jq -e 'type == "object"' "$head" >/dev/null 2>&1 || exit 1
     if [[ "$st" == added ]]; then
-      ! git -C "$root" cat-file -e "$base:.agents/hooks.json" 2>/dev/null || exit 1
+      local entry ignore_file git_dir ignore_rc=0
+      entry="$(git -C "$root" ls-tree "$base" -- .agents/hooks.json)" || exit 1
+      [[ -z "$entry" ]] || exit 1
+      # Restore the base's ignore files without checking out the tree. Git
+      # does not follow symlinked .gitignore files.
+      for ignore_file in .gitignore .agents/.gitignore; do
+        entry="$(git -C "$root" ls-tree "$base" -- "$ignore_file")" || exit 1
+        case "$entry" in
+          '100644 blob '*|'100755 blob '*)
+            git -C "$root" cat-file blob "$base:$ignore_file" >"$ignore_file" || exit 1 ;;
+        esac
+      done
+      # Keep Git's configured excludes, and evaluate the path as untracked
+      # even when the PR head's index already contains the addition.
+      git_dir="$(git -C "$root" rev-parse --absolute-git-dir)" || exit 1
+      git --git-dir="$git_dir" --work-tree="$scratch" check-ignore -q --no-index -- .agents/hooks.json || ignore_rc=$?
+      [[ "$ignore_rc" -eq 1 ]] || exit 1
     else
       git -C "$root" show "$base:.agents/hooks.json" >.agents/hooks.json 2>/dev/null || exit 1
       jq -e 'type == "object"' .agents/hooks.json >/dev/null 2>&1 || exit 1
@@ -484,21 +500,22 @@ that the proof is missing a case.
 **`.agents/hooks.json` is proven the same way when the PR *adds* or *modifies*
 it** (#17377). The Antigravity hook registration is a rendered JSON merge rather
 than a byte-copy of any `defaults/` file: the release's
-`ensure_agents_hooks_json` creates it on first run (absent at `DIFF_BASE`, head
-object containing only `loom-guards`) or merges only the top-level `loom-guards`
-bundle into an existing JSON object at `DIFF_BASE` while preserving every
-sibling key and value. `_resync_agents_hooks_wiring` replays the release's own
+`ensure_agents_hooks_json` creates it on first run when it is absent and Git
+ignore rules allow the addition at `DIFF_BASE`. The resulting object contains
+only `loom-guards`. For an existing JSON object, the installer merges only the
+top-level `loom-guards` bundle and preserves every sibling key and value.
+`_resync_agents_hooks_wiring` replays the release's own
 `ensure_agents_hooks_json` in a scratch directory, requires the head's
 `.loom/hooks/guard-agy-bridge.sh` to be a regular, non-symlink file matching the
 release bridge byte for byte, rejects symlinked registration paths, and requires
 the resulting JSON to equal the head's file (key order ignored, array order
 kept). A match reads `MANAGED` and needs no hand-read. Anything else — an edited
 command or extra guard entry, a changed or removed sibling key, invalid or
-unreadable JSON, a missing or unreadable `DIFF_BASE`, a missing or mismatched
-bridge, or a removed registration — reads `OFF_SURFACE` and blocks; a pin on the
-file in any spelling `is_ignored()` honours (including
-`./.loom/.agents/hooks.json`) keeps it `REPO_OWNED` and blocks. Release
-provenance and the installer dry-run still apply.
+unreadable JSON, an addition ignored at `DIFF_BASE`, a missing or unreadable
+`DIFF_BASE`, a missing or mismatched bridge, or a removed registration — reads
+`OFF_SURFACE` and blocks. A pin in any spelling `is_ignored()` honours
+(including `./.loom/.agents/hooks.json`) keeps the file `REPO_OWNED` and blocks.
+Release provenance and the installer dry-run still apply.
 
 **A removed generated skill is the one removal the retired list does not name**
 (#17282). The release's `retire_agent_skills()` deletes an installed
