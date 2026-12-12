@@ -1933,18 +1933,17 @@ resolve_default_branch() {
 # remove the temp file on every exit path without clobbering any outer trap,
 # and awk's exact exit status propagates unchanged so #16331 fail-closed
 # (_mask_failed / masker-failed) keeps working. If temp-file creation or write
-# fails, logs the scratch directory and OS error via log_hook_error, emits a
-# wire record for _mask_failed, and exits 73 (create) or 74 (write) (#17390).
+# fails, emits a diagnostic for _mask_failed and exits 126 (#17390).
 # =============================================================================
-_AWK_SCRATCH_MARK="__LOOM_AWK_SCRATCH_ERR__"
-_AWK_SCRATCH_RC_CREATE=73
-_AWK_SCRATCH_RC_WRITE=74
-
-_merge_awk_rc() {
-    local _cur="${!1}" _new="$2"
-    if [[ $_new -eq $_AWK_SCRATCH_RC_CREATE || $_new -eq $_AWK_SCRATCH_RC_WRITE || ( $_cur -eq 0 && $_new -ne 0 ) ]]; then
-        printf -v "$1" '%s' "$_new"
-    fi
+# The per-invocation marker separates a scratch diagnostic from text returned
+# by the scanners. The terminator also works after a pass with no final newline.
+_AWK_SCRATCH_MARK="__LOOM_AWK_SCRATCH_ERR__$$-$RANDOM-$RANDOM"$'\037'
+_emit_awk_scratch_error() {
+    local _detail="failed to $1 temporary awk program file in scratch directory '$2' ($3)"
+    _detail="${_detail//$'\r'/}"
+    _detail="${_detail//$'\n'/ }"
+    _detail="${_detail//$'\037'/ }"
+    printf '%s%s\037' "$_AWK_SCRATCH_MARK" "$_detail"
 }
 
 _run_awk_prog() {
@@ -1967,43 +1966,30 @@ _run_awk_prog() {
             _tmpdir="${_tmpdir%/}"
         done
         _template="${_tmpdir%/}/loom-guard-awk.XXXXXX"
-        _mk_rc=0
-        _tmp=$(mktemp "$_template" 2>&1) || _mk_rc=$?
-        if [[ $_mk_rc -ne 0 || -z "$_tmp" ]]; then
-            if [[ -n "$_tmp" ]]; then
-                _err="$_tmp"
-            elif [[ $_mk_rc -ne 0 ]]; then
-                _err="mktemp exited $_mk_rc"
-            else
-                _err="mktemp returned empty path"
-            fi
-            _err="${_err//$'\r'/}"
-            _err="${_err//$'\n'/; }"
-            _err="${_err//$'\037'/ }"
-            _dir_safe="${_tmpdir//$'\r'/}"
-            _dir_safe="${_dir_safe//$'\n'/ }"
-            _dir_safe="${_dir_safe//$'\037'/ }"
-            log_hook_error "failed to create temporary awk program file in scratch dir '${_dir_safe}': ${_err} (#17390)" || true
-            printf '%s\037create\037%s\037%s\n' "$_AWK_SCRATCH_MARK" "$_dir_safe" "$_err"
-            exit "$_AWK_SCRATCH_RC_CREATE"
+        # Send the pathname to the outer capture and hold stderr in the inner
+        # one. Report stderr only when mktemp fails, without another file.
+        _tmp=$(
+            {
+                _mk_err=$(mktemp "$_template" 2>&1 >&3) && exit 0
+                _mk_rc=$?
+                printf '%s%s' "$_AWK_SCRATCH_MARK" "${_mk_err:-mktemp exited $_mk_rc}"
+                exit "$_mk_rc"
+            } 3>&1
+        ) || {
+            _emit_awk_scratch_error create "$_tmpdir" "${_tmp#*"$_AWK_SCRATCH_MARK"}"
+            exit 126
+        }
+        if [[ -z "$_tmp" ]]; then
+            _emit_awk_scratch_error create "$_tmpdir" "mktemp returned empty path"
+            exit 126
         fi
         trap 'rm -f -- "$_tmp" 2>/dev/null || true' EXIT
         trap 'rm -f -- "$_tmp" 2>/dev/null || true; exit 130' INT
         trap 'rm -f -- "$_tmp" 2>/dev/null || true; exit 143' TERM
-        _wr_rc=0
-        _write_err=$({ printf '%s\n' "$_prog" >| "$_tmp"; } 2>&1) || _wr_rc=$?
-        if [[ $_wr_rc -ne 0 ]]; then
-            _err="${_write_err:-write exited $_wr_rc}"
-            _err="${_err//$'\r'/}"
-            _err="${_err//$'\n'/; }"
-            _err="${_err//$'\037'/ }"
-            _dir_safe="${_tmpdir//$'\r'/}"
-            _dir_safe="${_dir_safe//$'\n'/ }"
-            _dir_safe="${_dir_safe//$'\037'/ }"
-            log_hook_error "failed to write temporary awk program file in scratch dir '${_dir_safe}': ${_err} (#17390)" || true
-            printf '%s\037write\037%s\037%s\n' "$_AWK_SCRATCH_MARK" "$_dir_safe" "$_err"
-            exit "$_AWK_SCRATCH_RC_WRITE"
-        fi
+        _write_err=$({ printf '%s\n' "$_prog" >| "$_tmp"; } 2>&1) || {
+            _emit_awk_scratch_error write "$_tmpdir" "${_write_err:-write exited $?}"
+            exit 126
+        }
         if [[ ${#_opts[@]} -gt 0 && $# -gt 0 ]]; then
             awk "${_opts[@]}" -f "$_tmp" "$@"
         elif [[ ${#_opts[@]} -gt 0 ]]; then
@@ -5583,15 +5569,16 @@ heredoc_subst_span_text() {
         *'$('*|*'`'*) ;;
         *) return 0 ;;
     esac
-    local _rc=0
     _HD_SPAN_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_HDSUBST_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
-        END { printf "%s", heredoc_unquoted_subst_spans(buf) }') || _rc=$?
-    if [[ $_rc -eq $_AWK_SCRATCH_RC_CREATE || $_rc -eq $_AWK_SCRATCH_RC_WRITE ]]; then
-        printf '%s\n' "$_HD_SPAN_TEXT"
-        _HD_SPAN_TEXT=""
-    fi
-    return "$_rc"
+        END { printf "%s", heredoc_unquoted_subst_spans(buf) }') || {
+        local _rc=$?
+        if [[ "$_HD_SPAN_TEXT" == "$_AWK_SCRATCH_MARK"* ]]; then
+            printf '%s' "$_HD_SPAN_TEXT"
+            _HD_SPAN_TEXT=""
+        fi
+        return "$_rc"
+    }
 }
 
 # =============================================================================
@@ -6036,15 +6023,16 @@ dq_subst_span_text() {
         *'$('*|*'`'*) ;;
         *) return 0 ;;
     esac
-    local _rc=0
     _DQ_SPAN_TEXT=$(printf '%s' "$1" | _run_awk_prog -- "$_MASKHEREDOC_AWK""$_DQSUBST_AWK"'
         { buf = buf (NR > 1 ? "\n" : "") $0 }
-        END { _DQHAS = 0; _DQSPANS = ""; _dq_t = dq_subst_spans(buf, 0); if (_DQHAS) printf "%s", _dq_t }') || _rc=$?
-    if [[ $_rc -eq $_AWK_SCRATCH_RC_CREATE || $_rc -eq $_AWK_SCRATCH_RC_WRITE ]]; then
-        printf '%s\n' "$_DQ_SPAN_TEXT"
-        _DQ_SPAN_TEXT=""
-    fi
-    return "$_rc"
+        END { _DQHAS = 0; _DQSPANS = ""; _dq_t = dq_subst_spans(buf, 0); if (_DQHAS) printf "%s", _dq_t }') || {
+        local _rc=$?
+        if [[ "$_DQ_SPAN_TEXT" == "$_AWK_SCRATCH_MARK"* ]]; then
+            printf '%s' "$_DQ_SPAN_TEXT"
+            _DQ_SPAN_TEXT=""
+        fi
+        return "$_rc"
+    }
 }
 
 
@@ -9560,69 +9548,29 @@ ask() {
 # the cause, so the operator fixes awk rather than the hook.
 # =============================================================================
 _MASKER_FAILED=""
-_MASKER_SCRATCH_OP=""
-_MASKER_SCRATCH_DIR=""
-_MASKER_SCRATCH_ERR=""
-_mask_extract_scratch() {
-    local _out_var="$1"
-    local _raw="${!_out_var}" _cleaned="" _has_cleaned=0 _rest="" _line="" _body="" _op="" _dir="" _err=""
-    [[ -n "$_raw" ]] || return 0
-    _rest="$_raw"
-    while :; do
-        if [[ "$_rest" == *$'\n'* ]]; then
-            _line="${_rest%%$'\n'*}"
-            _rest="${_rest#*$'\n'}"
-        else
-            _line="$_rest"
-            _rest=""
-        fi
-        case "$_line" in
-            "${_AWK_SCRATCH_MARK}"$'\037'*)
-                _body="${_line#"${_AWK_SCRATCH_MARK}"$'\037'}"
-                _op="${_body%%$'\037'*}"
-                _body="${_body#*$'\037'}"
-                _dir="${_body%%$'\037'*}"
-                _err="${_body#*$'\037'}"
-                if [[ -z "$_MASKER_SCRATCH_ERR" && -n "$_err" ]]; then
-                    _MASKER_SCRATCH_OP="${_op:-create}"
-                    _MASKER_SCRATCH_DIR="$_dir"
-                    _MASKER_SCRATCH_ERR="$_err"
-                fi
-                ;;
-            *)
-                if (( _has_cleaned )); then
-                    _cleaned="${_cleaned}"$'\n'"${_line}"
-                else
-                    _cleaned="$_line"
-                    _has_cleaned=1
-                fi
-                ;;
-        esac
-        [[ -n "$_rest" ]] || break
-    done
-    printf -v "$_out_var" '%s' "$_cleaned"
-    return 0
-}
+_MASKER_SCRATCH_PASS=""
+_MASKER_SCRATCH_DETAIL=""
 _mask_failed() {
     local _pass="$1" _rc="$2" _out_var="${3:-}"
     _MASKER_FAILED="${_MASKER_FAILED}${_MASKER_FAILED:+,}${_pass}"
-    if [[ "$_rc" -eq "$_AWK_SCRATCH_RC_CREATE" || "$_rc" -eq "$_AWK_SCRATCH_RC_WRITE" ]]; then
-        if [[ -n "$_out_var" ]]; then
-            _mask_extract_scratch "$_out_var"
-        fi
-        local _log_op="create"
-        [[ "$_rc" -eq "$_AWK_SCRATCH_RC_WRITE" ]] && _log_op="write"
-        if [[ -z "$_MASKER_SCRATCH_ERR" ]]; then
-            _MASKER_SCRATCH_OP="$_log_op"
-            _MASKER_SCRATCH_DIR="${TMPDIR:-/tmp}"
-            _MASKER_SCRATCH_ERR="scratch-file failure (exit $_rc)"
-            log_hook_error "awk pass '${_pass}' could not run: failed to ${_MASKER_SCRATCH_OP} temporary awk program file in scratch dir '${_MASKER_SCRATCH_DIR}' (${_MASKER_SCRATCH_ERR}); the command is denied masker-failed:scratch-file (#17390)" || true
-        else
-            log_hook_error "awk pass '${_pass}' could not run (scratch-file ${_MASKER_SCRATCH_OP} failure in '${_MASKER_SCRATCH_DIR}'); the command is denied masker-failed:scratch-file (#17390)" || true
-        fi
-    else
-        log_hook_error "awk pass '${_pass}' exited ${_rc} with no output; the command is denied masker-failed (#16331)" || true
+    if [[ -n "$_out_var" && "${!_out_var}" == *"$_AWK_SCRATCH_MARK"*$'\037'* ]]; then
+        local _output="${!_out_var}" _record _detail=""
+        # Keep the successful scan output for the existing checks. A later
+        # failing scan can change the exit status, so inspect the records.
+        while [[ "$_output" == *"$_AWK_SCRATCH_MARK"*$'\037'* ]]; do
+            _record="${_output#*"$_AWK_SCRATCH_MARK"}"
+            _detail="${_record%%$'\037'*}"
+            _output="${_output%%"$_AWK_SCRATCH_MARK"*}${_record#*$'\037'}"
+            if [[ -z "$_MASKER_SCRATCH_DETAIL" ]]; then
+                _MASKER_SCRATCH_PASS="$_pass"
+                _MASKER_SCRATCH_DETAIL="$_detail"
+            fi
+            log_hook_error "awk pass '${_pass}' could not run. ${_detail}. The command is denied as masker-failed:scratch-file (#17390)" || true
+        done
+        printf -v "$_out_var" '%s' "$_output"
+        return 0
     fi
+    log_hook_error "awk pass '${_pass}' exited ${_rc} with no output; the command is denied masker-failed (#16331)" || true
     return 0
 }
 
@@ -10654,16 +10602,12 @@ _RM_CD_MARK=$'\037'
 _RM_CDUNRES_MARK=$'\035'
 
 extract_rm_targets() {
-    # Propagate the FIRST awk pass's non-zero exit (#16331). The `return 0`
-    # that used to end this function swallowed it, handing the caller an empty
-    # target list with a clean status -- a silent allow for every rm-scope
-    # deny site below. The caller records the failure with `|| _mask_failed`,
-    # and the final ALLOW at the end of this file refuses to fire.
-    local _rm_rc=0 _sub_rc=0
+    # Remember any failed pass even if a later pass succeeds (#16331). The
+    # caller records the failure with `|| _mask_failed` and still checks the
+    # targets that the successful passes produced.
+    local _rm_rc=0
     _extract_rm_targets_scan "$1" "" "$CWD" || _rm_rc=$?
-    _sub_rc=0
-    heredoc_subst_span_text "$1" || _sub_rc=$?
-    _merge_awk_rc _rm_rc "$_sub_rc"
+    heredoc_subst_span_text "$1" || _rm_rc=$?
     if [[ -n "$_HD_SPAN_TEXT" ]]; then
         # An unquoted heredoc body's `$( … )` runs in whatever directory the
         # OUTER command had reached by then. The span pass cannot see that
@@ -10672,9 +10616,7 @@ extract_rm_targets() {
         # the session cwd (#15169 review).
         local _span_unres=0
         printf '%s' "$1" | grep -qE '(^|[;&|({[:space:]])cd([[:space:]]|$)' && _span_unres=1
-        _sub_rc=0
-        _extract_rm_targets_scan "$_HD_SPAN_TEXT" "$_RM_SPAN_MARK" "$CWD" "$_span_unres" || _sub_rc=$?
-        _merge_awk_rc _rm_rc "$_sub_rc"
+        _extract_rm_targets_scan "$_HD_SPAN_TEXT" "$_RM_SPAN_MARK" "$CWD" "$_span_unres" || _rm_rc=$?
     fi
     return "$_rm_rc"
 }
@@ -12604,29 +12546,18 @@ rm_scope_literal_same_command_resolve() {
 # them pays nothing at all.
 # =============================================================================
 extract_write_targets() {
-    # Propagate the FIRST awk pass's non-zero exit (#16331) -- same contract as
-    # extract_rm_targets() just above; a `return 0` here used to hand the
-    # caller an empty list with a clean status (silent allow for every
-    # worktree-write-confinement deny site).
-    local _wt_rc=0 _sub_rc=0
+    # Preserve failures and available targets as in extract_rm_targets().
+    local _wt_rc=0
     _extract_write_targets_scan "$1" "$2" || _wt_rc=$?
-    _sub_rc=0
-    heredoc_subst_span_text "$1" || _sub_rc=$?
-    _merge_awk_rc _wt_rc "$_sub_rc"
+    heredoc_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_HD_SPAN_TEXT" ]]; then
-        _sub_rc=0
-        _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" || _sub_rc=$?
-        _merge_awk_rc _wt_rc "$_sub_rc"
+        _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" || _wt_rc=$?
     fi
     # A third text over the same scanner (#16823): the live substitutions that
     # hide behind a double quote, which the first scan cannot see through.
-    _sub_rc=0
-    dq_subst_span_text "$1" || _sub_rc=$?
-    _merge_awk_rc _wt_rc "$_sub_rc"
+    dq_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_DQ_SPAN_TEXT" ]]; then
-        _sub_rc=0
-        _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" || _sub_rc=$?
-        _merge_awk_rc _wt_rc "$_sub_rc"
+        _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" || _wt_rc=$?
     fi
     return "$_wt_rc"
 }
@@ -18022,8 +17953,8 @@ done
 # copy of $COMMAND.
 # =============================================================================
 if [[ -n "$_MASKER_FAILED" ]]; then
-    if [[ -n "$_MASKER_SCRATCH_ERR" ]]; then
-        deny "BLOCKED [masker-failed]: failed to ${_MASKER_SCRATCH_OP} temporary awk program file in scratch directory '${_MASKER_SCRATCH_DIR}' (${_MASKER_SCRATCH_ERR}) while running hook pass (${_MASKER_FAILED}), so the masked copies and segment parses every check in this guard reads are incomplete and nothing here can be proven safe. Check free space and permissions on '${_MASKER_SCRATCH_DIR}' (or set TMPDIR to a writable directory); the command is denied rather than allowed unchecked (#16331, #17390)." "masker-failed:scratch-file"  # scan-reads: none
+    if [[ -n "$_MASKER_SCRATCH_DETAIL" ]]; then
+        deny "BLOCKED [masker-failed]: ${_MASKER_SCRATCH_DETAIL} while running hook pass (${_MASKER_SCRATCH_PASS}), so the guard could not finish checking the command. Check free space and permissions on the scratch directory or set TMPDIR to a writable directory (#16331, #17390)." "masker-failed:scratch-file"  # scan-reads: none
     fi
     deny "BLOCKED [masker-failed]: an awk pass of this hook (${_MASKER_FAILED}) exited without output, so the masked copies and segment parses every check in this guard reads are incomplete and nothing here can be proven safe. Most likely the awk on this host rejected a construct in the hook (a stricter awk than the one it was written against); the command is denied rather than allowed unchecked (#16331)." "masker-failed"  # scan-reads: none
 fi
