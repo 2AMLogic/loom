@@ -307,8 +307,21 @@ impl ResetLine {
         let mut json = Vec::new();
         let trimmed = line.trim();
         if trimmed.starts_with('{') {
-            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+            if let Ok(mut value) = serde_json::from_str::<Value>(trimmed) {
                 offset = wall_clock_offset_secs(&value).unwrap_or(text_offset);
+                // OpenCode puts the raw provider JSON inside its native error
+                // envelope. Keep the envelope's header context for the body.
+                if value["type"] == "error" {
+                    if let Some(encoded) = value.pointer_mut("/error/data/responseBody") {
+                        if let Some(body) = encoded
+                            .as_str()
+                            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                            .filter(Value::is_object)
+                        {
+                            *encoded = body;
+                        }
+                    }
+                }
                 json_directives(&value, offset, &mut json);
             }
         }

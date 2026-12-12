@@ -766,7 +766,8 @@ impl ZaiLiveEvidence {
 }
 
 /// Preserve the identity (and cursor) assigned to launch records predating
-/// launchId, even when their first transcript event was a local tool result.
+/// launchId, even when their first transcript event was a local tool result
+/// or a completion with no confirmed provider.
 fn legacy_success_line(runtime: Option<&str>, line: &str) -> bool {
     match runtime {
         Some("opencode") => super::classify::is_model_output(line),
@@ -776,7 +777,7 @@ fn legacy_success_line(runtime: Option<&str>, line: &str) -> bool {
 }
 
 enum PiOutcome {
-    Success,
+    Success { from_zai: bool },
     Error(String),
 }
 
@@ -789,9 +790,10 @@ fn pi_outcome(line: &str) -> Option<PiOutcome> {
     if event["type"] != "message_end" || message["role"] != "assistant" {
         return None;
     }
+    let from_zai = message["provider"] == "zai";
     match message["stopReason"].as_str()? {
-        "stop" | "length" | "toolUse" => Some(PiOutcome::Success),
-        "error" if message["provider"] == "zai" => {
+        "stop" | "length" | "toolUse" => Some(PiOutcome::Success { from_zai }),
+        "error" if from_zai => {
             let error = message["errorMessage"].as_str()?;
             let (status, payload) = error
                 .split_once(':')
@@ -910,7 +912,7 @@ fn zai_log_events(
             let (native_success, pi_error) = match runtime {
                 Some("opencode") => (turns.first_response_part(&record.text), None),
                 Some("pi") => match pi_outcome(&record.text) {
-                    Some(PiOutcome::Success) => (true, None),
+                    Some(PiOutcome::Success { from_zai }) => (from_zai, None),
                     Some(PiOutcome::Error(error)) => (false, Some(error)),
                     None => (false, None),
                 },

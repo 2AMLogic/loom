@@ -844,7 +844,7 @@ async fn stage_zai_response(
     model: &str,
     at_ms: u64,
     failure: Option<(Classification, String)>,
-) -> Option<uuid::Uuid> {
+) -> Option<fleet::PendingZaiResponse> {
     let (Some(site), Some(account)) =
         (record.site().cloned(), record.pool_account().map(str::to_owned))
     else {
@@ -879,6 +879,7 @@ async fn stage_zai_response(
             None => (Some(model.as_str()), bad_marks::ZaiResponse::Success { at_ms }),
         };
         fleet::prepare_zai_proxy_response(&site, &account, record.pool_generation, class, response)
+            .map(Some)
     })
     .await
     {
@@ -898,12 +899,12 @@ async fn stage_zai_response(
     }
 }
 
-async fn flush_zai_response(record: &Record, id: Option<uuid::Uuid>) {
-    let (Some(site), Some(id)) = (record.site().cloned(), id) else {
+async fn flush_zai_response(record: &Record, pending: Option<fleet::PendingZaiResponse>) {
+    let Some(pending) = pending else {
         return;
     };
     let launch_id = &record.launch_id;
-    match tokio::task::spawn_blocking(move || fleet::flush_zai_proxy_response(&site, id)).await {
+    match tokio::task::spawn_blocking(move || pending.finish()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => log::warn!(
             "egress-proxy: Z.ai response will be replayed for launch={launch_id}: {error}"

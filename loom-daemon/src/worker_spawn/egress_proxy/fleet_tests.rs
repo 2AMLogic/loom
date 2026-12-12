@@ -369,6 +369,44 @@ async fn zai_proxy_commits_a_refusal_when_the_receipt_directory_is_read_only() {
     assert_eq!(chosen(&peer, Some(CLASS)), "beta");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn review_zai_proxy_forwards_a_directly_committed_refusal_before_fleet_publication() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::mpsc;
+
+    let (unblock, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let slow = TestServer::start(move |path, _| {
+        assert_eq!(path, KEY_MARKS_PATH);
+        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        (200, json!({"server_epoch":"test","accepted":1,"discarded":0}))
+    });
+    let captain = TestCaptain::start();
+    let (_dir, mut site) = host(&captain, "host-a", &["alpha"]);
+    site.link = Link::Shared(Some(Captain {
+        url: slow.url(),
+        host_id: "host-a".into(),
+    }));
+    let receipts = site.root.join(PROVIDER).join(".proxy-responses");
+    std::fs::create_dir(&receipts).unwrap();
+    std::fs::set_permissions(&receipts, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let (upstream, _) =
+        super::tests::fake_upstream_with(429, &[("Retry-After", "1800")], RATE_LIMITED).await;
+    let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
+
+    let reply = tokio::time::timeout(Duration::from_millis(1500), send(addr, key.as_str())).await;
+    let mark = active(&site, "alpha", Some(CLASS));
+    std::fs::set_permissions(&receipts, std::fs::Permissions::from_mode(0o700)).unwrap();
+    unblock.send(()).unwrap();
+    assert!(reply
+        .expect("proxy waited for the captain")
+        .starts_with("HTTP/1.1 429"));
+    let mark = mark.expect("the fallback must commit locally before replying");
+    assert_eq!(mark.resets_at, Some(mark.observed_at.unwrap() + 1800));
+    wait_for(|| (!slow.requests_to(KEY_MARKS_PATH).is_empty()).then_some(())).await;
+}
+
 /// A 2xx the proxy sees after its own refusal releases the mark — the harness
 /// retried and the provider took it — and the fleet's hold with it.
 #[tokio::test]

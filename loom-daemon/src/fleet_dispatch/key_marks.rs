@@ -193,7 +193,7 @@ impl ScopeHistory {
     fn new(record: ReportedObservation) -> Self {
         let zai = (record.provider == "zai").then(|| {
             let mut history = ZaiHistory::default();
-            history.insert(record.clone(), &record);
+            history.insert(record.clone());
             history
         });
         Self {
@@ -207,7 +207,7 @@ impl ScopeHistory {
         let accepted = self
             .zai
             .as_mut()
-            .map_or(newer, |history| history.insert(record.clone(), &self.latest));
+            .map_or(newer, |history| history.insert(record.clone()));
         if accepted && newer {
             self.latest = record;
         }
@@ -251,7 +251,7 @@ impl ScopeHistory {
 }
 
 impl ZaiHistory {
-    fn insert(&mut self, record: ReportedObservation, latest: &ReportedObservation) -> bool {
+    fn insert(&mut self, record: ReportedObservation) -> bool {
         if let Some(deadline) = record.resets_at {
             if self
                 .recovery
@@ -292,9 +292,8 @@ impl ZaiHistory {
                 true
             }
         });
-        if cleared_until == 0 && order_key(latest) > order_key(&record) {
-            return false;
-        }
+        // An older failure can still be in flight. Keep this recovery
+        // even if it clears none of the failures already received.
         self.cleared_until = self.cleared_until.max(cleared_until);
         self.recovery = Some(record);
         true
@@ -616,8 +615,33 @@ mod tests {
     fn an_older_recovery_cannot_clear_a_newer_failure() {
         let mut exchange = Exchange::new();
         report(&mut exchange, A, &[failure(KeyMarkKind::Exhausted, NOW, NOW + 3_600)]);
-        assert_discarded(report(&mut exchange, B, &[recovery(NOW - 1)]));
+        assert_eq!(report(&mut exchange, B, &[recovery(NOW - 1)]).counts(), (1, 0));
         assert_eq!(live(&mut exchange, NOW)[0].kind, KeyMarkKind::Exhausted);
+    }
+
+    #[test]
+    fn review_zai_late_refusal_cannot_revive_a_hold_from_before_recovery() {
+        use KeyMarkKind::RateLimited;
+        let mut exchange = Exchange::new();
+        let class = "glm-5.3-flash";
+        let recent = scoped(failure(RateLimited, NOW - 10, NOW + 50), class);
+        let recovered = scoped(recovery(NOW - 15), class);
+        let delayed = scoped(failure(RateLimited, NOW - 20, NOW + 1780), class);
+
+        report(&mut exchange, A, &[recent]);
+        report(&mut exchange, B, &[recovered]);
+        report(&mut exchange, A, &[delayed]);
+
+        let active = live(&mut exchange, NOW);
+        assert!(active
+            .iter()
+            .any(|record| record.resets_at == Some(NOW + 50)));
+        assert!(active
+            .iter()
+            .all(|record| record.resets_at != Some(NOW + 1780)));
+        assert!(live(&mut exchange, NOW + 50)
+            .iter()
+            .all(|record| record.kind == KeyMarkKind::Recovered));
     }
 
     /// Equal `observed_at`: a failure outranks a recovery whichever arrives

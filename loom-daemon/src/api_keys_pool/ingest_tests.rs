@@ -2226,7 +2226,7 @@ fn zai_pi_completed_assistant_response_resets_the_key() {
         ("assistant", "error"),
         ("assistant", "aborted"),
     ] {
-        let event = serde_json::json!({"type":"message_end","message":{"role":role,"stopReason":reason,"usage":{"input":1,"output":0}}});
+        let event = serde_json::json!({"type":"message_end","message":{"role":role,"provider":"zai","stopReason":reason,"usage":{"input":1,"output":0}}});
         assert!(ingest_launch_log(
             tmp.path(),
             &zai_launch(reason, "pi", &event.to_string()),
@@ -2237,9 +2237,91 @@ fn zai_pi_completed_assistant_response_resets_the_key() {
     }
     assert!((48..=72).contains(&refuse("second")));
     clock.set(T0 + 120);
-    let success = r#"{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"input":3,"output":2}}}"#;
+    let success = r#"{"type":"message_end","message":{"role":"assistant","provider":"zai","stopReason":"stop","usage":{"input":3,"output":2}}}"#;
     assert!(ingest_launch_log(tmp.path(), &zai_launch("ok", "pi", success), "", Some(0)).is_none());
     assert!((24..=36).contains(&refuse("third")));
+}
+
+#[test]
+fn review_zai_opencode_uses_retry_after_in_serialized_response_body() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let mut event: serde_json::Value = serde_json::from_str(CAPTURED_ZAI_RATE_LIMIT_EVENT).unwrap();
+    event["timestamp"] = (T0 * 1000).into();
+    let data = &mut event["error"]["data"];
+    let mut body: serde_json::Value =
+        serde_json::from_str(data["responseBody"].as_str().unwrap()).unwrap();
+    body["error"]["retry_after"] = 1800.into();
+    data["responseBody"] = body.to_string().into();
+
+    let log = zai_launch("native-error", "opencode", &event.to_string());
+    let mark = ingest_launch_log(tmp.path(), &log, "", Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert_eq!(mark.resets_at, Some(T0 + 1800));
+    let select = || {
+        crate::api_keys_pool::select::select_api_key_for(
+            tmp.path(),
+            "zai",
+            None,
+            Some("glm-5"),
+            None,
+        )
+    };
+    clock.set(T0 + 37);
+    assert!(select().is_err());
+    clock.set(T0 + 1800);
+    assert_eq!(select().unwrap().name, "alpha");
+}
+
+#[test]
+fn review_zai_pi_only_recovers_on_a_completion_from_zai() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let log =
+        zai_launch("refusal", "opencode", "HTTP/1.1 429 Too Many Requests\nRetry-After: 1800");
+    let mark = ingest_launch_log(tmp.path(), &log, "", Some(1))
+        .unwrap()
+        .mark
+        .unwrap();
+    assert_eq!(mark.resets_at, Some(T0 + 1800));
+
+    clock.set(T0 + 11);
+    for (id, provider) in [
+        ("switched", Some("openai")),
+        ("unattributed", None),
+        ("matching", Some("zai")),
+    ] {
+        let mut event = serde_json::json!({"type":"message_end","message":{
+            "role":"assistant","stopReason":"stop","model":"glm-5",
+            "usage":{"input":3,"output":2}
+        }});
+        if let Some(provider) = provider {
+            event["message"]["provider"] = provider.into();
+        }
+        let log = zai_launch(id, "pi", &event.to_string());
+        assert!(ingest_launch_log(tmp.path(), &log, "", Some(0)).is_none());
+        let held = bad_marks::active_mark_for_class(
+            &pool_root(tmp.path()),
+            "zai",
+            "alpha",
+            Some("glm-5"),
+            bad_marks::epoch_now(),
+        )
+        .unwrap();
+        if provider == Some("zai") {
+            assert!(held.is_none());
+        } else {
+            assert_eq!(
+                held.and_then(|mark| mark.resets_at),
+                Some(T0 + 1800),
+                "{id} must leave the Z.ai hold in place",
+            );
+        }
+    }
 }
 
 #[test]
@@ -2395,7 +2477,7 @@ fn zai_delayed_native_events_use_the_response_timestamp() {
 
     clock.set(T0 + 50);
     let event = serde_json::json!({"type":"message_end","message":{"role":"assistant",
-        "stopReason":"stop","timestamp":T0 * 1000 + 100,"usage":{"output":1}}});
+        "provider":"zai","stopReason":"stop","timestamp":T0 * 1000 + 100,"usage":{"output":1}}});
     let success = zai_launch("earlier", "pi", &event.to_string());
     assert!(ingest_launch_log(tmp.path(), &success, "", Some(0)).is_none());
     let next = zai_launch("next", "opencode", "Error: rate limit reached");

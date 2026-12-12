@@ -505,64 +505,83 @@ pub fn recovered(
     Ok(report_recovery(site, provider, account, model_class, observed_at, outcome))
 }
 
+/// Local evidence is durable before the reply. Fleet delivery can wait
+/// until the proxy has finished forwarding it.
+pub(crate) struct PendingZaiResponse {
+    site: Site,
+    prepared: bad_marks::PreparedResponse,
+}
+
+impl PendingZaiResponse {
+    pub(crate) fn finish(self) -> Result<(), String> {
+        let applied = match self.prepared {
+            bad_marks::PreparedResponse::Staged(id) => {
+                bad_marks::apply_proxy_response(&self.site.root, id)?
+            }
+            bad_marks::PreparedResponse::Committed(applied) => applied,
+        };
+        if let Some(applied) = applied {
+            report_zai_response(&self.site.root, Some(&self.site), applied);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn prepare_zai_proxy_response(
     site: &Site,
     account: &str,
     generation: uuid::Uuid,
     class: Option<&str>,
     response: bad_marks::ZaiResponse,
-) -> Result<Option<uuid::Uuid>, String> {
-    match bad_marks::prepare_proxy_response(site, account, generation, class, response)? {
-        bad_marks::PreparedResponse::Staged(id) => Ok(Some(id)),
-        bad_marks::PreparedResponse::Committed(applied) => {
-            if let Some(applied) = applied {
-                report_zai_response(site, applied);
-            }
-            Ok(None)
-        }
-    }
-}
-
-pub(crate) fn flush_zai_proxy_response(site: &Site, id: uuid::Uuid) -> Result<(), String> {
-    if let Some(observation) = bad_marks::apply_proxy_response(&site.root, id)? {
-        report_zai_response(site, observation);
-    }
-    Ok(())
+) -> Result<PendingZaiResponse, String> {
+    let prepared = bad_marks::prepare_proxy_response(site, account, generation, class, response)?;
+    Ok(PendingZaiResponse {
+        site: site.clone(),
+        prepared,
+    })
 }
 
 pub(super) fn replay_zai_responses(site: &Site) {
     match bad_marks::replay_responses(&site.root) {
-        Ok(responses) if responses.is_empty() => {}
-        Ok(responses) => {
-            // The reaper can hold the sweep registry mutex here. The local
-            // commit is complete; peer lookups and publications both belong
-            // off this thread. Deliver each batch in observation order.
-            if let Some(runtime) = crate::http_bridge::runtime() {
-                let site = site.clone();
-                runtime.spawn_blocking(move || {
-                    for observation in responses {
-                        report_zai_response(&site, observation);
-                    }
-                });
-            } else {
-                log::warn!("api-keys pool: HTTP bridge unavailable for Z.ai replay reports");
-            }
-        }
+        Ok(responses) => publish_zai_replays(&site.root, Some(site), responses),
         Err(error) => log::warn!("api-keys pool: could not replay Z.ai responses: {error}"),
     }
 }
 
-fn report_zai_response(site: &Site, observation: bad_marks::AppliedResponse) {
-    // Replaying from another workspace may use the same shared pool but a
-    // different captain. Keep publication tied to the originating launch.
+pub(super) fn publish_zai_replays(
+    root: &Path,
+    site: Option<&Site>,
+    responses: Vec<bad_marks::AppliedResponse>,
+) {
+    if responses.is_empty() {
+        return;
+    }
+    // The reaper can hold the sweep registry mutex here. Move peer lookups
+    // and publications off that thread and keep each batch in order.
+    if let Some(runtime) = crate::http_bridge::runtime() {
+        let root = root.to_owned();
+        let site = site.cloned();
+        runtime.spawn_blocking(move || {
+            for observation in responses {
+                report_zai_response(&root, site.as_ref(), observation);
+            }
+        });
+    } else {
+        log::warn!("api-keys pool: HTTP bridge unavailable for Z.ai replay reports");
+    }
+}
+
+fn report_zai_response(root: &Path, site: Option<&Site>, observation: bad_marks::AppliedResponse) {
+    // A shared pool can serve several workspaces with different captains.
+    // Keep publication tied to the workspace that observed the response.
     let origin;
-    let site = if site.workspace == observation.workspace {
+    let site = if let Some(site) = site.filter(|site| site.workspace == observation.workspace) {
         site
     } else {
         origin = Site {
-            link: Link::for_root(&observation.workspace, &site.root),
+            link: Link::for_root(&observation.workspace, root),
             workspace: observation.workspace,
-            root: site.root.clone(),
+            root: root.to_owned(),
         };
         &origin
     };

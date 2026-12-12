@@ -212,8 +212,47 @@ fn read_receipts(root: &Path, ids: Vec<Uuid>) -> (Vec<(Uuid, ResponseReceipt)>, 
             Err(error) => unreadable = Some(error),
         }
     }
-    observations.sort_by_key(|(id, receipt)| (receipt.evidence.at_ms(), *id));
     (observations, unreadable)
+}
+
+fn ordered_receipts(root: &Path, ids: Vec<Uuid>) -> (Vec<(Uuid, ResponseReceipt)>, Option<String>) {
+    let (mut receipts, unreadable) = read_receipts(root, ids);
+    preserve_first_observations(&mut receipts);
+    receipts.sort_by_key(|(id, receipt)| (receipt.evidence.at_ms(), *id));
+    (receipts, unreadable)
+}
+
+fn preserve_first_observations(receipts: &mut [(Uuid, ResponseReceipt)]) {
+    // An exit scan can sort ahead of a live batch because its first event
+    // is earlier, yet give a later estimate for a refusal both batches saw.
+    // Give every copy the earliest time before either can advance the cursor.
+    let mut launches = BTreeMap::<_, Vec<_>>::new();
+    for (_, receipt) in receipts {
+        if let EvidenceBatch::Launch(batch) = &mut receipt.evidence {
+            launches
+                .entry((&receipt.account, &receipt.generation, &receipt.class, &batch.id))
+                .or_default()
+                .push(&mut batch.events);
+        }
+    }
+    for batches in launches.into_values().filter(|batches| batches.len() > 1) {
+        let mut first_seen = BTreeMap::<usize, u64>::new();
+        for (line, event) in batches.iter().flat_map(|events| events.iter()) {
+            let at_ms = event.at_ms();
+            first_seen
+                .entry(*line)
+                .and_modify(|earliest| *earliest = (*earliest).min(at_ms))
+                .or_insert(at_ms);
+        }
+        for (line, event) in batches.into_iter().flatten() {
+            match event {
+                ZaiObservation::LogSeen { at_ms }
+                | ZaiObservation::LogSuccess { at_ms, .. }
+                | ZaiObservation::LogResponse { at_ms, .. } => *at_ms = first_seen[line],
+                ZaiObservation::Response(_) => {}
+            }
+        }
+    }
 }
 
 // Called under the pool writer lock after the caller tried to replay the
@@ -237,7 +276,7 @@ pub(in crate::api_keys_pool) fn selection_marks(root: &Path) -> Result<Vec<BadMa
     while !ids.is_empty() {
         let (mut store, _) = MarksStore::load_zai(root)?;
         let count = ids.len();
-        let (receipts, unreadable) = read_receipts(root, ids);
+        let (receipts, unreadable) = ordered_receipts(root, ids);
         if let Some(error) = unreadable {
             return Err(error);
         }
@@ -307,7 +346,7 @@ pub(in crate::api_keys_pool) fn replay_responses(
     else {
         return Ok(Vec::new());
     };
-    let (receipts, unreadable) = read_receipts(root, ids);
+    let (receipts, unreadable) = ordered_receipts(root, receipt_ids(root)?);
     if let Some(error) = unreadable {
         log::warn!("api-keys pool: {error}");
     }
@@ -321,6 +360,25 @@ pub(in crate::api_keys_pool) fn replay_responses(
             }
         })
         .collect())
+}
+
+/// Reconcile an operator's target account while holding the pool writer lock.
+pub(in crate::api_keys_pool) fn replay_account_locked(
+    root: &Path,
+    account: &str,
+    applied: &mut Vec<AppliedResponse>,
+) -> Result<(), String> {
+    let (receipts, unreadable) = ordered_receipts(root, receipt_ids(root)?);
+    if let Some(error) = unreadable {
+        return Err(error);
+    }
+    for (id, receipt) in receipts
+        .into_iter()
+        .filter(|(_, receipt)| receipt.account == account)
+    {
+        applied.extend(apply_locked(root, id, receipt)?);
+    }
+    Ok(())
 }
 
 fn apply_locked(

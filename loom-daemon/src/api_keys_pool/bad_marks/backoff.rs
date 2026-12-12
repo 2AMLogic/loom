@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod proxy;
-pub(in crate::api_keys_pool) use proxy::stage_launch_responses;
 pub(in crate::api_keys_pool) use proxy::{
     apply_proxy_response, prepare_proxy_response, replay_responses, selection_marks,
     AppliedResponse, PreparedResponse,
 };
+pub(in crate::api_keys_pool) use proxy::{replay_account_locked, stage_launch_responses};
 
 const HISTORY: usize = 7; // From the seventh refusal even the minimum jitter reaches the cap.
 const MAX_DELAY_SECS: u64 = 900;

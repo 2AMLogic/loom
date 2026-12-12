@@ -943,7 +943,26 @@ pub fn unmark_for_class(
     if !dir.exists() {
         return Err(no_such_mark(provider, name, model_class.as_deref()));
     }
-    let _lock = lock_store(root, provider)?;
+    let mut applied = Vec::new();
+    let result = (|| {
+        let _lock = lock_store(root, provider)?;
+        if provider == "zai" {
+            backoff::replay_account_locked(root, name, &mut applied)?;
+        }
+        unmark_locked(root, provider, name, model_class.as_deref())
+    })();
+    // The operator override is local. Publish the ordinary reports from
+    // the committed receipts after dropping the pool lock.
+    super::fleet::publish_zai_replays(root, None, applied);
+    result
+}
+
+fn unmark_locked(
+    root: &Path,
+    provider: &str,
+    name: &str,
+    model_class: Option<&str>,
+) -> Result<(), String> {
     let mut store = MarksStore::read(root, provider)?;
     let marks = &mut store.marks;
     // #16597: the unblock is this host's own word that the scope is usable,
@@ -957,15 +976,12 @@ pub fn unmark_for_class(
     let cleared: Vec<BadMark> = marks
         .iter()
         .filter(|m| {
-            m.name == name
-                && model_class
-                    .as_deref()
-                    .is_none_or(|c| m.model_class.as_deref() == Some(c))
+            m.name == name && model_class.is_none_or(|c| m.model_class.as_deref() == Some(c))
         })
         .cloned()
         .collect();
     if cleared.is_empty() {
-        return Err(no_such_mark(provider, name, model_class.as_deref()));
+        return Err(no_such_mark(provider, name, model_class));
     }
     let released_at = epoch_now();
     let mut releases = read_releases(root, provider)?;
@@ -990,10 +1006,7 @@ pub fn unmark_for_class(
         );
     }
     marks.retain(|m| {
-        m.name != name
-            || model_class
-                .as_deref()
-                .is_some_and(|c| m.model_class.as_deref() != Some(c))
+        m.name != name || model_class.is_some_and(|c| m.model_class.as_deref() != Some(c))
     });
     store.save(root, provider)?;
     write_releases(root, provider, &releases)?;

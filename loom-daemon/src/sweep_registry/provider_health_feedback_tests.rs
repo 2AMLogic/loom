@@ -1336,6 +1336,85 @@ fn zai_exit_keeps_a_contended_refusal_visible_until_it_commits() {
 }
 
 #[test]
+fn review_zai_exit_batch_does_not_restart_an_expired_queued_refusal() {
+    use crate::api_keys_pool::{bad_marks, select::select_api_key_for};
+    use crate::tokens_pool::locking::MkdirLock;
+    use serde_json::json;
+
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clock = bad_marks::test_clock::pin(WATCHED_AT);
+    let dir = tempdir().unwrap();
+    let (registry, pool, sweep_id) = live_native_sweep(dir.path(), 16600, "zai");
+    let success = json!({
+        "type": "text", "timestamp": WATCHED_AT * 1000,
+        "part": {"messageID": "first-response", "text": "ok"}
+    });
+    append_to_log(&registry, &sweep_id, &format!("{success}\n"));
+    registry.watch_in_run_exhaustion(&sweep_id);
+    let lock = MkdirLock::acquire(&pool.join("zai/.bad_accounts.lock")).unwrap();
+
+    clock.set(WATCHED_AT + 10);
+    append_to_log(&registry, &sweep_id, HTTP_RATE_LIMIT);
+    registry.watch_in_run_exhaustion(&sweep_id);
+    clock.set(WATCHED_AT + 71);
+    let select = || {
+        select_api_key_for(
+            &registry.config.workspace_root,
+            "zai",
+            None,
+            Some("glm-5.3-flash"),
+            None,
+        )
+    };
+    assert_eq!(select().unwrap().name, "live-seat");
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    let projected = select();
+    drop(lock);
+    let committed = select();
+    assert!(projected.is_ok(), "queued exit replay rearmed the hold: {projected:?}");
+    assert!(committed.is_ok(), "committing queued replay rearmed the hold: {committed:?}");
+    assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), None);
+}
+
+#[test]
+fn review_zai_operator_can_unblock_queued_evidence_without_releasing_other_scopes() {
+    use crate::api_keys_pool::{bad_marks, select::select_api_key_for};
+    use crate::tokens_pool::locking::MkdirLock;
+
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clock = bad_marks::test_clock::pin(WATCHED_AT);
+    let dir = tempdir().unwrap();
+    let (registry, pool, sweep_id) = live_native_sweep(dir.path(), 16600, "zai");
+    bad_marks::mark_bad_for_class(&pool, "zai", "live-seat", "manual hold", None, Some("glm-5.4"))
+        .unwrap();
+    let lock = MkdirLock::acquire(&pool.join("zai/.bad_accounts.lock")).unwrap();
+
+    let body = r#"{"error":{"code":"1308","message":"Usage limit reached for 5 hour."}}"#;
+    let refusal = format!(
+        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1800\r\nContent-Length: {}\r\n\r\n{body}\n",
+        body.len()
+    );
+    append_to_log(&registry, &sweep_id, &refusal);
+    registry.watch_in_run_exhaustion(&sweep_id);
+    let select =
+        |class| select_api_key_for(&registry.config.workspace_root, "zai", None, Some(class), None);
+    assert!(select("glm-5.3-flash").is_err());
+    drop(lock);
+
+    bad_marks::unmark_for_class(&pool, "zai", "live-seat", Some("glm-5.3-flash")).unwrap();
+    assert_eq!(select("glm-5.3-flash").unwrap().name, "live-seat");
+    assert!(select("glm-5.4").is_err());
+    clock.set(WATCHED_AT + 1);
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    assert_eq!(select("glm-5.3-flash").unwrap().name, "live-seat");
+    assert!(select("glm-5.4").is_err());
+}
+
+#[test]
 fn zai_live_and_exit_ignore_quota_text_in_partial_and_complete_http_success() {
     let _serial = LIVE_WATCH_TESTS
         .lock()
