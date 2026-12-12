@@ -1096,8 +1096,11 @@ assert_deny "write-confinement (#16866): an escaped-quote assignment behind expo
     "export $_16866_ASSIGN > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 assert_deny "write-confinement (#16866): the same behind declare, appending to a main-checkout path, denies" \
     "declare $_16866_ASSIGN >> \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
-assert_deny "write-confinement (#16866): the same behind readonly denies" \
-    "readonly $_16866_ASSIGN > \"$WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16866): readonly names the redirected target in the denial" \
+    "readonly $_16866_ASSIGN > \"$WT_REPO_LINKED/evil.sh\"" \
+    "Bash-tool write to '[^']*/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): a declaration can redirect inside the worktree" \
+    'declare -r label=ready > status' "$WT_LINKED_DIR"
 # (2) TABS as the separators around the assignment word.
 _16866_TAB=$'\t'
 assert_deny "write-confinement (#16866): the escaped-quote assignment separated from the command by tabs -- cat > main-checkout path denies" \
@@ -2768,6 +2771,514 @@ assert_deny "write-confinement (#12082 control): popd restores the pre-pushd cwd
     "pushd $OUT12082 >/dev/null; popd >/dev/null; echo x > b.txt" "$WT_REPO"
 assert_deny "write-confinement (#12082 control): main-checkout target still denies" \
     "echo hi > $WT_REPO/zz.txt" "$WT_REPO"
+
+# --- #16942: a pushd / popd BEHIND a leading redirection is the same directory
+# change as the bare word. The write-target scan read that word off the first
+# whitespace token of the segment, so in `> /dev/null pushd MAIN` the operator
+# was the first token: the pushd was never recorded, and `> /dev/null popd`
+# never restored the saved cwd. A relative write after it was then judged
+# against a directory the shell had already left. Same fixture and cwds as
+# #12082: P = the main checkout, wt = the linked `.loom-managed` worktree.
+# Probed on origin/main @ 7caf30cb8. The rows whose verdict changed are the
+# ones a group marks "was ALLOW" -- twenty-two: groups 1, 2 and 2b from the
+# worktree cwd, groups 5 and 6 from the main cwd, and the last row of group 5
+# -- plus two false denies removed (groups 2b and 4: a pushd out of the tree,
+# judged against the main checkout before). Every other row already had the
+# verdict pinned here.
+_C16942_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+_C16942_EVIL="write to '$_C16942_MAIN_RE/evil\\.sh' resolves to the main repository checkout"
+_C16942_REL="write to '$_C16942_MAIN_RE/rel\\.txt' resolves to the main repository checkout"
+
+for _c16942 in "wt:$WT_LINKED_DIR" "main:$WT_REPO_LINKED"; do
+    _l16942="${_c16942%%:*}"; _d16942="${_c16942#*:}"
+
+    # 1. The issue's first two reproductions (was ALLOW from the worktree).
+    assert_deny_reason_matches "write-confinement (#16942 repro 1, cwd=$_l16942): '> /dev/null pushd \"P\"' is tracked, the relative redirect denies naming the target" \
+        "> /dev/null pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942 repro 2, cwd=$_l16942): '> /dev/null pushd \"P\"' is tracked, the relative cp denies naming the target" \
+        "> /dev/null pushd \"$WT_REPO_LINKED\" >/dev/null && cp /tmp/a.sh rel.txt" "$_C16942_REL" "$_d16942"
+
+    # 2. Every operator spelling that can stand in front of the word (was
+    #    ALLOW from the worktree). `2>&1` and `>&2` reach the scan as two
+    #    segments, the operator and then its operand.
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '2>/dev/null pushd \"P\"' denies naming the target" \
+        "2>/dev/null pushd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): attached '>/dev/null pushd \"P\"' denies naming the target" \
+        ">/dev/null pushd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '&>/dev/null pushd \"P\"' denies naming the target" \
+        "&>/dev/null pushd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): input redirection '< /dev/null pushd \"P\"' denies naming the target" \
+        "< /dev/null pushd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '2>&1 pushd \"P\"' (cut at the &) denies naming the target" \
+        "2>&1 pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '>&2 pushd \"P\"' (cut at the &) denies naming the target" \
+        ">&2 pushd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+
+    # 2b. The operator head that ends the cut segment may stand behind an
+    #     earlier redirection of the same command (`> /dev/null 2>&1 pushd`),
+    #     and it may be an input dup (`2<&1`, `<&0`, `0<&1`) or the clobber
+    #     operator (`>|`) (was ALLOW from the worktree). The last row pins
+    #     that a tracked pushd out of the tree keeps allowing from either cwd.
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '> /dev/null 2>&1 pushd \"P\"' (cut inside the second redirection) denies naming the target" \
+        "> /dev/null 2>&1 pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '2<&1 pushd \"P\"' (cut at the &) denies naming the target" \
+        "2<&1 pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '<&0 pushd \"P\"' (cut at the &) denies naming the target" \
+        "<&0 pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '0<&1 pushd \"P\"' (cut at the &) denies naming the target" \
+        "0<&1 pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_deny_reason_matches "write-confinement (#16942, cwd=$_l16942): '>|/dev/null pushd \"P\"' (cut at the |) denies naming the target" \
+        ">|/dev/null pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+    assert_allow "write-confinement (#16942, cwd=$_l16942): '> /dev/null 2>&1 pushd /tmp' is tracked, the relative write lands in /tmp and allows" \
+        "> /dev/null 2>&1 pushd /tmp >/dev/null && echo hi > a16942g.txt" "$_d16942"
+
+    # 3. Control: the bare word keeps its verdict.
+    assert_deny_reason_matches "write-confinement (#16942 control, cwd=$_l16942): 'pushd \"P\"' denies naming the target" \
+        "pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" "$_C16942_EVIL" "$_d16942"
+
+    # 4. A pushd out of the tree is tracked, and the relative write is no
+    #    longer read as a main-checkout write. The row was DENIED from the
+    #    main cwd before (the #12082 false deny), because the pushd behind a
+    #    redirection was not tracked.
+    assert_allow "write-confinement (#16942, cwd=$_l16942): '> /dev/null pushd /tmp' is tracked, the relative write lands in /tmp and allows" \
+        "> /dev/null pushd /tmp >/dev/null && echo hi > a16942.txt" "$_d16942"
+done
+# `pushd -n DIR` changes no directory, so the bare verdict of the write is
+# kept from either cwd: allowed inside the worktree, denied at the main cwd.
+assert_allow "write-confinement (#16942 control): 'pushd -n DIR' changes no directory and allows from the worktree" \
+    "pushd -n /tmp >/dev/null && echo hi > in-tree-$$-16942a.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): '> /dev/null pushd -n DIR' changes no directory and allows from the worktree" \
+    "> /dev/null pushd -n /tmp && echo hi > in-tree-$$-16942b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): '2>&1 pushd -n DIR' changes no directory and allows from the worktree" \
+    "2>&1 pushd -n /tmp && echo hi > in-tree-$$-16942c.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16942 control): 'pushd -n DIR' changes no directory, so the write from the main cwd still denies" \
+    "pushd -n /tmp >/dev/null && echo hi > in-tree-$$-16942d.txt" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16942): '> /dev/null pushd -n DIR' changes no directory, so the write from the main cwd still denies" \
+    "> /dev/null pushd -n /tmp && echo hi > in-tree-$$-16942e.txt" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16942): '2>&1 pushd -n DIR' changes no directory, so the write from the main cwd still denies" \
+    "2>&1 pushd -n /tmp && echo hi > in-tree-$$-16942f.txt" "$WT_REPO_LINKED"
+
+# 5. The issue's third reproduction: `> /dev/null popd` restores the pre-pushd
+#    cwd (was ALLOW from the main cwd). From the worktree cwd the same command
+#    lands back inside the worktree, which is the verdict of its #12082
+#    control; the last row is the worktree-side proof that the popd ran
+#    (it was ALLOW there too: judged against /tmp).
+assert_deny_reason_matches "write-confinement (#16942 repro 3, cwd=main): '> /dev/null popd' restores the pre-pushd cwd, the relative cp denies naming the target" \
+    "pushd /tmp >/dev/null; > /dev/null popd; cp /tmp/a.sh rel.txt" "$_C16942_REL" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942 repro 3, cwd=wt): '> /dev/null popd' restores the worktree cwd, so the relative cp lands in the worktree and allows" \
+    "pushd /tmp >/dev/null; > /dev/null popd; cp /tmp/a.sh rel.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16942 repro 3, cwd=wt): after '> /dev/null popd' a relative cp that walks out of the worktree denies naming the target" \
+    "pushd /tmp >/dev/null; > /dev/null popd; cp /tmp/a.sh ../../../defaults/hooks/rel.txt" \
+    "write to '$_C16942_MAIN_RE/defaults/hooks/rel\\.txt' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 6. The other operator spellings in front of popd, and the #12082 popd
+#    control with a leading redirection (all were ALLOW from the main cwd).
+assert_deny_reason_matches "write-confinement (#16942, cwd=main): '2>/dev/null popd' restores the pre-pushd cwd, the relative cp denies naming the target" \
+    "pushd /tmp >/dev/null; 2>/dev/null popd; cp /tmp/a.sh rel.txt" "$_C16942_REL" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16942, cwd=main): '2>&1 popd' restores the pre-pushd cwd, the relative cp denies naming the target" \
+    "pushd /tmp >/dev/null; 2>&1 popd; cp /tmp/a.sh rel.txt" "$_C16942_REL" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16942, cwd=main): '</dev/null popd' restores the pre-pushd cwd, the relative cp denies naming the target" \
+    "pushd /tmp >/dev/null; </dev/null popd; cp /tmp/a.sh rel.txt" "$_C16942_REL" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16942 / #12082 control, cwd=main): '> /dev/null popd' restores the pre-pushd cwd, the relative redirect denies naming the target" \
+    "pushd /tmp >/dev/null; > /dev/null popd >/dev/null; echo x > b16942.txt" \
+    "write to '$_C16942_MAIN_RE/b16942\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+# The combined and the input-dup spellings of the same popd (were ALLOW from
+# the main cwd), and the worktree-side control that keeps allowing.
+assert_deny_reason_matches "write-confinement (#16942, cwd=main): '> /dev/null 2>&1 popd' restores the pre-pushd cwd, the relative cp denies naming the target" \
+    "pushd /tmp >/dev/null; > /dev/null 2>&1 popd; cp /tmp/a.sh rel.txt" "$_C16942_REL" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16942, cwd=main): '2<&1 popd' restores the pre-pushd cwd, the relative cp denies naming the target" \
+    "pushd /tmp >/dev/null; 2<&1 popd >/dev/null; cp /tmp/a.sh rel.txt" "$_C16942_REL" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16942, cwd=main): '>|/dev/null popd' (cut at the |) restores the pre-pushd cwd, the relative cp denies naming the target" \
+    "pushd /tmp >/dev/null; >|/dev/null popd >/dev/null; cp /tmp/a.sh rel.txt" "$_C16942_REL" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942 control, cwd=wt): '> /dev/null 2>&1 popd' restores the worktree cwd, so the relative cp lands in the worktree and allows" \
+    "pushd /tmp >/dev/null; > /dev/null 2>&1 popd; cp /tmp/a.sh rel.txt" "$WT_LINKED_DIR"
+
+# 7. The redirection that was stepped over is still judged, in the cwd the
+#    command starts in (pins: each already denied before the fix). A target
+#    that follows the popd word is the popd segment own redirection (#16943,
+#    filed separately) and is not pinned here.
+assert_deny_reason_matches "write-confinement (#16942, cwd=wt): a main-checkout target of the leading redirection itself denies naming it" \
+    "> \"$WT_REPO_LINKED/lead.sh\" pushd /tmp >/dev/null" \
+    "write to '$_C16942_MAIN_RE/lead\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16942, cwd=wt): a main-checkout target in front of popd denies naming it" \
+    "pushd /tmp >/dev/null; > \"$WT_REPO_LINKED/lead-popd.sh\" popd" \
+    "write to '$_C16942_MAIN_RE/lead-popd\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16942, cwd=wt): a main-checkout target ahead of a cut operator ('> \"P/f\" 2>&1 pushd /tmp') denies naming it" \
+    "> \"$WT_REPO_LINKED/lead-glued.sh\" 2>&1 pushd /tmp >/dev/null" \
+    "write to '$_C16942_MAIN_RE/lead-glued\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+
+# 8. A pushd that is only an ARGUMENT of an earlier command changes nothing:
+#    `echo hi 2>&1 pushd "P"` runs echo. The relative cp after it lands in the
+#    worktree and must keep allowing there.
+assert_allow "write-confinement (#16942 control): a pushd behind another command and '2>&1' is an argument, not a directory change" \
+    "echo hi 2>&1 pushd \"$WT_REPO_LINKED\"; cp /tmp/a.sh arg16942.txt" "$WT_LINKED_DIR"
+
+# 8b. The same once the command before the word carries a redirection of its
+#     own, and once qsplit() has cut it twice: the command word (echo) is
+#     still the one in the FIRST segment, so the pushd word stays an argument
+#     and the relative write keeps allowing from the worktree.
+assert_allow "write-confinement (#16942 control): a pushd behind 'echo hi > /dev/null 2>&1' is an argument, not a directory change" \
+    "echo hi > /dev/null 2>&1 pushd \"$WT_REPO_LINKED\" >/dev/null; cp /tmp/a.sh arg16942b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942 control): a pushd behind a command cut twice ('echo a 2>&1 3>&1') is an argument, not a directory change" \
+    "echo a 2>&1 3>&1 pushd \"$WT_REPO_LINKED\" >/dev/null; echo hi > arg16942c.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942 control): a pushd behind 'echo hi >|/dev/null' is an argument, not a directory change" \
+    "echo hi >|/dev/null pushd \"$WT_REPO_LINKED\" >/dev/null; cp /tmp/a.sh arg16942d.txt" "$WT_LINKED_DIR"
+
+# 9. A pushd / popd behind a redirection that runs in a PIPELINE or as a
+#    BACKGROUND job changes the stack and cwd of a subshell only, so the
+#    parent shell stays put (Judge finding on #17015; each was ALLOW on the
+#    merge base). Controls: the same words as plain `;` commands still track.
+assert_allow "write-confinement (#16942): '> /dev/null pushd P | cat' runs in a subshell, the relative write stays in the worktree and allows" \
+    "> /dev/null pushd \"$WT_REPO_LINKED\" | cat; echo hi > sub16942a.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): '> /dev/null pushd P &' runs in a background job, the relative write stays in the worktree and allows" \
+    "> /dev/null pushd \"$WT_REPO_LINKED\" & echo hi > sub16942b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): 'cat | > /dev/null pushd P' runs in a pipeline subshell and allows" \
+    "cat /dev/null | > /dev/null pushd \"$WT_REPO_LINKED\"; echo hi > sub16942c.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): '> /dev/null popd | cat' does not pop the parent stack, the write stays in /tmp and allows" \
+    "pushd /tmp >/dev/null; > /dev/null popd | cat; echo hi > sub16942d.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): '> /dev/null popd &' does not pop the parent stack, the write stays in /tmp and allows" \
+    "pushd /tmp >/dev/null; > /dev/null popd & echo hi > sub16942e.txt" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16942 control): '> /dev/null pushd P && ...' is a plain command and still tracks" \
+    "> /dev/null pushd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16942_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16942 control): '> /dev/null pushd P 2>&1 && ...' (cut inside a redirection) still tracks" \
+    "> /dev/null pushd \"$WT_REPO_LINKED\" 2>&1 && echo hi > evil.sh" "$_C16942_EVIL" "$WT_LINKED_DIR"
+# A trailing `2>&1` / `>&2` is cut by qsplit() as its own segment; the `|` / `&`
+# after it is what scopes the command to a subshell (forward walk, #16942).
+assert_allow "write-confinement (#16942): '> /dev/null pushd P 2>&1 | cat' runs in a subshell and allows" \
+    "> /dev/null pushd \"$WT_REPO_LINKED\" 2>&1 | cat; echo hi > sub16942f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): '> /dev/null pushd P 2>&1 &' runs in a background job and allows" \
+    "> /dev/null pushd \"$WT_REPO_LINKED\" 2>&1 & echo hi > sub16942g.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): '> /dev/null pushd P >&2 | cat' runs in a subshell and allows" \
+    "> /dev/null pushd \"$WT_REPO_LINKED\" >&2 | cat; echo hi > sub16942h.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): '> /dev/null popd 2>&1 | cat' does not pop the parent stack and allows" \
+    "pushd /tmp >/dev/null; > /dev/null popd 2>&1 | cat; echo hi > sub16942i.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): '> /dev/null popd 2>&1 &' does not pop the parent stack and allows" \
+    "pushd /tmp >/dev/null; > /dev/null popd 2>&1 & echo hi > sub16942j.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): '2>&1 pushd P 2>&1 | cat' (glued prefix) runs in a subshell and allows" \
+    "> /dev/null 2>&1 pushd \"$WT_REPO_LINKED\" 2>&1 | cat; echo hi > sub16942k.txt" "$WT_LINKED_DIR"
+
+# 10. A declaration keyword is the command word: `pushd` / `popd` after it is an
+#     operand naming a variable, never a directory change. The shell stays in
+#     /tmp after the real pushd, so the relative write allows.
+for _decl16942 in export readonly declare typeset local; do
+    assert_allow "write-confinement (#16942): '$_decl16942 >/dev/null popd' declares a variable and does not pop, the write stays in /tmp and allows" \
+        "pushd /tmp >/dev/null; $_decl16942 >/dev/null popd; echo hi > decl16942-$_decl16942.txt" "$WT_REPO_LINKED"
+done
+assert_allow "write-confinement (#16942): 'export >/dev/null pushd P' declares a variable and does not push, the write stays in the worktree and allows" \
+    "export >/dev/null pushd \"$WT_REPO_LINKED\"; echo hi > decl16942-push.txt" "$WT_LINKED_DIR"
+# A foreground pushd after a background job changes this shell's cwd; a pushd
+# inside a backgrounded AND-OR list does not (the whole list is the job).
+assert_deny "write-confinement (#16942): 'sleep 1 & > /dev/null pushd P' is a foreground pushd and the relative write lands in P, denies" \
+    "sleep 1 & > /dev/null pushd \"$WT_REPO_LINKED\"; echo hi > fg16942a.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): '> /dev/null pushd P && true &' backgrounds the whole list and allows" \
+    "> /dev/null pushd \"$WT_REPO_LINKED\" && true & echo hi > fg16942b.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): 'pushd /tmp; true && > /dev/null popd &' backgrounds the whole list, no pop, allows" \
+    "pushd /tmp >/dev/null; true && > /dev/null popd & echo hi > fg16942c.txt" "$WT_REPO_LINKED"
+
+# A later pipeline is a separate command in the same AND-OR list. Adding a
+# stage must preserve the cwd set by the preceding standalone builtin.
+for _pipe16942 in 'true | true' 'true | true | true'; do
+    assert_allow "write-confinement (#16942): foreground pushd survives a later pipeline ($_pipe16942)" \
+        "> /dev/null pushd \"$WT_LINKED_DIR\" && $_pipe16942; mkdir -p ." "$WT_REPO_LINKED"
+    assert_allow "write-confinement (#16942): foreground popd survives a later pipeline ($_pipe16942)" \
+        "pushd \"$WT_REPO_LINKED\" >/dev/null; > /dev/null popd && $_pipe16942; mkdir -p ." "$WT_LINKED_DIR"
+done
+
+# In the child, succeeding commands inherit the directory change. The parent
+# keeps its own cwd and saved stack entries for the commands after `&`.
+assert_allow "write-confinement (#16942): a background list uses the cwd set by its pushd" \
+    "> /dev/null pushd \"$WT_LINKED_DIR\" && mkdir -p . & wait" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): a background list uses the cwd restored by its popd" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; > /dev/null popd && mkdir -p . & > /dev/null popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): a child reusing a stack slot preserves the parent's saved directory" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; > /dev/null popd && cd \"$WT_REPO_LINKED\" && > /dev/null pushd \"$WT_LINKED_DIR\" & > /dev/null popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): a counted popd in a background list preserves the parent's known stack" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; true && > /dev/null popd +1 & > /dev/null popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): a multiline background list keeps its cwd across a later pipeline" \
+    "false ||
+        2>&1 pushd \"$WT_LINKED_DIR\" &&
+        true |& true |
+        true && mkdir -p . & wait" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): a background list restores the enclosing cwd after a grouped command" \
+    "( > /dev/null pushd \"$WT_REPO_LINKED\"; true ) && true & mkdir -p ." "$WT_LINKED_DIR"
+
+# A stage may be a compound command. Its directory stack lives until the
+# whole stage finishes, on either side of a pipe.
+assert_allow "write-confinement (#16942): pushd feeds the next command inside a piped subshell" \
+    "true | ( pushd \"$WT_LINKED_DIR\" >/dev/null && mkdir -p . )" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): a piped brace group inherits the stack and pops it locally" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; true | { > /dev/null popd && mkdir -p .; }; popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): a left-hand brace stage returns the parent cwd" \
+    "{ true && pushd \"$WT_REPO_LINKED\" >/dev/null; } | true; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): a pipeline builtin opens redirects after fd duplication in its incoming cwd" \
+    "pushd \"$WT_REPO_LINKED\" 2>&1 >local.txt | true; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): the subshell stage opens its output file before its pushd" \
+    "true | ( pushd \"$WT_REPO_LINKED\" >/dev/null && true ) >local.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): the brace stage opens its output file before its pushd" \
+    "true | { pushd \"$WT_REPO_LINKED\" >/dev/null; } >local.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16942): a brace stage returns to its main-checkout parent" \
+    "true | { true && pushd \"$WT_LINKED_DIR\" >/dev/null; }; mkdir -p ." "$WT_REPO_LINKED"
+
+# Redirection operators delimit words even with no intervening whitespace.
+for _redirect17015 in '</dev/null> /dev/null' '< /dev/null>/dev/null' \
+    '</dev/null>/dev/null 3</dev/null' '2>&1>/dev/null' '<<< "label<with space">/dev/null' \
+    '<<< label\<>/dev/null'; do
+    assert_allow "write-confinement (#17015): adjacent leading redirects preserve pushd ($_redirect17015)" \
+        "$_redirect17015 pushd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+    assert_allow "write-confinement (#17015): adjacent leading redirects preserve popd ($_redirect17015)" \
+        "pushd \"$WT_REPO_LINKED\" >/dev/null; $_redirect17015 popd; mkdir -p ." "$WT_LINKED_DIR"
+done
+
+# The directory stack belongs to the caller. A helper that only changes the
+# working directory leaves the saved entry available for the next popd.
+mkdir -p "$WT_LINKED_DIR/src/package"
+assert_allow "write-confinement (#17015): popd restores the worktree after a helper uses cd" \
+    'enter_package() { cd package; }; pushd src && enter_package && popd && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17015): popd restores a saved main checkout after a helper uses cd" \
+    "enter_package() { cd package; }; pushd \"$WT_LINKED_DIR/src\" && enter_package && popd && mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a stack-changing helper can leave another entry above the worktree" \
+    "enter_package() { pushd \"$WT_LINKED_DIR/src\"; }; pushd \"$WT_REPO_LINKED\" && enter_package && popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17015): a helper uses the cd binding in effect when called" \
+    "enter_package() { cd package; }; cd() { pushd \"$WT_LINKED_DIR/src\"; }; pushd \"$WT_REPO_LINKED\" && enter_package && popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): a pushd in a helper subshell leaves the caller in its worktree" \
+    "enter_package() { (pushd \"$WT_REPO_LINKED\"); }; enter_package && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): a helper using popd -n changes only the saved stack" \
+    "discard_saved() { popd -n; }; pushd \"$WT_LINKED_DIR\" && discard_saved && mkdir -p ." "$WT_REPO_LINKED"
+
+# A reserved word and its command can occupy the same or separate lines.
+for _after_if17015 in ' ' $'\n' ''; do
+    assert_allow "write-confinement (#17015): redirected pushd in the if condition enters the worktree" \
+        "if${_after_if17015}> /dev/null pushd \"$WT_LINKED_DIR\"; then
+            mkdir -p .
+        else exit 1; fi" "$WT_REPO_LINKED"
+    assert_allow "write-confinement (#17015): redirected popd in the if condition restores the worktree" \
+        "pushd \"$WT_REPO_LINKED\"; if${_after_if17015}> /dev/null popd; then
+            mkdir -p .
+        else exit 1; fi" "$WT_LINKED_DIR"
+done
+assert_allow "write-confinement (#17015): a condition reads the directory operand past a descriptor redirect" \
+    "if 2>&1 pushd >/dev/null \"$WT_LINKED_DIR\"; then
+        mkdir -p .
+     else exit 1; fi" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): the else branch can run in the directory before pushd" \
+    "if >/dev/null pushd \"$WT_LINKED_DIR/missing\"; then :; else
+        mkdir -p .
+    fi" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a skipped then branch leaves the original directory after fi" \
+    "if false; then >/dev/null pushd \"$WT_LINKED_DIR\"; fi; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): the right side of an OR condition can be skipped" \
+    "if true || >/dev/null pushd \"$WT_LINKED_DIR\"; then
+        mkdir -p .
+    fi" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a write sharing the then line uses the directory entered by pushd" \
+    "if >/dev/null pushd \"$WT_REPO_LINKED\"; then mkdir -p .; fi" "$WT_LINKED_DIR"
+
+# Each group starts its own AND-OR list. A terminator inside the braces
+# backgrounds that list, while a terminator after the braces belongs outside.
+for _builtin16942 in cd pushd; do
+    assert_allow "write-confinement (#16942): an inner background job preserves an earlier foreground $_builtin16942" \
+        "$_builtin16942 \"$WT_LINKED_DIR\" && { true & wait; }; mkdir -p ." "$WT_REPO_LINKED"
+    assert_allow "write-confinement (#16942): a case-arm job preserves an earlier foreground $_builtin16942" \
+        "$_builtin16942 \"$WT_LINKED_DIR\" && case ready in ready) true & wait ;; esac; mkdir -p ." "$WT_REPO_LINKED"
+    assert_allow "write-confinement (#16942): a final foreground pipeline stage runs $_builtin16942 with lastpipe" \
+        "shopt -s lastpipe; : | $_builtin16942 \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_allow "write-confinement (#16942): a nested case and alternative pattern preserve the earlier pushd" \
+    "pushd \"$WT_LINKED_DIR\" && case ready in
+        pending) : ;;
+        (pending|ready) case inner in inner) true & wait ;; esac ;;
+    esac; mkdir -p .; popd" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): a case pattern close leaves a surrounding subshell open" \
+    "( cd \"$WT_LINKED_DIR\" && case ready in ready) true & wait ;; esac; mkdir -p . )" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): lastpipe preserves a popd in the final brace stage" \
+    "pushd \"$WT_REPO_LINKED\"; shopt -s -q lastpipe; set -m; set +o monitor; : | { popd; }; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16942): a child cannot disable the parent pipeline setting" \
+    "shopt -s lastpipe; (shopt -u lastpipe); : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16942): job control keeps the lastpipe directory change in the child" \
+    "shopt -s lastpipe; set -o monitor; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16942): a background pipeline keeps the lastpipe directory change in the child" \
+    "shopt -s lastpipe; : | cd \"$WT_LINKED_DIR\" & wait; mkdir -p ." "$WT_REPO_LINKED"
+
+# Closed control constructs cannot make a following option change conditional.
+for _closed16942 in 'if true; then :; fi' 'for item in one; do if true; then :; fi; done' \
+    '( if true; then :; fi )' 'if true; then if true; then :; fi; fi'; do
+    assert_allow "write-confinement (#17015): lastpipe after a completed construct ($_closed16942)" \
+        "$_closed16942; shopt -s lastpipe; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_deny "write-confinement (#17015): closing the inner if keeps the outer option change conditional" \
+    "if false; then if true; then :; fi; shopt -s lastpipe; fi; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+
+assert_allow "write-confinement (#17015): a lastpipe assignment after an unused function takes effect" \
+    "greet() { :; }; shopt -s lastpipe; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): an unused function does not change the caller's lastpipe setting" \
+    "shopt -s lastpipe; function greet { shopt -u lastpipe; }; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a definition in a subshell stays in that shell" \
+    "shopt -s lastpipe; ( printf() { shopt -u lastpipe; }; : ); printf '%s' ready; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a later assignment makes a conditional lastpipe change irrelevant" \
+    "if false; then shopt -s lastpipe; fi; shopt -s lastpipe; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): querying lastpipe in a conditional preserves the setting" \
+    "shopt -s lastpipe; if true; then shopt -q lastpipe; fi; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): resetting monitor preserves a known lastpipe setting" \
+    "shopt -s lastpipe; false && set -m; set +m; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a called function can change the caller's pipeline options" \
+    "reset_pipeline() { shopt -u lastpipe; }; shopt -s lastpipe; reset_pipeline; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+
+assert_allow "write-confinement (#17015): printing a function name with a substitution has no write" \
+    'prepare() { mkdir -p .; }; printf "%s %s" prepare "$(pwd)"' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): a read-only substitution does not run an unrelated function" \
+    'prepare() { mkdir -p .; }; current_dir() { pwd; }; printf "%s" "$(current_dir)"' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): a child-only function attribute leaves the parent free to unset it" \
+    'printf() { mkdir -p .; }; ( readonly -f printf ); unset -f printf; printf "%s" ready' "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a nested subshell retains its lexical write check" \
+    'prepare() { (mkdir -p .); }; type -t prepare' "$WT_REPO_LINKED"
+
+# Removing a function restores ordinary command lookup in the same shell.
+for _builtin17015 in cd pushd; do
+    assert_allow "write-confinement (#17015): removing $_builtin17015 exposes the directory builtin" \
+        "${_builtin17015}() { :; }; unset -f $_builtin17015; $_builtin17015 \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_allow "write-confinement (#17015): removing popd exposes the saved worktree directory" \
+    "pushd \"$WT_REPO_LINKED\"; popd() { :; }; unset -f popd; popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17015): removing a function in a child preserves the parent binding" \
+    "cd() { :; }; (unset -f cd); cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a skipped removal preserves the binding" \
+    "cd() { :; }; false && unset -f cd; cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): removing a readonly function leaves it bound" \
+    "cd() { :; }; readonly -f cd; unset -f cd; cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a child-only readonly attribute permits removal in the parent" \
+    "cd() { :; }; (readonly -f cd); builtin unset -f -- cd; cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a readonly sibling leaves both named functions removable" \
+    "cd() { :; }; pushd() { :; }; log() { :; }; readonly -f log; command unset -f -- 'cd' pushd; cd \"$WT_REPO_LINKED\" && pushd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+for _lock17015 in 'declare -Fr' 'readonly -fp'; do
+    assert_deny "write-confinement (#17015): $_lock17015 locks the named function" \
+        "cd() { :; }; $_lock17015 cd; unset -f cd; cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_deny "write-confinement (#17015): a helper can make a directory function readonly before removal" \
+    "cd() { :; }; lock() { readonly -f cd; }; lock; unset -f cd; cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+
+# A condition and each branch or loop body have their own command lists.
+for _compound17015 in 'if true & wait; then :; fi' \
+    'while true & wait; do break; done' 'until false & wait; do :; done' \
+    'if false; then :; elif true & wait; then true & wait; else :; fi' \
+    'if true; then while true & wait; do break; done; fi'; do
+    assert_allow "write-confinement (#17015): an inner job preserves the foreground cwd ($_compound17015)" \
+        "cd \"$WT_LINKED_DIR\" && $_compound17015; mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_deny "write-confinement (#17015): a job containing the entire conditional restores the outer list" \
+    "cd \"$WT_LINKED_DIR\" && if true & wait; then :; fi & wait; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): closing the compound job restores the preceding foreground list" \
+    "cd \"$WT_LINKED_DIR\"; : && if true & wait; then :; fi & wait; mkdir -p ." "$WT_REPO_LINKED"
+
+assert_allow "write-confinement (#17015): a print-only function preserves the caller's pipeline mode" \
+    "report() { printf '%s\\n' ready; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+for _report17015 in 'printf ready; return 0' 'test -n ready' '/usr/bin/printf ready' 'basename /ready'; do
+    assert_allow "write-confinement (#17015): reporting with $_report17015 preserves pipeline mode" \
+        "report() { $_report17015; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_deny "write-confinement (#17015): a reporting command resolved to a shell function can change pipeline mode" \
+    "report() { basename /ready; }; basename() { shopt -u lastpipe; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): command invokes the external reporter even with a function of the same name" \
+    "report() { command basename /ready; }; basename() { shopt -u lastpipe; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a caller-side printf function can change pipeline mode" \
+    "report() { printf '%s\\n' ready; }; printf() { shopt -u lastpipe; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): builtin output preserves pipeline mode across a printf shadow" \
+    "report() { echo '(ready)'; builtin printf '%s' \"\$@\"; }; printf() { shopt -u lastpipe; }; shopt -s lastpipe; report ready; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a subshell function leaves the caller's options unchanged" \
+    "report() (shopt -u lastpipe; echo ready); shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+
+# Both option readers use the arguments after shell redirections are removed.
+for _option17015 in 'shopt >/dev/null -s lastpipe' 'shopt -s lastpipe >/dev/null' \
+    'builtin shopt 2>&1 -s lastpipe' 'command shopt -s 2>/dev/null lastpipe'; do
+    assert_allow "write-confinement (#17015): lastpipe takes effect after $_option17015" \
+        "$_option17015 && : | > /dev/null pushd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+done
+for _option17015 in 'set >/dev/null +m' 'set +m >/dev/null' 'set>/dev/null +m' \
+    'builtin set 2>&1 +m' 'command set +o 2>/dev/null monitor'; do
+    assert_allow "write-confinement (#17015): monitor is disabled after $_option17015" \
+        "shopt -s lastpipe; set -m; $_option17015 && { : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
+done
+assert_deny "write-confinement (#17015): a quoted redirect lookalike remains an argument to set" \
+    "shopt -s lastpipe; set -m; set '>/dev/null' +m && { : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#17015): a successful option change carries across an AND-list" \
+    "shopt -s lastpipe >/dev/null && true && { : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a failed redirection leaves job control enabled in the OR branch" \
+    "shopt -s lastpipe; set -m; set >/dev/null/missing +m || { : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a negated failed option change does not enable lastpipe" \
+    "! shopt >/dev/null/missing -s lastpipe && { : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a failed redirected option change can skip the AND-list" \
+    "shopt -s lastpipe >/dev/null/missing && :; : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): a skipped OR operand leaves lastpipe unknown in the final AND branch" \
+    "true || shopt -s lastpipe >/dev/null && { : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#17015): an option change in a pipeline child leaves the parent mode unchanged" \
+    ": | shopt -s lastpipe >/dev/null && { : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
+
+# Following descriptor duplication, a relative redirect still uses the
+# command entry directory. A deny naming the full path checks both fields.
+assert_deny_reason_matches "write-confinement (#17015): relative output after fd duplication uses the command entry cwd" \
+    'true 2>&1 >relative-17015.log' \
+    "write to '$_C16942_MAIN_RE/relative-17015\\.log' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#17015): relative output inside a case arm uses the arm command cwd" \
+    "case ready in ready)
+        cd \"$WT_REPO_LINKED\"; true 2>&1 3>&1 >relative-17015.log ;; esac" \
+    "write to '$_C16942_MAIN_RE/relative-17015\\.log' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): a fd redirect after pushd opens its file in the worktree before pushd runs" \
+    "pushd \"$WT_REPO_LINKED\" 2>&1 >relative-17015.log" "$WT_LINKED_DIR"
+
+assert_allow "write-confinement (#16942): nested jobs each restore their own cwd" \
+    "pushd \"$WT_LINKED_DIR\" && { pushd \"$WT_REPO_LINKED\" & wait; mkdir -p .; } & wait" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16942): backgrounding the outer list restores the main-checkout cwd" \
+    "pushd \"$WT_LINKED_DIR\" && { true & wait; } & wait; mkdir -p ." "$WT_REPO_LINKED"
+
+# Descriptor duplication and clobber operators may be attached to the
+# command word. Their punctuation keeps the AND-OR list in the foreground.
+for _redirect16942 in 'true>&2' 'true<&0' 'true>|/dev/null' 'true >&2' 'true <&0' 'true >|/dev/null'; do
+    assert_allow "write-confinement (#16942): a redirection keeps the preceding cd in the foreground ($_redirect16942)" \
+        "cd \"$WT_LINKED_DIR\" && $_redirect16942; mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_allow "write-confinement (#16942): descriptor duplication continues across an escaped newline" \
+    "cd \"$WT_LINKED_DIR\" && true>\\
+&2; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16942): an escaped angle before a background operator remains literal" \
+    "cd \"$WT_REPO_LINKED\" && printf '%s' \\>& wait; mkdir -p ." "$WT_LINKED_DIR"
+
+# Pipeline prefixes still put the brace group in command position. Its
+# inner background job must restore the group cwd, preserving the outer cd.
+for _prefix16942 in 'time' 'time -p' '!' 'time -p !'; do
+    assert_allow "write-confinement (#16942): $_prefix16942 before a brace group preserves its own background scope" \
+        "cd \"$WT_LINKED_DIR\" && $_prefix16942 { true & wait; }; mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_allow "write-confinement (#16942): a prefix and brace in argument position leave background scope unchanged" \
+    "cd \"$WT_REPO_LINKED\" && printf '%s' time '{' & wait; mkdir -p ." "$WT_LINKED_DIR"
+
+# Only a separator in the enclosing list can undo its directory change.
+for _operand16942 in 'printf "%s" R\&D' '(( 3 & 1 ))' 'printf "%s" "$((3 & 1))"' \
+    'printf "%s" "$(true & wait)"' 'printf "%s" $(true & wait)' 'printf "%s" "`true & wait`"'; do
+    assert_allow "write-confinement (#16942): operand punctuation preserves foreground cd ($_operand16942)" \
+        "cd \"$WT_LINKED_DIR\" && $_operand16942; mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_deny "write-confinement (#16942): a real background operator can immediately follow an escaped ampersand" \
+    "cd \"$WT_LINKED_DIR\" && printf '%s' R\&& wait; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16942): the ampersand after an arithmetic command backgrounds the enclosing list" \
+    "cd \"$WT_LINKED_DIR\" && (( 3 & 1 )) & wait; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16942): the ampersand after a substitution backgrounds the enclosing list" \
+    "cd \"$WT_LINKED_DIR\" && printf '%s' \"\$(true & wait)\" & wait; mkdir -p ." "$WT_REPO_LINKED"
+
+# Check the full command even when an escaped separator also exposes a
+# conservative write-verb match for #17140.
+assert_deny_reason_matches "write-confinement (#17015): checks stdout redirection before an escaped separator" \
+    "echo hi >\"$WT_REPO_LINKED/redirect-17015.out\" a\\; mkdir local-dir" \
+    "write to '$_C16942_MAIN_RE/redirect-17015\\.out' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17015): checks stderr redirection before an escaped separator" \
+    "echo hi 2> \"$WT_REPO_LINKED/redirect-17015.err\" a\\; cp /tmp/a /tmp/b" \
+    "write to '$_C16942_MAIN_RE/redirect-17015\\.err' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17015): checks the original write verb's operands before an escaped separator" \
+    "mkdir -p \"$WT_REPO_LINKED/dir-17015\" a\\; cp /tmp/a /tmp/b" \
+    "write to '$_C16942_MAIN_RE/dir-17015' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17015): a local redirect and local operands stay allowed" \
+    "echo hi >local.out a\\; mkdir local-dir" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17140): keeps the conservative match after an attached escaped separator" \
+    "true; echo \"a b\" a\\;cp /tmp/a \"$WT_REPO_LINKED/compat-17015\"" \
+    "write to '$_C16942_MAIN_RE/compat-17015' resolves to the main repository checkout" "$WT_LINKED_DIR"
 
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
