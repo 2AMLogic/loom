@@ -7,6 +7,7 @@ mod deferred;
 use deferred::Receipt;
 
 const HISTORY: usize = 7; // From the seventh refusal even the minimum jitter reaches the cap.
+const MAX_DELAY_SECS: u64 = 900;
 const LOCAL_REASON: &str = "rate-limited (local Z.ai exponential backoff)";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -148,7 +149,7 @@ pub(crate) enum ZaiObservation {
 
 fn delay(failures: usize, jitter_percent: i32) -> u64 {
     let nominal = 30_u64 << failures.min(6);
-    (nominal * (100 + jitter_percent) as u64 / 100).min(900)
+    (nominal * (100 + jitter_percent) as u64 / 100).min(MAX_DELAY_SECS)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -219,6 +220,8 @@ fn changes(name: &str, before: &[BadMark], after: &[BadMark]) -> Vec<Change> {
 struct Pending {
     account: String,
     streak: Streak,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    forget: bool,
     changes: Vec<Change>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receipt: Option<u128>,
@@ -230,10 +233,6 @@ pub(super) fn state_path(root: &Path) -> PathBuf {
 
 pub(super) fn pending_path(root: &Path) -> PathBuf {
     provider_dir(root, "zai").join(".bad_accounts.backoff.pending.json")
-}
-
-pub(super) fn state_exists(root: &Path) -> bool {
-    state_path(root).exists() || pending_path(root).exists() || deferred::dir(root).exists()
 }
 
 /// Install queued observations if the lock is available. When contended, use
@@ -254,9 +253,10 @@ fn projected_marks(root: &Path, ids: Vec<u128>) -> Result<Vec<BadMark>, String> 
     let mut pool = read_state(root)?;
     // Journal first: it is the oldest uninstalled write and owns its receipt.
     let mut consumed = None;
-    if let Some(journal) = read_json::<Pending>(&pending_path(root))? {
+    if let Some(mut journal) = read_json::<Pending>(&pending_path(root))? {
         consumed = journal.receipt;
-        apply_in_memory(&mut pool, journal);
+        journal.reconcile_with_store(root, &pool);
+        journal.apply_to(&mut pool);
     }
     for id in ids {
         if Some(id) == consumed {
@@ -272,25 +272,18 @@ fn projected_marks(root: &Path, ids: Vec<u128>) -> Result<Vec<BadMark>, String> 
         // installation could choose.
         if let Some((journal, _)) = plan(
             root,
-            &mut pool,
+            &pool,
             &receipt.account,
             receipt.class.as_deref(),
             None,
             &[(0, ZaiObservation::Response(receipt.response))],
             || 20,
             None,
-        ) {
-            apply_in_memory(&mut pool, journal);
+        )? {
+            journal.apply_to(&mut pool);
         }
     }
     Ok(pool.marks)
-}
-
-fn apply_in_memory(pool: &mut PoolMarks, pending: Pending) {
-    for change in pending.changes {
-        change.replace(&mut pool.marks, &pending.account, false);
-    }
-    pool.backoff.insert(pending.account, pending.streak);
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
@@ -308,7 +301,7 @@ type Accounts = BTreeMap<String, Streak>;
 struct PoolMarks {
     marks: Vec<BadMark>,
     backoff: Accounts,
-    combined_format: bool,
+    legacy: Option<LegacyAccounts>,
 }
 
 /// Streaks as an earlier revision stored them inside the marks object.
@@ -319,31 +312,79 @@ pub(super) enum LegacyStreak {
     Counted {
         failures: usize,
         #[serde(default)]
+        last_success_ms: u64,
+        #[serde(default)]
+        recent_refusals_ms: Vec<u64>,
+        #[serde(default)]
         cursors: BTreeMap<String, usize>,
     },
 }
 
 pub(super) type LegacyAccounts = BTreeMap<String, LegacyStreak>;
 
-impl From<LegacyStreak> for Streak {
-    fn from(legacy: LegacyStreak) -> Self {
-        match legacy {
-            LegacyStreak::Current(streak) => streak,
-            LegacyStreak::Counted { failures, cursors } => Streak {
-                prefix_failures: failures,
-                launches: cursors
-                    .into_iter()
-                    .map(|(launch, last_line)| {
-                        // The old cursor included its last consumed line.
-                        let log = LaunchLog {
-                            replay_from: last_line.saturating_add(1),
-                            ..LaunchLog::default()
-                        };
-                        (launch, log)
-                    })
-                    .collect(),
-                ..Streak::default()
-            },
+impl LegacyStreak {
+    fn restore(&self, current: &mut Streak) {
+        match self {
+            Self::Current(old) => current.merge_replay_positions(old.launches.clone()),
+            Self::Counted {
+                failures,
+                last_success_ms,
+                recent_refusals_ms,
+                cursors,
+            } => {
+                for (launch, &last_line) in cursors {
+                    let log = current.launches.entry(launch.clone()).or_default();
+                    log.replay_from = log.replay_from.max(last_line.saturating_add(1));
+                }
+                // An interrupted older migration can leave the initial count
+                // in the sidecar or journal without the timestamps it represents.
+                // Once older events have been folded into the prefix, that newer
+                // count is authoritative. Pruning leaves 2 * HISTORY old entries.
+                let expired = current.recent.partition_point(|e| {
+                    (e.at_ms() / 1000).saturating_add(MAX_DELAY_SECS) <= epoch_now()
+                });
+                if current.prefix_failures != *failures || expired >= 2 * HISTORY {
+                    return;
+                }
+                current.prefix_failures = failures.saturating_sub(recent_refusals_ms.len());
+                let mut history = Vec::new();
+                if *last_success_ms != 0 && !current.recent.iter().any(|e|
+                    matches!(e, HistoryEntry::Success { success_ms } if success_ms == last_success_ms)) {
+                    history.push(HistoryEntry::Success { success_ms: *last_success_ms });
+                }
+                // The old marks already own their chosen scopes and horizons.
+                // These refusals only contribute to the price of later responses.
+                history.extend(
+                    recent_refusals_ms
+                        .iter()
+                        .map(|&at_ms| HistoryEntry::Response {
+                            at_ms,
+                            class: None,
+                            jitter: 0,
+                            origin: None,
+                            superseded: true,
+                        }),
+                );
+                if !history.is_empty() {
+                    history.append(&mut current.recent);
+                    history.sort_by_key(HistoryEntry::at_ms);
+                    current.recent = history;
+                }
+            }
+        }
+    }
+
+    fn to_streak(&self) -> Streak {
+        match self {
+            Self::Current(old) => old.clone(),
+            Self::Counted { failures, .. } => {
+                let mut streak = Streak {
+                    prefix_failures: *failures,
+                    ..Streak::default()
+                };
+                self.restore(&mut streak);
+                streak
+            }
         }
     }
 }
@@ -352,29 +393,25 @@ fn read_state(root: &Path) -> Result<PoolMarks, String> {
     #[cfg(test)]
     tests::STATE_READS.set(tests::STATE_READS.get() + 1);
     let MarksFile { marks, legacy } = read_marks_file(root, "zai")?;
-    let combined_format = legacy.is_some();
-    let backoff = read_accounts(root, legacy.unwrap_or_default())?;
+    let backoff = read_accounts(root, legacy.as_ref())?;
     Ok(PoolMarks {
         marks,
         backoff,
-        combined_format,
+        legacy,
     })
 }
 
-fn read_accounts(root: &Path, legacy: LegacyAccounts) -> Result<Accounts, String> {
+fn read_accounts(root: &Path, legacy: Option<&LegacyAccounts>) -> Result<Accounts, String> {
     use std::collections::btree_map::Entry;
 
     let mut backoff: Accounts = read_json(&state_path(root))?.unwrap_or_default();
-    for (name, old) in legacy {
-        let old = Streak::from(old);
-        match backoff.entry(name) {
+    for (name, old) in legacy.into_iter().flatten() {
+        match backoff.entry(name.clone()) {
             Entry::Vacant(entry) => {
-                entry.insert(old);
+                entry.insert(old.to_streak());
             }
             Entry::Occupied(mut entry) => {
-                // Keep the newer streak. Older builds could leave the combined
-                // file in place after writing a sidecar without its cursors.
-                entry.get_mut().merge_replay_positions(old.launches);
+                old.restore(entry.get_mut());
             }
         }
     }
@@ -387,7 +424,7 @@ pub(super) fn migrate_legacy(root: &Path) -> Result<(), String> {
         .legacy
         .filter(|legacy| !legacy.is_empty())
     {
-        write_state(root, &read_accounts(root, legacy)?)?;
+        write_state(root, &read_accounts(root, Some(&legacy))?)?;
     }
     Ok(())
 }
@@ -397,10 +434,27 @@ fn write_state(root: &Path, accounts: &Accounts) -> Result<(), String> {
 }
 
 pub(super) fn forget(root: &Path, name: &str) -> Result<(), String> {
-    let _ = std::fs::remove_file(success_path(root, name));
-    let mut accounts = read_state(root)?.backoff;
-    if accounts.remove(name).is_some() {
-        write_state(root, &accounts)?;
+    // Remove the lightweight success file even for a key that never refused.
+    match std::fs::remove_file(success_path(root, name)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot forget Z.ai success history: {e}")),
+    }
+    let pool = read_state(root)?;
+    let changes = changes(name, &pool.marks, &[]);
+    if !changes.is_empty() || pool.backoff.contains_key(name) {
+        // Retire the old combined file in the same transaction as the account.
+        // A retry after installing just the sidecar must not re-import its cursors.
+        commit(
+            root,
+            Pending {
+                account: name.to_owned(),
+                streak: Streak::default(),
+                forget: true,
+                changes,
+                receipt: None,
+            },
+        )?;
     }
     Ok(())
 }
@@ -418,6 +472,37 @@ fn recover_journal(root: &Path) -> Result<(), String> {
 }
 
 impl Pending {
+    // Selection under contention and installation after a crash must resolve a
+    // competing legacy write or release against the same snapshot.
+    fn reconcile_with_store(&mut self, root: &Path, pool: &PoolMarks) -> bool {
+        if self.changes.is_empty() {
+            return false;
+        }
+        let releases = read_releases(root, "zai").unwrap_or_default();
+        self.reconcile(&pool.marks, &releases, epoch_now())
+    }
+
+    fn apply_to(mut self, pool: &mut PoolMarks) -> bool {
+        let mut changed = false;
+        for change in self.changes {
+            changed |= change.replace(&mut pool.marks, &self.account, false);
+        }
+        if self.forget {
+            pool.backoff.remove(&self.account);
+            return changed;
+        }
+        if let Some(legacy) = &pool.legacy {
+            if let Some(old) = legacy.get(&self.account) {
+                old.restore(&mut self.streak);
+            }
+            if let Some(saved) = pool.backoff.remove(&self.account) {
+                self.streak.merge_replay_positions(saved.launches);
+            }
+        }
+        pool.backoff.insert(self.account, self.streak);
+        changed
+    }
+
     fn reconcile(&mut self, marks: &[BadMark], releases: &[Release], now: u64) -> bool {
         let mut changed = false;
         let released = |mark: &BadMark| {
@@ -485,36 +570,20 @@ fn install(root: &Path, mut pending: Pending) -> Result<(), String> {
     // A legacy daemon may have written or released a hold since prepare.
     // Persist the reconciled journal before either data file changes, so
     // another interruption can replay it with the same independent holds.
-    if !pending.changes.is_empty() {
-        // Unknown releases leave holds in effect. Installing a journal does
-        // not rewrite the release store.
-        let releases = read_releases(root, "zai").unwrap_or_default();
-        if pending.reconcile(&pool.marks, &releases, epoch_now()) {
-            save_pending(root, &pending)?;
-        }
+    if pending.reconcile_with_store(root, &pool) {
+        save_pending(root, &pending)?;
     }
-    let mut changed = false;
-    for change in pending.changes {
-        changed |= change.replace(&mut pool.marks, &pending.account, false);
-    }
-    if let Some(saved) = pool
-        .backoff
-        .remove(&pending.account)
-        .filter(|_| pool.combined_format)
-    {
-        // A journal prepared by an older build can also lack these cursors.
-        pending.streak.merge_replay_positions(saved.launches);
-    }
-    pool.backoff.insert(pending.account, pending.streak);
+    let receipt = pending.receipt;
+    let changed = pending.apply_to(&mut pool);
     // Save every account's migrated state before dropping the combined file.
     // Keep the journal until both files are installed, including on a retry.
     write_state(root, &pool.backoff)?;
-    if changed || pool.combined_format {
+    if changed || pool.legacy.is_some() {
         pool.marks
             .sort_by(|a, b| (&a.name, &a.model_class).cmp(&(&b.name, &b.model_class)));
         write_marks_array(root, "zai", &pool.marks)?;
     }
-    if let Some(id) = pending.receipt {
+    if let Some(id) = receipt {
         deferred::remove(root, id)?;
     }
     let path = pending_path(root);
@@ -578,44 +647,59 @@ fn success_path(root: &Path, name: &str) -> PathBuf {
         .join(name)
 }
 
-/// Latest healthy proxy success for `name` that skipped the journal.
-fn noted_success(root: &Path, name: &str) -> u64 {
-    std::fs::read_to_string(success_path(root, name))
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+/// Earlier builds stored a single decimal timestamp at this path.
+fn noted_successes(path: &Path) -> Result<Vec<u64>, String> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Times {
+        Recent(Vec<u64>),
+        Latest(u64),
+    }
+    Ok(match read_json(path)? {
+        Some(Times::Recent(times)) => times,
+        Some(Times::Latest(at_ms)) => vec![at_ms],
+        None => Vec::new(),
+    })
 }
 
-// Serialize timestamp replacements independently of the pool journal. A
-// delayed success must not overwrite a newer proxy observation.
-fn note_success(root: &Path, name: &str, at_ms: u64) {
+// Keep resets throughout the active cooldown window and the last one before
+// it. An older success delivered out of order goes through the receipt queue,
+// since a consumer may have already applied the newest noted timestamp.
+fn note_success(root: &Path, name: &str, at_ms: u64) -> Result<bool, String> {
     let path = success_path(root, name);
-    let Some(dir) = path.parent() else { return };
-    let write = || -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        let lock = std::fs::File::open(dir)?;
-        #[cfg(not(unix))]
-        let lock = std::fs::File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join(".lock"))?;
-        lock.lock()?;
-        if noted_success(root, name) >= at_ms {
-            return Ok(());
+    let dir = path.parent().expect("success file has a parent");
+    let io_error = |e: std::io::Error| format!("cannot record Z.ai success time: {e}");
+    std::fs::create_dir_all(dir).map_err(io_error)?;
+    #[cfg(unix)]
+    let lock = std::fs::File::open(dir).map_err(io_error)?;
+    #[cfg(not(unix))]
+    let lock = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".lock"))
+        .map_err(io_error)?;
+    lock.lock().map_err(io_error)?;
+    let mut times = noted_successes(&path)?;
+    if let Some(&latest) = times.last() {
+        if at_ms <= latest {
+            return Ok(at_ms == latest);
         }
-        let mut tmp = tempfile::Builder::new()
-            .prefix(crate::fs_util::STAGING_PREFIX)
-            .rand_bytes(crate::fs_util::STAGING_RAND_LEN)
-            .tempfile_in(dir)?;
-        std::io::Write::write_all(&mut tmp, at_ms.to_string().as_bytes())?;
-        tmp.persist(&path).map_err(|e| e.error)?;
-        Ok(())
-    };
-    if let Err(e) = write() {
-        log::warn!("cannot record Z.ai success time: {e}");
     }
+    times.push(at_ms);
+    let cutoff = epoch_now()
+        .saturating_sub(MAX_DELAY_SECS)
+        .saturating_mul(1000);
+    let expired = times.partition_point(|&at| at <= cutoff);
+    let retained = &times[expired.saturating_sub(1)..];
+    let mut tmp = tempfile::Builder::new()
+        .prefix(crate::fs_util::STAGING_PREFIX)
+        .rand_bytes(crate::fs_util::STAGING_RAND_LEN)
+        .tempfile_in(dir)
+        .map_err(io_error)?;
+    serde_json::to_writer(&mut tmp, retained).map_err(|e| e.to_string())?;
+    tmp.persist(&path).map_err(|e| io_error(e.error))?;
+    Ok(true)
 }
 
 pub(crate) fn observe_zai(
@@ -629,11 +713,10 @@ pub(crate) fn observe_zai(
     if !is_registered(root, "zai", name)? {
         return Err(format!("no such account zai/{name}"));
     }
+    let mut migrate = false;
     if let ZaiResponse::Success { at_ms } = response {
-        if !needs_proxy_reset(root, name, at_ms)? {
-            // No journal or pool lock, but keep the time: a refusal observed
-            // elsewhere may arrive later with an earlier timestamp.
-            note_success(root, name, at_ms);
+        migrate = combined_marks_file(root)?;
+        if !migrate && !needs_proxy_reset(root, name, at_ms)? && note_success(root, name, at_ms)? {
             queued();
             return Ok(Vec::new());
         }
@@ -650,7 +733,16 @@ pub(crate) fn observe_zai(
     receipt.save(root, id)?;
     queued();
     let (at_ms, kind) = match response {
-        ZaiResponse::Success { .. } => return Ok(Vec::new()),
+        ZaiResponse::Success { .. } => {
+            // A rollback reader can only use the bare array. Complete the
+            // migration now if possible; a busy writer leaves a queued reset.
+            if migrate {
+                if let Some(_lock) = MkdirLock::try_acquire_for_journal(&lock_path(root, "zai"))? {
+                    recover_pending(root)?;
+                }
+            }
+            return Ok(Vec::new());
+        }
         ZaiResponse::Refusal { at_ms } => (at_ms, Classification::RateLimited),
         ZaiResponse::Hold { at_ms, kind, .. } => (at_ms, kind),
     };
@@ -811,7 +903,7 @@ impl Streak {
         // event at the edge of that window.
         let expired = self
             .recent
-            .partition_point(|e| e.at_ms() / 1000 + 900 <= now);
+            .partition_point(|e| (e.at_ms() / 1000).saturating_add(MAX_DELAY_SECS) <= now);
         let prefix = &mut self.prefix_failures;
         for entry in self.recent.drain(..expired.saturating_sub(2 * HISTORY)) {
             *prefix = entry.advance(*prefix);
@@ -1005,9 +1097,8 @@ fn observe_locked(
     jitter: impl Fn() -> i32,
     receipt: Option<u128>,
 ) -> Result<Vec<(Classification, MarkWrite)>, String> {
-    let mut pool = read_state(root)?;
-    let Some((pending, writes)) =
-        plan(root, &mut pool, name, class, launch, events, jitter, receipt)
+    let pool = read_state(root)?;
+    let Some((pending, writes)) = plan(root, &pool, name, class, launch, events, jitter, receipt)?
     else {
         return Ok(Vec::new());
     };
@@ -1015,33 +1106,42 @@ fn observe_locked(
     Ok(writes)
 }
 
+type PlannedWrite = (Pending, Vec<(Classification, MarkWrite)>);
+
 /// Compute the journal for these events against `pool` without writing.
 /// Returns `None` when nothing changed.
 #[allow(clippy::too_many_arguments)]
 fn plan(
     root: &Path,
-    pool: &mut PoolMarks,
+    pool: &PoolMarks,
     name: &str,
     class: Option<&str>,
     launch: Option<&str>,
     events: &[(usize, ZaiObservation)],
     jitter: impl Fn() -> i32,
     receipt: Option<u128>,
-) -> Option<(Pending, Vec<(Classification, MarkWrite)>)> {
-    let mut marks = std::mem::take(&mut pool.marks);
-    let before_all = marks.clone();
-    marks.retain(|m| m.name == name);
+) -> Result<Option<PlannedWrite>, String> {
+    let successes = noted_successes(&success_path(root, name))?;
+    let before: Vec<_> = pool
+        .marks
+        .iter()
+        .filter(|m| m.name == name)
+        .cloned()
+        .collect();
+    let mut marks = before.clone();
     let mut streak = pool.backoff.get(name).cloned().unwrap_or_default();
-    let success_ms = noted_success(root, name);
-    let mut changed = success_ms > streak.applied_proxy_success_ms;
-    if changed {
-        // The success resets the count at its own time. Earlier responses
-        // still contribute their original model-scoped holds.
-        streak.insert(HistoryEntry::Success { success_ms });
-        streak.applied_proxy_success_ms = success_ms;
+    let first = successes.partition_point(|&t| t <= streak.applied_proxy_success_ms);
+    let new = &successes[first..];
+    let mut changed = !new.is_empty();
+    if let Some(&latest) = new.last() {
+        streak.recent.extend(
+            new.iter()
+                .map(|&success_ms| HistoryEntry::Success { success_ms }),
+        );
+        streak.recent.sort_by_key(HistoryEntry::at_ms);
+        streak.applied_proxy_success_ms = latest;
     }
     let now = epoch_now();
-    let before = marks.clone();
     streak.restore_independent(name, &mut marks);
     streak.prune(now);
     let mut updates = Vec::new();
@@ -1049,8 +1149,7 @@ fn plan(
         changed |= streak.apply(*line, event, launch, class, &jitter, &mut updates);
     }
     if !changed {
-        pool.marks = before_all;
-        return None;
+        return Ok(None);
     }
     let releases = std::cell::LazyCell::new(|| read_releases(root, "zai").unwrap_or_default());
     let mut writes = Vec::new();
@@ -1092,16 +1191,16 @@ fn plan(
         matches!(write, MarkWrite::Written(m)
         if changes.iter().any(|c| c.after.as_ref() == Some(m)))
     });
-    pool.marks = before_all;
-    Some((
+    Ok(Some((
         Pending {
             account: name.to_owned(),
             streak,
+            forget: false,
             changes,
             receipt,
         },
         writes,
-    ))
+    )))
 }
 
 /// A provider-directed automatic write (e.g. from the proxy) may be hidden by
@@ -1151,6 +1250,7 @@ pub(super) fn record_independent(
             Pending {
                 account: requested.name.clone(),
                 streak,
+                forget: false,
                 changes,
                 receipt: None,
             },
@@ -1354,7 +1454,9 @@ mod tests {
         for i in 0..20 {
             success("alpha", T * 1000 + i);
         }
-        assert!(!state_exists(root), "healthy traffic created backoff state");
+        assert!(!state_path(root).exists());
+        assert!(!pending_path(root).exists());
+        assert!(deferred::ids(root).unwrap().is_empty());
 
         // The refusal is visible to the client, but still waiting for the pool lock.
         let peer = MkdirLock::acquire(&lock_path(root, "zai")).unwrap();
@@ -1379,6 +1481,51 @@ mod tests {
         assert!(!needs_proxy_reset(root, "alpha", T * 1000 + 42).unwrap());
         success("alpha", T * 1000 + 42);
         assert!(deferred::ids(root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn healthy_proxy_history_upgrades_the_scalar_and_keeps_the_window_boundary() {
+        const T: u64 = 1_800_000_000;
+        let clock = test_clock::pin(T);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        registry::add(root, "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+        let file = success_path(root, "alpha");
+        write_secret(&file, &((T - 10) * 1000).to_string()).unwrap();
+        let success = |t| {
+            observe_zai(root, "alpha", None, ZaiResponse::Success { at_ms: t * 1000 }, || {})
+                .unwrap()
+        };
+        success(T);
+        assert_eq!(noted_successes(&file).unwrap(), [(T - 10) * 1000, T * 1000]);
+        clock.set(T + MAX_DELAY_SECS + 1);
+        success(T + MAX_DELAY_SECS + 1);
+        assert_eq!(noted_successes(&file).unwrap(), [T * 1000, (T + MAX_DELAY_SECS + 1) * 1000]);
+        // Both success times were already imported when an older proxy responds.
+        let later = T + MAX_DELAY_SECS;
+        let refuse = |t| {
+            observe(
+                root,
+                "alpha",
+                Some("test"),
+                None,
+                &[(0, ZaiObservation::Response(ZaiResponse::Refusal { at_ms: t * 1000 }))],
+                || 0,
+            )
+            .unwrap()
+        };
+        refuse(later - 10);
+        success(later - 5);
+        refuse(later);
+        assert_eq!(
+            active_mark(root, "zai", "alpha", later + 1)
+                .unwrap()
+                .unwrap()
+                .resets_at,
+            Some(later + 30)
+        );
+        registry::remove(root, "zai", "alpha").unwrap();
+        assert!(!file.exists());
     }
 
     #[test]
@@ -1624,6 +1771,16 @@ mod tests {
                 .unwrap();
             }
             clock.set(T + 62);
+            let peer = MkdirLock::acquire(&lock_path(root, "zai")).unwrap();
+            let projected = active_mark_for_class(root, "zai", "alpha", Some("glm"), T + 62)
+                .unwrap()
+                .and_then(|mark| mark.resets_at);
+            assert!(pending_path(root).is_file());
+            drop(peer);
+            assert_eq!(
+                projected, expected,
+                "contended selection must honor the reconciled horizon"
+            );
             for _ in 0..2 {
                 observe_zai_launch(root, "alpha", Some("glm"), "launch", &events).unwrap();
                 let mark = active_mark(root, "zai", "alpha", T + 62).unwrap();

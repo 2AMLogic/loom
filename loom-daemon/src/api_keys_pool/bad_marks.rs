@@ -370,6 +370,24 @@ fn read_marks_file(root: &Path, provider: &str) -> Result<MarksFile, String> {
     })
 }
 
+// A healthy proxy success normally avoids decoding the pool. Only the older
+// object format needs an immediate state transaction for rollback readers.
+fn combined_marks_file(root: &Path) -> Result<bool, String> {
+    use std::io::{BufReader, Read};
+    let path = marks_path(root, "zai");
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let first = BufReader::new(file)
+        .bytes()
+        .find(|b| !matches!(b, Ok(byte) if byte.is_ascii_whitespace()))
+        .transpose()
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(first == Some(b'{'))
+}
+
 /// The marks file is a bare array. An earlier revision of this change wrote
 /// `{"marks": [...], "backoff": {...}}`; read that shape too, so a rollout can
 /// read both while writing only the array.
@@ -917,16 +935,14 @@ fn no_such_mark(provider: &str, name: &str, model_class: Option<&str>) -> String
 /// [`unmark`] for `registry::remove`: drop `name`'s marks and releases if it
 /// has any, and treat "nothing recorded" as success.
 pub(super) fn forget(root: &Path, provider: &str, name: &str) -> Result<(), String> {
-    let marks_there = marks_path(root, provider).exists();
     let releases_there = releases_path(root, provider).exists();
-    if !marks_there && !releases_there && !(provider == "zai" && backoff::state_exists(root)) {
+    if provider != "zai" && !marks_path(root, provider).exists() && !releases_there {
         return Ok(());
     }
     let _lock = lock_store(root, provider)?;
     if provider == "zai" {
         backoff::forget(root, name)?;
-    }
-    if marks_path(root, provider).exists() {
+    } else if marks_path(root, provider).exists() {
         let mut marks = read_pool_marks(root, provider)?;
         let before = marks.len();
         marks.retain(|m| m.name != name);
