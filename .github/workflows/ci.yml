@@ -979,6 +979,11 @@ jobs:
           sys.exit(1 if bad else 0)
           EOF
 
+      # component: Codex Release Checks
+      - name: Test the Codex release fallback and smoke assertions
+        if: ${{ !cancelled() }}
+        run: python3 docker/session/test-codex-release.py
+
       # component: AGENTS.md Sync Check
       # Cheap structural check; always runs. defaults/.loom/AGENTS.md is generated
       # from defaults/.loom/CLAUDE.md's agents-md:include marker ranges — this
