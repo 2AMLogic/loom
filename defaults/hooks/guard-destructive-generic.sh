@@ -2880,7 +2880,7 @@ function cwd_boundary_text(s,   C, n, i, c, nextc, q, sq, start, run) {
             # Braced operands may contain array subscripts, lengths, defaults
             # and patterns. Leave nested shell syntax to the conservative scan.
             i += 2
-            while (i <= n && C[i] !~ /[{}$\047"`\\();&|<>]/) i++
+            while (i <= n && C[i] != "" && index("{}$" sq "\"`\\();&|<>", C[i]) == 0) i++
             if (C[i] != "}") return "\n"
         } else if (!q && (c == sq || c == "\"")) {
             q = c
@@ -3163,8 +3163,11 @@ function subst_cont_flags(buf, flags,   SQ, DQ, BT, C, n, i, k, c, sp, st, dep, 
                     if (wid && wlen > 0) wasg = 1; else wid = 0
                 } else if (c == "+" && wid && wlen > 0 && i < n && C[i + 1] == "=") {
                 } else if (wid) {
-                    if (wlen == 0) { if (c !~ /^[A-Za-z_]$/) wid = 0 }
-                    else { if (c !~ /^[A-Za-z0-9_]$/) wid = 0 }
+                    if (wlen == 0) {
+                        if (c == "" || index("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_", c) == 0) wid = 0
+                    } else {
+                        if (c == "" || index("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_", c) == 0) wid = 0
+                    }
                 }
             }
             if (wlen < 8) word = word c
@@ -4434,7 +4437,7 @@ function heredoc_delim_at(line, p,   start, qc, c, wordend, d, SQ, DQ) {
     wordend = start
     while (1) {
         c = substr(line, wordend, 1)
-        if (c ~ /^[A-Za-z0-9_]$/) { wordend++; continue }
+        if (c != "" && index("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_", c) > 0) { wordend++; continue }
         break
     }
     if (wordend <= start) return ""
@@ -5866,7 +5869,7 @@ function dq_subst_spans(s, depth,   n, C, loff, lines, nl, nlt, i, ln, c, p, ctx
             if (p == "" || p == " " || p == "\t" || p == "\n" || p == ";" || p == "|" || p == "&" || p == "(") {
                 if (segstart || lead) {
                     w = ""
-                    for (j = i; j <= n && C[j] ~ /[A-Za-z0-9_]/; j++) w = w C[j]
+                    for (j = i; j <= n && C[j] != "" && index("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_", C[j]) > 0; j++) w = w C[j]
                     if (w ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && C[j] == "=" && C[j + 1] != "=" && C[j + 1] != "(" && C[j + 1] != "+") {
                         aw = i
                         apend = 1
