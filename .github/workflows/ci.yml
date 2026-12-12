@@ -1669,6 +1669,21 @@ jobs:
         # (BSD userland, brew bash) asserts the runtime behaviour. All its
         # inputs are `.sh`, inside this job's `**/*.sh` scanned set. ~4s.
         run: bash defaults/hooks/tests/test-guard-installed-file-writes.sh
+      - name: Run the double-quoted substitution guard suite on macOS
+        if: ${{ !cancelled() }}
+        # #17386. Keep the nightly macOS awk regression visible on PRs.
+        run: bash tests/hooks/test-guard-destructive-dq-subst.sh
+      - name: Capture the nightly guard failure with the revised test diagnostics
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          baseline=adcc2cb583df86fe2da94cfe32310fa64183bed7
+          git fetch --no-tags --depth=1 origin "$baseline"
+          git worktree add --detach "$RUNNER_TEMP/loom-guard-baseline" "$baseline"
+          locale
+          command -v awk jq
+          LOOM_GUARD_OVERRIDE="$RUNNER_TEMP/loom-guard-baseline/defaults/hooks/guard-destructive-generic.sh" \
+            bash tests/hooks/test-guard-destructive-dq-subst.sh
 
   native-suites:
     name: Native Port Suites

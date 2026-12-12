@@ -428,13 +428,21 @@ fi
 TOTAL=$((TOTAL + 1))
 _dq_nonjson_rc=0
 _dq_nonjson_out=$(
-    _GUARD_HARNESS_FINISHED=1
-    run_guard_in_worktree() { printf '%s\n' "not valid json"; }
-    dq_deny_names "probe non-json" 'echo "$(cat > @MAIN@/evil.sh)"' "$DQ_MAIN/evil.sh"
+    export -f dq dq_deny_names
+    # The parent catches the status. A fresh Bash keeps errexit active in
+    # dq_deny_names even though the parent captures the probe with || below.
+    bash -euo pipefail -c '
+        DQ_MAIN=main DQ_WT=worktree
+        GREEN= RED= NC=
+        TOTAL=0 PASS=0 FAIL=0
+        run_guard_in_worktree() { printf "%s\n" "not valid json"; }
+        dq_deny_names "probe non-JSON" "fixture command" "fixture target"
+        [[ $TOTAL -eq 1 && $PASS -eq 0 && $FAIL -eq 1 ]]
+    '
 ) || _dq_nonjson_rc=$?
 if [[ "$_dq_nonjson_rc" -eq 0 ]] && \
-   printf '%s' "$_dq_nonjson_out" | grep -q 'FAIL' && \
-   printf '%s' "$_dq_nonjson_out" | grep -q 'Got: not valid json'; then
+   grep -Fxq '  FAIL: probe non-JSON' <<< "$_dq_nonjson_out" && \
+   grep -Fxq '       Got: not valid json' <<< "$_dq_nonjson_out"; then
     PASS=$((PASS + 1))
     echo -e "  ${GREEN}PASS${NC}: dq_deny_names reports normal FAIL with Got: on non-JSON output"
 else
