@@ -192,6 +192,7 @@ fn sequenced_conflicting_follower_enters_the_doctor_draw_behind_a_held_parent() 
                 head_ref: Some("feature/issue-11".into()),
                 base_ref: Some(parent_branch.into()),
                 same_repo: true,
+                markers: PullMarkers::from_trusted(&trusted(&[]), "o/r", 21),
                 ..PullInput::default()
             },
         ],
@@ -438,7 +439,13 @@ fn trusted(bodies: &[&str]) -> TrustedComments {
 
 #[test]
 fn pull_markers_come_from_trusted_comments() {
-    assert_eq!(PullMarkers::from_trusted(&trusted(&[]), "o/r", 5), PullMarkers::default());
+    assert_eq!(
+        PullMarkers::from_trusted(&trusted(&[]), "o/r", 5),
+        PullMarkers {
+            orphan_stack_replaced: Some(false),
+            ..PullMarkers::default()
+        }
+    );
     let hold = format!("{CRITICAL_FILE_HOLD_MARKER}\nheld");
     let marked = PullMarkers::from_trusted(&trusted(&[&hold]), "o/r", 5);
     assert!(marked.champion_hold && !marked.doctor_cycle_capped);
@@ -630,6 +637,7 @@ fn guide_unparked_conflict_reaches_doctor_even_with_a_ci_failure_label() {
                 "loom:merge-conflict",
                 "loom:ci-failure",
             ]),
+            base_ref: Some("main".to_string()),
             ..PullInput::default()
         }],
         ..Inputs::default()
@@ -835,6 +843,51 @@ fn a_held_pr_short_one_runtime_draws_the_second_judge() {
     let marked = markers(vec![legacy, hold, independent]);
     assert!(!marked.retry_protected);
     assert!(marked.second_review.is_none());
+}
+
+#[test]
+fn stacked_orphan_flags_do_not_dispatch_doctor_without_queue_labels() {
+    let head = "d".repeat(40);
+    let flag = crate::claim_reconciliation::orphan_stack::flagged_marker(17304, &head);
+    let cap = crate::champion_hold::DOCTOR_CYCLE_CAP_MARKER.to_string();
+
+    let classify_pr = |ls: &[&str], base: &str, comments: &[&str]| {
+        classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 17308,
+                labels: labels(ls),
+                base_ref: Some(base.to_string()),
+                markers: PullMarkers::from_trusted(&trusted(comments), "o/r", 17308),
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        })
+        .remove(0)
+        .verdict
+    };
+
+    // The flag alone does not distinguish a current orphan from a child
+    // moved onto a live stack. Reconciliation owns the label transition.
+    let base = "feature/issue-17287";
+    assert_eq!(classify_pr(&[APPROVED], base, &[&flag]), Verdict::Pass(PassReason::Stacked));
+    assert_eq!(
+        classify_pr(&[APPROVED, MERGE_CONFLICT], base, &[&flag]),
+        Verdict::Pass(PassReason::Conflicting)
+    );
+
+    let routed = [CHANGES_REQUESTED, MERGE_CONFLICT];
+    assert_eq!(classify_pr(&routed, base, &[&flag]), Verdict::Step(Step::Doctor));
+    let replaced = crate::orphan_replace::replaced_marker(17500);
+    for stopped in [&replaced, &cap] {
+        assert_eq!(
+            classify_pr(&routed, base, &[&flag, stopped]),
+            Verdict::Pass(PassReason::Stacked)
+        );
+    }
+    assert_eq!(
+        classify_pr(&[CHANGES_REQUESTED, MERGE_CONFLICT, "loom:blocked"], base, &[&flag]),
+        Verdict::Pass(PassReason::Blocked)
+    );
 }
 
 #[test]
