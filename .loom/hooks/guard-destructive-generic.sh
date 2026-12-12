@@ -2872,7 +2872,9 @@ function shell_word_end(C, n, i, redirs,   c, nx, lvl, q, qs, par, kind, SQ, DQ,
         process_subst = redirs && q == "" && (c == "<" || c == ">") && nx == "("
         if (lvl == 0 && q == "") {
             if (c == " " || c == "\t") break
-            if (redirs && !process_subst && (c ~ /[<>()]/ || (c == "&" && nx == ">"))) break
+            # Apple awk can split a UTF-8 character into individual bytes.
+            # Match ASCII punctuation literally so no regex sees a partial character.
+            if (redirs && !process_subst && (index("<>()", c) || (c == "&" && nx == ">"))) break
         }
         if (q == SQ) { if (c == SQ) qs[lvl] = ""; i++; continue }
         if (c == "\\") { i += 2; continue }
@@ -12935,7 +12937,7 @@ function write_rejoin_redirects(text, first,   k) {
 # Split the simple command into words for the option and directory builtins.
 # A redirect and its operand can appear between any two words, even without spaces.
 # The target scan still handles those redirects in the original segment.
-function write_option_words(text, words,   chars, size, pos, start, end, count, op, redirect, operand) {
+function write_option_words(text, words,   chars, size, pos, start, end, count, op, redirect, operand, c) {
     write_options_redirected = 0
     write_hd_count = write_hd_stdin = write_hd_strip = 0
     write_hd_word = ""
@@ -12945,7 +12947,9 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
         while (chars[pos] == " " || chars[pos] == "\t") pos++
         if (pos > size || chars[pos] == ")") break
         op = 0
-        if (chars[pos] ~ /[0-9<>&{]/ && substr(text, pos, 2) !~ /^[<>]\($/ &&
+        c = chars[pos]
+        if (index("0123456789<>&{", c) &&
+            !((c == "<" || c == ">") && chars[pos + 1] == "(") &&
             match(substr(text, pos), /^(&>>?|([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?(<<<|<<-?|<>|<&|>&|>\||>>?|<))/))
             op = RLENGTH
         start = pos + op
@@ -13010,7 +13014,7 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
     if (binding) {
         known = !binding_uncertain && function_commands_known(binding)
         if (known && function_assign_count[binding] && direct_shell_segment(i) && !function_subshell[binding] &&
-            !function_mixed[binding] && !write_env_prefix && !glued && !conditional_write_context()) {
+            !function_mixed[binding] && !write_env_prefix && !glued) {
             # The recorded body never reads parameters. Literal arguments
             # preserve that proof; an expansion could fail before the call.
             for (arg = 2; arg <= count; arg++) {
@@ -13438,10 +13442,11 @@ function record_scoped_assignment(word, chain,   name) {
     vchain[name] = ((name in vchain) ? vchain[name] " " : "") chain
 }
 # End of the portion of an AND list that can run only after this command
-# succeeds. A grouped right-hand command includes its body. A semicolon,
-# newline, background separator or OR branch joins back with the failure path.
+# succeeds. A preceding AND in this list still requires this command to have
+# run on that path. A grouped right-hand command includes its body. A
+# semicolon, newline, background separator or OR branch rejoins the other paths.
 function assignment_success_end(last,   cmd, ids, close_at) {
-    if (_asg_op_after(last) != "&&" || write_negated || conditional_write_context()) return 0
+    if (_asg_op_after(last) != "&&" || write_negated || conditional_write_context("", 1)) return 0
     while ((cmd = _asg_next(last)) > last) {
         last = cmd
         if (seg_self[cmd] != "") {
@@ -13458,13 +13463,15 @@ function assignment_success_end(last,   cmd, ids, close_at) {
 # Apply its effects on entry to the next command, including when a descriptor
 # duplication has split this command into several segments.
 function defer_assignment(word, last, redirected) {
-    if (!deferred_count) deferred_success = redirected ? assignment_success_end(last) : 0
-    if (deferred_success && _ov_depth && deferred_success > _ov_end[_ov_depth])
-        deferred_success = _ov_end[_ov_depth]
+    if (!deferred_count) {
+        deferred_conditional = redirected || conditional_write_context()
+        deferred_success = deferred_conditional ? assignment_success_end(last) : 0
+        if (deferred_success && _ov_depth && deferred_success > _ov_end[_ov_depth])
+            deferred_success = _ov_end[_ov_depth]
+    }
     deferred_word[++deferred_count] = word
     deferred_chain = cur_chain
     deferred_end = last
-    deferred_redirected = redirected
 }
 function finish_assignments(   k, word, name, old_value, known_before, end, slot) {
     end = deferred_success
@@ -13473,15 +13480,13 @@ function finish_assignments(   k, word, name, old_value, known_before, end, slot
         name = substr(word, 1, index(word, "=") - 1)
         known_before = (name in varmap) && var_in_scope(name)
         old_value = (name in varmap) ? varmap[name] : ""
-        if (deferred_redirected && !end && !known_before) word = name "=" AMBIG
         record_scoped_assignment(word, deferred_chain)
-        if (deferred_redirected && (!known_before || varmap[name] != old_value)) {
-            if (!end) record_scoped_assignment(name "=" AMBIG, deferred_chain)
-            else {
-                slot = ++success_assign_count[end]
-                success_assign_name[end, slot] = name
-                success_assign_chain[end, slot] = deferred_chain
-            }
+        if (!deferred_conditional || (known_before && varmap[name] == old_value)) continue
+        if (!end) record_scoped_assignment(name "=" AMBIG, deferred_chain)
+        else {
+            slot = ++success_assign_count[end]
+            success_assign_name[end, slot] = name
+            success_assign_chain[end, slot] = deferred_chain
         }
     }
     deferred_count = 0
@@ -13495,12 +13500,13 @@ function join_write_assignments(at,   k) {
     }
     delete success_assign_count[at]
 }
-function conditional_write_context(verb,   depth, scope) {
+function conditional_write_context(verb, success_path,   depth, scope, op) {
     if (control_depth || write_case_list[i]) return 1
     for (depth = 0; depth <= sw_depth; depth++) {
         scope = write_list_scope(depth, 0)
-        if (previous_op[scope] ~ /^(&&|\|\|)$/) return 1
-        if (verb == "unset" && previous_op[scope] == "|" && write_pipeline_mode(command_start[scope]) < 0) return 1
+        op = previous_op[scope]
+        if (op == "||" || (op == "&&" && (!success_path || depth != sw_depth))) return 1
+        if (verb == "unset" && op == "|" && write_pipeline_mode(command_start[scope]) < 0) return 1
     }
     return 0
 }
@@ -13536,7 +13542,7 @@ function defer_declaration_prefixes(words, first, count, last,   verb, arg, flag
     plain = ((verb ~ /^(export|readonly)$/ && flags ~ /^(-p+)*$/) ||
              (verb ~ /^(declare|typeset)$/ && flags ~ /^(-[xr]+)+$/))
     if (posix == 1 && verb ~ /^(:|set|times)$/) plain = 1
-    if (!direct_shell_segment(i) || conditional_write_context() || write_negated) plain = 0
+    if (!direct_shell_segment(i) || write_negated) plain = 0
     for (; declaration && arg <= count; arg++) {
         word = cmdword_static(words[arg])
         if (words[arg] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) {

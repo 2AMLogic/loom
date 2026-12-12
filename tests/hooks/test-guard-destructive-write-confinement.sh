@@ -4587,6 +4587,16 @@ for _call16923 in 'OUT=/tmp export OUT' 'prepare'; do
     assert_deny_in_worktree "write-confinement (#16923): redirected $_call16923 is uncertain on the failure path" \
         "prepare() { OUT=/tmp; }; $_call16923 >/dev/null || $_write16923" "$WT_LINKED_DIR"
 done
+for _call16923 in 'OUT=src export OUT' 'prepare'; do
+    for _redir16923 in '' ' >/dev/null'; do
+        assert_allow_in_worktree "write-confinement (#16923): $_call16923$_redir16923 establishes its binding in a guarded AND chain" \
+            "prepare() { OUT=src; }; test -d src && $_call16923$_redir16923 && { $_write16923; }" "$WT_LINKED_DIR"
+        assert_deny_in_worktree "write-confinement (#16923): $_call16923$_redir16923 is uncertain after its guarded AND chain" \
+            "prepare() { OUT=src; }; test -d src && $_call16923$_redir16923 && :; $_write16923" "$WT_LINKED_DIR"
+        assert_deny_in_worktree "write-confinement (#16923): $_call16923$_redir16923 may be skipped after OR" \
+            "prepare() { OUT=src; }; test -d src || $_call16923$_redir16923 && $_write16923" "$WT_LINKED_DIR"
+    done
+done
 assert_allow_in_worktree "write-confinement (#16923): the function result survives a descriptor split on the success path" \
     "prepare() { OUT=/tmp; }; prepare 2>&1 >/dev/null && $_write16923" "$WT_LINKED_DIR"
 assert_deny_in_worktree "write-confinement (#16923): a function call opens its own redirects before assigning" \
