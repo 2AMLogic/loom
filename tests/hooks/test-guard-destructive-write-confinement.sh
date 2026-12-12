@@ -4538,6 +4538,73 @@ prepare
 EOF
 $_write16923" "$WT_LINKED_DIR"
 
+# The child prefix is active only in that child's quoted body.
+assert_allow_in_worktree "write-confinement (#16923): nested child inherits the enclosing prefix and receives its own" \
+    "MODE=$WT_LINKED_DIR/src bash <<'OUTER'
+OUT=$WT_LINKED_DIR/src bash <<'INNER'
+$_write16923
+printf ready > \"\$MODE/mode.log\"
+INNER
+OUTER" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): nested children restore same-name prefixes in reverse order" \
+    "OUT=$WT_LINKED_DIR/src
+OUT=/tmp bash <<'OUTER'
+OUT=$WT_LINKED_DIR/src bash <<'INNER'
+$_write16923
+INNER
+$_write16923
+OUTER
+$_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a child's new variable is unresolved in the parent" \
+    "MODE=build bash <<'OUTER'
+OUT=/tmp bash <<'INNER'
+REPORT=/tmp
+$_write16923
+INNER
+OUTER
+printf ready > \"\$REPORT/build.log\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): an inner prefix ends at the inner delimiter" \
+    "MODE=build bash <<'OUTER'
+OUT=/tmp bash <<'INNER'
+$_write16923
+INNER
+$_write16923
+OUTER" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): adjacent quote fragments form one heredoc delimiter" \
+    "OUT=$WT_LINKED_DIR/src bash <<Build'Log'
+$_write16923
+BuildLog" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): escaped and quoted fragments plus tab stripping" \
+    "OUT=$WT_LINKED_DIR/src bash <<-Build\\L\"og\"
+	$_write16923
+	BuildLog" "$WT_LINKED_DIR"
+
+for _call16923 in 'OUT=/tmp export OUT' 'prepare'; do
+    assert_allow_in_worktree "write-confinement (#16923): successful redirected $_call16923 establishes its binding" \
+        "prepare() { OUT=/tmp; }; $_call16923 >/dev/null && : && { $_write16923; }" "$WT_LINKED_DIR"
+    assert_deny_in_worktree "write-confinement (#16923): redirected $_call16923 is uncertain after its AND list" \
+        "prepare() { OUT=/tmp; }; $_call16923 >/dev/null && :; $_write16923" "$WT_LINKED_DIR"
+    assert_deny_in_worktree "write-confinement (#16923): redirected $_call16923 is uncertain on the failure path" \
+        "prepare() { OUT=/tmp; }; $_call16923 >/dev/null || $_write16923" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#16923): the function result survives a descriptor split on the success path" \
+    "prepare() { OUT=/tmp; }; prepare 2>&1 >/dev/null && $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a function call opens its own redirects before assigning" \
+    'prepare() { OUT=/tmp; }; prepare > "$OUT/build.log" && :' "$WT_LINKED_DIR"
+
+assert_allow_in_worktree "write-confinement (#16923): explicit POSIX mode retains a special builtin prefix" \
+    "set -o posix; OUT=$WT_LINKED_DIR/src :; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): POSIX export also retains an unrelated prefix" \
+    "set -o posix; OUT=$WT_LINKED_DIR/src export MODE; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): command wrapper suppresses POSIX special-builtin persistence" \
+    "set -o posix; OUT=/tmp command :; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): disabling POSIX mode makes the prefix temporary" \
+    "set -o posix; set +o posix; OUT=/tmp :; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): POSIX mode in a subshell leaves the caller mode unchanged" \
+    "( set -o posix ); OUT=/tmp :; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): uncertain POSIX mode invalidates a conflicting older binding" \
+    "OUT=/tmp; : && set -o posix; OUT=$WT_LINKED_DIR/src :; $_write16923" "$WT_LINKED_DIR"
+
 A17376="/tmp/loom-test-$$-17376-a"
 B17376="/tmp/loom-test-$$-17376-b"
 C17376="/tmp/loom-test-$$-17376-c"
