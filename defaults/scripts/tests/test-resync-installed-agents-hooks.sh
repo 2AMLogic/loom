@@ -269,6 +269,34 @@ if [[ ! -e "$REPO/.agents/hooks.json" ]]; then
     pass "gitignored .agents/hooks.json not created"
 else fail "out=$OUT"; fi
 
+# In-repo directory link for .loom/hooks: the walk installs through it, so the
+# dry run must preview the same registration apply makes.
+rm -rf "$REPO/.agents" "$REPO/.gitignore" "$REPO/.loom/resync-ignore"
+mkdir -p "$REPO/vendor"
+mv "$REPO/.loom/hooks" "$REPO/vendor/hooks"
+ln -s ../vendor/hooks "$REPO/.loom/hooks"
+rm -f "$REPO/vendor/hooks/guard-agy-bridge.sh"
+OUT="$(cd "$REPO" && LOOM_DAEMON_BIN="$FAKE" bash "$RESYNC" --dry-run 2>&1)"; RC=$?
+if [[ "$OUT" == *"would create .agents/hooks.json"* ]]; then
+    pass "--dry-run previews registration through an in-repo .loom/hooks link"
+else fail "rc=$RC out=$OUT"; fi
+rm -f "$REPO/.loom/hooks"
+mv "$REPO/vendor/hooks" "$REPO/.loom/hooks"
+
+# A failed write must not be counted as a successful registration.
+if [[ $(id -u) -ne 0 ]]; then
+    printf '#!/usr/bin/env bash\n' > "$REPO/.loom/hooks/guard-agy-bridge.sh"
+    mkdir -p "$REPO/.agents"
+    printf '{"sibling": {}}\n' > "$REPO/.agents/hooks.json"
+    chmod 0444 "$REPO/.agents/hooks.json"
+    run
+    if [[ $RC -ne 0 && "$OUT" != *"updated .agents/hooks.json"* ]] \
+        && ! ls "$REPO/.agents"/.hooks.json.* >/dev/null 2>&1; then
+        pass "failed hooks.json write is reported as a failure, not an update"
+    else fail "rc=$RC out=$OUT"; fi
+    chmod 0644 "$REPO/.agents/hooks.json"
+fi
+
 echo
 echo "Ran $TESTS_RUN checks, $TESTS_FAILED failed"
 [[ $TESTS_FAILED -eq 0 ]]

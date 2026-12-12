@@ -1022,7 +1022,15 @@ fn seed(src: &Path, dst: &Path, rel: &str, skipped: &mut Vec<String>) -> io::Res
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(src, dst)?;
+        // A co-owned hook file the daemon cannot read is skipped rather than
+        // failing the whole resync; `stage_extras` reports it.
+        match fs::copy(src, dst) {
+            Err(e)
+                if e.kind() == io::ErrorKind::PermissionDenied && rel == ".agents/hooks.json" => {}
+            r => {
+                r?;
+            }
+        }
     }
     Ok(())
 }

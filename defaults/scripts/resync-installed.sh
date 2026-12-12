@@ -3960,10 +3960,12 @@ ensure_agents_hooks_json() {
     local hooks_json="$hooks_dir/hooks.json"
     if [[ ! -f "$bridge" ]]; then
         # Preview only what the hooks walk will really install: it needs the
-        # shipped source, a real (non-linked) installed hooks dir, and an
+        # shipped source, an installed hooks dir the walk can reach (an
+        # in-repo directory link is fine; one it skips is not), and an
         # unpinned bridge. Without the directory the walk installs nothing.
         if [[ "$DRY_RUN" -eq 1 && -f "$src_bridge" && -d "$WRITE_ROOT/.loom/hooks" \
-            && ! -L "$WRITE_ROOT/.loom/hooks" && ! -L "$bridge" ]] \
+            && ! -L "$bridge" ]] \
+            && ! symlink_ancestor_under_write_root "$WRITE_ROOT/.loom/hooks" >/dev/null 2>&1 \
             && ! is_ignored "$bridge_rel"; then
             :
         else
@@ -4044,9 +4046,15 @@ ensure_agents_hooks_json() {
     local tmp
     tmp="$(mktemp "$hooks_dir/.hooks.json.XXXXXX")" || return 0
     if jq --indent 2 --argjson bundle "$bundle" '. + {"loom-guards": $bundle}' "$hooks_json" > "$tmp" 2>/dev/null; then
-        cp "$tmp" "$hooks_json" && rm -f "$tmp"
-        note "  ${GREEN}updated${NC}   .agents/hooks.json (merged \"loom-guards\" -> ../.loom/hooks/guard-agy-bridge.sh)"
-        N_UPDATED=$((N_UPDATED + 1))
+        if cp "$tmp" "$hooks_json" 2>/dev/null; then
+            rm -f "$tmp"
+            note "  ${GREEN}updated${NC}   .agents/hooks.json (merged \"loom-guards\" -> ../.loom/hooks/guard-agy-bridge.sh)"
+            N_UPDATED=$((N_UPDATED + 1))
+        else
+            rm -f "$tmp"
+            err "failed to update .agents/hooks.json"
+            record_failure ".agents/hooks.json"
+        fi
     else
         rm -f "$tmp"
         warn "Failed to merge \"loom-guards\" into .agents/hooks.json — leaving untouched."

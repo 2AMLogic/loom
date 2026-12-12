@@ -138,3 +138,66 @@ fn shipped_agents_carry_no_model_frontmatter() {
     }
     assert!(checked >= 10, "expected the shipped agent set, found {checked}");
 }
+
+const HOOKS_JSON: &str = ".agents/hooks.json";
+const BRIDGE: &str = ".loom/hooks/guard-agy-bridge.sh";
+
+fn git_workspace(root: &Path) -> PathBuf {
+    let ws = workspace(root);
+    fs::remove_dir_all(ws.join(".git")).unwrap();
+    let ok = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&ws)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    ws
+}
+
+#[test]
+fn a_gitignored_hooks_file_is_never_created_or_merged() {
+    let tmp = TempDir::new().unwrap();
+    let ws = git_workspace(tmp.path());
+    fs::write(ws.join(".gitignore"), ".agents/hooks.json\n").unwrap();
+    let diff = materialize_with(&payload(), &ws).unwrap();
+    assert!(!diff.staging.path().join(HOOKS_JSON).exists());
+    fs::create_dir_all(ws.join(".agents")).unwrap();
+    fs::write(ws.join(HOOKS_JSON), "{\"sibling\":{}}\n").unwrap();
+    let diff = materialize_with(&payload(), &ws).unwrap();
+    assert!(!diff
+        .changed
+        .iter()
+        .chain(&diff.added)
+        .any(|p| p == HOOKS_JSON));
+    assert_eq!(fs::read_to_string(ws.join(HOOKS_JSON)).unwrap(), "{\"sibling\":{}}\n");
+}
+
+#[test]
+fn an_absent_pinned_bridge_is_not_registered() {
+    let tmp = TempDir::new().unwrap();
+    let ws = git_workspace(tmp.path());
+    fs::write(ws.join(".loom/resync-ignore"), "hooks/guard-agy-bridge.sh\n").unwrap();
+    let diff = materialize_with(&payload(), &ws).unwrap();
+    assert!(!diff.added.iter().any(|p| p == HOOKS_JSON || p == BRIDGE));
+    assert!(!diff.staging.path().join(HOOKS_JSON).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_hooks_file_does_not_stop_the_resync() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let ws = git_workspace(tmp.path());
+    fs::create_dir_all(ws.join(".agents")).unwrap();
+    fs::write(ws.join(HOOKS_JSON), "{}\n").unwrap();
+    fs::set_permissions(ws.join(HOOKS_JSON), fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(ws.join(HOOKS_JSON)).is_ok() {
+        return; // running as root: the file stays readable
+    }
+    let diff = materialize_with(&payload(), &ws);
+    fs::set_permissions(ws.join(HOOKS_JSON), fs::Permissions::from_mode(0o644)).unwrap();
+    let diff = diff.expect("an unreadable co-owned file must not fail the resync");
+    assert!(diff.skipped_surfaces.iter().any(|s| s.path == HOOKS_JSON));
+    assert!(diff.added.iter().any(|p| p == BRIDGE));
+}

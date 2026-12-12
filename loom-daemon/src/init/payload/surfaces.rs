@@ -332,9 +332,21 @@ pub(super) fn stage_extras(
             copy_tree_if_dir(&defaults.join(surface.path), &dst, surface.path, shipped)?;
             continue;
         }
-        if surface.rule == Rule::AgentsHookWiring && has_symlink_component(workspace, surface.path)
-        {
-            continue;
+        if surface.rule == Rule::AgentsHookWiring {
+            if has_symlink_component(workspace, surface.path)
+                || workspace_ignores(workspace, surface.path)
+            {
+                // A symlinked or gitignored (local-only) hook file is the
+                // workspace's to keep: never create, merge or report it.
+                let _ = fs::remove_file(&dst);
+                continue;
+            }
+            // Present in the workspace but never seeded into staging: it
+            // could not be read. Skip it so the rest of the payload resyncs.
+            if !is_regular_file(&dst) && is_regular_file(&workspace.join(surface.path)) {
+                skipped.push(Skipped::unusable(surface.path, "could not be read"));
+                continue;
+            }
         }
         if let Some(why) = not_a_file(&dst) {
             skipped.push(Skipped::unusable(surface.path, why));
@@ -344,7 +356,9 @@ pub(super) fn stage_extras(
         let wrote = match surface.rule {
             Rule::MarkerGatedSkills | Rule::CopyTreeIfDir => false,
             Rule::HookWiring => stage_hook_wiring(stage, &dst, surface.path, skipped)?,
-            Rule::AgentsHookWiring => stage_agents_hook_wiring(stage, &dst, surface.path, skipped)?,
+            Rule::AgentsHookWiring => {
+                stage_agents_hook_wiring(stage, workspace, &dst, surface.path, skipped)?
+            }
             Rule::CopyIfPresent => present && copy_file(&defaults.join(surface.path), &dst)?,
             Rule::CopyOrBackfill => copy_file(&defaults.join(surface.path), &dst)?,
             Rule::GitignoreBlock => {
@@ -434,11 +448,20 @@ fn stage_hook_wiring(
 /// idempotently merge only `"loom-guards"` into an existing JSON object.
 fn stage_agents_hook_wiring(
     stage: &Path,
+    workspace: &Path,
     dst: &Path,
     rel: &str,
     skipped: &mut Vec<Skipped>,
 ) -> Result<bool, String> {
-    if !is_regular_file(&stage.join(".loom/hooks/guard-agy-bridge.sh")) {
+    const BRIDGE: &str = ".loom/hooks/guard-agy-bridge.sh";
+    if !is_regular_file(&stage.join(BRIDGE)) {
+        return Ok(false);
+    }
+    // A pinned bridge is never installed: register it only when the
+    // workspace already has it (following in-repo directory links).
+    if super::super::repo_owned::OwnershipBoundary::load(workspace).is_declared_repo_owned(BRIDGE)
+        && !fs::metadata(workspace.join(BRIDGE)).is_ok_and(|m| m.is_file())
+    {
         return Ok(false);
     }
     if !is_regular_file(dst) {
@@ -483,6 +506,19 @@ fn stage_agents_hook_wiring(
     pretty.push('\n');
     fs::write(dst, pretty).map_err(|e| format!("write {}: {e}", dst.display()))?;
     Ok(true)
+}
+
+/// Does the workspace's git ignore `rel` (the shell's `git check-ignore`)?
+fn workspace_ignores(workspace: &Path, rel: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["check-ignore", "-q", "--", rel])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn has_symlink_component(root: &Path, rel: &str) -> bool {
