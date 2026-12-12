@@ -85,21 +85,113 @@ pub(in crate::api_keys_pool) fn apply_proxy_response(
     apply_locked(root, id, response)
 }
 
-/// Only consider already-published observations. A writer which publishes
-/// concurrently either commits its own observation or leaves it for the
-/// next visit. Selection never waits on the pool lock.
-pub(in crate::api_keys_pool) fn replay_proxy_responses(
-    root: &Path,
-) -> Result<Vec<AppliedProxyResponse>, String> {
+fn receipt_ids(root: &Path) -> Result<Vec<Uuid>, String> {
     let dir = directory(root);
     let files = match fs::read_dir(&dir) {
         Ok(files) => files,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
     };
-    let ids: Vec<_> = files
-        .filter_map(|entry| Uuid::parse_str(entry.ok()?.file_name().to_str()?).ok())
-        .collect();
+    let mut ids = Vec::new();
+    for entry in files {
+        let name = entry
+            .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+            .file_name();
+        if let Some(id) = name.to_str().and_then(|name| Uuid::parse_str(name).ok()) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+fn read_receipts(root: &Path, ids: Vec<Uuid>) -> (Vec<(Uuid, ProxyResponse)>, Option<String>) {
+    let mut observations = Vec::new();
+    let mut unreadable = None;
+    for id in ids {
+        match read_json::<ProxyResponse>(&path(root, id), "Z.ai proxy response") {
+            Ok(Some(response)) => observations.push((id, response)),
+            Ok(None) => {} // The writer committed before this read.
+            Err(error) => unreadable = Some(error),
+        }
+    }
+    observations.sort_by_key(|(id, receipt)| {
+        let at_ms = match receipt.response {
+            ZaiResponse::Success { at_ms }
+            | ZaiResponse::Refusal { at_ms }
+            | ZaiResponse::Hold { at_ms, .. } => at_ms,
+        };
+        (at_ms, *id)
+    });
+    (observations, unreadable)
+}
+
+/// Eligibility includes durable refusals even while the writer lock is
+/// busy. Use the same reducer and receipt-specific jitter as the commit.
+/// A staged success can resolve another staged refusal, but cannot release
+/// a hold already committed to the compatibility array until it commits.
+pub(in crate::api_keys_pool) fn selection_marks(root: &Path) -> Result<Vec<BadMark>, String> {
+    let mut ids = receipt_ids(root)?;
+    while !ids.is_empty() {
+        let (mut store, _) = MarksStore::load_zai(root)?;
+        let count = ids.len();
+        let (receipts, unreadable) = read_receipts(root, ids);
+        if let Some(error) = unreadable {
+            return Err(error);
+        }
+        if receipts.len() < count {
+            // Each missing receipt committed before its unlink. Refresh
+            // the snapshot before relying on those committed marks.
+            ids = receipts.into_iter().map(|(id, _)| id).collect();
+            continue;
+        }
+        let mut marks = store.marks.clone();
+        let releases = read_releases(root, "zai").unwrap_or_default();
+        for (id, receipt) in receipts {
+            if store
+                .accounts
+                .get(&receipt.account)
+                .is_some_and(|s| s.applied_proxy.contains(&id.to_string()))
+                || !receipt.is_current(root)?
+            {
+                continue;
+            }
+            store.project(
+                &receipt.account,
+                receipt.class.as_deref(),
+                None,
+                &[(0, ZaiObservation::Response(receipt.response))],
+                || jitter_for(id),
+                &releases,
+            );
+        }
+        let now = epoch_now();
+        for mark in store
+            .marks
+            .into_iter()
+            .filter(|mark| mark.is_automatic() && mark.is_active_at(now))
+        {
+            update_mark(&mut marks, &[], mark, now, Evidence::Distinct);
+        }
+        return Ok(marks);
+    }
+    store::read_zai_marks(root)
+}
+
+impl ProxyResponse {
+    fn is_current(&self, root: &Path) -> Result<bool, String> {
+        let generation =
+            Uuid::parse_str(&self.generation).map_err(|_| "invalid Z.ai registration")?;
+        current_zai_registration(root, &self.account, generation)
+    }
+}
+
+/// Only consider already-published observations. A writer which publishes
+/// concurrently either commits its own observation or leaves it for the
+/// next visit. Selection never waits on the pool lock.
+pub(in crate::api_keys_pool) fn replay_proxy_responses(
+    root: &Path,
+) -> Result<Vec<AppliedProxyResponse>, String> {
+    let ids = receipt_ids(root)?;
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -110,20 +202,11 @@ pub(in crate::api_keys_pool) fn replay_proxy_responses(
     else {
         return Ok(Vec::new());
     };
-    let mut observations = Vec::new();
-    for id in ids {
-        match read_json::<ProxyResponse>(&path(root, id), "Z.ai proxy response") {
-            Ok(Some(response)) => observations.push((id, response)),
-            Ok(None) => {} // The live writer committed it before we took the lock.
-            Err(error) => log::warn!("api-keys pool: {error}"),
-        }
+    let (receipts, unreadable) = read_receipts(root, ids);
+    if let Some(error) = unreadable {
+        log::warn!("api-keys pool: {error}");
     }
-    observations.sort_by_key(|(_, receipt)| match receipt.response {
-        ZaiResponse::Success { at_ms }
-        | ZaiResponse::Refusal { at_ms }
-        | ZaiResponse::Hold { at_ms, .. } => at_ms,
-    });
-    Ok(observations
+    Ok(receipts
         .into_iter()
         .filter_map(|(id, observation)| match apply_locked(root, id, observation) {
             Ok(applied) => applied,
@@ -140,15 +223,15 @@ fn apply_locked(
     id: Uuid,
     observation: ProxyResponse,
 ) -> Result<Option<AppliedProxyResponse>, String> {
+    let current = observation.is_current(root)?;
     let ProxyResponse {
         workspace,
         account,
-        generation,
         class,
         response,
+        ..
     } = observation;
-    let generation = Uuid::parse_str(&generation).map_err(|_| "invalid Z.ai registration")?;
-    let applied = if current_zai_registration(root, &account, generation)? {
+    let applied = if current {
         let mut store = MarksStore::read(root, "zai")?;
         let recovery = match response {
             ZaiResponse::Success { at_ms } => {
@@ -180,7 +263,7 @@ fn apply_locked(
                 class.as_deref(),
                 None,
                 &[(0, ZaiObservation::Response(response))],
-                random_jitter,
+                || jitter_for(id),
             )?;
             Some(AppliedProxyResponse {
                 workspace,

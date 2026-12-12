@@ -214,7 +214,15 @@ pub fn select_api_key_in(
     // the network is asked, so another local selection is never behind it.
     // A local pool, a host without a captain and any failed read all yield an
     // empty snapshot, which holds nothing and reconciles nothing.
-    let snapshot = super::fleet::Snapshot::fetch(&site.link);
+    let mut snapshot = super::fleet::Snapshot::fetch(&site.link);
+    if let Some(captain) = site.link.captain().filter(|_| provider == "zai") {
+        // The local store owns this host's deadlines. A delayed success can
+        // shorten one without changing the refusal timestamp, for which the
+        // captain keeps the longer report. Continue to import peer failures.
+        snapshot.observations.retain(|observation| {
+            observation.reported_by != captain.host_id || observation.resets_at.is_none()
+        });
+    }
     // What a peer has since proved recovered is let go here first, so the
     // listing below — which reads the marks file — already shows it gone.
     super::fleet::reconcile(site, provider, &snapshot);

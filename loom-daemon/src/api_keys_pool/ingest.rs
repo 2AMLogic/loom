@@ -62,9 +62,9 @@
 //!    account come from the line `worker_spawn::run` wrote itself, the same
 //!    discipline `role_runner::provider_health_feedback` applies when it
 //!    refuses a terminal record that names an account the tick did not use.
-//! 3. **Exit-0 runs are never marked.** A run the harness completed is not
-//!    evidence its allowance is gone, however many retry banners its log
-//!    quotes.
+//! 3. **Pi can exit zero after a provider refusal.** The terminal assistant
+//!    error identifies a specific Z.ai request. On a successful launch,
+//!    generic retry banners can only refine an already recorded refusal.
 //! 4. **Auth failures are not exhaustion.** A `provider.auth`/401
 //!    ([`Classification::CredentialFailure`]) is surfaced and **not** marked —
 //!    see [`super::classify`], and #8438 for the launch-configuration bug that
@@ -777,18 +777,33 @@ impl ZaiLiveEvidence {
 fn legacy_success_line(runtime: Option<&str>, line: &str) -> bool {
     match runtime {
         Some("opencode") => super::classify::is_model_output(line),
-        Some("pi") => pi_success(line),
+        Some("pi") => pi_outcome(line).is_some(),
         _ => false,
     }
 }
 
-fn pi_success(line: &str) -> bool {
-    serde_json::from_str::<Value>(line).is_ok_and(|event| {
-        let message = &event["message"];
-        event["type"] == "message_end"
-            && message["role"] == "assistant"
-            && matches!(message["stopReason"].as_str(), Some("stop" | "length" | "toolUse"))
-    })
+enum PiOutcome {
+    Success,
+    Error(String),
+}
+
+/// Pi repeats the assistant message inside turn_end and agent_end. Only
+/// message_end owns the request's outcome. A failed response can contain
+/// generated text, so classify only the harness's diagnostic field.
+fn pi_outcome(line: &str) -> Option<PiOutcome> {
+    let event: Value = serde_json::from_str(line).ok()?;
+    let message = &event["message"];
+    if event["type"] != "message_end" || message["role"] != "assistant" {
+        return None;
+    }
+    match message["stopReason"].as_str()? {
+        "stop" | "length" | "toolUse" => Some(PiOutcome::Success),
+        "error" if message["provider"] == "zai" => {
+            let error = message["errorMessage"].as_str()?;
+            Some(PiOutcome::Error(format!("Provider error: {error}")))
+        }
+        _ => None,
+    }
 }
 
 /// OpenCode emits several parts for one assistant response. Attribute success
@@ -889,16 +904,20 @@ fn zai_log_events(
     let mut lines = zai_log_records(output)
         .filter(|record| !is_sse_line(&record.text))
         .map(|record| {
-            let native_success = match runtime {
-                Some("opencode") => turns.first_response_part(&record.text),
-                Some("pi") => pi_success(&record.text),
-                _ => false,
+            let (native_success, pi_error) = match runtime {
+                Some("opencode") => (turns.first_response_part(&record.text), None),
+                Some("pi") => match pi_outcome(&record.text) {
+                    Some(PiOutcome::Success) => (true, None),
+                    Some(PiOutcome::Error(error)) => (false, Some(error)),
+                    None => (false, None),
+                },
+                _ => (false, None),
             };
             let success = record.completed_generation || native_success;
-            (record, success)
+            (record, success, pi_error)
         })
         .peekable();
-    while let Some((record, success)) = lines.next() {
+    while let Some((record, success, pi_error)) = lines.next() {
         let index = record.index;
         let line = &record.text;
         parsed.tail = None;
@@ -934,6 +953,27 @@ fn zai_log_events(
             }
             continue;
         }
+        if let Some(evidence) = pi_error {
+            if let Some(class) = super::classify::classify_provider_lines(&evidence, 1)
+                .filter(|class| class.marks_bad())
+            {
+                parsed.events.push((
+                    index + 1,
+                    ZaiObservation::LogResponse {
+                        observation: if live {
+                            observation
+                        } else {
+                            RefusalObservation::New
+                        },
+                        at_ms: at_ms(),
+                        class,
+                        evidence,
+                        window: None,
+                    },
+                ));
+            }
+            continue;
+        }
         let mut awaiting_http_body = is_http_status_line(line);
         if !awaiting_http_body
             && super::classify::event_kind(line) != Some(super::classify::EventKind::Error)
@@ -942,9 +982,10 @@ fn zai_log_events(
             continue;
         }
         let mut evidence = provider_lines(line);
-        while let Some((next, success)) = lines.peek() {
+        while let Some((next, success, pi_error)) = lines.peek() {
             let next = &next.text;
             if record.framed
+                || pi_error.is_some()
                 || *success
                 || is_http_status_line(next)
                 || super::classify::event_kind(next)
@@ -1082,16 +1123,24 @@ fn zai_log_records(mut log: &str) -> impl Iterator<Item = ZaiLogRecord<'_>> {
 // particular, body text in a successful HTTP response is never a refusal.
 fn decoded_log<'a>(record: &LaunchRecord, log: &'a str) -> Cow<'a, str> {
     if record.provider.as_deref() != Some("zai")
-        || !log
-            .lines()
-            .any(|line| is_http_status_line(line) || is_sse_line(line))
+        || (record.runtime.as_deref() != Some("pi")
+            && !log
+                .lines()
+                .any(|line| is_http_status_line(line) || is_sse_line(line)))
     {
         return Cow::Borrowed(log);
     }
     Cow::Owned(
         zai_log_records(log)
             .filter(|record| !record.successful_http && !is_sse_line(&record.text))
-            .map(|record| record.text)
+            .map(|entry| {
+                if record.runtime.as_deref() == Some("pi") {
+                    if let Some(PiOutcome::Error(error)) = pi_outcome(&entry.text) {
+                        return Cow::Owned(error);
+                    }
+                }
+                entry.text
+            })
             .collect::<Vec<_>>()
             .join("\n"),
     )

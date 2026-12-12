@@ -310,7 +310,9 @@ fn lock_path(root: &Path, provider: &str) -> PathBuf {
 mod backoff;
 #[cfg(test)]
 pub(crate) use backoff::observe_zai;
-pub(super) use backoff::{apply_proxy_response, replay_proxy_responses, AppliedProxyResponse};
+pub(super) use backoff::{
+    apply_proxy_response, replay_proxy_responses, selection_marks, AppliedProxyResponse,
+};
 pub(crate) use backoff::{
     observe_zai_launch, stage_proxy_response, try_observe_zai_launch, LaunchSource,
     RefusalObservation, ZaiObservation, ZaiResponse,
@@ -363,6 +365,20 @@ impl Change {
         self.mark().and_then(|m| m.model_class.as_deref())
     }
 
+    /// v0.20.59 rewrites exactly the original five mark fields. Only the
+    /// recorded owner of that same row can restore its missing metadata.
+    fn matches_stored(stored: &BadMark, expected: &BadMark) -> bool {
+        stored == expected
+            || (stored.observed_at.is_none()
+                && stored.operator.is_none()
+                && expected.is_automatic()
+                && stored.name == expected.name
+                && stored.model_class == expected.model_class
+                && stored.reason == expected.reason
+                && stored.marked_at == expected.marked_at
+                && stored.resets_at == expected.resets_at)
+    }
+
     fn restore(&self, marks: &mut Vec<BadMark>, name: &str) -> bool {
         self.replace(marks, name, &self.after, &self.before)
     }
@@ -382,8 +398,10 @@ impl Change {
         let index = marks
             .iter()
             .position(|mark| mark.name == name && mark.model_class.as_deref() == self.class());
-        if index.map(|i| &marks[i]) != expected.as_ref() {
-            return false;
+        match (index, expected) {
+            (Some(i), Some(expected)) if Self::matches_stored(&marks[i], expected) => {}
+            (None, None) => {}
+            _ => return false,
         }
         match (index, replacement) {
             (Some(i), Some(mark)) => marks[i] = mark.clone(),

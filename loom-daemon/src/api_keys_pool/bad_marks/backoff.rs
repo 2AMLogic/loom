@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod proxy;
 pub(crate) use proxy::stage_proxy_response;
 pub(in crate::api_keys_pool) use proxy::{
-    apply_proxy_response, replay_proxy_responses, AppliedProxyResponse,
+    apply_proxy_response, replay_proxy_responses, selection_marks, AppliedProxyResponse,
 };
 
 const HISTORY: usize = 7; // From the seventh refusal even the minimum jitter reaches the cap.
@@ -352,8 +352,12 @@ pub(crate) fn try_observe_zai_launch(
         .map(Some)
 }
 
+fn jitter_for(id: uuid::Uuid) -> i32 {
+    (id.as_u128() % 41) as i32 - 20
+}
+
 fn random_jitter() -> i32 {
-    (uuid::Uuid::new_v4().as_u128() % 41) as i32 - 20
+    jitter_for(uuid::Uuid::new_v4())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -444,6 +448,13 @@ impl Streak {
         self.scoped_successes.iter().any(|success| {
             success.at_ms > at_ms && recovery_covers(success.class.as_deref(), class)
         })
+    }
+
+    pub(super) fn known_automatic_mark(&self, stored: &BadMark) -> Option<&BadMark> {
+        self.provisional
+            .iter()
+            .filter_map(|change| change.after.as_ref())
+            .find(|known| known.is_automatic() && Change::matches_stored(stored, known))
     }
 
     fn restore_independent(&mut self, name: &str, marks: &mut Vec<BadMark>) {
@@ -756,6 +767,23 @@ impl MarksStore {
         events: &[(usize, ZaiObservation)],
         jitter: impl Fn() -> i32,
     ) -> Result<Vec<(Classification, MarkWrite)>, String> {
+        let releases = read_releases(root, "zai").unwrap_or_default();
+        let Some(writes) = self.project(name, class, launch, events, jitter, &releases) else {
+            return Ok(Vec::new());
+        };
+        self.save(root, "zai")?;
+        Ok(writes)
+    }
+
+    fn project(
+        &mut self,
+        name: &str,
+        class: Option<&str>,
+        launch: Option<LaunchSource<'_>>,
+        events: &[(usize, ZaiObservation)],
+        jitter: impl Fn() -> i32,
+        releases: &[Release],
+    ) -> Option<Vec<(Classification, MarkWrite)>> {
         let before: Vec<_> = self
             .marks
             .iter()
@@ -784,9 +812,10 @@ impl MarksStore {
             }
         }
         if !changed && !pruned {
-            return Ok(Vec::new());
+            streak.provisional = changes(&marks, &before);
+            self.accounts.insert(name.to_owned(), streak);
+            return None;
         }
-        let releases = read_releases(root, "zai").unwrap_or_default();
         marks.retain_mut(|mark| {
             let recovered = streak.scoped_successes.iter().any(|success| {
                 mark.released_by(name, success.class.as_deref(), success.at_ms / 1000)
@@ -809,7 +838,7 @@ impl MarksStore {
             hold.until > now && !streak.recovered(hold.class.as_deref(), hold.at_ms)
         });
         for hold in &active {
-            writes.push(hold.apply(name, &mut marks, &releases, now));
+            writes.push(hold.apply(name, &mut marks, releases, now));
         }
         streak.proxy_holds = active;
         let successes = &streak.scoped_successes;
@@ -822,7 +851,7 @@ impl MarksStore {
                                 && recovery_covers(success.class.as_deref(), hold.class.as_deref())
                         })
                     {
-                        writes.push(hold.apply(name, &mut marks, &releases, now));
+                        writes.push(hold.apply(name, &mut marks, releases, now));
                     } else {
                         pos.hold = None;
                     }
@@ -837,7 +866,7 @@ impl MarksStore {
         {
             writes.push((
                 Classification::RateLimited,
-                update_mark(&mut marks, &releases, mark, now, Evidence::Distinct),
+                update_mark(&mut marks, releases, mark, now, Evidence::Distinct),
             ));
         }
         streak.provisional = changes(&independent, &marks);
@@ -851,8 +880,7 @@ impl MarksStore {
         self.marks.retain(|m| m.name != name);
         self.marks.extend(marks);
         self.accounts.insert(name.to_owned(), streak);
-        self.save(root, "zai")?;
-        Ok(writes)
+        Some(writes)
     }
 }
 

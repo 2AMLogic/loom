@@ -738,6 +738,23 @@ async fn a_contended_pool_forwards_success_and_orders_the_next_refusals() {
 }
 
 #[tokio::test]
+async fn durable_refusal_with_retry_after_withholds_only_its_scope_during_contention() {
+    let captain = TestCaptain::start();
+    let (_dir, site) = host(&captain, "host-a", &["alpha", "beta"]);
+    let (upstream, _) =
+        super::tests::fake_upstream_with(429, &[("Retry-After", "1800")], RATE_LIMITED).await;
+    let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
+    let lock = site.root.join(PROVIDER).join(".bad_accounts.lock");
+    std::fs::create_dir(&lock).unwrap();
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    assert_eq!(chosen(&site, Some(CLASS)), "beta");
+    assert_eq!(chosen(&site, Some("other-model")), "alpha");
+    std::fs::remove_dir(lock).unwrap();
+    captain.reported(1);
+    assert_eq!(chosen(&site, Some(CLASS)), "beta");
+}
+
+#[tokio::test]
 async fn a_contended_pool_forwards_the_refusal_and_replays_it_once() {
     use crate::api_keys_pool::ingest::ingest_launch_log_in;
     let captain = TestCaptain::start();
@@ -758,6 +775,12 @@ async fn a_contended_pool_forwards_the_refusal_and_replays_it_once() {
         1,
         "the response survives the launcher before the pool writer can take the lock",
     );
+    let preview = crate::api_keys_pool::registry::list_provider(&site.root, PROVIDER)
+        .unwrap()
+        .into_iter()
+        .find(|account| account.name == "alpha")
+        .unwrap();
+    assert!(!preview.selectable());
     let replied_at = now();
     // Past the live writer's five-second timeout. Exit replay is now the
     // only path that can apply the original response.
@@ -772,6 +795,10 @@ async fn a_contended_pool_forwards_the_refusal_and_replays_it_once() {
             .unwrap()
     };
     let first = replay();
+    assert_eq!(
+        preview.resets_at, first.resets_at,
+        "committing the receipt preserves its jitter"
+    );
     captain.reported(1);
     assert!((started..=replied_at).contains(&first.observed_at.unwrap()), "{first:?}");
     assert!((24..=36).contains(&(first.resets_at.unwrap() - first.observed_at.unwrap())));

@@ -494,6 +494,69 @@ fn unproxied_success_releases_an_acknowledged_refusal_for_the_originating_host()
     assert_eq!(a.chosen(Some(CLASS)), "alpha");
 }
 
+#[test]
+fn originating_selector_honors_a_repriced_deadline_and_still_observes_peer_holds() {
+    let captain = TestCaptain::start();
+    let host = Host::fleet(&captain, A, &["alpha", "beta"]);
+    let clock = pin(&captain, T0);
+    ingest(&host, "alpha", CLASS, "Error: rate limit reached", Some(T0)).unwrap();
+    captain.reported(1);
+    clock.set(T0 + 50);
+    captain.set(T0 + 50);
+    let original = ingest(&host, "alpha", CLASS, "Error: rate limit reached", Some(T0 + 50))
+        .unwrap()
+        .mark
+        .unwrap();
+    captain.reported(2);
+    let log = launch_log("alpha", CLASS, r#"{"type":"text","part":{"text":"OK"}}"#, T0 + 40);
+    ingest_launch_log_in(&host.site, &log, ANCHOR, Some(0), Some(T0 + 40));
+    let corrected = host.active("alpha", Some(CLASS)).unwrap();
+    assert!(corrected.resets_at < original.resets_at);
+    assert_eq!(host.chosen(Some(CLASS)), "beta");
+    clock.set(T0 + 87);
+    captain.set(T0 + 87);
+    assert_eq!(host.chosen(Some(CLASS)), "alpha");
+    let peer = Host::fleet(&captain, B, &["alpha"]);
+    ingested(&peer, "alpha", T0 + 87);
+    captain.reported(4);
+    assert_eq!(host.chosen(Some(CLASS)), "beta");
+}
+
+#[test]
+fn exit_replay_commits_receipts_while_the_captain_recovery_lookup_is_blocked() {
+    let (url, accepted) = silent_captain();
+    let host = Host::new(
+        Link::Shared(Some(Captain {
+            url,
+            host_id: A.into(),
+        })),
+        &["alpha"],
+    );
+    for at_ms in [T0 * 1000, T0 * 1000 + 1] {
+        bad_marks::stage_proxy_response(
+            &host.site,
+            "alpha",
+            uuid::Uuid::nil(),
+            Some(CLASS),
+            bad_marks::ZaiResponse::Success { at_ms },
+        )
+        .unwrap();
+    }
+    let log = launch_log("alpha", CLASS, "", T0);
+    let start = Instant::now();
+    ingest_launch_log_in(&host.site, &log, ANCHOR, Some(0), None);
+    assert!(start.elapsed() < CALL_TIMEOUT, "exit waited for the captain");
+    assert_eq!(
+        std::fs::read_dir(host.site.root.join(PROVIDER).join(".proxy-responses"))
+            .unwrap()
+            .count(),
+        0
+    );
+    accepted
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the recovery lookup was delivered");
+}
+
 /// An unrelated success, a generic role exit or a request on a different
 /// account cannot prove recovery.
 #[test]

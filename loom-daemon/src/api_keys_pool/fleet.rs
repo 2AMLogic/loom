@@ -508,27 +508,34 @@ pub fn recovered(
 
 pub(crate) fn flush_zai_proxy_response(site: &Site, id: uuid::Uuid) -> Result<(), String> {
     if let Some(observation) = bad_marks::apply_proxy_response(&site.root, id)? {
-        report_zai_proxy_response(site, observation, Delivery::Awaited);
+        report_zai_proxy_response(site, observation);
     }
     Ok(())
 }
 
 pub(super) fn replay_zai_proxy_responses(site: &Site) {
     match bad_marks::replay_proxy_responses(&site.root) {
+        Ok(responses) if responses.is_empty() => {}
         Ok(responses) => {
-            for observation in responses {
-                report_zai_proxy_response(site, observation, Delivery::Detached);
+            // The reaper can hold the sweep registry mutex here. The local
+            // commit is complete; peer lookups and publications both belong
+            // off this thread. Deliver each batch in observation order.
+            if let Some(runtime) = crate::http_bridge::runtime() {
+                let site = site.clone();
+                runtime.spawn_blocking(move || {
+                    for observation in responses {
+                        report_zai_proxy_response(&site, observation);
+                    }
+                });
+            } else {
+                log::warn!("api-keys pool: HTTP bridge unavailable for Z.ai replay reports");
             }
         }
         Err(error) => log::warn!("api-keys pool: could not replay Z.ai proxy responses: {error}"),
     }
 }
 
-fn report_zai_proxy_response(
-    site: &Site,
-    observation: bad_marks::AppliedProxyResponse,
-    delivery: Delivery,
-) {
+fn report_zai_proxy_response(site: &Site, observation: bad_marks::AppliedProxyResponse) {
     // Replaying from another workspace may use the same shared pool but a
     // different captain. Keep publication tied to the originating launch.
     let origin;
@@ -554,7 +561,7 @@ fn report_zai_proxy_response(
     }
     for (kind, write) in observation.writes {
         if let bad_marks::MarkWrite::Written(mark) = write {
-            publish_mark(site, "zai", &mark, kind, delivery);
+            publish_mark(site, "zai", &mark, kind, Delivery::Awaited);
         }
     }
 }

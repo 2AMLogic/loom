@@ -1206,6 +1206,58 @@ fn zai_log_replay_survives_a_legacy_writer_replacing_the_marks_array() {
 }
 
 #[test]
+fn a_legacy_rewrite_of_an_active_hold_preserves_scoped_recovery() {
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    registry::add(&root, "zai", "beta", "TEST_KEY", "fake-key", false).unwrap();
+    let refusal =
+        zai_launch("directed", "opencode", "Error: rate limit reached\nRetry-After: 1800");
+    ingest_launch_log(tmp.path(), &refusal, "", Some(1)).unwrap();
+    let file = root.join("zai").join(bad_marks::BAD_MARKS_FILE);
+    let mut rows: Vec<Value> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    // v0.20.59 retains these five fields when updating an unrelated account.
+    rows[0].as_object_mut().unwrap().retain(|key, _| {
+        matches!(key.as_str(), "name" | "reason" | "modelClass" | "markedAt" | "resetsAt")
+    });
+    rows.push(
+        serde_json::json!({"name":"beta","markedAt":T0,"reason":"maintenance","resetsAt":null}),
+    );
+    std::fs::write(file, serde_json::to_vec(&rows).unwrap()).unwrap();
+    clock.set(T0 + 5);
+    let success = zai_launch("recovered", "opencode", r#"{"type":"text","part":{"text":"OK"}}"#);
+    assert!(ingest_launch_log(tmp.path(), &success, "", Some(0)).is_none());
+    assert!(bad_marks::active_mark(&root, "zai", "alpha", T0 + 5)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        bad_marks::active_mark(&root, "zai", "beta", T0 + 5)
+            .unwrap()
+            .unwrap()
+            .reason,
+        "maintenance"
+    );
+}
+
+#[test]
+fn malformed_outer_history_withholds_the_pool_when_a_refusal_cannot_be_recorded() {
+    let tmp = zai_workspace();
+    let file = pool_root(tmp.path())
+        .join("zai")
+        .join(bad_marks::BACKOFF_FILE);
+    std::fs::write(&file, r#"{"accounts":[]}"#).unwrap();
+    let refusal =
+        zai_launch("directed", "opencode", "Error: rate limit reached\nRetry-After: 1800");
+    let feedback = ingest_launch_log(tmp.path(), &refusal, "", Some(1)).unwrap();
+    assert!(feedback.detail.contains("not a valid Z.ai backoff file"), "{}", feedback.detail);
+    assert!(
+        select::select_api_key_for(tmp.path(), "zai", Some("TEST_KEY"), Some("glm-5"), None)
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(file).unwrap(), r#"{"accounts":[]}"#);
+}
+
+#[test]
 fn damaged_history_on_beta_does_not_stop_ingest_on_alpha() {
     let _clock = bad_marks::test_clock::pin(T0);
     let tmp = zai_workspace();
@@ -2009,6 +2061,61 @@ fn zai_delayed_success_reprices_the_later_models_existing_mark() {
         assert_eq!(repriced.resets_at, Some(T0 + 2 + second_delay / 2));
         assert_eq!(repriced.model_class.as_deref(), Some("model-b"));
         assert_eq!(repriced.observed_at, Some(T0 + 2));
+    }
+}
+
+#[test]
+fn pi_terminal_refusals_count_each_request_once_on_live_and_exit_scans() {
+    use crate::api_keys_pool::live_watch::LiveWatch;
+    let _clock = bad_marks::test_clock::pin(T0 + 5);
+    for (attempts, live) in [(1, false), (4, false), (4, true)] {
+        let tmp = zai_workspace();
+        let mut output = String::new();
+        for attempt in 0..attempts {
+            let message = serde_json::json!({
+                "role":"assistant", "provider":"zai", "model":"glm-5",
+                "timestamp":(T0 + attempt) * 1000, "stopReason":"error",
+                "errorMessage":r#"429: {"code":"1302","message":"Rate limit reached for requests"}"#
+            });
+            // Pi repeats the failed message in turn_end and agent_end.
+            for event in [
+                serde_json::json!({"type":"message_end","message":message}),
+                serde_json::json!({"type":"turn_end","message":message}),
+                serde_json::json!({"type":"agent_end","messages":[message]}),
+            ] {
+                output.push_str(&format!("{event}\n"));
+            }
+        }
+        let log = zai_launch("pi-retries", "pi", &output);
+        let mark = || {
+            bad_marks::active_mark(&pool_root(tmp.path()), "zai", "alpha", T0 + 5)
+                .unwrap()
+                .unwrap()
+        };
+        let live_mark = live.then(|| {
+            let path = tmp.path().join("pi.log");
+            std::fs::write(&path, &log).unwrap();
+            let mut watch = LiveWatch::new("");
+            watch.poll(&path);
+            watch
+                .take_zai_evidence(&path)
+                .unwrap()
+                .try_persist(tmp.path())
+                .unwrap()
+                .unwrap();
+            mark()
+        });
+        assert!(ingest_launch_log(tmp.path(), &log, "", Some(0)).is_none());
+        let after = mark();
+        let seen = T0 + attempts - 1;
+        let nominal = 30 << (attempts - 1);
+        assert_eq!(after.observed_at, Some(seen));
+        assert!((nominal * 8 / 10..=nominal * 12 / 10).contains(&(after.resets_at.unwrap() - seen)));
+        if let Some(live_mark) = live_mark {
+            assert_eq!(after, live_mark);
+        }
+        assert!(ingest_launch_log(tmp.path(), &log, "", Some(0)).is_none());
+        assert_eq!(mark(), after);
     }
 }
 

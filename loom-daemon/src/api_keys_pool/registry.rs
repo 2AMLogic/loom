@@ -276,7 +276,11 @@ impl PoolSnapshot {
     fn read(root: &Path, provider: &str, configured: &limits::ConfiguredLimits) -> Self {
         Self {
             disabled: read_list(root, provider, DISABLED_FILE),
-            marks: bad_marks::read_marks(root, provider),
+            marks: if provider == "zai" {
+                bad_marks::selection_marks(root)
+            } else {
+                bad_marks::read_marks(root, provider)
+            },
             limits: limits::effective_limits(root, provider, configured),
             now: bad_marks::epoch_now(),
         }

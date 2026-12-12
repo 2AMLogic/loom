@@ -66,11 +66,15 @@ fn install(changes: &[Change], marks: &mut Vec<BadMark>) -> bool {
 }
 
 #[derive(Deserialize, Serialize)]
-struct HistoryFile<T, P = Vec<Change>> {
-    accounts: T,
+struct HistoryFile<A, P = Vec<Change>> {
+    accounts: A,
     #[serde(skip_serializing_if = "Option::is_none")]
     projection: Option<P>,
 }
+
+// Both the lightweight reader and the writer require an account map.
+// Individual values are decoded independently so one bad key cannot block others.
+type StoredHistory<T> = HistoryFile<BTreeMap<String, T>>;
 
 fn history_path(root: &Path) -> PathBuf {
     provider_dir(root, "zai").join(BACKOFF_FILE)
@@ -79,13 +83,21 @@ fn history_path(root: &Path) -> PathBuf {
 pub(super) fn read_zai_marks(root: &Path) -> Result<Vec<BadMark>, String> {
     // Read the sidecar first. A concurrent commit either supplies its
     // prepared marks or replaces the compatibility array before we read it.
-    // Selection does not deserialize replay history.
-    let history: Option<HistoryFile<serde::de::IgnoredAny>> =
+    // The ordinary read skips the per-account replay data.
+    let history: Option<StoredHistory<serde::de::IgnoredAny>> =
         read_json(&history_path(root), "Z.ai backoff file")?;
     let (file, _) = MarksFile::read(root)?;
     let mut marks = file.into_marks();
-    if let Some(projection) = history.and_then(|history| history.projection) {
-        install(&projection, &mut marks);
+    if let Some(history) = history {
+        if let Some(projection) = history.projection {
+            install(&projection, &mut marks);
+        }
+        if marks
+            .iter()
+            .any(|mark| !mark.is_automatic() && history.accounts.contains_key(&mark.name))
+        {
+            return Ok(MarksStore::load_zai(root)?.0.marks);
+        }
     }
     Ok(marks)
 }
@@ -108,30 +120,52 @@ impl MarksStore {
                 migrate: false,
             });
         }
-        let (mut file, migrate) = MarksFile::read(root)?;
+        let (store, pending) = Self::load_zai(root)?;
+        if pending {
+            if store.migrate {
+                write_records(root, "zai", &store.marks)?;
+            }
+            write_history(root, &store.accounts, None)?;
+        }
+        Ok(store)
+    }
+
+    /// A lock-free snapshot. Only the locked writer finishes an interrupted
+    /// projection on disk; selection can evaluate the same state in memory.
+    pub(super) fn load_zai(root: &Path) -> Result<(Self, bool), String> {
+        let history: Option<StoredHistory<Value>> =
+            read_json(&history_path(root), "Z.ai backoff file")?;
+        let (mut file, mut migrate) = MarksFile::read(root)?;
         let imported = std::mem::take(&mut file.backoff);
         let mut marks = file.into_marks();
-        let history: Option<HistoryFile<BTreeMap<String, Value>>> =
-            read_json(&history_path(root), "Z.ai backoff file")?;
+        let pending = history.as_ref().is_some_and(|h| h.projection.is_some());
         let accounts = match history {
             Some(history) => {
-                let accounts = decode_accounts(history.accounts);
                 if let Some(projection) = history.projection {
-                    if install(&projection, &mut marks) || migrate {
-                        write_records(root, "zai", &marks)?;
-                    }
-                    write_history(root, &accounts, None)?;
+                    migrate |= install(&projection, &mut marks);
                 }
-                accounts
+                decode_accounts(history.accounts)
             }
             None => decode_accounts(imported),
         };
-        Ok(Self {
-            original: marks.clone(),
-            marks,
-            accounts,
-            migrate,
-        })
+        for mark in marks.iter_mut().filter(|mark| !mark.is_automatic()) {
+            if let Some(known) = accounts
+                .get(&mark.name)
+                .and_then(|streak| streak.known_automatic_mark(mark))
+            {
+                *mark = known.clone();
+                migrate = true;
+            }
+        }
+        Ok((
+            Self {
+                original: marks.clone(),
+                marks,
+                accounts,
+                migrate,
+            },
+            pending,
+        ))
     }
 
     pub(super) fn save(self, root: &Path, provider: &str) -> Result<(), String> {
@@ -186,7 +220,7 @@ pub(super) fn recovery_releases(root: &Path) -> Result<Vec<Release>, String> {
         #[serde(default)]
         scoped_successes: Vec<backoff::ScopedSuccess>,
     }
-    let history: Option<HistoryFile<BTreeMap<String, Value>>> =
+    let history: Option<StoredHistory<Value>> =
         read_json(&history_path(root), "Z.ai backoff file")?;
     let Some(history) = history else {
         return Ok(Vec::new());
@@ -246,7 +280,7 @@ mod tests {
             read_json::<Vec<BadMark>>(&marks_path(root, "zai"), "bad-marks file").unwrap(),
             Some(expected),
         );
-        let history: HistoryFile<serde::de::IgnoredAny> =
+        let history: StoredHistory<serde::de::IgnoredAny> =
             read_json(&history_path(root), "Z.ai backoff file")
                 .unwrap()
                 .unwrap();
