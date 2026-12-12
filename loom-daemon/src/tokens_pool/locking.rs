@@ -29,7 +29,11 @@ fn is_stale(lock_path: &Path, stale_threshold: Duration) -> bool {
 pub struct MkdirLock {
     lock_path: PathBuf,
     // For long writes, a kernel lock on the parent directory owns the marker.
+    #[allow(dead_code)] // held for its kernel lock, released on drop
     owner: Option<crate::fs_util::FileLock>,
+    // Keeps the directory's mtime fresh so a legacy writer never reaps a live
+    // journal holder, while a killed holder still goes stale and is reaped.
+    heartbeat: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
 }
 
 impl MkdirLock {
@@ -37,6 +41,7 @@ impl MkdirLock {
         Self {
             lock_path: lock_path.to_owned(),
             owner: None,
+            heartbeat: None,
         }
     }
 
@@ -55,26 +60,36 @@ impl MkdirLock {
         else {
             return Ok(None);
         };
-        // Released daemons use an empty directory. Their stale-lock rmdir
-        // can reclaim a crashed legacy writer but can never delete our file.
+        // The marker is the legacy mkdir directory, so a released writer's
+        // stale cleanup (`remove_dir`) can reclaim it after this process dies.
+        // A file left by an earlier build of this change is replaced.
+        if std::fs::symlink_metadata(lock_path).is_ok_and(|m| m.is_file() && m.len() == 0) {
+            let _ = std::fs::remove_file(lock_path);
+        }
         if is_stale(lock_path, STALE_LOCK_THRESHOLD) {
             let _ = std::fs::remove_dir(lock_path);
         }
-        match std::fs::File::create_new(lock_path) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                match std::fs::symlink_metadata(lock_path) {
-                    Ok(meta) if meta.is_dir() => return Ok(None),
-                    Ok(meta) if meta.is_file() && meta.len() == 0 => {} // abandoned by a journal writer
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                    _ => return Err(format!("unexpected journal lock at {}", lock_path.display())),
-                }
-            }
+        match std::fs::create_dir(lock_path) {
+            Ok(()) => {}
+            // A live legacy writer, or a dead journal writer not yet stale.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
             Err(e) => return Err(format!("cannot reserve {}: {e}", lock_path.display())),
         }
+        let (stop, wake) = std::sync::mpsc::channel::<()>();
+        let path = lock_path.to_owned();
+        let beat = std::thread::spawn(move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                wake.recv_timeout(STALE_LOCK_THRESHOLD / 3)
+            {
+                if let Ok(dir) = std::fs::File::open(&path) {
+                    let _ = dir.set_modified(SystemTime::now());
+                }
+            }
+        });
         Ok(Some(Self {
             lock_path: lock_path.to_owned(),
             owner: Some(owner),
+            heartbeat: Some((stop, beat)),
         }))
     }
 
@@ -187,11 +202,11 @@ impl MkdirLock {
 
 impl Drop for MkdirLock {
     fn drop(&mut self) {
-        if self.owner.is_some() {
-            let _ = std::fs::remove_file(&self.lock_path);
-        } else {
-            let _ = std::fs::remove_dir(&self.lock_path);
+        if let Some((stop, beat)) = self.heartbeat.take() {
+            drop(stop);
+            let _ = beat.join();
         }
+        let _ = std::fs::remove_dir(&self.lock_path);
     }
 }
 
@@ -254,10 +269,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let lock_path = tmp.path().join(".bad_accounts.lock");
         let writer = MkdirLock::acquire_for_journal(&lock_path).unwrap();
-        std::fs::File::open(&lock_path)
-            .unwrap()
-            .set_modified(SystemTime::now() - 2 * STALE_LOCK_THRESHOLD)
-            .unwrap();
+        // The live holder's heartbeat keeps the marker fresh for legacy writers.
         assert!(MkdirLock::try_acquire(&lock_path, STALE_LOCK_THRESHOLD)
             .unwrap()
             .is_none());
@@ -267,12 +279,25 @@ mod tests {
         drop(writer);
         assert!(!lock_path.exists());
 
-        // A killed process leaves the marker, but loses its kernel lock.
-        std::fs::File::create_new(&lock_path).unwrap();
-        drop(MkdirLock::acquire_for_journal(&lock_path).unwrap());
+        // A killed process leaves the marker, but loses its kernel lock. Once
+        // stale, a released writer's cleanup (`remove_dir`) reclaims it.
+        std::fs::create_dir(&lock_path).unwrap();
+        assert!(MkdirLock::try_acquire_for_journal(&lock_path)
+            .unwrap()
+            .is_none());
+        std::fs::File::open(&lock_path)
+            .unwrap()
+            .set_modified(SystemTime::now() - 2 * STALE_LOCK_THRESHOLD)
+            .unwrap();
         assert!(MkdirLock::try_acquire(&lock_path, STALE_LOCK_THRESHOLD)
             .unwrap()
             .is_some());
+        std::fs::create_dir(&lock_path).unwrap();
+        std::fs::File::open(&lock_path)
+            .unwrap()
+            .set_modified(SystemTime::now() - 2 * STALE_LOCK_THRESHOLD)
+            .unwrap();
+        drop(MkdirLock::acquire_for_journal(&lock_path).unwrap());
     }
 
     #[test]

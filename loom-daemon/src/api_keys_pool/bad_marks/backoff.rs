@@ -10,7 +10,7 @@ const HISTORY: usize = 7; // From the seventh refusal even the minimum jitter re
 const LOCAL_REASON: &str = "rate-limited (local Z.ai exponential backoff)";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Streak {
+pub(super) struct Streak {
     last_success_ms: u64,
     recent: Vec<HistoryEntry>,
     // Refusal count immediately before the retained history.
@@ -93,11 +93,10 @@ impl HistoryEntry {
     }
 }
 
-/// How long after its last response a launch's replay position is kept: the
-/// default launch-log retention (30 days), since identical bytes can be
-/// replayed until the log is deleted. A
-/// replay past the maximum hold plus this grace cannot change a live mark.
-const CURSOR_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+// Replay positions are kept for the lifetime of the account: a retained log
+// can be replayed for as long as its file exists (`logs.retentionDays` is
+// configurable), and a forgotten position would let identical bytes impose a
+// fresh cooldown. Compaction into `replay_from` bounds their size.
 
 fn read_jitter<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
     Ok(i32::deserialize(deserializer)?.clamp(-20, 20))
@@ -309,13 +308,55 @@ struct PoolMarks {
     backoff: Accounts,
 }
 
+/// Streaks as an earlier revision stored them inside the marks object.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum LegacyStreak {
+    Current(Streak),
+    Counted { failures: usize },
+}
+
+pub(super) type LegacyAccounts = BTreeMap<String, LegacyStreak>;
+
+impl From<LegacyStreak> for Streak {
+    fn from(legacy: LegacyStreak) -> Self {
+        match legacy {
+            LegacyStreak::Current(streak) => streak,
+            LegacyStreak::Counted { failures } => Streak {
+                prefix_failures: failures,
+                ..Streak::default()
+            },
+        }
+    }
+}
+
 fn read_state(root: &Path) -> Result<PoolMarks, String> {
     #[cfg(test)]
     tests::STATE_READS.set(tests::STATE_READS.get() + 1);
-    Ok(PoolMarks {
-        marks: read_pool_marks(root, "zai")?,
-        backoff: read_json(&state_path(root))?.unwrap_or_default(),
-    })
+    let marks = read_pool_marks(root, "zai")?;
+    // `read_pool_marks` has validated the file; only the object shape has streaks.
+    let legacy = std::fs::read_to_string(marks_path(root, "zai"))
+        .ok()
+        .and_then(|body| parse_marks(&body).ok())
+        .map(|(_, legacy)| legacy)
+        .unwrap_or_default();
+    let mut backoff: Accounts = read_json(&state_path(root))?.unwrap_or_default();
+    for (name, streak) in legacy {
+        backoff.entry(name).or_insert_with(|| streak.into());
+    }
+    Ok(PoolMarks { marks, backoff })
+}
+
+/// Move streaks saved in the object-shaped marks file to the sibling file.
+pub(super) fn migrate_legacy(root: &Path) -> Result<(), String> {
+    let path = marks_path(root, "zai");
+    let Ok(body) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    match parse_marks(&body) {
+        Ok((_, legacy)) if !legacy.is_empty() => write_state(root, &read_state(root)?.backoff),
+        _ => Ok(()),
+    }
 }
 
 fn write_state(root: &Path, accounts: &Accounts) -> Result<(), String> {
@@ -323,6 +364,7 @@ fn write_state(root: &Path, accounts: &Accounts) -> Result<(), String> {
 }
 
 pub(super) fn forget(root: &Path, name: &str) -> Result<(), String> {
+    let _ = std::fs::remove_file(success_path(root, name));
     let mut accounts = read_state(root)?.backoff;
     if accounts.remove(name).is_some() {
         write_state(root, &accounts)?;
@@ -487,6 +529,42 @@ fn needs_proxy_reset(root: &Path, name: &str, at_ms: u64) -> Result<bool, String
     Ok(last.map_or(history.prefix_failures > 0, |e| matches!(e, HistoryEntry::Response { .. })))
 }
 
+fn success_path(root: &Path, name: &str) -> PathBuf {
+    provider_dir(root, "zai")
+        .join(".bad_accounts.backoff.success")
+        .join(name)
+}
+
+/// Latest healthy proxy success for `name` that skipped the journal.
+fn noted_success(root: &Path, name: &str) -> u64 {
+    std::fs::read_to_string(success_path(root, name))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+// Best effort and lock-free: losing it only forgoes ordering a late refusal.
+fn note_success(root: &Path, name: &str, at_ms: u64) {
+    if noted_success(root, name) >= at_ms {
+        return;
+    }
+    let path = success_path(root, name);
+    let Some(dir) = path.parent() else { return };
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(crate::fs_util::STAGING_PREFIX)
+            .rand_bytes(crate::fs_util::STAGING_RAND_LEN)
+            .tempfile_in(dir)?;
+        std::io::Write::write_all(&mut tmp, at_ms.to_string().as_bytes())?;
+        tmp.persist(&path).map_err(|e| e.error)?;
+        Ok(())
+    };
+    if let Err(e) = write() {
+        log::warn!("cannot record Z.ai success time: {e}");
+    }
+}
+
 pub(crate) fn observe_zai(
     root: &Path,
     name: &str,
@@ -500,6 +578,9 @@ pub(crate) fn observe_zai(
     }
     if let ZaiResponse::Success { at_ms } = response {
         if !needs_proxy_reset(root, name, at_ms)? {
+            // No journal or pool lock, but keep the time: a refusal observed
+            // elsewhere may arrive later with an earlier timestamp.
+            note_success(root, name, at_ms);
             queued();
             return Ok(Vec::new());
         }
@@ -675,13 +756,6 @@ impl Streak {
     }
 
     fn prune(&mut self, now: u64) {
-        self.launches.retain(|_, log| {
-            log.lines.retain(|_, pos| {
-                pos.at_ms / 1000 + CURSOR_RETENTION_SECS >= now
-                    || pos.hold.as_ref().is_some_and(|h| h.until > now)
-            });
-            !log.lines.is_empty()
-        });
         // Beyond the maximum hold, only the count can affect selection. Keep
         // enough preceding refusals and intervening resets to reprice a late
         // event at the edge of that window.
@@ -908,6 +982,7 @@ fn plan(
     let before_all = marks.clone();
     marks.retain(|m| m.name == name);
     let mut streak = pool.backoff.get(name).cloned().unwrap_or_default();
+    streak.last_success_ms = streak.last_success_ms.max(noted_success(root, name));
     let now = epoch_now();
     let before = marks.clone();
     streak.restore_independent(name, &mut marks);
@@ -1251,6 +1326,41 @@ mod tests {
     }
 
     #[test]
+    fn a_late_refusal_older_than_a_healthy_success_is_ignored() {
+        const T: u64 = 1_800_000_000;
+        let _clock = test_clock::pin(T);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        registry::add(root, "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+        observe_zai(root, "alpha", None, ZaiResponse::Success { at_ms: T * 1000 }, || {}).unwrap();
+        // An unproxied launch reports a refusal from two minutes before.
+        observe_zai(
+            root,
+            "alpha",
+            Some("old"),
+            ZaiResponse::Refusal {
+                at_ms: (T - 120) * 1000,
+            },
+            || {},
+        )
+        .unwrap();
+        let writes = observe_zai(
+            root,
+            "alpha",
+            Some("new"),
+            ZaiResponse::Refusal {
+                at_ms: T * 1000 + 1,
+            },
+            || {},
+        )
+        .unwrap();
+        let [(_, MarkWrite::Written(mark))] = writes.as_slice() else {
+            panic!("expected one written mark")
+        };
+        assert!((24..=36).contains(&(mark.resets_at.unwrap() - T)), "{mark:?}");
+    }
+
+    #[test]
     fn per_key_sequence_survives_expiry_and_resets_on_success() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1584,23 +1694,21 @@ mod tests {
     }
 
     #[test]
-    fn replay_positions_expire_with_the_history() {
+    fn replay_positions_outlive_any_log_retention() {
         let mut streak = Streak::default();
         const T: u64 = 1_800_000_000;
-        for (id, at) in [("old", T - 2 * CURSOR_RETENTION_SECS), ("new", T)] {
-            let mut log = LaunchLog::default();
-            log.lines.insert(
-                1,
-                LogPosition {
-                    at_ms: at * 1000,
-                    end: Some(1),
-                    hold: None,
-                },
-            );
-            streak.launches.insert(id.into(), log);
-        }
-        streak.prune(T + 1);
-        assert_eq!(streak.launches.keys().collect::<Vec<_>>(), ["new"]);
+        let mut log = LaunchLog::default();
+        log.lines.insert(
+            1,
+            LogPosition {
+                at_ms: (T - 90 * 24 * 60 * 60) * 1000,
+                end: Some(1),
+                hold: None,
+            },
+        );
+        streak.launches.insert("old".into(), log);
+        streak.prune(T);
+        assert_eq!(streak.launches.keys().collect::<Vec<_>>(), ["old"]);
     }
 
     #[test]

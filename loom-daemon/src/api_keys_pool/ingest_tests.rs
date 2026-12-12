@@ -1118,11 +1118,28 @@ fn zai_backoff_state_keeps_marks_file_a_bare_array() {
 }
 
 #[test]
-fn invalid_object_in_marks_store_withholds_keys_and_preserves_the_file() {
+fn object_shaped_marks_store_is_read_and_its_streaks_survive_the_next_write() {
+    let _clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace();
+    let root = pool_root(tmp.path());
+    let dir = paths::provider_dir(&root, "zai");
+    let marks = dir.join(bad_marks::BAD_MARKS_FILE);
+    std::fs::write(&marks, r#"{"marks":[],"backoff":{"alpha":{"failures":1,"cursors":{}}}}"#)
+        .unwrap();
+    assert!(bad_marks::read_marks(&root, "zai").unwrap().is_empty());
+    bad_marks::mark_bad(&root, "zai", "alpha", "hold", Some(30)).unwrap();
+    let body = std::fs::read_to_string(&marks).unwrap();
+    let _: Vec<serde_json::Value> = serde_json::from_str(&body).expect("bare array");
+    let state = std::fs::read_to_string(dir.join(".bad_accounts.backoff.json")).unwrap();
+    assert!(state.contains("alpha"), "{state}");
+}
+
+#[test]
+fn invalid_marks_store_withholds_keys_and_preserves_the_file() {
     let tmp = zai_workspace();
     let root = pool_root(tmp.path());
     let marks = paths::provider_dir(&root, "zai").join(bad_marks::BAD_MARKS_FILE);
-    let object = r#"{"marks":[],"backoff":{}}"#;
+    let object = r#"{"unrelated":true}"#;
     std::fs::write(&marks, object).unwrap();
     assert!(bad_marks::read_marks(&root, "zai").is_err());
     assert!(bad_marks::mark_bad(&root, "zai", "alpha", "hold", Some(30)).is_err());
