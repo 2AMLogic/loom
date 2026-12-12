@@ -508,13 +508,13 @@ pub fn recovered(
 
 pub(crate) fn flush_zai_proxy_response(site: &Site, id: uuid::Uuid) -> Result<(), String> {
     if let Some(observation) = bad_marks::apply_proxy_response(&site.root, id)? {
-        report_zai_proxy_response(site, observation);
+        report_zai_response(site, observation);
     }
     Ok(())
 }
 
-pub(super) fn replay_zai_proxy_responses(site: &Site) {
-    match bad_marks::replay_proxy_responses(&site.root) {
+pub(super) fn replay_zai_responses(site: &Site) {
+    match bad_marks::replay_responses(&site.root) {
         Ok(responses) if responses.is_empty() => {}
         Ok(responses) => {
             // The reaper can hold the sweep registry mutex here. The local
@@ -524,18 +524,18 @@ pub(super) fn replay_zai_proxy_responses(site: &Site) {
                 let site = site.clone();
                 runtime.spawn_blocking(move || {
                     for observation in responses {
-                        report_zai_proxy_response(&site, observation);
+                        report_zai_response(&site, observation);
                     }
                 });
             } else {
                 log::warn!("api-keys pool: HTTP bridge unavailable for Z.ai replay reports");
             }
         }
-        Err(error) => log::warn!("api-keys pool: could not replay Z.ai proxy responses: {error}"),
+        Err(error) => log::warn!("api-keys pool: could not replay Z.ai responses: {error}"),
     }
 }
 
-fn report_zai_proxy_response(site: &Site, observation: bad_marks::AppliedProxyResponse) {
+fn report_zai_response(site: &Site, observation: bad_marks::AppliedResponse) {
     // Replaying from another workspace may use the same shared pool but a
     // different captain. Keep publication tied to the originating launch.
     let origin;

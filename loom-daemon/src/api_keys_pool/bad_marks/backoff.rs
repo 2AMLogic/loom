@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod proxy;
+pub(in crate::api_keys_pool) use proxy::stage_launch_responses;
 pub(crate) use proxy::stage_proxy_response;
 pub(in crate::api_keys_pool) use proxy::{
-    apply_proxy_response, replay_proxy_responses, selection_marks, AppliedProxyResponse,
+    apply_proxy_response, replay_responses, selection_marks, AppliedResponse,
 };
 
 const HISTORY: usize = 7; // From the seventh refusal even the minimum jitter reaches the cap.
@@ -30,7 +31,8 @@ pub(super) struct Streak {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     proxy_holds: Vec<HorizonUpdate>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    applied_proxy: BTreeSet<String>,
+    #[serde(rename = "applied_proxy")]
+    applied_receipts: BTreeSet<String>,
 }
 
 pub(super) fn decode_history(value: serde_json::Value) -> Result<Streak, serde_json::Error> {
@@ -196,8 +198,8 @@ fn read_jitter<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i32,
     Ok(i32::deserialize(deserializer)?.clamp(-20, 20))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RefusalObservation {
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::api_keys_pool) enum RefusalObservation {
     New,
     LiveExhaustion,
     RefineOnly,
@@ -219,8 +221,8 @@ pub(crate) enum ZaiResponse {
     },
 }
 
-#[derive(Clone)]
-pub(crate) enum ZaiObservation {
+#[derive(Clone, Serialize, Deserialize)]
+pub(in crate::api_keys_pool) enum ZaiObservation {
     Response(ZaiResponse),
     LogSeen {
         at_ms: u64,
@@ -233,9 +235,48 @@ pub(crate) enum ZaiObservation {
         observation: RefusalObservation,
         at_ms: u64,
         class: Classification,
-        evidence: String,
+        evidence: reset::CooldownEvidence,
+        evidence_len: usize,
+        account_wide: bool,
         window: Option<u64>,
     },
+}
+
+impl ZaiResponse {
+    fn at_ms(self) -> u64 {
+        match self {
+            Self::Success { at_ms } | Self::Refusal { at_ms } | Self::Hold { at_ms, .. } => at_ms,
+        }
+    }
+}
+
+impl ZaiObservation {
+    pub(in crate::api_keys_pool) fn log_refusal(
+        observation: RefusalObservation,
+        at_ms: u64,
+        class: Classification,
+        text: &str,
+    ) -> Self {
+        Self::LogResponse {
+            observation,
+            at_ms,
+            class,
+            evidence: reset::CooldownEvidence::from_text(class, text),
+            evidence_len: text.len(),
+            account_wide: class == Classification::Exhausted
+                && super::super::classify::exhaustion_is_account_wide(text),
+            window: None,
+        }
+    }
+
+    fn at_ms(&self) -> u64 {
+        match self {
+            Self::Response(response) => response.at_ms(),
+            Self::LogSeen { at_ms }
+            | Self::LogSuccess { at_ms, .. }
+            | Self::LogResponse { at_ms, .. } => *at_ms,
+        }
+    }
 }
 
 fn delay(failures: usize, jitter_percent: i32) -> u64 {
@@ -306,24 +347,13 @@ pub(crate) fn observe_zai(
 /// workspace's log-retention window; file-backed callers can prove that a
 /// log kept beyond that window is still replayable.
 #[derive(Clone, Copy)]
-pub(crate) struct LaunchSource<'a> {
+pub(in crate::api_keys_pool) struct LaunchSource<'a> {
     pub id: &'a str,
     pub file: Option<&'a Path>,
     pub retention_secs: u64,
 }
 
-pub(crate) fn observe_zai_launch(
-    root: &Path,
-    name: &str,
-    generation: uuid::Uuid,
-    model_class: Option<&str>,
-    launch: LaunchSource<'_>,
-    events: &[(usize, ZaiObservation)],
-) -> Result<Vec<(Classification, MarkWrite)>, String> {
-    observe(root, name, generation, model_class, Some(launch), events, random_jitter)
-}
-
-pub(crate) fn try_observe_zai_launch(
+pub(in crate::api_keys_pool) fn try_observe_zai_launch(
     root: &Path,
     name: &str,
     generation: uuid::Uuid,
@@ -354,6 +384,17 @@ pub(crate) fn try_observe_zai_launch(
 
 fn jitter_for(id: uuid::Uuid) -> i32 {
     (id.as_u128() % 41) as i32 - 20
+}
+
+// Selection and the writer must agree even before a deferred launch is committed.
+fn launch_jitter(id: &str, line: usize) -> i32 {
+    use sha2::{Digest, Sha256};
+
+    let hash = Sha256::new()
+        .chain_update(id.as_bytes())
+        .chain_update((line as u64).to_le_bytes())
+        .finalize();
+    i32::from(u16::from_le_bytes([hash[0], hash[1]]) % 41) - 20
 }
 
 fn random_jitter() -> i32 {
@@ -491,6 +532,70 @@ impl Streak {
         }
     }
 
+    /// Rebuild the visible marks from the independent holds and retained responses.
+    fn project_holds(
+        &mut self,
+        name: &str,
+        marks: &mut Vec<BadMark>,
+        releases: &[Release],
+        now: u64,
+    ) -> Vec<(Classification, MarkWrite)> {
+        marks.retain_mut(|mark| {
+            let recovered = self.scoped_successes.iter().any(|success| {
+                mark.released_by(name, success.class.as_deref(), success.at_ms / 1000)
+            });
+            if recovered {
+                let Some(operator) = mark.operator.take().filter(|m| m.is_active_at(now)) else {
+                    return false;
+                };
+                *mark = *operator;
+            }
+            true
+        });
+        let mut writes = Vec::new();
+        // Project response evidence over independent holds. A
+        // continuation can replace its own deadline while the other responses
+        // keep theirs, even when those deadlines are currently hidden.
+        let independent = marks.clone();
+        let mut active = std::mem::take(&mut self.proxy_holds);
+        active
+            .retain(|hold| hold.until > now && !self.recovered(hold.class.as_deref(), hold.at_ms));
+        for hold in &active {
+            writes.push(hold.apply(name, marks, releases, now));
+        }
+        self.proxy_holds = active;
+        let successes = &self.scoped_successes;
+        for log in self.launches.values_mut() {
+            log.lines.retain(|line, pos| {
+                if let Some(hold) = &pos.hold {
+                    if hold.until > now
+                        && !successes.iter().any(|success| {
+                            success.at_ms > hold.at_ms
+                                && recovery_covers(success.class.as_deref(), hold.class.as_deref())
+                        })
+                    {
+                        writes.push(hold.apply(name, marks, releases, now));
+                    } else {
+                        pos.hold = None;
+                    }
+                }
+                *line >= log.replay_from || pos.hold.is_some()
+            });
+        }
+        for mark in self
+            .local_holds(name)
+            .into_iter()
+            .filter(|m| m.is_active_at(now))
+        {
+            writes.push((
+                Classification::RateLimited,
+                update_mark(marks, releases, mark, now, Evidence::Distinct),
+            ));
+        }
+        self.provisional = changes(&independent, marks);
+        writes
+    }
+
     fn local_holds(&self, name: &str) -> Vec<BadMark> {
         let mut failures = self.prefix_failures;
         let mut marks = Vec::new();
@@ -572,17 +677,10 @@ impl Streak {
             }
             return false;
         }
-        let (mut at_ms, end) = match event {
-            ZaiObservation::Response(
-                ZaiResponse::Success { at_ms }
-                | ZaiResponse::Refusal { at_ms }
-                | ZaiResponse::Hold { at_ms, .. },
-            ) => (*at_ms, line),
-            ZaiObservation::LogSuccess { at_ms, .. } => (*at_ms, line),
-            ZaiObservation::LogResponse {
-                at_ms, evidence, ..
-            } => (*at_ms, evidence.len()),
-            ZaiObservation::LogSeen { .. } => unreachable!(),
+        let mut at_ms = event.at_ms();
+        let end = match event {
+            ZaiObservation::LogResponse { evidence_len, .. } => *evidence_len,
+            _ => line,
         };
         let mut continuation = false;
         let mut previous_hold = None;
@@ -684,13 +782,12 @@ impl Streak {
             ZaiObservation::LogResponse {
                 class: kind,
                 evidence,
+                account_wide,
                 window,
                 ..
             } => {
                 let at = at_ms / 1000;
-                let Some((cooldown, source)) =
-                    reset::resolve_cooldown(*kind, evidence, at, *window)
-                else {
+                let Some((cooldown, source)) = evidence.resolve(*kind, at, *window) else {
                     return true;
                 };
                 if !source.uses_zai_backoff("zai", *kind) {
@@ -702,7 +799,7 @@ impl Streak {
                     if following_success.is_some() {
                         return true;
                     }
-                    let scope = super::super::classify::mark_scope_class(*kind, evidence, class);
+                    let scope = if *account_wide { None } else { class };
                     let hold = HorizonUpdate {
                         kind: *kind,
                         at_ms,
@@ -730,7 +827,9 @@ impl Streak {
             self.insert(HistoryEntry::Response {
                 at_ms,
                 class: class.map(str::to_owned),
-                jitter: jitter(),
+                jitter: origin
+                    .as_ref()
+                    .map_or_else(jitter, |(id, line)| launch_jitter(id, *line)),
                 origin,
                 superseded: following_success.is_some(),
             });
@@ -739,6 +838,7 @@ impl Streak {
     }
 }
 
+#[cfg(test)]
 fn observe(
     root: &Path,
     name: &str,
@@ -816,60 +916,7 @@ impl MarksStore {
             self.accounts.insert(name.to_owned(), streak);
             return None;
         }
-        marks.retain_mut(|mark| {
-            let recovered = streak.scoped_successes.iter().any(|success| {
-                mark.released_by(name, success.class.as_deref(), success.at_ms / 1000)
-            });
-            if recovered {
-                let Some(operator) = mark.operator.take().filter(|m| m.is_active_at(now)) else {
-                    return false;
-                };
-                *mark = *operator;
-            }
-            true
-        });
-        let mut writes = Vec::new();
-        // Project response evidence over independent holds. A
-        // continuation can replace its own deadline while the other responses
-        // keep theirs, even when those deadlines are currently hidden.
-        let independent = marks.clone();
-        let mut active = std::mem::take(&mut streak.proxy_holds);
-        active.retain(|hold| {
-            hold.until > now && !streak.recovered(hold.class.as_deref(), hold.at_ms)
-        });
-        for hold in &active {
-            writes.push(hold.apply(name, &mut marks, releases, now));
-        }
-        streak.proxy_holds = active;
-        let successes = &streak.scoped_successes;
-        for log in streak.launches.values_mut() {
-            log.lines.retain(|line, pos| {
-                if let Some(hold) = &pos.hold {
-                    if hold.until > now
-                        && !successes.iter().any(|success| {
-                            success.at_ms > hold.at_ms
-                                && recovery_covers(success.class.as_deref(), hold.class.as_deref())
-                        })
-                    {
-                        writes.push(hold.apply(name, &mut marks, releases, now));
-                    } else {
-                        pos.hold = None;
-                    }
-                }
-                *line >= log.replay_from || pos.hold.is_some()
-            });
-        }
-        for mark in streak
-            .local_holds(name)
-            .into_iter()
-            .filter(|m| m.is_active_at(now))
-        {
-            writes.push((
-                Classification::RateLimited,
-                update_mark(&mut marks, releases, mark, now, Evidence::Distinct),
-            ));
-        }
-        streak.provisional = changes(&independent, &marks);
+        let mut writes = streak.project_holds(name, &mut marks, releases, now);
         let changes = changes(&before, &marks);
         // Publish only final visible writes. Replaying the same provisional hold
         // while composing another scope must not publish it a second time.
@@ -885,6 +932,24 @@ impl MarksStore {
 }
 
 impl MarksStore {
+    pub(super) fn reconcile_release(&mut self, release: &Release, releases: &[Release], now: u64) {
+        let Some(streak) = self.accounts.get_mut(&release.name) else {
+            release.clear_marks(&mut self.marks, now);
+            return;
+        };
+        let mut marks: Vec<_> = self
+            .marks
+            .extract_if(.., |mark| mark.name == release.name)
+            .collect();
+        // The released visible mark may have displaced a separate hold.
+        // Restore the independent layer before applying the recovery, then
+        // project again so a newer refusal can regain its own deadline.
+        streak.restore_independent(&release.name, &mut marks);
+        release.clear_marks(&mut marks, now);
+        streak.project_holds(&release.name, &mut marks, releases, now);
+        self.marks.extend(marks);
+    }
+
     /// Keep a provider-directed deadline underneath a provisional local hold,
     /// even when only a later correction makes that deadline visible.
     pub(super) fn record_mark(

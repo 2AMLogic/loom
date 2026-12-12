@@ -444,7 +444,7 @@ fn ingest_with_site(
         // The final diagnosis determines the feedback. Each distinct
         // provider response contributes its own evidence to the key.
         let result = resolve(&record).and_then(|site| {
-            super::fleet::replay_zai_proxy_responses(&site);
+            super::fleet::replay_zai_responses(&site);
             bad_marks::check_zai_registration(&site.root, account, record.generation)?;
             if !record.credential_proxied
                 && proxy_at.is_none()
@@ -571,28 +571,33 @@ fn persist_zai_events(
         retention_secs: crate::worktree_ops::clean::resolve_log_retention_days(&site.workspace)
             .saturating_mul(86400),
     };
-    let writes = if live {
-        let Some(writes) = bad_marks::try_observe_zai_launch(
-            root,
-            name,
-            record.generation,
-            class.as_deref(),
-            launch,
-            events,
-        )?
-        else {
+    let pending = bad_marks::try_observe_zai_launch(
+        root,
+        name,
+        record.generation,
+        class.as_deref(),
+        launch,
+        events,
+    );
+    let writes = match pending {
+        Ok(Some(writes)) => writes,
+        result if live => return result,
+        deferred => {
+            // The watcher is retired at exit. Hand its first-observed times and
+            // the final scan to the same durable queue selection already reads.
+            bad_marks::stage_launch_responses(
+                site,
+                name,
+                record.generation,
+                class.as_deref(),
+                launch,
+                events,
+            )?;
+            if let Err(error) = deferred {
+                log::warn!("api-keys pool: queued Z.ai launch observations for retry: {error}");
+            }
             return Ok(None);
-        };
-        writes
-    } else {
-        bad_marks::observe_zai_launch(
-            root,
-            name,
-            record.generation,
-            class.as_deref(),
-            launch,
-            events,
-        )?
+        }
     };
     for (kind, result) in &writes {
         if let bad_marks::MarkWrite::Written(mark) = result {
@@ -957,19 +962,21 @@ fn zai_log_events(
             if let Some(class) = super::classify::classify_provider_lines(&evidence, 1)
                 .filter(|class| class.marks_bad())
             {
+                // Pi's assistant timestamp is when the request began. The
+                // terminal error is first known when this event is read.
+                anchors.push((position, observed_ms));
                 parsed.events.push((
                     index + 1,
-                    ZaiObservation::LogResponse {
-                        observation: if live {
+                    ZaiObservation::log_refusal(
+                        if live {
                             observation
                         } else {
                             RefusalObservation::New
                         },
-                        at_ms: at_ms(),
+                        observed_ms,
                         class,
-                        evidence,
-                        window: None,
-                    },
+                        &evidence,
+                    ),
                 ));
             }
             continue;
@@ -1018,13 +1025,7 @@ fn zai_log_events(
         let event = match super::classify::classify_provider_lines(&evidence, 1) {
             Some(Classification::CredentialFailure) => continue,
             Some(class) if !live || class == Classification::Exhausted => {
-                ZaiObservation::LogResponse {
-                    observation,
-                    at_ms: at_ms(),
-                    class,
-                    evidence,
-                    window: None,
-                }
+                ZaiObservation::log_refusal(observation, at_ms(), class, &evidence)
             }
             Some(Classification::RateLimited) if live => ZaiObservation::LogSeen { at_ms: at_ms() },
             None if live && record.incomplete_http => ZaiObservation::LogSeen { at_ms: at_ms() },

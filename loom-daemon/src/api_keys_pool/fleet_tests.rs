@@ -495,6 +495,36 @@ fn unproxied_success_releases_an_acknowledged_refusal_for_the_originating_host()
 }
 
 #[test]
+fn peer_recovery_restores_a_newer_deadline_hidden_by_an_older_hold() {
+    let captain = TestCaptain::start();
+    let host = Host::fleet(&captain, A, &["alpha", "beta"]);
+    let clock = pin(&captain, T0);
+    let long = "Error: rate limit reached\nRetry-After: 1800";
+    ingest(&host, "alpha", CLASS, long, Some(T0)).unwrap();
+    captain.reported(1);
+
+    clock.set(T0 + 10);
+    captain.set(T0 + 10);
+    let visible = ingested(&host, "alpha", T0 + 10);
+    assert_eq!(visible.resets_at, Some(T0 + 1800));
+
+    clock.set(T0 + 11);
+    captain.set(T0 + 11);
+    let ack = publish(&captain.client(B), vec![recovery("alpha", Some(CLASS), T0 + 5)]).unwrap();
+    assert_eq!(ack.accepted, 1);
+    assert_eq!(host.chosen(Some(CLASS)), "beta");
+    let remaining = host.active("alpha", Some(CLASS)).unwrap();
+    assert_eq!(remaining.observed_at, Some(T0 + 10));
+    assert_eq!(remaining.resets_at, Some(T0 + 70));
+
+    for (now, expected) in [(T0 + 69, "beta"), (T0 + 70, "alpha")] {
+        clock.set(now);
+        captain.set(now);
+        assert_eq!(host.chosen(Some(CLASS)), expected);
+    }
+}
+
+#[test]
 fn originating_selector_honors_a_repriced_deadline_and_still_observes_peer_holds() {
     let captain = TestCaptain::start();
     let host = Host::fleet(&captain, A, &["alpha", "beta"]);

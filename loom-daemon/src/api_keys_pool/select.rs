@@ -196,7 +196,7 @@ pub fn select_api_key_in(
 ) -> Result<SelectedApiKey, EmptyApiKeyPoolError> {
     let root = &site.root;
     if provider == "zai" {
-        super::fleet::replay_zai_proxy_responses(site);
+        super::fleet::replay_zai_responses(site);
     }
     let unreadable = |e: PoolReadError| EmptyApiKeyPoolError(e.to_string());
     // Tier 0's cap is whichever source declares it — the host's

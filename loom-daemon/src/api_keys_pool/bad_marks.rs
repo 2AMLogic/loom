@@ -311,12 +311,13 @@ mod backoff;
 #[cfg(test)]
 pub(crate) use backoff::observe_zai;
 pub(super) use backoff::{
-    apply_proxy_response, replay_proxy_responses, selection_marks, AppliedProxyResponse,
+    apply_proxy_response, replay_responses, selection_marks, AppliedResponse,
 };
-pub(crate) use backoff::{
-    observe_zai_launch, stage_proxy_response, try_observe_zai_launch, LaunchSource,
-    RefusalObservation, ZaiObservation, ZaiResponse,
+pub(super) use backoff::{
+    stage_launch_responses, try_observe_zai_launch, LaunchSource, RefusalObservation,
+    ZaiObservation,
 };
+pub(crate) use backoff::{stage_proxy_response, ZaiResponse};
 #[cfg(test)]
 pub(in crate::api_keys_pool) use store::BACKOFF_FILE;
 
@@ -1076,6 +1077,22 @@ impl Release {
             && recovery_covers(self.model_class.as_deref(), mark.model_class.as_deref())
     }
 
+    fn clear_marks(&self, marks: &mut Vec<BadMark>, now: u64) {
+        marks.retain_mut(|mark| {
+            if !mark.is_active_at(now)
+                || !mark.released_by(&self.name, self.model_class.as_deref(), self.released_at)
+            {
+                return true;
+            }
+            // Restore the operator's hold that the automatic mark displaced.
+            let Some(operator) = mark.operator.take().filter(|mark| mark.is_active_at(now)) else {
+                return false;
+            };
+            *mark = *operator;
+            true
+        });
+    }
+
     fn outcome(&self, marks: &[BadMark], now: u64) -> ReleaseOutcome {
         let mut released = Vec::new();
         let mut outlived = false;
@@ -1153,29 +1170,28 @@ pub fn release_for_class(
     let _lock = lock_store(root, provider)?;
     let now = epoch_now();
     let mut store = MarksStore::read(root, provider)?;
-    let marks = &mut store.marks;
-    let outcome = release.outcome(marks, now);
+    let outcome = release.outcome(&store.marks, now);
     let ReleaseOutcome::Cleared(released) = outcome else {
         return Ok(outcome);
     };
-    // An operator's hold the automatic mark replaced comes back as itself.
-    let mut restored: Vec<BadMark> = Vec::new();
-    for mark in &released {
-        if let Some(held) = mark.operator.as_ref().filter(|held| held.is_active_at(now)) {
-            restored.push((**held).clone());
-        }
+    let mut releases = read_releases(root, provider)?;
+    record_release(&mut releases, release.clone());
+    if provider == "zai" {
+        store.reconcile_release(&release, &releases, now);
+        // A retry can finish projection if the release was saved first.
+        write_releases(root, provider, &releases)?;
+    } else {
+        release.clear_marks(&mut store.marks, now);
     }
-    marks.retain(|m| !released.contains(m));
-    marks.extend(restored);
-    marks.sort_by(|a, b| {
+    store.marks.sort_by(|a, b| {
         a.name
             .cmp(&b.name)
             .then_with(|| a.model_class.cmp(&b.model_class))
     });
-    let mut releases = read_releases(root, provider)?;
-    record_release(&mut releases, release);
     store.save(root, provider)?;
-    write_releases(root, provider, &releases)?;
+    if provider != "zai" {
+        write_releases(root, provider, &releases)?;
+    }
     Ok(ReleaseOutcome::Cleared(released))
 }
 

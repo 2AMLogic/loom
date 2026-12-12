@@ -1245,6 +1245,50 @@ fn zai_contended_live_write_is_nonblocking_and_keeps_its_original_deadline() {
 }
 
 #[test]
+fn zai_exit_keeps_a_contended_refusal_visible_until_it_commits() {
+    use crate::api_keys_pool::{bad_marks, select::select_api_key_for};
+    use crate::tokens_pool::locking::MkdirLock;
+
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clock = bad_marks::test_clock::pin(WATCHED_AT);
+    let dir = tempdir().unwrap();
+    let (registry, pool, sweep_id) = live_native_sweep(dir.path(), 16600, "zai");
+    const DIAGNOSTIC: &str = "fake-provider-diagnostic";
+    let refusal = HTTP_RATE_LIMIT
+        .replace("Content-Length:", &format!("X-Diagnostics: {DIAGNOSTIC}\r\nContent-Length:"));
+    append_to_log(&registry, &sweep_id, &refusal);
+    let lock = MkdirLock::acquire(&pool.join("zai/.bad_accounts.lock")).unwrap();
+    registry.watch_in_run_exhaustion(&sweep_id);
+    clock.set(WATCHED_AT + 5);
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+
+    let workspace = registry.config.workspace_root.clone();
+    drop(registry);
+    clock.set(WATCHED_AT + 6);
+    let select = |model| select_api_key_for(&workspace, "zai", None, Some(model), None);
+    assert!(select("glm-5.3-flash").is_err(), "selection must see the pending hold");
+    assert!(select("glm-5.4").is_ok(), "another model class can use the key");
+    let [receipt] = std::fs::read_dir(pool.join("zai/.proxy-responses"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("one deferred response batch");
+    assert!(!std::fs::read_to_string(receipt)
+        .unwrap()
+        .contains(DIAGNOSTIC));
+    drop(lock);
+
+    clock.set(WATCHED_AT + 59);
+    assert!(select("glm-5.3-flash").is_err());
+    assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), Some(WATCHED_AT + 60));
+    clock.set(WATCHED_AT + 60);
+    assert_eq!(select("glm-5.3-flash").unwrap().name, "live-seat");
+}
+
+#[test]
 fn zai_live_and_exit_ignore_quota_text_in_partial_and_complete_http_success() {
     let _serial = LIVE_WATCH_TESTS
         .lock()

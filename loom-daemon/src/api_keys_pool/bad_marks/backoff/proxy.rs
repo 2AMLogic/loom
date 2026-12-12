@@ -1,21 +1,64 @@
-//! The proxy records typed observations before delivering the HTTP reply.
-//! A pool lock timeout or launcher exit leaves the observation for exit ingest
-//! or the next selector. Both consume it through the normal pool writer.
+//! The proxy stages its response before replying. Exit ingestion stages the
+//! launch's remaining responses if the pool writer is busy. Selection honors
+//! either receipt and retries the normal pool writer.
 use super::*;
 use std::fs;
 use std::io::ErrorKind;
 use uuid::Uuid;
 
 #[derive(Deserialize, Serialize)]
-struct ProxyResponse {
+struct ResponseReceipt {
     workspace: PathBuf,
     account: String,
     generation: String,
     class: Option<String>,
-    response: ZaiResponse,
+    #[serde(flatten)]
+    evidence: EvidenceBatch,
 }
 
-pub(in crate::api_keys_pool) struct AppliedProxyResponse {
+// Keep the existing `response` field for receipts written by the proxy.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EvidenceBatch {
+    Response(ZaiResponse),
+    Launch(LaunchBatch),
+}
+
+#[derive(Deserialize, Serialize)]
+struct LaunchBatch {
+    id: String,
+    file: Option<PathBuf>,
+    retention_secs: u64,
+    events: Vec<(usize, ZaiObservation)>,
+}
+
+impl EvidenceBatch {
+    fn at_ms(&self) -> u64 {
+        match self {
+            Self::Response(response) => response.at_ms(),
+            Self::Launch(batch) => batch.events.first().map_or(0, |(_, event)| event.at_ms()),
+        }
+    }
+
+    fn with_observations<T>(
+        &self,
+        apply: impl FnOnce(Option<LaunchSource<'_>>, &[(usize, ZaiObservation)]) -> T,
+    ) -> T {
+        match self {
+            Self::Response(response) => apply(None, &[(0, ZaiObservation::Response(*response))]),
+            Self::Launch(batch) => apply(
+                Some(LaunchSource {
+                    id: &batch.id,
+                    file: batch.file.as_deref(),
+                    retention_secs: batch.retention_secs,
+                }),
+                &batch.events,
+            ),
+        }
+    }
+}
+
+pub(in crate::api_keys_pool) struct AppliedResponse {
     pub workspace: PathBuf,
     pub account: String,
     pub class: Option<String>,
@@ -38,6 +81,39 @@ pub(crate) fn stage_proxy_response(
     class: Option<&str>,
     response: ZaiResponse,
 ) -> Result<Uuid, String> {
+    stage_receipt(site, account, generation, class, EvidenceBatch::Response(response))
+}
+
+pub(in crate::api_keys_pool) fn stage_launch_responses(
+    site: &crate::api_keys_pool::fleet::Site,
+    account: &str,
+    generation: Uuid,
+    class: Option<&str>,
+    launch: LaunchSource<'_>,
+    events: &[(usize, ZaiObservation)],
+) -> Result<(), String> {
+    stage_receipt(
+        site,
+        account,
+        generation,
+        class,
+        EvidenceBatch::Launch(LaunchBatch {
+            id: launch.id.to_owned(),
+            file: launch.file.map(Path::to_owned),
+            retention_secs: launch.retention_secs,
+            events: events.to_vec(),
+        }),
+    )?;
+    Ok(())
+}
+
+fn stage_receipt(
+    site: &crate::api_keys_pool::fleet::Site,
+    account: &str,
+    generation: Uuid,
+    class: Option<&str>,
+    evidence: EvidenceBatch,
+) -> Result<Uuid, String> {
     validate_account(account)?;
     let root = &site.root;
     let dir = directory(root);
@@ -54,12 +130,12 @@ pub(crate) fn stage_proxy_response(
         Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
     }
     let id = Uuid::new_v4();
-    let body = serde_json::to_vec(&ProxyResponse {
+    let body = serde_json::to_vec(&ResponseReceipt {
         workspace: site.workspace.clone(),
         account: account.to_owned(),
         generation: generation.to_string(),
         class: class.map(str::to_owned),
-        response,
+        evidence,
     })
     .map_err(|e| e.to_string())?;
     crate::fs_util::write_atomic_in_existing_dir(
@@ -70,16 +146,16 @@ pub(crate) fn stage_proxy_response(
             sync_dir: true,
         },
     )
-    .map_err(|e| format!("cannot persist Z.ai proxy response: {e}"))?;
+    .map_err(|e| format!("cannot persist Z.ai response receipt: {e}"))?;
     Ok(id)
 }
 
 pub(in crate::api_keys_pool) fn apply_proxy_response(
     root: &Path,
     id: Uuid,
-) -> Result<Option<AppliedProxyResponse>, String> {
+) -> Result<Option<AppliedResponse>, String> {
     let _lock = lock_store(root, "zai")?;
-    let Some(response) = read_json(&path(root, id), "Z.ai proxy response")? else {
+    let Some(response) = read_json(&path(root, id), "Z.ai response receipt")? else {
         return Ok(None);
     };
     apply_locked(root, id, response)
@@ -104,29 +180,22 @@ fn receipt_ids(root: &Path) -> Result<Vec<Uuid>, String> {
     Ok(ids)
 }
 
-fn read_receipts(root: &Path, ids: Vec<Uuid>) -> (Vec<(Uuid, ProxyResponse)>, Option<String>) {
+fn read_receipts(root: &Path, ids: Vec<Uuid>) -> (Vec<(Uuid, ResponseReceipt)>, Option<String>) {
     let mut observations = Vec::new();
     let mut unreadable = None;
     for id in ids {
-        match read_json::<ProxyResponse>(&path(root, id), "Z.ai proxy response") {
+        match read_json::<ResponseReceipt>(&path(root, id), "Z.ai response receipt") {
             Ok(Some(response)) => observations.push((id, response)),
             Ok(None) => {} // The writer committed before this read.
             Err(error) => unreadable = Some(error),
         }
     }
-    observations.sort_by_key(|(id, receipt)| {
-        let at_ms = match receipt.response {
-            ZaiResponse::Success { at_ms }
-            | ZaiResponse::Refusal { at_ms }
-            | ZaiResponse::Hold { at_ms, .. } => at_ms,
-        };
-        (at_ms, *id)
-    });
+    observations.sort_by_key(|(id, receipt)| (receipt.evidence.at_ms(), *id));
     (observations, unreadable)
 }
 
 /// Eligibility includes durable refusals even while the writer lock is
-/// busy. Use the same reducer and receipt-specific jitter as the commit.
+/// busy. Use the same reducer and jitter as the commit.
 /// A staged success can resolve another staged refusal, but cannot release
 /// a hold already committed to the compatibility array until it commits.
 pub(in crate::api_keys_pool) fn selection_marks(root: &Path) -> Result<Vec<BadMark>, String> {
@@ -150,19 +219,21 @@ pub(in crate::api_keys_pool) fn selection_marks(root: &Path) -> Result<Vec<BadMa
             if store
                 .accounts
                 .get(&receipt.account)
-                .is_some_and(|s| s.applied_proxy.contains(&id.to_string()))
+                .is_some_and(|s| s.applied_receipts.contains(&id.to_string()))
                 || !receipt.is_current(root)?
             {
                 continue;
             }
-            store.project(
-                &receipt.account,
-                receipt.class.as_deref(),
-                None,
-                &[(0, ZaiObservation::Response(receipt.response))],
-                || jitter_for(id),
-                &releases,
-            );
+            receipt.evidence.with_observations(|launch, events| {
+                store.project(
+                    &receipt.account,
+                    receipt.class.as_deref(),
+                    launch,
+                    events,
+                    || jitter_for(id),
+                    &releases,
+                )
+            });
         }
         let now = epoch_now();
         for mark in store
@@ -177,7 +248,7 @@ pub(in crate::api_keys_pool) fn selection_marks(root: &Path) -> Result<Vec<BadMa
     store::read_zai_marks(root)
 }
 
-impl ProxyResponse {
+impl ResponseReceipt {
     fn is_current(&self, root: &Path) -> Result<bool, String> {
         let generation =
             Uuid::parse_str(&self.generation).map_err(|_| "invalid Z.ai registration")?;
@@ -188,9 +259,9 @@ impl ProxyResponse {
 /// Only consider already-published observations. A writer which publishes
 /// concurrently either commits its own observation or leaves it for the
 /// next visit. Selection never waits on the pool lock.
-pub(in crate::api_keys_pool) fn replay_proxy_responses(
+pub(in crate::api_keys_pool) fn replay_responses(
     root: &Path,
-) -> Result<Vec<AppliedProxyResponse>, String> {
+) -> Result<Vec<AppliedResponse>, String> {
     let ids = receipt_ids(root)?;
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -211,7 +282,7 @@ pub(in crate::api_keys_pool) fn replay_proxy_responses(
         .filter_map(|(id, observation)| match apply_locked(root, id, observation) {
             Ok(applied) => applied,
             Err(error) => {
-                log::warn!("api-keys pool: could not replay Z.ai proxy response: {error}");
+                log::warn!("api-keys pool: could not replay Z.ai response receipt: {error}");
                 None
             }
         })
@@ -221,20 +292,20 @@ pub(in crate::api_keys_pool) fn replay_proxy_responses(
 fn apply_locked(
     root: &Path,
     id: Uuid,
-    observation: ProxyResponse,
-) -> Result<Option<AppliedProxyResponse>, String> {
+    observation: ResponseReceipt,
+) -> Result<Option<AppliedResponse>, String> {
     let current = observation.is_current(root)?;
-    let ProxyResponse {
+    let ResponseReceipt {
         workspace,
         account,
         class,
-        response,
+        evidence,
         ..
     } = observation;
     let applied = if current {
         let mut store = MarksStore::read(root, "zai")?;
-        let recovery = match response {
-            ZaiResponse::Success { at_ms } => {
+        let recovery = match evidence {
+            EvidenceBatch::Response(ZaiResponse::Success { at_ms }) => {
                 let release = Release {
                     name: account.clone(),
                     model_class: class.clone(),
@@ -246,10 +317,10 @@ fn apply_locked(
             _ => None,
         };
         let streak = store.accounts.entry(account.clone()).or_default();
-        streak.applied_proxy.retain(|id| {
+        streak.applied_receipts.retain(|id| {
             Uuid::parse_str(id).is_ok_and(|id| path(root, id).try_exists().unwrap_or(true))
         });
-        if streak.applied_proxy.insert(id.to_string()) {
+        if streak.applied_receipts.insert(id.to_string()) {
             // Older readers use the releases file to order fleet evidence.
             // Record a release before the cursor can make this retry a no-op.
             if let Some((release, ReleaseOutcome::Cleared(_))) = &recovery {
@@ -257,15 +328,10 @@ fn apply_locked(
                 record_release(&mut releases, release.clone());
                 write_releases(root, "zai", &releases)?;
             }
-            let writes = store.observe(
-                root,
-                &account,
-                class.as_deref(),
-                None,
-                &[(0, ZaiObservation::Response(response))],
-                || jitter_for(id),
-            )?;
-            Some(AppliedProxyResponse {
+            let writes = evidence.with_observations(|launch, events| {
+                store.observe(root, &account, class.as_deref(), launch, events, || jitter_for(id))
+            })?;
+            Some(AppliedResponse {
                 workspace,
                 account,
                 class,
@@ -286,7 +352,7 @@ fn apply_locked(
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => log::warn!("api-keys pool: could not remove applied Z.ai proxy response: {e}"),
+        Err(e) => log::warn!("api-keys pool: could not remove applied Z.ai response receipt: {e}"),
     }
     Ok(applied)
 }
