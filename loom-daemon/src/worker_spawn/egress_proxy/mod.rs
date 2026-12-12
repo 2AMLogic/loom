@@ -81,10 +81,14 @@ mod test_support {
         panic!("the proxy writer never settled");
     }
 
-    /// Wait until the writer has durably prepared its journal.
+    /// Wait until the interrupted writer has prepared its journal and released the lock.
+    #[cfg(unix)]
     pub(super) async fn pending_journal(path: &Path) {
+        use crate::tokens_pool::locking::MkdirLock;
+
+        let lock = path.with_file_name(".bad_accounts.lock");
         for _ in 0..500 {
-            if path.is_file() {
+            if path.is_file() && MkdirLock::try_acquire_for_journal(&lock).unwrap().is_some() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

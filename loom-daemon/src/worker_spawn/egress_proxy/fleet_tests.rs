@@ -10,7 +10,9 @@
 //! outranks ([`past`]).
 
 use super::registry::{Record, Registry};
-use super::test_support::{pending_journal, settled};
+#[cfg(unix)]
+use super::test_support::pending_journal;
+use super::test_support::settled;
 use super::{server, HeaderStyle, Placeholder, Upstream};
 use crate::api_keys_pool::bad_marks;
 use crate::api_keys_pool::fleet::{Captain, Link, Site};
