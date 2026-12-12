@@ -1227,6 +1227,7 @@ async fn zai_proxy_counts_requests_and_owns_the_log_replay() {
     assert!(send(&register(&limited, "glm-5-flash"), "glm-5-flash")
         .await
         .starts_with("HTTP/1.1 429"));
+    settled(&root.join("zai")).await;
     let first = mark("glm-5-flash");
     assert!((24..=36).contains(&(first.resets_at.unwrap() - first.marked_at)));
 }
