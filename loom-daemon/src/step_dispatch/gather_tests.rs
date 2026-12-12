@@ -2043,3 +2043,103 @@ mod judge_inputs {
         }
     }
 }
+
+#[test]
+fn needs_pull_markers_covers_blocked_prs_and_stacked_conflict_repairs() {
+    let repair = row(17308, &["loom:changes-requested", "loom:merge-conflict"], "", true);
+    let stacked = RestPull {
+        base_ref: Some("feature/issue-17287".to_string()),
+        labels: repair.labels.clone(),
+        ..RestPull::default()
+    };
+    let main = RestPull {
+        base_ref: Some("main".to_string()),
+        ..stacked.clone()
+    };
+    assert!(needs_pull_markers(&repair, Some(&stacked)));
+    assert!(needs_pull_markers(&repair, None), "the base was not read");
+    assert!(!needs_pull_markers(&repair, Some(&main)));
+
+    let approved = RestPull {
+        labels: vec!["loom:pr".to_string()],
+        ..stacked.clone()
+    };
+    assert!(!needs_pull_markers(&repair, Some(&approved)));
+
+    for hold in ["loom:operator", "loom:frozen"] {
+        let mut held = stacked.clone();
+        held.labels.push(hold.to_string());
+        assert!(!needs_pull_markers(&repair, Some(&held)), "{hold}");
+    }
+
+    let blocked = row(17311, &["loom:pr", "loom:blocked"], "", true);
+    assert!(needs_pull_markers(&blocked, None));
+    assert!(!needs_pull_markers(&row(17312, &["loom:blocked"], "", false), None));
+}
+
+#[test]
+fn an_open_replaced_orphan_is_skipped_on_budget_exhaustion_and_read_failure() {
+    let slug = "o/replaced-orphan-budget";
+    let original = 17308;
+    let mut rows: Vec<_> = (1..=u32::try_from(MAX_MARKER_READS).unwrap())
+        .map(|pr| row(pr, &["loom:blocked"], "", true))
+        .collect();
+    let mut orphan = row(original, &["loom:changes-requested", "loom:merge-conflict"], "", true);
+    orphan.comments = 2;
+    let pull = RestPull {
+        number: original,
+        state: "open".to_string(),
+        labels: orphan.labels.clone(),
+        base_ref: Some("feature/issue-17287".to_string()),
+        ..RestPull::default()
+    };
+    rows.push(orphan);
+    let full = HashMap::from([(original, pull.clone())]);
+    let policy = crate::comment_trust::TrustPolicy::default();
+    let verdict = |markers: HashMap<u32, PullMarkers>| {
+        let pr = PullInput::from_rest(
+            &pull,
+            slug,
+            &policy,
+            false,
+            markers.get(&original).cloned().unwrap_or_default(),
+        );
+        step_item::classify(&build_inputs(
+            &rows,
+            vec![pr],
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        ))
+        .into_iter()
+        .find(|item| item.pr == Some(original))
+        .unwrap()
+        .verdict
+    };
+
+    let (markers, reads) = pull_markers(slug, &rows, &full, 0, |pr| {
+        assert_ne!(pr, original, "the original is beyond the first tick's budget");
+        Some(TrustedComments::filtered(&policy, Vec::new()))
+    });
+    assert_eq!(reads, MAX_MARKER_READS as u64);
+    assert_eq!(verdict(markers), Verdict::Pass(PassReason::OrphanStackMarkersUnknown));
+
+    let (markers, reads) = pull_markers(slug, &rows, &full, 0, |pr| {
+        assert_eq!(pr, original, "the first eight threads are cached");
+        None
+    });
+    assert_eq!(reads, 1);
+    assert_eq!(verdict(markers), Verdict::Pass(PassReason::OrphanStackMarkersUnknown));
+
+    let (markers, reads) = pull_markers(slug, &rows, &full, 0, |pr| {
+        assert_eq!(pr, original, "a failed read was not cached");
+        let replacement = serde_json::json!({
+            "body": crate::orphan_replace::replaced_marker(17500),
+            "user": {"login": "maintainer"},
+            "author_association": "MEMBER",
+        });
+        Some(TrustedComments::filtered(&policy, vec![replacement]))
+    });
+    assert_eq!(reads, 1);
+    assert_eq!(verdict(markers), Verdict::Pass(PassReason::Stacked));
+}

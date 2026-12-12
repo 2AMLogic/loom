@@ -75,7 +75,7 @@ dq_deny_names() {
     c=$(dq "$2")
     TOTAL=$((TOTAL + 1))
     output=$(run_guard_in_worktree "$c" "$DQ_WT") || true
-    reason=$(printf '%s' "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    reason=$(printf '%s' "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null) || reason=""
     if printf '%s' "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
        printf '%s' "$reason" | grep -qE -- "write to '$3' resolves to the main repository checkout"; then
         PASS=$((PASS + 1))
@@ -141,6 +141,10 @@ dq_deny_names 'dq-subst (d): tee with a quoted target inside the substitution ->
 # on every awk the fleet has, in characters or in bytes.
 dq_deny_names 'dq-subst (c): a write after non-ASCII text inside the substitution -> deny, target named' \
     'echo "$(echo héllo wörld; cat > "@MAIN@/evil.sh")"' "$DQ_MAIN/evil.sh"
+dq_deny_names 'dq-subst (c): a write after a non-ASCII leading character inside the substitution -> deny, target named' \
+    'echo "$(echo é; cat > "@MAIN@/evil.sh")"' "$DQ_MAIN/evil.sh"
+dq_deny_names 'dq-subst (c): a write after a non-ASCII top-level word -> deny, target named' \
+    'héllo "$(cat > "@MAIN@/evil.sh")"' "$DQ_MAIN/evil.sh"
 
 # --- (d) containers ----------------------------------------------------------
 dq_deny_names 'dq-subst (d): a MULTI-LINE double-quoted substitution -> deny, target named' \
@@ -415,6 +419,32 @@ else
         echo -e "  ${RED}FAIL${NC}: the span pre-filter is missing scanner idiom(s):$DQ_MISSING"
         echo "       Add each to dq_span_scanworthy() in $GUARD, or a double-quoted substitution carrying it is never scanned."
     fi
+fi
+
+TOTAL=$((TOTAL + 1))
+_dq_nonjson_rc=0
+_dq_nonjson_out=$(
+    export -f dq dq_deny_names
+    # The parent catches the status. A fresh Bash keeps errexit active in
+    # dq_deny_names even though the parent captures the probe with || below.
+    bash -euo pipefail -c '
+        DQ_MAIN=main DQ_WT=worktree
+        GREEN= RED= NC=
+        TOTAL=0 PASS=0 FAIL=0
+        run_guard_in_worktree() { printf "%s\n" "not valid json"; }
+        dq_deny_names "probe non-JSON" "fixture command" "fixture target"
+        [[ $TOTAL -eq 1 && $PASS -eq 0 && $FAIL -eq 1 ]]
+    '
+) || _dq_nonjson_rc=$?
+if [[ "$_dq_nonjson_rc" -eq 0 ]] && \
+   grep -Fxq '  FAIL: probe non-JSON' <<< "$_dq_nonjson_out" && \
+   grep -Fxq '       Got: not valid json' <<< "$_dq_nonjson_out"; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: dq_deny_names reports normal FAIL with Got: on non-JSON output"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: dq_deny_names reports normal FAIL with Got: on non-JSON output"
+    echo "       rc=$_dq_nonjson_rc out=$_dq_nonjson_out"
 fi
 
 echo ""

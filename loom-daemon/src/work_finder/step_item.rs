@@ -346,6 +346,16 @@ pub struct PullMarkers {
     /// the approved head and the runtimes that already approved it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_review: Option<SecondReview>,
+    /// Whether the trusted thread records an orphan-stack replacement (#12767).
+    /// `None` means the thread was not read this tick. The original can
+    /// retain both Doctor labels while it remains open for descendants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orphan_stack_replaced: Option<bool>,
+    /// An explicit Doctor-cycle cap record stands (no review-thrash bound).
+    /// Stacked conflict repairs honor only this, so the thrash streak a
+    /// recovery flag completes cannot cancel its own Doctor handoff.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_cycle_cap: bool,
 }
 
 pub use crate::verdict_gate::independent::SecondReview;
@@ -603,6 +613,8 @@ pub enum PassReason {
     /// Champion janitor skips it (`stacked-on-loom-branch`, #12761) until the
     /// base is retargeted, so a `champion_merge` run would only be skipped.
     Stacked,
+    /// A stacked conflict repair whose trusted thread was not read this tick.
+    OrphanStackMarkersUnknown,
 }
 
 impl PassReason {
@@ -633,6 +645,7 @@ impl PassReason {
             Self::AuthorGateHeld => "author_gate_held",
             Self::Conflicting => "conflicting",
             Self::Stacked => "stacked",
+            Self::OrphanStackMarkersUnknown => "orphan_stack_markers_unknown",
         }
     }
 }
@@ -953,6 +966,15 @@ fn decide(
     decide_issue(issue, labels.issue, &inputs.host)
 }
 
+/// Doctor candidates with a stackable or unknown base need a trusted thread
+/// read to rule out an open, already-replaced orphan.
+pub(crate) fn needs_orphan_stack_markers(labels: &[String], base: Option<&str>) -> bool {
+    // A legacy original can still carry `loom:pr` instead of the verdict label.
+    (has(labels, CHANGES_REQUESTED) || has(labels, APPROVED))
+        && has(labels, MERGE_CONFLICT)
+        && base.is_none_or(crate::merge_pr::stacked_children::is_stackable_parent_branch)
+}
+
 /// The PR rows of the table.
 fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
     let step = |s: ItemState, st: Step| (s, Verdict::Step(st));
@@ -963,6 +985,9 @@ fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
     if has(labels, SEQUENCED) && !conflict_repair {
         return (ItemState::Sequenced, Verdict::Pass(PassReason::Sequenced));
     }
+    let needs_orphan_markers = needs_orphan_stack_markers(labels, pr.base_ref.as_deref());
+    let orphan_markers_unknown = needs_orphan_markers && pr.markers.orphan_stack_replaced.is_none();
+    let orphan_replaced = pr.markers.orphan_stack_replaced == Some(true);
     if super::is_blocked_hold(labels) {
         let hold = pr.markers.champion_hold;
         let superseded = crate::champion_hold::superseding_park_since(
@@ -988,6 +1013,8 @@ fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
         // (#17037).
         if hold
             && !pr.markers.doctor_cycle_capped
+            && !orphan_replaced
+            && !orphan_markers_unknown
             && crate::champion_hold::doctor_shape(labels)
             && !superseded
         {
@@ -998,9 +1025,22 @@ fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
         }
         return (ItemState::Blocked, Verdict::Pass(PassReason::Blocked));
     }
+    let stacked = pr
+        .base_ref
+        .as_deref()
+        .is_some_and(crate::merge_pr::stacked_children::is_stackable_parent_branch);
     // Verdict-label precedence: `loom:pr` always loses to the other verdicts
     // (Champion's Verdict-State Janitor), so a contradictory PR is never merged.
     if changes_requested {
+        if orphan_markers_unknown {
+            return (
+                ItemState::ChangesRequested,
+                Verdict::Pass(PassReason::OrphanStackMarkersUnknown),
+            );
+        }
+        if orphan_replaced || (needs_orphan_markers && pr.markers.explicit_cycle_cap) {
+            return (ItemState::ChangesRequested, Verdict::Pass(PassReason::Stacked));
+        }
         step(ItemState::ChangesRequested, Step::Doctor)
     } else if has(labels, REVIEW_REQUESTED) {
         step(ItemState::ReviewRequested, Step::Judge)
@@ -1009,11 +1049,7 @@ fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
             return (ItemState::Approved, Verdict::Pass(PassReason::Conflicting));
         }
         // Same predicate the janitor's classifier uses, so they cannot disagree.
-        if pr
-            .base_ref
-            .as_deref()
-            .is_some_and(crate::merge_pr::stacked_children::is_stackable_parent_branch)
-        {
+        if stacked {
             return (ItemState::Approved, Verdict::Pass(PassReason::Stacked));
         }
         step(ItemState::Approved, Step::ChampionMerge)
@@ -1317,12 +1353,14 @@ impl PullMarkers {
         let thrash = champion_hold::review_thrash::read(bodies, thrash_heads);
         let stopped = thrash.thrash.is_some();
         let record_due = thrash.record_due;
-        let doctor_cycle_capped = champion_hold::doctor_cycle_capped(bodies) || stopped;
+        let explicit_cycle_cap = champion_hold::doctor_cycle_capped(bodies);
+        let doctor_cycle_capped = explicit_cycle_cap || stopped;
         Self {
             champion_hold: standing.is_some(),
             blocked_release_at: champion_hold::blocked_release_at(trusted.records()),
             retry_protected: protected != ProtectedHold::Bound && !doctor_cycle_capped,
             doctor_cycle_capped,
+            explicit_cycle_cap,
             thrash_record_due: thrash.thrash.filter(|_| record_due),
             hold_head,
             hold_auth: hold_auth.flatten(),
@@ -1332,6 +1370,7 @@ impl PullMarkers {
                 }
                 _ => None,
             },
+            orphan_stack_replaced: Some(crate::orphan_replace::replaced_by(bodies).is_some()),
         }
     }
 }

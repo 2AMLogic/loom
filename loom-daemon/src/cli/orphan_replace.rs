@@ -27,6 +27,13 @@ pub(crate) struct OrphanArgs {
     /// The child PR's current head (full sha).
     #[arg(long, value_name = "SHA")]
     child_head: String,
+    /// The child PR's current base branch (`baseRefName`). With
+    /// `--parent-branch`, a mismatch refuses `BASE_CHANGED`.
+    #[arg(long, value_name = "BRANCH", requires = "parent_branch")]
+    child_base: Option<String>,
+    /// The closed parent PR's head branch (`headRefName`).
+    #[arg(long, value_name = "BRANCH", requires = "child_base")]
+    parent_branch: Option<String>,
     /// Any working tree of the repository. Defaults to the current directory.
     #[arg(long, value_name = "DIR")]
     repo_dir: Option<PathBuf>,
@@ -39,6 +46,10 @@ impl OrphanArgs {
             parent_head: &self.parent_head,
             child_pr: self.child_pr,
             child_head: &self.child_head,
+            bases: self
+                .child_base
+                .as_deref()
+                .zip(self.parent_branch.as_deref()),
         }
     }
 
@@ -81,7 +92,11 @@ pub(crate) enum OrphanReplaceCommand {
     /// Read trusted comment bodies on stdin (separated by a line of `----`) and
     /// print the replacement PR number named by the newest
     /// `<!-- loom:orphan-stack replaced by=N -->` marker, or nothing (exit 1).
-    ReplacedBy,
+    ReplacedBy {
+        /// Read this PR's trusted thread directly. An unreadable thread exits 2.
+        #[arg(long, value_name = "N")]
+        pr: Option<u32>,
+    },
 }
 
 fn report(f: &Failure) -> i32 {
@@ -153,10 +168,24 @@ impl OrphanReplaceCommand {
                     std::process::exit(1)
                 }
             },
-            Self::ReplacedBy => {
-                let mut input = String::new();
-                std::io::stdin().read_to_string(&mut input)?;
-                let bodies: Vec<String> = input.split("\n----\n").map(str::to_string).collect();
+            Self::ReplacedBy { pr } => {
+                let bodies = if let Some(pr) = pr {
+                    let root = super::forge_identity_cmd::workspace();
+                    let Some(records) = crate::comment_trust::records::fetch_trusted_comments(
+                        "{owner}/{repo}",
+                        &pr.to_string(),
+                        &root,
+                        false,
+                    ) else {
+                        eprintln!("Could not read the trusted thread of PR #{pr}");
+                        std::process::exit(2);
+                    };
+                    crate::comment_trust::records::bodies(&records)
+                } else {
+                    let mut input = String::new();
+                    std::io::stdin().read_to_string(&mut input)?;
+                    input.split("\n----\n").map(str::to_string).collect()
+                };
                 match replace::replaced_by(&bodies) {
                     Some(n) => {
                         println!("{n}");
