@@ -392,7 +392,7 @@ assert_ask_reason_matches() {
 
     local output reason
     output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null) || reason=""
 
     if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1 && \
        echo "$reason" | grep -qE "$pattern"; then
@@ -416,7 +416,7 @@ assert_deny_reason_matches() {
 
     local output reason
     output=$(run_guard "$cmd" "$cwd") || true
-    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null) || reason=""
 
     if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
        echo "$reason" | grep -qE "$pattern"; then
