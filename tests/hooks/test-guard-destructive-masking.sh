@@ -1486,6 +1486,25 @@ c16910_allow "a case pattern without an opening parenthesis keeps the outer here
 c16910_allow "a case pattern with an opening parenthesis keeps the outer heredoc pending" \
     ": <<END \$(case x in
     (x)$c16910_case_body"
+c16910_allow "a brace inside a substitution in a parameter default keeps the outer expansion open" \
+    "label=\${label:-\$(printf %s {})<<missing>>}
+printf ${c16910_sq}%s\n${c16910_sq} \"\$label\" ${c16910_sq}first
+missing
+last${c16910_sq}$c16910_array_tail"
+c16910_allow "a heredoc inside a substitution used as a parameter default is a heredoc" \
+    "message=\${message:-\$(cat <<${c16910_sq}END${c16910_sq}
+The screen is 24\" wide.
+END
+)}
+printf ${c16910_sq}%s\n${c16910_sq} \"\$message\"$c16910_array_tail"
+c16910_allow "a case after then keeps the outer heredoc pending" \
+    ": <<END \$(if true; then case x in
+    x)$c16910_case_body
+fi)"
+c16910_allow "a case after then on its own line keeps the outer heredoc pending" \
+    ": <<END \$(if true; then
+    case x in
+    x)$c16910_case_body"
 
 rm -rf "$C16910_MAIN"
 

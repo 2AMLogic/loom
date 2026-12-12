@@ -5875,6 +5875,13 @@ function case_keyword_before(s, i,   e, p, w, q) {
     q = p
     while (q >= 1 && substr(s, q, 1) ~ /[ \t]/) q--
     if (q < 1 || substr(s, q, 1) ~ /[\n;&|({]/) return w
+    # A reserved word that leaves the next word in command position
+    # (`then case x in`, `else case ...`) also starts a command.
+    e = q
+    while (q >= 1 && substr(s, q, 1) ~ /[a-z]/) q--
+    p = substr(s, q + 1, e - q)
+    if (p ~ /^(then|else|elif|do|if|while|until)$/ &&
+        (q < 1 || substr(s, q, 1) ~ /[ \t\n;&|({]/)) return w
     return ""
 }
 function comment_assignment(word) {
@@ -5979,6 +5986,8 @@ function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
                 outer[depth, "array"] = array_parens
                 outer[depth, "assignment"] = assign_start
                 outer[depth, "redirect"] = redirect_operand
+                outer[depth, "param"] = pdepth
+                pdepth = 0
                 adepth = bdepth = subdepth = array_parens = redirect_operand = 0
                 assign_start = i + 2
                 out = out c nx
@@ -6034,6 +6043,7 @@ function mask_comment(s,   out, n, i, c, nx, prev, mode, SQ, DQ,
                     array_parens = outer[depth, "array"]
                     assign_start = outer[depth, "assignment"]
                     redirect_operand = outer[depth, "redirect"]
+                    pdepth = outer[depth, "param"]
                     depth--
                 } else {
                     if (depth) parens[depth]--
