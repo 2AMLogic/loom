@@ -2224,6 +2224,8 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # In multiline mode, qsplit_redir[k] marks a split inside an unquoted
 # descriptor duplication or clobber redirection. The write scan uses it to
 # carry its directory state across the operand without changing segmentation.
+# With write_scope, escaped separators stay in their word. Other callers
+# retain their conservative segmentation for command matching.
 #
 # `&>` / `&>>` IS A REDIRECTION, NOT A SEPARATOR (#16203). bash reads `cmd &>f`
 # and `cmd &>>f` as ONE simple command with a combined stdout+stderr redirect;
@@ -2244,7 +2246,7 @@ function has_live_subst(str,    i, c, bs, n, C) {
 # target under a cd'd directory.
 # =============================================================================
 _QSPLIT_AWK="$_HASLIVESUBST_AWK"'
-function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run, redir_at, redir_head) {
+function qsplit(s, join_lines_only, multiline_ops, write_scope,   n, i, c, j, qc, ci, inner, SQ, DQ, k, ch, scanfrom, bs, bk, C, run, redir_at, redir_head) {
     SQ = sprintf("%c", 39)   # single quote
     DQ = sprintf("%c", 34)   # double quote
     ob_reset()
@@ -2453,8 +2455,9 @@ function qsplit(s, join_lines_only, multiline_ops,   n, i, c, j, qc, ci, inner, 
             i += 2
             continue
         }
-        if (multiline_ops && c == "\\" && (C[i + 1] == "<" || C[i + 1] == ">")) {
-            i += 2   # an escaped angle is literal, even just before & or |
+        if (c == "\\" && ((multiline_ops && C[i + 1] ~ /[<>]/) ||
+                          (write_scope && C[i + 1] ~ /[;&|]/))) {
+            i += 2   # the escaped byte is literal; the next byte can still end the list
             continue
         }
         if (c == "\\" && i < n && C[i + 1] == "\n") {
@@ -3191,8 +3194,8 @@ function subst_cont_flags(buf, flags,   SQ, DQ, BT, C, n, i, k, c, sp, st, dep, 
 }
 # Keep qsplit output and its operator table intact for the operation scanners.
 # Only the cwd trackers need to distinguish expression operands from commands.
-function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, j, depth, endpos, chars, nch, op) {
-    buf = qsplit(s, 0, 1)
+function cwd_qsplit(s, contseg, testseg, write_scope,   buf, n, a, i, p, words, first, kind, j, depth, endpos, chars, nch, op) {
+    buf = qsplit(s, 0, 1, write_scope)
     nl_cont_flags(buf, contseg)
     subst_cont_flags(buf, contseg)
     if (!index(s, "[[") && !index(s, "((")) return buf
@@ -3256,7 +3259,9 @@ function cwd_qsplit(s, contseg, testseg,   buf, n, a, i, p, words, first, kind, 
             # Only the condition and its own file redirections may occupy
             # this segment. The write scanner still sees every redirect.
             if (substr(p, endpos) ~ /^[ \t]*([0-9]*(>>?|<)[ \t]*[A-Za-z0-9_.$\/+-]+[ \t]*)*$/) {
-                for (j = first; j <= i; j++) testseg[j] = 1
+                # Record where the expression ends. Only earlier splits
+                # belong to the expression; the split after i ends the command.
+                for (j = first; j <= i; j++) testseg[j] = i
             }
             first = 0
         }
@@ -12507,7 +12512,9 @@ function write_boundary(k,   op) {
         sw_depth--
         sw_pending--
     }
-    if (qsplit_nops != n - 1) return
+    # A split inside a quoted word, substitution or expression exposes text
+    # for scanning without ending the enclosing command or list.
+    if (qsplit_nops != n - 1 || contseg[k + 1] || testseg[k] > k) return
     op = qsplit_op[k]
     # The lexer marks redirection punctuation even when it is attached to a
     # command word. The parallel mask excludes arithmetic and test operands.
@@ -12848,7 +12855,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         # python[0-9.]*/perl/ruby/node/nodejs from the "leave visible"
         # bucket, per the header comment on is_interpreter_opener().
         buf = mask_heredoc_bodies_selective(buf, 1)
-        $0 = cwd_qsplit(buf, contseg, testseg)   # quote-aware segmentation (#3755)
+        $0 = cwd_qsplit(buf, contseg, testseg, 1)   # quote-aware segmentation (#3755)
 
         # Whole-BUFFER quote-aware masking (#5157), not per-segment.
         #

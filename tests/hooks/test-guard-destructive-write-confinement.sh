@@ -3048,6 +3048,19 @@ done
 assert_allow "write-confinement (#16942): a prefix and brace in argument position leave background scope unchanged" \
     "cd \"$WT_REPO_LINKED\" && printf '%s' time '{' & wait; mkdir -p ." "$WT_LINKED_DIR"
 
+# Only a separator in the enclosing list can undo its directory change.
+for _operand16942 in 'printf "%s" R\&D' '(( 3 & 1 ))' 'printf "%s" "$((3 & 1))"' \
+    'printf "%s" "$(true & wait)"' 'printf "%s" $(true & wait)' 'printf "%s" "`true & wait`"'; do
+    assert_allow "write-confinement (#16942): operand punctuation preserves foreground cd ($_operand16942)" \
+        "cd \"$WT_LINKED_DIR\" && $_operand16942; mkdir -p ." "$WT_REPO_LINKED"
+done
+assert_deny "write-confinement (#16942): a real background operator can immediately follow an escaped ampersand" \
+    "cd \"$WT_LINKED_DIR\" && printf '%s' R\&& wait; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16942): the ampersand after an arithmetic command backgrounds the enclosing list" \
+    "cd \"$WT_LINKED_DIR\" && (( 3 & 1 )) & wait; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16942): the ampersand after a substitution backgrounds the enclosing list" \
+    "cd \"$WT_LINKED_DIR\" && printf '%s' \"\$(true & wait)\" & wait; mkdir -p ." "$WT_REPO_LINKED"
+
 # --- #12285: literal loop variable under a literal `cd /tmp/<dir>` -----------
 # Ratified by ADR-0016's 2026-12-02 amendment (#15453, operator ruling round
 # 20261201-r23): `wt_write_tmp_cwd_loop_var_safe()` allows a leaf `$var<suffix>`
