@@ -19,6 +19,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-12
 
+- **PR #17395**: feat(pricing): add gpt-6.3-astra rate-card entry
+- **PR #17391**: fix(guard): report scratch dir and OS error on awk temp-file failure
 - **PR #17015**: fix(guard): find pushd/popd past a leading redirect in the write scan
 - **PR #17388**: chore(harness): track latest CLIs — codex 0.177.1→0.177.3
 - **PR #17387**: fix(guard): replace single-char awk regexes with index() and guard jq in dq_deny_names
@@ -27,6 +29,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 - **PR #17371**: fix: skip second-review Judge step on capped or parked held PRs
 - **PR #17384**: session_reconcile: deduplicate account-wide AccountAbsent WARNs across per-repo bindings
 - **PR #17385**: fix(workspace_resync): log routine AttemptSlot and Budget deferrals without per-workspace WARNs
+- **Issue #17392** (closed): pricing: add gpt-6.3-astra rate-card entry ($8/$0.40/$10/$40 per MTok)
+- **Issue #17390** (closed): Loom guard reports a generic awk failure on a host with a full scratch filesystem
 - **Issue #17255** (closed): guard-destructive-generic.sh: cmd_word_index() reads the command word from a bare operator's operand when an attached redirection token ends in one (2>/dev/null< /dev/null pushd MAIN && echo hi > f allows) (worktree confinement)
 - **Issue #16942** (closed): guard-destructive-generic.sh: pushd/popd behind a leading redirection is not tracked by the write-confinement cwd tracker (> /dev/null pushd MAIN && echo hi > f allows) (worktree confinement)
 - **Issue #17386** (closed): [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
