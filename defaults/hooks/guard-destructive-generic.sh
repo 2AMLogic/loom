@@ -2801,6 +2801,14 @@ function cmdword_static(tok,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C) {
     if (in_s || in_d) { CMDW_UNKNOWN = 1; return "" }
     return out
 }
+# Double-quoted literals and simple variables always produce one word.
+function cmdword_quoted_scalar(word) {
+    return word ~ /^"([^"$\\`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*"$/
+}
+# A slash in that word survives expansion, so it must be a path.
+function cmdword_quoted_path(word) {
+    return index(word, "/") && cmdword_quoted_scalar(word)
+}
 function cd_word_class(toks, m, start,   j, w, pre, cls) {
     CDW_IDX = 0
     pre = 0
@@ -2828,9 +2836,7 @@ function cd_word_class(toks, m, start,   j, w, pre, cls) {
         break
     }
     if (j > m) return ""
-    # In a quoted word of literals and simple variables, a slash survives
-    # expansion wherever it occurs. The command word must then be a path.
-    if (index(w, "/") && w ~ /^"([^"$\\`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*"$/) return ""
+    if (cmdword_quoted_path(w)) return ""
     cls = cmdword_static(w)
     if (CMDW_UNKNOWN) return "unknown"
     if (cls != "cd") return ""
@@ -12803,28 +12809,21 @@ function function_commands_known(id,   words, count, k) {
 # Return the command word after builtin/command wrappers. Zero means a
 # word depends on runtime state. Lookup modes and invalid options both run
 # no command, so they return an index past the end of the words.
-function wrapped_verb_index(words, wrapper, count,   arg, value) {
-    arg = 2
-    while (arg <= count) {
-        if (wrapper == "command") {
-            for (; arg <= count; arg++) {
-                value = cmdword_static(words[arg])
-                if (CMDW_UNKNOWN) return 0
-                if (value == "--") { arg++; break }
-                if (value !~ /^-./) break
-                # Only -p (including a cluster of p flags) can precede a
-                # command that executes. -v and -V are lookup modes.
-                if (value !~ /^-p+$/) return count + 1
-            }
-        } else if (cmdword_static(words[arg]) == "--") {
-            arg++
-        }
-        if (arg > count) break
+function wrapped_verb_index(words, wrapper, count,   arg, value, endopts) {
+    for (arg = 2; arg <= count; arg++) {
+        if (cmdword_quoted_path(words[arg])) return arg
         value = cmdword_static(words[arg])
         if (CMDW_UNKNOWN) return 0
+        if (!endopts && value == "--") { endopts = 1; continue }
+        if (!endopts && wrapper == "command" && value ~ /^-./) {
+            # Only -p (including a cluster of p flags) can precede a
+            # command that executes. -v and -V are lookup modes.
+            if (value !~ /^-p+$/) return count + 1
+            continue
+        }
         if (value != "command" && value != "builtin") return arg
         wrapper = value
-        arg++
+        endopts = 0
     }
     return count + 1
 }
@@ -12913,6 +12912,20 @@ function write_option_words(text, words, word_end,   chars, size, pos, start, en
     }
     return count
 }
+# A directory followed by a guaranteed argument makes Bash reject
+# the push before changing either state. Expansion may elide a word, or make
+# the first word a flag or a stack index, so those cases need a fallback.
+function pushd_rejects_extra_operands(words, first, count,   path, value, arg) {
+    path = words[first]
+    value = cmdword_static(path)
+    if (CMDW_UNKNOWN && !(path ~ /^"\// && cmdword_quoted_scalar(path))) return 0
+    if (value ~ /^[-+]/ || path ~ /^~/) return 0
+    for (arg = first + 1; arg <= count; arg++) {
+        cmdword_static(words[arg])
+        if (!CMDW_UNKNOWN || cmdword_quoted_scalar(words[arg])) return 1
+    }
+    return 0
+}
 # Apply a function or option change. A directory-stack builtin is returned
 # to the cwd tracker with its operands from the same simple command.
 function record_write_command(word, text,   verb, changed, value, depth, scope, conditional, words, word_end, count, arg, binding, k, known, moves) {
@@ -12965,12 +12978,21 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
         }
         return ""
     }
+    if (verb == "pushd") {
+        pd_arg = arg <= count ? words[arg] : ""
+        if (arg < count && pd_arg !~ /^-/) {
+            if (pushd_rejects_extra_operands(words, arg, count)) return ""
+            # No directory operand can be selected with certainty.
+            pd_arg = ""
+            pend_unknown = pd_poisoned = 1
+            cwd_change = i
+        }
+    }
     if (verb == "pushd" || verb == "popd") {
         if ((control_condition[control_depth] && !stack_condition_succeeds(k)) || write_case_body[i] > segment_start + stripped + 1) {
             conditional_stack_end = k
             conditional_stack_entry = glued ? glued : i
         }
-        pd_arg = arg <= count ? words[arg] : ""
         if (verb == "popd") pd_form = popd_form(unmask_ws(substr(text, word_end[arg - 1])))
         return verb
     }

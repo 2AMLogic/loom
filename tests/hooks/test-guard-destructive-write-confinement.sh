@@ -2784,9 +2784,8 @@ assert_deny "write-confinement (#12082 control): main-checkout target still deni
 _P16962_MAIN="$WT_REPO_LINKED"
 _P16962_EVIL="$(printf '%s' "$_P16962_MAIN/evil.sh" | sed 's/[][\.*^$+?(){}|/]/\\&/g')"
 _P16962_REL="$(printf '%s' "$_P16962_MAIN/rel.txt" | sed 's/[][\.*^$+?(){}|/]/\\&/g')"
-_P16962_OUT="/tmp/loom-test-$$-16962"
-mkdir -p "$_P16962_OUT"
-printf 'x\n' > "$_P16962_OUT/a.sh"
+_P16962_SOURCE="$TEST_REPO/copy-16962.sh"
+printf 'x\n' > "$_P16962_SOURCE"
 
 # 1. The six pushd spellings, from the worktree cwd: each must deny with the
 #    write target named, i.e. resolved against the main checkout pushd entered.
@@ -2816,20 +2815,20 @@ assert_deny_reason_matches "write-confinement (#16962): CWD=worktree, a double-q
 #    tracker in /tmp, and the popd that brings the shell back to the main
 #    checkout was not seen, so the relative write looked like /tmp/rel.txt.
 assert_deny_reason_matches "write-confinement (#16962): cwd=main, a double-quoted \"popd\" restores the pre-pushd cwd; the relative write after it denies naming its target" \
-    "pushd /tmp >/dev/null; \"popd\" >/dev/null; cp $_P16962_OUT/a.sh rel.txt" \
+    "pushd /tmp >/dev/null; \"popd\" >/dev/null; cp \"$_P16962_SOURCE\" rel.txt" \
     "write to '$_P16962_REL' resolves to the main repository checkout" "$_P16962_MAIN"
 assert_deny_reason_matches "write-confinement (#16962): cwd=main, a backslash-escaped \\popd restores the pre-pushd cwd; the relative write after it denies naming its target" \
-    "pushd /tmp >/dev/null; \\popd >/dev/null; cp $_P16962_OUT/a.sh rel.txt" \
+    "pushd /tmp >/dev/null; \\popd >/dev/null; cp \"$_P16962_SOURCE\" rel.txt" \
     "write to '$_P16962_REL' resolves to the main repository checkout" "$_P16962_MAIN"
 assert_deny_reason_matches "write-confinement (#16962): cwd=main, builtin popd restores the pre-pushd cwd; the relative write after it denies naming its target" \
-    "pushd /tmp >/dev/null; builtin popd >/dev/null; cp $_P16962_OUT/a.sh rel.txt" \
+    "pushd /tmp >/dev/null; builtin popd >/dev/null; cp \"$_P16962_SOURCE\" rel.txt" \
     "write to '$_P16962_REL' resolves to the main repository checkout" "$_P16962_MAIN"
 
 # 3. The controls keep their verdicts.
 assert_deny "write-confinement (#16962 control): CWD=worktree, the bare pushd to the main checkout denies" \
     "pushd \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" "$WT_LINKED_DIR"
 assert_deny "write-confinement (#16962 control): cwd=main, the bare popd restores the pre-pushd cwd" \
-    "pushd /tmp >/dev/null; popd >/dev/null; cp $_P16962_OUT/a.sh rel.txt" "$_P16962_MAIN"
+    "pushd /tmp >/dev/null; popd >/dev/null; cp \"$_P16962_SOURCE\" rel.txt" "$_P16962_MAIN"
 assert_deny "write-confinement (#16962 control): CWD=worktree, a command word the static recognizer cannot resolve fails closed" \
     "p\$X16962ushd \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" "$WT_LINKED_DIR"
 
@@ -2862,7 +2861,22 @@ assert_deny "write-confinement (#16962): CWD=worktree, command -- pushd honours 
     "command -- pushd \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): CWD=worktree, command with an invalid option runs nothing, so cwd is unchanged" \
     "command -x pushd \"$_P16962_MAIN\" 2>/dev/null; echo hi > f.sh" "$WT_LINKED_DIR"
-rm -rf "$_P16962_OUT"
+
+# A rejected directory push leaves both the cwd and saved entries alone.
+assert_allow "write-confinement (#16962): a wrapped pushd with two operands keeps the worktree cwd" \
+    "command pushd \"$_P16962_MAIN\" 'extra folder' 2>/dev/null; echo hi > local.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): a rejected pushd leaves the previous stack entry for popd" \
+    "pushd \"$_P16962_MAIN\" >/dev/null; builtin 'pushd' \"$WT_LINKED_DIR/src\" 2>/dev/null \"\$extra\"; popd >/dev/null; echo hi > local.txt" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16962): a pushd with an optional extra operand leaves cwd uncertain" \
+    "command pushd \"$_P16962_MAIN\" \$extra 2>/dev/null; echo hi > local.txt" 'repo#600' "$WT_LINKED_DIR"
+
+# The slash in the quoted command path rules out a shell builtin.
+assert_allow "write-confinement (#16962): a wrapped quoted executable path with expansion preserves the cwd" \
+    "tool=true; command \"/usr/bin/\$tool\"; echo hi > local.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): a wrapped quoted executable path after options preserves the directory stack" \
+    "pushd \"$_P16962_MAIN\" >/dev/null; tool=true; builtin command '-p' -- \"/usr/bin/\${tool}\"; popd >/dev/null; echo hi > local.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16962): an unresolved wrapped command name keeps cwd uncertain" \
+    'command "$tool"; echo hi > local.txt' "$WT_LINKED_DIR"
 
 # The shared command scan composes #16942 redirections with #16962 wrappers.
 assert_allow "write-confinement (#16962, #16942): a redirected, wrapped pushd enters the worktree and wrapped popd -n keeps that cwd" \
