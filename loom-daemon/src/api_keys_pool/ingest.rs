@@ -90,6 +90,7 @@
 
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -108,6 +109,8 @@ pub struct LaunchRecord {
     pub runtime: Option<String>,
     /// Stable identity for replay of an unproxied launch's provider events.
     pub launch_id: Option<String>,
+    /// Registration selected for the request. Name-only legacy logs belong to generation zero.
+    pub generation: uuid::Uuid,
     /// The proxy observes each upstream request for this launch.
     pub credential_proxied: bool,
     /// `credentialSource`: `pool`, `env`, `gateway` (#9473) or `none`.
@@ -253,6 +256,10 @@ fn credential_fields(body: &str) -> Option<LaunchRecord> {
     Some(LaunchRecord {
         runtime: string("runtime"),
         launch_id: string("launchId"),
+        generation: match value.get("credentialGeneration") {
+            None => uuid::Uuid::nil(),
+            Some(id) => uuid::Uuid::parse_str(id.as_str()?).ok()?,
+        },
         credential_proxied: value["credentialProxied"].as_bool().unwrap_or(false),
         credential_source: string("credentialSource").unwrap_or_default(),
         provider: string("credentialProvider"),
@@ -345,7 +352,7 @@ pub fn ingest_launch_log_since(
         anchor,
         exit_code,
         evidence_at,
-        None,
+        &[],
     )
 }
 
@@ -357,7 +364,7 @@ pub(crate) fn ingest_launch_region(
     dispatch: &str,
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
-    pending: Option<&ZaiLiveEvidence>,
+    pending: &[Arc<ZaiLiveEvidence>],
 ) -> Option<LaunchFeedback> {
     ingest_with_site(region, dispatch, exit_code, evidence_at, pending, |record| {
         record.site(workspace)
@@ -372,7 +379,7 @@ pub fn ingest_launch_log_in(
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
-    ingest_with_site(region_after(contents, anchor)?, anchor, exit_code, evidence_at, None, |_| {
+    ingest_with_site(region_after(contents, anchor)?, anchor, exit_code, evidence_at, &[], |_| {
         Ok(site.clone())
     })
 }
@@ -382,7 +389,7 @@ fn ingest_with_site(
     dispatch: &str,
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
-    pending: Option<&ZaiLiveEvidence>,
+    pending: &[Arc<ZaiLiveEvidence>],
     resolve: impl FnOnce(&LaunchRecord) -> Result<super::fleet::Site, String>,
 ) -> Option<LaunchFeedback> {
     let (record, body, output) = pool_launch(region)?;
@@ -409,6 +416,7 @@ fn ingest_with_site(
         // The final diagnosis determines the feedback. Each distinct
         // provider response contributes its own evidence to the key.
         let result = resolve(&record).and_then(|site| {
+            bad_marks::check_zai_registration(&site.root, account, record.generation)?;
             if !record.credential_proxied
                 && proxy_at.is_none()
                 && !output
@@ -425,11 +433,15 @@ fn ingest_with_site(
                 );
                 let launch =
                     zai_launch_id(&record, body, dispatch, || first_zai_event(&record, output));
-                if let Some(pending) = pending.filter(|pending| pending.launch == launch) {
-                    // An exit can race a live write or arrive before its retry.
-                    // Apply the observed prefix before replaying the final log.
-                    parsed.events.splice(..0, pending.events.iter().cloned());
-                }
+                // An exit can race a live write. Replay every observed batch
+                // in poll order before the final scan fills in missing outcomes.
+                parsed.events.splice(
+                    ..0,
+                    pending
+                        .iter()
+                        .filter(|batch| batch.launch == launch && batch.record == record)
+                        .flat_map(|batch| batch.events.iter().cloned()),
+                );
                 persist_zai_events(&site, &record, &launch, &mut parsed.events, false)?;
             }
             if classification.is_some_and(|c| c.marks_bad()) {
@@ -521,14 +533,27 @@ fn persist_zai_events(
         }
     }
     let writes = if live {
-        let Some(writes) =
-            bad_marks::try_observe_zai_launch(root, name, class.as_deref(), launch, events)?
+        let Some(writes) = bad_marks::try_observe_zai_launch(
+            root,
+            name,
+            record.generation,
+            class.as_deref(),
+            launch,
+            events,
+        )?
         else {
             return Ok(None);
         };
         writes
     } else {
-        bad_marks::observe_zai_launch(root, name, class.as_deref(), launch, events)?
+        bad_marks::observe_zai_launch(
+            root,
+            name,
+            record.generation,
+            class.as_deref(),
+            launch,
+            events,
+        )?
     };
     for (kind, result) in &writes {
         if let bad_marks::MarkWrite::Written(mark) = result {
@@ -780,9 +805,8 @@ impl OpenCodeTurns {
     }
 }
 
-/// Native event timestamps are epoch milliseconds. Plain stderr and older
-/// records use the caller's evidence time (the live watcher's when supplied).
-fn response_time_ms(line: &str, runtime: Option<&str>, observed_ms: u64) -> u64 {
+/// Native event timestamps are epoch milliseconds.
+fn native_response_ms(line: &str, runtime: Option<&str>) -> Option<u64> {
     let timestamp = serde_json::from_str::<Value>(line)
         .ok()
         .and_then(|event| match runtime {
@@ -790,9 +814,7 @@ fn response_time_ms(line: &str, runtime: Option<&str>, observed_ms: u64) -> u64 
             Some("pi") => event["message"]["timestamp"].as_u64(),
             _ => None,
         });
-    timestamp
-        .filter(|&t| t > 0 && t <= bad_marks::epoch_now_ms())
-        .unwrap_or(observed_ms)
+    timestamp.filter(|&t| t > 0 && t <= bad_marks::epoch_now_ms())
 }
 
 #[derive(Default)]
@@ -812,6 +834,9 @@ fn zai_log_events(
 ) -> ZaiLogEvents {
     use bad_marks::ZaiObservation;
     let mut parsed = ZaiLogEvents::default();
+    // Undated observations between native timestamps must stay in that
+    // interval. Remember the dated positions as the records are decoded.
+    let mut anchors = Vec::new();
     let live = observation == RefusalObservation::LiveExhaustion;
     let mut lines = zai_log_records(output)
         .filter(|record| !is_sse_line(&record.text))
@@ -829,7 +854,15 @@ fn zai_log_events(
         let index = record.index;
         let line = &record.text;
         parsed.tail = None;
-        let at_ms = || response_time_ms(line, runtime, observed_ms);
+        let position = parsed.events.len();
+        let mut at_ms = || {
+            if let Some(native) = native_response_ms(line, runtime) {
+                anchors.push((position, native));
+                native
+            } else {
+                observed_ms
+            }
+        };
         if success {
             parsed.events.push((
                 index + 1,
@@ -909,6 +942,24 @@ fn zai_log_events(
             _ => continue,
         };
         parsed.events.push((index + 1, event));
+    }
+    let mut start = 0;
+    let mut lower = 0;
+    for (end, upper) in anchors
+        .into_iter()
+        .chain(std::iter::once((parsed.events.len(), u64::MAX)))
+    {
+        let estimate = observed_ms.max(lower).min(upper);
+        for (_, event) in &mut parsed.events[start..end] {
+            match event {
+                ZaiObservation::LogSeen { at_ms }
+                | ZaiObservation::LogSuccess { at_ms, .. }
+                | ZaiObservation::LogResponse { at_ms, .. } => *at_ms = estimate,
+                ZaiObservation::Response(_) => unreachable!("only launch events are parsed"),
+            }
+        }
+        lower = upper;
+        start = end + 1;
     }
     parsed
 }

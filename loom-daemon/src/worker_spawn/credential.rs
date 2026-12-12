@@ -74,6 +74,7 @@ pub struct Resolved {
     pub provider: Option<String>,
     /// Account **name** — never key material. Safe to log.
     pub account: Option<String>,
+    pub(super) generation: uuid::Uuid,
     /// The pool the account was selected from, when the pool decided: what
     /// the egress proxy later marks, releases or publishes about (#16597).
     site: Option<api_keys_pool::fleet::Site>,
@@ -114,6 +115,7 @@ impl Resolved {
             source: Source::Gateway,
             provider: None,
             account: None,
+            generation: uuid::Uuid::nil(),
             site: None,
             injected: vec![(target, value)],
         }
@@ -182,6 +184,7 @@ pub fn resolve(root: &std::path::Path, selection: &Selection) -> Result<Resolved
         },
         provider: None,
         account: None,
+        generation: uuid::Uuid::nil(),
         site: None,
         injected,
     };
@@ -243,6 +246,7 @@ pub fn resolve(root: &std::path::Path, selection: &Selection) -> Result<Resolved
         source: Source::Pool,
         provider: Some(selected.provider),
         account: Some(selected.name),
+        generation: selected.generation,
         site: Some(selected.site),
         injected,
     })
@@ -335,6 +339,7 @@ pub(super) fn tier3_launch_record(
         "billing": "not-measured",
     });
     if selected.provider == "zai" {
+        launch["credentialGeneration"] = selected.generation.to_string().into();
         launch["launchId"] = uuid::Uuid::new_v4().to_string().into();
     }
     launch.to_string()
@@ -587,6 +592,7 @@ mod tests {
         let selected = |link: Link| api_keys_pool::select::SelectedApiKey {
             provider: "gemini".into(),
             name: "alpha".into(),
+            generation: uuid::Uuid::nil(),
             credential: api_keys_pool::registry::Credential {
                 env_name: "GEMINI_API_KEY".into(),
                 value: "secret-value".into(),

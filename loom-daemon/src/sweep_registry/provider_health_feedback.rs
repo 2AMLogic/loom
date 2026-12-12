@@ -24,6 +24,7 @@
 //! `tokens_pool::record_terminal_for_model_with_reset`, and the sole producers
 //! for #8058 Phase 2's class-scoped `class_cooldowns` marks.
 
+use std::collections::VecDeque;
 use std::io::Read;
 
 use super::*;
@@ -35,8 +36,8 @@ use crate::tokens_pool::codex_reset::exhaustion_reset_horizon_in;
 struct InRunWatch {
     watch: crate::api_keys_pool::live_watch::LiveWatch,
     marks: Vec<crate::api_keys_pool::BadMark>,
-    /// Retry a failed write before consuming another log batch.
-    pending: Option<Arc<ZaiLiveEvidence>>,
+    /// Uncommitted observations, in poll order with their original times.
+    pending: VecDeque<Arc<ZaiLiveEvidence>>,
     /// Non-Z.ai holds use this instant again at exit.
     evidence_at: Option<u64>,
 }
@@ -250,7 +251,7 @@ impl SweepRegistry {
         // anchors its horizon on the watcher's instant, so re-reading the
         // same evidence resolves the deadline already written instead of
         // `exit time + window` (which would extend the hold and re-count).
-        let live = forget_in_run_watch(sweep_id);
+        let mut live = forget_in_run_watch(sweep_id);
         let Ok(mut log) = std::fs::File::open(log_path) else {
             return;
         };
@@ -268,7 +269,8 @@ impl SweepRegistry {
             &anchor,
             exit_code,
             live.as_ref().and_then(|live| live.evidence_at),
-            live.as_ref().and_then(|live| live.pending.as_deref()),
+            live.as_mut()
+                .map_or(&[][..], |live| live.pending.make_contiguous()),
         ) else {
             return;
         };
@@ -355,22 +357,18 @@ impl SweepRegistry {
                         "sweep_id={sweep_id}"
                     )),
                     marks: Vec::new(),
-                    pending: None,
+                    pending: VecDeque::new(),
                     evidence_at: None,
                 });
-            let observation = if entry.pending.is_none() {
-                let observation = entry.watch.poll(&info.log_path);
-                entry.pending = entry.watch.take_zai_evidence().map(Arc::new);
-                observation
-            } else {
-                None
-            };
-            (observation, entry.pending.clone())
+            let observation = entry.watch.poll(&info.log_path);
+            if let Some(batch) = entry.watch.take_zai_evidence() {
+                entry.pending.push_back(Arc::new(batch));
+            }
+            (observation, entry.pending.front().cloned())
         };
-        if pending.is_some() {
+        let Some(decided) = observation else {
             return pending;
-        }
-        let decided = observation?;
+        };
         let evidence_at = crate::api_keys_pool::bad_marks::epoch_now();
         let feedback = ingest::apply_mark_at(
             &self.config.workspace_root,
@@ -381,7 +379,7 @@ impl SweepRegistry {
             evidence_at,
         );
         finish_in_run_feedback(sweep_id, feedback, Some(evidence_at), None);
-        None
+        pending
     }
 
     pub(in crate::sweep_registry) fn persist_in_run_zai(
@@ -389,13 +387,17 @@ impl SweepRegistry {
         sweep_id: &SweepId,
         pending: &Arc<ZaiLiveEvidence>,
     ) {
-        match pending.try_persist(workspace) {
-            Ok(Some(feedback)) => finish_in_run_feedback(sweep_id, feedback, None, Some(pending)),
-            Ok(None) => {} // The next poll retries with the same observation times.
-            Err(error) => {
-                log::warn!(
-                    "sweep_registry: {sweep_id} (in-run) could not record Z.ai responses: {error}"
-                );
+        let mut next = Some(Arc::clone(pending));
+        while let Some(batch) = next {
+            match batch.try_persist(workspace) {
+                Ok(Some(feedback)) => {
+                    next = finish_in_run_feedback(sweep_id, feedback, None, Some(&batch));
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    log::warn!("sweep_registry: {sweep_id} (in-run) could not record Z.ai responses: {error}");
+                    break;
+                }
             }
         }
     }
@@ -423,7 +425,7 @@ fn finish_in_run_feedback(
     feedback: impl IntoIterator<Item = ingest::LaunchFeedback>,
     evidence_at: Option<u64>,
     pending: Option<&Arc<ZaiLiveEvidence>>,
-) {
+) -> Option<Arc<ZaiLiveEvidence>> {
     let mut watches = IN_RUN_WATCHES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -438,17 +440,18 @@ fn finish_in_run_feedback(
             entry.marks.push(mark);
         }
     }
-    if let Some(entry) = entry {
+    let entry = entry?;
+    if evidence_at.is_some() {
         entry.evidence_at = evidence_at;
-        if pending.is_some_and(|batch| {
-            entry
-                .pending
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, batch))
-        }) {
-            entry.pending = None;
-        }
     }
+    if pending
+        .zip(entry.pending.front())
+        .is_some_and(|(sent, front)| Arc::ptr_eq(sent, front))
+    {
+        entry.pending.pop_front();
+        return entry.pending.front().cloned();
+    }
+    None
 }
 
 #[cfg(test)]

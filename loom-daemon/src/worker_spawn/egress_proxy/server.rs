@@ -585,11 +585,13 @@ async fn queue_zai_success(record: &Record, model: &str, at_ms: u64) {
     let site = site.clone();
     let account = account.to_owned();
     let model = model.to_owned();
+    let generation = record.pool_generation;
     let (queued, ready) = tokio::sync::oneshot::channel();
     tokio::task::spawn_blocking(move || {
         if let Err(error) = bad_marks::observe_zai(
             &site.root,
             &account,
+            generation,
             Some(&model),
             bad_marks::ZaiResponse::Success { at_ms },
             || {
@@ -812,6 +814,7 @@ async fn bad_mark_at_proxy(
             bad_marks::observe_zai(
                 &site.root,
                 &account,
+                record.pool_generation,
                 model_class.as_deref(),
                 response,
                 || {
@@ -877,7 +880,14 @@ async fn recover_at_proxy(record: Record, model: String, observed_at: u64) {
     let launch_id = record.launch_id.clone();
     let (marked, key) = (provider.clone(), account.clone());
     let outcome = tokio::task::spawn_blocking(move || {
-        fleet::recovered(&site, &marked, &key, Some(&model), observed_at)
+        fleet::recovered_for_registration(
+            &site,
+            &marked,
+            &key,
+            Some(&model),
+            observed_at,
+            (marked == "zai").then_some(record.pool_generation),
+        )
     })
     .await;
     match outcome {

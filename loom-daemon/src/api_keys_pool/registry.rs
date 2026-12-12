@@ -147,14 +147,19 @@ fn account_path(root: &Path, provider: &str, name: &str) -> PathBuf {
     provider_dir(root, provider).join(format!("{name}.{ACCOUNT_FILE_EXT}"))
 }
 
+const REPLACING: &str = "# loom:account-replacement-pending\n";
 const RETIRING: &str = "# loom:account-retirement-pending\n";
 
 pub(super) fn is_retiring(path: &Path) -> Result<bool, String> {
     let read = || -> std::io::Result<bool> {
         let metadata = fs::metadata(path)?;
-        Ok(metadata.is_file()
-            && metadata.len() == RETIRING.len() as u64
-            && fs::read(path)? == RETIRING.as_bytes())
+        if !metadata.is_file()
+            || ![RETIRING.len() as u64, REPLACING.len() as u64].contains(&metadata.len())
+        {
+            return Ok(false);
+        }
+        let body = fs::read(path)?;
+        Ok(body == RETIRING.as_bytes() || body == REPLACING.as_bytes())
     };
     match read() {
         Ok(retiring) => Ok(retiring),
@@ -163,10 +168,36 @@ pub(super) fn is_retiring(path: &Path) -> Result<bool, String> {
     }
 }
 
+// A registration predating rotation is generation zero. The random, nonsecret
+// identifier survives removal so a name-only legacy launch can never claim the
+// replacement. Both retirement and replacement hold the store and account locks.
+fn generation_path(root: &Path, name: &str) -> PathBuf {
+    provider_dir(root, "zai")
+        .join(".bad_accounts.backoff.success")
+        .join(format!("{name}.generation"))
+}
+
+pub(crate) fn zai_generation(root: &Path, name: &str) -> Result<uuid::Uuid, String> {
+    validate_account(name)?;
+    match fs::read_to_string(generation_path(root, name)) {
+        Ok(text) => uuid::Uuid::parse_str(&text)
+            .map_err(|_| format!("invalid registration generation for zai/{name}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(uuid::Uuid::nil()),
+        Err(e) => Err(format!("cannot read registration generation for zai/{name}: {e}")),
+    }
+}
+
+fn advance_generation(root: &Path, name: &str) -> Result<(), String> {
+    write_secret(&generation_path(root, name), &uuid::Uuid::new_v4().to_string())
+}
+
 /// Parse an account file body into its single `KEY=value` assignment.
 ///
 /// Errors are shape descriptions only — the body is never echoed.
 fn parse_entry(body: &str) -> Result<Credential, String> {
+    if body == REPLACING {
+        return Err("account replacement pending; retry add --force or sync".into());
+    }
     if body == RETIRING {
         return Err("account retirement pending; retry removal".into());
     }
@@ -432,6 +463,25 @@ pub fn read_credential(root: &Path, provider: &str, name: &str) -> Result<Creden
     parse_entry(&body).map_err(|e| format!("account {provider}/{name}: {e}"))
 }
 
+/// Read the key and registration together without taking a writer lock.
+pub(super) fn read_for_launch(
+    root: &Path,
+    provider: &str,
+    name: &str,
+) -> Result<(Credential, uuid::Uuid), String> {
+    if provider != "zai" {
+        return Ok((read_credential(root, provider, name)?, uuid::Uuid::nil()));
+    }
+    // Writers withhold the old key before advancing the generation and
+    // publish the replacement afterwards. Matching reads bracket one key.
+    let before = zai_generation(root, name)?;
+    let key = read_credential(root, provider, name)?;
+    if zai_generation(root, name)? != before {
+        return Err(format!("registration changed during selection of zai/{name}; retry"));
+    }
+    Ok((key, before))
+}
+
 /// Register a new account. `secret` is written to a `0600` file and is never
 /// returned, logged, or placed on a command line.
 ///
@@ -463,23 +513,40 @@ pub fn add(
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     restrict_dir(&dir);
     let path = account_path(root, provider, name);
-    let zai_lock = if provider == "zai" {
-        let lock = bad_marks::lock_zai_account(root, name)?;
-        if is_retiring(&path)? {
-            return Err(format!("retirement of {provider}/{name} is incomplete; retry removal"));
+    {
+        let _locks = (provider == "zai")
+            .then(|| bad_marks::lock_zai_retirement(root, name))
+            .transpose()?;
+        if path.try_exists().map_err(|e| e.to_string())? {
+            if !force {
+                return Err(format!(
+                    "account {provider}/{name} already exists at {}; pass --force to replace it",
+                    path.display()
+                ));
+            }
+            if provider == "zai" {
+                let old = fs::read(&path)
+                    .map_err(|e| format!("cannot read account {provider}/{name}: {e}"))?;
+                if old == RETIRING.as_bytes() {
+                    return Err(format!(
+                        "retirement of {provider}/{name} is incomplete; retry removal"
+                    ));
+                }
+                if !std::str::from_utf8(&old)
+                    .ok()
+                    .and_then(|body| parse_entry(body).ok())
+                    .is_some_and(|key| key.value == secret)
+                {
+                    // An interrupted replacement stays unselectable. Retrying
+                    // --force (also used by sync) finishes the same cleanup.
+                    write_secret(&path, REPLACING)?;
+                    bad_marks::forget_zai_credential(root, name)?;
+                    advance_generation(root, name)?;
+                }
+            }
         }
-        Some(lock)
-    } else {
-        None
-    };
-    if path.exists() && !force {
-        return Err(format!(
-            "account {provider}/{name} already exists at {}; pass --force to replace it",
-            path.display()
-        ));
+        write_secret(&path, &format!("{env_name}={secret}\n"))?;
     }
-    write_secret(&path, &format!("{env_name}={secret}\n"))?;
-    drop(zai_lock);
     Ok(describe(root, provider, &path, &limits::ConfiguredLimits::EMPTY))
 }
 
@@ -584,6 +651,7 @@ fn remove_zai(root: &Path, name: &str, account: &Path) -> Result<(), String> {
         write_secret(account, RETIRING)?;
     }
     bad_marks::forget_locked(root, "zai", name)?;
+    advance_generation(root, name)?;
     forget_settings(root, "zai", name);
     fs::remove_file(account).map_err(|e| format!("cannot remove {}: {e}", account.display()))
 }

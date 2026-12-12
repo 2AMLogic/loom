@@ -78,8 +78,8 @@ use crate::tokens_pool::{rng::Rng, rotation::next_rotation_index};
 use super::inflight::{self, Lease};
 use super::paths::{provider_dir, resolve_provider_root, resolve_provider_root_in, PoolReadError};
 use super::registry::{
-    list_provider_for_class, provider_is_pooled, read_credential, ApiKeyAccount, Credential,
-    Ineligible, ALLOWLIST_FILE,
+    list_provider_for_class, provider_is_pooled, ApiKeyAccount, Credential, Ineligible,
+    ALLOWLIST_FILE,
 };
 
 /// Exit code when no account is available (sysexits.h `EX_CONFIG`), identical
@@ -93,6 +93,7 @@ pub struct SelectedApiKey {
     /// a journal, or a log line.
     pub name: String,
     pub credential: Credential,
+    pub(crate) generation: uuid::Uuid,
     pub path: PathBuf,
     /// The pool the account was selected from, with its workspace and fleet
     /// link (#16597): what a later mark, release or publication about this
@@ -291,8 +292,10 @@ pub fn select_api_key_in(
     let index = next_rotation_index(&dir, candidates.len(), rng);
     let chosen = candidates[index.min(candidates.len() - 1)];
 
-    let credential = read_credential(root, provider, &chosen.name)
-        .map_err(|e| EmptyApiKeyPoolError(format!("selected account became unreadable: {e}")))?;
+    let (credential, generation) = super::registry::read_for_launch(root, provider, &chosen.name)
+        .map_err(|e| {
+        EmptyApiKeyPoolError(format!("selected account became unreadable: {e}"))
+    })?;
     // Re-check against `expected_env` on the value just read, not only on the
     // earlier `describe` pass (issue #8450 item 7): narrows the window against
     // a concurrent `add --force --env-var OTHER` that changes the account's
@@ -316,6 +319,7 @@ pub fn select_api_key_in(
         provider: provider.to_string(),
         name: chosen.name.clone(),
         credential,
+        generation,
         path: chosen.path.clone(),
         site: site.clone(),
         lease,
@@ -343,7 +347,7 @@ fn hold_for_fleet(
     }
     // A releases file that cannot be read frees nothing: every fleet failure
     // then holds, which is the direction that only ever withholds.
-    let releases = match super::bad_marks::read_releases(&site.root, provider) {
+    let mut releases = match super::bad_marks::read_releases(&site.root, provider) {
         Ok(releases) => releases,
         Err(error) => {
             log::warn!(
@@ -355,6 +359,14 @@ fn hold_for_fleet(
     };
     let now = super::bad_marks::epoch_now();
     for account in accounts.iter_mut().filter(|a| a.selectable()) {
+        if provider == "zai" {
+            // A local success can reach selection before the proxy finishes
+            // installing or announcing its recovery to the captain.
+            releases.extend(
+                super::bad_marks::published_zai_releases(&site.root, &account.name)
+                    .unwrap_or_default(),
+            );
+        }
         let Some(hold) = snapshot.hold(provider, &account.name, model_class, now, &releases) else {
             continue;
         };

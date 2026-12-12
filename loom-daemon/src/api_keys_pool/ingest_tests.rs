@@ -1219,6 +1219,7 @@ fn zai_proxied_success_migrates_the_combined_store_for_a_rollback_reader() {
     bad_marks::observe_zai(
         &root,
         "alpha",
+        uuid::Uuid::nil(),
         None,
         bad_marks::ZaiResponse::Success { at_ms: T0 * 1000 },
         || {},
@@ -1283,6 +1284,78 @@ fn zai_migrates_legacy_refusal_times_before_applying_a_delayed_success() {
     }
 }
 
+fn launch_with_generation(log: &str, generation: uuid::Uuid) -> String {
+    let (header, output) = log.split_once('\n').unwrap();
+    let mut record: Value =
+        serde_json::from_str(header.strip_prefix(LAUNCH_RECORD_PREFIX).unwrap()).unwrap();
+    record["credentialGeneration"] = generation.to_string().into();
+    format!("{LAUNCH_RECORD_PREFIX}{record}\n{output}")
+}
+
+#[cfg(unix)]
+#[test]
+fn zai_rotation_isolates_history_and_replayed_launches_for_each_replacement_path() {
+    use crate::api_keys_pool::sync::{sync, SyncOptions};
+
+    let clock = bad_marks::test_clock::pin(T0);
+    for method in ["force", "sync", "remove-add"] {
+        clock.set(T0);
+        let tmp = zai_workspace();
+        let root = pool_root(tmp.path());
+        let refused = |log: &str| {
+            ingest_launch_log(tmp.path(), log, "", Some(1))
+                .unwrap()
+                .mark
+        };
+        let old =
+            zai_launch("old-hold", "opencode", "HTTP/1.1 429 Too Many Requests\nRetry-After: 1800");
+        assert_eq!(refused(&old).unwrap().resets_at, Some(T0 + 1800));
+        for i in 0..6 {
+            clock.set(T0 + 1801 + 901 * i);
+            refused(&zai_launch(&format!("old-{i}"), "opencode", "Error: rate limit reached"))
+                .unwrap();
+        }
+        match method {
+            "force" => {
+                registry::add(&root, "zai", "alpha", "TEST_KEY", "fake-new-key", true).unwrap();
+            }
+            "sync" => {
+                let file = tmp.path().join("source");
+                std::fs::write(&file, "zai/alpha\tTEST_KEY=fake-new-key\n").unwrap();
+                let source = format!("cmd:cat '{}'", file.display());
+                let outcome = sync(&SyncOptions {
+                    root: &root,
+                    source: &source,
+                    dry_run: false,
+                    prune: false,
+                })
+                .unwrap();
+                assert_eq!(outcome.plan.updated, ["zai/alpha"]);
+            }
+            _ => {
+                registry::remove(&root, "zai", "alpha").unwrap();
+                registry::add(&root, "zai", "alpha", "TEST_KEY", "fake-new-key", false).unwrap();
+            }
+        }
+        let key =
+            select::select_api_key_for(tmp.path(), "zai", Some("TEST_KEY"), None, None).unwrap();
+        assert!(!key.generation.is_nil());
+        assert!(refused(&old).is_none(), "{method} accepted a retired launch");
+        let current = launch_with_generation(
+            &zai_launch("new", "opencode", "Error: rate limit reached"),
+            key.generation,
+        );
+        let mark = refused(&current).unwrap();
+        assert!(
+            (24..=36).contains(&(mark.resets_at.unwrap() - bad_marks::epoch_now())),
+            "{method}: {mark:?}"
+        );
+        registry::add(&root, "zai", "alpha", "TEST_KEY", "fake-new-key", true).unwrap();
+        assert_eq!(registry::zai_generation(&root, "alpha").unwrap(), key.generation);
+        assert_eq!(refused(&current), Some(mark));
+    }
+}
+
 #[test]
 fn zai_replacement_key_inherits_neither_legacy_streak_nor_cursor() {
     let _clock = bad_marks::test_clock::pin(T0);
@@ -1297,7 +1370,13 @@ fn zai_replacement_key_inherits_neither_legacy_streak_nor_cursor() {
     std::fs::write(dir.join(bad_marks::BAD_MARKS_FILE), old.to_string()).unwrap();
     registry::remove(&root, "zai", "alpha").unwrap();
     registry::add(&root, "zai", "alpha", "TEST_KEY", "fake-replacement", false).unwrap();
-    let refusal = zai_launch("old-run", "opencode", "Error: rate limit reached");
+    let legacy = zai_launch("old-run", "opencode", "Error: rate limit reached");
+    assert!(ingest_launch_log_since(tmp.path(), &legacy, "", Some(1), Some(T0))
+        .unwrap()
+        .mark
+        .is_none());
+    let generation = registry::zai_generation(&root, "alpha").unwrap();
+    let refusal = launch_with_generation(&legacy, generation);
     let mark = ingest_launch_log_since(tmp.path(), &refusal, "", Some(1), Some(T0))
         .unwrap()
         .mark
@@ -1319,6 +1398,7 @@ fn zai_delayed_refusals_retain_the_intervening_healthy_proxy_success() {
         bad_marks::observe_zai(
             &root,
             "alpha",
+            uuid::Uuid::nil(),
             Some("glm-5.1"),
             bad_marks::ZaiResponse::Success { at_ms: t * 1000 },
             || {},
@@ -2093,6 +2173,7 @@ fn zai_healthy_proxy_success_preserves_late_launch_hold_for_its_model() {
     bad_marks::observe_zai(
         &root,
         "alpha",
+        uuid::Uuid::nil(),
         Some("glm-5.1"),
         bad_marks::ZaiResponse::Success { at_ms: T0 * 1000 },
         || {},
@@ -2125,6 +2206,7 @@ fn zai_healthy_proxy_success_resets_streak_with_earlier_launch_history() {
     bad_marks::observe_zai(
         &root,
         "alpha",
+        uuid::Uuid::nil(),
         Some("glm-5.1"),
         bad_marks::ZaiResponse::Success { at_ms: T0 * 1000 },
         || {},
@@ -2139,6 +2221,7 @@ fn zai_healthy_proxy_success_resets_streak_with_earlier_launch_history() {
     let next = bad_marks::observe_zai(
         &root,
         "alpha",
+        uuid::Uuid::nil(),
         Some("glm-5.1"),
         bad_marks::ZaiResponse::Refusal {
             at_ms: T0 * 1000 + 1,
@@ -2150,6 +2233,45 @@ fn zai_healthy_proxy_success_resets_streak_with_earlier_launch_history() {
         panic!("expected one written mark, got {next:?}");
     };
     assert!((T0 + 24..=T0 + 36).contains(&mark.resets_at.unwrap()), "{mark:?}");
+}
+
+#[test]
+fn zai_exit_preserves_a_plain_refusal_before_a_timestamped_success() {
+    let clock = bad_marks::test_clock::pin(T0 + 70);
+    let success = serde_json::json!({"type":"text","timestamp":(T0+45)*1000+500,
+        "part":{"text":"OK","messageID":"one"}});
+    let refusals = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1800\r\n\r\n\
+                    HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n";
+    for prior_scan in [false, true] {
+        let tmp = zai_workspace();
+        clock.set(T0 + 70);
+        if prior_scan {
+            let prefix = zai_launch("mixed", "opencode", refusals);
+            let mark = ingest_launch_log(tmp.path(), &prefix, "", Some(1))
+                .unwrap()
+                .mark
+                .unwrap();
+            assert_eq!(mark.resets_at, Some(T0 + 70 + 1800));
+        }
+        let contents = zai_launch(
+            "mixed",
+            "opencode",
+            &format!("{refusals}{success}\nError: connection reset"),
+        );
+        for _ in 0..2 {
+            let _ = ingest_launch_log(tmp.path(), &contents, "", Some(1));
+            assert!(bad_marks::active_mark(&pool_root(tmp.path()), "zai", "alpha", T0 + 70)
+                .unwrap()
+                .is_none());
+        }
+        clock.set(T0 + 150);
+        let next = zai_launch("next", "opencode", "Error: rate limit reached");
+        let mark = ingest_launch_log(tmp.path(), &next, "", Some(1))
+            .unwrap()
+            .mark
+            .unwrap();
+        assert!((24..=36).contains(&(mark.resets_at.unwrap() - (T0 + 150))), "{mark:?}");
+    }
 }
 
 #[test]

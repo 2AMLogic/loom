@@ -309,8 +309,8 @@ fn lock_path(root: &Path, provider: &str) -> PathBuf {
 
 mod backoff;
 pub(crate) use backoff::{
-    observe_zai, observe_zai_launch, try_observe_zai_launch, RefusalObservation, ZaiObservation,
-    ZaiResponse,
+    observe_zai, observe_zai_launch, published_zai_releases, try_observe_zai_launch,
+    RefusalObservation, ZaiObservation, ZaiResponse,
 };
 
 fn releases_path(root: &Path, provider: &str) -> PathBuf {
@@ -753,6 +753,29 @@ fn is_registered(root: &Path, provider: &str, name: &str) -> Result<bool, String
     }
 }
 
+fn current_zai_registration(
+    root: &Path,
+    name: &str,
+    generation: uuid::Uuid,
+) -> Result<bool, String> {
+    validate_account(name)?;
+    Ok(is_registered(root, "zai", name)?
+        && super::registry::zai_generation(root, name)? == generation)
+}
+
+/// Check under the store or account lock before attributing a response.
+pub(crate) fn check_zai_registration(
+    root: &Path,
+    name: &str,
+    generation: uuid::Uuid,
+) -> Result<(), String> {
+    if current_zai_registration(root, name, generation)? {
+        Ok(())
+    } else {
+        Err(format!("no such account zai/{name} at the selected registration"))
+    }
+}
+
 fn lock_store(root: &Path, provider: &str) -> Result<MkdirLock, String> {
     let path = lock_path(root, provider);
     if provider == "zai" {
@@ -982,7 +1005,7 @@ pub(super) fn forget(root: &Path, provider: &str, name: &str) -> Result<(), Stri
 
 pub(super) fn forget_locked(root: &Path, provider: &str, name: &str) -> Result<(), String> {
     if provider == "zai" {
-        backoff::forget(root, name)?;
+        backoff::forget(root, name, false)?;
     } else if marks_path(root, provider).exists() {
         let mut marks = read_pool_marks(root, provider)?;
         let before = marks.len();
@@ -991,6 +1014,15 @@ pub(super) fn forget_locked(root: &Path, provider: &str, name: &str) -> Result<(
             write_marks(root, provider, &marks)?;
         }
     }
+    forget_releases(root, provider, name)
+}
+
+pub(super) fn forget_zai_credential(root: &Path, name: &str) -> Result<(), String> {
+    backoff::forget(root, name, true)?;
+    forget_releases(root, "zai", name)
+}
+
+fn forget_releases(root: &Path, provider: &str, name: &str) -> Result<(), String> {
     if releases_path(root, provider)
         .try_exists()
         .map_err(|e| e.to_string())?
@@ -1051,8 +1083,24 @@ pub fn release_for_class(
     model_class: Option<&str>,
     released_at: u64,
 ) -> Result<ReleaseOutcome, String> {
+    release_for_registration(root, provider, name, model_class, released_at, None)
+}
+
+pub(crate) fn release_for_registration(
+    root: &Path,
+    provider: &str,
+    name: &str,
+    model_class: Option<&str>,
+    released_at: u64,
+    generation: Option<uuid::Uuid>,
+) -> Result<ReleaseOutcome, String> {
     validate_provider(provider)?;
     validate_account(name)?;
+    let check_registration = || match generation {
+        Some(id) => check_zai_registration(root, name, id),
+        None => Ok(()),
+    };
+    check_registration()?;
     let scope = match model_class {
         None => None,
         Some(raw) => Some(
@@ -1069,10 +1117,16 @@ pub fn release_for_class(
             && mark.observed_at.is_some()
             && recovery_covers(scope.as_deref(), mark.model_class.as_deref())
     };
-    if !read_marks(root, provider)?.iter().any(&speaking) {
+    let installed = if provider == "zai" {
+        backoff::marks_for_release(root)?
+    } else {
+        read_pool_marks(root, provider)?
+    };
+    if !installed.iter().any(&speaking) {
         return Ok(ReleaseOutcome::Unmarked);
     }
     let _lock = lock_store(root, provider)?;
+    check_registration()?;
     let now = epoch_now();
     let mut marks = read_pool_marks(root, provider)?;
     let mut released = Vec::new();

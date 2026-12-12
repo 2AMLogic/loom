@@ -678,6 +678,85 @@ async fn a_busy_success_writer_for_alpha_leaves_betas_response_complete() {
 }
 
 #[tokio::test]
+async fn a_retired_proxys_in_flight_success_preserves_the_replacements_hold() {
+    let captain = TestCaptain::start();
+    let (_dir, site) = host(&captain, "host-a", &["alpha", "beta"]);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let (addr, key) =
+        start_proxy(&site, &listener.local_addr().unwrap().to_string(), "alpha", Some(CLASS)).await;
+    let running = tokio::spawn(async move { send(addr, key.as_str()).await });
+    let (mut stream, _) = listener.accept().await.unwrap();
+    read_request(&mut stream).await;
+
+    crate::api_keys_pool::registry::remove(&site.root, PROVIDER, "alpha").unwrap();
+    add(&site.root, PROVIDER, "alpha", ENV, "fake-replacement", false).unwrap();
+    let generation = crate::api_keys_pool::registry::zai_generation(&site.root, "alpha").unwrap();
+    let t = now() - 2;
+    bad_marks::observe_zai(
+        &site.root,
+        "alpha",
+        generation,
+        Some(CLASS),
+        bad_marks::ZaiResponse::Hold {
+            at_ms: t * 1000,
+            until: t + 1800,
+            kind: crate::api_keys_pool::classify::Classification::RateLimited,
+            source: crate::api_keys_pool::reset::CooldownSource::ProviderReset,
+        },
+        || {},
+    )
+    .unwrap();
+    stream
+        .write_all(
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{OK}", OK.len()).as_bytes(),
+        )
+        .await
+        .unwrap();
+    stream.shutdown().await.unwrap();
+    assert!(running.await.unwrap().starts_with("HTTP/1.1 200"));
+    // The completed client response also means the early success publisher has returned.
+    // A new refusal imports any success it left behind.
+    bad_marks::observe_zai(
+        &site.root,
+        "alpha",
+        generation,
+        Some("other-model"),
+        bad_marks::ZaiResponse::Refusal {
+            at_ms: bad_marks::epoch_now_ms(),
+        },
+        || {},
+    )
+    .unwrap();
+    assert_eq!(active(&site, "alpha", Some(CLASS)).unwrap().resets_at, Some(t + 1800));
+    assert_eq!(chosen(&site, Some(CLASS)), "beta");
+}
+
+#[tokio::test]
+async fn selection_uses_published_success_while_recovery_is_blocked() {
+    let captain = TestCaptain::start();
+    let (_dir, site) = host(&captain, "host-a", &["alpha", "beta"]);
+    let (failing, _) =
+        super::tests::fake_upstream_with(429, &[("Retry-After", "1800")], RATE_LIMITED).await;
+    let (addr, key) = start_proxy(&site, &failing, "alpha", Some(CLASS)).await;
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
+    let refusal = captain.reported(1)[0]["observations"][0]["observed_at"]
+        .as_u64()
+        .unwrap();
+    settled(&site.root.join(PROVIDER)).await;
+    past(refusal).await;
+    let lock = site.root.join(PROVIDER).join(".bad_accounts.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let success = scripted_upstream(vec![(200, OK)]).await;
+    let (addr, key) = start_proxy(&site, &success, "alpha", Some(CLASS)).await;
+    assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(chosen(&site, Some(CLASS)), "alpha");
+    std::fs::remove_dir(lock).unwrap();
+    captain.reported(2);
+}
+
+#[tokio::test]
 async fn a_contended_pool_forwards_success_and_orders_the_next_refusals() {
     let captain = TestCaptain::start();
     let (_dir, site) = host(&captain, "host-a", &["alpha", "beta"]);
@@ -706,6 +785,7 @@ async fn a_contended_pool_forwards_success_and_orders_the_next_refusals() {
     bad_marks::observe_zai(
         &site.root,
         "alpha",
+        uuid::Uuid::nil(),
         Some("next"),
         bad_marks::ZaiResponse::Refusal { at_ms: refused_at },
         || {},

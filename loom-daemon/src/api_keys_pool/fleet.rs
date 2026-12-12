@@ -501,8 +501,25 @@ pub fn recovered(
     model_class: Option<&str>,
     observed_at: u64,
 ) -> Result<ReleaseOutcome, String> {
-    let outcome =
-        bad_marks::release_for_class(&site.root, provider, account, model_class, observed_at)?;
+    recovered_for_registration(site, provider, account, model_class, observed_at, None)
+}
+
+pub(crate) fn recovered_for_registration(
+    site: &Site,
+    provider: &str,
+    account: &str,
+    model_class: Option<&str>,
+    observed_at: u64,
+    generation: Option<uuid::Uuid>,
+) -> Result<ReleaseOutcome, String> {
+    let outcome = bad_marks::release_for_registration(
+        &site.root,
+        provider,
+        account,
+        model_class,
+        observed_at,
+        generation,
+    )?;
     let class = model_class.and_then(bad_marks::normalize_model_class);
     match &outcome {
         ReleaseOutcome::Cleared(marks) => {

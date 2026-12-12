@@ -1516,6 +1516,7 @@ fn run_preflight(
         if credential.source == credential::Source::Pool
             && credential.provider.as_deref() == Some("zai")
         {
+            launch["credentialGeneration"] = credential.generation.to_string().into();
             launch["launchId"] = uuid::Uuid::new_v4().to_string().into();
             launch["credentialProxied"] =
                 (prepared.is_some() || contained_redirect.is_some()).into();

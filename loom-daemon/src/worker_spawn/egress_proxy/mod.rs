@@ -699,6 +699,7 @@ fn prepare_scoped(
         (Some(site), Some(account)) if resolved.source == credential::Source::Pool => {
             Some(PoolAttribution {
                 site: site.clone(),
+                generation: resolved.generation,
                 account: account.clone(),
                 model_class: bad_marks::normalize_model_class(&selection.model),
             })
@@ -757,6 +758,7 @@ fn observe_context(runtime: &str, selection: &Selection, seat: &str) -> observe:
 struct PoolAttribution {
     /// The pool the credential was selected from, as the selection resolved it.
     site: crate::api_keys_pool::fleet::Site,
+    generation: uuid::Uuid,
     account: String,
     model_class: Option<String>,
 }
@@ -804,6 +806,7 @@ fn arm(
     let mut record =
         Record::new(launch_id.clone(), provider, upstream.clone(), declared.header, secret);
     if let Some(attribution) = pool_attribution {
+        record.pool_generation = attribution.generation;
         record = record.with_pool_account(
             attribution.site,
             attribution.account,

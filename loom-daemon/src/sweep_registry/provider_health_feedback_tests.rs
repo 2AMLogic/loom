@@ -1354,6 +1354,35 @@ fn zai_new_refusal_after_a_watched_exhaustion_uses_its_own_time() {
 }
 
 #[test]
+fn zai_busy_watcher_dates_each_appended_response_before_exit() {
+    let _serial = LIVE_WATCH_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clock = crate::api_keys_pool::bad_marks::test_clock::pin(WATCHED_AT);
+    for retry_live in [false, true] {
+        clock.set(WATCHED_AT);
+        let dir = tempdir().unwrap();
+        let (registry, pool, id) = live_native_sweep(dir.path(), 16600, "zai");
+        let lock = pool.join("zai/.bad_accounts.lock");
+        std::fs::create_dir(&lock).unwrap();
+        for (offset, retry) in [(0, 5), (10, 60)] {
+            clock.set(WATCHED_AT + offset);
+            append_to_log(&registry, &id, &format!(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {retry}\r\nContent-Length: 0\r\n\r\n"
+            ));
+            registry.watch_in_run_exhaustion(&id);
+        }
+        clock.set(WATCHED_AT + 80);
+        std::fs::remove_dir(lock).unwrap();
+        if retry_live {
+            registry.watch_in_run_exhaustion(&id);
+        }
+        registry.apply_provider_health_feedback(&id, Some(1));
+        assert_eq!(zai_deadline(&pool, "glm-5.3-flash"), None);
+    }
+}
+
+#[test]
 fn zai_live_cursor_leaves_earlier_refusals_for_exit_ingest() {
     use crate::api_keys_pool::bad_marks;
     let _serial = LIVE_WATCH_TESTS

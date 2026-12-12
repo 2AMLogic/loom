@@ -50,6 +50,8 @@ struct LogPosition {
 enum HistoryEntry {
     Success {
         success_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<(String, usize)>,
     },
     Response {
         at_ms: u64,
@@ -63,6 +65,12 @@ enum HistoryEntry {
 }
 
 impl HistoryEntry {
+    fn origin(&self) -> Option<&(String, usize)> {
+        match self {
+            Self::Success { origin, .. } | Self::Response { origin, .. } => origin.as_ref(),
+        }
+    }
+
     fn local_mark(&self, name: &str, failures: usize) -> Option<BadMark> {
         let Self::Response {
             at_ms,
@@ -95,7 +103,7 @@ impl HistoryEntry {
     fn at_ms(&self) -> u64 {
         match self {
             Self::Response { at_ms, .. } => *at_ms,
-            Self::Success { success_ms } => *success_ms,
+            Self::Success { success_ms, .. } => *success_ms,
         }
     }
 }
@@ -242,19 +250,44 @@ pub(super) fn pending_path(root: &Path) -> PathBuf {
 /// Install queued observations if the lock is available. When contended, use
 /// the projected marks, including provider deadlines and maximum local jitter.
 pub(super) fn effective_marks(root: &Path) -> Result<Vec<BadMark>, String> {
+    let mut pool = effective_pool(root)?;
+    let now = epoch_now();
+    let accounts: std::collections::BTreeSet<_> = pool
+        .marks
+        .iter()
+        .filter(|m| m.is_automatic() && m.is_active_at(now))
+        .map(|m| m.name.clone())
+        .collect();
+    for name in accounts {
+        validate_account(&name)?;
+        // A healthy proxy publishes on the account path without taking the
+        // pool lock. Weigh those answers with exactly the writer's scope,
+        // history and displaced-operator rules, even for installed marks.
+        if let Some((journal, _)) = plan(root, &pool, &name, None, None, &[], || 20, None)? {
+            journal.apply_to(&mut pool);
+        }
+    }
+    Ok(pool.marks)
+}
+
+pub(super) fn marks_for_release(root: &Path) -> Result<Vec<BadMark>, String> {
+    Ok(effective_pool(root)?.marks)
+}
+
+fn effective_pool(root: &Path) -> Result<PoolMarks, String> {
     if !deferred::ids(root)?.is_empty()
         || pending_path(root).try_exists().map_err(|e| e.to_string())?
     {
         if let Some(_lock) = MkdirLock::try_acquire_for_journal(&lock_path(root, "zai"))? {
             recover_pending(root)?;
         } else {
-            return projected_marks(root);
+            return projected_pool(root);
         }
     }
-    Ok(read_state(root)?.marks)
+    read_state(root)
 }
 
-fn projected_marks(root: &Path) -> Result<Vec<BadMark>, String> {
+fn projected_pool(root: &Path) -> Result<PoolMarks, String> {
     let path = pending_path(root);
     // A receipt can move through the journal into the marks array while the
     // lock holder works. Verify the same inputs bracket the state and receipt
@@ -280,7 +313,7 @@ fn project(
     mut pool: PoolMarks,
     pending: Option<Pending>,
     receipts: Vec<(u128, Option<Receipt>)>,
-) -> Result<Vec<BadMark>, String> {
+) -> Result<PoolMarks, String> {
     // Journal first: it is the oldest uninstalled write and owns its receipt.
     let mut consumed = None;
     if let Some(mut journal) = pending {
@@ -310,7 +343,7 @@ fn project(
             journal.apply_to(&mut pool);
         }
     }
-    Ok(pool.marks)
+    Ok(pool)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
@@ -390,8 +423,8 @@ impl LegacyStreak {
                 current.prefix_failures = failures.saturating_sub(recent_refusals_ms.len());
                 let mut history = Vec::new();
                 if *last_success_ms != 0 && !current.recent.iter().any(|e|
-                    matches!(e, HistoryEntry::Success { success_ms } if success_ms == last_success_ms)) {
-                    history.push(HistoryEntry::Success { success_ms: *last_success_ms });
+                    matches!(e, HistoryEntry::Success { success_ms, .. } if success_ms == last_success_ms)) {
+                    history.push(HistoryEntry::Success { success_ms: *last_success_ms, origin: None });
                 }
                 // The old marks already own their chosen scopes and horizons.
                 // These refusals only contribute to the price of later responses.
@@ -478,7 +511,7 @@ fn write_state(root: &Path, accounts: &Accounts) -> Result<(), String> {
     write_secret(&state_path(root), &serde_json::to_string(accounts).map_err(|e| e.to_string())?)
 }
 
-pub(super) fn forget(root: &Path, name: &str) -> Result<(), String> {
+pub(super) fn forget(root: &Path, name: &str, keep_operator: bool) -> Result<(), String> {
     // Remove the lightweight success file even for a key that never refused.
     match std::fs::remove_file(success_path(root, name)) {
         Ok(()) => {}
@@ -486,7 +519,20 @@ pub(super) fn forget(root: &Path, name: &str) -> Result<(), String> {
         Err(e) => return Err(format!("cannot forget Z.ai success history: {e}")),
     }
     let pool = read_state(root)?;
-    let changes = changes(name, &pool.marks, &[]);
+    let operator: Vec<_> = pool
+        .marks
+        .iter()
+        .filter(|m| keep_operator && m.name == name)
+        .filter_map(|m| {
+            if m.is_automatic() {
+                m.operator.as_deref()
+            } else {
+                Some(m)
+            }
+        })
+        .cloned()
+        .collect();
+    let changes = changes(name, &pool.marks, &operator);
     if !changes.is_empty() || pool.backoff.contains_key(name) {
         // Retire the old combined file in the same transaction as the account.
         // A retry after installing just the sidecar must not re-import its cursors.
@@ -669,6 +715,18 @@ fn noted_successes(path: &Path) -> Result<Vec<ScopedSuccess>, String> {
         .collect())
 }
 
+pub(crate) fn published_zai_releases(root: &Path, name: &str) -> Result<Vec<Release>, String> {
+    validate_account(name)?;
+    Ok(noted_successes(&success_path(root, name))?
+        .into_iter()
+        .map(|success| Release {
+            name: name.to_owned(),
+            model_class: success.class,
+            released_at: success.at_ms / 1000,
+        })
+        .collect())
+}
+
 // The caller holds the account lock. Keep every reset in the local cooldown
 // window and the latest older one per scope, since provider holds can last
 // longer. Out-of-order answers go through the receipt queue so an imported
@@ -711,15 +769,14 @@ fn note_success(root: &Path, name: &str, success: ScopedSuccess) -> Result<bool,
 pub(crate) fn observe_zai(
     root: &Path,
     name: &str,
+    generation: uuid::Uuid,
     model_class: Option<&str>,
     response: ZaiResponse,
     queued: impl FnOnce(),
 ) -> Result<Vec<(Classification, MarkWrite)>, String> {
     validate_account(name)?;
     let account = lock_zai_account(root, name)?;
-    if !is_registered(root, "zai", name)? {
-        return Err(format!("no such account zai/{name}"));
-    }
+    check_zai_registration(root, name, generation)?;
     let mut migrate = false;
     if let ZaiResponse::Success { at_ms } = response {
         migrate = combined_marks_file(root)?;
@@ -766,6 +823,7 @@ pub(crate) fn observe_zai(
     if let Some(writes) = deferred::drain(root, Some(id))? {
         return Ok(writes);
     }
+    check_zai_registration(root, name, generation)?;
     // Another reader applied this receipt. Publish its surviving automatic
     // hold with the original deadline, without advancing the streak again.
     let mark = read_pool_marks(root, "zai")?.into_iter().find(|m| {
@@ -784,16 +842,18 @@ pub(crate) fn observe_zai(
 pub(crate) fn observe_zai_launch(
     root: &Path,
     name: &str,
+    generation: uuid::Uuid,
     model_class: Option<&str>,
     launch: &str,
     events: &[(usize, ZaiObservation)],
 ) -> Result<Vec<(Classification, MarkWrite)>, String> {
-    observe(root, name, model_class, Some(launch), events, random_jitter)
+    observe(root, name, generation, model_class, Some(launch), events, random_jitter)
 }
 
 pub(crate) fn try_observe_zai_launch(
     root: &Path,
     name: &str,
+    generation: uuid::Uuid,
     model_class: Option<&str>,
     launch: &str,
     events: &[(usize, ZaiObservation)],
@@ -802,14 +862,13 @@ pub(crate) fn try_observe_zai_launch(
         return Ok(Some(Vec::new()));
     }
     validate_account(name)?;
-    if !is_registered(root, "zai", name)? {
-        return Err(format!("no such account zai/{name}"));
-    }
     let Some(_lock) = MkdirLock::try_acquire_for_journal(&lock_path(root, "zai"))? else {
         return Ok(None);
     };
-    if !is_registered(root, "zai", name)? {
-        return Err(format!("no such account zai/{name}"));
+    if !current_zai_registration(root, name, generation)? {
+        // A retired batch cannot become current on a retry. Consume it so
+        // later observations in the same watcher can still be persisted.
+        return Ok(Some(Vec::new()));
     }
     recover_pending(root)?;
     observe_locked(root, name, model_class, Some(launch), events, random_jitter, None).map(Some)
@@ -851,8 +910,11 @@ impl HorizonUpdate {
 }
 
 impl Streak {
-    fn record_success(&mut self, at_ms: u64, class: Option<&str>) {
-        self.insert(HistoryEntry::Success { success_ms: at_ms });
+    fn record_success(&mut self, at_ms: u64, class: Option<&str>, origin: Option<(String, usize)>) {
+        self.insert(HistoryEntry::Success {
+            success_ms: at_ms,
+            origin,
+        });
         if let Some(previous) = self
             .scoped_successes
             .iter_mut()
@@ -864,6 +926,35 @@ impl Streak {
                 at_ms,
                 class: class.map(str::to_owned),
             });
+        }
+    }
+
+    /// A later line in the same launch is stronger ordering evidence than
+    /// the poll time assigned to undated output, including within one tick.
+    fn recover_earlier_lines(&mut self, launch: &str, line: usize, at_ms: u64) {
+        let mut reordered = false;
+        for entry in &mut self.recent {
+            if let HistoryEntry::Response {
+                at_ms: seen,
+                origin: Some((from, n)),
+                superseded,
+                ..
+            } = entry
+            {
+                if from == launch && *n < line {
+                    reordered |= *seen > at_ms;
+                    *seen = (*seen).min(at_ms);
+                    *superseded = true;
+                }
+            }
+        }
+        if reordered {
+            self.recent.sort_by_key(HistoryEntry::at_ms);
+        }
+        if let Some(log) = self.launches.get_mut(launch) {
+            for (_, pos) in log.lines.range_mut(..line) {
+                pos.hold = None;
+            }
         }
     }
 
@@ -928,11 +1019,17 @@ impl Streak {
 
     fn insert(&mut self, entry: HistoryEntry) {
         let at_ms = entry.at_ms();
-        let i = self.recent.partition_point(|e| e.at_ms() <= at_ms);
-        // A later delivery can put a refusal between two successes.
-        // Only resets at the same instant are interchangeable.
-        if matches!(entry, HistoryEntry::Success { .. })
-            && matches!(self.recent[..i].last(), Some(HistoryEntry::Success { success_ms }) if *success_ms == at_ms)
+        let mut i = self.recent.partition_point(|e| e.at_ms() <= at_ms);
+        if let Some((launch, line)) = entry.origin() {
+            let start = self.recent[..i].partition_point(|e| e.at_ms() < at_ms);
+            if let Some(later) = self.recent[start..i]
+                .iter()
+                .position(|e| e.origin().is_some_and(|(id, n)| id == launch && n > line))
+            {
+                i = start + later;
+            }
+        } else if matches!(entry, HistoryEntry::Success { .. })
+            && matches!(self.recent[..i].last(), Some(HistoryEntry::Success { success_ms, .. }) if *success_ms == at_ms)
         {
             return;
         }
@@ -995,6 +1092,18 @@ impl Streak {
             ZaiObservation::LogSuccess { live: true, .. } => RefusalObservation::LiveExhaustion,
             _ => RefusalObservation::New,
         };
+        // A live poll can persist the success before exit determines whether
+        // an earlier HTTP response was a refusal. Its log position still
+        // proves that refusal recovered, even within one clock tick.
+        let following_success = launch.and_then(|id| {
+            self.recent.iter().find_map(|e| match e {
+                HistoryEntry::Success {
+                    success_ms,
+                    origin: Some((launch, n)),
+                } if launch == id && *n > line => Some(*success_ms),
+                _ => None,
+            })
+        });
         let mut position = None;
         if let Some(id) = launch {
             let log = self.launches.entry(id.to_owned()).or_default();
@@ -1007,15 +1116,13 @@ impl Streak {
             {
                 return false;
             }
-            // A complete scan has now visited every earlier line. Its holds
-            // become independent and one high-water mark covers their replay.
+            // A complete scan has visited every earlier line. Its cursor
+            // covers replay. Active holds retain their origin until recovery
+            // or expiry, even when a later scan supplies the success.
             let advanced =
                 observation != RefusalObservation::LiveExhaustion && line > log.replay_from;
             if advanced {
                 log.replay_from = line;
-                let retained = log.lines.split_off(&line);
-                let finished = std::mem::replace(&mut log.lines, retained);
-                updates.extend(finished.into_values().filter_map(|p| p.hold));
             }
             let pos = log.lines.entry(line).or_insert(LogPosition {
                 at_ms,
@@ -1025,7 +1132,11 @@ impl Streak {
             if pos.end.is_some_and(|seen| end <= seen) {
                 return advanced;
             }
-            at_ms = pos.at_ms;
+            at_ms = pos.at_ms.min(at_ms);
+            if let Some(upper) = following_success {
+                at_ms = at_ms.min(upper);
+            }
+            pos.at_ms = at_ms;
             continuation = pos.end.replace(end).is_some();
             previous_hold = pos.hold.take();
             position = Some(pos);
@@ -1034,7 +1145,10 @@ impl Streak {
         match event {
             ZaiObservation::LogSuccess { .. }
             | ZaiObservation::Response(ZaiResponse::Success { .. }) => {
-                self.record_success(at_ms, class);
+                if let Some(id) = launch {
+                    self.recover_earlier_lines(id, line, at_ms);
+                }
+                self.record_success(at_ms, class, origin);
                 return true;
             }
             ZaiObservation::Response(ZaiResponse::Hold {
@@ -1075,6 +1189,9 @@ impl Streak {
                             !matches!(entry, HistoryEntry::Response { origin: id, .. } if *id == origin)
                         });
                     }
+                    if following_success.is_some() {
+                        return true;
+                    }
                     let scope = super::super::classify::mark_scope_class(*kind, evidence, class);
                     let hold = HorizonUpdate {
                         kind: *kind,
@@ -1107,7 +1224,7 @@ impl Streak {
                 class: class.map(str::to_owned),
                 jitter: jitter(),
                 origin,
-                superseded: false,
+                superseded: following_success.is_some(),
             });
         }
         true
@@ -1117,6 +1234,7 @@ impl Streak {
 fn observe(
     root: &Path,
     name: &str,
+    generation: uuid::Uuid,
     class: Option<&str>,
     launch: Option<&str>,
     events: &[(usize, ZaiObservation)],
@@ -1127,6 +1245,7 @@ fn observe(
     }
     validate_account(name)?;
     let _lock = lock_registered(root, "zai", name)?;
+    check_zai_registration(root, name, generation)?;
     observe_locked(root, name, class, launch, events, jitter, None)
 }
 
@@ -1164,6 +1283,17 @@ fn plan(
     receipt: Option<u128>,
 ) -> Result<Option<PlannedWrite>, String> {
     let successes = noted_successes(&success_path(root, name))?;
+    if events.is_empty()
+        && successes.last().is_none_or(|last| {
+            last.at_ms
+                <= pool
+                    .backoff
+                    .get(name)
+                    .map_or(0, |streak| streak.applied_proxy_success_ms)
+        })
+    {
+        return Ok(None);
+    }
     let before: Vec<_> = pool
         .marks
         .iter()
@@ -1177,7 +1307,7 @@ fn plan(
     let mut changed = !new.is_empty();
     if let Some(latest) = new.last() {
         for success in new {
-            streak.record_success(success.at_ms, success.class.as_deref());
+            streak.record_success(success.at_ms, success.class.as_deref(), None);
         }
         streak.applied_proxy_success_ms = latest.at_ms;
     }
@@ -1214,18 +1344,17 @@ fn plan(
     // continuation can replace its own deadline while the other responses
     // keep theirs, even when those deadlines are currently hidden.
     let independent = marks.clone();
-    for pos in streak
-        .launches
-        .values_mut()
-        .flat_map(|log| log.lines.values_mut())
-    {
-        if let Some(hold) = &pos.hold {
-            if hold.until > now {
-                writes.push(hold.apply(name, &mut marks, &releases, now));
-            } else {
-                pos.hold = None;
+    for log in streak.launches.values_mut() {
+        log.lines.retain(|line, pos| {
+            if let Some(hold) = &pos.hold {
+                if hold.until > now {
+                    writes.push(hold.apply(name, &mut marks, &releases, now));
+                } else {
+                    pos.hold = None;
+                }
             }
-        }
+            *line >= log.replay_from || pos.hold.is_some()
+        });
     }
     for mark in streak
         .local_holds(name)
@@ -1329,6 +1458,52 @@ mod tests {
     use crate::tokens_pool::locking::STALE_LOCK_THRESHOLD;
 
     #[test]
+    fn selection_sees_a_success_after_either_an_installed_or_a_queued_hold() {
+        const T: u64 = 1_800_000_000;
+        let clock = test_clock::pin(T);
+        for installed in [true, false] {
+            clock.set(T);
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            registry::add(root, "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
+            let class = Some("glm-5");
+            Receipt {
+                account: "alpha".into(),
+                class: class.map(str::to_owned),
+                response: ZaiResponse::Hold {
+                    at_ms: T * 1000,
+                    until: T + 1800,
+                    kind: Classification::RateLimited,
+                    source: reset::CooldownSource::ProviderReset,
+                },
+            }
+            .save(root, 1)
+            .unwrap();
+            let lock = MkdirLock::acquire_for_journal(&lock_path(root, "zai")).unwrap();
+            if installed {
+                recover_pending(root).unwrap();
+            }
+            let eligible = || registry::list_provider(root, "zai").unwrap()[0].selectable();
+            assert!(!eligible());
+            clock.set(T + 2);
+            observe_zai(
+                root,
+                "alpha",
+                uuid::Uuid::nil(),
+                class,
+                ZaiResponse::Success {
+                    at_ms: (T + 2) * 1000,
+                },
+                || {},
+            )
+            .unwrap();
+            assert!(eligible(), "installed={installed}");
+            drop(lock);
+            assert!(eligible(), "after unlock, installed={installed}");
+        }
+    }
+
+    #[test]
     fn selection_keeps_a_provider_hold_installed_during_its_read() {
         const T: u64 = 1_800_000_000;
         let _clock = test_clock::pin(T);
@@ -1369,6 +1544,7 @@ mod tests {
             let writes = observe(
                 root,
                 "alpha",
+                registry::zai_generation(root, "alpha").unwrap(),
                 Some("glm-5"),
                 None,
                 &[(0, ZaiObservation::Response(ZaiResponse::Refusal { at_ms: t * 1000 }))],
@@ -1427,6 +1603,7 @@ mod tests {
         observe(
             root,
             "alpha",
+            uuid::Uuid::nil(),
             Some("glm-5"),
             None,
             &[(
@@ -1487,10 +1664,18 @@ mod tests {
                 },
             ),
         ];
-        let write = observe(root, "alpha", Some("glm-5"), Some("launch"), &events, || {
-            std::fs::create_dir(&blocked).unwrap();
-            0
-        });
+        let write = observe(
+            root,
+            "alpha",
+            uuid::Uuid::nil(),
+            Some("glm-5"),
+            Some("launch"),
+            &events,
+            || {
+                std::fs::create_dir(&blocked).unwrap();
+                0
+            },
+        );
         assert!(write.is_err());
         assert!(pending_path(root).is_file());
         std::fs::remove_dir(&blocked).unwrap();
@@ -1594,7 +1779,8 @@ mod tests {
             registry::add(root, "zai", name, "TEST_KEY", "fake-key", false).unwrap();
         }
         let success = |name, at_ms| {
-            observe_zai(root, name, None, ZaiResponse::Success { at_ms }, || {}).unwrap();
+            observe_zai(root, name, uuid::Uuid::nil(), None, ZaiResponse::Success { at_ms }, || {})
+                .unwrap();
         };
         for i in 0..20 {
             success("alpha", T * 1000 + i);
@@ -1626,7 +1812,7 @@ mod tests {
         let pool = read_state(root).unwrap();
         assert!(matches!(
             pool.backoff["alpha"].recent.last(),
-            Some(HistoryEntry::Success { success_ms }) if *success_ms == T * 1000 + 40
+            Some(HistoryEntry::Success { success_ms, .. }) if *success_ms == T * 1000 + 40
         ));
         success("alpha", T * 1000 + 42);
         assert!(deferred::ids(root).unwrap().is_empty());
@@ -1642,8 +1828,15 @@ mod tests {
         let file = success_path(root, "alpha");
         write_secret(&file, &((T - 10) * 1000).to_string()).unwrap();
         let success = |t| {
-            observe_zai(root, "alpha", None, ZaiResponse::Success { at_ms: t * 1000 }, || {})
-                .unwrap()
+            observe_zai(
+                root,
+                "alpha",
+                uuid::Uuid::nil(),
+                None,
+                ZaiResponse::Success { at_ms: t * 1000 },
+                || {},
+            )
+            .unwrap()
         };
         success(T);
         let times = || {
@@ -1663,6 +1856,7 @@ mod tests {
             observe(
                 root,
                 "alpha",
+                uuid::Uuid::nil(),
                 Some("test"),
                 None,
                 &[(0, ZaiObservation::Response(ZaiResponse::Refusal { at_ms: t * 1000 }))],
@@ -1695,6 +1889,7 @@ mod tests {
             observe_zai(
                 root,
                 "alpha",
+                uuid::Uuid::nil(),
                 Some(class),
                 ZaiResponse::Success { at_ms: t * 1000 },
                 || {},
@@ -1710,6 +1905,7 @@ mod tests {
             let writes = observe(
                 root,
                 "alpha",
+                uuid::Uuid::nil(),
                 Some(class),
                 None,
                 &[(
@@ -1735,11 +1931,20 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         registry::add(root, "zai", "alpha", "TEST_KEY", "fake-key", false).unwrap();
-        observe_zai(root, "alpha", None, ZaiResponse::Success { at_ms: T * 1000 }, || {}).unwrap();
+        observe_zai(
+            root,
+            "alpha",
+            uuid::Uuid::nil(),
+            None,
+            ZaiResponse::Success { at_ms: T * 1000 },
+            || {},
+        )
+        .unwrap();
         // An unproxied launch reports a refusal from two minutes before.
         observe_zai(
             root,
             "alpha",
+            uuid::Uuid::nil(),
             Some("old"),
             ZaiResponse::Refusal {
                 at_ms: (T - 120) * 1000,
@@ -1750,6 +1955,7 @@ mod tests {
         let writes = observe_zai(
             root,
             "alpha",
+            uuid::Uuid::nil(),
             Some("new"),
             ZaiResponse::Refusal {
                 at_ms: T * 1000 + 1,
@@ -1775,6 +1981,7 @@ mod tests {
         let refusal = |account, now| match observe(
             root,
             account,
+            uuid::Uuid::nil(),
             Some("glm-5"),
             None,
             &[(0, ZaiObservation::Response(ZaiResponse::Refusal { at_ms: now * 1000 }))],
@@ -1794,8 +2001,15 @@ mod tests {
             clock.set(now);
         }
         assert_eq!(refusal("beta", now), 30);
-        observe_zai(root, "alpha", None, ZaiResponse::Success { at_ms: now * 1000 }, || {})
-            .unwrap();
+        observe_zai(
+            root,
+            "alpha",
+            uuid::Uuid::nil(),
+            None,
+            ZaiResponse::Success { at_ms: now * 1000 },
+            || {},
+        )
+        .unwrap();
         now += 31;
         clock.set(now);
         assert_eq!(refusal("alpha", now), 30);
@@ -1804,6 +2018,7 @@ mod tests {
         observe_zai(
             root,
             "alpha",
+            uuid::Uuid::nil(),
             Some("glm-5"),
             ZaiResponse::Refusal { at_ms: now * 1000 },
             || {},
@@ -1828,6 +2043,7 @@ mod tests {
                     observe_zai(
                         root,
                         "alpha",
+                        uuid::Uuid::nil(),
                         Some("glm-5"),
                         ZaiResponse::Refusal { at_ms: NOW * 1000 },
                         || {},
@@ -1847,6 +2063,7 @@ mod tests {
         let write = observe(
             root,
             "alpha",
+            uuid::Uuid::nil(),
             Some("glm-5"),
             None,
             &[(0, ZaiObservation::Response(ZaiResponse::Refusal { at_ms: now * 1000 }))],
@@ -1890,6 +2107,7 @@ mod tests {
             assert!(observe(
                 root,
                 "alpha",
+                uuid::Uuid::nil(),
                 Some("glm-5"),
                 Some("launch"),
                 &events(T * 1000),
@@ -1902,8 +2120,15 @@ mod tests {
             assert!(pending_path(root).is_file());
             std::fs::remove_dir(&blocked).unwrap();
             clock.set(T + 100);
-            observe_zai_launch(root, "alpha", Some("glm-5"), "launch", &events((T + 100) * 1000))
-                .unwrap();
+            observe_zai_launch(
+                root,
+                "alpha",
+                uuid::Uuid::nil(),
+                Some("glm-5"),
+                "launch",
+                &events((T + 100) * 1000),
+            )
+            .unwrap();
             let mark = active_mark(root, "zai", "alpha", T + 100).unwrap().unwrap();
             assert_eq!(mark.resets_at, Some(T + 1800));
             assert!(!pending_path(root).exists());
@@ -1939,10 +2164,18 @@ mod tests {
                     },
                 ),
             ];
-            assert!(observe(root, "alpha", Some("glm"), Some("launch"), &events, || {
-                std::fs::create_dir(&blocked).unwrap();
-                0
-            })
+            assert!(observe(
+                root,
+                "alpha",
+                uuid::Uuid::nil(),
+                Some("glm"),
+                Some("launch"),
+                &events,
+                || {
+                    std::fs::create_dir(&blocked).unwrap();
+                    0
+                }
+            )
             .is_err());
             assert!(pending_path(root).is_file());
             std::fs::remove_dir(&blocked).unwrap();
@@ -1982,7 +2215,15 @@ mod tests {
                 "contended selection must honor the reconciled horizon"
             );
             for _ in 0..2 {
-                observe_zai_launch(root, "alpha", Some("glm"), "launch", &events).unwrap();
+                observe_zai_launch(
+                    root,
+                    "alpha",
+                    uuid::Uuid::nil(),
+                    Some("glm"),
+                    "launch",
+                    &events,
+                )
+                .unwrap();
                 let mark = active_mark(root, "zai", "alpha", T + 62).unwrap();
                 assert_eq!(mark.and_then(|m| m.resets_at), expected);
             }
@@ -2065,6 +2306,7 @@ mod tests {
         observe_zai(
             root,
             "alpha",
+            uuid::Uuid::nil(),
             Some("glm-5"),
             ZaiResponse::Refusal {
                 at_ms: (T + 50) * 1000,
