@@ -72,6 +72,29 @@ else
     fail "codex --version produced no parseable version: $CODEX_VERSION_OUT"
 fi
 
+# 2b. Mount-boundary invariant (#17393): the standalone Codex package must live
+# outside /home/loom/.codex-profile so mounting a fresh profile volume/tmpfs
+# over CODEX_HOME on a --read-only rootfs never shadows the installed binary.
+if RO_PROFILE_OUT=$(docker run --rm --network none --user 1000:1000 --read-only \
+    --cap-drop ALL --security-opt no-new-privileges \
+    --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+    --tmpfs /home/loom/.codex-profile:rw,nosuid,nodev,size=64m,uid=1000,gid=1000 \
+    --env CODEX_HOME=/home/loom/.codex-profile \
+    --entrypoint bash "$IMAGE" -lc 'set -e; printf "%s\n%s\n" "$(codex --version)" "$(readlink -f "$(command -v codex)")"' 2>&1); then
+    RO_PROFILE_LINE1="${RO_PROFILE_OUT%%$'\n'*}"
+    RO_PROFILE_BIN="${RO_PROFILE_OUT##*$'\n'}"
+    RO_PROFILE_BIN="${RO_PROFILE_BIN%$'\r'}"
+    RO_PROFILE_VER=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' <<< "$RO_PROFILE_LINE1" || true)
+    RO_PROFILE_VER="${RO_PROFILE_VER%%$'\n'*}"
+    if [[ -n "$RO_PROFILE_VER" && "$RO_PROFILE_BIN" == /* && "$RO_PROFILE_BIN" != /home/loom/.codex-profile* ]]; then
+        pass "codex --version works with a fresh tmpfs over /home/loom/.codex-profile on --read-only rootfs ($RO_PROFILE_VER -> $RO_PROFILE_BIN)"
+    else
+        fail "codex failed or resolved under /home/loom/.codex-profile with a fresh mount on --read-only rootfs: $RO_PROFILE_OUT"
+    fi
+else
+    fail "codex --version failed with a fresh tmpfs over /home/loom/.codex-profile on --read-only rootfs: $RO_PROFILE_OUT"
+fi
+
 # 3. Start the container the way a real session container runs: detached,
 # no command override — the image's own ENTRYPOINT (tini + the tmux-server
 # entrypoint script) is the whole point under test from here on.
@@ -197,7 +220,7 @@ fi
 
 # 8. Core toolchain inherited from the base image is still present (sanity
 # check that this layer did not accidentally shadow/break anything).
-for bin in git gh jq tmux curl claude codex node npm python3 uv; do
+for bin in git gh jq tmux curl claude codex codex-code-mode-host python3 uv; do
     if docker exec "$CONTAINER_NAME" bash -lc "command -v $bin >/dev/null 2>&1"; then
         pass "$bin present on PATH inside the running container"
     else
@@ -461,10 +484,9 @@ fi
 # newer CLI. "Newer than the floor" is not evidence, so assert the refusal set
 # the pin was derived from is still present in the binary this image ships — a
 # Codex bump that changes the wire fails HERE rather than in production.
-# `command -v codex` is npm's JS shim, and the package ships several large
-# vendored binaries (ripgrep, the code-mode host) beside the CLI itself — so
-# select the vendored `bin/codex` explicitly rather than "the first big file".
-CODEX_BIN=$(docker exec "$CONTAINER_NAME" bash -lc 'find /home/loom/.npm-global/lib/node_modules/@openai -type f -path "*/vendor/*/bin/codex" 2>/dev/null | head -1' | tr -d '\r')
+# `command -v codex` is the standalone installer's symlink in ~/.local/bin;
+# resolve it to the underlying native ELF binary to inspect its wire markers.
+CODEX_BIN=$(docker exec "$CONTAINER_NAME" bash -lc 'readlink -f "$(command -v codex)"' 2>/dev/null | tr -d '\r')
 if [[ -z "$CODEX_BIN" ]]; then
     fail "could not locate the shipped Codex binary to assert its hook wire contract"
 else
@@ -781,40 +803,71 @@ echo "${MODE}_BASE_REF $(git -C /workspace/remote.git rev-parse main)"
 
 # The model, scripted: one exec_command call carrying $FIXTURE_COMMAND, then a
 # final message. Loopback only; the container has no network at all.
-cat > "$TMPDIR/provider.js" <<'PROVIDER'
-const http = require('http');
-const command = process.env.FIXTURE_COMMAND;
-const usage = {input_tokens: 1, output_tokens: 1, total_tokens: 2};
-function sse(res, events) {
-  res.writeHead(200, {'Content-Type': 'text/event-stream'});
-  for (const event of events) {
-    res.write('event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n');
-  }
-  res.end();
-}
-http.createServer((req, res) => {
-  let body = '';
-  req.on('data', (chunk) => { body += chunk; });
-  req.on('end', () => {
-    if (!body.includes('function_call_output')) {
-      sse(res, [
-        {type: 'response.created', response: {id: 'r1', status: 'in_progress'}},
-        {type: 'response.output_item.done', output_index: 0, item: {
-          type: 'function_call', id: 'fc1', call_id: 'call_1',
-          name: 'exec_command', arguments: JSON.stringify({cmd: command})}},
-        {type: 'response.completed', response: {id: 'r1', status: 'completed', output: [], usage}},
-      ]);
-    } else {
-      sse(res, [
-        {type: 'response.created', response: {id: 'r2', status: 'in_progress'}},
-        {type: 'response.output_item.done', output_index: 0, item: {
-          type: 'message', id: 'm2', role: 'assistant', status: 'completed',
-          content: [{type: 'output_text', text: 'FIXTURE-TURN-DONE'}]}},
-        {type: 'response.completed', response: {id: 'r2', status: 'completed', output: [], usage}},
-      ]);
-    }
-  });
-}).listen(8099, '127.0.0.1');
+cat > "$TMPDIR/provider.py" <<'PROVIDER'
+import json
+import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+command = os.environ["FIXTURE_COMMAND"]
+usage = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+
+
+class Server(HTTPServer):
+    allow_reuse_address = True
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_POST(self):
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            chunks = []
+            while True:
+                line = self.rfile.readline().strip()
+                size = int(line.split(b";", 1)[0], 16) if line else 0
+                if size == 0:
+                    self.rfile.readline()
+                    break
+                chunks.append(self.rfile.read(size))
+                self.rfile.readline()
+            body = b"".join(chunks).decode("utf-8", "replace")
+        else:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length).decode("utf-8", "replace")
+
+        if "function_call_output" not in body:
+            events = [
+                {"type": "response.created", "response": {"id": "r1", "status": "in_progress"}},
+                {"type": "response.output_item.done", "output_index": 0, "item": {
+                    "type": "function_call", "id": "fc1", "call_id": "call_1",
+                    "name": "exec_command", "arguments": json.dumps({"cmd": command})}},
+                {"type": "response.completed", "response": {"id": "r1", "status": "completed", "output": [], "usage": usage}},
+            ]
+        else:
+            events = [
+                {"type": "response.created", "response": {"id": "r2", "status": "in_progress"}},
+                {"type": "response.output_item.done", "output_index": 0, "item": {
+                    "type": "message", "id": "m2", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": "FIXTURE-TURN-DONE"}]}},
+                {"type": "response.completed", "response": {"id": "r2", "status": "completed", "output": [], "usage": usage}},
+            ]
+
+        payload = "".join(
+            f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+            for event in events
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+Server(("127.0.0.1", 8099), Handler).serve_forever()
 PROVIDER
 
 # The forced policy comes from the sealed manifest, never restated here, so
@@ -831,7 +884,7 @@ export FIXTURE_KEY=synthetic-not-a-credential
 # point is that trust is already real in this profile.
 turn() {
     local command="$1"
-    FIXTURE_COMMAND="$command" node "$TMPDIR/provider.js" &
+    FIXTURE_COMMAND="$command" python3 "$TMPDIR/provider.py" &
     local provider=$! i
     for i in 1 2 3 4 5 6 7 8 9 10; do
         (exec 3<>/dev/tcp/127.0.0.1/8099) 2>/dev/null && break
@@ -1010,37 +1063,71 @@ export HOME=/tmp/home CODEX_HOME=/home/loom/.codex-profile TMPDIR=/tmp
 export FIXTURE_KEY=synthetic-not-a-credential
 mkdir -p "$HOME" "$CODEX_HOME" || exit 90
 git init -q -b main "$WS/repo" || exit 91
-cat > "$TMPDIR/provider.js" <<'PROVIDER'
-const http = require('http');
-const command = process.env.FIXTURE_COMMAND;
-const usage = {input_tokens: 1, output_tokens: 1, total_tokens: 2};
-function sse(res, events) {
-  res.writeHead(200, {'Content-Type': 'text/event-stream'});
-  for (const event of events) {
-    res.write('event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n');
-  }
-  res.end();
-}
-http.createServer((req, res) => {
-  let body = '';
-  req.on('data', (chunk) => { body += chunk; });
-  req.on('end', () => {
-    const first = !body.includes('function_call_output');
-    sse(res, [
-      {type: 'response.created', response: {id: 'r', status: 'in_progress'}},
-      {type: 'response.output_item.done', output_index: 0, item: first
-        ? {type: 'function_call', id: 'fc1', call_id: 'call_1', name: 'exec_command',
-           arguments: JSON.stringify({cmd: command})}
-        : {type: 'message', id: 'm2', role: 'assistant', status: 'completed',
-           content: [{type: 'output_text', text: 'FIXTURE-TURN-DONE'}]}},
-      {type: 'response.completed', response: {id: 'r', status: 'completed', output: [], usage}},
-    ]);
-  });
-}).listen(8099, '127.0.0.1');
+cat > "$TMPDIR/provider.py" <<'PROVIDER'
+import json
+import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+command = os.environ["FIXTURE_COMMAND"]
+usage = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+
+
+class Server(HTTPServer):
+    allow_reuse_address = True
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_POST(self):
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            chunks = []
+            while True:
+                line = self.rfile.readline().strip()
+                size = int(line.split(b";", 1)[0], 16) if line else 0
+                if size == 0:
+                    self.rfile.readline()
+                    break
+                chunks.append(self.rfile.read(size))
+                self.rfile.readline()
+            body = b"".join(chunks).decode("utf-8", "replace")
+        else:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length).decode("utf-8", "replace")
+
+        first = "function_call_output" not in body
+        item = (
+            {"type": "function_call", "id": "fc1", "call_id": "call_1",
+             "name": "exec_command", "arguments": json.dumps({"cmd": command})}
+            if first else
+            {"type": "message", "id": "m2", "role": "assistant", "status": "completed",
+             "content": [{"type": "output_text", "text": "FIXTURE-TURN-DONE"}]}
+        )
+        events = [
+            {"type": "response.created", "response": {"id": "r", "status": "in_progress"}},
+            {"type": "response.output_item.done", "output_index": 0, "item": item},
+            {"type": "response.completed", "response": {"id": "r", "status": "completed", "output": [], "usage": usage}},
+        ]
+        payload = "".join(
+            f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+            for event in events
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+Server(("127.0.0.1", 8099), Handler).serve_forever()
 PROVIDER
 turn() {
     local mode="$1" marker="$2" provider i
-    FIXTURE_COMMAND="printf ran > $WS/repo/$marker" node "$TMPDIR/provider.js" &
+    FIXTURE_COMMAND="printf ran > $WS/repo/$marker" python3 "$TMPDIR/provider.py" &
     provider=$!
     for i in 1 2 3 4 5 6 7 8 9 10; do
         (exec 3<>/dev/tcp/127.0.0.1/8099) 2>/dev/null && break
