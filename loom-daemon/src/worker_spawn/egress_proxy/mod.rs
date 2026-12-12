@@ -59,42 +59,20 @@
 //! `loom-daemon worker proxy-rotate`, [`rotate_client`]). The native path
 //! installs nothing, and every rotation request there is refused.
 
+/// HTTP replies may complete before the local marks writer. Wait for the
+/// specific state transition a loopback test is asserting.
 #[cfg(test)]
-mod test_support {
-    use std::path::Path;
-    use std::time::Duration;
-
-    /// Wait until the proxy's background writer has applied every queued
-    /// response and released the pool lock. Marks reads never block on that
-    /// writer, so a read taken right after the reply can still see the
-    /// previous marks.
-    pub(super) async fn settled(pool_dir: &Path) {
-        let queue = pool_dir.join(".bad_accounts.backoff.queue");
-        let lock = pool_dir.join(".bad_accounts.lock");
-        for _ in 0..500 {
-            let queued = std::fs::read_dir(&queue).map_or(0, Iterator::count);
-            if queued == 0 && !lock.exists() {
-                return;
+async fn wait_for<T>(mut read: impl FnMut() -> Option<T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(value) = read() {
+                return value;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        panic!("the proxy writer never settled");
-    }
-
-    /// Wait until the interrupted writer has prepared its journal and released the lock.
-    #[cfg(unix)]
-    pub(super) async fn pending_journal(path: &Path) {
-        use crate::tokens_pool::locking::MkdirLock;
-
-        let lock = path.with_file_name(".bad_accounts.lock");
-        for _ in 0..500 {
-            if path.is_file() && MkdirLock::try_acquire_for_journal(&lock).unwrap().is_some() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("the proxy writer never prepared its journal");
-    }
+    })
+    .await
+    .expect("expected proxy observation to commit")
 }
 
 #[cfg(test)]

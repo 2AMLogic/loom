@@ -269,6 +269,7 @@ impl SweepRegistry {
             &anchor,
             exit_code,
             live.as_ref().and_then(|live| live.evidence_at),
+            Some(log_path),
             live.as_mut()
                 .map_or(&[][..], |live| live.pending.make_contiguous()),
         ) else {
@@ -361,7 +362,7 @@ impl SweepRegistry {
                     evidence_at: None,
                 });
             let observation = entry.watch.poll(&info.log_path);
-            if let Some(batch) = entry.watch.take_zai_evidence() {
+            if let Some(batch) = entry.watch.take_zai_evidence(&info.log_path) {
                 entry.pending.push_back(Arc::new(batch));
             }
             (observation, entry.pending.front().cloned())

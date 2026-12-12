@@ -501,25 +501,32 @@ pub fn recovered(
     model_class: Option<&str>,
     observed_at: u64,
 ) -> Result<ReleaseOutcome, String> {
-    recovered_for_registration(site, provider, account, model_class, observed_at, None)
+    let outcome =
+        bad_marks::release_for_class(&site.root, provider, account, model_class, observed_at)?;
+    Ok(report_recovery(site, provider, account, model_class, observed_at, outcome))
 }
 
-pub(crate) fn recovered_for_registration(
+pub(crate) fn recovered_zai_response(
+    site: &Site,
+    account: &str,
+    model: &str,
+    at_ms: u64,
+    generation: uuid::Uuid,
+) -> Result<ReleaseOutcome, String> {
+    let class = bad_marks::normalize_model_class(model);
+    let outcome =
+        bad_marks::recover_at_proxy(&site.root, account, generation, class.as_deref(), at_ms)?;
+    Ok(report_recovery(site, "zai", account, class.as_deref(), at_ms / 1000, outcome))
+}
+
+fn report_recovery(
     site: &Site,
     provider: &str,
     account: &str,
     model_class: Option<&str>,
     observed_at: u64,
-    generation: Option<uuid::Uuid>,
-) -> Result<ReleaseOutcome, String> {
-    let outcome = bad_marks::release_for_registration(
-        &site.root,
-        provider,
-        account,
-        model_class,
-        observed_at,
-        generation,
-    )?;
+    outcome: ReleaseOutcome,
+) -> ReleaseOutcome {
     let class = model_class.and_then(bad_marks::normalize_model_class);
     match &outcome {
         ReleaseOutcome::Cleared(marks) => {
@@ -539,7 +546,7 @@ pub(crate) fn recovered_for_registration(
             }
         }
     }
-    Ok(outcome)
+    outcome
 }
 
 /// Publish one recovery per scope a success on `class` speaks for.

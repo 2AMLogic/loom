@@ -347,7 +347,7 @@ fn hold_for_fleet(
     }
     // A releases file that cannot be read frees nothing: every fleet failure
     // then holds, which is the direction that only ever withholds.
-    let mut releases = match super::bad_marks::read_releases(&site.root, provider) {
+    let releases = match super::bad_marks::read_releases(&site.root, provider) {
         Ok(releases) => releases,
         Err(error) => {
             log::warn!(
@@ -359,14 +359,6 @@ fn hold_for_fleet(
     };
     let now = super::bad_marks::epoch_now();
     for account in accounts.iter_mut().filter(|a| a.selectable()) {
-        if provider == "zai" {
-            // A local success can reach selection before the proxy finishes
-            // installing or announcing its recovery to the captain.
-            releases.extend(
-                super::bad_marks::published_zai_releases(&site.root, &account.name)
-                    .unwrap_or_default(),
-            );
-        }
         let Some(hold) = snapshot.hold(provider, &account.name, model_class, now, &releases) else {
             continue;
         };

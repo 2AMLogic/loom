@@ -416,7 +416,6 @@ async fn forward(
     // before it refused a later one is ordered before that refusal, and
     // cannot clear its mark.
     let response_at_ms = bad_marks::epoch_now_ms();
-    let answered_at = response_at_ms / 1000;
     // Evidence for a later rotation request (#8818): what the upstream said
     // about THIS credential generation, observed here, never reported by the
     // container.
@@ -465,13 +464,10 @@ async fn forward(
                 observe::Tap::new(started, false).finish(status.as_u16(), Some(&error_body));
             (context, observation)
         });
-        let mark = |queued| async move {
-            if let Some((class, model)) = classification.zip(model.as_deref()) {
-                bad_mark_at_proxy(record.clone(), class, reset_text, response_at_ms, model, queued)
-                    .await;
-            }
-        };
-        let reply = async {
+        // Reply first, mark second: the harness gets its 429 without waiting
+        // on the pool's `mkdir` lock, and a client that already hung up still
+        // gets its account marked.
+        let replied = async {
             let mut out = format!("HTTP/1.1 {} \r\n{header_lines}", status.as_u16());
             out.push_str(&format!(
                 "content-length: {}\r\nconnection: close\r\n\r\n",
@@ -481,23 +477,14 @@ async fn forward(
             stream.write_all(&error_body).await?;
             stream.flush().await?;
             stream.shutdown().await
-        };
-        let (replied, ()) = if record.provider == "zai" {
-            // The next request can recover the receipt as soon as this reply
-            // arrives. Applying it and publishing it may wait on the pool.
-            let (queued, ready) = tokio::sync::oneshot::channel();
-            tokio::join!(
-                async {
-                    let _ = ready.await;
-                    reply.await
-                },
-                mark(Some(queued))
-            )
-        } else {
-            (reply.await, mark(None).await)
-        };
+        }
+        .await;
         if let Some((context, observation)) = &error_observation {
             observe::publish(context, &record.provider, &record.launch_id, observation);
+        }
+        if let (Some(classification), Some(model)) = (classification, model) {
+            bad_mark_at_proxy(record.clone(), classification, reset_text, response_at_ms, &model)
+                .await;
         }
         return replied;
     }
@@ -514,7 +501,7 @@ async fn forward(
     let mut response_bytes: u64 = 0;
     // Usage is recorded after this block whether or not it succeeds, so a
     // client that disconnects mid-stream still has its bytes counted.
-    let relay = async {
+    let streamed = async {
         let mut out = format!("HTTP/1.1 {} \r\n{header_lines}", status.as_u16());
         out.push_str("transfer-encoding: chunked\r\nconnection: close\r\n\r\n");
         stream.write_all(out.as_bytes()).await?;
@@ -544,19 +531,6 @@ async fn forward(
                 }
             }
         }
-        std::io::Result::Ok(())
-    };
-    // Relay immediately. Publish successful evidence before the client can
-    // follow this response with another request. Installation and fleet
-    // recovery happen independently of response completion.
-    let receipt = async {
-        if let Some(model) = model.as_deref().filter(|_| record.provider == "zai") {
-            queue_zai_success(record, model, response_at_ms).await;
-        }
-    };
-    let (relayed, ()) = tokio::join!(relay, receipt);
-    let streamed = async {
-        relayed?;
         stream.write_all(b"0\r\n\r\n").await?;
         stream.flush().await?;
         stream.shutdown().await
@@ -573,35 +547,9 @@ async fn forward(
     // connected, so a harness that exits on this response still has its
     // success weighed.
     if let Some(model) = model {
-        recover_at_proxy(record.clone(), model, answered_at).await;
+        recover_at_proxy(record.clone(), model, response_at_ms).await;
     }
     streamed
-}
-
-async fn queue_zai_success(record: &Record, model: &str, at_ms: u64) {
-    let (Some(site), Some(account)) = (record.site(), record.pool_account()) else {
-        return;
-    };
-    let site = site.clone();
-    let account = account.to_owned();
-    let model = model.to_owned();
-    let generation = record.pool_generation;
-    let (queued, ready) = tokio::sync::oneshot::channel();
-    tokio::task::spawn_blocking(move || {
-        if let Err(error) = bad_marks::observe_zai(
-            &site.root,
-            &account,
-            generation,
-            Some(&model),
-            bad_marks::ZaiResponse::Success { at_ms },
-            || {
-                let _ = queued.send(());
-            },
-        ) {
-            log::warn!("egress-proxy: could not queue Z.ai success: {error}");
-        }
-    });
-    let _ = ready.await;
 }
 
 /// The actual model of a generation request. Metadata, token counts and
@@ -762,7 +710,6 @@ async fn bad_mark_at_proxy(
     reset_text: String,
     response_at_ms: u64,
     model: &str,
-    queued: Option<tokio::sync::oneshot::Sender<()>>,
 ) {
     let observed_at = response_at_ms / 1000;
     use crate::api_keys_pool::{reset, MarkWrite};
@@ -817,11 +764,6 @@ async fn bad_mark_at_proxy(
                 record.pool_generation,
                 model_class.as_deref(),
                 response,
-                || {
-                    if let Some(queued) = queued {
-                        let _ = queued.send(());
-                    }
-                },
             )?
         } else {
             let written = bad_marks::escalate_bad_until_for_class(
@@ -870,7 +812,7 @@ async fn bad_mark_at_proxy(
 /// it releases is [`crate::api_keys_pool::fleet::recovered`]'s: the automatic
 /// marks of this account, on this class or account-wide, that were seen
 /// strictly before it. An operator's hold and any newer refusal still stand.
-async fn recover_at_proxy(record: Record, model: String, observed_at: u64) {
+async fn recover_at_proxy(record: Record, model: String, response_at_ms: u64) {
     let (Some(site), Some(account)) =
         (record.site().cloned(), record.pool_account().map(str::to_string))
     else {
@@ -880,14 +822,17 @@ async fn recover_at_proxy(record: Record, model: String, observed_at: u64) {
     let launch_id = record.launch_id.clone();
     let (marked, key) = (provider.clone(), account.clone());
     let outcome = tokio::task::spawn_blocking(move || {
-        fleet::recovered_for_registration(
-            &site,
-            &marked,
-            &key,
-            Some(&model),
-            observed_at,
-            (marked == "zai").then_some(record.pool_generation),
-        )
+        if marked == "zai" {
+            fleet::recovered_zai_response(
+                &site,
+                &key,
+                &model,
+                response_at_ms,
+                record.pool_generation,
+            )
+        } else {
+            fleet::recovered(&site, &marked, &key, Some(&model), response_at_ms / 1000)
+        }
     })
     .await;
     match outcome {

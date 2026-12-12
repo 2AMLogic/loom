@@ -12,7 +12,7 @@
 //! reviewer can check without docker, a provider key and a fleet host. The
 //! end-to-end run is the issue's own out-of-band acceptance criterion.
 
-use super::test_support::settled;
+use super::wait_for;
 use super::*;
 use crate::worker_spawn::containment;
 use serde_json::json;
@@ -1192,20 +1192,14 @@ async fn zai_proxy_counts_requests_and_owns_the_log_replay() {
     let mark = |class| {
         bad_marks::active_mark_for_class(&root, "zai", "alpha", Some(class), bad_marks::epoch_now())
             .unwrap()
-            .unwrap()
     };
-    let healthy = register(&success, "glm-5");
-    for _ in 0..3 {
-        assert!(send(&healthy, "glm-5").await.starts_with("HTTP/1.1 200"));
-    }
-    assert!(!root.join("zai/.bad_accounts.backoff.queue").exists());
-    assert!(!root.join("zai/.bad_accounts.backoff.json").exists());
 
     for range in [24..=36, 48..=72] {
         assert!(send(&key, "glm-5").await.starts_with("HTTP/1.1 429"));
-        settled(&root.join("zai")).await;
-        let m = mark("glm-5");
-        assert!(range.contains(&(m.resets_at.unwrap() - m.marked_at)), "{m:?}");
+        wait_for(|| {
+            mark("glm-5").filter(|m| range.contains(&(m.resets_at.unwrap() - m.marked_at)))
+        })
+        .await;
     }
     let log = format!("# LOOM_LAUNCH {{\"credentialSource\":\"pool\",\"credentialProvider\":\"zai\",\"credentialAccount\":\"alpha\",\"credentialProxied\":true,\"model\":\"glm-5\",\"runtime\":\"opencode\"}}\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}");
     let replay = |reset| {
@@ -1215,11 +1209,12 @@ async fn zai_proxy_counts_requests_and_owns_the_log_replay() {
             .mark
             .is_none());
     };
-    replay(mark("glm-5").resets_at.unwrap());
+    replay(mark("glm-5").unwrap().resets_at.unwrap());
     assert!(send(&key, "glm-5").await.starts_with("HTTP/1.1 429"));
-    settled(&root.join("zai")).await;
-    let third = mark("glm-5");
-    assert!((96..=144).contains(&(third.resets_at.unwrap() - third.marked_at)));
+    let third = wait_for(|| {
+        mark("glm-5").filter(|m| (96..=144).contains(&(m.resets_at.unwrap() - m.marked_at)))
+    })
+    .await;
     assert!(send(&register(&success, "glm-5"), "glm-5")
         .await
         .starts_with("HTTP/1.1 200"));
@@ -1227,7 +1222,9 @@ async fn zai_proxy_counts_requests_and_owns_the_log_replay() {
     assert!(send(&register(&limited, "glm-5-flash"), "glm-5-flash")
         .await
         .starts_with("HTTP/1.1 429"));
-    settled(&root.join("zai")).await;
-    let first = mark("glm-5-flash");
+    let first = wait_for(|| {
+        mark("glm-5-flash").filter(|m| (24..=36).contains(&(m.resets_at.unwrap() - m.marked_at)))
+    })
+    .await;
     assert!((24..=36).contains(&(first.resets_at.unwrap() - first.marked_at)));
 }

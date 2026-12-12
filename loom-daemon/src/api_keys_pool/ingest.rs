@@ -352,6 +352,26 @@ pub fn ingest_launch_log_since(
         anchor,
         exit_code,
         evidence_at,
+        None,
+        &[],
+    )
+}
+
+pub(crate) fn ingest_launch_log_from_file(
+    workspace: &Path,
+    contents: &str,
+    log_path: &Path,
+    anchor: &str,
+    exit_code: Option<i32>,
+    evidence_at: Option<u64>,
+) -> Option<LaunchFeedback> {
+    ingest_launch_region(
+        workspace,
+        region_after(contents, anchor)?,
+        anchor,
+        exit_code,
+        evidence_at,
+        Some(log_path),
         &[],
     )
 }
@@ -364,9 +384,10 @@ pub(crate) fn ingest_launch_region(
     dispatch: &str,
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
+    log_path: Option<&Path>,
     pending: &[Arc<ZaiLiveEvidence>],
 ) -> Option<LaunchFeedback> {
-    ingest_with_site(region, dispatch, exit_code, evidence_at, pending, |record| {
+    ingest_with_site(region, dispatch, exit_code, evidence_at, log_path, pending, |record| {
         record.site(workspace)
     })
 }
@@ -379,9 +400,15 @@ pub fn ingest_launch_log_in(
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
-    ingest_with_site(region_after(contents, anchor)?, anchor, exit_code, evidence_at, &[], |_| {
-        Ok(site.clone())
-    })
+    ingest_with_site(
+        region_after(contents, anchor)?,
+        anchor,
+        exit_code,
+        evidence_at,
+        None,
+        &[],
+        |_| Ok(site.clone()),
+    )
 }
 
 fn ingest_with_site(
@@ -389,6 +416,7 @@ fn ingest_with_site(
     dispatch: &str,
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
+    log_path: Option<&Path>,
     pending: &[Arc<ZaiLiveEvidence>],
     resolve: impl FnOnce(&LaunchRecord) -> Result<super::fleet::Site, String>,
 ) -> Option<LaunchFeedback> {
@@ -442,7 +470,7 @@ fn ingest_with_site(
                         .filter(|batch| batch.launch == launch && batch.record == record)
                         .flat_map(|batch| batch.events.iter().cloned()),
                 );
-                persist_zai_events(&site, &record, &launch, &mut parsed.events, false)?;
+                persist_zai_events(&site, &record, &launch, log_path, &mut parsed.events, false)?;
             }
             if classification.is_some_and(|c| c.marks_bad()) {
                 bad_marks::active_mark_for_class(
@@ -497,11 +525,12 @@ fn ingest_with_site(
     Some(feedback)
 }
 
-/// Write each unproxied response through the same journal at live and exit time.
+/// Commit each unproxied response and its cursor together at live and exit time.
 fn persist_zai_events(
     site: &super::fleet::Site,
     record: &LaunchRecord,
     launch: &str,
+    log_path: Option<&Path>,
     events: &mut [(usize, bad_marks::ZaiObservation)],
     live: bool,
 ) -> Result<Option<Vec<(Classification, bad_marks::MarkWrite)>>, String> {
@@ -532,6 +561,15 @@ fn persist_zai_events(
             *configured = *window;
         }
     }
+    if events.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let launch = bad_marks::LaunchSource {
+        id: launch,
+        file: log_path,
+        retention_secs: crate::worktree_ops::clean::resolve_log_retention_days(&site.workspace)
+            .saturating_mul(86400),
+    };
     let writes = if live {
         let Some(writes) = bad_marks::try_observe_zai_launch(
             root,
@@ -599,7 +637,7 @@ fn proxy_dispatch_line(line: &str) -> bool {
 }
 
 /// After each poll we keep only the response that can receive continuation
-/// lines. First observation times live in the pool's response journal.
+/// lines. First observation times live in the pool's saved cursor.
 #[derive(Debug)]
 pub(crate) struct ZaiLiveLog {
     body: String,
@@ -648,6 +686,7 @@ impl ZaiLiveLog {
 
     pub(super) fn take_evidence(
         &mut self,
+        log_path: &Path,
         record: &LaunchRecord,
         anchor: &str,
     ) -> Option<ZaiLiveEvidence> {
@@ -678,6 +717,7 @@ impl ZaiLiveLog {
         (self.pending_line, self.pending) = keep.unwrap_or_else(|| (self.lines, String::new()));
         (!events.is_empty()).then(|| ZaiLiveEvidence {
             record: record.clone(),
+            log_path: log_path.to_owned(),
             launch: zai_launch_id(record, &self.body, anchor, || &self.first_event).into_owned(),
             events,
         })
@@ -685,6 +725,7 @@ impl ZaiLiveLog {
 }
 
 pub(crate) struct ZaiLiveEvidence {
+    log_path: std::path::PathBuf,
     record: LaunchRecord,
     launch: String,
     events: Vec<(usize, bad_marks::ZaiObservation)>,
@@ -697,8 +738,14 @@ impl ZaiLiveEvidence {
     ) -> Result<Option<Vec<LaunchFeedback>>, String> {
         let site = self.record.site(workspace)?;
         let mut events = self.events.clone();
-        let Some(writes) =
-            persist_zai_events(&site, &self.record, &self.launch, &mut events, true)?
+        let Some(writes) = persist_zai_events(
+            &site,
+            &self.record,
+            &self.launch,
+            Some(&self.log_path),
+            &mut events,
+            true,
+        )?
         else {
             return Ok(None);
         };
@@ -1610,7 +1657,7 @@ pub fn ingest_launch_log_at_since(
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
     let contents = std::fs::read_to_string(log_path).ok()?;
-    ingest_launch_log_since(workspace, &contents, anchor, exit_code, evidence_at)
+    ingest_launch_log_from_file(workspace, &contents, log_path, anchor, exit_code, evidence_at)
 }
 
 #[cfg(test)]

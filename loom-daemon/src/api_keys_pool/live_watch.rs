@@ -259,10 +259,10 @@ impl LiveWatch {
         self.decided = false;
     }
 
-    pub(crate) fn take_zai_evidence(&mut self) -> Option<ZaiLiveEvidence> {
+    pub(crate) fn take_zai_evidence(&mut self, log_path: &Path) -> Option<ZaiLiveEvidence> {
         self.zai
             .as_mut()?
-            .take_evidence(self.record.as_ref()?, &self.anchor)
+            .take_evidence(log_path, self.record.as_ref()?, &self.anchor)
     }
 
     fn decision(&mut self) -> Option<LiveExhaustion> {
@@ -290,13 +290,13 @@ impl LiveWatch {
 /// `(dev, inode)` identifying the open log, so [`LiveWatch::poll`] notices a
 /// replacement that is not shorter than what was already read.
 #[cfg(unix)]
-fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+pub(super) fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     Some((meta.dev(), meta.ino()))
 }
 
 #[cfg(not(unix))]
-fn file_identity(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+pub(super) fn file_identity(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 

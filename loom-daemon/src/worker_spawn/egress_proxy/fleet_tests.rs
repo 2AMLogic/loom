@@ -10,9 +10,7 @@
 //! outranks ([`past`]).
 
 use super::registry::{Record, Registry};
-#[cfg(unix)]
-use super::test_support::pending_journal;
-use super::test_support::settled;
+use super::wait_for;
 use super::{server, HeaderStyle, Placeholder, Upstream};
 use crate::api_keys_pool::bad_marks;
 use crate::api_keys_pool::fleet::{Captain, Link, Site};
@@ -562,45 +560,6 @@ async fn a_peers_first_success_releases_the_key_and_a_new_refusal_marks_it_again
     assert_eq!(chosen(&b, Some(CLASS)), "beta");
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn a_proxy_refusal_interrupted_after_prepare_is_visible_to_the_first_reader() {
-    use crate::api_keys_pool::ingest::ingest_launch_log_in;
-    let captain = TestCaptain::start();
-    let upstream = scripted_upstream(vec![(429, RATE_LIMITED)]).await;
-    for replay_first in [false, true] {
-        let (_dir, site) = host(&captain, "host-a", &["alpha"]);
-        let dir = site.root.join(PROVIDER);
-        let marks = dir.join(bad_marks::BAD_MARKS_FILE);
-        let pending = dir.join(".bad_accounts.backoff.pending.json");
-        // The marks file reads as absent until prepare, then as an invalid
-        // marks document. This interrupts install without a process-wide fault.
-        std::os::unix::fs::symlink(&pending, &marks).unwrap();
-        let (addr, key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
-        assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
-        // The reply only waits for the receipt; the journal comes from the
-        // writer, which stops there because the marks file is invalid.
-        pending_journal(&pending).await;
-        assert!(select_api_key_in(&site, PROVIDER, Some(ENV), Some(CLASS), None).is_err());
-        std::fs::remove_file(marks).unwrap();
-        let log = format!("# LOOM_LAUNCH {{\"credentialSource\":\"pool\",\"credentialProvider\":\"zai\",\"credentialAccount\":\"alpha\",\"credentialProxied\":true,\"model\":\"{CLASS}\",\"runtime\":\"opencode\"}}\n{RATE_LIMITED}");
-        let replay = || {
-            ingest_launch_log_in(&site, &log, "", Some(1), None)
-                .unwrap()
-                .mark
-                .unwrap()
-        };
-        if replay_first {
-            assert_eq!(replay().model_class.as_deref(), Some(CLASS));
-        }
-        assert!(select_api_key_in(&site, PROVIDER, Some(ENV), Some(CLASS), None).is_err());
-        assert!(!pending.exists());
-        let mark = replay();
-        assert!((24..=36).contains(&(mark.resets_at.unwrap() - mark.observed_at.unwrap())));
-        assert_eq!(active(&site, "alpha", Some(CLASS)), Some(mark));
-    }
-}
-
 #[tokio::test]
 async fn a_proxy_success_prevents_delayed_refusals_from_restoring_its_model_hold() {
     use crate::api_keys_pool::ingest::ingest_launch_log_in;
@@ -613,6 +572,14 @@ async fn a_proxy_success_prevents_delayed_refusals_from_restoring_its_model_hold
     let before_success = now() - 10;
     assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 200"));
 
+    wait_for(|| {
+        site.root
+            .join(PROVIDER)
+            .join(bad_marks::BAD_MARKS_FILE)
+            .is_file()
+            .then_some(())
+    })
+    .await;
     let ingest = |id: &str, model: &str, evidence: &str, at| {
         let launch = json!({
             "launchId": id,
@@ -640,41 +607,8 @@ async fn a_proxy_success_prevents_delayed_refusals_from_restoring_its_model_hold
 
     past(now()).await;
     assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
-    settled(&site.root.join(PROVIDER)).await;
-    let mark = active(&site, "alpha", Some(CLASS)).unwrap();
+    let mark = wait_for(|| active(&site, "alpha", Some(CLASS))).await;
     assert!((24..=36).contains(&(mark.resets_at.unwrap() - mark.observed_at.unwrap())));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn a_busy_success_writer_for_alpha_leaves_betas_response_complete() {
-    let captain = TestCaptain::start();
-    let (_dir, site) = host(&captain, "host-a", &["alpha", "beta"]);
-    let upstream = scripted_upstream(vec![(200, OK)]).await;
-    let (alpha_addr, alpha_key) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
-    let (beta_addr, beta_key) = start_proxy(&site, &upstream, "beta", Some(CLASS)).await;
-    assert!(send(alpha_addr, alpha_key.as_str())
-        .await
-        .starts_with("HTTP/1.1 200"));
-    let dir = site
-        .root
-        .join(PROVIDER)
-        .join(".bad_accounts.backoff.success");
-    let legacy = std::fs::File::open(&dir).unwrap();
-    legacy.lock().unwrap();
-    let alpha = std::fs::File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("alpha.lock"))
-        .unwrap();
-    alpha.lock().unwrap();
-    let reply =
-        tokio::time::timeout(Duration::from_secs(2), send(beta_addr, beta_key.as_str())).await;
-    drop(alpha);
-    drop(legacy);
-    let reply = reply.expect("beta's HTTP response must finish while alpha's writer is blocked");
-    assert!(reply.starts_with("HTTP/1.1 200") && reply.contains(OK), "{reply}");
 }
 
 #[tokio::test]
@@ -705,7 +639,6 @@ async fn a_retired_proxys_in_flight_success_preserves_the_replacements_hold() {
             kind: crate::api_keys_pool::classify::Classification::RateLimited,
             source: crate::api_keys_pool::reset::CooldownSource::ProviderReset,
         },
-        || {},
     )
     .unwrap();
     stream
@@ -716,8 +649,7 @@ async fn a_retired_proxys_in_flight_success_preserves_the_replacements_hold() {
         .unwrap();
     stream.shutdown().await.unwrap();
     assert!(running.await.unwrap().starts_with("HTTP/1.1 200"));
-    // The completed client response also means the early success publisher has returned.
-    // A new refusal imports any success it left behind.
+    // A new refusal on the replacement must preserve its provider hold.
     bad_marks::observe_zai(
         &site.root,
         "alpha",
@@ -726,7 +658,6 @@ async fn a_retired_proxys_in_flight_success_preserves_the_replacements_hold() {
         bad_marks::ZaiResponse::Refusal {
             at_ms: bad_marks::epoch_now_ms(),
         },
-        || {},
     )
     .unwrap();
     assert_eq!(active(&site, "alpha", Some(CLASS)).unwrap().resets_at, Some(t + 1800));
@@ -734,7 +665,7 @@ async fn a_retired_proxys_in_flight_success_preserves_the_replacements_hold() {
 }
 
 #[tokio::test]
-async fn selection_uses_published_success_while_recovery_is_blocked() {
+async fn selection_uses_the_installed_mark_until_recovery_commits() {
     let captain = TestCaptain::start();
     let (_dir, site) = host(&captain, "host-a", &["alpha", "beta"]);
     let (failing, _) =
@@ -744,16 +675,16 @@ async fn selection_uses_published_success_while_recovery_is_blocked() {
     let refusal = captain.reported(1)[0]["observations"][0]["observed_at"]
         .as_u64()
         .unwrap();
-    settled(&site.root.join(PROVIDER)).await;
     past(refusal).await;
     let lock = site.root.join(PROVIDER).join(".bad_accounts.lock");
     std::fs::create_dir(&lock).unwrap();
     let success = scripted_upstream(vec![(200, OK)]).await;
     let (addr, key) = start_proxy(&site, &success, "alpha", Some(CLASS)).await;
     assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 200"));
-    assert_eq!(chosen(&site, Some(CLASS)), "alpha");
+    assert_eq!(chosen(&site, Some(CLASS)), "beta");
     std::fs::remove_dir(lock).unwrap();
     captain.reported(2);
+    assert_eq!(chosen(&site, Some(CLASS)), "alpha");
 }
 
 #[tokio::test]
@@ -788,16 +719,18 @@ async fn a_contended_pool_forwards_success_and_orders_the_next_refusals() {
         uuid::Uuid::nil(),
         Some("next"),
         bad_marks::ZaiResponse::Refusal { at_ms: refused_at },
-        || {},
     )
     .unwrap();
-    let first = active(&site, "alpha", Some("next")).unwrap();
+    let first = wait_for(|| {
+        active(&site, "alpha", Some("next"))
+            .filter(|m| (24..=36).contains(&(m.resets_at.unwrap() - refused_at / 1000)))
+    })
+    .await;
     assert!((24..=36).contains(&(first.resets_at.unwrap() - refused_at / 1000)), "{first:?}");
     assert!(send_request(addr, key.as_str(), "/v1/messages", "again")
         .await
         .starts_with("HTTP/1.1 429"));
-    settled(&site.root.join(PROVIDER)).await;
-    let second = active(&site, "alpha", Some("again")).unwrap();
+    let second = wait_for(|| active(&site, "alpha", Some("again"))).await;
     assert!(
         (48..=72).contains(&(second.resets_at.unwrap() - second.marked_at)),
         "{second:?}"
@@ -818,12 +751,6 @@ async fn a_contended_pool_forwards_the_refusal_and_replays_it_once() {
         .await
         .expect("the pool lock must not delay the provider response");
     assert!(reply.starts_with("HTTP/1.1 429") && reply.contains(RATE_LIMITED), "{reply}");
-    let queue = site.root.join(PROVIDER).join(".bad_accounts.backoff.queue");
-    let receipts: Vec<_> = std::fs::read_dir(&queue)
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(receipts.len(), 1, "the refusal is durable before the client gets the reply");
     let replied_at = now();
     past(replied_at).await;
     std::fs::remove_dir(lock).unwrap();
@@ -834,15 +761,15 @@ async fn a_contended_pool_forwards_the_refusal_and_replays_it_once() {
             .mark
             .unwrap()
     };
+    captain.reported(1);
     let first = replay();
     assert!((started..=replied_at).contains(&first.observed_at.unwrap()), "{first:?}");
     assert!((24..=36).contains(&(first.resets_at.unwrap() - first.observed_at.unwrap())));
     assert_eq!(chosen(&site, Some(CLASS)), "beta");
     assert_eq!(chosen(&site, Some("other-model")), "alpha");
     assert_eq!(replay(), first);
-    assert_eq!(std::fs::read_dir(queue).unwrap().count(), 0);
     assert!(send(addr, key.as_str()).await.starts_with("HTTP/1.1 429"));
-    settled(&site.root.join(PROVIDER)).await;
+    captain.reported(2);
     let second = replay();
     assert!((48..=72).contains(&(second.resets_at.unwrap() - second.observed_at.unwrap())));
 }

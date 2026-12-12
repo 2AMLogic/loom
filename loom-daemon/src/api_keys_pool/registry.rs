@@ -170,11 +170,9 @@ pub(super) fn is_retiring(path: &Path) -> Result<bool, String> {
 
 // A registration predating rotation is generation zero. The random, nonsecret
 // identifier survives removal so a name-only legacy launch can never claim the
-// replacement. Both retirement and replacement hold the store and account locks.
+// replacement. Both retirement and replacement hold the marks lock.
 fn generation_path(root: &Path, name: &str) -> PathBuf {
-    provider_dir(root, "zai")
-        .join(".bad_accounts.backoff.success")
-        .join(format!("{name}.generation"))
+    provider_dir(root, "zai").join(format!(".{name}.generation"))
 }
 
 pub(crate) fn zai_generation(root: &Path, name: &str) -> Result<uuid::Uuid, String> {
@@ -515,7 +513,7 @@ pub fn add(
     let path = account_path(root, provider, name);
     {
         let _locks = (provider == "zai")
-            .then(|| bad_marks::lock_zai_retirement(root, name))
+            .then(|| bad_marks::lock_store(root, "zai"))
             .transpose()?;
         if path.try_exists().map_err(|e| e.to_string())? {
             if !force {
@@ -640,7 +638,7 @@ fn remove_zai(root: &Path, name: &str, account: &Path) -> Result<(), String> {
     if !exists(account)? {
         return Err(format!("no such account zai/{name}"));
     }
-    let _retirement = bad_marks::lock_zai_retirement(root, name)?;
+    let _retirement = bad_marks::lock_store(root, "zai")?;
     if !exists(account)? {
         return Err(format!("no such account zai/{name}"));
     }
