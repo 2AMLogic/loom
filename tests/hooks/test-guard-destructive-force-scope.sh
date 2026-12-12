@@ -228,6 +228,37 @@ assert_ask "forceScope protected (#5156): cd into an unresolvable directory stil
 assert_ask_env "forceScope protected (#5156): cd-prefixed push naming a protected refspec branch still asks (explicit-refspec path untouched)" \
     "LOOM_DEFAULT_BRANCH=develop" "cd $FORCE_CD_WT && git push --force origin develop" "$FORCE_CD_REPO"
 
+# #17064: a cd behind a backslash-ESCAPED separator (\; \& \|) is not a cd.
+# qsplit() cuts there too and parse_force_ops() read the tail of the cut as a
+# command, so the force ops below were judged against the worktree although
+# bash hands `;`, `cd` and the path to echo and runs the git command in the
+# MAIN checkout. Each row gets the verdict of its operation alone there (the
+# two rows after them). Read back under bash 5.2.21; probed on origin/main @
+# db649a2cf, where the first four rows ALLOWED and every other row already had
+# this verdict.
+assert_ask_reason_matches "forceScope protected (#17064): 'echo a\; cd <worktree>; git reset --hard own branch' runs in the main checkout and asks" \
+    "echo a\; cd $FORCE_CD_WT; git reset --hard origin/feature/issue-1" "targets protected branch" "$FORCE_CD_REPO"
+assert_ask_reason_matches "forceScope protected (#17064): 'echo a\; cd <worktree>; git push --force' runs in the main checkout and asks" \
+    "echo a\; cd $FORCE_CD_WT; git push --force" "targets protected branch" "$FORCE_CD_REPO"
+assert_ask "forceScope protected (#17064): 'echo a\& cd <worktree>; git reset --hard own branch' asks" \
+    "echo a\& cd $FORCE_CD_WT; git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+assert_ask "forceScope protected (#17064): 'echo a\| cd <worktree>; git push --force' asks" \
+    "echo a\| cd $FORCE_CD_WT; git push --force" "$FORCE_CD_REPO"
+# Same verdict as the operation alone in the main checkout.
+assert_ask "forceScope protected (#17064): 'git reset --hard origin/feature/issue-1' alone asks in the main checkout" \
+    "git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+assert_ask "forceScope protected (#17064): 'git push --force' alone asks in the main checkout" \
+    "git push --force" "$FORCE_CD_REPO"
+# Controls: the cd is real behind an escaped BACKSLASH ('echo a\\; cd W') and
+# behind a real ';', so both keep allowing; a quoted ';' is data, so it asks.
+# <BS> in a description is one backslash: the harness prints through `echo -e`.
+assert_allow "forceScope protected (#17064 control): 'echo a<BS><BS>; cd <worktree> && git reset --hard own branch' -- escaped backslash, real ';' -- allows" \
+    "echo a\\\\; cd $FORCE_CD_WT && git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+assert_allow "forceScope protected (#17064 control): 'echo a; cd <worktree> && git reset --hard own branch' -- real ';' -- allows" \
+    "echo a; cd $FORCE_CD_WT && git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+assert_ask "forceScope protected (#17064 control): 'echo \"a; cd <worktree>\"; git reset --hard own branch' -- quoted ';' is data -- still asks" \
+    "echo \"a; cd $FORCE_CD_WT\"; git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+
 # #5315: the SAME cd-tracking here now tilde/$HOME-expands its argument via
 # expand_cd_arg(). With HOME set to the main repo root, `cd ~/.loom/worktrees/
 # issue-1` must resolve to the worktree exactly like the literal-path control
