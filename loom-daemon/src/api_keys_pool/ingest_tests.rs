@@ -1947,13 +1947,12 @@ fn zai_healthy_proxy_success_preserves_late_launch_hold_for_its_model() {
         .mark
         .expect("success must preserve an earlier refusal's model hold");
     assert!((T0 + 21..=T0 + 33).contains(&mark.resets_at.unwrap()), "{mark:?}");
-    let select = |class| {
-        select_api_key_for(tmp.path(), "zai", Some("TEST_KEY"), Some(class), None)
-            .unwrap()
-            .name
-    };
-    assert_eq!(select("glm-5"), "beta");
-    assert_eq!(select("glm-5.1"), "alpha");
+    let chosen =
+        select_api_key_for(tmp.path(), "zai", Some("TEST_KEY"), Some("glm-5"), None).unwrap();
+    assert_eq!(chosen.name, "beta");
+    assert!(bad_marks::active_mark_for_class(&root, "zai", "alpha", Some("glm-5.1"), T0)
+        .unwrap()
+        .is_none());
 }
 
 #[test]
