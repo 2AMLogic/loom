@@ -4994,6 +4994,13 @@ assert_allow_in_worktree "write-confinement (#16923 review 4 control): an export
     "export OUT=/tmp; bash <<'EOF'
 $_write16923
 EOF" "$WT_LINKED_DIR"
+# Standard launch spellings reach the stdin reader with the same environment.
+for _launch16923 in '/bin/bash' 'command -p bash -eu' 'command -- bash -eu' 'env bash -eu'; do
+    assert_allow_in_worktree "write-confinement (#16923): '$_launch16923' keeps the prefix environment" \
+        "OUT=src $_launch16923 <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+done
 # Export and readonly are shell attributes even when the name has no value.
 # The guard receives command text only; none of these fixture writes run.
 for _export16923 in 'export OUT' 'declare -x OUT' 'typeset -x OUT'; do

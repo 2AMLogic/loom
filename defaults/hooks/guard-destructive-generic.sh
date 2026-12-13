@@ -14982,7 +14982,15 @@ function write_heredoc_reader(words, first, count,   shell, k, word, enable, std
     launch_allexport = 0
     shell = cmdword_static(words[first])
     # `command` runs the shell itself, with the same environment.
-    if (shell == "command" && first < count) { first++; shell = cmdword_static(words[first]) }
+    # `command [-p] [--]` and a bare `env` leave the environment intact.
+    while ((shell == "command" || shell == "env") && first < count) {
+        first++
+        if (shell == "command") {
+            while (first < count && (words[first] == "-p" || words[first] == "--")) first++
+        }
+        shell = cmdword_static(words[first])
+    }
+    sub(/^.*\//, "", shell)
     if (shell !~ /^(bash|sh|zsh|dash|ksh)$/ || write_function_binding(shell) || binding_uncertain) return ""
     if (shell !~ /^(bash|sh|dash)$/)
         return (first == count || (first + 1 == count && words[count] == "-s")) ? shell : ""
