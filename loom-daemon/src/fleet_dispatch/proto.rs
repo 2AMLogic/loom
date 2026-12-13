@@ -103,6 +103,7 @@ pub const REFUSE_REASONS: &[&str] = &[
     "spawn_failed",
     "label_flip_failed",
     "workspace_commands_missing",
+    crate::sweep_registry::step_spawn::UNRESOLVED,
     "install_incompatible",
     "token_selection_failed",
     "no_token_pool",

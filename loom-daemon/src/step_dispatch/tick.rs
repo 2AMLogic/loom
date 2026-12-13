@@ -530,7 +530,9 @@ pub fn disposition_of(reason: &str) -> Qd {
         | "model_runtime_mismatch"
         | "admission_refused" => Qd::HostConstraint,
         "roll_paused" => Qd::DeferredCapacity,
-        "workspace_commands_missing" => Qd::WorkspaceCommandsMissing,
+        "workspace_commands_missing" | crate::sweep_registry::step_spawn::UNRESOLVED => {
+            Qd::WorkspaceCommandsMissing
+        }
         crate::sweep_registry::ALREADY_LANDED_REASON => Qd::AlreadyLanded,
         PASS_MERGE => Qd::LeaseHeld,
         _ => Qd::DispatchError,

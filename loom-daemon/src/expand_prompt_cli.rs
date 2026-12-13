@@ -161,6 +161,27 @@ pub fn expand_adapter_role_prompt(
     timeout_secs: Option<&str>,
     deadline_utc: Option<&str>,
 ) -> String {
+    expand_adapter_role_prompt_with(
+        repo_root,
+        prompt,
+        profile,
+        started_utc,
+        timeout_secs,
+        deadline_utc,
+        Path::is_file,
+    )
+}
+
+/// Run the adapter's lookup against the files visible to its launch.
+pub(crate) fn expand_adapter_role_prompt_with(
+    repo_root: &Path,
+    prompt: &str,
+    profile: &str,
+    started_utc: Option<&str>,
+    timeout_secs: Option<&str>,
+    deadline_utc: Option<&str>,
+    is_file: impl Fn(&Path) -> bool,
+) -> String {
     if !prompt.starts_with("/loom:") || prompt.to_ascii_lowercase().starts_with("/loom:sweep") {
         return prompt.to_string();
     }
@@ -189,7 +210,7 @@ pub fn expand_adapter_role_prompt(
             repo_root.join("defaults/roles-minimal").join(&file),
         ]
         .into_iter()
-        .find(|p| p.is_file());
+        .find(|p| is_file(p));
     }
     if candidate.is_none() {
         candidate = [
@@ -198,7 +219,7 @@ pub fn expand_adapter_role_prompt(
             repo_root.join("defaults/roles").join(&file),
         ]
         .into_iter()
-        .find(|p| p.is_file());
+        .find(|p| is_file(p));
     }
 
     let Some(path) = candidate else {

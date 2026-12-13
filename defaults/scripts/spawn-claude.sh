@@ -1565,6 +1565,11 @@ if [[ "$_loom_print_mode" == "true" ]]; then
                 local _orig="$1" _cand _cbytes
                 _cand="$(loom_expand_role_prompt "$_orig" "${WORKSPACE:-$(pwd)}" "$_exp_mode")"
                 _cbytes="$(LC_ALL=C; printf '%d' "${#_cand}")"
+                # A missing role body leaves the slash invocation intact. Let
+                # Claude resolve it from project or user commands in that case.
+                if [[ "$_orig" == /loom:* && "$_cand" == "$_orig" ]]; then
+                    return 1
+                fi
                 if (( _cbytes <= _max_argv_bytes )); then
                     printf '%s' "$_cand"
                     return 0

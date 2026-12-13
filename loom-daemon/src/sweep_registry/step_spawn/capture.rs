@@ -1112,6 +1112,28 @@ impl SweepRegistry {
             close.extend(at_ceiling.attributes());
         }
         let evidence = self.session_evidence(sweep_id, Some(&log_path), handle);
+        if matches!(end, StepEnd::Exited(Some(0)))
+            && evidence.runtime.as_deref() == Some("claude")
+            && line.is_none()
+            && unlined.is_none()
+        {
+            let unresolved = !marker_noop
+                && verdict.is_none()
+                && pr_number.is_none()
+                && evidence
+                    .log_region
+                    .as_deref()
+                    .is_some_and(|section| super::span::only_command_error(section, role, item));
+            close.insert(
+                "loom.step.missing_outcome.reason".into(),
+                if unresolved {
+                    super::UNRESOLVED
+                } else {
+                    "no_outcome_line"
+                }
+                .into(),
+            );
+        }
         let trace_context =
             self.close_step_span(sweep_id, info.map(|i| i.pid), result, close, &evidence.as_ref());
         // Hermetic fixtures (no forge) keep their tests free of the detached

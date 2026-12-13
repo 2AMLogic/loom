@@ -48,6 +48,19 @@ pub(super) fn run(request: Args) -> Result<i32> {
     // Only carry launch context. HOME, CLAUDE_CONFIG_DIR, PATH, alternate
     // provider keys and host token-pool paths belong to the container.
     env.extend(host::seat_context_env());
+    // Admission and the in-seat adapter must agree on whether the configured
+    // role body fits on argv. Forward only the inputs to that decision.
+    for key in [
+        "LOOM_PROMPT_PROFILE",
+        "LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES",
+        crate::launch_env::STEP_STARTED_UTC_ENV,
+        crate::launch_env::STEP_TIMEOUT_SECS_ENV,
+        crate::launch_env::STEP_DEADLINE_UTC_ENV,
+    ] {
+        if std::env::var_os(key).is_some() {
+            env.push(key.into());
+        }
+    }
     let identity = host::git_identity_env()?;
     env.extend(identity.env);
     let child_env = identity.child_env;

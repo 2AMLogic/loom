@@ -44,6 +44,7 @@ impl SweepRegistry {
             runtime_admission,
             selection,
             None,
+            None,
         )?;
         Ok((spawned.child, spawned.header_anchor))
     }
@@ -68,6 +69,7 @@ impl SweepRegistry {
         runtime_admission: Option<&crate::runtime_admission::ResolvedRuntime>,
         selection: Option<&crate::tokens_pool::private_workspace::dispatch::Selection>,
         resume: Option<&super::resume_handle::RollResumeLaunch>,
+        claude_account: Option<&str>,
     ) -> Result<SpawnedChild> {
         let spawn_bin = self.config.resolve_spawn_bin()?;
 
@@ -448,6 +450,11 @@ impl SweepRegistry {
                     },
                 );
             }
+        }
+        // The same account pin that keeps a resume with its transcript keeps
+        // a fresh slash invocation with the command in its selected home.
+        if let Some(account) = claude_account {
+            cmd.env(crate::roll_pause::resume::RESUME_ACCOUNT_ENV, account);
         }
         let standard_worker = [
             ".loom/scripts/spawn-worker.sh",

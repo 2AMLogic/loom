@@ -499,6 +499,27 @@ fn pinned_claude_account(command: &Command) -> Option<String> {
         .and_then(|value| value.into_string().ok())
 }
 
+/// Resolve the account whose home the command check needs, using the
+/// launcher's draw. Only its name crosses the admission boundary.
+pub(crate) fn step_claude_account(
+    root: &Path,
+    admitted: &crate::runtime_admission::ResolvedRuntime,
+    model: Option<&str>,
+) -> Result<Option<String>, LaunchError> {
+    let mut command = Command::new(&admitted.adapter);
+    command
+        .env("LOOM_ROLE", &admitted.role)
+        .env_remove(crate::roll_pause::resume::RESUME_ACCOUNT_ENV);
+    let args = model.map_or_else(Vec::new, |m| vec!["--model".into(), m.into()]);
+    draw_claude_seat(root, &mut command, &args, &mut std::io::sink())?;
+    let account = pinned_claude_account(&command);
+    if let Some(name) = &account {
+        crate::tokens_pool::account_registry::validate_name(name)
+            .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::Credential))?;
+    }
+    Ok(account)
+}
+
 /// The ambient Anthropic credential names `spawn-claude.sh` scrubs before it
 /// draws a seat (#10413): Claude Code reads an API-key variable ahead of the
 /// OAuth token the pool supplies, so one inherited from the spawning shell

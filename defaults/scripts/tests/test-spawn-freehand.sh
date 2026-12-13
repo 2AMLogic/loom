@@ -263,6 +263,11 @@ _claude_slim_builder="$(run_hermetic_spawn_claude -p "/loom:builder 99")"
 assert_contains "spawn-claude slim-tools (<=100KB) injects inline Time budget header" "$_claude_slim_builder" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
 assert_contains "spawn-claude slim-tools (<=100KB) disables slash commands" "$_claude_slim_builder" "ARG:--disable-slash-commands"
 
+# A user-scope command has no generic role body for the adapter to inline.
+_claude_user_command="$(run_hermetic_spawn_claude -p "/loom:site-local 99")"
+assert_contains "user command reaches Claude unchanged" "$_claude_user_command" "ARG:/loom:site-local 99"
+assert_eq "slash commands remain enabled for a user command" "$(grep -cFx 'ARG:--disable-slash-commands' <<<"$_claude_user_command" || true)" "0"
+
 # 2) Oversized stock role: the split prompts (#17278) keep every role entry point well under
 #    100 KB, so the guard is exercised by lowering LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES for this one
 #    call (judge.md is far above 1000 B) instead of depending on the real prompt size. This is the

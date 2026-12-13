@@ -114,6 +114,8 @@ use crate::tokens_pool::private_workspace::{containment::Preparer, JobKind};
 mod builder_pr_recovery;
 mod builder_rollback;
 pub(crate) mod capture;
+mod claude_command;
+pub(crate) use claude_command::UNRESOLVED;
 pub mod draw_claims;
 pub mod ended;
 pub mod launch_gate;
@@ -325,6 +327,7 @@ impl std::error::Error for StepRefusal {}
 
 /// What a step launches with: its role's resolvers' answer.
 pub(crate) struct StepLaunch {
+    command: claude_command::ClaudeCommand,
     pub(crate) admission: crate::runtime_preference::DispatchAdmission,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
@@ -556,7 +559,11 @@ impl SweepRegistry {
         request: &StepSpawnRequest,
     ) -> std::result::Result<PreparedStep, StepRefusal> {
         let (item, role, kind) = (request.item, request.role, request.kind());
-        self.check_role_command(role)?;
+        if role == StepRole::Builder && !self.config.skip_label_flip {
+            self.config
+                .check_builder_worktree()
+                .map_err(|err| StepRefusal::new("install_incompatible", err.to_string()))?;
+        }
         self.roll_gate
             .admit(&kind)
             .map_err(|e| StepRefusal::new("roll_paused", e))?;
@@ -590,7 +597,9 @@ impl SweepRegistry {
         let escalation = (role == StepRole::Builder)
             .then(|| self.builder_escalation(item))
             .flatten();
-        let launch = Self::resolve_step_launch(&self.config, request, escalation.as_ref())?;
+        let launch = Self::resolve_step_launch(&self.config, request, escalation.as_ref());
+        self.note_command_resolution(role, &launch);
+        let launch = launch?;
         // After the launch admission (a busy seat refuses with no forge call),
         // before any lock, claim or session.
         let ci_gate = (role == StepRole::Judge).then(|| {
@@ -651,35 +660,23 @@ impl SweepRegistry {
         escalation
     }
 
-    /// Refuse a step whose `/loom:<role>` command is not installed in the
-    /// workspace (#12048, the step-dispatch counterpart of #4027/#6440): the
-    /// child would die on `Unknown command` and cool the item down as a failed
-    /// spawn. Runs before any lock or forge write; WARNs once per role until the
-    /// file appears. Hermetic fixtures (`skip_label_flip`) are exempt.
-    fn check_role_command(&mut self, role: StepRole) -> std::result::Result<(), StepRefusal> {
-        if self.config.skip_label_flip {
-            return Ok(());
-        }
-        let name = role.role_name();
-        if !self.config.role_command_missing(role) {
-            self.missing_command_warned.remove(name);
-            if role == StepRole::Builder {
-                self.config
-                    .check_builder_worktree()
-                    .map_err(|err| StepRefusal::new("install_incompatible", err.to_string()))?;
+    fn note_command_resolution(
+        &mut self,
+        role: StepRole,
+        result: &std::result::Result<StepLaunch, StepRefusal>,
+    ) {
+        match result {
+            Err(r)
+                if r.reason == UNRESOLVED
+                    && self.missing_command_warned.insert(role.role_name()) =>
+            {
+                log::warn!("sweep_registry: {r}")
             }
-            return Ok(());
+            Ok(launch) if launch.runtime() == Some("claude") => {
+                self.missing_command_warned.remove(role.role_name());
+            }
+            _ => {}
         }
-        let path = self.config.role_command_path(role);
-        let detail = format!(
-            "workspace {} is missing {} (run `loom-daemon init`)",
-            self.config.workspace_root.display(),
-            path.display()
-        );
-        if self.missing_command_warned.insert(name) {
-            log::warn!("sweep_registry: step refused — {detail}");
-        }
-        Err(StepRefusal::new("workspace_commands_missing", detail))
     }
 
     /// The claimed step's launch: the stagger and the child. A failed spawn
@@ -700,7 +697,7 @@ impl SweepRegistry {
         let log_path = self.compute_step_log_path(item, role);
         // #11913: a preference, never eligibility. Any reason not to resume
         // runs the step fresh, exactly as before.
-        let resume = self.step_session_resume(item, role, &launch);
+        let resume = launch.command.resume.as_ref();
         let mut request = request.clone();
         request.resumed = resume.is_some();
         let request = &request;
@@ -714,7 +711,8 @@ impl SweepRegistry {
                 None,
                 launch.admission.admitted.as_ref(),
                 launch.selection.as_ref(),
-                resume.as_ref(),
+                resume,
+                launch.command.account.as_deref(),
             )
         };
         let spawned = if host_gate {
@@ -749,22 +747,11 @@ impl SweepRegistry {
     /// so; `None` runs it fresh. A fresh step on an item that had a session
     /// logs the written handoff the ledger composed.
     fn step_session_resume(
-        &self,
+        root: &Path,
         item: u32,
         role: StepRole,
-        launch: &StepLaunch,
     ) -> Option<super::resume_handle::RollResumeLaunch> {
         use crate::step_dispatch::session_ledger::{self as ledger, Decision};
-        let root = &self.config.workspace_root;
-        // Only Claude sessions are pinned and ledgered.
-        let admitted = launch
-            .admission
-            .admitted
-            .as_ref()
-            .map(|a| a.runtime.as_str());
-        if admitted.is_some_and(|r| r != "claude") {
-            return None;
-        }
         match ledger::decide_for(root, item, role) {
             Decision::Resume(record) => Some(super::resume_handle::RollResumeLaunch {
                 runtime: record.runtime.clone(),
@@ -1064,6 +1051,7 @@ impl SweepRegistry {
                 .and_then(|p| p.draw.as_deref()),
             ci_gate.as_deref(),
             launch.escalation.as_ref(),
+            launch.command.skipped,
         );
         if let Some(grant) = assignment {
             crate::fleet_dispatch::worker::note_spawned(
@@ -1116,6 +1104,7 @@ impl SweepRegistry {
             None,
             ci_gate,
             escalation,
+            reason == UNRESOLVED,
         );
     }
 
@@ -1139,6 +1128,7 @@ impl SweepRegistry {
         role_draw: Option<&RoleDrawRecord>,
         ci_gate: Option<&CiGateReading>,
         escalation: Option<&Escalation>,
+        claude_command_skipped: bool,
     ) {
         dispatch_step::record(
             &self.config.workspace_root,
@@ -1161,6 +1151,7 @@ impl SweepRegistry {
                 runtime,
                 effort,
                 role_draw,
+                claude_command_skipped,
                 ci_gate,
                 escalation,
             },
@@ -1253,6 +1244,10 @@ impl SweepRegistry {
             let (model, model_configured, model_fallback) =
                 with_model_fallback(root, kind, role, model);
             return Ok(StepLaunch {
+                command: claude_command::ClaudeCommand {
+                    resume: Self::step_session_resume(root, request.item, role),
+                    ..Default::default()
+                },
                 admission: crate::runtime_preference::DispatchAdmission::none(),
                 model,
                 effort,
@@ -1314,13 +1309,19 @@ impl SweepRegistry {
         if broker_target.is_some() {
             containment.bar_containment(HOST_BROKER_CONTAINMENT_NOTE);
         }
+        let mut preparer = claude_command::StepPreparer {
+            config,
+            request,
+            seats: containment,
+            command: Default::default(),
+        };
         let statically = crate::runtime_preference::admit_static(
             root,
             name,
             None,
             None,
             None,
-            &mut containment,
+            &mut preparer,
             &request.exclude_runtimes,
         );
         let logs = root.join(".loom").join("logs");
@@ -1329,11 +1330,17 @@ impl SweepRegistry {
             &logs,
             name,
             Some(&statically),
-            &mut containment,
+            &mut preparer,
             escalation,
             &request.exclude_runtimes,
         )
         .map_err(|outcome| {
+            if preparer.command.skipped {
+                return StepRefusal::new(
+                    UNRESOLVED,
+                    format!("Claude cannot resolve /loom:{name} and no eligible runtime launched"),
+                );
+            }
             if matches!(outcome, crate::role_runner::RoleTickOutcome::PoolExhausted { .. }) {
                 log::info!("sweep_registry: the {name} pool is exhausted; steps refused (#11906)");
             }
@@ -1343,7 +1350,7 @@ impl SweepRegistry {
                 }
                 other => refusal_of(other),
             };
-            let refusal = refusal.with_seat_unavailable(containment.seat_unavailable());
+            let refusal = refusal.with_seat_unavailable(preparer.seats.seat_unavailable());
             let operator_pinned = crate::runtime_preference::operator_pin(name, None).is_some();
             match escalation
                 .filter(|_| glm_escalation::is_codex_wait_unless_pinned(&outcome, operator_pinned))
@@ -1357,12 +1364,12 @@ impl SweepRegistry {
                 None => refusal,
             }
         })?;
-        let selection = containment.take().map(|(selection, _)| selection);
+        let selection = preparer.seats.take().map(|(selection, _)| selection);
         let admitted = match chosen.admitted.map_or(statically, Ok) {
             Ok(admitted) => admitted,
             Err(rejection) => {
                 return Err(launch_refusal(&rejection, broker_target.as_deref())
-                    .with_seat_unavailable(containment.seat_unavailable()));
+                    .with_seat_unavailable(preparer.seats.seat_unavailable()));
             }
         };
         let model = match role {
@@ -1489,6 +1496,7 @@ impl SweepRegistry {
             .and_then(|p| p.escalation.as_deref())
             .cloned();
         Ok(StepLaunch {
+            command: preparer.command,
             admission: crate::runtime_preference::DispatchAdmission {
                 admitted: Some(admitted),
                 backstop: chosen.backstop,
