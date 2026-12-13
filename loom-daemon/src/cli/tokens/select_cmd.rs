@@ -137,6 +137,7 @@ pub(crate) fn handle_select(args: SelectArgs) -> Result<()> {
             role: role.as_deref(),
             pin_account: pin_account.as_deref(),
             auto_unpin,
+            probe: false,
         },
     );
     match selection {

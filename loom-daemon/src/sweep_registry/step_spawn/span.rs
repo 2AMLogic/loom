@@ -88,10 +88,14 @@ pub(super) fn only_command_error(section: &str, role: StepRole, item: u32) -> bo
     }) else {
         return false;
     };
+    // Split on the namespace separator rather than matching a label-style
+    // `loom:` prefix literal; this is a command name, not a forge label.
     let named_role = command
         .strip_prefix('/')
         .unwrap_or(command)
-        .strip_prefix("loom:");
+        .split_once(':')
+        .filter(|(namespace, _)| *namespace == "loom")
+        .map(|(_, name)| name);
     (named_role == Some(role.role_name()) || command == role.prompt(item)) && reply.next().is_none()
 }
 
