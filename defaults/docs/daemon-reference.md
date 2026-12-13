@@ -13540,8 +13540,8 @@ domain (see "launchd domain resolution" under #3972 above).
 **The daemon's legitimate working set never needs a protected folder.** Audited
 surfaces — the daemon core (Rust) and `.loom/scripts/*` — only ever touch
 `~/GitHub/*` (or wherever a workspace lives), `~/.loom`, `~/.claude*`, and
-`/private/tmp`; disk-headroom checks use `df -Pk <workspace>`, not a directory
-walk. `defaults/scripts/claude-wrapper.sh`'s crash-recovery path
+`/private/tmp`. Disk-headroom checks probe the filesystem containing the
+workspace directly. `defaults/scripts/claude-wrapper.sh`'s crash-recovery path
 (`recover_cwd()`, used when a worktree is deleted out from under a running
 sweep child, e.g. by `loom-clean` or `merge-pr.sh`) previously fell back to
 `cd "$HOME"` as a last resort before `/tmp` — landing a respawned `claude`

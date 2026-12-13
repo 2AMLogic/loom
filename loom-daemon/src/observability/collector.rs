@@ -1096,13 +1096,14 @@ async fn sample_snapshots(
     // OTLP-only ops sink — a no-op (no reads at all) without an OTLP exporter.
     super::ops::quota::record(workspace_root, &token_record.accounts).await;
     queue.offer(TelemetryEnvelope::new(host_id, TelemetryRecord::TokensSnapshot(token_record)));
-    // ONE `df -Pk` sample per tick feeds both host.health's GB fields and the
-    // ops byte gauges (#8857 — it used to run twice).
+    // Reuse the worktree reading for both host.health's GB fields and the byte
+    // gauges (#8857). The root gauges use their own reading of `/`.
     let root = workspace_root.to_path_buf();
-    let worktree_volume =
-        tokio::task::spawn_blocking(move || crate::disk_headroom::worktree_root_disk_bytes(&root))
+    let host_disks =
+        tokio::task::spawn_blocking(move || crate::disk_headroom::sample_host_disks(&root))
             .await
-            .unwrap_or((None, None));
+            .unwrap_or_default();
+    let worktree_volume = (host_disks.worktree_free, host_disks.worktree_total);
     let health_record = sample_host_health(
         workspace_root,
         daemon_started_at,
@@ -1123,9 +1124,9 @@ async fn sample_snapshots(
             &super::global_export_queue_stats(),
         )),
     ));
-    // Memory/swap/worktree-volume gauges (Issue #8860), same cadence, through
-    // the OTLP-only ops sink — a no-op when no OTLP exporter is running.
-    super::ops::host::record(worktree_volume).await;
+    // Memory/swap/worktree-volume/root-volume gauges (Issue #8860, #17404), same
+    // cadence, through the OTLP-only ops sink — a no-op when no OTLP exporter is running.
+    super::ops::host::record(host_disks).await;
     // Resolve disposition repo references at the existing snapshot cadence,
     // and offer rows if the faster sample has not consumed this summary yet.
     super::ops::disposition::record(disposition_sampler, Some(slug_cache)).await;
@@ -1289,11 +1290,8 @@ async fn sample_host_health(
     // `spawn_blocking` per the exact pattern `work_finder`'s dynamic-cap tick
     // already uses.
     let _ = tokio::task::spawn_blocking(crate::cpu_headroom::refresh_cpu_util_cache).await;
-    // Free AND total (#5356) come from the SAME `df -Pk` sample — one
-    // subprocess spawn, not two — so the pair can never disagree about which
-    // filesystem or point in time they describe. The caller took that sample
-    // in bytes (#8857) so the ops gauges share it; GB here is the same integer
-    // floor `disk_headroom::parse_df_*_gb` applies (`kb / 1024 / 1024`).
+    // Both fields come from the same filesystem reading (#5356) used by the
+    // ops byte gauges (#8857). Convert the byte counts to whole GiB.
     let (worktree_root_free_gb, worktree_root_total_gb) = (
         worktree_volume_bytes
             .0
