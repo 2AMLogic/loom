@@ -4121,6 +4121,31 @@ assert_allow "write-confinement (#16995): pushd accepts a directory after its op
     "builtin pushd -- \"$WT_LINKED_DIR/src\"; mkdir -p ." "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16995): a known relative directory in a quoted variable is tracked" \
     'dir=src; command pushd "$dir"; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): an unquoted variable supplying one directory is tracked" \
+    'dir=src; pushd $dir; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): an unquoted braced variable with a path suffix is tracked" \
+    "dir=\"$WT_LINKED_DIR\"; command pushd \${dir}/src; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16995): an unquoted value that may split leaves cwd uncertain" \
+    'dir="two words"; pushd $dir; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): an unquoted pattern leaves cwd uncertain" \
+    'dir="s*"; pushd $dir; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a custom IFS makes an unquoted directory uncertain" \
+    'IFS=r; dir=src; pushd $dir; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a stack-only push saves the expanded absolute directory by value" \
+    "dir=\"$WT_LINKED_DIR/src\"; pushd -n \"\$dir\"; dir=\"$WT_REPO_LINKED\"; popd; mkdir -p ." "$WT_REPO_LINKED"
+
+assert_allow "write-confinement (#16995): an operand-free pushd swaps back to the previous directory" \
+    'pushd src; pushd; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a swap restores the worktree before a relative write" \
+    "pushd \"$WT_REPO_LINKED\"; pushd; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): popd after a swap enters the directory moved onto the stack" \
+    "pushd \"$WT_LINKED_DIR/src\"; pushd; popd; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): a swap in a subshell preserves the parent stack entry" \
+    "pushd \"$WT_REPO_LINKED\"; (pushd); popd; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): an operand-free pushd with an empty stack keeps the cwd" \
+    'pushd; mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a swap with an unresolved saved directory leaves cwd uncertain" \
+    'pushd -n src; pushd; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 
 # A braced descriptor must end where the redirection operator begins.
 assert_allow "write-confinement (#16995): a named input descriptor leaves popd with no operands" \

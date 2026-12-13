@@ -13264,17 +13264,52 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
     }
     return count
 }
+# A prefix of ordinary literal assignments proves the value without running
+# another command or changing the shell field splitting or directory lookup.
+function pushd_literal_assignment_prefix(   j, text, width, word, eq, name, rhs) {
+    if (write_command_prefixed || qsplit_nops != n - 1 || ENVIRON["CDPATH"] != "") return 0
+    for (j = 1; j < i; j++) {
+        if (qsplit_op[j] !~ /^(;|&&|\n)$/) return 0
+        text = segs[j]
+        sub(/^[ \t]+/, "", text)
+        while ((width = match_assignword(text)) > 0) {
+            word = substr(text, 1, width)
+            sub(/[ \t]+$/, "", word)
+            eq = index(word, "=")
+            name = substr(word, 1, eq - 1)
+            if (name ~ /^(IFS|CDPATH|DIRSTACK|BASH_.*|EPOCH(REALTIME|SECONDS)|FUNCNAME|GROUPS|HISTCMD|LINENO|PIPESTATUS|RANDOM|SECONDS|SRANDOM)$/) return 0
+            rhs = substr(word, eq + 1)
+            if (rhs !~ /^([[:alnum:]_.\/:+-]*|"[^"\\$`~[:cntrl:]]*"|\047[^\047\\$`~[:cntrl:]]*\047)$/) return 0
+            text = substr(text, width + 1)
+        }
+        if (text != "") return 0
+    }
+    return 1
+}
+# Quoting already fixes the argument count. An unquoted scalar needs a
+# proven assignment and a value without field separators or glob characters.
+# Stack-only pushes also need a proven assignment before saving its value.
+function pushd_variable_path(word, saving,   value) {
+    value = resolve_var_q(word)
+    if (value !~ /^[[:alnum:]_.\/]/ || value ~ /["\047\\$`~[:cntrl:]]/) return ""
+    if (cmdword_quoted_scalar(word))
+        return !saving || pushd_literal_assignment_prefix() ? value : ""
+    if (word ~ /^(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})(\/[[:alnum:]_.\/-]*)?$/ &&
+        value ~ /^[[:alnum:]_.\/-]+$/ && pushd_literal_assignment_prefix()) return value
+    return ""
+}
 # Parse options up to the directory or --. Bash uses the last rotation
 # index and suppresses the cwd change when -n was among the options.
-function pushd_form(words, arg, count,   value, nocd, rotation, endopts) {
+function pushd_form(words, arg, count,   word, value, path, nocd, rotation, endopts) {
     pd_arg = ""
     for (; arg <= count; arg++) {
-        value = cmdword_static(words[arg])
+        word = words[arg]
+        path = word
+        value = cmdword_static(word)
         if (CMDW_UNKNOWN) {
-            # A quoted scalar with a known path prefix supplies one directory.
-            value = resolve_var_q(words[arg])
-            if (!cmdword_quoted_scalar(words[arg]) || value !~ /^[[:alnum:]_.\/]/)
-                return nocd ? "stack-unknown" : "other"
+            value = pushd_variable_path(word, nocd)
+            if (value == "") return nocd ? "stack-unknown" : "other"
+            path = DQ value DQ
         }
         if (!endopts) {
             if (value == "--") { endopts = 1; continue }
@@ -13282,7 +13317,8 @@ function pushd_form(words, arg, count,   value, nocd, rotation, endopts) {
             if (value ~ /^[-+][0-9]+$/) { rotation = value; continue }
             if (value ~ /^[-+]./) return nocd ? "stack-unknown" : "other"
         }
-        pd_arg = words[arg]
+        pd_arg = nocd ? path : expand_cd_arg(path, home)
+        pd_absolute = (pd_arg == path ? value : pd_arg) ~ /^\//
         break
     }
     if (rotation != "") {
@@ -13290,14 +13326,14 @@ function pushd_form(words, arg, count,   value, nocd, rotation, endopts) {
         return nocd ? "stack-unknown" : "other"
     }
     # No directory: plain pushd exchanges entries; pushd -n does nothing.
-    if (pd_arg == "") return nocd ? "none" : "other"
+    if (pd_arg == "") return nocd ? "none" : "swap"
     if (nocd) return "save"
     # A dash operand can consult OLDPWD or be interpreted by cd itself.
     if (value ~ /^-/) return "other"
     if (arg == count) return "cd"
     # An extra argument after a directory makes cd reject the push. An
     # unquoted expansion can disappear entirely, leaving a valid push.
-    if (pd_arg ~ /^~/) return "other"
+    if (word ~ /^~/) return "other"
     for (arg++; arg <= count; arg++) {
         cmdword_static(words[arg])
         if (!CMDW_UNKNOWN || cmdword_quoted_scalar(words[arg])) return "none"
@@ -14313,29 +14349,39 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 continue
             }
             if (stack_builtin == "pushd") {
-                # Immutable entries let a parent recover its stack after a
-                # child pops and pushes. A normal push saves the incoming cwd.
+                if (pd_form != "save") cwd_change = i
+                if (pd_form == "swap") {
+                    if (pd_poisoned || (pd_top && (curcwd == UNK || pd_saved[pd_top] == UNK))) {
+                        pend_unknown = pd_poisoned = 1
+                        continue
+                    }
+                    if (!pd_top) continue
+                    pd_arg = pd_saved[pd_top]
+                    pd_absolute = 1
+                    pd_top = pd_prev[pd_top]
+                }
+                # Both a push and a swap create an immutable entry. A parent
+                # can still recover its prior stack after a child changes it.
                 pd_prev[i] = pd_top
                 pd_top = i
                 if (pd_form == "save") {
-                    # -n saves its operand for popd. A relative entry depends
-                    # on the cwd at pop time; keep just that entry unknown.
-                    pd_saved[i] = cmdword_static(pd_arg) ~ /^\// ? pd_arg : UNK
+                    # A relative entry depends on the cwd at pop time.
+                    pd_saved[i] = pd_absolute ? pd_arg : UNK
                     continue
                 }
                 pd_saved[i] = curcwd
-                cdtok = pd_arg
+                if (pd_absolute) curcwd = pd_arg
+                else if (curcwd != "" && curcwd != UNK) curcwd = curcwd "/" pd_arg
+                continue
             }
             # COMMAND-WORD RECOGNITION (repo#600): the shared static recognizer
             # replaces the old literal `toks[1] == "cd"` test. A statically
             # provable spelling of cd (c\d, "c"d, c<APOS><APOS>d) is tracked
             # exactly like the literal word, reading its argument from the
-            # token after it (cdtok, computed above). pushd and popd use
-            # the resolved builtin and its own operands from
-            # record_write_command(). An unprovable command word sets
-            # pend_unknown for later segments. This segment opens its
-            # redirections in its incoming cwd.
-            if (cdk == "cd" || stack_builtin == "pushd") {
+            # token after it (cdtok, computed above). An unprovable
+            # command word sets pend_unknown for later segments. This
+            # segment opens its redirections in its incoming cwd.
+            if (cdk == "cd") {
                 cwd_change = i
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
