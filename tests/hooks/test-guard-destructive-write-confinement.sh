@@ -2782,8 +2782,9 @@ assert_deny "write-confinement (#12082 control): main-checkout target still deni
 # left. Fixture and cwds as in the issue: the linked `.loom-managed` worktree
 # (`$WT_LINKED_DIR`) and the main checkout it belongs to (`$WT_REPO_LINKED`).
 _P16962_MAIN="$WT_REPO_LINKED"
-_P16962_EVIL="$(printf '%s' "$_P16962_MAIN/evil.sh" | sed 's/[][\.*^$+?(){}|/]/\\&/g')"
-_P16962_REL="$(printf '%s' "$_P16962_MAIN/rel.txt" | sed 's/[][\.*^$+?(){}|/]/\\&/g')"
+_P16962_MAIN_RE="$(printf '%s' "$_P16962_MAIN" | sed 's/[][\.*^$+?(){}|/]/\\&/g')"
+_P16962_EVIL="$_P16962_MAIN_RE/evil\\.sh"
+_P16962_REL="$_P16962_MAIN_RE/rel\\.txt"
 _P16962_SOURCE="$TEST_REPO/copy-16962.sh"
 printf 'x\n' > "$_P16962_SOURCE"
 
@@ -2874,6 +2875,40 @@ assert_allow "write-confinement (#16962): cdable_vars with a worktree-local dire
     'shopt -s cdable_vars; d=src; pushd d && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): a stack rotation between worktree directories allows" \
     'pushd src && pushd +1 && mkdir -p .' "$WT_LINKED_DIR"
+
+# Check the actual directory as well as the verdict. Several distinct paths
+# below are all in the same checkout.
+_P16962_DEFAULTS="write to '$_P16962_MAIN_RE/defaults/rel\\.txt' resolves to the main repository checkout"
+_P16962_HOOKS="write to '$_P16962_MAIN_RE/defaults/hooks/rel\\.txt' resolves to the main repository checkout"
+assert_allow "write-confinement (#16962): a rejected two-directory push leaves the worktree cwd alone" \
+    "command pushd \"$_P16962_MAIN\" src; mkdir -p ." "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16962): a rejected push preserves the earlier saved entry" \
+    'pushd hooks; builtin pushd .. .; popd; mkdir -p rel.txt' "$_P16962_DEFAULTS" "$_P16962_MAIN/defaults"
+assert_deny_reason_matches "write-confinement (#16962): index zero retains the current directory" \
+    'command pushd +0; mkdir -p rel.txt' "$_P16962_DEFAULTS" "$_P16962_MAIN/defaults"
+assert_deny_reason_matches "write-confinement (#16962): quoted -n keeps the current directory" \
+    "command pushd '-n' hooks; mkdir -p rel.txt" "$_P16962_DEFAULTS" "$_P16962_MAIN/defaults"
+assert_deny_reason_matches "write-confinement (#16962): pop enters a directory saved with -n" \
+    'command pushd -n hooks; popd; mkdir -p rel.txt' "$_P16962_HOOKS" "$_P16962_MAIN/defaults"
+assert_deny_reason_matches "write-confinement (#16962): a rotation selects the requested saved directory" \
+    'pushd defaults; pushd hooks; command pushd "+1"; mkdir -p rel.txt' "$_P16962_DEFAULTS" "$_P16962_MAIN"
+assert_deny_reason_matches "write-confinement (#16962): a pop uses the remaining rotated stack" \
+    'pushd defaults; pushd hooks; command pushd -1; popd; mkdir -p rel.txt' \
+    "write to '$_P16962_REL' resolves to the main repository checkout" "$_P16962_MAIN"
+assert_deny_reason_matches "write-confinement (#16962): an operand-free push swaps the top two entries" \
+    'pushd defaults; pushd hooks; builtin pushd; popd; mkdir -p rel.txt' "$_P16962_HOOKS" "$_P16962_MAIN"
+mkdir -p "$_P16962_MAIN/defaults/+1"
+assert_deny_reason_matches "write-confinement (#16962): an index after -- is a directory name" \
+    'command pushd -- +1; mkdir -p rel.txt' \
+    "write to '$_P16962_MAIN_RE/defaults/\\+1/rel\\.txt' resolves to the main repository checkout" "$_P16962_MAIN/defaults"
+for _p16962_fd in '3>/dev/null' '{fd}>/dev/null' '{fd}>&1'; do
+    assert_allow "write-confinement (#16962): popd -n with $_p16962_fd retains the worktree cwd" \
+        "pushd src; command popd $_p16962_fd -n; mkdir -p ." "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#16962): a named descriptor opens its file before the pop" \
+    'pushd hooks; command popd {fd}>rel.txt' "$_P16962_HOOKS" "$_P16962_MAIN/defaults"
+assert_deny_reason_matches "write-confinement (#16962): a named fd does not accept a filename for duplication" \
+    'pushd hooks; command popd -n {fd}>&filename; mkdir -p rel.txt' 'repo#600' "$_P16962_MAIN/defaults"
 
 # --- #16942: a pushd / popd BEHIND a leading redirection is the same directory
 # change as the bare word. The write-target scan read that word off the first

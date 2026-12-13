@@ -13995,35 +13995,34 @@ function stack_condition_succeeds(last,   scope, j, nextseg) {
 # Split the simple command into words for the option and directory builtins.
 # A redirect and its operand can appear between any two words, even without spaces.
 # The target scan still handles those redirects in the original segment.
-function write_option_words(text, words, word_end,   chars, size, pos, start, end, count, op) {
-    write_options_redirected = 0
+function write_option_words(text, words,   chars, size, pos, start, end, count, op, raw) {
+    write_options_redirected = write_dup_uncertain = 0
     size = split(text, chars, "")
     pos = 1
     while (pos <= size) {
         while (chars[pos] == " " || chars[pos] == "\t") pos++
         if (pos > size || chars[pos] == ")") break
-        op = 0
-        if (chars[pos] ~ /[0-9<>&]/ && substr(text, pos, 2) !~ /^[<>]\($/ &&
-            match(substr(text, pos), /^(&>>?|[0-9]*(<<<|<<-?|<>|<&|>&|>\||>>?|<))/))
-            op = RLENGTH
-        start = pos + op
-        if (op) {
+        op = ""
+        if (chars[pos] ~ /[0-9<>&{]/ && substr(text, pos, 2) !~ /^[<>]\($/ &&
+            match(substr(text, pos), /^(&>>?|([0-9]*|\{[A-Za-z_][A-Za-z0-9_]*\})(<<<|<<-?|<>|<&|>&|>\||>>?|<))/))
+            op = substr(text, pos, RLENGTH)
+        start = pos + length(op)
+        if (op != "") {
             write_options_redirected = 1
             while (chars[start] == " " || chars[start] == "\t") start++
         }
         end = shell_word_end(chars, size, start, 1)
         if (end == start) return 0
-        if (!op) {
-            words[++count] = unmask_ws(substr(text, start, end - start))
-            word_end[count] = end
-        }
+        raw = unmask_ws(substr(text, start, end - start))
+        if (op == "") words[++count] = raw
+        else if (op ~ /[<>]&$/ && !write_dup_ok(op, raw)) write_dup_uncertain = 1
         pos = end
     }
     return count
 }
 # Apply a function or option change. A directory-stack builtin is returned
 # to the cwd tracker with its operands from the same simple command.
-function record_write_command(word, text,   verb, changed, value, depth, scope, conditional, words, word_end, count, arg, binding, k, known, moves) {
+function record_write_command(word, text,   verb, changed, value, depth, scope, conditional, words, count, arg, binding, k, known, moves) {
     if (text == "") {
         verb = cmdword_static(word)
         if (verb !~ /^(pushd|popd|shopt|set|unset|readonly|declare|typeset|eval|source|\.|builtin|command)$/ &&
@@ -14036,7 +14035,7 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
     for (k = i; qsplit_nops == n - 1 && qsplit_redir[k] &&
         !contseg[k + 1] && !testseg[k] && gsegs[k] ~ /[<>]$/; k++)
         text = text qsplit_op[k] wsegs[k + 1]
-    count = write_option_words(text, words, word_end)
+    count = write_option_words(text, words)
     if (!count) return ""
     arg = 2
     verb = cmdword_static(words[1])
@@ -14071,8 +14070,8 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
             conditional_stack_end = k
             conditional_stack_entry = glued ? glued : i
         }
-        pd_arg = arg <= count ? words[arg] : ""
-        if (verb == "popd") pd_form = popd_form(unmask_ws(substr(text, word_end[arg - 1])))
+        if (verb == "popd") pd_form = popd_form(words, arg, count)
+        else pd_form = pushd_form(words, arg, count)
         return verb
     }
     if (verb == "eval" || verb == "source" || verb == ".") record_function_binding("opaque")
@@ -14212,15 +14211,14 @@ function rw_redir(mt) {
 # substitution (`<> <(cmd)` opens the substitution /dev/fd path), never a
 # filename -- unquoted they cannot start a word, and a quoted one reaches
 # mtoks[] behind its quote byte.
-function rw_target(j, rw,   op) {
+function rw_target(j, rw, token) {
     if (rw == 1) {
         if (j + 1 > m || mtoks[j+1] ~ /^[&<>]/) return ""
         return toks[j+1]
     }
     if (rw != 2) return ""
-    op = toks[j]
-    sub(/^[0-9]*<>/, "", op)
-    return op
+    sub(/^[0-9]*<>/, "", token)
+    return token
 }
 # The operator prefix (#16826) is an optional fd number OR the `&` of the
 # combined stdout+stderr redirect (`&>`, `&>>`) -- never both: bash has no fd
@@ -14234,16 +14232,23 @@ function rw_target(j, rw,   op) {
 # file), so each test takes the same alternative. It can only ADD a target --
 # those tokens matched nothing before -- so no pre-existing verdict flips
 # from deny to allow.
-function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
+function emit_redirs(cwd,   j, k, mt, raw, op, closed, rw) {
     for (j = 1; j <= m; j++) {
         if (sw_pending && ((m - j + 1) in redir_after)) cwd = redir_after[m - j + 1]
         mt = mtoks[j]
         if (mt == "") continue
+        raw = toks[j]
+        # {name} adjoining an operator allocates an fd. Its file target
+        # opens in the incoming cwd, just like that of a numeric fd.
+        if (match(mt, /^\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/)) {
+            mt = substr(mt, RLENGTH)
+            raw = substr(raw, RLENGTH)
+        }
         # `<>` (#16821) is a write target in every spelling, except an
         # operand rw_target() refuses.
         rw = rw_redir(mt)
         if (rw) {
-            op = rw_target(j, rw)
+            op = rw_target(j, rw, raw)
             if (op != "") print cwd SEP resolve_var_q(op)
             continue
         }
@@ -14272,7 +14277,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
         if (mt ~ /^([0-9]*|&)>>?[^ \t&(>]/) {
             # Attached form (`>file`, `2>file`, `>>file`, `&>file`). `>(` is
             # process substitution, not an attached target (#13814).
-            op = toks[j]
+            op = raw
             sub(/^([0-9]*|&)>>?/, "", op)
             if (op != "") print cwd SEP resolve_var_q(op)
         }
@@ -14560,44 +14565,113 @@ function emit_escaped_write_verb(   base, cut, j, pos, last, chars, prefix_space
 # Bash accepts an fd number, a close (-), or a move (fd followed by an
 # unquoted -). Only stdout also accepts a filename with >&. A leading
 # unquoted - is a close token, so any suffix is not part of a filename.
-function popd_dup_ok(op, raw,   value) {
+function write_dup_ok(op, raw,   value) {
     if (raw ~ /^-/) return raw == "-"
     value = cmdword_static(raw)
     if (CMDW_UNKNOWN || value == "") return 0
     if (raw ~ /-$/) return value ~ /^[0-9]+-$/
     return value ~ /^([0-9]+|-)$/ || op ~ /^(0*1)?>&$/
 }
-# Classify popd after consuming its shell redirections (#16955). Read one
-# operator and operand at a time, so an adjacent redirect starts a new token
-# and a redirect target named -n is never a builtin option. Counts and
-# unrecognized words leave the stack and cwd unknown. Filesystem and fd
-# availability at execution time are outside this syntax check (#16979).
-function popd_form(rest,   op, raw, value, nocd, endopts) {
-    while (1) {
-        sub(/^[ \t]+/, "", rest)
-        if (rest == "") return nocd ? "nocd" : "cd"
-        op = ""
-        if (match(rest, /^([0-9]*(<<<|<<-|<<|<>|>>|>\||[<>]&|[<>])|&>>?)/)) {
-            op = substr(rest, 1, RLENGTH)
-            rest = substr(rest, RLENGTH + 1)
-            sub(/^[ \t]+/, "", rest)
-        }
-        # One shell word made up of literal, escaped, or quoted pieces.
-        # Preserve quoting for cmdword_static; a metacharacter outside a
-        # word either starts the next redirect or leaves the form unknown.
-        if (rest ~ /^#/ || !match(rest, /^([^[:space:]\\\047"\140<>()&;|]|\\.|"([^"\\]|\\.)*"|\047[^\047]*\047)+/)) return "other"
-        raw = substr(rest, 1, RLENGTH)
-        rest = substr(rest, RLENGTH + 1)
-        if (op != "") {
-            if (op ~ /[<>]&$/ && !popd_dup_ok(op, raw)) return "other"
-        } else {
-            value = cmdword_static(raw)
-            if (CMDW_UNKNOWN) return "other"
-            if (value == "--") endopts = 1
-            else if (value == "-n") { if (!endopts) nocd = 1 }
-            else return "other"
-        }
+# write_option_words has already consumed each redirection and its operand.
+function popd_form(words, arg, count,   value, nocd, endopts) {
+    if (write_dup_uncertain) return "other"
+    for (; arg <= count; arg++) {
+        value = cmdword_static(words[arg])
+        if (CMDW_UNKNOWN) return "other"
+        if (value == "--") endopts = 1
+        else if (value == "-n") { if (!endopts) nocd = 1 }
+        else return "other"
     }
+    return nocd ? "nocd" : "cd"
+}
+# Bash scans options and signed indexes up to the first directory or --.
+# Keep the original directory word for the same path resolver used by cd.
+function pushd_form(words, arg, count,   value, raw, endopts, extra) {
+    pd_arg = pd_index = ""
+    pd_nocd = 0
+    if (write_dup_uncertain) return "other"
+    for (; arg <= count; arg++) {
+        value = cmdword_static(words[arg])
+        if (CMDW_UNKNOWN) {
+            raw = strip_cd_quoting(words[arg])
+            value = strip_cd_quoting(write_cd_arg(words[arg]))
+            if (value == raw) return "other"
+            if (words[arg] !~ /^"/ && (value == "" || value ~ /[[:space:]*?\[]/)) return "other"
+        }
+        if (endopts) break
+        if (value == "--") endopts = 1
+        else if (value == "-n") pd_nocd = 1
+        else if (value ~ /^[-+]\+?[0-9]+$/) pd_index = value
+        # Bash rejects nonnumeric flags, but can accept noncanonical numbers.
+        else if (value ~ /^[-+]/ && value != "-") return value ~ /[0-9]/ ? "other" : "none"
+        else break
+    }
+    if (pd_index != "") return pd_index ~ /^\+\+?0+$/ ? "none" : "rotate"
+    if (arg > count) return pd_nocd ? "none" : "swap"
+    pd_arg = words[arg]
+    if (pd_nocd) {
+        if (value == "-") pd_arg = UNK   # entering a saved dash consults OLDPWD
+        return "path"
+    }
+    if (arg < count) {
+        # Two definite directory arguments make cd reject the push. An
+        # unquoted expansion in the tail might disappear before Bash calls it.
+        for (extra = arg + 1; extra <= count; extra++) {
+            cmdword_static(words[extra])
+            if (!CMDW_UNKNOWN) return "none"
+            if (words[extra] ~ /^"\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"$/) return "none"
+        }
+        return "other"
+    }
+    return value == "-" ? "other" : "path"
+}
+# Resolve same-command assignments before tilde and HOME expansion (#7294).
+# Preserve the original quoting when the scalar resolver cannot prove a value.
+function write_cd_arg(word,   plain, resolved) {
+    plain = strip_cd_quoting(word)
+    resolved = resolve_var(plain)
+    return resolved != plain ? resolved : expand_cd_arg(word, home)
+}
+# Classify a partially quoted absolute path using its unquoted value (#4933,
+# #5363). Keep the spelling for the shell-layer dollar and mktemp checks:
+# an unresolved leading variable supplies its own root at runtime (#7294).
+function write_cd_destination(cwd, path,   plain) {
+    if (path == UNK) return UNK
+    plain = strip_cd_quoting(path)
+    if (plain ~ /^\// || plain ~ /^\$\{[A-Za-z_][A-Za-z0-9_]*\}(\/.*)?$/ ||
+        plain ~ /^\$[A-Za-z_][A-Za-z0-9_]*(\/.*)?$/) return path
+    return (cwd == "" || cwd == UNK || plain == "") ? cwd : cwd "/" path
+}
+# Entries are immutable so earlier group and pipeline snapshots stay valid.
+function save_write_directory(path) {
+    pd_saved[++pd_entries] = path
+    pd_prev[pd_entries] = pd_top
+    pd_top = pd_entries
+}
+function rotate_write_stack(   entry, depth, slot, paths, j, dest) {
+    if (pd_poisoned) {
+        if (!pd_nocd) pend_unknown = 1
+        return
+    }
+    if (!pd_top) return
+    if (pd_form == "swap") {
+        dest = pd_saved[pd_top]
+        pd_top = pd_prev[pd_top]
+        save_write_directory(curcwd)
+        curcwd = write_cd_destination(curcwd, dest)
+        return
+    }
+    # In dirs order, rotate the selected slot to zero. With -n Bash
+    # rotates the saved entries but keeps the actual cwd at slot zero.
+    paths[0] = curcwd
+    for (entry = pd_top; entry; entry = pd_prev[entry]) paths[++depth] = pd_saved[entry]
+    slot = substr(pd_index, 2) + 0
+    if (slot > depth) return
+    if (substr(pd_index, 1, 1) == "-") slot = depth - slot
+    if (!slot) return
+    pd_top = 0
+    for (j = depth; j > 0; j--) save_write_directory(paths[(slot + j) % (depth + 1)])
+    if (!pd_nocd) curcwd = write_cd_destination(curcwd, paths[slot])
 }
 # sw_is_intro(w) -- a word after which bash expects a command, so that a `(`
 # directly after it opens a subshell (#17077). `{` and `!` count only as whole
@@ -15082,7 +15156,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 stack_builtin = record_write_command(command_word, declaration)
             # Record possible mutations even if a pop sees an empty stack
             # at definition time. The caller supplies the stack at runtime.
-            if (stack_builtin != "") stack_change = i
+            if (stack_builtin != "" && pd_form != "none") stack_change = i
             # An operand-free `popd` undoes the most recent `pushd` of this
             # command (#12082). Its operands determine whether Bash changes
             # directory (popd_form(), #16955): this arm
@@ -15111,8 +15185,19 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 } else if (pd_poisoned) {
                     pend_unknown = 1
                 } else if (pd_top) {
-                    curcwd = entry_cwd[pd_top]
+                    curcwd = write_cd_destination(curcwd, pd_saved[pd_top])
                     pd_top = pd_prev[pd_top]
+                }
+                continue
+            }
+            if (stack_builtin == "pushd" && pd_form != "path") {
+                emit_redirs(redirect_cwd)
+                if (pd_form != "none") {
+                    if (!pd_nocd) cwd_change = i
+                    if (pd_form == "other") {
+                        pd_poisoned = 1
+                        if (!pd_nocd) pend_unknown = 1
+                    } else rotate_write_stack()
                 }
                 continue
             }
@@ -15125,126 +15210,19 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # An unprovable command word sets pend_unknown, turning curcwd into the
             # UNKNOWN sentinel for LATER segments (this segment own
             # redirections open in the old cwd).
-            if (cdk == "cd" || (stack_builtin == "pushd" && pd_arg != "" && pd_arg !~ /^-/)) {
-                cwd_change = i
+            if (cdk == "cd" || stack_builtin == "pushd") {
+                if (stack_builtin != "pushd" || !pd_nocd) cwd_change = i
                 emit_redirs(redirect_cwd)   # this command redirections open in the incoming cwd (repo#600 review)
                 if (stack_builtin == "pushd") {
-                    # At most one push per segment. Immutable entries let a
-                    # parent recover its stack even if a child pops and pushes.
-                    pd_prev[i] = pd_top
-                    pd_top = i
+                    if (!pd_nocd) save_write_directory(curcwd)
                     cdtok = pd_arg
                 }
                 if (cdtok != "" && cdtok != "-") {
-                    # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
-                    # ITSELF (#7294, mirrors parse_force_ops'"'"' identical
-                    # #6152 fix for its own `-C`/`cd` capture points): try
-                    # resolve_var() on the unquoted argument FIRST. When a
-                    # preceding same-command `NAME=value` assignment (a
-                    # plain literal OR a proven-safe #6949 mktemp value —
-                    # resolve_var() itself does not distinguish, it only
-                    # ever substitutes a value record_assign() already
-                    # captured) proves the value, curcwd is threaded from
-                    # that RESOLVED, `$`-free path instead of the raw,
-                    # still-unexpanded token. Without this, `TMP=/tmp/x; cd
-                    # "$TMP/repo"; echo hi > README.md` left curcwd carrying
-                    # the literal `$TMP` all the way into the write-
-                    # confinement check below, so a plain RELATIVE write
-                    # after such a `cd` was denied as
-                    # worktree-write-confinement-unresolved-var even though
-                    # the direct-write-target scanner (mark_expandable_
-                    # dollars / resolve_var_q(), #4881/#6444) already proves
-                    # the identical `$TMP/...` shape fine for a DIRECT write
-                    # target. When resolution FAILS (no matching assignment,
-                    # a chained/ambiguous/command-substitution value, or the
-                    # argument was never a bare variable reference at all)
-                    # cdresolved comes back byte-identical to cdunq, so this
-                    # falls through to EXACTLY the pre-#7294 code path --
-                    # same fail-closed behavior, unchanged.
-                    cdunq = strip_cd_quoting(cdtok)
-                    cdresolved = resolve_var(cdunq)
-                    if (cdresolved != cdunq) {
-                        cdarg = cdresolved   # #7294: proven $VAR resolution
-                    } else {
-                        cdarg = expand_cd_arg(cdtok, home)   # #5315
-                    }
-                    # Quote-aware absolute/relative CLASSIFICATION only
-                    # (#4933, widened to a PARTIALLY quoted argument by
-                    # #5363 -- see the strip_cd_quoting() header comment
-                    # above). qsplit() preserves quote characters VERBATIM in
-                    # toks[] (its contract -- extract_rm_targets()/
-                    # parse_force_ops() depend on that raw form elsewhere in
-                    # this file), so a quoted ABSOLUTE `cd` argument can start
-                    # with a quote character rather than `/`, fail the plain
-                    # ^/ test below, and fall into the RELATIVE join branch --
-                    # fabricating curcwd as "<worktree>/<quoted-abs-path>", a
-                    # location the write never has. From a linked-worktree
-                    # cwd that fabrication walks straight back into the
-                    # acting worktree own .loom-managed sentinel and the
-                    # write is silently ALLOWED, i.e. the #4178 confinement
-                    # check is defeated by quoting the cd argument -- fully
-                    # (#4933) or only PARTIALLY (#5363, e.g. a quoted
-                    # <main> segment followed directly by /sub, no space).
-                    #
-                    # The fully quote-stripped value (cdclass) is used ONLY
-                    # to CLASSIFY. curcwd is still built from the RAW,
-                    # quote-preserved cdarg because curcwd is emitted
-                    # verbatim as the shell layer `_wcwd`, and the
-                    # unresolved-`$` detector there (mark_expandable_dollars,
-                    # #4921/#4927) needs those quote characters to tell a
-                    # LITERAL `$` inside a single-quoted span (a directory
-                    # genuinely named $FOO, explicitly a "deliberately NOT
-                    # denied" case in the write-confinement block below) from
-                    # an EXPANDABLE one (bare or double-quoted, which the
-                    # guard cannot resolve and so fails closed on). Stripping
-                    # the quotes here would make every `$` in the last cd
-                    # segment look expandable and would deny writes that are
-                    # allowed today. The shell layer re-strips quoting for
-                    # its own cwd join, mirroring the write-target side raw
-                    # `_wtarget` vs. stripped `_wclassify` split
-                    # (strip_target_quoting(), #4926).
-                    #
-                    # An unbalanced/unterminated quote leaves cdclass == cdarg
-                    # (strip_cd_quoting() own fallback contract), so
-                    # ambiguity can only ever keep the existing verdict, never
-                    # widen a deny into an allow (same fallback contract as
-                    # #4926).
-                    #
-                    # FRESH-ROOT classification for a STILL-UNRESOLVED bare
-                    # `$NAME`/`${NAME}` cd argument (#7294, companion to the
-                    # resolve_var() attempt above): `tmp=$(mktemp -d); cd
-                    # "$tmp/repo"; ...` cannot be resolved to a literal value
-                    # by resolve_var() (a `$(...)` RHS is deliberately never
-                    # substituted, same rule wt_write_mktemp_same_command_safe()
-                    # relies on for the DIRECT-write-target #6949 fix), so
-                    # cdclass is still `$tmp/repo` here — starts with `$`, not
-                    # `/`. Joining that onto the PRIOR curcwd (the `else if`
-                    # below) is wrong the same way it would be wrong for an
-                    # absolute path: `$tmp` supplies its OWN root at runtime,
-                    # it is never actually relative to the cd'"'"'s starting
-                    # cwd. Treating it as a fresh root instead (curcwd = cdarg,
-                    # RAW and quote-preserved, exactly like the absolute
-                    # branch) reproduces for the CWD side the identical
-                    # "root unknown" shape `_wt_write_mktemp_leading_var()`
-                    # already recognizes for a write TARGET — letting the
-                    # shell-layer confinement check below try the SAME
-                    # same-command exact-string mktemp proof against the
-                    # combined cd-suffix + write-target path instead of
-                    # joining onto a real (and therefore falsely "protected
-                    # area") prefix. A value that resolve_var() DID resolve
-                    # (the `if` branch above) can never reach here starting
-                    # with `$` — resolve_var() never returns a substituted
-                    # value that itself still starts with `$` — so this can
-                    # only ever fire for a genuinely unresolved bare
-                    # reference, never mask a real resolution.
-                    cdclass = strip_cd_quoting(cdarg)
-                    if (cdclass ~ /^\// || \
-                        cdclass ~ /^\$\{[A-Za-z_][A-Za-z0-9_]*\}(\/.*)?$/ || \
-                        cdclass ~ /^\$[A-Za-z_][A-Za-z0-9_]*(\/.*)?$/) {
-                        curcwd = cdarg
-                    } else if (curcwd != "" && curcwd != UNK) {
-                        curcwd = curcwd "/" cdarg
-                    }
+                    cdarg = write_cd_arg(cdtok)
+                    # -n stores the operand as supplied. A relative saved
+                    # entry resolves against the cwd when a later pop uses it.
+                    if (stack_builtin == "pushd" && pd_nocd) save_write_directory(cdarg)
+                    else curcwd = write_cd_destination(curcwd, cdarg)
                 }
                 continue
             }
