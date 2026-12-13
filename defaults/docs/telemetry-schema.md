@@ -2001,6 +2001,8 @@ Every other name is a **`Gauge`**:
 | `loom.host.swap.used_bytes`, `loom.host.swap.total_bytes` | bytes | `host.health` interval |
 | `loom.agent_scope.peak_memory_bytes` (`repo`) | bytes | once per finished agent scope, sweep or role agent (cgroup `memory.peak`, #11094); `repo` is `(unattributed)` for a scope outside every workspace; absent without cgroup v2 |
 | `loom.host.worktree_volume.free_bytes`, `loom.host.worktree_volume.total_bytes` | bytes | `host.health` interval |
+| `loom.host.root_volume.free_bytes`, `loom.host.root_volume.total_bytes` | bytes | `host.health` interval |
+| `loom.host.root_volume.shared_with_worktree` | `1` (boolean gauge) | `host.health` interval |
 | `loom.host.codex_workspace_volume.used_bytes` (`account` = seat name) | bytes | when that seat is measured, one seat attempted every three minutes |
 | `loom.host.codex_workspace_volume.total_used_bytes` | bytes | after a pass with fresh readings for the complete inventory |
 | `loom.queue.issues` | count | every work-finder tick |
@@ -2013,6 +2015,28 @@ Every other name is a **`Gauge`**:
 | `loom.dispatch.busy_slots` (`role`; step series also carry `pool="step"` and `loom.daemon.process_instance_id`), `loom.dispatch.role_max_concurrent`, `loom.dispatch.role_idle_slots` | count | every work-finder tick |
 | `loom.dispatch.running_oldest_age_sec` (`role`, `pool="step"`), `loom.dispatch.running_by_age` (`role`, `pool="step"`, `age`), #12873 | seconds, count | every work-finder tick (default 60 s) once a registry has published its steps; the oldest age only for a role with a live step |
 | `loom.dispatch.running_by_points` (`role`, `pool="step"`, `points`), #12957 | count | every work-finder tick (default 60 s) once a registry has published its steps, `0` included |
+
+The root-volume gauges (#17404) sample `/` as seen by the daemon at the
+`host.health` cadence alongside the worktree-volume gauges, scoped by the
+existing OTLP `host.id` resource attribute with no extra labels, paths, device
+identifiers, or mount lists:
+
+- `loom.host.root_volume.free_bytes` (`By`) reports integer bytes available to
+  unprivileged processes on `/`.
+- `loom.host.root_volume.total_bytes` (`By`) reports total integer capacity of
+  `/`.
+- `loom.host.root_volume.shared_with_worktree` (`1`) is `1` when `/` and the
+  resolved worktree probe path share the same filesystem identity, `0` when
+  they are on distinct filesystems (even if both report identical capacities),
+  and omitted when the relationship is indeterminate.
+
+The daemon reads native filesystem counters and emits `0` bytes for zero or
+negative availability. It probes each path even when both paths share a
+filesystem. Available bytes can change between the two readings. A failed probe
+leaves that path's capacity gauges absent until its next successful reading.
+The daemon queues root-volume points in a separate `metric.points` batch so
+older readers that reject unknown `MetricName` variants retain the existing
+host and worktree points.
 
 The Codex workspace volume gauges (#14678) report allocated bytes on the
 worker's discovered private workspace volumes. Each three-minute tick advances
@@ -3541,16 +3565,15 @@ absent measurement as "unknown", never as zero/full.
 | `is_captain` | `loom.host.is_captain` (1 = this host believes it is captain, 0 = a captain is declared and it is not this host); no point when `fleet.captain` is undeclared (`None`) |
 | `build_commit` | Resource `loom.daemon.revision` (full SHA) |
 | `roles.persistent[]` | `loom.host.role_persistent_failure` (failures) and `loom.host.role_persistent_failure_last_at_seconds`, both `role` + `workspace` (directory name, never the path); `detail` is not exported |
-| `worktree_root_total_gb` | `loom.host.worktree_volume.total_bytes` (`metric.points`, same `df -Pk` sample; GB = bytes / 1024^3, floored) |
+| `worktree_root_total_gb` | `loom.host.worktree_volume.total_bytes` (`metric.points`, same filesystem sample; GB = bytes / 1024^3, floored) |
 | `otlp_export.state` | `loom.host.otlp_export` (`state`, `reason`) |
 
 **`worktree_root_total_gb` (Issue #5356).** Total capacity (GB) of the
 worktree-root scratch volume — the denominator `worktree_root_free_gb` needs to
 become a percentage, which is comparable across a heterogeneous fleet in a way an
 absolute free-GB figure is not (40 GB free means something very different on a
-128 GB worker than on a 2 TB studio box). Sourced from the same `df -Pk` sample as
-`worktree_root_free_gb` (`disk_headroom.rs`'s `worktree_root_disk_gb`, one probe
-for both columns rather than two separate subprocess spawns).
+128 GB worker than on a 2 TB studio box). It shares the filesystem sample used
+for `worktree_root_free_gb` and the worktree byte gauges.
 
 Follows the **exact same "unknown != zero" contract** `worktree_root_free_gb`
 already established: omitted, never a fabricated `0`, when the probe cannot

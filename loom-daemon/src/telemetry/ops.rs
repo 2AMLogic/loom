@@ -622,6 +622,15 @@ macro_rules! metric_name_table {
             /// Capacity of the worktree-root volume.
             HostWorktreeVolumeTotalBytes = "loom.host.worktree_volume.total_bytes",
 
+            /// Space available to unprivileged processes on `/`.
+            HostRootVolumeFreeBytes = "loom.host.root_volume.free_bytes",
+
+            /// Total capacity of `/`.
+            HostRootVolumeTotalBytes = "loom.host.root_volume.total_bytes",
+
+            /// 1 when `/` and the resolved worktree probe path share a filesystem, 0 when distinct.
+            HostRootVolumeSharedWithWorktree = "loom.host.root_volume.shared_with_worktree",
+
             /// Allocated bytes on a measured Codex private workspace volume, by account.
             HostCodexWorkspaceVolumeUsedBytes = "loom.host.codex_workspace_volume.used_bytes",
 
@@ -1176,6 +1185,7 @@ impl MetricName {
             Self::TokensFleetProbeAge => "s",
             Self::FleetDispatchRefusals | Self::FleetDispatchClaimLostAfterGrant => "{claim}",
             Self::FleetDispatchExpired => "{assignment}",
+            Self::HostRootVolumeSharedWithWorktree => "1",
             _ => "By",
         }
     }
@@ -1206,6 +1216,13 @@ impl MetricName {
             Self::HostSwapTotalBytes => "Swap space configured.",
             Self::HostWorktreeVolumeFreeBytes => "Free space on the worktree-root volume.",
             Self::HostWorktreeVolumeTotalBytes => "Capacity of the worktree-root volume.",
+            Self::HostRootVolumeFreeBytes => {
+                "Space available to unprivileged processes on `/`."
+            }
+            Self::HostRootVolumeTotalBytes => "Total capacity of `/`.",
+            Self::HostRootVolumeSharedWithWorktree => {
+                "1 when `/` and the worktree probe path share a filesystem, 0 when distinct."
+            }
             Self::HostCodexWorkspaceVolumeUsedBytes => "Allocated bytes on a Codex workspace volume.",
             Self::HostCodexWorkspaceVolumeTotalUsedBytes => {
                 "Allocated bytes on all discovered Codex workspace volumes when fully measured."
