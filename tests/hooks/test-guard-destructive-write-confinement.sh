@@ -4575,6 +4575,22 @@ for _decl16923 in 'export OUT' 'readonly OUT' 'builtin export -- OUT' 'declare -
     assert_allow_in_worktree "write-confinement (#16923): $_decl16923 retains its named prefix" \
         "OUT=/tmp $_decl16923; $_write16923" "$WT_LINKED_DIR"
 done
+# Review 4: a child shell inherits the readonly attribute, and a new
+# interpreter sees only exported bindings.
+for _ro16923 in 'readonly OUT=/tmp' 'declare -r OUT=/tmp' 'typeset -r OUT=/tmp'; do
+    assert_deny_in_worktree "write-confinement (#16923 review 4): child assignment cannot replace inherited readonly ($_ro16923)" \
+        "$_ro16923; ( export OUT=/elsewhere; $_write16923 )" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#16923 review 4 control): a writable parent value is replaced in the child" \
+    "OUT=/other; ( export OUT=/tmp; $_write16923 )" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923 review 4): a quoted-heredoc interpreter does not inherit an unexported binding" \
+    "OUT=/tmp; bash <<'EOF'
+$_write16923
+EOF" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923 review 4 control): an exported binding reaches the quoted-heredoc interpreter" \
+    "export OUT=/tmp; bash <<'EOF'
+$_write16923
+EOF" "$WT_LINKED_DIR"
 assert_deny_in_worktree "write-confinement (#16923): exporting a different name leaves the prefix temporary" \
     "OUT=/tmp export OTHER; $_write16923" "$WT_LINKED_DIR"
 assert_allow_in_worktree "write-confinement (#16923): an unrelated export keeps the known parent value" \

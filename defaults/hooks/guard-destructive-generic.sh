@@ -3533,15 +3533,29 @@ function parent_write_chain(chain) {
 }
 # Find the closest binding even if its value is uncertain or has expired.
 # A parent literal cannot stand in for a name its child has since assigned.
-function scoped_binding_key(name, chain, for_assignment,   key) {
+function scoped_binding_key(name, chain, for_assignment,   key, crossed) {
     for (; chain != ""; chain = parent_write_chain(chain)) {
         key = chain SUBSEP name
-        if (key in scoped_value) return key
+        if (key in scoped_value) {
+            # A new interpreter receives only exported bindings. The nearest
+            # binding decides: an unexported one leaves the name unset there.
+            if (crossed && !(key in scoped_exported)) return ""
+            return key
+        }
         # A new interpreter receives strings, not the caller attributes
         # that can transform a later assignment.
         if (for_assignment && (chain in interpreter_scope)) break
+        if (chain in interpreter_scope) crossed = 1
     }
     return ""
+}
+# Attributes a declaration gives a name. A child shell inherits readonly (an
+# assignment there fails and keeps the old value) and the export flag.
+function mark_write_attributes(name, chain, ro, ex,   key) {
+    if (ro) write_readonly[name] = 1
+    key = scoped_binding_key(name, chain, 1)
+    if (key == "") key = scoped_binding_key(name, chain)
+    if (ex && key != "") scoped_exported[key] = 1
 }
 # Keep definition-time locals separate from caller bindings. Other users of
 # the shared resolver have no enclosing function and use the original keys.
@@ -13859,6 +13873,9 @@ function record_scoped_assignment(word, chain, end, definite,   eq, name, key, a
     key = chain SUBSEP name
     active = (key in scoped_value) && (!(key in scoped_end) || i < scoped_end[key])
     prior = retained_var_value(name, chain, 1)
+    inherited_export = (prior != "" && (scoped_binding_key(name, chain, 1) in scoped_exported))
+    # A readonly name keeps its value when an assignment to it fails.
+    if (name in write_readonly && prior != value) value = AMBIG
     if (prior == AMBIG ||
         (!definite && (prior == "" || prior != value)) ||
         (active && prior != value)) value = AMBIG
@@ -13867,6 +13884,7 @@ function record_scoped_assignment(word, chain, end, definite,   eq, name, key, a
     if (queue_pipeline_join(chain) && !(key in scoped_value))
         pipeline_names[chain, ++pipeline_name_count[chain]] = name
     scoped_value[key] = value
+    if (inherited_export) scoped_exported[key] = 1
     if (end) scoped_end[key] = end
     else delete scoped_end[key]
 }
@@ -13923,10 +13941,13 @@ function defer_assignment(word, last, redirected, declares_local) {
     deferred_chain = cur_chain
     deferred_end = last
 }
-function finish_assignments(   k, definite) {
+function finish_assignments(   k, definite, name) {
     definite = !deferred_conditional || deferred_success
     for (k = 1; k <= deferred_count; k++)
         record_scoped_assignment(deferred_word[k], deferred_chain, deferred_success, definite)
+    for (name in pending_ro)
+        mark_write_attributes(name, deferred_chain, pending_ro[name], pending_ex[name])
+    split("", pending_ro); split("", pending_ex)
     deferred_count = 0
 }
 function conditional_write_context(verb, enclosing_only,   depth, scope, op) {
@@ -13942,7 +13963,8 @@ function conditional_write_context(verb, enclosing_only,   depth, scope, op) {
 # Bash exports or marks readonly the matching prefix bindings. Literal
 # unrelated operands leave them temporary. A dynamic operand, an attribute
 # we cannot model, or a possibly shadowed builtin cannot establish a value.
-function defer_declaration_assignments(words, first, count, last,   verb, arg, flags, name, word, value, uncertain, plain, k, mentioned, assigned, posix, declaration, redirected, child, definition) {
+function defer_declaration_assignments(words, first, count, last,   verb, arg, flags, name, word, value, uncertain, plain, k, mentioned, assigned, posix, declaration, redirected, child, definition, ro, ex, key) {
+    if (!deferred_count) { split("", pending_ro); split("", pending_ex) }
     verb = cmdword_static(words[first])
     arg = first + 1
     uncertain = CMDW_UNKNOWN
@@ -13995,6 +14017,19 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
                 word ~ /^[A-Za-z_][A-Za-z0-9_]*$/) assigned[word] = word "=" AMBIG
         }
     }
+    ro = (verb == "readonly" || (verb ~ /^(declare|typeset|local)$/ && flags ~ /r/))
+    ex = (verb == "export" || (verb ~ /^(declare|typeset|local)$/ && flags ~ /x/))
+    if (declaration && write_function_binding(verb) == 0 && !binding_uncertain) {
+        for (name in assigned) {
+            key = write_var_key(name)
+            pending_ro[key] = ro; pending_ex[key] = ex
+        }
+        for (name in mentioned)
+            if (name ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+                key = write_var_key(name)
+                pending_ro[key] = ro; pending_ex[key] = ex
+            }
+    }
     for (name in assigned)
         defer_assignment(!uncertain && plain ? assigned[name] : name "=" AMBIG, last, redirected,
             verb ~ /^(local|declare|typeset)$/ && !index(flags, "g"))
@@ -14005,6 +14040,12 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
         value = literal_assignment_word(words[k])
         if (uncertain || !plain || value == "" || (posix != 1 && !(name in mentioned))) value = name "=" AMBIG
         defer_assignment(value, last, redirected, verb ~ /^(local|declare|typeset)$/ && !index(flags, "g"))
+    }
+    # Nothing was queued to record: the attributes apply to what is there.
+    if (!deferred_count) {
+        for (name in pending_ro)
+            mark_write_attributes(name, cur_chain, pending_ro[name], pending_ex[name])
+        split("", pending_ro); split("", pending_ex)
     }
 }
 # Read the complete simple command with the same redirect/word lexer as the
@@ -14102,6 +14143,8 @@ function enter_write_heredoc(   k, name, word, chain) {
         name = write_var_key(name)
         word = literal_assignment_word(_pv_aw[k])
         scoped_value[chain, name] = (word == "") ? AMBIG : assignment_value(word, index(word, "="))
+        # The command environment is what the interpreter receives.
+        scoped_exported[chain, name] = 1
     }
     _pv_start = _pv_n = 0
 }
