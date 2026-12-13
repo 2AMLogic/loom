@@ -27,7 +27,7 @@ mod profile_check;
 pub(crate) mod profiles;
 pub(crate) mod prompt;
 pub(crate) mod rejection;
-mod replay;
+pub(crate) mod replay;
 pub mod sccache_server;
 
 pub use profile_check::{cli as profile_cli, WorkerArgs as WorkerCommand};
@@ -872,10 +872,12 @@ pub fn run(args: WorkerArgs) -> Result<(), LaunchError> {
         telemetry::trace::{SpanName, SpanStatus},
     };
     // Inspect explicitly opted-in replay jobs before workspace config, runtime
-    // fallback, or account selection. Qualification always stops before exec.
-    if let Some(mode) = std::env::var_os("LOOM_2AM_REPLAY") {
-        return Err(replay::qualify(&mode, &args));
-    }
+    // fallback, or account selection. Qualification always stops before exec;
+    // `admit-v1` returns a bound ReplayProof that stays attached through exec.
+    let replay_proof = match std::env::var_os("LOOM_2AM_REPLAY") {
+        Some(mode) => Some(replay::enter(&mode, &args)?),
+        None => None,
+    };
     let root = workspace(args.scripts_dir.as_deref())?;
     let role = nonempty_env("LOOM_ROLE").or_else(|| {
         Options::parse(&args.args).ok().and_then(|o| {
@@ -898,6 +900,7 @@ pub fn run(args: WorkerArgs) -> Result<(), LaunchError> {
         preflight.as_ref(),
         attempt.as_ref(),
         &mut resolved_runtime,
+        replay_proof.as_ref(),
     );
     if let Some(span) = preflight {
         // A rejected preflight is one of the two shapes an operator reports
@@ -1082,6 +1085,7 @@ fn run_preflight(
     preflight: Option<&crate::observability::lifecycle::Span>,
     attempt: Option<&crate::observability::lifecycle::Span>,
     resolved_runtime: &mut Option<LaunchRuntime>,
+    replay_proof: Option<&replay::ReplayProof>,
 ) -> Result<(), LaunchError> {
     let mut trace_identity = crate::telemetry::trace::TraceAttributes::new();
     let config = crate::config_resolver::resolve_effective_config(root);
@@ -1663,89 +1667,120 @@ fn run_preflight(
         && std::env::var_os("LOOM_PRIVATE_LEASE_FD").is_none_or(|fd| fd.is_empty())
         && nonempty_env("LOOM_CODEX_NO_EXEC").is_none()
     {
-        // Legacy adapters own their argv contract, including interactive and
-        // Codex-specific options. Read selection metadata without imposing the
-        // native harness parser's mandatory prompt or restricted flag list.
-        let (explicit_model, headless) = codex_adapter_args(&args.args);
-        let env_models = [nonempty_env("LOOM_MODEL"), nonempty_env("LOOM_CODEX_MODEL")];
-        let model = explicit_model.or_else(|| env_models.iter().find_map(Option::as_deref));
-        let owner = format!("worker-{}", uuid::Uuid::new_v4());
-        let admission = nonempty_env("LOOM_ROLE")
-            .map(|role| crate::runtime_admission::resolve_and_admit(root, &role, Some("codex")));
-        let prepared = match admission {
-            // #8787: a role refused ONLY for native repository isolation may
-            // run on verified private-clone containment, through the one
-            // selection that proved it. Every other rejection still fails
-            // closed with its own diagnostic.
-            Some(Err(rejection)) if rejection.containment_eligible() => {
-                let role = rejection.role.clone();
-                let (_, selection, _) =
-                    crate::tokens_pool::private_workspace::containment::admit_new(
-                        root,
-                        &role,
-                        Some("codex"),
-                        rejection,
-                        model,
-                        crate::tokens_pool::private_workspace::JobKind::Role,
-                        None,
-                        &owner,
-                    )
-                    .map_err(|e| {
-                        LaunchError::config(e.diagnostic())
-                            .with_stage(LaunchStage::WorkspaceAdmission)
-                    })?;
-                Some(selection)
-            }
-            Some(Err(rejection)) => {
-                return Err(LaunchError::config(rejection.diagnostic())
-                    .with_stage(LaunchStage::RoleAdmission))
-            }
-            _ => crate::tokens_pool::private_workspace::dispatch::Selection::prepare_as(
+        if let Some(proof) = replay_proof {
+            let role = nonempty_env("LOOM_ROLE").ok_or_else(|| {
+                LaunchError::config("replay admission: missing LOOM_ROLE")
+                    .with_stage(LaunchStage::RoleAdmission)
+            })?;
+            let admitted = crate::runtime_admission::resolve_and_admit_in(
                 root,
-                &runtime,
-                model,
-                crate::tokens_pool::private_workspace::JobKind::Role,
-                None,
-                &owner,
-                crate::tokens_pool::private_workspace::dispatch::ForgeNeed::of_role(
-                    &nonempty_env("LOOM_ROLE").unwrap_or_default(),
-                ),
+                &role,
+                Some("codex"),
+                crate::runtime_admission::AdmissionContext::Replay(proof),
             )
             .map_err(|e| {
-                LaunchError::config(e.to_string()).with_stage(LaunchStage::WorkspaceAdmission)
-            })?,
-        };
-        if prepared.is_none()
-            && headless
-            && crate::role_runner::runtime_preflight::adapter_uses_codex_pool(
-                root,
-                &runtime,
-                Path::new(command.get_program()),
-            )
-            && crate::fs_util::find_executable_on_path("jq").is_some()
-        {
-            // The same guarded, model-aware draw as `tokens select`. Pin its
-            // binding on the child so spawn-codex.sh cannot draw a second seat
-            // after the accepted preflight and run have been recorded.
-            let (env_model, _) = codex_env_model_split(env_models.each_ref().map(Option::as_deref));
-            let selected = crate::runtime_preference::codex_guard::select_shared(
-                root,
-                explicit_model.or(env_model.as_deref()),
-                nonempty_env("LOOM_ROLE").as_deref(),
-            )
-            .map_err(|error| {
-                LaunchError::config(format!("Codex account selection failed: {error}"))
-                    .with_stage(LaunchStage::Credential)
+                LaunchError::config(e.diagnostic()).with_stage(LaunchStage::RoleAdmission)
             })?;
-            let crate::tokens_pool::AccountBinding::CodexHome { directory } = &selected.binding;
-            // Match tokens select --export. A normal pool draw sets CODEX_HOME
-            // without introducing the higher-priority LOOM_CODEX_HOME pin.
-            command
-                .env("CODEX_HOME", directory)
-                .envs(selected.identity_env());
-            codex_account = Some(selected.id.name);
+            if let Some(execution) = &admitted.execution {
+                writeln!(
+                    log,
+                    "{}{}",
+                    crate::runtime_admission::CONTAINMENT_LOG_MARKER,
+                    execution.summary()
+                )
+                .map_err(|e| {
+                    LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
+                })?;
+            }
+            codex_account = Some(proof.account().to_owned());
+            None
+        } else {
+            // Legacy adapters own their argv contract, including interactive and
+            // Codex-specific options. Read selection metadata without imposing the
+            // native harness parser's mandatory prompt or restricted flag list.
+            let (explicit_model, headless) = codex_adapter_args(&args.args);
+            let env_models = [nonempty_env("LOOM_MODEL"), nonempty_env("LOOM_CODEX_MODEL")];
+            let model = explicit_model.or_else(|| env_models.iter().find_map(Option::as_deref));
+            let owner = format!("worker-{}", uuid::Uuid::new_v4());
+            let admission = nonempty_env("LOOM_ROLE").map(|role| {
+                crate::runtime_admission::resolve_and_admit(root, &role, Some("codex"))
+            });
+            let prepared = match admission {
+                // #8787: a role refused ONLY for native repository isolation may
+                // run on verified private-clone containment, through the one
+                // selection that proved it. Every other rejection still fails
+                // closed with its own diagnostic.
+                Some(Err(rejection)) if rejection.containment_eligible() => {
+                    let role = rejection.role.clone();
+                    let (_, selection, _) =
+                        crate::tokens_pool::private_workspace::containment::admit_new(
+                            root,
+                            &role,
+                            Some("codex"),
+                            rejection,
+                            model,
+                            crate::tokens_pool::private_workspace::JobKind::Role,
+                            None,
+                            &owner,
+                        )
+                        .map_err(|e| {
+                            LaunchError::config(e.diagnostic())
+                                .with_stage(LaunchStage::WorkspaceAdmission)
+                        })?;
+                    Some(selection)
+                }
+                Some(Err(rejection)) => {
+                    return Err(LaunchError::config(rejection.diagnostic())
+                        .with_stage(LaunchStage::RoleAdmission))
+                }
+                _ => crate::tokens_pool::private_workspace::dispatch::Selection::prepare_as(
+                    root,
+                    &runtime,
+                    model,
+                    crate::tokens_pool::private_workspace::JobKind::Role,
+                    None,
+                    &owner,
+                    crate::tokens_pool::private_workspace::dispatch::ForgeNeed::of_role(
+                        &nonempty_env("LOOM_ROLE").unwrap_or_default(),
+                    ),
+                )
+                .map_err(|e| {
+                    LaunchError::config(e.to_string()).with_stage(LaunchStage::WorkspaceAdmission)
+                })?,
+            };
+            if prepared.is_none()
+                && headless
+                && crate::role_runner::runtime_preflight::adapter_uses_codex_pool(
+                    root,
+                    &runtime,
+                    Path::new(command.get_program()),
+                )
+                && crate::fs_util::find_executable_on_path("jq").is_some()
+            {
+                // The same guarded, model-aware draw as `tokens select`. Pin its
+                // binding on the child so spawn-codex.sh cannot draw a second seat
+                // after the accepted preflight and run have been recorded.
+                let (env_model, _) =
+                    codex_env_model_split(env_models.each_ref().map(Option::as_deref));
+                let selected = crate::runtime_preference::codex_guard::select_shared(
+                    root,
+                    explicit_model.or(env_model.as_deref()),
+                    nonempty_env("LOOM_ROLE").as_deref(),
+                )
+                .map_err(|error| {
+                    LaunchError::config(format!("Codex account selection failed: {error}"))
+                        .with_stage(LaunchStage::Credential)
+                })?;
+                let crate::tokens_pool::AccountBinding::CodexHome { directory } = &selected.binding;
+                // Match tokens select --export. A normal pool draw sets CODEX_HOME
+                // without introducing the higher-priority LOOM_CODEX_HOME pin.
+                command
+                    .env("CODEX_HOME", directory)
+                    .envs(selected.identity_env());
+                codex_account = Some(selected.id.name);
+            }
+            prepared
         }
-        prepared
     } else {
         None
     };
@@ -2000,6 +2035,9 @@ fn run_preflight(
     log.flush()
         .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
     rejection::Reporter::scrub(&mut command);
+    if let Some(proof) = replay_proof {
+        proof.hold(&command)?;
+    }
     let result = if let Some(prepared) = native_prepared {
         // #11300 slice 3, item 5: this launcher stays alive as the harness's
         // parent for exactly the launch's lifetime — the one native path that

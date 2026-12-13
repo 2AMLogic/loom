@@ -131,6 +131,9 @@ impl VerifyArgs {
                     name,
                 }),
                 command: None,
+                replay_boundary: self.container.is_none()
+                    && std::env::var_os("LOOM_2AM_REPLAY").as_deref()
+                        == Some(std::ffi::OsStr::new("admit-v1")),
             }),
         }
         .verify();

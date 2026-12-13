@@ -438,3 +438,47 @@ fn runtime_and_trust_anchor_require_protected_ancestry_and_an_unprivileged_worke
         assert!(!unprivileged(&status.replace(before, after), 17));
     }
 }
+
+#[test]
+fn replay_proof_admits_only_its_bound_role_and_records_provenance() {
+    let stage = Stage::new();
+    let launch = Launch {
+        record: stage.authenticate(),
+        scripts: stage.scripts.clone(),
+        worker_args: vec!["-p".into(), "fixture".into()],
+    };
+    assert!(launch.satisfies("codex", "builder"));
+    assert!(!launch.satisfies("codex", "judge"));
+    assert!(!launch.satisfies("claude", "builder"));
+    assert_eq!(launch.account(), "seat17");
+
+    let mut native = BTreeMap::new();
+    native.insert("worktreeIsolation".into(), "partial".into());
+    native.insert("hooks".into(), "partial".into());
+    let prov = launch.provenance(vec!["worktreeIsolation".into()], native);
+    assert_eq!(prov.mode, "replay-boundary");
+    assert_eq!(prov.account, "seat17");
+    assert_eq!(prov.protocol, PROTOCOL);
+    assert_eq!(prov.control, "eda-replay-model-v1");
+    assert_eq!(prov.repository, "http://127.0.0.1:3123/fixture/replay");
+    assert_eq!(prov.clone, stage.clone.canonicalize().unwrap().display().to_string());
+    assert_eq!(prov.native.get("worktreeIsolation").map(String::as_str), Some("partial"));
+}
+
+#[test]
+fn protected_controls_refuse_missing_or_unprivileged_control_files() {
+    let stage = Stage::new();
+    // Missing control files refuse.
+    assert_eq!(
+        verify_protected_controls(&stage.home),
+        Err("profile control file is missing or unreadable")
+    );
+    // Stage-owned (non-root) control files refuse.
+    for name in crate::tokens_pool::private_workspace::bundle::PROFILE_CONTROLS {
+        fs::write(stage.home.join(name), "{}").unwrap();
+    }
+    assert_eq!(
+        verify_protected_controls(&stage.home),
+        Err("profile control file must be root-owned and read-only")
+    );
+}

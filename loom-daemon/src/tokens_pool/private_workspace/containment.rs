@@ -296,6 +296,7 @@ fn seal_request(codex_args: Vec<String>, launch_dir: Option<PathBuf>) -> seal::R
         codex_args,
         container: None,
         command: Some(bundle::registration()),
+        replay_boundary: false,
     }
 }
 

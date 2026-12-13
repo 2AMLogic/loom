@@ -89,6 +89,10 @@ pub struct Request {
     /// workspace-independent [`SHARED_COMMAND`]; a private-clone session
     /// registers its image-owned bridge instead (#14105), so it names that.
     pub command: Option<String>,
+    /// Explicitly opted-in 2am replay process boundary (`LOOM_2AM_REPLAY=admit-v1`).
+    /// When true, [`vet`] verifies the signed replay launch record and immutable
+    /// profile controls instead of requiring `SESSION_CODEX_HOME`.
+    pub replay_boundary: bool,
 }
 
 /// A session container and the docker binary that reaches it.
@@ -111,11 +115,16 @@ pub struct Seal {
 /// Whenever any hook source other than Loom's sealed entry could run, or a
 /// source cannot be read or parsed.
 pub fn vet(codex_home: &Path, runtime_home: &Path, request: &Request) -> Result<Seal, String> {
-    require_session_home(runtime_home)?;
     let launch = request
         .launch_dir
         .as_deref()
         .ok_or("no launch directory was named, so project-layer hook sources cannot be vetted")?;
+    if request.replay_boundary {
+        crate::worker_spawn::replay::verify_for_hooks(codex_home, launch)
+            .map_err(|reason| format!("replay boundary hook seal refused: {reason}"))?;
+    } else {
+        require_session_home(runtime_home)?;
+    }
     let seal = vet_registration(codex_home, runtime_home, request)?;
     vet_project_layers(launch)?;
     Ok(seal)

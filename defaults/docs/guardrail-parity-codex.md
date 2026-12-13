@@ -1001,17 +1001,37 @@ proves, append the evidence links to this document, and leave `mcp`,
 `subagents`, and `skills` untouched. `subagents` stays `no` regardless — native
 Codex agents remain prohibited (gap 9).
 
-### 2am replay launch qualification
+### 2am replay launch qualification and admission
 
-The pinned 2am replay supervisor can request a **qualification-only** check
-for one Linux Builder or Judge process. It sets `LOOM_2AM_REPLAY=qualify-v1`
-and execs the packaged `spawn-worker.sh` in the disposable clone. The worker
-arguments are `-p PROMPT` (or `--prompt PROMPT`), optionally followed by the
-stage runner's `--dangerously-skip-permissions` flag. The qualification check
-exits 78 before starting an adapter. A matching record produces
-`replay qualification: launch record verified; replay admission is pending`.
-Refusals identify the failed check without echoing record contents. An unset
-mode selects the ordinary worker path. Any other supplied value exits 78.
+The pinned 2am replay supervisor can request either a **qualification-only**
+check (`LOOM_2AM_REPLAY=qualify-v1`) or an **admitted replay launch**
+(`LOOM_2AM_REPLAY=admit-v1`) for one Linux Builder or Judge process. It execs
+the packaged `spawn-worker.sh` in the disposable clone with `-p PROMPT` (or
+`--prompt PROMPT`), optionally followed by the stage runner's
+`--dangerously-skip-permissions` flag.
+
+- `LOOM_2AM_REPLAY=qualify-v1` always exits 78 before starting an adapter. A
+  matching record produces
+  `replay qualification: launch record verified; replay admission is pending`.
+- `LOOM_2AM_REPLAY=admit-v1` verifies the same signed record and returns a
+  bound `ReplayProof` that satisfies Builder's `worktreeIsolation` requirement
+  for the verified clone (without changing static `defaults/runtimes/codex.json`
+  `worktreeIsolation: "partial"`). It emits `# LOOM_RUNTIME_CONTAINMENT
+  mode=replay-boundary ...`, keeps the verified bindings intact through exec,
+  and re-verifies the process, workspace, forge, runtime files, adapter path,
+  and arguments immediately before `exec`.
+- In `spawn-codex.sh`, `LOOM_2AM_REPLAY=admit-v1` lets `loom-daemon codex-hooks
+  verify --allow-sealed` accept a sealed registration when fd 3 authenticates
+  and all three profile control files (`hooks.json`, `config.toml`,
+  `loom-codex-hooks.json`) are root-owned, non-writable (`mode & 0o022 == 0`),
+  regular files with `FS_IMMUTABLE_FL` set (preventing the stage user from
+  modifying, unlinking, or renaming over them even inside its writable
+  `CODEX_HOME`), in addition to vetting `hooks.json`, `config.toml`, the
+  receipt, CLI flags, and project `.codex/` layers. When sealed, `spawn-codex.sh`
+  passes `--dangerously-bypass-hook-trust -c features.plugins=false`.
+- Refusals identify the failed check without echoing record contents and exit
+  78 before Codex. An unset `LOOM_2AM_REPLAY` selects the ordinary worker path.
+  Any other supplied value exits 78.
 
 **Issuer responsibilities.** The host provisions a dedicated Ed25519 key for
 the pinned supervisor. Its private key stays outside the stage's readable

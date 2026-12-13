@@ -1201,10 +1201,18 @@ else
     [[ "$CODEX_SESSION_EXEC" == "true" ]] || _hook_runtime_home="$(cd -P -- "$CODEX_HOME" 2>/dev/null && pwd -P)" || _hook_runtime_home="$CODEX_HOME"
     # Sealed registration (#10102): asked for only once posture proved a
     # hardened host-mode container (so verify can check the container's own
-    # copies), and only with jq to read back whether the waiver is required.
+    # copies), or under an explicitly opted-in 2am replay admission boundary
+    # (`LOOM_2AM_REPLAY=admit-v1`, where verify authenticates fd 3 and checks
+    # immutable profile controls), and only with jq to read back whether the
+    # waiver is required.
     _hook_seal=()
-    [[ "$CODEX_SESSION_EXEC" != "true" || "${_posture_mode:-}" != "mode=host" ]] || ! command -v jq >/dev/null 2>&1 \
-        || _hook_seal=(--allow-sealed --cwd "$PWD" --container "$CODEX_SESSION_CONTAINER" --docker "$_posture_docker" -- ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"})
+    if command -v jq >/dev/null 2>&1; then
+        if [[ "$CODEX_SESSION_EXEC" == "true" && "${_posture_mode:-}" == "mode=host" ]]; then
+            _hook_seal=(--allow-sealed --cwd "$PWD" --container "$CODEX_SESSION_CONTAINER" --docker "$_posture_docker" -- ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"})
+        elif [[ "$CODEX_SESSION_EXEC" != "true" && "${LOOM_2AM_REPLAY:-}" == "admit-v1" ]]; then
+            _hook_seal=(--allow-sealed --cwd "$PWD" -- ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"})
+        fi
+    fi
     _hook_verify() { bash "$_hook_provisioner" verify --codex-home "$CODEX_HOME" --workspace "$WORKSPACE" --runtime-codex-home "$_hook_runtime_home" --json "$@" 2>/dev/null; }
     _hook_rc=0; _hook_verify_out="$(_hook_verify ${_hook_seal[@]+"${_hook_seal[@]}"})" || _hook_rc=$?
     # A daemon predating #10102 rejects --allow-sealed (clap exits 2): judge on recorded trust alone.

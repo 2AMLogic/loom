@@ -1,16 +1,20 @@
 use super::WorkerArgs;
+use crate::runtime_admission::ExecutionProvenance;
 use ed25519_dalek::{Signature, VerifyingKey};
 use rustix::fs::{fcntl_get_seals, SealFlags};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const DOMAIN: &[u8] = b"loom.2am-replay.launch.v1\0";
+const PROTOCOL: &str = "loom.2am-replay.launch.v1";
 const ISSUER_KEY: &str = "/etc/loom/2am-replay/supervisor.pub";
 const PROFILE: &str = "eda-replay-model-v1 (enforce)";
 const MAX_RECORD: u64 = 16 * 1024;
@@ -390,9 +394,167 @@ impl Record {
         }
         Ok(())
     }
+
+    fn verify_kernel(&self) -> Check<()> {
+        let profile = fs::read_to_string("/proc/self/attr/current")
+            .map_err(|_| "AppArmor label unavailable")?;
+        if !fs::read_to_string("/proc/self/status").is_ok_and(|s| unprivileged(&s, self.stage_uid))
+        {
+            return Err("unprivileged replay worker required");
+        }
+        self.verify_process(&Process::current()?, &profile, chrono::Utc::now().timestamp())
+    }
+
+    fn verify_bound(
+        &self,
+        cwd: &Path,
+        scripts: &Path,
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Check<()> {
+        let home = self.selected_home(cwd, &env)?;
+        self.verify_clone(cwd, &env)?;
+        self.verify_inputs(scripts, &home, Path::new("/proc/self/exe"))?;
+        if ![&self.daemon.path, &self.selector.path, &self.adapter.path]
+            .into_iter()
+            .all(|p| protected_file(p))
+        {
+            return Err("runtime controls require protected files and parents");
+        }
+        self.verify_time(chrono::Utc::now().timestamp())
+    }
+
+    /// Profile control files (`hooks.json`, `config.toml`,
+    /// `loom-codex-hooks.json`) must be root-owned, non-writable by group or
+    /// other, regular files with `FS_IMMUTABLE_FL` set, so the unprivileged
+    /// stage process cannot modify, unlink or rename over them in its writable
+    /// `CODEX_HOME` directory.
+    fn verify_controls(&self) -> Check<()> {
+        verify_protected_controls(&self.codex_home.path)
+    }
 }
 
-pub(super) fn check(args: &WorkerArgs) -> Check<()> {
+/// Every control file in `codex_home` is a root-owned, non-writable regular
+/// file with `FS_IMMUTABLE_FL` set. `codex_home` itself stays stage-owned for
+/// `auth.json` and Codex's session state; `FS_IMMUTABLE_FL` prevents even the
+/// directory's owner from modifying, unlinking or renaming over the file.
+pub(crate) fn verify_protected_controls(codex_home: &Path) -> Check<()> {
+    use crate::tokens_pool::private_workspace::bundle::PROFILE_CONTROLS;
+    for name in PROFILE_CONTROLS {
+        let path = codex_home.join(name);
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(&path)
+            .map_err(|_| "profile control file is missing or unreadable")?;
+        let meta = file
+            .metadata()
+            .map_err(|_| "profile control file is unreadable")?;
+        if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return Err("profile control file must be root-owned and read-only");
+        }
+        let mut flags: libc::c_long = 0;
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
+        if rc != 0 {
+            return Err("profile control file immutability cannot be verified");
+        }
+        const FS_IMMUTABLE_FL: libc::c_long = 0x0000_0010;
+        if flags & FS_IMMUTABLE_FL == 0 {
+            return Err("profile control file is not immutable");
+        }
+    }
+    Ok(())
+}
+
+/// Authenticate the signed replay launch record on descriptor 3 and prove its
+/// kernel, process, workspace, forge, account and immutable profile-control
+/// bindings for `codex-hooks verify --allow-sealed`.
+pub(crate) fn verify_for_hooks(codex_home: &Path, launch_dir: &Path) -> Check<()> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open("/proc/self/fd/3")
+        .map_err(|_| "missing launch record")?;
+    let record = authenticate(file, &issuer()?)?;
+    record.verify_kernel()?;
+    let home = record.selected_home(launch_dir, |key| std::env::var_os(key))?;
+    if home != codex_home && codex_home.canonicalize().ok().as_deref() != Some(home.as_path()) {
+        return Err("reserved profile mismatch");
+    }
+    record.verify_clone(launch_dir, |key| std::env::var_os(key))?;
+    record.verify_auth(&home)?;
+    record.verify_controls()?;
+    record.verify_time(chrono::Utc::now().timestamp())
+}
+
+// The obligations the signed record binds for one launch, for the admission
+// provenance. Hook parity is not among them: codex-hooks verify proves it
+// separately, under the same boundary.
+const POLICY: &str = "job-exclusive-clone+enforced-apparmor-profile+unprivileged-stage-process+signed-launch-record+loopback-forge";
+
+/// An authenticated replay launch: the record plus the packaged inputs it was
+/// measured against. Only [`launch`] constructs one.
+pub(super) struct Launch {
+    record: Record,
+    scripts: PathBuf,
+    worker_args: Vec<OsString>,
+}
+
+impl Launch {
+    pub(super) fn account(&self) -> &str {
+        &self.record.account
+    }
+
+    /// Whether this proof may satisfy a requirement of `role` on `runtime`.
+    pub(super) fn satisfies(&self, runtime: &str, role: &str) -> bool {
+        runtime == "codex" && role == self.record.role
+    }
+
+    pub(super) fn provenance(
+        &self,
+        satisfied: Vec<String>,
+        native: BTreeMap<String, String>,
+    ) -> ExecutionProvenance {
+        ExecutionProvenance {
+            mode: "replay-boundary".into(),
+            satisfied,
+            native,
+            policy: POLICY.into(),
+            account: self.record.account.clone(),
+            container: String::new(),
+            control: PROFILE.trim_end_matches(" (enforce)").into(),
+            protocol: PROTOCOL.into(),
+            base_revision: self.record.base.clone(),
+            repository: format!(
+                "http://127.0.0.1:{}/{}",
+                self.record.forge_port, self.record.repository
+            ),
+            clone: self.record.workspace.path.display().to_string(),
+        }
+    }
+
+    /// Re-verify every binding against the process about to be exec'd.
+    pub(super) fn hold(&self, command: &Command) -> Check<()> {
+        let cwd = std::env::current_dir().map_err(|_| "workspace unavailable")?;
+        let cwd = command.get_current_dir().unwrap_or(&cwd);
+        self.record.verify_kernel()?;
+        self.record
+            .verify_bound(cwd, &self.scripts, |key| super::super::child_env(command, key))?;
+        // No alias, wrapper or rewritten argument may stand in for the
+        // packaged adapter the record and the bundle identity named.
+        if Path::new(command.get_program()) != self.record.adapter.path {
+            return Err("replay launch would exec an unverified adapter");
+        }
+        if !command
+            .get_args()
+            .eq(self.worker_args.iter().map(std::ffi::OsStr::new))
+        {
+            return Err("replay launch would change the stage arguments");
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn launch(args: &WorkerArgs) -> Check<Launch> {
     // Reopening the fixed descriptor starts at offset zero and takes an owned
     // CLOEXEC handle. O_NONBLOCK avoids waiting on a substituted FIFO.
     let file = OpenOptions::new()
@@ -401,32 +563,22 @@ pub(super) fn check(args: &WorkerArgs) -> Check<()> {
         .open("/proc/self/fd/3")
         .map_err(|_| "missing launch record")?;
     let record = authenticate(file, &issuer()?)?;
-    let profile =
-        fs::read_to_string("/proc/self/attr/current").map_err(|_| "AppArmor label unavailable")?;
-    if !fs::read_to_string("/proc/self/status").is_ok_and(|s| unprivileged(&s, record.stage_uid)) {
-        return Err("unprivileged replay worker required");
-    }
-    record.verify_process(&Process::current()?, &profile, chrono::Utc::now().timestamp())?;
-
-    let cwd = std::env::current_dir().map_err(|_| "workspace unavailable")?;
-    let home = record.selected_home(&cwd, |key| std::env::var_os(key))?;
-    record.verify_clone(&cwd, |key| std::env::var_os(key))?;
     let scripts = args
         .scripts_dir
         .as_deref()
         .ok_or("missing packaged selector")?;
-    record.verify_inputs(scripts, &home, Path::new("/proc/self/exe"))?;
-    if ![
-        &record.daemon.path,
-        &record.selector.path,
-        &record.adapter.path,
-    ]
-    .into_iter()
-    .all(|p| protected_file(p))
-    {
-        return Err("runtime controls require protected files and parents");
-    }
-    record.verify_time(chrono::Utc::now().timestamp())
+    let cwd = std::env::current_dir().map_err(|_| "workspace unavailable")?;
+    record.verify_kernel()?;
+    record.verify_bound(&cwd, scripts, |key| std::env::var_os(key))?;
+    Ok(Launch {
+        record,
+        scripts: scripts.to_path_buf(),
+        worker_args: args.args.clone(),
+    })
+}
+
+pub(super) fn check(args: &WorkerArgs) -> Check<()> {
+    launch(args).map(|_| ())
 }
 
 #[cfg(test)]
