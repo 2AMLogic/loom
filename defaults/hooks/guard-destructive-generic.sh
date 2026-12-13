@@ -3491,6 +3491,18 @@ _VARRESOLVE_AWK='
 # continuation expires at the next list boundary.
 # A caller that records no chains (parse_force_ops()) sees every name in
 # scope, as before.
+# child_value_key(name) -- the key into cval[] of the value that the innermost
+# subshell around the current segment gave NAME, or "". A subshell assigns its
+# own copy: the parent keeps the value it had (#16923).
+function child_value_key(name,   m, L, k, best, c) {
+    m = split(cval_chains[name], L, " ")
+    best = ""
+    for (k = 1; k <= m; k++) {
+        c = L[k]
+        if (c != "" && index(cur_chain, c) == 1 && length(c) > length(best)) best = c
+    }
+    return best == "" ? "" : name SUBSEP best
+}
 function var_in_scope(vname, any_shell,   k, m, L, chain, at) {
     if (!(vname in vchain)) return 1
     m = split(vchain[vname], L, " ")
@@ -3510,8 +3522,16 @@ function var_in_scope(vname, any_shell,   k, m, L, chain, at) {
 function write_var_key(name) {
     return enclosing_function[sw_depth] ? enclosing_function[sw_depth] SUBSEP name : name
 }
-function var_value(name,   scope) {
+function var_value(name,   scope, k) {
     name = write_var_key(name)
+    # An assignment-only command opens its own redirections after it has
+    # applied its scalars, whether or not the list later keeps them.
+    if ((name in own_vis) && i <= own_vis_end && own_vis_chain == cur_chain) return own_vis[name]
+    # A child shell own value shadows the one its parent keeps.
+    if (name in cval_chains) {
+        k = child_value_key(name)
+        if (k != "") return cval[k]
+    }
     if (!(name in varmap) || !var_in_scope(name)) return ""
     for (scope in opaque_call_limit)
         if (i > opaque_call_start[scope] && i < opaque_call_limit[scope] && index(cur_chain, scope) == 1)
@@ -13482,10 +13502,45 @@ function write_binding_word(word, declares_local,   name) {
     if (!declares_local && (!(name in varmap) || !var_in_scope(name))) return ""
     return write_var_key(word)
 }
+# True when chain is a subshell strictly inside the shell that holds the
+# literal binding of name visible here: the write is that subshell own copy.
+function child_binding(name, chain,   m, L, k, c, at, held, found) {
+    if (chain == "" || !(name in varmap) || !(name in vchain)) {
+        return (name in cval_chains) && chain != "" && index(cval_chains[name] " ", " " chain " ") > 0
+    }
+    m = split(vchain[name], L, " ")
+    held = -1
+    for (k = 1; k <= m; k++) {
+        c = L[k]
+        at = index(c, "@")
+        if (at) {
+            if (i >= substr(c, at + 1) + 0) continue
+            c = substr(c, 1, at - 1)
+        }
+        if (index(chain, c) == 1 && length(c) > held) held = length(c)
+    }
+    return held >= 0 && held < length(chain)
+}
+function record_child_value(name, chain, word, end, definite,   key, value, old) {
+    value = substr(word, index(word, "=") + 1)
+    if (length(value) >= 2 && ((substr(value, 1, 1) == DQ && substr(value, length(value)) == DQ) ||
+        (substr(value, 1, 1) == SQ && substr(value, length(value)) == SQ)))
+        value = substr(value, 2, length(value) - 2)
+    key = name SUBSEP chain
+    old = (key in cval) ? cval[key] : ((name in varmap) ? varmap[name] : AMBIG)
+    if (!definite || end || ((key in cval) && old != value)) value = AMBIG
+    cval[key] = value
+    if (index(" " cval_chains[name] " ", " " chain " ") == 0)
+        cval_chains[name] = ((name in cval_chains) ? cval_chains[name] " " : "") chain
+}
 # Keep the same conflicting-value rule for immediate and delayed assignments.
 function record_scoped_assignment(word, chain, end, definite,   name) {
     name = substr(word, 1, index(word, "=") - 1)
     if (sub(/\+$/, "", name)) word = name "=" AMBIG
+    if (child_binding(name, chain)) {
+        record_child_value(name, chain, word, end, definite)
+        return
+    }
     save_heredoc_binding(name)
     if ((name in vchain) && index(vchain[name], "@") && !var_in_scope(name, 1)) {
         # The earlier literal is no longer in scope. A change to how the
@@ -13644,6 +13699,16 @@ function record_write_assignments(text, control_prefixed,   words, count, first,
         for (k = 1; k < first; k++) {
             word = words[k]
             if (write_array_may_rebind) sub(/\+?=.*/, "=" AMBIG, word)
+            if (!write_array_may_rebind && word ~ /^[A-Za-z_][A-Za-z0-9_]*=/ && write_options_redirected && !enclosing_function[sw_depth]) {
+                _ovn = word; sub(/=.*/, "", _ovn)
+                _ovv = substr(word, length(_ovn) + 2)
+                if (length(_ovv) >= 2 && ((substr(_ovv, 1, 1) == DQ && substr(_ovv, length(_ovv)) == DQ) ||
+                    (substr(_ovv, 1, 1) == SQ && substr(_ovv, length(_ovv)) == SQ)))
+                    _ovv = substr(_ovv, 2, length(_ovv) - 2)
+                if (_ovv != "" && _ovv !~ /\$/ && literal_assignment_word(word) != "") {
+                    split("", own_vis); own_vis[_ovn] = _ovv; own_vis_end = last; own_vis_chain = cur_chain
+                }
+            }
             if (write_has_array || control_prefixed || conditional_write_context())
                 defer_assignment(word, last, write_options_redirected || write_negated)
             else {

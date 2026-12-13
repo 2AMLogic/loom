@@ -4862,6 +4862,24 @@ rm -rf "$OUT17077"
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
+assert_allow_in_worktree "write-confinement (#16923): a child's attribute declaration leaves the parent's literal" \
+    "OUT=src
+( declare -u OUT )
+$_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a pipeline child's attribute declaration leaves the parent's literal" \
+    "OUT=src
+declare -u OUT | cat
+$_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a background child's attribute declaration leaves the parent's literal" \
+    "OUT=src
+declare -u OUT &
+wait
+$_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): an assignment-only command with an array sees its scalar in its own redirection" \
+    'OUT=src args=(one two) > "$OUT/array.log"' "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a guarded assignment-only command sees its scalar in its own redirection" \
+    'test -d src && OUT=src > "$OUT/and.log"' "$WT_LINKED_DIR"
+
 echo ""
 
 # =========================================================================
