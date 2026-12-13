@@ -48,7 +48,7 @@ struct Record {
     adapter: Location,
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Deserialize, PartialEq, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 struct Process {
     boot_id: String,
@@ -75,6 +75,28 @@ impl Process {
             start_ticks: crate::allocator::procfs::start_time_ticks(pid).map_err(|_| err)?,
         })
     }
+}
+
+/// `(pid, start_ticks)` of every ancestor of `pid`, nearest first.
+fn ancestor_chain(pid: u32) -> Check<Vec<(u32, u64)>> {
+    let err = "cannot identify worker process";
+    let mut out = Vec::new();
+    let mut at = pid;
+    while out.len() < 64 {
+        let stat = fs::read_to_string(format!("/proc/{at}/stat")).map_err(|_| err)?;
+        let ppid: u32 = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|p| p.parse().ok())
+            .ok_or(err)?;
+        if ppid == 0 {
+            break;
+        }
+        let ticks = crate::allocator::procfs::start_time_ticks(ppid).map_err(|_| err)?;
+        out.push((ppid, ticks));
+        at = ppid;
+    }
+    Ok(out)
 }
 
 // The DAC checks on packaged controls assume an unprivileged worker through exec.
@@ -405,6 +427,43 @@ impl Record {
         self.verify_process(&Process::current()?, &profile, chrono::Utc::now().timestamp())
     }
 
+    /// The hooks verifier runs in a child of the bound worker (`spawn-codex.sh`
+    /// -> `provision-codex-hooks.sh` -> `codex-hooks verify`), so it cannot
+    /// equal the worker. It proves it is *under* it: the kernel facts that
+    /// inherit across fork/exec, plus a live ancestor with the recorded pid and
+    /// start time.
+    fn verify_hook_kernel(&self) -> Check<()> {
+        let profile = fs::read_to_string("/proc/self/attr/current")
+            .map_err(|_| "AppArmor label unavailable")?;
+        if !fs::read_to_string("/proc/self/status").is_ok_and(|s| unprivileged(&s, self.stage_uid))
+        {
+            return Err("unprivileged replay worker required");
+        }
+        let current = Process::current()?;
+        let ancestors = ancestor_chain(current.pid)?;
+        self.verify_hook_process(&current, &ancestors, &profile, chrono::Utc::now().timestamp())
+    }
+
+    /// `ancestors` is `(pid, start_ticks)` for each ancestor of `current`.
+    fn verify_hook_process(
+        &self,
+        current: &Process,
+        ancestors: &[(u32, u64)],
+        profile: &str,
+        now: i64,
+    ) -> Check<()> {
+        let bound = &self.process;
+        let same_kernel = current.boot_id == bound.boot_id
+            && current.pid_namespace == bound.pid_namespace
+            && current.mount_namespace == bound.mount_namespace
+            && current.net_namespace == bound.net_namespace;
+        if !same_kernel || !ancestors.contains(&(bound.pid, bound.start_ticks)) {
+            return Err("worker process identity mismatch");
+        }
+        // Reuse the shared record/profile/time checks against the bound identity.
+        self.verify_process(&self.process.clone(), profile, now)
+    }
+
     fn verify_bound(
         &self,
         cwd: &Path,
@@ -475,9 +534,12 @@ pub(crate) fn verify_for_hooks(codex_home: &Path, launch_dir: &Path) -> Check<()
         .open("/proc/self/fd/3")
         .map_err(|_| "missing launch record")?;
     let record = authenticate(file, &issuer()?)?;
-    record.verify_kernel()?;
+    record.verify_hook_kernel()?;
     let home = record.selected_home(launch_dir, |key| std::env::var_os(key))?;
     if home != codex_home && codex_home.canonicalize().ok().as_deref() != Some(home.as_path()) {
+        return Err("reserved profile mismatch");
+    }
+    if record.codex_home.path != home {
         return Err("reserved profile mismatch");
     }
     record.verify_clone(launch_dir, |key| std::env::var_os(key))?;
@@ -520,7 +582,7 @@ impl Launch {
             native,
             policy: POLICY.into(),
             account: self.record.account.clone(),
-            container: String::new(),
+            container: "-".into(),
             control: PROFILE.trim_end_matches(" (enforce)").into(),
             protocol: PROTOCOL.into(),
             base_revision: self.record.base.clone(),

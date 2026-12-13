@@ -482,3 +482,51 @@ fn protected_controls_refuse_missing_or_unprivileged_control_files() {
         Err("profile control file must be root-owned and read-only")
     );
 }
+
+#[test]
+fn hook_verifier_binds_to_an_ancestor_worker_not_to_itself() {
+    let stage = Stage::new();
+    let record = stage.authenticate();
+    let worker = record.process.clone();
+    // The hooks verifier is a descendant: a different pid and start time.
+    let child = Process {
+        pid: worker.pid + 1,
+        start_ticks: worker.start_ticks + 5,
+        ..worker.clone()
+    };
+    let chain = [(worker.pid + 7, 1), (worker.pid, worker.start_ticks)];
+    assert!(record.verify_process(&child, PROFILE, NOW).is_err());
+    record
+        .verify_hook_process(&child, &chain, PROFILE, NOW)
+        .unwrap();
+    // Not under the worker, a recycled worker pid, another namespace/boot,
+    // or an unenforced profile all refuse.
+    assert!(record
+        .verify_hook_process(&child, &[], PROFILE, NOW)
+        .is_err());
+    let recycled = [(worker.pid, worker.start_ticks + 1)];
+    assert!(record
+        .verify_hook_process(&child, &recycled, PROFILE, NOW)
+        .is_err());
+    let other_ns = Process {
+        mount_namespace: worker.mount_namespace + 1,
+        ..child.clone()
+    };
+    assert!(record
+        .verify_hook_process(&other_ns, &chain, PROFILE, NOW)
+        .is_err());
+    assert!(record
+        .verify_hook_process(&child, &chain, "unconfined", NOW)
+        .is_err());
+    assert!(record
+        .verify_hook_process(&child, &chain, PROFILE, NOW + 10_000)
+        .is_err());
+}
+
+#[test]
+fn ancestor_chain_includes_the_parent_with_its_start_time() {
+    let chain = ancestor_chain(std::process::id()).unwrap();
+    let ppid = std::os::unix::process::parent_id();
+    let ticks = crate::allocator::procfs::start_time_ticks(ppid).unwrap();
+    assert_eq!(chain.first(), Some(&(ppid, ticks)));
+}
