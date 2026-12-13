@@ -4879,11 +4879,46 @@ cat <<EOF
 x
 EOF
 echo sample > \"\$REPORT\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): a longer quoted example keeps top-level heredoc scope unchanged" \
+    "printf '%s\n' 'usage:
+one example follows
+bash <<EOF
+more'
+REPORT=$WT_LINKED_DIR/src/report.txt
+cat <<EOF
+x
+EOF
+echo sample > \"\$REPORT\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): a longer quoted example keeps nested heredoc scope unchanged" \
+    "source /dev/stdin <<'OUTER'
+printf '%s\n' 'usage:
+one example follows
+bash <<EOF
+more'
+REPORT=$WT_LINKED_DIR/src/report.txt
+cat <<EOF
+x
+EOF
+OUTER
+echo sample > \"\$REPORT\"" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16890): a heredoc redirected onto a brace group that sources stdin binds the caller" \
     "{ printf '%s\n' loading; source /dev/stdin; } <<'BODY'
 REPORT=$WT_LINKED_DIR/src/report.txt
 BODY
 echo sample > \"\$REPORT\"" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16890): a brace group reading a header before source cannot bind the header as shell code" \
+    "{ IFS= read -r header; source /dev/stdin; } <<'BODY'
+COLOR=$WT_LINKED_DIR/src/color.txt
+STATUS=$WT_LINKED_DIR/src/loaded.txt
+BODY
+echo sample > \"\$COLOR\"" 'unexpanded shell variable' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16890): uncertain brace-group input invalidates an earlier binding the sourced remainder may change" \
+    "STATUS=$WT_LINKED_DIR/src/previous.txt
+{ IFS= read -r header; source /dev/stdin; } <<'BODY'
+COLOR=$WT_LINKED_DIR/src/color.txt
+STATUS=$WT_LINKED_DIR/src/loaded.txt
+BODY
+echo sample > \"\$STATUS\"" 'unexpanded shell variable' "$WT_LINKED_DIR"
 assert_deny "write-confinement (#16890): a brace group running a child shell on stdin does not bind the caller" \
     "{ bash; } <<'BODY'
 REPORT=$WT_LINKED_DIR/src/report.txt

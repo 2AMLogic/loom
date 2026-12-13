@@ -4846,7 +4846,7 @@ function is_interpreter_opener(line, shell_only,   kind) {
 # inside quotes, `$(...)`, `<(...)`, `>(...)`, and backticks intact). Records
 # 1-based bounds sstart/send, trailing operator sops, and ssub (1 when
 # inside an enclosing `(...)` subshell).
-# The optional lex array carries open words across lines in the nested walk.
+# The optional lex array carries open words across physical lines.
 function _hd_split_top_segs(s, segs, sstart, send, sops, ssub, lex,   n, i, c, nxt, q, cs, bt, subd, segs_n, cur_start, cur_sub, word_start, op, SQ, DQ, BQ) {
     split("", segs); split("", sstart); split("", send); split("", sops); split("", ssub)
     SQ = sprintf("%c", 39)
@@ -4917,6 +4917,12 @@ function _hd_split_top_segs(s, segs, sstart, send, sops, ssub, lex,   n, i, c, n
     ssub[segs_n] = cur_sub
     lex["quote"] = q; lex["depth"] = cs; lex["backtick"] = bt
     return segs_n
+}
+# Advance the lexer using only the new line. Keep the prefix separately so
+# candidate classification can parse the complete opener from a fresh state.
+function _hd_carry_opener(prefix, line, lex,   segs, sstart, send, sops, ssub) {
+    _hd_split_top_segs(line, segs, sstart, send, sops, ssub, lex)
+    return (lex["quote"] || lex["depth"] || lex["backtick"]) ? prefix line "\n" : ""
 }
 # _hd_scan_word(s, i, n[, hd_at]) -- return the index just past ONE shell word starting
 # at byte i in s (quote/escape/substitution-aware; stops at unquoted whitespace,
@@ -5349,43 +5355,31 @@ function _hd_scope_lastpipe(S, n2, segs, sstart, sops, ssub,   L, lnt, ltk, ltr,
     return "child"
 }
 
-# A heredoc redirected onto the closing `}` feeds every command in
-# the group. True only when the group runs in the current shell (no pipe,
-# background, conditional or substitution anywhere in it), no member is a
-# child shell or redirects stdin itself, and at least one member is a
-# stdin-reading `source`/`.` -- so the bindings of the body land in the caller.
-function _hd_group_source_current(S, segs, sstart, sops, ssub,   t, g, nt, tk, tr, ts, te, tfd, top, ar, c, k, fn, found, isopen) {
-    if (sops[S] ~ /^(\||\|&|&|&&|\|\|)$/ || ssub[S]) return 0
-    if (S > 1 && sops[S - 1] ~ /^(\||\|&)$/) return 0
-    found = 0
+# A group shares the heredoc stream. Prove a flat list of simple commands
+# where only `source`/`.` can read stdin and its input is the full body.
+function _hd_group_source_current(S, segs, sstart, sops, ssub,   t, nt, tk, tr, ts, te, tfd, top, ar, c, k, fn, found) {
+    if (sops[S] != "" && sops[S] != ";") return 0
     for (t = S - 1; t >= 1; t--) {
-        if (ssub[t] || sops[t] ~ /^(\||\|&|&|&&|\|\|)$/) return 0
+        if (ssub[t] || sops[t] != ";") return 0
         nt = _hd_tokenize_seg(segs[t], sstart[t], tk, tr, ts, te, tfd, top)
         if (_HD_SEG_HAS_SUB) return 0
-        for (k = 1; k <= nt; k++) if (tk[k] == "redir" && tfd[k] != "1" && tfd[k] != "2") return 0
-        isopen = 0
-        for (k = 1; k <= nt; k++) if (tk[k] == "word") { isopen = (tr[k] == "{"); break }
+        for (k = 1; k <= nt; k++) {
+            if (tk[k] == "redir" && (tfd[k] != "1" && tfd[k] != "2")) return 0
+            _hd_unquote_static(tr[k])
+            if (_HD_UNQ_DYN || tr[k] ~ /[<>]\(/) return 0
+        }
         _hd_parse_cmd(nt, tk, tr, ar)
         if (_HD_CMD_QUERY || _HD_CMD_LAUNCHER) return 0
-        if (_HD_CMD_TIDX == 0) {
-            # A bare `{` opens the group; any other empty segment is fine.
-            g = 0
-            for (k = 1; k <= nt; k++) if (tk[k] == "word" && tr[k] == "{") g = k
-            if (g) return found
-            continue
-        }
-        c = _hd_unquote_static(tr[_HD_CMD_TIDX])
-        if (_HD_UNQ_DYN || c == "" || c == "{" || c == "}" || c == "(" || c == "eval" || c ~ /^(bash|sh|zsh|dash|ksh)$/) return 0
+        c = (_HD_CMD_TIDX ? _hd_unquote_static(tr[_HD_CMD_TIDX]) : "")
         if (c == "source" || c == ".") {
             k = 1
             if (_HD_CMD_NARGS >= 1 && _hd_unquote_static(tr[ar[1]]) == "--" && !_HD_UNQ_DYN) k++
             if (_HD_CMD_NARGS < k) return 0
             fn = _hd_unquote_static(tr[ar[k]])
-            if (_HD_UNQ_DYN) return 0
-            if (fn == "/dev/stdin" || fn == "/dev/fd/0" || fn == "/proc/self/fd/0") found = 1
-            else return 0
-        }
-        if (isopen) return found
+            if (fn != "/dev/stdin" && fn != "/dev/fd/0" && fn != "/proc/self/fd/0") return 0
+            found = 1
+        } else if (_HD_CMD_TIDX && c !~ /^(:|echo|printf|true)$/) return 0
+        if (tr[1] == "{") return found && (t == 1 || sops[t - 1] == ";")
     }
     return 0
 }
@@ -5447,8 +5441,13 @@ function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub,
         return "uncertain"
     }
     if (cmd ~ /^(bash|sh|zsh|dash|ksh)$/) return "child"
-    if (cmd == "}" && ridx > 0 && my_fd == "0" && !redir_ambig && !_HD_CMD_LAUNCHER && !in_sub && !bg && !piped_out && !piped_in && _hd_group_source_current(S, segs, sstart, sops, ssub)) return "current"
     if (_HD_CMD_LAUNCHER || in_sub || bg) return "child"
+
+    if (cmd == "}" && ridx > 0 && my_fd == "0") {
+        if (piped_out) return "child"
+        if (!redir_ambig && !piped_in && _hd_group_source_current(S, segs, sstart, sops, ssub)) return "current"
+        return "uncertain"
+    }
 
     if (cmd == "source" || cmd == ".") {
         if (piped_out) return "child"
@@ -5506,16 +5505,13 @@ function _hd_mark_line(lines, opener, prev, to, defer, off,   p, d, c, first, sc
 }
 # Walk lines from..to inside a visible heredoc body for nested heredocs of any
 # ownership (child inside child, uncertain inside child, child inside current).
-function _hd_mark_walk(lines, from, to,   k, line, opener, off, lastc, lex, segs, sstart, send, sops, ssub) {
+function _hd_mark_walk(lines, from, to,   k, line, carry, opener, off, lastc, lex) {
     for (k = from; k <= to; k++) {
         line = lines[k]
-        off = length(opener) + 1
-        opener = opener line
-        # Keep both sides of a multiline quote in the opener so a real
-        # redirection after the closing quote can still be classified.
+        off = length(carry) + 1
+        opener = carry line
+        carry = _hd_carry_opener(carry, line, lex)
         lastc = _hd_mark_line(lines, opener, k, to, 0, off)
-        _hd_split_top_segs(opener, segs, sstart, send, sops, ssub, lex)
-        opener = (lex["quote"] || lex["depth"] || lex["backtick"]) ? opener "\n" : ""
         if (lastc) k = lastc
     }
 }
@@ -5721,22 +5717,19 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # every physical line inside a visible child or uncertain body. This is
 # metadata for extract_write_targets(), which checks the syntax of each
 # candidate opener before masking data or recording a scope.
-function mask_heredoc_bodies_selective(s, shell_only, orig, track_scope, line_scope,   out, lines, nl, i, j, line, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, sc, stk, stk_map, s_idx, stack_count, pre, carry, hd_done, lex, lsegs, lstart, lend, lops, lsub) {
+function mask_heredoc_bodies_selective(s, shell_only, orig, track_scope, line_scope,   out, lines, nl, i, j, line, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, sc, stk, stk_map, s_idx, stack_count, pre, carry, lex) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     _HD_SPAN_N = 0
     if (track_scope) split("", line_scope)
+    if (!index(s, "<<")) return s
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
     carry = ""
     for (i = 1; i <= nl; i++) {
         line = lines[i]
         off = 1
-        # Quote-aware opener (#16890): a `<<` on a later physical line of a
-        # multiline quote is printed text, so classify against the carried
-        # opener the same way _hd_mark_walk() does.
         pre = carry
-        carry = ""
-        hd_done = 0
+        if (track_scope) carry = _hd_carry_opener(pre, line, lex)
         while (1) {
             p = index(substr(line, off), "<<")
             if (p == 0) break
@@ -5838,15 +5831,10 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, track_scope, line_sc
                 if (sc == "child") _hd_record_span(i + 1, closeat - 1, "c")
                 else if (sc == "uncertain") _hd_record_span(i + 1, closeat - 1, "u")
                 _hd_mark_walk(lines, i + 1, closeat - 1)
-                _hd_mark_line(lines, line, closeat, nl, 1, off)
+                _hd_mark_line(lines, pre line, closeat, nl, 1, off + length(pre))
             }
             i = closeat            # resume scanning after the delimiter line
-            hd_done = 1
             break
-        }
-        if (track_scope && !hd_done) {
-            _hd_split_top_segs(pre line, lsegs, lstart, lend, lops, lsub, lex)
-            if (lex["quote"] || lex["depth"] || lex["backtick"]) carry = pre line "\n"
         }
     }
     if (_HD_SPAN_N > 0) {
