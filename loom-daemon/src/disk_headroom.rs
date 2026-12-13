@@ -30,7 +30,7 @@
 //! None of these gates dispatch (the work finder's disk term was removed in
 //! #12406), so nothing here changes admission behaviour.
 
-use std::path::Path;
+use std::{fs::File, path::Path};
 
 use crate::worktree_root::worktree_root;
 
@@ -58,25 +58,33 @@ impl DiskSpace {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn probe_disk_space(path: &Path) -> DiskSpace {
-    let Ok(stats) = rustix::fs::statvfs(path) else {
-        return DiskSpace::default();
+fn probe_disk_space(path: &Path, file: Option<&File>) -> DiskSpace {
+    let stats = match file {
+        Some(file) => rustix::fs::fstatvfs(file),
+        None => rustix::fs::statvfs(path),
     };
-    DiskSpace::from_blocks(stats.f_frsize, stats.f_blocks, stats.f_bavail)
+    stats
+        .map(|stats| DiskSpace::from_blocks(stats.f_frsize, stats.f_blocks, stats.f_bavail))
+        .unwrap_or_default()
 }
 
 #[cfg(target_os = "macos")]
-fn probe_disk_space(path: &Path) -> DiskSpace {
+fn probe_disk_space(path: &Path, file: Option<&File>) -> DiskSpace {
     // Darwin's statfs exposes 64-bit block counts. Its statvfs ABI uses
     // 32-bit counters, which cannot represent some large volumes.
-    let Ok(stats) = rustix::fs::statfs(path) else {
-        return DiskSpace::default();
+    let stats = match file {
+        Some(file) => rustix::fs::fstatfs(file),
+        None => rustix::fs::statfs(path),
     };
-    DiskSpace::from_blocks(u64::from(stats.f_bsize), stats.f_blocks, stats.f_bavail)
+    stats
+        .map(|stats| {
+            DiskSpace::from_blocks(u64::from(stats.f_bsize), stats.f_blocks, stats.f_bavail)
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(not(unix))]
-fn probe_disk_space(_path: &Path) -> DiskSpace {
+fn probe_disk_space(_path: &Path, _file: Option<&File>) -> DiskSpace {
     DiskSpace::default()
 }
 
@@ -110,7 +118,7 @@ pub fn path_free_gb(path: &Path) -> Option<u64> {
     if let Some(v) = *FREE_GB_OVERRIDE.lock().unwrap() {
         return Some(v);
     }
-    probe_disk_space(nearest_existing_ancestor(path))
+    probe_disk_space(nearest_existing_ancestor(path), None)
         .available_bytes
         .map(bytes_to_whole_gb)
 }
@@ -127,23 +135,57 @@ pub(crate) fn set_free_gb_override(v: Option<u64>) {
 /// The probe path for `/` as seen by the daemon.
 const ROOT_PROBE_PATH: &str = "/";
 
-/// Filesystem identity of `path` (`st_dev`), `None` when it cannot be read.
+struct DiskObservation {
+    space: DiskSpace,
+    device: Option<u64>,
+}
+
 #[cfg(unix)]
-fn filesystem_id(path: &Path) -> Option<u64> {
+fn open_probe_path(path: &Path) -> rustix::io::Result<File> {
+    use rustix::fs::{open, Mode, OFlags};
+
+    // Obtain a metadata handle without requiring permission to read the contents.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = OFlags::PATH;
+    #[cfg(target_os = "macos")]
+    let flags = OFlags::from_bits_retain(libc::O_EVTONLY.cast_unsigned());
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK;
+
+    open(path, flags | OFlags::CLOEXEC, Mode::empty()).map(File::from)
+}
+
+#[cfg(unix)]
+fn observe_disk(
+    path: &Path,
+    open: impl FnOnce(&Path) -> rustix::io::Result<File>,
+) -> DiskObservation {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).ok().map(|meta| meta.dev())
+
+    // Both reads use the same handle even if the pathname is replaced in between.
+    // If opening fails, a path-only capacity reading can still succeed.
+    let file = open(path).ok();
+    let device = file
+        .as_ref()
+        .and_then(|file| file.metadata().ok())
+        .map(|meta| meta.dev());
+    DiskObservation {
+        space: probe_disk_space(path, file.as_ref()),
+        device,
+    }
+}
+
+#[cfg(unix)]
+fn probe_host_disk(path: &Path) -> DiskObservation {
+    observe_disk(path, open_probe_path)
 }
 
 #[cfg(not(unix))]
-fn filesystem_id(_path: &Path) -> Option<u64> {
-    None
-}
-
-/// `Some(true)` when two known filesystem ids are equal, `None` when either
-/// is unknown.
-#[must_use]
-fn same_filesystem(a: Option<u64>, b: Option<u64>) -> Option<bool> {
-    Some(a? == b?)
+fn probe_host_disk(path: &Path) -> DiskObservation {
+    DiskObservation {
+        space: probe_disk_space(path, None),
+        device: None,
+    }
 }
 
 /// Capacity readings for the worktree-root volume and `/`, plus whether the
@@ -158,23 +200,20 @@ pub struct HostDiskSample {
     pub root_shared_with_worktree: Option<bool>,
 }
 
-/// Probe each path independently. Either path can disappear before its capacity
-/// probe runs. Only the relationship gauge uses the filesystem IDs.
+/// Probe each path independently. Only the relationship gauge uses device IDs.
 fn resolve_host_disks(
     worktree_probe: &Path,
     root_probe: &Path,
-    probe: impl Fn(&Path) -> DiskSpace,
-    identity: impl Fn(&Path) -> Option<u64>,
+    probe: impl Fn(&Path) -> DiskObservation,
 ) -> HostDiskSample {
-    let shared = same_filesystem(identity(root_probe), identity(worktree_probe));
     let worktree = probe(worktree_probe);
     let root = probe(root_probe);
     HostDiskSample {
-        worktree_free: worktree.available_bytes,
-        worktree_total: worktree.total_bytes,
-        root_free: root.available_bytes,
-        root_total: root.total_bytes,
-        root_shared_with_worktree: shared,
+        worktree_free: worktree.space.available_bytes,
+        worktree_total: worktree.space.total_bytes,
+        root_free: root.space.available_bytes,
+        root_total: root.space.total_bytes,
+        root_shared_with_worktree: worktree.device.zip(root.device).map(|(a, b)| a == b),
     }
 }
 
@@ -186,8 +225,7 @@ pub fn sample_host_disks(repo_root: &Path) -> HostDiskSample {
     resolve_host_disks(
         nearest_existing_ancestor(&wt_root),
         Path::new(ROOT_PROBE_PATH),
-        probe_disk_space,
-        filesystem_id,
+        probe_host_disk,
     )
 }
 
@@ -286,7 +324,57 @@ esac
     #[test]
     fn missing_probe_path_is_unmeasurable() {
         let tmp = tempfile::tempdir().unwrap();
-        assert_eq!(probe_disk_space(&tmp.path().join("absent")), DiskSpace::default());
+        let observation = probe_host_disk(&tmp.path().join("absent"));
+        assert_eq!(observation.space, DiskSpace::default());
+        assert_eq!(observation.device, None);
+    }
+
+    #[test]
+    fn failed_open_can_still_report_capacity_without_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let observation = observe_disk(tmp.path(), |_| Err(rustix::io::Errno::ACCESS));
+        assert!(observation.space.available_bytes.is_some());
+        assert!(observation.space.total_bytes.is_some());
+        assert_eq!(observation.device, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retargeted_worktree_symlink_keeps_identity_and_capacity_together() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let proc = Path::new("/proc");
+        let low = probe_host_disk(proc);
+        let local = probe_host_disk(tmp.path());
+        assert_eq!(low.space.available_bytes, Some(0));
+        assert_ne!(low.space.total_bytes, local.space.total_bytes);
+        assert_ne!(low.device.unwrap(), local.device.unwrap());
+
+        let worktree = tmp.path().join("worktree");
+        let replacement = tmp.path().join("replacement");
+        symlink(proc, &worktree).unwrap();
+        symlink(tmp.path(), &replacement).unwrap();
+
+        let sample = resolve_host_disks(&worktree, tmp.path(), |path| {
+            if path == worktree {
+                observe_disk(path, |path| {
+                    let file = open_probe_path(path)?;
+                    std::fs::rename(&replacement, path).unwrap();
+                    Ok(file)
+                })
+            } else {
+                probe_host_disk(path)
+            }
+        });
+        assert_eq!(sample.worktree_free, Some(0));
+        assert_eq!(sample.worktree_total, low.space.total_bytes);
+        assert_eq!(sample.root_total, local.space.total_bytes);
+        assert_eq!(sample.root_shared_with_worktree, Some(false));
+
+        let next = resolve_host_disks(&worktree, tmp.path(), probe_host_disk);
+        assert_eq!(next.worktree_total, local.space.total_bytes);
+        assert_eq!(next.root_shared_with_worktree, Some(true));
     }
 
     const WORKTREE_PATH: &str = "/media/Build Cache 100% - Archive";
@@ -305,26 +393,20 @@ esac
         worktree_id: Option<u64>,
         root_id: Option<u64>,
     ) -> HostDiskSample {
-        resolve_host_disks(
-            Path::new(WORKTREE_PATH),
-            Path::new(ROOT_PROBE_PATH),
-            |path| {
-                if path == Path::new(WORKTREE_PATH) {
-                    worktree
-                } else {
-                    assert_eq!(path, Path::new(ROOT_PROBE_PATH));
-                    root
+        resolve_host_disks(Path::new(WORKTREE_PATH), Path::new(ROOT_PROBE_PATH), |path| {
+            if path == Path::new(WORKTREE_PATH) {
+                DiskObservation {
+                    space: worktree,
+                    device: worktree_id,
                 }
-            },
-            |path| {
-                if path == Path::new(WORKTREE_PATH) {
-                    worktree_id
-                } else {
-                    assert_eq!(path, Path::new(ROOT_PROBE_PATH));
-                    root_id
+            } else {
+                assert_eq!(path, Path::new(ROOT_PROBE_PATH));
+                DiskObservation {
+                    space: root,
+                    device: root_id,
                 }
-            },
-        )
+            }
+        })
     }
 
     #[test]
