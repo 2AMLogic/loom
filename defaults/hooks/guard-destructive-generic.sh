@@ -4842,22 +4842,10 @@ function interp_seg_class(seg,   m, toks, j, base) {
     # through, because assignments were only skipped AFTER an
     # env/command/exec/builtin token had already been seen.
     while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
-    # (2) Strip leading wrapper commands that do not change what runs,
-    # each followed by its own -flags, `VAR=value` assignments and
-    # numeric/duration operands (`timeout 60`, `timeout 1.5h`,
-    # `nice -n 10`, `ionice -c 2`), then re-check for another wrapper.
-    # The wrapper word goes through _interp_basename() too, so
-    # `/usr/bin/sudo` and `\sudo` strip exactly like a bare `sudo`.
-    while (j <= m) {
-        base = _interp_basename(toks[j])
-        if (base ~ /^(env|command|exec|builtin|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|time|xargs|unbuffer)$/) {
-            j++
-            while (j <= m && (toks[j] ~ /^-/ || toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || toks[j] ~ /^[0-9]+([.][0-9]+)?[smhd]?$/)) j++
-            continue
-        }
-        break
-    }
-    if (j > m) return ""
+    # Visibility looks through every recognized launcher, even when its
+    # environment cannot be proved. Ownership and import use the same walk.
+    j = _hd_launch_word(toks, j, m, 1)
+    if (!j) return ""
     base = _interp_basename(toks[j])
     # SHELL-family interpreters treat a heredoc body as genuine SHELL
     # syntax -- `>`/`>>`/tee/sed/cp/mv inside it really are the write
@@ -5292,62 +5280,32 @@ function _hd_extract_pure_cmdsubst(raw,   n, qwrap, off, mode, i, c, nxt, q, cs,
 # and arguments of ONE tokenized segment, separating current-shell prefixes
 # (keywords, `builtin`, `command`) from child-process launchers (`env`, `sudo`,
 # `timeout`, ...). Sets _HD_CMD_TIDX, _HD_CMD_NARGS, _HD_CMD_LAUNCHER,
-# _HD_CMD_QUERY.
-function _hd_parse_cmd(nt, tok_kind, tok_raw, arg_tidx,   wt, nw, t, wi, w, wf) {
+# _HD_CMD_QUERY. _HD_CMD_ENV_PRESERVED is true only for a direct command
+# or wrappers known to pass its environment through unchanged.
+function _hd_parse_cmd(nt, tok_kind, tok_raw, arg_tidx,   wt, words, nw, t, wi, w) {
     split("", wt); split("", arg_tidx)
     _HD_CMD_TIDX = 0
     _HD_CMD_NARGS = 0
-    _HD_CMD_LAUNCHER = 0
-    _HD_CMD_QUERY = 0
     nw = 0
     for (t = 1; t <= nt; t++) {
-        if (tok_kind[t] == "word") wt[++nw] = t
+        if (tok_kind[t] == "word") {
+            wt[++nw] = t
+            words[nw] = tok_raw[t]
+        }
     }
     wi = 1
     while (wi <= nw) {
-        w = _hd_unquote_static(tok_raw[wt[wi]])
+        w = _hd_unquote_static(words[wi])
         if (!_HD_UNQ_DYN && w ~ /^(\{|!|if|then|elif|else|while|until|do|time)$/) {
-            if (w == "time" && wi + 1 <= nw && tok_raw[wt[wi + 1]] == "-p") wi += 2
+            if (w == "time" && wi + 1 <= nw && words[wi + 1] == "-p") wi += 2
             else wi++
             continue
         }
         break
     }
-    while (wi <= nw && tok_raw[wt[wi]] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) wi++
-    while (wi <= nw) {
-        w = _hd_unquote_static(tok_raw[wt[wi]])
-        if (_HD_UNQ_DYN) break
-        # Only a bare builtin or command word is a current-shell prefix.
-        # A path names an external executable even if its basename matches.
-        if (w == "builtin") {
-            wi++
-            if (wi <= nw && _hd_unquote_static(tok_raw[wt[wi]]) == "--" && !_HD_UNQ_DYN) wi++
-            continue
-        }
-        if (w == "command") {
-            wi++
-            while (wi <= nw) {
-                wf = _hd_unquote_static(tok_raw[wt[wi]])
-                if (_HD_UNQ_DYN) break
-                if (wf == "--") { wi++; break }
-                if (wf ~ /^-[pvV]+$/) {
-                    if (index(wf, "v") > 0 || index(wf, "V") > 0) _HD_CMD_QUERY = 1
-                    wi++; continue
-                }
-                break
-            }
-            if (_HD_CMD_QUERY) return
-            continue
-        }
-        if (w ~ /^(env|exec|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|xargs|unbuffer)$/) {
-            _HD_CMD_LAUNCHER = 1
-            wi++
-            while (wi <= nw && (tok_raw[wt[wi]] ~ /^-/ || tok_raw[wt[wi]] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || tok_raw[wt[wi]] ~ /^[0-9]+([.][0-9]+)?[smhd]?$/)) wi++
-            continue
-        }
-        break
-    }
-    if (wi <= nw) {
+    while (wi <= nw && words[wi] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) wi++
+    wi = _hd_launch_word(words, wi, nw)
+    if (wi) {
         _HD_CMD_TIDX = wt[wi]
         wi++
         while (wi <= nw) {
@@ -5356,6 +5314,65 @@ function _hd_parse_cmd(nt, tok_kind, tok_raw, arg_tidx,   wt, nw, t, wi, w, wf) 
             wi++
         }
     }
+}
+# Resolve wrappers once for both heredoc ownership and stdin environment
+# transfer. A launcher can establish child ownership without proving which
+# variables it passes to the command.
+function _hd_launch_word(words, wi, nw, visibility,   w, wf) {
+    _HD_CMD_LAUNCHER = _HD_CMD_QUERY = 0
+    _HD_CMD_ENV_PRESERVED = 1
+    while (wi <= nw) {
+        if (visibility) w = _interp_basename(words[wi])
+        else {
+            w = _hd_unquote_static(words[wi])
+            if (_HD_UNQ_DYN) break
+        }
+        # Only a bare builtin or command word is a current-shell prefix.
+        # A path names an external executable even if its basename matches.
+        if (!visibility && w == "builtin") {
+            _HD_CMD_ENV_PRESERVED = 0
+            wi++
+            if (wi <= nw && _hd_unquote_static(words[wi]) == "--" && !_HD_UNQ_DYN) wi++
+            continue
+        }
+        if (!visibility && w == "command") {
+            if (_HD_CMD_LAUNCHER) _HD_CMD_ENV_PRESERVED = 0
+            wi++
+            while (wi <= nw) {
+                wf = _hd_unquote_static(words[wi])
+                if (_HD_UNQ_DYN) break
+                if (wf == "--") { wi++; break }
+                if (wf ~ /^-[pvV]+$/) {
+                    if (index(wf, "v") > 0 || index(wf, "V") > 0) _HD_CMD_QUERY = 1
+                    wi++; continue
+                }
+                break
+            }
+            if (_HD_CMD_QUERY) return 0
+            continue
+        }
+        if (w ~ /\/env$/) {
+            if (w !~ /^\/(usr\/)?bin\/env$/) _HD_CMD_ENV_PRESERVED = 0
+            w = "env"
+        }
+        if (w ~ /^(env|exec|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|xargs|unbuffer)$/ ||
+            (visibility && w ~ /^(time|builtin|command)$/)) {
+            _HD_CMD_LAUNCHER = 1
+            if (w != "env") _HD_CMD_ENV_PRESERVED = 0
+            wi++
+            while (wi <= nw) {
+                wf = _hd_unquote_static(words[wi])
+                if (wf == "--" && !visibility) { wi++; break }
+                if (wf !~ /^-/ && words[wi] !~ /^-/ && words[wi] !~ /^[A-Za-z_][A-Za-z0-9_]*=/ &&
+                    words[wi] !~ /^[0-9]+([.][0-9]+)?[smhd]?$/) break
+                _HD_CMD_ENV_PRESERVED = 0
+                wi++
+            }
+            continue
+        }
+        break
+    }
+    return wi <= nw ? wi : 0
 }
 # _hd_body_scope(line, p) -- three-way ownership classifier for the heredoc
 # whose `<<` sits at byte p of opener line `line` (#16890).
@@ -13884,11 +13901,20 @@ function restore_write_state(entry) {
     pd_poisoned = entry_poisoned[entry]
     cwd_change = entry_cwd_change[entry]
     stack_change = entry_stack_change[entry]
+    restore_write_options(entry)
+    function_top = entry_functions[entry]
+}
+function save_write_options(entry) {
+    entry_lastpipe[entry] = write_lastpipe
+    entry_monitor[entry] = write_monitor
+    entry_posix[entry] = write_posix
+    entry_allexport[entry] = write_allexport
+}
+function restore_write_options(entry) {
     write_lastpipe = entry_lastpipe[entry]
     write_monitor = entry_monitor[entry]
     write_posix = entry_posix[entry]
     write_allexport = entry_allexport[entry]
-    function_top = entry_functions[entry]
 }
 function merge_write_directory(entry) {
     if (curcwd != entry_cwd[entry]) curcwd = UNK
@@ -13898,6 +13924,9 @@ function merge_write_directory(entry) {
 # Options use -1 for unknown, 0 for off and 1 for on.
 function merge_write_state(entry) {
     merge_write_directory(entry)
+    merge_write_options(entry)
+}
+function merge_write_options(entry) {
     if (write_lastpipe != entry_lastpipe[entry]) write_lastpipe = -1
     if (write_monitor != entry_monitor[entry]) write_monitor = -1
     if (write_posix != entry_posix[entry]) write_posix = -1
@@ -14159,13 +14188,13 @@ function read_write_set_options(words, count, first,   k, word, enable, option) 
     set_posix = set_allexport = 0
     for (k = first; k <= count; k++) {
         word = cmdword_static(words[k])
-        if (CMDW_UNKNOWN) { set_allexport = 2; break }
+        if (CMDW_UNKNOWN) { set_posix = set_allexport = 2; break }
         if (word !~ /^[-+][abefhkmnptuvxBCEHPTo]+$/) break
         enable = substr(word, 1, 1) == "-" ? 1 : -1
         if (word ~ /a/) set_allexport = enable
         if (word ~ /o/ && k < count && words[k+1] !~ /^[-+]/) {
             option = cmdword_static(words[++k])
-            if (CMDW_UNKNOWN) { set_allexport = 2; break }
+            if (CMDW_UNKNOWN) { set_posix = set_allexport = 2; break }
             if (option == "posix") set_posix = enable
             if (option == "allexport") set_allexport = enable
         }
@@ -14205,7 +14234,7 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
         write_allexport = -1
         if (!known) {
             write_lastpipe = write_monitor = -1
-            if (direct_shell_segment(i)) write_posix = -1
+            if (direct_shell_segment(i) || quoted_write_input(i)) write_posix = -1
             record_function_binding("opaque")
         }
         moves = function_moves_directory[binding] || verb ~ /^(cd|pushd|popd)$/
@@ -14233,16 +14262,17 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
     }
     if (verb == "eval" || verb == "source" || verb == ".") {
         record_function_binding("opaque")
-        if (direct_shell_segment(i)) write_posix = -1
-        if (direct_shell_segment(i) || quoted_write_input(i)) write_allexport = -1
+        if (direct_shell_segment(i) || quoted_write_input(i)) write_posix = write_allexport = -1
     }
     changed = pipeline_option_change(verb, words, count, arg)
+    # Only Bash provides shopt. An sh reader may be a different shell.
+    if (verb == "shopt" && quoted_write_input(i) && _ov_shell[_ov_depth] != "bash") changed = 0
     if (verb == "set" && (direct_shell_segment(i) || quoted_write_input(i))) {
         read_write_set_options(words, count, arg)
-        posix = direct_shell_segment(i) ? set_posix : 0
+        posix = set_posix
         allexport = set_allexport
     }
-    if (posix && binding_uncertain) {
+    if (posix && (binding_uncertain || posix == 2)) {
         write_posix = -1
         posix = 0
     }
@@ -14637,11 +14667,12 @@ function _asg_frame(i, kind, pbase) {
     seg_self[i] = seg_self[i] " " _ASG_NF
     return _ASG_NF
 }
-# In a definition only a directly declared local can be read without knowing
-# the caller. Ignore writes to other names here. The call itself invalidates
-# the caller facts when it executes, after its redirections have opened.
+# Local declarations can fail on a readonly caller name or inherit its
+# attributes at each call. Only audit a local literal at definition time
+# for a standalone definition (#4881), where this input executes no caller.
 function write_binding_word(word, declares_local,   name) {
     if (!enclosing_function[sw_depth]) return word
+    if (!standalone_definition) return ""
     name = word
     sub(/\+?=.*/, "", name)
     if (declares_local &&
@@ -14832,7 +14863,7 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
     # POSIX special builtins retain every prefix assignment when invoked
     # directly. Through command or builtin, they lose this property.
     if (verb ~ /^(\.|:|break|continue|eval|exec|exit|export|readonly|return|set|shift|times|trap|unset)$/)
-        posix = child ? -1 : write_posix
+        posix = write_posix
     if (verb == "command" || verb == "builtin") {
         uncertain = write_function_binding(verb) || binding_uncertain
         if (verb == "command" && words[arg] == "-p") arg++
@@ -14870,9 +14901,9 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
     # Inside a function, -g can bypass a local visible to subsequent commands.
     definition = enclosing_function[sw_depth]
     if ((definition && index(flags, "g")) || (!definition && verb == "local")) plain = 0
-    if (posix == 1 && verb ~ /^(:|set|times)$/) plain = 1
     if (!direct_shell_segment(i) && !(child && (verb ~ /^(export|readonly)$/ ||
         (_ov_shell[_ov_depth] == "bash" && verb ~ /^(declare|typeset)$/)))) plain = 0
+    if (posix == 1 && verb ~ /^(:|set|times)$/ && (direct_shell_segment(i) || child)) plain = 1
     if (write_negated || write_array_may_rebind) plain = 0
     transforms = verb ~ /^(declare|typeset|local)$/ && flags ~ /[ailnuA]/ && flags !~ /[pfF]/
     if (transforms && index(flags, "n")) transforms = 2
@@ -14979,52 +15010,86 @@ function record_write_assignments(text, control_prefixed,   words, count, first,
 # Classify a direct shell launch whose script comes from stdin. A Bash
 # option list without a script operand and explicit -s both select stdin.
 function write_heredoc_reader(words, first, count,   shell, k, word, enable, stdin, option) {
-    launch_allexport = 0
+    word = cmdword_static(words[first])
+    if (CMDW_UNKNOWN || (word !~ /\// && (write_function_binding(word) || binding_uncertain))) return ""
+    first = _hd_launch_word(words, first, count)
+    if (!first || !_HD_CMD_ENV_PRESERVED) return ""
     shell = cmdword_static(words[first])
-    # `command` runs the shell itself, with the same environment.
-    # `command [-p] [--]` and a bare `env` leave the environment intact.
-    while ((shell == "command" || shell == "env") && first < count) {
-        first++
-        if (shell == "command") {
-            while (first < count && (words[first] == "-p" || words[first] == "--")) first++
-        }
-        shell = cmdword_static(words[first])
-    }
     sub(/^.*\//, "", shell)
-    if (shell !~ /^(bash|sh|zsh|dash|ksh)$/ || write_function_binding(shell) || binding_uncertain) return ""
+    if (shell !~ /^(bash|sh|zsh|dash|ksh)$/) return ""
+    launch_allexport = launch_monitor = 0
+    launch_lastpipe = shell ~ /^(bash|dash)$/ ? 0 : -1
+    launch_posix = shell ~ /^(sh|dash)$/ ? 1 : (shell == "bash" ? 0 : -1)
     if (shell !~ /^(bash|sh|dash)$/)
         return (first == count || (first + 1 == count && words[count] == "-s")) ? shell : ""
     for (k = first + 1; k <= count; k++) {
         word = cmdword_static(words[k])
         if (CMDW_UNKNOWN) return ""
         if (word == "--") { k++; break }
-        if (shell == "bash" && word ~ /^--(noprofile|norc|posix)$/) continue
+        if (shell == "bash" && word == "--posix") { launch_posix = 1; continue }
+        if (shell == "bash" && word ~ /^--(noprofile|norc)$/) continue
+        if (shell == "bash" && word ~ /^[-+]O$/) {
+            if (cmdword_static(words[++k]) != "lastpipe") return ""
+            launch_lastpipe = word == "-O"
+            continue
+        }
         if (word !~ /^[-+]/) break
-        if (word !~ /^[-+][aefhnosuvxBCEHPT]+$/) return ""
+        if (word !~ /^[-+][aefhmnosuvxBCEHPT]+$/) return ""
         enable = substr(word, 1, 1) == "-"
         if (word ~ /s/) stdin = enable
         if (word ~ /a/) launch_allexport = enable
+        if (word ~ /m/) launch_monitor = enable
         if (word ~ /o/) {
             option = cmdword_static(words[++k])
             if (CMDW_UNKNOWN || option !~ /^[a-z_]+$/) return ""
             if (option == "allexport") launch_allexport = enable
+            if (option == "monitor") launch_monitor = enable
+            if (option == "posix") launch_posix = enable
         }
     }
     return (stdin || k > count) ? shell : ""
 }
+# Bash imports enabled options from its environment at startup. Only a
+# known Bash parent supplies the current option value through its readonly
+# option lists. A prefix, conditional export or different shell may supply
+# another value. Keep those inputs uncertain.
+function launch_export(name, prefix) {
+    if (name in prefix) return -1
+    if (write_exported(name, cur_chain) && (!_ov_depth || _ov_shell[_ov_depth] == "bash")) return 1
+    return (name in ENVIRON || name in write_names) ? -1 : 0
+}
+function imported_option(option, exported, parent) {
+    if (option == 1 || !exported) return option
+    if (exported < 0 || parent < 0) return -1
+    return parent == 1 ? 1 : option
+}
 # The command can run on a path whose literal and export facts expire at
 # the next list boundary. Freeze the values while that path is still live.
-function prepare_write_heredoc(words, first, count, last,   shell, hdc, start, child, k, name, word, value) {
+function prepare_write_heredoc(words, first, count, last,   shell, hdc, start, child, k, name, word, value, prefix, opts) {
     shell = write_heredoc_reader(words, first, count)
     if (shell == "") return
     hdc = _asg_hd_close(last, write_hd_word, write_hd_strip, _ov_depth ? _ov_end[_ov_depth] - 1 : n)
     if (!hdc) return
     start = last + 1
     if ((start in body_kind) && (body_kind[start] != "child" || body_end[start] != hdc)) return
+    if (shell == "bash") {
+        for (k = 1; k < first; k++) {
+            name = words[k]; sub(/\+?=.*/, "", name)
+            prefix[name] = 1
+        }
+        # A startup file can replace the bindings as well as the options.
+        if (launch_export("BASH_ENV", prefix)) return
+        launch_lastpipe = imported_option(launch_lastpipe, launch_export("BASHOPTS", prefix), write_lastpipe)
+        opts = launch_export("SHELLOPTS", prefix)
+        launch_allexport = imported_option(launch_allexport, opts, write_allexport)
+        launch_posix = imported_option(launch_posix, opts, write_posix)
+        if (!launch_posix && launch_export("POSIXLY_CORRECT", prefix)) launch_posix = -1
+        # Enabling job control at startup also needs a controlling terminal.
+        if (imported_option(launch_monitor, opts, write_monitor)) launch_monitor = -1
+    }
     _pv_start = start; _pv_end = hdc; _pv_chain = cur_chain
     _pv_quoted = (write_hd_word ~ /["\047\\]/)
     _pv_shell = shell
-    _pv_allexport = launch_allexport
     # The parent expands an unquoted body before starting the command.
     if (!_pv_quoted) return
     child = cur_chain "h" start ","
@@ -15105,13 +15170,18 @@ function enter_write_heredoc(   name, value, chain, kind, end, direct, parent, e
     _ov_kind[_ov_depth] = kind
     _ov_shell[_ov_depth] = direct ? _pv_shell : ""
     _ov_quoted[_ov_depth] = direct && _pv_quoted
-    _ov_separate_options[_ov_depth] = chain != parent
-    if (_ov_separate_options[_ov_depth]) {
-        _ov_parent_allexport[_ov_depth] = write_allexport
-        write_allexport = direct ? _pv_allexport : -1
+    # Variable expansion in an unquoted body can belong to the parent.
+    # Shell options belong to the reader even in that case. Negative entry
+    # indexes keep the parent snapshot separate from the first body command.
+    if (kind == "child" || kind == "uncertain") {
+        save_write_options(-i)
+        write_lastpipe = direct ? launch_lastpipe : -1
+        write_monitor = direct ? launch_monitor : -1
+        write_posix = direct ? launch_posix : -1
+        write_allexport = direct ? launch_allexport : -1
     }
 }
-function _asg_prepass(   i, s, kind, fh, pending_header, base, q0, real, pd, k, m, f, lead, closedf, hd_depth, hd_end, hd_owner, capture, words) {
+function _asg_prepass(   i, s, kind, fh, pending_header, base, q0, real, pd, k, m, f, lead, closedf, hd_depth, hd_end, hd_owner, capture, words, first, last) {
     split("", seg_self); split("", seg_of)
     split("", seg_inq); split("", seg_selfsub); split("", seg_open)
     split("", _asg_oa); split("", _asg_ob); split("", _asg_am); split("", _asg_ls)
@@ -15220,6 +15290,14 @@ function _asg_prepass(   i, s, kind, fh, pending_header, base, q0, real, pd, k, 
         }
         if (seg_self[i] == "") seg_of[i] = (closedf > 0) ? closedf : ((_ASG_FTOP > 0) ? _asg_fstk[_ASG_FTOP] : 0)
     }
+    # Keep the original literal-target audit of an uncalled definition.
+    # Any surrounding command can supply a different call-time environment.
+    # The prepass already paired the outer function with its closing brace.
+    first = 1; last = n
+    while (first <= last && _asg_blank(segs[first])) first++
+    while (last > first && _asg_blank(segs[last])) last--
+    standalone_definition = _asg_fkind[1] == "func" && _asg_fopen[1] == first &&
+        _asg_fclose[1] == last && segs[last] ~ /^[ \t]*}[ \t]*$/
     # An eval capture runs its body in the current shell (#16890). Other
     # here-documents supply input. Record the innermost delimiter so a
     # declaration can be matched to the child actually reading that line.
@@ -15868,10 +15946,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             while (_ov_depth && i >= _ov_end[_ov_depth]) {
                 heredoc_delimiter = 1
                 closed_chain = _ov_chain[_ov_depth]
-                if (_ov_kind[_ov_depth] == "uncertain")
+                if (_ov_kind[_ov_depth] == "uncertain") {
                     join_write_bindings(closed_chain, parent_write_chain(closed_chain))
-                if (_ov_separate_options[_ov_depth])
-                    write_allexport = _ov_kind[_ov_depth] == "uncertain" ? -1 : _ov_parent_allexport[_ov_depth]
+                    merge_write_options(-_ov_start[_ov_depth])
+                } else if (_ov_kind[_ov_depth] == "child") restore_write_options(-_ov_start[_ov_depth])
                 _ov_depth--
             }
             if (i == _pv_start || (i in body_kind)) {
@@ -15897,10 +15975,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             entry_poisoned[i] = pd_poisoned
             entry_cwd_change[i] = cwd_change
             entry_stack_change[i] = stack_change
-            entry_lastpipe[i] = write_lastpipe
-            entry_monitor[i] = write_monitor
-            entry_posix[i] = write_posix
-            entry_allexport[i] = write_allexport
+            save_write_options(i)
             entry_functions[i] = function_top
             # A redirect fragment belongs to the segment that opened it.
             if (!redir_entry[i - 1]) cur_chain = _asg_segment_chain(i)

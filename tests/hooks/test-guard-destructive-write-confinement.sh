@@ -5353,6 +5353,73 @@ for _launch17007 in \
 $_write16923
 END" "$WT_LINKED_DIR"
 done
+# The caller supplies local attributes at each invocation, including calls
+# made after the definition has already been scanned.
+for _decl17007 in local declare typeset; do
+    assert_deny_reason_matches "write-confinement (#17007): $_decl17007 cannot fix a directory across calls" \
+        "OUT=green; f() { $_decl17007 OUT=src; $_write16923; }; f; shopt -s localvar_inherit; declare -u OUT; f" \
+        "$_unresolved16923" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#17007): readonly can be set after the function is defined" \
+    "f() { local OUT=src; $_write16923; }; readonly OUT=green; f" "$_unresolved16923" "$WT_LINKED_DIR"
+
+# A heredoc interpreter owns its shell options until the delimiter.
+for _change17007 in 'shopt -u lastpipe' 'set -m'; do
+    assert_allow_in_worktree "write-confinement (#17007): $_change17007 in a child preserves parent pipeline options" \
+        "shopt -s lastpipe; set +m; bash <<'END'
+$_change17007
+END
+: | OUT=src; $_write16923" "$WT_LINKED_DIR"
+done
+for _launch17007 in 'bash -O lastpipe' 'shopt -s lastpipe; export BASHOPTS; bash'; do
+    assert_allow_in_worktree "write-confinement (#17007): $_launch17007 enables the final stage in the child" \
+        "$_launch17007 <<'END'
+: | OUT=src; $_write16923
+END" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#17007): unexported lastpipe is absent in the child" \
+    "shopt -s lastpipe; bash <<'END'
+: | OUT=src; $_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): dash cannot enable Bash lastpipe" \
+    "dash <<'END'
+shopt -s lastpipe; : | OUT=src; $_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): a dynamic set flag can change child POSIX mode" \
+    "bash --posix <<'END'
+set \"\$flag\" posix; OUT=src :; $_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+for _launch17007 in sh 'bash --posix' 'bash -o posix' dash 'set -o posix; export SHELLOPTS; bash'; do
+    assert_allow_in_worktree "write-confinement (#17007): $_launch17007 retains a special builtin prefix" \
+        "$_launch17007 <<'END'
+OUT=src :; $_write16923
+END" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#17007): a new Bash does not inherit caller POSIX mode by default" \
+    "set -o posix; bash <<'END'
+OUT=src :; $_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#17007): nested Bash restores the outer interpreter POSIX mode" \
+    "bash --posix <<'OUTER'
+bash <<'INNER'
+set +o posix
+INNER
+OUT=src :; $_write16923
+OUTER" "$WT_LINKED_DIR"
+for _launch17007 in '/usr/bin/env bash -eu' 'env -- bash -eu' 'command -p /usr/bin/env -- /bin/bash -eu'; do
+    assert_allow_in_worktree "write-confinement (#17007): $_launch17007 passes the exported directory to stdin Bash" \
+        "export OUT=src; $_launch17007 <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#17007): a quoted env terminator keeps child input visible" \
+    "/usr/bin/env '--' bash -eu <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): env -i clears the exported directory" \
+    "export OUT=src; /usr/bin/env -i bash <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
 # A function local shadows a caller name whose readonly or transform attribute
 # can change the stored value; the resolver must not claim the literal.
 assert_deny_reason_matches "write-confinement (#17007): a local over a readonly caller name stays unresolved" \
