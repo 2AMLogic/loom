@@ -108,6 +108,11 @@ fn fixture(
         .parent()
         .unwrap()
         .join("defaults");
+    let commands = Path::new(".claude/commands/loom");
+    fs::create_dir_all(root.join(commands)).unwrap();
+    for role in ["builder.md", "curator.md", "judge.md"] {
+        fs::copy(defaults.join(commands).join(role), root.join(commands).join(role)).unwrap();
+    }
     for entry in fs::read_dir(defaults.join("roles")).unwrap().flatten() {
         if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
             fs::copy(entry.path(), root.join(".loom/roles").join(entry.file_name())).unwrap();

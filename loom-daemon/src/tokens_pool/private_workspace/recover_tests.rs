@@ -3404,6 +3404,9 @@ fn install_role_draw_fixture(env: &Env, role: &str) {
         .parent()
         .unwrap()
         .join("defaults");
+    let command = Path::new(".claude/commands/loom").join(format!("{role}.md"));
+    std::fs::create_dir_all(root.join(command.parent().unwrap())).unwrap();
+    std::fs::copy(shipped.join(&command), root.join(command)).unwrap();
     for file in [
         format!("roles/{role}.json"),
         "runtimes/codex.json".to_owned(),
