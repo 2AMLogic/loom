@@ -415,7 +415,7 @@ assert_deny_reason_matches() {
 }
 
 assert_allow() {
-    assert_allow_env "$1" "" "$2" "${3:-$TEST_REPO}"
+    assert_guard_env allow "$1" "" "$2" "${3:-$TEST_REPO}"
 }
 
 assert_deny_permissive() {
