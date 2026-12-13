@@ -5420,6 +5420,53 @@ assert_deny_reason_matches "write-confinement (#17007): env -i clears the export
     "export OUT=src; /usr/bin/env -i bash <<'END'
 $_write16923
 END" "$_unresolved16923" "$WT_LINKED_DIR"
+
+# A compound command is one operand of the successful AND list.
+for _body17007 in "{ printf building; $_write16923; }" "( printf building; $_write16923 )" \
+    "{ ( printf building; : ); $_write16923; }" "{ printf building; :; } && { :; $_write16923; }"; do
+    assert_allow_in_worktree "write-confinement (#17007): successful assignment reaches $_body17007" \
+        "mkdir -p src && OUT=src && $_body17007" "$WT_LINKED_DIR"
+done
+for _op17007 in ';' '||'; do
+    assert_deny_reason_matches "write-confinement (#17007): a group followed by $_op17007 ends the success proof" \
+        "test -d src && OUT=src && { :; :; } $_op17007 $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+done
+
+# Interpreter options and named env edits preserve unrelated exported values.
+for _launch17007 in 'bash -O globstar' 'bash +O nullglob' 'env LC_ALL=C bash' \
+    'env MODE="one | two" bash' 'env MODE="$LANG" bash' \
+    'env -- LC_ALL=C bash -O globstar' 'env -u MODE bash' 'env --unset=MODE bash' \
+    'env LC_ALL=C env MODE=test bash'; do
+    assert_allow_in_worktree "write-confinement (#17007): $_launch17007 preserves exported OUT" \
+        "export OUT=src; $_launch17007 <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+    assert_deny_reason_matches "write-confinement (#17007): $_launch17007 still requires OUT to be exported" \
+        "OUT=src; $_launch17007 <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+done
+for _launch17007 in 'env OUT=other bash' 'env OUT="$LANG" bash' 'env -i LC_ALL=C bash' \
+    'env LC_ALL=C env -u OUT bash'; do
+    assert_deny_reason_matches "write-confinement (#17007): $_launch17007 cannot reuse the earlier OUT" \
+        "export OUT=src; $_launch17007 <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#17007): an unrelated env edit keeps a shell command prefix" \
+    "OUT=src env LC_ALL=C bash <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): unsetting OUT removes its prefix and inherited values" \
+    "export OUT=src; OUT=src env -u OUT bash <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): an env override cannot establish the caller variable" \
+    "env OUT=src bash <<'END'
+:
+END
+$_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+
 # A function local shadows a caller name whose readonly or transform attribute
 # can change the stored value; the resolver must not claim the literal.
 assert_deny_reason_matches "write-confinement (#17007): a local over a readonly caller name stays unresolved" \

@@ -4831,9 +4831,14 @@ function _interp_basename(tok,   base, SQ, DQ) {
 #   ""              no command word here, or one that is no interpreter
 # Side effect: INTERP_SEG_BASE holds the resolved command word whenever the
 # class is "shell" or "unresolvable" (for callers that need to know WHICH).
-function interp_seg_class(seg,   m, toks, j, base) {
-    sub(/^[ \t]+/, "", seg)
-    m = split(seg, toks, /[ \t]+/)
+function interp_seg_class(seg, tokenized,   nt, kind, raw, start, end, fd, op, m, toks, j, base) {
+    if (tokenized) {
+        nt = _hd_tokenize_seg(seg, 1, kind, raw, start, end, fd, op)
+        for (j = 1; j <= nt; j++) if (kind[j] == "word") toks[++m] = raw[j]
+    } else {
+        sub(/^[ \t]+/, "", seg)
+        m = split(seg, toks, /[ \t]+/)
+    }
     if (m == 0) return ""
     j = 1
     # (1) Strip a BARE `VAR=value` assignment prefix. This is ordinary
@@ -4877,7 +4882,7 @@ function interp_seg_class(seg,   m, toks, j, base) {
     }
     return ""
 }
-function interpreter_opener_kind(line,   n, segs, i, cls, seen_structured) {
+function interpreter_opener_kind(line,   n, segs, i, cls, seen_structured, pass, start, end, op, subseg) {
     # Split into command segments on ; & | (covers && and || too) so a piped
     # or chained interpreter is caught in ANY position, e.g. `cat <<EOF | bash`
     # and `cat <<EOF | sudo bash`.
@@ -4893,11 +4898,18 @@ function interpreter_opener_kind(line,   n, segs, i, cls, seen_structured) {
     # `cat <<EOF | python3 | bash`). shell/unresolvable anywhere on the line
     # wins over structured, so it is remembered and returned only if no
     # segment resolves to a shell/unresolvable word.
-    n = split(line, segs, /[;&|]+/)
-    for (i = 1; i <= n; i++) {
-        cls = interp_seg_class(segs[i])
-        if (cls == "shell" || cls == "unresolvable") return cls
-        if (cls == "structured") seen_structured = 1
+    for (pass = 0; pass <= 1; pass++) {
+        # Retain broad visibility into nested commands. Quoted wrapper
+        # operands can also contain spaces or separators; check those as
+        # complete words using the same tokenizer as the ownership scan.
+        if (!pass) n = split(line, segs, /[;&|]+/)
+        else if (line ~ /["\047\\]/) n = _hd_split_top_segs(line, segs, start, end, op, subseg)
+        else break
+        for (i = 1; i <= n; i++) {
+            cls = interp_seg_class(segs[i], pass)
+            if (cls == "shell" || cls == "unresolvable") return cls
+            if (cls == "structured") seen_structured = 1
+        }
     }
     if (seen_structured) return "structured"
     return ""
@@ -5280,8 +5292,7 @@ function _hd_extract_pure_cmdsubst(raw,   n, qwrap, off, mode, i, c, nxt, q, cs,
 # and arguments of ONE tokenized segment, separating current-shell prefixes
 # (keywords, `builtin`, `command`) from child-process launchers (`env`, `sudo`,
 # `timeout`, ...). Sets _HD_CMD_TIDX, _HD_CMD_NARGS, _HD_CMD_LAUNCHER,
-# _HD_CMD_QUERY. _HD_CMD_ENV_PRESERVED is true only for a direct command
-# or wrappers known to pass its environment through unchanged.
+# _HD_CMD_QUERY.
 function _hd_parse_cmd(nt, tok_kind, tok_raw, arg_tidx,   wt, words, nw, t, wi, w) {
     split("", wt); split("", arg_tidx)
     _HD_CMD_TIDX = 0
@@ -5315,12 +5326,37 @@ function _hd_parse_cmd(nt, tok_kind, tok_raw, arg_tidx,   wt, words, nw, t, wi, 
         }
     }
 }
+# Consume env options, then its NAME=value operands. Record their positions
+# so the write scan can apply them in order, including across nested envs.
+# An opaque option can still expose the reader for body classification.
+function _hd_env_args(words, wi, nw, edits,   w) {
+    while (wi <= nw) {
+        w = _hd_unquote_static(words[wi])
+        if (w == "--") { wi++; break }
+        if (w == "-i" || w == "--ignore-environment" || w == "-") edits[wi] = "clear"
+        else if (w == "-u" || w == "--unset") {
+            if (++wi > nw) return wi
+            edits[wi] = "unset"
+        } else if (w ~ /^--unset=/ || w ~ /^-u./) edits[wi] = "unset-attached"
+        else if (w ~ /^-/ || words[wi] ~ /^-/) {
+            _HD_CMD_ENV_KNOWN = 0
+            if (w ~ /^(-C|--chdir)$/) wi++
+        } else break
+        wi++
+    }
+    while (wi <= nw) {
+        w = _hd_unquote_static(words[wi])
+        if (w !~ /^[A-Za-z_][A-Za-z0-9_]*=/ && words[wi] !~ /^[A-Za-z_][A-Za-z0-9_]*=/) break
+        edits[wi++] = "set"
+    }
+    return wi
+}
 # Resolve wrappers once for both heredoc ownership and stdin environment
 # transfer. A launcher can establish child ownership without proving which
 # variables it passes to the command.
-function _hd_launch_word(words, wi, nw, visibility,   w, wf) {
+function _hd_launch_word(words, wi, nw, visibility, edits,   w, wf) {
     _HD_CMD_LAUNCHER = _HD_CMD_QUERY = 0
-    _HD_CMD_ENV_PRESERVED = 1
+    _HD_CMD_ENV_KNOWN = 1
     while (wi <= nw) {
         if (visibility) w = _interp_basename(words[wi])
         else {
@@ -5330,13 +5366,13 @@ function _hd_launch_word(words, wi, nw, visibility,   w, wf) {
         # Only a bare builtin or command word is a current-shell prefix.
         # A path names an external executable even if its basename matches.
         if (!visibility && w == "builtin") {
-            _HD_CMD_ENV_PRESERVED = 0
+            _HD_CMD_ENV_KNOWN = 0
             wi++
             if (wi <= nw && _hd_unquote_static(words[wi]) == "--" && !_HD_UNQ_DYN) wi++
             continue
         }
         if (!visibility && w == "command") {
-            if (_HD_CMD_LAUNCHER) _HD_CMD_ENV_PRESERVED = 0
+            if (_HD_CMD_LAUNCHER) _HD_CMD_ENV_KNOWN = 0
             wi++
             while (wi <= nw) {
                 wf = _hd_unquote_static(words[wi])
@@ -5352,20 +5388,24 @@ function _hd_launch_word(words, wi, nw, visibility,   w, wf) {
             continue
         }
         if (w ~ /\/env$/) {
-            if (w !~ /^\/(usr\/)?bin\/env$/) _HD_CMD_ENV_PRESERVED = 0
+            if (w !~ /^\/(usr\/)?bin\/env$/) _HD_CMD_ENV_KNOWN = 0
             w = "env"
         }
-        if (w ~ /^(env|exec|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|xargs|unbuffer)$/ ||
+        if (w == "env") {
+            _HD_CMD_LAUNCHER = 1
+            wi = _hd_env_args(words, wi + 1, nw, edits)
+            continue
+        }
+        if (w ~ /^(exec|sudo|doas|nohup|setsid|nice|ionice|stdbuf|timeout|xargs|unbuffer)$/ ||
             (visibility && w ~ /^(time|builtin|command)$/)) {
             _HD_CMD_LAUNCHER = 1
-            if (w != "env") _HD_CMD_ENV_PRESERVED = 0
+            _HD_CMD_ENV_KNOWN = 0
             wi++
             while (wi <= nw) {
                 wf = _hd_unquote_static(words[wi])
                 if (wf == "--" && !visibility) { wi++; break }
                 if (wf !~ /^-/ && words[wi] !~ /^-/ && words[wi] !~ /^[A-Za-z_][A-Za-z0-9_]*=/ &&
                     words[wi] !~ /^[0-9]+([.][0-9]+)?[smhd]?$/) break
-                _HD_CMD_ENV_PRESERVED = 0
                 wi++
             }
             continue
@@ -14544,11 +14584,18 @@ function _asg_op_before(i,   op, k) {
     _asg_ob[i] = op
     return op
 }
+# A compound command occupies one list operand. Zero means its closing
+# boundary could not be paired, so it cannot extend a proof about the list.
+function _asg_unit_end(start,   ids) {
+    if (seg_self[start] == "") return start
+    split(seg_self[start], ids, " ")
+    return _asg_fclose[ids[1]]
+}
 # 1 when the AND-OR list containing e ends in a background operator. The
 # walk resumes after the closer of any group it meets. Results are memoized,
 # and assigned to every end the walk passed, because one list shares one
 # answer; that also keeps a long `&&` chain linear.
-function _asg_async(e,   k, cnt, op, j, res, vis, ids) {
+function _asg_async(e,   k, cnt, op, j, res, vis) {
     if (e in _asg_am) return _asg_am[e]
     cnt = 0; res = 0
     while (1) {
@@ -14559,12 +14606,7 @@ function _asg_async(e,   k, cnt, op, j, res, vis, ids) {
         if (op != "&&" && op != "||" && op != "|") { res = 0; break }
         j = _asg_next(e)
         if (j == 0) { res = 0; break }
-        if (seg_self[j] != "") {
-            split(seg_self[j], ids, " ")
-            j = ids[1]
-            if (_asg_fclose[j] == 0) { res = 1; break }
-            j = _asg_fclose[j]
-        }
+        j = _asg_unit_end(j)
         if (j <= e) { res = 1; break }
         e = j
     }
@@ -14787,8 +14829,10 @@ function assignment_success_end(last,   scope, prev, cmd) {
     prev = previous_op[scope]
     if (prev == "||" || prev == "|") return 0
     while ((cmd = _asg_next(last)) > last) {
+        cmd = _asg_unit_end(cmd)
+        if (cmd <= last) break
         last = cmd
-        if (seg_self[cmd] != "" || _asg_op_after(last) !~ /^(&&|\|)$/) break
+        if (_asg_op_after(last) !~ /^(&&|\|)$/) break
     }
     while (write_redirect_cut(last)) last++
     return last + 1
@@ -15009,11 +15053,12 @@ function record_write_assignments(text, control_prefixed,   words, count, first,
 }
 # Classify a direct shell launch whose script comes from stdin. A Bash
 # option list without a script operand and explicit -s both select stdin.
-function write_heredoc_reader(words, first, count,   shell, k, word, enable, stdin, option) {
+function write_heredoc_reader(words, first, count, edits,   shell, k, word, enable, stdin, option) {
     word = cmdword_static(words[first])
     if (CMDW_UNKNOWN || (word !~ /\// && (write_function_binding(word) || binding_uncertain))) return ""
-    first = _hd_launch_word(words, first, count)
-    if (!first || !_HD_CMD_ENV_PRESERVED) return ""
+    first = _hd_launch_word(words, first, count, 0, edits)
+    if (!first || !_HD_CMD_ENV_KNOWN) return ""
+    launch_command = first
     shell = cmdword_static(words[first])
     sub(/^.*\//, "", shell)
     if (shell !~ /^(bash|sh|zsh|dash|ksh)$/) return ""
@@ -15029,8 +15074,11 @@ function write_heredoc_reader(words, first, count,   shell, k, word, enable, std
         if (shell == "bash" && word == "--posix") { launch_posix = 1; continue }
         if (shell == "bash" && word ~ /^--(noprofile|norc)$/) continue
         if (shell == "bash" && word ~ /^[-+]O$/) {
-            if (cmdword_static(words[++k]) != "lastpipe") return ""
-            launch_lastpipe = word == "-O"
+            option = cmdword_static(words[++k])
+            if (CMDW_UNKNOWN || option !~ /^[a-zA-Z0-9_]+$/) return ""
+            # Enabling the debugger can source a startup file.
+            if (option == "extdebug" && word == "-O") return ""
+            if (option == "lastpipe") launch_lastpipe = word == "-O"
             continue
         }
         if (word !~ /^[-+]/) break
@@ -15053,10 +15101,54 @@ function write_heredoc_reader(words, first, count,   shell, k, word, enable, std
 # known Bash parent supplies the current option value through its readonly
 # option lists. A prefix, conditional export or different shell may supply
 # another value. Keep those inputs uncertain.
-function launch_export(name, prefix) {
-    if (name in prefix) return -1
+function launch_export(name, explicit) {
+    if (write_var_key(name) in explicit) return explicit[write_var_key(name)] == "" ? 0 : -1
+    if (launch_empty_env) return 0
     if (write_exported(name, cur_chain) && (!_ov_depth || _ov_shell[_ov_depth] == "bash")) return 1
     return (name in ENVIRON || name in write_names) ? -1 : 0
+}
+# Start with the shell command prefixes, then apply env operations in argv
+# order. An empty map entry removes that name from the inherited exports.
+function read_launch_env(words, first, edits, explicit,   k, word, name, value, key) {
+    launch_empty_env = 0
+    for (k = 1; k < first; k++) {
+        name = words[k]; sub(/\+?=.*/, "", name)
+        key = write_var_key(name)
+        word = literal_assignment_word(words[k])
+        value = word == "" ? AMBIG : assignment_value(word, index(word, "="))
+        if (scoped_attribute(key, cur_chain, scoped_transform, 1) ||
+            (scoped_attribute(key, cur_chain, scoped_readonly, 1) && value != retained_var_value(key, cur_chain)))
+            value = AMBIG
+        explicit[key] = value == "" ? AMBIG : value
+    }
+    for (k = first + 1; k < launch_command; k++) {
+        if (!(k in edits)) continue
+        if (edits[k] == "clear") {
+            split("", explicit)
+            launch_empty_env = 1
+            continue
+        }
+        word = cmdword_static(words[k], "assignment-value")
+        if (CMDW_UNKNOWN) {
+            # One quoted scalar still supplies exactly one env operand.
+            # Other expansions can introduce additional operands.
+            if (edits[k] != "set" || words[k] !~ /^[A-Za-z_][A-Za-z0-9_]*="\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"$/) return 0
+            name = substr(words[k], 1, index(words[k], "=") - 1)
+            explicit[write_var_key(name)] = AMBIG
+            continue
+        }
+        if (edits[k] != "set") {
+            if (edits[k] == "unset-attached") sub(/^(--unset=|-u)/, "", word)
+            if (word !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return 0
+            explicit[write_var_key(word)] = ""
+        } else {
+            # env replaces this entry outside the shell. Its old directory
+            # is no longer proved, and the reader can reinitialize the name.
+            name = substr(word, 1, index(word, "=") - 1)
+            explicit[write_var_key(name)] = AMBIG
+        }
+    }
+    return 1
 }
 function imported_option(option, exported, parent) {
     if (option == 1 || !exported) return option
@@ -15065,25 +15157,22 @@ function imported_option(option, exported, parent) {
 }
 # The command can run on a path whose literal and export facts expire at
 # the next list boundary. Freeze the values while that path is still live.
-function prepare_write_heredoc(words, first, count, last,   shell, hdc, start, child, k, name, word, value, prefix, opts) {
-    shell = write_heredoc_reader(words, first, count)
+function prepare_write_heredoc(words, first, count, last,   shell, hdc, start, child, name, value, edits, explicit, opts) {
+    shell = write_heredoc_reader(words, first, count, edits)
     if (shell == "") return
     hdc = _asg_hd_close(last, write_hd_word, write_hd_strip, _ov_depth ? _ov_end[_ov_depth] - 1 : n)
     if (!hdc) return
     start = last + 1
     if ((start in body_kind) && (body_kind[start] != "child" || body_end[start] != hdc)) return
+    if (!read_launch_env(words, first, edits, explicit)) return
     if (shell == "bash") {
-        for (k = 1; k < first; k++) {
-            name = words[k]; sub(/\+?=.*/, "", name)
-            prefix[name] = 1
-        }
         # A startup file can replace the bindings as well as the options.
-        if (launch_export("BASH_ENV", prefix)) return
-        launch_lastpipe = imported_option(launch_lastpipe, launch_export("BASHOPTS", prefix), write_lastpipe)
-        opts = launch_export("SHELLOPTS", prefix)
+        if (launch_export("BASH_ENV", explicit)) return
+        launch_lastpipe = imported_option(launch_lastpipe, launch_export("BASHOPTS", explicit), write_lastpipe)
+        opts = launch_export("SHELLOPTS", explicit)
         launch_allexport = imported_option(launch_allexport, opts, write_allexport)
         launch_posix = imported_option(launch_posix, opts, write_posix)
-        if (!launch_posix && launch_export("POSIXLY_CORRECT", prefix)) launch_posix = -1
+        if (!launch_posix && launch_export("POSIXLY_CORRECT", explicit)) launch_posix = -1
         # Enabling job control at startup also needs a controlling terminal.
         if (imported_option(launch_monitor, opts, write_monitor)) launch_monitor = -1
     }
@@ -15093,20 +15182,14 @@ function prepare_write_heredoc(words, first, count, last,   shell, hdc, start, c
     # The parent expands an unquoted body before starting the command.
     if (!_pv_quoted) return
     child = cur_chain "h" start ","
-    for (name in write_names) {
-        if (write_exported(name, cur_chain) && (value = write_value(name, cur_chain)) != "")
-            import_write_binding(child, name, value)
+    if (!launch_empty_env) {
+        for (name in write_names) {
+            if (!(name in explicit) && write_exported(name, cur_chain) && (value = write_value(name, cur_chain)) != "")
+                import_write_binding(child, name, value)
+        }
     }
-    for (k = 1; k < first; k++) {
-        name = words[k]; sub(/\+?=.*/, "", name)
-        name = write_var_key(name)
-        word = literal_assignment_word(words[k])
-        value = word == "" ? AMBIG : assignment_value(word, index(word, "="))
-        if (scoped_attribute(name, cur_chain, scoped_transform, 1) ||
-            (scoped_attribute(name, cur_chain, scoped_readonly, 1) && value != retained_var_value(name, cur_chain)))
-            value = AMBIG
-        import_write_binding(child, name, value)
-    }
+    for (name in explicit)
+        if (explicit[name] != "") import_write_binding(child, name, explicit[name])
 }
 function import_write_binding(chain, name, value) {
     imported_value[chain, name] = value
