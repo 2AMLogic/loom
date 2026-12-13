@@ -2882,7 +2882,9 @@ function shell_word_end(C, n, i, redirs,   c, nx, lvl, q, qs, par, kind, SQ, DQ,
         process_subst = redirs && q == "" && (c == "<" || c == ">") && nx == "("
         if (lvl == 0 && q == "") {
             if (c == " " || c == "\t") break
-            if (redirs && !process_subst && (c ~ /[<>()]/ || (c == "&" && nx == ">"))) break
+            # Apple awk can split a UTF-8 character into bytes, then reject
+            # an individual byte passed to its regexp engine.
+            if (redirs && !process_subst && (index("<>()", c) || (c == "&" && nx == ">"))) break
         }
         if (q == SQ) { if (c == SQ) qs[lvl] = ""; i++; continue }
         if (c == "\\") { i += 2; continue }
@@ -13734,7 +13736,7 @@ function cmd_word_index(glued,   redirect, assignment, chars, size, pos, end, re
     rest = substr(mseg, pos)
     if (pos == 1 && !glued && rest !~ redirect && rest !~ assignment) return 1
     size = split(wseg, chars, "")
-    if (pos > 1 && pos <= size && chars[pos - 1] !~ /[ \t]/ && chars[pos] !~ /[ \t]/)
+    if (pos > 1 && pos <= size && !index(" \t", chars[pos - 1]) && !index(" \t", chars[pos]))
         write_prefix_cuts[++write_prefix_ncuts] = pos
     while (pos <= size) {
         while (chars[pos] == " " || chars[pos] == "\t") pos++
@@ -13751,7 +13753,7 @@ function cmd_word_index(glued,   redirect, assignment, chars, size, pos, end, re
         write_command_prefixed = 1
         end = shell_word_end(chars, size, pos, 1)
         if (end == pos) { pos = size + 1; break }
-        if (end <= size && chars[end] ~ /[<>&]/) write_prefix_cuts[++write_prefix_ncuts] = end
+        if (end <= size && index("<>&", chars[end])) write_prefix_cuts[++write_prefix_ncuts] = end
         pos = end
         glued = 0
     }
@@ -14013,7 +14015,8 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
         while (chars[pos] == " " || chars[pos] == "\t") pos++
         if (pos > size || chars[pos] == ")") break
         op = ""
-        if (chars[pos] ~ /[0-9<>&{]/ && substr(text, pos, 2) !~ /^[<>]\($/ &&
+        if (index("0123456789<>&{", chars[pos]) &&
+            !((chars[pos] == "<" || chars[pos] == ">") && chars[pos + 1] == "(") &&
             match(substr(text, pos), /^(&>>?|([0-9]*|\{[A-Za-z_][A-Za-z0-9_]*\})(<<<|<<-?|<>|<&|>&|>\||>>?|<))/))
             op = substr(text, pos, RLENGTH)
         start = pos + length(op)
@@ -14805,8 +14808,9 @@ function write_pushd_arg(word,   name, cwd, literal, status, bound) {
     if (ENVIRON["CDPATH"] != "" || (("CDPATH" in varmap) && varmap["CDPATH"] != "")) return UNK
     cwd = strip_cd_quoting(curcwd)
     if (cwd !~ /^\// || cwd ~ /[\047"\\$`[:cntrl:]]/ || cwd ~ /\/\.\.(\/|$)/) return UNK
-    # The only process input is a single-quoted absolute path with no
-    # embedded quote or expansion. No command text is evaluated.
+    # Bash prefers an existing, searchable directory over the variable.
+    # This check snapshots the filesystem at scan time. The only process
+    # input is a single-quoted absolute path with no quote or expansion.
     literal = SQ cwd "/" name SQ
     status = system("/bin/test -d " literal " && /bin/test -x " literal)
     if (!status) return word
@@ -14988,6 +14992,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         if (shell_words != "") shell_words = "\n" shell_words "\n"
         write_lastpipe = initial_options % 2
         write_monitor = int(initial_options / 2)
+        # Bash exposes inherited option settings here when BASHOPTS is
+        # exported. Explicit shopt commands are tracked separately.
         write_cdable_vars = index(":" ENVIRON["BASHOPTS"] ":", ":cdable_vars:") > 0
         cmd_seen = 0                                 # #16942 command word read in the cut command
         pd_poisoned = 0; pd_form = ""                # #16955 counted popd / its shape
