@@ -2801,9 +2801,9 @@ function cmdword_static(tok,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C) {
     if (in_s || in_d) { CMDW_UNKNOWN = 1; return "" }
     return out
 }
-# Double-quoted literals and simple variables always produce one word.
+# Double-quoted scalar parameters keep their argument slot even when empty.
 function cmdword_quoted_scalar(word) {
-    return word ~ /^"([^"$\\`]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*"$/
+    return word ~ /^"([^"$\\`]|\$([A-Za-z_][A-Za-z0-9_]*|[0-9]|\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+)\}))*"$/
 }
 # A slash in that word survives expansion, so it must be a path.
 function cmdword_quoted_path(word) {
@@ -12893,10 +12893,14 @@ function write_option_words(text, words, word_end,   chars, size, pos, start, en
     while (pos <= size) {
         while (chars[pos] == " " || chars[pos] == "\t") pos++
         if (pos > size || chars[pos] == ")") break
+        # A bare {name} immediately before an operator is its descriptor.
+        start = pos
+        if (chars[pos] == "{" && match(substr(text, pos), /^\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/))
+            start += RLENGTH - 1
         op = 0
-        if (chars[pos] ~ /[0-9<>&]/ && substr(text, pos, 2) !~ /^[<>]\($/ &&
-            match(substr(text, pos), /^(&>>?|[0-9]*(<<<|<<-?|<>|<&|>&|>\||>>?|<))/))
-            op = RLENGTH
+        if (chars[start] ~ /[0-9<>&]/ && substr(text, start, 2) !~ /^[<>]\($/ &&
+            match(substr(text, start), /^(&>>?|[0-9]*(<<<|<<-?|<>|<&|>&|>\||>>?|<))/))
+            op = start - pos + RLENGTH
         start = pos + op
         if (op) {
             write_options_redirected = 1

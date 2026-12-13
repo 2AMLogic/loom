@@ -2867,8 +2867,21 @@ assert_allow "write-confinement (#16962): a wrapped pushd with two operands keep
     "command pushd \"$_P16962_MAIN\" 'extra folder' 2>/dev/null; echo hi > local.txt" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): a rejected pushd leaves the previous stack entry for popd" \
     "pushd \"$_P16962_MAIN\" >/dev/null; builtin 'pushd' \"$WT_LINKED_DIR/src\" 2>/dev/null \"\$extra\"; popd >/dev/null; echo hi > local.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): an empty quoted positional parameter is still an extra pushd operand" \
+    "set -- ''; command pushd /usr \"\$1\" 2>/dev/null; echo hi > local.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): a braced positional parameter leaves the saved directory intact after a rejected pushd" \
+    "pushd \"$_P16962_MAIN\" >/dev/null; builtin pushd \"$WT_LINKED_DIR/src\" \"\${10}\" 2>/dev/null; popd >/dev/null; echo hi > local.txt" "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16962): a pushd with an optional extra operand leaves cwd uncertain" \
     "command pushd \"$_P16962_MAIN\" \$extra 2>/dev/null; echo hi > local.txt" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16962): quoted positional arguments may supply zero operands" \
+    "command pushd /usr \"\$@\" 2>/dev/null; echo hi > local.txt" 'repo#600' "$WT_LINKED_DIR"
+
+assert_allow "write-confinement (#16962): an attached named descriptor is a redirect on pushd" \
+    "pushd \"$WT_LINKED_DIR/src\" {logfd}>/dev/null; echo hi > local.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16962): an attached numeric descriptor is a redirect on pushd" \
+    "pushd \"$WT_LINKED_DIR/src\" 9>/dev/null; echo hi > local.txt" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16962): quoting a descriptor name leaves it as an extra pushd operand" \
+    "pushd /usr '{logfd}'>/dev/null; echo hi > local.txt" "$WT_LINKED_DIR"
 
 # The slash in the quoted command path rules out a shell builtin.
 assert_allow "write-confinement (#16962): a wrapped quoted executable path with expansion preserves the cwd" \
