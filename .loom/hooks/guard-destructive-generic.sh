@@ -4558,6 +4558,15 @@ function heredoc_delim_at(line, p,   start, qc, c, wordend, d, SQ, DQ) {
     HEREDOC_DELIM_QUOTED = (qc != "")
     return d
 }
+# Find the first matching terminator. Only the <<- operator strips tabs.
+function _hd_close_line(lines, from, to, delim, strip_tabs,   j, text) {
+    for (j = from; j <= to; j++) {
+        text = lines[j]
+        if (strip_tabs) sub(/^\t+/, "", text)
+        if (text == delim) return j
+    }
+    return 0
+}
 function mask_heredoc_bodies(s,   out, lines, nl, i, j, line, trimmed, body, delim, closeat, p, off, MASKC) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     nl = split(s, lines, "\n")
@@ -4788,14 +4797,14 @@ function is_interpreter_opener(line, shell_only,   kind) {
 # inside quotes, `$(...)`, `<(...)`, `>(...)`, and backticks intact). Records
 # 1-based byte bounds sstart/send, trailing operator sops, and ssub (1 when
 # inside an enclosing `(...)` subshell).
-function _hd_split_top_segs(s, segs, sstart, send, sops, ssub,   n, i, c, nxt, q, cs, bt, subd, segs_n, cur_start, cur_sub, op, SQ, DQ, BQ, qstk) {
+function _hd_split_top_segs(s, segs, sstart, send, sops, ssub,   n, i, c, nxt, q, cs, bt, subd, segs_n, cur_start, cur_sub, word_start, op, SQ, DQ, BQ, qstk) {
     split("", segs); split("", sstart); split("", send); split("", sops); split("", ssub); split("", qstk)
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
     n = length(s)
     q = 0; cs = 0; bt = 0; subd = 0
-    segs_n = 0; cur_start = 1; cur_sub = 0
+    segs_n = 0; cur_start = 1; cur_sub = 0; word_start = 1
     i = 1
     while (i <= n) {
         c = substr(s, i, 1)
@@ -4804,16 +4813,18 @@ function _hd_split_top_segs(s, segs, sstart, send, sops, ssub,   n, i, c, nxt, q
             if (c == SQ) q = 0
             i++; continue
         }
-        if (c == "\\") { i += 2; continue }
-        if (c == BQ) { bt = !bt; i++; continue }
+        if (c == "\\") { word_start = 0; i += 2; continue }
+        if (c == BQ) { bt = !bt; word_start = 0; i++; continue }
         if (!bt) {
-            if (c == "$" && nxt == "(") { qstk[++cs] = q; q = 0; i += 2; continue }
+            if (c == "$" && nxt == "(") { qstk[++cs] = q; q = 0; word_start = 0; i += 2; continue }
             if (q == 0 && cs > 0 && c == ")") { q = qstk[cs--]; i++; continue }
-            if (c == DQ) { q = (q == 2 ? 0 : 2); i++; continue }
-            if (q == 0 && c == SQ) { q = 1; i++; continue }
+            if (c == DQ) { q = (q == 2 ? 0 : 2); word_start = 0; i++; continue }
+            if (q == 0 && c == SQ) { q = 1; word_start = 0; i++; continue }
         }
         if (q == 0 && cs == 0 && !bt) {
-            if ((c == "<" || c == ">") && nxt == "(") { qstk[++cs] = 0; q = 0; i += 2; continue }
+            if (c == "#" && word_start) { n = i - 1; break }
+            word_start = (c ~ /[ \t();&|<>]/)
+            if ((c == "<" || c == ">") && nxt == "(") { qstk[++cs] = 0; q = 0; word_start = 0; i += 2; continue }
             if ((c == "<" || c == ">") && nxt == "&") { i += 2; continue }
             if (c == "&" && nxt == ">") { i += 2; continue }
             if (c == "(") { subd++; i++; continue }
@@ -4845,37 +4856,70 @@ function _hd_split_top_segs(s, segs, sstart, send, sops, ssub,   n, i, c, nxt, q
     segs_n++
     sstart[segs_n] = cur_start
     send[segs_n] = n
-    segs[segs_n] = substr(s, cur_start)
+    segs[segs_n] = substr(s, cur_start, n - cur_start + 1)
     sops[segs_n] = ""
     ssub[segs_n] = cur_sub
     return segs_n
 }
-# _hd_scan_word(s, i, n) -- return the index just past ONE shell word starting
+# _hd_scan_word(s, i, n[, hd_at]) -- return the index just past ONE shell word starting
 # at byte i in s (quote/escape/substitution-aware; stops at unquoted whitespace,
 # redirection `<`/`>`/`&>`, or top-level `(` / `)`).
-function _hd_scan_word(s, i, n,   q, cs, bt, c, nxt, SQ, DQ, BQ, qstk) {
-    split("", qstk)
+# With hd_at, report whether that heredoc candidate is in executable
+# substitution text via _HD_WORD_HEREDOC.
+function _hd_scan_word(s, i, n, hd_at,   q, cs, c, nxt, SQ, DQ, BQ, qstk, mode, parens) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
-    q = 0; cs = 0; bt = 0
+    q = 0; cs = 0
+    _HD_WORD_HEREDOC = 0
+    if (substr(s, i, 2) == "((") {
+        mode[++cs] = "arith"
+        qstk[cs] = 0; parens[cs] = 0
+        i += 2
+    }
     while (i <= n) {
         c = substr(s, i, 1)
         nxt = (i < n) ? substr(s, i + 1, 1) : ""
-        if (q == 1) {
+        if (q == 1 || q == 3) {
+            if (q == 3 && c == "\\") { i += (i < n ? 2 : 1); continue }
             if (c == SQ) q = 0
             i++; continue
         }
         if (c == "\\") { i += (i < n ? 2 : 1); continue }
-        if (c == BQ) { bt = !bt; i++; continue }
-        if (!bt) {
-            if (c == "$" && nxt == "(") { qstk[++cs] = q; q = 0; i += 2; continue }
-            if (q == 0 && cs > 0 && c == ")") { q = qstk[cs--]; i++; continue }
-            if (c == DQ) { q = (q == 2 ? 0 : 2); i++; continue }
-            if (q == 0 && c == SQ) { q = 1; i++; continue }
+        if (c == BQ) {
+            if (cs > 0 && mode[cs] == "backtick") q = qstk[cs--]
+            else {
+                qstk[++cs] = q; q = 0
+                mode[cs] = "backtick"; parens[cs] = 0
+            }
+            i++; continue
         }
-        if (q == 0 && cs == 0 && !bt) {
-            if ((c == "<" || c == ">") && nxt == "(") { qstk[++cs] = 0; q = 0; i += 2; continue }
+        if (q == 0 && c == "$" && nxt == SQ) { q = 3; i += 2; continue }
+        if (c == DQ) { q = (q == 2 ? 0 : 2); i++; continue }
+        if (q == 0 && c == SQ) { q = 1; i++; continue }
+        if (nxt == "(" && (c == "$" || (q == 0 && (c == "<" || c == ">")))) {
+            qstk[++cs] = q; q = 0
+            mode[cs] = (c == "$" && substr(s, i + 2, 1) == "(") ? "arith" : "command"
+            parens[cs] = 0
+            i += (mode[cs] == "arith" ? 3 : 2)
+            continue
+        }
+        if (q == 0 && cs > 0) {
+            if (c == "(") { parens[cs]++; i++; continue }
+            if (c == ")" && parens[cs] > 0) { parens[cs]--; i++; continue }
+            if (c == ")" && mode[cs] != "backtick") {
+                i += (mode[cs] == "arith" && nxt == ")") ? 2 : 1
+                q = qstk[cs--]
+                continue
+            }
+            if (c == "<" && nxt == "<") {
+                if (i == hd_at && mode[cs] != "arith" && substr(s, i + 2, 1) != "<")
+                    _HD_WORD_HEREDOC = 1
+                i += (substr(s, i + 2, 1) == "<") ? 3 : 2
+                continue
+            }
+        }
+        if (q == 0 && cs == 0) {
             if (c == " " || c == "\t" || c == "<" || c == ">" || c == "(" || c == ")") break
             if (c == "&" && nxt == ">") break
         }
@@ -4898,6 +4942,7 @@ function _hd_tokenize_seg(seg, base_off, tok_kind, tok_raw, tok_s, tok_e, tok_fd
         if (i > n) break
         c = substr(seg, i, 1)
         nxt = (i < n) ? substr(seg, i + 1, 1) : ""
+        if (c == "(" && nxt == "(") { i = _hd_scan_word(seg, i, n); continue }
         if (c == "(") { _HD_SEG_HAS_SUB = 1; i++; continue }
         if (c == ")") { i++; continue }
         if (c == "#") break
@@ -5154,7 +5199,8 @@ function _hd_parse_cmd(nt, tok_kind, tok_raw, arg_tidx,   wt, nw, t, wi, w, wf) 
     }
 }
 # _hd_body_scope(line, p) -- three-way ownership classifier for the heredoc
-# whose `<<` sits at byte p of opener line `line` (#16890):
+# whose `<<` sits at byte p of opener line `line` (#16890).
+# An empty result means the candidate does not start a heredoc redirection.
 #   "current"   PROVEN that the current shell executes THIS exact body in its
 #               own variable scope (unpiped `source /dev/stdin [args...] <<EOF`,
 #               `. /dev/fd/N N<<EOF`, or `eval "$(cat <<EOF ...)"` with no
@@ -5246,13 +5292,13 @@ function _hd_scope_lastpipe(S, n2, segs, sstart, sops, ssub,   L, lnt, ltk, ltr,
     return "child"
 }
 
-function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub, S, nt, tk, tr, ts, te, tfd, top, in_sub, piped_out, piped_in, bg, ridx, widx, t, my_fd, redir_ambig, arg_tidx, cmd, eff_start, eff_nargs, fn, matches_fd) {
+function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub, S, nt, tk, tr, ts, te, tfd, top, in_sub, piped_out, piped_in, bg, ridx, widx, t, raw_start, my_fd, redir_ambig, arg_tidx, cmd, eff_start, eff_nargs, fn, matches_fd) {
     n2 = _hd_split_top_segs(line, segs, sstart, send, sops, ssub)
     S = 0
     for (t = 1; t <= n2; t++) {
         if (sstart[t] <= p && p <= send[t]) { S = t; break }
     }
-    if (S == 0) return "uncertain"
+    if (S == 0) return ""
     nt = _hd_tokenize_seg(segs[S], sstart[S], tk, tr, ts, te, tfd, top)
     in_sub = (ssub[S] || _HD_SEG_HAS_SUB)
     piped_out = (sops[S] == "|" || sops[S] == "|&")
@@ -5264,11 +5310,16 @@ function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub,
         if (tk[t] == "redir" && ts[t] == p && top[t] ~ /^<<-?$/) {
             ridx = t; my_fd = tfd[t]; break
         }
-        if (tk[t] == "word" && ts[t] <= p && p <= te[t]) {
+        # A candidate inside a token can be part of a live substitution.
+        # The raw text starts after the operator for a redirection operand.
+        raw_start = te[t] - length(tr[t]) + 1
+        if (raw_start <= p && p <= te[t]) {
+            _hd_scan_word(tr[t], 1, length(tr[t]), p - raw_start + 1)
+            if (!_HD_WORD_HEREDOC) return ""
             widx = t; break
         }
     }
-    if (ridx == 0 && widx == 0) return "uncertain"
+    if (ridx == 0 && widx == 0) return ""
     if (ridx > 0) {
         if (my_fd == "?") redir_ambig = 1
         for (t = ridx + 1; t <= nt; t++) {
@@ -5337,21 +5388,17 @@ function _hd_record_span(from, to, kind) {
 # (the main masker loop itself will visit lines after closeat), walks EVERY
 # body recursively for nested heredocs regardless of whether the enclosing
 # body is current, child, or uncertain.
-function _hd_mark_line(lines, k, prev, to, defer, off,   p, d, c, j, t, first, sc) {
+function _hd_mark_line(lines, k, prev, to, defer, off,   p, d, c, first, sc) {
     first = prev
     while ((p = index(substr(lines[k], off), "<<")) > 0) {
         p = off + p - 1
         off = p + 2
         d = heredoc_delim_at(lines[k], p)
         if (d == "") continue
-        c = 0
-        for (j = prev + 1; j <= to; j++) {
-            t = lines[j]
-            sub(/^\t+/, "", t)
-            if (t == d) { c = j; break }
-        }
+        c = _hd_close_line(lines, prev + 1, to, d, substr(lines[k], p + 2, 1) == "-")
         if (c == 0) continue
         sc = _hd_body_scope(lines[k], p, (c < to ? lines[c + 1] : ""))
+        if (sc == "") continue
         if (sc == "child") _hd_record_span(prev + 1, c - 1, "c")
         else if (sc == "uncertain") _hd_record_span(prev + 1, c - 1, "u")
         if (!defer) _hd_mark_walk(lines, prev + 1, c - 1)
@@ -5567,8 +5614,9 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 #
 # With track_scope (#16890), also return in line_scope the scope stack ID for
 # every physical line inside a visible child or uncertain body. This is
-# metadata for extract_write_targets(); the masked text is the same either way.
-function mask_heredoc_bodies_selective(s, shell_only, orig, track_scope, line_scope,   out, lines, nl, i, j, line, trimmed, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, sc, stk, stk_map, s_idx, stack_count) {
+# metadata for extract_write_targets(), which checks the syntax of each
+# candidate opener before masking data or recording a scope.
+function mask_heredoc_bodies_selective(s, shell_only, orig, track_scope, line_scope,   out, lines, nl, i, j, line, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, sc, stk, stk_map, s_idx, stack_count) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     _HD_SPAN_N = 0
     if (track_scope) split("", line_scope)
@@ -5585,13 +5633,12 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, track_scope, line_sc
             delim = heredoc_delim_at(line, p)
             delim_quoted = HEREDOC_DELIM_QUOTED
             if (delim == "") continue
-            closeat = 0
-            for (j = i + 1; j <= nl; j++) {
-                trimmed = lines[j]
-                sub(/^\t+/, "", trimmed)
-                if (trimmed == delim) { closeat = j; break }
-            }
+            closeat = _hd_close_line(lines, i + 1, nl, delim, substr(line, p + 2, 1) == "-")
             if (closeat == 0) continue
+            if (track_scope) {
+                sc = _hd_body_scope(line, p, (closeat < nl ? lines[closeat + 1] : ""))
+                if (sc == "") continue
+            }
             # OPAQUE INTERPRETER-HEREDOC WRITE (repo#331 mechanism, repo#722
             # sentinel; forward-ported for Loom #16442). Scoped to the
             # write-confinement scan (shell_only=1, the ONLY caller that
@@ -5676,7 +5723,6 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, track_scope, line_sc
                 # child inside an enclosing child keeps its own scope). Any
                 # further `<<` on this opener line opens a body the main loop
                 # visits after closeat, so defer=1 records only its outer span.
-                sc = _hd_body_scope(line, p, (closeat < nl ? lines[closeat + 1] : ""))
                 if (sc == "child") _hd_record_span(i + 1, closeat - 1, "c")
                 else if (sc == "uncertain") _hd_record_span(i + 1, closeat - 1, "u")
                 _hd_mark_walk(lines, i + 1, closeat - 1)
@@ -6137,11 +6183,9 @@ function _hd_collect_subst_spans(s, depth, qaware,   n, i, c, j, dep, q, inner, 
         i++
     }
 }
-# Block detection here is deliberately byte-identical to
-# mask_heredoc_bodies_selective() above (same heredoc_delim_at(), same PASS-1
-# close search including the `<<-` tab strip, same `i = closeat` resume), so
-# the two passes can never disagree about WHICH text is a heredoc body.
-function heredoc_unquoted_subst_spans(s,   lines, nl, i, j, line, trimmed, delim, delim_quoted, closeat, p, off, body) {
+# Share delimiter parsing and terminator matching with the selective masker,
+# including the tab strip for `<<-`.
+function heredoc_unquoted_subst_spans(s,   lines, nl, i, j, line, delim, delim_quoted, closeat, p, off, body) {
     _HDSPANS = ""
     if (index(s, "<<") == 0) return ""
     nl = split(s, lines, "\n")
@@ -6157,12 +6201,7 @@ function heredoc_unquoted_subst_spans(s,   lines, nl, i, j, line, trimmed, delim
             delim = heredoc_delim_at(line, p)
             delim_quoted = HEREDOC_DELIM_QUOTED
             if (delim == "") continue
-            closeat = 0
-            for (j = i + 1; j <= nl; j++) {
-                trimmed = lines[j]
-                sub(/^\t+/, "", trimmed)
-                if (trimmed == delim) { closeat = j; break }
-            }
+            closeat = _hd_close_line(lines, i + 1, nl, delim, substr(line, p + 2, 1) == "-")
             if (closeat == 0) continue
             if (!delim_quoted) {
                 body = ""

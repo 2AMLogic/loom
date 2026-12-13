@@ -4651,6 +4651,70 @@ assert_allow "write-confinement (#16890): the source builtin binds the caller va
 REPORT_FILE=$WT_LINKED_DIR/src/report.txt
 EOF
 echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+
+# A tab-indented delimiter is an ordinary body line for << and a
+# terminator for <<-. The plain bodies use true as a harmless command.
+assert_allow "write-confinement (#16890): a tab-indented lookalike stays in a plain child heredoc" \
+    "REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+bash <<'true'
+${_T16890}true
+REPORT_FILE=$WT_LINKED_DIR/src/child-report.txt
+true
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): a plain nested heredoc ends at the unindented delimiter" \
+    "source /dev/stdin <<'OUTER'
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+bash <<'true'
+${_T16890}true
+REPORT_FILE=$WT_LINKED_DIR/src/child-report.txt
+true
+OUTER
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): a nested <<- heredoc ends at its tab-indented delimiter" \
+    "source /dev/stdin <<'OUTER'
+bash <<-'INNER'
+${_T16890}REPORT_FILE=$WT_LINKED_DIR/src/child-report.txt
+${_T16890}INNER
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+OUTER
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+
+assert_allow "write-confinement (#16890): single-quoted text in a sourced body cannot open a nested heredoc" \
+    "source /dev/stdin <<'OUTER'
+printf '%s\n' '<<true'
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+true
+OUTER
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): double-quoted text in a sourced body cannot open a nested heredoc" \
+    "source /dev/stdin <<'OUTER'
+printf '%s\n' \"\$REPORT_LABEL <<true\"
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+true
+OUTER
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): escaped angle brackets in a sourced body cannot open a nested heredoc" \
+    "source /dev/stdin <<'OUTER'
+printf '%s\n' \\<\\<true
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+true
+OUTER
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): a comment in a sourced body cannot open a nested heredoc" \
+    "source /dev/stdin <<'OUTER'
+: # ; <<true
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+true
+OUTER
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): arithmetic shifts in a sourced body cannot open a nested heredoc" \
+    "source /dev/stdin <<'OUTER'
+printf '%s\n' \"\$((1 << true))\"
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+true
+OUTER
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+
 assert_deny "write-confinement (#16890): a path to an executable named source does not bind the caller variable" \
     "./source /dev/stdin <<'EOF'
 REPORT_FILE=$WT_LINKED_DIR/src/report.txt
