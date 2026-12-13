@@ -241,18 +241,20 @@ run_guard_env() {
 assert_guard_env() {
     local expected="$1" description="$2" env_kv="$3" cmd="$4" cwd="${5:-$TEST_REPO}"
     TOTAL=$((TOTAL + 1))
-    local output diagnostics="$TEST_REPO/.git/guard-stderr"
+    local response="$TEST_REPO/.git/guard-stdout" diagnostics="$TEST_REPO/.git/guard-stderr"
     local exit_code=0 matches=0
-    output=$(run_guard_env "$env_kv" "$cmd" "$cwd" 2>"$diagnostics") || exit_code=$?
-    if [[ "$expected" == allow ]]; then
-        # A malformed response is a failure. Allowances are silent.
-        if [[ $exit_code -eq 0 && -z "$output" ]]; then matches=1; fi
-    elif [[ $exit_code -eq 0 ]] && jq -es --arg expected "$expected" \
-        'length == 1 and .[0].hookSpecificOutput.permissionDecision == $expected' \
-        <<<"$output" >/dev/null 2>&1; then
-        matches=1
+    run_guard_env "$env_kv" "$cmd" "$cwd" >"$response" 2>"$diagnostics" || exit_code=$?
+    if [[ $exit_code -eq 0 && ! -s "$diagnostics" ]]; then
+        if [[ "$expected" == allow ]]; then
+            [[ ! -s "$response" ]] && matches=1
+        elif jq -es --arg expected "$expected" \
+            'length == 1 and (.[0].hookSpecificOutput |
+             .hookEventName == "PreToolUse" and .permissionDecision == $expected and
+             (.permissionDecisionReason | type == "string"))' "$response" >/dev/null 2>&1; then
+            matches=1
+        fi
     fi
-    if [[ $matches -eq 1 && ! -s "$diagnostics" ]]; then
+    if [[ $matches -eq 1 ]]; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
@@ -261,7 +263,9 @@ assert_guard_env() {
         echo -e "       Command: $cmd (env: ${env_kv:-none}, cwd: $cwd)"
         printf '       Expected: %s with no diagnostics\n' "$expected"
         echo -e "       Exit code: $exit_code"
-        printf '       Stdout: %s\n' "$output"
+        printf '       Stdout (%s bytes): ' "$(wc -c <"$response")"
+        cat "$response"
+        printf '\n'
         if [[ -s "$diagnostics" ]]; then
             printf '       Stderr: %s\n' "$(cat "$diagnostics")"
         fi

@@ -13863,7 +13863,8 @@ function restore_write_paths(entry,   name) {
 function merge_write_paths(entry,   name) {
     for (name in write_path_value) {
         if (write_path_value[name] != entry_path_value[entry, name]) write_path_value[name] = UNK
-        if (entry_path_attrs[entry, name]) write_path_attrs[name] = 1
+        if (entry_path_attrs[entry, name] > write_path_attrs[name])
+            write_path_attrs[name] = entry_path_attrs[entry, name]
     }
 }
 function restore_write_state(entry) {
@@ -14146,7 +14147,7 @@ function forget_write_paths(ordinary_only,   name) {
     for (name in write_path_value) {
         if (ordinary_only && name ~ /^(HOME|CDPATH|DIRSTACK)$/) continue
         write_path_value[name] = UNK
-        write_path_attrs[name] = 1
+        write_path_attrs[name] = PATH_ATTRS_UNKNOWN
     }
 }
 # A value assignment can be superseded by a later definite assignment.
@@ -14157,7 +14158,7 @@ function note_path_value_change(target, definition,   name) {
         if (definition) group_changes_path[definition, name] = 1
         else {
             write_path_value[name] = UNK
-            if (name == "PWD" || name == "OLDPWD") write_path_attrs[name] = 1
+            if (name == "PWD" || name == "OLDPWD") write_path_attrs[name] = PATH_ATTRS_UNKNOWN
         }
     }
 }
@@ -14268,7 +14269,7 @@ function track_write_path_assignments(text,   words, count, arg, first, name, co
             continue
         }
         if (first > count || special) {
-            if (words[arg] ~ /^[A-Za-z_][A-Za-z0-9_]*\[/) write_path_attrs[name] = 1
+            if (words[arg] ~ /^[A-Za-z_][A-Za-z0-9_]*\[/) write_path_attrs[name] = PATH_ATTRS_UNKNOWN
             if (!special && write_path_and_only()) defer_and_assignment(name, path_assignment_value)
             else set_write_path(name, path_assignment_value, conditional || special)
         }
@@ -14372,7 +14373,7 @@ function track_write_path_builtin(verb, words, count, arg, conditional,   word, 
             sub(/^[^=]*=/, "", name)
             sub(/\[.*$/, "", name)
             if (name in write_path_value) {
-                write_path_attrs[name] = 1
+                write_path_attrs[name] = PATH_ATTRS_UNKNOWN
                 set_write_path(name, UNK, conditional)
             }
         }
@@ -14398,7 +14399,8 @@ function track_write_path_builtin(verb, words, count, arg, conditional,   word, 
             }
             set_write_path(name, value, conditional)
         }
-        if (attrs) write_path_attrs[name] = 1
+        if (attrs && !scalar) write_path_attrs[name] = PATH_ATTRS_UNKNOWN
+        else if (attrs && !write_path_attrs[name]) write_path_attrs[name] = PATH_READONLY
     }
 }
 # Register the simple parameters mentioned alongside stack builtins before
@@ -14428,9 +14430,17 @@ function init_pushd_paths(segments, count,   j, text, syntax, parts, size, k, na
     }
     if (ordinary_paths) write_path_value["IFS"] = ("IFS" in ENVIRON) ? ENVIRON["IFS"] : default_ifs
 }
-function string_test_operands(text, operands,   chars, size, pos, end, count, words) {
-    if (!sub(/^[ \t]*((if|elif|then|else|while|until|do|!)[ \t]+)*\[\[[ \t]+(![ \t]+)?/, "", text) ||
-        !sub(/[ \t]+\]\][ \t]*$/, "", text)) return 0
+# cwd_qsplit marks all segments inside [[ ... ]] with its closing segment.
+# Each side of && or || is a predicate with its own operands.
+function test_clause_operands(segment, operands,   text, chars, size, pos, end, count, words) {
+    text = segs[segment]
+    if (testseg[segment - 1] < segment) {
+        if (!sub(/^[ \t]*((if|elif|then|else|while|until|do|!)[ \t]+)*\[\[[ \t]+/, "", text)) return 0
+    } else if (qsplit_op[segment - 1] !~ /^(&&|\|\|)$/) return 0
+    if (testseg[segment] == segment) {
+        if (!sub(/[ \t]+\]\][ \t]*$/, "", text)) return 0
+    } else if (qsplit_op[segment] !~ /^(&&|\|\|)$/) return 0
+    sub(/^[ \t]*(![ \t]+)+/, "", text)
     size = split(text, chars, "")
     for (pos = 1; pos <= size;) {
         if (chars[pos] ~ /[ \t]/) { pos++; continue }
@@ -14439,7 +14449,7 @@ function string_test_operands(text, operands,   chars, size, pos, end, count, wo
         words[++count] = substr(text, pos, end - pos)
         pos = end
     }
-    if (count == 2 && words[1] ~ /^-[nz]$/) {
+    if (count == 2 && words[1] ~ /^-[abcdefghknprsuwxzGLNOS]$/) {
         operands[1] = words[2]
         return 1
     }
@@ -14450,33 +14460,40 @@ function string_test_operands(text, operands,   chars, size, pos, end, count, wo
     }
     return 0
 }
-function simple_test_parameter(word) {
-    if (cmdword_quoted_scalar(word)) word = substr(word, 2, length(word) - 2)
-    if (word !~ /^\$([A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})$/) return ""
-    gsub(/[$\{\}]/, "", word)
-    return word
-}
-# Arithmetic tests and compound expansions can assign. A string test
-# can also dereference a nameref, so prove each operand is literal or scalar.
-function read_only_test(text,   operands, count, k, name) {
-    count = string_test_operands(text, operands)
-    if (count) {
-        for (k = 1; k <= count; k++) {
-            name = simple_test_parameter(operands[k])
-            if (name != "") {
-                if (!(name in write_path_value) || write_path_attrs[name]) return 0
-            } else {
-                cmdword_static(operands[k])
-                if (CMDW_UNKNOWN) return 0
-            }
+# Record simple parameter reads once. Arithmetic operators, substitutions and
+# other unrecognized expressions may change bindings and get no entry.
+function index_write_test(segment,   operands, count, k, word, quoted, name, reads) {
+    count = test_clause_operands(segment, operands)
+    if (!count) return
+    for (k = 1; k <= count; k++) {
+        word = operands[k]
+        cmdword_static(word)
+        if (!CMDW_UNKNOWN) continue
+        quoted = cmdword_quoted_scalar(word)
+        while (match(word, /\$(\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+)\}|[A-Za-z_][A-Za-z0-9_]*|[0-9])/)) {
+            name = substr(word, RSTART + 1, RLENGTH - 1)
+            word = substr(word, 1, RSTART - 1) "_" substr(word, RSTART + RLENGTH)
+            gsub(/[{}]/, "", name)
+            if (name ~ /^[0-9]/) continue
+            reads[name] = 1
         }
-        return 1
+        if (!quoted && word !~ /^[[:alnum:]_.\/+-]+$/) return
     }
-    if (!sub(/^\[\[[ \t]+(![ \t]+)?-[abcdefghkprsuwxGLNOS][ \t]+/, "", text) ||
-        !sub(/[ \t]+\]\][ \t]*$/, "", text)) return 0
-    if (cmdword_quoted_scalar(text) || text ~ /^\047[^\047]*\047$/) return 1
-    gsub(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/, "_", text)
-    return text ~ /^[[:alnum:]_.$\/+-]+$/
+    test_reads[segment] = ""
+    for (name in reads) {
+        test_reads[segment] = test_reads[segment] " " name
+        if (!(name in write_path_value)) {
+            write_path_value[name] = UNK
+            write_test_only[name] = 1
+        }
+    }
+}
+function read_only_test(segment,   names, count, k) {
+    if (!(segment in test_reads)) return 0
+    count = split(test_reads[segment], names, " ")
+    for (k = 1; k <= count; k++)
+        if (write_path_attrs[names[k]] == PATH_ATTRS_UNKNOWN) return 0
+    return 1
 }
 # Compound expansions and array subscripts can assign indirectly. The
 # boundary scan ignores quoted data and ordinary grouping punctuation.
@@ -14497,8 +14514,7 @@ function ordinary_path_syntax(text,   syntax) {
 function pushd_variable_path(word,   quoted, operand, value) {
     quoted = cmdword_quoted_scalar(word)
     operand = quoted ? substr(word, 2, length(word) - 2) : word
-    if (!quoted && (write_path_value["IFS"] != default_ifs ||
-        operand !~ /^(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})(\/[[:alnum:]_.\/-]*)?$/)) return ""
+    if (!quoted && write_path_value["IFS"] != default_ifs) return ""
     value = resolve_scalar(operand, write_path_value)
     if (value !~ /^[[:alnum:]_.\/]/ || value ~ /["\047\\$`~[:cntrl:]]/) return ""
     return quoted || value ~ /^[[:alnum:]_.\/-]+$/ ? value : ""
@@ -14584,7 +14600,7 @@ function new_write_stack_entry(path, next_entry, replaced,   entry) {
 function obscure_dirstack_binding() {
     stack_change = i
     pd_poisoned = 1
-    write_path_attrs["DIRSTACK"] = 1
+    write_path_attrs["DIRSTACK"] = PATH_ATTRS_UNKNOWN
     if (group_function[sw_depth] != "")
         group_changes_path[group_id[sw_depth], "DIRSTACK"] = 1
 }
@@ -14640,7 +14656,7 @@ function select_popd_failure(destination, next_top,   scope) {
     scope = write_list_scope(sw_depth, i)
     if (sw_depth || control_depth || write_case_list[i] || write_negated ||
         previous_op[scope] ~ /^(&&|\|\||\|)$/ ||
-        write_options_redirected || write_command_prefixed || glued || binding_uncertain ||
+        write_command_prefixed || glued || binding_uncertain ||
         write_path_attrs["PWD"] || write_path_attrs["OLDPWD"] ||
         destination == UNK || strip_cd_quoting(destination) !~ /^\//) {
         curcwd = UNK
@@ -14649,6 +14665,12 @@ function select_popd_failure(destination, next_top,   scope) {
         popd_fallback_start[scope] = write_command_last
         popd_success_cwd[scope] = destination
         popd_success_top[scope] = next_top
+        # An output error may be reported after the directory has changed.
+        # Keep the redirected failure uncertain independently of success.
+        if (write_options_redirected) {
+            curcwd = UNK
+            pd_poisoned = 1
+        }
     }
     return 1
 }
@@ -14662,6 +14684,7 @@ function join_popd_fallback(scope, segment, op) {
         restore_write_state(segment)
         curcwd = popd_success_cwd[scope]
         pd_top = popd_success_top[scope]
+        pd_poisoned = 0  # A successful pop was recorded only for a known stack.
     } else if (op != "&") {
         if (curcwd != popd_success_cwd[scope]) curcwd = UNK
         if (pd_top != popd_success_top[scope]) pd_poisoned = 1
@@ -14739,7 +14762,7 @@ function record_write_command(word, text,   verb, changed, cdable_change, value,
             else for (k in write_path_value) {
                 if (!group_changes_path[binding, k]) continue
                 write_path_value[k] = UNK
-                if (k ~ /^(DIRSTACK|PWD|OLDPWD)$/) write_path_attrs[k] = 1
+                if (k ~ /^(DIRSTACK|PWD|OLDPWD)$/) write_path_attrs[k] = PATH_ATTRS_UNKNOWN
             }
         }
         moves = function_moves_directory[binding] || verb ~ /^(cd|pushd|popd)$/
@@ -15469,6 +15492,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         cmd_seen = 0                                 # #16942 command word read in the cut command
         pd_poisoned = 0; pd_form = ""                # #16955 counted popd / its shape
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
+        # Both states fence later assignments. A readonly scalar is safe to
+        # read. An unknown attribute can be a nameref. Joins take the maximum.
+        PATH_READONLY = 1; PATH_ATTRS_UNKNOWN = 2
         write_path_value["HOME"] = home ~ /^\// ? home : UNK
         write_path_value["CDPATH"] = ENVIRON["CDPATH"]
         default_ifs = " \t\n"
@@ -15571,17 +15597,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         }
         init_pushd_paths(segs, n)
         if (ordinary_paths || ("PWD" in write_path_value)) {
-            for (test_start in testseg) {
-                if (testseg[test_start] != test_start) continue
-                test_count = string_test_operands(segs[test_start], test_operands)
-                for (test_arg = 1; test_arg <= test_count; test_arg++) {
-                    test_name = simple_test_parameter(test_operands[test_arg])
-                    if (test_name == "" || (test_name in write_path_value)) continue
-                    # Track possible attributes without treating the operand as a path.
-                    write_path_value[test_name] = UNK
-                    write_test_only[test_name] = 1
-                }
-            }
+            for (test_start = 1; test_start <= n; test_start++)
+                if (testseg[test_start]) index_write_test(test_start)
         }
         escape_cursor = 1
         segment_end = 0
@@ -15735,7 +15752,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 write_group_closers(group_text)
             }
             if ((ordinary_paths || ("PWD" in write_path_value)) && (contseg[i] ||
-                !(testseg[i] ? read_only_test(substr(segs[i], simple_start)) : ordinary_path_syntax(seg)))) {
+                !(testseg[i] ? read_only_test(i) : ordinary_path_syntax(seg)))) {
                 forget_write_paths(1)
                 if (group_function[sw_depth] != "") group_opaque[group_id[sw_depth]] = 1
             }

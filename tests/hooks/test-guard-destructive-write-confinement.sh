@@ -4528,6 +4528,16 @@ assert_allow "write-confinement (#16995): an unquoted variable supplying one dir
     'dir=src; pushd $dir; mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): an unquoted braced variable with a path suffix is tracked" \
     "dir=\"$WT_LINKED_DIR\"; command pushd \${dir}/src; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): a literal prefix on an unquoted directory is tracked" \
+    'subdir=src; pushd ./$subdir && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a prefixed directory resolving to the main checkout names the target" \
+    'subdir=../../..; pushd ./$subdir && mkdir -p .' "write to '$WT_REPO_LINKED'" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a literal prefix and suffix surround a braced directory" \
+    'subdir=issue-1; pushd .loom/worktrees/${subdir}/src && mkdir -p .' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16995): a literal prefix cannot prevent word splitting" \
+    'subdir="two words"; pushd ./$subdir && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): an expanded pattern after a literal prefix is uncertain" \
+    'subdir="s*"; pushd ./${subdir} && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): an unquoted value that may split leaves cwd uncertain" \
     'dir="two words"; pushd $dir; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): an unquoted pattern leaves cwd uncertain" \
@@ -4697,6 +4707,16 @@ assert_allow "write-confinement (#16995): a bracket test preserves the directory
     'dir=src; [ -d "$dir" ]; pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a double-bracket file predicate preserves its operand binding" \
     'dir=src; [[ -d "$dir" ]] && pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): compound file tests permit an assignment on success" \
+    '[[ -d src && -w src ]] && dir=src && pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): mixed file and string tests preserve a directory binding" \
+    'dir=src; [[ ! -d "$dir" || -n "$BASH_VERSION" && "$dir" = src ]]; pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): reading a readonly file operand permits a later directory assignment" \
+    'readonly probe=src; [[ -d "$probe" ]]; dir=src; pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a conditional nameref keeps a predicate operand uncertain" \
+    'test -d src && declare -n probe=other; [[ -d src && -w "$probe" ]]; dir=src; pushd "$dir" && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a compound predicate with an assigning operand stays uncertain" \
+    'dir=src; [[ -d src && -w "$((dir=1))" ]]; pushd "$dir" && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a string predicate permits a subsequent directory assignment" \
     '[[ -n "$BASH_VERSION" ]]; dir=src; pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a string predicate preserves an earlier directory assignment" \
@@ -4774,6 +4794,14 @@ assert_allow "write-confinement (#16995): a successful pop makes the saved workt
     "pushd -n \"$WT_LINKED_DIR/src\"; popd && mkdir -p ." "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16995): a terminal pop fallback leaves only the successful cwd" \
     'pushd src; popd || exit 1; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a redirected pop retains its successful cwd after a terminal fallback" \
+    'pushd src; popd >/dev/null || exit 1; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a redirected pop retains its remaining stack after a terminal fallback" \
+    "pushd \"$WT_REPO_LINKED\"; pushd \"$WT_LINKED_DIR/src\"; popd 2>/dev/null || exit; popd; mkdir -p ." "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a pop opens its redirection in the incoming checkout" \
+    "pushd \"$WT_REPO_LINKED\"; popd >log.txt || exit; mkdir -p ." "write to '$WT_REPO_LINKED/log.txt'" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a redirected pop with a returning fallback joins both destinations" \
+    "pushd \"$WT_REPO_LINKED\"; popd >/dev/null || pwd; mkdir -p ." 'repo#600' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a terminal pop fallback preserves the remaining stack" \
     'pushd src; pushd ..; popd || exit; popd; mkdir -p .' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): a function named exit can return from the fallback" \
