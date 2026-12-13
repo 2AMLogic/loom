@@ -2875,12 +2875,17 @@ function skip_assign_words(s,   n, i, C) {
 }
 # Return the first character after a word. The write scan also uses this
 # walk to find the next redirection after an operand, respecting quotes,
-# escapes and expansions the same way as for assignments.
-function shell_word_end(C, n, i, redirs,   c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, process_subst) {
+# escapes and expansions the same way as for assignments. In group mode,
+# start at an opening parenthesis and return just past its matching close.
+function shell_word_end(C, n, i, redirs, group,   c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, process_subst) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
     lvl = 0
+    if (group) {
+        kind[++lvl] = "P"
+        i++
+    }
     while (i <= n) {
         c = C[i]
         nx = (i < n) ? C[i + 1] : ""
@@ -2900,7 +2905,12 @@ function shell_word_end(C, n, i, redirs,   c, nx, lvl, q, qs, par, kind, SQ, DQ,
             if (c == DQ) { qs[lvl] = DQ; i++; continue }
             if (lvl > 0 && kind[lvl] == "P") {
                 if (c == "(") { par[lvl]++; i++; continue }
-                if (c == ")") { if (par[lvl] > 0) par[lvl]--; else lvl--; i++; continue }
+                if (c == ")") {
+                    if (par[lvl] > 0) par[lvl]--
+                    else if (--lvl == 0 && group) return i + 1
+                    i++
+                    continue
+                }
             }
             if (lvl > 0 && kind[lvl] == "C") {
                 if (c == "{") { par[lvl]++; i++; continue }
@@ -2925,7 +2935,7 @@ function shell_word_end(C, n, i, redirs,   c, nx, lvl, q, qs, par, kind, SQ, DQ,
         }
         i++
     }
-    return i <= n ? i : n + 1
+    return group ? 0 : (i <= n ? i : n + 1)
 }
 # A complete preceding command can contain quoted arguments, escaped bytes,
 # and a simple $(command args). Match the whole segment so a partial escape,
@@ -2941,8 +2951,8 @@ function cwd_word_list_re(   literal, variable, expansion, quoted) {
 }
 # Return the segment with quoted words, escaped bytes and complete literal
 # parameter expansions replaced by word characters. A newline signals uncertain
-# syntax, or a live braced expansion matching the optional caller-supplied regex.
-function cwd_boundary_text(s, parameter_re,   C, n, i, c, nextc, q, sq, start, run) {
+# syntax or a live expansion matching one of the optional effect patterns.
+function cwd_boundary_text(s, parameter_re, arithmetic_re,   C, n, i, c, nextc, q, sq, start, run, opening, end) {
     sq = sprintf("%c", 39)
     n = split(s, C, "")
     run = 1
@@ -2952,6 +2962,19 @@ function cwd_boundary_text(s, parameter_re,   C, n, i, c, nextc, q, sq, start, r
         nextc = C[i + 1]
         if (q && c == q) { q = ""; run = i + 1; continue }
         if (q == sq) continue
+        if (arithmetic_re != "" && ((c == "$" && nextc == "(" && C[i + 2] == "(") ||
+                                    (!q && c == "(" && nextc == "("))) {
+            opening = i + (c == "$")
+            end = shell_word_end(C, n, opening, 0, 1)
+            if (!end || substr(s, opening + 2, end - opening - 4) ~ arithmetic_re) return "\n"
+            if (!q) {
+                ob_run(s, C, run, i)
+                ob_lit("w")
+                run = end
+            }
+            i = end - 1
+            continue
+        }
         if (c == "`" || (c == "$" && nextc == "(")) return "\n"
         if (!q && (c == "#" || (c == "$" && nextc == sq) ||
                    ((c == "<" || c == ">") && nextc == "(") ||
@@ -14107,31 +14130,37 @@ function write_path_may_skip(   depth, scope) {
     return 0
 }
 # Only an absolute HOME and an empty CDPATH establish a lookup destination.
-function write_path_assignment(word,   name, rhs) {
+function write_path_assignment(word, literal,   name, rhs) {
     path_assignment_value = UNK
     if (word !~ /^(HOME|CDPATH)(=|\+=|\[)/) return ""
     name = word
     sub(/[=+\[].*$/, "", name)
     if (substr(word, length(name) + 1, 1) != "=") return name
     rhs = substr(word, length(name) + 2)
-    if (rhs ~ /^~/) return name
-    rhs = cmdword_static(rhs)
-    if (!CMDW_UNKNOWN && (name == "HOME" ? rhs ~ /^\// : rhs == "")) path_assignment_value = rhs
+    if (!literal) {
+        if (rhs ~ /^~/) return name
+        rhs = cmdword_static(rhs)
+        if (CMDW_UNKNOWN) return name
+    }
+    if (name == "HOME" ? rhs ~ /^\// : rhs == "") path_assignment_value = rhs
     return name
 }
 # Check the candidate word in its own quote context. An unrelated argument
 # can contain nested shell syntax without making the candidate executable.
-function write_expansion_may_assign(text,   chars, size, pos, end, word, arithmetic, syntax) {
-    arithmetic = index(text, "((") && text ~ /(^|[^[:alnum:]_])(HOME|CDPATH)([^[:alnum:]_]|$)/
-    if (!arithmetic && text !~ /\$\{(HOME|CDPATH):?=/) return 0
+function write_expansion_may_assign(text,   chars, size, pos, end, word, arithmetic_re, parameter_re) {
+    arithmetic_re = "(^|[^[:alnum:]_])(HOME|CDPATH)([^[:alnum:]_]|$)"
+    parameter_re = "\\$\\{(HOME|CDPATH):?="
+    if (text !~ parameter_re && !(index(text, "((") && text ~ arithmetic_re)) return 0
     size = split(text, chars, "")
     for (pos = 1; pos <= size; pos = end) {
         while (chars[pos] ~ /^[ \t]$/) pos++
-        end = shell_word_end(chars, size, pos, 0)
+        if (chars[pos] == "(" && chars[pos + 1] == "(") {
+            end = shell_word_end(chars, size, pos, 0, 1)
+            if (!end) return 1
+        } else end = shell_word_end(chars, size, pos, 0)
         word = substr(text, pos, end - pos)
-        if (word !~ /\$\{(HOME|CDPATH):?=/ && !(arithmetic && index(word, "(("))) continue
-        syntax = cwd_boundary_text(word, "^\\$\\{(HOME|CDPATH):?=")
-        if (syntax == "\n" || syntax ~ /\(\(/) return 1
+        if (word !~ parameter_re && !(index(word, "((") && word ~ arithmetic_re)) continue
+        if (cwd_boundary_text(word, "^" parameter_re, arithmetic_re) == "\n") return 1
     }
     return 0
 }
@@ -14191,7 +14220,7 @@ function printf_path_target(words, arg, count,   option, target, format) {
     }
     return (target in write_path_value) ? target : ""
 }
-function track_write_path_builtin(verb, words, count, arg, conditional,   word, name, attrs, clear, options, value, nameref) {
+function track_write_path_builtin(verb, words, count, arg, conditional,   word, name, attrs, clear, options, value, nameref, scalar, unknown) {
     if (verb == "printf") {
         note_path_value_change(printf_path_target(words, arg, count))
         return
@@ -14199,11 +14228,20 @@ function track_write_path_builtin(verb, words, count, arg, conditional,   word, 
     options = 1
     clear = verb == "unset"
     attrs = verb ~ /^(readonly|declare|typeset|local)$/
+    scalar = verb == "export" || verb == "readonly"
     for (; arg <= count; arg++) {
         word = cmdword_static(words[arg])
+        unknown = CMDW_UNKNOWN
         if (options && word == "--") { options = 0; continue }
-        if (options && word ~ /^-[A-Za-z]+$/) {
-            if ((clear && word ~ /f/) || ((attrs || verb == "export") && word ~ /[fp]/)) return
+        if (options && word ~ /^-./ && (scalar || word ~ /^-[A-Za-z]+$/)) {
+            # export and readonly accept -p with operands. The typed
+            # declarations use it to print existing bindings instead.
+            if (verb == "export" && word !~ /^-[np]+$/) return
+            if (verb == "readonly") {
+                if (word !~ /^-[aAp]+$/) return
+                if (word ~ /[aA]/) scalar = 0
+            } else if (attrs && word ~ /[fFp]/) return
+            if (clear && word ~ /f/) return
             if (clear && word !~ /^-v+$/) clear = 0
             if (attrs && word ~ /n/) nameref = 1
             continue
@@ -14216,21 +14254,22 @@ function track_write_path_builtin(verb, words, count, arg, conditional,   word, 
             write_path_attrs[name] = 1
             set_write_path(name, UNK, conditional)
         }
-        name = write_path_assignment(words[arg])
-        if (name == "" && match(word, /^(HOME|CDPATH)($|\[|=)/)) {
+        name = unknown ? write_path_assignment(words[arg]) : write_path_assignment(word, 1)
+        if (name == "" && (word in write_path_value)) {
             name = word
-            sub(/[\[=].*$/, "", name)
             path_assignment_value = UNK
         }
         if (name == "") {
-            if (CMDW_UNKNOWN) forget_write_paths()
+            if (unknown) forget_write_paths()
             continue
         }
-        if (verb == "export" && word == name) continue
+        # A name-only scalar declaration changes attributes, not its value.
+        if (!scalar || word != name) {
+            value = scalar ? path_assignment_value : UNK
+            if (clear && word == name && name == "CDPATH") value = ""
+            set_write_path(name, value, conditional)
+        }
         if (attrs) write_path_attrs[name] = 1
-        value = verb == "export" ? path_assignment_value : UNK
-        if (clear && word == name && name == "CDPATH") value = ""
-        set_write_path(name, value, conditional)
     }
 }
 # A prefix of ordinary literal assignments proves the value without running
@@ -15345,12 +15384,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 sub(/[ \t]+$/, "", assignword)
                 record_assign(assignword)
             }
-            # A segment that was NOTHING but assignments writes nothing.
-            # Anything left over keeps flowing into the command scan below
-            # (a redirection is honoured even on a declaration statement —
-            # `export FOO > f` really does truncate `f`), so consuming an
-            # assignment can never make a real write idiom disappear.
-            if (seg == "") continue
+            # A declaration consisting only of assignments still needs to
+            # reach the command scan with its original operands. Anything
+            # left over can also open a redirection in the incoming cwd.
+            if (seg == "" && declaration == "") continue
 
             # wsegs[i]/gsegs[i] are byte-for-byte identical in LENGTH to the
             # unstripped segs[i] (masking only ever substitutes one byte for
@@ -15399,7 +15436,6 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             redirect_cwd = glued ? entry_cwd[glued] : curcwd
             cwi = cmd_word_index(glued)
             m = split(wseg, toks, /[ \t]+/)
-            if (m < 1) continue
             for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
             mm = split(mseg, mtoks, /[ \t]+/)
             # A declaration keyword was stripped above (`export >/dev/null
@@ -15416,6 +15452,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             stack_builtin = ""
             if (!contseg[i] && !testseg[i] && !sudo_stripped && (command_word != "" || declaration != ""))
                 stack_builtin = record_write_command(command_word, declaration)
+            if (m < 1) continue
             if (stack_builtin != "" || cdk == "cd") emit_redirs(redirect_cwd)
             if (stack_builtin != "") {
                 # Record possible mutations even in a function definition:

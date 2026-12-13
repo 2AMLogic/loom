@@ -4551,6 +4551,14 @@ assert_allow_env "write-confinement (#16995): an absolute variable operand bypas
     'CDPATH=lookup' "dir=\"$WT_LINKED_DIR/src\"; command pushd \$dir; mkdir -p ." "$WT_REPO_LINKED"
 assert_allow_env "write-confinement (#16995): an empty assignment clears inherited CDPATH" \
     'CDPATH=lookup' 'CDPATH=""; command pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): export with only an assignment clears inherited CDPATH" \
+    'CDPATH=lookup' 'export CDPATH=; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): export -p with an assignment still clears CDPATH" \
+    'CDPATH=lookup' 'export -p CDPATH=; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): wrapped export -p can clear CDPATH with a quoted operand" \
+    'CDPATH=lookup' 'builtin export -p "CDPATH="; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): readonly -p can clear and lock CDPATH in one declaration" \
+    'CDPATH=lookup' 'command readonly -p CDPATH=; pushd src; mkdir -p .' "$WT_LINKED_DIR"
 assert_allow_env "write-confinement (#16995): unset clears inherited CDPATH" \
     'CDPATH=lookup' 'builtin unset -v -- "CDPATH"; pushd src; mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): printing CDPATH leaves it alone" \
@@ -4625,6 +4633,10 @@ assert_allow "write-confinement (#16995): a later definite assignment reestablis
 
 assert_allow_env "write-confinement (#16995): pwd preserves the quoted HOME directory round trip" \
     "HOME=$WT_LINKED_DIR/src" 'pwd; pushd "$HOME" && popd && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): readonly preserves the current HOME" \
+    "HOME=$WT_LINKED_DIR/src" 'readonly HOME; pushd "$HOME" && popd && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): wrapped readonly accepts the listing flag with an operand" \
+    "HOME=$WT_LINKED_DIR/src" 'builtin readonly -p HOME; pushd ~ && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow_env "write-confinement (#16995): a quoted braced HOME with a suffix survives a changed IFS" \
     "HOME=$WT_LINKED_DIR" 'IFS=/; pwd; pushd "${HOME}/src" && mkdir -p .' "$WT_LINKED_DIR"
 assert_deny_env "write-confinement (#16995): unquoted HOME still requires proven field splitting" \
@@ -4636,6 +4648,10 @@ assert_allow_env "write-confinement (#16995): an escaped dollar beside a live ex
     "HOME=$WT_LINKED_DIR/src" 'printf "%s" "$PWD\${CDPATH:=unused}"; pushd ~ && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow_env "write-confinement (#16995): quoted arithmetic syntax is literal output" \
     "HOME=$WT_LINKED_DIR/src" "printf '%s' '((HOME=1))'; pushd ~ && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): a label next to arithmetic does not change HOME" \
+    "HOME=$WT_LINKED_DIR/src" 'printf "%s %s" HOME "$((2+3))"; pushd "$HOME" && popd && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): arithmetic with grouping does not include adjacent word text" \
+    "HOME=$WT_LINKED_DIR/src" 'printf "%s" "HOME:$(((2 + 3) * 4))"; pushd ~ && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow_env "write-confinement (#16995): a substitution in another word leaves quoted syntax literal" \
     "HOME=$WT_LINKED_DIR/src" "printf '%s' '\${HOME:=unused}' \"\$(pwd)\"; pushd ~ && mkdir -p ." "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): a double-quoted assigning expansion can set CDPATH" \
