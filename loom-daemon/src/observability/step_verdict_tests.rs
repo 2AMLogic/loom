@@ -1791,7 +1791,7 @@ fn codex_and_claude_wrapped_champion_merge_outcomes_reach_span_and_verdict() {
                 id,
                 item,
                 &format!(
-                    "`CHAMPION-STEP mode=pr item={item} outcSummary for PR #{item}.\n\n`{line}`\nome=held`"
+                    "Summary for PR #{item}.\n\n`{line}`\n[2026-12-13T07:01:00Z] spawn-codex: session finished"
                 ),
             )
         }),
@@ -1887,6 +1887,88 @@ fn codex_and_claude_wrapped_champion_merge_outcomes_reach_span_and_verdict() {
         assert!(!span_attrs.contains_key("loom.step.outcome.gate"), "{case_name}");
         assert_eq!(class_reason(&rec), ("failed", "unclassified"), "{case_name}");
         assert_eq!(rec.detail.as_deref(), Some("no_step_line"), "{case_name}");
+    }
+}
+
+fn codex_agent_message(text: &str) -> String {
+    serde_json::json!({
+        "type": "item.completed",
+        "item": {"id": "item_1", "type": "agent_message", "text": text}
+    })
+    .to_string()
+}
+
+#[test]
+fn champion_ignores_quoted_outcomes_and_keeps_terminal_line_diagnostics() {
+    const ITEM: u32 = 7;
+    const SWEEP: &str = "step-champion_merge-7-1797148285";
+    const OLD_LINE: &str = "CHAMPION-STEP mode=pr item=7 outcome=held";
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let no_writes = journal(vec![]);
+    let release = journal(vec![JournalEntry::Released {
+        at: t(3),
+        number: ITEM,
+        outcome: "skipped".into(),
+        reason: Some("ci_pending".into()),
+    }]);
+    let prose = format!("Previous run reported `{OLD_LINE}`. This run stopped.");
+    let quoted = format!("Previous run reported:\n> {OLD_LINE}\n\nThis run stopped.");
+    let missing = format!("{OLD_LINE}\n\nCHAMPION-STEP mode=pr item=7");
+    let unknown = format!("{OLD_LINE}\n\nCHAMPION-STEP mode=pr item=7 outcome=bogus");
+    for (reply, diagnostic) in [
+        (prose, "no_step_line"),
+        (quoted, "no_step_line"),
+        (format!("{OLD_LINE}\n\nThis run stopped."), "no_step_line"),
+        (missing, "missing_outcome"),
+        (unknown, "unknown_outcome:bogus"),
+    ] {
+        for output in [reply.clone(), codex_agent_message(&reply)] {
+            std::fs::write(&log, codex_champion_reply_log(SWEEP, ITEM, &output)).unwrap();
+            let (span, record) =
+                champion_span_and_verdict(&log, SWEEP, ITEM, "codex", Some(&no_writes));
+            assert_eq!(span["loom.step.outcome.class"], "none", "{output}");
+            assert_eq!(class_reason(&record), ("failed", "unclassified"), "{output}");
+            assert_eq!(record.detail.as_deref(), Some(diagnostic), "{output}");
+            assert_eq!(record.step.ledger_class.as_deref(), Some("failed"), "{output}");
+            assert_eq!(record.step.ledger_reason.as_deref(), Some("unclassified"), "{output}");
+
+            let (_, record) = champion_span_and_verdict(&log, SWEEP, ITEM, "codex", Some(&release));
+            if diagnostic == "no_step_line" {
+                assert_eq!(class_reason(&record), ("noop", "ci_pending"), "{output}");
+                assert_eq!(record.detail.as_deref(), Some("ci_pending"), "{output}");
+            } else {
+                assert_eq!(class_reason(&record), ("failed", "unclassified"), "{output}");
+                assert_eq!(record.detail.as_deref(), Some(diagnostic), "{output}");
+            }
+        }
+    }
+}
+
+#[test]
+fn champion_tab_separated_fields_survive_json_framing() {
+    const ITEM: u32 = 7;
+    const SWEEP: &str = "step-champion_merge-7-1797148285";
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let reply = "Done.\n\nCHAMPION-STEP\tmode=pr\titem=7\toutcome=held";
+    let with_json = format!(
+        "{}\n{}",
+        codex_agent_message(reply),
+        r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#
+    );
+    let long_reply = format!("{}\n\n{reply}", "Summary. ".repeat(MAX_LOG_TAIL / 8));
+    let with_long_json = codex_agent_message(&long_reply);
+    let journal = journal(vec![]);
+    for output in [reply, &with_json, &with_long_json] {
+        std::fs::write(&log, codex_champion_reply_log(SWEEP, ITEM, output)).unwrap();
+        let (span, record) = champion_span_and_verdict(&log, SWEEP, ITEM, "codex", Some(&journal));
+        assert_eq!(span["loom.step.outcome.class"], "noop", "{output}");
+        assert_eq!(span["loom.step.outcome.reason"], "held", "{output}");
+        assert_eq!(class_reason(&record), ("noop", "held"), "{output}");
+        assert_eq!(record.detail, None, "{output}");
+        assert_eq!(record.step.ledger_class.as_deref(), Some("noop"), "{output}");
+        assert_eq!(record.step.ledger_reason.as_deref(), Some("held"), "{output}");
     }
 }
 

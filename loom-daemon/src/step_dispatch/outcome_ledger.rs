@@ -450,10 +450,9 @@ pub fn token_value(token: &str) -> &str {
 /// `output` that names this role and target. A line for another role, mode or
 /// target, an unknown class or Champion word, is not this step's. A
 /// `LOOM_STEP_OUTCOME` line without `reason=` reads as [`UNCLASSIFIED`].
-/// The prefix may sit anywhere in the line — a runtime that wraps the
-/// session's output in a JSON text event glues it there (#14168) — and the
-/// role / mode / target / class checks still decide whether a match is this
-/// step's.
+/// For `LOOM_STEP_OUTCOME`, the prefix may sit anywhere in the line to
+/// support JSON text events (#14168). Champion instead reads the terminal
+/// line of the assistant's reply and checks its mode and target.
 ///
 /// Advisory only: [`classify`] decides with the forge post-state.
 #[must_use]
@@ -481,51 +480,103 @@ pub fn parse_outcome_line(output: &str, step: StepRole, target: u32) -> Option<S
     })
 }
 
-fn truncate_json_line(raw: &str) -> &str {
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => match bytes.get(i + 1) {
-                Some(b'n' | b'r') => return &raw[..i],
-                Some(b'\\' | b'"') => i += 2,
-                _ => i += 1,
-            },
-            b'"' => return &raw[..i],
-            _ => i += 1,
+fn assistant_text(event: &serde_json::Value) -> Option<&str> {
+    match event.get("type").and_then(serde_json::Value::as_str) {
+        Some("item.completed") if event["item"]["type"] == "agent_message" => {
+            event["item"]["text"].as_str()
         }
+        Some("assistant") => event["message"]["content"]
+            .as_array()?
+            .iter()
+            .rev()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .find(|text| !text.trim().is_empty()),
+        Some("text") | None => event["text"].as_str(),
+        _ => None,
     }
-    raw
 }
 
-fn champion_segments(line: &str) -> impl Iterator<Item = BTreeMap<&str, &str>> + '_ {
-    let mut end = line.len();
-    line.rmatch_indices(CHAMPION_LINE_PREFIX)
-        .filter_map(move |(at, _)| {
-            let raw = &line[at + CHAMPION_LINE_PREFIX.len()..end];
-            end = at;
-            if !raw.starts_with(char::is_whitespace) {
-                return None;
+/// The last nonblank line of the reply. Only launcher trailers and non-reply
+/// JSON events can follow it. A later line of prose ends the search even if
+/// an earlier line would have parsed as an outcome.
+fn champion_terminal_line(output: &str) -> Option<std::borrow::Cow<'_, str>> {
+    use crate::role_runner::ratification_lane::is_wrapper_line;
+    use std::borrow::Cow;
+
+    let mut lines = output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .peekable();
+    while let Some(line) = lines.next() {
+        // Codex prints a token count on the line following "tokens used".
+        if lines.peek() == Some(&"tokens used")
+            && line.starts_with(|c: char| c.is_ascii_digit())
+            && line.bytes().all(|b| b.is_ascii_digit() || b == b',')
+        {
+            lines.next();
+            continue;
+        }
+        if !line.starts_with('{') {
+            if is_wrapper_line(line) {
+                continue;
             }
-            Some(fields(truncate_json_line(raw)))
-        })
+            return Some(Cow::Borrowed(line));
+        }
+        let event: serde_json::Value = serde_json::from_str(line).ok()?;
+        if let Some(text) = assistant_text(&event) {
+            return text
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(|line| Cow::Owned(line.to_owned()));
+        }
+        // A plain reply can end with a JSON object of its own. Only typed
+        // stream events are skipped as metadata.
+        event.get("type")?.as_str()?;
+    }
+    None
 }
 
-pub(crate) fn champion_line_fields(
-    output: &str,
-    on_pr: bool,
-    target: u32,
-) -> impl Iterator<Item = BTreeMap<&str, &str>> {
+pub(crate) struct ChampionStatus {
+    /// Empty when the terminal line identifies the step but omits its outcome.
+    pub(crate) outcome: String,
+    pub(crate) reason: Option<String>,
+    head: Option<String>,
+}
+
+/// Select the terminal status before interpreting its outcome. The semantic
+/// projector needs to distinguish an absent line from a missing outcome.
+pub(crate) fn champion_status(output: &str, on_pr: bool, target: u32) -> Option<ChampionStatus> {
+    let line = champion_terminal_line(output)?;
+    let line = match line.strip_prefix('`') {
+        Some(inner) => inner.strip_suffix('`')?,
+        None => &line,
+    };
+    let rest = line.strip_prefix(CHAMPION_LINE_PREFIX)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let f = fields(rest);
     let want_mode = if on_pr { "pr" } else { "issue" };
-    output.lines().rev().flat_map(move |line| {
-        champion_segments(line.trim()).filter(move |f| {
-            f.get("mode") == Some(&want_mode)
-                && f.get("item").and_then(|v| v.parse::<u32>().ok()) == Some(target)
-        })
+    if f.get("mode") != Some(&want_mode) || f.get("item")?.parse::<u32>().ok()? != target {
+        return None;
+    }
+    Some(ChampionStatus {
+        outcome: f.get("outcome").copied().unwrap_or_default().to_owned(),
+        reason: f.get("reason").map(|value| (*value).to_owned()),
+        head: f
+            .get("head")
+            .copied()
+            .filter(|sha| sha.len() == 40 && super::reeval_ladder::valid_sha(sha))
+            .map(str::to_owned),
     })
 }
 
-/// A Champion step's last `CHAMPION-STEP` line for `(target, step)`, as
+/// A Champion step's terminal `CHAMPION-STEP` line for `(target, step)`, as
 /// [`parse_outcome_line`] reads it, beside the raw `reason=` token the line
 /// named, if any (#16720). The token is unvalidated free text: a reader that
 /// records it bounds it first (`step_verdict::champion::stop_reason`).
@@ -534,29 +585,17 @@ pub fn parse_champion_line(
     output: &str,
     step: StepRole,
     target: u32,
-) -> Option<(StepOutcome, Option<&str>)> {
-    champion_line_fields(output, step.acts_on_pr(), target).find_map(|f| {
-        let reason = f.get("reason").copied();
-        champion_outcome(step.acts_on_pr(), f.get("outcome")?).map(|mut outcome| {
-            if step.acts_on_pr() && outcome.reason == "held" {
-                outcome.evaluated_head = f
-                    .get("head")
-                    .copied()
-                    .filter(|sha| sha.len() == 40 && super::reeval_ladder::valid_sha(sha))
-                    .map(str::to_owned);
-            }
-            // #16588: a stop that names the placement miss carries that
-            // typed token as its reason, so the ledger and the captain
-            // release read `broker_unavailable`, never a bare `skipped`
-            // that climbs the no-progress ladder.
-            let outcome = if is_no_write_stop(&outcome) && reason == Some(BROKER_UNAVAILABLE) {
-                StepOutcome::new(OutcomeClass::Noop, BROKER_UNAVAILABLE)
-            } else {
-                outcome
-            };
-            (outcome, reason)
-        })
-    })
+) -> Option<(StepOutcome, Option<String>)> {
+    let status = champion_status(output, step.acts_on_pr(), target)?;
+    let mut outcome = champion_outcome(step.acts_on_pr(), &status.outcome)?;
+    if step.acts_on_pr() && outcome.reason == "held" {
+        outcome.evaluated_head = status.head;
+    }
+    // #16588: preserve the typed placement miss for the ledger and captain.
+    if is_no_write_stop(&outcome) && status.reason.as_deref() == Some(BROKER_UNAVAILABLE) {
+        outcome = StepOutcome::new(OutcomeClass::Noop, BROKER_UNAVAILABLE);
+    }
+    Some((outcome, status.reason))
 }
 
 /// The post-state a classifier reads after the session exits

@@ -815,9 +815,9 @@ fn codex_held_settlement_records_forge_ladder_at_evaluated_head_and_preserves_pr
             ),
         ),
         (
-            "codex-json-agent-message",
+            "codex-json-tab-separated",
             format!(
-                "{header}{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"PR #{ITEM} remains held for human merge.\\n\\nCHAMPION-STEP mode=pr item={ITEM} outcome=held head={HEAD}\"}}}}\n"
+                "{header}{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"PR #{ITEM} remains held for human merge.\\n\\nCHAMPION-STEP\\tmode=pr\\titem={ITEM}\\toutcome=held\\thead={HEAD}\"}}}}\n"
             ),
         ),
     ];

@@ -3247,7 +3247,7 @@ projected reason, so `passVerdictQuery` still parses both):
 | `reason_set` | `champion_merge_v3`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v1` or `judge_v1` |
 | `loom.sweep_id` | the step's sweep id, to join a verdict to its session (#12715) |
 | `reason_detail` | the raw `reason=` token of a `skipped` / `requeued` step (body `detail`), bounded to token characters (#12715). For a Champion merge step projected `failed unclassified`, why its catch-all was reached instead (#17195): `no_step_line` (no `CHAMPION-STEP` line for the item and no released lease naming an outcome), `missing_outcome` (a line with no `outcome=`) or `unknown_outcome:<word>` (a word no row matches, the word in token characters) |
-| `ledger_class` / `ledger_reason` | record-only reconstruction from `outcome_ledger::classify` using the dispatch-local outcome line and a post-state inferred solely from the pick journal (never a forge read, never applied; see below). It can differ from `class` / `reason`: a red-CI rejection keeps `loom:pr`, so the reconstruction says `failed unclassified` where the projection says `refused ci_failing`. `failed / probe_failed` means the pick journal was absent, unread, or had no observable agent `gh` front writes — never that the settlement forge probe failed |
+| `ledger_class` / `ledger_reason` | record-only reconstruction from the dispatch-local outcome line and the pick journal. A red-CI rejection can keep `loom:pr` and reconstruct as `failed / unclassified` while the projected verdict is `refused / ci_failing`. `failed / probe_failed` indicates that the journal could not supply a post-state. |
 | `criterion` (+ `reason_key` in the body) | the raw `champion:reject:<criterion>:<reason_key>` tokens |
 | `first_refused_at` | when this refusal identity was first seen on this head |
 | `proposal_label`, `body_hash` | promotion rows: which proposal label, and the `proposal-verdict:body-<hash>` |
@@ -3259,14 +3259,15 @@ projected reason, so `passVerdictQuery` still parses both):
 `pass.verdict`'s `ledger_class` and `ledger_reason` are computed record-only at
 journal drain time (`observability/step_verdict.rs` `records_for`) by calling
 pure `outcome_ledger::parse_outcome_line` and `outcome_ledger::classify` with a
-post-state derived solely from the run's pick journal (`moved` = any non-marker
-journal event on the item, `closed=false`, `claim_held=false`,
-`noop_marker=false`; `None` when the pick journal is missing, unread, or had no
-observable agent `gh` front writes). They never query the forge, never apply a
-cooldown or forge ladder, and cannot show which ledger effect ran. With a
-missing or unobservable pick journal, `classify` produces `failed / probe_failed`
-for every non-stop outcome (while no-write stops — `skipped`, `requeued`,
-`broker_unavailable` — keep their `noop` class without a post-state).
+post-state derived solely from the run's pick journal. A readable journal
+supplies a post-state when `front_expected=true` or a journaled action shows
+that the agent's `gh` front observed writes. The post-state sets `moved` for a
+non-marker event on the item, with `closed`, `claim_held` and `noop_marker` all
+false. An empty readable journal with `front_expected=true` supplies an
+unchanged post-state. An absent, unreadable or unobservable journal supplies
+no post-state, so `classify` produces `failed / probe_failed` except for
+no-write stops (`skipped`, `requeued`, `broker_unavailable`), which keep their
+`noop` class. These fields describe the reconstruction alone.
 
 Live control paths use separate evidence:
 
@@ -3286,18 +3287,14 @@ Live control paths use separate evidence:
   writing a head-pinned `<!-- loom:reeval ... head=<sha> -->` rung for a
   Champion `held` outcome, or a local failure cooldown on an actual failure).
 
-To distinguish a **missing pick-journal observation** from an **actual
-settlement probe failure**: a `pass.verdict` row with `ledger_class=failed` and
-`ledger_reason=probe_failed` always reflects only the missing or unobservable
-pick journal in the record-only reconstruction. A genuine settlement probe
-failure occurs only when both the claim release's noted post-state and
-`step_end::settle`'s fresh forge REST read fail (`resolve_post` returns `None`),
-which is recorded in the daemon settlement log
+To identify a settlement probe failure, look at the settlement log or the
+terminal `step.item.<N>.ended` bus event. When the claim release supplies no
+post-state and the fresh forge REST read is unavailable, `resolve_post`
+returns `None`. A step that requires that post-state settles as
+`failed / probe_failed`. The daemon settlement log records
 (`work_finder: <role> step on #<N> (<sweep_id>) classified failed probe_failed`),
-published on the terminal `step.item.<N>.ended` bus event
-(`outcome.class=failed`, `outcome.reason=probe_failed`), and reflected by the
-absence of a forge ladder write (and presence of a local failure window on fast
-runs).
+and the bus event carries top-level `class=failed` and
+`reason=probe_failed`. A fast settlement failure arms a local failure window.
 
 **Champion merge gate (`champion_merge_v3`, `step=champion_pr`).**
 `merged` is `verdict`. `refused` carries `ci_failing`, `conflict`, `label`,
@@ -3313,11 +3310,10 @@ ledgered `failed`, even with no readable journal. `failed` carries
 which case it is: `no_step_line`, `missing_outcome` or `unknown_outcome:<word>`
 (#17195). A rejection whose duplicate comment the guard
 suppressed keeps the stored identity's reason and `first_refused_at`.
-Both the span close and `pass.verdict` scan the step's own dispatch section
-with the shared framing-tolerant `CHAMPION-STEP` parser
-(`outcome_ledger::champion_line_fields`, #17410), so bare, backticked, and
-JSON-framed terminal outcomes reach both records and never produce
-`no_step_line`.
+The span close and `pass.verdict` use `outcome_ledger::champion_status`
+(#17410) to read the terminal `CHAMPION-STEP` line in the step's own dispatch
+section. It handles bare, backticked and JSON-framed replies. The terminal
+line alone supplies the outcome fields.
 
 **Joining `loom.sweep` and `pass.verdict` for Champion merge steps (#17410).**
 Join by repository and sweep id (`loom.repo` and `loom.sweep_id` on both

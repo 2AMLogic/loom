@@ -149,6 +149,17 @@ fn wrapped_champion_lines_extract_last_occurrence_and_head_without_prose_bleed()
     assert_eq!(reason, None);
 }
 
+#[test]
+fn champion_reads_the_last_json_reply_and_ignores_tool_output() {
+    let earlier = r#"{"type":"item.completed","item":{"type":"agent_message","text":"CHAMPION-STEP mode=pr item=7 outcome=held"}}"#;
+    let tool = r#"{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"CHAMPION-STEP mode=pr item=7 outcome=merged"}}"#;
+    let final_reply =
+        r#"{"type":"item.completed","item":{"type":"agent_message","text":"This run stopped."}}"#;
+    let output = format!("{earlier}\n{tool}\n{final_reply}\n");
+    assert_eq!(parse_champion_line(&output, StepRole::ChampionMerge, 7), None);
+    assert_eq!(parse_champion_line(tool, StepRole::ChampionMerge, 7), None);
+}
+
 // ---------------------------------------------------------- the post-state
 
 #[test]

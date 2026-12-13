@@ -845,7 +845,7 @@ pub fn normalize_verdict_token(raw: &str) -> String {
 /// end the extracted review and are never posted (#13762). Each shape is a
 /// boundary on its own, so any one of them ends the review where the others
 /// are missing; review prose that only mentions the words is none of them.
-fn is_wrapper_line(line: &str) -> bool {
+pub(crate) fn is_wrapper_line(line: &str) -> bool {
     let line = uncolored(line);
     let line = line.trim();
     if line == "tokens used"

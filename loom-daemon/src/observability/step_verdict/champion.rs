@@ -11,6 +11,7 @@
 //! such line, the typed outcome of the step's own released lease (#14639).
 
 use super::{projection, sanitize_detail, Event, Evidence, Projection, Projector, StoreOp};
+use crate::step_dispatch::outcome_ledger::champion_status;
 
 /// The merge gate's reason set.
 pub const MERGE_REASON_SET: &str = "champion_merge_v3";
@@ -121,39 +122,12 @@ fn step_name(is_pr: bool) -> &'static str {
     }
 }
 
-fn is_known_outcome(is_pr: bool, outcome: &str) -> bool {
-    if is_pr {
-        crate::step_dispatch::outcome_ledger::champion_outcome(true, outcome).is_some()
-    } else {
-        matches!(
-            outcome,
-            "promoted" | "revise" | "operator" | "closed" | "blocked" | "not-eligible" | "failed"
-        )
-    }
-}
-
-/// Outcome and optional reason from the same, last matching step line.
-fn step_words(text: &str, is_pr: bool, item: u32) -> Option<(&str, Option<&str>)> {
-    let mut fallback = None;
-    for f in crate::step_dispatch::outcome_ledger::champion_line_fields(text, is_pr, item) {
-        let outcome = f.get("outcome").copied().unwrap_or_default();
-        let reason = f.get("reason").copied();
-        if is_known_outcome(is_pr, outcome) {
-            return Some((outcome, reason));
-        }
-        if fallback.is_none() {
-            fallback = Some((outcome, reason));
-        }
-    }
-    fallback
-}
-
 fn outcome_word(text: &str, is_pr: bool, item: u32) -> Option<String> {
-    step_words(text, is_pr, item).map(|(outcome, _)| outcome.to_string())
+    Some(champion_status(text, is_pr, item)?.outcome)
 }
 
 fn reason_word(text: &str, is_pr: bool, item: u32) -> Option<String> {
-    step_words(text, is_pr, item)?.1.map(str::to_string)
+    champion_status(text, is_pr, item)?.reason
 }
 
 /// The merge-gate reason a stop names (`requeued` / `skipped`): a

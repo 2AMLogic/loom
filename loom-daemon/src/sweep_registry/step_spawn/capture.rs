@@ -475,7 +475,7 @@ pub(crate) fn section_outcome(
     }
     outcome_ledger::parse_champion_line(section, role, item).map(|(outcome, raw)| {
         let gate = matches!(outcome.reason.as_str(), "requeued" | "skipped")
-            .then(|| crate::observability::step_verdict::champion::stop_reason(raw));
+            .then(|| crate::observability::step_verdict::champion::stop_reason(raw.as_deref()));
         SectionOutcome { outcome, gate }
     })
 }

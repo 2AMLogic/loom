@@ -32,10 +32,11 @@
 //! two can disagree (a red-CI rejection is `refused ci_failing` here and
 //! `failed unclassified` to the ledger, which reads an unchanged item with a
 //! verdict line as a failure), and the record shows both. The journal-derived
-//! post-state marks `moved` on any non-marker write on the item; with no
-//! readable journal, or writes the agent `gh` front could not see, it is
-//! `None` (`failed probe_failed`), never a default. `closed` and `claim_held`
-//! are not observable from the journal and read `false`.
+//! post-state marks `moved` on any non-marker event on the item. A readable
+//! journal with `front_expected=true` can observe zero writes and supply an
+//! unchanged post-state. An absent, unreadable or unobservable journal
+//! supplies no post-state. `closed` and `claim_held` read `false` when the
+//! journal supplies a post-state.
 //!
 //! Live control paths do not consume these record-only fields:
 //! `sweep_registry::step_spawn::capture::end_step` reads the step's own
@@ -259,8 +260,9 @@ pub struct StagedStep {
 impl StagedStep {
     /// Read the step's own dispatch's section of its log — from its dispatch
     /// header to the next one or end of log (#14874) — its last
-    /// [`MAX_LOG_TAIL`] bytes. `None` when the log is unreadable or carries
-    /// no section of this sweep.
+    /// [`MAX_LOG_TAIL`] bytes, retaining the whole boundary line for
+    /// Champion so a JSON reply stays decodable. `None` when the log is
+    /// unreadable or carries no section of this sweep.
     #[must_use]
     pub fn read(self) -> StepSource {
         let log_text = std::fs::read(&self.log).ok().and_then(|bytes| {
@@ -272,6 +274,9 @@ impl StagedStep {
             let mut cut = section.len().saturating_sub(MAX_LOG_TAIL);
             while !section.is_char_boundary(cut) {
                 cut += 1;
+            }
+            if self.step.role_name() == "champion" {
+                cut = section[..cut].rfind('\n').map_or(0, |newline| newline + 1);
             }
             Some(section[cut..].to_string())
         });
