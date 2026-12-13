@@ -7,22 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-12T20:36:08Z (snapshot; compare against live labels)_
+_Generated: 2026-12-13T08:06:29Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#16929**: fix(guard): scope write-scan varmap across child-fed heredoc bodies *(held: champion merge-risk hold)*
-- **#16966**: fix(guard): track cd with options by its operand, not the word after cd *(held: champion merge-risk hold)*
-- **#16991**: fix(guard): reset mask_comment() quote state after a heredoc body *(held: champion merge-risk hold)*
-- **#16995**: fix: track non-literal pushd/popd spellings in the guard cwd tracker *(held: champion merge-risk hold)*
 - **#17003**: fix(guard): ignore pushd/popd words on quoted continuation lines *(held: champion merge-risk hold)*
-- **#17007**: fix(guard): scope write-scan assignments to the shell that keeps them *(held: champion merge-risk hold)*
-- **#17049**: fix(guard): restore pushd stack depth when a subshell group closes *(held: champion merge-risk hold)*
-- **#17082**: fix(guard): do not track a cd behind an escaped separator *(held: champion merge-risk hold)*
-- **#17163**: fix(guard): follow -C, pushd and redirects in primary-checkout guard *(held)*
-- **#17308**: fix(guard): read a pushd / popd behind a case label as conditional *(held)*
-- **#17379**: resync-pr-upstream-defects: classify proven .agents/hooks.json wiring as MANAGED *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -38,6 +28,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 `loom:important`; taken before unlabelled work.
 
 - **#10420**: loom-daemon on Linux: ~2.2 GB RSS baseline (Macs ~200 MB); ci_telemetry adds ~2.2 GB and its spans overflow the 2000-record export queue *(held)*
+- **#12320**: Cleanup once every worker reads the worklist: delete the per-call `forge_mirror` discovery path, `maxStalenessSecs` and `per_call`; docs and ADR-0024; direct backend preserved
 - **#12708**: Epic: loom-tools CLI for agents, shared Rust implementation with the daemon
 - **#14396**: loom-tools Phase 3b: forge write and merge commands — epic #12708 *(held)*
 - **#14398**: loom-tools Phase 3d: switch roles, skills and wrappers to loom-tools — epic #12708 *(held)*
@@ -56,7 +47,6 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge
 - **#17177**: Epic: rewrite the destructive-command guard in Rust with a real shell parser that fails closed (retire guard-destructive-generic.sh)
 - **#17273**: merge-pr: add audited --allow-missing-required <context> override for unreported/pending required checks *(held)*
-- **#17393**: docker/session: switch Codex CLI from npm @openai/codex to native standalone installer (chatgpt.com/codex/install.sh)
 
 ## Ready
 
@@ -76,15 +66,13 @@ _None._
 - **#16722**: Back off fleet PR steps when the last no-progress run saw the same inputs — open PR #16778 (held)
 - **#16734**: Builder failure spans: record exit code, model, failure category, artifact state and cost — open PR #16771 (held)
 - **#16738**: observability queue: every ack rewrites the whole journal file — heavy disk churn while the queue sits at capacity — open PR #16756 (held)
-- **#16890**: guard-destructive-generic.sh: an assignment inside a script-fed heredoc body reaches the outer write scan's variable map (worktree confinement) — open PR #16929 (held)
-- **#16910**: guard-destructive-generic.sh: a quote inside a heredoc body flips mask_comment()'s quote state, so a # in a later quoted argument is stripped as a comment and hides the rest of the line (worktree confinement) — open PR #16991 (held)
-- **#16923**: guard-destructive-generic.sh: assignments the outer shell does not keep (NAME=v cmd, subshell group, pipeline element, background job) resolve later $NAME write targets (worktree confinement) — open PR #17007 (held)
+- **#16890**: guard-destructive-generic.sh: an assignment inside a script-fed heredoc body reaches the outer write scan's variable map (worktree confinement) — open PR #16929 (approved)
+- **#16923**: guard-destructive-generic.sh: assignments the outer shell does not keep (NAME=v cmd, subshell group, pipeline element, background job) resolve later $NAME write targets (worktree confinement) — open PR #17007 (unlabeled)
 - **#16928**: guard-destructive-generic.sh: an escaped quote ends a quoted span early in mask_catastrophic_comment_lines(), so a '#'-led line after a continuation is masked although live (catastrophic tier) — open PR #17079 (held)
-- **#16940**: guard-destructive-generic.sh: a cd with options is not tracked by the cwd trackers (cd -P MAIN && echo hi > f allows) (worktree confinement) — open PR #16966 (held)
 - **#16941**: guard-destructive-generic.sh: a force op that is the first command of a substitution in assignment position, or follows a cd inside one, is never seen (X=$(git -C MAIN reset --hard HEAD) allows where the bare form asks) (force-op scope) — open PR #16977 (held)
-- **#16962**: guard-destructive-generic.sh: a pushd / popd that is not the literal bare word is not tracked by the write-confinement cwd tracker ("pushd" MAIN && echo hi > f allows) (worktree confinement) — open PR #16995 (held)
+- **#16962**: guard-destructive-generic.sh: a pushd / popd that is not the literal bare word is not tracked by the write-confinement cwd tracker ("pushd" MAIN && echo hi > f allows) (worktree confinement) — open PR #16995 (in review)
 - **#16964**: guard-destructive-generic.sh: a pushd / popd word on a quoted continuation line runs the write-confinement cwd tracker (worktree confinement) — open PR #17003 (held)
-- **#16989**: guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement) — open PR #17308 (held)
+- **#16989**: guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement) — open PR #17308 (approved)
 - **#17011**: guard-destructive-generic.sh: a cd / pushd in a pipeline element or a background job is tracked although it changes no cwd in the parent shell (cd /tmp | cat; echo hi > f allows) (worktree confinement) — open PR #17066 (held)
 - **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge — open PR #17051 (held)
 - **#17038**: guard-destructive-generic.sh: a pushd inside a subshell group stays on the tracked directory stack past its `)`, so a later popd restores the wrong directory (pushd /tmp/x; ( cd /tmp/x; pushd /tmp/x ); popd; echo hi > f allows from the main checkout) (worktree confinement) — open PR #17049 (held)
@@ -92,7 +80,7 @@ _None._
 - **#17058**: guard-destructive-generic.sh: mv without -t never judges a main-checkout SOURCE, so moving a protected file out of the main checkout removes it and allows (mv MAIN/g /tmp/f allows) (worktree confinement) — open PR #17075 (held)
 - **#17064**: guard-destructive-generic.sh: a cd behind an escaped separator (\;, \&, \|) is tracked although no cd runs (worktree confinement) — open PR #17082 (held)
 - **#17140**: guard-destructive-generic.sh: a backslash-escaped separator displaces the cp/mv/mkdir/tee destination after it (cp /tmp/a \; MAIN/oos/ allows a real write) (worktree confinement) — open PR #17148 (held)
-- **#17149**: guard-destructive-generic.sh: the primary-checkout mutation guard still allows a commit into the primary checkout through git -C "$DIR", a cd behind a redirection, pushd, and a launcher operand it cannot place (found while building #17094) — open PR #17163 (held)
+- **#17149**: guard-destructive-generic.sh: the primary-checkout mutation guard still allows a commit into the primary checkout through git -C "$DIR", a cd behind a redirection, pushd, and a launcher operand it cannot place (found while building #17094) — open PR #17163 (approved)
 - **#17157**: Resync waiver: .claude/settings.json proof cannot pass in any repo that pins a hook — open PR #17200 (held)
 - **#17279**: wait-checks: a newer zero-job startup_failure run pins a head RED forever (vanished-run fold vs. created_at supersession) — open PR #17292 (held)
 
@@ -104,8 +92,10 @@ Issues currently being built (`loom:building`).
 - **#16591**: Attribute and fix sustained anonymous memory growth in the Linux daemon
 - **#16600**: Increase the local Z.ai key cooldown after consecutive transient refusals
 - **#17303**: guard-destructive-generic.sh: a pushd / popd in a `case` arm is not tracked by the write-confinement cwd tracker (case a in a) pushd MAIN >/dev/null; echo x > rel.txt;; esac allows) (worktree confinement)
-- **#17377**: resync-pr-upstream-defects: resync_pr_scope reads the installer's own .agents/hooks.json registration as OFF_SURFACE, so a faithful v0.20.125 resync PR fails condition 2
-- **#17393**: docker/session: switch Codex CLI from npm @openai/codex to native standalone installer (chatgpt.com/codex/install.sh)
+- **#17399**: Support Codex Builder/Judge admission and managed hooks in restricted process-mode stages
+- **#17404**: Export root filesystem capacity separately from worktree capacity in host telemetry
+- **#17410**: Champion merge steps: pass.verdict says failed/no_step_line and the ledger says probe_failed while the span has merged or held
+- **#17411**: Claude step exits 0 with no outcome when /loom:<role> does not resolve; nothing reports that the role never ran
 
 ## PRs Awaiting Review
 
@@ -113,25 +103,19 @@ PRs waiting on Judge (`loom:review-requested`).
 
 - **#14612**: fix: launch eager reclaim detached so it cannot hold back a work-finder tick *(held)*
 - **#16695**: fix: back off transient Z.ai refusals per pool key *(held)*
+- **#16995**: fix: track non-literal pushd/popd spellings in the guard cwd tracker
 - **#17148**: fix(guard): judge write operands behind an escaped separator *(held)*
-- **#17394**: feat(docker/session): switch Codex CLI to native standalone installer (#17393)
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#16929**: fix(guard): scope write-scan varmap across child-fed heredoc bodies — closes #16890 *(held: champion merge-risk hold)*
-- **#16966**: fix(guard): track cd with options by its operand, not the word after cd — closes #16940 *(held: champion merge-risk hold)*
-- **#16991**: fix(guard): reset mask_comment() quote state after a heredoc body — closes #16910 *(held: champion merge-risk hold)*
-- **#16995**: fix: track non-literal pushd/popd spellings in the guard cwd tracker — closes #16962 *(held: champion merge-risk hold)*
+- **#16929**: fix(guard): scope write-scan varmap across child-fed heredoc bodies — closes #16890
 - **#17003**: fix(guard): ignore pushd/popd words on quoted continuation lines — closes #16964 *(held: champion merge-risk hold)*
-- **#17007**: fix(guard): scope write-scan assignments to the shell that keeps them — closes #16923 *(held: champion merge-risk hold)*
-- **#17049**: fix(guard): restore pushd stack depth when a subshell group closes — closes #17038 *(held: champion merge-risk hold)*
-- **#17082**: fix(guard): do not track a cd behind an escaped separator — closes #17064 *(held: champion merge-risk hold)*
-- **#17097**: fix(guard): track cd with options in the primary-checkout guard
-- **#17163**: fix(guard): follow -C, pushd and redirects in primary-checkout guard *(held)*
-- **#17308**: fix(guard): read a pushd / popd behind a case label as conditional *(held)*
-- **#17379**: resync-pr-upstream-defects: classify proven .agents/hooks.json wiring as MANAGED — closes #17377 *(held: champion merge-risk hold)*
+- **#17097**: fix(guard): track cd with options in the primary-checkout guard — closes #17056
+- **#17163**: fix(guard): follow -C, pushd and redirects in primary-checkout guard
+- **#17308**: fix(guard): read a pushd / popd behind a case label as conditional
+- **#17406**: Check second-runtime proof before a targeted Judge skips an approved PR
 
 ## Proposed
 
@@ -215,12 +199,10 @@ Issues carrying `loom:curated`.
 - **#16891**: guard-destructive-generic.sh: an interpreter-fed heredoc behind an assignment prefix is masked as inert data, so a write inside it is never scanned (worktree confinement) *(curated)* *(held)*
 - **#16901**: guard-destructive-generic.sh: a heredoc/herestring token with a glued output operator displaces the cp/mv destination (worktree confinement) *(curated)* *(held)*
 - **#16909**: guard-destructive-generic.sh: a # line glued on by a backslash-newline continuation is masked as a whole-line comment for the catastrophic tier, so a live command on it is not blocked *(curated)* *(held)*
-- **#16910**: guard-destructive-generic.sh: a quote inside a heredoc body flips mask_comment()'s quote state, so a # in a later quoted argument is stripped as a comment and hides the rest of the line (worktree confinement) *(curated)*
 - **#16913**: guard-destructive-generic.sh: command-word write idioms as the first command of a process substitution body are not seen as writes (echo <(cp ... <main>/f) allows) (worktree confinement) *(curated)* *(held)*
 - **#16918**: guard-destructive-generic.sh: a trailing unquoted $( ... ) or backtick substitution that expands to nothing hides the cp/mv destination (cp /tmp/a MAIN/f $( true ) allows) (worktree confinement) *(curated)* *(held)*
 - **#16923**: guard-destructive-generic.sh: assignments the outer shell does not keep (NAME=v cmd, subshell group, pipeline element, background job) resolve later $NAME write targets (worktree confinement) *(curated)*
 - **#16928**: guard-destructive-generic.sh: an escaped quote ends a quoted span early in mask_catastrophic_comment_lines(), so a '#'-led line after a continuation is masked although live (catastrophic tier) *(curated)*
-- **#16940**: guard-destructive-generic.sh: a cd with options is not tracked by the cwd trackers (cd -P MAIN && echo hi > f allows) (worktree confinement) *(curated)*
 - **#16941**: guard-destructive-generic.sh: a force op that is the first command of a substitution in assignment position, or follows a cd inside one, is never seen (X=$(git -C MAIN reset --hard HEAD) allows where the bare form asks) (force-op scope) *(curated)*
 - **#16943**: guard-destructive-generic.sh: a redirection on a popd segment is never judged as a write (popd > MAIN/f allows) (worktree confinement) *(curated)* *(held)*
 - **#16952**: guard-destructive-generic.sh: a bare operator glued to an attached redirect token displaces the cp/mv destination (worktree confinement) *(curated)* *(held)*
@@ -265,8 +247,10 @@ Issues carrying `loom:curated`.
 - **#17302**: guard-destructive-generic.sh: a cd behind eval is not tracked by the cwd trackers (eval cd && echo hi > f allows, eval cd ~ too) (worktree confinement) *(curated)* *(held)*
 - **#17303**: guard-destructive-generic.sh: a pushd / popd in a `case` arm is not tracked by the write-confinement cwd tracker (case a in a) pushd MAIN >/dev/null; echo x > rel.txt;; esac allows) (worktree confinement) *(curated)*
 - **#17305**: guard-destructive-generic.sh: a cd inside a sourced file or a same-command function body is not tracked by the cwd trackers (. ./s.sh && echo hi > f allows; f() { cd ~; }; f && echo hi > f too) (worktree confinement) *(curated)* *(held)*
-- **#17377**: resync-pr-upstream-defects: resync_pr_scope reads the installer's own .agents/hooks.json registration as OFF_SURFACE, so a faithful v0.20.125 resync PR fails condition 2 *(curated)*
-- **#17393**: docker/session: switch Codex CLI from npm @openai/codex to native standalone installer (chatgpt.com/codex/install.sh) *(curated)*
+- **#17399**: Support Codex Builder/Judge admission and managed hooks in restricted process-mode stages *(curated)*
+- **#17404**: Export root filesystem capacity separately from worktree capacity in host telemetry *(curated)*
+- **#17410**: Champion merge steps: pass.verdict says failed/no_step_line and the ledger says probe_failed while the span has merged or held *(curated)*
+- **#17411**: Claude step exits 0 with no outcome when /loom:<role> does not resolve; nothing reports that the role never ran *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -287,14 +271,14 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 11 |
+| Operator merge-risk holds | 1 |
 | Very important | 4 |
 | Important | 20 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 6 |
-| Held, no other bucket | 32 |
+| In Progress (`loom:building`) | 8 |
+| Held, no other bucket | 33 |
 | PRs awaiting review | 4 |
-| Approved PRs awaiting merge | 12 |
+| Approved PRs awaiting merge | 6 |
 | Curated | 130 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 8 |
