@@ -506,7 +506,7 @@ pub(super) fn default_branch_for(root: &Path) -> String {
 /// outsider must not be able to make `main` read red.
 fn probe_ci_runs(root: &Path) -> Option<String> {
     let branch = default_branch_for(root);
-    let probe = crate::gh_invocation::GhInvocation::new(
+    let mut inv = crate::gh_invocation::GhInvocation::new(
         crate::gh_invocation::Operation::new("run.list"),
         crate::gh_invocation::AccessIntent::Read,
         crate::gh_invocation::GhTarget::None,
@@ -517,8 +517,13 @@ fn probe_ci_runs(root: &Path) -> Option<String> {
         "run", "list", "--branch", &branch, "--event", "push", "--limit", "30",
     ])
     .args(["--json", CI_RUN_FIELDS])
-    .current_dir(root)
-    .run();
+    .current_dir(root);
+    // `gh run list` is not derived by `cwd_route`; name the checkout's repo so
+    // the reader pool / gateway serves the probe instead of shedding it.
+    if let Some(slug) = crate::gh_state_probe::reader_repo_for_root(root) {
+        inv = inv.reader_repo(&slug);
+    }
+    let probe = inv.run();
     let unavailable = |why: &str| {
         log::debug!("work_finder: red-main CI fallback unavailable for {} ({why})", root.display());
         None

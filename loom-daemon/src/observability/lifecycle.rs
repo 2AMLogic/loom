@@ -1464,6 +1464,40 @@ const STALE_JOURNAL_AGE: std::time::Duration = std::time::Duration::from_secs(24
 /// A zero-byte journal with no running step is removed once this old, so a
 /// journal just created by a live step is never raced.
 const EMPTY_JOURNAL_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+/// How often a pending trace journal retry is logged at `warn` per journal
+/// path; repeats within the window log at `debug` so a transient queue hold
+/// or in-grace journal does not flood `daemon.log`.
+const PENDING_JOURNAL_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn pending_journal_warn_map(
+) -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, std::time::Instant>> {
+    static LAST: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    LAST.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn pending_journal_warn_due(path: &Path, now: std::time::Instant) -> bool {
+    let Ok(mut map) = pending_journal_warn_map().lock() else {
+        return false;
+    };
+    if map.len() > 256 {
+        map.retain(|_, &mut at| now.saturating_duration_since(at) < PENDING_JOURNAL_WARN_EVERY);
+    }
+    match map.get(path) {
+        Some(&at) if now.saturating_duration_since(at) < PENDING_JOURNAL_WARN_EVERY => false,
+        _ => {
+            map.insert(path.to_path_buf(), now);
+            true
+        }
+    }
+}
+
+fn clear_pending_journal_warn(path: &Path) {
+    if let Ok(mut map) = pending_journal_warn_map().lock() {
+        map.remove(path);
+    }
+}
 
 pub fn backfill(root: &Path, queue: &dyn super::queue::QueueSink) -> usize {
     if !super::tracing::enabled(root) {
@@ -1480,6 +1514,7 @@ pub fn backfill(root: &Path, queue: &dyn super::queue::QueueSink) -> usize {
             continue;
         }
         let journal = Journal::from_path(path);
+        let journal_path = journal.path().to_path_buf();
         let step_was_running = running_step(root, &journal);
         if !step_was_running {
             roll_interruption::recover(&journal, &mut rolls);
@@ -1500,6 +1535,7 @@ pub fn backfill(root: &Path, queue: &dyn super::queue::QueueSink) -> usize {
             step_owns_journal,
         ) {
             Ok(Some(n)) => {
+                clear_pending_journal_warn(&journal_path);
                 count += n;
                 let retired = journal.retire_if_drained();
                 if !matches!(retired, Ok(true))
@@ -1515,8 +1551,14 @@ pub fn backfill(root: &Path, queue: &dyn super::queue::QueueSink) -> usize {
                     log::warn!("observability: completed trace journal retained");
                 }
             }
-            Ok(None) => {}
-            Err(_) => log::warn!("observability: trace journal remains pending for retry"),
+            Ok(None) => clear_pending_journal_warn(&journal_path),
+            Err(_) => {
+                if pending_journal_warn_due(&journal_path, std::time::Instant::now()) {
+                    log::warn!("observability: trace journal remains pending for retry");
+                } else {
+                    log::debug!("observability: trace journal remains pending for retry");
+                }
+            }
         }
     }
     count
