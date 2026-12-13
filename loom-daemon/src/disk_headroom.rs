@@ -175,19 +175,21 @@ pub fn path_free_gb(path: &Path) -> Option<u64> {
 }
 
 /// Parse `(available_bytes, total_bytes)` from `df -Pk` output.
+/// Negative availability means zero usable bytes. Unparseable fields are omitted independently.
 #[must_use]
 pub fn parse_df_disk_bytes(df_output: &str) -> (Option<u64>, Option<u64>) {
-    let column_bytes = |index: usize| -> Option<u64> {
-        let kb: u64 = df_output
-            .lines()
-            .nth(1)?
-            .split_whitespace()
-            .nth(index)?
-            .parse()
-            .ok()?;
-        Some(kb.saturating_mul(1024))
+    let Some(data_row) = df_output.lines().nth(1) else {
+        return (None, None);
     };
-    (column_bytes(3), column_bytes(1))
+    let mut columns = data_row.split_whitespace();
+    let total_blocks = columns.clone().nth(1).and_then(|field| field.parse().ok());
+    // POSIX allows negative availability. Use a signed type that also covers all u64 block counts.
+    let available_blocks = columns
+        .nth(3)
+        .and_then(|field| field.parse::<i128>().ok())
+        .and_then(|blocks| u64::try_from(blocks.max(0)).ok());
+    let to_bytes = |blocks: u64| blocks.saturating_mul(1024);
+    (available_blocks.map(to_bytes), total_blocks.map(to_bytes))
 }
 
 /// The probe path for `/` as seen by the daemon.
@@ -274,10 +276,8 @@ pub fn sample_host_disks(repo_root: &Path) -> HostDiskSample {
     )
 }
 
-/// Whole GB (integer floor) from a byte count — the same rounding
-/// [`parse_df_available_gb`]/[`parse_df_total_gb`] apply to `df -Pk`'s 1K
-/// blocks, so a GB figure derived from [`worktree_root_disk_bytes`] equals the
-/// one [`parse_df_available_gb`] reports for the same sample (#8857).
+/// Whole GB (integer floor) from a byte count, applying the same rounding as
+/// [`parse_df_available_gb`] and [`parse_df_total_gb`] for nonnegative block counts (#8857).
 #[must_use]
 pub fn bytes_to_whole_gb(bytes: u64) -> u64 {
     bytes / (1024 * 1024 * 1024)
@@ -476,6 +476,15 @@ mod tests {
 
     fn kb(k: u64) -> u64 {
         k * 1024
+    }
+
+    #[test]
+    fn test_parse_df_disk_bytes_omits_only_the_invalid_field() {
+        let malformed_available = "header\n/dev/root 1000 951 -unknown 101% /\n";
+        assert_eq!(parse_df_disk_bytes(malformed_available), (None, Some(kb(1000))));
+
+        let invalid_total = "header\n/dev/root -1000 951 -1 101% /\n";
+        assert_eq!(parse_df_disk_bytes(invalid_total), (Some(0), None));
     }
 
     fn resolve(

@@ -2030,12 +2030,13 @@ identifiers, or mount lists:
   they are on distinct filesystems (even if both report identical capacities),
   and omitted when the relationship is indeterminate.
 
-Measured `0` is emitted as `0`. The daemon probes each path independently,
-even when both paths share a filesystem. Available bytes can change between
-the two readings. If either probe fails, only that path's capacity gauges are
-omitted. They resume on its next successful probe. The daemon queues root-volume
-points in a separate `metric.points` batch so older readers that reject unknown
-`MetricName` variants retain the existing host and worktree points.
+The daemon emits `0` bytes when `df` reports zero or negative availability and
+omits individual capacity fields it cannot parse. It probes each path even when
+both paths share a filesystem. Available bytes can change between the two
+readings. A failed probe leaves that path's capacity gauges absent until its
+next successful reading. The daemon queues root-volume points in a separate
+`metric.points` batch so older readers that reject unknown `MetricName` variants
+retain the existing host and worktree points.
 
 The Codex workspace volume gauges (#14678) report allocated bytes on the
 worker's discovered private workspace volumes. Each three-minute tick advances

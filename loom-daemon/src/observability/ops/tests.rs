@@ -704,8 +704,8 @@ fn host_disk_fixtures_export_root_beside_worktree_readings() {
 fn host_root_volume_recovery_resumes_each_probe_independently() {
     use crate::disk_headroom::{parse_df_disk_bytes, HostDiskSample};
 
-    const ROOT_FULL: &str =
-        "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 1000 1000 0 100% /\n";
+    const ROOT_EXHAUSTED: &str =
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 1000 951 -1 101% /\n";
     const ROOT_HEALTHY: &str =
         "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 1000 200 800 20% /\n";
     const WORKTREE_HEALTHY: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/scratch 5000 1000 4000 20% /scratch\n";
@@ -724,9 +724,10 @@ fn host_root_volume_recovery_resumes_each_probe_independently() {
         }
     };
     let (queue, sink) = sink();
-    // `/` fails, then recovers to a measured 0; the worktree reading never wavers.
+    // `/` fails, then reports negative availability while the worktree stays healthy.
     HostResources::from(disks(Some(WORKTREE_HEALTHY), None, Some(false))).emit_to(&sink);
-    HostResources::from(disks(Some(WORKTREE_HEALTHY), Some(ROOT_FULL), Some(false))).emit_to(&sink);
+    HostResources::from(disks(Some(WORKTREE_HEALTHY), Some(ROOT_EXHAUSTED), Some(false)))
+        .emit_to(&sink);
     // The worktree probe fails, then recovers to a measured 0; `/` never wavers.
     HostResources::from(disks(None, Some(ROOT_HEALTHY), Some(false))).emit_to(&sink);
     HostResources::from(disks(Some(WORKTREE_FULL), Some(ROOT_HEALTHY), Some(false))).emit_to(&sink);
@@ -759,8 +760,11 @@ fn host_root_volume_recovery_resumes_each_probe_independently() {
     );
     assert!(
         names_of(3, MetricName::HostRootVolumeFreeBytes, 0),
-        "the recovered reading is a measured 0"
+        "negative availability must emit an integer zero"
     );
+    assert!(names_of(3, MetricName::HostRootVolumeTotalBytes, 1000 * 1024));
+    assert!(names_of(2, MetricName::HostWorktreeVolumeFreeBytes, 4000 * 1024));
+    assert!(names_of(2, MetricName::HostWorktreeVolumeTotalBytes, 5000 * 1024));
     assert_eq!(names[4], root_healthy_names());
     assert!(names_of(5, MetricName::HostWorktreeVolumeFreeBytes, 0));
     assert_eq!(names[6], root_healthy_names());
