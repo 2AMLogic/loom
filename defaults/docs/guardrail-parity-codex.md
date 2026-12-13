@@ -1023,7 +1023,8 @@ Before signing, the supervisor checks the planned runtime archive's SHA-256,
 the job's exclusive workspace and account reservation, the loaded confinement
 policy, isolation from peer jobs' files and processes, the scoped loopback
 forge and the host's proxy-only egress policy. It
-takes identities from the actual staged files and its own child process.
+takes identities from the actual staged files and its own child process. It
+hashes the provisioned Codex OAuth credential file before releasing the child.
 These are issuer attestations. The selector independently checks the live
 bindings described below. The supervisor must keep the job's mount and
 network policy, reservation and trusted launch inputs under its control.
@@ -1044,13 +1045,14 @@ are refused.
 | `version`, `job`, `attempt`, `role` | Integer 1, supervisor job and attempt identifiers, and `builder` or `judge`. Match `LOOM_REPLAY_JOB`, `LOOM_REPLAY_ATTEMPT`, `LOOM_ROLE` and `LOOM_RUNTIME=codex`. Job and attempt use 1–128 ASCII letters, digits, periods, underscores or hyphens, excluding `.` and `..`. |
 | `issued_at`, `expires_at`, `reservation_expires_at` | Unix seconds. The launch interval includes issuance, excludes expiry, spans at most 120 seconds and ends within the seat reservation. |
 | `process`, `stage_uid` | Process object with `boot_id`, `pid`, `start_ticks` (field 22 of proc stat), and inode numbers `pid_namespace`, `mount_namespace`, `net_namespace`. All must match the verifier. Its kernel label must be `eda-replay-model-v1 (enforce)`, with all four UIDs equal to the nonzero stage UID, zero permitted, effective and ambient capabilities, and `NoNewPrivs` set. |
-| `workspace`, `git_dir`, `forge_port`, `repository`, `base` | Locations of the cwd and its own `.git` directory, a nonzero TCP port, `owner/name` and a lowercase 40-hex commit. Check the top level, common directory, HEAD and the sole effective fetch and push origin against `http://127.0.0.1:<port>/<owner>/<name>.git`. |
-| `account`, `codex_home`, `auth_file` | Reserved account name, process-mode profile directory outside all checkouts and its readable, nonempty `auth.json`. Both paths require owner-only permissions. Match `LOOM_ACCOUNT_NAME`, the explicit canonical `CODEX_HOME`, and the opened credential's file identity. Omit alternative profile selectors, private leases and `LOOM_SPAWN_NO_EXPORT`. |
+| `workspace`, `git_dir`, `forge_port`, `repository`, `base` | Locations of the cwd and its own `.git` directory, a nonzero TCP port, `owner/name` and a lowercase 40-hex commit. Check the top level, common directory, HEAD and the sole effective fetch and push origin against `http://127.0.0.1:<port>/<owner>/<name>.git`. The clone must own its object store. V1 allows no object alternates or object directory overrides. The supervisor sets `LOOM_FORGE_TYPE=gitea` and `GITEA_URL=http://127.0.0.1:<port>` with an optional trailing slash. |
+| `account`, `codex_home`, `auth_file`, `auth_sha256` | Reserved account name, process-mode profile directory outside all checkouts, the location of its `auth.json`, and the SHA-256 of the exact credential bytes as 64 lowercase hex digits. Both paths require owner-only permissions. Match `LOOM_ACCOUNT_NAME`, the canonical `CODEX_HOME`, and the opened file's identity and digest. The verifier accepts a file from 1 byte to 1 MiB. Omit alternative profile selectors, private leases and `LOOM_SPAWN_NO_EXPORT`. |
 | `bundle_sha256`, `daemon`, `selector`, `adapter` | Supervisor-verified archive digest (64 lowercase hex digits) and locations of the running daemon, packaged `spawn-worker.sh` and `spawn-codex.sh`. These three files require the same protected ancestry as the public key. |
 
 Each location is an object with the canonical absolute `path` and numeric
-`device` and `inode` from stat. Supply only non-secret metadata. The
-supervisor must invoke the protected selector itself with a clean environment
+`device` and `inode` from stat. Keep the credential digest in the sealed
+launch record and exclude it from logs. The record carries no credential bytes.
+The supervisor must invoke the protected selector with a clean environment
 and the packaged daemon pinned. The scripts-directory argument lets Loom
 compare the selected files, while the supervisor controls what executed
 before Loom started. The downstream profile needs read access to the public

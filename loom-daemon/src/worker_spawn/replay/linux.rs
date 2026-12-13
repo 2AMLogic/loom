@@ -2,6 +2,7 @@ use super::WorkerArgs;
 use ed25519_dalek::{Signature, VerifyingKey};
 use rustix::fs::{fcntl_get_seals, SealFlags};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
@@ -13,6 +14,7 @@ const DOMAIN: &[u8] = b"loom.2am-replay.launch.v1\0";
 const ISSUER_KEY: &str = "/etc/loom/2am-replay/supervisor.pub";
 const PROFILE: &str = "eda-replay-model-v1 (enforce)";
 const MAX_RECORD: u64 = 16 * 1024;
+const MAX_AUTH_BYTES: u64 = 1024 * 1024;
 type Check<T> = Result<T, &'static str>;
 
 #[derive(Deserialize)]
@@ -35,6 +37,7 @@ struct Record {
     account: String,
     codex_home: Location,
     auth_file: Location,
+    auth_sha256: String,
     bundle_sha256: String,
     daemon: Location,
     selector: Location,
@@ -231,6 +234,7 @@ impl Record {
             || !slug(&self.attempt)
             || !matches!(self.role.as_str(), "builder" | "judge")
             || !crate::worker_spawn::egress_proxy::rotation::is_account_name(&self.account)
+            || !hex_digest(&self.auth_sha256, 64)
             || !hex_digest(&self.bundle_sha256, 64)
         {
             return Err("unsupported launch record");
@@ -255,13 +259,25 @@ impl Record {
         Ok(())
     }
 
-    fn verify_clone(&self, cwd: &Path) -> Check<()> {
+    fn verify_clone(&self, cwd: &Path, env: impl Fn(&str) -> Option<OsString>) -> Check<()> {
         let repo = self.repository.split_once('/');
         if self.forge_port == 0
             || !repo.is_some_and(|(owner, name)| slug(owner) && slug(name))
             || !hex_digest(&self.base, 40)
         {
             return Err("invalid loopback repository or base");
+        }
+        // Both the daemon and the shell forge helpers give these explicit
+        // settings precedence over checkout and machine configuration.
+        let api = format!("http://127.0.0.1:{}", self.forge_port);
+        if env("LOOM_FORGE_TYPE").as_deref() != Some("gitea".as_ref())
+            || !env("GITEA_URL").is_some_and(|value| {
+                value
+                    .to_str()
+                    .is_some_and(|url| url.strip_suffix('/').unwrap_or(url) == api)
+            })
+        {
+            return Err("replay forge API endpoint or type mismatch");
         }
         let dot_git = cwd.join(".git");
         if !self.workspace.matches(cwd)
@@ -270,6 +286,14 @@ impl Record {
             || !dot_git.is_dir()
         {
             return Err("workspace or clone identity mismatch");
+        }
+        if !fs::symlink_metadata(dot_git.join("objects")).is_ok_and(|m| m.is_dir())
+            || ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]
+                .iter()
+                .any(|key| env(key).is_some_and(|value| !value.is_empty()))
+            || crate::tokens_pool::private_workspace::verify_alternates(cwd, None).is_err()
+        {
+            return Err("replay clone must own its Git objects");
         }
         let layout = git(
             cwd,
@@ -288,11 +312,52 @@ impl Record {
         {
             return Err("clone root or base mismatch");
         }
-        let expected = format!("http://127.0.0.1:{}/{}.git\n", self.forge_port, self.repository);
+        let expected = format!("{api}/{}.git\n", self.repository);
         if git(cwd, &["remote", "get-url", "--all", "origin"])? != expected
             || git(cwd, &["remote", "get-url", "--push", "--all", "origin"])? != expected
         {
             return Err("clone origin mismatch");
+        }
+        Ok(())
+    }
+
+    fn verify_auth(&self, home: &Path) -> Check<()> {
+        let err = "reserved account credential binding mismatch";
+        let auth = home.join("auth.json");
+        if self.auth_file.path != auth {
+            return Err(err);
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(&auth)
+            .map_err(|_| err)?;
+        let before = file.metadata().map_err(|_| err)?;
+        if !before.is_file()
+            || !(1..=MAX_AUTH_BYTES).contains(&before.len())
+            || before.mode() & 0o077 != 0
+            || (before.dev(), before.ino()) != (self.auth_file.device, self.auth_file.inode)
+        {
+            return Err(err);
+        }
+
+        // Match the supervisor's signed digest against the opened file.
+        // Bound the read even if the file grows after stat.
+        let mut bytes = Vec::new();
+        file.take(before.len() + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| err)?;
+        if bytes.len() as u64 != before.len()
+            || hex::encode(Sha256::digest(&bytes)) != self.auth_sha256
+        {
+            return Err(err);
+        }
+        // Also check that the credential path still names this file version.
+        let after = fs::symlink_metadata(auth).map_err(|_| err)?;
+        if (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+            != (before.dev(), before.ino(), before.ctime(), before.ctime_nsec())
+        {
+            return Err(err);
         }
         Ok(())
     }
@@ -312,27 +377,7 @@ impl Record {
         {
             return Err("reserved profile mismatch");
         }
-        // The adapter selects this account only with a readable, populated
-        // auth.json. Compare the opened inode with the supervisor's reservation
-        // without reading credential bytes or consulting the account pool.
-        let auth = home.join("auth.json");
-        let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
-        if self.auth_file.path != auth
-            || !OpenOptions::new()
-                .read(true)
-                .custom_flags(flags)
-                .open(&auth)
-                .and_then(|f| f.metadata())
-                .is_ok_and(|m| {
-                    m.is_file()
-                        && m.len() > 0
-                        && m.mode() & 0o077 == 0
-                        && m.dev() == self.auth_file.device
-                        && m.ino() == self.auth_file.inode
-                })
-        {
-            return Err("reserved account credential binding mismatch");
-        }
+        self.verify_auth(home)?;
         let selector = scripts.join("spawn-worker.sh");
         let adapter = scripts.join("spawn-codex.sh");
         if self.selector.path != selector
@@ -365,7 +410,7 @@ pub(super) fn check(args: &WorkerArgs) -> Check<()> {
 
     let cwd = std::env::current_dir().map_err(|_| "workspace unavailable")?;
     let home = record.selected_home(&cwd, |key| std::env::var_os(key))?;
-    record.verify_clone(&cwd)?;
+    record.verify_clone(&cwd, |key| std::env::var_os(key))?;
     let scripts = args
         .scripts_dir
         .as_deref()

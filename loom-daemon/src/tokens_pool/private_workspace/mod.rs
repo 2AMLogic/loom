@@ -51,6 +51,8 @@ pub use read_authority::{
     Admission, AdmissionRefusal, AuthorityGap, BorrowerAuthority, Publication, PublicationRefusal,
     ReadGrant, ReadProof, Verification,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use repository::verify_alternates;
 pub use repository::WorkerCommand;
 pub(crate) use volume_usage::{
     reader_image, SeatVolumeSamples, SeatVolumeUsage, SEAT_VOLUME_SAMPLE_INTERVAL,
