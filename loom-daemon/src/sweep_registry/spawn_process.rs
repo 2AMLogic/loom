@@ -331,6 +331,18 @@ impl SweepRegistry {
         // divergence. Shared with `role_runner::launch`'s identical block —
         // the rationale for each pin lives in `launch_env`'s module doc.
         crate::launch_env::apply_launch_env(&mut cmd, runtime_admission, "sweep_registry");
+        // #17334: surface truthful wall-clock timeout & deadline signals so the
+        // worker can pace exploration and verification instead of hitting a blind SIGTERM.
+        let time_budget = match kind {
+            SweepKind::Step { role, .. } => {
+                super::step_spawn::step_timeout(&self.config.workspace_root, *role)
+            }
+            SweepKind::Issue(_) | SweepKind::PrSet(_) => {
+                let cfg = super::watchdog::read_startup_race_config(&self.config.workspace_root);
+                super::watchdog::resolve_stale_sweep_age(&cfg)
+            }
+        };
+        crate::launch_env::apply_time_budget_env(&mut cmd, Utc::now(), time_budget);
         // #9473: the LLM-gateway contract reaches this child only when it is
         // `spawn-worker.sh` and the admitted runtime is a mapped native
         // harness — never a Claude or Codex sweep.
@@ -430,7 +442,10 @@ impl SweepRegistry {
                 crate::step_dispatch::session_ledger::note_session(
                     &self.config.workspace_root,
                     sweep_id,
-                    crate::step_dispatch::session_ledger::NotedSession { session_id },
+                    crate::step_dispatch::session_ledger::NotedSession {
+                        session_id,
+                        resumed: session.resume.is_some(),
+                    },
                 );
             }
         }

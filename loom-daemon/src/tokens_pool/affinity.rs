@@ -327,6 +327,12 @@ impl Affinity {
         }
     }
 
+    /// Whether cache affinity is active for this selection (enabled + role in scope).
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.key.is_some()
+    }
+
     /// The account this selection prefers, if any.
     #[must_use]
     pub fn preferred(&self) -> Option<&str> {

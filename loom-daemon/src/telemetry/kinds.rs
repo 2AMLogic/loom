@@ -199,6 +199,10 @@ pub mod run_state_request;
 /// `write_scope.refused` (#12168) — a daemon write the #9548 gate refused.
 pub mod write_scope_refused;
 
+/// `checkout.branch_parked` (#16000) — a clean primary checkout on a
+/// non-default branch with unpushed commits was parked while returning to the
+/// default branch.
+pub mod checkout_branch_parked;
 /// `checkout.external_change` (#11566) — a managed checkout moved by non-Loom git.
 pub mod checkout_external_change;
 /// `checkout.fast_forward` (#15729) — one fast-forward the checkout pass
@@ -610,6 +614,14 @@ macro_rules! telemetry_kind_table {
             /// pass's own move is attributable from the store beside the
             /// external ones. OTLP-only. See [`checkout_fast_forward`].
             CheckoutFastForward = "checkout.fast_forward" => $crate::telemetry::kinds::checkout_fast_forward::CheckoutFastForwardRecord,
+                gate: $crate::telemetry::NEW_KIND_SCHEMA_VERSION, otlp: Logs;
+
+            /// A clean primary checkout left on a non-default branch with
+            /// unpushed commits was parked by `checkout_ff` self-heal while
+            /// keeping the branch intact and returning the checkout to the
+            /// default branch (Issue #16000). OTLP-only. See
+            /// [`crate::telemetry::kinds::checkout_branch_parked`].
+            CheckoutBranchParked = "checkout.branch_parked" => $crate::telemetry::kinds::checkout_branch_parked::CheckoutBranchParkedRecord,
                 gate: $crate::telemetry::NEW_KIND_SCHEMA_VERSION, otlp: Logs;
 
             // APPEND NEW KINDS ABOVE THIS LINE (one row; `gate:` stays

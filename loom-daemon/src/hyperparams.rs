@@ -207,6 +207,15 @@ pub struct ReworkParams {
     /// No legacy home, no single-knob env. Hot-applies: read at every
     /// gather.
     pub review_lane_park_holds: usize,
+    /// The multi-reviewer thrash bound (#17167): the most consecutive
+    /// reviewed heads of a Champion-held PR that may each draw a blocking
+    /// verdict (Judge, second review or a ratification key) before Doctor is
+    /// stopped and the PR is parked for the operator through the
+    /// Doctor-cycle-cap record (`champion_hold::review_thrash`). Source:
+    /// `champion_hold::review_thrash::DEFAULT_HEADS` (5). Range `[2, 100]`:
+    /// one rejected head is an ordinary review round, never thrash. No
+    /// legacy home, no single-knob env. Hot-applies: read at every gather.
+    pub review_thrash_heads: usize,
 }
 
 /// Champion promotion-throughput tunables (issue #10753). Each has a
@@ -273,6 +282,7 @@ impl Default for Hyperparameters {
                 build_backoff_low: DEFAULT_LOW,
                 no_change_passes_per_head: crate::judge_backstop::DEFAULT_NO_CHANGE_PASSES,
                 review_lane_park_holds: crate::step_dispatch::review_lane_park::DEFAULT_K,
+                review_thrash_heads: crate::champion_hold::review_thrash::DEFAULT_HEADS,
             },
             champion: ChampionParams {
                 pr_slice: 10,
@@ -352,6 +362,11 @@ pub const NO_CHANGE_PASSES_KEY: &str = "noChangePassesPerHead";
 const REVIEW_LANE_PARK_HOLDS_RANGE: (u64, u64) = (2, 100);
 /// The config key of [`ReworkParams::review_lane_park_holds`].
 pub const REVIEW_LANE_PARK_HOLDS_KEY: &str = "reviewLaneParkHolds";
+/// `rework.reviewThrashHeads` (#17167): one rejected head is an ordinary
+/// review round, never thrash.
+const REVIEW_TRASH_HEADS_RANGE: (u64, u64) = (2, 100);
+/// The config key of [`ReworkParams::review_thrash_heads`].
+pub const REVIEW_TRASH_HEADS_KEY: &str = "reviewThrashHeads";
 /// Champion knobs: `(key, single-knob env var, range)`. The three caps admit
 /// `0` because Champion's shell `_cap` honours it (`0` disables that level /
 /// gates no-level promotion shut — promotion-throughput.md); the slices do not.
@@ -568,6 +583,7 @@ fn validate_rework(group: &Value, violations: &mut Vec<Violation>) {
                 | "buildBackoffLow"
                 | NO_CHANGE_PASSES_KEY
                 | REVIEW_LANE_PARK_HOLDS_KEY
+                | REVIEW_TRASH_HEADS_KEY
         ) {
             violations.push(Violation::new(format!("rework.{key}"), "unknown key"));
         }
@@ -582,6 +598,7 @@ fn validate_rework(group: &Value, violations: &mut Vec<Violation>) {
         REVIEW_LANE_PARK_HOLDS_RANGE,
         violations,
     );
+    check_u64(group, "rework", REVIEW_TRASH_HEADS_KEY, REVIEW_TRASH_HEADS_RANGE, violations);
     if let (Some(high), Some(low)) = (
         group.get("buildBackoffHigh").and_then(Value::as_u64),
         group.get("buildBackoffLow").and_then(Value::as_u64),
@@ -888,6 +905,14 @@ pub fn resolve_effective(root: &Path) -> Resolved {
                 crate::step_dispatch::review_lane_park::DEFAULT_K as u64,
                 &mut sources,
             ) as usize,
+            review_thrash_heads: pick_u64(
+                &block,
+                "rework",
+                REVIEW_TRASH_HEADS_KEY,
+                None,
+                crate::champion_hold::review_thrash::DEFAULT_HEADS as u64,
+                &mut sources,
+            ) as usize,
         },
         champion: {
             // The `LOOM_CHAMPION_*` single-knob env tier is what Champion's
@@ -994,6 +1019,22 @@ pub fn review_lane_park_holds(root: &Path) -> usize {
         .and_then(Value::as_u64)
         .filter(|n| (lo..=hi).contains(n))
         .map_or(crate::step_dispatch::review_lane_park::DEFAULT_K, |n| n as usize)
+}
+
+/// The multi-reviewer thrash bound's streak length
+/// (`rework.reviewThrashHeads`, #17167): the layer's value when it supplies
+/// one in range, else the default. Hot-applied — read on every gather and
+/// every Doctor queue, so a committed edit lands on the next tick — and soft
+/// where [`validate_layer`] is the strict startup gate.
+#[must_use]
+pub fn review_thrash_heads(root: &Path) -> usize {
+    let layer = layer(root);
+    let (lo, hi) = REVIEW_TRASH_HEADS_RANGE;
+    tier_value(&layer, "rework", REVIEW_TRASH_HEADS_KEY)
+        .filter(|v| !v.is_null())
+        .and_then(Value::as_u64)
+        .filter(|n| (lo..=hi).contains(n))
+        .map_or(crate::champion_hold::review_thrash::DEFAULT_HEADS, |n| n as usize)
 }
 
 /// Daemon-startup gate (Issue #9683): resolve the hyperparameters layer,
@@ -1197,6 +1238,11 @@ impl HyperparamsArgs {
             "rework.reviewLaneParkHolds    = {:>6}  [{}]",
             resolved.params.rework.review_lane_park_holds,
             resolved.sources[&format!("rework.{REVIEW_LANE_PARK_HOLDS_KEY}")].as_str()
+        );
+        println!(
+            "rework.reviewThrashHeads      = {:>6}  [{}]",
+            resolved.params.rework.review_thrash_heads,
+            resolved.sources[&format!("rework.{REVIEW_TRASH_HEADS_KEY}")].as_str()
         );
         let c = &resolved.params.champion;
         for (key, value) in [

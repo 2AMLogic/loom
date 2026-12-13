@@ -1,6 +1,7 @@
 //! Launch-boundary regression coverage for runtime-dependent model defaults.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::sweep_registry::step_spawn::StepSpawnRequest;
 use crate::sweep_registry::test_support::*;
 use crate::sweep_registry::{DispatchModel, SweepRegistry};
 use crate::types::SweepKind;
@@ -386,11 +387,11 @@ fn step_launch(
 > {
     let (registry, _, _, _ws) = fixture(root, config);
     let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
-    let kind = SweepKind::Step { item: 8715, role };
+    let request = StepSpawnRequest::new(8715, role);
     // The hermetic fixture skips admission; a draw only exists with it.
     let mut step_config = registry.config.clone();
     step_config.skip_label_flip = false;
-    SweepRegistry::resolve_step_launch(&step_config, role, &kind)
+    SweepRegistry::resolve_step_launch(&step_config, &request, None)
 }
 
 fn draw_config(model_config: &str, draw: Value) -> Value {
@@ -974,7 +975,7 @@ fn judge_pool_recovery(runtime: &str) {
         role: request.role,
     };
     let reg = registry.lock().unwrap();
-    let launch = SweepRegistry::resolve_step_launch(&reg.config, request.role, &kind).unwrap();
+    let launch = SweepRegistry::resolve_step_launch(&reg.config, &request, None).unwrap();
     let admitted = launch.admission.admitted.as_ref().unwrap();
     assert_eq!(admitted.runtime, runtime);
     let stamp = admitted.preference.as_ref().unwrap();
@@ -1018,4 +1019,101 @@ fn judge_pool_recovery(runtime: &str) {
             ("google", "gemini-3.5-flash")
         );
     }
+}
+
+// ---- #16802: a Builder draw escalated to Codex ------------------------------
+
+/// The GLM-first Builder route as the fleet configures it: OpenCode on a
+/// credential-less Z.ai profile, then Claude.
+fn glm_first_builder_config() -> Value {
+    let mut config = fallback_config();
+    config["runtimes"]["rolePreference"] = json!({"builder": ["opencode", "claude"]});
+    config
+}
+
+fn escalated_builder_launch(
+    root: &Path,
+    config: &Value,
+    escalation: Option<&crate::step_dispatch::glm_escalation::Escalation>,
+) -> std::result::Result<
+    crate::sweep_registry::step_spawn::StepLaunch,
+    crate::sweep_registry::step_spawn::StepRefusal,
+> {
+    let (registry, _, _, _) = fixture(root, config);
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let mut step_config = registry.config.clone();
+    step_config.skip_label_flip = false;
+    let request = StepSpawnRequest::new(8715, crate::step_role::StepRole::Builder);
+    SweepRegistry::resolve_step_launch(&step_config, &request, escalation)
+}
+
+/// An issue whose last two Builder attempts failed on the GLM route draws on
+/// Codex. On a host with no Codex seat the launch is refused
+/// `codex_unavailable` before any claim: Claude's pool is healthy and listed
+/// for the role, and is never taken. An ordinary draw still runs GLM-first.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(loom_shared_tokens_dir_env)]
+fn an_escalated_builder_launch_is_pinned_to_codex_never_claude() {
+    use crate::step_dispatch::glm_escalation::{Escalation, WAIT_REASON};
+
+    let dir = tempfile::tempdir().unwrap();
+    let _env = Environment::isolated(dir.path());
+    let config = glm_first_builder_config();
+
+    let ordinary = builder_launch(dir.path(), &config).unwrap();
+    assert_eq!(
+        ordinary.admission.admitted.unwrap().runtime,
+        "opencode",
+        "the first two attempts still draw GLM"
+    );
+    assert!(ordinary.escalation.is_none());
+
+    let escalation = Escalation {
+        from: "opencode".to_string(),
+        failures: 2,
+    };
+    let refusal = escalated_builder_launch(dir.path(), &config, Some(&escalation))
+        .err()
+        .expect("no Codex seat refuses the launch");
+    assert_eq!(refusal.reason, WAIT_REASON, "{refusal}");
+    assert_eq!(refusal.escalation.as_deref(), Some(&escalation));
+    assert!(refusal.detail.contains("codex"), "{}", refusal.detail);
+    assert!(!refusal.seat_unavailable, "no private seat was ever reserved");
+
+    // The same host does serve Claude: with the route narrowed to it, a
+    // Builder launch runs on Claude. The escalated refusal above was Codex's
+    // absence, never Claude's.
+    let mut claude_only = glm_first_builder_config();
+    claude_only["runtimes"]["rolePreference"] = json!({"builder": ["claude"]});
+    let launch = builder_launch(dir.path(), &claude_only).unwrap();
+    assert_eq!(launch.admission.admitted.unwrap().runtime, "claude");
+}
+
+/// An operator pin outranks the escalation, as it does every preference: the
+/// launch it decided runs on the pinned runtime and is not stamped escalated.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(loom_shared_tokens_dir_env)]
+fn an_operator_pin_outranks_the_escalation_at_the_launch() {
+    use crate::env_test_support::EnvGuard;
+    use crate::step_dispatch::glm_escalation::Escalation;
+
+    let dir = tempfile::tempdir().unwrap();
+    let _env = Environment::isolated(dir.path());
+    let config = glm_first_builder_config();
+    let escalation = Escalation {
+        from: "opencode".to_string(),
+        failures: 2,
+    };
+    let _pin = EnvGuard::set("LOOM_RUNTIME_BUILDER", "claude");
+    let launch = escalated_builder_launch(dir.path(), &config, Some(&escalation)).unwrap();
+    assert_eq!(launch.admission.admitted.as_ref().unwrap().runtime, "claude");
+    assert!(launch.escalation.is_none(), "the pin decided, not the escalation");
+    assert!(launch
+        .admission
+        .admitted
+        .unwrap()
+        .preference
+        .is_none_or(|stamp| stamp.escalation.is_none()));
 }

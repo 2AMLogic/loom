@@ -163,6 +163,8 @@ struct Notes {
     /// Why a repo left the first tier: the first reserve or breaker refusal
     /// if any, else the first miss.
     reason: Option<&'static str>,
+    /// Drawn steps of each scoped kind that got inputs, and why the rest did not (#16781).
+    step_inputs: crate::step_dispatch::input_fingerprint::InputCounts,
 }
 
 impl Notes {
@@ -352,6 +354,15 @@ impl TickSnapshot {
         self.live_ci.fetch_add(ci, Ordering::Relaxed);
     }
 
+    /// Record one repo's scoped step input counts (#16781,
+    /// `step_dispatch::gather::fill_step_inputs`).
+    pub fn note_step_inputs(&self, stats: &crate::step_dispatch::input_fingerprint::InputCounts) {
+        let mut notes = self.lock(&self.notes);
+        for (kind, counts) in stats {
+            notes.step_inputs.entry(kind).or_default().add(counts);
+        }
+    }
+
     /// Every repo read so far this tick, for other readers (#12307).
     #[must_use]
     pub fn repos(&self) -> Vec<Arc<RepoSnapshot>> {
@@ -381,6 +392,7 @@ impl TickSnapshot {
                 markers: self.live_markers.load(Ordering::Relaxed),
                 ci: self.live_ci.load(Ordering::Relaxed),
             },
+            step_inputs: notes.step_inputs.clone(),
             ..SnapshotStats::default()
         };
         if let State::Mirror(w) = &self.state {

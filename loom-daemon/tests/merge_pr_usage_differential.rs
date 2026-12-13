@@ -19,9 +19,9 @@
 //!   verbatim (all of `show_help`) and what is not (nothing but its own
 //!   header). The body is no longer byte-identical to the pre-#8191 heredoc
 //!   where a later issue deliberately changed the help text: the fixture's
-//!   DELIBERATE REVISIONS list is the record. The latest is #15749, which
-//!   added the no-daemon case from #15714 to the `--no-cleanup-*` text
-//!   (#15258 set the precedent). Each revision edits the fixture body and
+//!   DELIBERATE REVISIONS list is the record. The latest is #17273, which
+//!   documented `--allow-missing-required <context>` beside
+//!   `--allow-red-required <context>` (preceded by #15749 and #15258). Each revision edits the fixture body and
 //!   `usage.txt` in the same commit, so this differential still pins the
 //!   port to ONE frozen text and still fails on an edit to either file
 //!   alone; what that text must say is pinned by the unit tests in

@@ -132,8 +132,13 @@ fn handle_create_issue(a: CreateIssueCli) -> Result<()> {
         labels: a.labels.clone(),
     };
     match create(&RealGh, &req, &since) {
-        Ok(c) if a.json => println!("{}", serde_json::json!({"number": c.number, "url": c.url})),
-        Ok(c) => println!("{}", c.url),
+        Ok(c) => {
+            if a.json {
+                println!("{}", serde_json::json!({"number": c.number, "url": c.url}));
+            } else {
+                println!("{}", c.url);
+            }
+        }
         Err(e) => fail(&e, a.json),
     }
     Ok(())
@@ -265,6 +270,9 @@ pub(crate) enum ForgeAction {
     #[command(name = "pr-stack")]
     PrStack(crate::forge_pr_stack::Args),
 
+    /// Decide the DCO handoff from required GitHub checks, or continue on Gitea.
+    DcoGate(super::dco_gate::Args),
+
     /// `forge journal-ci-refusal <PR> --class ci_red|ci_incomplete [--head SHA]`
     /// (#13274) — journal a Judge approval refused by the exact-head CI gate
     /// so the step's `pass.verdict` carries it. Best-effort: always exits 0,
@@ -311,6 +319,10 @@ pub(crate) enum ForgeAction {
         /// Settle on the base branch's required contexts only.
         #[arg(long)]
         required_only: bool,
+
+        /// Require at least one configured CI context (excluding queue authorization).
+        #[arg(long, requires = "required_only")]
+        require_configured: bool,
 
         /// No early RED (#12011): a failing check waits only while its job
         /// log cannot be read — a non-Actions failure waits until nothing is
@@ -682,6 +694,57 @@ pub(crate) enum ForgeAction {
         repo: Option<String>,
     },
 
+    /// `forge grant-widening <pr> [--head SHA] [--repo OWNER/REPO]` (#16712) — does PR `<pr>`
+    /// widen a credential's, App's or token's grant? Compares the effective grants at the merge
+    /// base and the head: workflow and job `permissions` (inherited defaults and `write-all`
+    /// included), secrets, environments and privileged triggers; App permission and token-scope
+    /// configuration; and, in other code, added grant lines and removed restrictions. Backs
+    /// Champion's protected-merge path (`champion-protected-merge.md`).
+    ///
+    /// Exits 0 (`GRANT_WIDENING=0`) when nothing widens, 1 (`GRANT_WIDENING=1` plus one
+    /// `GRANT_WIDENING_REASON=` line per finding) on a widening, and 3 (`GRANT_WIDENING=unknown`)
+    /// when the evidence could not be read. Callers treat anything but 0 as "keep the hold".
+    #[command(name = "grant-widening")]
+    GrantWidening {
+        /// Pull request number.
+        #[arg(value_name = "PR")]
+        pr_number: u32,
+
+        /// The head SHA the caller judged; a moved head is unreadable (exit 3).
+        #[arg(long, value_name = "SHA")]
+        head: Option<String>,
+
+        /// `OWNER/REPO` (default: resolved by `gh` from the current repo).
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+    },
+
+    /// `forge revert-safety <pr> [--head SHA] [--repo OWNER/REPO] [FILE...]` (#16712) — is every
+    /// changed file (or every named one) additive or cleanly revertible? Migrations must be
+    /// additive SQL, the label schema may only add, and workflow execution must stay unchanged;
+    /// any other file is revertible. Backs Champion's protected-merge path.
+    ///
+    /// Exits 0 (`REVERT_SAFETY=1`), 1 (`REVERT_SAFETY=0` plus one `REVERT_SAFETY_UNPROVEN=` line
+    /// per file it cannot clear) or 3 (`REVERT_SAFETY=unknown`, the evidence was unreadable).
+    #[command(name = "revert-safety")]
+    RevertSafety {
+        /// Pull request number.
+        #[arg(value_name = "PR")]
+        pr_number: u32,
+
+        /// Restrict the decision to these changed files (default: every changed file).
+        #[arg(value_name = "FILE")]
+        files: Vec<String>,
+
+        /// The head SHA the caller judged; a moved head is unreadable (exit 3).
+        #[arg(long, value_name = "SHA")]
+        head: Option<String>,
+
+        /// `OWNER/REPO` (default: resolved by `gh` from the current repo).
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+    },
+
     /// `forge resync-waiver <pr> [--repo OWNER/REPO]` (#13487) — the resync waiver proof
     /// (#13096): is PR `<pr>` a `chore(loom): resync installed Loom to vX` whose changed
     /// kept-set files are byte-identical to the tag? Exit 0 prints `RESYNC_WAIVER=ELIGIBLE`,
@@ -978,8 +1041,12 @@ pub(crate) enum ForgeAction {
         /// approval is refused.
         #[arg(long)]
         review_started: Option<String>,
-        /// `N=HASH` (repeatable): issue N's body as the Judge reviewed it,
-        /// sha256 of the body without trailing newlines (#12614).
+        /// `N=HASH` or `OWNER/REPO#N=HASH` (repeatable): issue N's body as the
+        /// Judge reviewed it, sha256 of the body without trailing newlines
+        /// (#12614). A bare N is in the PR's own repository; the qualified
+        /// form names an issue another repository tracks the work in, which
+        /// a `Part of OWNER/REPO#N` link in the PR body may also name
+        /// (#16539).
         #[arg(long = "issue-body-sha")]
         issue_body_sha: Vec<String>,
         /// Comment id (repeatable) the Judge re-read and confirmed is
@@ -1206,6 +1273,8 @@ pub(crate) enum ForgeAction {
     /// prints `{"error","message","may_exist"}` on stdout.
     #[command(name = "create-issue")]
     CreateIssue(CreateIssueCli),
+    /// Journal a confirmed Builder PR create on the enclosing role attempt.
+    JournalPrOpened { number: u64 },
 
     /// `forge parent body|link` (#10012 §4) — the logic behind
     /// `create-issue.sh --parent N`: the `loom:parent` marker, the parent's
@@ -1276,6 +1345,11 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             force,
         } => return super::forge_identity_cmd::token(&repo, &access, force),
         ForgeAction::MergeQueue { action } => crate::forge_merge_queue::handle(&action.0),
+        ForgeAction::JournalPrOpened { number } => {
+            use crate::telemetry::trace::journal::forge_output::{record_ambient, ForgeOutput};
+            record_ambient(&ForgeOutput::PrOpened(number));
+            return Ok(());
+        }
         ForgeAction::CreateIssue(a) => return handle_create_issue(a),
         ForgeAction::Parent { action } => return super::forge_parent_cmd::handle(action),
         ForgeAction::PrStack(args) => return crate::forge_pr_stack::cli_entrypoint(&args),
@@ -1472,12 +1546,14 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             }
             return Ok(());
         }
+        ForgeAction::DcoGate(args) => return args.run(),
         ForgeAction::WaitChecks {
             selector,
             repo,
             base,
             timeout,
             required_only,
+            require_configured,
             settle_red,
             min_interval,
             max_interval,
@@ -1487,6 +1563,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             base,
             timeout,
             required_only,
+            require_configured,
             settle_red,
             min_interval,
             max_interval,
@@ -1584,6 +1661,26 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
                 repo,
             })
         }
+        ForgeAction::GrantWidening {
+            pr_number,
+            head,
+            repo,
+        } => ForgeCmd::GrantWidening(crate::forge_grant_widening::Args {
+            pr: pr_number,
+            repo,
+            head,
+        }),
+        ForgeAction::RevertSafety {
+            pr_number,
+            files,
+            head,
+            repo,
+        } => ForgeCmd::RevertSafety(crate::forge_revert_safety::Args {
+            pr: pr_number,
+            repo,
+            head,
+            files,
+        }),
         ForgeAction::ResyncWaiver {
             pr_number,
             repo,

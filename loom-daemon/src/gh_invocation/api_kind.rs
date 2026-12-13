@@ -50,60 +50,130 @@ const VALUE_FLAGS: &[&str] = &[
     "-t",
     "--template",
     "--json",
-    "-X",
-    "--method",
-    "-H",
-    "--header",
-    "-f",
-    "--raw-field",
-    "-F",
-    "--field",
-    "--input",
-    "--hostname",
-    "--cache",
-    "-p",
-    "--preview",
     "-D",
     "--dir",
     "-O",
     "--output",
+    "-p",
     "--pattern",
     "-A",
     "--archive",
+    "-H",
+    "--head",
+    "-F",
+    "--body-file",
+    "--notes-file",
+    "--field",
+    "--raw-field",
+    "--env-file",
+    "-B",
+    "-S",
+    "-L",
+    "-b",
 ];
 
-/// The positional (non-flag) arguments of `args`, in order.
-fn positionals(args: &[String]) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut iter = args.iter();
-    while let Some(a) = iter.next() {
-        if a == "--" {
-            out.extend(iter.by_ref().map(String::as_str));
-            break;
-        }
-        if a.starts_with('-') && a.len() > 1 {
-            if !a.contains('=') && VALUE_FLAGS.contains(&a.as_str()) {
-                iter.next();
-            }
+// (group, verbs, valued shorthands, boolean shorthands). In particular,
+// -w takes a workflow name in run list but can introduce a cluster in pr diff.
+type Names = &'static [&'static str];
+const SHORT_OPTIONS: &[(&str, Names, Names, Names)] = &[
+    ("cache", &["delete"], &["-r"], &["-a"]),
+    ("gpg-key", &["delete"], &[], &["-y"]),
+    ("issue", &["comment"], &[], &["-e", "-w"]),
+    ("issue", &["create", "new"], &["-T", "-a", "-l", "-m"], &["-e", "-w"]),
+    ("issue", &["develop"], &["-n"], &["-c", "-l"]),
+    ("issue", &["edit"], &["-m"], &[]),
+    ("issue", &["list", "ls"], &["-a", "-l", "-m", "-s"], &["-w"]),
+    ("issue", &["view"], &[], &["-c", "-w"]),
+    ("label", &["clone"], &[], &["-f"]),
+    ("label", &["create"], &["-c", "-d"], &["-f"]),
+    ("label", &["list", "ls"], &[], &["-w"]),
+    ("pr", &["checkout", "co"], &[], &["-f"]),
+    ("pr", &["checks"], &["-i"], &["-w"]),
+    ("pr", &["close"], &["-c"], &["-d"]),
+    ("pr", &["comment"], &[], &["-e", "-w"]),
+    (
+        "pr",
+        &["create", "new"],
+        &["-T", "-a", "-l", "-m", "-r"],
+        &["-d", "-e", "-f", "-w"],
+    ),
+    ("pr", &["diff"], &["-e"], &["-w"]),
+    ("pr", &["edit"], &["-m"], &[]),
+    ("pr", &["list", "ls"], &["-a", "-l", "-s"], &["-d", "-w"]),
+    ("pr", &["merge"], &[], &["-d", "-m", "-r", "-s"]),
+    ("pr", &["revert"], &[], &["-d"]),
+    ("pr", &["review"], &[], &["-a", "-c", "-r"]),
+    ("pr", &["status"], &[], &["-c"]),
+    ("pr", &["view"], &[], &["-c", "-w"]),
+    ("project", &["list", "view", "ls"], &[], &["-w"]),
+    ("release", &["create", "new"], &["-n"], &["-d"]),
+    ("release", &["delete", "delete-asset"], &[], &["-y"]),
+    ("release", &["edit"], &["-n"], &[]),
+    ("release", &["view"], &[], &["-w"]),
+    ("repo", &["archive", "rename", "unarchive"], &[], &["-y"]),
+    ("repo", &["create", "new"], &["-d", "-g", "-h", "-l", "-r", "-s"], &["-c"]),
+    ("repo", &["list", "ls"], &["-l"], &[]),
+    ("repo", &["set-default"], &[], &["-u", "-v"]),
+    ("repo", &["view"], &[], &["-w"]),
+    ("run", &["list", "ls"], &["-c", "-e", "-s", "-u", "-w"], &["-a"]),
+    ("run", &["rerun"], &["-j"], &["-d"]),
+    ("run", &["view"], &["-a", "-j"], &["-v", "-w"]),
+    ("search", &["code", "commits", "issues", "prs", "repos"], &[], &["-w"]),
+    ("secret", &["delete", "list", "ls"], &["-a", "-e", "-o"], &["-u"]),
+    ("secret", &["set"], &["-a", "-e", "-f", "-o", "-r", "-v"], &["-u"]),
+    ("ssh-key", &["delete"], &[], &["-y"]),
+    ("variable", &["set"], &["-e", "-f", "-o", "-r", "-v"], &[]),
+    ("workflow", &["list", "ls"], &[], &["-a"]),
+    ("workflow", &["run"], &["-f", "-r"], &[]),
+    ("workflow", &["view"], &["-r"], &["-w", "-y"]),
+];
+
+fn porcelain_positionals(args: &[String]) -> Vec<&str> {
+    let (pos, flags) = super::route::split_with(args, VALUE_FLAGS, &[]);
+    if !flags
+        .iter()
+        .any(|flag| flag.name.len() == 2 && !VALUE_FLAGS.contains(&flag.name.as_ref()))
+    {
+        return pos;
+    }
+    // Options can precede either command word. Confirm a candidate by
+    // splitting the whole argv with that command's option arities.
+    for &(group, verbs, extra_values, booleans) in SHORT_OPTIONS {
+        if !args.iter().any(|arg| arg == group)
+            || !args.iter().any(|arg| verbs.contains(&arg.as_str()))
+        {
             continue;
         }
-        out.push(a.as_str());
+        let valued = [VALUE_FLAGS, extra_values].concat();
+        let (scoped, options) = super::route::split_with(args, &valued, booleans);
+        if matches!(scoped.as_slice(), [g, v, ..] if *g == group && verbs.contains(v))
+            && options.iter().all(|flag| {
+                flag.name.len() != 2
+                    || valued.contains(&flag.name.as_ref())
+                    || booleans.contains(&flag.name.as_ref())
+            })
+        {
+            return scoped;
+        }
     }
-    out
+    pos
 }
 
 /// Classify a `gh` argument vector (without the `gh` program itself).
 #[must_use]
 pub fn classify(args: &[String]) -> ApiKind {
-    let pos = positionals(args);
+    if let Some(request) = super::route::api_invocation(args) {
+        return if request.graphql {
+            ApiKind::Graphql
+        } else if request.endpoint.is_some() {
+            ApiKind::Rest
+        } else {
+            ApiKind::Unknown
+        };
+    }
+    let pos = porcelain_positionals(args);
     let sub = pos.get(1).copied();
     match pos.first().copied() {
-        // `gh api graphql` is GraphQL; any other endpoint path is REST.
-        Some("api") => match sub {
-            Some("graphql") => ApiKind::Graphql,
-            Some(_) => ApiKind::Rest,
-            None => ApiKind::Unknown,
-        },
         // Actions, settings and search families are REST-only in `gh`.
         Some(
             "run" | "workflow" | "cache" | "secret" | "variable" | "search" | "ssh-key" | "gpg-key",
@@ -155,10 +225,46 @@ mod tests {
     fn api_endpoint_decides_rest_vs_graphql() {
         assert_eq!(kind(&["api", "repos/acme/widgets/issues"]), "rest");
         assert_eq!(kind(&["api", "-X", "POST", "repos/acme/widgets/labels"]), "rest");
-        assert_eq!(kind(&["api", "graphql", "-f", "query=x"]), "graphql");
+        for endpoint in ["graphql", "/graphql", "https://api.github.com/graphql"] {
+            assert_eq!(kind(&["api", endpoint, "-f", "query=x"]), "graphql", "{endpoint}");
+        }
         // A flag value equal to "graphql" is not the endpoint.
         assert_eq!(kind(&["api", "-H", "graphql", "repos/acme/w"]), "rest");
         assert_eq!(kind(&["api"]), "unknown");
+    }
+
+    #[test]
+    fn api_options_may_precede_the_command() {
+        assert_eq!(kind(&["--method", "GET", "api", "rate_limit"]), "rest");
+        assert_eq!(kind(&["--hostname=github.com", "api", "graphql"]), "graphql");
+        assert_eq!(kind(&["-H", "api", "api", "-q", "graphql", "/graphql"]), "graphql");
+        assert_eq!(kind(&["--jq", "api", "pr", "list"]), "graphql");
+        assert_eq!(kind(&["--repo", "api", "pr", "diff"]), "mixed");
+        assert_eq!(kind(&["--dir", "api", "release", "download", "v1"]), "mixed");
+        assert_eq!(kind(&["--hostname=github.com", "api"]), "unknown");
+    }
+
+    #[test]
+    fn porcelain_option_values_before_the_command_or_verb_are_not_positionals() {
+        for (args, expected) in [
+            (&["-H", "main", "pr", "list"][..], "graphql"),
+            (&["pr", "-H", "diff", "list"], "graphql"),
+            (&["--field", "Status", "project", "item-list"], "graphql"),
+            (&["-F", "notes.md", "release", "edit", "v1"], "mixed"),
+            (&["release", "edit", "-F", "notes.md"], "unknown"),
+            (&["-H", "main", "search", "prs"], "rest"),
+            (&["-F", "api", "issue", "comment", "7"], "graphql"),
+            (&["pr", "-F", "diff", "create"], "graphql"),
+            (&["-f", "flag=yes", "workflow", "run"], "rest"),
+            (&["-f", "-R", "workflow", "run"], "rest"),
+            (&["--raw-field", "flag=yes", "workflow", "run"], "rest"),
+            (&["-f", "values.env", "secret", "set"], "rest"),
+            (&["-f", "pr", "variable", "set"], "rest"),
+            (&["pr", "-f", "create"], "graphql"),
+            (&["-f", "label", "clone", "owner/repo"], "mixed"),
+        ] {
+            assert_eq!(kind(args), expected, "{args:?}");
+        }
     }
 
     /// Regression (#10344 review): these were labelled `graphql`.
@@ -232,6 +338,45 @@ mod tests {
         assert_eq!(kind(&["release", "create", "v1"]), "unknown");
         assert_eq!(kind(&["repo"]), "unknown");
         assert_eq!(kind(&["repo", "no-such-subcommand"]), "unknown");
+    }
+
+    /// Review of #15591: an attached short value must not consume the verb or tag.
+    #[test]
+    fn attached_short_values_keep_the_verb_and_tag() {
+        for (args, expected) in [
+            (&["-Bnext", "pr", "list"][..], "graphql"),
+            (&["-Shelp", "issue", "list"], "graphql"),
+            (&["-Shelp", "label", "list"], "graphql"),
+            (&["-lSwift", "repo", "list", "2AMLogic"], "graphql"),
+            (&["-e*.zip", "pr", "diff", "15591", "--name-only"], "mixed"),
+            (&["-wlint", "run", "list"], "rest"),
+            (&["-bnext", "repo", "view"], "graphql"),
+            (&["-nnext", "release", "edit", "v1"], "mixed"),
+            (&["pr", "-Bnext", "list"], "graphql"),
+            (&["pr", "-e*.zip", "diff", "15591", "--name-only"], "mixed"),
+            (&["issue", "-Shelp", "list"], "graphql"),
+            (&["label", "-Shelp", "list"], "graphql"),
+            (&["repo", "-lSwift", "list", "2AMLogic"], "graphql"),
+            (&["release", "edit", "-nnext", "v1"], "mixed"),
+            // Lost tag: with the tag consumed this would be `unknown`.
+            (&["release", "edit", "-n", "notes", "v1"], "mixed"),
+            (&["release", "edit", "-nnext"], "unknown"),
+            // Spaced values and subcommand-specific meanings.
+            (&["-n", "view", "release", "edit"], "unknown"),
+            (&["release", "-n", "view", "edit", "v1"], "mixed"),
+            (&["pr", "-e", "list", "diff"], "mixed"),
+            (&["-w", "workflow.yml", "run", "list"], "rest"),
+            (&["-a", "run", "list"], "rest"),
+            // In a boolean cluster, -R still takes the following word.
+            (&["-wR", "owner/repo", "pr", "diff", "7"], "mixed"),
+            (&["-aR", "owner/repo", "run", "list"], "rest"),
+            (&["release", "view", "-wR", "owner/repo"], "rest"),
+            (&["pr", "-B", "next", "diff", "7"], "mixed"),
+            (&["pr", "merge", "-m", "7"], "graphql"),
+            (&["issue", "list", "-m", "v1"], "graphql"),
+        ] {
+            assert_eq!(kind(args), expected, "{args:?}");
+        }
     }
 
     #[test]

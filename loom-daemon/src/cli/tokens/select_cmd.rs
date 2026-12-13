@@ -18,9 +18,14 @@ use std::path::Path;
 /// reselect, draw a seat the launch did not start on and must not be recorded.
 const FOR_LAUNCH_ENV: &str = "LOOM_TOKENS_SELECT_FOR_LAUNCH";
 
-fn record_launch_seat(workspace: &Path, account: &str) {
+fn record_launch_seat(workspace: &Path, account: &str, cache_affinity_hit: Option<bool>) {
     if std::env::var_os(FOR_LAUNCH_ENV).is_some_and(|value| !value.is_empty()) {
-        crate::observability::llm_account::record_drawn_seat(workspace, "claude", account);
+        crate::observability::llm_account::record_drawn_seat_with_affinity(
+            workspace,
+            "claude",
+            account,
+            cache_affinity_hit,
+        );
     }
 }
 
@@ -136,7 +141,7 @@ pub(crate) fn handle_select(args: SelectArgs) -> Result<()> {
     );
     match selection {
         Ok(sel) => {
-            record_launch_seat(&ws, &sel.name);
+            record_launch_seat(&ws, &sel.name, sel.cache_affinity_hit);
             if export {
                 if no_key {
                     println!(

@@ -35,12 +35,11 @@ Apply only these native execution adaptations to those instructions:
   in-session claim, publish and renew the exact host/sweep lease using the
   existing helpers. Keep their output redirection and identity arguments.
   Never duplicate daemon-started renewal or renew another worker's lease.
+  See [what `OWNED` establishes on Gitea](lease-record.md#builder-leases-on-a-gitea-checkout-14941).
 - Read the checkpoint before mutations; inspect live forge state before
   resuming, and write each completed phase using the existing checkpoint
   helper. Use the canonical existing-PR, no-op and failure-release procedures.
-- Curator does not approve work. The sweep orchestrator applies the existing
-  approval gate only to its explicitly selected issue, before Builder claims
-  it. Preserve a matching daemon-owned `loom:building` claim.
+- Curator does not approve work. Well-specified issues already carrying `loom:issue` with concrete acceptance criteria route directly to Builder (the Direct-Builder fast-lane, skipping redundant pre-build Curator/approval ceremony); for `loom:triage` or `loom:curated` items, the sweep orchestrator applies the existing approval gate only to its explicitly selected issue, before Builder claims it. Preserve a matching daemon-owned `loom:building` claim.
 - Keep the selected native model throughout. Claude-specific model escalation,
   token rotation and A/B assignments do not apply. Provider failures are
   failures; never switch to a billable default or another worker implicitly.

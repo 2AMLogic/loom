@@ -19,6 +19,18 @@ Loom spawns AI agents that claim issues, implement features, review PRs, and mer
 
 **Supported Forges**: GitHub | Gitea — Loom auto-detects your forge from the git remote URL. A forge abstraction layer — `defaults/scripts/lib/forge-helpers.sh` for shell scripts, plus the Rust `loom-daemon/src/forge_*.rs` modules for the daemon — makes the workflow identical regardless of forge.
 
+### The 2AM Logic Rig
+
+Five composable tools for agent-driven software and hardware engineering — **[2amlogic.com/rig](https://2amlogic.com/rig)**. All five install side by side in the same repository.
+
+| Tool | Role |
+| :--- | :--- |
+| **[`loom`](https://github.com/2AMLogic/loom)** *(this repo)* | Forge loop — Rust-daemon worktree isolation, 4-lane label state machine, and adversarial PR review |
+| **[`anvil`](https://github.com/2AMLogic/anvil)** | Artifact convergence — filesystem-versioned multi-critic drafting and audit across 24 document skills |
+| **[`squad`](https://github.com/2AMLogic/squad)** | Cross-harness room — zero-daemon SQLite WAL chat, shared goals, and evidence-gated Science Cards |
+| **[`loom-guard`](https://github.com/2AMLogic/loom-guard)** | Shell referee — stateless Rust `PreToolUse` destructive-command guard (`brush-parser` AST, 58 rules) |
+| **[`repo`](https://github.com/2AMLogic/repo)** | Repository hygiene — audit, public-surface scrub, CI optimization, and release skills |
+
 ## Quick Start
 
 Loom's [operating modes](docs/operating-modes.md) distinguish fleet operation,
@@ -231,6 +243,19 @@ executable, so there is no `./loom-daemon` to run):
 loom-daemon init /path/to/your/repo
 ```
 
+To share one Loom installation across several repositories on a host, install
+the payload on the host and link each repository to its release channel.
+Run the first command once per host and the second for each repository.
+
+```bash
+./install.sh --host --channel stable
+./install.sh --link=stable /path/to/your/repo
+```
+
+Each host that uses a linked checkout needs the same link root and channel.
+See [Linked install mode](docs/design/linked-install-mode.md) for the layout
+and how to switch versions.
+
 ### What Gets Installed
 
 ```
@@ -412,7 +437,7 @@ See [DEVELOPMENT.md](docs/guides/development.md) for complete guidelines.
 
 ## Releasing
 
-Releases are driven by `/repo:release` — install [repo](https://github.com/rjwalters/repo) for the release command. It runs the full methodology (pre-flight/CI gate, CHANGELOG completeness and version-drift gates, semver decision, tag, GitHub Release) and detects and honors Loom's bundled `scripts/version.sh` as its first-priority version tool:
+Releases are driven by `/repo:release` — install [repo](https://github.com/2AMLogic/repo) for the release command. It runs the full methodology (pre-flight/CI gate, CHANGELOG completeness and version-drift gates, semver decision, tag, GitHub Release) and detects and honors Loom's bundled `scripts/version.sh` as its first-priority version tool:
 
 ```bash
 ./scripts/version.sh bump patch --tag   # underlying mechanics; /repo:release orchestrates these

@@ -49,6 +49,8 @@ type Answer = Box<dyn FnMut(&Binding) -> anyhow::Result<Converged>>;
 /// The calls the pass made to `converge`, and what each answers.
 struct Fake {
     calls: RefCell<Vec<(String, String)>>,
+    /// `(account, due bindings)` of each batch the pass dispatched.
+    batches: RefCell<Vec<(String, usize)>>,
     answer: RefCell<Answer>,
     registered: RefCell<HashMap<String, Vec<(String, String)>>>,
 }
@@ -57,6 +59,7 @@ impl Fake {
     fn new(answer: impl FnMut(&Binding) -> anyhow::Result<Converged> + 'static) -> Self {
         Self {
             calls: RefCell::default(),
+            batches: RefCell::default(),
             answer: RefCell::new(Box::new(answer)),
             registered: RefCell::default(),
         }
@@ -79,18 +82,31 @@ impl Fake {
         now: u64,
         ready: &mut dyn FnMut(&str, &WaitReason) -> BindingReadiness,
     ) -> Pass {
-        let converge = |binding: &Binding, _hold: &dyn Fn() -> anyhow::Result<()>| {
-            self.calls
+        let converge = |account: &str, due: &[&Binding], _hold: &dyn Fn() -> anyhow::Result<()>| {
+            self.batches
                 .borrow_mut()
-                .push((binding.account.clone(), binding.repository.clone()));
-            (self.answer.borrow_mut())(binding)
+                .push((account.to_owned(), due.len()));
+            due.iter()
+                .map(|binding| {
+                    self.calls
+                        .borrow_mut()
+                        .push((binding.account.clone(), binding.repository.clone()));
+                    (self.answer.borrow_mut())(binding)
+                })
+                .collect()
         };
         let registered = |account: &str| Ok(self.registered.borrow().get(account).cloned());
         converge_pass(
             declared,
             &mut Inputs {
                 index,
-                converge: &converge,
+                seat: &|reference| {
+                    index
+                        .profiles(reference)
+                        .first()
+                        .map(|p| (Path::new("/"), p.as_path()))
+                },
+                converge_account: &converge,
                 ready,
                 registered: &registered,
             },
@@ -165,6 +181,7 @@ fn absent_account_wait_transitions_to_the_recorded_seat_and_retains_a_raced_dead
         volume: "volume-alice".into(),
         profile: "/fixture/alice".into(),
         gh_config: None,
+        gh_gateway: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
@@ -873,11 +890,12 @@ fn a_stop_landing_after_the_check_is_honoured_by_the_hold_probe() {
     std::fs::create_dir_all(&profile).unwrap();
     let index = index_of(&[descriptor("alice", &profile, true)]);
     let declared = parse(&config(&json!({"alice": [{"repository": URL}]})));
-    let converge = |_: &Binding, hold: &dyn Fn() -> anyhow::Result<()>| {
+    let converge = |_: &str, due: &[&Binding], hold: &dyn Fn() -> anyhow::Result<()>| {
         // The operator's `stop` lands between the pass's check and the mutation.
         session_hold::write_hold(&profile, session_hold::now_unix_ms()).unwrap();
-        hold()?;
-        Ok(Converged::Registered)
+        due.iter()
+            .map(|_| hold().map(|()| Converged::Registered))
+            .collect()
     };
     let registered = |_: &str| Ok(None);
     let mut state = ReconcileState::default();
@@ -885,7 +903,8 @@ fn a_stop_landing_after_the_check_is_honoured_by_the_hold_probe() {
         &declared,
         &mut Inputs {
             index: &index,
-            converge: &converge,
+            seat: &|_| None,
+            converge_account: &converge,
             ready: &mut |_, _| Unverified,
             registered: &registered,
         },
@@ -896,5 +915,390 @@ fn a_stop_landing_after_the_check_is_honoured_by_the_hold_probe() {
     assert!(
         state.bindings.memory.values().all(|m| m.failures == 0),
         "a hold is not a failure"
+    );
+}
+
+/// #16550: every due binding of an idle account is converged in ONE call, with
+/// per-binding backoff and failure isolation intact and reports in order.
+#[test]
+fn due_bindings_of_one_account_converge_in_one_batch_with_isolated_failures() {
+    let declared = parse(&config(&json!({
+        "alice": [{"repository": URL}, {"repository": OTHER}],
+        "bob": [{"repository": URL}],
+    })));
+    let fake = Fake::new(|binding| {
+        if binding.repository == OTHER {
+            Err(anyhow::anyhow!("slug collision"))
+        } else {
+            Ok(Converged::Registered)
+        }
+    });
+    let index = AccountIndex::default();
+    let mut state = ReconcileState::default();
+    let pass = fake.run(&declared, &index, &mut state, 0);
+    assert_eq!(
+        *fake.batches.borrow(),
+        [("alice".to_owned(), 2), ("bob".to_owned(), 1)],
+        "one batch per account"
+    );
+    assert!(matches!(pass.reports[0].outcome, Outcome::Registered));
+    assert!(matches!(pass.reports[1].outcome, Outcome::Failed { .. }));
+    assert!(matches!(pass.reports[2].outcome, Outcome::Registered));
+    // The failed binding alone backs off; its registered sibling is Present next pass.
+    let again = fake.run(&declared, &index, &mut state, 1);
+    assert!(matches!(again.reports[1].outcome, Outcome::BackingOff { .. }));
+    assert_eq!(
+        fake.batches.borrow()[2..],
+        [("alice".to_owned(), 1), ("bob".to_owned(), 1)],
+        "the backing-off binding is not re-offered to alice's batch"
+    );
+}
+
+/// #16550: an absent account fails EVERY due binding with the typed absence,
+/// and each keeps its early-retry wakeup once the account appears.
+#[test]
+fn an_absent_account_fails_every_due_binding_and_wakes_each_early() {
+    let declared = parse(&config(&json!({
+        "alice": [{"repository": URL}, {"repository": OTHER}],
+    })));
+    let present = Rc::new(Cell::new(false));
+    let exists = Rc::clone(&present);
+    let fake = Fake::new(move |_| {
+        if exists.get() {
+            Ok(Converged::Registered)
+        } else {
+            Err(AccountAbsent::ActingRoots.into())
+        }
+    });
+    let index = AccountIndex::default();
+    let mut state = ReconcileState::default();
+    let pass = fake.run(&declared, &index, &mut state, 0);
+    assert!(pass
+        .reports
+        .iter()
+        .all(|r| matches!(r.outcome, Outcome::Failed { .. })));
+    present.set(true);
+    let pass = fake.run_ready(&declared, &index, &mut state, 1, &mut |_, _| Ready);
+    assert_eq!(outcomes(&pass), [Outcome::Registered, Outcome::Registered]);
+    assert_eq!(*fake.batches.borrow().last().unwrap(), ("alice".to_owned(), 2));
+}
+
+/// #16550: an account name and its email alias are one seat — their due
+/// bindings share one batch, and each keeps its own key for backoff/reporting.
+#[test]
+fn a_name_and_its_email_alias_converge_in_one_batch() {
+    let declared = parse(&config(&json!({
+        "alice": [{"repository": URL}],
+        "alice@example.com": [{"repository": OTHER}],
+    })));
+    let mut alice = descriptor("alice", Path::new("/profiles/alice"), true);
+    alice.email = Some("alice@example.com".into());
+    let index = index_of(&[alice]);
+    let fake = Fake::new(|binding| {
+        if binding.repository == OTHER {
+            Err(anyhow::anyhow!("slug collision"))
+        } else {
+            Ok(Converged::Registered)
+        }
+    });
+    let mut state = ReconcileState::default();
+    let pass = fake.run(&declared, &index, &mut state, 0);
+    let batches = fake.batches.borrow();
+    assert_eq!(batches.len(), 1, "one batch for one seat: {batches:?}");
+    assert_eq!(batches[0].1, 2);
+    assert!(matches!(pass.reports[0].outcome, Outcome::Registered));
+    assert!(matches!(pass.reports[1].outcome, Outcome::Failed { .. }));
+    // Backoff stays per declared key: only the alias binding is deferred.
+    drop(batches);
+    let again = fake.run(&declared, &index, &mut state, 1);
+    assert!(matches!(again.reports[1].outcome, Outcome::BackingOff { .. }));
+}
+
+#[test]
+#[serial_test::serial]
+fn a_fallback_only_email_cannot_join_an_acting_seats_batch() {
+    use crate::tokens_pool::{account_registry::account_inventory, paths::per_repo_accounts_file};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let _profiles = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(root.path());
+    let profile = root.path().join("alice");
+    std::fs::create_dir(&profile).unwrap();
+    let inventory = || account_inventory(workspace.path(), AccountProvider::Codex).unwrap();
+    let alice = inventory()
+        .into_iter()
+        .find(|a| a.id.name == "alice")
+        .unwrap();
+    let email = "old@example.test";
+    let mut fallback = alice.clone();
+    fallback.email = Some(email.into());
+    let index = index_of(&[alice.clone(), fallback]);
+    let dir = root.path().join(".private-sessions/alice");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("workspace.json"), json!({
+        "schema_version": 1, "account": "alice", "profile": profile,
+        "engine": "test", "container": "alice", "repository": URL, "base": "main", "volume": "test"
+    }).to_string()).unwrap();
+
+    let declared = parse(&config(&json!({
+        "alice": [{"repository": URL}],
+        (email): [{"repository": URL}],
+    })));
+    let mut acting = [(workspace.path().to_path_buf(), vec![alice])];
+    let mut state = ReconcileState::default();
+    let pass = super::super::converge_bindings(
+        &declared,
+        &index,
+        &acting,
+        true,
+        &mut |_, _| Unverified,
+        &mut state,
+        0,
+    );
+    assert!(matches!(pass.reports[0].outcome, Outcome::Present));
+    assert!(matches!(pass.reports[1].outcome, Outcome::Failed { .. }));
+    assert_eq!(
+        state.bindings.memory[&(email.to_owned(), declared.bindings[1].key.clone())].waiting,
+        Some(WaitReason::AccountAbsent)
+    );
+
+    let registry = per_repo_accounts_file(workspace.path());
+    std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
+    std::fs::write(
+        registry,
+        json!({"version": 1, "accounts": [{
+            "provider": "codex", "name": "alice", "credential_kind": "codex_home",
+            "credential_reference": "alice", "enabled": true, "email": email
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    acting[0].1 = inventory();
+    let retry = super::super::converge_bindings(
+        &declared,
+        &index,
+        &acting,
+        true,
+        &mut |_, _| Unverified,
+        &mut state,
+        1,
+    );
+    assert_eq!(outcomes(&retry), [Outcome::Present, Outcome::Present]);
+}
+
+#[test]
+fn absent_account_across_multiple_bindings_logs_one_warn_on_cold_start_and_recovers() {
+    const THIRD: &str = "https://github.com/acme/sprockets";
+    const FOURTH: &str = "https://github.com/acme/cogs";
+
+    let declared = parse(&config(&json!({
+        "alice": [{"repository": URL}, {"repository": OTHER}, {"repository": THIRD}],
+        "bob": [{"repository": URL}, {"repository": OTHER}],
+    })));
+    let phase = Rc::new(Cell::new(0u8));
+    let current = Rc::clone(&phase);
+    let fake = Fake::new(move |binding| match (current.get(), binding.account.as_str()) {
+        (0, _) => Err(AccountAbsent::ActingRoots.into()),
+        (1, "alice") => Err(AccountAbsent::SelectedRoot.into()),
+        (1, _) => Err(AccountAbsent::ActingRoots.into()),
+        (2, "alice") => Ok(Converged::Registered),
+        (2, _) => Err(AccountAbsent::ActingRoots.into()),
+        (3, "alice") => Err(AccountAbsent::SelectedRoot.into()),
+        _ => Err(AccountAbsent::ActingRoots.into()),
+    });
+    let index = index_of(&[]);
+    let mut state = ReconcileState::default();
+
+    let mut pass = Pass::default();
+    let cold_logs = crate::test_log_capture::capture_logs(|| {
+        pass = fake.run(&declared, &index, &mut state, 1_000);
+    });
+    assert_eq!(pass.reports.len(), 5);
+    assert!(pass
+        .reports
+        .iter()
+        .all(|r| matches!(r.outcome, Outcome::Failed { .. })));
+    assert_eq!(state.bindings.memory.len(), 5);
+    assert!(state.bindings.memory.values().all(|m| {
+        m.failures == 1
+            && m.retry_at == 1_000 + BACKOFF_BASE_SECS
+            && m.waiting == Some(WaitReason::AccountAbsent)
+    }));
+
+    let cold_warns: Vec<&str> = cold_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    let cold_debugs: Vec<&str> = cold_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Debug)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    assert_eq!(cold_warns.len(), 2, "one WARN per absent account: {cold_warns:?}");
+    assert!(
+        cold_warns[0].contains(&format!("{KEY}.alice (3 bindings, first {URL})"))
+            && cold_warns[0].contains("retrying in 120s"),
+        "{}",
+        cold_warns[0]
+    );
+    assert!(
+        cold_warns[1].contains(&format!("{KEY}.bob (2 bindings, first {URL})"))
+            && cold_warns[1].contains("retrying in 120s"),
+        "{}",
+        cold_warns[1]
+    );
+    assert_eq!(cold_debugs.len(), 3, "remaining N-1 bindings at DEBUG: {cold_debugs:?}");
+    assert!(cold_debugs
+        .iter()
+        .any(|m| m.contains(&format!("{KEY}.alice ({OTHER})"))));
+    assert!(cold_debugs
+        .iter()
+        .any(|m| m.contains(&format!("{KEY}.alice ({THIRD})"))));
+    assert!(cold_debugs
+        .iter()
+        .any(|m| m.contains(&format!("{KEY}.bob ({OTHER})"))));
+
+    phase.set(1);
+    let expanded = parse(&config(&json!({
+        "alice": [
+            {"repository": URL},
+            {"repository": OTHER},
+            {"repository": THIRD},
+            {"repository": FOURTH},
+        ],
+        "bob": [{"repository": URL}, {"repository": OTHER}],
+    })));
+    let retry_logs = crate::test_log_capture::capture_logs(|| {
+        pass = fake.run(&expanded, &index, &mut state, 1_000 + BACKOFF_BASE_SECS);
+    });
+    assert!(pass
+        .reports
+        .iter()
+        .all(|r| matches!(r.outcome, Outcome::Failed { .. })));
+    assert!(
+        !retry_logs
+            .iter()
+            .any(|(level, _)| *level == log::Level::Warn),
+        "same episode must not re-WARN on retry or newly added binding: {retry_logs:?}"
+    );
+    let retry_debugs = retry_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Debug)
+        .count();
+    assert_eq!(retry_debugs, 6);
+
+    phase.set(2);
+    let recovered = fake.run_ready(
+        &declared,
+        &index,
+        &mut state,
+        1_000 + BACKOFF_BASE_SECS + 1,
+        &mut |account, _| {
+            if account == "alice" {
+                Ready
+            } else {
+                Missing
+            }
+        },
+    );
+    assert_eq!(
+        outcomes(&recovered)[..3],
+        [
+            Outcome::Registered,
+            Outcome::Registered,
+            Outcome::Registered
+        ]
+    );
+
+    phase.set(3);
+    let new_episode_logs = crate::test_log_capture::capture_logs(|| {
+        pass = fake.run(&declared, &index, &mut state, 1_000 + BACKOFF_BASE_SECS + 2);
+    });
+    let new_warns: Vec<&str> = new_episode_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    let new_debugs: Vec<&str> = new_episode_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Debug)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    assert_eq!(new_warns.len(), 1, "new absence episode warns once: {new_warns:?}");
+    assert!(new_warns[0].contains(&format!("{KEY}.alice (3 bindings, first {URL})")));
+    assert_eq!(new_debugs.len(), 2, "remaining bindings debugged: {new_debugs:?}");
+}
+
+#[test]
+fn distinct_per_repo_failures_for_present_account_still_warn_per_binding() {
+    const THIRD: &str = "https://github.com/acme/sprockets";
+
+    let declared = parse(&config(&json!({
+        "alice": [{"repository": URL}, {"repository": OTHER}, {"repository": THIRD}],
+    })));
+    let phase = Rc::new(Cell::new(0u8));
+    let current = Rc::clone(&phase);
+    let fake = Fake::new(move |binding| match (current.get(), binding.repository.as_str()) {
+        (_, URL) => Err(anyhow::anyhow!("firewalled repository")),
+        (0, OTHER) => Err(anyhow::anyhow!("conflicting base")),
+        (_, OTHER) => Err(anyhow::anyhow!("slug collision")),
+        (_, _) => Err(anyhow::anyhow!("firewalled repository")),
+    });
+    let index = index_of(&[]);
+    let mut state = ReconcileState::default();
+
+    let mut pass = Pass::default();
+    let first_logs = crate::test_log_capture::capture_logs(|| {
+        pass = fake.run(&declared, &index, &mut state, 1_000);
+    });
+    assert!(pass
+        .reports
+        .iter()
+        .all(|r| matches!(r.outcome, Outcome::Failed { .. })));
+    let first_warns: Vec<&str> = first_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    assert_eq!(first_warns.len(), 3, "each binding WARNs on first failure: {first_warns:?}");
+    assert!(first_warns[0].contains(&format!("{KEY}.alice ({URL}): firewalled repository")));
+    assert!(first_warns[1].contains(&format!("{KEY}.alice ({OTHER}): conflicting base")));
+    assert!(first_warns[2].contains(&format!("{KEY}.alice ({THIRD}): firewalled repository")));
+
+    let repeat_logs = crate::test_log_capture::capture_logs(|| {
+        fake.run(&declared, &index, &mut state, 1_000 + BACKOFF_BASE_SECS);
+    });
+    assert!(
+        !repeat_logs
+            .iter()
+            .any(|(level, _)| *level == log::Level::Warn),
+        "unchanged per-repo failures stay at DEBUG: {repeat_logs:?}"
+    );
+    assert_eq!(
+        repeat_logs
+            .iter()
+            .filter(|(level, _)| *level == log::Level::Debug)
+            .count(),
+        3
+    );
+
+    phase.set(1);
+    let changed_logs = crate::test_log_capture::capture_logs(|| {
+        fake.run(&declared, &index, &mut state, 1_000 + BACKOFF_BASE_SECS + 240);
+    });
+    let changed_warns: Vec<&str> = changed_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    assert_eq!(changed_warns.len(), 1, "only the changed repo error WARNs: {changed_warns:?}");
+    assert!(changed_warns[0].contains(&format!("{KEY}.alice ({OTHER}): slug collision")));
+    assert_eq!(
+        changed_logs
+            .iter()
+            .filter(|(level, _)| *level == log::Level::Debug)
+            .count(),
+        2
     );
 }

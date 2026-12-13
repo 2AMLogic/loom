@@ -38,10 +38,11 @@ impl Drop for DrawEnv {
     }
 }
 
-fn role_tick() -> DispatchContext {
+fn role_tick() -> DispatchContext<'static> {
     DispatchContext {
         intent: Intent::Probe,
         role_tick: true,
+        ..Default::default()
     }
 }
 
@@ -282,6 +283,7 @@ fn dispatch_tick(root: &Path, role: &str) -> (Option<String>, role_draw::RoleDra
     let context = DispatchContext {
         intent: Intent::Dispatch,
         role_tick: true,
+        ..Default::default()
     };
     let Decision::Preference {
         resolution, draw, ..

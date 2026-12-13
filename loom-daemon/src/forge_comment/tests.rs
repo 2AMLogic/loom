@@ -154,7 +154,8 @@ fn post_comment_surveys_stderr_on_failure() {
 /// graphql` calls answer the node-id lookup and the mutation — or fail too,
 /// when `graphql_ok` is false. Every call's `--input <file>` body lands in
 /// `gh.stdin.<n>` (n = 1-based call index) so the bodies can be compared byte
-/// for byte.
+/// for byte, and the credential it ran under in `gh.cred.<n>` (the reader's
+/// `GH_CONFIG_DIR`, else `writer`).
 fn temp_stub_gh_rest_limited(rest_stderr: &str, graphql_ok: bool) -> StubGh {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().display();
@@ -171,6 +172,7 @@ fn temp_stub_gh_rest_limited(rest_stderr: &str, graphql_ok: bool) -> StubGh {
         "#!/bin/sh
 echo \"$@\" >> {d}/gh.args
 n=$(wc -l < {d}/gh.args | tr -d ' ')
+echo \"${{GH_CONFIG_DIR:-writer}}\" > {d}/gh.cred.$n
 in={d}/gh.stdin.$n
 prev=
 for a in \"$@\"; do [ \"$prev\" = --input ] && cat \"$a\" > \"$in\"; prev=\"$a\"; done
@@ -228,6 +230,74 @@ fn rest_rate_limit_falls_back_to_graphql_add_comment_byte_identically() {
 
     let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
     assert_eq!(parsed["html_url"], "https://github.com/o/r/issues/42#issuecomment-7");
+}
+
+/// #16870: on a reader-routed host the writer is never used for reads
+/// (#12394), and the fallback's node-id lookup is a read whose argv names no
+/// repository (`gh api graphql --input <file>`), so the facade has no route to
+/// offer a reader and sheds it — the `addComment` mutation was never reached
+/// while the REST pool was exhausted. The lookup is about the `nwo`
+/// `post_comment` already holds, so it must be routed for it.
+#[test]
+fn rest_rate_limit_falls_back_to_graphql_on_a_reader_routed_host() {
+    use crate::forge_identity::{Placement, RouteDecision};
+    use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
+    use crate::gh_invocation::test_routing::{self, TestRouting};
+
+    let _env = DefaultDashboardEnv::hold();
+    let stub = temp_stub_gh_rest_limited("HTTP 403: API rate limit exceeded for user ID 1.", true);
+    // The fixture hands `post_comment` a checkout of the repo, as a daemon
+    // caller does: with no route of its own, the read is attributed to the
+    // checkout's `origin`, and a host with a reader pool for that owner sheds
+    // it instead of spending the writer (the reported symptom).
+    let checkout = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| crate::test_git_helpers::run(checkout.path(), args);
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "https://github.com/o/r.git"]);
+    let reader = tempfile::tempdir().unwrap();
+    let routing = test_routing::install_with_program(
+        TestRouting {
+            decision: RouteDecision::Reader {
+                dir: reader.path().to_path_buf(),
+                app_id: "fixture-reader".into(),
+                placement: Placement::Home,
+            },
+            env: DeriveEnv::default(),
+            checkout: CwdAnswer::Unresolved,
+        },
+        stub.path().join("gh"),
+    );
+
+    let response =
+        post_comment(stub.path().join("gh"), Some(checkout.path()), "o/r", 42, false, "b")
+            .expect("GraphQL fallback answers on a reader-routed host");
+    let attempts = test_routing::seen();
+    drop(routing);
+
+    let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(parsed["html_url"], "https://github.com/o/r/issues/42#issuecomment-7");
+
+    let ops: Vec<&str> = attempts.iter().map(|a| a.op).collect();
+    assert_eq!(
+        ops,
+        [
+            "comment.post",
+            "comment.graphql_subject_id",
+            "comment.graphql_add"
+        ],
+        "REST POST, the node-id lookup, the mutation: {attempts:?}"
+    );
+    let lookup = &attempts[1];
+    assert_eq!(lookup.route_slug.as_deref(), Some("o/r"), "routed for nwo: {lookup:?}");
+    assert!(!lookup.shed, "the lookup must reach a reader: {lookup:?}");
+    let credential = std::fs::read_to_string(stub.path().join("gh.cred.2"))
+        .expect("the lookup ran, under a named credential");
+    assert_eq!(credential.trim(), reader.path().to_str().unwrap());
+    // Read-only: the mutation stays on the writer.
+    assert_eq!(attempts[2].route_slug, None, "{:?}", attempts[2]);
+    assert!(!attempts[2].shed, "{:?}", attempts[2]);
+    let mutation = recorded_json(&stub, 3);
+    assert_eq!(mutation["variables"]["subjectId"], "I_node42");
 }
 
 #[test]

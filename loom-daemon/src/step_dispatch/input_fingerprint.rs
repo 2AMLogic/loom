@@ -30,14 +30,11 @@
 //! - `checks`: the required-check rollup at the head, as
 //!   [`crate::judge_backstop::HeadCi::fingerprint`] spells it (pending flag
 //!   plus a digest of the failing set).
-//! - `trusted`: [`trusted_field`] — the identity of the trusted comments,
-//!   with the dispatch's own bookkeeping comments (lease records, claim
-//!   activity, stand-downs) left out. Each identity folds in the entry's last
-//!   edit ([`trusted_from_comments`]), so an edited ruling reads as a change,
-//!   not only a new one.
-//! - `reviews`: [`reviews_field`] — the trusted formal PR reviews, each by
-//!   id and state ([`trusted_from_reviews`]), so a new review at the same
-//!   head, and a review dismissed or changed, read as changes.
+//! - `trusted`: a versioned value containing the digest of trusted comments
+//!   by id and last edit (excluding bookkeeping), trusted formal reviews by
+//!   id and state, and the effective authorization digest for a hold
+//!   re-evaluation. Older captains compare this field as an opaque string.
+//!   Older workers sent only the comment digest and cannot establish equality.
 //!
 //! # Where the worker gets them
 //!
@@ -96,10 +93,6 @@ pub struct InputFingerprint {
     pub checks: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted: Option<String>,
-    /// The trusted formal reviews ([`trusted_from_reviews`]); `None` when
-    /// they were not read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reviews: Option<String>,
 }
 
 /// How two fingerprints of one kind compare.
@@ -206,7 +199,6 @@ impl InputFingerprint {
             self.labels.as_deref(),
             self.checks.as_deref(),
             self.trusted.as_deref(),
-            self.reviews.as_deref(),
         ];
         if needs_base(kind) {
             v.push(self.base.as_deref());
@@ -220,7 +212,23 @@ impl InputFingerprint {
     pub fn is_complete_for(&self, kind: &str) -> bool {
         let shas_ok = self.head.as_deref().is_some_and(|h| !h.is_empty())
             && (!needs_base(kind) || self.base.as_deref().is_some_and(|b| !b.is_empty()));
-        shas_ok && self.used(kind).iter().all(Option::is_some)
+        let components = if kind == "champion_hold_reevaluate" {
+            3
+        } else {
+            2
+        };
+        let trusted_read = self
+            .trusted
+            .as_deref()
+            .and_then(|v| v.strip_prefix(TRUSTED_VERSION))
+            .is_some_and(|v| {
+                v.split('/')
+                    .take(components)
+                    .filter(|s| !s.is_empty())
+                    .count()
+                    == components
+            });
+        shas_ok && trusted_read && self.used(kind).iter().all(Option::is_some)
     }
 
     /// Compare `self` with `other` for a step of `kind` (module docs).
@@ -235,6 +243,21 @@ impl InputFingerprint {
             Comparison::Changed
         }
     }
+}
+
+// Legacy workers sent `t<count>:<digest>`. A new captain treats those
+// fingerprints as incomplete, including when both sides came from old workers.
+const TRUSTED_VERSION: &str = "v2/";
+
+/// All trusted inputs travel in the field the original captain compares.
+/// Each component is already a digest produced from a complete observation.
+pub(crate) fn trusted_inputs(comments: &str, reviews: &str, hold_auth: Option<&str>) -> String {
+    let mut field = format!("{TRUSTED_VERSION}{comments}/{reviews}");
+    if let Some(auth) = hold_auth {
+        field.push('/');
+        field.push_str(auth);
+    }
+    field
 }
 
 /// The first 16 hex chars of `text`'s SHA-256 digest.
@@ -333,7 +356,7 @@ pub fn trusted_from_comments(comments: &[serde_json::Value]) -> Option<String> {
     Some(trusted_field(entries.iter().map(|(id, body)| (id.as_str(), *body))))
 }
 
-/// The `reviews` field for the trusted formal reviews `entries`, each
+/// The reviews component for the trusted formal reviews `entries`, each
 /// `(id, state)`: the caller has already kept only trusted authors. The
 /// entries are sorted by id, so a new review at the same head is a change,
 /// and so is one dismissed or changed in state, since the state is part of
@@ -349,7 +372,7 @@ pub fn reviews_field<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) 
     format!("r{}:{}", named.len(), digest(&named.join("\n")))
 }
 
-/// The `reviews` field for the trusted review objects `reviews` (REST
+/// The reviews component for the trusted review objects `reviews` (REST
 /// `pulls/{n}/reviews` records, already filtered to trusted authors): each
 /// `r<id>` with its state. `None` (unread) when a review carries no id or
 /// state: a listing that cannot be read whole proves nothing. Pure.
@@ -359,7 +382,10 @@ pub fn trusted_from_reviews(reviews: &[serde_json::Value]) -> Option<String> {
         .iter()
         .map(|r| {
             let id = r.get("id")?.as_u64()?;
-            let state = r.get("state")?.as_str()?;
+            let state = r.get("state")?.as_str()?.trim();
+            if state.is_empty() {
+                return None;
+            }
             Some((format!("r{id}"), state))
         })
         .collect::<Option<Vec<_>>>()?;
@@ -381,6 +407,129 @@ pub fn checks_field(state: &str, holds: bool, started_at: Option<&str>) -> Strin
     let state = state.trim().to_ascii_lowercase();
     let started = started_at.unwrap_or_default();
     format!("s{}:{}", u8::from(holds), digest(&format!("{state}\n{started}")))
+}
+
+/// The `checks` field on the direct backend (#16781), from the facts the
+/// draw's own Judge CI hold read at the head
+/// ([`crate::pr_planning::CiGateFacts`]): `None` unless CI there is
+/// settled, every row was read ([`CiGateFacts::complete`]) and there is at
+/// least one row. Stuck CI and a head with no rows are the worklist's `none`
+/// case ([`crate::step_dispatch::gather::summary_checks`]): the Judge's
+/// answer there turns on the head's age, which no input records. The value
+/// carries the row count and the per-row conclusion digest, so a settled
+/// head that goes from green to red with the same counts reads as a change;
+/// its `d` prefix keeps it from ever equalling a worklist value
+/// ([`checks_field`], `s0:`/`s1:`), so a host that changes backend reads
+/// `Changed`, never `Equal`. Pure.
+///
+/// [`CiGateFacts::complete`]: crate::pr_planning::CiGateFacts::complete
+#[must_use]
+pub fn checks_field_direct(facts: &crate::pr_planning::CiGateFacts) -> Option<String> {
+    let rows = facts.check_runs + facts.statuses;
+    (facts.state == Some(crate::judge_backstop::CiState::Settled)
+        && !facts.settled_red
+        && facts.complete
+        && rows > 0)
+        .then(|| format!("d{rows}:{:016x}", facts.rows_digest))
+}
+
+/// Why a drawn scoped step got no inputs (#16781): a closed set, one
+/// counter each on the dispatch tick span
+/// (`loom.dispatch.<kind>_inputs.skip.<reason>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepInputSkip {
+    /// No CI source for the backend at all.
+    BackendDirect,
+    /// No check summary, and no fresh, whole CI read at the head this pass.
+    NoChecks,
+    /// CI there is `none`, empty or stuck: the answer turns on head age.
+    ChecksUndecided,
+    /// The PR has no issue-listing row.
+    NoRow,
+    /// The open-PR listing named no head.
+    NoHead,
+    /// No cached comment listing for the row's `updated_at`.
+    NoListing,
+    /// The cached listing's total differs from the row's comment count.
+    CountMismatch,
+    /// A trusted comment could not be read whole.
+    UntrustedListing,
+    /// The fingerprint misses an input the kind uses.
+    Incomplete,
+    /// An independent second review (#16709): time-only by design.
+    SecondReview,
+}
+
+impl StepInputSkip {
+    /// Every reason, in counter order.
+    pub const ALL: [Self; 10] = [
+        Self::BackendDirect,
+        Self::NoChecks,
+        Self::ChecksUndecided,
+        Self::NoRow,
+        Self::NoHead,
+        Self::NoListing,
+        Self::CountMismatch,
+        Self::UntrustedListing,
+        Self::Incomplete,
+        Self::SecondReview,
+    ];
+
+    /// The reason's wire name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BackendDirect => "backend_direct",
+            Self::NoChecks => "no_checks",
+            Self::ChecksUndecided => "checks_undecided",
+            Self::NoRow => "no_row",
+            Self::NoHead => "no_head",
+            Self::NoListing => "no_listing",
+            Self::CountMismatch => "count_mismatch",
+            Self::UntrustedListing => "untrusted_listing",
+            Self::Incomplete => "incomplete",
+            Self::SecondReview => "second_review",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|r| *r == self)
+            .unwrap_or_default()
+    }
+}
+
+/// How many drawn steps of one kind got inputs, and why the rest did not
+/// ([`StepInputSkip`]), summed over a tick's repos (#16781).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StepInputStats {
+    pub set: u64,
+    skip: [u64; StepInputSkip::ALL.len()],
+}
+
+/// Dispatch counters by scoped step wire name.
+pub type InputCounts = std::collections::BTreeMap<&'static str, StepInputStats>;
+
+impl StepInputStats {
+    /// Count one step that got no inputs, for `reason`.
+    pub fn note_skip(&mut self, reason: StepInputSkip) {
+        self.skip[reason.index()] += 1;
+    }
+
+    /// How many steps got no inputs for `reason`.
+    #[must_use]
+    pub fn skipped(&self, reason: StepInputSkip) -> u64 {
+        self.skip[reason.index()]
+    }
+
+    /// Add `other`'s counts to these.
+    pub fn add(&mut self, other: &Self) {
+        self.set += other.set;
+        for (a, b) in self.skip.iter_mut().zip(other.skip) {
+            *a += b;
+        }
+    }
 }
 
 #[cfg(test)]

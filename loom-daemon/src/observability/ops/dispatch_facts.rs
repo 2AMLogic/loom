@@ -137,6 +137,7 @@ pub fn discovery_attributes(d: &crate::discovery::SnapshotStats) -> Vec<(String,
         ("loom.discovery.live_reads.markers".into(), d.live_reads.markers.to_string()),
         ("loom.discovery.live_reads.ci".into(), d.live_reads.ci.to_string()),
     ];
+    out.extend(step_input_attributes(&d.step_inputs));
     if let Some(reason) = &d.fallback_reason {
         out.push(("loom.discovery.fallback_reason".into(), reason.clone()));
     }
@@ -160,6 +161,31 @@ pub fn discovery_attributes(d: &crate::discovery::SnapshotStats) -> Vec<(String,
     }
     if let Some(age) = d.oldest_watermark_age_secs {
         out.push(("loom.discovery.oldest_watermark_age_secs".into(), age.to_string()));
+    }
+    out
+}
+
+/// Preserve the Judge series even on an empty tick. Emit the same counters
+/// independently for each other scoped kind observed on this tick.
+#[must_use]
+pub fn step_input_attributes(
+    counts: &crate::step_dispatch::input_fingerprint::InputCounts,
+) -> Vec<(String, String)> {
+    use crate::step_dispatch::input_fingerprint::{StepInputSkip, SCOPED_KINDS};
+    let mut out = Vec::new();
+    for kind in SCOPED_KINDS {
+        let stats = match counts.get(kind) {
+            Some(stats) => *stats,
+            None if kind == "judge" => Default::default(),
+            None => continue,
+        };
+        out.push((format!("loom.dispatch.{kind}_inputs.set"), stats.set.to_string()));
+        for reason in StepInputSkip::ALL {
+            out.push((
+                format!("loom.dispatch.{kind}_inputs.skip.{}", reason.as_str()),
+                stats.skipped(reason).to_string(),
+            ));
+        }
     }
     out
 }
@@ -363,6 +389,15 @@ mod tests {
                 markers: 3,
                 ci: 1,
             },
+            step_inputs: {
+                use crate::step_dispatch::input_fingerprint::{StepInputSkip, StepInputStats};
+                let mut s = StepInputStats::default();
+                s.set = 4;
+                s.note_skip(StepInputSkip::NoListing);
+                s.note_skip(StepInputSkip::NoListing);
+                s.note_skip(StepInputSkip::BackendDirect);
+                [("judge", s), ("doctor", StepInputStats::default())].into()
+            },
         };
         let report = TickReport {
             discovery: Some(mirror),
@@ -388,6 +423,19 @@ mod tests {
         assert_eq!(get("loom.discovery.live_reads.landed"), Some("2"));
         assert_eq!(get("loom.discovery.live_reads.markers"), Some("3"));
         assert_eq!(get("loom.discovery.live_reads.ci"), Some("1"));
+        assert_eq!(get("loom.dispatch.doctor_inputs.set"), Some("0"));
+        // #16781: every Judge input key, a 0 included.
+        assert_eq!(get("loom.dispatch.judge_inputs.set"), Some("4"));
+        assert_eq!(get("loom.dispatch.judge_inputs.skip.no_listing"), Some("2"));
+        assert_eq!(get("loom.dispatch.judge_inputs.skip.backend_direct"), Some("1"));
+        assert_eq!(get("loom.dispatch.judge_inputs.skip.count_mismatch"), Some("0"));
+        assert_eq!(
+            attrs
+                .iter()
+                .filter(|(k, _)| k.starts_with("loom.dispatch.judge_inputs."))
+                .count(),
+            11
+        );
         for (key, _) in &attrs {
             assert!(
                 crate::telemetry::ops::OPS_SPAN_ATTRIBUTE_KEYS.contains(&key.as_str()),
@@ -410,6 +458,32 @@ mod tests {
         assert_eq!(get("loom.discovery.worklist.outcome"), None);
         assert_eq!(get("loom.discovery.worklist.latency_ms"), None);
         assert_eq!(get("loom.discovery.repos.requested"), None);
+    }
+
+    /// #16781: the Judge input keys survive the gateway collector too.
+    #[test]
+    fn the_collector_keeps_every_step_input_key() {
+        const CONFIG: &str =
+            include_str!("../../../../defaults/observability/collector/config.yaml");
+        let mut span = false;
+        let mut keep = std::collections::BTreeSet::new();
+        for line in CONFIG.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("- context:") {
+                span = rest.trim() == "span";
+            }
+            if span && t.contains("keep_keys(") {
+                keep.extend(t.split('"').skip(1).step_by(2).map(str::to_string));
+            }
+        }
+        let counts = crate::step_dispatch::input_fingerprint::SCOPED_KINDS
+            .into_iter()
+            .map(|kind| (kind, Default::default()))
+            .collect();
+        let keys = step_input_attributes(&counts);
+        for (key, _) in keys {
+            assert!(keep.contains(&key), "collector span keep_keys lacks {key}");
+        }
     }
 
     #[test]

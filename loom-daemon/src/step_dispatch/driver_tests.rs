@@ -143,6 +143,102 @@ fn a_fixes_only_listing_keeps_the_steps_that_add_no_code() {
     assert_eq!(steps(&fix), before, "red-main fixes keep every step");
 }
 
+#[test]
+fn the_final_champion_gate_is_reported_once_per_transition() {
+    use super::super::gather::Gathered;
+    use super::super::item_draw::ExcludedItem;
+    use super::super::outcome_ledger::{CooldownCause, OutcomeLedger};
+    use super::super::reeval_ladder::Reeval;
+    use crate::step_role::StepRole;
+    use crate::work_finder::step_item::Verdict;
+
+    let mut driver = StepDriver::default();
+    let repo = "acme/one";
+    let now = Utc::now();
+    let until = now + chrono::Duration::minutes(10);
+    let step = StepRole::ChampionMerge;
+    let gathered = Gathered {
+        heads: HashMap::from([(60, "bbbbbbb".into())]),
+        reevals: HashMap::from([(
+            60,
+            Reeval {
+                step,
+                rung: 4,
+                next: until,
+                head: Some("aaaaaaa".into()),
+            },
+        )]),
+        ..Gathered::default()
+    };
+    let mut ledger = OutcomeLedger::default();
+    ledger.arm(60, step, until, CooldownCause::CaptainHold, now);
+    let windows = ledger.snapshot(now);
+    let pool = workspace(0, repo, &forge()).weighing;
+    let mut excluded = pool.clone();
+    let pos = excluded
+        .pool
+        .iter()
+        .position(|c| c.item.pr == Some(60))
+        .unwrap();
+    let champion = excluded.pool.remove(pos).item;
+    use crate::types::QueueDisposition;
+    let mut tick = |w: &super::super::item_draw::Weighing,
+                    draw: Option<(QueueDisposition, Option<&str>)>| {
+        let mut messages = Vec::new();
+        let mut gates = ChampionGates::from_weighing(now, &gathered, &windows, w);
+        if let Some((disposition, detail)) = draw {
+            gates.finish_draw(60, disposition, detail);
+        }
+        driver.note_champion_gate(repo, gates, |pr, line| {
+            if pr == 60 {
+                messages.push(line.to_owned());
+            }
+        });
+        messages
+    };
+    for reason in [
+        Exclusion::Pass(PassReason::QueueMembershipUnknown),
+        Exclusion::CoolingDown,
+    ] {
+        let mut item = champion.clone();
+        if let Exclusion::Pass(r) = reason {
+            item.verdict = Verdict::Pass(r);
+        }
+        excluded.excluded_items.push(ExcludedItem {
+            item,
+            exclusion: reason,
+            gate_until: (reason == Exclusion::CoolingDown).then_some(until),
+        });
+        let lines = tick(&excluded, None);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("not drawn at head bbbbbbb"));
+        assert!(lines[0].contains(if reason == Exclusion::CoolingDown {
+            "captain_hold"
+        } else {
+            "queue_membership_unknown"
+        }));
+        assert!(tick(&excluded, None).is_empty());
+        excluded.excluded_items.pop();
+    }
+    let deferred = Some((QueueDisposition::DeferredCapacity, Some("writer_rate_limited")));
+    assert!(tick(&pool, deferred)[0].contains("deferred at head bbbbbbb: writer_rate_limited"));
+    assert!(tick(&pool, deferred).is_empty());
+    let ran = Some((QueueDisposition::Dispatched, None));
+    assert!(tick(&pool, ran)[0].contains("dispatched at head bbbbbbb"));
+    assert!(tick(&pool, ran).is_empty());
+    let mut red = pool;
+    shape_pool(
+        &mut red,
+        &DrawClaims::default(),
+        ListingState {
+            fixes_only: true,
+            ..fresh()
+        },
+    );
+    assert!(tick(&red, None)[0].contains("red_main_only"));
+    assert!(tick(&red, None).is_empty());
+}
+
 /// #13367: a direct-mode repo keeps its configured merge limit, whatever its
 /// eligible debt; only queue mode applies the demand rule.
 #[test]
@@ -299,6 +395,7 @@ fn fleet_capacity_tick(case: FleetCapacityCase) -> (TickReport, HeartbeatRequest
         starvation: Starvation::default(),
         requests: None,
         recheck: crate::discovery::recheck::Shared::default(),
+        champion_gates: HashMap::new(),
     };
     let report = driver.tick(&TickInputs {
         pool: &pool,

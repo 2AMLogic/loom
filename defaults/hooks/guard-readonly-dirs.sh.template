@@ -4,9 +4,15 @@
 # TEMPLATE: Copy this file, remove the .template suffix, and customize
 # the PROTECTED_DIRS array for your project:
 #
-#   cp defaults/hooks/guard-readonly-dirs.sh.template .loom/hooks/guard-readonly-dirs.sh
-#   chmod +x .loom/hooks/guard-readonly-dirs.sh
+#   cp defaults/hooks/guard-readonly-dirs.sh.template .loom-project/hooks/guard-readonly-dirs.sh
+#   chmod +x .loom-project/hooks/guard-readonly-dirs.sh
 #   # Edit PROTECTED_DIRS in the copied file
+#
+# `.loom-project/hooks/` is the consumer-owned home for a repo's own hook
+# (#16396): `.loom/hooks/` is Loom-managed, and a linked install replaces it
+# with a read-only symlink that cannot hold this file. The hook-wiring.sh
+# launcher reads `.loom-project/hooks/` for a hook Loom does not ship, so the
+# copy can be wired through it like any other.
 #
 # Then register it in .claude/settings.json:
 #
@@ -15,7 +21,7 @@
 #       "PreToolUse": [
 #         {
 #           "matcher": "Edit|Write",
-#           "hooks": [{ "type": "command", "command": ".loom/hooks/guard-readonly-dirs.sh" }]
+#           "hooks": [{ "type": "command", "command": ".loom-project/hooks/guard-readonly-dirs.sh" }]
 #         }
 #       ]
 #     }
@@ -66,7 +72,7 @@ _loom_hook_log_dir() {
         local d=""
         d="$(git rev-parse --git-common-dir 2>/dev/null)" || d=""
         if [[ -n "$d" ]]; then
-            d="$(cd "$d/.." 2>/dev/null && pwd)" || d=""
+            d="$(CDPATH='' cd -- "$d/.." 2>/dev/null && pwd)" || d=""
         fi
         if [[ -n "$d" ]]; then
             HOOK_LOG_DIR="$d/.loom/logs"

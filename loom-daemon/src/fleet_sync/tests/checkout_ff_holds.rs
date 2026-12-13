@@ -320,7 +320,7 @@ fn a_resume_pending_at_boot_means_no_fetch_and_no_write() {
     assert!(!online_at_boot(true, &pending()));
     let mut memory = Memory::default();
 
-    let found = boot_step(&mut memory, roots, true, &pending);
+    let found = boot_step(&mut memory, roots, true, &pending, &Default::default());
     assert_eq!((found.probes, found.fetches), (0, 0), "no ls-remote, no fetch: {found:?}");
     let report = only(&found);
     assert_eq!(report.state, CheckoutState::Behind, "{report:?}");
@@ -334,12 +334,12 @@ fn a_resume_pending_at_boot_means_no_fetch_and_no_write() {
         draining: true,
         ..h0()
     };
-    let found = boot_step(&mut memory, roots, true, &paused);
+    let found = boot_step(&mut memory, roots, true, &paused, &Default::default());
     assert_eq!((found.probes, found.fetches), (0, 0));
     assert_eq!(snapshot(&fx.host), before);
 
     // H5 has finished: the same pass asks, fetches and fast-forwards.
-    let found = boot_step(&mut memory, roots, true, &h0);
+    let found = boot_step(&mut memory, roots, true, &h0, &Default::default());
     assert_eq!((found.probes, found.fetches), (1, 1), "{found:?}");
     assert_eq!(only(&found).state, CheckoutState::FastForwarded);
     assert_eq!(fx.head(), fx.origin_tip());
@@ -360,7 +360,7 @@ fn the_hold_is_read_again_before_each_merge_at_boot() {
         }
     };
     let roots = std::slice::from_ref(&fx.host);
-    let found = boot_step(&mut Memory::default(), roots, true, &gate);
+    let found = boot_step(&mut Memory::default(), roots, true, &gate, &Default::default());
     assert_eq!(only(&found).state, CheckoutState::Behind, "{found:?}");
     assert_eq!(snapshot(&fx.host), before);
     assert!(reads.get() >= 2, "read once for the network and again for the write");

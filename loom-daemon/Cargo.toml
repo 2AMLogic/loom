@@ -6,6 +6,7 @@ license.workspace = true
 edition = "2021"
 
 [dependencies]
+graphql-parser = "0.4"
 # `taskdump` backs the SIGUSR1 task dump (#12079). It is enabled for Linux
 # only (see the target table below): tokio refuses to compile `taskdump` on any
 # other OS, which broke the aarch64-apple-darwin build. task_dump.rs already
@@ -27,9 +28,17 @@ dirs = "7.0"
 base64 = "0.23"
 rusqlite = { version = "0.43", features = ["bundled"] }
 regex = "1.12"
+# Source ranges distinguish issue declarations from inline and fenced examples.
+pulldown-cmark = { version = "0.13", default-features = false }
 clap = { version = "4.6", features = ["derive", "env"] }
 sha2 = "0.11.0"
 hex = "0.4.3"
+# The Rust destructive-command guard (epic #17177, ADR 0028), linked for
+# `loom-daemon guard bash`. Pinned to a release tag; Cargo.lock records the
+# commit it resolved to (v0.1.0 = a35ffe2b), so a moved tag cannot change the
+# build silently. Upgrade by PR to the next tag. The crate is pure (it
+# records nothing); `guard_shadow` records its verdict.
+loom-guard = { version = "0.1", git = "https://github.com/2AMLogic/loom-guard", tag = "v0.1.0" }
 toml = "1.1"
 # Minimal async HTTP client for the observability exporter (#4705): JSON-over-
 # HTTPS push only, no TLS-backend duplication with other tooling in this repo.
@@ -101,6 +110,12 @@ tokio = { workspace = true, features = ["taskdump"] }
 # allocator.
 tikv-jemallocator = { version = "0.6", features = ["stats"] }
 tikv-jemalloc-sys = { version = "0.6", features = ["stats"] }
+# Landlock LSM rulesets behind `sandbox exec` (cli/sandbox_exec.rs, #17185):
+# kernel-enforced write confinement for a harness process tree, replacing the
+# guard's command-text guess with the kernel's own answer. Linux only — the
+# LSM does not exist elsewhere, and the launcher execs unsandboxed there.
+# Pure Rust; no native build requirement and no licence new to `deny.toml`.
+landlock = "0.4.8"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

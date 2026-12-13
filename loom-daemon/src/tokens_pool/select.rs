@@ -144,6 +144,9 @@ pub struct SelectedToken {
     /// with no manifest row at all — a hand-provisioned pool never had one
     /// to carry, so this is never fabricated (issue #5609).
     pub upstream_id: Option<String>,
+    /// Whether `tokens.cacheAffinity` matched its preferred account (`Some(true)`),
+    /// missed (`Some(false)`), or was inert/pinned (`None`).
+    pub cache_affinity_hit: Option<bool>,
 }
 
 /// No tokens available — bootstrap has not been run, or all are bad.
@@ -914,6 +917,7 @@ fn collect_ranked_candidates(
             key,
             mode: "ranked",
             upstream_id,
+            cache_affinity_hit: None,
         });
         if let Some(cap) = cap {
             if out.len() >= cap {
@@ -1066,6 +1070,7 @@ fn try_allowlist(
             // available — `exclude` already strips non-Claude names before
             // this function ever sees them, so no filtering happens here.
             upstream_id: None,
+            cache_affinity_hit: None,
         });
     }
     None
@@ -1109,6 +1114,7 @@ fn try_random(
             mode: "random",
             // Patched by the caller (`select_token`) — see `try_allowlist`.
             upstream_id: None,
+            cache_affinity_hit: None,
         });
     }
     None
@@ -1247,7 +1253,10 @@ pub fn select_token_for_class_and_role(
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
     let tokens_dir = resolve_tokens_dir(workspace);
     let affinity = Affinity::resolve(workspace, &tokens_dir, role);
-    let selected = select_inner(workspace, &tokens_dir, rng, model_class, &affinity)?;
+    let mut selected = select_inner(workspace, &tokens_dir, rng, model_class, &affinity)?;
+    if affinity.is_enabled() {
+        selected.cache_affinity_hit = Some(affinity.preferred() == Some(selected.name.as_str()));
+    }
     // Record only after a token is actually in hand, so a failed selection
     // never rewrites the key and steals the next spawn's cache hit.
     affinity.record(&tokens_dir, &selected.name);

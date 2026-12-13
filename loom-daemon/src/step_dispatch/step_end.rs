@@ -16,7 +16,9 @@
 //!    ([`outcome_ledger::parse_outcome_line`]);
 //! 4. [`outcome_ledger::classify`] the two, and record the result
 //!    ([`SweepRegistry::record_step_outcome`]), which arms the cooldowns the
-//!    next draw reads;
+//!    next draw reads. A Builder attempt that ran on the GLM route and failed
+//!    has its issue inputs read here, with the lock released, and counts
+//!    toward the issue's Codex pin (#16802, [`super::glm_escalation`]);
 //! 5. publish `step.item.{N}.ended` ([`SweepRegistry::emit_step_ended`],
 //!    #12152), the step's terminal bus event, from which the narration sink
 //!    narrates a merged PR's public-feed `completion`.
@@ -40,12 +42,13 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use super::glm_escalation;
 use super::outcome_ledger::{self, PostState};
 use super::session_ledger;
 use crate::observability::lifecycle::MEMORY_CEILING_CLASS;
 use crate::step_role::StepRole;
 use crate::sweep_registry::step_ledger::StepRun;
-use crate::sweep_registry::step_spawn::ended::{self, EndedStep};
+use crate::sweep_registry::step_spawn::ended::{self, EndedStep, PrRecovery};
 use crate::sweep_registry::step_spawn::{StepRefusal, StepSpawnRequest};
 use crate::sweep_registry::SweepRegistry;
 
@@ -129,6 +132,11 @@ fn seat_dirty_line(text: &str) -> Option<outcome_ledger::StepOutcome> {
 /// whatever the forge post-state: the launch died on the provider, so the
 /// pair arms no cooldown and the run is not counted for the repeat cap.
 ///
+/// #17036: the PR a Builder step's claim release opened from its pushed
+/// branch (`step.attempt.pr_recovery`) is the step's verdict outright, and a
+/// recovery that was refused turns an outcome that said only `unclassified`
+/// into one that names the branch.
+///
 /// No cancel carve-out is needed here, unlike the two `step_failure`s: the
 /// flag is set only by the exit-time provider feedback, which the cancel
 /// path (`reaper::finish_cancel`, the only producer of `StepEnd::Cancelled`)
@@ -200,6 +208,22 @@ pub fn run_of(
             _ => outcome,
         }
     };
+    // #17036: the PR a Builder step's claim release opened from its pushed
+    // branch is the step's result, whatever was written or read: the PR
+    // exists, so a post-state read that failed (`probe_failed`) must not
+    // misreport it. A recovery the adopt path refused only names the branch
+    // where the outcome said nothing (`unclassified`); a cause already on
+    // record is the more specific story and stays.
+    let outcome = match step.attempt.pr_recovery {
+        Some(recovery @ PrRecovery::Opened(_)) => recovery.ledger_outcome(),
+        Some(recovery @ PrRecovery::Refused)
+            if outcome.class == outcome_ledger::OutcomeClass::Failed
+                && outcome.reason == outcome_ledger::UNCLASSIFIED =>
+        {
+            recovery.ledger_outcome()
+        }
+        _ => outcome,
+    };
     // #16273: a death at the scope's memory ceiling is the item's own,
     // deterministic failure whatever the exit otherwise read as (`failed` /
     // `unclassified`, or a provider exhaustion the dead session's text
@@ -238,6 +262,8 @@ pub fn run_of(
                 .then(|| crate::pr_lease_reap::REASON_TIMEOUT.to_string())
         }),
         attempt: Some(step.attempt.clone()),
+        // #16802: read by `settle` with the registry lock released.
+        inputs: None,
     }
 }
 
@@ -271,6 +297,12 @@ pub fn ledger_reason(spawn_reason: &str) -> Option<&'static str> {
         // one arms the refusal cooldown, doubling per further one up to
         // `MAX_SHORT_COOLDOWN`.
         "runtime_rejected" | "model_runtime_mismatch" | "admission_refused" => Some("admission"),
+        // #17336: an independent second review refused because the draw
+        // admitted a runtime the first approval already used (#16709) is a
+        // standing refusal while the other runtimes are out of quota, so it
+        // takes the same state-refusal streak. Unmapped, the ledger never saw
+        // it and the same PRs were redrawn on every tick of every host.
+        crate::step_dispatch::tick::REFUSAL_RUNTIME_EXCLUDED => Some("admission"),
         // #15972: a Judge step refused at spawn for CI still running at its
         // head is the `ci_pending` no-op's wait, spent before the session:
         // the same refusal cooldown, so the PR is asked once per cooldown.
@@ -281,6 +313,10 @@ pub fn ledger_reason(spawn_reason: &str) -> Option<&'static str> {
         crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON => {
             Some(outcome_ledger::BROKER_UNAVAILABLE)
         }
+        // #16802: a Builder draw escalated to Codex that found no Codex seat
+        // is a wait for headroom, so it cools down like a pool gate — the
+        // fixed refusal cooldown, never the doubling admission streak.
+        crate::step_dispatch::glm_escalation::WAIT_REASON => Some("pool_gate"),
         _ => None,
     }
 }
@@ -338,6 +374,8 @@ pub fn record_refusal(
         ran_for: std::time::Duration::ZERO,
         failure_class: None,
         attempt: None,
+        // #16802: no session ran, so no attempt is counted.
+        inputs: None,
     };
     let Ok(mut reg) = registry.lock() else {
         return;
@@ -368,7 +406,7 @@ pub fn settle(root: &Path, registry: &Arc<Mutex<SweepRegistry>>) {
         .lock()
         .ok()
         .and_then(|reg| reg.open_pr_listing_target());
-    let Some((_, _, slug)) = target else {
+    let Some((gh_bin, root, slug)) = target else {
         // No forge target this tick (the repo slug did not resolve): keep
         // the steps for the next tick rather than drop their outcomes.
         for step in steps {
@@ -384,21 +422,26 @@ pub fn settle(root: &Path, registry: &Arc<Mutex<SweepRegistry>>) {
         // about the item — it is the absence of an observation, so the
         // read-now fallback runs for it exactly as for a step nothing
         // released. Only both reads failing together is `probe_failed`.
-        let post = resolve_post(ended::take_post(root, &step.sweep_id), || {
+        let post = resolve_post(ended::take_post(&root, &step.sweep_id), || {
             crate::comment_trust::records::fetch_issue_object(
                 &slug,
                 &step.item.to_string(),
-                root,
+                &root,
                 false,
             )
             .as_ref()
             .and_then(read_object)
             .map(|(labels, closed)| post_state(step.role, &labels, closed))
         });
-        let run = run_of(&step, outcome_line(&step).as_ref(), post);
+        let mut run = run_of(&step, outcome_line(&step).as_ref(), post);
+        // #16802: the issue inputs a failed GLM-route Builder attempt ran
+        // against, read with the registry lock released.
+        if glm_escalation::counts(step.role, run.runtime(), &run.outcome) {
+            run.inputs = Some(glm_escalation::inputs_at(&gh_bin, &root, &slug, step.item));
+        }
         // #11913: the step's session, for a later step on the same item.
-        if let Some(noted) = session_ledger::take_session(root, &step.sweep_id) {
-            session_ledger::record_ended(root, step.item, step.role, &noted, chrono::Utc::now());
+        if let Some(noted) = session_ledger::take_session(&root, &step.sweep_id) {
+            session_ledger::record_ended(&root, step.item, step.role, &noted, chrono::Utc::now());
         }
         log::info!(
             "work_finder: {} step on #{} ({}) classified {} {}",
@@ -411,7 +454,7 @@ pub fn settle(root: &Path, registry: &Arc<Mutex<SweepRegistry>>) {
         // #12606: the ladder write is vetted under the writer it carries (the
         // item owner's per-owner credential), not the workspace root's.
         let mut forge =
-            crate::operator_decision::cli::GhForge::new(root.to_path_buf(), Some(slug.clone()))
+            crate::operator_decision::cli::GhForge::new(root.clone(), Some(slug.clone()))
                 .with_call_site("step_ledger.reeval_ladder");
         if let Ok(mut reg) = registry.lock() {
             reg.record_step_outcome(&run, &mut forge);
@@ -592,6 +635,87 @@ mod tests {
         );
     }
 
+    /// #17036: the PR a Builder step's claim release opened from its pushed
+    /// branch is the ledger's verdict — whatever the session wrote, and
+    /// whether or not the forge could be read — and a recovery the adopt
+    /// path refused names the branch where the outcome said nothing.
+    #[test]
+    fn a_recovered_pr_is_the_ledgers_verdict_and_a_refused_recovery_names_the_branch() {
+        let step = |pr_recovery, provider_refusal| EndedStep {
+            sweep_id: "step-builder-809-1796560228".into(),
+            item: 809,
+            role: StepRole::Builder,
+            log_path: "/nonexistent".into(),
+            ran_for: std::time::Duration::from_secs(733),
+            timed_out: false,
+            provider_refusal,
+            launch_rejection: None,
+            sandbox_unavailable: false,
+            attempt: ended::AttemptEvidence {
+                pr_recovery,
+                ..ended::AttemptEvidence::default()
+            },
+        };
+        let class_of = |run: &StepRun| (run.outcome.class, run.outcome.reason.clone());
+        let cfg = outcome_ledger::LedgerConfig::default();
+        let held = Some(post_state(StepRole::Builder, &labels(&["loom:building"]), false));
+        assert!(held.is_some_and(|post| post.claim_held));
+        let noop = outcome_ledger::StepOutcome::new(OutcomeClass::Noop, "already_fixed");
+
+        // No line, the forge unreadable, the claim still held, a `noop` the
+        // session claimed: each alone reads a failure. The PR exists.
+        for (line, post) in [(None, None), (None, held), (Some(&noop), held)] {
+            let run = run_of(&step(Some(PrRecovery::Opened(811)), None), line, post);
+            assert_eq!(
+                class_of(&run),
+                (OutcomeClass::Verdict, outcome_ledger::PR_RECOVERED.to_string()),
+                "{line:?} {post:?}"
+            );
+            assert_eq!(
+                outcome_ledger::effect_of(StepRole::Builder, &run.outcome, run.ran_for, &cfg),
+                outcome_ledger::Effect::Advance,
+                "the next step comes from the labels: no cooldown, no ladder"
+            );
+        }
+        // A provider refusal on record does not unmake the PR.
+        let run = run_of(
+            &step(Some(PrRecovery::Opened(811)), Some(ended::ProviderRefusal::Exhausted)),
+            None,
+            None,
+        );
+        assert_eq!(run.outcome.reason, outcome_ledger::PR_RECOVERED);
+
+        // The adopt path refused: `unclassified` was all this end could say.
+        let run = run_of(&step(Some(PrRecovery::Refused), None), None, held);
+        assert_eq!(
+            class_of(&run),
+            (OutcomeClass::Failed, outcome_ledger::PUSHED_NO_PR.to_string())
+        );
+        assert_eq!(
+            outcome_ledger::effect_of(StepRole::Builder, &run.outcome, run.ran_for, &cfg),
+            outcome_ledger::Effect::Failed
+        );
+
+        // A cause already on record is the more specific story and stays.
+        let crash = outcome_ledger::StepOutcome::new(OutcomeClass::Failed, "crash");
+        for (line, post, refusal, expected) in [
+            (None, None, None, outcome_ledger::PROBE_FAILED),
+            (Some(&crash), held, None, "crash"),
+            (
+                None,
+                None,
+                Some(ended::ProviderRefusal::Exhausted),
+                outcome_ledger::PROVIDER_EXHAUSTED,
+            ),
+        ] {
+            let run = run_of(&step(Some(PrRecovery::Refused), refusal), line, post);
+            assert_eq!(run.outcome.reason, expected, "{line:?} {post:?}");
+        }
+        // No pushed branch, no line: the classification is what it was.
+        let run = run_of(&step(None, None), None, held);
+        assert_eq!(class_of(&run).1, outcome_ledger::UNCLASSIFIED);
+    }
+
     #[test]
     fn spawn_refusals_map_onto_the_ledgers_reasons() {
         assert_eq!(ledger_reason("pool_exhausted"), None);
@@ -611,6 +735,8 @@ mod tests {
         assert_eq!(ledger_reason("runtime_rejected"), Some("admission"));
         assert_eq!(ledger_reason("model_runtime_mismatch"), Some("admission"));
         assert_eq!(ledger_reason("admission_refused"), Some("admission"));
+        // #17336: an excluded-runtime refusal cools the pair like the others.
+        assert_eq!(ledger_reason("runtime_excluded"), Some("admission"));
         // #15972: a Judge step refused at spawn for running CI is the
         // `ci_pending` no-op's wait, spent before the session.
         assert_eq!(
@@ -1251,6 +1377,8 @@ mod tests {
                 log: ".loom/logs/step-builder-15413.log".into(),
                 launch_rejected,
                 memory_ceiling: None,
+                runtime: None,
+                pr_recovery: None,
             },
         };
         let post = post_state(StepRole::Builder, &labels(&["loom:building"]), false);

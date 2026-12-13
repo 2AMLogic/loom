@@ -231,13 +231,17 @@ deletion is irreversible.
    wt=/abs/path/.loom/worktrees/issue-N        # as the refusal printed it
    git worktree list --porcelain
    git -C "$wt" status --short --branch
-   git worktree list --porcelain | grep -Fx "worktree $wt"
+   git worktree list --porcelain | grep -Fx "worktree $(cd "$wt" && pwd -P)"
    ```
 
    Confirm it is a registered linked worktree (the `grep` above matches) on
-   the expected branch (`branch refs/heads/feature/issue-N`). Then choose
-   `$saved`, an unused path **outside** Loom's worktree root, and a new, unused
-   `$recovery_branch`.
+   the expected branch (`branch refs/heads/feature/issue-N`). The `pwd -P`
+   matters: `git worktree list` prints each checkout's physical path with
+   symlinks resolved, while the refusal echoes the path as this host spells
+   it — on macOS a checkout under `/tmp` or `/var` is listed under
+   `/private/tmp` or `/private/var` — so a literal `worktree $wt` matches
+   nothing there. Then choose `$saved`, an unused path **outside** Loom's
+   worktree root, and a new, unused `$recovery_branch`.
 3. **Move it aside, work intact — no force flags.** `git worktree move` is a
    rename(2): it fails on a missing parent or across filesystems, so create
    the parent first and keep it on the main checkout's filesystem.
@@ -769,27 +773,33 @@ that Loom removes itself, and can otherwise build into its worktree's
 `target/` (#8370, `cargo-target-isolation.md`). This section is for an
 interactive session that has neither.
 
-**Fix**: put the private target dir at the one out-of-repo path the guard can
-prove you own — `<scratch-root>/<your session id>`, marked with a
-`.loom-session-scratch` file naming that session — and it becomes removable by
-*your* session and by no other:
+**Fix**: `loom-daemon scratch dir cargo-target` (#16718). It creates the one
+out-of-repo location the guard can prove you own — `<scratch-root>/<your
+session id>/cargo-target`, with the `.loom-session-scratch` marker naming your
+session — prints its absolute path, and lets the Cargo guard build there. It
+becomes removable by *your* session and by no other:
 
 ```bash
-# Read-only: print your session's scratch dir, then use the printed value
-# LITERALLY below (the rm-scope check fails closed on an unexpanded variable).
-echo "${LOOM_GUARD_SCRATCH_ROOT:-$HOME/.cache/loom/session-scratch}/$CLAUDE_CODE_SESSION_ID"
+loom-daemon scratch dir cargo-target
+# → /home/you/.cache/loom/session-scratch/<session-id>/cargo-target
 
-mkdir -p <printed-path>
-printf 'session=%s\n' '<session-id>' > <printed-path>/.loom-session-scratch
-CARGO_TARGET_DIR=<printed-path> cargo test --workspace
-rm -rf <printed-path>        # admitted — this session owns it
+# Shell-quote the printed path so spaces stay in one argument. The rm-scope
+# check requires a literal path here.
+CARGO_TARGET_DIR='/home/you/.cache/loom/session-scratch/<session-id>/cargo-target' cargo test --workspace
+rm -rf '/home/you/.cache/loom/session-scratch/<session-id>/cargo-target'   # admitted — this session owns it
 ```
 
-The root defaults to `$HOME/.cache/loom/session-scratch` and is overridable per
-repo (`guards.scratchRoot`) or per host (`LOOM_GUARD_SCRATCH_ROOT`). Only your
-own directory is removable: not the root itself, not another session's
-directory under the same root, and not anything a symlink inside yours points
-at. Full admission rule, the rejected-root shapes, and why this is a guard
+It exits 1 and creates nothing when it has no `CLAUDE_CODE_SESSION_ID`, the
+name is not one path segment, or the root is unusable; `loom-daemon guards
+status` shows the effective root, where it came from, and how much space is
+left on it. The root defaults to `$HOME/.cache/loom/session-scratch` and is
+overridable per repo (`guards.scratchRoot`) or per host
+(`LOOM_GUARD_SCRATCH_ROOT`). Only your own directory is removable: not the root
+itself, not another session's directory under the same root, and not anything a
+symlink inside yours points at. If your hook supplies no session identity,
+use your worktree's `target/` for Cargo builds. If the helper is unavailable
+and you know your hook's session id, use the four-step hand recipe.
+Full admission rule, the rejected-root shapes, and why removal is a guard
 carve-out rather than a `loom-daemon` subcommand:
 [`guard-hooks.md` → Session-owned scratch directories](guard-hooks.md#session-owned-scratch-directories-8460).
 

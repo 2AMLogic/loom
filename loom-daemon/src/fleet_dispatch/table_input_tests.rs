@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::fleet_dispatch::proto::RefusalReason;
-use crate::step_dispatch::input_fingerprint::{labels_field, reviews_field, trusted_field};
+use crate::step_dispatch::input_fingerprint::{
+    labels_field, reviews_field, trusted_field, trusted_inputs,
+};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -28,6 +30,7 @@ fn hb(host: &str) -> HeartbeatRequest {
         free_slots: 8,
         roles_ok: ROLES.iter().map(|r| (*r).to_string()).collect(),
         codex_holds: None,
+        codex_releases: None,
     }
 }
 
@@ -46,8 +49,11 @@ fn fp() -> InputFingerprint {
         base: Some("base-1".into()),
         labels: Some(labels_field(["loom:pr"])),
         checks: Some("p0:aaaa".into()),
-        trusted: Some(trusted_field([("c1", "LGTM")])),
-        reviews: Some(reviews_field([("r9", "APPROVED")])),
+        trusted: Some(trusted_inputs(
+            &trusted_field([("c1", "LGTM")]),
+            &reviews_field([("r9", "APPROVED")]),
+            Some("auth"),
+        )),
     }
 }
 
@@ -256,7 +262,11 @@ fn a_changed_input_grants_at_once_even_inside_the_hold_and_resets_the_streak() {
         (
             "a same-head new trusted review",
             InputFingerprint {
-                trusted: Some(trusted_field([("c1", "LGTM"), ("r5", "Approved")])),
+                trusted: Some(trusted_inputs(
+                    &trusted_field([("c1", "LGTM")]),
+                    &reviews_field([("r9", "APPROVED"), ("r5", "APPROVED")]),
+                    Some("auth"),
+                )),
                 ..fp()
             },
         ),

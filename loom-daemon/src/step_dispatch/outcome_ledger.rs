@@ -29,7 +29,7 @@
 //! | `failed` inside the fast-fail window, Builder step | [`Effect::FastFailLadder`]: the #11854/#11872 ladder |
 //! | `failed` inside the fast-fail window, any other step | [`Effect::FastFailWindow`]: a ledger-local doubling window, never the issue quarantine |
 //! | `failed` later | [`Effect::Failed`]: counted toward the repeat cap only |
-//! | Champion `held` / `blocked` | [`Effect::ForgeLadder`]: 1 h → 7 d, on the forge ([`super::reeval_ladder`]) |
+//! | Champion `held` / `blocked` | [`Effect::ForgeLadder`]: 1 h → 7 d, on the forge ([`super::reeval_ladder`]); a PR's rung holds only at the head it was written at, and the local mirror of it goes with it (#16798) |
 //!
 //! Champion's other outcomes fold as: `merged`, `rejected`, `promoted`,
 //! `revise`, `operator`, `closed`, and a `--pr` triage's `triaged`,
@@ -60,7 +60,8 @@
 //! on the pair arms the same doubling refusal cooldown; it still redraws.
 //!
 //! So does a spawn-time admission refusal (#14032): `runtime_rejected`,
-//! `model_runtime_mismatch` and `admission_refused` map to the ledger's
+//! `model_runtime_mismatch`, `admission_refused` and (#17336)
+//! `runtime_excluded` map to the ledger's
 //! `admission` reason (`step_end::ledger_reason`) and fall through to this
 //! effect — a launch the runtime will not take says the pair cannot run now,
 //! so redrawing it on every tick only burns slots.
@@ -112,6 +113,19 @@
 //! before #12251 a roll emptied it, and a fleet that rolls every few hours
 //! never reached the cap at all.
 //!
+//! # The GLM Builder streak (#16802)
+//!
+//! Beside the per-`(item, step)` entries the ledger keeps, per issue, the
+//! streak of Builder attempts that ran on the GLM route and failed
+//! ([`OutcomeLedger::note_glm_failure`]; what counts is
+//! [`glm_escalation::counts`]). From two failures the issue's next Builder
+//! draw is pinned to Codex, never Claude
+//! ([`OutcomeLedger::resolve_glm_escalation`]). A verdict on the issue clears
+//! the streak with the item's other history; a new issue body or PR head
+//! resets it ([`glm_escalation::Streak`]). A spawn-time refusal runs no
+//! session and adds nothing. The streak is persisted with the pairs, so a
+//! roll keeps it.
+//!
 //! # Durability
 //!
 //! Every window the ledger arms is at most [`MAX_SHORT_COOLDOWN`] (24 h, the
@@ -132,11 +146,12 @@
 //! ladder as due now); the draw reads it as part of `actionable`
 //! (`item_draw::WeighContext::cooldowns`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
+use crate::step_dispatch::glm_escalation::{self, Escalation, Inputs, Streak};
 use crate::step_role::StepRole;
 
 /// Ceiling on any window the ledger arms locally or broadcasts: the landed
@@ -290,6 +305,8 @@ pub struct StepOutcome {
     /// `LOOM_STEP_OUTCOME` reason (`ci-pending` → `ci_pending`, #13500), so
     /// the [`EXTERNAL_WAIT_NOOPS`] match holds however the role spells it.
     pub reason: String,
+    /// The pinned head on a Champion PR hold decision, when the session reported it.
+    pub evaluated_head: Option<String>,
 }
 
 impl StepOutcome {
@@ -298,6 +315,7 @@ impl StepOutcome {
         Self {
             class,
             reason: reason.to_string(),
+            evaluated_head: None,
         }
     }
 }
@@ -359,33 +377,52 @@ pub enum DispatchSection<'a> {
 /// a prefix of another's does not match. Pure.
 #[must_use]
 pub fn dispatch_section<'a>(text: &'a str, sweep_id: &str) -> DispatchSection<'a> {
-    let marker = crate::sweep_registry::DISPATCH_HEADER_MARKER;
-    let names = |line: &str| {
-        line.split_whitespace()
-            .any(|kv| kv.strip_prefix("sweep_id=").is_some_and(|v| v == sweep_id))
-    };
-    let mut section: Option<usize> = None;
-    let mut any_header = false;
+    match dispatch_bounds(text.as_bytes(), sweep_id) {
+        Ok(range) => DispatchSection::Section(&text[range]),
+        Err(MissingSection::Absent) => DispatchSection::Absent,
+        Err(MissingSection::Headerless) => DispatchSection::Headerless(text),
+    }
+}
+
+enum MissingSection {
+    Absent,
+    Headerless,
+}
+
+/// Locate a dispatch before decoding its output. An unmatched log reports
+/// whether it contained any dispatch headers.
+fn dispatch_bounds(bytes: &[u8], sweep_id: &str) -> Result<std::ops::Range<usize>, MissingSection> {
+    let marker = crate::sweep_registry::DISPATCH_HEADER_MARKER.as_bytes();
+    let mut section = None;
+    let mut missing = MissingSection::Headerless;
     let mut cursor = 0;
-    for raw in text.split_inclusive('\n') {
-        let next = cursor + raw.len();
-        let line = raw.trim_end_matches(['\r', '\n']);
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let next = cursor + line.len();
         if line.starts_with(marker) {
             if let Some(start) = section {
-                return DispatchSection::Section(&text[start..cursor]);
+                return Ok(start..cursor);
             }
-            any_header = true;
-            if names(line) {
+            missing = MissingSection::Absent;
+            if std::str::from_utf8(line).is_ok_and(|header| {
+                header
+                    .split_whitespace()
+                    .any(|field| field.strip_prefix("sweep_id=") == Some(sweep_id))
+            }) {
                 section = Some(next);
             }
         }
         cursor = next;
     }
-    match section {
-        Some(start) => DispatchSection::Section(&text[start..]),
-        None if any_header => DispatchSection::Absent,
-        None => DispatchSection::Headerless(text),
+    section.map(|start| start..bytes.len()).ok_or(missing)
+}
+
+pub(crate) fn read_dispatch_region(path: &std::path::Path, sweep_id: &str) -> Option<String> {
+    if sweep_id.is_empty() {
+        return None;
     }
+    let bytes = std::fs::read(path).ok()?;
+    let range = dispatch_bounds(&bytes, sweep_id).ok()?;
+    Some(String::from_utf8_lossy(&bytes[range]).into_owned())
 }
 
 /// A framing-tolerant `key=value` value: the token's first run of value
@@ -463,7 +500,14 @@ pub fn parse_champion_line(
             return None;
         }
         let reason = f.get("reason").copied();
-        champion_outcome(step.acts_on_pr(), f.get("outcome")?).map(|outcome| {
+        champion_outcome(step.acts_on_pr(), f.get("outcome")?).map(|mut outcome| {
+            if step.acts_on_pr() && outcome.reason == "held" {
+                outcome.evaluated_head = f
+                    .get("head")
+                    .copied()
+                    .filter(|sha| sha.len() == 40 && super::reeval_ladder::valid_sha(sha))
+                    .map(str::to_owned);
+            }
             // #16588: a stop that names the placement miss carries that
             // typed token as its reason, so the ledger and the captain
             // release read `broker_unavailable`, never a bare `skipped`
@@ -515,6 +559,11 @@ pub struct PostState {
 ///   the forge does not show is `failed`; no line at all is the Builder's
 ///   marker `noop` ([`PostState::noop_marker`], #15818), else `failed`
 ///   ([`UNCLASSIFIED`]).
+/// - Outside this table: the PR a Builder step's claim release opened from
+///   its pushed branch replaces the classification altogether
+///   (`step_end::run_of`, #17036): [`PR_RECOVERED`] is a `verdict` the forge
+///   need not be asked to confirm, and a recovery the adopt path refused
+///   names the branch, [`PUSHED_NO_PR`], where the line said nothing.
 #[must_use]
 pub fn classify(line: Option<&StepOutcome>, post: Option<PostState>) -> StepOutcome {
     let failed_unclassified = StepOutcome::new(OutcomeClass::Failed, UNCLASSIFIED);
@@ -541,12 +590,12 @@ pub fn classify(line: Option<&StepOutcome>, post: Option<PostState>) -> StepOutc
         }
     }
     if post.moved || post.closed {
-        let reason = match line {
-            Some(l) if !(post.closed && l.reason == UNCLASSIFIED) => l.reason.as_str(),
-            _ if post.closed => "closed",
-            _ => UNCLASSIFIED,
-        };
-        return StepOutcome::new(OutcomeClass::Verdict, reason);
+        let mut verdict = line.cloned().unwrap_or(failed_unclassified);
+        verdict.class = OutcomeClass::Verdict;
+        if post.closed && verdict.reason == UNCLASSIFIED {
+            verdict.reason = "closed".into();
+        }
+        return verdict;
     }
     // #15818: a Builder that concluded with the marker alone wrote no line
     // (`builder.md` → "Signaling 'No Changes Needed'"). The marker stands in
@@ -566,6 +615,19 @@ pub const NO_CHANGES_NEEDED: &str = "no_changes_needed";
 /// The reason of a refusal that, by its role's contract, wrote nothing:
 /// Champion's `not-eligible` (folded to `not_eligible`).
 pub const NO_WRITE_REFUSAL: &str = "not_eligible";
+
+/// The verdict reason of a Builder step whose pushed branch the daemon put
+/// in a PR at the step's end (#17036): the session left its work on
+/// `feature/issue-N` and exited without opening the PR. Daemon-synthesized
+/// from the claim release's recovery, not an outcome-line token.
+pub const PR_RECOVERED: &str = "pr_recovered";
+
+/// The failure reason of a Builder step that pushed its branch, opened no
+/// PR, and got none from the daemon's recovery (#17036): the adopt path
+/// refused, so the work stays on `feature/issue-N`. It replaces
+/// [`UNCLASSIFIED`], which says nothing: the step's end looked at the branch
+/// and knows what it holds. Daemon-synthesized, not an outcome-line token.
+pub const PUSHED_NO_PR: &str = "pushed_no_pr";
 
 /// Whether `line` is a refusal that wrote nothing ([`NO_WRITE_REFUSAL`]).
 fn is_no_write_refusal(line: &StepOutcome) -> bool {
@@ -717,6 +779,24 @@ pub enum CooldownCause {
     CaptainHold,
 }
 
+impl CooldownCause {
+    /// The snake_case wire name (identical to the serde form), for the log
+    /// line that names why a step was not drawn (#16798).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Noop => "noop",
+            Self::Refused => "refused",
+            Self::FastFail => "fast_fail",
+            Self::Landed => "landed",
+            Self::RepeatCap => "repeat_cap",
+            Self::ForgeLadder => "forge_ladder",
+            Self::ForgeLadderFallback => "forge_ladder_fallback",
+            Self::CaptainHold => "captain_hold",
+        }
+    }
+}
+
 /// Counters the ledger keeps (for `pick.decision` and the gates).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LedgerCounters {
@@ -732,7 +812,9 @@ pub struct LedgerCounters {
 struct Entry {
     /// Non-verdict runs inside the repeat window, oldest first.
     runs: Vec<DateTime<Utc>>,
-    /// The cooldown in force, if any.
+    /// The last successfully written ladder marker, capped locally at 24 hours.
+    mirror: Option<(DateTime<Utc>, Option<String>)>,
+    /// Independent cooldowns remain in force when the PR leaves the mirrored head.
     until: Option<(DateTime<Utc>, CooldownCause)>,
     /// Consecutive fast failures of a non-Builder step ([`Effect::FastFailWindow`]):
     /// any other outcome on the pair resets it.
@@ -742,6 +824,20 @@ struct Entry {
     /// doc, "Repeated state refusals"). Any other outcome on the pair resets
     /// it.
     refusals: Option<(String, u32, DateTime<Utc>)>,
+}
+
+impl Entry {
+    fn window(&self, head: Option<&str>) -> Option<(DateTime<Utc>, CooldownCause)> {
+        let mirror = self
+            .mirror
+            .as_ref()
+            .filter(|(_, written)| super::reeval_ladder::head_matches(written.as_deref(), head))
+            .map(|(until, _)| (*until, CooldownCause::ForgeLadder));
+        self.until
+            .into_iter()
+            .chain(mirror)
+            .max_by_key(|(until, _)| *until)
+    }
 }
 
 /// Whether `outcome` is a run for the repeat cap (module doc).
@@ -776,6 +872,11 @@ pub struct PersistedPair {
     /// still accepts the `forge_ladder_fallback` cause that #12519 wrote.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fallback: bool,
+    /// #16802: the issue's streak of failed GLM-route Builder attempts, kept
+    /// on its `(item, builder)` pair. A daemon older than #16802 ignores the
+    /// field and restores an empty pair. Absent once the streak is reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glm_streak: Option<Streak>,
 }
 
 /// What [`OutcomeLedger::record`] did.
@@ -801,6 +902,8 @@ pub struct OutcomeLedger {
     cfg: LedgerConfig,
     entries: BTreeMap<(u32, StepRole), Entry>,
     counters: LedgerCounters,
+    /// #16802: each issue's streak of failed GLM-route Builder attempts.
+    glm_streaks: BTreeMap<u32, Streak>,
 }
 
 impl OutcomeLedger {
@@ -822,6 +925,65 @@ impl OutcomeLedger {
         &self.counters
     }
 
+    /// #16802: the issue's streak of failed GLM-route Builder attempts.
+    #[must_use]
+    pub fn glm_streak(&self, item: u32) -> Option<&Streak> {
+        self.glm_streaks.get(&item)
+    }
+
+    /// #16802: whether `item`'s streak of failed GLM-route Builder attempts
+    /// reached [`glm_escalation::THRESHOLD`], so its next Builder draw asks
+    /// the forge for the issue's inputs before deciding the Codex pin.
+    #[must_use]
+    pub fn glm_escalation_pending(&self, item: u32) -> bool {
+        self.glm_streaks
+            .get(&item)
+            .is_some_and(|streak| streak.failures >= glm_escalation::THRESHOLD)
+    }
+
+    /// #16802: count a step that ran on `runtime` and ended `outcome` toward
+    /// `item`'s streak of failed GLM-route Builder attempts. Only
+    /// [`glm_escalation::counts`] counts: a step with no runtime (a spawn-time
+    /// refusal), another role, another route, a `noop` and a state refusal all
+    /// leave the streak as it is (a verdict resets it in [`Self::record`]).
+    /// Inputs that moved since the last counted failure start the streak over
+    /// at one.
+    pub fn note_glm_failure(
+        &mut self,
+        item: u32,
+        step: StepRole,
+        runtime: Option<&str>,
+        outcome: &StepOutcome,
+        inputs: &Inputs,
+    ) {
+        if !glm_escalation::counts(step, runtime, outcome) {
+            return;
+        }
+        let streak = self
+            .glm_streaks
+            .get(&item)
+            .cloned()
+            .unwrap_or_default()
+            .after_failure(inputs);
+        self.glm_streaks.insert(item, streak);
+    }
+
+    /// #16802: the Codex pin of `item`'s next Builder draw, whose issue inputs
+    /// are `now`. `None` while the streak is under
+    /// [`glm_escalation::THRESHOLD`]; the streak is reset when its inputs
+    /// moved since the last counted failure — the work is no longer what
+    /// failed, so GLM draws it again.
+    pub fn resolve_glm_escalation(&mut self, item: u32, now: &Inputs) -> Option<Escalation> {
+        let streak = self.glm_streaks.get(&item).cloned()?;
+        if streak.earned(now) {
+            return Some(streak.escalation());
+        }
+        if streak.inputs.changed(now) {
+            self.glm_streaks.remove(&item);
+        }
+        None
+    }
+
     /// Record `outcome` for `(item, step)`, which ran for `ran_for` and ended
     /// at `now`, and apply its local effect: a verdict clears the item's
     /// history, a cooldown is armed, a run is counted toward the repeat cap.
@@ -841,6 +1003,9 @@ impl OutcomeLedger {
         let counted = counts_as_run(outcome);
         match &effect {
             Effect::Advance | Effect::Landed => {
+                // #16802: a verdict is a state change for the issue's GLM
+                // Builder streak too.
+                self.glm_streaks.remove(&item);
                 let keys: Vec<_> = self
                     .entries
                     .range((item, StepRole::ALL[0])..)
@@ -849,7 +1014,7 @@ impl OutcomeLedger {
                     .collect();
                 for key in keys {
                     if let Some(e) = self.entries.remove(&key) {
-                        if e.until.is_some_and(|(u, _)| u > now) {
+                        if e.window(None).is_some_and(|(u, _)| u > now) {
                             lifted.push(key.1);
                         }
                     }
@@ -981,6 +1146,18 @@ impl OutcomeLedger {
         true
     }
 
+    /// Mirror the marker that just replaced the previous forge rung. Its
+    /// head and deadline travel together, independently of the other gates.
+    pub fn mirror_ladder(
+        &mut self,
+        item: u32,
+        rung: &super::reeval_ladder::Reeval,
+        now: DateTime<Utc>,
+    ) {
+        self.entries.entry((item, rung.step)).or_default().mirror =
+            Some((rung.next.min(add(now, MAX_SHORT_COOLDOWN)), rung.head.clone()));
+    }
+
     /// Arm `(item, step)` until `until`, capped at `now + MAX_SHORT_COOLDOWN`.
     /// Extend-only: a later, shorter window never shortens one in force.
     /// Returns the window in force.
@@ -994,13 +1171,14 @@ impl OutcomeLedger {
     ) -> DateTime<Utc> {
         let until = until.min(add(now, MAX_SHORT_COOLDOWN));
         let entry = self.entries.entry((item, step)).or_default();
-        match entry.until {
-            Some((prev, _)) if prev >= until => prev,
-            _ => {
-                entry.until = Some((until, cause));
-                until
+        if cause == CooldownCause::ForgeLadder {
+            if entry.mirror.as_ref().is_none_or(|(prev, _)| until > *prev) {
+                entry.mirror = Some((until, None));
             }
+        } else if entry.until.is_none_or(|(prev, _)| until > prev) {
+            entry.until = Some((until, cause));
         }
+        entry.window(None).map_or(until, |(end, _)| end)
     }
 
     /// When `(item, step)`'s local cooldown ends, if it is cooling at `at`.
@@ -1013,7 +1191,7 @@ impl OutcomeLedger {
     ) -> Option<DateTime<Utc>> {
         self.entries
             .get(&(item, step))
-            .and_then(|e| e.until)
+            .and_then(|e| e.window(None))
             .map(|(u, _)| u)
             .filter(|u| *u > at)
     }
@@ -1028,7 +1206,7 @@ impl OutcomeLedger {
     ) -> Option<CooldownCause> {
         self.entries
             .get(&(item, step))
-            .and_then(|e| e.until)
+            .and_then(|e| e.window(None))
             .filter(|(u, _)| *u > at)
             .map(|(_, c)| c)
     }
@@ -1043,21 +1221,23 @@ impl OutcomeLedger {
             // window, so dropping it at `at + window` would restart the
             // doubling at 10 min just before the next draw.
             let streak_until = e.refusals.as_ref().map(|(_, _, at)| {
-                let after = e.until.map_or(*at, |(u, _)| u.max(*at));
+                let after = e.window(None).map_or(*at, |(u, _)| u.max(*at));
                 add(after, window)
             });
             !e.runs.is_empty()
-                || e.until.is_some_and(|(u, _)| u > now)
+                || e.window(None).is_some_and(|(u, _)| u > now)
                 || streak_until.is_some_and(|keep| keep > now)
         });
     }
 
     /// The durable part of every pair with a run inside the window or a
-    /// window in force at `now` (#12251), in key order.
+    /// window in force at `now` (#12251), in key order — and, on an issue's
+    /// Builder pair, its streak of failed GLM-route Builder attempts (#16802).
     #[must_use]
     pub fn persisted(&self, now: DateTime<Utc>) -> Vec<PersistedPair> {
         let window = self.cfg.repeat_window;
-        self.entries
+        let mut pairs: Vec<PersistedPair> = self
+            .entries
             .iter()
             .filter_map(|(&(item, step), e)| {
                 let runs: Vec<_> = e
@@ -1066,7 +1246,12 @@ impl OutcomeLedger {
                     .copied()
                     .filter(|at| add(*at, window) > now)
                     .collect();
-                let live = e.until.filter(|(u, _)| *u > now);
+                // Only independent windows are restored. Persist one even when
+                // a longer, transient forge mirror currently masks it.
+                let live = e
+                    .until
+                    .filter(|(u, _)| *u > now)
+                    .or_else(|| e.window(None).filter(|(u, _)| *u > now));
                 (!runs.is_empty() || live.is_some()).then(|| PersistedPair {
                     item,
                     step,
@@ -1077,9 +1262,29 @@ impl OutcomeLedger {
                         c => c,
                     }),
                     fallback: live.is_some_and(|(_, c)| c == CooldownCause::ForgeLadderFallback),
+                    glm_streak: None,
                 })
             })
-            .collect()
+            .collect();
+        for (&item, streak) in &self.glm_streaks {
+            match pairs
+                .iter_mut()
+                .find(|p| p.item == item && p.step == StepRole::Builder)
+            {
+                Some(pair) => pair.glm_streak = Some(streak.clone()),
+                None => pairs.push(PersistedPair {
+                    item,
+                    step: StepRole::Builder,
+                    runs: Vec::new(),
+                    until: None,
+                    cause: None,
+                    fallback: false,
+                    glm_streak: Some(streak.clone()),
+                }),
+            }
+        }
+        pairs.sort_by_key(|p| (p.item, p.step));
+        pairs
     }
 
     /// Load `pairs` from [`Self::persisted`] after a restart (#12251): their
@@ -1097,6 +1302,10 @@ impl OutcomeLedger {
     pub fn restore(&mut self, pairs: Vec<PersistedPair>, now: DateTime<Utc>) {
         let window = self.cfg.repeat_window;
         for p in pairs {
+            // #16802: the issue's GLM Builder streak rides its Builder pair.
+            if let Some(streak) = p.glm_streak.filter(|_| p.step == StepRole::Builder) {
+                self.glm_streaks.insert(p.item, streak);
+            }
             let runs: Vec<_> = p
                 .runs
                 .into_iter()
@@ -1124,10 +1333,24 @@ impl OutcomeLedger {
     /// Every local cooldown in force at `at`, as the draw's query.
     #[must_use]
     pub fn snapshot(&self, at: DateTime<Utc>) -> StepCooldowns {
+        self.snapshot_at_heads(at, &HashMap::new())
+    }
+
+    /// The draw's local windows, with each mirror compared to the listed PR head.
+    /// A cached body can describe an older write than the local mirror.
+    #[must_use]
+    pub fn snapshot_at_heads(
+        &self,
+        at: DateTime<Utc>,
+        heads: &HashMap<u32, String>,
+    ) -> StepCooldowns {
         let mut out = StepCooldowns::default();
         for (&(item, step), e) in &self.entries {
-            if let Some((until, _)) = e.until.filter(|(u, _)| *u > at) {
-                out.insert(item, step, until);
+            if let Some((until, cause)) = e
+                .window(heads.get(&item).map(String::as_str))
+                .filter(|(u, _)| *u > at)
+            {
+                out.insert_caused(item, step, until, Some(cause));
             }
         }
         out
@@ -1140,12 +1363,38 @@ impl OutcomeLedger {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepCooldowns {
     until: BTreeMap<(u32, StepRole), DateTime<Utc>>,
+    /// Why the window in force was armed, when this host's ledger armed it
+    /// (#16798). The forge ladder's entries carry none: a later window of
+    /// unknown cause replaces the cause of the one it extends.
+    cause: BTreeMap<(u32, StepRole), CooldownCause>,
 }
 
 impl StepCooldowns {
     /// Add a window; a longer one already present is kept.
     pub fn insert(&mut self, item: u32, step: StepRole, until: DateTime<Utc>) {
+        self.insert_caused(item, step, until, None);
+    }
+
+    /// [`Self::insert`] with the cause the ledger recorded for the window,
+    /// `None` for a window it did not arm.
+    fn insert_caused(
+        &mut self,
+        item: u32,
+        step: StepRole,
+        until: DateTime<Utc>,
+        cause: Option<CooldownCause>,
+    ) {
         let e = self.until.entry((item, step)).or_insert(until);
+        if until >= *e {
+            match cause {
+                Some(c) => {
+                    self.cause.insert((item, step), c);
+                }
+                None => {
+                    self.cause.remove(&(item, step));
+                }
+            }
+        }
         *e = (*e).max(until);
     }
 
@@ -1159,6 +1408,14 @@ impl StepCooldowns {
     #[must_use]
     pub fn until(&self, item: u32, step: StepRole) -> Option<DateTime<Utc>> {
         self.until.get(&(item, step)).copied()
+    }
+
+    /// Why `(item, step)` is cooling down, when this host's ledger armed the
+    /// window in force (#16798); `None` for a window with no recorded cause
+    /// (the forge ladder's) or none in force.
+    #[must_use]
+    pub fn cause(&self, item: u32, step: StepRole) -> Option<CooldownCause> {
+        self.cause.get(&(item, step)).copied()
     }
 
     #[must_use]

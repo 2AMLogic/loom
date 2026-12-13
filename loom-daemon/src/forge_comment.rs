@@ -422,7 +422,10 @@ const ADD_COMMENT_MUTATION: &str = "mutation($subjectId:ID!,$body:String!){addCo
 /// node id, then `addComment` with `full_body` — the already-footered body, so
 /// what lands is byte-identical to what the REST POST would have posted. Both
 /// requests go as `{query, variables}` JSON through the facade's `--input
-/// <file>` (the module's no-`-f` rule). Returns a REST-shaped `{"html_url", "node_id"}` JSON string so a
+/// <file>` (the module's no-`-f` rule). The lookup is a read whose argv names
+/// no repository, so it carries `nwo` as its reader route (#16870): without
+/// one a reader-routed host sheds it (#12394) and the mutation is never
+/// reached. Returns a REST-shaped `{"html_url", "node_id"}` JSON string so a
 /// caller reading `html_url` cannot tell which transport answered.
 fn post_comment_graphql(
     gh_bin: &OsStr,
@@ -442,7 +445,7 @@ fn post_comment_graphql(
         "query": SUBJECT_ID_QUERY,
         "variables": { "owner": owner, "name": name, "number": number },
     });
-    let response = graphql(gh_bin, root, SUBJECT_ID_CALL, &lookup)?;
+    let response = graphql(gh_bin, root, SUBJECT_ID_CALL, &lookup, Some(nwo))?;
     let subject_id = response
         .pointer("/data/repository/issueOrPullRequest/id")
         .and_then(serde_json::Value::as_str)
@@ -452,7 +455,7 @@ fn post_comment_graphql(
         "query": ADD_COMMENT_MUTATION,
         "variables": { "subjectId": subject_id, "body": full_body },
     });
-    let response = graphql(gh_bin, root, ADD_COMMENT_CALL, &mutation)?;
+    let response = graphql(gh_bin, root, ADD_COMMENT_CALL, &mutation, None)?;
     let node = response
         .pointer("/data/addComment/commentEdge/node")
         .ok_or_else(|| format!("GraphQL addComment returned no comment: {response}"))?;
@@ -462,12 +465,14 @@ fn post_comment_graphql(
 /// One `gh api graphql` request with `request` as the JSON body, through the
 /// counted `gh` facade ([`gh_api_json`], #10089) under `op`/`intent`/`forge_op`;
 /// the decoded response, or an error when `gh` fails or the response carries
-/// `errors`.
+/// `errors`. `reader_repo` is the repository a read is about, which a GraphQL
+/// argv does not name.
 fn graphql(
     gh_bin: &OsStr,
     root: Option<&Path>,
     call: GraphqlCall,
     request: &serde_json::Value,
+    reader_repo: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let out = gh_api_json(
         gh_bin,
@@ -478,6 +483,7 @@ fn graphql(
         "graphql",
         None,
         &request.to_string(),
+        reader_repo,
     )
     .map_err(|e| e.replace("{what}", "graphql"))?;
     let value: serde_json::Value = serde_json::from_str(out.trim())
@@ -676,6 +682,10 @@ pub fn cli_entrypoint(args: CommentArgs) -> anyhow::Result<()> {
     // #12027: journal the markers the comment opens with (a no-op outside a
     // journaled role run; best-effort, never the exit code or output).
     crate::observability::pick_journal::record_marker(number, args.is_pr, &body);
+    // #16653: record the commented item number (never body text) on the attempt span.
+    crate::telemetry::trace::journal::forge_output::record_ambient(
+        &crate::telemetry::trace::journal::forge_output::ForgeOutput::Comment(number),
+    );
     // The response is the new comment's JSON; `html_url` is the friendliest
     // one-line confirmation. A shape change must never fail the POST, so a
     // parse miss just echoes the raw response.
@@ -805,12 +815,13 @@ pub(crate) fn gh_api_write_json(
     json: &str,
 ) -> Result<String, String> {
     let write = crate::gh_invocation::AccessIntent::Write;
-    gh_api_json(gh_bin, root, op, write, forge_op, path, method, json)
+    gh_api_json(gh_bin, root, op, write, forge_op, path, method, json, None)
 }
 
 /// [`gh_api_write_json`] with an explicit access intent — the GraphQL
 /// fallback's node-id lookup (#10025) is a read even though its request body
-/// travels the same `--input <file>` way.
+/// travels the same `--input <file>` way. `reader_repo` names the repository a
+/// read is about when its argv does not (#16870); a write never gets one.
 #[allow(clippy::too_many_arguments)]
 fn gh_api_json(
     gh_bin: &OsStr,
@@ -821,6 +832,7 @@ fn gh_api_json(
     path: &str,
     method: Option<&str>,
     json: &str,
+    reader_repo: Option<&str>,
 ) -> Result<String, String> {
     use crate::cmd_out::CmdOutcome;
     use crate::gh_invocation::{GhInvocation, GhTarget, Operation};
@@ -835,6 +847,9 @@ fn gh_api_json(
         .program(gh_bin)
         .arg("api")
         .arg(path);
+    if let (crate::gh_invocation::AccessIntent::Read, Some(slug)) = (intent, reader_repo) {
+        inv = inv.reader_repo(slug);
+    }
     if let Some(method) = method {
         inv = inv.arg("-X").arg(method);
     }

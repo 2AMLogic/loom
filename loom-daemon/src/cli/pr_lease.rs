@@ -39,7 +39,10 @@
 //!   record on that marker — a Judge's no-verdict record (#11855), a
 //!   Doctor's when it did not push (#15967) — and the
 //!   record that brings the PR's count at its head to the limit holds the PR
-//!   for the operator (`Ctx::no_change_hold`).
+//!   for the operator (`Ctx::no_change_hold`). A Judge's `--skip-reason
+//!   ci-pending` release on a head that only unreplaced `cancelled` checks
+//!   hold spends that head's one rerun, and parks the PR once the rerun is
+//!   spent (#17037, `cancelled_ci.rs`).
 //! - **reap** (hidden) is `release` on a dead claimant's behalf: the role
 //!   runner runs it for every lease a run it terminated at the timeout
 //!   ceiling still held (#11931, `crate::pr_lease_reap`). A Judge's or a
@@ -92,6 +95,7 @@ use chrono::{DateTime, Utc};
 
 pub(crate) mod activity;
 pub(crate) mod backstop;
+mod cancelled_ci;
 pub(crate) mod renew;
 
 /// First-line prefix of a live PR lease record.
@@ -634,7 +638,7 @@ pub(crate) fn resolve_sweep(
         return s;
     }
     watch_pid
-        .and_then(super::lease_ensure::session_sweep_id)
+        .and_then(|pid| super::lease_ensure::session_sweep_id_from_lookup(pid, &env))
         .unwrap_or_else(|| "pr-lease-unknown".to_string())
 }
 
@@ -1323,6 +1327,22 @@ fn with_context_as(
         eprintln!("lease pr: PR leases are GitHub-only; on Gitea the label claim stands alone");
         return EXIT_HELD;
     }
+    let env_lookup = |k: &str| std::env::var(k).ok();
+    let has_sweep_override = common
+        .sweep_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || super::lease_ensure::session::non_empty_env(&env_lookup, "LOOM_SWEEP_RUN_ID").is_some()
+        || super::lease_ensure::session::non_empty_env(&env_lookup, "LOOM_TERMINAL_ID")
+            .is_some_and(|t| t.starts_with("daemon-") && t.len() > "daemon-".len());
+    let mut common = common.clone();
+    common.watch_pid = super::lease_ensure::session::resolve_optional_watch_pid_with(
+        common.watch_pid,
+        std::process::id(),
+        !has_sweep_override,
+        env_lookup,
+        super::lease_ensure::session::process_proc_info,
+    );
     let sweep =
         resolve_sweep(common.sweep_id.as_deref(), common.watch_pid, |k| std::env::var(k).ok());
     if let Some(w) = unknown_identity_warning(common.role, &sweep) {
@@ -1358,7 +1378,7 @@ fn with_context_as(
         manage_renewer: true,
         lease_file: crate::pr_lease_reap::file_from_env(),
         step_verify_backoff: STEP_VERIFY_BACKOFF,
-        common: common.clone(),
+        common,
     };
     f(&ctx)
 }
@@ -1718,7 +1738,9 @@ impl Ctx {
     /// another sweep id (#13132). `skip_reason`
     /// is the pass's own `--skip-reason` (#11972): a Judge pass that stood
     /// down for pending CI is not recorded if CI has settled since, only if
-    /// it is stuck ([`backstop::CiState::exempts`]).
+    /// it is stuck ([`backstop::CiState::exempts`]). That same handback on a
+    /// head only unreplaced cancellations hold reruns the checks once, then
+    /// parks the PR ([`Self::cancelled_ci`], #17037).
     pub(crate) fn release(
         &self,
         skip_reason: Option<&str>,
@@ -1897,6 +1919,14 @@ impl Ctx {
         } else {
             "released"
         };
+        // #17037: a Judge's pending-CI handback on a head that only unreplaced
+        // cancellations hold spends the head's one rerun, or parks the PR.
+        // After the rows are released, and never the exit code. A reap is
+        // no pass's own handback and spends nothing.
+        let skip = if reaped.is_none() { skip_reason } else { None };
+        if released > 0 {
+            self.cancelled_ci(skip, pr_state.get().and_then(Option::as_ref));
+        }
         self.say(&release_summary(verb, released, already_released, stopped));
         self.no_change_hold(pr_state.get().and_then(Option::as_ref), &rows, &recorded, reaped);
         (EXIT_HELD, released)

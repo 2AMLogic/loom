@@ -16,6 +16,7 @@ impl<'a> GhHandback<'a> {
     pub(super) fn new(repo: String, pr: u64, root: &'a Path) -> Self {
         Self {
             pr,
+            observed_labels: None,
             labels: format!("repos/{repo}/issues/{pr}/labels"),
             pull: format!("repos/{repo}/pulls/{pr}"),
             repo,
@@ -50,6 +51,24 @@ impl<'a> GhHandback<'a> {
 }
 
 fn can_act(comments: &[Value], mode: Mode, explicit_pid: Option<u32>) -> Option<bool> {
+    can_act_with(
+        comments,
+        mode,
+        explicit_pid,
+        std::process::id(),
+        |key| std::env::var(key).ok(),
+        crate::cli::lease_ensure::session::process_proc_info,
+    )
+}
+
+fn can_act_with(
+    comments: &[Value],
+    mode: Mode,
+    explicit_pid: Option<u32>,
+    current_pid: u32,
+    env: impl Fn(&str) -> Option<String>,
+    proc_lookup: impl FnMut(u32) -> Option<crate::cli::lease_ensure::session::ProcInfo>,
+) -> Option<bool> {
     let mut listing = String::new();
     let mut count = 0;
     for row in comments {
@@ -77,13 +96,14 @@ fn can_act(comments: &[Value], mode: Mode, explicit_pid: Option<u32>) -> Option<
     if peer || mode == Mode::Recover {
         return Some(!peer && doctor.is_empty());
     }
-    let watch_pid = explicit_pid.or_else(|| {
-        ["LOOM_AGENT_SESSION_PID", "CLAUDE_PID"]
-            .into_iter()
-            .filter_map(|key| std::env::var(key).ok())
-            .find_map(|pid| pid.parse().ok())
-    });
-    let sweep = pr_lease::resolve_sweep(None, watch_pid, |key| std::env::var(key).ok());
+    let watch_pid = crate::cli::lease_ensure::session::resolve_optional_watch_pid_with(
+        explicit_pid,
+        current_pid,
+        true,
+        &env,
+        proc_lookup,
+    );
+    let sweep = pr_lease::resolve_sweep(None, watch_pid, &env);
     let host = pr_lease::published_host();
     Some(
         sweep != "pr-lease-unknown"
@@ -98,6 +118,7 @@ impl Forge for GhHandback<'_> {
     fn observe(&mut self, mode: Mode) -> Option<Observation> {
         let doc = self.pull_document()?;
         let snapshot = hb::snapshot_from_pull(&doc)?;
+        self.observed_labels = Some(snapshot.labels.clone());
         if !held::candidate(&snapshot.labels) {
             return None;
         }
@@ -116,6 +137,7 @@ impl Forge for GhHandback<'_> {
             park_body,
             trusted,
             can_act,
+            thrash_heads: crate::hyperparams::review_thrash_heads(self.root),
         })
     }
 
@@ -164,14 +186,25 @@ impl Forge for GhHandback<'_> {
 
     fn add(&mut self, label: &str) -> bool {
         let field = format!("labels[]={label}");
-        self.held_write("verdict.handback_add", &["api", "-X", "POST", &self.labels, "-f", &field])
+        let ok = self
+            .held_write("verdict.handback_add", &["api", "-X", "POST", &self.labels, "-f", &field]);
+        if ok {
+            self.label_applied(label, true);
+        }
+        ok
     }
     fn remove(&mut self, label: &str) -> bool {
         let path = format!("{}/{}", self.labels, label.replace(':', "%3A"));
-        self.held_write("verdict.handback_remove", &["api", "-X", "DELETE", &path])
+        let ok = self.held_write("verdict.handback_remove", &["api", "-X", "DELETE", &path]);
+        if ok {
+            self.label_applied(label, false);
+        }
+        ok
     }
     fn snapshot(&mut self) -> Option<hb::Snapshot> {
-        hb::snapshot_from_pull(&self.pull_document()?)
+        let snapshot = hb::snapshot_from_pull(&self.pull_document()?)?;
+        self.observed_labels = Some(snapshot.labels.clone());
+        Some(snapshot)
     }
     fn pushed_head(&mut self, head: &str) {
         self.confirmed_head = Some(head.to_string());
@@ -229,6 +262,8 @@ mod tests {
             "LOOM_TERMINAL_ID",
             "LOOM_AGENT_SESSION_PID",
             "CLAUDE_PID",
+            "ANTIGRAVITY_AGENT",
+            "ANTIGRAVITY_CONVERSATION_ID",
         ])
         .and_set(crate::claim_reconciliation::LEASE_TTL_MINUTES_ENV, Some(OsStr::new("15")))
     }
@@ -467,6 +502,88 @@ mod tests {
         );
         assert_eq!(
             can_act(&[fresh(20, &foreign), fresh(40, &me)], Mode::Doctor, own_pid()),
+            Some(false)
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn antigravity_conversation_scopes_doctor_handback_watch_pid_and_sweep() {
+        use crate::cli::lease_ensure::session::ProcInfo;
+
+        let agy_pid = std::process::id();
+        let child_pid = agy_pid + 100_000;
+        let fake_tree = |pid: u32| -> Option<ProcInfo> {
+            if pid == child_pid {
+                Some(ProcInfo {
+                    ppid: agy_pid,
+                    comm: "zsh".into(),
+                })
+            } else if pid == agy_pid {
+                Some(ProcInfo {
+                    ppid: 1,
+                    comm: "agy".into(),
+                })
+            } else {
+                None
+            }
+        };
+        let conv_a = "11111111-2222-3333-4444-555555555555";
+        let conv_b = "99999999-2222-3333-4444-555555555555";
+        let sweep_a = pr_lease::resolve_sweep(None, Some(agy_pid), |k| {
+            (k == "ANTIGRAVITY_CONVERSATION_ID").then(|| conv_a.to_string())
+        });
+        assert_ne!(
+            sweep_a,
+            pr_lease::resolve_sweep(None, Some(agy_pid), |k| {
+                (k == "ANTIGRAVITY_CONVERSATION_ID").then(|| conv_b.to_string())
+            })
+        );
+        let holder_a = holder(Role::Doctor, &pr_lease::published_host(), &sweep_a);
+
+        let _env = isolated_env();
+        let env_a = |k: &str| match k {
+            "ANTIGRAVITY_AGENT" => Some("1".into()),
+            "ANTIGRAVITY_CONVERSATION_ID" => Some(conv_a.into()),
+            _ => None,
+        };
+        let env_b = |k: &str| match k {
+            "ANTIGRAVITY_AGENT" => Some("1".into()),
+            "ANTIGRAVITY_CONVERSATION_ID" => Some(conv_b.into()),
+            _ => None,
+        };
+
+        // Direct `agy_pid`, child-script `child_pid`, and omitted `--watch-pid`
+        // (`None`) inside conversation A all resolve to the exact same lease.
+        assert_eq!(
+            can_act_with(
+                &[fresh(10, &holder_a)],
+                Mode::Doctor,
+                Some(agy_pid),
+                child_pid,
+                env_a,
+                fake_tree
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            can_act_with(
+                &[fresh(10, &holder_a)],
+                Mode::Doctor,
+                Some(child_pid),
+                child_pid,
+                env_a,
+                fake_tree
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            can_act_with(&[fresh(10, &holder_a)], Mode::Doctor, None, child_pid, env_a, fake_tree),
+            Some(true)
+        );
+        // Conversation B sharing the same `agy_pid` must not treat A's lease as its own.
+        assert_eq!(
+            can_act_with(&[fresh(10, &holder_a)], Mode::Doctor, None, child_pid, env_b, fake_tree),
             Some(false)
         );
     }

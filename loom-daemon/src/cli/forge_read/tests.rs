@@ -181,6 +181,7 @@ fn only_verbs_without_a_forge_call_skip_the_mode_gate() {
             "calls",
             "dashboard-link",
             "journal-ci-refusal",
+            "journal-pr-opened",
             "rebase-guard",
             "verdict-body-check",
             "verdict-lock",

@@ -20,7 +20,11 @@
 #     recorded link, live OR dangling, unless pinned in .loom/resync-ignore;
 #   * the uninstaller still reads "installed_files" correctly when a sibling
 #     "installed_links" array is present;
-#   * copy-mode behaviour is unchanged.
+#   * copy-mode behaviour is unchanged;
+#   * an "installed_links" target or "installed_files" path containing `[`,
+#     `]`, `"` or `\` is read whole by every reader tier -- jq, python3 alone,
+#     awk alone (#16787) -- and the real uninstaller unlinks a consumer whose
+#     host install lives under `Loom [stable]` with no jq on PATH.
 #
 # Every case runs the REAL production code (uninstall-loom.sh --yes --local,
 # loom_sweep_stale_files, loom_remove_retired_files, the manifest.sh helpers)
@@ -51,9 +55,9 @@ source "$SCRIPT_DIR/lib/assert.sh"
 
 WORK="$(mktemp -d)"
 cleanup() {
-  # The host tree is deliberately read-only during the cases; open it up so
-  # the scratch directory can actually be removed.
-  [[ -d "$WORK/host" ]] && chmod -R u+w "$WORK/host" 2>/dev/null
+  # The host trees are deliberately read-only during the cases; open the whole
+  # scratch directory up so it can actually be removed.
+  chmod -R u+w "$WORK" 2>/dev/null
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -361,6 +365,15 @@ rm -rf "$T"
 # ============================================================================
 echo ""
 echo "=== manifest.sh linked-mode helpers ==="
+# links_as_lines — a helper's NUL-delimited path/target pairs as "path=target"
+# lines, for the line-oriented assertions below (single-record fixtures only).
+links_as_lines() {
+  local p t
+  while IFS= read -r -d '' p && IFS= read -r -d '' t; do
+    printf '%s=%s\n' "$p" "$t"
+  done
+}
+export -f links_as_lines
 HELPER_OUT="$(bash -c '
   set -euo pipefail
   source "$1"
@@ -375,8 +388,8 @@ HELPER_OUT="$(bash -c '
   echo "emit:$(_emit_installed_links_manifest "$R" .loom/scripts .loom/real .loom/dangling)"
   echo "emit-none:$(_emit_installed_links_manifest "$R" .loom/real .loom/roles)"
   printf "{\"installed_files\": [\".loom/a\"], \"installed_links\": [{\"path\": \".loom/scripts\", \"target\": \"%s/host/scripts\"}]}\n" "$2" > "$2/meta.json"
-  echo "links:$(_parse_installed_links "$2/meta.json" | tr "\t" "=")"
-  echo "files:$(_parse_installed_files "$2/meta.json" | tr "\n" " ")"
+  echo "links:$(_parse_installed_links "$2/meta.json" | links_as_lines)"
+  echo "files:$(_parse_installed_files "$2/meta.json" | tr "\0" " ")"
 ' _ "$MANIFEST_SH" "$WORK")"
 while IFS= read -r line; do
   key="${line%%:*}"; val="${line#*:}"
@@ -388,7 +401,7 @@ while IFS= read -r line; do
     emit)           assert_eq "_emit_installed_links_manifest records live and dangling links in argument order" \
                       "[{\"path\":\".loom/scripts\",\"target\":\"$WORK/host/scripts\"},{\"path\":\".loom/dangling\",\"target\":\"$WORK/gone\"}]" "$val" ;;
     emit-none)      assert_eq "_emit_installed_links_manifest: nothing linked -> []" "[]" "$val" ;;
-    links)          assert_eq "_parse_installed_links (jq): path<TAB>target" ".loom/scripts=$WORK/host/scripts" "$val" ;;
+    links)          assert_eq "_parse_installed_links (jq): one NUL-delimited path/target pair" ".loom/scripts=$WORK/host/scripts" "$val" ;;
     files)          assert_eq "_parse_installed_files reads its own array beside installed_links" ".loom/a " "$val" ;;
   esac
 done <<< "$HELPER_OUT"
@@ -396,12 +409,12 @@ done <<< "$HELPER_OUT"
 # The awk fallback of both parsers (no jq on PATH), and the installer-side
 # linked-mode exclusion.
 mkdir -p "$WORK/nojq-bin"
-for b in awk sed grep readlink cat find sort tr; do ln -sf "$(command -v "$b")" "$WORK/nojq-bin/$b"; done
+for b in awk sed grep readlink cat find sort tr dirname; do ln -sf "$(command -v "$b")" "$WORK/nojq-bin/$b"; done
 HELPER_OUT="$(PATH="$WORK/nojq-bin" "$BASH" -c '
   set -euo pipefail
   source "$1"
-  echo "links:$(_parse_installed_links "$2/meta.json" | tr "\t" "=")"
-  echo "files:$(_parse_installed_files "$2/meta.json" | tr "\n" " ")"
+  echo "links:$(_parse_installed_links "$2/meta.json" | links_as_lines)"
+  echo "files:$(_parse_installed_files "$2/meta.json" | tr "\0" " ")"
   echo "nolinks:$(_parse_installed_links /dev/null)"
   echo "linked-scripts:$(LINKED_MODE=true LOOM_ROOT="$3" TARGET_PATH="$2/repo" _emit_installed_files_manifest | grep -c "\".loom/scripts/")"
   echo "copy-scripts:$(LOOM_ROOT="$3" TARGET_PATH="$2/repo" _emit_installed_files_manifest | grep -c "\".loom/scripts/")"
@@ -539,6 +552,127 @@ assert_eq "retired (control): the same file in a real directory is removed" "no"
   "$([[ -f "$T/.claude/commands/loom/release.md" ]] && echo yes || echo no)"
 rm -rf "$T"
 unset -f info success warning
+
+# ============================================================================
+# Tests 15-16 (#16787): install-metadata.json entries whose path or target
+# contains `[`, `]`, `"` or `\` are read whole. The manifest.sh helpers used
+# to carry a private awk fallback that cut the links array at the first `]`
+# and a target at the first `"`, so a host install under `Loom [stable]`
+# parsed to ONE link with an EMPTY target and every later entry was dropped;
+# they now share the structural reader verify-install.sh uses.
+# ============================================================================
+echo ""
+echo "=== bracketed and quoted paths through every reader tier (#16787) ==="
+
+# make_tier_bin <dir> [<tool>...] — a PATH holding bash, the text tools
+# sourcing manifest.sh needs, and whichever extra tools are named. jq and
+# python3 are on it only when named.
+make_tier_bin() {
+  local dir="$1"; shift
+  local b
+  mkdir -p "$dir"
+  for b in bash awk sed grep cat find sort tr dirname readlink "$@"; do
+    ln -sf "$(command -v "$b")" "$dir/$b"
+  done
+}
+
+SPECIAL="$WORK/special"
+mkdir -p "$SPECIAL"
+sed "s|@BASE@|$SPECIAL|g" > "$SPECIAL/meta.json" <<'EOF'
+{
+  "installed_files": [".loom/a [x] \"y\".md", ".loom/b", "", 42],
+  "installed_links": [
+    {"path": ".loom/docs", "target": "@BASE@/Loom [stable]/docs", "role": "docs"},
+    {"path": ".loom/roles", "target": "@BASE@/Loom [stable]/roles", "role": "roles"},
+    {"path": ".loom/hooks", "target": "@BASE@/say \"hi\" \\ there/hooks"},
+    {"path": "", "target": "@BASE@/ignored"},
+    {"path": ".loom/bin", "role": "no target"}
+  ]
+}
+EOF
+printf '%s\0%s\0' \
+  ".loom/docs" "$SPECIAL/Loom [stable]/docs" \
+  ".loom/roles" "$SPECIAL/Loom [stable]/roles" \
+  ".loom/hooks" "$SPECIAL/say \"hi\" \\ there/hooks" \
+  ".loom/bin" "" > "$SPECIAL/links.expected"
+printf '%s\0' ".loom/a [x] \"y\".md" ".loom/b" > "$SPECIAL/files.expected"
+
+# tier : extra tools on its PATH : what `command -v` must find there. Every
+# tier gets bash and the text tools sourcing manifest.sh needs; a tier that
+# sees jq reads with jq, one that sees only python3 falls through to python3,
+# and the last has neither, so it reaches the awk parser.
+for TIER in "jq:jq:jq=yes python3=no" \
+            "python3-only:python3:jq=no python3=yes" \
+            "awk-only::jq=no python3=no"; do
+  IFS=: read -r NAME EXTRA WANT_TOOLS <<< "$TIER"
+  TIER_BIN="$WORK/tier-bin-$NAME"
+  TIER_OUT="$WORK/tier-out-$NAME"
+  mkdir -p "$TIER_OUT"
+  # shellcheck disable=SC2086  # the tool list is deliberately word-split
+  make_tier_bin "$TIER_BIN" $EXTRA
+  assert_eq "${NAME} tier: the PATH holds exactly the readers named" "$WANT_TOOLS" \
+    "$(PATH="$TIER_BIN" bash -c 'echo "jq=$(command -v jq >/dev/null 2>&1 && echo yes || echo no) python3=$(command -v python3 >/dev/null 2>&1 && echo yes || echo no)"')"
+  PATH="$TIER_BIN" bash -c '
+    set -euo pipefail
+    source "$1"
+    _parse_installed_links "$2" > "$3/links.got"
+    _parse_installed_files "$2" > "$3/files.got"
+  ' _ "$MANIFEST_SH" "$SPECIAL/meta.json" "$TIER_OUT"
+  assert_eq "${NAME}: installed_links is byte-identical to the metadata (brackets, quotes, backslash; empty and target-less entries)" \
+    "identical" "$(cmp -s "$SPECIAL/links.expected" "$TIER_OUT/links.got" && echo identical || echo differs)"
+  assert_eq "${NAME}: installed_files is byte-identical to the metadata" \
+    "identical" "$(cmp -s "$SPECIAL/files.expected" "$TIER_OUT/files.got" && echo identical || echo differs)"
+done
+
+# The real uninstaller with no jq on PATH, once through the python3 tier and
+# once through the awk tier. The managed-link half is the issue's own scenario
+# (a consumer linked into a host install under `Loom [stable]`); the copy-mode
+# half is the discriminating one for the consumer's NUL-delimited read, since
+# REMOVE_FILES comes from the metadata alone, while a live managed symlink is
+# also found on disk whatever the metadata parsed to.
+echo ""
+echo "=== real uninstaller without jq: Loom [stable] links, and copy-mode files ==="
+make_host "$WORK/stable/Loom [stable]"
+STABLE_SNAPSHOT="$(fingerprint "$WORK/stable/Loom [stable]")"
+NOJQ_FULL="$WORK/nojq-full"
+mkdir -p "$NOJQ_FULL"
+IFS=: read -r -a _path_dirs <<< "$PATH"
+for d in "${_path_dirs[@]}"; do
+  [[ -d "$d" ]] || continue
+  for f in "$d"/*; do
+    [[ -x "$f" && ! -d "$f" ]] || continue
+    case "${f##*/}" in jq|python*) continue ;; esac
+    [[ -e "$NOJQ_FULL/${f##*/}" ]] || ln -s "$f" "$NOJQ_FULL/${f##*/}"
+  done
+done
+for TIER in python3 awk; do
+  rm -f "$NOJQ_FULL/python3"
+  [[ "$TIER" == "python3" ]] && ln -sf "$(command -v python3)" "$NOJQ_FULL/python3"
+
+  T="$WORK/t16-links-$TIER"
+  link_target "$T" "$WORK/stable/Loom [stable]"
+  OUT="$(PATH="$NOJQ_FULL" "$UNINSTALL_SH" --yes --local "$T" 2>&1)"
+  assert_eq "uninstall without jq (${TIER} tier): exit 0" "0" "$?"
+  assert_eq "uninstall without jq (${TIER} tier): no command missing from the restricted PATH" "no" \
+    "$(printf '%s' "$OUT" | grep -q 'command not found' && echo yes || echo no)"
+  assert_links_gone "uninstall without jq (${TIER} tier)" "$T"
+  assert_eq "uninstall without jq (${TIER} tier): host install under Loom [stable] is byte-identical" \
+    "$STABLE_SNAPSHOT" "$(fingerprint "$WORK/stable/Loom [stable]")"
+  rm -rf "$T"
+
+  T="$WORK/t16-files-$TIER"
+  new_target "$T"
+  mkdir -p "$T/.loom/scripts" "$T/.loom/roles"
+  printf '# copy\n' > "$T/.loom/scripts/check-host-sleep.sh"
+  printf '# role\n' > "$T/.loom/roles/builder.md"
+  printf '{"installed_files": [".loom/scripts/check-host-sleep.sh",".loom/roles/builder.md"]}\n' > "$T/.loom/install-metadata.json"
+  commit_all "$T"
+  OUT="$(PATH="$NOJQ_FULL" "$UNINSTALL_SH" --yes --local "$T" 2>&1)"
+  assert_eq "copy mode without jq (${TIER} tier): exit 0" "0" "$?"
+  assert_eq "copy mode without jq (${TIER} tier): listed script removed" "no" "$([[ -f "$T/.loom/scripts/check-host-sleep.sh" ]] && echo yes || echo no)"
+  assert_eq "copy mode without jq (${TIER} tier): listed role removed" "no" "$([[ -f "$T/.loom/roles/builder.md" ]] && echo yes || echo no)"
+  rm -rf "$T"
+done
 
 # ============================================================================
 # Summary

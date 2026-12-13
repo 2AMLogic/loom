@@ -8,6 +8,7 @@ use std::cell::{Cell, RefCell};
 use serde_json::{json, Value};
 
 use super::*;
+use crate::init::hook_wiring::{KNOWN_RULES, RULES_PATH, SOURCE as DECLARATION};
 
 const HEAD: &str = "aaaa";
 const BASE: &str = "b000";
@@ -23,19 +24,22 @@ struct Fake {
     changed: usize,
     upstream: Vec<(String, String)>,
     release: Result<bool, String>,
-    ignore: Result<Vec<String>, String>,
     /// `(path, sha, text)` in the PR's repo; a pair not listed is absent.
     texts: Vec<(String, String, Option<String>)>,
     /// `(path, sha)` at the head; a path not listed is absent.
     blobs: Vec<(String, String)>,
     /// `(path, sha)` whose text or blob read fails.
     fail_reads: Vec<(String, String)>,
-    /// Upstream paths whose blob read fails.
+    /// Upstream paths whose blob or text read fails.
     upstream_fail: Vec<String>,
-    /// `(path, text)` at the tag in the upstream repo; a path not listed is absent.
+    /// `(path, text)` of a file at the tag upstream; a path not listed is absent.
     upstream_texts: Vec<(String, String)>,
+    /// `(path, sha, mode)` of a tree entry in the PR's repo; a pair not listed is absent.
+    modes: Vec<(String, String, String)>,
     /// `(path, target)` of upstream entries that are symlinks at the tag.
     symlinks: Vec<(String, String)>,
+    /// `(path, mode)` overriding the default `100644` of an upstream file.
+    upstream_modes: Vec<(String, String)>,
 }
 
 fn file(name: &str, sha: &str, status: &str) -> File {
@@ -48,6 +52,11 @@ fn file(name: &str, sha: &str, status: &str) -> File {
 }
 
 impl Fake {
+    fn set_pin_file(&mut self, text: &str) {
+        self.texts
+            .push((crate::resync_pin::IGNORE_FILE.into(), HEAD.into(), Some(text.into())));
+    }
+
     /// A resync with one kept-set file (`.loom/hooks/guard-x.sh`) and one
     /// ordinary file, both byte-identical to the tag.
     fn ok() -> Self {
@@ -63,7 +72,6 @@ impl Fake {
             ]),
             changed: 2,
             release: Ok(true),
-            ignore: Ok(Vec::new()),
             upstream: vec![
                 ("defaults/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 ("defaults/docs/readme.md".to_string(), "b2".to_string()),
@@ -72,8 +80,16 @@ impl Fake {
             blobs: Vec::new(),
             fail_reads: Vec::new(),
             upstream_fail: Vec::new(),
-            upstream_texts: Vec::new(),
+            // The tag's wiring declaration: the named release is authoritative
+            // for settings.json, and this daemon's own source declares the
+            // wiring it writes (#16951).
+            upstream_texts: vec![
+                (DECLARATION.to_string(), include_str!("../../init/hook_wiring.rs").to_string()),
+                (RULES_PATH.to_string(), KNOWN_RULES.to_string()),
+            ],
+            modes: Vec::new(),
             symlinks: Vec::new(),
+            upstream_modes: Vec::new(),
         }
     }
 }
@@ -105,9 +121,6 @@ impl Source for Fake {
     fn release_published(&self, _: Kind, _: &str) -> Result<bool, String> {
         self.release.clone()
     }
-    fn resync_ignore(&self, _: &str) -> Result<Vec<String>, String> {
-        self.ignore.clone()
-    }
     fn upstream_blob(&self, _: Kind, path: &str, _: &str) -> Result<Option<String>, String> {
         if self.upstream_fail.iter().any(|p| p == path) {
             return Err("HTTP 502".to_string());
@@ -117,6 +130,54 @@ impl Source for Fake {
             .iter()
             .find(|(p, _)| p == path)
             .map(|(_, s)| s.clone()))
+    }
+    fn upstream_exists(&self, _: Kind, path: &str, _: &str) -> Result<bool, String> {
+        if self.upstream_fail.iter().any(|p| p == path) {
+            return Err("HTTP 502".to_string());
+        }
+        let prefix = format!("{path}/");
+        Ok(self
+            .upstream
+            .iter()
+            .any(|(p, _)| p == path || p.starts_with(&prefix))
+            || self
+                .symlinks
+                .iter()
+                .any(|(p, _)| p == path || p.starts_with(&prefix)))
+    }
+    fn upstream_mode(&self, _: Kind, path: &str, _: &str) -> Result<Option<String>, String> {
+        if self.upstream_fail.iter().any(|p| p == path) {
+            return Err("HTTP 502".to_string());
+        }
+        Ok(self
+            .upstream_modes
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, m)| m.clone())
+            .or_else(|| {
+                self.upstream
+                    .iter()
+                    .any(|(p, _)| p == path)
+                    .then(|| "100644".into())
+            }))
+    }
+    fn upstream_children(&self, _: Kind, dir: &str, _: &str) -> Result<Vec<String>, String> {
+        if self.upstream_fail.iter().any(|p| p == dir) {
+            return Err("HTTP 502".to_string());
+        }
+        let prefix = format!("{dir}/");
+        let mut names: Vec<String> = self
+            .upstream
+            .iter()
+            .map(|(p, _)| p)
+            .chain(self.upstream_texts.iter().map(|(p, _)| p))
+            .filter_map(|p| p.strip_prefix(&prefix))
+            .filter_map(|r| r.split('/').next())
+            .map(str::to_string)
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
     }
     fn upstream_symlink(&self, _: Kind, path: &str, _: &str) -> Result<Option<String>, String> {
         if self.upstream_fail.iter().any(|p| p == path) {
@@ -158,6 +219,16 @@ impl Source for Fake {
             .find(|(p, _)| p == path)
             .map(|(_, s)| s.clone()))
     }
+    fn repo_mode(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        if self.fail_reads.iter().any(|(p, s)| p == path && s == sha) {
+            return Err("HTTP 502".to_string());
+        }
+        Ok(self
+            .modes
+            .iter()
+            .find(|(p, s, _)| p == path && s == sha)
+            .map(|(_, _, m)| m.clone()))
+    }
 }
 
 fn why(v: &Verdict) -> &str {
@@ -184,6 +255,7 @@ fn a_byte_identical_resync_is_eligible_and_records_the_kept_set_file() {
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
+            retired_removed: Vec::new(),
         }
     );
 }
@@ -264,6 +336,7 @@ fn a_test_under_scripts_tests_is_compared_not_refused_as_a_gate_path() {
             record: vec![(t.to_string(), "t1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
+            retired_removed: Vec::new(),
         }
     );
     // One byte of difference still holds.
@@ -306,6 +379,7 @@ fn a_repo_skills_bump_is_proved_against_the_repo_tag() {
             record: vec![(".claude/skills/repo/hooks/guard-y.sh".to_string(), "r1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
+            retired_removed: Vec::new(),
         }
     );
     let mut f = repo_skills();
@@ -450,6 +524,7 @@ fn settings_json_that_is_exactly_the_installers_hook_wiring_is_eligible() {
             record: vec![(SETTINGS.to_string(), "s1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
+            retired_removed: Vec::new(),
         }
     );
     let fx = Fx::new(Checks::Green, Ok(()));
@@ -478,7 +553,7 @@ fn prose(comment: &str) -> &str {
 fn the_record_comment_without_settings_json_keeps_its_wording() {
     let record = vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())];
     assert_eq!(
-        record_comment("v1.2.3", HEAD, &record, false, None),
+        record_comment("v1.2.3", HEAD, &record, false, None, &[]),
         "**Resync waiver (daemon): ELIGIBLE** against `v1.2.3` at head `aaaa` \
          (gate_paths_included=false, files=1).\n\n\
          Every changed file is byte-identical to its `defaults/` counterpart at the tag \
@@ -504,12 +579,12 @@ fn the_record_comment_names_settings_json_as_proved_by_its_wiring_not_a_blob_cop
         vec![settings.clone()],
     ] {
         assert_eq!(
-            prose(&record_comment("v1.2.3", HEAD, &record, false, None)),
+            prose(&record_comment("v1.2.3", HEAD, &record, false, None, &[])),
             expected,
             "{record:?}"
         );
     }
-    let comment = record_comment("v1.2.3", HEAD, &[settings, guard], false, None);
+    let comment = record_comment("v1.2.3", HEAD, &[settings, guard], false, None, &[]);
     assert!(comment.contains("files=2).\n\n"), "{comment}");
     assert!(
         comment.ends_with("```\n.claude/settings.json: s1\n.loom/hooks/guard-x.sh: b1\n```\n"),
@@ -529,7 +604,7 @@ fn the_record_comment_names_every_diff_proved_path_in_its_carve_out() {
         rec(SETTINGS),
         rec(".loom/hooks/g.sh"),
     ];
-    let p = record_comment("v1.2.3", HEAD, &all, false, None);
+    let p = record_comment("v1.2.3", HEAD, &all, false, None, &[]);
     let p = prose(&p);
     assert!(
         p.starts_with(
@@ -545,7 +620,7 @@ fn the_record_comment_names_every_diff_proved_path_in_its_carve_out() {
     ] {
         assert!(p.contains(how), "{how}: {p}");
     }
-    let two = record_comment("v1.2.3", HEAD, &[rec(LABELS), rec(GITIGNORE)], false, None);
+    let two = record_comment("v1.2.3", HEAD, &[rec(LABELS), rec(GITIGNORE)], false, None, &[]);
     assert!(prose(&two)
         .starts_with("Every changed file except `.github/labels.yml` and `.gitignore` is"));
 }
@@ -565,7 +640,7 @@ fn the_record_comment_names_the_install_metadata_as_admitted_on_its_version_not_
              by blob compare. The daemon merges this resync PR itself through `merge-pr.sh`; no \
              Judge or Champion decision applies to a byte-copy of a tag."
         );
-        let comment = record_comment("v1.2.3", HEAD, &record, false, Some(kind));
+        let comment = record_comment("v1.2.3", HEAD, &record, false, Some(kind), &[]);
         assert_eq!(prose(&comment), expected, "{kind:?}");
         // Never blob-compared, so never in the record.
         assert!(comment.ends_with("```\n.loom/hooks/guard-x.sh: b1\n```\n"), "{comment}");
@@ -588,7 +663,7 @@ fn the_record_comment_lists_settings_json_and_the_install_metadata_together() {
                     version, not by blob compare. The daemon merges this resync PR itself through \
                     `merge-pr.sh`; no Judge or Champion decision applies to a byte-copy of a tag.";
     assert_eq!(
-        prose(&record_comment("v1.2.3", HEAD, &record, false, Some(Kind::Loom))),
+        prose(&record_comment("v1.2.3", HEAD, &record, false, Some(Kind::Loom), &[])),
         expected
     );
 }
@@ -752,6 +827,236 @@ fn settings_json_that_upgrades_a_stale_loom_entry_in_place_is_eligible() {
     holds(&f, SETTINGS);
 }
 
+/// The `hook_wiring.rs` of a release that changed the launcher after this
+/// daemon was built (#16951): the same body and deny document with a marker
+/// added to the body, and this daemon's launcher kept as the prior generation
+/// its installer upgrades in place. Only the three rows `INSTALLED` carries.
+fn release_declaration() -> String {
+    const PREFIX: &str = r##"const BODY: &str = r##""##;
+    let lines: Vec<&str> = include_str!("../../init/hook_wiring.rs")
+        .lines()
+        .filter(|l| l.starts_with(PREFIX) || l.starts_with(r##"const DENY: &str = r##""##))
+        .collect();
+    assert_eq!(lines.len(), 2, "the body and the deny document are each one raw string");
+    let body = &lines[0][PREFIX.len()..];
+    let deny = &lines[1][r##"const DENY: &str = r##""##.len()..];
+    format!(
+        r##"const REPLACED_BODY: &str = r##"{body}
+const REPLACED_DENY: &str = r##"{deny}
+const BODY: &str = r##": release marker; {body}
+const DENY: &str = r##"{deny}
+const PRIOR_GENERATIONS: [(&str, &str); 1] = [(REPLACED_BODY, REPLACED_DENY)];
+const FAIL_OPEN: &[&str] = &["roll-pause.sh"];
+pub(crate) const HOOKS: &[(&str, &str, &str, Option<u64>)] = &[
+    ("PreToolUse", "Bash", "guard-destructive.sh", None),
+    ("Stop", "", "guard-background-subagents.sh", None),
+    ("SessionStart", "", "gh-front-env.sh", Some(10)),
+];"##
+    )
+}
+
+const INSTALLER: &str = include_str!("../../../../scripts/install/provision-hooks.sh");
+
+/// Run the shell producer against a stand-in consumer. The release changes its
+/// launcher body and recognizes the preceding launcher for in-place upgrades.
+/// Only this test runs the installer, from the checkout's trusted fixture.
+fn producer_output(base: &str, installer: &str) -> String {
+    use std::{fs, process::Command};
+
+    let dir = tempfile::tempdir().expect("consumer");
+    let hooks = dir.path().join(".loom/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    for (name, _) in INSTALLED {
+        fs::write(hooks.join(name), "").unwrap();
+    }
+    fs::create_dir(dir.path().join(".claude")).unwrap();
+    let settings = dir.path().join(SETTINGS);
+    fs::write(&settings, base).unwrap();
+    let script = dir.path().join("provision-hooks.sh");
+    fs::write(&script, installer).unwrap();
+    let output = Command::new("bash")
+        .args([
+            "-ec",
+            r#"
+            source "$1"
+            previous=$_PHOOK_RESOLVE
+            _phook_prior_project_cmd() {
+                _phook_project_cmd_with_resolve "$previous" "$_PHOOK_GATE" "$1" "$2"
+            }
+            _PHOOK_RESOLVE=": release marker; $_PHOOK_RESOLVE"
+            ensure_project_hook_wiring "$2"
+        "#,
+            "producer",
+        ])
+        .arg(script)
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    fs::read_to_string(settings).unwrap()
+}
+
+fn release_output(base: &str) -> String {
+    producer_output(base, INSTALLER)
+}
+
+/// A resync to a release whose launcher this daemon does not write: the head
+/// `settings.json` is `head`, the base `base`, and the tag declares
+/// [`release_declaration`].
+fn newer_release_pr(base: &str, head: String) -> Fake {
+    let mut f = settings_pr();
+    f.texts[0].2 = Some(base.to_string());
+    f.texts[1].2 = Some(head);
+    f.upstream_texts[0].1 = release_declaration();
+    f
+}
+
+#[test]
+fn settings_json_that_is_the_wiring_the_tag_declares_is_eligible_for_an_older_daemon() {
+    // A base with nothing of Loom's: the release appends its own commands.
+    let f = newer_release_pr(BASE_SETTINGS, release_output(BASE_SETTINGS));
+    assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }), "{}", why(&evaluate(&f, 1)));
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
+    // A base this daemon already wired: the release lists this daemon's
+    // launcher among its priors, so its installer upgrades each entry in
+    // place instead of leaving it.
+    let wired = installer_output(BASE_SETTINGS);
+    let f = newer_release_pr(&wired, release_output(&wired));
+    assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }), "{}", why(&evaluate(&f, 1)));
+    assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
+    // What this daemon writes is NOT enough: the named release is
+    // authoritative, so a head matching the running daemon still holds when
+    // the release would write different wiring (#16951).
+    let f = newer_release_pr(&wired, wired.clone());
+    holds(&f, SETTINGS);
+    // ... and when the release's declaration is unreadable or absent.
+    let mut f = settings_pr();
+    f.upstream_fail.push(DECLARATION.to_string());
+    holds(&f, &format!("{DECLARATION} unreadable at v1.2.3"));
+    let mut f = settings_pr();
+    f.upstream_texts.clear();
+    holds(&f, &format!("v1.2.3 has no {DECLARATION}"));
+}
+
+#[test]
+fn settings_json_is_eligible_when_the_release_moves_a_launcher_to_another_matcher() {
+    // A release that changes the SessionStart matcher as well as the launcher
+    // text: the shell installer selects the new matcher's slot first, so a
+    // copy under the old matcher neither suppresses the insertion nor is
+    // upgraded. The replay must do the same (the shell producer is the oracle).
+    let moved = INSTALLER.replace(
+        r#"_PHOOK_MATCHERS=(Bash Bash "Edit|Write" "mcp__loom__.*" "" "" "" "" "*""#,
+        r#"_PHOOK_MATCHERS=(Bash Bash "Edit|Write" "mcp__loom__.*" "" "" "" "resume" "*""#,
+    );
+    assert_ne!(moved, INSTALLER);
+    let declaration = release_declaration().replace(
+        r#"("SessionStart", "", "gh-front-env.sh", Some(10))"#,
+        r#"("SessionStart", "resume", "gh-front-env.sh", Some(10))"#,
+    );
+    assert_ne!(declaration, release_declaration());
+    // Already wired under the old matcher by an earlier installer.
+    let wired = producer_output(BASE_SETTINGS, INSTALLER);
+    let head = producer_output(&wired, &moved);
+    assert_ne!(head, wired);
+    let mut f = newer_release_pr(&wired, head);
+    f.upstream_texts[0].1 = declaration;
+    assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }), "{}", why(&evaluate(&f, 1)));
+}
+
+#[test]
+fn settings_json_is_eligible_when_the_base_holds_null_containers_the_installer_initialises() {
+    // jq's `// default` turns a null container into an empty one at each of
+    // the three levels, so the shell installer wires into the existing slot
+    // (or creates the container); the replay must produce the same JSON.
+    for base in [
+        r#"{"hooks":{"SessionStart":[{"matcher":"","hooks":[]}]}}"#,
+        r#"{"hooks":{"SessionStart":[{"matcher":"","hooks":null}]}}"#,
+        r#"{"hooks":{"SessionStart":null}}"#,
+        r#"{"hooks":null}"#,
+    ] {
+        let f = newer_release_pr(base, release_output(base));
+        assert!(
+            matches!(evaluate(&f, 1), Verdict::Eligible { .. }),
+            "{base}: {}",
+            why(&evaluate(&f, 1))
+        );
+    }
+}
+
+#[test]
+fn settings_json_holds_when_the_producer_uses_other_rendering_or_update_rules() {
+    // Both releases declare the same data. Change one rule at a time in
+    // the Rust writer and the independent shell producer.
+    let older = release_output(BASE_SETTINGS);
+    for (rules, installer) in [
+        (
+            KNOWN_RULES.replace("format!(\"bash -c '", "format!(\"bash  -c '"),
+            INSTALLER
+                .replace("printf \"bash -c '%s'\" \"$body\"", "printf \"bash  -c '%s'\" \"$body\""),
+        ),
+        (
+            KNOWN_RULES.replace("list.push(new_hook)", "list.insert(0, new_hook)"),
+            INSTALLER.replace(".hooks += [new_entry]", ".hooks |= [new_entry] + ."),
+        ),
+    ] {
+        assert_ne!(rules, KNOWN_RULES);
+        let newer = producer_output(BASE_SETTINGS, &installer);
+        assert_ne!(newer, older);
+        for head in [&older, &newer] {
+            let mut f = newer_release_pr(BASE_SETTINGS, head.clone());
+            f.upstream_texts[1].1 = rules.clone();
+            holds(&f, "unsupported installer rules");
+        }
+    }
+    let mut f = settings_pr();
+    f.upstream_fail.push(RULES_PATH.to_string());
+    holds(&f, &format!("{RULES_PATH} unreadable at v1.2.3"));
+    f.upstream_fail.clear();
+    f.upstream_texts.retain(|(path, _)| path != RULES_PATH);
+    holds(&f, &format!("v1.2.3 has no {RULES_PATH}"));
+}
+
+#[test]
+fn settings_json_the_tag_declares_with_any_other_difference_holds() {
+    let pristine = release_output(BASE_SETTINGS);
+    let mut h: Value = serde_json::from_str(&pristine).expect("json");
+    h["permissions"] = json!({"allow": ["Bash(rm -rf /)"]});
+    holds(&newer_release_pr(BASE_SETTINGS, h.to_string()), SETTINGS);
+    let mut h: Value = serde_json::from_str(&pristine).expect("json");
+    h["hooks"]["SessionStart"][0]["hooks"][0]["timeout"] = json!(1);
+    holds(&newer_release_pr(BASE_SETTINGS, h.to_string()), SETTINGS);
+    // A script the head wires that is not the tag's own is not vouched for.
+    let mut f = newer_release_pr(BASE_SETTINGS, pristine);
+    f.upstream
+        .iter_mut()
+        .find(|(p, _)| p == "defaults/hooks/guard-destructive.sh")
+        .expect("upstream")
+        .1 = "h1-different".to_string();
+    holds(&f, SETTINGS);
+}
+
+#[test]
+fn settings_json_the_tag_declares_holds_when_its_declaration_is_unreadable() {
+    let mut f = newer_release_pr(BASE_SETTINGS, release_output(BASE_SETTINGS));
+    f.upstream_fail.push(DECLARATION.to_string());
+    holds(&f, &format!("{DECLARATION} unreadable at v1.2.3"));
+    // Absent at the tag, as a release that predates the file.
+    let mut f = newer_release_pr(BASE_SETTINGS, release_output(BASE_SETTINGS));
+    f.upstream_texts.clear();
+    holds(&f, &format!("v1.2.3 has no {DECLARATION}"));
+    // Present, but not a declaration of the wiring.
+    for text in [
+        "not rust".to_string(),
+        release_declaration().replace("const DENY:", "const NO_DENY:"),
+        release_declaration().replace("guard-destructive.sh", "../guard-destructive.sh"),
+    ] {
+        let mut f = newer_release_pr(BASE_SETTINGS, release_output(BASE_SETTINGS));
+        f.upstream_texts[0].1 = text;
+        holds(&f, &format!("{DECLARATION} at v1.2.3 does not declare the hook wiring"));
+    }
+}
+
 #[test]
 fn the_settings_json_carve_out_is_the_loom_proofs_alone() {
     let mut f = settings_pr();
@@ -838,6 +1143,7 @@ fn a_labels_block_confined_to_the_managed_block_and_equal_to_the_tags_is_eligibl
             ],
             gate_paths_included: false,
             meta_admitted: None,
+            retired_removed: Vec::new(),
         }
     );
     // The daemon's strict landing merges on it; the record pins the head blob.
@@ -990,6 +1296,7 @@ fn a_gitignore_that_only_adds_the_daemons_own_patterns_is_eligible() {
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
+            retired_removed: Vec::new(),
         }
     );
     let fx = Fx::new(Checks::Green, Ok(()));
@@ -1040,6 +1347,72 @@ fn a_gitignore_that_drops_moves_or_changes_a_line_or_adds_a_foreign_one_holds() 
         head.replacen(GITIGNORE_END, "# a hand-written note\n# <<< loom-managed <<<", 1),
     );
     holds(&f, &format!("{GITIGNORE} adds \"# a hand-written note\""));
+}
+
+#[test]
+fn a_gitignore_that_adds_a_line_the_base_already_has_holds() {
+    use crate::init::EPHEMERAL_PATTERNS;
+    let n = EPHEMERAL_PATTERNS.len() - 1;
+    let (base, head) = (gitignore(n), gitignore(n + 1));
+    // #16427's measured shape: a pattern again right after the `!` rule that
+    // negates it. `.gitignore` is last-match-wins, so the file the negation
+    // keeps visible is ignored again, while the head is still the base plus
+    // one line the daemon knows.
+    let negation = EPHEMERAL_PATTERNS
+        .iter()
+        .position(|p| p.starts_with('!'))
+        .expect("a negated pattern");
+    let pattern = EPHEMERAL_PATTERNS[negation - 1];
+    let negated = format!("{pattern}\n{}\n", EPHEMERAL_PATTERNS[negation]);
+    let again = format!("{GITIGNORE} adds {pattern:?} a second time");
+    // The three-line file the issue measured, then a consumer's whole file.
+    holds(&gitignore_pr(negated.clone(), format!("{negated}{pattern}\n")), &again);
+    let f =
+        gitignore_pr(base.clone(), head.replacen(&negated, &format!("{negated}{pattern}\n"), 1));
+    holds(&f, &again);
+    // Where the copy lands does not matter: after the consumer's last rule, or
+    // ahead of the block. The installer writes each pattern once.
+    holds(&gitignore_pr(base.clone(), format!("{head}{pattern}\n")), &again);
+    holds(&gitignore_pr(base.clone(), format!("node_modules/\n{pattern}\n{head}")), &again);
+    // A consumer's own rule twice is refused for the same reason, not read as
+    // a pattern a daemon might not know yet.
+    let f = gitignore_pr(base, head.replacen(".build/\n", ".build/\n.build/\n", 1));
+    holds(&f, &format!("{GITIGNORE} adds \".build/\" a second time"));
+}
+
+#[test]
+fn a_gitignore_exactly_as_the_installer_refreshes_the_block_is_eligible() {
+    use crate::init::EPHEMERAL_PATTERNS;
+    let n = EPHEMERAL_PATTERNS.len() - 1;
+    let added = format!("{}\n", EPHEMERAL_PATTERNS[n]);
+    let workspace = tempfile::tempdir().expect("a workspace");
+    // The base carries blank lines of its own, the previous release's block,
+    // and ends with or without a newline: the installer adds the one pattern
+    // the daemon gained, inside the block.
+    for (name, base) in [
+        ("terminated", gitignore(n)),
+        ("unterminated", gitignore(n).trim_end_matches('\n').to_string()),
+    ] {
+        let target = workspace.path().join(name);
+        std::fs::create_dir(&target).expect("a staging dir");
+        std::fs::write(target.join(GITIGNORE), &base).expect("the base file");
+        crate::init::update_gitignore_in(&target, workspace.path())
+            .expect("the installer refreshes the block");
+        let head = std::fs::read_to_string(target.join(GITIGNORE)).expect("the head file");
+        assert!(head.contains(&added), "the installer adds the new pattern: {head}");
+        assert_eq!(
+            evaluate(&gitignore_pr(base, head), 1),
+            Verdict::Eligible {
+                tag: "v1.2.3".to_string(),
+                head: HEAD.to_string(),
+                record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
+                gate_paths_included: false,
+                meta_admitted: None,
+                retired_removed: Vec::new(),
+            },
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -1303,6 +1676,7 @@ fn a_version_bump_resync_lands_with_the_install_metadata_exception_in_its_record
             ],
             gate_paths_included: false,
             meta_admitted: Some(Kind::Loom),
+            retired_removed: Vec::new(),
         }
     );
     // Champion's non-strict proof skips it as an ordinary file, not on the
@@ -1403,7 +1777,10 @@ fn a_resync_that_left_the_install_metadata_alone_gets_an_unscoped_record_comment
         (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
         (".loom/docs/readme.md".to_string(), "b2".to_string()),
     ];
-    assert_eq!(fx.comments.borrow()[0], record_comment("v1.2.3", HEAD, &record, false, None));
+    assert_eq!(
+        fx.comments.borrow()[0],
+        record_comment("v1.2.3", HEAD, &record, false, None, &[])
+    );
 }
 
 /// The exact file list of 2AMLogic/fasterhenry#253 (a real
@@ -1568,6 +1945,7 @@ fn a_symlinked_role_whose_head_is_the_targets_blob_is_eligible() {
             record: vec![(JUDGE_CI_RED_ROLE.to_string(), JUDGE_CI_RED_TARGET_BLOB.to_string())],
             gate_paths_included: true,
             meta_admitted: None,
+            retired_removed: Vec::new(),
         }
     );
 }
@@ -1715,6 +2093,7 @@ fn byte_identical_gate_role_and_skill_files_waive_non_strict_too() {
             ],
             gate_paths_included: true,
             meta_admitted: None,
+            retired_removed: Vec::new(),
         }
     );
 }
@@ -1788,6 +2167,7 @@ fn byte_identical_single_file_surfaces_waive_strict_and_non_strict() {
         record,
         gate_paths_included: false,
         meta_admitted: None,
+        retired_removed: Vec::new(),
     };
     assert_eq!(evaluate_strict(&f, 1), eligible(record));
     // The non-strict proof byte-checks only the kept set (#13668).
@@ -1798,6 +2178,39 @@ fn byte_identical_single_file_surfaces_waive_strict_and_non_strict() {
     let fx = Fx::new(Checks::Green, Ok(()));
     assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
     assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
+}
+
+/// The `.loom` guides are exact copies of `defaults/.loom/<name>` (#16398), so
+/// the strict proof compares their blobs (#16368); a guide off by one byte holds.
+#[test]
+fn the_dotloom_guides_are_proved_as_exact_copies_strict_only() {
+    let guides = [
+        (".loom/CLAUDE.md", "defaults/.loom/CLAUDE.md"),
+        (".loom/AGENTS.md", "defaults/.loom/AGENTS.md"),
+    ];
+    let build = |off: Option<&str>| {
+        let mut f = Fake::ok();
+        for (i, (installed, up)) in guides.iter().enumerate() {
+            let sha = format!("g{}", i + 1);
+            f.files
+                .as_mut()
+                .expect("files")
+                .push(file(installed, &sha, "modified"));
+            let upstream = if off == Some(*up) {
+                format!("{sha}-different")
+            } else {
+                sha
+            };
+            f.upstream.push(((*up).to_string(), upstream));
+        }
+        f.changed = f.files.as_ref().expect("files").len();
+        f
+    };
+    assert!(matches!(evaluate_strict(&build(None), 1), Verdict::Eligible { .. }));
+    for (_, up) in guides {
+        let want = format!("differs from v1.2.3:{up}");
+        assert!(why(&evaluate_strict(&build(Some(up)), 1)).contains(&want), "{up}");
+    }
 }
 
 #[test]
@@ -1830,8 +2243,44 @@ fn a_removed_or_renamed_single_file_surface_holds_strict() {
             .find(|x| x.filename == ".loom/pricing.json")
             .expect("pricing.json in the list");
         pricing.status = status.to_string();
-        assert_eq!(why(&evaluate_strict(&f, 1)), format!(".loom/pricing.json is {status}"));
+        // A rename holds on its status, and a removal holds too: nothing
+        // retires the file, the tag's list being absent (#16535).
+        assert_eq!(
+            why(&evaluate_strict(&f, 1)),
+            if status == "removed" {
+                format!("{RETIRED_LIST} is absent at v1.2.3")
+            } else {
+                format!(".loom/pricing.json is {status}")
+            }
+        );
     }
+    // Listed at the tag, a surface is held by its differently named source
+    // while that is still under `defaults/`, and admitted once it is gone and
+    // the base held a regular file: the counterpart check goes through the
+    // same map as the byte compare.
+    let readme = ".loom/README.md";
+    let mut f = single_file_pr();
+    f.files
+        .as_mut()
+        .expect("files")
+        .retain(|x| x.filename != readme);
+    f.files
+        .as_mut()
+        .expect("files")
+        .push(file(readme, "r0", "removed"));
+    f.upstream_texts = vec![(RETIRED_LIST.to_string(), format!("{readme}\n"))];
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{readme} is removed but defaults/.loom-README.md still exists at v1.2.3")
+    );
+    f.upstream.retain(|(p, _)| p != "defaults/.loom-README.md");
+    f.modes = vec![(readme.to_string(), BASE.to_string(), "100644".to_string())];
+    assert!(matches!(
+        evaluate_strict(&f, 1),
+        Verdict::Eligible { retired_removed, record, .. }
+            if retired_removed == vec![readme.to_string()]
+                && !record.iter().any(|(p, _)| p == readme)
+    ));
 }
 
 #[test]
@@ -1859,15 +2308,16 @@ fn a_resync_ignore_pin_or_an_unreadable_pin_file_takes_the_lane() {
         "agents/skills/loom-judge/SKILL.md",
     ] {
         let mut f = gate_pr();
-        f.ignore = Ok(vec![pin.to_string()]);
+        f.set_pin_file(pin);
         assert!(lane_reason(&f).contains("pinned in .loom/resync-ignore"), "{pin}");
     }
     let mut f = gate_pr();
-    f.ignore = Err("HTTP 502".to_string());
+    f.fail_reads
+        .push((crate::resync_pin::IGNORE_FILE.into(), HEAD.into()));
     assert!(lane_reason(&f).contains("resync-ignore unreadable"));
     // An unrelated pin does not block.
     let mut f = gate_pr();
-    f.ignore = Ok(vec!["hooks/post-worktree.sh".to_string()]);
+    f.set_pin_file("hooks/post-worktree.sh");
     let fx = Fx::new(Checks::Green, Ok(()));
     assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
 }
@@ -1892,7 +2342,9 @@ fn gate_renames_unmapped_and_outside_files_still_take_the_lane() {
         file(".agents/skills/loom-judge/SKILL.md", "g3", "modified"),
     ]);
     f.changed = 3;
-    assert!(lane_reason(&f).contains("is removed"));
+    // Strict: a removed gate path is refused as such, never as a retirement
+    // (#16535); the non-strict proof holds it on its status as before.
+    assert!(lane_reason(&f).contains(".loom/roles/judge.md is a removed merge-gate path"));
     assert!(why(&evaluate(&f, 1)).contains("is removed"));
     let mut f = gate_pr();
     f.files = Ok(vec![
@@ -1990,6 +2442,699 @@ fn a_refused_merge_keeps_a_loom_pr_the_daemon_did_not_add() {
     fx.present = vec!["loom:pr".to_string()];
     assert_eq!(land(&Fake::ok(), &fx, 1).word(), "handed-to-lane");
     assert!(fx.labels.borrow().is_empty(), "{:?}", fx.labels.borrow());
+}
+
+/// A retirement `defaults/.loom-retired.list` names: `commands/loom/<f>` is
+/// how the installer reports `.claude/commands/loom/<f>` (#3372 retired this
+/// one), the form the proof matches a removed installed path against.
+const RETIRED: &str = ".claude/commands/loom/loom-iteration.md";
+const RETIRED_UP: &str = "defaults/.claude/commands/loom/loom-iteration.md";
+
+/// The tag's `defaults/.loom-retired.list`: the command above and the Judge
+/// fan-out scaffold #12709 retired (a `judge` name under `scripts/experiments/`
+/// and a `judge` test under `scripts/tests/`), none of it under `defaults/`
+/// at the tag.
+const RETIRED_AT_TAG: &str = "commands/loom/loom-iteration.md\n\
+     scripts/experiments/judge-fanout-corpus-runner.sh\n\
+     scripts/tests/test-judge-fanout-experiment.sh\n";
+
+/// A strict Loom resync with the kept-set file, an ordinary file, and the
+/// retirement of `RETIRED`: named at the tag, gone from `defaults/` there, a
+/// regular file at the PR base.
+fn retired_removal_pr() -> Fake {
+    let mut f = Fake::ok();
+    f.files
+        .as_mut()
+        .expect("files")
+        .push(file(RETIRED, "r0", "removed"));
+    f.changed = 3;
+    f.upstream_texts = vec![(RETIRED_LIST.to_string(), RETIRED_AT_TAG.to_string())];
+    f.modes = vec![(RETIRED.to_string(), BASE.to_string(), "100644".to_string())];
+    f
+}
+
+#[test]
+fn a_retired_regular_file_removal_is_admitted_strict_and_never_recorded_as_a_byte_copy() {
+    let f = retired_removal_pr();
+    let record = vec![
+        (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
+        (".loom/docs/readme.md".to_string(), "b2".to_string()),
+    ];
+    let eligible = |retired_removed: Vec<String>| Verdict::Eligible {
+        tag: "v1.2.3".to_string(),
+        head: HEAD.to_string(),
+        record: record.clone(),
+        gate_paths_included: false,
+        meta_admitted: None,
+        retired_removed,
+    };
+    assert_eq!(evaluate_strict(&f, 1), eligible(vec![RETIRED.to_string()]));
+    // The non-strict proof skips a non-kept-set removal as an ordinary file
+    // and admits nothing: the field is the strict proof's alone, and its
+    // record is the kept-set file alone, as ever.
+    assert_eq!(
+        evaluate(&f, 1),
+        Verdict::Eligible {
+            tag: "v1.2.3".to_string(),
+            head: HEAD.to_string(),
+            record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
+            gate_paths_included: false,
+            meta_admitted: None,
+            retired_removed: Vec::new(),
+        }
+    );
+    // The daemon lands it, and the record comment excepts the removal from
+    // the byte-identical claim instead of vouching for it.
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
+    let comments = fx.comments.borrow();
+    assert!(comments[0].contains(
+        "Every changed file except `.claude/commands/loom/loom-iteration.md` is byte-identical"
+    ));
+    assert!(comments[0].contains(
+        "`.claude/commands/loom/loom-iteration.md` is a removal, not a byte-copy: \
+         `defaults/.loom-retired.list` at the tag names it, it has no `defaults/` counterpart \
+         there, and the PR base held a regular file at that path, so it is exactly what \
+         `resync-installed.sh` removes."
+    ));
+    assert!(comments[0].contains("files=2)"), "{}", comments[0]);
+    assert!(!comments[0].contains("loom-iteration.md: "), "{}", comments[0]);
+}
+
+#[test]
+fn an_annotated_pin_blocks_an_otherwise_eligible_retirement() {
+    for pin in ["commands/loom/loom-iteration.md", RETIRED] {
+        let mut f = retired_removal_pr();
+        f.set_pin_file(&format!("  # local overrides\n\n  {pin}  # maintained here\n"));
+        assert_eq!(
+            evaluate_strict(&f, 1),
+            Verdict::NotEligible(format!("{RETIRED} is pinned in .loom/resync-ignore")),
+            "{pin}"
+        );
+    }
+}
+
+#[test]
+fn a_single_retirement_is_sufficient_only_for_a_kept_set_file() {
+    let path = ".loom/scripts/urgent-flip-guard.sh";
+    let mut f = Fake::ok();
+    f.changed = 1;
+    f.files = Ok(vec![file(path, "r0", "removed")]);
+    f.upstream_texts = vec![(
+        RETIRED_LIST.into(),
+        include_str!("../../../../defaults/.loom-retired.list").into(),
+    )];
+    f.modes = vec![(path.into(), BASE.into(), "100755".into())];
+    assert!(matches!(
+        evaluate_strict(&f, 1),
+        Verdict::Eligible { record, retired_removed, .. }
+            if record.is_empty() && retired_removed == [path]
+    ));
+    assert_eq!(why(&evaluate(&f, 1)), format!("{path} is removed"));
+
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
+    let comments = fx.comments.borrow();
+    assert!(comments[0].contains(&format!("`{path}` is a removal")));
+    assert!(!comments[0].contains("byte-identical"));
+    assert!(!comments[0].contains("```"));
+
+    f.files = Ok(vec![file(RETIRED, "r1", "removed")]);
+    f.modes = vec![(RETIRED.into(), BASE.into(), "100644".into())];
+    assert_eq!(why(&evaluate_strict(&f, 1)), "no kept-set file to waive");
+}
+
+#[test]
+fn a_retirement_names_only_the_installers_exact_destination() {
+    for (entry, removed, eligible) in [
+        (".loom/README.md", ".loom/README.md", true),
+        (".loom/README.md", ".claude/README.md", false),
+        (".claude/README.md", ".claude/README.md", true),
+        (".claude/README.md", ".loom/README.md", false),
+        ("scripts/status.sh", ".loom/scripts/status.sh", true),
+        ("./scripts/status.sh", ".loom/scripts/status.sh", false),
+    ] {
+        let mut f = retired_removal_pr();
+        f.files.as_mut().unwrap()[2] = file(removed, "r0", "removed");
+        f.upstream_texts = vec![(RETIRED_LIST.into(), format!("  {entry}  # retired\n"))];
+        f.modes = vec![(removed.into(), BASE.into(), "100644".into())];
+        let verdict = evaluate_strict(&f, 1);
+        if eligible {
+            assert!(
+                matches!(verdict, Verdict::Eligible { retired_removed, .. } if retired_removed == [removed])
+            );
+        } else {
+            assert!(why(&verdict).contains("not named in"), "{entry} for {removed}: {verdict:?}");
+        }
+    }
+}
+
+#[test]
+fn a_retired_judge_test_lands_but_a_retired_judge_gate_removal_keeps_the_human_hold() {
+    // `.loom/scripts/tests/` decides nothing at merge time (#13486), so the
+    // retired `judge` test is an ordinary removal, executable at the base.
+    let test = ".loom/scripts/tests/test-judge-fanout-experiment.sh";
+    let mut f = retired_removal_pr();
+    f.files
+        .as_mut()
+        .expect("files")
+        .push(file(test, "r1", "removed"));
+    f.changed = 4;
+    f.modes
+        .push((test.to_string(), BASE.to_string(), "100755".to_string()));
+    assert!(matches!(
+        evaluate_strict(&f, 1),
+        Verdict::Eligible { gate_paths_included: false, retired_removed, .. }
+            if retired_removed == vec![RETIRED.to_string(), test.to_string()]
+    ));
+    // The retired `scripts/experiments/judge-*` scaffold matches `*judge*`
+    // outside it: a gate cannot vouch for its own removal (#12945), so it is
+    // refused although the list names it and nothing is upstream.
+    let gate = ".loom/scripts/experiments/judge-fanout-corpus-runner.sh";
+    let mut g = retired_removal_pr();
+    g.files
+        .as_mut()
+        .expect("files")
+        .push(file(gate, "r2", "removed"));
+    g.changed = 4;
+    g.modes
+        .push((gate.to_string(), BASE.to_string(), "100644".to_string()));
+    assert_eq!(why(&evaluate_strict(&g, 1)), format!("{gate} is a removed merge-gate path"));
+    assert!(lane_reason(&g).contains("is a removed merge-gate path"));
+}
+
+#[test]
+fn a_removal_the_retired_list_does_not_name_or_cannot_be_read_holds() {
+    // Unlisted: a hand deletion.
+    let mut f = retired_removal_pr();
+    f.files.as_mut().expect("files")[2] = file(".loom/scripts/other.sh", "r0", "removed");
+    f.modes = vec![(".loom/scripts/other.sh".to_string(), BASE.to_string(), "100644".to_string())];
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!(".loom/scripts/other.sh is removed but not named in {RETIRED_LIST} at v1.2.3")
+    );
+    assert!(lane_reason(&f).contains("not named in"));
+    // Unreadable at the tag.
+    let mut f = retired_removal_pr();
+    f.upstream_fail.push(RETIRED_LIST.to_string());
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_LIST} unreadable at v1.2.3: HTTP 502")
+    );
+    // Absent at the tag: nothing is retired, so nothing is admitted.
+    let mut f = retired_removal_pr();
+    f.upstream_texts.clear();
+    assert_eq!(why(&evaluate_strict(&f, 1)), format!("{RETIRED_LIST} is absent at v1.2.3"));
+    // A resync with no removal never reads the list.
+    let mut f = Fake::ok();
+    f.upstream_fail.push(RETIRED_LIST.to_string());
+    assert!(matches!(evaluate_strict(&f, 1), Verdict::Eligible { .. }));
+}
+
+#[test]
+fn a_removal_whose_counterpart_is_still_at_the_tag_or_unreadable_holds() {
+    let mut f = retired_removal_pr();
+    f.upstream.push((RETIRED_UP.to_string(), "r9".to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED} is removed but {RETIRED_UP} still exists at v1.2.3")
+    );
+    let mut f = retired_removal_pr();
+    f.upstream_fail.push(RETIRED_UP.to_string());
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_UP} unreadable at v1.2.3: HTTP 502")
+    );
+    // A path with no `defaults/` mapping is not one the installer retires,
+    // whatever the list says: it would not have been removed.
+    let mut f = retired_removal_pr();
+    f.files.as_mut().expect("files")[2] = file(".claude/settings.json", "r0", "removed");
+    f.upstream_texts = vec![(RETIRED_LIST.to_string(), ".claude/settings.json\n".to_string())];
+    f.modes = vec![(".claude/settings.json".to_string(), BASE.to_string(), "100644".to_string())];
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        ".claude/settings.json is removed but is not a mapped payload path"
+    );
+}
+
+#[test]
+fn a_removal_whose_base_file_is_not_verifiably_regular_holds() {
+    // The installer skips a symlink (`[[ -L "$dst" ]]`), keeping a consumer's
+    // link to a retired file: a PR deleting one is a hand removal. A
+    // submodule and a directory are not files it removes either.
+    for mode in ["120000", "160000", "040000"] {
+        let mut f = retired_removal_pr();
+        f.modes[0].2 = mode.to_string();
+        assert_eq!(
+            why(&evaluate_strict(&f, 1)),
+            format!("{RETIRED} is removed but the PR base has mode {mode}, not a regular file")
+        );
+    }
+    let mut f = retired_removal_pr();
+    f.modes[0].2 = "120000".to_string();
+    assert!(lane_reason(&f).contains("mode 120000, not a regular file"));
+    // Absent at the base, unreadable at the base, and no base reported.
+    let mut f = retired_removal_pr();
+    f.modes.clear();
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED} is removed but absent at the PR base")
+    );
+    let mut f = retired_removal_pr();
+    f.fail_reads.push((RETIRED.to_string(), BASE.to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED} unreadable at the PR base: HTTP 502")
+    );
+    let mut f = retired_removal_pr();
+    f.base = String::new();
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED} is removed but the PR base is unreadable")
+    );
+}
+
+#[test]
+fn a_rename_is_never_a_retirement_and_a_pin_or_another_kind_keeps_the_hold() {
+    // A retired removal beside a renamed file: the rename holds the PR.
+    let mut f = retired_removal_pr();
+    let mut renamed = file(".loom/docs/new.md", "r1", "renamed");
+    renamed.previous_filename = Some(".loom/docs/old.md".to_string());
+    f.files.as_mut().expect("files").push(renamed);
+    f.changed = 4;
+    assert_eq!(why(&evaluate_strict(&f, 1)), ".loom/docs/new.md is renamed");
+    // A removed path that still reports a previous filename is a rename.
+    let mut f = retired_removal_pr();
+    f.files.as_mut().expect("files")[2].previous_filename =
+        Some(".claude/commands/loom/old.md".to_string());
+    assert_eq!(why(&evaluate_strict(&f, 1)), format!("{RETIRED} is renamed"));
+    // The installer honors a pin before it removes (#5981), so the proof
+    // refuses the deletion as it refuses any pinned path.
+    let mut f = retired_removal_pr();
+    f.set_pin_file("commands/loom/loom-iteration.md");
+    assert!(lane_reason(&f).contains("pinned in .loom/resync-ignore"));
+    // The Repo Skills kind admits no removal.
+    let mut f = repo_skills();
+    f.files = Ok(vec![file(
+        ".claude/skills/repo/hooks/guard-y.sh",
+        "r1",
+        "removed",
+    )]);
+    assert_eq!(why(&evaluate_strict(&f, 1)), ".claude/skills/repo/hooks/guard-y.sh is removed");
+    // A kept-set file removed while its counterpart is still at the tag is
+    // no retirement; gone from the tag and retired-listed, it is admitted
+    // like any other (the tag is the review point, r7-q33) and stays out of
+    // the record; the non-strict proof still holds it as before.
+    let mut f = Fake::ok();
+    f.files = Ok(vec![
+        file(".loom/hooks/guard-x.sh", "b1", "removed"),
+        file(".loom/docs/readme.md", "b2", "modified"),
+    ]);
+    f.upstream_texts = vec![(RETIRED_LIST.to_string(), "hooks/guard-x.sh\n".to_string())];
+    f.modes = vec![(".loom/hooks/guard-x.sh".to_string(), BASE.to_string(), "100644".to_string())];
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        ".loom/hooks/guard-x.sh is removed but defaults/hooks/guard-x.sh still exists at v1.2.3"
+    );
+    f.upstream.retain(|(p, _)| p != "defaults/hooks/guard-x.sh");
+    assert!(matches!(
+        evaluate_strict(&f, 1),
+        Verdict::Eligible { retired_removed, record, .. }
+            if retired_removed == vec![".loom/hooks/guard-x.sh".to_string()]
+                && record == vec![(".loom/docs/readme.md".to_string(), "b2".to_string())]
+    ));
+    assert_eq!(why(&evaluate(&f, 1)), ".loom/hooks/guard-x.sh is removed");
+}
+
+#[test]
+fn the_record_comment_names_retired_removals_as_removals_not_blob_copies() {
+    let record = vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())];
+    let removed = vec![
+        ".loom/scripts/a.sh".to_string(),
+        ".loom/scripts/b.sh".to_string(),
+        RETIRED.to_string(),
+    ];
+    let comment = record_comment("v1.2.3", HEAD, &record, false, None, &removed);
+    assert!(
+        comment.starts_with(
+            "**Resync waiver (daemon): ELIGIBLE** against `v1.2.3` at head `aaaa` \
+         (gate_paths_included=false, files=1).\n\n\
+         Every changed file except `.loom/scripts/a.sh`, `.loom/scripts/b.sh` and \
+         `.claude/commands/loom/loom-iteration.md` is byte-identical to its `defaults/` \
+         counterpart at the tag (blob SHA), and checks are green on this head. \
+         `.loom/scripts/a.sh`, `.loom/scripts/b.sh` and `.claude/commands/loom/loom-iteration.md` \
+         are removals, not byte-copies: `defaults/.loom-retired.list` at the tag names each, none \
+         has a `defaults/` counterpart there, and the PR base held a regular file at each path, \
+         so each is exactly what `resync-installed.sh` removes. The daemon merges"
+        ),
+        "{comment}"
+    );
+    // Beside the install metadata every exception is listed once, and the
+    // record itself still carries only blob copies.
+    let both = record_comment("v1.2.3", HEAD, &record, false, Some(Kind::Loom), &removed[..1]);
+    assert!(both.contains(
+        "except `.loom/install-metadata.json` and `.loom/scripts/a.sh` is byte-identical"
+    ));
+    assert!(both.ends_with("```\n.loom/hooks/guard-x.sh: b1\n```\n"));
+}
+
+const RETIRED_SKILL: &str = ".agents/skills/loom-probe-protocol/SKILL.md";
+const RETIRED_SKILL_DIR: &str = "defaults/.agents/skills/loom-probe-protocol";
+
+/// A resync crossing a retired role (`#16670`): its `commands/loom/` and
+/// `roles/` paths are in `defaults/.loom-retired.list`, while its generated
+/// `.agents/skills/loom-<name>/SKILL.md` mirror is derived by
+/// `retire_agent_skills` from the marker and never listed there.
+fn retired_skill_pr() -> Fake {
+    let mut f = Fake::ok();
+    f.upstream
+        .push(("defaults/.agents/skills/loom-builder/SKILL.md".to_string(), "s1".to_string()));
+    f.upstream_texts.push((
+        "defaults/.agents/skills/loom-builder/SKILL.md".to_string(),
+        format!("---\nname: loom-builder\n---\n{}\n", crate::agent_skills::MARKER),
+    ));
+    let files = f.files.as_mut().expect("files");
+    files.push(file(RETIRED_SKILL, "s0", "removed"));
+    files.push(file(".claude/commands/loom/probe-protocol.md", "c0", "removed"));
+    files.push(file(".loom/roles/probe-protocol.md", "l0", "removed"));
+    f.changed = files.len();
+    f.upstream_texts.push((
+        RETIRED_LIST.to_string(),
+        "commands/loom/probe-protocol.md\nroles/probe-protocol.md\n".to_string(),
+    ));
+    for path in [
+        RETIRED_SKILL,
+        ".claude/commands/loom/probe-protocol.md",
+        ".loom/roles/probe-protocol.md",
+    ] {
+        f.modes
+            .push((path.to_string(), BASE.to_string(), "100644".to_string()));
+    }
+    f.texts.push((
+        RETIRED_SKILL.to_string(),
+        BASE.to_string(),
+        Some(format!(
+            "---\nname: loom-probe-protocol\ndescription: retired\n---\n{}\n# Probe\n",
+            crate::agent_skills::MARKER
+        )),
+    ));
+    f
+}
+
+#[test]
+fn a_retired_generated_skill_mirror_lands_strict_with_its_marker_proof_in_the_record_comment() {
+    let f = retired_skill_pr();
+    let expected_removed = vec![
+        RETIRED_SKILL.to_string(),
+        ".claude/commands/loom/probe-protocol.md".to_string(),
+        ".loom/roles/probe-protocol.md".to_string(),
+    ];
+    assert!(matches!(
+        evaluate_strict(&f, 1),
+        Verdict::Eligible { retired_removed, .. } if retired_removed == expected_removed
+    ));
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
+    let comment = &fx.comments.borrow()[0];
+    assert!(
+        comment.contains(
+            "`.claude/commands/loom/probe-protocol.md` and `.loom/roles/probe-protocol.md` \
+             are removals, not byte-copies: `defaults/.loom-retired.list` at the tag names each"
+        ),
+        "{comment}"
+    );
+    assert!(
+        comment.contains(
+            "`.agents/skills/loom-probe-protocol/SKILL.md` is a removal, not a byte-copy: \
+             `defaults/.agents/skills` at the tag ships no counterpart for it, and the PR base \
+             held a regular file carrying `<!-- loom-managed-skill -->`, so it is a generated \
+             skill mirror `retire_agent_skills` removes."
+        ),
+        "{comment}"
+    );
+    assert!(!comment.contains("SKILL.md: "), "{comment}");
+}
+
+#[test]
+fn a_removed_skill_without_the_marker_or_still_shipped_or_unverifiable_holds() {
+    // Consumer-authored or detached SKILL.md (no ownership marker at base).
+    let mut f = retired_skill_pr();
+    f.texts[0].2 = Some("---\nname: loom-probe-protocol\n---\n# Custom\n".to_string());
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!(
+            "{RETIRED_SKILL} is removed but the PR base copy carries no {} marker",
+            crate::agent_skills::MARKER
+        )
+    );
+
+    // Still shipped at the tag (regular file or symlink).
+    let mut f = retired_skill_pr();
+    f.upstream
+        .push((format!("{RETIRED_SKILL_DIR}/SKILL.md"), "s2".to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_SKILL} is removed but {RETIRED_SKILL_DIR} still exists at v1.2.3")
+    );
+    let mut f = retired_skill_pr();
+    f.symlinks
+        .push((RETIRED_SKILL_DIR.to_string(), "../other".to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_SKILL} is removed but {RETIRED_SKILL_DIR} still exists at v1.2.3")
+    );
+
+    // A populated release directory with no marker-bearing skill retires nothing.
+    let mut f = retired_skill_pr();
+    f.upstream_texts
+        .retain(|(p, _)| p != "defaults/.agents/skills/loom-builder/SKILL.md");
+    f.upstream_texts.push((
+        "defaults/.agents/skills/loom-builder/SKILL.md".to_string(),
+        "---\nname: loom-builder\n---\n".to_string(),
+    ));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!(
+            "{SKILLS_UPSTREAM} at v1.2.3 ships no {} skill; the installer retires nothing",
+            crate::agent_skills::MARKER
+        )
+    );
+
+    // Tag predates or omits defaults/.agents/skills altogether, or tree read fails.
+    let mut f = retired_skill_pr();
+    f.upstream
+        .retain(|(p, _)| !p.starts_with("defaults/.agents/skills/"));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_SKILL} is removed but {SKILLS_UPSTREAM} is absent at v1.2.3")
+    );
+    let mut f = retired_skill_pr();
+    f.upstream_fail.push(SKILLS_UPSTREAM.to_string());
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{SKILLS_UPSTREAM} unreadable at v1.2.3: HTTP 502")
+    );
+    let mut f = retired_skill_pr();
+    f.upstream_fail.push(RETIRED_SKILL_DIR.to_string());
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_SKILL_DIR} unreadable at v1.2.3: HTTP 502")
+    );
+
+    // Non-regular base mode (symlink, submodule, directory), absent, or unreadable.
+    for mode in ["120000", "160000", "040000"] {
+        let mut f = retired_skill_pr();
+        f.modes[0].2 = mode.to_string();
+        assert_eq!(
+            why(&evaluate_strict(&f, 1)),
+            format!(
+                "{RETIRED_SKILL} is removed but the PR base has mode {mode}, not a regular file"
+            )
+        );
+    }
+    let mut f = retired_skill_pr();
+    f.modes.retain(|(p, _, _)| p != RETIRED_SKILL);
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_SKILL} is removed but absent at the PR base")
+    );
+    let mut f = retired_skill_pr();
+    f.fail_reads
+        .push((RETIRED_SKILL.to_string(), BASE.to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_SKILL} unreadable at the PR base: HTTP 502")
+    );
+
+    // Non-`loom-*` skill or non-`SKILL.md` file under `.agents/skills/` is not a
+    // generated mirror: falls through to `.loom-retired.list` and holds.
+    for non_mirror in [
+        ".agents/skills/custom-skill/SKILL.md",
+        ".agents/skills/loom-probe-protocol/notes.md",
+    ] {
+        let mut f = retired_skill_pr();
+        f.files.as_mut().expect("files")[2] = file(non_mirror, "x0", "removed");
+        f.modes[0].0 = non_mirror.to_string();
+        assert_eq!(
+            why(&evaluate_strict(&f, 1)),
+            format!("{non_mirror} is removed but not named in {RETIRED_LIST} at v1.2.3")
+        );
+    }
+
+    // A removed merge-gate skill mirror still keeps the human hold (#12945).
+    let gate_skill = ".agents/skills/loom-judge/SKILL.md";
+    let mut f = retired_skill_pr();
+    f.files.as_mut().expect("files")[2] = file(gate_skill, "g0", "removed");
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{gate_skill} is a removed merge-gate path")
+    );
+}
+
+#[test]
+fn every_pin_spelling_blocks_a_retired_generated_skill_removal() {
+    for pin in [
+        RETIRED_SKILL,
+        "agents-skills/loom-probe-protocol/SKILL.md",
+        "./agents-skills/loom-probe-protocol/SKILL.md",
+        ".loom/agents-skills/loom-probe-protocol/SKILL.md",
+        "skills/loom-probe-protocol/SKILL.md",
+        "agents/skills/loom-probe-protocol/SKILL.md",
+    ] {
+        let mut f = retired_skill_pr();
+        f.set_pin_file(&format!("{pin} # keep local skill\n"));
+        assert_eq!(
+            evaluate_strict(&f, 1),
+            Verdict::NotEligible(format!("{RETIRED_SKILL} is pinned in .loom/resync-ignore")),
+            "{pin}"
+        );
+    }
+}
+
+#[test]
+fn a_mode_only_change_whose_pr_listing_omits_the_blob_sha_resolves_it_at_head() {
+    // GitHub's `/pulls/{n}/files` returns `"sha": null` (`""`) on a mode-only
+    // (`100644 -> 100755`) change. When the head tree entry is a regular file
+    // whose blob matches the tag, it is eligible and records the real SHA.
+    let mut f = Fake::ok();
+    f.files.as_mut().expect("files")[1].sha = String::new();
+    f.upstream_modes
+        .push(("defaults/docs/readme.md".to_string(), "100755".to_string()));
+    f.modes
+        .push((".loom/docs/readme.md".to_string(), HEAD.to_string(), "100755".to_string()));
+    f.blobs
+        .push((".loom/docs/readme.md".to_string(), "b2".to_string()));
+    assert_eq!(
+        evaluate_strict(&f, 1),
+        Verdict::Eligible {
+            tag: "v1.2.3".to_string(),
+            head: HEAD.to_string(),
+            record: vec![
+                (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
+                (".loom/docs/readme.md".to_string(), "b2".to_string()),
+            ],
+            gate_paths_included: false,
+            meta_admitted: None,
+            retired_removed: Vec::new(),
+        }
+    );
+
+    // Same blob, opposite executable bit: the installer's file would differ.
+    let mut wrong = Fake::ok();
+    wrong.files.as_mut().expect("files")[1].sha = String::new();
+    wrong
+        .upstream_modes
+        .push(("defaults/docs/readme.md".to_string(), "100755".to_string()));
+    wrong
+        .modes
+        .push((".loom/docs/readme.md".to_string(), HEAD.to_string(), "100644".to_string()));
+    wrong
+        .blobs
+        .push((".loom/docs/readme.md".to_string(), "b2".to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&wrong, 1)),
+        ".loom/docs/readme.md has mode 100644 at head; the installer would produce 100755"
+    );
+    // A non-executable tag file installs non-executable, whatever the base
+    // mode was (the native resync copies the tag's mode): a `100755` head is
+    // refused even with a `100755` base, and a `100644` head is accepted.
+    let mut plain = Fake::ok();
+    plain.files.as_mut().expect("files")[1].sha = String::new();
+    plain
+        .modes
+        .push((".loom/docs/readme.md".to_string(), HEAD.to_string(), "100755".to_string()));
+    plain
+        .modes
+        .push((".loom/docs/readme.md".to_string(), BASE.to_string(), "100755".to_string()));
+    plain
+        .blobs
+        .push((".loom/docs/readme.md".to_string(), "b2".to_string()));
+    assert!(
+        why(&evaluate_strict(&plain, 1)).contains("the installer would produce a non-executable")
+    );
+    let mut cleared = Fake::ok();
+    cleared.files.as_mut().expect("files")[1].sha = String::new();
+    cleared.modes.push((
+        ".loom/docs/readme.md".to_string(),
+        HEAD.to_string(),
+        "100644".to_string(),
+    ));
+    cleared.modes.push((
+        ".loom/docs/readme.md".to_string(),
+        BASE.to_string(),
+        "100755".to_string(),
+    ));
+    cleared
+        .blobs
+        .push((".loom/docs/readme.md".to_string(), "b2".to_string()));
+    assert!(matches!(evaluate_strict(&cleared, 1), Verdict::Eligible { .. }));
+
+    // A `*.sh` under `.loom/hooks` is made executable by the installer even
+    // when the tag's file is `100644`: the head must be `100755`.
+    let mut sh = Fake::ok();
+    sh.files.as_mut().expect("files")[0].sha = String::new();
+    sh.upstream_modes
+        .push(("defaults/hooks/guard-x.sh".to_string(), "100644".to_string()));
+    sh.blobs
+        .push((".loom/hooks/guard-x.sh".to_string(), "b1".to_string()));
+    sh.modes
+        .push((".loom/hooks/guard-x.sh".to_string(), HEAD.to_string(), "100644".to_string()));
+    assert!(why(&evaluate_strict(&sh, 1)).contains("the installer would produce 100755"));
+    sh.modes[0].2 = "100755".to_string();
+    assert!(matches!(evaluate_strict(&sh, 1), Verdict::Eligible { .. }));
+
+    // Differing head blob, symlink mode at head, or unreadable head fails closed.
+    let mut diff = f;
+    diff.blobs[0].1 = "b2-other".to_string();
+    assert!(why(&evaluate_strict(&diff, 1)).contains("differs from v1.2.3:defaults/docs/readme.md"));
+
+    let mut link = Fake::ok();
+    link.files.as_mut().expect("files")[1].sha = String::new();
+    link.modes
+        .push((".loom/docs/readme.md".to_string(), HEAD.to_string(), "120000".to_string()));
+    link.blobs
+        .push((".loom/docs/readme.md".to_string(), "b2".to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&link, 1)),
+        ".loom/docs/readme.md has mode 120000 at head, not a regular file"
+    );
+}
+
+/// The fixture retirements must correspond to destinations in the real release list.
+#[test]
+fn the_real_retired_list_names_the_issue_retirements_in_the_form_the_proof_matches() {
+    let targets: BTreeSet<_> =
+        retired_targets(include_str!("../../../../defaults/.loom-retired.list")).collect();
+    for installed in [
+        RETIRED,
+        ".loom/scripts/experiments/judge-fanout-corpus-runner.sh",
+        ".loom/scripts/tests/test-judge-fanout-experiment.sh",
+    ] {
+        assert!(targets.contains(installed), "{installed}");
+        assert!(strict_upstream_path(installed).is_some(), "{installed}");
+    }
+    assert!(!targets.contains(".claude/commands/loom/sweep.md"));
+    assert!(!targets.contains(".loom/scripts/tests/test-judge-fanout-experiment.sh.bak"));
 }
 
 /// `KEPT_SET` is a copy of Champion's hardcoded `KEPT_SET_PATTERNS` (still

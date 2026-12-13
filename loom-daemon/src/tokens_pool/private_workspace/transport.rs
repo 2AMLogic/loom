@@ -313,9 +313,34 @@ fn child_env(
             }
         }
     }
+    // #17083: the pick journal the dispatcher's process names crosses as the
+    // container's own copy of that file. Its name is the data identity; the
+    // host path stays here, and the session transport drains the copy back.
+    for item in input {
+        if let Some(host) = item
+            .strip_prefix(crate::observability::pick_journal::PICK_JOURNAL_ENV)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            env.extend(crate::session_exec::journal_relay::container_entry(host));
+        }
+    }
     if let Some(issue) = job.issue {
         env.push(format!("LOOM_PRIVATE_ISSUE={issue}"));
     }
+    // #17174: the step's scratch directory on the seat's cache volume, which
+    // the worker creates and points the step's `TMPDIR` at. An older image
+    // ignores the name and runs as before on the container's own temp base,
+    // so this is a Loom name, never `TMPDIR` itself: a `TMPDIR` naming a
+    // directory nobody created would fail every `mktemp` in the step.
+    let role = input
+        .iter()
+        .find_map(|item| item.strip_prefix("LOOM_ROLE="));
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    env.push(format!(
+        "{}={}",
+        seat_reclaim::STEP_SCRATCH_ENV,
+        seat_reclaim::step_scratch_dir(role, job.issue, &id[..8])
+    ));
     // Forced guard policy and the bound control identity. Both are set by this
     // host on the container process itself, so no worker-writable configuration
     // tier can weaken a guard category and no in-container process can forge
@@ -359,6 +384,7 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -419,6 +445,7 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -465,9 +492,119 @@ mod tests {
         for item in dropped {
             assert!(!env.contains(&item.to_string()), "{item} must not be carried");
         }
+        // #17083: the pick journal crosses as the container's own copy of the
+        // file, named for the file alone — never as the host's path.
+        assert!(
+            env.contains(&"LOOM_PICK_JOURNAL=/tmp/loom-pick-journal/journal".to_string()),
+            "{env:?}"
+        );
         // The value rule covers the new names too.
         let bad = ["GIT_AUTHOR_NAME=a\nb".to_string()];
         assert!(child_env(&bad, &config, &job, &config.primary(), &no_auth()).is_err());
+    }
+
+    /// #17174: a private-clone exec names the step a scratch directory on the
+    /// seat's cache volume — shaped so the idle seat pass reclaims a leftover
+    /// — carrying the job's role and issue, and never naming one twice.
+    #[test]
+    fn child_env_names_a_per_step_scratch_dir_on_the_seat_volume() {
+        let config = github_config("https://github.com/acme/widget");
+        let job = |issue: Option<u64>| lease::Job {
+            owner: "step-builder-17174-1".into(),
+            kind: JobKind::Sweep,
+            issue,
+            branch: None,
+            container_id: "a".repeat(64),
+            base_revision: "b".repeat(40),
+            host_pid: 1,
+            control: "c".repeat(64),
+            repository: String::new(),
+        };
+        let scratch = |input: &[&str], issue: Option<u64>| {
+            let input: Vec<String> = input.iter().map(|v| (*v).to_string()).collect();
+            let env =
+                child_env(&input, &config, &job(issue), &config.primary(), &no_auth()).unwrap();
+            env.into_iter()
+                .filter(|v| v.starts_with(&format!("{}=", seat_reclaim::STEP_SCRATCH_ENV)))
+                .map(|v| v.split_once('=').unwrap().1.to_owned())
+                .collect::<Vec<_>>()
+        };
+        let named = scratch(&["LOOM_ROLE=builder"], Some(17174));
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert!(named[0].starts_with("/workspace/cache/builder-17174."), "{named:?}");
+        assert!(
+            seat_reclaim::is_step_scratch_dir(
+                crate::tokens_pool::private_workspace::CACHE,
+                &named[0]
+            ),
+            "{}",
+            named[0]
+        );
+        assert_ne!(named, scratch(&["LOOM_ROLE=builder"], Some(17174)), "each exec names its own");
+        // A role tick without an issue, a launch without a role, and a role
+        // that is not a plain identifier each still name a step-scratch shape.
+        for (input, issue, prefix) in [
+            (&["LOOM_ROLE=judge"][..], None, "/workspace/cache/judge-0."),
+            (&[][..], Some(7), "/workspace/cache/step-7."),
+            (
+                &["LOOM_ROLE=sweep-lifecycle"][..],
+                Some(9),
+                "/workspace/cache/sweep_lifecycle-9.",
+            ),
+        ] {
+            let named = scratch(input, issue);
+            assert_eq!(named.len(), 1, "{named:?}");
+            assert!(named[0].starts_with(prefix), "{named:?} does not start with {prefix}");
+            assert!(seat_reclaim::is_step_scratch_dir(
+                crate::tokens_pool::private_workspace::CACHE,
+                &named[0]
+            ));
+        }
+    }
+
+    /// #17083: the pick journal crosses a private clone as the container's
+    /// own copy — the file's name under the container's directory, whatever
+    /// the host's temp base is — and a value that is not an absolute path to
+    /// a plain file name crosses not at all, rather than as itself.
+    #[test]
+    fn child_env_names_the_pick_journal_copy_and_never_the_host_path() {
+        let config = github_config("https://github.com/acme/widget");
+        let job = lease::Job {
+            owner: "step-judge-17083-1".into(),
+            kind: JobKind::Sweep,
+            issue: Some(17083),
+            branch: None,
+            container_id: "a".repeat(64),
+            base_revision: "b".repeat(40),
+            host_pid: 1,
+            control: "c".repeat(64),
+            repository: String::new(),
+        };
+        let journal = |input: &[&str]| {
+            let input: Vec<String> = input.iter().map(|v| (*v).to_string()).collect();
+            let env = child_env(&input, &config, &job, &config.primary(), &no_auth()).unwrap();
+            env.into_iter()
+                .filter(|v| v.starts_with("LOOM_PICK_JOURNAL="))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            journal(&[
+                "LOOM_PICK_JOURNAL=/var/folders/ab/T/loom-pick-journal/step-6f1-17083.jsonl"
+            ]),
+            ["LOOM_PICK_JOURNAL=/tmp/loom-pick-journal/step-6f1-17083.jsonl"]
+        );
+        assert_eq!(
+            journal(&["LOOM_PICK_JOURNAL=/tmp/loom-pick-journal/judge-1.jsonl"]),
+            ["LOOM_PICK_JOURNAL=/tmp/loom-pick-journal/judge-1.jsonl"]
+        );
+        for unusable in [
+            "LOOM_PICK_JOURNAL=",
+            "LOOM_PICK_JOURNAL=relative.jsonl",
+            "LOOM_PICK_JOURNAL=/host/j/.hidden",
+            "LOOM_PICK_JOURNAL=/host/j/no\u{1}te.jsonl",
+        ] {
+            assert!(journal(&[unusable]).is_empty(), "{unusable:?}");
+        }
     }
 
     /// The launch environment names the SELECTED clone and its repository, so
@@ -487,6 +624,7 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -531,6 +669,7 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -675,6 +814,7 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),

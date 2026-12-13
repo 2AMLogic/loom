@@ -1977,7 +1977,7 @@ if command -v jq >/dev/null 2>&1; then
   # now. `-e` would pass through the link for a live one, but a dangling link
   # (or a link that was replaced by a real directory) is a broken install and
   # is caught here by testing the link itself.
-  while IFS=$'\t' read -r path _; do
+  while IFS= read -r -d '' path && IFS= read -r -d '' _; do
     [[ -n "$path" ]] || continue
     if [[ ! -L "$path" ]]; then
       MISSING_FROM_METADATA+=("$path")

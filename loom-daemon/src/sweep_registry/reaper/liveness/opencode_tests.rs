@@ -55,7 +55,12 @@ fn assert_close(span: &serde_json::Value, result: &str, class: Option<&str>) {
     assert_eq!(attr("loom.result"), Some(result));
     assert_eq!(attr("loom.timing_source"), Some("child_exit_observed"));
     assert_eq!(span["status"]["code"], if result == "success" { 1 } else { 2 });
-    assert!(span["status"]["message"].as_str().unwrap_or("").is_empty());
+    let msg = span["status"]["message"].as_str().unwrap_or("");
+    if result == "success" {
+        assert!(msg.is_empty(), "success span must have empty message: {msg}");
+    } else {
+        assert_eq!(msg, format!("runtime run ended with {result} ({})", class.unwrap_or("")));
+    }
     assert!(!span.to_string().contains("PRIVATE_DIAGNOSTIC"));
 }
 
@@ -103,13 +108,8 @@ fn opencode_runtime_failure_survives_completion_and_otlp() {
                 [*session, args[4].to_str().unwrap()],
             )
             .unwrap();
-            // Keep every child alive with its own stdin until all diagnostics
-            // have been sent. Their stdout descriptors append to the same file.
-            let output = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log)
-                .unwrap();
+            // Keep every child alive with its own stdin until the shared log
+            // is complete, so all eight same-role runs overlap.
             let child = Command::new("sh")
                 .args([
                     "-c",
@@ -118,7 +118,7 @@ fn opencode_runtime_failure_survives_completion_and_otlp() {
                     if *result == "success" { "0" } else { "1" },
                 ])
                 .stdin(Stdio::piped())
-                .stdout(output)
+                .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
             let pid = child.id();
@@ -141,12 +141,16 @@ fn opencode_runtime_failure_survives_completion_and_otlp() {
 {"type":"step_start","sessionID":"limited"}
 {"type":"error","sessionID":"ok","error":{"name":"APIError"}}
  "#;
-    for line in events.trim().lines() {
-        let event: serde_json::Value = serde_json::from_str(line).unwrap();
-        let (_, child) = runs.get_mut(event["sessionID"].as_str().unwrap()).unwrap();
-        writeln!(child.stdin.as_mut().unwrap(), "{line}").unwrap();
-    }
-    // Drain every writer before the first close, including all peers' events.
+    // One writer appends the interleaved events while every child is alive.
+    // Children appending concurrently tore a line from its newline, and the
+    // reverse scan stops at the malformed line.
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .unwrap()
+        .write_all(format!("{}\n", events.trim()).as_bytes())
+        .unwrap();
     for (_, child) in runs.values_mut() {
         drop(child.stdin.take());
         child.wait().unwrap();
@@ -204,6 +208,10 @@ fn opencode_role_ceiling_closes_the_owned_runtime() {
             Path::new("sleep"),
             &root.join("judge.log"),
             Some(0.0),
+            |observed| {
+                assert!(observed);
+                lifecycle::role_child_exited("timeout");
+            },
         );
         assert!(matches!(outcome, RoleTickOutcome::Failure(_)));
         outcome

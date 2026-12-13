@@ -123,10 +123,7 @@ pub fn resolve_repo(cwd: Option<&std::path::Path>, repo: Option<&str>) -> Option
 /// stricter owner rule (the mirror is github.com-only).
 #[must_use]
 pub fn valid_slug(slug: &str) -> bool {
-    crate::forge_slug::valid_slug(slug)
-        && slug
-            .split_once('/')
-            .is_some_and(|(owner, _)| crate::forge_bucket_book::valid_owner(owner))
+    crate::forge_slug::valid_github_slug(slug)
 }
 
 /// The config block.

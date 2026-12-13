@@ -95,6 +95,15 @@ pub fn max_timestamp(records: &[Value], field: &str) -> Option<DateTime<Utc>> {
         .max()
 }
 
+/// The forge's creation time for a REST or GraphQL comment.
+pub(crate) fn created_at(comment: &Value) -> Option<DateTime<Utc>> {
+    ["created_at", "createdAt"]
+        .iter()
+        .find_map(|k| comment.get(*k).and_then(Value::as_str))
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+}
+
 impl TrustPolicy {
     /// The trusted records of [`parse_records`] output, in order. `None` when
     /// the output does not parse (a caller treats that as "could not read",

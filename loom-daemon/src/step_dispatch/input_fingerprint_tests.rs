@@ -8,8 +8,11 @@ fn full() -> InputFingerprint {
         base: Some("def456".into()),
         labels: Some(labels_field(["loom:review-requested"])),
         checks: Some("p0:0123456789abcdef".into()),
-        trusted: Some(trusted_field([("c1", "LGTM")])),
-        reviews: Some(reviews_field([("r9", "APPROVED")])),
+        trusted: Some(trusted_inputs(
+            &trusted_field([("c1", "LGTM")]),
+            &reviews_field([("r9", "APPROVED")]),
+            Some("auth"),
+        )),
     }
 }
 
@@ -73,7 +76,7 @@ fn observed_empty_differs_from_unavailable() {
 
     let observed_empty = InputFingerprint {
         labels: Some(empty_labels),
-        trusted: Some(empty_trusted),
+        trusted: Some(trusted_inputs(&empty_trusted, &reviews_field([]), None)),
         ..full()
     };
     assert!(observed_empty.is_complete_for("judge"));
@@ -94,19 +97,26 @@ fn equality_needs_every_used_field_on_both_sides() {
     for kind in SCOPED_KINDS {
         assert_eq!(a.compare(&a.clone(), kind), Comparison::Equal, "{kind}");
     }
-    for strip in 0..6 {
+    for strip in 0..5 {
         let mut b = full();
         match strip {
             0 => b.head = None,
             1 => b.labels = None,
             2 => b.checks = None,
             3 => b.trusted = None,
-            4 => b.reviews = None,
             _ => b.base = None,
         }
         assert_eq!(b.compare(&a, "champion_merge"), Comparison::Incomparable, "{strip}");
         assert_eq!(a.compare(&b, "champion_merge"), Comparison::Incomparable, "{strip}");
     }
+    // A two-component value from a worker that did not read the hold's
+    // standing authorization cannot establish equality for a re-evaluation.
+    let without_auth = InputFingerprint {
+        trusted: Some(trusted_inputs("t0:x", "r0:x", None)),
+        ..full()
+    };
+    assert!(without_auth.is_complete_for("judge"));
+    assert!(!without_auth.is_complete_for("champion_hold_reevaluate"));
     // An empty SHA is a malformed read.
     let blank = InputFingerprint {
         head: Some(String::new()),
@@ -119,7 +129,11 @@ fn equality_needs_every_used_field_on_both_sides() {
 fn each_input_changes_the_comparison_on_its_own() {
     let a = full();
     let new_review = InputFingerprint {
-        trusted: Some(trusted_field([("c1", "LGTM"), ("r7", "Approved")])),
+        trusted: Some(trusted_inputs(
+            &trusted_field([("c1", "LGTM"), ("c7", "Approved")]),
+            &reviews_field([("r9", "APPROVED")]),
+            Some("auth"),
+        )),
         ..full()
     };
     let ci_done = InputFingerprint {
@@ -135,7 +149,11 @@ fn each_input_changes_the_comparison_on_its_own() {
         ..full()
     };
     let review_dismissed = InputFingerprint {
-        reviews: Some(reviews_field([("r9", "DISMISSED")])),
+        trusted: Some(trusted_inputs(
+            &trusted_field([("c1", "LGTM")]),
+            &reviews_field([("r9", "DISMISSED")]),
+            Some("auth"),
+        )),
         ..full()
     };
     for b in [
@@ -341,8 +359,9 @@ fn formal_reviews_are_an_input_by_id_and_state() {
     // A record that cannot be read whole is unread, not empty.
     assert_eq!(trusted_from_reviews(&[serde_json::json!({"id": 9})]), None);
     assert_eq!(trusted_from_reviews(&[serde_json::json!({"state": "APPROVED"})]), None);
+    assert_eq!(trusted_from_reviews(&[serde_json::json!({"id": 9, "state":" "})]), None);
     let unread = InputFingerprint {
-        reviews: None,
+        trusted: None,
         ..full()
     };
     assert!(!unread.is_complete_for("judge"));

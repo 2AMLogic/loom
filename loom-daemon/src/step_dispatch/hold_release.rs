@@ -245,15 +245,14 @@ pub fn release_holds(
         let Some(head) = heads.get(&row.number) else {
             continue;
         };
-        let comments: Option<Vec<Value>> =
-            match backstop_comments_cached(slug, row.number, &row.updated_at) {
-                Some(cached) => Some(cached),
-                None if reads < MAX_HOLD_RELEASE_READS => {
-                    reads += 1;
-                    backstop_comments_read(slug, root, row.number, &row.updated_at)
-                }
-                None => continue,
-            };
+        let comments: Option<Vec<Value>> = match backstop_comments_cached(slug, row) {
+            Some(cached) => Some(cached),
+            None if reads < MAX_HOLD_RELEASE_READS => {
+                reads += 1;
+                backstop_comments_read(slug, root, row).ok()
+            }
+            None => continue,
+        };
         let Some(comments) = comments else { continue };
         let Some((comment, hold, began)) = standing(&comments) else {
             // Someone else's `loom:operator`, or a record already released.

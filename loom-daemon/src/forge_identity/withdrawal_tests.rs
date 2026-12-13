@@ -837,8 +837,8 @@ fn legacy_mode_restores_the_pre_change_classifier_and_app_wide_withdrawal() {
             );
         }
     }
-    // A caller that parsed the reset itself (ci_telemetry, the ETA fetch)
-    // withdrew App-wide until it, unclamped.
+    // A caller that parsed the reset itself (the ETA fetch) withdrew
+    // App-wide until it, unclamped.
     let reset = now + Duration::from_secs(5000);
     let f = Failure::rate_limited(Resource::Core).with_reset(Some(reset));
     assert_eq!(
@@ -890,45 +890,6 @@ fn the_kill_switch_reads_legacy_in_any_case_and_defaults_to_scoped() {
 }
 
 // ---- call sites pass the parsed headers ---------------------------------------
-
-#[test]
-fn ci_telemetry_rate_limits_carry_their_reset_into_the_withdrawal() {
-    use crate::ci_telemetry::api::{api_failure, ApiError};
-    let now = t0();
-    let reset = 1_900_000_000 + 1400;
-    let r = Err(ApiError::RateLimited {
-        retry_after_secs: None,
-        reset_epoch: Some(reset),
-        detail: "API rate limit exceeded".into(),
-    });
-    let f = api_failure(&r).unwrap();
-    let w = plan_withdrawal("acme/x", f, now, RoutingMode::Scoped, "940013", &no_probe);
-    assert_eq!(
-        scoped(&w),
-        (
-            "acme",
-            ResourceScope::Core,
-            epoch_time(reset).unwrap(),
-            ResetSource::Header,
-            false
-        )
-    );
-    let r = Err(ApiError::RateLimited {
-        retry_after_secs: Some(90),
-        reset_epoch: Some(reset),
-        detail: "secondary rate limit".into(),
-    });
-    let w = plan_withdrawal(
-        "acme/x",
-        api_failure(&r).unwrap(),
-        now,
-        RoutingMode::Scoped,
-        "940013",
-        &no_probe,
-    );
-    assert_eq!(scoped(&w).1, ResourceScope::All);
-    assert_eq!(scoped(&w).2, now + Duration::from_secs(90));
-}
 
 #[test]
 fn fetch_conditional_failures_carry_their_reset_into_the_withdrawal() {

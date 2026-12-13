@@ -109,82 +109,29 @@ _has_symlink_ancestor_under() {
   return 1
 }
 
+# The reader both helpers below delegate to is the shipped verifier's --
+# defaults/scripts/verify-install.sh sources the same library -- so the two
+# sides cannot disagree about what install-metadata.json says (#16787). It is
+# located relative to this file, so it resolves however this file is sourced.
+# shellcheck source=../../defaults/scripts/lib/install-metadata-json.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../../defaults/scripts/lib" && pwd)/install-metadata-json.sh"
+
 # _parse_installed_files <metadata_path>
-#   Prints the "installed_files" entries of an install-metadata.json, one
-#   repo-relative path per line. jq when available, awk otherwise. The array is
-#   read up to the FIRST "]" after its own opening "[", so a sibling
-#   "installed_links" array can never be mistaken for the file list (#16391) --
-#   a `grep -o '\[.*\]'` is greedy to the LAST "]" and did exactly that.
+#   Prints the "installed_files" entries of an install-metadata.json as a
+#   NUL-delimited stream, one exact path per record -- read it with
+#   `IFS= read -r -d ''`. Only the array's own elements are read, so a sibling
+#   "installed_links" array can never be mistaken for the file list (#16391).
 #   Missing file or field: no output.
 _parse_installed_files() {
-  local metadata_path="$1"
-  [[ -f "$metadata_path" ]] || return 0
-  if command -v jq >/dev/null 2>&1; then
-    jq -r '(.installed_files // [])[]' "$metadata_path" 2>/dev/null || true
-    return 0
-  fi
-  awk '
-    { buf = buf $0 "\n" }
-    END {
-      idx = index(buf, "\"installed_files\"")
-      if (idx == 0) exit
-      rest = substr(buf, idx)
-      lb = index(rest, "[")
-      if (lb == 0) exit
-      rest = substr(rest, lb + 1)
-      rb = index(rest, "]")
-      if (rb == 0) exit
-      n = split(substr(rest, 1, rb - 1), items, ",")
-      for (i = 1; i <= n; i++) {
-        entry = items[i]
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", entry)
-        sub(/^"/, "", entry)
-        sub(/"$/, "", entry)
-        if (entry != "") print entry
-      }
-    }
-  ' "$metadata_path"
+  _parse_metadata_json files "$1"
 }
 
 # _parse_installed_links <metadata_path>
-#   Prints one "<path><TAB><target>" line per "installed_links" entry, in file
-#   order. No output when the field is absent or empty (every copy-mode
-#   install). jq when available, awk otherwise.
+#   Prints one "<path><NUL><target><NUL>" pair per "installed_links" entry, in
+#   file order -- one record is two `IFS= read -r -d ''` reads. No output when
+#   the field is absent or empty (every copy-mode install).
 _parse_installed_links() {
-  local metadata_path="$1"
-  [[ -f "$metadata_path" ]] || return 0
-  if command -v jq >/dev/null 2>&1; then
-    jq -r '(.installed_links // [])[] | "\(.path)\t\(.target)"' "$metadata_path" 2>/dev/null || true
-    return 0
-  fi
-  awk '
-    { buf = buf $0 "\n" }
-    END {
-      idx = index(buf, "\"installed_links\"")
-      if (idx == 0) exit
-      rest = substr(buf, idx)
-      lb = index(rest, "[")
-      if (lb == 0) exit
-      rest = substr(rest, lb + 1)
-      rb = index(rest, "]")
-      if (rb == 0) exit
-      n = split(substr(rest, 1, rb - 1), items, "}")
-      for (i = 1; i <= n; i++) {
-        p = ""; t = ""
-        if (match(items[i], /"path"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
-          p = substr(items[i], RSTART, RLENGTH)
-          sub(/^"path"[[:space:]]*:[[:space:]]*"/, "", p)
-          sub(/"$/, "", p)
-        }
-        if (match(items[i], /"target"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
-          t = substr(items[i], RSTART, RLENGTH)
-          sub(/^"target"[[:space:]]*:[[:space:]]*"/, "", t)
-          sub(/"$/, "", t)
-        }
-        if (p != "") print p "\t" t
-      }
-    }
-  ' "$metadata_path"
+  _parse_metadata_json links "$1"
 }
 
 # _emit_installed_links_manifest <root> [<repo-relative-dir> ...]

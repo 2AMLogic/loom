@@ -9,15 +9,19 @@
 //! existing, a complete file list, and every kept-set file byte-identical
 //! (blob SHA) to its `defaults/` counterpart at the tag — save the repo-owned
 //! `.claude/settings.json`, which has no counterpart and is proved instead to
-//! be exactly the installer's hook wiring (#16142), and the two co-owned files
+//! be exactly the installer's hook wiring (#16142) as the tag itself declares it
+//! in its `hook_wiring.rs`, with verified rendering and update rules (#16951),
+//! and the two co-owned files
 //! the resync rewrites through a managed block, `.github/labels.yml` and
 //! `.gitignore`, proved instead to be exactly that rewrite: the tag's label
 //! block between the markers, the daemon's own runtime patterns added
 //! (#16325). An upstream entry that
 //! is a symlink at the tag is compared to its target's blob, not the link's:
 //! the installer copies it dereferenced, and the forge reports the link as a
-//! file carrying the link's own blob (#16338). Every read that fails, and
-//! every surprise, is `NotEligible`: the proof fails closed.
+//! file carrying the link's own blob (#16338). A removal the strict proof
+//! admits is likewise no byte-copy: it must be exactly the retirement the
+//! installer itself makes ([`retired_removal`], #16535). Every read that
+//! fails, and every surprise, is `NotEligible`: the proof fails closed.
 //!
 //! Champion's `resync_waiver_eval` calls this through
 //! `loom-daemon forge resync-waiver`, so the daemon and Champion hold one
@@ -30,6 +34,9 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+
+use crate::init::hook_wiring::Wiring;
+use crate::init::payload::surfaces::retired_targets;
 
 /// The kept set (#12528): paths no standing authorization may waive. Mirrors
 /// `KEPT_SET_PATTERNS` in `champion-pr-merge.md`; bash `[[ == ]]` globs where
@@ -49,6 +56,8 @@ pub const KEPT_SET: &[&str] = &[
     "*.loom/config.json",
     "*defaults/config.json",
     "*forge_identity*",
+    "*forge_grant_widening*",
+    "*forge_revert_safety*",
     "*credential*",
     "*tokens*",
     "*github-app-token*",
@@ -126,6 +135,22 @@ const GITIGNORE: &str = ".gitignore";
 /// entry it launches is vouched for.
 const LAUNCHER: &str = ".loom/hooks/hook-wiring.sh";
 
+/// The retired payload list (#5981) at the tag: the report-relative paths
+/// `resync-installed.sh`'s `remove_retired_files` deletes from an installed
+/// repo. One of the two sources that vouch for a removal (#16535); the other
+/// is a marker-carrying generated skill mirror under [`SKILLS_UPSTREAM`] whose
+/// source was retired ([#16670]).
+const RETIRED_LIST: &str = "defaults/.loom-retired.list";
+
+/// The upstream directory holding generated `.agents/skills/loom-<name>/SKILL.md`
+/// mirrors (#8673). `retire_agent_skills` (#12507) acts only when this tree
+/// exists in the release.
+const SKILLS_UPSTREAM: &str = "defaults/.agents/skills";
+
+/// The git tree modes of a regular file. The installer removes nothing else:
+/// a symlink (`120000`) it skips, keeping the consumer's link.
+const REGULAR: &[&str] = &["100644", "100755"];
+
 /// Bash-style glob where `*` matches any run of characters (`/` included)
 /// and everything else is literal.
 #[must_use]
@@ -188,13 +213,26 @@ const SINGLE_FILES: &[(&str, &str)] = &[
     (".loom/pricing.json", "defaults/pricing.json"),
 ];
 
+/// The `.loom` guides. Since #16398 they are installed byte for byte from
+/// `defaults/.loom/<name>` (no install date, no link rewrite), so the proof is
+/// an exact-copy blob compare. They are not in [`SINGLE_FILES`]: the resync
+/// script does not `sync_one` them, and that table is held to its copy lines.
+const GUIDES: &[(&str, &str)] = &[
+    (".loom/CLAUDE.md", "defaults/.loom/CLAUDE.md"),
+    (".loom/AGENTS.md", "defaults/.loom/AGENTS.md"),
+];
+
 /// [`upstream_path`] plus the surfaces the install surface map leaves out:
 /// roles and the generated skill copies (#13665), and the single files
 /// ([`SINGLE_FILES`], #16131). All are committed under `defaults/` in the tag,
 /// so a blob compare is equivalent to regenerating. The Loom proof uses it for
 /// the daemon's strict landing and Champion's non-strict waiver alike (#13982).
 fn strict_upstream_path(installed: &str) -> Option<String> {
-    if let Some((_, to)) = SINGLE_FILES.iter().find(|(from, _)| *from == installed) {
+    if let Some((_, to)) = SINGLE_FILES
+        .iter()
+        .chain(GUIDES)
+        .find(|(from, _)| *from == installed)
+    {
         return Some((*to).to_string());
     }
     upstream_path(installed).or_else(|| {
@@ -330,11 +368,28 @@ pub trait Source {
     fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, String>;
     /// The paths pinned in `.loom/resync-ignore` at `sha` in the PR's repo
     /// (empty when the file does not exist). `Err` on any other failure.
-    fn resync_ignore(&self, sha: &str) -> Result<Vec<String>, String>;
+    fn resync_ignore(&self, sha: &str) -> Result<Vec<String>, String> {
+        let text = self
+            .repo_text(crate::resync_pin::IGNORE_FILE, sha)?
+            .unwrap_or_default();
+        Ok(crate::resync_pin::pin_entries(&text)
+            .map(str::to_owned)
+            .collect())
+    }
     /// The blob SHA of `path` at `tag` in `kind.upstream()`; `None` when it is
     /// not a file there. A symlink's is its own, never its target's: see
     /// [`Source::upstream_symlink`].
     fn upstream_blob(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
+    /// Whether the release tree contains any entry at this path, including a
+    /// directory or symlink. An unreadable or incomplete listing is an error.
+    fn upstream_exists(&self, kind: Kind, path: &str, tag: &str) -> Result<bool, String>;
+    /// The git tree mode of `path` at `tag` in `kind.upstream()` (`100644`,
+    /// `100755`, `120000`, ...); `None` when nothing is there.
+    fn upstream_mode(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
+    /// The names of the immediate children of directory `dir` at `tag` in
+    /// `kind.upstream()`; empty when it is absent. A truncated or unreadable
+    /// listing is an error.
+    fn upstream_children(&self, kind: Kind, dir: &str, tag: &str) -> Result<Vec<String>, String>;
     /// The text of `path` at `tag` in `kind.upstream()`; `None` when it is not
     /// a file there. `Err` on any other failure.
     fn upstream_text(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
@@ -349,6 +404,10 @@ pub trait Source {
     /// The blob SHA of `path` at `sha` in the PR's repo; `None` when it is
     /// not a file there. `Err` on any other failure.
     fn repo_blob(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
+    /// The git tree mode of `path` at `sha` in the PR's repo (`100644`,
+    /// `100755`, `120000`, `160000`, `040000`); `None` when nothing is at
+    /// that path. `Err` on any other failure.
+    fn repo_mode(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
 }
 
 /// What the proof concluded.
@@ -367,6 +426,11 @@ pub enum Verdict {
         /// compare: it has no upstream counterpart, so it is never in
         /// `record`. `None` when the PR left it alone.
         meta_admitted: Option<Kind>,
+        /// The removals the strict proof admitted as retirements the installer
+        /// makes ([`retired_removal`], #16535). Never in `record`: a removed
+        /// path is byte-identical to nothing. Empty under the non-strict
+        /// proof, which admits no removal.
+        retired_removed: Vec<String>,
     },
     NotEligible(String),
 }
@@ -382,19 +446,21 @@ impl Verdict {
     }
 }
 
-/// Whether `path` is pinned by a `.loom/resync-ignore` entry. Entries are
-/// `.loom/`-relative and matched exactly; a path is also tried relative to
-/// `.claude/` and `.agents/`, and a leading `./` or `.loom/` on an entry is
-/// tolerated, so the check errs toward refusing.
-fn pinned(ignore: &[String], path: &str) -> bool {
+/// A pin can use either the installed or report-relative path. Accept its
+/// aliases conservatively so the waiver preserves consumer-pinned files.
+fn pinned(entries: &[String], path: &str) -> bool {
+    let agents_skill = path
+        .strip_prefix(".agents/skills/")
+        .map(|rest| format!("agents-skills/{rest}"));
     let forms = [
         Some(path),
         path.strip_prefix(".loom/"),
         path.strip_prefix(".claude/"),
         path.strip_prefix(".agents/"),
+        agents_skill.as_deref(),
         path.strip_prefix('.'),
     ];
-    ignore.iter().any(|raw| {
+    entries.iter().any(|raw| {
         let e = raw.trim().trim_start_matches("./");
         let e = e.strip_prefix(".loom/").unwrap_or(e);
         !e.is_empty()
@@ -464,8 +530,16 @@ fn defaults_hook(name: &str) -> String {
 /// entry, a hand-edited timeout — does not match. No command is matched by
 /// shape. An unreadable input or a parse failure is `Err` too: the caller
 /// holds the PR.
+///
+/// The daemon that lands a resync is the one the resync updates, so it can
+/// be older than the release the PR installs, and a release that changed the
+/// launcher writes commands this daemon's copy does not produce (#16951).
+/// The proof reads the tag's declaration and checks that its rules for
+/// rendering commands and updating existing settings match this reader's
+/// implementation byte for byte. It then applies those rules to the base using
+/// the tag's table and launchers. Unknown rules, an invalid declaration or an
+/// unreadable input holds the PR.
 fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Result<(), String> {
-    use crate::init::hook_wiring::{wire, Wired};
     if base.is_empty() {
         return Err(format!("{SETTINGS} unreadable at base"));
     }
@@ -492,34 +566,76 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
             Err(e) => return Err(format!("{LAUNCHER} unreadable at {tag}: {e}")),
         }
     }
-    let verified = verified_scripts(src, head, tag)?;
-    let expected = match wire(&base_text, |name| verified.contains(name)) {
-        Wired::Unchanged => base_text,
-        Wired::Changed(text) => text,
-        Wired::Unusable(why) => return Err(format!("{SETTINGS} at base: {why}")),
-    };
-    let (Some(h), Some(e)) = (parse_object(&head_text), parse_object(&expected)) else {
-        return Err(format!("{SETTINGS} at head is not a JSON object"));
-    };
-    if canonical(&h) == canonical(&e) {
-        Ok(())
-    } else {
-        Err(format!("{SETTINGS} is not the installer's hook wiring"))
+    // The named release is authoritative: its own declaration is read first,
+    // so a head this daemon would also write still holds when the release's
+    // declaration is absent, unreadable or not a declaration (#16951).
+    let declared = declared_wiring(src, tag)?;
+    let expected = expectation(src, head, tag, &declared, &base_text)?;
+    if same_wiring(&head_text, &expected)? {
+        return Ok(());
     }
+    Err(format!("{SETTINGS} is not the installer's hook wiring"))
 }
 
-/// The hook scripts present at the head whose blob is the tag's
-/// `defaults/hooks/<name>`: the only ones the carve-out vouches for. An
-/// unreadable blob is `Err`; an absent one is simply not verified, as the
-/// installer never wires an absent script.
-fn verified_scripts(
+/// What `wiring` (the tag's declaration) writes into `base` for the
+/// scripts at the head that the tag vouches for.
+fn expectation(
     src: &dyn Source,
     head: &str,
     tag: &str,
-) -> Result<BTreeSet<&'static str>, String> {
-    use crate::init::hook_wiring::HOOKS;
+    wiring: &Wiring,
+    base: &str,
+) -> Result<String, String> {
+    use crate::init::hook_wiring::Wired;
+    let verified = verified_scripts(src, head, tag, wiring)?;
+    Ok(match wiring.wire(base, |name| verified.contains(name)) {
+        Wired::Unchanged => base.to_string(),
+        Wired::Changed(text) => text,
+        Wired::Unusable(why) => return Err(format!("{SETTINGS} at base: {why}")),
+    })
+}
+
+/// Whether two `settings.json` texts are the same JSON object.
+fn same_wiring(head: &str, expected: &str) -> Result<bool, String> {
+    let (Some(h), Some(e)) = (parse_object(head), parse_object(expected)) else {
+        return Err(format!("{SETTINGS} at head is not a JSON object"));
+    };
+    Ok(canonical(&h) == canonical(&e))
+}
+
+/// The hook wiring the release at `tag` declares (`hook_wiring::SOURCE`),
+/// read as data.
+fn declared_wiring(src: &dyn Source, tag: &str) -> Result<Wiring, String> {
+    use crate::init::hook_wiring::{KNOWN_RULES, RULES_PATH, SOURCE};
+
+    let not = |why: String| {
+        format!("{SETTINGS} cannot be proved against the release's hook wiring: {why}")
+    };
+    let read = |path: &str| {
+        src.upstream_text(Kind::Loom, path, tag)
+            .map_err(|e| not(format!("{path} unreadable at {tag}: {e}")))?
+            .ok_or_else(|| not(format!("{tag} has no {path}")))
+    };
+    let declaration = read(SOURCE)?;
+    if read(RULES_PATH)? != KNOWN_RULES {
+        return Err(not(format!("{tag} has unsupported installer rules in {RULES_PATH}")));
+    }
+    Wiring::parse(&declaration)
+        .map_err(|why| not(format!("{SOURCE} at {tag} does not declare the hook wiring: {why}")))
+}
+
+/// The hook scripts of `wiring`'s table present at the head whose blob is
+/// the tag's `defaults/hooks/<name>`: the only ones the carve-out vouches
+/// for. An unreadable blob is `Err`; an absent one is simply not verified, as
+/// the installer never wires an absent script.
+fn verified_scripts<'w>(
+    src: &dyn Source,
+    head: &str,
+    tag: &str,
+    wiring: &'w Wiring,
+) -> Result<BTreeSet<&'w str>, String> {
     let mut verified = BTreeSet::new();
-    for (_, _, name, _) in HOOKS.iter().copied() {
+    for name in wiring.names() {
         if verified.contains(name) {
             continue;
         }
@@ -617,10 +733,14 @@ fn labels_block(src: &dyn Source, head: &str, base: &str, tag: &str) -> Result<(
 /// base plus added lines, every added line one of the running daemon's own
 /// [`EPHEMERAL_PATTERNS`]: what `update_gitignore` adds to the managed block.
 /// Every base line must recur in the head, in order; each head line that is
-/// not one of them must be a pattern. A dropped, moved or changed base line,
-/// any other added line, and an unreadable base or head are `Err`. The
-/// patterns are the daemon's, not the tag's: a daemon older than the tag
-/// cannot vouch for a pattern it does not know, and says so.
+/// not one of them must be a pattern, and one the base does not already carry
+/// (#16427): `.gitignore` is last-match-wins, so a base line inserted again
+/// after a later `!` rule undoes that negation. A dropped, moved or changed
+/// base line, a repeated or any other added line, and an unreadable base or
+/// head are `Err`. The patterns are the daemon's, not the tag's: a daemon
+/// older than the tag cannot vouch for a pattern it does not know, and says
+/// so. Blank lines are never a repeat: the base's final newline is one, and
+/// the matching may keep either of two equal lines.
 fn gitignore_additions(src: &dyn Source, head: &str, base: &str, tag: &str) -> Result<(), String> {
     use crate::init::EPHEMERAL_PATTERNS;
     if base.is_empty() {
@@ -637,10 +757,11 @@ fn gitignore_additions(src: &dyn Source, head: &str, base: &str, tag: &str) -> R
     };
     // A file the PR adds has no base: every line of it must be a pattern.
     let base_text = at_base.unwrap_or_default();
+    let base_lines: Vec<&str> = base_text.split('\n').collect();
     let head_lines: Vec<&str> = head_text.split('\n').collect();
     let mut kept = vec![false; head_lines.len()];
     let mut cursor = 0;
-    for line in base_text.split('\n') {
+    for line in base_lines.iter().copied() {
         match head_lines[cursor..].iter().position(|h| *h == line) {
             Some(i) => {
                 kept[cursor + i] = true;
@@ -652,7 +773,16 @@ fn gitignore_additions(src: &dyn Source, head: &str, base: &str, tag: &str) -> R
         }
     }
     for (line, kept) in head_lines.iter().zip(kept) {
-        if !kept && !EPHEMERAL_PATTERNS.contains(line) {
+        if kept {
+            continue;
+        }
+        if !line.is_empty() && base_lines.contains(line) {
+            return Err(format!(
+                "{GITIGNORE} adds {line:?} a second time: a base line inserted again can undo a \
+                 rule that comes after the first"
+            ));
+        }
+        if !EPHEMERAL_PATTERNS.contains(line) {
             return Err(format!(
                 "{GITIGNORE} adds {line:?}, not a pattern of this daemon ({}); it may be older \
                  than {tag}",
@@ -824,6 +954,11 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     let mut gate_paths_included = false;
     let mut meta_admitted = None;
     let mut record = Vec::new();
+    let mut retired_removed = Vec::new();
+    // The tag's retired list, read once, and only when a removal has to
+    // be proved against it (#16535).
+    let mut retired = None;
+    let mut release_skills: Option<Result<(), String>> = None;
     for f in &files {
         let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
         if !kind.in_install_set(&f.filename) {
@@ -834,7 +969,8 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         // path. Both names must be under `tests/`, so a rename from a gate
         // path into `tests/` still hits the gate.
         let is_test = f.filename.starts_with(TESTS_DIR) && prev.starts_with(TESTS_DIR);
-        if !is_test && (matches_any(GATE, &f.filename) || matches_any(GATE, prev)) {
+        let gate_hit = !is_test && (matches_any(GATE, &f.filename) || matches_any(GATE, prev));
+        if gate_hit {
             if !relax_gate {
                 return no(format!("{} is a merge-gate path", f.filename));
             }
@@ -858,7 +994,11 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
                 return no(why);
             }
             if strict || matches_any(KEPT_SET, &f.filename) {
-                record.push((f.filename.clone(), f.sha.clone()));
+                let head_blob = match head_file_blob(src, f, &pr.head_sha) {
+                    Ok(sha) => sha,
+                    Err(why) => return no(why),
+                };
+                record.push((f.filename.clone(), head_blob));
             }
             continue;
         }
@@ -877,31 +1017,84 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         if !strict && !(matches_any(KEPT_SET, &f.filename) || matches_any(KEPT_SET, prev)) {
             continue;
         }
+        // A removal is no byte-copy of anything: it is admitted on being
+        // exactly the retirement the installer makes (#16535) — either a
+        // listed payload path from `defaults/.loom-retired.list` or a
+        // marker-carrying generated `.agents/skills/loom-<name>/SKILL.md`
+        // mirror whose skill directory is gone at the tag (#12507, #16670).
+        if strict && kind == Kind::Loom && f.status == "removed" {
+            if f.previous_filename.is_some() {
+                return no(format!("{} is renamed", f.filename));
+            }
+            // A gate cannot vouch for its own deletion (#12945).
+            if gate_hit {
+                return no(format!("{} is a removed merge-gate path", f.filename));
+            }
+            if let Some(skill_dir) = generated_skill_dir(&f.filename) {
+                // The installer removes nothing unless the release ships at
+                // least one marker-bearing skill; prove that once per proof.
+                if let Err(why) =
+                    release_skills.get_or_insert_with(|| release_ships_marked_skill(src, &tag))
+                {
+                    return no(why.clone());
+                }
+                if let Err(why) = retired_skill_removal(src, f, &skill_dir, &tag, &pr.base_sha) {
+                    return no(why);
+                }
+                retired_removed.push(f.filename.clone());
+                continue;
+            }
+            let targets = match &retired {
+                Some(targets) => targets,
+                None => {
+                    let raw = match src.upstream_text(kind, RETIRED_LIST, &tag) {
+                        Ok(Some(raw)) => raw,
+                        Ok(None) => return no(format!("{RETIRED_LIST} is absent at {tag}")),
+                        Err(e) => return no(format!("{RETIRED_LIST} unreadable at {tag}: {e}")),
+                    };
+                    retired.insert(retired_targets(&raw).collect())
+                }
+            };
+            if let Err(why) = retired_removal(src, f, targets, &tag, &pr.base_sha) {
+                return no(why);
+            }
+            retired_removed.push(f.filename.clone());
+            continue;
+        }
         if f.status != "added" && f.status != "modified" {
             return no(format!("{} is {}", f.filename, f.status));
         }
+        let head_blob = match head_file_blob(src, f, &pr.head_sha) {
+            Ok(sha) => sha,
+            Err(why) => return no(why),
+        };
         // The one kept-set file with no `defaults/` counterpart is proved on
         // its diff instead; the record pins the head blob that proof read.
         if kind == Kind::Loom && f.filename == SETTINGS {
             if let Err(why) = settings_wiring(src, &pr.head_sha, &pr.base_sha, &tag) {
                 return no(why);
             }
-            record.push((f.filename.clone(), f.sha.clone()));
+            record.push((f.filename.clone(), head_blob));
             continue;
         }
         let Some(up) = kind.upstream_path(&f.filename) else {
             return no(format!("{} has no upstream counterpart", f.filename));
         };
         match upstream_file_blob(src, kind, &up, &tag) {
-            Ok(Some((_, sha))) if !sha.is_empty() && sha == f.sha => {
-                record.push((f.filename.clone(), f.sha.clone()));
+            Ok(Some((at, sha))) if !sha.is_empty() && sha == head_blob => {
+                if f.sha.is_empty() {
+                    if let Err(why) = mode_only_matches(src, kind, f, &at, &tag, &pr) {
+                        return no(why);
+                    }
+                }
+                record.push((f.filename.clone(), head_blob));
             }
             Ok(Some((at, _))) => return no(format!("{} differs from {tag}:{at}", f.filename)),
             Ok(None) => return no(format!("{} differs from {tag}:{up}", f.filename)),
             Err(why) => return no(why),
         }
     }
-    if record.is_empty()
+    if (record.is_empty() && retired_removed.is_empty())
         || !files.iter().any(|f| {
             let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
             matches_any(KEPT_SET, &f.filename) || matches_any(KEPT_SET, prev)
@@ -926,9 +1119,221 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             record,
             gate_paths_included,
             meta_admitted,
+            retired_removed,
         },
         _ => no("head moved while reading"),
     }
+}
+
+/// The blob SHA of an added or modified file at `head`. GitHub's
+/// `/pulls/{number}/files` endpoint omits `"sha"` (`null`, read as `""`) on a
+/// file-mode-only change (`100644 -> 100755`, `changes: 0`), so an empty
+/// listing SHA is resolved from `head` after verifying the tree entry is a
+/// regular file ([`REGULAR`], never a symlink the contents API would follow).
+fn head_file_blob(src: &dyn Source, f: &File, head: &str) -> Result<String, String> {
+    if !f.sha.is_empty() {
+        return Ok(f.sha.clone());
+    }
+    match src.repo_mode(&f.filename, head) {
+        Ok(Some(mode)) if REGULAR.contains(&mode.as_str()) => {}
+        Ok(Some(mode)) => {
+            return Err(format!("{} has mode {mode} at head, not a regular file", f.filename));
+        }
+        Ok(None) => return Err(format!("{} absent at head", f.filename)),
+        Err(e) => return Err(format!("{} unreadable at head: {e}", f.filename)),
+    }
+    match src.repo_blob(&f.filename, head) {
+        Ok(Some(sha)) if !sha.is_empty() => Ok(sha),
+        Ok(_) => Err(format!("{} unreadable at head", f.filename)),
+        Err(e) => Err(format!("{} unreadable at head: {e}", f.filename)),
+    }
+}
+
+/// A mode-only change carries the same blob under both modes, so the blob
+/// compare cannot prove it. The daemon's native resync (`resync_workspace_with`)
+/// copies the tag file's mode over the installed one (a `100755` base becomes
+/// `100644` when the tag's file is `100644`), then `make_shell_scripts_executable`
+/// adds `+x` to every `*.sh` under `.loom/hooks`, `.loom/scripts` and `.loom/bin`
+/// (recursively). The result is therefore executable iff the tag's file is
+/// `100755` (a symlink is judged by its target, `at` = `path -> target`) or the
+/// path is such a shell script. The head must have exactly that executable bit.
+fn mode_only_matches(
+    src: &dyn Source,
+    kind: Kind,
+    f: &File,
+    at: &str,
+    tag: &str,
+    pr: &Pr,
+) -> Result<(), String> {
+    let up = at.rsplit(" -> ").next().unwrap_or(at);
+    let exec = |m: &str| m == "100755";
+    let tag_mode = src
+        .upstream_mode(kind, up, tag)
+        .map_err(|e| format!("{up} mode unreadable at {tag}: {e}"))?
+        .ok_or_else(|| format!("{up} absent at {tag}"))?;
+    let made_executable = f.filename.ends_with(".sh")
+        && [".loom/hooks/", ".loom/scripts/", ".loom/bin/"]
+            .iter()
+            .any(|d| f.filename.starts_with(d));
+    let want = exec(&tag_mode) || made_executable;
+    match src.repo_mode(&f.filename, &pr.head_sha) {
+        Ok(Some(m)) if REGULAR.contains(&m.as_str()) && exec(&m) == want => Ok(()),
+        Ok(Some(m)) => Err(format!(
+            "{} has mode {m} at head; the installer would produce {}",
+            f.filename,
+            if want {
+                "100755"
+            } else {
+                "a non-executable file"
+            }
+        )),
+        Ok(None) => Err(format!("{} absent at head", f.filename)),
+        Err(e) => Err(format!("{} unreadable at head: {e}", f.filename)),
+    }
+}
+
+/// `retire_agent_skills` does nothing unless the source set holds at least
+/// one readable `loom-*/SKILL.md` carrying [`crate::agent_skills::MARKER`].
+fn release_ships_marked_skill(src: &dyn Source, tag: &str) -> Result<(), String> {
+    let kids = src
+        .upstream_children(Kind::Loom, SKILLS_UPSTREAM, tag)
+        .map_err(|e| format!("{SKILLS_UPSTREAM} unreadable at {tag}: {e}"))?;
+    for name in kids.iter().filter(|n| n.starts_with("loom-")) {
+        let path = format!("{SKILLS_UPSTREAM}/{name}/SKILL.md");
+        if let Ok(Some(text)) = src.upstream_text(Kind::Loom, &path, tag) {
+            if text.contains(crate::agent_skills::MARKER) {
+                return Ok(());
+            }
+        }
+    }
+    Err(format!(
+        "{SKILLS_UPSTREAM} at {tag} ships no {} skill; the installer retires nothing",
+        crate::agent_skills::MARKER
+    ))
+}
+
+/// The strict Loom proof's admission of one removal (#16535): it must be
+/// exactly what `resync-installed.sh`'s `remove_retired_files` does, so it
+/// is the installer's work and not a hand deletion. `targets` are the exact
+/// destinations resolved from [`RETIRED_LIST`] at the tag. The proof requires:
+/// - the list names the path (`commands/loom/<f>` for
+///   `.claude/commands/loom/<f>`, the form the installer reports in);
+/// - the path is a mapped payload path whose `defaults/` counterpart is gone
+///   at the tag — the installer deletes no path it cannot have shipped;
+/// - the PR base held a regular file there ([`REGULAR`]): the installer
+///   skips a symlink (`-L`), keeping a consumer's link, and removes nothing
+///   that is absent or of any other mode.
+///
+/// A pin is checked before this and a merge-gate path never reaches it.
+fn retired_removal(
+    src: &dyn Source,
+    f: &File,
+    targets: &BTreeSet<String>,
+    tag: &str,
+    base: &str,
+) -> Result<(), String> {
+    let Some(up) = Kind::Loom.upstream_path(&f.filename) else {
+        return Err(format!("{} is removed but is not a mapped payload path", f.filename));
+    };
+    if !targets.contains(&f.filename) {
+        return Err(format!("{} is removed but not named in {RETIRED_LIST} at {tag}", f.filename));
+    }
+    if src
+        .upstream_exists(Kind::Loom, &up, tag)
+        .map_err(|e| format!("{up} unreadable at {tag}: {e}"))?
+    {
+        return Err(format!("{} is removed but {up} still exists at {tag}", f.filename));
+    }
+    if base.is_empty() {
+        return Err(format!("{} is removed but the PR base is unreadable", f.filename));
+    }
+    match src.repo_mode(&f.filename, base) {
+        Ok(Some(mode)) if REGULAR.contains(&mode.as_str()) => Ok(()),
+        Ok(Some(mode)) => Err(format!(
+            "{} is removed but the PR base has mode {mode}, not a regular file",
+            f.filename
+        )),
+        Ok(None) => Err(format!("{} is removed but absent at the PR base", f.filename)),
+        Err(e) => Err(format!("{} unreadable at the PR base: {e}", f.filename)),
+    }
+}
+
+/// The `defaults/.agents/skills/loom-<name>` directory of a generated skill
+/// mirror `.agents/skills/loom-<name>/SKILL.md`, or `None` when `installed`
+/// does not have that exact shape.
+fn generated_skill_dir(installed: &str) -> Option<String> {
+    let rest = installed.strip_prefix(".agents/skills/")?;
+    let name = rest.strip_suffix("/SKILL.md")?;
+    (name.starts_with("loom-")
+        && name.len() > "loom-".len()
+        && !name.contains('/')
+        && name != "loom-."
+        && name != "loom-..")
+        .then(|| format!("{SKILLS_UPSTREAM}/{name}"))
+}
+
+/// The strict Loom proof's admission of a generated agent-skill removal:
+/// `retire_agent_skills` (#12507) derives its retirement set (installed minus
+/// shipped, gated on [`crate::agent_skills::MARKER`]), so
+/// `defaults/.loom-retired.list` carries no entry for these mirrors (#16670,
+/// #17282). The proof checks the installer's own predicate:
+/// - [`SKILLS_UPSTREAM`] exists at the tag (an empty or pre-#8673 tree removes
+///   nothing), and `skill_dir` (`defaults/.agents/skills/loom-<name>`) does
+///   not;
+/// - the PR base held a regular file ([`REGULAR`], with no symlinked ancestor
+///   directory) at `f.filename`;
+/// - that base file carries [`crate::agent_skills::MARKER`], proving Loom
+///   generated it and the consumer never detached it.
+///
+/// A pin (including `agents-skills/loom-<name>/SKILL.md`) is checked before
+/// this, and a merge-gate path never reaches it.
+fn retired_skill_removal(
+    src: &dyn Source,
+    f: &File,
+    skill_dir: &str,
+    tag: &str,
+    base: &str,
+) -> Result<(), String> {
+    if !src
+        .upstream_exists(Kind::Loom, SKILLS_UPSTREAM, tag)
+        .map_err(|e| format!("{SKILLS_UPSTREAM} unreadable at {tag}: {e}"))?
+    {
+        return Err(format!("{} is removed but {SKILLS_UPSTREAM} is absent at {tag}", f.filename));
+    }
+    if src
+        .upstream_exists(Kind::Loom, skill_dir, tag)
+        .map_err(|e| format!("{skill_dir} unreadable at {tag}: {e}"))?
+    {
+        return Err(format!("{} is removed but {skill_dir} still exists at {tag}", f.filename));
+    }
+    if base.is_empty() {
+        return Err(format!("{} is removed but the PR base is unreadable", f.filename));
+    }
+    match src.repo_mode(&f.filename, base) {
+        Ok(Some(mode)) if REGULAR.contains(&mode.as_str()) => {}
+        Ok(Some(mode)) => {
+            return Err(format!(
+                "{} is removed but the PR base has mode {mode}, not a regular file",
+                f.filename
+            ));
+        }
+        Ok(None) => return Err(format!("{} is removed but absent at the PR base", f.filename)),
+        Err(e) => return Err(format!("{} unreadable at the PR base: {e}", f.filename)),
+    }
+    let Some(base_text) = src
+        .repo_text(&f.filename, base)
+        .map_err(|e| format!("{} unreadable at the PR base: {e}", f.filename))?
+    else {
+        return Err(format!("{} is removed but absent at the PR base", f.filename));
+    };
+    if !base_text.contains(crate::agent_skills::MARKER) {
+        return Err(format!(
+            "{} is removed but the PR base copy carries no {} marker",
+            f.filename,
+            crate::agent_skills::MARKER
+        ));
+    }
+    Ok(())
 }
 
 /// How the daemon's attempt to land its own resync PR ended.
@@ -986,11 +1391,28 @@ pub trait Landing {
     fn merge(&self, number: u32, head: &str) -> Result<(), String>;
 }
 
+/// `a`, `a` and `b`, or `a`, `b` and `c`, each in backticks: the list form
+/// the record comment's exception clause reads.
+fn backticked(paths: &[&str]) -> String {
+    match paths {
+        [] => String::new(),
+        [one] => format!("`{one}`"),
+        [a, b] => format!("`{a}` and `{b}`"),
+        [init @ .., last] => format!(
+            "{} and `{last}`",
+            init.iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 /// The waiver record posted as the merge comment. Each file the proof
-/// admitted without a blob compare — `.claude/settings.json` when it is in
-/// the record, the install metadata when `meta_admitted` names its kind — is
-/// excepted from the byte-identical claim, and one sentence says what vouched
-/// for it instead.
+/// admitted without a blob compare — the settings and co-owned files in
+/// the record, the install metadata when `meta_admitted` names its kind, and
+/// every removal in `retired_removed` — is excepted from the byte-identical
+/// claim, and one sentence says what vouched for it instead.
 #[must_use]
 pub fn record_comment(
     tag: &str,
@@ -998,17 +1420,18 @@ pub fn record_comment(
     record: &[(String, String)],
     gate_paths_included: bool,
     meta_admitted: Option<Kind>,
+    retired_removed: &[String],
 ) -> String {
     // The paths proved on their diff, not by blob compare (#16202, #16325):
     // each present one is carved out of the byte-identical claim and named
     // with how it was proved.
-    let mut proofs: Vec<(&str, String)> = [
+    let (mut except, mut proved): (Vec<&str>, Vec<String>) = [
         (
             SETTINGS,
             format!(
                 "`{SETTINGS}` has no `defaults/` counterpart: it was proved by recomputing the \
                  installer's hook wiring from the base with the tag's `defaults/hooks/` scripts \
-                 and comparing the head with it as JSON, not by blob compare. "
+                 and comparing the head with it as JSON, not by blob compare."
             ),
         ),
         (
@@ -1017,46 +1440,95 @@ pub fn record_comment(
                 "`{LABELS}` is co-owned with the repo: it was proved by recomputing the \
                  resync's rewrite of the base (only the block between the managed markers \
                  replaced, with the tag's block) and comparing the head with it, not by blob \
-                 compare. "
+                 compare."
             ),
         ),
         (
             GITIGNORE,
             format!(
                 "`{GITIGNORE}` is co-owned with the repo: it was proved by checking the head is \
-                 the base with only Loom's own ignore patterns added, not by blob compare. "
+                 the base with only Loom's own ignore patterns added, not by blob compare."
             ),
         ),
     ]
     .into_iter()
     .filter(|(path, _)| record.iter().any(|(p, _)| p == path))
-    .collect();
+    .unzip();
     if let Some(kind) = meta_admitted {
         let (path, key) = (kind.meta_path(), kind.meta_key());
-        proofs.push((
-            path,
-            format!(
-                "`{path}` has no `defaults/` counterpart: it was admitted on the head's `{key}` \
-                 equalling the title's version, not by blob compare. "
-            ),
+        except.push(path);
+        proved.push(format!(
+            "`{path}` has no `defaults/` counterpart: it was admitted on the head's `{key}` \
+             equalling the title's version, not by blob compare."
         ));
     }
-    let names: Vec<String> = proofs.iter().map(|(path, _)| format!("`{path}`")).collect();
-    let scope = match names.as_slice() {
-        [] => String::new(),
-        [one] => format!("except {one} "),
-        [init @ .., last] => format!("except {} and {last} ", init.join(", ")),
-    };
-    let wiring: String = proofs.iter().map(|(_, how)| how.as_str()).collect();
-    format!(
+    if !retired_removed.is_empty() {
+        let names: Vec<&str> = retired_removed.iter().map(String::as_str).collect();
+        except.extend(names.iter().copied());
+        let (skills, listed): (Vec<&str>, Vec<&str>) = names
+            .into_iter()
+            .partition(|p| generated_skill_dir(p).is_some());
+        if !listed.is_empty() {
+            proved.push(if listed.len() == 1 {
+                format!(
+                    "{} is a removal, not a byte-copy: `{RETIRED_LIST}` at the tag names it, it \
+                     has no `defaults/` counterpart there, and the PR base held a regular file at \
+                     that path, so it is exactly what `resync-installed.sh` removes.",
+                    backticked(&listed)
+                )
+            } else {
+                format!(
+                    "{} are removals, not byte-copies: `{RETIRED_LIST}` at the tag names each, \
+                     none has a `defaults/` counterpart there, and the PR base held a regular \
+                     file at each path, so each is exactly what `resync-installed.sh` removes.",
+                    backticked(&listed)
+                )
+            });
+        }
+        if !skills.is_empty() {
+            let marker = crate::agent_skills::MARKER;
+            proved.push(if skills.len() == 1 {
+                format!(
+                    "{} is a removal, not a byte-copy: `{SKILLS_UPSTREAM}` at the tag ships no \
+                     counterpart for it, and the PR base held a regular file carrying `{marker}`, \
+                     so it is a generated skill mirror `retire_agent_skills` removes.",
+                    backticked(&skills)
+                )
+            } else {
+                format!(
+                    "{} are removals, not byte-copies: `{SKILLS_UPSTREAM}` at the tag ships no \
+                     counterpart for any of them, and the PR base held a regular file carrying \
+                     `{marker}` at each path, so each is a generated skill mirror \
+                     `retire_agent_skills` removes.",
+                    backticked(&skills)
+                )
+            });
+        }
+    }
+    let heading = format!(
         "**Resync waiver (daemon): ELIGIBLE** against `{tag}` at head `{head}` \
-         (gate_paths_included={gate_paths_included}, files={}).\n\n\
+         (gate_paths_included={gate_paths_included}, files={}).",
+        record.len()
+    );
+    if record.is_empty() {
+        return format!(
+            "{heading}\n\n{} Checks are green on this head. The daemon merges this resync PR \
+             through `merge-pr.sh`.\n",
+            proved.join(" ")
+        );
+    }
+    let (scope, wiring) = if except.is_empty() {
+        (String::new(), String::new())
+    } else {
+        (format!("except {} ", backticked(&except)), format!("{} ", proved.join(" ")))
+    };
+    format!(
+        "{heading}\n\n\
          Every changed file {scope}is byte-identical to its `defaults/` counterpart at the tag \
          (blob SHA), and checks are green on this head. {wiring}The daemon merges this resync PR \
          itself through `merge-pr.sh`; no Judge or Champion decision applies to a byte-copy of \
          a tag.\n\n\
          ```\n{}```\n",
-        record.len(),
         Verdict::record_lines(record)
     )
 }
@@ -1065,14 +1537,15 @@ pub fn record_comment(
 /// holds with green checks on the same head, merge.
 /// The caller labels `loom:review-requested` on anything but [`Waived::Landed`].
 pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
-    let (tag, head, record, gate, meta_admitted) = match prove(src, number, true) {
+    let (tag, head, record, gate, meta_admitted, retired_removed) = match prove(src, number, true) {
         Verdict::Eligible {
             tag,
             head,
             record,
             gate_paths_included,
             meta_admitted,
-        } => (tag, head, record, gate_paths_included, meta_admitted),
+            retired_removed,
+        } => (tag, head, record, gate_paths_included, meta_admitted, retired_removed),
         Verdict::NotEligible(why) => return Waived::Lane(format!("waiver proof failed: {why}")),
     };
     if let Checks::NotGreen(why) = landing.checks(number, &head) {
@@ -1093,8 +1566,10 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
         Ok(()) => {
             // Record only a merge that happened: a refusal retried every pass
             // must not accumulate "the daemon merges this" comments.
-            let _ =
-                landing.comment(number, &record_comment(&tag, &head, &record, gate, meta_admitted));
+            let _ = landing.comment(
+                number,
+                &record_comment(&tag, &head, &record, gate, meta_admitted, &retired_removed),
+            );
             let files = record.len();
             // The status line (and the caller's log line) carry the telemetry.
             let landed = format!(
@@ -1103,7 +1578,8 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
             );
             log::info!(
                 "resync_waiver: PR #{number} landed: tag={tag} head={head} files={files} \
-                 gate_paths_included={gate} daemon={}",
+                 gate_paths_included={gate} retired_removed={} daemon={}",
+                retired_removed.len(),
                 env!("CARGO_PKG_VERSION")
             );
             Waived::Landed(landed)

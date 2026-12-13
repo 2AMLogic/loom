@@ -324,7 +324,7 @@ async fn a_light_request_answers_while_slow_status_builds_occupy_every_worker() 
     std::thread::sleep(BUILD_DELAY / 2);
 
     let started = Instant::now();
-    let light = round_trip(&socket, r#"{"type":"ListWorkspaces"}"#);
+    let light = round_trip(&socket, r#"{"type":"Ping"}"#);
     let light_elapsed = started.elapsed();
 
     let status_replies: Vec<String> = status_callers

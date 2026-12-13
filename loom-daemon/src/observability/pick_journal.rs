@@ -23,6 +23,11 @@
 //! [`take`] reads the file and deletes it. Outside a role tick
 //! ([`PICK_JOURNAL_ENV`] unset) every writer is a no-op, and every write is
 //! best-effort: a journal failure never changes what the caller prints or runs.
+//!
+//! A run inside a session container cannot reach the host's file, so it is
+//! given the container's own copy of it and the session transport appends
+//! that copy to the host's file once the run has exited
+//! (`crate::session_exec::journal_relay`, #17083).
 
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -43,7 +48,7 @@ pub const PICK_JOURNAL_ENV: &str = "LOOM_PICK_JOURNAL";
 pub const PICK_JOURNAL_DIR_ENV: &str = "LOOM_PICK_JOURNAL_DIR";
 
 /// A journal stops growing past this many bytes.
-const MAX_JOURNAL_BYTES: u64 = 1 << 20;
+pub(crate) const MAX_JOURNAL_BYTES: u64 = 1 << 20;
 
 /// Rows kept per journal line.
 const MAX_ROWS_PER_ENTRY: usize = 200;
@@ -414,6 +419,55 @@ fn append_to(path: &Path, entry: &JournalEntry) {
         // One write per line: concurrent appenders never interleave a line.
         let _ = f.write_all(line.as_bytes());
     }
+}
+
+/// Append journal lines relayed out of a session container to the host's
+/// journal `host` (#17083): the complete lines of `raw` — a trailing partial
+/// line is dropped — each one that decodes as a [`JournalEntry`], in order,
+/// up to the size cap every writer keeps. The session transport calls it
+/// once the container's run has exited (`session_exec::journal_relay`).
+/// Best-effort like every writer: a host file that cannot be opened appends
+/// nothing. Returns the number of lines appended.
+pub(crate) fn append_relayed(host: &Path, raw: &[u8]) -> usize {
+    let mut kept: Vec<&[u8]> = Vec::new();
+    let mut rest = raw;
+    while let Some(end) = rest.iter().position(|b| *b == b'\n') {
+        let line = &rest[..=end];
+        if serde_json::from_slice::<JournalEntry>(line).is_ok() {
+            kept.push(line);
+        }
+        rest = &rest[end + 1..];
+    }
+    let room = MAX_JOURNAL_BYTES.saturating_sub(std::fs::metadata(host).map_or(0, |m| m.len()));
+    let mut used = 0u64;
+    let mut fits = 0;
+    for line in &kept {
+        used += line.len() as u64;
+        if used > room {
+            break;
+        }
+        fits += 1;
+    }
+    kept.truncate(fits);
+    if kept.is_empty() {
+        return 0;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let Ok(mut f) = options.open(host) else {
+        return 0;
+    };
+    // One write per line, like a writer's own: a reader never sees a tear.
+    let appended = kept.len();
+    for line in kept {
+        let _ = f.write_all(line);
+    }
+    appended
 }
 
 fn row_labels(row: &Value) -> Vec<String> {
