@@ -544,6 +544,7 @@ else
     git -C "$AH_MOD" init -q -b main
     cat > "$AH_MOD/.agents/hooks.json" <<'JSON'
 {
+  "count": 1,
   "repo-skills-handoff": {
     "Stop": [
       { "type": "command", "command": "./repo-handoff.sh" }
@@ -642,6 +643,25 @@ JSON
     OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-badjson" "$AH_MOD_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "invalid JSON at head -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "invalid JSON at head -> dirty"
+
+    # With a permissive parser the malformed sibling compares equal to the
+    # installer's valid output. Exercise the same bytes on either side.
+    AH_LEADING_ZERO="$WORKDIR/ah-leading-zero"
+    cp -a "$AH_MOD" "$AH_LEADING_ZERO"
+    sed 's/"count": 1,/"count": 01,/' "$AH_MOD/.agents/hooks.json" > "$AH_LEADING_ZERO/.agents/hooks.json"
+    git -C "$AH_LEADING_ZERO" add -- .agents/hooks.json
+    git -C "$AH_LEADING_ZERO" commit -qm "malformed numeric sibling"
+    AH_INVALID_BASE="$(git -C "$AH_LEADING_ZERO" rev-parse HEAD)"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_LEADING_ZERO" "$AH_MOD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "leading zero at head -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "leading zero at head -> dirty"
+
+    cp "$AH_MOD/.agents/hooks.json" "$AH_LEADING_ZERO/.agents/hooks.json"
+    git -C "$AH_LEADING_ZERO" add -- .agents/hooks.json
+    git -C "$AH_LEADING_ZERO" commit -qm "correct malformed numeric sibling"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_LEADING_ZERO" "$AH_INVALID_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "leading zero at base -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "leading zero at base -> dirty"
 
     rm -rf "$WORKDIR/ah-array"; cp -a "$AH_MOD" "$WORKDIR/ah-array"
     printf '[]\n' > "$WORKDIR/ah-array/.agents/hooks.json"

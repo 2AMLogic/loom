@@ -190,9 +190,11 @@ _resync_replay_agents_hooks() (
   (( N_FAILED == 0 ))
 )
 
-# Normalize one JSON object, rejecting empty inputs and streams of values.
+# jq accepts some malformed numbers (e.g. 01). Validate the whole document
+# with Perl's core JSON parser before letting jq normalize the original bytes.
 _resync_hooks_json_object() {
-  jq -cSe --slurp 'select(length == 1) | .[0] | objects' "$1"
+  perl -MJSON::PP -0777 -e 'decode_json(scalar <STDIN>)' <"$1" || return 1
+  jq -cSe 'objects' "$1"
 }
 
 # _resync_agents_hooks_wiring <release-tree> <pr-head-checkout> <diff-base-commit> <status>
@@ -532,6 +534,9 @@ the release's own `ensure_agents_hooks_json` in a scratch repository. It
 requires the head's `.loom/hooks/guard-agy-bridge.sh` to be a regular,
 non-symlink file matching the release bridge byte for byte, rejects symlinked
 registration paths, and requires each registration to be a single JSON object.
+The proof needs Perl's core `JSON::PP` module to validate the base, head, and
+replay before jq normalizes them. If validation cannot run, the file reads
+`OFF_SURFACE`.
 The replay must match the head's JSON (key order ignored, array order kept)
 and committed Git mode. The installer creates a non-executable registration
 and preserves the existing mode on update. For first-time additions, Git
