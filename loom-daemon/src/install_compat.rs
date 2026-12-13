@@ -116,10 +116,13 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// and verifies both lookups with the floor daemon before and after the
 /// move (#16935).
 ///
+/// The targeted Judge prompts require `forge second-review` for protected
+/// PRs (#17406). The floor is 0.20.132, the next release carrying that verb.
+///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.123";
+pub const REQUIRES_DAEMON: &str = "0.20.132";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
