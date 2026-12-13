@@ -13081,12 +13081,12 @@ function command_preserves_options(verb) {
 }
 # Bash resolves the dispatch name at the call site. A function may shadow an
 # external program or a builtin, including the command/builtin wrapper itself.
-function note_function_command(text,   id, syntax, words, word_end, count, arg, dispatch, verb) {
+function note_function_command(text,   id, syntax, words, count, arg, dispatch, verb) {
     if (group_function[sw_depth] == "" || text ~ /^([ \t]*|}[ \t]*)$/) return
     id = group_id[sw_depth]
     if (group_opaque[id]) return
     syntax = cwd_boundary_text(text)
-    if (sudo_stripped || syntax == "\n" || syntax ~ /[(){}]/ || !(count = write_option_words(text, words, word_end))) {
+    if (sudo_stripped || syntax == "\n" || syntax ~ /[(){}]/ || !(count = write_option_words(text, words))) {
         group_opaque[id] = 1
         return
     }
@@ -13186,8 +13186,8 @@ function stack_condition_succeeds(last,   scope, j, nextseg) {
 # Split the simple command into words for the option and directory builtins.
 # A redirect and its operand can appear between any two words, even without spaces.
 # The target scan still handles those redirects in the original segment.
-function write_option_words(text, words, word_end,   chars, size, pos, start, end, count, op) {
-    write_options_redirected = 0
+function write_option_words(text, words,   chars, size, pos, start, end, count, op, raw) {
+    write_options_redirected = write_dup_uncertain = 0
     size = split(text, chars, "")
     pos = 1
     while (pos <= size) {
@@ -13197,42 +13197,67 @@ function write_option_words(text, words, word_end,   chars, size, pos, start, en
         start = pos
         if (chars[pos] == "{" && match(substr(text, pos), /^\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/))
             start += RLENGTH - 1
-        op = 0
+        op = ""
         if (chars[start] ~ /[0-9<>&]/ && substr(text, start, 2) !~ /^[<>]\($/ &&
             match(substr(text, start), /^(&>>?|[0-9]*(<<<|<<-?|<>|<&|>&|>\||>>?|<))/))
-            op = start - pos + RLENGTH
-        start = pos + op
-        if (op) {
+            op = substr(text, pos, start - pos + RLENGTH)
+        start = pos + length(op)
+        if (op != "") {
             write_options_redirected = 1
             while (chars[start] == " " || chars[start] == "\t") start++
         }
         end = shell_word_end(chars, size, start, 1)
         if (end == start) return 0
-        if (!op) {
-            words[++count] = unmask_ws(substr(text, start, end - start))
-            word_end[count] = end
-        }
+        raw = unmask_ws(substr(text, start, end - start))
+        if (op == "") words[++count] = raw
+        else if (op ~ /[<>]&$/ && !write_dup_ok(op, raw)) write_dup_uncertain = 1
         pos = end
     }
     return count
 }
-# A directory followed by a guaranteed argument makes Bash reject
-# the push before changing either state. Expansion may elide a word, or make
-# the first word a flag or a stack index, so those cases need a fallback.
-function pushd_rejects_extra_operands(words, first, count,   path, value, arg) {
-    path = words[first]
-    value = cmdword_static(path)
-    if (CMDW_UNKNOWN && !(path ~ /^"\// && cmdword_quoted_scalar(path))) return 0
-    if (value ~ /^[-+]/ || path ~ /^~/) return 0
-    for (arg = first + 1; arg <= count; arg++) {
-        cmdword_static(words[arg])
-        if (!CMDW_UNKNOWN || cmdword_quoted_scalar(words[arg])) return 1
+# Parse options up to the directory or --. Bash uses the last rotation
+# index and suppresses the cwd change when -n was among the options.
+function pushd_form(words, arg, count,   value, nocd, rotation, endopts) {
+    pd_arg = ""
+    for (; arg <= count; arg++) {
+        value = cmdword_static(words[arg])
+        if (CMDW_UNKNOWN) {
+            # A quoted scalar with a known path prefix supplies one directory.
+            value = resolve_var_q(words[arg])
+            if (!cmdword_quoted_scalar(words[arg]) || value !~ /^[[:alnum:]_.\/]/)
+                return nocd ? "stack-unknown" : "other"
+        }
+        if (!endopts) {
+            if (value == "--") { endopts = 1; continue }
+            if (value == "-n") { nocd = 1; continue }
+            if (value ~ /^[-+][0-9]+$/) { rotation = value; continue }
+            if (value ~ /^[-+]./) return nocd ? "stack-unknown" : "other"
+        }
+        pd_arg = words[arg]
+        break
     }
-    return 0
+    if (rotation != "") {
+        if (rotation ~ /^\+0+$/) return "none"
+        return nocd ? "stack-unknown" : "other"
+    }
+    # No directory: plain pushd exchanges entries; pushd -n does nothing.
+    if (pd_arg == "") return nocd ? "none" : "other"
+    if (nocd) return "save"
+    # A dash operand can consult OLDPWD or be interpreted by cd itself.
+    if (value ~ /^-/) return "other"
+    if (arg == count) return "cd"
+    # An extra argument after a directory makes cd reject the push. An
+    # unquoted expansion can disappear entirely, leaving a valid push.
+    if (pd_arg ~ /^~/) return "other"
+    for (arg++; arg <= count; arg++) {
+        cmdword_static(words[arg])
+        if (!CMDW_UNKNOWN || cmdword_quoted_scalar(words[arg])) return "none"
+    }
+    return "other"
 }
 # Apply a function or option change. A directory-stack builtin is returned
 # to the cwd tracker with its operands from the same simple command.
-function record_write_command(word, text,   verb, changed, value, depth, scope, conditional, words, word_end, count, arg, binding, k, known, moves) {
+function record_write_command(word, text,   verb, changed, value, depth, scope, conditional, words, count, arg, binding, k, known, moves) {
     if (text == "") {
         verb = cmdword_static(word)
         if (verb !~ /^(pushd|popd|shopt|set|unset|readonly|declare|typeset|eval|source|\.|builtin|command)$/ &&
@@ -13245,7 +13270,7 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
     for (k = i; qsplit_nops == n - 1 && qsplit_redir[k] &&
         !contseg[k + 1] && !testseg[k] && gsegs[k] ~ /[<>]$/; k++)
         text = text qsplit_op[k] wsegs[k + 1]
-    count = write_option_words(text, words, word_end)
+    count = write_option_words(text, words)
     if (!count) return ""
     arg = 2
     verb = cmdword_static(words[1])
@@ -13282,38 +13307,14 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
         }
         return ""
     }
-    if (verb == "pushd") {
-        pd_arg = arg <= count ? words[arg] : ""
-        # Resolve a statically quoted option or stack index (`"-n"`, `"+0"`).
-        # A stack index is not a directory: +0 changes nothing, any other
-        # index rotates the stack, so cwd and stack become unknown.
-        if (pd_arg != "") {
-            value = cmdword_static(pd_arg)
-            if (!CMDW_UNKNOWN && value ~ /^[-+]/) {
-                if (value ~ /^\+0+$/) return ""
-                if (value ~ /^[-+][0-9]+$/) {
-                    pd_arg = ""
-                    pend_unknown = pd_poisoned = 1
-                    cwd_change = stack_change = i
-                    return ""
-                }
-                pd_arg = value
-            }
-        }
-        if (arg < count && pd_arg !~ /^-/) {
-            if (pushd_rejects_extra_operands(words, arg, count)) return ""
-            # No directory operand can be selected with certainty.
-            pd_arg = ""
-            pend_unknown = pd_poisoned = 1
-            cwd_change = i
-        }
-    }
     if (verb == "pushd" || verb == "popd") {
+        pd_form = verb == "pushd" ? pushd_form(words, arg, count) : popd_form(words, arg, count)
+        if (pd_form == "none") return ""
+        if (write_dup_uncertain) pd_form = "other"
         if ((control_condition[control_depth] && !stack_condition_succeeds(k)) || write_case_body[i] > segment_start + stripped + 1) {
             conditional_stack_end = k
             conditional_stack_entry = glued ? glued : i
         }
-        if (verb == "popd") pd_form = popd_form(unmask_ws(substr(text, word_end[arg - 1])))
         return verb
     }
     if (verb == "eval" || verb == "source" || verb == ".") record_function_binding("opaque")
@@ -13801,45 +13802,23 @@ function emit_escaped_write_verb(   base, cut, j, pos, last, chars, prefix_space
 # Bash accepts an fd number, a close (-), or a move (fd followed by an
 # unquoted -). Only stdout also accepts a filename with >&. A leading
 # unquoted - is a close token, so any suffix is not part of a filename.
-function popd_dup_ok(op, raw,   value) {
+function write_dup_ok(op, raw,   value) {
     if (raw ~ /^-/) return raw == "-"
     value = cmdword_static(raw)
     if (CMDW_UNKNOWN || value == "") return 0
     if (raw ~ /-$/) return value ~ /^[0-9]+-$/
     return value ~ /^([0-9]+|-)$/ || op ~ /^(0*1)?>&$/
 }
-# Classify popd after consuming its shell redirections (#16955). Read one
-# operator and operand at a time, so an adjacent redirect starts a new token
-# and a redirect target named -n is never a builtin option. Counts and
-# unrecognized words leave the stack and cwd unknown. Filesystem and fd
-# availability at execution time are outside this syntax check (#16979).
-function popd_form(rest,   op, raw, value, nocd, endopts) {
-    while (1) {
-        sub(/^[ \t]+/, "", rest)
-        if (rest == "") return nocd ? "nocd" : "cd"
-        op = ""
-        if (match(rest, /^(\{[A-Za-z_][A-Za-z0-9_]*\})?([0-9]*(<<<|<<-|<<|<>|>>|>\||[<>]&|[<>])|&>>?)/)) {
-            op = substr(rest, 1, RLENGTH)
-            rest = substr(rest, RLENGTH + 1)
-            sub(/^[ \t]+/, "", rest)
-        }
-        # One shell word made up of literal, escaped, or quoted pieces.
-        # Preserve quoting for cmdword_static; a metacharacter outside a
-        # word either starts the next redirect or leaves the form unknown.
-        if (rest ~ /^#/ || !match(rest, /^([^[:space:]\\\047"\140<>()&;|]|\\.|"([^"\\]|\\.)*"|\047[^\047]*\047)+/)) return "other"
-        raw = substr(rest, 1, RLENGTH)
-        rest = substr(rest, RLENGTH + 1)
-        if (op != "") {
-            sub(/^\{[A-Za-z_][A-Za-z0-9_]*\}/, "", op)
-            if (op ~ /[<>]&$/ && !popd_dup_ok(op, raw)) return "other"
-        } else {
-            value = cmdword_static(raw)
-            if (CMDW_UNKNOWN) return "other"
-            if (value == "--") endopts = 1
-            else if (value == "-n") { if (!endopts) nocd = 1 }
-            else return "other"
-        }
+# write_option_words already consumed each redirect and its operand (#16955).
+function popd_form(words, arg, count,   value, nocd, endopts) {
+    for (; arg <= count; arg++) {
+        value = cmdword_static(words[arg])
+        if (CMDW_UNKNOWN) return "other"
+        if (value == "--") endopts = 1
+        else if (value == "-n") { if (!endopts) nocd = 1 }
+        else return "other"
     }
+    return nocd ? "nocd" : "cd"
 }
 # sw_is_intro(w) -- a word after which bash expects a command, so that a `(`
 # directly after it opens a subshell (#17077). `{` and `!` count only as whole
@@ -14258,35 +14237,45 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             stack_builtin = ""
             if (!contseg[i] && !testseg[i] && !sudo_stripped && (command_word != "" || declaration != ""))
                 stack_builtin = record_write_command(command_word, declaration)
-            # Record possible mutations even if a pop sees an empty stack
-            # at definition time. The caller supplies the stack at runtime.
-            if (stack_builtin != "") stack_change = i
-            # A statically resolved popd can restore the saved cwd (#12082,
-            # #16942, #16962). popd_form() determines whether it changes
-            # directory or only edits the stack (#16955).
+            if (stack_builtin != "" || cdk == "cd") emit_redirs(redirect_cwd)
+            if (stack_builtin != "") {
+                # Record possible mutations even in a function definition:
+                # its caller supplies the directory stack at runtime.
+                stack_change = i
+                if (pd_form == "other" || pd_form == "stack-unknown") {
+                    pd_poisoned = 1
+                    if (pd_form == "other") { pend_unknown = 1; cwd_change = i }
+                    continue
+                }
+            }
             if (stack_builtin == "popd") {
-                emit_redirs(redirect_cwd)
                 if (pd_form != "nocd") cwd_change = i
                 if (pd_form == "nocd") {
                     # `popd -n` never changes directory, so the cwd tracked
                     # (or re-established by an absolute cd) stays valid even
                     # when the stack is no longer trusted.
                     if (!pd_poisoned && pd_top) pd_top = pd_prev[pd_top]
-                } else if (pd_form == "other") {
-                    # A counted popd may have removed ANY stack entry, so the
-                    # tracked stack is as unknown as the cwd: a later bare
-                    # popd of this command can return anywhere. The cwd is
-                    # unknown from the next segment on, and the stack is not
-                    # trusted again for the rest of the command.
-                    pd_poisoned = 1
-                    pend_unknown = 1
                 } else if (pd_poisoned) {
                     pend_unknown = 1
                 } else if (pd_top) {
-                    curcwd = entry_cwd[pd_top]
+                    curcwd = pd_saved[pd_top]
                     pd_top = pd_prev[pd_top]
                 }
                 continue
+            }
+            if (stack_builtin == "pushd") {
+                # Immutable entries let a parent recover its stack after a
+                # child pops and pushes. A normal push saves the incoming cwd.
+                pd_prev[i] = pd_top
+                pd_top = i
+                if (pd_form == "save") {
+                    # -n saves its operand for popd. A relative entry depends
+                    # on the cwd at pop time; keep just that entry unknown.
+                    pd_saved[i] = cmdword_static(pd_arg) ~ /^\// ? pd_arg : UNK
+                    continue
+                }
+                pd_saved[i] = curcwd
+                cdtok = pd_arg
             }
             # COMMAND-WORD RECOGNITION (repo#600): the shared static recognizer
             # replaces the old literal `toks[1] == "cd"` test. A statically
@@ -14297,16 +14286,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # record_write_command(). An unprovable command word sets
             # pend_unknown for later segments. This segment opens its
             # redirections in its incoming cwd.
-            if (cdk == "cd" || (stack_builtin == "pushd" && pd_arg != "" && pd_arg !~ /^-/)) {
+            if (cdk == "cd" || stack_builtin == "pushd") {
                 cwd_change = i
-                emit_redirs(redirect_cwd)   # this command redirections open in the incoming cwd (repo#600 review)
-                if (stack_builtin == "pushd") {
-                    # At most one push per segment. Immutable entries let a
-                    # parent recover its stack even if a child pops and pushes.
-                    pd_prev[i] = pd_top
-                    pd_top = i
-                    cdtok = pd_arg
-                }
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
                     # ITSELF (#7294, mirrors parse_force_ops'"'"' identical

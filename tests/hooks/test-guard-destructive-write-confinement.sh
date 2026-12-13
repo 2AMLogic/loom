@@ -3997,6 +3997,32 @@ assert_allow "write-confinement (#16995): command pushd +0 leaves the cwd" \
 assert_allow "write-confinement (#16995): command pushd \"-n\" D leaves the cwd" \
     "command pushd \"-n\" /tmp >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
 
+# Observe the saved entry as well as the cwd immediately after the push.
+assert_allow "write-confinement (#16995): popd enters the directory saved by a stack-only push" \
+    "command pushd '-n' \"$WT_LINKED_DIR/src\"; popd; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): discarding a stack-only push preserves the earlier entry" \
+    "pushd \"$WT_REPO_LINKED\"; pushd -n defaults; popd -n; popd; mkdir -p ." "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a later rotation index supersedes the initial zero" \
+    'pushd src; command pushd "+0" +1; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a final zero index leaves the directory in place" \
+    'pushd src; command pushd +1 "+0"; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a stack-only rotation preserves the working directory" \
+    'pushd src; command pushd +0 -n +1; mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): popd after a stack-only rotation uses the uncertain stack" \
+    'pushd src; command pushd +0 -n +1; popd; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): pushd accepts a directory after its option terminator" \
+    "builtin pushd -- \"$WT_LINKED_DIR/src\"; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): a known relative directory in a quoted variable is tracked" \
+    'dir=src; command pushd "$dir"; mkdir -p .' "$WT_LINKED_DIR"
+
+# A braced descriptor must end where the redirection operator begins.
+assert_allow "write-confinement (#16995): a named input descriptor leaves popd with no operands" \
+    "pushd \"$WT_REPO_LINKED\"; command popd {logfd}</dev/null; mkdir -p ." "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a digit after the brace leaves a literal popd operand" \
+    'pushd src; command popd {logfd}2</dev/null; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a named descriptor needs a valid duplication operand" \
+    'pushd src; command popd {logfd}>&/dev/null; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+
 rm -rf "$_C16955_OUT"
 # --- #17077: a subshell `(` that does not START its segment is pushed too ---
 # qsplit() cuts a command on `;`, `&`, `|` and newlines only, so bash opens a
