@@ -644,19 +644,68 @@ fn last_reply_line(text: &str) -> Option<&str> {
     text.trim_end().lines().next_back().map(str::trim)
 }
 
-fn captured_codex_reply<'a>(id: &str, section: &'a str, suffix: &'a str) -> Option<&'a str> {
+/// Claude's JSON mode emits one result object, or (with --verbose) one
+/// array of events ending in that result. Decode the whole document so
+/// whitespace inside it and supervisor diagnostics after it are harmless.
+fn claude_json_reply(mut output: &str) -> Option<Cow<'_, str>> {
+    // A retry starts a new invocation even when it produces no document.
+    if let Some((_, retry)) = output.rsplit_once("\n# LOOM_CLI_START runtime=") {
+        output = retry.split_once('\n')?.1;
+    }
+    loop {
+        output = output.trim_start();
+        if output.starts_with('{')
+            || output
+                .strip_prefix('[')
+                .is_some_and(|rest| rest.trim_start().starts_with(['{', ']']))
+        {
+            break;
+        }
+        output = output.split_once('\n')?.1;
+    }
+    let document = serde_json::Deserializer::from_str(output)
+        .into_iter::<serde_json::Value>()
+        .next()?
+        .ok()?;
+    let result = match document.as_array() {
+        Some(events) => events.last()?,
+        None => &document,
+    };
+    if result["type"] != "result" {
+        return None;
+    }
+    match reply_event(result, Some("claude")) {
+        ReplyEvent::Text(text) => Some(Cow::Owned(last_reply_line(text)?.to_owned())),
+        _ => None,
+    }
+}
+
+fn captured_stdout_reply<'a>(
+    runtime: &str,
+    id: &str,
+    section: &'a str,
+    suffix: &'a str,
+) -> Option<&'a str> {
     // The adapter names this capture before any command can print another
     // dispatch's header. Look for the matching pair after that announcement,
     // even across apparent headers. A copied opening fence cannot close it.
-    let begin = format!("\n# LOOM_CODEX_STDOUT_BEGIN {id}\n");
-    let end = format!("\n# LOOM_CODEX_STDOUT_END {id}\n");
+    let prefix = match runtime {
+        "codex" => "# LOOM_CODEX_STDOUT",
+        "claude" => "# LOOM_CLAUDE_STDOUT",
+        _ => return None,
+    };
+    let begin = format!("\n{prefix}_BEGIN {id}\n");
+    let end = format!("\n{prefix}_END {id}\n");
     if let Some((_, after_begin)) = suffix.split_once(&begin) {
         return last_reply_line(after_begin.split_once(&end)?.0);
     }
 
     // The old pair used identical fences. Keep that read within the section
     // so a later dispatch cannot repeat an old, incomplete opening fence.
-    let legacy = format!("\n# LOOM_CODEX_STDOUT {id}\n");
+    if runtime != "codex" {
+        return None;
+    }
+    let legacy = format!("\n{prefix} {id}\n");
     let (_, after_begin) = section.split_once(&legacy)?;
     last_reply_line(after_begin.split_once(&legacy)?.0)
 }
@@ -674,13 +723,19 @@ fn champion_reply<'a>(section: &'a str, suffix: &'a str) -> Option<Cow<'a, str>>
         let mut fields = launch.split_whitespace();
         let runtime = fields.next()?;
         let format = match (runtime, fields.next()) {
-            ("codex", Some(field)) if field.starts_with("stdout_capture=") => {
+            ("claude", Some("output_format=json")) => return claude_json_reply(rest),
+            ("codex" | "claude", Some(field)) if field.starts_with("stdout_capture=") => {
                 let id = field.strip_prefix("stdout_capture=")?;
                 if id.is_empty() {
                     return None;
                 }
-                return captured_codex_reply(id, rest, &suffix[section.len() - rest.len()..])
-                    .map(Cow::Borrowed);
+                return captured_stdout_reply(
+                    runtime,
+                    id,
+                    rest,
+                    &suffix[section.len() - rest.len()..],
+                )
+                .map(Cow::Borrowed);
             }
             (_, Some("output_format=text")) => ReplyFormat::Text {
                 codex_transcript: runtime == "codex",

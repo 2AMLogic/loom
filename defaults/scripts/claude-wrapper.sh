@@ -48,6 +48,47 @@
 
 set -euo pipefail
 
+# The retry monitor reads both streams live, but only stdout is the
+# print-mode reply. Publish its last line after a successful CLI exit.
+_reply_id="${LOOM_CLAUDE_REPLY_ID:-}"
+unset LOOM_CLAUDE_REPLY_ID
+_reply_file=""
+tee_claude_reply() {
+    # A full capture volume must not turn a partial reply into a verdict.
+    tee "${_reply_file:-/dev/null}" || { [[ -z "$_reply_file" ]] || rm -f "$_reply_file"; }
+}
+run_claude_with_reply() {
+    local monitor="$1" rc=0
+    shift
+    _reply_file=$(mktemp) || _reply_file=""
+    if [[ -n "$monitor" ]]; then
+        # stderr goes straight to the monitor's pipe. The inner tee copies
+        # stdout to that same pipe, so the outer tee waits for both streams.
+        claude "$@" 2>&1 > >(tee_claude_reply) | tee "$monitor"
+        rc=${PIPESTATUS[0]}
+    else
+        claude "$@" | tee_claude_reply
+        rc=${PIPESTATUS[0]}
+    fi
+    if [[ "$rc" == 0 && -f "$_reply_file" ]]; then
+        awk -v id="$_reply_id" '
+            /[^[:space:]]/ { last=$0 }
+            END { printf "\n# LOOM_CLAUDE_STDOUT_BEGIN %s\n%s\n# LOOM_CLAUDE_STDOUT_END %s\n", id, last, id }
+        ' "$_reply_file" >&2
+    fi
+    [[ -z "$_reply_file" ]] || rm -f "$_reply_file"
+    _reply_file=""
+    return "$rc"
+}
+
+# Direct launches need only the stdout capture, without preflight or retries.
+if [[ "${1:-}" == --loom-capture-reply && -n "$_reply_id" ]]; then
+    shift
+    trap '[[ -z "$_reply_file" ]] || rm -f "$_reply_file"' EXIT
+    run_claude_with_reply "" "$@" || exit $?
+    exit 0
+fi
+
 # Self-reap the wrapper's own process GROUP at exit (Issue #6192): this is the
 # primary daemon-dispatch path (dispatch.rs appends `--use-wrapper` by
 # default), and unlike `spawn-claude.sh`'s plain `exec claude`, this script
@@ -345,6 +386,7 @@ clear_retry_state() {
 # window in between, so putting it first would delay the state cleanup by
 # seconds on every single wrapper exit.
 _wrapper_exit_cleanup() {
+    [[ -z "$_reply_file" ]] || rm -f "$_reply_file"
     clear_retry_state
     if declare -F loom_reap_own_process_group >/dev/null 2>&1; then
         loom_reap_own_process_group "claude-wrapper"
@@ -2649,11 +2691,15 @@ run_with_retry() {
         # distinguish wrapper pre-flight output from actual Claude CLI output.
         # The "# " prefix means it is also filtered as a header line.
         echo "# CLAUDE_CLI_START" >&2
-        case "${LOOM_CLAUDE_OUTPUT_FORMAT:-}" in
-            text|json|stream-json|unknown)
-                echo "# LOOM_CLI_START runtime=claude output_format=$LOOM_CLAUDE_OUTPUT_FORMAT" >&2 ;;
-            *) echo "# LOOM_CLI_START runtime=claude" >&2 ;;
-        esac
+        if [[ -n "$_reply_id" ]]; then
+            echo "# LOOM_CLI_START runtime=claude stdout_capture=$_reply_id" >&2
+        else
+            case "${LOOM_CLAUDE_OUTPUT_FORMAT:-}" in
+                text|json|stream-json|unknown)
+                    echo "# LOOM_CLI_START runtime=claude output_format=$LOOM_CLAUDE_OUTPUT_FORMAT" >&2 ;;
+                *) echo "# LOOM_CLI_START runtime=claude" >&2 ;;
+            esac
+        fi
         set +e  # Temporarily disable errexit to capture exit code
         unset CLAUDECODE  # Prevent nested session guard from blocking subprocess
         # Export per-agent config dir if set (for session isolation)
@@ -2702,7 +2748,10 @@ run_with_retry() {
         _FLUSH_PRE_LOG_LINES="${_pre_log_lines}"
         trap _flush_output_on_signal SIGHUP SIGTERM
 
-        if [ -t 0 ]; then
+        if [[ -n "$_reply_id" ]]; then
+            run_claude_with_reply "${temp_output}" "$@"
+            exit_code=$?
+        elif [ -t 0 ]; then
             # No prompt, TTY available - use script to preserve interactive mode
             _run_via_script "${temp_output}" claude "$@"
             exit_code=$?

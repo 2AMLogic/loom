@@ -1480,12 +1480,14 @@ export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS
 # Env vars set before `exec` are inherited by the replacing process image, and
 # the harness passes its own environment down to hook subprocesses.
 _loom_print_mode=false
+_reply_role=""
 for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
     case "$_arg" in
         -p | --print | --print=* | --prompt | --prompt=*) _loom_print_mode=true; break ;;
     esac
 done
 if [[ "$_loom_print_mode" == "true" ]]; then
+    _reply_role="${LOOM_ROLE:-}"
     export LOOM_HEADLESS_SESSION=1
 
     # --- Headless prompt-cache TTL & static system prompt (issue #17085) ---
@@ -1536,6 +1538,7 @@ if [[ "$_loom_print_mode" == "true" ]]; then
             esac
         done
         _prof_role="$(loom_extract_prompt_role "$_prof_prompt")"
+        _reply_role="${_prof_role:-$_reply_role}"
         _prof_req="$(loom_read_configured_prompt_profile "${WORKSPACE:-$(pwd)}" "$_prof_role")"
         _prof_eff="$(loom_resolve_effective_prompt_profile "$_prof_req" "claude" "$_prof_model" "$_prof_prompt")"
         if [[ "$_prof_eff" == "slim-tools" || "$_prof_eff" == "minimal" || "$_prof_eff" == "freehand" ]]; then
@@ -2002,6 +2005,12 @@ case "$_output_format" in
     text|json|stream-json) ;;
     *) _output_format=unknown ;;
 esac
+unset LOOM_CLAUDE_REPLY_ID
+if [[ "$_reply_role" == champion && "$_output_format" == text ]]; then
+    # One id per launch, including all its wrapper retries. Only a successful
+    # CLI attempt writes the matching record.
+    export LOOM_CLAUDE_REPLY_ID="$$-$RANDOM-$RANDOM-$RANDOM"
+fi
 if [[ "$USE_WRAPPER" == "true" ]]; then
     _wrapper="${WORKSPACE}/.loom/scripts/claude-wrapper.sh"
     if [[ ! -x "$_wrapper" ]]; then
@@ -2018,6 +2027,11 @@ if ! command -v claude >/dev/null 2>&1; then
     log_error "Install Claude Code or pass --use-wrapper to invoke claude-wrapper.sh."
     exit 127
 fi
-echo "# LOOM_CLI_START runtime=claude output_format=$_output_format" >&2
 unset LOOM_CLAUDE_SESSION_ID # #10830: pinned via --session-id above; must not reach nested spawns
+if [[ -n "${LOOM_CLAUDE_REPLY_ID:-}" ]]; then
+    echo "# LOOM_CLI_START runtime=claude stdout_capture=$LOOM_CLAUDE_REPLY_ID" >&2
+    exec ${SLEEP_INHIBIT_WRAP[@]+"${SLEEP_INHIBIT_WRAP[@]}"} ${CPU_QUOTA_WRAP[@]+"${CPU_QUOTA_WRAP[@]}"} ${SANDBOX_WRAP[@]+"${SANDBOX_WRAP[@]}"} \
+        "${_script_dir}/claude-wrapper.sh" --loom-capture-reply "${PASSTHROUGH_ARGS[@]}"
+fi
+echo "# LOOM_CLI_START runtime=claude output_format=$_output_format" >&2
 exec ${SLEEP_INHIBIT_WRAP[@]+"${SLEEP_INHIBIT_WRAP[@]}"} ${CPU_QUOTA_WRAP[@]+"${CPU_QUOTA_WRAP[@]}"} ${SANDBOX_WRAP[@]+"${SANDBOX_WRAP[@]}"} claude "${PASSTHROUGH_ARGS[@]}"

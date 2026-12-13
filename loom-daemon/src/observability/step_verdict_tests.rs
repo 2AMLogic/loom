@@ -2088,9 +2088,17 @@ fn claude_output_mode_and_journal_drain_preserve_champion_reply_provenance() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("step.log");
     let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults/scripts/spawn-claude.sh");
+    let scripts = dir.path().join(".loom/scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    std::os::unix::fs::symlink(
+        adapter.with_file_name("claude-wrapper.sh"),
+        scripts.join("claude-wrapper.sh"),
+    )
+    .unwrap();
+    crate::exec_test_support::write_executable(&dir.path().join("curl"), "#!/bin/sh\nexit 0\n");
     crate::exec_test_support::write_executable(
         &dir.path().join("claude"),
-        "#!/bin/sh\nprintf '%s\\n' \"$REPLY\"\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$REPLY\"\nprintf '%s\\n' 'CLI diagnostic' >&2\nexit \"${CLI_STATUS:-0}\"\n",
     );
     let held = format!("CHAMPION-STEP mode=pr item={ITEM} outcome=held head={HEAD}");
     let claude_result = |text: &str| {
@@ -2098,6 +2106,19 @@ fn claude_output_mode_and_journal_drain_preserve_champion_reply_provenance() {
             .to_string()
     };
     let quote = format!("CI is pending. A previous run reported:\n{}", codex_agent_message(&held));
+    let with_header = format!(
+        "I checked the previous dispatch:\n{}\nCurrent result:\n{held}",
+        champion_dispatch_header("previous", ITEM)
+    );
+    let verbose = |result: serde_json::Value| {
+        serde_json::json!([
+            {"type": "system", "subtype": "init"},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": held}]}},
+            result,
+        ])
+    };
+    let success =
+        serde_json::json!({"type": "result", "subtype": "success", "result": with_header});
     let release = journal(vec![JournalEntry::Released {
         at: t(3),
         number: ITEM,
@@ -2108,17 +2129,52 @@ fn claude_output_mode_and_journal_drain_preserve_champion_reply_provenance() {
     let ended = champion_test_step(&log, SWEEP, ITEM);
     let post = step_end::post_state(ended.role, &["loom:pr".into()], false);
 
-    for (mode, reply, relay_failed, expect_hold) in [
-        ("default", quote.clone(), false, false),
-        ("text", quote.clone(), false, false),
-        ("json", claude_result(&quote), false, false),
-        ("text", format!("Previous Claude run:\n{}", claude_result(&held)), false, false),
-        ("text", held.clone(), true, true),
-        ("json", claude_result(&held), false, true),
-        ("json", claude_result(&held), true, true),
+    let default = &[][..];
+    let text = &["--output-format", "text"][..];
+    let wrapped = &["--use-wrapper", "--output-format", "text"][..];
+    let json = &["--output-format", "json"][..];
+    let verbose_json = &["--output-format", "json", "--verbose"][..];
+    for (args, reply, exit_code, relay_failed, expect_hold) in [
+        (default, quote.clone(), 0, false, false),
+        (text, quote.clone(), 0, false, false),
+        (json, claude_result(&quote), 0, false, false),
+        (text, format!("Previous Claude run:\n{}", claude_result(&held)), 0, false, false),
+        (text, held.clone(), 0, true, true),
+        (default, with_header.clone(), 0, false, true),
+        (text, with_header.clone(), 0, true, true),
+        (wrapped, with_header, 0, false, true),
+        (wrapped, quote.clone(), 0, false, false),
+        (text, held.clone(), 23, false, false),
+        (text, String::new(), 0, false, false),
+        (verbose_json, verbose(success.clone()).to_string(), 0, false, true),
         (
-            "stream-json",
+            verbose_json,
+            serde_json::to_string_pretty(&verbose(success)).unwrap(),
+            0,
+            true,
+            true,
+        ),
+        (
+            verbose_json,
+            verbose(serde_json::json!({"type":"result","is_error":true})).to_string(),
+            0,
+            false,
+            false,
+        ),
+        (
+            verbose_json,
+            verbose(serde_json::json!({"type":"result","subtype":"success","result":quote}))
+                .to_string(),
+            0,
+            false,
+            false,
+        ),
+        (json, claude_result(&held), 0, false, true),
+        (json, claude_result(&held), 0, true, true),
+        (
+            &["--output-format", "stream-json", "--verbose"][..],
             format!("{}\n{}", claude_result(&held), codex_agent_message("foreign event")),
+            0,
             true,
             true,
         ),
@@ -2126,12 +2182,10 @@ fn claude_output_mode_and_journal_drain_preserve_champion_reply_provenance() {
         let mut sink = fs::File::create(&log).unwrap();
         sink.write_all(champion_dispatch_header(SWEEP, ITEM).as_bytes())
             .unwrap();
-        let mut command = Command::new("bash");
-        command.arg(&adapter).args(["-p", "/loom:champion --pr 7"]);
-        if mode != "default" {
-            command.args(["--output-format", mode]);
-        }
-        let exit = command
+        let exit = Command::new("bash")
+            .arg(&adapter)
+            .args(["-p", "/loom:champion --pr 7"])
+            .args(args)
             .current_dir(dir.path())
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
@@ -2141,11 +2195,13 @@ fn claude_output_mode_and_journal_drain_preserve_champion_reply_provenance() {
             .env("LOOM_SPAWN_NO_EXPORT", "1")
             .env("LOOM_SWEEP_NICE", "0")
             .env("REPLY", reply)
+            .env("CLI_STATUS", exit_code.to_string())
+            .env("LOOM_SHEPHERD_TASK_ID", "test")
             .stdout(sink.try_clone().unwrap())
             .stderr(sink.try_clone().unwrap())
             .status()
             .unwrap();
-        assert!(exit.success(), "{}", fs::read_to_string(&log).unwrap());
+        assert_eq!(exit.code(), Some(exit_code), "{}", fs::read_to_string(&log).unwrap());
         if relay_failed {
             // The host supervisor reports a failed drain on stderr after
             // the session's stdout has finished, without changing its exit.
@@ -2157,26 +2213,35 @@ fn claude_output_mode_and_journal_drain_preserve_champion_reply_provenance() {
             .unwrap();
         }
 
-        let (span, row) = champion_span_and_verdict(
+        // A genuine subsequent dispatch is present even when the first
+        // launch failed before it could publish a reply.
+        writeln!(
+            sink,
+            "{}# LOOM_CLI_START runtime=claude output_format=text\n{held}",
+            champion_dispatch_header("later", ITEM)
+        )
+        .unwrap();
+        let (span, row) = champion_span_and_verdict_at_exit(
             &log,
             SWEEP,
             ITEM,
             "claude",
+            exit_code,
             Some(if expect_hold { &no_writes } else { &release }),
         );
         let line = step_end::outcome_line(&ended);
         let run = step_end::run_of(&ended, line.as_ref(), Some(post));
         let effect = effect_of(ended.role, &run.outcome, ended.ran_for, &Default::default());
         if expect_hold {
-            assert_eq!(span["loom.step.outcome.reason"], "held", "{mode}");
-            assert_eq!(class_reason(&row), ("noop", "held"), "{mode}");
-            assert_eq!(run.outcome.evaluated_head.as_deref(), Some(HEAD), "{mode}");
-            assert_eq!(effect, Effect::ForgeLadder, "{mode}");
+            assert_eq!(span["loom.step.outcome.reason"], "held", "{args:?}");
+            assert_eq!(class_reason(&row), ("noop", "held"), "{args:?}");
+            assert_eq!(run.outcome.evaluated_head.as_deref(), Some(HEAD), "{args:?}");
+            assert_eq!(effect, Effect::ForgeLadder, "{args:?}");
         } else {
-            assert_eq!(span["loom.step.outcome.class"], "none", "{mode}");
-            assert_eq!(class_reason(&row), ("noop", "ci_pending"), "{mode}");
-            assert_eq!(line, None, "{mode}");
-            assert_eq!(effect, Effect::FastFailWindow, "{mode}");
+            assert_eq!(span["loom.step.outcome.class"], "none", "{args:?}");
+            assert_eq!(class_reason(&row), ("noop", "ci_pending"), "{args:?}");
+            assert_eq!(line, None, "{args:?}");
+            assert_eq!(effect, Effect::FastFailWindow, "{args:?}");
         }
     }
 }

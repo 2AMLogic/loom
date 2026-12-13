@@ -3339,7 +3339,11 @@ The span close, `pass.verdict`, and local ledger settlement use the same
 terminal reply reader (#17410). The launcher identifies the runtime and
 output format. Structured launches decode replies from their runtime's
 events, and text launches read the last line of the reply as text. Older
-logs without a format marker use the legacy reader. Plain Codex launches
+logs without a format marker use the legacy reader. In Claude JSON mode,
+the reply comes from the result object or the final result in a verbose
+event array. Plain Claude Champion launches bind the last stdout line of
+a successful attempt to the launch ID. A dispatch header quoted in the
+reply cannot cut off that line. Plain Codex launches
 tag the stdout capture with an ID announced before the CLI starts, so the
 reader can find the reply even if command output repeats a dispatch header.
 Empty or incomplete captures supply no status line. Launcher diagnostics,
