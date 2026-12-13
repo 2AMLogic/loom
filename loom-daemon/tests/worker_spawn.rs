@@ -1479,6 +1479,10 @@ fn profile_check_reports_the_effective_model_and_its_source_tier() {
 fn replay_qualification_refuses_before_launch_for_either_role() {
     use std::os::unix::fs::PermissionsExt;
     let stage = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    // The supervisor supplies a clean environment, including PATH. Keep the
+    // suite's live-forge guard in that environment and check it stayed cold.
+    live_gh_guard::write_stub(stage.path()).unwrap();
+    let gh_calls = stage.path().join("gh-calls");
     let cli = stage.path().join("codex");
     std::fs::write(&cli, "#!/bin/sh\ntouch \"$HOME/cli-ran\"\n").unwrap();
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1499,6 +1503,7 @@ fn replay_qualification_refuses_before_launch_for_either_role() {
         let out = Command::new(&selector)
             .env_clear()
             .env("PATH", &path)
+            .env(live_gh_guard::LOG_ENV, &gh_calls)
             .env("HOME", stage.path())
             .env("LOOM_DAEMON_SELF_BIN", env!("CARGO_BIN_EXE_loom-daemon"))
             .env("LOOM_RUNTIME", "codex")
@@ -1515,5 +1520,6 @@ fn replay_qualification_refuses_before_launch_for_either_role() {
         assert!(!stderr.contains("unknown-fixture-mode"));
         assert!(out.stdout.is_empty());
         assert!(!stage.path().join("cli-ran").exists());
+        assert!(!gh_calls.exists());
     }
 }
