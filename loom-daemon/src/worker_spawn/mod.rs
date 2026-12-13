@@ -27,6 +27,7 @@ mod profile_check;
 pub(crate) mod profiles;
 pub(crate) mod prompt;
 pub(crate) mod rejection;
+mod replay;
 pub mod sccache_server;
 
 pub use profile_check::{cli as profile_cli, WorkerArgs as WorkerCommand};
@@ -870,6 +871,11 @@ pub fn run(args: WorkerArgs) -> Result<(), LaunchError> {
         observability::lifecycle,
         telemetry::trace::{SpanName, SpanStatus},
     };
+    // Inspect explicitly opted-in replay jobs before workspace config, runtime
+    // fallback, or account selection. Qualification always stops before exec.
+    if let Some(mode) = std::env::var_os("LOOM_2AM_REPLAY") {
+        return Err(replay::qualify(&mode, &args));
+    }
     let root = workspace(args.scripts_dir.as_deref())?;
     let role = nonempty_env("LOOM_ROLE").or_else(|| {
         Options::parse(&args.args).ok().and_then(|o| {
