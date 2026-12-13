@@ -4463,6 +4463,7 @@ cat > \"\$OUT\"
 # #16923: assignments retained by the calling shell. Keep the target constant
 # so each pair differs only in how (or whether) OUT reaches the write.
 _write16923='printf ready > "$OUT/build.log"'
+_unresolved16923="write target '[$]OUT/build[.]log' is an unexpanded shell variable"
 for _decl16923 in 'export OUT' 'readonly OUT' 'builtin export -- OUT' 'declare -x OUT'; do
     assert_allow_in_worktree "write-confinement (#16923): $_decl16923 retains its named prefix" \
         "OUT=/tmp $_decl16923; $_write16923" "$WT_LINKED_DIR"
@@ -4493,6 +4494,18 @@ $_write16923" "$WT_LINKED_DIR"
 done
 assert_deny_in_worktree "write-confinement (#16923): a conditional lastpipe setting cannot establish a binding" \
     "false && shopt -s lastpipe; : | OUT=/tmp; $_write16923" "$WT_LINKED_DIR"
+for _stage16923 in 'OUT=other' 'export OUT=other 2>&1' '{ OUT=other; :; }'; do
+    assert_deny_reason_matches "write-confinement (#16923): an uncertain final stage can change a known binding ($_stage16923)" \
+        "OUT=src; test -d src && shopt -s lastpipe; : | $_stage16923; $_write16923" \
+        "$_unresolved16923" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#16923): an uncertain final stage preserves an agreeing binding" \
+    "OUT=src; test -d src && shopt -s lastpipe; : | OUT=src; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): an uncertain final stage leaves independent bindings intact" \
+    "OUT=src; test -d src && shopt -s lastpipe; : | OTHER=report; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a background pipeline cannot change its caller even with uncertain lastpipe" \
+    "OUT=src; test -d src && shopt -s lastpipe; : | OUT=other &
+$_write16923" "$WT_LINKED_DIR"
 assert_allow_in_worktree "write-confinement (#16923): stdin duplication retains an assignment" \
     "OUT=/tmp 0<&0; $_write16923" "$WT_LINKED_DIR"
 assert_allow_in_worktree "write-confinement (#16923): assignments on either side of a descriptor duplication persist" \
@@ -4508,7 +4521,6 @@ $_write16923" "$WT_LINKED_DIR"
 done
 # A function call supplies no literal to the caller. Attribute changes can
 # also make the spelling in a definition differ from the stored value.
-_unresolved16923="write target '[$]OUT/build[.]log' is an unexpanded shell variable"
 assert_deny_reason_matches "write-confinement (#16923): a function assignment cannot establish the caller path" \
     "prepare() { OUT=report; }; prepare; $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16923): an uppercase variable assigned in a function stays unresolved" \
@@ -4562,6 +4574,52 @@ INNER
 $_write16923
 OUTER
 $_write16923" "$WT_LINKED_DIR"
+# These writes name different leaves so the diagnostic identifies the scope
+# that owned the binding. All literal destinations are fixture directories.
+assert_deny_reason_matches "write-confinement (#16923): a child prefix shadows an enclosing subshell binding" \
+    "OUT=src
+(
+OUT=report
+OUT=\$MODE bash <<'END'
+printf ready > \"\$OUT/child.log\"
+END
+printf ready > \"\$OUT/subshell.log\"
+)
+printf ready > \"\$OUT/parent.log\"" \
+    "write target '[$]OUT/child[.]log' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a quoted child and its subshell keep independent bindings" \
+    "OUT=src
+(
+OUT=report
+OUT=src bash <<'END'
+( OUT=report; printf ready > \"\$OUT/nested.log\" )
+printf ready > \"\$OUT/child.log\"
+END
+printf ready > \"\$OUT/subshell.log\"
+)
+printf ready > \"\$OUT/parent.log\"" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): a literal child prefix expires at the delimiter inside a subshell" \
+    "OUT=src
+(
+OUT=\$MODE
+OUT=report bash <<'END'
+printf ready > \"\$OUT/child.log\"
+END
+printf ready > \"\$OUT/subshell.log\"
+)
+printf ready > \"\$OUT/parent.log\"" \
+    "write target '[$]OUT/subshell[.]log' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): leaving the enclosing subshell restores the original binding" \
+    "OUT=\$MODE
+(
+OUT=src
+OUT=report bash <<'END'
+printf ready > \"\$OUT/child.log\"
+END
+printf ready > \"\$OUT/subshell.log\"
+)
+printf ready > \"\$OUT/parent.log\"" \
+    "write target '[$]OUT/parent[.]log' is an unexpanded shell variable" "$WT_LINKED_DIR"
 assert_deny_in_worktree "write-confinement (#16923): a child's new variable is unresolved in the parent" \
     "MODE=build bash <<'OUTER'
 OUT=/tmp bash <<'INNER'
@@ -4782,6 +4840,12 @@ assert_allow_in_worktree "write-confinement (#16923): a background child's attri
 declare -u OUT &
 wait
 $_write16923" "$WT_LINKED_DIR"
+for _child16923 in '( declare -u OUT )' 'declare -u OUT | cat' 'declare -u OUT &'; do
+    assert_allow_in_worktree "write-confinement (#16923): a child declaration can precede the first parent binding ($_child16923)" \
+        "$_child16923
+OUT=src
+$_write16923" "$WT_LINKED_DIR"
+done
 assert_allow_in_worktree "write-confinement (#16923): an assignment-only command with an array sees its scalar in its own redirection" \
     'OUT=src args=(one two) > "$OUT/array.log"' "$WT_LINKED_DIR"
 assert_allow_in_worktree "write-confinement (#16923): a guarded assignment-only command sees its scalar in its own redirection" \

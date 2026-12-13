@@ -3472,68 +3472,44 @@ function cmd_is_prefix(b) {
 # `DOCS_WT="..."; git -C "$DOCS_WT" reset --hard HEAD` shape) previously left
 # `cpath`/`cdarg` as the literal unexpanded `$VAR` token, so the #5775
 # managed-worktree detached-HEAD reset-recovery allowlist could never resolve
-# an absolute cwd to check and always fell through to asking. Callers that
-# include this snippet must populate `varmap` themselves by calling
-# record_assign() on each `NAME=value` word in a segment BEFORE consulting
-# resolve_var() on that same command'"'"'s later tokens — extract_write_targets()
-# and parse_force_ops() both do this per-segment, in their own main loops.
-# The write scan records the shell that holds each binding in vchain[NAME]
-# and checks it at use time with var_in_scope() (#16923).
+# an absolute cwd to check and always fell through to asking.
+# parse_force_ops() populates varmap with record_assign(). The write scan
+# keys bindings by shell scope and name (#16923).
 # =============================================================================
 _VARRESOLVE_AWK='
-# var_in_scope(vname) -- #16923. True when an assignment of vname that varmap
-# holds was made by the shell of the segment being scanned, or by one that
-# shell descends from. extract_write_targets() records, for each assignment,
-# the subshells around it in vchain[NAME] (a list of chains ",a,b,", outermost
-# first) and keeps the chain of the current segment in cur_chain; an
-# assignment is in scope when its chain is a prefix of the current one and
-# its optional @end segment has not been reached. A successful AND-list
-# continuation expires at the next list boundary.
-# A caller that records no chains (parse_force_ops()) sees every name in
-# scope, as before.
-# child_value_key(name) -- the key into cval[] of the value that the innermost
-# subshell around the current segment gave NAME, or "". A subshell assigns its
-# own copy: the parent keeps the value it had (#16923).
-function child_value_key(name,   m, L, k, best, c) {
-    m = split(cval_chains[name], L, " ")
-    best = ""
-    for (k = 1; k <= m; k++) {
-        c = L[k]
-        if (c != "" && index(cur_chain, c) == 1 && length(c) > length(best)) best = c
-    }
-    return best == "" ? "" : name SUBSEP best
+function parent_write_chain(chain) {
+    if (chain == ",") return ""
+    sub(/[^,]+,$/, "", chain)
+    return chain
 }
-function var_in_scope(vname, any_shell, include_expired,   k, m, L, chain, at) {
-    if (!(vname in vchain)) return 1
-    m = split(vchain[vname], L, " ")
-    for (k = 1; k <= m; k++) {
-        chain = L[k]
-        at = index(chain, "@")
-        if (at) {
-            if (!include_expired && i >= substr(chain, at + 1) + 0) continue
-            chain = substr(chain, 1, at - 1)
-        }
-        if (any_shell || index(cur_chain, chain) == 1) return 1
+# Find the closest binding even if its value is uncertain or has expired.
+# A parent literal cannot stand in for a name its child has since assigned.
+function scoped_binding_key(name, chain, for_assignment,   key) {
+    for (; chain != ""; chain = parent_write_chain(chain)) {
+        key = chain SUBSEP name
+        if (key in scoped_value) return key
+        # A new interpreter receives strings, not the caller attributes
+        # that can transform a later assignment.
+        if (for_assignment && (chain in interpreter_scope)) break
     }
-    return 0
+    return ""
 }
 # Keep definition-time locals separate from caller bindings. Other users of
 # the shared resolver have no enclosing function and use the original keys.
 function write_var_key(name) {
     return enclosing_function[sw_depth] ? enclosing_function[sw_depth] SUBSEP name : name
 }
-function retained_var_value(name, for_assignment,   k, value) {
-    if (name in cval_chains) {
-        k = child_value_key(name)
-        if (k != "") return cval[k]
-    }
-    if (!(name in varmap)) return ""
-    value = varmap[name]
+function retained_var_value(name, chain, for_assignment,   key, value) {
+    key = scoped_binding_key(name, chain, for_assignment)
+    if (key == "") return ""
+    value = scoped_value[key]
     # A literal fact can expire at a list boundary. A value-changing
     # attribute may still affect future assignments in that shell.
-    return var_in_scope(name, 0, for_assignment && value == AMBIG) ? value : ""
+    if ((key in scoped_end) && i >= scoped_end[key] && !(for_assignment && value == AMBIG)) return ""
+    return value
 }
 function var_value(name,   scope) {
+    if (cur_chain == "") return (name in varmap) ? varmap[name] : ""
     name = write_var_key(name)
     for (scope in opaque_call_limit)
         if (i > opaque_call_start[scope] && i < opaque_call_limit[scope] && index(cur_chain, scope) == 1)
@@ -3541,7 +3517,7 @@ function var_value(name,   scope) {
     # An assignment-only command applies its assignments before opening
     # redirects, even when its list does not guarantee they ran.
     if (i <= own_vis_end && own_vis_chain == cur_chain && (name in own_vis)) return own_vis[name]
-    return retained_var_value(name)
+    return retained_var_value(name, cur_chain)
 }
 function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
     if (substr(tok, 1, 1) == "$") {
@@ -3814,7 +3790,6 @@ function resolve_var_q(tok,   n, c1, c2) {
 BEGIN {
     DQ = sprintf("%c", 34)
     SQ = sprintf("%c", 39)
-    cur_chain = ","    # #16923: top-level scope, for a caller that records no chains
     # Poison value for a name assigned two different values in one command
     # (see record_assign). The leading "$" is load-bearing: it routes into
     # the existing unresolved-chain refusal inside resolve_var().
@@ -12896,8 +12871,8 @@ rm_scope_literal_same_command_resolve() {
 # this: when the SAME command text contains a `NAME=value` assignment (no
 # embedded whitespace in `value`, optionally single/double-quoted) earlier in
 # the stream, later `$NAME`/`${NAME}` leading a write target is substituted
-# with that value. Threaded via the awk global `varmap`, exactly like `curcwd`
-# above. The assignment scan recognizes every ordinary shell assignment
+# with that value if the writing shell holds it. The assignment scan
+# recognizes ordinary shell assignment
 # position, not just a segment that is exactly one bare `NAME=value`:
 #   NAME=value                       (bare)
 #   export/readonly/declare/typeset/local [-flags] NAME=value [NAME2=value2]
@@ -12909,12 +12884,9 @@ rm_scope_literal_same_command_resolve() {
 # opens its redirections. Each retained binding carries its enclosing shell
 # scopes. See record_write_assignments() and _asg_segment_chain() (#16923).
 #
-# CONFLICTING ASSIGNMENTS ARE UNRESOLVABLE (#4914 review): the scan is not
-# control-flow aware — qsplit() flattens `||`/`&&`/`;` into plain segments — so
-# a name assigned two DIFFERENT values in one command
-# (`A=<repo>/defaults/hooks || A=/tmp/outside`) is poisoned to the unresolvable
-# sentinel rather than resolved to whichever branch happens to come last in the
-# token stream. See record_assign() below.
+# CONFLICTING ASSIGNMENTS ARE UNRESOLVABLE (#4914 review): conflicting values
+# of a name in one shell leave the binding unresolved. See
+# record_scoped_assignment() below.
 #
 # FAIL-CLOSED ON UNRESOLVABLE (#4914 review): a `$NAME` with NO matching
 # assignment, or a token starting with `$` that is not a bare variable
@@ -13390,8 +13362,7 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
         # redirections still use the caller bindings on entry. Never replay
         # assignments from the definition to establish a pathname (ADR-0016).
         limit = _ov_depth ? _ov_end[_ov_depth] : n + 1
-        if (k >= opaque_call_limit[cur_chain]) opaque_call_start[cur_chain] = k
-        if (limit > opaque_call_limit[cur_chain]) opaque_call_limit[cur_chain] = limit
+        mark_write_opaque(cur_chain, k, limit)
         if (!known) {
             write_lastpipe = write_monitor = -1
             if (direct_shell_segment(i)) write_posix = -1
@@ -13672,6 +13643,7 @@ function _asg_op_after(i,   op, k) {
     k = i
     while (k < n && (_asg_data(k + 1) || write_redirect_cut(k))) k++
     op = qsplit_op[k]
+    _asg_boundary[i] = k
     _asg_oa[i] = op
     return op
 }
@@ -13772,11 +13744,20 @@ function _asg_walk(s,   C, m, k, c, nx, esc, L) {
 # unit spanning segments s..e is: its own group, a pipeline element, a
 # background job. id is the unit name, assub says whether the unit is a
 # subshell by itself.
-function _asg_unit_chain(s, e, id, ch, assub,   op) {
+function _asg_unit_chain(s, e, id, ch, assub,   op, rhs, mode, async) {
     if (assub) ch = "," id ch
     op = _asg_op_after(e)
-    if (pipeline_stage_is_child(op, _asg_op_before(s) == "|", write_pipeline_mode(s))) ch = "," id ch
-    else if (_asg_async(e)) ch = "," _asg_list_start(s) ch
+    rhs = _asg_op_before(s) == "|"
+    mode = write_pipeline_mode(s)
+    async = _asg_async(e)
+    if (pipeline_stage_is_child(op, rhs, mode)) {
+        if (op != "|" && op != "&" && mode < 0) {
+            id = "u" id
+            pipeline_end[id] = _asg_boundary[e]
+        } else id = "p" id
+        ch = "," id ch
+    }
+    if (async) ch = "," _asg_list_start(s) ch
     return ch
 }
 # _asg_scope(f) -- 1 when the group of frame f runs in a shell of its own, so
@@ -13805,56 +13786,62 @@ function write_binding_word(word, declares_local,   name) {
     name = word
     sub(/\+?=.*/, "", name)
     name = write_var_key(name)
-    if (!declares_local && (!(name in varmap) || !var_in_scope(name))) return ""
+    if (!declares_local && scoped_binding_key(name, cur_chain) == "") return ""
     return write_var_key(word)
 }
-# True when chain is a subshell strictly inside the shell that holds the
-# literal binding of name visible here: the write is that subshell own copy.
-function child_binding(name, chain,   m, L, k, c, at, held, found) {
-    if (chain == "" || !(name in varmap) || !(name in vchain)) {
-        return (name in cval_chains) && chain != "" && index(cval_chains[name] " ", " " chain " ") > 0
+# An uncertain foreground final stage has its own bindings while it runs.
+# Only scopes that may execute in their parent are queued for a join.
+function queue_pipeline_join(chain,   unit, boundary) {
+    if (!match(chain, /u[sf][0-9]+,$/)) return 0
+    unit = substr(chain, RSTART, RLENGTH - 1)
+    boundary = pipeline_end[unit]
+    if (!(chain in pipeline_queued)) {
+        pipeline_queued[chain] = 1
+        pipeline_queue[boundary, ++pipeline_count[boundary]] = chain
     }
-    m = split(vchain[name], L, " ")
-    held = -1
-    for (k = 1; k <= m; k++) {
-        c = L[k]
-        at = index(c, "@")
-        if (at) {
-            if (i >= substr(c, at + 1) + 0) continue
-            c = substr(c, 1, at - 1)
+    return 1
+}
+# Record only the writing shell. A new child binding may replace an inherited
+# literal, but a value-changing attribute in the same interpreter can persist.
+function record_scoped_assignment(word, chain, end, definite,   eq, name, key, active, prior, value) {
+    eq = index(word, "=")
+    name = substr(word, 1, eq - 1)
+    value = sub(/\+$/, "", name) ? AMBIG : assignment_value(word, eq)
+    key = chain SUBSEP name
+    active = (key in scoped_value) && (!(key in scoped_end) || i < scoped_end[key])
+    prior = retained_var_value(name, chain, 1)
+    if (prior == AMBIG ||
+        (!definite && (prior == "" || prior != value)) ||
+        (active && prior != value)) value = AMBIG
+    # Repeating a proved literal does not make it conditional.
+    if (value == prior && (key in scoped_value) && !(key in scoped_end)) end = 0
+    if (queue_pipeline_join(chain) && !(key in scoped_value))
+        pipeline_names[chain, ++pipeline_name_count[chain]] = name
+    scoped_value[key] = value
+    if (end) scoped_end[key] = end
+    else delete scoped_end[key]
+}
+function mark_write_opaque(chain, start, limit) {
+    if (start >= opaque_call_limit[chain]) opaque_call_start[chain] = start
+    if (limit > opaque_call_limit[chain]) opaque_call_limit[chain] = limit
+    queue_pipeline_join(chain)
+}
+function join_pipeline_bindings(boundary,   slot, chain, parent, k, name, value) {
+    for (slot = 1; slot <= pipeline_count[boundary]; slot++) {
+        chain = pipeline_queue[boundary, slot]
+        delete pipeline_queued[chain]
+        parent = parent_write_chain(chain)
+        for (k = 1; k <= pipeline_name_count[chain]; k++) {
+            name = pipeline_names[chain, k]
+            value = retained_var_value(name, chain, 1)
+            if (value == "" || value != retained_var_value(name, parent, 1))
+                record_scoped_assignment(name "=" AMBIG, parent, 0, 1)
         }
-        if (index(chain, c) == 1 && length(c) > held) held = length(c)
+        if ((chain in opaque_call_limit) && opaque_call_limit[chain] > boundary + 1)
+            mark_write_opaque(parent, boundary, opaque_call_limit[chain])
+        delete pipeline_queue[boundary, slot]
     }
-    return held >= 0 && held < length(chain)
-}
-function record_child_value(name, chain, word, end, definite,   key, value, old) {
-    value = assignment_value(word, index(word, "="))
-    key = name SUBSEP chain
-    old = retained_var_value(name, 1)
-    if (!definite || end || old == AMBIG || ((key in cval) && old != value)) value = AMBIG
-    cval[key] = value
-    if (index(" " cval_chains[name] " ", " " chain " ") == 0)
-        cval_chains[name] = ((name in cval_chains) ? cval_chains[name] " " : "") chain
-}
-# Keep the same conflicting-value rule for immediate and delayed assignments.
-function record_scoped_assignment(word, chain, end, definite,   name) {
-    name = substr(word, 1, index(word, "=") - 1)
-    if (sub(/\+$/, "", name)) word = name "=" AMBIG
-    if (child_binding(name, chain)) {
-        record_child_value(name, chain, word, end, definite)
-        return
-    }
-    save_heredoc_binding(name)
-    if ((name in vchain) && index(vchain[name], "@") && !var_in_scope(name, 1)) {
-        # The earlier literal is no longer in scope. A change to how the
-        # shell stores this name, or any other ambiguity, can persist.
-        if (!definite || varmap[name] == AMBIG) word = name "=" AMBIG
-        delete varmap[name]
-        delete vchain[name]
-    }
-    record_assign(word, varmap)
-    if (end) chain = chain "@" end
-    vchain[name] = ((name in vchain) ? vchain[name] " " : "") chain
+    delete pipeline_count[boundary]
 }
 # Only an uninterrupted AND list can use a conditional simple command as
 # proof of success. A declaration in a compound conditional cannot establish
@@ -13887,27 +13874,10 @@ function defer_assignment(word, last, redirected, declares_local) {
     deferred_chain = cur_chain
     deferred_end = last
 }
-function finish_assignments(   k, word, name, old_value, known_before, end, definite) {
-    end = deferred_success
-    definite = !deferred_conditional || end
-    for (k = 1; k <= deferred_count; k++) {
-        word = deferred_word[k]
-        name = substr(word, 1, index(word, "=") - 1)
-        known_before = (name in varmap) && var_in_scope(name)
-        old_value = (name in varmap) ? varmap[name] : ""
-        # The first definite assignment in a child replaces any inherited
-        # value. Preserve its parent for the delimiter. Conflicting writes
-        # in the same child still go through the normal ambiguity rule.
-        if (_ov_depth && deferred_chain == _ov_entry_chain[_ov_depth] &&
-            !((_ov_depth, name) in _ov_seen) && definite) {
-            save_heredoc_binding(name)
-            delete varmap[name]
-            delete vchain[name]
-        }
-        record_scoped_assignment(word, deferred_chain, definite ? end : i, definite)
-        if (!definite && (!known_before || varmap[name] != old_value))
-            record_scoped_assignment(name "=" AMBIG, deferred_chain)
-    }
+function finish_assignments(   k, definite) {
+    definite = !deferred_conditional || deferred_success
+    for (k = 1; k <= deferred_count; k++)
+        record_scoped_assignment(deferred_word[k], deferred_chain, deferred_success, definite)
     deferred_count = 0
 }
 function conditional_write_context(verb, enclosing_only,   depth, scope, op) {
@@ -14023,7 +13993,7 @@ function record_write_assignments(text, control_prefixed,   words, count, first,
             if (redirected) {
                 name = substr(scoped, 1, index(scoped, "=") - 1)
                 if (!(name in own_vis)) {
-                    prior = retained_var_value(name, 1)
+                    prior = retained_var_value(name, cur_chain, 1)
                     if (prior != "") own_vis[name] = prior
                 }
                 record_assign(scoped, own_vis)
@@ -14064,42 +14034,25 @@ function _asg_hd_close(last, word, strip_tabs, limit, capture,   delim, k, line)
     }
     return 0
 }
-# A child saves the first value and scope of each name it changes. A
-# nested child therefore restores the enclosing child, then its parent.
-function save_heredoc_binding(name,   depth, slot) {
-    depth = _ov_depth
-    if (!depth || ((depth, name) in _ov_seen)) return
-    _ov_seen[depth, name] = 1
-    slot = ++_ov_count[depth]
-    _ov_name[depth, slot] = name
-    if (name in varmap) _ov_value[depth, slot] = varmap[name]
-    if (name in vchain) _ov_chain[depth, slot] = vchain[name]
-}
-function _asg_ov_restore(   depth, k, name) {
-    depth = _ov_depth--
-    for (k = 1; k <= _ov_count[depth]; k++) {
-        name = _ov_name[depth, k]
-        if ((depth, k) in _ov_value) varmap[name] = _ov_value[depth, k]; else delete varmap[name]
-        if ((depth, k) in _ov_chain) vchain[name] = _ov_chain[depth, k]; else delete vchain[name]
-        delete _ov_name[depth, k]
-        delete _ov_seen[depth, name]
-        delete _ov_value[depth, k]
-        delete _ov_chain[depth, k]
-    }
-    delete _ov_count[depth]
-}
-function _asg_ov_install(   k, name, word) {
+# Input with a quoted delimiter runs in a new interpreter. Give it its own
+# scope, used only for the body. The opener and its redirects stay in the
+# caller, as do expansions of input with an unquoted delimiter.
+function enter_write_heredoc(   k, name, word, chain) {
     _ov_end[++_ov_depth] = _pv_end
+    _ov_start[_ov_depth] = _pv_start
     _ov_quoted[_ov_depth] = _pv_quoted
     _ov_shell[_ov_depth] = _pv_shell
-    _ov_entry_chain[_ov_depth] = _pv_chain
+    chain = _pv_chain
+    if (_pv_quoted) {
+        chain = chain "h" _pv_end ","
+        interpreter_scope[chain] = 1
+    }
+    _ov_chain[_ov_depth] = chain
     for (k = 1; k <= _pv_n; k++) {
         name = _pv_aw[k]; sub(/\+?=.*/, "", name)
         name = write_var_key(name)
-        save_heredoc_binding(name)
-        delete varmap[name]; delete vchain[name]
         word = literal_assignment_word(_pv_aw[k])
-        record_scoped_assignment(word != "" ? write_var_key(word) : name "=" AMBIG, _pv_chain)
+        scoped_value[chain, name] = (word == "") ? AMBIG : assignment_value(word, index(word, "="))
     }
     _pv_start = _pv_n = 0
 }
@@ -14249,9 +14202,12 @@ function direct_shell_segment(i) {
 # Resolve the enclosing shell at scan time, when the pipeline options at
 # each opener have been captured. A compound final stage keeps its entry
 # options throughout the body, even if the body changes them.
-function _asg_segment_chain(i,   ch, m, ids, k, f, e) {
+function _asg_segment_chain(i,   ch, m, ids, k, f, e, base, first) {
+    base = _ov_depth ? _ov_chain[_ov_depth] : ","
+    if (_ov_depth && !_ov_quoted[_ov_depth]) return base
+    first = _ov_depth ? _ov_start[_ov_depth] : 1
     ch = ","
-    if (_asg_blank(segs[i]) || _asg_data(i) || seg_inq[i]) return ch
+    if (_asg_blank(segs[i]) || _asg_data(i) || seg_inq[i]) return base
     # The segment on its own (a group opener can also be a pipeline
     # element: `{ ( export X=/tmp ) |& cat && ...; }`), then every group
     # it opens or sits in, innermost first. A segment that leaves a
@@ -14267,12 +14223,12 @@ function _asg_segment_chain(i,   ch, m, ids, k, f, e) {
         }
         f = _asg_fpar[ids[1]]
     } else f = seg_of[i]
-    while (f > 0) {
+    while (f > 0 && _asg_fopen[f] >= first) {
         e = (_asg_fclose[f] > 0) ? _asg_fclose[f] : _asg_fopen[f]
         ch = _asg_unit_chain(_asg_fopen[f], e, "f" f, ch, _asg_scope(f))
         f = _asg_fpar[f]
     }
-    return ch
+    return base substr(ch, 2)
 }
 # Emit targets for a write idiom using operand indexes in the original segment.
 # Return whether the verb was recognized so the legacy match stops at one.
@@ -14818,13 +14774,14 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             if (deferred_count && i > deferred_end) finish_assignments()
+            if ((i - 1) in pipeline_count) join_pipeline_bindings(i - 1)
             heredoc_delimiter = (i in _asg_hd_delimiter)
             while (_ov_depth && i >= _ov_end[_ov_depth]) {
                 heredoc_delimiter = 1
-                _asg_ov_restore()
+                _ov_depth--
             }
             if (i == _pv_start) {
-                if (i < _pv_end) _asg_ov_install()
+                if (i < _pv_end) enter_write_heredoc()
                 else {
                     heredoc_delimiter = 1
                     _pv_start = _pv_n = 0
@@ -14945,8 +14902,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
 
             # `NAME=value` assignments in any ordinary shell assignment
             # position (#4881; keyword/multi-assignment shapes added by the
-            # #4914 review). Recorded into varmap for LATER write targets in
-            # this same command. A leading declaration keyword
+            # #4914 review). Recorded by scope for later write targets in
+            # this same tool call. A leading declaration keyword
             # (export/readonly/declare/typeset/local) and its flags are
             # stripped first, then EVERY leading `NAME=value` word is
             # consumed. Whatever remains is the real command for the segment,
