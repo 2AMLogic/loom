@@ -4602,6 +4602,47 @@ assert_allow_env "write-confinement (#16995): a quoted HOME path with spaces sta
 assert_deny_env "write-confinement (#16995): an unquoted HOME path with spaces is uncertain" \
     "HOME=$HOME_FIXTURE_OUTSIDE/with spaces" 'pushd $HOME && popd && mkdir -p .' "$WT_LINKED_DIR"
 
+# Directory lookup depends on assignments in this shell, including printf builtins
+# called from functions. The fixture and both candidate directories are local.
+assert_deny_reason_matches "write-confinement (#16995): printf with an expanded option invalidates the lookup binding" \
+    'opt=-v; printf "$opt" CDPATH %s lookup; pushd src; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): printf accepts a destination attached to -v" \
+    'builtin printf "-vCDPATH" %s lookup; pushd src; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a function can update the lookup binding with an attached -v" \
+    'set_lookup() { command printf -vCDPATH %s lookup; }; set_lookup; pushd src; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): assigning an unrelated scalar in a function preserves the lookup binding" \
+    'label() { printf -v note %s CDPATH; }; label; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): printf option-like data after -- preserves the lookup binding" \
+    'printf -- "-vCDPATH"; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): printf uses the last -v destination" \
+    'printf -v note -vCDPATH %s lookup; pushd src; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a printf count conversion can change the lookup binding" \
+    'printf "x%n" CDPATH; pushd src; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): an escaped percent in a printf format does not assign" \
+    'printf "%%n" CDPATH; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a later definite assignment reestablishes the lookup binding" \
+    'printf -vCDPATH %s lookup; CDPATH=; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+
+assert_allow_env "write-confinement (#16995): pwd preserves the quoted HOME directory round trip" \
+    "HOME=$WT_LINKED_DIR/src" 'pwd; pushd "$HOME" && popd && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): a quoted braced HOME with a suffix survives a changed IFS" \
+    "HOME=$WT_LINKED_DIR" 'IFS=/; pwd; pushd "${HOME}/src" && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#16995): unquoted HOME still requires proven field splitting" \
+    "HOME=$WT_LINKED_DIR/src" 'IFS=/; pwd; pushd $HOME && mkdir -p .' "$WT_LINKED_DIR"
+
+assert_allow_env "write-confinement (#16995): single-quoted parameter syntax is literal output" \
+    "HOME=$WT_LINKED_DIR/src" "printf '%s' '\${HOME:=unused}'; pushd ~ && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): an escaped dollar beside a live expansion remains literal" \
+    "HOME=$WT_LINKED_DIR/src" 'printf "%s" "$PWD\${CDPATH:=unused}"; pushd ~ && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): quoted arithmetic syntax is literal output" \
+    "HOME=$WT_LINKED_DIR/src" "printf '%s' '((HOME=1))'; pushd ~ && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): a substitution in another word leaves quoted syntax literal" \
+    "HOME=$WT_LINKED_DIR/src" "printf '%s' '\${HOME:=unused}' \"\$(pwd)\"; pushd ~ && mkdir -p ." "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a double-quoted assigning expansion can set CDPATH" \
+    'printf "%s" "${CDPATH:=lookup}"; pushd src; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a live arithmetic expansion can set CDPATH" \
+    'printf "%s" "$((CDPATH=1))"; pushd src; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+
 assert_allow "write-confinement (#16995): a stack-only push saves the expanded absolute directory by value" \
     "dir=\"$WT_LINKED_DIR/src\"; pushd -n \"\$dir\"; dir=\"$WT_REPO_LINKED\"; popd; mkdir -p ." "$WT_REPO_LINKED"
 
