@@ -11,7 +11,18 @@ Evaluate and sharpen an uncurated issue so a Builder can execute it cleanly -- o
 
 ## Mechanical State Transitions
 1. **Pre-claim gates & Curator lease** (when `Target` names `<N>`):
-   - Rate-limit gate: `gh api rate_limit` -- if `min(resources.core.remaining, resources.graphql.remaining) < 500`, stop (`refused` / `pool_gate`).
+   - **Pool gate.** Run this live before every claim or reclaim.
+     ```bash
+     (
+       set -o pipefail
+       gh api rate_limit |
+         jq -es 'length == 1 and (.[0].resources.core.remaining | type == "number" and . >= 500)' >/dev/null &&
+       gh api graphql -f 'query=query { rateLimit { remaining } }' |
+         jq -es 'length == 1 and (.[0].errors == null or .[0].errors == []) and
+                 (.[0].data.rateLimit.remaining | type == "number" and . >= 500)' >/dev/null
+     )
+     ```
+     Proceed only on exit 0. Both reads must succeed and report numeric balances of at least 500. Otherwise stop before any claim write with `refused` / `pool_gate`. You may finish or release an existing claim.
    - Live REST gate (`gh api repos/{owner}/{repo}/issues/<N>`): `.pull_request != null` -> `refused` / `target_is_pr`; `closed` -> `refused` / `closed`; `loom:frozen` or `loom:operator*` -> `refused` / `frozen`.
    - Return `noop` / `nothing_to_add` only if the issue is already `loom:curated`, complete, lacks `loom:triage`, and has no unanswered `NEEDS REVISION` send-back. Otherwise claim it and handle revisions and curation below.
    - Claim: `loom-daemon lease pr claim <N> --role curator --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"` (exit `4` -> `refused` / `claimed`) and `gh issue edit <N> --add-label "loom:curating"`.
