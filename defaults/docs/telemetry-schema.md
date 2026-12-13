@@ -2030,14 +2030,13 @@ identifiers, or mount lists:
   they are on distinct filesystems (even if both report identical capacities),
   and omitted when the relationship is indeterminate.
 
-The daemon emits `0` bytes when `df` reports zero or negative availability and
-omits individual capacity fields it cannot parse. If a filesystem or mount name
-makes the column boundary ambiguous, it omits both byte readings for that path.
-It probes each path even when both paths share a filesystem. Available bytes can
-change between the two readings. A failed probe leaves that path's capacity
-gauges absent until its next successful reading. The daemon queues root-volume
-points in a separate `metric.points` batch so older readers that reject unknown
-`MetricName` variants retain the existing host and worktree points.
+The daemon reads native filesystem counters and emits `0` bytes for zero or
+negative availability. It probes each path even when both paths share a
+filesystem. Available bytes can change between the two readings. A failed probe
+leaves that path's capacity gauges absent until its next successful reading.
+The daemon queues root-volume points in a separate `metric.points` batch so
+older readers that reject unknown `MetricName` variants retain the existing
+host and worktree points.
 
 The Codex workspace volume gauges (#14678) report allocated bytes on the
 worker's discovered private workspace volumes. Each three-minute tick advances
@@ -3566,16 +3565,15 @@ absent measurement as "unknown", never as zero/full.
 | `is_captain` | `loom.host.is_captain` (1 = this host believes it is captain, 0 = a captain is declared and it is not this host); no point when `fleet.captain` is undeclared (`None`) |
 | `build_commit` | Resource `loom.daemon.revision` (full SHA) |
 | `roles.persistent[]` | `loom.host.role_persistent_failure` (failures) and `loom.host.role_persistent_failure_last_at_seconds`, both `role` + `workspace` (directory name, never the path); `detail` is not exported |
-| `worktree_root_total_gb` | `loom.host.worktree_volume.total_bytes` (`metric.points`, same `df -Pk` sample; GB = bytes / 1024^3, floored) |
+| `worktree_root_total_gb` | `loom.host.worktree_volume.total_bytes` (`metric.points`, same filesystem sample; GB = bytes / 1024^3, floored) |
 | `otlp_export.state` | `loom.host.otlp_export` (`state`, `reason`) |
 
 **`worktree_root_total_gb` (Issue #5356).** Total capacity (GB) of the
 worktree-root scratch volume — the denominator `worktree_root_free_gb` needs to
 become a percentage, which is comparable across a heterogeneous fleet in a way an
 absolute free-GB figure is not (40 GB free means something very different on a
-128 GB worker than on a 2 TB studio box). Sourced from the same `df -Pk` sample as
-`worktree_root_free_gb` (`disk_headroom.rs`'s `worktree_root_disk_gb`, one probe
-for both columns rather than two separate subprocess spawns).
+128 GB worker than on a 2 TB studio box). It shares the filesystem sample used
+for `worktree_root_free_gb` and the worktree byte gauges.
 
 Follows the **exact same "unknown != zero" contract** `worktree_root_free_gb`
 already established: omitted, never a fabricated `0`, when the probe cannot

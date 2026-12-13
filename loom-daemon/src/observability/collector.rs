@@ -1290,11 +1290,8 @@ async fn sample_host_health(
     // `spawn_blocking` per the exact pattern `work_finder`'s dynamic-cap tick
     // already uses.
     let _ = tokio::task::spawn_blocking(crate::cpu_headroom::refresh_cpu_util_cache).await;
-    // Free AND total (#5356) come from the SAME `df -Pk` sample — one
-    // subprocess spawn, not two — so the pair can never disagree about which
-    // filesystem or point in time they describe. The caller took that sample
-    // in bytes (#8857) so the ops gauges share it; GB here is the same integer
-    // floor `disk_headroom::parse_df_*_gb` applies (`kb / 1024 / 1024`).
+    // Both fields come from the same filesystem reading (#5356) used by the
+    // ops byte gauges (#8857). Convert the byte counts to whole GiB.
     let (worktree_root_free_gb, worktree_root_total_gb) = (
         worktree_volume_bytes
             .0

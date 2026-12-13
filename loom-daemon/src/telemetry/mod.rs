@@ -1566,8 +1566,8 @@ pub struct HostHealthRecord {
     /// measurable — the denominator a consumer needs to render
     /// `worktree_root_free_gb` as a percentage instead of a bare absolute
     /// number that is not comparable across a heterogeneous fleet (Issue
-    /// #5356). Sourced from the same `df -Pk` sample as the free-space
-    /// reading (`crate::disk_headroom::worktree_root_disk_bytes`).
+    /// #5356). Sourced from the same filesystem sample as the free-space
+    /// reading (`crate::disk_headroom::sample_host_disks`).
     ///
     /// Follows the exact "unknown != zero" contract `worktree_root_free_gb`
     /// already established: **omitted**, never a fabricated `0`, when the

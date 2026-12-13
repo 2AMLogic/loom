@@ -607,42 +607,39 @@ fn host_points_skip_unmeasured_fields() {
     assert!(HostResources::default().root_volume_points().is_empty());
 }
 
+fn host_disks(
+    worktree: Option<(u64, u64)>,
+    root: Option<(u64, u64)>,
+    shared: Option<bool>,
+) -> crate::disk_headroom::HostDiskSample {
+    crate::disk_headroom::HostDiskSample {
+        worktree_free: worktree.map(|(free, _)| free),
+        worktree_total: worktree.map(|(_, total)| total),
+        root_free: root.map(|(free, _)| free),
+        root_total: root.map(|(_, total)| total),
+        root_shared_with_worktree: shared,
+    }
+}
+
 #[test]
 fn host_disk_fixtures_export_root_beside_worktree_readings() {
-    use crate::disk_headroom::{parse_df_disk_bytes, HostDiskSample};
+    use crate::disk_headroom::HostDiskSample;
 
-    // GNU df prints the space in this NFS source literally.
-    const ROOT_FULL: &str =
-        "Filesystem               1024-blocks      Used Available Capacity Mounted on\n\
-        nas:/exports/Worker Root  1048576000 996147200         0     100% /\n";
-    const ROOT_HEALTHY: &str =
-        "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 1000 200 800 20% /\n";
-    const WORKTREE_HEALTHY: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/scratch 5000 1000 4000 20% /scratch\n";
-    const WORKTREE_FULL: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/scratch 5000 5000 0 100% /scratch\n";
-    const EQUAL_CAPACITY: &str =
-        "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 4096 2048 2048 50% /x\n";
-    const KIB: u64 = 1024;
+    const KIB: i64 = 1024;
+    let full_root = Some((0, 1_073_741_824_000));
+    let healthy_root = Some((800 * 1024, 1000 * 1024));
+    let healthy_worktree = Some((4000 * 1024, 5000 * 1024));
+    let full_worktree = Some((0, 536_870_912));
+    let equal_capacity = Some((2048 * 1024, 4096 * 1024));
 
-    let disks = |worktree_df: Option<&str>, root_df: Option<&str>, shared: Option<bool>| {
-        let read = |df: Option<&str>| df.map_or((None, None), parse_df_disk_bytes);
-        let (worktree_free, worktree_total) = read(worktree_df);
-        let (root_free, root_total) = read(root_df);
-        HostDiskSample {
-            worktree_free,
-            worktree_total,
-            root_free,
-            root_total,
-            root_shared_with_worktree: shared,
-        }
-    };
     let exported = |disks: HostDiskSample| {
         let resources = HostResources::from(disks);
         (resources.points(), resources.root_volume_points())
     };
     let int = |name: MetricName, value: i64| MetricPoint::int(name, value);
     let wt_healthy = [
-        int(MetricName::HostWorktreeVolumeFreeBytes, 4000 * KIB as i64),
-        int(MetricName::HostWorktreeVolumeTotalBytes, 5000 * KIB as i64),
+        int(MetricName::HostWorktreeVolumeFreeBytes, 4000 * KIB),
+        int(MetricName::HostWorktreeVolumeTotalBytes, 5000 * KIB),
     ];
     let root_full = [
         int(MetricName::HostRootVolumeFreeBytes, 0),
@@ -650,14 +647,14 @@ fn host_disk_fixtures_export_root_beside_worktree_readings() {
         int(MetricName::HostRootVolumeSharedWithWorktree, 0),
     ];
     let root_healthy_distinct = [
-        int(MetricName::HostRootVolumeFreeBytes, 800 * KIB as i64),
-        int(MetricName::HostRootVolumeTotalBytes, 1000 * KIB as i64),
+        int(MetricName::HostRootVolumeFreeBytes, 800 * KIB),
+        int(MetricName::HostRootVolumeTotalBytes, 1000 * KIB),
         int(MetricName::HostRootVolumeSharedWithWorktree, 0),
     ];
 
     // Separate filesystems: `/` full, worktree volume healthy.
     let (queue, sink) = sink();
-    HostResources::from(disks(Some(WORKTREE_HEALTHY), Some(ROOT_FULL), Some(false))).emit_to(&sink);
+    HostResources::from(host_disks(healthy_worktree, full_root, Some(false))).emit_to(&sink);
     let queued = queue.0.lock().unwrap();
     let batches: Vec<_> = queued
         .iter()
@@ -669,41 +666,41 @@ fn host_disk_fixtures_export_root_beside_worktree_readings() {
     assert_eq!(batches, [wt_healthy.as_slice(), root_full.as_slice()]);
     // Separate filesystems: worktree volume full, `/` healthy.
     assert_eq!(
-        exported(disks(Some(WORKTREE_FULL), Some(ROOT_HEALTHY), Some(false))),
+        exported(host_disks(full_worktree, healthy_root, Some(false))),
         (
             vec![
                 int(MetricName::HostWorktreeVolumeFreeBytes, 0),
-                int(MetricName::HostWorktreeVolumeTotalBytes, 5000 * KIB as i64),
+                int(MetricName::HostWorktreeVolumeTotalBytes, 536_870_912),
             ],
             root_healthy_distinct.to_vec()
         )
     );
     // One shared filesystem: equal readings and the relationship reads 1.
-    let shared_points = exported(disks(Some(EQUAL_CAPACITY), Some(EQUAL_CAPACITY), Some(true))).1;
+    let shared_points = exported(host_disks(equal_capacity, equal_capacity, Some(true))).1;
     assert_eq!(
         shared_points,
         vec![
-            int(MetricName::HostRootVolumeFreeBytes, 2048 * KIB as i64),
-            int(MetricName::HostRootVolumeTotalBytes, 4096 * KIB as i64),
+            int(MetricName::HostRootVolumeFreeBytes, 2048 * KIB),
+            int(MetricName::HostRootVolumeTotalBytes, 4096 * KIB),
             int(MetricName::HostRootVolumeSharedWithWorktree, 1),
         ]
     );
     // Distinct filesystems reporting equal capacities are still distinct.
-    let equal_points = exported(disks(Some(EQUAL_CAPACITY), Some(EQUAL_CAPACITY), Some(false))).1;
+    let equal_points = exported(host_disks(equal_capacity, equal_capacity, Some(false))).1;
     assert_eq!(equal_points[0].value, shared_points[0].value);
     assert_eq!(equal_points[1].value, shared_points[1].value);
     assert_eq!(equal_points[2].value, MetricValue::Int(0));
 
     // A failed `/` probe omits only the root readings.
-    let (points, root_points) = exported(disks(Some(WORKTREE_HEALTHY), None, Some(false)));
+    let (points, root_points) = exported(host_disks(healthy_worktree, None, Some(false)));
     assert_eq!(points, wt_healthy.to_vec());
     assert_eq!(root_points, vec![int(MetricName::HostRootVolumeSharedWithWorktree, 0)]);
     // A failed worktree probe omits only the worktree readings.
-    let (points, root_points) = exported(disks(None, Some(ROOT_HEALTHY), Some(false)));
+    let (points, root_points) = exported(host_disks(None, healthy_root, Some(false)));
     assert!(points.is_empty());
     assert_eq!(root_points, root_healthy_distinct.to_vec());
     // An indeterminate relationship is absent, readings intact.
-    let (points, root_points) = exported(disks(Some(WORKTREE_HEALTHY), Some(ROOT_FULL), None));
+    let (points, root_points) = exported(host_disks(healthy_worktree, full_root, None));
     assert_eq!(points, wt_healthy.to_vec());
     assert_eq!(root_points, root_full[..2].to_vec());
     assert_eq!(exported(HostDiskSample::default()), (Vec::new(), Vec::new()));
@@ -711,35 +708,18 @@ fn host_disk_fixtures_export_root_beside_worktree_readings() {
 
 #[test]
 fn host_root_volume_recovery_resumes_each_probe_independently() {
-    use crate::disk_headroom::{parse_df_disk_bytes, HostDiskSample};
+    let full_root = Some((0, 1000 * 1024));
+    let healthy_root = Some((800 * 1024, 1000 * 1024));
+    let healthy_worktree = Some((4000 * 1024, 5000 * 1024));
+    let full_worktree = Some((0, 5000 * 1024));
 
-    const ROOT_EXHAUSTED: &str =
-        "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 1000 951 -1 101% /\n";
-    const ROOT_HEALTHY: &str =
-        "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 1000 200 800 20% /\n";
-    const WORKTREE_HEALTHY: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/scratch 5000 1000 4000 20% /scratch\n";
-    const WORKTREE_FULL: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/scratch 5000 5000 0 100% /scratch\n";
-
-    let read = |df: &str| parse_df_disk_bytes(df);
-    let disks = |worktree_df: Option<&str>, root_df: Option<&str>, shared: Option<bool>| {
-        let (worktree_free, worktree_total) = worktree_df.map_or((None, None), read);
-        let (root_free, root_total) = root_df.map_or((None, None), read);
-        HostDiskSample {
-            worktree_free,
-            worktree_total,
-            root_free,
-            root_total,
-            root_shared_with_worktree: shared,
-        }
-    };
     let (queue, sink) = sink();
-    // `/` fails, then reports negative availability while the worktree stays healthy.
-    HostResources::from(disks(Some(WORKTREE_HEALTHY), None, Some(false))).emit_to(&sink);
-    HostResources::from(disks(Some(WORKTREE_HEALTHY), Some(ROOT_EXHAUSTED), Some(false)))
-        .emit_to(&sink);
+    // `/` fails, then reports zero availability while the worktree stays healthy.
+    HostResources::from(host_disks(healthy_worktree, None, Some(false))).emit_to(&sink);
+    HostResources::from(host_disks(healthy_worktree, full_root, Some(false))).emit_to(&sink);
     // The worktree probe fails, then recovers to a measured 0; `/` never wavers.
-    HostResources::from(disks(None, Some(ROOT_HEALTHY), Some(false))).emit_to(&sink);
-    HostResources::from(disks(Some(WORKTREE_FULL), Some(ROOT_HEALTHY), Some(false))).emit_to(&sink);
+    HostResources::from(host_disks(None, healthy_root, Some(false))).emit_to(&sink);
+    HostResources::from(host_disks(full_worktree, healthy_root, Some(false))).emit_to(&sink);
 
     let queued = queue.0.lock().unwrap();
     let names: Vec<Vec<MetricName>> = queued
@@ -769,7 +749,7 @@ fn host_root_volume_recovery_resumes_each_probe_independently() {
     );
     assert!(
         names_of(3, MetricName::HostRootVolumeFreeBytes, 0),
-        "negative availability must emit an integer zero"
+        "exhausted capacity must emit an integer zero"
     );
     assert!(names_of(3, MetricName::HostRootVolumeTotalBytes, 1000 * 1024));
     assert!(names_of(2, MetricName::HostWorktreeVolumeFreeBytes, 4000 * 1024));
