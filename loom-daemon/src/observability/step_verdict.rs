@@ -258,22 +258,22 @@ pub struct StagedStep {
 }
 
 impl StagedStep {
-    /// Read the step's own dispatch's section of its log — from its dispatch
-    /// header to the next one or end of log (#14874). Select the terminal
+    /// Read the step's own log evidence (#14874). Select the terminal
     /// Champion marker before bounding the log, since later JSON metadata
-    /// can exceed [`MAX_LOG_TAIL`]. Other roles keep the bounded tail.
+    /// can exceed [`MAX_LOG_TAIL`]. Other roles keep the bounded tail of
+    /// the dispatch section.
     #[must_use]
     pub fn read(self) -> StepSource {
         let log_text = std::fs::read(&self.log).ok().and_then(|bytes| {
             let text = String::from_utf8_lossy(&bytes).into_owned();
+            if self.step.role_name() == "champion" {
+                return outcome_ledger::champion_dispatch_marker(&text, &self.sweep_id)
+                    .map(std::borrow::Cow::into_owned);
+            }
             let section = match outcome_ledger::dispatch_section(&text, &self.sweep_id) {
                 outcome_ledger::DispatchSection::Section(section) => section,
                 _ => return None,
             };
-            if self.step.role_name() == "champion" {
-                return outcome_ledger::champion_terminal_marker(section)
-                    .map(std::borrow::Cow::into_owned);
-            }
             let mut cut = section.len().saturating_sub(MAX_LOG_TAIL);
             while !section.is_char_boundary(cut) {
                 cut += 1;

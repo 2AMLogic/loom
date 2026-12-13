@@ -146,6 +146,7 @@
 //! ladder as due now); the draw reads it as part of `actionable`
 //! (`item_draw::WeighContext::cooldowns`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
@@ -514,120 +515,205 @@ fn completed_message_text(message: &serde_json::Value) -> Option<&str> {
         .find(|text| !text.trim().is_empty())
 }
 
-/// Identify terminal assistant output and events that rule out an earlier
-/// reply. Tool results can repeat an outcome without having reported one.
-fn reply_event(event: &serde_json::Value) -> ReplyEvent<'_> {
-    use crate::opencode_finish::event_string;
-    use ReplyEvent::{Boundary, Metadata};
-
-    match event["event"].as_str() {
-        Some("result") if event["result"]["status"] == "SUCCESS" => {
-            return event["result"]["response"].as_str().into();
-        }
-        Some("result" | "init") => return Boundary,
-        Some("step_update") => return Metadata,
-        _ => {}
+/// Select a decoder for logs written before the launcher recorded its mode.
+fn legacy_event_runtime(event: &serde_json::Value) -> Option<&'static str> {
+    if event["event"].is_string() {
+        return Some("agy");
     }
-    match event["role"].as_str() {
-        Some("assistant") => {
-            return if event["tool_calls"]
-                .as_array()
-                .is_some_and(|calls| !calls.is_empty())
-            {
-                Boundary
-            } else {
-                event["content"].as_str().into()
-            };
-        }
-        Some("tool" | "user") => return Boundary,
-        Some("meta") => return Metadata,
-        _ => {}
+    if event["role"].is_string() {
+        return Some("kimi");
     }
-    match event["type"].as_str() {
-        Some("item.completed") if event["item"]["type"] == "agent_message" => {
-            event["item"]["text"].as_str().into()
-        }
-        Some("assistant") => completed_message_text(&event["message"]).into(),
-        Some("message_end") if event["message"]["role"] == "assistant" => {
-            completed_message_text(&event["message"]).into()
-        }
-        Some("text") => event_string(event, &["text"]).into(),
-        Some("result")
-            if event["is_error"] != true
-                && matches!(event["subtype"].as_str(), None | Some("success")) =>
-        {
-            // The single-result JSON mode carries the only copy of the reply.
-            match event["result"].as_str() {
-                Some(text) if !text.trim().is_empty() => ReplyEvent::Text(text),
-                _ => Metadata,
-            }
-        }
-        Some("step_finish" | "step-finish")
-            if matches!(event_string(event, &["reason"]), None | Some("stop")) =>
-        {
-            Metadata
-        }
-        Some(
-            "thread.started"
-            | "turn.started"
-            | "turn.failed"
-            | "item.started"
-            | "item.updated"
-            | "item.completed"
-            | "result"
-            | "user"
-            | "error"
-            | "step_start"
-            | "step-start"
-            | "step_finish"
-            | "step-finish"
-            | "tool_use"
-            | "tool-use"
-            | "message_start"
-            | "message_end"
-            | "tool_execution_start"
-            | "tool_execution_end"
-            | "session"
-            | "agent_start"
-            | "turn_start",
-        ) => Boundary,
-        Some("system") if event["subtype"] == "init" => Boundary,
-        Some(_) => Metadata,
-        None => event["text"].as_str().into(),
+    match event["type"].as_str()? {
+        "thread.started" | "turn.started" | "turn.failed" | "item.started" | "item.updated"
+        | "item.completed" => Some("codex"),
+        "assistant" | "result" | "system" | "user" => Some("claude"),
+        "message_start"
+        | "message_end"
+        | "tool_execution_start"
+        | "tool_execution_end"
+        | "agent_start"
+        | "turn_start" => Some("pi"),
+        "text" | "step_start" | "step-start" | "step_finish" | "step-finish" | "tool_use"
+        | "tool-use" | "session" => Some("opencode"),
+        _ => None,
     }
 }
 
-/// The last nonblank line of the reply. Only launcher trailers and non-reply
-/// metadata can follow it. A later reply, failed turn or unfinished tool call
-/// ends the search even if an earlier message contained an outcome.
-pub(crate) fn champion_terminal_line(output: &str) -> Option<std::borrow::Cow<'_, str>> {
-    use crate::role_runner::ratification_lane::is_wrapper_line;
-    use std::borrow::Cow;
+/// Terminal assistant output and events that rule out using an earlier reply.
+fn reply_event<'a>(event: &'a serde_json::Value, runtime: Option<&str>) -> ReplyEvent<'a> {
+    use crate::opencode_finish::event_string;
+    use ReplyEvent::{Boundary, Metadata};
 
-    // spawn-codex brackets plain stdout after stderr drains. An incomplete
-    // pair (including a killed adapter) has no terminal reply. The launch id
-    // distinguishes its delimiters from a previous capture printed by a tool.
-    if let Some(id) = output
-        .lines()
-        .find(|line| line.starts_with("# LOOM_CLI_START "))
-        .and_then(|line| line.strip_prefix("# LOOM_CLI_START runtime=codex stdout_capture="))
-    {
-        let delimiter = format!("\n# LOOM_CODEX_STDOUT {id}\n");
-        let (_, after_open) = output.split_once(&delimiter)?;
-        let (stdout, _) = after_open.split_once(&delimiter)?;
-        return stdout
-            .trim_end()
-            .lines()
-            .next_back()
-            .map(|line| Cow::Borrowed(line.trim()));
+    let kind = event["type"].as_str();
+    if kind == Some("error") {
+        return Boundary;
+    }
+    match runtime.or_else(|| legacy_event_runtime(event)) {
+        Some("agy") => match event["event"].as_str() {
+            Some("result") if event["result"]["status"] == "SUCCESS" => {
+                event["result"]["response"].as_str().into()
+            }
+            Some("result" | "init") => Boundary,
+            _ => Metadata,
+        },
+        Some("kimi") => match event["role"].as_str() {
+            Some("assistant")
+                if event["tool_calls"]
+                    .as_array()
+                    .is_none_or(|calls| calls.is_empty()) =>
+            {
+                event["content"].as_str().into()
+            }
+            Some("assistant" | "tool" | "user") => Boundary,
+            _ => Metadata,
+        },
+        Some("codex") => match kind {
+            Some("item.completed") if event["item"]["type"] == "agent_message" => {
+                event["item"]["text"].as_str().into()
+            }
+            Some(
+                "thread.started" | "turn.started" | "turn.failed" | "item.started" | "item.updated"
+                | "item.completed",
+            ) => Boundary,
+            _ => Metadata,
+        },
+        Some("claude") => match kind {
+            Some("assistant") => completed_message_text(&event["message"]).into(),
+            Some("result")
+                if event["is_error"] != true
+                    && matches!(event["subtype"].as_str(), None | Some("success")) =>
+            {
+                // Single-result mode carries the only copy of the reply.
+                match event["result"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    Some(text) => ReplyEvent::Text(text),
+                    None => Metadata,
+                }
+            }
+            Some("result" | "user") => Boundary,
+            Some("system") if event["subtype"] == "init" => Boundary,
+            _ => Metadata,
+        },
+        Some("pi") => match kind {
+            Some("message_end") if event["message"]["role"] == "assistant" => {
+                completed_message_text(&event["message"]).into()
+            }
+            Some(
+                "message_start"
+                | "message_end"
+                | "tool_execution_start"
+                | "tool_execution_end"
+                | "agent_start"
+                | "turn_start",
+            ) => Boundary,
+            _ => Metadata,
+        },
+        Some("opencode") => match kind {
+            Some("text") => event_string(event, &["text"]).into(),
+            Some("step_finish" | "step-finish")
+                if matches!(event_string(event, &["reason"]), None | Some("stop")) =>
+            {
+                Metadata
+            }
+            Some(
+                "step_start" | "step-start" | "step_finish" | "step-finish" | "tool_use"
+                | "tool-use" | "session",
+            ) => Boundary,
+            _ => Metadata,
+        },
+        None if kind.is_none() => event["text"].as_str().into(),
+        _ => Metadata,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReplyFormat<'a> {
+    /// Historical mixed logs and already extracted status markers.
+    Legacy,
+    Text {
+        codex_transcript: bool,
+    },
+    Json {
+        runtime: &'a str,
+    },
+}
+
+fn last_reply_line(text: &str) -> Option<&str> {
+    text.trim_end().lines().next_back().map(str::trim)
+}
+
+fn captured_codex_reply<'a>(id: &str, section: &'a str, suffix: &'a str) -> Option<&'a str> {
+    // The adapter names this capture before any command can print another
+    // dispatch's header. Look for the matching pair after that announcement,
+    // even across apparent headers. A copied opening fence cannot close it.
+    let begin = format!("\n# LOOM_CODEX_STDOUT_BEGIN {id}\n");
+    let end = format!("\n# LOOM_CODEX_STDOUT_END {id}\n");
+    if let Some((_, after_begin)) = suffix.split_once(&begin) {
+        return last_reply_line(after_begin.split_once(&end)?.0);
     }
 
-    // Older adapters combined the streams as they arrived. The final stdout
-    // reply can land *between* the stderr token header and its count.
+    // The old pair used identical fences. Keep that read within the section
+    // so a later dispatch cannot repeat an old, incomplete opening fence.
+    let legacy = format!("\n# LOOM_CODEX_STDOUT {id}\n");
+    let (_, after_begin) = section.split_once(&legacy)?;
+    last_reply_line(after_begin.split_once(&legacy)?.0)
+}
+
+/// Select the reply using the launch's runtime and declared framing. Only
+/// the dispatch-local capture announcement may authorize reading its fences
+/// past a line that resembles a dispatch header.
+fn champion_reply<'a>(section: &'a str, suffix: &'a str) -> Option<Cow<'a, str>> {
+    let mut remaining = section;
+    while let Some((line, rest)) = remaining.split_once('\n') {
+        remaining = rest;
+        let Some(launch) = line.strip_prefix("# LOOM_CLI_START runtime=") else {
+            continue;
+        };
+        let mut fields = launch.split_whitespace();
+        let runtime = fields.next()?;
+        let format = match (runtime, fields.next()) {
+            ("codex", Some(field)) if field.starts_with("stdout_capture=") => {
+                let id = field.strip_prefix("stdout_capture=")?;
+                if id.is_empty() {
+                    return None;
+                }
+                return captured_codex_reply(id, rest, &suffix[section.len() - rest.len()..])
+                    .map(Cow::Borrowed);
+            }
+            (_, Some("output_format=text")) => ReplyFormat::Text {
+                codex_transcript: runtime == "codex",
+            },
+            (_, Some("output_format=json" | "output_format=stream-json"))
+            | ("agy" | "opencode" | "pi" | "kimi", None) => ReplyFormat::Json { runtime },
+            (_, Some("output_format=unknown")) => return None,
+            _ => ReplyFormat::Legacy,
+        };
+        return terminal_reply_line(rest, format);
+    }
+    terminal_reply_line(section, ReplyFormat::Legacy)
+}
+
+/// The last nonblank line of the reply. A later reply, failed turn or
+/// unfinished tool call ends the search even if an earlier message had a
+/// valid marker. JSON lines are decoded only in a structured or legacy log.
+fn terminal_reply_line<'a>(output: &'a str, format: ReplyFormat<'_>) -> Option<Cow<'a, str>> {
+    use crate::role_runner::ratification_lane::is_wrapper_line;
+
+    let codex_transcript = matches!(
+        format,
+        ReplyFormat::Legacy
+            | ReplyFormat::Text {
+                codex_transcript: true
+            }
+    );
     let all: Vec<&str> = output.lines().map(str::trim).collect();
-    let token_count = all
-        .iter()
-        .rposition(|line| *line == "tokens used")
+    // Older plain Codex adapters combined streams as they arrived. Stdout
+    // could land between the stderr token header and its count.
+    let token_count = codex_transcript
+        .then(|| all.iter().rposition(|line| *line == "tokens used"))
+        .flatten()
         .and_then(|header| {
             (header + 1..all.len()).find(|&i| {
                 all[i].starts_with(|c: char| c.is_ascii_digit())
@@ -638,37 +724,44 @@ pub(crate) fn champion_terminal_line(output: &str) -> Option<std::borrow::Cow<'_
         if line.is_empty() || Some(idx) == token_count {
             continue;
         }
-        let candidate = if line.starts_with('{') {
-            let event: serde_json::Value = serde_json::from_str(line).ok()?;
-            match reply_event(&event) {
-                ReplyEvent::Metadata => continue,
-                ReplyEvent::Boundary => return None,
-                ReplyEvent::Text(text) => {
-                    Cow::Owned(text.trim_end().lines().next_back()?.trim().to_owned())
+        // A wrapper may have retried the CLI. A retry without a reply
+        // must not inherit an outcome from its predecessor.
+        if line.starts_with("# LOOM_CLI_START runtime=") {
+            return None;
+        }
+        let candidate = match format {
+            ReplyFormat::Json { .. } | ReplyFormat::Legacy if line.starts_with('{') => {
+                let runtime = match format {
+                    ReplyFormat::Json { runtime } => Some(runtime),
+                    _ => None,
+                };
+                let event: serde_json::Value = serde_json::from_str(line).ok()?;
+                match reply_event(&event, runtime) {
+                    ReplyEvent::Metadata => continue,
+                    ReplyEvent::Boundary => return None,
+                    ReplyEvent::Text(text) => Cow::Owned(last_reply_line(text)?.to_owned()),
                 }
             }
-        } else {
-            if is_wrapper_line(line) || is_launcher_trailer(line) {
-                continue;
-            }
-            Cow::Borrowed(line)
+            // Transport diagnostics share the log with the CLI's JSON
+            // stream, but only the events can supply a reply in this mode.
+            ReplyFormat::Json { .. } => continue,
+            _ if is_wrapper_line(line) || is_launcher_trailer(line) => continue,
+            _ => Cow::Borrowed(line),
         };
-        // Old plain transcripts can contain either JSON or text from a command.
-        return (!plain_line_is_tool_output(&all[..idx])).then_some(candidate);
+        return (!codex_transcript || !plain_line_is_tool_output(&all[..idx])).then_some(candidate);
     }
     None
 }
 
-/// Launcher-owned lines written after the runtime exits: the egress proxy's
-/// usage record and Antigravity's resolved-model alias.
+/// Launcher and transport diagnostics written after the runtime exits.
 fn is_launcher_trailer(line: &str) -> bool {
     line.starts_with(crate::worker_spawn::egress_proxy::registry::USAGE_MARKER_PREFIX.trim_end())
+        || line.starts_with(crate::session_exec::journal_relay::DRAIN_FAILURE_PREFIX)
         || (line.starts_with("model alias \"") && line.contains("\" resolved to \""))
 }
 
-/// In a plain-text Codex transcript, whether the nearest preceding structural
-/// marker shows `before`'s successor is the output of a shell call (an `exec`
-/// result) rather than an assistant message.
+/// Whether the nearest preceding marker of a legacy plain Codex transcript
+/// marks this line as a shell command result.
 fn plain_line_is_tool_output(before: &[&str]) -> bool {
     for line in before.iter().rev() {
         if matches!(*line, "codex" | "tokens used" | "user" | "thinking") {
@@ -681,7 +774,7 @@ fn plain_line_is_tool_output(before: &[&str]) -> bool {
     false
 }
 
-/// ` succeeded in 12ms:` or ` exited 1 in 0ms:` as `codex exec` echoes it.
+/// A Codex exec result header such as "succeeded in 12ms:" or "exited 1 in 0ms:".
 fn is_exec_result_header(line: &str) -> bool {
     line.ends_with(':')
         && (line.starts_with("succeeded in ")
@@ -690,10 +783,15 @@ fn is_exec_result_header(line: &str) -> bool {
                 .is_some_and(|rest| rest.contains(" in ")))
 }
 
-/// Keep only a standalone terminal status marker from the dispatch. This can
-/// be staged instead of a log tail that might have lost the assistant reply.
-pub(crate) fn champion_terminal_marker(output: &str) -> Option<std::borrow::Cow<'_, str>> {
-    let line = champion_terminal_line(output)?;
+pub(crate) fn champion_dispatch_line<'a>(text: &'a str, sweep_id: &str) -> Option<Cow<'a, str>> {
+    let bounds = dispatch_bounds(text.as_bytes(), sweep_id).ok()?;
+    champion_reply(&text[bounds.clone()], &text[bounds.start..])
+}
+
+/// Keep the terminal status before staging so the log-tail limit cannot
+/// discard it. The selection also retains a marker with malformed fields.
+pub(crate) fn champion_dispatch_marker<'a>(text: &'a str, sweep_id: &str) -> Option<Cow<'a, str>> {
+    let line = champion_dispatch_line(text, sweep_id)?;
     champion_marker_fields(&line)?;
     Some(line)
 }
@@ -717,10 +815,14 @@ pub(crate) struct ChampionStatus {
 /// Select the terminal status before interpreting its outcome. The semantic
 /// projector needs to distinguish an absent line from a missing outcome.
 pub(crate) fn champion_status(output: &str, on_pr: bool, target: u32) -> Option<ChampionStatus> {
-    let line = champion_terminal_line(output)?;
+    let line = champion_reply(output, output)?;
+    champion_status_line(&line, on_pr, target)
+}
+
+fn champion_status_line(line: &str, on_pr: bool, target: u32) -> Option<ChampionStatus> {
     // The reply has already been decoded and unwrapped. Match entire fields
     // so an invalid word such as `held/requeued` stays unknown.
-    let f: BTreeMap<_, _> = champion_marker_fields(&line)?
+    let f: BTreeMap<_, _> = champion_marker_fields(line)?
         .split_whitespace()
         .filter_map(|token| token.split_once('='))
         .collect();
@@ -749,7 +851,18 @@ pub fn parse_champion_line(
     step: StepRole,
     target: u32,
 ) -> Option<(StepOutcome, Option<String>)> {
-    let status = champion_status(output, step.acts_on_pr(), target)?;
+    let reply = champion_reply(output, output)?;
+    parse_champion_reply(&reply, step, target)
+}
+
+/// Interpret one already decoded reply line. Its contents may themselves be
+/// JSON quoted by the assistant, so this does not decode a second time.
+pub(crate) fn parse_champion_reply(
+    line: &str,
+    step: StepRole,
+    target: u32,
+) -> Option<(StepOutcome, Option<String>)> {
+    let status = champion_status_line(line, step.acts_on_pr(), target)?;
     let mut outcome = champion_outcome(step.acts_on_pr(), &status.outcome)?;
     if step.acts_on_pr() && outcome.reason == "held" {
         outcome.evaluated_head = status.head;

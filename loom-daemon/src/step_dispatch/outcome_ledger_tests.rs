@@ -217,6 +217,31 @@ fn an_incomplete_codex_stdout_capture_has_no_terminal_reply() {
     }
 }
 
+#[test]
+fn codex_capture_cannot_borrow_a_repeated_opening_fence_from_a_later_dispatch() {
+    let current = concat!(
+        "==== loom-daemon dispatch: t sweep_id=current item=7 ====\n",
+        "# LOOM_CLI_START runtime=codex stdout_capture=current\n",
+        "\n# LOOM_CODEX_STDOUT_BEGIN current\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=held\n",
+    );
+    let later = concat!(
+        "\n==== loom-daemon dispatch: t sweep_id=later item=7 ====\n",
+        "# LOOM_CLI_START runtime=codex stdout_capture=later\n",
+        "# LOOM_CODEX_STDOUT_BEGIN current\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=held\n",
+        "\n# LOOM_CODEX_STDOUT_BEGIN later\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=merged\n",
+        "\n# LOOM_CODEX_STDOUT_END later\n",
+    );
+    let text = format!("{current}{later}");
+    assert_eq!(champion_dispatch_marker(&text, "current"), None);
+    assert_eq!(
+        champion_dispatch_marker(&text, "later").as_deref(),
+        Some("CHAMPION-STEP mode=pr item=7 outcome=merged")
+    );
+}
+
 // ---------------------------------------------------------- the post-state
 
 #[test]

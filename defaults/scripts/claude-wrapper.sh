@@ -2649,7 +2649,11 @@ run_with_retry() {
         # distinguish wrapper pre-flight output from actual Claude CLI output.
         # The "# " prefix means it is also filtered as a header line.
         echo "# CLAUDE_CLI_START" >&2
-        echo "# LOOM_CLI_START runtime=claude" >&2
+        case "${LOOM_CLAUDE_OUTPUT_FORMAT:-}" in
+            text|json|stream-json|unknown)
+                echo "# LOOM_CLI_START runtime=claude output_format=$LOOM_CLAUDE_OUTPUT_FORMAT" >&2 ;;
+            *) echo "# LOOM_CLI_START runtime=claude" >&2 ;;
+        esac
         set +e  # Temporarily disable errexit to capture exit code
         unset CLAUDECODE  # Prevent nested session guard from blocking subprocess
         # Export per-agent config dir if set (for session isolation)

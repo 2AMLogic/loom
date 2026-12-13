@@ -1983,12 +1983,32 @@ else
     }
 fi
 loom_sandbox_wrap "$WORKSPACE" || exit $?
+# Record the mode the CLI will use. Text replies may themselves contain JSON.
+_output_format=text
+_next_is_format=false
+for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
+    if [[ "$_next_is_format" == "true" ]]; then
+        _output_format="$_arg"
+        _next_is_format=false
+        continue
+    fi
+    case "$_arg" in
+        --output-format) _next_is_format=true ;;
+        --output-format=*) _output_format="${_arg#*=}" ;;
+        --) break ;;
+    esac
+done
+case "$_output_format" in
+    text|json|stream-json) ;;
+    *) _output_format=unknown ;;
+esac
 if [[ "$USE_WRAPPER" == "true" ]]; then
     _wrapper="${WORKSPACE}/.loom/scripts/claude-wrapper.sh"
     if [[ ! -x "$_wrapper" ]]; then
         log_error "Cannot find executable claude-wrapper.sh at $_wrapper"
         exit 1
     fi
+    export LOOM_CLAUDE_OUTPUT_FORMAT="$_output_format"
     exec ${SLEEP_INHIBIT_WRAP[@]+"${SLEEP_INHIBIT_WRAP[@]}"} ${CPU_QUOTA_WRAP[@]+"${CPU_QUOTA_WRAP[@]}"} ${SANDBOX_WRAP[@]+"${SANDBOX_WRAP[@]}"} "$_wrapper" "${PASSTHROUGH_ARGS[@]}"
 fi
 
@@ -1998,6 +2018,6 @@ if ! command -v claude >/dev/null 2>&1; then
     log_error "Install Claude Code or pass --use-wrapper to invoke claude-wrapper.sh."
     exit 127
 fi
-echo "# LOOM_CLI_START runtime=claude" >&2
+echo "# LOOM_CLI_START runtime=claude output_format=$_output_format" >&2
 unset LOOM_CLAUDE_SESSION_ID # #10830: pinned via --session-id above; must not reach nested spawns
 exec ${SLEEP_INHIBIT_WRAP[@]+"${SLEEP_INHIBIT_WRAP[@]}"} ${CPU_QUOTA_WRAP[@]+"${CPU_QUOTA_WRAP[@]}"} ${SANDBOX_WRAP[@]+"${SANDBOX_WRAP[@]}"} claude "${PASSTHROUGH_ARGS[@]}"

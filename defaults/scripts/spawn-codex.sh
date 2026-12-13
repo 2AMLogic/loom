@@ -1276,12 +1276,13 @@ fi
 # The capture id distinguishes this launch from earlier logs quoted by a tool.
 # JSON mode already streams structured events and must remain live.
 _capture_reply=false
+_output_format=text
 if [[ "$_hook_role" == champion || "$PROMPT" == "/loom:champion "* ]]; then
     _capture_reply=true
-    for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
-        case "$_arg" in --json|--experimental-json) _capture_reply=false ;; esac
-    done
 fi
+for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
+    case "$_arg" in --json|--experimental-json) _output_format=json; _capture_reply=false ;; esac
+done
 if [[ "$HAS_PROMPT" == "true" && -f "${_SCRIPT_DIR}/lib/expand-role-prompt.sh" ]]; then
     # shellcheck source=lib/expand-role-prompt.sh
     source "${_SCRIPT_DIR}/lib/expand-role-prompt.sh"
@@ -1480,13 +1481,13 @@ if [[ "$_capture_reply" == true ]]; then
     echo "# LOOM_CLI_START runtime=codex stdout_capture=$_capture_id" >&2
     run_captured_codex >"$_stdout_file"
     set -e
-    # Two identical fences enclose exactly the stdout bytes, including an
+    # Two distinct fences enclose exactly the stdout bytes, including an
     # empty reply. Their newlines belong to stderr, so stdout stays verbatim.
-    printf '\n# LOOM_CODEX_STDOUT %s\n' "$_capture_id" >&2
+    printf '\n# LOOM_CODEX_STDOUT_BEGIN %s\n' "$_capture_id" >&2
     cat "$_stdout_file"
-    printf '\n# LOOM_CODEX_STDOUT %s\n' "$_capture_id" >&2
+    printf '\n# LOOM_CODEX_STDOUT_END %s\n' "$_capture_id" >&2
 else
-    echo "# LOOM_CLI_START runtime=codex" >&2
+    echo "# LOOM_CLI_START runtime=codex output_format=$_output_format" >&2
     run_captured_codex
 fi
 set -e

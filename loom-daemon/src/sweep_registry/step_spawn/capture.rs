@@ -206,21 +206,21 @@ pub fn read_outcome_line(
     role: StepRole,
     item: u32,
 ) -> Option<StepOutcomeLine> {
+    use crate::step_dispatch::outcome_ledger::{self, DispatchSection};
     let text = String::from_utf8_lossy(&std::fs::read(log).ok()?).into_owned();
-    let section = match crate::step_dispatch::outcome_ledger::dispatch_section(&text, sweep_id) {
-        crate::step_dispatch::outcome_ledger::DispatchSection::Section(section) => section,
-        _ => return None,
-    };
     // A generic outcome line takes precedence over CHAMPION-STEP at span
     // close. On a Champion step it too must come from the terminal reply.
     let terminal;
     let section = if role.role_name() == "champion" {
-        terminal = crate::step_dispatch::outcome_ledger::champion_terminal_line(section)?;
+        terminal = outcome_ledger::champion_dispatch_line(&text, sweep_id)?;
         let line = terminal.trim_matches('`');
         line.strip_prefix(OUTCOME_PREFIX)?;
         line
     } else {
-        section
+        match outcome_ledger::dispatch_section(&text, sweep_id) {
+            DispatchSection::Section(section) => section,
+            _ => return None,
+        }
     };
     section.lines().rev().find_map(|line| {
         match outcome_line_verdict(line, role.role_name(), item) {
@@ -470,24 +470,22 @@ pub(crate) fn section_outcome(
     use crate::step_dispatch::outcome_ledger::{self, DispatchSection};
     let bytes = std::fs::read(log).ok()?;
     let text = String::from_utf8_lossy(&bytes);
+    if role.role_name() == "champion" {
+        let line = outcome_ledger::champion_dispatch_line(&text, sweep_id)?;
+        let (outcome, raw) = outcome_ledger::parse_champion_reply(&line, role, item)?;
+        let gate = matches!(outcome.reason.as_str(), "requeued" | "skipped")
+            .then(|| crate::observability::step_verdict::champion::stop_reason(raw.as_deref()));
+        return Some(SectionOutcome { outcome, gate });
+    }
     // No section of this sweep in the log — none, or only other
     // dispatches' — so a later dispatch's outcome is not its own.
     let DispatchSection::Section(section) = outcome_ledger::dispatch_section(&text, sweep_id)
     else {
         return None;
     };
-    if role.role_name() != "champion" {
-        return outcome_ledger::parse_outcome_line(section, role, item).map(|outcome| {
-            SectionOutcome {
-                outcome,
-                gate: None,
-            }
-        });
-    }
-    outcome_ledger::parse_champion_line(section, role, item).map(|(outcome, raw)| {
-        let gate = matches!(outcome.reason.as_str(), "requeued" | "skipped")
-            .then(|| crate::observability::step_verdict::champion::stop_reason(raw.as_deref()));
-        SectionOutcome { outcome, gate }
+    outcome_ledger::parse_outcome_line(section, role, item).map(|outcome| SectionOutcome {
+        outcome,
+        gate: None,
     })
 }
 

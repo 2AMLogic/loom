@@ -3335,13 +3335,15 @@ ledgered `failed`, even with no readable journal. `failed` carries
 which case it is: `no_step_line`, `missing_outcome` or `unknown_outcome:<word>`
 (#17195). A rejection whose duplicate comment the guard
 suppressed keeps the stored identity's reason and `first_refused_at`.
-The span close and `pass.verdict` use `outcome_ledger::champion_status`
-(#17410) to read the terminal `CHAMPION-STEP` line in the step's own dispatch
-section. It handles bare and backticked lines and decodes replies from
-Codex, Claude, OpenCode, Antigravity, Pi and Kimi JSON streams. For plain
-Codex runs, the adapter retains the final reply from stdout in the dispatch
-log. An empty or interrupted stdout capture supplies no status line. A failed
-turn or unfinished tool call ends the search for an earlier reply.
+The span close, `pass.verdict`, and local ledger settlement use the same
+terminal reply reader (#17410). The launcher identifies the runtime and
+output format. Structured launches decode replies from their runtime's
+events, and text launches read the last line of the reply as text. Older
+logs without a format marker use the legacy reader. Plain Codex launches
+tag the stdout capture with an ID announced before the CLI starts, so the
+reader can find the reply even if command output repeats a dispatch header.
+Empty or incomplete captures supply no status line. Launcher diagnostics,
+including a failed journal read-back, leave a complete reply intact.
 `pass.verdict` selects the status line before applying the log tail limit.
 
 **Joining `loom.sweep` and `pass.verdict` for Champion merge steps (#17410).**
