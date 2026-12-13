@@ -2751,12 +2751,17 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # =============================================================================
 _CDWORD_AWK='
 function unknown_cwd() { return sprintf("%c", 14) "LOOM_UNKNOWN_CWD" }
-function cmdword_static(tok, assignment_value,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C) {
+function cmdword_static(tok, mode,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C, array_elements, array_index) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
     CMDW_UNKNOWN = 0
     if (tok == "[" || tok == "[[") return tok
+    # For array elements the caller only needs to know whether expansion
+    # might change another shell binding. A bracket glob is harmless, but
+    # an indexed element assignment can evaluate its subscript as arithmetic.
+    array_elements = (mode == "array-elements")
+    array_index = array_elements && tok ~ /\](\\\n)*(\+(\\\n)*)?=/
     out = ""
     in_s = 0
     in_d = 0
@@ -2766,6 +2771,11 @@ function cmdword_static(tok, assignment_value,   n, i, c, nc, out, in_s, in_d, S
         if (in_s) {
             if (c == SQ) in_s = 0
             else out = out c
+            continue
+        }
+        if (array_elements && c == "$" &&
+            match(substr(tok, i), /^\$([@*0-9#?$!-]|\{([@*#?$!-]|[0-9]+)\})/)) {
+            i += RLENGTH - 1
             continue
         }
         if (in_d) {
@@ -2792,8 +2802,9 @@ function cmdword_static(tok, assignment_value,   n, i, c, nc, out, in_s, in_d, S
             out = out nc
             continue
         }
-        if (c == "$" || c == BQ || c == "*" || c == "?" || c == "[" || c == "{" ||
-            (assignment_value && ((c == "~" && (i == 1 || C[i - 1] == ":")) ||
+        if (c == "$" || c == BQ || c == "{" ||
+            (!array_elements && (c == "*" || c == "?")) || (c == "[" && (!array_elements || array_index)) ||
+            (mode == "assignment-value" && ((c == "~" && (i == 1 || C[i - 1] == ":")) ||
              ((c == "<" || c == ">") && C[i + 1] == "(")))) {
             CMDW_UNKNOWN = 1
             return ""
@@ -12847,7 +12858,7 @@ function command_preserves_options(verb) {
 function literal_assignment_word(word,   prefix, value) {
     if (!match(word, /^[A-Za-z_][A-Za-z0-9_]*=/)) return ""
     prefix = substr(word, 1, RLENGTH)
-    value = cmdword_static(substr(word, length(prefix) + 1), 1)
+    value = cmdword_static(substr(word, length(prefix) + 1), "assignment-value")
     # The target scanner interprets raw quotes, escapes, dollar signs
     # and a leading tilde. Globs may expand at an unquoted use, and
     # control bytes delimit the target records.
@@ -12961,7 +12972,7 @@ function write_rejoin_redirects(text, first,   k) {
 # The target scan still handles those redirects in the original segment.
 function write_option_words(text, words,   chars, size, pos, start, end, count, op, redirect, operand, c, may_have_array, array_at) {
     write_options_redirected = 0
-    write_has_array = write_array_dynamic = 0
+    write_has_array = write_array_may_rebind = 0
     write_hd_count = write_hd_stdin = write_hd_strip = 0
     write_hd_word = ""
     may_have_array = index(text, "=(")
@@ -12988,8 +12999,8 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
             write_has_array = 1
             # The array is one assignment word, but has no proved scalar
             # value. An expansion in its elements can change other bindings.
-            cmdword_static(unmask_ws(substr(text, array_at + 1, end - array_at - 2)))
-            if (CMDW_UNKNOWN) write_array_dynamic = 1
+            cmdword_static(unmask_ws(substr(text, array_at + 1, end - array_at - 2)), "array-elements")
+            if (CMDW_UNKNOWN) write_array_may_rebind = 1
             operand = substr(text, start, array_at - start) AMBIG
         } else {
             end = shell_word_end(chars, size, start, 1)
@@ -13477,11 +13488,11 @@ function record_scoped_assignment(word, chain, end, definite,   name) {
     if (sub(/\+$/, "", name)) word = name "=" AMBIG
     save_heredoc_binding(name)
     if ((name in vchain) && index(vchain[name], "@") && !var_in_scope(name, 1)) {
-        # All earlier facts have expired. Only a newly proved assignment
-        # can establish a value from here.
+        # The earlier literal is no longer in scope. A change to how the
+        # shell stores this name, or any other ambiguity, can persist.
+        if (!definite || varmap[name] == AMBIG) word = name "=" AMBIG
         delete varmap[name]
         delete vchain[name]
-        if (!definite) word = name "=" AMBIG
     }
     record_assign(word)
     if (end) chain = chain "@" end
@@ -13590,7 +13601,7 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
     if (posix == 1 && verb ~ /^(:|set|times)$/) plain = 1
     if (!direct_shell_segment(i) && !(child && (verb ~ /^(export|readonly)$/ ||
         (_ov_shell[_ov_depth] == "bash" && verb ~ /^(declare|typeset)$/)))) plain = 0
-    if (write_negated || write_array_dynamic) plain = 0
+    if (write_negated || write_array_may_rebind) plain = 0
     for (; declaration && arg <= count; arg++) {
         word = cmdword_static(words[arg])
         if (words[arg] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) {
@@ -13621,6 +13632,8 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
 }
 # Read the complete simple command with the same redirect/word lexer as the
 # directory tracker. Assignment and redirect words may occur in any order.
+# Report a plain assignment-only array command so the cwd tracker can ignore
+# apparent command words inside the array.
 function record_write_assignments(text, control_prefixed,   words, count, first, k, last, hdc, verb, word) {
     text = write_rejoin_redirects(text, i)
     last = write_redirect_end
@@ -13630,15 +13643,15 @@ function record_write_assignments(text, control_prefixed,   words, count, first,
     if (first > count) {
         for (k = 1; k < first; k++) {
             word = words[k]
-            if (write_array_dynamic) sub(/\+?=.*/, "=" AMBIG, word)
+            if (write_array_may_rebind) sub(/\+?=.*/, "=" AMBIG, word)
             if (write_has_array || control_prefixed || conditional_write_context())
                 defer_assignment(word, last, write_options_redirected || write_negated)
             else {
                 word = write_binding_word(word)
-                if (word != "") record_scoped_assignment(word, cur_chain)
+                if (word != "") record_scoped_assignment(word, cur_chain, 0, 1)
             }
         }
-        return
+        return count > 0 && write_has_array && !write_array_may_rebind && !write_options_redirected
     }
     if (first > 1 || words[1] ~ /^(export|readonly|declare|typeset|local|builtin|command)$/)
         defer_declaration_assignments(words, first, count, last)
@@ -14574,12 +14587,18 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
+            array_only = 0
             if (!sudo_stripped && !redir_entry[i - 1] &&
                 (!_ov_depth || (_ov_quoted[_ov_depth] && _asg_hdinput[i] == _ov_end[_ov_depth])) &&
                 ((!_asg_data(i) && !seg_inq[i]) || (i in _asg_hdeval)) &&
                 (assign_text ~ /^([A-Za-z_][A-Za-z0-9_]*\+?=|(export|readonly|declare|typeset|local|builtin|command)[ \t]|[0-9]*[<>]|&>|\{[A-Za-z_][A-Za-z0-9_]*\}[<>])/ ||
-                 index(assign_text, "<<")))
-                record_write_assignments(assign_text, control_prefixed)
+                 index(assign_text, "<<"))) {
+                array_only = record_write_assignments(assign_text, control_prefixed)
+                if (array_only) {
+                    cdk = ""
+                    pend_unknown = 0
+                }
+            }
             while ((_alen = match_assignword(seg, 1)) > 0) seg = substr(seg, _alen + 1)
             # A segment that was NOTHING but assignments writes nothing.
             # Anything left over keeps flowing into the command scan below
@@ -14642,7 +14661,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # popd`): the command word is the keyword, so a pushd / popd word
             # after it is an operand naming a variable, never a directory
             # change (#16942).
-            cmd_seen = declaration != "" || (glued && glue_cmd)
+            cmd_seen = array_only || declaration != "" || (glued && glue_cmd)
             command_word = ""
             if (!cmd_seen && cwi <= m) {
                 command_word = toks[cwi]

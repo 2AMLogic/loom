@@ -4600,6 +4600,20 @@ assert_deny_in_worktree "write-confinement (#16923): an OR can skip the assignme
     "test -d src || OUT=src export OUT && $_write16923" "$WT_LINKED_DIR"
 assert_deny_in_worktree "write-confinement (#16923): a skipped scalar is uncertain after the list" \
     "false && OUT=src; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): an unconditional literal replaces an expired AND binding" \
+    "test -d src && OUT=src && :
+OUT=src
+$_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): an expired literal can differ from its replacement" \
+    "test -d missing && OUT=old && :; OUT=src; $_write16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): another guarded assignment cannot replace an expired binding" \
+    "test -d src && OUT=src && :; test -d missing && OUT=src; $_write16923" \
+    "$_unresolved16923" "$WT_LINKED_DIR"
+for _assign16923 in 'OUT=src' 'export OUT=src'; do
+    assert_deny_reason_matches "write-confinement (#16923): a conditional value-changing attribute still affects $_assign16923" \
+        "test -d src && declare -u OUT && :; $_assign16923; $_write16923" \
+        "$_unresolved16923" "$WT_LINKED_DIR"
+done
 
 # ADR-0016 excludes path inference from conditional arms, even when a
 # literal occurs earlier in the same arm or the assignment checks success.
@@ -4735,6 +4749,16 @@ assert_allow_in_worktree "write-confinement (#16923): the lexer resumes after qu
     "FLAGS=('one )' 'two (') OUT=src; $_write16923" "$WT_LINKED_DIR"
 assert_allow_in_worktree "write-confinement (#16923): a declaration retains the scalar next to a compound array" \
     "declare FLAGS=(one two) OUT=src; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): copying positional arguments preserves an adjacent scalar" \
+    "OUT=src FLAGS=(\"\$@\"); $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): an array of globs preserves the scalar beside it" \
+    "FLAGS=(src/*.txt src/file?.log [ab].md mode=debug) OUT=src; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a declaration preserves the scalar beside a positional array" \
+    "declare FLAGS=(\"\${@}\") OUT=src; $_write16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): an assigning expansion leaves a sibling scalar unresolved" \
+    "OUT=src FLAGS=(\"\${MODE:=debug}\"); $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): an arithmetic array index leaves a sibling scalar unresolved" \
+    "declare OUT=src FLAGS=([index++]=debug); $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
 assert_allow_in_worktree "write-confinement (#16923): a scalar next to an array append persists along the success path" \
     "test -d src && FLAGS+=(one two) OUT=src && $_write16923" "$WT_LINKED_DIR"
 assert_deny_in_worktree "write-confinement (#16923): a scalar next to an array append is uncertain after its guard" \
