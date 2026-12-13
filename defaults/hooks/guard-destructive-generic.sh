@@ -14129,6 +14129,34 @@ function note_path_value_change(target, definition,   name) {
         else write_path_value[name] = UNK
     }
 }
+# An assignment right after && in a top-level list is skipped only when an
+# earlier command failed. Later commands in that same && chain run only after
+# it succeeded, so carry the new value there and merge at the list boundary.
+function write_path_and_only(   scope) {
+    if (sw_depth || control_depth || write_case_list[i] || write_negated ||
+        write_options_redirected || redir_entry[i - 1]) return 0
+    scope = write_list_scope(0, 0)
+    return previous_op[scope] == "&&"
+}
+function defer_and_assignment(name, value,   scope, key) {
+    scope = write_list_scope(0, 0)
+    key = scope SUBSEP name
+    if (!(key in and_prior)) {
+        and_prior[key] = write_path_value[name]
+        and_list[scope] = and_list[scope] " " name
+    }
+    set_write_path(name, value, 0)
+}
+function join_and_assignments(scope,   count, names, k, key) {
+    if (!and_list[scope]) return
+    count = split(and_list[scope], names, " ")
+    for (k = 1; k <= count; k++) {
+        key = scope SUBSEP names[k]
+        if (write_path_value[names[k]] != and_prior[key]) write_path_value[names[k]] = UNK
+        delete and_prior[key]
+    }
+    delete and_list[scope]
+}
 function write_path_may_skip(   depth, scope) {
     if (control_depth || write_case_list[i] || write_negated) return 1
     for (depth = 0; depth <= sw_depth; depth++) {
@@ -14203,7 +14231,8 @@ function track_write_path_assignments(text,   words, count, arg, first, name, co
         if (name == "") continue
         if (first > count || special) {
             if (words[arg] ~ /^[A-Za-z_][A-Za-z0-9_]*\[/) write_path_attrs[name] = 1
-            set_write_path(name, path_assignment_value, conditional || special)
+            if (!special && write_path_and_only()) defer_and_assignment(name, path_assignment_value)
+            else set_write_path(name, path_assignment_value, conditional || special)
         }
         if (name == "CDPATH") pushd_cdpath = write_path_attrs[name] ? UNK : path_assignment_value
     }
@@ -14327,12 +14356,17 @@ function track_write_path_builtin(verb, words, count, arg, conditional,   word, 
 # taking any scope snapshots. Ordinary names start unknown. Shell-maintained
 # bindings cannot be inferred from a literal assignment to their names.
 function init_pushd_paths(segments, count,   j, text, syntax, parts, size, k, name) {
+    # A bare identifier operand can name a directory variable when cdable_vars
+    # is on. Inherited BASHOPTS or any shopt that may enable it leaves such
+    # operands unresolved.
+    cdable_vars_possible = ("BASHOPTS" in ENVIRON) && index(ENVIRON["BASHOPTS"], "cdable_vars")
     for (j = 1; j <= count; j++) {
         text = segments[j]
         if (qsplit_redir[j]) {
             text = write_join_redirects(text, j)
             j = write_command_last
         }
+        if (index(text, "cdable") || (index(text, "shopt") && text ~ /shopt[^;&|]*[$"\047\\`]/)) cdable_vars_possible = 1
         if (!index(text, "$")) continue
         syntax = text
         gsub(/["\047\\]/, "", syntax)
@@ -14353,6 +14387,9 @@ function init_pushd_paths(segments, count,   j, text, syntax, parts, size, k, na
 # Compound expansions and array subscripts can assign indirectly. The
 # boundary scan ignores quoted data and ordinary grouping punctuation.
 function ordinary_path_syntax(text,   syntax) {
+    # A standalone [ command and its closing ] are test syntax, not subscripts.
+    gsub(/(^|[ \t])\[[ \t]/, " _ ", text)
+    gsub(/[ \t]\]([ \t]|$)/, " _ ", text)
     if (text !~ /[([{`]/) return 1
     gsub(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/, "_", text)
     syntax = cwd_boundary_text(text, "^\\$\\{", "[[:alpha:]_$]")
@@ -14412,6 +14449,7 @@ function pushd_form(words, arg, count,   word, value, path, nocd, rotation, endo
     if (arg == count) {
         if (pd_absolute || value ~ /^(\.|\.\.)(\/|$)/) return "cd"
         if (binding_uncertain) return "other"
+        if (cdable_vars_possible && value ~ /^[A-Za-z_][A-Za-z0-9_]*$/) return "other"
         return pushd_cdpath == "" ? "cd" : "search"
     }
     # An extra argument after a directory makes cd reject the push. An
@@ -14501,7 +14539,7 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
     if (verb ~ /^(eval|source|\.)$/) record_function_binding("opaque")
     if (verb ~ /^(eval|source|\.|alias|enable|trap)$/) {
         if (!write_path_query(verb, words, arg, count)) forget_write_paths()
-    } else if (ordinary_paths && verb !~ /^(dirs|unset|export|readonly|declare|typeset|local)$/ &&
+    } else if (ordinary_paths && verb !~ /^(dirs|unset|export|readonly|declare|typeset|local|set|shopt)$/ &&
                !command_preserves_options(verb)) forget_write_paths(1)
     if (write_path_builtin(verb))
         track_write_path_builtin(verb, words, count, arg,
@@ -14581,6 +14619,7 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
         scope = write_list_scope(sw_depth, 0)
         join_write_options(scope)
         join_write_search(scope)
+        join_and_assignments(scope)
         if (group_kind[sw_depth] == "(" || fn != "") restore_write_state(entry)
         if (fn != "" && (!write_function_binding(fn) || !binding_locked))
             record_function_binding("define", fn, definition)
@@ -14616,6 +14655,7 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
         if (op != "|" && options_at_entry < 0) merge_write_state(entry)
         else restore_write_state(entry)
     }
+    if (op ~ /^(;|&|\n|\|\|)$/) join_and_assignments(scope)
     if (op == "&") delete search_and_list[scope]
     else if (op ~ /^(;|\n|\|\|)$/) join_write_search(scope)
     command_start[scope] = k + 1

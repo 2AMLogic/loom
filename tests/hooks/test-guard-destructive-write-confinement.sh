@@ -4675,6 +4675,20 @@ assert_allow "write-confinement (#16995): a quoted scalar declaration supplies a
     'declare -x dir=src; declare -r dir; pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): a skipped assignment cannot establish the directory" \
     'false && dir=src; pushd "$dir" && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): set options preserve the directory binding" \
+    'set -euo pipefail; dir=src; pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a bracket test preserves the directory binding" \
+    'dir=src; [ -d "$dir" ]; pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): the assignment carries along its own && chain" \
+    'test -d src && dir=src && pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): the skipped && assignment is merged after the chain" \
+    'false && dir=src; pushd "$dir" && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): an array subscript still invalidates bindings" \
+    'dir=src; a[0]=1; pushd "$dir" && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#16995): inherited cdable_vars leaves a bare operand unresolved" \
+    'BASHOPTS=cdable_vars' 'pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): enabling cdable_vars leaves a bare operand unresolved" \
+    'shopt -s cdable_vars; pushd src && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 assert_allow_env "write-confinement (#16995): declare -r preserves the current HOME" \
     "HOME=$WT_LINKED_DIR/src" 'declare -r HOME; pushd "$HOME" && popd && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow_env "write-confinement (#16995): declare -x clears the inherited directory search path" \
