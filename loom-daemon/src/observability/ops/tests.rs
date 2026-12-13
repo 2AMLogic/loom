@@ -611,8 +611,10 @@ fn host_points_skip_unmeasured_fields() {
 fn host_disk_fixtures_export_root_beside_worktree_readings() {
     use crate::disk_headroom::{parse_df_disk_bytes, HostDiskSample};
 
+    // GNU df prints the space in this NFS source literally.
     const ROOT_FULL: &str =
-        "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 1000 1000 0 100% /\n";
+        "Filesystem               1024-blocks      Used Available Capacity Mounted on\n\
+        nas:/exports/Worker Root  1048576000 996147200         0     100% /\n";
     const ROOT_HEALTHY: &str =
         "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 1000 200 800 20% /\n";
     const WORKTREE_HEALTHY: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/scratch 5000 1000 4000 20% /scratch\n";
@@ -644,7 +646,7 @@ fn host_disk_fixtures_export_root_beside_worktree_readings() {
     ];
     let root_full = [
         int(MetricName::HostRootVolumeFreeBytes, 0),
-        int(MetricName::HostRootVolumeTotalBytes, 1000 * KIB as i64),
+        int(MetricName::HostRootVolumeTotalBytes, 1_073_741_824_000),
         int(MetricName::HostRootVolumeSharedWithWorktree, 0),
     ];
     let root_healthy_distinct = [
@@ -654,10 +656,17 @@ fn host_disk_fixtures_export_root_beside_worktree_readings() {
     ];
 
     // Separate filesystems: `/` full, worktree volume healthy.
-    assert_eq!(
-        exported(disks(Some(WORKTREE_HEALTHY), Some(ROOT_FULL), Some(false))),
-        (wt_healthy.to_vec(), root_full.to_vec())
-    );
+    let (queue, sink) = sink();
+    HostResources::from(disks(Some(WORKTREE_HEALTHY), Some(ROOT_FULL), Some(false))).emit_to(&sink);
+    let queued = queue.0.lock().unwrap();
+    let batches: Vec<_> = queued
+        .iter()
+        .map(|envelope| match &envelope.record {
+            TelemetryRecord::MetricPoints(record) => record.points.as_slice(),
+            _ => panic!("expected metric.points"),
+        })
+        .collect();
+    assert_eq!(batches, [wt_healthy.as_slice(), root_full.as_slice()]);
     // Separate filesystems: worktree volume full, `/` healthy.
     assert_eq!(
         exported(disks(Some(WORKTREE_FULL), Some(ROOT_HEALTHY), Some(false))),

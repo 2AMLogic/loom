@@ -50,13 +50,29 @@ use std::process::{Command, Stdio};
 
 use crate::worktree_root::worktree_root;
 
+/// Locate the available and total block counts in one POSIX `df -Pk` row.
+/// Both names can contain whitespace. The capacity percentage (or `-` when
+/// undefined) directly precedes the mount path and follows the three counts.
+fn df_block_fields(df_output: &str) -> Option<(&str, &str)> {
+    let (_, row) = df_output.split_once('\n')?;
+    let fields: Vec<_> = row.split_ascii_whitespace().collect();
+    let mut layouts = fields
+        .array_windows::<6>()
+        .filter(|[_, _, _, _, capacity, mount]| {
+            let percent = capacity
+                .strip_suffix('%')
+                .and_then(|n| n.parse::<i128>().ok());
+            (percent.is_some() || *capacity == "-") && (mount.starts_with('/') || *mount == "-")
+        });
+    let [_, total, _, available, _, _] = *layouts.next()?;
+    // A name containing another plausible column boundary makes this row ambiguous.
+    layouts.next().is_none().then_some((available, total))
+}
+
 /// Parse the integer free GB from `df -Pk` output.
 ///
-/// `df -Pk` prints a header row then exactly one single-line data row per
-/// filesystem (the `-P` POSIX format pins one line per fs; `-k` pins 1024-byte
-/// blocks). The 4th whitespace-delimited column of the data row is "Available" in
-/// 1K blocks; this divides down to GB with an integer floor (`/ 1024 / 1024`),
-/// matching the bash `avail_k / 1024 / 1024`.
+/// The Available field counts 1024-byte blocks. Divide down to GB with the
+/// same integer floor as the bash `avail_k / 1024 / 1024`.
 ///
 /// Returns `None` when the output is malformed (missing data row, non-numeric
 /// Available column) so the caller ([`worktree_root_free_gb`]) can propagate
@@ -64,28 +80,22 @@ use crate::worktree_root::worktree_root;
 /// (#4164 — unknown != zero).
 #[must_use]
 pub fn parse_df_available_gb(df_output: &str) -> Option<u64> {
-    // Second line is the single data row (`-P` guarantees one line per fs).
-    let data_row = df_output.lines().nth(1)?;
-    // 4th column (0-based index 3) is "Available" in 1K blocks.
-    let avail_k: u64 = data_row.split_whitespace().nth(3)?.parse().ok()?;
+    let (available, _) = df_block_fields(df_output)?;
+    let avail_k: u64 = available.parse().ok()?;
     Some(avail_k / 1024 / 1024)
 }
 
 /// Parse the integer total (capacity) GB from `df -Pk` output — the same data
-/// row [`parse_df_available_gb`] reads, one column over. `df -Pk`'s POSIX
-/// format is `Filesystem 1024-blocks Used Available Capacity Mounted-on`, so
-/// the 2nd whitespace-delimited column (0-based index 1) is the filesystem's
-/// total size in 1K blocks (#5356 — this is the denominator
-/// `worktree_root_free_gb` needs to become a percentage downstream).
+/// row [`parse_df_available_gb`] reads. The 1024-blocks field gives the
+/// denominator for the worktree free-space percentage (#5356).
 ///
 /// Returns `None` on the same malformed-output conditions
 /// [`parse_df_available_gb`] does, so an unmeasurable total is *absent*, never
 /// a fabricated `0` (the same "unknown != zero" contract, #4164).
 #[must_use]
 pub fn parse_df_total_gb(df_output: &str) -> Option<u64> {
-    let data_row = df_output.lines().nth(1)?;
-    // 2nd column (0-based index 1) is "1024-blocks" (total capacity).
-    let total_k: u64 = data_row.split_whitespace().nth(1)?.parse().ok()?;
+    let (_, total) = df_block_fields(df_output)?;
+    let total_k: u64 = total.parse().ok()?;
     Some(total_k / 1024 / 1024)
 }
 
@@ -111,6 +121,7 @@ fn nearest_existing_ancestor(path: &Path) -> &Path {
 /// racing a filesystem that can change size between them (#5356).
 fn df_probe_output(probe: &Path) -> Option<String> {
     let output = match Command::new("df")
+        .env("LC_ALL", "C")
         .arg("-Pk")
         .arg(probe)
         .stderr(Stdio::null())
@@ -178,15 +189,14 @@ pub fn path_free_gb(path: &Path) -> Option<u64> {
 /// Negative availability means zero usable bytes. Unparseable fields are omitted independently.
 #[must_use]
 pub fn parse_df_disk_bytes(df_output: &str) -> (Option<u64>, Option<u64>) {
-    let Some(data_row) = df_output.lines().nth(1) else {
+    let Some((available, total)) = df_block_fields(df_output) else {
         return (None, None);
     };
-    let mut columns = data_row.split_whitespace();
-    let total_blocks = columns.clone().nth(1).and_then(|field| field.parse().ok());
+    let total_blocks = total.parse().ok();
     // POSIX allows negative availability. Use a signed type that also covers all u64 block counts.
-    let available_blocks = columns
-        .nth(3)
-        .and_then(|field| field.parse::<i128>().ok())
+    let available_blocks = available
+        .parse::<i128>()
+        .ok()
         .and_then(|blocks| u64::try_from(blocks.max(0)).ok());
     let to_bytes = |blocks: u64| blocks.saturating_mul(1024);
     (available_blocks.map(to_bytes), total_blocks.map(to_bytes))
@@ -485,6 +495,28 @@ mod tests {
 
         let invalid_total = "header\n/dev/root -1000 951 -1 101% /\n";
         assert_eq!(parse_df_disk_bytes(invalid_total), (Some(0), None));
+    }
+
+    #[test]
+    fn df_names_with_spaces_do_not_shift_byte_or_gb_readings() {
+        let df =
+            "header\nnas:/Worker 75% Root 3145728 1048576 2097152 34% /Volumes/Build 42% Data\n";
+        assert_eq!(parse_df_disk_bytes(df), (Some(kb(2_097_152)), Some(kb(3_145_728))));
+        assert_eq!(parse_df_available_gb(df), Some(2));
+        assert_eq!(parse_df_total_gb(df), Some(3));
+    }
+
+    #[test]
+    fn df_undefined_percentage_preserves_measured_zero() {
+        let df = "header\nnas:/Worker Root 0 0 0 - /\n";
+        assert_eq!(parse_df_disk_bytes(df), (Some(0), Some(0)));
+    }
+
+    #[test]
+    fn ambiguous_df_row_omits_readings() {
+        // Either set of counters could be part of a space-containing name.
+        let df = "header\nnas:/Worker 100 90 10 90% /Root 200 40 160 20% /\n";
+        assert_eq!(parse_df_disk_bytes(df), (None, None));
     }
 
     fn resolve(

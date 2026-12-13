@@ -2031,12 +2031,13 @@ identifiers, or mount lists:
   and omitted when the relationship is indeterminate.
 
 The daemon emits `0` bytes when `df` reports zero or negative availability and
-omits individual capacity fields it cannot parse. It probes each path even when
-both paths share a filesystem. Available bytes can change between the two
-readings. A failed probe leaves that path's capacity gauges absent until its
-next successful reading. The daemon queues root-volume points in a separate
-`metric.points` batch so older readers that reject unknown `MetricName` variants
-retain the existing host and worktree points.
+omits individual capacity fields it cannot parse. If a filesystem or mount name
+makes the column boundary ambiguous, it omits both byte readings for that path.
+It probes each path even when both paths share a filesystem. Available bytes can
+change between the two readings. A failed probe leaves that path's capacity
+gauges absent until its next successful reading. The daemon queues root-volume
+points in a separate `metric.points` batch so older readers that reject unknown
+`MetricName` variants retain the existing host and worktree points.
 
 The Codex workspace volume gauges (#14678) report allocated bytes on the
 worker's discovered private workspace volumes. Each three-minute tick advances
