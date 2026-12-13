@@ -98,7 +98,7 @@ fn resolve_post(
 /// carried a header is a launch-time refusal's whole text (the headerless
 /// fallback [`seat_dirty_line`] exists for); a log whose headers name only
 /// other dispatches supplies no evidence at all.
-fn outcome_line(step: &EndedStep) -> Option<outcome_ledger::StepOutcome> {
+pub(crate) fn outcome_line(step: &EndedStep) -> Option<outcome_ledger::StepOutcome> {
     let text = String::from_utf8_lossy(&std::fs::read(&step.log_path).ok()?).into_owned();
     match outcome_ledger::dispatch_section(&text, &step.sweep_id) {
         outcome_ledger::DispatchSection::Section(section) => {

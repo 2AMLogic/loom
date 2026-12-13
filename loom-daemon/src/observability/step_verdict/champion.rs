@@ -106,9 +106,6 @@ pub const PROPOSAL_LABELS: [&str; 4] = [
     "loom:auditor",
 ];
 
-/// The step-end line Champion ends every mode with.
-const STEP_LINE: &str = "CHAMPION-STEP";
-
 pub(super) const PROJECTOR: Projector = Projector {
     step_name,
     project,
@@ -124,23 +121,31 @@ fn step_name(is_pr: bool) -> &'static str {
     }
 }
 
+fn is_known_outcome(is_pr: bool, outcome: &str) -> bool {
+    if is_pr {
+        crate::step_dispatch::outcome_ledger::champion_outcome(true, outcome).is_some()
+    } else {
+        matches!(
+            outcome,
+            "promoted" | "revise" | "operator" | "closed" | "blocked" | "not-eligible" | "failed"
+        )
+    }
+}
+
 /// Outcome and optional reason from the same, last matching step line.
 fn step_words(text: &str, is_pr: bool, item: u32) -> Option<(&str, Option<&str>)> {
-    let mode = if is_pr { "pr" } else { "issue" };
-    text.lines().rev().find_map(|line| {
-        let mut words = line.split_whitespace();
-        if words.next()? != STEP_LINE {
-            return None;
+    let mut fallback = None;
+    for f in crate::step_dispatch::outcome_ledger::champion_line_fields(text, is_pr, item) {
+        let outcome = f.get("outcome").copied().unwrap_or_default();
+        let reason = f.get("reason").copied();
+        if is_known_outcome(is_pr, outcome) {
+            return Some((outcome, reason));
         }
-        let field = |key: &str| {
-            words
-                .clone()
-                .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
-        };
-        // A matching line with a missing outcome stays unclassified.
-        (field("mode")? == mode && field("item")?.parse::<u32>().ok()? == item)
-            .then(|| (field("outcome").unwrap_or_default(), field("reason")))
-    })
+        if fallback.is_none() {
+            fallback = Some((outcome, reason));
+        }
+    }
+    fallback
 }
 
 fn outcome_word(text: &str, is_pr: bool, item: u32) -> Option<String> {

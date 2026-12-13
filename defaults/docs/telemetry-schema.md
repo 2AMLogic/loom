@@ -3247,13 +3247,57 @@ projected reason, so `passVerdictQuery` still parses both):
 | `reason_set` | `champion_merge_v3`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v1` or `judge_v1` |
 | `loom.sweep_id` | the step's sweep id, to join a verdict to its session (#12715) |
 | `reason_detail` | the raw `reason=` token of a `skipped` / `requeued` step (body `detail`), bounded to token characters (#12715). For a Champion merge step projected `failed unclassified`, why its catch-all was reached instead (#17195): `no_step_line` (no `CHAMPION-STEP` line for the item and no released lease naming an outcome), `missing_outcome` (a line with no `outcome=`) or `unknown_outcome:<word>` (a word no row matches, the word in token characters) |
-| `ledger_class` / `ledger_reason` | the outcome ledger's own classification. It can differ from `class` / `reason`: a red-CI rejection keeps `loom:pr`, so the ledger says `failed unclassified` where the projection says `refused ci_failing`. `probe_failed` when the mirror was not fresh |
+| `ledger_class` / `ledger_reason` | record-only reconstruction from `outcome_ledger::classify` using the dispatch-local outcome line and a post-state inferred solely from the pick journal (never a forge read, never applied; see below). It can differ from `class` / `reason`: a red-CI rejection keeps `loom:pr`, so the reconstruction says `failed unclassified` where the projection says `refused ci_failing`. `failed / probe_failed` means the pick journal was absent, unread, or had no observable agent `gh` front writes — never that the settlement forge probe failed |
 | `criterion` (+ `reason_key` in the body) | the raw `champion:reject:<criterion>:<reason_key>` tokens |
 | `first_refused_at` | when this refusal identity was first seen on this head |
 | `proposal_label`, `body_hash` | promotion rows: which proposal label, and the `proposal-verdict:body-<hash>` |
 | `pre_labels`, `evaluated_at` | labels as read before acting; when the decision was knowable |
 | `fact_id` | derived, never random: `derived_hex(["loom.pass.verdict", mechanism, repo, number, head_sha, criterion_key, reason_key, evaluated_at hour], 32)`. A duplicate from another host dedups on read |
 | `version` / `revision` | the deciding build |
+
+**Record-only `ledger_class` / `ledger_reason` vs live control inputs (#17410).**
+`pass.verdict`'s `ledger_class` and `ledger_reason` are computed record-only at
+journal drain time (`observability/step_verdict.rs` `records_for`) by calling
+pure `outcome_ledger::parse_outcome_line` and `outcome_ledger::classify` with a
+post-state derived solely from the run's pick journal (`moved` = any non-marker
+journal event on the item, `closed=false`, `claim_held=false`,
+`noop_marker=false`; `None` when the pick journal is missing, unread, or had no
+observable agent `gh` front writes). They never query the forge, never apply a
+cooldown or forge ladder, and cannot show which ledger effect ran. With a
+missing or unobservable pick journal, `classify` produces `failed / probe_failed`
+for every non-stop outcome (while no-write stops — `skipped`, `requeued`,
+`broker_unavailable` — keep their `noop` class without a post-state).
+
+Live control paths use separate evidence:
+
+- **Captain release and `loom.sweep` close**
+  (`sweep_registry/step_spawn/capture.rs` `end_step`) read the step's own
+  dispatch section of its log once (`section_outcome` / `read_outcome_line`)
+  and use that folded outcome for both the captain release
+  (`fleet_dispatch::worker::release`) and the span close (`span::sweep_close`),
+  independent of the pick journal.
+- **Local dispatch ledger settlement** (`step_dispatch/step_end.rs` `settle` →
+  `run_of` → `SweepRegistry::record_step_outcome` in
+  `sweep_registry/step_ledger.rs`) separately classifies the ended step using
+  the dispatch-local outcome line (`step_end::outcome_line`) and the **real
+  forge post-state** — the claim release's noted read (`ended::take_post`) or a
+  fresh forge REST read (`fetch_issue_object`). `outcome_ledger::effect_of`
+  selects and applies the actual effect (for example, `Effect::ForgeLadder`
+  writing a head-pinned `<!-- loom:reeval ... head=<sha> -->` rung for a
+  Champion `held` outcome, or a local failure cooldown on an actual failure).
+
+To distinguish a **missing pick-journal observation** from an **actual
+settlement probe failure**: a `pass.verdict` row with `ledger_class=failed` and
+`ledger_reason=probe_failed` always reflects only the missing or unobservable
+pick journal in the record-only reconstruction. A genuine settlement probe
+failure occurs only when both the claim release's noted post-state and
+`step_end::settle`'s fresh forge REST read fail (`resolve_post` returns `None`),
+which is recorded in the daemon settlement log
+(`work_finder: <role> step on #<N> (<sweep_id>) classified failed probe_failed`),
+published on the terminal `step.item.<N>.ended` bus event
+(`outcome.class=failed`, `outcome.reason=probe_failed`), and reflected by the
+absence of a forge ladder write (and presence of a local failure window on fast
+runs).
 
 **Champion merge gate (`champion_merge_v3`, `step=champion_pr`).**
 `merged` is `verdict`. `refused` carries `ci_failing`, `conflict`, `label`,
@@ -3269,6 +3313,26 @@ ledgered `failed`, even with no readable journal. `failed` carries
 which case it is: `no_step_line`, `missing_outcome` or `unknown_outcome:<word>`
 (#17195). A rejection whose duplicate comment the guard
 suppressed keeps the stored identity's reason and `first_refused_at`.
+Both the span close and `pass.verdict` scan the step's own dispatch section
+with the shared framing-tolerant `CHAMPION-STEP` parser
+(`outcome_ledger::champion_line_fields`, #17410), so bare, backticked, and
+JSON-framed terminal outcomes reach both records and never produce
+`no_step_line`.
+
+**Joining `loom.sweep` and `pass.verdict` for Champion merge steps (#17410).**
+Join by repository and sweep id (`loom.repo` and `loom.sweep_id` on both
+records, filtering `pass.verdict` to `mechanism=step:champion`,
+`step=champion_pr`). The table below distinguishes identical terminal outcomes
+from documented vocabulary correspondences and genuine missing lines:
+
+| Terminal evidence | `loom.sweep` (`class` / `reason` / `gate`) | `pass.verdict` (`class` / `reason` / detail) | Relationship |
+|---|---|---|---|
+| `merged`, `held`, `not-eligible`, `head-moved`, `failed` (terminal-line-only) | `verdict / merged`, `noop / held`, `refused / not_eligible`, `refused / head_moved`, `failed / failed` (no `gate`) | identical (`verdict / merged`, `noop / held`, `refused / not_eligible`, `refused / head_moved`, `failed / failed`) | exact agreement |
+| `skipped` / `requeued` + `reason=<gate>` (except `broker_unavailable`) | `noop / skipped` or `noop / requeued` + `gate=<bounded gate>` | `noop / <bounded gate>` + `reason_detail=<raw token>` | documented stop-gate correspondence (e.g. span `noop / skipped` + `gate=ci_pending` ↔ row `noop / ci_pending`) |
+| `skipped` / `requeued` + `reason=broker_unavailable` | `noop / broker_unavailable` (no `gate`) | `noop / broker_unavailable` + `reason_detail=broker_unavailable` | exact agreement |
+| `rejected` (+ optional journaled `champion:reject:*` / standing refusal) | `verdict / rejected` | `refused / <criterion>` (`ci_failing`, `conflict`, `label`, `size`, `critical_file`, `stale`, or `unknown` without a marker) | documented classification difference: the span folds `rejected` as a completed `verdict`, while `pass.verdict` classifies merge-gate refusal criteria under `refused` |
+| `triaged`, `triage-blocked`, `triage-operator` | `verdict / triaged`, `verdict / triage_blocked`, `verdict / triage_operator` | `champion_triage_v1`: `verdict / review_requested`, `refused / blocked`, `refused / operator` | documented PR-triage correspondence |
+| missing `CHAMPION-STEP` line (no journaled write or released lease) | `none` (no `reason`, no `gate`) | `failed / unclassified` + `reason_detail=no_step_line` | genuine missing terminal outcome |
 
 **`broker_unavailable` (v3, #16588).** The session that ran the step could not
 resolve or probe the status broker the target requires

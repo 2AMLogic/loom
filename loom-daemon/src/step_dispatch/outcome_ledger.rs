@@ -481,6 +481,50 @@ pub fn parse_outcome_line(output: &str, step: StepRole, target: u32) -> Option<S
     })
 }
 
+fn truncate_json_line(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => match bytes.get(i + 1) {
+                Some(b'n' | b'r') => return &raw[..i],
+                Some(b'\\' | b'"') => i += 2,
+                _ => i += 1,
+            },
+            b'"' => return &raw[..i],
+            _ => i += 1,
+        }
+    }
+    raw
+}
+
+fn champion_segments(line: &str) -> impl Iterator<Item = BTreeMap<&str, &str>> + '_ {
+    let mut end = line.len();
+    line.rmatch_indices(CHAMPION_LINE_PREFIX)
+        .filter_map(move |(at, _)| {
+            let raw = &line[at + CHAMPION_LINE_PREFIX.len()..end];
+            end = at;
+            if !raw.starts_with(char::is_whitespace) {
+                return None;
+            }
+            Some(fields(truncate_json_line(raw)))
+        })
+}
+
+pub(crate) fn champion_line_fields(
+    output: &str,
+    on_pr: bool,
+    target: u32,
+) -> impl Iterator<Item = BTreeMap<&str, &str>> {
+    let want_mode = if on_pr { "pr" } else { "issue" };
+    output.lines().rev().flat_map(move |line| {
+        champion_segments(line.trim()).filter(move |f| {
+            f.get("mode") == Some(&want_mode)
+                && f.get("item").and_then(|v| v.parse::<u32>().ok()) == Some(target)
+        })
+    })
+}
+
 /// A Champion step's last `CHAMPION-STEP` line for `(target, step)`, as
 /// [`parse_outcome_line`] reads it, beside the raw `reason=` token the line
 /// named, if any (#16720). The token is unvalidated free text: a reader that
@@ -491,14 +535,7 @@ pub fn parse_champion_line(
     step: StepRole,
     target: u32,
 ) -> Option<(StepOutcome, Option<&str>)> {
-    output.lines().rev().find_map(|line| {
-        let line = line.trim();
-        let at = line.find(CHAMPION_LINE_PREFIX)?;
-        let f = fields(&line[at + CHAMPION_LINE_PREFIX.len()..]);
-        let want_mode = if step.acts_on_pr() { "pr" } else { "issue" };
-        if f.get("mode") != Some(&want_mode) || f.get("item")?.parse::<u32>().ok()? != target {
-            return None;
-        }
+    champion_line_fields(output, step.acts_on_pr(), target).find_map(|f| {
         let reason = f.get("reason").copied();
         champion_outcome(step.acts_on_pr(), f.get("outcome")?).map(|mut outcome| {
             if step.acts_on_pr() && outcome.reason == "held" {

@@ -121,6 +121,34 @@ fn a_json_wrapped_outcome_line_parses_like_a_bare_one() {
     );
 }
 
+#[test]
+fn wrapped_champion_lines_extract_last_occurrence_and_head_without_prose_bleed() {
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let codex_backtick = format!("`CHAMPION-STEP mode=pr item=7 outcome=held head={head}`");
+    let codex_json = format!(
+        r#"{{"type":"item.completed","item":{{"id":"item_1","type":"agent_message","text":"Held PR #7 after checking CHAMPION-STEP (reason=wrong).\n\nCHAMPION-STEP mode=pr item=7 outcome=held head={head}"}}}}"#
+    );
+    let claude_json = format!(
+        r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"Held PR #7 after checking CHAMPION-STEP (reason=wrong).\n\n`CHAMPION-STEP mode=pr item=7 outcome=held head={head}`\n"}}]}}}}"#
+    );
+    for (name, line) in [
+        ("codex-backtick", codex_backtick.as_str()),
+        ("codex-json", codex_json.as_str()),
+        ("claude-json", claude_json.as_str()),
+    ] {
+        let (parsed, reason) = parse_champion_line(line, StepRole::ChampionMerge, 7).expect(name);
+        assert_eq!(parsed.class, OutcomeClass::Noop, "{name}");
+        assert_eq!(parsed.reason, "held", "{name}");
+        assert_eq!(parsed.evaluated_head.as_deref(), Some(head), "{name}");
+        assert_eq!(reason, None, "{name}");
+    }
+    let with_trailing_json_field = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Done.\n\nCHAMPION-STEP mode=pr item=7 outcome=requeued"}]},"note":"see reason=stale"}"#;
+    let (parsed, reason) =
+        parse_champion_line(with_trailing_json_field, StepRole::ChampionMerge, 7).unwrap();
+    assert_eq!(parsed, out(OutcomeClass::Noop, "requeued"));
+    assert_eq!(reason, None);
+}
+
 // ---------------------------------------------------------- the post-state
 
 #[test]

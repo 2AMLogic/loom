@@ -1697,3 +1697,308 @@ fn a_judge_step_without_a_refusal_passes_its_outcome_through() {
         assert_eq!(r.step.head_sha, None);
     }
 }
+
+fn champion_dispatch_header(sweep_id: &str, item: u32) -> String {
+    format!(
+        "==== loom-daemon dispatch: 2026-12-13T07:00:00Z sweep_id={sweep_id} item={item} step=champion_merge ====\n"
+    )
+}
+
+fn codex_champion_reply_log(sweep_id: &str, item: u32, reply_tail: &str) -> String {
+    format!(
+        "{}\
+         spawn-worker: runtime=codex (from global-environment)\n\
+         # LOOM_RUNTIME_RESOLVED runtime=codex\n\
+         # LOOM_CLI_START runtime=codex\n\
+         user\n\
+         `CHAMPION-STEP mode=<pr|issue|non-item> item=<N|-> outcome=<merged|held|not-eligible>`\n\
+         codex\n\
+         {reply_tail}\n\
+         tokens used\n\
+         53,715\n\
+         # LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-4 category=SUCCESS exit_code=0 model=gpt-6.2-sol effort=medium tier=none\n",
+        champion_dispatch_header(sweep_id, item),
+    )
+}
+
+fn claude_champion_reply_log(sweep_id: &str, item: u32, reply_tail: &str) -> String {
+    format!(
+        "{}\
+         spawn-worker: runtime=claude (from global-environment)\n\
+         # LOOM_RUNTIME_RESOLVED runtime=claude\n\
+         # LOOM_CLI_START runtime=claude\n\
+         {reply_tail}\n\
+         [2026-12-13T07:01:00Z] [INFO] Claude CLI completed successfully\n\
+         [2026-12-13T07:01:00Z] [INFO] Claude wrapper exiting with code 0\n\
+         [claude-wrapper] reaping 3 residual process(es) in process group 1168880 at exit (#6192): 1176827 1176851 1177151\n",
+        champion_dispatch_header(sweep_id, item),
+    )
+}
+
+fn champion_span_and_verdict(
+    log: &Path,
+    sweep_id: &str,
+    item: u32,
+    runtime: &str,
+    journal: Option<&Journal>,
+) -> (crate::telemetry::trace::TraceAttributes, PassVerdictRecord) {
+    use crate::sweep_registry::step_spawn::{capture, span};
+    let role = StepRole::ChampionMerge;
+    let section = capture::section_outcome(log, sweep_id, role, item);
+    let end = capture::StepEnd::Exited(Some(0));
+    let tick = capture::tick_outcome(role, end, None);
+    let (_, span_attrs) = span::sweep_close(
+        end,
+        None,
+        &tick,
+        role,
+        Some(runtime),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        section.as_ref(),
+        None,
+    );
+    let staged = StagedStep {
+        sweep_id: sweep_id.to_string(),
+        step: role,
+        item,
+        log: log.to_path_buf(),
+        hold_auth_before: None,
+    };
+    let record = one(&Source::Step(staged.read()), journal, &mut RefusalStore::default(), t(5));
+    (span_attrs, record)
+}
+
+#[test]
+fn codex_and_claude_wrapped_champion_merge_outcomes_reach_span_and_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("step-champion_merge-7.log");
+    let sweep_id = "step-champion_merge-7-1797148285";
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    type LogBuilder = fn(&str, u32, &str) -> String;
+    let formats: &[(&str, &str, LogBuilder)] = &[
+        ("codex-backtick", "codex", |id, item, line| {
+            codex_champion_reply_log(id, item, &format!("Summary for PR #{item}.\n\n`{line}`"))
+        }),
+        ("codex-interleaved", "codex", |id, item, line| {
+            codex_champion_reply_log(
+                id,
+                item,
+                &format!(
+                    "`CHAMPION-STEP mode=pr item={item} outcSummary for PR #{item}.\n\n`{line}`\nome=held`"
+                ),
+            )
+        }),
+        ("codex-json-agent-message", "codex", |id, item, line| {
+            codex_champion_reply_log(
+                id,
+                item,
+                &format!(
+                    r#"{{"type":"item.completed","item":{{"id":"item_1","type":"agent_message","text":"Summary for PR #{item}.\n\n{line}"}}}}"#
+                ),
+            )
+        }),
+        ("codex-json-text", "codex", |id, item, line| {
+            codex_champion_reply_log(
+                id,
+                item,
+                &format!(r#"{{"type":"text","text":"Summary for PR #{item}.\n\n{line}\n"}}"#),
+            )
+        }),
+        ("claude-backtick", "claude", |id, item, line| {
+            claude_champion_reply_log(id, item, &format!("Summary for PR #{item}.\n\n`{line}`"))
+        }),
+        ("claude-json-assistant", "claude", |id, item, line| {
+            claude_champion_reply_log(
+                id,
+                item,
+                &format!(
+                    r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"Summary for PR #{item}.\n\n{line}\n"}}]}}}}"#
+                ),
+            )
+        }),
+        ("claude-json-text", "claude", |id, item, line| {
+            claude_champion_reply_log(
+                id,
+                item,
+                &format!(r#"{{"type":"text","text":"Summary for PR #{item}.\n\n{line}\n"}}"#),
+            )
+        }),
+    ];
+
+    for (fmt_name, runtime, build_log) in formats {
+        for (line, want_class, want_reason) in [
+            ("CHAMPION-STEP mode=pr item=7 outcome=merged".to_string(), "verdict", "merged"),
+            (format!("CHAMPION-STEP mode=pr item=7 outcome=held head={head}"), "noop", "held"),
+            (
+                "CHAMPION-STEP mode=pr item=7 outcome=not-eligible".to_string(),
+                "refused",
+                "not_eligible",
+            ),
+        ] {
+            std::fs::write(&log, build_log(sweep_id, 7, &line)).unwrap();
+            let (span_attrs, rec) = champion_span_and_verdict(&log, sweep_id, 7, runtime, None);
+            assert_eq!(span_attrs["loom.runtime"], *runtime, "{fmt_name} {line}");
+            assert_eq!(span_attrs["loom.step.outcome.class"], want_class, "{fmt_name} {line}");
+            assert_eq!(span_attrs["loom.step.outcome.reason"], want_reason, "{fmt_name} {line}");
+            assert!(!span_attrs.contains_key("loom.step.outcome.gate"), "{fmt_name} {line}");
+            assert_eq!(class_reason(&rec), (want_class, want_reason), "{fmt_name} {line}");
+            assert_eq!(rec.verdict, want_class, "{fmt_name} {line}");
+            assert_eq!(rec.detail, None, "{fmt_name} {line}");
+            assert_eq!(rec.step.sweep_id.as_deref(), Some(sweep_id), "{fmt_name} {line}");
+        }
+    }
+
+    let later_dispatch = format!(
+        "{}{}",
+        codex_champion_reply_log("c-7-1", 7, "Prose only; no terminal outcome."),
+        codex_champion_reply_log(
+            "c-7-2",
+            7,
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Done.\n\nCHAMPION-STEP mode=pr item=7 outcome=merged"}}"#,
+        )
+    );
+    let other_target =
+        codex_champion_reply_log("c-7-1", 7, "`CHAMPION-STEP mode=pr item=8 outcome=merged`");
+    let wrong_mode = claude_champion_reply_log(
+        "c-7-1",
+        7,
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"CHAMPION-STEP mode=issue item=7 outcome=promoted"}]}}"#,
+    );
+    let missing_outcome =
+        claude_champion_reply_log("c-7-1", 7, "PR #7 checked; forgot to print the terminal line.");
+
+    for (case_name, runtime, content) in [
+        ("later-dispatch", "codex", later_dispatch),
+        ("other-target", "codex", other_target),
+        ("wrong-mode", "claude", wrong_mode),
+        ("missing-outcome", "claude", missing_outcome),
+    ] {
+        std::fs::write(&log, content).unwrap();
+        let (span_attrs, rec) = champion_span_and_verdict(&log, "c-7-1", 7, runtime, None);
+        assert_eq!(span_attrs["loom.step.outcome.class"], "none", "{case_name}");
+        assert!(!span_attrs.contains_key("loom.step.outcome.reason"), "{case_name}");
+        assert!(!span_attrs.contains_key("loom.step.outcome.gate"), "{case_name}");
+        assert_eq!(class_reason(&rec), ("failed", "unclassified"), "{case_name}");
+        assert_eq!(rec.detail.as_deref(), Some("no_step_line"), "{case_name}");
+    }
+}
+
+#[test]
+fn champion_span_and_verdict_join_preserves_stop_gates_and_rejection_criteria() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("step-champion_merge-11.log");
+    let sweep_id = "step-champion_merge-11-1797148290";
+
+    for (name, runtime, body, span_reason, span_gate, verdict_reason, raw_detail, ledger_reason) in [
+        (
+            "codex-skipped-ci-pending",
+            "codex",
+            codex_champion_reply_log(
+                sweep_id,
+                11,
+                r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"CI still running.\n\nCHAMPION-STEP mode=pr item=11 outcome=skipped reason=ci_pending"}}"#,
+            ),
+            "skipped",
+            Some("ci_pending"),
+            "ci_pending",
+            "ci_pending",
+            "skipped",
+        ),
+        (
+            "claude-requeued-merge-rc7",
+            "claude",
+            claude_champion_reply_log(
+                sweep_id,
+                11,
+                "Merge retried.\n\n`CHAMPION-STEP mode=pr item=11 outcome=requeued reason=merge_rc7`",
+            ),
+            "requeued",
+            Some("merge_rc7"),
+            "merge_rc7",
+            "merge_rc7",
+            "requeued",
+        ),
+        (
+            "codex-skipped-broker-unavailable",
+            "codex",
+            codex_champion_reply_log(
+                sweep_id,
+                11,
+                "`CHAMPION-STEP mode=pr item=11 outcome=skipped reason=broker_unavailable`",
+            ),
+            "broker_unavailable",
+            None,
+            "broker_unavailable",
+            "broker_unavailable",
+            "broker_unavailable",
+        ),
+    ] {
+        std::fs::write(&log, body).unwrap();
+        let (span_attrs, rec) = champion_span_and_verdict(&log, sweep_id, 11, runtime, None);
+        assert_eq!(span_attrs["loom.step.outcome.class"], "noop", "{name}");
+        assert_eq!(span_attrs["loom.step.outcome.reason"], span_reason, "{name}");
+        assert_eq!(
+            span_attrs.get("loom.step.outcome.gate").map(String::as_str),
+            span_gate,
+            "{name}"
+        );
+        assert_eq!(class_reason(&rec), ("noop", verdict_reason), "{name}");
+        assert_eq!(rec.detail.as_deref(), Some(raw_detail), "{name}");
+        assert_ne!(rec.detail.as_deref(), Some("no_step_line"), "{name}");
+        assert_eq!(rec.step.ledger_class.as_deref(), Some("noop"), "{name}");
+        assert_eq!(rec.step.ledger_reason.as_deref(), Some(ledger_reason), "{name}");
+        assert_eq!(rec.step.sweep_id.as_deref(), Some(sweep_id), "{name}");
+    }
+
+    let rejected_log = codex_champion_reply_log(
+        sweep_id,
+        11,
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"CI red.\n\n`CHAMPION-STEP mode=pr item=11 outcome=rejected`"}}"#,
+    );
+    std::fs::write(&log, &rejected_log).unwrap();
+    let j = journal(vec![marker(1, 11, true, CI_MARKER, Some("abc1234"))]);
+    let (span_attrs, rec) = champion_span_and_verdict(&log, sweep_id, 11, "codex", Some(&j));
+    assert_eq!(span_attrs["loom.step.outcome.class"], "verdict");
+    assert_eq!(span_attrs["loom.step.outcome.reason"], "rejected");
+    assert_eq!(class_reason(&rec), ("refused", "ci_failing"));
+    assert_eq!(rec.step.criterion_key.as_deref(), Some("ci-status"));
+    assert_eq!(rec.step.reason_key.as_deref(), Some("Lint,Rust Unit Tests"));
+    assert_eq!(rec.step.head_sha.as_deref(), Some("abc1234"));
+    assert_eq!(rec.detail, None);
+    assert!(rec.applied);
+
+    let (span_attrs, rec) =
+        champion_span_and_verdict(&log, sweep_id, 11, "codex", Some(&journal(vec![])));
+    assert_eq!(span_attrs["loom.step.outcome.class"], "verdict");
+    assert_eq!(span_attrs["loom.step.outcome.reason"], "rejected");
+    assert_eq!(class_reason(&rec), ("refused", "unknown"));
+    assert_eq!(rec.detail, None);
+}
+
+#[test]
+fn wrapped_champion_promotion_lines_project_like_bare_ones() {
+    for (line, expected) in [
+        ("`CHAMPION-STEP mode=issue item=42 outcome=promoted`", ("verdict", "promoted")),
+        (
+            r#"{"type":"text","text":"Done.\n\nCHAMPION-STEP mode=issue item=42 outcome=failed\n"}"#,
+            ("failed", "failed"),
+        ),
+    ] {
+        let source = Source::Step(StepSource {
+            sweep_id: "step-champion_promote-42-1".into(),
+            step: StepRole::ChampionPromote,
+            item: 42,
+            log_text: Some(format!("{line}\n")),
+            hold_auth_before: None,
+        });
+        let r = one(&source, Some(&journal(vec![])), &mut RefusalStore::default(), t(5));
+        assert_eq!(class_reason(&r), expected, "{line}");
+    }
+}

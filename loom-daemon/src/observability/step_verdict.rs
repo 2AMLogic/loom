@@ -24,18 +24,27 @@
 //!
 //! # The ledger's view, record-only
 //!
-//! A step record also carries the outcome ledger's own classification
-//! (`ledger_class` / `ledger_reason`): `outcome_ledger::parse_outcome_line`
-//! and `classify`, both pure, are called here and nowhere else in
-//! production. Nothing the ledger *does* is applied: no effect, no cooldown,
-//! no broadcast. The two can disagree (a red-CI rejection is `refused
-//! ci_failing` here and `failed unclassified` to the ledger, which reads an
-//! unchanged item with a verdict line as a failure), and the record shows
-//! both. The post-state comes from the run's own journaled writes (moved =
-//! any write on the item); with no readable journal, or writes the front
-//! could not see, it is `None` (`failed probe_failed`), never a default.
-//! `closed` and `claim_held` are not observable from the journal and read
-//! `false`.
+//! A step record also carries a record-only reconstruction of the outcome
+//! ledger's classification (`ledger_class` / `ledger_reason`), computed here
+//! by calling pure `outcome_ledger::parse_outcome_line` and `classify` against
+//! a post-state inferred solely from the run's pick journal. Nothing the
+//! ledger *does* is applied here: no effect, no cooldown, no forge read. The
+//! two can disagree (a red-CI rejection is `refused ci_failing` here and
+//! `failed unclassified` to the ledger, which reads an unchanged item with a
+//! verdict line as a failure), and the record shows both. The journal-derived
+//! post-state marks `moved` on any non-marker write on the item; with no
+//! readable journal, or writes the agent `gh` front could not see, it is
+//! `None` (`failed probe_failed`), never a default. `closed` and `claim_held`
+//! are not observable from the journal and read `false`.
+//!
+//! Live control paths do not consume these record-only fields:
+//! `sweep_registry::step_spawn::capture::end_step` reads the step's own
+//! dispatch section once for the captain release and `loom.sweep` close, and
+//! `step_dispatch::step_end::settle` separately settles the local outcome
+//! ledger from the dispatch-local line and the claim release's noted
+//! post-state or a fresh forge read. A `failed / probe_failed` in
+//! `pass.verdict`'s `ledger_*` therefore reports a missing or unobservable
+//! pick journal, never a settlement forge-probe failure or failure cooldown.
 //!
 //! # Volume
 //!

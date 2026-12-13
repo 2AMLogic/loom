@@ -1184,6 +1184,18 @@ mod champion {
                 "skipped",
                 Some("ci_pending"),
             ),
+            (
+                "`CHAMPION-STEP mode=pr item=7 outcome=held head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`\n",
+                "noop",
+                "held",
+                None,
+            ),
+            (
+                "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"Summary.\\n\\nCHAMPION-STEP mode=pr item=7 outcome=not-eligible\"}}\n",
+                "refused",
+                "not_eligible",
+                None,
+            ),
         ] {
             let a = closed_step(m, 7, "", body).attributes;
             assert_eq!(a[CLASS], class, "{body}");
