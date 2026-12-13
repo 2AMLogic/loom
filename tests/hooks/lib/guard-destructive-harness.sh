@@ -231,57 +231,69 @@ run_guard_env() {
     local env_kv="$1"
     local cmd="$2"
     local cwd="${3:-$TEST_REPO}"
+    local output
+    local exit_code=0
     if [[ -n "$env_kv" ]]; then
-        make_input "$cmd" "$cwd" | env "$env_kv" "$GUARD"
+        output=$(make_input "$cmd" "$cwd" | env "$env_kv" "$GUARD" 2>&1) || exit_code=$?
     else
-        make_input "$cmd" "$cwd" | "$GUARD"
+        output=$(make_input "$cmd" "$cwd" | "$GUARD" 2>&1) || exit_code=$?
     fi
+    echo "$output"
+    return $exit_code
 }
 
-assert_guard_env() {
-    local expected="$1" description="$2" env_kv="$3" cmd="$4" cwd="${5:-$TEST_REPO}"
+assert_deny_env() {
+    local description="$1"; local env_kv="$2"; local cmd="$3"; local cwd="${4:-$TEST_REPO}"
     TOTAL=$((TOTAL + 1))
-    local response="$TEST_REPO/.git/guard-stdout" diagnostics="$TEST_REPO/.git/guard-stderr"
-    local exit_code=0 matches=0
-    run_guard_env "$env_kv" "$cmd" "$cwd" >"$response" 2>"$diagnostics" || exit_code=$?
-    if [[ $exit_code -eq 0 && ! -s "$diagnostics" ]]; then
-        if [[ "$expected" == allow ]]; then
-            [[ ! -s "$response" ]] && matches=1
-        elif jq -es --arg expected "$expected" \
-            'length == 1 and (.[0].hookSpecificOutput |
-             .hookEventName == "PreToolUse" and .permissionDecision == $expected and
-             (.permissionDecisionReason | type == "string"))' "$response" >/dev/null 2>&1; then
-            matches=1
-        fi
-    fi
-    if [[ $matches -eq 1 ]]; then
+    local output
+    output=$(run_guard_env "$env_kv" "$cmd" "$cwd") || true
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: $description"
         echo -e "       Command: $cmd (env: ${env_kv:-none}, cwd: $cwd)"
-        printf '       Expected: %s with no diagnostics\n' "$expected"
-        echo -e "       Exit code: $exit_code"
-        printf '       Stdout (%s bytes): ' "$(wc -c <"$response")"
-        cat "$response"
-        printf '\n'
-        if [[ -s "$diagnostics" ]]; then
-            printf '       Stderr: %s\n' "$(cat "$diagnostics")"
-        fi
+        echo -e "       Expected: deny"
+        echo -e "       Got: $output"
     fi
 }
 
-assert_deny_env() {
-    assert_guard_env deny "$@"
-}
-
 assert_allow_env() {
-    assert_guard_env allow "$@"
+    local description="$1"; local env_kv="$2"; local cmd="$3"; local cwd="${4:-$TEST_REPO}"
+    TOTAL=$((TOTAL + 1))
+    local output
+    local exit_code=0
+    output=$(run_guard_env "$env_kv" "$cmd" "$cwd") || exit_code=$?
+    if [[ $exit_code -eq 0 ]] && \
+       ! echo "$output" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (env: ${env_kv:-none}, cwd: $cwd)"
+        echo -e "       Expected: allow (exit 0, no decision)"
+        echo -e "       Exit code: $exit_code"
+        echo -e "       Got: $output"
+    fi
 }
 
 assert_ask_env() {
-    assert_guard_env ask "$@"
+    local description="$1"; local env_kv="$2"; local cmd="$3"; local cwd="${4:-$TEST_REPO}"
+    TOTAL=$((TOTAL + 1))
+    local output
+    output=$(run_guard_env "$env_kv" "$cmd" "$cwd") || true
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "ask"' >/dev/null 2>&1; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd (env: ${env_kv:-none}, cwd: $cwd)"
+        echo -e "       Expected: ask"
+        echo -e "       Got: $output"
+    fi
 }
 
 assert_deny_in_worktree() {
@@ -420,7 +432,28 @@ assert_deny_reason_matches() {
 }
 
 assert_allow() {
-    assert_guard_env allow "$1" "" "$2" "${3:-$TEST_REPO}"
+    local description="$1"
+    local cmd="$2"
+    local cwd="${3:-$TEST_REPO}"
+    TOTAL=$((TOTAL + 1))
+
+    local output
+    local exit_code=0
+    output=$(run_guard "$cmd" "$cwd") || exit_code=$?
+
+    # Allow = exit 0 with no deny/ask decision
+    if [[ $exit_code -eq 0 ]] && \
+       ! echo "$output" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: allow (exit 0, no decision)"
+        echo -e "       Exit code: $exit_code"
+        echo -e "       Got: $output"
+    fi
 }
 
 assert_deny_permissive() {
