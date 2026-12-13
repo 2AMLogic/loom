@@ -88,6 +88,10 @@ check_second_review() {
     expect "$where judge requires the precise proof reason" "$prompt" 'awaiting-second-runtime'
     expect "$where judge checks the current runtime" "$prompt" "\$LOOM_RUNTIME"
     expect "$where judge checks the proof exit code" "$prompt" 'exit 10'
+    expect "$where judge covers the first bound review" "$prompt" 'no-attributed-approval'
+    expect "$where judge requires Champion's protected hold" "$prompt" 'state=waiting head=<live head>'
+    expect "$where judge requires the blocked label" "$prompt" 'loom:blocked'
+    expect "$where judge leaves an ordinary approved PR judged" "$prompt" 'ordinary approved PR'
 }
 
 check_second_review "$(<"$REPO_ROOT/defaults/roles/minimal/judge.md")" "minimal" "already_judged"
