@@ -604,6 +604,276 @@ fn host_points_skip_unmeasured_fields() {
         ]
     );
     assert!(HostResources::default().points().is_empty());
+    assert!(HostResources::default().root_volume_points().is_empty());
+}
+
+#[test]
+fn host_disk_fixtures_export_root_beside_worktree_readings() {
+    use crate::disk_headroom::{parse_df_disk_bytes, HostDiskSample};
+
+    const ROOT_FULL: &str =
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 1000 1000 0 100% /\n";
+    const ROOT_HEALTHY: &str =
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 1000 200 800 20% /\n";
+    const WORKTREE_HEALTHY: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/scratch 5000 1000 4000 20% /scratch\n";
+    const WORKTREE_FULL: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/scratch 5000 5000 0 100% /scratch\n";
+    const EQUAL_CAPACITY: &str =
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 4096 2048 2048 50% /x\n";
+    const KIB: u64 = 1024;
+
+    let disks = |worktree_df: Option<&str>, root_df: Option<&str>, shared: Option<bool>| {
+        let read = |df: Option<&str>| df.map_or((None, None), parse_df_disk_bytes);
+        let (worktree_free, worktree_total) = read(worktree_df);
+        let (root_free, root_total) = read(root_df);
+        HostDiskSample {
+            worktree_free,
+            worktree_total,
+            root_free,
+            root_total,
+            root_shared_with_worktree: shared,
+        }
+    };
+    let exported = |disks: HostDiskSample| {
+        let resources = HostResources::from(disks);
+        (resources.points(), resources.root_volume_points())
+    };
+    let int = |name: MetricName, value: i64| MetricPoint::int(name, value);
+    let wt_healthy = [
+        int(MetricName::HostWorktreeVolumeFreeBytes, 4000 * KIB as i64),
+        int(MetricName::HostWorktreeVolumeTotalBytes, 5000 * KIB as i64),
+    ];
+    let root_full = [
+        int(MetricName::HostRootVolumeFreeBytes, 0),
+        int(MetricName::HostRootVolumeTotalBytes, 1000 * KIB as i64),
+        int(MetricName::HostRootVolumeSharedWithWorktree, 0),
+    ];
+    let root_healthy_distinct = [
+        int(MetricName::HostRootVolumeFreeBytes, 800 * KIB as i64),
+        int(MetricName::HostRootVolumeTotalBytes, 1000 * KIB as i64),
+        int(MetricName::HostRootVolumeSharedWithWorktree, 0),
+    ];
+
+    // Separate filesystems: `/` full, worktree volume healthy.
+    assert_eq!(
+        exported(disks(Some(WORKTREE_HEALTHY), Some(ROOT_FULL), Some(false))),
+        (wt_healthy.to_vec(), root_full.to_vec())
+    );
+    // Separate filesystems: worktree volume full, `/` healthy.
+    assert_eq!(
+        exported(disks(Some(WORKTREE_FULL), Some(ROOT_HEALTHY), Some(false))),
+        (
+            vec![
+                int(MetricName::HostWorktreeVolumeFreeBytes, 0),
+                int(MetricName::HostWorktreeVolumeTotalBytes, 5000 * KIB as i64),
+            ],
+            root_healthy_distinct.to_vec()
+        )
+    );
+    // One shared filesystem: equal readings and the relationship reads 1.
+    let shared_points = exported(disks(Some(EQUAL_CAPACITY), Some(EQUAL_CAPACITY), Some(true))).1;
+    assert_eq!(
+        shared_points,
+        vec![
+            int(MetricName::HostRootVolumeFreeBytes, 2048 * KIB as i64),
+            int(MetricName::HostRootVolumeTotalBytes, 4096 * KIB as i64),
+            int(MetricName::HostRootVolumeSharedWithWorktree, 1),
+        ]
+    );
+    // Distinct filesystems reporting equal capacities are still distinct.
+    let equal_points = exported(disks(Some(EQUAL_CAPACITY), Some(EQUAL_CAPACITY), Some(false))).1;
+    assert_eq!(equal_points[0].value, shared_points[0].value);
+    assert_eq!(equal_points[1].value, shared_points[1].value);
+    assert_eq!(equal_points[2].value, MetricValue::Int(0));
+
+    // A failed `/` probe omits only the root readings.
+    let (points, root_points) = exported(disks(Some(WORKTREE_HEALTHY), None, Some(false)));
+    assert_eq!(points, wt_healthy.to_vec());
+    assert_eq!(root_points, vec![int(MetricName::HostRootVolumeSharedWithWorktree, 0)]);
+    // A failed worktree probe omits only the worktree readings.
+    let (points, root_points) = exported(disks(None, Some(ROOT_HEALTHY), Some(false)));
+    assert!(points.is_empty());
+    assert_eq!(root_points, root_healthy_distinct.to_vec());
+    // An indeterminate relationship is absent, readings intact.
+    let (points, root_points) = exported(disks(Some(WORKTREE_HEALTHY), Some(ROOT_FULL), None));
+    assert_eq!(points, wt_healthy.to_vec());
+    assert_eq!(root_points, root_full[..2].to_vec());
+    assert_eq!(exported(HostDiskSample::default()), (Vec::new(), Vec::new()));
+}
+
+#[test]
+fn host_root_volume_recovery_resumes_each_probe_independently() {
+    use crate::disk_headroom::{parse_df_disk_bytes, HostDiskSample};
+
+    const ROOT_FULL: &str =
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 1000 1000 0 100% /\n";
+    const ROOT_HEALTHY: &str =
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 1000 200 800 20% /\n";
+    const WORKTREE_HEALTHY: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/scratch 5000 1000 4000 20% /scratch\n";
+    const WORKTREE_FULL: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/scratch 5000 5000 0 100% /scratch\n";
+
+    let read = |df: &str| parse_df_disk_bytes(df);
+    let disks = |worktree_df: Option<&str>, root_df: Option<&str>, shared: Option<bool>| {
+        let (worktree_free, worktree_total) = worktree_df.map_or((None, None), read);
+        let (root_free, root_total) = root_df.map_or((None, None), read);
+        HostDiskSample {
+            worktree_free,
+            worktree_total,
+            root_free,
+            root_total,
+            root_shared_with_worktree: shared,
+        }
+    };
+    let (queue, sink) = sink();
+    // `/` fails, then recovers to a measured 0; the worktree reading never wavers.
+    sink.emit_metrics(
+        HostResources::from(disks(Some(WORKTREE_HEALTHY), None, Some(false))).points(),
+    );
+    sink.emit_metrics(
+        HostResources::from(disks(Some(WORKTREE_HEALTHY), None, Some(false))).root_volume_points(),
+    );
+    sink.emit_metrics(
+        HostResources::from(disks(Some(WORKTREE_HEALTHY), Some(ROOT_FULL), Some(false))).points(),
+    );
+    sink.emit_metrics(
+        HostResources::from(disks(Some(WORKTREE_HEALTHY), Some(ROOT_FULL), Some(false)))
+            .root_volume_points(),
+    );
+    // The worktree probe fails, then recovers to a measured 0; `/` never wavers.
+    sink.emit_metrics(HostResources::from(disks(None, Some(ROOT_HEALTHY), Some(false))).points());
+    sink.emit_metrics(
+        HostResources::from(disks(None, Some(ROOT_HEALTHY), Some(false))).root_volume_points(),
+    );
+    sink.emit_metrics(
+        HostResources::from(disks(Some(WORKTREE_FULL), Some(ROOT_HEALTHY), Some(false))).points(),
+    );
+    sink.emit_metrics(
+        HostResources::from(disks(Some(WORKTREE_FULL), Some(ROOT_HEALTHY), Some(false)))
+            .root_volume_points(),
+    );
+
+    let queued = queue.0.lock().unwrap();
+    let names: Vec<Vec<MetricName>> = queued
+        .iter()
+        .map(|env| match &env.record {
+            TelemetryRecord::MetricPoints(record) => record.points.iter().map(|p| p.name).collect(),
+            other => panic!("expected metric.points, got {other:?}"),
+        })
+        .collect();
+    let names_of = |index: usize, name: MetricName, value: i64| {
+        let TelemetryRecord::MetricPoints(record) = &queued[index].record else {
+            panic!("expected metric.points");
+        };
+        record
+            .points
+            .iter()
+            .any(|p| p.name == name && p.value == MetricValue::Int(value))
+    };
+    // Four ticks: tick 1 emits worktree + relationship, tick 2 emits both,
+    // tick 3 emits only root (empty worktree batch is dropped), tick 4 emits both.
+    assert_eq!(names.len(), 7);
+    assert_eq!(names[0].len(), 2);
+    assert_eq!(names[1], vec![MetricName::HostRootVolumeSharedWithWorktree]);
+    assert!(
+        !names_of(1, MetricName::HostRootVolumeFreeBytes, 0),
+        "a failed probe is not a 0"
+    );
+    assert!(
+        names_of(3, MetricName::HostRootVolumeFreeBytes, 0),
+        "the recovered reading is a measured 0"
+    );
+    assert_eq!(names[4], root_healthy_names());
+    assert!(names_of(5, MetricName::HostWorktreeVolumeFreeBytes, 0));
+    assert_eq!(names[6], root_healthy_names());
+}
+
+fn root_healthy_names() -> Vec<MetricName> {
+    vec![
+        MetricName::HostRootVolumeFreeBytes,
+        MetricName::HostRootVolumeTotalBytes,
+        MetricName::HostRootVolumeSharedWithWorktree,
+    ]
+}
+
+#[test]
+fn host_root_volume_batch_preserves_legacy_reader_and_new_reader_compatibility() {
+    #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    enum LegacyHostMetricName {
+        #[serde(rename = "loom.host.memory.available_bytes")]
+        MemoryAvailable,
+        #[serde(rename = "loom.host.worktree_volume.free_bytes")]
+        WorktreeVolumeFree,
+        #[serde(rename = "loom.host.worktree_volume.total_bytes")]
+        WorktreeVolumeTotal,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct LegacyMetricPoint {
+        name: LegacyHostMetricName,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct LegacyMetricPointsRecord {
+        points: Vec<LegacyMetricPoint>,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct LegacyEnvelope {
+        record: LegacyMetricPointsRecord,
+    }
+
+    let (queue, sink) = sink();
+    let resources = HostResources {
+        memory_available: Some(1024),
+        worktree_volume_free: Some(2048),
+        worktree_volume_total: Some(4096),
+        root_volume_free: Some(0),
+        root_volume_total: Some(8192),
+        root_volume_shared_with_worktree: Some(false),
+        ..HostResources::default()
+    };
+    sink.emit_metrics(resources.points());
+    sink.emit_metrics(resources.root_volume_points());
+    let queued = queue.0.lock().unwrap();
+    assert_eq!(queued.len(), 2);
+
+    let raw_envelopes: Vec<String> = queued
+        .iter()
+        .map(|env| serde_json::to_string(env).unwrap())
+        .collect();
+
+    // An older reader rejects only the root-volume batch and keeps the host
+    // and worktree points of the legacy batch.
+    let legacy_decoded: Vec<LegacyEnvelope> = raw_envelopes
+        .iter()
+        .filter_map(|raw| serde_json::from_str::<LegacyEnvelope>(raw).ok())
+        .collect();
+    assert_eq!(legacy_decoded.len(), 1);
+    let legacy_names: Vec<&LegacyHostMetricName> = legacy_decoded[0]
+        .record
+        .points
+        .iter()
+        .map(|p| &p.name)
+        .collect();
+    assert_eq!(
+        legacy_names,
+        vec![
+            &LegacyHostMetricName::MemoryAvailable,
+            &LegacyHostMetricName::WorktreeVolumeFree,
+            &LegacyHostMetricName::WorktreeVolumeTotal,
+        ]
+    );
+    assert!(
+        serde_json::from_str::<LegacyEnvelope>(&raw_envelopes[1]).is_err(),
+        "the root-volume batch is the one an older reader cannot decode"
+    );
+
+    // A new reader accepts the old-shaped batch whole.
+    let new_decoded_old: TelemetryEnvelope = serde_json::from_str(&raw_envelopes[0]).unwrap();
+    let TelemetryRecord::MetricPoints(old_record) = new_decoded_old.record else {
+        panic!("expected metric.points");
+    };
+    assert_eq!(old_record.points.len(), 3);
 }
 
 #[test]

@@ -2001,6 +2001,8 @@ Every other name is a **`Gauge`**:
 | `loom.host.swap.used_bytes`, `loom.host.swap.total_bytes` | bytes | `host.health` interval |
 | `loom.agent_scope.peak_memory_bytes` (`repo`) | bytes | once per finished agent scope, sweep or role agent (cgroup `memory.peak`, #11094); `repo` is `(unattributed)` for a scope outside every workspace; absent without cgroup v2 |
 | `loom.host.worktree_volume.free_bytes`, `loom.host.worktree_volume.total_bytes` | bytes | `host.health` interval |
+| `loom.host.root_volume.free_bytes`, `loom.host.root_volume.total_bytes` | bytes | `host.health` interval |
+| `loom.host.root_volume.shared_with_worktree` | `1` (boolean gauge) | `host.health` interval |
 | `loom.host.codex_workspace_volume.used_bytes` (`account` = seat name) | bytes | when that seat is measured, one seat attempted every three minutes |
 | `loom.host.codex_workspace_volume.total_used_bytes` | bytes | after a pass with fresh readings for the complete inventory |
 | `loom.queue.issues` | count | every work-finder tick |
@@ -2013,6 +2015,28 @@ Every other name is a **`Gauge`**:
 | `loom.dispatch.busy_slots` (`role`; step series also carry `pool="step"` and `loom.daemon.process_instance_id`), `loom.dispatch.role_max_concurrent`, `loom.dispatch.role_idle_slots` | count | every work-finder tick |
 | `loom.dispatch.running_oldest_age_sec` (`role`, `pool="step"`), `loom.dispatch.running_by_age` (`role`, `pool="step"`, `age`), #12873 | seconds, count | every work-finder tick (default 60 s) once a registry has published its steps; the oldest age only for a role with a live step |
 | `loom.dispatch.running_by_points` (`role`, `pool="step"`, `points`), #12957 | count | every work-finder tick (default 60 s) once a registry has published its steps, `0` included |
+
+The root-volume gauges (#17404) sample `/` as seen by the daemon at the
+`host.health` cadence alongside the worktree-volume gauges, scoped by the
+existing OTLP `host.id` resource attribute with no extra labels, paths, device
+identifiers, or mount lists:
+
+- `loom.host.root_volume.free_bytes` (`By`) reports integer bytes available to
+  unprivileged processes on `/`.
+- `loom.host.root_volume.total_bytes` (`By`) reports total integer capacity of
+  `/`.
+- `loom.host.root_volume.shared_with_worktree` (`1`) is `1` when `/` and the
+  resolved worktree probe path share the same filesystem identity, `0` when
+  they are on distinct filesystems (even if both report identical capacities),
+  and omitted when the relationship is indeterminate.
+
+Measured `0` is emitted as `0`. Each filesystem probe is independent: a failed
+`/` probe omits only the root-volume capacity gauges while keeping worktree
+readings intact, and a failed worktree probe omits only the worktree readings
+while keeping root readings intact. Readings resume on the next successful
+tick. Root-volume points are emitted in their own `metric.points` batch so
+older readers that reject unknown `MetricName` variants retain the existing
+host and worktree points.
 
 The Codex workspace volume gauges (#14678) report allocated bytes on the
 worker's discovered private workspace volumes. Each three-minute tick advances

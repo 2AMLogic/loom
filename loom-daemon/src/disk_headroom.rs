@@ -174,17 +174,11 @@ pub fn path_free_gb(path: &Path) -> Option<u64> {
     parse_df_available_gb(&df_probe_output(probe)?)
 }
 
-/// Free and total **bytes** on the worktree-root filesystem for `repo_root`,
-/// from one `df -Pk` sample (Issue #8860), without an integer-GB floor, for the OTLP host-resource gauges. Same "unknown !=
-/// zero" contract: each half is `None` when unmeasurable.
+/// Parse `(available_bytes, total_bytes)` from `df -Pk` output.
 #[must_use]
-pub fn worktree_root_disk_bytes(repo_root: &Path) -> (Option<u64>, Option<u64>) {
-    let wt_root = worktree_root(repo_root);
-    let Some(output) = df_probe_output(nearest_existing_ancestor(&wt_root)) else {
-        return (None, None);
-    };
+pub fn parse_df_disk_bytes(df_output: &str) -> (Option<u64>, Option<u64>) {
     let column_bytes = |index: usize| -> Option<u64> {
-        let kb: u64 = output
+        let kb: u64 = df_output
             .lines()
             .nth(1)?
             .split_whitespace()
@@ -194,6 +188,98 @@ pub fn worktree_root_disk_bytes(repo_root: &Path) -> (Option<u64>, Option<u64>) 
         Some(kb.saturating_mul(1024))
     };
     (column_bytes(3), column_bytes(1))
+}
+
+/// The probe path for `/` as seen by the daemon.
+const ROOT_PROBE_PATH: &str = "/";
+
+/// Filesystem identity of `path` (`st_dev`), `None` when it cannot be read.
+#[cfg(unix)]
+fn filesystem_id(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|meta| meta.dev())
+}
+
+#[cfg(not(unix))]
+fn filesystem_id(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// `Some(true)` when two known filesystem ids are equal, `None` when either
+/// is unknown.
+#[must_use]
+fn same_filesystem(a: Option<u64>, b: Option<u64>) -> Option<bool> {
+    Some(a? == b?)
+}
+
+/// Capacity readings for the worktree-root volume and `/`, plus whether the
+/// two resolved probe paths are the same filesystem. Every field is
+/// independent: `None` means unmeasurable, never zero (#4164).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HostDiskSample {
+    pub worktree_free: Option<u64>,
+    pub worktree_total: Option<u64>,
+    pub root_free: Option<u64>,
+    pub root_total: Option<u64>,
+    pub root_shared_with_worktree: Option<bool>,
+}
+
+/// Free and total **bytes** on the worktree-root filesystem for `repo_root`,
+/// from one `df -Pk` sample (Issue #8860), without an integer-GB floor, for the OTLP host-resource gauges. Same "unknown !=
+/// zero" contract: each half is `None` when unmeasurable.
+#[must_use]
+pub fn worktree_root_disk_bytes(repo_root: &Path) -> (Option<u64>, Option<u64>) {
+    let wt_root = worktree_root(repo_root);
+    let Some(output) = df_probe_output(nearest_existing_ancestor(&wt_root)) else {
+        return (None, None);
+    };
+    parse_df_disk_bytes(&output)
+}
+
+/// Combine the two probe paths' readings. `probe` is the `df -Pk` sample for a
+/// path and `identity` its filesystem id. One probe serves both volumes when
+/// the paths share a filesystem; otherwise each is probed on its own, so a
+/// failed probe blanks only its own volume. The relationship comes from
+/// `identity` alone (distinct filesystems can report equal capacities), so it
+/// stays known when a probe fails and is `None` when an identity is unreadable.
+fn resolve_host_disks(
+    worktree_probe: &Path,
+    root_probe: &Path,
+    probe: impl Fn(&Path) -> Option<String>,
+    identity: impl Fn(&Path) -> Option<u64>,
+) -> HostDiskSample {
+    let shared = same_filesystem(identity(root_probe), identity(worktree_probe));
+    let bytes = |path: &Path| {
+        probe(path)
+            .as_deref()
+            .map_or((None, None), parse_df_disk_bytes)
+    };
+    let (worktree_free, worktree_total) = bytes(worktree_probe);
+    let (root_free, root_total) = if shared == Some(true) {
+        (worktree_free, worktree_total)
+    } else {
+        bytes(root_probe)
+    };
+    HostDiskSample {
+        worktree_free,
+        worktree_total,
+        root_free,
+        root_total,
+        root_shared_with_worktree: shared,
+    }
+}
+
+/// Sample the worktree-root volume and `/` for the host-resource gauges
+/// (#17404): `/` can fill up while the worktree volume still looks healthy.
+#[must_use]
+pub fn sample_host_disks(repo_root: &Path) -> HostDiskSample {
+    let wt_root = worktree_root(repo_root);
+    resolve_host_disks(
+        nearest_existing_ancestor(&wt_root),
+        Path::new(ROOT_PROBE_PATH),
+        df_probe_output,
+        filesystem_id,
+    )
 }
 
 /// Whole GB (integer floor) from a byte count — the same rounding
@@ -379,5 +465,198 @@ mod tests {
         std::env::set_var("PATH", old_path);
 
         assert_eq!(result, None, "a failing df must yield None (unmeasurable), not a fake Some(0)");
+    }
+
+    // ===================================================================
+    // sample_host_disks — `/` beside the worktree volume (#17404)
+    // ===================================================================
+
+    const ROOT_FULL_DF: &str =
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 1000 1000 0 100% /\n";
+    const WORKTREE_HEALTHY_DF: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/scratch 5000 1000 4000 20% /scratch\n";
+    const WORKTREE_FULL_DF: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/scratch 5000 5000 0 100% /scratch\n";
+    const ROOT_HEALTHY_DF: &str =
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 1000 200 800 20% /\n";
+
+    fn df(total_k: u64, avail_k: u64) -> String {
+        format!("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x {total_k} {} {avail_k} 1% /\n", total_k - avail_k)
+    }
+
+    fn kb(k: u64) -> u64 {
+        k * 1024
+    }
+
+    fn resolve(
+        worktree: Option<String>,
+        root: Option<String>,
+        worktree_id: Option<u64>,
+        root_id: Option<u64>,
+    ) -> HostDiskSample {
+        resolve_host_disks(
+            Path::new("/scratch/wt"),
+            Path::new(ROOT_PROBE_PATH),
+            |path| {
+                if path == Path::new("/scratch/wt") {
+                    worktree.clone()
+                } else {
+                    root.clone()
+                }
+            },
+            |path| {
+                if path == Path::new("/scratch/wt") {
+                    worktree_id
+                } else {
+                    root_id
+                }
+            },
+        )
+    }
+
+    #[test]
+    fn test_root_full_while_worktree_volume_is_healthy() {
+        let sample = resolve(
+            Some(WORKTREE_HEALTHY_DF.into()),
+            Some(ROOT_FULL_DF.into()),
+            Some(20),
+            Some(10),
+        );
+        assert_eq!(sample.worktree_free, Some(kb(4000)));
+        assert_eq!(sample.worktree_total, Some(kb(5000)));
+        assert_eq!(sample.root_free, Some(0));
+        assert_eq!(sample.root_total, Some(kb(1000)));
+        assert_eq!(sample.root_shared_with_worktree, Some(false));
+    }
+
+    #[test]
+    fn test_worktree_volume_full_while_root_is_healthy() {
+        let sample = resolve(
+            Some(WORKTREE_FULL_DF.into()),
+            Some(ROOT_HEALTHY_DF.into()),
+            Some(20),
+            Some(10),
+        );
+        assert_eq!(sample.worktree_free, Some(0));
+        assert_eq!(sample.root_free, Some(kb(800)));
+        assert_eq!(sample.root_total, Some(kb(1000)));
+        assert_eq!(sample.root_shared_with_worktree, Some(false));
+    }
+
+    #[test]
+    fn test_shared_filesystem_reads_one_probe_for_both_volumes() {
+        let probes = std::cell::Cell::new(0);
+        let sample = resolve_host_disks(
+            Path::new("/home/wt"),
+            Path::new(ROOT_PROBE_PATH),
+            |_| {
+                probes.set(probes.get() + 1);
+                Some(ROOT_HEALTHY_DF.into())
+            },
+            |_| Some(7),
+        );
+        assert_eq!(probes.get(), 1);
+        assert_eq!(sample.root_free, Some(kb(800)));
+        assert_eq!(sample.root_total, Some(kb(1000)));
+        assert_eq!(sample.worktree_free, sample.root_free);
+        assert_eq!(sample.worktree_total, sample.root_total);
+        assert_eq!(sample.root_shared_with_worktree, Some(true));
+    }
+
+    #[test]
+    fn test_distinct_filesystems_with_equal_capacity_are_not_shared() {
+        let equal = df(4096, 2048);
+        let sample = resolve(Some(equal.clone()), Some(equal), Some(42), Some(43));
+        assert_eq!(sample.root_free, Some(kb(2048)));
+        assert_eq!(sample.root_total, Some(kb(4096)));
+        assert_eq!(sample.root_shared_with_worktree, Some(false));
+    }
+
+    #[test]
+    fn test_a_failed_root_probe_leaves_the_worktree_readings_intact() {
+        let sample = resolve(Some(WORKTREE_HEALTHY_DF.into()), None, Some(20), Some(10));
+        assert_eq!(sample.root_free, None);
+        assert_eq!(sample.root_total, None);
+        assert_eq!(sample.worktree_free, Some(kb(4000)));
+        assert_eq!(sample.worktree_total, Some(kb(5000)));
+        assert_eq!(sample.root_shared_with_worktree, Some(false));
+    }
+
+    #[test]
+    fn test_a_failed_worktree_probe_leaves_the_root_readings_intact() {
+        let sample = resolve(None, Some(ROOT_HEALTHY_DF.into()), Some(20), Some(10));
+        assert_eq!(sample.worktree_free, None);
+        assert_eq!(sample.worktree_total, None);
+        assert_eq!(sample.root_free, Some(kb(800)));
+        assert_eq!(sample.root_total, Some(kb(1000)));
+        assert_eq!(sample.root_shared_with_worktree, Some(false));
+    }
+
+    #[test]
+    fn test_an_unreadable_filesystem_identity_leaves_the_relationship_unknown() {
+        for (worktree_id, root_id) in [(None, Some(10)), (Some(20), None), (None, None)] {
+            let sample = resolve(
+                Some(WORKTREE_HEALTHY_DF.into()),
+                Some(ROOT_HEALTHY_DF.into()),
+                worktree_id,
+                root_id,
+            );
+            assert_eq!(sample.root_shared_with_worktree, None);
+            assert_eq!(sample.worktree_free, Some(kb(4000)));
+            assert_eq!(sample.root_free, Some(kb(800)));
+        }
+    }
+
+    #[test]
+    fn test_malformed_df_output_blanks_only_its_own_volume() {
+        let sample = resolve(
+            Some("only a header line\n".into()),
+            Some(ROOT_HEALTHY_DF.into()),
+            Some(20),
+            Some(10),
+        );
+        assert_eq!((sample.worktree_free, sample.worktree_total), (None, None));
+        assert_eq!(sample.root_free, Some(kb(800)));
+    }
+
+    #[test]
+    fn test_each_probe_recovers_on_the_next_successful_tick() {
+        let failing_root = resolve(Some(WORKTREE_HEALTHY_DF.into()), None, Some(20), Some(10));
+        let recovered_root = resolve(
+            Some(WORKTREE_HEALTHY_DF.into()),
+            Some(ROOT_FULL_DF.into()),
+            Some(20),
+            Some(10),
+        );
+        assert_eq!(failing_root.root_free, None);
+        assert_eq!(recovered_root.root_free, Some(0));
+
+        let failing_worktree = resolve(None, Some(ROOT_HEALTHY_DF.into()), Some(20), Some(10));
+        let recovered_worktree = resolve(
+            Some(WORKTREE_FULL_DF.into()),
+            Some(ROOT_HEALTHY_DF.into()),
+            Some(20),
+            Some(10),
+        );
+        assert_eq!(failing_worktree.worktree_free, None);
+        assert_eq!(recovered_worktree.worktree_free, Some(0));
+
+        let unknown_then_shared =
+            resolve(Some(WORKTREE_HEALTHY_DF.into()), Some(ROOT_HEALTHY_DF.into()), None, Some(20));
+        assert_eq!(unknown_then_shared.root_shared_with_worktree, None);
+    }
+
+    #[test]
+    #[serial]
+    fn test_sample_host_disks_measures_root_on_the_live_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sample = sample_host_disks(tmp.path());
+        assert!(sample.root_free.is_some(), "df -Pk / must be measurable");
+        assert!(sample.root_total.is_some());
+        assert!(sample.worktree_free.is_some());
+        assert!(sample.root_shared_with_worktree.is_some());
+        if sample.root_shared_with_worktree == Some(true) {
+            assert_eq!(sample.root_free, sample.worktree_free);
+            assert_eq!(sample.root_total, sample.worktree_total);
+        }
+        assert!(sample.root_free <= sample.root_total);
     }
 }
