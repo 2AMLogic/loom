@@ -3282,19 +3282,20 @@ Live control paths use separate evidence:
   `sweep_registry/step_ledger.rs`) separately classifies the ended step using
   the dispatch-local outcome line (`step_end::outcome_line`) and the **real
   forge post-state** — the claim release's noted read (`ended::take_post`) or a
-  fresh forge REST read (`fetch_issue_object`). `outcome_ledger::effect_of`
-  selects and applies the actual effect (for example, `Effect::ForgeLadder`
-  writing a head-pinned `<!-- loom:reeval ... head=<sha> -->` rung for a
-  Champion `held` outcome, or a local failure cooldown on an actual failure).
+  fresh forge REST read (`fetch_issue_object`). The registry applies the effect
+  selected by `outcome_ledger::effect_of`. For a Champion `held` outcome,
+  `Effect::ForgeLadder` writes a head-pinned
+  `<!-- loom:reeval ... head=<sha> -->` rung.
 
 To identify a settlement probe failure, look at the settlement log or the
 terminal `step.item.<N>.ended` bus event. When the claim release supplies no
 post-state and the fresh forge REST read is unavailable, `resolve_post`
 returns `None`. A step that requires that post-state settles as
-`failed / probe_failed`. The daemon settlement log records
-(`work_finder: <role> step on #<N> (<sweep_id>) classified failed probe_failed`),
-and the bus event carries top-level `class=failed` and
-`reason=probe_failed`. A fast settlement failure arms a local failure window.
+`failed / probe_failed`. Look for
+`work_finder: <role> step on #<N> (<sweep_id>) classified failed probe_failed`
+in the daemon settlement log. The bus event carries top-level `class=failed`
+and `reason=probe_failed`. A fast Champion settlement failure arms a local
+failure window.
 
 **Champion merge gate (`champion_merge_v3`, `step=champion_pr`).**
 `merged` is `verdict`. `refused` carries `ci_failing`, `conflict`, `label`,
