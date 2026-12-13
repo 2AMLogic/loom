@@ -13963,7 +13963,7 @@ function change_function_binding(verb, words, count, arg, conditional,   flags, 
 # run in a child process. The shell inventory rules out other builtins and
 # keywords, and an unparsed wrapper option cannot prove an executable name.
 function command_preserves_options(verb) {
-    if (verb ~ /^(:|true|false|test|\[|return|echo|printf|pwd|cd|pushd|popd)$/) return 1
+    if (verb ~ /^(:|true|false|test|\[|return|echo|printf|pwd|cd|pushd|popd|dirs)$/) return 1
     return shell_words != "" && verb !~ /^-/ && verb ~ /^[[:alnum:]_.\/:+-]+$/ &&
         !index(shell_words, "\n" verb "\n")
 }
@@ -14129,12 +14129,18 @@ function write_join_redirects(text, start,   k) {
 # The current shell owns these bindings. A possible attribute change (for
 # example readonly or nameref) prevents proving a later write to the name.
 function set_write_path(name, value, conditional) {
+    if (name == "PWD") {
+        note_path_value_change(name)
+        if (group_function[sw_depth] != "")
+            note_path_value_change(name, group_id[sw_depth])
+        return
+    }
     if (write_path_attrs[name] || (conditional && value != write_path_value[name])) value = UNK
     write_path_value[name] = value
 }
 function forget_write_paths(ordinary_only,   name) {
     for (name in write_path_value) {
-        if (ordinary_only && (name == "HOME" || name == "CDPATH")) continue
+        if (ordinary_only && name ~ /^(HOME|CDPATH|DIRSTACK)$/) continue
         write_path_value[name] = UNK
         write_path_attrs[name] = 1
     }
@@ -14145,7 +14151,10 @@ function note_path_value_change(target, definition,   name) {
     for (name in write_path_value) {
         if (name != target && target != UNK) continue
         if (definition) group_changes_path[definition, name] = 1
-        else write_path_value[name] = UNK
+        else {
+            write_path_value[name] = UNK
+            if (name == "PWD") write_path_attrs[name] = 1
+        }
     }
 }
 # An assignment right after && in a top-level list is skipped only when an
@@ -14204,9 +14213,10 @@ function write_path_assignment(word, literal,   name, rhs) {
 }
 # Check the candidate word in its own quote context. An unrelated argument
 # can contain nested shell syntax without making the candidate executable.
-function write_expansion_may_assign(text,   chars, size, pos, end, word, arithmetic_re, parameter_re) {
-    arithmetic_re = "(^|[^[:alnum:]_])(HOME|CDPATH)([^[:alnum:]_]|$)"
-    parameter_re = "\\$\\{(HOME|CDPATH):?="
+function write_expansion_may_assign(text,   chars, size, pos, end, word, arithmetic_re, parameter_re, names) {
+    names = ("PWD" in write_path_value) ? "(HOME|CDPATH|PWD)" : "(HOME|CDPATH)"
+    arithmetic_re = "(^|[^[:alnum:]_])" names "([^[:alnum:]_]|$)"
+    parameter_re = "\\$\\{" names ":?="
     if (text !~ parameter_re && !(index(text, "((") && text ~ arithmetic_re)) return 0
     size = split(text, chars, "")
     for (pos = 1; pos <= size; pos = end) {
@@ -14223,7 +14233,7 @@ function write_expansion_may_assign(text,   chars, size, pos, end, word, arithme
 }
 # Prefix assignments affect only this invocation, and operand expansion
 # (including tilde) sees the incoming shell rather than those assignments.
-function track_write_path_assignments(text,   words, count, arg, first, name, conditional, verb, special, wrapped) {
+function track_write_path_assignments(text,   words, count, arg, first, name, conditional, verb, special, wrapped, dirstack_assignment) {
     if (qsplit_redir[i]) text = write_join_redirects(text)
     # An expansion can assign without a separate assignment word.
     if (write_expansion_may_assign(text)) {
@@ -14248,6 +14258,11 @@ function track_write_path_assignments(text,   words, count, arg, first, name, co
     for (arg = 1; arg < first; arg++) {
         name = write_path_assignment(words[arg])
         if (name == "") continue
+        if (name == "DIRSTACK") {
+            if (first > count || special)
+                dirstack_assignment = replace_write_stack(words[arg], conditional || special)
+            continue
+        }
         if (first > count || special) {
             if (words[arg] ~ /^[A-Za-z_][A-Za-z0-9_]*\[/) write_path_attrs[name] = 1
             if (!special && write_path_and_only()) defer_and_assignment(name, path_assignment_value)
@@ -14255,6 +14270,7 @@ function track_write_path_assignments(text,   words, count, arg, first, name, co
         }
         if (name == "CDPATH") pushd_cdpath = write_path_attrs[name] ? UNK : path_assignment_value
     }
+    return count == 1 && dirstack_assignment
 }
 # Dispatch through the same quote-aware command and operand parser as pushd.
 # Ordinary arguments, including output mentioning a variable, have no effect.
@@ -14273,7 +14289,8 @@ function printf_path_target(words, arg, count,   option, target, format) {
             target = cmdword_static(words[++arg])
             if (CMDW_UNKNOWN) return UNK
         } else target = substr(option, 3)
-        if (target !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return UNK
+        if (target ~ /^DIRSTACK\[/) target = "DIRSTACK"
+        else if (target !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return UNK
     }
     # A %n conversion also writes through an argument. %% is a literal percent.
     if (arg < count) {
@@ -14301,7 +14318,9 @@ function write_path_query(verb, words, arg, count,   value) {
 }
 function track_write_path_builtin(verb, words, count, arg, conditional,   word, name, attrs, clear, options, value, nameref, scalar, typed, unknown, depth, indirect) {
     if (verb == "printf") {
-        note_path_value_change(printf_path_target(words, arg, count))
+        name = printf_path_target(words, arg, count)
+        if (name == "DIRSTACK" || (name == UNK && ("DIRSTACK" in write_path_value))) obscure_dirstack_binding()
+        note_path_value_change(name)
         return
     }
     options = 1
@@ -14362,6 +14381,10 @@ function track_write_path_builtin(verb, words, count, arg, conditional,   word, 
             if (unknown) forget_write_paths()
             continue
         }
+        if (name == "DIRSTACK") {
+            obscure_dirstack_binding()
+            continue
+        }
         # A name-only scalar declaration changes attributes, not its value.
         if (!scalar || word != name) {
             value = scalar ? path_assignment_value : UNK
@@ -14416,6 +14439,8 @@ function ordinary_path_syntax(text,   syntax) {
     # A standalone [ command and its closing ] are test syntax, not subscripts.
     gsub(/(^|[ \t])\[[ \t]/, " _ ", text)
     gsub(/[ \t]\]([ \t]|$)/, " _ ", text)
+    # A literal decimal index cannot run an arithmetic assignment.
+    sub(/^DIRSTACK\[[0-9]+\]=/, "DIRSTACK=", text)
     if (text !~ /[([{`]/) return 1
     gsub(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/, "_", text)
     syntax = cwd_boundary_text(text, "^\\$\\{", "[[:alpha:]_$]")
@@ -14502,6 +14527,79 @@ function pushd_form(words, arg, count,   word, value, path, nocd, rotation, endo
     }
     return "other"
 }
+# A saved entry can be shared by a subshell, pipeline or branch snapshot.
+# Allocate a new entry for every update, including an indexed replacement.
+function new_write_stack_entry(path, next_entry, replaced,   entry) {
+    entry = ++pd_entry_count
+    pd_saved[entry] = path
+    pd_prev[entry] = next_entry
+    pd_replaced[entry] = replaced
+    return entry
+}
+function obscure_dirstack_binding() {
+    stack_change = i
+    pd_poisoned = 1
+    write_path_attrs["DIRSTACK"] = 1
+    if (group_function[sw_depth] != "")
+        group_changes_path[group_id[sw_depth], "DIRSTACK"] = 1
+}
+function replace_write_stack(word, conditional,   index_word, rhs, slot, entry, prefix, count, value) {
+    stack_change = i
+    # Bash counts DIRSTACK from the cwd at index zero, which an assignment
+    # cannot change. A bounded decimal index avoids arithmetic evaluation.
+    if (!match(word, /^DIRSTACK\[(0|[1-9][0-9]{0,8})\]=/)) {
+        pd_poisoned = 1
+        return 0
+    }
+    if (pd_poisoned) return 1
+    index_word = substr(word, 10, RLENGTH - 11) + 0
+    rhs = substr(word, RLENGTH + 1)
+    if (rhs ~ /^(\$(PWD|\{PWD\})|"\$(PWD|\{PWD\})")$/) {
+        # PWD follows the shell cwd until an assignment or binding change
+        # makes that relationship uncertain. Only this array write needs it.
+        value = write_path_attrs["PWD"] ? UNK : strip_cd_quoting(curcwd)
+        CMDW_UNKNOWN = 0
+    } else value = cmdword_static(rhs)
+    if (CMDW_UNKNOWN && !cmdword_quoted_scalar(rhs) && rhs !~ /^\$[A-Za-z_][A-Za-z0-9_]*$/) {
+        pd_poisoned = 1
+        return 1
+    }
+    if (!index_word) return 1
+    entry = pd_top
+    for (slot = 1; entry && slot < index_word; slot++) {
+        prefix[++count] = entry
+        entry = pd_prev[entry]
+    }
+    if (!entry) return 1
+    if (CMDW_UNKNOWN || value !~ /^\// || value ~ /["\047\\$`~[:cntrl:]]/ ||
+        conditional || write_path_attrs["DIRSTACK"]) value = UNK
+    entry = new_write_stack_entry(value, pd_prev[entry], 1)
+    for (; count; count--) {
+        slot = prefix[count]
+        entry = new_write_stack_entry(pd_saved[slot], entry, pd_replaced[slot])
+    }
+    pd_top = entry
+    return 1
+}
+# Assigning DIRSTACK does not validate the directory. A failed chdir
+# can leave the shell at the incoming cwd, so retain only a shared cwd.
+function write_stack_destination(entry) {
+    if (!pd_replaced[entry]) return pd_saved[entry]
+    return curcwd != UNK && strip_cd_quoting(curcwd) == pd_saved[entry] ? curcwd : UNK
+}
+# Bash dirs takes individual display flags. Validate the entire option
+# list before clearing, because a trailing error can leave it intact.
+function dirs_form(words, arg, count,   word, clear) {
+    for (; arg <= count; arg++) {
+        word = cmdword_static(words[arg])
+        if (CMDW_UNKNOWN) return "stack-unknown"
+        if (word == "--") break
+        if (word == "-c") clear = 1
+        else if (word !~ /^-[lpv]$/ && word !~ /^[-+][0-9]+$/) return "none"
+        else if (length(word) > 10) return "stack-unknown"
+    }
+    return clear ? "clear" : "none"
+}
 # Use the write scanner lexer to resolve shopt words without losing which
 # arguments could expand into flags or names.
 function cdable_vars_change(words, count, first,   k, normalized, expanded) {
@@ -14520,10 +14618,10 @@ function record_write_command(word, text,   verb, changed, cdable_change, value,
             forget_write_paths()
             write_cdable_vars = -1
         }
-        if (verb !~ /^(pushd|popd|shopt|set|eval|source|\.|builtin|command|alias|enable|trap)$/ &&
+        if (verb !~ /^(pushd|popd|dirs|shopt|set|eval|source|\.|builtin|command|alias|enable|trap)$/ &&
             !write_path_builtin(verb) &&
             word !~ /[<>]/ && !write_function_binding(verb) &&
-            (!ordinary_paths || command_preserves_options(verb))) return ""
+            (!(ordinary_paths || ("PWD" in write_path_value)) || command_preserves_options(verb))) return ""
         text = substr(wseg, write_command_offset)
     }
 
@@ -14555,8 +14653,11 @@ function record_write_command(word, text,   verb, changed, cdable_change, value,
         }
         if (!function_subshell[binding]) {
             if (!known) forget_write_paths()
-            else for (k in write_path_value)
-                if (group_changes_path[binding, k]) write_path_value[k] = UNK
+            else for (k in write_path_value) {
+                if (!group_changes_path[binding, k]) continue
+                write_path_value[k] = UNK
+                if (k == "DIRSTACK" || k == "PWD") write_path_attrs[k] = 1
+            }
         }
         moves = function_moves_directory[binding] || verb ~ /^(cd|pushd|popd)$/
         if (moves) {
@@ -14572,10 +14673,24 @@ function record_write_command(word, text,   verb, changed, cdable_change, value,
         }
         return ""
     }
-    if (verb == "pushd" || verb == "popd") {
-        pd_form = verb == "pushd" ? pushd_form(words, arg, count) : popd_form(words, arg, count)
+    if (verb == "enable") {
+        for (k = arg; k <= count; k++) {
+            value = cmdword_static(words[k])
+            if (CMDW_UNKNOWN || value == "dirs") {
+                record_function_binding("opaque")
+                break
+            }
+        }
+    }
+    if (verb == "pushd" || verb == "popd" || verb == "dirs") {
+        if (verb == "pushd") pd_form = pushd_form(words, arg, count)
+        else if (verb == "popd") pd_form = popd_form(words, arg, count)
+        else pd_form = dirs_form(words, arg, count)
         if (pd_form == "none") return ""
-        if (write_dup_uncertain) pd_form = "other"
+        if (verb == "dirs") {
+            if (binding_uncertain || write_options_redirected || write_command_prefixed ||
+                glued || write_path_may_skip()) pd_form = "stack-unknown"
+        } else if (write_dup_uncertain) pd_form = "other"
         if (pd_form == "search") {
             scope = write_list_scope(sw_depth, i)
             # Only a positive && continuation proves that the push saved
@@ -14596,7 +14711,8 @@ function record_write_command(word, text,   verb, changed, cdable_change, value,
     }
     if (verb ~ /^(eval|source|\.|alias|enable|trap)$/) {
         if (!write_path_query(verb, words, arg, count)) forget_write_paths()
-    } else if (ordinary_paths && verb !~ /^(dirs|unset|export|readonly|declare|typeset|local|set|shopt)$/ &&
+    } else if ((ordinary_paths || ("PWD" in write_path_value)) &&
+               verb !~ /^(dirs|unset|export|readonly|declare|typeset|local|set|shopt)$/ &&
                !command_preserves_options(verb)) forget_write_paths(1)
     if (write_path_builtin(verb))
         track_write_path_builtin(verb, words, count, arg,
@@ -15361,6 +15477,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         n = split($0, segs, "\n")
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
+        if (index(buf, "DIRSTACK")) {
+            write_path_value["DIRSTACK"] = UNK
+            if (index(buf, "PWD")) write_path_value["PWD"] = UNK
+        }
         init_pushd_paths(segs, n)
         escape_cursor = 1
         segment_end = 0
@@ -15513,18 +15633,19 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     group_text = mask_case_parens(group_text, segment_start + origlen - length(seg))
                 write_group_closers(group_text)
             }
-            if (ordinary_paths && (contseg[i] ||
+            if ((ordinary_paths || ("PWD" in write_path_value)) && (contseg[i] ||
                 !(testseg[i] ? read_only_file_test(substr(segs[i], simple_start)) : ordinary_path_syntax(seg)))) {
                 forget_write_paths(1)
                 if (group_function[sw_depth] != "") group_opaque[group_id[sw_depth]] = 1
             }
             note_function_command(seg)
             if (seg == "") continue
+            dirstack_assignment_only = 0
             if (redir_entry[i - 1]) pushd_cdpath = command_cdpath[redir_entry[i - 1]]
             else {
                 pushd_cdpath = write_path_value["CDPATH"]
                 if (!contseg[i] && !testseg[i] && !sudo_stripped)
-                    track_write_path_assignments(substr(segs[i], simple_start))
+                    dirstack_assignment_only = track_write_path_assignments(substr(segs[i], simple_start))
                 command_cdpath[i] = pushd_cdpath
             }
 
@@ -15536,7 +15657,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # command word come back "unknown". The naive `NAME=[^ \t]*` strip
             # below splits `X=$(basename $F) cmd` inside the substitution;
             # skip_assign_words() does not.
-            cdk = (contseg[i] || testseg[i]) ? "" : cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
+            cdk = ""
+            if (!contseg[i] && !testseg[i] && !dirstack_assignment_only)
+                cdk = cd_seg_class(substr(wsegs[i], origlen - length(seg) + 1))
             pend_unknown = (cdk == "unknown")
             cdtok = (cdk == "cd") ? CT[CDW_ARGIDX] : ""
 
@@ -15630,7 +15753,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             }
 
             stack_builtin = ""
-            if (!contseg[i] && !testseg[i] && !sudo_stripped && (command_word != "" || declaration != ""))
+            if (!contseg[i] && !testseg[i] && !sudo_stripped && !dirstack_assignment_only &&
+                (command_word != "" || declaration != ""))
                 stack_builtin = record_write_command(command_word, declaration)
             if (m < 1) continue
             if (stack_builtin != "" || cdk == "cd") emit_redirs(redirect_cwd)
@@ -15638,6 +15762,11 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 # Record possible mutations even in a function definition:
                 # its caller supplies the directory stack at runtime.
                 stack_change = i
+                if (stack_builtin == "dirs") {
+                    if (pd_form == "clear") pd_top = pd_poisoned = 0
+                    else if (pd_top) pd_poisoned = 1
+                    continue
+                }
                 if (pd_form == "other" || pd_form == "stack-unknown") {
                     pd_poisoned = 1
                     if (pd_form == "other") { pend_unknown = 1; cwd_change = i }
@@ -15654,33 +15783,33 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 } else if (pd_poisoned) {
                     pend_unknown = 1
                 } else if (pd_top) {
-                    curcwd = pd_saved[pd_top]
-                    pd_top = pd_prev[pd_top]
+                    curcwd = write_stack_destination(pd_top)
+                    # A failed chdir can leave the discarded entry in place.
+                    if (pd_replaced[pd_top] && curcwd == UNK) pd_poisoned = 1
+                    else pd_top = pd_prev[pd_top]
                 }
                 continue
             }
             if (stack_builtin == "pushd") {
                 if (pd_form != "save") cwd_change = i
                 if (pd_form == "swap") {
-                    if (pd_poisoned || (pd_top && (curcwd == UNK || pd_saved[pd_top] == UNK))) {
+                    pd_arg = pd_top ? write_stack_destination(pd_top) : ""
+                    if (pd_poisoned || (pd_top && (curcwd == UNK || pd_arg == UNK))) {
                         pend_unknown = pd_poisoned = 1
                         continue
                     }
                     if (!pd_top) continue
-                    pd_arg = pd_saved[pd_top]
                     pd_absolute = 1
                     pd_top = pd_prev[pd_top]
                 }
                 # Both a push and a swap create an immutable entry. A parent
                 # can still recover its prior stack after a child changes it.
-                pd_prev[i] = pd_top
-                pd_top = i
                 if (pd_form == "save") {
                     # A relative entry depends on the cwd at pop time.
-                    pd_saved[i] = pd_absolute ? pd_arg : UNK
+                    pd_top = new_write_stack_entry(pd_absolute ? pd_arg : UNK, pd_top, 0)
                     continue
                 }
-                pd_saved[i] = curcwd
+                pd_top = new_write_stack_entry(curcwd, pd_top, 0)
                 if (pd_form == "search") curcwd = UNK
                 else if (pd_absolute) curcwd = pd_arg
                 else if (curcwd != "" && curcwd != UNK) curcwd = curcwd "/" pd_arg

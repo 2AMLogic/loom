@@ -4757,6 +4757,29 @@ assert_deny_env "write-confinement (#16995): alias -p with a definition still ch
 assert_allow "write-confinement (#16995): a stack-only push saves the expanded absolute directory by value" \
     "dir=\"$WT_LINKED_DIR/src\"; pushd -n \"\$dir\"; dir=\"$WT_REPO_LINKED\"; popd; mkdir -p ." "$WT_REPO_LINKED"
 
+assert_allow "write-confinement (#16995): dirs -c leaves no saved directory for a later pop" \
+    "pushd -n \"$WT_REPO_LINKED\"; dirs -c; popd; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): wrapped dirs recognizes quoted clear after a display flag" \
+    "pushd -n \"$WT_REPO_LINKED\"; command dirs -v '-c'; popd; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a definite clear resets an unknown stack" \
+    "set -- \"$WT_LINKED_DIR\"; pushd -n \"\$1\"; dirs -c; popd; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): dirs stops parsing flags at the option terminator" \
+    "pushd -n \"$WT_LINKED_DIR\"; dirs -- '-c'; popd; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): a rejected dirs option leaves a worktree entry intact" \
+    "pushd -n \"$WT_LINKED_DIR\"; dirs -c -x; popd; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): a clear in a subshell preserves the caller stack" \
+    "pushd -n \"$WT_LINKED_DIR\"; (dirs -c); popd; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): a literal replacement supersedes the old saved directory" \
+    "pushd -n \"$WT_REPO_LINKED\"; DIRSTACK[1]=\"$WT_LINKED_DIR\"; popd; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): the shell PWD can replace a saved entry with the current worktree" \
+    "pushd -n \"$WT_REPO_LINKED\" >/dev/null; DIRSTACK[1]=\"\$PWD\"; popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): an assigned PWD is no longer evidence of the cwd" \
+    "PWD=\"$WT_LINKED_DIR/src\"; pushd -n \"$WT_LINKED_DIR\"; DIRSTACK[1]=\"\$PWD\"; popd; mkdir -p ." 'repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a deeper replacement preserves intervening stack entries" \
+    "pushd -n \"$WT_REPO_LINKED\"; pushd -n \"$WT_LINKED_DIR\"; DIRSTACK[2]=\"$WT_LINKED_DIR\"; popd; popd; mkdir -p ." "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): an unresolved replacement discards the old cwd prediction" \
+    "dir=\"$WT_LINKED_DIR\"; pushd -n \"$WT_LINKED_DIR\"; DIRSTACK[1]=\"\$dir\"; popd; mkdir -p ." 'repo#600' "$WT_LINKED_DIR"
+
 assert_allow "write-confinement (#16995): an operand-free pushd swaps back to the previous directory" \
     'pushd src; pushd; mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a swap restores the worktree before a relative write" \
