@@ -3988,6 +3988,14 @@ assert_allow "write-confinement (#16955): CWD=linked worktree, bare popd (empty 
     "popd" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16955): CWD=linked worktree, popd -n (empty stack) allows" \
     "popd -n; echo x > f.txt" "$WT_LINKED_DIR"
+# #16995 review: a named descriptor is part of its redirect, and a quoted
+# or wrapped stack index is not a directory.
+assert_allow "write-confinement (#16995): command popd -n {logfd}>/dev/null keeps the cwd" \
+    "command popd -n {logfd}>/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): command pushd +0 leaves the cwd" \
+    "command pushd +0 >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): command pushd \"-n\" D leaves the cwd" \
+    "command pushd \"-n\" /tmp >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
 
 rm -rf "$_C16955_OUT"
 # --- #17077: a subshell `(` that does not START its segment is pushed too ---

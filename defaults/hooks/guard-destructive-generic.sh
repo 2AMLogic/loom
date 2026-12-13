@@ -12984,6 +12984,22 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
     }
     if (verb == "pushd") {
         pd_arg = arg <= count ? words[arg] : ""
+        # Resolve a statically quoted option or stack index (`"-n"`, `"+0"`).
+        # A stack index is not a directory: +0 changes nothing, any other
+        # index rotates the stack, so cwd and stack become unknown.
+        if (pd_arg != "") {
+            value = cmdword_static(pd_arg)
+            if (!CMDW_UNKNOWN && value ~ /^[-+]/) {
+                if (value ~ /^\+0+$/) return ""
+                if (value ~ /^[-+][0-9]+$/) {
+                    pd_arg = ""
+                    pend_unknown = pd_poisoned = 1
+                    cwd_change = stack_change = i
+                    return ""
+                }
+                pd_arg = value
+            }
+        }
         if (arg < count && pd_arg !~ /^-/) {
             if (pushd_rejects_extra_operands(words, arg, count)) return ""
             # No directory operand can be selected with certainty.
@@ -13502,7 +13518,7 @@ function popd_form(rest,   op, raw, value, nocd, endopts) {
         sub(/^[ \t]+/, "", rest)
         if (rest == "") return nocd ? "nocd" : "cd"
         op = ""
-        if (match(rest, /^([0-9]*(<<<|<<-|<<|<>|>>|>\||[<>]&|[<>])|&>>?)/)) {
+        if (match(rest, /^(\{[A-Za-z_][A-Za-z0-9_]*\})?([0-9]*(<<<|<<-|<<|<>|>>|>\||[<>]&|[<>])|&>>?)/)) {
             op = substr(rest, 1, RLENGTH)
             rest = substr(rest, RLENGTH + 1)
             sub(/^[ \t]+/, "", rest)
@@ -13514,6 +13530,7 @@ function popd_form(rest,   op, raw, value, nocd, endopts) {
         raw = substr(rest, 1, RLENGTH)
         rest = substr(rest, RLENGTH + 1)
         if (op != "") {
+            sub(/^\{[A-Za-z_][A-Za-z0-9_]*\}/, "", op)
             if (op ~ /[<>]&$/ && !popd_dup_ok(op, raw)) return "other"
         } else {
             value = cmdword_static(raw)
