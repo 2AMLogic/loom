@@ -4703,6 +4703,14 @@ assert_allow "write-confinement (#16995): a string predicate preserves an earlie
     'dir=src; [[ ! -z "$dir" ]] && pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a negated file predicate permits an assignment on success" \
     '[[ ! -f src ]] && dir=src && pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a string comparison permits a subsequent directory assignment" \
+    '[[ release = release ]]; dir=src; pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a scalar comparison permits a directory assignment on success" \
+    'mode=release; [[ "$mode" = release ]] && dir=src && pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a comparison preserves quoted values on both sides" \
+    'mode="release candidate"; dir=src; [[ ! "release candidate" != "${mode}" ]] && pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): an assigning operand in a string comparison remains uncertain" \
+    '[[ "${mode:=release}" = release ]]; dir=src; pushd "$dir" && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): negating the conditional command also preserves its operand" \
     'dir=src; ! [[ -f "$dir" ]] && pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): arithmetic in a file operand can change a binding" \
@@ -4764,6 +4772,12 @@ assert_allow "write-confinement (#16995): a failed pop leaves its fallback in th
     "pushd -n \"$WT_REPO_LINKED/missing-directory\"; popd || mkdir -p ." "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a successful pop makes the saved worktree available" \
     "pushd -n \"$WT_LINKED_DIR/src\"; popd && mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): a terminal pop fallback leaves only the successful cwd" \
+    'pushd src; popd || exit 1; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a terminal pop fallback preserves the remaining stack" \
+    'pushd src; pushd ..; popd || exit; popd; mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a function named exit can return from the fallback" \
+    'exit() { :; }; pushd src; popd || exit 1; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): a relative write after the pop fallback needs a common cwd" \
     "pushd -n \"$WT_LINKED_DIR/src\"; popd || pwd; mkdir -p ." 'repo#600' "$WT_LINKED_DIR"
 
@@ -4787,6 +4801,8 @@ assert_deny_reason_matches "write-confinement (#16995): an assigned PWD is no lo
     "PWD=\"$WT_LINKED_DIR/src\"; pushd -n \"$WT_LINKED_DIR\"; DIRSTACK[1]=\"\$PWD\"; popd; mkdir -p ." 'repo#600' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a deeper replacement preserves intervening stack entries" \
     "pushd -n \"$WT_REPO_LINKED\"; pushd -n \"$WT_LINKED_DIR\"; DIRSTACK[2]=\"$WT_LINKED_DIR\"; popd; popd; mkdir -p ." "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): an index longer than nine digits leaves the stack uncertain" \
+    'pushd src; DIRSTACK[1000000000]=src; popd; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): an unresolved replacement discards the old cwd prediction" \
     "dir=\"$WT_LINKED_DIR\"; pushd -n \"$WT_LINKED_DIR\"; DIRSTACK[1]=\"\$dir\"; popd; mkdir -p ." 'repo#600' "$WT_LINKED_DIR"
 

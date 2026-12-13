@@ -13737,10 +13737,13 @@ extract_write_targets() {
 }
 
 _extract_write_targets_scan() {
-    local pipeline_options
+    local pipeline_options exit_is_builtin=0
     _read_pipeline_options
+    if [[ "$1" == *'||'* && "$1" == *exit* && $(builtin type -t exit) == builtin ]]; then
+        exit_is_builtin=1
+    fi
     printf '%s' "$1" | WRITE_SHELL_WORDS="$(compgen -A keyword -b)" \
-        _run_awk_prog -v startcwd="$2" -v home="$HOME" -v initial_options="$pipeline_options" \
+        _run_awk_prog -v startcwd="$2" -v home="$HOME" -v initial_options="$pipeline_options" -v exit_is_builtin="$exit_is_builtin" \
         -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK""$_PIPELINE_OPTIONS_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
@@ -14425,10 +14428,27 @@ function init_pushd_paths(segments, count,   j, text, syntax, parts, size, k, na
     }
     if (ordinary_paths) write_path_value["IFS"] = ("IFS" in ENVIRON) ? ENVIRON["IFS"] : default_ifs
 }
-function unary_string_operand(text) {
-    if (!sub(/^[ \t]*((if|elif|then|else|while|until|do|!)[ \t]+)*\[\[[ \t]+(![ \t]+)?-[nz][ \t]+/, "", text) ||
-        !sub(/[ \t]+\]\][ \t]*$/, "", text)) return ""
-    return text
+function string_test_operands(text, operands,   chars, size, pos, end, count, words) {
+    if (!sub(/^[ \t]*((if|elif|then|else|while|until|do|!)[ \t]+)*\[\[[ \t]+(![ \t]+)?/, "", text) ||
+        !sub(/[ \t]+\]\][ \t]*$/, "", text)) return 0
+    size = split(text, chars, "")
+    for (pos = 1; pos <= size;) {
+        if (chars[pos] ~ /[ \t]/) { pos++; continue }
+        if (count == 3) return 0
+        end = shell_word_end(chars, size, pos)
+        words[++count] = substr(text, pos, end - pos)
+        pos = end
+    }
+    if (count == 2 && words[1] ~ /^-[nz]$/) {
+        operands[1] = words[2]
+        return 1
+    }
+    if (count == 3 && words[2] ~ /^(==?|!=|<|>)$/) {
+        operands[1] = words[1]
+        operands[2] = words[3]
+        return 2
+    }
+    return 0
 }
 function simple_test_parameter(word) {
     if (cmdword_quoted_scalar(word)) word = substr(word, 2, length(word) - 2)
@@ -14436,18 +14456,24 @@ function simple_test_parameter(word) {
     gsub(/[$\{\}]/, "", word)
     return word
 }
-# A compound operand can assign. A string test can also dereference a
-# nameref with a computed index, so prove its operand is an ordinary scalar.
-function read_only_unary_test(text,   operand, name) {
-    operand = unary_string_operand(text)
-    if (operand != "") {
-        if (index(operand, "$") && operand !~ /^\047[^\047]*\047$/) {
-            name = simple_test_parameter(operand)
-            return (name in write_path_value) && !write_path_attrs[name]
+# Arithmetic tests and compound expansions can assign. A string test
+# can also dereference a nameref, so prove each operand is literal or scalar.
+function read_only_test(text,   operands, count, k, name) {
+    count = string_test_operands(text, operands)
+    if (count) {
+        for (k = 1; k <= count; k++) {
+            name = simple_test_parameter(operands[k])
+            if (name != "") {
+                if (!(name in write_path_value) || write_path_attrs[name]) return 0
+            } else {
+                cmdword_static(operands[k])
+                if (CMDW_UNKNOWN) return 0
+            }
         }
-        text = operand
-    } else if (!sub(/^\[\[[ \t]+(![ \t]+)?-[abcdefghkprsuwxGLNOS][ \t]+/, "", text) ||
-               !sub(/[ \t]+\]\][ \t]*$/, "", text)) return 0
+        return 1
+    }
+    if (!sub(/^\[\[[ \t]+(![ \t]+)?-[abcdefghkprsuwxGLNOS][ \t]+/, "", text) ||
+        !sub(/[ \t]+\]\][ \t]*$/, "", text)) return 0
     if (cmdword_quoted_scalar(text) || text ~ /^\047[^\047]*\047$/) return 1
     gsub(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/, "_", text)
     return text ~ /^[[:alnum:]_.$\/+-]+$/
@@ -14565,8 +14591,8 @@ function obscure_dirstack_binding() {
 function replace_write_stack(word, conditional,   index_word, rhs, slot, entry, prefix, count, value) {
     stack_change = i
     # Bash counts DIRSTACK from the cwd at index zero, which an assignment
-    # cannot change. A bounded decimal index avoids arithmetic evaluation.
-    if (!match(word, /^DIRSTACK\[(0|[1-9][0-9]{0,8})\]=/)) {
+    # cannot change. Bound the digit count without awk interval expressions.
+    if (!match(word, /^DIRSTACK\[(0|[1-9][0-9]*)\]=/) || RLENGTH - 11 > 9) {
         pd_poisoned = 1
         return 0
     }
@@ -14626,10 +14652,17 @@ function select_popd_failure(destination, next_top,   scope) {
     }
     return 1
 }
-# Once the fallback has finished, the pop may have succeeded and skipped it.
+# A standalone exit builtin ends the failure path. Otherwise join both
+# outcomes once the fallback has finished.
 function join_popd_fallback(scope, segment, op) {
     if (!(scope in popd_fallback_start) || segment <= popd_fallback_start[scope] || op == "|") return
-    if (op != "&") {
+    if (exit_is_builtin && segment == popd_fallback_start[scope] + 1 && op ~ /^(;|\n)$/ &&
+        segs[segment] ~ /^[ \t]*exit([ \t]+[+-]?[0-9]+)?[ \t]*$/ &&
+        !write_function_binding("exit") && !binding_uncertain) {
+        restore_write_state(segment)
+        curcwd = popd_success_cwd[scope]
+        pd_top = popd_success_top[scope]
+    } else if (op != "&") {
         if (curcwd != popd_success_cwd[scope]) curcwd = UNK
         if (pd_top != popd_success_top[scope]) pd_poisoned = 1
     }
@@ -15539,11 +15572,15 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         init_pushd_paths(segs, n)
         if (ordinary_paths || ("PWD" in write_path_value)) {
             for (test_start in testseg) {
-                test_name = simple_test_parameter(unary_string_operand(segs[test_start]))
-                if (test_name == "" || (test_name in write_path_value)) continue
-                # Track possible attributes without treating the operand as a path.
-                write_path_value[test_name] = UNK
-                write_test_only[test_name] = 1
+                if (testseg[test_start] != test_start) continue
+                test_count = string_test_operands(segs[test_start], test_operands)
+                for (test_arg = 1; test_arg <= test_count; test_arg++) {
+                    test_name = simple_test_parameter(test_operands[test_arg])
+                    if (test_name == "" || (test_name in write_path_value)) continue
+                    # Track possible attributes without treating the operand as a path.
+                    write_path_value[test_name] = UNK
+                    write_test_only[test_name] = 1
+                }
             }
         }
         escape_cursor = 1
@@ -15698,7 +15735,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 write_group_closers(group_text)
             }
             if ((ordinary_paths || ("PWD" in write_path_value)) && (contseg[i] ||
-                !(testseg[i] ? read_only_unary_test(substr(segs[i], simple_start)) : ordinary_path_syntax(seg)))) {
+                !(testseg[i] ? read_only_test(substr(segs[i], simple_start)) : ordinary_path_syntax(seg)))) {
                 forget_write_paths(1)
                 if (group_function[sw_depth] != "") group_opaque[group_id[sw_depth]] = 1
             }
