@@ -11790,22 +11790,33 @@ function apply_pipeline_option(state, change) {
     return state
 }
 # shopt consumes a list of names. Flags may be combined or separate.
-function shopt_change(words, count, first,   k, word, enable, disable, oflag, hit, names) {
+# An explicit target takes normalized words and their expansion flags.
+# Return 2 for a possible change through expansion.
+function shopt_change(words, count, first, target, expanded,   k, word, enable, disable, oflag, hit, names, dynamic) {
     for (k = first; k <= count; k++) {
-        if (words[k] ~ /^[<>&0-9]*[<>]/) break
-        word = strip_cd_quoting(words[k])
+        if (target == "" && words[k] ~ /^[<>&0-9]*[<>]/) break
+        word = target == "" ? strip_cd_quoting(words[k]) : words[k]
+        if (target != "" && (k in expanded)) {
+            if (oflag || (enable && disable)) return 0
+            if (!names) return 2
+            dynamic = 1
+            continue
+        }
         if (!names && word == "--") { names = 1; continue }
-        if (!names && word ~ /^-/) {
+        if (!names && (word ~ /^-./ || (target == "" && word == "-"))) {
             if (word !~ /^-[suqpo]+$/) return 0
             if (word ~ /s/) enable = 1
             if (word ~ /u/) disable = 1
             if (word ~ /o/) oflag = 1
         } else {
             names = 1
-            if (word == "lastpipe") hit = 1
+            if (word == (target == "" ? "lastpipe" : target)) hit = 1
         }
     }
-    if (hit && !oflag && enable != disable) return enable ? 1 : -1
+    if (!oflag && enable != disable) {
+        if (hit) return enable ? 1 : -1
+        if (dynamic) return 2
+    }
     return 0
 }
 # set -m / +m and set -o monitor / +o monitor change job control.
@@ -13820,9 +13831,12 @@ function write_function_header(text,   header, prefix_len, end) {
     pending_function = header
     return prefix_len + end
 }
-function write_list_scope(depth, arm,   scope, entry, clause) {
+function write_list_scope(depth, segment,   arm, scope, entry, clause) {
+    # Read the sparse array here as a number. GNU awk 5.2.1 can abort
+    # when a caller passes an unset element directly as a function argument.
+    arm = segment ? write_case_list[segment] + 0 : 0
     clause = control_start[control_depth]
-    scope = group_id[depth] SUBSEP (arm + 0) SUBSEP control_depth SUBSEP clause
+    scope = group_id[depth] SUBSEP arm SUBSEP control_depth SUBSEP clause
     if (!(scope in list_start)) {
         entry = group_start[depth]
         if (arm && write_case_entry[arm] > entry) entry = write_case_entry[arm]
@@ -13857,6 +13871,7 @@ function restore_write_state(entry) {
     stack_change = entry_stack_change[entry]
     write_lastpipe = entry_lastpipe[entry]
     write_monitor = entry_monitor[entry]
+    write_cdable_vars = entry_cdable_vars[entry]
     function_top = entry_functions[entry]
     restore_write_paths(entry)
 }
@@ -13865,11 +13880,12 @@ function merge_write_directory(entry) {
     if (pd_top != entry_top[entry] || pd_poisoned != entry_poisoned[entry]) pd_poisoned = 1
 }
 # Preserve the state on which the child and parent paths agree.
-# The two options each use -1 for unknown, 0 for off and 1 for on.
+# Option state uses -1 for unknown, 0 for off and 1 for on.
 function merge_write_state(entry) {
     merge_write_directory(entry)
     if (write_lastpipe != entry_lastpipe[entry]) write_lastpipe = -1
     if (write_monitor != entry_monitor[entry]) write_monitor = -1
+    if (write_cdable_vars != entry_cdable_vars[entry]) write_cdable_vars = -1
     merge_write_paths(entry)
 }
 function write_pipeline_mode(entry) {
@@ -13892,9 +13908,12 @@ function assume_write_option_success(scope, change) {
 function join_write_options(scope) {
     if (success_lastpipe[scope]) write_lastpipe = -1
     if (success_monitor[scope]) write_monitor = -1
+    if (success_cdable_vars[scope]) write_cdable_vars = -1
     delete success_lastpipe[scope]
     delete success_monitor[scope]
+    delete success_cdable_vars[scope]
     delete success_option[scope]
+    delete success_cdable_change[scope]
 }
 # A child restores its entry in the binding journal. Lookup also reports
 # whether a readonly mark or an opaque call can affect the definition.
@@ -14051,7 +14070,7 @@ function track_write_control(text,   word, size, variable) {
 # its body. A negated, skipped or inconclusive condition can leave either
 # directory in effect. Ignore blank lines between the command and then/do.
 function stack_condition_succeeds(last,   scope, j, nextseg) {
-    scope = write_list_scope(sw_depth, write_case_list[i])
+    scope = write_list_scope(sw_depth, i)
     if (write_negated || previous_op[scope] == "||" || control_condition[control_depth] == "until") return 0
     for (j = last; j < n && qsplit_op[j] ~ /^(;|\n)$/; j++) {
         nextseg = segs[j + 1]
@@ -14356,17 +14375,12 @@ function track_write_path_builtin(verb, words, count, arg, conditional,   word, 
 # taking any scope snapshots. Ordinary names start unknown. Shell-maintained
 # bindings cannot be inferred from a literal assignment to their names.
 function init_pushd_paths(segments, count,   j, text, syntax, parts, size, k, name) {
-    # A bare identifier operand can name a directory variable when cdable_vars
-    # is on. Inherited BASHOPTS or any shopt that may enable it leaves such
-    # operands unresolved.
-    cdable_vars_possible = ("BASHOPTS" in ENVIRON) && index(ENVIRON["BASHOPTS"], "cdable_vars")
     for (j = 1; j <= count; j++) {
         text = segments[j]
         if (qsplit_redir[j]) {
             text = write_join_redirects(text, j)
             j = write_command_last
         }
-        if (index(text, "cdable") || (index(text, "shopt") && text ~ /shopt[^;&|]*[$"\047\\`]/)) cdable_vars_possible = 1
         if (!index(text, "$")) continue
         syntax = text
         gsub(/["\047\\]/, "", syntax)
@@ -14449,7 +14463,8 @@ function pushd_form(words, arg, count,   word, value, path, nocd, rotation, endo
     if (arg == count) {
         if (pd_absolute || value ~ /^(\.|\.\.)(\/|$)/) return "cd"
         if (binding_uncertain) return "other"
-        if (cdable_vars_possible && value ~ /^[A-Za-z_][A-Za-z0-9_]*$/) return "other"
+        # A bare identifier can name a shell variable with cdable_vars on.
+        if (write_cdable_vars != 0 && value ~ /^[A-Za-z_][A-Za-z0-9_]*$/) return "other"
         return pushd_cdpath == "" ? "cd" : "search"
     }
     # An extra argument after a directory makes cd reject the push. An
@@ -14461,12 +14476,24 @@ function pushd_form(words, arg, count,   word, value, path, nocd, rotation, endo
     }
     return "other"
 }
+# Use the write scanner lexer to resolve shopt words without losing which
+# arguments could expand into flags or names.
+function cdable_vars_change(words, count, first,   k, normalized, expanded) {
+    for (k = first; k <= count; k++) {
+        normalized[k] = cmdword_static(words[k])
+        if (CMDW_UNKNOWN) expanded[k] = 1
+    }
+    return shopt_change(normalized, count, first, "cdable_vars", expanded)
+}
 # Apply a function or option change. A directory-stack builtin is returned
 # to the cwd tracker with its operands from the same simple command.
-function record_write_command(word, text,   verb, changed, value, depth, scope, conditional, words, count, arg, binding, k, known, moves) {
+function record_write_command(word, text,   verb, changed, cdable_change, value, depth, scope, conditional, words, count, arg, binding, k, known, moves) {
     if (text == "") {
         verb = cmdword_static(word)
-        if (CMDW_UNKNOWN) forget_write_paths()
+        if (CMDW_UNKNOWN) {
+            forget_write_paths()
+            write_cdable_vars = -1
+        }
         if (verb !~ /^(pushd|popd|shopt|set|eval|source|\.|builtin|command|alias|enable|trap)$/ &&
             !write_path_builtin(verb) &&
             word !~ /[<>]/ && !write_function_binding(verb) &&
@@ -14488,6 +14515,7 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
             pend_unknown = pd_poisoned = 1
             cwd_change = stack_change = i
             forget_write_paths()
+            write_cdable_vars = -1
             return ""
         }
         if (arg > count) return ""
@@ -14496,7 +14524,7 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
     if (binding) {
         known = !binding_uncertain && function_commands_known(binding)
         if (!known) {
-            write_lastpipe = write_monitor = -1
+            write_lastpipe = write_monitor = write_cdable_vars = -1
             record_function_binding("opaque")
         }
         if (!function_subshell[binding]) {
@@ -14523,7 +14551,7 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
         if (pd_form == "none") return ""
         if (write_dup_uncertain) pd_form = "other"
         if (pd_form == "search") {
-            scope = write_list_scope(sw_depth, write_case_list[i])
+            scope = write_list_scope(sw_depth, i)
             # Only a positive && continuation proves that the push saved
             # its incoming directory. The search destination itself is unknown.
             if (qsplit_nops != n - 1 || qsplit_op[k] != "&&" || control_depth ||
@@ -14536,7 +14564,10 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
         }
         return verb
     }
-    if (verb ~ /^(eval|source|\.)$/) record_function_binding("opaque")
+    if (verb ~ /^(eval|source|\.)$/) {
+        record_function_binding("opaque")
+        write_cdable_vars = -1
+    }
     if (verb ~ /^(eval|source|\.|alias|enable|trap)$/) {
         if (!write_path_query(verb, words, arg, count)) forget_write_paths()
     } else if (ordinary_paths && verb !~ /^(dirs|unset|export|readonly|declare|typeset|local|set|shopt)$/ &&
@@ -14545,7 +14576,8 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
         track_write_path_builtin(verb, words, count, arg,
             write_path_may_skip() || write_options_redirected || write_command_prefixed || glued)
     changed = pipeline_option_change(verb, words, count, arg)
-    if (!changed && verb !~ /^(unset|readonly|declare|typeset)$/) return ""
+    if (verb == "shopt") cdable_change = cdable_vars_change(words, count, arg)
+    if (!changed && !cdable_change && verb !~ /^(unset|readonly|declare|typeset)$/) return ""
     conditional = control_depth || write_case_list[i] || write_options_redirected ||
         write_command_prefixed || glued || write_negated
     for (depth = 0; depth <= sw_depth && !conditional; depth++) {
@@ -14554,8 +14586,16 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
         if (verb == "unset" && previous_op[scope] == "|" && write_pipeline_mode(command_start[scope]) < 0)
             conditional = 1
     }
+    if (cdable_change == 2) write_cdable_vars = -1
+    else if (cdable_change && write_cdable_vars != (cdable_change > 0)) {
+        if (conditional && !write_negated && !write_case_list[i]) {
+            scope = write_list_scope(sw_depth, 0)
+            success_cdable_change[scope] = cdable_change
+        }
+        write_cdable_vars = conditional ? -1 : (cdable_change > 0)
+    }
     if (!changed) {
-        change_function_binding(verb, words, count, arg, conditional)
+        if (!cdable_change) change_function_binding(verb, words, count, arg, conditional)
         return ""
     }
     value = (changed > 0)
@@ -14630,7 +14670,7 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
     # for scanning without ending the enclosing command or list.
     if (qsplit_nops != n - 1 || contseg[k + 1] || testseg[k] > k || write_case_syntax[k]) return
     op = qsplit_op[k]
-    scope = write_list_scope(sw_depth, write_case_list[k])
+    scope = write_list_scope(sw_depth, k)
     entry = command_start[scope]
     # The lexer marks redirection punctuation even when it is attached to a
     # command word. The parallel mask excludes arithmetic and test operands.
@@ -14646,9 +14686,15 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
         (op == "\n" && gsegs[k] ~ /^[ \t]*$/ && prev ~ /^(\||&&|\|\|)$/)) return
 
     options_at_entry = write_pipeline_mode(entry)
-    if (op == "&&" && prev != "||" && prev != "|" && success_option[scope])
-        assume_write_option_success(scope, success_option[scope])
+    if (op == "&&" && prev != "||" && prev != "|") {
+        if (success_option[scope]) assume_write_option_success(scope, success_option[scope])
+        if (success_cdable_change[scope]) {
+            write_cdable_vars = success_cdable_change[scope] > 0
+            success_cdable_vars[scope] = 1
+        }
+    }
     delete success_option[scope]
+    delete success_cdable_change[scope]
     if (op ~ /^(;|&|\n|\|\|)$/) join_write_options(scope)
     if (op == "&") restore_write_state(list_start[scope])
     else if (pipeline_stage_is_child(op, prev == "|", options_at_entry)) {
@@ -15193,6 +15239,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         if (shell_words != "") shell_words = "\n" shell_words "\n"
         write_lastpipe = initial_options % 2
         write_monitor = int(initial_options / 2)
+        write_cdable_vars = index(":" ENVIRON["BASHOPTS"] ":", ":cdable_vars:") > 0
         cmd_seen = 0                                 # #16942 command word read in the cut command
         pd_poisoned = 0; pd_form = ""                # #16955 counted popd / its shape
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
@@ -15378,6 +15425,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             entry_stack_change[i] = stack_change
             entry_lastpipe[i] = write_lastpipe
             entry_monitor[i] = write_monitor
+            entry_cdable_vars[i] = write_cdable_vars
             entry_functions[i] = function_top
             save_write_paths(i)
 

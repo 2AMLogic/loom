@@ -4689,6 +4689,20 @@ assert_deny_env "write-confinement (#16995): inherited cdable_vars leaves a bare
     'BASHOPTS=cdable_vars' 'pushd src && mkdir -p .' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): enabling cdable_vars leaves a bare operand unresolved" \
     'shopt -s cdable_vars; pushd src && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): disabling cdable_vars permits a direct relative push" \
+    'shopt -u cdable_vars; pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): wrapped shopt clears inherited cdable_vars" \
+    'BASHOPTS=cdable_vars' "command shopt '-u' -- cdable_vars; pushd src && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a later data mention does not change the push destination" \
+    'pushd src && mkdir -p .; echo cdable_vars' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): querying cdable_vars does not change its setting" \
+    'shopt -p cdable_vars; pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a subshell option change leaves the caller setting intact" \
+    '(shopt -s cdable_vars); pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): the last option change in the current shell controls lookup" \
+    'shopt -s cdable_vars; shopt -u cdable_vars; pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): a successful redirected shopt establishes the option in its continuation" \
+    'BASHOPTS=cdable_vars' 'shopt -u cdable_vars >/dev/null && pushd src && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow_env "write-confinement (#16995): declare -r preserves the current HOME" \
     "HOME=$WT_LINKED_DIR/src" 'declare -r HOME; pushd "$HOME" && popd && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow_env "write-confinement (#16995): declare -x clears the inherited directory search path" \
