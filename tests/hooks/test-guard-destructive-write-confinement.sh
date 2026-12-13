@@ -2772,6 +2772,64 @@ assert_deny "write-confinement (#12082 control): popd restores the pre-pushd cwd
 assert_deny "write-confinement (#12082 control): main-checkout target still denies" \
     "echo hi > $WT_REPO/zz.txt" "$WT_REPO"
 
+# --- #17038: a subshell edits a COPY of bash's directory stack, so a pushd /
+# popd inside `( ... )` must not survive the closing paren. The tracker saved
+# curcwd across a subshell group but not its own pushd stack, so the popd after
+# `)` restored the subshell's directory instead of the one before the outer
+# pushd, and a relative write was judged against /tmp while the real shell was
+# back in the main checkout.
+WT17038_REPO=$(make_wt_repo_linked)
+OUT17038=$(mktemp -d "${WT17038_REPO%/*}/loom-test-17038-XXXXXX")
+mkdir -p "$OUT17038/x" "$OUT17038/y"
+assert_deny_reason_matches "write-confinement (#17038): pushd inside a subshell group does not survive its closing paren -- the later popd returns to the main checkout and the relative write denies naming the target" \
+    "pushd \"$OUT17038/x\" >/dev/null; ( cd \"$OUT17038/x\"; pushd \"$OUT17038/x\" >/dev/null ); popd >/dev/null; echo hi > probe.txt" \
+    'probe\.txt' "$WT17038_REPO"
+assert_deny "write-confinement (#17038): pushd with no cd inside the subshell -- the later popd still returns to the main checkout" \
+    "pushd \"$OUT17038/x\" >/dev/null; ( pushd \"$OUT17038/y\" >/dev/null ); popd >/dev/null; echo x > probe.txt" "$WT17038_REPO"
+assert_deny "write-confinement (#17038): a popd inside the subshell does not consume the outer pushd entry" \
+    "pushd \"$OUT17038/x\" >/dev/null; ( popd >/dev/null ); popd >/dev/null; echo x > probe.txt" "$WT17038_REPO"
+assert_deny "write-confinement (#17038): nested subshell groups each restore their own pushd stack depth" \
+    "pushd \"$OUT17038/x\" >/dev/null; ( pushd \"$OUT17038/y\" >/dev/null; ( pushd \"$OUT17038/x\" >/dev/null ); popd >/dev/null ); popd >/dev/null; echo x > probe.txt" "$WT17038_REPO"
+assert_deny "write-confinement (#17038): a multi-line subshell group restores the pushd stack depth at its closing paren" \
+    "pushd \"$OUT17038/x\" >/dev/null
+(
+  cd \"$OUT17038/x\"
+  pushd \"$OUT17038/x\" >/dev/null
+)
+popd >/dev/null
+echo x > probe.txt" "$WT17038_REPO"
+assert_allow "write-confinement (#17038): a pushd inside the subshell leaves the outer pushd in effect, so a relative write after the group lands outside the repo" \
+    "pushd \"$OUT17038/x\" >/dev/null; ( pushd \"$OUT17038/y\" >/dev/null ); echo x > a.txt" "$WT17038_REPO"
+assert_allow "write-confinement (#17038): a popd inside the subshell does not move the outer shell, so the write stays outside the repo" \
+    "pushd \"$OUT17038/x\" >/dev/null; ( popd >/dev/null ); echo x > a.txt" "$WT17038_REPO"
+assert_allow "write-confinement (#17038): a brace group is not a subshell -- its pushd persists and the popd after it stays outside the repo" \
+    "pushd \"$OUT17038/x\" >/dev/null; { pushd \"$OUT17038/y\" >/dev/null; }; popd >/dev/null; echo x > a.txt" "$WT17038_REPO"
+
+# All candidate directories here are in the same fixture checkout. Match the
+# resolved path so restoring the wrong stack entry cannot pass on a deny alone.
+WT17038_START="$WT17038_REPO/defaults/hooks"
+assert_deny_reason_matches "write-confinement (#17038): replacing the top entry in a subshell preserves the parent entry" \
+    "pushd '$WT17038_REPO/defaults'
+     ( popd; cd '$WT17038_REPO'; pushd '$WT17038_REPO/defaults' )
+     popd; echo x > one.txt" \
+    '/defaults/hooks/one\.txt' "$WT17038_START"
+
+assert_deny_reason_matches "write-confinement (#17038): replacing two entries in a subshell preserves the bottom entry" \
+    "pushd '$WT17038_REPO/defaults'; pushd '$WT17038_REPO'
+     ( popd; popd; cd '$WT17038_REPO'; pushd '$WT17038_START'; pushd '$WT17038_REPO' )
+     popd; popd; echo x > two.txt" \
+    '/defaults/hooks/two\.txt' "$WT17038_START"
+
+assert_deny_reason_matches "write-confinement (#17038): leaving an inner group restores the enclosing group's replacement entry" \
+    "pushd '$WT17038_REPO'
+     ( popd; cd '$WT17038_REPO/defaults'; pushd '$WT17038_REPO'
+       ( popd; cd '$WT17038_START'; pushd '$WT17038_REPO' )
+       popd; echo x > inner.txt
+     )" \
+    '/defaults/inner\.txt' "$WT17038_START"
+
+rm -rf "$WT17038_REPO" "$OUT17038"
+
 # --- #16942: a pushd / popd BEHIND a leading redirection is the same directory
 # change as the bare word. The write-target scan read that word off the first
 # whitespace token of the segment, so in `> /dev/null pushd MAIN` the operator
