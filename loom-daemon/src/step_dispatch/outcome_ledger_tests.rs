@@ -160,6 +160,37 @@ fn champion_reads_the_last_json_reply_and_ignores_tool_output() {
     assert_eq!(parse_champion_line(tool, StepRole::ChampionMerge, 7), None);
 }
 
+#[test]
+fn champion_reply_survives_launcher_trailers_tool_output_and_single_result() {
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let held = format!("CHAMPION-STEP mode=pr item=7 outcome=held head={head}");
+    let reply =
+        format!(r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"{held}"}}}}"#);
+    let usage = "# LOOM_EGRESS_USAGE launch=x provider=claude account=none request_bytes=1 response_bytes=2 bad_marked=false bad_marked_at=0";
+    let alias = r#"model alias "gemini-x" resolved to "gemini-x-001""#;
+    for trailer in [usage, alias] {
+        let output = format!("{reply}\n{trailer}\n");
+        let (parsed, _) = parse_champion_line(&output, StepRole::ChampionMerge, 7).unwrap();
+        assert_eq!(parsed.reason, "held", "{trailer}");
+        assert_eq!(parsed.evaluated_head.as_deref(), Some(head), "{trailer}");
+    }
+    // An interrupted plain-text Codex run must not adopt a tool's output.
+    let transcript = format!(
+        "codex\nlooking\nexec\n/bin/bash -lc 'cat log' in /w\n succeeded in 1ms:\n{held}\n"
+    );
+    assert_eq!(parse_champion_line(&transcript, StepRole::ChampionMerge, 7), None);
+    let finished = format!("{transcript}codex\n{held}\ntokens used\n1,234\n");
+    assert!(parse_champion_line(&finished, StepRole::ChampionMerge, 7).is_some());
+    // The single-result Claude JSON mode carries the only copy of the reply.
+    let result = format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"result":"Done.\n\n{held}"}}"#
+    );
+    let (parsed, _) = parse_champion_line(&result, StepRole::ChampionMerge, 7).unwrap();
+    assert_eq!(parsed.reason, "held");
+    let errored = result.replace(r#""is_error":false"#, r#""is_error":true"#);
+    assert_eq!(parse_champion_line(&errored, StepRole::ChampionMerge, 7), None);
+}
+
 // ---------------------------------------------------------- the post-state
 
 #[test]

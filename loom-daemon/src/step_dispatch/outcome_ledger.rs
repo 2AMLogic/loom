@@ -556,7 +556,11 @@ fn reply_event(event: &serde_json::Value) -> ReplyEvent<'_> {
             if event["is_error"] != true
                 && matches!(event["subtype"].as_str(), None | Some("success")) =>
         {
-            Metadata
+            // The single-result JSON mode carries the only copy of the reply.
+            match event["result"].as_str() {
+                Some(text) if !text.trim().is_empty() => ReplyEvent::Text(text),
+                _ => Metadata,
+            }
         }
         Some("step_finish" | "step-finish")
             if matches!(event_string(event, &["reason"]), None | Some("stop")) =>
@@ -600,24 +604,28 @@ fn champion_terminal_line(output: &str) -> Option<std::borrow::Cow<'_, str>> {
     use crate::role_runner::ratification_lane::is_wrapper_line;
     use std::borrow::Cow;
 
-    let mut lines = output
-        .lines()
-        .rev()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .peekable();
-    while let Some(line) = lines.next() {
+    let all: Vec<&str> = output.lines().map(str::trim).collect();
+    let mut idx = all.len();
+    while idx > 0 {
+        idx -= 1;
+        let line = all[idx];
+        if line.is_empty() {
+            continue;
+        }
         // Codex prints a token count on the line following "tokens used".
-        if lines.peek() == Some(&"tokens used")
-            && line.starts_with(|c: char| c.is_ascii_digit())
+        if line.starts_with(|c: char| c.is_ascii_digit())
             && line.bytes().all(|b| b.is_ascii_digit() || b == b',')
+            && idx > 0
+            && all[..idx].iter().rev().find(|l| !l.is_empty()) == Some(&"tokens used")
         {
-            lines.next();
             continue;
         }
         if !line.starts_with('{') {
-            if is_wrapper_line(line) {
+            if is_wrapper_line(line) || is_launcher_trailer(line) {
                 continue;
+            }
+            if plain_line_is_tool_output(&all[..idx]) {
+                return None;
             }
             return Some(Cow::Borrowed(line));
         }
@@ -636,6 +644,37 @@ fn champion_terminal_line(output: &str) -> Option<std::borrow::Cow<'_, str>> {
         }
     }
     None
+}
+
+/// Launcher-owned lines written after the runtime exits: the egress proxy's
+/// usage record and Antigravity's resolved-model alias.
+fn is_launcher_trailer(line: &str) -> bool {
+    line.starts_with(crate::worker_spawn::egress_proxy::registry::USAGE_MARKER_PREFIX.trim_end())
+        || (line.starts_with("model alias \"") && line.contains("\" resolved to \""))
+}
+
+/// In a plain-text Codex transcript, whether the nearest preceding structural
+/// marker shows `before`'s successor is the output of a shell call (an `exec`
+/// result) rather than an assistant message.
+fn plain_line_is_tool_output(before: &[&str]) -> bool {
+    for line in before.iter().rev() {
+        if matches!(*line, "codex" | "tokens used" | "user" | "thinking") {
+            return false;
+        }
+        if *line == "exec" || is_exec_result_header(line) {
+            return true;
+        }
+    }
+    false
+}
+
+/// ` succeeded in 12ms:` or ` exited 1 in 0ms:` as `codex exec` echoes it.
+fn is_exec_result_header(line: &str) -> bool {
+    line.ends_with(':')
+        && (line.starts_with("succeeded in ")
+            || line
+                .strip_prefix("exited ")
+                .is_some_and(|rest| rest.contains(" in ")))
 }
 
 /// Keep only a standalone terminal status marker from the dispatch. This can
