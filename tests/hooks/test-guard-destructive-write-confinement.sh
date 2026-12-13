@@ -5500,6 +5500,60 @@ assert_allow_in_worktree "write-confinement (#17007): a child still uses an ordi
 $_write16923
 END" "$WT_LINKED_DIR"
 
+# Startup code can change ordinary exports before a quoted body runs. All
+# targets here are worktree-relative; only the proof at launch changes.
+for _launch17007 in '( export BASH_ENV=setup ); bash' \
+    'BASH_ENV=setup; bash' 'export BASH_ENV=setup; export -n BASH_ENV; bash' \
+    'export BASH_ENV=setup; unset BASH_ENV; bash' 'export BASH_ENV=""; bash' \
+    'export BASH_ENV=setup; BASH_ENV=; bash' \
+    'export BASH_ENV=setup; BASH_ENV="" bash' \
+    'export BASH_ENV=setup; env "BASH_ENV=" bash' \
+    'export BASH_ENV=setup; env -u BASH_ENV bash'; do
+    assert_allow_in_worktree "write-confinement (#17007): $_launch17007 starts without a startup file" \
+        "export OUT=src; $_launch17007 <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+done
+for _launch17007 in 'export BASH_ENV=setup; bash' \
+    'BASH_ENV=setup; test -d src && export BASH_ENV; bash' \
+    'export BASH_ENV=setup; test -d src && unset BASH_ENV; bash' \
+    'BASH_ENV=setup; test -d src && set -a; BASH_ENV=setup; bash' \
+    'env BASH_ENV="$startup" bash' 'zsh' 'OUT=reports zsh -s' 'env -i OUT=reports zsh' 'ksh'; do
+    assert_deny_reason_matches "write-confinement (#17007): $_launch17007 has unverified startup bindings" \
+        "export OUT=src; $_launch17007 <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#17007): the parent expands unquoted zsh input" \
+    "OUT=src; zsh <<END
+$_write16923
+END" "$WT_LINKED_DIR"
+BASH_ENV='' assert_allow_in_worktree "write-confinement (#17007): an empty inherited startup filename preserves OUT" \
+    "export OUT=src; bash <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+BASH_ENV=/dev/null assert_deny_reason_matches "write-confinement (#17007): a nonempty inherited startup filename leaves OUT unresolved" \
+    "export OUT=src; bash <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): startup can set attributes before the first child declaration" \
+    "BASH_ENV=setup bash <<'END'
+export OUT=src
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+# Both launches initially skip startup. Only the empty entry is exported
+# when the first child assigns a filename and invokes the second child.
+_nested17007="bash <<'OUTER'
+BASH_ENV=setup
+bash <<'INNER'
+$_write16923
+INNER
+OUTER"
+assert_allow_in_worktree "write-confinement (#17007): env removal also clears the child's export flag" \
+    "export OUT=src BASH_ENV=setup; env -u BASH_ENV $_nested17007" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): an empty prefix keeps the child's export flag" \
+    "export OUT=src; BASH_ENV= $_nested17007" "$_unresolved16923" "$WT_LINKED_DIR"
+
 # A function local shadows a caller name whose readonly or transform attribute
 # can change the stored value; the resolver must not claim the literal.
 assert_deny_reason_matches "write-confinement (#17007): a local over a readonly caller name stays unresolved" \

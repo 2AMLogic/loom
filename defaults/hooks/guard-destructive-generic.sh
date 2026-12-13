@@ -3542,12 +3542,11 @@ function parent_write_chain(chain) {
 function scoped_binding_key(name, chain, for_assignment,   key) {
     for (; chain != ""; chain = parent_write_chain(chain)) {
         key = chain SUBSEP name
-        if (key in scoped_value) return key
+        if ((key in scoped_value) || (!for_assignment && key in imported_value)) return key
         if (chain in interpreter_scope) {
             # A possibly sourced body may still inherit attributes that
             # transform an assignment. A proven new interpreter cannot.
             if (for_assignment && interpreter_scope[chain] == "possible") continue
-            if (!for_assignment && key in imported_value) return key
             break
         }
     }
@@ -3559,39 +3558,50 @@ function scoped_attribute(name, chain, attributes, may_inherit,   key) {
     for (; chain != ""; chain = parent_write_chain(chain)) {
         key = chain SUBSEP name
         if (key in attributes) return attributes[key]
-        if ((chain in interpreter_scope) && !(may_inherit && interpreter_scope[chain] == "possible")) break
+        # Startup code can declare names readonly or transform subsequent
+        # assignments before the first statement of the script.
+        if (chain in interpreter_scope) {
+            if (may_inherit && interpreter_scope[chain] == "startup") return 1
+            if (!may_inherit || interpreter_scope[chain] != "possible") break
+        }
     }
     return 0
 }
-# Export proof is persistent (-1), absent (0), or expires at a segment.
-function write_exported(name, chain,   expiry) {
+# An export can be definite (-1), possible (-2), absent (0), or definite
+# until a successful list ends (positive segment index), then possible.
+function write_export_state(name, chain,   expiry) {
     expiry = scoped_attribute(name, chain, scoped_exported)
-    return expiry < 0 || i < expiry
+    if (expiry == -1 || i < expiry) return 1
+    return expiry ? -1 : 0
 }
 # Keep definition-time locals separate from caller bindings. Other users of
 # the shared resolver have no enclosing function and use the original keys.
 function write_var_key(name) {
     return enclosing_function[sw_depth] ? enclosing_function[sw_depth] SUBSEP name : name
 }
-function retained_var_value(name, chain, for_assignment,   key, value) {
+function retained_var_value(name, chain, for_assignment, missing,   key, value) {
     if (for_assignment && scoped_attribute(name, chain, scoped_transform, 1)) return AMBIG
     key = scoped_binding_key(name, chain, for_assignment)
-    if (key == "") return ""
+    if (key == "") return missing
     if (!(key in scoped_value)) return imported_value[key]
     value = scoped_value[key]
     # A literal fact can expire at a list boundary. A value-changing
     # attribute may still affect future assignments in that shell.
-    if ((key in scoped_end) && i >= scoped_end[key] && !(for_assignment && value == AMBIG)) return ""
+    if ((key in scoped_end) && i >= scoped_end[key] && !(for_assignment && value == AMBIG)) return missing
     return value
 }
-function write_value(name, chain,   scope) {
+function write_scope_opaque(chain,   scope) {
     for (scope in opaque_call_limit)
         if (i > opaque_call_start[scope] && i < opaque_call_limit[scope] && index(chain, scope) == 1)
-            return ""
+            return 1
+    return 0
+}
+function write_value(name, chain, missing) {
+    if (write_scope_opaque(chain)) return missing
     # An assignment-only command applies its assignments before opening
     # redirects, even when its list does not guarantee they ran.
     if (i <= own_vis_end && own_vis_chain == chain && (name in own_vis)) return own_vis[name]
-    return retained_var_value(name, chain)
+    return retained_var_value(name, chain, 0, missing)
 }
 function var_value(name,   expansion) {
     if (cur_chain == "") return (name in varmap) ? varmap[name] : ""
@@ -14761,7 +14771,7 @@ function queue_pipeline_join(chain,   unit, boundary) {
 }
 # Record only the writing shell. A new child binding may replace an inherited
 # literal, but a value-changing attribute in the same interpreter can persist.
-function record_scoped_assignment(word, chain, end, definite, autoexport,   eq, name, key, active, prior, value, export_end) {
+function record_scoped_assignment(word, chain, end, definite, autoexport,   eq, name, key, active, prior, value, export_end, clears_startup) {
     eq = index(word, "=")
     name = substr(word, 1, eq - 1)
     value = sub(/\+$/, "", name) ? AMBIG : assignment_value(word, eq)
@@ -14769,11 +14779,13 @@ function record_scoped_assignment(word, chain, end, definite, autoexport,   eq, 
     key = chain SUBSEP name
     active = (key in scoped_value) && (!(key in scoped_end) || i < scoped_end[key])
     prior = retained_var_value(name, chain, 1)
-    # A readonly name keeps its value when an assignment to it fails.
-    if (scoped_attribute(name, chain, scoped_readonly, 1) && prior != value) value = AMBIG
-    if (prior == AMBIG ||
-        (!definite && (prior == "" || prior != value)) ||
-        (active && prior != value)) value = AMBIG
+    # A definite empty startup filename disables the startup file, even
+    # after a different value. Readonly or transforming attributes can
+    # prevent that assignment from taking effect.
+    clears_startup = name == "BASH_ENV" && value == "" && definite &&
+        !scoped_attribute(name, chain, scoped_readonly, 1) && !scoped_attribute(name, chain, scoped_transform, 1)
+    if (!clears_startup && ((scoped_attribute(name, chain, scoped_readonly, 1) && prior != value) || prior == AMBIG ||
+        (!definite && (prior == "" || prior != value)) || (active && prior != value))) value = AMBIG
     # Repeating a proved literal does not make it conditional.
     export_end = end
     if (value == prior && (key in scoped_value) && !(key in scoped_end)) end = 0
@@ -14781,7 +14793,8 @@ function record_scoped_assignment(word, chain, end, definite, autoexport,   eq, 
     scoped_value[key] = value
     if (end) scoped_end[key] = end
     else delete scoped_end[key]
-    if (autoexport == 1) mark_write_attributes(name, chain, 0, 1, !definite || export_end, export_end)
+    if (autoexport) mark_write_attributes(name, chain, 0, 1, autoexport < 0 || !definite || export_end,
+                                         autoexport == 1 ? export_end : 0)
 }
 # Both values and attributes can change independently on an uncertain path.
 function note_join_name(chain, name) {
@@ -14795,14 +14808,15 @@ function mark_write_attributes(name, chain, ro, ex, conditional, success,   prio
     note_join_name(chain, name)
     if (ro) scoped_readonly[chain, name] = 1
     if (!ex) return
+    # Magnitude two means that even a successful declaration may have
+    # affected a different name.
+    if (ex == 2 || ex == -2) { conditional = 1; success = 0 }
     write_names[name] = 1
-    if (ex < 0) expiry = 0
-    else if (!conditional) expiry = -1
-    else {
-        prior = scoped_attribute(name, chain, scoped_exported)
-        if (!success || prior < 0 || prior >= success) return
-        expiry = success
-    }
+    prior = scoped_attribute(name, chain, scoped_exported)
+    if (ex < 0) expiry = (conditional && prior) ? -2 : 0
+    else if (!conditional || prior == -1) expiry = -1
+    else if (success || prior > i) expiry = prior > success ? prior : success
+    else expiry = -2
     scoped_exported[chain, name] = expiry
 }
 function mark_write_transform(name, chain, transform) {
@@ -14826,8 +14840,11 @@ function join_write_bindings(chain, parent,   k, name, value) {
         }
         if ((chain, name) in scoped_readonly) mark_write_attributes(name, parent, 1, 0)
         if ((chain, name) in scoped_transform) mark_write_transform(name, parent, scoped_transform[chain, name])
-        if (((chain, name) in scoped_exported) && !scoped_exported[chain, name])
-            mark_write_attributes(name, parent, 0, -1)
+        if (((chain, name) in scoped_exported) &&
+            scoped_exported[chain, name] != scoped_attribute(name, parent, scoped_exported)) {
+            note_join_name(parent, name)
+            scoped_exported[parent, name] = -2
+        }
     }
 }
 function join_pipeline_bindings(boundary,   slot, chain, parent) {
@@ -14897,7 +14914,8 @@ function finish_assignments(   k, definite, name, key) {
         scoped_value[key] = (pending_unset[name] || deferred_conditional ||
                              scoped_attribute(name, deferred_chain, scoped_readonly, 1)) ? AMBIG : ""
         scoped_end[key] = i
-        scoped_exported[key] = 0
+        mark_write_attributes(name, deferred_chain, 0, -1, scoped_value[key] == AMBIG ||
+                              scoped_attribute(name, deferred_chain, scoped_transform, 1) == 2)
         # Ordinary unset can leave a nameref itself intact.
         if (scoped_value[key] == "" && scoped_attribute(name, deferred_chain, scoped_transform, 1) != 2)
             scoped_transform[key] = 0
@@ -14991,14 +15009,16 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
     if (verb == "export") ex = index(flags, "n") ? -1 : 1
     if (verb == "readonly") ro = 1
     if (flags ~ /[fF]/ || (verb ~ /^(declare|typeset|local)$/ && index(flags, "p"))) ro = ex = 0
-    if (ex > 0 && (!plain || uncertain)) ex = 0
+    if (ex && (!plain || uncertain)) ex *= 2
     # A possible builtin call may remove an export or set readonly.
     if ((ro || ex) && declaration) {
         begin_deferred_effect(last, redirected)
-        if (dynamic_operand && ex < 0) {
+        if (dynamic_operand && ex) {
             for (key in write_names) {
                 pending_ro[key] = 0
-                pending_ex[key] = -1
+                pending_ex[key] = ex < 0 ? -2 : 2
+                # The expanded operand may itself be NAME=value.
+                deferred_word[++deferred_count] = key "=" AMBIG
             }
         }
         for (name in assigned) {
@@ -15123,14 +15143,23 @@ function write_heredoc_reader(words, first, count, edits,   shell, k, word, enab
 # known Bash parent supplies the current option value through its readonly
 # option lists. A prefix, conditional export or different shell may supply
 # another value. Keep those inputs uncertain.
-function launch_export(name, explicit) {
-    if (write_var_key(name) in explicit) return explicit[write_var_key(name)] == "" ? 0 : -1
+function launch_export(name, explicit,   key, exported) {
+    key = write_var_key(name)
+    if (key in explicit) {
+        if (explicit[key] == "" || (name == "BASH_ENV" && explicit[key] == name "=")) return 0
+        return -1
+    }
     if (launch_empty_env) return 0
-    if (write_exported(name, cur_chain) && (!_ov_depth || _ov_shell[_ov_depth] == "bash")) return 1
-    return (name in ENVIRON || name in write_names) ? -1 : 0
+    if (write_scope_opaque(cur_chain)) return -1
+    # A function local can inherit the export flag of its caller.
+    if (key != name && write_export_state(name, cur_chain)) return -1
+    exported = write_export_state(key, cur_chain)
+    if (!exported) return 0
+    if (name == "BASH_ENV" && retained_var_value(key, cur_chain, 0, AMBIG) == "") return 0
+    return (_ov_depth && _ov_shell[_ov_depth] != "bash") ? -1 : exported
 }
 # Start with the shell command prefixes, then apply env operations in argv
-# order. An empty map entry removes that name from the inherited exports.
+# order. Keep NAME= for an exported empty literal and "" for a removal.
 function read_launch_env(words, first, edits, explicit,   k, word, name, value, key) {
     launch_empty_env = 0
     for (k = 1; k < first; k++) {
@@ -15138,10 +15167,10 @@ function read_launch_env(words, first, edits, explicit,   k, word, name, value, 
         key = write_var_key(name)
         word = literal_assignment_word(words[k])
         value = word == "" ? AMBIG : assignment_value(word, index(word, "="))
-        if (scoped_attribute(key, cur_chain, scoped_transform, 1) ||
-            (scoped_attribute(key, cur_chain, scoped_readonly, 1) && value != retained_var_value(key, cur_chain)))
+        if (write_scope_opaque(cur_chain) || scoped_attribute(key, cur_chain, scoped_transform, 1) ||
+            (scoped_attribute(key, cur_chain, scoped_readonly, 1) && value != retained_var_value(key, cur_chain, 0, AMBIG)))
             value = AMBIG
-        explicit[key] = value == "" ? AMBIG : value
+        explicit[key] = name "=" value
     }
     for (k = first + 1; k < launch_command; k++) {
         if (!(k in edits)) continue
@@ -15153,7 +15182,8 @@ function read_launch_env(words, first, edits, explicit,   k, word, name, value, 
         if (edits[k] ~ /=$/) {
             # An env edit invalidates the prior value of this entry.
             name = substr(edits[k], 1, length(edits[k]) - 1)
-            explicit[write_var_key(name)] = AMBIG
+            word = cmdword_static(words[k], "assignment-value")
+            explicit[write_var_key(name)] = (!CMDW_UNKNOWN && word == edits[k]) ? word : (edits[k] AMBIG)
         } else {
             word = cmdword_static(words[k], "assignment-value")
             if (CMDW_UNKNOWN) return 0
@@ -15171,7 +15201,7 @@ function imported_option(option, exported, parent) {
 }
 # The command can run on a path whose literal and export facts expire at
 # the next list boundary. Freeze the values while that path is still live.
-function prepare_write_heredoc(words, first, count, last,   shell, hdc, start, child, name, value, edits, explicit, opts) {
+function prepare_write_heredoc(words, first, count, last,   shell, hdc, start, child, name, edits, explicit, opts, exported, value) {
     shell = write_heredoc_reader(words, first, count, edits)
     if (shell == "") return
     hdc = _asg_hd_close(last, write_hd_word, write_hd_strip, _ov_depth ? _ov_end[_ov_depth] - 1 : n)
@@ -15179,9 +15209,11 @@ function prepare_write_heredoc(words, first, count, last,   shell, hdc, start, c
     start = last + 1
     if ((start in body_kind) && (body_kind[start] != "child" || body_end[start] != hdc)) return
     if (!read_launch_env(words, first, edits, explicit)) return
-    if (shell == "bash") {
-        # A startup file can replace the bindings as well as the options.
-        if (launch_export("BASH_ENV", explicit)) return
+    # Only transfer bindings for readers whose noninteractive startup we
+    # can account for. In particular, zsh can run .zshenv even with env -i.
+    _pv_startup = shell !~ /^(bash|sh|dash)$/ || (shell == "bash" && launch_export("BASH_ENV", explicit))
+    if (_pv_startup) launch_lastpipe = launch_monitor = launch_allexport = launch_posix = -1
+    else if (shell == "bash") {
         launch_lastpipe = imported_option(launch_lastpipe, launch_export("BASHOPTS", explicit), write_lastpipe)
         opts = launch_export("SHELLOPTS", explicit)
         launch_allexport = imported_option(launch_allexport, opts, write_allexport)
@@ -15194,16 +15226,22 @@ function prepare_write_heredoc(words, first, count, last,   shell, hdc, start, c
     _pv_quoted = (write_hd_word ~ /["\047\\]/)
     _pv_shell = shell
     # The parent expands an unquoted body before starting the command.
-    if (!_pv_quoted) return
+    if (!_pv_quoted || _pv_startup) return
     child = cur_chain "h" start ","
     if (!launch_empty_env) {
         for (name in write_names) {
-            if (!(name in explicit) && write_exported(name, cur_chain) && (value = write_value(name, cur_chain)) != "")
-                import_write_binding(child, name, value)
+            if (name in explicit) continue
+            exported = write_export_state(name, cur_chain)
+            if (!exported) continue
+            value = write_value(name, cur_chain, AMBIG)
+            # A bare export can mark a name that still has no value. Only an
+            # actual environment entry confers the flag on the child.
+            if (exported == 1 && value != AMBIG) import_write_binding(child, name, value)
+            else scoped_exported[child, name] = -2
         }
     }
     for (name in explicit)
-        if (explicit[name] != "") import_write_binding(child, name, explicit[name])
+        if (explicit[name] != "") import_write_binding(child, name, substr(explicit[name], index(explicit[name], "=") + 1))
 }
 function import_write_binding(chain, name, value,   variable, shell_owned) {
     # Keys can carry a function scope prefix. The child shell initializes
@@ -15234,7 +15272,7 @@ function _asg_hd_close(last, word, strip_tabs, limit, capture,   delim, k, line)
 # The masker owns body boundaries and identifies the executing shell. A
 # proven interpreter opener additionally supplies its explicit environment
 # and handles literal delimiter words outside the simple masker grammar.
-function enter_write_heredoc(   name, value, chain, kind, end, direct, parent, expansion) {
+function enter_write_heredoc(   name, chain, kind, end, direct, parent, expansion, k) {
     direct = i == _pv_start
     kind = (i in body_kind) ? body_kind[i] : "child"
     end = (i in body_end) ? body_end[i] : _pv_end
@@ -15250,12 +15288,9 @@ function enter_write_heredoc(   name, value, chain, kind, end, direct, parent, e
     if (kind == "uncertain") uncertain_body[chain] = 1
     if (chain != parent) {
         interpreter_scope[chain] = direct && kind == "child" ? "fresh" : "possible"
-        if (kind == "uncertain") {
-            for (name in write_names) {
-                if (write_exported(name, parent) && (value = write_value(name, parent)) != "")
-                    import_write_binding(chain, name, value)
-            }
-        }
+        if (direct && _pv_startup) interpreter_scope[chain] = "startup"
+        if (!direct || _pv_startup)
+            for (k in startup_names) scoped_exported[chain, startup_names[k]] = -2
     }
     # The caller expands unquoted input before the reader executes any line.
     # Nested heredocs are already part of that same expansion.
@@ -15923,6 +15958,20 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         SEP = sprintf("%c", 31)
         curcwd = startcwd
         cur_chain = ","                             # #16923 top-level scope
+        split("BASH_ENV BASHOPTS SHELLOPTS POSIXLY_CORRECT", startup_names, " ")
+        for (k in startup_names) {
+            name = startup_names[k]
+            write_names[name] = 1
+            if (name in ENVIRON) {
+                scoped_exported[cur_chain, name] = -2
+                # Only emptiness matters. Never use an ambient path to
+                # resolve a write target.
+                if (name == "BASH_ENV") {
+                    scoped_exported[cur_chain, name] = -1
+                    imported_value[cur_chain, name] = length(ENVIRON[name]) ? AMBIG : ""
+                }
+            }
+        }
         control_depth = 0; sw_depth = 0; sw_pending = 0; pd_top = 0
         group_start[0] = 1
         shell_words = ENVIRON["WRITE_SHELL_WORDS"]
