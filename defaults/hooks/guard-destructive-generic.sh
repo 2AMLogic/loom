@@ -14184,8 +14184,8 @@ function write_path_may_skip(   depth, scope) {
     }
     return 0
 }
-# HOME supplies a directory only when absolute. Keep other literal scalar
-# values, including CDPATH: its emptiness decides whether to search.
+# HOME supplies a directory only when absolute. Keep CDPATH entries intact
+# so each push can check them against its incoming directory.
 function write_path_assignment(word, literal,   name, rhs) {
     path_assignment_value = UNK
     if (word !~ /^[A-Za-z_][A-Za-z0-9_]*(=|\+=|\[)/) return ""
@@ -14365,7 +14365,10 @@ function track_write_path_builtin(verb, words, count, arg, conditional,   word, 
         # A name-only scalar declaration changes attributes, not its value.
         if (!scalar || word != name) {
             value = scalar ? path_assignment_value : UNK
-            if (clear && word == name && name == "CDPATH") value = ""
+            if (clear && word == name) {
+                if (name == "CDPATH") value = ""
+                if (name == "IFS") value = default_ifs
+            }
             set_write_path(name, value, conditional)
         }
         if (attrs) write_path_attrs[name] = 1
@@ -14396,7 +14399,16 @@ function init_pushd_paths(segments, count,   j, text, syntax, parts, size, k, na
             write_path_value[name] = UNK
         }
     }
-    if (ordinary_paths) write_path_value["IFS"] = ("IFS" in ENVIRON) ? ENVIRON["IFS"] : " \t\n"
+    if (ordinary_paths) write_path_value["IFS"] = ("IFS" in ENVIRON) ? ENVIRON["IFS"] : default_ifs
+}
+# A unary file predicate only reads its path. Require one literal or simple
+# scalar word, since evaluating a compound operand can assign.
+function read_only_file_test(text) {
+    if (!sub(/^\[\[[ \t]+(![ \t]+)?-[abcdefghkprsuwxGLNOS][ \t]+/, "", text) ||
+        !sub(/[ \t]+\]\][ \t]*$/, "", text)) return 0
+    if (cmdword_quoted_scalar(text) || text ~ /^\047[^\047]*\047$/) return 1
+    gsub(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/, "_", text)
+    return text ~ /^[[:alnum:]_.$\/+-]+$/
 }
 # Compound expansions and array subscripts can assign indirectly. The
 # boundary scan ignores quoted data and ordinary grouping punctuation.
@@ -14415,11 +14427,25 @@ function ordinary_path_syntax(text,   syntax) {
 function pushd_variable_path(word,   quoted, operand, value) {
     quoted = cmdword_quoted_scalar(word)
     operand = quoted ? substr(word, 2, length(word) - 2) : word
-    if (!quoted && (write_path_value["IFS"] != " \t\n" ||
+    if (!quoted && (write_path_value["IFS"] != default_ifs ||
         operand !~ /^(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})(\/[[:alnum:]_.\/-]*)?$/)) return ""
     value = resolve_scalar(operand, write_path_value)
     if (value !~ /^[[:alnum:]_.\/]/ || value ~ /["\047\\$`~[:cntrl:]]/) return ""
     return quoted || value ~ /^[[:alnum:]_.\/-]+$/ ? value : ""
+}
+# Empty entries and dot components in CDPATH all name the incoming cwd.
+# An absolute entry also qualifies when the tracked cwd is a literal path.
+function cdpath_is_local(path,   entries, count, k, entry) {
+    if (path == "") return 1
+    count = split(path, entries, ":")
+    for (k = 1; k <= count; k++) {
+        entry = entries[k]
+        if (entry == "" || entry ~ /^\.(\/+\.)*\/*$/) continue
+        if (entry ~ /^\// && entry == curcwd &&
+            (curcwd == startcwd || curcwd ~ /^\/[[:alnum:]_.\/+-]*$/)) continue
+        return 0
+    }
+    return 1
 }
 # Parse options up to the directory or --. Bash uses the last rotation
 # index and suppresses the cwd change when -n was among the options.
@@ -14464,8 +14490,8 @@ function pushd_form(words, arg, count,   word, value, path, nocd, rotation, endo
         if (pd_absolute || value ~ /^(\.|\.\.)(\/|$)/) return "cd"
         if (binding_uncertain) return "other"
         # A bare identifier can name a shell variable with cdable_vars on.
-        if (write_cdable_vars != 0 && value ~ /^[A-Za-z_][A-Za-z0-9_]*$/) return "other"
-        return pushd_cdpath == "" ? "cd" : "search"
+        if (write_cdable_vars != 0 && value ~ /^[A-Za-z_][A-Za-z0-9_]*$/) return "search"
+        return cdpath_is_local(pushd_cdpath) ? "cd" : "search"
     }
     # An extra argument after a directory makes cd reject the push. An
     # unquoted expansion can disappear entirely, leaving a valid push.
@@ -15244,7 +15270,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         pd_poisoned = 0; pd_form = ""                # #16955 counted popd / its shape
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
         write_path_value["HOME"] = home ~ /^\// ? home : UNK
-        write_path_value["CDPATH"] = ENVIRON["CDPATH"] == "" ? "" : UNK
+        write_path_value["CDPATH"] = ENVIRON["CDPATH"]
+        default_ifs = " \t\n"
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
@@ -15486,7 +15513,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     group_text = mask_case_parens(group_text, segment_start + origlen - length(seg))
                 write_group_closers(group_text)
             }
-            if (ordinary_paths && (contseg[i] || testseg[i] || !ordinary_path_syntax(seg))) {
+            if (ordinary_paths && (contseg[i] ||
+                !(testseg[i] ? read_only_file_test(substr(segs[i], simple_start)) : ordinary_path_syntax(seg)))) {
                 forget_write_paths(1)
                 if (group_function[sw_depth] != "") group_opaque[group_id[sw_depth]] = 1
             }

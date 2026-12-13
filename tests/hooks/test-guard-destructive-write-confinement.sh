@@ -4534,9 +4534,25 @@ assert_deny_reason_matches "write-confinement (#16995): an unquoted pattern leav
     'dir="s*"; pushd $dir; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): a custom IFS makes an unquoted directory uncertain" \
     'IFS=r; dir=src; pushd $dir; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): unsetting IFS restores default field splitting" \
+    'IFS=r; unset IFS; dir=src; pushd $dir && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a skipped unset leaves the custom IFS possible" \
+    'IFS=r; false && unset IFS; dir=src; pushd $dir && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): unset cannot restore splitting for a readonly IFS" \
+    'readonly IFS=r; unset IFS; dir=src; pushd $dir && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 
 # CDPATH can select lookup/src even though the cwd also contains src.
 mkdir -p "$WT_LINKED_DIR/lookup/src"
+assert_allow "write-confinement (#16995): a dot CDPATH searches only the current directory" \
+    'CDPATH=.; pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): an inherited list of empty and dot entries searches locally" \
+    'CDPATH=:./:.//.:.:' 'pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): an absolute CDPATH entry equal to the cwd searches locally" \
+    "CDPATH=$WT_LINKED_DIR:." 'pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#16995): a CDPATH entry equal to the old cwd is rechecked after a push" \
+    "CDPATH=$WT_LINKED_DIR:." 'pushd ./lookup && pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): one nonlocal CDPATH entry keeps the lookup uncertain" \
+    'CDPATH=.:lookup:; pushd src && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): CDPATH makes a literal pushd destination uncertain" \
     'CDPATH=lookup; command pushd src; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): CDPATH also affects a quoted variable destination" \
@@ -4679,6 +4695,14 @@ assert_allow "write-confinement (#16995): set options preserve the directory bin
     'set -euo pipefail; dir=src; pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a bracket test preserves the directory binding" \
     'dir=src; [ -d "$dir" ]; pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a double-bracket file predicate preserves its operand binding" \
+    'dir=src; [[ -d "$dir" ]] && pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a negated file predicate permits an assignment on success" \
+    '[[ ! -f src ]] && dir=src && pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): negating the conditional command also preserves its operand" \
+    'dir=src; ! [[ -f "$dir" ]] && pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): arithmetic in a file operand can change a binding" \
+    'dir=src; [[ -d "$((dir=1))" ]]; pushd "$dir" && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): the assignment carries along its own && chain" \
     'test -d src && dir=src && pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): the skipped && assignment is merged after the chain" \
@@ -4689,6 +4713,10 @@ assert_deny_env "write-confinement (#16995): inherited cdable_vars leaves a bare
     'BASHOPTS=cdable_vars' 'pushd src && mkdir -p .' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): enabling cdable_vars leaves a bare operand unresolved" \
     'shopt -s cdable_vars; pushd src && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a successful cdable_vars push saves the return directory" \
+    'project=src; shopt -s cdable_vars; pushd project && popd && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a skipped pop after cdable_vars lookup leaves cwd uncertain" \
+    'project=src; shopt -s cdable_vars; pushd project && false && popd; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): disabling cdable_vars permits a direct relative push" \
     'shopt -u cdable_vars; pushd src && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow_env "write-confinement (#16995): wrapped shopt clears inherited cdable_vars" \
