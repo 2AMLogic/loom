@@ -4761,6 +4761,38 @@ REPORT_FILE=$WT_LINKED_DIR/src/report.txt
 EOF
 echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
 
+# Review follow-ups at bd5f41980.
+assert_allow "write-confinement (#16890): printed multiline text containing 'bash <<EOF' is not a heredoc scope at the top level" \
+    "printf '%s\n' 'usage:
+bash <<EOF
+more'
+REPORT=$WT_LINKED_DIR/src/report.txt
+cat <<EOF
+x
+EOF
+echo sample > \"\$REPORT\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): a heredoc redirected onto a brace group that sources stdin binds the caller" \
+    "{ printf '%s\n' loading; source /dev/stdin; } <<'BODY'
+REPORT=$WT_LINKED_DIR/src/report.txt
+BODY
+echo sample > \"\$REPORT\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16890): a brace group running a child shell on stdin does not bind the caller" \
+    "{ bash; } <<'BODY'
+REPORT=$WT_LINKED_DIR/src/report.txt
+BODY
+echo sample > \"\$REPORT\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): a quoted '--' before source's stdin file is still the option terminator" \
+    "source '--' /dev/stdin <<'BODY'
+REPORT=$WT_LINKED_DIR/src/report.txt
+BODY
+echo sample > \"\$REPORT\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): a quoted '--' after eval is still the option terminator" \
+    "eval '--' \"\$(cat <<'BODY'
+REPORT=$WT_LINKED_DIR/src/report.txt
+BODY
+)\"
+echo sample > \"\$REPORT\"" "$WT_LINKED_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 

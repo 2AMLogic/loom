@@ -5170,7 +5170,7 @@ function _hd_parse_cmd(nt, tok_kind, tok_raw, arg_tidx,   wt, nw, t, wi, w, wf) 
         # A path names an external executable even if its basename matches.
         if (w == "builtin") {
             wi++
-            if (wi <= nw && tok_raw[wt[wi]] == "--") wi++
+            if (wi <= nw && _hd_unquote_static(tok_raw[wt[wi]]) == "--" && !_HD_UNQ_DYN) wi++
             continue
         }
         if (w == "command") {
@@ -5230,7 +5230,7 @@ function _hd_parse_cmd(nt, tok_kind, tok_raw, arg_tidx,   wt, nw, t, wi, w, wf) 
 function _hd_scope_eval(p, nextline, tr, ts, widx, ridx, piped_out, piped_in, arg_tidx,   t, eff_start, eff_nargs, inner, inner_p, in2, isegs, isstart, issend, isops, issub, int2, itk, itr, its, ite, itfd, itop, iridx, iarg, icmd, ia, tail) {
     if (piped_out) return "child"
     eff_start = 1; eff_nargs = _HD_CMD_NARGS
-    if (eff_nargs >= 1 && tr[arg_tidx[1]] == "--") { eff_start++; eff_nargs-- }
+    if (eff_nargs >= 1 && _hd_unquote_static(tr[arg_tidx[1]]) == "--" && !_HD_UNQ_DYN) { eff_start++; eff_nargs-- }
     if (ridx > 0) return (eff_nargs == 0) ? "child" : "uncertain"
     if (eff_nargs != 1 || arg_tidx[eff_start] != widx) return "uncertain"
     inner = _hd_extract_pure_cmdsubst(tr[widx])
@@ -5300,6 +5300,46 @@ function _hd_scope_lastpipe(S, n2, segs, sstart, sops, ssub,   L, lnt, ltk, ltr,
     return "child"
 }
 
+# A heredoc redirected onto the closing `}` feeds every command in
+# the group. True only when the group runs in the current shell (no pipe,
+# background, conditional or substitution anywhere in it), no member is a
+# child shell or redirects stdin itself, and at least one member is a
+# stdin-reading `source`/`.` -- so the bindings of the body land in the caller.
+function _hd_group_source_current(S, segs, sstart, sops, ssub,   t, g, nt, tk, tr, ts, te, tfd, top, ar, c, k, fn, found, isopen) {
+    if (sops[S] ~ /^(\||\|&|&|&&|\|\|)$/ || ssub[S]) return 0
+    if (S > 1 && sops[S - 1] ~ /^(\||\|&)$/) return 0
+    found = 0
+    for (t = S - 1; t >= 1; t--) {
+        if (ssub[t] || sops[t] ~ /^(\||\|&|&|&&|\|\|)$/) return 0
+        nt = _hd_tokenize_seg(segs[t], sstart[t], tk, tr, ts, te, tfd, top)
+        if (_HD_SEG_HAS_SUB) return 0
+        for (k = 1; k <= nt; k++) if (tk[k] == "redir" && tfd[k] != "1" && tfd[k] != "2") return 0
+        isopen = 0
+        for (k = 1; k <= nt; k++) if (tk[k] == "word") { isopen = (tr[k] == "{"); break }
+        _hd_parse_cmd(nt, tk, tr, ar)
+        if (_HD_CMD_QUERY || _HD_CMD_LAUNCHER) return 0
+        if (_HD_CMD_TIDX == 0) {
+            # A bare `{` opens the group; any other empty segment is fine.
+            g = 0
+            for (k = 1; k <= nt; k++) if (tk[k] == "word" && tr[k] == "{") g = k
+            if (g) return found
+            continue
+        }
+        c = _hd_unquote_static(tr[_HD_CMD_TIDX])
+        if (_HD_UNQ_DYN || c == "" || c == "{" || c == "}" || c == "(" || c == "eval" || c ~ /^(bash|sh|zsh|dash|ksh)$/) return 0
+        if (c == "source" || c == ".") {
+            k = 1
+            if (_HD_CMD_NARGS >= 1 && _hd_unquote_static(tr[ar[1]]) == "--" && !_HD_UNQ_DYN) k++
+            if (_HD_CMD_NARGS < k) return 0
+            fn = _hd_unquote_static(tr[ar[k]])
+            if (_HD_UNQ_DYN) return 0
+            if (fn == "/dev/stdin" || fn == "/dev/fd/0" || fn == "/proc/self/fd/0") found = 1
+            else return 0
+        }
+        if (isopen) return found
+    }
+    return 0
+}
 function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub, S, nt, tk, tr, ts, te, tfd, top, in_sub, piped_out, piped_in, bg, ridx, widx, t, raw_start, my_fd, redir_ambig, arg_tidx, cmd, eff_start, eff_nargs, fn, matches_fd) {
     n2 = _hd_split_top_segs(line, segs, sstart, send, sops, ssub)
     S = 0
@@ -5358,6 +5398,7 @@ function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub,
         return "uncertain"
     }
     if (cmd ~ /^(bash|sh|zsh|dash|ksh)$/) return "child"
+    if (cmd == "}" && ridx > 0 && my_fd == "0" && !redir_ambig && !_HD_CMD_LAUNCHER && !in_sub && !bg && !piped_out && !piped_in && _hd_group_source_current(S, segs, sstart, sops, ssub)) return "current"
     if (_HD_CMD_LAUNCHER || in_sub || bg) return "child"
 
     if (cmd == "source" || cmd == ".") {
@@ -5365,7 +5406,7 @@ function _hd_body_scope(line, p, nextline,   n2, segs, sstart, send, sops, ssub,
         if (ridx == 0) return "uncertain"
         if (redir_ambig) return "uncertain"
         eff_start = 1; eff_nargs = _HD_CMD_NARGS
-        if (eff_nargs >= 1 && tr[arg_tidx[1]] == "--") { eff_start++; eff_nargs-- }
+        if (eff_nargs >= 1 && _hd_unquote_static(tr[arg_tidx[1]]) == "--" && !_HD_UNQ_DYN) { eff_start++; eff_nargs-- }
         if (eff_nargs == 0) return "child"
         fn = _hd_unquote_static(tr[arg_tidx[eff_start]])
         if (_HD_UNQ_DYN) return "uncertain"
@@ -5424,7 +5465,7 @@ function _hd_mark_walk(lines, from, to,   k, line, opener, off, lastc, lex, segs
         # Keep both sides of a multiline quote in the opener so a real
         # redirection after the closing quote can still be classified.
         lastc = _hd_mark_line(lines, opener, k, to, 0, off)
-        _hd_split_top_segs(line, segs, sstart, send, sops, ssub, lex)
+        _hd_split_top_segs(opener, segs, sstart, send, sops, ssub, lex)
         opener = (lex["quote"] || lex["depth"] || lex["backtick"]) ? opener "\n" : ""
         if (lastc) k = lastc
     }
@@ -5631,15 +5672,22 @@ function structured_body_has_write_marker(body,   SQ, DQ, BQ, qc, re) {
 # every physical line inside a visible child or uncertain body. This is
 # metadata for extract_write_targets(), which checks the syntax of each
 # candidate opener before masking data or recording a scope.
-function mask_heredoc_bodies_selective(s, shell_only, orig, track_scope, line_scope,   out, lines, nl, i, j, line, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, sc, stk, stk_map, s_idx, stack_count) {
+function mask_heredoc_bodies_selective(s, shell_only, orig, track_scope, line_scope,   out, lines, nl, i, j, line, body, bodytext, delim, delim_quoted, closeat, p, off, MASKC, hasmarker, first, sc, stk, stk_map, s_idx, stack_count, pre, carry, hd_done, lex, lsegs, lstart, lend, lops, lsub) {
     MASKC = sprintf("%c", 23) # ETB -- placeholder for inert heredoc-body text
     _HD_SPAN_N = 0
     if (track_scope) split("", line_scope)
     nl = split(s, lines, "\n")
     if (nl == 0) return ""
+    carry = ""
     for (i = 1; i <= nl; i++) {
         line = lines[i]
         off = 1
+        # Quote-aware opener (#16890): a `<<` on a later physical line of a
+        # multiline quote is printed text, so classify against the carried
+        # opener the same way _hd_mark_walk() does.
+        pre = carry
+        carry = ""
+        hd_done = 0
         while (1) {
             p = index(substr(line, off), "<<")
             if (p == 0) break
@@ -5651,7 +5699,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, track_scope, line_sc
             closeat = _hd_close_line(lines, i + 1, nl, delim, substr(line, p + 2, 1) == "-")
             if (closeat == 0) continue
             if (track_scope) {
-                sc = _hd_body_scope(line, p, (closeat < nl ? lines[closeat + 1] : ""))
+                sc = _hd_body_scope(pre line, p + length(pre), (closeat < nl ? lines[closeat + 1] : ""))
                 if (sc == "") continue
             }
             # OPAQUE INTERPRETER-HEREDOC WRITE (repo#331 mechanism, repo#722
@@ -5744,7 +5792,12 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, track_scope, line_sc
                 _hd_mark_line(lines, line, closeat, nl, 1, off)
             }
             i = closeat            # resume scanning after the delimiter line
+            hd_done = 1
             break
+        }
+        if (track_scope && !hd_done) {
+            _hd_split_top_segs(pre line, lsegs, lstart, lend, lops, lsub, lex)
+            if (lex["quote"] || lex["depth"] || lex["backtick"]) carry = pre line "\n"
         }
     }
     if (_HD_SPAN_N > 0) {
