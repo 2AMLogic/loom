@@ -728,19 +728,26 @@ fn clone_args<'a>(
 /// what is authorized: preparation passes the mirror the host bound (or
 /// `None`, refusing every alternate), admission passes the repository's
 /// canonical mirror path.
-pub(super) fn verify_alternates(repo: &Path, mirror: Option<&str>) -> Result<()> {
+pub(crate) fn verify_alternates(repo: &Path, mirror: Option<&str>) -> Result<()> {
     let file = repo.join(".git/objects/info/alternates");
-    let content = match std::fs::read_to_string(&file) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
     let Some(expected) = mirror else {
+        // Refuse any entry without opening it. An unexpected alternate can
+        // be unreadable or a special file.
+        match std::fs::symlink_metadata(&file) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
         bail!(
             "workspace must own a real clone and private Git objects; its object alternate is \
              not authorized for this session (a clone that already borrows needs its mirror \
              bind back: restore the mirror, or re-enable accounts.session.objectMirrors)"
         );
+    };
+    let content = match std::fs::read_to_string(&file) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
     };
     if content.lines().count() > 1 || content.trim() != expected {
         bail!(
