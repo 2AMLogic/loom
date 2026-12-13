@@ -487,7 +487,8 @@ else
     AFTER="$(git -C "$AH_ADD" status --short; find "$AH_ADD" -path "$AH_ADD/.git" -prune -o -type f -exec cksum {} + | sort)"
     assert_eq "$BEFORE" "$AFTER" "agents/hooks.json proof leaves the PR head checkout untouched"
 
-    # Change only the committed mode, leaving the working tree mode alone.
+    # Change only the Git mode so a proof based on the file bytes or working
+    # tree permissions cannot mistake it for installer output.
     AH_EXEC="$WORKDIR/ah-executable"
     cp -a "$AH_ADD" "$AH_EXEC"
     AH_EXEC_BASE="$(git -C "$AH_EXEC" rev-parse HEAD)"
@@ -500,31 +501,35 @@ else
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "mode-only change to an existing registration -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "mode-only change to an existing registration -> dirty"
 
-    # The same addition is installer output only when the diff base allows it.
-    AH_IGNORE="$WORKDIR/ah-add-ignored"
-    mkdir -p "$AH_IGNORE/.agents" "$AH_IGNORE/.loom/hooks"
-    git -C "$AH_IGNORE" init -q
-    printf '/.agents/*.json\n' > "$AH_IGNORE/.gitignore"
-    git -C "$AH_IGNORE" add .gitignore
-    git -C "$AH_IGNORE" commit -qm "ignore agent JSON"
-    AH_IGNORED_BASE="$(git -C "$AH_IGNORE" rev-parse HEAD)"
-    cp -p "$REL_AH/defaults/hooks/guard-agy-bridge.sh" "$AH_IGNORE/.loom/hooks/guard-agy-bridge.sh"
-    assert_eq "" "$(_resync_replay_agents_hooks "$REL_AH" "$AH_IGNORE" 1)" "fixture: installer skips the ignored addition at the base"
-
-    printf '!/hooks.json\n' > "$AH_IGNORE/.agents/.gitignore"
-    git -C "$AH_IGNORE" add .agents/.gitignore
-    git -C "$AH_IGNORE" commit -qm "allow the hook registration"
-    AH_UNIGNORED_BASE="$(git -C "$AH_IGNORE" rev-parse HEAD)"
-    assert_contains "$(_resync_replay_agents_hooks "$REL_AH" "$AH_IGNORE" 1)" "would create .agents/hooks.json" "fixture: nested rule allows the installer to create the file"
-    cp "$AH_ADD/.agents/hooks.json" "$AH_IGNORE/.agents/hooks.json"
-    git -C "$AH_IGNORE" add .agents/hooks.json
-    git -C "$AH_IGNORE" commit -qm "add the hook registration"
-
-    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_IGNORE" "$AH_IGNORED_BASE")"
-    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "addition ignored at the base but allowed at the head -> OFF_SURFACE"
-    assert_eq dirty "$(last "$OUT")" "addition ignored at the base -> dirty"
-    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_IGNORE" "$AH_UNIGNORED_BASE")"
-    assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "addition allowed by a nested exception at the base -> MANAGED"
+    # Git ignores an absent registration at the base. The head tracks the
+    # exact installer JSON and, in the nested case, drops the ignore rule.
+    for AH_IGNORE_FILE in .gitignore .agents/.gitignore; do
+        AH_IGNORED="$WORKDIR/ah-ignored-${AH_IGNORE_FILE//\//-}"
+        mkdir -p "$AH_IGNORED/.agents" "$AH_IGNORED/.loom/hooks"
+        git -C "$AH_IGNORED" init -q -b main
+        cp -p "$REL_AH/defaults/hooks/guard-agy-bridge.sh" "$AH_IGNORED/.loom/hooks/guard-agy-bridge.sh"
+        AH_IGNORE_PATTERN=/.agents/hooks.json
+        [[ "$AH_IGNORE_FILE" == .gitignore ]] || AH_IGNORE_PATTERN=/hooks.json
+        printf '%s\n' "$AH_IGNORE_PATTERN" > "$AH_IGNORED/$AH_IGNORE_FILE"
+        git -C "$AH_IGNORED" add -f -- "$AH_IGNORE_FILE" .loom/hooks/guard-agy-bridge.sh
+        git -C "$AH_IGNORED" commit -qm "base with ignore rule"
+        AH_IGNORED_BASE="$(git -C "$AH_IGNORED" rev-parse HEAD)"
+        if _resync_replay_agents_hooks "$REL_AH" "$AH_IGNORED" 0 >/dev/null \
+            && [[ ! -e "$AH_IGNORED/.agents/hooks.json" ]]; then
+            pass "fixture: installer leaves registration ignored by $AH_IGNORE_FILE absent"
+        else
+            fail "fixture: installer did not skip registration ignored by $AH_IGNORE_FILE"
+        fi
+        cp "$AH_ADD/.agents/hooks.json" "$AH_IGNORED/.agents/hooks.json"
+        git -C "$AH_IGNORED" add -f .agents/hooks.json
+        if [[ "$AH_IGNORE_FILE" == .agents/.gitignore ]]; then
+            git -C "$AH_IGNORED" rm -q "$AH_IGNORE_FILE"
+        fi
+        git -C "$AH_IGNORED" commit -qm "add registration"
+        OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_IGNORED" "$AH_IGNORED_BASE")"
+        assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "add ignored at the base by $AH_IGNORE_FILE -> OFF_SURFACE"
+        assert_eq dirty "$(last "$OUT")" "add ignored at the base by $AH_IGNORE_FILE -> dirty"
+    done
 
     # Add with extra sibling key in head -> OFF_SURFACE & dirty
     rm -rf "$WORKDIR/ah-add-extra"; cp -a "$AH_ADD" "$WORKDIR/ah-add-extra"
@@ -548,6 +553,9 @@ else
 }
 JSON
     git -C "$AH_MOD" add -A >/dev/null 2>&1
+    # A committed registration remains updatable even when it matches a rule.
+    printf '/.agents/hooks.json\n' > "$AH_MOD/.gitignore"
+    git -C "$AH_MOD" add .gitignore
     git -C "$AH_MOD" commit -qm "base" >/dev/null 2>&1
     AH_MOD_BASE="$(git -C "$AH_MOD" rev-parse HEAD)"
     cp -p "$REL_AH/defaults/hooks/guard-agy-bridge.sh" "$AH_MOD/.loom/hooks/guard-agy-bridge.sh"
@@ -560,7 +568,7 @@ JSON
     assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "merge preserving sibling bundle -> MANAGED"
     assert_eq clean "$(last "$OUT")" "merge preserving sibling bundle as sole diff row -> clean"
 
-    # An installer update preserves the executable bit if it was set at base.
+    # A faithful update preserves an executable mode already present at base.
     AH_EXEC_MOD="$WORKDIR/ah-mod-executable"
     cp -a "$AH_MOD" "$AH_EXEC_MOD"
     git -C "$AH_MOD" show "$AH_MOD_BASE:.agents/hooks.json" > "$AH_EXEC_MOD/.agents/hooks.json"
@@ -636,14 +644,8 @@ JSON
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "invalid JSON at head -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "invalid JSON at head -> dirty"
 
-    # A registration is exactly one JSON object, including when each object
-    # in a stream is individually valid.
-    printf '{"first":1}\n{"second":2}\n' > "$WORKDIR/ah-documents.json"
-    AH_PARSE_RC=0
-    _resync_hooks_json_object "$WORKDIR/ah-documents.json" >/dev/null 2>&1 || AH_PARSE_RC=$?
-    assert_eq 1 "$AH_PARSE_RC" "stream of JSON objects fails document validation"
-
-    # Reject malformed values before normalization, on either side of the diff.
+    # With a permissive parser the malformed sibling compares equal to the
+    # installer's valid output. Exercise the same bytes on either side.
     AH_LEADING_ZERO="$WORKDIR/ah-leading-zero"
     cp -a "$AH_MOD" "$AH_LEADING_ZERO"
     sed 's/"count": 1,/"count": 01,/' "$AH_MOD/.agents/hooks.json" > "$AH_LEADING_ZERO/.agents/hooks.json"
@@ -680,6 +682,22 @@ JSON
     OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_BADBASE" "$AH_BADBASE_SHA")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "non-object JSON at base -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "non-object JSON at base -> dirty"
+
+    # The contents match a replay that processes each input object separately,
+    # but a registration must be a single JSON document.
+    AH_STREAM="$WORKDIR/ah-json-stream"
+    cp -a "$AH_MOD" "$AH_STREAM"
+    printf '{"first":1}\n{"second":2}\n' > "$AH_STREAM/.agents/hooks.json"
+    git -C "$AH_STREAM" add -- .agents/hooks.json
+    git -C "$AH_STREAM" commit -qm "base with two JSON objects"
+    AH_STREAM_BASE="$(git -C "$AH_STREAM" rev-parse HEAD)"
+    jq -n --slurpfile registration "$AH_ADD/.agents/hooks.json" \
+        '({first: 1}, {second: 2}) + $registration[0]' > "$AH_STREAM/.agents/hooks.json"
+    git -C "$AH_STREAM" add -- .agents/hooks.json
+    git -C "$AH_STREAM" commit -qm "add hooks to both objects"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_STREAM" "$AH_STREAM_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "stream of JSON objects -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "stream of JSON objects -> dirty"
 
     # Symlinked registration paths
     rm -rf "$WORKDIR/ah-symfile"; cp -a "$AH_ADD" "$WORKDIR/ah-symfile"
