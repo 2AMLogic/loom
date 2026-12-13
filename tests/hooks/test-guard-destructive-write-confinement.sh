@@ -5435,6 +5435,8 @@ done
 # Interpreter options and named env edits preserve unrelated exported values.
 for _launch17007 in 'bash -O globstar' 'bash +O nullglob' 'env LC_ALL=C bash' \
     'env MODE="one | two" bash' 'env MODE="$LANG" bash' \
+    'env BUILD_LABEL="job-$BASHPID" /bin/bash' 'env "BUILD_LABEL=job-$BASHPID" bash' \
+    'env MODE=pre-"$LANG"-"${TERM}" bash' \
     'env -- LC_ALL=C bash -O globstar' 'env -u MODE bash' 'env --unset=MODE bash' \
     'env LC_ALL=C env MODE=test bash'; do
     assert_allow_in_worktree "write-confinement (#17007): $_launch17007 preserves exported OUT" \
@@ -5446,8 +5448,9 @@ END" "$WT_LINKED_DIR"
 $_write16923
 END" "$_unresolved16923" "$WT_LINKED_DIR"
 done
-for _launch17007 in 'env OUT=other bash' 'env OUT="$LANG" bash' 'env -i LC_ALL=C bash' \
-    'env LC_ALL=C env -u OUT bash'; do
+for _launch17007 in 'env OUT=other bash' 'env OUT="$LANG" bash' 'env OUT="job-${BASHPID}" bash' \
+    'env -i LC_ALL=C bash' 'env LC_ALL=C env -u OUT bash' \
+    'env MODE=job-$BASHPID bash' 'env MODE="job-$@" bash'; do
     assert_deny_reason_matches "write-confinement (#17007): $_launch17007 cannot reuse the earlier OUT" \
         "export OUT=src; $_launch17007 <<'END'
 $_write16923
@@ -5466,6 +5469,36 @@ assert_deny_reason_matches "write-confinement (#17007): an env override cannot e
 :
 END
 $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+
+# Compare startup behavior using a child that only prints. The scan should
+# retain OUT while leaving the shell-managed variables unresolved.
+_startup17007=$(cd "$WT_LINKED_DIR" &&
+    env -i PATH="$PATH" PWD=src SHLVL=7 OUT=src bash <<'END'
+printf '%s\n' "$PWD" "$SHLVL" "$OUT"
+END
+)
+TOTAL=$((TOTAL + 1))
+if [[ "$_startup17007" == "$WT_LINKED_DIR"$'\n8\nsrc' ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: child Bash initializes PWD and SHLVL and preserves OUT"
+else
+    FAIL=$((FAIL + 1))
+    printf 'Unexpected values at Bash startup:\n%s\n' "$_startup17007"
+fi
+for _name17007 in PWD SHLVL; do
+    assert_deny_reason_matches "write-confinement (#17007): a prefix does not prove child \$$_name17007" \
+        "PWD=src SHLVL=7 OUT=src bash <<'END'
+printf ready > \"\$$_name17007/build.log\"
+END" "write target '[$]$_name17007/build[.]log' is an unexpanded shell variable" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#17007): exporting PWD does not prove the child directory" \
+    "export PWD=src; bash <<'END'
+printf ready > \"\$PWD/build.log\"
+END" "write target '[$]PWD/build[.]log' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#17007): a child still uses an ordinary prefix beside shell-managed names" \
+    "PWD=src SHLVL=7 OUT=src bash <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
 
 # A function local shadows a caller name whose readonly or transform attribute
 # can change the stored value; the resolver must not claim the literal.

@@ -5185,7 +5185,9 @@ function _hd_tokenize_seg(seg, base_off, tok_kind, tok_raw, tok_s, tok_e, tok_fd
 }
 # _hd_unquote_static(raw) -- unquote a shell word that carries NO live `$` or
 # backtick expansion. Sets _HD_UNQ_DYN = 1 and returns "" if dynamic/unclosed.
-function _hd_unquote_static(raw,   n, i, c, nxt, q, out, SQ, DQ, BQ) {
+# For an env assignment, prove the name and a single argv word. A quoted
+# scalar parameter may contribute to the value without changing either.
+function _hd_unquote_static(raw, env_assignment,   n, i, c, nxt, q, out, SQ, DQ, BQ) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -5203,23 +5205,36 @@ function _hd_unquote_static(raw,   n, i, c, nxt, q, out, SQ, DQ, BQ) {
         }
         if (q == 0) {
             if (c == "\\") {
-                if (i < n) { out = out nxt; i += 2; continue }
+                if (i < n) {
+                    if (!env_assignment || nxt != "\n") out = out nxt
+                    i += 2; continue
+                }
                 _HD_UNQ_DYN = 1; return ""
             }
             if (c == SQ) { q = 1; i++; continue }
             if (c == DQ) { q = 2; i++; continue }
-            if (c == "$" || c == BQ) { _HD_UNQ_DYN = 1; return "" }
+            if (c == "$" || c == BQ || (env_assignment &&
+                (c == "{" || c == "*" || c == "?" || c == "[" ||
+                 (c == "~" && (i == 1 || substr(raw, i - 1, 1) == ":")) ||
+                 ((c == "<" || c == ">") && nxt == "(")))) {
+                _HD_UNQ_DYN = 1; return ""
+            }
             out = out c
             i++; continue
         }
         # q == 2 (double-quoted)
         if (c == "\\") {
+            if (env_assignment && nxt == "\n") { i += 2; continue }
             if (i < n && (nxt == DQ || nxt == "\\" || nxt == "$" || nxt == BQ)) {
                 out = out nxt; i += 2; continue
             }
             out = out c; i++; continue
         }
         if (c == DQ) { q = 0; i++; continue }
+        if (env_assignment && c == "$" && out ~ /^[A-Za-z_][A-Za-z0-9_]*=/ &&
+            match(substr(raw, i), /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) {
+            i += RLENGTH; continue
+        }
         if (c == "$" || c == BQ) { _HD_UNQ_DYN = 1; return "" }
         out = out c
         i++
@@ -5345,9 +5360,16 @@ function _hd_env_args(words, wi, nw, edits,   w) {
         wi++
     }
     while (wi <= nw) {
-        w = _hd_unquote_static(words[wi])
-        if (w !~ /^[A-Za-z_][A-Za-z0-9_]*=/ && words[wi] !~ /^[A-Za-z_][A-Za-z0-9_]*=/) break
-        edits[wi++] = "set"
+        w = _hd_unquote_static(words[wi], 1)
+        if (match(w, /^[A-Za-z_][A-Za-z0-9_]*=/)) {
+            edits[wi++] = substr(w, 1, RLENGTH)
+            continue
+        }
+        # An opaque assignment can still leave the reader visible.
+        if (words[wi] !~ /^[A-Za-z_][A-Za-z0-9_]*=/ &&
+            _hd_unquote_static(words[wi]) !~ /^[A-Za-z_][A-Za-z0-9_]*=/) break
+        _HD_CMD_ENV_KNOWN = 0
+        wi++
     }
     return wi
 }
@@ -15128,24 +15150,16 @@ function read_launch_env(words, first, edits, explicit,   k, word, name, value, 
             launch_empty_env = 1
             continue
         }
-        word = cmdword_static(words[k], "assignment-value")
-        if (CMDW_UNKNOWN) {
-            # One quoted scalar still supplies exactly one env operand.
-            # Other expansions can introduce additional operands.
-            if (edits[k] != "set" || words[k] !~ /^[A-Za-z_][A-Za-z0-9_]*="\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"$/) return 0
-            name = substr(words[k], 1, index(words[k], "=") - 1)
+        if (edits[k] ~ /=$/) {
+            # An env edit invalidates the prior value of this entry.
+            name = substr(edits[k], 1, length(edits[k]) - 1)
             explicit[write_var_key(name)] = AMBIG
-            continue
-        }
-        if (edits[k] != "set") {
+        } else {
+            word = cmdword_static(words[k], "assignment-value")
+            if (CMDW_UNKNOWN) return 0
             if (edits[k] == "unset-attached") sub(/^(--unset=|-u)/, "", word)
             if (word !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return 0
             explicit[write_var_key(word)] = ""
-        } else {
-            # env replaces this entry outside the shell. Its old directory
-            # is no longer proved, and the reader can reinitialize the name.
-            name = substr(word, 1, index(word, "=") - 1)
-            explicit[write_var_key(name)] = AMBIG
         }
     }
     return 1
@@ -15191,8 +15205,15 @@ function prepare_write_heredoc(words, first, count, last,   shell, hdc, start, c
     for (name in explicit)
         if (explicit[name] != "") import_write_binding(child, name, explicit[name])
 }
-function import_write_binding(chain, name, value) {
-    imported_value[chain, name] = value
+function import_write_binding(chain, name, value,   variable, shell_owned) {
+    # Keys can carry a function scope prefix. The child shell initializes
+    # these variables itself or computes them at expansion time.
+    variable = substr(name, index(name, SUBSEP) + 1)
+    shell_owned = variable ~ /^(PWD|OLDPWD|SHLVL|IFS|OPTIND|OPTERR|PPID|UID|EUID|LINENO|SECONDS|RANDOM|SRANDOM|_)$/ ||
+        variable ~ /^(BASH|BASHOPTS|BASHPID|BASH_(ARGC|ARGV|COMMAND|EXECUTION_STRING|LINENO|SOURCE|SUBSHELL|VERSINFO|VERSION))$/ ||
+        variable ~ /^(COMP_WORDBREAKS|DIRSTACK|EPOCHREALTIME|EPOCHSECONDS|FUNCNAME|GROUPS|HISTCMD|PIPESTATUS|SHELLOPTS|POSIXLY_CORRECT)$/ ||
+        variable ~ /^(KSH_VERSION|ZSH_NAME|ZSH_VERSION|ZSH_SUBSHELL|ZSH_EVAL_CONTEXT)$/
+    imported_value[chain, name] = shell_owned ? AMBIG : value
     scoped_exported[chain, name] = -1
     write_names[name] = 1
 }
