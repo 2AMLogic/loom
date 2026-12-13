@@ -2364,6 +2364,8 @@ fn claude_command_sources_and_fallback_on_production_step_spawn() {
         "LOOM_TOKEN_NAME",
         "LOOM_RESUME_ACCOUNT",
         "LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES",
+        "LOOM_STEP_SESSION_RESUME",
+        crate::runtime_preference::ceiling::MAX_CONCURRENT_ENV,
     ]);
     let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
     let codex_profile = tempdir().unwrap();
@@ -2387,6 +2389,7 @@ fn claude_command_sources_and_fallback_on_production_step_spawn() {
         ("fallback", Some("codex")),
         ("pinned", None),
         ("excluded-fallback", None),
+        ("metered-claude", None),
     ] {
         let ws = tempdir().unwrap();
         let home = tempdir().unwrap();
@@ -2398,6 +2401,9 @@ fn claude_command_sources_and_fallback_on_production_step_spawn() {
         };
         let _override =
             (case != "home").then(|| EnvGuard::set("CLAUDE_CONFIG_DIR", &override_home));
+        let reservations = home.path().join("backstop");
+        let _leases =
+            EnvGuard::set(crate::runtime_preference::ceiling::LEASE_DIR_ENV, &reservations);
         let seat_root = home.path().join("seats");
         let _seats = EnvGuard::set("LOOM_CLAUDE_SEAT_ROOT", &seat_root);
         let _containment = EnvGuard::set(
@@ -2496,23 +2502,27 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
             "stock"
         };
         write(scripts.join("lib/expand-role-prompt.sh"), "# adapter supports role expansion");
-        let taps = if matches!(case, "fallback" | "pinned" | "excluded-fallback") {
-            vec!["claude", "codex"]
-        } else {
-            vec!["claude"]
+        let taps: &[&str] = match case {
+            "fallback" | "pinned" | "excluded-fallback" => &["claude", "codex"],
+            "metered-claude" => &["codex", "claude"],
+            _ => &["claude"],
         };
         write_config(
             ws.path(),
             &serde_json::json!({
                 "autonomous":{"stepSessionResume":{"enabled":case == "resume"}},
                 "fleetDispatch":{"enabled":captain.is_some(),"url":captain.as_ref().map(|s| s.url())},
-                "runtimes":{"rolePreference":{"builder":taps}, "promptProfile":profile}
+                "runtimes":{
+                    "rolePreference":{"builder":taps},
+                    "promptProfile":profile,
+                    "backstopCeiling":{"maxConcurrent":1,"appliesFrom":1}
+                }
             })
             .to_string(),
         );
         let reg = Arc::new(Mutex::new(reg));
         let mut request = StepSpawnRequest::new(17411, StepRole::Builder);
-        if case == "excluded-fallback" {
+        if matches!(case, "excluded-fallback" | "metered-claude") {
             request.exclude_runtimes.push("codex".into());
         }
         let (result, signals) = capture(|| SweepRegistry::spawn_step_unlocked(&reg, &request));
@@ -2562,7 +2572,16 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
             assert!(!std::fs::read_to_string(&calls)
                 .unwrap_or_default()
                 .contains("issue edit"));
-            assert_eq!(crate::step_dispatch::step_end::ledger_reason(refusal.reason), None);
+            assert_eq!(crate::runtime_preference::ceiling::live_count(&reservations).unwrap(), 0);
+            crate::step_dispatch::step_end::record_refusal(
+                ws.path(),
+                &reg,
+                &request,
+                Some(&refusal),
+                false,
+            );
+            let cooldowns = reg.lock().unwrap().step_cooldowns(Utc::now());
+            assert_eq!(cooldowns.until(request.item, request.role), None);
             if let Some(captain) = captain {
                 let returned = captain.wait_for(crate::fleet_dispatch::proto::REFUSE_PATH, 1);
                 assert_eq!(returned.len(), 1);
