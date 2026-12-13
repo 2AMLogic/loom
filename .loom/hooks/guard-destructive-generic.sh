@@ -3547,7 +3547,7 @@ function scoped_binding_key(name, chain, for_assignment,   key) {
             # A possibly sourced body may still inherit attributes that
             # transform an assignment. A proven new interpreter cannot.
             if (for_assignment && interpreter_scope[chain] == "possible") continue
-            if (!for_assignment && key in imported_binding) return imported_binding[key]
+            if (!for_assignment && key in imported_value) return key
             break
         }
     }
@@ -3563,14 +3563,21 @@ function scoped_attribute(name, chain, attributes, may_inherit,   key) {
     }
     return 0
 }
+# Export proof is persistent (-1), absent (0), or expires at a segment.
+function write_exported(name, chain,   expiry) {
+    expiry = scoped_attribute(name, chain, scoped_exported)
+    return expiry < 0 || i < expiry
+}
 # Keep definition-time locals separate from caller bindings. Other users of
 # the shared resolver have no enclosing function and use the original keys.
 function write_var_key(name) {
     return enclosing_function[sw_depth] ? enclosing_function[sw_depth] SUBSEP name : name
 }
 function retained_var_value(name, chain, for_assignment,   key, value) {
+    if (for_assignment && scoped_attribute(name, chain, scoped_transform, 1)) return AMBIG
     key = scoped_binding_key(name, chain, for_assignment)
     if (key == "") return ""
+    if (!(key in scoped_value)) return imported_value[key]
     value = scoped_value[key]
     # A literal fact can expire at a list boundary. A value-changing
     # attribute may still affect future assignments in that shell.
@@ -13762,12 +13769,13 @@ extract_write_targets() {
 }
 
 _extract_write_targets_scan() {
-    local pipeline_options posix_mode=0
+    local pipeline_options posix_mode=0 allexport_mode=0
     _read_pipeline_options
     if shopt -qo posix; then posix_mode=1; fi
+    if shopt -qo allexport; then allexport_mode=1; fi
     printf '%s' "$1" | WRITE_SHELL_WORDS="$(compgen -A keyword -b)" \
         _run_awk_prog -v startcwd="$2" -v home="$HOME" -v initial_options="$pipeline_options" \
-        -v initial_posix="$posix_mode" \
+        -v initial_posix="$posix_mode" -v initial_allexport="$allexport_mode" \
         -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK""$_PIPELINE_OPTIONS_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
@@ -13879,6 +13887,7 @@ function restore_write_state(entry) {
     write_lastpipe = entry_lastpipe[entry]
     write_monitor = entry_monitor[entry]
     write_posix = entry_posix[entry]
+    write_allexport = entry_allexport[entry]
     function_top = entry_functions[entry]
 }
 function merge_write_directory(entry) {
@@ -13892,6 +13901,7 @@ function merge_write_state(entry) {
     if (write_lastpipe != entry_lastpipe[entry]) write_lastpipe = -1
     if (write_monitor != entry_monitor[entry]) write_monitor = -1
     if (write_posix != entry_posix[entry]) write_posix = -1
+    if (write_allexport != entry_allexport[entry]) write_allexport = -1
 }
 function write_pipeline_mode(entry) {
     if (entry_lastpipe[entry] == 0 || entry_monitor[entry] == 1) return 0
@@ -13914,11 +13924,14 @@ function join_write_options(scope) {
     if (success_lastpipe[scope]) write_lastpipe = -1
     if (success_monitor[scope]) write_monitor = -1
     if (success_posix[scope]) write_posix = -1
+    if (success_allexport[scope]) write_allexport = -1
     delete success_lastpipe[scope]
     delete success_monitor[scope]
     delete success_posix[scope]
+    delete success_allexport[scope]
     delete success_option[scope]
     delete pending_posix[scope]
+    delete pending_allexport[scope]
 }
 # A child restores its entry in the binding journal. Lookup also reports
 # whether a readonly mark or an opaque call can affect the definition.
@@ -14142,20 +14155,25 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
     return count
 }
 # Like monitor_change, recognize combined flags accepted by set.
-function posix_option_change(words, count, first,   k, word, enable, change) {
+function read_write_set_options(words, count, first,   k, word, enable, option) {
+    set_posix = set_allexport = 0
     for (k = first; k <= count; k++) {
         word = cmdword_static(words[k])
+        if (CMDW_UNKNOWN) { set_allexport = 2; break }
         if (word !~ /^[-+][abefhkmnptuvxBCEHPTo]+$/) break
-        enable = substr(word, 1, 1) == "-"
+        enable = substr(word, 1, 1) == "-" ? 1 : -1
+        if (word ~ /a/) set_allexport = enable
         if (word ~ /o/ && k < count && words[k+1] !~ /^[-+]/) {
-            if (cmdword_static(words[++k]) == "posix") change = enable ? 1 : -1
+            option = cmdword_static(words[++k])
+            if (CMDW_UNKNOWN) { set_allexport = 2; break }
+            if (option == "posix") set_posix = enable
+            if (option == "allexport") set_allexport = enable
         }
     }
-    return change
 }
 # Apply a function or option change. A directory-stack builtin is returned
 # to the cwd tracker with its operands from the same simple command.
-function record_write_command(word, text,   verb, changed, value, scope, conditional, words, count, arg, binding, k, known, moves, posix, limit) {
+function record_write_command(word, text,   verb, changed, value, scope, conditional, words, count, arg, binding, k, known, moves, posix, allexport, limit) {
     if (text == "") {
         verb = cmdword_static(word)
         if (verb !~ /^(pushd|popd|shopt|set|unset|readonly|declare|typeset|eval|source|\.|builtin|command)$/ &&
@@ -14184,6 +14202,7 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
         # assignments from the definition to establish a pathname (ADR-0016).
         limit = _ov_depth ? _ov_end[_ov_depth] : n + 1
         mark_write_opaque(cur_chain, k, limit)
+        write_allexport = -1
         if (!known) {
             write_lastpipe = write_monitor = -1
             if (direct_shell_segment(i)) write_posix = -1
@@ -14215,15 +14234,29 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
     if (verb == "eval" || verb == "source" || verb == ".") {
         record_function_binding("opaque")
         if (direct_shell_segment(i)) write_posix = -1
+        if (direct_shell_segment(i) || quoted_write_input(i)) write_allexport = -1
     }
     changed = pipeline_option_change(verb, words, count, arg)
-    posix = verb == "set" && direct_shell_segment(i) ? posix_option_change(words, count, arg) : 0
+    if (verb == "set" && (direct_shell_segment(i) || quoted_write_input(i))) {
+        read_write_set_options(words, count, arg)
+        posix = direct_shell_segment(i) ? set_posix : 0
+        allexport = set_allexport
+    }
     if (posix && binding_uncertain) {
         write_posix = -1
         posix = 0
     }
-    if (!changed && !posix && verb !~ /^(unset|readonly|declare|typeset)$/) return ""
+    if (allexport && (binding_uncertain || allexport == 2)) {
+        write_allexport = -1
+        allexport = 0
+    }
+    if (!changed && !posix && !allexport && verb !~ /^(unset|readonly|declare|typeset)$/) return ""
     conditional = write_options_redirected || write_command_prefixed || glued || write_negated || conditional_write_context(verb)
+    if (allexport && write_allexport != (allexport > 0)) {
+        if (conditional && assignment_success_end(k))
+            pending_allexport[write_list_scope(sw_depth, 0)] = allexport
+        write_allexport = conditional ? -1 : (allexport > 0)
+    }
     if (posix && write_posix != (posix > 0)) {
         if (conditional && !write_negated && !write_case_list[i]) {
             scope = write_list_scope(sw_depth, 0)
@@ -14318,8 +14351,13 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
         write_posix = pending_posix[scope] > 0
         success_posix[scope] = 1
     }
+    if (op == "&&" && pending_allexport[scope]) {
+        write_allexport = pending_allexport[scope] > 0
+        success_allexport[scope] = 1
+    }
     delete success_option[scope]
     delete pending_posix[scope]
+    delete pending_allexport[scope]
     if (op ~ /^(;|&|\n|\|\|)$/) join_write_options(scope)
     if (op == "&") restore_write_state(list_start[scope])
     else if (pipeline_stage_is_child(op, prev == "|", options_at_entry)) {
@@ -14624,7 +14662,7 @@ function queue_pipeline_join(chain,   unit, boundary) {
 }
 # Record only the writing shell. A new child binding may replace an inherited
 # literal, but a value-changing attribute in the same interpreter can persist.
-function record_scoped_assignment(word, chain, end, definite,   eq, name, key, active, prior, value) {
+function record_scoped_assignment(word, chain, end, definite, autoexport,   eq, name, key, active, prior, value, export_end) {
     eq = index(word, "=")
     name = substr(word, 1, eq - 1)
     value = sub(/\+$/, "", name) ? AMBIG : assignment_value(word, eq)
@@ -14638,11 +14676,13 @@ function record_scoped_assignment(word, chain, end, definite,   eq, name, key, a
         (!definite && (prior == "" || prior != value)) ||
         (active && prior != value)) value = AMBIG
     # Repeating a proved literal does not make it conditional.
+    export_end = end
     if (value == prior && (key in scoped_value) && !(key in scoped_end)) end = 0
     note_join_name(chain, name)
     scoped_value[key] = value
     if (end) scoped_end[key] = end
     else delete scoped_end[key]
+    if (autoexport == 1) mark_write_attributes(name, chain, 0, 1, !definite || export_end, export_end)
 }
 # Both values and attributes can change independently on an uncertain path.
 function note_join_name(chain, name) {
@@ -14651,14 +14691,25 @@ function note_join_name(chain, name) {
         join_noted[chain, name] = 1
     }
 }
-function mark_write_attributes(name, chain, ro, ex, conditional) {
+function mark_write_attributes(name, chain, ro, ex, conditional, success,   prior, expiry) {
     if (!ro && !ex) return
     note_join_name(chain, name)
     if (ro) scoped_readonly[chain, name] = 1
-    if (ex) {
-        write_names[name] = 1
-        scoped_exported[chain, name] = ex > 0 && (!conditional || scoped_attribute(name, chain, scoped_exported))
+    if (!ex) return
+    write_names[name] = 1
+    if (ex < 0) expiry = 0
+    else if (!conditional) expiry = -1
+    else {
+        prior = scoped_attribute(name, chain, scoped_exported)
+        if (!success || prior < 0 || prior >= success) return
+        expiry = success
     }
+    scoped_exported[chain, name] = expiry
+}
+function mark_write_transform(name, chain, transform) {
+    if (transform <= scoped_attribute(name, chain, scoped_transform, 1)) return
+    note_join_name(chain, name)
+    scoped_transform[chain, name] = transform
 }
 function mark_write_opaque(chain, start, limit) {
     if (start >= opaque_call_limit[chain]) opaque_call_start[chain] = start
@@ -14675,6 +14726,7 @@ function join_write_bindings(chain, parent,   k, name, value) {
                 record_scoped_assignment(name "=" AMBIG, parent, 0, 1)
         }
         if ((chain, name) in scoped_readonly) mark_write_attributes(name, parent, 1, 0)
+        if ((chain, name) in scoped_transform) mark_write_transform(name, parent, scoped_transform[chain, name])
         if (((chain, name) in scoped_exported) && !scoped_exported[chain, name])
             mark_write_attributes(name, parent, 0, -1)
     }
@@ -14709,15 +14761,21 @@ function assignment_success_end(last,   scope, prev, cmd) {
 # A builtin or function runs AFTER its command redirections have expanded.
 # Apply its effects on entry to the next command, including when a descriptor
 # duplication has split this command into several segments.
-function defer_assignment(word, last, redirected, declares_local) {
+function defer_assignment(word, last, redirected, declares_local, transforms,   name) {
     word = write_binding_word(word, declares_local)
     if (word == "") return
     begin_deferred_effect(last, redirected)
     deferred_word[++deferred_count] = word
+    if (transforms) {
+        name = word
+        sub(/\+?=.*/, "", name)
+        pending_transform[name] = transforms
+    }
 }
 function begin_deferred_effect(last, redirected) {
     if (!deferred_end) {
         deferred_conditional = redirected || conditional_write_context()
+        deferred_allexport = write_allexport
         deferred_success = deferred_conditional ? assignment_success_end(last) : 0
         if (deferred_success && _ov_depth && deferred_success > _ov_end[_ov_depth])
             deferred_success = _ov_end[_ov_depth]
@@ -14728,9 +14786,10 @@ function begin_deferred_effect(last, redirected) {
 function finish_assignments(   k, definite, name, key) {
     definite = !deferred_conditional || deferred_success
     for (k = 1; k <= deferred_count; k++)
-        record_scoped_assignment(deferred_word[k], deferred_chain, deferred_success, definite)
+        record_scoped_assignment(deferred_word[k], deferred_chain, deferred_success, definite, deferred_allexport)
     for (name in pending_ro)
-        mark_write_attributes(name, deferred_chain, pending_ro[name], pending_ex[name], deferred_conditional)
+        mark_write_attributes(name, deferred_chain, pending_ro[name], pending_ex[name], deferred_conditional, deferred_success)
+    for (name in pending_transform) mark_write_transform(name, deferred_chain, pending_transform[name])
     for (name in pending_unset) {
         note_join_name(deferred_chain, name)
         key = deferred_chain SUBSEP name
@@ -14738,8 +14797,12 @@ function finish_assignments(   k, definite, name, key) {
                              scoped_attribute(name, deferred_chain, scoped_readonly, 1)) ? AMBIG : ""
         scoped_end[key] = i
         scoped_exported[key] = 0
+        # Ordinary unset can leave a nameref itself intact.
+        if (scoped_value[key] == "" && scoped_attribute(name, deferred_chain, scoped_transform, 1) != 2)
+            scoped_transform[key] = 0
     }
     split("", pending_unset)
+    split("", pending_transform)
     split("", pending_ro); split("", pending_ex)
     deferred_end = deferred_count = 0
 }
@@ -14756,12 +14819,12 @@ function conditional_write_context(verb, enclosing_only,   depth, scope, op) {
 # Bash exports or marks readonly the matching prefix bindings. Literal
 # unrelated operands leave them temporary. A dynamic operand, an attribute
 # we cannot model, or a possibly shadowed builtin cannot establish a value.
-function defer_declaration_assignments(words, first, count, last,   verb, arg, flags, name, word, value, uncertain, plain, k, mentioned, assigned, posix, declaration, redirected, child, definition, ro, ex, key, dynamic_operand) {
+function defer_declaration_assignments(words, first, count, last,   verb, arg, flags, name, word, value, uncertain, plain, k, mentioned, assigned, posix, declaration, redirected, child, definition, ro, ex, key, dynamic_operand, transforms) {
     verb = cmdword_static(words[first])
     arg = first + 1
     uncertain = CMDW_UNKNOWN
     redirected = write_options_redirected
-    child = _ov_depth && _ov_quoted[_ov_depth] && _asg_hdinput[i] == _ov_end[_ov_depth]
+    child = quoted_write_input(i)
     # POSIX special builtins retain every prefix assignment when invoked
     # directly. Through command or builtin, they lose this property.
     if (verb ~ /^(\.|:|break|continue|eval|exec|exit|export|readonly|return|set|shift|times|trap|unset)$/)
@@ -14807,6 +14870,8 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
     if (!direct_shell_segment(i) && !(child && (verb ~ /^(export|readonly)$/ ||
         (_ov_shell[_ov_depth] == "bash" && verb ~ /^(declare|typeset)$/)))) plain = 0
     if (write_negated || write_array_may_rebind) plain = 0
+    transforms = verb ~ /^(declare|typeset|local)$/ && flags ~ /[ailnuA]/ && flags !~ /[pfF]/
+    if (transforms && index(flags, "n")) transforms = 2
     for (; declaration && arg <= count; arg++) {
         word = cmdword_static(words[arg])
         if (words[arg] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) {
@@ -14819,8 +14884,7 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
             mentioned[word] = 1
             # An attribute-only declaration can change the value stored by a
             # later literal assignment, including through a nameref.
-            if (verb ~ /^(declare|typeset|local)$/ && flags ~ /[ailnuA]/ && flags !~ /[pfF]/ &&
-                word ~ /^[A-Za-z_][A-Za-z0-9_]*$/) assigned[word] = word "=" AMBIG
+            if (transforms && word ~ /^[A-Za-z_][A-Za-z0-9_]*$/) assigned[word] = word "=" AMBIG
         }
     }
     if (verb == "export") ex = index(flags, "n") ? -1 : 1
@@ -14848,7 +14912,7 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
     }
     for (name in assigned)
         defer_assignment(!uncertain && plain ? assigned[name] : name "=" AMBIG, last, redirected,
-            verb ~ /^(local|declare|typeset)$/ && !index(flags, "g"))
+            verb ~ /^(local|declare|typeset)$/ && !index(flags, "g"), transforms)
     for (k = 1; k < first; k++) {
         name = words[k]; sub(/\+?=.*/, "", name)
         if (name in assigned) continue
@@ -14862,7 +14926,7 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
 # directory tracker. Assignment and redirect words may occur in any order.
 # Report a plain assignment-only array command so the cwd tracker can ignore
 # apparent command words inside the array.
-function record_write_assignments(text, control_prefixed,   words, count, first, k, last, hdc, verb, word, conditional, redirected, literal, scoped, name, prior) {
+function record_write_assignments(text, control_prefixed,   words, count, first, k, last, word, conditional, redirected, literal, scoped, name, prior) {
     text = write_rejoin_redirects(text, i)
     last = write_redirect_end
     count = write_option_words(text, words)
@@ -14887,7 +14951,7 @@ function record_write_assignments(text, control_prefixed,   words, count, first,
             scoped = write_binding_word(word)
             if (scoped == "") continue
             if (!conditional) {
-                record_scoped_assignment(scoped, cur_chain, 0, 1)
+                record_scoped_assignment(scoped, cur_chain, 0, 1, write_allexport)
                 continue
             }
             if (redirected) {
@@ -14906,19 +14970,68 @@ function record_write_assignments(text, control_prefixed,   words, count, first,
         defer_declaration_assignments(words, first, count, last)
     if (write_hd_count != 1 || !write_hd_stdin ||
         (_ov_shell[_ov_depth] != "" && !_ov_quoted[_ov_depth])) return
-    verb = cmdword_static(words[first])
-    if (verb !~ /^(bash|sh|zsh|dash|ksh)$/ || write_function_binding(verb) || binding_uncertain ||
-        !(first == count || (first + 1 == count && words[count] == "-s"))) return
+    prepare_write_heredoc(words, first, count, last)
+}
+# Classify a direct shell launch whose script comes from stdin. A Bash
+# option list without a script operand and explicit -s both select stdin.
+function write_heredoc_reader(words, first, count,   shell, k, word, enable, stdin, option) {
+    launch_allexport = 0
+    shell = cmdword_static(words[first])
+    if (shell !~ /^(bash|sh|zsh|dash|ksh)$/ || write_function_binding(shell) || binding_uncertain) return ""
+    if (shell != "bash")
+        return (first == count || (first + 1 == count && words[count] == "-s")) ? shell : ""
+    for (k = first + 1; k <= count; k++) {
+        word = cmdword_static(words[k])
+        if (CMDW_UNKNOWN) return ""
+        if (word == "--") { k++; break }
+        if (word !~ /^[-+]/) break
+        if (word !~ /^[-+][aefhnosuvxBCEHPT]+$/) return ""
+        enable = substr(word, 1, 1) == "-"
+        if (word ~ /s/) stdin = enable
+        if (word ~ /a/) launch_allexport = enable
+        if (word ~ /o/) {
+            option = cmdword_static(words[++k])
+            if (CMDW_UNKNOWN || option !~ /^[a-z_]+$/) return ""
+            if (option == "allexport") launch_allexport = enable
+        }
+    }
+    return (stdin || k > count) ? shell : ""
+}
+# The command can run on a path whose literal and export facts expire at
+# the next list boundary. Freeze the values while that path is still live.
+function prepare_write_heredoc(words, first, count, last,   shell, hdc, start, child, k, name, word, value) {
+    shell = write_heredoc_reader(words, first, count)
+    if (shell == "") return
     hdc = _asg_hd_close(last, write_hd_word, write_hd_strip, _ov_depth ? _ov_end[_ov_depth] - 1 : n)
     if (!hdc) return
-    _pv_start = last + 1; _pv_end = hdc; _pv_chain = cur_chain; _pv_n = 0
+    start = last + 1
+    if ((start in body_kind) && (body_kind[start] != "child" || body_end[start] != hdc)) return
+    _pv_start = start; _pv_end = hdc; _pv_chain = cur_chain
     _pv_quoted = (write_hd_word ~ /["\047\\]/)
-    _pv_shell = verb
+    _pv_shell = shell
+    _pv_allexport = launch_allexport
     # The parent expands an unquoted body before starting the command.
-    if (_pv_quoted) {
-        for (k = 1; k < first; k++)
-            _pv_aw[++_pv_n] = words[k]
+    if (!_pv_quoted) return
+    child = cur_chain "h" start ","
+    for (name in write_names) {
+        if (write_exported(name, cur_chain) && (value = write_value(name, cur_chain)) != "")
+            import_write_binding(child, name, value)
     }
+    for (k = 1; k < first; k++) {
+        name = words[k]; sub(/\+?=.*/, "", name)
+        name = write_var_key(name)
+        word = literal_assignment_word(words[k])
+        value = word == "" ? AMBIG : assignment_value(word, index(word, "="))
+        if (scoped_attribute(name, cur_chain, scoped_transform, 1) ||
+            (scoped_attribute(name, cur_chain, scoped_readonly, 1) && value != retained_var_value(name, cur_chain)))
+            value = AMBIG
+        import_write_binding(child, name, value)
+    }
+}
+function import_write_binding(chain, name, value) {
+    imported_value[chain, name] = value
+    scoped_exported[chain, name] = -1
+    write_names[name] = 1
 }
 # The word reader supplies the whole delimiter, including all quote
 # fragments. Accept a close only on its own physical line and inside the
@@ -14937,8 +15050,8 @@ function _asg_hd_close(last, word, strip_tabs, limit, capture,   delim, k, line)
 # The masker owns body boundaries and identifies the executing shell. A
 # proven interpreter opener additionally supplies its explicit environment
 # and handles literal delimiter words outside the simple masker grammar.
-function enter_write_heredoc(   k, name, word, value, chain, key, kind, end, direct, parent, expansion) {
-    direct = i == _pv_start && (!(i in body_end) || body_end[i] == _pv_end)
+function enter_write_heredoc(   name, value, chain, kind, end, direct, parent, expansion) {
+    direct = i == _pv_start
     kind = (i in body_kind) ? body_kind[i] : "child"
     end = (i in body_end) ? body_end[i] : _pv_end
     if (kind ~ /eval$/) {
@@ -14953,12 +15066,10 @@ function enter_write_heredoc(   k, name, word, value, chain, key, kind, end, dir
     if (kind == "uncertain") uncertain_body[chain] = 1
     if (chain != parent) {
         interpreter_scope[chain] = direct && kind == "child" ? "fresh" : "possible"
-        for (name in write_names) {
-            if (!scoped_attribute(name, parent, scoped_exported)) continue
-            key = scoped_binding_key(name, parent)
-            if (key != "" && (!(key in scoped_end) || i < scoped_end[key])) {
-                imported_binding[chain, name] = key
-                scoped_exported[chain, name] = 1
+        if (kind == "uncertain") {
+            for (name in write_names) {
+                if (write_exported(name, parent) && (value = write_value(name, parent)) != "")
+                    import_write_binding(chain, name, value)
             }
         }
     }
@@ -14979,18 +15090,10 @@ function enter_write_heredoc(   k, name, word, value, chain, key, kind, end, dir
     _ov_kind[_ov_depth] = kind
     _ov_shell[_ov_depth] = direct ? _pv_shell : ""
     _ov_quoted[_ov_depth] = direct && _pv_quoted
-    if (!direct || !_pv_quoted || kind != "child") return
-    for (k = 1; k <= _pv_n; k++) {
-        name = _pv_aw[k]; sub(/\+?=.*/, "", name)
-        name = write_var_key(name)
-        word = literal_assignment_word(_pv_aw[k])
-        value = word == "" ? AMBIG : assignment_value(word, index(word, "="))
-        if (scoped_attribute(name, parent, scoped_readonly, 1) && value != retained_var_value(name, parent))
-            value = AMBIG
-        scoped_value[chain, name] = value
-        # The command environment is what the interpreter receives.
-        scoped_exported[chain, name] = 1
-        write_names[name] = 1
+    _ov_separate_options[_ov_depth] = chain != parent
+    if (_ov_separate_options[_ov_depth]) {
+        _ov_parent_allexport[_ov_depth] = write_allexport
+        write_allexport = direct ? _pv_allexport : -1
     }
 }
 function _asg_prepass(   i, s, kind, fh, pending_header, base, q0, real, pd, k, m, f, lead, closedf, hd_depth, hd_end, hd_owner, capture, words) {
@@ -15139,6 +15242,9 @@ function _asg_prepass(   i, s, kind, fh, pending_header, base, q0, real, pd, k, 
 function direct_shell_segment(i) {
     return (!_asg_data(i) && !seg_inq[i] && (!_asg_hdinput[i] || _ov_kind[_ov_depth] == "current")) ||
            _ov_kind[_ov_depth] == "eval" || (i in _asg_hdeval)
+}
+function quoted_write_input(i) {
+    return _ov_depth && _ov_quoted[_ov_depth] && _asg_hdinput[i] == _ov_end[_ov_depth]
 }
 # Resolve the enclosing shell at scan time, when the pipeline options at
 # each opener have been captured. A compound final stage keeps its entry
@@ -15627,6 +15733,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         write_lastpipe = initial_options % 2
         write_monitor = int(initial_options / 2)
         write_posix = initial_posix + 0
+        write_allexport = initial_allexport + 0
         cmd_seen = 0                                 # #16942 command word read in the cut command
         pd_poisoned = 0; pd_form = ""                # #16955 counted popd / its shape
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
@@ -15737,18 +15844,25 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             seg = segs[i]
             if (deferred_end && i > deferred_end) finish_assignments()
             if ((i - 1) in pipeline_count) join_pipeline_bindings(i - 1)
+
+            # Apply the prior command boundary before switching interpreters.
+            # A shell group can still restore its entry directory afterwards.
+            if (pend_unknown) { curcwd = UNK; pend_unknown = 0 }
+            if (i > 1) write_boundary(i - 1)
             heredoc_delimiter = (i in _asg_hd_delimiter)
             while (_ov_depth && i >= _ov_end[_ov_depth]) {
                 heredoc_delimiter = 1
                 closed_chain = _ov_chain[_ov_depth]
                 if (_ov_kind[_ov_depth] == "uncertain")
                     join_write_bindings(closed_chain, parent_write_chain(closed_chain))
+                if (_ov_separate_options[_ov_depth])
+                    write_allexport = _ov_kind[_ov_depth] == "uncertain" ? -1 : _ov_parent_allexport[_ov_depth]
                 _ov_depth--
             }
             if (i == _pv_start || (i in body_kind)) {
                 if ((i in body_kind) || i < _pv_end) enter_write_heredoc()
                 else heredoc_delimiter = 1
-                _pv_start = _pv_n = 0
+                _pv_start = 0
             }
             inline_function = function_header_here = 0
             origlen = length(seg)
@@ -15761,17 +15875,6 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # Reset the command-word carry before any segment can continue.
             glue_cmd = cmd_seen; cmd_seen = 0
 
-            # repo#600: the PREVIOUS segment ran a command word this scan
-            # cannot resolve (see pend_unknown below), so the cwd for this
-            # and every later segment is unknown. Applied here, at the top of
-            # the next iteration, rather than at the bottom of the previous
-            # one, so none of the many `continue`s in between can skip it and
-            # the previous segment own writes were already emitted against
-            # the cwd they really ran in. An unmatched `)` restore below can
-            # still replace it with the pre-group cwd (a real restore).
-            if (pend_unknown) { curcwd = UNK; pend_unknown = 0 }
-
-            if (i > 1) write_boundary(i - 1)
             if (!redir_entry[i - 1]) write_negated = 0
             simple_start = 1
             entry_cwd[i] = curcwd
@@ -15782,6 +15885,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             entry_lastpipe[i] = write_lastpipe
             entry_monitor[i] = write_monitor
             entry_posix[i] = write_posix
+            entry_allexport[i] = write_allexport
             entry_functions[i] = function_top
             # A redirect fragment belongs to the segment that opened it.
             if (!redir_entry[i - 1]) cur_chain = _asg_segment_chain(i)
@@ -15888,7 +15992,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             }
             array_only = 0
             if (!sudo_stripped && !redir_entry[i - 1] &&
-                (_ov_shell[_ov_depth] == "" || (_ov_quoted[_ov_depth] && _asg_hdinput[i] == _ov_end[_ov_depth])) &&
+                (_ov_shell[_ov_depth] == "" || quoted_write_input(i)) &&
                 ((!_asg_data(i) && !seg_inq[i]) || _ov_kind[_ov_depth] == "eval" || (i in _asg_hdeval)) &&
                 (assign_text ~ /^([A-Za-z_][A-Za-z0-9_]*\+?=|(export|readonly|declare|typeset|local|unset|builtin|command)[ \t]|[0-9]*[<>]|&>|\{[A-Za-z_][A-Za-z0-9_]*\}[<>])/ ||
                  index(assign_text, "<<"))) {

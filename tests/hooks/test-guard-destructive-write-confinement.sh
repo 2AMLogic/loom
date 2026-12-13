@@ -5330,6 +5330,42 @@ assert_allow_in_worktree "write-confinement (#16923): quoted Bash input uses its
     "bash <<'END'
 export OUT=src && $_write16923
 END" "$WT_LINKED_DIR"
+for _launch17007 in \
+    'OUT=src bash -eu' \
+    'OUT=src bash -s -- job' \
+    'set -a; OUT=src; set +a; bash' \
+    'set -o allexport; OUT=src; set +o allexport; bash' \
+    'test -d src && set -a && OUT=src && bash' \
+    'OUT=src; test -d src && export OUT && bash' \
+    'export OUT; test -d src && OUT=src && bash'; do
+    assert_allow_in_worktree "write-confinement (#17007): quoted Bash input gets OUT at launch ($_launch17007)" \
+        "$_launch17007 <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#17007): a conditional export can be skipped before a later launch" \
+    "OUT=src; test -d src && export OUT; bash <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): repeating a literal under allexport can still leave it unexported" \
+    "OUT=src; set -a; test -d src && OUT=src; set +a; bash <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): the caller does not retain allexport from a quoted child" \
+    "bash <<'SETUP'
+set -a
+SETUP
+OUT=src
+bash <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#17007): a nested child receives a snapshot of its launch environment" \
+    "bash <<'OUTER'
+set -a; OUT=src; set +a
+bash -eu <<'INNER'
+$_write16923
+INNER
+OUTER" "$WT_LINKED_DIR"
 assert_deny_in_worktree "write-confinement (#16923): the child export expires at the delimiter" \
     "bash <<'END'
 export OUT=src
@@ -5815,6 +5851,13 @@ COLOR=$WT_LINKED_DIR/src/color.txt
 STATUS=$WT_LINKED_DIR/src/loaded.txt
 BODY
 echo sample > \"\$STATUS\"" 'unexpanded shell variable' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): a possibly sourced declaration can affect the first assignment to a name" \
+    "{ IFS= read -r header; source /dev/stdin; } <<'BODY'
+metadata
+declare -u COLOR
+BODY
+COLOR=src
+printf sample > \"\$COLOR/color.log\"" 'unexpanded shell variable' "$WT_LINKED_DIR"
 assert_deny "write-confinement (#16890): a brace group running a child shell on stdin does not bind the caller" \
     "{ bash; } <<'BODY'
 REPORT=$WT_LINKED_DIR/src/report.txt
