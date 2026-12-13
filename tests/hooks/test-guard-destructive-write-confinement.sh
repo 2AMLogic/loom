@@ -2876,6 +2876,16 @@ assert_allow "write-confinement (#16962): a function can push a directory from a
     'f() { local d=src; pushd "$d" && mkdir -p .; }; f' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): cdable_vars with a worktree-local directory allows" \
     'shopt -s cdable_vars; location=src; pushd location && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): a diagnostic preserves a later worktree-local directory binding" \
+    'shopt -s cdable_vars; echo ready; location=src; pushd location && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): a diagnostic preserves a literal worktree directory lookup" \
+    'shopt -s cdable_vars; echo ready; pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): dirs -c leaves no saved directory for a later pop" \
+    "pushd -n \"$WT_REPO_LINKED\"; dirs -c; popd; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): a failed push leaves the fallback in the worktree" \
+    "command pushd \"$_P16962_MAIN/missing-16962\" || mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): successive failed pushes retain the incoming worktree" \
+    "command pushd \"$_P16962_MAIN/missing-a\" || builtin pushd \"$_P16962_MAIN/missing-b\" || mkdir -p ." "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): a stack rotation between worktree directories allows" \
     'pushd src && pushd +1 && mkdir -p .' "$WT_LINKED_DIR"
 
@@ -2883,6 +2893,28 @@ assert_allow "write-confinement (#16962): a stack rotation between worktree dire
 # below are all in the same checkout.
 _P16962_DEFAULTS="write to '$_P16962_MAIN_RE/defaults/rel\\.txt' resolves to the main repository checkout"
 _P16962_HOOKS="write to '$_P16962_MAIN_RE/defaults/hooks/rel\\.txt' resolves to the main repository checkout"
+assert_deny_reason_matches "write-confinement (#16962): the failed push fallback pops the original saved entry" \
+    'pushd -n hooks; command pushd missing-16962 || { popd; mkdir -p rel.txt; }' "$_P16962_HOOKS" "$_P16962_MAIN/defaults"
+assert_deny_reason_matches "write-confinement (#16962): readonly PWD can report failure after pushd changed directories" \
+    'readonly PWD; command pushd src || mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16962): a declaration can assign and mark a directory variable readonly together" \
+    'declare -r OLDPWD=.; command pushd src || mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16962): an exiting failure handler leaves the successful push destination" \
+    'command pushd hooks || exit 1; mkdir -p rel.txt' "$_P16962_HOOKS" "$_P16962_MAIN/defaults"
+assert_deny_reason_matches "write-confinement (#16962): a wrapped and quoted stack clear leaves the cwd in place" \
+    'pushd -n hooks; builtin dirs -p "-c"; popd; mkdir -p rel.txt' "$_P16962_DEFAULTS" "$_P16962_MAIN/defaults"
+assert_deny_reason_matches "write-confinement (#16962): a rejected clear preserves the saved directory" \
+    'pushd -n hooks; dirs -c -x; popd; mkdir -p rel.txt' "$_P16962_HOOKS" "$_P16962_MAIN/defaults"
+assert_deny_reason_matches "write-confinement (#16962): a conditional stack clear cannot prove an empty stack" \
+    'pushd -n src; false && dirs -c; popd; mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16962): a disabled dirs builtin cannot prove an empty stack" \
+    'pushd -n src; enable -n dirs; dirs -c; popd; mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16962): a subshell clear preserves the parent stack" \
+    'pushd -n hooks; (dirs -c); popd; mkdir -p rel.txt' "$_P16962_HOOKS" "$_P16962_MAIN/defaults"
+assert_deny_reason_matches "write-confinement (#16962): directory lookup after a diagnostic resolves the fresh binding" \
+    'shopt -s cdable_vars; echo ready; location=defaults; pushd location && mkdir -p rel.txt' "$_P16962_DEFAULTS" "$_P16962_MAIN"
+assert_deny_reason_matches "write-confinement (#16962): creating a lookup candidate makes the directory uncertain" \
+    'shopt -s cdable_vars; mkdir -p location; location=src; pushd location && mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): a rejected two-directory push leaves the worktree cwd alone" \
     "command pushd \"$_P16962_MAIN\" src; mkdir -p ." "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): an empty quoted positional parameter counts as a second directory" \

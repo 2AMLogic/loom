@@ -13801,10 +13801,18 @@ function write_list_scope(depth, arm,   scope, entry, clause) {
     }
     return scope
 }
-function restore_write_state(entry) {
+function save_write_directory_state(entry) {
+    entry_cwd[entry] = curcwd
+    entry_top[entry] = pd_top
+    entry_poisoned[entry] = pd_poisoned
+}
+function restore_write_directory(entry) {
     curcwd = entry_cwd[entry]
     pd_top = entry_top[entry]
     pd_poisoned = entry_poisoned[entry]
+}
+function restore_write_state(entry) {
+    restore_write_directory(entry)
     cwd_change = entry_cwd_change[entry]
     stack_change = entry_stack_change[entry]
     write_lastpipe = entry_lastpipe[entry]
@@ -14048,14 +14056,49 @@ function write_cdable_vars_change(words, count, arg,   k, normalized) {
     }
     return shopt_change(normalized, count, arg, "cdable_vars")
 }
+# These builtins with literal arguments cannot create directory candidates
+# or assign a directory variable. Evaluate prefixes and expansions separately.
+function write_lookup_observer(verb, words, arg, count) {
+    if (verb !~ /^(echo|pwd|:|true|false|dirs)$/ || write_command_prefixed || write_options_redirected || glued) return 0
+    for (; arg <= count; arg++) {
+        cmdword_static(words[arg])
+        if (CMDW_UNKNOWN || words[arg] ~ /[<>]\(/) return 0
+    }
+    return 1
+}
+# dirs consumes individual flags until --. A trailing invalid option
+# rejects the whole command. Unknown operands may or may not clear it.
+function dirs_clear(words, arg, count,   word, clear, numeric) {
+    for (; arg <= count; arg++) {
+        word = cmdword_static(words[arg])
+        if (CMDW_UNKNOWN) return -1
+        if (word == "--") break
+        if (word == "-c") clear = 1
+        else if (word ~ /^[-+][0-9]+$/ && length(word) <= 10) continue  # fits a signed 32-bit index
+        else if (word ~ /^[-+].*[0-9]/) numeric = 1
+        else if (word !~ /^-[lpv]$/) return 0
+    }
+    if (clear && numeric) return -1  # index parsing can reject a clear
+    return clear + 0
+}
+function write_change_conditional(verb,   depth, scope) {
+    if (control_depth || write_case_list[i] || write_options_redirected ||
+        write_command_prefixed || glued || write_negated) return 1
+    for (depth = 0; depth <= sw_depth; depth++) {
+        scope = write_list_scope(depth, 0)
+        if (previous_op[scope] == "&&" || previous_op[scope] == "||") return 1
+        if (verb == "unset" && previous_op[scope] == "|" && write_pipeline_mode(command_start[scope]) < 0) return 1
+    }
+    return 0
+}
 # Apply a function or option change. A directory-stack builtin is returned
 # to the cwd tracker with its operands from the same simple command.
-function record_write_command(word, text,   verb, changed, cdable_change, value, depth, scope, conditional, words, count, arg, binding, k, known, moves) {
+function record_write_command(word, text,   verb, changed, cdable_change, value, scope, conditional, words, count, arg, binding, k, known, moves) {
     if (text == "") {
         verb = cmdword_static(word)
-        if (verb !~ /^(pushd|popd|shopt|set|unset|readonly|declare|typeset|eval|source|\.|builtin|command)$/ &&
+        if (verb !~ /^(cd|pushd|popd|dirs|echo|pwd|:|true|false|shopt|set|unset|readonly|declare|typeset|enable|eval|source|\.|builtin|command)$/ &&
             word !~ /[<>]/ && !write_function_binding(verb)) {
-            if (verb !~ /^(cd|pwd|:|true|false)$/) write_cdable_search_uncertain = 1
+            write_cdable_search_uncertain = 1
             return ""
         }
         text = substr(wseg, write_command_offset)
@@ -14076,7 +14119,8 @@ function record_write_command(word, text,   verb, changed, cdable_change, value,
         if (arg > count) return ""
         verb = cmdword_static(words[arg++])
     }
-    if (binding || verb !~ /^(cd|pushd|popd|shopt|pwd|:|true|false)$/)
+    if (binding || binding_uncertain || (verb !~ /^(cd|pushd|popd|shopt)$/ &&
+        !write_lookup_observer(verb, words, arg, count)))
         write_cdable_search_uncertain = 1
     if (binding) {
         known = !binding_uncertain && function_commands_known(binding)
@@ -14098,6 +14142,27 @@ function record_write_command(word, text,   verb, changed, cdable_change, value,
         }
         return ""
     }
+    if (verb == "enable") {
+        # A disabled or replaced dirs builtin cannot prove a stack clear.
+        for (; arg <= count; arg++) {
+            value = cmdword_static(words[arg])
+            if (CMDW_UNKNOWN || value == "dirs") {
+                dirs_builtin_uncertain = 1
+                break
+            }
+        }
+        return ""
+    }
+    if (verb == "dirs") {
+        changed = dirs_clear(words, arg, count)
+        if (changed) {
+            stack_change = i
+            if (changed > 0 && !dirs_builtin_uncertain && !binding_uncertain &&
+                !write_change_conditional(verb)) pd_top = pd_poisoned = 0
+            else if (pd_top) pd_poisoned = 1
+        }
+        return ""
+    }
     if (verb == "pushd" || verb == "popd") {
         if ((control_condition[control_depth] && !stack_condition_succeeds(k)) || write_case_body[i] > segment_start + stripped + 1) {
             conditional_stack_end = k
@@ -14105,25 +14170,24 @@ function record_write_command(word, text,   verb, changed, cdable_change, value,
         }
         if (verb == "popd") pd_form = popd_form(words, arg, count)
         else pd_form = pushd_form(words, arg, count)
-        pd_last = k
+        if (qsplit_op[k] == "||" && pd_form != "none" && pd_form != "other" &&
+            !write_negated && !control_depth && !write_case_list[i] && !sw_pending) {
+            moves = verb == "pushd" ? !pd_nocd : pd_form == "cd" && (pd_top || pd_poisoned)
+            stack_failure_entry[k] = glued ? glued : i
+            stack_failure_ambiguous[k] = write_command_prefixed || binding_uncertain || (directory_status_ambiguous && moves)
+            stack_failure_reordered[k] = pd_form == "rotate" || pd_form == "swap"
+        }
         return verb
     }
     if (verb == "eval" || verb == "source" || verb == ".") {
         record_function_binding("opaque")
         write_cdable_vars = -1
     }
-    if (write_readonly_directory_vars(verb, words, arg, count)) popd_status_ambiguous = 1
+    if (write_readonly_directory_vars(verb, words, arg, count)) directory_status_ambiguous = 1
     changed = pipeline_option_change(verb, words, count, arg)
     if (verb == "shopt") cdable_change = write_cdable_vars_change(words, count, arg)
     if (!changed && !cdable_change && verb !~ /^(unset|readonly|declare|typeset)$/) return ""
-    conditional = control_depth || write_case_list[i] || write_options_redirected ||
-        write_command_prefixed || glued || write_negated
-    for (depth = 0; depth <= sw_depth && !conditional; depth++) {
-        scope = write_list_scope(depth, 0)
-        conditional = previous_op[scope] == "&&" || previous_op[scope] == "||"
-        if (verb == "unset" && previous_op[scope] == "|" && write_pipeline_mode(command_start[scope]) < 0)
-            conditional = 1
-    }
+    conditional = write_change_conditional(verb)
     if (cdable_change == 2) write_cdable_vars = -1
     else if (cdable_change && write_cdable_vars != (cdable_change > 0))
         write_cdable_vars = conditional ? -1 : (cdable_change > 0)
@@ -14217,39 +14281,34 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
         if (op != "|" && options_at_entry < 0) merge_write_state(entry)
         else restore_write_state(entry)
     }
-    follow_popd_failure(k, scope, op, prev)
+    follow_stack_failure(k, scope, op, prev)
     command_start[scope] = k + 1
     if (op ~ /^(;|&|\n)$/) list_start[scope] = k + 1
     previous_op[scope] = op
 }
-# The right side of || runs in the incoming directory if the pop failed.
-# Rejoin the successful pop when control can leave the fallback list.
-function follow_popd_failure(k, scope, op, prev,   pop, entry, start) {
-    pop = popd_fallback[scope]
-    if (pop && op != "||" && op != "|") {
-        if (k == pop + 1 && op ~ /^(;|\n)$/ &&
+# Follow the failure of a directory-stack builtin into its || list. Keep
+# its successful state alongside the input so the two paths can rejoin.
+function follow_stack_failure(k, scope, op, prev,   fallback, success, entry, start) {
+    fallback = stack_fallback[scope]
+    if (fallback && op != "||" && op != "|") {
+        success = "success" SUBSEP fallback
+        if (k == fallback + 1 && op ~ /^(;|\n)$/ &&
             segs[k] ~ /^[ \t]*exit([ \t]+[0-9]+)?[ \t]*$/ &&
             !write_function_binding("exit") && !binding_uncertain) {
-            curcwd = popd_success_cwd[scope]
-            pd_top = popd_success_top[scope]
-            pd_poisoned = 0
-        } else if (op != "&") {
-            if (curcwd != popd_success_cwd[scope]) curcwd = UNK
-            if (pd_top != popd_success_top[scope]) pd_poisoned = 1
-        }
-        delete popd_fallback[scope]
-        delete popd_success_cwd[scope]
-        delete popd_success_top[scope]
+            restore_write_directory(success)
+        } else if (op != "&") merge_write_directory(success)
+        delete stack_fallback[scope]
     }
-    entry = popd_failure_entry[k]
-    if (op == "||" && entry && prev != "|" && prev != "||") {
-        popd_fallback[scope] = k
-        popd_success_cwd[scope] = curcwd
-        popd_success_top[scope] = pd_top
-        curcwd = entry_cwd[entry]
-        pd_top = entry_top[entry]
+    entry = stack_failure_entry[k]
+    if (op == "||" && entry && prev != "|" && (prev != "||" || fallback)) {
+        # In a chain of alternatives, either successful builtin can skip
+        # the remaining fallbacks. Keep only what their successes share.
+        if (fallback) merge_write_directory("success" SUBSEP fallback)
+        stack_fallback[scope] = k
+        save_write_directory_state("success" SUBSEP k)
+        restore_write_directory(entry)
         if (prev == "&&") {
-            # Any earlier stage might have failed before the pop was reached.
+            # Any earlier stage might have failed before the builtin ran.
             start = list_start[scope]
             merge_write_directory(start)
             if (entry_cwd_change[entry] != entry_cwd_change[start]) curcwd = UNK
@@ -14257,10 +14316,12 @@ function follow_popd_failure(k, scope, op, prev,   pop, entry, start) {
         }
         # Bash can finish the chdir and still report failure when updating
         # read-only PWD or OLDPWD. Do not select a cwd in that case.
-        if (popd_status_ambiguous || popd_failure_ambiguous[k]) {
+        if (stack_failure_ambiguous[k]) {
             curcwd = UNK
             pd_poisoned = 1
         }
+        # A swap or rotation rearranges the entries before trying to chdir.
+        if (stack_failure_reordered[k]) pd_poisoned = 1
     }
 }
 # emit_redirs(cwd) -- print one write target per REAL output redirection of
@@ -15100,9 +15161,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             if (i > 1) write_boundary(i - 1)
             if (!redir_entry[i - 1]) write_negated = 0
             simple_start = 1
-            entry_cwd[i] = curcwd
-            entry_top[i] = pd_top
-            entry_poisoned[i] = pd_poisoned
+            save_write_directory_state(i)
             entry_cwd_change[i] = cwd_change
             entry_stack_change[i] = stack_change
             entry_lastpipe[i] = write_lastpipe
@@ -15201,7 +15260,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
+            assigned_prefix = 0
             while ((_alen = match_assignword(seg)) > 0) {
+                assigned_prefix = 1
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
@@ -15212,7 +15273,15 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # (a redirection is honoured even on a declaration statement —
             # `export FOO > f` really does truncate `f`), so consuming an
             # assignment can never make a real write idiom disappear.
-            if (seg == "") continue
+            if (seg == "") {
+                # A declaration consisting entirely of assignments can
+                # still make PWD or OLDPWD readonly for a later push or pop.
+                if (declaration != "") {
+                    decl_count = write_option_words(declaration, decl_words)
+                    if (write_readonly_directory_vars(decl_words[1], decl_words, 2, decl_count)) directory_status_ambiguous = 1
+                }
+                continue
+            }
 
             # wsegs[i]/gsegs[i] are byte-for-byte identical in LENGTH to the
             # unstripped segs[i] (masking only ever substitutes one byte for
@@ -15260,6 +15329,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             glued = redir_entry[i - 1]
             redirect_cwd = glued ? entry_cwd[glued] : curcwd
             cwi = cmd_word_index(glued)
+            if (assigned_prefix && declaration == "") write_command_prefixed = 1
             m = split(wseg, toks, /[ \t]+/)
             if (m < 1) continue
             for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
@@ -15309,10 +15379,6 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 } else if (pd_poisoned) {
                     pend_unknown = 1
                 } else if (pd_top) {
-                    if (!write_negated && !control_depth && !write_case_list[i] && !sw_pending) {
-                        popd_failure_entry[pd_last] = i
-                        popd_failure_ambiguous[pd_last] = write_command_prefixed || binding_uncertain
-                    }
                     curcwd = write_cd_destination(curcwd, pd_saved[pd_top])
                     pd_top = pd_prev[pd_top]
                 }
