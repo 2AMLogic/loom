@@ -4651,6 +4651,49 @@ assert_deny_in_worktree "write-confinement (#16923): a returning failure handler
 assert_deny_in_worktree "write-confinement (#16923): a shadowed exit cannot prove a redirected export" \
     "exit() { :; }; if test -d src; then export OUT=src >/dev/null || exit 1; $_write16923; fi" "$WT_LINKED_DIR"
 
+# A case arm retains statements on its own path, including function effects.
+for _call16923 in 'export OUT=src' 'prepare'; do
+    assert_allow_in_worktree "write-confinement (#16923): $_call16923 survives the next statement in its case arm" \
+        "prepare() { OUT=src; }; case build in
+    build)
+        $_call16923
+        $_write16923 ;;
+esac" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#16923): an outer arm retains its value through a nested case" \
+    "case build in build) export OUT=src; case mode in mode) :;; esac; $_write16923;; esac" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): the final arm can end directly at esac" \
+    "case build in build) export OUT=src; $_write16923; esac" "$WT_LINKED_DIR"
+for _case_redir16923 in '>' '&>'; do
+    assert_allow_in_worktree "write-confinement (#16923): an adjacent $_case_redir16923 redirect can follow esac" \
+        "case build in build) export OUT=src; $_write16923; esac$_case_redir16923/dev/null" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#16923): an export that exits on failure retains its value inside the arm" \
+    "case build in build) export OUT=src || exit 1; $_write16923;; esac" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a sibling arm can establish its own value" \
+    "case build in test) export OUT=other;; build) export OUT=src; $_write16923;; esac" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a binding expires at esac without an explicit arm terminator" \
+    "case build in build) export OUT=src; esac; $_write16923" "$WT_LINKED_DIR"
+for _case_end16923 in ';;' ';&' ';;&'; do
+    assert_deny_in_worktree "write-confinement (#16923): an arm binding is uncertain after $_case_end16923" \
+        "case build in test) export OUT=src$_case_end16923 build) $_write16923;; esac" "$WT_LINKED_DIR"
+done
+assert_deny_in_worktree "write-confinement (#16923): an arm can skip an export behind a local OR" \
+    "case build in build) : || export OUT=src; $_write16923;; esac" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): an inner arm binding expires before the enclosing arm resumes" \
+    "case build in build) case mode in mode) export OUT=src;; esac; $_write16923;; esac" "$WT_LINKED_DIR"
+
+# At top level, -g selects the existing scalar scope. Value-changing flags
+# still need a runtime value.
+for _decl16923 in 'declare -g' 'typeset -g' 'declare -gr' 'declare -gx -r'; do
+    assert_allow_in_worktree "write-confinement (#16923): $_decl16923 retains a literal scalar" \
+        "$_decl16923 OUT=src; $_write16923" "$WT_LINKED_DIR"
+done
+assert_deny_in_worktree "write-confinement (#16923): a global declaration with a transforming flag stays unresolved" \
+    "declare -gl OUT=SRC; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a global declaration in a function cannot establish a local binding" \
+    "prepare() { local OUT; { declare -g OUT=src; }; $_write16923; }; prepare" "$WT_LINKED_DIR"
+
 # Declaration effects belong to the shell consuming the quoted input.
 assert_allow_in_worktree "write-confinement (#16923): quoted Bash input uses its own export" \
     "bash <<'END'

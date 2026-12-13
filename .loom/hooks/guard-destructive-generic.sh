@@ -2994,7 +2994,8 @@ function subst_cont_flags(buf, flags, write_cases,   SQ, DQ, BT, C, n, i, k, c, 
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BT = sprintf("%c", 96)
-    n = split(buf, C, "")
+    # Flush the last reserved word even when esac is at end of input.
+    n = split(buf (write_cases ? "\n" : ""), C, "")
     sp = 0
     st[0] = write_cases ? "c" : "u"
     dep[0] = 0
@@ -3045,6 +3046,7 @@ function subst_cont_flags(buf, flags, write_cases,   SQ, DQ, BT, C, n, i, k, c, 
                         } else if (cmdpos[sp] && !wq && wlen == 4 && word == "case") {
                             cs++; cframe[cs] = sp; cstate[cs] = "w1"
                         } else if (cmdpos[sp] && !wq && wlen == 4 && word == "esac" && cs > 0 && cframe[cs] == sp) {
+                            if (write_cases && sp == 0 && cstate[cs] == "b") write_case_end[carm[cs]] = k
                             cs--
                         }
                     }
@@ -3053,6 +3055,8 @@ function subst_cont_flags(buf, flags, write_cases,   SQ, DQ, BT, C, n, i, k, c, 
                     if (cs > 0 && cframe[cs] == sp && cstate[cs] == "b" &&
                         qsplit_op[k] == ";" && i < n && C[i + 1] == "\n" &&
                         (qsplit_op[k + 1] == ";" || qsplit_op[k + 1] == "&")) {
+                        # The command before ;;, ;& or ;;& is still in this arm.
+                        if (write_cases && sp == 0) write_case_end[carm[cs]] = k + 1
                         cstate[cs] = "p"; cpstart[cs] = 1; cpdep[cs] = 0; cpesac[cs] = 1
                     }
                     cmdpos[sp] = 1
@@ -3190,8 +3194,9 @@ function subst_cont_flags(buf, flags, write_cases,   SQ, DQ, BT, C, n, i, k, c, 
         if (ctx == "c") {
             # An adjacent redirect can follow the closing reserved word.
             if (write_cases && sp == 0 && cs > 0 && cframe[cs] == 0 &&
-                (c == "<" || c == ">") && !wq && wlen == 4 && word == "esac" &&
+                (c == "<" || c == ">" || (c == "&" && C[i + 1] == ">")) && !wq && wlen == 4 && word == "esac" &&
                 (inpat ? cpesac[cs] : cmdpos[sp])) {
+                if (cstate[cs] == "b") write_case_end[carm[cs]] = k
                 cs--
                 inpat = 0
                 word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
@@ -3214,6 +3219,7 @@ function subst_cont_flags(buf, flags, write_cases,   SQ, DQ, BT, C, n, i, k, c, 
                         if (!wq && wlen == 4 && word == "case") {
                             cs++; cframe[cs] = sp; cstate[cs] = "w1"
                         } else if (!wq && wlen == 4 && word == "esac" && cs > 0 && cframe[cs] == sp) {
+                            if (write_cases && sp == 0 && cstate[cs] == "b") write_case_end[carm[cs]] = k
                             cs--
                         } else if (!wq && (word == "{" || word == "!" || word == "if" || word == "then" || word == "elif" || word == "else" || word == "while" || word == "until" || word == "do" || word == "time" || word == "coproc")) {
                             cmdpos[sp] = 1
@@ -3262,6 +3268,7 @@ function subst_cont_flags(buf, flags, write_cases,   SQ, DQ, BT, C, n, i, k, c, 
                         i++; continue
                     }
                 } else if (cmdpos[sp] && !wq && wlen == 4 && word == "esac" && cs > 0 && cframe[cs] == sp) {
+                    if (write_cases && sp == 0 && cstate[cs] == "b") write_case_end[carm[cs]] = k
                     cs--
                 }
                 word = ""; wlen = 0; wq = 0; wid = 1; wasg = 0
@@ -13497,9 +13504,10 @@ function record_scoped_assignment(word, chain, end, definite,   name) {
 # An unconditional command within a branch or group dominates subsequent
 # statements there. The next arm or closer rejoins a path that could have
 # skipped it. Use the same frames and clause entry as the command scanners.
-function assignment_block_end(last,   end, f, ids, count, closer) {
-    if (write_case_list[i]) return 0
+function assignment_block_end(last,   end, arm, f, ids, count, closer) {
     end = control_depth ? _asg_clause_end[control_start[control_depth]] : n + 1
+    arm = write_case_list[i]
+    if (arm && write_case_end[arm] < end) end = write_case_end[arm]
     if (!end) return 0
     f = seg_of[i]
     if (seg_self[i] != "") {
@@ -13522,10 +13530,12 @@ function assignment_block_end(last,   end, f, ids, count, closer) {
 }
 # A bare exit on failure cannot reach the following statement. A function,
 # a redirected exit, or another pipeline/list member gives no such proof.
-function assignment_failure_exits(last,   handler) {
+function assignment_failure_exits(last,   handler, op) {
     handler = _asg_next(last)
-    return handler && segs[handler] ~ /^[ \t]*exit([ \t]+[0-9]+)?[ \t]*$/ &&
-        _asg_op_after(handler) ~ /^(;|\n|)$/ && !write_function_binding("exit") && !binding_uncertain
+    if (!handler) return 0
+    op = _asg_op_after(handler)
+    return segs[handler] ~ /^[ \t]*exit([ \t]+[0-9]+)?[ \t]*$/ &&
+        (op == ";" || op == "\n" || op == "") && !write_function_binding("exit") && !binding_uncertain
 }
 # A locally guarded or redirected assignment establishes its binding only
 # on continuations that require success. Other statements in the same arm
@@ -13603,7 +13613,7 @@ function conditional_write_context(verb,   depth, scope, op) {
 # Bash exports or marks readonly the matching prefix bindings. Literal
 # unrelated operands leave them temporary. A dynamic operand, an attribute
 # we cannot model, or a possibly shadowed builtin cannot establish a value.
-function defer_declaration_assignments(words, first, count, last,   verb, arg, flags, name, word, value, uncertain, plain, k, mentioned, assigned, posix, declaration, redirected, child) {
+function defer_declaration_assignments(words, first, count, last,   verb, arg, flags, name, word, value, uncertain, plain, k, mentioned, assigned, posix, declaration, redirected, child, depth) {
     verb = cmdword_static(words[first])
     arg = first + 1
     uncertain = CMDW_UNKNOWN
@@ -13631,7 +13641,14 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
         arg++
     }
     plain = ((verb ~ /^(export|readonly)$/ && flags ~ /^(-p+)*$/) ||
-             (verb ~ /^(declare|typeset|local)$/ && flags ~ /^(-[xr]+)*$/))
+             (verb ~ /^(declare|typeset)$/ && flags ~ /^(-[gxr]+)*$/) ||
+             (verb == "local" && flags ~ /^(-[xr]+)*$/))
+    # Inside a function, -g can bypass a local visible to subsequent commands.
+    if (plain && index(flags, "g")) {
+        for (depth = sw_depth; depth > 0; depth--) {
+            if (group_function[depth] != "") { plain = 0; break }
+        }
+    }
     if (posix == 1 && verb ~ /^(:|set|times)$/) plain = 1
     if (!direct_shell_segment(i) && !(child && (verb ~ /^(export|readonly)$/ ||
         (_ov_shell[_ov_depth] == "bash" && verb ~ /^(declare|typeset)$/)))) plain = 0
@@ -13779,7 +13796,7 @@ function _asg_prepass(   i, s, kind, fh, pending_header, base, q0, real, pd, k, 
                 if (s ~ /^\}/) { kind = "brace"; sub(/^\}/, "", s) }
                 else if (s ~ /^fi([ \t]|$|\))/) { kind = "if"; sub(/^fi/, "", s) }
                 else if (s ~ /^done([ \t]|$|\))/) { kind = "loop"; sub(/^done/, "", s) }
-                else if (s ~ /^esac([ \t]|$|\))/) { kind = "case"; sub(/^esac/, "", s) }
+                else if (s ~ /^esac([ \t<>)]|&>|$)/) { kind = "case"; sub(/^esac/, "", s) }
                 else break
                 sub(/^[ \t]+/, "", s)
                 f = (_ASG_FTOP > 0) ? _asg_fstk[_ASG_FTOP] : 0
