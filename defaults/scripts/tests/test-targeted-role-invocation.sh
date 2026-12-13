@@ -82,6 +82,16 @@ PROBE="(.pull_request != null), .state, ([.labels[].name]"
 GITEA_VIEW="loom-daemon forge pr view <number> --json number,state,labels,headRefOid,mergeable"
 GITEA_CRED="\`GITEA_URL\` and \`GITEA_TOKEN\`"
 
+check_second_review() {
+    local prompt="$1" where="$2"
+    before "$where judge checks proof before skipping an approved PR" "$prompt" 'loom-daemon forge verdict-proof' "$3"
+    expect "$where judge requires the precise proof reason" "$prompt" 'awaiting-second-runtime'
+    expect "$where judge checks the current runtime" "$prompt" "\$LOOM_RUNTIME"
+    expect "$where judge checks the proof exit code" "$prompt" 'exit 10'
+}
+
+check_second_review "$(<"$REPO_ROOT/defaults/roles/minimal/judge.md")" "minimal" "already_judged"
+
 check_judge() {
     local J="$1" where="$2"
     expect "$where judge: REST kind/state/label probe" "$J" "$PROBE"
@@ -91,6 +101,7 @@ check_judge() {
     expect "$where judge: the Gitea read names the inherited credential" "$J" "$GITEA_CRED"
     expect "$where judge: fallback PRs stay review-only" "$J" "\"Fallback Queue\" rules (guard, review only, never claim or label)"
     expect "$where judge: a priority label alone is unlabelled" "$J" "Neither those nor a verdict label (e.g. only \`loom:important\`)"
+    check_second_review "$J" "$where" "A verdict label without"
     expect "$where judge: a judged PR is a no-op"      "$J" "A verdict label without \`loom:review-requested\` → no-op"
     expect "$where judge: outcome line"                "$J" "LOOM_STEP_OUTCOME role=judge"
     before "$where judge: probe precedes the claim"    "$J" "$PROBE" "claim exactly as Primary Queue step 2"
