@@ -4612,6 +4612,127 @@ fi" "$WT_LINKED_DIR"
         "prepare() { OUT=src; }; if test -d src; then : || $_call16923 && $_write16923; fi" "$WT_LINKED_DIR"
 done
 
+# A binding established in a branch is available to later commands on that path.
+for _guard16923 in '' ' || exit 1'; do
+    assert_allow_in_worktree "write-confinement (#16923): a branch export survives the next newline$_guard16923" \
+        "if test -d src; then
+    export OUT=src$_guard16923
+    $_write16923
+fi" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#16923): the branch binding survives a nested if and its join" \
+    "if test -d src; then export OUT=src; if test -f flag; then :; fi; $_write16923; fi" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): an unconditional brace retains the binding in its enclosing branch" \
+    "if test -d src; then { export OUT=src; }; $_write16923; fi" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a known call retains its result across a newline in else" \
+    "prepare() { OUT=src; }; if test -f flag; then :; else prepare; $_write16923; fi" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a guarded brace body retains its export across commands" \
+    "test -d src && { export OUT=src; :; $_write16923; }" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): the guarded brace binding is uncertain after its closer" \
+    "test -d src && { export OUT=src; }; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): an alternate branch has not run the export" \
+    "if test -f flag; then export OUT=src; else $_write16923; fi" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): each alternative can establish its own literal" \
+    "if test -f flag; then export OUT=$WT_REPO_LINKED; elif test -d src; then export OUT=src; $_write16923; else export OUT=other; $_write16923; fi" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): different arm values are unresolved at their join" \
+    "if test -f flag; then export OUT=src; else export OUT=other; fi; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): the elif condition has not run the export" \
+    "if test -f flag; then export OUT=src; elif $_write16923; then :; fi" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a branch that exits on export failure can still be skipped" \
+    "if test -f flag; then export OUT=src || exit 1; fi; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a command in the branch can locally skip the export" \
+    "if test -d src; then test -f flag && export OUT=src; $_write16923; fi" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a command in the branch can skip the group containing the export" \
+    "if test -d src; then test -f flag && { export OUT=src; }; $_write16923; fi" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): only a successful redirected declaration reaches the next command" \
+    "if test -d src; then export OUT=src >/dev/null || exit 1; $_write16923; fi" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a returning failure handler cannot prove a redirected export" \
+    "if test -d src; then export OUT=src >/dev/null || :; $_write16923; fi" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a shadowed exit cannot prove a redirected export" \
+    "exit() { :; }; if test -d src; then export OUT=src >/dev/null || exit 1; $_write16923; fi" "$WT_LINKED_DIR"
+
+# Declaration effects belong to the shell consuming the quoted input.
+assert_allow_in_worktree "write-confinement (#16923): quoted Bash input uses its own export" \
+    "bash <<'END'
+export OUT=src && $_write16923
+END" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): the child export expires at the delimiter" \
+    "bash <<'END'
+export OUT=src
+END
+$_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a child export leaves the prior parent value available" \
+    "OUT=src; bash <<'END'
+export OUT=other
+END
+$_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a child export can replace an inherited value for its own write" \
+    "export OUT=$WT_REPO_LINKED; bash <<'END'
+export OUT=src && $_write16923
+END" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): closing the child restores the parent's exact write target" \
+    "export OUT=$WT_REPO_LINKED; bash <<'END'
+export OUT=src
+END
+$_write16923" "write to '$_C17077_MAIN_RE/build\\.log' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): parent expansion of unquoted input precedes the child export" \
+    "bash <<END
+export OUT=src && $_write16923
+END" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a nested quoted child uses its own declaration" \
+    "bash <<'OUTER'
+bash <<'INNER'
+export OUT=src && $_write16923
+INNER
+OUTER" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a declaration in nested data cannot establish a child binding" \
+    "bash <<'OUTER'
+cat <<'DATA'
+export OUT=src
+DATA
+$_write16923
+OUTER" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): nested data leaves a child declaration intact" \
+    "bash <<'OUTER'
+export OUT=src
+cat <<'DATA'
+export OUT=other
+DATA
+$_write16923
+OUTER" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): multiple nested inputs cannot establish an enclosing binding" \
+    "bash <<'OUTER'
+cat <<'ONE' <<'TWO'
+export OUT=src
+ONE
+data
+TWO
+$_write16923
+OUTER" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a nested delimiter is data even when it spells a declaration" \
+    "bash <<'OUTER'
+cat <<'export OUT=src'
+data
+export OUT=src
+$_write16923
+OUTER" "$WT_LINKED_DIR"
+
+# Quote removal preserves literal path bytes. Expansions still need a runtime value.
+for _rhs16923 in src/build=debug "'src/build=debug'" '"src/build=debug"' 'src/build\=debug' \
+                 "src'/build='debug" "'src/build#debug'" "'src/build (debug)=1'"; do
+    assert_allow_in_worktree "write-confinement (#16923): declaration retains literal $_rhs16923" \
+        "export OUT=$_rhs16923; $_write16923" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#16923): the resolved pathname keeps its equals sign" \
+    "export OUT='$WT_REPO_LINKED/build=debug'; $_write16923" \
+    "write to '$_C17077_MAIN_RE/build=debug/build\\.log' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a double-quoted parameter beside an equals sign is dynamic" \
+    "export OUT=\"src/build=\$MODE\"; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): an unquoted tilde in a declared value needs shell state" \
+    "export OUT=~/build=debug; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): process substitution supplies a runtime pathname" \
+    "export OUT=<(printf ok); $_write16923" "$WT_LINKED_DIR"
+
 assert_allow_in_worktree "write-confinement (#16923): a compound array preserves an adjacent scalar" \
     "OUT=src FLAGS=(one two); $_write16923" "$WT_LINKED_DIR"
 assert_allow_in_worktree "write-confinement (#16923): the lexer resumes after quoted parentheses in an array" \

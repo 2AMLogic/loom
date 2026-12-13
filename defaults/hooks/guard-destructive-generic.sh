@@ -2751,7 +2751,7 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # =============================================================================
 _CDWORD_AWK='
 function unknown_cwd() { return sprintf("%c", 14) "LOOM_UNKNOWN_CWD" }
-function cmdword_static(tok,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C) {
+function cmdword_static(tok, assignment_value,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -2792,7 +2792,9 @@ function cmdword_static(tok,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C) {
             out = out nc
             continue
         }
-        if (c == "$" || c == BQ || c == "*" || c == "?" || c == "[" || c == "{") {
+        if (c == "$" || c == BQ || c == "*" || c == "?" || c == "[" || c == "{" ||
+            (assignment_value && ((c == "~" && (i == 1 || C[i - 1] == ":")) ||
+             ((c == "<" || c == ">") && C[i + 1] == "(")))) {
             CMDW_UNKNOWN = 1
             return ""
         }
@@ -3472,14 +3474,23 @@ _VARRESOLVE_AWK='
 # shell descends from. extract_write_targets() records, for each assignment,
 # the subshells around it in vchain[NAME] (a list of chains ",a,b,", outermost
 # first) and keeps the chain of the current segment in cur_chain; an
-# assignment is in scope exactly when its chain is a prefix of the current
-# one. Compared at USE time, so nothing has to be restored when a group ends.
+# assignment is in scope when its chain is a prefix of the current one and
+# its optional @end segment has not been reached. A branch-local fact
+# therefore expires without poisoning a declaration in a sibling branch.
 # A caller that records no chains (parse_force_ops()) sees every name in
 # scope, as before.
-function var_in_scope(vname,   k, m, L) {
+function var_in_scope(vname, any_shell,   k, m, L, chain, at) {
     if (!(vname in vchain)) return 1
     m = split(vchain[vname], L, " ")
-    for (k = 1; k <= m; k++) if (substr(cur_chain, 1, length(L[k])) == L[k]) return 1
+    for (k = 1; k <= m; k++) {
+        chain = L[k]
+        at = index(chain, "@")
+        if (at) {
+            if (i >= substr(chain, at + 1) + 0) continue
+            chain = substr(chain, 1, at - 1)
+        }
+        if (any_shell || index(cur_chain, chain) == 1) return 1
+    }
     return 0
 }
 function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
@@ -12828,12 +12839,18 @@ function command_preserves_options(verb) {
     return shell_words != "" && verb !~ /^-/ && verb ~ /^[[:alnum:]_.\/:+-]+$/ &&
         !index(shell_words, "\n" verb "\n")
 }
-# Tilde, arithmetic, parameter and command expansions need runtime state.
-# Only a literal scalar is evidence for a binding produced by a call.
-function literal_assignment_word(word,   literal) {
-    if (word !~ /^[A-Za-z_][A-Za-z0-9_]*=/) return ""
-    literal = cmdword_static(word)
-    return !CMDW_UNKNOWN && literal ~ /^[A-Za-z_][A-Za-z0-9_]*=[[:alnum:]_.,\/:+@% -]*$/ ? literal : ""
+# Only the first equals sign is syntax. Decode the value with the shell
+# word reader, then keep literals the path resolver can substitute verbatim.
+function literal_assignment_word(word,   prefix, value) {
+    if (!match(word, /^[A-Za-z_][A-Za-z0-9_]*=/)) return ""
+    prefix = substr(word, 1, RLENGTH)
+    value = cmdword_static(substr(word, length(prefix) + 1), 1)
+    # The target scanner interprets raw quotes, escapes, dollar signs
+    # and a leading tilde. Globs may expand at an unquoted use, and
+    # control bytes delimit the target records.
+    if (CMDW_UNKNOWN || substr(value, 1, 1) == "~" || index(value, SQ) || index(value, DQ) ||
+        value ~ /[][?*$\\[:cntrl:]]/) return ""
+    return prefix value
 }
 # Bash resolves the dispatch name at the call site. A function may shadow an
 # external program or a builtin, including the command/builtin wrapper itself.
@@ -13462,20 +13479,68 @@ function _asg_frame(i, kind, pbase) {
     return _ASG_NF
 }
 # Keep the same conflicting-value rule for immediate and delayed assignments.
-function record_scoped_assignment(word, chain,   name) {
+function record_scoped_assignment(word, chain, end, definite,   name) {
     name = substr(word, 1, index(word, "=") - 1)
     if (sub(/\+$/, "", name)) word = name "=" AMBIG
     save_heredoc_binding(name)
+    if ((name in vchain) && index(vchain[name], "@") && !var_in_scope(name, 1)) {
+        # All earlier facts have expired. Only a newly proved assignment
+        # can establish a value from here.
+        delete varmap[name]
+        delete vchain[name]
+        if (!definite) word = name "=" AMBIG
+    }
     record_assign(word)
+    if (end) chain = chain "@" end
     vchain[name] = ((name in vchain) ? vchain[name] " " : "") chain
 }
-# End of the portion of an AND list that can run only after this command
-# succeeds. An enclosing guard decides whether this list runs at all. Only
-# an OR immediately before this command in its own list can skip the
-# command and still enter its AND continuation.
-function assignment_success_end(last,   scope, cmd, ids, close_at) {
+# An unconditional command within a branch or group dominates subsequent
+# statements there. The next arm or closer rejoins a path that could have
+# skipped it. Use the same frames and clause entry as the command scanners.
+function assignment_block_end(last,   end, f, ids, count, closer) {
+    if (write_case_list[i]) return 0
+    end = control_depth ? _asg_clause_end[control_start[control_depth]] : n + 1
+    if (!end) return 0
+    f = seg_of[i]
+    if (seg_self[i] != "") {
+        count = split(seg_self[i], ids, " ")
+        f = ids[count]
+    }
+    if (sw_depth && !f) return 0
+    # A plain foreground brace runs in the enclosing shell and cannot
+    # skip its body. Only a guarded, redirected or child group cuts the
+    # lifetime short of the enclosing clause.
+    while (f) {
+        closer = _asg_fclose[f]
+        if (_asg_fkind[f] != "brace" || segs[closer] !~ /^[ \t]*}[ \t]*$/ ||
+            _asg_op_before(_asg_fopen[f]) ~ /^(&&|\|\||\|)$/ || _asg_op_after(closer) ~ /^(&|\|)$/)
+            break
+        f = _asg_fpar[f]
+    }
+    if (f && closer < end) end = closer
+    return end > last ? end : 0
+}
+# A bare exit on failure cannot reach the following statement. A function,
+# a redirected exit, or another pipeline/list member gives no such proof.
+function assignment_failure_exits(last,   handler) {
+    handler = _asg_next(last)
+    return handler && segs[handler] ~ /^[ \t]*exit([ \t]+[0-9]+)?[ \t]*$/ &&
+        _asg_op_after(handler) ~ /^(;|\n|)$/ && !write_function_binding("exit") && !binding_uncertain
+}
+# A locally guarded or redirected assignment establishes its binding only
+# on continuations that require success. Other statements in the same arm
+# retain an unguarded binding across both newlines and semicolons.
+function assignment_success_end(last, redirected,   scope, prev, op, cmd, ids, close_at) {
     scope = write_list_scope(sw_depth, write_case_list[i])
-    if (_asg_op_after(last) != "&&" || write_negated || sw_pending || previous_op[scope] == "||") return 0
+    prev = previous_op[scope]
+    if (write_negated || sw_pending || prev == "||") return 0
+    op = _asg_op_after(last)
+    if (op == "||" && prev != "|" && assignment_failure_exits(last)) return assignment_block_end(last)
+    if (!redirected && prev != "&&" && prev != "|" && op ~ /^(;|\n|&&)$/) {
+        close_at = assignment_block_end(last)
+        if (close_at) return close_at
+    }
+    if (op != "&&") return 0
     while ((cmd = _asg_next(last)) > last) {
         last = cmd
         if (seg_self[cmd] != "") {
@@ -13494,7 +13559,7 @@ function assignment_success_end(last,   scope, cmd, ids, close_at) {
 function defer_assignment(word, last, redirected) {
     if (!deferred_count) {
         deferred_conditional = redirected || conditional_write_context()
-        deferred_success = deferred_conditional ? assignment_success_end(last) : 0
+        deferred_success = deferred_conditional ? assignment_success_end(last, redirected) : 0
         if (deferred_success && _ov_depth && deferred_success > _ov_end[_ov_depth])
             deferred_success = _ov_end[_ov_depth]
     }
@@ -13502,32 +13567,28 @@ function defer_assignment(word, last, redirected) {
     deferred_chain = cur_chain
     deferred_end = last
 }
-function finish_assignments(   k, word, name, old_value, known_before, end, slot) {
+function finish_assignments(   k, word, name, old_value, known_before, end, definite) {
     end = deferred_success
+    definite = !deferred_conditional || end
     for (k = 1; k <= deferred_count; k++) {
         word = deferred_word[k]
         name = substr(word, 1, index(word, "=") - 1)
         known_before = (name in varmap) && var_in_scope(name)
         old_value = (name in varmap) ? varmap[name] : ""
-        record_scoped_assignment(word, deferred_chain)
-        if (!deferred_conditional || (known_before && varmap[name] == old_value)) continue
-        if (!end) record_scoped_assignment(name "=" AMBIG, deferred_chain)
-        else {
-            slot = ++success_assign_count[end]
-            success_assign_name[end, slot] = name
-            success_assign_chain[end, slot] = deferred_chain
+        # The first definite assignment in a child replaces any inherited
+        # value. Preserve its parent for the delimiter. Conflicting writes
+        # in the same child still go through the normal ambiguity rule.
+        if (_ov_depth && deferred_chain == _ov_entry_chain[_ov_depth] &&
+            !((_ov_depth, name) in _ov_seen) && definite) {
+            save_heredoc_binding(name)
+            delete varmap[name]
+            delete vchain[name]
         }
+        record_scoped_assignment(word, deferred_chain, definite ? end : i, definite)
+        if (!definite && (!known_before || varmap[name] != old_value))
+            record_scoped_assignment(name "=" AMBIG, deferred_chain)
     }
     deferred_count = 0
-}
-function join_write_assignments(at,   k) {
-    if (!(at in success_assign_count)) return
-    for (k = 1; k <= success_assign_count[at]; k++) {
-        record_scoped_assignment(success_assign_name[at, k] "=" AMBIG, success_assign_chain[at, k])
-        delete success_assign_name[at, k]
-        delete success_assign_chain[at, k]
-    }
-    delete success_assign_count[at]
 }
 function conditional_write_context(verb,   depth, scope, op) {
     if (control_depth || write_case_list[i]) return 1
@@ -13542,15 +13603,16 @@ function conditional_write_context(verb,   depth, scope, op) {
 # Bash exports or marks readonly the matching prefix bindings. Literal
 # unrelated operands leave them temporary. A dynamic operand, an attribute
 # we cannot model, or a possibly shadowed builtin cannot establish a value.
-function defer_declaration_assignments(words, first, count, last,   verb, arg, flags, name, word, value, uncertain, plain, k, mentioned, assigned, posix, declaration, redirected) {
+function defer_declaration_assignments(words, first, count, last,   verb, arg, flags, name, word, value, uncertain, plain, k, mentioned, assigned, posix, declaration, redirected, child) {
     verb = cmdword_static(words[first])
     arg = first + 1
     uncertain = CMDW_UNKNOWN
     redirected = write_options_redirected
+    child = _ov_depth && _ov_quoted[_ov_depth] && _asg_hdinput[i] == _ov_end[_ov_depth]
     # POSIX special builtins retain every prefix assignment when invoked
     # directly. Through command or builtin, they lose this property.
     if (verb ~ /^(\.|:|break|continue|eval|exec|exit|export|readonly|return|set|shift|times|trap|unset)$/)
-        posix = write_posix
+        posix = child ? -1 : write_posix
     if (verb == "command" || verb == "builtin") {
         uncertain = write_function_binding(verb) || binding_uncertain
         if (verb == "command" && words[arg] == "-p") arg++
@@ -13571,7 +13633,9 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
     plain = ((verb ~ /^(export|readonly)$/ && flags ~ /^(-p+)*$/) ||
              (verb ~ /^(declare|typeset|local)$/ && flags ~ /^(-[xr]+)*$/))
     if (posix == 1 && verb ~ /^(:|set|times)$/) plain = 1
-    if (!direct_shell_segment(i) || write_negated || write_array_dynamic) plain = 0
+    if (!direct_shell_segment(i) && !(child && (verb ~ /^(export|readonly)$/ ||
+        (_ov_shell[_ov_depth] == "bash" && verb ~ /^(declare|typeset)$/)))) plain = 0
+    if (write_negated || write_array_dynamic) plain = 0
     for (; declaration && arg <= count; arg++) {
         word = cmdword_static(words[arg])
         if (words[arg] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) {
@@ -13621,6 +13685,7 @@ function record_write_assignments(text, control_prefixed,   words, count, first,
     if (!hdc) return
     _pv_start = last + 1; _pv_end = hdc; _pv_chain = cur_chain; _pv_n = 0
     _pv_quoted = (write_hd_word ~ /["\047\\]/)
+    _pv_shell = verb
     # The parent expands an unquoted body before starting the command.
     if (_pv_quoted) {
         for (k = 1; k < first; k++)
@@ -13668,6 +13733,8 @@ function _asg_ov_restore(   depth, k, name) {
 function _asg_ov_install(   k, name, word) {
     _ov_end[++_ov_depth] = _pv_end
     _ov_quoted[_ov_depth] = _pv_quoted
+    _ov_shell[_ov_depth] = _pv_shell
+    _ov_entry_chain[_ov_depth] = _pv_chain
     for (k = 1; k <= _pv_n; k++) {
         name = _pv_aw[k]; sub(/\+?=.*/, "", name)
         save_heredoc_binding(name)
@@ -13677,7 +13744,7 @@ function _asg_ov_install(   k, name, word) {
     }
     _pv_start = _pv_n = 0
 }
-function _asg_prepass(   i, s, kind, fh, pending_header, base, q0, real, pd, k, m, f, lead, closedf, capture, words) {
+function _asg_prepass(   i, s, kind, fh, pending_header, base, q0, real, pd, k, m, f, lead, closedf, clause, keyword, hd_depth, hd_end, hd_owner, capture, words) {
     split("", seg_self); split("", seg_of)
     split("", seg_inq); split("", seg_selfsub); split("", seg_open)
     split("", _asg_oa); split("", _asg_ob); split("", _asg_am); split("", _asg_ls)
@@ -13718,6 +13785,7 @@ function _asg_prepass(   i, s, kind, fh, pending_header, base, q0, real, pd, k, 
                 f = (_ASG_FTOP > 0) ? _asg_fstk[_ASG_FTOP] : 0
                 if (f > 0 && (_asg_fkind[f] == kind || (kind == "brace" && (_asg_fkind[f] == "func" || _asg_fkind[f] == "coproc")))) {
                     _asg_fclose[f] = i
+                    if (f in clause) _asg_clause_end[clause[f]] = i
                     if (closedf == 0) closedf = f      # the innermost of several: the walk climbs from there
                     _ASG_FTOP--
                 }
@@ -13728,7 +13796,17 @@ function _asg_prepass(   i, s, kind, fh, pending_header, base, q0, real, pd, k, 
             # top of it; constructs opened further into the segment follow
             # below. Words that merely precede a command are skipped.
             for (;;) {
-                while (match(s, /^(time|!|then|else|do|elif)[ \t]+/)) s = substr(s, RLENGTH + 1)
+                while (match(s, /^(time|!|then|else|do|elif)([ \t]+|$)/)) {
+                    keyword = substr(s, 1, RLENGTH)
+                    s = substr(s, RLENGTH + 1)
+                    sub(/[ \t]+$/, "", keyword)
+                    f = _asg_fstk[_ASG_FTOP]
+                    if ((keyword ~ /^(then|elif|else)$/ && _asg_fkind[f] == "if") ||
+                        (keyword == "do" && _asg_fkind[f] == "loop")) {
+                        if (f in clause) _asg_clause_end[clause[f]] = i
+                        clause[f] = i
+                    }
+                }
                 if (s ~ /^\$\(/ || (s ~ /^\(/ && s !~ /^\(\(/)) {
                     _asg_frame(i, "sub", base + lead)
                     seg_open[i] = 1
@@ -13784,26 +13862,37 @@ function _asg_prepass(   i, s, kind, fh, pending_header, base, q0, real, pd, k, 
         if (seg_self[i] == "") seg_of[i] = (closedf > 0) ? closedf : ((_ASG_FTOP > 0) ? _asg_fstk[_ASG_FTOP] : 0)
     }
     # An eval capture runs its body in the current shell (#16890). Other
-    # here-documents supply input. A function name or declaration in that
-    # input cannot establish a direct call in the shell that supplied it.
+    # here-documents supply input. Record the innermost delimiter so a
+    # declaration can be matched to the child actually reading that line.
     for (i = 1; i <= n; i++) {
+        if (hd_depth && i == hd_end[hd_depth]) {
+            if (hd_owner[hd_depth]) _asg_hd_delimiter[i] = 1
+            hd_depth--
+            if (i in _asg_hd_delimiter) continue
+        }
+        if (hd_depth) {
+            if (!hd_owner[hd_depth]) _asg_hdeval[i] = 1
+            else _asg_hdinput[i] = hd_owner[hd_depth]
+        }
         s = segs[i]
         if (!index(s, "<<") || _asg_data(i) || seg_inq[i]) continue
-        capture = s ~ /^[ \t]*eval[ \t]+"?\$\(/
+        capture = !hd_depth && s ~ /^[ \t]*eval[ \t]+"?\$\(/
         if (capture) {
             write_redirect_end = i
             write_option_words(substr(wsegs[i], index(s, "<<")), words)
         } else {
             write_option_words(write_rejoin_redirects(wsegs[i], i), words)
         }
-        if (write_hd_count != 1) continue
-        m = _asg_hd_close(write_redirect_end, write_hd_word, write_hd_strip, n, capture)
-        if (m == 0) continue
-        for (k = write_redirect_end + 1; k < m; k++) {
-            if (capture) _asg_hdeval[k] = 1
-            else _asg_hdinput[k] = 1
+        if (!write_hd_count) continue
+        m = write_hd_count == 1 ? _asg_hd_close(write_redirect_end, write_hd_word, write_hd_strip, hd_depth ? hd_end[hd_depth] - 1 : n, capture) : 0
+        if (!m) {
+            # Inside an input whose nested extent is unclear, later lines
+            # cannot establish an assignment in the enclosing child.
+            if (hd_depth && hd_owner[hd_depth]) hd_owner[hd_depth] = -1
+            continue
         }
-        i = m
+        hd_end[++hd_depth] = m
+        hd_owner[hd_depth] = capture ? 0 : m
     }
 }
 function direct_shell_segment(i) {
@@ -14381,8 +14470,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             if (deferred_count && i > deferred_end) finish_assignments()
-            join_write_assignments(i)
-            heredoc_delimiter = 0
+            heredoc_delimiter = (i in _asg_hd_delimiter)
             while (_ov_depth && i >= _ov_end[_ov_depth]) {
                 heredoc_delimiter = 1
                 _asg_ov_restore()
@@ -14451,6 +14539,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     command_start_byte = origlen - length(seg) + 1
                     if (case_body > command_start_byte) command_start_byte = case_body
                     simple_start = command_start_byte + track_write_control(substr(segs[i], command_start_byte))
+                    # A brace may immediately follow then, else or do. Open
+                    # that group at the command position already identified.
+                    if (seg ~ /^(then|else|do)[ \t]+\{([ \t]|$)/ && simple_start > command_start_byte)
+                        seg = substr(segs[i], simple_start)
                 }
                 if (contseg[i] || testseg[i]) break
                 fn_header = write_function_header(seg)
@@ -14527,7 +14619,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 }
             }
             if (!sudo_stripped && !redir_entry[i - 1] &&
-                (!_ov_depth || _ov_quoted[_ov_depth]) &&
+                (!_ov_depth || (_ov_quoted[_ov_depth] && _asg_hdinput[i] == _ov_end[_ov_depth])) &&
                 ((!_asg_data(i) && !seg_inq[i]) || (i in _asg_hdeval)) &&
                 (assign_text ~ /^([A-Za-z_][A-Za-z0-9_]*\+?=|(export|readonly|declare|typeset|local)[ \t]|[0-9]*[<>]|&>|\{[A-Za-z_][A-Za-z0-9_]*\}[<>])/ ||
                  index(assign_text, "<<")))
