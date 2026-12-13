@@ -2882,6 +2882,40 @@ assert_allow "write-confinement (#16962): a diagnostic preserves a literal workt
     'shopt -s cdable_vars; echo ready; pushd src && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): dirs -c leaves no saved directory for a later pop" \
     "pushd -n \"$WT_REPO_LINKED\"; dirs -c; popd; mkdir -p ." "$WT_LINKED_DIR"
+
+# Bash searches CDPATH before the local directory, even with cdable_vars off.
+assert_allow_env "write-confinement (#16995): a wrapped push finds the linked worktree through inherited CDPATH" \
+    "CDPATH=$WT_LINKED_DIR" 'command pushd "src" && mkdir -p .' "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): an assigned CDPATH also applies to an expanded relative operand" \
+    "CDPATH=\"$WT_LINKED_DIR\"; dir=src; builtin pushd \"\$dir\" && mkdir -p ." "$WT_REPO_LINKED"
+mkdir -p "$WT_LINKED_DIR/defaults"
+assert_allow "write-confinement (#16995): an exported search path selects its first matching entry before the local directory" \
+    'export CDPATH=missing:.loom/worktrees/issue-1; echo CDPATH; builtin pushd defaults && mkdir -p .' "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16995): an empty first CDPATH entry selects the local directory" \
+    'CDPATH=:.loom/worktrees/issue-1; command pushd defaults && mkdir -p .' \
+    "write to '$_P16962_MAIN_RE/defaults' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_allow_env "write-confinement (#16995): an explicit dot component uses the incoming directory" \
+    "CDPATH=$WT_REPO_LINKED" 'command pushd ./src && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a dynamic CDPATH leaves the selected directory unknown" \
+    'CDPATH="$unresolved"; command pushd src && mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
+
+assert_allow "write-confinement (#16995): pop uses the replacement for its saved directory" \
+    "pushd -n \"$WT_REPO_LINKED\"; DIRSTACK[1]=\"$WT_LINKED_DIR\"; popd; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): the current PWD can replace a saved directory" \
+    "pushd -n \"$WT_REPO_LINKED\"; DIRSTACK[1]=\"\$PWD\"; popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): replacing a deeper entry preserves the entries above it" \
+    "pushd -n \"$WT_REPO_LINKED\"; pushd -n \"$WT_LINKED_DIR/src\"; DIRSTACK[2]=\"$WT_LINKED_DIR\"; popd && popd && mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): replacing an entry in a subshell preserves the parent entry" \
+    "pushd -n \"$WT_LINKED_DIR\"; (DIRSTACK[1]=\"$WT_REPO_LINKED\"); popd && mkdir -p ." "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16995): a pop of an unresolved replacement has an unknown destination" \
+    'pushd -n src; DIRSTACK[1]="$unresolved"; popd && mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
+
+assert_allow_env "write-confinement (#16995): a quoted HOME round trip restores the worktree" \
+    "HOME=$HOME_FIXTURE_OUTSIDE" 'pushd "$HOME" && popd && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a single quoted directory after -- preserves the return directory" \
+    'command pushd -- "$directory" && popd && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a failed unknown push may leave the original entry on the stack" \
+    'pushd -n src; command pushd -- "$directory" && pwd; popd && mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): a failed push leaves the fallback in the worktree" \
     "command pushd \"$_P16962_MAIN/missing-16962\" || mkdir -p ." "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): successive failed pushes retain the incoming worktree" \

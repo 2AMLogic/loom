@@ -13820,6 +13820,7 @@ function restore_write_state(entry) {
     write_lastpipe = entry_lastpipe[entry]
     write_monitor = entry_monitor[entry]
     write_cdable_vars = entry_cdable_vars[entry]
+    write_cdpath = entry_cdpath[entry]
     function_top = entry_functions[entry]
 }
 function merge_write_directory(entry) {
@@ -13833,6 +13834,7 @@ function merge_write_state(entry) {
     if (write_lastpipe != entry_lastpipe[entry]) write_lastpipe = -1
     if (write_monitor != entry_monitor[entry]) write_monitor = -1
     if (write_cdable_vars != entry_cdable_vars[entry]) write_cdable_vars = -1
+    if (write_cdpath != entry_cdpath[entry]) write_cdpath = UNK
 }
 function write_pipeline_mode(entry) {
     if (entry_lastpipe[entry] == 0 || entry_monitor[entry] == 1) return 0
@@ -14167,6 +14169,7 @@ function record_write_command(word, text,   verb, changed, cdable_change, value,
         return ""
     }
     if (verb == "pushd" || verb == "popd") {
+        pd_last_segment = k
         if ((control_condition[control_depth] && !stack_condition_succeeds(k)) || write_case_body[i] > segment_start + stripped + 1) {
             conditional_stack_end = k
             conditional_stack_entry = glued ? glued : i
@@ -14248,7 +14251,9 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
             function_moves_directory[definition] = !function_subshell[definition] &&
                 (cwd_change != entry_cwd_change[entry] || curcwd != entry_cwd[entry])
         }
-        join_write_options(write_list_scope(sw_depth, 0))
+        scope = write_list_scope(sw_depth, 0)
+        join_write_options(scope)
+        join_unproven_push(scope)
         if (group_kind[sw_depth] == "(" || fn != "") restore_write_state(entry)
         if (fn != "" && (!write_function_binding(fn) || !binding_locked))
             record_function_binding("define", fn, definition)
@@ -14285,9 +14290,19 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
         else restore_write_state(entry)
     }
     follow_stack_failure(k, scope, op, prev)
+    if (op != "&&") join_unproven_push(scope)
     command_start[scope] = k + 1
     if (op ~ /^(;|&|\n)$/) list_start[scope] = k + 1
     previous_op[scope] = op
+}
+# A push to an unknown destination can fail before saving the incoming cwd.
+# Inside its && list the push succeeded. At the next list boundary, join
+# the skipped path, including when a successful pop already restored it.
+function join_unproven_push(scope,   entry) {
+    entry = unproven_push[scope]
+    if (entry > 0) merge_write_directory(entry)
+    else if (entry < 0) { curcwd = UNK; pd_poisoned = 1 }
+    delete unproven_push[scope]
 }
 # Follow the failure of a directory-stack builtin into its || list. Keep
 # its successful state alongside the input so the two paths can rejoin.
@@ -14738,17 +14753,28 @@ function write_quoted_scalar(word) {
     return word ~ /^"([^"$\\`]|\$([A-Za-z_][A-Za-z0-9_]*|[0-9]|\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+)\}))*"$/
 }
 # Bash scans options and signed indexes up to the first directory or --.
-# Keep the original directory word for the same path resolver used by cd.
-function pushd_form(words, arg, count,   value, raw, endopts, extra) {
+# Store the directory operand after expansion. A stack-only push saves it
+# as supplied, while a push that changes cwd also performs directory lookup.
+function pushd_form(words, arg, count,   value, raw, path, endopts, extra) {
     pd_arg = pd_index = ""
     pd_nocd = 0
     if (write_dup_uncertain) return "other"
     for (; arg <= count; arg++) {
+        path = expand_cd_arg(words[arg], home)
         value = cmdword_static(words[arg])
         if (CMDW_UNKNOWN) {
             raw = strip_cd_quoting(words[arg])
-            value = strip_cd_quoting(write_cd_arg(words[arg]))
+            path = write_pushd_word(words[arg])
+            value = strip_cd_quoting(path)
             if (value == raw) {
+                # -- or a literal path prefix rules out an option or index.
+                # Its value may be unknown while a successful push still
+                # saves the incoming cwd for popd.
+                if ((endopts || words[arg] ~ /^"(\.\/|\/)/) && arg == count &&
+                    pd_index == "" && write_quoted_scalar(words[arg])) {
+                    pd_arg = UNK
+                    return "path"
+                }
                 # Let the shared cwd check prove an unresolved scratch
                 # root, as it does for cd. Only carry a single quoted word.
                 if (arg == count && !pd_nocd && pd_index == "" &&
@@ -14767,7 +14793,7 @@ function pushd_form(words, arg, count,   value, raw, endopts, extra) {
     }
     if (pd_index != "") return pd_index ~ /^\+\+?0+$/ ? "none" : "rotate"
     if (arg > count) return pd_nocd ? "none" : "swap"
-    pd_arg = words[arg]
+    pd_arg = path
     if (pd_nocd) {
         if (value == "-") pd_arg = UNK   # entering a saved dash consults OLDPWD
         return "path"
@@ -14796,25 +14822,85 @@ function write_cd_variable_root(path) {
     gsub(/[$\{\}]/, "", path)
     return path
 }
-# With cdable_vars, Bash tries the literal directory before the scalar
-# binding. Apply this lookup only to a static name and a known starting path.
-function write_pushd_arg(word,   name, cwd, literal, status, bound) {
-    if (pd_nocd || !write_cdable_vars) return write_cd_arg(word)
-    name = cmdword_static(word)
-    if (CMDW_UNKNOWN || name !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return write_cd_arg(word)
-    # Earlier commands can create a literal candidate or rebind the name
-    # before Bash performs its lookup.
-    if (write_cdable_search_uncertain) return UNK
-    if (ENVIRON["CDPATH"] != "" || (("CDPATH" in varmap) && varmap["CDPATH"] != "")) return UNK
+function write_pushd_word(word,   path) {
+    if (!write_cdable_search_uncertain && !("HOME" in varmap) && home ~ /^\// &&
+        word ~ /^"\$(HOME|\{HOME\})(\/[[:alnum:]_. /-]*)?"$/) {
+        path = substr(word, 2, length(word) - 2)
+        sub(/^\$\{HOME\}/, "$HOME", path)
+        path = expand_cd_arg(path, home)
+        return directory_status(path) == 0 ? path : UNK
+    }
+    return write_cd_arg(word)
+}
+# Read a literal CDPATH binding for this command. An ordinary builtin gets
+# a temporary prefix. Standalone and exported assignments persist.
+function command_cdpath(text,   words, count, arg, value, assigned, scope, verb) {
+    if (!index(text, "CDPATH") || text !~ /(^|[^[:alnum:]_])CDPATH([^[:alnum:]_]|$)/) return write_cdpath
+    count = write_option_words(text, words)
+    arg = words[1] == "export" ? 2 : 1
+    for (; arg <= count && words[arg] ~ /^[A-Za-z_][A-Za-z0-9_]*=/; arg++) {
+        if (words[arg] !~ /^CDPATH=/) continue
+        value = cmdword_static(substr(words[arg], 8))
+        if (CMDW_UNKNOWN || value ~ /~/ || write_cdable_search_uncertain) value = UNK
+        assigned = 1
+    }
+    verb = cmdword_static(words[arg])
+    if (!assigned) {
+        # The variable name in a literal diagnostic or directory operand
+        # is data. Other commands may change its binding.
+        if (arg > count && text !~ /[$`]/) return write_cdpath
+        if (verb ~ /^(echo|:|pwd|true|false|dirs|cd|pushd|popd|command|builtin)$/ &&
+            text !~ /[$`]/ && !write_function_binding(verb) && !binding_uncertain &&
+            (verb !~ /^(command|builtin)$/ || words[arg + 1] ~ /^(pushd|popd|cd)$/)) return write_cdpath
+        return write_cdpath = UNK
+    }
+    if (arg <= count && verb ~ /^(cd|pushd|popd|command|builtin)$/) return value
+    scope = write_list_scope(sw_depth, 0)
+    if (arg <= count || control_depth || write_case_list[i] || write_options_redirected ||
+        previous_op[scope] ~ /^(&&|\|\|)$/) value = UNK
+    return write_cdpath = value
+}
+# Only pass literal absolute paths to the filesystem probe. In particular,
+# never interpolate shell syntax or apply physical traversal to a logical ..
+# component. An unrepresentable candidate leaves the lookup unknown.
+function directory_path_literal(path) {
+    return path ~ /^\// && path !~ /[\047"\\$`[:cntrl:]]/ && path !~ /\/\.\.(\/|$)/
+}
+function directory_status(path,   literal) {
+    if (!directory_path_literal(path)) return -1
+    literal = SQ path SQ
+    return system("/bin/test -d " literal " && /bin/test -x " literal)
+}
+# Bash tries CDPATH entries in order, then the local path, then cdable_vars.
+# Empty search entries are the current directory. Absolute operands and
+# initial . or .. components skip the search.
+function write_directory_lookup(path,   name, cwd, entries, count, j, base, candidate, status, bound) {
+    if (path == UNK || (command_search_path == "" && !write_cdable_vars)) return path
+    name = cmdword_static(path)
+    if (CMDW_UNKNOWN) return UNK
+    if (name ~ /^(\/|\.\.?($|\/))/) return path
     cwd = strip_cd_quoting(curcwd)
-    if (cwd !~ /^\// || cwd ~ /[\047"\\$`[:cntrl:]]/ || cwd ~ /\/\.\.(\/|$)/) return UNK
-    # Bash prefers an existing, searchable directory over the variable.
-    # This check snapshots the filesystem at scan time. The only process
-    # input is a single-quoted absolute path with no quote or expansion.
-    literal = SQ cwd "/" name SQ
-    status = system("/bin/test -d " literal " && /bin/test -x " literal)
-    if (!status) return word
-    if (status != 1 || write_cdable_vars < 0) return UNK
+    if (command_search_path != "") {
+        if (command_search_path == UNK || write_cdable_search_uncertain || name == "") return UNK
+        count = split(command_search_path, entries, ":")
+        for (j = 1; j <= count; j++) {
+            if (j > 64) return UNK  # bound filesystem probes per search
+            base = entries[j]
+            if (base !~ /^\//) {
+                if (!directory_path_literal(cwd)) return UNK
+                base = base == "" ? cwd : cwd "/" base
+            }
+            candidate = base "/" name
+            status = directory_status(candidate)
+            if (!status) return candidate
+            if (status != 1) return UNK
+        }
+    }
+    if (command_search_path == "" && name !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return path
+    if (write_cdable_search_uncertain || !directory_path_literal(cwd)) return UNK
+    status = directory_status(cwd "/" name)
+    if (!status) return path
+    if (status != 1 || write_cdable_vars != 1 || name !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return UNK
     bound = resolve_var("$" name)
     if (bound == "" || bound ~ /^~/ || bound ~ /[\047"\\$`[:cntrl:]]/) return UNK
     return bound
@@ -14829,35 +14915,95 @@ function write_cd_destination(cwd, path,   plain) {
     return (cwd == "" || cwd == UNK || plain == "") ? cwd : cwd "/" path
 }
 # Entries are immutable so earlier group and pipeline snapshots stay valid.
-function save_write_directory(path) {
+function save_write_directory(path, replaced) {
     pd_saved[++pd_entries] = path
     pd_prev[pd_entries] = pd_top
+    pd_replaced[pd_entries] = replaced
     pd_top = pd_entries
 }
-function rotate_write_stack(   entry, depth, slot, paths, j, dest) {
+# DIRSTACK[0] is the cwd. Assigning an existing positive index replaces
+# that entry without moving the shell or growing the stack. Copy the prefix
+# above it so that snapshots taken before the assignment keep their entries.
+function replace_write_directory(word, conditional,   size, slot, entry, prefix, depth, value, rhs) {
+    stack_change = i
+    if (!match(word, /^DIRSTACK\[(0|[1-9][0-9]*)\]=/) || RLENGTH > 20) {
+        pd_poisoned = 1
+        return
+    }
+    size = RLENGTH
+    slot = substr(word, 10, size - 11) + 0
+    if (!slot || pd_poisoned) return
+    entry = pd_top
+    while (entry && ++depth < slot) { prefix[depth] = entry; entry = pd_prev[entry] }
+    if (!entry) return
+    rhs = substr(word, size + 1)
+    value = cmdword_static(rhs)
+    if (CMDW_UNKNOWN && rhs ~ /^"\$(PWD|\{PWD\})"$/ && !("PWD" in varmap) && !write_cdable_search_uncertain)
+        value = strip_cd_quoting(curcwd)
+    if (conditional || !directory_path_literal(value)) value = UNK
+    pd_top = pd_prev[entry]
+    save_write_directory(value, 1)
+    while (--depth) {
+        entry = prefix[depth]
+        save_write_directory(pd_saved[entry], pd_replaced[entry])
+    }
+}
+# Only a simple assignment can prove a replacement. Keep ordinary command
+# arguments inert and keep redirection targets in the regular scanner.
+function track_dirstack_assignment(text,   words, count, arg, word, declaration, conditional, seen) {
+    if (!index(text, "DIRSTACK")) return 0
+    count = write_option_words(text, words)
+    declaration = words[1] ~ /^(declare|typeset|local|readonly|export|unset)$/
+    arg = declaration ? 2 : 1
+    conditional = declaration || write_change_conditional("") || write_cdable_search_uncertain
+    for (; arg <= count; arg++) {
+        word = words[arg]
+        if (declaration && word ~ /^-/) continue
+        if (word ~ /^DIRSTACK\[/ && word ~ /\]\+?=/) {
+            seen = 1
+            replace_write_directory(word, conditional || arg < count)
+        } else if (declaration && index(word, "DIRSTACK")) {
+            pd_poisoned = 1
+            stack_change = i
+        } else if (word !~ /^[A-Za-z_][A-Za-z0-9_]*=/) break
+    }
+    return seen && arg > count && !declaration
+}
+function saved_write_destination(entry,   path) {
+    path = pd_saved[entry]
+    # An array assignment does not check whether its value names a directory.
+    if (pd_replaced[entry] && path != strip_cd_quoting(curcwd) &&
+        (write_cdable_search_uncertain || directory_status(path) != 0)) return UNK
+    return write_cd_destination(curcwd, write_directory_lookup(path))
+}
+function rotate_write_stack(   entry, depth, slot, entries, j, dest) {
     if (pd_poisoned) {
         if (!pd_nocd) pend_unknown = 1
         return
     }
     if (!pd_top) return
     if (pd_form == "swap") {
-        dest = pd_saved[pd_top]
+        dest = saved_write_destination(pd_top)
         pd_top = pd_prev[pd_top]
         save_write_directory(curcwd)
-        curcwd = write_cd_destination(curcwd, dest)
+        curcwd = dest
         return
     }
     # In dirs order, rotate the selected slot to zero. With -n Bash
     # rotates the saved entries but keeps the actual cwd at slot zero.
-    paths[0] = curcwd
-    for (entry = pd_top; entry; entry = pd_prev[entry]) paths[++depth] = pd_saved[entry]
+    for (entry = pd_top; entry; entry = pd_prev[entry]) entries[++depth] = entry
     slot = substr(pd_index, 2) + 0
     if (slot > depth) return
     if (substr(pd_index, 1, 1) == "-") slot = depth - slot
     if (!slot) return
+    if (!pd_nocd) dest = saved_write_destination(entries[slot])
     pd_top = 0
-    for (j = depth; j > 0; j--) save_write_directory(paths[(slot + j) % (depth + 1)])
-    if (!pd_nocd) curcwd = write_cd_destination(curcwd, paths[slot])
+    for (j = depth; j > 0; j--) {
+        entry = entries[(slot + j) % (depth + 1)]
+        if (entry) save_write_directory(pd_saved[entry], pd_replaced[entry])
+        else save_write_directory(curcwd)
+    }
+    if (!pd_nocd) curcwd = dest
 }
 # sw_is_intro(w) -- a word after which bash expects a command, so that a `(`
 # directly after it opens a subshell (#17077). `{` and `!` count only as whole
@@ -14995,6 +15141,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         # Bash exposes inherited option settings here when BASHOPTS is
         # exported. Explicit shopt commands are tracked separately.
         write_cdable_vars = index(":" ENVIRON["BASHOPTS"] ":", ":cdable_vars:") > 0
+        write_cdpath = ENVIRON["CDPATH"]
         cmd_seen = 0                                 # #16942 command word read in the cut command
         pd_poisoned = 0; pd_form = ""                # #16955 counted popd / its shape
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
@@ -15173,6 +15320,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             entry_lastpipe[i] = write_lastpipe
             entry_monitor[i] = write_monitor
             entry_cdable_vars[i] = write_cdable_vars
+            entry_cdpath[i] = write_cdpath
             entry_functions[i] = function_top
 
             # Strip group openers to reach the command word. Parentheses run
@@ -15235,6 +15383,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             note_function_command(seg)
             if (seg == "") continue
             if (seg ~ /\$\(|`/) write_cdable_search_uncertain = 1
+            command_search_path = command_cdpath(seg)
 
             # repo#600: classify the command position BEFORE the assignment
             # stripping below, on the quote-masked segment, with the shared
@@ -15352,8 +15501,11 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             }
 
             stack_builtin = ""
-            if (!contseg[i] && !testseg[i] && !sudo_stripped && (command_word != "" || declaration != ""))
-                stack_builtin = record_write_command(command_word, declaration)
+            if (!contseg[i] && !testseg[i] && !sudo_stripped) {
+                if (track_dirstack_assignment(substr(wsegs[i], simple_start))) pend_unknown = 0
+                else if (command_word != "" || declaration != "")
+                    stack_builtin = record_write_command(command_word, declaration)
+            }
             # Record possible mutations even if a pop sees an empty stack
             # at definition time. The caller supplies the stack at runtime.
             if (stack_builtin != "" && pd_form != "none") stack_change = i
@@ -15385,7 +15537,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 } else if (pd_poisoned) {
                     pend_unknown = 1
                 } else if (pd_top) {
-                    curcwd = write_cd_destination(curcwd, pd_saved[pd_top])
+                    curcwd = saved_write_destination(pd_top)
                     pd_top = pd_prev[pd_top]
                 }
                 continue
@@ -15418,11 +15570,21 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     cdtok = pd_arg
                 }
                 if (cdtok != "" && cdtok != "-") {
-                    cdarg = stack_builtin == "pushd" ? write_pushd_arg(cdtok) : write_cd_arg(cdtok)
+                    cdarg = stack_builtin == "pushd" ? cdtok : write_cd_arg(cdtok)
                     # -n stores the operand as supplied. A relative saved
                     # entry resolves against the cwd when a later pop uses it.
                     if (stack_builtin == "pushd" && pd_nocd) save_write_directory(cdarg)
-                    else curcwd = write_cd_destination(curcwd, cdarg)
+                    else {
+                        if (stack_builtin == "pushd") cdarg = write_directory_lookup(cdarg)
+                        if (stack_builtin == "pushd" && cdarg == UNK) {
+                            scope = write_list_scope(sw_depth, write_case_list[i])
+                            # The explicit || handler already follows failure.
+                            if (write_negated) pd_poisoned = 1
+                            else if (!stack_failure_entry[pd_last_segment])
+                                unproven_push[scope] = unproven_push[scope] ? -1 : (glued ? glued : i)
+                        }
+                        curcwd = write_cd_destination(curcwd, cdarg)
+                    }
                 }
                 continue
             }
