@@ -185,6 +185,13 @@ _resync_replay_agents_hooks() (
   (( N_FAILED == 0 ))
 )
 
+# Validate the complete document before jq normalizes the original bytes.
+# jq alone accepts streams and some malformed numbers.
+_resync_hooks_json_object() {
+  perl -MJSON::PP -0777 -e 'decode_json(scalar <STDIN>)' <"$1" || return 1
+  jq -cSe 'objects' "$1"
+}
+
 # _resync_agents_hooks_wiring <release-tree> <pr-head-checkout> <diff-base-commit> <status>
 # -- succeed only when .agents/hooks.json in the checkout is exactly what the
 # RELEASE's installer writes into the diff base's copy (#17377). Like
@@ -197,9 +204,12 @@ _resync_replay_agents_hooks() (
 # file matching the release's defaults/hooks/guard-agy-bridge.sh byte for byte,
 # and .agents/ and .agents/hooks.json must not be symlinks. Nothing from the
 # checkout is executed and every write lands under the scratch directory.
+# The head's JSON object and committed executable bit must match the replay.
 # Any read, parse, write or provenance failure makes the diff dirty.
 _resync_agents_hooks_wiring() {
   local rel root base st rel_bridge head head_bridge scratch rc=1
+  local base_dir base_entry base_mode head_entry head_json replay_json
+  local replay_executable replay_mode=100644
   rel="$(cd "${1:-}" 2>/dev/null && pwd)" && root="$(cd "${2:-}" 2>/dev/null && pwd)" || return 1
   base="${3:-}"; st="${4:-}"
   [[ "$base" =~ ^[0-9a-f]{40,64}$ ]] || return 1             # a full commit id, never an option or a ref
@@ -217,11 +227,15 @@ _resync_agents_hooks_wiring() {
   if (
     cd "$scratch" && mkdir -p .agents .loom/hooks || exit 1
     cp "$rel_bridge" .loom/hooks/guard-agy-bridge.sh || exit 1
-    jq -e 'type == "object"' "$head" >/dev/null 2>&1 || exit 1
+    head_json="$(_resync_hooks_json_object "$head" 2>/dev/null)" || exit 1
+    head_entry="$(git -C "$root" ls-tree HEAD -- .agents/hooks.json)" || exit 1
+    case "$head_entry" in '100644 blob '*|'100755 blob '*) ;; *) exit 1 ;; esac
+    base_dir="$(git -C "$root" ls-tree "$base" -- .agents)" || exit 1
+    case "$base_dir" in ''|'040000 tree '*) ;; *) exit 1 ;; esac
+    base_entry="$(git -C "$root" ls-tree "$base" -- .agents/hooks.json)" || exit 1
     if [[ "$st" == added ]]; then
       local entry ignore_file git_dir ignore_rc=0
-      entry="$(git -C "$root" ls-tree "$base" -- .agents/hooks.json)" || exit 1
-      [[ -z "$entry" ]] || exit 1
+      [[ -z "$base_entry" ]] || exit 1
       # Restore the base's ignore files without checking out the tree. Git
       # does not follow symlinked .gitignore files.
       for ignore_file in .gitignore .agents/.gitignore; do
@@ -237,13 +251,20 @@ _resync_agents_hooks_wiring() {
       git --git-dir="$git_dir" --work-tree="$scratch" check-ignore -q --no-index -- .agents/hooks.json || ignore_rc=$?
       [[ "$ignore_rc" -eq 1 ]] || exit 1
     else
-      git -C "$root" show "$base:.agents/hooks.json" >.agents/hooks.json 2>/dev/null || exit 1
-      jq -e 'type == "object"' .agents/hooks.json >/dev/null 2>&1 || exit 1
+      case "$base_entry" in '100644 blob '*|'100755 blob '*) ;; *) exit 1 ;; esac
+      git -C "$root" cat-file blob "$base:.agents/hooks.json" >.agents/hooks.json || exit 1
+      _resync_hooks_json_object .agents/hooks.json >/dev/null 2>&1 || exit 1
+      base_mode="${base_entry%% *}"
+      chmod "${base_mode#100}" .agents/hooks.json || exit 1
     fi
     export HOME="$scratch" TMPDIR="$scratch"
     _resync_replay_agents_hooks "$rel" "$scratch" 0 >/dev/null 2>&1 || exit 1
-    [[ -f .agents/hooks.json ]] || exit 1
-    [[ "$(jq -cS . .agents/hooks.json)" == "$(jq -cS . "$head")" ]]
+    [[ -f .agents/hooks.json && ! -L .agents/hooks.json ]] || exit 1
+    replay_json="$(_resync_hooks_json_object .agents/hooks.json 2>/dev/null)" || exit 1
+    # Git records the owner's execute bit. Read permissions on noexec mounts too.
+    replay_executable="$(find .agents/hooks.json -perm -0100 -print)" || exit 1
+    [[ -z "$replay_executable" ]] || replay_mode=100755
+    [[ "$replay_json" == "$head_json" && "$replay_mode" == "${head_entry%% *}" ]]
   ); then rc=0; fi
   rm -rf "$scratch"
   return "$rc"
@@ -503,12 +524,16 @@ top-level `loom-guards` bundle and preserves every sibling key and value.
 `ensure_agents_hooks_json` in a scratch directory, requires the head's
 `.loom/hooks/guard-agy-bridge.sh` to be a regular, non-symlink file matching the
 release bridge byte for byte, rejects symlinked registration paths, and requires
-the resulting JSON to equal the head's file (key order ignored, array order
-kept). A match reads `MANAGED` and needs no hand-read. Anything else — an edited
-command or extra guard entry, a changed or removed sibling key, invalid or
-unreadable JSON, an addition ignored at `DIFF_BASE`, a missing or unreadable
-`DIFF_BASE`, a missing or mismatched bridge, or a removed registration — reads
-`OFF_SURFACE` and blocks. A pin in any spelling `is_ignored()` honours
+the base (when present), head and replay output to each contain a single JSON
+object. Perl's core `JSON::PP` parser validates each document before jq
+normalizes it. The replay must match the head's JSON (ignoring key order and
+preserving array order) and its committed executable bit. The installer creates
+a non-executable registration and preserves the existing mode on update.
+A match reads `MANAGED` and needs no hand-read. An edited command or extra
+guard entry, a changed or removed sibling key, failed JSON validation, a mode
+mismatch, an addition ignored at `DIFF_BASE`, a missing or unreadable `DIFF_BASE`,
+a missing or mismatched bridge, or a removed registration reads `OFF_SURFACE`
+and blocks. A pin in any spelling `is_ignored()` honours
 (including `./.loom/.agents/hooks.json`) keeps the file `REPO_OWNED` and blocks.
 Release provenance and the installer dry-run still apply.
 

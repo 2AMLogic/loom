@@ -487,6 +487,19 @@ else
     AFTER="$(git -C "$AH_ADD" status --short; find "$AH_ADD" -path "$AH_ADD/.git" -prune -o -type f -exec cksum {} + | sort)"
     assert_eq "$BEFORE" "$AFTER" "agents/hooks.json proof leaves the PR head checkout untouched"
 
+    # Change only the committed mode, leaving the working tree mode alone.
+    AH_EXEC="$WORKDIR/ah-executable"
+    cp -a "$AH_ADD" "$AH_EXEC"
+    AH_EXEC_BASE="$(git -C "$AH_EXEC" rev-parse HEAD)"
+    git -C "$AH_EXEC" update-index --chmod=+x -- .agents/hooks.json
+    git -C "$AH_EXEC" commit -qm "mark registration executable"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_EXEC" "$AH_ADD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "first-time registration committed executable -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "first-time registration committed executable -> dirty"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_EXEC" "$AH_EXEC_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "mode-only change to an existing registration -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "mode-only change to an existing registration -> dirty"
+
     # The same addition is installer output only when the diff base allows it.
     AH_IGNORE="$WORKDIR/ah-add-ignored"
     mkdir -p "$AH_IGNORE/.agents" "$AH_IGNORE/.loom/hooks"
@@ -526,6 +539,7 @@ else
     git -C "$AH_MOD" init -q -b main
     cat > "$AH_MOD/.agents/hooks.json" <<'JSON'
 {
+  "count": 1,
   "repo-skills-handoff": {
     "Stop": [
       { "type": "command", "command": "./repo-handoff.sh" }
@@ -545,6 +559,21 @@ JSON
     OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_MOD" "$AH_MOD_BASE")"
     assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "merge preserving sibling bundle -> MANAGED"
     assert_eq clean "$(last "$OUT")" "merge preserving sibling bundle as sole diff row -> clean"
+
+    # An installer update preserves the executable bit if it was set at base.
+    AH_EXEC_MOD="$WORKDIR/ah-mod-executable"
+    cp -a "$AH_MOD" "$AH_EXEC_MOD"
+    git -C "$AH_MOD" show "$AH_MOD_BASE:.agents/hooks.json" > "$AH_EXEC_MOD/.agents/hooks.json"
+    chmod 0755 "$AH_EXEC_MOD/.agents/hooks.json"
+    git -C "$AH_EXEC_MOD" add --chmod=+x -- .agents/hooks.json
+    git -C "$AH_EXEC_MOD" commit -qm "executable base registration"
+    AH_EXEC_MOD_BASE="$(git -C "$AH_EXEC_MOD" rev-parse HEAD)"
+    _resync_replay_agents_hooks "$REL_AH" "$AH_EXEC_MOD" 0 >/dev/null
+    git -C "$AH_EXEC_MOD" add -- .agents/hooks.json
+    git -C "$AH_EXEC_MOD" commit -qm "update executable registration"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_EXEC_MOD" "$AH_EXEC_MOD_BASE")"
+    assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "installer update preserving executable mode -> MANAGED"
+    assert_eq clean "$(last "$OUT")" "installer update preserving executable mode -> clean"
 
     # Key order is not a difference
     rm -rf "$WORKDIR/ah-mod-keys"; cp -a "$AH_MOD" "$WORKDIR/ah-mod-keys"
@@ -606,6 +635,31 @@ JSON
     OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-badjson" "$AH_MOD_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "invalid JSON at head -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "invalid JSON at head -> dirty"
+
+    # A registration is exactly one JSON object, including when each object
+    # in a stream is individually valid.
+    printf '{"first":1}\n{"second":2}\n' > "$WORKDIR/ah-documents.json"
+    AH_PARSE_RC=0
+    _resync_hooks_json_object "$WORKDIR/ah-documents.json" >/dev/null 2>&1 || AH_PARSE_RC=$?
+    assert_eq 1 "$AH_PARSE_RC" "stream of JSON objects fails document validation"
+
+    # Reject malformed values before normalization, on either side of the diff.
+    AH_LEADING_ZERO="$WORKDIR/ah-leading-zero"
+    cp -a "$AH_MOD" "$AH_LEADING_ZERO"
+    sed 's/"count": 1,/"count": 01,/' "$AH_MOD/.agents/hooks.json" > "$AH_LEADING_ZERO/.agents/hooks.json"
+    git -C "$AH_LEADING_ZERO" add -- .agents/hooks.json
+    git -C "$AH_LEADING_ZERO" commit -qm "malformed numeric sibling"
+    AH_INVALID_BASE="$(git -C "$AH_LEADING_ZERO" rev-parse HEAD)"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_LEADING_ZERO" "$AH_MOD_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "leading zero at head -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "leading zero at head -> dirty"
+
+    cp "$AH_MOD/.agents/hooks.json" "$AH_LEADING_ZERO/.agents/hooks.json"
+    git -C "$AH_LEADING_ZERO" add -- .agents/hooks.json
+    git -C "$AH_LEADING_ZERO" commit -qm "correct malformed numeric sibling"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_LEADING_ZERO" "$AH_INVALID_BASE")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "leading zero at base -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "leading zero at base -> dirty"
 
     rm -rf "$WORKDIR/ah-array"; cp -a "$AH_MOD" "$WORKDIR/ah-array"
     printf '[]\n' > "$WORKDIR/ah-array/.agents/hooks.json"
