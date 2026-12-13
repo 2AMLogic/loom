@@ -4549,7 +4549,49 @@ assert_allow_env "write-confinement (#16995): an explicit ./ operand bypasses CD
     'CDPATH=lookup' 'command pushd ./src; mkdir -p .' "$WT_LINKED_DIR"
 assert_allow_env "write-confinement (#16995): an absolute variable operand bypasses CDPATH" \
     'CDPATH=lookup' "dir=\"$WT_LINKED_DIR/src\"; command pushd \$dir; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow_env "write-confinement (#16995): an empty assignment clears inherited CDPATH" \
+    'CDPATH=lookup' 'CDPATH=""; command pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): unset clears inherited CDPATH" \
+    'CDPATH=lookup' 'builtin unset -v -- "CDPATH"; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): printing CDPATH leaves it alone" \
+    'printf "%s\n" CDPATH; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#16995): unsetting a function leaves CDPATH intact" \
+    'CDPATH=lookup' 'unset -f CDPATH; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#16995): clearing CDPATH in a subshell leaves it intact in the caller" \
+    'CDPATH=lookup' '(unset CDPATH); pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#16995): a skipped assignment cannot clear CDPATH" \
+    'CDPATH=lookup' 'false && CDPATH=; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#16995): unset cannot clear a readonly CDPATH" \
+    'CDPATH=lookup' 'readonly CDPATH; unset CDPATH; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): a temporary empty CDPATH applies to pushd" \
+    'CDPATH=lookup' 'CDPATH= builtin pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): a redirect preserves the temporary CDPATH assignment" \
+    'CDPATH=lookup' 'CDPATH= 2>&1 builtin pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a prefix to a POSIX special builtin can persist" \
+    'set -o posix; CDPATH=lookup :; pushd src; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#16995): a temporary CDPATH does not survive its command" \
+    'CDPATH=lookup' 'CDPATH= true; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): printf -v can change CDPATH" \
+    'printf -v CDPATH %s lookup; pushd src; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): popd restores the worktree after a successful search" \
+    'CDPATH=lookup' 'command pushd src && builtin popd && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): the directory found by a search remains uncertain before popd" \
+    'CDPATH=lookup; pushd src && mkdir -p . && popd' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a pop on the failure path has no proven saved entry" \
+    'CDPATH=lookup; pushd src || popd; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a search and its skipped pop can leave different directories" \
+    'CDPATH=lookup; pushd src && false && popd; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 
+assert_allow_env "write-confinement (#16995): a bare tilde uses the assigned HOME" \
+    "HOME=$WT_REPO_LINKED" "HOME=\"$WT_LINKED_DIR\"; command pushd ~ && mkdir -p ." "$WT_REPO_LINKED"
+assert_allow_env "write-confinement (#16995): a tilde prefix uses the assigned HOME with spaces" \
+    "HOME=$WT_REPO_LINKED" "HOME=\"$HOME_FIXTURE_OUTSIDE/with spaces\"; builtin pushd ~/src && mkdir -p ." "$WT_REPO_LINKED"
+assert_allow_env "write-confinement (#16995): a temporary HOME applies after tilde expansion" \
+    "HOME=$WT_LINKED_DIR" "HOME=\"$WT_REPO_LINKED\" command pushd ~ && mkdir -p ." "$WT_REPO_LINKED"
+assert_allow_env "write-confinement (#16995): assigning HOME in a subshell leaves the caller binding intact" \
+    "HOME=$WT_LINKED_DIR" "(HOME=\"$WT_REPO_LINKED\"); pushd ~ && mkdir -p ." "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16995): a tilde with unknown HOME leaves the cwd uncertain" \
+    'HOME="$dir"; pushd ~; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 assert_allow_env "write-confinement (#16995): pushd \$HOME and popd restore the worktree" \
     "HOME=$HOME_FIXTURE_OUTSIDE" 'pushd $HOME && popd && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow_env "write-confinement (#16995): wrapped pushd with quoted HOME and popd restore the worktree" \

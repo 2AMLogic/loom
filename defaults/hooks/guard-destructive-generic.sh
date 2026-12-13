@@ -13807,6 +13807,24 @@ function write_list_scope(depth, arm,   scope, entry, clause) {
     }
     return scope
 }
+function save_write_paths(entry,   name) {
+    for (name in write_path_value) {
+        entry_path_value[entry, name] = write_path_value[name]
+        entry_path_attrs[entry, name] = write_path_attrs[name]
+    }
+}
+function restore_write_paths(entry,   name) {
+    for (name in write_path_value) {
+        write_path_value[name] = entry_path_value[entry, name]
+        write_path_attrs[name] = entry_path_attrs[entry, name]
+    }
+}
+function merge_write_paths(entry,   name) {
+    for (name in write_path_value) {
+        if (write_path_value[name] != entry_path_value[entry, name]) write_path_value[name] = UNK
+        if (entry_path_attrs[entry, name]) write_path_attrs[name] = 1
+    }
+}
 function restore_write_state(entry) {
     curcwd = entry_cwd[entry]
     pd_top = entry_top[entry]
@@ -13816,6 +13834,7 @@ function restore_write_state(entry) {
     write_lastpipe = entry_lastpipe[entry]
     write_monitor = entry_monitor[entry]
     function_top = entry_functions[entry]
+    restore_write_paths(entry)
 }
 function merge_write_directory(entry) {
     if (curcwd != entry_cwd[entry]) curcwd = UNK
@@ -13827,6 +13846,7 @@ function merge_write_state(entry) {
     merge_write_directory(entry)
     if (write_lastpipe != entry_lastpipe[entry]) write_lastpipe = -1
     if (write_monitor != entry_monitor[entry]) write_monitor = -1
+    merge_write_paths(entry)
 }
 function write_pipeline_mode(entry) {
     if (entry_lastpipe[entry] == 0 || entry_monitor[entry] == 1) return 0
@@ -13906,7 +13926,7 @@ function command_preserves_options(verb) {
 }
 # Bash resolves the dispatch name at the call site. A function may shadow an
 # external program or a builtin, including the command/builtin wrapper itself.
-function note_function_command(text,   id, syntax, words, count, arg, dispatch, verb) {
+function note_function_command(text,   id, syntax, words, count, arg, dispatch, verb, option) {
     if (group_function[sw_depth] == "" || text ~ /^([ \t]*|}[ \t]*)$/) return
     id = group_id[sw_depth]
     if (group_opaque[id]) return
@@ -13923,6 +13943,10 @@ function note_function_command(text,   id, syntax, words, count, arg, dispatch, 
     if (!command_preserves_options(verb)) group_opaque[id] = 1
     else if (!index(group_commands[id], " " dispatch " "))
         group_commands[id] = group_commands[id] " " dispatch " "
+    if (verb == "printf") {
+        option = cmdword_static(words[(arg ? arg : 1) + 1])
+        if (option == "-v" || CMDW_UNKNOWN) group_changes_path[id] = 1
+    }
 }
 function function_commands_known(id,   words, count, k) {
     if (function_subshell[id]) return 1
@@ -13965,7 +13989,7 @@ function join_control_stack(depth,   entry) {
 }
 # Each clause starts a fresh list. Return the number of bytes before its
 # simple command so all command readers skip exactly the same shell syntax.
-function track_write_control(text,   word, size) {
+function track_write_control(text,   word, size, variable) {
     size = length(text)
     sub(/^[ \t]+/, "", text)
     while (1) {
@@ -13990,7 +14014,13 @@ function track_write_control(text,   word, size) {
             control_condition[control_depth] = word ~ /^(if|while|until|elif)$/ ? word : ""
             if (control_depth) control_start[control_depth] = i
         }
-        if (word == "for" || word == "select") return size - length(text)
+        if (word == "for" || word == "select") {
+            variable = substr(text, length(word) + 1)
+            sub(/^[ \t]+/, "", variable)
+            sub(/[ \t].*$/, "", variable)
+            if (variable in write_path_value) set_write_path(variable, UNK, 1)
+            return size - length(text)
+        }
         text = substr(text, length(word) + 1)
         sub(/^[ \t]+/, "", text)
     }
@@ -14040,6 +14070,123 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
     }
     return count
 }
+# Rejoin redirects cut by qsplit so their operands remain part of the
+# same simple command. Publish the final segment for list-boundary checks.
+function write_join_redirects(text,   k) {
+    for (k = i; qsplit_nops == n - 1 && qsplit_redir[k] &&
+        !contseg[k + 1] && !testseg[k] && gsegs[k] ~ /[<>]$/; k++)
+        text = text qsplit_op[k] wsegs[k + 1]
+    write_command_last = k
+    return text
+}
+# The current shell owns these bindings. A possible attribute change (for
+# example readonly or nameref) prevents proving a later write to the name.
+function set_write_path(name, value, conditional) {
+    if (write_path_attrs[name] || (conditional && value != write_path_value[name])) value = UNK
+    write_path_value[name] = value
+}
+function forget_write_paths(   name) {
+    for (name in write_path_value) {
+        write_path_value[name] = UNK
+        write_path_attrs[name] = 1
+    }
+}
+function write_path_may_skip(   depth, scope) {
+    if (control_depth || write_case_list[i] || write_negated) return 1
+    for (depth = 0; depth <= sw_depth; depth++) {
+        scope = write_list_scope(depth, 0)
+        if (previous_op[scope] ~ /^(&&|\|\||\|)$/) return 1
+    }
+    return 0
+}
+# Only an absolute HOME and an empty CDPATH establish a lookup destination.
+function write_path_assignment(word,   name, rhs) {
+    path_assignment_value = UNK
+    if (word !~ /^(HOME|CDPATH)(=|\+=|\[)/) return ""
+    name = word
+    sub(/[=+\[].*$/, "", name)
+    if (substr(word, length(name) + 1, 1) != "=") return name
+    rhs = substr(word, length(name) + 2)
+    if (rhs ~ /^~/) return name
+    rhs = cmdword_static(rhs)
+    if (!CMDW_UNKNOWN && (name == "HOME" ? rhs ~ /^\// : rhs == "")) path_assignment_value = rhs
+    return name
+}
+# Prefix assignments affect only this invocation, and operand expansion
+# (including tilde) sees the incoming shell rather than those assignments.
+function track_write_path_assignments(text,   words, count, arg, first, name, conditional, verb, special) {
+    if (qsplit_redir[i]) text = write_join_redirects(text)
+    # An expansion can assign without a separate assignment word.
+    if (text ~ /\$\{(HOME|CDPATH):?=/ ||
+        (text ~ /\(\(/ && text ~ /(^|[^[:alnum:]_])(HOME|CDPATH)([^[:alnum:]_]|$)/))
+        forget_write_paths()
+    pushd_cdpath = write_path_value["CDPATH"]
+    if (text !~ /(^|[ \t])(HOME|CDPATH)(=|\+=|\[)/) return
+    count = write_option_words(text, words)
+    first = 1
+    while (first <= count && words[first] ~ /^[A-Za-z_][A-Za-z0-9_]*(=|\+=|\[)/) first++
+    conditional = write_path_may_skip() || write_options_redirected || redir_entry[i - 1]
+    verb = cmdword_static(words[first])
+    # In POSIX mode an assignment can survive a special builtin.
+    special = verb ~ /^(:|\.|break|continue|eval|exec|exit|export|readonly|return|set|shift|trap|unset)$/
+    for (arg = 1; arg < first; arg++) {
+        name = write_path_assignment(words[arg])
+        if (name == "") continue
+        if (first > count || special) {
+            if (words[arg] ~ /^[A-Za-z_][A-Za-z0-9_]*\[/) write_path_attrs[name] = 1
+            set_write_path(name, path_assignment_value, conditional || special)
+        }
+        if (name == "CDPATH") pushd_cdpath = write_path_attrs[name] ? UNK : path_assignment_value
+    }
+}
+# Dispatch through the same quote-aware command and operand parser as pushd.
+# Ordinary arguments, including output mentioning a variable, have no effect.
+function write_path_builtin(verb) {
+    return verb ~ /^(unset|export|readonly|declare|typeset|local|printf|read|readarray|mapfile|getopts|let)$/
+}
+function track_write_path_builtin(verb, words, count, arg, conditional,   word, name, attrs, clear, options, value, nameref) {
+    if (verb == "printf") {
+        word = cmdword_static(words[arg++])
+        if (word != "-v") return
+        count = arg
+    }
+    options = 1
+    clear = verb == "unset"
+    attrs = verb ~ /^(readonly|declare|typeset|local)$/
+    for (; arg <= count; arg++) {
+        word = cmdword_static(words[arg])
+        if (options && word == "--") { options = 0; continue }
+        if (options && word ~ /^-[A-Za-z]+$/) {
+            if ((clear && word ~ /f/) || ((attrs || verb == "export") && word ~ /[fp]/)) return
+            if (clear && word !~ /^-v+$/) clear = 0
+            if (attrs && word ~ /n/) nameref = 1
+            continue
+        }
+        options = 0
+        if (nameref && word ~ /=(HOME|CDPATH)($|\[)/) {
+            name = word
+            sub(/^[^=]*=/, "", name)
+            sub(/\[.*$/, "", name)
+            write_path_attrs[name] = 1
+            set_write_path(name, UNK, conditional)
+        }
+        name = write_path_assignment(words[arg])
+        if (name == "" && match(word, /^(HOME|CDPATH)($|\[|=)/)) {
+            name = word
+            sub(/[\[=].*$/, "", name)
+            path_assignment_value = UNK
+        }
+        if (name == "") {
+            if (CMDW_UNKNOWN) forget_write_paths()
+            continue
+        }
+        if (verb == "export" && word == name) continue
+        if (attrs) write_path_attrs[name] = 1
+        value = verb == "export" ? path_assignment_value : UNK
+        if (clear && word == name && name == "CDPATH") value = ""
+        set_write_path(name, value, conditional)
+    }
+}
 # A prefix of ordinary literal assignments proves the value without running
 # another command or changing field splitting. Inline assignments take
 # effect after the command operands have already been expanded.
@@ -14070,12 +14217,11 @@ function pushd_variable_path(word,   quoted, value, operand) {
     if (!quoted && word !~ /^(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})(\/[[:alnum:]_.\/-]*)?$/) return ""
     if (!pushd_literal_assignment_prefix()) return ""
     value = resolve_var_q(word)
-    if (!("HOME" in varmap) && home ~ /^\//) {
-        operand = quoted ? substr(word, 2, length(word) - 2) : word
-        if (operand ~ /^\$(HOME|\{HOME\})(\/|$)/) {
-            sub(/^\$\{HOME\}/, "$HOME", operand)
-            value = expand_cd_arg(operand, home)
-        }
+    operand = quoted ? substr(word, 2, length(word) - 2) : word
+    if (operand ~ /^\$(HOME|\{HOME\})(\/|$)/) {
+        if (write_path_value["HOME"] !~ /^\//) return ""
+        sub(/^\$\{HOME\}/, "$HOME", operand)
+        value = expand_cd_arg(operand, write_path_value["HOME"])
     }
     if (value !~ /^[[:alnum:]_.\/]/ || value ~ /["\047\\$`~[:cntrl:]]/) return ""
     return quoted || value ~ /^[[:alnum:]_.\/-]+$/ ? value : ""
@@ -14099,8 +14245,15 @@ function pushd_form(words, arg, count,   word, value, path, nocd, rotation, endo
             if (value ~ /^[-+][0-9]+$/) { rotation = value; continue }
             if (value ~ /^[-+]./) return nocd ? "stack-unknown" : "other"
         }
-        pd_arg = nocd ? path : expand_cd_arg(path, home)
-        pd_absolute = (pd_arg == path ? value : pd_arg) ~ /^\//
+        if (word ~ /^~/) {
+            if (word !~ /^~(\/|$)/ || write_path_value["HOME"] !~ /^\//)
+                return nocd ? "stack-unknown" : "other"
+            value = write_path_value["HOME"] substr(value, 2)
+            if (value ~ /["\047\\$`~[:cntrl:]]/) return nocd ? "stack-unknown" : "other"
+            path = DQ value DQ
+        }
+        pd_arg = path
+        pd_absolute = value ~ /^\//
         break
     }
     if (rotation != "") {
@@ -14113,11 +14266,9 @@ function pushd_form(words, arg, count,   word, value, path, nocd, rotation, endo
     # A dash operand can consult OLDPWD or be interpreted by cd itself.
     if (value ~ /^-/) return "other"
     if (arg == count) {
-        # Bash searches CDPATH unless the path is absolute or starts with
-        # a . or .. component. A possible search leaves the destination unknown.
-        if (!pd_absolute && value !~ /^(\.|\.\.)(\/|$)/ &&
-            (pushd_cdpath_uncertain || binding_uncertain)) return "other"
-        return "cd"
+        if (pd_absolute || value ~ /^(\.|\.\.)(\/|$)/) return "cd"
+        if (binding_uncertain) return "other"
+        return pushd_cdpath == "" ? "cd" : "search"
     }
     # An extra argument after a directory makes cd reject the push. An
     # unquoted expansion can disappear entirely, leaving a valid push.
@@ -14133,17 +14284,15 @@ function pushd_form(words, arg, count,   word, value, path, nocd, rotation, endo
 function record_write_command(word, text,   verb, changed, value, depth, scope, conditional, words, count, arg, binding, k, known, moves) {
     if (text == "") {
         verb = cmdword_static(word)
-        if (verb !~ /^(pushd|popd|shopt|set|unset|readonly|declare|typeset|eval|source|\.|builtin|command)$/ &&
+        if (CMDW_UNKNOWN) forget_write_paths()
+        if (verb !~ /^(pushd|popd|shopt|set|eval|source|\.|builtin|command|alias|enable|trap)$/ &&
+            !write_path_builtin(verb) &&
             word !~ /[<>]/ && !write_function_binding(verb)) return ""
         text = substr(wseg, write_command_offset)
     }
 
-    # Rejoin splits inside redirects so option and name operands stay in
-    # the same simple command.
-    for (k = i; qsplit_nops == n - 1 && qsplit_redir[k] &&
-        !contseg[k + 1] && !testseg[k] && gsegs[k] ~ /[<>]$/; k++)
-        text = text qsplit_op[k] wsegs[k + 1]
-    count = write_option_words(text, words)
+    count = write_option_words(write_join_redirects(text), words)
+    k = write_command_last
     if (!count) return ""
     arg = 2
     verb = cmdword_static(words[1])
@@ -14155,6 +14304,7 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
             # invalidate saved directories. Scope both effects to this list.
             pend_unknown = pd_poisoned = 1
             cwd_change = stack_change = i
+            forget_write_paths()
             return ""
         }
         if (arg > count) return ""
@@ -14166,6 +14316,7 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
             write_lastpipe = write_monitor = -1
             record_function_binding("opaque")
         }
+        if (!function_subshell[binding] && (!known || group_changes_path[binding])) forget_write_paths()
         moves = function_moves_directory[binding] || verb ~ /^(cd|pushd|popd)$/
         if (moves) {
             pend_unknown = 1
@@ -14184,13 +14335,25 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
         pd_form = verb == "pushd" ? pushd_form(words, arg, count) : popd_form(words, arg, count)
         if (pd_form == "none") return ""
         if (write_dup_uncertain) pd_form = "other"
+        if (pd_form == "search") {
+            scope = write_list_scope(sw_depth, write_case_list[i])
+            # Only a positive && continuation proves that the push saved
+            # its incoming directory. The search destination itself is unknown.
+            if (qsplit_nops != n - 1 || qsplit_op[k] != "&&" || control_depth ||
+                write_case_list[i] || write_negated || previous_op[scope] == "||") pd_form = "other"
+            else search_and_list[scope] = 1
+        }
         if ((control_condition[control_depth] && !stack_condition_succeeds(k)) || write_case_body[i] > segment_start + stripped + 1) {
             conditional_stack_end = k
             conditional_stack_entry = glued ? glued : i
         }
         return verb
     }
-    if (verb == "eval" || verb == "source" || verb == ".") record_function_binding("opaque")
+    if (verb ~ /^(eval|source|\.)$/) record_function_binding("opaque")
+    if (verb ~ /^(eval|source|\.|alias|enable|trap)$/) forget_write_paths()
+    if (write_path_builtin(verb))
+        track_write_path_builtin(verb, words, count, arg,
+            write_path_may_skip() || write_options_redirected || write_command_prefixed || glued)
     changed = pipeline_option_change(verb, words, count, arg)
     if (!changed && verb !~ /^(unset|readonly|declare|typeset)$/) return ""
     conditional = control_depth || write_case_list[i] || write_options_redirected ||
@@ -14239,6 +14402,14 @@ function write_group_closers(s,   count, words, k, word, balance, before) {
         if (sw_pending > before) redir_after[count - k] = entry_cwd[group_start[sw_depth - sw_pending + 1]]
     }
 }
+# A later command in the && list may fail before the directory is restored.
+# Outside that success path only an explicit directory change can recover it.
+function join_write_search(scope) {
+    if (!search_and_list[scope]) return
+    curcwd = UNK
+    pd_poisoned = 1
+    delete search_and_list[scope]
+}
 # Finish the previous segment here so early continues in the write scan
 # cannot skip a boundary. Close groups before consuming the separator that
 # follows them in the enclosing list.
@@ -14255,7 +14426,9 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
             function_moves_directory[definition] = !function_subshell[definition] &&
                 (cwd_change != entry_cwd_change[entry] || curcwd != entry_cwd[entry])
         }
-        join_write_options(write_list_scope(sw_depth, 0))
+        scope = write_list_scope(sw_depth, 0)
+        join_write_options(scope)
+        join_write_search(scope)
         if (group_kind[sw_depth] == "(" || fn != "") restore_write_state(entry)
         if (fn != "" && (!write_function_binding(fn) || !binding_locked))
             record_function_binding("define", fn, definition)
@@ -14291,6 +14464,8 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
         if (op != "|" && options_at_entry < 0) merge_write_state(entry)
         else restore_write_state(entry)
     }
+    if (op == "&") delete search_and_list[scope]
+    else if (op ~ /^(;|\n|\|\|)$/) join_write_search(scope)
     command_start[scope] = k + 1
     if (op ~ /^(;|&|\n)$/) list_start[scope] = k + 1
     previous_op[scope] = op
@@ -14828,8 +15003,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         write_monitor = int(initial_options / 2)
         cmd_seen = 0                                 # #16942 command word read in the cut command
         pd_poisoned = 0; pd_form = ""                # #16955 counted popd / its shape
-        pushd_cdpath_uncertain = ENVIRON["CDPATH"] != ""
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
+        write_path_value["HOME"] = home
+        write_path_value["CDPATH"] = ENVIRON["CDPATH"] == "" ? "" : UNK
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
@@ -14943,10 +15119,12 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     while (hd_lcp < hd_cur_depth && hd_lcp < hd_tn && hd_cur_id[hd_lcp + 1] == hd_tid[hd_lcp + 1]) hd_lcp++
                     while (hd_cur_depth > hd_lcp) {
                         if (hd_cur_kind[hd_cur_depth] == "c") {
+                            restore_write_paths("heredoc" hd_cur_depth)
                             split("", varmap)
                             for (hd_j = 1; hd_j <= hd_vm_cnt[hd_cur_depth]; hd_j++)
                                 varmap[hd_vm_key[hd_cur_depth, hd_j]] = hd_vm_val[hd_cur_depth, hd_j]
                         } else {
+                            merge_write_paths("heredoc" hd_cur_depth)
                             split("", hd_tmp)
                             for (hd_j = 1; hd_j <= hd_vm_cnt[hd_cur_depth]; hd_j++) {
                                 hd_k = hd_vm_key[hd_cur_depth, hd_j]
@@ -14964,6 +15142,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                         hd_cur_depth++
                         hd_cur_id[hd_cur_depth] = hd_tid[hd_cur_depth]
                         hd_cur_kind[hd_cur_depth] = hd_tkind[hd_cur_depth]
+                        save_write_paths("heredoc" hd_cur_depth)
                         hd_vm_cnt[hd_cur_depth] = 0
                         for (hd_k in varmap) {
                             hd_vm_cnt[hd_cur_depth]++
@@ -14975,14 +15154,6 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 }
             }
             seg = segs[i]
-            # A mention can be an assignment, a builtin operand, or a
-            # temporary environment prefix. Without evaluating shell code,
-            # keep directory search uncertain from that segment onward.
-            if (!pushd_cdpath_uncertain) {
-                path_settings = seg
-                gsub(/[\042\047\\]/, "", path_settings)
-                pushd_cdpath_uncertain = path_settings ~ /(^|[^[:alnum:]_])CDPATH([^[:alnum:]_]|$)/
-            }
             inline_function = function_header_here = 0
             origlen = length(seg)
             segment_start = segment_end
@@ -15015,6 +15186,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             entry_lastpipe[i] = write_lastpipe
             entry_monitor[i] = write_monitor
             entry_functions[i] = function_top
+            save_write_paths(i)
 
             # Strip group openers to reach the command word. Parentheses run
             # in a child shell; braces share the current directory stack.
@@ -15075,6 +15247,13 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             }
             note_function_command(seg)
             if (seg == "") continue
+            if (redir_entry[i - 1]) pushd_cdpath = command_cdpath[redir_entry[i - 1]]
+            else {
+                pushd_cdpath = write_path_value["CDPATH"]
+                if (!contseg[i] && !testseg[i] && !sudo_stripped)
+                    track_write_path_assignments(substr(segs[i], simple_start))
+                command_cdpath[i] = pushd_cdpath
+            }
 
             # repo#600: classify the command position BEFORE the assignment
             # stripping below, on the quote-masked segment, with the shared
@@ -15233,7 +15412,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     continue
                 }
                 pd_saved[i] = curcwd
-                if (pd_absolute) curcwd = pd_arg
+                if (pd_form == "search") curcwd = UNK
+                else if (pd_absolute) curcwd = pd_arg
                 else if (curcwd != "" && curcwd != UNK) curcwd = curcwd "/" pd_arg
                 continue
             }
