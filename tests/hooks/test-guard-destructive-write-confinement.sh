@@ -5333,6 +5333,9 @@ END" "$WT_LINKED_DIR"
 for _launch17007 in \
     'OUT=src bash -eu' \
     'OUT=src bash -s -- job' \
+    'OUT=src sh -eu' \
+    'OUT=src command bash -eu' \
+    'OUT=src bash --noprofile --norc -s' \
     'set -a; OUT=src; set +a; bash' \
     'set -o allexport; OUT=src; set +o allexport; bash' \
     'test -d src && set -a && OUT=src && bash' \
@@ -5343,6 +5346,12 @@ for _launch17007 in \
 $_write16923
 END" "$WT_LINKED_DIR"
 done
+# A function local shadows a caller name whose readonly or transform attribute
+# can change the stored value; the resolver must not claim the literal.
+assert_deny_reason_matches "write-confinement (#17007): a local over a readonly caller name stays unresolved" \
+    "readonly OUT=green; f() { local OUT=src; $_write16923; }" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): a local over an uppercase-attribute caller name stays unresolved" \
+    "declare -u OUT; f() { local OUT=src; $_write16923; }" "$_unresolved16923" "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#17007): a conditional export can be skipped before a later launch" \
     "OUT=src; test -d src && export OUT; bash <<'END'
 $_write16923

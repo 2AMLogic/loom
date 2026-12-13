@@ -14644,6 +14644,10 @@ function write_binding_word(word, declares_local,   name) {
     if (!enclosing_function[sw_depth]) return word
     name = word
     sub(/\+?=.*/, "", name)
+    if (declares_local &&
+        (scoped_attribute(name, cur_chain, scoped_readonly, 1) ||
+         scoped_attribute(name, cur_chain, scoped_transform, 1)))
+        return write_var_key(name) "=" AMBIG
     name = write_var_key(name)
     if (!declares_local && scoped_binding_key(name, cur_chain) == "") return ""
     return write_var_key(word)
@@ -14977,13 +14981,16 @@ function record_write_assignments(text, control_prefixed,   words, count, first,
 function write_heredoc_reader(words, first, count,   shell, k, word, enable, stdin, option) {
     launch_allexport = 0
     shell = cmdword_static(words[first])
+    # `command` runs the shell itself, with the same environment.
+    if (shell == "command" && first < count) { first++; shell = cmdword_static(words[first]) }
     if (shell !~ /^(bash|sh|zsh|dash|ksh)$/ || write_function_binding(shell) || binding_uncertain) return ""
-    if (shell != "bash")
+    if (shell !~ /^(bash|sh|dash)$/)
         return (first == count || (first + 1 == count && words[count] == "-s")) ? shell : ""
     for (k = first + 1; k <= count; k++) {
         word = cmdword_static(words[k])
         if (CMDW_UNKNOWN) return ""
         if (word == "--") { k++; break }
+        if (shell == "bash" && word ~ /^--(noprofile|norc|posix)$/) continue
         if (word !~ /^[-+]/) break
         if (word !~ /^[-+][aefhnosuvxBCEHPT]+$/) return ""
         enable = substr(word, 1, 1) == "-"
