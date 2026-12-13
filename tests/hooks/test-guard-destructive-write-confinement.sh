@@ -4659,6 +4659,45 @@ assert_deny_reason_matches "write-confinement (#16995): a double-quoted assignin
 assert_deny_reason_matches "write-confinement (#16995): a live arithmetic expansion can set CDPATH" \
     'printf "%s" "$((CDPATH=1))"; pushd src; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 
+# The same directory binding survives queries and stack operations. Commands
+# that can change its value or attributes must be tracked independently.
+assert_allow "write-confinement (#16995): a quoted directory can be reused after a stack round trip" \
+    'dir=src; pushd "$dir" && popd && pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): pwd preserves a quoted directory binding" \
+    'dir=src; pwd; command pushd "${dir}" && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a printf destination invalidates the directory binding" \
+    'dir=src; printf -v dir %s other; pushd "$dir" && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): writing a different scalar preserves the directory binding" \
+    'dir=src; printf -v label %s other; pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): an assignment recovers a directory after printf changed it" \
+    'dir=other; printf -v dir %s value; dir=src; pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a quoted scalar declaration supplies a directory" \
+    'declare -x dir=src; declare -r dir; pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a skipped assignment cannot establish the directory" \
+    'false && dir=src; pushd "$dir" && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): declare -r preserves the current HOME" \
+    "HOME=$WT_LINKED_DIR/src" 'declare -r HOME; pushd "$HOME" && popd && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): declare -x clears the inherited directory search path" \
+    'CDPATH=lookup' 'declare -x CDPATH=; pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): changing the export attribute permits later scalar assignment" \
+    'CDPATH=lookup' 'typeset -x CDPATH; CDPATH=; pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#16995): a combined readonly and export declaration prevents clearing CDPATH" \
+    'CDPATH=lookup' 'declare -rx CDPATH; CDPATH=; pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#16995): a declaration query cannot clear an inherited search path" \
+    'CDPATH=lookup' 'declare -p CDPATH=; pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a literal CDPATH is also readable as a quoted directory" \
+    "CDPATH=\"$WT_LINKED_DIR/src\"; pwd; pushd \"\$CDPATH\" && mkdir -p ." "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a named descriptor allocated by a query changes the scalar" \
+    'dir=src; trap -p EXIT {dir}</dev/null; pushd "$dir" && mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): listing an EXIT trap preserves the current HOME" \
+    "HOME=$WT_LINKED_DIR/src" 'trap -p EXIT; pushd "$HOME" && popd && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): listing aliases preserves the current HOME" \
+    "HOME=$WT_LINKED_DIR/src" 'builtin alias -p; pushd "$HOME" && popd && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): a scalar assignment after a trap query establishes HOME" \
+    "HOME=$WT_LINKED_DIR" "command trap -p EXIT; HOME=\"$WT_LINKED_DIR/src\"; pushd ~ && mkdir -p ." "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#16995): alias -p with a definition still changes shell state" \
+    "HOME=$WT_LINKED_DIR" 'alias -p sample=pwd; pushd ~ && mkdir -p .' "$WT_LINKED_DIR"
+
 assert_allow "write-confinement (#16995): a stack-only push saves the expanded absolute directory by value" \
     "dir=\"$WT_LINKED_DIR/src\"; pushd -n \"\$dir\"; dir=\"$WT_REPO_LINKED\"; popd; mkdir -p ." "$WT_REPO_LINKED"
 

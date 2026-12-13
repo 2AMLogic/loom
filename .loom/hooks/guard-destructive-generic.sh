@@ -3533,7 +3533,8 @@ function cmd_is_prefix(b) {
 # and parse_force_ops() both do this per-segment, in their own main loops.
 # =============================================================================
 _VARRESOLVE_AWK='
-function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
+function resolve_var(tok) { return resolve_scalar(tok, varmap) }
+function resolve_scalar(tok, bindings,   vname, rest, vv, dpos, prefix, varpart) {
     if (substr(tok, 1, 1) == "$") {
         if (match(tok, /^\$\{[A-Za-z_][A-Za-z0-9_]*\}/)) {
             vname = substr(tok, RSTART + 2, RLENGTH - 3)
@@ -3545,8 +3546,8 @@ function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
             # `$(...)`, `${VAR:-x}`, `$1`, … — not a bare variable reference.
             return tok
         }
-        if (!(vname in varmap)) return tok
-        vv = varmap[vname]
+        if (!(vname in bindings)) return tok
+        vv = bindings[vname]
         # A value that itself still starts with an unresolved "$" (chained
         # assignment this single-pass resolver does not follow) stays
         # unresolved rather than being guessed.
@@ -3595,8 +3596,8 @@ function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
         # variable reference. Leave unresolved (fail closed).
         return tok
     }
-    if (!(vname in varmap)) return tok
-    vv = varmap[vname]
+    if (!(vname in bindings)) return tok
+    vv = bindings[vname]
     if (vv == "" || substr(vv, 1, 1) == "$") return tok
     # `rest` is returned verbatim (unchanged substring of the original
     # token). If it still contains a SECOND, distinct `$NAME` reference (the
@@ -13979,8 +13980,8 @@ function function_commands_known(id,   words, count, k) {
 # Return the command word after builtin/command wrappers. Zero means a
 # word depends on runtime state. Lookup modes and invalid options both run
 # no command, so they return an index past the end of the words.
-function wrapped_verb_index(words, wrapper, count,   arg, value, endopts) {
-    for (arg = 2; arg <= count; arg++) {
+function wrapped_verb_index(words, wrapper, count, first,   arg, value, endopts) {
+    for (arg = first ? first : 2; arg <= count; arg++) {
         if (cmdword_quoted_path(words[arg])) return arg
         value = cmdword_static(words[arg])
         if (CMDW_UNKNOWN) return 0
@@ -14062,7 +14063,7 @@ function stack_condition_succeeds(last,   scope, j, nextseg) {
 # Split the simple command into words for the option and directory builtins.
 # A redirect and its operand can appear between any two words, even without spaces.
 # The target scan still handles those redirects in the original segment.
-function write_option_words(text, words,   chars, size, pos, start, end, count, op, raw) {
+function write_option_words(text, words, track_descriptors,   chars, size, pos, start, end, count, op, raw, name) {
     write_options_redirected = write_dup_uncertain = 0
     size = split(text, chars, "")
     pos = 1
@@ -14071,8 +14072,14 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
         if (pos > size || chars[pos] == ")") break
         # A bare {name} immediately before an operator is its descriptor.
         start = pos
-        if (chars[pos] == "{" && match(substr(text, pos), /^\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/))
+        if (chars[pos] == "{" && match(substr(text, pos), /^\{[A-Za-z_][A-Za-z0-9_]*\}[<>]/)) {
             start += RLENGTH - 1
+            if (track_descriptors) {
+                name = substr(text, pos + 1, start - pos - 2)
+                note_path_value_change(name)
+                if (group_function[sw_depth] != "") note_path_value_change(name, group_id[sw_depth])
+            }
+        }
         op = ""
         if (chars[start] ~ /[0-9<>&]/ && substr(text, start, 2) !~ /^[<>]\($/ &&
             match(substr(text, start), /^(&>>?|[0-9]*(<<<|<<-?|<>|<&|>&|>\||>>?|<))/))
@@ -14093,8 +14100,8 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
 }
 # Rejoin redirects cut by qsplit so their operands remain part of the
 # same simple command. Publish the final segment for list-boundary checks.
-function write_join_redirects(text,   k) {
-    for (k = i; qsplit_nops == n - 1 && qsplit_redir[k] &&
+function write_join_redirects(text, start,   k) {
+    for (k = start ? start : i; qsplit_nops == n - 1 && qsplit_redir[k] &&
         !contseg[k + 1] && !testseg[k] && gsegs[k] ~ /[<>]$/; k++)
         text = text qsplit_op[k] wsegs[k + 1]
     write_command_last = k
@@ -14106,8 +14113,9 @@ function set_write_path(name, value, conditional) {
     if (write_path_attrs[name] || (conditional && value != write_path_value[name])) value = UNK
     write_path_value[name] = value
 }
-function forget_write_paths(   name) {
+function forget_write_paths(ordinary_only,   name) {
     for (name in write_path_value) {
+        if (ordinary_only && (name == "HOME" || name == "CDPATH")) continue
         write_path_value[name] = UNK
         write_path_attrs[name] = 1
     }
@@ -14129,12 +14137,14 @@ function write_path_may_skip(   depth, scope) {
     }
     return 0
 }
-# Only an absolute HOME and an empty CDPATH establish a lookup destination.
+# HOME supplies a directory only when absolute. Keep other literal scalar
+# values, including CDPATH: its emptiness decides whether to search.
 function write_path_assignment(word, literal,   name, rhs) {
     path_assignment_value = UNK
-    if (word !~ /^(HOME|CDPATH)(=|\+=|\[)/) return ""
+    if (word !~ /^[A-Za-z_][A-Za-z0-9_]*(=|\+=|\[)/) return ""
     name = word
     sub(/[=+\[].*$/, "", name)
+    if (!(name in write_path_value)) return ""
     if (substr(word, length(name) + 1, 1) != "=") return name
     rhs = substr(word, length(name) + 2)
     if (!literal) {
@@ -14142,7 +14152,7 @@ function write_path_assignment(word, literal,   name, rhs) {
         rhs = cmdword_static(rhs)
         if (CMDW_UNKNOWN) return name
     }
-    if (name == "HOME" ? rhs ~ /^\// : rhs == "") path_assignment_value = rhs
+    if (name != "HOME" || rhs ~ /^\//) path_assignment_value = rhs
     return name
 }
 # Check the candidate word in its own quote context. An unrelated argument
@@ -14166,7 +14176,7 @@ function write_expansion_may_assign(text,   chars, size, pos, end, word, arithme
 }
 # Prefix assignments affect only this invocation, and operand expansion
 # (including tilde) sees the incoming shell rather than those assignments.
-function track_write_path_assignments(text,   words, count, arg, first, name, conditional, verb, special) {
+function track_write_path_assignments(text,   words, count, arg, first, name, conditional, verb, special, wrapped) {
     if (qsplit_redir[i]) text = write_join_redirects(text)
     # An expansion can assign without a separate assignment word.
     if (write_expansion_may_assign(text)) {
@@ -14174,14 +14184,20 @@ function track_write_path_assignments(text,   words, count, arg, first, name, co
         if (group_function[sw_depth] != "") note_path_value_change(UNK, group_id[sw_depth])
     }
     pushd_cdpath = write_path_value["CDPATH"]
-    if (text !~ /(^|[ \t])(HOME|CDPATH)(=|\+=|\[)/) return
-    count = write_option_words(text, words)
+    if (!index(text, "=") && !index(text, "[") && text !~ /\}[<>]/) return
+    count = write_option_words(text, words, 1)
+    pushd_cdpath = write_path_value["CDPATH"]
     first = 1
     while (first <= count && words[first] ~ /^[A-Za-z_][A-Za-z0-9_]*(=|\+=|\[)/) first++
     conditional = write_path_may_skip() || write_options_redirected || redir_entry[i - 1]
     verb = cmdword_static(words[first])
-    # In POSIX mode an assignment can survive a special builtin.
-    special = verb ~ /^(:|\.|break|continue|eval|exec|exit|export|readonly|return|set|shift|trap|unset)$/
+    if (verb == "builtin" || verb == "command") {
+        wrapped = wrapped_verb_index(words, verb, count, first + 1)
+        verb = wrapped && wrapped <= count ? cmdword_static(words[wrapped]) : ""
+    }
+    # A prefix can survive a special builtin in POSIX mode, or a declaration
+    # which exports or locks that temporary binding.
+    special = verb ~ /^(:|\.|break|continue|eval|exec|exit|export|readonly|declare|typeset|local|return|set|shift|trap|unset)$/
     for (arg = 1; arg < first; arg++) {
         name = write_path_assignment(words[arg])
         if (name == "") continue
@@ -14198,7 +14214,7 @@ function write_path_builtin(verb) {
     return verb ~ /^(unset|export|readonly|declare|typeset|local|printf|read|readarray|mapfile|getopts|let)$/
 }
 # Bash accepts both -v name and -vname. The last such option supplies the
-# destination. A runtime option or destination can name either tracked binding.
+# destination. A runtime option or destination can name any tracked binding.
 function printf_path_target(words, arg, count,   option, target, format) {
     for (; arg <= count; arg++) {
         option = cmdword_static(words[arg])
@@ -14220,39 +14236,74 @@ function printf_path_target(words, arg, count,   option, target, format) {
     }
     return (target in write_path_value) ? target : ""
 }
-function track_write_path_builtin(verb, words, count, arg, conditional,   word, name, attrs, clear, options, value, nameref, scalar, unknown) {
+# Query flags have different meanings across builtins: trap -p selects
+# display mode, while alias -p can still define aliases among its operands.
+function write_path_query(verb, words, arg, count,   value) {
+    if (verb == "trap") {
+        if (arg > count) return 1
+        value = cmdword_static(words[arg])
+        return !CMDW_UNKNOWN && value ~ /^-[lp]+$/
+    }
+    if (verb != "alias") return 0
+    for (; arg <= count; arg++) {
+        value = cmdword_static(words[arg])
+        if (CMDW_UNKNOWN || index(value, "=")) return 0
+    }
+    return 1
+}
+function track_write_path_builtin(verb, words, count, arg, conditional,   word, name, attrs, clear, options, value, nameref, scalar, typed, unknown, depth, indirect) {
     if (verb == "printf") {
         note_path_value_change(printf_path_target(words, arg, count))
         return
     }
     options = 1
     clear = verb == "unset"
-    attrs = verb ~ /^(readonly|declare|typeset|local)$/
-    scalar = verb == "export" || verb == "readonly"
+    typed = verb ~ /^(declare|typeset|local)$/
+    # A declaration in a function can introduce a new local binding.
+    scalar = verb == "export" || verb == "readonly" || (typed && verb != "local")
+    for (depth = sw_depth; typed && depth && scalar; depth--)
+        if (group_function[depth] != "") scalar = 0
+    attrs = verb == "readonly" || (typed && !scalar)
     for (; arg <= count; arg++) {
         word = cmdword_static(words[arg])
         unknown = CMDW_UNKNOWN
         if (options && word == "--") { options = 0; continue }
-        if (options && word ~ /^-./ && (scalar || word ~ /^-[A-Za-z]+$/)) {
-            # export and readonly accept -p with operands. The typed
-            # declarations use it to print existing bindings instead.
+        if (options && (word ~ /^-./ || (typed && word ~ /^\+./)) &&
+            (scalar || word ~ /^[-+][A-Za-z]+$/)) {
             if (verb == "export" && word !~ /^-[np]+$/) return
             if (verb == "readonly") {
                 if (word !~ /^-[aAp]+$/) return
-                if (word ~ /[aA]/) scalar = 0
-            } else if (attrs && word ~ /[fFp]/) return
+                if (word ~ /[aA]/) { scalar = 0; indirect = 1 }
+            }
+            if (typed) {
+                if (word ~ /[fFp]/) return
+                # Export, trace and global scope leave scalar values alone.
+                # Readonly also preserves the value, but fences later writes.
+                if (word ~ /^-.*r/) attrs = 1
+                if (word !~ /^-[grtx]+$/ && word !~ /^\+[tx]+$/) {
+                    scalar = 0
+                    attrs = 1
+                }
+                if (word ~ /^-.*[aAiI]/) indirect = 1
+                if (word ~ /^-.*n/) nameref = 1
+            }
             if (clear && word ~ /f/) return
             if (clear && word !~ /^-v+$/) clear = 0
-            if (attrs && word ~ /n/) nameref = 1
             continue
         }
         options = 0
-        if (nameref && word ~ /=(HOME|CDPATH)($|\[)/) {
+        # Arrays and integers can evaluate later assignments arithmetically.
+        # A nameref without a literal referent can alias any tracked name.
+        if (indirect && ordinary_paths) forget_write_paths(1)
+        if (nameref && (unknown || !index(word, "="))) forget_write_paths()
+        if (nameref && index(word, "=")) {
             name = word
             sub(/^[^=]*=/, "", name)
             sub(/\[.*$/, "", name)
-            write_path_attrs[name] = 1
-            set_write_path(name, UNK, conditional)
+            if (name in write_path_value) {
+                write_path_attrs[name] = 1
+                set_write_path(name, UNK, conditional)
+            }
         }
         name = unknown ? write_path_assignment(words[arg]) : write_path_assignment(word, 1)
         if (name == "" && (word in write_path_value)) {
@@ -14272,44 +14323,50 @@ function track_write_path_builtin(verb, words, count, arg, conditional,   word, 
         if (attrs) write_path_attrs[name] = 1
     }
 }
-# A prefix of ordinary literal assignments proves the value without running
-# another command or changing field splitting. Inline assignments take
-# effect after the command operands have already been expanded.
-function pushd_literal_assignment_prefix(   j, text, width, word, eq, name, rhs) {
-    if (write_inline_assignment || write_command_prefixed || qsplit_nops != n - 1) return 0
-    for (j = 1; j < i; j++) {
-        if (qsplit_op[j] !~ /^(;|&&|\n)$/) return 0
-        text = segs[j]
-        sub(/^[ \t]+/, "", text)
-        while ((width = match_assignword(text)) > 0) {
-            word = substr(text, 1, width)
-            sub(/[ \t]+$/, "", word)
-            eq = index(word, "=")
-            name = substr(word, 1, eq - 1)
-            if (name ~ /^(IFS|DIRSTACK|BASH_.*|EPOCH(REALTIME|SECONDS)|FUNCNAME|GROUPS|HISTCMD|LINENO|PIPESTATUS|RANDOM|SECONDS|SRANDOM)$/) return 0
-            rhs = substr(word, eq + 1)
-            if (rhs !~ /^([[:alnum:]_.\/:+-]*|"[^"\\$`~[:cntrl:]]*"|\047[^\047\\$`~[:cntrl:]]*\047)$/) return 0
-            text = substr(text, width + 1)
+# Register the simple parameters mentioned alongside stack builtins before
+# taking any scope snapshots. Ordinary names start unknown. Shell-maintained
+# bindings cannot be inferred from a literal assignment to their names.
+function init_pushd_paths(segments, count,   j, text, syntax, parts, size, k, name) {
+    for (j = 1; j <= count; j++) {
+        text = segments[j]
+        if (qsplit_redir[j]) {
+            text = write_join_redirects(text, j)
+            j = write_command_last
         }
-        if (text != "") return 0
+        if (!index(text, "$")) continue
+        syntax = text
+        gsub(/["\047\\]/, "", syntax)
+        if (!index(syntax, "pushd")) continue
+        ordinary_paths = 1
+        size = split(text, parts, /\$/)
+        for (k = 2; k <= size; k++) {
+            if (!match(parts[k], /^\{?[A-Za-z_][A-Za-z0-9_]*/)) continue
+            name = substr(parts[k], 1, RLENGTH)
+            sub(/^\{/, "", name)
+            if ((name in write_path_value) ||
+                name ~ /^(_|IFS|PWD|OLDPWD|DIRSTACK|BASH(_.*|PID|OPTS|VERSINFO)|SHELLOPTS|EPOCH(REALTIME|SECONDS)|E?UID|PPID|FUNCNAME|GROUPS|HISTCMD|LINENO|PIPESTATUS|RANDOM|SECONDS|SRANDOM)$/) continue
+            write_path_value[name] = UNK
+        }
     }
-    return 1
+    if (ordinary_paths) write_path_value["IFS"] = ("IFS" in ENVIRON) ? ENVIRON["IFS"] : " \t\n"
 }
-# Use a proven scalar value. Quoting fixes the argument count, while an
-# unquoted expansion must also be free of field separators and glob characters.
-function pushd_variable_path(word,   quoted, value, operand, home_operand) {
+# Compound expansions and array subscripts can assign indirectly. The
+# boundary scan ignores quoted data and ordinary grouping punctuation.
+function ordinary_path_syntax(text,   syntax) {
+    if (text !~ /[([{`]/) return 1
+    gsub(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/, "_", text)
+    syntax = cwd_boundary_text(text, "^\\$\\{", "[[:alpha:]_$]")
+    return syntax != "\n" && !index(syntax, "[")
+}
+# Only a simple scalar read can supply the directory. Quoting guarantees
+# one argument. An unquoted word additionally needs ordinary field splitting
+# and a value free of whitespace and glob characters.
+function pushd_variable_path(word,   quoted, operand, value) {
     quoted = cmdword_quoted_scalar(word)
-    if (!quoted && word !~ /^(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})(\/[[:alnum:]_.\/-]*)?$/) return ""
     operand = quoted ? substr(word, 2, length(word) - 2) : word
-    home_operand = operand ~ /^\$(HOME|\{HOME\})(\/|$)/
-    # A quoted HOME reads the scoped binding and always supplies one word.
-    # Other variables need a proven prefix, as does unquoted field splitting.
-    if ((!quoted || !home_operand) && !pushd_literal_assignment_prefix()) return ""
-    if (home_operand) {
-        if (write_path_value["HOME"] !~ /^\//) return ""
-        sub(/^\$\{HOME\}/, "$HOME", operand)
-        value = expand_cd_arg(operand, write_path_value["HOME"])
-    } else value = resolve_var_q(word)
+    if (!quoted && (write_path_value["IFS"] != " \t\n" ||
+        operand !~ /^(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})(\/[[:alnum:]_.\/-]*)?$/)) return ""
+    value = resolve_scalar(operand, write_path_value)
     if (value !~ /^[[:alnum:]_.\/]/ || value ~ /["\047\\$`~[:cntrl:]]/) return ""
     return quoted || value ~ /^[[:alnum:]_.\/-]+$/ ? value : ""
 }
@@ -14374,7 +14431,8 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
         if (CMDW_UNKNOWN) forget_write_paths()
         if (verb !~ /^(pushd|popd|shopt|set|eval|source|\.|builtin|command|alias|enable|trap)$/ &&
             !write_path_builtin(verb) &&
-            word !~ /[<>]/ && !write_function_binding(verb)) return ""
+            word !~ /[<>]/ && !write_function_binding(verb) &&
+            (!ordinary_paths || command_preserves_options(verb))) return ""
         text = substr(wseg, write_command_offset)
     }
 
@@ -14441,7 +14499,10 @@ function record_write_command(word, text,   verb, changed, value, depth, scope, 
         return verb
     }
     if (verb ~ /^(eval|source|\.)$/) record_function_binding("opaque")
-    if (verb ~ /^(eval|source|\.|alias|enable|trap)$/) forget_write_paths()
+    if (verb ~ /^(eval|source|\.|alias|enable|trap)$/) {
+        if (!write_path_query(verb, words, arg, count)) forget_write_paths()
+    } else if (ordinary_paths && verb !~ /^(dirs|unset|export|readonly|declare|typeset|local)$/ &&
+               !command_preserves_options(verb)) forget_write_paths(1)
     if (write_path_builtin(verb))
         track_write_path_builtin(verb, words, count, arg,
             write_path_may_skip() || write_options_redirected || write_command_prefixed || glued)
@@ -15095,7 +15156,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         cmd_seen = 0                                 # #16942 command word read in the cut command
         pd_poisoned = 0; pd_form = ""                # #16955 counted popd / its shape
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
-        write_path_value["HOME"] = home
+        write_path_value["HOME"] = home ~ /^\// ? home : UNK
         write_path_value["CDPATH"] = ENVIRON["CDPATH"] == "" ? "" : UNK
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -15186,6 +15247,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         n = split($0, segs, "\n")
         nw = split(wbuf, wsegs, "\n")
         ng = split(gbuf, gsegs, "\n")
+        init_pushd_paths(segs, n)
         escape_cursor = 1
         segment_end = 0
         for (i = 1; i <= n; i++) {
@@ -15336,6 +15398,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     group_text = mask_case_parens(group_text, segment_start + origlen - length(seg))
                 write_group_closers(group_text)
             }
+            if (ordinary_paths && (contseg[i] || testseg[i] || !ordinary_path_syntax(seg))) {
+                forget_write_paths(1)
+                if (group_function[sw_depth] != "") group_opaque[group_id[sw_depth]] = 1
+            }
             note_function_command(seg)
             if (seg == "") continue
             if (redir_entry[i - 1]) pushd_cdpath = command_cdpath[redir_entry[i - 1]]
@@ -15376,9 +15442,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
-            write_inline_assignment = 0
             while ((_alen = match_assignword(seg)) > 0) {
-                write_inline_assignment = 1
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)
