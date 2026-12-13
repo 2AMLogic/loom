@@ -3503,14 +3503,14 @@ function child_value_key(name,   m, L, k, best, c) {
     }
     return best == "" ? "" : name SUBSEP best
 }
-function var_in_scope(vname, any_shell,   k, m, L, chain, at) {
+function var_in_scope(vname, any_shell, include_expired,   k, m, L, chain, at) {
     if (!(vname in vchain)) return 1
     m = split(vchain[vname], L, " ")
     for (k = 1; k <= m; k++) {
         chain = L[k]
         at = index(chain, "@")
         if (at) {
-            if (i >= substr(chain, at + 1) + 0) continue
+            if (!include_expired && i >= substr(chain, at + 1) + 0) continue
             chain = substr(chain, 1, at - 1)
         }
         if (any_shell || index(cur_chain, chain) == 1) return 1
@@ -3522,21 +3522,26 @@ function var_in_scope(vname, any_shell,   k, m, L, chain, at) {
 function write_var_key(name) {
     return enclosing_function[sw_depth] ? enclosing_function[sw_depth] SUBSEP name : name
 }
-function var_value(name,   scope, k) {
-    name = write_var_key(name)
-    # An assignment-only command opens its own redirections after it has
-    # applied its scalars, whether or not the list later keeps them.
-    if ((name in own_vis) && i <= own_vis_end && own_vis_chain == cur_chain) return own_vis[name]
-    # A child shell own value shadows the one its parent keeps.
+function retained_var_value(name, for_assignment,   k, value) {
     if (name in cval_chains) {
         k = child_value_key(name)
         if (k != "") return cval[k]
     }
-    if (!(name in varmap) || !var_in_scope(name)) return ""
+    if (!(name in varmap)) return ""
+    value = varmap[name]
+    # A literal fact can expire at a list boundary. A value-changing
+    # attribute may still affect future assignments in that shell.
+    return var_in_scope(name, 0, for_assignment && value == AMBIG) ? value : ""
+}
+function var_value(name,   scope) {
+    name = write_var_key(name)
     for (scope in opaque_call_limit)
         if (i > opaque_call_start[scope] && i < opaque_call_limit[scope] && index(cur_chain, scope) == 1)
             return ""
-    return varmap[name]
+    # An assignment-only command applies its assignments before opening
+    # redirects, even when its list does not guarantee they ran.
+    if (i <= own_vis_end && own_vis_chain == cur_chain && (name in own_vis)) return own_vis[name]
+    return retained_var_value(name)
 }
 function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
     if (substr(tok, 1, 1) == "$") {
@@ -3611,10 +3616,7 @@ function resolve_var(tok,   vname, rest, vv, dpos, prefix, varpart) {
     # a single substitution pass runs.
     return prefix vv rest
 }
-function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
-    eqpos = index(word, "=")
-    if (eqpos < 2) return
-    vname = substr(word, 1, eqpos - 1)
+function assignment_value(word, eqpos,   vval, vlen, c1, c2) {
     vval = substr(word, eqpos + 1)
     vlen = length(vval)
     if (vlen >= 2) {
@@ -3624,11 +3626,15 @@ function record_assign(word,   eqpos, vname, vval, vlen, c1, c2) {
             vval = substr(vval, 2, vlen - 2)
         }
     }
-    if ((vname in varmap) && varmap[vname] != vval) {
-        varmap[vname] = AMBIG
-        return
-    }
-    varmap[vname] = vval
+    return vval
+}
+function record_assign(word, bindings,   eqpos, vname, vval) {
+    eqpos = index(word, "=")
+    if (eqpos < 2) return
+    vname = substr(word, 1, eqpos - 1)
+    vval = assignment_value(word, eqpos)
+    if ((vname in bindings) && bindings[vname] != vval) vval = AMBIG
+    bindings[vname] = vval
 }
 # match_assignword() -- quote-aware measurement of ONE leading `NAME=value`
 # assignment word at the front of `seg`, used by the two same-command
@@ -6910,7 +6916,7 @@ parse_force_ops() {
                     if (cdpwdresolved != "") {
                         varmap[pwdname] = cdpwdresolved
                     } else {
-                        record_assign(assignword)
+                        record_assign(assignword, varmap)
                     }
                 } else if ((cdpwdpath = extract_cdpwd_open(pwdval)) != "") {
                     # #9312: NAME=$(cd <literal-path> && pwd) / `` `cd
@@ -6927,7 +6933,7 @@ parse_force_ops() {
                     pending_cdpwd_name = pwdname
                     pending_cdpwd_path = cdpwdpath
                 } else {
-                    record_assign(assignword)
+                    record_assign(assignword, varmap)
                 }
             }
             if (seg == "") continue
@@ -13522,13 +13528,10 @@ function child_binding(name, chain,   m, L, k, c, at, held, found) {
     return held >= 0 && held < length(chain)
 }
 function record_child_value(name, chain, word, end, definite,   key, value, old) {
-    value = substr(word, index(word, "=") + 1)
-    if (length(value) >= 2 && ((substr(value, 1, 1) == DQ && substr(value, length(value)) == DQ) ||
-        (substr(value, 1, 1) == SQ && substr(value, length(value)) == SQ)))
-        value = substr(value, 2, length(value) - 2)
+    value = assignment_value(word, index(word, "="))
     key = name SUBSEP chain
-    old = (key in cval) ? cval[key] : ((name in varmap) ? varmap[name] : AMBIG)
-    if (!definite || end || ((key in cval) && old != value)) value = AMBIG
+    old = retained_var_value(name, 1)
+    if (!definite || end || old == AMBIG || ((key in cval) && old != value)) value = AMBIG
     cval[key] = value
     if (index(" " cval_chains[name] " ", " " chain " ") == 0)
         cval_chains[name] = ((name in cval_chains) ? cval_chains[name] " " : "") chain
@@ -13549,7 +13552,7 @@ function record_scoped_assignment(word, chain, end, definite,   name) {
         delete varmap[name]
         delete vchain[name]
     }
-    record_assign(word)
+    record_assign(word, varmap)
     if (end) chain = chain "@" end
     vchain[name] = ((name in vchain) ? vchain[name] " " : "") chain
 }
@@ -13689,34 +13692,45 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
 # directory tracker. Assignment and redirect words may occur in any order.
 # Report a plain assignment-only array command so the cwd tracker can ignore
 # apparent command words inside the array.
-function record_write_assignments(text, control_prefixed,   words, count, first, k, last, hdc, verb, word) {
+function record_write_assignments(text, control_prefixed,   words, count, first, k, last, hdc, verb, word, conditional, redirected, literal, scoped, name, prior) {
     text = write_rejoin_redirects(text, i)
     last = write_redirect_end
     count = write_option_words(text, words)
     first = 1
     while (first <= count && words[first] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) first++
     if (first > count) {
+        conditional = control_prefixed || conditional_write_context() || (write_has_array && write_negated)
+        redirected = write_options_redirected
+        if (conditional && redirected) {
+            split("", own_vis)
+            own_vis_end = last
+            own_vis_chain = cur_chain
+        }
         for (k = 1; k < first; k++) {
             word = words[k]
             if (write_array_may_rebind) sub(/\+?=.*/, "=" AMBIG, word)
-            if (!write_array_may_rebind && word ~ /^[A-Za-z_][A-Za-z0-9_]*=/ && write_options_redirected && !enclosing_function[sw_depth]) {
-                _ovn = word; sub(/=.*/, "", _ovn)
-                _ovv = substr(word, length(_ovn) + 2)
-                if (length(_ovv) >= 2 && ((substr(_ovv, 1, 1) == DQ && substr(_ovv, length(_ovv)) == DQ) ||
-                    (substr(_ovv, 1, 1) == SQ && substr(_ovv, length(_ovv)) == SQ)))
-                    _ovv = substr(_ovv, 2, length(_ovv) - 2)
-                if (_ovv != "" && _ovv !~ /\$/ && literal_assignment_word(word) != "") {
-                    split("", own_vis); own_vis[_ovn] = _ovv; own_vis_end = last; own_vis_chain = cur_chain
+            if (redirected) {
+                literal = literal_assignment_word(word)
+                if (literal != "") word = literal
+                else sub(/\+?=.*/, "=" AMBIG, word)
+            }
+            scoped = write_binding_word(word)
+            if (scoped == "") continue
+            if (!conditional) {
+                record_scoped_assignment(scoped, cur_chain, 0, 1)
+                continue
+            }
+            if (redirected) {
+                name = substr(scoped, 1, index(scoped, "=") - 1)
+                if (!(name in own_vis)) {
+                    prior = retained_var_value(name, 1)
+                    if (prior != "") own_vis[name] = prior
                 }
+                record_assign(scoped, own_vis)
             }
-            if (write_has_array || control_prefixed || conditional_write_context())
-                defer_assignment(word, last, write_options_redirected || write_negated)
-            else {
-                word = write_binding_word(word)
-                if (word != "") record_scoped_assignment(word, cur_chain, 0, 1)
-            }
+            defer_assignment(word, last, redirected || write_negated)
         }
-        return count > 0 && write_has_array && !write_array_may_rebind && !write_options_redirected
+        return count > 0 && write_has_array && !write_array_may_rebind
     }
     if (first > 1 || words[1] ~ /^(export|readonly|declare|typeset|local|builtin|command)$/)
         defer_declaration_assignments(words, first, count, last)

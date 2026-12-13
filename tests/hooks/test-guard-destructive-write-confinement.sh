@@ -4766,6 +4766,50 @@ assert_deny_in_worktree "write-confinement (#16923): a scalar next to an array a
 assert_deny_in_worktree "write-confinement (#16923): an array assignment makes its own scalar value uncertain" \
     "OUT=src; OUT=(one two); $_write16923" "$WT_LINKED_DIR"
 
+# These assertions need a live linked worktree. A missing cwd can bypass
+# confinement and make the allow assertions pass without resolving the path.
+test -d "$WT_LINKED_DIR/src"
+assert_allow_in_worktree "write-confinement (#16923): a child's attribute declaration leaves the parent's literal" \
+    "OUT=src
+( declare -u OUT )
+$_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a pipeline child's attribute declaration leaves the parent's literal" \
+    "OUT=src
+declare -u OUT | cat
+$_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a background child's attribute declaration leaves the parent's literal" \
+    "OUT=src
+declare -u OUT &
+wait
+$_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): an assignment-only command with an array sees its scalar in its own redirection" \
+    'OUT=src args=(one two) > "$OUT/array.log"' "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a guarded assignment-only command sees its scalar in its own redirection" \
+    'test -d src && OUT=src > "$OUT/and.log"' "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): an unconditional redirected array command retains its scalar" \
+    "OUT=src args=(one two) 2>/dev/null; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): both guarded scalars resolve across a descriptor split" \
+    'test -d src && OUT=src LOG=src > "$OUT/build.log" 2>&1 > "$LOG/second.log"' "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a sibling scalar can precede or follow the path scalar" \
+    'test -d src && MODE=debug OUT=src > "$OUT/and.log"; test -d src && LOG=src MODE=debug > "$LOG/and.log"' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): a guarded command does not retain scalars past the list" \
+    'test -d src && OUT=src > "$OUT/and.log"; printf ok > "$OUT/build.log"' \
+    "$_unresolved16923" "$WT_LINKED_DIR"
+for _decl16923 in 'declare -u' 'declare -i' 'declare -n' 'typeset -l'; do
+    assert_deny_reason_matches "write-confinement (#16923): $_decl16923 leaves the scalar uncertain during its own redirection" \
+        "$_decl16923 OUT; OUT=src > \"\$OUT/build.log\"" \
+        "$_unresolved16923" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#16923): attributes outlive a guarded declaration for a later own redirection" \
+    'test -d src && declare -u OUT && :; test -d src && OUT=src MODE=debug > "$OUT/build.log"' \
+    "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): a subshell inherits attribute uncertainty for its own redirection" \
+    'declare -u OUT; ( OUT=src > "$OUT/build.log" )' \
+    "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): conflicting scalars remain uncertain during their own redirection" \
+    'test -d src && OUT=src OUT=logs > "$OUT/build.log"' \
+    "$_unresolved16923" "$WT_LINKED_DIR"
+
 assert_deny_in_worktree "write-confinement (#16923): a descriptor split and AND cannot establish a function result" \
     "prepare() { OUT=/tmp; }; prepare 2>&1 >/dev/null && $_write16923" "$WT_LINKED_DIR"
 assert_deny_in_worktree "write-confinement (#16923): a function call opens its own redirects before assigning" \
@@ -4861,24 +4905,6 @@ assert_allow "write-confinement (#17376 control): interior cd to MAIN inside \$(
 rm -rf "$OUT17077"
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
-
-assert_allow_in_worktree "write-confinement (#16923): a child's attribute declaration leaves the parent's literal" \
-    "OUT=src
-( declare -u OUT )
-$_write16923" "$WT_LINKED_DIR"
-assert_allow_in_worktree "write-confinement (#16923): a pipeline child's attribute declaration leaves the parent's literal" \
-    "OUT=src
-declare -u OUT | cat
-$_write16923" "$WT_LINKED_DIR"
-assert_allow_in_worktree "write-confinement (#16923): a background child's attribute declaration leaves the parent's literal" \
-    "OUT=src
-declare -u OUT &
-wait
-$_write16923" "$WT_LINKED_DIR"
-assert_allow_in_worktree "write-confinement (#16923): an assignment-only command with an array sees its scalar in its own redirection" \
-    'OUT=src args=(one two) > "$OUT/array.log"' "$WT_LINKED_DIR"
-assert_allow_in_worktree "write-confinement (#16923): a guarded assignment-only command sees its scalar in its own redirection" \
-    'test -d src && OUT=src > "$OUT/and.log"' "$WT_LINKED_DIR"
 
 echo ""
 
