@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Test suite for the hermetic baseline in
+# Test suite for the hermetic baseline and decision assertions in
 # tests/hooks/lib/guard-destructive-harness.sh (issue #15512).
 #
 # Usage: ./tests/hooks/test-guard-destructive-harness-baseline.sh
@@ -65,7 +65,17 @@ BASELINE_NAMES=(
 WORK="$(mktemp -d 2>/dev/null || mktemp -d -t loom-harness-baseline)"
 trap 'rm -rf "$WORK"' EXIT
 GUARD_FIXTURE="$WORK/guard-fixture.sh"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$GUARD_FIXTURE"
+cat > "$GUARD_FIXTURE" <<'GUARD'
+#!/usr/bin/env bash
+cat >/dev/null
+decision='{"hookSpecificOutput":{"permissionDecision":"deny"}}'
+printf '%s\n' "$decision"
+case "${RESPONSE:-single}" in
+  multiple) printf '%s\n' "$decision" ;;
+  error) exit 9 ;;
+esac
+GUARD
+chmod +x "$GUARD_FIXTURE"
 
 # The probe runs with only the environment named below, so nothing inherited
 # from the caller can stand in for a sentinel or satisfy a check.
@@ -112,6 +122,26 @@ else
   echo "       Got: ${GUARD:-<unset>}"
 fi
 
+check_deny_response() {
+  local mode="$1" expected_passes="$2" before="$PASS"
+  local assertion_log="$TMPDIR/decision-assertion"
+  TOTAL=$((TOTAL + 1))
+  if (
+    assert_deny_env "response: $mode" "RESPONSE=$mode" 'true' >"$assertion_log"
+    [[ "$PASS" -eq $((before + expected_passes)) ]]
+  ); then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: deny response: $mode"
+  else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: deny response: $mode"
+    cat "$assertion_log"
+  fi
+}
+check_deny_response single 1
+check_deny_response multiple 0
+check_deny_response error 0
+
 print_summary
 PROBE
 
@@ -137,8 +167,8 @@ checked="none"
 if [[ "$probe_out" =~ $TOTAL_RE ]]; then
   checked="${BASH_REMATCH[1]}"
 fi
-check "probe asserted every expected name plus LOOM_GUARD_OVERRIDE" \
-    "$(( ${#BASELINE_NAMES[@]} + 1 ))" "$checked"
+check "probe asserted the baseline names, LOOM_GUARD_OVERRIDE, and decision cases" \
+    "$(( ${#BASELINE_NAMES[@]} + 4 ))" "$checked"
 
 echo ""
 echo "========================================="

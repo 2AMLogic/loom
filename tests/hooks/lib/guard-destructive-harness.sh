@@ -247,7 +247,8 @@ assert_guard_env() {
     if [[ "$expected" == allow ]]; then
         # A malformed response is a failure. Allowances are silent.
         if [[ $exit_code -eq 0 && -z "$output" ]]; then matches=1; fi
-    elif jq -e --arg expected "$expected" '.hookSpecificOutput.permissionDecision == $expected' \
+    elif [[ $exit_code -eq 0 ]] && jq -es --arg expected "$expected" \
+        'length == 1 and .[0].hookSpecificOutput.permissionDecision == $expected' \
         <<<"$output" >/dev/null 2>&1; then
         matches=1
     fi

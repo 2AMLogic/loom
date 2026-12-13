@@ -4697,6 +4697,10 @@ assert_allow "write-confinement (#16995): a bracket test preserves the directory
     'dir=src; [ -d "$dir" ]; pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a double-bracket file predicate preserves its operand binding" \
     'dir=src; [[ -d "$dir" ]] && pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a string predicate permits a subsequent directory assignment" \
+    '[[ -n "$BASH_VERSION" ]]; dir=src; pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a string predicate preserves an earlier directory assignment" \
+    'dir=src; [[ ! -z "$dir" ]] && pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a negated file predicate permits an assignment on success" \
     '[[ ! -f src ]] && dir=src && pushd "$dir" && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): negating the conditional command also preserves its operand" \
@@ -4756,6 +4760,12 @@ assert_deny_env "write-confinement (#16995): alias -p with a definition still ch
 
 assert_allow "write-confinement (#16995): a stack-only push saves the expanded absolute directory by value" \
     "dir=\"$WT_LINKED_DIR/src\"; pushd -n \"\$dir\"; dir=\"$WT_REPO_LINKED\"; popd; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): a failed pop leaves its fallback in the incoming worktree" \
+    "pushd -n \"$WT_REPO_LINKED/missing-directory\"; popd || mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a successful pop makes the saved worktree available" \
+    "pushd -n \"$WT_LINKED_DIR/src\"; popd && mkdir -p ." "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16995): a relative write after the pop fallback needs a common cwd" \
+    "pushd -n \"$WT_LINKED_DIR/src\"; popd || pwd; mkdir -p ." 'repo#600' "$WT_LINKED_DIR"
 
 assert_allow "write-confinement (#16995): dirs -c leaves no saved directory for a later pop" \
     "pushd -n \"$WT_REPO_LINKED\"; dirs -c; popd; mkdir -p ." "$WT_LINKED_DIR"

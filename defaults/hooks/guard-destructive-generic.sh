@@ -14129,13 +14129,14 @@ function write_join_redirects(text, start,   k) {
 # The current shell owns these bindings. A possible attribute change (for
 # example readonly or nameref) prevents proving a later write to the name.
 function set_write_path(name, value, conditional) {
-    if (name == "PWD") {
+    if (name == "PWD" || name == "OLDPWD") {
         note_path_value_change(name)
         if (group_function[sw_depth] != "")
             note_path_value_change(name, group_id[sw_depth])
         return
     }
-    if (write_path_attrs[name] || (conditional && value != write_path_value[name])) value = UNK
+    if (write_test_only[name] || write_path_attrs[name] ||
+        (conditional && value != write_path_value[name])) value = UNK
     write_path_value[name] = value
 }
 function forget_write_paths(ordinary_only,   name) {
@@ -14153,7 +14154,7 @@ function note_path_value_change(target, definition,   name) {
         if (definition) group_changes_path[definition, name] = 1
         else {
             write_path_value[name] = UNK
-            if (name == "PWD") write_path_attrs[name] = 1
+            if (name == "PWD" || name == "OLDPWD") write_path_attrs[name] = 1
         }
     }
 }
@@ -14424,11 +14425,29 @@ function init_pushd_paths(segments, count,   j, text, syntax, parts, size, k, na
     }
     if (ordinary_paths) write_path_value["IFS"] = ("IFS" in ENVIRON) ? ENVIRON["IFS"] : default_ifs
 }
-# A unary file predicate only reads its path. Require one literal or simple
-# scalar word, since evaluating a compound operand can assign.
-function read_only_file_test(text) {
-    if (!sub(/^\[\[[ \t]+(![ \t]+)?-[abcdefghkprsuwxGLNOS][ \t]+/, "", text) ||
-        !sub(/[ \t]+\]\][ \t]*$/, "", text)) return 0
+function unary_string_operand(text) {
+    if (!sub(/^[ \t]*((if|elif|then|else|while|until|do|!)[ \t]+)*\[\[[ \t]+(![ \t]+)?-[nz][ \t]+/, "", text) ||
+        !sub(/[ \t]+\]\][ \t]*$/, "", text)) return ""
+    return text
+}
+function simple_test_parameter(word) {
+    if (cmdword_quoted_scalar(word)) word = substr(word, 2, length(word) - 2)
+    if (word !~ /^\$([A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})$/) return ""
+    gsub(/[$\{\}]/, "", word)
+    return word
+}
+# A compound operand can assign. A string test can also dereference a
+# nameref with a computed index, so prove its operand is an ordinary scalar.
+function read_only_unary_test(text,   operand, name) {
+    operand = unary_string_operand(text)
+    if (operand != "") {
+        if (index(operand, "$") && operand !~ /^\047[^\047]*\047$/) {
+            name = simple_test_parameter(operand)
+            return (name in write_path_value) && !write_path_attrs[name]
+        }
+        text = operand
+    } else if (!sub(/^\[\[[ \t]+(![ \t]+)?-[abcdefghkprsuwxGLNOS][ \t]+/, "", text) ||
+               !sub(/[ \t]+\]\][ \t]*$/, "", text)) return 0
     if (cmdword_quoted_scalar(text) || text ~ /^\047[^\047]*\047$/) return 1
     gsub(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/, "_", text)
     return text ~ /^[[:alnum:]_.$\/+-]+$/
@@ -14587,6 +14606,37 @@ function write_stack_destination(entry) {
     if (!pd_replaced[entry]) return pd_saved[entry]
     return curcwd != UNK && strip_cd_quoting(curcwd) == pd_saved[entry] ? curcwd : UNK
 }
+# A simple pop of an absolute entry keeps its incoming cwd and stack when
+# chdir fails. Changes to PWD or OLDPWD can also make cd report failure after
+# it moved, so an uncertain binding precludes selecting that failure state.
+function select_popd_failure(destination, next_top,   scope) {
+    if (qsplit_nops != n - 1 || qsplit_op[write_command_last] != "||") return 0
+    scope = write_list_scope(sw_depth, i)
+    if (sw_depth || control_depth || write_case_list[i] || write_negated ||
+        previous_op[scope] ~ /^(&&|\|\||\|)$/ ||
+        write_options_redirected || write_command_prefixed || glued || binding_uncertain ||
+        write_path_attrs["PWD"] || write_path_attrs["OLDPWD"] ||
+        destination == UNK || strip_cd_quoting(destination) !~ /^\//) {
+        curcwd = UNK
+        pd_poisoned = 1
+    } else {
+        popd_fallback_start[scope] = write_command_last
+        popd_success_cwd[scope] = destination
+        popd_success_top[scope] = next_top
+    }
+    return 1
+}
+# Once the fallback has finished, the pop may have succeeded and skipped it.
+function join_popd_fallback(scope, segment, op) {
+    if (!(scope in popd_fallback_start) || segment <= popd_fallback_start[scope] || op == "|") return
+    if (op != "&") {
+        if (curcwd != popd_success_cwd[scope]) curcwd = UNK
+        if (pd_top != popd_success_top[scope]) pd_poisoned = 1
+    }
+    delete popd_fallback_start[scope]
+    delete popd_success_cwd[scope]
+    delete popd_success_top[scope]
+}
 # Bash dirs takes individual display flags. Validate the entire option
 # list before clearing, because a trailing error can leave it intact.
 function dirs_form(words, arg, count,   word, clear) {
@@ -14656,7 +14706,7 @@ function record_write_command(word, text,   verb, changed, cdable_change, value,
             else for (k in write_path_value) {
                 if (!group_changes_path[binding, k]) continue
                 write_path_value[k] = UNK
-                if (k == "DIRSTACK" || k == "PWD") write_path_attrs[k] = 1
+                if (k ~ /^(DIRSTACK|PWD|OLDPWD)$/) write_path_attrs[k] = 1
             }
         }
         moves = function_moves_directory[binding] || verb ~ /^(cd|pushd|popd)$/
@@ -14846,6 +14896,7 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
     if (op ~ /^(;|&|\n|\|\|)$/) join_and_assignments(scope)
     if (op == "&") delete search_and_list[scope]
     else if (op ~ /^(;|\n|\|\|)$/) join_write_search(scope)
+    join_popd_fallback(scope, k, op)
     command_start[scope] = k + 1
     if (op ~ /^(;|&|\n)$/) list_start[scope] = k + 1
     previous_op[scope] = op
@@ -15481,7 +15532,20 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             write_path_value["DIRSTACK"] = UNK
             if (index(buf, "PWD")) write_path_value["PWD"] = UNK
         }
+        if (index(buf, "||")) {
+            write_path_value["PWD"] = UNK
+            write_path_value["OLDPWD"] = UNK
+        }
         init_pushd_paths(segs, n)
+        if (ordinary_paths || ("PWD" in write_path_value)) {
+            for (test_start in testseg) {
+                test_name = simple_test_parameter(unary_string_operand(segs[test_start]))
+                if (test_name == "" || (test_name in write_path_value)) continue
+                # Track possible attributes without treating the operand as a path.
+                write_path_value[test_name] = UNK
+                write_test_only[test_name] = 1
+            }
+        }
         escape_cursor = 1
         segment_end = 0
         for (i = 1; i <= n; i++) {
@@ -15634,7 +15698,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 write_group_closers(group_text)
             }
             if ((ordinary_paths || ("PWD" in write_path_value)) && (contseg[i] ||
-                !(testseg[i] ? read_only_file_test(substr(segs[i], simple_start)) : ordinary_path_syntax(seg)))) {
+                !(testseg[i] ? read_only_unary_test(substr(segs[i], simple_start)) : ordinary_path_syntax(seg)))) {
                 forget_write_paths(1)
                 if (group_function[sw_depth] != "") group_opaque[group_id[sw_depth]] = 1
             }
@@ -15783,10 +15847,13 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 } else if (pd_poisoned) {
                     pend_unknown = 1
                 } else if (pd_top) {
-                    curcwd = write_stack_destination(pd_top)
-                    # A failed chdir can leave the discarded entry in place.
-                    if (pd_replaced[pd_top] && curcwd == UNK) pd_poisoned = 1
-                    else pd_top = pd_prev[pd_top]
+                    popd_destination = write_stack_destination(pd_top)
+                    if (!select_popd_failure(popd_destination, pd_prev[pd_top])) {
+                        curcwd = popd_destination
+                        # A failed chdir can leave the entry in place.
+                        if (pd_replaced[pd_top] && curcwd == UNK) pd_poisoned = 1
+                        else pd_top = pd_prev[pd_top]
+                    }
                 }
                 continue
             }
