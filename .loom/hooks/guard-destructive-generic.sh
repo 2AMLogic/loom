@@ -4795,36 +4795,43 @@ function is_interpreter_opener(line, shell_only,   kind) {
 # line `s` on top-level unquoted `;`, `&`, `|` operators (preserving `&&`, `||`,
 # `|&`, `;;`, `;&`, `;;&`, and keeping redirections `&>`, `>&`, `<&` and text
 # inside quotes, `$(...)`, `<(...)`, `>(...)`, and backticks intact). Records
-# 1-based byte bounds sstart/send, trailing operator sops, and ssub (1 when
+# 1-based bounds sstart/send, trailing operator sops, and ssub (1 when
 # inside an enclosing `(...)` subshell).
-function _hd_split_top_segs(s, segs, sstart, send, sops, ssub,   n, i, c, nxt, q, cs, bt, subd, segs_n, cur_start, cur_sub, word_start, op, SQ, DQ, BQ, qstk) {
-    split("", segs); split("", sstart); split("", send); split("", sops); split("", ssub); split("", qstk)
+# The optional lex array carries open words across lines in the nested walk.
+function _hd_split_top_segs(s, segs, sstart, send, sops, ssub, lex,   n, i, c, nxt, q, cs, bt, subd, segs_n, cur_start, cur_sub, word_start, op, SQ, DQ, BQ) {
+    split("", segs); split("", sstart); split("", send); split("", sops); split("", ssub)
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
     n = length(s)
-    q = 0; cs = 0; bt = 0; subd = 0
+    q = lex["quote"] + 0; cs = lex["depth"] + 0; bt = lex["backtick"] + 0
+    subd = 0
     segs_n = 0; cur_start = 1; cur_sub = 0; word_start = 1
     i = 1
     while (i <= n) {
         c = substr(s, i, 1)
         nxt = (i < n) ? substr(s, i + 1, 1) : ""
-        if (q == 1) {
+        if (q == 1 || q == 3) {
+            if (q == 3 && c == "\\") { i += 2; continue }
             if (c == SQ) q = 0
             i++; continue
         }
         if (c == "\\") { word_start = 0; i += 2; continue }
         if (c == BQ) { bt = !bt; word_start = 0; i++; continue }
         if (!bt) {
-            if (c == "$" && nxt == "(") { qstk[++cs] = q; q = 0; word_start = 0; i += 2; continue }
-            if (q == 0 && cs > 0 && c == ")") { q = qstk[cs--]; i++; continue }
+            if (c == "$" && nxt == "(") { lex[++cs] = q; q = 0; word_start = 0; i += 2; continue }
+            if (q == 0 && cs > 0 && c == ")") { q = lex[cs--]; i++; continue }
+            if (q == 0 && c == "$" && nxt == SQ) { q = 3; word_start = 0; i += 2; continue }
             if (c == DQ) { q = (q == 2 ? 0 : 2); word_start = 0; i++; continue }
             if (q == 0 && c == SQ) { q = 1; word_start = 0; i++; continue }
         }
         if (q == 0 && cs == 0 && !bt) {
             if (c == "#" && word_start) { n = i - 1; break }
-            word_start = (c ~ /[ \t();&|<>]/)
-            if ((c == "<" || c == ">") && nxt == "(") { qstk[++cs] = 0; q = 0; word_start = 0; i += 2; continue }
+            # Some macOS awk builds return a UTF-8 byte from substr().
+            # Compare ASCII delimiters directly so regex never decodes it.
+            word_start = (c == " " || c == "\t" || c == "(" || c == ")" ||
+                          c == ";" || c == "&" || c == "|" || c == "<" || c == ">")
+            if ((c == "<" || c == ">") && nxt == "(") { lex[++cs] = 0; q = 0; word_start = 0; i += 2; continue }
             if ((c == "<" || c == ">") && nxt == "&") { i += 2; continue }
             if (c == "&" && nxt == ">") { i += 2; continue }
             if (c == "(") { subd++; i++; continue }
@@ -4859,6 +4866,7 @@ function _hd_split_top_segs(s, segs, sstart, send, sops, ssub,   n, i, c, nxt, q
     segs[segs_n] = substr(s, cur_start, n - cur_start + 1)
     sops[segs_n] = ""
     ssub[segs_n] = cur_sub
+    lex["quote"] = q; lex["depth"] = cs; lex["backtick"] = bt
     return segs_n
 }
 # _hd_scan_word(s, i, n[, hd_at]) -- return the index just past ONE shell word starting
@@ -5382,22 +5390,22 @@ function _hd_record_span(from, to, kind) {
     _HD_SPAN_TO[_HD_SPAN_N] = to
     _HD_SPAN_KIND[_HD_SPAN_N] = kind
 }
-# _hd_mark_line(lines, k, prev, to, defer, off) -- heredocs opened on line k
-# at or after byte `off`, whose bodies start after line `prev` and end by
+# _hd_mark_line(lines, opener, prev, to, defer, off) -- heredocs in opener
+# at or after position `off`, whose bodies start after line `prev` and end by
 # line `to`. Records any non-current span ("c" or "u") and, unless defer=1
 # (the main masker loop itself will visit lines after closeat), walks EVERY
 # body recursively for nested heredocs regardless of whether the enclosing
 # body is current, child, or uncertain.
-function _hd_mark_line(lines, k, prev, to, defer, off,   p, d, c, first, sc) {
+function _hd_mark_line(lines, opener, prev, to, defer, off,   p, d, c, first, sc) {
     first = prev
-    while ((p = index(substr(lines[k], off), "<<")) > 0) {
+    while ((p = index(substr(opener, off), "<<")) > 0) {
         p = off + p - 1
         off = p + 2
-        d = heredoc_delim_at(lines[k], p)
+        d = heredoc_delim_at(opener, p)
         if (d == "") continue
-        c = _hd_close_line(lines, prev + 1, to, d, substr(lines[k], p + 2, 1) == "-")
+        c = _hd_close_line(lines, prev + 1, to, d, substr(opener, p + 2, 1) == "-")
         if (c == 0) continue
-        sc = _hd_body_scope(lines[k], p, (c < to ? lines[c + 1] : ""))
+        sc = _hd_body_scope(opener, p, (c < to ? lines[c + 1] : ""))
         if (sc == "") continue
         if (sc == "child") _hd_record_span(prev + 1, c - 1, "c")
         else if (sc == "uncertain") _hd_record_span(prev + 1, c - 1, "u")
@@ -5408,9 +5416,16 @@ function _hd_mark_line(lines, k, prev, to, defer, off,   p, d, c, first, sc) {
 }
 # Walk lines from..to inside a visible heredoc body for nested heredocs of any
 # ownership (child inside child, uncertain inside child, child inside current).
-function _hd_mark_walk(lines, from, to,   k, lastc) {
+function _hd_mark_walk(lines, from, to,   k, line, opener, off, lastc, lex, segs, sstart, send, sops, ssub) {
     for (k = from; k <= to; k++) {
-        lastc = _hd_mark_line(lines, k, k, to, 0, 1)
+        line = lines[k]
+        off = length(opener) + 1
+        opener = opener line
+        # Keep both sides of a multiline quote in the opener so a real
+        # redirection after the closing quote can still be classified.
+        lastc = _hd_mark_line(lines, opener, k, to, 0, off)
+        _hd_split_top_segs(line, segs, sstart, send, sops, ssub, lex)
+        opener = (lex["quote"] || lex["depth"] || lex["backtick"]) ? opener "\n" : ""
         if (lastc) k = lastc
     }
 }
@@ -5726,7 +5741,7 @@ function mask_heredoc_bodies_selective(s, shell_only, orig, track_scope, line_sc
                 if (sc == "child") _hd_record_span(i + 1, closeat - 1, "c")
                 else if (sc == "uncertain") _hd_record_span(i + 1, closeat - 1, "u")
                 _hd_mark_walk(lines, i + 1, closeat - 1)
-                _hd_mark_line(lines, i, closeat, nl, 1, off)
+                _hd_mark_line(lines, line, closeat, nl, 1, off)
             }
             i = closeat            # resume scanning after the delimiter line
             break

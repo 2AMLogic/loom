@@ -4693,6 +4693,41 @@ REPORT_FILE=$WT_LINKED_DIR/src/report.txt
 true
 OUTER
 echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): a multiline single-quoted word keeps its heredoc lookalike literal" \
+    "source /dev/stdin <<'OUTER'
+printf '%s\n' 'first line
+<<true
+last line'
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+true
+OUTER
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): a multiline double-quoted word keeps its heredoc lookalike literal" \
+    "source /dev/stdin <<'OUTER'
+printf '%s\n' \"first line
+<<true
+last line\"
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+true
+OUTER
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16890): an escaped apostrophe keeps a multiline ANSI-C quote open" \
+    "source /dev/stdin <<'OUTER'
+printf '%s\n' \$'it\\'s the first line
+<<true
+last line'
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+true
+OUTER
+echo sample > \"\$REPORT_FILE\"" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16890): a real child heredoc after a multiline quote still isolates its bindings" \
+    "source /dev/stdin <<'OUTER'
+printf '%s\n' 'first line
+last line'; bash <<'INNER'
+REPORT_FILE=$WT_LINKED_DIR/src/report.txt
+INNER
+OUTER
+echo sample > \"\$REPORT_FILE\"" 'unexpanded shell variable' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16890): escaped angle brackets in a sourced body cannot open a nested heredoc" \
     "source /dev/stdin <<'OUTER'
 printf '%s\n' \\<\\<true
