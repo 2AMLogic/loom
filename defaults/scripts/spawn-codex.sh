@@ -1271,6 +1271,17 @@ if [[ "$CODEX_DROP_PINNED_MODEL" == "true" ]]; then
 else
     CODEX_ARGS+=(${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"})
 fi
+# A plain Champion reply is the CLI's stdout. Keep it separate until stderr
+# has drained, even when the dispatcher's log uses one file for both streams.
+# The capture id distinguishes this launch from earlier logs quoted by a tool.
+# JSON mode already streams structured events and must remain live.
+_capture_reply=false
+if [[ "$_hook_role" == champion || "$PROMPT" == "/loom:champion "* ]]; then
+    _capture_reply=true
+    for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
+        case "$_arg" in --json|--experimental-json) _capture_reply=false ;; esac
+    done
+fi
 if [[ "$HAS_PROMPT" == "true" && -f "${_SCRIPT_DIR}/lib/expand-role-prompt.sh" ]]; then
     # shellcheck source=lib/expand-role-prompt.sh
     source "${_SCRIPT_DIR}/lib/expand-role-prompt.sh"
@@ -1421,8 +1432,13 @@ fi
 # real stdout. PIPESTATUS[0] recovers codex's own exit code, so the contract's
 # exit-code passthrough is preserved despite not using `exec`.
 _stderr_file="$(mktemp -t loom-spawn-codex.XXXXXX 2>/dev/null || mktemp)"
-# shellcheck disable=SC2064  # expand $_stderr_file now, at trap-install time.
-trap "rm -f '$_stderr_file' '$_stderr_file.cancel'" EXIT
+_stdout_file=""
+trap 'rm -f "$_stderr_file" "$_stderr_file.cancel" ${_stdout_file:+"$_stdout_file"}' EXIT
+
+if [[ "$_capture_reply" == true ]]; then
+    _stdout_file="$(mktemp -t loom-codex-reply.XXXXXXXXXXXX 2>/dev/null || mktemp)"
+    _capture_id="${_stdout_file##*.}"
+fi
 
 # Live session-id capture (#10830): a roll needs the id while the session is
 # still running, not after it exits. `loom-daemon agent-resume capture-codex`
@@ -1439,24 +1455,39 @@ trap "rm -f '$_stderr_file' '$_stderr_file.cancel'" EXIT
 # The handle path is consumed once the watcher is forked, so it is unset on the
 # same line: a nested spawn's watcher would overwrite this session's handle.
 [[ -z "${LOOM_RESUME_HANDLE_FILE:-}" ]] || LOOM_CODEX_SANDBOX_MODE="${SANDBOX_MODE:-}" exec "$(loom_resolve_self_daemon_bin)" agent-resume capture-codex --stderr-file "$_stderr_file" --handle-file "$LOOM_RESUME_HANDLE_FILE" --watch-pid $$ --codex-home "${CODEX_HOME:-}" --account "${CODEX_PROFILE_NAME:-}" --container "${CODEX_SESSION_CONTAINER:-}" </dev/null >/dev/null 2>&1 & unset LOOM_RESUME_HANDLE_FILE
+run_captured_codex() {
+    if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
+        # The Rust transport tees stderr itself. Keep this shell alive until its
+        # cleanup acknowledgement, including signals arriving during child startup.
+        _session_pid=""; _session_cancelled=0
+        trap '_session_cancelled=143; : > "$_stderr_file.cancel"' TERM INT HUP
+        LOOM_SESSION_STDERR_FILE="$_stderr_file" "${CODEX_INVOKE[@]}" </dev/null &
+        _session_pid=$!
+        wait "$_session_pid"; _exit_code=$?
+        # wait is interrupted by a trap; the next wait still owns the live child.
+        while jobs -pr | grep -x "$_session_pid" >/dev/null; do wait "$_session_pid"; _exit_code=$?; done
+        [[ "$_session_cancelled" -eq 0 ]] || _exit_code="$_session_cancelled"
+        trap - TERM INT HUP
+    else
+        { "${CODEX_INVOKE[@]}" </dev/null 2>&1 1>&3 3>&- \
+            | tee "$_stderr_file" >&2; } 3>&1
+        _exit_code=${PIPESTATUS[0]}
+    fi
+}
+
 set +e
-echo "# LOOM_CLI_START runtime=codex" >&2
-if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
-    # The Rust transport tees stderr itself. Keep this shell alive until its
-    # cleanup acknowledgement, including signals arriving during child startup.
-    _session_pid=""; _session_cancelled=0
-    trap '_session_cancelled=143; : > "$_stderr_file.cancel"' TERM INT HUP
-    LOOM_SESSION_STDERR_FILE="$_stderr_file" "${CODEX_INVOKE[@]}" </dev/null &
-    _session_pid=$!
-    wait "$_session_pid"; _exit_code=$?
-    # wait is interrupted by a trap; the next wait still owns the live child.
-    while jobs -pr | grep -x "$_session_pid" >/dev/null; do wait "$_session_pid"; _exit_code=$?; done
-    [[ "$_session_cancelled" -eq 0 ]] || _exit_code="$_session_cancelled"
-    trap - TERM INT HUP
+if [[ "$_capture_reply" == true ]]; then
+    echo "# LOOM_CLI_START runtime=codex stdout_capture=$_capture_id" >&2
+    run_captured_codex >"$_stdout_file"
+    set -e
+    # Two identical fences enclose exactly the stdout bytes, including an
+    # empty reply. Their newlines belong to stderr, so stdout stays verbatim.
+    printf '\n# LOOM_CODEX_STDOUT %s\n' "$_capture_id" >&2
+    cat "$_stdout_file"
+    printf '\n# LOOM_CODEX_STDOUT %s\n' "$_capture_id" >&2
 else
-    { "${CODEX_INVOKE[@]}" </dev/null 2>&1 1>&3 3>&- \
-        | tee "$_stderr_file" >&2; } 3>&1
-    _exit_code=${PIPESTATUS[0]}
+    echo "# LOOM_CLI_START runtime=codex" >&2
+    run_captured_codex
 fi
 set -e
 

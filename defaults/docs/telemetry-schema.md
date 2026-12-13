@@ -3338,7 +3338,9 @@ suppressed keeps the stored identity's reason and `first_refused_at`.
 The span close and `pass.verdict` use `outcome_ledger::champion_status`
 (#17410) to read the terminal `CHAMPION-STEP` line in the step's own dispatch
 section. It handles bare and backticked lines and decodes replies from
-Codex, Claude, OpenCode, Antigravity, Pi and Kimi JSON streams. A failed
+Codex, Claude, OpenCode, Antigravity, Pi and Kimi JSON streams. For plain
+Codex runs, the adapter retains the final reply from stdout in the dispatch
+log. An empty or interrupted stdout capture supplies no status line. A failed
 turn or unfinished tool call ends the search for an earlier reply.
 `pass.verdict` selects the status line before applying the log tail limit.
 

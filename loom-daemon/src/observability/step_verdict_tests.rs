@@ -1742,14 +1742,26 @@ fn champion_span_and_verdict(
     runtime: &str,
     journal: Option<&Journal>,
 ) -> (crate::telemetry::trace::TraceAttributes, PassVerdictRecord) {
+    champion_span_and_verdict_at_exit(log, sweep_id, item, runtime, 0, journal)
+}
+
+fn champion_span_and_verdict_at_exit(
+    log: &Path,
+    sweep_id: &str,
+    item: u32,
+    runtime: &str,
+    exit_code: i32,
+    journal: Option<&Journal>,
+) -> (crate::telemetry::trace::TraceAttributes, PassVerdictRecord) {
     use crate::sweep_registry::step_spawn::{capture, span};
     let role = StepRole::ChampionMerge;
+    let line = capture::read_outcome_line(log, sweep_id, role, item);
     let section = capture::section_outcome(log, sweep_id, role, item);
-    let end = capture::StepEnd::Exited(Some(0));
-    let tick = capture::tick_outcome(role, end, None);
+    let end = capture::StepEnd::Exited(Some(exit_code));
+    let tick = capture::tick_outcome(role, end, line.as_ref());
     let (_, span_attrs) = span::sweep_close(
         end,
-        None,
+        line.as_ref(),
         &tick,
         role,
         Some(runtime),
@@ -2045,6 +2057,122 @@ fn interrupted_champion_replies_leave_room_for_the_typed_release() {
         let (_, record) = champion_span_and_verdict(&log, SWEEP, ITEM, runtime, Some(&release));
         assert_eq!(class_reason(&record), ("noop", "ci_pending"), "{name}");
         assert_eq!(record.detail.as_deref(), Some("ci_pending"), "{name}");
+    }
+}
+
+// Feed the adapter's real combined log to all three end-of-step readers.
+// The CLI double writes only its final answer to stdout, as plain codex exec does.
+#[cfg(unix)]
+#[test]
+fn codex_stdout_drives_champion_span_verdict_and_settlement() {
+    use crate::step_dispatch::{
+        outcome_ledger::{effect_of, Effect},
+        step_end,
+    };
+    use crate::sweep_registry::step_spawn::ended::EndedStep;
+    use std::{fs, io::Write, process::Command, time::Duration};
+
+    const ITEM: u32 = 7;
+    const SWEEP: &str = "step-champion_merge-7-1";
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults/scripts/spawn-codex.sh");
+    crate::exec_test_support::write_executable(
+        &dir.path().join("codex"),
+        r#"#!/bin/sh
+printf '%s\n' 'exec' 'cat previous-run.log' ' succeeded in 1ms:' \
+    'LOOM_STEP_OUTCOME role=champion target=7 class=verdict reason=merged' \
+    'codex' "$OLD_EVENT" >&2
+if [ "$PLACEMENT" = empty ]; then exit 1; fi
+printf 'tokens used\n' >&2
+if [ "$PLACEMENT" = between ]; then printf '%s' "$REPLY"; fi
+printf '2,502\n' >&2
+if [ "$PLACEMENT" = after ]; then printf '%s' "$REPLY"; fi
+"#,
+    );
+    let old_event = codex_agent_message(
+        "CHAMPION-STEP mode=pr item=7 outcome=held head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    );
+    let release = journal(vec![JournalEntry::Released {
+        at: t(3),
+        number: ITEM,
+        outcome: "skipped".into(),
+        reason: Some("ci_pending".into()),
+    }]);
+    let role = StepRole::ChampionMerge;
+    let ended = EndedStep {
+        sweep_id: SWEEP.into(),
+        item: ITEM,
+        role,
+        log_path: log.clone(),
+        ran_for: Duration::from_secs(20),
+        timed_out: false,
+        provider_refusal: None,
+        launch_rejection: None,
+        sandbox_unavailable: false,
+        attempt: Default::default(),
+    };
+    for (placement, exit_code) in [("empty", 1), ("between", 0), ("after", 0)] {
+        let mut sink = fs::File::create(&log).unwrap();
+        sink.write_all(champion_dispatch_header(SWEEP, ITEM).as_bytes())
+            .unwrap();
+        let exit = Command::new("bash")
+            .arg(&adapter)
+            .args(["-p", "/loom:champion --pr 7"])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .env("HOME", dir.path())
+            .env("TMPDIR", dir.path())
+            .env("LOOM_WORKSPACE", dir.path())
+            .env("LOOM_SPAWN_NO_EXPORT", "1")
+            .env("LOOM_SWEEP_NICE", "0")
+            .env("OLD_EVENT", &old_event)
+            .env("PLACEMENT", placement)
+            .env(
+                "REPLY",
+                format!(
+                    "Checked the PR.\nCHAMPION-STEP mode=pr item={ITEM} outcome=held head={HEAD}"
+                ),
+            )
+            .stdout(sink.try_clone().unwrap())
+            .stderr(sink)
+            .status()
+            .unwrap();
+        assert_eq!(exit.code(), Some(exit_code), "{}", fs::read_to_string(&log).unwrap());
+        let (span, row) = champion_span_and_verdict_at_exit(
+            &log,
+            SWEEP,
+            ITEM,
+            "codex",
+            exit_code,
+            Some(&release),
+        );
+        let line = step_end::outcome_line(&ended);
+        let post = step_end::post_state(role, &["loom:pr".into()], false);
+        let run = step_end::run_of(&ended, line.as_ref(), Some(post));
+        let effect = effect_of(role, &run.outcome, ended.ran_for, &Default::default());
+        if placement == "empty" {
+            assert_eq!(span["loom.step.outcome.class"], "none");
+            assert_eq!(class_reason(&row), ("noop", "ci_pending"));
+            assert_eq!(line, None);
+            assert_eq!(effect, Effect::FastFailWindow);
+            let (_, no_release) = champion_span_and_verdict_at_exit(
+                &log,
+                SWEEP,
+                ITEM,
+                "codex",
+                exit_code,
+                Some(&journal(vec![])),
+            );
+            assert_eq!(no_release.detail.as_deref(), Some("no_step_line"));
+        } else {
+            assert_eq!(span["loom.step.outcome.reason"], "held", "{placement}");
+            assert_eq!(class_reason(&row), ("noop", "held"), "{placement}");
+            assert_eq!(run.outcome.evaluated_head.as_deref(), Some(HEAD), "{placement}");
+            assert_eq!(effect, Effect::ForgeLadder, "{placement}");
+        }
     }
 }
 

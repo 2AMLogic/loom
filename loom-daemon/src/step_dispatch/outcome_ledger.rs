@@ -600,48 +600,61 @@ fn reply_event(event: &serde_json::Value) -> ReplyEvent<'_> {
 /// The last nonblank line of the reply. Only launcher trailers and non-reply
 /// metadata can follow it. A later reply, failed turn or unfinished tool call
 /// ends the search even if an earlier message contained an outcome.
-fn champion_terminal_line(output: &str) -> Option<std::borrow::Cow<'_, str>> {
+pub(crate) fn champion_terminal_line(output: &str) -> Option<std::borrow::Cow<'_, str>> {
     use crate::role_runner::ratification_lane::is_wrapper_line;
     use std::borrow::Cow;
 
+    // spawn-codex brackets plain stdout after stderr drains. An incomplete
+    // pair (including a killed adapter) has no terminal reply. The launch id
+    // distinguishes its delimiters from a previous capture printed by a tool.
+    if let Some(id) = output
+        .lines()
+        .find(|line| line.starts_with("# LOOM_CLI_START "))
+        .and_then(|line| line.strip_prefix("# LOOM_CLI_START runtime=codex stdout_capture="))
+    {
+        let delimiter = format!("\n# LOOM_CODEX_STDOUT {id}\n");
+        let (_, after_open) = output.split_once(&delimiter)?;
+        let (stdout, _) = after_open.split_once(&delimiter)?;
+        return stdout
+            .trim_end()
+            .lines()
+            .next_back()
+            .map(|line| Cow::Borrowed(line.trim()));
+    }
+
+    // Older adapters combined the streams as they arrived. The final stdout
+    // reply can land *between* the stderr token header and its count.
     let all: Vec<&str> = output.lines().map(str::trim).collect();
-    let mut idx = all.len();
-    while idx > 0 {
-        idx -= 1;
-        let line = all[idx];
-        if line.is_empty() {
+    let token_count = all
+        .iter()
+        .rposition(|line| *line == "tokens used")
+        .and_then(|header| {
+            (header + 1..all.len()).find(|&i| {
+                all[i].starts_with(|c: char| c.is_ascii_digit())
+                    && all[i].bytes().all(|b| b.is_ascii_digit() || b == b',')
+            })
+        });
+    for (idx, &line) in all.iter().enumerate().rev() {
+        if line.is_empty() || Some(idx) == token_count {
             continue;
         }
-        // Codex prints a token count on the line following "tokens used".
-        if line.starts_with(|c: char| c.is_ascii_digit())
-            && line.bytes().all(|b| b.is_ascii_digit() || b == b',')
-            && idx > 0
-            && all[..idx].iter().rev().find(|l| !l.is_empty()) == Some(&"tokens used")
-        {
-            continue;
-        }
-        if !line.starts_with('{') {
+        let candidate = if line.starts_with('{') {
+            let event: serde_json::Value = serde_json::from_str(line).ok()?;
+            match reply_event(&event) {
+                ReplyEvent::Metadata => continue,
+                ReplyEvent::Boundary => return None,
+                ReplyEvent::Text(text) => {
+                    Cow::Owned(text.trim_end().lines().next_back()?.trim().to_owned())
+                }
+            }
+        } else {
             if is_wrapper_line(line) || is_launcher_trailer(line) {
                 continue;
             }
-            if plain_line_is_tool_output(&all[..idx]) {
-                return None;
-            }
-            return Some(Cow::Borrowed(line));
-        }
-        let event: serde_json::Value = serde_json::from_str(line).ok()?;
-        match reply_event(&event) {
-            ReplyEvent::Metadata => {}
-            ReplyEvent::Boundary => return None,
-            ReplyEvent::Text(text) => {
-                return text
-                    .lines()
-                    .rev()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty())
-                    .map(|line| Cow::Owned(line.to_owned()));
-            }
-        }
+            Cow::Borrowed(line)
+        };
+        // Old plain transcripts can contain either JSON or text from a command.
+        return (!plain_line_is_tool_output(&all[..idx])).then_some(candidate);
     }
     None
 }

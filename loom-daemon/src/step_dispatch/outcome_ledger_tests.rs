@@ -191,6 +191,32 @@ fn champion_reply_survives_launcher_trailers_tool_output_and_single_result() {
     assert_eq!(parse_champion_line(&errored, StepRole::ChampionMerge, 7), None);
 }
 
+#[test]
+fn legacy_codex_transcripts_distinguish_command_json_and_interleaved_token_counts() {
+    let held = "CHAMPION-STEP mode=pr item=7 outcome=held";
+    let quoted =
+        serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":held}});
+    let interrupted = format!("exec\ncat old-log\n succeeded in 1ms:\n{quoted}");
+    let parse = |log: &str| parse_outcome_line(log, StepRole::ChampionMerge, 7);
+    assert_eq!(parse(&interrupted), None);
+    let reply = format!("{interrupted}\ncodex\ntokens used\nChecked.\n{held}\n2,502\n");
+    assert_eq!(parse(&reply), Some(out(OutcomeClass::Noop, "held")));
+    assert_eq!(parse(&format!("{reply}42\n")), None, "a later numeric reply is terminal");
+}
+
+#[test]
+fn an_incomplete_codex_stdout_capture_has_no_terminal_reply() {
+    let held = "CHAMPION-STEP mode=pr item=7 outcome=held";
+    let start = "# LOOM_CLI_START runtime=codex stdout_capture=current";
+    let previous = format!("# LOOM_CODEX_STDOUT old\n{held}\n# LOOM_CODEX_STDOUT old");
+    for log in [
+        format!("{start}\n{previous}\n"),
+        format!("{start}\n{previous}\n# LOOM_CODEX_STDOUT current\n{held}\n"),
+    ] {
+        assert_eq!(parse_outcome_line(&log, StepRole::ChampionMerge, 7), None);
+    }
+}
+
 // ---------------------------------------------------------- the post-state
 
 #[test]

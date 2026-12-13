@@ -211,6 +211,17 @@ pub fn read_outcome_line(
         crate::step_dispatch::outcome_ledger::DispatchSection::Section(section) => section,
         _ => return None,
     };
+    // A generic outcome line takes precedence over CHAMPION-STEP at span
+    // close. On a Champion step it too must come from the terminal reply.
+    let terminal;
+    let section = if role.role_name() == "champion" {
+        terminal = crate::step_dispatch::outcome_ledger::champion_terminal_line(section)?;
+        let line = terminal.trim_matches('`');
+        line.strip_prefix(OUTCOME_PREFIX)?;
+        line
+    } else {
+        section
+    };
     section.lines().rev().find_map(|line| {
         match outcome_line_verdict(line, role.role_name(), item) {
             Some(OutcomeLineVerdict::Accepted(line)) => Some(line),
