@@ -11,9 +11,9 @@
 //! Sources, with no new crate dependency (the the former `ram_headroom` module
 //! precedent): Linux reads `/proc/meminfo`; macOS uses `vm_stat` (free +
 //! inactive pages, the `MemAvailable` analogue), `sysctl -n hw.memsize` and
-//! `sysctl -n vm.swapusage`. The worktree volume is the same single `df -Pk`
-//! sample `host.health` reads ([`crate::disk_headroom::worktree_root_disk_bytes`]),
-//! handed in by the collector.
+//! `sysctl -n vm.swapusage`. The collector passes both disk readings from
+//! [`crate::disk_headroom::sample_host_disks`] and reuses the worktree sample
+//! for `host.health`.
 
 use crate::disk_headroom::HostDiskSample;
 use crate::telemetry::ops::{MetricName, MetricPoint};
@@ -36,6 +36,12 @@ pub struct HostResources {
 }
 
 impl HostResources {
+    pub(super) fn emit_to(&self, sink: &super::OpsSink) {
+        // A reader with the old metric vocabulary must be able to replay the first envelope.
+        sink.emit_metrics(self.points());
+        sink.emit_metrics(self.root_volume_points());
+    }
+
     /// One gauge per measured legacy host-resource field (memory, swap, worktree volume).
     #[must_use]
     pub fn points(&self) -> Vec<MetricPoint> {
@@ -227,8 +233,7 @@ pub async fn record(disks: HostDiskSample) {
         return;
     };
     if let Ok(resources) = tokio::task::spawn_blocking(move || sample(disks)).await {
-        sink.emit_metrics(resources.points());
-        sink.emit_metrics(resources.root_volume_points());
+        resources.emit_to(sink);
     }
 }
 

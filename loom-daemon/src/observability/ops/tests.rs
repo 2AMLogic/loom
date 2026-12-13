@@ -725,31 +725,11 @@ fn host_root_volume_recovery_resumes_each_probe_independently() {
     };
     let (queue, sink) = sink();
     // `/` fails, then recovers to a measured 0; the worktree reading never wavers.
-    sink.emit_metrics(
-        HostResources::from(disks(Some(WORKTREE_HEALTHY), None, Some(false))).points(),
-    );
-    sink.emit_metrics(
-        HostResources::from(disks(Some(WORKTREE_HEALTHY), None, Some(false))).root_volume_points(),
-    );
-    sink.emit_metrics(
-        HostResources::from(disks(Some(WORKTREE_HEALTHY), Some(ROOT_FULL), Some(false))).points(),
-    );
-    sink.emit_metrics(
-        HostResources::from(disks(Some(WORKTREE_HEALTHY), Some(ROOT_FULL), Some(false)))
-            .root_volume_points(),
-    );
+    HostResources::from(disks(Some(WORKTREE_HEALTHY), None, Some(false))).emit_to(&sink);
+    HostResources::from(disks(Some(WORKTREE_HEALTHY), Some(ROOT_FULL), Some(false))).emit_to(&sink);
     // The worktree probe fails, then recovers to a measured 0; `/` never wavers.
-    sink.emit_metrics(HostResources::from(disks(None, Some(ROOT_HEALTHY), Some(false))).points());
-    sink.emit_metrics(
-        HostResources::from(disks(None, Some(ROOT_HEALTHY), Some(false))).root_volume_points(),
-    );
-    sink.emit_metrics(
-        HostResources::from(disks(Some(WORKTREE_FULL), Some(ROOT_HEALTHY), Some(false))).points(),
-    );
-    sink.emit_metrics(
-        HostResources::from(disks(Some(WORKTREE_FULL), Some(ROOT_HEALTHY), Some(false)))
-            .root_volume_points(),
-    );
+    HostResources::from(disks(None, Some(ROOT_HEALTHY), Some(false))).emit_to(&sink);
+    HostResources::from(disks(Some(WORKTREE_FULL), Some(ROOT_HEALTHY), Some(false))).emit_to(&sink);
 
     let queued = queue.0.lock().unwrap();
     let names: Vec<Vec<MetricName>> = queued
@@ -832,8 +812,7 @@ fn host_root_volume_batch_preserves_legacy_reader_and_new_reader_compatibility()
         root_volume_shared_with_worktree: Some(false),
         ..HostResources::default()
     };
-    sink.emit_metrics(resources.points());
-    sink.emit_metrics(resources.root_volume_points());
+    resources.emit_to(&sink);
     let queued = queue.0.lock().unwrap();
     assert_eq!(queued.len(), 2);
 
@@ -868,12 +847,17 @@ fn host_root_volume_batch_preserves_legacy_reader_and_new_reader_compatibility()
         "the root-volume batch is the one an older reader cannot decode"
     );
 
-    // A new reader accepts the old-shaped batch whole.
-    let new_decoded_old: TelemetryEnvelope = serde_json::from_str(&raw_envelopes[0]).unwrap();
-    let TelemetryRecord::MetricPoints(old_record) = new_decoded_old.record else {
-        panic!("expected metric.points");
-    };
-    assert_eq!(old_record.points.len(), 3);
+    // A current reader retains every point in both envelopes, including the measured zero.
+    for (raw, expected) in raw_envelopes
+        .iter()
+        .zip([resources.points(), resources.root_volume_points()])
+    {
+        let envelope: TelemetryEnvelope = serde_json::from_str(raw).unwrap();
+        let TelemetryRecord::MetricPoints(record) = envelope.record else {
+            panic!("expected metric.points");
+        };
+        assert_eq!(record.points, expected);
+    }
 }
 
 #[test]

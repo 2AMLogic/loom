@@ -236,12 +236,8 @@ pub fn worktree_root_disk_bytes(repo_root: &Path) -> (Option<u64>, Option<u64>) 
     parse_df_disk_bytes(&output)
 }
 
-/// Combine the two probe paths' readings. `probe` is the `df -Pk` sample for a
-/// path and `identity` its filesystem id. One probe serves both volumes when
-/// the paths share a filesystem; otherwise each is probed on its own, so a
-/// failed probe blanks only its own volume. The relationship comes from
-/// `identity` alone (distinct filesystems can report equal capacities), so it
-/// stays known when a probe fails and is `None` when an identity is unreadable.
+/// Probe each path independently. Even if their filesystem IDs match, a path
+/// can disappear before `df -Pk` runs. Only the relationship gauge uses the IDs.
 fn resolve_host_disks(
     worktree_probe: &Path,
     root_probe: &Path,
@@ -255,11 +251,7 @@ fn resolve_host_disks(
             .map_or((None, None), parse_df_disk_bytes)
     };
     let (worktree_free, worktree_total) = bytes(worktree_probe);
-    let (root_free, root_total) = if shared == Some(true) {
-        (worktree_free, worktree_total)
-    } else {
-        bytes(root_probe)
-    };
+    let (root_free, root_total) = bytes(root_probe);
     HostDiskSample {
         worktree_free,
         worktree_total,
@@ -542,22 +534,11 @@ mod tests {
     }
 
     #[test]
-    fn test_shared_filesystem_reads_one_probe_for_both_volumes() {
-        let probes = std::cell::Cell::new(0);
-        let sample = resolve_host_disks(
-            Path::new("/home/wt"),
-            Path::new(ROOT_PROBE_PATH),
-            |_| {
-                probes.set(probes.get() + 1);
-                Some(ROOT_HEALTHY_DF.into())
-            },
-            |_| Some(7),
-        );
-        assert_eq!(probes.get(), 1);
-        assert_eq!(sample.root_free, Some(kb(800)));
-        assert_eq!(sample.root_total, Some(kb(1000)));
-        assert_eq!(sample.worktree_free, sample.root_free);
-        assert_eq!(sample.worktree_total, sample.root_total);
+    fn test_shared_filesystem_keeps_each_paths_reading() {
+        // Space on one filesystem can change between the two df calls.
+        let sample = resolve(Some(df(1000, 800)), Some(df(1000, 799)), Some(7), Some(7));
+        assert_eq!((sample.worktree_free, sample.worktree_total), (Some(kb(800)), Some(kb(1000))));
+        assert_eq!((sample.root_free, sample.root_total), (Some(kb(799)), Some(kb(1000))));
         assert_eq!(sample.root_shared_with_worktree, Some(true));
     }
 
@@ -572,22 +553,24 @@ mod tests {
 
     #[test]
     fn test_a_failed_root_probe_leaves_the_worktree_readings_intact() {
-        let sample = resolve(Some(WORKTREE_HEALTHY_DF.into()), None, Some(20), Some(10));
-        assert_eq!(sample.root_free, None);
-        assert_eq!(sample.root_total, None);
-        assert_eq!(sample.worktree_free, Some(kb(4000)));
-        assert_eq!(sample.worktree_total, Some(kb(5000)));
-        assert_eq!(sample.root_shared_with_worktree, Some(false));
+        for (root_id, shared) in [(10, false), (20, true)] {
+            let sample = resolve(Some(WORKTREE_HEALTHY_DF.into()), None, Some(20), Some(root_id));
+            assert_eq!((sample.root_free, sample.root_total), (None, None));
+            assert_eq!(sample.worktree_free, Some(kb(4000)));
+            assert_eq!(sample.worktree_total, Some(kb(5000)));
+            assert_eq!(sample.root_shared_with_worktree, Some(shared));
+        }
     }
 
     #[test]
     fn test_a_failed_worktree_probe_leaves_the_root_readings_intact() {
-        let sample = resolve(None, Some(ROOT_HEALTHY_DF.into()), Some(20), Some(10));
-        assert_eq!(sample.worktree_free, None);
-        assert_eq!(sample.worktree_total, None);
-        assert_eq!(sample.root_free, Some(kb(800)));
-        assert_eq!(sample.root_total, Some(kb(1000)));
-        assert_eq!(sample.root_shared_with_worktree, Some(false));
+        for (root_id, shared) in [(10, false), (20, true)] {
+            let sample = resolve(None, Some(ROOT_HEALTHY_DF.into()), Some(20), Some(root_id));
+            assert_eq!((sample.worktree_free, sample.worktree_total), (None, None));
+            assert_eq!(sample.root_free, Some(kb(800)));
+            assert_eq!(sample.root_total, Some(kb(1000)));
+            assert_eq!(sample.root_shared_with_worktree, Some(shared));
+        }
     }
 
     #[test]
@@ -649,14 +632,15 @@ mod tests {
     fn test_sample_host_disks_measures_root_on_the_live_host() {
         let tmp = tempfile::tempdir().unwrap();
         let sample = sample_host_disks(tmp.path());
-        assert!(sample.root_free.is_some(), "df -Pk / must be measurable");
-        assert!(sample.root_total.is_some());
-        assert!(sample.worktree_free.is_some());
+        let root_free = sample
+            .root_free
+            .expect("df -Pk / must report available bytes");
+        assert!(root_free <= sample.root_total.unwrap());
+        let worktree_free = sample
+            .worktree_free
+            .expect("df -Pk must measure the worktree");
+        assert!(worktree_free <= sample.worktree_total.unwrap());
+        #[cfg(unix)]
         assert!(sample.root_shared_with_worktree.is_some());
-        if sample.root_shared_with_worktree == Some(true) {
-            assert_eq!(sample.root_free, sample.worktree_free);
-            assert_eq!(sample.root_total, sample.worktree_total);
-        }
-        assert!(sample.root_free <= sample.root_total);
     }
 }

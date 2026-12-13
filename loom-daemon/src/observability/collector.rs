@@ -1096,8 +1096,8 @@ async fn sample_snapshots(
     // OTLP-only ops sink — a no-op (no reads at all) without an OTLP exporter.
     super::ops::quota::record(workspace_root, &token_record.accounts).await;
     queue.offer(TelemetryEnvelope::new(host_id, TelemetryRecord::TokensSnapshot(token_record)));
-    // ONE `df -Pk` sample per volume per tick feeds both host.health's GB fields
-    // and the ops byte gauges (#8857 — it used to run twice).
+    // Reuse the worktree reading for both host.health's GB fields and the byte
+    // gauges (#8857). The root gauges use their own reading of `/`.
     let root = workspace_root.to_path_buf();
     let host_disks =
         tokio::task::spawn_blocking(move || crate::disk_headroom::sample_host_disks(&root))
