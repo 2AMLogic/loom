@@ -14824,7 +14824,7 @@ function write_cd_variable_root(path) {
 }
 function write_pushd_word(word,   path) {
     if (!write_cdable_search_uncertain && !("HOME" in varmap) && home ~ /^\// &&
-        word ~ /^"\$(HOME|\{HOME\})(\/[[:alnum:]_. /-]*)?"$/) {
+        word ~ /^"\$(HOME|\{HOME\})(\/[[:alnum:]_. \/-]*)?"$/) {
         path = substr(word, 2, length(word) - 2)
         sub(/^\$\{HOME\}/, "$HOME", path)
         path = expand_cd_arg(path, home)
