@@ -105,7 +105,10 @@ check_doctor() {
 }
 
 check_curator() {
-    local C="$1" where="$2"
+    local C="$1" where="$2" full="$3"
+    before "$where curator: live quota check precedes claim" "$full" 'gh api rate_limit' "labels[]=loom:curating"
+    expect "$where curator: check both budgets" "$full" '[.resources.core.remaining, .resources.graphql.remaining]'
+    expect "$where curator: low or unreadable quota defers" "$full" 'class=refused reason=pool_gate'
     expect "$where curator: pool gate runs first"      "$C" "FIRST, run the pool gate (above) and the kind probe, then claim"
     expect "$where curator: REST kind/state/label probe" "$C" "$PROBE"
     expect "$where curator: closed/frozen/operator/hard-excluded refuse" "$C" "So do \`closed\`, \`loom:frozen\`, any \`loom:operator*\` label (#11861) and a hard-exclusion label"
@@ -141,14 +144,14 @@ done
 
 echo "Test group 1: role prompts (defaults/.claude/commands/loom)"
 check_judge   "$(args "$CMDS/judge.md")"   "prompt"
-check_curator "$(args "$CMDS/curator.md")" "prompt"
+check_curator "$(args "$CMDS/curator.md")" "prompt" "$(<"$CMDS/curator.md")"
 check_builder "$(args "$CMDS/builder.md")" "prompt"
 check_doctor  "$(args "$CMDS/doctor.md")"  "prompt"
 
 echo ""
 echo "Test group 2: generated agent-skill copies carry the same gates"
 check_judge   "$(args "$SKILLS/loom-judge/SKILL.md")"   "skill"
-check_curator "$(args "$SKILLS/loom-curator/SKILL.md")" "skill"
+check_curator "$(args "$SKILLS/loom-curator/SKILL.md")" "skill" "$(<"$SKILLS/loom-curator/SKILL.md")"
 check_builder "$(args "$SKILLS/loom-builder/SKILL.md")"  "skill"
 check_doctor  "$(args "$SKILLS/loom-doctor/SKILL.md")"   "skill"
 
