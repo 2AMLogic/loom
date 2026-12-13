@@ -4597,6 +4597,34 @@ for _call16923 in 'OUT=src export OUT' 'prepare'; do
             "prepare() { OUT=src; }; test -d src || $_call16923$_redir16923 && $_write16923" "$WT_LINKED_DIR"
     done
 done
+for _call16923 in 'export OUT=src' 'OUT=src export OUT' 'prepare'; do
+    assert_allow_in_worktree "write-confinement (#16923): $_call16923 establishes its binding inside an if body" \
+        "prepare() { OUT=src; }; if test -d src; then
+    $_call16923 && $_write16923
+fi" "$WT_LINKED_DIR"
+    assert_allow_in_worktree "write-confinement (#16923): $_call16923 establishes its binding inside a guarded brace group" \
+        "prepare() { OUT=src; }; test -d src && { $_call16923 && $_write16923; }" "$WT_LINKED_DIR"
+    assert_allow_in_worktree "write-confinement (#16923): $_call16923 establishes its binding after a same-line then" \
+        "prepare() { OUT=src; }; if test -d src; then $_call16923 && $_write16923; fi" "$WT_LINKED_DIR"
+    assert_deny_in_worktree "write-confinement (#16923): $_call16923 is uncertain after its enclosing branch rejoins" \
+        "prepare() { OUT=src; }; if test -d src; then $_call16923 && :; fi; $_write16923" "$WT_LINKED_DIR"
+    assert_deny_in_worktree "write-confinement (#16923): $_call16923 may be skipped by a local OR in the body" \
+        "prepare() { OUT=src; }; if test -d src; then : || $_call16923 && $_write16923; fi" "$WT_LINKED_DIR"
+done
+
+assert_allow_in_worktree "write-confinement (#16923): a compound array preserves an adjacent scalar" \
+    "OUT=src FLAGS=(one two); $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): the lexer resumes after quoted parentheses in an array" \
+    "FLAGS=('one )' 'two (') OUT=src; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a declaration retains the scalar next to a compound array" \
+    "declare FLAGS=(one two) OUT=src; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a scalar next to an array append persists along the success path" \
+    "test -d src && FLAGS+=(one two) OUT=src && $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a scalar next to an array append is uncertain after its guard" \
+    "test -d src && FLAGS+=(one two) OUT=src && :; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): an array assignment makes its own scalar value uncertain" \
+    "OUT=src; OUT=(one two); $_write16923" "$WT_LINKED_DIR"
+
 assert_allow_in_worktree "write-confinement (#16923): the function result survives a descriptor split on the success path" \
     "prepare() { OUT=/tmp; }; prepare 2>&1 >/dev/null && $_write16923" "$WT_LINKED_DIR"
 assert_deny_in_worktree "write-confinement (#16923): a function call opens its own redirects before assigning" \

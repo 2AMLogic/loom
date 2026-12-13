@@ -2859,12 +2859,17 @@ function skip_assign_words(s,   n, i, C) {
 }
 # Return the first character after a word. The write scan also uses this
 # walk to find the next redirection after an operand, respecting quotes,
-# escapes and expansions the same way as for assignments.
-function shell_word_end(C, n, i, redirs,   c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, process_subst) {
+# escapes and expansions the same way as for assignments. When array_value
+# is set, i points at the opening parenthesis of a compound assignment.
+function shell_word_end(C, n, i, redirs, array_value,   c, nx, lvl, q, qs, par, kind, SQ, DQ, BQ, process_subst) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
     lvl = 0
+    if (array_value) {
+        kind[++lvl] = "P"
+        i++
+    }
     while (i <= n) {
         c = C[i]
         nx = (i < n) ? C[i + 1] : ""
@@ -2886,7 +2891,15 @@ function shell_word_end(C, n, i, redirs,   c, nx, lvl, q, qs, par, kind, SQ, DQ,
             if (c == DQ) { qs[lvl] = DQ; i++; continue }
             if (lvl > 0 && kind[lvl] == "P") {
                 if (c == "(") { par[lvl]++; i++; continue }
-                if (c == ")") { if (par[lvl] > 0) par[lvl]--; else lvl--; i++; continue }
+                if (c == ")") {
+                    if (par[lvl] > 0) par[lvl]--
+                    else {
+                        lvl--
+                        if (array_value && !lvl) return i + 1
+                    }
+                    i++
+                    continue
+                }
             }
             if (lvl > 0 && kind[lvl] == "C") {
                 if (c == "{") { par[lvl]++; i++; continue }
@@ -2911,6 +2924,7 @@ function shell_word_end(C, n, i, redirs,   c, nx, lvl, q, qs, par, kind, SQ, DQ,
         }
         i++
     }
+    if (array_value) return 0
     return i <= n ? i : n + 1
 }
 # A complete preceding command can contain quoted arguments, escaped bytes,
@@ -12937,10 +12951,12 @@ function write_rejoin_redirects(text, first,   k) {
 # Split the simple command into words for the option and directory builtins.
 # A redirect and its operand can appear between any two words, even without spaces.
 # The target scan still handles those redirects in the original segment.
-function write_option_words(text, words,   chars, size, pos, start, end, count, op, redirect, operand, c) {
+function write_option_words(text, words,   chars, size, pos, start, end, count, op, redirect, operand, c, may_have_array, array_at) {
     write_options_redirected = 0
+    write_has_array = write_array_dynamic = 0
     write_hd_count = write_hd_stdin = write_hd_strip = 0
     write_hd_word = ""
+    may_have_array = index(text, "=(")
     size = split(text, chars, "")
     pos = 1
     while (pos <= size) {
@@ -12957,9 +12973,21 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
             write_options_redirected = 1
             while (chars[start] == " " || chars[start] == "\t") start++
         }
-        end = shell_word_end(chars, size, start, 1)
-        if (end == start) return 0
-        operand = unmask_ws(substr(text, start, end - start))
+        if (!op && may_have_array && match(substr(text, start), /^[A-Za-z_][A-Za-z0-9_]*\+?=\(/)) {
+            array_at = start + RLENGTH - 1
+            end = shell_word_end(chars, size, array_at, 1, 1)
+            if (!end) return 0
+            write_has_array = 1
+            # The array is one assignment word, but has no proved scalar
+            # value. An expansion in its elements can change other bindings.
+            cmdword_static(unmask_ws(substr(text, array_at + 1, end - array_at - 2)))
+            if (CMDW_UNKNOWN) write_array_dynamic = 1
+            operand = substr(text, start, array_at - start) AMBIG
+        } else {
+            end = shell_word_end(chars, size, start, 1)
+            if (end == start) return 0
+            operand = unmask_ws(substr(text, start, end - start))
+        }
         if (!op) words[++count] = operand
         else {
             redirect = substr(text, pos, op)
@@ -13442,11 +13470,12 @@ function record_scoped_assignment(word, chain,   name) {
     vchain[name] = ((name in vchain) ? vchain[name] " " : "") chain
 }
 # End of the portion of an AND list that can run only after this command
-# succeeds. A preceding AND in this list still requires this command to have
-# run on that path. A grouped right-hand command includes its body. A
-# semicolon, newline, background separator or OR branch rejoins the other paths.
-function assignment_success_end(last,   cmd, ids, close_at) {
-    if (_asg_op_after(last) != "&&" || write_negated || conditional_write_context("", 1)) return 0
+# succeeds. An enclosing guard decides whether this list runs at all. Only
+# an OR immediately before this command in its own list can skip the
+# command and still enter its AND continuation.
+function assignment_success_end(last,   scope, cmd, ids, close_at) {
+    scope = write_list_scope(sw_depth, write_case_list[i])
+    if (_asg_op_after(last) != "&&" || write_negated || sw_pending || previous_op[scope] == "||") return 0
     while ((cmd = _asg_next(last)) > last) {
         last = cmd
         if (seg_self[cmd] != "") {
@@ -13500,12 +13529,12 @@ function join_write_assignments(at,   k) {
     }
     delete success_assign_count[at]
 }
-function conditional_write_context(verb, success_path,   depth, scope, op) {
+function conditional_write_context(verb,   depth, scope, op) {
     if (control_depth || write_case_list[i]) return 1
     for (depth = 0; depth <= sw_depth; depth++) {
         scope = write_list_scope(depth, 0)
         op = previous_op[scope]
-        if (op == "||" || (op == "&&" && (!success_path || depth != sw_depth))) return 1
+        if (op == "||" || op == "&&") return 1
         if (verb == "unset" && op == "|" && write_pipeline_mode(command_start[scope]) < 0) return 1
     }
     return 0
@@ -13513,7 +13542,7 @@ function conditional_write_context(verb, success_path,   depth, scope, op) {
 # Bash exports or marks readonly the matching prefix bindings. Literal
 # unrelated operands leave them temporary. A dynamic operand, an attribute
 # we cannot model, or a possibly shadowed builtin cannot establish a value.
-function defer_declaration_prefixes(words, first, count, last,   verb, arg, flags, name, word, value, uncertain, plain, k, mentioned, assigned, posix, declaration, redirected) {
+function defer_declaration_assignments(words, first, count, last,   verb, arg, flags, name, word, value, uncertain, plain, k, mentioned, assigned, posix, declaration, redirected) {
     verb = cmdword_static(words[first])
     arg = first + 1
     uncertain = CMDW_UNKNOWN
@@ -13540,9 +13569,9 @@ function defer_declaration_prefixes(words, first, count, last,   verb, arg, flag
         arg++
     }
     plain = ((verb ~ /^(export|readonly)$/ && flags ~ /^(-p+)*$/) ||
-             (verb ~ /^(declare|typeset)$/ && flags ~ /^(-[xr]+)+$/))
+             (verb ~ /^(declare|typeset|local)$/ && flags ~ /^(-[xr]+)*$/))
     if (posix == 1 && verb ~ /^(:|set|times)$/) plain = 1
-    if (!direct_shell_segment(i) || write_negated) plain = 0
+    if (!direct_shell_segment(i) || write_negated || write_array_dynamic) plain = 0
     for (; declaration && arg <= count; arg++) {
         word = cmdword_static(words[arg])
         if (words[arg] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) {
@@ -13566,21 +13595,24 @@ function defer_declaration_prefixes(words, first, count, last,   verb, arg, flag
 }
 # Read the complete simple command with the same redirect/word lexer as the
 # directory tracker. Assignment and redirect words may occur in any order.
-function record_write_assignments(text, declaration,   words, count, first, k, last, hdc, verb, quoted) {
+function record_write_assignments(text, control_prefixed,   words, count, first, k, last, hdc, verb, word) {
     text = write_rejoin_redirects(text, i)
     last = write_redirect_end
     count = write_option_words(text, words)
     first = 1
     while (first <= count && words[first] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) first++
-    if (first > 1 && (declaration != "" || first > count)) {
+    if (first > count) {
         for (k = 1; k < first; k++) {
-            if (declaration != "") defer_assignment(words[k], last, write_options_redirected)
-            else record_scoped_assignment(words[k], cur_chain)
+            word = words[k]
+            if (write_array_dynamic) sub(/\+?=.*/, "=" AMBIG, word)
+            if (write_has_array || control_prefixed) defer_assignment(word, last, write_options_redirected || write_negated)
+            else record_scoped_assignment(word, cur_chain)
         }
         return
     }
-    if (first > 1) defer_declaration_prefixes(words, first, count, last)
-    if (write_hd_count != 1 || !write_hd_stdin || first > count ||
+    if (first > 1 || words[1] ~ /^(export|readonly|declare|typeset|local)$/)
+        defer_declaration_assignments(words, first, count, last)
+    if (write_hd_count != 1 || !write_hd_stdin ||
         (_ov_depth && !_ov_quoted[_ov_depth])) return
     verb = cmdword_static(words[first])
     if (verb !~ /^(bash|sh|zsh|dash|ksh)$/ || write_function_binding(verb) || binding_uncertain ||
@@ -14481,6 +14513,11 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # still scanned for write idioms below (the `A=1 cmd …` env-var
             # prefix shape), so recognizing an assignment never causes a
             # command in the same segment to be skipped.
+            # Use the same command position as the directory tracker. A
+            # same-line then/else or case pattern may precede the assignment.
+            assign_start = origlen - length(seg) + 1
+            control_prefixed = simple_start > assign_start
+            assign_text = substr(wsegs[i], control_prefixed ? simple_start : assign_start)
             declaration = ""
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
                 declaration = substr(wsegs[i], origlen - length(seg) + 1)
@@ -14492,9 +14529,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             if (!sudo_stripped && !redir_entry[i - 1] &&
                 (!_ov_depth || _ov_quoted[_ov_depth]) &&
                 ((!_asg_data(i) && !seg_inq[i]) || (i in _asg_hdeval)) &&
-                (seg ~ /^([A-Za-z_][A-Za-z0-9_]*\+?=|[0-9]*[<>]|&>|\{[A-Za-z_][A-Za-z0-9_]*\}[<>])/ || index(seg, "<<")))
-                record_write_assignments(substr(wsegs[i], origlen - length(seg) + 1), declaration)
-            write_env_prefix = (seg ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/)
+                (assign_text ~ /^([A-Za-z_][A-Za-z0-9_]*\+?=|(export|readonly|declare|typeset|local)[ \t]|[0-9]*[<>]|&>|\{[A-Za-z_][A-Za-z0-9_]*\}[<>])/ ||
+                 index(assign_text, "<<")))
+                record_write_assignments(assign_text, control_prefixed)
+            write_env_prefix = (seg ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/ || assign_text ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/)
             while ((_alen = match_assignword(seg, 1)) > 0) seg = substr(seg, _alen + 1)
             # A segment that was NOTHING but assignments writes nothing.
             # Anything left over keeps flowing into the command scan below
