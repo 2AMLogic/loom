@@ -9,7 +9,7 @@ use std::path::Path;
 use crate::claim_reconciliation::VerdictKind;
 use crate::telemetry::trace::journal::forge_output::{has_ambient_context, record_labels};
 use crate::verdict_gate::{self as gate, Decision, GateInput};
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
 fn verdict_or_exit(cmd: &str, verdict: &str) -> VerdictKind {
@@ -393,6 +393,99 @@ pub(crate) fn verdict_proof(pr: u64, repo: Option<&str>, sha: Option<&str>) -> R
     let (line, code) = proof.render(repo, pr);
     println!("{line}");
     std::process::exit(code)
+}
+
+/// Run the dispatcher's PR-local classification and head check with fresh
+/// forge data. The caller still uses the normal Judge lease and verdict gates.
+pub(crate) fn second_review(pr: u32) -> Result<()> {
+    use crate::step_dispatch::gather::second_review_at_head;
+    use crate::work_finder::step_item::{
+        classify, HostInput, Inputs, PullInput, PullMarkers, TrustedComments,
+    };
+    use std::collections::HashMap;
+
+    #[derive(serde::Deserialize)]
+    struct Label {
+        name: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Head {
+        sha: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Pull {
+        state: String,
+        head: Head,
+        labels: Vec<Label>,
+        #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+        body: Option<String>,
+    }
+
+    let root = super::forge_identity_cmd::workspace();
+    let repo = crate::release_resolve::host::repo_slug(&root).context("resolve GitHub origin")?;
+    let policy = crate::comment_trust::TrustPolicy::for_root(&root);
+    let listing =
+        crate::comment_trust::records::fetch_comment_listing(&repo, &pr.to_string(), &root, false)
+            .context("read PR comments")?;
+    let records = crate::comment_trust::parse_listing(&listing).context("parse PR comments")?;
+    let trusted = TrustedComments::filtered(&policy, records);
+    let markers = PullMarkers::from_trusted_bounded(
+        &trusted,
+        &repo,
+        pr,
+        crate::hyperparams::review_thrash_heads(&root),
+    );
+
+    // Read the current body, labels and head after the thread so a park or
+    // head change during the comment read is visible before the caller claims.
+    let path = format!("repos/{repo}/pulls/{pr}");
+    let out =
+        crate::script_helpers::gh_read("verdict.second_review", &["api", &path], &root, false);
+    let pull: Pull = serde_json::from_slice(
+        &out.ok_output()
+            .context("read PR for independent review")?
+            .stdout,
+    )
+    .context("parse PR for independent review")?;
+    ensure!(matches!(pull.state.as_str(), "open" | "closed"), "invalid PR state");
+    let head = pull.head.sha;
+    ensure!(
+        head.len() == 40 && head.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "invalid PR head SHA"
+    );
+    if pull.state == "open" {
+        let mut items = classify(&Inputs {
+            pulls: vec![PullInput {
+                number: pr,
+                labels: pull.labels.into_iter().map(|label| label.name).collect(),
+                body: pull.body,
+                markers,
+                ..PullInput::default()
+            }],
+            host: HostInput {
+                extra_skip_labels: crate::work_finder::resolve_extra_skip_labels_with_config(
+                    &crate::work_finder::read_work_finder_config(&root),
+                ),
+                ..HostInput::default()
+            },
+            ..Inputs::default()
+        });
+        second_review_at_head(&mut items, &HashMap::from([(pr, head.clone())]));
+        let eligible = items
+            .first()
+            .and_then(|item| item.second_review.as_ref())
+            .is_some_and(|review| {
+                review.exclude_runtimes.is_empty()
+                    || gate::independent::own_runtime()
+                        .is_some_and(|runtime| !review.exclude_runtimes.contains(&runtime))
+            });
+        if eligible {
+            println!("LOOM-SECOND-REVIEW ELIGIBLE head={head}");
+            return Ok(());
+        }
+    }
+    println!("LOOM-SECOND-REVIEW INELIGIBLE");
+    std::process::exit(10)
 }
 
 /// The label names on a REST pull object (`labels[].name`).

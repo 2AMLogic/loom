@@ -1176,6 +1176,14 @@ pub(crate) enum ForgeAction {
         sha: Option<String>,
     },
 
+    /// Check whether this runtime can claim the live head for an independent
+    /// Judge review. Read-only. Exits 0 (prints the head), 10 (ineligible),
+    /// or 1 (unreadable).
+    SecondReview {
+        /// The PR number in the current GitHub checkout.
+        pr: u32,
+    },
+
     /// `forge verdict-lock acquire|release <pr> --repo R` (#10581) — the
     /// per-PR host lock `post-verdict.sh` holds across its gate read, comment
     /// post and label transition, so a rival verdict cannot land in between
@@ -1450,6 +1458,9 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
         }
         ForgeAction::VerdictProof { pr, repo, sha } => {
             return super::forge_verdict_cmd::verdict_proof(pr, repo.as_deref(), sha.as_deref());
+        }
+        ForgeAction::SecondReview { pr } => {
+            return super::forge_verdict_cmd::second_review(pr);
         }
         ForgeAction::VerdictReconcile {
             pr,

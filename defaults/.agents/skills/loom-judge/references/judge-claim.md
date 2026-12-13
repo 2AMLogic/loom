@@ -287,4 +287,19 @@ change the stand-down behavior to accommodate this sweep.
 
 ## Independent Second Review (#16709)
 
-**Independent second review (#16709).** A protected PR (Champion's hold) needs two approvals of one head from two different runtimes, and the daemon draws a Judge step for a `loom:pr` PR whose proof is still one runtime short, on a runtime other than the first. So with `loom:pr` (alone of the verdict labels) **and** `loom:blocked` plus Champion's trusted protected hold (`champion:protected-merge state=waiting head=<live head>`, no later `state=independent`) — an ordinary approved PR without that hold stays a no-op — run `loom-daemon forge verdict-proof <n>`. Its line `LOOM-VERDICT-PROOF INCOMPLETE … head=<sha> runtimes=<list> awaiting-second-runtime…` (exit 10), (or `no-attributed-approval`, the first bound review, which excludes no runtime), with `$LOOM_RUNTIME` set and not in `<list>` for the former, makes this pass the second review: claim exactly as step 2 (PR lease, then add `loom:reviewing`), review `<sha>` (the live head; it is the one approved), and post through `post-verdict.sh`, whose gate posts a different-runtime approval of the same head instead of deduping it. Changes requested are posted as usual. Any other answer (COMPLETE, another reason, your runtime listed, no `$LOOM_RUNTIME`, exit 1 or 2) keeps the no-op. Only a daemon-dispatched Judge counts toward the proof: an approval counts only when a daemon Judge step lease on the PR records the session and runtime, so an in-session run reviews for the record but never completes it.
+A protected PR needs two approvals of the same head from different runtimes.
+With `loom:pr` as the sole verdict and no review request, run
+`loom-daemon forge second-review <number>` before the PR lease. This uses the
+dispatcher's protected-review decision on the live PR and its trusted thread.
+The decision accounts for blocked-label aliases, newer human parks, Doctor
+cycle and review-thrash caps, and the hold's head. When no approval has been
+attributed, any runtime can supply the first bound review. When one runtime
+has approved, `$LOOM_RUNTIME` must identify a different runtime.
+
+- Exit 0 prints `LOOM-SECOND-REVIEW ELIGIBLE head=<sha>`. Claim as Primary
+  Queue step 2, verify the worktree still matches that SHA, and post through
+  `post-verdict.sh`. A daemon Judge lease must bind the runtime and session for
+  an approval to count. Changes requested are posted as usual.
+- Exit 10 means ineligible. An ordinary approved PR stays `noop` /
+  `already_judged` during automated review.
+- Other exits mean `failed` / `probe_failed`. Leave the PR unclaimed.

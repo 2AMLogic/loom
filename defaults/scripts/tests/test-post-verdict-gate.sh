@@ -82,9 +82,16 @@ if [[ "${1:-}" == "api" ]]; then
   # #16539: every REST read, for assertions on which repository was asked.
   [[ "$method" == GET && -n "$path" ]] && echo "$path" >> "$D/rest.log"
   # the #10485 final head compare reads exactly pulls/<N> (not /reviews, /comments)
-  # (#16709: `forge verdict-proof` reads the same object without --jq, as JSON.)
+  # The verdict proof and second-review gate read the whole object.
   if [[ "$method" == GET && "$path" =~ ^repos/owner/repo/pulls/[0-9]+$ ]]; then
-    if [[ -n "$jqf" ]]; then cat "$D/cur-sha"; else printf '{"head":{"sha":"%s"},"labels":%s}\n' "$(cat "$D/cur-sha")" "$(jq -R '{name: .}' < "$D/labels.txt" | jq -sc .)"; fi; exit 0; fi
+    if [[ -n "$jqf" ]]; then
+      cat "$D/cur-sha"
+    else
+      jq -Rn --arg sha "$(cat "$D/cur-sha")" --rawfile body "$D/pr-body" \
+        '{state:"open", head:{sha:$sha}, body:$body, labels:[inputs | {name:.}]}' < "$D/labels.txt"
+    fi
+    exit 0
+  fi
   # #13927: a wedged formal-reviews read — the reconciliation gate's fetch
   # never writes and never exits on its own.
   [[ -f "$D/rev-hang" && "$path" == *"/reviews"* ]] && sleep 30
@@ -238,6 +245,7 @@ cd "$STUB_DIR/checkout" || exit 2
 
 HEAD=846ed44c14e7dd4e87bf17efb554bca0d57c05b2
 printf %s "$HEAD" > "$STUB_DIR/cur-sha"
+: > "$STUB_DIR/pr-body"
 MOVED=ed058db8c14e7dd4e87bf17efb554bca0d57c05b
 OVERRULE="the flaky check was re-run green on this head; the size concern was withdrawn upstream"
 
@@ -879,6 +887,52 @@ contains "the verdict marker is unchanged" "$(jq -r '.[-1].body' "$STUB_DIR/comm
 proof
 check "one approval: proof exit 10" 10 "$PRC"
 contains "one approval: waits for a second runtime" "$PROOF" "INCOMPLETE repo=owner/repo pr=16709 head=$HEAD runtimes=claude awaiting-second-runtime"
+
+echo "== Targeted Judge checks protected-review eligibility before claiming =="
+second_review() {
+  local expected="$1" description="$2" output rc
+  output="$(LOOM_RUNTIME="$3" "$LOOM_DAEMON_BIN" forge second-review 16709 2>&1)"; rc=$?
+  check "$description (exit), output: $output" "$expected" "$rc"
+  if [[ "$expected" == 0 ]]; then
+    check "$description (head)" "LOOM-SECOND-REVIEW ELIGIBLE head=$HEAD" "$output"
+  fi
+}
+second_review 10 "ordinary approved PR" codex
+approval_thread="$(cat "$STUB_DIR/comments.json")"
+hold="$(jq -n --arg head "$HEAD" '{
+  id: 20,
+  user: {login: "a-champion", type: "User"},
+  author_association: "MEMBER",
+  body: ("<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head=" + $head
+    + " -->\n<!-- champion:protected-merge state=waiting head=" + $head + " -->")
+}')"
+protected_thread="$(jq --argjson hold "$hold" '. + [$hold]' <<<"$approval_thread")"
+state "$protected_thread" loom:pr loom:needs-capability
+cat > "$STUB_DIR/pr-body" <<'BODY'
+<!-- loom:park Blocked by: (unstated) by=champion at=2026-12-01T00:00:00Z reason="champion merge-risk hold" -->
+BODY
+second_review 0 "waiting protected PR with a retired blocked label" codex
+second_review 10 "waiting protected PR on the already-counted runtime" claude
+printf %s "$MOVED" > "$STUB_DIR/cur-sha"
+second_review 10 "the hold is for a previous head" codex
+printf %s "$HEAD" > "$STUB_DIR/cur-sha"
+cat >> "$STUB_DIR/pr-body" <<'BODY'
+<!-- loom:park Blocked by: (unstated) by=human at=2026-12-06T00:00:00Z reason="operator hold" -->
+BODY
+second_review 10 "same PR after a newer human park" codex
+check "eligibility left lease comments unchanged" "$protected_thread" "$(cat "$STUB_DIR/comments.json")"
+check "eligibility left labels unchanged" "loom:pr loom:needs-capability " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+: > "$STUB_DIR/pr-body"
+cap_thread="$(jq --argjson id 30 '. + [{
+  id: $id, body: "<!-- loom:doctor-cycle-cap -->", user: {login: "a-champion", type: "User"}, author_association: "MEMBER"
+}]' <<<"$protected_thread")"
+state "$cap_thread" loom:pr loom:blocked
+second_review 10 "waiting PR after the Doctor cycle cap" codex
+state "$(jq -n --argjson hold "$hold" '[$hold]')" loom:pr loom:blocked
+second_review 0 "waiting PR needing its first attributable review" claude
+state "$protected_thread" loom:pr loom:blocked loom:review-requested
+second_review 10 "explicit review request uses the regular queue" codex
+state "$approval_thread" loom:pr
 
 echo "== #16709: a same-runtime repeat is still deduped and proves nothing more =="
 rm -f "$STUB_DIR/posted.log"

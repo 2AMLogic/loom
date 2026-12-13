@@ -84,19 +84,18 @@ PROBE="(.pull_request != null), .state, ([.labels[].name]"
 GITEA_VIEW="loom-daemon forge pr view <number> --json number,state,labels,headRefOid,mergeable"
 GITEA_CRED="\`GITEA_URL\` and \`GITEA_TOKEN\`"
 
-check_second_review() {
-    local prompt="$1" where="$2"
-    before "$where judge checks proof before skipping an approved PR" "$prompt" 'loom-daemon forge verdict-proof' "$3"
-    expect "$where judge requires the precise proof reason" "$prompt" 'awaiting-second-runtime'
-    expect "$where judge checks the current runtime" "$prompt" "\$LOOM_RUNTIME"
-    expect "$where judge checks the proof exit code" "$prompt" 'exit 10'
-    expect "$where judge covers the first bound review" "$prompt" 'no-attributed-approval'
-    expect "$where judge requires Champion's protected hold" "$prompt" 'state=waiting head=<live head>'
-    expect "$where judge requires the blocked label" "$prompt" 'loom:blocked'
-    expect "$where judge leaves an ordinary approved PR judged" "$prompt" 'ordinary approved PR'
+check_judge_stage() {
+    local prompt="$1" where="$2" claim="$3"
+    before "$where judge checks protected-review eligibility before claiming" "$prompt" 'loom-daemon forge second-review' "$claim"
+    expect "$where judge gives a review request precedence over changes-requested" "$prompt" '`loom:review-requested` takes precedence over verdict labels'
+    expect "$where judge checks eligibility only on an approved PR without a review request" "$prompt" '`loom:pr` as sole verdict without a review request'
+    expect "$where judge stops on an unreadable eligibility check" "$prompt" '`failed` / `probe_failed`'
 }
 
-check_second_review "$(<"$REPO_ROOT/defaults/roles/minimal/judge.md")" "minimal" "already_judged"
+minimal_judge="$(<"$REPO_ROOT/defaults/roles/minimal/judge.md")"
+check_judge_stage "$minimal_judge" "minimal" 'loom-daemon lease pr claim'
+expect "minimal judge scopes the existing-verdict no-op to unqueued PRs" "$minimal_judge" 'Without `loom:review-requested`, skip existing verdicts'
+expect "minimal judge denies ineligible protected reviews" "$minimal_judge" 'Exit 10 is ineligible'
 
 check_judge() {
     local J="$1" where="$2"
@@ -107,7 +106,7 @@ check_judge() {
     expect "$where judge: the Gitea read names the inherited credential" "$J" "$GITEA_CRED"
     expect "$where judge: fallback PRs stay review-only" "$J" "\"Fallback Queue\" rules (guard, review only, never claim or label)"
     expect "$where judge: a priority label alone is unlabelled" "$J" "Neither those nor a verdict label (e.g. only \`loom:important\`)"
-    check_second_review "$J" "$where" "A verdict label without"
+    check_judge_stage "$J" "$where" "claim exactly as Primary Queue step 2"
     expect "$where judge: a judged PR is a no-op"      "$J" "A verdict label without \`loom:review-requested\` → no-op"
     expect "$where judge: outcome line"                "$J" "LOOM_STEP_OUTCOME role=judge"
     before "$where judge: probe precedes the claim"    "$J" "$PROBE" "claim exactly as Primary Queue step 2"
