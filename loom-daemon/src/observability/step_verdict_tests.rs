@@ -2190,7 +2190,9 @@ fn claude_output_mode_and_journal_drain_preserve_champion_reply_provenance() {
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
             .env("HOME", dir.path())
-            .env("TMPDIR", dir.path())
+            // A direct text launch must retain its stdout evidence even when
+            // a capture file cannot be created. Retry mode has its own monitor.
+            .env("TMPDIR", if args == default { log.as_path() } else { dir.path() })
             .env("LOOM_WORKSPACE", dir.path())
             .env("LOOM_SPAWN_NO_EXPORT", "1")
             .env("LOOM_SWEEP_NICE", "0")
@@ -2266,6 +2268,79 @@ fn champion_test_step(
         launch_rejection: None,
         sandbox_unavailable: false,
         attempt: Default::default(),
+    }
+}
+
+// Freehand's CLI returns JSON, but its launcher has already decoded the summary.
+#[cfg(unix)]
+#[test]
+fn freehand_summary_is_read_once_by_all_champion_consumers() {
+    use crate::step_dispatch::step_end;
+    use std::{fs, io::Write, process::Command};
+
+    const SWEEP: &str = "step-champion_merge-7-1";
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let adapter =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults/scripts/spawn-freehand.sh");
+    let cli = dir.path().join("freehand");
+    crate::exec_test_support::write_executable(
+        &cli,
+        "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' \"$EVENT\"\n",
+    );
+    let held = format!("CHAMPION-STEP mode=pr item=7 outcome=held head={HEAD}");
+    let release = journal(vec![JournalEntry::Released {
+        at: t(3),
+        number: 7,
+        outcome: "skipped".into(),
+        reason: Some("ci_pending".into()),
+    }]);
+    let ended = champion_test_step(&log, SWEEP, 7);
+    for (summary, expected) in [
+        (
+            format!("CI is pending. Previous run:\n{}", codex_agent_message(&held)),
+            "ci_pending",
+        ),
+        (format!("Checked the current PR.\n{held}"), "held"),
+    ] {
+        let mut sink = fs::File::create(&log).unwrap();
+        sink.write_all(champion_dispatch_header(SWEEP, 7).as_bytes())
+            .unwrap();
+        let event = serde_json::json!({"type": "result", "status": "ok", "summary": summary});
+        let exit = Command::new("bash")
+            .arg(&adapter)
+            .args(["-p", "/loom:champion --pr 7"])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", dir.path())
+            .env("TMPDIR", dir.path())
+            .env("LOOM_WORKSPACE", dir.path())
+            .env("LOOM_FREEHAND_BIN", &cli)
+            .env("EVENT", event.to_string())
+            .stdout(sink.try_clone().unwrap())
+            .stderr(sink)
+            .status()
+            .unwrap();
+        assert!(exit.success(), "{}", fs::read_to_string(&log).unwrap());
+        let output = fs::read_to_string(&log).unwrap();
+        let start = "# LOOM_CLI_START runtime=freehand";
+        let declared = format!("{start} output_format=text");
+        assert!(output.lines().any(|line| line == declared));
+        for body in [&output, &output.replacen(&declared, start, 1)] {
+            fs::write(&log, body).unwrap();
+            let (span, row) = champion_span_and_verdict(&log, SWEEP, 7, "freehand", Some(&release));
+            assert_eq!(class_reason(&row), ("noop", expected));
+            let line = step_end::outcome_line(&ended);
+            if expected == "held" {
+                assert_eq!(span["loom.step.outcome.reason"], "held");
+                assert_eq!(line.unwrap().evaluated_head.as_deref(), Some(HEAD));
+            } else {
+                assert_eq!(span["loom.step.outcome.class"], "none");
+                assert_eq!(line, None);
+            }
+        }
     }
 }
 

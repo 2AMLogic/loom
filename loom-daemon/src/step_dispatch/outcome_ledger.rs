@@ -737,7 +737,8 @@ fn champion_reply<'a>(section: &'a str, suffix: &'a str) -> Option<Cow<'a, str>>
                 )
                 .map(Cow::Borrowed);
             }
-            (_, Some("output_format=text")) => ReplyFormat::Text {
+            // Older Freehand launches also printed the already-decoded summary.
+            (_, Some("output_format=text")) | ("freehand", None) => ReplyFormat::Text {
                 codex_transcript: runtime == "codex",
             },
             (_, Some("output_format=json" | "output_format=stream-json"))

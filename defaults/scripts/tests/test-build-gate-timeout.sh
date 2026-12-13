@@ -478,6 +478,56 @@ if [[ -f "$WRAPPER" ]]; then
     assert_single_exit_trap "$WRAPPER" "_wrapper_exit_cleanup" "claude-wrapper.sh"
     assert_handler_does_both "$WRAPPER" "_wrapper_exit_cleanup" \
         "clear_retry_state" "loom_reap_own_process_group" "claude-wrapper.sh"
+    # Use a private group just like the dispatcher. Signal only the launcher
+    # PID, so a successful cancellation actually exercises its EXIT cleanup.
+    if python3 - "$WRAPPER" "$STUB_DIR" <<'PY'
+import os, pathlib, signal, subprocess, sys, time
+
+wrapper, root = sys.argv[1], pathlib.Path(sys.argv[2])
+cli, pidfile = root / "claude", root / "capture.pid"
+for cancel in (False, True):
+    # On a normal exit the sleeper deliberately inherits the stdout pipe.
+    command = 'echo $$ > "$PIDFILE"; exec sleep 60' if cancel else (
+        'sleep 60 & echo $! > "$PIDFILE"; printf "reply without final newline"'
+    )
+    cli.write_text("#!/bin/sh\n" + command + "\n")
+    cli.chmod(0o755)
+    env = dict(PATH=f"{root}:/usr/bin:/bin", HOME=str(root), PIDFILE=str(pidfile),
+               LOOM_CLAUDE_REPLY_ID="fixture", TMPDIR=str(cli))
+    run = subprocess.Popen([wrapper, "--loom-capture-reply", "-p", "fixture"], env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        deadline = time.monotonic() + 10
+        while not pidfile.exists() or not pidfile.stat().st_size:
+            if run.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError("fixture CLI failed to start")
+            time.sleep(0.02)
+        pid = int(pidfile.read_text())
+        if cancel:
+            run.terminate()
+        stdout, stderr = run.communicate(timeout=10)
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                               capture_output=True).stdout.strip()
+        assert not state or state.startswith(b"Z"), (pid, state)
+        if cancel:
+            assert run.returncode != 0 and b"LOOM_CLAUDE_STDOUT_END" not in stderr, stderr
+        else:
+            assert run.returncode == 0 and stdout == b"reply without final newline", stderr
+            assert b"\nreply without final newline\n# LOOM_CLAUDE_STDOUT_END fixture\n" in stderr, stderr
+    finally:
+        try:
+            os.killpg(run.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        run.wait()
+        if pidfile.exists():
+            pidfile.unlink()
+PY
+    then
+        pass "direct Claude capture reaps children on success and cancellation"
+    else
+        fail "direct Claude capture left a running child or lost the reply"
+    fi
 else
     fail "claude-wrapper.sh not found at $WRAPPER"
 fi

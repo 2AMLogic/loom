@@ -52,42 +52,57 @@ set -euo pipefail
 # print-mode reply. Publish its last line after a successful CLI exit.
 _reply_id="${LOOM_CLAUDE_REPLY_ID:-}"
 unset LOOM_CLAUDE_REPLY_ID
-_reply_file=""
-tee_claude_reply() {
-    # A full capture volume must not turn a partial reply into a verdict.
-    tee "${_reply_file:-/dev/null}" || { [[ -z "$_reply_file" ]] || rm -f "$_reply_file"; }
-}
 run_claude_with_reply() {
-    local monitor="$1" rc=0
-    shift
-    _reply_file=$(mktemp) || _reply_file=""
-    if [[ -n "$monitor" ]]; then
-        # stderr goes straight to the monitor's pipe. The inner tee copies
-        # stdout to that same pipe, so the outer tee waits for both streams.
-        claude "$@" 2>&1 > >(tee_claude_reply) | tee "$monitor"
-        rc=${PIPESTATUS[0]}
-    else
-        claude "$@" | tee_claude_reply
-        rc=${PIPESTATUS[0]}
-    fi
-    if [[ "$rc" == 0 && -f "$_reply_file" ]]; then
-        awk -v id="$_reply_id" '
-            /[^[:space:]]/ { last=$0 }
-            END { printf "\n# LOOM_CLAUDE_STDOUT_BEGIN %s\n%s\n# LOOM_CLAUDE_STDOUT_END %s\n", id, last, id }
-        ' "$_reply_file" >&2
-    fi
-    [[ -z "$_reply_file" ]] || rm -f "$_reply_file"
-    _reply_file=""
-    return "$rc"
-}
+    # The retry monitor consumes the forwarded streams. Its SIGINT goes to
+    # this direct child of the wrapper, which forwards it to the running CLI.
+    "$LOOM_PYTHON" -c '
+import os, signal, socket, subprocess, sys, threading
 
-# Direct launches need only the stdout capture, without preflight or retries.
-if [[ "${1:-}" == --loom-capture-reply && -n "$_reply_id" ]]; then
-    shift
-    trap '[[ -z "$_reply_file" ]] || rm -f "$_reply_file"' EXIT
-    run_claude_with_reply "" "$@" || exit $?
-    exit 0
-fi
+monitor, tag = sys.argv[1], sys.argv[2].encode()
+# A half-close after wait() drains everything Claude wrote even when one
+# of its children inherited stdout. No temporary copy or in-band delimiter.
+reader, writer = socket.socketpair()
+with open(monitor, "ab", buffering=0) if monitor else open(os.devnull, "wb") as log:
+    # For retries the wrapper already has a combined-output monitor.
+    # Forward stderr separately so it can never supply the terminal line.
+    def forward(source, destination, capture):
+        partial, last = bytearray(), b""
+        while data := source.recv(65536):
+            destination.write(data)
+            destination.flush()
+            if monitor:
+                log.write(data)
+            if capture:
+                partial.extend(data)
+                if b"\n" in data:
+                    *lines, partial = partial.split(b"\n")
+                    last = next((line for line in reversed(lines) if line.strip()), last)
+        return partial if partial.strip() else last
+
+    err_reader, err_writer = socket.socketpair() if monitor else (None, None)
+    child = subprocess.Popen(["claude", *sys.argv[3:]], stdout=writer, stderr=err_writer)
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda sig, frame: child.send_signal(sig))
+    def finish():
+        child.wait()
+        writer.shutdown(socket.SHUT_WR)
+        if err_writer:
+            err_writer.shutdown(socket.SHUT_WR)
+    waiter = threading.Thread(target=finish)
+    waiter.start()
+    if err_reader:
+        errors = threading.Thread(target=forward, args=(err_reader, sys.stdout.buffer, False))
+        errors.start()
+    last = forward(reader, sys.stdout.buffer, True)
+    waiter.join()
+    if err_reader:
+        errors.join()
+    if child.returncode == 0:
+        sys.stderr.buffer.write(b"\n# LOOM_CLAUDE_STDOUT_BEGIN " + tag + b"\n" + last
+                                + b"\n# LOOM_CLAUDE_STDOUT_END " + tag + b"\n")
+    sys.exit(child.returncode if child.returncode >= 0 else 128 - child.returncode)
+' "$1" "$_reply_id" "${@:2}"
+}
 
 # Self-reap the wrapper's own process GROUP at exit (Issue #6192): this is the
 # primary daemon-dispatch path (dispatch.rs appends `--use-wrapper` by
@@ -386,7 +401,6 @@ clear_retry_state() {
 # window in between, so putting it first would delay the state cleanup by
 # seconds on every single wrapper exit.
 _wrapper_exit_cleanup() {
-    [[ -z "$_reply_file" ]] || rm -f "$_reply_file"
     clear_retry_state
     if declare -F loom_reap_own_process_group >/dev/null 2>&1; then
         loom_reap_own_process_group "claude-wrapper"
@@ -3103,6 +3117,14 @@ export_headless_session_marker() {
 main() {
     # Ensure retry state file is cleaned up on exit (normal or abnormal)
     trap _wrapper_exit_cleanup EXIT
+
+    # Direct launches share the wrapper's cleanup but skip preflight and retries.
+    if [[ "${1:-}" == --loom-capture-reply && -n "$_reply_id" ]]; then
+        shift
+        RETRY_STATE_FILE=""
+        run_claude_with_reply "" "$@"
+        return
+    fi
 
     log_info "Claude wrapper starting"
     log_info "Arguments: $*"
