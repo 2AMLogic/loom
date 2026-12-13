@@ -1369,6 +1369,9 @@ assert_allow "write-confinement (#7294): \$(mktemp -d)-resolved \$VAR, cd into \
 cd \"\$tmp/repo\"
 echo hi > README.md" "$WT_REPO"
 
+assert_allow "write-confinement (#16962): pushd into a same-command mktemp directory permits a relative write" \
+    'tmp=$(mktemp -d); pushd "$tmp" && mkdir -p build' "$WT_REPO"
+
 # A `..` traversal ANYWHERE in the combined cd-suffix + write-target path
 # must still fail closed -- mktemp's own output path is never known to this
 # static scanner, so a `..` could walk back out of that unknown directory to
@@ -2872,7 +2875,7 @@ assert_allow "write-confinement (#16962): a successful push and pop with an exit
 assert_allow "write-confinement (#16962): a function can push a directory from a local binding" \
     'f() { local d=src; pushd "$d" && mkdir -p .; }; f' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): cdable_vars with a worktree-local directory allows" \
-    'shopt -s cdable_vars; d=src; pushd d && mkdir -p .' "$WT_LINKED_DIR"
+    'shopt -s cdable_vars; location=src; pushd location && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): a stack rotation between worktree directories allows" \
     'pushd src && pushd +1 && mkdir -p .' "$WT_LINKED_DIR"
 
@@ -2882,8 +2885,27 @@ _P16962_DEFAULTS="write to '$_P16962_MAIN_RE/defaults/rel\\.txt' resolves to the
 _P16962_HOOKS="write to '$_P16962_MAIN_RE/defaults/hooks/rel\\.txt' resolves to the main repository checkout"
 assert_allow "write-confinement (#16962): a rejected two-directory push leaves the worktree cwd alone" \
     "command pushd \"$_P16962_MAIN\" src; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): an empty quoted positional parameter counts as a second directory" \
+    'command pushd src "$1"; mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16962): a rejected push with a quoted positional parameter preserves the stack" \
+    'pushd hooks; builtin pushd .. "${10}"; popd; mkdir -p rel.txt' "$_P16962_DEFAULTS" "$_P16962_MAIN/defaults"
 assert_deny_reason_matches "write-confinement (#16962): a rejected push preserves the earlier saved entry" \
     'pushd hooks; builtin pushd .. .; popd; mkdir -p rel.txt' "$_P16962_DEFAULTS" "$_P16962_MAIN/defaults"
+assert_deny_reason_matches "write-confinement (#16962): cdable_vars follows the binding when the literal directory is absent" \
+    'shopt -s cdable_vars; location=defaults; pushd location && mkdir -p rel.txt' "$_P16962_DEFAULTS" "$_P16962_MAIN"
+assert_deny_reason_matches "write-confinement (#16962): cdable_vars prefers an existing literal directory" \
+    'shopt -s cdable_vars; hooks=..; pushd hooks && mkdir -p rel.txt' "$_P16962_HOOKS" "$_P16962_MAIN/defaults"
+assert_allow "write-confinement (#16962): a failed pop keeps the worktree cwd in its fallback" \
+    "command pushd -n \"$_P16962_MAIN/missing-16962\"; builtin popd || mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): a redirected pop keeps the incoming cwd on failure" \
+    "command pushd -n \"$_P16962_MAIN/missing-16962\"; builtin popd >/dev/null || mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): an exiting pop fallback leaves only the successful cwd afterward" \
+    'pushd src; builtin popd || exit 1; mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16962): readonly OLDPWD can report failure after popd changed directories" \
+    'readonly OLDPWD; command pushd -n src; builtin popd || mkdir -p .' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16962): a successful pop uses the saved directory on its success path" \
+    'command pushd -n hooks; builtin popd && mkdir -p rel.txt' "$_P16962_HOOKS" "$_P16962_MAIN/defaults"
 assert_deny_reason_matches "write-confinement (#16962): index zero retains the current directory" \
     'command pushd +0; mkdir -p rel.txt' "$_P16962_DEFAULTS" "$_P16962_MAIN/defaults"
 assert_deny_reason_matches "write-confinement (#16962): quoted -n keeps the current directory" \
