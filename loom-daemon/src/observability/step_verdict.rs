@@ -233,7 +233,7 @@ pub struct StepSource {
     pub sweep_id: String,
     pub step: StepRole,
     pub item: u32,
-    /// The session's own section of its log, `None` when unreadable.
+    /// The session's own log tail or its terminal Champion status marker.
     pub log_text: Option<String>,
     /// The digest the item's hold recorded when it was drawn (#13029).
     pub hold_auth_before: Option<String>,
@@ -259,10 +259,9 @@ pub struct StagedStep {
 
 impl StagedStep {
     /// Read the step's own dispatch's section of its log — from its dispatch
-    /// header to the next one or end of log (#14874) — its last
-    /// [`MAX_LOG_TAIL`] bytes, retaining the whole boundary line for
-    /// Champion so a JSON reply stays decodable. `None` when the log is
-    /// unreadable or carries no section of this sweep.
+    /// header to the next one or end of log (#14874). Select the terminal
+    /// Champion marker before bounding the log, since later JSON metadata
+    /// can exceed [`MAX_LOG_TAIL`]. Other roles keep the bounded tail.
     #[must_use]
     pub fn read(self) -> StepSource {
         let log_text = std::fs::read(&self.log).ok().and_then(|bytes| {
@@ -271,12 +270,13 @@ impl StagedStep {
                 outcome_ledger::DispatchSection::Section(section) => section,
                 _ => return None,
             };
+            if self.step.role_name() == "champion" {
+                return outcome_ledger::champion_terminal_marker(section)
+                    .map(std::borrow::Cow::into_owned);
+            }
             let mut cut = section.len().saturating_sub(MAX_LOG_TAIL);
             while !section.is_char_boundary(cut) {
                 cut += 1;
-            }
-            if self.step.role_name() == "champion" {
-                cut = section[..cut].rfind('\n').map_or(0, |newline| newline + 1);
             }
             Some(section[cut..].to_string())
         });

@@ -277,7 +277,7 @@ fn reasoning_tokens(event: &Value) -> Option<i64> {
 
 /// The first string `keys` names under the event's `part`, then on the event
 /// itself.
-fn event_string<'a>(event: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub(crate) fn event_string<'a>(event: &'a Value, keys: &[&str]) -> Option<&'a str> {
     let field = |scope: &'a Value| {
         keys.iter()
             .find_map(|key| scope.get(*key))

@@ -3313,8 +3313,10 @@ which case it is: `no_step_line`, `missing_outcome` or `unknown_outcome:<word>`
 suppressed keeps the stored identity's reason and `first_refused_at`.
 The span close and `pass.verdict` use `outcome_ledger::champion_status`
 (#17410) to read the terminal `CHAMPION-STEP` line in the step's own dispatch
-section. It handles bare, backticked and JSON-framed replies. The terminal
-line alone supplies the outcome fields.
+section. It handles bare and backticked lines and decodes replies from
+Codex, Claude, OpenCode, Antigravity, Pi and Kimi JSON streams. A failed
+turn or unfinished tool call ends the search for an earlier reply.
+`pass.verdict` selects the status line before applying the log tail limit.
 
 **Joining `loom.sweep` and `pass.verdict` for Champion merge steps (#17410).**
 Join by repository and sweep id (`loom.repo` and `loom.sweep_id` on both

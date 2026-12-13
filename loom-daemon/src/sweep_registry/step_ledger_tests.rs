@@ -787,7 +787,7 @@ fn a_refused_escalated_draw_waits_a_fixed_cooldown() {
 }
 
 #[test]
-fn codex_held_settlement_records_forge_ladder_at_evaluated_head_and_preserves_probe_failure() {
+fn champion_held_settlement_records_forge_ladder_at_evaluated_head_and_preserves_probe_failure() {
     use crate::observability::pick_journal::Journal;
     use crate::observability::step_verdict::{
         self, refusals::RefusalStore, Context, Source, StagedStep,
@@ -800,32 +800,51 @@ fn codex_held_settlement_records_forge_ladder_at_evaluated_head_and_preserves_pr
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const NEXT_HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-    let header = format!(
-        "==== loom-daemon dispatch: 2026-12-13T07:00:00Z sweep_id={SWEEP_ID} item={ITEM} step=champion_merge ====\n\
-         # LOOM_RUNTIME_RESOLVED runtime=codex\n\
-         # LOOM_CLI_START runtime=codex\n"
-    );
     let formats = [
         (
             "codex-backtick",
+            "codex",
             format!(
-                "{header}codex\nPR #{ITEM} remains held for human merge.\n\n\
+                "codex\nPR #{ITEM} remains held for human merge.\n\n\
                  `CHAMPION-STEP mode=pr item={ITEM} outcome=held head={HEAD}`\n\
                  tokens used\n53,715\n"
             ),
         ),
         (
             "codex-json-tab-separated",
+            "codex",
             format!(
-                "{header}{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"PR #{ITEM} remains held for human merge.\\n\\nCHAMPION-STEP\\tmode=pr\\titem={ITEM}\\toutcome=held\\thead={HEAD}\"}}}}\n"
+                "{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"PR #{ITEM} remains held for human merge.\\n\\nCHAMPION-STEP\\tmode=pr\\titem={ITEM}\\toutcome=held\\thead={HEAD}\"}}}}\n"
             ),
+        ),
+        (
+            "opencode-json",
+            "opencode",
+            serde_json::json!({
+                "type": "text", "sessionID": "ses_champion",
+                "part": {"type": "text", "text": format!("CHAMPION-STEP mode=pr item={ITEM} outcome=held head={HEAD}")}
+            }).to_string(),
+        ),
+        (
+            "antigravity-json",
+            "agy",
+            serde_json::json!({
+                "event": "result",
+                "result": {"status": "SUCCESS", "response": format!("CHAMPION-STEP mode=pr item={ITEM} outcome=held head={HEAD}")}
+            }).to_string(),
         ),
     ];
 
-    for (fmt_name, log_body) in formats {
+    for (fmt_name, runtime, output) in formats {
         let dir = tempdir().unwrap();
         let log_path = dir.path().join("step-champion_merge-17.log");
-        std::fs::write(&log_path, &log_body).unwrap();
+        let log_body = format!(
+            "==== loom-daemon dispatch: 2026-12-13T07:00:00Z sweep_id={SWEEP_ID} item={ITEM} step=champion_merge ====\n\
+             # LOOM_RUNTIME_RESOLVED runtime={runtime}\n\
+             # LOOM_CLI_START runtime={runtime}\n\
+             {output}\n"
+        );
+        std::fs::write(&log_path, log_body).unwrap();
 
         let ended = EndedStep {
             sweep_id: SWEEP_ID.into(),

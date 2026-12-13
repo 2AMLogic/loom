@@ -338,9 +338,8 @@ pub fn champion_outcome(on_pr: bool, outcome: &str) -> Option<StepOutcome> {
 
 /// `key=value` fields of one outcome line. The value is
 /// [`token_value`]`(`v`)`: framing characters a runtime wraps the line in end
-/// the value instead of riding in it. Shared with the semantic projector's
-/// own line scan (#14874), so a wrapped line reads the same there as it does
-/// here.
+/// the value instead of riding in it. Used for `LOOM_STEP_OUTCOME` lines
+/// that can still carry raw runtime framing.
 pub(crate) fn fields(rest: &str) -> BTreeMap<&str, &str> {
     rest.split_whitespace()
         .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k, token_value(v))))
@@ -480,26 +479,123 @@ pub fn parse_outcome_line(output: &str, step: StepRole, target: u32) -> Option<S
     })
 }
 
-fn assistant_text(event: &serde_json::Value) -> Option<&str> {
-    match event.get("type").and_then(serde_json::Value::as_str) {
-        Some("item.completed") if event["item"]["type"] == "agent_message" => {
-            event["item"]["text"].as_str()
-        }
-        Some("assistant") => event["message"]["content"]
-            .as_array()?
+enum ReplyEvent<'a> {
+    Text(&'a str),
+    Boundary,
+    Metadata,
+}
+
+impl<'a> From<Option<&'a str>> for ReplyEvent<'a> {
+    fn from(text: Option<&'a str>) -> Self {
+        text.map_or(Self::Boundary, Self::Text)
+    }
+}
+
+/// Read the text of a Claude or Pi assistant message that ended its turn.
+fn completed_message_text(message: &serde_json::Value) -> Option<&str> {
+    use serde_json::Value;
+
+    let stop = message["stop_reason"]
+        .as_str()
+        .or_else(|| message["stopReason"].as_str());
+    let blocks = message["content"].as_array()?;
+    if !matches!(stop, None | Some("end_turn" | "stop_sequence" | "stop"))
+        || blocks
             .iter()
-            .rev()
-            .filter(|block| block["type"] == "text")
-            .filter_map(|block| block["text"].as_str())
-            .find(|text| !text.trim().is_empty()),
-        Some("text") | None => event["text"].as_str(),
-        _ => None,
+            .any(|block| matches!(block["type"].as_str(), Some("tool_use" | "toolCall")))
+    {
+        return None;
+    }
+    blocks
+        .iter()
+        .rev()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .find(|text| !text.trim().is_empty())
+}
+
+/// Identify terminal assistant output and events that rule out an earlier
+/// reply. Tool results can repeat an outcome without having reported one.
+fn reply_event(event: &serde_json::Value) -> ReplyEvent<'_> {
+    use crate::opencode_finish::event_string;
+    use ReplyEvent::{Boundary, Metadata};
+
+    match event["event"].as_str() {
+        Some("result") if event["result"]["status"] == "SUCCESS" => {
+            return event["result"]["response"].as_str().into();
+        }
+        Some("result" | "init") => return Boundary,
+        Some("step_update") => return Metadata,
+        _ => {}
+    }
+    match event["role"].as_str() {
+        Some("assistant") => {
+            return if event["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| !calls.is_empty())
+            {
+                Boundary
+            } else {
+                event["content"].as_str().into()
+            };
+        }
+        Some("tool" | "user") => return Boundary,
+        Some("meta") => return Metadata,
+        _ => {}
+    }
+    match event["type"].as_str() {
+        Some("item.completed") if event["item"]["type"] == "agent_message" => {
+            event["item"]["text"].as_str().into()
+        }
+        Some("assistant") => completed_message_text(&event["message"]).into(),
+        Some("message_end") if event["message"]["role"] == "assistant" => {
+            completed_message_text(&event["message"]).into()
+        }
+        Some("text") => event_string(event, &["text"]).into(),
+        Some("result")
+            if event["is_error"] != true
+                && matches!(event["subtype"].as_str(), None | Some("success")) =>
+        {
+            Metadata
+        }
+        Some("step_finish" | "step-finish")
+            if matches!(event_string(event, &["reason"]), None | Some("stop")) =>
+        {
+            Metadata
+        }
+        Some(
+            "thread.started"
+            | "turn.started"
+            | "turn.failed"
+            | "item.started"
+            | "item.updated"
+            | "item.completed"
+            | "result"
+            | "user"
+            | "error"
+            | "step_start"
+            | "step-start"
+            | "step_finish"
+            | "step-finish"
+            | "tool_use"
+            | "tool-use"
+            | "message_start"
+            | "message_end"
+            | "tool_execution_start"
+            | "tool_execution_end"
+            | "session"
+            | "agent_start"
+            | "turn_start",
+        ) => Boundary,
+        Some("system") if event["subtype"] == "init" => Boundary,
+        Some(_) => Metadata,
+        None => event["text"].as_str().into(),
     }
 }
 
 /// The last nonblank line of the reply. Only launcher trailers and non-reply
-/// JSON events can follow it. A later line of prose ends the search even if
-/// an earlier line would have parsed as an outcome.
+/// metadata can follow it. A later reply, failed turn or unfinished tool call
+/// ends the search even if an earlier message contained an outcome.
 fn champion_terminal_line(output: &str) -> Option<std::borrow::Cow<'_, str>> {
     use crate::role_runner::ratification_lane::is_wrapper_line;
     use std::borrow::Cow;
@@ -526,19 +622,37 @@ fn champion_terminal_line(output: &str) -> Option<std::borrow::Cow<'_, str>> {
             return Some(Cow::Borrowed(line));
         }
         let event: serde_json::Value = serde_json::from_str(line).ok()?;
-        if let Some(text) = assistant_text(&event) {
-            return text
-                .lines()
-                .rev()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-                .map(|line| Cow::Owned(line.to_owned()));
+        match reply_event(&event) {
+            ReplyEvent::Metadata => {}
+            ReplyEvent::Boundary => return None,
+            ReplyEvent::Text(text) => {
+                return text
+                    .lines()
+                    .rev()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(|line| Cow::Owned(line.to_owned()));
+            }
         }
-        // A plain reply can end with a JSON object of its own. Only typed
-        // stream events are skipped as metadata.
-        event.get("type")?.as_str()?;
     }
     None
+}
+
+/// Keep only a standalone terminal status marker from the dispatch. This can
+/// be staged instead of a log tail that might have lost the assistant reply.
+pub(crate) fn champion_terminal_marker(output: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let line = champion_terminal_line(output)?;
+    champion_marker_fields(&line)?;
+    Some(line)
+}
+
+fn champion_marker_fields(line: &str) -> Option<&str> {
+    let marker = match line.strip_prefix('`') {
+        Some(inner) => inner.strip_suffix('`')?,
+        None => line,
+    };
+    let rest = marker.strip_prefix(CHAMPION_LINE_PREFIX)?;
+    rest.starts_with(char::is_whitespace).then_some(rest)
 }
 
 pub(crate) struct ChampionStatus {
@@ -552,15 +666,12 @@ pub(crate) struct ChampionStatus {
 /// projector needs to distinguish an absent line from a missing outcome.
 pub(crate) fn champion_status(output: &str, on_pr: bool, target: u32) -> Option<ChampionStatus> {
     let line = champion_terminal_line(output)?;
-    let line = match line.strip_prefix('`') {
-        Some(inner) => inner.strip_suffix('`')?,
-        None => &line,
-    };
-    let rest = line.strip_prefix(CHAMPION_LINE_PREFIX)?;
-    if !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let f = fields(rest);
+    // The reply has already been decoded and unwrapped. Match entire fields
+    // so an invalid word such as `held/requeued` stays unknown.
+    let f: BTreeMap<_, _> = champion_marker_fields(&line)?
+        .split_whitespace()
+        .filter_map(|token| token.split_once('='))
+        .collect();
     let want_mode = if on_pr { "pr" } else { "issue" };
     if f.get("mode") != Some(&want_mode) || f.get("item")?.parse::<u32>().ok()? != target {
         return None;
