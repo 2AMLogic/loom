@@ -361,6 +361,31 @@ fn a_ci_wait_hold_rearms_flat_on_unchanged_inputs_so_green_ci_is_seen_within_it(
     assert!(stored(&t, 9, "judge").is_none());
 }
 
+#[test]
+fn a_missing_required_context_retries_at_expiry_even_if_the_rollup_stays_green() {
+    let mut t = table(100);
+    let kind = "champion_merge";
+    let green = inputs(
+        kind,
+        InputFingerprint {
+            checks: Some(crate::step_dispatch::input_fingerprint::checks_field(
+                "success", false, None,
+            )),
+            ..fp()
+        },
+    );
+    let release = crate::fleet_dispatch::worker::release_inputs(
+        Some(&green),
+        CI_WAIT_OUTCOME,
+        Some("requeued"),
+        Some("merge_rc5"),
+    );
+    run(&mut t, 100, A, 9, kind, CI_WAIT_OUTCOME, release);
+    assert_eq!(refused_as(&claim(&mut t, 101, B, 9, kind, Some(&green))).0, RefusalReason::Held);
+    t.heartbeat(at(400), B, &hb(B));
+    granted(&claim(&mut t, 400, B, 9, kind, Some(&green)));
+}
+
 /// A wait that ends on time, not on an input (2am#6467: a head whose CI never
 /// starts keeps the same summary forever, and the Judge only re-triggers or
 /// parks it past two hours): the same host's claims on unchanged inputs are

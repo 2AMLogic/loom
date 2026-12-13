@@ -16,7 +16,7 @@ fn row(number: u32, labels: &[&str], body: &str, updated: DateTime<Utc>) -> Rest
         author: Some("owner".into()),
         author_association: Some("OWNER".into()),
         is_pull_request: false,
-        comments: 0,
+        comments: Some(0),
         open_sub_issues: None,
         labels_at: None,
         draft: false,

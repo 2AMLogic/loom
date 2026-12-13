@@ -462,7 +462,7 @@ fn curator_candidates_come_from_its_listings() {
 fn gate_stash_keeps_only_open_prs_and_drains_per_root() {
     clear_gate_listings();
     let pr = |n: u32, state: &str, is_pr: bool| RestIssue {
-        comments: 0,
+        comments: Some(0),
         number: n,
         title: None,
         labels: vec![],

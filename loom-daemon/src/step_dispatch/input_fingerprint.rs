@@ -39,13 +39,11 @@
 //! # Where the worker gets them
 //!
 //! A worker computes a fingerprint at claim time from what its draw already
-//! read ([`crate::step_dispatch::gather`]), and sends the **same** value
-//! with the run's no-progress release ([`release_carries_inputs`]). The run's
-//! own outputs on such a release are bookkeeping (a claim label, a lease
-//! record), which the fields leave out, so the next draw computes an equal
-//! value when nothing else moved, with the same rule from the same kind of
-//! read. An input that arrived while the run was going reads as a change at
-//! the next claim: the run never saw it, so the item is drawn again.
+//! read ([`crate::step_dispatch::gather`]). Its no-progress release uses
+//! those inputs ([`release_carries_inputs`]). Claim labels and lease records
+//! are bookkeeping. Doctor appends the forge identity of its own evidence
+//! comment to the claim-time digest. An independent input that arrived while
+//! the run was going still reads as a change on the next claim.
 //!
 //! Pure: no I/O.
 
@@ -121,8 +119,7 @@ pub fn needs_base(kind: &str) -> bool {
 
 /// The no-progress releases whose inputs a worker sends, per kind
 /// (`(kind, release outcome, outcome-line reason)`; `*` matches any reason).
-/// Only an outcome that ends a clean run which, by its role's contract, wrote
-/// nothing the fingerprint reads: a failure, a peer's claim, a moved head or
+/// Only a clean outcome whose writes can be accounted for. A failure, a peer's claim, a moved head or
 /// any reason not listed sends none, and its hold stays time-only. The
 /// captain's [`crate::fleet_dispatch::table::INPUT_HOLD_OUTCOMES`] is the
 /// backstop for an older or misbehaving worker.
@@ -133,7 +130,8 @@ pub fn needs_base(kind: &str) -> bool {
 /// issue's comments and body are not an input here.
 ///
 /// The Doctor's `no_fix_needed` ending found nothing to repair in the
-/// feedback it read. The Champion kinds send on three endings: a `requeued`
+/// feedback it read. Its release needs a receipt for the proof it posted.
+/// The Champion kinds send on a `requeued`
 /// stop at a gate whose wait ends on an input the fingerprint reads
 /// ([`INPUT_GATES`]; the gate rides beside the outcome word, so
 /// [`release_carries_inputs`] takes it apart), and a hold re-evaluation that
@@ -151,8 +149,7 @@ pub const INPUT_RELEASES: [(&str, &str, &str); 7] = [
     ("judge", "noop", "fallback_skip"),
     // The Judge feedback named nothing to repair.
     ("doctor", "noop", "no_fix_needed"),
-    // `merge-pr.sh` waits on CI (`merge_rc5`), the Champion read CI still
-    // running (`ci_pending`), or a sequenced predecessor has not landed
+    // CI is still running, or a sequenced predecessor has not landed
     // (`merge_rc7`, which moves the base when it does).
     ("champion_merge", "ci_wait", "requeued"),
     ("champion_hold_reevaluate", "ci_wait", "requeued"),
@@ -161,15 +158,16 @@ pub const INPUT_RELEASES: [(&str, &str, &str); 7] = [
 ];
 
 /// The Champion `requeued` gates whose wait ends on an input the fingerprint
-/// reads (#16722): CI still running at the head, a required context missing
-/// or pending there (`merge-pr.sh` exit 5), and a sequenced predecessor not
-/// landed yet (exit 7, which moves the base branch when it does). Every
+/// reads (#16722): CI still running at the head and a sequenced predecessor
+/// not landed yet (exit 7, which moves the base branch when it does).
+/// Exit 5 checks the required contexts. A missing context turning green
+/// can leave the observed rollup green, so that wait stays time-only. Every
 /// other gate is a read that failed (`facts_unread`), a placement or guard
 /// miss (`broker_unavailable`, `pin_missing`, `guard_refused`), a wait that
 /// ends on time alone (`mergeable_unknown`), a moved head, or a mixed class
 /// (`janitor_rc3`, `verdict_rc11`): an incomplete read or a host-specific
 /// failure does not establish an unchanged PR, so none of them sends inputs.
-pub const INPUT_GATES: [&str; 3] = ["ci_pending", "merge_rc5", "merge_rc7"];
+pub const INPUT_GATES: [&str; 2] = ["ci_pending", "merge_rc7"];
 
 /// Whether a `kind` step that released `outcome` with outcome-line `reason`
 /// sends its inputs ([`INPUT_RELEASES`]). `gate` is the bounded gate a
@@ -354,6 +352,51 @@ pub fn trusted_from_comments(comments: &[serde_json::Value]) -> Option<String> {
         })
         .collect::<Option<Vec<_>>>()?;
     Some(trusted_field(entries.iter().map(|(id, body)| (id.as_str(), *body))))
+}
+
+/// A Doctor writes a proof comment after it claims. Hash the observed
+/// thread in creation order, so its release can append the exact POST
+/// receipt without absorbing any concurrent comment or fetching the thread.
+pub(crate) fn doctor_comments(comments: &[serde_json::Value]) -> Option<String> {
+    let mut entries = Vec::new();
+    for c in comments {
+        let id = c["id"].as_u64()?;
+        let body = c["body"].as_str()?;
+        if !is_bookkeeping_comment(body) {
+            entries.push((id, c["updated_at"].as_str().unwrap_or_default()));
+        }
+    }
+    entries.sort_unstable();
+    entries.dedup();
+    Some(
+        entries
+            .into_iter()
+            .fold("d0".to_string(), |previous, (id, edited)| {
+                append_doctor_comment(&previous, id, edited)
+            }),
+    )
+}
+
+fn append_doctor_comment(previous: &str, id: u64, edited: &str) -> String {
+    format!("d{}", digest(&format!("{previous}\n{id}@{edited}")))
+}
+
+impl InputFingerprint {
+    /// Extend only the comment component of the Doctor's claim. Its CI,
+    /// reviews and other inputs stay exactly as observed before the run.
+    pub(crate) fn append_doctor_proof(&mut self, id: u64, edited: &str) -> Option<()> {
+        let (comments, reviews) = self
+            .trusted
+            .as_deref()?
+            .strip_prefix(TRUSTED_VERSION)?
+            .split_once('/')?;
+        if !comments.starts_with('d') || reviews.contains('/') {
+            return None;
+        }
+        self.trusted =
+            Some(trusted_inputs(&append_doctor_comment(comments, id, edited), reviews, None));
+        Some(())
+    }
 }
 
 /// The reviews component for the trusted formal reviews `entries`, each

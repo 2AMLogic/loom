@@ -607,7 +607,7 @@ pub fn note_spawned(root: &Path, sweep_id: &str, grant: Grant) {
 
 /// Step `sweep_id` ended with `outcome` (its release token) and, when its
 /// outcome line named one, `reason`: release its assignment, if it had one,
-/// with the inputs its claim sent when the outcome is a no-progress one that
+/// with the inputs it observed when the outcome is a no-progress one that
 /// carries them ([`release_inputs`], #16722). A no-op for a step the captain
 /// never granted.
 pub fn release(sweep_id: &str, outcome: &str, reason: Option<&str>) {
@@ -622,8 +622,59 @@ pub fn release_with_gate(sweep_id: &str, outcome: &str, reason: Option<&str>, ga
     let Some(assigned) = state().assignments.remove(sweep_id) else {
         return;
     };
-    let inputs = release_inputs(assigned.grant.inputs.as_deref(), outcome, reason, gate);
+    let inputs = release_inputs(assigned.grant.inputs.as_deref(), outcome, reason, gate).and_then(
+        |mut inputs| {
+            if inputs.kind == "doctor" {
+                let journal =
+                    crate::observability::pick_journal::peek_step(&assigned.root, sweep_id);
+                apply_doctor_proofs(
+                    &mut inputs,
+                    &journal,
+                    &assigned.grant.repo,
+                    assigned.grant.item,
+                )?;
+            }
+            Some(inputs)
+        },
+    );
     send_release(&assigned.grant, outcome, inputs, Some(assigned.root));
+}
+
+/// Add only this dispatch's successful evidence posts for this repo, PR and
+/// head. Missing receipts (including older roles) leave the retry timed.
+fn apply_doctor_proofs(
+    inputs: &mut Inputs,
+    journal: &crate::observability::pick_journal::Journal,
+    repo: &str,
+    pr: u64,
+) -> Option<()> {
+    use crate::observability::pick_journal::JournalEntry;
+    let reviewed = inputs.fingerprint.head.as_deref()?;
+    let mut receipts: Vec<_> = journal
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            JournalEntry::DoctorProof {
+                repo: posted_repo,
+                pr: number,
+                head,
+                id,
+                updated_at,
+            } if posted_repo.eq_ignore_ascii_case(repo) && *number == pr && head == reviewed => {
+                Some((*id, updated_at.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    if receipts.is_empty() {
+        return None;
+    }
+    receipts.sort_unstable();
+    receipts.dedup();
+    for (id, edited) in receipts {
+        inputs.fingerprint.append_doctor_proof(id, edited)?;
+    }
+    Some(())
 }
 
 /// The inputs a release of `outcome` / `reason` sends: the claim's, only for

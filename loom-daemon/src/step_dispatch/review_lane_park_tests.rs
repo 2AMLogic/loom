@@ -46,7 +46,7 @@ fn row(number: u32, pr: bool, labels: &[&str], body: Option<&str>, author: &str)
         author: Some(author.into()),
         author_association: None,
         is_pull_request: pr,
-        comments: 0,
+        comments: Some(0),
         open_sub_issues: None,
         labels_at: None,
         draft: false,

@@ -318,6 +318,7 @@ fn a_champion_wait_sends_inputs_only_at_a_gate_an_input_ends() {
             "guard_refused",
             "broker_unavailable",
             "merge_rc3",
+            "merge_rc5",
             "merge_rc8",
             "merge_rc1",
             "unspecified",

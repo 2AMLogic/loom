@@ -17,7 +17,7 @@ pub(crate) fn row(number: u32, labels: &[&str], body: &str, pr: bool) -> RestIss
         author: Some("someone".to_string()),
         author_association: Some("MEMBER".to_string()),
         is_pull_request: pr,
-        comments: 0,
+        comments: Some(0),
         open_sub_issues: None,
         labels_at: None,
         draft: false,
@@ -964,9 +964,33 @@ mod held_at_head {
             );
             let mut items = step_item::classify(&inputs);
             second_review_at_head(&mut items, &map(HEAD));
-            hold_at_recorded_head(&mut items, &map(HEAD), &markers, None, &HashSet::new(), |_| {
-                ReviewInputs::from_records(&[])
-            });
+            let checks = hold_at_recorded_head(
+                &mut items,
+                &map(HEAD),
+                &markers,
+                None,
+                &HashSet::new(),
+                |_| ReviewInputs::from_records(&[]),
+            );
+            if markers[&5].retry_protected {
+                assert!(checks.time_only.contains(&5), "{notice} / {state}: safeguard can recover");
+                let result = InputSource {
+                    heads: &map(HEAD),
+                    checks: StepChecks {
+                        summaries: None,
+                        ci_facts: None,
+                        since: Instant::now(),
+                        now: Utc::now(),
+                    },
+                    base: &mut |_| unreachable!(),
+                    auth: "auth",
+                    time_only_holds: &checks.time_only,
+                    listing: &mut |_| unreachable!(),
+                    reviews: &mut |_| unreachable!(),
+                }
+                .fingerprint(Step::ChampionHoldReevaluate, &rows[0]);
+                assert_eq!(result, Err(StepInputSkip::Incomplete));
+            }
             assert_eq!(
                 items[0].step() == Some(Step::ChampionHoldReevaluate),
                 expected,
@@ -1458,14 +1482,15 @@ mod held_at_head {
     #[test]
     fn a_hold_needs_a_complete_review_read_before_it_can_be_skipped() {
         let policy = crate::comment_trust::TrustPolicy::default();
-        let review = |submitted: &str| {
-            serde_json::json!([{"id": 1, "state": "APPROVED",
+        let review = |submitted: &str, state: &str| {
+            serde_json::json!([{"id": 1, "state": state,
             "user": {"login": "maintainer"}, "author_association": "MEMBER", "submitted_at": submitted}]).to_string()
         };
-        let before = review("2026-12-03T09:00:00Z");
-        let simultaneous = review(RECORD_TIME);
-        let malformed = review("unreadable");
-        let after = review("2026-12-03T10:00:01Z");
+        let before = review("2026-12-03T09:00:00Z", "APPROVED");
+        let dismissed = review("2026-12-03T09:00:00Z", "DISMISSED");
+        let simultaneous = review(RECORD_TIME, "APPROVED");
+        let malformed = review("unreadable", "APPROVED");
+        let after = review("2026-12-03T10:00:01Z", "APPROVED");
         for (n, (output, at, held, unread)) in [
             (None, Some(RECORD_TIME), false, true),
             (Some(""), Some(RECORD_TIME), false, true),
@@ -1474,7 +1499,8 @@ mod held_at_head {
             (Some("[]"), None, false, true),
             (Some("[]"), Some("unknown date"), false, true),
             (Some(before.as_str()), Some(RECORD_TIME), true, false),
-            (Some(simultaneous.as_str()), Some(RECORD_TIME), true, false),
+            (Some(dismissed.as_str()), Some(RECORD_TIME), false, false),
+            (Some(simultaneous.as_str()), Some(RECORD_TIME), false, false),
             (Some(malformed.as_str()), Some(RECORD_TIME), false, true),
             (Some(after.as_str()), Some(RECORD_TIME), false, false),
         ]
@@ -1500,7 +1526,7 @@ mod held_at_head {
                 },
             );
             assert_eq!(items[0].verdict == Verdict::Pass(PassReason::HeldAtHead), held, "{n}");
-            assert_eq!(result.unread.contains(&5), unread, "{n}");
+            assert_eq!(result.time_only.contains(&5), unread, "{n}");
             if unread {
                 let counts = fill_step_inputs(
                     &mut items,
@@ -1514,7 +1540,7 @@ mod held_at_head {
                             now: Utc::now(),
                         },
                         auth: "a1",
-                        unread_holds: &result.unread,
+                        time_only_holds: &result.time_only,
                         base: &mut |_| panic!("unknown hold must not spend another read"),
                         listing: &mut |_| panic!("unknown hold must not spend another read"),
                         reviews: &mut |_| panic!("unknown hold must not spend another read"),
@@ -1587,13 +1613,13 @@ mod held_at_head {
         };
         let (first, items) = tick();
         assert_eq!(first.held, MAX_INPUT_READS);
-        assert_eq!(first.unread, HashSet::from([count]));
+        assert_eq!(first.time_only, HashSet::from([count]));
         assert!(items
             .iter()
             .any(|i| i.pr == Some(count) && i.step() == Some(Step::ChampionHoldReevaluate)));
         let (second, _) = tick();
         assert_eq!(second.held, count as usize);
-        assert!(second.unread.is_empty());
+        assert!(second.time_only.is_empty());
         assert_eq!(reads, count);
     }
 
@@ -1756,7 +1782,7 @@ mod step_inputs {
 
     fn pr_row(number: u32, labels: &[&str], comments: u32) -> RestIssue {
         RestIssue {
-            comments,
+            comments: Some(comments),
             ..row(number, labels, "", true)
         }
     }
@@ -1892,11 +1918,14 @@ mod step_inputs {
             checks: worklist(reads.summaries.as_ref()),
             base: &mut |_| reads.base.then(|| BASE.to_string()),
             auth: "auth-v1",
-            unread_holds: &HashSet::new(),
+            time_only_holds: &HashSet::new(),
             listing: &mut |row: &RestIssue| {
                 asked_listing.push(row.number);
                 let list = reads.listing.clone().ok_or(StepInputSkip::NoListing)?;
-                if list.len() != row.comments as usize {
+                if row
+                    .comments
+                    .is_some_and(|count| list.len() != count as usize)
+                {
                     return Err(StepInputSkip::CountMismatch);
                 }
                 Ok(list)
@@ -2194,6 +2223,41 @@ mod step_inputs {
         assert_eq!((asked_listing, asked_reviews), (vec![5], vec![5]));
     }
 
+    #[test]
+    fn doctors_own_proof_does_not_hide_a_concurrent_reply() {
+        use crate::step_dispatch::input_fingerprint::Comparison;
+        let draw = |comments: Vec<Value>| {
+            let (_, items, _, _) = fill_with(
+                all_items(),
+                &all_rows(comments.len().try_into().unwrap()),
+                Reads {
+                    summaries: Some(all_summaries()),
+                    listing: Some(comments),
+                    reviews: Some(reviews()),
+                    base: true,
+                    head: true,
+                },
+            );
+            items
+        };
+        let before = draw(listing());
+        let marker = format!("<!-- loom:doctor-no-fix head={HEAD} -->");
+        let edited = "2026-12-03T11:59:00Z";
+        let proof = json!({"id": 4, "body": format!("{marker}\nThe regression test passed."), "updated_at": edited, "user": {"login": "loom-fleet-dispatch[bot]"}});
+        let mut comments = listing();
+        comments.push(proof);
+        let after = draw(comments.clone());
+        let mut held = inputs_of(&before, 6).unwrap();
+        held.append_doctor_proof(4, edited).unwrap();
+        assert_eq!(held.compare(&inputs_of(&after, 6).unwrap(), "doctor"), Comparison::Equal);
+        // Other roles still see the Doctor's evidence.
+        assert_ne!(inputs_of(&before, 5), inputs_of(&after, 5));
+        // An independent reply between claim and proof remains an input.
+        comments.insert(2, json!({"id": 3, "body": format!("{marker}\nPlease try the second fixture."), "user": {"login": "maintainer"}}));
+        let replied = draw(comments);
+        assert_eq!(held.compare(&inputs_of(&replied, 6).unwrap(), "doctor"), Comparison::Changed);
+    }
+
     /// A step already passed for this tick is never spawned, so it is asked
     /// for nothing: a held PR the draw keeps at its head costs no read.
     #[test]
@@ -2243,7 +2307,7 @@ mod step_inputs {
                 checks: worklist(Some(&summaries)),
                 base: &mut |_| Some(BASE.into()),
                 auth,
-                unread_holds: &HashSet::new(),
+                time_only_holds: &HashSet::new(),
                 listing: &mut |_| Ok(listing()),
                 reviews: &mut |_| {
                     let mut formal = reviews();
@@ -2365,12 +2429,12 @@ mod step_inputs {
                         heads: &self.heads,
                         checks,
                         auth: "",
-                        unread_holds: &HashSet::new(),
+                        time_only_holds: &HashSet::new(),
                         base: &mut |_| None,
                         listing: &mut |row| {
                             let (comments, total) =
                                 listing.clone().ok_or(StepInputSkip::NoListing)?;
-                            if row.comments != total {
+                            if row.comments.is_some_and(|count| count != total) {
                                 return Err(StepInputSkip::CountMismatch);
                             }
                             Ok(comments)
@@ -2420,7 +2484,7 @@ mod step_inputs {
                         now: now(),
                     },
                     auth: "auth",
-                    unread_holds: &HashSet::new(),
+                    time_only_holds: &HashSet::new(),
                     base: &mut |_| Some(BASE.into()),
                     listing: &mut |_| Ok(listing()),
                     reviews: &mut |_| ReviewInputs::from_records(&reviews()),
@@ -2581,7 +2645,7 @@ mod step_inputs {
                     now: now(),
                 },
                 auth: "",
-                unread_holds: &HashSet::new(),
+                time_only_holds: &HashSet::new(),
                 base: &mut |_| None,
                 listing: &mut |_| Ok(listing()),
                 reviews: &mut |_| ReviewInputs::from_records(&reviews()),
@@ -2656,10 +2720,10 @@ fn a_short_comment_page_is_retried_without_another_row_update() {
             });
         (markers, fetched)
     };
-    row.comments = 1;
+    row.comments = Some(1);
     let (markers, fetched) = tick(&row, &short);
     assert!(fetched && !markers[&5].newer_hold_input);
-    row.comments = 2;
+    row.comments = Some(2);
     let (markers, fetched) = tick(&row, &short);
     assert!(markers.is_empty() && fetched);
     assert!(backstop_comments_cached(slug, &row).is_none());
@@ -2667,6 +2731,64 @@ fn a_short_comment_page_is_retried_without_another_row_update() {
     assert!(fetched && markers[&5].newer_hold_input);
     let (markers, fetched) = tick(&row, "");
     assert!(!fetched && markers[&5].newer_hold_input);
+}
+
+#[test]
+fn a_live_thread_establishes_an_explicit_release_when_the_mirror_omits_its_count() {
+    use serde_json::json;
+    let mut mirror =
+        json!({"number": 5, "state": "open", "type": "pr", "labels": ["loom:pr", "loom:blocked"]});
+    let policy = crate::comment_trust::TrustPolicy::default();
+    let comment = |id: u32, body: &str| {
+        json!({
+            "id": id, "body": body, "created_at": "2026-12-03T12:00:00Z",
+            "user": {"login": "maintainer"}, "author_association": "MEMBER",
+        })
+    };
+    let thread = json!([
+        comment(1, "<!-- champion:critical-file-hold -->\n<!-- champion:hold-state head=abcdef0 -->\n<!-- champion:protected-merge state=operator head=abcdef0 -->"),
+        comment(2, "clear the hold"),
+    ]).to_string();
+    for count in [None, Some(2), Some(0)] {
+        if let Some(count) = count {
+            mirror["comments"] = json!(count);
+        }
+        let slug = "example/optional-mirror-count";
+        let worklist =
+            crate::discovery::worklist::decode(json!({"repos": {slug: {"items": [mirror]}}}))
+                .unwrap();
+        let rows = &worklist.repos[slug].rows;
+        assert_eq!(rows[0].comments, count);
+        let (markers, _) = pull_markers(slug, rows, &HashMap::new(), 0, |r| {
+            let records =
+                read_comment_listing(slug, r, &policy, || Some(thread.as_bytes().to_vec())).ok()?;
+            Some(TrustedComments::filtered(&policy, records))
+        });
+        let pull = pull_from_row(&rows[0], markers.get(&5).cloned().unwrap_or_default());
+        let mut items = step_item::classify(&build_inputs(
+            rows,
+            vec![pull],
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        ));
+        hold_at_recorded_head(
+            &mut items,
+            &HashMap::from([(5, "abcdef0".into())]),
+            &markers,
+            None,
+            &HashSet::new(),
+            |_| ReviewInputs::from_records(&[]),
+        );
+        if count == Some(0) {
+            assert!(markers.is_empty());
+            assert!(backstop_comments_cached(slug, &rows[0]).is_none());
+            assert_eq!(items[0].verdict, Verdict::Pass(PassReason::Blocked));
+        } else {
+            assert!(markers[&5].newer_hold_input);
+            assert_eq!(items[0].step(), Some(Step::ChampionHoldReevaluate));
+        }
+    }
 }
 
 #[test]
@@ -2710,7 +2832,7 @@ fn an_open_replaced_orphan_is_skipped_on_budget_exhaustion_and_read_failure() {
         .map(|pr| row(pr, &["loom:blocked"], "", true))
         .collect();
     let mut orphan = row(original, &["loom:changes-requested", "loom:merge-conflict"], "", true);
-    orphan.comments = 2;
+    orphan.comments = Some(2);
     let pull = RestPull {
         number: original,
         state: "open".to_string(),

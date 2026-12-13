@@ -123,11 +123,9 @@ pub const MAX_INPUT_READS: usize = 6;
 ///
 /// [`BASE_KINDS`]: super::input_fingerprint::BASE_KINDS
 pub const BASE_TIP_TTL: Duration = Duration::from_secs(10 * 60);
-/// How long a PR's formal reviews are reused (#16722). A listing is also
-/// keyed on the row's `updated_at`, which a new review moves, so this only
-/// bounds how long a change the row does not show (a review dismissed, its
-/// body edited) can go unseen.
-pub const REVIEWS_TTL: Duration = Duration::from_secs(10 * 60);
+/// Bound the age of thread data when the row cannot signal every change,
+/// e.g. a review dismissal or a comment added with no count in the worklist.
+const THREAD_TTL: Duration = Duration::from_secs(10 * 60);
 
 const ISSUE: &str = concat!("loom", ":issue");
 const CURATED: &str = concat!("loom", ":curated");
@@ -682,7 +680,7 @@ struct InputSource<'a> {
     checks: StepChecks<'a>,
     base: &'a mut dyn FnMut(u32) -> Option<String>,
     auth: &'a str,
-    unread_holds: &'a HashSet<u32>,
+    time_only_holds: &'a HashSet<u32>,
     listing: &'a mut dyn FnMut(&RestIssue) -> Result<Vec<serde_json::Value>, StepInputSkip>,
     reviews: &'a mut dyn FnMut(&RestIssue) -> Option<ReviewInputs>,
 }
@@ -697,7 +695,7 @@ impl InputSource<'_> {
             labels_field, needs_base, trusted_from_comments, InputFingerprint,
         };
         let pr = row.number;
-        if step == Step::ChampionHoldReevaluate && self.unread_holds.contains(&pr) {
+        if step == Step::ChampionHoldReevaluate && self.time_only_holds.contains(&pr) {
             return Err(StepInputSkip::Incomplete);
         }
         let head = self
@@ -725,8 +723,13 @@ impl InputSource<'_> {
         } else {
             None
         };
-        let comments =
-            trusted_from_comments(&(self.listing)(row)?).ok_or(StepInputSkip::UntrustedListing)?;
+        let listing = (self.listing)(row)?;
+        let comments = if step == Step::Doctor {
+            super::input_fingerprint::doctor_comments(&listing)
+        } else {
+            trusted_from_comments(&listing)
+        }
+        .ok_or(StepInputSkip::UntrustedListing)?;
         let reviews = (self.reviews)(row).ok_or(StepInputSkip::Incomplete)?;
         let hold_auth = (step == Step::ChampionHoldReevaluate).then_some(self.auth);
         let trusted =
@@ -811,12 +814,11 @@ pub fn second_review_at_head(items: &mut [Item], heads: &HashMap<u32, String>) -
 }
 
 /// Only positive evidence that the hold still stands can suppress a draw.
-/// A failed or budget-truncated review read also leaves that PR's claim
-/// without a fingerprint for this tick.
+/// A hold whose release condition is unobserved remains on the captain's timer.
 #[derive(Default)]
 struct HoldChecks {
     held: usize,
-    unread: HashSet<u32>,
+    time_only: HashSet<u32>,
 }
 
 fn hold_at_recorded_head(
@@ -834,17 +836,20 @@ fn hold_at_recorded_head(
         }
         let Some(pr) = item.target() else { continue };
         let (Some(head), Some(marker)) = (heads.get(&pr), markers.get(&pr)) else {
+            result.time_only.insert(pr);
             continue;
         };
+        // A protected assessment may be waiting on an external safeguard,
+        // including registration of the revert watch. No PR input observes it.
+        if marker.retry_protected {
+            result.time_only.insert(pr);
+            continue;
+        }
         let Some(recorded_at) = marker.hold_at else {
-            result.unread.insert(pr);
+            result.time_only.insert(pr);
             continue;
         };
-        // Protected assessments can need an independent review or a live
-        // revert watch even at an unchanged head. Legacy merge-risk holds
-        // carry no recorded authorization and still use the head rule.
-        if marker.retry_protected
-            || marker.newer_hold_input
+        if marker.newer_hold_input
             || released.contains(&pr)
             || !marker
                 .hold_head
@@ -858,15 +863,14 @@ fn hold_at_recorded_head(
         {
             continue;
         }
-        let unchanged =
-            reviews(pr).map(|r| r.latest.is_none_or(|submitted| submitted <= recorded_at));
+        let unchanged = reviews(pr).map(|r| r.predates(recorded_at));
         match unchanged {
             Some(true) => {
                 item.verdict = Verdict::Pass(PassReason::HeldAtHead);
                 result.held += 1;
             }
             None => {
-                result.unread.insert(pr);
+                result.time_only.insert(pr);
             }
             Some(false) => {}
         }
@@ -913,7 +917,34 @@ pub fn hold_author_gated(
 // The forge half
 // ---------------------------------------------------------------------------
 
-type MarkerCache = HashMap<(String, u32), (Option<String>, u32, PullMarkers)>;
+/// Both the raw thread and derived markers must follow the same revision.
+/// If the forge omits part of the revision, periodically re-read the thread.
+struct ThreadEntry<T> {
+    updated: Option<String>,
+    count: Option<u32>,
+    read_at: Instant,
+    value: T,
+}
+
+impl<T> ThreadEntry<T> {
+    fn new(row: &RestIssue, value: T) -> Self {
+        Self {
+            updated: row.updated_at.clone(),
+            count: row.comments,
+            read_at: Instant::now(),
+            value,
+        }
+    }
+
+    fn matches(&self, row: &RestIssue) -> bool {
+        self.updated == row.updated_at
+            && self.count == row.comments
+            && ((self.updated.is_some() && self.count.is_some())
+                || self.read_at.elapsed() < THREAD_TTL)
+    }
+}
+
+type MarkerCache = HashMap<(String, u32), ThreadEntry<PullMarkers>>;
 
 fn marker_cache() -> &'static Mutex<MarkerCache> {
     static CACHE: OnceLock<Mutex<MarkerCache>> = OnceLock::new();
@@ -967,8 +998,8 @@ fn pull_markers(
         // the comment read: several repos are gathered at once (#12256).
         let cached = cache()
             .get(&key)
-            .filter(|(at, count, _)| *at == row.updated_at && *count == row.comments)
-            .map(|(_, _, m)| m.clone());
+            .filter(|entry| entry.matches(row))
+            .map(|entry| entry.value.clone());
         if let Some(markers) = cached {
             out.insert(row.number, markers);
             continue;
@@ -984,7 +1015,7 @@ fn pull_markers(
             continue;
         };
         let markers = PullMarkers::from_trusted_bounded(&trusted, slug, row.number, thrash_heads);
-        cache().insert(key, (row.updated_at.clone(), row.comments, markers.clone()));
+        cache().insert(key, ThreadEntry::new(row, markers.clone()));
         out.insert(row.number, markers);
     }
     (out, reads as u64)
@@ -1019,7 +1050,7 @@ fn gate_stamps(
     let _discovery = crate::gh_invocation::purpose::discovery();
     for row in rows
         .iter()
-        .filter(|r| numbers.contains(&r.number) && r.comments > 0)
+        .filter(|r| numbers.contains(&r.number) && r.comments != Some(0))
     {
         let key = (slug.to_string(), row.number);
         let cached = cache()
@@ -1055,7 +1086,7 @@ fn gate_stamps(
 
 /// Trusted comments for an observed issue row. Both row fields must match:
 /// a new comment can share its predecessor's update timestamp.
-type BackstopCache = HashMap<(String, u32), (Option<String>, u32, Vec<serde_json::Value>)>;
+type BackstopCache = HashMap<(String, u32), ThreadEntry<Vec<serde_json::Value>>>;
 
 fn backstop_cache() -> &'static Mutex<BackstopCache> {
     static CACHE: OnceLock<Mutex<BackstopCache>> = OnceLock::new();
@@ -1070,8 +1101,8 @@ pub(super) fn backstop_comments_cached(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&(slug.to_string(), row.number))
-        .filter(|(at, count, _)| *at == row.updated_at && *count == row.comments)
-        .map(|(_, _, records)| records.clone())
+        .filter(|entry| entry.matches(row))
+        .map(|entry| entry.value.clone())
 }
 
 /// A miss must reach the live endpoint. Validate the total before filtering
@@ -1084,17 +1115,17 @@ fn read_comment_listing(
 ) -> Result<Vec<serde_json::Value>, StepInputSkip> {
     let bytes = read().ok_or(StepInputSkip::NoListing)?;
     let all = crate::comment_trust::parse_listing(&bytes).ok_or(StepInputSkip::NoListing)?;
-    if all.len() != row.comments as usize {
+    if row
+        .comments
+        .is_some_and(|count| all.len() != count as usize)
+    {
         return Err(StepInputSkip::CountMismatch);
     }
     let comments = policy.filter(all);
     backstop_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            (slug.into(), row.number),
-            (row.updated_at.clone(), row.comments, comments.clone()),
-        );
+        .insert((slug.into(), row.number), ThreadEntry::new(row, comments.clone()));
     Ok(comments)
 }
 
@@ -1120,12 +1151,13 @@ fn take_input_read(budget: &std::cell::Cell<usize>) -> Option<()> {
     (budget.get() > 0).then(|| budget.set(budget.get() - 1))
 }
 
-/// The two facts the draw needs from a complete trusted review listing.
-/// An empty listing has a fingerprint and no submission time.
+/// Review identity and ordering evidence from a complete trusted listing.
+/// A dismissal can postdate the latest submission.
 #[derive(Clone)]
 struct ReviewInputs {
     fingerprint: String,
     latest: Option<DateTime<Utc>>,
+    dismissed: bool,
 }
 
 impl ReviewInputs {
@@ -1139,7 +1171,19 @@ impl ReviewInputs {
         Some(Self {
             fingerprint,
             latest,
+            dismissed: records.iter().any(|r| {
+                r["state"]
+                    .as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("dismissed"))
+            }),
         })
+    }
+
+    /// REST supplies the submission time, even for a later dismissal. A
+    /// dismissal or a tie at the forge's timestamp precision must reach the
+    /// captain, which compares review IDs and states across crews.
+    fn predates(&self, hold: DateTime<Utc>) -> bool {
+        !self.dismissed && self.latest.is_none_or(|submitted| submitted < hold)
     }
 }
 
@@ -1165,7 +1209,7 @@ fn reviews_for_row(
     let key = (slug.to_owned(), row.number);
     if let Some((_, _, reviews)) = cache()
         .get(&key)
-        .filter(|(at, read_at, _)| *at == row.updated_at && read_at.elapsed() < REVIEWS_TTL)
+        .filter(|(at, read_at, _)| *at == row.updated_at && read_at.elapsed() < THREAD_TTL)
     {
         return Some(reviews.clone());
     }
@@ -1644,7 +1688,7 @@ pub fn list(
                 )
             },
             auth: &auth,
-            unread_holds: &hold_checks.unread,
+            time_only_holds: &hold_checks.time_only,
             listing: &mut |row| {
                 if let Some(comments) = backstop_comments_cached(&slug, row) {
                     return Ok(comments);

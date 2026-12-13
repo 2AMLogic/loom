@@ -1065,6 +1065,66 @@ fn a_claim_without_inputs_sends_neither_field() {
     assert!(released[0].get("fingerprint").is_none());
 }
 
+#[test]
+#[serial]
+fn doctor_only_releases_inputs_after_posting_proof_for_the_reviewed_head() {
+    use crate::observability::pick_journal as journal;
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+    const OLD: &str = "abcd456789abcdef0123456789abcdef01234567";
+    for (proof, expected) in [
+        (None, false),
+        (Some((8, HEAD)), false),
+        (Some((7, OLD)), false),
+        (Some((7, HEAD)), true),
+    ] {
+        reset_for_test();
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let server = granting();
+        enable(root, &server.url(), true);
+        let mut inputs = judge_inputs();
+        inputs.kind = "doctor".into();
+        inputs.fingerprint.head = Some(HEAD.into());
+        inputs.fingerprint.trusted = Some("v2/d0/r0:x".into());
+        inputs.fingerprint.base = Some("base".into());
+        let Ask::Granted(grant) = claim(root, 7, StepRole::Doctor, Some(&inputs)) else {
+            panic!("expected grant");
+        };
+        let sweep = "step-doctor-7-1";
+        note_spawned(root, sweep, grant);
+        let mut cmd = std::process::Command::new("doctor");
+        journal::attach_step(&mut cmd, root, sweep);
+        let path = journal::step_path(root, sweep);
+        if let Some((pr, head)) = proof {
+            journal::set_test_journal(Some(path.clone()));
+            let body = format!("<!-- loom:doctor-no-fix head={head} -->\nThe test passed.");
+            journal::record_doctor_proof(
+                &repo_of(root),
+                pr,
+                &body,
+                &json!({
+                    "id": 45, "updated_at": "2026-12-13T01:02:03Z",
+                    "author_association": "MEMBER", "user": {"login": "maintainer"}
+                }),
+                root,
+            );
+            journal::set_test_journal(None);
+        }
+        release(sweep, "noop", Some("no_fix_needed"));
+        let released = server.wait_for(proto::RELEASE_PATH, 1);
+        assert_eq!(released[0].get("fingerprint").is_some(), expected, "{proof:?}");
+        if expected {
+            inputs
+                .fingerprint
+                .append_doctor_proof(45, "2026-12-13T01:02:03Z")
+                .unwrap();
+            assert_eq!(released[0]["fingerprint"], json!(inputs.fingerprint));
+        }
+        journal::adopt(root, path);
+        journal::discard();
+    }
+}
+
 /// A `next` offer carries no inputs, so a step that has them still posts
 /// its claim: the captain's `unchanged` refusal stands, its grant is used,
 /// and with no answer the offer stands in as before (#12817).
@@ -1156,7 +1216,7 @@ fn release_inputs_follow_the_champion_gate() {
     };
     for kind in ["champion_merge", "champion_hold_reevaluate"] {
         let inputs = champion(kind);
-        for gate in ["ci_pending", "merge_rc5", "merge_rc7"] {
+        for gate in ["ci_pending", "merge_rc7"] {
             assert_eq!(
                 release_inputs(Some(&inputs), "ci_wait", Some("requeued"), Some(gate)),
                 Some(inputs.clone()),
@@ -1164,6 +1224,7 @@ fn release_inputs_follow_the_champion_gate() {
             );
         }
         for gate in [
+            "merge_rc5",
             "facts_unread",
             "mergeable_unknown",
             "guard_refused",

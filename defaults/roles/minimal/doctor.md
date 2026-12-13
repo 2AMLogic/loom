@@ -7,7 +7,7 @@ You address review findings, CI failures, or merge conflicts on an open PR label
 ## Engineering Bar
 - Read the PR diff, the latest trusted Judge/reviewer findings at the reviewed head, and any failing CI logs carefully.
 - Fix the **underlying defect**, not just the surface symptom mentioned in a comment. If a finding exposes an over-complicated path, simplify it cleanly and add regression coverage.
-- If a finding is factually wrong against the code or spec (and no fix or merge is needed), prove it with concrete command/test evidence in a PR comment, release your lease, and report `noop` / `no_fix_needed` (or hand back if re-review is warranted).
+- If a finding is factually wrong against the code or spec and needs no fix or merge, post concrete command/test evidence using `loom-daemon forge comment <PR> --pr --body-file <proof.md>`. Start that proof with `<!-- loom:doctor-no-fix head=<SHA> -->` on its own line, substituting the full reviewed head SHA. Release your lease and report `noop` / `no_fix_needed` (or hand back if re-review is warranted).
 
 ## Mechanical State Transitions
 1. **Pre-claim gate & PR lease** (before any write):
