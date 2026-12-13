@@ -13265,9 +13265,10 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
     return count
 }
 # A prefix of ordinary literal assignments proves the value without running
-# another command or changing the shell field splitting or directory lookup.
+# another command or changing field splitting. Inline assignments take
+# effect after the command operands have already been expanded.
 function pushd_literal_assignment_prefix(   j, text, width, word, eq, name, rhs) {
-    if (write_command_prefixed || qsplit_nops != n - 1 || ENVIRON["CDPATH"] != "") return 0
+    if (write_inline_assignment || write_command_prefixed || qsplit_nops != n - 1) return 0
     for (j = 1; j < i; j++) {
         if (qsplit_op[j] !~ /^(;|&&|\n)$/) return 0
         text = segs[j]
@@ -13277,7 +13278,7 @@ function pushd_literal_assignment_prefix(   j, text, width, word, eq, name, rhs)
             sub(/[ \t]+$/, "", word)
             eq = index(word, "=")
             name = substr(word, 1, eq - 1)
-            if (name ~ /^(IFS|CDPATH|DIRSTACK|BASH_.*|EPOCH(REALTIME|SECONDS)|FUNCNAME|GROUPS|HISTCMD|LINENO|PIPESTATUS|RANDOM|SECONDS|SRANDOM)$/) return 0
+            if (name ~ /^(IFS|DIRSTACK|BASH_.*|EPOCH(REALTIME|SECONDS)|FUNCNAME|GROUPS|HISTCMD|LINENO|PIPESTATUS|RANDOM|SECONDS|SRANDOM)$/) return 0
             rhs = substr(word, eq + 1)
             if (rhs !~ /^([[:alnum:]_.\/:+-]*|"[^"\\$`~[:cntrl:]]*"|\047[^\047\\$`~[:cntrl:]]*\047)$/) return 0
             text = substr(text, width + 1)
@@ -13286,17 +13287,22 @@ function pushd_literal_assignment_prefix(   j, text, width, word, eq, name, rhs)
     }
     return 1
 }
-# Quoting already fixes the argument count. An unquoted scalar needs a
-# proven assignment and a value without field separators or glob characters.
-# Stack-only pushes also need a proven assignment before saving its value.
-function pushd_variable_path(word, saving,   value) {
+# Use a proven scalar value. Quoting fixes the argument count, while an
+# unquoted expansion must also be free of field separators and glob characters.
+function pushd_variable_path(word,   quoted, value, operand) {
+    quoted = cmdword_quoted_scalar(word)
+    if (!quoted && word !~ /^(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})(\/[[:alnum:]_.\/-]*)?$/) return ""
+    if (!pushd_literal_assignment_prefix()) return ""
     value = resolve_var_q(word)
+    if (!("HOME" in varmap) && home ~ /^\//) {
+        operand = quoted ? substr(word, 2, length(word) - 2) : word
+        if (operand ~ /^\$(HOME|\{HOME\})(\/|$)/) {
+            sub(/^\$\{HOME\}/, "$HOME", operand)
+            value = expand_cd_arg(operand, home)
+        }
+    }
     if (value !~ /^[[:alnum:]_.\/]/ || value ~ /["\047\\$`~[:cntrl:]]/) return ""
-    if (cmdword_quoted_scalar(word))
-        return !saving || pushd_literal_assignment_prefix() ? value : ""
-    if (word ~ /^(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})(\/[[:alnum:]_.\/-]*)?$/ &&
-        value ~ /^[[:alnum:]_.\/-]+$/ && pushd_literal_assignment_prefix()) return value
-    return ""
+    return quoted || value ~ /^[[:alnum:]_.\/-]+$/ ? value : ""
 }
 # Parse options up to the directory or --. Bash uses the last rotation
 # index and suppresses the cwd change when -n was among the options.
@@ -13307,7 +13313,7 @@ function pushd_form(words, arg, count,   word, value, path, nocd, rotation, endo
         path = word
         value = cmdword_static(word)
         if (CMDW_UNKNOWN) {
-            value = pushd_variable_path(word, nocd)
+            value = pushd_variable_path(word)
             if (value == "") return nocd ? "stack-unknown" : "other"
             path = DQ value DQ
         }
@@ -13330,7 +13336,13 @@ function pushd_form(words, arg, count,   word, value, path, nocd, rotation, endo
     if (nocd) return "save"
     # A dash operand can consult OLDPWD or be interpreted by cd itself.
     if (value ~ /^-/) return "other"
-    if (arg == count) return "cd"
+    if (arg == count) {
+        # Bash searches CDPATH unless the path is absolute or starts with
+        # a . or .. component. A possible search leaves the destination unknown.
+        if (!pd_absolute && value !~ /^(\.|\.\.)(\/|$)/ &&
+            (pushd_cdpath_uncertain || binding_uncertain)) return "other"
+        return "cd"
+    }
     # An extra argument after a directory makes cd reject the push. An
     # unquoted expansion can disappear entirely, leaving a valid push.
     if (word ~ /^~/) return "other"
@@ -14039,6 +14051,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         write_monitor = int(initial_options / 2)
         cmd_seen = 0                                 # #16942 command word read in the cut command
         pd_poisoned = 0; pd_form = ""                # #16955 counted popd / its shape
+        pushd_cdpath_uncertain = ENVIRON["CDPATH"] != ""
         UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -14122,6 +14135,14 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         segment_end = 0
         for (i = 1; i <= n; i++) {
             seg = segs[i]
+            # A mention can be an assignment, a builtin operand, or a
+            # temporary environment prefix. Without evaluating shell code,
+            # keep directory search uncertain from that segment onward.
+            if (!pushd_cdpath_uncertain) {
+                path_settings = seg
+                gsub(/[\042\047\\]/, "", path_settings)
+                pushd_cdpath_uncertain = path_settings ~ /(^|[^[:alnum:]_])CDPATH([^[:alnum:]_]|$)/
+            }
             inline_function = function_header_here = 0
             origlen = length(seg)
             segment_start = segment_end
@@ -14245,7 +14266,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     if (!sub(/^-[^ \t]*[ \t]*/, "", seg)) break
                 }
             }
+            write_inline_assignment = 0
             while ((_alen = match_assignword(seg)) > 0) {
+                write_inline_assignment = 1
                 assignword = substr(seg, 1, _alen)
                 seg = substr(seg, _alen + 1)
                 sub(/[ \t]+$/, "", assignword)

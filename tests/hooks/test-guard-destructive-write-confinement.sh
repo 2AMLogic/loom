@@ -4131,6 +4131,32 @@ assert_deny_reason_matches "write-confinement (#16995): an unquoted pattern leav
     'dir="s*"; pushd $dir; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): a custom IFS makes an unquoted directory uncertain" \
     'IFS=r; dir=src; pushd $dir; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+
+# CDPATH can select lookup/src even though the cwd also contains src.
+mkdir -p "$WT_LINKED_DIR/lookup/src"
+assert_deny_reason_matches "write-confinement (#16995): CDPATH makes a literal pushd destination uncertain" \
+    'CDPATH=lookup; command pushd src; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): CDPATH also affects a quoted variable destination" \
+    'CDPATH=lookup; dir=src; command pushd "$dir"; mkdir -p .' 'repo#600' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16995): an inline CDPATH applies to the directory lookup" \
+    'CDPATH=lookup builtin pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#16995): inherited CDPATH can redirect a literal operand" \
+    'CDPATH=lookup' 'command pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): an explicit ./ operand bypasses CDPATH" \
+    'CDPATH=lookup' 'command pushd ./src; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): an absolute variable operand bypasses CDPATH" \
+    'CDPATH=lookup' "dir=\"$WT_LINKED_DIR/src\"; command pushd \$dir; mkdir -p ." "$WT_REPO_LINKED"
+
+assert_allow_env "write-confinement (#16995): pushd \$HOME and popd restore the worktree" \
+    "HOME=$HOME_FIXTURE_OUTSIDE" 'pushd $HOME && popd && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow_env "write-confinement (#16995): wrapped pushd with quoted HOME and popd restore the worktree" \
+    "HOME=$HOME_FIXTURE_OUTSIDE" 'command pushd "${HOME}" && builtin popd && mkdir -p .' "$WT_LINKED_DIR"
+mkdir -p "$HOME_FIXTURE_OUTSIDE/with spaces/src"
+assert_allow_env "write-confinement (#16995): a quoted HOME path with spaces stays one directory" \
+    "HOME=$HOME_FIXTURE_OUTSIDE/with spaces" 'pushd "$HOME/src" && popd && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_env "write-confinement (#16995): an unquoted HOME path with spaces is uncertain" \
+    "HOME=$HOME_FIXTURE_OUTSIDE/with spaces" 'pushd $HOME && popd && mkdir -p .' "$WT_LINKED_DIR"
+
 assert_allow "write-confinement (#16995): a stack-only push saves the expanded absolute directory by value" \
     "dir=\"$WT_LINKED_DIR/src\"; pushd -n \"\$dir\"; dir=\"$WT_REPO_LINKED\"; popd; mkdir -p ." "$WT_REPO_LINKED"
 
