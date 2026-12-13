@@ -3913,18 +3913,18 @@ PWD=/tmp
 }
 f | cat
 cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
-assert_allow_in_worktree "write-confinement (#16923): assignment and write inside one function body -> resolves" \
+assert_deny_in_worktree "write-confinement (#16923): a nonlocal assignment in a function depends on caller state" \
     "f() {
 X=/tmp
 cat > \"\$X/y.txt\"
 }" "$WT_LINKED_DIR"
-assert_allow_in_worktree "write-confinement (#16923): ... called in the shell, the write inside the body" \
+assert_deny_in_worktree "write-confinement (#16923): calling the function cannot prove its nonlocal binding" \
     "function f {
 X=/tmp
 cat > \"\$X/y.txt\"
 }
 f" "$WT_LINKED_DIR"
-assert_allow_in_worktree "write-confinement (#16923): ... called in a pipeline, the write inside the body" \
+assert_deny_in_worktree "write-confinement (#16923): calling the function in a pipeline cannot prove its nonlocal binding" \
     "f() {
 X=/tmp
 cat > \"\$X/y.txt\"
@@ -4506,23 +4506,30 @@ for _tail16923 in 'true' '| cat' '&'; do
         "OUT=/tmp 0<&0 $_tail16923
 $_write16923" "$WT_LINKED_DIR"
 done
-assert_allow_in_worktree "write-confinement (#16923): direct function call assigns in the caller" \
-    "prepare() { OUT=/tmp; }; prepare; $_write16923" "$WT_LINKED_DIR"
-assert_allow_in_worktree "write-confinement (#16923): a multiline function called with a literal argument sets both globals" \
-    'prepare()
-{
-ROOT=/tmp
-OUT=/tmp
-}
-prepare ready
-printf ready > "$ROOT/build.log" > "$OUT/build.log"' "$WT_LINKED_DIR"
+# A function call supplies no literal to the caller. Attribute changes can
+# also make the spelling in a definition differ from the stored value.
+_unresolved16923="write target '[$]OUT/build[.]log' is an unexpanded shell variable"
+assert_deny_reason_matches "write-confinement (#16923): a function assignment cannot establish the caller path" \
+    "prepare() { OUT=report; }; prepare; $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): an uppercase variable assigned in a function stays unresolved" \
+    "declare -u OUT; prepare() { OUT=report; }; prepare; $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): a function can change a value already known to the caller" \
+    "OUT=src; prepare() { unset OUT; }; prepare; $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): defining a function does not run it" \
+    "OUT=src; prepare() { OUT=other; }; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a call in a subshell preserves an independent parent binding" \
+    "OUT=src; prepare() { unset OUT; }; ( prepare ); $_write16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): a function can change attributes before a later assignment" \
+    "prepare() { declare -gu OUT; }; prepare; OUT=report; $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): a function write cannot assume a nonlocal has its definition-time value" \
+    "OUT=report; prepare() { $_write16923; }; declare -u OUT; prepare" "$_unresolved16923" "$WT_LINKED_DIR"
 assert_deny_in_worktree "write-confinement (#16923): multiline definition alone leaves the caller binding unresolved" \
     "prepare()
 {
 OUT=/tmp
 }
 $_write16923" "$WT_LINKED_DIR"
-assert_allow_in_worktree "write-confinement (#16923): function assignment in a lastpipe final stage reaches the caller" \
+assert_deny_in_worktree "write-confinement (#16923): a lastpipe function result stays unresolved" \
     "prepare() { OUT=/tmp; }; shopt -s lastpipe; : | prepare; $_write16923" "$WT_LINKED_DIR"
 for _call16923 in ':' '( prepare )' 'prepare | cat' 'false && prepare' 'unset -f prepare; prepare' 'true && unset -f prepare; prepare'; do
     assert_deny_in_worktree "write-confinement (#16923): function binding does not reach caller ($_call16923)" \
@@ -4579,109 +4586,48 @@ assert_allow_in_worktree "write-confinement (#16923): escaped and quoted fragmen
 	$_write16923
 	BuildLog" "$WT_LINKED_DIR"
 
-for _call16923 in 'OUT=/tmp export OUT' 'prepare'; do
-    assert_allow_in_worktree "write-confinement (#16923): successful redirected $_call16923 establishes its binding" \
-        "prepare() { OUT=/tmp; }; $_call16923 >/dev/null && : && { $_write16923; }" "$WT_LINKED_DIR"
-    assert_deny_in_worktree "write-confinement (#16923): redirected $_call16923 is uncertain after its AND list" \
-        "prepare() { OUT=/tmp; }; $_call16923 >/dev/null && :; $_write16923" "$WT_LINKED_DIR"
-    assert_deny_in_worktree "write-confinement (#16923): redirected $_call16923 is uncertain on the failure path" \
-        "prepare() { OUT=/tmp; }; $_call16923 >/dev/null || $_write16923" "$WT_LINKED_DIR"
+# A direct simple command can establish a binding on its successful AND
+# continuation. A subsequent independent statement can also follow failure.
+for _redir16923 in '' ' >/dev/null'; do
+    assert_allow_in_worktree "write-confinement (#16923): direct export$_redir16923 on a successful AND list" \
+        "test -d src && OUT=src export OUT$_redir16923 && { $_write16923; }" "$WT_LINKED_DIR"
+    assert_deny_in_worktree "write-confinement (#16923): export$_redir16923 may have been skipped after the AND list" \
+        "test -d src && OUT=src export OUT$_redir16923 && :; $_write16923" "$WT_LINKED_DIR"
 done
-for _call16923 in 'OUT=src export OUT' 'prepare'; do
-    for _redir16923 in '' ' >/dev/null'; do
-        assert_allow_in_worktree "write-confinement (#16923): $_call16923$_redir16923 establishes its binding in a guarded AND chain" \
-            "prepare() { OUT=src; }; test -d src && $_call16923$_redir16923 && { $_write16923; }" "$WT_LINKED_DIR"
-        assert_deny_in_worktree "write-confinement (#16923): $_call16923$_redir16923 is uncertain after its guarded AND chain" \
-            "prepare() { OUT=src; }; test -d src && $_call16923$_redir16923 && :; $_write16923" "$WT_LINKED_DIR"
-        assert_deny_in_worktree "write-confinement (#16923): $_call16923$_redir16923 may be skipped after OR" \
-            "prepare() { OUT=src; }; test -d src || $_call16923$_redir16923 && $_write16923" "$WT_LINKED_DIR"
-    done
-done
-for _call16923 in 'export OUT=src' 'OUT=src export OUT' 'prepare'; do
-    assert_allow_in_worktree "write-confinement (#16923): $_call16923 establishes its binding inside an if body" \
-        "prepare() { OUT=src; }; if test -d src; then
-    $_call16923 && $_write16923
-fi" "$WT_LINKED_DIR"
-    assert_allow_in_worktree "write-confinement (#16923): $_call16923 establishes its binding inside a guarded brace group" \
-        "prepare() { OUT=src; }; test -d src && { $_call16923 && $_write16923; }" "$WT_LINKED_DIR"
-    assert_allow_in_worktree "write-confinement (#16923): $_call16923 establishes its binding after a same-line then" \
-        "prepare() { OUT=src; }; if test -d src; then $_call16923 && $_write16923; fi" "$WT_LINKED_DIR"
-    assert_deny_in_worktree "write-confinement (#16923): $_call16923 is uncertain after its enclosing branch rejoins" \
-        "prepare() { OUT=src; }; if test -d src; then $_call16923 && :; fi; $_write16923" "$WT_LINKED_DIR"
-    assert_deny_in_worktree "write-confinement (#16923): $_call16923 may be skipped by a local OR in the body" \
-        "prepare() { OUT=src; }; if test -d src; then : || $_call16923 && $_write16923; fi" "$WT_LINKED_DIR"
-done
+assert_deny_in_worktree "write-confinement (#16923): a redirected export is uncertain on its failure path" \
+    "OUT=src export OUT >/dev/null || $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): an OR can skip the assignment before an AND" \
+    "test -d src || OUT=src export OUT && $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a skipped scalar is uncertain after the list" \
+    "false && OUT=src; $_write16923" "$WT_LINKED_DIR"
 
-# A binding established in a branch is available to later commands on that path.
-for _guard16923 in '' ' || exit 1'; do
-    assert_allow_in_worktree "write-confinement (#16923): a branch export survives the next newline$_guard16923" \
-        "if test -d src; then
-    export OUT=src$_guard16923
-    $_write16923
-fi" "$WT_LINKED_DIR"
+# ADR-0016 excludes path inference from conditional arms, even when a
+# literal occurs earlier in the same arm or the assignment checks success.
+for _assign16923 in 'OUT=src' 'export OUT=src' 'OUT=src export OUT'; do
+    assert_deny_reason_matches "write-confinement (#16923): if arm leaves $_assign16923 unresolved" \
+        "if test -d src; then $_assign16923 && $_write16923; fi" "$_unresolved16923" "$WT_LINKED_DIR"
+    assert_deny_reason_matches "write-confinement (#16923): case arm leaves $_assign16923 unresolved" \
+        "case build in build) $_assign16923
+        $_write16923 ;; esac" "$_unresolved16923" "$WT_LINKED_DIR"
 done
-assert_allow_in_worktree "write-confinement (#16923): the branch binding survives a nested if and its join" \
-    "if test -d src; then export OUT=src; if test -f flag; then :; fi; $_write16923; fi" "$WT_LINKED_DIR"
-assert_allow_in_worktree "write-confinement (#16923): an unconditional brace retains the binding in its enclosing branch" \
-    "if test -d src; then { export OUT=src; }; $_write16923; fi" "$WT_LINKED_DIR"
-assert_allow_in_worktree "write-confinement (#16923): a known call retains its result across a newline in else" \
-    "prepare() { OUT=src; }; if test -f flag; then :; else prepare; $_write16923; fi" "$WT_LINKED_DIR"
-assert_allow_in_worktree "write-confinement (#16923): a guarded brace body retains its export across commands" \
-    "test -d src && { export OUT=src; :; $_write16923; }" "$WT_LINKED_DIR"
-assert_deny_in_worktree "write-confinement (#16923): the guarded brace binding is uncertain after its closer" \
-    "test -d src && { export OUT=src; }; $_write16923" "$WT_LINKED_DIR"
-assert_deny_in_worktree "write-confinement (#16923): an alternate branch has not run the export" \
-    "if test -f flag; then export OUT=src; else $_write16923; fi" "$WT_LINKED_DIR"
-assert_allow_in_worktree "write-confinement (#16923): each alternative can establish its own literal" \
-    "if test -f flag; then export OUT=$WT_REPO_LINKED; elif test -d src; then export OUT=src; $_write16923; else export OUT=other; $_write16923; fi" "$WT_LINKED_DIR"
-assert_deny_in_worktree "write-confinement (#16923): different arm values are unresolved at their join" \
-    "if test -f flag; then export OUT=src; else export OUT=other; fi; $_write16923" "$WT_LINKED_DIR"
-assert_deny_in_worktree "write-confinement (#16923): the elif condition has not run the export" \
-    "if test -f flag; then export OUT=src; elif $_write16923; then :; fi" "$WT_LINKED_DIR"
-assert_deny_in_worktree "write-confinement (#16923): a branch that exits on export failure can still be skipped" \
-    "if test -f flag; then export OUT=src || exit 1; fi; $_write16923" "$WT_LINKED_DIR"
-assert_deny_in_worktree "write-confinement (#16923): a command in the branch can locally skip the export" \
-    "if test -d src; then test -f flag && export OUT=src; $_write16923; fi" "$WT_LINKED_DIR"
-assert_deny_in_worktree "write-confinement (#16923): a command in the branch can skip the group containing the export" \
-    "if test -d src; then test -f flag && { export OUT=src; }; $_write16923; fi" "$WT_LINKED_DIR"
-assert_allow_in_worktree "write-confinement (#16923): only a successful redirected declaration reaches the next command" \
-    "if test -d src; then export OUT=src >/dev/null || exit 1; $_write16923; fi" "$WT_LINKED_DIR"
-assert_deny_in_worktree "write-confinement (#16923): a returning failure handler cannot prove a redirected export" \
-    "if test -d src; then export OUT=src >/dev/null || :; $_write16923; fi" "$WT_LINKED_DIR"
-assert_deny_in_worktree "write-confinement (#16923): a shadowed exit cannot prove a redirected export" \
-    "exit() { :; }; if test -d src; then export OUT=src >/dev/null || exit 1; $_write16923; fi" "$WT_LINKED_DIR"
-
-# A case arm retains statements on its own path, including function effects.
-for _call16923 in 'export OUT=src' 'prepare'; do
-    assert_allow_in_worktree "write-confinement (#16923): $_call16923 survives the next statement in its case arm" \
-        "prepare() { OUT=src; }; case build in
-    build)
-        $_call16923
-        $_write16923 ;;
-esac" "$WT_LINKED_DIR"
+for _body16923 in \
+    "if test -d src; then { export OUT=src; }; $_write16923; fi" \
+    "if test -d src; then export OUT=src || exit 1; $_write16923; fi" \
+    "if test -f flag; then :; else export OUT=src; fi; $_write16923" \
+    "while test -f flag; do OUT=src; $_write16923; done" \
+    "test -d src && { export OUT=src; :; $_write16923; }" \
+    "case build in build) export OUT=src; case mode in mode) :;; esac; $_write16923;; esac" \
+    "case build in build) export OUT=src; esac>/dev/null; $_write16923" \
+    "case build in test) export OUT=other;; build) export OUT=src; $_write16923;; esac"; do
+    assert_deny_reason_matches "write-confinement (#16923): conditional binding stays unresolved ($_body16923)" \
+        "$_body16923" "$_unresolved16923" "$WT_LINKED_DIR"
 done
-assert_allow_in_worktree "write-confinement (#16923): an outer arm retains its value through a nested case" \
-    "case build in build) export OUT=src; case mode in mode) :;; esac; $_write16923;; esac" "$WT_LINKED_DIR"
-assert_allow_in_worktree "write-confinement (#16923): the final arm can end directly at esac" \
-    "case build in build) export OUT=src; $_write16923; esac" "$WT_LINKED_DIR"
-for _case_redir16923 in '>' '&>'; do
-    assert_allow_in_worktree "write-confinement (#16923): an adjacent $_case_redir16923 redirect can follow esac" \
-        "case build in build) export OUT=src; $_write16923; esac$_case_redir16923/dev/null" "$WT_LINKED_DIR"
-done
-assert_allow_in_worktree "write-confinement (#16923): an export that exits on failure retains its value inside the arm" \
-    "case build in build) export OUT=src || exit 1; $_write16923;; esac" "$WT_LINKED_DIR"
-assert_allow_in_worktree "write-confinement (#16923): a sibling arm can establish its own value" \
-    "case build in test) export OUT=other;; build) export OUT=src; $_write16923;; esac" "$WT_LINKED_DIR"
-assert_deny_in_worktree "write-confinement (#16923): a binding expires at esac without an explicit arm terminator" \
-    "case build in build) export OUT=src; esac; $_write16923" "$WT_LINKED_DIR"
 for _case_end16923 in ';;' ';&' ';;&'; do
-    assert_deny_in_worktree "write-confinement (#16923): an arm binding is uncertain after $_case_end16923" \
+    assert_deny_in_worktree "write-confinement (#16923): case binding stays uncertain after $_case_end16923" \
         "case build in test) export OUT=src$_case_end16923 build) $_write16923;; esac" "$WT_LINKED_DIR"
 done
-assert_deny_in_worktree "write-confinement (#16923): an arm can skip an export behind a local OR" \
-    "case build in build) : || export OUT=src; $_write16923;; esac" "$WT_LINKED_DIR"
-assert_deny_in_worktree "write-confinement (#16923): an inner arm binding expires before the enclosing arm resumes" \
-    "case build in build) case mode in mode) export OUT=src;; esac; $_write16923;; esac" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): an independent literal before a case arm still resolves inside it" \
+    "OUT=src; case build in build) export MODE=debug; $_write16923;; esac" "$WT_LINKED_DIR"
 
 # At top level, -g selects the existing scalar scope. Value-changing flags
 # still need a runtime value.
@@ -4693,6 +4639,13 @@ assert_deny_in_worktree "write-confinement (#16923): a global declaration with a
     "declare -gl OUT=SRC; $_write16923" "$WT_LINKED_DIR"
 assert_deny_in_worktree "write-confinement (#16923): a global declaration in a function cannot establish a local binding" \
     "prepare() { local OUT; { declare -g OUT=src; }; $_write16923; }; prepare" "$WT_LINKED_DIR"
+
+for _decl16923 in 'declare -u' 'typeset -l' 'declare -i' 'declare -n' 'builtin declare -u' 'command typeset -l'; do
+    assert_deny_reason_matches "write-confinement (#16923): $_decl16923 changes a later scalar assignment" \
+        "$_decl16923 OUT; OUT=report; $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#16923): another variable's attributes preserve the direct literal" \
+    "declare -u MODE; OUT=report; $_write16923" "$WT_LINKED_DIR"
 
 # Declaration effects belong to the shell consuming the quoted input.
 assert_allow_in_worktree "write-confinement (#16923): quoted Bash input uses its own export" \
@@ -4789,7 +4742,7 @@ assert_deny_in_worktree "write-confinement (#16923): a scalar next to an array a
 assert_deny_in_worktree "write-confinement (#16923): an array assignment makes its own scalar value uncertain" \
     "OUT=src; OUT=(one two); $_write16923" "$WT_LINKED_DIR"
 
-assert_allow_in_worktree "write-confinement (#16923): the function result survives a descriptor split on the success path" \
+assert_deny_in_worktree "write-confinement (#16923): a descriptor split and AND cannot establish a function result" \
     "prepare() { OUT=/tmp; }; prepare 2>&1 >/dev/null && $_write16923" "$WT_LINKED_DIR"
 assert_deny_in_worktree "write-confinement (#16923): a function call opens its own redirects before assigning" \
     'prepare() { OUT=/tmp; }; prepare > "$OUT/build.log" && :' "$WT_LINKED_DIR"
