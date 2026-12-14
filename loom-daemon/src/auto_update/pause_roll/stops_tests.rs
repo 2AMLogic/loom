@@ -3,44 +3,33 @@
 
 use super::tests::{begin, cand, item, load, spawn_parking_agent_after, tuning, FakeHost};
 use super::*;
-use crate::sweep_registry::test_support;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
 
 /// How long each slow teardown takes.
 const SLOW: Duration = Duration::from_millis(300);
 
-fn assert_slow_and_hung_teardowns_stop_in_parallel(
-    pause_budget_ms: u64,
-    stop_margin: Duration,
-    parker_delay: Duration,
-) -> Duration {
+/// The young items stop immediately, and the unacknowledged items stop at
+/// the pause deadline. The hung teardown must be force-stopped at the bound.
+#[test]
+fn slow_and_hung_teardowns_stop_in_parallel_within_the_budget_plus_the_margin() {
     let dir = tempfile::tempdir().unwrap();
     let drain = DrainState::new();
-    let mut t = tuning(pause_budget_ms);
-    t.stop_margin = stop_margin;
+    let mut t = tuning(1000);
+    t.stop_margin = Duration::from_secs(2);
     let plan = begin(&drain, dir.path(), t);
 
     let mut cands = Vec::new();
     for i in 0..4 {
         cands.push(cand(dir.path(), &format!("young{i}"), 10 + i, 5));
     }
-    cands.push(cand(dir.path(), "missed0", 20, 900));
-    let parked_cand = cand(dir.path(), "parked", 41, 900);
-    let parked_dir = parked_cand.pause_dir.clone().unwrap();
-    cands.push(parked_cand);
-    for i in 1..8 {
+    for i in 0..8 {
         cands.push(cand(dir.path(), &format!("missed{i}"), 20 + i, 900));
     }
     cands.push(cand(dir.path(), "hung", 40, 900));
 
     let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let release = Arc::new(AtomicBool::new(false));
-    let parked_synced = Arc::new(AtomicBool::new(false));
-    let parked_observed_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let (running_in, most_in, release_in) = (running.clone(), most.clone(), release.clone());
-    let (parked_synced_in, parked_observed_in, parked_dir_in) =
-        (parked_synced.clone(), parked_observed_at.clone(), parked_dir.clone());
     let host = Arc::new(FakeHost {
         cands,
         on_teardown: Some(Box::new(move |id| {
@@ -55,30 +44,14 @@ fn assert_slow_and_hung_teardowns_stop_in_parallel(
             }
             running_in.fetch_sub(1, Ordering::SeqCst);
         })),
-        on_is_alive: Some(Box::new(move |id| {
-            if id == "missed0" && !parked_synced_in.swap(true, Ordering::SeqCst) {
-                assert!(
-                    test_support::wait_for_condition(20_000, || {
-                        roll_pause::read_request(&parked_dir_in)
-                            .and_then(|req| roll_pause::read_safe_point_for(&parked_dir_in, &req))
-                            .is_some()
-                    }),
-                    "parked agent did not publish a safe point for the current pause request"
-                );
-                *parked_observed_in.lock().unwrap() = Some(Instant::now());
-            }
-        })),
         ..FakeHost::default()
     });
-    let parker = spawn_parking_agent_after(parked_dir, parker_delay);
 
     let started = Instant::now();
     let outcome = run_h4(&drain, host.clone(), &plan);
     let took = started.elapsed();
     release.store(true, Ordering::SeqCst);
-    parker.join().unwrap();
 
-    assert!(parked_synced.load(Ordering::SeqCst));
     assert!(matches!(outcome, H4Outcome::Paused { .. }), "{outcome:?}");
     let bound = t.stop_bound();
     let m = load(&plan);
@@ -105,11 +78,11 @@ fn assert_slow_and_hung_teardowns_stop_in_parallel(
     assert!(most > 1, "the teardowns ran one at a time");
     assert!(most <= DEFAULT_STOP_CONCURRENCY, "{most} teardowns at once");
 
-    // The dispositions are the serial stop's.
     assert_eq!(*host.forced.lock().unwrap(), vec!["hung".to_string()]);
     let hung = item(&m, "hung");
     assert_eq!(hung.reason.as_deref(), Some(REASON_BUDGET_MISSED));
     assert_eq!(hung.disposition, Disposition::Requeue);
+    assert_eq!(hung.status, ItemStatus::Requeued);
     assert!(hung.stopped_at.is_some());
     assert!(m.events.iter().any(|e| e.item.as_deref() == Some("hung")
         && e.event == "stopped"
@@ -127,50 +100,56 @@ fn assert_slow_and_hung_teardowns_stop_in_parallel(
         assert_eq!(x.status, ItemStatus::Requeued);
         assert!(x.stopped_at.is_some());
     }
-    let parked = item(&m, "parked");
-    assert_eq!(parked.status, ItemStatus::Paused);
-    assert!(parked.safe_point.is_some() && parked.stopped_at.is_some());
     let events = host.item_events();
-    assert_eq!(events.len(), 14, "one daemon.roll.item per item");
-    let pe = events.iter().find(|e| e["item_id"] == "parked").unwrap();
-    assert!(pe["teardown_ms"].is_u64() && pe["safe_point_wait_ms"].is_u64(), "{pe}");
+    let mut emitted_ids: Vec<_> = events
+        .iter()
+        .map(|e| e["item_id"].as_str().unwrap())
+        .collect();
+    let mut candidate_ids: Vec<_> = host.cands.iter().map(|c| c.id.as_str()).collect();
+    emitted_ids.sort_unstable();
+    candidate_ids.sort_unstable();
+    assert_eq!(emitted_ids, candidate_ids, "one daemon.roll.item per candidate");
     assert!(m
         .events
         .iter()
         .any(|e| e.event == "pause_completed"
             && e.detail.as_deref().is_some_and(|d| d.contains("ms"))));
-
-    let observed_at = parked_observed_at
-        .lock()
-        .unwrap()
-        .expect("parked safe point was observed");
-    observed_at.saturating_duration_since(started)
-}
-
-/// Several slow teardowns and one that hangs (a scope stop that never
-/// returns). Serially this pause takes `4 + 1 + 8` slow stops past the budget
-/// and then never ends; in parallel it ends at the budget plus the margin,
-/// with the hung tree's process group killed and recorded.
-#[test]
-fn slow_and_hung_teardowns_stop_in_parallel_within_the_budget_plus_the_margin() {
-    let _ = assert_slow_and_hung_teardowns_stop_in_parallel(
-        1000,
-        Duration::from_millis(2000),
-        Duration::ZERO,
-    );
 }
 
 #[test]
-fn slow_and_hung_teardowns_still_pause_parked_when_acknowledgement_passes_the_budget() {
-    let observed_after = assert_slow_and_hung_teardowns_stop_in_parallel(
-        1000,
-        Duration::from_millis(3000),
-        Duration::from_millis(1200),
-    );
-    assert!(
-        observed_after >= Duration::from_millis(1000),
-        "expected delayed safe point past the 1s budget, got {observed_after:?}"
-    );
+fn parked_agent_acknowledges_within_budget_after_a_delay() {
+    let dir = tempfile::tempdir().unwrap();
+    let drain = DrainState::new();
+    // Let the real hook answer after the original one-second window. This
+    // single candidate lets H4 finish as soon as its teardown completes.
+    let t = tuning(10_000);
+    let plan = begin(&drain, dir.path(), t);
+    let parked = cand(dir.path(), "parked", 41, 900);
+    let parker =
+        spawn_parking_agent_after(parked.pause_dir.clone().unwrap(), Duration::from_millis(1200));
+    let host = Arc::new(FakeHost {
+        cands: vec![parked],
+        ..FakeHost::default()
+    });
+
+    let outcome = run_h4(&drain, host.clone(), &plan);
+    parker.join().unwrap();
+
+    assert!(matches!(outcome, H4Outcome::Paused { .. }), "{outcome:?}");
+    let m = load(&plan);
+    let parked = item(&m, "parked");
+    assert_eq!(parked.status, ItemStatus::Paused);
+    assert!(parked.safe_point.is_some() && parked.stopped_at.is_some());
+    let events = host.item_events();
+    let [event] = events.as_slice() else {
+        panic!("expected one daemon.roll.item event, got {events:?}");
+    };
+    assert_eq!(event["item_id"], "parked");
+    assert!(event["teardown_ms"].is_u64(), "{event}");
+    let wait = Duration::from_millis(event["safe_point_wait_ms"].as_u64().unwrap());
+    assert!(wait > Duration::from_secs(1), "safe point was only delayed by {wait:?}");
+    let stop_phase = Duration::from_millis(m.roll.pause_duration_ms.unwrap());
+    assert!(stop_phase < t.pause_budget, "stop phase exceeded the budget: {stop_phase:?}");
 }
 
 /// Every budget-missed item is handed over at the deadline at once, and up

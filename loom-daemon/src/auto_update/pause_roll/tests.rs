@@ -144,7 +144,6 @@ pub(super) struct FakeHost {
     pub(super) requeue_fails: bool,
     /// Called with the item id at the start of each teardown.
     pub(super) on_teardown: Option<Hook>,
-    pub(super) on_is_alive: Option<Hook>,
     /// What a fresh read of the fleet floor answers (#12610).
     pub(super) floor: crate::fleet_sync::FloorKnowledge,
 }
@@ -173,9 +172,6 @@ impl PauseHost for FakeHost {
         }
     }
     fn is_alive(&self, c: &Candidate) -> bool {
-        if let Some(hook) = &self.on_is_alive {
-            hook(&c.id);
-        }
         !self.dead.lock().unwrap().contains(&c.id)
     }
     fn teardown(&self, c: &Candidate) -> TeardownReport {
