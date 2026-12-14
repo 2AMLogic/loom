@@ -15,9 +15,10 @@ GitHub App webhooks and a slow reconcile, and stamps each repo with a
 freshness watermark. In worklist mode each worker makes one
 `GET /v1/mirror/worklist` per step tick. It uses rows for repos with status
 `ok` and a watermark that vouches for them. For the others it falls back to
-per-repo listings using the configured gateway or `gh`. A vouched, `ok` repo
-can supply discovery rows past `forge.mirror.maxStalenessSecs`. Claim,
-label-transition and merge checks continue to read the forge.
+per-repo listings, with gateway routing by owner. A vouched, `ok` repo
+can supply discovery rows past `forge.mirror.maxStalenessSecs`. Stale rows
+hold Builder dispatch for that repo. Claim, label-transition and merge
+checks continue to read the forge.
 
 Workers pull the change stream to measure latency on their polling cadence
 (#12809). The captain runs its own feed. Between full refreshes it fetches

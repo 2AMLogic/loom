@@ -47,6 +47,7 @@ pub struct TickWorklist {
     pub latency_ms: u64,
     pub not_modified: bool,
     /// `forge.mirror.maxStalenessSecs`, used to classify listing freshness.
+    /// A stale listing holds Builder dispatch for that repo.
     /// [`Self::stale_repos`] applies it to the entire worklist, including
     /// refused repos and those with no evidence timestamp.
     max_staleness: Duration,

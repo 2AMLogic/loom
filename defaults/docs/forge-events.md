@@ -46,11 +46,16 @@ captain uses its own stream to refresh its queue (§2).
 - **`discovery`** defaults to `"direct"`. Set it to `"worklist"` for a
   worker to use the mirror for discovery (§1.1).
 - **`maxStalenessSecs`** defaults to 600 and is clamped to 30–900 seconds.
+  The worker uses it to classify vouched worklist rows as fresh or stale.
+  It checks the age of the newest event or reconcile at `served_at` and
+  checks `served_at` against the worker's clock. A vouched repo with status
+  `ok` still supplies rows when stale. The worker treats its PR heads as
+  unverified and holds Builder dispatch for that repo while the listing is
+  stale. Lowering the bound can therefore leave work visible without Builder
+  starts.
   Across the whole worklist, `loom.discovery.stale_repos` counts repos whose
-  newest event or reconcile timestamp is older than this bound, or that have
-  neither timestamp. This includes repos still backfilling. A vouched repo
-  with status `ok` can still supply discovery rows past the bound. The worker
-  treats the PR heads in those rows as unverified.
+  newest event or reconcile timestamp is older than this bound at the tick,
+  or that have neither usable timestamp. This includes repos still backfilling.
 - **`changePollSecs`** (default 30, clamped to 10-300): the change-stream
   pull cadence.
 
@@ -91,18 +96,24 @@ fleet costs a `304`; the daemon keeps one in-memory `(etag, body)`, replaced
 every tick, dropped on restart, never persisted and never merged with the
 change stream.
 
-The daemon walks a chain from the first tier and records the tier that
-answered (`loom.discovery.tier`):
+The daemon records the discovery tier for each repo. The tick span reports
+the most degraded tier in `loom.discovery.tier`.
 
 | Tier | Used when | How |
 |---|---|---|
 | `mirror` | first in worklist mode | the worklist supplies repos whose `status` is `ok` and whose watermark vouches for them |
-| `gateway` | direct listings with a configured read gateway | the worker lists per repo in direct mode, or for repos the worklist could not supply |
-| `gh` | direct listings without a gateway | the worker lists with its standalone or fleet discovery credential |
+| `gateway` | per-repo listings with a usable gateway config | the router selects the request path for each owner. A listing can go directly to GitHub, for example when the owner has no gateway profile |
+| `gh` | per-repo listings without a usable gateway config | the worker lists with its standalone or fleet discovery credential |
 | `none` | every configured tier failed | no draw from that repo this tick; running sessions are unaffected |
 
+To verify the request path, filter `loom.forge.calls` by
+`purpose="discovery"` and group by `target_owner` and `route`. For these
+reads, `route="gateway"` means the gateway was used and
+`route="direct_read"` means the request went directly to GitHub.
+
 Removing `forge.mirror` or selecting `"direct"` skips the worklist. A
-separately configured `forge.gateway` still routes per-repo listings.
+separately configured `forge.gateway` can still route listings for owners
+with a live gateway profile.
 Fallback from the worklist is capped at one listing per repo per work-finder
 interval. Between listings the worker draws from the last result. A gateway
 reserve refusal ends discovery for that tick without tripping the rate-limit
@@ -184,7 +195,9 @@ compare `loom.forge.calls{purpose="discovery"}` totals over comparable windows.
 
 **Break-glass.** Unset `forge.mirror` on the worker. Discovery returns to
 per-repo listings and the worker stops pulling changes at its next config
-refresh (one-minute interval). Listings still use a configured `forge.gateway`.
+refresh (one-minute interval). Listings can still use a live gateway profile
+for the repo's owner. Check the `route` label on `loom.forge.calls` for the
+request path.
 The captain loads its own mirror configuration when its queue feed starts.
 The fleet store fetch is independent of the mirror.
 

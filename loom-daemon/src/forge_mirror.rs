@@ -35,8 +35,8 @@
 //! worklist's staleness bound. `loom.discovery.stale_repos` counts every
 //! worklist repo with no usable event or reconcile time, or whose newest
 //! such time is older than the bound. This includes refused repos. A vouched
-//! repo with status `ok` can still supply rows when stale, but those rows
-//! cannot verify a current PR head.
+//! repo with status `ok` can still supply rows when stale. The worker
+//! treats their PR heads as unverified and holds Builder dispatch for that repo.
 //! `changePollSecs` (default [`DEFAULT_CHANGE_POLL_SECS`]) is how often the
 //! change stream is pulled.
 //!
@@ -57,9 +57,10 @@
 //!
 //! # Break-glass
 //!
-//! Unsetting `forge.mirror` selects per-repo listings on the worker. A
-//! configured `forge.gateway` still routes those listings. The worker clears
-//! [`active`] and stops pulling changes at its next [`CHECK_INTERVAL`] refresh.
+//! Unsetting `forge.mirror` selects per-repo listings on the worker. The
+//! router can still use a live gateway profile for the repo's owner. The
+//! worker clears [`active`] and stops pulling changes at its next
+//! [`CHECK_INTERVAL`] refresh.
 //! The captain resolves its own mirror when it starts its queue feed.
 
 use std::collections::HashSet;
@@ -125,8 +126,7 @@ pub fn valid_slug(slug: &str) -> bool {
 /// The config block.
 pub const CONFIG_KEY: &str = "forge.mirror";
 
-/// Default staleness bound of the worklist backend
-/// (`loom.discovery.stale_repos`).
+/// Default worklist bound for listing freshness and `loom.discovery.stale_repos`.
 pub const DEFAULT_MAX_STALENESS_SECS: u64 = 600;
 
 /// The bound's floor: below this a healthy mirror would count stale between

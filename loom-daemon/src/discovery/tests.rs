@@ -663,6 +663,86 @@ fn a_stale_repo_is_served_with_its_watermark_recorded() {
 
 #[test]
 #[serial(loom_config_env)]
+fn a_shorter_worklist_bound_holds_builders_while_the_issue_remains_visible() {
+    use crate::env_test_support::EnvGuard;
+    use crate::gh_invocation::test_support::stub;
+    use crate::step_dispatch::{
+        driver::{shape_pool, ListingState},
+        gather,
+        item_draw::{weigh, WeighContext},
+        stage_entry::StageEntryProvider,
+    };
+    use crate::sweep_registry::{SweepRegistry, SweepRegistryConfig};
+    use crate::work_finder::step_item::Step;
+
+    let dir = tempfile::tempdir().unwrap();
+    let slug = "acme/builder-watermark";
+    let gh = stub(dir.path(), "gh", "exit 1");
+    let _env = EnvGuard::set("LOOM_REPO", slug)
+        .and_set("LOOM_GH_BIN", Some(gh.as_os_str()))
+        .and_set("LOOM_FORGE_TYPE", Some("github".as_ref()));
+    let mut cfg = SweepRegistryConfig::new(dir.path().to_path_buf());
+    cfg.gh_bin = Some(gh);
+    let registry = SweepRegistry::shared(cfg);
+    let mut provider = StageEntryProvider::load(None, 0);
+    let body = json!({"repos": {slug: {
+        "status": "ok",
+        "watermark": {"known": true, "repo": slug, "served_at": now(),
+            "last_reconciled_at": "2026-10-16T11:55:00Z"},
+        "items": [{"number": 7, "type": "issue", "state": "open", "labels": ["loom:issue"],
+            "labels_at": {"loom:issue": "2026-10-16T11:00:00Z"}}]
+    }}})
+    .to_string();
+    let (base, _) = serve(vec![(200, Some("\"w1\""), body), (304, None, String::new())]);
+    let mut discovery = Discovery::unseeded(BACKSTOP);
+    let ctx = WeighContext {
+        now: now(),
+        build_backoff_engaged: false,
+        pool_exhausted_roles: Default::default(),
+        parked_roles: Default::default(),
+        host_id: String::new(),
+        workspace_idx: 0,
+        cooldowns: Default::default(),
+    };
+
+    for (bound, stale) in [(600, false), (60, true)] {
+        let active = crate::forge_mirror::Active::for_test(&base, Duration::from_secs(bound));
+        let worklist = discovery.mirror.fetch_from(&active, now());
+        assert_eq!(worklist.not_modified, stale);
+        let snap = discovery.snapshot(wl(), State::Mirror(worklist), now());
+        let gathered = gather::gather(
+            dir.path(),
+            &registry,
+            &snap,
+            |_| false,
+            &Default::default(),
+            &mut provider,
+            now(),
+        )
+        .unwrap()
+        .unwrap();
+        let repo = snap.repo(&target(slug)).unwrap();
+        assert_eq!(repo.tier, Tier::Mirror);
+        assert_eq!(repo.rows.len(), 1);
+        assert_eq!(repo.rows[0].number, 7);
+        assert_eq!(gathered.stale_listing, stale);
+        assert_eq!(snap.stats().stale_repos, usize::from(stale));
+
+        let mut weighing = weigh(&gathered.inputs, &ctx, &Default::default());
+        assert_eq!(weighing.pool.len(), 1);
+        assert_eq!(weighing.pool[0].step, Step::Builder);
+        let listing = ListingState {
+            pulls_complete: gathered.pulls_complete,
+            stale_listing: gathered.stale_listing,
+            fixes_only: false,
+        };
+        assert_eq!(shape_pool(&mut weighing, &Default::default(), listing), usize::from(stale));
+        assert_eq!(weighing.pool.is_empty(), stale);
+    }
+}
+
+#[test]
+#[serial(loom_config_env)]
 fn a_stale_mirror_discovers_doctor_without_vouching_for_unchanged_inputs() {
     check_doctor_mirror_freshness();
 }

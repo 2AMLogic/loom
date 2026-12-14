@@ -4,14 +4,16 @@
 //! | Install | Chain |
 //! |---|---|
 //! | Standalone (neither mirror nor gateway configured) | `[gh]` |
-//! | Gateway only | Direct per-repo listings routed through the gateway |
+//! | Gateway only | Direct per-repo listings with gateway routing by owner |
 //! | Fleet, `forge.mirror.discovery = "worklist"` | `[mirror, gateway, gh]` |
 //! | Fleet, `= "direct"` (break-glass: a mirror that is wrong, not down) | `[gateway, gh]` |
 //! | Fleet, `= "per_call"` or unset | the same as `"direct"`: the per-call mirror leg is gone (#12307), so this value is only accepted |
 //!
-//! There is never a writer tier. A tick walks its chain from the first tier
-//! and records the tier that answered; every tier failing is [`Tier::None`]
-//! (no draw that tick).
+//! There is never a writer tier. The tick records a discovery tier for each
+//! repo. Per-repo listings use the config-selected [`Chain::listing_tier`].
+//! The forge router selects the actual request path by owner. See the
+//! `route` label on `loom.forge.calls`. A failed listing without a usable
+//! result is [`Tier::None`] (no draw from that repo that tick).
 
 use serde_json::Value;
 
@@ -22,14 +24,14 @@ pub const MODE_KEY: &str = "forge.mirror.discovery";
 /// here, when [`MODE_KEY`] is unset.
 const LEGACY_KEY: &str = "autonomous.workFinder.discovery";
 
-/// Which tier answered a repo's discovery.
+/// The discovery tier recorded for a repo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tier {
     /// The fleet mirror's worklist.
     Mirror,
-    /// The direct listing through the read gateway.
+    /// A per-repo listing with gateway configuration. The request may go direct.
     Gateway,
-    /// The direct listing with the installation's own credential.
+    /// A per-repo listing without gateway configuration.
     Gh,
     /// Every configured tier failed: no draw for the repo this tick.
     None,
@@ -85,7 +87,7 @@ pub struct Chain {
     /// `None` when there is no usable mirror configuration.
     mode: Option<Mode>,
     /// The tier a direct listing is recorded under: [`Tier::Gateway`] when
-    /// `forge.gateway` is configured, else [`Tier::Gh`].
+    /// a usable `forge.gateway` block is configured, else [`Tier::Gh`].
     listing: Tier,
 }
 
