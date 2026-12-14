@@ -342,7 +342,7 @@ fn unreadable_evidence_defers_but_a_widening_still_wins() {
     );
 
     let mixed = entries(serde_json::json!([
-        {"filename": "src/big.rs", "status": "modified"},
+        {"filename": "src/big.rs", "status": "modified", "deletions": 0},
         {"filename": "src/token.rs", "status": "modified", "patch": "@@\n+  \"contents\": \"write\",\n"}
     ]));
     assert!(matches!(
@@ -486,28 +486,36 @@ fn an_omitted_workflow_patch_still_accounts_for_moves_to_a_script() {
 
 #[test]
 fn unavailable_move_evidence_only_defers_a_possible_move() {
-    let workflow = |_: &str| Ok(JOB.to_string());
+    let workflow = |_: &str| Ok(format!("permissions: {{}}\n{JOB}"));
     let unavailable = |_: &FileEntry| Err("incomplete comparison".to_string());
-    for (sign, line, additions, deletions) in [
-        ('+', "echo 'permissions: write-all'", 1, 0),
-        ('-', "  --data '{repositories: [demo]}'", 0, 1),
-    ] {
-        let files = |added, deleted| {
-            entries(serde_json::json!([
-                {"filename": ".github/workflows/ci.yml", "status": "modified",
-                 "additions": added, "deletions": deleted},
-                {"filename": "tool.sh", "status": "modified", "patch": format!("@@\n{sign}{line}\n")}
-            ]))
-        };
-        assert_eq!(
-            decide_files(&files(1, 1), workflow, workflow, unavailable),
-            Verdict::Unreadable(".github/workflows/ci.yml: incomplete comparison".into())
-        );
-        // There was no opposite-side edit in the workflow that could account for this line.
-        assert!(matches!(
-            decide_files(&files(additions, deletions), workflow, workflow, unavailable),
-            Verdict::Widening(_)
-        ));
+    for missing in [".github/workflows/ci.yml", "other.sh"] {
+        for (sign, line, finding, status, additions, deletions) in [
+            ('+', "echo 'permissions: write-all'", "added grant", "added", 1, 0),
+            ('-', "--data '{repositories: [demo]}'", "removed restriction", "removed", 0, 1),
+        ] {
+            let files = |status, added, deleted| {
+                entries(serde_json::json!([
+                    {"filename": missing, "status": status, "additions": added, "deletions": deleted},
+                    {"filename": "tool.sh", "status": "modified", "patch": format!("@@\n{sign}{line}\n")}
+                ]))
+            };
+            for total in [Some(1), None] {
+                assert_eq!(
+                    decide_files(&files("modified", total, total), workflow, workflow, unavailable),
+                    Verdict::Unreadable(format!("{missing}: incomplete comparison"))
+                );
+            }
+            // Both status and totals can establish that this line has no opposite-side edit.
+            for files in [
+                files(status, None, None),
+                files("modified", Some(additions), Some(deletions)),
+            ] {
+                assert_eq!(
+                    decide_files(&files, workflow, workflow, unavailable),
+                    Verdict::Widening(vec![format!("tool.sh: {finding}: {line}")])
+                );
+            }
+        }
     }
 }
 
@@ -916,17 +924,18 @@ const HEAD: &str = "2222222222222222222222222222222222222222";
 const MERGE_BASE: &str = "3333333333333333333333333333333333333333";
 const MOVED: &str = "4444444444444444444444444444444444444444";
 
-/// An executable stub `gh` answering the verb's reads from `dir`: the PR (its head `HEAD` on
-/// the first read, `later` after), its merge base, its file list, and `diff` for the
+/// An executable stub `gh` answering the verb's reads from `dir`: the PR (`HEAD` and `BASE`
+/// on the first read, `later` after), its merge base, its file list, and `diff` for the
 /// `application/vnd.github.diff` compare read (`None`: that read fails). Every argv is appended
 /// to `argv.log`.
 #[cfg(unix)]
-fn stub_gh(dir: &Path, files: &str, diff: Option<&str>, later: Option<&str>) -> PathBuf {
+fn stub_gh(dir: &Path, files: &str, diff: Option<&str>, later: Option<(&str, &str)>) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(dir.join("files.json"), files).unwrap();
     if let Some(diff) = diff {
         std::fs::write(dir.join("diff.txt"), diff).unwrap();
     }
+    let (later_head, later_base) = later.unwrap_or((HEAD, BASE));
     let gh = dir.join("gh");
     std::fs::write(
         &gh,
@@ -938,9 +947,11 @@ case "$*" in
   *"Accept: application/vnd.github.diff"*)
     {} ;;
   *"/files"*) exec cat "$d/files.json" ;;
+  *"/git/trees/{MERGE_BASE}?recursive=1") exec cat "$d/base-tree.json" ;;
+  *"/git/trees/{HEAD}?recursive=1") exec cat "$d/head-tree.json" ;;
   *"/compare/"*) printf '{{"merge_base_commit":{{"sha":"{MERGE_BASE}"}}}}'; exit 0 ;;
   *"pulls/7")
-    if [ -f "$d/read" ]; then printf '{{"head":{{"sha":"{}"}},"base":{{"sha":"{BASE}"}}}}'
+    if [ -f "$d/read" ]; then printf '{{"head":{{"sha":"{later_head}"}},"base":{{"sha":"{later_base}"}}}}'
     else touch "$d/read"; printf '{{"head":{{"sha":"{HEAD}"}},"base":{{"sha":"{BASE}"}}}}'; fi
     exit 0 ;;
 esac
@@ -951,7 +962,6 @@ echo "unexpected: $*" >&2; exit 1
                 Some(_) => format!("exec cat \"{}\"", dir.join("diff.txt").display()),
                 None => r#"echo 'gh: Resource not accessible (HTTP 502)' >&2; exit 1"#.to_string(),
             },
-            later.unwrap_or(HEAD),
         ),
     )
     .unwrap();
@@ -960,7 +970,7 @@ echo "unexpected: $*" >&2; exit 1
 }
 
 #[cfg(unix)]
-fn verb(dir: &Path, files: &str, diff: Option<&str>, later: Option<&str>) -> Verdict {
+fn verb(dir: &Path, files: &str, diff: Option<&str>, later: Option<(&str, &str)>) -> Verdict {
     let gh = stub_gh(dir, files, diff, later);
     let args = Args {
         pr: 7,
@@ -1050,6 +1060,87 @@ fn recovery_requires_complete_hunks_and_matching_file_totals() {
 
 #[cfg(unix)]
 #[test]
+fn hunkless_recovery_requires_content_identity() {
+    let complete = concat!(
+        "diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n",
+        "diff --git a/old.sh b/new.sh\nsimilarity index 100%\nrename from old.sh\nrename to new.sh\n",
+        "diff --git a/gone.sh b/gone.sh\ndeleted file mode 100644\n",
+        "diff --git a/empty.sh b/empty.sh\nnew file mode 100644\n",
+    );
+    let mut files = vec![
+        serde_json::json!({"filename":"mode.sh", "status":"modified", "additions":0, "deletions":0}),
+        serde_json::json!({"filename":"new.sh", "previous_filename":"old.sh", "status":"renamed",
+                           "additions":0, "deletions":0}),
+        serde_json::json!({"filename":"gone.sh", "status":"removed", "additions":0, "deletions":0}),
+        serde_json::json!({"filename":"empty.sh", "status":"added", "additions":0, "deletions":0}),
+    ];
+    let empty = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    let tree = |entries: &[(&str, &str)]| {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(path, sha)| serde_json::json!({"path":path, "sha":sha, "type":"blob"}))
+            .collect();
+        serde_json::json!({"truncated":false, "tree":entries}).to_string()
+    };
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("base-tree.json"),
+        tree(&[
+            ("mode.sh", BASE),
+            ("old.sh", BASE),
+            ("gone.sh", empty),
+            ("tool.sh", BASE),
+        ]),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("head-tree.json"),
+        tree(&[
+            ("mode.sh", BASE),
+            ("new.sh", BASE),
+            ("empty.sh", empty),
+            ("tool.sh", HEAD),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        verb(dir.path(), &serde_json::to_string(&files).unwrap(), Some(complete), None),
+        Verdict::NoWidening
+    );
+    let argv = std::fs::read_to_string(dir.path().join("argv.log")).unwrap();
+    assert_eq!(
+        argv.lines()
+            .filter(|line| line.contains("/git/trees/"))
+            .count(),
+        2
+    );
+
+    let incomplete =
+        format!("{complete}diff --git a/tool.sh b/tool.sh\nindex abcdef0..abcdef1 100644\n");
+    files.push(serde_json::json!({"filename":"tool.sh", "status":"modified", "additions":0, "deletions":0}));
+    assert_eq!(
+        verb(dir.path(), &serde_json::to_string(&files).unwrap(), Some(&incomplete), None),
+        Verdict::Unreadable(format!(
+            "tool.sh: the complete diff {MERGE_BASE}...{HEAD} has no text hunks for changed blobs"
+        ))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_base_change_invalidates_the_pinned_comparison() {
+    let diff = hook_diff("echo 'permissions: write-all'");
+    let dir = tempdir().unwrap();
+    assert!(matches!(verb(dir.path(), HOOK_ENTRY, Some(&diff), None), Verdict::Widening(_)));
+    let dir = tempdir().unwrap();
+    assert_eq!(
+        verb(dir.path(), HOOK_ENTRY, Some(&diff), Some((HEAD, MOVED))),
+        Verdict::Unreadable(format!("the PR base moved while reading: {BASE} -> {MOVED}"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn a_type_change_recovers_the_section_for_each_file_list_entry() {
     const PATH: &str = "scripts/tool";
     let removed = format!(
@@ -1098,13 +1189,13 @@ fn evidence_that_cannot_be_recovered_defers_with_an_actionable_reason() {
     // A head that moves while the evidence is read.
     let dir = tempdir().unwrap();
     assert_eq!(
-        verb(dir.path(), TOOL, Some(binary), Some(MOVED)),
+        verb(dir.path(), TOOL, Some(binary), Some((MOVED, BASE))),
         Verdict::Unreadable(format!("the PR head moved while reading: {MOVED}"))
     );
     // A proven widening elsewhere still wins while the head stays current.
     let dir = tempdir().unwrap();
     let files = concat!(
-        r#"[{"filename":"scripts/tool","status":"modified"},"#,
+        r#"[{"filename":"scripts/tool","status":"modified","deletions":0},"#,
         r#"{"filename":"src/token.rs","status":"modified","patch":"@@\n+  \"contents\": \"write\",\n"}]"#
     );
     assert_eq!(

@@ -45,7 +45,8 @@
 //!   forge omits a file's patch when its diff is too large; the hunks are then read from the
 //!   complete diff between the merge base and the head (#17429) and compared exactly like an
 //!   inline patch, moves included. Recovery requires a unique section for the expected paths,
-//!   complete text hunks, and agreement with the forge's addition and deletion counts.
+//!   complete text hunks, and agreement with the forge's addition and deletion counts. A
+//!   hunkless section also requires matching or empty blobs at the pinned commits.
 //!
 //! Scope comparison is "effective": a named scope at the head is wider only when its level is
 //! above the base's named level **and** above the base's `*` level, so trading `write-all` for
@@ -60,8 +61,8 @@
 //!   grant widened. Human-approved class.
 //! - `3`, `GRANT_WIDENING=unknown` and `GRANT_WIDENING_REASON=<why>`: the evidence could not be
 //!   read (a forge error, a truncated list, an unparseable workflow, a patch neither the file
-//!   list nor the complete diff carries, an incomplete or binary diff, a head that moved). The
-//!   decision is deferred, never taken as "no widening".
+//!   list nor the complete diff carries, an incomplete or binary diff, a head or base that
+//!   moved). The decision is deferred, never taken as "no widening".
 //! - clap's `2` (a daemon predating the verb) and `126`/`127` (no binary) are also "defer".
 
 use std::borrow::Cow;
@@ -1394,15 +1395,15 @@ where
             (e, base, head, patch)
         })
         .collect();
-    // Include structural patches in move matching. If one is unavailable, its status
-    // and file totals can still rule out a counterpart on one side of the change.
+    // Every examined patch can supply the other side of a move. If a patch is unavailable,
+    // its status and file totals can still rule out edits on one side.
     let collect = |sign: char| {
         let mut lines = HashSet::new();
         let mut missing = None;
-        for (e, base, head, patch) in &evidence {
+        for (e, _, _, patch) in &evidence {
             match patch {
                 Ok(p) => lines.extend(patch_lines(p, sign).into_iter().map(str::to_owned)),
-                Err(why) if structural(*base) || structural(*head) => {
+                Err(why) => {
                     let could_move = match sign {
                         '-' => e.status != "added" && e.deletions != Some(0),
                         _ => e.status != "removed" && e.additions != Some(0),
@@ -1411,7 +1412,6 @@ where
                         missing.get_or_insert_with(|| format!("{}: {why}", e.filename));
                     }
                 }
-                Err(_) => {} // A line-scanned file reports its error below.
             }
         }
         (lines, missing)
@@ -1745,15 +1745,78 @@ struct CompleteDiff<'a> {
     op: &'static str,
     gh: &'a Path,
     repo: &'a str,
-    base: &'a str,
-    head: &'a str,
+    base: DiffSide<'a>,
+    head: DiffSide<'a>,
     sections: Option<Result<DiffSections, String>>,
+}
+
+/// Blob IDs for one pinned commit, read only when a section has no hunks. Git trees give
+/// the blob at the exact path, including for a symlink, without reading file contents.
+struct DiffSide<'a> {
+    commit: &'a str,
+    blobs: Option<Result<BTreeMap<String, String>, String>>,
+}
+
+impl<'a> DiffSide<'a> {
+    fn new(commit: &'a str) -> Self {
+        Self {
+            commit,
+            blobs: None,
+        }
+    }
+
+    fn blob_id(
+        &mut self,
+        op: &'static str,
+        gh: &Path,
+        repo: &str,
+        path: Option<&str>,
+    ) -> Result<Option<&str>, String> {
+        let Some(path) = path else {
+            return Ok(None);
+        };
+
+        #[derive(Deserialize)]
+        struct Tree {
+            tree: Vec<Entry>,
+        }
+
+        #[derive(Deserialize)]
+        struct Entry {
+            path: String,
+            #[serde(rename = "type")]
+            kind: String,
+            sha: String,
+        }
+
+        let commit = self.commit;
+        let blobs = self.blobs.get_or_insert_with(|| {
+            let route = format!("repos/{repo}/git/trees/{commit}?recursive=1");
+            let body = crate::verdict_equivalence::gh_api_checked(op, gh, None, &route)?;
+            let tree: Tree = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+            Ok(tree
+                .tree
+                .into_iter()
+                .filter(|entry| entry.kind == "blob")
+                .map(|entry| (entry.path, entry.sha))
+                .collect())
+        });
+        blobs
+            .as_ref()
+            .map_err(|why| format!("could not verify {path} at {commit}: {why}"))?
+            // A partial listing can prove the ID of a blob it contains.
+            .get(path)
+            .filter(|sha| sha.len() == 40 && is_sha(sha))
+            .map(|sha| Some(sha.as_str()))
+            .ok_or_else(|| format!("no readable blob ID for {path} at {commit}"))
+    }
 }
 
 impl CompleteDiff<'_> {
     /// The hunks `entry` has in the complete diff, or why the file has none to read.
     fn patch(&mut self, entry: &FileEntry) -> Result<String, String> {
-        let (op, gh, repo, base, head) = (self.op, self.gh, self.repo, self.base, self.head);
+        let (op, gh, repo) = (self.op, self.gh, self.repo);
+        let (base, head) = (self.base.commit, self.head.commit);
         let named = format!("the complete diff {base}...{head}");
         let sections = self.sections.get_or_insert_with(|| {
             forge_pr_diff::gh_fetch_diff(op, gh, repo, base, head)
@@ -1774,9 +1837,20 @@ impl CompleteDiff<'_> {
                 entry.status
             ));
         }
-        file.checked_hunks(entry)
-            .map(str::to_owned)
-            .map_err(|why| format!("{named} {why}"))
+        let hunks = file
+            .checked_hunks(entry)
+            .map_err(|why| format!("{named} {why}"))?;
+        if hunks.is_empty() {
+            // Line totals of +0/-0 also describe binary changes. Only identical blobs
+            // or adding/removing an empty blob prove a hunkless section has no edits.
+            const EMPTY_BLOB: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+            let old = self.base.blob_id(op, gh, repo, file.old_path.as_deref())?;
+            let new = self.head.blob_id(op, gh, repo, file.new_path.as_deref())?;
+            if old.unwrap_or(EMPTY_BLOB) != new.unwrap_or(EMPTY_BLOB) {
+                return Err(format!("{named} has no text hunks for changed blobs"));
+            }
+        }
+        Ok(hunks.to_owned())
     }
 }
 
@@ -1797,23 +1871,22 @@ fn is_sha(s: &str) -> bool {
     s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn json_field(body: &[u8], pointer: &str) -> Result<String, String> {
-    let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-    v.pointer(pointer)
-        .and_then(|s| s.as_str())
-        .filter(|s| is_sha(s))
-        .map(str::to_string)
-        .ok_or_else(|| format!("{pointer} missing"))
-}
-
 fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
     let pr = args.pr;
     let pr_path = format!("repos/{repo}/pulls/{pr}");
-    let head_sha = || {
-        crate::verdict_equivalence::gh_api_checked(OP, gh, None, &pr_path)
-            .and_then(|b| json_field(&b, "/head/sha").map(|h| (h, b)))
+    let read_pr_shas = || -> Result<(String, String), String> {
+        let body = crate::verdict_equivalence::gh_api_checked(OP, gh, None, &pr_path)?;
+        let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+        let sha = |pointer| {
+            v.pointer(pointer)
+                .and_then(|s| s.as_str())
+                .filter(|s| is_sha(s))
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{pointer} missing"))
+        };
+        Ok((sha("/head/sha")?, sha("/base/sha")?))
     };
-    let (head, body) = match head_sha() {
+    let (head, base) = match read_pr_shas() {
         Ok(v) => v,
         Err(why) => return Verdict::Unreadable(format!("could not read the PR: {why}")),
     };
@@ -1822,10 +1895,6 @@ fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
             return Verdict::Unreadable(format!("the PR head moved: {head} != {want}"));
         }
     }
-    let base = match json_field(&body, "/base/sha") {
-        Ok(b) => b,
-        Err(why) => return Verdict::Unreadable(format!("could not read the PR base: {why}")),
-    };
     let merge_base = match forge_pr_diff::merge_base(OP, gh, repo, &base, &head) {
         Ok(m) => m,
         Err(why) => return Verdict::Unreadable(format!("could not read the merge base: {why}")),
@@ -1845,8 +1914,8 @@ fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
         op: OP,
         gh,
         repo,
-        base: &merge_base,
-        head: &head,
+        base: DiffSide::new(&merge_base),
+        head: DiffSide::new(&head),
         sections: None,
     };
     let verdict = decide_files(
@@ -1855,11 +1924,16 @@ fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
         |f| forge_pr_diff::read_at(OP, gh, repo, f, &head),
         |e| complete.patch(e),
     );
-    // The file list is read live; a push while it was read makes it a different PR.
-    match head_sha() {
-        Ok((now, _)) if now == head => verdict,
-        Ok((now, _)) => Verdict::Unreadable(format!("the PR head moved while reading: {now}")),
-        Err(why) => Verdict::Unreadable(format!("could not re-read the PR head: {why}")),
+    // The file list is live, so either endpoint moving can invalidate the pinned comparison.
+    match read_pr_shas() {
+        Ok((now, _)) if now != head => {
+            Verdict::Unreadable(format!("the PR head moved while reading: {now}"))
+        }
+        Ok((_, now)) if now != base => {
+            Verdict::Unreadable(format!("the PR base moved while reading: {base} -> {now}"))
+        }
+        Ok(_) => verdict,
+        Err(why) => Verdict::Unreadable(format!("could not re-read the PR head and base: {why}")),
     }
 }
 
