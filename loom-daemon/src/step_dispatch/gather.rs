@@ -1071,7 +1071,9 @@ pub fn hold_author_gated(
 // ---------------------------------------------------------------------------
 
 /// Both the raw thread and derived markers must follow the same revision.
-/// If the forge omits part of the revision, periodically re-read the thread.
+/// If the forge omits part of the revision, or its revision does not cover a
+/// comment edit ([`ForgeRepo::revision_covers_edits`]), periodically re-read
+/// the thread.
 /// The value is filtered by who is trusted, so it also follows the trust
 /// policy's digest: a commenter added to the allowlist must be read on the
 /// next tick, at the same row revision.
@@ -1094,6 +1096,9 @@ impl<T> ThreadEntry<T> {
         }
     }
 
+    /// The entry was read at this row revision under this trust policy.
+    /// Whether it is still fresh is the caller's question: it depends on
+    /// whether the forge's revision covers comment edits.
     fn matches(&self, row: &RestIssue, trust: &str) -> bool {
         self.updated == row.updated_at
             && self.count == row.comments
@@ -1161,7 +1166,12 @@ fn pull_markers(
             .get(&key)
             .filter(|entry| entry.matches(row, trust))
             .map(|entry| entry.value.clone());
-        if let Some(markers) = cached {
+        // Where the row revision does not cover a comment edit, the markers
+        // are derived again from the thread, which is itself re-read once
+        // per [`THREAD_TTL`]: an edit to an earlier comment is seen within
+        // that bound. The stored markers only stand in for a failed refresh.
+        let covered = repo.revision_covers_edits();
+        if let Some(markers) = cached.clone().filter(|_| covered) {
             out.insert(row.number, markers);
             continue;
         }
@@ -1169,6 +1179,9 @@ fn pull_markers(
         // the live thread, so an older TTL-cached listing cannot be memoized
         // under the new comment count.
         let Some(trusted) = read_thread(row, &budget) else {
+            if let Some(markers) = cached {
+                out.insert(row.number, markers);
+            }
             continue;
         };
         let markers =
@@ -1240,6 +1253,21 @@ fn gate_stamps(
         out.insert(row.number, stamps);
     }
     out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's stand-in for the passing of [`THREAD_TTL`].
+    static TEST_THREAD_TTL: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// How long a cached thread stands in for a read of it.
+fn thread_ttl() -> Duration {
+    #[cfg(test)]
+    if let Some(ttl) = TEST_THREAD_TTL.with(Cell::get) {
+        return ttl;
+    }
+    THREAD_TTL
 }
 
 /// Spend one read from this tick's budget, if any remain.

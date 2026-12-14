@@ -50,12 +50,19 @@ pub(crate) fn fetch_page(
                 review["state"] = "DISMISSED".into();
             }
         }
-        // The configured page limit may be smaller than requested.
-        let next = (!records.is_empty()).then(|| Cursor::Gitea(page + 1));
+        // The total counts every review, including another reviewer's
+        // unsubmitted draft, which this caller is not shown. Gitea pages the
+        // full set and filters afterwards, and its configured page limit may
+        // be smaller than requested, so the walk ends where the total is
+        // covered, not at a short or empty page. Without a total, an empty
+        // page is the only end there is.
+        let hidden = total.is_some();
+        let next = (hidden || !records.is_empty()).then(|| Cursor::Gitea(page + 1));
         return Some(ReviewPage {
             records,
             next,
             total,
+            hidden,
         });
     }
     const QUERY: &str = "query($owner:String!, $name:String!, $number:Int!, $endCursor:String) {
@@ -122,6 +129,7 @@ fn github_page(bytes: &[u8]) -> Option<ReviewPage> {
         records,
         next,
         total: None,
+        hidden: false,
     })
 }
 

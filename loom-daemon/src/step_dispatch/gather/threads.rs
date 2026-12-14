@@ -53,6 +53,23 @@ impl ForgeRepo {
         }
     }
 
+    /// Whether the issue row's update time and comment count change when a
+    /// comment is edited. GitHub's do. Gitea's update time does not move on
+    /// a comment edit, so a thread cached at a row revision there is good
+    /// for [`THREAD_TTL`] only.
+    pub(super) fn revision_covers_edits(&self) -> bool {
+        matches!(self.endpoint, Endpoint::GitHub(_))
+    }
+
+    #[cfg(test)]
+    pub(super) fn gitea(root: &Path, slug: &str) -> Self {
+        Self {
+            slug: slug.into(),
+            root: root.into(),
+            endpoint: Endpoint::Gitea("http://gitea.invalid".into()),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn github(root: &Path, slug: &str) -> Self {
         Self {
@@ -137,6 +154,7 @@ impl ForgeRepo {
                     records,
                     next: None,
                     total,
+                    hidden: false,
                 })
             }
             Endpoint::GitHub(_) => {
@@ -151,6 +169,7 @@ impl ForgeRepo {
                     records: serde_json::from_str(&response.body).ok()?,
                     next: response.next_page.then_some(page + 1),
                     total: None,
+                    hidden: false,
                 })
             }
             _ => None,
@@ -171,6 +190,11 @@ struct Reading<C> {
     // that failure, read at most one page per tick until this walk completes,
     // leaving budget for other PRs even if the same page keeps failing.
     paced: bool,
+    // A partial walk whose row changed starts over too. Its first tick reads
+    // one page and leaves the rest of the budget to other PRs, so a row that
+    // changes every tick cannot take every read of every tick. If the row
+    // then holds still, the walk continues at full pace.
+    yield_once: bool,
     attempted_at: Option<Instant>,
 }
 
@@ -179,6 +203,7 @@ impl<C> Default for Reading<C> {
         Self {
             walk: RecordListing::default(),
             paced: false,
+            yield_once: false,
             attempted_at: None,
         }
     }
@@ -214,8 +239,10 @@ impl<C: Clone + Eq + std::hash::Hash, T: Clone> ThreadCache<C, T> {
         row: &RestIssue,
     ) -> bool {
         entry.matches(row, reader.trust)
-            && (entry.read_at.elapsed() < THREAD_TTL
-                || (!self.expire_complete && matches!(entry.value, State::Complete(_))))
+            && (entry.read_at.elapsed() < super::thread_ttl()
+                || (!self.expire_complete
+                    && reader.repo.revision_covers_edits()
+                    && matches!(entry.value, State::Complete(_))))
     }
 
     fn cached(&self, reader: &ThreadReader<'_>, row: &RestIssue) -> Option<T> {
@@ -274,7 +301,10 @@ impl<C: Clone + Eq + std::hash::Hash, T: Clone> ThreadCache<C, T> {
                     if let State::Reading(old) = entry.value {
                         // A new revision invalidates the data, while a failing
                         // walk still yields budget to other rows on its retry.
+                        // A walk that lost a prefix to the new revision yields
+                        // for this tick.
                         reading.paced = old.paced;
+                        reading.yield_once = old.walk.has_continuation();
                         reading.attempted_at = old.attempted_at;
                     }
                 }
@@ -326,11 +356,12 @@ impl<C: Clone + Eq + std::hash::Hash> Reading<C> {
                     self.paced |= result.is_err() && had_prefix;
                     return result;
                 }
-                Some(false) if !self.paced => {}
-                Some(false) => break,
+                Some(false) if self.paced || std::mem::take(&mut self.yield_once) => break,
+                Some(false) => {}
                 None => {
                     self.walk = RecordListing::default();
                     self.paced |= had_prefix;
+                    self.yield_once = false;
                     break;
                 }
             }
@@ -364,9 +395,13 @@ impl ThreadReader<'_> {
         read: impl FnMut(Option<&u32>) -> Option<RecordPage<u32>>,
     ) -> Result<Vec<Value>, StepInputSkip> {
         comments().read(self, row, budget, read, |walk| {
-            if row
-                .comments
-                .is_some_and(|count| walk.count() != count as usize)
+            // The comments endpoint's own total already proved the walk
+            // whole. The issue row's count is the fallback: Gitea adds formal
+            // reviews to it, which this endpoint never returns.
+            if walk.total().is_none()
+                && row
+                    .comments
+                    .is_some_and(|count| walk.count() != count as usize)
             {
                 return Err(StepInputSkip::CountMismatch);
             }

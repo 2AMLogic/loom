@@ -39,7 +39,14 @@ impl ReviewInputs {
                     None
                 }
             };
-            latest = latest.max(Some(submitted)).max(last_edit);
+            // Gitea reports a draft's creation as `submitted_at` and the
+            // submission itself only in `updated_at`, so a draft written
+            // before a hold and submitted after it is newer than the hold.
+            let updated = match r.get("updated_at") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => Some(parse_time(value.as_str())?),
+            };
+            latest = latest.max(Some(submitted)).max(last_edit).max(updated);
         }
         Some(Self {
             fingerprint,
@@ -73,7 +80,14 @@ pub(super) fn reviews_for_row(
     static CACHE: OnceLock<ThreadCache<Cursor, ReviewInputs>> = OnceLock::new();
     CACHE
         .get_or_init(|| ThreadCache::new(true))
-        .read(reader, row, budget, read, |walk| {
+        .read(reader, row, budget, read, |mut walk| {
+            // An unsubmitted draft the caller can see (its own) is not an
+            // input: it has no submission time and no one else can read it.
+            walk.records.retain(|r| {
+                !r["state"]
+                    .as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("pending"))
+            });
             ReviewInputs::from_records(&walk.records).ok_or(StepInputSkip::NoListing)
         })
         .ok()

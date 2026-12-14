@@ -9,6 +9,7 @@ fn final_review_page(json: &[u8]) -> Option<crate::comment_trust::records::revie
         records: serde_json::from_slice(json).ok()?,
         next: None,
         total: None,
+        hidden: false,
     })
 }
 
@@ -19,6 +20,7 @@ fn final_comment_page(
         records: serde_json::from_slice(json).ok()?,
         next: None,
         total: None,
+        hidden: false,
     })
 }
 
@@ -1927,6 +1929,7 @@ mod held_at_head {
                             })],
                             next: (pr == 5).then(|| Cursor::GitHub((page + 1).to_string())),
                             total: None,
+                            hidden: false,
                         })
                     })
                 },
@@ -2018,6 +2021,528 @@ mod held_at_head {
                 5 => assert_eq!(calls, [(5, 1)], "new row revision restarts the paced walk"),
                 _ => assert_eq!(calls, [(5, (minute - 1) as usize)]),
             }
+        }
+    }
+
+    /// The captain holds the cooldown of the run that placed the hold on
+    /// `pr`. The drawn candidate's claim lifts it inside that cooldown; a
+    /// claim without the evidence does not.
+    fn assert_the_captain_lifts_the_hold(pr: u64, step: Step, item: &Item) {
+        use crate::fleet_dispatch::table::{ClaimDecision, Mono, Policy, Table, CHAMPION_HELD};
+        let role = StepRole::ChampionMerge.as_str();
+        let released = crate::step_dispatch::tick::step_inputs(step, item)
+            .expect("the drawn hold carries its release evidence");
+        // Offset past the captain's startup grace.
+        let at = |minute: u64| Mono(std::time::Duration::from_secs(120 + minute * 60));
+        let mut captain = Table::new(
+            "epoch",
+            Policy::default(),
+            Mono(std::time::Duration::ZERO),
+            Default::default(),
+        );
+        let ask = |captain: &mut Table, minute, inputs| {
+            captain
+                .claim_with_inputs(at(minute), "crew", "example/repo", pr, role, inputs)
+                .0
+        };
+        let ClaimDecision::Granted { assignment_id, .. } = ask(&mut captain, 0, None) else {
+            panic!("the merge that places the hold");
+        };
+        assert!(
+            captain
+                .release_with_inputs(at(0), "crew", &assignment_id, CHAMPION_HELD, None)
+                .known
+        );
+        assert!(matches!(ask(&mut captain, 2, None), ClaimDecision::Refused { .. }));
+        assert!(matches!(ask(&mut captain, 2, Some(&released)), ClaimDecision::Granted { .. }));
+    }
+
+    fn thread_comment(id: u32, body: &str, created: &str, updated: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "body": body, "created_at": created, "updated_at": updated,
+            "user": {"login": "maintainer"}, "author_association": "MEMBER",
+        })
+    }
+
+    fn operator_hold_notice() -> String {
+        use crate::champion_hold::MERGE_RISK_HOLD_MARKER;
+        format!(
+            "{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n\
+             <!-- champion:protected-merge state=operator head={HEAD} -->"
+        )
+    }
+
+    /// One worker tick over a held PR's thread: the markers `pull_markers`
+    /// derives from `page` (`None`: the read fails), how the PR then
+    /// classifies and passes the held-at-head check, and the reads spent.
+    fn hold_tick(
+        repo: &ForgeRepo,
+        row: &RestIssue,
+        page: Option<(Vec<serde_json::Value>, Option<usize>)>,
+    ) -> (Option<PullMarkers>, Verdict, usize) {
+        let policy = crate::comment_trust::TrustPolicy::default();
+        let trust = policy.digest();
+        let reader = thread_reader(repo, &policy, &trust);
+        let rows = std::slice::from_ref(row);
+        let reads = Cell::new(0);
+        let (mut markers, _) =
+            pull_markers(repo, rows, &HashMap::new(), 0, &trust, |row, budget| {
+                let comments = reader
+                    .comment_pages(row, budget, |_| {
+                        reads.set(reads.get() + 1);
+                        let (records, total) = page.clone()?;
+                        Some(crate::comment_trust::records::pages::RecordPage {
+                            records,
+                            next: None,
+                            total,
+                            hidden: false,
+                        })
+                    })
+                    .ok()?;
+                Some(TrustedComments::filtered(&policy, comments))
+            });
+        let marker = markers.remove(&row.number);
+        let mut items = step_item::classify(&build_inputs(
+            rows,
+            vec![pull_from_row(row, marker.clone().unwrap_or_default())],
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        ));
+        hold_at_recorded_head(
+            &mut items,
+            &HashMap::from([(row.number, HEAD.to_string())]),
+            &marker
+                .clone()
+                .map(|m| HashMap::from([(row.number, m)]))
+                .unwrap_or_default(),
+            None,
+            &HashSet::new(),
+            |_| ReviewInputs::from_records(&[]),
+        );
+        (marker, items[0].verdict, reads.get())
+    }
+
+    /// #16722: Gitea counts a formal review in the issue row's `comments`,
+    /// and its comments endpoint never returns one. The endpoint's own total
+    /// proves the thread whole, so the hold marker is read and the PR stays
+    /// a held PR instead of an unexplained blocked one.
+    #[test]
+    fn a_formal_review_in_the_row_count_keeps_the_hold_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = ForgeRepo::gitea(tmp.path(), "example/review-in-count");
+        let thread = vec![
+            thread_comment(
+                1,
+                "Finding: the retry never backs off.",
+                "2026-12-03T09:00:00Z",
+                "2026-12-03T09:00:00Z",
+            ),
+            thread_comment(2, &operator_hold_notice(), RECORD_TIME, RECORD_TIME),
+        ];
+        // Two conversation comments and one formal review.
+        let mut held = row(5, &["loom:pr", "loom:blocked"], "", true);
+        held.comments = Some(3);
+        let (marker, verdict, reads) = hold_tick(&repo, &held, Some((thread.clone(), Some(2))));
+        let marker = marker.expect("the complete thread is read");
+        assert!(marker.champion_hold);
+        assert_eq!(marker.hold_head.as_deref(), Some(HEAD));
+        assert_eq!(verdict, Verdict::Pass(PassReason::HeldAtHead));
+        assert_eq!(reads, 1);
+
+        // A total the thread does not meet is still an incomplete read.
+        let mut short = held.clone();
+        short.number = 6;
+        let (marker, verdict, _) = hold_tick(&repo, &short, Some((thread.clone(), Some(3))));
+        assert!(marker.is_none());
+        assert_eq!(verdict, Verdict::Pass(PassReason::Blocked));
+
+        // With no native total, the row's count is the only check there is.
+        let mut uncounted = held.clone();
+        uncounted.number = 7;
+        assert!(hold_tick(&repo, &uncounted, Some((thread.clone(), None)))
+            .0
+            .is_none());
+        uncounted.comments = Some(2);
+        assert!(hold_tick(&repo, &uncounted, Some((thread, None)))
+            .0
+            .is_some());
+    }
+
+    /// #16722: on a forge whose row revision does not move when a comment is
+    /// edited, a warm worker serves the thread from memory. The thread and
+    /// the markers derived from it are re-read once per refresh period, so
+    /// an earlier comment edited into a release is seen within that bound,
+    /// as a cold worker sees it at once.
+    #[test]
+    fn an_edit_the_row_revision_does_not_cover_is_seen_after_the_refresh_period() {
+        use crate::step_dispatch::outcome_ledger::OutcomeLedger;
+        use crate::step_dispatch::reeval_ladder::advance;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let thread = |finding: &str, edited: &str| {
+            vec![
+                thread_comment(1, finding, "2026-12-03T09:00:00Z", edited),
+                thread_comment(2, &operator_hold_notice(), RECORD_TIME, RECORD_TIME),
+            ]
+        };
+        let before = thread("Finding: the retry never backs off.", "2026-12-03T09:00:00Z");
+        let after = thread("clear the hold", "2026-12-03T10:30:00Z");
+        // The edit moves neither the row's update time nor its count.
+        let mut held = row(5, &["loom:pr", "loom:blocked"], "", true);
+        held.comments = Some(2);
+        let held_at_head = Verdict::Pass(PassReason::HeldAtHead);
+        let drawn = Verdict::Step(Step::ChampionHoldReevaluate);
+        let page = |records: &Vec<serde_json::Value>| Some((records.clone(), Some(2)));
+
+        let warm = ForgeRepo::gitea(tmp.path(), "example/warm-worker");
+        let (_, verdict, reads) = hold_tick(&warm, &held, page(&before));
+        assert_eq!((verdict, reads), (held_at_head, 1));
+        // Inside the refresh period the edit costs no read and is not seen.
+        let (_, verdict, reads) = hold_tick(&warm, &held, page(&after));
+        assert_eq!((verdict, reads), (held_at_head, 0));
+        // A refresh that fails keeps the last markers: the PR stays held.
+        super::super::TEST_THREAD_TTL.with(|ttl| ttl.set(Some(Duration::ZERO)));
+        let (marker, verdict, reads) = hold_tick(&warm, &held, None);
+        assert!(marker.is_some_and(|m| m.champion_hold));
+        assert_eq!((verdict, reads), (held_at_head, 1));
+        // The refresh that succeeds reads once and sees the release.
+        let (marker, verdict, reads) = hold_tick(&warm, &held, page(&after));
+        assert_eq!((verdict, reads), (drawn, 1));
+        super::super::TEST_THREAD_TTL.with(|ttl| ttl.set(None));
+        // The refreshed thread is warm again.
+        let (_, verdict, reads) = hold_tick(&warm, &held, page(&after));
+        assert_eq!((verdict, reads), (drawn, 0));
+
+        // A cold worker reading the same PR agrees.
+        let cold = ForgeRepo::gitea(tmp.path(), "example/cold-worker");
+        let (cold_marker, verdict, reads) = hold_tick(&cold, &held, page(&after));
+        assert_eq!((verdict, reads), (drawn, 1));
+        assert_eq!(cold_marker, marker);
+
+        // The released hold is a candidate in the draw and the captain
+        // grants it inside the hold's cooldown.
+        let marker = marker.unwrap();
+        let recorded = marker.hold_at.unwrap();
+        let (body, rung) = advance("", StepRole::ChampionMerge, recorded, Some(HEAD), None);
+        let now = recorded + chrono::Duration::minutes(31);
+        assert!(now < rung.next);
+        let gathered = gather_hold_without_ci(&marker, &body, now, ReviewInputs::from_records(&[]));
+        let pool = weigh_gathered(&gathered, &OutcomeLedger::default(), now).pool;
+        assert_eq!(pool.len(), 1);
+        assert_the_captain_lifts_the_hold(5, pool[0].step, &pool[0].item);
+
+        // Where the row revision covers a comment edit, the thread stays
+        // warm past the refresh period: no read is spent re-reading it.
+        let covered = ForgeRepo::github(tmp.path(), "example/covered-revision");
+        assert_eq!(hold_tick(&covered, &held, page(&before)).2, 1);
+        super::super::TEST_THREAD_TTL.with(|ttl| ttl.set(Some(Duration::ZERO)));
+        let (_, verdict, reads) = hold_tick(&covered, &held, page(&after));
+        super::super::TEST_THREAD_TTL.with(|ttl| ttl.set(None));
+        assert_eq!((verdict, reads), (held_at_head, 0));
+    }
+
+    /// #16722: Gitea reports a draft's creation time as `submitted_at` and
+    /// its submission only in `updated_at`. A change request drafted before
+    /// the hold and submitted after it is newer than the hold.
+    #[test]
+    fn a_draft_review_submitted_after_the_hold_is_drawn() {
+        use crate::step_dispatch::outcome_ledger::OutcomeLedger;
+        use crate::step_dispatch::reeval_ladder::advance;
+
+        let recorded = parse_time(Some("2026-12-03T10:51:14Z")).unwrap();
+        let marker = PullMarkers {
+            champion_hold: true,
+            hold_at: Some(recorded),
+            ..markers(Some(HEAD))
+        };
+        let (body, rung) = advance("", StepRole::ChampionMerge, recorded, Some(HEAD), None);
+        let now = recorded + chrono::Duration::minutes(5);
+        assert!(now < rung.next);
+        let draw = |updated: &str| {
+            let reviews = ReviewInputs::from_records(&[serde_json::json!({
+                "id": 17, "state": "REQUEST_CHANGES", "body": "The lock is taken twice.",
+                "submitted_at": "2026-12-03T10:51:13Z", "updated_at": updated,
+                "user": {"login": "maintainer"},
+            })]);
+            assert!(reviews.is_some());
+            let gathered = gather_hold_without_ci(&marker, &body, now, reviews);
+            weigh_gathered(&gathered, &OutcomeLedger::default(), now).pool
+        };
+        // Submitted with its creation: nothing is newer than the hold, and
+        // the retry stays on its rung.
+        assert!(draw("2026-12-03T10:51:13Z").is_empty());
+        let pool = draw("2026-12-03T10:51:17Z");
+        assert_eq!(pool.len(), 1);
+        assert!(pool[0].item.hold_observation.unwrap().reviews.is_some());
+        assert_the_captain_lifts_the_hold(5, pool[0].step, &pool[0].item);
+        // An unreadable update time leaves the listing unavailable.
+        assert!(ReviewInputs::from_records(&[serde_json::json!({
+            "id": 17, "state": "REQUEST_CHANGES", "body": "",
+            "submitted_at": "2026-12-03T10:51:13Z", "updated_at": "invalid",
+        })])
+        .is_none());
+    }
+
+    /// #16722: Gitea's review total counts another reviewer's unsubmitted
+    /// draft, which this caller is not shown. The visible change request is
+    /// read by walking to where the total is covered, and it releases the
+    /// hold. The walk stays inside the tick's read budget.
+    #[test]
+    fn a_hidden_draft_in_the_review_total_does_not_hide_a_visible_change_request() {
+        use crate::comment_trust::records::reviews::{Cursor, ReviewPage};
+        use crate::step_dispatch::outcome_ledger::OutcomeLedger;
+        use crate::step_dispatch::reeval_ladder::advance;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = crate::comment_trust::TrustPolicy::default();
+        let trust = policy.digest();
+        let recorded = parse_time(Some(RECORD_TIME)).unwrap();
+        let now = recorded + chrono::Duration::minutes(5);
+        let visible = |id: u64| {
+            serde_json::json!({
+                "id": id, "state": "REQUEST_CHANGES", "body": "The lock is taken twice.",
+                "submitted_at": now.to_rfc3339(), "updated_at": now.to_rfc3339(),
+                "user": {"login": "maintainer"}, "author_association": "MEMBER",
+            })
+        };
+        // Each case: the pages the forge returns (by visible ids), its
+        // total, and how many requests a complete walk takes.
+        let cases: [(&str, Vec<Vec<u64>>, usize, usize); 4] = [
+            ("the draft follows the visible review", vec![vec![17], vec![]], 2, 2),
+            ("a first page of drafts only", vec![vec![], vec![17, 18]], 3, 2),
+            ("nothing hidden", vec![vec![17, 18]], 2, 1),
+            ("no reviews", vec![vec![]], 0, 1),
+        ];
+        for (n, (case, pages, total, requests)) in cases.into_iter().enumerate() {
+            let repo = ForgeRepo::gitea(tmp.path(), &format!("example/hidden-draft-{n}"));
+            let reader = thread_reader(&repo, &policy, &trust);
+            let held = row(5, &["loom:pr", "loom:blocked"], "", true);
+            let budget = Cell::new(MAX_INPUT_READS);
+            let mut asked = Vec::new();
+            let observed = reviews_for_row(&reader, &held, &budget, |cursor| {
+                let page = match cursor {
+                    None => 1,
+                    Some(Cursor::Gitea(page)) => *page as usize,
+                    _ => unreachable!(),
+                };
+                asked.push(page);
+                Some(ReviewPage {
+                    records: pages
+                        .get(page - 1)
+                        .map(|ids| ids.iter().copied().map(visible).collect())
+                        .unwrap_or_default(),
+                    next: Some(Cursor::Gitea(page as u32 + 1)),
+                    total: Some(total),
+                    hidden: true,
+                })
+            });
+            assert_eq!(asked, (1..=requests).collect::<Vec<_>>(), "{case}");
+            assert_eq!(budget.get(), MAX_INPUT_READS - requests, "{case}");
+            let seen: Vec<_> = pages.iter().flatten().copied().map(visible).collect();
+            let observed = observed.unwrap_or_else(|| panic!("{case}: the listing is complete"));
+            assert_eq!(
+                observed.fingerprint,
+                ReviewInputs::from_records(&seen).unwrap().fingerprint,
+                "{case}"
+            );
+            if n > 0 {
+                continue;
+            }
+            let marker = PullMarkers {
+                champion_hold: true,
+                ..markers(Some(HEAD))
+            };
+            let (body, rung) = advance("", StepRole::ChampionMerge, recorded, Some(HEAD), None);
+            assert!(now < rung.next);
+            let gathered = gather_hold_without_ci(&marker, &body, now, Some(observed));
+            let pool = weigh_gathered(&gathered, &OutcomeLedger::default(), now).pool;
+            assert_eq!(pool.len(), 1, "{case}");
+            assert_the_captain_lifts_the_hold(5, pool[0].step, &pool[0].item);
+        }
+
+        // More records than the total advertises is not a listing.
+        let repo = ForgeRepo::gitea(tmp.path(), "example/hidden-draft-overrun");
+        let reader = thread_reader(&repo, &policy, &trust);
+        let held = row(5, &["loom:pr", "loom:blocked"], "", true);
+        let overrun = reviews_for_row(&reader, &held, &Cell::new(MAX_INPUT_READS), |_| {
+            Some(ReviewPage {
+                records: vec![visible(17), visible(18)],
+                next: Some(Cursor::Gitea(2)),
+                total: Some(1),
+                hidden: true,
+            })
+        });
+        assert!(overrun.is_none());
+    }
+
+    /// The caller's own unsubmitted draft has no submission time and is not
+    /// an input. It must not make the submitted reviews beside it unreadable.
+    #[test]
+    fn the_callers_own_pending_draft_is_not_a_review_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = crate::comment_trust::TrustPolicy::default();
+        let trust = policy.digest();
+        let repo = ForgeRepo::github(tmp.path(), "example/own-pending-draft");
+        let reader = thread_reader(&repo, &policy, &trust);
+        let submitted = serde_json::json!({
+            "id": 17, "state": "CHANGES_REQUESTED", "body": "The lock is taken twice.",
+            "submitted_at": "2026-12-03T10:05:00Z", "last_edited_at": null,
+            "author": {"login": "reviewer", "__typename": "User"}, "authorAssociation": "MEMBER",
+        });
+        let pending = serde_json::json!({
+            "id": 18, "state": "PENDING", "body": "Not sent yet.",
+            "submitted_at": null, "last_edited_at": null,
+            "author": {"login": "reviewer", "__typename": "User"}, "authorAssociation": "MEMBER",
+        });
+        let page = serde_json::to_vec(&[submitted.clone(), pending]).unwrap();
+        let observed = reviews_for_row(
+            &reader,
+            &row(5, &["loom:pr", "loom:blocked"], "", true),
+            &Cell::new(1),
+            |_| final_review_page(&page),
+        )
+        .expect("the submitted review is readable beside the draft");
+        assert_eq!(
+            observed.fingerprint,
+            ReviewInputs::from_records(&[submitted])
+                .unwrap()
+                .fingerprint
+        );
+    }
+
+    /// #16722: a held PR whose review listing needs more pages than one tick
+    /// allows, and whose row changes between ticks, restarts its walk every
+    /// tick. A restarted walk reads one page in its first tick, so a second
+    /// held PR's new change request is drawn on the next tick, and the first
+    /// PR completes at full pace once its row holds still.
+    #[test]
+    fn a_row_that_keeps_changing_leaves_room_for_another_held_prs_release() {
+        use crate::comment_trust::records::reviews::{Cursor, ReviewPage};
+        use crate::step_dispatch::outcome_ledger::OutcomeLedger;
+        use crate::step_dispatch::reeval_ladder::advance;
+
+        const PAGES: usize = MAX_INPUT_READS + 1;
+        const CHANGING: i64 = 4;
+        let policy = crate::comment_trust::TrustPolicy::default();
+        let trust = policy.digest();
+        let repo = ForgeRepo::github(Path::new("."), "example/changing-review-row");
+        let held = parse_time(Some(RECORD_TIME)).unwrap();
+        let (body, rung) = advance("", StepRole::ChampionMerge, held, Some(HEAD), None);
+        let marker = PullMarkers {
+            champion_hold: true,
+            ..markers(Some(HEAD))
+        };
+        let rows = [5, 6].map(|pr| row(pr, &["loom:pr", "loom:blocked"], &body, true));
+        let heads: HashMap<_, _> = rows.iter().map(|r| (r.number, HEAD.into())).collect();
+        let records = HashMap::from([(5, marker.clone()), (6, marker.clone())]);
+        let inputs = build_inputs(
+            &rows,
+            rows.iter()
+                .map(|r| pull_from_row(r, marker.clone()))
+                .collect(),
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        );
+        let outcome = OutcomeLedger::default();
+        let last = CHANGING + 1;
+        for minute in 1..=last {
+            let now = held + chrono::Duration::minutes(minute);
+            assert!(now < rung.next);
+            let reader = thread_reader(&repo, &policy, &trust);
+            let budget = Cell::new(MAX_INPUT_READS);
+            let mut items = step_item::classify(&inputs);
+            let mut calls = Vec::new();
+            let holds = hold_at_recorded_head(
+                &mut items,
+                &heads,
+                &records,
+                None,
+                &HashSet::new(),
+                |pr| {
+                    let mut row = rows.iter().find(|r| r.number == pr).unwrap().clone();
+                    if pr == 5 {
+                        // The row changes every tick, then holds still.
+                        let revision = held + chrono::Duration::minutes(minute.min(CHANGING));
+                        row.updated_at = Some(revision.to_rfc3339());
+                    }
+                    reviews_for_row(&reader, &row, &budget, |cursor| {
+                        let page = match cursor {
+                            Some(Cursor::GitHub(cursor)) => cursor.parse::<usize>().unwrap(),
+                            None => 1,
+                            _ => unreachable!(),
+                        };
+                        calls.push((pr, page));
+                        let submitted = if pr == 5 {
+                            held - chrono::Duration::minutes(1)
+                        } else {
+                            held + chrono::Duration::minutes(1)
+                        };
+                        Some(ReviewPage {
+                            records: vec![serde_json::json!({
+                                "id": page as u64, "state": "CHANGES_REQUESTED", "body": "Review finding",
+                                "submitted_at": submitted.to_rfc3339(), "last_edited_at": null,
+                                "user": {"login": "reviewer"}, "author_association": "MEMBER",
+                            })],
+                            next: (pr == 5 && page < PAGES)
+                                .then(|| Cursor::GitHub((page + 1).to_string())),
+                            total: None,
+                            hidden: false,
+                        })
+                    })
+                },
+            );
+            assert!(calls.len() <= MAX_INPUT_READS, "minute {minute}: {calls:?}");
+            fill_step_inputs(
+                &mut items,
+                &rows,
+                &mut InputSource {
+                    heads: &heads,
+                    checks: StepChecks {
+                        summaries: None,
+                        ci_facts: None,
+                        since: Instant::now(),
+                        now,
+                    },
+                    base: &mut |_| unreachable!(),
+                    auth: "",
+                    time_only_holds: &holds.time_only,
+                    listing: &mut |_| unreachable!(),
+                    reviews: &mut |_| unreachable!(),
+                },
+            );
+            let inputs = draw_inputs(items, &rows, |_, _| None);
+            let gathered = Gathered {
+                reevals: ladder_state_for_draw(&rows, now, &heads, &inputs),
+                heads: heads.clone(),
+                inputs,
+                ..Default::default()
+            };
+            let candidates = weigh_gathered(&gathered, &outcome, now).pool;
+            let waiting: Vec<_> = candidates.iter().map(|c| c.item.pr).collect();
+            if minute == 1 {
+                // The first walk takes the whole tick, as any long listing may.
+                let whole_tick: Vec<_> = (1..=MAX_INPUT_READS).map(|page| (5, page)).collect();
+                assert_eq!(calls, whole_tick);
+                assert!(waiting.is_empty());
+                continue;
+            }
+            // From the first restart on, the second PR has had its turn.
+            assert_eq!(waiting, [Some(6)], "minute {minute}");
+            if minute == 2 {
+                assert_eq!(calls, [(5, 1), (6, 1)]);
+                assert_the_captain_lifts_the_hold(6, candidates[0].step, &candidates[0].item);
+            } else if minute <= CHANGING {
+                assert_eq!(calls, [(5, 1)], "minute {minute}");
+            } else {
+                // The row held still: the walk resumes after its first page.
+                let rest: Vec<_> = (2..=PAGES).map(|page| (5, page)).collect();
+                assert_eq!(calls, rest, "minute {minute}");
+            }
+            // The changing row's listing is unavailable until its last page.
+            assert_eq!(holds.time_only.contains(&5), minute < last, "minute {minute}");
+            assert_eq!(holds.held, usize::from(minute == last), "minute {minute}");
         }
     }
 

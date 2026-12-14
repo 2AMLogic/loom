@@ -7,6 +7,11 @@ pub(crate) struct RecordPage<C> {
     pub records: Vec<Value>,
     pub next: Option<C>,
     pub total: Option<usize>,
+    /// `total` also counts records this caller is not shown (another
+    /// reviewer's unsubmitted draft on Gitea). The forge pages the full set
+    /// and filters each page afterwards, so a page can come back short or
+    /// empty before the listing ends.
+    pub hidden: bool,
 }
 
 pub(crate) struct RecordListing<C> {
@@ -14,12 +19,21 @@ pub(crate) struct RecordListing<C> {
     cursors: HashSet<C>,
     ids: HashSet<u64>,
     total: Option<usize>,
+    /// Pages read, and the most records one of them returned.
+    pages: usize,
+    widest: usize,
     pub(crate) records: Vec<Value>,
 }
 
 impl<C: Clone + Eq + std::hash::Hash> RecordListing<C> {
     /// Reject a moving count, overlapping pages or a looping cursor. An
     /// advertised total must match the raw count, including untrusted authors.
+    ///
+    /// A total that counts hidden records ([`RecordPage::hidden`]) bounds the
+    /// raw count instead, and decides where the listing ends: the forge's
+    /// page size is at least the widest page seen, so once that many records
+    /// per page read cover the total, every underlying page has been asked.
+    /// An empty page before that point is not the end.
     pub(crate) fn read_page(
         &mut self,
         read: impl FnOnce(Option<&C>) -> Option<RecordPage<C>>,
@@ -37,6 +51,7 @@ impl<C: Clone + Eq + std::hash::Hash> RecordListing<C> {
                 return None;
             }
         }
+        let page_len = page.records.len();
         for record in page.records {
             if !self.ids.insert(record["id"].as_u64()?) {
                 return None;
@@ -44,6 +59,16 @@ impl<C: Clone + Eq + std::hash::Hash> RecordListing<C> {
             if keep(&record) {
                 self.records.push(record);
             }
+        }
+        self.pages += 1;
+        self.widest = self.widest.max(page_len);
+        if let (true, Some(total)) = (page.hidden, self.total) {
+            if self.ids.len() > total {
+                return None;
+            }
+            let covered = self.pages.saturating_mul(self.widest.max(1)) >= total;
+            self.next = if covered { None } else { Some(page.next?) };
+            return Some(covered);
         }
         self.next = page.next;
         if self
@@ -63,6 +88,8 @@ impl<C> Default for RecordListing<C> {
             cursors: HashSet::new(),
             ids: HashSet::new(),
             total: None,
+            pages: 0,
+            widest: 0,
             records: Vec::new(),
         }
     }
@@ -75,5 +102,10 @@ impl<C> RecordListing<C> {
 
     pub(crate) fn count(&self) -> usize {
         self.ids.len()
+    }
+
+    /// The listing size the forge advertised, if it advertised one.
+    pub(crate) fn total(&self) -> Option<usize> {
+        self.total
     }
 }

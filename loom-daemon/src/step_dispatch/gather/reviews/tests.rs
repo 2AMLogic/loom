@@ -103,7 +103,6 @@ fn gitea_resumes_at_its_own_endpoint_and_discards_a_failed_prefix() {
         (2, 503, json!({"message": "temporarily unavailable"})),
         (1, 200, json!([first.clone()])),
         (2, 200, json!([second.clone()])),
-        (3, 200, json!([])),
     ];
     let server = std::thread::spawn(move || {
         for (page, status, rows) in replies {
@@ -140,8 +139,9 @@ fn gitea_resumes_at_its_own_endpoint_and_discards_a_failed_prefix() {
     assert!(tick(1).is_none());
     assert!(tick(1).is_none(), "HTTP failure leaves the listing unavailable");
     assert!(tick(2).is_none(), "restart one page per tick after the failure");
-    assert!(tick(2).is_none(), "short pages can reflect a server-side limit");
-    let listing = tick(1).unwrap();
+    // Short pages can reflect a server-side limit. The advertised total is
+    // covered at the second page, so no trailing empty page is asked for.
+    let listing = tick(2).unwrap();
     let mut dismissed = second;
     dismissed["state"] = json!("DISMISSED");
     assert_eq!(
@@ -152,6 +152,82 @@ fn gitea_resumes_at_its_own_endpoint_and_discards_a_failed_prefix() {
     );
     assert!(listing.dismissed);
     assert_eq!(tick(0).unwrap().fingerprint, listing.fingerprint);
+    server.join().unwrap();
+    assert!(!root.join("gh-used").exists());
+}
+
+/// Gitea's total counts another reviewer's unsubmitted draft, which the
+/// caller is not shown, and the caller's own draft is not an input. The
+/// submitted review is read in the two requests the total calls for.
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn gitea_reads_the_visible_review_beside_drafts_the_total_counts() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let gh = stub(root, "gh", "echo '[]' > gh-used; echo '[]'");
+    let _env = EnvGuard::set("LOOM_FORGE_TYPE", "gitea")
+        .and_set("GITEA_URL", Some(base.as_ref()))
+        .and_set("GITEA_TOKEN", Some("synthetic-token".as_ref()))
+        .and_set("GITEA_USERNAME", None)
+        .and_set("LOOM_GH_BIN", Some(gh.as_ref()));
+    let native = |id, state: &str| {
+        json!({"id": id, "state": state, "body": "The lock is taken twice.",
+        "submitted_at": "2026-12-03T10:51:13Z", "updated_at": "2026-12-03T10:51:17Z",
+        "dismissed": false, "user": {"login": "maintainer"}})
+    };
+    let submitted = native(17, "REQUEST_CHANGES");
+    // Page one: the submitted review and the caller's own draft. A third
+    // review, another reviewer's draft, is counted and never returned.
+    let replies = [
+        (1, json!([submitted.clone(), native(18, "PENDING")])),
+        (2, json!([])),
+    ];
+    let server = std::thread::spawn(move || {
+        for (page, rows) in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(&stream).read_line(&mut request).unwrap();
+            assert_eq!(
+                request,
+                format!("GET /api/v1/repos/o/r/pulls/9/reviews?limit=50&page={page} HTTP/1.1\r\n")
+            );
+            let body = rows.to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nX-Total-Count: 3\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let policy = TrustPolicy::new(
+        crate::forge_identity::FleetLogins::default(),
+        None,
+        vec!["maintainer".into()],
+    );
+    let repo = ForgeRepo::new(root, "o/r");
+    let trust = policy.digest();
+    let reader = ThreadReader {
+        repo: &repo,
+        policy: &policy,
+        trust: &trust,
+        tick: Instant::now(),
+    };
+    let budget = Cell::new(MAX_INPUT_READS);
+    let listing = reviews_for_row(&reader, &row(9, &[], "", true), &budget, |cursor| {
+        repo.review_page(9, cursor)
+    })
+    .expect("the visible review is readable");
+    assert_eq!(budget.get(), MAX_INPUT_READS - 2);
+    assert_eq!(
+        listing.fingerprint,
+        ReviewInputs::from_records(&[submitted])
+            .unwrap()
+            .fingerprint
+    );
+    // Submitted after a hold recorded between its two clocks.
+    let hold = "2026-12-03T10:51:14Z".parse().unwrap();
+    assert_eq!(listing.predates(hold), Some(false));
     server.join().unwrap();
     assert!(!root.join("gh-used").exists());
 }
@@ -173,11 +249,13 @@ fn invalid_continuations_never_publish_the_partial_reviews() {
                 records: vec![review(1)],
                 next: cursor(),
                 total: Some(2),
+                hidden: false,
             },
             ReviewPage {
                 records: vec![review(id)],
                 next,
                 total,
+                hidden: false,
             },
         ]
         .into_iter();
@@ -198,6 +276,7 @@ fn invalid_continuations_never_publish_the_partial_reviews() {
                 records: Vec::new(),
                 next: None,
                 total: None,
+                hidden: false,
             })
         });
         assert_eq!(
@@ -231,6 +310,7 @@ fn a_partial_walk_restarts_when_the_row_or_trust_changes() {
                 records: vec![review(1)],
                 next: Some(Cursor::GitHub("after-one".into())),
                 total: None,
+                hidden: false,
             })
         });
         assert!(result.is_none());
