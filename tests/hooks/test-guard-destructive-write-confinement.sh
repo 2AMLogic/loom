@@ -2958,9 +2958,14 @@ assert_write_cwds "write-confinement (#16995): skipped cd histories rejoin after
     "$WT_LINKED_DIR" "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/build" "$WT_LINKED_DIR/src/build"
 mkdir -p "$WT_LINKED_DIR/src/build"
 for cd_args in 'build' '-L build' '-P build' '"$build_dir"' '-L -P -- "${build_dir}"' '$build_dir'; do
+    expected_dirs=("$WT_LINKED_DIR" "$WT_LINKED_DIR/src/build")
+    # If a physical cd fails, the shell stays where pushd left it and skips popd.
+    if [[ "$cd_args" == *-P* ]]; then
+        expected_dirs+=("$WT_LINKED_DIR/src")
+    fi
     assert_write_cwds "write-confinement (#16995): cd $cd_args tracks a build through the AND list" \
         $'build_dir=build\npushd src && cd '"$cd_args"$' && mkdir -p out && popd\nmkdir -p artifacts' \
-        "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src/build"
+        "$WT_LINKED_DIR" artifacts "${expected_dirs[@]}"
 done
 _missing_build=$'build_dir=missing-build\npushd src && cd -L "$build_dir" && popd'
 assert_write_cwds "write-confinement (#16995): a missing expanded cd operand keeps the incoming cwd" \
@@ -2981,10 +2986,24 @@ mkdir "$WT_LINKED_DIR/Developer's Guide"
 assert_allow "write-confinement (#16995): an apostrophe inside a quoted cd operand is literal" \
     $'cd "Developer\'s Guide" && pwd\nmkdir -p artifacts' "$WT_LINKED_DIR"
 ln -s src "$WT_LINKED_DIR/current-16995"
-assert_write_cwds "write-confinement (#16995): physical cd tracks the resolved worktree directory" \
-    $'cd -P current-16995 && pwd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/src"
-assert_write_cwds "write-confinement (#16995): a failed physical cd keeps the incoming directory" \
-    $'cd -P missing-physical-16995 && pwd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
+_physical_build=$'cd -P current-16995 && mkdir -p build\nmkdir -p artifacts'
+assert_write_cwds "write-confinement (#16995): the physical destination is used inside the AND list" \
+    "$_physical_build" "$WT_LINKED_DIR" build "$WT_LINKED_DIR/src"
+assert_write_cwds "write-confinement (#16995): both physical cd outcomes rejoin after the AND list" \
+    "$_physical_build" "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src"
+assert_write_cwds "write-confinement (#16995): an absent physical destination can exist by execution time" \
+    $'cd -P missing-physical-16995 && pwd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts \
+    "$WT_LINKED_DIR" "$WT_LINKED_DIR/missing-physical-16995"
+assert_write_cwds "write-confinement (#16995): set options preserve physical directory lookup" \
+    $'set -euo pipefail\ncd -P current-16995 && mkdir -p build' "$WT_LINKED_DIR" build "$WT_LINKED_DIR/src"
+assert_write_cwds "write-confinement (#16995): quoted set options preserve physical directory lookup" \
+    $'set "-eu" -o "pipefail"\ncd -P current-16995 && mkdir -p build' "$WT_LINKED_DIR" build "$WT_LINKED_DIR/src"
+assert_write_cwds "write-confinement (#16995): a link predicate preserves physical directory lookup" \
+    '[ -L current-16995 ] && cd -P current-16995 && mkdir -p build' "$WT_LINKED_DIR" build "$WT_LINKED_DIR/src"
+assert_write_cwds "write-confinement (#16995): an existence predicate preserves CDPATH lookup" \
+    $'CDPATH=.:src\ntest -e src && command pushd src && mkdir -p build' "$WT_LINKED_DIR" build "$WT_LINKED_DIR/./src"
+assert_deny_reason_matches "write-confinement (#16995): output redirection on set invalidates physical directory lookup" \
+    $'set -e > options.log\ncd -P current-16995 && mkdir -p build' 'Unknown working directories' "$WT_LINKED_DIR"
 ln -s "$WT_REPO_LINKED/defaults" "$WT_LINKED_DIR/main-16995"
 assert_deny_reason_matches "write-confinement (#16995): a physical destination in the main checkout is checked" \
     $'cd -P main-16995 && pwd\nmkdir -p artifacts' 'defaults/artifacts.*main repository checkout' "$WT_LINKED_DIR"

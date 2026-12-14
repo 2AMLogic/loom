@@ -14384,11 +14384,19 @@ function write_rejoin_redirects(text, first,   k) {
     write_redirect_end = k
     return text
 }
+# Remember whether a redirection adds filesystem or expansion effects.
+# A fixed descriptor duplication or output to /dev/null adds neither.
+function write_lookup_redirect_inert(op, raw,   word) {
+    word = cmdword_static(raw)
+    if (CMDW_UNKNOWN) return 0
+    if (op ~ /^[0-9]*[<>]&$/) return word ~ /^([0-9]+|-)$/
+    return op ~ /^[0-9]*>$/ && word == "/dev/null"
+}
 # Split the simple command into words for the option and directory builtins.
 # A redirect and its operand can appear between any two words, even without spaces.
 # The target scan still handles those redirects in the original segment.
 function write_option_words(text, words,   chars, size, pos, start, end, count, op, redirect, operand, c, may_have_array, array_at) {
-    write_options_redirected = write_dup_uncertain = 0
+    write_options_redirected = write_dup_uncertain = write_lookup_redir_uncertain = 0
     write_has_array = write_array_may_rebind = 0
     write_hd_count = write_hd_stdin = write_hd_strip = 0
     write_hd_word = ""
@@ -14428,6 +14436,8 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
         else {
             redirect = substr(text, pos, op)
             if (redirect ~ /[<>]&$/ && !write_dup_ok(redirect, operand)) write_dup_uncertain = 1
+            if (!write_lookup_redir_uncertain && !write_lookup_redirect_inert(redirect, operand))
+                write_lookup_redir_uncertain = 1
             if (redirect ~ /^(0+[<>]|<)/) write_hd_stdin = 0
             if (redirect ~ /<<-?$/ && redirect !~ /<<</) {
                 write_hd_count++
@@ -14492,24 +14502,37 @@ function write_inert_arguments(words, arg, count, scalar_reads,   word, name) {
     }
     return 1
 }
+# Recognize static set options that do not affect path lookup. Positional
+# assignments, expansions, and options such as physical remain uncertain.
+function write_lookup_set_options(words, arg, count,   word, option) {
+    for (; arg <= count; arg++) {
+        word = cmdword_static(words[arg])
+        if (CMDW_UNKNOWN || word !~ /^[-+][abemuvo]+$/) return 0
+        if (word !~ /o/ || arg == count) continue
+        option = cmdword_static(words[arg + 1])
+        if (CMDW_UNKNOWN) return 0
+        if (option ~ /^[-+]/) continue
+        if (option !~ /^(allexport|errexit|monitor|notify|nounset|pipefail|verbose)$/) return 0
+        arg++
+    }
+    return 1
+}
 # These builtins with inert arguments cannot create directory candidates.
 # The variable resolver tracks their effects on bindings separately.
 function write_lookup_observer(verb, words, arg, count, text,   reads, format) {
-    if (text ~ /[<>]\(/ || assign_text ~ /[<>]\(/) return 0
+    if (text ~ /[<>]\(/ || assign_text ~ /[<>]\(/ || glued) return 0
     if (write_command_prefixed && verb !~ /^(:|true|false)$/) return 0
-    if (verb == "set")
-        return (count == arg && words[arg] ~ /^[-+]m$/) ||
-               (count == arg + 1 && words[arg] ~ /^[-+]o$/ && words[arg + 1] == "monitor")
+    if (verb == "set") return !write_lookup_redir_uncertain && write_lookup_set_options(words, arg, count)
+    if (write_options_redirected) return 0
     if (verb == "[") {
         if (count != arg + 2 || cmdword_static(words[count]) != "]") return 0
         count--
         verb = "test"
     }
-    if (verb !~ /^(echo|printf|pwd|:|true|false|test|dirs|unset|export|readonly|declare|typeset|local)$/ ||
-        write_options_redirected || glued) return 0
-    # A literal directory predicate only observes the filesystem. Other test
+    if (verb !~ /^(echo|printf|pwd|:|true|false|test|dirs|unset|export|readonly|declare|typeset|local)$/) return 0
+    # A unary file predicate only observes the filesystem. Other test
     # operators can evaluate shell expressions, so leave them conservative.
-    if (verb == "test" && (count != arg + 1 || cmdword_static(words[arg]) != "-d")) return 0
+    if (verb == "test" && (count != arg + 1 || cmdword_static(words[arg]) !~ /^-[abcdefghkLNOprSsuwxG]$/)) return 0
     reads = verb ~ /^(echo|pwd|:|true|false)$/
     if (verb == "test") reads = write_quoted_scalar(words[count])
     if (verb == "printf") {
@@ -16679,17 +16702,15 @@ function write_directory_step(verb, operand, conditional, joined_cd,   path, sta
         else {
             path = write_directory_lookup(operand)
             dest = write_cd_destination(curcwd, path)
-            if (verb == "and-cd" && CDW_MODE == "P" && !directory_lookup_failed) {
-                if (write_cdable_search_uncertain) {
-                    # An earlier mutation can make cd fail. Keep only a
-                    # prospective success path with no symlink ambiguity.
-                    status = -1
-                    if (!known_cwd_candidate(dest)) dest = 0
-                } else {
-                    physical = write_physical_directory(cwd_value[dest])
-                    status = physical == "" ? 1 : (physical == UNK ? -1 : 0)
-                    if (status != 1) dest = cwd_id(physical, 1)
-                }
+            if (verb == "and-cd" && CDW_MODE == "P") {
+                # The probe identifies a success destination. Directory
+                # availability can change before Bash runs, even if this
+                # list contains no filesystem mutations.
+                status = -1
+                physical = write_cdable_search_uncertain ? "" : write_physical_directory(cwd_value[dest])
+                if (physical != "") dest = cwd_id(physical, 1)
+                else if (known_cwd_candidate(dest)) dest = cwd_id(collapse_directory(cwd_value[dest]), 1)
+                else dest = 0
             } else status = write_stack_chdir_status(path)
             if (verb == "pushd") save_write_directory(curcwd)
             curcwd = dest
