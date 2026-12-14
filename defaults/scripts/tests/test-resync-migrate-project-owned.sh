@@ -988,6 +988,35 @@ else
     fail "staged: the hook shared between worktrees stopped running"
 fi
 
+echo "Test group 27: a checkout-hook duplicate cannot strand a tracked role"
+REPO="$(make_fixture)"
+legacy=.loom/roles/team.md
+replacement=.loom-project/roles/team.md
+printf 'team role\n' > "$REPO/$legacy"
+git -C "$REPO" add -- "$legacy"
+git -C "$REPO" commit -qm 'Track the team role'
+cat > "$REPO/.git/hooks/post-checkout" <<'HOOK'
+#!/bin/sh
+mkdir -p .loom-project/roles
+cp .loom/roles/team.md .loom-project/roles/team.md
+HOOK
+chmod +x "$REPO/.git/hooks/post-checkout"
+git -C "$REPO" config core.hooksPath "$REPO/.git/hooks"
+stage="$WORKDIR/checkout-hook-duplicate"
+OUT="$(cd "$REPO" && bash "$SCRIPT" --output "$stage" 2>&1)"
+RC=$?
+recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")"
+if [[ $RC -eq 0 && "$OUT" == *"migration path already dirty before resync"* \
+    && "$OUT" == *"OUTSIDE the resync-managed surfaces"* && -n "$recipe" ]] \
+    && (cd "$stage" && bash -c "$recipe" && git commit -qm 'Apply staged resync') \
+    && [[ "$(git -C "$stage" show "HEAD:$legacy")" == 'team role' \
+       && "$(git -C "$stage" status --porcelain -uall -- "$replacement")" == "?? $replacement" ]] \
+    && cmp -s "$stage/$legacy" "$stage/$replacement"; then
+    pass "applying the recipe keeps the role tracked and leaves the checkout-hook copy unstaged"
+else
+    fail "the recipe did not preserve the tracked role and the checkout-hook copy (rc=$RC, out=$OUT)"
+fi
+
 # --- summary -----------------------------------------------------------------
 echo ""
 echo "========================================"

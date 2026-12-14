@@ -135,21 +135,35 @@ const DAEMON_ROOTS_NOT_STAGED: &[(&str, &str)] = &[
     ),
 ];
 
+/// Single-file `sync_one` calls name their installed destination literally.
+/// Tree walks pass a computed destination and are covered by their roots.
+fn literal_copy_destinations() -> BTreeSet<String> {
+    RESYNC_INSTALLED
+        .replace("\\\n", " ")
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("sync_one "))
+        .filter_map(|call| call.split_once("\"$WRITE_ROOT/"))
+        .map(|(_, destination)| destination.split_once('"').unwrap().0.to_string())
+        .collect()
+}
+
 #[test]
 fn shell_staging_matches_the_resync_write_inventory() {
     let defaults = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults");
     let mut inventory = super::payload::resync_roots(&defaults);
     inventory.push(crate::install_compat::INSTALL_METADATA_PATH.to_string());
 
-    // A new pin-checked writer needs an inventory entry before either
-    // staging classifier can accept it.
-    for path in resync_installed_literal_pin_surfaces() {
+    // Every named writer needs a policy, including copies that only run when
+    // the destination was already installed.
+    let mut named_outputs = resync_installed_literal_pin_surfaces();
+    named_outputs.extend(literal_copy_destinations());
+    for path in named_outputs {
         assert!(
             inventory.contains(&path)
                 || SHELL_ONLY_WRITES
                     .iter()
                     .any(|(surface, _)| *surface == path),
-            "pin-checked shell writer {path} needs an explicit staging policy"
+            "shell writer {path} needs an explicit staging policy"
         );
     }
     for (path, reason) in DAEMON_ROOTS_NOT_STAGED {
@@ -203,7 +217,8 @@ fn shell_staging_matches_the_resync_write_inventory() {
 
 /// Check what the shell actually writes, including writers that pass a variable
 /// to `is_ignored()` or have no pin at all. Use this checkout's release as the
-/// source so a new source-gated copy is exercised as soon as its input ships.
+/// source and seed the literal copy destinations so destination-gated writers
+/// run even when a new file is added to the release.
 #[cfg(unix)]
 #[test]
 fn actual_shell_outputs_have_a_staging_policy() {
@@ -220,6 +235,8 @@ fn actual_shell_outputs_have_a_staging_policy() {
             "pipefail",
             "-c",
             r#"
+            source_root="$1"
+            shift
             mkdir -p bin home consumer/.loom/hooks consumer/.claude/agents consumer/.github
             ln -s "$(type -P false)" bin/gh
             ln -s "$(type -P true)" bin/loom-daemon
@@ -227,15 +244,20 @@ fn actual_shell_outputs_have_a_staging_policy() {
             cd consumer
             git init -q -b main
             git remote add origin https://github.com/example/resync-fixture.git
-            touch AGENTS.md .loom/README.md .claude/README.md .github/CONFIGURATION.md
+            touch AGENTS.md
+            for path in "$@"; do
+                mkdir -p "$(dirname -- "$path")"
+                printf '%s\n' 'old installed file' > "$path"
+            done
             git add -- .
             git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm fixture
-            bash "$1/defaults/scripts/resync-installed.sh" --source "$1" --force >&2
+            bash "$source_root/defaults/scripts/resync-installed.sh" --source "$source_root" --force >&2
             git ls-files --modified --others -z
         "#,
             "resync-inventory",
         ])
         .arg(repo)
+        .args(literal_copy_destinations())
         .current_dir(temp.path())
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())

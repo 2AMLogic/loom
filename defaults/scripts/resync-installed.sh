@@ -1017,6 +1017,16 @@ if [[ -n "$OUTPUT_DIR" && "$DRY_RUN" -eq 0 ]]; then
     done < <(git -C "$WRITE_ROOT" status --porcelain=v1 --no-renames -z -uall || printf '\0')
 fi
 
+# A checkout hook's changes and files skipped by the writer are outside the
+# generated staging recipe.
+_resync_foreign_input() {
+    local path="$1" prior
+    for prior in ${RESYNC_FOREIGN_INPUT_PATHS[@]+"${RESYNC_FOREIGN_INPUT_PATHS[@]}"}; do
+        [[ "$path" == "$prior" ]] && return 0
+    done
+    return 1
+}
+
 # ---------- resolve the defaults/ source tree ----------
 #
 # Mirrors the resolution order lib/repo-root.sh's find_loom_tools() used before
@@ -3326,6 +3336,13 @@ migrate_repo_owned_to_project() {
             if grep -Fxq -- "$rel" <<<"$installed"; then
                 continue
             fi
+            # The staging recipe excludes checkout-hook dirt. Keep both
+            # paths if either was already dirty, even for an identical copy,
+            # so the recipe cannot commit a deletion by itself.
+            if _resync_foreign_input "$rel" || _resync_foreign_input ".loom-project/$dir/$name"; then
+                note "  skipped   $rel (migration path already dirty before resync; left in place)"
+                continue
+            fi
             # A tracked source needs a stageable replacement. An ignored
             # local source must never become a candidate for staging.
             tracked=0
@@ -5002,16 +5019,6 @@ _resync_migrated_this_run() {
     local needle="$1" e
     for e in ${RESYNC_MIGRATED_PATHS[@]+"${RESYNC_MIGRATED_PATHS[@]}"}; do
         [[ "$e" == "$needle" ]] && return 0
-    done
-    return 1
-}
-
-# Return true for dirt the writer cannot claim. A pin also protects direct
-# resyncs, which have no fresh staging checkout.
-_resync_foreign_input() {
-    local path="$1" prior
-    for prior in ${RESYNC_FOREIGN_INPUT_PATHS[@]+"${RESYNC_FOREIGN_INPUT_PATHS[@]}"}; do
-        [[ "$path" == "$prior" ]] && return 0
     done
     return 1
 }

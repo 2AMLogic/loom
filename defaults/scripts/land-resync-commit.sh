@@ -343,16 +343,18 @@ loom_resync_path_pinned() {
     loom_installed_path_pinned "$root" "$rel" "$path"
 }
 
-# For an index-only change the commit consumes the staged bytes and mode.
-# Git filters or assume-unchanged can hide differences from the working copy.
+# For an index-only change compare what Git would stage, including clean
+# filters and EOL conversion, as well as the executable bit.
 staged_file_matches_worktree() {
-    local path="$1" code="$2" entry executable mode=100644
+    local path="$1" code="$2" entry executable mode=100644 index_mode index_oid stage worktree_oid
     [[ "$code" == 'A ' || "$code" == 'M ' ]] || return 0
     entry="$(git --literal-pathspecs -C "$REPO_ROOT" ls-files --stage -- "$path")" || return 1
+    read -r index_mode index_oid stage <<< "${entry%%$'\t'*}"
     executable="$(find "$REPO_ROOT/$path" -prune -perm -0100 -print)" || return 1
     [[ -z "$executable" ]] || mode=100755
-    [[ "${entry%% *}" == "$mode" ]] || return 1
-    git -C "$REPO_ROOT" cat-file blob ":$path" | cmp -s "$REPO_ROOT/$path" -
+    [[ "$stage" == 0 && "$index_mode" == "$mode" ]] || return 1
+    worktree_oid="$(git -C "$REPO_ROOT" hash-object --path="$path" -- "$path")" || return 1
+    [[ "$index_oid" == "$worktree_oid" ]]
 }
 
 # The writer adds or replaces just the canonical loom-guards bundle. Compare
@@ -406,19 +408,36 @@ skill_defaults_dir() {
     elif [[ -d "$REPO_ROOT/defaults/hooks" || -d "$REPO_ROOT/defaults/scripts" ]]; then
         printf '%s\n' "$REPO_ROOT/defaults"
     elif [[ -f "$REPO_ROOT/.loom/loom-source-path" ]] \
-        && source_root="$(cat "$REPO_ROOT/.loom/loom-source-path")" && [[ -d "$source_root/defaults" && -n "$source_root" ]]; then
+        && source_root="$(cat "$REPO_ROOT/.loom/loom-source-path")" \
+        && [[ -n "$source_root" && ( -d "$source_root/defaults/hooks" || -d "$source_root/defaults/scripts" ) ]]; then
         printf '%s\n' "$source_root/defaults"
     elif [[ -f "$REPO_ROOT/.loom/install-metadata.json" ]] \
-        && source_root="$(jq -er '.loom_source | strings | select(length > 0)' "$REPO_ROOT/.loom/install-metadata.json" 2>/dev/null)"; then
+        && source_root="$(jq -er '.loom_source | strings | select(length > 0)' "$REPO_ROOT/.loom/install-metadata.json" 2>/dev/null)" \
+        && [[ -d "$source_root/defaults/hooks" || -d "$source_root/defaults/scripts" ]]; then
         printf '%s\n' "$source_root/defaults"
     fi
+}
+
+# Reuse the source-free writer in a disposable workspace. It verifies the
+# release before applying. Match its resulting stamp to the installation so
+# a different installed binary cannot supply evidence for this resync.
+# requires-daemon: resync-payload optional
+materialize_embedded_skills() {
+    local dest="$1" installed_stamp
+    local metadata=.loom/install-metadata.json
+    local daemon="${LOOM_DAEMON_BIN:-$(command -v loom-daemon || echo "${LOOM_DAEMON_BIN_DIR:-$HOME/.local/bin}/loom-daemon")}"
+    installed_stamp="$(jq -ce '[.loom_version, .loom_commit] | select(all(.[]; type == "string" and length > 0))' \
+        "$REPO_ROOT/$metadata" 2>/dev/null)" || return 1
+    mkdir -p "$dest/.loom" && printf '{}\n' > "$dest/$metadata" || return 1
+    "$daemon" resync-payload --workspace "$dest" >/dev/null 2>&1 || return 1
+    [[ "$(jq -ce '[.loom_version, .loom_commit]' "$dest/$metadata" 2>/dev/null)" == "$installed_stamp" ]]
 }
 
 is_agent_skill_resync() {
     local path="$1" code="$2" marker='<!-- loom-managed-skill -->'
     local file="$REPO_ROOT/$path" skill entry
     if [[ -z "$SKILL_DEFAULTS" || ! -d "$SKILL_DEFAULTS/.agents/skills" ]]; then
-        err "Cannot verify $path against the release. Use --source with the checkout used for resync."
+        err "Cannot verify $path against the release. Use the daemon release or --source checkout that performed the resync."
         return 1
     fi
     case "$code" in
@@ -546,9 +565,10 @@ pure_copy_surface_source_path() {
 
 # Preserve literal pathnames. Classify both ends of a rename independently
 # so moving a pinned file cannot hide its deletion behind a managed destination.
-STATUS_FILE="$(mktemp)" || exit "$EXIT_ERROR"
+STATUS_DIR="$(mktemp -d)" || exit "$EXIT_ERROR"
+trap 'rm -rf -- "$STATUS_DIR"' EXIT
+STATUS_FILE="$STATUS_DIR/status"
 if ! git -C "$REPO_ROOT" status --porcelain=v1 --no-renames -z -uall > "$STATUS_FILE"; then
-    rm -f "$STATUS_FILE"
     err "Could not read the primary checkout's status."
     exit "$EXIT_ERROR"
 fi
@@ -561,6 +581,7 @@ if [[ -f "$REPO_ROOT/.loom/resync-ignore" ]]; then
     source "$SCRIPT_DIR/lib/installed-file-guard.sh" || exit "$EXIT_ERROR"
 fi
 SKILL_DEFAULTS="$(skill_defaults_dir)"
+SKILL_PAYLOAD_CHECKED=0
 RESYNC_PATHS=()
 UNSTAGED_RESYNC_PATHS=()
 FOREIGN_PATHS=()
@@ -582,6 +603,12 @@ while IFS= read -r -d '' line; do
         FOREIGN_PATHS+=("$path")
         continue
     fi
+    if [[ "$path" == .agents/skills/* && -z "$SKILL_DEFAULTS" && "$SKILL_PAYLOAD_CHECKED" -eq 0 ]]; then
+        SKILL_PAYLOAD_CHECKED=1
+        if materialize_embedded_skills "$STATUS_DIR/payload"; then
+            SKILL_DEFAULTS="$STATUS_DIR/payload"
+        fi
+    fi
     if { [[ "$path" == .agents/hooks.json ]] && ! is_agents_hooks_resync "$code"; } \
         || { [[ "$path" == .agents/skills/* ]] && ! is_agent_skill_resync "$path" "$code"; }; then
         FOREIGN_PATHS+=("$path")
@@ -599,7 +626,8 @@ while IFS= read -r -d '' line; do
     # changes are likewise ready to commit.
     [[ "${code:1:1}" == ' ' ]] || UNSTAGED_RESYNC_PATHS+=("$path")
 done < "$STATUS_FILE"
-rm -f "$STATUS_FILE"
+rm -rf -- "$STATUS_DIR"
+trap - EXIT
 
 if [[ "${#CREDENTIAL_PATHS[@]}" -gt 0 ]]; then
     warn "Excluded from the commit — never staged, even if .gitignore is missing/stale (#7818):"

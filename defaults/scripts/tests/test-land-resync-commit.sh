@@ -1413,6 +1413,76 @@ for mode in dry-run apply; do
     fi
 done
 
+echo ""
+echo "=== (t4) a skill update under CRLF attributes lands before and after git add ==="
+gh_stub_reset
+make_origin origin-t4
+make_primary origin-t4 primary-t4
+T4="$WORKDIR/primary-t4"
+mkdir -p "$T4/${SKILL%/*}"
+printf '*.md text eol=crlf\n' > "$T4/.gitattributes"
+printf '%s\r\n' '<!-- loom-managed-skill -->' 'old skill' > "$T4/$SKILL"
+git -C "$T4" add -- .gitattributes "$SKILL"
+git -C "$T4" commit -qm 'Track the skill with CRLF attributes'
+printf '%s\r\n' '<!-- loom-managed-skill -->' 'old skill' 'CRLF release addition' > "$AGY_SRC/defaults/$SKILL"
+agy_leave_registration primary-t4 ":(exclude)$SKILL"
+git -C "$T4" add -- .agents/hooks.json
+git -C "$T4" commit -qm 'Scaffold the hook registration'
+for status in ' M' 'M '; do
+    if [[ "$status" == 'M ' ]]; then
+        git -C "$T4" add -- "$SKILL"
+    fi
+    OUT="$(cd "$T4" && "$SCRIPT" --source "$AGY_SRC" --dry-run 2>&1)"; RC=$?
+    if [[ $RC -eq 0 && "$(staged_list <<< "$OUT")" == "$SKILL" \
+        && "$(git -C "$T4" status --porcelain -- "$SKILL")" == "$status $SKILL" ]] \
+        && cmp -s "$AGY_SRC/defaults/$SKILL" "$T4/$SKILL"; then
+        pass "the release skill with status '$status' passes CRLF landing verification"
+    else
+        fail "CRLF changed the landing decision for status '$status' (rc=$RC, out=$OUT)"
+    fi
+done
+
+echo ""
+echo "=== (t5) source-free skills are verified against the installed daemon release ==="
+gh_stub_reset
+make_origin origin-t5
+make_primary origin-t5 primary-t5
+T5="$WORKDIR/primary-t5"
+EMBEDDED_DAEMON="$WORKDIR/embedded-loom-daemon"
+cat > "$EMBEDDED_DAEMON" <<'DAEMON'
+#!/usr/bin/env bash
+set -eu
+[[ "$1" == resync-payload ]]
+[[ "$2" != --help ]] || exit 0
+[[ "$2" == --workspace ]]
+release_commit="${FIXTURE_EMBEDDED_COMMIT:-1111111111111111111111111111111111111111}"
+mkdir -p "$3/.loom" "$3/.agents/skills/loom-judge"
+printf '{"loom_version":"1.2.3","loom_commit":"%s"}\n' "$release_commit" > "$3/.loom/install-metadata.json"
+printf '%s\n' '<!-- loom-managed-skill -->' 'embedded release skill' > "$3/.agents/skills/loom-judge/SKILL.md"
+DAEMON
+chmod +x "$EMBEDDED_DAEMON"
+OUT="$(cd "$T5" && LOOM_DAEMON_BIN="$EMBEDDED_DAEMON" bash "$RESYNC" 2>&1)"; RC=$?
+if [[ $RC -eq 0 && -f "$T5/$SKILL" && ! -e "$T5/.loom/loom-source-path" ]]; then
+    pass "resync with no source uses the embedded skill writer"
+else
+    fail "the embedded skill fixture did not resync (rc=$RC, out=$OUT)"
+fi
+git -C "$T5" add -- .loom/install-metadata.json
+git -C "$T5" commit -qm 'Scaffold the release stamp'
+OUT="$(cd "$T5" && LOOM_DAEMON_BIN="$EMBEDDED_DAEMON" "$SCRIPT" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 0 && "$(staged_list <<< "$OUT")" == "$SKILL" ]]; then
+    pass "the matching embedded release proves the skill is resync output"
+else
+    fail "landing refused an embedded skill from the installed release (rc=$RC, out=$OUT)"
+fi
+OUT="$(cd "$T5" && FIXTURE_EMBEDDED_COMMIT=2222222222222222222222222222222222222222 \
+    LOOM_DAEMON_BIN="$EMBEDDED_DAEMON" "$SCRIPT" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"Cannot verify $SKILL against the release"* && -z "$(staged_list <<< "$OUT")" ]]; then
+    pass "a different embedded release cannot prove skill ownership even with identical bytes"
+else
+    fail "landing did not reject a mismatched embedded release (rc=$RC, out=$OUT)"
+fi
+
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed"
 if [[ $TESTS_FAILED -gt 0 ]]; then
     echo -e "${RED}$TESTS_FAILED test(s) failed${NC}"
