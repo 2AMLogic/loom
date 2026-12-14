@@ -3096,7 +3096,8 @@ allow	write-confinement	( cd {{OUT}} && echo x > a.txt )		main-checkout			test-g
 allow	write-confinement	(cd {{OUT}} && echo x > a.txt)		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#12082): (cd /tmp/x && echo > rel) with no inner spaces allows
 allow	write-confinement	{ cd {{OUT}}; echo x > a.txt; }		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#12082): { cd /tmp/x; echo > rel; } brace group allows
 allow	write-confinement	pushd {{OUT}} >/dev/null && echo x > a.txt		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#12082): pushd /tmp/x && echo > rel allows
-allow	write-confinement	cd {{OUT}} && (echo y > b.txt); echo x > a.txt		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#12082): cd persists after a closed subshell group
+allow	write-confinement	cd {{OUT}} && (echo y > b.txt) && echo x > a.txt		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#12082): cd persists after a closed subshell group
+deny	write-confinement	cd {{OUT}} && (echo y > b.txt); echo x > a.txt		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#12082): a failed cd leaves the unconditional write in the original directory
 deny	write-confinement	(cd {{OUT}} && echo x > a.txt); echo x > b.txt		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#12082 control): a subshell cd does not leak past its closing paren
 deny	write-confinement	(cd {{OUT}}; echo ")" > a.txt); echo x > b.txt		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#12082 control): a paren inside a quoted string does not close the subshell
 deny	write-confinement	pushd {{OUT}} >/dev/null; popd >/dev/null; echo x > b.txt		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#12082 control): popd restores the pre-pushd cwd

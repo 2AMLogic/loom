@@ -14520,10 +14520,9 @@ function write_lookup_set_options(words, arg, count,   word, option) {
 # These builtins with inert arguments cannot create directory candidates.
 # The variable resolver tracks their effects on bindings separately.
 function write_lookup_observer(verb, words, arg, count, text,   reads, format) {
-    if (text ~ /[<>]\(/ || assign_text ~ /[<>]\(/ || glued) return 0
+    if (text ~ /[<>]\(/ || assign_text ~ /[<>]\(/ || glued || write_lookup_redir_uncertain) return 0
     if (write_command_prefixed && verb !~ /^(:|true|false)$/) return 0
-    if (verb == "set") return !write_lookup_redir_uncertain && write_lookup_set_options(words, arg, count)
-    if (write_options_redirected) return 0
+    if (verb == "set") return write_lookup_set_options(words, arg, count)
     if (verb == "[") {
         if (count != arg + 2 || cmdword_static(words[count]) != "]") return 0
         count--
@@ -16521,14 +16520,16 @@ function write_cd_destination(cwd, path,   plain) {
     if (!cwd || plain == "") return cwd
     return cwd_id(write_cwd_word(cwd) "/" path)
 }
-# The logical parent of a directory may differ from the physical
-# parent of a symlink. Probe the logical spelling in this common case.
-function write_stack_chdir_status(path,   name, base, dest) {
+function write_stack_chdir_status(path, and_list,   name, base, dest) {
+    # An AND list keeps both outcomes because directory availability can
+    # change before execution.
+    if (and_list) return -1
     if (directory_lookup_failed) return 1
     if (write_cdable_search_uncertain || path == UNK) return -1
     name = cmdword_static(path)
     if (CMDW_UNKNOWN || name == "") return -1
     base = cwd_value[curcwd]
+    # Probe the logical parent without traversing a possible symlink.
     if (name ~ /^\.\.\/?$/ && directory_path_literal(base) && directory_status(base) == 0) {
         sub(/\/+$/, "", base)
         sub(/\/[^\/]*$/, "", base)
@@ -16672,18 +16673,18 @@ function track_dirstack_assignment(text,   words, count, arg, word, declaration,
 }
 # Stack-only pushes and array assignments can save paths without entering
 # them. Resolve and probe such entries when a builtin tries to enter one.
-function saved_write_destination(entry,   path) {
+function saved_write_destination(entry, and_list,   path) {
     if (!pd_unchecked[entry]) {
-        saved_directory_status = write_filesystem_change > pd_saved_at[entry] ? -1 : 0
+        saved_directory_status = and_list || write_filesystem_change > pd_saved_at[entry] ? -1 : 0
         return pd_saved[entry]
     }
     path = write_directory_lookup(pd_saved[entry])
-    saved_directory_status = write_stack_chdir_status(path)
+    saved_directory_status = write_stack_chdir_status(path, and_list)
     return write_cd_destination(curcwd, path)
 }
 # Evaluate one operation against a single cwd/stack pair. Leave its
 # success state in curcwd/pd_top and return the status of the stack builtin.
-function write_directory_step(verb, operand, conditional, joined_cd,   path, status, dest, physical) {
+function write_directory_step(verb, operand, conditional, joined_cd, and_list,   path, status, dest, physical) {
     if (verb == "cd") {
         if (joined_cd) {
             operand = write_directory_lookup(operand)
@@ -16696,22 +16697,20 @@ function write_directory_step(verb, operand, conditional, joined_cd,   path, sta
         replace_write_directory(operand, conditional)
         return 0
     }
-    if (verb == "rotate") return rotate_write_stack()
+    if (verb == "rotate") return rotate_write_stack(and_list)
     if (verb == "pushd" || verb == "and-cd") {
         if (verb == "pushd" && pd_nocd) save_write_directory(operand, 1)
         else {
             path = write_directory_lookup(operand)
             dest = write_cd_destination(curcwd, path)
             if (verb == "and-cd" && CDW_MODE == "P") {
-                # The probe identifies a success destination. Directory
-                # availability can change before Bash runs, even if this
-                # list contains no filesystem mutations.
-                status = -1
+                # Resolve the physical spelling used on the success path.
                 physical = write_cdable_search_uncertain ? "" : write_physical_directory(cwd_value[dest])
                 if (physical != "") dest = cwd_id(physical, 1)
                 else if (known_cwd_candidate(dest)) dest = cwd_id(collapse_directory(cwd_value[dest]), 1)
                 else dest = 0
-            } else status = write_stack_chdir_status(path)
+            }
+            status = write_stack_chdir_status(path, and_list)
             if (verb == "pushd") save_write_directory(curcwd)
             curcwd = dest
         }
@@ -16722,7 +16721,7 @@ function write_directory_step(verb, operand, conditional, joined_cd,   path, sta
             return -1
         }
         if (!pd_nocd) {
-            curcwd = saved_write_destination(pd_top)
+            curcwd = saved_write_destination(pd_top, and_list)
             status = saved_directory_status
         }
         pd_top = pd_prev[pd_top]
@@ -16731,10 +16730,14 @@ function write_directory_step(verb, operand, conditional, joined_cd,   path, sta
 }
 # Apply the operation to every history before joining. Stack builtin
 # failures feed the list boundary separately from the success path.
-function track_write_directory(verb, operand, conditional,   histories, count, j, pair, cwd, top, status, successes, failures, failure, joined_cd, rotation, early_failure) {
+function track_write_directory(verb, operand, conditional,   histories, count, j, pair, cwd, top, status, successes, failures, failure, joined_cd, rotation, early_failure, scope, and_list) {
     joined_cd = verb == "cd" && index(pd_top, ":")
     rotation = verb == "rotate"
     early_failure = write_command_prefixed || write_options_redirected || glued
+    scope = write_list_scope(sw_depth, write_case_list[i])
+    # The final builtin can also fail before the paths rejoin.
+    and_list = qsplit_nops == n - 1 && (qsplit_op[pd_last_segment] == "&&" ||
+        previous_op[scope] == "&&" || (("and-failure" SUBSEP scope) in entry_cwd))
     save_write_directory_state("directory-input")
     count = split(directory_histories(curcwd, pd_top), histories, " ")
     failure = "builtin-failure" SUBSEP i
@@ -16743,7 +16746,7 @@ function track_write_directory(verb, operand, conditional,   histories, count, j
         split(histories[j], pair, ":")
         curcwd = cwd = pair[1] + 0
         pd_top = top = pair[2] + 0
-        status = write_directory_step(verb, operand, conditional, joined_cd)
+        status = write_directory_step(verb, operand, conditional, joined_cd, and_list)
         if (status != 1) successes++
         # The scanner also checks a skipped && continuation. For a single
         # known failure it already has the hypothetical success state.
@@ -16791,7 +16794,7 @@ function track_write_directory(verb, operand, conditional,   histories, count, j
         if (!pd_nocd) cwd_change = i
     }
 }
-function rotate_write_stack(   entry, depth, slot, entries, j, dest) {
+function rotate_write_stack(and_list,   entry, depth, slot, entries, j, dest) {
     if (pd_top == -1) {
         if (!pd_nocd) curcwd = 0
         return -1
@@ -16818,9 +16821,11 @@ function rotate_write_stack(   entry, depth, slot, entries, j, dest) {
         }
     }
     if (pd_nocd) return 0
+    # Keep a resolved destination on success, even when the AND list also
+    # carries the failed chdir with its reordered stack.
     if (saved_directory_status != 0 && dest && !known_cwd_candidate(dest)) dest = 0
     curcwd = dest
-    return saved_directory_status
+    return and_list ? -1 : saved_directory_status
 }
 # sw_is_intro(w) -- a word after which bash expects a command, so that a `(`
 # directly after it opens a subshell (#17077). `{` and `!` count only as whole
