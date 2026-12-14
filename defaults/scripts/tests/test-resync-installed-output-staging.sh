@@ -135,8 +135,8 @@ fi
 
 echo ""
 echo "Test group 2: the printed staging recipe is an allowlist, never an exclusion list (#9141)"
-if grep -q "git add -- " <<<"$OUT1"; then
-    pass "(#9141) the recipe stages an explicit path list (\`git add -- …\`)"
+if grep -q "git --literal-pathspecs add -- " <<<"$OUT1"; then
+    pass "(#9141) the recipe stages an explicit path list (\`git --literal-pathspecs add -- …\`)"
 else
     fail "(#9141) the recipe does not use an explicit path list; out=$OUT1"
 fi
@@ -153,7 +153,7 @@ fi
 # Everything on the allowlist must be a resync-managed surface -- in
 # particular the feature branch's own file must not appear, even though a
 # `git add -A` in that worktree would have picked up anything untracked.
-ADD_LINE="$(grep -o 'git add -- .*' <<<"$OUT1" | head -1 | sed 's/\x1b\[[0-9;]*m//g')"
+ADD_LINE="$(grep -o 'git --literal-pathspecs add -- .*' <<<"$OUT1" | head -1 | sed 's/\x1b\[[0-9;]*m//g')"
 if [[ -n "$ADD_LINE" ]] && grep -q '\.loom/hooks/guard\.sh' <<<"$ADD_LINE"; then
     pass "(#9141) the allowlist names the file this run actually wrote"
 else
@@ -252,7 +252,7 @@ else
 fi
 
 # lists_path <path-list> <path> -> succeeds when <path> is one whole
-# space-separated word of <path-list> (a printed `git add -- …` list).
+# space-separated word of <path-list> (a printed `git --literal-pathspecs add -- …` list).
 lists_path() { [[ " $1 " == *" $2 "* ]]; }
 
 # drop_staging_of <repo> <dir> -- drop_staging for a staging worktree that
@@ -321,7 +321,7 @@ if [[ -z "$(git -C "$CONS" status --porcelain)" ]]; then
 else
     fail "(#6106) the consumer's primary checkout was dirtied by an --output run"
 fi
-RECIPE9="$(grep -E '^ *git add -- ' <<<"$OUT9" | head -1)"
+RECIPE9="$(grep -E '^ *git --literal-pathspecs add -- ' <<<"$OUT9" | head -1)"
 for p in .loom/scripts/generate-agents-md.sh \
          .loom/scripts/tests/test-guide-unblock-merged-blocker.sh \
          .loom/hooks/old-hook.sh \
@@ -432,7 +432,7 @@ if [[ $RC11 -eq 0 ]] && [[ ! -e "$DOG/.loom/scripts/old-tool.sh" ]]; then
 else
     fail "(#15519) the run did not retire the listed script (rc=$RC11); out=$OUT11"
 fi
-HINT11="$(grep -o 'would be: git add -- [^)]*' <<<"$OUT11" | head -1)"
+HINT11="$(grep -o 'would be: git --literal-pathspecs add -- [^)]*' <<<"$OUT11" | head -1)"
 if [[ -n "$HINT11" ]]; then
     pass "(#15519) the hint prints its path list (no non-resync dirt present)"
 else
@@ -458,7 +458,7 @@ else
     fail "(#6613) the stray and the older deletion were not reported as excluded; out=$OUT11"
 fi
 # Staging exactly that list must take the new deletion and nothing of theirs.
-LIST11="${HINT11#would be: git add -- }"
+LIST11="${HINT11#would be: git --literal-pathspecs add -- }"
 read -r -a PATHS11 <<<"$LIST11"
 if [[ "${#PATHS11[@]}" -gt 0 ]]; then
     git -C "$DOG" add -- "${PATHS11[@]}" >/dev/null 2>&1
@@ -516,7 +516,7 @@ agy_commit() {
 agy_run() {
     AGY_OUT="$(cd "$AGY" && bash "$SCRIPT" --source "$AGY_SRC" --output "$AGY-staging" 2>&1)"
     AGY_RC=$?
-    AGY_RECIPE="$(grep -E '^ *git add -- ' <<<"$AGY_OUT" | head -1)"
+    AGY_RECIPE="$(grep -E '^ *git --literal-pathspecs add -- ' <<<"$AGY_OUT" | head -1)"
 }
 # agy_check <label> <status-letter> -- the recipe names the registration and
 # nothing wider, the run did not report it as outside the surfaces, and doing
@@ -629,16 +629,22 @@ drop_staging_of "$AGY" "$AGY-staging"
 echo "--- 12d: consumer notes under the skills tree are foreign dirt even on first install"
 SKILL=.agents/skills/loom-fixture/SKILL.md
 NOTES=.agents/skills/team/notes.md
-mkdir -p "$(dirname "$AGY_SRC/defaults/$SKILL")"
+REFERENCES=${SKILL%/*}/references
+REPORT="$REFERENCES/report[1].md"
+ESCAPED="$REFERENCES/"'guide\notes.md'
+mkdir -p "$AGY_SRC/defaults/$REFERENCES"
+printf 'shipped reference\n' > "$AGY_SRC/defaults/$REPORT"
+printf 'shipped guide\n' > "$AGY_SRC/defaults/$ESCAPED"
 printf '%s\n' '<!-- loom-managed-skill -->' 'shipped skill' > "$AGY_SRC/defaults/$SKILL"
-git -C "$AGY_SRC" add -- "defaults/$SKILL"
+git --literal-pathspecs -C "$AGY_SRC" add -- "defaults/$SKILL" "defaults/$REPORT" "defaults/$ESCAPED"
 git -C "$AGY_SRC" commit -qm "ship a generated skill"
 agy_consumer agy-with-foreign-skill
 agy_commit
 cat > "$AGY/.git/hooks/post-checkout" <<'HOOK'
 #!/usr/bin/env bash
-mkdir -p .agents/skills/team
+mkdir -p .agents/skills/team .agents/skills/loom-fixture/references
 printf 'consumer notes\n' > .agents/skills/team/notes.md
+printf 'consumer report\n' > .agents/skills/loom-fixture/references/report1.md
 HOOK
 chmod +x "$AGY/.git/hooks/post-checkout"
 git -C "$AGY" config core.hooksPath "$AGY/.git/hooks"
@@ -652,11 +658,13 @@ else
     fail "the generated files or consumer notes were classified incorrectly (rc=$AGY_RC, out=$AGY_OUT)"
 fi
 if [[ -n "$AGY_RECIPE" ]] && (cd "$AGY-staging" && eval "$AGY_RECIPE") \
-    && [[ "$(git -C "$AGY-staging" diff --cached --name-only -- .agents)" == $'.agents/hooks.json\n'"$SKILL" \
-        && "$(git -C "$AGY-staging" status --porcelain -uall -- "$NOTES")" == "?? $NOTES" ]]; then
-    pass "applying the recipe leaves the consumer notes untracked"
+    && cmp -s <(git -C "$AGY-staging" diff --cached --name-only -z -- .agents) \
+              <(printf '%s\0' .agents/hooks.json "$SKILL" "$ESCAPED" "$REPORT") \
+    && [[ "$(git -C "$AGY-staging" status --porcelain -uall -- "$NOTES")" == "?? $NOTES" \
+        && "$(git -C "$AGY-staging" status --porcelain -- "$REFERENCES/report1.md")" == "?? $REFERENCES/report1.md" ]]; then
+    pass "the recipe stages the literal report[1].md and leaves both consumer files untracked"
 else
-    fail "applying the recipe did not stage exactly the two generated files under .agents"
+    fail "applying the recipe did not stage exactly the shipped files under .agents"
 fi
 drop_staging_of "$AGY" "$AGY-staging"
 

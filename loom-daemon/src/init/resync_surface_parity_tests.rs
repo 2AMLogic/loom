@@ -135,16 +135,51 @@ const DAEMON_ROOTS_NOT_STAGED: &[(&str, &str)] = &[
     ),
 ];
 
-/// Single-file `sync_one` calls name their installed destination literally.
-/// Tree walks pass a computed destination and are covered by their roots.
-fn literal_copy_destinations() -> BTreeSet<String> {
-    RESYNC_INSTALLED
-        .replace("\\\n", " ")
-        .lines()
-        .filter_map(|line| line.trim_start().strip_prefix("sync_one "))
-        .filter_map(|call| call.split_once("\"$WRITE_ROOT/"))
-        .map(|(_, destination)| destination.split_once('"').unwrap().0.to_string())
-        .collect()
+/// Read the named destinations from the shell writers. The generic per-file
+/// calls inside tree walks receive computed filenames; their directory writer
+/// names the root. Resolve directory aliases (e.g. INSTALLED_HOOKS) from the
+/// script itself so a new directory cannot silently disappear from the fixture.
+#[derive(Default)]
+struct CopyDestinations {
+    files: BTreeSet<String>,
+    directories: BTreeSet<String>,
+}
+
+fn copy_destinations() -> CopyDestinations {
+    let script = RESYNC_INSTALLED.replace("\\\n", " ");
+    let mut outputs = CopyDestinations::default();
+    for line in script.lines() {
+        let Some((writer, args)) = line.trim_start().split_once(char::is_whitespace) else {
+            continue;
+        };
+        let paths = match writer {
+            "sync_one" => &mut outputs.files,
+            "resync_tree" | "resync_agent_skills" => &mut outputs.directories,
+            _ => continue,
+        };
+        // The source and installed destination are the first two quoted args.
+        let dest = args
+            .split('"')
+            .nth(3)
+            .expect("copy writer needs a destination");
+        let path = if let Some(path) = dest.strip_prefix("$WRITE_ROOT/") {
+            path.to_string()
+        } else if writer == "sync_one" {
+            continue; // A computed filename from an enclosing tree walk.
+        } else {
+            let (var, tail) = dest.split_once('/').expect("expected a named directory");
+            let name = var.strip_prefix('$').expect("expected a WRITE_ROOT alias");
+            let assignment = format!("{name}=\"$WRITE_ROOT/");
+            let root = script
+                .lines()
+                .find_map(|line| line.strip_prefix(&assignment)?.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("cannot resolve directory writer destination {dest}"));
+            format!("{root}/{tail}")
+        };
+        assert!(!path.contains('$'), "unresolved writer destination {path}");
+        paths.insert(path);
+    }
+    outputs
 }
 
 #[test]
@@ -153,19 +188,6 @@ fn shell_staging_matches_the_resync_write_inventory() {
     let mut inventory = super::payload::resync_roots(&defaults);
     inventory.push(crate::install_compat::INSTALL_METADATA_PATH.to_string());
 
-    // Every named writer needs a policy, including copies that only run when
-    // the destination was already installed.
-    let mut named_outputs = resync_installed_literal_pin_surfaces();
-    named_outputs.extend(literal_copy_destinations());
-    for path in named_outputs {
-        assert!(
-            inventory.contains(&path)
-                || SHELL_ONLY_WRITES
-                    .iter()
-                    .any(|(surface, _)| *surface == path),
-            "shell writer {path} needs an explicit staging policy"
-        );
-    }
     for (path, reason) in DAEMON_ROOTS_NOT_STAGED {
         assert!(!reason.trim().is_empty(), "{path} needs a reason");
         assert!(
@@ -199,6 +221,24 @@ fn shell_staging_matches_the_resync_write_inventory() {
         }
     }
 
+    // Include directory writers even when their install preconditions are
+    // false or this release ships no files beneath them. A directory policy
+    // covers its children; a policy for one file does not.
+    let mut policies = expected.clone();
+    policies.extend(DAEMON_ROOTS_NOT_STAGED.iter().map(|(p, _)| p.to_string()));
+    policies.extend(SHELL_ONLY_WRITES.iter().map(|(p, _)| p.to_string()));
+    let copies = copy_destinations();
+    for path in resync_installed_literal_pin_surfaces()
+        .into_iter()
+        .chain(copies.files)
+        .chain(copies.directories.iter().map(|dir| format!("{dir}/*")))
+    {
+        assert!(
+            matches_arm(&path, &policies),
+            "shell writer {path} needs an explicit staging policy"
+        );
+    }
+
     for (script, actual) in [
         (
             "land-resync-commit.sh",
@@ -217,8 +257,7 @@ fn shell_staging_matches_the_resync_write_inventory() {
 
 /// Check what the shell actually writes, including writers that pass a variable
 /// to `is_ignored()` or have no pin at all. Use this checkout's release as the
-/// source and seed the literal copy destinations so destination-gated writers
-/// run even when a new file is added to the release.
+/// source and seed every named file and directory, including optional installs.
 #[cfg(unix)]
 #[test]
 fn actual_shell_outputs_have_a_staging_policy() {
@@ -228,6 +267,16 @@ fn actual_shell_outputs_have_a_staging_policy() {
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap();
+    let consumer = temp.path().join("consumer");
+    let copies = copy_destinations();
+    for dir in copies.directories {
+        std::fs::create_dir_all(consumer.join(dir)).unwrap();
+    }
+    for path in copies.files {
+        let dest = consumer.join(path);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(dest, "old installed file\n").unwrap();
+    }
     let run = Command::new("bash")
         .args([
             "-eu",
@@ -236,8 +285,7 @@ fn actual_shell_outputs_have_a_staging_policy() {
             "-c",
             r#"
             source_root="$1"
-            shift
-            mkdir -p bin home consumer/.loom/hooks consumer/.claude/agents consumer/.github
+            mkdir -p bin home consumer/.loom/hooks
             ln -s "$(type -P false)" bin/gh
             ln -s "$(type -P true)" bin/loom-daemon
             export PATH="$PWD/bin:$PATH" HOME="$PWD/home" LOOM_DAEMON_BIN="$PWD/bin/loom-daemon"
@@ -245,10 +293,6 @@ fn actual_shell_outputs_have_a_staging_policy() {
             git init -q -b main
             git remote add origin https://github.com/example/resync-fixture.git
             touch AGENTS.md
-            for path in "$@"; do
-                mkdir -p "$(dirname -- "$path")"
-                printf '%s\n' 'old installed file' > "$path"
-            done
             git add -- .
             git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm fixture
             bash "$source_root/defaults/scripts/resync-installed.sh" --source "$source_root" --force >&2
@@ -257,7 +301,6 @@ fn actual_shell_outputs_have_a_staging_policy() {
             "resync-inventory",
         ])
         .arg(repo)
-        .args(literal_copy_destinations())
         .current_dir(temp.path())
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
@@ -269,11 +312,16 @@ fn actual_shell_outputs_have_a_staging_policy() {
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     let output = std::str::from_utf8(&run.stdout).unwrap();
     let written: BTreeSet<_> = output.split_terminator('\0').collect();
-    for witness in [".agents/hooks.json", ".loom/pricing.json", ".gitattributes"] {
+    for witness in [
+        ".agents/hooks.json",
+        ".loom/pricing.json",
+        ".gitattributes",
+        ".claude/agents/loom-judge.md",
+    ] {
         assert!(written.contains(witness), "fixture did not exercise {witness}");
     }
 
-    let manual: BTreeSet<_> = DAEMON_ROOTS_NOT_STAGED
+    let manual: BTreeSet<String> = DAEMON_ROOTS_NOT_STAGED
         .iter()
         .map(|(path, _)| *path)
         .chain(
@@ -281,6 +329,7 @@ fn actual_shell_outputs_have_a_staging_policy() {
                 .iter()
                 .filter_map(|(path, policy)| matches!(policy, Staging::Manual(_)).then_some(*path)),
         )
+        .map(str::to_string)
         .collect();
     for classifier in [
         resync_installed_surfaces(),
@@ -289,7 +338,7 @@ fn actual_shell_outputs_have_a_staging_policy() {
         for path in &written {
             assert_eq!(
                 matches_arm(path, &classifier),
-                !manual.contains(path),
+                !matches_arm(path, &manual),
                 "shell wrote {path} but its staging classification disagrees with the write policy"
             );
         }

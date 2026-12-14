@@ -343,60 +343,68 @@ loom_resync_path_pinned() {
     loom_installed_path_pinned "$root" "$rel" "$path"
 }
 
-# For an index-only change compare what Git would stage, including clean
-# filters and EOL conversion, as well as the executable bit.
-staged_file_matches_worktree() {
-    local path="$1" code="$2" entry executable mode=100644 index_mode index_oid stage worktree_oid
-    [[ "$code" == 'A ' || "$code" == 'M ' ]] || return 0
-    entry="$(git --literal-pathspecs -C "$REPO_ROOT" ls-files --stage -- "$path")" || return 1
-    read -r index_mode index_oid stage <<< "${entry%%$'\t'*}"
-    executable="$(find "$REPO_ROOT/$path" -prune -perm -0100 -print)" || return 1
-    [[ -z "$executable" ]] || mode=100755
-    [[ "$stage" == 0 && "$index_mode" == "$mode" ]] || return 1
-    worktree_oid="$(git -C "$REPO_ROOT" hash-object --path="$path" -- "$path")" || return 1
-    [[ "$index_oid" == "$worktree_oid" ]]
-}
-
-# The writer adds or replaces just the canonical loom-guards bundle. Compare
-# with HEAD because the landing commit would include the whole file, including
-# any edits already in the index. AM and MM have a distinct staged version
-# that git add would overwrite, even if the working copy matches the writer.
-is_agents_hooks_resync() {
-    local path=.agents/hooks.json file="$REPO_ROOT/.agents/hooks.json"
-    local entry executable expected
-    [[ -f "$file" && ! -L "$file" && ! -L "$REPO_ROOT/.agents" ]] || return 1
-    [[ -f "$REPO_ROOT/.loom/hooks/guard-agy-bridge.sh" ]] || return 1
-    executable="$(find "$file" -prune -perm -0100 -print)" || return 1
-    entry="$(git -C "$REPO_ROOT" ls-tree HEAD -- "$path")" || return 1
-    case "$1:$entry" in
-        '??:'|'A :')
-            [[ -z "$executable" ]] || return 1
+# Compare writer output (a release file or stdin) with the entry Git would
+# commit. Both inputs pass through the installed path's clean filters. For
+# staged changes also verify the index. Status alone cannot distinguish a
+# distinct staged edit from a checkout with equivalent, filtered bytes.
+matches_resync_file() {
+    local path="$1" code="$2" source="${3:-}"
+    local entry expected_mode disk_mode=100644 executable expected_oid worktree_oid
+    entry="$(git --literal-pathspecs -C "$REPO_ROOT" ls-tree HEAD -- "$path")" || return 1
+    case "$code" in
+        '??'|'A '|'AM')
+            [[ -z "$entry" ]] || return 1
+            expected_mode=100644
             ;;
-        ' M:100644 blob '*|'M :100644 blob '*)
-            [[ -z "$executable" ]] || return 1
-            ;;
-        ' M:100755 blob '*|'M :100755 blob '*)
-            [[ -n "$executable" ]] || return 1
+        ' M'|'M '|'MM')
+            expected_mode="${entry%% *}"
+            [[ "$expected_mode" == 100644 || "$expected_mode" == 100755 ]] || return 1
             ;;
         *) return 1 ;;
     esac
-    staged_file_matches_worktree "$path" "$1" || return 1
-    # Keep this bundle in step with ensure_agents_hooks_json(). The landing
-    # fixture runs the real writer for both the creation and update cases.
-    expected="$(
-        if [[ -n "$entry" ]]; then
-            git -C "$REPO_ROOT" show "HEAD:$path"
-        else
-            printf '{}\n'
-        fi | jq -es --indent 2 '
-            select(length == 1) | .[0] | objects
-            | {type: "command", command: "../.loom/hooks/guard-agy-bridge.sh"} as $hook
-            | {PreToolUse: [{matcher: "*", hooks: [$hook]}], Stop: [$hook]} as $bundle
-            | select(.["loom-guards"] != $bundle)
-            | . + {"loom-guards": $bundle}
-        '
-    )" || return 1
-    cmp -s "$file" <(printf '%s\n' "$expected")
+
+    # With core.fileMode=false Git preserves the tracked mode, and adds new
+    # files as 100644. Otherwise sync_one may also set +x from its source.
+    if [[ "$TRUST_FILEMODE" == true ]]; then
+        if [[ -n "$source" && -x "$source" ]]; then
+            expected_mode=100755
+        fi
+        executable="$(find "$REPO_ROOT/$path" -prune -perm -0100 -print)" || return 1
+        if [[ -n "$executable" ]]; then
+            disk_mode=100755
+        fi
+        [[ "$disk_mode" == "$expected_mode" ]] || return 1
+    fi
+    local input=(--stdin)
+    if [[ -n "$source" ]]; then
+        input=(-- "$source")
+    fi
+    expected_oid="$(git -C "$REPO_ROOT" hash-object --path="$path" "${input[@]}")" || return 1
+    worktree_oid="$(git -C "$REPO_ROOT" hash-object --path="$path" -- "$path")" || return 1
+    [[ "$worktree_oid" == "$expected_oid" ]] || return 1
+    if [[ "$code" == [AM]* ]]; then
+        entry="$(git --literal-pathspecs -C "$REPO_ROOT" ls-files --stage -- "$path")" || return 1
+        [[ "${entry%%$'\t'*}" == "$expected_mode $expected_oid 0" ]] || return 1
+    fi
+}
+
+# Recreate the writer's canonical merge from HEAD in working-tree form.
+# The landing commit includes the whole file, including any repo-owned keys.
+is_agents_hooks_resync() {
+    local code="$1" path=.agents/hooks.json file="$REPO_ROOT/.agents/hooks.json"
+    [[ -f "$file" && ! -L "$file" && ! -L "$REPO_ROOT/.agents" ]] || return 1
+    [[ -f "$REPO_ROOT/.loom/hooks/guard-agy-bridge.sh" ]] || return 1
+    case "$code" in
+        '??'|'A '|'AM') printf '{}\n' ;;
+        ' M'|'M '|'MM') git -C "$REPO_ROOT" cat-file --filters "HEAD:$path" ;;
+        *) return 1 ;;
+    esac | jq -es --indent 2 '
+        select(length == 1) | .[0] | objects
+        | {type: "command", command: "../.loom/hooks/guard-agy-bridge.sh"} as $hook
+        | {PreToolUse: [{matcher: "*", hooks: [$hook]}], Stop: [$hook]} as $bundle
+        | select(.["loom-guards"] != $bundle)
+        | . + {"loom-guards": $bundle}
+    ' | matches_resync_file "$path" "$code"
 }
 
 # Use the same source as the writer. A marker alone survives edits to the
@@ -435,28 +443,19 @@ materialize_embedded_skills() {
 
 is_agent_skill_resync() {
     local path="$1" code="$2" marker='<!-- loom-managed-skill -->'
-    local file="$REPO_ROOT/$path" skill entry
+    local file="$REPO_ROOT/$path" skill
     if [[ -z "$SKILL_DEFAULTS" || ! -d "$SKILL_DEFAULTS/.agents/skills" ]]; then
         err "Cannot verify $path against the release. Use the daemon release or --source checkout that performed the resync."
         return 1
     fi
     case "$code" in
-        '??'|'A '|' M'|'M ')
+        '??'|'A '|'AM'|' M'|'M '|'MM')
             [[ -f "$file" && ! -L "$file" && -f "$SKILL_DEFAULTS/$path" ]] || return 1
-            staged_file_matches_worktree "$path" "$code" || return 1
-            if [[ "$code" == *M* ]]; then
+            if [[ "$code" == ' M' || "$code" == M* ]]; then
                 # An installed skill without the marker was detached by its owner.
                 git --literal-pathspecs -C "$REPO_ROOT" grep -Fq "$marker" HEAD -- "$path" || return 1
             fi
-            # sync_one preserves the installed executable bit and sets it if
-            # the release file is executable. A mode-only local edit is foreign.
-            entry="$(git --literal-pathspecs -C "$REPO_ROOT" ls-tree HEAD -- "$path")" || return 1
-            if [[ -x "$SKILL_DEFAULTS/$path" || "$entry" == '100755 blob '* ]]; then
-                [[ -x "$file" ]] || return 1
-            else
-                [[ ! -x "$file" ]] || return 1
-            fi
-            cmp -s "$SKILL_DEFAULTS/$path" "$file"
+            matches_resync_file "$path" "$code" "$SKILL_DEFAULTS/$path"
             ;;
         ' D'|'D ')
             # The writer retires only top-level loom-*/SKILL.md entries with
@@ -581,6 +580,7 @@ if [[ -f "$REPO_ROOT/.loom/resync-ignore" ]]; then
     source "$SCRIPT_DIR/lib/installed-file-guard.sh" || exit "$EXIT_ERROR"
 fi
 SKILL_DEFAULTS="$(skill_defaults_dir)"
+TRUST_FILEMODE="$(git -C "$REPO_ROOT" config --bool --default true --get core.fileMode)" || exit "$EXIT_ERROR"
 SKILL_PAYLOAD_CHECKED=0
 RESYNC_PATHS=()
 UNSTAGED_RESYNC_PATHS=()

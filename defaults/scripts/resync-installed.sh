@@ -302,7 +302,7 @@
 # checkout's, so a commit made there fast-forwards onto the branch you ran it
 # from; `--base <ref>` overrides that explicitly. The staging worktree is a
 # real, independent git checkout: once the sync is complete you `cd` into it,
-# `git add -- <the paths this run wrote>` + `git commit` (and `git push` / open
+# `git --literal-pathspecs add -- <the paths this run wrote>` + `git commit` (and `git push` / open
 # a PR) from there, then `git worktree remove` it. See "OUTPUT-DIR STAGING
 # MODE" further below for the full mechanics. --dry-run + --output still
 # creates (and then auto-removes) the staging worktree, so a preview never
@@ -388,7 +388,7 @@
 #      a read, never a write, so it carries none of the #4563 hazard — unless
 #      an explicit `--source <dir>` (#14677) points it somewhere else, which
 #      is likewise read-only.
-#   3. On success the run prints the exact `cd <dir> && git add -- <paths>
+#   3. On success the run prints the exact `cd <dir> && git --literal-pathspecs add -- <paths>
 #      && git commit ... && git push` sequence to turn the staged tree into a
 #      resync commit (and PR) from a location that was never live-mid-sweep,
 #      plus the `git worktree remove` to clean up afterward. #9141: that
@@ -5137,14 +5137,11 @@ collect_resync_dirt() {
     return 0
 }
 
-# Join paths as one shell-escaped argument each (#15519 review): a plain
-# `${arr[*]}` splits a path with a space into two pathspecs.
-_resync_quote_paths() {
-    local p out=""
-    for p in "$@"; do
-        out+="${out:+ }$(printf '%q' "$p")"
-    done
-    printf '%s' "$out"
+# Bash quoting preserves argument boundaries. Git must also treat every
+# argument as a literal filename (a shipped name can contain brackets).
+_resync_stage_command() {
+    printf 'git --literal-pathspecs add --'
+    printf ' %q' "$@"
 }
 
 # ---------- hint: stage + commit resync-only dirt (#4332) ----------
@@ -5179,14 +5176,18 @@ suggest_commit_if_resync_only_dirt() {
     [[ "${#RESYNC_DIRT_PATHS[@]}" -eq 0 ]] && return 0
 
     echo ""
+    local stage_command
+    stage_command="$(_resync_stage_command "${RESYNC_DIRT_PATHS[@]}")"
     if [[ -n "$OUTPUT_DIR" ]]; then
         note "${BLUE}[resync] The staging worktree is dirty with only resync output above — stage and commit it there:${NC}"
-        printf '%b\n' "    ${BOLD}cd $OUTPUT_DIR && git add -- $(_resync_quote_paths "${RESYNC_DIRT_PATHS[@]}") && git commit -m 'chore: resync installed Loom surfaces'${NC}"
+        printf "    %bcd %q && %s && git commit -m 'chore: resync installed Loom surfaces'%b\n" "$BOLD" "$OUTPUT_DIR" "$stage_command" "$NC"
     elif [[ -n "${RESYNC_MIGRATED_PATHS[0]+x}" ]]; then
         note "${BLUE}[resync] Review the migrated consumer files and stage these paths on your PR branch:${NC}"
-        printf '    git add -- %s\n' "$(_resync_quote_paths "${RESYNC_DIRT_PATHS[@]}")"
+        printf '    %s\n' "$stage_command"
     else
-        note "${BLUE}[resync] The tree is dirty with only resync output above (would be: git add -- $(_resync_quote_paths "${RESYNC_DIRT_PATHS[@]}")) — land it so the main-health gate doesn't skip on it. This commits AND pushes (never rebasing or bypass-pushing — see .loom/docs/troubleshooting.md \"Landing a resync commit on the primary clone (#6646)\"):${NC}"
+        if [[ "$QUIET" -eq 0 ]]; then
+            printf "%b[resync] The tree is dirty with only resync output above (would be: %s) — land it so the main-health gate doesn't skip on it. This commits AND pushes (never rebasing or bypass-pushing — see .loom/docs/troubleshooting.md \"Landing a resync commit on the primary clone (#6646)\"):%b\n" "$BLUE" "$stage_command" "$NC"
+        fi
         printf '%b\n' "    ${BOLD}./.loom/scripts/land-resync-commit.sh${NC}"
     fi
 }
@@ -5221,13 +5222,13 @@ print_output_mode_next_steps() {
     note "${GREEN}${BOLD}[resync] Complete resync staged — the primary checkout at $REPO_ROOT was never touched.${NC}"
     note "  staging base: $STAGING_BASE_SHA ($STAGING_BASE_DESC)"
     note "Review it, then turn it into a commit (and PR) from the staging worktree:"
-    printf '%b\n' "    ${BOLD}cd $OUTPUT_DIR${NC}"
+    printf '    %bcd %q%b\n' "$BOLD" "$OUTPUT_DIR" "$NC"
     printf '%b\n' "    ${BOLD}git status${NC}   # confirm only expected resync output is dirty"
     printf '%b\n' "    ${BOLD}git checkout -b chore/resync-installed-$(date +%Y%m%d)${NC}"
     if [[ "${#RESYNC_DIRT_PATHS[@]}" -eq 0 ]]; then
         note "    (nothing to stage — this run left the staging worktree clean)"
     else
-        printf '%b\n' "    ${BOLD}git add -- $(_resync_quote_paths "${RESYNC_DIRT_PATHS[@]}")${NC}"
+        printf '    %b%s%b\n' "$BOLD" "$(_resync_stage_command "${RESYNC_DIRT_PATHS[@]}")" "$NC"
     fi
     printf '%b\n' "    ${BOLD}git commit -m 'chore: resync installed Loom surfaces'${NC}"
     printf '%b\n' "    ${BOLD}git push -u origin HEAD${NC}   # then open a PR"

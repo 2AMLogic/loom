@@ -1414,33 +1414,77 @@ for mode in dry-run apply; do
 done
 
 echo ""
-echo "=== (t4) a skill update under CRLF attributes lands before and after git add ==="
+echo "=== (t4) Git mode and line-ending conversions preserve valid hook and skill updates ==="
 gh_stub_reset
 make_origin origin-t4
 make_primary origin-t4 primary-t4
 T4="$WORKDIR/primary-t4"
+HOOK=.agents/hooks.json
 mkdir -p "$T4/${SKILL%/*}"
-printf '*.md text eol=crlf\n' > "$T4/.gitattributes"
+git -C "$T4" config core.fileMode false
+printf '%s\n' '*.md text eol=crlf' "$HOOK text eol=crlf" > "$T4/.gitattributes"
 printf '%s\r\n' '<!-- loom-managed-skill -->' 'old skill' > "$T4/$SKILL"
-git -C "$T4" add -- .gitattributes "$SKILL"
-git -C "$T4" commit -qm 'Track the skill with CRLF attributes'
-printf '%s\r\n' '<!-- loom-managed-skill -->' 'old skill' 'CRLF release addition' > "$AGY_SRC/defaults/$SKILL"
+printf '%s\r\n' '{"repo-bundle":{},"loom-guards":{}}' > "$T4/$HOOK"
+git -C "$T4" add -- .gitattributes "$SKILL" "$HOOK"
+git -C "$T4" commit -qm 'Track the skill and registration as 100644 with CRLF attributes'
+chmod +x "$T4/$SKILL" "$T4/$HOOK"
+printf '%s\r\n' '<!-- loom-managed-skill -->' 'old skill' 'release addition' > "$AGY_SRC/defaults/$SKILL"
 agy_leave_registration primary-t4 ":(exclude)$SKILL"
-git -C "$T4" add -- .agents/hooks.json
-git -C "$T4" commit -qm 'Scaffold the hook registration'
-for status in ' M' 'M '; do
-    if [[ "$status" == 'M ' ]]; then
-        git -C "$T4" add -- "$SKILL"
-    fi
+
+for state in unstaged staged checked-out index-bytes; do
+    case "$state" in
+        unstaged)
+            if [[ -x "$T4/$SKILL" && -x "$T4/$HOOK" ]] && ! git -C "$T4" diff --quiet; then
+                pass "the writer preserved both ignored executable bits"
+            else
+                fail "the fixture did not exercise the on-disk mode difference"
+            fi
+            ;;
+        staged)
+            git -C "$T4" add -- "$SKILL" "$HOOK"
+            expected_tree="$(git -C "$T4" write-tree)"
+            ;;
+        checked-out)
+            rm -- "$T4/$SKILL" "$T4/$HOOK"
+            git -C "$T4" checkout-index --force -- "$SKILL" "$HOOK"
+            if grep -q $'\r$' "$T4/$SKILL" && grep -q $'\r$' "$T4/$HOOK" && git -C "$T4" diff --quiet; then
+                pass "checkout produced CRLF for both files with the index intact"
+            else
+                fail "the fixture did not exercise Git's EOL conversion"
+            fi
+            ;;
+        index-bytes)
+            # The same release can be represented by LF index bytes on disk.
+            git -C "$T4" show ":$SKILL" > "$T4/$SKILL"
+            if cmp -s "$T4/$SKILL" "$AGY_SRC/defaults/$SKILL" || ! git -C "$T4" diff --quiet -- "$SKILL"; then
+                fail "the skill should differ from release bytes only before Git's clean conversion"
+            fi
+            ;;
+    esac
     OUT="$(cd "$T4" && "$SCRIPT" --source "$AGY_SRC" --dry-run 2>&1)"; RC=$?
-    if [[ $RC -eq 0 && "$(staged_list <<< "$OUT")" == "$SKILL" \
-        && "$(git -C "$T4" status --porcelain -- "$SKILL")" == "$status $SKILL" ]] \
-        && cmp -s "$AGY_SRC/defaults/$SKILL" "$T4/$SKILL"; then
-        pass "the release skill with status '$status' passes CRLF landing verification"
+    if [[ $RC -eq 0 && "$(staged_list <<< "$OUT")" == "$HOOK"$'\n'"$SKILL" ]]; then
+        pass "landing accepts both writer outputs in the $state state"
     else
-        fail "CRLF changed the landing decision for status '$status' (rc=$RC, out=$OUT)"
+        fail "landing refused Git-equivalent $state output (rc=$RC, out=$OUT)"
     fi
 done
+# Ignoring the disk's x bit still must not admit an explicit index mode edit.
+git -C "$T4" update-index --chmod=+x -- "$HOOK"
+mode_edit_tree="$(git -C "$T4" write-tree)"
+OUT="$(cd "$T4" && "$SCRIPT" --source "$AGY_SRC" 2>&1)"; RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"non-resync dirt"* && "$OUT" == *"$HOOK"* \
+    && "$(git -C "$T4" write-tree)" == "$mode_edit_tree" ]]; then
+    pass "an index-only mode edit is refused and preserved with core.fileMode=false"
+else
+    fail "an explicit staged mode change was lost or admitted (rc=$RC, out=$OUT)"
+fi
+git -C "$T4" update-index --chmod=-x -- "$HOOK"
+OUT="$(cd "$T4" && "$SCRIPT" --source "$AGY_SRC" 2>&1)"; RC=$?
+if [[ $RC -eq 0 && "$OUT" == *"pushed"* && "$(git --git-dir="$WORKDIR/origin-t4.git" rev-parse 'main^{tree}')" == "$expected_tree" ]]; then
+    pass "the landed commit contains the blobs and modes Git staged for the real writer"
+else
+    fail "the checked-out writer output did not land with the expected tree (rc=$RC, out=$OUT)"
+fi
 
 echo ""
 echo "=== (t5) source-free skills are verified against the installed daemon release ==="
