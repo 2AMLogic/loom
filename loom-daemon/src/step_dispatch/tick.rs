@@ -480,14 +480,21 @@ pub struct StepTick {
 }
 
 /// The inputs a step on `item` sends the captain (#16722): its kind (the
-/// step's wire name) and the fingerprint its gather computed, or `None` when
-/// the kind is not compared by input or the gather set none. Pure.
+/// step's wire name) and the fingerprint its gather computed. Keep the kind
+/// of an ordinary Champion merge even when its inputs are unread, so it can
+/// tag a first hold if it places one. Pure.
 #[must_use]
 pub fn step_inputs(
     step: crate::work_finder::step_item::Step,
     item: &crate::work_finder::step_item::Item,
 ) -> Option<crate::fleet_dispatch::table::Inputs> {
-    crate::fleet_dispatch::table::Inputs::from_wire(Some(step.as_str()), item.inputs.as_ref())
+    use crate::work_finder::step_item::Step;
+    let unread = super::input_fingerprint::InputFingerprint::default();
+    let fingerprint = item
+        .inputs
+        .as_ref()
+        .or((step == Step::ChampionMerge).then_some(&unread));
+    crate::fleet_dispatch::table::Inputs::from_wire(Some(step.as_str()), fingerprint)
 }
 
 /// The queue disposition a pass reason reads as.

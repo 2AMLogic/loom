@@ -3268,7 +3268,7 @@ projected reason, so `passVerdictQuery` still parses both):
 | `head_sha` | the head evaluated, when the run recorded it (the Champion pin file, else the mirror); absent otherwise |
 | `step` | `champion_pr`, `champion_issue`, `doctor`, `curator` or `judge` |
 | `class` | `verdict`, `noop`, `refused` or `failed` |
-| `reason_set` | `champion_merge_v3`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v1` or `judge_v1` |
+| `reason_set` | `champion_merge_v4`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v1` or `judge_v1` |
 | `loom.sweep_id` | the step's sweep id, to join a verdict to its session (#12715) |
 | `reason_detail` | the raw `reason=` token of a `skipped` / `requeued` step (body `detail`), bounded to token characters (#12715). For a Champion merge step projected `failed unclassified`, why its catch-all was reached instead (#17195): `no_step_line` (no `CHAMPION-STEP` line for the item and no released lease naming an outcome), `missing_outcome` (a line with no `outcome=`) or `unknown_outcome:<word>` (a word no row matches, the word in token characters) |
 | `ledger_class` / `ledger_reason` | the outcome ledger's own classification. It can differ from `class` / `reason`: a red-CI rejection keeps `loom:pr`, so the ledger says `failed unclassified` where the projection says `refused ci_failing`. `probe_failed` when the mirror was not fresh |
@@ -3279,13 +3279,13 @@ projected reason, so `passVerdictQuery` still parses both):
 | `fact_id` | derived, never random: `derived_hex(["loom.pass.verdict", mechanism, repo, number, head_sha, criterion_key, reason_key, evaluated_at hour], 32)`. A duplicate from another host dedups on read |
 | `version` / `revision` | the deciding build |
 
-**Champion merge gate (`champion_merge_v3`, `step=champion_pr`).**
+**Champion merge gate (`champion_merge_v4`, `step=champion_pr`).**
 `merged` is `verdict`. `refused` carries `ci_failing`, `conflict`, `label`,
 `size`, `critical_file`, `stale`, `head_moved`, `not_eligible` or `unknown`
 (an unnamed criterion). `noop` carries `held`, or, for a `skipped` / `requeued`
 step, the gate it names with `reason=` (#12715): `facts_unread`, `janitor_rc3` (a foreign park, a failed read, or a PR stacked on a Loom `feature/issue-<N>` base),
 `verdict_rc11`, `ci_pending`, `mergeable_unknown`, `pin_missing`, `guard_refused`,
-`broker_unavailable`, `merge_rc<N>`,
+`broker_unavailable`, `sequenced_hold` (a sequencing hold with a known predecessor, added in v4), `merge_rc<N>`,
 or `unspecified` when it named none or an unknown one. `ci_pending` is never
 inferred from the word `requeued`. A `skipped` / `requeued` step is never
 ledgered `failed`, even with no readable journal. `failed` carries

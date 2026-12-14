@@ -711,6 +711,7 @@ pub fn release_inputs(
     use crate::step_dispatch::input_fingerprint::{release_carries_inputs, release_ci_requirement};
     claimed
         .filter(|i| release_carries_inputs(&i.kind, outcome, reason, gate))
+        .filter(|i| i.fingerprint.is_complete_for(&i.kind))
         .filter(|i| {
             release_ci_requirement(&i.kind, reason, gate).is_none_or(|ci| i.fingerprint.ci == ci)
         })

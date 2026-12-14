@@ -437,8 +437,8 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator_hold_issue: Option<u32>,
     /// What the draw saw of the step's PR (#16722): set by the step tick's
-    /// gather for a step compared by input, from reads it already made, and
-    /// sent with the captain claim. Never a draw term; not serialized.
+    /// gather from reads it already made and sent with the captain claim.
+    /// A verified Champion release can carry just the head and release flag.
     #[serde(skip)]
     pub inputs: Option<crate::step_dispatch::input_fingerprint::InputFingerprint>,
     /// #16709: set on a Judge step drawn as an independent second review;

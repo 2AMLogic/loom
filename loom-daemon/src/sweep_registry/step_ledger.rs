@@ -253,7 +253,7 @@ impl SweepRegistry {
             item,
             step,
             now + chrono::Duration::seconds(secs),
-            inputs.and_then(|i| i.fingerprint.revision(&i.kind)),
+            inputs.and_then(|i| i.fingerprint.claim_revision(&i.kind)),
             now,
         );
         self.persist_step_ledger();

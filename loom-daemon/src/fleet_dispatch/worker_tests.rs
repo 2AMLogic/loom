@@ -1055,8 +1055,9 @@ fn a_claims_inputs_ride_its_no_progress_release_only() {
 #[serial]
 fn a_first_champion_hold_names_its_timer_without_sending_pre_hold_inputs() {
     for (released_hold, expected) in [
-        (false, super::super::table::FIRST_CHAMPION_HOLD),
-        (true, "noop"),
+        (None, super::super::table::FIRST_CHAMPION_HOLD),
+        (Some(false), super::super::table::FIRST_CHAMPION_HOLD),
+        (Some(true), "noop"),
     ] {
         reset_for_test();
         let dir = tempdir().unwrap();
@@ -1064,8 +1065,12 @@ fn a_first_champion_hold_names_its_timer_without_sending_pre_hold_inputs() {
         enable(dir.path(), &server.url(), true);
         let mut inputs = judge_inputs();
         inputs.kind = "champion_merge".into();
-        inputs.fingerprint.base = Some("base".into());
-        inputs.fingerprint.released_hold = released_hold;
+        if let Some(released_hold) = released_hold {
+            inputs.fingerprint.base = Some("base".into());
+            inputs.fingerprint.released_hold = released_hold;
+        } else {
+            inputs.fingerprint = Default::default();
+        }
         let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::ChampionMerge, Some(&inputs))
         else {
             panic!("expected grant");
@@ -1241,6 +1246,7 @@ fn release_inputs_follow_the_allowlist() {
     // A Doctor's no-fix ending carries its inputs beside green CI; other
     // endings do not, and neither does one beside CI in any other state.
     let mut doctor = of("doctor");
+    doctor.fingerprint.base = Some("base".into());
     assert_eq!(release_inputs(Some(&doctor), "noop", Some("no_fix_needed"), None), None);
     doctor.fingerprint.ci = CiSeen::Green;
     assert_eq!(
@@ -1262,9 +1268,14 @@ fn release_inputs_follow_the_allowlist() {
 /// gate does not (#16722).
 #[test]
 fn release_inputs_follow_the_champion_gate() {
-    let champion = |kind: &str| Inputs {
-        kind: kind.into(),
-        ..judge_inputs()
+    let champion = |kind: &str| {
+        let mut input = judge_inputs();
+        input.kind = kind.into();
+        input.fingerprint.base = Some("base".into());
+        if kind == "champion_hold_reevaluate" {
+            input.fingerprint.trusted = Some("v2/t0:z/r0:x/auth".into());
+        }
+        input
     };
     for kind in ["champion_merge", "champion_hold_reevaluate"] {
         let mut inputs = champion(kind);
@@ -1273,7 +1284,7 @@ fn release_inputs_follow_the_champion_gate() {
         for ci in [CiSeen::Unknown, CiSeen::Green, CiSeen::Pending] {
             inputs.fingerprint.ci = ci;
             assert_eq!(
-                release_inputs(Some(&inputs), "ci_wait", Some("requeued"), Some("merge_rc7")),
+                release_inputs(Some(&inputs), "ci_wait", Some("requeued"), Some("sequenced_hold")),
                 Some(inputs.clone()),
                 "{kind} {ci:?}"
             );
@@ -1286,6 +1297,7 @@ fn release_inputs_follow_the_champion_gate() {
         }
         for gate in [
             "merge_rc5",
+            "merge_rc7",
             "facts_unread",
             "mergeable_unknown",
             "guard_refused",
@@ -1302,6 +1314,15 @@ fn release_inputs_follow_the_champion_gate() {
     }
     let held = champion("champion_hold_reevaluate");
     assert_eq!(release_inputs(Some(&held), "noop", Some("held"), None), Some(held.clone()));
+    let release_only = Inputs {
+        kind: held.kind.clone(),
+        fingerprint: crate::step_dispatch::input_fingerprint::InputFingerprint {
+            head: held.fingerprint.head.clone(),
+            released_hold: true,
+            ..Default::default()
+        },
+    };
+    assert_eq!(release_inputs(Some(&release_only), "noop", Some("held"), None), None);
     let first = champion("champion_merge");
     assert_eq!(release_inputs(Some(&first), "noop", Some("held"), None), None);
     // The environment outcome a broker miss releases as stores nothing.

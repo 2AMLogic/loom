@@ -185,7 +185,7 @@ impl Gathered {
             let revision = item
                 .inputs
                 .as_ref()
-                .and_then(|fp| fp.revision(step.as_str()));
+                .and_then(|fp| fp.claim_revision(step.as_str()));
             if let Some((until, cause)) = ledger
                 .draw_window(target, role, head, item.hold_observation, revision)
                 .filter(|(until, _)| *until > now)
@@ -741,6 +741,10 @@ struct InputSource<'a> {
     reviews: &'a mut dyn FnMut(&RestIssue) -> Option<ReviewInputs>,
 }
 
+fn champion_hold_label_matches(step: Step, row: &RestIssue) -> bool {
+    crate::work_finder::is_blocked_hold(&row.labels) == (step == Step::ChampionHoldReevaluate)
+}
+
 impl InputSource<'_> {
     fn fingerprint(
         &mut self,
@@ -757,8 +761,7 @@ impl InputSource<'_> {
         // The pull and issue listings can straddle a label edit. A merge
         // transition needs the labels and the classified kind to agree.
         if matches!(step, Step::ChampionMerge | Step::ChampionHoldReevaluate)
-            && crate::work_finder::is_blocked_hold(&row.labels)
-                != (step == Step::ChampionHoldReevaluate)
+            && !champion_hold_label_matches(step, row)
         {
             return Err(StepInputSkip::Incomplete);
         }
@@ -843,6 +846,10 @@ fn fill_step_inputs(
             item.hold_observation =
                 row.and_then(|r| unblocked_merge_observation(r, source.heads.get(&r.number)?));
         }
+        let release_head = row
+            .filter(|r| item.hold_observation.is_some() && champion_hold_label_matches(step, r))
+            .and_then(|r| source.heads.get(&r.number))
+            .filter(|head| !head.is_empty());
         let built = if item.second_review.is_some() {
             Err(StepInputSkip::SecondReview)
         } else {
@@ -852,7 +859,7 @@ fn fill_step_inputs(
         let stats = counts.entry(step.as_str()).or_default();
         match built {
             Ok(mut fp) => {
-                fp.released_hold = step == Step::ChampionMerge && item.hold_observation.is_some();
+                fp.released_hold = release_head.is_some();
                 if let Some(seen) = &mut item.hold_observation {
                     seen.inputs = fp.revision(step.as_str());
                 }
@@ -860,7 +867,14 @@ fn fill_step_inputs(
                 stats.set += 1;
             }
             Err(reason) => {
-                item.inputs = None;
+                // A verified release can lift the first Champion hold even
+                // when CI, the base tip or a protected safeguard is unread.
+                // The partial claim cannot establish input equality.
+                item.inputs = release_head.map(|head| super::input_fingerprint::InputFingerprint {
+                    head: Some(head.clone()),
+                    released_hold: true,
+                    ..Default::default()
+                });
                 stats.note_skip(reason);
             }
         }
@@ -949,32 +963,39 @@ fn hold_at_recorded_head(
         // including registration of the revert watch. No PR input observes it.
         // So may a ratification hold whose Doctor handoff is still pending:
         // a label write that keeps failing leaves every PR input as it was.
-        if marker.retry_protected || marker.retry_ratification {
+        let timed_retry = marker.retry_protected || marker.retry_ratification;
+        if timed_retry {
             result.time_only.insert(pr);
-            continue;
         }
         let Some(recorded_at) = marker.hold_at else {
             result.time_only.insert(pr);
             continue;
         };
+        let recorded_hold_changed = match marker.hold_head.as_deref() {
+            Some(held) => !crate::verdict_gate::same_sha(head, held),
+            None => !timed_retry,
+        };
+        let explicit_release = released.contains(&pr);
         let other_release = marker.newer_hold_input
-            || released.contains(&pr)
-            || !marker
-                .hold_head
-                .as_deref()
-                .is_some_and(|held| crate::verdict_gate::same_sha(head, held))
+            || explicit_release
+            || recorded_hold_changed
             || marker
                 .hold_auth
                 .as_deref()
                 .zip(current_auth)
                 .is_some_and(|(old, now)| old != now);
+        if marker.retry_ratification && !other_release {
+            continue;
+        }
         let observed = reviews(pr);
         let predates = observed.as_ref().and_then(|r| r.predates(recorded_at));
         if !other_release {
             match predates {
                 Some(true) => {
-                    item.verdict = Verdict::Pass(PassReason::HeldAtHead);
-                    result.held += 1;
+                    if !timed_retry {
+                        item.verdict = Verdict::Pass(PassReason::HeldAtHead);
+                        result.held += 1;
+                    }
                     continue;
                 }
                 Some(false) => {}
@@ -990,7 +1011,7 @@ fn hold_at_recorded_head(
             head,
             &marker.hold_thread,
             current_auth,
-            released.contains(&pr),
+            explicit_release,
             // Retain the release digest of an existing comment-only rung.
             None::<&str>,
         ));

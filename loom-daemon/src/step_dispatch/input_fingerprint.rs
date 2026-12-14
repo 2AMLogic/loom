@@ -121,8 +121,8 @@ pub struct InputFingerprint {
     pub checks: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted: Option<String>,
-    /// An ordinary merge observed the hold's forge rung and the removal of
-    /// its blocking label. Older workers supply no release evidence.
+    /// Champion observed a release of a recorded hold, with or without the
+    /// blocking label still present. May accompany a head-only claim.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub released_hold: bool,
     /// The CI state behind `checks`, kept on the claiming worker only.
@@ -198,8 +198,7 @@ pub const INPUT_RELEASES: [(&str, &str, &str); 7] = [
     ("judge", "noop", "fallback_skip"),
     // The Judge feedback named nothing to repair.
     ("doctor", "noop", "no_fix_needed"),
-    // CI is still running, or a sequenced predecessor has not landed
-    // (`merge_rc7`, which moves the base when it does).
+    // CI is still running, or the sequencing guard positively reported a hold.
     ("champion_merge", "ci_wait", "requeued"),
     ("champion_hold_reevaluate", "ci_wait", "requeued"),
     // The hold stands at its recorded head: no notice, no label change.
@@ -207,16 +206,17 @@ pub const INPUT_RELEASES: [(&str, &str, &str); 7] = [
 ];
 
 /// The Champion `requeued` gates whose wait ends on an input the fingerprint
-/// reads (#16722): CI still running at the head and a sequenced predecessor
-/// not landed yet (exit 7, which moves the base branch when it does).
+/// reads (#16722): CI still running at the head and a confirmed sequencing
+/// hold (the base or sequencing label changes when it ends).
 /// Exit 5 checks the required contexts. A missing context turning green
-/// can leave the observed rollup green, so that wait stays time-only. Every
+/// can leave the observed rollup green, so that wait stays time-only. A
+/// generic exit 7 may be an unavailable merge queue and also stays timed. Every
 /// other gate is a read that failed (`facts_unread`), a placement or guard
 /// miss (`broker_unavailable`, `pin_missing`, `guard_refused`), a wait that
 /// ends on time alone (`mergeable_unknown`), a moved head, or a mixed class
 /// (`janitor_rc3`, `verdict_rc11`): an incomplete read or a host-specific
 /// failure does not establish an unchanged PR, so none of them sends inputs.
-pub const INPUT_GATES: [&str; 2] = ["ci_pending", "merge_rc7"];
+pub const INPUT_GATES: [&str; 2] = ["ci_pending", "sequenced_hold"];
 
 /// Whether a `kind` step that released `outcome` with outcome-line `reason`
 /// sends its inputs ([`INPUT_RELEASES`]). `gate` is the bounded gate a
@@ -319,6 +319,24 @@ impl InputFingerprint {
             return None;
         }
         revision(&(kind, self.used(kind)))
+    }
+
+    /// Identity of a claim for the worker's cached captain refusal. A
+    /// release-only claim gets one recheck even after an unread claim.
+    pub(crate) fn claim_revision(&self, kind: &str) -> Option<u64> {
+        self.revision(kind).or_else(|| {
+            if self.verified_hold_release(kind) {
+                revision(&(kind, &self.head, "released_hold"))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(crate) fn verified_hold_release(&self, kind: &str) -> bool {
+        matches!(kind, "champion_merge" | "champion_hold_reevaluate")
+            && self.released_hold
+            && self.head.as_deref().is_some_and(|head| !head.is_empty())
     }
 
     /// Compare `self` with `other` for a step of `kind` (module docs).

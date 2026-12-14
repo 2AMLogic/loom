@@ -538,28 +538,89 @@ fn a_release_without_inputs_makes_the_hold_time_only_again() {
 }
 
 #[test]
-fn only_a_verified_unblocked_merge_can_end_the_first_hold_early() {
-    let kind = "champion_merge";
-    let initial = inputs(kind, fp());
-    let released = inputs(
-        kind,
+fn a_verified_champion_release_only_ends_the_first_hold() {
+    let step = "champion_merge";
+    for (kind, complete) in [(step, true), ("champion_hold_reevaluate", false)] {
+        let initial = inputs(kind, fp());
+        let released = inputs(
+            kind,
+            InputFingerprint {
+                head: initial.fingerprint.head.clone(),
+                released_hold: true,
+                ..if complete {
+                    fp()
+                } else {
+                    InputFingerprint::default()
+                }
+            },
+        );
+        for outcome in [
+            FIRST_CHAMPION_HOLD,
+            "failed",
+            FAST_FAIL_OUTCOME,
+            "noop",
+            CI_WAIT_OUTCOME,
+        ] {
+            let mut t = table(100);
+            run(&mut t, 100, A, 9, step, outcome, None);
+            for unverified in [
+                initial.clone(),
+                inputs("doctor", released.fingerprint.clone()),
+                inputs(
+                    kind,
+                    InputFingerprint {
+                        head: None,
+                        ..released.fingerprint.clone()
+                    },
+                ),
+            ] {
+                let (reason, _) = refused_as(&claim(&mut t, 160, B, 9, step, Some(&unverified)));
+                assert_eq!(reason, RefusalReason::Held);
+            }
+            let decision = claim(&mut t, 200, B, 9, step, Some(&released));
+            if outcome == FIRST_CHAMPION_HOLD {
+                granted(&decision);
+                assert!(stored(&t, 9, step).is_none());
+            } else {
+                assert_eq!(refused_as(&decision).0, RefusalReason::Held);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_merge_queue_read_failure_retries_even_when_the_pr_inputs_are_identical() {
+    const RETRY: u64 = 300;
+    let step = "champion_merge";
+    let claimed = inputs(step, fp());
+    let at_exit = |gate| {
+        crate::fleet_dispatch::worker::release_inputs(
+            Some(&claimed),
+            CI_WAIT_OUTCOME,
+            Some("requeued"),
+            Some(gate),
+        )
+    };
+    let mut t = table(100);
+    run(&mut t, 100, A, 9, step, CI_WAIT_OUTCOME, at_exit("merge_rc7"));
+    assert!(stored(&t, 9, step).unwrap().inputs.is_none());
+    t.heartbeat(at(100 + RETRY), B, &hb(B));
+    granted(&claim(&mut t, 100 + RETRY, B, 9, step, Some(&claimed)));
+
+    // The same exit code can instead carry a confirmed sequencing hold.
+    let mut t = table(100);
+    run(&mut t, 100, A, 9, step, CI_WAIT_OUTCOME, at_exit("sequenced_hold"));
+    t.heartbeat(at(100 + RETRY), B, &hb(B));
+    let decision = claim(&mut t, 100 + RETRY, B, 9, step, Some(&claimed));
+    assert_eq!(refused_as(&decision), (RefusalReason::Unchanged, RETRY));
+    let changed = inputs(
+        step,
         InputFingerprint {
-            released_hold: true,
+            base: Some("base-2".into()),
             ..fp()
         },
     );
-    for outcome in [FIRST_CHAMPION_HOLD, "failed", FAST_FAIL_OUTCOME, "noop"] {
-        let mut t = table(100);
-        run(&mut t, 100, A, 9, kind, outcome, None);
-        let (reason, _) = refused_as(&claim(&mut t, 160, B, 9, kind, Some(&initial)));
-        assert_eq!(reason, RefusalReason::Held);
-        let decision = claim(&mut t, 200, B, 9, kind, Some(&released));
-        if outcome == FIRST_CHAMPION_HOLD {
-            granted(&decision);
-        } else {
-            assert_eq!(refused_as(&decision).0, RefusalReason::Held);
-        }
-    }
+    granted(&claim(&mut t, 101 + RETRY, B, 9, step, Some(&changed)));
 }
 
 #[test]

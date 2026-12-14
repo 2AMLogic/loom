@@ -1021,6 +1021,93 @@ mod held_at_head {
                 expected,
                 "{notice} / {state}"
             );
+            if notice == MERGE_RISK_HOLD_MARKER && state == "waiting" {
+                assert!(items[0].hold_observation.is_none());
+                assert!(items[0].inputs.is_none());
+
+                // Both runtime approvals already stand. The operator's
+                // release should lift the rung while the safeguard still
+                // needs a time-only retry if the evaluation keeps the hold.
+                use crate::step_dispatch::outcome_ledger::OutcomeLedger;
+                use crate::step_dispatch::reeval_ladder::advance;
+                let held_at = RECORD_TIME.parse::<DateTime<Utc>>().unwrap();
+                let now = held_at + chrono::Duration::minutes(5);
+                let (body, rung) = advance("", StepRole::ChampionMerge, held_at, Some(HEAD), None);
+                let rows = [row(
+                    5,
+                    &["loom:pr", "loom:blocked", "loom:auto-merge-ok"],
+                    &body,
+                    true,
+                )];
+                let weigh = |items| {
+                    let heads = map(HEAD);
+                    let inputs = draw_inputs(items, &rows, |_, _| None);
+                    let gathered = Gathered {
+                        reevals: ladder_state_for_draw(&rows, now, &heads, &inputs),
+                        heads,
+                        inputs,
+                        ..Default::default()
+                    };
+                    let mut ledger = OutcomeLedger::default();
+                    ledger.mirror_ladder(5, &rung, held_at);
+                    ledger.arm_captain(5, StepRole::ChampionMerge, rung.next, None, held_at);
+                    weigh_gathered(&gathered, &ledger, now)
+                };
+                assert!(weigh(items.clone()).pool.is_empty());
+                let mut released_records = comments.records().to_vec();
+                let mut operator = record(6, "clear the hold".into());
+                operator["created_at"] = serde_json::json!(now);
+                operator["updated_at"] = serde_json::json!(now);
+                released_records.push(operator);
+                let comments = TrustedComments::filtered(&policy, released_records);
+                let marker = PullMarkers::from_trusted(&comments, "example-org/tool-repo", 5);
+                assert!(marker.retry_protected && marker.newer_hold_input);
+                let heads = map(HEAD);
+                items = step_item::classify(&build_inputs(
+                    &rows,
+                    vec![pull_from_row(&rows[0], marker.clone())],
+                    &IssueFacts::default(),
+                    RepoInput::default(),
+                    HostInput::default(),
+                ));
+                second_review_at_head(&mut items, &heads);
+                let checks = hold_at_recorded_head(
+                    &mut items,
+                    &heads,
+                    &HashMap::from([(5, marker)]),
+                    None,
+                    &HashSet::from([5]),
+                    |_| ReviewInputs::from_records(&[]),
+                );
+                assert!(checks.time_only.contains(&5));
+                fill_step_inputs(
+                    &mut items,
+                    &rows,
+                    &mut InputSource {
+                        heads: &heads,
+                        checks: StepChecks {
+                            summaries: None,
+                            ci_facts: None,
+                            since: Instant::now(),
+                            now,
+                        },
+                        auth: "",
+                        time_only_holds: &checks.time_only,
+                        base: &mut |_| unreachable!(),
+                        listing: &mut |_| unreachable!(),
+                        reviews: &mut |_| unreachable!(),
+                    },
+                );
+                let draw = weigh(items);
+                assert_eq!(draw.pool.len(), 1);
+                let candidate = &draw.pool[0];
+                assert_eq!(candidate.step, Step::ChampionHoldReevaluate);
+                let claim =
+                    crate::step_dispatch::tick::step_inputs(candidate.step, &candidate.item)
+                        .unwrap();
+                assert!(claim.fingerprint.released_hold);
+                assert!(!claim.fingerprint.is_complete_for(&claim.kind));
+            }
         }
     }
 
@@ -1862,7 +1949,9 @@ mod held_at_head {
                     reviews: &mut |_| unreachable!(),
                 },
             );
-            assert!(items[0].inputs.is_none());
+            let claim = items[0].inputs.as_ref().unwrap();
+            assert!(claim.released_hold);
+            assert!(!claim.is_complete_for(Step::ChampionHoldReevaluate.as_str()));
             let inputs = draw_inputs(items, &rows, |_, _| None);
             let gathered = Gathered {
                 reevals: ladder_state_for_draw(&rows, now, &heads, &inputs),
@@ -2719,6 +2808,13 @@ mod step_inputs {
             .item
             .hold_observation
             .is_none());
+        let unread = draw("", false, &local);
+        let first = &unread.pool[0];
+        assert!(first.item.inputs.is_none());
+        let claim = crate::step_dispatch::tick::step_inputs(first.step, &first.item).unwrap();
+        assert_eq!(claim.kind, "champion_merge");
+        assert!(claim.fingerprint.head.is_none());
+        assert!(!claim.fingerprint.released_hold);
         local.mirror_ladder(7, &rung, start);
         assert!(draw(&body, false, &local).pool.is_empty());
         let released = draw(&body, true, &local);

@@ -1065,9 +1065,7 @@ impl Table {
             Some(stored) => stored.compare_claim(inputs, step),
             None if c.set_by_outcome == FIRST_CHAMPION_HOLD
                 && step == "champion_merge"
-                && inputs.kind == step
-                && inputs.fingerprint.released_hold
-                && inputs.fingerprint.is_complete_for(step) =>
+                && inputs.fingerprint.verified_hold_release(&inputs.kind) =>
             {
                 Comparison::Changed
             }

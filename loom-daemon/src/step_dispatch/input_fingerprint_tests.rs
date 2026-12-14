@@ -321,6 +321,7 @@ fn a_champion_wait_sends_inputs_only_at_a_gate_an_input_ends() {
             "broker_unavailable",
             "merge_rc3",
             "merge_rc5",
+            "merge_rc7",
             "merge_rc8",
             "merge_rc1",
             "unspecified",
@@ -414,7 +415,7 @@ fn an_ending_that_turns_on_ci_names_the_state_the_claim_must_have_seen() {
             "{kind}"
         );
         // A sequenced predecessor moves the base, which the fingerprint reads.
-        assert_eq!(release_ci_requirement(kind, Some("requeued"), Some("merge_rc7")), None);
+        assert_eq!(release_ci_requirement(kind, Some("requeued"), Some("sequenced_hold")), None);
         assert_eq!(release_ci_requirement(kind, Some("requeued"), None), None);
         assert_eq!(release_ci_requirement(kind, Some("held"), None), None);
     }
