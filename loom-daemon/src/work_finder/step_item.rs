@@ -320,6 +320,11 @@ pub struct PullMarkers {
     /// Champion must inspect a legacy hold or retry its same-head safeguards.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry_protected: bool,
+    /// The standing ratification hold's Doctor handoff is still pending
+    /// ([`crate::champion_hold::ratification_handoff_pending`]): Champion
+    /// retries it, and no PR input records whether the retry can succeed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_ratification: bool,
     /// Doctor must not be drawn for this held PR: the Doctor-cycle cap was
     /// hit after the latest hold ([`crate::champion_hold::doctor_cycle_capped`]),
     /// or the multi-reviewer thrash bound fired on the same comments
@@ -341,6 +346,19 @@ pub struct PullMarkers {
     /// (#12933); `None` for a legacy hold, which is redrawn once.
     #[serde(default)]
     pub hold_auth: Option<String>,
+    /// A trusted comment after the newest hold notice requests another look.
+    /// Dispatch bookkeeping and Champion's own notices do not count.
+    #[serde(default)]
+    pub newer_hold_input: bool,
+    /// Trusted thread identity for a release at the same head, excluding leases.
+    #[serde(skip)]
+    pub hold_thread: Option<String>,
+    /// The last known markers identify the hold after a failed thread refresh.
+    #[serde(skip)]
+    pub hold_thread_stale: bool,
+    /// Creation time of that notice, used to order formal reviews against it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The independent second review the verdict record still asks for
     /// (#16709, [`crate::verdict_gate::independent::second_review_wanted`]):
     /// the approved head and the runtimes that already approved it.
@@ -411,6 +429,9 @@ pub struct Item {
     /// ([`PullMarkers::hold_auth`]); telemetry only (#13029), never a draw term.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_auth: Option<String>,
+    /// Release evidence read by gather for a Champion hold re-evaluation.
+    #[serde(skip)]
+    pub hold_observation: Option<crate::step_dispatch::reeval_ladder::HoldObservation>,
     /// This item's PR is in the Judge or Doctor lane, even if it passes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pr_review: bool,
@@ -419,8 +440,8 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator_hold_issue: Option<u32>,
     /// What the draw saw of the step's PR (#16722): set by the step tick's
-    /// gather for a step compared by input, from reads it already made, and
-    /// sent with the captain claim. Never a draw term; not serialized.
+    /// gather from reads it already made and sent with the captain claim.
+    /// A verified Champion release can carry just the head and release evidence.
     #[serde(skip)]
     pub inputs: Option<crate::step_dispatch::input_fingerprint::InputFingerprint>,
     /// #16709: set on a Judge step drawn as an independent second review;
@@ -893,6 +914,7 @@ fn classify_item(
         lane,
         send_back: issue.is_some_and(|i| i.markers.send_back),
         story_points: None,
+        hold_observation: None,
         hold_auth: pr.and_then(|p| p.markers.hold_auth.clone()),
         pr_review: !shared && is_review_pr(&pr_labels),
         inputs: None,
@@ -1348,8 +1370,11 @@ impl PullMarkers {
         // Its review stamp wakes Champion on new key evidence, and Champion
         // applies the author/session gate before routing to Doctor.
         let protected = standing.map_or(ProtectedHold::Bound, |kind| protected_hold(bodies, kind));
-        let record = champion_hold::hold_at_reviewed_head(bodies, trusted.records(), nwo, pr);
-        let (hold_head, hold_auth) = record.unzip();
+        let (hold_head, hold_auth) = champion_hold::unreleased_hold(bodies).unzip();
+        let reviews = hold_head.as_deref().and_then(|head| {
+            champion_hold::ratification_reviews(bodies, trusted.records(), nwo, pr, head)
+        });
+        let (hold_at, newer_hold_input) = champion_hold::hold_inputs(trusted.records());
         let thrash = champion_hold::review_thrash::read(bodies, thrash_heads);
         let stopped = thrash.thrash.is_some();
         let record_due = thrash.record_due;
@@ -1359,11 +1384,21 @@ impl PullMarkers {
             champion_hold: standing.is_some(),
             blocked_release_at: champion_hold::blocked_release_at(trusted.records()),
             retry_protected: protected != ProtectedHold::Bound && !doctor_cycle_capped,
+            retry_ratification: champion_hold::ratification_handoff_pending(bodies),
             doctor_cycle_capped,
             explicit_cycle_cap,
             thrash_record_due: thrash.thrash.filter(|_| record_due),
             hold_head,
             hold_auth: hold_auth.flatten(),
+            hold_thread_stale: false,
+            newer_hold_input: newer_hold_input || reviews.as_ref().is_some_and(|r| r.changed),
+            hold_thread: hold_at.and_then(|_| {
+                crate::step_dispatch::input_fingerprint::hold_comments(
+                    trusted.records(),
+                    reviews.as_ref().map(|r| r.stamp.as_str()),
+                )
+            }),
+            hold_at,
             second_review: match protected {
                 ProtectedHold::Waiting(head) if !doctor_cycle_capped => {
                     crate::verdict_gate::independent::second_review_wanted(trusted.records(), &head)

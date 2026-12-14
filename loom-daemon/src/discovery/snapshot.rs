@@ -163,8 +163,8 @@ pub struct SnapshotStats {
     pub discovery_forge_reads: u64,
     /// Live per-item reads the snapshot cannot answer (#12317), by kind.
     pub live_reads: LiveReads,
-    /// Drawn Judge steps that got inputs, and why the rest did not (#16781).
-    pub judge_inputs: crate::step_dispatch::input_fingerprint::JudgeInputStats,
+    /// Drawn steps of each scoped kind that got inputs, and why the rest did not (#16781).
+    pub step_inputs: crate::step_dispatch::input_fingerprint::InputCounts,
 }
 
 /// The per-item reads of the step gather that stay live on a worklist host
