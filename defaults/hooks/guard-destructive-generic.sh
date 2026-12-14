@@ -13857,6 +13857,18 @@ extract_write_targets() {
     return "$_wt_rc"
 }
 
+expand_write_target_directories() {
+    local dirs target cwd
+    while IFS=$'\037' read -r dirs target; do
+        while [[ "$dirs" == *$'\036'* ]]; do
+            cwd="${dirs%%$'\036'*}"
+            printf '%s\037%s\n' "$cwd" "$target"
+            dirs="${dirs#*$'\036'}"
+        done
+        printf '%s\037%s\n' "$dirs" "$target"
+    done <<< "$1"
+}
+
 _extract_write_targets_scan() {
     local pipeline_options posix_mode=0 allexport_mode=0
     _read_pipeline_options
@@ -13967,15 +13979,57 @@ function write_list_scope(depth, arm,   scope, entry, clause) {
     }
     return scope
 }
+# Keep a small set of correlated cwd and stack states. Stack nodes are
+# immutable, so a failed or skipped command can keep its original stack.
+function directory_state(cwd, top,   key, id) {
+    key = top SUBSEP cwd
+    if (!(key in directory_ids)) {
+        directory_ids[key] = id = ++directory_count
+        directory_path[id] = cwd
+        directory_top[id] = top
+    }
+    return directory_ids[key]
+}
+function stack_entry(cwd, top,   key, id) {
+    key = i SUBSEP top SUBSEP cwd
+    if (!(key in stack_ids)) {
+        stack_ids[key] = id = ++stack_count
+        stack_path[id] = cwd
+        stack_parent[id] = top
+        stack_created[id] = i
+    }
+    return stack_ids[key]
+}
+function join_directories(left, right,   count, states, j, id, seen, total, result) {
+    if (left == right || right == "") return left
+    if (left == "") return right
+    count = split(left " " right, states, " ")
+    for (j = 1; j <= count; j++) {
+        id = states[j]
+        if (id in seen) continue
+        if (++total > 8) return directory_state(UNK, -1)
+        seen[id] = 1
+        result = result (result == "" ? "" : " ") id
+    }
+    return result
+}
+function replace_write_directory(path, relative, poison,   count, states, j, id, cwd, top, result) {
+    count = split(cur_dirs, states, " ")
+    for (j = 1; j <= count; j++) {
+        id = states[j]
+        cwd = directory_path[id]
+        top = poison ? -1 : directory_top[id]
+        if (!relative && path != "") cwd = path
+        else if (cwd != "" && cwd != UNK) cwd = cwd "/" path
+        result = join_directories(result, directory_state(cwd, top))
+    }
+    cur_dirs = result
+}
 function save_write_directory(entry) {
-    entry_cwd[entry] = curcwd
-    entry_top[entry] = pd_top
-    entry_poisoned[entry] = pd_poisoned
+    entry_cwd[entry] = cur_dirs
 }
 function restore_write_directory(entry) {
-    curcwd = entry_cwd[entry]
-    pd_top = entry_top[entry]
-    pd_poisoned = entry_poisoned[entry]
+    cur_dirs = entry_cwd[entry]
 }
 function restore_write_state(entry) {
     restore_write_directory(entry)
@@ -13997,10 +14051,9 @@ function restore_write_options(entry) {
     write_allexport = entry_allexport[entry]
 }
 function merge_write_directory(entry) {
-    if (curcwd != entry_cwd[entry]) curcwd = UNK
-    if (pd_top != entry_top[entry] || pd_poisoned != entry_poisoned[entry]) pd_poisoned = 1
+    cur_dirs = join_directories(cur_dirs, entry_cwd[entry])
 }
-# Preserve the state on which the child and parent paths agree.
+# Preserve the directories and options each child or parent path can reach.
 # Options use -1 for unknown, 0 for off and 1 for on.
 function merge_write_state(entry) {
     merge_write_directory(entry)
@@ -14154,16 +14207,10 @@ function wrapped_verb_index(words, wrapper, count,   arg, word, endopts) {
     }
     return count + 1
 }
-# A stack change in one branch may be skipped by another. Retain only
-# directory and stack facts shared by the paths across elif/else/fi/done.
+# A stack change in one branch may be skipped by another.
 function join_control_stack(depth,   entry) {
     entry = control_entry[depth]
-    if (curcwd != entry_cwd[entry]) control_cwd_diff[depth] = 1
-    if (pd_top != entry_top[entry] || pd_poisoned != entry_poisoned[entry]) control_stack_diff[depth] = 1
-    if (stack_change != entry_stack_change[entry]) {
-        if (control_cwd_diff[depth]) curcwd = UNK
-        if (control_stack_diff[depth]) pd_poisoned = 1
-    }
+    if (stack_change != entry_stack_change[entry]) merge_write_directory(entry)
 }
 # Each clause starts a fresh list. Return the number of bytes before its
 # simple command so all command readers skip exactly the same shell syntax.
@@ -14185,7 +14232,6 @@ function track_write_control(text,   word, size) {
         if (word ~ /^(if|while|until|for|select)$/) {
             control_closer[++control_depth] = word == "if" ? "fi" : "done"
             control_entry[control_depth] = i
-            control_cwd_diff[control_depth] = control_stack_diff[control_depth] = 0
         } else if (control_depth && (word == "else" || word == "elif")) join_control_stack(control_depth)
         if (word == "!") write_negated = 1
         else if (word !~ /^time/) {
@@ -14300,7 +14346,7 @@ function read_write_set_options(words, count, first,   k, word, enable, option) 
 function record_write_command(word, text,   verb, changed, value, scope, conditional, words, count, arg, binding, k, known, moves, posix, allexport, limit) {
     if (text == "") {
         verb = cmdword_static(word)
-        if (verb !~ /^(pushd|popd|shopt|set|unset|readonly|declare|typeset|eval|source|\.|builtin|command)$/ &&
+        if (verb !~ /^(pushd|popd|:|true|false|exit|shopt|set|unset|readonly|declare|typeset|eval|source|\.|builtin|command)$/ &&
             word !~ /[<>]/ && !write_function_binding(verb)) return ""
         text = substr(wseg, write_command_offset)
     }
@@ -14317,7 +14363,7 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
     if (!binding && (verb == "builtin" || verb == "command")) {
         arg = wrapped_verb_index(words, verb, count)
         if (!arg) {
-            pend_unknown = pd_poisoned = 1
+            pend_unknown = pend_stack_unknown = 1
             cwd_change = stack_change = i
             return ""
         }
@@ -14349,11 +14395,18 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
         # A plain cd leaves saved entries alone. A stack builtin or an
         # unresolved directory-changing call can also alter those entries.
         if (function_changes_stack[binding] || (!known && moves)) {
-            pd_poisoned = 1
+            pend_stack_unknown = 1
             stack_change = i
         }
         return ""
     }
+    if (verb ~ /^(:|true|false)$/ && !binding_uncertain && arg == 2 && count == 1 &&
+        !write_options_redirected && !write_command_prefixed && !glued)
+        stack_literal_status[k] = (verb == "false") != write_negated ? -1 : 1
+    if (verb == "exit" && arg == 2 && stack_change && !binding_uncertain && !control_depth && !write_case_list[i] &&
+        !write_options_redirected && !write_command_prefixed && !glued &&
+        (arg > count || (arg == count && cmdword_static(words[arg]) ~ /^[+-]?[0-9]+$/)))
+        stack_exit[k] = 1
     if (verb == "pushd" || verb == "popd") {
         if ((control_condition[control_depth] && !stack_condition_succeeds(k)) || write_case_body[i] > segment_start + stripped + 1) {
             conditional_stack_end = k
@@ -14364,16 +14417,14 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
         else pd_form = pushd_form(words, arg, count)
         if (pd_form != "other" && k == i && !write_command_prefixed && text !~ /[(){}]/ &&
             (!write_options_redirected || cmdword_static(text) != "")) stack_inputs_preserved[i] = 1
-        if (scan_stack_fallback) {
-            stack_scope[k] = write_list_scope(sw_depth, write_case_list[i])
-            stack_entry[k] = glued ? glued : i
-            # Bash can report a failed PWD update after chdir has succeeded.
-            stack_late_failure[k] = pd_form == "other" || write_scope_opaque(cur_chain) ||
-                scoped_attribute("PWD", cur_chain, scoped_readonly, 1) ||
-                scoped_attribute("OLDPWD", cur_chain, scoped_readonly, 1)
-            stack_swap[k] = pd_form == "swap" && pd_top
-            stack_negated[k] = write_negated
-        }
+        pd_end = k
+        stack_scope[k] = write_list_scope(sw_depth, write_case_list[i])
+        stack_condition[k] = control_condition[control_depth] && stack_condition_succeeds(k)
+        # Bash can report a failed PWD update after chdir has succeeded.
+        stack_late_failure[k] = pd_form == "other" || write_scope_opaque(cur_chain) ||
+            scoped_attribute("PWD", cur_chain, scoped_readonly, 1) ||
+            scoped_attribute("OLDPWD", cur_chain, scoped_readonly, 1)
+        stack_negated[k] = write_negated
         return verb
     }
     if (verb == "eval" || verb == "source" || verb == ".") {
@@ -14448,64 +14499,64 @@ function write_group_closers(s,   count, words, k, word, balance, before) {
         if (sw_pending > before) redir_after[count - k] = entry_cwd[group_start[sw_depth - sw_pending + 1]]
     }
 }
-# AND and OR have equal precedence in Bash. A run of && skips its tail
-# on any failure; a run of || skips its tail on any success. Keep the
-# directory shared by the skipped paths until the operator changes or the
-# list ends. Only apply these joins to lists with a stack change and a ||.
-function finish_stack_list(scope, background) {
-    if (!background && stack_skip_op[scope] && stack_or[scope] &&
-        stack_change != entry_stack_change[list_start[scope]])
-        merge_write_directory("skipped" SUBSEP scope)
-    delete stack_skip_op[scope]
-    delete stack_or[scope]
+# For an AND/OR list, only one status continues to its next operand.
+# Keep the other status until a separator or a change in operator lets
+# those paths run again. Apply these joins to lists that change the stack.
+function finish_stack_list(scope) {
+    if (stack_list_active[scope]) cur_dirs = join_directories(cur_dirs, stack_skipped[scope])
+    delete stack_list_active[scope]
+    delete stack_skipped[scope]
 }
-function stack_list_boundary(k, scope, entry, op, prev,   direct, on_success, run, skip, saved, prior, active) {
+function stack_list_boundary(k, scope, op, prev, stage_in_parent,   success, failure, direct, skipped, run, stop) {
     if (op == "|") return
-    if (op != "&&" && op != "||") {
-        finish_stack_list(scope, op == "&")
+    if (op == "&") {
+        list_success[scope] = list_failure[scope] = cur_dirs
+        delete stack_list_active[scope]
+        delete stack_skipped[scope]
         return
     }
-    save_write_directory("success")
-    direct = stack_scope[k] == scope && prev != "|"
+    direct = stage_in_parent && stack_scope[k] == scope
+    success = failure = cur_dirs
     if (direct) {
-        # A redirect or chdir error leaves the incoming cwd. A swap may
-        # already have reordered the stack when chdir fails.
-        restore_write_directory(stack_entry[k])
-        if (stack_swap[k]) pd_poisoned = 1
-        if (stack_late_failure[k]) merge_write_directory("success")
+        success = stack_success[k]
+        failure = stack_failure[k]
+        if (prev == "|") failure = join_directories(failure, success)
+    } else if (stage_in_parent && prev != "|") {
+        if (stack_literal_status[k] > 0) failure = ""
+        if (stack_literal_status[k] < 0) success = ""
+    }
+    if (stack_change != entry_stack_change[list_start[scope]]) stack_list_active[scope] = 1
+    skipped = stack_skipped[scope]
+    # The status carried by a skipped operand comes from the operator to
+    # its left, even when the operator to its right differs.
+    if (prev == "&&") failure = join_directories(failure, skipped)
+    else if (prev == "||") success = join_directories(success, skipped)
+    if (op == "&&" || op == "||") {
+        run = op == "&&" ? success : failure
+        stop = op == "&&" ? failure : success
+        stack_skipped[scope] = stop
+        if (stack_list_active[scope]) cur_dirs = run
     } else {
-        # A failed earlier operand (including a pipeline or compound
-        # command) can also bring control to this fallback.
-        merge_write_directory(entry)
+        if (stack_list_active[scope])
+            cur_dirs = direct && stack_condition[k] ? success : join_directories(success, failure)
+        if (gsegs[k] !~ /^[ \t]*$/) {
+            list_success[scope] = success
+            list_failure[scope] = failure
+        }
+        delete stack_list_active[scope]
+        delete stack_skipped[scope]
     }
-    save_write_directory("failure")
-    on_success = op == "&&"
-    if (direct && stack_negated[k]) on_success = !on_success
-    run = on_success ? "success" : "failure"
-    skip = on_success ? "failure" : "success"
-
-    # A stack builtin on the RHS of an unrelated OR is still handled by
-    # the ordinary tracker. Only a stack change on the LHS opens a fallback.
-    if (op == "||" && stack_change != entry_stack_change[list_start[scope]]) stack_or[scope] = 1
-    active = stack_or[scope]
-    saved = "skipped" SUBSEP scope
-    prior = stack_skip_op[scope]
-    if (active && prior && prior != op) {
-        restore_write_directory(run)
-        merge_write_directory(saved)
-        save_write_directory(run)
-    }
-    restore_write_directory(skip)
-    if (prior == op) merge_write_directory(saved)
-    save_write_directory(saved)
-    stack_skip_op[scope] = op
-    restore_write_directory(active ? run : "success")
 }
 # Finish the previous segment here so early continues in the write scan
 # cannot skip a boundary. Close groups before consuming the separator that
 # follows them in the enclosing list.
-function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, definition) {
-    if (k == conditional_stack_end) merge_write_directory(conditional_stack_entry)
+function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, definition, stage_in_parent, brace_status, success, failure) {
+    if (k == conditional_stack_end) {
+        merge_write_directory(conditional_stack_entry)
+        stack_success[k] = join_directories(stack_success[k], entry_cwd[conditional_stack_entry])
+        stack_failure[k] = join_directories(stack_failure[k], entry_cwd[conditional_stack_entry])
+    }
+    if (stack_exit[k] && qsplit_op[k] != "|" && qsplit_op[k] != "&") cur_dirs = ""
     while (sw_pending > 0) {
         entry = group_start[sw_depth]
         fn = group_function[sw_depth]
@@ -14515,16 +14566,32 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
             function_changes_stack[definition] = !function_subshell[definition] &&
                 stack_change != entry_stack_change[entry]
             function_moves_directory[definition] = !function_subshell[definition] &&
-                (cwd_change != entry_cwd_change[entry] || curcwd != entry_cwd[entry])
+                (cwd_change != entry_cwd_change[entry] || cur_dirs != entry_cwd[entry])
         }
         scope = write_list_scope(sw_depth, 0)
         join_write_options(scope)
-        if (scan_stack_fallback) finish_stack_list(scope)
+        if (stack_scope[k] == scope)
+            stack_list_boundary(k, scope, ";", previous_op[scope], 1)
+        finish_stack_list(scope)
+        # A plain brace group returns the status of its final list. A
+        # trailing redirect or more shell syntax leaves that status open.
+        brace_status = group_kind[sw_depth] == "{" && fn == "" &&
+            (scope in list_success) && stack_change != entry_stack_change[entry] &&
+            gsegs[k] ~ /^[ \t]*}[ \t]*$/
+        if (brace_status) {
+            success = list_success[scope]
+            failure = list_failure[scope]
+        }
         if (group_kind[sw_depth] == "(" || fn != "") restore_write_state(entry)
         if (fn != "" && (!write_function_binding(fn) || !binding_locked))
             record_function_binding("define", fn, definition)
         sw_depth--
         sw_pending--
+        if (brace_status) {
+            stack_scope[k] = write_list_scope(sw_depth, write_case_list[k])
+            stack_success[k] = success
+            stack_failure[k] = failure
+        }
     }
     # A split inside a quoted word, substitution or expression exposes text
     # for scanning without ending the enclosing command or list.
@@ -14560,12 +14627,13 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
     delete pending_posix[scope]
     delete pending_allexport[scope]
     if (op ~ /^(;|&|\n|\|\|)$/) join_write_options(scope)
+    stage_in_parent = !pipeline_stage_is_child(op, prev == "|", options_at_entry)
     if (op == "&") restore_write_state(list_start[scope])
-    else if (pipeline_stage_is_child(op, prev == "|", options_at_entry)) {
+    else if (!stage_in_parent) {
         if (op != "|" && options_at_entry < 0) merge_write_state(entry)
         else restore_write_state(entry)
     }
-    if (scan_stack_fallback) stack_list_boundary(k, scope, entry, op, prev)
+    stack_list_boundary(k, scope, op, prev, stage_in_parent)
     command_start[scope] = k + 1
     if (op ~ /^(;|&|\n)$/) list_start[scope] = k + 1
     previous_op[scope] = op
@@ -14624,6 +14692,20 @@ function rw_target(j, rw,   op) {
 # file), so each test takes the same alternative. It can only ADD a target --
 # those tokens matched nothing before -- so no pre-existing verdict flips
 # from deny to allow.
+# Keep all candidate directories on one record so the shell target limit
+# counts the write once. The consumer checks it from every candidate.
+function emit_write_target(dirs, target,   states, count, j, cwd, seen, record) {
+    count = split(dirs, states, " ")
+    for (j = 1; j <= count; j++) {
+        cwd = directory_path[states[j]]
+        if (cwd in seen) continue
+        seen[cwd] = 1
+        if (cwd == UNK || index(cwd, DIRSEP)) { record = UNK; break }
+        record = record (record == "" ? "" : DIRSEP) cwd
+        if (target ~ /^\//) break
+    }
+    if (count) print record SEP target
+}
 function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
     for (j = 1; j <= m; j++) {
         if (sw_pending && ((m - j + 1) in redir_after)) cwd = redir_after[m - j + 1]
@@ -14634,14 +14716,14 @@ function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
         rw = rw_redir(mt)
         if (rw) {
             op = rw_target(j, rw)
-            if (op != "") print cwd SEP resolve_var_q(op)
+            if (op != "") emit_write_target(cwd, resolve_var_q(op))
             continue
         }
         if (mt ~ /^([0-9]*|&)>>?$/) {
             # Bare operator token. Dup-to-fd (`> &1`) is recognized by
             # the NEXT token starting with `&` and excluded.
             if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
-                print cwd SEP resolve_var_q(toks[j+1])
+                emit_write_target(cwd, resolve_var_q(toks[j+1]))
             }
             continue
         }
@@ -14654,7 +14736,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
                 op = toks[k]
                 closed = (op ~ /\)$/)
                 sub(/\)+$/, "", op)
-                if (op != "" && op !~ /^-/) print cwd SEP resolve_var_q(op)
+                if (op != "" && op !~ /^-/) emit_write_target(cwd, resolve_var_q(op))
                 if (closed) break
             }
             continue
@@ -14664,7 +14746,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
             # process substitution, not an attached target (#13814).
             op = toks[j]
             sub(/^([0-9]*|&)>>?/, "", op)
-            if (op != "") print cwd SEP resolve_var_q(op)
+            if (op != "") emit_write_target(cwd, resolve_var_q(op))
         }
     }
 }
@@ -15643,7 +15725,7 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
                 if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
                 continue
             }
-            print curcwd SEP resolve_var_q(toks[j])
+            emit_write_target(cur_dirs, resolve_var_q(toks[j]))
         }
     } else if (verb == "sed") {
         has_i = 0
@@ -15737,7 +15819,7 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
         # suffix token (sed_skip == 2 -> 1) is left to skip.
         if (have_script) sed_skip = (sed_skip == 2) ? 1 : 0
         if (has_i && nf > sed_skip) {
-            for (j = sed_skip + 1; j <= nf; j++) print curcwd SEP resolve_var_q(nfargs[j])
+            for (j = sed_skip + 1; j <= nf; j++) emit_write_target(cur_dirs, resolve_var_q(nfargs[j]))
         }
     } else if (verb == "cp" || verb == "mv") {
         nf = 0
@@ -15814,7 +15896,7 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
             nf++
             nfargs[nf] = toks[j]
         }
-        if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
+        if (nf >= 2) emit_write_target(cur_dirs, resolve_var_q(nfargs[nf]))
     } else if (verb == "mkdir") {
         # `mkdir` (with or without `-p`, and other common flags such
         # as `-m`) is a write idiom -- it creates a directory -- but
@@ -15860,7 +15942,7 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
                 }
                 continue
             }
-            print curcwd SEP resolve_var_q(toks[j])
+            emit_write_target(cur_dirs, resolve_var_q(toks[j]))
         }
     } else return 0
     return 1
@@ -15914,33 +15996,77 @@ function popd_form(words, arg, count,   value, nocd, endopts) {
     }
     return nocd ? "nocd" : "cd"
 }
-# Check intervening shell effects only when using a saved stack entry or
-# scalar for a new pushd proof. The scoped resolver already accounts for
-# literal assignments. External programs run in a child. Cache the last
-# segment with unmodeled effects so each lookup need only scan new input.
-function stack_input_barrier(   j, text, width, word, literal, verb) {
+# A static printf format containing only output conversions cannot
+# perform a %n assignment. %% consumes both percent signs.
+function printf_output_format(format,   percent) {
+    while (percent = index(format, "%")) {
+        format = substr(format, percent + 1)
+        if (!match(format, /^(%|[-+ #0\047]*([0-9]+|\*)?(\.([0-9]*|\*))?[diouxXfeEgGaAcspbqQ])/)) return 0
+        format = substr(format, RLENGTH + 1)
+    }
+    return 1
+}
+# Unmodeled shell effects invalidate proofs based on earlier input. Cache
+# the most recent effect of each kind so each lookup scans only new input.
+function stack_input_barrier(kind,   j, text, width, word, literal, verb, count, words, arg, target, format, syntax) {
     while (stack_input_checked < i - 1) {
         j = ++stack_input_checked
         if (stack_inputs_preserved[j]) continue
-        text = segs[j]
+        text = wsegs[j]
         sub(/^[ \t]+/, "", text)
         while ((width = match_assignword(text, 1)) > 0) {
-            word = substr(text, 1, width)
+            word = unmask_ws(substr(text, 1, width))
             sub(/[ \t]+$/, "", word)
             literal = literal_assignment_word(word)
             if (literal == "" || literal ~ /^(IFS|DIRSTACK)=/) break
             text = substr(text, width + 1)
         }
         if (text == "") continue
-        verb = text
-        sub(/[ \t].*/, "", verb)
-        if (!entry_functions[j] && text !~ /[<>();&]/ && cmdword_static(text) != "" &&
-            ((command_preserves_options(verb) && verb !~ /^(printf|pushd|popd)$/) ||
-             text ~ /^dirs([ \t]+-[lpv]+)*[ \t]*$/ || (!index(text, "%") && text ~ /^printf[ \t]+[[:alnum:]_]/)))
-            continue
-        stack_last_effect = j
+        count = split(text, words, /[ \t]+/)
+        for (arg = 1; arg <= count; arg++) words[arg] = unmask_ws(words[arg])
+        verb = cmdword_static(words[1])
+        arg = 1
+        if (verb == "command" || verb == "builtin") {
+            arg = wrapped_verb_index(words, verb, count)
+            verb = arg && arg <= count ? cmdword_static(words[arg]) : ""
+        }
+        # Use syntax outside quotes when classifying a printf format.
+        syntax = verb == "printf" ? cwd_boundary_text(text) : gsegs[j]
+        if (!entry_functions[j] && syntax != "\n" && syntax !~ /[<>();&]/ &&
+            cmdword_static(unmask_ws(text)) != "") {
+            if (verb == "printf") {
+                target = ""
+                format = cmdword_static(words[++arg])
+                if (format ~ /^-v/) {
+                    target = format == "-v" ? cmdword_static(words[++arg]) : substr(format, 3)
+                    format = cmdword_static(words[++arg])
+                }
+                if (format == "--") format = cmdword_static(words[++arg])
+                if (printf_output_format(format) && (target == "" ||
+                    (target ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && !scoped_attribute(target, cur_chain, scoped_transform, 1)))) {
+                    if (target == "") continue
+                    stack_variable_effect[target] = j
+                    if (target == "DIRSTACK") stack_top_effect = stack_indirect_effect = j
+                    continue
+                }
+            } else if ((command_preserves_options(verb) && verb !~ /^(pushd|popd)$/) ||
+                text ~ /^dirs([ \t]+-[lpv]+)*[ \t]*$/) continue
+            # The scoped resolver records declaration or unset operands.
+            if (verb ~ /^(set|shopt|export|readonly|unset|declare|typeset)$/ &&
+                unmask_ws(text) !~ /(^|[^A-Za-z0-9_])(cdable_vars|DIRSTACK)([^A-Za-z0-9_]|$)/) {
+                stack_scalar_effect = j
+                continue
+            }
+        }
+        if (verb == "printf") stack_indirect_effect = j
+        if (verb == "shopt") stack_maybe_cdable = 1
+        stack_scalar_effect = stack_top_effect = stack_cdpath_effect = j
     }
-    return stack_last_effect
+    if (kind == "swap") return stack_top_effect
+    if (kind == "popd") return stack_indirect_effect
+    if (kind == "CDPATH" && stack_cdpath_effect > stack_variable_effect[kind]) return stack_cdpath_effect
+    if (kind == "CDPATH") return stack_variable_effect[kind]
+    return stack_scalar_effect > stack_variable_effect[kind] ? stack_scalar_effect : stack_variable_effect[kind]
 }
 # A quoted scalar supplies one argument. For a bare scalar also require
 # ordinary field splitting and a value with no separators or glob characters.
@@ -15954,7 +16080,7 @@ function pushd_scalar(word,   raw, quoted, name, value, key, barrier) {
     gsub(/[{}]/, "", name)
     if (shell_owned_variable(name)) return ""
     key = scoped_binding_key(write_var_key(name), cur_chain)
-    barrier = stack_input_barrier()
+    barrier = stack_input_barrier(name)
     if (!(key in scoped_assignment_at) || scoped_assignment_at[key] <= barrier) return ""
     value = resolve_var(raw)
     if (value == "" || value ~ /[][\047"$\\\140*?[:cntrl:]]/ || substr(value, 1, 1) == "~") return ""
@@ -15982,6 +16108,98 @@ function pushd_form(words, arg, count,   word, value, nocd, endopts, path) {
         (!endopts && value ~ /^[-+]/)) return "other"
     pd_arg = path
     return "cd"
+}
+# Use the scoped value or a static assignment attached to pushd. A dynamic
+# search path is different from the empty path, which searches only cwd.
+function pushd_search_path(   first, count, words, j, word, literal, key, value) {
+    if (write_scope_opaque(cur_chain) || _ov_depth || enclosing_function[sw_depth]) return UNK
+    key = scoped_binding_key("CDPATH", cur_chain)
+    value = key == "" ? ENVIRON["CDPATH"] : write_value("CDPATH", cur_chain, UNK)
+    if (stack_input_barrier("CDPATH") > scoped_assignment_at[key]) value = UNK
+    first = glued ? glued : i
+    count = write_option_words(write_rejoin_redirects(write_assignment_text[first], first), words)
+    for (j = 1; j <= count && words[j] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/; j++) {
+        word = words[j]
+        if (word ~ /^CDPATH\+=/) value = UNK
+        if (word ~ /^CDPATH=/) {
+            literal = literal_assignment_word(word)
+            if (literal == "" || scoped_attribute("CDPATH", cur_chain, scoped_readonly, 1) ||
+                scoped_attribute("CDPATH", cur_chain, scoped_transform, 1)) return UNK
+            value = substr(literal, 8)
+        }
+    }
+    if (value == AMBIG || value ~ /[\047"\140$\\[:cntrl:]]/ || value ~ /(^|:)~/) return UNK
+    return value
+}
+function stack_destination(cwd, path,   value) {
+    if (path == UNK) return UNK
+    value = strip_cd_quoting(path)
+    if (value ~ /^\//) return path
+    return cwd == "" || cwd == UNK ? UNK : cwd "/" path
+}
+# CDPATH entries are searched in order. Any candidate can disappear or
+# appear between inspection and execution, including the final local
+# fallback. Keep their names without probing or running the command.
+function pushd_destinations(cwd, path, search, top,   entries, count, j, base, candidate, result) {
+    if (search == UNK) return directory_state(UNK, top)
+    count = split(search, entries, ":")
+    if (count > 8) return directory_state(UNK, top)
+    for (j = 1; j <= count; j++) {
+        base = entries[j]
+        if (base ~ /[\047\\[:cntrl:]]/) return directory_state(UNK, top)
+        candidate = base == "" || base == "." ? path : SQ base SQ "/" path
+        result = join_directories(result, directory_state(stack_destination(cwd, candidate), top))
+    }
+    return join_directories(result, directory_state(stack_destination(cwd, path), top))
+}
+# Run the stack transition for each incoming cwd/stack pair. A redirect
+# or normal chdir failure leaves that pair live. A failed swap can have
+# reordered the stack, and a failed PWD update can follow a real chdir.
+function track_stack_directory(verb, form, last,   input, count, states, j, id, cwd, top, target, next_top, success, failure, search, name, barrier, result) {
+    input = cur_dirs
+    count = split(input, states, " ")
+    if (verb == "pushd" && form == "cd") {
+        name = strip_cd_quoting(pd_arg)
+        if (name !~ /^(\/|\.\.?($|\/))/) {
+            search = pushd_search_path()
+            if (index(":" ENVIRON["BASHOPTS"] ":", ":cdable_vars:") || stack_maybe_cdable)
+                search = UNK
+        }
+    }
+    if (form == "swap" || verb == "popd") barrier = stack_input_barrier(form == "swap" ? "swap" : "popd")
+    for (j = 1; j <= count; j++) {
+        id = states[j]
+        cwd = directory_path[id]
+        top = directory_top[id]
+        failure = join_directories(failure, id)
+        if (form == "other") {
+            result = directory_state(UNK, -1)
+        } else if (form == "nocd") {
+            if (verb == "popd" && !top) continue
+            next_top = verb == "pushd" ? -1 : (top > 0 ? stack_parent[top] : top)
+            result = directory_state(cwd, next_top)
+        } else if (form == "swap" || verb == "popd") {
+            if (!top) continue
+            if (top < 0 || stack_created[top] < barrier) {
+                result = directory_state(UNK, -1)
+            } else {
+                target = stack_path[top]
+                next_top = stack_parent[top]
+                if (form == "swap") {
+                    next_top = stack_entry(cwd, next_top)
+                    failure = join_directories(failure, directory_state(cwd, -1))
+                }
+                result = directory_state(target, next_top)
+            }
+        } else {
+            result = pushd_destinations(cwd, pd_arg, search, stack_entry(cwd, top))
+        }
+        success = join_directories(success, result)
+    }
+    if (stack_late_failure[last]) failure = join_directories(success, failure)
+    stack_success[last] = stack_negated[last] ? failure : success
+    stack_failure[last] = stack_negated[last] ? success : failure
+    cur_dirs = join_directories(success, failure)
 }
 # sw_is_intro(w) -- a word after which bash expects a command, so that a `(`
 # directly after it opens a subshell (#17077). `{` and `!` count only as whole
@@ -16108,7 +16326,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
 }
     BEGIN {
         SEP = sprintf("%c", 31)
-        curcwd = startcwd
+        DIRSEP = sprintf("%c", 30)
+        UNK = unknown_cwd()
+        cur_dirs = directory_state(startcwd, 0)
         cur_chain = ","                             # #16923 top-level scope
         split("BASH_ENV BASHOPTS SHELLOPTS POSIXLY_CORRECT", startup_names, " ")
         for (k in startup_names) {
@@ -16124,7 +16344,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 }
             }
         }
-        control_depth = 0; sw_depth = 0; sw_pending = 0; pd_top = 0
+        control_depth = 0; sw_depth = 0; sw_pending = 0
         group_start[0] = 1
         shell_words = ENVIRON["WRITE_SHELL_WORDS"]
         if (shell_words != "") shell_words = "\n" shell_words "\n"
@@ -16133,8 +16353,6 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         write_posix = initial_posix + 0
         write_allexport = initial_allexport + 0
         cmd_seen = 0                                 # #16942 command word read in the cut command
-        pd_poisoned = 0; pd_form = ""                # #16955 counted popd / its shape
-        UNK = unknown_cwd(); pend_unknown = 0        # repo#600 unknown-cwd sentinel
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
     # preserving embedded newlines (mirrors the #3898 multi-line
@@ -16181,7 +16399,6 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         # python[0-9.]*/perl/ruby/node/nodejs from the "leave visible"
         # bucket, per the header comment on is_interpreter_opener().
         buf = mask_heredoc_bodies_selective(buf, 1, "", 1)
-        scan_stack_fallback = index(buf, "||")
         $0 = cwd_qsplit(buf, contseg, testseg, 1)   # quote-aware segmentation (#3755)
         if (_HD_SPAN_N) {
             # Use the physical line where each segment starts. Operators
@@ -16246,7 +16463,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
 
             # Apply the prior command boundary before switching interpreters.
             # A shell group can still restore its entry directory afterwards.
-            if (pend_unknown) { curcwd = UNK; pend_unknown = 0 }
+            if (pend_unknown || pend_stack_unknown) {
+                replace_write_directory(pend_unknown ? UNK : "", 0, pend_stack_unknown)
+                pend_unknown = pend_stack_unknown = 0
+            }
             if (i > 1) write_boundary(i - 1)
             heredoc_delimiter = (i in _asg_hd_delimiter)
             while (_ov_depth && i >= _ov_end[_ov_depth]) {
@@ -16337,7 +16557,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 m = split(substr(wsegs[i], _swp + 1, _swo - 1), toks, /[ \t]+/)
                 for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
                 mm = split(substr(gsegs[i], _swp + 1, _swo - 1), mtoks, /[ \t]+/)
-                emit_redirs(curcwd)
+                emit_redirs(cur_dirs)
                 seg = substr(seg, _swo)
             }
             if (!testseg[i] && sw_depth > 0 && seg ~ /[)}]/) {
@@ -16375,7 +16595,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # same-line then/else or case pattern may precede the assignment.
             assign_start = origlen - length(seg) + 1
             control_prefixed = simple_start > assign_start
-            assign_text = substr(wsegs[i], control_prefixed ? simple_start : assign_start)
+            assign_text = write_assignment_text[i] = substr(wsegs[i], control_prefixed ? simple_start : assign_start)
             declaration = ""
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
                 declaration = substr(wsegs[i], origlen - length(seg) + 1)
@@ -16448,7 +16668,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # while it still has one entry per segment boundary; otherwise
             # nothing is glued, as before (#16942).
             glued = redir_entry[i - 1]
-            redirect_cwd = glued ? entry_cwd[glued] : curcwd
+            redirect_cwd = glued ? entry_cwd[glued] : cur_dirs
             cwi = cmd_word_index(glued)
             m = split(wseg, toks, /[ \t]+/)
             if (m < 1) continue
@@ -16468,78 +16688,17 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             stack_builtin = ""
             if (!contseg[i] && !testseg[i] && !sudo_stripped && (command_word != "" || declaration != ""))
                 stack_builtin = record_write_command(command_word, declaration)
-            # Record possible mutations even if a pop sees an empty stack
-            # at definition time. The caller supplies the stack at runtime.
-            if (stack_builtin != "") stack_change = i
-            # `popd` undoes the most recent `pushd` of THIS command (#12082) --
-            # a pop without a stack index does. The operands decide whether
-            # bash changes directory at all (popd_form(), #16955): this arm
-            # used to restore the saved cwd for every popd, so after
-            # `pushd d >/dev/null; popd -n` -- which drops a stack entry and
-            # stays in d -- a relative write was judged against the directory
-            # pushd saved while it landed in d. The word is read at cwi, not
-            # at toks[1]: it may stand behind a redirection or an assignment
-            # (cmd_word_index() above, #16942).
-            if (stack_builtin == "popd") {
+            if (stack_builtin != "") {
                 emit_redirs(redirect_cwd)
+                stack_change = i
                 if (pd_form != "nocd") cwd_change = i
-                if (pd_form == "nocd") {
-                    # `popd -n` never changes directory, so the cwd tracked
-                    # (or re-established by an absolute cd) stays valid even
-                    # when the stack is no longer trusted.
-                    if (!pd_poisoned && pd_top) pd_top = pd_prev[pd_top]
-                } else if (pd_form == "other") {
-                    # A counted popd may have removed ANY stack entry, so the
-                    # tracked stack is as unknown as the cwd: a later bare
-                    # popd of this command can return anywhere. The cwd is
-                    # unknown from the next segment on, and the stack is not
-                    # trusted again for the rest of the command.
-                    pd_poisoned = 1
-                    pend_unknown = 1
-                } else if (pd_poisoned) {
-                    pend_unknown = 1
-                } else if (pd_top) {
-                    curcwd = entry_cwd[pd_top]
-                    pd_top = pd_prev[pd_top]
-                }
+                track_stack_directory(stack_builtin, pd_form, pd_end)
+                pend_unknown = 0
                 continue
             }
-            # COMMAND-WORD RECOGNITION (repo#600): the shared static recognizer
-            # replaces the old literal `toks[1] == "cd"` test. A statically
-            # provable spelling of cd (c\d, "c"d, c<APOS><APOS>d) is tracked
-            # exactly like the literal word, reading its argument from the
-            # token after it (cdtok, computed above). Stack builtins use
-            # the resolved command and operands from record_write_command().
-            # An unresolved command makes cwd unknown for later segments.
-            # Its redirections still open in the incoming directory.
-            if (stack_builtin == "pushd" && pd_form != "cd") {
-                emit_redirs(redirect_cwd)
-                if (pd_form == "swap" && pd_top && !pd_poisoned && pd_top >= stack_input_barrier()) {
-                    # Replace the top node, leaving its old value available
-                    # to any enclosing shell that restores an entry snapshot.
-                    cwd_change = i
-                    curcwd = entry_cwd[pd_top]
-                    pd_prev[i] = pd_prev[pd_top]
-                    pd_top = i
-                } else {
-                    pd_poisoned = 1
-                    if (pd_form != "nocd") {
-                        pend_unknown = 1
-                        cwd_change = i
-                    }
-                }
-                continue
-            }
-            if (cdk == "cd" || stack_builtin == "pushd") {
+            if (cdk == "cd") {
                 cwd_change = i
-                emit_redirs(redirect_cwd)   # this command redirections open in the incoming cwd (repo#600 review)
-                if (stack_builtin == "pushd") {
-                    # At most one push per segment. Immutable entries let a
-                    # parent recover its stack even if a child pops and pushes.
-                    pd_prev[i] = pd_top
-                    pd_top = i
-                    cdtok = pd_arg
-                }
+                emit_redirs(redirect_cwd)
                 if (cdtok != "" && cdtok != "-") {
                     # SAME-COMMAND VARIABLE RESOLUTION FOR THE cd ARGUMENT
                     # ITSELF (#7294, mirrors parse_force_ops'"'"' identical
@@ -16566,12 +16725,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     # cdresolved comes back byte-identical to cdunq, so this
                     # falls through to EXACTLY the pre-#7294 code path --
                     # same fail-closed behavior, unchanged.
-                    if (stack_builtin == "pushd") cdarg = pd_arg
-                    else {
-                        cdunq = strip_cd_quoting(cdtok)
-                        cdresolved = resolve_var(cdunq)
-                        cdarg = cdresolved != cdunq ? cdresolved : expand_cd_arg(cdtok, home)
-                    }
+                    cdunq = strip_cd_quoting(cdtok)
+                    cdresolved = resolve_var(cdunq)
+                    cdarg = cdresolved != cdunq ? cdresolved : expand_cd_arg(cdtok, home)
                     # Quote-aware absolute/relative CLASSIFICATION only
                     # (#4933, widened to a PARTIALLY quoted argument by
                     # #5363 -- see the strip_cd_quoting() header comment
@@ -16645,9 +16801,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     if (cdclass ~ /^\// || \
                         cdclass ~ /^\$\{[A-Za-z_][A-Za-z0-9_]*\}(\/.*)?$/ || \
                         cdclass ~ /^\$[A-Za-z_][A-Za-z0-9_]*(\/.*)?$/) {
-                        curcwd = cdarg
-                    } else if (curcwd != "" && curcwd != UNK) {
-                        curcwd = curcwd "/" cdarg
+                        replace_write_directory(cdarg)
+                    } else {
+                        replace_write_directory(cdarg, 1)
                     }
                 }
                 continue
@@ -17924,6 +18080,9 @@ if worktree_isolation_guard_enabled && \
     # Split from `| head -20` (#16331), same reason as RM_TARGETS above.
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?" WRITE_TARGETS
     WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | head -20)
+    if [[ "$WRITE_TARGETS" == *$'\036'* ]]; then
+        WRITE_TARGETS=$(expand_write_target_directories "$WRITE_TARGETS")
+    fi
     while IFS=$'\037' read -r _wcwd _wtarget; do
         [[ -z "$_wtarget" ]] && continue
 

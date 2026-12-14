@@ -3709,7 +3709,7 @@ allow	mkdir	mkdir -p /tmp/d </dev/null< ../../x		worktree	LOOM_WORKTREE_PATH={{W
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; popd -n; echo hi > evil-n.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16955	popd -n does not change directory	
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; popd -n; cp /tmp/a.sh rel-n.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16955	relative cp after popd -n	
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}		#16955	control: pushd main then write	
-allow	write-confinement	pushd "{{REPO}}" >/dev/null; popd; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}		#16955	control: bare popd restores worktree	
+allow	write-confinement	pushd "{{REPO}}" >/dev/null && popd && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}		#16955	control: bare popd restores worktree
 allow	write-confinement	pushd /tmp >/dev/null; popd -n; echo hi > f.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		#16955	popd -n stays in /tmp	
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; popd +1; echo hi > f		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16955	popd +N does not change directory	
 deny	heredoc	R=$(cat <<'EOF'{{NL}}cat > {{REPO}}/evil.sh{{NL}}EOF{{NL}}); eval "$R"		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16961	heredoc captured into var then eval'd	
@@ -3734,7 +3734,7 @@ deny	write-confinement	command pushd "{{REPO}}" >/dev/null; echo hi > evil.sh		w
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; printf "a{{NL}}popd{{NL}}b" >/dev/null; echo x > f.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16964	popd on quoted continuation line is data	
 allow	write-confinement	pushd /tmp >/dev/null; printf "a{{NL}}popd{{NL}}b" >/dev/null; echo x > f.txt		main-checkout		open-bug	#16964	false deny: data popd line does not return to main	
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; echo x > f.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		#16964	control: pushd main then write	
-allow	write-confinement	pushd /tmp >/dev/null; echo x > f.txt		main-checkout			#16964	control: pushd /tmp then write	
+allow	write-confinement	pushd /tmp >/dev/null && echo x > f.txt		main-checkout			#16964	control: pushd /tmp then write
 ask	force-scope	sudo git -C "{{REPO}}" reset --hard HEAD		worktree	LOOM_WORKTREE_PATH={{WT}}		#16970	control: sudo prefix asks	{"guards":{"forceScope":"protected"}}
 ask	force-scope	command git -C "{{REPO}}" reset --hard HEAD		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16970	command prefix before force op	{"guards":{"forceScope":"protected"}}
 ask	force-scope	command git -C "{{REPO}}" push --for{{}}ce origin HEAD		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16970	command prefix before force push	{"guards":{"forceScope":"protected"}}
@@ -3762,7 +3762,7 @@ deny	write-confinement	pushd "{{REPO}}" >/dev/null; popd 2> /nonexistent/dir/f; 
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; popd < /nonexistent/file; echo hi > f.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16979	failing stdin redirect on popd	
 deny	write-confinement	cd /tmp/x > /nonexistent/dir/f; echo hi > f.txt		main-checkout		open-bug	#16979	cd with failing redirect stays in main	
 deny	write-confinement	pushd /tmp/x > /nonexistent/dir/f; echo hi > f.txt		main-checkout		open-bug	#16979	pushd with failing redirect stays in main	
-allow	write-confinement	pushd "{{REPO}}" >/dev/null; popd >/dev/null; echo hi > f.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		#16979	control: popd to /dev/null restores worktree	
+allow	write-confinement	pushd "{{REPO}}" >/dev/null && popd >/dev/null && echo hi > f.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		#16979	control: popd to /dev/null restores worktree
 allow	write-confinement	cd /tmp/x; echo hi > f.txt		main-checkout			#16979	control: plain cd /tmp/x from main	
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; popd -n > /nonexistent/dir/f; echo hi > f.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16979	popd -n with failing redirect	
 deny	masking	gh pr comment 1 --body "$(cat <<'EOF'{{NL}}he said "hi{{NL}}EOF{{NL}})"{{NL}}echo "done #1" ; cp /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16981	quote in heredoc inside dq capture must not flip comment state	
@@ -3817,7 +3817,7 @@ deny	write-confinement	pushd "{{REPO}}" >/dev/null; printf '%s' "$(cat <<< "a{{N
 allow	write-confinement	pushd /tmp >/dev/null; echo "$(printf "a{{NL}}cd {{REPO}}{{NL}}b")" >/dev/null; echo x > f.txt		main-checkout		open-bug	#17000	cd data line in nested dq is not a cd; write lands in /tmp	
 allow	write-confinement	pushd /tmp >/dev/null; X="$(printf "a{{NL}}cd {{REPO}}{{NL}}b")"; echo x > f.txt		main-checkout		open-bug	#17000	cd data line in assignment capture is not a cd	
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; X=$(printf "a{{NL}}popd{{NL}}b"); echo x > f.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17000	control: unquoted substitution popd data line	
-allow	write-confinement	pushd /tmp >/dev/null; X="$(printf 'a{{NL}}cd {{REPO}}{{NL}}b')"; echo x > f.txt		main-checkout			#17000	control: single-quoted cd data line inside dq substitution	
+allow	write-confinement	pushd /tmp >/dev/null && X="$(printf 'a{{NL}}cd {{REPO}}{{NL}}b')" && echo x > f.txt		main-checkout			#17000	control: single-quoted cd data line inside dq substitution
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; popd | cat; echo x > f.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17003	popd in a pipeline element runs in a child	
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; popd >/dev/null & echo x > f.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17003	backgrounded popd runs in a child	
 deny	write-confinement	false && PWD=/tmp{{NL}}cat > "$PWD/../../evil.sh"		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17006	assignment in skipped && branch must not resolve $PWD	
@@ -3842,7 +3842,7 @@ allow	write-confinement	cd /tmp/x && echo hi > rel.txt		main-checkout			#17011	c
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; p${X}ushd /tmp/x >/dev/null; popd >/dev/null; echo hi > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17012	popd after unknown command word must not restore stale stack	
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; "${X}"pushd /tmp/x >/dev/null 2>&1; popd >/dev/null; echo hi > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17012	quoted-var-prefixed pushd then popd	
 deny	write-confinement	pushd "{{WT}}/src" >/dev/null; ${X}true; popd >/dev/null; echo hi > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	pending-verdict	#17012	harmless control; PR #17030 trades its allow for a fail-closed deny	
-allow	write-confinement	pushd "{{WT}}/src" >/dev/null; if true; then cd sub 2>/dev/null; fi; popd >/dev/null; echo hi > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		#17012	control: a cd never touches the stack, popd still restores	
+allow	write-confinement	pushd "{{WT}}/src" >/dev/null; if true; then cd sub 2>/dev/null; fi; popd >/dev/null && echo hi > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		#17012	control: a cd never touches the stack, popd still restores
 deny	write-confinement	pushd -- "{{REPO}}" >/dev/null && echo hi > probe.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17013	pushd -- DIR changes directory	
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; pushd /tmp >/dev/null; pushd -1 >/dev/null; echo hi > probe.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17013	pushd -1 rotation brings main back on top	
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; pushd /tmp >/dev/null; pushd +1 >/dev/null; echo hi > probe.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17013	pushd +1 rotation brings main back on top	
