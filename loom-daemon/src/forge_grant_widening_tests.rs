@@ -75,7 +75,7 @@ fn decide_workflow(base: &str, head: &str) -> Verdict {
         {"filename": ".github/workflows/ci.yml", "status": "modified", "patch": "@@\n+x\n"}
     ]));
     let (base, head) = (base.to_string(), head.to_string());
-    decide_files(&list, move |_| Ok(base.clone()), move |_| Ok(head.clone()))
+    decide_files(&list, move |_| Ok(base.clone()), move |_| Ok(head.clone()), no_recovery)
 }
 
 fn is_unreadable(v: &Verdict) -> bool {
@@ -260,6 +260,12 @@ fn no_read(_: &str) -> Result<String, String> {
     Err("unexpected read".into())
 }
 
+/// Nothing here needs its patch recovered: every file the line scan reads is inline, a
+/// structural file is compared at base and head, and a skipped file is not read.
+fn no_recovery(e: &FileEntry) -> Result<String, String> {
+    panic!("{}: no patch to recover", e.filename)
+}
+
 #[test]
 fn hook_refactor_with_no_grant_is_not_a_widening() {
     let list = entries(serde_json::json!([
@@ -270,7 +276,7 @@ fn hook_refactor_with_no_grant_is_not_a_widening() {
         {"filename": "docs/guide.md", "status": "modified", "patch": "@@\n+contents: write\n"},
         {"filename": "img/logo.png", "status": "added"}
     ]));
-    assert_eq!(decide_files(&list, no_read, no_read), Verdict::NoWidening);
+    assert_eq!(decide_files(&list, no_read, no_read, no_recovery), Verdict::NoWidening);
 }
 
 #[test]
@@ -281,11 +287,11 @@ fn workflow_files_are_compared_at_base_and_head() {
     let base = |_: &str| Ok(format!("permissions: {{contents: read}}\n{JOB}"));
     let head = |_: &str| Ok(format!("permissions: {{contents: write}}\n{JOB}"));
     assert_eq!(
-        decide_files(&list, base, head),
+        decide_files(&list, base, head, no_recovery),
         Verdict::Widening(vec![".github/workflows/ci.yml: token:contents: read -> write".into()])
     );
     // Narrowing.
-    assert_eq!(decide_files(&list, head, base), Verdict::NoWidening);
+    assert_eq!(decide_files(&list, head, base, no_recovery), Verdict::NoWidening);
 }
 
 #[test]
@@ -294,12 +300,12 @@ fn added_removed_and_renamed_workflows() {
         {"filename": ".github/workflows/new.yml", "status": "added", "patch": "@@\n+x\n"}
     ]));
     let head = |_: &str| Ok(JOB.to_string());
-    assert!(matches!(decide_files(&added, no_read, head), Verdict::Widening(_)));
+    assert!(matches!(decide_files(&added, no_read, head, no_recovery), Verdict::Widening(_)));
 
     let removed = entries(serde_json::json!([
         {"filename": ".github/workflows/old.yml", "status": "removed", "patch": "@@\n-x\n"}
     ]));
-    assert_eq!(decide_files(&removed, head, no_read), Verdict::NoWidening);
+    assert_eq!(decide_files(&removed, head, no_read, no_recovery), Verdict::NoWidening);
 
     // A rename reads the old path at the base: same grant, no widening.
     let renamed = entries(serde_json::json!([
@@ -310,7 +316,7 @@ fn added_removed_and_renamed_workflows() {
         assert_eq!(p, ".github/workflows/a.yml");
         Ok(JOB.to_string())
     };
-    assert_eq!(decide_files(&renamed, base, head), Verdict::NoWidening);
+    assert_eq!(decide_files(&renamed, base, head, no_recovery), Verdict::NoWidening);
 }
 
 #[test]
@@ -319,20 +325,30 @@ fn unreadable_evidence_defers_but_a_widening_still_wins() {
         {"filename": ".github/workflows/ci.yml", "status": "modified", "patch": "@@\n+x\n"}
     ]));
     let fail = |_: &str| Err("HTTP 502".to_string());
-    assert!(matches!(decide_files(&list, fail, fail), Verdict::Unreadable(_)));
+    assert!(matches!(decide_files(&list, fail, fail, no_recovery), Verdict::Unreadable(_)));
     let bad = |_: &str| Ok("jobs: [".to_string());
-    assert!(matches!(decide_files(&list, bad, bad), Verdict::Unreadable(_)));
+    assert!(matches!(decide_files(&list, bad, bad, no_recovery), Verdict::Unreadable(_)));
 
     let no_patch = entries(serde_json::json!([
         {"filename": "src/big.rs", "status": "modified"}
     ]));
-    assert!(matches!(decide_files(&no_patch, no_read, no_read), Verdict::Unreadable(_)));
+    let unavailable =
+        |e: &FileEntry| Err(format!("the complete diff B...H could not be read ({})", e.status));
+    assert_eq!(
+        decide_files(&no_patch, no_read, no_read, unavailable),
+        Verdict::Unreadable(
+            "src/big.rs: the complete diff B...H could not be read (modified)".into()
+        )
+    );
 
     let mixed = entries(serde_json::json!([
         {"filename": "src/big.rs", "status": "modified"},
         {"filename": "src/token.rs", "status": "modified", "patch": "@@\n+  \"contents\": \"write\",\n"}
     ]));
-    assert!(matches!(decide_files(&mixed, no_read, no_read), Verdict::Widening(_)));
+    assert!(matches!(
+        decide_files(&mixed, no_read, no_read, unavailable),
+        Verdict::Widening(_)
+    ));
 }
 
 #[test]
@@ -343,7 +359,212 @@ fn a_grant_moved_between_files_is_not_a_widening() {
         {"filename": "scripts/lib/b.sh", "status": "added",
          "patch": "@@\n+  perms='{\"contents\":\"write\"}'\n"}
     ]));
-    assert_eq!(decide_files(&list, no_read, no_read), Verdict::NoWidening);
+    assert_eq!(decide_files(&list, no_read, no_read, no_recovery), Verdict::NoWidening);
+}
+
+// ---- a patch the forge omitted is recovered from the complete diff (#17429)
+
+const HOOK: &str = "defaults/hooks/guard-destructive-generic.sh";
+
+#[test]
+fn an_omitted_patch_decides_like_the_same_patch_inline() {
+    // The forge's entry for the consumer resync (sg13g2-vco#606): counted lines, no patch.
+    let omitted = entries(serde_json::json!([
+        {"filename": HOOK, "status": "modified", "additions": 4090, "deletions": 636}
+    ]));
+    let inline = |patch: &str| {
+        entries(serde_json::json!([{"filename": HOOK, "status": "modified", "patch": patch}]))
+    };
+    let recovering = |patch: &'static str| {
+        move |e: &FileEntry| {
+            assert_eq!(e.filename, HOOK, "only a file without an inline patch is recovered");
+            Ok(patch.to_string())
+        }
+    };
+    // A non-grant edit: no widening, as with the same patch inline.
+    let edit = concat!(
+        "@@\n-_loom_hook_log_dir() {\n+_loom_hook_log_dir() {\n",
+        "+# An append at the file-size limit raises SIGXFSZ.\n",
+    );
+    assert_eq!(decide_files(&omitted, no_read, no_read, recovering(edit)), Verdict::NoWidening);
+    assert_eq!(decide_files(&inline(edit), no_read, no_read, no_recovery), Verdict::NoWidening);
+    // A grant increase in the recovered hunks: exit 1 naming the file, as with it inline.
+    let grant = "@@\n+  gh auth refresh -h github.com --scopes admin:org\n";
+    let expected = Verdict::Widening(vec![format!(
+        "{HOOK}: added grant: gh auth refresh -h github.com --scopes admin:org"
+    )]);
+    assert_eq!(decide_files(&omitted, no_read, no_read, recovering(grant)), expected);
+    assert_eq!(decide_files(&inline(grant), no_read, no_read, no_recovery), expected);
+    // So is a restriction the recovered hunks show removed.
+    let dropped = "@@\n-  --data '{permissions:{contents:\\\"read\\\"}}'\n+  --data '{}'\n";
+    for v in [
+        decide_files(&omitted, no_read, no_read, recovering(dropped)),
+        decide_files(&inline(dropped), no_read, no_read, no_recovery),
+    ] {
+        assert!(
+            matches!(&v, Verdict::Widening(w) if w[0].starts_with(&format!("{HOOK}: removed restriction:"))),
+            "{v:?}"
+        );
+    }
+}
+
+#[test]
+fn a_line_moved_between_an_inline_and_a_recovered_patch_is_not_a_widening() {
+    const ADDED: &str = "@@\n+  perms='{\"contents\":\"write\"}'\n";
+    const REMOVED: &str = "@@\n-  perms='{\"contents\":\"write\"}'\n";
+    let list = |removed: Option<&str>, added: Option<&str>| {
+        entries(serde_json::json!([
+            {"filename": "scripts/a.sh", "status": "modified", "patch": removed},
+            {"filename": "scripts/lib/b.sh", "status": "added", "patch": added}
+        ]))
+    };
+    assert_eq!(
+        decide_files(&list(Some(REMOVED), Some(ADDED)), no_read, no_read, no_recovery),
+        Verdict::NoWidening
+    );
+    // Either side's patch omitted: the recovered line still pairs with the inline one.
+    for (files, missing) in [
+        (list(Some(REMOVED), None), "scripts/lib/b.sh"),
+        (list(None, Some(ADDED)), "scripts/a.sh"),
+    ] {
+        let recover = move |e: &FileEntry| {
+            assert_eq!(e.filename, missing);
+            Ok(if missing == "scripts/a.sh" {
+                REMOVED
+            } else {
+                ADDED
+            }
+            .to_string())
+        };
+        assert_eq!(decide_files(&files, no_read, no_read, recover), Verdict::NoWidening);
+    }
+    // Only a line an examined file removed is a move: prose still does not excuse a
+    // recovered one.
+    let not_moved = entries(serde_json::json!([
+        {"filename": "docs/example.md", "status": "modified", "patch": REMOVED},
+        {"filename": "scripts/lib/b.sh", "status": "added"}
+    ]));
+    let fresh = move |e: &FileEntry| {
+        assert_eq!(e.filename, "scripts/lib/b.sh");
+        Ok(ADDED.to_string())
+    };
+    assert!(matches!(
+        decide_files(&not_moved, no_read, no_read, fresh),
+        Verdict::Widening(_)
+    ));
+}
+
+#[test]
+fn a_patch_that_cannot_be_recovered_defers_naming_the_file_and_why() {
+    let omitted = entries(serde_json::json!([
+        {"filename": "src/token.rs", "status": "modified", "patch": "@@\n+let level = Level::Read;\n"},
+        {"filename": "src/big.rs", "status": "modified"}
+    ]));
+    let unavailable = |e: &FileEntry| {
+        Err(format!("the complete diff B...H could not be read: HTTP 502 ({})", e.filename))
+    };
+    assert_eq!(
+        decide_files(&omitted, no_read, no_read, unavailable),
+        Verdict::Unreadable(
+            "src/big.rs: the complete diff B...H could not be read: HTTP 502 (src/big.rs)".into()
+        )
+    );
+    // A rename without an inline patch is a pure rename only once the complete diff shows no
+    // hunk for it; evidence that cannot be read defers there like anywhere else.
+    let renamed = entries(serde_json::json!([
+        {"filename": "defaults/hooks/guard.sh", "status": "renamed",
+         "previous_filename": "defaults/hooks/old.sh"}
+    ]));
+    assert!(matches!(
+        decide_files(&renamed, no_read, no_read, unavailable),
+        Verdict::Unreadable(_)
+    ));
+    let pure = |e: &FileEntry| {
+        assert_eq!(e.status, "renamed");
+        Ok(String::new())
+    };
+    assert_eq!(decide_files(&renamed, no_read, no_read, pure), Verdict::NoWidening);
+    // A skipped or structural file without an inline patch needs none recovered.
+    let untouched = entries(serde_json::json!([
+        {"filename": "img/logo.png", "status": "added"},
+        {"filename": "docs/guide.md", "status": "modified"},
+        {"filename": ".github/workflows/ci.yml", "status": "modified"}
+    ]));
+    let job = |_: &str| Ok(JOB.to_string());
+    assert_eq!(decide_files(&untouched, job, job, no_recovery), Verdict::NoWidening);
+}
+
+#[test]
+fn a_unified_diff_splits_into_hunks_by_head_path() {
+    let diff = concat!(
+        "diff --git a/scripts/mode b.sh b/scripts/mode b.sh\nold mode 100644\nnew mode 100755\n",
+        "diff --git a/scripts/a b.sh b/scripts/a b.sh\nindex 4cb5f6ff..641489e2 100755\n",
+        "--- a/scripts/a b.sh\t\n+++ b/scripts/a b.sh\t\n",
+        "@@ -1,2 +1,2 @@ _loom_hook_log_dir() {\n # kept\n",
+        "-DECISION_LOG=\"${LOOM_GUARD_DECISION_LOG_FILE:-}\"\n",
+        "+diff --git a/not a header b/not a header\n",
+        "+gh auth refresh --scopes admin:org\n",
+        "@@@ -9,1 +9,1 @@\n \\ No newline at end of file\n",
+        "diff --git a/scripts/old.sh b/scripts/new.sh\nsimilarity index 92%\n",
+        "rename from scripts/old.sh\nrename to scripts/new.sh\n",
+        "--- a/scripts/old.sh\n+++ b/scripts/new.sh\n@@ -1 +1 @@\n-a\n+b\n",
+        "diff --git a/img/logo.png b/img/logo.png\nindex 0000000..abc\n",
+        "Binary files /dev/null and b/img/logo.png differ\n",
+        "diff --git a/gone.sh b/gone.sh\ndeleted file mode 100755\n",
+        "--- a/gone.sh\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n",
+        "diff --git a/scripts/x.png b/scripts/y.sh\nsimilarity index 100%\n",
+        "rename from scripts/x.png\nrename to scripts/y.sh\n",
+        r#"diff --git "a/\342\200\234q\".sh" "b/\342\200\234q\".sh""#,
+        "\n",
+        r#"--- "a/\342\200\234q\".sh""#,
+        "\t\n",
+        r#"+++ "b/\342\200\234q\".sh""#,
+        "\t\n",
+        "@@ -0,0 +1 @@\n+gh auth refresh --scopes admin:org\n",
+        "diff --git a/scripts/z b/q b/scripts/z b/q\nGIT binary patch\n",
+    );
+    let files = split_diff(diff);
+    let keys: Vec<&str> = files.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "gone.sh",
+            "img/logo.png",
+            "scripts/a b.sh",
+            "scripts/mode b.sh",
+            "scripts/new.sh",
+            "scripts/y.sh",
+            "scripts/z b/q",
+            "\u{201C}q\".sh",
+        ]
+    );
+    // Hunks only: the `---` / `+++` headers are not lines the file lost or gained, while a
+    // hunk line that merely looks like a header is kept.
+    let hunks = concat!(
+        "@@ -1,2 +1,2 @@ _loom_hook_log_dir() {\n # kept\n",
+        "-DECISION_LOG=\"${LOOM_GUARD_DECISION_LOG_FILE:-}\"\n",
+        "+diff --git a/not a header b/not a header\n",
+        "+gh auth refresh --scopes admin:org\n",
+        "@@@ -9,1 +9,1 @@\n \\ No newline at end of file\n",
+    );
+    assert_eq!(files["scripts/a b.sh"].hunks, hunks);
+    assert_eq!(
+        line_widenings(hunks, &set(&[]), &set(&[])),
+        vec!["added grant: gh auth refresh --scopes admin:org"]
+    );
+    assert_eq!(files["scripts/mode b.sh"].hunks, "");
+    assert!(!files["scripts/mode b.sh"].binary);
+    assert!(files["img/logo.png"].binary);
+    assert!(files["scripts/z b/q"].binary);
+    assert_eq!(files["gone.sh"].hunks, "@@ -1 +0,0 @@\n-x\n");
+    assert_eq!(files["scripts/new.sh"].hunks, "@@ -1 +1 @@\n-a\n+b\n");
+    assert_eq!(files["scripts/y.sh"].hunks, "");
+    assert_eq!(
+        files["\u{201C}q\".sh"].hunks,
+        "@@ -0,0 +1 @@\n+gh auth refresh --scopes admin:org\n"
+    );
+    // Nothing before the first header is a file.
+    assert!(split_diff("@@ -1 +1 @@\n+x\n").is_empty());
 }
 
 #[test]
@@ -429,7 +650,10 @@ fn removing_the_last_grant_keyword_still_widens() {
     let read = |_: &str| Ok(r#"{"name":"fleet-dispatch"}"#.to_string());
     let base_read =
         |_: &str| Ok(r#"{"name":"fleet-dispatch","permissions":{"contents":"read"}}"#.to_string());
-    assert!(matches!(decide_files(&list, base_read, read), Verdict::Widening(_)));
+    assert!(matches!(
+        decide_files(&list, base_read, read, no_recovery),
+        Verdict::Widening(_)
+    ));
 }
 
 fn mint(with: &str) -> String {
@@ -532,11 +756,11 @@ fn an_unparseable_head_cannot_prove_a_restriction_survived() {
     ]));
     let base = |_: &str| Ok(r#"{"name":"x","permissions":{"contents":"read"}}"#.to_string());
     let broken = |_: &str| Ok("{ \"name\": ".to_string());
-    assert!(matches!(decide_files(&list, base, broken), Verdict::Unreadable(_)));
+    assert!(matches!(decide_files(&list, base, broken, no_recovery), Verdict::Unreadable(_)));
     // Neither side declares a grant: the unparseable file is irrelevant.
     let plain = |_: &str| Ok(r#"{"name":"x"}"#.to_string());
-    assert_eq!(decide_files(&list, plain, broken), Verdict::NoWidening);
-    assert_eq!(decide_files(&list, broken, broken), Verdict::NoWidening);
+    assert_eq!(decide_files(&list, plain, broken, no_recovery), Verdict::NoWidening);
+    assert_eq!(decide_files(&list, broken, broken, no_recovery), Verdict::NoWidening);
 }
 
 #[test]
@@ -547,7 +771,10 @@ fn a_grant_removed_from_a_skipped_file_does_not_excuse_adding_it_elsewhere() {
         {"filename": "scripts/mint-token.sh", "status": "modified",
          "patch": "@@\n+  \"contents\": \"write\",\n"}
     ]));
-    assert!(matches!(decide_files(&list, no_read, no_read), Verdict::Widening(_)));
+    assert!(matches!(
+        decide_files(&list, no_read, no_read, no_recovery),
+        Verdict::Widening(_)
+    ));
 }
 
 // ---- the detector's own parser is not a grant (#16717)
@@ -613,5 +840,152 @@ fn oauth_scope_lists_compare_by_normalized_scope() {
     };
     assert!(
         !widenings(&two(r#"["user"]"#, "[]"), &two(r#"["user"]"#, r#"["user:email"]"#)).is_empty()
+    );
+}
+
+// ---- the verb over the forge (#17429)
+
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
+use tempfile::tempdir;
+
+const BASE: &str = "1111111111111111111111111111111111111111";
+const HEAD: &str = "2222222222222222222222222222222222222222";
+const MERGE_BASE: &str = "3333333333333333333333333333333333333333";
+const MOVED: &str = "4444444444444444444444444444444444444444";
+
+/// An executable stub `gh` answering the verb's reads from `dir`: the PR (its head `HEAD` on
+/// the first read, `later` after), its merge base, its file list, and `diff` for the
+/// `application/vnd.github.diff` compare read (`None`: that read fails). Every argv is appended
+/// to `argv.log`.
+#[cfg(unix)]
+fn stub_gh(dir: &Path, files: &str, diff: Option<&str>, later: Option<&str>) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(dir.join("files.json"), files).unwrap();
+    if let Some(diff) = diff {
+        std::fs::write(dir.join("diff.txt"), diff).unwrap();
+    }
+    let gh = dir.join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            r#"#!/bin/sh
+d="{}"
+printf '%s\n' "$*" >> "$d/argv.log"
+case "$*" in
+  *"Accept: application/vnd.github.diff"*)
+    {} ;;
+  *"/files"*) exec cat "$d/files.json" ;;
+  *"/compare/"*) printf '{{"merge_base_commit":{{"sha":"{MERGE_BASE}"}}}}'; exit 0 ;;
+  *"pulls/7")
+    if [ -f "$d/read" ]; then printf '{{"head":{{"sha":"{}"}},"base":{{"sha":"{BASE}"}}}}'
+    else touch "$d/read"; printf '{{"head":{{"sha":"{HEAD}"}},"base":{{"sha":"{BASE}"}}}}'; fi
+    exit 0 ;;
+esac
+echo "unexpected: $*" >&2; exit 1
+"#,
+            dir.display(),
+            match diff {
+                Some(_) => format!("exec cat \"{}\"", dir.join("diff.txt").display()),
+                None => r#"echo 'gh: Resource not accessible (HTTP 502)' >&2; exit 1"#.to_string(),
+            },
+            later.unwrap_or(HEAD),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    gh
+}
+
+#[cfg(unix)]
+fn verb(dir: &Path, files: &str, diff: Option<&str>, later: Option<&str>) -> Verdict {
+    let gh = stub_gh(dir, files, diff, later);
+    let args = Args {
+        pr: 7,
+        repo: None,
+        head: Some(HEAD.into()),
+    };
+    run(&gh, "acme/widgets", &args)
+}
+
+/// The forge's entry for the consumer resync's hook (sg13g2-vco#606): 4,090 additions and
+/// 636 deletions, no patch.
+#[cfg(unix)]
+const HOOK_ENTRY: &str = r#"[{"filename":"defaults/hooks/guard-destructive-generic.sh","status":"modified","additions":4090,"deletions":636}]"#;
+
+#[cfg(unix)]
+fn hook_diff(tail: &str) -> String {
+    format!(
+        "diff --git a/{h} b/{h}\nindex 4cb5f6ff..641489e2 100755\n--- a/{h}\n+++ b/{h}\n\
+         @@ -176,13 +176,20 @@ _loom_hook_log_dir() {{\n # decision_log_enabled() below.\n\
+         -DECISION_LOG=\"${{LOOM_GUARD_DECISION_LOG_FILE:-}}\"\n+\n\
+         +# An append at the file-size limit raises SIGXFSZ.\n{tail}",
+        h = HOOK
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn an_omitted_patch_is_recovered_from_the_pinned_complete_diff() {
+    let dir = tempdir().unwrap();
+    assert_eq!(verb(dir.path(), HOOK_ENTRY, Some(&hook_diff("")), None), Verdict::NoWidening);
+    let argv = std::fs::read_to_string(dir.path().join("argv.log")).unwrap();
+    let reads: Vec<&str> = argv
+        .lines()
+        .filter(|l| l.contains("vnd.github.diff"))
+        .collect();
+    assert_eq!(
+        reads,
+        [format!(
+            "api -H Accept: application/vnd.github.diff repos/acme/widgets/compare/{MERGE_BASE}...{HEAD}"
+        )]
+    );
+    // The same hunks with a grant added: exit 1, naming the file.
+    let dir = tempdir().unwrap();
+    assert_eq!(
+        verb(
+            dir.path(),
+            HOOK_ENTRY,
+            Some(&hook_diff("+gh auth refresh --scopes admin:org\n")),
+            None
+        ),
+        Verdict::Widening(vec![format!(
+            "{HOOK}: added grant: gh auth refresh --scopes admin:org"
+        )])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn evidence_that_cannot_be_recovered_defers_with_an_actionable_reason() {
+    const TOOL: &str = r#"[{"filename":"scripts/tool","status":"modified"}]"#;
+    let binary = "diff --git a/scripts/tool b/scripts/tool\nindex 0000000..abc\n\
+                  Binary files /dev/null and b/scripts/tool differ\n";
+    let elsewhere = "diff --git a/other.sh b/other.sh\n@@ -1 +1 @@\n-a\n+b\n";
+    let named = format!("scripts/tool: the complete diff {MERGE_BASE}...{HEAD}");
+    for (diff, expected) in [
+        (None, format!("{named} could not be read: forge read of `repos/acme/widgets/compare/{MERGE_BASE}...{HEAD}` failed: gh exited with status 1: gh: Resource not accessible (HTTP 502)")),
+        (Some(binary), format!("{named} holds a binary diff for it")),
+        (Some(elsewhere), format!("{named} has no section for it")),
+    ] {
+        let dir = tempdir().unwrap();
+        assert_eq!(verb(dir.path(), TOOL, diff, None), Verdict::Unreadable(expected));
+    }
+    // A head that moves while the evidence is read.
+    let dir = tempdir().unwrap();
+    assert_eq!(
+        verb(dir.path(), TOOL, Some(binary), Some(MOVED)),
+        Verdict::Unreadable(format!("the PR head moved while reading: {MOVED}"))
+    );
+    // A proven widening elsewhere still wins while the head stays current.
+    let dir = tempdir().unwrap();
+    let files = concat!(
+        r#"[{"filename":"scripts/tool","status":"modified"},"#,
+        r#"{"filename":"src/token.rs","status":"modified","patch":"@@\n+  \"contents\": \"write\",\n"}]"#
+    );
+    assert_eq!(
+        verb(dir.path(), files, None, None),
+        Verdict::Widening(vec!["src/token.rs: added grant: \"contents\": \"write\",".into()])
     );
 }

@@ -41,7 +41,10 @@
 //!   scope list widens unless the same line was removed elsewhere in the PR (a move). A removed
 //!   line that *restricts* a token (`permissions`, `repositories`, `repository_ids`) widens
 //!   unless the same file still adds a line naming that restriction, or the line moved. Markdown
-//!   and plain text grant nothing; test and fixture paths run nowhere with a credential.
+//!   and plain text grant nothing; test and fixture paths run nowhere with a credential. The
+//!   forge omits a file's patch when its diff is too large; the hunks are then read from the
+//!   complete diff between the merge base and the head (#17429) and compared exactly like an
+//!   inline patch, moves included. A file absent from that diff, or binary there, is unreadable.
 //!
 //! Scope comparison is "effective": a named scope at the head is wider only when its level is
 //! above the base's named level **and** above the base's `*` level, so trading `write-all` for
@@ -55,10 +58,12 @@
 //! - `1`, `GRANT_WIDENING=1` and one `GRANT_WIDENING_REASON=<file>: <what>` line per finding: a
 //!   grant widened. Human-approved class.
 //! - `3`, `GRANT_WIDENING=unknown` and `GRANT_WIDENING_REASON=<why>`: the evidence could not be
-//!   read (a forge error, a truncated list, an unparseable workflow, a missing patch, a head that
-//!   moved). The decision is deferred, never taken as "no widening".
+//!   read (a forge error, a truncated list, an unparseable workflow, a patch neither the file
+//!   list nor the complete diff carries, a binary diff, a head that moved). The decision is
+//!   deferred, never taken as "no widening".
 //! - clap's `2` (a daemon predating the verb) and `126`/`127` (no binary) are also "defer".
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::Path;
@@ -1333,27 +1338,50 @@ pub enum Verdict {
     Unreadable(String),
 }
 
+/// The path a file had at the merge base: its own, or the one it was renamed from.
+fn base_path(e: &FileEntry) -> &str {
+    e.previous_filename.as_deref().unwrap_or(&e.filename)
+}
+
 /// Decide over the whole file list. `read_base` / `read_head` return a file's text at the merge
-/// base / the PR head.
-pub(crate) fn decide_files<B, H>(
-    entries: &[FileEntry],
+/// base / the PR head. `read_patch` returns the hunks that the complete diff holds for a file
+/// whose patch the forge omitted, or why none could be read (#17429); it is asked only for a
+/// file the line scan reads, and only when its patch is not inline.
+pub(crate) fn decide_files<'a, B, H, R>(
+    entries: &'a [FileEntry],
     mut read_base: B,
     mut read_head: H,
+    mut read_patch: R,
 ) -> Verdict
 where
     B: FnMut(&str) -> Result<String, String>,
     H: FnMut(&str) -> Result<String, String>,
+    R: FnMut(&FileEntry) -> Result<String, String>,
 {
     // A line only "moved" when it left one file and entered another that is itself examined:
     // deleting a grant from prose or a test must not excuse adding it to a script.
+    let examined =
+        |e: &FileEntry| kind(base_path(e)) != Kind::Skip || kind(&e.filename) != Kind::Skip;
+    let line_scanned = |e: &FileEntry| {
+        let (base_kind, head_kind) = (kind(base_path(e)), kind(&e.filename));
+        examined(e) && !structural(base_kind) && !structural(head_kind)
+    };
+    // An omitted patch is recovered before anything is decided, so a recovered line takes part
+    // in the moved-line comparison exactly like an inline one.
+    let evidence: Vec<Result<Option<Cow<'a, str>>, String>> = entries
+        .iter()
+        .map(|e| match e.patch.as_deref() {
+            Some(p) => Ok(Some(Cow::Borrowed(p))),
+            None if line_scanned(e) => read_patch(e).map(|p| Some(Cow::Owned(p))),
+            None => Ok(None),
+        })
+        .collect();
     let collect = |sign: char| -> HashSet<String> {
         entries
             .iter()
-            .filter(|e| {
-                let base_path = e.previous_filename.as_deref().unwrap_or(&e.filename);
-                kind(base_path) != Kind::Skip || kind(&e.filename) != Kind::Skip
-            })
-            .filter_map(|e| e.patch.as_deref())
+            .zip(&evidence)
+            .filter(|(e, _)| examined(e))
+            .filter_map(|(_, ev)| ev.as_ref().ok().and_then(|p| p.as_deref()))
             .flat_map(|p| patch_lines(p, sign))
             .map(str::to_string)
             .collect()
@@ -1361,8 +1389,8 @@ where
     let (removed_all, added_all) = (collect('-'), collect('+'));
     let mut found = Vec::new();
     let mut unreadable = None;
-    for e in entries {
-        let base_path = e.previous_filename.as_deref().unwrap_or(&e.filename);
+    for (e, ev) in entries.iter().zip(&evidence) {
+        let base_path = base_path(e);
         let (base_kind, head_kind) = (kind(base_path), kind(&e.filename));
         if structural(base_kind) || structural(head_kind) {
             let side =
@@ -1399,18 +1427,15 @@ where
         if head_kind == Kind::Skip && base_kind == Kind::Skip {
             continue;
         }
-        match e.patch.as_deref() {
-            Some(patch) => found.extend(
+        match ev {
+            Ok(Some(patch)) => found.extend(
                 line_widenings(patch, &removed_all, &added_all)
                     .into_iter()
                     .map(|w| format!("{}: {w}", e.filename)),
             ),
-            None if e.status == "renamed" => {} // a pure rename has no patch and changes no line
-            None => {
-                unreadable.get_or_insert(format!(
-                    "{}: the forge returned no patch (binary or too large)",
-                    e.filename
-                ));
+            Ok(None) => {}
+            Err(why) => {
+                unreadable.get_or_insert(format!("{}: {why}", e.filename));
             }
         }
     }
@@ -1420,6 +1445,224 @@ where
         Verdict::Unreadable(why)
     } else {
         Verdict::NoWidening
+    }
+}
+
+// ---------------------------------------------------------------- the complete diff
+
+/// One file's section of a unified diff.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FileDiff {
+    /// The paths of the `diff --git` header, prefixes dropped.
+    header: (Option<String>, Option<String>),
+    /// The path of the `--- ` header, else of `rename from` / `copy from`.
+    old_path: Option<String>,
+    /// The path of the `+++ ` header, else of `rename to` / `copy to`.
+    new_path: Option<String>,
+    /// The `@@` hunks: the text the file list's `patch` field carries.
+    hunks: String,
+    /// `Binary files … differ`: there is no text to read.
+    binary: bool,
+    in_hunk: bool,
+}
+
+impl FileDiff {
+    /// Take one line of the section that follows its `diff --git` header.
+    fn absorb(&mut self, line: &str) {
+        if self.in_hunk {
+            self.hunks.push_str(line);
+            self.hunks.push('\n');
+        } else if line.starts_with("@@") {
+            self.in_hunk = true;
+            self.hunks.push_str(line);
+            self.hunks.push('\n');
+        } else if let Some(p) = line.strip_prefix("--- ") {
+            self.old_path = diff_path(p, b'a');
+        } else if let Some(p) = line.strip_prefix("+++ ") {
+            self.new_path = diff_path(p, b'b');
+        } else if let Some(p) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            self.new_path = unquoted(p);
+        } else if let Some(p) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("copy from "))
+        {
+            self.old_path = unquoted(p);
+        } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+            self.binary = true;
+        }
+    }
+
+    /// The name the file list gives this file: its head path, else the path it was removed from.
+    fn key(&self) -> Option<String> {
+        self.new_path
+            .clone()
+            .or_else(|| self.header.1.clone())
+            .or_else(|| self.old_path.clone())
+            .or_else(|| self.header.0.clone())
+    }
+}
+
+/// A path as git writes it: bare, or C-quoted (`"…"`) when it holds other special characters.
+fn unquoted(s: &str) -> Option<String> {
+    match s.strip_prefix('"') {
+        None => Some(s.to_string()),
+        Some(q) => unquote(q).and_then(|(path, rest)| rest.is_empty().then_some(path)),
+    }
+}
+
+/// The content of a C-quoted string and what follows its closing quote.
+fn unquote(s: &str) -> Option<(String, &str)> {
+    let mut bytes = Vec::new();
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Some((String::from_utf8(bytes).ok()?, &s[i + 1..])),
+            '\\' => {
+                let escaped = chars.next()?.1;
+                match escaped {
+                    '"' => bytes.push(b'"'),
+                    '\\' => bytes.push(b'\\'),
+                    't' => bytes.push(b'\t'),
+                    'n' => bytes.push(b'\n'),
+                    'r' => bytes.push(b'\r'),
+                    'a' => bytes.push(7),
+                    'b' => bytes.push(8),
+                    'f' => bytes.push(12),
+                    'v' => bytes.push(11),
+                    '0'..='7' => {
+                        let mut v = escaped as u8 - b'0';
+                        for _ in 0..2 {
+                            match chars.clone().next() {
+                                Some((_, d @ '0'..='7')) => {
+                                    v = v * 8 + (d as u8 - b'0');
+                                    chars.next();
+                                }
+                                _ => break,
+                            }
+                        }
+                        bytes.push(v);
+                    }
+                    _ => return None,
+                }
+            }
+            c => bytes.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes()),
+        }
+    }
+    None
+}
+
+/// The path of a `--- a/<path>` / `+++ b/<path>` header, `None` for `/dev/null`. Git ends a
+/// path that holds a space with a tab.
+fn diff_path(field: &str, side: u8) -> Option<String> {
+    let path = unquoted(field.strip_suffix('\t').unwrap_or(field))?;
+    if path == "/dev/null" {
+        return None;
+    }
+    path.strip_prefix(side as char)
+        .and_then(|p| p.strip_prefix('/'))
+        .map(str::to_string)
+}
+
+/// The two paths of a `diff --git a/<old> b/<new>` header, prefixes dropped. An unquoted path
+/// may hold spaces: the split that leaves the same path on both sides is the right one, else
+/// the first.
+fn header_paths(rest: &str) -> (Option<String>, Option<String>) {
+    let side = |s: &str, c: u8| {
+        unquoted(s).and_then(|p| {
+            p.strip_prefix(c as char)
+                .and_then(|p| p.strip_prefix('/'))
+                .map(str::to_string)
+        })
+    };
+    if let Some(q) = rest.strip_prefix('"') {
+        let Some((old, tail)) = unquote(q) else {
+            return (None, None);
+        };
+        let old = old.strip_prefix("a/").map(str::to_string);
+        let new = tail
+            .strip_prefix(' ')
+            .and_then(unquoted)
+            .and_then(|p| p.strip_prefix("b/").map(str::to_string));
+        return (old, new);
+    }
+    let mut first = None;
+    for (i, _) in rest.match_indices(" b/") {
+        let pair = (side(&rest[..i], b'a'), side(&rest[i + 1..], b'b'));
+        if let (Some(o), Some(n)) = &pair {
+            if o == n {
+                return pair;
+            }
+        }
+        if first.is_none() && pair.0.is_some() {
+            first = Some(pair);
+        }
+    }
+    first.unwrap_or((None, None))
+}
+
+/// Split a unified diff into its per-file sections, keyed as [`FileDiff::key`] names them. Only
+/// the `@@` hunks are kept as patch text: the `---` / `+++` headers are not lines the file lost
+/// or gained, and no hunk line starts a section (each carries its ` `, `+`, `-` or `\` prefix).
+fn split_diff(diff: &str) -> BTreeMap<String, FileDiff> {
+    fn keep(out: &mut BTreeMap<String, FileDiff>, f: FileDiff) {
+        if let Some(key) = f.key() {
+            out.entry(key).or_insert(f);
+        }
+    }
+    let mut out = BTreeMap::new();
+    let mut current: Option<FileDiff> = None;
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some(f) = current.take() {
+                keep(&mut out, f);
+            }
+            let (header_old, header_new) = header_paths(rest);
+            current = Some(FileDiff {
+                header: (header_old, header_new),
+                ..Default::default()
+            });
+        } else if let Some(f) = current.as_mut() {
+            f.absorb(line);
+        }
+    }
+    if let Some(f) = current {
+        keep(&mut out, f);
+    }
+    out
+}
+
+/// The complete diff between the PR's merge base and its head, read once, for the first file
+/// whose patch the forge omitted (#17429).
+struct CompleteDiff<'a> {
+    op: &'static str,
+    gh: &'a Path,
+    repo: &'a str,
+    base: &'a str,
+    head: &'a str,
+    sections: Option<Result<BTreeMap<String, FileDiff>, String>>,
+}
+
+impl CompleteDiff<'_> {
+    /// The hunks `entry` has in the complete diff, or why the file has none to read.
+    fn patch(&mut self, entry: &FileEntry) -> Result<String, String> {
+        let (op, gh, repo, base, head) = (self.op, self.gh, self.repo, self.base, self.head);
+        let named = format!("the complete diff {base}...{head}");
+        let sections = self.sections.get_or_insert_with(|| {
+            forge_pr_diff::gh_fetch_diff(op, gh, repo, base, head)
+                .map(|d| split_diff(&d))
+                .map_err(|why| format!("{named} could not be read: {why}"))
+        });
+        match sections {
+            Err(why) => Err(why.clone()),
+            Ok(sections) => match sections.get(&entry.filename) {
+                None => Err(format!("{named} has no section for it")),
+                Some(f) if f.binary => Err(format!("{named} holds a binary diff for it")),
+                Some(f) => Ok(f.hunks.clone()),
+            },
+        }
     }
 }
 
@@ -1484,10 +1727,19 @@ fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
             return Verdict::Unreadable("the PR's file list may be truncated".into())
         }
     };
+    let mut complete = CompleteDiff {
+        op: OP,
+        gh,
+        repo,
+        base: &merge_base,
+        head: &head,
+        sections: None,
+    };
     let verdict = decide_files(
         &entries,
         |f| forge_pr_diff::read_at(OP, gh, repo, f, &merge_base),
         |f| forge_pr_diff::read_at(OP, gh, repo, f, &head),
+        |e| complete.patch(e),
     );
     // The file list is read live; a push while it was read makes it a different PR.
     match head_sha() {
