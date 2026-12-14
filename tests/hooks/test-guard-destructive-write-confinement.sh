@@ -2753,7 +2753,7 @@ rm -rf "$WT5674_REPO"
 # --- #12082: a `cd` inside a subshell / brace group / pushd must be tracked, so
 # a RELATIVE write after it that lands outside the repo is not denied as a
 # main-checkout write. cwd is the main checkout throughout.
-OUT12082="/tmp/loom-test-$$-12082"
+OUT12082=$(mktemp -d "${TMPDIR:-/tmp}/loom-test-12082-XXXXXX")
 assert_allow "write-confinement (#12082): absolute out-of-repo target at main-checkout cwd allows" \
     "echo x > $OUT12082/a.txt" "$WT_REPO"
 assert_allow "write-confinement (#12082): ( cd /tmp/x && echo > rel ) subshell allows" \
@@ -2774,6 +2774,7 @@ assert_deny "write-confinement (#12082 control): popd restores the pre-pushd cwd
     "pushd $OUT12082 >/dev/null; popd >/dev/null; echo x > b.txt" "$WT_REPO"
 assert_deny "write-confinement (#12082 control): main-checkout target still denies" \
     "echo hi > $WT_REPO/zz.txt" "$WT_REPO"
+rmdir "$OUT12082"
 
 # --- #16962: a pushd / popd that is not the literal bare word is tracked like
 # the bare word (#12082). The command position is read through the shared
@@ -2945,6 +2946,20 @@ assert_write_cwds "write-confinement (#16995): a relative cd can leave either in
     "$WT_LINKED_DIR" "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/build" "$WT_LINKED_DIR/src/build"
 assert_write_cwds "write-confinement (#16995): cd dot preserves the saved directory in each history" \
     "$_build_push"$'\ncd .\npopd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
+assert_write_cwds "write-confinement (#16995): a failed cd skips popd and preserves its incoming history" \
+    "$_build_push"$'\ncd . && popd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src"
+assert_write_cwds "write-confinement (#16995): an option terminator preserves the same cd failure histories" \
+    "$_build_push"$'\ncd -- . && popd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src"
+_build_pipeline="$_build_push"$'\ncd build && echo ready | tee build.log\nmkdir -p artifacts'
+assert_write_cwds "write-confinement (#16995): only successful cd histories enter the pipeline" \
+    "$_build_pipeline" "$WT_LINKED_DIR" build.log "$WT_LINKED_DIR/build" "$WT_LINKED_DIR/src/build"
+assert_write_cwds "write-confinement (#16995): skipped cd histories rejoin after the whole pipeline" \
+    "$_build_pipeline" "$WT_LINKED_DIR" artifacts \
+    "$WT_LINKED_DIR" "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/build" "$WT_LINKED_DIR/src/build"
+mkdir -p "$WT_LINKED_DIR/src/build"
+assert_write_cwds "write-confinement (#16995): a build followed by popd keeps the possible directories after the AND list" \
+    $'pushd src && cd build && mkdir -p out && popd\nmkdir -p artifacts' \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src/build"
 assert_write_cwds "write-confinement (#16995): a stack swap restores each history independently" \
     "$_build_push"$'\npushd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
 assert_write_cwds "write-confinement (#16995): an indexed rotation restores each history independently" \
@@ -2958,6 +2973,24 @@ assert_write_cwds "write-confinement (#16995): assigning an absent slot preserve
     "$_build_push"$'\nDIRSTACK[2]="$PWD"\npopd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
 assert_write_cwds "write-confinement (#16995): assigning an existing slot uses the cwd of that history" \
     'pushd src || pwd; DIRSTACK[1]="$PWD"; popd; mkdir -p artifacts' \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src"
+assert_write_cwds "write-confinement (#16995): mkdir preserves the current directory saved into DIRSTACK" \
+    $'pushd src\nmkdir -p build\nDIRSTACK[1]="$PWD"\npopd\nmkdir -p artifacts' \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/src"
+assert_write_cwds "write-confinement (#16995): popping a literal assigned after mkdir can succeed or fail" \
+    "pushd src; mkdir -p build; DIRSTACK[1]=\"$WT_LINKED_DIR/src/build\"; popd; mkdir -p artifacts" \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/src/build" "$WT_LINKED_DIR/src"
+assert_deny_reason_matches "write-confinement (#16995): a shell read can replace PWD before the stack assignment" \
+    'pushd src; mkdir -p build; read -r PWD; DIRSTACK[1]="$PWD"; popd; mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): printf can assign PWD before the stack assignment" \
+    'pushd src; mkdir -p build; printf -v PWD "%s" value; DIRSTACK[1]="$PWD"; popd; mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_write_cwds "write-confinement (#16995): a read in a subshell preserves the parent PWD" \
+    'pushd src; (read -r PWD); mkdir -p build; DIRSTACK[1]="$PWD"; popd; mkdir -p artifacts' \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/src"
+assert_write_cwds "write-confinement (#16995): a fresh explicit PWD can supply the saved directory" \
+    "pushd src; mkdir -p build; PWD=\"$WT_LINKED_DIR\"; DIRSTACK[1]=\"\$PWD\"; popd; mkdir -p artifacts" \
     "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src"
 
 assert_write_cwds "write-confinement (#16995): a negative zero index succeeds on an empty stack" \
