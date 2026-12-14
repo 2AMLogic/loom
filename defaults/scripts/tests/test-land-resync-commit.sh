@@ -927,7 +927,7 @@ Q="$WORKDIR/primary-q"
 # the allowlist fix those were classified as "non-resync dirt" and this script
 # refused to land its own sibling's ordinary output.
 mkdir -p "$Q/.agents/skills/loom-builder-pr"
-printf '<!-- loom:generated -->\nbuilder skill\n' > "$Q/.agents/skills/loom-builder-pr/SKILL.md"
+printf '<!-- loom-managed-skill -->\nbuilder skill\n' > "$Q/.agents/skills/loom-builder-pr/SKILL.md"
 printf '# BEGIN LOOM-MANAGED\n.loom/tokens*\n# END LOOM-MANAGED\n' > "$Q/.gitignore"
 printf 'updated\n' > "$Q/.loom/hooks/foo.sh"
 OUT="$(cd "$Q" && "$SCRIPT" 2>&1)"; RC=$?
@@ -1128,8 +1128,10 @@ agy_leave_registration() {
         return 1
     fi
     git -C "$R" add -A -- . ':(exclude).agents/hooks.json'
-    git -C "$R" commit -q -m "scaffold: the rest of the resync output"
-    git -C "$R" push -q origin main
+    if ! git -C "$R" diff --cached --quiet; then
+        git -C "$R" commit -q -m "scaffold: the rest of the resync output"
+        git -C "$R" push -q origin main
+    fi
 }
 # staged_list <output> -- the paths a --dry-run listed as the ones it would
 # stage, one per line (empty when it refused before printing any).
@@ -1183,6 +1185,52 @@ else
     fail "the primary checkout is clean afterwards (status=$(git -C "$T" status --porcelain))"
 fi
 
+check_registration_refused() {
+    local description="$1" head origin index out rc
+    head="$(git -C "$T" rev-parse HEAD)"
+    origin="$(git --git-dir="$ORIGIN_T" rev-parse main)"
+    index="$(git -C "$T" diff --cached)"
+    out="$(cd "$T" && "$SCRIPT" 2>&1)"; rc=$?
+    if [[ $rc -eq 1 && "$out" == *"non-resync dirt"* && "$out" == *".agents/hooks.json"* \
+        && "$(git -C "$T" rev-parse HEAD)" == "$head" \
+        && "$(git --git-dir="$ORIGIN_T" rev-parse main)" == "$origin" \
+        && "$(git -C "$T" diff --cached)" == "$index" ]]; then
+        pass "$description is refused before staging, committing or pushing"
+    else
+        fail "$description was not refused cleanly (rc=$rc, out=$out)"
+    fi
+}
+
+echo ""
+echo "=== (t1) only a writer-shaped change to loom-guards lands (#17432) ==="
+rm "$T/.agents/hooks.json"
+check_registration_refused "deleting the registration"
+git -C "$T" show HEAD:.agents/hooks.json | jq '. + {"repo-bundle": {"Stop": []}}' > "$T/.agents/hooks.json"
+check_registration_refused "editing only a repo-owned bundle"
+
+# Commit a stale registration with a repo-owned bundle, then let the real
+# writer refresh it. A simultaneous repo edit must prevent landing even when
+# the new loom-guards bundle is correct.
+printf '%s\n' '{"repo-bundle":{"Stop":[]},"loom-guards":{"stale":true}}' > "$T/.agents/hooks.json"
+git -C "$T" add -- .agents/hooks.json
+git -C "$T" commit -qm "scaffold: a stale registration with a repo-owned bundle"
+git -C "$T" push -q origin main
+agy_leave_registration primary-t
+cp "$T/.agents/hooks.json" "$WORKDIR/writer-registration.json"
+jq '.["repo-bundle"] = {"changed":true}' "$WORKDIR/writer-registration.json" > "$T/.agents/hooks.json"
+git -C "$T" add -- .agents/hooks.json
+check_registration_refused "mixing an indexed repo-owned edit with the wiring refresh"
+cp "$WORKDIR/writer-registration.json" "$T/.agents/hooks.json"
+git -C "$T" add -- .agents/hooks.json
+OUT="$(cd "$T" && "$SCRIPT" 2>&1)"; RC=$?
+if [[ $RC -eq 0 && "$OUT" == *"pushed"* \
+    && "$(git --git-dir="$ORIGIN_T" show --format= --name-status main)" == $'M\t.agents/hooks.json' ]] \
+    && cmp -s <(git --git-dir="$ORIGIN_T" show main:.agents/hooks.json) "$WORKDIR/writer-registration.json"; then
+    pass "the real writer's tracked update lands with the repo bundle preserved"
+else
+    fail "the real writer's tracked update did not land as written (rc=$RC, out=$OUT)"
+fi
+
 echo ""
 echo "=== (t2) an unrelated dirty sibling under .agents/ stays out of the staging recipe and is refused as non-resync dirt (#17432) ==="
 # .agents/ is a directory other tools write too. Admitting .agents/hooks.json
@@ -1202,9 +1250,10 @@ ORIGIN_T2="$WORKDIR/origin-t2.git"
 T2_HEAD_BEFORE="$(git -C "$T2" rev-parse HEAD)"
 T2_ORIGIN_BEFORE="$(git --git-dir="$ORIGIN_T2" rev-parse main)"
 # (t2a) an UNTRACKED sibling beside the registration.
-printf 'scratch\n' > "$T2/.agents/scratch.md"
+mkdir -p "$T2/.agents/skills/team"
+printf 'scratch\n' > "$T2/.agents/skills/team/notes.md"
 OUT="$(cd "$T2" && "$SCRIPT" --dry-run 2>&1)"; RC=$?
-if [[ $RC -ne 0 ]] && grep -qi "non-resync dirt" <<< "$OUT" && grep -qF ".agents/scratch.md" <<< "$OUT"; then
+if [[ $RC -ne 0 ]] && grep -qi "non-resync dirt" <<< "$OUT" && grep -qF ".agents/skills/team/notes.md" <<< "$OUT"; then
     pass "--dry-run refuses an untracked sibling under .agents/ and names it as non-resync dirt"
 else
     fail "--dry-run refuses an untracked sibling under .agents/ and names it as non-resync dirt (rc=$RC, out=$OUT)"
@@ -1221,7 +1270,7 @@ else
 fi
 # (t2b) a MODIFIED TRACKED sibling: the shape a neighbour tool's config file
 # takes once it is committed.
-rm -f "$T2/.agents/scratch.md"
+rm -f "$T2/.agents/skills/team/notes.md"
 printf 'edited notes\n' > "$T2/.agents/notes.md"
 OUT="$(cd "$T2" && "$SCRIPT" --dry-run 2>&1)"; RC=$?
 if [[ $RC -ne 0 ]] && grep -qi "non-resync dirt" <<< "$OUT" && grep -qF ".agents/notes.md" <<< "$OUT"; then

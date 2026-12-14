@@ -307,13 +307,7 @@ fi
 # `defaults/.loom-README.md`) joins the list with its sibling's own
 # `collect_resync_dirt()` arm, so the parity test keeps the two equal.
 #
-# #17432: `.agents/hooks.json` (the Antigravity hook registration
-# `ensure_agents_hooks_json()` writes, #17277) was missing from both lists the
-# same way, so a landing of a resync that had just written it was refused.
-# Co-owned like `.gitignore` -- the repo's own hook bundles live beside
-# `"loom-guards"` -- and accepted for the same reason: a registration left
-# out of the commit never reaches another checkout, where the Antigravity
-# guards then never fire.
+# The .agents entries also require evidence of ownership before staging.
 is_resync_surface_path() {
     case "$1" in
         .loom/hooks/* | .loom/scripts/* | .loom/roles/* | .loom/docs/* | \
@@ -327,6 +321,57 @@ is_resync_surface_path() {
             return 1
             ;;
     esac
+}
+
+# The writer adds or replaces just the canonical loom-guards bundle. Compare
+# with HEAD because the landing commit would include the whole file, including
+# any edits already in the index.
+is_agents_hooks_resync() {
+    local path=.agents/hooks.json file="$REPO_ROOT/.agents/hooks.json"
+    local entry executable expected
+    [[ -f "$file" && ! -L "$file" && ! -L "$REPO_ROOT/.agents" ]] || return 1
+    [[ -f "$REPO_ROOT/.loom/hooks/guard-agy-bridge.sh" ]] || return 1
+    executable="$(find "$file" -prune -perm -0100 -print)" || return 1
+    entry="$(git -C "$REPO_ROOT" ls-tree HEAD -- "$path")" || return 1
+    case "$1:$entry" in
+        '??:'|'A :'|'AM:')
+            [[ -z "$executable" ]] || return 1
+            ;;
+        ' M:100644 blob '*|'M :100644 blob '*|'MM:100644 blob '*)
+            [[ -z "$executable" ]] || return 1
+            ;;
+        ' M:100755 blob '*|'M :100755 blob '*|'MM:100755 blob '*)
+            [[ -n "$executable" ]] || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    # Keep this bundle in step with ensure_agents_hooks_json(). The landing
+    # fixture runs the real writer for both the creation and update cases.
+    expected="$(
+        if [[ -n "$entry" ]]; then
+            git -C "$REPO_ROOT" show "HEAD:$path"
+        else
+            printf '{}\n'
+        fi | jq -es --indent 2 '
+            select(length == 1) | .[0] | objects
+            | {type: "command", command: "../.loom/hooks/guard-agy-bridge.sh"} as $hook
+            | {PreToolUse: [{matcher: "*", hooks: [$hook]}], Stop: [$hook]} as $bundle
+            | select(.["loom-guards"] != $bundle)
+            | . + {"loom-guards": $bundle}
+        '
+    )" || return 1
+    cmp -s "$file" <(printf '%s\n' "$expected")
+}
+
+is_agent_skill_resync() {
+    local path="$1" code="$2" marker='<!-- loom-managed-skill -->'
+    if [[ "$code" == *D* && ! -e "$REPO_ROOT/$path" && ! -L "$REPO_ROOT/$path" ]]; then
+        [[ "$path" == .agents/skills/loom-*/SKILL.md && "${path#.agents/skills/}" != */*/SKILL.md ]] \
+            && git -C "$REPO_ROOT" grep -Fq "$marker" HEAD -- "$path"
+    else
+        [[ -f "$REPO_ROOT/$path" && ! -L "$REPO_ROOT/$path" ]] \
+            && grep -Fq "$marker" "$REPO_ROOT/$path"
+    fi
 }
 
 # #7818 / #8005: the credential-bearing path class -- the Claude OAuth token
@@ -445,6 +490,11 @@ while IFS= read -r line; do
         continue
     fi
     if ! is_resync_surface_path "$path"; then
+        FOREIGN_PATHS+=("$path")
+        continue
+    fi
+    if { [[ "$path" == .agents/hooks.json ]] && ! is_agents_hooks_resync "$code"; } \
+        || { [[ "$path" == .agents/skills/* ]] && ! is_agent_skill_resync "$path" "$code"; }; then
         FOREIGN_PATHS+=("$path")
         continue
     fi

@@ -2491,6 +2491,7 @@ retire_agent_skills() {
             # THIS removal alone -- the marker that proved ownership went with
             # the file.
             RETIRED_AGENT_SKILL_PATHS+=(".agents/skills/$name/SKILL.md")
+            RESYNC_REMOVED_PATHS+=(".agents/skills/$name/SKILL.md")
             printf '%b\n' "  ${GREEN}removed${NC}   $rel ${YELLOW}(retired generated skill, #12507)${NC}"
             N_REMOVED=$((N_REMOVED + 1))
             rmdir "$d" 2>/dev/null || true
@@ -3934,6 +3935,7 @@ create_loom_agents_md_if_missing() {
 
 create_loom_agents_md_if_missing
 
+RESYNC_AGENTS_HOOKS_BLOB=""
 ensure_agents_hooks_json() {
     local bridge="$WRITE_ROOT/.loom/hooks/guard-agy-bridge.sh"
     local src_bridge="$DEFAULTS_DIR/hooks/guard-agy-bridge.sh"
@@ -4015,12 +4017,20 @@ ensure_agents_hooks_json() {
         return 0
     fi
 
+    # The recipe stages the whole file. A dirty input may contain the repo's
+    # own pending hook edits, even when the writer only changes loom-guards.
+    local prior_status
+    prior_status="$(git -C "$WRITE_ROOT" status --porcelain=v1 --untracked-files=all -- .agents/hooks.json 2>/dev/null)" || prior_status=unknown
+
     # A new file is published by rename. Copying into an existing co-owned
     # file preserves its permissions, including a read-only owner's choice.
     if mkdir -p "$hooks_dir" && STAGED_TMP="$(mktemp "$hooks_dir/.hooks.json.XXXXXX")" \
         && jq --indent 2 --argjson bundle "$bundle" '. + {"loom-guards": $bundle}' "${jq_input[@]}" > "$STAGED_TMP" \
         && { [[ "$action" == update ]] || chmod 0644 "$STAGED_TMP"; } \
         && "$install_cmd" "$STAGED_TMP" "$hooks_json"; then
+        if [[ -z "$prior_status" ]]; then
+            RESYNC_AGENTS_HOOKS_BLOB="$(git -C "$WRITE_ROOT" hash-object --no-filters -- "$hooks_json" 2>/dev/null)" || RESYNC_AGENTS_HOOKS_BLOB=""
+        fi
         note "  ${GREEN}${action}d${NC}   .agents/hooks.json ($detail)"
         N_UPDATED=$((N_UPDATED + 1))
     else
@@ -4997,13 +5007,9 @@ collect_resync_dirt() {
     #
     # `-uall` (#17432): every untracked file is listed itself. The default
     # `-unormal` collapses a directory no file of which is tracked into one
-    # `?? <dir>/` entry, and that entry matches no surface pattern below
-    # however many managed files the run just wrote inside it. A first-ever
-    # `.agents/hooks.json` came out as `?? .agents/` and was classed as
-    # foreign dirt; the same collapse hid `.claude/` and `.github/` output
-    # on a checkout that tracked nothing there. Listing the files one by one
-    # also keeps a stray beside this run's output out of the recipe, where
-    # the collapsed entry staged the whole directory.
+    # `?? <dir>/` entry, hiding individual paths such as the first
+    # `.agents/hooks.json`. Classify each file using the ownership rules for
+    # its surface so a consumer file beside that output still stays unstaged.
     local line path src
     local -a status_records=()
     while IFS= read -r -d '' line; do
@@ -5056,27 +5062,38 @@ collect_resync_dirt() {
             continue
         fi
         case "$path" in
-            # #9345: `.agents/skills/*` (resync_agent_skills(), #8673) and
-            # `.gitignore` (the loom-daemon-managed block, refreshed by every
-            # run) are as much this script's own output as .loom/hooks/ is --
-            # they were missing here (and from land-resync-commit.sh's
-            # is_resync_surface_path() mirror), so on any repo where a run
-            # touched either surface its own output was classified as foreign
-            # dirt: the hint below went silent and `land-resync-commit.sh`
-            # refused to land the run it was printed for. `.github/labels.yml`
-            # is refresh_labels_block()'s output (#11033). `.loom/pricing.json`
-            # is the single-file rate card (#8177): it was on no list here,
-            # so a run that changed it reported its own output as foreign
-            # dirt (#15519). `.loom/README.md` is the destination-gated copy
-            # of defaults/.loom-README.md (#15718), a single-file surface of
-            # the same kind as .claude/README.md. `.agents/hooks.json` is
-            # ensure_agents_hooks_json()'s output (#17277): it was on neither
-            # classifier, so a run that had just written the registration
-            # printed a recipe without it and warned about its own output
-            # (#17432). Like `.gitignore` it is co-owned -- sibling top-level
-            # bundles in it are the repo's -- and accepted for the same
-            # reason: the run only ever merges the `"loom-guards"` key.
-            .claude/commands/loom/*|.claude/agents/*|.claude/README.md|.github/CONFIGURATION.md|.loom/README.md|.github/labels.yml|.loom/install-metadata.json|.loom/CLAUDE.md|.gitattributes|.gitignore|.agents/skills/*|.loom/pricing.json|.agents/hooks.json)
+            .agents/hooks.json)
+                if [[ -n "$RESYNC_AGENTS_HOOKS_BLOB" && -f "$WRITE_ROOT/$path" \
+                    && ! -L "$WRITE_ROOT/.agents" && ! -L "$WRITE_ROOT/$path" \
+                    && "$(git -C "$WRITE_ROOT" hash-object --no-filters -- "$path" 2>/dev/null)" == "$RESYNC_AGENTS_HOOKS_BLOB" ]]; then
+                    RESYNC_DIRT_PATHS+=("$path")
+                else
+                    RESYNC_FOREIGN_DIRT=1
+                fi
+                ;;
+            .agents/skills/*)
+                # A skill tree can hold consumer-authored or detached files.
+                # A surviving file must match shipped content; a deletion
+                # must come from this run's retirement pass.
+                src="$DEFAULTS_DIR/$path"
+                if { [[ -f "$src" && -f "$WRITE_ROOT/$path" && ! -L "$WRITE_ROOT/$path" ]] \
+                    && ! is_ignored "agents-skills/${path#.agents/skills/}" \
+                    && cmp -s "$src" "$WRITE_ROOT/$path"; } \
+                    || { [[ "${line:0:2}" == *D* && ! -e "$WRITE_ROOT/$path" && ! -L "$WRITE_ROOT/$path" ]] \
+                    && _resync_removed_this_run "$path"; }; then
+                    RESYNC_DIRT_PATHS+=("$path")
+                else
+                    RESYNC_FOREIGN_DIRT=1
+                fi
+                ;;
+            .claude/commands/loom/*|.claude/agents/*)
+                if [[ "${line:0:2}" != "??" || -f "$DEFAULTS_DIR/$path" ]]; then
+                    RESYNC_DIRT_PATHS+=("$path")
+                else
+                    RESYNC_FOREIGN_DIRT=1
+                fi
+                ;;
+            .claude/README.md|.github/CONFIGURATION.md|.loom/README.md|.github/labels.yml|.loom/install-metadata.json|.loom/CLAUDE.md|.gitattributes|.gitignore|.loom/pricing.json)
                 RESYNC_DIRT_PATHS+=("$path")
                 ;;
             *)

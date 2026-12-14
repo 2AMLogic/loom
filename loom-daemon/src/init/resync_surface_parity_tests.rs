@@ -36,58 +36,11 @@ use std::collections::BTreeSet;
 const LAND_RESYNC_COMMIT: &str = include_str!("../../../defaults/scripts/land-resync-commit.sh");
 const RESYNC_INSTALLED: &str = include_str!("../../../defaults/scripts/resync-installed.sh");
 
-/// The patterns of the FIRST `case` arm inside `<fn_name>()`.
-///
-/// Deliberately tolerant of how the two scripts actually spell their arms:
-/// one pattern list on a single line, or several `\`-continued lines, with
-/// comment lines interleaved between `case ... in` and the arm (both forms
-/// occur). Parsing stops at the `)` that closes the pattern list, so comment
-/// prose containing parentheses above it cannot confuse the scan.
-fn case_patterns(content: &str, fn_name: &str) -> BTreeSet<String> {
-    let needle = format!("\n{fn_name}() {{\n");
-    let start = content
-        .find(&needle)
-        .unwrap_or_else(|| panic!("{fn_name}() must be defined (as `{fn_name}() {{`)"));
-    let body = &content[start + needle.len()..];
-
-    let mut seen_case = false;
-    let mut collected = String::new();
-    let mut closed = false;
-    for line in body.lines() {
-        let t = line.trim();
-        if !seen_case {
-            assert!(!t.starts_with('}'), "{fn_name}() ended before any `case ... in`");
-            if t.starts_with("case ") && t.ends_with(" in") {
-                seen_case = true;
-            }
-            continue;
-        }
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        collected.push(' ');
-        if let Some(idx) = t.find(')') {
-            collected.push_str(&t[..idx]);
-            closed = true;
-            break;
-        }
-        collected.push_str(t.trim_end_matches('\\'));
-    }
-    assert!(seen_case, "{fn_name}() must contain a `case ... in`");
-    assert!(closed, "{fn_name}()'s first case arm must be closed with `)`");
-
-    collected
-        .split('|')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
 /// Everything `resync-installed.sh` classifies as its own output: the
 /// directory-shaped "pure copy" surfaces plus the single-file cases.
 fn resync_installed_surfaces() -> BTreeSet<String> {
-    let mut set = case_patterns(RESYNC_INSTALLED, "_is_loom_pure_copy_surface_path");
-    set.extend(case_patterns(RESYNC_INSTALLED, "collect_resync_dirt"));
+    let mut set = all_case_patterns(RESYNC_INSTALLED, "_is_loom_pure_copy_surface_path");
+    set.extend(all_case_patterns(RESYNC_INSTALLED, "collect_resync_dirt"));
     set
 }
 
@@ -120,7 +73,7 @@ fn resync_installed_literal_pin_surfaces() -> BTreeSet<String> {
 #[test]
 fn land_allowlist_matches_resync_installed_surfaces() {
     assert_eq!(
-        case_patterns(LAND_RESYNC_COMMIT, "is_resync_surface_path"),
+        all_case_patterns(LAND_RESYNC_COMMIT, "is_resync_surface_path"),
         resync_installed_surfaces(),
         "defaults/scripts/land-resync-commit.sh's is_resync_surface_path() has drifted from \
          defaults/scripts/resync-installed.sh's own surface classification \
@@ -135,7 +88,7 @@ fn land_allowlist_matches_resync_installed_surfaces() {
 fn the_two_surfaces_9345_reported_missing_are_present() {
     // Named explicitly so a future "simplification" of either list cannot
     // quietly drop the pair that caused the incident.
-    let land = case_patterns(LAND_RESYNC_COMMIT, "is_resync_surface_path");
+    let land = all_case_patterns(LAND_RESYNC_COMMIT, "is_resync_surface_path");
     for required in [".agents/skills/*", ".gitignore"] {
         assert!(
             land.contains(required),
@@ -145,149 +98,107 @@ fn the_two_surfaces_9345_reported_missing_are_present() {
 }
 
 // ---------- staging parity (#17432) ----------
-//
-// The tests above pin which surfaces each side WRITES. Which surfaces each
-// STAGING classifier accepts is a third pair of hand-maintained lists:
-// `collect_resync_dirt()` decides what resync's own printed `git add --`
-// recipe names, `is_resync_surface_path()` what land-resync-commit.sh will
-// commit. `land_allowlist_matches_resync_installed_surfaces` compares those
-// two with each other only, so `.agents/hooks.json` was missing from both at
-// once: the run that had just written the registration printed a recipe
-// without it and warned about its own output, and the landing helper refused
-// it as "non-resync dirt" (#17432). Here the ground truth is the write
-// inventory -- the roots the daemon resync diffs, which the #10895 test ties
-// to the script -- and the agreement is checked in both directions: a surface
-// a resync writes is staged by both classifiers or is declared below, and
-// nothing else is staged.
 
-/// Inventory surfaces that neither shell classifier stages, each with why.
-/// An exact path, never a pattern: a declaration cannot make a neighbour
-/// eligible.
-const NOT_STAGED: &[(&str, &str)] = &[
+enum Staging {
+    Automatic,
+    Manual(&'static str),
+}
+
+/// Shell writers outside the daemon's payload inventory and their staging policy.
+const SHELL_ONLY_WRITES: &[(&str, Staging)] = &[
+    (".gitattributes", Staging::Automatic), // ensure_install_metadata_merge_driver()
     (
-        ".claude/settings.json",
-        "the repo's own settings: the resync only merges Loom's hook entries into it \
-         (#13793), and staging the whole file would carry an operator's uncommitted \
-         permission or hook edit into a `chore: resync` commit",
+        "CLAUDE.md",
+        Staging::Manual("the shell removes a legacy version line from the repo-owned guide"),
     ),
     (
-        ".loom/AGENTS.md",
-        "the shell only creates it when absent (#13576) and never rewrites a present copy; \
-         neither staging classifier has ever named it, the difference \
-         test-resync-pr-upstream-defects.sh already records between its own classifier and \
-         land's list (#17435)",
-    ),
-    (
-        ".loom/credentials.md.example",
-        "a root only because surface_roots() walks defaults/.loom/, like its prune \
-         declaration above; the shell resync has no writer for it",
+        "package.json",
+        Staging::Manual(
+            "the shell removes the legacy stub's version field and preserves repo-owned scripts",
+        ),
     ),
 ];
 
-/// The manifest entry that stands for an inventory surface: a child of a
-/// root the payload populates with files UNDER it, the root's own path
-/// otherwise (see `tree_roots`).
-fn inventory_entry(surface: &str, trees: &BTreeSet<String>) -> String {
-    if trees.contains(surface) {
-        format!("{surface}/probe")
-    } else {
-        surface.to_string()
-    }
-}
+/// Daemon inventory entries that the shell staging classifiers exclude.
+const DAEMON_ROOTS_NOT_STAGED: &[(&str, &str)] = &[
+    (
+        ".claude/settings.json",
+        "hook wiring shares this file with repo-owned permissions and hooks",
+    ),
+    (
+        ".loom/AGENTS.md",
+        "the shell only backfills a missing guide; operators stage it separately",
+    ),
+    (
+        ".loom/credentials.md.example",
+        "the daemon payload includes the example; the shell has no writer for it",
+    ),
+];
 
-/// Every surface a resync writes is staged by both shell classifiers, or is
-/// declared in [`NOT_STAGED`] with a reason that cannot rot; and no pattern
-/// either classifier stages names a surface no resync writes.
 #[test]
-fn every_resync_surface_is_staged_by_both_shell_classifiers_or_declared() {
-    use super::payload::surfaces::INSTALL_TIME_ONLY;
-
+fn shell_staging_matches_the_resync_write_inventory() {
     let defaults = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults");
     let mut inventory = super::payload::resync_roots(&defaults);
     inventory.push(crate::install_compat::INSTALL_METADATA_PATH.to_string());
+
+    // A new pin-checked writer needs an inventory entry before either
+    // staging classifier can accept it.
+    for path in resync_installed_literal_pin_surfaces() {
+        assert!(
+            inventory.contains(&path)
+                || SHELL_ONLY_WRITES
+                    .iter()
+                    .any(|(surface, _)| *surface == path),
+            "pin-checked shell writer {path} needs an explicit staging policy"
+        );
+    }
+    for (path, reason) in DAEMON_ROOTS_NOT_STAGED {
+        assert!(!reason.trim().is_empty(), "{path} needs a reason");
+        assert!(
+            inventory.iter().any(|root| root == path),
+            "{path} is excluded from staging but no longer in the inventory"
+        );
+    }
+
     let trees = tree_roots(&inventory);
-
-    let land = case_patterns(LAND_RESYNC_COMMIT, "is_resync_surface_path");
-    let resync = resync_installed_surfaces();
-    let declared: BTreeSet<&str> = NOT_STAGED.iter().map(|(p, _)| *p).collect();
-
-    for surface in &inventory {
-        let entry = inventory_entry(surface, &trees);
-        let staged = matches_arm(&entry, &land) && matches_arm(&entry, &resync);
-        assert!(
-            staged || declared.contains(surface.as_str()),
-            "a resync writes {surface}, but the shell staging classifiers do not both name \
-             it (land-resync-commit.sh's is_resync_surface_path(): {}, \
-             resync-installed.sh's collect_resync_dirt()/_is_loom_pure_copy_surface_path(): \
-             {}). The run's printed `git add --` recipe leaves the file out and \
-             land-resync-commit.sh refuses it as \"non-resync dirt\" (#17432). Add it to \
-             both, or declare it in NOT_STAGED with why.",
-            if matches_arm(&entry, &land) {
-                "names it"
+    let mut expected: BTreeSet<String> = inventory
+        .into_iter()
+        .filter(|surface| {
+            DAEMON_ROOTS_NOT_STAGED
+                .iter()
+                .all(|(path, _)| *path != surface)
+        })
+        .map(|surface| {
+            if trees.contains(&surface) {
+                format!("{surface}/*")
             } else {
-                "omits it"
-            },
-            if matches_arm(&entry, &resync) {
-                "names it"
-            } else {
-                "omits it"
-            },
-        );
+                surface
+            }
+        })
+        .collect();
+    for (path, policy) in SHELL_ONLY_WRITES {
+        match policy {
+            Staging::Automatic => {
+                expected.insert(path.to_string());
+            }
+            Staging::Manual(reason) => assert!(!reason.trim().is_empty(), "{path} needs a reason"),
+        }
     }
 
-    // A declaration is exact and current: the surface is still written, is
-    // still staged by neither classifier, and says why.
-    for (surface, reason) in NOT_STAGED {
-        assert!(!reason.trim().is_empty(), "{surface} needs a reason");
-        assert!(
-            inventory.iter().any(|r| r == surface),
-            "{surface} is declared not staged, but no resync writes it any more; drop the \
-             declaration"
-        );
-        let entry = inventory_entry(surface, &trees);
-        assert!(
-            !matches_arm(&entry, &land) && !matches_arm(&entry, &resync),
-            "{surface} is declared not staged, but a shell classifier names it now; drop \
-             the declaration"
-        );
-    }
-
-    // And nothing else: a pattern both classifiers happen to agree on is not
-    // evidence that a resync writes it.
-    for pattern in land.union(&resync) {
-        let root = pattern.trim_end_matches("/*");
-        assert!(
-            inventory.iter().any(|r| r == root)
-                || INSTALL_TIME_ONLY.iter().any(|(p, _)| *p == root),
-            "the shell staging classifiers name {pattern}, which no resync writes: an \
-             unrelated path would become eligible for a `chore: resync` commit"
-        );
-    }
-}
-
-/// Named explicitly, so a future "simplification" of either list -- or a new
-/// entry in [`NOT_STAGED`] -- cannot quietly drop the one surface #17432 is
-/// about.
-#[test]
-fn the_registration_17432_reported_missing_is_staged_by_both_classifiers() {
-    let path = ".agents/hooks.json";
-    for (script, patterns) in [
+    for (script, actual) in [
         (
-            "defaults/scripts/land-resync-commit.sh's is_resync_surface_path()",
-            case_patterns(LAND_RESYNC_COMMIT, "is_resync_surface_path"),
+            "land-resync-commit.sh",
+            all_case_patterns(LAND_RESYNC_COMMIT, "is_resync_surface_path"),
         ),
-        (
-            "defaults/scripts/resync-installed.sh's collect_resync_dirt()",
-            case_patterns(RESYNC_INSTALLED, "collect_resync_dirt"),
-        ),
+        ("resync-installed.sh", resync_installed_surfaces()),
     ] {
-        assert!(matches_arm(path, &patterns), "{path} must stay in {script} (#17432)");
+        let missing: Vec<_> = expected.difference(&actual).collect();
+        let extra: Vec<_> = actual.difference(&expected).collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "{script} differs from the write inventory: missing {missing:?}, unexpected {extra:?}"
+        );
     }
-    assert!(
-        !NOT_STAGED.iter().any(|(p, _)| *p == path),
-        "{path} is the registration resync itself writes; declaring it not staged \
-         reintroduces #17432"
-    );
 }
 
 /// Does the daemon resync cover the script's surface pattern `pattern`
@@ -326,6 +237,7 @@ fn every_script_surface_is_covered_by_the_daemon_or_declared_install_time_only()
     let script_surfaces: BTreeSet<String> = resync_installed_surfaces()
         .into_iter()
         .chain(literal_pins)
+        .chain(SHELL_ONLY_WRITES.iter().map(|(path, _)| path.to_string()))
         .collect();
 
     let undecided: Vec<String> = script_surfaces
@@ -435,10 +347,8 @@ fn no_exclusion_based_staging_recipe_anywhere_an_operator_would_run_one() {
 /// its entry, so the daemon dropping a stale one is the accurate side.
 const DAEMON_ONLY_PRUNE_SURFACES: &[&str] = &[".loom/credentials.md.example"];
 
-/// Every pattern of EVERY `case` arm inside `<fn_name>()`, the catch-all `*`
-/// arm dropped. [`case_patterns`] reads the first arm only, which is all the
-/// surface classifiers need; `_manifest_prune_source_path()` has one arm per
-/// surface plus comments between them, so this reads on to the `esac`.
+/// Every pattern of the first `case` inside `<fn_name>()`, except the
+/// catch-all `*` arm.
 /// Anything between an arm's `)` and its `;;` is that arm's body, never a
 /// pattern.
 fn all_case_patterns(content: &str, fn_name: &str) -> BTreeSet<String> {

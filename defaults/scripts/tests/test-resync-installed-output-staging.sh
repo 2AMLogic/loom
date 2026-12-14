@@ -626,6 +626,57 @@ else
 fi
 drop_staging_of "$AGY" "$AGY-staging"
 
+echo "--- 12d: consumer notes under the skills tree are foreign dirt even on first install"
+SKILL=.agents/skills/loom-fixture/SKILL.md
+NOTES=.agents/skills/team/notes.md
+mkdir -p "$(dirname "$AGY_SRC/defaults/$SKILL")"
+printf '%s\n' '<!-- loom-managed-skill -->' 'shipped skill' > "$AGY_SRC/defaults/$SKILL"
+git -C "$AGY_SRC" add -- "defaults/$SKILL"
+git -C "$AGY_SRC" commit -qm "ship a generated skill"
+agy_consumer agy-with-foreign-skill
+agy_commit
+cat > "$AGY/.git/hooks/post-checkout" <<'HOOK'
+#!/usr/bin/env bash
+mkdir -p .agents/skills/team
+printf 'consumer notes\n' > .agents/skills/team/notes.md
+HOOK
+chmod +x "$AGY/.git/hooks/post-checkout"
+git -C "$AGY" config core.hooksPath "$AGY/.git/hooks"
+agy_run
+if [[ $AGY_RC -eq 0 && "$AGY_OUT" == *"OUTSIDE the resync-managed surfaces"* ]] \
+    && lists_path "$AGY_RECIPE" .agents/hooks.json && lists_path "$AGY_RECIPE" "$SKILL" \
+    && lists_path "$AGY_RECIPE" .gitattributes \
+    && ! lists_path "$AGY_RECIPE" "$NOTES"; then
+    pass "the staging recipe includes the generated registration and skill and warns about the notes"
+else
+    fail "the generated files or consumer notes were classified incorrectly (rc=$AGY_RC, out=$AGY_OUT)"
+fi
+if [[ -n "$AGY_RECIPE" ]] && (cd "$AGY-staging" && eval "$AGY_RECIPE") \
+    && [[ "$(git -C "$AGY-staging" diff --cached --name-only -- .agents)" == $'.agents/hooks.json\n'"$SKILL" \
+        && "$(git -C "$AGY-staging" status --porcelain -uall -- "$NOTES")" == "?? $NOTES" ]]; then
+    pass "applying the recipe leaves the consumer notes untracked"
+else
+    fail "applying the recipe did not stage exactly the two generated files under .agents"
+fi
+drop_staging_of "$AGY" "$AGY-staging"
+
+echo "--- 12e: pre-existing consumer notes suppress the direct resync landing hint"
+agy_consumer agy-direct-with-notes
+cp -R "$AGY_SRC/defaults" "$AGY/defaults"
+cp "$AGY_SRC/package.json" "$AGY/package.json"
+agy_commit
+mkdir -p "$(dirname "$AGY/$NOTES")"
+printf 'pre-existing consumer notes\n' > "$AGY/$NOTES"
+AGY_OUT="$(cd "$AGY" && LOOM_RESYNC_SKIP_USER_SCOPE=1 bash "$SCRIPT" 2>&1)"
+AGY_RC=$?
+if [[ $AGY_RC -eq 0 && -f "$AGY/.agents/hooks.json" && -f "$AGY/$SKILL" \
+    && "$AGY_OUT" != *"tree is dirty with only resync output"* \
+    && "$(git -C "$AGY" status --porcelain -uall -- "$NOTES")" == "?? $NOTES" ]]; then
+    pass "direct resync writes both generated files and leaves the notes outside its landing advice"
+else
+    fail "direct resync treated consumer notes as output (rc=$AGY_RC, out=$AGY_OUT)"
+fi
+
 # --- summary -----------------------------------------------------------------
 echo ""
 echo "========================================"

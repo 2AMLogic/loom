@@ -1147,8 +1147,8 @@ table_patterns() {
         printf '%s\n' $managed
     } | sort -u
 }
-# The first case arm of is_resync_surface_path(), as the Rust parity test
-# reads it: one pattern list, `\`-continued, up to the `)` that closes it.
+# The first case arm of is_resync_surface_path(): one pattern list,
+# `\`-continued, up to the `)` that closes it.
 land_patterns() {
     awk '
         /^is_resync_surface_path\(\) \{$/ { infn = 1; next }
@@ -1169,15 +1169,14 @@ LAND="$(land_patterns)"
 #    resync-installed.sh's #4285 field edit, and .loom/AGENTS.md is the guide
 #    the daemon's payload resync writes (Rule::Guide), which the script only
 #    creates when absent.
-#  - Land-only: .agents/hooks.json (#17432). land-resync-commit.sh names it
-#    outright; the classifier admits it only when _resync_agents_hooks_wiring
-#    proves the content (#17377), so a table entry here would accept any
-#    hooks.json and bypass that proof.
+#  - Land-only: .agents/hooks.json (#17432). The landing helper names the
+#    candidate path before checking its content. The classifier checks content
+#    via _resync_agents_hooks_wiring (#17377) outside its path table.
 EXTRAS=$'package.json\n.loom/AGENTS.md'
 PROVED=$'.agents/hooks.json'
 assert_eq "$(grep -vxF -f <(printf '%s\n' "$PROVED") <<<"$LAND")" "$(grep -vxF -f <(printf '%s\n' "$EXTRAS") <<<"$TABLE")" "the classifier's surface table mirrors is_resync_surface_path() exactly, save the declared differences"
 assert_eq "$(sort <<<"$EXTRAS")" "$(grep -xF -f <(printf '%s\n' "$EXTRAS") <<<"$TABLE" | sort)" "the classifier also knows the two paths only resync-installed.sh / the payload resync write"
-assert_eq "$PROVED" "$(grep -xF -f <(printf '%s\n' "$PROVED") <<<"$LAND")" "land-resync-commit.sh names .agents/hooks.json outright"
+assert_eq "$PROVED" "$(grep -xF -f <(printf '%s\n' "$PROVED") <<<"$LAND")" "land-resync-commit.sh names .agents/hooks.json as a candidate"
 assert_eq yes "$(grep -qF '[[ "$p" == .agents/hooks.json ]]' <<<"$SHARED_FN" && echo yes || echo no)" "the classifier admits .agents/hooks.json through its wiring proof"
 assert_eq "" "$(grep -xF -f <(printf '%s\n' "$PROVED") <<<"$TABLE")" "no table entry admits .agents/hooks.json without the proof"
 
