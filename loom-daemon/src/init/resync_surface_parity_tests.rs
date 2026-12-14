@@ -25,6 +25,11 @@
 //! `_manifest_prune_source_path()` plus the shared
 //! `_is_loom_pure_copy_surface_path()`; the tests compare the two sets in
 //! both directions.
+//!
+//! #17432 adds a third, mid-file: which surfaces the two shell STAGING
+//! classifiers accept, checked against the write inventory in both
+//! directions, so a surface missing from both at once cannot pass unnoticed
+//! again.
 
 use std::collections::BTreeSet;
 
@@ -137,6 +142,152 @@ fn the_two_surfaces_9345_reported_missing_are_present() {
             "{required} must stay in land-resync-commit.sh's is_resync_surface_path() (#9345)"
         );
     }
+}
+
+// ---------- staging parity (#17432) ----------
+//
+// The tests above pin which surfaces each side WRITES. Which surfaces each
+// STAGING classifier accepts is a third pair of hand-maintained lists:
+// `collect_resync_dirt()` decides what resync's own printed `git add --`
+// recipe names, `is_resync_surface_path()` what land-resync-commit.sh will
+// commit. `land_allowlist_matches_resync_installed_surfaces` compares those
+// two with each other only, so `.agents/hooks.json` was missing from both at
+// once: the run that had just written the registration printed a recipe
+// without it and warned about its own output, and the landing helper refused
+// it as "non-resync dirt" (#17432). Here the ground truth is the write
+// inventory -- the roots the daemon resync diffs, which the #10895 test ties
+// to the script -- and the agreement is checked in both directions: a surface
+// a resync writes is staged by both classifiers or is declared below, and
+// nothing else is staged.
+
+/// Inventory surfaces that neither shell classifier stages, each with why.
+/// An exact path, never a pattern: a declaration cannot make a neighbour
+/// eligible.
+const NOT_STAGED: &[(&str, &str)] = &[
+    (
+        ".claude/settings.json",
+        "the repo's own settings: the resync only merges Loom's hook entries into it \
+         (#13793), and staging the whole file would carry an operator's uncommitted \
+         permission or hook edit into a `chore: resync` commit",
+    ),
+    (
+        ".loom/AGENTS.md",
+        "the shell only creates it when absent (#13576) and never rewrites a present copy; \
+         neither staging classifier has ever named it, the difference \
+         test-resync-pr-upstream-defects.sh already records between its own classifier and \
+         land's list (#17435)",
+    ),
+    (
+        ".loom/credentials.md.example",
+        "a root only because surface_roots() walks defaults/.loom/, like its prune \
+         declaration above; the shell resync has no writer for it",
+    ),
+];
+
+/// The manifest entry that stands for an inventory surface: a child of a
+/// root the payload populates with files UNDER it, the root's own path
+/// otherwise (see `tree_roots`).
+fn inventory_entry(surface: &str, trees: &BTreeSet<String>) -> String {
+    if trees.contains(surface) {
+        format!("{surface}/probe")
+    } else {
+        surface.to_string()
+    }
+}
+
+/// Every surface a resync writes is staged by both shell classifiers, or is
+/// declared in [`NOT_STAGED`] with a reason that cannot rot; and no pattern
+/// either classifier stages names a surface no resync writes.
+#[test]
+fn every_resync_surface_is_staged_by_both_shell_classifiers_or_declared() {
+    use super::payload::surfaces::INSTALL_TIME_ONLY;
+
+    let defaults = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults");
+    let mut inventory = super::payload::resync_roots(&defaults);
+    inventory.push(crate::install_compat::INSTALL_METADATA_PATH.to_string());
+    let trees = tree_roots(&inventory);
+
+    let land = case_patterns(LAND_RESYNC_COMMIT, "is_resync_surface_path");
+    let resync = resync_installed_surfaces();
+    let declared: BTreeSet<&str> = NOT_STAGED.iter().map(|(p, _)| *p).collect();
+
+    for surface in &inventory {
+        let entry = inventory_entry(surface, &trees);
+        let staged = matches_arm(&entry, &land) && matches_arm(&entry, &resync);
+        assert!(
+            staged || declared.contains(surface.as_str()),
+            "a resync writes {surface}, but the shell staging classifiers do not both name \
+             it (land-resync-commit.sh's is_resync_surface_path(): {}, \
+             resync-installed.sh's collect_resync_dirt()/_is_loom_pure_copy_surface_path(): \
+             {}). The run's printed `git add --` recipe leaves the file out and \
+             land-resync-commit.sh refuses it as \"non-resync dirt\" (#17432). Add it to \
+             both, or declare it in NOT_STAGED with why.",
+            if matches_arm(&entry, &land) {
+                "names it"
+            } else {
+                "omits it"
+            },
+            if matches_arm(&entry, &resync) {
+                "names it"
+            } else {
+                "omits it"
+            },
+        );
+    }
+
+    // A declaration is exact and current: the surface is still written, is
+    // still staged by neither classifier, and says why.
+    for (surface, reason) in NOT_STAGED {
+        assert!(!reason.trim().is_empty(), "{surface} needs a reason");
+        assert!(
+            inventory.iter().any(|r| r == surface),
+            "{surface} is declared not staged, but no resync writes it any more; drop the \
+             declaration"
+        );
+        let entry = inventory_entry(surface, &trees);
+        assert!(
+            !matches_arm(&entry, &land) && !matches_arm(&entry, &resync),
+            "{surface} is declared not staged, but a shell classifier names it now; drop \
+             the declaration"
+        );
+    }
+
+    // And nothing else: a pattern both classifiers happen to agree on is not
+    // evidence that a resync writes it.
+    for pattern in land.union(&resync) {
+        let root = pattern.trim_end_matches("/*");
+        assert!(
+            inventory.iter().any(|r| r == root)
+                || INSTALL_TIME_ONLY.iter().any(|(p, _)| *p == root),
+            "the shell staging classifiers name {pattern}, which no resync writes: an \
+             unrelated path would become eligible for a `chore: resync` commit"
+        );
+    }
+}
+
+/// Named explicitly, so a future "simplification" of either list -- or a new
+/// entry in [`NOT_STAGED`] -- cannot quietly drop the one surface #17432 is
+/// about.
+#[test]
+fn the_registration_17432_reported_missing_is_staged_by_both_classifiers() {
+    let path = ".agents/hooks.json";
+    for (script, patterns) in [
+        (
+            "defaults/scripts/land-resync-commit.sh's is_resync_surface_path()",
+            case_patterns(LAND_RESYNC_COMMIT, "is_resync_surface_path"),
+        ),
+        (
+            "defaults/scripts/resync-installed.sh's collect_resync_dirt()",
+            case_patterns(RESYNC_INSTALLED, "collect_resync_dirt"),
+        ),
+    ] {
+        assert!(matches_arm(path, &patterns), "{path} must stay in {script} (#17432)");
+    }
+    assert!(
+        !NOT_STAGED.iter().any(|(p, _)| *p == path),
+        "{path} is the registration resync itself writes; declaring it not staged \
+         reintroduces #17432"
+    );
 }
 
 /// Does the daemon resync cover the script's surface pattern `pattern`
@@ -366,7 +517,7 @@ fn probe(pattern: &str) -> String {
 
 /// Does `entry` match one of the script's arm patterns? `/*` matches anything
 /// under the directory, as bash's `*` matches the rest of the word.
-fn shell_prunes(entry: &str, patterns: &BTreeSet<String>) -> bool {
+fn matches_arm(entry: &str, patterns: &BTreeSet<String>) -> bool {
     patterns.iter().any(|p| {
         p.strip_suffix('*')
             .map_or(p == entry, |prefix| entry.starts_with(prefix))
@@ -480,7 +631,7 @@ fn every_daemon_prune_surface_is_the_scripts_or_declared_daemon_only() {
             continue;
         }
         assert!(
-            shell_prunes(&entry, &shell) || DAEMON_ONLY_PRUNE_SURFACES.contains(&root.as_str()),
+            matches_arm(&entry, &shell) || DAEMON_ONLY_PRUNE_SURFACES.contains(&root.as_str()),
             "the daemon prunes an already-absent entry on {root} ({entry}) that \
              resync-installed.sh's _manifest_prune_source_path() never touches, so the two \
              prunes disagree. Add the arm to the script, or declare the surface in \
@@ -502,7 +653,7 @@ fn every_daemon_prune_surface_is_the_scripts_or_declared_daemon_only() {
              the declaration"
         );
         assert!(
-            !shell_prunes(surface, &shell),
+            !matches_arm(surface, &shell),
             "{surface} is declared daemon-only but _manifest_prune_source_path() now covers \
              it; drop the declaration"
         );
@@ -528,6 +679,6 @@ fn the_surfaces_neither_prune_touches_agree() {
         ".agents/hooks.json",
     ] {
         assert!(!surfaces::manifest_prune_eligible(entry), "the daemon prunes {entry}");
-        assert!(!shell_prunes(entry, &shell), "resync-installed.sh prunes {entry}");
+        assert!(!matches_arm(entry, &shell), "resync-installed.sh prunes {entry}");
     }
 }

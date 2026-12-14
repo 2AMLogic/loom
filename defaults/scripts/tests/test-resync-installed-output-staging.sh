@@ -28,6 +28,10 @@
 #       managed-surface list at all). Staging exactly what was printed left
 #       them out of the commit, and a run touching only them reported its own
 #       output as OUTSIDE the resync-managed surfaces.
+#   (4) #17432 -- `.agents/hooks.json`, the Antigravity bridge registration
+#       the run itself writes, was on no managed-surface list either, and on
+#       a checkout tracking nothing under `.agents/` Git collapsed the new
+#       directory to one `?? .agents/` entry that no exact entry could match.
 #
 # Usage:
 #   ./.loom/scripts/tests/test-resync-installed-output-staging.sh
@@ -472,6 +476,155 @@ if [[ "$(git -C "$DOG" status --porcelain -- .loom/scripts/stray.sh)" == "?? .lo
 else
     fail "(#6613) staging the list consumed the stray or the older deletion"
 fi
+
+echo ""
+echo "Test group 12: a .agents/hooks.json the run wrote reaches the recipe, in either checkout shape (#17432)"
+#
+# ensure_agents_hooks_json() registers the bridge the hooks walk installs, but
+# the registration was on neither staging classifier, so the recipe left out a
+# file the run had just written -- and, on a checkout tracking nothing under
+# .agents/, Git folded the new directory into one `?? .agents/` entry that
+# matched no surface at all, so the run warned about its own output too. An
+# exact classifier entry alone cannot cover that second shape: the status
+# read has to list the file itself.
+AGY_SRC="$WORKDIR/agy-source"
+mkdir -p "$AGY_SRC/defaults/hooks"
+git -C "$AGY_SRC" init -q -b main
+printf '{\n  "version": "9.9.9"\n}\n' > "$AGY_SRC/package.json"
+printf '#!/usr/bin/env bash\necho agy guard\n' > "$AGY_SRC/defaults/hooks/guard-agy-bridge.sh"
+chmod +x "$AGY_SRC/defaults/hooks/guard-agy-bridge.sh"
+git -C "$AGY_SRC" add -A >/dev/null 2>&1
+git -C "$AGY_SRC" commit -qm "source" >/dev/null 2>&1
+
+# agy_consumer <name> -> a consumer repo (no bridge installed yet; one hook of
+# its own so the hooks walk has a .loom/hooks/ to install into) whose base
+# commit is left for the caller to finish; sets AGY.
+agy_consumer() {
+    AGY="$WORKDIR/$1"
+    mkdir -p "$AGY/.loom/hooks"
+    git -C "$AGY" init -q -b main
+    printf '#!/usr/bin/env bash\necho mine\n' > "$AGY/.loom/hooks/mine.sh"
+    printf '{\n  "loom_version": "0.0.0",\n  "loom_commit": "old",\n  "install_date": "2020-01-01",\n  "installed_files": []\n}\n' \
+        > "$AGY/.loom/install-metadata.json"
+}
+agy_commit() {
+    git -C "$AGY" add -A >/dev/null 2>&1
+    git -C "$AGY" commit -qm "chore: install Loom v0.0.0" >/dev/null 2>&1
+}
+# agy_run -> resync AGY from AGY_SRC into a staging worktree at
+# $AGY-staging; sets AGY_OUT, AGY_RC and AGY_RECIPE.
+agy_run() {
+    AGY_OUT="$(cd "$AGY" && bash "$SCRIPT" --source "$AGY_SRC" --output "$AGY-staging" 2>&1)"
+    AGY_RC=$?
+    AGY_RECIPE="$(grep -E '^ *git add -- ' <<<"$AGY_OUT" | head -1)"
+}
+# agy_check <label> <status-letter> -- the recipe names the registration and
+# nothing wider, the run did not report it as outside the surfaces, and doing
+# exactly what the run printed stages it (git status letter <status-letter>)
+# and leaves none of the run's output unstaged.
+agy_check() {
+    local label="$1" code="$2" staged left
+    if [[ $AGY_RC -eq 0 ]]; then
+        pass "(#17432) $label: the run succeeds"
+    else
+        fail "(#17432) $label: the run failed (rc=$AGY_RC); out=$AGY_OUT"
+    fi
+    if lists_path "$AGY_RECIPE" .agents/hooks.json && ! lists_path "$AGY_RECIPE" .agents/; then
+        pass "(#17432) $label: the recipe stages the exact file .agents/hooks.json"
+    else
+        fail "(#17432) $label: the recipe does not name .agents/hooks.json exactly (recipe='$AGY_RECIPE')"
+    fi
+    if ! grep -q "OUTSIDE the resync-managed surfaces" <<<"$AGY_OUT"; then
+        pass "(#17432) $label: the registration is not reported as outside the resync-managed surfaces"
+    else
+        fail "(#17432) $label: the run reported its own registration as outside the resync-managed surfaces; out=$AGY_OUT"
+    fi
+    if [[ -n "$AGY_RECIPE" ]] && ( cd "$AGY-staging" && eval "$AGY_RECIPE" ); then
+        pass "(#17432) $label: the printed recipe applies cleanly in the staging worktree"
+    else
+        fail "(#17432) $label: the printed recipe could not be applied (recipe='$AGY_RECIPE')"
+    fi
+    staged="$(git -C "$AGY-staging" diff --cached --name-status | tr '\t' ' ')"
+    if grep -qxF -- "$code .agents/hooks.json" <<<"$staged"; then
+        pass "(#17432) $label: applying the recipe stages '$code .agents/hooks.json'"
+    else
+        fail "(#17432) $label: applying the recipe did not stage '$code .agents/hooks.json' (staged='$staged')"
+    fi
+    if git -C "$AGY-staging" show :.agents/hooks.json 2>/dev/null \
+          | jq -e '.["loom-guards"].PreToolUse[0].hooks[0].command == "../.loom/hooks/guard-agy-bridge.sh"' >/dev/null 2>&1; then
+        pass "(#17432) $label: the staged registration wires the bridge"
+    else
+        fail "(#17432) $label: the staged registration does not wire the bridge"
+    fi
+    left="$(git -C "$AGY-staging" status --porcelain | grep -vE '^[AMDR]  ' || true)"
+    if [[ -z "$left" ]]; then
+        pass "(#17432) $label: nothing the run wrote is left unstaged after applying the recipe"
+    else
+        fail "(#17432) $label: the recipe left resync output unstaged (left='$left')"
+    fi
+}
+
+echo "--- 12a: first creation, with a file already tracked under .agents/"
+agy_consumer agy-tracked-sibling
+mkdir -p "$AGY/.agents"
+printf 'team notes\n' > "$AGY/.agents/notes.md"
+agy_commit
+agy_run
+if grep -qF "created   .agents/hooks.json" <<<"$AGY_OUT" && [[ -f "$AGY-staging/.agents/hooks.json" ]]; then
+    pass "(#17432) 12a: the run created the registration in the staging worktree"
+else
+    fail "(#17432) 12a: the run did not create the registration; out=$AGY_OUT"
+fi
+if [[ "$(git -C "$AGY-staging" status --porcelain -- .agents)" == $'?? .agents/hooks.json' ]]; then
+    pass "(#17432) 12a: Git reports the new registration as its own status entry"
+else
+    fail "(#17432) 12a: unexpected status under .agents/ (status=$(git -C "$AGY-staging" status --porcelain -- .agents))"
+fi
+agy_check "12a" A
+drop_staging_of "$AGY" "$AGY-staging"
+
+echo "--- 12b: first creation, with nothing tracked under .agents/"
+agy_consumer agy-nothing-tracked
+agy_commit
+agy_run
+if [[ -z "$(git -C "$AGY" ls-tree -r --name-only HEAD -- .agents)" ]]; then
+    pass "(#17432) 12b: fixture precondition: the base commit tracks nothing under .agents/"
+else
+    fail "(#17432) 12b: fixture precondition unmet: the base commit already tracks a path under .agents/"
+fi
+if grep -qF "created   .agents/hooks.json" <<<"$AGY_OUT" && [[ -f "$AGY-staging/.agents/hooks.json" ]]; then
+    pass "(#17432) 12b: the run created the registration in a staging worktree that had no .agents/"
+else
+    fail "(#17432) 12b: the run did not create the registration; out=$AGY_OUT"
+fi
+agy_check "12b" A
+drop_staging_of "$AGY" "$AGY-staging"
+
+echo "--- 12c: a tracked registration the run updates"
+agy_consumer agy-updated
+mkdir -p "$AGY/.agents"
+cat > "$AGY/.agents/hooks.json" <<'JSON'
+{
+  "repo-skills-handoff": {
+    "Stop": [{"type": "command", "command": "./handoff.sh"}]
+  }
+}
+JSON
+agy_commit
+agy_run
+if grep -qF "updated   .agents/hooks.json" <<<"$AGY_OUT"; then
+    pass "(#17432) 12c: the run updated the tracked registration"
+else
+    fail "(#17432) 12c: the run did not report updating the tracked registration; out=$AGY_OUT"
+fi
+agy_check "12c" M
+if git -C "$AGY-staging" show :.agents/hooks.json 2>/dev/null \
+      | jq -e '.["repo-skills-handoff"].Stop[0].command == "./handoff.sh"' >/dev/null 2>&1; then
+    pass "(#17432) 12c: the staged registration keeps the repo's own bundle beside loom-guards"
+else
+    fail "(#17432) 12c: the staged registration lost the repo's own bundle"
+fi
+drop_staging_of "$AGY" "$AGY-staging"
 
 # --- summary -----------------------------------------------------------------
 echo ""

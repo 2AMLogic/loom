@@ -4983,17 +4983,6 @@ _resync_migrated_this_run() {
     return 1
 }
 
-# #16396: whether any of this run's migration outputs lies under the
-# directory prefix `dir/` (the collapsed form git reports an untracked
-# directory in).
-_resync_migrated_under() {
-    local dir="$1" e
-    for e in ${RESYNC_MIGRATED_PATHS[@]+"${RESYNC_MIGRATED_PATHS[@]}"}; do
-        [[ "$e" == "$dir"* ]] && return 0
-    done
-    return 1
-}
-
 collect_resync_dirt() {
     [[ "$RESYNC_DIRT_COLLECTED" -eq 1 ]] && return 0
     RESYNC_DIRT_COLLECTED=1
@@ -5005,11 +4994,21 @@ collect_resync_dirt() {
     # C-quotes a path with a non-ASCII byte
     # (`".loom/docs/caf\303\251.md"`), which no longer equals the literal
     # path `remove_retired_files()` recorded. `-z` emits every path verbatim.
+    #
+    # `-uall` (#17432): every untracked file is listed itself. The default
+    # `-unormal` collapses a directory no file of which is tracked into one
+    # `?? <dir>/` entry, and that entry matches no surface pattern below
+    # however many managed files the run just wrote inside it. A first-ever
+    # `.agents/hooks.json` came out as `?? .agents/` and was classed as
+    # foreign dirt; the same collapse hid `.claude/` and `.github/` output
+    # on a checkout that tracked nothing there. Listing the files one by one
+    # also keeps a stray beside this run's output out of the recipe, where
+    # the collapsed entry staged the whole directory.
     local line path src
     local -a status_records=()
     while IFS= read -r -d '' line; do
         status_records+=("$line")
-    done < <(git -C "$WRITE_ROOT" status --porcelain=v1 -z -unormal 2>/dev/null)
+    done < <(git -C "$WRITE_ROOT" status --porcelain=v1 -z -uall 2>/dev/null)
     [[ "${#status_records[@]}" -eq 0 ]] && return 0
 
     local i=0
@@ -5032,23 +5031,6 @@ collect_resync_dirt() {
         # path as a retirement and leave the move half-committed.
         if _resync_migrated_this_run "$path"; then
             RESYNC_DIRT_PATHS+=("$path")
-            continue
-        fi
-        # Git reports an untracked DIRECTORY collapsed (`?? .loom-project/`).
-        # When this run's migration wrote under it, classify its files one by
-        # one: the recipe stages exactly the moved files, and anything else the
-        # repo keeps there stays the foreign dirt it always was. Staging the
-        # collapsed directory instead would sweep those in (#9141).
-        if [[ "${line:0:2}" == "??" && "$path" == */ ]] && _resync_migrated_under "$path"; then
-            local sub subpath
-            while IFS= read -r -d '' sub; do
-                subpath="${sub:3}"
-                if _resync_migrated_this_run "$subpath"; then
-                    RESYNC_DIRT_PATHS+=("$subpath")
-                else
-                    RESYNC_FOREIGN_DIRT=1
-                fi
-            done < <(git -C "$WRITE_ROOT" status --porcelain=v1 -z -uall -- "$path" 2>/dev/null)
             continue
         fi
         if _is_loom_pure_copy_surface_path "$path"; then
@@ -5087,8 +5069,14 @@ collect_resync_dirt() {
             # so a run that changed it reported its own output as foreign
             # dirt (#15519). `.loom/README.md` is the destination-gated copy
             # of defaults/.loom-README.md (#15718), a single-file surface of
-            # the same kind as .claude/README.md.
-            .claude/commands/loom/*|.claude/agents/*|.claude/README.md|.github/CONFIGURATION.md|.loom/README.md|.github/labels.yml|.loom/install-metadata.json|.loom/CLAUDE.md|.gitattributes|.gitignore|.agents/skills/*|.loom/pricing.json)
+            # the same kind as .claude/README.md. `.agents/hooks.json` is
+            # ensure_agents_hooks_json()'s output (#17277): it was on neither
+            # classifier, so a run that had just written the registration
+            # printed a recipe without it and warned about its own output
+            # (#17432). Like `.gitignore` it is co-owned -- sibling top-level
+            # bundles in it are the repo's -- and accepted for the same
+            # reason: the run only ever merges the `"loom-guards"` key.
+            .claude/commands/loom/*|.claude/agents/*|.claude/README.md|.github/CONFIGURATION.md|.loom/README.md|.github/labels.yml|.loom/install-metadata.json|.loom/CLAUDE.md|.gitattributes|.gitignore|.agents/skills/*|.loom/pricing.json|.agents/hooks.json)
                 RESYNC_DIRT_PATHS+=("$path")
                 ;;
             *)

@@ -92,6 +92,12 @@
 #        a release retired (deleted)         dirt" any more (#15519)
 #   (s)  .loom/README.md modified alone     -> lands on origin; not "non-resync
 #                                              dirt" (#15718)
+#   (t)  a .agents/hooks.json a real resync  -> --dry-run accepts it and lists
+#        wrote, alone in the tree (#17432)     it as the path it would stage;
+#                                              the real run lands exactly it
+#   (t2) an unrelated dirty sibling under     -> named as non-resync dirt and
+#        .agents/ beside that registration     in no staging recipe; nothing is
+#        (untracked, or modified tracked)      committed or pushed
 #
 # Usage:
 #   ./.loom/scripts/tests/test-land-resync-commit.sh
@@ -1086,6 +1092,162 @@ if [[ -z "$(git -C "$S" status --porcelain)" ]]; then
     pass "the primary checkout is clean afterwards (nothing was left behind as dirt)"
 else
     fail "the primary checkout is clean afterwards (status=$(git -C "$S" status --porcelain))"
+fi
+
+echo ""
+echo "=== (t) a resync-generated .agents/hooks.json alone is resync dirt: --dry-run names it, and it lands (#17432) ==="
+# What resync-installed.sh leaves behind when it registers the Antigravity
+# bridge (#17277): before #17432 the path was on no surface list, so this
+# script refused the registration its own sibling had just written as
+# "non-resync dirt". The registration here is the real writer's output: a
+# minimal --source that ships only the bridge is resynced into the primary,
+# and everything that run wrote but .agents/hooks.json is committed first.
+RESYNC="$HELPERS_DIR/resync-installed.sh"
+AGY_SRC="$WORKDIR/agy-source"
+FAKE_DAEMON="$WORKDIR/fake-loom-daemon"
+mkdir -p "$AGY_SRC/defaults/hooks"
+printf '{\n  "version": "9.9.9"\n}\n' > "$AGY_SRC/package.json"
+printf '#!/usr/bin/env bash\necho agy guard\n' > "$AGY_SRC/defaults/hooks/guard-agy-bridge.sh"
+chmod +x "$AGY_SRC/defaults/hooks/guard-agy-bridge.sh"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$FAKE_DAEMON"
+chmod +x "$FAKE_DAEMON"
+
+# agy_leave_registration <clone-name> -> resync $AGY_SRC into the primary
+# checkout $WORKDIR/<clone-name>, then commit and push all of that run's
+# output but .agents/hooks.json: the resync-generated registration is left as
+# the checkout's only dirt.
+agy_leave_registration() {
+    local R="$WORKDIR/$1"
+    # The fixture is the cwd: resync-installed.sh resolves the repo it writes
+    # from where it is invoked, never from a checkout the suite was launched
+    # from.
+    ( cd "$R" && LOOM_RESYNC_SKIP_USER_SCOPE=1 LOOM_DAEMON_BIN="$FAKE_DAEMON" \
+        bash "$RESYNC" --source "$AGY_SRC" >"$WORKDIR/agy-resync-$1.out" 2>&1 )
+    if [[ ! -f "$R/.agents/hooks.json" ]]; then
+        fail "fixture: resync-installed.sh did not generate .agents/hooks.json in $1 (is jq installed?); out=$(sed 's/\x1b\[[0-9;]*m//g' "$WORKDIR/agy-resync-$1.out" | tr '\n' ' ')"
+        return 1
+    fi
+    git -C "$R" add -A -- . ':(exclude).agents/hooks.json'
+    git -C "$R" commit -q -m "scaffold: the rest of the resync output"
+    git -C "$R" push -q origin main
+}
+# staged_list <output> -- the paths a --dry-run listed as the ones it would
+# stage, one per line (empty when it refused before printing any).
+staged_list() { sed 's/\x1b\[[0-9;]*m//g' | sed -n 's/^\[dry-run\]     //p'; }
+
+gh_stub_reset
+make_origin origin-t
+make_primary origin-t primary-t
+T="$WORKDIR/primary-t"
+agy_leave_registration primary-t
+if [[ "$(git -C "$T" status --porcelain --untracked-files=all)" == "?? .agents/hooks.json" ]]; then
+    pass "fixture: the resync-generated registration is the primary checkout's only dirt"
+else
+    fail "fixture: expected .agents/hooks.json as the only dirt (status=$(git -C "$T" status --porcelain --untracked-files=all))"
+fi
+T_HEAD_BEFORE="$(git -C "$T" rev-parse HEAD)"
+OUT="$(cd "$T" && "$SCRIPT" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 0 ]] && grep -q "Would commit 1 resync-managed path(s)" <<< "$OUT" && \
+   ! grep -qi "non-resync dirt" <<< "$OUT"; then
+    pass "--dry-run accepts a resync-generated .agents/hooks.json as resync dirt, not a refusal"
+else
+    fail "--dry-run accepts a resync-generated .agents/hooks.json as resync dirt, not a refusal (rc=$RC, out=$OUT)"
+fi
+if [[ "$(staged_list <<< "$OUT")" == ".agents/hooks.json" ]]; then
+    pass "--dry-run lists exactly .agents/hooks.json as the path it would stage"
+else
+    fail "--dry-run did not list .agents/hooks.json as the path it would stage (list='$(staged_list <<< "$OUT")')"
+fi
+if [[ -z "$(git -C "$T" diff --cached --name-only)" && "$(git -C "$T" rev-parse HEAD)" == "$T_HEAD_BEFORE" ]]; then
+    pass "the dry run staged nothing and moved nothing"
+else
+    fail "the dry run mutated the index or HEAD"
+fi
+OUT="$(cd "$T" && "$SCRIPT" 2>&1)"; RC=$?
+ORIGIN_T="$WORKDIR/origin-t.git"
+LANDED_T="$(git --git-dir="$ORIGIN_T" show --format= --name-status main | tr '\t' ' ')"
+if [[ $RC -eq 0 ]] && grep -q "pushed" <<< "$OUT" && [[ "$LANDED_T" == "A .agents/hooks.json" ]]; then
+    pass "the landed commit is exactly the registration, under the resync subject"
+else
+    fail "the landed commit is exactly the registration, under the resync subject (rc=$RC, landed='$LANDED_T', out=$OUT)"
+fi
+if [[ "$(git --git-dir="$ORIGIN_T" log -1 --format='%s' main)" == "chore: resync installed Loom surfaces" ]] \
+   && cmp -s <(git --git-dir="$ORIGIN_T" show main:.agents/hooks.json) "$T/.agents/hooks.json"; then
+    pass "origin carries the registration byte for byte as the run wrote it"
+else
+    fail "origin's registration differs from the one the run wrote"
+fi
+if [[ -z "$(git -C "$T" status --porcelain)" ]]; then
+    pass "the primary checkout is clean afterwards (nothing was left behind as dirt)"
+else
+    fail "the primary checkout is clean afterwards (status=$(git -C "$T" status --porcelain))"
+fi
+
+echo ""
+echo "=== (t2) an unrelated dirty sibling under .agents/ stays out of the staging recipe and is refused as non-resync dirt (#17432) ==="
+# .agents/ is a directory other tools write too. Admitting .agents/hooks.json
+# must not admit its neighbours: dirty or not, tracked or not, a sibling the
+# resync did not write is foreign dirt, and nothing at all is committed.
+gh_stub_reset
+make_origin origin-t2
+make_primary origin-t2 primary-t2
+T2="$WORKDIR/primary-t2"
+mkdir -p "$T2/.agents"
+printf 'team notes\n' > "$T2/.agents/notes.md"
+git -C "$T2" add -A
+git -C "$T2" commit -q -m "scaffold: a tracked sibling under .agents/"
+git -C "$T2" push -q origin main
+agy_leave_registration primary-t2
+ORIGIN_T2="$WORKDIR/origin-t2.git"
+T2_HEAD_BEFORE="$(git -C "$T2" rev-parse HEAD)"
+T2_ORIGIN_BEFORE="$(git --git-dir="$ORIGIN_T2" rev-parse main)"
+# (t2a) an UNTRACKED sibling beside the registration.
+printf 'scratch\n' > "$T2/.agents/scratch.md"
+OUT="$(cd "$T2" && "$SCRIPT" --dry-run 2>&1)"; RC=$?
+if [[ $RC -ne 0 ]] && grep -qi "non-resync dirt" <<< "$OUT" && grep -qF ".agents/scratch.md" <<< "$OUT"; then
+    pass "--dry-run refuses an untracked sibling under .agents/ and names it as non-resync dirt"
+else
+    fail "--dry-run refuses an untracked sibling under .agents/ and names it as non-resync dirt (rc=$RC, out=$OUT)"
+fi
+if [[ -z "$(staged_list <<< "$OUT")" ]] && ! grep -q "Would commit" <<< "$OUT"; then
+    pass "no staging recipe is printed for a tree that holds the untracked sibling"
+else
+    fail "a staging recipe was printed beside the untracked sibling (list='$(staged_list <<< "$OUT")')"
+fi
+if [[ -z "$(git -C "$T2" diff --cached --name-only)" ]]; then
+    pass "the refused dry run staged nothing"
+else
+    fail "the refused dry run staged something (staged=$(git -C "$T2" diff --cached --name-only))"
+fi
+# (t2b) a MODIFIED TRACKED sibling: the shape a neighbour tool's config file
+# takes once it is committed.
+rm -f "$T2/.agents/scratch.md"
+printf 'edited notes\n' > "$T2/.agents/notes.md"
+OUT="$(cd "$T2" && "$SCRIPT" --dry-run 2>&1)"; RC=$?
+if [[ $RC -ne 0 ]] && grep -qi "non-resync dirt" <<< "$OUT" && grep -qF ".agents/notes.md" <<< "$OUT"; then
+    pass "--dry-run refuses a modified tracked sibling under .agents/ and names it as non-resync dirt"
+else
+    fail "--dry-run refuses a modified tracked sibling under .agents/ and names it as non-resync dirt (rc=$RC, out=$OUT)"
+fi
+if [[ -z "$(staged_list <<< "$OUT")" ]]; then
+    pass "the modified sibling appears in no staging recipe"
+else
+    fail "the modified sibling appeared in a staging recipe (list='$(staged_list <<< "$OUT")')"
+fi
+# And the real run on that tree: nothing committed, nothing pushed.
+OUT="$(cd "$T2" && "$SCRIPT" 2>&1)"; RC=$?
+if [[ $RC -ne 0 ]] && grep -qi "non-resync dirt" <<< "$OUT" && ! grep -q "pushed" <<< "$OUT" \
+   && [[ "$(git -C "$T2" rev-parse HEAD)" == "$T2_HEAD_BEFORE" ]] \
+   && [[ "$(git --git-dir="$ORIGIN_T2" rev-parse main)" == "$T2_ORIGIN_BEFORE" ]] \
+   && ! git --git-dir="$ORIGIN_T2" cat-file -e main:.agents/hooks.json 2>/dev/null; then
+    pass "the real run commits and pushes nothing while the sibling is dirty"
+else
+    fail "the real run committed or pushed beside the dirty sibling (rc=$RC, out=$OUT)"
+fi
+if [[ "$(git -C "$T2" status --porcelain --untracked-files=all)" == $' M .agents/notes.md\n?? .agents/hooks.json' ]]; then
+    pass "the tree is left exactly as dirty as before (both paths, nothing staged)"
+else
+    fail "the refused run altered the working tree (status=$(git -C "$T2" status --porcelain --untracked-files=all | tr '\n' ';'))"
 fi
 
 echo ""

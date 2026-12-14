@@ -306,13 +306,21 @@ fi
 # #15718: `.loom/README.md` (the destination-gated copy of
 # `defaults/.loom-README.md`) joins the list with its sibling's own
 # `collect_resync_dirt()` arm, so the parity test keeps the two equal.
+#
+# #17432: `.agents/hooks.json` (the Antigravity hook registration
+# `ensure_agents_hooks_json()` writes, #17277) was missing from both lists the
+# same way, so a landing of a resync that had just written it was refused.
+# Co-owned like `.gitignore` -- the repo's own hook bundles live beside
+# `"loom-guards"` -- and accepted for the same reason: a registration left
+# out of the commit never reaches another checkout, where the Antigravity
+# guards then never fire.
 is_resync_surface_path() {
     case "$1" in
         .loom/hooks/* | .loom/scripts/* | .loom/roles/* | .loom/docs/* | \
             .loom/bin/* | .loom/runtimes/* | .agents/skills/* | \
             .claude/commands/loom/* | .claude/agents/* | .claude/README.md | .claude/biome.jsonc | \
             .github/CONFIGURATION.md | .loom/README.md | .github/labels.yml | .loom/biome.jsonc | .loom/CLAUDE.md | \
-            .loom/install-metadata.json | .gitattributes | .gitignore | .loom/pricing.json)
+            .loom/install-metadata.json | .gitattributes | .gitignore | .loom/pricing.json | .agents/hooks.json)
             return 0
             ;;
         *)
@@ -517,7 +525,12 @@ require_identity() {
 RESYNC_SHA=""
 if [[ "${#RESYNC_PATHS[@]}" -gt 0 ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        note "[dry-run] Would commit ${#RESYNC_PATHS[@]} resync-managed path(s) as '$RESYNC_COMMIT_SUBJECT',"
+        # Each path is listed (#17432) so a preview shows exactly what would
+        # be staged, as resync-installed.sh's --output recipe does.
+        note "[dry-run] Would commit ${#RESYNC_PATHS[@]} resync-managed path(s) as '$RESYNC_COMMIT_SUBJECT':"
+        for p in "${RESYNC_PATHS[@]}"; do
+            note "[dry-run]     $p"
+        done
         note "[dry-run] then attempt to land it onto '$DEFAULT_BRANCH' (never rebasing, never force/bypass-pushing)."
         exit "$EXIT_OK"
     fi

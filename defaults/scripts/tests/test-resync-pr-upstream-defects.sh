@@ -1163,14 +1163,23 @@ land_patterns() {
 TABLE="$(table_patterns "$SHARED_FN")" || exit 1
 LAND="$(land_patterns)"
 [[ -n "$LAND" ]] || { echo "FATAL: could not read is_resync_surface_path() from $LAND_RESYNC" >&2; exit 1; }
-# Two paths are resync output that land-resync-commit.sh's list does not name,
-# each for a documented reason: package.json is resync-installed.sh's #4285
-# field edit, and .loom/AGENTS.md is the guide the daemon's payload resync
-# writes (Rule::Guide), which the script only creates when absent. Everything
-# else must agree with land's list exactly.
+# The two lists differ only as declared:
+#  - Table-only: two paths are resync output that land-resync-commit.sh's list
+#    does not name, each for a documented reason: package.json is
+#    resync-installed.sh's #4285 field edit, and .loom/AGENTS.md is the guide
+#    the daemon's payload resync writes (Rule::Guide), which the script only
+#    creates when absent.
+#  - Land-only: .agents/hooks.json (#17432). land-resync-commit.sh names it
+#    outright; the classifier admits it only when _resync_agents_hooks_wiring
+#    proves the content (#17377), so a table entry here would accept any
+#    hooks.json and bypass that proof.
 EXTRAS=$'package.json\n.loom/AGENTS.md'
-assert_eq "$LAND" "$(grep -vxF -f <(printf '%s\n' "$EXTRAS") <<<"$TABLE")" "the classifier's surface table mirrors is_resync_surface_path() exactly"
+PROVED=$'.agents/hooks.json'
+assert_eq "$(grep -vxF -f <(printf '%s\n' "$PROVED") <<<"$LAND")" "$(grep -vxF -f <(printf '%s\n' "$EXTRAS") <<<"$TABLE")" "the classifier's surface table mirrors is_resync_surface_path() exactly, save the declared differences"
 assert_eq "$(sort <<<"$EXTRAS")" "$(grep -xF -f <(printf '%s\n' "$EXTRAS") <<<"$TABLE" | sort)" "the classifier also knows the two paths only resync-installed.sh / the payload resync write"
+assert_eq "$PROVED" "$(grep -xF -f <(printf '%s\n' "$PROVED") <<<"$LAND")" "land-resync-commit.sh names .agents/hooks.json outright"
+assert_eq yes "$(grep -qF '[[ "$p" == .agents/hooks.json ]]' <<<"$SHARED_FN" && echo yes || echo no)" "the classifier admits .agents/hooks.json through its wiring proof"
+assert_eq "" "$(grep -xF -f <(printf '%s\n' "$PROVED") <<<"$TABLE")" "no table entry admits .agents/hooks.json without the proof"
 
 # =====================================================================
 # 4. The prose: each role carries the rule once, with its dispositions
