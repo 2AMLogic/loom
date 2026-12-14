@@ -2916,6 +2916,12 @@ assert_allow "write-confinement (#16995): printing CDPATH leaves the binding alo
     'printf "%s\n" CDPATH; pushd src && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a literal directory test preserves CDPATH lookup" \
     'CDPATH=.; builtin test -d src; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a literal bracket directory test preserves CDPATH lookup" \
+    'CDPATH=.; [ -d src ]; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): quoted bracket test arguments preserve CDPATH lookup" \
+    'CDPATH=.; builtin "[" "-d" src "]"; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): the bracket test requires a closing bracket" \
+    'CDPATH=.; [ -d src wrong; pushd src; mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): a printf assignment invalidates the earlier CDPATH binding" \
     'CDPATH=; printf -v CDPATH %s ./src; builtin pushd src && mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
 assert_allow_env "write-confinement (#16995): a fresh temporary CDPATH applies after an external command" \
@@ -3062,8 +3068,12 @@ assert_allow "write-confinement (#16995): a failed pop leaves the entry for a la
     "pushd -n \"$WT_LINKED_DIR\"; pushd -n ./missing-16962; popd; popd -n; popd; mkdir -p ." "$_P16962_MAIN"
 assert_allow "write-confinement (#16995): both possible pop destinations are worktree-local" \
     'pushd -n src; git status --short; builtin popd; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): done preserves the directory saved before the loop" \
+    'pushd src; while false; do cd missing-sub-16995 2>/dev/null; done; popd; mkdir -p .' "$WT_LINKED_DIR"
 # Both destinations below are worktree-local. Compare the scanner records
 # directly so an allow verdict alone cannot hide a missing failure path.
+_pop16995_saved="$WT_LINKED_DIR/saved-16995"
+mkdir -p "$_pop16995_saved"
 _pop16995_env="$TEST_REPO/pop-cwd.bash"
 _pop16995_log="$TEST_REPO/pop-cwd.log"
 cat >"$_pop16995_env" <<'EOF'
@@ -3078,12 +3088,12 @@ awk() {
 }
 EOF
 TOTAL=$((TOTAL + 1))
-if make_input 'pushd src; prepare-build; builtin popd; mkdir -p .' "$WT_LINKED_DIR" \
+if make_input "pushd \"$WT_LINKED_DIR\"; if true; then rmdir saved-16995; fi; builtin popd; mkdir -p ." "$_pop16995_saved" \
     | env "BASH_ENV=$_pop16995_env" "LOOM_TEST_POP_CWD_LOG=$_pop16995_log" "$GUARD" &&
-    grep -Fxq "$WT_LINKED_DIR"$'\037.' "$_pop16995_log" &&
-    grep -Fxq "$WT_LINKED_DIR/src"$'\037.' "$_pop16995_log"; then
+    grep -Fxq "\"$WT_LINKED_DIR\""$'\037.' "$_pop16995_log" &&
+    grep -Fxq "$_pop16995_saved"$'\037.' "$_pop16995_log"; then
     PASS=$((PASS + 1))
-    echo -e "  ${GREEN}PASS${NC}: write-confinement (#16995): an intervening command can leave popd in either directory"
+    echo -e "  ${GREEN}PASS${NC}: write-confinement (#16995): removing the saved directory can leave popd in either directory"
 else
     FAIL=$((FAIL + 1))
     echo -e "  ${RED}FAIL${NC}: write-confinement (#16995): expected both worktree-local popd destinations"

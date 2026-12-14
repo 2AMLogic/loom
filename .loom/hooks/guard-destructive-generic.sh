@@ -14348,6 +14348,8 @@ function track_write_control(text,   word, size) {
             if (control_closer[control_depth] == word) {
                 join_control_stack(control_depth)
                 control_depth--
+                write_control_closed = 1
+                return size - length(text) + length(word)
             }
             return size - length(text)
         }
@@ -14486,6 +14488,11 @@ function write_lookup_observer(verb, words, arg, count, text) {
     if (verb == "set")
         return (count == arg && words[arg] ~ /^[-+]m$/) ||
                (count == arg + 1 && words[arg] ~ /^[-+]o$/ && words[arg + 1] == "monitor")
+    if (verb == "[") {
+        if (count != arg + 2 || cmdword_static(words[count]) != "]") return 0
+        count--
+        verb = "test"
+    }
     if (verb !~ /^(echo|printf|pwd|:|true|false|test|dirs|unset|export|readonly|declare|typeset|local)$/ ||
         write_options_redirected || glued) return 0
     # A literal directory predicate only observes the filesystem. Other test
@@ -14544,7 +14551,7 @@ function read_write_set_options(words, count, first,   k, word, enable, option) 
 function record_write_command(word, text,   verb, changed, cdable_change, value, scope, conditional, words, count, arg, binding, k, known, moves, posix, allexport, limit) {
     if (text == "") {
         verb = cmdword_static(word)
-        if (verb !~ /^(cd|pushd|popd|dirs|echo|printf|pwd|:|true|false|test|shopt|set|unset|readonly|declare|typeset|enable|eval|source|\.|builtin|command)$/ &&
+        if (verb !~ /^(cd|pushd|popd|dirs|echo|printf|pwd|:|true|false|test|\[|shopt|set|unset|readonly|declare|typeset|enable|eval|source|\.|builtin|command)$/ &&
             word !~ /[<>]/ && !write_function_binding(verb)) {
             invalidate_write_directory_probes()
             return ""
@@ -16918,6 +16925,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
 
             if (!redir_entry[i - 1]) write_negated = 0
             simple_start = 1
+            write_control_closed = 0
             save_write_directory_state(i)
             entry_cwd_change[i] = cwd_change
             entry_stack_change[i] = stack_change
@@ -17125,7 +17133,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             }
 
             stack_builtin = ""
-            if (!contseg[i] && !testseg[i] && !sudo_stripped) {
+            # A compound closer can carry redirects, but has no simple command.
+            if (!contseg[i] && !testseg[i] && !sudo_stripped && !write_control_closed) {
                 if (track_dirstack_assignment(substr(wsegs[i], simple_start))) pend_unknown = 0
                 else if (command_word != "" || declaration != "")
                     stack_builtin = record_write_command(command_word, declaration)
