@@ -2914,6 +2914,8 @@ assert_allow_env "write-confinement (#16995): a temporary CDPATH leaves the call
     "CDPATH=$WT_LINKED_DIR" 'CDPATH= true; command pushd src && mkdir -p .' "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16995): printing CDPATH leaves the binding alone" \
     'printf "%s\n" CDPATH; pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a literal directory test preserves CDPATH lookup" \
+    'CDPATH=.; builtin test -d src; pushd src; mkdir -p .' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): a printf assignment invalidates the earlier CDPATH binding" \
     'CDPATH=; printf -v CDPATH %s ./src; builtin pushd src && mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
 assert_allow_env "write-confinement (#16995): a fresh temporary CDPATH applies after an external command" \
@@ -3010,6 +3012,14 @@ assert_deny_reason_matches "write-confinement (#16962): readonly PWD can report 
     'readonly PWD; command pushd src || mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16962): a declaration can assign and mark a directory variable readonly together" \
     'declare -r OLDPWD=.; command pushd src || mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): an expanded value can still mark OLDPWD readonly" \
+    'declare "-r" OLDPWD="$PWD"; pushd src || mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
+for _decl16995 in declare readonly 'declare -r --'; do
+    assert_allow "write-confinement (#16995): $_decl16995 preserves cwd tracking for an unrelated assignment" \
+        "$_decl16995 "'build="$PWD/build"; pushd src; mkdir -p .' "$WT_LINKED_DIR"
+done
+assert_allow "write-confinement (#16995): a subshell's readonly PWD leaves parent cwd tracking intact" \
+    '(readonly PWD); pushd src; mkdir -p .' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16962): an exiting failure handler leaves the successful push destination" \
     'command pushd hooks || exit 1; mkdir -p rel.txt' "$_P16962_HOOKS" "$_P16962_MAIN/defaults"
 assert_deny_reason_matches "write-confinement (#16962): a wrapped and quoted stack clear leaves the cwd in place" \
@@ -3052,6 +3062,32 @@ assert_allow "write-confinement (#16995): a failed pop leaves the entry for a la
     "pushd -n \"$WT_LINKED_DIR\"; pushd -n ./missing-16962; popd; popd -n; popd; mkdir -p ." "$_P16962_MAIN"
 assert_allow "write-confinement (#16995): both possible pop destinations are worktree-local" \
     'pushd -n src; git status --short; builtin popd; mkdir -p .' "$WT_LINKED_DIR"
+# Both destinations below are worktree-local. Compare the scanner records
+# directly so an allow verdict alone cannot hide a missing failure path.
+_pop16995_env="$TEST_REPO/pop-cwd.bash"
+_pop16995_log="$TEST_REPO/pop-cwd.log"
+cat >"$_pop16995_env" <<'EOF'
+awk() {
+    if [[ -z "${WRITE_SHELL_WORDS:-}" ]]; then
+        command awk "$@"
+        return
+    fi
+    local output
+    output=$(command awk "$@") || return
+    printf '%s\n' "$output" | tee -a "$LOOM_TEST_POP_CWD_LOG"
+}
+EOF
+TOTAL=$((TOTAL + 1))
+if make_input 'pushd src; prepare-build; builtin popd; mkdir -p .' "$WT_LINKED_DIR" \
+    | env "BASH_ENV=$_pop16995_env" "LOOM_TEST_POP_CWD_LOG=$_pop16995_log" "$GUARD" &&
+    grep -Fxq "$WT_LINKED_DIR"$'\037.' "$_pop16995_log" &&
+    grep -Fxq "$WT_LINKED_DIR/src"$'\037.' "$_pop16995_log"; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: write-confinement (#16995): an intervening command can leave popd in either directory"
+else
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: write-confinement (#16995): expected both worktree-local popd destinations"
+fi
 assert_allow "write-confinement (#16995): an unproven push to dot retains the worktree cwd" \
     'git status --short; pushd .; mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): redundant dot components retain the worktree cwd" \

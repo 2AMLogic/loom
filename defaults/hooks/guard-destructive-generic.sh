@@ -13993,6 +13993,7 @@ function save_write_options(entry) {
     entry_posix[entry] = write_posix
     entry_allexport[entry] = write_allexport
     entry_cdable_vars[entry] = write_cdable_vars
+    entry_directory_status_ambiguous[entry] = directory_status_ambiguous
 }
 function restore_write_options(entry) {
     write_lastpipe = entry_lastpipe[entry]
@@ -14000,6 +14001,7 @@ function restore_write_options(entry) {
     write_posix = entry_posix[entry]
     write_allexport = entry_allexport[entry]
     write_cdable_vars = entry_cdable_vars[entry]
+    directory_status_ambiguous = entry_directory_status_ambiguous[entry]
 }
 # Cwd snapshots contain space-separated path IDs. Keeping path text in its
 # own table preserves spaces and quoting and keeps input out of the set syntax.
@@ -14183,6 +14185,7 @@ function merge_write_options(entry) {
     if (write_posix != entry_posix[entry]) write_posix = -1
     if (write_allexport != entry_allexport[entry]) write_allexport = -1
     if (write_cdable_vars != entry_cdable_vars[entry]) write_cdable_vars = -1
+    directory_status_ambiguous = directory_status_ambiguous || entry_directory_status_ambiguous[entry]
 }
 function write_pipeline_mode(entry) {
     if (entry_lastpipe[entry] == 0 || entry_monitor[entry] == 1) return 0
@@ -14446,20 +14449,25 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
 }
 # Only a scalar readonly declaration can make a successful chdir report
 # failure when Bash updates PWD or OLDPWD.
-function write_readonly_directory_vars(verb, words, arg, count,   word, readonly) {
+function write_readonly_directory_vars(verb, words, arg, count,   word, readonly, options) {
     if (verb !~ /^(readonly|declare|typeset|local)$/) return 0
     readonly = verb == "readonly"
+    options = 1
     for (; arg <= count; arg++) {
-        word = cmdword_static(words[arg])
-        if (CMDW_UNKNOWN) return 1
-        if (word == "--") { arg++; break }
-        if (word !~ /^[-+][A-Za-z]+$/) break
-        if (word ~ /^-.*r/) readonly = 1
-    }
-    if (!readonly) return 0
-    for (; arg <= count; arg++) {
-        word = cmdword_static(words[arg])
-        if (CMDW_UNKNOWN || word ~ /^(PWD|OLDPWD)(\+?=|\[|$)/) return 1
+        word = words[arg]
+        # A literal assignment name is known even when its value expands.
+        if (match(word, /^[A-Za-z_][A-Za-z0-9_]*\+?=/))
+            word = substr(word, 1, RLENGTH)
+        word = cmdword_static(word)
+        if (CMDW_UNKNOWN) return readonly || options
+        if (options && word == "--") { options = 0; continue }
+        if (options && word ~ /^[-+][A-Za-z]+$/) {
+            if (word ~ /^-.*r/) readonly = 1
+            continue
+        }
+        options = 0
+        if (!readonly) return 0
+        if (word ~ /^(PWD|OLDPWD)(\+?=|\[|$)/) return 1
     }
     return 0
 }
@@ -14478,13 +14486,22 @@ function write_lookup_observer(verb, words, arg, count, text) {
     if (verb == "set")
         return (count == arg && words[arg] ~ /^[-+]m$/) ||
                (count == arg + 1 && words[arg] ~ /^[-+]o$/ && words[arg + 1] == "monitor")
-    if (verb !~ /^(echo|printf|pwd|:|true|false|dirs|unset|export|readonly|declare|typeset|local)$/ ||
+    if (verb !~ /^(echo|printf|pwd|:|true|false|test|dirs|unset|export|readonly|declare|typeset|local)$/ ||
         write_options_redirected || glued) return 0
+    # A literal directory predicate only observes the filesystem. Other test
+    # operators can evaluate shell expressions, so leave them conservative.
+    if (verb == "test" && (count != arg + 1 || cmdword_static(words[arg]) != "-d")) return 0
     for (; arg <= count; arg++) {
         cmdword_static(words[arg])
         if (CMDW_UNKNOWN || words[arg] ~ /[<>]\(/) return 0
     }
     return 1
+}
+# Filesystem effects can outlive the shell that caused them. A saved
+# directory predating a possibly mutating command can no longer prove chdir.
+function invalidate_write_directory_probes() {
+    write_cdable_search_uncertain = 1
+    write_filesystem_change = i
 }
 # dirs consumes individual flags until --. A trailing invalid option
 # rejects the whole command. Unknown operands may or may not clear it.
@@ -14527,9 +14544,9 @@ function read_write_set_options(words, count, first,   k, word, enable, option) 
 function record_write_command(word, text,   verb, changed, cdable_change, value, scope, conditional, words, count, arg, binding, k, known, moves, posix, allexport, limit) {
     if (text == "") {
         verb = cmdword_static(word)
-        if (verb !~ /^(cd|pushd|popd|dirs|echo|printf|pwd|:|true|false|shopt|set|unset|readonly|declare|typeset|enable|eval|source|\.|builtin|command)$/ &&
+        if (verb !~ /^(cd|pushd|popd|dirs|echo|printf|pwd|:|true|false|test|shopt|set|unset|readonly|declare|typeset|enable|eval|source|\.|builtin|command)$/ &&
             word !~ /[<>]/ && !write_function_binding(verb)) {
-            write_cdable_search_uncertain = 1
+            invalidate_write_directory_probes()
             return ""
         }
         text = substr(wseg, write_command_offset)
@@ -14551,7 +14568,7 @@ function record_write_command(word, text,   verb, changed, cdable_change, value,
     }
     if (binding || binding_uncertain || (verb !~ /^(cd|pushd|popd|shopt)$/ &&
         !write_lookup_observer(verb, words, arg, count, text)))
-        write_cdable_search_uncertain = 1
+        invalidate_write_directory_probes()
     if (binding) {
         known = !binding_uncertain && function_commands_known(binding)
         # A function can change values or attributes in its caller. Its
@@ -16491,7 +16508,12 @@ function save_write_directory(path, unchecked) {
     pd_saved[++pd_entries] = path
     pd_prev[pd_entries] = pd_top
     pd_unchecked[pd_entries] = unchecked
+    pd_saved_at[pd_entries] = i
     pd_top = pd_entries
+}
+function copy_write_directory(entry) {
+    save_write_directory(pd_saved[entry], pd_unchecked[entry])
+    pd_saved_at[pd_top] = pd_saved_at[entry]
 }
 # DIRSTACK[0] is the cwd. Assigning an existing positive index replaces
 # that entry without moving the shell or growing the stack. Copy the prefix
@@ -16521,7 +16543,7 @@ function replace_write_directory(word, conditional,   size, slot, entry, prefix,
     save_write_directory(value, 1)
     while (--depth) {
         entry = prefix[depth]
-        save_write_directory(pd_saved[entry], pd_unchecked[entry])
+        copy_write_directory(entry)
     }
 }
 # Only a simple assignment can prove a replacement. Keep ordinary command
@@ -16548,8 +16570,10 @@ function track_dirstack_assignment(text,   words, count, arg, word, declaration,
 # Stack-only pushes and array assignments can save paths without entering
 # them. Resolve and probe such entries when a builtin tries to enter one.
 function saved_write_destination(entry,   path) {
-    saved_directory_status = 0
-    if (!pd_unchecked[entry]) return pd_saved[entry]
+    if (!pd_unchecked[entry]) {
+        saved_directory_status = write_filesystem_change > pd_saved_at[entry] ? -1 : 0
+        return pd_saved[entry]
+    }
     path = write_directory_lookup(pd_saved[entry])
     saved_directory_status = write_stack_chdir_status(path)
     return write_cd_destination(curcwd, path)
@@ -16582,7 +16606,7 @@ function rotate_write_stack(   entry, depth, slot, entries, j, dest) {
         pd_top = 0
         for (j = depth; j > 0; j--) {
             entry = entries[(slot + j) % (depth + 1)]
-            if (entry) save_write_directory(pd_saved[entry], pd_unchecked[entry])
+            if (entry) copy_write_directory(entry)
             else save_write_directory(curcwd)
         }
     }
@@ -16966,7 +16990,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             }
             note_function_command(seg)
             if (seg == "") continue
-            if (seg ~ /\$\(|`/) write_cdable_search_uncertain = 1
+            if (seg ~ /\$\(|`|[<>]\(/ || sudo_stripped) invalidate_write_directory_probes()
 
             # repo#600: classify the command position BEFORE the assignment
             # stripping below, on the quote-masked segment, with the shared
