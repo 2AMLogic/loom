@@ -1728,6 +1728,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     // Publish before clone/fetch/branch operations; a host crash cannot turn a
     // still-running preparation exec into an apparently free account.
     lease.begin(&job)?;
+    docker::reclaim_legacy_uv_venv(&state, id)?;
     job.base_revision =
         docker::prepare_target(&config, workspace, &target, id, args.branch.as_deref())?;
     job.control = docker::control(&config, id)?;
@@ -1742,6 +1743,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     env.extend(bundle::policy_env());
     env.push(format!("LOOM_PRIVATE_CONTROL={}", job.control));
     env.push(format!("LOOM_PRIVATE_REPOSITORY={}", target.repository));
+    env.push(UV_PROJECT_ENV.into());
     docker::recheck_control(&config, id, &job.control)?;
     let code = crate::session_exec::run_host(crate::session_exec::HostArgs {
         owner_pid: None,
