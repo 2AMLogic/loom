@@ -997,6 +997,8 @@ fn judge_inputs() -> Inputs {
             base: None,
             ci: CiSeen::default(),
             released_hold: false,
+            hold_observation: None,
+            sequenced: false,
         },
     }
 }
@@ -1053,33 +1055,41 @@ fn a_claims_inputs_ride_its_no_progress_release_only() {
 
 #[test]
 #[serial]
-fn a_first_champion_hold_names_its_timer_without_sending_pre_hold_inputs() {
-    for (released_hold, expected) in [
-        (None, super::super::table::FIRST_CHAMPION_HOLD),
-        (Some(false), super::super::table::FIRST_CHAMPION_HOLD),
-        (Some(true), "noop"),
-    ] {
+fn a_champion_hold_sends_only_the_release_it_evaluated_even_without_ci() {
+    for released_hold in [None, Some(false), Some(true)] {
         reset_for_test();
         let dir = tempdir().unwrap();
         let server = granting();
         enable(dir.path(), &server.url(), true);
         let mut inputs = judge_inputs();
         inputs.kind = "champion_merge".into();
-        if let Some(released_hold) = released_hold {
-            inputs.fingerprint.base = Some("base".into());
-            inputs.fingerprint.released_hold = released_hold;
-        } else {
-            inputs.fingerprint = Default::default();
+        if released_hold == Some(true) {
+            inputs.fingerprint.released_hold = true;
+            inputs.fingerprint.hold_observation =
+                Some(crate::step_dispatch::reeval_ladder::HoldObservation {
+                    release: 1,
+                    reviews: Some(2),
+                    inputs: None,
+                });
         }
-        let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::ChampionMerge, Some(&inputs))
+        let Ask::Granted(grant) =
+            claim(dir.path(), 7, StepRole::ChampionMerge, released_hold.map(|_| &inputs))
         else {
             panic!("expected grant");
         };
         note_spawned(dir.path(), "step-champion-7", grant);
         release("step-champion-7", "noop", Some("held"));
         let release = &server.wait_for(proto::RELEASE_PATH, 1)[0];
-        assert_eq!(release["outcome"], expected);
-        assert!(release.get("fingerprint").is_none());
+        assert_eq!(release["outcome"], super::super::table::CHAMPION_HELD);
+        if released_hold == Some(true) {
+            let fp = &release["fingerprint"];
+            assert_eq!(fp["head"], "abc123");
+            assert_eq!(fp["hold_observation"]["release"], 1);
+            assert_eq!(fp["hold_observation"]["reviews"], 2);
+            assert!(fp.get("checks").is_none());
+        } else {
+            assert!(release.get("fingerprint").is_none());
+        }
     }
 }
 
@@ -1279,13 +1289,13 @@ fn release_inputs_follow_the_champion_gate() {
     };
     for kind in ["champion_merge", "champion_hold_reevaluate"] {
         let mut inputs = champion(kind);
-        // A sequenced predecessor moves the base whatever CI showed. A CI
-        // wait needs the claim to have seen CI running.
+        // A sequencing label may come and go after the claim. A CI wait
+        // needs the claim to have seen CI running.
         for ci in [CiSeen::Unknown, CiSeen::Green, CiSeen::Pending] {
             inputs.fingerprint.ci = ci;
             assert_eq!(
                 release_inputs(Some(&inputs), "ci_wait", Some("requeued"), Some("sequenced_hold")),
-                Some(inputs.clone()),
+                None,
                 "{kind} {ci:?}"
             );
             assert_eq!(

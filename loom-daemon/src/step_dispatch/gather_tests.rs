@@ -1906,90 +1906,166 @@ mod held_at_head {
         assert_eq!(draw(serde_json::json!("invalid"), recorded), (drawn.0, true));
     }
 
+    /// Classify and gather the held PR with the actual release evidence, on
+    /// a worker that has no CI rows with which to build a full fingerprint.
+    fn gather_hold_without_ci(
+        marker: &PullMarkers,
+        body: &str,
+        now: DateTime<Utc>,
+        reviews: Option<ReviewInputs>,
+    ) -> Gathered {
+        let heads = map(HEAD);
+        let rows = [row(5, &["loom:pr", "loom:blocked"], body, true)];
+        let mut items = step_item::classify(&build_inputs(
+            &rows,
+            vec![pull_from_row(&rows[0], marker.clone())],
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        ));
+        let hold = hold_at_recorded_head(
+            &mut items,
+            &heads,
+            &HashMap::from([(5, marker.clone())]),
+            None,
+            &HashSet::new(),
+            |_| reviews.clone(),
+        );
+        fill_step_inputs(
+            &mut items,
+            &rows,
+            &mut InputSource {
+                heads: &heads,
+                checks: StepChecks {
+                    summaries: None,
+                    ci_facts: None,
+                    since: Instant::now(),
+                    now,
+                },
+                base: &mut |_| unreachable!(),
+                auth: "",
+                time_only_holds: &hold.time_only,
+                listing: &mut |_| unreachable!(),
+                reviews: &mut |_| unreachable!(),
+            },
+        );
+        let inputs = draw_inputs(items, &rows, |_, _| None);
+        Gathered {
+            reevals: ladder_state_for_draw(&rows, now, &heads, &inputs),
+            heads,
+            inputs,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn a_later_formal_review_lifts_the_comment_rung_once_without_ci_inputs() {
-        use crate::step_dispatch::outcome_ledger::OutcomeLedger;
+        use crate::fleet_dispatch::table::{ClaimDecision, Mono, Policy, Table, CHAMPION_HELD};
+        use crate::fleet_dispatch::worker::release_inputs;
+        use crate::step_dispatch::outcome_ledger::{CooldownCause, OutcomeLedger};
         use crate::step_dispatch::reeval_ladder::advance;
+        use crate::step_dispatch::tick::step_inputs;
 
         let held = parse_time(Some(RECORD_TIME)).unwrap();
         let role = StepRole::ChampionMerge;
         let comment_at = held + chrono::Duration::minutes(1);
-        let mut marker = markers(Some(HEAD));
-        marker.newer_hold_input = true;
-        marker.hold_thread = Some("comment-at-10:01".into());
-        let markers = HashMap::from([(5, marker)]);
+        let marker = PullMarkers {
+            champion_hold: true,
+            newer_hold_input: true,
+            hold_thread: Some("comment-at-10:01".into()),
+            ..markers(Some(HEAD))
+        };
         let empty = ReviewInputs::from_records(&[]);
         let reviewed = ReviewInputs::from_records(&[serde_json::json!({
             "id": 17, "state": "CHANGES_REQUESTED", "body": "Please fix the stale read.",
             "submitted_at": "2026-12-03T10:03:00Z", "last_edited_at": null
         })]);
-        let draw = |body: &str, now, review: Option<ReviewInputs>| {
-            let heads = map(HEAD);
-            let rows = [row(5, &["loom:pr", "loom:blocked"], body, true)];
-            let mut items = held_pr();
-            let hold =
-                hold_at_recorded_head(&mut items, &heads, &markers, None, &HashSet::new(), |_| {
-                    review.clone()
-                });
-            fill_step_inputs(
-                &mut items,
-                &rows,
-                &mut InputSource {
-                    heads: &heads,
-                    checks: StepChecks {
-                        summaries: None,
-                        ci_facts: None,
-                        since: Instant::now(),
-                        now,
-                    },
-                    base: &mut |_| unreachable!(),
-                    auth: "",
-                    time_only_holds: &hold.time_only,
-                    listing: &mut |_| unreachable!(),
-                    reviews: &mut |_| unreachable!(),
-                },
-            );
-            let claim = items[0].inputs.as_ref().unwrap();
-            assert!(claim.released_hold);
-            assert!(!claim.is_complete_for(Step::ChampionHoldReevaluate.as_str()));
-            let inputs = draw_inputs(items, &rows, |_, _| None);
-            let gathered = Gathered {
-                reevals: ladder_state_for_draw(&rows, now, &heads, &inputs),
-                heads,
-                inputs,
-                ..Default::default()
-            };
-            weigh_gathered(&gathered, &OutcomeLedger::default(), now)
-        };
-        let (initial, _) = advance("", role, held, Some(HEAD), None);
-        let on_comment = draw(&initial, comment_at, empty.clone());
-        let (body, _) = advance(
-            &initial,
-            role,
-            held + chrono::Duration::minutes(2),
-            Some(HEAD),
-            on_comment.pool[0].item.hold_observation,
+        let at = |minute: u64| Mono(std::time::Duration::from_secs(120 + minute * 60));
+        let mut captain = Table::new(
+            "epoch",
+            Policy::default(),
+            Mono(std::time::Duration::ZERO),
+            Default::default(),
         );
-        let now = held + chrono::Duration::minutes(3);
-        assert!(draw(&body, now, empty).pool.is_empty());
-        let on_review = draw(&body, now, reviewed.clone());
-        assert_eq!(on_review.pool.len(), 1);
-        let (body, _) =
-            advance(&body, role, now, Some(HEAD), on_review.pool[0].item.hold_observation);
-        assert!(draw(&body, now, reviewed).pool.is_empty());
+        let claim = |captain: &mut Table, minute, inputs| {
+            captain
+                .claim_with_inputs(at(minute), "crew", "example/repo", 5, role.as_str(), inputs)
+                .0
+        };
+        let ClaimDecision::Granted { assignment_id, .. } = claim(&mut captain, 0, None) else {
+            panic!("initial merge grant");
+        };
         assert!(
-            draw(&body, now, None).pool.is_empty(),
-            "an unavailable read is not a new release"
+            captain
+                .release_with_inputs(at(0), "crew", &assignment_id, CHAMPION_HELD, None)
+                .known
+        );
+        let (initial, _) = advance("", role, held, Some(HEAD), None);
+        let mut ledger = OutcomeLedger::default();
+        let gathered = gather_hold_without_ci(&marker, &initial, comment_at, empty.clone());
+        let on_comment = weigh_gathered(&gathered, &ledger, comment_at);
+        let candidate = &on_comment.pool[0];
+        let comment = step_inputs(candidate.step, &candidate.item).unwrap();
+        assert!(!comment.fingerprint.is_complete_for(&comment.kind));
+        let ClaimDecision::Granted { assignment_id, .. } = claim(&mut captain, 1, Some(&comment))
+        else {
+            panic!("the comment lifts the first hold");
+        };
+        let kept_at = held + chrono::Duration::minutes(2);
+        let (body, rung) =
+            advance(&initial, role, kept_at, Some(HEAD), candidate.item.hold_observation);
+        let evaluated = release_inputs(Some(&comment), "noop", Some("held"), None);
+        assert!(
+            captain
+                .release_with_inputs(at(2), "crew", &assignment_id, CHAMPION_HELD, evaluated)
+                .known
+        );
+        assert!(matches!(claim(&mut captain, 2, Some(&comment)), ClaimDecision::Refused { .. }));
+        ledger.mirror_ladder(5, &rung, kept_at);
+        ledger.arm_captain(
+            5,
+            role,
+            rung.next,
+            comment.fingerprint.claim_revision(&comment.kind),
+            kept_at,
+        );
+
+        let now = held + chrono::Duration::minutes(3);
+        let draw = |body, review, ledger: &OutcomeLedger| {
+            weigh_gathered(&gather_hold_without_ci(&marker, body, now, review), ledger, now)
+        };
+        assert!(draw(&body, empty, &ledger).pool.is_empty());
+        let on_review = draw(&body, reviewed.clone(), &ledger);
+        assert_eq!(on_review.pool.len(), 1);
+        let candidate = &on_review.pool[0];
+        let review = step_inputs(candidate.step, &candidate.item).unwrap();
+        let ClaimDecision::Granted { assignment_id, .. } = claim(&mut captain, 3, Some(&review))
+        else {
+            panic!("the later review lifts the second hold");
+        };
+        let evaluated = release_inputs(Some(&review), "noop", Some("held"), None);
+        assert!(
+            captain
+                .release_with_inputs(at(3), "crew", &assignment_id, CHAMPION_HELD, evaluated)
+                .known
+        );
+        assert!(matches!(claim(&mut captain, 4, Some(&review)), ClaimDecision::Refused { .. }));
+        let (next, _) = advance(&body, role, now, Some(HEAD), candidate.item.hold_observation);
+        assert!(draw(&next, reviewed.clone(), &ledger).pool.is_empty());
+        assert!(draw(&next, None, &ledger).pool.is_empty());
+        ledger.arm(5, role, rung.next, CooldownCause::FastFail, now);
+        assert!(
+            draw(&body, reviewed, &ledger).pool.is_empty(),
+            "an independent failure still binds"
         );
     }
 
-    /// #16722: a ratification hold whose Doctor handoff is pending is drawn
-    /// for Champion to retry it, with no inputs. A label write that fails
-    /// again leaves the notice and the labels as they were, so equal inputs
-    /// would refuse the next crew; the retry stays on the captain's timer.
     #[test]
-    fn a_pending_ratification_handoff_is_retried_on_the_timer() {
+    fn a_pending_ratification_handoff_checks_reviews_before_its_timed_retry() {
         use crate::champion_hold::ratification::HOLD_MARKER;
+        use crate::step_dispatch::outcome_ledger::OutcomeLedger;
+        use crate::step_dispatch::reeval_ladder::advance;
+
         let key = format!("<!-- RATIFY-KEY: ee verdict=request-changes block=example-org/tool-repo#5 sha={HEAD} reviewer=ee-1 date=2026-12-03 -->");
         let hold = format!(
             "{HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n\
@@ -2000,48 +2076,40 @@ mod held_at_head {
         let read = |comments: &[&str]| {
             PullMarkers::from_trusted(&review_records(comments), "example-org/tool-repo", 5)
         };
-        assert!(!read(&[&key, &hold]).retry_ratification, "a hold that merely stands");
-        let markers = read(&[&key, &pending]);
-        assert!(markers.retry_ratification);
-
-        let rows = vec![row(5, &["loom:pr", "loom:blocked"], "", true)];
-        let mut items = step_item::classify(&build_inputs(
-            &rows,
-            vec![pull_from_row(&rows[0], markers.clone())],
-            &IssueFacts::default(),
-            RepoInput::default(),
-            HostInput::default(),
-        ));
-        let result = hold_at_recorded_head(
-            &mut items,
-            &map(HEAD),
-            &HashMap::from([(5, markers)]),
-            None,
-            &HashSet::new(),
-            |_| -> Option<ReviewInputs> { panic!("a pending handoff reads no reviews") },
-        );
-        assert_eq!(items[0].verdict, Verdict::Step(Step::ChampionHoldReevaluate));
-        assert_eq!(result.time_only, HashSet::from([5]));
-        let counts = fill_step_inputs(
-            &mut items,
-            &rows,
-            &mut InputSource {
-                heads: &map(HEAD),
-                checks: StepChecks {
-                    summaries: None,
-                    ci_facts: None,
-                    since: Instant::now(),
-                    now: Utc::now(),
-                },
-                auth: "a1",
-                time_only_holds: &result.time_only,
-                base: &mut |_| panic!("a timed retry spends no read"),
-                listing: &mut |_| panic!("a timed retry spends no read"),
-                reviews: &mut |_| panic!("a timed retry spends no read"),
-            },
-        );
-        assert!(items[0].inputs.is_none());
-        assert_eq!(counts["champion_hold_reevaluate"].skipped(StepInputSkip::Incomplete), 1);
+        assert!(!read(&[&key, &hold]).retry_ratification);
+        let marker = read(&[&key, &pending]);
+        assert!(marker.retry_ratification);
+        let held = marker.hold_at.unwrap();
+        let role = StepRole::ChampionMerge;
+        let (body, rung) = advance("", role, held, Some(HEAD), None);
+        let draw = |body, now, reviews| {
+            weigh_gathered(
+                &gather_hold_without_ci(&marker, body, now, reviews),
+                &OutcomeLedger::default(),
+                now,
+            )
+        };
+        let now = held + chrono::Duration::minutes(5);
+        for reviews in [None, ReviewInputs::from_records(&[])] {
+            assert!(draw(&body, now, reviews.clone()).pool.is_empty());
+            let retry = draw(&body, rung.next, reviews);
+            assert_eq!(retry.pool.len(), 1);
+            assert!(retry.pool[0].item.inputs.is_none(), "the handoff can retry on time");
+        }
+        let newer = ReviewInputs::from_records(&[serde_json::json!({
+            "id": 17, "state": "CHANGES_REQUESTED", "body": "New finding",
+            "submitted_at": now.to_rfc3339(), "last_edited_at": null,
+        })]);
+        let released = draw(&body, now, newer.clone());
+        assert_eq!(released.pool.len(), 1);
+        let candidate = &released.pool[0];
+        assert_eq!(candidate.step, Step::ChampionHoldReevaluate);
+        let claim = candidate.item.inputs.as_ref().unwrap();
+        assert!(claim.hold_observation.unwrap().reviews.is_some());
+        assert!(!claim.is_complete_for(candidate.step.as_str()));
+        let (next, rung) = advance(&body, role, now, Some(HEAD), candidate.item.hold_observation);
+        assert!(draw(&next, now, newer.clone()).pool.is_empty());
+        assert_eq!(draw(&next, rung.next, newer).pool.len(), 1);
     }
 
     #[test]
@@ -2811,10 +2879,7 @@ mod step_inputs {
         let unread = draw("", false, &local);
         let first = &unread.pool[0];
         assert!(first.item.inputs.is_none());
-        let claim = crate::step_dispatch::tick::step_inputs(first.step, &first.item).unwrap();
-        assert_eq!(claim.kind, "champion_merge");
-        assert!(claim.fingerprint.head.is_none());
-        assert!(!claim.fingerprint.released_hold);
+        assert!(crate::step_dispatch::tick::step_inputs(first.step, &first.item).is_none());
         local.mirror_ladder(7, &rung, start);
         assert!(draw(&body, false, &local).pool.is_empty());
         let released = draw(&body, true, &local);
@@ -2895,9 +2960,45 @@ mod step_inputs {
         }
     }
 
-    /// #16722: the claim notes the CI state its own read showed, for every
-    /// scoped kind, so a release that turns on CI can tell whether the claim
-    /// saw what the role reported. The note is no part of the value.
+    #[test]
+    fn the_sequencing_gate_needs_the_label_in_the_fingerprinted_row() {
+        use crate::fleet_dispatch::worker::release_inputs;
+        let approved = [pr_row(7, &["loom:pr"], 2)];
+        let classified = classify_rows(&approved, &IssueFacts::default());
+        for sequenced in [false, true] {
+            let mut rows = approved.clone();
+            if sequenced {
+                rows[0]
+                    .labels
+                    .push(crate::merge_pr::labels::SEQUENCED.into());
+                assert_eq!(
+                    classify_rows(&rows, &IssueFacts::default())[0].verdict,
+                    Verdict::Pass(PassReason::Sequenced)
+                );
+            }
+            // Pull listing and issue row can straddle the label edit.
+            let (_, items, _, _) = fill_with(
+                classified.clone(),
+                &rows,
+                Reads {
+                    summaries: Some(all_summaries()),
+                    listing: Some(listing()),
+                    reviews: Some(reviews()),
+                    base: true,
+                    head: true,
+                },
+            );
+            let claim =
+                crate::step_dispatch::tick::step_inputs(Step::ChampionMerge, &items[0]).unwrap();
+            assert_eq!(
+                release_inputs(Some(&claim), "ci_wait", Some("requeued"), Some("sequenced_hold"))
+                    .is_some(),
+                sequenced
+            );
+        }
+    }
+
+    /// Every scoped kind records whether the claim saw the CI state the role reported.
     #[test]
     fn the_claim_notes_the_ci_state_it_read() {
         use crate::step_dispatch::input_fingerprint::CiSeen;

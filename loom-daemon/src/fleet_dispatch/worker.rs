@@ -637,17 +637,13 @@ pub fn release_with_gate(sweep_id: &str, outcome: &str, reason: Option<&str>, ga
             Some(inputs)
         },
     );
-    // A first hold writes the PR, so its pre-hold inputs cannot establish
-    // equality. Tell the captain which timer a later verified release ends.
+    // A later release of this hold can end its timer. Keep other no-ops
+    // and independent failure cooldowns distinct.
     let outcome = if outcome == "noop"
         && reason == Some("held")
-        && assigned
-            .grant
-            .inputs
-            .as_deref()
-            .is_some_and(|i| i.kind == "champion_merge" && !i.fingerprint.released_hold)
+        && assigned.grant.step == StepRole::ChampionMerge.as_str()
     {
-        super::table::FIRST_CHAMPION_HOLD
+        super::table::CHAMPION_HELD
     } else {
         outcome
     };
@@ -700,7 +696,9 @@ fn apply_doctor_proofs(
 /// the claim did not itself see in the state the role reported
 /// ([`crate::step_dispatch::input_fingerprint::release_ci_requirement`]): a
 /// `ci_pending` wait drawn on a settled summary, or a Doctor's no-fix stop
-/// beside CI that is not green. Pure.
+/// beside CI that is not green. A sequencing wait needs the sequencing
+/// label in the claim. A Champion hold may also carry the verified release
+/// the run evaluated when a complete fingerprint is unavailable. Pure.
 #[must_use]
 pub fn release_inputs(
     claimed: Option<&Inputs>,
@@ -709,13 +707,35 @@ pub fn release_inputs(
     gate: Option<&str>,
 ) -> Option<Inputs> {
     use crate::step_dispatch::input_fingerprint::{release_carries_inputs, release_ci_requirement};
-    claimed
-        .filter(|i| release_carries_inputs(&i.kind, outcome, reason, gate))
-        .filter(|i| i.fingerprint.is_complete_for(&i.kind))
-        .filter(|i| {
-            release_ci_requirement(&i.kind, reason, gate).is_none_or(|ci| i.fingerprint.ci == ci)
-        })
-        .cloned()
+    let claimed = claimed?;
+    let fp = &claimed.fingerprint;
+    let sequencing_wait = claimed.kind.starts_with("champion_")
+        && outcome.trim() == "ci_wait"
+        && gate.map(str::trim) == Some("sequenced_hold");
+    if release_carries_inputs(&claimed.kind, outcome, reason, gate)
+        && fp.is_complete_for(&claimed.kind)
+        && (!sequencing_wait || fp.sequenced)
+        && release_ci_requirement(&claimed.kind, reason, gate).is_none_or(|ci| fp.ci == ci)
+    {
+        return Some(claimed.clone());
+    }
+    // An ordinary merge can write a fresh hold, and an external safeguard
+    // can leave a re-evaluation with incomplete inputs. In either case
+    // remember only the verified release this run already evaluated.
+    if outcome == "noop" && reason == Some("held") && fp.verified_hold_release(&claimed.kind) {
+        let mut seen = fp.hold_observation?;
+        seen.inputs = None;
+        return Some(Inputs {
+            kind: claimed.kind.clone(),
+            fingerprint: crate::step_dispatch::input_fingerprint::InputFingerprint {
+                head: fp.head.clone(),
+                released_hold: true,
+                hold_observation: Some(seen),
+                ..Default::default()
+            },
+        });
+    }
+    None
 }
 
 /// The items the captain ordered this host to park for the repo at `root`

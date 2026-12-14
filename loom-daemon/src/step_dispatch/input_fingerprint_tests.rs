@@ -15,6 +15,8 @@ fn full() -> InputFingerprint {
         )),
         ci: CiSeen::default(),
         released_hold: false,
+        hold_observation: None,
+        sequenced: false,
     }
 }
 
@@ -414,8 +416,6 @@ fn an_ending_that_turns_on_ci_names_the_state_the_claim_must_have_seen() {
             Some(CiSeen::Pending),
             "{kind}"
         );
-        // A sequenced predecessor moves the base, which the fingerprint reads.
-        assert_eq!(release_ci_requirement(kind, Some("requeued"), Some("sequenced_hold")), None);
         assert_eq!(release_ci_requirement(kind, Some("requeued"), None), None);
         assert_eq!(release_ci_requirement(kind, Some("held"), None), None);
     }

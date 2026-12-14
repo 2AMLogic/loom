@@ -438,7 +438,7 @@ pub struct Item {
     pub operator_hold_issue: Option<u32>,
     /// What the draw saw of the step's PR (#16722): set by the step tick's
     /// gather from reads it already made and sent with the captain claim.
-    /// A verified Champion release can carry just the head and release flag.
+    /// A verified Champion release can carry just the head and release evidence.
     #[serde(skip)]
     pub inputs: Option<crate::step_dispatch::input_fingerprint::InputFingerprint>,
     /// #16709: set on a Judge step drawn as an independent second review;

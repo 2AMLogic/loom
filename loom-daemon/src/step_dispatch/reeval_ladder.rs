@@ -98,7 +98,7 @@ pub fn rung_delay(rung: u32) -> Duration {
 
 /// The release evidence a hold re-evaluation saw when it was drawn. It can
 /// observe an operator release even when CI or the base tip is unavailable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct HoldObservation {
     pub release: u64,
     /// A trusted formal review that may postdate the hold, independently of

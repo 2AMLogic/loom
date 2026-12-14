@@ -57,6 +57,8 @@ fn fp() -> InputFingerprint {
         )),
         ci: CiSeen::default(),
         released_hold: false,
+        hold_observation: None,
+        sequenced: false,
     }
 }
 
@@ -538,7 +540,7 @@ fn a_release_without_inputs_makes_the_hold_time_only_again() {
 }
 
 #[test]
-fn a_verified_champion_release_only_ends_the_first_hold() {
+fn a_verified_champion_release_only_ends_a_champion_hold() {
     let step = "champion_merge";
     for (kind, complete) in [(step, true), ("champion_hold_reevaluate", false)] {
         let initial = inputs(kind, fp());
@@ -547,6 +549,11 @@ fn a_verified_champion_release_only_ends_the_first_hold() {
             InputFingerprint {
                 head: initial.fingerprint.head.clone(),
                 released_hold: true,
+                hold_observation: Some(crate::step_dispatch::reeval_ladder::HoldObservation {
+                    release: 1,
+                    reviews: Some(2),
+                    inputs: None,
+                }),
                 ..if complete {
                     fp()
                 } else {
@@ -555,7 +562,8 @@ fn a_verified_champion_release_only_ends_the_first_hold() {
             },
         );
         for outcome in [
-            FIRST_CHAMPION_HOLD,
+            CHAMPION_HELD,
+            "champion_first_hold",
             "failed",
             FAST_FAIL_OUTCOME,
             "noop",
@@ -578,7 +586,7 @@ fn a_verified_champion_release_only_ends_the_first_hold() {
                 assert_eq!(reason, RefusalReason::Held);
             }
             let decision = claim(&mut t, 200, B, 9, step, Some(&released));
-            if outcome == FIRST_CHAMPION_HOLD {
+            if matches!(outcome, CHAMPION_HELD | "champion_first_hold") {
                 granted(&decision);
                 assert!(stored(&t, 9, step).is_none());
             } else {
@@ -607,20 +615,41 @@ fn a_merge_queue_read_failure_retries_even_when_the_pr_inputs_are_identical() {
     t.heartbeat(at(100 + RETRY), B, &hb(B));
     granted(&claim(&mut t, 100 + RETRY, B, 9, step, Some(&claimed)));
 
-    // The same exit code can instead carry a confirmed sequencing hold.
-    let mut t = table(100);
-    run(&mut t, 100, A, 9, step, CI_WAIT_OUTCOME, at_exit("sequenced_hold"));
-    t.heartbeat(at(100 + RETRY), B, &hb(B));
-    let decision = claim(&mut t, 100 + RETRY, B, 9, step, Some(&claimed));
-    assert_eq!(refused_as(&decision), (RefusalReason::Unchanged, RETRY));
-    let changed = inputs(
+    // When the label was in the saved set, removing it is a positive
+    // change: an equal claim stays held and the eligible one runs at once.
+    let sequenced = inputs(
         step,
         InputFingerprint {
-            base: Some("base-2".into()),
+            labels: Some(labels_field(["loom:pr", "loom:sequenced"])),
+            sequenced: true,
             ..fp()
         },
     );
-    granted(&claim(&mut t, 101 + RETRY, B, 9, step, Some(&changed)));
+    let release = crate::fleet_dispatch::worker::release_inputs(
+        Some(&sequenced),
+        CI_WAIT_OUTCOME,
+        Some("requeued"),
+        Some("sequenced_hold"),
+    );
+    let mut t = table(100);
+    run(&mut t, 100, A, 9, step, CI_WAIT_OUTCOME, release);
+    assert_eq!(
+        refused_as(&claim(&mut t, 101, B, 9, step, Some(&sequenced))).0,
+        RefusalReason::Unchanged
+    );
+    granted(&claim(&mut t, 102, B, 9, step, Some(&claimed)));
+
+    // A label applied after this claim can trip the sequencing guard.
+    // Removing just that label restores precisely the claim-time inputs.
+    let mut t = table(100);
+    run(&mut t, 100, A, 9, step, CI_WAIT_OUTCOME, at_exit("sequenced_hold"));
+    assert!(stored(&t, 9, step).unwrap().inputs.is_none());
+    assert_eq!(
+        refused_as(&claim(&mut t, 101, B, 9, step, Some(&claimed))),
+        (RefusalReason::Held, RETRY - 1)
+    );
+    t.heartbeat(at(100 + RETRY), B, &hb(B));
+    granted(&claim(&mut t, 100 + RETRY, B, 9, step, Some(&claimed)));
 }
 
 #[test]

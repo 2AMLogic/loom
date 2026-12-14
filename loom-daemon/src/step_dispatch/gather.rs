@@ -812,9 +812,14 @@ impl InputSource<'_> {
             head: Some(head.clone()),
             base,
             labels: Some(labels_field(row.labels.iter().map(String::as_str))),
+            sequenced: row
+                .labels
+                .iter()
+                .any(|label| label == crate::merge_pr::labels::SEQUENCED),
             checks: Some(checks),
             trusted: Some(trusted),
             released_hold: false,
+            hold_observation: None,
             ci,
         })
     }
@@ -863,16 +868,18 @@ fn fill_step_inputs(
                 if let Some(seen) = &mut item.hold_observation {
                     seen.inputs = fp.revision(step.as_str());
                 }
+                fp.hold_observation = item.hold_observation;
                 item.inputs = Some(fp);
                 stats.set += 1;
             }
             Err(reason) => {
-                // A verified release can lift the first Champion hold even
+                // A new verified release can lift a Champion hold even
                 // when CI, the base tip or a protected safeguard is unread.
                 // The partial claim cannot establish input equality.
                 item.inputs = release_head.map(|head| super::input_fingerprint::InputFingerprint {
                     head: Some(head.clone()),
                     released_hold: true,
+                    hold_observation: item.hold_observation,
                     ..Default::default()
                 });
                 stats.note_skip(reason);
@@ -984,9 +991,6 @@ fn hold_at_recorded_head(
                 .as_deref()
                 .zip(current_auth)
                 .is_some_and(|(old, now)| old != now);
-        if marker.retry_ratification && !other_release {
-            continue;
-        }
         let observed = reviews(pr);
         let predates = observed.as_ref().and_then(|r| r.predates(recorded_at));
         if !other_release {

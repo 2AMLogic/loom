@@ -125,16 +125,24 @@ pub struct InputFingerprint {
     /// blocking label still present. May accompany a head-only claim.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub released_hold: bool,
+    /// Which release Champion evaluated. Absent on older workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_observation: Option<super::reeval_ladder::HoldObservation>,
     /// The CI state behind `checks`, kept on the claiming worker only.
     #[serde(skip)]
     pub ci: CiSeen,
+    /// The sequencing label was present in the worker's claim-time label set.
+    /// Like `ci`, this only decides whether a release may use those inputs.
+    #[serde(skip)]
+    pub sequenced: bool,
 }
 
-/// Equality is over the values that travel: [`InputFingerprint::ci`] is the
-/// claiming worker's note, absent from a fingerprint read off the wire.
+/// Equality covers the wire fields. The worker uses `ci` and `sequenced`
+/// locally to decide which releases may send the claim's inputs.
 impl PartialEq for InputFingerprint {
     fn eq(&self, other: &Self) -> bool {
         self.released_hold == other.released_hold
+            && self.hold_observation == other.hold_observation
             && (&self.head, &self.base, &self.labels, &self.checks, &self.trusted)
                 == (&other.head, &other.base, &other.labels, &other.checks, &other.trusted)
     }
@@ -198,7 +206,7 @@ pub const INPUT_RELEASES: [(&str, &str, &str); 7] = [
     ("judge", "noop", "fallback_skip"),
     // The Judge feedback named nothing to repair.
     ("doctor", "noop", "no_fix_needed"),
-    // CI is still running, or the sequencing guard positively reported a hold.
+    // CI is still running, or the claim observed the sequencing label.
     ("champion_merge", "ci_wait", "requeued"),
     ("champion_hold_reevaluate", "ci_wait", "requeued"),
     // The hold stands at its recorded head: no notice, no label change.
@@ -206,8 +214,9 @@ pub const INPUT_RELEASES: [(&str, &str, &str); 7] = [
 ];
 
 /// The Champion `requeued` gates whose wait ends on an input the fingerprint
-/// reads (#16722): CI still running at the head and a confirmed sequencing
-/// hold (the base or sequencing label changes when it ends).
+/// reads (#16722): CI still running at the head, or a confirmed sequencing
+/// hold whose label was present in the claim. A sequencing label added during
+/// the run can be removed again without changing any claim-time input.
 /// Exit 5 checks the required contexts. A missing context turning green
 /// can leave the observed rollup green, so that wait stays time-only. A
 /// generic exit 7 may be an unavailable merge queue and also stays timed. Every
@@ -324,6 +333,9 @@ impl InputFingerprint {
     /// Identity of a claim for the worker's cached captain refusal. A
     /// release-only claim gets one recheck even after an unread claim.
     pub(crate) fn claim_revision(&self, kind: &str) -> Option<u64> {
+        if let Some(seen) = self.hold_observation {
+            return revision(&(kind, &self.head, seen));
+        }
         self.revision(kind).or_else(|| {
             if self.verified_hold_release(kind) {
                 revision(&(kind, &self.head, "released_hold"))

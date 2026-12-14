@@ -69,7 +69,7 @@
 //!
 //! # Inputs, not just time (#16722)
 //!
-//! A no-progress ([`INPUT_HOLD_OUTCOMES`]) or `ci_wait` release may carry
+//! A no-progress ([`INPUT_HOLD_OUTCOMES`]), [`CHAMPION_HELD`] or `ci_wait` release may carry
 //! the step's [`Inputs`]: its kind (the step wire name, since several kinds
 //! share one launch role; only an [`input_fingerprint::is_scoped`] kind is
 //! accepted) and an [`InputFingerprint`] of what the PR looked like after the
@@ -101,6 +101,9 @@
 //! - **incomparable** (missing inputs or different kinds): use the timer.
 //!   One transition is a release in its own right: a held Champion PR becomes
 //!   an ordinary merge with changed labels and complete observations.
+//!   Champion can also report which hold release it evaluated, independently
+//!   of CI. New release evidence lifts that hold. Repeating the evidence
+//!   with an incomplete fingerprint leaves the retry on its timer.
 //!
 //! The check runs on a same-step re-grant too, so an item the captain
 //! offered through `next` (which carries no inputs) is still refused when
@@ -209,9 +212,9 @@ pub const PROGRESS_OUTCOMES: [&str; 4] = ["verdict", "merged", "moved", "success
 /// ladder, and leaves the streak and the item's other holds alone.
 pub const CI_WAIT_OUTCOME: &str = "ci_wait";
 
-/// A Champion merge that first placed a hold. Its claim predates its own
-/// writes, so only a subsequently observed operator release lifts its timer.
-pub const FIRST_CHAMPION_HOLD: &str = "champion_first_hold";
+/// Champion placed or kept a hold. Only this outcome lets a new verified
+/// release lift the cooldown when either fingerprint is incomplete.
+pub const CHAMPION_HELD: &str = "champion_held";
 
 /// The `release` outcome of a step whose host was lost to an EC2 spot
 /// reclaim or rebalance (#12876). Not progress, but not the item's fault
@@ -581,6 +584,18 @@ pub struct Inputs {
 }
 
 impl Inputs {
+    /// A worker with only the legacy release flag can lift the first hold.
+    /// Later holds need the identity of the evidence the new claim saw.
+    fn releases_hold(&self, previous: Option<&Self>) -> bool {
+        self.fingerprint.verified_hold_release(&self.kind)
+            && match self.fingerprint.hold_observation {
+                Some(seen) => {
+                    seen.changed_since(previous.and_then(|i| i.fingerprint.hold_observation))
+                }
+                None => previous.is_none(),
+            }
+    }
+
     fn compare_claim(&self, claimed: &Self, role: &str) -> Comparison {
         if self.kind == claimed.kind {
             return self.fingerprint.compare(&claimed.fingerprint, &self.kind);
@@ -1061,16 +1076,15 @@ impl Table {
         let Some(c) = self.cooldowns.get(&triple).cloned() else {
             return InputCheck::Unknown;
         };
-        let comparison = match c.inputs.as_ref() {
-            Some(stored) => stored.compare_claim(inputs, step),
-            None if c.set_by_outcome == FIRST_CHAMPION_HOLD
-                && step == "champion_merge"
-                && inputs.fingerprint.verified_hold_release(&inputs.kind) =>
-            {
+        let stored = c.inputs.as_ref();
+        let champion_hold =
+            matches!(c.set_by_outcome.as_str(), CHAMPION_HELD | "champion_first_hold");
+        let comparison =
+            if champion_hold && step == "champion_merge" && inputs.releases_hold(stored) {
                 Comparison::Changed
-            }
-            None => Comparison::Incomparable,
-        };
+            } else {
+                stored.map_or(Comparison::Incomparable, |s| s.compare_claim(inputs, step))
+            };
         match comparison {
             Comparison::Incomparable => InputCheck::Unknown,
             Comparison::Changed => {
@@ -1480,7 +1494,8 @@ impl Table {
             return true;
         }
         let triple = (repo, item, row.step);
-        let inputs = inputs.filter(|_| INPUT_HOLD_OUTCOMES.contains(&outcome));
+        let inputs =
+            inputs.filter(|_| outcome == CHAMPION_HELD || INPUT_HOLD_OUTCOMES.contains(&outcome));
         let streak = self
             .cooldowns
             .get(&triple)
