@@ -2989,6 +2989,18 @@ for destination in src absent-16995; do
 done
 assert_write_cwds "write-confinement (#16995): a final pop can fail after visiting its saved directory" \
     $'pushd src && popd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src"
+for first_change in 'cd src' 'command pushd src'; do
+    final_cd="$first_change && cd unconfigured"
+    actual_cwd=$(cd "$WT_LINKED_DIR" && bash -c "{ $final_cd; } >/dev/null 2>&1; pwd -P")
+    assert_write_cwds "write-confinement (#16995): a failed final cd retains the directory reached by $first_change" \
+        "$final_cd"$'\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts \
+        "$WT_LINKED_DIR" "$actual_cwd" "$WT_LINKED_DIR/src/unconfigured"
+    assert_write_cwds "write-confinement (#16995): the OR fallback sees failures from both cd stages" \
+        "$final_cd || mkdir -p artifacts" "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$actual_cwd"
+done
+assert_write_cwds "write-confinement (#16995): a redirected final physical cd retains its failure directory" \
+    'cd src && cd -P unconfigured 2>/dev/null; mkdir -p artifacts' "$WT_LINKED_DIR" artifacts \
+    "$WT_LINKED_DIR" "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/src/unconfigured"
 
 # Shell quoting belongs to the cd operand. The checkout path and the result
 # of a physical cd come from the filesystem.
@@ -3001,6 +3013,18 @@ mkdir "$WT_LINKED_DIR/Developer's Guide"
 assert_allow "write-confinement (#16995): an apostrophe inside a quoted cd operand is literal" \
     $'cd "Developer\'s Guide" && pwd\nmkdir -p artifacts' "$WT_LINKED_DIR"
 ln -s src "$WT_LINKED_DIR/current-16995"
+for change in cd 'cd -L'; do
+    logical_build="$change current-16995 && pwd"$'\nmkdir -p artifacts'
+    assert_write_cwds "write-confinement (#16995): $change through a local symlink checks both outcomes" \
+        "$logical_build" "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src"
+    assert_allow_env "write-confinement (#16995): $change through a local symlink works with a worktree pin" \
+        "LOOM_WORKTREE_PATH=$WT_LINKED_DIR" "$logical_build" "$WT_LINKED_DIR"
+done
+ln -s src/build "$WT_LINKED_DIR/nested-link-16995"
+assert_write_cwds "write-confinement (#16995): logical cd keeps the symlink spelling for subsequent navigation" \
+    'cd -L nested-link-16995 && cd -L .. && mkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
+assert_write_cwds "write-confinement (#16995): physical cd starts from the resolved directory after logical cd" \
+    'cd -L nested-link-16995 && cd -P .. && mkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/src"
 for rotation in pushd 'pushd +1'; do
     assert_write_cwds "write-confinement (#16995): $rotation uses the saved symlink on success" \
         "pushd -n current-16995; $rotation && mkdir -p build" "$WT_LINKED_DIR" build "$WT_LINKED_DIR/current-16995"
@@ -3030,6 +3054,8 @@ assert_write_cwds "write-confinement (#16995): an existence predicate preserves 
 assert_deny_reason_matches "write-confinement (#16995): output redirection on set invalidates physical directory lookup" \
     $'set -e > options.log\ncd -P current-16995 && mkdir -p build' 'Unknown working directories' "$WT_LINKED_DIR"
 ln -s "$WT_REPO_LINKED/defaults" "$WT_LINKED_DIR/main-16995"
+assert_deny_reason_matches "write-confinement (#16995): a logical cd checks its resolved destination" \
+    $'cd -L main-16995 && pwd\nmkdir -p artifacts' 'defaults/artifacts.*main repository checkout' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): a physical destination in the main checkout is checked" \
     $'cd -P main-16995 && pwd\nmkdir -p artifacts' 'defaults/artifacts.*main repository checkout' "$WT_LINKED_DIR"
 rm -rf "$_quoted_parent"

@@ -14012,12 +14012,13 @@ function restore_write_options(entry) {
 # downstream variable and scratch-root checks.
 # Zero denotes an unknown directory. Only fully specified alternatives may
 # widen a singleton, and each relative target is checked under every member.
-function cwd_id(path, literal,   key, id) {
+function cwd_id(path, literal, physical,   key, id) {
     if (path == UNK || path == "" || index(path, SEP) || index(path, "\n")) return 0
-    key = (literal + 0) SUBSEP path
+    key = (literal + 0) SUBSEP path SUBSEP (physical + 0)
     if (!(key in path_id)) {
         path_id[key] = id = ++cwd_count
         cwd_word[id] = path
+        cwd_physical[id] = physical
         if (literal) {
             cwd_value[id] = path
             if (path ~ /[\047"\\$`]/) cwd_word[id] = write_path_word(path)
@@ -14035,13 +14036,16 @@ function write_path_word(path,   sq, pieces, count, j, word) {
 function write_cwd_word(id) {
     return (id in cwd_word) ? cwd_word[id] : UNK
 }
+function write_target_cwd_word(id) {
+    return write_cwd_word(cwd_physical[id] ? cwd_physical[id] : id)
+}
 function emit_write_target(dirs, target,   ids, count, j) {
     if (!index(dirs, " ")) {
-        print write_cwd_word(dirs) SEP target
+        print write_target_cwd_word(dirs) SEP target
         return
     }
     count = split(dirs, ids, " ")
-    for (j = 1; j <= count; j++) print write_cwd_word(ids[j]) SEP target
+    for (j = 1; j <= count; j++) print write_target_cwd_word(ids[j]) SEP target
 }
 # For a join, compare literal spellings without discarding the tracked path.
 # Dot and repeated separators do not require resolving symlinks. Leave
@@ -14056,6 +14060,7 @@ function write_directory_key(path) {
 }
 function same_write_directory(left, right,   key) {
     if (left == right) return 1
+    if (cwd_physical[left] != cwd_physical[right]) return 0
     key = write_directory_key(cwd_value[left])
     return key != "" && key == write_directory_key(cwd_value[right])
 }
@@ -14576,6 +14581,11 @@ function write_change_conditional(verb) {
 function simple_directory_stage() {
     return !write_negated && !sw_pending && !control_depth && !write_case_list[i] && !binding_uncertain
 }
+# A terminal stage still belongs to the AND list up to its boundary.
+function write_directory_in_and_list(scope, last) {
+    return qsplit_nops == n - 1 && (qsplit_op[last] == "&&" ||
+        previous_op[scope] == "&&" || (("and-failure" SUBSEP scope) in entry_cwd))
+}
 # Like monitor_change, recognize combined flags accepted by set.
 function read_write_set_options(words, count, first,   k, word, enable, option) {
     set_posix = set_allexport = 0
@@ -14650,16 +14660,16 @@ function record_write_command(text,   verb, changed, cdable_change, value, scope
         }
         return ""
     }
-    # Only a simple, positive builtin supplies the failure state of its own
-    # AND stage. A compound command can fail after other directory changes.
+    # Only a simple, positive builtin supplies the success and failure
+    # states of its stage. A compound command can fail after other changes.
     if (verb == "cd" && cdk == "cd" && simple_directory_stage() &&
-        !write_command_prefixed && !write_options_redirected && !glued &&
-        qsplit_nops == n - 1 && qsplit_op[k] == "&&") {
+        !write_command_prefixed && !glued && cdtok == words[count] &&
+        CDW_ARGIDX == count && CDW_MODE != "unknown") {
         scope = write_list_scope(sw_depth, 0)
-        if (CDW_ARGIDX == count && CDW_MODE != "unknown" &&
+        if (write_directory_in_and_list(scope, k) &&
             previous_op[scope] != "|" && previous_op[scope] != "||") {
             pd_last_segment = k
-            return "and-cd"
+            return "list-cd"
         }
     }
     if (verb == "enable") {
@@ -16520,6 +16530,20 @@ function write_cd_destination(cwd, path,   plain) {
     if (!cwd || plain == "") return cwd
     return cwd_id(write_cwd_word(cwd) "/" path)
 }
+# Bash keeps the logical name for subsequent cd operations. Relative
+# writes start at the directory the kernel entered, including through links.
+function write_logical_cd_destination(dest,   path, logical, physical) {
+    if (!dest || cwd_physical[dest] || write_cdable_search_uncertain) return dest
+    path = cwd_value[dest]
+    logical = collapse_directory(path)
+    if (logical == "" || path ~ /^\/\//) return dest
+    physical = write_physical_directory(logical)
+    if (physical == "" || physical == UNK) return dest
+    if (physical == logical && path !~ /\/\.\.(\/|$)/) return dest
+    dest = cwd_id(path, 1, cwd_id(physical, 1))
+    cwd_candidate[dest] = 1
+    return dest
+}
 function write_stack_chdir_status(path, and_list,   name, base, dest) {
     # An AND list keeps both outcomes because directory availability can
     # change before execution.
@@ -16684,7 +16708,7 @@ function saved_write_destination(entry, and_list,   path) {
 }
 # Evaluate one operation against a single cwd/stack pair. Leave its
 # success state in curcwd/pd_top and return the status of the stack builtin.
-function write_directory_step(verb, operand, conditional, joined_cd, and_list,   path, status, dest, physical) {
+function write_directory_step(verb, operand, conditional, joined_cd, and_list,   path, status, dest, base, physical_mode, physical) {
     if (verb == "cd") {
         if (joined_cd) {
             operand = write_directory_lookup(operand)
@@ -16698,18 +16722,20 @@ function write_directory_step(verb, operand, conditional, joined_cd, and_list,  
         return 0
     }
     if (verb == "rotate") return rotate_write_stack(and_list)
-    if (verb == "pushd" || verb == "and-cd") {
+    if (verb == "pushd" || verb == "list-cd") {
         if (verb == "pushd" && pd_nocd) save_write_directory(operand, 1)
         else {
             path = write_directory_lookup(operand)
-            dest = write_cd_destination(curcwd, path)
-            if (verb == "and-cd" && CDW_MODE == "P") {
+            physical_mode = verb == "list-cd" && CDW_MODE == "P"
+            base = physical_mode && cwd_physical[curcwd] ? cwd_physical[curcwd] : curcwd
+            dest = write_cd_destination(base, path)
+            if (physical_mode) {
                 # Resolve the physical spelling used on the success path.
                 physical = write_cdable_search_uncertain ? "" : write_physical_directory(cwd_value[dest])
                 if (physical != "") dest = cwd_id(physical, 1)
                 else if (known_cwd_candidate(dest)) dest = cwd_id(collapse_directory(cwd_value[dest]), 1)
                 else dest = 0
-            }
+            } else if (verb == "list-cd") dest = write_logical_cd_destination(dest)
             status = write_stack_chdir_status(path, and_list)
             if (verb == "pushd") save_write_directory(curcwd)
             curcwd = dest
@@ -16735,9 +16761,11 @@ function track_write_directory(verb, operand, conditional,   histories, count, j
     rotation = verb == "rotate"
     early_failure = write_command_prefixed || write_options_redirected || glued
     scope = write_list_scope(sw_depth, write_case_list[i])
-    # The final builtin can also fail before the paths rejoin.
-    and_list = qsplit_nops == n - 1 && (qsplit_op[pd_last_segment] == "&&" ||
-        previous_op[scope] == "&&" || (("and-failure" SUBSEP scope) in entry_cwd))
+    and_list = write_directory_in_and_list(scope, pd_last_segment)
+    if (verb == "list-cd" && qsplit_op[pd_last_segment] == "||") {
+        stack_failure_entry[pd_last_segment] = i
+        stack_failure_ambiguous[pd_last_segment] = directory_status_ambiguous
+    }
     save_write_directory_state("directory-input")
     count = split(directory_histories(curcwd, pd_top), histories, " ")
     failure = "builtin-failure" SUBSEP i
@@ -16789,7 +16817,7 @@ function track_write_directory(verb, operand, conditional,   histories, count, j
         curcwd = 0
         pd_top = -1
     }
-    if (verb != "and-cd") {
+    if (verb != "list-cd") {
         stack_change = i
         if (!pd_nocd) cwd_change = i
     }
@@ -17395,7 +17423,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     cwd_change = i
                     if (cdtok != "" && cdtok != "-") {
                         cd_path = write_cd_arg(cdtok)
-                        track_write_directory(directory_op == "and-cd" && cd_arg_proven ? "and-cd" : "cd", cd_path)
+                        track_write_directory(directory_op == "list-cd" && cd_arg_proven ? "list-cd" : "cd", cd_path)
                     }
                 } else track_write_directory(directory_op, pd_arg)
                 continue
