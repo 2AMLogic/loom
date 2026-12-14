@@ -205,10 +205,7 @@ impl MirrorItem {
             author: self.author.clone(),
             author_association: self.author_association.clone(),
             is_pull_request: self.kind.as_deref() == Some("pr"),
-            comments: self
-                .comments
-                .and_then(|c| u32::try_from(c).ok())
-                .unwrap_or(0),
+            comments: self.comments.and_then(|c| u32::try_from(c).ok()),
             open_sub_issues,
             // The mirror row carries no draft flag: a draft PR read through
             // it is treated as ready (#12499).

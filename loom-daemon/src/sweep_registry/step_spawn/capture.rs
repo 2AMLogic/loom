@@ -959,8 +959,10 @@ impl SweepRegistry {
             self.quarantine_config.insta_crash_secs,
         );
         // #16722: the outcome line's reason (or its section's fold), which
-        // decides whether a no-progress release sends the claim's inputs. A
-        // seat or provider refusal has its own token and sends none.
+        // decides whether a no-progress release sends the claim's inputs, and
+        // a Champion `requeued` / `skipped` stop's gate: only a wait that
+        // ends on an input the fingerprint reads sends them. A seat or
+        // provider refusal has its own token and sends none.
         let mut release_reason = if seat_busy.is_some() || provider_refusal.is_some() {
             None
         } else {
@@ -975,7 +977,13 @@ impl SweepRegistry {
             release_class = class;
             release_reason = Some(reason);
         }
-        crate::fleet_dispatch::worker::release(sweep_id, release_class, release_reason);
+        let release_gate = unlined.as_ref().and_then(|o| o.gate.as_deref());
+        crate::fleet_dispatch::worker::release_with_gate(
+            sweep_id,
+            release_class,
+            release_reason,
+            release_gate,
+        );
         if !self.config.skip_label_flip {
             let reason = seat_busy.or(never_started).unwrap_or(match end {
                 StepEnd::TimedOut => crate::pr_lease_reap::REASON_TIMEOUT,
@@ -987,6 +995,7 @@ impl SweepRegistry {
             }
             self.reap_step_leases(sweep_id, reason);
         }
+        let hold_observation = self.step_hold_observations.remove(sweep_id);
         if !self.config.skip_label_flip {
             super::ended::push(
                 &self.config.workspace_root,
@@ -1021,6 +1030,7 @@ impl SweepRegistry {
                             .map(|i| i.runtime.clone())
                             .filter(|runtime| runtime != crate::sweep_registry::UNKNOWN_TOKEN_NAME),
                         pr_recovery: recovery,
+                        hold_observation,
                     },
                 },
             );
