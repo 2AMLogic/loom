@@ -14,6 +14,7 @@ fn full() -> InputFingerprint {
             Some("auth"),
         )),
         ci: CiSeen::default(),
+        released_hold: false,
     }
 }
 

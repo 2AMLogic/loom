@@ -1819,6 +1819,81 @@ mod held_at_head {
         assert_eq!(draw(serde_json::json!("invalid"), recorded), (drawn.0, true));
     }
 
+    #[test]
+    fn a_later_formal_review_lifts_the_comment_rung_once_without_ci_inputs() {
+        use crate::step_dispatch::outcome_ledger::OutcomeLedger;
+        use crate::step_dispatch::reeval_ladder::advance;
+
+        let held = parse_time(Some(RECORD_TIME)).unwrap();
+        let role = StepRole::ChampionMerge;
+        let comment_at = held + chrono::Duration::minutes(1);
+        let mut marker = markers(Some(HEAD));
+        marker.newer_hold_input = true;
+        marker.hold_thread = Some("comment-at-10:01".into());
+        let markers = HashMap::from([(5, marker)]);
+        let empty = ReviewInputs::from_records(&[]);
+        let reviewed = ReviewInputs::from_records(&[serde_json::json!({
+            "id": 17, "state": "CHANGES_REQUESTED", "body": "Please fix the stale read.",
+            "submitted_at": "2026-12-03T10:03:00Z", "last_edited_at": null
+        })]);
+        let draw = |body: &str, now, review: Option<ReviewInputs>| {
+            let heads = map(HEAD);
+            let rows = [row(5, &["loom:pr", "loom:blocked"], body, true)];
+            let mut items = held_pr();
+            let hold =
+                hold_at_recorded_head(&mut items, &heads, &markers, None, &HashSet::new(), |_| {
+                    review.clone()
+                });
+            fill_step_inputs(
+                &mut items,
+                &rows,
+                &mut InputSource {
+                    heads: &heads,
+                    checks: StepChecks {
+                        summaries: None,
+                        ci_facts: None,
+                        since: Instant::now(),
+                        now,
+                    },
+                    base: &mut |_| unreachable!(),
+                    auth: "",
+                    time_only_holds: &hold.time_only,
+                    listing: &mut |_| unreachable!(),
+                    reviews: &mut |_| unreachable!(),
+                },
+            );
+            assert!(items[0].inputs.is_none());
+            let inputs = draw_inputs(items, &rows, |_, _| None);
+            let gathered = Gathered {
+                reevals: ladder_state_for_draw(&rows, now, &heads, &inputs),
+                heads,
+                inputs,
+                ..Default::default()
+            };
+            weigh_gathered(&gathered, &OutcomeLedger::default(), now)
+        };
+        let (initial, _) = advance("", role, held, Some(HEAD), None);
+        let on_comment = draw(&initial, comment_at, empty.clone());
+        let (body, _) = advance(
+            &initial,
+            role,
+            held + chrono::Duration::minutes(2),
+            Some(HEAD),
+            on_comment.pool[0].item.hold_observation,
+        );
+        let now = held + chrono::Duration::minutes(3);
+        assert!(draw(&body, now, empty).pool.is_empty());
+        let on_review = draw(&body, now, reviewed.clone());
+        assert_eq!(on_review.pool.len(), 1);
+        let (body, _) =
+            advance(&body, role, now, Some(HEAD), on_review.pool[0].item.hold_observation);
+        assert!(draw(&body, now, reviewed).pool.is_empty());
+        assert!(
+            draw(&body, now, None).pool.is_empty(),
+            "an unavailable read is not a new release"
+        );
+    }
+
     /// #16722: a ratification hold whose Doctor handoff is pending is drawn
     /// for Champion to retry it, with no inputs. A label write that fails
     /// again leaves the notice and the labels as they were, so equal inputs
@@ -2599,6 +2674,68 @@ mod step_inputs {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn removing_the_hold_label_draws_an_ordinary_merge_on_the_same_head() {
+        use crate::step_dispatch::outcome_ledger::{CooldownCause, OutcomeLedger};
+        use crate::step_dispatch::reeval_ladder::advance;
+
+        let role = StepRole::ChampionMerge;
+        let start = now();
+        let later = start + chrono::Duration::minutes(5);
+        let (body, rung) = advance("", role, start, Some(HEAD), None);
+        let draw = |body: &str, head: bool, ledger: &OutcomeLedger| {
+            let rows = [row(7, &["loom:pr"], body, true)];
+            let (_, items, _, _) = fill_with(
+                classify_rows(&rows, &IssueFacts::default()),
+                &rows,
+                Reads {
+                    head,
+                    base: true,
+                    listing: Some(vec![]),
+                    reviews: Some(vec![]),
+                    summaries: Some(all_summaries()),
+                },
+            );
+            let heads = if head {
+                HashMap::from([(7, HEAD.to_owned())])
+            } else {
+                HashMap::new()
+            };
+            let inputs = draw_inputs(items, &rows, |_, _| None);
+            let gathered = Gathered {
+                reevals: ladder_state_for_draw(&rows, later, &heads, &inputs),
+                heads,
+                inputs,
+                queue_mode: true,
+                ..Default::default()
+            };
+            weigh_gathered(&gathered, ledger, later)
+        };
+        let mut local = OutcomeLedger::default();
+        // The ordinary merge that first places a hold hasn't seen its release.
+        assert!(draw("", true, &local).pool[0]
+            .item
+            .hold_observation
+            .is_none());
+        local.mirror_ladder(7, &rung, start);
+        assert!(draw(&body, false, &local).pool.is_empty());
+        let released = draw(&body, true, &local);
+        assert_eq!(released.pool.len(), 1);
+        let candidate = &released.pool[0];
+        assert_eq!(candidate.step, Step::ChampionMerge);
+        let claim =
+            crate::step_dispatch::tick::step_inputs(candidate.step, &candidate.item).unwrap();
+        assert!(claim.fingerprint.is_complete_for(&claim.kind));
+        assert!(claim.fingerprint.released_hold);
+        // If the handoff keeps the hold, other workers learn which release it saw.
+        let (again, _) = advance(&body, role, later, Some(HEAD), candidate.item.hold_observation);
+        assert!(draw(&again, true, &OutcomeLedger::default())
+            .pool
+            .is_empty());
+        local.arm(7, role, later + chrono::Duration::minutes(10), CooldownCause::FastFail, later);
+        assert!(draw(&body, true, &local).pool.is_empty());
     }
 
     #[test]

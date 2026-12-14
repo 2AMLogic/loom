@@ -160,7 +160,7 @@ struct Notes {
     statuses: BTreeMap<String, RepoStatus>,
     /// Repos listed through a fallback tier this tick.
     listed: Vec<String>,
-    /// Repositories served from last-good rows after a fallback read failed.
+    /// Repositories served from stale mirror watermarks or last-good fallbacks.
     stale: BTreeSet<String>,
     /// Why a repo left the first tier: the first reserve or breaker refusal
     /// if any, else the first miss.
@@ -233,9 +233,12 @@ impl TickSnapshot {
         // gathered at once (#12256).
         let read = match &self.state {
             State::Direct => self.read_direct(target, &key),
-            State::Mirror(w) => match w.repo(&target.slug, self.now) {
-                Ok(repo) => {
+            State::Mirror(w) => match w.repo_with_freshness(&target.slug, self.now) {
+                Ok((repo, freshness)) => {
                     let mut notes = self.lock(&self.notes);
+                    if freshness == mirror::Freshness::Stale {
+                        notes.stale.insert(key.clone());
+                    }
                     notes.tiers.insert(key.clone(), Tier::Mirror);
                     notes.statuses.insert(key.clone(), RepoStatus::Ok);
                     Ok(repo)
@@ -247,7 +250,7 @@ impl TickSnapshot {
         Ok(read)
     }
 
-    /// Whether this tick served the last good rows for a failed fallback read.
+    /// Whether this tick served rows that cannot verify a current head.
     pub(crate) fn stale_listing(&self, slug: &str) -> bool {
         self.lock(&self.notes)
             .stale

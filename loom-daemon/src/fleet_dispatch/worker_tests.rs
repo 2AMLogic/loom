@@ -996,6 +996,7 @@ fn judge_inputs() -> Inputs {
             trusted: Some("v2/t0:z/r0:x".into()),
             base: None,
             ci: CiSeen::default(),
+            released_hold: false,
         },
     }
 }
@@ -1047,6 +1048,33 @@ fn a_claims_inputs_ride_its_no_progress_release_only() {
             assert!(r.get("kind").is_none(), "{outcome} {reason:?}");
             assert!(r.get("fingerprint").is_none(), "{outcome} {reason:?}");
         }
+    }
+}
+
+#[test]
+#[serial]
+fn a_first_champion_hold_names_its_timer_without_sending_pre_hold_inputs() {
+    for (released_hold, expected) in [
+        (false, super::super::table::FIRST_CHAMPION_HOLD),
+        (true, "noop"),
+    ] {
+        reset_for_test();
+        let dir = tempdir().unwrap();
+        let server = granting();
+        enable(dir.path(), &server.url(), true);
+        let mut inputs = judge_inputs();
+        inputs.kind = "champion_merge".into();
+        inputs.fingerprint.base = Some("base".into());
+        inputs.fingerprint.released_hold = released_hold;
+        let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::ChampionMerge, Some(&inputs))
+        else {
+            panic!("expected grant");
+        };
+        note_spawned(dir.path(), "step-champion-7", grant);
+        release("step-champion-7", "noop", Some("held"));
+        let release = &server.wait_for(proto::RELEASE_PATH, 1)[0];
+        assert_eq!(release["outcome"], expected);
+        assert!(release.get("fingerprint").is_none());
     }
 }
 

@@ -29,6 +29,28 @@ fn records_parse_ndjson_arrays_and_pages_but_not_scalars() {
 }
 
 #[test]
+fn a_short_or_repeated_review_page_never_returns_a_partial_listing() {
+    let page = |cursor| {
+        serde_json::to_vec(&json!({
+            "data": {"repository": {"pullRequest": {"reviews": {
+                "pageInfo": {"hasNextPage": true, "endCursor": cursor}, "nodes": [{"id": "1"}]
+            }}}}
+        }))
+        .unwrap()
+    };
+    let first = page(json!("next"));
+    for second in [
+        None,
+        Some(first.clone()),
+        Some(page(Value::Null)),
+        Some(b"{}".to_vec()),
+    ] {
+        let mut pages = [Some(first.clone()), second].into_iter();
+        assert!(read_review_pages(|_| pages.next().unwrap()).is_none());
+    }
+}
+
+#[test]
 fn only_trusted_records_and_ndjson_lines_survive() {
     let p = policy();
     let lines = [

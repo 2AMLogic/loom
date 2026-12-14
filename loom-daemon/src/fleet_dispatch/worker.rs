@@ -637,6 +637,20 @@ pub fn release_with_gate(sweep_id: &str, outcome: &str, reason: Option<&str>, ga
             Some(inputs)
         },
     );
+    // A first hold writes the PR, so its pre-hold inputs cannot establish
+    // equality. Tell the captain which timer a later verified release ends.
+    let outcome = if outcome == "noop"
+        && reason == Some("held")
+        && assigned
+            .grant
+            .inputs
+            .as_deref()
+            .is_some_and(|i| i.kind == "champion_merge" && !i.fingerprint.released_hold)
+    {
+        super::table::FIRST_CHAMPION_HOLD
+    } else {
+        outcome
+    };
     send_release(&assigned.grant, outcome, inputs, Some(assigned.root));
 }
 

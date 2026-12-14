@@ -36,6 +36,7 @@ fn worklist_body() -> Value {
         "acme/widgets": {
             "watermark": {
                 "known": true, "repo": "acme/widgets", "latest_seq": 9,
+                "served_at": "2026-10-16T12:00:00Z",
                 "last_event_at": "2026-10-16T11:59:00Z",
                 "last_reconciled_at": "2026-10-16T11:58:00Z",
             },
@@ -56,6 +57,7 @@ fn worklist_body() -> Value {
         },
         "acme/old": {
             "watermark": { "known": true, "repo": "acme/old", "latest_seq": 1,
+                           "served_at": "2026-10-16T12:00:00Z",
                            "last_reconciled_at": "2026-10-16T08:00:00Z" },
             "items": [],
         },
@@ -625,11 +627,86 @@ fn a_stale_repo_is_served_with_its_watermark_recorded() {
     let mark = old.watermark.as_ref().unwrap();
     assert_eq!(mark.age_secs(now()), Some(4 * 3600));
     snap.repo(&target("acme/widgets")).unwrap();
+    assert!(snap.stale_listing("acme/old"));
+    assert!(!snap.stale_listing("acme/widgets"));
     let stats = snap.stats();
     assert_eq!(stats.tier, "mirror", "stale is served, not refused");
     assert_eq!(stats.oldest_watermark_age_secs, Some(4 * 3600));
     assert_eq!(stats.stale_repos, 1);
     assert_eq!(stats.discovery_forge_reads, 0);
+}
+
+#[test]
+#[serial(loom_config_env)]
+fn a_stale_mirror_discovers_doctor_without_vouching_for_unchanged_inputs() {
+    check_doctor_mirror_freshness();
+}
+
+#[serial]
+fn check_doctor_mirror_freshness() {
+    use crate::env_test_support::EnvGuard;
+    use crate::gh_invocation::test_support::stub;
+    use crate::step_dispatch::{gather, stage_entry::StageEntryProvider};
+    use crate::sweep_registry::{SweepRegistry, SweepRegistryConfig};
+    use crate::work_finder::step_item::Step;
+
+    let dir = tempfile::tempdir().unwrap();
+    let slug = "acme/doctor-watermark";
+    let gh = stub(
+        dir.path(),
+        "gh",
+        r#"case "$*" in
+        *"git/ref/heads/main"*) echo '{"object":{"type":"commit","sha":"base"}}' ;;
+        *"graphql"*) echo '{"data":{"repository":{"pullRequest":{"reviews":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}' ;;
+        *"/comments"*) echo '[]' ;;
+        *) exit 1 ;;
+    esac"#,
+    );
+    let _env = EnvGuard::set("LOOM_REPO", slug)
+        .and_set("LOOM_GH_BIN", Some(gh.as_os_str()))
+        .and_set("LOOM_FORGE_TYPE", Some("github".as_ref()));
+    let mut cfg = SweepRegistryConfig::new(dir.path().to_path_buf());
+    cfg.gh_bin = Some(gh);
+    let registry = Arc::new(Mutex::new(SweepRegistry::new(cfg)));
+    let mut discovery = Discovery::unseeded(BACKSTOP);
+    let mut provider = StageEntryProvider::load(None, 0);
+    for (reconciled, fresh) in [("08:00:00", false), ("11:59:00", true)] {
+        let snap = discovery.begin_mirror_tick_with(wl(), now(), |_| Fetched {
+            outcome: Ok(Conditional::Modified { etag: None, body: json!({"repos": {slug: {
+                "watermark": {"known": true, "repo": slug, "served_at": now(),
+                    "last_reconciled_at": format!("2026-10-16T{reconciled}Z")},
+                "items": [{"number": 9, "type": "pr", "state": "open", "labels": ["loom:changes-requested"],
+                    "head_sha": "abcdef0", "base_ref": "main", "head_repo": slug,
+                    "comments": 0, "checks": {"state": "success"}}]
+            }}}) }),
+            latency: Duration::ZERO,
+        });
+        let g = gather::gather(
+            dir.path(),
+            &registry,
+            &snap,
+            |_| false,
+            &Default::default(),
+            &mut provider,
+            now(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(g.inputs.len(), 1);
+        let item = &g.inputs[0].item;
+        assert_eq!(item.step(), Some(Step::Doctor));
+        assert_eq!(g.pulls_complete, fresh, "pulls at {reconciled}");
+        assert_eq!(g.heads.contains_key(&9), fresh, "heads at {reconciled}");
+        assert_eq!(
+            item.inputs
+                .as_ref()
+                .is_some_and(|f| f.is_complete_for("doctor")),
+            fresh,
+            "at {reconciled}: {:?}",
+            snap.stats().step_inputs
+        );
+        assert_eq!(snap.stats().stale_repos, usize::from(!fresh));
+    }
 }
 
 #[test]

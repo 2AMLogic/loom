@@ -56,6 +56,7 @@ fn fp() -> InputFingerprint {
             Some("auth"),
         )),
         ci: CiSeen::default(),
+        released_hold: false,
     }
 }
 
@@ -477,10 +478,12 @@ fn a_missing_or_incomplete_fingerprint_keeps_the_time_only_hold() {
 }
 
 #[test]
-fn another_kind_on_the_same_role_is_not_compared() {
+fn the_champion_merge_claim_requires_evidence_of_a_label_transition() {
     let mut t = table(100);
-    // A hold re-evaluation's no-progress run says nothing about an ordinary
-    // merge of the same PR: both run as `champion_merge`.
+    let held = InputFingerprint {
+        labels: Some(labels_field(["loom:pr", "loom:blocked"])),
+        ..fp()
+    };
     run(
         &mut t,
         100,
@@ -488,12 +491,33 @@ fn another_kind_on_the_same_role_is_not_compared() {
         9,
         "champion_merge",
         "noop",
-        Some(inputs("champion_hold_reevaluate", fp())),
+        Some(inputs("champion_hold_reevaluate", held.clone())),
     );
-    let merge = inputs("champion_merge", fp());
-    let (reason, _) = refused_as(&claim(&mut t, 200, B, 9, "champion_merge", Some(&merge)));
-    assert_eq!(reason, RefusalReason::Held, "time-only inside the hold");
-    granted(&claim(&mut t, 100 + RUNGS[0], B, 9, "champion_merge", Some(&merge)));
+    for unknown in [
+        inputs("champion_merge", held),
+        inputs("champion_merge", fp()),
+        inputs("champion_merge", InputFingerprint { head: None, ..fp() }),
+        inputs("doctor", fp()),
+    ] {
+        let (reason, _) = refused_as(&claim(&mut t, 160, B, 9, "champion_merge", Some(&unknown)));
+        assert_eq!(reason, RefusalReason::Held);
+    }
+    // Another crew claims the approved PR as an ordinary merge five minutes later.
+    granted(&claim(
+        &mut t,
+        400,
+        B,
+        9,
+        "champion_merge",
+        Some(&inputs(
+            "champion_merge",
+            InputFingerprint {
+                released_hold: true,
+                ..fp()
+            },
+        )),
+    ));
+    assert!(stored(&t, 9, "champion_merge").is_none());
 }
 
 #[test]
@@ -511,6 +535,31 @@ fn a_release_without_inputs_makes_the_hold_time_only_again() {
         "judge",
         Some(&inputs("judge", fp())),
     ));
+}
+
+#[test]
+fn only_a_verified_unblocked_merge_can_end_the_first_hold_early() {
+    let kind = "champion_merge";
+    let initial = inputs(kind, fp());
+    let released = inputs(
+        kind,
+        InputFingerprint {
+            released_hold: true,
+            ..fp()
+        },
+    );
+    for outcome in [FIRST_CHAMPION_HOLD, "failed", FAST_FAIL_OUTCOME, "noop"] {
+        let mut t = table(100);
+        run(&mut t, 100, A, 9, kind, outcome, None);
+        let (reason, _) = refused_as(&claim(&mut t, 160, B, 9, kind, Some(&initial)));
+        assert_eq!(reason, RefusalReason::Held);
+        let decision = claim(&mut t, 200, B, 9, kind, Some(&released));
+        if outcome == FIRST_CHAMPION_HOLD {
+            granted(&decision);
+        } else {
+            assert_eq!(refused_as(&decision).0, RefusalReason::Held);
+        }
+    }
 }
 
 #[test]

@@ -265,48 +265,82 @@ pub fn fetch_review_listing(repo: &str, number: u32, repo_root: &Path) -> Option
             }
         }
     }";
-    let (owner, name) = repo.split_once('/')?;
-    let forge = crate::forge_cmd::detect_forge(Some(repo_root));
-    fetch_comment_listing_with(
-        || {
-            let out = match forge {
-                crate::forge_cmd::ForgeType::GitHub => {
-                    crate::script_helpers::gh_route::gh_read_for_repo(
-                        "trust.review_listing",
-                        &[
-                            "api",
-                            "graphql",
-                            "--paginate",
-                            "-f",
-                            &format!("query={QUERY}"),
-                            "-f",
-                            &format!("owner={owner}"),
-                            "-f",
-                            &format!("name={name}"),
-                            "-F",
-                            &format!("number={number}"),
-                            "--jq",
-                            ".data.repository.pullRequest.reviews.nodes | map(.id |= tonumber)",
-                        ],
-                        repo_root,
-                        repo,
-                    )
-                }
-                crate::forge_cmd::ForgeType::Gitea => crate::script_helpers::gh_read(
+    if crate::forge_cmd::detect_forge(Some(repo_root)) == crate::forge_cmd::ForgeType::Gitea {
+        let path = format!("repos/{repo}/pulls/{number}/reviews");
+        return fetch_comment_listing_with(
+            || {
+                crate::script_helpers::gh_read(
                     "trust.review_listing",
-                    &[
-                        "api",
-                        &format!("repos/{repo}/pulls/{number}/reviews"),
-                        "--paginate",
-                    ],
+                    &["api", &path, "--paginate"],
                     repo_root,
                     false,
-                ),
-            };
-            out.ok_output().map(|o| o.stdout.clone())
-        },
-        crate::forge_retry::thread_sleep,
-    )
+                )
+                .ok_output()
+                .map(|o| o.stdout.clone())
+            },
+            crate::forge_retry::thread_sleep,
+        );
+    }
+    let (owner, name) = repo.split_once('/')?;
+    let query = format!("query={QUERY}");
+    let owner = format!("owner={owner}");
+    let name = format!("name={name}");
+    let number = format!("number={number}");
+    read_review_pages(|cursor| {
+        let mut args = vec![
+            "api", "graphql", "-f", &query, "-f", &owner, "-f", &name, "-F", &number,
+        ];
+        let after;
+        if let Some(cursor) = cursor {
+            after = format!("endCursor={cursor}");
+            args.extend(["-f", &after]);
+        }
+        fetch_comment_listing_with(
+            || {
+                crate::script_helpers::gh_route::gh_read_for_repo(
+                    "trust.review_listing",
+                    &args,
+                    repo_root,
+                    repo,
+                )
+                .ok_output()
+                .map(|o| o.stdout.clone())
+            },
+            crate::forge_retry::thread_sleep,
+        )
+    })
+}
+
+/// Each cursor is a separately routed read. A failed or malformed page
+/// invalidates the whole observation, including the pages before it.
+fn read_review_pages(mut read: impl FnMut(Option<&str>) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let mut reviews = Vec::new();
+    let mut cursor = None;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..1000 {
+        let mut response: Value = serde_json::from_slice(&read(cursor.as_deref())?).ok()?;
+        if response.get("errors").is_some() {
+            return None;
+        }
+        let page = response.pointer_mut("/data/repository/pullRequest/reviews")?;
+        let nodes = page.get_mut("nodes")?.as_array_mut()?;
+        for mut node in nodes.drain(..) {
+            // GitHub's BigInt may be a decimal string. Keep the same u64
+            // identity as REST, including values above JavaScript precision.
+            let id = node.get("id")?;
+            node["id"] = id.as_u64().or_else(|| id.as_str()?.parse().ok())?.into();
+            reviews.push(node);
+        }
+        if !page.pointer("/pageInfo/hasNextPage")?.as_bool()? {
+            return serde_json::to_vec(&reviews).ok();
+        }
+        let next = page.pointer("/pageInfo/endCursor")?.as_str()?;
+        if next.is_empty() || !seen.insert(next.to_owned()) {
+            return None;
+        }
+        cursor = Some(next.to_owned());
+    }
+    None
 }
 
 /// The REST issue object for `number` of `repo` (a PR is an issue here), the

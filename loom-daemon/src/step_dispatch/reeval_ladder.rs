@@ -101,6 +101,9 @@ pub fn rung_delay(rung: u32) -> Duration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HoldObservation {
     pub release: u64,
+    /// A trusted formal review that may postdate the hold, independently of
+    /// comments or a label release. A failed read supplies no revision.
+    pub reviews: Option<u64>,
     pub inputs: Option<u64>,
 }
 
@@ -110,7 +113,9 @@ impl HoldObservation {
     #[must_use]
     pub fn changed_since(self, previous: Option<Self>) -> bool {
         previous.is_none_or(|old| {
-            old.release != self.release || old.inputs.zip(self.inputs).is_some_and(|(a, b)| a != b)
+            old.release != self.release
+                || (self.reviews.is_some() && self.reviews != old.reviews)
+                || old.inputs.zip(self.inputs).is_some_and(|(a, b)| a != b)
         })
     }
 }
@@ -195,6 +200,7 @@ fn parse_inner(inner: &str) -> Option<Reeval> {
     let mut next = None;
     let mut head = None;
     let mut release = None;
+    let mut reviews = None;
     let mut inputs = None;
     for kv in inner.split_whitespace() {
         match kv.split_once('=') {
@@ -206,6 +212,7 @@ fn parse_inner(inner: &str) -> Option<Reeval> {
                     .map(|t| t.with_timezone(&Utc));
             }
             Some(("release", v)) => release = u64::from_str_radix(v, 16).ok(),
+            Some(("reviews", v)) => reviews = u64::from_str_radix(v, 16).ok(),
             Some(("inputs", v)) => inputs = u64::from_str_radix(v, 16).ok(),
             Some(("head", v)) => head = valid_sha(v).then(|| v.to_string()),
             _ => {}
@@ -216,7 +223,11 @@ fn parse_inner(inner: &str) -> Option<Reeval> {
         rung: rung?,
         next: next?,
         head,
-        observation: release.map(|release| HoldObservation { release, inputs }),
+        observation: release.map(|release| HoldObservation {
+            release,
+            reviews,
+            inputs,
+        }),
     })
 }
 
@@ -252,9 +263,12 @@ pub fn render(r: &Reeval) -> String {
         .unwrap_or_default();
     let mut observation = String::new();
     if let Some(seen) = r.observation {
+        use std::fmt::Write;
         observation = format!(" release={:016x}", seen.release);
+        if let Some(reviews) = seen.reviews {
+            let _ = write!(observation, " reviews={reviews:016x}");
+        }
         if let Some(inputs) = seen.inputs {
-            use std::fmt::Write;
             let _ = write!(observation, " inputs={inputs:016x}");
         }
     }

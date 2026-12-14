@@ -121,6 +121,10 @@ pub struct InputFingerprint {
     pub checks: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted: Option<String>,
+    /// An ordinary merge observed the hold's forge rung and the removal of
+    /// its blocking label. Older workers supply no release evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub released_hold: bool,
     /// The CI state behind `checks`, kept on the claiming worker only.
     #[serde(skip)]
     pub ci: CiSeen,
@@ -130,8 +134,9 @@ pub struct InputFingerprint {
 /// claiming worker's note, absent from a fingerprint read off the wire.
 impl PartialEq for InputFingerprint {
     fn eq(&self, other: &Self) -> bool {
-        (&self.head, &self.base, &self.labels, &self.checks, &self.trusted)
-            == (&other.head, &other.base, &other.labels, &other.checks, &other.trusted)
+        self.released_hold == other.released_hold
+            && (&self.head, &self.base, &self.labels, &self.checks, &self.trusted)
+                == (&other.head, &other.base, &other.labels, &other.checks, &other.trusted)
     }
 }
 
@@ -275,6 +280,9 @@ impl InputFingerprint {
         ];
         if needs_base(kind) {
             v.push(self.base.as_deref());
+        }
+        if kind == "champion_merge" && self.released_hold {
+            v.push(Some("released_hold"));
         }
         v
     }

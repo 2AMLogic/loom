@@ -754,6 +754,14 @@ impl InputSource<'_> {
         if step == Step::ChampionHoldReevaluate && self.time_only_holds.contains(&pr) {
             return Err(StepInputSkip::Incomplete);
         }
+        // The pull and issue listings can straddle a label edit. A merge
+        // transition needs the labels and the classified kind to agree.
+        if matches!(step, Step::ChampionMerge | Step::ChampionHoldReevaluate)
+            && crate::work_finder::is_blocked_hold(&row.labels)
+                != (step == Step::ChampionHoldReevaluate)
+        {
+            return Err(StepInputSkip::Incomplete);
+        }
         let head = self
             .heads
             .get(&pr)
@@ -803,6 +811,7 @@ impl InputSource<'_> {
             labels: Some(labels_field(row.labels.iter().map(String::as_str))),
             checks: Some(checks),
             trusted: Some(trusted),
+            released_hold: false,
             ci,
         })
     }
@@ -829,17 +838,21 @@ fn fill_step_inputs(
         else {
             continue;
         };
+        let row = item.target().and_then(|pr| rows.get(&pr).copied());
+        if step == Step::ChampionMerge {
+            item.hold_observation =
+                row.and_then(|r| unblocked_merge_observation(r, source.heads.get(&r.number)?));
+        }
         let built = if item.second_review.is_some() {
             Err(StepInputSkip::SecondReview)
         } else {
-            item.target()
-                .and_then(|pr| rows.get(&pr))
-                .ok_or(StepInputSkip::NoRow)
+            row.ok_or(StepInputSkip::NoRow)
                 .and_then(|row| source.fingerprint(step, row))
         };
         let stats = counts.entry(step.as_str()).or_default();
         match built {
-            Ok(fp) => {
+            Ok(mut fp) => {
+                fp.released_hold = step == Step::ChampionMerge && item.hold_observation.is_some();
                 if let Some(seen) = &mut item.hold_observation {
                     seen.inputs = fp.revision(step.as_str());
                 }
@@ -853,6 +866,32 @@ fn fill_step_inputs(
         }
     }
     counts
+}
+
+/// An approved PR classified for ordinary merge, with the hold label gone
+/// and the previous hold's rung still in its body. The rung distinguishes
+/// the operator's release from the unblocked draw that first placed the hold.
+fn unblocked_merge_observation(
+    row: &RestIssue,
+    head: &str,
+) -> Option<super::reeval_ladder::HoldObservation> {
+    if crate::work_finder::is_blocked_hold(&row.labels)
+        || !super::reeval_ladder::parse(row.body.as_deref()?)
+            .iter()
+            .any(|r| {
+                r.step == StepRole::ChampionMerge
+                    && r.head
+                        .as_deref()
+                        .is_some_and(|held| crate::verdict_gate::same_sha(head, held))
+            })
+    {
+        return None;
+    }
+    Some(super::reeval_ladder::HoldObservation {
+        release: super::input_fingerprint::revision(&(Step::ChampionMerge.as_str(), head))?,
+        reviews: None,
+        inputs: None,
+    })
 }
 
 /// #16709: a Judge step drawn as an independent second review
@@ -929,24 +968,22 @@ fn hold_at_recorded_head(
                 .as_deref()
                 .zip(current_auth)
                 .is_some_and(|(old, now)| old != now);
-        let review_release = if other_release {
-            None
-        } else {
-            let observed =
-                reviews(pr).and_then(|r| Some((r.predates(recorded_at)?, r.fingerprint)));
-            match observed {
-                Some((true, _)) => {
+        let observed = reviews(pr);
+        let predates = observed.as_ref().and_then(|r| r.predates(recorded_at));
+        if !other_release {
+            match predates {
+                Some(true) => {
                     item.verdict = Verdict::Pass(PassReason::HeldAtHead);
                     result.held += 1;
                     continue;
                 }
-                Some((false, revision)) => Some(revision),
+                Some(false) => {}
                 None => {
                     result.time_only.insert(pr);
                     continue;
                 }
             }
-        };
+        }
         // This evidence is available even if an unrelated fingerprint read
         // fails. A repeated release can only lift the same rung once.
         let release = super::input_fingerprint::revision(&(
@@ -954,10 +991,14 @@ fn hold_at_recorded_head(
             &marker.hold_thread,
             current_auth,
             released.contains(&pr),
-            review_release,
+            // Retain the release digest of an existing comment-only rung.
+            None::<&str>,
         ));
         item.hold_observation = release.map(|release| super::reeval_ladder::HoldObservation {
             release,
+            reviews: observed
+                .filter(|_| predates != Some(true))
+                .and_then(|r| super::input_fingerprint::revision(&r.fingerprint)),
             inputs: None,
         });
     }
@@ -1508,9 +1549,9 @@ pub fn list(
             root_dir: root_dir.clone(),
         })
     };
-    let stale_fallback = snapshot.stale_listing(&slug);
+    let snapshot_stale = snapshot.stale_listing(&slug);
     let (rows, stale_listing) = match &repo_snapshot {
-        Ok(r) if stale_fallback => (r.rows.clone(), true),
+        Ok(r) if snapshot_stale => (r.rows.clone(), true),
         other => listing_or_last_good(
             &slug,
             other
@@ -1527,7 +1568,7 @@ pub fn list(
         .filter(|r| r.source == crate::discovery::Source::Worklist)
         .map(|r| r.extras.clone());
     let pull_listing = repo_snapshot.ok().and_then(|r| r.pulls.clone());
-    let (pulls, verified_heads) = if stale_fallback {
+    let (pulls, verified_heads) = if snapshot_stale {
         (pull_listing.unwrap_or_default(), None)
     } else {
         pulls_or_last_good(&slug, pull_listing)

@@ -98,8 +98,9 @@
 //!   No hold kind holds an item forever.
 //! - **changed**: the triple's hold and streak are dropped and the claim
 //!   goes on, even before the hold's time is up.
-//! - **incomparable** (no inputs on either side, another kind, or a field
-//!   not read): the time-only behaviour above, unchanged.
+//! - **incomparable** (missing inputs or different kinds): use the timer.
+//!   One transition is a release in its own right: a held Champion PR becomes
+//!   an ordinary merge with changed labels and complete observations.
 //!
 //! The check runs on a same-step re-grant too, so an item the captain
 //! offered through `next` (which carries no inputs) is still refused when
@@ -207,6 +208,10 @@ pub const PROGRESS_OUTCOMES: [&str; 4] = ["verdict", "merged", "moved", "success
 /// progress nor a failure to find work. It arms [`Policy::ci_wait`], not the escalating
 /// ladder, and leaves the streak and the item's other holds alone.
 pub const CI_WAIT_OUTCOME: &str = "ci_wait";
+
+/// A Champion merge that first placed a hold. Its claim predates its own
+/// writes, so only a subsequently observed operator release lifts its timer.
+pub const FIRST_CHAMPION_HOLD: &str = "champion_first_hold";
 
 /// The `release` outcome of a step whose host was lost to an EC2 spot
 /// reclaim or rebalance (#12876). Not progress, but not the item's fault
@@ -576,6 +581,25 @@ pub struct Inputs {
 }
 
 impl Inputs {
+    fn compare_claim(&self, claimed: &Self, role: &str) -> Comparison {
+        if self.kind == claimed.kind {
+            return self.fingerprint.compare(&claimed.fingerprint, &self.kind);
+        }
+        // Removing the hold label changes the classifier's kind while the
+        // two steps still share the same launch role and captain cooldown.
+        if role == "champion_merge"
+            && self.kind == "champion_hold_reevaluate"
+            && claimed.kind == "champion_merge"
+            && claimed.fingerprint.released_hold
+            && self.fingerprint.is_complete_for(&self.kind)
+            && claimed.fingerprint.is_complete_for(&claimed.kind)
+            && self.fingerprint.labels != claimed.fingerprint.labels
+        {
+            return Comparison::Changed;
+        }
+        Comparison::Incomparable
+    }
+
     /// Both halves of a request's optional pair, or `None`. The kind is a
     /// worker-supplied token that the hold stores and the captain later
     /// emits as `loom.fleet_dispatch.hold_kind`, so only a scoped kind
@@ -1037,13 +1061,19 @@ impl Table {
         let Some(c) = self.cooldowns.get(&triple).cloned() else {
             return InputCheck::Unknown;
         };
-        let Some(stored) = c.inputs.as_ref().filter(|s| s.kind == inputs.kind) else {
-            return InputCheck::Unknown;
+        let comparison = match c.inputs.as_ref() {
+            Some(stored) => stored.compare_claim(inputs, step),
+            None if c.set_by_outcome == FIRST_CHAMPION_HOLD
+                && step == "champion_merge"
+                && inputs.kind == step
+                && inputs.fingerprint.released_hold
+                && inputs.fingerprint.is_complete_for(step) =>
+            {
+                Comparison::Changed
+            }
+            None => Comparison::Incomparable,
         };
-        match stored
-            .fingerprint
-            .compare(&inputs.fingerprint, &inputs.kind)
-        {
+        match comparison {
             Comparison::Incomparable => InputCheck::Unknown,
             Comparison::Changed => {
                 self.cooldowns.remove(&triple);
