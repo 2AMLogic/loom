@@ -2869,6 +2869,16 @@ assert_allow "write-confinement (#16962): CWD=worktree, command with an invalid 
 assert_allow "write-confinement (#16962): command lookup leaves the working directory alone" \
     'command -v pushd; mkdir -p .' "$WT_LINKED_DIR"
 
+# A saved directory that a later command might remove keeps both outcomes of
+# the pop (success returns to the saved directory, failure stays put).
+assert_allow "write-confinement (#16962): a pop after a possible filesystem change keeps both working directories" \
+    'mkdir -p src; pushd src; mkdir -p out; popd; mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16962): a pop after a possible filesystem change still checks an escaping target" \
+    "mkdir -p src; pushd src; mkdir -p out; popd; mkdir -p $WT_REPO_LINKED/x" "$WT_LINKED_DIR"
+# A current-directory-only CDPATH selects the operand itself.
+assert_allow "write-confinement (#16962): CDPATH=. after mkdir still resolves pushd to the operand" \
+    'CDPATH=.; mkdir -p src && pushd src && mkdir -p out' "$WT_LINKED_DIR"
+
 # Ordinary worktree commands from the review keep their allowed verdicts.
 assert_allow "write-confinement (#16962): a successful push and pop with an exit fallback allow a worktree write" \
     'pushd src >/dev/null && popd >/dev/null || exit 1; mkdir -p .' "$WT_LINKED_DIR"

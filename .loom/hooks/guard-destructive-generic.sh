@@ -14127,7 +14127,7 @@ function merge_write_directory(entry, alternatives,   pre_cwd, pre_top, pairable
 # Pop through a join of two histories. Each alternative pops its own stack;
 # the result is usable only when both end on the same saved history and
 # every destination is a proven directory. Returns 1 when handled.
-function track_write_pop_joined(   k, cwd, top, dest, ntop, ntop_first, result, saved_cur, ok) {
+function track_write_pop_joined(   k, cwd, top, dest, ntop, ntop_first, result, saved_cur, ok, uncertain) {
     if (!stack_pair || !pd_poisoned || curcwd != pj_stamp_cwd || pd_top != pj_stamp_top) return 0
     saved_cur = curcwd
     ok = 1
@@ -14139,8 +14139,15 @@ function track_write_pop_joined(   k, cwd, top, dest, ntop, ntop_first, result, 
         else {
             curcwd = cwd
             dest = saved_write_destination(top)
-            if (saved_directory_status != 0) ok = 0
             ntop = pd_prev[top]
+            # A saved directory that a later command might have removed can
+            # fail to be entered, which leaves the shell where it was. Keep
+            # both outcomes as possible directories; the stack then differs
+            # between the outcomes and stays uncertain.
+            if (saved_directory_status != 0) {
+                uncertain = 1
+                if (dest) dest = join_cwds(dest, cwd)
+            }
         }
         if (!dest) ok = 0
         if (k == 1) { result = dest; ntop_first = ntop }
@@ -14151,6 +14158,12 @@ function track_write_pop_joined(   k, cwd, top, dest, ntop, ntop_first, result, 
     }
     curcwd = saved_cur
     if (!ok || !result) return 0
+    if (uncertain) {
+        cwd_change = stack_change = i
+        curcwd = result
+        stack_pair = 0
+        return 1
+    }
     if (!assume_stack_chdir_success(0)) return 1
     curcwd = result
     pd_top = ntop_first
@@ -16375,6 +16388,11 @@ function write_directory_lookup(path,   name, cwd, entries, count, j, base, cand
     if (CMDW_UNKNOWN) return UNK
     if (name ~ /^(\/|\.\.?($|\/))/) return path
     cwd = strip_cd_quoting(single_cwd(curcwd))
+    # Search entries that all mean the current directory can only select the
+    # operand itself, whatever the filesystem now holds. Failure is judged
+    # separately, so a possible earlier change does not unsettle the target.
+    if (command_search_path != UNK && write_cdable_vars == 0 && name != "" &&
+        command_search_path ~ /^\.?(:\.?)*$/) return path
     if (command_search_path != "") {
         if (command_search_path == UNK || write_cdable_search_uncertain || name == "") return UNK
         count = split(command_search_path, entries, ":")
