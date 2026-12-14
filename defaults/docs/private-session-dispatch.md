@@ -189,11 +189,11 @@ seat's resolved temp directory (`/tmp` on the container's 512 MB tmpfs unless
 clone work is touched (#14929). A full or read-only temp dir previously
 surfaced downstream as a misleading `workspace Git fetch failed` or dirty
 clone refusal; the preflight names the actual cause. Two standing rules keep
-the temp dir from filling in the first place: every long-lived cache and Loom
+the temp dir from filling in the first place: every long-lived cache, the
+per-seat uv venv (`UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv`), and Loom
 state dir the seat grows (`UV_CACHE_DIR`, `GH_CACHE_DIR`, the forge listing
 cache, the forge-call sink, the write-scope cache, the lease-renew store) is
-pinned to `/workspace/cache/*` at container create — only the per-container uv
-venv stays on `/tmp` — and a relative `TMPDIR` is ignored by every
+pinned to `/workspace/cache/*` at container create — and a relative `TMPDIR` is ignored by every
 `host_tmp_base()` resolver so a state dir can never resolve into the job's
 working directory. And since #17174 a step's own scratch is not on `/tmp` at
 all: the host names each job a directory on the cache volume and the worker

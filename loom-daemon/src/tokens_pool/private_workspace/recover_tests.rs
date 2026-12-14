@@ -890,6 +890,7 @@ fn a_missing_private_session_is_recreated_only_against_its_surviving_volume() {
     // in the clone when the tmpfs filled.
     for pinned in [
         "UV_CACHE_DIR=/workspace/cache/uv",
+        "UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv",
         "GH_CACHE_DIR=/workspace/cache/gh",
         "LOOM_LISTING_CACHE_DIR=/workspace/cache/forge-listing",
         "LOOM_FORGE_CALL_STATS_DIR=/workspace/cache/forge-call-stats",
@@ -897,14 +898,6 @@ fn a_missing_private_session_is_recreated_only_against_its_surviving_volume() {
     ] {
         assert!(envs.contains(&pinned), "missing cache-volume pin {pinned}: {envs:?}");
     }
-    // The per-container venv is NOT a growing cache and stays on /tmp
-    // (curator scope: `UV_PROJECT_ENVIRONMENT` unchanged).
-    assert!(
-        !envs
-            .iter()
-            .any(|e| e.starts_with("UV_PROJECT_ENVIRONMENT=")),
-        "{envs:?}"
-    );
     // What it made passes the same validation a reused container must.
     let state = env.engine().containers[&env.config.container].clone();
     docker::validate_settings(&env.config, &state).unwrap();

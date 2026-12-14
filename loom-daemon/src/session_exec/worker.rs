@@ -197,6 +197,9 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
     let invocation_start = std::time::SystemTime::now();
     let scratch = StepScratch::named(CACHE, std::env::var(STEP_SCRATCH_ENV).ok().as_deref())
         .filter(|scratch| scratch.create());
+    if scratch.is_some() {
+        remove_legacy_tmp_uv_venv(&crate::forge_etag_store::host_tmp_base());
+    }
     let child = step_command(&args, scratch.as_ref()).spawn();
     let root = match child {
         Ok(child) => child.id() as i32,
@@ -280,8 +283,10 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
 
 /// The step's process: its command, stdio and process group, and — when the
 /// host named a scratch directory this invocation created — `TMPDIR` pointed
-/// at it. Without one (another seat kind, an older host, a directory that
-/// could not be made) the child inherits the container's own temp base.
+/// at it and `UV_PROJECT_ENVIRONMENT` pinned to `<cache>/uv-venv` (migrating
+/// pre-existing seat containers off the 512 MB `/tmp` tmpfs without recreation).
+/// Without one (another seat kind, an older host, a directory that could not
+/// be made) the child inherits the container's own temp base.
 fn step_command(args: &WorkerArgs, scratch: Option<&StepScratch>) -> Command {
     let mut command = Command::new(&args.command[0]);
     command
@@ -290,9 +295,27 @@ fn step_command(args: &WorkerArgs, scratch: Option<&StepScratch>) -> Command {
         .process_group(0);
     if let Some(scratch) = scratch {
         command.env("TMPDIR", &scratch.dir);
+        if let Some(cache_root) = scratch.dir.parent() {
+            command.env("UV_PROJECT_ENVIRONMENT", cache_root.join("uv-venv"));
+        }
     }
     super::worker_env::apply(&mut command);
     command
+}
+
+/// Remove a pre-existing container's legacy `/tmp/loom-uv-venv` real directory
+/// once `UV_PROJECT_ENVIRONMENT` moves onto `/workspace/cache/uv-venv`, freeing
+/// ~332 MiB on the 512 MB `/tmp` tmpfs without recreating the seat container.
+/// Never follows a symlink.
+fn remove_legacy_tmp_uv_venv(base: &std::path::Path) -> bool {
+    let legacy = base.join("loom-uv-venv");
+    let Ok(meta) = std::fs::symlink_metadata(&legacy) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    std::fs::remove_dir_all(&legacy).is_ok()
 }
 
 /// The per-step scratch directory this invocation owns (#17174).
@@ -836,5 +859,44 @@ mod tests {
             read_lease(&mut input, &mut Vec::new(), &mut expiry, &mut received),
             Some(false)
         );
+    }
+
+    #[test]
+    fn private_seat_step_pins_uv_project_environment_to_cache_and_clears_legacy_tmp_venv() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = StepScratch {
+            dir: root.path().join("judge-42.1a2b3c4d"),
+        };
+        assert!(scratch.create());
+        let cmd = step_command_for(Some(&scratch), &["true"]);
+        let uv_env = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "UV_PROJECT_ENVIRONMENT")
+            .and_then(|(_, v)| v.map(PathBuf::from));
+        assert_eq!(uv_env, Some(root.path().join("uv-venv")));
+
+        let plain = step_command_for(None, &["true"]);
+        assert!(
+            !plain
+                .get_envs()
+                .any(|(k, _)| *k == "UV_PROJECT_ENVIRONMENT"),
+            "non-private invocations keep the container's own UV_PROJECT_ENVIRONMENT"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = tmp.path().join("loom-uv-venv");
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        assert!(remove_legacy_tmp_uv_venv(tmp.path()));
+        assert!(!legacy.exists());
+        assert!(!remove_legacy_tmp_uv_venv(tmp.path()));
+
+        // Symlink in place of loom-uv-venv must never be followed or traversed.
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("keep");
+        std::fs::write(&sentinel, "ok").unwrap();
+        std::os::unix::fs::symlink(outside.path(), &legacy).unwrap();
+        assert!(!remove_legacy_tmp_uv_venv(tmp.path()));
+        assert!(sentinel.exists());
     }
 }

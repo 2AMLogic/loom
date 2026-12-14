@@ -879,14 +879,18 @@ pub(super) fn create_replacing(config: &Config, image: &str, retained: Option<&s
         // container's `$HOME`, which is `/home/loom` here. Point the store at
         // the cache volume so Loom's own lock stays out of the work tree.
         "LOOM_LEASE_RENEW_STATE_DIR=/workspace/cache/lease-renew".into(),
-        // The seat's 512 MB `/tmp` tmpfs filled with caches that live for the
-        // container's whole multi-day life (#14929): uv's cache alone was
-        // 395 MB after two days. Pin every long-lived cache and Loom state
-        // dir to the persistent cache volume (each consumer creates its dir
-        // on demand, so a seat created before this change needs no migration).
-        // `UV_PROJECT_ENVIRONMENT` stays on /tmp deliberately: it is one
-        // per-container venv uv recreates on repo switch, not a growing cache.
+        // The seat's 512 MB `/tmp` tmpfs filled with caches and large Python
+        // environments that live across multi-day container lifetimes (#14929):
+        // uv's cache alone was 395 MB after two days, and an EDA Python repo's
+        // `UV_PROJECT_ENVIRONMENT` (`/tmp/loom-uv-venv`) reaches ~332 MiB (65%
+        // of `/tmp`, forcing cross-filesystem copies instead of hardlinks and
+        // leaving <180 MiB before PreToolUse `mktemp` fails with ENOSPC /
+        // `masker-failed`). Pin every long-lived cache, the shared per-seat uv
+        // venv (`/workspace/cache/uv-venv`, outside `/workspace/repo` and on
+        // the same volume as `/workspace/cache/uv`), and Loom state dirs to the
+        // persistent cache volume.
         "UV_CACHE_DIR=/workspace/cache/uv".into(),
+        "UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv".into(),
         "GH_CACHE_DIR=/workspace/cache/gh".into(),
         "LOOM_LISTING_CACHE_DIR=/workspace/cache/forge-listing".into(),
         "LOOM_FORGE_CALL_STATS_DIR=/workspace/cache/forge-call-stats".into(),
