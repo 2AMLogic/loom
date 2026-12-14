@@ -1398,9 +1398,8 @@ impl<'a> MissingCounterparts<'a> {
 }
 
 /// Decide over the whole file list. `read_base` / `read_head` return a file's text at the merge
-/// base / the PR head. `read_patch` returns the hunks that the complete diff holds for a file
-/// whose patch the forge omitted, or why none could be read (#17429); it is asked only for a
-/// missing patch used in the line scan or its PR-wide move comparison.
+/// base / the PR head. The line scan and its PR-wide move comparison use `read_patch` for
+/// missing inline patches and for inline edits whose bytes GitHub may have escaped.
 pub(crate) fn decide_files<B, H, R>(
     entries: &[FileEntry],
     mut read_base: B,
@@ -1425,10 +1424,17 @@ where
     let evidence: Vec<_> = examined
         .into_iter()
         .map(|(e, base, head)| {
+            // GitHub renders ESC as `^[` inline. The same notation can occur literally,
+            // so use the pinned bytes before comparing either spelling against other edits.
+            let has_caret_escape = |patch: &str| {
+                patch
+                    .lines()
+                    .any(|line| line.starts_with(['+', '-']) && line.contains("^["))
+            };
             let patch = match e.patch.as_deref() {
-                Some(p) => Ok(Cow::Borrowed(p)),
-                None if has_line_scan => read_patch(e).map(Cow::Owned),
-                None => Ok(Cow::Borrowed("")),
+                Some(p) if !has_line_scan || !has_caret_escape(p) => Ok(Cow::Borrowed(p)),
+                _ if has_line_scan => read_patch(e).map(Cow::Owned),
+                _ => Ok(Cow::Borrowed("")),
             };
             (e, base, head, patch)
         })
@@ -1588,39 +1594,47 @@ impl FileDiff {
         (self.old_path.as_deref(), self.new_path.as_deref()) == sides
     }
 
-    fn checked_hunks(&self, entry: &FileEntry) -> Result<&str, String> {
+    fn checked_edits(&self, entry: &FileEntry) -> Result<String, String> {
         if self.binary {
             return Err("holds a binary diff for it".into());
         }
         let (Some(additions), Some(deletions)) = (entry.additions, entry.deletions) else {
             return Err("cannot be verified without the file-list additions and deletions".into());
         };
-        let hunks = std::str::from_utf8(&self.hunks).map_err(|_| "contains non-UTF-8 hunk text")?;
-        let (added, deleted) = hunk_counts(hunks)?;
+        let (added, deleted) = hunk_counts(&self.hunks)?;
         if (added, deleted) != (additions, deletions) {
             return Err(format!(
                 "contains +{added}/-{deleted} lines, expected +{additions}/-{deletions} from the file list"
             ));
         }
-        Ok(hunks)
+        // Only edits enter the scanner. Hunk headers and unchanged context can contain
+        // bytes from another encoding without affecting the grant comparison.
+        let edits = self
+            .hunks
+            .split_inclusive(|&b| b == b'\n')
+            .filter(|line| matches!(line.first(), Some(b'+' | b'-')))
+            .flatten()
+            .copied()
+            .collect();
+        String::from_utf8(edits).map_err(|_| "contains non-UTF-8 changed lines".into())
     }
 }
 
 /// Count edits only after each hunk supplies exactly its declared old and new lines.
 /// The file totals also catch a compare response cut short between complete hunks.
-fn hunk_counts(hunks: &str) -> Result<(usize, usize), &'static str> {
-    static HEADER: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"^@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@(?: |$)")
+fn hunk_counts(hunks: &[u8]) -> Result<(usize, usize), &'static str> {
+    static HEADER: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
+        regex::bytes::Regex::new(r"^@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@(?: |$)")
             .expect("valid unified diff hunk header pattern")
     });
     let (mut old_left, mut new_left) = (0usize, 0usize);
     let (mut added, mut deleted) = (0, 0);
-    for raw in hunks.split_inclusive('\n') {
+    for raw in hunks.split_inclusive(|&b| b == b'\n') {
         let line = raw
-            .strip_suffix('\n')
+            .strip_suffix(b"\n")
             .ok_or("ends in the middle of a hunk line")?;
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        match line.as_bytes().first() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        match line.first() {
             Some(b'@') => {
                 if (old_left, new_left) != (0, 0) {
                     return Err("contains an incomplete hunk");
@@ -1629,10 +1643,12 @@ fn hunk_counts(hunks: &str) -> Result<(usize, usize), &'static str> {
                     .captures(line)
                     .ok_or("contains an invalid hunk header")?;
                 let count = |i| {
-                    header
-                        .get(i)
-                        .map_or(Ok(1), |n| n.as_str().parse::<usize>())
-                        .map_err(|_| "contains an invalid hunk length")
+                    header.get(i).map_or(Ok(1), |n| {
+                        std::str::from_utf8(n.as_bytes())
+                            .ok()
+                            .and_then(|n| n.parse::<usize>().ok())
+                            .ok_or("contains an invalid hunk length")
+                    })
                 };
                 (old_left, new_left) = (count(1)?, count(2)?);
             }
@@ -1648,7 +1664,7 @@ fn hunk_counts(hunks: &str) -> Result<(usize, usize), &'static str> {
                 old_left -= 1;
                 new_left -= 1;
             }
-            _ if line == r"\ No newline at end of file" => {}
+            _ if line == br"\ No newline at end of file" => {}
             _ => return Err("contains an invalid hunk body"),
         }
     }
@@ -1791,8 +1807,8 @@ fn split_diff(diff: &[u8]) -> DiffSections {
     out
 }
 
-/// The complete diff between the PR's merge base and its head, read once, for the first file
-/// whose patch the forge omitted (#17429).
+/// The complete diff between the PR's merge base and its head, read once when an inline
+/// patch is missing or may contain rendered escapes (#17429).
 struct CompleteDiff<'a> {
     op: &'static str,
     gh: &'a Path,
@@ -1806,7 +1822,45 @@ struct CompleteDiff<'a> {
 /// the blob at the exact path, including for a symlink, without reading file contents.
 struct DiffSide<'a> {
     commit: &'a str,
-    blobs: Option<Result<BTreeMap<String, String>, String>>,
+    blobs: Option<Result<BlobListing, String>>,
+    directories: BTreeMap<String, Result<GitTree, String>>,
+}
+
+struct BlobListing {
+    blobs: BTreeMap<String, String>,
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct GitTree {
+    tree: Vec<GitTreeEntry>,
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct GitTreeEntry {
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+    sha: String,
+}
+
+impl GitTree {
+    fn read(
+        op: &'static str,
+        gh: &Path,
+        repo: &str,
+        sha: &str,
+        recursive: bool,
+    ) -> Result<Self, String> {
+        let query = if recursive { "?recursive=1" } else { "" };
+        let route = format!("repos/{repo}/git/trees/{sha}{query}");
+        let body = crate::verdict_equivalence::gh_api_checked(op, gh, None, &route)?;
+        let mut tree: Self = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+        tree.tree
+            .retain(|entry| entry.sha.len() == 40 && is_sha(&entry.sha));
+        Ok(tree)
+    }
 }
 
 impl<'a> DiffSide<'a> {
@@ -1814,6 +1868,7 @@ impl<'a> DiffSide<'a> {
         Self {
             commit,
             blobs: None,
+            directories: BTreeMap::new(),
         }
     }
 
@@ -1823,49 +1878,76 @@ impl<'a> DiffSide<'a> {
         gh: &Path,
         repo: &str,
         path: Option<&str>,
-    ) -> Result<Option<&str>, String> {
+    ) -> Result<Option<String>, String> {
         let Some(path) = path else {
             return Ok(None);
         };
 
-        #[derive(Deserialize)]
-        struct Tree {
-            tree: Vec<Entry>,
-        }
-
-        #[derive(Deserialize)]
-        struct Entry {
-            path: String,
-            #[serde(rename = "type")]
-            kind: String,
-            sha: String,
-        }
-
         let commit = self.commit;
-        let blobs = self.blobs.get_or_insert_with(|| {
-            let route = format!("repos/{repo}/git/trees/{commit}?recursive=1");
-            let body = crate::verdict_equivalence::gh_api_checked(op, gh, None, &route)?;
-            let tree: Tree = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-            Ok(tree
-                .tree
-                .into_iter()
-                .filter(|entry| entry.kind == "blob")
-                .map(|entry| (entry.path, entry.sha))
-                .collect())
-        });
-        blobs
+        let listing = self
+            .blobs
+            .get_or_insert_with(|| {
+                let tree = GitTree::read(op, gh, repo, commit, true)?;
+                Ok(BlobListing {
+                    truncated: tree.truncated,
+                    blobs: tree
+                        .tree
+                        .into_iter()
+                        .filter(|entry| entry.kind == "blob")
+                        .map(|entry| (entry.path, entry.sha))
+                        .collect(),
+                })
+            })
             .as_ref()
-            .map_err(|why| format!("could not verify {path} at {commit}: {why}"))?
-            // A partial listing can prove the ID of a blob it contains.
-            .get(path)
-            .filter(|sha| sha.len() == 40 && is_sha(sha))
-            .map(|sha| Some(sha.as_str()))
-            .ok_or_else(|| format!("no readable blob ID for {path} at {commit}"))
+            .map_err(|why| format!("could not verify {path} at {commit}: {why}"))?;
+        if let Some(sha) = listing.blobs.get(path) {
+            return Ok(Some(sha.clone()));
+        }
+        if listing.truncated {
+            return self
+                .walk_to_blob(op, gh, repo, path)
+                .map(Some)
+                .map_err(|why| format!("could not verify {path} at {commit}: {why}"));
+        }
+        Err(format!("no readable blob ID for {path} at {commit}"))
+    }
+
+    /// A recursive tree can omit this path. Walk from the pinned root through just its
+    /// ancestors, using object IDs in the API paths so even symlinks and unusual names work.
+    fn walk_to_blob(
+        &mut self,
+        op: &'static str,
+        gh: &Path,
+        repo: &str,
+        path: &str,
+    ) -> Result<String, String> {
+        let mut sha = self.commit.to_owned();
+        let mut components = path.split('/').peekable();
+        while let Some(component) = components.next() {
+            let tree = self
+                .directories
+                .entry(sha.clone())
+                .or_insert_with(|| GitTree::read(op, gh, repo, &sha, false))
+                .as_ref()
+                .map_err(Clone::clone)?;
+            let kind = if components.peek().is_some() {
+                "tree"
+            } else {
+                "blob"
+            };
+            let entry = tree
+                .tree
+                .iter()
+                .find(|entry| entry.path == component && entry.kind == kind)
+                .ok_or_else(|| format!("tree {sha} has no readable {kind} for {component}"))?;
+            sha.clone_from(&entry.sha);
+        }
+        Ok(sha)
     }
 }
 
 impl CompleteDiff<'_> {
-    /// The hunks `entry` has in the complete diff, or why the file has none to read.
+    /// The checked edit lines for `entry`, or why they could not be read.
     fn patch(&mut self, entry: &FileEntry) -> Result<String, String> {
         let (op, gh, repo) = (self.op, self.gh, self.repo);
         let (base, head) = (self.base.commit, self.head.commit);
@@ -1889,20 +1971,20 @@ impl CompleteDiff<'_> {
                 entry.status
             ));
         }
-        let hunks = file
-            .checked_hunks(entry)
+        let edits = file
+            .checked_edits(entry)
             .map_err(|why| format!("{named} {why}"))?;
-        if hunks.is_empty() {
+        if edits.is_empty() {
             // Line totals of +0/-0 also describe binary changes. Only identical blobs
             // or adding/removing an empty blob prove a hunkless section has no edits.
             const EMPTY_BLOB: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
             let old = self.base.blob_id(op, gh, repo, file.old_path.as_deref())?;
             let new = self.head.blob_id(op, gh, repo, file.new_path.as_deref())?;
-            if old.unwrap_or(EMPTY_BLOB) != new.unwrap_or(EMPTY_BLOB) {
+            if old.as_deref().unwrap_or(EMPTY_BLOB) != new.as_deref().unwrap_or(EMPTY_BLOB) {
                 return Err(format!("{named} has no text hunks for changed blobs"));
             }
         }
-        Ok(hunks.to_owned())
+        Ok(edits)
     }
 }
 

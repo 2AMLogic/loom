@@ -999,6 +999,7 @@ case "$*" in
   *"/files"*) exec cat "$d/files.json" ;;
   *"/git/trees/{MERGE_BASE}?recursive=1") exec cat "$d/base-tree.json" ;;
   *"/git/trees/{HEAD}?recursive=1") exec cat "$d/head-tree.json" ;;
+  *"/git/trees/"*) exec cat "$d/tree-${{*##*/}}.json" ;;
   *"/compare/"*) printf '{{"merge_base_commit":{{"sha":"{MERGE_BASE}"}}}}'; exit 0 ;;
   *"pulls/7")
     if [ -f "$d/read" ]; then printf '{{"head":{{"sha":"{later_head}"}},"base":{{"sha":"{later_base}"}}}}'
@@ -1106,6 +1107,62 @@ fn recovers_a_script_beside_files_with_other_encodings() {
 
 #[cfg(unix)]
 #[test]
+fn recovery_only_decodes_changed_lines() {
+    let files = r#"[{"filename":"tool.sh","status":"modified","additions":1,"deletions":1}]"#;
+    let header = b"diff --git a/tool.sh b/tool.sh\n@@ -1,2 +1,2 @@ caf\xe9\n";
+    for (body, expected) in [
+        (b"-echo old\n+echo new\n # caf\xe9\n".as_slice(), Verdict::NoWidening),
+        (
+            b"-echo old\n+echo 'contents: write'\n # caf\xe9\n",
+            Verdict::Widening(vec!["tool.sh: added grant: echo 'contents: write'".into()]),
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let diff = [header.as_slice(), body].concat();
+        assert_eq!(verb_with_bytes(dir.path(), files, Some(&diff), None), expected);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_colored_line_move_is_independent_of_inline_patch_availability() {
+    const DISPLAY: &str = "echo '^[[31m contents: write'";
+    const RAW: &str = "echo '\x1b[31m contents: write'";
+    let files = |inline_source: bool, inline_dest: bool| {
+        serde_json::json!([
+            {"filename":"source.sh", "status":"removed", "additions":0, "deletions":1,
+             "patch":inline_source.then(|| format!("@@ -1 +0,0 @@\n-{DISPLAY}\n"))},
+            {"filename":"dest.sh", "status":"added", "additions":1, "deletions":0,
+             "patch":inline_dest.then(|| format!("@@ -0,0 +1 @@\n+{DISPLAY}\n"))},
+        ])
+        .to_string()
+    };
+    let diff = |dest: &str| {
+        format!(
+            "diff --git a/source.sh b/source.sh\ndeleted file mode 100644\n@@ -1 +0,0 @@\n-{RAW}\n\
+             diff --git a/dest.sh b/dest.sh\nnew file mode 100644\n@@ -0,0 +1 @@\n+{dest}\n"
+        )
+    };
+    for inline_source in [true, false] {
+        for inline_dest in [true, false] {
+            let dir = tempdir().unwrap();
+            assert_eq!(
+                verb(dir.path(), &files(inline_source, inline_dest), Some(&diff(RAW)), None),
+                Verdict::NoWidening,
+                "inline source: {inline_source}, inline destination: {inline_dest}",
+            );
+        }
+    }
+    // Literal caret notation and an actual escape can render identically in inline patches.
+    let dir = tempdir().unwrap();
+    assert_eq!(
+        verb(dir.path(), &files(true, false), Some(&diff(DISPLAY)), None),
+        Verdict::Widening(vec![format!("dest.sh: added grant: {DISPLAY}")])
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn recovery_requires_complete_hunks_and_matching_file_totals() {
     const FILE: &str =
         r#"[{"filename":"tool.sh","status":"modified","additions":1,"deletions":1}]"#;
@@ -1202,6 +1259,47 @@ fn hunkless_recovery_requires_content_identity() {
             "tool.sh: the complete diff {MERGE_BASE}...{HEAD} has no text hunks for changed blobs"
         ))
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rename_outside_the_recursive_tree_listing_checks_its_blob_by_path() {
+    const SUBTREE: &str = "5555555555555555555555555555555555555555";
+    let files = r#"[{"filename":"runtime/new tool.sh","previous_filename":"runtime/old tool.sh",
+                    "status":"renamed","additions":0,"deletions":0}]"#;
+    let diff = "diff --git a/runtime/old tool.sh b/runtime/new tool.sh\n\
+                similarity index 100%\nrename from runtime/old tool.sh\nrename to runtime/new tool.sh\n";
+    let dir = tempdir().unwrap();
+    let write = |file: &str, tree: serde_json::Value| {
+        std::fs::write(dir.path().join(file), tree.to_string()).unwrap();
+    };
+    write("base-tree.json", serde_json::json!({"truncated":true, "tree":[]}));
+    write(
+        &format!("tree-{MERGE_BASE}.json"),
+        serde_json::json!({"truncated":false, "tree":[
+            {"path":"runtime","type":"tree","sha":SUBTREE}
+        ]}),
+    );
+    write(
+        &format!("tree-{SUBTREE}.json"),
+        serde_json::json!({"truncated":false, "tree":[
+            {"path":"old tool.sh","type":"blob","sha":BASE}
+        ]}),
+    );
+    for (sha, expected) in [
+        (BASE, Verdict::NoWidening),
+        (HEAD, Verdict::Unreadable(format!(
+            "runtime/new tool.sh: the complete diff {MERGE_BASE}...{HEAD} has no text hunks for changed blobs"
+        ))),
+    ] {
+        write(
+            "head-tree.json",
+            serde_json::json!({"truncated":false, "tree":[
+                {"path":"runtime/new tool.sh","type":"blob","sha":sha}
+            ]}),
+        );
+        assert_eq!(verb(dir.path(), files, Some(diff), None), expected);
+    }
 }
 
 #[cfg(unix)]
