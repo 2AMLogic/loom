@@ -17,6 +17,18 @@ SPAWN="$SCRIPTS_DIR/spawn-freehand.sh"
 BRIDGE="$HOOKS_DIR/guard-freehand-bridge.sh"
 EXPANDER="$SCRIPTS_DIR/lib/expand-role-prompt.sh"
 
+# The fixtures ship alongside scripts/. Follow the source checkout's
+# .loom/scripts symlink before taking its parent (#17428).
+PAYLOAD_DIR="$(cd -P "$SCRIPTS_DIR/.." && pwd -P)"
+FREEHAND_JSON="$PAYLOAD_DIR/runtimes/freehand.json"
+DOCTOR_MD="$PAYLOAD_DIR/roles/minimal/doctor.md"
+for _fixture in "$FREEHAND_JSON" "$DOCTOR_MD"; do
+    if [[ ! -f "$_fixture" ]]; then
+        echo "  FAIL: missing fixture $_fixture" >&2
+        exit 1
+    fi
+done
+
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/test-freehand-XXXXXX")"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
@@ -301,8 +313,8 @@ else
 fi
 
 # Truthful freehand.json capabilities
-assert_eq "freehand.json declares mcp=no" "$(jq -r '.capabilities.mcp' "$REPO_ROOT/defaults/runtimes/freehand.json")" "no"
-assert_eq "freehand.json declares skills=no" "$(jq -r '.capabilities.skills' "$REPO_ROOT/defaults/runtimes/freehand.json")" "no"
+assert_eq "freehand.json declares mcp=no" "$(jq -r '.capabilities.mcp' "$FREEHAND_JSON")" "no"
+assert_eq "freehand.json declares skills=no" "$(jq -r '.capabilities.skills' "$FREEHAND_JSON")" "no"
 
 # Tier-3 spawn-generic.sh (agy, etc.) non-stock prompt expansion vs stock passthrough (#17339)
 _gen_stock_out="$(
@@ -432,7 +444,6 @@ echo "=== 5. Minimal Doctor hands back from the PR worktree it pushed from (#173
 # released `loom:treating` and left the review-failure labels on. The contract pins the
 # worktree, reads the SHA through it and maps the verb's exits; the commands it names are
 # extracted from the contract and executed below.
-DOCTOR_MD="$REPO_ROOT/defaults/roles/minimal/doctor.md"
 _min_doctor_doc="$(LC_ALL=C LOOM_STEP_STARTED_UTC="2026-12-10T10:00:00Z" LOOM_STEP_TIMEOUT_SECS="1800" LOOM_STEP_DEADLINE_UTC="2026-12-10T10:30:00Z" loom_expand_role_prompt "/loom:doctor 17346" "$REPO_ROOT" "minimal")"
 assert_contains "minimal doctor expands with the invocation and time-budget headers" "$_min_doctor_doc" \
     'This session was invoked as `/loom:doctor 17346`, with the argument `17346`.
