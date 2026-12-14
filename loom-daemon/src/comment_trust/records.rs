@@ -247,27 +247,63 @@ pub(crate) fn fetch_comment_listing_with(
     crate::forge_retry::bounded_option(&mut read, sleep)
 }
 
-/// The raw REST review listing (`gh api …/pulls/{n}/reviews` stdout) for PR
-/// `number` of `repo`: the PR's formal reviews, oldest first. `None` when `gh`
-/// failed. The same retry as [`fetch_comment_listing`].
+/// Whole formal-review pages, including GitHub's authoritative last edit time.
+/// Keep the numeric review identity and author fields used by the trust filter.
+/// The Gitea REST listing has no edit clock.
 #[must_use]
-pub fn fetch_review_listing(
-    repo: &str,
-    number: &str,
-    repo_root: &Path,
-    use_cache: bool,
-) -> Option<Vec<u8>> {
-    let path = format!("repos/{repo}/pulls/{number}/reviews");
+pub fn fetch_review_listing(repo: &str, number: u32, repo_root: &Path) -> Option<Vec<u8>> {
+    const QUERY: &str = "query($owner:String!, $name:String!, $number:Int!, $endCursor:String) {
+        repository(owner:$owner, name:$name) {
+            pullRequest(number:$number) {
+                reviews(first:100, after:$endCursor) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes {
+                        id:fullDatabaseId state body submitted_at:submittedAt
+                        last_edited_at:lastEditedAt authorAssociation author { login __typename }
+                    }
+                }
+            }
+        }
+    }";
+    let (owner, name) = repo.split_once('/')?;
+    let forge = crate::forge_cmd::detect_forge(Some(repo_root));
     fetch_comment_listing_with(
         || {
-            crate::script_helpers::gh_read(
-                "trust.review_listing",
-                &["api", &path, "--paginate"],
-                repo_root,
-                use_cache,
-            )
-            .ok_output()
-            .map(|o| o.stdout.clone())
+            let out = match forge {
+                crate::forge_cmd::ForgeType::GitHub => {
+                    crate::script_helpers::gh_route::gh_read_for_repo(
+                        "trust.review_listing",
+                        &[
+                            "api",
+                            "graphql",
+                            "--paginate",
+                            "-f",
+                            &format!("query={QUERY}"),
+                            "-f",
+                            &format!("owner={owner}"),
+                            "-f",
+                            &format!("name={name}"),
+                            "-F",
+                            &format!("number={number}"),
+                            "--jq",
+                            ".data.repository.pullRequest.reviews.nodes | map(.id |= tonumber)",
+                        ],
+                        repo_root,
+                        repo,
+                    )
+                }
+                crate::forge_cmd::ForgeType::Gitea => crate::script_helpers::gh_read(
+                    "trust.review_listing",
+                    &[
+                        "api",
+                        &format!("repos/{repo}/pulls/{number}/reviews"),
+                        "--paginate",
+                    ],
+                    repo_root,
+                    false,
+                ),
+            };
+            out.ok_output().map(|o| o.stdout.clone())
         },
         crate::forge_retry::thread_sleep,
     )

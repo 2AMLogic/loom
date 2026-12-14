@@ -995,6 +995,7 @@ impl SweepRegistry {
             }
             self.reap_step_leases(sweep_id, reason);
         }
+        let hold_observation = self.step_hold_observations.remove(sweep_id);
         if !self.config.skip_label_flip {
             super::ended::push(
                 &self.config.workspace_root,
@@ -1029,6 +1030,7 @@ impl SweepRegistry {
                             .map(|i| i.runtime.clone())
                             .filter(|runtime| runtime != crate::sweep_registry::UNKNOWN_TOKEN_NAME),
                         pr_recovery: recovery,
+                        hold_observation,
                     },
                 },
             );

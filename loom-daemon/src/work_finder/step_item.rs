@@ -350,6 +350,9 @@ pub struct PullMarkers {
     /// Dispatch bookkeeping and Champion's own notices do not count.
     #[serde(default)]
     pub newer_hold_input: bool,
+    /// Trusted thread identity for a release at the same head, excluding leases.
+    #[serde(skip)]
+    pub hold_thread: Option<String>,
     /// Creation time of that notice, used to order formal reviews against it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -423,6 +426,9 @@ pub struct Item {
     /// ([`PullMarkers::hold_auth`]); telemetry only (#13029), never a draw term.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_auth: Option<String>,
+    /// Release evidence read by gather for a Champion hold re-evaluation.
+    #[serde(skip)]
+    pub hold_observation: Option<crate::step_dispatch::reeval_ladder::HoldObservation>,
     /// This item's PR is in the Judge or Doctor lane, even if it passes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pr_review: bool,
@@ -905,6 +911,7 @@ fn classify_item(
         lane,
         send_back: issue.is_some_and(|i| i.markers.send_back),
         story_points: None,
+        hold_observation: None,
         hold_auth: pr.and_then(|p| p.markers.hold_auth.clone()),
         pr_review: !shared && is_review_pr(&pr_labels),
         inputs: None,
@@ -1379,6 +1386,9 @@ impl PullMarkers {
             hold_head,
             hold_auth: hold_auth.flatten(),
             newer_hold_input,
+            hold_thread: hold_at.and_then(|_| {
+                crate::step_dispatch::input_fingerprint::hold_comments(trusted.records())
+            }),
             hold_at,
             second_review: match protected {
                 ProtectedHold::Waiting(head) if !doctor_cycle_capped => {

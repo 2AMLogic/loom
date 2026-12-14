@@ -265,6 +265,7 @@ mod ladder_head_scope {
             step: StepRole::ChampionMerge,
             rung,
             next: t(next),
+            observation: None,
             head: Some(held_at.to_string()),
         };
         row(number, labels, &format!("A change.\n\n{park}\n\n{}", render(&record)), true)
@@ -413,6 +414,7 @@ mod ladder_head_scope {
             step: StepRole::ChampionMerge,
             rung: 2,
             next: incident() + chrono::Duration::hours(1),
+            observation: None,
             head: Some(KLT_HEAD.into()),
         };
         let old = Reeval {
@@ -444,6 +446,7 @@ mod ladder_head_scope {
                 step,
                 rung,
                 next: t(next),
+                observation: None,
                 head: head.map(str::to_string),
             })
         };
@@ -855,17 +858,39 @@ mod backstop_hold {
 #[test]
 fn a_failed_pull_listing_keeps_the_last_good_set_unvouched() {
     let slug = format!("acme/pulls-last-good-{}", std::process::id());
-    let (none, ok) = pulls_or_last_good(&slug, Err(anyhow::anyhow!("shed")));
-    assert!(none.is_empty() && !ok);
+    let (none, ok) = pulls_or_last_good(&slug, None);
+    assert!(none.is_empty() && ok.is_none());
     let pull = RestPull {
         number: 7,
         ..RestPull::default()
     };
-    let (fresh, ok) = pulls_or_last_good(&slug, Ok(vec![pull.clone()]));
-    assert_eq!((fresh.len(), ok), (1, true));
-    let (kept, ok) = pulls_or_last_good(&slug, Err(anyhow::anyhow!("shed")));
+    let (fresh, ok) = pulls_or_last_good(&slug, Some(vec![pull.clone()]));
+    assert_eq!((fresh.len(), ok.is_some()), (1, true));
+    let (kept, ok) = pulls_or_last_good(&slug, None);
     assert_eq!(kept, vec![pull]);
-    assert!(!ok, "a last good PR listing never vouches for a Builder step");
+    assert!(ok.is_none(), "a last good PR listing never vouches for a Builder step");
+}
+
+/// The same cooldown construction and weighted draw used by the driver.
+fn weigh_gathered(
+    gathered: &Gathered,
+    ledger: &crate::step_dispatch::outcome_ledger::OutcomeLedger,
+    now: DateTime<Utc>,
+) -> crate::step_dispatch::item_draw::Weighing {
+    use crate::step_dispatch::item_draw::{weigh, ItemWeights, WeighContext};
+    weigh(
+        &gathered.inputs,
+        &WeighContext {
+            now,
+            build_backoff_engaged: false,
+            pool_exhausted_roles: Default::default(),
+            parked_roles: Default::default(),
+            host_id: "crew".into(),
+            workspace_idx: 0,
+            cooldowns: gathered.cooldowns(ledger, now),
+        },
+        &ItemWeights::default(),
+    )
 }
 
 mod held_at_head {
@@ -1480,11 +1505,101 @@ mod held_at_head {
     }
 
     #[test]
+    fn a_same_head_release_reaches_the_draw_before_the_forge_rung_is_due() {
+        use crate::step_dispatch::outcome_ledger::{CooldownCause, OutcomeLedger};
+        use crate::step_dispatch::reeval_ladder::{advance, parse, render, Reeval};
+
+        let held_at = parse_time(Some(RECORD_TIME)).unwrap();
+        let now = held_at + chrono::Duration::minutes(5);
+        let role = StepRole::ChampionMerge;
+        let (body, rung) = advance("", role, held_at, Some(HEAD), None);
+        let notice = format!(
+                "{}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=operator head={HEAD} -->",
+                crate::champion_hold::MERGE_RISK_HOLD_MARKER
+            );
+        let draw = |body: &str, replies: &[&str], override_on: bool, ledger: &OutcomeLedger| {
+            let mut records = vec![serde_json::json!({
+                "id": 1, "body": notice, "created_at": RECORD_TIME, "updated_at": RECORD_TIME,
+                "author_association": "MEMBER",
+            })];
+            for (n, reply) in replies.iter().enumerate() {
+                records.push(serde_json::json!({
+                    "id": n + 2, "body": reply, "created_at": now, "updated_at": now,
+                    "author_association": "MEMBER",
+                }));
+            }
+            let trusted =
+                TrustedComments::filtered(&crate::comment_trust::TrustPolicy::default(), records);
+            let marker = PullMarkers::from_trusted(&trusted, "example/project", 5);
+            let rows = [row(5, &["loom:pr", "loom:blocked"], body, true)];
+            let heads = map(HEAD);
+            let mut items = held_pr();
+            let overrides = if override_on {
+                HashSet::from([5])
+            } else {
+                HashSet::new()
+            };
+            hold_at_recorded_head(
+                &mut items,
+                &heads,
+                &HashMap::from([(5, marker)]),
+                None,
+                &overrides,
+                |_| ReviewInputs::from_records(&[]),
+            );
+            let inputs = draw_inputs(items, &rows, |_, _| None);
+            let gathered = Gathered {
+                reevals: ladder_state_for_draw(&rows, now, &heads, &inputs),
+                inputs,
+                heads,
+                ..Default::default()
+            };
+            weigh_gathered(&gathered, ledger, now)
+        };
+        let mut local = OutcomeLedger::default();
+        local.mirror_ladder(5, &rung, held_at);
+        assert!(draw(&body, &[], false, &local).pool.is_empty());
+        let release = ["clear the hold"];
+        let first = draw(&body, &release, false, &local);
+        assert_eq!(first.pool.len(), 1, "the local mirror and the PR body both lift");
+        assert_eq!(first.pool[0].step, Step::ChampionHoldReevaluate);
+        let seen = first.pool[0].item.hold_observation.unwrap();
+        let (next_body, next_rung) = advance(&body, role, now, Some(HEAD), Some(seen));
+        assert_eq!(parse(&next_body)[0].observation, Some(seen));
+        // Another crew learns what this run covered from the body alone.
+        let other = OutcomeLedger::default();
+        assert!(draw(&next_body, &release, false, &other).pool.is_empty());
+        let old_marker = render(&Reeval {
+            rung: 4,
+            next: now + chrono::Duration::hours(4),
+            ..rung.clone()
+        });
+        let duplicate = format!("{next_body}\n{old_marker}");
+        assert!(draw(&duplicate, &release, false, &other).pool.is_empty());
+        let later = ["clear the hold", "There is a second finding."];
+        assert_eq!(draw(&next_body, &later, false, &other).pool.len(), 1);
+        // A persistent release label does not let Champion redraw itself
+        // by publishing a fresh hold notice with a new id and timestamp.
+        let override_run = draw(&body, &[], true, &other);
+        let (override_body, _) =
+            advance(&body, role, now, Some(HEAD), override_run.pool[0].item.hold_observation);
+        assert!(draw(&override_body, &[&notice], true, &other)
+            .pool
+            .is_empty());
+        // The local mirror also covers the observation before the listing refreshes.
+        local.mirror_ladder(5, &next_rung, now);
+        assert!(draw(&body, &release, false, &local).pool.is_empty());
+        assert_eq!(draw(&body, &later, false, &local).pool.len(), 1);
+        local.arm(5, role, now + chrono::Duration::minutes(10), CooldownCause::FastFail, now);
+        assert!(draw(&next_body, &later, false, &local).pool.is_empty());
+    }
+
+    #[test]
     fn a_hold_needs_a_complete_review_read_before_it_can_be_skipped() {
         let policy = crate::comment_trust::TrustPolicy::default();
         let review = |submitted: &str, state: &str| {
             serde_json::json!([{"id": 1, "state": state,
-            "user": {"login": "maintainer"}, "author_association": "MEMBER", "submitted_at": submitted}]).to_string()
+            "user": {"login": "maintainer"}, "author_association": "MEMBER", "last_edited_at": null, "submitted_at": submitted}]).to_string()
         };
         let before = review("2026-12-03T09:00:00Z", "APPROVED");
         let dismissed = review("2026-12-03T09:00:00Z", "DISMISSED");
@@ -1672,44 +1787,36 @@ mod held_at_head {
         assert_eq!(draw("2026-12-03T10:30:00Z"), Verdict::Step(Step::ChampionHoldReevaluate));
     }
 
-    /// #16722: the forge stamps no edit time on a formal review, so one
-    /// amended in place cannot be ordered against the hold. The listing this
-    /// host first read under the hold stands in for what the hold covered: a
-    /// later difference is drawn, and stays drawn (the captain's comparison
-    /// bounds it) until a new record covers it.
     #[test]
-    fn a_review_amended_under_the_hold_is_drawn() {
-        let slug = "example/amended-review-under-hold";
+    fn a_cold_worker_compares_the_review_edit_to_the_hold() {
         let recorded = parse_time(Some(RECORD_TIME)).unwrap();
-        let draw = |body: &str, hold_at: DateTime<Utc>| {
-            let mut reviews = ReviewInputs::from_records(&[serde_json::json!({
-                "id": 1, "state": "CHANGES_REQUESTED", "body": body,
-                "submitted_at": "2026-12-03T09:00:00Z",
-            })])
-            .unwrap();
-            reviews.amended = !reviews_unchanged_under_hold(slug, 5, hold_at, &reviews.fingerprint);
+        let draw = |edited: serde_json::Value, hold_at: DateTime<Utc>| {
+            let reviews = ReviewInputs::from_records(&[serde_json::json!({
+                "id": 1, "state": "CHANGES_REQUESTED", "body": "The lock is taken twice.",
+                "submitted_at": "2026-12-03T09:00:00Z", "last_edited_at": edited,
+            })]);
             let mut marker = markers(Some(HEAD));
             marker.hold_at = Some(hold_at);
             let mut items = held_pr();
-            hold_at_recorded_head(
+            let result = hold_at_recorded_head(
                 &mut items,
                 &map(HEAD),
                 &HashMap::from([(5, marker)]),
                 None,
                 &HashSet::new(),
-                |_| Some(reviews.clone()),
+                |_| reviews.clone(),
             );
-            items[0].verdict
+            (items[0].verdict, result.time_only.contains(&5))
         };
-        let held = Verdict::Pass(PassReason::HeldAtHead);
-        let drawn = Verdict::Step(Step::ChampionHoldReevaluate);
-        assert_eq!(draw("The retry never backs off.", recorded), held);
-        assert_eq!(draw("The retry never backs off.", recorded), held);
-        assert_eq!(draw("The lock is taken twice.", recorded), drawn);
-        assert_eq!(draw("The lock is taken twice.", recorded), drawn);
-        // Champion re-records the hold with the amended review in view.
-        let again = recorded + chrono::Duration::hours(1);
-        assert_eq!(draw("The lock is taken twice.", again), held);
+        let held = (Verdict::Pass(PassReason::HeldAtHead), false);
+        let drawn = (Verdict::Step(Step::ChampionHoldReevaluate), false);
+        let edited = serde_json::json!("2026-12-03T10:05:00Z");
+        // The first observation already contains the amendment.
+        assert_eq!(draw(edited.clone(), recorded), drawn);
+        assert_eq!(draw(serde_json::json!(RECORD_TIME), recorded), drawn);
+        assert_eq!(draw(edited, recorded + chrono::Duration::hours(1)), held);
+        assert_eq!(draw(serde_json::Value::Null, recorded), held);
+        assert_eq!(draw(serde_json::json!("invalid"), recorded), (drawn.0, true));
     }
 
     /// #16722: a ratification hold whose Doctor handoff is pending is drawn
@@ -2432,6 +2539,69 @@ mod step_inputs {
     }
 
     #[test]
+    fn a_cached_captain_refusal_only_excludes_the_observation_it_refused() {
+        use crate::step_dispatch::outcome_ledger::{CooldownCause, OutcomeLedger};
+        let role = StepRole::Doctor;
+        let rows = [pr_row(6, &["loom:changes-requested"], 2)];
+        let draw = |formal| {
+            let (_, items, _, _) = fill_with(
+                classify_rows(&rows, &IssueFacts::default()),
+                &rows,
+                Reads {
+                    head: true,
+                    base: true,
+                    listing: Some(listing()),
+                    reviews: formal,
+                    summaries: Some(all_summaries()),
+                },
+            );
+            Gathered {
+                inputs: draw_inputs(items, &rows, |_, _| None),
+                heads: HashMap::from([(6, HEAD.into())]),
+                ..Default::default()
+            }
+        };
+        let initial = draw(Some(vec![]));
+        let claim =
+            crate::step_dispatch::tick::step_inputs(Step::Doctor, &initial.inputs[0].item).unwrap();
+        let mut ledger = OutcomeLedger::default();
+        let now = now();
+        let later = now + chrono::Duration::minutes(1);
+        ledger.arm_captain(
+            6,
+            role,
+            now + chrono::Duration::hours(2),
+            claim.fingerprint.revision(&claim.kind),
+            now,
+        );
+        let changed = draw(Some(reviews()));
+        for ledger in [&ledger, &{
+            let mut restored = OutcomeLedger::default();
+            restored.restore(ledger.persisted(now), later);
+            restored
+        }] {
+            assert!(weigh_gathered(&initial, ledger, later).pool.is_empty());
+            assert!(
+                weigh_gathered(&draw(None), ledger, later).pool.is_empty(),
+                "incomplete stays timed"
+            );
+            let result = weigh_gathered(&changed, ledger, later);
+            assert_eq!(result.pool.len(), 1);
+            assert_eq!(result.pool[0].step, Step::Doctor);
+        }
+        ledger.arm(6, role, now + chrono::Duration::minutes(10), CooldownCause::FastFail, now);
+        assert!(weigh_gathered(&changed, &ledger, later).pool.is_empty(), "independent brake");
+        assert!(ledger.clear_captain(6, role));
+        assert!(weigh_gathered(&initial, &ledger, later).pool.is_empty());
+        assert_eq!(
+            weigh_gathered(&initial, &ledger, now + chrono::Duration::minutes(11))
+                .pool
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn both_rollout_orders_preserve_review_and_authorization_changes() {
         use crate::step_dispatch::input_fingerprint::{Comparison, InputFingerprint};
 
@@ -2567,6 +2737,77 @@ mod step_inputs {
                 complete: true,
                 ..CiGateFacts::default()
             }
+        }
+
+        #[test]
+        fn a_fresh_ci_read_at_a_last_good_head_cannot_verify_the_pr() {
+            let slug = "example/failed-listing-fresh-ci";
+            let rows = all_rows(2);
+            let since = Instant::now();
+            let read = |pulls: Option<Vec<RestPull>>| {
+                let (cached, fresh) = pulls_or_last_good(slug, pulls);
+                assert!(cached.iter().any(|p| p.number == 6));
+                let heads = fresh.unwrap_or_default();
+                let mut items = all_items();
+                let markers = HashMap::from([(
+                    8,
+                    PullMarkers {
+                        champion_hold: true,
+                        hold_head: Some(HEAD.into()),
+                        hold_at: Some(now()),
+                        ..Default::default()
+                    },
+                )]);
+                let hold = hold_at_recorded_head(
+                    &mut items,
+                    &heads,
+                    &markers,
+                    None,
+                    &HashSet::new(),
+                    |_| ReviewInputs::from_records(&[]),
+                );
+                let ci = |_, _: &str| Some((settled(10), Instant::now()));
+                fill_step_inputs(
+                    &mut items,
+                    &rows,
+                    &mut InputSource {
+                        heads: &heads,
+                        checks: StepChecks {
+                            summaries: None,
+                            ci_facts: Some(&ci),
+                            since,
+                            now: now(),
+                        },
+                        base: &mut |_| Some(BASE.into()),
+                        auth: "auth",
+                        time_only_holds: &hold.time_only,
+                        listing: &mut |_| Ok(listing()),
+                        reviews: &mut |_| ReviewInputs::from_records(&[]),
+                    },
+                );
+                (hold, inputs_of(&items, 6))
+            };
+            let pulls = |head: &str| {
+                [6, 8]
+                    .into_iter()
+                    .map(|number| RestPull {
+                        number,
+                        head_sha: Some(head.into()),
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (known, doctor) = read(Some(pulls(HEAD)));
+            assert_eq!(known.held, 1);
+            assert_eq!(doctor.unwrap().head.as_deref(), Some(HEAD));
+            let (unknown, doctor) = read(None);
+            assert_eq!(unknown.time_only, HashSet::from([8]));
+            assert_eq!(unknown.held, 0);
+            assert!(doctor.is_none());
+            let (pushed, doctor) = read(Some(pulls(BASE)));
+            assert_eq!(pushed.held, 0);
+            assert!(pushed.time_only.is_empty());
+            assert_eq!(doctor.unwrap().head.as_deref(), Some(BASE));
         }
 
         struct Case {

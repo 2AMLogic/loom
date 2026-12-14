@@ -304,6 +304,15 @@ impl InputFingerprint {
         shas_ok && trusted_read && self.used(kind).iter().all(Option::is_some)
     }
 
+    /// Compact identity for a worker-side cooldown. Include exactly the fields
+    /// the captain compares, plus the kind (two Champion kinds share a role).
+    pub(crate) fn revision(&self, kind: &str) -> Option<u64> {
+        if !is_scoped(kind) || !self.is_complete_for(kind) {
+            return None;
+        }
+        revision(&(kind, self.used(kind)))
+    }
+
     /// Compare `self` with `other` for a step of `kind` (module docs).
     #[must_use]
     pub fn compare(&self, other: &Self, kind: &str) -> Comparison {
@@ -331,6 +340,12 @@ pub(crate) fn trusted_inputs(comments: &str, reviews: &str, hold_auth: Option<&s
         field.push_str(auth);
     }
     field
+}
+
+/// Hash structured inputs with their boundaries intact.
+pub(crate) fn revision(value: &impl Serialize) -> Option<u64> {
+    let bytes = serde_json::to_vec(value).ok()?;
+    Some(u64::from_be_bytes(Sha256::digest(bytes)[..8].try_into().ok()?))
 }
 
 /// The first 16 hex chars of `text`'s SHA-256 digest.
@@ -413,9 +428,11 @@ pub fn trusted_field<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) 
 /// `None` (unread) when a comment carries no id or body: a listing that
 /// cannot be read whole proves nothing. Pure.
 #[must_use]
-pub fn trusted_from_comments(comments: &[serde_json::Value]) -> Option<String> {
+pub fn trusted_from_comments<'a>(
+    comments: impl IntoIterator<Item = &'a serde_json::Value>,
+) -> Option<String> {
     let entries = comments
-        .iter()
+        .into_iter()
         .map(|c| {
             let id = c.get("id")?.as_u64()?;
             let body = c.get("body")?.as_str()?;
@@ -427,6 +444,16 @@ pub fn trusted_from_comments(comments: &[serde_json::Value]) -> Option<String> {
         })
         .collect::<Option<Vec<_>>>()?;
     Some(trusted_field(entries.iter().map(|(id, body)| (id.as_str(), *body))))
+}
+
+/// A Champion re-evaluation can post a new hold notice itself. Only inputs
+/// external to that run can release its new rung.
+pub(crate) fn hold_comments(comments: &[serde_json::Value]) -> Option<String> {
+    trusted_from_comments(comments.iter().filter(|c| {
+        !c["body"]
+            .as_str()
+            .is_some_and(crate::champion_hold::is_champion_output)
+    }))
 }
 
 /// A Doctor writes a proof comment after it claims. Hash the observed
@@ -490,10 +517,8 @@ pub fn reviews_field<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) 
     format!("r{}:{}", named.len(), digest(&named.join("\n")))
 }
 
-/// The reviews component for the trusted review objects `reviews` (REST
-/// `pulls/{n}/reviews` records, already filtered to trusted authors): each
-/// `r<id>` with a digest of its body and its state, so a review amended in
-/// place is a change (the forge stamps no edit time on a review). `None`
+/// The reviews component for the trusted formal reviews: the numeric id,
+/// body digest, state and, when the forge supplies it, the last edit time. `None`
 /// (unread) when a review carries no id or state: a listing that cannot be
 /// read whole proves nothing. Pure.
 #[must_use]
@@ -507,7 +532,12 @@ pub fn trusted_from_reviews(reviews: &[serde_json::Value]) -> Option<String> {
                 return None;
             }
             let body = r.get("body").and_then(serde_json::Value::as_str);
-            Some((format!("r{id}:{}", digest(body.unwrap_or_default().trim())), state))
+            let mut revision = format!("r{id}:{}", digest(body.unwrap_or_default().trim()));
+            if let Some(edited) = r.get("last_edited_at").and_then(serde_json::Value::as_str) {
+                revision.push('@');
+                revision.push_str(edited);
+            }
+            Some((revision, state))
         })
         .collect::<Option<Vec<_>>>()?;
     Some(reviews_field(entries.iter().map(|(id, state)| (id.as_str(), *state))))

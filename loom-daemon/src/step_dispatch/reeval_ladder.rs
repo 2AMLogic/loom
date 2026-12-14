@@ -48,11 +48,9 @@
 //! written against a tree that is gone, and what is on the PR now — a new
 //! approval, an operator's release — has not been looked at. So a PR's rung
 //! records the head it was written at ([`Reeval::head`]) and holds the PR
-//! only while it is at that head ([`Reeval::binds_at`]; the step draw applies
-//! it, [`super::gather::ladder_due`]). The due time is unchanged for as long
-//! as the PR stays there, and a step that ends `held` again writes the next
-//! rung at the head it saw, so there is one lift per head: a session that
-//! leaves the PR as it was cannot redraw itself. On a merge-queue repo this
+//! while both the head and the observed release evidence match
+//! ([`Reeval::binds_for_draw`]). A run that ends `held` again records the
+//! release evidence it evaluated, so the same release lifts the rung once. On a merge-queue repo this
 //! ladder was the only brake between an operator's release and a merge
 //! Champion alone can hand off. In #16798 a PR stayed on rung 7 for 16 more
 //! hours after approval at a new head and an operator release.
@@ -98,6 +96,25 @@ pub fn rung_delay(rung: u32) -> Duration {
         .map_or(LAST_RUNG, |h| Duration::from_secs(h * 3600))
 }
 
+/// The release evidence a hold re-evaluation saw when it was drawn. It can
+/// observe an operator release even when CI or the base tip is unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldObservation {
+    pub release: u64,
+    pub inputs: Option<u64>,
+}
+
+impl HoldObservation {
+    /// A head-only rung predates input-aware evaluations. A verified release
+    /// gets one look, after which the new rung carries what that run saw.
+    #[must_use]
+    pub fn changed_since(self, previous: Option<Self>) -> bool {
+        previous.is_none_or(|old| {
+            old.release != self.release || old.inputs.zip(self.inputs).is_some_and(|(a, b)| a != b)
+        })
+    }
+}
+
 /// One ladder record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reeval {
@@ -109,6 +126,7 @@ pub struct Reeval {
     /// issue's rung, an outcome without an evaluated head, or a marker written
     /// before rungs were head-scoped.
     pub head: Option<String>,
+    pub observation: Option<HoldObservation>,
 }
 
 impl Reeval {
@@ -125,6 +143,16 @@ impl Reeval {
         } else {
             self.next
         }
+    }
+
+    /// A verified release lifts this PR's rung until a re-evaluation records
+    /// the same evidence. An unread head or an unobserved release stays timed.
+    #[must_use]
+    pub fn binds_for_draw(&self, head: Option<&str>, seen: Option<HoldObservation>) -> bool {
+        self.binds_at(head)
+            && !(self.step == StepRole::ChampionMerge
+                && head.is_some()
+                && seen.is_some_and(|current| current.changed_since(self.observation)))
     }
 
     /// Whether this rung still holds a PR whose head is `head` now (#16798):
@@ -166,6 +194,8 @@ fn parse_inner(inner: &str) -> Option<Reeval> {
     let mut rung = None;
     let mut next = None;
     let mut head = None;
+    let mut release = None;
+    let mut inputs = None;
     for kv in inner.split_whitespace() {
         match kv.split_once('=') {
             Some(("step", v)) => step = v.parse::<StepRole>().ok(),
@@ -175,6 +205,8 @@ fn parse_inner(inner: &str) -> Option<Reeval> {
                     .ok()
                     .map(|t| t.with_timezone(&Utc));
             }
+            Some(("release", v)) => release = u64::from_str_radix(v, 16).ok(),
+            Some(("inputs", v)) => inputs = u64::from_str_radix(v, 16).ok(),
             Some(("head", v)) => head = valid_sha(v).then(|| v.to_string()),
             _ => {}
         }
@@ -184,6 +216,7 @@ fn parse_inner(inner: &str) -> Option<Reeval> {
         rung: rung?,
         next: next?,
         head,
+        observation: release.map(|release| HoldObservation { release, inputs }),
     })
 }
 
@@ -217,8 +250,16 @@ pub fn render(r: &Reeval) -> String {
         .as_deref()
         .map(|h| format!(" head={h}"))
         .unwrap_or_default();
+    let mut observation = String::new();
+    if let Some(seen) = r.observation {
+        observation = format!(" release={:016x}", seen.release);
+        if let Some(inputs) = seen.inputs {
+            use std::fmt::Write;
+            let _ = write!(observation, " inputs={inputs:016x}");
+        }
+    }
     format!(
-        "{MARKER_OPEN}step={} rung={} next={}{head} -->",
+        "{MARKER_OPEN}step={} rung={} next={}{head}{observation} -->",
         r.step.as_str(),
         r.rung,
         r.next.to_rfc3339_opts(SecondsFormat::Secs, true)
@@ -267,6 +308,7 @@ pub fn advance(
     step: StepRole,
     now: DateTime<Utc>,
     head: Option<&str>,
+    observation: Option<HoldObservation>,
 ) -> (String, Reeval) {
     let rung = parse(body)
         .into_iter()
@@ -281,6 +323,7 @@ pub fn advance(
         rung,
         next: now + delay,
         head: head.filter(|v| valid_sha(v)).map(str::to_owned),
+        observation,
     };
     let base = strip(body, step).unwrap_or_else(|| body.to_string());
     let base = base.trim_end_matches('\n');
@@ -338,6 +381,7 @@ pub fn record<F: BodyForge + ?Sized>(
     step: StepRole,
     now: DateTime<Utc>,
     evaluated_head: Option<&str>,
+    observation: Option<HoldObservation>,
 ) -> Result<Reeval, RecordError> {
     let head = if step.acts_on_pr() {
         evaluated_head
@@ -345,10 +389,10 @@ pub fn record<F: BodyForge + ?Sized>(
         None
     };
     let body = forge.body(u64::from(item)).map_err(|error| RecordError {
-        attempted: advance("", step, now, head).1,
+        attempted: advance("", step, now, head, observation).1,
         error,
     })?;
-    let (new_body, rec) = advance(&body, step, now, head);
+    let (new_body, rec) = advance(&body, step, now, head, observation);
     forge
         .set_body(u64::from(item), &new_body)
         .map_err(|error| RecordError {

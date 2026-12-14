@@ -553,6 +553,7 @@ fn a_reserve_refusal_ends_discovery_draws_from_the_last_listing_and_spares_the_b
         .with_lister(refusing);
     let again = snap.repo(&target("acme/widgets")).unwrap();
     assert!(Arc::ptr_eq(&last, &again), "drawn from the last listing");
+    assert!(snap.stale_listing("Acme/Widgets"));
     snap.repo(&target("acme/old")).unwrap();
     purpose::reopen_discovery();
     assert_eq!(attempts.load(Ordering::SeqCst), 1, "the refusal ended the tick's discovery");

@@ -34,7 +34,7 @@ pub mod recheck;
 pub mod snapshot;
 pub mod worklist;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -160,6 +160,8 @@ struct Notes {
     statuses: BTreeMap<String, RepoStatus>,
     /// Repos listed through a fallback tier this tick.
     listed: Vec<String>,
+    /// Repositories served from last-good rows after a fallback read failed.
+    stale: BTreeSet<String>,
     /// Why a repo left the first tier: the first reserve or breaker refusal
     /// if any, else the first miss.
     reason: Option<&'static str>,
@@ -245,6 +247,13 @@ impl TickSnapshot {
         Ok(read)
     }
 
+    /// Whether this tick served the last good rows for a failed fallback read.
+    pub(crate) fn stale_listing(&self, slug: &str) -> bool {
+        self.lock(&self.notes)
+            .stale
+            .contains(&slug.to_ascii_lowercase())
+    }
+
     fn read_direct(&self, target: &Target, key: &str) -> Result<Arc<RepoSnapshot>> {
         let listed = (self.lister)(target, &self.direct_reads, self.chain.listing_tier());
         let mut notes = self.lock(&self.notes);
@@ -285,6 +294,7 @@ impl TickSnapshot {
                 Ok(repo)
             }
             Served::Stale(repo, failure) => {
+                notes.stale.insert(key.to_string());
                 notes.tiers.insert(key.to_string(), repo.tier);
                 notes.reason(failure.reason);
                 Ok(repo)

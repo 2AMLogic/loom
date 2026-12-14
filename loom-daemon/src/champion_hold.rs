@@ -202,7 +202,7 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
 
 /// Champion starts a notice with a marker or ends it with its signature.
 /// The forge may append a dashboard link after that signature.
-fn is_champion_output(comment: &str) -> bool {
+pub(crate) fn is_champion_output(comment: &str) -> bool {
     let mut lines = comment.lines().filter(|line| !line.trim().is_empty());
     let first = lines.clone().next().unwrap_or_default();
     if first

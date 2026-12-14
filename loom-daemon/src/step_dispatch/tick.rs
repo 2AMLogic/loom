@@ -933,6 +933,7 @@ pub(crate) fn run_with_role_holds(
             draw: None,
             story_points: c.item.story_points,
             hold_auth: c.item.hold_auth.clone(),
+            hold_observation: c.item.hold_observation,
             inputs: step_inputs(c.step, &c.item),
             exclude_runtimes: c
                 .item
@@ -1110,6 +1111,7 @@ pub(crate) fn run_with_role_holds(
                         }),
                         story_points: picked.item.story_points,
                         hold_auth: picked.item.hold_auth.clone(),
+                        hold_observation: picked.item.hold_observation,
                         inputs: step_inputs(picked.step, &picked.item),
                         exclude_runtimes: picked
                             .item

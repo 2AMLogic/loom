@@ -148,8 +148,6 @@ pub struct Gathered {
     /// The forge slug.
     pub slug: String,
     pub inputs: Vec<DrawInput>,
-    /// The Champion re-evaluation ladder's due times, from the bodies.
-    pub ladder: Vec<(u32, StepRole, DateTime<Utc>)>,
     /// Each PR's current head, as the open-PR listing gave it.
     pub heads: HashMap<u32, String>,
     /// The same ladder records' rung and raw `next`, by item number (#12918).
@@ -166,6 +164,44 @@ pub struct Gathered {
     /// The repo's review lane is parked on this cause (#15971): its Judge
     /// and Doctor steps leave the pool.
     pub parked: Option<super::review_lane_park::Cause>,
+}
+
+impl Gathered {
+    /// Weigh each candidate against the local gates and the forge rung at
+    /// the observation it will send on its claim.
+    pub(crate) fn cooldowns(
+        &self,
+        ledger: &super::outcome_ledger::OutcomeLedger,
+        now: DateTime<Utc>,
+    ) -> super::outcome_ledger::StepCooldowns {
+        let mut windows = super::outcome_ledger::StepCooldowns::default();
+        for input in &self.inputs {
+            let item = &input.item;
+            let (Some(target), Some(step)) = (item.target(), item.step()) else {
+                continue;
+            };
+            let role = StepRole::from(step);
+            let head = self.heads.get(&target).map(String::as_str);
+            let revision = item
+                .inputs
+                .as_ref()
+                .and_then(|fp| fp.revision(step.as_str()));
+            if let Some((until, cause)) = ledger
+                .draw_window(target, role, head, item.hold_observation, revision)
+                .filter(|(until, _)| *until > now)
+            {
+                windows.insert_caused(target, role, until, Some(cause));
+            }
+            if let Some(rung) = self
+                .reevals
+                .get(&target)
+                .filter(|r| r.step == role && r.binds_for_draw(head, item.hold_observation))
+            {
+                windows.insert(target, role, rung.due_at(now));
+            }
+        }
+        windows
+    }
 }
 
 /// How old a last good listing may be and still stand in for a failed one.
@@ -217,27 +253,32 @@ fn last_good_pulls() -> &'static Mutex<LastGoodPulls> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The open-PR listing, or on its failure the last good one while it is
-/// fresh (#12074), and whether this tick's listing answered. A shed listing
-/// (a reader back-off) then keeps the PR set (heads for the CI hold, branch
-/// links, authors) instead of emptying it. It never vouches for a Builder
-/// step: the second value stays `false`, so [`super::driver::shape_pool`]
-/// still holds Builders (#12025).
-pub fn pulls_or_last_good(
+/// Keep the last good rows for discovery after a failed listing. Only a
+/// successful listing supplies verified heads, including a valid empty map.
+fn pulls_or_last_good(
     slug: &str,
-    listing: anyhow::Result<Vec<RestPull>>,
-) -> (Vec<RestPull>, bool) {
+    listing: Option<Vec<RestPull>>,
+) -> (Vec<RestPull>, Option<HashMap<u32, String>>) {
     let mut cache = last_good_pulls()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match listing {
-        Ok(pulls) => {
+        Some(pulls) => {
+            let heads = pulls
+                .iter()
+                .filter_map(|p| {
+                    p.head_sha
+                        .as_ref()
+                        .filter(|sha| !sha.is_empty())
+                        .map(|sha| (p.number, sha.clone()))
+                })
+                .collect();
             cache.insert(slug.to_string(), (Instant::now(), pulls.clone()));
-            (pulls, true)
+            (pulls, Some(heads))
         }
-        Err(_) => match cache.get(slug) {
-            Some((at, pulls)) if at.elapsed() < LAST_GOOD_TTL => (pulls.clone(), false),
-            _ => (Vec::new(), false),
+        None => match cache.get(slug) {
+            Some((at, pulls)) if at.elapsed() < LAST_GOOD_TTL => (pulls.clone(), None),
+            _ => (Vec::new(), None),
         },
     }
 }
@@ -437,6 +478,7 @@ fn row_ladder(
     row: &RestIssue,
     now: DateTime<Utc>,
     head: Option<&str>,
+    observation: Option<super::reeval_ladder::HoldObservation>,
 ) -> Option<super::reeval_ladder::Reeval> {
     let role = if row.is_pull_request {
         StepRole::ChampionMerge
@@ -446,7 +488,7 @@ fn row_ladder(
     super::reeval_ladder::parse(row.body.as_deref()?)
         .into_iter()
         .filter(|e| e.step == role)
-        .max_by_key(|e| (e.binds_at(head), e.due_at(now)))
+        .max_by_key(|e| (e.binds_for_draw(head, observation), e.binds_at(head), e.due_at(now)))
 }
 
 /// The Champion re-evaluation ladder's due times in the rows' bodies: a
@@ -464,7 +506,7 @@ pub fn ladder_due(
     rows.iter()
         .filter_map(|r| {
             let head = heads.get(&r.number).map(String::as_str);
-            let record = row_ladder(r, now, head)?;
+            let record = row_ladder(r, now, head, None)?;
             if !record.binds_at(head) {
                 return None;
             }
@@ -483,9 +525,23 @@ pub fn ladder_state(
     now: DateTime<Utc>,
     heads: &HashMap<u32, String>,
 ) -> HashMap<u32, super::reeval_ladder::Reeval> {
+    ladder_state_for_draw(rows, now, heads, &[])
+}
+
+fn ladder_state_for_draw(
+    rows: &[RestIssue],
+    now: DateTime<Utc>,
+    heads: &HashMap<u32, String>,
+    candidates: &[DrawInput],
+) -> HashMap<u32, super::reeval_ladder::Reeval> {
+    let observations: HashMap<_, _> = candidates
+        .iter()
+        .filter_map(|c| Some((c.item.target()?, c.item.hold_observation?)))
+        .collect();
     rows.iter()
         .filter_map(|r| {
-            row_ladder(r, now, heads.get(&r.number).map(String::as_str))
+            let head = heads.get(&r.number).map(String::as_str);
+            row_ladder(r, now, head, observations.get(&r.number).copied())
                 .map(|record| (r.number, record))
         })
         .collect()
@@ -731,10 +787,10 @@ impl InputSource<'_> {
             None
         };
         let listing = (self.listing)(row)?;
-        let comments = if step == Step::Doctor {
-            super::input_fingerprint::doctor_comments(&listing)
-        } else {
-            trusted_from_comments(&listing)
+        let comments = match step {
+            Step::Doctor => super::input_fingerprint::doctor_comments(&listing),
+            Step::ChampionHoldReevaluate => super::input_fingerprint::hold_comments(&listing),
+            _ => trusted_from_comments(&listing),
         }
         .ok_or(StepInputSkip::UntrustedListing)?;
         let reviews = (self.reviews)(row).ok_or(StepInputSkip::Incomplete)?;
@@ -784,6 +840,9 @@ fn fill_step_inputs(
         let stats = counts.entry(step.as_str()).or_default();
         match built {
             Ok(fp) => {
+                if let Some(seen) = &mut item.hold_observation {
+                    seen.inputs = fp.revision(step.as_str());
+                }
                 item.inputs = Some(fp);
                 stats.set += 1;
             }
@@ -859,7 +918,7 @@ fn hold_at_recorded_head(
             result.time_only.insert(pr);
             continue;
         };
-        if marker.newer_hold_input
+        let other_release = marker.newer_hold_input
             || released.contains(&pr)
             || !marker
                 .hold_head
@@ -869,21 +928,38 @@ fn hold_at_recorded_head(
                 .hold_auth
                 .as_deref()
                 .zip(current_auth)
-                .is_some_and(|(old, now)| old != now)
-        {
-            continue;
-        }
-        let unchanged = reviews(pr).map(|r| r.predates(recorded_at));
-        match unchanged {
-            Some(true) => {
-                item.verdict = Verdict::Pass(PassReason::HeldAtHead);
-                result.held += 1;
+                .is_some_and(|(old, now)| old != now);
+        let review_release = if other_release {
+            None
+        } else {
+            let observed =
+                reviews(pr).and_then(|r| Some((r.predates(recorded_at)?, r.fingerprint)));
+            match observed {
+                Some((true, _)) => {
+                    item.verdict = Verdict::Pass(PassReason::HeldAtHead);
+                    result.held += 1;
+                    continue;
+                }
+                Some((false, revision)) => Some(revision),
+                None => {
+                    result.time_only.insert(pr);
+                    continue;
+                }
             }
-            None => {
-                result.time_only.insert(pr);
-            }
-            Some(false) => {}
-        }
+        };
+        // This evidence is available even if an unrelated fingerprint read
+        // fails. A repeated release can only lift the same rung once.
+        let release = super::input_fingerprint::revision(&(
+            head,
+            &marker.hold_thread,
+            current_auth,
+            released.contains(&pr),
+            review_release,
+        ));
+        item.hold_observation = release.map(|release| super::reeval_ladder::HoldObservation {
+            release,
+            inputs: None,
+        });
     }
     result
 }
@@ -1180,18 +1256,27 @@ struct ReviewInputs {
     fingerprint: String,
     latest: Option<DateTime<Utc>>,
     dismissed: bool,
-    /// The listing differs from the one this host first saw under the
-    /// standing hold ([`reviews_unchanged_under_hold`]).
-    amended: bool,
+    /// A review from a forge that supplies no edit clock cannot prove that
+    /// the hold covered its current body.
+    edit_time_unknown: bool,
 }
 
 impl ReviewInputs {
     fn from_records(records: &[serde_json::Value]) -> Option<Self> {
         let fingerprint = super::input_fingerprint::trusted_from_reviews(records)?;
         let mut latest = None;
+        let mut edit_time_unknown = false;
         for r in records {
             let submitted = parse_time(r.get("submitted_at").and_then(serde_json::Value::as_str))?;
-            latest = latest.max(Some(submitted));
+            let last_edit = match r.get("last_edited_at") {
+                Some(serde_json::Value::Null) => None,
+                Some(value) => Some(parse_time(value.as_str())?),
+                None => {
+                    edit_time_unknown = true;
+                    None
+                }
+            };
+            latest = latest.max(Some(submitted)).max(last_edit);
         }
         Some(Self {
             fingerprint,
@@ -1201,43 +1286,17 @@ impl ReviewInputs {
                     .as_str()
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case("dismissed"))
             }),
-            amended: false,
+            edit_time_unknown,
         })
     }
 
-    /// REST supplies the submission time, even for a later dismissal. A
-    /// dismissal or a tie at the forge's timestamp precision must reach the
-    /// captain, which compares review IDs and states across crews. So must
-    /// a review amended in place, which keeps its submission time.
-    fn predates(&self, hold: DateTime<Utc>) -> bool {
-        !self.dismissed && !self.amended && self.latest.is_none_or(|submitted| submitted < hold)
-    }
-}
-
-/// Whether `fingerprint` is the review listing this host first saw for `pr`
-/// under the hold recorded at `hold_at`. The forge stamps no edit time on a
-/// formal review, so an amended body cannot be ordered against the hold; the
-/// first listing read under a hold stands in for what the hold covered, and
-/// any later difference offers the PR to the captain, whose comparison bounds
-/// the redraws. A new hold record starts over. An amendment made before this
-/// host's first read under the hold is not seen here.
-fn reviews_unchanged_under_hold(
-    slug: &str,
-    pr: u32,
-    hold_at: DateTime<Utc>,
-    fingerprint: &str,
-) -> bool {
-    type Seen = HashMap<(String, u32), (DateTime<Utc>, String)>;
-    static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
-    let mut seen = SEEN
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match seen.get(&(slug.to_owned(), pr)) {
-        Some((at, first)) if *at == hold_at => first == fingerprint,
-        _ => {
-            seen.insert((slug.to_owned(), pr), (hold_at, fingerprint.to_owned()));
-            true
+    /// A dismissal or a timestamp tie reaches the captain. An older review
+    /// with no edit clock cannot establish which revision the hold covered.
+    fn predates(&self, hold: DateTime<Utc>) -> Option<bool> {
+        if self.dismissed || self.latest.is_some_and(|at| at >= hold) {
+            Some(false)
+        } else {
+            (!self.edit_time_unknown).then_some(true)
         }
     }
 }
@@ -1449,13 +1508,17 @@ pub fn list(
             root_dir: root_dir.clone(),
         })
     };
-    let (rows, stale_listing) = listing_or_last_good(
-        &slug,
-        repo_snapshot
-            .as_ref()
-            .map(|r| r.rows.clone())
-            .map_err(|e| anyhow::anyhow!("{e:#}")),
-    )?;
+    let stale_fallback = snapshot.stale_listing(&slug);
+    let (rows, stale_listing) = match &repo_snapshot {
+        Ok(r) if stale_fallback => (r.rows.clone(), true),
+        other => listing_or_last_good(
+            &slug,
+            other
+                .as_ref()
+                .map(|r| r.rows.clone())
+                .map_err(|e| anyhow::anyhow!("{e:#}")),
+        )?,
+    };
     let policy = crate::comment_trust::TrustPolicy::for_root(root);
     // #12317: a worklist repo's per-PR check summaries.
     let summaries = repo_snapshot
@@ -1463,11 +1526,14 @@ pub fn list(
         .ok()
         .filter(|r| r.source == crate::discovery::Source::Worklist)
         .map(|r| r.extras.clone());
-    let pull_listing = repo_snapshot
-        .ok()
-        .and_then(|r| r.pulls.clone())
-        .ok_or_else(|| anyhow::anyhow!("open-PR listing unavailable"));
-    let (pulls, pulls_complete) = pulls_or_last_good(&slug, pull_listing);
+    let pull_listing = repo_snapshot.ok().and_then(|r| r.pulls.clone());
+    let (pulls, verified_heads) = if stale_fallback {
+        (pull_listing.unwrap_or_default(), None)
+    } else {
+        pulls_or_last_good(&slug, pull_listing)
+    };
+    let pulls_complete = verified_heads.is_some();
+    let heads = verified_heads.unwrap_or_default();
     let full: HashMap<u32, RestPull> = pulls.into_iter().map(|p| (p.number, p)).collect();
     // #17167: the thrash bound's streak length, read once per gather.
     let thrash_heads = crate::hyperparams::review_thrash_heads(root);
@@ -1558,10 +1624,18 @@ pub fn list(
             item.verdict = Verdict::Pass(PassReason::QueueMembershipUnknown);
         }
     }
-    let heads: HashMap<u32, String> = full
-        .iter()
-        .filter_map(|(n, p)| p.head_sha.clone().map(|sha| (*n, sha)))
-        .collect();
+    // The existing pending-CI gate can still use last-good heads during
+    // an outage. Those heads cannot authorize a hold or a fingerprint.
+    let cached_heads;
+    let ci_heads = if pulls_complete {
+        &heads
+    } else {
+        cached_heads = full
+            .values()
+            .filter_map(|p| p.head_sha.clone().map(|sha| (p.number, sha)))
+            .collect();
+        &cached_heads
+    };
     let off_head = second_review_at_head(&mut items, &heads);
     if off_head > 0 {
         log::debug!(
@@ -1573,12 +1647,12 @@ pub fn list(
     // head with none is read once (conditionally) and counted.
     let verdicts = summaries
         .as_ref()
-        .map(|extras| summary_verdicts(&heads, extras, Utc::now()));
+        .map(|extras| summary_verdicts(ci_heads, extras, Utc::now()));
     let ci_fallbacks = std::cell::Cell::new(0u64);
     let ci_budget = std::cell::Cell::new(MAX_CI_READS);
     let held = hold_ci_pending(
         &mut items,
-        &heads,
+        ci_heads,
         MAX_CI_READS,
         |sha| {
             verdicts
@@ -1693,22 +1767,12 @@ pub fn list(
     let read_reviews = |row: &RestIssue| {
         reviews_for_row(&slug, row, &input_budget, &policy, || {
             let _discovery = crate::gh_invocation::purpose::discovery();
-            crate::comment_trust::records::fetch_review_listing(
-                &slug,
-                &row.number.to_string(),
-                root,
-                false,
-            )
+            crate::comment_trust::records::fetch_review_listing(&slug, row.number, root)
         })
     };
     let hold_checks =
         hold_at_recorded_head(&mut items, &heads, &markers, Some(&auth), &released, |pr| {
-            let mut reviews = read_reviews(pr_rows.get(&pr)?)?;
-            if let Some(at) = markers.get(&pr).and_then(|m| m.hold_at) {
-                reviews.amended =
-                    !reviews_unchanged_under_hold(&slug, pr, at, &reviews.fingerprint);
-            }
-            Some(reviews)
+            read_reviews(pr_rows.get(&pr)?)
         });
     if hold_checks.held > 0 {
         log::debug!(
@@ -1839,8 +1903,7 @@ pub fn finish(
     }
     Gathered {
         queue_mode,
-        ladder: ladder_due(&rows, now, &heads),
-        reevals: ladder_state(&rows, now, &heads),
+        reevals: ladder_state_for_draw(&rows, now, &heads, &draw),
         heads,
         created_at: rows
             .iter()
