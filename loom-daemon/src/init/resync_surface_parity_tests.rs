@@ -201,6 +201,79 @@ fn shell_staging_matches_the_resync_write_inventory() {
     }
 }
 
+/// Check what the shell actually writes, including writers that pass a variable
+/// to `is_ignored()` or have no pin at all. Use this checkout's release as the
+/// source so a new source-gated copy is exercised as soon as its input ships.
+#[cfg(unix)]
+#[test]
+fn actual_shell_outputs_have_a_staging_policy() {
+    use std::process::Command;
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let run = Command::new("bash")
+        .args([
+            "-eu",
+            "-o",
+            "pipefail",
+            "-c",
+            r#"
+            mkdir -p bin home consumer/.loom/hooks consumer/.claude/agents consumer/.github
+            ln -s "$(type -P false)" bin/gh
+            ln -s "$(type -P true)" bin/loom-daemon
+            export PATH="$PWD/bin:$PATH" HOME="$PWD/home" LOOM_DAEMON_BIN="$PWD/bin/loom-daemon"
+            cd consumer
+            git init -q -b main
+            git remote add origin https://github.com/example/resync-fixture.git
+            touch AGENTS.md .loom/README.md .claude/README.md .github/CONFIGURATION.md
+            git add -- .
+            git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm fixture
+            bash "$1/defaults/scripts/resync-installed.sh" --source "$1" --force >&2
+            git ls-files --modified --others -z
+        "#,
+            "resync-inventory",
+        ])
+        .arg(repo)
+        .current_dir(temp.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("LOOM_RESYNC_SKIP_USER_SCOPE", "1")
+        .env("LOOM_FORGE_TYPE", "github")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let output = std::str::from_utf8(&run.stdout).unwrap();
+    let written: BTreeSet<_> = output.split_terminator('\0').collect();
+    for witness in [".agents/hooks.json", ".loom/pricing.json", ".gitattributes"] {
+        assert!(written.contains(witness), "fixture did not exercise {witness}");
+    }
+
+    let manual: BTreeSet<_> = DAEMON_ROOTS_NOT_STAGED
+        .iter()
+        .map(|(path, _)| *path)
+        .chain(
+            SHELL_ONLY_WRITES
+                .iter()
+                .filter_map(|(path, policy)| matches!(policy, Staging::Manual(_)).then_some(*path)),
+        )
+        .collect();
+    for classifier in [
+        resync_installed_surfaces(),
+        all_case_patterns(LAND_RESYNC_COMMIT, "is_resync_surface_path"),
+    ] {
+        for path in &written {
+            assert_eq!(
+                matches_arm(path, &classifier),
+                !manual.contains(path),
+                "shell wrote {path} but its staging classification disagrees with the write policy"
+            );
+        }
+    }
+}
+
 /// Does the daemon resync cover the script's surface pattern `pattern`
 /// (`.loom/hooks/*`, `.gitignore`)? Covered means one of the roots the
 /// payload diff walks, or the stamp it writes itself.

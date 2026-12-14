@@ -926,8 +926,13 @@ Q="$WORKDIR/primary-q"
 # and regenerates the loom-daemon-managed `.gitignore` block (#4280). Before
 # the allowlist fix those were classified as "non-resync dirt" and this script
 # refused to land its own sibling's ordinary output.
-mkdir -p "$Q/.agents/skills/loom-builder-pr"
-printf '<!-- loom-managed-skill -->\nbuilder skill\n' > "$Q/.agents/skills/loom-builder-pr/SKILL.md"
+Q_SKILL=.agents/skills/loom-builder-pr/SKILL.md
+Q_SOURCE="$WORKDIR/skill-source"
+mkdir -p "$Q_SOURCE/defaults/hooks" "$Q_SOURCE/defaults/${Q_SKILL%/*}" "$Q/${Q_SKILL%/*}"
+printf '.loom/loom-source-path\n' >> "$Q/.git/info/exclude"
+printf '%s\n' "$Q_SOURCE" > "$Q/.loom/loom-source-path"
+printf '<!-- loom-managed-skill -->\nbuilder skill\n' > "$Q_SOURCE/defaults/$Q_SKILL"
+cp "$Q_SOURCE/defaults/$Q_SKILL" "$Q/$Q_SKILL"
 printf '# BEGIN LOOM-MANAGED\n.loom/tokens*\n# END LOOM-MANAGED\n' > "$Q/.gitignore"
 printf 'updated\n' > "$Q/.loom/hooks/foo.sh"
 OUT="$(cd "$Q" && "$SCRIPT" 2>&1)"; RC=$?
@@ -950,6 +955,62 @@ else
 fi
 
 echo ""
+# Retaining the marker does not make a local edit part of the release.
+printf 'local edit\n' >> "$Q/$Q_SKILL"
+Q_HEAD="$(git -C "$Q" rev-parse HEAD)"
+OUT="$(cd "$Q" && "$SCRIPT" --source "$Q_SOURCE" 2>&1)"; RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"non-resync dirt"* && "$OUT" == *"$Q_SKILL"* \
+    && "$(git -C "$Q" rev-parse HEAD)" == "$Q_HEAD" \
+    && "$(git --git-dir="$WORKDIR/origin-q.git" rev-parse main)" == "$Q_HEAD" ]]; then
+    pass "a marker-bearing local skill edit differs from the shipped content and is refused"
+else
+    fail "accepted local changes to a generated skill (rc=$RC, out=$OUT)"
+fi
+
+git -C "$Q" add -- "$Q_SKILL"
+git -C "$Q" update-index --assume-unchanged -- "$Q_SKILL"
+cp "$Q_SOURCE/defaults/$Q_SKILL" "$Q/$Q_SKILL"
+Q_INDEX="$(git -C "$Q" write-tree)"
+OUT="$(cd "$Q" && "$SCRIPT" --source "$Q_SOURCE" 2>&1)"; RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"non-resync dirt"* && "$OUT" == *"$Q_SKILL"* \
+    && "$(git -C "$Q" write-tree)" == "$Q_INDEX" && "$(git -C "$Q" rev-parse HEAD)" == "$Q_HEAD" ]]; then
+    pass "release bytes in the working copy cannot publish a hidden staged skill edit"
+else
+    fail "accepted a different staged version of the skill (rc=$RC, out=$OUT)"
+fi
+git -C "$Q" update-index --no-assume-unchanged -- "$Q_SKILL"
+git -C "$Q" restore --staged -- "$Q_SKILL"
+chmod +x "$Q/$Q_SKILL"
+OUT="$(cd "$Q" && "$SCRIPT" --source "$Q_SOURCE" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"non-resync dirt"* && "$OUT" == *"$Q_SKILL"* ]]; then
+    pass "a mode-only skill edit is refused even when its bytes match the release"
+else
+    fail "accepted a local executable-bit change to a generated skill (rc=$RC, out=$OUT)"
+fi
+rm "$Q/$Q_SKILL"
+OUT="$(cd "$Q" && "$SCRIPT" --source "$Q_SOURCE" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"non-resync dirt"* && "$OUT" == *"$Q_SKILL"* ]]; then
+    pass "deleting a still-shipped skill is refused"
+else
+    fail "accepted the deletion of a still-shipped skill (rc=$RC, out=$OUT)"
+fi
+mv "$Q_SOURCE/defaults/${Q_SKILL%/*}" "$Q_SOURCE/defaults/.agents/skills/loom-survivor"
+OUT="$(cd "$Q" && "$SCRIPT" --source "$Q_SOURCE" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 0 && "$OUT" == *"Would commit 1 resync-managed path(s)"* && "$OUT" == *"$Q_SKILL"* ]]; then
+    pass "the deletion of a marked skill retired from a populated release is accepted"
+else
+    fail "refused a released skill retirement (rc=$RC, out=$OUT)"
+fi
+
+git -C "$Q" add -u -- "$Q_SKILL"
+OUT="$(cd "$Q" && "$SCRIPT" --source "$Q_SOURCE" 2>&1)"; RC=$?
+if [[ $RC -eq 0 && "$OUT" == *"pushed"* ]] \
+    && [[ "$(git --git-dir="$WORKDIR/origin-q.git" diff-tree --no-commit-id --name-status -r main)" == $'D\t'"$Q_SKILL" ]]; then
+    pass "an already staged retirement lands without re-adding the deleted path"
+else
+    fail "could not land an already staged retirement (rc=$RC, out=$OUT)"
+fi
+
 echo "=== (q2) the a9da48c2 footprint: a whole token-pool COPY beside real resync output (#9141) ==="
 gh_stub_reset
 make_origin origin-q2
@@ -1117,17 +1178,18 @@ chmod +x "$FAKE_DAEMON"
 # output but .agents/hooks.json: the resync-generated registration is left as
 # the checkout's only dirt.
 agy_leave_registration() {
-    local R="$WORKDIR/$1"
+    local clone_name="$1" R="$WORKDIR/$1"
+    shift
     # The fixture is the cwd: resync-installed.sh resolves the repo it writes
     # from where it is invoked, never from a checkout the suite was launched
     # from.
     ( cd "$R" && LOOM_RESYNC_SKIP_USER_SCOPE=1 LOOM_DAEMON_BIN="$FAKE_DAEMON" \
-        bash "$RESYNC" --source "$AGY_SRC" >"$WORKDIR/agy-resync-$1.out" 2>&1 )
+        bash "$RESYNC" --source "$AGY_SRC" >"$WORKDIR/agy-resync-$clone_name.out" 2>&1 )
     if [[ ! -f "$R/.agents/hooks.json" ]]; then
-        fail "fixture: resync-installed.sh did not generate .agents/hooks.json in $1 (is jq installed?); out=$(sed 's/\x1b\[[0-9;]*m//g' "$WORKDIR/agy-resync-$1.out" | tr '\n' ' ')"
+        fail "fixture: resync-installed.sh did not generate .agents/hooks.json in $clone_name (is jq installed?); out=$(sed 's/\x1b\[[0-9;]*m//g' "$WORKDIR/agy-resync-$clone_name.out" | tr '\n' ' ')"
         return 1
     fi
-    git -C "$R" add -A -- . ':(exclude).agents/hooks.json'
+    git -C "$R" add -A -- . ':(exclude).agents/hooks.json' "$@"
     if ! git -C "$R" diff --cached --quiet; then
         git -C "$R" commit -q -m "scaffold: the rest of the resync output"
         git -C "$R" push -q origin main
@@ -1137,16 +1199,42 @@ agy_leave_registration() {
 # stage, one per line (empty when it refused before printing any).
 staged_list() { sed 's/\x1b\[[0-9;]*m//g' | sed -n 's/^\[dry-run\]     //p'; }
 
+check_registration_refused() {
+    local description="$1" head origin index out rc
+    shift
+    head="$(git -C "$T" rev-parse HEAD)"
+    origin="$(git --git-dir="$ORIGIN_T" rev-parse main)"
+    index="$(git -C "$T" write-tree)"
+    out="$(cd "$T" && "$SCRIPT" "$@" 2>&1)"; rc=$?
+    if [[ $rc -eq 1 && "$out" == *"non-resync dirt"* && "$out" == *".agents/hooks.json"* \
+        && "$(git -C "$T" rev-parse HEAD)" == "$head" \
+        && "$(git --git-dir="$ORIGIN_T" rev-parse main)" == "$origin" \
+        && "$(git -C "$T" write-tree)" == "$index" ]]; then
+        pass "$description is refused before staging, committing or pushing"
+    else
+        fail "$description was not refused cleanly (rc=$rc, out=$out)"
+    fi
+}
+
 gh_stub_reset
 make_origin origin-t
 make_primary origin-t primary-t
 T="$WORKDIR/primary-t"
+ORIGIN_T="$WORKDIR/origin-t.git"
 agy_leave_registration primary-t
 if [[ "$(git -C "$T" status --porcelain --untracked-files=all)" == "?? .agents/hooks.json" ]]; then
     pass "fixture: the resync-generated registration is the primary checkout's only dirt"
 else
     fail "fixture: expected .agents/hooks.json as the only dirt (status=$(git -C "$T" status --porcelain --untracked-files=all))"
 fi
+# A newly added registration can also have a distinct index-only version.
+cp "$T/.agents/hooks.json" "$WORKDIR/new-registration.json"
+printf '%s\n' '{"operator":"staged only"}' > "$T/.agents/hooks.json"
+git -C "$T" add -- .agents/hooks.json
+cp "$WORKDIR/new-registration.json" "$T/.agents/hooks.json"
+check_registration_refused "a staged new registration underneath the writer output (AM)" --dry-run
+check_registration_refused "a staged new registration underneath the writer output (AM)"
+git -C "$T" restore --staged -- .agents/hooks.json
 T_HEAD_BEFORE="$(git -C "$T" rev-parse HEAD)"
 OUT="$(cd "$T" && "$SCRIPT" --dry-run 2>&1)"; RC=$?
 if [[ $RC -eq 0 ]] && grep -q "Would commit 1 resync-managed path(s)" <<< "$OUT" && \
@@ -1166,7 +1254,6 @@ else
     fail "the dry run mutated the index or HEAD"
 fi
 OUT="$(cd "$T" && "$SCRIPT" 2>&1)"; RC=$?
-ORIGIN_T="$WORKDIR/origin-t.git"
 LANDED_T="$(git --git-dir="$ORIGIN_T" show --format= --name-status main | tr '\t' ' ')"
 if [[ $RC -eq 0 ]] && grep -q "pushed" <<< "$OUT" && [[ "$LANDED_T" == "A .agents/hooks.json" ]]; then
     pass "the landed commit is exactly the registration, under the resync subject"
@@ -1184,22 +1271,6 @@ if [[ -z "$(git -C "$T" status --porcelain)" ]]; then
 else
     fail "the primary checkout is clean afterwards (status=$(git -C "$T" status --porcelain))"
 fi
-
-check_registration_refused() {
-    local description="$1" head origin index out rc
-    head="$(git -C "$T" rev-parse HEAD)"
-    origin="$(git --git-dir="$ORIGIN_T" rev-parse main)"
-    index="$(git -C "$T" diff --cached)"
-    out="$(cd "$T" && "$SCRIPT" 2>&1)"; rc=$?
-    if [[ $rc -eq 1 && "$out" == *"non-resync dirt"* && "$out" == *".agents/hooks.json"* \
-        && "$(git -C "$T" rev-parse HEAD)" == "$head" \
-        && "$(git --git-dir="$ORIGIN_T" rev-parse main)" == "$origin" \
-        && "$(git -C "$T" diff --cached)" == "$index" ]]; then
-        pass "$description is refused before staging, committing or pushing"
-    else
-        fail "$description was not refused cleanly (rc=$rc, out=$out)"
-    fi
-}
 
 echo ""
 echo "=== (t1) only a writer-shaped change to loom-guards lands (#17432) ==="
@@ -1221,6 +1292,11 @@ jq '.["repo-bundle"] = {"changed":true}' "$WORKDIR/writer-registration.json" > "
 git -C "$T" add -- .agents/hooks.json
 check_registration_refused "mixing an indexed repo-owned edit with the wiring refresh"
 cp "$WORKDIR/writer-registration.json" "$T/.agents/hooks.json"
+check_registration_refused "a staged repo edit underneath a writer-shaped working copy (MM)" --dry-run
+check_registration_refused "a staged repo edit underneath a writer-shaped working copy (MM)"
+git -C "$T" update-index --assume-unchanged -- .agents/hooks.json
+check_registration_refused "an index-only repo edit hidden by assume-unchanged"
+git -C "$T" update-index --no-assume-unchanged -- .agents/hooks.json
 git -C "$T" add -- .agents/hooks.json
 OUT="$(cd "$T" && "$SCRIPT" 2>&1)"; RC=$?
 if [[ $RC -eq 0 && "$OUT" == *"pushed"* \
@@ -1300,6 +1376,43 @@ else
 fi
 
 echo ""
+echo "=== (t3) a pinned skill stays consumer-owned beside a real wiring update ==="
+gh_stub_reset
+make_origin origin-t3
+make_primary origin-t3 primary-t3
+T3="$WORKDIR/primary-t3"
+SKILL=.agents/skills/loom-judge/SKILL.md
+mkdir -p "$T3/${SKILL%/*}" "$AGY_SRC/defaults/${SKILL%/*}"
+printf '%s\n' '<!-- loom-managed-skill -->' 'old skill' > "$T3/$SKILL"
+printf '%s\n' '<!-- loom-managed-skill -->' 'new skill' > "$AGY_SRC/defaults/$SKILL"
+printf 'agents-skills/loom-judge/SKILL.md  # consumer copy\n' > "$T3/.loom/resync-ignore"
+git -C "$T3" add -- "$SKILL" .loom/resync-ignore
+git -C "$T3" commit -qm "scaffold: pin the tracked generated skill"
+# Make the consumer edit before resync. Match the shipped bytes so the pin
+# itself must prevent admission. Leave both the skill and registration dirty.
+cp "$AGY_SRC/defaults/$SKILL" "$T3/$SKILL"
+agy_leave_registration primary-t3 ":(exclude)$SKILL"
+T3_HEAD="$(git -C "$T3" rev-parse HEAD)"
+if grep -qF 'skipped   agents-skills/loom-judge/SKILL.md (pinned' "$WORKDIR/agy-resync-primary-t3.out" \
+    && [[ "$(git -C "$T3" status --porcelain -uall)" == " M $SKILL"$'\n?? .agents/hooks.json' ]]; then
+    pass "the resync skipped the pinned skill and generated the registration"
+else
+    fail "the pinned-skill fixture did not produce the expected changes"
+fi
+for mode in dry-run apply; do
+    args=(--source "$AGY_SRC")
+    [[ "$mode" == apply ]] || args+=(--dry-run)
+    OUT="$(cd "$T3" && "$SCRIPT" "${args[@]}" 2>&1)"; RC=$?
+    if [[ $RC -eq 1 && "$OUT" == *"non-resync dirt"* && "$OUT" == *"$SKILL"* \
+        && "$(git -C "$T3" rev-parse HEAD)" == "$T3_HEAD" \
+        && "$(git --git-dir="$WORKDIR/origin-t3.git" rev-parse main)" == "$T3_HEAD" \
+        && -z "$(git -C "$T3" diff --cached --name-only)" ]]; then
+        pass "$mode refuses a pinned skill even when it matches the release"
+    else
+        fail "$mode did not preserve the pinned edit (rc=$RC, out=$OUT)"
+    fi
+done
+
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed"
 if [[ $TESTS_FAILED -gt 0 ]]; then
     echo -e "${RED}$TESTS_FAILED test(s) failed${NC}"

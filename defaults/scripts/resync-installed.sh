@@ -1004,6 +1004,19 @@ if [[ -n "$OUTPUT_DIR" ]]; then
     trap remove_staging_worktree EXIT
 fi
 
+# A fresh staging worktree can already contain files from a checkout hook.
+# They belong to that checkout. In particular, expanding untracked directories
+# must not turn those files into resync output just because their names match.
+RESYNC_FOREIGN_INPUT_PATHS=()
+if [[ -n "$OUTPUT_DIR" && "$DRY_RUN" -eq 0 ]]; then
+    while IFS= read -r -d '' entry; do
+        # Git never emits an empty status record. The producer sends one
+        # on error because process substitution does not propagate its status.
+        [[ -n "$entry" ]] || { err "Could not inventory the new staging worktree."; exit 1; }
+        RESYNC_FOREIGN_INPUT_PATHS+=("${entry:3}")
+    done < <(git -C "$WRITE_ROOT" status --porcelain=v1 --no-renames -z -uall || printf '\0')
+fi
+
 # ---------- resolve the defaults/ source tree ----------
 #
 # Mirrors the resolution order lib/repo-root.sh's find_loom_tools() used before
@@ -1358,17 +1371,15 @@ _pin_was_hit() {
 is_ignored() {
     # $1 = relative path like "hooks/foo.sh", "roles/bar.md", "bin/loom", etc.
     [[ -f "$IGNORE_FILE" ]] || return 1
-    local rel="$1" line normalized
+    # A tree walk may use a report label such as agents-skills/foo instead
+    # of its installed path. Keep the latter for the staging decision.
+    local rel="$1" installed="${2:-$1}" line normalized
     SEEN_RELS+=("$rel")
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%%#*}"                       # strip trailing comment
         line="${line#"${line%%[![:space:]]*}"}"  # ltrim
         line="${line%"${line##*[![:space:]]}"}"   # rtrim
         [[ -z "$line" ]] && continue
-        if [[ "$line" == "$rel" ]]; then
-            PIN_HIT+=("$line")
-            return 0
-        fi
         # #6515: also accept the natural repo-relative spelling. This
         # function's "$rel" arguments are already ".loom/"-relative (e.g.
         # "scripts/foo.sh"), but a pin written the way a human would
@@ -1376,7 +1387,7 @@ is_ignored() {
         # "./.loom/scripts/foo.sh" — never matched that exact-equality check
         # and was therefore a silent, permanent no-op. Strip one leading
         # "./" and then one leading ".loom/" from the pin and retry; this is
-        # purely additive (the exact match above still fires first) so it
+        # purely additive (the exact match still applies) so it
         # cannot change the outcome for any pin that already worked, e.g. the
         # ".loom/CLAUDE.md" and ".loom/biome.jsonc" pins whose "$rel" values
         # already carry that same ".loom/" prefix verbatim.
@@ -1397,8 +1408,10 @@ is_ignored() {
         # refusing to collapse onto a bare top-level identifier.
         normalized="${line#./}"
         normalized="${normalized#.loom/}"
-        if [[ "$normalized" != "$line" && "$normalized" == */* && "$normalized" == "$rel" ]]; then
+        if [[ "$line" == "$rel" || ( -n "${2:-}" && "${line#./}" == "$installed" ) \
+            || ( "$normalized" != "$line" && "$normalized" == */* && "$normalized" == "$rel" ) ]]; then
             PIN_HIT+=("$line")
+            RESYNC_FOREIGN_INPUT_PATHS+=("$installed")
             return 0
         fi
     done < "$IGNORE_FILE"
@@ -2116,7 +2129,7 @@ sync_one() {
         return 0
     fi
 
-    if is_ignored "$rel"; then
+    if is_ignored "$rel" "${dst#"$WRITE_ROOT/"}"; then
         note "  ${YELLOW}skipped${NC}   $rel ${YELLOW}(pinned in .loom/resync-ignore)${NC}"
         N_SKIPPED=$((N_SKIPPED + 1))
         return 0
@@ -2470,7 +2483,7 @@ retire_agent_skills() {
         [[ -f "$dst" && ! -L "$dst" ]] || continue
         grep -qF "$AGENT_SKILL_MARKER" "$dst" 2>/dev/null || continue
         rel="agents-skills/$name/SKILL.md"
-        if is_ignored "$rel"; then
+        if is_ignored "$rel" "${dst#"$WRITE_ROOT/"}"; then
             note "  ${YELLOW}skipped${NC}   $rel ${YELLOW}(pinned in .loom/resync-ignore)${NC}"
             N_SKIPPED=$((N_SKIPPED + 1))
             continue
@@ -2566,7 +2579,7 @@ remove_retired_files() {
         [[ -n "$dst" ]] || continue
         [[ -e "$dst" || -L "$dst" ]] || continue
 
-        if is_ignored "$rel"; then
+        if is_ignored "$rel" "${dst#"$WRITE_ROOT/"}"; then
             note "  ${YELLOW}skipped${NC}   $rel ${YELLOW}(pinned in .loom/resync-ignore)${NC}"
             N_SKIPPED=$((N_SKIPPED + 1))
             continue
@@ -3306,7 +3319,7 @@ migrate_repo_owned_to_project() {
             rel=".loom/$dir/$name"
             target="$WRITE_ROOT/.loom-project/$dir/$name"
             count=$((count + 1))
-            if is_ignored "$dir/$name"; then
+            if is_ignored "$dir/$name" "$rel"; then
                 note "  ${YELLOW}skipped${NC}   $rel ${YELLOW}(pinned in .loom/resync-ignore — left in place; its home is .loom-project/$dir/$name, move it by hand and drop the pin)${NC}"
                 continue
             fi
@@ -4993,6 +5006,16 @@ _resync_migrated_this_run() {
     return 1
 }
 
+# Return true for dirt the writer cannot claim. A pin also protects direct
+# resyncs, which have no fresh staging checkout.
+_resync_foreign_input() {
+    local path="$1" prior
+    for prior in ${RESYNC_FOREIGN_INPUT_PATHS[@]+"${RESYNC_FOREIGN_INPUT_PATHS[@]}"}; do
+        [[ "$path" == "$prior" ]] && return 0
+    done
+    return 1
+}
+
 collect_resync_dirt() {
     [[ "$RESYNC_DIRT_COLLECTED" -eq 1 ]] && return 0
     RESYNC_DIRT_COLLECTED=1
@@ -5030,6 +5053,10 @@ collect_resync_dirt() {
         # reads the FIRST `case` in this function as the managed-path list.)
         if [[ "${line:0:2}" == *R* || "${line:0:2}" == *C* ]]; then
             i=$((i + 1))
+        fi
+        if _resync_foreign_input "$path"; then
+            RESYNC_FOREIGN_DIRT=1
+            continue
         fi
         # #16396: a path this run's migration wrote (either half of a move)
         # is its own output, whatever directory it sits in -- checked before
@@ -5077,7 +5104,6 @@ collect_resync_dirt() {
                 # must come from this run's retirement pass.
                 src="$DEFAULTS_DIR/$path"
                 if { [[ -f "$src" && -f "$WRITE_ROOT/$path" && ! -L "$WRITE_ROOT/$path" ]] \
-                    && ! is_ignored "agents-skills/${path#.agents/skills/}" \
                     && cmp -s "$src" "$WRITE_ROOT/$path"; } \
                     || { [[ "${line:0:2}" == *D* && ! -e "$WRITE_ROOT/$path" && ! -L "$WRITE_ROOT/$path" ]] \
                     && _resync_removed_this_run "$path"; }; then

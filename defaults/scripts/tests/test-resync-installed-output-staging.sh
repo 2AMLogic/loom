@@ -677,6 +677,62 @@ else
     fail "direct resync treated consumer notes as output (rc=$AGY_RC, out=$AGY_OUT)"
 fi
 
+echo "--- 12f: pinned files created by a checkout hook stay outside the recipe"
+agy_consumer agy-pinned
+AGENT=.claude/agents/loom-judge.md
+LABELS=.github/labels.yml
+mkdir -p "$AGY_SRC/defaults/.claude/agents" "$AGY_SRC/defaults/.github"
+printf 'shipped agent\n' > "$AGY_SRC/defaults/$AGENT"
+printf '# BEGIN LOOM LABELS\n[]\n# END LOOM LABELS\n' > "$AGY_SRC/defaults/$LABELS"
+git -C "$AGY_SRC" add -- "defaults/$AGENT" "defaults/$LABELS"
+git -C "$AGY_SRC" commit -qm "ship an agent and managed labels"
+printf 'agents/loom-judge.md\n.github/labels.yml\n' > "$AGY/.loom/resync-ignore"
+agy_commit
+cat > "$AGY/.git/hooks/post-checkout" <<'HOOK'
+#!/usr/bin/env bash
+mkdir -p .claude/agents .github
+printf 'consumer agent\n' > .claude/agents/loom-judge.md
+printf 'consumer labels\n' > .github/labels.yml
+HOOK
+chmod +x "$AGY/.git/hooks/post-checkout"
+git -C "$AGY" config core.hooksPath "$AGY/.git/hooks"
+agy_run
+if [[ $AGY_RC -eq 0 && "$AGY_OUT" == *"skipped   agents/loom-judge.md (pinned"* \
+    && "$AGY_OUT" == *"skipped   .github/labels.yml (pinned"* \
+    && "$AGY_OUT" == *"OUTSIDE the resync-managed surfaces"* ]] \
+    && lists_path "$AGY_RECIPE" .agents/hooks.json \
+    && (cd "$AGY-staging" && eval "$AGY_RECIPE") \
+    && [[ "$(git -C "$AGY-staging" status --porcelain -uall -- "$AGENT" "$LABELS")" == "?? $AGENT"$'\n'"?? $LABELS" ]]; then
+    pass "applying the recipe stages the wiring and leaves both skipped consumer files untracked"
+else
+    fail "the recipe misclassified pinned checkout-hook files (rc=$AGY_RC, out=$AGY_OUT)"
+fi
+drop_staging_of "$AGY" "$AGY-staging"
+
+# Direct resync has no new checkout. Exercise the writer's pin decisions
+# there too, including the installed spelling of a tree-walk pin.
+agy_consumer agy-direct-pinned
+cp -R "$AGY_SRC/defaults" "$AGY/defaults"
+cp "$AGY_SRC/package.json" "$AGY/package.json"
+mkdir -p "$AGY/.claude/agents" "$AGY/.github"
+printf './.claude/agents/loom-judge.md\n.github/labels.yml\n' > "$AGY/.loom/resync-ignore"
+cp "$AGY/defaults/$AGENT" "$AGY/$AGENT"
+cp "$AGY/defaults/$LABELS" "$AGY/$LABELS"
+agy_commit
+printf 'local agent\n' > "$AGY/$AGENT"
+printf 'local labels\n' > "$AGY/$LABELS"
+AGY_OUT="$(cd "$AGY" && LOOM_RESYNC_SKIP_USER_SCOPE=1 bash "$SCRIPT" 2>&1)"
+AGY_RC=$?
+if [[ $AGY_RC -eq 0 && -f "$AGY/.agents/hooks.json" \
+    && "$AGY_OUT" == *"skipped   agents/loom-judge.md (pinned"* \
+    && "$AGY_OUT" == *"skipped   .github/labels.yml (pinned"* \
+    && "$AGY_OUT" != *"tree is dirty with only resync output"* \
+    && "$(cat "$AGY/$AGENT")" == 'local agent' && "$(cat "$AGY/$LABELS")" == 'local labels' ]]; then
+    pass "direct resync preserves pinned tracked edits and omits its landing hint"
+else
+    fail "the direct resync treated skipped edits as its output (rc=$AGY_RC, out=$AGY_OUT)"
+fi
+
 # --- summary -----------------------------------------------------------------
 echo ""
 echo "========================================"
