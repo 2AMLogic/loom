@@ -11946,8 +11946,8 @@ function shopt_change(words, count, first, target,   k, word, enable, disable, o
             if (word == target) hit = 1
         }
     }
-    # physical belongs to set -o; lastpipe and cdable_vars belong to shopt.
-    if (target == "physical" ? !oflag : oflag) return 0
+    # physical and errexit belong to set -o; lastpipe and cdable_vars belong to shopt.
+    if (oflag + 0 != (target == "physical" || target == "errexit")) return 0
     if (hit && enable != disable) return enable ? 1 : -1
     return 0
 }
@@ -13852,7 +13852,7 @@ rm_scope_literal_same_command_resolve() {
 extract_write_targets() {
     # Preserve failures and available targets as in extract_rm_targets().
     local _wt_rc=0
-    _extract_write_targets_scan "$1" "$2" || _wt_rc=$?
+    _extract_write_targets_scan "$1" "$2" 1 || _wt_rc=$?
     heredoc_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_HD_SPAN_TEXT" ]]; then
         _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" || _wt_rc=$?
@@ -13875,6 +13875,7 @@ _extract_write_targets_scan() {
     printf '%s' "$1" | WRITE_SHELL_WORDS="$(compgen -A keyword -b)" WRITE_START_CWD="$2" \
         WRITE_SET_OPTIONS="$(compgen -A setopt)" _run_awk_prog -v initial_options="$pipeline_options" \
         -v initial_posix="$posix_mode" -v initial_allexport="$allexport_mode" -v initial_physical="$physical_mode" \
+        -v outer_write_scan="${3:-0}" \
         -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK""$_PIPELINE_OPTIONS_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
@@ -13998,6 +13999,7 @@ function save_write_options(entry) {
     entry_monitor[entry] = write_monitor
     entry_posix[entry] = write_posix
     entry_physical[entry] = write_physical
+    entry_errexit[entry] = write_errexit
     entry_allexport[entry] = write_allexport
     entry_cdable_vars[entry] = write_cdable_vars
     entry_directory_bindings_uncertain[entry] = write_directory_bindings_uncertain
@@ -14008,6 +14010,7 @@ function restore_write_options(entry) {
     write_monitor = entry_monitor[entry]
     write_posix = entry_posix[entry]
     write_physical = entry_physical[entry]
+    write_errexit = entry_errexit[entry]
     write_allexport = entry_allexport[entry]
     write_cdable_vars = entry_cdable_vars[entry]
     write_directory_bindings_uncertain = entry_directory_bindings_uncertain[entry]
@@ -14185,6 +14188,8 @@ function merge_write_options(entry) {
     if (write_monitor != entry_monitor[entry]) write_monitor = -1
     if (write_posix != entry_posix[entry]) write_posix = -1
     if (write_physical != entry_physical[entry]) write_physical = -1
+    if (entry_errexit[entry] < 0) write_errexit = -1
+    else if (write_errexit > 0 && !entry_errexit[entry]) write_errexit = 0
     if (write_allexport != entry_allexport[entry]) write_allexport = -1
     if (write_cdable_vars != entry_cdable_vars[entry]) write_cdable_vars = -1
     write_directory_bindings_uncertain = write_directory_bindings_uncertain || entry_directory_bindings_uncertain[entry]
@@ -14305,7 +14310,7 @@ function note_function_command(text,   id, syntax, words, count, arg, dispatch, 
     dispatch = verb = cmdword_static(words[1])
     if (verb == "command" || verb == "builtin") {
         arg = wrapped_verb_index(words, verb, count)
-        verb = arg <= count ? cmdword_static(words[arg]) : ""
+        verb = arg && arg <= count ? cmdword_static(words[arg]) : ""
     }
     if (!command_preserves_options(verb)) group_opaque[id] = 1
     else if (!index(group_commands[id], " " dispatch " "))
@@ -14318,14 +14323,24 @@ function function_commands_known(id,   words, count, k) {
     for (k = 1; k <= count; k++) if (write_function_binding(words[k]) || binding_uncertain) return 0
     return 1
 }
-function wrapped_verb_index(words, wrapper, count,   arg, option) {
+# Return the terminal command position, zero for unresolved dispatch, or
+# count + 1 when the wrappers do not execute a command.
+function wrapped_verb_index(words, wrapper, count,   arg, word, endopts) {
     for (arg = 2; arg <= count; arg++) {
-        option = cmdword_static(words[arg])
-        if (CMDW_UNKNOWN) return arg
-        if (option == "--") return arg + 1
-        if (wrapper != "command" || option !~ /^-./) return arg
-        # Only -p runs a command. Lookup modes and invalid options do not.
-        if (option !~ /^-p+$/) return count + 1
+        word = cmdword_static(words[arg])
+        if (CMDW_UNKNOWN) return 0
+        if (!endopts && word == "--") {
+            endopts = 1
+            continue
+        }
+        if (!endopts && word ~ /^-./) {
+            # Only command -p runs the operand. Lookup and errors do not.
+            if (wrapper != "command" || word !~ /^-p+$/) return count + 1
+            continue
+        }
+        if (word !~ /^(builtin|command)$/) return arg
+        wrapper = word
+        endopts = 0
     }
     return count + 1
 }
@@ -14551,9 +14566,9 @@ function write_lookup_observer(verb, words, arg, count, text, static_set,   read
         verb = "test"
     }
     if (verb !~ /^(echo|printf|pwd|:|true|false|test|dirs|unset|export|readonly|declare|typeset|local)$/) return 0
-    # A unary file predicate only observes the filesystem. Other test
-    # operators can evaluate shell expressions, so leave them conservative.
-    if (verb == "test" && (count != arg + 1 || cmdword_static(words[arg]) !~ /^-[abcdefghkLNOprSsuwxG]$/)) return 0
+    # Unary file predicates and string length tests only read their operand.
+    # Other operators may evaluate arithmetic or variable expressions.
+    if (verb == "test" && (count != arg + 1 || cmdword_static(words[arg]) !~ /^-[abcdefghkLNOprSsuwxGnz]$/)) return 0
     reads = verb ~ /^(echo|pwd|:|true|false)$/
     if (verb == "test") reads = write_quoted_scalar(words[count])
     if (verb == "printf") {
@@ -14597,10 +14612,17 @@ function write_change_conditional(verb) {
 function simple_directory_stage() {
     return !write_negated && !sw_pending && !control_depth && !write_case_list[i] && !binding_uncertain
 }
+# Errexit is suppressed in tested lists and can be suppressed by an enclosing
+# caller. Only use it for a standalone command in the original shell input.
+function standalone_write_stage(last, scope) {
+    return outer_write_scan && !_ov_depth && !sw_depth && direct_shell_segment(i) &&
+        simple_directory_stage() && qsplit_nops == n - 1 &&
+        previous_op[scope] !~ /^(\||&&|\|\|)$/ && qsplit_op[last] ~ /^(;|\n)$/
+}
 # Return whether every argument is a static option. Keep the option effects
 # separately so other flags, such as errtrace or noglob, preserve path probes.
 function read_write_set_options(words, count, first,   k, word, enable, option) {
-    set_monitor = set_physical = set_posix = set_allexport = 0
+    set_monitor = set_physical = set_posix = set_allexport = set_errexit = 0
     for (k = first; k <= count; k++) {
         word = cmdword_static(words[k])
         if (CMDW_UNKNOWN) { set_monitor = set_physical = set_posix = set_allexport = 2; return 0 }
@@ -14609,6 +14631,7 @@ function read_write_set_options(words, count, first,   k, word, enable, option) 
         if (word ~ /P/) set_physical = enable
         if (word ~ /a/) set_allexport = enable
         if (word ~ /m/) set_monitor = enable
+        if (word ~ /e/) set_errexit = enable
         if (word ~ /o/ && k < count) {
             option = cmdword_static(words[k + 1])
             if (CMDW_UNKNOWN) { set_monitor = set_physical = set_posix = set_allexport = 2; return 0 }
@@ -14621,13 +14644,14 @@ function read_write_set_options(words, count, first,   k, word, enable, option) 
             if (option == "posix") set_posix = enable
             if (option == "allexport") set_allexport = enable
             if (option == "monitor") set_monitor = enable
+            if (option == "errexit") set_errexit = enable
         }
     }
     return 1
 }
 # Apply a function or option change. A directory-stack builtin is returned
 # to the cwd tracker with its operands from the same simple command.
-function record_write_command(text,   verb, changed, cdable_change, value, scope, conditional, words, count, arg, binding, k, known, moves, posix, allexport, physical, limit, external, operand, static_set) {
+function record_write_command(text,   verb, changed, cdable_change, value, scope, conditional, words, count, arg, binding, k, known, moves, posix, allexport, physical, limit, external, operand, static_set, wrapped) {
     if (text == "") text = substr(wseg, write_command_offset)
 
     # Rejoin splits inside redirects so option and name operands stay in
@@ -14644,8 +14668,21 @@ function record_write_command(text,   verb, changed, cdable_change, value, scope
     verb = cmdword_static(words[1])
     binding = write_function_binding(verb)
     if (!binding && (verb == "builtin" || verb == "command")) {
-        arg = wrapped_verb_index(words, verb, count)
-        if (arg > count) return ""
+        arg = binding_uncertain || write_navigation_builtins_uncertain ? 0 : wrapped_verb_index(words, verb, count)
+        cdk = ""
+        pend_unknown = !arg
+        if (!arg) {
+            pd_top = -1
+            cwd_change = stack_change = i
+            write_errexit = -1
+            invalidate_write_directory_probes()
+            return ""
+        }
+        if (arg > count) {
+            if (write_lookup_redir_uncertain) invalidate_write_directory_probes()
+            return ""
+        }
+        wrapped = 1
         verb = cmdword_static(words[arg++])
     }
     if (!binding && verb == "set") static_set = read_write_set_options(words, count, arg)
@@ -14656,6 +14693,8 @@ function record_write_command(text,   verb, changed, cdable_change, value, scope
         external = !binding && !binding_uncertain && write_external_command(verb) &&
                    !write_command_prefixed && !write_options_redirected && !glued && seg !~ /[<>()]/
         invalidate_write_directory_probes(external && write_inert_arguments(words, arg, count, 1))
+        # Opaque shell code can change options or install a DEBUG trap.
+        if (!external && (verb != "set" || binding || binding_uncertain)) write_errexit = -1
     }
     if (binding) {
         known = !binding_uncertain && function_commands_known(binding)
@@ -14684,10 +14723,11 @@ function record_write_command(text,   verb, changed, cdable_change, value, scope
         }
         return ""
     }
-    if (verb == "cd" && cdk == "cd") {
+    if (verb == "cd" && (cdk == "cd" || wrapped)) {
         # Parse the actual builtin arguments after prefixes and redirects.
         # The enclosing list handles success and failure independently.
         operand = cd_argidx(words, count, arg - 1)
+        cdk = "cd"
         cdtok = operand ? words[operand] : ""
         pd_last_segment = k
         return verb
@@ -14705,6 +14745,7 @@ function record_write_command(text,   verb, changed, cdable_change, value, scope
             value = cmdword_static(words[arg])
             if (CMDW_UNKNOWN || value == "dirs") dirs_builtin_uncertain = 1
             if (CMDW_UNKNOWN || value == "false") false_builtin_uncertain = 1
+            if (CMDW_UNKNOWN || value ~ /^(builtin|command|cd|pushd|popd)$/) write_navigation_builtins_uncertain = 1
         }
         return ""
     }
@@ -14748,8 +14789,15 @@ function record_write_command(text,   verb, changed, cdable_change, value, scope
         changed = shopt_change(words, count, arg, "lastpipe")
         cdable_change = write_shopt_change(words, count, arg, "cdable_vars")
         physical = write_shopt_change(words, count, arg, "physical")
+        if (write_errexit > 0 && write_shopt_change(words, count, arg, "errexit")) write_errexit = 0
     }
     if (verb == "set") {
+        if (write_errexit >= 0) {
+            scope = write_list_scope(sw_depth, write_case_list[i])
+            if (!static_set || set_errexit < 0) write_errexit = 0
+            else if (set_errexit > 0 && !write_options_redirected && !write_command_prefixed && !glued &&
+                standalone_write_stage(k, scope)) write_errexit = 1
+        }
         if (set_monitor == 2) write_monitor = -1
         else changed = 2 * set_monitor
         if (direct_shell_segment(i) || quoted_write_input(i)) {
@@ -16632,6 +16680,9 @@ function assume_stack_chdir_success(status,   scope, earlier, snapshot, and_list
     }
     if (stack_failure_entry[pd_last_segment]) return 1
     if (failed_stack_chdir[scope] != "") return 1
+    # An unhandled failure exits before the next command. Keep both outcomes
+    # for tested commands, where Bash explicitly ignores errexit.
+    if (status < 0 && write_errexit == 1 && standalone_write_stage(pd_last_segment, scope)) return 1
     save_write_directory_state(snapshot)
     if (status < 0 && directory_status_ambiguous) {
         entry_cwd[snapshot] = 0
@@ -17018,6 +17069,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         write_physical = initial_physical + 0
         write_posix = initial_posix + 0
         write_allexport = initial_allexport + 0
+        # Only a set in this input proves errexit. A possible shell hook
+        # prevents that inference even across a later set (state -1).
+        write_errexit = 0
         # Bash exposes inherited option settings here when BASHOPTS is
         # exported. Explicit shopt commands are tracked separately.
         write_cdable_vars = index(":" ENVIRON["BASHOPTS"] ":", ":cdable_vars:") > 0

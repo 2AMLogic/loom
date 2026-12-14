@@ -3131,6 +3131,58 @@ for options in '-eEuo pipefail' '-f' '-o noglob' '+f' '-o errtrace -o physical';
 done
 assert_write_cwds "write-confinement (#16995): a link predicate preserves physical directory lookup" \
     '[ -L current-16995 ] && cd -P current-16995 && mkdir -p build' "$WT_LINKED_DIR" build "$WT_LINKED_DIR/src"
+# Wrapper chains, errexit and string tests in ordinary worktree builds.
+for wrapper in 'builtin command' 'command builtin' "command '-p' command --" 'builtin builtin --'; do
+    assert_write_cwds "write-confinement (#16995): $wrapper resolves the terminal pushd" \
+        "$wrapper pushd \"$WT_LINKED_DIR/src\" >/dev/null && mkdir -p wrapper-report" \
+        "$WT_REPO_LINKED" wrapper-report "$WT_LINKED_DIR/src"
+done
+assert_write_cwds "write-confinement (#16995): nested wrappers track physical cd" \
+    'command builtin cd -P current-16995 && mkdir -p wrapper-report' \
+    "$WT_LINKED_DIR" wrapper-report "$WT_LINKED_DIR/src"
+assert_write_cwds "write-confinement (#16995): nested wrappers use the saved stack for popd" \
+    'pushd ./src >/dev/null && builtin command popd >/dev/null && mkdir -p wrapper-report' \
+    "$WT_LINKED_DIR" wrapper-report "$WT_LINKED_DIR"
+assert_write_cwds "write-confinement (#16995): nested wrappers bypass a function shadowing pushd" \
+    'pushd() { :; }; command builtin pushd ./src && mkdir -p wrapper-report' \
+    "$WT_LINKED_DIR" wrapper-report "$WT_LINKED_DIR/./src"
+for wrapper in 'builtin command -v' 'command command -x'; do
+    assert_write_cwds "write-confinement (#16995): $wrapper leaves the directory unchanged" \
+        "$wrapper pushd ./src >/dev/null; mkdir -p wrapper-report" \
+        "$WT_LINKED_DIR" wrapper-report "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#16995): an unresolved wrapped command leaves cwd unknown" \
+    '"command" builtin "$operation" ./src; mkdir -p wrapper-report' 'Unknown working directories' "$WT_LINKED_DIR"
+
+for options in '-e' '-o errexit' '"-eEuo" pipefail'; do
+    assert_write_cwds "write-confinement (#16995): set $options stops an unhandled failed cd" \
+        "set $options"$'\n'"cd \"$WT_LINKED_DIR/src\""$'\nmkdir -p errexit-output' \
+        "$WT_REPO_LINKED" errexit-output "$WT_LINKED_DIR/src"
+done
+for option_changes in 'set -e; set +e' 'set -o errexit; set +o errexit' \
+    'set -e; shopt -uo errexit' '(set -e)' 'false && set -e' 'set -e; { set +e; }'; do
+    assert_write_cwds "write-confinement (#16995): $option_changes retains cd failure" \
+        "$option_changes; cd ./src; mkdir -p errexit-output" \
+        "$WT_LINKED_DIR" errexit-output "$WT_LINKED_DIR" "$WT_LINKED_DIR/./src"
+done
+for navigation in 'cd ./src && pwd' 'cd ./src || pwd'; do
+    assert_write_cwds "write-confinement (#16995): errexit honors the conditional status of $navigation" \
+        "set -e; $navigation; mkdir -p errexit-output" \
+        "$WT_LINKED_DIR" errexit-output "$WT_LINKED_DIR" "$WT_LINKED_DIR/./src"
+done
+assert_write_cwds "write-confinement (#16995): disabling errexit in a subshell leaves the parent setting active" \
+    'set -e; (set +e); cd ./src; mkdir -p errexit-output' \
+    "$WT_LINKED_DIR" errexit-output "$WT_LINKED_DIR/./src"
+
+for predicate in 'BUILD_MODE=debug; test -n "$BUILD_MODE"' 'BUILD_MODE=; [ -z "${BUILD_MODE}" ]'; do
+    assert_write_cwds "write-confinement (#16995): $predicate preserves physical lookup" \
+        "$predicate && cd -P current-16995 && mkdir -p predicate-output" \
+        "$WT_LINKED_DIR" predicate-output "$WT_LINKED_DIR/src"
+done
+assert_deny_reason_matches "write-confinement (#16995): an arithmetic test operand stays conservative" \
+    'test "$VALUE" -eq 0 && cd -P current-16995 && mkdir -p predicate-output' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+
 assert_write_cwds "write-confinement (#16995): echo to stderr preserves physical directory lookup" \
     $'echo building >&2\ncd -P current-16995 && mkdir -p build' "$WT_LINKED_DIR" build "$WT_LINKED_DIR/src"
 assert_write_cwds "write-confinement (#16995): printf to stderr preserves physical directory lookup" \
