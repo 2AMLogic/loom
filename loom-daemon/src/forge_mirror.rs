@@ -32,21 +32,21 @@
 //! a log line, a span or a status surface. `maxStalenessSecs` (default
 //! [`DEFAULT_MAX_STALENESS_SECS`], clamped to
 //! `[`[`MIN_STALENESS_SECS`]`, `[`MAX_STALENESS_CEILING_SECS`]`]`) is the
-//! worklist backend's own staleness bound: a served repo whose newest
-//! watermark evidence is older than this is counted in
-//! `loom.discovery.stale_repos`. It never gates a read. A stale repo is served
-//! as it is; only a repo the mirror cannot vouch for
-//! ([`client::Freshness::Unknown`]) is refused.
+//! worklist's staleness bound. `loom.discovery.stale_repos` counts every
+//! worklist repo with no usable event or reconcile time, or whose newest
+//! such time is older than the bound. This includes refused repos. A vouched
+//! repo with status `ok` can still supply rows when stale, but those rows
+//! cannot verify a current PR head.
 //! `changePollSecs` (default [`DEFAULT_CHANGE_POLL_SECS`]) is how often the
 //! change stream is pulled.
 //!
 //! # What it changes when set
 //!
-//! - **Discovery reads**: one worklist request per step tick
-//!   ([`crate::discovery`]); there is no per-listing mirror read.
-//! - **Change stream** ([`wake`]): the daemon pulls the change stream for the
-//!   repos it serves and keeps its own cursor (persisted). The pull wakes no
-//!   loop and gates no poll (#12809).
+//! - **Discovery reads** ([`crate::discovery`]). In `worklist` mode the worker
+//!   requests one worklist per step tick. The default `direct` mode lists per repo.
+//! - **Change stream** ([`wake`]). The worker persists a cursor per repo and
+//!   records change-to-pull latency. The fleet captain uses its own cursors
+//!   to refresh queue entries for changed repos from the worklist.
 //!
 //! # What it never changes
 //!
@@ -57,11 +57,10 @@
 //!
 //! # Break-glass
 //!
-//! With `forge.mirror` unset, [`active`] is `None`: no mirror request is made,
-//! no change stream is pulled, and the discovery chain is `gh` alone (each
-//! repo is listed per tick). The daemon re-reads the block every
-//! [`CHECK_INTERVAL`], so unsetting it takes effect within a minute. The fleet
-//! store fetch never depends on the mirror.
+//! Unsetting `forge.mirror` selects per-repo listings on the worker. A
+//! configured `forge.gateway` still routes those listings. The worker clears
+//! [`active`] and stops pulling changes at its next [`CHECK_INTERVAL`] refresh.
+//! The captain resolves its own mirror when it starts its queue feed.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -164,8 +163,7 @@ pub struct MirrorConfig {
     /// `forge.mirror.awsProfile`: the identity an `ssm://` ref is read as
     /// (unset: the instance role; invalid: `ssm://` refs are refused).
     pub aws_profile: AwsProfile,
-    /// The worklist backend's staleness bound (`loom.discovery.stale_repos`);
-    /// it never gates a read.
+    /// The age bound for worklist evidence and `loom.discovery.stale_repos`.
     pub max_staleness: Duration,
     /// The change-stream pull cadence.
     pub change_poll: Duration,
@@ -316,8 +314,7 @@ pub struct Active {
     /// `https://<host>` (a loopback `http://` origin only in tests).
     pub base_url: String,
     key: String,
-    /// The worklist backend's staleness bound (`loom.discovery.stale_repos`);
-    /// it never gates a read.
+    /// The age bound for worklist evidence and `loom.discovery.stale_repos`.
     pub max_staleness: Duration,
     /// The change-stream pull cadence.
     pub change_poll: Duration,
@@ -512,10 +509,7 @@ impl Refresher {
         }
         let Some(cfg) = cfg else {
             if self.fingerprint.take().is_some() {
-                log::info!(
-                    "forge_mirror: forge.mirror is unset; each repo is listed per tick and no \
-                     change stream is pulled — 2am#4367"
-                );
+                log::info!("forge_mirror: worker mirror client disabled — 2am#4367");
             }
             self.key_at = None;
             self.failed = None;
@@ -544,8 +538,8 @@ impl Refresher {
             Ok(key) => {
                 if self.fingerprint.as_deref() != Some(fp.as_str()) {
                     log::info!(
-                        "forge_mirror: discovery reads the worklist from {}, a repo counts \
-                         stale past {}s, change stream every {}s — 2am#4367",
+                        "forge_mirror: worker mirror client ready for {}, staleness bound {}s, \
+                         change poll interval {}s — 2am#4367",
                         cfg.host,
                         cfg.max_staleness.as_secs(),
                         cfg.change_poll.as_secs()

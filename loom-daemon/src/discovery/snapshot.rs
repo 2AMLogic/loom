@@ -154,7 +154,7 @@ pub struct SnapshotStats {
     pub items: usize,
     /// Age of the stalest repo's newest evidence, Mirror only.
     pub oldest_watermark_age_secs: Option<u64>,
-    /// Repos whose watermark is older than the mirror's bound.
+    /// All worklist repos with missing or over-age watermark evidence.
     pub stale_repos: usize,
     /// Per-repo forge listing calls made for discovery: 0 while every repo
     /// is served by the mirror tier. (Per-item gate reads, such as hold

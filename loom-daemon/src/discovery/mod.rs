@@ -5,8 +5,8 @@
 //!
 //! - **Mirror** (`forge.mirror.discovery = "worklist"`): one
 //!   `GET /v1/mirror/worklist` per tick, conditional on the last ETag; a
-//!   `304` reuses the one in-memory `(etag, body)` ([`mirror`]). A repo the
-//!   worklist answers with `status: ok` costs no forge read.
+//!   `304` reuses the one in-memory `(etag, body)` ([`mirror`]). A vouched
+//!   repo with `status: ok` needs no per-repo forge listing.
 //! - **Gateway / `gh`** (the fleet's fallback tiers, and a standalone
 //!   install's only tier): the direct backend's per-repo listings
 //!   ([`direct`]), ETag-cached. On the fleet they are outage modes and
@@ -18,9 +18,9 @@
 //! - **None**: every configured tier failed for a repo; no draw from it this
 //!   tick.
 //!
-//! There is never a writer tier. The step gather reads only the tick's
-//! snapshot ([`TickSnapshot::repo`]), which is a plain value
-//! ([`RepoSnapshot`]); the other listing readers consume it through
+//! There is never a writer tier. The step gather gets its listing from the
+//! tick's snapshot ([`TickSnapshot::repo`]) and can still make per-item
+//! reads. Other listing readers consume the snapshot through
 //! [`published`] (#12307). Claim,
 //! lease, label-transition and merge reads stay live
 //! (ADR-0021 invariant 3): this module never serves them.

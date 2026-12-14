@@ -67,10 +67,10 @@ pub struct Watermark {
     pub gone: Option<String>,
 }
 
-/// Whether an answer at a watermark may be used for discovery. The worklist
-/// backend acts only on [`Freshness::Unknown`], which refuses that repo; a
-/// `Fresh` or `Stale` repo is served either way (the bound only names what
-/// `loom.discovery.stale_repos` counts).
+/// How well the watermark vouches for one repo. Discovery accepts fresh or
+/// stale rows when the repo's status is `ok`. Separately, the tick counts
+/// every worklist repo with missing or over-age event/reconcile evidence in
+/// `loom.discovery.stale_repos`, including repos with unknown freshness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Freshness {
     /// Within the bound.

@@ -135,7 +135,7 @@ fn config(discovery: Option<&str>) -> Value {
 }
 
 #[test]
-fn no_mirror_block_is_the_gh_only_chain() {
+fn without_a_mirror_or_gateway_discovery_uses_gh() {
     for effective in [
         json!({}),
         // The mode alone configures nothing.
@@ -179,6 +179,15 @@ fn the_listing_tier_is_the_gateway_when_one_is_configured() {
         "keyRefs": { "acme": "file:/tmp/loom-test-gateway-key" },
     });
     assert_eq!(Chain::from_effective(&effective).listing_tier(), Tier::Gateway);
+
+    effective["forge"].as_object_mut().unwrap().remove("mirror");
+    let chain = Chain::from_effective(&effective);
+    let snap = Discovery::default()
+        .begin_tick(chain, now())
+        .with_lister(counting(Arc::default()));
+    assert_eq!(snap.repo(&target("acme/widgets")).unwrap().tier, Tier::Gateway);
+    let stats = snap.stats();
+    assert_eq!((stats.backend, stats.worklist_outcome), ("direct", None));
 }
 
 #[test]
@@ -615,6 +624,22 @@ fn the_direct_chains_list_every_tick_with_no_pace() {
         assert_eq!(snap.repo(&target("acme/widgets")).unwrap().tier, Tier::Gateway);
     }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn stale_repos_counts_unrequested_and_unvouched_worklist_entries() {
+    let mut body = worklist_body();
+    body["repos"]["acme/new"] = json!({ "status": "backfilling" });
+    let mut backend = mirror::MirrorBackend::default();
+    let worklist = backend.fetch_with(now(), |_| Fetched {
+        outcome: Ok(Conditional::Modified { etag: None, body }),
+        latency: Duration::ZERO,
+    });
+
+    assert_eq!(worklist.repo("acme/new", now()).unwrap_err(), mirror::Miss::Unvouched);
+    // acme/new has no evidence time, and acme/old is past the bound even
+    // though nobody requested it. The fresh acme/widgets contributes zero.
+    assert_eq!(worklist.stale_repos(now()), 2);
 }
 
 #[test]

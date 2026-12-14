@@ -3,7 +3,8 @@
 //!
 //! | Install | Chain |
 //! |---|---|
-//! | Standalone (no `forge.mirror` block) | `[gh]`, today's behaviour |
+//! | Standalone (neither mirror nor gateway configured) | `[gh]` |
+//! | Gateway only | Direct per-repo listings routed through the gateway |
 //! | Fleet, `forge.mirror.discovery = "worklist"` | `[mirror, gateway, gh]` |
 //! | Fleet, `= "direct"` (break-glass: a mirror that is wrong, not down) | `[gateway, gh]` |
 //! | Fleet, `= "per_call"` or unset | the same as `"direct"`: the per-call mirror leg is gone (#12307), so this value is only accepted |
@@ -81,7 +82,7 @@ impl BackendKind {
 /// The resolved chain for one tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Chain {
-    /// `None`: standalone, no `forge.mirror` block.
+    /// `None` when there is no usable mirror configuration.
     mode: Option<Mode>,
     /// The tier a direct listing is recorded under: [`Tier::Gateway`] when
     /// `forge.gateway` is configured, else [`Tier::Gh`].
@@ -95,7 +96,7 @@ impl Default for Chain {
 }
 
 impl Chain {
-    /// No mirror: `[gh]`.
+    /// Standalone defaults with neither a mirror nor a gateway.
     #[must_use]
     pub fn standalone() -> Self {
         Self {
@@ -151,7 +152,8 @@ impl Chain {
         Self::from_effective(&crate::config_resolver::resolve_effective_config(root))
     }
 
-    /// The tiers walked, first to last.
+    /// The logical tiers for the mirror mode. Direct listings use
+    /// [`Self::listing_tier`] even when only a gateway is configured.
     #[must_use]
     pub fn tiers(&self) -> Vec<Tier> {
         match self.mode {

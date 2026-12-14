@@ -2,7 +2,7 @@
 
 > **Removed 2026-10-19 (#12809).** The per-host dashboard event feed client, its early-tick consumers
 > (`forgeEvents.events.*`), feed-based poll gating (`forgeEvents.pollGating`)
-> and the `forge_events.*` status block no longer exist. Every loop polls on its
+> and the `forge_events.*` status block no longer exist. Each worker loop polls on its
 > own timer. A config that still carries `forgeEvents`, or an environment that
 > still sets `LOOM_FORGE_EVENTS_*`, is ignored; the daemon logs one startup
 > warning naming them. History: ADR-0021 (superseded for the feed by this
@@ -19,15 +19,16 @@ fleet asks about (state, labels, author, body, sub-issue counts, head and
 base) current from GitHub App webhooks, corrects what webhooks miss with a
 slow reconcile, and stamps every answer with the repo's **freshness
 watermark**: `last_event_at`, `last_reconciled_at` and `served_at`. It also
-serves a per-repo, sequence-numbered **change stream**. The daemon uses it
-for two things, both off unless configured. Neither wakes a loop or gates a
-poll.
+serves a per-repo, sequence-numbered **change stream**. Workers can use the
+worklist for discovery and the stream to measure change latency. The fleet
+captain uses its own stream to refresh its queue (§2).
 
 ```json
 "forge": { "mirror": {
   "origin": "https://events.example.com",
   "keyRef": "ssm:///events/keys/host-a",
   "region": "example-region-1",
+  "discovery": "worklist",
   "maxStalenessSecs": 600,
   "changePollSecs": 30
 } }
@@ -42,16 +43,19 @@ poll.
 - **`awsProfile`** (optional): as for `forge.gateway`. Unset, an `ssm://`
   read runs as the host's instance role; set, it names a profile in the
   default `~/.aws` files; invalid, `ssm://` reads are refused.
-- **`maxStalenessSecs`** (default 600, clamped to 30-900): the worklist's
-  own staleness bound. A served repo whose newest watermark evidence is
-  older than this is counted in `loom.discovery.stale_repos`. It never gates
-  a read: what refuses a repo is only the mirror not vouching for it (§1).
-  900 is ADR-0021's hard staleness cap.
+- **`discovery`** defaults to `"direct"`. Set it to `"worklist"` for a
+  worker to use the mirror for discovery (§1.1).
+- **`maxStalenessSecs`** defaults to 600 and is clamped to 30–900 seconds.
+  Across the whole worklist, `loom.discovery.stale_repos` counts repos whose
+  newest event or reconcile timestamp is older than this bound, or that have
+  neither timestamp. This includes repos still backfilling. A vouched repo
+  with status `ok` can still supply discovery rows past the bound. The worker
+  treats the PR heads in those rows as unverified.
 - **`changePollSecs`** (default 30, clamped to 10-300): the change-stream
   pull cadence.
 
 Put a fleet-wide value in the fleet tier and a canary in one host's tier.
-The daemon re-reads the block every minute and re-reads the key every five
+The worker re-reads the block every minute and re-reads the key every five
 minutes, or at once after a `401`.
 
 ### 1. Discovery reads
@@ -66,14 +70,12 @@ The tick's one snapshot also feeds the other loops that used to list the forge
 on their own, so on `"worklist"` they make no listing of their own: the
 blocked-queue gauge (`loom:blocked` rows), quarantine reconciliation's blocked
 set and claim reconciliation's open-PR listing. A repo the snapshot has not
-read is a failed listing for them, never an empty one, and a stale repo is
-served as it is: what those loops write stays gated on live reads of their own
+read is a failed listing for them, never an empty one. Their writes stay
+gated on live reads of their own
 (the per-issue comment and timeline scans, a PR's mergeability and state).
-Discovery forge reads per tick are 0 in this mode (`loom.discovery.forge_reads`
-on the tick span).
-
-An idle repo whose last event and reconcile are both older than
-`maxStalenessSecs` is served anyway and counted in `loom.discovery.stale_repos`.
+When the worklist supplies every requested repo, the tick makes zero per-repo
+forge listings. A tick that lists a repo through a fallback tier counts those
+listing calls in `loom.discovery.forge_reads`.
 
 **Decision reads never come from the mirror.** Claim, label-transition and
 merge reads stay on their current path (ADR-0021's invariant 3: reads
@@ -94,23 +96,24 @@ answered (`loom.discovery.tier`):
 
 | Tier | Used when | How |
 |---|---|---|
-| `mirror` | first | the worklist, for every repo whose `status` is `ok` and whose watermark vouches for it |
-| `gateway` | the request failed, or a repo's `status` is not `ok`, or the mirror cannot vouch for it | the direct per-repo listing through the read gateway; only the repos the mirror could not answer for |
-| `gh` | standalone always; on the fleet when the gateway also fails | the same listing with the installation's credential |
+| `mirror` | first in worklist mode | the worklist supplies repos whose `status` is `ok` and whose watermark vouches for them |
+| `gateway` | direct listings with a configured read gateway | the worker lists per repo in direct mode, or for repos the worklist could not supply |
+| `gh` | direct listings without a gateway | the worker lists with its standalone or fleet discovery credential |
 | `none` | every configured tier failed | no draw from that repo this tick; running sessions are unaffected |
 
-No `forge.mirror` block means the chain is `gh` alone; `"direct"` skips the
-mirror (break-glass). On the fleet the fallback tiers are outage modes and
-are capped: a repo is listed at most once per work-finder interval and drawn
-from its last listing in between; a gateway reserve refusal ends the tick's
-discovery without tripping the rate-limit breaker; and there is no writer
-tier. Claim, label-transition and merge reads never read the snapshot.
+Removing `forge.mirror` or selecting `"direct"` skips the worklist. A
+separately configured `forge.gateway` still routes per-repo listings.
+Fallback from the worklist is capped at one listing per repo per work-finder
+interval. Between listings the worker draws from the last result. A gateway
+reserve refusal ends discovery for that tick without tripping the rate-limit
+breaker. There is no writer fallback tier. Claim, label-transition and merge
+reads continue to use the forge.
 
 #### Standalone Loom (#12312)
 
 One daemon outside any fleet, on GitHub or Gitea, is a first-class mode and
-the default. With no `forge.mirror` block the chain is `[gh]`: the **direct
-backend** lists each served repo once per tick with the installation's own
+the default. With both `forge.mirror` and `forge.gateway` unset, the **direct
+backend** lists each requested repo per tick with the installation's own
 credential. There is no mirror request, no gateway request, no fleet config
 and no second App. The tick span says `loom.discovery.tier = gh`, or `none`
 when no repo could be read, and a failed listing serves the last-good copy
@@ -133,7 +136,7 @@ on a host that has not logged in there.
 
 ### 2. Change stream
 
-While a mirror is live, the daemon pulls `GET /v1/changes?repos=…&after=…`
+While a mirror is live, the worker pulls `GET /v1/changes?repos=…&after=…`
 for the repos it serves (its workspace and every provisioned root) every
 `changePollSecs`. It keeps its own cursor per repo in
 `$HOME/.loom/forge-mirror/cursors.json`, for one origin, and records the
@@ -144,10 +147,11 @@ change-to-pull latency.
 - A cursor the stream truncated, or one past the repo's latest change (the
   mirror's log was reset), re-baselines.
 
-The pull publishes no bus event, ticks no loop early and holds back no poll:
-polling runs at its configured cadence whatever the stream does, so a dead
-stream costs telemetry only. The cursors and the pull are kept for the fleet
-captain's future use (#12810).
+Worker polling keeps its configured cadence if the stream goes down. The
+fleet captain starts a separate feed from its own mirror configuration and
+keeps its cursors in memory. When the stream names changed repos, the captain
+fetches the worklist and applies those repos to its queue. A periodic full
+refresh also picks up changes the stream missed.
 
 ### 3. Measuring it
 
@@ -171,14 +175,18 @@ and nothing depends on it having happened; the refusal cooldown still applies.
 `error` or `skipped`); the refused-for-staleness count per host is the
 daemon-side health measure for fleet discovery.
 
-That discovery no longer reaches GitHub shows as `loom.discovery.forge_reads`
-at 0 and `loom.discovery.tier = mirror` on the tick span, with
-`loom.forge.calls{purpose="discovery"}` falling.
+On a tick with `loom.discovery.tier = mirror`, `loom.discovery.forge_reads = 0`
+means the worker made zero per-repo listings. It can still query GitHub for
+merged PRs that close candidate issues (`loom.discovery.live_reads.landed`)
+and read hold-marker comments (`loom.discovery.live_reads.markers`). Both
+carry `purpose="discovery"`. To measure the change in discovery traffic,
+compare `loom.forge.calls{purpose="discovery"}` totals over comparable windows.
 
-**Break-glass.** Unset `forge.mirror`. Within a minute no worklist is
-requested and no change stream is pulled; the chain is `gh` alone, each repo
-listed per tick as a standalone daemon lists it. The fleet store fetch never
-depends on the mirror.
+**Break-glass.** Unset `forge.mirror` on the worker. Discovery returns to
+per-repo listings and the worker stops pulling changes at its next config
+refresh (one-minute interval). Listings still use a configured `forge.gateway`.
+The captain loads its own mirror configuration when its queue feed starts.
+The fleet store fetch is independent of the mirror.
 
 ## See also
 

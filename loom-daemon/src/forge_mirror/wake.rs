@@ -1,11 +1,11 @@
 //! The mirror's change-stream pull (loom#10892; 2AMLogic/2am#4367 P5).
 //!
-//! While a mirror is live, the daemon pulls `GET /v1/changes` for the repos it
+//! While a mirror is live, the worker pulls `GET /v1/changes` for the repos it
 //! serves every `changePollSecs`, keeping its own cursor per repo (persisted
 //! under `$HOME/.loom/forge-mirror/`) and recording the change-to-pull latency.
-//! Since the 2026-10-19 ruling (#12809) a pull wakes no loop and gates no
-//! poll: every loop runs on its own timer, so a dead stream, a stale cursor or
-//! an unset mirror changes nothing but this telemetry.
+//! Worker polling runs on its own timer (#12809). The fleet captain calls
+//! [`pass`] with separate in-memory cursors and uses [`Nudge::repos`] to
+//! refresh its queue between full worklist reads.
 //!
 //! A repo with no cursor yet (first run, a new repo, a different mirror
 //! origin) is baselined at its latest change, so a restart never replays

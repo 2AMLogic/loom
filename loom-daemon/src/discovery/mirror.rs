@@ -46,9 +46,9 @@ pub struct TickWorklist {
     failure: Option<Failure>,
     pub latency_ms: u64,
     pub not_modified: bool,
-    /// The worklist backend's own staleness bound
-    /// (`forge.mirror.maxStalenessSecs`). It never gates a read: it only
-    /// decides which served repos [`Self::stale_repos`] counts.
+    /// `forge.mirror.maxStalenessSecs`, used to classify listing freshness.
+    /// [`Self::stale_repos`] applies it to the entire worklist, including
+    /// refused repos and those with no evidence timestamp.
     max_staleness: Duration,
 }
 
@@ -290,7 +290,8 @@ impl TickWorklist {
             .max()
     }
 
-    /// Repos whose newest evidence is older than the mirror's bound.
+    /// Worklist repos with no usable event or reconcile time, or whose newest
+    /// such time is older than the bound, regardless of status or admission.
     #[must_use]
     pub fn stale_repos(&self, now: DateTime<Utc>) -> usize {
         self.worklist.as_ref().map_or(0, |w| {
