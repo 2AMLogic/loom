@@ -5,7 +5,8 @@
 use super::*;
 use crate::fleet_dispatch::proto::RefusalReason;
 use crate::step_dispatch::input_fingerprint::{
-    labels_field, reviews_field, trusted_field, trusted_inputs,
+    checks_field, labels_field, reviews_field, trusted_field, trusted_from_comments,
+    trusted_from_reviews, trusted_inputs, CiSeen, Comparison,
 };
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -54,6 +55,7 @@ fn fp() -> InputFingerprint {
             &reviews_field([("r9", "APPROVED")]),
             Some("auth"),
         )),
+        ci: CiSeen::default(),
     }
 }
 
@@ -608,4 +610,177 @@ fn inputs_need_both_halves_of_the_wire_pair() {
     assert_eq!(Inputs::from_wire(Some("x\u{7f}<script>"), Some(&f)), None);
     assert_eq!(Inputs::from_wire(Some(" doctor "), Some(&f)), Some(inputs("doctor", f.clone())));
     assert_eq!(Inputs::from_wire(Some("judge"), Some(&f)), Some(inputs("judge", f)));
+}
+
+/// The stall this slice ends (#16722): Champion re-read a hold at head H and
+/// kept it, so the captain holds the step for 30 minutes and more. A trusted
+/// operator then posts a release at the same head. The worker's marker read
+/// sees a newer input and no standing record, so the held-at-head pass draws
+/// the PR; the claim's inputs differ from the stored ones, and the captain
+/// drops the hold and grants well before its time is up.
+#[test]
+fn a_trusted_release_at_the_held_head_is_granted_before_the_hold_ends() {
+    use crate::work_finder::step_item::{PullMarkers, TrustedComments};
+    use serde_json::json;
+    // The launch role several Champion kinds share, and the kind compared.
+    let (step, kind) = ("champion_merge", "champion_hold_reevaluate");
+    let comment = |id: u64, at: &str, body: &str| {
+        json!({
+            "id": id, "body": body, "created_at": at, "updated_at": at,
+            "user": {"login": "maintainer"}, "author_association": "MEMBER",
+        })
+    };
+    let mut thread = vec![
+        comment(1, "2026-12-03T09:00:00Z", "Approved at this head."),
+        comment(
+            2,
+            "2026-12-03T10:00:00Z",
+            "<!-- champion:critical-file-hold -->\n<!-- champion:hold-state head=abcdef0 -->\n\
+             <!-- champion:protected-merge state=operator head=abcdef0 -->",
+        ),
+    ];
+    let seen = |thread: &[serde_json::Value]| {
+        inputs(
+            kind,
+            InputFingerprint {
+                trusted: Some(trusted_inputs(
+                    &trusted_from_comments(thread).unwrap(),
+                    &trusted_from_reviews(&[]).unwrap(),
+                    Some("auth"),
+                )),
+                ..fp()
+            },
+        )
+    };
+    let markers = |thread: &[serde_json::Value]| {
+        let policy = crate::comment_trust::TrustPolicy::default();
+        PullMarkers::from_trusted(&TrustedComments::filtered(&policy, thread.to_vec()), R, 9)
+    };
+
+    // The hold stands at its recorded head with nothing after it.
+    let standing = markers(&thread);
+    assert_eq!(standing.hold_head.as_deref(), Some("abcdef0"));
+    assert!(!standing.newer_hold_input);
+    let held = seen(&thread);
+    let release =
+        crate::fleet_dispatch::worker::release_inputs(Some(&held), "noop", Some("held"), None);
+    assert_eq!(release, Some(held.clone()));
+    let mut t = table(100);
+    run(&mut t, 100, A, 9, step, "noop", release);
+    assert_eq!(stored(&t, 9, step).unwrap().until, at(100 + RUNGS[0]));
+    let (reason, _) = refused_as(&claim(&mut t, 160, B, 9, step, Some(&held)));
+    assert!(
+        matches!(reason, RefusalReason::Held | RefusalReason::Unchanged),
+        "an unchanged thread stays held: {reason:?}"
+    );
+
+    // The operator releases the hold at the same head.
+    thread.push(comment(3, "2026-12-03T10:05:00Z", "clear the hold"));
+    let released = markers(&thread);
+    assert!(released.newer_hold_input, "the release is a newer trusted input");
+    assert_eq!(released.hold_head, None, "no unreleased record stands: the PR is drawn");
+    let now = seen(&thread);
+    assert_eq!(held.fingerprint.compare(&now.fingerprint, kind), Comparison::Changed);
+    granted(&claim(&mut t, 220, B, 9, step, Some(&now)));
+    assert!(stored(&t, 9, step).is_none(), "the hold and its streak are dropped");
+}
+
+/// A role that waited on CI the claim never saw running (#16722): the draw
+/// read a green summary, a re-run was pending while the step ran, and it
+/// finished green before the next draw. Both draws read the same value, so
+/// the release sends none and the wait ends on the flat timer. A claim that
+/// did see the run pending stores that state, and green CI reads as a change.
+#[test]
+fn a_ci_wait_the_claim_did_not_see_pending_ends_on_the_flat_timer() {
+    const CI_WAIT: u64 = 300;
+    let observed = |kind: &str, state: &str| {
+        inputs(
+            kind,
+            InputFingerprint {
+                checks: Some(checks_field(state, false, None)),
+                ci: CiSeen::from_summary_state(state),
+                ..fp()
+            },
+        )
+    };
+    for (kind, reason, gate) in [
+        ("champion_merge", "requeued", Some("ci_pending")),
+        ("champion_hold_reevaluate", "requeued", Some("ci_pending")),
+        ("judge", "ci_pending", None),
+    ] {
+        let release = |claimed: &Inputs| {
+            crate::fleet_dispatch::worker::release_inputs(
+                Some(claimed),
+                CI_WAIT_OUTCOME,
+                Some(reason),
+                gate,
+            )
+        };
+        // The launch role: both Champion kinds run as `champion_merge`.
+        let step = if kind == "judge" {
+            kind
+        } else {
+            "champion_merge"
+        };
+        let green = observed(kind, "success");
+        assert_eq!(release(&green), None, "{kind}");
+        let mut t = table(100);
+        run(&mut t, 100, A, 9, step, CI_WAIT_OUTCOME, release(&green));
+        t.heartbeat(at(100 + CI_WAIT), B, &hb(B));
+        granted(&claim(&mut t, 100 + CI_WAIT, B, 9, step, Some(&green)));
+
+        let pending = observed(kind, "pending");
+        assert_eq!(release(&pending), Some(pending.clone()), "{kind}");
+        let mut t = table(100);
+        run(&mut t, 100, A, 9, step, CI_WAIT_OUTCOME, release(&pending));
+        t.heartbeat(at(100 + CI_WAIT), B, &hb(B));
+        let (still, _) = refused_as(&claim(&mut t, 100 + CI_WAIT, B, 9, step, Some(&pending)));
+        assert_eq!(still, RefusalReason::Unchanged, "{kind}");
+        t.heartbeat(at(101 + CI_WAIT), B, &hb(B));
+        granted(&claim(&mut t, 101 + CI_WAIT, B, 9, step, Some(&green)));
+    }
+}
+
+/// A Doctor that stopped beside CI that is not green may have stopped on a
+/// failure inherited from the base branch (#16722). A re-run of the base
+/// workflow at the same base SHA moves no input, so that release sends none
+/// and the next crew is granted when the timed hold ends.
+#[test]
+fn a_doctor_stop_beside_ci_that_is_not_green_is_retried_on_the_timer() {
+    let kind = "doctor";
+    let observed = |state: &str| {
+        inputs(
+            kind,
+            InputFingerprint {
+                checks: Some(checks_field(state, false, None)),
+                ci: CiSeen::from_summary_state(state),
+                ..fp()
+            },
+        )
+    };
+    let release = |claimed: &Inputs| {
+        crate::fleet_dispatch::worker::release_inputs(
+            Some(claimed),
+            "noop",
+            Some("no_fix_needed"),
+            None,
+        )
+    };
+    for state in ["failure", "pending"] {
+        let red = observed(state);
+        assert_eq!(release(&red), None, "{state}");
+        let mut t = table(100);
+        run(&mut t, 100, A, 9, kind, "noop", release(&red));
+        assert_eq!(refused_as(&claim(&mut t, 101, B, 9, kind, Some(&red))).0, RefusalReason::Held);
+        t.heartbeat(at(100 + RUNGS[0]), B, &hb(B));
+        granted(&claim(&mut t, 100 + RUNGS[0], B, 9, kind, Some(&red)));
+    }
+    // Beside green CI the stop rests on the review thread, which is compared.
+    let green = observed("success");
+    assert_eq!(release(&green), Some(green.clone()));
+    let mut t = table(100);
+    run(&mut t, 100, A, 9, kind, "noop", release(&green));
+    t.heartbeat(at(100 + RUNGS[0]), B, &hb(B));
+    let (reason, _) = refused_as(&claim(&mut t, 100 + RUNGS[0], B, 9, kind, Some(&green)));
+    assert_eq!(reason, RefusalReason::Unchanged);
 }

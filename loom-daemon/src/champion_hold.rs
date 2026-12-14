@@ -224,8 +224,66 @@ fn is_champion_output(comment: &str) -> bool {
     }
 }
 
+/// Whether the latest ratification notice is a hold whose Doctor handoff is
+/// still pending (`champion:ratification-doctor-pending`). Champion retries
+/// that handoff at the same head; a label write that fails again leaves the
+/// notice, the labels and every other input unchanged, so the retry is paced
+/// by time and never by an input comparison (#16722).
+pub(crate) fn ratification_handoff_pending<C: AsRef<str>>(trusted: &[C]) -> bool {
+    matches!(
+        ratification::latest_episode(trusted.iter().map(AsRef::as_ref)),
+        Some((
+            ratification::Episode::Held {
+                retry_pending: true,
+                ..
+            },
+            _
+        ))
+    )
+}
+
+/// Whether `body` opens with a ratification key marker. Those are weighed by
+/// [`hold_at_reviewed_head`], edits included.
+fn is_key_marker(body: &str) -> bool {
+    let first = body.lines().next().unwrap_or_default();
+    (first.starts_with("<!-- RATIFY-KEY:") || first.starts_with("<!-- ratify:key="))
+        && !crate::role_runner::ratification_lane::scan_markers(first).is_empty()
+}
+
+/// Whether a trusted input written before the hold recorded at `hold_at` was
+/// edited at or after it. The forge keeps a comment's place in creation
+/// order when it is edited, so the reverse scan in [`hold_inputs`] never
+/// reaches it; its `updated_at` does. An edit in the hold's own second is
+/// ambiguous and counts: the draw then offers the PR to the captain, which
+/// compares the comment by id and edit time.
+fn edited_since(records: &[serde_json::Value], hold_at: DateTime<Utc>) -> bool {
+    let time = |record: &serde_json::Value, keys: [&str; 2]| {
+        keys.iter()
+            .find_map(|k| record.get(*k).and_then(serde_json::Value::as_str))
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+    };
+    records.iter().any(|record| {
+        let Some(body) = record["body"].as_str() else {
+            return false;
+        };
+        let (Some(created), Some(updated)) = (
+            crate::comment_trust::records::created_at(record),
+            time(record, ["updated_at", "updatedAt"]),
+        ) else {
+            return false;
+        };
+        updated > created
+            && updated >= hold_at
+            && !is_champion_output(body)
+            && !crate::step_dispatch::input_fingerprint::is_bookkeeping_comment(body)
+            && !is_key_marker(body)
+    })
+}
+
 /// The newest machine-written hold record's creation time and whether a
-/// trusted person or reviewer spoke after it. One reverse scan keeps both
+/// trusted person or reviewer spoke after it, in a new comment or in an edit
+/// to an older one ([`edited_since`]). One reverse scan keeps both
 /// observations tied to the same record. Doctor's handback uses its own
 /// release rule in [`unreleased_hold`].
 pub(crate) fn hold_inputs(records: &[serde_json::Value]) -> (Option<DateTime<Utc>>, bool) {
@@ -245,16 +303,12 @@ pub(crate) fn hold_inputs(records: &[serde_json::Value]) -> (Option<DateTime<Utc
                         records.iter().filter_map(|r| r["body"].as_str()),
                     )
                     .is_none();
-                return (
-                    crate::comment_trust::records::created_at(record),
-                    newer_input || new_key_input,
-                );
+                let hold_at = crate::comment_trust::records::created_at(record);
+                let edited = hold_at.is_some_and(|at| edited_since(records, at));
+                return (hold_at, newer_input || new_key_input || edited);
             }
         } else if !crate::step_dispatch::input_fingerprint::is_bookkeeping_comment(body) {
-            let first = body.lines().next().unwrap_or_default();
-            if (first.starts_with("<!-- RATIFY-KEY:") || first.starts_with("<!-- ratify:key="))
-                && !crate::role_runner::ratification_lane::scan_markers(first).is_empty()
-            {
+            if is_key_marker(body) {
                 newer_key = true;
             } else {
                 newer_input = true;
@@ -1212,6 +1266,70 @@ mod tests {
         );
         // A record comment that carries no timestamp names none.
         assert_eq!(hold_recorded_at(&[serde_json::json!({"id": 1, "body": hold})]), None);
+    }
+
+    /// #16722: the forge keeps an edited comment in its place in creation
+    /// order, so an input older than the record that is edited after it is
+    /// found by its edit time, never by the reverse scan.
+    #[test]
+    fn an_edit_after_the_record_to_an_older_trusted_comment_is_a_new_hold_input() {
+        const BEFORE: &str = "2026-12-03T09:00:00Z";
+        const HOLD: &str = "2026-12-03T10:00:00Z";
+        const AFTER: &str = "2026-12-03T10:30:00Z";
+        let record = |id: u64, body: &str, created: &str, updated: &str| serde_json::json!({"id": id, "body": body, "created_at": created, "updated_at": updated});
+        let hold = hold_note("abc1234");
+        let newer = |body: &str, updated: &str| {
+            hold_inputs(&[
+                record(1, body, BEFORE, updated),
+                record(2, &hold, HOLD, HOLD),
+            ])
+            .1
+        };
+        let finding = "Finding: the retry never backs off.";
+        assert!(!newer(finding, BEFORE), "never edited");
+        assert!(!newer(finding, "2026-12-03T09:30:00Z"), "edited before the record");
+        assert!(newer(finding, AFTER), "edited after the record");
+        assert!(newer(finding, HOLD), "an edit in the record's own second is ambiguous");
+        assert!(!newer(finding, "unreadable"), "no edit time is no observation");
+        // A renewed lease and Champion's own earlier notice are no inputs.
+        assert!(!newer("<!-- loom:pr-lease role=judge host=h sweep=s -->", AFTER));
+        assert!(!newer("<!-- champion:capped-hold-recommendation -->\nHeld for 7 days", AFTER));
+        // The record itself, edited in place, does not release itself.
+        assert!(!hold_inputs(&[record(2, &hold, HOLD, AFTER)]).1);
+        // A record written after the edit covers it.
+        assert!(
+            !hold_inputs(&[
+                record(1, finding, BEFORE, AFTER),
+                record(2, &hold, HOLD, HOLD),
+                record(3, &hold, "2026-12-03T11:00:00Z", "2026-12-03T11:00:00Z"),
+            ])
+            .1
+        );
+    }
+
+    /// #16722: a ratification hold whose Doctor handoff is still pending is
+    /// told apart from one that merely stands.
+    #[test]
+    fn a_pending_ratification_handoff_is_read_from_the_latest_notice() {
+        use ratification::{HOLD_MARKER, RELEASED_MARKER};
+        let hold = format!("{HOLD_MARKER}\n<!-- champion:hold-state head=abc1234 -->");
+        let pending = format!("{hold}\n<!-- champion:ratification-doctor-pending -->");
+        let routed = format!(
+            "{RELEASED_MARKER}\n<!-- champion:hold-state head=abc1234 -->\n\
+             <!-- champion:ratification-doctor head=abc1234 -->"
+        );
+        let none: [&str; 0] = [];
+        assert!(!ratification_handoff_pending(&none));
+        assert!(!ratification_handoff_pending(&[hold.as_str()]));
+        assert!(ratification_handoff_pending(&[hold.as_str(), pending.as_str()]));
+        // A person quoting the marker in prose records nothing.
+        assert!(!ratification_handoff_pending(&[
+            hold.as_str(),
+            "Why does it say `<!-- champion:ratification-doctor-pending -->`?",
+        ]));
+        // Once the handoff lands, or a plain hold replaces the notice, it is over.
+        assert!(!ratification_handoff_pending(&[pending.as_str(), routed.as_str()]));
+        assert!(!ratification_handoff_pending(&[pending.as_str(), hold.as_str()]));
     }
 
     #[test]

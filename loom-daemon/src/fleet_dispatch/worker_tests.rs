@@ -4,6 +4,7 @@
 
 use super::super::test_server::{RegistryEnv, TestServer};
 use super::*;
+use crate::step_dispatch::input_fingerprint::CiSeen;
 use serde_json::json;
 use serial_test::serial;
 use tempfile::tempdir;
@@ -994,6 +995,7 @@ fn judge_inputs() -> Inputs {
             checks: Some("s0:y".into()),
             trusted: Some("v2/t0:z/r0:x".into()),
             base: None,
+            ci: CiSeen::default(),
         },
     }
 }
@@ -1017,11 +1019,14 @@ fn a_claims_inputs_ride_its_no_progress_release_only() {
         let dir = tempdir().unwrap();
         let server = granting();
         enable(dir.path(), &server.url(), true);
-        let inputs = judge_inputs();
+        // The draw read CI still running, the state a `ci_pending` wait needs.
+        let mut inputs = judge_inputs();
+        inputs.fingerprint.ci = CiSeen::Pending;
         let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, Some(&inputs)) else {
             panic!("granted");
         };
         let asked = server.requests_to(proto::CLAIM_PATH);
+        assert!(asked[0]["fingerprint"].get("ci").is_none(), "the note never travels");
         assert_eq!(asked[0]["kind"], "judge");
         assert_eq!(asked[0]["fingerprint"]["head"], "abc123");
         note_spawned(dir.path(), "step-judge-7-1", grant);
@@ -1065,17 +1070,24 @@ fn a_claim_without_inputs_sends_neither_field() {
     assert!(released[0].get("fingerprint").is_none());
 }
 
+/// A Doctor's no-fix release sends inputs only with a receipt for its proof
+/// at the reviewed head, and only when the claim saw the head's CI green: a
+/// proof that explains a failure inherited from the base branch observes
+/// nothing a re-run there would change (#16722).
 #[test]
 #[serial]
 fn doctor_only_releases_inputs_after_posting_proof_for_the_reviewed_head() {
     use crate::observability::pick_journal as journal;
     const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
     const OLD: &str = "abcd456789abcdef0123456789abcdef01234567";
-    for (proof, expected) in [
-        (None, false),
-        (Some((8, HEAD)), false),
-        (Some((7, OLD)), false),
-        (Some((7, HEAD)), true),
+    for (proof, ci, expected) in [
+        (None, CiSeen::Green, false),
+        (Some((8, HEAD)), CiSeen::Green, false),
+        (Some((7, OLD)), CiSeen::Green, false),
+        (Some((7, HEAD)), CiSeen::Green, true),
+        (Some((7, HEAD)), CiSeen::Other, false),
+        (Some((7, HEAD)), CiSeen::Pending, false),
+        (Some((7, HEAD)), CiSeen::Unknown, false),
     ] {
         reset_for_test();
         let dir = tempdir().unwrap();
@@ -1087,6 +1099,7 @@ fn doctor_only_releases_inputs_after_posting_proof_for_the_reviewed_head() {
         inputs.fingerprint.head = Some(HEAD.into());
         inputs.fingerprint.trusted = Some("v2/d0/r0:x".into());
         inputs.fingerprint.base = Some("base".into());
+        inputs.fingerprint.ci = ci;
         let Ask::Granted(grant) = claim(root, 7, StepRole::Doctor, Some(&inputs)) else {
             panic!("expected grant");
         };
@@ -1112,7 +1125,7 @@ fn doctor_only_releases_inputs_after_posting_proof_for_the_reviewed_head() {
         }
         release(sweep, "noop", Some("no_fix_needed"));
         let released = server.wait_for(proto::RELEASE_PATH, 1);
-        assert_eq!(released[0].get("fingerprint").is_some(), expected, "{proof:?}");
+        assert_eq!(released[0].get("fingerprint").is_some(), expected, "{proof:?} {ci:?}");
         if expected {
             inputs
                 .fingerprint
@@ -1178,7 +1191,15 @@ fn an_offered_item_with_inputs_still_asks_the_captain() {
 
 #[test]
 fn release_inputs_follow_the_allowlist() {
-    let inputs = judge_inputs();
+    let mut inputs = judge_inputs();
+    // A `ci_pending` wait sends inputs only when the claim saw CI running.
+    for ci in [CiSeen::Unknown, CiSeen::Green, CiSeen::Other] {
+        inputs.fingerprint.ci = ci;
+        assert_eq!(release_inputs(Some(&inputs), "ci_wait", Some("ci_pending"), None), None);
+        // The other Judge endings do not turn on CI.
+        assert!(release_inputs(Some(&inputs), "noop", Some("already_judged"), None).is_some());
+    }
+    inputs.fingerprint.ci = CiSeen::Pending;
     assert_eq!(
         release_inputs(Some(&inputs), "ci_wait", Some("ci_pending"), None),
         Some(inputs.clone())
@@ -1189,8 +1210,11 @@ fn release_inputs_follow_the_allowlist() {
         kind: kind.into(),
         ..inputs.clone()
     };
-    // A Doctor's no-fix ending carries its inputs; other endings do not.
-    let doctor = of("doctor");
+    // A Doctor's no-fix ending carries its inputs beside green CI; other
+    // endings do not, and neither does one beside CI in any other state.
+    let mut doctor = of("doctor");
+    assert_eq!(release_inputs(Some(&doctor), "noop", Some("no_fix_needed"), None), None);
+    doctor.fingerprint.ci = CiSeen::Green;
     assert_eq!(
         release_inputs(Some(&doctor), "noop", Some("no_fix_needed"), None),
         Some(doctor.clone())
@@ -1215,12 +1239,21 @@ fn release_inputs_follow_the_champion_gate() {
         ..judge_inputs()
     };
     for kind in ["champion_merge", "champion_hold_reevaluate"] {
-        let inputs = champion(kind);
-        for gate in ["ci_pending", "merge_rc7"] {
+        let mut inputs = champion(kind);
+        // A sequenced predecessor moves the base whatever CI showed. A CI
+        // wait needs the claim to have seen CI running.
+        for ci in [CiSeen::Unknown, CiSeen::Green, CiSeen::Pending] {
+            inputs.fingerprint.ci = ci;
             assert_eq!(
-                release_inputs(Some(&inputs), "ci_wait", Some("requeued"), Some(gate)),
+                release_inputs(Some(&inputs), "ci_wait", Some("requeued"), Some("merge_rc7")),
                 Some(inputs.clone()),
-                "{kind} {gate}"
+                "{kind} {ci:?}"
+            );
+            assert_eq!(
+                release_inputs(Some(&inputs), "ci_wait", Some("requeued"), Some("ci_pending"))
+                    .is_some(),
+                ci == CiSeen::Pending,
+                "{kind} {ci:?}"
             );
         }
         for gate in [

@@ -13,6 +13,7 @@ fn full() -> InputFingerprint {
             &reviews_field([("r9", "APPROVED")]),
             Some("auth"),
         )),
+        ci: CiSeen::default(),
     }
 }
 
@@ -393,4 +394,84 @@ fn absent_fields_round_trip_as_unavailable() {
     let back: InputFingerprint =
         serde_json::from_str(&serde_json::to_string(&full()).unwrap()).unwrap();
     assert_eq!(back, full());
+}
+
+/// A release that turns on CI names the state the claim must itself have
+/// seen; every other listed ending has no such condition (#16722).
+#[test]
+fn an_ending_that_turns_on_ci_names_the_state_the_claim_must_have_seen() {
+    assert_eq!(release_ci_requirement("judge", Some("ci_pending"), None), Some(CiSeen::Pending));
+    assert_eq!(release_ci_requirement("judge", Some("ci-pending"), None), Some(CiSeen::Pending));
+    assert_eq!(
+        release_ci_requirement("doctor", Some("no_fix_needed"), None),
+        Some(CiSeen::Green)
+    );
+    for kind in ["champion_merge", "champion_hold_reevaluate"] {
+        assert_eq!(
+            release_ci_requirement(kind, Some("requeued"), Some("ci_pending")),
+            Some(CiSeen::Pending),
+            "{kind}"
+        );
+        // A sequenced predecessor moves the base, which the fingerprint reads.
+        assert_eq!(release_ci_requirement(kind, Some("requeued"), Some("merge_rc7")), None);
+        assert_eq!(release_ci_requirement(kind, Some("requeued"), None), None);
+        assert_eq!(release_ci_requirement(kind, Some("held"), None), None);
+    }
+    for reason in ["already_judged", "fallback_skip"] {
+        assert_eq!(release_ci_requirement("judge", Some(reason), None), None, "{reason}");
+    }
+    assert_eq!(release_ci_requirement("judge", None, None), None);
+}
+
+/// The claim's CI note is the worker's own: it does not travel, and two
+/// fingerprints that differ only in it are the same value.
+#[test]
+fn the_ci_note_stays_on_the_worker() {
+    for (state, seen) in [
+        ("success", CiSeen::Green),
+        (" SUCCESS ", CiSeen::Green),
+        ("pending", CiSeen::Pending),
+        ("failure", CiSeen::Other),
+        ("none", CiSeen::Other),
+        ("", CiSeen::Other),
+    ] {
+        assert_eq!(CiSeen::from_summary_state(state), seen, "{state:?}");
+    }
+    let noted = InputFingerprint {
+        ci: CiSeen::Pending,
+        ..full()
+    };
+    assert_eq!(noted, full());
+    let wire = serde_json::to_value(&noted).unwrap();
+    assert!(wire.get("ci").is_none(), "{wire}");
+    let back: InputFingerprint = serde_json::from_value(wire).unwrap();
+    assert_eq!(back.ci, CiSeen::Unknown);
+    assert_eq!(noted.compare(&back, "champion_merge"), Comparison::Equal);
+}
+
+/// A formal review amended in place keeps its id, state and submission
+/// time: its body is part of the value, so the amendment is a change.
+#[test]
+fn an_amended_review_body_is_a_change() {
+    let review = |body: serde_json::Value| {
+        trusted_from_reviews(&[serde_json::json!({
+            "id": 91, "state": "CHANGES_REQUESTED", "body": body,
+            "submitted_at": "2026-12-03T09:30:00Z",
+        })])
+        .unwrap()
+    };
+    let first = review("The retry loop never backs off.".into());
+    assert_eq!(first, review("  The retry loop never backs off.\n".into()));
+    assert_ne!(first, review("The lock is taken twice.".into()));
+    // No body at all is a value of its own, the same as an empty one.
+    assert_eq!(review(serde_json::Value::Null), review("".into()));
+    assert_ne!(first, review("".into()));
+    let with = |reviews: &str| InputFingerprint {
+        trusted: Some(trusted_inputs(&trusted_field([("c1", "LGTM")]), reviews, None)),
+        ..full()
+    };
+    assert_eq!(
+        with(&first).compare(&with(&review("The lock is taken twice.".into())), "doctor"),
+        Comparison::Changed
+    );
 }

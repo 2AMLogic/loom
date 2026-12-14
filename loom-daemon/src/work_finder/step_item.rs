@@ -320,6 +320,11 @@ pub struct PullMarkers {
     /// Champion must inspect a legacy hold or retry its same-head safeguards.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry_protected: bool,
+    /// The standing ratification hold's Doctor handoff is still pending
+    /// ([`crate::champion_hold::ratification_handoff_pending`]): Champion
+    /// retries it, and no PR input records whether the retry can succeed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_ratification: bool,
     /// Doctor must not be drawn for this held PR: the Doctor-cycle cap was
     /// hit after the latest hold ([`crate::champion_hold::doctor_cycle_capped`]),
     /// or the multi-reviewer thrash bound fired on the same comments
@@ -1367,6 +1372,7 @@ impl PullMarkers {
             champion_hold: standing.is_some(),
             blocked_release_at: champion_hold::blocked_release_at(trusted.records()),
             retry_protected: protected != ProtectedHold::Bound && !doctor_cycle_capped,
+            retry_ratification: champion_hold::ratification_handoff_pending(bodies),
             doctor_cycle_capped,
             explicit_cycle_cap,
             thrash_record_due: thrash.thrash.filter(|_| record_due),

@@ -32,7 +32,7 @@
 //!   plus a digest of the failing set).
 //! - `trusted`: a versioned value containing the digest of trusted comments
 //!   by id and last edit (excluding bookkeeping), trusted formal reviews by
-//!   id and state, and the effective authorization digest for a hold
+//!   id, body and state, and the effective authorization digest for a hold
 //!   re-evaluation. Older captains compare this field as an opaque string.
 //!   Older workers sent only the comment digest and cannot establish equality.
 //!
@@ -40,7 +40,8 @@
 //!
 //! A worker computes a fingerprint at claim time from what its draw already
 //! read ([`crate::step_dispatch::gather`]). Its no-progress release uses
-//! those inputs ([`release_carries_inputs`]). Claim labels and lease records
+//! those inputs ([`release_carries_inputs`]), and only when the claim's own CI
+//! read supports the ending ([`release_ci_requirement`]). Claim labels and lease records
 //! are bookkeeping. Doctor appends the forge identity of its own evidence
 //! comment to the claim-time digest. An independent input that arrived while
 //! the run was going still reads as a change on the next claim.
@@ -78,8 +79,37 @@ pub const BOOKKEEPING_MARKERS: [&str; 6] = [
     "<!-- loom:roll-requeue",
 ];
 
+/// What the claim's own CI read showed at the head. A worker-local
+/// observation: it never travels and is never compared. It decides whether a
+/// release that turns on CI may send the claim's inputs
+/// ([`release_ci_requirement`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CiSeen {
+    /// Not recorded (a fingerprint off the wire, or one built by hand).
+    #[default]
+    Unknown,
+    /// Settled, nothing failing.
+    Green,
+    /// Still running.
+    Pending,
+    /// Settled with a failure, or any state not named above.
+    Other,
+}
+
+impl CiSeen {
+    /// From a worklist check summary's state.
+    #[must_use]
+    pub fn from_summary_state(state: &str) -> Self {
+        match state.trim().to_ascii_lowercase().as_str() {
+            "success" => Self::Green,
+            "pending" => Self::Pending,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// The inputs one PR step saw. See the module docs.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InputFingerprint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
@@ -91,7 +121,21 @@ pub struct InputFingerprint {
     pub checks: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted: Option<String>,
+    /// The CI state behind `checks`, kept on the claiming worker only.
+    #[serde(skip)]
+    pub ci: CiSeen,
 }
+
+/// Equality is over the values that travel: [`InputFingerprint::ci`] is the
+/// claiming worker's note, absent from a fingerprint read off the wire.
+impl PartialEq for InputFingerprint {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.head, &self.base, &self.labels, &self.checks, &self.trusted)
+            == (&other.head, &other.base, &other.labels, &other.checks, &other.trusted)
+    }
+}
+
+impl Eq for InputFingerprint {}
 
 /// How two fingerprints of one kind compare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +231,37 @@ pub fn release_carries_inputs(
     });
     let champion_wait = kind.starts_with("champion_") && reason.as_deref() == Some("requeued");
     listed && (!champion_wait || gate.is_some_and(|g| INPUT_GATES.contains(&g.trim())))
+}
+
+/// The CI state a claim must itself have seen for its release to send
+/// inputs, for the endings whose answer turns on CI the fingerprint may not
+/// hold (#16722). `None`: no such condition.
+///
+/// - A `ci_pending` wait (the Judge's, and a Champion `requeued` at that
+///   gate) stores the claim's `checks`. Unless that value is the pending
+///   state the role saw, CI concluding moves nothing: a claim drawn on a
+///   green summary before a re-run started would compare equal after the
+///   re-run ends. Such a release sends none and keeps the flat timer.
+/// - A Doctor `no_fix_needed` beside CI that is not green may rest on a
+///   failure inherited from the base branch. A re-run there changes no
+///   input, so the retry stays timed.
+#[must_use]
+pub fn release_ci_requirement(
+    kind: &str,
+    reason: Option<&str>,
+    gate: Option<&str>,
+) -> Option<CiSeen> {
+    let reason = reason.map(|r| r.trim().replace('-', "_"));
+    match (kind, reason.as_deref()) {
+        ("judge", Some("ci_pending")) => Some(CiSeen::Pending),
+        ("doctor", Some("no_fix_needed")) => Some(CiSeen::Green),
+        (k, Some("requeued"))
+            if k.starts_with("champion_") && gate.map(str::trim) == Some("ci_pending") =>
+        {
+            Some(CiSeen::Pending)
+        }
+        _ => None,
+    }
 }
 
 impl InputFingerprint {
@@ -417,8 +492,10 @@ pub fn reviews_field<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) 
 
 /// The reviews component for the trusted review objects `reviews` (REST
 /// `pulls/{n}/reviews` records, already filtered to trusted authors): each
-/// `r<id>` with its state. `None` (unread) when a review carries no id or
-/// state: a listing that cannot be read whole proves nothing. Pure.
+/// `r<id>` with a digest of its body and its state, so a review amended in
+/// place is a change (the forge stamps no edit time on a review). `None`
+/// (unread) when a review carries no id or state: a listing that cannot be
+/// read whole proves nothing. Pure.
 #[must_use]
 pub fn trusted_from_reviews(reviews: &[serde_json::Value]) -> Option<String> {
     let entries = reviews
@@ -429,7 +506,8 @@ pub fn trusted_from_reviews(reviews: &[serde_json::Value]) -> Option<String> {
             if state.is_empty() {
                 return None;
             }
-            Some((format!("r{id}"), state))
+            let body = r.get("body").and_then(serde_json::Value::as_str);
+            Some((format!("r{id}:{}", digest(body.unwrap_or_default().trim())), state))
         })
         .collect::<Option<Vec<_>>>()?;
     Some(reviews_field(entries.iter().map(|(id, state)| (id.as_str(), *state))))

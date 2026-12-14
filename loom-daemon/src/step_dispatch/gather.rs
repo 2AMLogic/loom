@@ -692,7 +692,7 @@ impl InputSource<'_> {
         row: &RestIssue,
     ) -> Result<super::input_fingerprint::InputFingerprint, StepInputSkip> {
         use super::input_fingerprint::{
-            labels_field, needs_base, trusted_from_comments, InputFingerprint,
+            labels_field, needs_base, trusted_from_comments, CiSeen, InputFingerprint,
         };
         let pr = row.number;
         if step == Step::ChampionHoldReevaluate && self.time_only_holds.contains(&pr) {
@@ -708,9 +708,16 @@ impl InputSource<'_> {
             .summaries
             .and_then(|s| s.get(&pr))
             .and_then(|e| e.checks.as_ref());
-        let checks = match (summary, self.checks.ci_facts) {
-            (Some(summary), _) => summary_checks(summary, self.checks.now)?,
-            (None, Some(facts)) => direct_checks(facts(step, head), self.checks.since)?,
+        // The direct backend yields a value only for settled, whole, green
+        // rows ([`super::input_fingerprint::checks_field_direct`]).
+        let (checks, ci) = match (summary, self.checks.ci_facts) {
+            (Some(summary), _) => (
+                summary_checks(summary, self.checks.now)?,
+                CiSeen::from_summary_state(&summary.state),
+            ),
+            (None, Some(facts)) => {
+                (direct_checks(facts(step, head), self.checks.since)?, CiSeen::Green)
+            }
             (None, None) if self.checks.summaries.is_some() => return Err(StepInputSkip::NoChecks),
             (None, None) => return Err(StepInputSkip::BackendDirect),
         };
@@ -740,6 +747,7 @@ impl InputSource<'_> {
             labels: Some(labels_field(row.labels.iter().map(String::as_str))),
             checks: Some(checks),
             trusted: Some(trusted),
+            ci,
         })
     }
 }
@@ -841,7 +849,9 @@ fn hold_at_recorded_head(
         };
         // A protected assessment may be waiting on an external safeguard,
         // including registration of the revert watch. No PR input observes it.
-        if marker.retry_protected {
+        // So may a ratification hold whose Doctor handoff is still pending:
+        // a label write that keeps failing leaves every PR input as it was.
+        if marker.retry_protected || marker.retry_ratification {
             result.time_only.insert(pr);
             continue;
         }
@@ -919,26 +929,32 @@ pub fn hold_author_gated(
 
 /// Both the raw thread and derived markers must follow the same revision.
 /// If the forge omits part of the revision, periodically re-read the thread.
+/// The value is filtered by who is trusted, so it also follows the trust
+/// policy's digest: a commenter added to the allowlist must be read on the
+/// next tick, at the same row revision.
 struct ThreadEntry<T> {
     updated: Option<String>,
     count: Option<u32>,
+    trust: String,
     read_at: Instant,
     value: T,
 }
 
 impl<T> ThreadEntry<T> {
-    fn new(row: &RestIssue, value: T) -> Self {
+    fn new(row: &RestIssue, trust: &str, value: T) -> Self {
         Self {
             updated: row.updated_at.clone(),
             count: row.comments,
+            trust: trust.to_owned(),
             read_at: Instant::now(),
             value,
         }
     }
 
-    fn matches(&self, row: &RestIssue) -> bool {
+    fn matches(&self, row: &RestIssue, trust: &str) -> bool {
         self.updated == row.updated_at
             && self.count == row.comments
+            && self.trust == trust
             && ((self.updated.is_some() && self.count.is_some())
                 || self.read_at.elapsed() < THREAD_TTL)
     }
@@ -970,7 +986,8 @@ pub(crate) fn needs_pull_markers(row: &RestIssue, pull: Option<&RestPull>) -> bo
 }
 
 /// The hold and orphan-stack markers of qualifying PRs among `rows`, from their
-/// trusted comments, cached per update time and comment count, and how many reads that
+/// trusted comments, cached per update time, comment count and trust policy
+/// digest (`trust`), and how many reads that
 /// took (`loom.discovery.live_reads.markers`, #12317). `thrash_heads` is the
 /// multi-reviewer thrash bound's streak length (#17167).
 fn pull_markers(
@@ -978,6 +995,7 @@ fn pull_markers(
     rows: &[RestIssue],
     full: &HashMap<u32, RestPull>,
     thrash_heads: usize,
+    trust: &str,
     mut read_thread: impl FnMut(&RestIssue) -> Option<TrustedComments>,
 ) -> (HashMap<u32, PullMarkers>, u64) {
     let mut out = HashMap::new();
@@ -998,7 +1016,7 @@ fn pull_markers(
         // the comment read: several repos are gathered at once (#12256).
         let cached = cache()
             .get(&key)
-            .filter(|entry| entry.matches(row))
+            .filter(|entry| entry.matches(row, trust))
             .map(|entry| entry.value.clone());
         if let Some(markers) = cached {
             out.insert(row.number, markers);
@@ -1015,7 +1033,7 @@ fn pull_markers(
             continue;
         };
         let markers = PullMarkers::from_trusted_bounded(&trusted, slug, row.number, thrash_heads);
-        cache().insert(key, ThreadEntry::new(row, markers.clone()));
+        cache().insert(key, ThreadEntry::new(row, trust, markers.clone()));
         out.insert(row.number, markers);
     }
     (out, reads as u64)
@@ -1096,12 +1114,13 @@ fn backstop_cache() -> &'static Mutex<BackstopCache> {
 pub(super) fn backstop_comments_cached(
     slug: &str,
     row: &RestIssue,
+    trust: &str,
 ) -> Option<Vec<serde_json::Value>> {
     backstop_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&(slug.to_string(), row.number))
-        .filter(|entry| entry.matches(row))
+        .filter(|entry| entry.matches(row, trust))
         .map(|entry| entry.value.clone())
 }
 
@@ -1125,7 +1144,10 @@ fn read_comment_listing(
     backstop_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert((slug.into(), row.number), ThreadEntry::new(row, comments.clone()));
+        .insert(
+            (slug.into(), row.number),
+            ThreadEntry::new(row, &policy.digest(), comments.clone()),
+        );
     Ok(comments)
 }
 
@@ -1158,6 +1180,9 @@ struct ReviewInputs {
     fingerprint: String,
     latest: Option<DateTime<Utc>>,
     dismissed: bool,
+    /// The listing differs from the one this host first saw under the
+    /// standing hold ([`reviews_unchanged_under_hold`]).
+    amended: bool,
 }
 
 impl ReviewInputs {
@@ -1176,18 +1201,50 @@ impl ReviewInputs {
                     .as_str()
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case("dismissed"))
             }),
+            amended: false,
         })
     }
 
     /// REST supplies the submission time, even for a later dismissal. A
     /// dismissal or a tie at the forge's timestamp precision must reach the
-    /// captain, which compares review IDs and states across crews.
+    /// captain, which compares review IDs and states across crews. So must
+    /// a review amended in place, which keeps its submission time.
     fn predates(&self, hold: DateTime<Utc>) -> bool {
-        !self.dismissed && self.latest.is_none_or(|submitted| submitted < hold)
+        !self.dismissed && !self.amended && self.latest.is_none_or(|submitted| submitted < hold)
     }
 }
 
-type ReviewCache = HashMap<(String, u32), (Option<String>, Instant, ReviewInputs)>;
+/// Whether `fingerprint` is the review listing this host first saw for `pr`
+/// under the hold recorded at `hold_at`. The forge stamps no edit time on a
+/// formal review, so an amended body cannot be ordered against the hold; the
+/// first listing read under a hold stands in for what the hold covered, and
+/// any later difference offers the PR to the captain, whose comparison bounds
+/// the redraws. A new hold record starts over. An amendment made before this
+/// host's first read under the hold is not seen here.
+fn reviews_unchanged_under_hold(
+    slug: &str,
+    pr: u32,
+    hold_at: DateTime<Utc>,
+    fingerprint: &str,
+) -> bool {
+    type Seen = HashMap<(String, u32), (DateTime<Utc>, String)>;
+    static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match seen.get(&(slug.to_owned(), pr)) {
+        Some((at, first)) if *at == hold_at => first == fingerprint,
+        _ => {
+            seen.insert((slug.to_owned(), pr), (hold_at, fingerprint.to_owned()));
+            true
+        }
+    }
+}
+
+/// Keyed on the row's update time and the trust policy's digest: the
+/// listing is filtered by who is trusted.
+type ReviewCache = HashMap<(String, u32), (Option<String>, String, Instant, ReviewInputs)>;
 
 /// Cache complete observations only. Each cache miss consumes at most one
 /// slot in this tick's shared input budget. Raw REST pagination emits at
@@ -1207,15 +1264,15 @@ fn reviews_for_row(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
     let key = (slug.to_owned(), row.number);
-    if let Some((_, _, reviews)) = cache()
-        .get(&key)
-        .filter(|(at, read_at, _)| *at == row.updated_at && read_at.elapsed() < THREAD_TTL)
-    {
+    let trust = policy.digest();
+    if let Some((_, _, _, reviews)) = cache().get(&key).filter(|(at, trusted, read_at, _)| {
+        *at == row.updated_at && *trusted == trust && read_at.elapsed() < THREAD_TTL
+    }) {
         return Some(reviews.clone());
     }
     take_input_read(budget)?;
     let reviews = ReviewInputs::from_records(&policy.trusted_listing(&read()?)?)?;
-    cache().insert(key, (row.updated_at.clone(), Instant::now(), reviews.clone()));
+    cache().insert(key, (row.updated_at.clone(), trust, Instant::now(), reviews.clone()));
     Some(reviews)
 }
 
@@ -1414,8 +1471,9 @@ pub fn list(
     let full: HashMap<u32, RestPull> = pulls.into_iter().map(|p| (p.number, p)).collect();
     // #17167: the thrash bound's streak length, read once per gather.
     let thrash_heads = crate::hyperparams::review_thrash_heads(root);
-    let (markers, marker_reads) = pull_markers(&slug, &rows, &full, thrash_heads, |row| {
-        let comments = backstop_comments_cached(&slug, row)
+    let trust = policy.digest();
+    let (markers, marker_reads) = pull_markers(&slug, &rows, &full, thrash_heads, &trust, |row| {
+        let comments = backstop_comments_cached(&slug, row, &trust)
             .or_else(|| backstop_comments_read(&slug, root, row).ok())?;
         Some(TrustedComments::filtered(&policy, comments))
     });
@@ -1567,7 +1625,7 @@ pub fn list(
             |pr| {
                 rows_of
                     .get(&pr)
-                    .and_then(|r| backstop_comments_cached(&slug, r))
+                    .and_then(|r| backstop_comments_cached(&slug, r, &trust))
             },
             |pr| {
                 backstop_reads.set(backstop_reads.get() + 1);
@@ -1645,7 +1703,12 @@ pub fn list(
     };
     let hold_checks =
         hold_at_recorded_head(&mut items, &heads, &markers, Some(&auth), &released, |pr| {
-            read_reviews(pr_rows.get(&pr)?)
+            let mut reviews = read_reviews(pr_rows.get(&pr)?)?;
+            if let Some(at) = markers.get(&pr).and_then(|m| m.hold_at) {
+                reviews.amended =
+                    !reviews_unchanged_under_hold(&slug, pr, at, &reviews.fingerprint);
+            }
+            Some(reviews)
         });
     if hold_checks.held > 0 {
         log::debug!(
@@ -1690,7 +1753,7 @@ pub fn list(
             auth: &auth,
             time_only_holds: &hold_checks.time_only,
             listing: &mut |row| {
-                if let Some(comments) = backstop_comments_cached(&slug, row) {
+                if let Some(comments) = backstop_comments_cached(&slug, row, &trust) {
                     return Ok(comments);
                 }
                 take_input_read(&input_budget).ok_or(StepInputSkip::NoListing)?;

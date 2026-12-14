@@ -682,7 +682,11 @@ fn apply_doctor_proofs(
 /// ([`crate::step_dispatch::input_fingerprint::release_carries_inputs`]; a
 /// Champion wait only at a gate an input ends, `gate`). Anything else (a
 /// verdict, a failure, a peer's claim, a moved head, an unknown reason) sends
-/// none, so its hold stays time-only. Pure.
+/// none, so its hold stays time-only. So does an ending that turns on CI
+/// the claim did not itself see in the state the role reported
+/// ([`crate::step_dispatch::input_fingerprint::release_ci_requirement`]): a
+/// `ci_pending` wait drawn on a settled summary, or a Doctor's no-fix stop
+/// beside CI that is not green. Pure.
 #[must_use]
 pub fn release_inputs(
     claimed: Option<&Inputs>,
@@ -690,11 +694,11 @@ pub fn release_inputs(
     reason: Option<&str>,
     gate: Option<&str>,
 ) -> Option<Inputs> {
+    use crate::step_dispatch::input_fingerprint::{release_carries_inputs, release_ci_requirement};
     claimed
+        .filter(|i| release_carries_inputs(&i.kind, outcome, reason, gate))
         .filter(|i| {
-            crate::step_dispatch::input_fingerprint::release_carries_inputs(
-                &i.kind, outcome, reason, gate,
-            )
+            release_ci_requirement(&i.kind, reason, gate).is_none_or(|ci| i.fingerprint.ci == ci)
         })
         .cloned()
 }

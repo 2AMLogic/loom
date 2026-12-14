@@ -1623,6 +1623,156 @@ mod held_at_head {
         assert_eq!(reads, count);
     }
 
+    /// #16722: a trusted comment written before the hold and edited after
+    /// it brings new findings to the same head. The edit keeps the comment's
+    /// place in the thread, so the hold's record still follows it; its edit
+    /// time is what makes the PR drawn.
+    #[test]
+    fn an_edit_after_the_hold_to_an_older_comment_is_drawn() {
+        use crate::champion_hold::MERGE_RISK_HOLD_MARKER;
+        let record = |id: u32, body: &str, created: &str, updated: &str| {
+            serde_json::json!({
+                "id": id, "body": body, "created_at": created, "updated_at": updated,
+                "user": {"login": "maintainer"}, "author_association": "MEMBER",
+            })
+        };
+        let hold = format!(
+            "{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n\
+             <!-- champion:protected-merge state=operator head={HEAD} -->"
+        );
+        let draw = |edited: &str| {
+            let trusted = TrustedComments::filtered(
+                &crate::comment_trust::TrustPolicy::default(),
+                vec![
+                    record(
+                        1,
+                        "Finding: the retry never backs off.",
+                        "2026-12-03T09:00:00Z",
+                        edited,
+                    ),
+                    record(2, &hold, RECORD_TIME, RECORD_TIME),
+                ],
+            );
+            let markers = PullMarkers::from_trusted(&trusted, "example-org/tool-repo", 5);
+            assert_eq!(markers.hold_at, parse_time(Some(RECORD_TIME)));
+            assert_eq!(markers.hold_head.as_deref(), Some(HEAD));
+            let mut items = held_pr();
+            hold_at_recorded_head(
+                &mut items,
+                &map(HEAD),
+                &HashMap::from([(5, markers)]),
+                None,
+                &HashSet::new(),
+                |_| ReviewInputs::from_records(&[]),
+            );
+            items[0].verdict
+        };
+        assert_eq!(draw("2026-12-03T09:00:00Z"), Verdict::Pass(PassReason::HeldAtHead));
+        assert_eq!(draw("2026-12-03T09:30:00Z"), Verdict::Pass(PassReason::HeldAtHead));
+        assert_eq!(draw("2026-12-03T10:30:00Z"), Verdict::Step(Step::ChampionHoldReevaluate));
+    }
+
+    /// #16722: the forge stamps no edit time on a formal review, so one
+    /// amended in place cannot be ordered against the hold. The listing this
+    /// host first read under the hold stands in for what the hold covered: a
+    /// later difference is drawn, and stays drawn (the captain's comparison
+    /// bounds it) until a new record covers it.
+    #[test]
+    fn a_review_amended_under_the_hold_is_drawn() {
+        let slug = "example/amended-review-under-hold";
+        let recorded = parse_time(Some(RECORD_TIME)).unwrap();
+        let draw = |body: &str, hold_at: DateTime<Utc>| {
+            let mut reviews = ReviewInputs::from_records(&[serde_json::json!({
+                "id": 1, "state": "CHANGES_REQUESTED", "body": body,
+                "submitted_at": "2026-12-03T09:00:00Z",
+            })])
+            .unwrap();
+            reviews.amended = !reviews_unchanged_under_hold(slug, 5, hold_at, &reviews.fingerprint);
+            let mut marker = markers(Some(HEAD));
+            marker.hold_at = Some(hold_at);
+            let mut items = held_pr();
+            hold_at_recorded_head(
+                &mut items,
+                &map(HEAD),
+                &HashMap::from([(5, marker)]),
+                None,
+                &HashSet::new(),
+                |_| Some(reviews.clone()),
+            );
+            items[0].verdict
+        };
+        let held = Verdict::Pass(PassReason::HeldAtHead);
+        let drawn = Verdict::Step(Step::ChampionHoldReevaluate);
+        assert_eq!(draw("The retry never backs off.", recorded), held);
+        assert_eq!(draw("The retry never backs off.", recorded), held);
+        assert_eq!(draw("The lock is taken twice.", recorded), drawn);
+        assert_eq!(draw("The lock is taken twice.", recorded), drawn);
+        // Champion re-records the hold with the amended review in view.
+        let again = recorded + chrono::Duration::hours(1);
+        assert_eq!(draw("The lock is taken twice.", again), held);
+    }
+
+    /// #16722: a ratification hold whose Doctor handoff is pending is drawn
+    /// for Champion to retry it, with no inputs. A label write that fails
+    /// again leaves the notice and the labels as they were, so equal inputs
+    /// would refuse the next crew; the retry stays on the captain's timer.
+    #[test]
+    fn a_pending_ratification_handoff_is_retried_on_the_timer() {
+        use crate::champion_hold::ratification::HOLD_MARKER;
+        let key = format!("<!-- RATIFY-KEY: ee verdict=request-changes block=example-org/tool-repo#5 sha={HEAD} reviewer=ee-1 date=2026-12-03 -->");
+        let hold = format!(
+            "{HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n\
+             <!-- champion:ratification-reviews {} -->",
+            stamp(&[&key])
+        );
+        let pending = format!("{hold}\n<!-- champion:ratification-doctor-pending -->");
+        let read = |comments: &[&str]| {
+            PullMarkers::from_trusted(&review_records(comments), "example-org/tool-repo", 5)
+        };
+        assert!(!read(&[&key, &hold]).retry_ratification, "a hold that merely stands");
+        let markers = read(&[&key, &pending]);
+        assert!(markers.retry_ratification);
+
+        let rows = vec![row(5, &["loom:pr", "loom:blocked"], "", true)];
+        let mut items = step_item::classify(&build_inputs(
+            &rows,
+            vec![pull_from_row(&rows[0], markers.clone())],
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        ));
+        let result = hold_at_recorded_head(
+            &mut items,
+            &map(HEAD),
+            &HashMap::from([(5, markers)]),
+            None,
+            &HashSet::new(),
+            |_| -> Option<ReviewInputs> { panic!("a pending handoff reads no reviews") },
+        );
+        assert_eq!(items[0].verdict, Verdict::Step(Step::ChampionHoldReevaluate));
+        assert_eq!(result.time_only, HashSet::from([5]));
+        let counts = fill_step_inputs(
+            &mut items,
+            &rows,
+            &mut InputSource {
+                heads: &map(HEAD),
+                checks: StepChecks {
+                    summaries: None,
+                    ci_facts: None,
+                    since: Instant::now(),
+                    now: Utc::now(),
+                },
+                auth: "a1",
+                time_only_holds: &result.time_only,
+                base: &mut |_| panic!("a timed retry spends no read"),
+                listing: &mut |_| panic!("a timed retry spends no read"),
+                reviews: &mut |_| panic!("a timed retry spends no read"),
+            },
+        );
+        assert!(items[0].inputs.is_none());
+        assert_eq!(counts["champion_hold_reevaluate"].skipped(StepInputSkip::Incomplete), 1);
+    }
+
     #[test]
     fn it_fails_open_without_a_recorded_or_current_head() {
         assert_eq!(run(&map(HEAD), &HashMap::new(), &[]).0, 0);
@@ -2342,6 +2492,43 @@ mod step_inputs {
         }
     }
 
+    /// #16722: the claim notes the CI state its own read showed, for every
+    /// scoped kind, so a release that turns on CI can tell whether the claim
+    /// saw what the role reported. The note is no part of the value.
+    #[test]
+    fn the_claim_notes_the_ci_state_it_read() {
+        use crate::step_dispatch::input_fingerprint::CiSeen;
+        let read = |state: &str| {
+            let mut summaries = all_summaries();
+            for extras in summaries.values_mut() {
+                extras.checks.as_mut().unwrap().state = state.to_string();
+            }
+            let (set, items, _, _) = fill_with(
+                all_items(),
+                &all_rows(2),
+                Reads {
+                    summaries: Some(summaries),
+                    listing: Some(listing()),
+                    reviews: Some(reviews()),
+                    base: true,
+                    head: true,
+                },
+            );
+            assert_eq!(set, 4, "{state}");
+            items
+        };
+        for (state, seen) in [
+            ("success", CiSeen::Green),
+            ("pending", CiSeen::Pending),
+            ("failure", CiSeen::Other),
+        ] {
+            let items = read(state);
+            for pr in [5, 6, 7, 8] {
+                assert_eq!(inputs_of(&items, pr).unwrap().ci, seen, "{state} PR {pr}");
+            }
+        }
+    }
+
     /// A head with no deciding check rows (the mirror's `none`, e.g. every
     /// Actions run ended `startup_failure`, 2am#6467): the Judge's answer
     /// there turns on the head's age, which no input records, so it sends
@@ -2693,6 +2880,7 @@ mod step_inputs {
 fn a_short_comment_page_is_retried_without_another_row_update() {
     let slug = "example/short-hold-listing";
     let policy = crate::comment_trust::TrustPolicy::default();
+    let trust = policy.digest();
     let mut row = row(5, &["loom:pr", "loom:blocked"], "", true);
     row.updated_at = Some("2026-12-03T12:00:00Z".into());
     let comment = |body: &str| {
@@ -2708,8 +2896,8 @@ fn a_short_comment_page_is_retried_without_another_row_update() {
     let tick = |row: &RestIssue, response: &str| {
         let mut fetched = false;
         let (markers, _) =
-            pull_markers(slug, std::slice::from_ref(row), &HashMap::new(), 0, |row| {
-                let records = backstop_comments_cached(slug, row).or_else(|| {
+            pull_markers(slug, std::slice::from_ref(row), &HashMap::new(), 0, &trust, |row| {
+                let records = backstop_comments_cached(slug, row, &trust).or_else(|| {
                     read_comment_listing(slug, row, &policy, || {
                         fetched = true;
                         Some(response.as_bytes().to_vec())
@@ -2726,7 +2914,7 @@ fn a_short_comment_page_is_retried_without_another_row_update() {
     row.comments = Some(2);
     let (markers, fetched) = tick(&row, &short);
     assert!(markers.is_empty() && fetched);
-    assert!(backstop_comments_cached(slug, &row).is_none());
+    assert!(backstop_comments_cached(slug, &row, &trust).is_none());
     let (markers, fetched) = tick(&row, &fresh);
     assert!(fetched && markers[&5].newer_hold_input);
     let (markers, fetched) = tick(&row, "");
@@ -2759,7 +2947,7 @@ fn a_live_thread_establishes_an_explicit_release_when_the_mirror_omits_its_count
                 .unwrap();
         let rows = &worklist.repos[slug].rows;
         assert_eq!(rows[0].comments, count);
-        let (markers, _) = pull_markers(slug, rows, &HashMap::new(), 0, |r| {
+        let (markers, _) = pull_markers(slug, rows, &HashMap::new(), 0, &policy.digest(), |r| {
             let records =
                 read_comment_listing(slug, r, &policy, || Some(thread.as_bytes().to_vec())).ok()?;
             Some(TrustedComments::filtered(&policy, records))
@@ -2782,7 +2970,7 @@ fn a_live_thread_establishes_an_explicit_release_when_the_mirror_omits_its_count
         );
         if count == Some(0) {
             assert!(markers.is_empty());
-            assert!(backstop_comments_cached(slug, &rows[0]).is_none());
+            assert!(backstop_comments_cached(slug, &rows[0], &policy.digest()).is_none());
             assert_eq!(items[0].verdict, Verdict::Pass(PassReason::Blocked));
         } else {
             assert!(markers[&5].newer_hold_input);
@@ -2864,7 +3052,7 @@ fn an_open_replaced_orphan_is_skipped_on_budget_exhaustion_and_read_failure() {
         .verdict
     };
 
-    let (markers, reads) = pull_markers(slug, &rows, &full, 0, |row| {
+    let (markers, reads) = pull_markers(slug, &rows, &full, 0, "trust", |row| {
         let pr = row.number;
         assert_ne!(pr, original, "the original is beyond the first tick's budget");
         Some(TrustedComments::filtered(&policy, Vec::new()))
@@ -2872,7 +3060,7 @@ fn an_open_replaced_orphan_is_skipped_on_budget_exhaustion_and_read_failure() {
     assert_eq!(reads, MAX_MARKER_READS as u64);
     assert_eq!(verdict(markers), Verdict::Pass(PassReason::OrphanStackMarkersUnknown));
 
-    let (markers, reads) = pull_markers(slug, &rows, &full, 0, |row| {
+    let (markers, reads) = pull_markers(slug, &rows, &full, 0, "trust", |row| {
         let pr = row.number;
         assert_eq!(pr, original, "the first eight threads are cached");
         None
@@ -2880,7 +3068,7 @@ fn an_open_replaced_orphan_is_skipped_on_budget_exhaustion_and_read_failure() {
     assert_eq!(reads, 1);
     assert_eq!(verdict(markers), Verdict::Pass(PassReason::OrphanStackMarkersUnknown));
 
-    let (markers, reads) = pull_markers(slug, &rows, &full, 0, |row| {
+    let (markers, reads) = pull_markers(slug, &rows, &full, 0, "trust", |row| {
         let pr = row.number;
         assert_eq!(pr, original, "a failed read was not cached");
         let replacement = serde_json::json!({
@@ -2892,4 +3080,82 @@ fn an_open_replaced_orphan_is_skipped_on_budget_exhaustion_and_read_failure() {
     });
     assert_eq!(reads, 1);
     assert_eq!(verdict(markers), Verdict::Pass(PassReason::Stacked));
+}
+
+/// #16722: what a thread or a review listing means depends on who is
+/// trusted. A commenter added to the allowlist changes neither the row's
+/// update time nor its comment count, so the cached comments, the markers
+/// derived from them and the cached reviews are all re-read under the new
+/// policy, and kept again once read.
+#[test]
+fn a_trust_policy_change_rereads_the_cached_thread_markers_and_reviews() {
+    use serde_json::json;
+    let slug = "example/trust-policy-change";
+    let mut row = row(5, &["loom:pr", "loom:blocked"], "", true);
+    row.updated_at = Some("2026-12-03T12:00:00Z".into());
+    row.comments = Some(2);
+    let thread = json!([
+        {
+            "id": 1, "created_at": "2026-12-03T10:00:00Z",
+            "user": {"login": "maintainer"}, "author_association": "MEMBER",
+            "body": "<!-- champion:critical-file-hold -->\n<!-- champion:hold-state head=abcdef0 -->",
+        },
+        {
+            "id": 2, "created_at": "2026-12-03T11:00:00Z",
+            "user": {"login": "reviewer-two"}, "author_association": "NONE",
+            "body": "Please review this hold again.",
+        },
+    ])
+    .to_string();
+    let narrow = crate::comment_trust::TrustPolicy::default();
+    let wide = crate::comment_trust::TrustPolicy::new(
+        crate::forge_identity::FleetLogins::default(),
+        None,
+        vec!["reviewer-two".to_string()],
+    );
+    assert_ne!(narrow.digest(), wide.digest());
+    let tick = |policy: &crate::comment_trust::TrustPolicy| {
+        let trust = policy.digest();
+        let mut fetched = false;
+        let (markers, _) =
+            pull_markers(slug, std::slice::from_ref(&row), &HashMap::new(), 0, &trust, |row| {
+                let records = backstop_comments_cached(slug, row, &trust).or_else(|| {
+                    read_comment_listing(slug, row, policy, || {
+                        fetched = true;
+                        Some(thread.as_bytes().to_vec())
+                    })
+                    .ok()
+                })?;
+                Some(TrustedComments::filtered(policy, records))
+            });
+        (markers[&5].newer_hold_input, fetched)
+    };
+    assert_eq!(tick(&narrow), (false, true));
+    assert_eq!(tick(&narrow), (false, false), "warm under the same policy");
+    assert_eq!(tick(&wide), (true, true), "re-read once the commenter is trusted");
+    assert_eq!(tick(&wide), (true, false), "and kept under the new policy");
+    assert_eq!(tick(&narrow), (false, true), "a narrowed policy re-reads as well");
+
+    let listing = json!([{
+        "id": 1, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-03T11:00:00Z",
+        "user": {"login": "reviewer-two"}, "author_association": "NONE",
+    }])
+    .to_string();
+    let budget = std::cell::Cell::new(MAX_INPUT_READS);
+    let read = |policy: &crate::comment_trust::TrustPolicy| {
+        let mut fetched = false;
+        let reviews = reviews_for_row(slug, &row, &budget, policy, || {
+            fetched = true;
+            Some(listing.as_bytes().to_vec())
+        })
+        .unwrap();
+        (reviews.fingerprint, fetched)
+    };
+    let (unseen, fetched) = read(&narrow);
+    assert!(fetched);
+    assert_eq!(read(&narrow), (unseen.clone(), false));
+    let (seen, fetched) = read(&wide);
+    assert!(fetched, "the review listing is re-read under the new policy");
+    assert_ne!(seen, unseen);
+    assert_eq!(read(&wide), (seen, false));
 }

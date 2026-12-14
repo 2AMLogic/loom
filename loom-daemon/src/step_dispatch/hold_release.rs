@@ -241,11 +241,17 @@ pub fn release_holds(
         root: root.to_path_buf(),
         write_repo: write_target(root),
     };
+    // Read once, and only when a held row asks for its comments.
+    let mut trust: Option<String> = None;
     for row in held {
         let Some(head) = heads.get(&row.number) else {
             continue;
         };
-        let comments: Option<Vec<Value>> = match backstop_comments_cached(slug, row) {
+        let comments: Option<Vec<Value>> = match backstop_comments_cached(
+            slug,
+            row,
+            trust.get_or_insert_with(|| crate::comment_trust::TrustPolicy::for_root(root).digest()),
+        ) {
             Some(cached) => Some(cached),
             None if reads < MAX_HOLD_RELEASE_READS => {
                 reads += 1;
