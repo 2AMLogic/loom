@@ -5,11 +5,12 @@
 //!
 //! - **Mirror** (`forge.mirror.discovery = "worklist"`): one
 //!   `GET /v1/mirror/worklist` per tick, conditional on the last ETag; a
-//!   `304` reuses the one in-memory `(etag, body)` ([`mirror`]). A repo the
-//!   worklist answers with `status: ok` costs no forge read.
-//! - **Gateway / `gh`** (the fleet's fallback tiers, and a standalone
-//!   install's only tier): the direct backend's per-repo listings
-//!   ([`direct`]), ETag-cached. On the fleet they are outage modes and
+//!   `304` reuses the one in-memory `(etag, body)` ([`mirror`]). A vouched
+//!   repo with `status: ok` needs no per-repo forge listing.
+//! - **Gateway / `gh`**: the direct backend's ETag-cached per-repo
+//!   listings ([`direct`]). Gateway configuration sets the listing tier to
+//!   `gateway`; the router chooses the request path by owner. In worklist
+//!   mode these listings are fallback reads and
 //!   **capped** ([`fallback`]): a repo the worklist cannot answer for (the
 //!   request failed, or its `status` is not `ok`) is listed at the backstop
 //!   pace, not every tick; between listings the tick draws from the last
@@ -18,9 +19,9 @@
 //! - **None**: every configured tier failed for a repo; no draw from it this
 //!   tick.
 //!
-//! There is never a writer tier. The step gather reads only the tick's
-//! snapshot ([`TickSnapshot::repo`]), which is a plain value
-//! ([`RepoSnapshot`]); the other listing readers consume it through
+//! There is never a writer tier. The step gather gets its listing from the
+//! tick's snapshot ([`TickSnapshot::repo`]) and can still make per-item
+//! reads. Other listing readers consume the snapshot through
 //! [`published`] (#12307). Claim,
 //! lease, label-transition and merge reads stay live
 //! (ADR-0021 invariant 3): this module never serves them.
@@ -154,7 +155,7 @@ enum State {
 /// What the tick's span records, gathered as repos are read.
 #[derive(Default)]
 struct Notes {
-    /// Per repo read: the tier that answered.
+    /// Per repo read: the discovery tier recorded on the snapshot.
     tiers: BTreeMap<String, Tier>,
     /// Per repo read: what the worklist said (Mirror only).
     statuses: BTreeMap<String, RepoStatus>,
@@ -250,7 +251,8 @@ impl TickSnapshot {
         Ok(read)
     }
 
-    /// Whether this tick served rows that cannot verify a current head.
+    /// Whether this tick served stale rows. They cannot verify a current
+    /// PR head and the draw holds Builder steps from this repo.
     pub(crate) fn stale_listing(&self, slug: &str) -> bool {
         self.lock(&self.notes)
             .stale

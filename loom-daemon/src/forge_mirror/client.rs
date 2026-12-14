@@ -1,5 +1,5 @@
-//! The mirror's HTTP client: typed answers, the watermark check, and a
-//! blocking bridge for the synchronous discovery callers.
+//! The mirror's HTTP client: typed answers, the watermark verdict, and a
+//! blocking bridge for the synchronous worklist fetch.
 //!
 //! Every request is a `GET` with `Authorization: Bearer <key>`, a bounded
 //! timeout and **redirects disabled** (a redirect would re-send the key
@@ -17,7 +17,8 @@ use serde_json::Value;
 use super::Active;
 use crate::http_bridge::{self, classify_reqwest_error, BridgeError};
 
-/// One request's deadline.
+/// One request's deadline for the client itself; the worklist fetch asks for
+/// its own, longer one.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why a mirror request did not produce an answer. Never carries the key.
@@ -44,7 +45,8 @@ impl std::fmt::Display for MirrorError {
     }
 }
 
-/// The freshness watermark every answer carries.
+/// The freshness watermark the mirror stamps on every repo it reports: an
+/// entry of the worklist, or a repo of a `/v1/changes` answer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Watermark {
     #[serde(default)]
@@ -65,7 +67,10 @@ pub struct Watermark {
     pub gone: Option<String>,
 }
 
-/// Whether an answer at a watermark may be used for discovery.
+/// How well the watermark vouches for one repo. Discovery accepts fresh or
+/// stale rows when the repo's status is `ok`. Separately, the tick counts
+/// every worklist repo with missing or over-age event/reconcile evidence in
+/// `loom.discovery.stale_repos`, including repos with unknown freshness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Freshness {
     /// Within the bound.
@@ -95,7 +100,8 @@ impl Watermark {
     /// whole), and the newest of `last_event_at` / `last_reconciled_at` is
     /// within `bound` of `served_at`. The answer's own `served_at` must also
     /// be within `bound` of `now`, so a replayed or long-delayed answer, or a
-    /// skewed clock, reads stale rather than fresh.
+    /// skewed clock, reads stale rather than fresh. `bound` never turns a
+    /// vouched repo into [`Freshness::Unknown`].
     #[must_use]
     pub fn freshness(&self, repo: &str, bound: Duration, now: DateTime<Utc>) -> Freshness {
         let named = self.repo.as_deref().map(str::to_ascii_lowercase);
@@ -122,8 +128,9 @@ impl Watermark {
     }
 }
 
-/// One issue or PR as the mirror holds it (`/v1/mirror/items`). Fields the
-/// mirror has not learned yet are absent.
+/// One issue or PR as the mirror holds it: an `items[]` entry of a repo in the
+/// worklist (`/v1/mirror/worklist`). Fields the mirror has not learned yet
+/// are absent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct MirrorItem {
     pub number: u64,
@@ -156,15 +163,15 @@ pub struct MirrorItem {
     /// When each current label was last applied (label name → RFC-3339
     /// time), the mirror's per-item `labels_at` (#11897). Values are kept as
     /// sent, so one malformed entry drops only itself ([`Self::to_rest`]),
-    /// never the page; a field that is not an object at all (an array, a
-    /// string, a number) reads as `None` for this item alone (#11924).
+    /// never the repo's rows; a field that is not an object at all (an array,
+    /// a string, a number) reads as `None` for this item alone (#11924).
     #[serde(default, deserialize_with = "lenient_labels_at")]
     pub labels_at: Option<BTreeMap<String, Value>>,
 }
 
 /// `labels_at` as an object of label → value, or `None` for any other shape:
-/// a wrong shape must not fail the item, which would fail the whole page
-/// and start the mirror backoff for every caller (#11924).
+/// a wrong shape must not fail the item, which would fail the whole worklist
+/// (#11924).
 fn lenient_labels_at<'de, D>(de: D) -> Result<Option<BTreeMap<String, Value>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -411,13 +418,12 @@ pub fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, MirrorE
 // The blocking bridge
 // ---------------------------------------------------------------------------
 
-/// The discovery listings run synchronously, and some of their callers are
-/// async tasks (the work finder calls its source from its own task). Their
-/// requests run on the daemon's shared HTTP bridge ([`crate::http_bridge`]),
-/// which is only ever *built* and spawned onto, never entered with
-/// `block_on`, so first use is safe from any thread, inside a tokio runtime
-/// or not. The client is built once from [`build_http`] and never dropped, so
-/// its connections live as long as the process.
+/// The step tick fetches the worklist synchronously. Its request runs on the
+/// daemon's shared HTTP bridge ([`crate::http_bridge`]), which is only ever
+/// *built* and spawned onto, never entered with `block_on`, so first use is
+/// safe from any thread, inside a tokio runtime or not. The client is built
+/// once from [`build_http`] and never dropped, so its connections live as long
+/// as the process.
 fn http() -> Option<&'static reqwest::Client> {
     static HTTP: OnceLock<Option<reqwest::Client>> = OnceLock::new();
     // Building a reqwest client needs no runtime.
