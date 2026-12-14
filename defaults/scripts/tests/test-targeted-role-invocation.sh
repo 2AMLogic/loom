@@ -39,17 +39,38 @@ CMDS="$REPO_ROOT/defaults/.claude/commands/loom"
 SKILLS="$REPO_ROOT/defaults/.agents/skills"
 MINIMAL="$REPO_ROOT/defaults/roles/minimal"
 DOC="$REPO_ROOT/defaults/docs/targeted-role-invocation.md"
+doctor_wrapper="$REPO_ROOT/defaults/.claude/agents/loom-doctor.md"
+judge_wrapper="$REPO_ROOT/defaults/.claude/agents/loom-judge.md"
+sweep_lifecycle="$CMDS/sweep-wave-lifecycle.md"
+judge_prompts=("$CMDS"/judge*.md)
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
+# The resync ships this suite into consumer repos as .loom/scripts/tests/,
+# where the defaults/ sources it lints do not exist (#17425). Skip only when
+# no fixture is present at all: a partially present defaults/ tree is a broken
+# source checkout and still fails below, and a consumer's own unrelated
+# defaults/ directory is not mistaken for the Loom source tree.
+present=0
+first_missing=""
 for f in "$CMDS/judge.md" "$CMDS/curator.md" "$CMDS/builder.md" "$CMDS/doctor.md" "$DOC" "$MINIMAL/curator.md" \
     "$SKILLS/loom-judge/SKILL.md" "$SKILLS/loom-curator/SKILL.md" \
-    "$SKILLS/loom-builder/SKILL.md" "$SKILLS/loom-doctor/SKILL.md"; do
-    if [[ ! -f "$f" ]]; then
-        echo -e "${RED}FAIL${NC}: missing $f" >&2
-        exit 1
+    "$SKILLS/loom-builder/SKILL.md" "$SKILLS/loom-doctor/SKILL.md" \
+    "$doctor_wrapper" "$judge_wrapper" "$sweep_lifecycle" "${judge_prompts[@]}"; do
+    if [[ -f "$f" ]]; then
+        present=$((present + 1))
+    elif [[ -z "$first_missing" ]]; then
+        first_missing="$f"
     fi
 done
+if [[ "$present" -eq 0 ]]; then
+    echo "SKIP: source-tree-only test, $first_missing not found (the defaults/ sources are not shipped into an installed repo)" >&2
+    exit 0
+fi
+if [[ -n "$first_missing" ]]; then
+    echo -e "${RED}FAIL${NC}: missing $first_missing" >&2
+    exit 1
+fi
 
 # args <file> - print the "## Argument Handling" section only, so a match
 # elsewhere in a 2000-line prompt cannot satisfy an assertion.
@@ -165,7 +186,6 @@ check_builder() {
 }
 
 # Doctor's handback must check the pushed head before returning the PR to Judge.
-doctor_wrapper="$REPO_ROOT/defaults/.claude/agents/loom-doctor.md"
 expect "Doctor wrapper uses the guarded handback" "$(cat "$doctor_wrapper")" "forge doctor-handback"
 for f in "$CMDS/doctor.md" "$doctor_wrapper"; do
     if grep -Eq '^[[:space:]]*gh pr edit .*--add-label[ =]"?loom:review-requested"?([[:space:]]|$)' "$f"; then
@@ -222,7 +242,7 @@ echo "Test group 3: an attended sweep tells its Task Builders the claim is their
 # worker run --role builder exports LOOM_SWEEP_CLAIM_OWNED itself (pinned by
 # worker_spawn::claim_owned's builder_worker_is_told_its_sweep_owns_the_claim); a Task
 # subagent cannot get a per-subagent env (#3719), so the brief must say it.
-SWL="$(cat "$CMDS/sweep-wave-lifecycle.md")"
+SWL="$(cat "$sweep_lifecycle")"
 expect "sweep step 4 requires the ownership sentence"  "$SWL" "\`This /loom:sweep pre-flighted #N and holds its claim and lease.\`"
 before "the requirement sits in the Builder dispatch step" "$SWL" "### 4. Builder phase" "This /loom:sweep pre-flighted #N"
 
@@ -251,9 +271,8 @@ for f in "$CMDS/builder.md" "$SKILLS/loom-builder/SKILL.md"; do
 done
 # A copied example must not reapply the verdict labels after post-verdict.sh
 # has checked the reviewed head. Caller-owned companion labels are allowed.
-judge_wrapper="$REPO_ROOT/defaults/.claude/agents/loom-judge.md"
 expect "Judge wrapper uses the verdict writer" "$(cat "$judge_wrapper")" "post-verdict.sh"
-for f in "$CMDS"/judge*.md; do
+for f in "${judge_prompts[@]}"; do
     if grep -Eq '^[[:space:]]*gh pr edit .*--add-label[ =]"?loom:(pr|changes-requested)"?([[:space:]]|$)' "$f"; then
         fail "$(basename "$f") writes workflow verdict labels directly"
     else
