@@ -17,18 +17,9 @@ SPAWN="$SCRIPTS_DIR/spawn-freehand.sh"
 BRIDGE="$HOOKS_DIR/guard-freehand-bridge.sh"
 EXPANDER="$SCRIPTS_DIR/lib/expand-role-prompt.sh"
 
-# Two fixtures are not siblings of this suite: the freehand runtime descriptor
-# and the minimal Doctor contract. A Loom source checkout keeps both under
-# defaults/, the source of truth; the resync installs them, with this suite, as
-# .loom/runtimes/ and .loom/roles/minimal/ (#17428). The layout is keyed on
-# Loom's own tests directory, not on defaults/ alone, which an installing repo
-# may have for its own reasons. A missing fixture is a broken checkout, not a
-# pass: a Loom checkout never falls back to a stale .loom/ copy.
-if [[ -d "$REPO_ROOT/defaults/scripts/tests" ]]; then
-    PAYLOAD_DIR="$REPO_ROOT/defaults"
-else
-    PAYLOAD_DIR="$REPO_ROOT/.loom"
-fi
+# The fixtures ship alongside scripts/. Follow the source checkout's
+# .loom/scripts symlink before taking its parent (#17428).
+PAYLOAD_DIR="$(cd -P "$SCRIPTS_DIR/.." && pwd -P)"
 FREEHAND_JSON="$PAYLOAD_DIR/runtimes/freehand.json"
 DOCTOR_MD="$PAYLOAD_DIR/roles/minimal/doctor.md"
 for _fixture in "$FREEHAND_JSON" "$DOCTOR_MD"; do

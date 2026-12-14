@@ -26,7 +26,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SCRIPTS_SRC="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCRIPTS_SRC="$(cd -P "$SCRIPT_DIR/.." && pwd -P)"
 
 TESTS_RUN=0
 TESTS_PASSED=0
@@ -104,7 +104,7 @@ echo "test-spawn-freehand.sh in the installed layout"
 # the missing Doctor contract. From the shipped payload it must run to a
 # zero-failure summary, and a missing shipped fixture must still fail closed.
 DEFAULTS_SRC="$(cd "$SCRIPTS_SRC/.." && pwd)"
-PAYLOAD="$WORK/consumer-spawn"
+PAYLOAD="$(cd "$WORK" && pwd -P)/consumer-spawn"
 mkdir -p "$PAYLOAD/.loom/hooks"
 cp -RL "$SCRIPTS_SRC" "$PAYLOAD/.loom/scripts"
 cp "$DEFAULTS_SRC"/hooks/*.sh "$PAYLOAD/.loom/hooks/"
@@ -118,10 +118,20 @@ contains "$out" " passed, 0 failed ===" "ends with a zero-failure summary"
 dirty=0
 if [[ "$out" == *"FAIL:"* || "$out" == *"No such file or directory"* ]]; then dirty=1; fi
 check 0 "$dirty" "reports no failure and no missing-fixture diagnostic"
-rm "$PAYLOAD/.loom/runtimes/freehand.json"
+
+# A consumer can have its own defaults/ tree, including names Loom also uses.
+# Empty consumer fixtures make an accidental read of either copy observable.
+mkdir -p "$PAYLOAD/defaults/scripts/tests" "$PAYLOAD/defaults/runtimes" "$PAYLOAD/defaults/roles/minimal"
+touch "$PAYLOAD/defaults/runtimes/freehand.json" "$PAYLOAD/defaults/roles/minimal/doctor.md"
 rc=0; out="$(bash "$spawn_suite" 2>&1)" || rc=$?
-check 1 "$rc" "a missing shipped fixture fails closed"
-contains "$out" "FAIL: missing fixture" "names the missing fixture"
+check 0 "$rc" "reads the shipped fixtures alongside a consumer-owned defaults/scripts/tests/"
+for fixture in runtimes/freehand.json roles/minimal/doctor.md; do
+  mv "$PAYLOAD/.loom/$fixture" "$PAYLOAD/.loom/$fixture.bak"
+  rc=0; out="$(bash "$spawn_suite" 2>&1)" || rc=$?
+  check 1 "$rc" "a missing shipped $fixture fails closed"
+  contains "$out" "FAIL: missing fixture $PAYLOAD/.loom/$fixture" "names the missing shipped $fixture"
+  mv "$PAYLOAD/.loom/$fixture.bak" "$PAYLOAD/.loom/$fixture"
+done
 
 echo "test-create-pr-version-check.sh in the installed layout"
 
