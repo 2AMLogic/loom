@@ -15,7 +15,9 @@
 //! the resync rewrites through a managed block, `.github/labels.yml` and
 //! `.gitignore`, proved instead to be exactly that rewrite: the tag's label
 //! block between the markers, the daemon's own runtime patterns added
-//! (#16325). An upstream entry that
+//! (#16325), and the Antigravity hook registration `.agents/hooks.json`,
+//! proved instead to be the base with only its `loom-guards` bundle replaced
+//! by the one the release generates (#17427). An upstream entry that
 //! is a symlink at the tag is compared to its target's blob, not the link's:
 //! the installer copies it dereferenced, and the forge reports the link as a
 //! file carrying the link's own blob (#16338). A removal the strict proof
@@ -129,6 +131,25 @@ const LABELS: &str = ".github/labels.yml";
 /// The tag's labels file, whose block the resync splices in.
 const LABELS_DEFAULTS: &str = "defaults/.github/labels.yml";
 const GITIGNORE: &str = ".gitignore";
+
+/// The Antigravity hook registration (#17277): rendered by
+/// `ensure_agents_hooks_json`, so it has no `defaults/` counterpart to
+/// byte-compare, and co-owned (a consumer keeps its own hook bundles beside
+/// `loom-guards`). The Loom proof shows the head is exactly that render of
+/// the base instead ([`hooks_json_wiring`], #17427), in both proofs.
+const HOOKS_JSON: &str = ".agents/hooks.json";
+
+/// The top-level key of [`HOOKS_JSON`] the installer owns.
+const LOOM_GUARDS: &str = "loom-guards";
+
+/// The launcher every registration in [`HOOKS_JSON`] routes through, and the
+/// file `ensure_agents_hooks_json` writes nothing without. Present, it must be
+/// the tag's before the registration it launches is vouched for.
+const BRIDGE: &str = ".loom/hooks/guard-agy-bridge.sh";
+
+/// The installer script at the tag: the one place a release declares the
+/// bundle it generates, as `ensure_agents_hooks_json`'s `jq -nc` literal.
+const RESYNC_INSTALLED: &str = "defaults/scripts/resync-installed.sh";
 
 /// The launcher every project-level Loom hook entry routes through
 /// (`hook_wiring::wire`'s command). Present, it must be the tag's before any
@@ -301,10 +322,13 @@ impl Kind {
 
     /// Whether `file` is inside this kind's install set (#12945). Loom's is
     /// its three directory roots plus the single files ([`SINGLE_FILES`],
-    /// #16131) and the two managed-block files ([`LABELS`], [`GITIGNORE`],
-    /// #16325), each proved on its own diff below: under `.github/`,
-    /// `CONFIGURATION.md` and `labels.yml` are surfaces.
-    fn in_install_set(self, file: &str) -> bool {
+    /// #16131), the two managed-block files ([`LABELS`], [`GITIGNORE`],
+    /// #16325) and the rendered hook registration ([`HOOKS_JSON`], #17427),
+    /// the last three each proved on their own diff below: under `.github/`,
+    /// `CONFIGURATION.md` and `labels.yml` are surfaces. A parity test in
+    /// `init/resync_surface_parity_tests.rs` holds this to the installer's
+    /// surfaces.
+    pub(crate) fn in_install_set(self, file: &str) -> bool {
         match self {
             Self::Loom => {
                 file.starts_with(".loom/")
@@ -313,6 +337,7 @@ impl Kind {
                     || SINGLE_FILES.iter().any(|(from, _)| *from == file)
                     || file == LABELS
                     || file == GITIGNORE
+                    || file == HOOKS_JSON
             }
             Self::RepoSkills => {
                 file.starts_with(".claude/skills/repo/")
@@ -793,6 +818,197 @@ fn gitignore_additions(src: &dyn Source, head: &str, base: &str, tag: &str) -> R
     Ok(())
 }
 
+/// The `.agents/hooks.json` carve-out (#17427), the way `resync_pr_scope`
+/// proves the file (#17377). The file is co-owned, so no blob compare can
+/// vouch for it; instead the head must be exactly what
+/// `ensure_agents_hooks_json` writes into the base: a file the PR adds is the
+/// release's `loom-guards` bundle alone, and an existing registration is the
+/// base object with only that top-level key replaced, every sibling key and
+/// value unchanged. The bundle is the release's, read from the tag's own
+/// [`RESYNC_INSTALLED`] ([`release_bundle`]) rather than this daemon's copy:
+/// the daemon that lands a resync is the one the resync updates, so it can
+/// be older than the release the PR installs (#16951). The bridge every
+/// registration launches must be the tag's, as the installer writes nothing
+/// without it. A status the base disagrees with, a base or head that is not a
+/// JSON object, any other difference, a missing or different bridge, a tag
+/// that does not declare its bundle as data, and every read that fails are
+/// `Err`: the caller holds the PR.
+fn hooks_json_wiring(
+    src: &dyn Source,
+    head: &str,
+    base: &str,
+    tag: &str,
+    status: &str,
+) -> Result<(), String> {
+    use serde_json::Value;
+    if base.is_empty() {
+        return Err(format!("{HOOKS_JSON} unreadable at base"));
+    }
+    let at_base = src
+        .repo_text(HOOKS_JSON, base)
+        .map_err(|e| format!("{HOOKS_JSON} unreadable at base: {e}"))?;
+    let at_head = src
+        .repo_text(HOOKS_JSON, head)
+        .map_err(|e| format!("{HOOKS_JSON} unreadable at head: {e}"))?;
+    let Some(head_text) = at_head else {
+        return Err(format!("{HOOKS_JSON} unreadable at head"));
+    };
+    let Some(bridge) = src
+        .repo_blob(BRIDGE, head)
+        .map_err(|e| format!("{BRIDGE} unreadable at head: {e}"))?
+    else {
+        return Err(format!("{BRIDGE} is absent at head"));
+    };
+    let at_tag = defaults_hook("guard-agy-bridge.sh");
+    match src.upstream_blob(Kind::Loom, &at_tag, tag) {
+        Ok(Some(up)) if !up.is_empty() && up == bridge => {}
+        Ok(_) => return Err(format!("{BRIDGE} differs from {tag}")),
+        Err(e) => return Err(format!("{BRIDGE} unreadable at {tag}: {e}")),
+    }
+    let bundle = release_bundle(src, tag)?;
+    let expected = match (status, at_base) {
+        // A file the PR adds: the installer writes the bundle alone.
+        ("added", None) => serde_json::json!({ LOOM_GUARDS: bundle }),
+        // An existing registration: the installer merges the bundle into it.
+        ("modified", Some(text)) => {
+            let Some(Value::Object(mut map)) = parse_object(&text) else {
+                return Err(format!("{HOOKS_JSON} at base is not a JSON object"));
+            };
+            map.insert(LOOM_GUARDS.to_string(), bundle);
+            Value::Object(map)
+        }
+        // The installer never adds a file that is there, and never modifies
+        // one that is not: the base disagrees with the forge's status.
+        ("added", Some(_)) => return Err(format!("{HOOKS_JSON} is added but present at base")),
+        _ => return Err(format!("{HOOKS_JSON} is modified but absent at base")),
+    };
+    match parse_object(&head_text) {
+        Some(h) if canonical(&h) == canonical(&expected) => Ok(()),
+        Some(_) => Err(format!(
+            "{HOOKS_JSON} is not the installer's hook registration: its `loom-guards` is not the \
+             bundle {tag} generates, or a sibling key differs from the base"
+        )),
+        None => Err(format!("{HOOKS_JSON} at head is not a JSON object")),
+    }
+}
+
+/// The `loom-guards` bundle the release at `tag` generates
+/// ([`release_bundle_in`]); `Err` when it cannot be read as data.
+fn release_bundle(src: &dyn Source, tag: &str) -> Result<serde_json::Value, String> {
+    let not =
+        || format!("{RESYNC_INSTALLED} at {tag} does not declare the {LOOM_GUARDS} bundle as data");
+    let script = src
+        .upstream_text(Kind::Loom, RESYNC_INSTALLED, tag)
+        .map_err(|e| format!("{RESYNC_INSTALLED} unreadable at {tag}: {e}"))?
+        .ok_or_else(|| format!("{RESYNC_INSTALLED} is not a file at {tag}"))?;
+    release_bundle_in(&script).ok_or_else(not)
+}
+
+/// The `loom-guards` bundle `ensure_agents_hooks_json` in `script` generates:
+/// the object literal of its `jq -nc '<literal>'`, read as JSON. `None` when
+/// the function, its literal, or a literal that is plain data is not there.
+pub(crate) fn release_bundle_in(script: &str) -> Option<serde_json::Value> {
+    const FUNCTION: &str = "ensure_agents_hooks_json() {\n";
+    const OPEN: &str = "jq -nc '";
+    let body = script.split_once(FUNCTION)?.1;
+    let body = body.split_once("\n}\n")?.0;
+    let rest = body.split_once(OPEN)?.1;
+    let end = rest.find("}'")? + 1;
+    jq_object(&rest[..end]).filter(serde_json::Value::is_object)
+}
+
+/// The object literal of `jq -nc '<literal>'`, read as JSON. jq spells an
+/// object key unquoted (`PreToolUse: [...]`), so a bare identifier is quoted
+/// where a key is expected; `true`, `false` and `null` are JSON's own. Any
+/// other bare word is an expression jq would evaluate (a function call, a
+/// field path), not data: `None`, as is anything else JSON cannot parse
+/// (`$x`, an interpolation, a comment).
+fn jq_object(literal: &str) -> Option<serde_json::Value> {
+    let chars: Vec<char> = literal.chars().collect();
+    let mut out = String::with_capacity(literal.len());
+    // The open bracket we are inside: an object expects a key next, an array
+    // a value.
+    let mut open: Vec<char> = Vec::new();
+    let mut key_next = false;
+    let mut i = 0;
+    while let Some(c) = chars.get(i).copied() {
+        // A letter right after a digit is a number's exponent (`1e5`).
+        let in_number = i > 0 && chars[i - 1].is_ascii_digit();
+        i += 1;
+        match c {
+            '"' => {
+                out.push(c);
+                let mut escaped = false;
+                while let Some(s) = chars.get(i).copied() {
+                    i += 1;
+                    out.push(s);
+                    if escaped {
+                        escaped = false;
+                    } else if s == '\\' {
+                        escaped = true;
+                    } else if s == '"' {
+                        break;
+                    }
+                }
+                key_next = false;
+            }
+            '{' => {
+                open.push('{');
+                out.push(c);
+                key_next = true;
+            }
+            '[' => {
+                open.push('[');
+                out.push(c);
+                key_next = false;
+            }
+            '}' | ']' => {
+                let opener = if c == '}' { '{' } else { '[' };
+                if open.pop() != Some(opener) {
+                    return None;
+                }
+                out.push(c);
+                key_next = false;
+            }
+            ',' => {
+                out.push(c);
+                key_next = open.last() == Some(&'{');
+            }
+            ':' => {
+                out.push(c);
+                key_next = false;
+            }
+            c if c.is_whitespace() => out.push(c),
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let ident: String = chars[i - 1..]
+                    .iter()
+                    .copied()
+                    .take_while(|k| k.is_ascii_alphanumeric() || *k == '_')
+                    .collect();
+                i += ident.chars().count() - 1;
+                if in_number {
+                    out.push_str(&ident);
+                } else if key_next {
+                    out.push('"');
+                    out.push_str(&ident);
+                    out.push('"');
+                } else if matches!(ident.as_str(), "true" | "false" | "null") {
+                    out.push_str(&ident);
+                } else {
+                    return None;
+                }
+                key_next = false;
+            }
+            // A number, or anything else: JSON decides whether it is data.
+            c => {
+                out.push(c);
+                key_next = false;
+            }
+        }
+    }
+    serde_json::from_str(&out).ok()
+}
+
 /// The upstream root a Loom symlink's target must stay under.
 const DEFAULTS: &str = "defaults/";
 
@@ -893,8 +1109,8 @@ pub fn evaluate_strict(src: &dyn Source, number: u32) -> Verdict {
 /// set every changed file must be an added/modified byte-copy of its upstream
 /// counterpart at the tag, not only the kept-set files. A file with no upstream
 /// mapping fails it, except the paths proved on their diff instead of a blob
-/// compare: [`SETTINGS`], [`LABELS`] and [`GITIGNORE`] (and the install
-/// metadata, which is skipped).
+/// compare: [`SETTINGS`], [`LABELS`], [`GITIGNORE`] and [`HOOKS_JSON`] (and the
+/// install metadata, which is skipped).
 fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     let pr = match src.pr(number) {
         Ok(p) => p,
@@ -980,15 +1196,16 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         // to be the installer's own rewrite of the base, in both proofs. This
         // comes before the kept-set skip below, since `.gitignore` is not
         // kept-set: admitted to the install set alone, the non-strict proof
-        // would pass it with no content check at all (#16325).
-        if kind == Kind::Loom && (f.filename == LABELS || f.filename == GITIGNORE) {
+        // would pass it with no content check at all (#16325). The rendered
+        // hook registration is the same, for the same reason (#17427).
+        if kind == Kind::Loom && matches!(f.filename.as_str(), LABELS | GITIGNORE | HOOKS_JSON) {
             if f.status != "added" && f.status != "modified" {
                 return no(format!("{} is {}", f.filename, f.status));
             }
-            let proven = if f.filename == LABELS {
-                labels_block(src, &pr.head_sha, &pr.base_sha, &tag)
-            } else {
-                gitignore_additions(src, &pr.head_sha, &pr.base_sha, &tag)
+            let proven = match f.filename.as_str() {
+                LABELS => labels_block(src, &pr.head_sha, &pr.base_sha, &tag),
+                GITIGNORE => gitignore_additions(src, &pr.head_sha, &pr.base_sha, &tag),
+                _ => hooks_json_wiring(src, &pr.head_sha, &pr.base_sha, &tag, &f.status),
             };
             if let Err(why) = proven {
                 return no(why);
@@ -1409,10 +1626,10 @@ fn backticked(paths: &[&str]) -> String {
 }
 
 /// The waiver record posted as the merge comment. Each file the proof
-/// admitted without a blob compare — the settings and co-owned files in
-/// the record, the install metadata when `meta_admitted` names its kind, and
-/// every removal in `retired_removed` — is excepted from the byte-identical
-/// claim, and one sentence says what vouched for it instead.
+/// admitted without a blob compare — the settings, co-owned and rendered
+/// files in the record, the install metadata when `meta_admitted` names its
+/// kind, and every removal in `retired_removed` — is excepted from the
+/// byte-identical claim, and one sentence says what vouched for it instead.
 #[must_use]
 pub fn record_comment(
     tag: &str,
@@ -1448,6 +1665,15 @@ pub fn record_comment(
             format!(
                 "`{GITIGNORE}` is co-owned with the repo: it was proved by checking the head is \
                  the base with only Loom's own ignore patterns added, not by blob compare."
+            ),
+        ),
+        (
+            HOOKS_JSON,
+            format!(
+                "`{HOOKS_JSON}` is co-owned with the repo: it was proved by checking the head is \
+                 the base with only its `loom-guards` key replaced by the bundle the tag's \
+                 `resync-installed.sh` generates (the bundle alone, for a file the PR adds), not \
+                 by blob compare."
             ),
         ),
     ]
@@ -1697,6 +1923,66 @@ mod glob_tests {
             .map(|(from, to)| ((*from).to_string(), (*to).to_string()))
             .collect::<BTreeSet<_>>();
         assert_eq!(mapped, copied);
+    }
+
+    /// The release declares its `loom-guards` bundle as a `jq -nc` object
+    /// literal. The proof reads it as data (#17427), so bare keys are quoted
+    /// and nothing jq would evaluate gets through.
+    #[test]
+    fn jq_object_reads_bare_keys_and_refuses_anything_jq_would_evaluate() {
+        let data = r#"{PreToolUse: [{matcher: "*", hooks: [{type: "command",
+            command: "../.loom/hooks/guard-agy-bridge.sh"}]}], Stop: [{type: "command",
+            command: "a\"b"}], on: true, off: false, none: null, n: 1.5e3}"#;
+        assert_eq!(
+            jq_object(data),
+            Some(serde_json::json!({
+                "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command",
+                    "command": "../.loom/hooks/guard-agy-bridge.sh"}]}],
+                "Stop": [{"type": "command", "command": "a\"b"}],
+                "on": true, "off": false, "none": null, "n": 1.5e3
+            }))
+        );
+        for refused in [
+            "{a: $x}",
+            "{a: env.HOME}",
+            "{a: .b}",
+            "{a: \"x\\(1)y\"}",
+            "{a: 1 # comment}",
+            "{a: [1, b]}",
+            "{a: 1,}",
+            "{a: b: 1}",
+            "{a: 1",
+            "}{",
+            "{a: \"unterminated}",
+            "{a: 1x}",
+            "{a: 1e}",
+            "",
+        ] {
+            assert_eq!(jq_object(refused), None, "{refused}");
+        }
+        // Only `ensure_agents_hooks_json`'s own literal, inside its function.
+        let script = include_str!("../../../../defaults/scripts/resync-installed.sh");
+        let bundle = release_bundle_in(script).expect("this release declares its bundle");
+        assert_eq!(bundle, crate::init::scaffolding::canonical_agy_loom_guards_bundle());
+        assert_eq!(release_bundle_in(""), None);
+        assert_eq!(
+            release_bundle_in(
+                "ensure_agents_hooks_json() {\n  bundle=\"$(jq -nc '{a: 1}' 2>/dev/null)\"\n}\n"
+            ),
+            Some(serde_json::json!({"a": 1}))
+        );
+        // A literal outside the function is not the declaration.
+        assert_eq!(
+            release_bundle_in(
+                "bundle=\"$(jq -nc '{a: 1}' 2>/dev/null)\"\nensure_agents_hooks_json() {\n  :\n}\n"
+            ),
+            None
+        );
+        // Nor is one the function no longer renders through `jq -nc`.
+        assert_eq!(
+            release_bundle_in("ensure_agents_hooks_json() {\n  jq -n -c '{a: 1}'\n}\n"),
+            None
+        );
     }
 }
 

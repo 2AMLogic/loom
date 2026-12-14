@@ -218,6 +218,95 @@ fn every_script_surface_is_covered_by_the_daemon_or_declared_install_time_only()
     }
 }
 
+/// The path the waiver proof would see for a surface: a child of a directory
+/// surface (a `/*` pattern), the exact path of a file.
+fn waiver_probe(pattern: &str) -> String {
+    pattern
+        .strip_suffix("/*")
+        .map_or_else(|| pattern.to_string(), |dir| format!("{dir}/probe"))
+}
+
+/// #17427: the third copy of the surface list. Whether a resync PR may land
+/// on the waiver proof at all is decided by `waiver::Kind::in_install_set`,
+/// and that copy refused `.agents/hooks.json` for the whole of v0.20.136
+/// while the two tests above passed: the installer wrote the file, the daemon
+/// resync refreshed it, and the waiver called it foreign before comparing a
+/// byte, so every consumer resync PR of that release lost its eligibility.
+/// Every surface the installer writes that is not install-time only must be
+/// inside the waiver's install set, so the next surface added to
+/// `EXTRA_SURFACES` or to the script cannot ship with the waiver refusing it.
+#[test]
+fn every_installer_surface_is_inside_the_resync_waivers_install_set() {
+    use super::payload::surfaces::{Rule, EXTRA_SURFACES, INSTALL_TIME_ONLY};
+    use crate::fleet_sync::workspace_resync::waiver::Kind;
+
+    let install_time: BTreeSet<&str> = INSTALL_TIME_ONLY.iter().map(|(p, _)| *p).collect();
+    // A directory surface reaches a PR as a child of it, never as itself.
+    let is_tree = |s: &super::payload::surfaces::Surface| {
+        matches!(s.rule, Rule::MarkerGatedSkills | Rule::CopyTreeIfDir)
+    };
+    let mut probes: BTreeSet<String> = resync_installed_surfaces()
+        .into_iter()
+        .map(|p| waiver_probe(&p))
+        .collect();
+    probes.extend(resync_installed_literal_pin_surfaces());
+    probes.extend(EXTRA_SURFACES.iter().map(|s| {
+        if is_tree(s) {
+            format!("{}/probe", s.path)
+        } else {
+            s.path.to_string()
+        }
+    }));
+    probes.retain(|p| !install_time.contains(p.as_str()));
+
+    // #17427's surface, and the ones the proof and this fix are about, named
+    // so a "simplification" of any list cannot quietly drop them from the
+    // comparison.
+    probes.insert(".agents/hooks.json".to_string());
+    for named in [
+        ".gitignore",
+        ".claude/settings.json",
+        ".agents/skills/probe",
+        ".claude/agents/probe",
+    ] {
+        assert!(probes.contains(named), "{named} is missing: {probes:?}");
+    }
+
+    let refused: Vec<&String> = probes
+        .iter()
+        .filter(|p| !Kind::Loom.in_install_set(p))
+        .collect();
+    assert!(
+        refused.is_empty(),
+        "the installer writes {refused:?}, which waiver.rs's Kind::Loom::in_install_set refuses \
+         before any content proof, so every resync PR carrying one is NOT_ELIGIBLE. Add it to \
+         the install set with a proof of its own (waiver.rs, #16325 and #17427), or declare it \
+         install-time only in INSTALL_TIME_ONLY with a reason."
+    );
+    // Named the other way round too: the directory roots and single files
+    // are inside it, and a path of the consumer's own is not.
+    for inside in [
+        ".loom/hooks/guard-x.sh",
+        ".claude/commands/loom/loom.md",
+        ".agents/skills/loom-judge/SKILL.md",
+        ".github/CONFIGURATION.md",
+        ".github/labels.yml",
+        ".gitignore",
+        ".claude/settings.json",
+        ".agents/hooks.json",
+    ] {
+        assert!(Kind::Loom.in_install_set(inside), "{inside}");
+    }
+    for outside in [
+        "src/main.rs",
+        ".agents/hooks.json.bak",
+        ".agents/other.json",
+        "package.json",
+    ] {
+        assert!(!Kind::Loom.in_install_set(outside), "{outside}");
+    }
+}
+
 /// The operator-facing copy of the same recipe. `.loom/docs/troubleshooting.md`
 /// is a tracked symlink to this file, so an operator on any consumer repo
 /// reads (and copy-pastes) exactly these bytes — which makes a stale recipe

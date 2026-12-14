@@ -2355,7 +2355,7 @@ a release with these surfaces is the fleet floor.
 The daemon merges its own `chore(loom): resync installed Loom to vX` PR, with no
 Judge or Champion, when a **strict** proof holds and checks are green on the
 same head: every changed file is an added/modified byte-copy (blob SHA) of its
-`defaults/` counterpart at tag `vX`, except the four paths with no counterpart
+`defaults/` counterpart at tag `vX`, except the five paths with no counterpart
 listed below (`.loom/roles/<f>` maps to `defaults/roles/<f>`,
 `.agents/skills/<f>` to `defaults/.agents/skills/<f>`), the single-file surfaces
 `resync-installed.sh` copies one `sync_one` each included (#16131): each has an
@@ -2368,7 +2368,7 @@ read through the link, to its target's blob (#16338): `resync-installed.sh`
 copies it dereferenced, while the forge reports the link as a file carrying
 the link's own blob, which never equals the copy's. A target outside
 `defaults/`, absent, itself a symlink, or an unreadable link or target holds,
-naming the path. `waiver.rs::prove` checks four paths that have no counterpart to
+naming the path. `waiver.rs::prove` checks five paths that have no counterpart to
 byte-compare. Removing or renaming any of them holds the PR.
 
 - For `.claude/settings.json`, the daemon reads the release's declaration in
@@ -2381,6 +2381,23 @@ byte-compare. Removing or renaming any of them holds the PR.
   replaced by the tag's block (`labels_block`, #16325).
 - `.gitignore` may only add lines from the daemon's `EPHEMERAL_PATTERNS`
   (`gitignore_additions`, #16325).
+- For `.agents/hooks.json`, the Antigravity hook registration (#17427), the head
+  must be the base with only its top-level `loom-guards` key replaced by the
+  bundle the release generates, or that bundle alone when the PR adds the file;
+  every sibling key and value must be the base's. The bundle is read from the
+  tag's own `defaults/scripts/resync-installed.sh` (`ensure_agents_hooks_json`'s
+  `jq -nc` object literal, parsed as data and never executed), so a daemon older
+  than the tag proves the release's bundle rather than its own, the way
+  `resync_pr_scope` does (`_resync_agents_hooks_wiring`, #17377). The head's
+  `.loom/hooks/guard-agy-bridge.sh` must be byte-identical to the tag's
+  `defaults/hooks/guard-agy-bridge.sh`, as the installer writes nothing without
+  it (`hooks_json_wiring`). A registration that is not refreshed, an edited or
+  extra guard entry, a changed, added or removed sibling key, a status the base
+  disagrees with, a base or head that is not a JSON object, a missing or
+  different bridge, or a tag that does not declare its bundle as data holds.
+  Like the two co-owned files, the proof runs in both the strict and the
+  non-strict waiver; `resync_surface_parity_tests.rs` holds the installer's
+  surfaces to this install set, so a new one cannot ship refused.
 - `.loom/install-metadata.json` may be added or modified in place. `prove`
   checks that the head's `loom_version` matches the version in the PR title.
 
