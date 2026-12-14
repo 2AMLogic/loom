@@ -2884,36 +2884,56 @@ awk() {
     printf '%s\n' "$output" | tee -a "$LOOM_TEST_POP_CWD_LOG"
 }
 EOF
-assert_pop_write_cwds() {
+assert_write_cwds() {
     local description="$1" cmd="$2" cwd="$3" target="$4"
-    local success_cwd="$5" failure_cwd="$6"
-    local output
+    shift 4
+    local output expected actual
     : > "$_pop16995_log"
     TOTAL=$((TOTAL + 1))
+    expected=$(printf '%s\n' "$@" | LC_ALL=C sort -u)
     if output=$(LOOM_TEST_POP_CWD_LOG="$_pop16995_log" run_guard_env "BASH_ENV=$_pop16995_env" "$cmd" "$cwd") &&
         ! jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1 <<< "$output" &&
-        grep -Fxq -- "$success_cwd"$'\037'"$target" "$_pop16995_log" &&
-        grep -Fxq -- "$failure_cwd"$'\037'"$target" "$_pop16995_log"; then
+        actual=$(awk -F $'\037' -v target="$target" 'NF == 2 && $2 == target { print $1 }' "$_pop16995_log" | LC_ALL=C sort -u) &&
+        [[ "$actual" == "$expected" ]]; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: $description"
-        echo "       Expected an allow and a record for $target in each of $success_cwd and $failure_cwd"
+        printf '       Expected an allow and these directories for %s:\n%s\n' "$target" "$expected"
         echo "       Guard output: $output"
         cat "$_pop16995_log"
     fi
 }
 
 # Success returns to the saved directory. Failure keeps the current one.
-assert_pop_write_cwds "write-confinement (#16962): a pop after a possible filesystem change keeps both working directories" \
+assert_write_cwds "write-confinement (#16962): a pop after a possible filesystem change keeps both working directories" \
     'mkdir -p src; pushd src; mkdir -p out; popd; mkdir -p artifacts' \
     "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src"
 assert_deny "write-confinement (#16962): a pop after a possible filesystem change still checks an escaping target" \
     "mkdir -p src; pushd src; mkdir -p out; popd; mkdir -p $WT_REPO_LINKED/x" "$WT_LINKED_DIR"
 # A current-directory-only CDPATH selects the operand itself.
-assert_allow "write-confinement (#16962): CDPATH=. after mkdir still resolves pushd to the operand" \
-    'CDPATH=.; mkdir -p src && pushd src && mkdir -p out' "$WT_LINKED_DIR"
+for search_path in . ./ ':./:././/:'; do
+    assert_write_cwds "write-confinement (#16995): CDPATH=$search_path resolves the build directory after mkdir" \
+        "CDPATH=$search_path; mkdir -p src && pushd src && mkdir -p out" "$WT_LINKED_DIR" out "$WT_LINKED_DIR/src"
+done
+assert_deny_reason_matches "write-confinement (#16995): a non-dot search entry still requires a directory probe" \
+    'CDPATH=./:search; mkdir -p src && pushd src && mkdir -p out' 'Unknown working directories' "$WT_LINKED_DIR"
+
+_nested_pushes=$'mkdir -p src/build\npushd src\npushd build'
+assert_write_cwds "write-confinement (#16995): the first nested pop restores each history separately" \
+    "$_nested_pushes"$'\npopd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/src" "$WT_LINKED_DIR"
+assert_write_cwds "write-confinement (#16995): two nested pops restore the worktree root" \
+    "$_nested_pushes"$'\npopd\npopd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
+assert_write_cwds "write-confinement (#16995): a later filesystem change retains each possible failed pop" \
+    "$_nested_pushes"$'\nmkdir -p out\npopd\npopd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts \
+    "$WT_LINKED_DIR" "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/build" "$WT_LINKED_DIR/src/build"
+assert_write_cwds "write-confinement (#16995): equivalent stacks from repeated dot pushes share the history budget" \
+    'mkdir -p src; pushd .; pushd .; pushd .; pushd .; popd; mkdir -p artifacts' \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): exceeding eight distinct histories makes the next pop uncertain" \
+    'mkdir -p src; pushd .; pushd .; pushd .; pushd .; pushd .; pushd .; pushd .; pushd .; popd; mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
 
 # Ordinary worktree commands from the review keep their allowed verdicts.
 assert_allow "write-confinement (#16962): a successful push and pop with an exit fallback allow a worktree write" \
@@ -3121,7 +3141,7 @@ assert_allow "write-confinement (#16995): done preserves the directory saved bef
     'pushd src; while false; do cd missing-sub-16995 2>/dev/null; done; popd; mkdir -p .' "$WT_LINKED_DIR"
 _pop16995_saved="$WT_LINKED_DIR/saved-16995"
 mkdir -p "$_pop16995_saved"
-assert_pop_write_cwds "write-confinement (#16995): removing the saved directory can leave popd in either directory" \
+assert_write_cwds "write-confinement (#16995): removing the saved directory can leave popd in either directory" \
     "pushd \"$WT_LINKED_DIR\"; if true; then rmdir saved-16995; fi; builtin popd; mkdir -p ." \
     "$_pop16995_saved" . "$_pop16995_saved" "\"$WT_LINKED_DIR\""
 assert_allow "write-confinement (#16995): an unproven push to dot retains the worktree cwd" \
@@ -6507,8 +6527,9 @@ assert_allow "write-confinement (#16962): failed-push handler then popd returns 
     "dirs -c; pushd ./src || pwd; popd; mkdir -p ." "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): unchecked pushd then popd round trip keeps the starting directory" \
     "git status --short; pushd ./src; popd; mkdir -p ." "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16962): a stack-only pop invalidates the histories used by the next pop" \
-    'dirs -c; pushd ./src || pwd; popd -n; popd; mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
+assert_write_cwds "write-confinement (#16962): a stack-only pop drops the saved entry in each history" \
+    'dirs -c; pushd ./src || pwd; popd -n; popd; mkdir -p artifacts' \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/./src"
 assert_allow "write-confinement (#16962): a stack-only pop in a subshell preserves the parent histories" \
     'dirs -c; pushd ./src || pwd; (popd -n); popd; mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): first-run build directory created then pushd allows a child write" \
