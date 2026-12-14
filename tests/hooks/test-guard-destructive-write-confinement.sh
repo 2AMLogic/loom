@@ -3009,6 +3009,21 @@ assert_allow "write-confinement (#16962): a failed pop keeps the worktree cwd in
     "command pushd -n \"$_P16962_MAIN/missing-16962\"; builtin popd || mkdir -p ." "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): a redirected pop keeps the incoming cwd on failure" \
     "command pushd -n \"$_P16962_MAIN/missing-16962\"; builtin popd >/dev/null || mkdir -p ." "$WT_LINKED_DIR"
+# A failed pop preserves both the incoming cwd and the saved entries.
+assert_allow "write-confinement (#16995): a failed pop keeps the incoming cwd at a semicolon" \
+    "command pushd -n \"$_P16962_MAIN/missing-16962\"; builtin popd; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a failed pop keeps the incoming cwd at a newline" \
+    "command pushd -n \"$_P16962_MAIN/missing-16962\"; builtin popd
+     mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a failed pop leaves the entry for a later stack-only pop" \
+    "pushd -n \"$WT_LINKED_DIR\"; pushd -n ./missing-16962; popd; popd -n; popd; mkdir -p ." "$_P16962_MAIN"
+assert_deny_reason_matches "write-confinement (#16995): an unproven pop retains both cwd outcomes at a semicolon" \
+    'pushd -n src; git status --short; builtin popd; mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): an unproven push to dot retains the worktree cwd" \
+    'git status --short; pushd .; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): redundant dot components retain the worktree cwd" \
+    'git status --short; pushd ././; mkdir -p .' "$WT_LINKED_DIR"
+
 assert_allow "write-confinement (#16962): an exiting pop fallback leaves only the successful cwd afterward" \
     'pushd src; builtin popd || exit 1; mkdir -p .' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16962): readonly OLDPWD can report failure after popd changed directories" \
