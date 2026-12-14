@@ -2063,8 +2063,11 @@ mod held_at_head {
     #[test]
     fn a_pending_ratification_handoff_checks_reviews_before_its_timed_retry() {
         use crate::champion_hold::ratification::HOLD_MARKER;
+        use crate::fleet_dispatch::table::{ClaimDecision, Mono, Policy, Table, CHAMPION_HELD};
+        use crate::fleet_dispatch::worker::release_inputs;
         use crate::step_dispatch::outcome_ledger::OutcomeLedger;
         use crate::step_dispatch::reeval_ladder::advance;
+        use crate::step_dispatch::tick::step_inputs;
 
         let key = format!("<!-- RATIFY-KEY: ee verdict=request-changes block=example-org/tool-repo#5 sha={HEAD} reviewer=ee-1 date=2026-12-03 -->");
         let hold = format!(
@@ -2107,6 +2110,46 @@ mod held_at_head {
         let claim = candidate.item.inputs.as_ref().unwrap();
         assert!(claim.hold_observation.unwrap().reviews.is_some());
         assert!(!claim.is_complete_for(candidate.step.as_str()));
+
+        // The captain still holds the cooldown of the run that placed the
+        // hold. The drawn candidate's claim lifts it; a claim without the
+        // review does not, and the same review is not granted twice.
+        // Offset past the captain's startup grace.
+        let at = |minute: u64| Mono(std::time::Duration::from_secs(120 + minute * 60));
+        let mut captain = Table::new(
+            "epoch",
+            Policy::default(),
+            Mono(std::time::Duration::ZERO),
+            Default::default(),
+        );
+        let ask = |captain: &mut Table, minute, inputs| {
+            captain
+                .claim_with_inputs(at(minute), "crew", "example/repo", 5, role.as_str(), inputs)
+                .0
+        };
+        let ClaimDecision::Granted { assignment_id, .. } = ask(&mut captain, 0, None) else {
+            panic!("the merge that places the hold");
+        };
+        assert!(
+            captain
+                .release_with_inputs(at(0), "crew", &assignment_id, CHAMPION_HELD, None)
+                .known
+        );
+        assert!(matches!(ask(&mut captain, 5, None), ClaimDecision::Refused { .. }));
+        let reviewed = step_inputs(candidate.step, &candidate.item).unwrap();
+        let ClaimDecision::Granted { assignment_id, .. } = ask(&mut captain, 5, Some(&reviewed))
+        else {
+            panic!("the new review lifts the pending handoff's cooldown");
+        };
+        let evaluated = release_inputs(Some(&reviewed), "noop", Some("held"), None);
+        assert!(evaluated.is_some(), "the kept hold names the review it evaluated");
+        assert!(
+            captain
+                .release_with_inputs(at(5), "crew", &assignment_id, CHAMPION_HELD, evaluated)
+                .known
+        );
+        assert!(matches!(ask(&mut captain, 6, Some(&reviewed)), ClaimDecision::Refused { .. }));
+
         let (next, rung) = advance(&body, role, now, Some(HEAD), candidate.item.hold_observation);
         assert!(draw(&next, now, newer.clone()).pool.is_empty());
         assert_eq!(draw(&next, rung.next, newer).pool.len(), 1);
@@ -2962,9 +3005,17 @@ mod step_inputs {
 
     #[test]
     fn the_sequencing_gate_needs_the_label_in_the_fingerprinted_row() {
+        use crate::fleet_dispatch::proto::RefusalReason;
+        use crate::fleet_dispatch::table::{ClaimDecision, Mono, Policy, Table, CI_WAIT_OUTCOME};
         use crate::fleet_dispatch::worker::release_inputs;
+        const RETRY: u64 = 300;
+        let role = StepRole::ChampionMerge.as_str();
+        // Offset past the captain's startup grace.
+        let at = |secs: u64| Mono(std::time::Duration::from_secs(120 + secs));
         let approved = [pr_row(7, &["loom:pr"], 2)];
         let classified = classify_rows(&approved, &IssueFacts::default());
+        // What the next crew sends once the label is gone again.
+        let mut unlabelled = None;
         for sequenced in [false, true] {
             let mut rows = approved.clone();
             if sequenced {
@@ -2990,11 +3041,53 @@ mod step_inputs {
             );
             let claim =
                 crate::step_dispatch::tick::step_inputs(Step::ChampionMerge, &items[0]).unwrap();
-            assert_eq!(
-                release_inputs(Some(&claim), "ci_wait", Some("requeued"), Some("sequenced_hold"))
-                    .is_some(),
-                sequenced
+            let release =
+                release_inputs(Some(&claim), "ci_wait", Some("requeued"), Some("sequenced_hold"));
+            assert_eq!(release.is_some(), sequenced);
+
+            // The guard reported a sequencing hold either way. Carry the
+            // release and the next crew's claim through the captain.
+            let mut captain = Table::new(
+                "epoch",
+                Policy::default(),
+                Mono(std::time::Duration::ZERO),
+                Default::default(),
             );
+            let mut ask = |secs, inputs| {
+                captain
+                    .claim_with_inputs(at(secs), "crew", "example/repo", 7, role, inputs)
+                    .0
+            };
+            let ClaimDecision::Granted { assignment_id, .. } = ask(0, Some(&claim)) else {
+                panic!("the merge attempt");
+            };
+            assert!(
+                captain
+                    .release_with_inputs(at(0), "crew", &assignment_id, CI_WAIT_OUTCOME, release)
+                    .known
+            );
+            let mut ask = |secs, inputs| {
+                captain
+                    .claim_with_inputs(at(secs), "crew", "example/repo", 7, role, inputs)
+                    .0
+            };
+            let refusal = |decision: ClaimDecision| match decision {
+                ClaimDecision::Refused { reason, .. } => reason,
+                ClaimDecision::Granted { .. } => panic!("expected a refusal"),
+            };
+            if sequenced {
+                // The label was in the claim: while it stays the inputs are
+                // equal past the flat retry, and removing it is a change.
+                assert_eq!(refusal(ask(RETRY, Some(&claim))), RefusalReason::Unchanged);
+                let eligible = unlabelled.as_ref().unwrap();
+                assert!(matches!(ask(RETRY + 1, Some(eligible)), ClaimDecision::Granted { .. }));
+            } else {
+                // The label came and went after the claim. The identical
+                // inputs wait out the flat retry and are then granted.
+                assert_eq!(refusal(ask(RETRY - 1, Some(&claim))), RefusalReason::Held);
+                assert!(matches!(ask(RETRY, Some(&claim)), ClaimDecision::Granted { .. }));
+                unlabelled = Some(claim);
+            }
         }
     }
 

@@ -14,5 +14,5 @@ Auto-merge safe `loom:pr` PRs. Promotion candidates carry `loom:curated`, `loom:
 - **Promote**: Claim `loom:evaluating` (remove on exit). Check `origin/main`. Clear: `+loom:issue -loom:evaluating` (`promoted`). Vague/bloated: `-loom:curated +loom:triage` (`revise`). Dependency: `loom-daemon park-record apply --issue <N> --blocked-by <M>` (`blocked`). Human choice: `+loom:operator` (`operator`). False premise: comment evidence and close `--reason "not planned"` (`closed`).
 - PR/issue: `loom-daemon lease pr release <N> --role champion --step <champion_merge|champion_promote> --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}" --outcome <outcome>[ --reason <gate>]` before `CHAMPION-STEP`.
 - Friction: `loom-daemon report-friction record --category <cat> --summary "..." 2>/dev/null || true`.
-- **PR/issue/non-item**: End reply in plain text (never Bash):
+- **PR/issue/non-item**: End reply in plain text (never Bash, `#14841`):
   `CHAMPION-STEP mode=<pr|issue|non-item> item=<N|-> outcome=<merged|held|rejected|skipped|requeued|head-moved|triaged|triage-blocked|triage-operator|promoted|revise|blocked|operator|closed|not-eligible|failed|done|idle>[ head=<40-hex-SHA>][ reason=<ci_pending|facts_unread|janitor_rc3|verdict_rc11|mergeable_unknown|pin_missing|guard_refused|broker_unavailable|sequenced_hold|merge_rcN>]`
