@@ -147,7 +147,7 @@ mkdir -p "$INSTALL/defaults/.claude/commands/loom"
 printf '# prompt\n' > "$INSTALL/defaults/.claude/commands/loom/judge.md"
 rc=0; out="$(bash "$victim" 2>&1)" || rc=$?
 check 1 "$rc" "a partially present defaults/ tree still fails"
-contains "$(plain "$out")" "FAIL: missing" "names the first missing fixture"
+contains "$(plain "$out")" "FAIL: missing $INSTALL/defaults/.claude/commands/loom/curator.md" "names the first missing fixture"
 rm -rf "$INSTALL/defaults"
 
 # T9: ...and an installing repo's own, unrelated defaults/ directory must not
@@ -158,6 +158,18 @@ rc=0; out="$(bash "$victim" 2>&1)" || rc=$?
 check 0 "$rc" "ignores an installing repo's own defaults/ directory"
 contains "$out" "SKIP: source-tree-only test" "still skips beside a foreign defaults/"
 rm -rf "$INSTALL/defaults"
+
+# T10: each of these sources can be the only evidence of a partial checkout.
+for fixture in agents/loom-judge.md agents/loom-doctor.md \
+    commands/loom/sweep-wave-lifecycle.md commands/loom/judge-reference.md; do
+  path="$INSTALL/defaults/.claude/$fixture"
+  mkdir -p "$(dirname "$path")"
+  touch "$path"
+  rc=0; out="$(bash "$victim" 2>&1)" || rc=$?
+  check 1 "$rc" "$fixture alone triggers the missing-fixture check"
+  contains "$(plain "$out")" "FAIL: missing $INSTALL/defaults/.claude/commands/loom/judge.md" "$fixture alone reports the missing Judge prompt"
+  rm -f "$path"
+done
 
 echo ""
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed, $TESTS_FAILED failed"
