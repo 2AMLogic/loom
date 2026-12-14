@@ -2873,6 +2873,38 @@ assert_allow "write-confinement (#16962): a rejected command option leaves a dyn
 assert_allow "write-confinement (#16962): nested wrappers preserve the resolved pushd operand" \
     "command '-p' builtin -- p\"\"ushd \"$WT_LINKED_DIR/src\" && mkdir -p artifacts" "$WT_REPO_LINKED"
 
+# A failure handler runs where Bash left the directory stack. Its command
+# redirections open before the builtin, and a normal chdir error keeps cwd.
+assert_allow "write-confinement (#16995): failed wrapped push builds its fallback in the worktree" \
+    "builtin pushd \"$WT_REPO_LINKED/missing-16995\" || mkdir -p fallback" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a failed input redirect leaves pop in the worktree" \
+    "pushd \"$WT_LINKED_DIR/src\"; command popd < missing-input || mkdir -p fallback" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): failed push preserves the saved top for the handler" \
+    "pushd \"$WT_REPO_LINKED\"; builtin pushd missing-16995 || { popd; mkdir -p fallback; }" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16995): readonly PWD leaves the failure directory uncertain" \
+    'readonly PWD; builtin pushd src || mkdir -p fallback' "$WT_LINKED_DIR"
+
+assert_allow "write-confinement (#16995): pushd accepts a quoted scalar with a proven directory" \
+    "build_dir=\"$WT_LINKED_DIR/src\"; pushd \"\$build_dir\" && mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): a bare scalar with a proven single field supplies a directory" \
+    "build_dir=\"$WT_LINKED_DIR/src\"; pushd \$build_dir && mkdir -p artifacts" "$WT_REPO_LINKED"
+mkdir -p "$WT_LINKED_DIR/build dir"
+assert_allow "write-confinement (#16995): wrapped pushd accepts a braced scalar path with spaces" \
+    "build_dir=\"$WT_LINKED_DIR\"; builtin pushd \"\${build_dir}/build dir\" && mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16995): a scalar rewritten by read no longer proves a directory" \
+    'build_dir=src; read -r build_dir; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a proven scalar option is interpreted as an option" \
+    "opt=-n; builtin pushd \"\$opt\" \"$WT_REPO_LINKED\" && mkdir -p artifacts" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16995): pushd with an unresolved scalar keeps cwd unknown" \
+    'pushd "$unknown_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
+
+assert_allow "write-confinement (#16995): no-argument pushd swaps back to the recorded worktree root" \
+    'pushd src && pushd && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): popd after a swap returns to the other directory" \
+    "pushd \"$WT_LINKED_DIR/src\" && builtin pushd && popd && mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_deny "write-confinement (#16995): swapping an uncertain stack leaves cwd unknown" \
+    'pushd -n src; pushd && mkdir -p artifacts' "$WT_LINKED_DIR"
+
 # Plain cd still uses the base scanner in common build sequences.
 assert_allow "write-confinement (#16995): cd with a grouped failure handler allows an in-worktree build" \
     "cd \"$WT_LINKED_DIR/src\" || { echo missing >&2; exit 1; }
