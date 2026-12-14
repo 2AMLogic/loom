@@ -914,6 +914,8 @@ pub struct SweepRegistry {
     /// its spawn request: `champion.run`'s `auth_before`. In memory only;
     /// pruned to the registry's entries on every insert.
     step_hold_auth: HashMap<SweepId, String>,
+    /// Claim-time release evidence until the hold's outcome is settled.
+    step_hold_observations: HashMap<SweepId, crate::step_dispatch::reeval_ladder::HoldObservation>,
     /// #16802: each live step's Builder escalation, keyed by sweep id, from
     /// its launch: the step's `loom.sweep` close says it was escalated. In
     /// memory only; pruned to the registry's entries on every insert.
@@ -1143,6 +1145,7 @@ impl SweepRegistry {
             missing_command_warned: HashSet::new(),
             step_points: HashMap::new(),
             step_hold_auth: HashMap::new(),
+            step_hold_observations: HashMap::new(),
             step_escalations: HashMap::new(),
             builder_pr_recoveries: HashMap::new(),
         };

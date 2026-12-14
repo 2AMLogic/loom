@@ -138,6 +138,17 @@ pub enum JournalEntry {
         /// The reviewed head SHA.
         head_sha: String,
     },
+    /// Identity returned by the forge after posting a Doctor's no-fix proof.
+    /// No comment text or other author's activity is recorded here.
+    DoctorProof {
+        repo: String,
+        pr: u64,
+        head: String,
+        id: u64,
+        updated_at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_digest: Option<String>,
+    },
     /// A PR lease release a daemon subcommand made (`lease pr release`,
     /// #14639): the typed outcome Champion's release records on its marker.
     /// Written only after the release's own PATCH landed and never for a
@@ -267,10 +278,12 @@ fn step_file_name(root: &Path, sweep_id: &str) -> String {
     format!("step-{workspace}-{name}.jsonl")
 }
 
-/// Give a step's launch its journal ([`step_path`]). A no-op without an
-/// OTLP exporter, like [`attach`].
+/// Give a step its journal. Doctor also needs its posted evidence receipt
+/// for a no-fix release when telemetry export is off.
 pub fn attach_step(command: &mut Command, root: &Path, sweep_id: &str) {
-    if super::ops::global_ops_sink().is_some()
+    use crate::step_role::StepRole;
+    let doctor = matches!(StepRole::parse_sweep_id(sweep_id), Some((StepRole::Doctor, _)));
+    if (doctor || super::ops::global_ops_sink().is_some())
         && crate::forge_etag_store::private_dir(&journal_dir(), true)
     {
         command.env(PICK_JOURNAL_ENV, step_path(root, sweep_id));
@@ -772,6 +785,42 @@ pub fn record_marker(number: u64, is_pr: bool, body: &str) {
             head_sha: head_sha.clone(),
         });
     }
+}
+
+/// Use the authenticated POST response. A transport without the comment's
+/// identity or a writer outside the trusted listing leaves the retry timed.
+pub(crate) fn record_doctor_proof(repo: &str, pr: u64, posted: &Value, root: &Path) {
+    let (Some(id), Some(updated_at), Some(body)) =
+        (posted["id"].as_u64(), posted["updated_at"].as_str(), posted["body"].as_str())
+    else {
+        return;
+    };
+    let Some(head) = body.lines().next().and_then(|line| {
+        line.strip_prefix("<!-- loom:doctor-no-fix head=")?
+            .strip_suffix(" -->")
+    }) else {
+        return;
+    };
+    if journal_path().is_none() || head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return;
+    }
+    if updated_at.is_empty()
+        || !crate::comment_trust::TrustPolicy::for_root(root).trusts_json(posted)
+    {
+        return;
+    }
+    if crate::step_dispatch::input_fingerprint::is_bookkeeping_comment(body) {
+        return;
+    }
+    append(&JournalEntry::DoctorProof {
+        repo: repo.to_string(),
+        pr,
+        head: head.to_string(),
+        id,
+        updated_at: updated_at.to_string(),
+        body_digest: Some(crate::short_hash::short_sha16(body)),
+    });
 }
 
 /// Journal a Judge approval refused by the exact-head CI gate (#13274):

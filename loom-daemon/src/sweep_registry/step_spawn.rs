@@ -163,6 +163,8 @@ pub struct StepSpawnRequest {
     /// (#13029): read at the step's end for `champion.run`'s `auth_before`.
     /// `None` for a legacy hold or an item with no hold.
     pub hold_auth: Option<String>,
+    /// The release that made this Champion hold drawable, for the next rung.
+    pub hold_observation: Option<crate::step_dispatch::reeval_ladder::HoldObservation>,
     /// The step's kind and what the draw saw of its PR (#16722): sent with
     /// the captain claim, kept on the grant, and sent again with a
     /// no-progress release. `None` for a step not compared by input or one
@@ -187,6 +189,7 @@ impl StepSpawnRequest {
             draw: None,
             story_points: None,
             hold_auth: None,
+            hold_observation: None,
             inputs: None,
             exclude_runtimes: Vec::new(),
         }
@@ -1006,6 +1009,13 @@ impl SweepRegistry {
             self.step_points.retain(|id, _| entries.contains_key(id));
             self.step_points.insert(sweep_id.clone(), points);
         }
+        if let Some(observation) = request.hold_observation {
+            let entries = &self.entries;
+            self.step_hold_observations
+                .retain(|id, _| entries.contains_key(id));
+            self.step_hold_observations
+                .insert(sweep_id.clone(), observation);
+        }
         if let Some(auth) = &request.hold_auth {
             let entries = &self.entries;
             self.step_hold_auth.retain(|id, _| entries.contains_key(id));
@@ -1066,6 +1076,9 @@ impl SweepRegistry {
             launch.escalation.as_ref(),
         );
         if let Some(grant) = assignment {
+            if self.step_ledger.clear_captain(item, role) {
+                self.persist_step_ledger();
+            }
             crate::fleet_dispatch::worker::note_spawned(
                 &self.config.workspace_root,
                 &sweep_id,

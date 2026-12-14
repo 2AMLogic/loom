@@ -691,6 +691,14 @@ pub fn cli_entrypoint(args: CommentArgs) -> anyhow::Result<()> {
     // parse miss just echoes the raw response.
     match serde_json::from_str::<serde_json::Value>(response.trim()) {
         Ok(value) => {
+            if args.is_pr {
+                crate::observability::pick_journal::record_doctor_proof(
+                    &nwo,
+                    number,
+                    &value,
+                    Path::new("."),
+                );
+            }
             if let Some(url) = value["html_url"].as_str() {
                 println!("{url}");
             } else {

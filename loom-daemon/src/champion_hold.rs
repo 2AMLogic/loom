@@ -200,6 +200,115 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
     Some((head, crate::merge_pr::hold_state::recorded_auth(body)))
 }
 
+/// Champion starts a notice with a marker or ends it with its signature.
+/// The forge may append a dashboard link after that signature.
+pub(crate) fn is_champion_output(comment: &str) -> bool {
+    let mut lines = comment.lines().filter(|line| !line.trim().is_empty());
+    let first = lines.clone().next().unwrap_or_default();
+    if first
+        .strip_prefix("<!-- champion:")
+        .and_then(|s| s.strip_suffix(" -->"))
+        .is_some_and(|marker| !marker.is_empty() && !marker.contains("-->"))
+    {
+        return true;
+    }
+    const SIGNATURE: &str = "*Automated by Champion role*";
+    match lines.next_back() {
+        Some(crate::forge_comment::FOOTER_MARKER) => {
+            lines
+                .next_back()
+                .is_some_and(|link| link.starts_with("[loom dashboard](") && link.ends_with(')'))
+                && lines.next_back() == Some(SIGNATURE)
+        }
+        last => last == Some(SIGNATURE),
+    }
+}
+
+/// Whether the latest ratification notice is a hold whose Doctor handoff is
+/// still pending (`champion:ratification-doctor-pending`). Champion retries
+/// that handoff at the same head; a label write that fails again leaves the
+/// notice, the labels and every other input unchanged, so the retry is paced
+/// by time and never by an input comparison (#16722).
+pub(crate) fn ratification_handoff_pending<C: AsRef<str>>(trusted: &[C]) -> bool {
+    matches!(
+        ratification::latest_episode(trusted.iter().map(AsRef::as_ref)),
+        Some((
+            ratification::Episode::Held {
+                retry_pending: true,
+                ..
+            },
+            _
+        ))
+    )
+}
+
+/// Whether `body` opens with a ratification key marker. Those are weighed by
+/// [`ratification_reviews`], edits included.
+pub(crate) fn is_key_marker(body: &str) -> bool {
+    let first = body.lines().next().unwrap_or_default();
+    (first.starts_with("<!-- RATIFY-KEY:") || first.starts_with("<!-- ratify:key="))
+        && !crate::role_runner::ratification_lane::scan_markers(first).is_empty()
+}
+
+/// Whether a trusted input written before the hold recorded at `hold_at` was
+/// edited at or after it. The forge keeps a comment's place in creation
+/// order when it is edited, so the reverse scan in [`hold_inputs`] never
+/// reaches it; its `updated_at` does. An edit in the hold's own second is
+/// ambiguous and counts: the draw then offers the PR to the captain, which
+/// compares the comment body as well as its id and edit time.
+fn edited_since(records: &[serde_json::Value], hold_at: DateTime<Utc>) -> bool {
+    records.iter().any(|record| {
+        let Some(body) = record["body"].as_str() else {
+            return false;
+        };
+        let updated = ["updated_at", "updatedAt"]
+            .iter()
+            .find_map(|k| record.get(*k)?.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+        updated.is_some_and(|at| at >= hold_at)
+            && !is_champion_output(body)
+            && !crate::step_dispatch::input_fingerprint::is_bookkeeping_comment(body)
+            && !is_key_marker(body)
+    })
+}
+
+/// The newest machine-written hold record's creation time and whether a
+/// trusted person or reviewer spoke after it, in a new comment or in an edit
+/// to an older one ([`edited_since`]). One reverse scan keeps both
+/// observations tied to the same record. Doctor's handback uses its own
+/// release rule in [`unreleased_hold`].
+pub(crate) fn hold_inputs(records: &[serde_json::Value]) -> (Option<DateTime<Utc>>, bool) {
+    let mut newer_input = false;
+    let mut newer_key = false;
+    for (index, record) in records.iter().enumerate().rev() {
+        let Some(body) = record["body"].as_str() else {
+            continue;
+        };
+        if is_champion_output(body) {
+            if crate::merge_pr::hold_state::recorded_head(body).is_some() {
+                // An existing ratification episode evaluates scoped key markers
+                // in ratification_reviews (including edits and operator releases).
+                // A key for another PR must not bypass that decision as prose.
+                let new_key_input = newer_key
+                    && ratification::latest_episode(
+                        records.iter().filter_map(|r| r["body"].as_str()),
+                    )
+                    .is_none();
+                let hold_at = crate::comment_trust::records::created_at(record);
+                let edited = hold_at.is_some_and(|at| edited_since(&records[..index], at));
+                return (hold_at, newer_input || new_key_input || edited);
+            }
+        } else if !crate::step_dispatch::input_fingerprint::is_bookkeeping_comment(body) {
+            if is_key_marker(body) {
+                newer_key = true;
+            } else {
+                newer_input = true;
+            }
+        }
+    }
+    (None, false)
+}
+
 /// Whether the dispatcher should redraw a standing hold even at its recorded head.
 #[derive(PartialEq, Eq)]
 pub(crate) enum ProtectedHold {
@@ -257,42 +366,52 @@ pub(crate) fn protected_hold<C: AsRef<str>>(trusted: &[C], kind: HoldKind) -> Pr
     ProtectedHold::Assess
 }
 
-/// Champion may skip a held head while its ratification notice still covers
-/// the effective reviews. Doctor's repair intent only needs the recorded hold.
-pub(crate) fn hold_at_reviewed_head(
+/// The scoped key pair and whether the standing notice still covers it.
+pub(crate) struct RatificationReviews {
+    pub stamp: String,
+    pub changed: bool,
+}
+
+/// A pending Doctor handoff needs a timed retry, but its notice still records
+/// which keys Champion evaluated. Compare those keys on every held draw.
+pub(crate) fn ratification_reviews(
     bodies: &[String],
     records: &[serde_json::Value],
     nwo: &str,
     pr: u32,
-) -> Option<(String, Option<String>)> {
+    recorded_head: &str,
+) -> Option<RatificationReviews> {
     use ratification::Episode;
-    let record = unreleased_hold(bodies)?;
-    let Some((episode, notice)) = ratification::latest_episode(bodies.iter().map(String::as_str))
-    else {
-        return Some(record);
+    let (episode, notice) = ratification::latest_episode(bodies.iter().map(String::as_str))?;
+    let head = match &episode {
+        Episode::Held { head, .. } | Episode::KeysReleased { head } => head.as_deref(),
+        _ => return None,
     };
-    let current_keys = || ratification::trusted_key_status(nwo, u64::from(pr), &record.0, records);
-    let current = match episode {
-        Episode::Held {
-            head,
-            retry_pending,
-        } => {
-            !retry_pending
-                && head.as_ref() == Some(&record.0)
-                && ratification::notice_covers_reviews(
-                    notice,
-                    &ratification::review_stamp(current_keys().as_ref()),
-                )
-        }
-        Episode::KeysReleased { head } => {
-            head.as_ref() == Some(&record.0)
-                && current_keys().is_some_and(|keys| {
-                    crate::role_runner::ratification_gate::evaluate_gate(&keys).passes()
-                })
-        }
-        _ => true,
-    };
-    current.then_some(record)
+    let keys = ratification::trusted_key_status(nwo, u64::from(pr), recorded_head, records);
+    // A failed status read cannot lift an active handoff timer.
+    if keys.is_none()
+        && matches!(
+            episode,
+            Episode::Held {
+                retry_pending: true,
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    let stamp = ratification::review_stamp(keys.as_ref());
+    let covered = head == Some(recorded_head)
+        && match episode {
+            Episode::Held { .. } => ratification::notice_covers_reviews(notice, &stamp),
+            _ => keys.is_some_and(|keys| {
+                crate::role_runner::ratification_gate::evaluate_gate(&keys).passes()
+            }),
+        };
+    Some(RatificationReviews {
+        stamp,
+        changed: !covered,
+    })
 }
 
 /// A short digest of the effective `champion.standingAuthorizations` for the
@@ -1055,6 +1174,163 @@ mod tests {
             unreleased_hold_head(&[hold.as_str(), "clear the hold", fresh.as_str()]),
             Some("def5678".into())
         );
+    }
+
+    /// #16722: a trusted comment after the record that is neither the
+    /// dispatch's own bookkeeping nor Champion's own output is a new input
+    /// for the draw's re-read. `unreleased_hold_head`, the Doctor handback's
+    /// rule, is left as it was: chatter does not release a hold.
+    #[test]
+    fn a_newer_trusted_comment_is_a_new_hold_input() {
+        let newer_hold_input = |bodies: &[&str]| {
+            let records: Vec<_> = bodies
+                .iter()
+                .map(|body| serde_json::json!({"body": body}))
+                .collect();
+            hold_inputs(&records).1
+        };
+        let hold = hold_note("abc1234");
+        let empty: [&str; 0] = [];
+        assert!(!newer_hold_input(&empty));
+        assert!(
+            !newer_hold_input(&["just prose"]),
+            "no record: the head-only rule draws it anyway"
+        );
+        assert!(!newer_hold_input(&[hold.as_str()]));
+        assert!(newer_hold_input(&[hold.as_str(), "do not clear the hold yet"]));
+        assert!(newer_hold_input(&[
+            hold.as_str(),
+            "<!-- loom:verdict-sha sha=abc1234 verdict=approved -->\n**Approved**",
+        ]));
+        // The dispatch's own bookkeeping changes on every run and is no input.
+        for bookkeeping in [
+            "<!-- loom:pr-lease role=champion host=h sweep=s -->",
+            "<!-- loom:pr-lease-released role=curator host=h -->",
+            "<!-- loom:claim-activity sweep=s -->",
+            "<!-- loom:lease host=h sweep=s -->",
+        ] {
+            assert!(!newer_hold_input(&[hold.as_str(), bookkeeping]), "{bookkeeping}");
+        }
+        // Nor is Champion's own output: it must not release its own hold.
+        for own in [
+            "<!-- champion:capped-hold-recommendation -->\nHeld for 7 days",
+            "Held-PR health: nothing changed.\n\n---\n*Automated by Champion role*",
+        ] {
+            assert!(is_champion_output(own), "{own}");
+            assert!(!newer_hold_input(&[hold.as_str(), own]), "{own}");
+        }
+        for human in [
+            "Please investigate the champion:merge-risk-hold decision after my review.",
+            "I mean `<!-- champion:merge-risk-hold -->`.",
+            "The `<!-- champion:hold-state head=abc1234 -->` marker needs a second look.",
+            "> <!-- champion:merge-risk-hold -->",
+            "The text says *Automated by Champion role*.",
+        ] {
+            assert!(newer_hold_input(&[hold.as_str(), human]), "{human}");
+        }
+        assert!(is_champion_output("Still held.\n\n*Automated by Champion role*\n\n[loom dashboard](https://example.org/pr/1)\n<!-- loom:dashboard-link -->"));
+        // A re-record moves the record past what came before it.
+        assert!(!newer_hold_input(&[
+            hold.as_str(),
+            "please look",
+            hold_note("abc1234").as_str(),
+        ]));
+        // The Doctor handback's rule is unchanged.
+        assert_eq!(unreleased_hold_head(&[hold.as_str(), "please look"]), Some("abc1234".into()));
+    }
+
+    /// #16722: the draw compares trusted reviews with the newest record
+    /// comment's own `created_at`.
+    #[test]
+    fn the_record_time_comes_from_the_newest_hold_notice() {
+        let hold_recorded_at = |records: &[serde_json::Value]| hold_inputs(records).0;
+        let record =
+            |body: &str, at: &str| serde_json::json!({"id": 1, "body": body, "created_at": at});
+        let none: [serde_json::Value; 0] = [];
+        assert_eq!(hold_recorded_at(&none), None);
+        assert_eq!(hold_recorded_at(&[record("prose", "2026-12-03T09:00:00Z")]), None);
+        let hold = hold_note("abc1234");
+        let fresh = hold_note("def5678");
+        assert_eq!(
+            hold_recorded_at(&[
+                record(&hold, "2026-12-03T09:00:00Z"),
+                record("please look", "2026-12-03T09:05:00Z"),
+            ]),
+            Some("2026-12-03T09:00:00Z".parse().unwrap())
+        );
+        assert_eq!(
+            hold_recorded_at(&[
+                record(&hold, "2026-12-03T09:00:00Z"),
+                record(&fresh, "2026-12-03T10:00:00Z"),
+            ]),
+            Some("2026-12-03T10:00:00Z".parse().unwrap())
+        );
+        // A record comment that carries no timestamp names none.
+        assert_eq!(hold_recorded_at(&[serde_json::json!({"id": 1, "body": hold})]), None);
+    }
+
+    /// #16722: the forge keeps an edited comment in its place in creation
+    /// order, so an input older than the record that is edited after it is
+    /// found by its edit time, never by the reverse scan.
+    #[test]
+    fn an_edit_after_the_record_to_an_older_trusted_comment_is_a_new_hold_input() {
+        const BEFORE: &str = "2026-12-03T09:00:00Z";
+        const HOLD: &str = "2026-12-03T10:00:00Z";
+        const AFTER: &str = "2026-12-03T10:30:00Z";
+        let record = |id: u64, body: &str, created: &str, updated: &str| serde_json::json!({"id": id, "body": body, "created_at": created, "updated_at": updated});
+        let hold = hold_note("abc1234");
+        let newer = |body: &str, updated: &str| {
+            hold_inputs(&[
+                record(1, body, BEFORE, updated),
+                record(2, &hold, HOLD, HOLD),
+            ])
+            .1
+        };
+        let finding = "Finding: the retry never backs off.";
+        assert!(!newer(finding, BEFORE), "never edited");
+        assert!(!newer(finding, "2026-12-03T09:30:00Z"), "edited before the record");
+        assert!(newer(finding, AFTER), "edited after the record");
+        assert!(newer(finding, HOLD), "an edit in the record's own second is ambiguous");
+        assert!(!newer(finding, "unreadable"), "no edit time is no observation");
+        // A renewed lease and Champion's own earlier notice are no inputs.
+        assert!(!newer("<!-- loom:pr-lease role=judge host=h sweep=s -->", AFTER));
+        assert!(!newer("<!-- champion:capped-hold-recommendation -->\nHeld for 7 days", AFTER));
+        // The record itself, edited in place, does not release itself.
+        assert!(!hold_inputs(&[record(2, &hold, HOLD, AFTER)]).1);
+        // A record written after the edit covers it.
+        assert!(
+            !hold_inputs(&[
+                record(1, finding, BEFORE, AFTER),
+                record(2, &hold, HOLD, HOLD),
+                record(3, &hold, "2026-12-03T11:00:00Z", "2026-12-03T11:00:00Z"),
+            ])
+            .1
+        );
+    }
+
+    /// #16722: a ratification hold whose Doctor handoff is still pending is
+    /// told apart from one that merely stands.
+    #[test]
+    fn a_pending_ratification_handoff_is_read_from_the_latest_notice() {
+        use ratification::{HOLD_MARKER, RELEASED_MARKER};
+        let hold = format!("{HOLD_MARKER}\n<!-- champion:hold-state head=abc1234 -->");
+        let pending = format!("{hold}\n<!-- champion:ratification-doctor-pending -->");
+        let routed = format!(
+            "{RELEASED_MARKER}\n<!-- champion:hold-state head=abc1234 -->\n\
+             <!-- champion:ratification-doctor head=abc1234 -->"
+        );
+        let none: [&str; 0] = [];
+        assert!(!ratification_handoff_pending(&none));
+        assert!(!ratification_handoff_pending(&[hold.as_str()]));
+        assert!(ratification_handoff_pending(&[hold.as_str(), pending.as_str()]));
+        // A person quoting the marker in prose records nothing.
+        assert!(!ratification_handoff_pending(&[
+            hold.as_str(),
+            "Why does it say `<!-- champion:ratification-doctor-pending -->`?",
+        ]));
+        // Once the handoff lands, or a plain hold replaces the notice, it is over.
+        assert!(!ratification_handoff_pending(&[pending.as_str(), routed.as_str()]));
+        assert!(!ratification_handoff_pending(&[pending.as_str(), hold.as_str()]));
     }
 
     #[test]

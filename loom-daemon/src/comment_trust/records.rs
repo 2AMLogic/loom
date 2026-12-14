@@ -247,6 +247,10 @@ pub(crate) fn fetch_comment_listing_with(
     crate::forge_retry::bounded_option(&mut read, sleep)
 }
 
+pub(crate) mod pages;
+pub(crate) mod reviews;
+pub use reviews::fetch_review_listing;
+
 /// The REST issue object for `number` of `repo` (a PR is an issue here), the
 /// one shape that carries the body's author (`user`, `author_association`).
 #[must_use]
