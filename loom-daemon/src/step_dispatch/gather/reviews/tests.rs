@@ -1,0 +1,209 @@
+use super::*;
+use crate::comment_trust::records::reviews::fetch_page;
+use crate::env_test_support::EnvGuard;
+use crate::gh_invocation::test_support::stub;
+use crate::step_dispatch::gather::{tests::row, MAX_INPUT_READS};
+use serde_json::{json, Value};
+
+fn review(id: u64) -> Value {
+    json!({"id": id, "state": "APPROVED", "body": "Reviewed",
+        "submitted_at": "2026-12-03T12:05:00Z", "last_edited_at": null,
+        "author": {"login": "reviewer", "__typename": "User"}, "authorAssociation": "MEMBER"})
+}
+
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn six_prs_with_101_reviews_charge_every_routed_request_to_the_same_budget() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let gh = stub(
+        root,
+        "gh",
+        r#"case "$*" in
+    *endCursor=second*) echo second >> requests; cat second ;;
+    *) echo first >> requests; cat first ;;
+esac"#,
+    );
+    let _env = EnvGuard::set("LOOM_GH_BIN", gh).and_set("LOOM_FORGE_TYPE", Some("github".as_ref()));
+    let reviews: Vec<_> = (1..=101).map(review).collect();
+    let response = |nodes: &[Value], cursor: Option<&str>| {
+        json!({"data": {"repository": {"pullRequest": {"reviews": {
+            "nodes": nodes, "pageInfo": {"endCursor": cursor, "hasNextPage": cursor.is_some()}
+        }}}}})
+        .to_string()
+    };
+    fs::write(root.join("first"), response(&reviews[..100], Some("second"))).unwrap();
+    fs::write(root.join("second"), response(&reviews[100..], None)).unwrap();
+    let fingerprint = ReviewInputs::from_records(&reviews).unwrap().fingerprint;
+    let policy = TrustPolicy::default();
+    let tick = |budget: usize| {
+        let budget = Cell::new(budget);
+        let mut complete = Vec::new();
+        for pr in 1..=6 {
+            let observed =
+                reviews_for_row(root, "o/r", &row(pr, &[], "", true), &budget, &policy, |cursor| {
+                    fetch_page("o/r", pr, root, cursor)
+                });
+            if let Some(observed) = observed {
+                assert_eq!(observed.fingerprint, fingerprint);
+                complete.push(pr);
+            }
+        }
+        complete
+    };
+    let calls = || fs::read_to_string(root.join("requests")).unwrap();
+    assert_eq!(tick(MAX_INPUT_READS), [1, 2, 3]);
+    assert_eq!(calls().lines().count(), 6);
+    // Another input used the first slot. PR 6's first page cannot be published.
+    assert_eq!(tick(MAX_INPUT_READS - 1), [1, 2, 3, 4, 5]);
+    assert_eq!(calls().lines().count(), 11);
+    assert_eq!(tick(MAX_INPUT_READS), [1, 2, 3, 4, 5, 6]);
+    let calls = calls();
+    assert_eq!(calls.lines().count(), 12);
+    assert_eq!(calls.lines().last(), Some("second"));
+    assert_eq!(tick(0), [1, 2, 3, 4, 5, 6], "warm reads are free");
+}
+
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn gitea_resumes_at_its_own_endpoint_and_discards_a_failed_prefix() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let gh = stub(root, "gh", "echo '[]' > gh-used; echo '[]'");
+    let _env = EnvGuard::set("LOOM_FORGE_TYPE", "gitea")
+        .and_set("GITEA_URL", Some(base.as_ref()))
+        .and_set("GITEA_TOKEN", Some("synthetic-token".as_ref()))
+        .and_set("GITEA_USERNAME", None)
+        .and_set("LOOM_GH_BIN", Some(gh.as_ref()));
+
+    let native = |id, dismissed| {
+        json!({"id":id, "state":"APPROVED", "body":"Reviewed",
+        "submitted_at":"2026-12-03T12:05:00Z", "dismissed":dismissed,
+        "user":{"login":"maintainer"}})
+    };
+    let first = native(17, false);
+    let second = native(18, true);
+    let replies = [
+        (1, 200, json!([native(1, false)])),
+        (2, 503, json!({"message": "temporarily unavailable"})),
+        (1, 200, json!([first.clone()])),
+        (2, 200, json!([second.clone()])),
+        (3, 200, json!([])),
+    ];
+    let server = std::thread::spawn(move || {
+        for (page, status, rows) in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(&stream).read_line(&mut request).unwrap();
+            assert_eq!(
+                request,
+                format!("GET /api/v1/repos/o/r/pulls/9/reviews?limit=50&page={page} HTTP/1.1\r\n")
+            );
+            let body = rows.to_string();
+            write!(stream, "HTTP/1.1 {status} Response\r\nX-Total-Count: 2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    // Native Gitea reviews identify a user without GitHub's authorAssociation.
+    let policy = TrustPolicy::new(
+        crate::forge_identity::FleetLogins::default(),
+        None,
+        vec!["maintainer".into()],
+    );
+    let tick = |slots| {
+        reviews_for_row(root, "o/r", &row(9, &[], "", true), &Cell::new(slots), &policy, |cursor| {
+            fetch_page("o/r", 9, root, cursor)
+        })
+    };
+    assert!(tick(1).is_none());
+    assert!(tick(1).is_none(), "HTTP failure leaves the listing unavailable");
+    assert!(tick(2).is_none(), "short pages can reflect a server-side limit");
+    let listing = tick(1).unwrap();
+    let mut dismissed = second;
+    dismissed["state"] = json!("DISMISSED");
+    assert_eq!(
+        listing.fingerprint,
+        ReviewInputs::from_records(&[first, dismissed])
+            .unwrap()
+            .fingerprint
+    );
+    assert!(listing.dismissed);
+    assert_eq!(tick(0).unwrap().fingerprint, listing.fingerprint);
+    server.join().unwrap();
+    assert!(!root.join("gh-used").exists());
+}
+
+#[test]
+fn invalid_continuations_never_publish_the_partial_reviews() {
+    let cursor = || Some(Cursor::GitHub("next".into()));
+    for (id, next, total) in [
+        (2, cursor(), Some(2)),
+        (1, None, Some(2)),
+        (2, None, Some(3)),
+        (2, None, Some(1)),
+    ] {
+        let policy = TrustPolicy::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let row = row(1, &[], "", true);
+        let mut pages = [
+            ReviewPage {
+                records: vec![review(1)],
+                next: cursor(),
+                total: Some(2),
+            },
+            ReviewPage {
+                records: vec![review(id)],
+                next,
+                total,
+            },
+        ]
+        .into_iter();
+        let result =
+            reviews_for_row(tmp.path(), "o/r", &row, &Cell::new(2), &policy, |_| pages.next());
+        assert!(result.is_none());
+        let result = reviews_for_row(tmp.path(), "o/r", &row, &Cell::new(1), &policy, |at| {
+            assert!(at.is_none(), "a bad continuation restarts at the first page");
+            Some(ReviewPage {
+                records: Vec::new(),
+                next: None,
+                total: None,
+            })
+        });
+        assert_eq!(
+            result.unwrap().fingerprint,
+            ReviewInputs::from_records(&[]).unwrap().fingerprint
+        );
+    }
+}
+
+#[test]
+fn a_partial_walk_restarts_when_the_row_or_trust_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let narrow = TrustPolicy::default();
+    let wide = TrustPolicy::new(
+        crate::forge_identity::FleetLogins::default(),
+        None,
+        vec!["reviewer".into()],
+    );
+    let mut row = row(1, &[], "", true);
+    let first_page = |row: &RestIssue, policy: &TrustPolicy| {
+        let result = reviews_for_row(tmp.path(), "o/r", row, &Cell::new(1), policy, |cursor| {
+            assert!(cursor.is_none(), "a different revision starts at page one");
+            Some(ReviewPage {
+                records: vec![review(1)],
+                next: Some(Cursor::GitHub("after-one".into())),
+                total: None,
+            })
+        });
+        assert!(result.is_none());
+    };
+    first_page(&row, &narrow);
+    row.updated_at = Some("2026-12-04T12:00:00Z".into());
+    first_page(&row, &narrow);
+    first_page(&row, &wide);
+}

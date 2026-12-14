@@ -486,12 +486,21 @@ pub fn trusted_from_comments<'a>(
 
 /// A Champion re-evaluation can post a new hold notice itself. Only inputs
 /// external to that run can release its new rung.
-pub(crate) fn hold_comments(comments: &[serde_json::Value]) -> Option<String> {
-    trusted_from_comments(comments.iter().filter(|c| {
-        !c["body"]
-            .as_str()
-            .is_some_and(crate::champion_hold::is_champion_output)
-    }))
+pub(crate) fn hold_comments(
+    comments: &[serde_json::Value],
+    ratification_stamp: Option<&str>,
+) -> Option<String> {
+    let thread = trusted_from_comments(comments.iter().filter(|c| {
+        !c["body"].as_str().is_some_and(|body| {
+            crate::champion_hold::is_champion_output(body)
+                || (ratification_stamp.is_some() && crate::champion_hold::is_key_marker(body))
+        })
+    }))?;
+    // Only the effective, scoped keys can release a ratification episode.
+    Some(match ratification_stamp {
+        Some(stamp) => format!("{thread}/{stamp}"),
+        None => thread,
+    })
 }
 
 /// A Doctor writes a proof comment after it claims. Hash the observed

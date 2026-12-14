@@ -1367,8 +1367,10 @@ impl PullMarkers {
         // Its review stamp wakes Champion on new key evidence, and Champion
         // applies the author/session gate before routing to Doctor.
         let protected = standing.map_or(ProtectedHold::Bound, |kind| protected_hold(bodies, kind));
-        let record = champion_hold::hold_at_reviewed_head(bodies, trusted.records(), nwo, pr);
-        let (hold_head, hold_auth) = record.unzip();
+        let (hold_head, hold_auth) = champion_hold::unreleased_hold(bodies).unzip();
+        let reviews = hold_head.as_deref().and_then(|head| {
+            champion_hold::ratification_reviews(bodies, trusted.records(), nwo, pr, head)
+        });
         let (hold_at, newer_hold_input) = champion_hold::hold_inputs(trusted.records());
         let thrash = champion_hold::review_thrash::read(bodies, thrash_heads);
         let stopped = thrash.thrash.is_some();
@@ -1385,9 +1387,12 @@ impl PullMarkers {
             thrash_record_due: thrash.thrash.filter(|_| record_due),
             hold_head,
             hold_auth: hold_auth.flatten(),
-            newer_hold_input,
+            newer_hold_input: newer_hold_input || reviews.as_ref().is_some_and(|r| r.changed),
             hold_thread: hold_at.and_then(|_| {
-                crate::step_dispatch::input_fingerprint::hold_comments(trusted.records())
+                crate::step_dispatch::input_fingerprint::hold_comments(
+                    trusted.records(),
+                    reviews.as_ref().map(|r| r.stamp.as_str()),
+                )
             }),
             hold_at,
             second_review: match protected {

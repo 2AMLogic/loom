@@ -800,7 +800,7 @@ impl InputSource<'_> {
         let listing = (self.listing)(row)?;
         let comments = match step {
             Step::Doctor => super::input_fingerprint::doctor_comments(&listing),
-            Step::ChampionHoldReevaluate => super::input_fingerprint::hold_comments(&listing),
+            Step::ChampionHoldReevaluate => super::input_fingerprint::hold_comments(&listing, None),
             _ => trusted_from_comments(&listing),
         }
         .ok_or(StepInputSkip::UntrustedListing)?;
@@ -1315,91 +1315,8 @@ fn take_input_read(budget: &std::cell::Cell<usize>) -> Option<()> {
     (budget.get() > 0).then(|| budget.set(budget.get() - 1))
 }
 
-/// Review identity and ordering evidence from a complete trusted listing.
-/// A dismissal can postdate the latest submission.
-#[derive(Clone)]
-struct ReviewInputs {
-    fingerprint: String,
-    latest: Option<DateTime<Utc>>,
-    dismissed: bool,
-    /// A review from a forge that supplies no edit clock cannot prove that
-    /// the hold covered its current body.
-    edit_time_unknown: bool,
-}
-
-impl ReviewInputs {
-    fn from_records(records: &[serde_json::Value]) -> Option<Self> {
-        let fingerprint = super::input_fingerprint::trusted_from_reviews(records)?;
-        let mut latest = None;
-        let mut edit_time_unknown = false;
-        for r in records {
-            let submitted = parse_time(r.get("submitted_at").and_then(serde_json::Value::as_str))?;
-            let last_edit = match r.get("last_edited_at") {
-                Some(serde_json::Value::Null) => None,
-                Some(value) => Some(parse_time(value.as_str())?),
-                None => {
-                    edit_time_unknown = true;
-                    None
-                }
-            };
-            latest = latest.max(Some(submitted)).max(last_edit);
-        }
-        Some(Self {
-            fingerprint,
-            latest,
-            dismissed: records.iter().any(|r| {
-                r["state"]
-                    .as_str()
-                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("dismissed"))
-            }),
-            edit_time_unknown,
-        })
-    }
-
-    /// A dismissal or a timestamp tie reaches the captain. An older review
-    /// with no edit clock cannot establish which revision the hold covered.
-    fn predates(&self, hold: DateTime<Utc>) -> Option<bool> {
-        if self.dismissed || self.latest.is_some_and(|at| at >= hold) {
-            Some(false)
-        } else {
-            (!self.edit_time_unknown).then_some(true)
-        }
-    }
-}
-
-/// Keyed on the row's update time and the trust policy's digest: the
-/// listing is filtered by who is trusted.
-type ReviewCache = HashMap<(String, u32), (Option<String>, String, Instant, ReviewInputs)>;
-
-/// Cache complete observations only. Each cache miss consumes at most one
-/// slot in this tick's shared input budget. Raw REST pagination emits at
-/// least one array, including `[]` when the PR has no reviews.
-fn reviews_for_row(
-    slug: &str,
-    row: &RestIssue,
-    budget: &std::cell::Cell<usize>,
-    policy: &crate::comment_trust::TrustPolicy,
-    read: impl FnOnce() -> Option<Vec<u8>>,
-) -> Option<ReviewInputs> {
-    static CACHE: OnceLock<Mutex<ReviewCache>> = OnceLock::new();
-    let cache = || {
-        CACHE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
-    let key = (slug.to_owned(), row.number);
-    let trust = policy.digest();
-    if let Some((_, _, _, reviews)) = cache().get(&key).filter(|(at, trusted, read_at, _)| {
-        *at == row.updated_at && *trusted == trust && read_at.elapsed() < THREAD_TTL
-    }) {
-        return Some(reviews.clone());
-    }
-    take_input_read(budget)?;
-    let reviews = ReviewInputs::from_records(&policy.trusted_listing(&read()?)?)?;
-    cache().insert(key, (row.updated_at.clone(), trust, Instant::now(), reviews.clone()));
-    Some(reviews)
-}
+mod reviews;
+use reviews::{reviews_for_row, ReviewInputs};
 
 /// A base branch's tip as last read for a repository (#16722): when it was
 /// read, and the tip (`None`: the read failed, kept as long as a good one,
@@ -1831,9 +1748,9 @@ pub fn list(
     let input_budget = std::cell::Cell::new(MAX_INPUT_READS);
     let auth = crate::champion_hold::standing_auth_digest(root);
     let read_reviews = |row: &RestIssue| {
-        reviews_for_row(&slug, row, &input_budget, &policy, || {
+        reviews_for_row(root, &slug, row, &input_budget, &policy, |cursor| {
             let _discovery = crate::gh_invocation::purpose::discovery();
-            crate::comment_trust::records::fetch_review_listing(&slug, row.number, root)
+            crate::comment_trust::records::reviews::fetch_page(&slug, row.number, root, cursor)
         })
     };
     let hold_checks =

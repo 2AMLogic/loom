@@ -243,8 +243,8 @@ pub(crate) fn ratification_handoff_pending<C: AsRef<str>>(trusted: &[C]) -> bool
 }
 
 /// Whether `body` opens with a ratification key marker. Those are weighed by
-/// [`hold_at_reviewed_head`], edits included.
-fn is_key_marker(body: &str) -> bool {
+/// [`ratification_reviews`], edits included.
+pub(crate) fn is_key_marker(body: &str) -> bool {
     let first = body.lines().next().unwrap_or_default();
     (first.starts_with("<!-- RATIFY-KEY:") || first.starts_with("<!-- ratify:key="))
         && !crate::role_runner::ratification_lane::scan_markers(first).is_empty()
@@ -296,7 +296,7 @@ pub(crate) fn hold_inputs(records: &[serde_json::Value]) -> (Option<DateTime<Utc
         if is_champion_output(body) {
             if crate::merge_pr::hold_state::recorded_head(body).is_some() {
                 // An existing ratification episode evaluates scoped key markers
-                // in hold_at_reviewed_head (including edits and operator releases).
+                // in ratification_reviews (including edits and operator releases).
                 // A key for another PR must not bypass that decision as prose.
                 let new_key_input = newer_key
                     && ratification::latest_episode(
@@ -375,42 +375,52 @@ pub(crate) fn protected_hold<C: AsRef<str>>(trusted: &[C], kind: HoldKind) -> Pr
     ProtectedHold::Assess
 }
 
-/// Champion may skip a held head while its ratification notice still covers
-/// the effective reviews. Doctor's repair intent only needs the recorded hold.
-pub(crate) fn hold_at_reviewed_head(
+/// The scoped key pair and whether the standing notice still covers it.
+pub(crate) struct RatificationReviews {
+    pub stamp: String,
+    pub changed: bool,
+}
+
+/// A pending Doctor handoff needs a timed retry, but its notice still records
+/// which keys Champion evaluated. Compare those keys on every held draw.
+pub(crate) fn ratification_reviews(
     bodies: &[String],
     records: &[serde_json::Value],
     nwo: &str,
     pr: u32,
-) -> Option<(String, Option<String>)> {
+    recorded_head: &str,
+) -> Option<RatificationReviews> {
     use ratification::Episode;
-    let record = unreleased_hold(bodies)?;
-    let Some((episode, notice)) = ratification::latest_episode(bodies.iter().map(String::as_str))
-    else {
-        return Some(record);
+    let (episode, notice) = ratification::latest_episode(bodies.iter().map(String::as_str))?;
+    let head = match &episode {
+        Episode::Held { head, .. } | Episode::KeysReleased { head } => head.as_deref(),
+        _ => return None,
     };
-    let current_keys = || ratification::trusted_key_status(nwo, u64::from(pr), &record.0, records);
-    let current = match episode {
-        Episode::Held {
-            head,
-            retry_pending,
-        } => {
-            !retry_pending
-                && head.as_ref() == Some(&record.0)
-                && ratification::notice_covers_reviews(
-                    notice,
-                    &ratification::review_stamp(current_keys().as_ref()),
-                )
-        }
-        Episode::KeysReleased { head } => {
-            head.as_ref() == Some(&record.0)
-                && current_keys().is_some_and(|keys| {
-                    crate::role_runner::ratification_gate::evaluate_gate(&keys).passes()
-                })
-        }
-        _ => true,
-    };
-    current.then_some(record)
+    let keys = ratification::trusted_key_status(nwo, u64::from(pr), recorded_head, records);
+    // A failed status read cannot lift an active handoff timer.
+    if keys.is_none()
+        && matches!(
+            episode,
+            Episode::Held {
+                retry_pending: true,
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    let stamp = ratification::review_stamp(keys.as_ref());
+    let covered = head == Some(recorded_head)
+        && match episode {
+            Episode::Held { .. } => ratification::notice_covers_reviews(notice, &stamp),
+            _ => keys.is_some_and(|keys| {
+                crate::role_runner::ratification_gate::evaluate_gate(&keys).passes()
+            }),
+        };
+    Some(RatificationReviews {
+        stamp,
+        changed: !covered,
+    })
 }
 
 /// A short digest of the effective `champion.standingAuthorizations` for the

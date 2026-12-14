@@ -4,6 +4,14 @@
 use super::*;
 use crate::work_finder::step_item::{Step, Verdict};
 
+fn final_review_page(json: &[u8]) -> Option<crate::comment_trust::records::reviews::ReviewPage> {
+    Some(crate::comment_trust::records::reviews::ReviewPage {
+        records: serde_json::from_slice(json).ok()?,
+        next: None,
+        total: None,
+    })
+}
+
 pub(crate) fn row(number: u32, labels: &[&str], body: &str, pr: bool) -> RestIssue {
     RestIssue {
         number,
@@ -1722,8 +1730,8 @@ mod held_at_head {
                 None,
                 &HashSet::new(),
                 |_| {
-                    reviews_for_row(&slug, &row, &budget, &policy, || {
-                        output.map(|s| s.as_bytes().to_vec())
+                    reviews_for_row(Path::new("."), &slug, &row, &budget, &policy, |_| {
+                        output.and_then(|s| final_review_page(s.as_bytes()))
                     })
                 },
             );
@@ -1754,10 +1762,11 @@ mod held_at_head {
                     1
                 );
                 let mut retried = false;
-                let observed = reviews_for_row(&slug, &row, &budget, &policy, || {
-                    retried = true;
-                    Some(b"[]".to_vec())
-                });
+                let observed =
+                    reviews_for_row(Path::new("."), &slug, &row, &budget, &policy, |_| {
+                        retried = true;
+                        final_review_page(b"[]")
+                    });
                 assert!(retried && observed.is_some(), "{n}: unknown was not cached");
             }
         }
@@ -1801,13 +1810,14 @@ mod held_at_head {
             let result =
                 hold_at_recorded_head(&mut items, &heads, &records, None, &HashSet::new(), |pr| {
                     reviews_for_row(
+                        Path::new("."),
                         "example/seven-held",
                         &rows[(pr - 1) as usize],
                         &budget,
                         &policy,
-                        || {
+                        |_| {
                             reads += 1;
-                            Some(b"[]".to_vec())
+                            final_review_page(b"[]")
                         },
                     )
                 });
@@ -2153,6 +2163,58 @@ mod held_at_head {
         let (next, rung) = advance(&body, role, now, Some(HEAD), candidate.item.hold_observation);
         assert!(draw(&next, now, newer.clone()).pool.is_empty());
         assert_eq!(draw(&next, rung.next, newer).pool.len(), 1);
+    }
+
+    #[test]
+    fn a_changed_scoped_key_lifts_a_pending_handoff_once_without_ci_or_formal_reviews() {
+        use crate::champion_hold::ratification::{trusted_key_status, HOLD_MARKER};
+        use crate::role_runner::ratification_gate::evaluate_gate;
+        use crate::step_dispatch::outcome_ledger::OutcomeLedger;
+        use crate::step_dispatch::reeval_ladder::advance;
+
+        let repo = "example-org/tool-repo";
+        let role = StepRole::ChampionMerge;
+        let ee = format!("<!-- RATIFY-KEY: ee verdict=request-changes block={repo}#5 sha={HEAD} reviewer=ee-1 date=2026-12-03 -->");
+        let market = ee.replace("ee verdict=request-changes", "market verdict=competitive");
+        let approve = ee.replace("request-changes", "approve");
+        let pending = format!(
+            "{HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n\
+             <!-- champion:ratification-reviews {} -->\n<!-- champion:ratification-doctor-pending -->",
+            stamp(&[&ee, &market])
+        );
+        let held: DateTime<Utc> = "2026-12-03T12:00:00Z".parse().unwrap();
+        let now = held + chrono::Duration::minutes(5);
+        let (body, rung) = advance("", role, held, Some(HEAD), None);
+        let draw = |body: &str, extra: &[&str], at| {
+            let mut comments = vec![ee.as_str(), &market, &pending];
+            comments.extend_from_slice(extra);
+            let records = review_records(&comments);
+            let marker = PullMarkers::from_trusted(&records, repo, 5);
+            assert!(marker.retry_ratification);
+            weigh_gathered(
+                &gather_hold_without_ci(&marker, body, at, ReviewInputs::from_records(&[])),
+                &OutcomeLedger::default(),
+                at,
+            )
+        };
+        let unrelated = approve.replace("#5", "#6");
+        assert!(draw(&body, &[], now).pool.is_empty());
+        assert!(draw(&body, &[&unrelated], now).pool.is_empty());
+        assert_eq!(draw(&body, &[], rung.next).pool.len(), 1);
+
+        let records = review_records(&[&ee, &market, &pending, &approve]);
+        let status = trusted_key_status(repo, 5, HEAD, records.records()).unwrap();
+        assert!(evaluate_gate(&status).passes());
+        let released = draw(&body, &[&approve], now);
+        assert_eq!(released.pool.len(), 1);
+        let item = &released.pool[0].item;
+        let observation = item
+            .hold_observation
+            .expect("the changed pair lifts the captain hold");
+        assert!(observation.reviews.is_none());
+        let (next, _) = advance(&body, role, now, Some(HEAD), Some(observation));
+        assert!(draw(&next, &[&approve], now).pool.is_empty());
+        assert!(draw(&next, &[&approve, &unrelated], now).pool.is_empty());
     }
 
     #[test]
@@ -3812,9 +3874,9 @@ fn a_trust_policy_change_rereads_the_cached_thread_markers_and_reviews() {
     let budget = std::cell::Cell::new(MAX_INPUT_READS);
     let read = |policy: &crate::comment_trust::TrustPolicy| {
         let mut fetched = false;
-        let reviews = reviews_for_row(slug, &row, &budget, policy, || {
+        let reviews = reviews_for_row(Path::new("."), slug, &row, &budget, policy, |_| {
             fetched = true;
-            Some(listing.as_bytes().to_vec())
+            final_review_page(listing.as_bytes())
         })
         .unwrap();
         (reviews.fingerprint, fetched)

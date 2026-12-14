@@ -1184,7 +1184,8 @@ fn ratification_keys_do_not_intercept_a_second_review_for_a_merge_risk_hold() {
     held.push(key(30, "ee", "request-changes", "o/r#20"));
     let pending = markers(held.clone());
     assert!(!pending.retry_protected);
-    assert_eq!(pending.hold_head, None);
+    assert_eq!(pending.hold_head.as_deref(), Some(HEAD));
+    assert!(pending.newer_hold_input);
     let item = eval(pending);
     assert_eq!(item.step(), Some(Step::ChampionHoldReevaluate));
     assert_eq!(item.second_review, None);
