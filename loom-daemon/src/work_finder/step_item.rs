@@ -353,6 +353,9 @@ pub struct PullMarkers {
     /// Trusted thread identity for a release at the same head, excluding leases.
     #[serde(skip)]
     pub hold_thread: Option<String>,
+    /// The last known markers identify the hold after a failed thread refresh.
+    #[serde(skip)]
+    pub hold_thread_stale: bool,
     /// Creation time of that notice, used to order formal reviews against it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -1387,6 +1390,7 @@ impl PullMarkers {
             thrash_record_due: thrash.thrash.filter(|_| record_due),
             hold_head,
             hold_auth: hold_auth.flatten(),
+            hold_thread_stale: false,
             newer_hold_input: newer_hold_input || reviews.as_ref().is_some_and(|r| r.changed),
             hold_thread: hold_at.and_then(|_| {
                 crate::step_dispatch::input_fingerprint::hold_comments(

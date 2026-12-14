@@ -1896,7 +1896,7 @@ mod held_at_head {
             let mut items = step_item::classify(&inputs);
             let mut calls = Vec::new();
             let holds = hold_at_recorded_head(
-                &mut items,
+                reviews::held_in_read_order(&repo, &mut items),
                 &heads,
                 &records,
                 None,
@@ -1974,7 +1974,7 @@ mod held_at_head {
                     assert!(candidates.is_empty());
                 }
                 2 => {
-                    assert_eq!(calls, [(5, 1), (6, 1)]);
+                    assert_eq!(calls, [(6, 1), (5, 1)]);
                     assert_eq!(candidates.len(), 1);
                     assert_eq!(candidates[0].item.pr, Some(6));
                     assert!(candidates[0]
@@ -2054,7 +2054,22 @@ mod held_at_head {
                 .known
         );
         assert!(matches!(ask(&mut captain, 2, None), ClaimDecision::Refused { .. }));
-        assert!(matches!(ask(&mut captain, 2, Some(&released)), ClaimDecision::Granted { .. }));
+        let ClaimDecision::Granted { assignment_id, .. } = ask(&mut captain, 2, Some(&released))
+        else {
+            panic!("the observed release lifts the hold");
+        };
+        let evaluated = crate::fleet_dispatch::worker::release_inputs(
+            Some(&released),
+            "noop",
+            Some("held"),
+            None,
+        );
+        assert!(
+            captain
+                .release_with_inputs(at(2), "crew", &assignment_id, CHAMPION_HELD, evaluated)
+                .known
+        );
+        assert!(matches!(ask(&mut captain, 3, Some(&released)), ClaimDecision::Refused { .. }));
     }
 
     fn thread_comment(id: u32, body: &str, created: &str, updated: &str) -> serde_json::Value {
@@ -2201,11 +2216,24 @@ mod held_at_head {
         // Inside the refresh period the edit costs no read and is not seen.
         let (_, verdict, reads) = hold_tick(&warm, &held, page(&after));
         assert_eq!((verdict, reads), (held_at_head, 0));
-        // A refresh that fails keeps the last markers: the PR stays held.
+        // A failed refresh identifies the standing hold, but only its timer
+        // can decide when to retry. An empty review listing cannot settle it.
         super::super::TEST_THREAD_TTL.with(|ttl| ttl.set(Some(Duration::ZERO)));
         let (marker, verdict, reads) = hold_tick(&warm, &held, None);
-        assert!(marker.is_some_and(|m| m.champion_hold));
-        assert_eq!((verdict, reads), (held_at_head, 1));
+        let stale = marker.unwrap();
+        assert!(stale.champion_hold);
+        assert_eq!((verdict, reads), (drawn, 1));
+        let recorded = stale.hold_at.unwrap();
+        let (body, rung) = advance("", StepRole::ChampionMerge, recorded, Some(HEAD), None);
+        for (now, count) in [(recorded, 0), (rung.next + chrono::Duration::minutes(1), 1)] {
+            let gathered =
+                gather_hold_without_ci(&stale, &body, now, ReviewInputs::from_records(&[]));
+            let pool = weigh_gathered(&gathered, &OutcomeLedger::default(), now).pool;
+            assert_eq!(pool.len(), count);
+            assert!(pool
+                .iter()
+                .all(|c| c.item.inputs.is_none() && c.item.hold_observation.is_none()));
+        }
         // The refresh that succeeds reads once and sees the release.
         let (marker, verdict, reads) = hold_tick(&warm, &held, page(&after));
         assert_eq!((verdict, reads), (drawn, 1));
@@ -2240,6 +2268,41 @@ mod held_at_head {
         let (_, verdict, reads) = hold_tick(&covered, &held, page(&after));
         super::super::TEST_THREAD_TTL.with(|ttl| ttl.set(None));
         assert_eq!((verdict, reads), (held_at_head, 0));
+    }
+
+    #[test]
+    fn a_same_second_edit_changes_the_hold_evidence_once() {
+        use crate::step_dispatch::outcome_ledger::OutcomeLedger;
+        use crate::step_dispatch::reeval_ladder::advance;
+
+        let recorded = parse_time(Some(RECORD_TIME)).unwrap();
+        let now = recorded + chrono::Duration::minutes(2);
+        let (body, _) = advance("", StepRole::ChampionMerge, recorded, Some(HEAD), None);
+        let policy = crate::comment_trust::TrustPolicy::default();
+        let draw = |body: &str, comment: &str| {
+            let comments = TrustedComments::filtered(
+                &policy,
+                vec![
+                    thread_comment(1, comment, RECORD_TIME, RECORD_TIME),
+                    thread_comment(2, &operator_hold_notice(), RECORD_TIME, RECORD_TIME),
+                ],
+            );
+            let marker = PullMarkers::from_trusted(&comments, "example/repo", 5);
+            let gathered =
+                gather_hold_without_ci(&marker, body, now, ReviewInputs::from_records(&[]));
+            weigh_gathered(&gathered, &OutcomeLedger::default(), now).pool
+        };
+        // Creation order is known, edit order within this second is not.
+        let first = draw(&body, "Please keep the hold.");
+        assert_eq!(first.len(), 1);
+        let keep = |body, seen| advance(body, StepRole::ChampionMerge, now, Some(HEAD), seen).0;
+        let body = keep(&body, first[0].item.hold_observation);
+        assert!(draw(&body, "Please keep the hold.").is_empty());
+        let released = draw(&body, "clear the hold");
+        assert_eq!(released.len(), 1, "only the earlier comment body changed");
+        assert_the_captain_lifts_the_hold(5, released[0].step, &released[0].item);
+        let body = keep(&body, released[0].item.hold_observation);
+        assert!(draw(&body, "clear the hold").is_empty());
     }
 
     /// #16722: Gitea reports a draft's creation time as `submitted_at` and
@@ -2376,6 +2439,58 @@ mod held_at_head {
         assert!(overrun.is_none());
     }
 
+    #[test]
+    fn a_gitea_review_assignment_counts_towards_the_total_until_the_reviewer_acts() {
+        use crate::comment_trust::records::reviews::{Cursor, ReviewPage};
+        use crate::step_dispatch::outcome_ledger::OutcomeLedger;
+        use crate::step_dispatch::reeval_ladder::advance;
+
+        let policy = crate::comment_trust::TrustPolicy::default();
+        let trust = policy.digest();
+        let recorded = parse_time(Some(RECORD_TIME)).unwrap();
+        let now = recorded + chrono::Duration::minutes(2);
+        let (body, _) = advance("", StepRole::ChampionMerge, recorded, Some(HEAD), None);
+        let held = row(5, &["loom:pr", "loom:blocked"], &body, true);
+        let marker = PullMarkers {
+            champion_hold: true,
+            ..markers(Some(HEAD))
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = ForgeRepo::gitea(tmp.path(), "example/assigned-review");
+        let assigned = serde_json::json!({
+            "id": 17, "state": "REQUEST_REVIEW", "body": "", "submitted_at": now,
+            "updated_at": now, "user": {"login": "reviewer"}, "author_association": "MEMBER"
+        });
+        let mut submitted = assigned.clone();
+        submitted["state"] = "REQUEST_CHANGES".into();
+        submitted["body"] = "Please fix the failing check.".into();
+        let empty = ReviewInputs::from_records(&[]).unwrap();
+        for (record, candidates, revision) in [(assigned, 0, recorded), (submitted, 1, now)] {
+            let mut held = held.clone();
+            held.updated_at = Some(revision.to_rfc3339());
+            let reader = thread_reader(&repo, &policy, &trust);
+            let budget = Cell::new(1);
+            let reviews = reviews_for_row(&reader, &held, &budget, |cursor| {
+                assert!(cursor.is_none());
+                Some(ReviewPage {
+                    records: vec![record.clone()],
+                    next: Some(Cursor::Gitea(2)),
+                    total: Some(1),
+                    hidden: true,
+                })
+            })
+            .expect("the one raw record completes this listing");
+            assert_eq!(budget.get(), 0);
+            assert_eq!(reviews.fingerprint == empty.fingerprint, candidates == 0);
+            let gathered = gather_hold_without_ci(&marker, &body, now, Some(reviews));
+            let pool = weigh_gathered(&gathered, &OutcomeLedger::default(), now).pool;
+            assert_eq!(pool.len(), candidates);
+            if let Some(candidate) = pool.first() {
+                assert_the_captain_lifts_the_hold(5, candidate.step, &candidate.item);
+            }
+        }
+    }
+
     /// The caller's own unsubmitted draft has no submission time and is not
     /// an input. It must not make the submitted reviews beside it unreadable.
     #[test]
@@ -2411,22 +2526,25 @@ mod held_at_head {
         );
     }
 
-    /// #16722: a held PR whose review listing needs more pages than one tick
-    /// allows, and whose row changes between ticks, restarts its walk every
-    /// tick. A restarted walk reads one page in its first tick, so a second
-    /// held PR's new change request is drawn on the next tick, and the first
-    /// PR completes at full pace once its row holds still.
+    /// A six-page listing completes in the first tick. A seven-page listing
+    /// is interrupted. In either case a waiting held PR gets the next turn,
+    /// even if the first PR's revision changes on every tick.
     #[test]
     fn a_row_that_keeps_changing_leaves_room_for_another_held_prs_release() {
+        changing_row_shares_review_reads(MAX_INPUT_READS);
+        changing_row_shares_review_reads(MAX_INPUT_READS + 1);
+    }
+
+    fn changing_row_shares_review_reads(pages: usize) {
         use crate::comment_trust::records::reviews::{Cursor, ReviewPage};
         use crate::step_dispatch::outcome_ledger::OutcomeLedger;
         use crate::step_dispatch::reeval_ladder::advance;
 
-        const PAGES: usize = MAX_INPUT_READS + 1;
         const CHANGING: i64 = 4;
         let policy = crate::comment_trust::TrustPolicy::default();
         let trust = policy.digest();
-        let repo = ForgeRepo::github(Path::new("."), "example/changing-review-row");
+        let repo =
+            ForgeRepo::github(Path::new("."), &format!("example/changing-review-row-{pages}"));
         let held = parse_time(Some(RECORD_TIME)).unwrap();
         let (body, rung) = advance("", StepRole::ChampionMerge, held, Some(HEAD), None);
         let marker = PullMarkers {
@@ -2447,6 +2565,17 @@ mod held_at_head {
         );
         let outcome = OutcomeLedger::default();
         let last = CHANGING + 1;
+        // PR 6 already has an older cached listing. A budgetless lookup
+        // of its new revision must leave its place in the queue intact.
+        let mut previous = rows[1].clone();
+        previous.updated_at.clone_from(&previous.created_at);
+        assert!(reviews_for_row(
+            &thread_reader(&repo, &policy, &trust),
+            &previous,
+            &Cell::new(1),
+            |_| final_review_page(b"[]")
+        )
+        .is_some());
         for minute in 1..=last {
             let now = held + chrono::Duration::minutes(minute);
             assert!(now < rung.next);
@@ -2455,7 +2584,7 @@ mod held_at_head {
             let mut items = step_item::classify(&inputs);
             let mut calls = Vec::new();
             let holds = hold_at_recorded_head(
-                &mut items,
+                reviews::held_in_read_order(&repo, &mut items),
                 &heads,
                 &records,
                 None,
@@ -2485,7 +2614,7 @@ mod held_at_head {
                                 "submitted_at": submitted.to_rfc3339(), "last_edited_at": null,
                                 "user": {"login": "reviewer"}, "author_association": "MEMBER",
                             })],
-                            next: (pr == 5 && page < PAGES)
+                            next: (pr == 5 && page < pages)
                                 .then(|| Cursor::GitHub((page + 1).to_string())),
                             total: None,
                             hidden: false,
@@ -2528,16 +2657,20 @@ mod held_at_head {
                 assert!(waiting.is_empty());
                 continue;
             }
-            // From the first restart on, the second PR has had its turn.
+            // From the second tick on, the waiting release is visible.
             assert_eq!(waiting, [Some(6)], "minute {minute}");
             if minute == 2 {
-                assert_eq!(calls, [(5, 1), (6, 1)]);
+                assert_eq!(
+                    calls.first(),
+                    Some(&(6, 1)),
+                    "the waiting PR gets first use of the budget"
+                );
                 assert_the_captain_lifts_the_hold(6, candidates[0].step, &candidates[0].item);
             } else if minute <= CHANGING {
                 assert_eq!(calls, [(5, 1)], "minute {minute}");
             } else {
                 // The row held still: the walk resumes after its first page.
-                let rest: Vec<_> = (2..=PAGES).map(|page| (5, page)).collect();
+                let rest: Vec<_> = (2..=pages).map(|page| (5, page)).collect();
                 assert_eq!(calls, rest, "minute {minute}");
             }
             // The changing row's listing is unavailable until its last page.
@@ -3760,6 +3893,43 @@ esac"#,
     }
 
     #[test]
+    fn a_body_only_edit_changes_each_scoped_steps_inputs() {
+        use crate::step_dispatch::input_fingerprint::Comparison;
+        let draw = |body: &str| {
+            let mut comments = listing();
+            comments[0]["body"] = body.into();
+            fill_with(
+                all_items(),
+                &all_rows(comments.len().try_into().unwrap()),
+                Reads {
+                    summaries: Some(all_summaries()),
+                    listing: Some(comments),
+                    reviews: Some(reviews()),
+                    base: true,
+                    head: true,
+                },
+            )
+            .1
+        };
+        let before = draw("Please keep the hold.");
+        let after = draw("clear the hold");
+        for (pr, kind) in [
+            (5, "judge"),
+            (6, "doctor"),
+            (7, "champion_merge"),
+            (8, "champion_hold_reevaluate"),
+        ] {
+            assert_eq!(
+                inputs_of(&before, pr)
+                    .unwrap()
+                    .compare(&inputs_of(&after, pr).unwrap(), kind),
+                Comparison::Changed,
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
     fn doctors_own_proof_does_not_hide_a_concurrent_reply() {
         use crate::step_dispatch::input_fingerprint::Comparison;
         let draw = |comments: Vec<Value>| {
@@ -3781,10 +3951,11 @@ esac"#,
         let edited = "2026-12-03T11:59:00Z";
         let proof = json!({"id": 4, "body": format!("{marker}\nThe regression test passed."), "updated_at": edited, "user": {"login": "loom-fleet-dispatch[bot]"}});
         let mut comments = listing();
+        let proof_digest = crate::short_hash::short_sha16(proof["body"].as_str().unwrap());
         comments.push(proof);
         let after = draw(comments.clone());
         let mut held = inputs_of(&before, 6).unwrap();
-        held.append_doctor_proof(4, edited).unwrap();
+        held.append_doctor_proof(4, edited, &proof_digest).unwrap();
         assert_eq!(held.compare(&inputs_of(&after, 6).unwrap(), "doctor"), Comparison::Equal);
         // Other roles still see the Doctor's evidence.
         assert_ne!(inputs_of(&before, 5), inputs_of(&after, 5));

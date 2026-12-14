@@ -1151,15 +1151,15 @@ fn doctor_only_releases_inputs_after_posting_proof_for_the_reviewed_head() {
         let mut cmd = std::process::Command::new("doctor");
         journal::attach_step(&mut cmd, root, sweep);
         let path = journal::step_path(root, sweep);
+        let posted_body =
+            |head| format!("<!-- loom:doctor-no-fix head={head} -->\nThe test passed.");
         if let Some((pr, head)) = proof {
             journal::set_test_journal(Some(path.clone()));
-            let body = format!("<!-- loom:doctor-no-fix head={head} -->\nThe test passed.");
             journal::record_doctor_proof(
                 &repo_of(root),
                 pr,
-                &body,
                 &json!({
-                    "id": 45, "updated_at": "2026-12-13T01:02:03Z",
+                    "id": 45, "updated_at": "2026-12-13T01:02:03Z", "body": posted_body(head),
                     "author_association": "MEMBER", "user": {"login": "maintainer"}
                 }),
                 root,
@@ -1172,7 +1172,11 @@ fn doctor_only_releases_inputs_after_posting_proof_for_the_reviewed_head() {
         if expected {
             inputs
                 .fingerprint
-                .append_doctor_proof(45, "2026-12-13T01:02:03Z")
+                .append_doctor_proof(
+                    45,
+                    "2026-12-13T01:02:03Z",
+                    &crate::short_hash::short_sha16(&posted_body(HEAD)),
+                )
                 .unwrap();
             assert_eq!(released[0]["fingerprint"], json!(inputs.fingerprint));
         }

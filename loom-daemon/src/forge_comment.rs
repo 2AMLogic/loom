@@ -695,7 +695,6 @@ pub fn cli_entrypoint(args: CommentArgs) -> anyhow::Result<()> {
                 crate::observability::pick_journal::record_doctor_proof(
                     &nwo,
                     number,
-                    &body,
                     &value,
                     Path::new("."),
                 );

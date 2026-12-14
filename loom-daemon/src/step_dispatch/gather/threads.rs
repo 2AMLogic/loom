@@ -232,6 +232,16 @@ impl<C: Clone + Eq + std::hash::Hash, T: Clone> ThreadCache<C, T> {
         }
     }
 
+    /// Last time this row had budget available. A cache lookup after the
+    /// budget ran out does not count as a turn.
+    pub(super) fn last_turn(&self, repo: &ForgeRepo, pr: u32) -> Option<Instant> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(repo.clone(), pr))
+            .map(|(at, _)| *at)
+    }
+
     fn valid(
         &self,
         entry: &ThreadEntry<State<C, T>>,
@@ -287,7 +297,9 @@ impl<C: Clone + Eq + std::hash::Hash, T: Clone> ThreadCache<C, T> {
             let (at, slot) = entries
                 .entry(key)
                 .or_insert_with(|| (Instant::now(), Slot::default()));
-            *at = Instant::now();
+            if budget.get() > 0 {
+                *at = Instant::now();
+            }
             Arc::clone(slot)
         };
         let mut slot = slot

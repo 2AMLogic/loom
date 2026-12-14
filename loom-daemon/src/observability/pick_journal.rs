@@ -146,6 +146,8 @@ pub enum JournalEntry {
         head: String,
         id: u64,
         updated_at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_digest: Option<String>,
     },
     /// A PR lease release a daemon subcommand made (`lease pr release`,
     /// #14639): the typed outcome Champion's release records on its marker.
@@ -787,7 +789,12 @@ pub fn record_marker(number: u64, is_pr: bool, body: &str) {
 
 /// Use the authenticated POST response. A transport without the comment's
 /// identity or a writer outside the trusted listing leaves the retry timed.
-pub(crate) fn record_doctor_proof(repo: &str, pr: u64, body: &str, posted: &Value, root: &Path) {
+pub(crate) fn record_doctor_proof(repo: &str, pr: u64, posted: &Value, root: &Path) {
+    let (Some(id), Some(updated_at), Some(body)) =
+        (posted["id"].as_u64(), posted["updated_at"].as_str(), posted["body"].as_str())
+    else {
+        return;
+    };
     let Some(head) = body.lines().next().and_then(|line| {
         line.strip_prefix("<!-- loom:doctor-no-fix head=")?
             .strip_suffix(" -->")
@@ -798,10 +805,6 @@ pub(crate) fn record_doctor_proof(repo: &str, pr: u64, body: &str, posted: &Valu
     {
         return;
     }
-    let (Some(id), Some(updated_at)) = (posted["id"].as_u64(), posted["updated_at"].as_str())
-    else {
-        return;
-    };
     if updated_at.is_empty()
         || !crate::comment_trust::TrustPolicy::for_root(root).trusts_json(posted)
     {
@@ -816,6 +819,7 @@ pub(crate) fn record_doctor_proof(repo: &str, pr: u64, body: &str, posted: &Valu
         head: head.to_string(),
         id,
         updated_at: updated_at.to_string(),
+        body_digest: Some(crate::short_hash::short_sha16(body)),
     });
 }
 

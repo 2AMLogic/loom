@@ -255,26 +255,17 @@ pub(crate) fn is_key_marker(body: &str) -> bool {
 /// order when it is edited, so the reverse scan in [`hold_inputs`] never
 /// reaches it; its `updated_at` does. An edit in the hold's own second is
 /// ambiguous and counts: the draw then offers the PR to the captain, which
-/// compares the comment by id and edit time.
+/// compares the comment body as well as its id and edit time.
 fn edited_since(records: &[serde_json::Value], hold_at: DateTime<Utc>) -> bool {
-    let time = |record: &serde_json::Value, keys: [&str; 2]| {
-        keys.iter()
-            .find_map(|k| record.get(*k).and_then(serde_json::Value::as_str))
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc))
-    };
     records.iter().any(|record| {
         let Some(body) = record["body"].as_str() else {
             return false;
         };
-        let (Some(created), Some(updated)) = (
-            crate::comment_trust::records::created_at(record),
-            time(record, ["updated_at", "updatedAt"]),
-        ) else {
-            return false;
-        };
-        updated > created
-            && updated >= hold_at
+        let updated = ["updated_at", "updatedAt"]
+            .iter()
+            .find_map(|k| record.get(*k)?.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+        updated.is_some_and(|at| at >= hold_at)
             && !is_champion_output(body)
             && !crate::step_dispatch::input_fingerprint::is_bookkeeping_comment(body)
             && !is_key_marker(body)
@@ -289,7 +280,7 @@ fn edited_since(records: &[serde_json::Value], hold_at: DateTime<Utc>) -> bool {
 pub(crate) fn hold_inputs(records: &[serde_json::Value]) -> (Option<DateTime<Utc>>, bool) {
     let mut newer_input = false;
     let mut newer_key = false;
-    for record in records.iter().rev() {
+    for (index, record) in records.iter().enumerate().rev() {
         let Some(body) = record["body"].as_str() else {
             continue;
         };
@@ -304,7 +295,7 @@ pub(crate) fn hold_inputs(records: &[serde_json::Value]) -> (Option<DateTime<Utc
                     )
                     .is_none();
                 let hold_at = crate::comment_trust::records::created_at(record);
-                let edited = hold_at.is_some_and(|at| edited_since(records, at));
+                let edited = hold_at.is_some_and(|at| edited_since(&records[..index], at));
                 return (hold_at, newer_input || new_key_input || edited);
             }
         } else if !crate::step_dispatch::input_fingerprint::is_bookkeeping_comment(body) {

@@ -2,11 +2,12 @@
 //! but only its final page makes a fingerprint available to the draw.
 
 use super::parse_time;
-use super::threads::{ThreadCache, ThreadReader};
+use super::threads::{ForgeRepo, ThreadCache, ThreadReader};
 use crate::comment_trust::records::reviews::{Cursor, ReviewPage};
 use crate::forge_listing::RestIssue;
 use crate::step_dispatch::input_fingerprint;
 use crate::step_dispatch::input_fingerprint::StepInputSkip;
+use crate::work_finder::step_item::{Item, Step};
 
 use chrono::{DateTime, Utc};
 use std::cell::Cell;
@@ -71,23 +72,34 @@ impl ReviewInputs {
     }
 }
 
+fn cache() -> &'static ThreadCache<Cursor, ReviewInputs> {
+    static CACHE: OnceLock<ThreadCache<Cursor, ReviewInputs>> = OnceLock::new();
+    CACHE.get_or_init(|| ThreadCache::new(true))
+}
+
+/// Give held PRs that missed the budget first use of it next tick. Sorting
+/// references changes only the read order. The draw keeps its own ordering.
+pub(super) fn held_in_read_order<'a>(repo: &ForgeRepo, items: &'a mut [Item]) -> Vec<&'a mut Item> {
+    let mut held: Vec<_> = items
+        .iter_mut()
+        .filter(|i| i.step() == Some(Step::ChampionHoldReevaluate))
+        .collect();
+    held.sort_by_cached_key(|i| i.target().and_then(|pr| cache().last_turn(repo, pr)));
+    held
+}
+
 pub(super) fn reviews_for_row(
     reader: &ThreadReader<'_>,
     row: &RestIssue,
     budget: &Cell<usize>,
     read: impl FnMut(Option<&Cursor>) -> Option<ReviewPage>,
 ) -> Option<ReviewInputs> {
-    static CACHE: OnceLock<ThreadCache<Cursor, ReviewInputs>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| ThreadCache::new(true))
+    cache()
         .read(reader, row, budget, read, |mut walk| {
-            // An unsubmitted draft the caller can see (its own) is not an
-            // input: it has no submission time and no one else can read it.
-            walk.records.retain(|r| {
-                !r["state"]
-                    .as_str()
-                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("pending"))
-            });
+            // Pagination has counted every record. Only submitted reviews
+            // contribute to the fingerprint and release time.
+            walk.records
+                .retain(|r| !crate::comment_trust::records::reviews::is_unsubmitted(r));
             ReviewInputs::from_records(&walk.records).ok_or(StepInputSkip::NoListing)
         })
         .ok()

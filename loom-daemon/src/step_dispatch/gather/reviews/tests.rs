@@ -181,11 +181,14 @@ fn gitea_reads_the_visible_review_beside_drafts_the_total_counts() {
         "dismissed": false, "user": {"login": "maintainer"}})
     };
     let submitted = native(17, "REQUEST_CHANGES");
-    // Page one: the submitted review and the caller's own draft. A third
-    // review, another reviewer's draft, is counted and never returned.
+    // The visible records are a submitted review, the caller's draft and a
+    // reviewer assignment. The total also includes another reviewer's draft.
+    let mut assignment = native(19, "REQUEST_REVIEW");
+    assignment["body"] = json!("");
+    assignment["dismissed"] = json!(true);
     let replies = [
         (1, json!([submitted.clone(), native(18, "PENDING")])),
-        (2, json!([])),
+        (2, json!([assignment])),
     ];
     let server = std::thread::spawn(move || {
         for (page, rows) in replies {
@@ -197,7 +200,7 @@ fn gitea_reads_the_visible_review_beside_drafts_the_total_counts() {
                 format!("GET /api/v1/repos/o/r/pulls/9/reviews?limit=50&page={page} HTTP/1.1\r\n")
             );
             let body = rows.to_string();
-            write!(stream, "HTTP/1.1 200 OK\r\nX-Total-Count: 3\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nX-Total-Count: 4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         }
     });
     let policy = TrustPolicy::new(

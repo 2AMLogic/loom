@@ -14,6 +14,16 @@ pub(crate) enum Cursor {
 pub(crate) type ReviewPage = super::pages::RecordPage<Cursor>;
 type ReviewListing = super::pages::RecordListing<Cursor>;
 
+/// Drafts and reviewer assignments occupy slots in a forge page before
+/// the reviewer has submitted anything.
+pub(crate) fn is_unsubmitted(review: &Value) -> bool {
+    review["state"].as_str().is_some_and(|state| {
+        ["PENDING", "REQUEST_REVIEW"]
+            .iter()
+            .any(|s| state.trim().eq_ignore_ascii_case(s))
+    })
+}
+
 /// The complete raw formal-review listing for callers outside a budgeted
 /// dispatch tick. Both forges share the worker's page and integrity checks.
 #[must_use]
@@ -46,7 +56,7 @@ pub(crate) fn fetch_page(
         }
         // Gitea carries dismissals separately from the submitted verdict.
         for review in &mut records {
-            if review["dismissed"] == true {
+            if review["dismissed"] == true && !is_unsubmitted(review) {
                 review["state"] = "DISMISSED".into();
             }
         }

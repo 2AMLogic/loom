@@ -670,8 +670,9 @@ fn apply_doctor_proofs(
                 head,
                 id,
                 updated_at,
+                body_digest,
             } if posted_repo.eq_ignore_ascii_case(repo) && *number == pr && head == reviewed => {
-                Some((*id, updated_at.as_str()))
+                Some((*id, updated_at.as_str(), body_digest.as_deref()))
             }
             _ => None,
         })
@@ -681,8 +682,10 @@ fn apply_doctor_proofs(
     }
     receipts.sort_unstable();
     receipts.dedup();
-    for (id, edited) in receipts {
-        inputs.fingerprint.append_doctor_proof(id, edited)?;
+    for (id, edited, body_digest) in receipts {
+        inputs
+            .fingerprint
+            .append_doctor_proof(id, edited, body_digest?)?;
     }
     Some(())
 }

@@ -949,8 +949,8 @@ struct HoldChecks {
     time_only: HashSet<u32>,
 }
 
-fn hold_at_recorded_head(
-    items: &mut [Item],
+fn hold_at_recorded_head<'a>(
+    items: impl IntoIterator<Item = &'a mut Item>,
     heads: &HashMap<u32, String>,
     markers: &HashMap<u32, PullMarkers>,
     current_auth: Option<&str>,
@@ -971,7 +971,8 @@ fn hold_at_recorded_head(
         // including registration of the revert watch. No PR input observes it.
         // So may a ratification hold whose Doctor handoff is still pending:
         // a label write that keeps failing leaves every PR input as it was.
-        let timed_retry = marker.retry_protected || marker.retry_ratification;
+        let timed_retry =
+            marker.retry_protected || marker.retry_ratification || marker.hold_thread_stale;
         if timed_retry {
             result.time_only.insert(pr);
         }
@@ -984,7 +985,7 @@ fn hold_at_recorded_head(
             None => !timed_retry,
         };
         let explicit_release = released.contains(&pr);
-        let other_release = marker.newer_hold_input
+        let other_release = (marker.newer_hold_input && !marker.hold_thread_stale)
             || explicit_release
             || recorded_hold_changed
             || marker
@@ -1179,7 +1180,10 @@ fn pull_markers(
         // the live thread, so an older TTL-cached listing cannot be memoized
         // under the new comment count.
         let Some(trusted) = read_thread(row, &budget) else {
-            if let Some(markers) = cached {
+            if let Some(mut markers) = cached {
+                // The last notice identifies the hold. The failed read
+                // cannot establish what the thread says about release now.
+                markers.hold_thread_stale = true;
                 out.insert(row.number, markers);
             }
             continue;
@@ -1694,10 +1698,14 @@ pub fn list(
     let read_reviews = |row: &RestIssue| {
         reviews_for_row(&threads, row, &input_budget, |cursor| repo.review_page(row.number, cursor))
     };
-    let hold_checks =
-        hold_at_recorded_head(&mut items, &heads, &markers, Some(&auth), &released, |pr| {
-            read_reviews(pr_rows.get(&pr)?)
-        });
+    let hold_checks = hold_at_recorded_head(
+        reviews::held_in_read_order(&repo, &mut items),
+        &heads,
+        &markers,
+        Some(&auth),
+        &released,
+        |pr| read_reviews(pr_rows.get(&pr)?),
+    );
     if hold_checks.held > 0 {
         log::debug!(
             "work_finder: {slug}: {} held PR(s) unchanged since their hold",

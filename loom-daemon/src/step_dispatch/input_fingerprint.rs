@@ -31,7 +31,7 @@
 //!   [`crate::judge_backstop::HeadCi::fingerprint`] spells it (pending flag
 //!   plus a digest of the failing set).
 //! - `trusted`: a versioned value containing the digest of trusted comments
-//!   by id and last edit (excluding bookkeeping), trusted formal reviews by
+//!   by id, last edit and body (excluding bookkeeping), trusted formal reviews by
 //!   id, body and state, and the effective authorization digest for a hold
 //!   re-evaluation. Older captains compare this field as an opaque string.
 //!   Older workers sent only the comment digest and cannot establish equality.
@@ -48,6 +48,7 @@
 //!
 //! Pure: no I/O.
 
+use crate::short_hash::short_sha16 as digest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -386,11 +387,6 @@ pub(crate) fn revision(value: &impl Serialize) -> Option<u64> {
     Some(u64::from_be_bytes(Sha256::digest(bytes)[..8].try_into().ok()?))
 }
 
-/// The first 16 hex chars of `text`'s SHA-256 digest.
-fn digest(text: &str) -> String {
-    hex::encode(Sha256::digest(text.as_bytes()))[..16].to_string()
-}
-
 /// Whether `name` is a claim label: the dispatch's own bookkeeping while a
 /// step runs, never an input.
 #[must_use]
@@ -462,7 +458,7 @@ pub fn trusted_field<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) 
 
 /// The `trusted` field for the trusted comment objects `comments` (REST
 /// issue comments, already filtered to trusted authors): each named
-/// `c<id>@<updated_at>`, so an edit is a change as well as a new comment.
+/// by ID, update time and body digest. Two edits can share a forge timestamp.
 /// `None` (unread) when a comment carries no id or body: a listing that
 /// cannot be read whole proves nothing. Pure.
 #[must_use]
@@ -478,7 +474,7 @@ pub fn trusted_from_comments<'a>(
                 .get("updated_at")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
-            Some((format!("c{id}@{edited}"), body))
+            Some((format!("c{id}@{edited}:{}", digest(body)), body))
         })
         .collect::<Option<Vec<_>>>()?;
     Some(trusted_field(entries.iter().map(|(id, body)| (id.as_str(), *body))))
@@ -512,7 +508,7 @@ pub(crate) fn doctor_comments(comments: &[serde_json::Value]) -> Option<String> 
         let id = c["id"].as_u64()?;
         let body = c["body"].as_str()?;
         if !is_bookkeeping_comment(body) {
-            entries.push((id, c["updated_at"].as_str().unwrap_or_default()));
+            entries.push((id, c["updated_at"].as_str().unwrap_or_default(), digest(body)));
         }
     }
     entries.sort_unstable();
@@ -520,20 +516,25 @@ pub(crate) fn doctor_comments(comments: &[serde_json::Value]) -> Option<String> 
     Some(
         entries
             .into_iter()
-            .fold("d0".to_string(), |previous, (id, edited)| {
-                append_doctor_comment(&previous, id, edited)
+            .fold("d0".to_string(), |previous, (id, edited, body_digest)| {
+                append_doctor_comment(&previous, id, edited, &body_digest)
             }),
     )
 }
 
-fn append_doctor_comment(previous: &str, id: u64, edited: &str) -> String {
-    format!("d{}", digest(&format!("{previous}\n{id}@{edited}")))
+fn append_doctor_comment(previous: &str, id: u64, edited: &str, body_digest: &str) -> String {
+    format!("d{}", digest(&format!("{previous}\n{id}@{edited}:{body_digest}")))
 }
 
 impl InputFingerprint {
     /// Extend only the comment component of the Doctor's claim. Its CI,
     /// reviews and other inputs stay exactly as observed before the run.
-    pub(crate) fn append_doctor_proof(&mut self, id: u64, edited: &str) -> Option<()> {
+    pub(crate) fn append_doctor_proof(
+        &mut self,
+        id: u64,
+        edited: &str,
+        body_digest: &str,
+    ) -> Option<()> {
         let (comments, reviews) = self
             .trusted
             .as_deref()?
@@ -542,8 +543,11 @@ impl InputFingerprint {
         if !comments.starts_with('d') || reviews.contains('/') {
             return None;
         }
-        self.trusted =
-            Some(trusted_inputs(&append_doctor_comment(comments, id, edited), reviews, None));
+        self.trusted = Some(trusted_inputs(
+            &append_doctor_comment(comments, id, edited, body_digest),
+            reviews,
+            None,
+        ));
         Some(())
     }
 }
