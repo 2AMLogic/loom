@@ -14596,8 +14596,10 @@ function record_write_command(word, text,   verb, changed, cdable_change, value,
             conditional_stack_end = k
             conditional_stack_entry = glued ? glued : i
         }
-        if (verb == "popd") pd_form = popd_form(words, arg, count)
-        else pd_form = pushd_form(words, arg, count)
+        if (verb == "popd") {
+            pd_form = popd_form(words, arg, count)
+            pd_nocd = pd_form == "nocd"
+        } else pd_form = pushd_form(words, arg, count)
         if (qsplit_op[k] == "||" && pd_form != "none" && pd_form != "other" &&
             !write_negated && !control_depth && !write_case_list[i] && !sw_pending) {
             moves = verb == "pushd" ? !pd_nocd : pd_form == "cd" && pd_top
@@ -16378,7 +16380,7 @@ function write_directory_lookup(path,   name, cwd, entries, count, j, base, cand
 # Classify a partially quoted absolute path using its unquoted value (#4933,
 # #5363). Keep the spelling for the shell-layer dollar and mktemp checks:
 # an unresolved leading variable supplies its own root at runtime (#7294).
-function write_cd_destination(cwd, path,   plain, literal, ids, count, j, dest, result) {
+function write_cd_destination(cwd, path,   plain, literal) {
     if (path == UNK) return 0
     plain = strip_cd_quoting(path)
     if (plain ~ /^\// || write_cd_variable_root(plain)) return cwd_id(path)
@@ -16387,13 +16389,7 @@ function write_cd_destination(cwd, path,   plain, literal, ids, count, j, dest, 
     # the operand alone so quotes in the incoming filesystem path stay literal.
     literal = cmdword_static(path)
     if (!CMDW_UNKNOWN && dot_directory(literal)) return cwd
-    if (cwd in cwd_path) return cwd_id(cwd_path[cwd] "/" path)
-    count = split(cwd, ids, " ")
-    for (j = 1; j <= count; j++) {
-        dest = cwd_id(cwd_path[ids[j]] "/" path)
-        result = j == 1 ? dest : join_cwds(result, dest)
-    }
-    return result
+    return cwd_id(cwd_path[cwd] "/" path)
 }
 # The logical parent of a directory may differ from the physical
 # parent of a symlink. Probe the logical spelling in this common case.
@@ -16499,7 +16495,6 @@ function replace_write_directory(word, conditional,   size, slot, entry, prefix,
     size = RLENGTH
     slot = substr(word, 10, size - 11) + 0
     if (!slot) return
-    if (index(pd_top, ":")) pd_top = -1
     if (pd_top == -1) return
     entry = pd_top
     while (entry && ++depth < slot) { prefix[depth] = entry; entry = pd_prev[entry] }
@@ -16533,7 +16528,7 @@ function track_dirstack_assignment(text,   words, count, arg, word, declaration,
         if (declaration && word ~ /^-/) continue
         if (word ~ /^DIRSTACK\[/ && word ~ /\]\+?=/) {
             seen = 1
-            replace_write_directory(word, conditional || arg < count)
+            track_write_directory("assign", word, conditional || arg < count)
         } else if (declaration && index(word, "DIRSTACK")) {
             pd_top = -1
             stack_change = i
@@ -16552,11 +16547,24 @@ function saved_write_destination(entry,   path) {
     saved_directory_status = write_stack_chdir_status(path)
     return write_cd_destination(curcwd, path)
 }
-# Evaluate one path push or ordinary pop against one incoming history.
-# Leave its success state in curcwd/pd_top and return the chdir status.
-function write_stack_step(verb, nocd,   path, status, dest) {
+# Evaluate one operation against a single cwd/stack pair. Leave its
+# success state in curcwd/pd_top and return the status of the stack builtin.
+function write_directory_step(verb, operand, conditional, joined_cd,   path, status, dest) {
+    if (verb == "cd") {
+        if (joined_cd) {
+            operand = write_directory_lookup(operand)
+            if (directory_lookup_failed) return 0
+        }
+        curcwd = write_cd_destination(curcwd, operand)
+        return 0
+    }
+    if (verb == "assign") {
+        replace_write_directory(operand, conditional)
+        return 0
+    }
+    if (verb == "rotate") return rotate_write_stack()
     if (verb == "pushd") {
-        if (nocd) save_write_directory(pd_arg, 1)
+        if (pd_nocd) save_write_directory(pd_arg, 1)
         else {
             path = write_directory_lookup(pd_arg)
             status = write_stack_chdir_status(path)
@@ -16567,10 +16575,10 @@ function write_stack_step(verb, nocd,   path, status, dest) {
     } else {
         if (!pd_top) return 1
         if (pd_top == -1) {
-            if (!nocd) curcwd = 0
+            if (!pd_nocd) curcwd = 0
             return -1
         }
-        if (!nocd) {
+        if (!pd_nocd) {
             curcwd = saved_write_destination(pd_top)
             status = saved_directory_status
         }
@@ -16578,53 +16586,73 @@ function write_stack_step(verb, nocd,   path, status, dest) {
     }
     return status + 0
 }
-# A failed push or pop leaves its own incoming stack in place. Collect its
-# failures separately so && sees only successes and the list boundary can
-# join the paths again. No history is discarded to meet the limit.
-function track_write_stack(verb, nocd,   histories, count, j, pair, cwd, top, status, successes, failures, failure) {
-    save_write_directory_state("stack-input")
+# Apply the operation to every history before joining. Stack builtin
+# failures feed the list boundary separately from the success path.
+function track_write_directory(verb, operand, conditional,   histories, count, j, pair, cwd, top, status, successes, failures, failure, joined_cd, rotation, early_failure) {
+    joined_cd = verb == "cd" && index(pd_top, ":")
+    rotation = verb == "rotate"
+    early_failure = write_command_prefixed || write_options_redirected || glued
+    save_write_directory_state("directory-input")
     count = split(directory_histories(curcwd, pd_top), histories, " ")
     failure = "builtin-failure" SUBSEP i
-    delete entry_cwd["stack-success"]
+    delete entry_cwd["directory-success"]
     for (j = 1; j <= count; j++) {
         split(histories[j], pair, ":")
         curcwd = cwd = pair[1] + 0
         pd_top = top = pair[2] + 0
-        status = write_stack_step(verb, nocd)
+        status = write_directory_step(verb, operand, conditional, joined_cd)
         if (status != 1) successes++
         # The scanner also checks a skipped && continuation. For a single
         # known failure it already has the hypothetical success state.
-        if (status != 1 || count == 1) collect_write_directory("stack-success")
+        if (status != 1 || count == 1) collect_write_directory("directory-success")
+        # Plain cd does not prove its status. Keep a possible unchanged
+        # directory paired with its own stack after a join.
+        if (joined_cd && !same_write_directory(curcwd, cwd)) {
+            curcwd = cwd
+            collect_write_directory("directory-success")
+        }
         if (status != 0) {
             curcwd = cwd
-            pd_top = top
+            # A rotation can reorder the stack before a failed chdir.
+            if (!rotation) pd_top = top
             collect_write_directory(failure)
             failures++
         }
     }
-    restore_write_directory("stack-input")
-    if (failures && !write_command_prefixed && !write_options_redirected && !glued) {
+    if (verb == "cd" || verb == "assign") {
+        restore_write_directory("directory-success")
+        return
+    }
+    restore_write_directory("directory-input")
+    # A redirection or assignment can fail before Bash rotates any entries.
+    if (rotation && early_failure) {
+        collect_write_directory(failure)
+        failures++
+    }
+    if (failures && (rotation || !early_failure)) {
         restore_write_directory(failure)
-        if (stack_failure_entry[pd_last_segment]) stack_failure_entry[pd_last_segment] = failure
+        if (stack_failure_entry[pd_last_segment]) {
+            stack_failure_entry[pd_last_segment] = failure
+            delete stack_failure_reordered[pd_last_segment]
+        }
     }
     status = !failures ? 0 : (successes ? -1 : 1)
     if (!assume_stack_chdir_success(status)) return
-    if ("stack-success" in entry_cwd) restore_write_directory("stack-success")
+    if ("directory-success" in entry_cwd) restore_write_directory("directory-success")
     else {
         curcwd = 0
         pd_top = -1
     }
     stack_change = i
-    if (!nocd) cwd_change = i
+    if (!pd_nocd) cwd_change = i
 }
 function rotate_write_stack(   entry, depth, slot, entries, j, dest) {
-    if (pd_top == -1 || index(pd_top, ":")) {
-        pd_top = -1
-        if (!pd_nocd) pend_unknown = 1
-        return
+    if (pd_top == -1) {
+        if (!pd_nocd) curcwd = 0
+        return -1
     }
-    if (!pd_top) return
     if (pd_form == "swap") {
+        if (!pd_top) return 1
         dest = saved_write_destination(pd_top)
         pd_top = pd_prev[pd_top]
         save_write_directory(curcwd)
@@ -16633,9 +16661,9 @@ function rotate_write_stack(   entry, depth, slot, entries, j, dest) {
         # rotates the saved entries but keeps the actual cwd at slot zero.
         for (entry = pd_top; entry; entry = pd_prev[entry]) entries[++depth] = entry
         slot = substr(pd_index, 2) + 0
-        if (slot > depth) return
+        if (slot > depth) return 1
         if (substr(pd_index, 1, 1) == "-") slot = depth - slot
-        if (!slot) return
+        if (!slot) return 0
         if (!pd_nocd) dest = saved_write_destination(entries[slot])
         pd_top = 0
         for (j = depth; j > 0; j--) {
@@ -16644,16 +16672,10 @@ function rotate_write_stack(   entry, depth, slot, entries, j, dest) {
             else save_write_directory(curcwd)
         }
     }
-    if (pd_nocd) return
-    # A failed redirection or prefix assignment can stop Bash before it
-    # reaches the reordering, even when the directory itself is inaccessible.
-    if (saved_directory_status != 0 && (write_options_redirected || write_command_prefixed || glued))
-        pd_top = -1
-    if (assume_stack_chdir_success(saved_directory_status)) {
-        # A set produced by join_cwds already contains only known directories.
-        if (saved_directory_status != 0 && (dest in cwd_path) && !known_cwd_candidate(dest)) dest = 0
-        curcwd = dest
-    }
+    if (pd_nocd) return 0
+    if (saved_directory_status != 0 && dest && !known_cwd_candidate(dest)) dest = 0
+    curcwd = dest
+    return saved_directory_status
 }
 # sw_is_intro(w) -- a word after which bash expects a command, so that a `(`
 # directly after it opens a subshell (#17077). `{` and `!` count only as whole
@@ -17193,7 +17215,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     # trusted again for the rest of the command.
                     pd_top = -1
                     pend_unknown = 1
-                } else if (pd_top) track_write_stack("popd", pd_form == "nocd")
+                } else if (pd_top) track_write_directory("popd")
                 continue
             }
             if (stack_builtin == "pushd" && pd_form != "path") {
@@ -17203,7 +17225,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     if (pd_form == "other") {
                         pd_top = -1
                         if (!pd_nocd) pend_unknown = 1
-                    } else rotate_write_stack()
+                    } else track_write_directory("rotate")
                 }
                 continue
             }
@@ -17219,13 +17241,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             if (cdk == "cd" || stack_builtin == "pushd") {
                 emit_redirs(redirect_cwd)   # this command redirections open in the incoming cwd (repo#600 review)
                 if (stack_builtin == "pushd") {
-                    track_write_stack("pushd", pd_nocd)
+                    track_write_directory("pushd")
                 } else {
                     cwd_change = i
-                    if (cdtok != "" && cdtok != "-") {
-                        if (index(pd_top, ":")) pd_top = -1
-                        curcwd = write_cd_destination(curcwd, write_cd_arg(cdtok))
-                    }
+                    if (cdtok != "" && cdtok != "-") track_write_directory("cd", write_cd_arg(cdtok))
                 }
                 continue
             }

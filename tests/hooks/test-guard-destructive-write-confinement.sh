@@ -2935,6 +2935,34 @@ assert_deny_reason_matches "write-confinement (#16995): exceeding eight distinct
     'mkdir -p src; pushd .; pushd .; pushd .; pushd .; pushd .; pushd .; pushd .; pushd .; popd; mkdir -p artifacts' \
     'Unknown working directories' "$WT_LINKED_DIR"
 
+# The first push may fail after mkdir. The root history has an empty stack,
+# while the src history has the root saved.
+_build_push=$'mkdir -p src/build\npushd src'
+assert_write_cwds "write-confinement (#16995): a relative cd preserves the saved directory in each history" \
+    "$_build_push"$'\ncd build\npopd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/build"
+assert_write_cwds "write-confinement (#16995): a relative cd can leave either incoming directory in place" \
+    "$_build_push"$'\ncd build\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts \
+    "$WT_LINKED_DIR" "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/build" "$WT_LINKED_DIR/src/build"
+assert_write_cwds "write-confinement (#16995): cd dot preserves the saved directory in each history" \
+    "$_build_push"$'\ncd .\npopd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
+assert_write_cwds "write-confinement (#16995): a stack swap restores each history independently" \
+    "$_build_push"$'\npushd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
+assert_write_cwds "write-confinement (#16995): an indexed rotation restores each history independently" \
+    "$_build_push"$'\npushd +1\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
+assert_write_cwds "write-confinement (#16995): a stack-only rotation retains the cwd and its updated stack" \
+    "$_build_push"$'\npushd -n +1\npopd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src"
+assert_write_cwds "write-confinement (#16995): a failed redirection can leave either directory in place before a rotation" \
+    'pushd -n .; pushd src || pwd; pushd +1 < missing-rotation-input; mkdir -p artifacts' \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src"
+assert_write_cwds "write-confinement (#16995): assigning an absent slot preserves each history" \
+    "$_build_push"$'\nDIRSTACK[2]="$PWD"\npopd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
+assert_write_cwds "write-confinement (#16995): assigning an existing slot uses the cwd of that history" \
+    'pushd src || pwd; DIRSTACK[1]="$PWD"; popd; mkdir -p artifacts' \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src"
+
+assert_write_cwds "write-confinement (#16995): a negative zero index succeeds on an empty stack" \
+    'pushd -0 && pushd src; mkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/src"
+
 # Ordinary worktree commands from the review keep their allowed verdicts.
 assert_allow "write-confinement (#16962): a successful push and pop with an exit fallback allow a worktree write" \
     'pushd src >/dev/null && popd >/dev/null || exit 1; mkdir -p .' "$WT_LINKED_DIR"
