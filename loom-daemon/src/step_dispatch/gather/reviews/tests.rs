@@ -1,9 +1,11 @@
 use super::*;
-use crate::comment_trust::records::reviews::fetch_page;
+use crate::comment_trust::TrustPolicy;
 use crate::env_test_support::EnvGuard;
 use crate::gh_invocation::test_support::stub;
+use crate::step_dispatch::gather::threads::ForgeRepo;
 use crate::step_dispatch::gather::{tests::row, MAX_INPUT_READS};
 use serde_json::{json, Value};
+use std::time::Instant;
 
 fn review(id: u64) -> Value {
     json!({"id": id, "state": "APPROVED", "body": "Reviewed",
@@ -37,14 +39,21 @@ esac"#,
     fs::write(root.join("second"), response(&reviews[100..], None)).unwrap();
     let fingerprint = ReviewInputs::from_records(&reviews).unwrap().fingerprint;
     let policy = TrustPolicy::default();
+    let repo = ForgeRepo::github(root, "o/r");
+    let trust = policy.digest();
     let tick = |budget: usize| {
         let budget = Cell::new(budget);
+        let reader = ThreadReader {
+            repo: &repo,
+            policy: &policy,
+            trust: &trust,
+            tick: Instant::now(),
+        };
         let mut complete = Vec::new();
         for pr in 1..=6 {
-            let observed =
-                reviews_for_row(root, "o/r", &row(pr, &[], "", true), &budget, &policy, |cursor| {
-                    fetch_page("o/r", pr, root, cursor)
-                });
+            let observed = reviews_for_row(&reader, &row(pr, &[], "", true), &budget, |cursor| {
+                repo.review_page(pr, cursor)
+            });
             if let Some(observed) = observed {
                 assert_eq!(observed.fingerprint, fingerprint);
                 complete.push(pr);
@@ -115,13 +124,22 @@ fn gitea_resumes_at_its_own_endpoint_and_discards_a_failed_prefix() {
         None,
         vec!["maintainer".into()],
     );
+    let repo = ForgeRepo::new(root, "o/r");
+    let trust = policy.digest();
     let tick = |slots| {
-        reviews_for_row(root, "o/r", &row(9, &[], "", true), &Cell::new(slots), &policy, |cursor| {
-            fetch_page("o/r", 9, root, cursor)
+        let reader = ThreadReader {
+            repo: &repo,
+            policy: &policy,
+            trust: &trust,
+            tick: Instant::now(),
+        };
+        reviews_for_row(&reader, &row(9, &[], "", true), &Cell::new(slots), |cursor| {
+            repo.review_page(9, cursor)
         })
     };
     assert!(tick(1).is_none());
     assert!(tick(1).is_none(), "HTTP failure leaves the listing unavailable");
+    assert!(tick(2).is_none(), "restart one page per tick after the failure");
     assert!(tick(2).is_none(), "short pages can reflect a server-side limit");
     let listing = tick(1).unwrap();
     let mut dismissed = second;
@@ -163,10 +181,18 @@ fn invalid_continuations_never_publish_the_partial_reviews() {
             },
         ]
         .into_iter();
-        let result =
-            reviews_for_row(tmp.path(), "o/r", &row, &Cell::new(2), &policy, |_| pages.next());
+        let repo = ForgeRepo::github(tmp.path(), "o/r");
+        let trust = policy.digest();
+        let mut reader = ThreadReader {
+            repo: &repo,
+            policy: &policy,
+            trust: &trust,
+            tick: Instant::now(),
+        };
+        let result = reviews_for_row(&reader, &row, &Cell::new(2), |_| pages.next());
         assert!(result.is_none());
-        let result = reviews_for_row(tmp.path(), "o/r", &row, &Cell::new(1), &policy, |at| {
+        reader.tick = Instant::now();
+        let result = reviews_for_row(&reader, &row, &Cell::new(1), |at| {
             assert!(at.is_none(), "a bad continuation restarts at the first page");
             Some(ReviewPage {
                 records: Vec::new(),
@@ -191,8 +217,15 @@ fn a_partial_walk_restarts_when_the_row_or_trust_changes() {
         vec!["reviewer".into()],
     );
     let mut row = row(1, &[], "", true);
+    let repo = ForgeRepo::github(tmp.path(), "o/r");
     let first_page = |row: &RestIssue, policy: &TrustPolicy| {
-        let result = reviews_for_row(tmp.path(), "o/r", row, &Cell::new(1), policy, |cursor| {
+        let reader = ThreadReader {
+            repo: &repo,
+            policy,
+            trust: &policy.digest(),
+            tick: Instant::now(),
+        };
+        let result = reviews_for_row(&reader, row, &Cell::new(1), |cursor| {
             assert!(cursor.is_none(), "a different revision starts at page one");
             Some(ReviewPage {
                 records: vec![review(1)],

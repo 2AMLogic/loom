@@ -283,6 +283,19 @@ pub(crate) fn gh_read_for_repo(
     }
 }
 
+/// A single routed request for a caller that charges each attempt to a budget.
+pub(crate) fn gh_read_once_for_repo(
+    op: &'static str,
+    args: &[&str],
+    repo_root: &Path,
+    repo: &str,
+) -> CmdOutcome {
+    match guarded(op, AccessIntent::Read, args, repo_root, false, Some(repo), DEFAULT_TIMEOUT) {
+        Ok(inv) => inv.single_attempt().run(),
+        Err(out) => out,
+    }
+}
+
 /// A JSON-decoding read ([`crate::cmd_out::decode_json`] over [`gh_read`]).
 /// Callers pass `--json <fields>` and **no `--jq`**.
 pub fn gh_read_json<T, F>(

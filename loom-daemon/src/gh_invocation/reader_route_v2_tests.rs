@@ -192,6 +192,23 @@ fn is_rate_limited(f: &Failure) -> bool {
 // ===== spill, shed, gate =====
 
 #[test]
+fn a_budgeted_read_withdraws_the_failed_reader_and_retries_on_the_next_call() {
+    let p = pool(OK, LIMITED, OK);
+    let now = SystemTime::now();
+    let read = || p.read("budgeted", ReadClass::Hygiene).single_attempt();
+    let (out, withdrawn, _) = p.run(read(), &[], now);
+    assert!(
+        matches!(out, GhCompletion::Captured(Completion::Exited(out)) if !out.status.success())
+    );
+    assert_eq!(p.who(), [Who::R2]);
+    assert_eq!(withdrawn.len(), 1);
+    assert!(is_rate_limited(&withdrawn[0].2));
+    let (out, _, _) = p.run(read(), &[&withdrawn[0].0], now);
+    assert!(matches!(out, GhCompletion::Captured(Completion::Exited(out)) if out.status.success()));
+    assert_eq!(p.who(), [Who::R2, Who::R1]);
+}
+
+#[test]
 fn a_hygiene_read_spills_to_the_next_reader_then_sheds_without_the_writer() {
     let p = pool(OK, LIMITED, OK);
     let (out, withdrawn, asked) =

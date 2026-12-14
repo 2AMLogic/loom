@@ -12,6 +12,29 @@ fn final_review_page(json: &[u8]) -> Option<crate::comment_trust::records::revie
     })
 }
 
+fn final_comment_page(
+    json: &[u8],
+) -> Option<crate::comment_trust::records::pages::RecordPage<u32>> {
+    Some(crate::comment_trust::records::pages::RecordPage {
+        records: serde_json::from_slice(json).ok()?,
+        next: None,
+        total: None,
+    })
+}
+
+fn thread_reader<'a>(
+    repo: &'a ForgeRepo,
+    policy: &'a crate::comment_trust::TrustPolicy,
+    trust: &'a str,
+) -> ThreadReader<'a> {
+    ThreadReader {
+        repo,
+        policy,
+        trust,
+        tick: Instant::now(),
+    }
+}
+
 pub(crate) fn row(number: u32, labels: &[&str], body: &str, pr: bool) -> RestIssue {
     RestIssue {
         number,
@@ -1718,6 +1741,8 @@ mod held_at_head {
         .enumerate()
         {
             let slug = format!("example/hold-input-case-{n}");
+            let repo = ForgeRepo::github(Path::new("."), &slug);
+            let trust = policy.digest();
             let row = row(5, &["loom:pr", "loom:blocked"], "", true);
             let mut marker = markers(Some(HEAD));
             marker.hold_at = parse_time(at);
@@ -1730,7 +1755,7 @@ mod held_at_head {
                 None,
                 &HashSet::new(),
                 |_| {
-                    reviews_for_row(Path::new("."), &slug, &row, &budget, &policy, |_| {
+                    reviews_for_row(&thread_reader(&repo, &policy, &trust), &row, &budget, |_| {
                         output.and_then(|s| final_review_page(s.as_bytes()))
                     })
                 },
@@ -1763,7 +1788,7 @@ mod held_at_head {
                 );
                 let mut retried = false;
                 let observed =
-                    reviews_for_row(Path::new("."), &slug, &row, &budget, &policy, |_| {
+                    reviews_for_row(&thread_reader(&repo, &policy, &trust), &row, &budget, |_| {
                         retried = true;
                         final_review_page(b"[]")
                     });
@@ -1804,22 +1829,18 @@ mod held_at_head {
             .map(|r| (r.number, markers(Some(HEAD))))
             .collect();
         let mut reads = 0;
+        let repo = ForgeRepo::github(Path::new("."), "example/seven-held");
+        let trust = policy.digest();
         let mut tick = || {
             let budget = std::cell::Cell::new(MAX_INPUT_READS);
+            let reader = thread_reader(&repo, &policy, &trust);
             let mut items = step_item::classify(&inputs);
             let result =
                 hold_at_recorded_head(&mut items, &heads, &records, None, &HashSet::new(), |pr| {
-                    reviews_for_row(
-                        Path::new("."),
-                        "example/seven-held",
-                        &rows[(pr - 1) as usize],
-                        &budget,
-                        &policy,
-                        |_| {
-                            reads += 1;
-                            final_review_page(b"[]")
-                        },
-                    )
+                    reviews_for_row(&reader, &rows[(pr - 1) as usize], &budget, |_| {
+                        reads += 1;
+                        final_review_page(b"[]")
+                    })
                 });
             (result, items)
         };
@@ -1833,6 +1854,115 @@ mod held_at_head {
         assert_eq!(second.held, count as usize);
         assert!(second.time_only.is_empty());
         assert_eq!(reads, count);
+    }
+
+    #[test]
+    fn a_failed_review_continuation_leaves_room_for_another_held_prs_release() {
+        use crate::comment_trust::records::reviews::{Cursor, ReviewPage};
+        use crate::step_dispatch::outcome_ledger::OutcomeLedger;
+        use crate::step_dispatch::reeval_ladder::advance;
+
+        let policy = crate::comment_trust::TrustPolicy::default();
+        let trust = policy.digest();
+        let repo = ForgeRepo::github(Path::new("."), "example/failed-review-continuation");
+        let held = parse_time(Some(RECORD_TIME)).unwrap();
+        let (body, rung) = advance("", StepRole::ChampionMerge, held, Some(HEAD), None);
+        let marker = PullMarkers {
+            champion_hold: true,
+            ..markers(Some(HEAD))
+        };
+        let rows = [5, 6].map(|pr| row(pr, &["loom:pr", "loom:blocked"], &body, true));
+        let heads: HashMap<_, _> = rows.iter().map(|r| (r.number, HEAD.into())).collect();
+        let records = HashMap::from([(5, marker.clone()), (6, marker.clone())]);
+        let inputs = build_inputs(
+            &rows,
+            rows.iter()
+                .map(|r| pull_from_row(r, marker.clone()))
+                .collect(),
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        );
+        let outcome = OutcomeLedger::default();
+        for minute in 1..=5 {
+            let now = held + chrono::Duration::minutes(minute);
+            assert!(now < rung.next);
+            let reader = thread_reader(&repo, &policy, &trust);
+            let budget = Cell::new(MAX_INPUT_READS);
+            let mut items = step_item::classify(&inputs);
+            let mut calls = Vec::new();
+            let holds = hold_at_recorded_head(
+                &mut items,
+                &heads,
+                &records,
+                None,
+                &HashSet::new(),
+                |pr| {
+                    let mut row = rows.iter().find(|r| r.number == pr).unwrap().clone();
+                    if minute == 5 && pr == 5 {
+                        row.updated_at = Some(now.to_rfc3339());
+                    }
+                    reviews_for_row(&reader, &row, &budget, |cursor| {
+                        let page = match cursor {
+                            Some(Cursor::GitHub(cursor)) => cursor.parse::<usize>().unwrap(),
+                            None => 1,
+                            _ => unreachable!(),
+                        };
+                        calls.push((pr, page));
+                        if pr == 5 && page == MAX_INPUT_READS {
+                            return None;
+                        }
+                        let submitted = if pr == 5 {
+                            held - chrono::Duration::minutes(1)
+                        } else {
+                            now
+                        };
+                        Some(ReviewPage {
+                            records: vec![serde_json::json!({
+                                "id": page as u64, "state": "CHANGES_REQUESTED", "body": "Review finding",
+                                "submitted_at": submitted.to_rfc3339(), "last_edited_at": null,
+                                "user": {"login": "reviewer"}, "author_association": "MEMBER",
+                            })],
+                            next: (pr == 5).then(|| Cursor::GitHub((page + 1).to_string())),
+                            total: None,
+                        })
+                    })
+                },
+            );
+            assert!(holds.time_only.contains(&5), "a prefix remains unavailable");
+            let inputs = draw_inputs(items, &rows, |_, _| None);
+            let gathered = Gathered {
+                reevals: ladder_state_for_draw(&rows, now, &heads, &inputs),
+                heads: heads.clone(),
+                inputs,
+                ..Default::default()
+            };
+            let candidates = weigh_gathered(&gathered, &outcome, now).pool;
+            match minute {
+                1 => {
+                    assert_eq!(
+                        calls,
+                        (1..=MAX_INPUT_READS)
+                            .map(|page| (5, page))
+                            .collect::<Vec<_>>()
+                    );
+                    assert!(candidates.is_empty());
+                }
+                2 => {
+                    assert_eq!(calls, [(5, 1), (6, 1)]);
+                    assert_eq!(candidates.len(), 1);
+                    assert_eq!(candidates[0].item.pr, Some(6));
+                    assert!(candidates[0]
+                        .item
+                        .hold_observation
+                        .unwrap()
+                        .reviews
+                        .is_some());
+                }
+                5 => assert_eq!(calls, [(5, 1)], "new row revision restarts the paced walk"),
+                _ => assert_eq!(calls, [(5, (minute - 1) as usize)]),
+            }
+        }
     }
 
     /// #16722: a trusted comment written before the hold and edited after
@@ -2365,6 +2495,7 @@ fn a_tracker_vetoes_the_queue_label_write_and_the_line_names_the_writer() {
 /// #16722: a drawn scoped step's inputs, from the draw's own reads only.
 mod step_inputs {
     use super::*;
+    use crate::step_dispatch::input_fingerprint::{Comparison, InputFingerprint};
     use serde_json::{json, Value};
 
     const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -2547,6 +2678,236 @@ mod step_inputs {
             since: std::time::Instant::now(),
             now: now(),
         }
+    }
+
+    fn doctor_inputs(
+        reader: &ThreadReader<'_>,
+        row: &RestIssue,
+        budget: &Cell<usize>,
+    ) -> Option<InputFingerprint> {
+        let rows = std::slice::from_ref(row);
+        let mut items = classify_rows(rows, &IssueFacts::default());
+        assert_eq!(items[0].step(), Some(Step::Doctor));
+        fill_step_inputs(
+            &mut items,
+            rows,
+            &mut InputSource {
+                heads: &HashMap::from([(row.number, HEAD.into())]),
+                checks: worklist(Some(&summaries("success"))),
+                base: &mut |_| base_tip_cached(reader.repo, "stack/base", budget),
+                auth: "",
+                time_only_holds: &HashSet::new(),
+                listing: &mut |row| reader.comments(row, budget),
+                reviews: &mut |row| {
+                    reviews_for_row(reader, row, budget, |cursor| {
+                        reader.repo.review_page(row.number, cursor)
+                    })
+                },
+            },
+        );
+        items.remove(0).inputs
+    }
+
+    fn trusted_pr_comment(id: u64) -> Value {
+        json!({"id": id, "body": "Please inspect the fix", "created_at": "2026-12-03T10:00:00Z",
+            "updated_at": "2026-12-03T10:00:00Z", "user": {"login": "maintainer"},
+            "author_association": "MEMBER"})
+    }
+
+    #[test]
+    #[serial_test::serial(loom_config_env)]
+    fn doctor_charges_comment_pages_and_retries_to_the_shared_budget() {
+        use crate::env_test_support::EnvGuard;
+        use crate::gh_invocation::test_support::stub;
+        use std::fs;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let gh = stub(
+            root,
+            "gh",
+            r#"shift
+while [ "$1" = -H ]; do shift 2; done
+case "$1" in
+  */git/ref/heads/stack/base) echo '{"object":{"type":"commit","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}' ;;
+  graphql) echo '{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}' ;;
+  *'/issues/5/comments?per_page=100&page='*)
+    page="${1##*page=}"
+    echo "$page" >> comment-calls
+    if [ "$page" = 7 ] && [ ! -e failed ]; then touch failed; exit 1; fi
+    cat "page-$page" ;;
+  *) exit 1 ;;
+esac"#,
+        );
+        let _env = EnvGuard::set("LOOM_GH_BIN", gh);
+        let repo = ForgeRepo::github(root, "budgeted/doctor");
+        let policy = crate::comment_trust::TrustPolicy::default();
+        let trust = policy.digest();
+        let mut row = row(5, &["loom:changes-requested"], "", true);
+        // No row count to infer whether the first six pages are the entire thread.
+        row.comments = None;
+        let records: Vec<_> = (1..=601).map(trusted_pr_comment).collect();
+        for (index, comments) in records.chunks(100).enumerate() {
+            let link = if index == 6 {
+                String::new()
+            } else {
+                format!("Link: <https://api.github.com/repos/budgeted/doctor/issues/5/comments?page={}>; rel=\"next\"\r\n", index + 2)
+            };
+            fs::write(
+                root.join(format!("page-{}", index + 1)),
+                format!(
+                    "HTTP/2.0 200 OK\r\n{link}\r\n{}",
+                    serde_json::to_string(comments).unwrap()
+                ),
+            )
+            .unwrap();
+        }
+        let budget = Cell::new(MAX_INPUT_READS);
+        let reader = thread_reader(&repo, &policy, &trust);
+        assert!(base_tip_cached(&repo, "stack/base", &budget).is_some());
+        let reviews =
+            reviews_for_row(&reader, &row, &budget, |cursor| repo.review_page(5, cursor)).unwrap();
+        assert_eq!(budget.get(), MAX_INPUT_READS - 2);
+
+        let calls = || fs::read_to_string(root.join("comment-calls")).unwrap();
+        let draw = |slots| {
+            let budget = Cell::new(slots);
+            let reader = thread_reader(&repo, &policy, &trust);
+            let inputs = doctor_inputs(&reader, &row, &budget);
+            (inputs, budget.get())
+        };
+        let (inputs, left) = draw(MAX_INPUT_READS);
+        assert!(inputs.is_none());
+        assert_eq!(left, 0);
+        assert_eq!(calls(), "1\n2\n3\n4\n5\n6\n");
+        let (inputs, left) = draw(MAX_INPUT_READS);
+        assert!(inputs.is_none());
+        assert_eq!(left, MAX_INPUT_READS - 1);
+        assert!(calls().ends_with("6\n7\n"), "the next tick resumed at page seven");
+        for page in 1..=6 {
+            let (inputs, left) = draw(MAX_INPUT_READS);
+            assert!(inputs.is_none());
+            assert_eq!(left, MAX_INPUT_READS - 1);
+            assert_eq!(calls().lines().last().unwrap(), page.to_string());
+        }
+        let (inputs, left) = draw(MAX_INPUT_READS);
+        assert_eq!(left, MAX_INPUT_READS - 1);
+        let inputs = inputs.expect("only the last page makes the inputs complete");
+        let comments = crate::step_dispatch::input_fingerprint::doctor_comments(&records).unwrap();
+        assert_eq!(
+            inputs.trusted,
+            Some(crate::step_dispatch::input_fingerprint::trusted_inputs(
+                &comments,
+                &reviews.fingerprint,
+                None
+            ))
+        );
+        let warm = draw(0)
+            .0
+            .expect("a complete listing is reusable without a read");
+        assert_eq!(warm.compare(&inputs, Step::Doctor.as_str()), Comparison::Equal);
+        assert_eq!(calls().lines().count(), 14);
+    }
+
+    #[test]
+    #[serial_test::serial(loom_config_env)]
+    fn a_gitea_doctor_reads_its_own_base_and_thread_with_github_entries_already_cached() {
+        use crate::env_test_support::EnvGuard;
+        use crate::gh_invocation::test_support::stub;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        const NATIVE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const GITHUB: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let gh = stub(
+            root,
+            "gh",
+            r#"shift
+while [ "$1" = -H ]; do shift 2; done
+echo "$1" >> gh-calls
+case "$1" in
+  */git/ref/heads/stack/base) echo '{"object":{"type":"commit","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}' ;;
+  *'/issues/5/comments?per_page=100&page=1')
+    printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '[{"id":42,"body":"Please inspect the fix","created_at":"2026-12-03T10:00:00Z","updated_at":"2026-12-03T10:00:00Z","user":{"login":"maintainer"}}]' ;;
+  graphql) echo '{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}' ;;
+  *) exit 1 ;;
+esac"#,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let _env = EnvGuard::set("LOOM_GH_BIN", gh)
+            .and_set("LOOM_FORGE_TYPE", Some("gitea".as_ref()))
+            .and_set("GITEA_URL", Some(url.as_ref()))
+            .and_set("GITEA_TOKEN", Some("synthetic-token".as_ref()))
+            .and_set("GITEA_USERNAME", None);
+        let native_comment = trusted_pr_comment(101);
+        let replies = [
+            (
+                "/api/v1/repos/owner/shared/branches/stack/base",
+                json!({"commit": {"id": NATIVE}}),
+            ),
+            ("/api/v1/repos/owner/shared/issues/5/comments", json!([native_comment.clone()])),
+            ("/api/v1/repos/owner/shared/pulls/5/reviews?limit=50&page=1", json!([])),
+        ];
+        let server = std::thread::spawn(move || {
+            for (path, payload) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+                let body = payload.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let policy = crate::comment_trust::TrustPolicy::new(
+            crate::forge_identity::FleetLogins::default(),
+            None,
+            vec!["maintainer".into()],
+        );
+        let trust = policy.digest();
+        let mut row = row(5, &["loom:changes-requested"], "", true);
+        row.comments = Some(1);
+        let github = ForgeRepo::github(root, "owner/shared");
+        let native = ForgeRepo::new(root, "owner/shared");
+        let budget = Cell::new(MAX_INPUT_READS);
+        let github_inputs =
+            doctor_inputs(&thread_reader(&github, &policy, &trust), &row, &budget).unwrap();
+        assert_eq!(github_inputs.base.as_deref(), Some(GITHUB));
+        assert_eq!(budget.get(), 3);
+        let native_inputs =
+            doctor_inputs(&thread_reader(&native, &policy, &trust), &row, &budget).unwrap();
+        assert_eq!(native_inputs.base.as_deref(), Some(NATIVE));
+        assert_eq!(budget.get(), 0);
+        let expected =
+            crate::step_dispatch::input_fingerprint::doctor_comments(&[native_comment]).unwrap();
+        let reviews = ReviewInputs::from_records(&[]).unwrap();
+        assert_eq!(
+            native_inputs.trusted,
+            Some(crate::step_dispatch::input_fingerprint::trusted_inputs(
+                &expected,
+                &reviews.fingerprint,
+                None
+            ))
+        );
+        assert_ne!(native_inputs.trusted, github_inputs.trusted);
+        let warm = doctor_inputs(&thread_reader(&native, &policy, &trust), &row, &budget)
+            .expect("native inputs stay usable without a read");
+        assert_eq!(warm.compare(&native_inputs, Step::Doctor.as_str()), Comparison::Equal);
+        assert_eq!(
+            std::fs::read_to_string(root.join("gh-calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        server.join().unwrap();
     }
 
     fn fill(
@@ -3611,31 +3972,40 @@ fn a_short_comment_page_is_retried_without_another_row_update() {
     let slug = "example/short-hold-listing";
     let policy = crate::comment_trust::TrustPolicy::default();
     let trust = policy.digest();
+    let repo = ForgeRepo::github(Path::new("."), slug);
     let mut row = row(5, &["loom:pr", "loom:blocked"], "", true);
     row.updated_at = Some("2026-12-03T12:00:00Z".into());
-    let comment = |body: &str| {
+    let comment = |id: u64, body: &str| {
         serde_json::json!({
-            "user": {"login": "maintainer"}, "author_association": "MEMBER", "body": body,
+            "id": id, "user": {"login": "maintainer"}, "author_association": "MEMBER", "body": body,
             "created_at": "2026-12-03T11:00:00Z"
         })
     };
-    let hold =
-        comment("<!-- champion:critical-file-hold -->\n<!-- champion:hold-state head=abcdef0 -->");
+    let hold = comment(
+        1,
+        "<!-- champion:critical-file-hold -->\n<!-- champion:hold-state head=abcdef0 -->",
+    );
     let short = serde_json::json!([hold]).to_string();
-    let fresh = serde_json::json!([hold, comment("Please review this hold again.")]).to_string();
+    let fresh = serde_json::json!([hold, comment(2, "Please review this hold again.")]).to_string();
     let tick = |row: &RestIssue, response: &str| {
         let mut fetched = false;
-        let (markers, _) =
-            pull_markers(slug, std::slice::from_ref(row), &HashMap::new(), 0, &trust, |row| {
-                let records = backstop_comments_cached(slug, row, &trust).or_else(|| {
-                    read_comment_listing(slug, row, &policy, || {
+        let reader = thread_reader(&repo, &policy, &trust);
+        let (markers, _) = pull_markers(
+            &repo,
+            std::slice::from_ref(row),
+            &HashMap::new(),
+            0,
+            &trust,
+            |row, budget| {
+                let records = reader
+                    .comment_pages(row, budget, |_| {
                         fetched = true;
-                        Some(response.as_bytes().to_vec())
+                        final_comment_page(response.as_bytes())
                     })
-                    .ok()
-                })?;
+                    .ok()?;
                 Some(TrustedComments::filtered(&policy, records))
-            });
+            },
+        );
         (markers, fetched)
     };
     row.comments = Some(1);
@@ -3644,7 +4014,9 @@ fn a_short_comment_page_is_retried_without_another_row_update() {
     row.comments = Some(2);
     let (markers, fetched) = tick(&row, &short);
     assert!(markers.is_empty() && fetched);
-    assert!(backstop_comments_cached(slug, &row, &trust).is_none());
+    assert!(thread_reader(&repo, &policy, &trust)
+        .cached_comments(&row)
+        .is_none());
     let (markers, fetched) = tick(&row, &fresh);
     assert!(fetched && markers[&5].newer_hold_input);
     let (markers, fetched) = tick(&row, "");
@@ -3677,9 +4049,13 @@ fn a_live_thread_establishes_an_explicit_release_when_the_mirror_omits_its_count
                 .unwrap();
         let rows = &worklist.repos[slug].rows;
         assert_eq!(rows[0].comments, count);
-        let (markers, _) = pull_markers(slug, rows, &HashMap::new(), 0, &policy.digest(), |r| {
-            let records =
-                read_comment_listing(slug, r, &policy, || Some(thread.as_bytes().to_vec())).ok()?;
+        let repo = ForgeRepo::github(Path::new("."), slug);
+        let trust = policy.digest();
+        let reader = thread_reader(&repo, &policy, &trust);
+        let (markers, _) = pull_markers(&repo, rows, &HashMap::new(), 0, &trust, |r, budget| {
+            let records = reader
+                .comment_pages(r, budget, |_| final_comment_page(thread.as_bytes()))
+                .ok()?;
             Some(TrustedComments::filtered(&policy, records))
         });
         let pull = pull_from_row(&rows[0], markers.get(&5).cloned().unwrap_or_default());
@@ -3700,7 +4076,7 @@ fn a_live_thread_establishes_an_explicit_release_when_the_mirror_omits_its_count
         );
         if count == Some(0) {
             assert!(markers.is_empty());
-            assert!(backstop_comments_cached(slug, &rows[0], &policy.digest()).is_none());
+            assert!(reader.cached_comments(&rows[0]).is_none());
             assert_eq!(items[0].verdict, Verdict::Pass(PassReason::Blocked));
         } else {
             assert!(markers[&5].newer_hold_input);
@@ -3782,7 +4158,9 @@ fn an_open_replaced_orphan_is_skipped_on_budget_exhaustion_and_read_failure() {
         .verdict
     };
 
-    let (markers, reads) = pull_markers(slug, &rows, &full, 0, "trust", |row| {
+    let repo = ForgeRepo::github(Path::new("."), slug);
+    let (markers, reads) = pull_markers(&repo, &rows, &full, 0, "trust", |row, budget| {
+        take_input_read(budget)?;
         let pr = row.number;
         assert_ne!(pr, original, "the original is beyond the first tick's budget");
         Some(TrustedComments::filtered(&policy, Vec::new()))
@@ -3790,7 +4168,8 @@ fn an_open_replaced_orphan_is_skipped_on_budget_exhaustion_and_read_failure() {
     assert_eq!(reads, MAX_MARKER_READS as u64);
     assert_eq!(verdict(markers), Verdict::Pass(PassReason::OrphanStackMarkersUnknown));
 
-    let (markers, reads) = pull_markers(slug, &rows, &full, 0, "trust", |row| {
+    let (markers, reads) = pull_markers(&repo, &rows, &full, 0, "trust", |row, budget| {
+        take_input_read(budget)?;
         let pr = row.number;
         assert_eq!(pr, original, "the first eight threads are cached");
         None
@@ -3798,7 +4177,8 @@ fn an_open_replaced_orphan_is_skipped_on_budget_exhaustion_and_read_failure() {
     assert_eq!(reads, 1);
     assert_eq!(verdict(markers), Verdict::Pass(PassReason::OrphanStackMarkersUnknown));
 
-    let (markers, reads) = pull_markers(slug, &rows, &full, 0, "trust", |row| {
+    let (markers, reads) = pull_markers(&repo, &rows, &full, 0, "trust", |row, budget| {
+        take_input_read(budget)?;
         let pr = row.number;
         assert_eq!(pr, original, "a failed read was not cached");
         let replacement = serde_json::json!({
@@ -3821,6 +4201,7 @@ fn an_open_replaced_orphan_is_skipped_on_budget_exhaustion_and_read_failure() {
 fn a_trust_policy_change_rereads_the_cached_thread_markers_and_reviews() {
     use serde_json::json;
     let slug = "example/trust-policy-change";
+    let repo = ForgeRepo::github(Path::new("."), slug);
     let mut row = row(5, &["loom:pr", "loom:blocked"], "", true);
     row.updated_at = Some("2026-12-03T12:00:00Z".into());
     row.comments = Some(2);
@@ -3847,17 +4228,23 @@ fn a_trust_policy_change_rereads_the_cached_thread_markers_and_reviews() {
     let tick = |policy: &crate::comment_trust::TrustPolicy| {
         let trust = policy.digest();
         let mut fetched = false;
-        let (markers, _) =
-            pull_markers(slug, std::slice::from_ref(&row), &HashMap::new(), 0, &trust, |row| {
-                let records = backstop_comments_cached(slug, row, &trust).or_else(|| {
-                    read_comment_listing(slug, row, policy, || {
+        let reader = thread_reader(&repo, policy, &trust);
+        let (markers, _) = pull_markers(
+            &repo,
+            std::slice::from_ref(&row),
+            &HashMap::new(),
+            0,
+            &trust,
+            |row, budget| {
+                let records = reader
+                    .comment_pages(row, budget, |_| {
                         fetched = true;
-                        Some(thread.as_bytes().to_vec())
+                        final_comment_page(thread.as_bytes())
                     })
-                    .ok()
-                })?;
+                    .ok()?;
                 Some(TrustedComments::filtered(policy, records))
-            });
+            },
+        );
         (markers[&5].newer_hold_input, fetched)
     };
     assert_eq!(tick(&narrow), (false, true));
@@ -3874,7 +4261,8 @@ fn a_trust_policy_change_rereads_the_cached_thread_markers_and_reviews() {
     let budget = std::cell::Cell::new(MAX_INPUT_READS);
     let read = |policy: &crate::comment_trust::TrustPolicy| {
         let mut fetched = false;
-        let reviews = reviews_for_row(Path::new("."), slug, &row, &budget, policy, |_| {
+        let trust = policy.digest();
+        let reviews = reviews_for_row(&thread_reader(&repo, policy, &trust), &row, &budget, |_| {
             fetched = true;
             final_review_page(listing.as_bytes())
         })

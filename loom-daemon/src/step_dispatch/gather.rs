@@ -74,6 +74,7 @@
 //! Champion re-checks the blockers itself (`champion-targeted.md`, `--issue`
 //! step 1).
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1102,7 +1103,7 @@ impl<T> ThreadEntry<T> {
     }
 }
 
-type MarkerCache = HashMap<(String, u32), ThreadEntry<PullMarkers>>;
+type MarkerCache = HashMap<(ForgeRepo, u32), ThreadEntry<PullMarkers>>;
 
 fn marker_cache() -> &'static Mutex<MarkerCache> {
     static CACHE: OnceLock<Mutex<MarkerCache>> = OnceLock::new();
@@ -1133,15 +1134,15 @@ pub(crate) fn needs_pull_markers(row: &RestIssue, pull: Option<&RestPull>) -> bo
 /// took (`loom.discovery.live_reads.markers`, #12317). `thrash_heads` is the
 /// multi-reviewer thrash bound's streak length (#17167).
 fn pull_markers(
-    slug: &str,
+    repo: &ForgeRepo,
     rows: &[RestIssue],
     full: &HashMap<u32, RestPull>,
     thrash_heads: usize,
     trust: &str,
-    mut read_thread: impl FnMut(&RestIssue) -> Option<TrustedComments>,
+    mut read_thread: impl FnMut(&RestIssue, &Cell<usize>) -> Option<TrustedComments>,
 ) -> (HashMap<u32, PullMarkers>, u64) {
     let mut out = HashMap::new();
-    let mut reads = 0usize;
+    let budget = Cell::new(MAX_MARKER_READS);
     let cache = || {
         marker_cache()
             .lock()
@@ -1153,7 +1154,7 @@ fn pull_markers(
         .iter()
         .filter(|r| needs_pull_markers(r, full.get(&r.number)))
     {
-        let key = (slug.to_string(), row.number);
+        let key = (repo.clone(), row.number);
         // The lock is held only for the lookup and the insert, never across
         // the comment read: several repos are gathered at once (#12256).
         let cached = cache()
@@ -1164,21 +1165,18 @@ fn pull_markers(
             out.insert(row.number, markers);
             continue;
         }
-        if reads >= MAX_MARKER_READS {
-            continue;
-        }
-        reads += 1;
         // A review and its hold notice can share a timestamp. On a miss read
         // the live thread, so an older TTL-cached listing cannot be memoized
         // under the new comment count.
-        let Some(trusted) = read_thread(row) else {
+        let Some(trusted) = read_thread(row, &budget) else {
             continue;
         };
-        let markers = PullMarkers::from_trusted_bounded(&trusted, slug, row.number, thrash_heads);
+        let markers =
+            PullMarkers::from_trusted_bounded(&trusted, &repo.slug, row.number, thrash_heads);
         cache().insert(key, ThreadEntry::new(row, trust, markers.clone()));
         out.insert(row.number, markers);
     }
-    (out, reads as u64)
+    (out, (MAX_MARKER_READS - budget.get()) as u64)
 }
 
 type GateCache = HashMap<(String, u32), (Option<String>, Vec<crate::promotion_author::Stamp>)>;
@@ -1244,84 +1242,20 @@ fn gate_stamps(
     out
 }
 
-/// Trusted comments for an observed issue row. Both row fields must match:
-/// a new comment can share its predecessor's update timestamp.
-type BackstopCache = HashMap<(String, u32), ThreadEntry<Vec<serde_json::Value>>>;
-
-fn backstop_cache() -> &'static Mutex<BackstopCache> {
-    static CACHE: OnceLock<Mutex<BackstopCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub(super) fn backstop_comments_cached(
-    slug: &str,
-    row: &RestIssue,
-    trust: &str,
-) -> Option<Vec<serde_json::Value>> {
-    backstop_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&(slug.to_string(), row.number))
-        .filter(|entry| entry.matches(row, trust))
-        .map(|entry| entry.value.clone())
-}
-
-/// A miss must reach the live endpoint. Validate the total before filtering
-/// authors or populating either the thread cache or the derived marker cache.
-fn read_comment_listing(
-    slug: &str,
-    row: &RestIssue,
-    policy: &crate::comment_trust::TrustPolicy,
-    read: impl FnOnce() -> Option<Vec<u8>>,
-) -> Result<Vec<serde_json::Value>, StepInputSkip> {
-    let bytes = read().ok_or(StepInputSkip::NoListing)?;
-    let all = crate::comment_trust::parse_listing(&bytes).ok_or(StepInputSkip::NoListing)?;
-    if row
-        .comments
-        .is_some_and(|count| all.len() != count as usize)
-    {
-        return Err(StepInputSkip::CountMismatch);
-    }
-    let comments = policy.filter(all);
-    backstop_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            (slug.into(), row.number),
-            ThreadEntry::new(row, &policy.digest(), comments.clone()),
-        );
-    Ok(comments)
-}
-
-pub(super) fn backstop_comments_read(
-    slug: &str,
-    root: &Path,
-    row: &RestIssue,
-) -> Result<Vec<serde_json::Value>, StepInputSkip> {
-    let _discovery = crate::gh_invocation::purpose::discovery();
-    let policy = crate::comment_trust::TrustPolicy::for_root(root);
-    read_comment_listing(slug, row, &policy, || {
-        crate::comment_trust::records::fetch_comment_listing(
-            slug,
-            &row.number.to_string(),
-            root,
-            false,
-        )
-    })
-}
-
 /// Spend one read from this tick's budget, if any remain.
 fn take_input_read(budget: &std::cell::Cell<usize>) -> Option<()> {
     (budget.get() > 0).then(|| budget.set(budget.get() - 1))
 }
 
 mod reviews;
+mod threads;
 use reviews::{reviews_for_row, ReviewInputs};
+use threads::{ForgeRepo, ThreadReader};
 
 /// A base branch's tip as last read for a repository (#16722): when it was
 /// read, and the tip (`None`: the read failed, kept as long as a good one,
 /// so a base the forge will not answer is not asked every tick).
-type BaseTipCache = HashMap<(String, String), (Instant, Option<String>)>;
+type BaseTipCache = HashMap<(ForgeRepo, String), (Instant, Option<String>)>;
 
 fn base_tip_cache() -> &'static Mutex<BaseTipCache> {
     static CACHE: OnceLock<Mutex<BaseTipCache>> = OnceLock::new();
@@ -1333,12 +1267,11 @@ fn base_tip_cache() -> &'static Mutex<BaseTipCache> {
 /// `None`. The lock is held for the lookup and for the insert, never across
 /// the read.
 fn base_tip_cached(
-    slug: &str,
-    root: &Path,
+    repo: &ForgeRepo,
     base: &str,
     budget: &std::cell::Cell<usize>,
 ) -> Option<String> {
-    let key = (slug.to_string(), base.to_string());
+    let key = (repo.clone(), base.to_string());
     let cached = base_tip_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1349,32 +1282,12 @@ fn base_tip_cached(
         return tip;
     }
     take_input_read(budget)?;
-    let tip = base_tip_read(slug, root, base);
+    let tip = repo.base_tip(base);
     base_tip_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(key, (Instant::now(), tip.clone()));
     tip
-}
-
-/// `GET repos/{slug}/git/ref/heads/{base}`: the commit the branch points at,
-/// lowercased; `None` when the read fails or names anything else.
-fn base_tip_read(slug: &str, root: &Path, base: &str) -> Option<String> {
-    // #12310: the base-tip read is discovery.
-    let _discovery = crate::gh_invocation::purpose::discovery();
-    let path = format!("repos/{slug}/git/ref/heads/{base}");
-    let outcome = crate::script_helpers::gh_read("step.base_tip", &["api", &path], root, true);
-    let out = outcome.ok_output()?;
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let object = value.get("object")?;
-    if object.get("type").and_then(serde_json::Value::as_str) != Some("commit") {
-        return None;
-    }
-    object
-        .get("sha")
-        .and_then(serde_json::Value::as_str)
-        .filter(|sha| !sha.is_empty())
-        .map(str::to_ascii_lowercase)
 }
 
 /// One workspace's items, read from the forge (module docs). `Ok(None)` when
@@ -1521,11 +1434,18 @@ pub fn list(
     // #17167: the thrash bound's streak length, read once per gather.
     let thrash_heads = crate::hyperparams::review_thrash_heads(root);
     let trust = policy.digest();
-    let (markers, marker_reads) = pull_markers(&slug, &rows, &full, thrash_heads, &trust, |row| {
-        let comments = backstop_comments_cached(&slug, row, &trust)
-            .or_else(|| backstop_comments_read(&slug, root, row).ok())?;
-        Some(TrustedComments::filtered(&policy, comments))
-    });
+    let repo = ForgeRepo::new(root, &slug);
+    let threads = ThreadReader {
+        repo: &repo,
+        policy: &policy,
+        trust: &trust,
+        tick: gather_start,
+    };
+    let (markers, marker_reads) =
+        pull_markers(&repo, &rows, &full, thrash_heads, &trust, |row, budget| {
+            let comments = threads.comments(row, budget).ok()?;
+            Some(TrustedComments::filtered(&policy, comments))
+        });
     let mut pulls: Vec<PullInput> = rows
         .iter()
         .filter(|r| r.is_pull_request)
@@ -1662,7 +1582,7 @@ pub fn list(
         .filter(|i| i.step() == Some(Step::Judge))
         .filter_map(Item::target)
         .collect();
-    let backstop_reads = std::cell::Cell::new(0u64);
+    let backstop_budget = Cell::new(MAX_MARKER_READS);
     if !judge_prs.is_empty() && crate::judge_backstop::enabled() {
         let rows_of: HashMap<u32, &RestIssue> = rows
             .iter()
@@ -1679,16 +1599,11 @@ pub fn list(
             &labels,
             MAX_MARKER_READS,
             Utc::now(),
+            |pr| rows_of.get(&pr).and_then(|r| threads.cached_comments(r)),
             |pr| {
                 rows_of
                     .get(&pr)
-                    .and_then(|r| backstop_comments_cached(&slug, r, &trust))
-            },
-            |pr| {
-                backstop_reads.set(backstop_reads.get() + 1);
-                rows_of
-                    .get(&pr)
-                    .and_then(|r| backstop_comments_read(&slug, root, r).ok())
+                    .and_then(|r| threads.comments(r, &backstop_budget).ok())
             },
         );
         if backstop > 0 {
@@ -1706,6 +1621,7 @@ pub fn list(
         &heads,
         Path::new(&gh_bin),
         Instant::now(),
+        |row, budget| threads.comments(row, budget).ok(),
     );
     if holds_lifted > 0 {
         log::debug!(
@@ -1748,10 +1664,7 @@ pub fn list(
     let input_budget = std::cell::Cell::new(MAX_INPUT_READS);
     let auth = crate::champion_hold::standing_auth_digest(root);
     let read_reviews = |row: &RestIssue| {
-        reviews_for_row(root, &slug, row, &input_budget, &policy, |cursor| {
-            let _discovery = crate::gh_invocation::purpose::discovery();
-            crate::comment_trust::records::reviews::fetch_page(&slug, row.number, root, cursor)
-        })
+        reviews_for_row(&threads, row, &input_budget, |cursor| repo.review_page(row.number, cursor))
     };
     let hold_checks =
         hold_at_recorded_head(&mut items, &heads, &markers, Some(&auth), &released, |pr| {
@@ -1788,8 +1701,7 @@ pub fn list(
             },
             base: &mut |pr| {
                 base_tip_cached(
-                    &slug,
-                    root,
+                    &repo,
                     full.get(&pr)?
                         .base_ref
                         .as_deref()
@@ -1799,13 +1711,7 @@ pub fn list(
             },
             auth: &auth,
             time_only_holds: &hold_checks.time_only,
-            listing: &mut |row| {
-                if let Some(comments) = backstop_comments_cached(&slug, row, &trust) {
-                    return Ok(comments);
-                }
-                take_input_read(&input_budget).ok_or(StepInputSkip::NoListing)?;
-                backstop_comments_read(&slug, root, row)
-            },
+            listing: &mut |row| threads.comments(row, &input_budget),
             reviews: &mut |row| read_reviews(row),
         },
     );
@@ -1813,7 +1719,7 @@ pub fn list(
     snapshot.note_live_reads(
         landed_reads,
         marker_reads
-            + backstop_reads.get()
+            + (MAX_MARKER_READS - backstop_budget.get()) as u64
             + u64::try_from(hold_reads).unwrap_or(u64::MAX)
             + u64::try_from(MAX_INPUT_READS - input_budget.get()).unwrap_or(u64::MAX),
         ci_fallbacks.get(),

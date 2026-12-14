@@ -1,18 +1,16 @@
 //! Trusted review inputs. A partial listing may resume on the next tick,
 //! but only its final page makes a fingerprint available to the draw.
 
-use super::{parse_time, take_input_read, ThreadEntry, THREAD_TTL};
-use crate::comment_trust::records::reviews::{Cursor, ReviewListing, ReviewPage};
-use crate::comment_trust::TrustPolicy;
+use super::parse_time;
+use super::threads::{ThreadCache, ThreadReader};
+use crate::comment_trust::records::reviews::{Cursor, ReviewPage};
 use crate::forge_listing::RestIssue;
 use crate::step_dispatch::input_fingerprint;
+use crate::step_dispatch::input_fingerprint::StepInputSkip;
 
 use chrono::{DateTime, Utc};
 use std::cell::Cell;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::OnceLock;
 
 /// Review identity and ordering evidence from a complete trusted listing.
 /// A dismissal can postdate the latest submission.
@@ -66,76 +64,19 @@ impl ReviewInputs {
     }
 }
 
-enum ReviewState {
-    Reading(ReviewListing),
-    Complete(ReviewInputs),
-}
-
-impl Default for ReviewState {
-    fn default() -> Self {
-        Self::Reading(ReviewListing::default())
-    }
-}
-
-// A row has its own lock so an in-flight page cannot replace another
-// reader's newer observation, or block a different PR's request.
-type Slot = Arc<Mutex<Option<ThreadEntry<ReviewState>>>>;
-type ReviewCache = HashMap<(PathBuf, String, u32), (Instant, Slot)>;
-
 pub(super) fn reviews_for_row(
-    root: &Path,
-    slug: &str,
+    reader: &ThreadReader<'_>,
     row: &RestIssue,
     budget: &Cell<usize>,
-    policy: &TrustPolicy,
-    mut read: impl FnMut(Option<&Cursor>) -> Option<ReviewPage>,
+    read: impl FnMut(Option<&Cursor>) -> Option<ReviewPage>,
 ) -> Option<ReviewInputs> {
-    static CACHE: OnceLock<Mutex<ReviewCache>> = OnceLock::new();
-    let key = (root.to_path_buf(), slug.to_owned(), row.number);
-    let slot = {
-        let mut cache = CACHE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !cache.contains_key(&key) {
-            if budget.get() == 0 {
-                return None;
-            }
-            // Drop abandoned walks as well as expired completed observations.
-            cache.retain(|_, (at, slot)| at.elapsed() < THREAD_TTL || Arc::strong_count(slot) > 1);
-        }
-        let (at, slot) = cache
-            .entry(key)
-            .or_insert_with(|| (Instant::now(), Slot::default()));
-        *at = Instant::now();
-        Arc::clone(slot)
-    };
-    let mut slot = slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let trust = policy.digest();
-    // Taking the entry before I/O drops a failed prefix. A spent budget
-    // leaves the cursor in place for the next tick at the same revision.
-    let mut entry = slot
-        .take()
-        .filter(|e| e.matches(row, &trust) && e.read_at.elapsed() < THREAD_TTL)
-        .unwrap_or_else(|| ThreadEntry::new(row, &trust, ReviewState::default()));
-    if let ReviewState::Reading(walk) = &mut entry.value {
-        while take_input_read(budget).is_some() {
-            let complete = walk.read_page(&mut read, |record| policy.trusts_json(record))?;
-            entry.read_at = Instant::now();
-            if complete {
-                entry.value = ReviewState::Complete(ReviewInputs::from_records(&walk.records)?);
-                break;
-            }
-        }
-    }
-    let observed = match &entry.value {
-        ReviewState::Complete(reviews) => Some(reviews.clone()),
-        ReviewState::Reading(_) => None,
-    };
-    *slot = Some(entry);
-    observed
+    static CACHE: OnceLock<ThreadCache<Cursor, ReviewInputs>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| ThreadCache::new(true))
+        .read(reader, row, budget, read, |walk| {
+            ReviewInputs::from_records(&walk.records).ok_or(StepInputSkip::NoListing)
+        })
+        .ok()
 }
 
 #[cfg(test)]

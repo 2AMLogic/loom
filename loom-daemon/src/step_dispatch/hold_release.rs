@@ -25,6 +25,7 @@
 //! The daemon line: each hold is logged once, the first tick its record is
 //! read ([`note_trip`]), with the repo, PR, count and role.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -33,7 +34,6 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use super::gather::{backstop_comments_cached, backstop_comments_read};
 use super::review_lane_park::{self, Held};
 use crate::cli::pr_lease::{write_target, Gh};
 use crate::forge_listing::RestIssue;
@@ -214,6 +214,7 @@ pub fn release_holds(
     heads: &HashMap<u32, String>,
     gh_bin: &Path,
     now: Instant,
+    mut read_comments: impl FnMut(&RestIssue, &Cell<usize>) -> Option<Vec<Value>>,
 ) -> (usize, usize) {
     let held: Vec<&RestIssue> = rows
         .iter()
@@ -224,7 +225,7 @@ pub fn release_holds(
         review_lane_park::observe_holds(slug, &held_numbers, []);
         return (0, 0);
     }
-    let mut reads = 0usize;
+    let budget = Cell::new(MAX_HOLD_RELEASE_READS);
     let mut lifted = 0usize;
     let mut seen: Vec<(u32, Option<Held>)> = Vec::new();
     let entry = |hold: &Hold, comment: u64, began: DateTime<Utc>, failing: Vec<String>| Held {
@@ -241,25 +242,13 @@ pub fn release_holds(
         root: root.to_path_buf(),
         write_repo: write_target(root),
     };
-    // Read once, and only when a held row asks for its comments.
-    let mut trust: Option<String> = None;
     for row in held {
         let Some(head) = heads.get(&row.number) else {
             continue;
         };
-        let comments: Option<Vec<Value>> = match backstop_comments_cached(
-            slug,
-            row,
-            trust.get_or_insert_with(|| crate::comment_trust::TrustPolicy::for_root(root).digest()),
-        ) {
-            Some(cached) => Some(cached),
-            None if reads < MAX_HOLD_RELEASE_READS => {
-                reads += 1;
-                backstop_comments_read(slug, root, row).ok()
-            }
-            None => continue,
+        let Some(comments) = read_comments(row, &budget) else {
+            continue;
         };
-        let Some(comments) = comments else { continue };
         let Some((comment, hold, began)) = standing(&comments) else {
             // Someone else's `loom:operator`, or a record already released.
             seen.push((row.number, None));
@@ -275,13 +264,13 @@ pub fn release_holds(
             match lookup_ci(slug, head, now) {
                 Some(ci) => ci,
                 None => {
-                    if reads >= MAX_HOLD_RELEASE_READS {
+                    if budget.get() == 0 {
                         // Out of budget: the hold stands this tick and its
                         // release waits; the breaker counts it all the same.
                         seen.push((row.number, Some(entry(&hold, comment, began, Vec::new()))));
                         continue;
                     }
-                    reads += 1;
+                    budget.set(budget.get() - 1);
                     let ci = read_ci(&gh, head);
                     store_ci(slug, head, ci.clone(), now);
                     ci
@@ -306,7 +295,7 @@ pub fn release_holds(
         }
     }
     review_lane_park::observe_holds(slug, &held_numbers, seen);
-    (lifted, reads)
+    (lifted, MAX_HOLD_RELEASE_READS - budget.get())
 }
 
 #[cfg(test)]

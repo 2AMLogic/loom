@@ -247,6 +247,7 @@ pub(crate) fn fetch_comment_listing_with(
     crate::forge_retry::bounded_option(&mut read, sleep)
 }
 
+pub(crate) mod pages;
 pub(crate) mod reviews;
 pub use reviews::fetch_review_listing;
 

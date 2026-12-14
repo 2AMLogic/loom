@@ -1,7 +1,6 @@
 //! Read exactly one page of formal reviews from the checkout's forge.
 //! The dispatch worker owns the budget and the continuation between ticks.
 
-use std::collections::HashSet;
 use std::path::Path;
 
 use serde_json::Value;
@@ -12,67 +11,15 @@ pub(crate) enum Cursor {
     Gitea(u32),
 }
 
-pub(crate) struct ReviewPage {
-    pub records: Vec<Value>,
-    pub next: Option<Cursor>,
-    pub total: Option<usize>,
-}
-
-#[derive(Default)]
-pub(crate) struct ReviewListing {
-    next: Option<Cursor>,
-    cursors: HashSet<Cursor>,
-    ids: HashSet<u64>,
-    total: Option<usize>,
-    pub(crate) records: Vec<Value>,
-}
-
-impl ReviewListing {
-    /// Reject a moving count, overlapping pages or a looping cursor. An
-    /// empty Gitea page ends the walk even when its configured limit is lower
-    /// than requested. Check any advertised total against all authors.
-    pub(crate) fn read_page(
-        &mut self,
-        read: impl FnOnce(Option<&Cursor>) -> Option<ReviewPage>,
-        keep: impl Fn(&Value) -> bool,
-    ) -> Option<bool> {
-        let page = read(self.next.as_ref())?;
-        if let Some(total) = page.total {
-            if self.total.is_some_and(|expected| expected != total) {
-                return None;
-            }
-            self.total = Some(total);
-        }
-        if let Some(cursor) = &page.next {
-            if self.cursors.len() >= 999 || !self.cursors.insert(cursor.clone()) {
-                return None;
-            }
-        }
-        for record in page.records {
-            if !self.ids.insert(record["id"].as_u64()?) {
-                return None;
-            }
-            if keep(&record) {
-                self.records.push(record);
-            }
-        }
-        self.next = page.next;
-        if self
-            .total
-            .is_some_and(|n| self.ids.len() > n || (self.next.is_none() && self.ids.len() != n))
-        {
-            return None;
-        }
-        Some(self.next.is_none())
-    }
-}
+pub(crate) type ReviewPage = super::pages::RecordPage<Cursor>;
+type ReviewListing = super::pages::RecordListing<Cursor>;
 
 /// The complete raw formal-review listing for callers outside a budgeted
 /// dispatch tick. Both forges share the worker's page and integrity checks.
 #[must_use]
 pub fn fetch_review_listing(repo: &str, number: u32, root: &Path) -> Option<Vec<u8>> {
     let mut walk = ReviewListing::default();
-    while !walk.read_page(|cursor| fetch_page(repo, number, root, cursor), |_| true)? {}
+    while !walk.read_page(|cursor| fetch_page(repo, number, root, cursor, None), |_| true)? {}
     serde_json::to_vec(&walk.records).ok()
 }
 
@@ -81,8 +28,9 @@ pub(crate) fn fetch_page(
     number: u32,
     root: &Path,
     cursor: Option<&Cursor>,
+    budgeted_github_host: Option<&str>,
 ) -> Option<ReviewPage> {
-    if crate::gitea_read::on_gitea(root) {
+    if budgeted_github_host.is_none() && crate::gitea_read::on_gitea(root) {
         let page = match cursor {
             None => 1,
             Some(Cursor::Gitea(page)) => *page,
@@ -139,12 +87,13 @@ pub(crate) fn fetch_page(
         after = format!("endCursor={cursor}");
         args.extend(["-f", &after]);
     }
-    let out = crate::script_helpers::gh_route::gh_read_for_repo(
-        "trust.review_listing",
-        &args,
-        root,
-        repo,
-    );
+    use crate::script_helpers::gh_route::{gh_read_for_repo, gh_read_once_for_repo};
+    let out = if let Some(host) = budgeted_github_host {
+        args.extend(["--hostname", host]);
+        gh_read_once_for_repo("trust.review_listing", &args, root, repo)
+    } else {
+        gh_read_for_repo("trust.review_listing", &args, root, repo)
+    };
     github_page(&out.ok_output()?.stdout)
 }
 
