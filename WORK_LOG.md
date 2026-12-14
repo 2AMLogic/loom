@@ -19,6 +19,16 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-13
 
+- **PR #17007**: fix(guard): scope write-scan assignments to the shell that keeps them
+- **PR #17416**: fix(daemon): route run.list probes to reader pool and rate-limit pending journal warnings
+- **PR #17407**: Export root filesystem capacity separately in host telemetry
+- **PR #16929**: fix(guard): scope write-scan varmap across child-fed heredoc bodies
+- **PR #17097**: fix(guard): track cd with options in the primary-checkout guard
+- **Issue #17289** (closed): guard-destructive-generic.sh: a temporary environment behind >&2 / 2>&1 / >|f, and an eval'd heredoc body behind & or |, still resolve later $NAME write targets (worktree confinement)
+- **Issue #16923** (closed): guard-destructive-generic.sh: assignments the outer shell does not keep (NAME=v cmd, subshell group, pipeline element, background job) resolve later $NAME write targets (worktree confinement)
+- **Issue #17404** (closed): Export root filesystem capacity separately from worktree capacity in host telemetry
+- **Issue #16890** (closed): guard-destructive-generic.sh: an assignment inside a script-fed heredoc body reaches the outer write scan's variable map (worktree confinement)
+- **Issue #17056** (closed): guard-destructive-generic.sh: pcm_seg() does not track a cd with options (cd -P PRIMARY && git commit allows) — primary-checkout mutation guard
 - **PR #17405**: chore(harness): track latest CLIs — codex 0.177.3→0.177.4
 - **PR #17409**: feat: verify process-bound launch records for Codex replays
 - **PR #16966**: fix(guard): track cd with options by its operand, not the word after cd
