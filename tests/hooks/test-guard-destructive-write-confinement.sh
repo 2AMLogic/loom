@@ -2825,6 +2825,16 @@ assert_deny_reason_matches "write-confinement (#16962): cwd=main, builtin popd r
     "pushd /tmp >/dev/null; builtin popd >/dev/null; cp \"$_P16962_SOURCE\" rel.txt" \
     "write to '$_P16962_REL' resolves to the main repository checkout" "$_P16962_MAIN"
 
+# The write is reached only if both builtins succeed. A no-op in place
+# of popd leaves the write in /tmp, so each spelling must cause the restore.
+for _pop16962 in '"popd"' '\popd' 'builtin popd'; do
+    assert_deny_reason_matches "write-confinement (#16962): successful $_pop16962 restores the main checkout" \
+        "pushd /tmp >/dev/null && $_pop16962 >/dev/null && cp \"$_P16962_SOURCE\" rel.txt" \
+        "write to '$_P16962_REL' resolves to the main repository checkout" "$_P16962_MAIN"
+done
+assert_allow "write-confinement (#16962): successful push followed by a no-op keeps the copy in /tmp" \
+    "pushd /tmp >/dev/null && : >/dev/null && cp \"$_P16962_SOURCE\" rel.txt" "$_P16962_MAIN"
+
 # 3. The controls keep their verdicts.
 assert_deny "write-confinement (#16962 control): CWD=worktree, the bare pushd to the main checkout denies" \
     "pushd \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" "$WT_LINKED_DIR"
@@ -2951,6 +2961,41 @@ assert_deny_reason_matches "write-confinement (#16995): printf -v invalidates th
 assert_deny_reason_matches "write-confinement (#16995): printf %n invalidates an earlier scalar proof" \
     'build_dir=src; printf "%n" build_dir; pushd "$build_dir" && mkdir -p artifacts' \
     'Unknown working directories' "$WT_LINKED_DIR"
+
+assert_allow "write-confinement (#16995): printing the current directory preserves CDPATH for a relative push" \
+    'printf "%s\n" "$PWD"; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): redirecting git status preserves CDPATH for a relative push" \
+    'git status --short >/dev/null; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a leading redirect and a quoted argument preserve a scalar path" \
+    "build_dir=\"$WT_LINKED_DIR/src\"; >/dev/null command printf '%s' \"\$PWD\"; pushd \"\$build_dir\" && mkdir -p artifacts" \
+    "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): redirecting both output descriptors preserves the saved stack" \
+    'pushd src && git status --short >/dev/null 2>&1 && pushd && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a redirected scalar push preserves the search path for the next push" \
+    'build_dir=src; pushd "${build_dir}" >/dev/null && pushd debug && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): assigning a progress message preserves an unrelated directory" \
+    "build_dir=\"$WT_LINKED_DIR/src\"; printf -v message '%s' \"\$PWD\"; pushd \"\$build_dir\" && mkdir -p artifacts" \
+    "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): a redirect-only command preserves the following search path" \
+    '>/dev/null; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): an unknown printf format leaves the search path uncertain" \
+    'printf "$format" CDPATH; pushd src && mkdir -p artifacts' 'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a redirect that assigns a shell variable invalidates its value" \
+    'git status <"${CDPATH:=search}"; pushd src && mkdir -p artifacts' 'Unknown working directories' "$WT_LINKED_DIR"
+
+# Long lists can have many more saved stacks than current directories.
+_push_here16995="pushd \"$WT_LINKED_DIR\""
+assert_allow "write-confinement (#16995): all histories of four pushes to the worktree root keep the write there" \
+    "$_push_here16995; $_push_here16995; $_push_here16995; $_push_here16995; mkdir -p artifacts" "$WT_LINKED_DIR"
+mkdir -p "$WT_LINKED_DIR/src/platform/debug/generated"
+assert_allow "write-confinement (#16995): four nested build directories keep every possible write in the worktree" \
+    'pushd src; pushd platform; pushd debug; pushd generated; mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): merging stack histories retains a reachable main checkout" \
+    "$_push_here16995; $_push_here16995; $_push_here16995; $_push_here16995; mkdir -p artifacts" \
+    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
+
+assert_deny "write-confinement (#16995): a pop after merging different saved stacks checks the possible protected destination" \
+    "$_push_here16995; $_push_here16995; $_push_here16995; $_push_here16995; popd && mkdir -p artifacts" "$WT_REPO_LINKED"
 
 # Plain cd still uses the base scanner in common build sequences.
 assert_allow "write-confinement (#16995): cd with a grouped failure handler allows an in-worktree build" \

@@ -14000,6 +14000,25 @@ function stack_entry(cwd, top,   key, id) {
     }
     return stack_ids[key]
 }
+# Once more than eight exact histories meet, keep one state per cwd. A
+# saved stack is still known where all histories for that cwd agree.
+# The separate 32-directory bound also limits work on later relative writes.
+function summarize_directories(states, count,   j, id, cwd, paths, tops, total, result) {
+    for (j = 1; j <= count; j++) {
+        id = states[j]
+        cwd = directory_path[id]
+        if (!(cwd in tops)) {
+            if (++total > 32) return directory_state(UNK, -1)
+            paths[total] = cwd
+            tops[cwd] = directory_top[id]
+        } else if (tops[cwd] != directory_top[id]) tops[cwd] = -1
+    }
+    for (j = 1; j <= total; j++) {
+        cwd = paths[j]
+        result = result (j == 1 ? "" : " ") directory_state(cwd, tops[cwd])
+    }
+    return result
+}
 function join_directories(left, right,   count, states, j, id, seen, total, result) {
     if (left == right || right == "") return left
     if (left == "") return right
@@ -14007,7 +14026,7 @@ function join_directories(left, right,   count, states, j, id, seen, total, resu
     for (j = 1; j <= count; j++) {
         id = states[j]
         if (id in seen) continue
-        if (++total > 8) return directory_state(UNK, -1)
+        if (++total > 8) return summarize_directories(states, count)
         seen[id] = 1
         result = result (result == "" ? "" : " ") id
     }
@@ -14142,10 +14161,12 @@ function change_function_binding(verb, words, count, arg, conditional,   flags, 
 # Output, status and directory builtins preserve pipeline options. External programs
 # run in a child process. The shell inventory rules out other builtins and
 # keywords, and an unparsed wrapper option cannot prove an executable name.
-function command_preserves_options(verb) {
-    if (verb ~ /^(:|true|false|test|\[|return|echo|printf|pwd|cd|pushd|popd)$/) return 1
+function write_external_command(verb) {
     return shell_words != "" && verb !~ /^-/ && verb ~ /^[[:alnum:]_.\/:+-]+$/ &&
         !index(shell_words, "\n" verb "\n")
+}
+function command_preserves_options(verb) {
+    return verb ~ /^(:|true|false|test|\[|return|echo|printf|pwd|cd|pushd|popd)$/ || write_external_command(verb)
 }
 # Only the first equals sign is syntax. Decode the value with the shell
 # word reader, then keep literals the path resolver can substitute verbatim.
@@ -14189,8 +14210,8 @@ function function_commands_known(id,   words, count, k) {
 }
 # Find the terminal command after one or more wrappers. Return 0 for a
 # runtime-dependent word and count + 1 for lookup or rejected syntax.
-function wrapped_verb_index(words, wrapper, count,   arg, word, endopts) {
-    for (arg = 2; arg <= count; arg++) {
+function wrapped_verb_index(words, wrapper, count, first,   arg, word, endopts) {
+    for (arg = first ? first + 1 : 2; arg <= count; arg++) {
         word = cmdword_static(words[arg])
         if (CMDW_UNKNOWN) return 0
         if (!endopts && word == "--") {
@@ -14271,8 +14292,8 @@ function write_rejoin_redirects(text, first,   k) {
 # Split the simple command into words for the option and directory builtins.
 # A redirect and its operand can appear between any two words, even without spaces.
 # The target scan still handles those redirects in the original segment.
-function write_option_words(text, words,   chars, size, pos, start, end, count, op, redirect, operand, c, may_have_array, array_at) {
-    write_options_redirected = write_dup_uncertain = 0
+function write_option_words(text, words, inspect_stack,   chars, size, pos, start, end, count, op, redirect, operand, c, may_have_array, array_at, redirect_effect, syntax) {
+    write_options_redirected = write_dup_uncertain = write_inputs_parsed = 0
     write_has_array = write_array_may_rebind = 0
     write_hd_count = write_hd_stdin = write_hd_strip = 0
     write_hd_word = ""
@@ -14311,6 +14332,7 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
         if (!op) words[++count] = operand
         else {
             redirect = substr(text, pos, op)
+            if (inspect_stack && (redirect ~ /^\{/ || !stack_data_word(operand, 1))) redirect_effect = 1
             if (redirect ~ /[<>]&$/ && !write_dup_ok(redirect, operand)) write_dup_uncertain = 1
             if (redirect ~ /^(0+[<>]|<)/) write_hd_stdin = 0
             if (redirect ~ /<<-?$/ && redirect !~ /<<</) {
@@ -14321,6 +14343,12 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
             }
         }
         pos = end
+    }
+    # For stack input proofs, require a complete simple command with
+    # passive redirect operands. Group syntax belongs to the enclosing scan.
+    if (inspect_stack && !redirect_effect && pos > size) {
+        syntax = cwd_boundary_text(text)
+        write_inputs_parsed = syntax != "\n" && syntax !~ /[(){};]/
     }
     return count
 }
@@ -14343,7 +14371,7 @@ function read_write_set_options(words, count, first,   k, word, enable, option) 
 }
 # Apply a function or option change. A directory-stack builtin is returned
 # to the cwd tracker with its operands from the same simple command.
-function record_write_command(word, text,   verb, changed, value, scope, conditional, words, count, arg, binding, k, known, moves, posix, allexport, limit) {
+function record_write_command(word, text,   verb, changed, value, scope, conditional, words, count, arg, binding, k, known, moves, posix, allexport, limit, preserves_inputs) {
     if (text == "") {
         verb = cmdword_static(word)
         if (verb !~ /^(pushd|popd|:|true|false|exit|shopt|set|unset|readonly|declare|typeset|eval|source|\.|builtin|command)$/ &&
@@ -14355,7 +14383,7 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
     # the same simple command.
     text = write_rejoin_redirects(text, i)
     k = write_redirect_end
-    count = write_option_words(text, words)
+    count = write_option_words(text, words, 1)
     if (!count) return ""
     arg = 2
     verb = cmdword_static(words[1])
@@ -14412,11 +14440,12 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
             conditional_stack_end = k
             conditional_stack_entry = glued ? glued : i
         }
+        preserves_inputs = write_inputs_parsed && !write_command_prefixed && !glued &&
+            stack_data_operands(words, arg, count, 1)
         if (binding_uncertain || write_dup_uncertain) pd_form = "other"
         else if (verb == "popd") pd_form = popd_form(words, arg, count)
         else pd_form = pushd_form(words, arg, count)
-        if (pd_form != "other" && k == i && !write_command_prefixed && text !~ /[(){}]/ &&
-            (!write_options_redirected || cmdword_static(text) != "")) stack_inputs_preserved[i] = 1
+        if (pd_form != "other" && preserves_inputs) stack_inputs_preserved[i] = 1
         pd_end = k
         stack_scope[k] = write_list_scope(sw_depth, write_case_list[i])
         stack_condition[k] = control_condition[control_depth] && stack_condition_succeeds(k)
@@ -16006,61 +16035,102 @@ function printf_output_format(format,   percent) {
     }
     return 1
 }
-# Unmodeled shell effects invalidate proofs based on earlier input. Cache
-# the most recent effect of each kind so each lookup scans only new input.
-function stack_input_barrier(kind,   j, text, width, word, literal, verb, count, words, arg, target, format, syntax) {
-    while (stack_input_checked < i - 1) {
-        j = ++stack_input_checked
-        if (stack_inputs_preserved[j]) continue
-        text = wsegs[j]
-        sub(/^[ \t]+/, "", text)
-        while ((width = match_assignword(text, 1)) > 0) {
-            word = unmask_ws(substr(text, 1, width))
-            sub(/[ \t]+$/, "", word)
-            literal = literal_assignment_word(word)
-            if (literal == "" || literal ~ /^(IFS|DIRSTACK)=/) break
-            text = substr(text, width + 1)
+# A simple scalar read in a data operand need not have a known value.
+# Never use the placeholder to resolve a command, option, target or format.
+function stack_data_word(word, allow_reads,   parts, count, j, name, size) {
+    cmdword_static(word)
+    if (!CMDW_UNKNOWN) return 1
+    if (!allow_reads || !index(word, "$")) return 0
+    count = split(word, parts, /\$/)
+    ob_reset()
+    ob_lit(parts[1])
+    for (j = 2; j <= count; j++) {
+        if (!match(parts[j], /^(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) {
+            ob_lit("$" parts[j])
+            continue
         }
-        if (text == "") continue
-        count = split(text, words, /[ \t]+/)
-        for (arg = 1; arg <= count; arg++) words[arg] = unmask_ws(words[arg])
-        verb = cmdword_static(words[1])
-        arg = 1
-        if (verb == "command" || verb == "builtin") {
-            arg = wrapped_verb_index(words, verb, count)
-            verb = arg && arg <= count ? cmdword_static(words[arg]) : ""
-        }
-        # Use syntax outside quotes when classifying a printf format.
-        syntax = verb == "printf" ? cwd_boundary_text(text) : gsegs[j]
-        if (!entry_functions[j] && syntax != "\n" && syntax !~ /[<>();&]/ &&
-            cmdword_static(unmask_ws(text)) != "") {
-            if (verb == "printf") {
-                target = ""
-                format = cmdword_static(words[++arg])
-                if (format ~ /^-v/) {
-                    target = format == "-v" ? cmdword_static(words[++arg]) : substr(format, 3)
-                    format = cmdword_static(words[++arg])
-                }
-                if (format == "--") format = cmdword_static(words[++arg])
-                if (printf_output_format(format) && (target == "" ||
-                    (target ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && !scoped_attribute(target, cur_chain, scoped_transform, 1)))) {
-                    if (target == "") continue
-                    stack_variable_effect[target] = j
-                    if (target == "DIRSTACK") stack_top_effect = stack_indirect_effect = j
-                    continue
-                }
-            } else if ((command_preserves_options(verb) && verb !~ /^(pushd|popd)$/) ||
-                text ~ /^dirs([ \t]+-[lpv]+)*[ \t]*$/) continue
-            # The scoped resolver records declaration or unset operands.
-            if (verb ~ /^(set|shopt|export|readonly|unset|declare|typeset)$/ &&
-                unmask_ws(text) !~ /(^|[^A-Za-z0-9_])(cdable_vars|DIRSTACK)([^A-Za-z0-9_]|$)/) {
-                stack_scalar_effect = j
-                continue
+        size = RLENGTH
+        name = substr(parts[j], 1, size)
+        gsub(/[{}]/, "", name)
+        if (scoped_attribute(write_var_key(name), cur_chain, scoped_transform, 1) == 2) return 0
+        ob_lit("_" substr(parts[j], size + 1))
+    }
+    cmdword_static(ob_done())
+    return !CMDW_UNKNOWN
+}
+function stack_data_operands(words, arg, count, allow_reads) {
+    for (; arg <= count; arg++)
+        if (!stack_data_word(words[arg], allow_reads)) return 0
+    return 1
+}
+# An output-only printf can read dynamic data. Its options and format must
+# be known because -v names an assignment target and %n can assign indirectly.
+function stack_printf_target(words, arg,   format, target) {
+    format = cmdword_static(words[arg++])
+    if (CMDW_UNKNOWN) return UNK
+    if (format ~ /^-v/) {
+        target = format == "-v" ? cmdword_static(words[arg++]) : substr(format, 3)
+        if (target !~ /^[A-Za-z_][A-Za-z0-9_]*$/ ||
+            scoped_attribute(write_var_key(target), cur_chain, scoped_transform, 1)) return UNK
+        format = cmdword_static(words[arg++])
+        if (CMDW_UNKNOWN) return UNK
+    }
+    if (format == "--") format = cmdword_static(words[arg])
+    return CMDW_UNKNOWN || !printf_output_format(format) ? UNK : target
+}
+function record_stack_input(j, text,   literal, name, words, count, arg, verb, allow_reads, k, target) {
+    count = write_option_words(text, words, 1)
+    for (arg = 1; arg <= count; arg++) {
+        if (words[arg] !~ /^[A-Za-z_][A-Za-z0-9_]*=/) break
+        literal = literal_assignment_word(words[arg])
+        name = substr(literal, 1, index(literal, "=") - 1)
+        if (literal == "" || name ~ /^(IFS|DIRSTACK)$/ ||
+            scoped_attribute(write_var_key(name), cur_chain, scoped_transform, 1)) break
+    }
+    # Includes a command consisting only of assignments or redirects.
+    if (write_inputs_parsed && arg > count) return
+    verb = cmdword_static(words[arg])
+    if (verb == "command" || verb == "builtin") {
+        arg = wrapped_verb_index(words, verb, count, arg)
+        verb = arg && arg <= count ? cmdword_static(words[arg]) : ""
+    }
+    # External commands and output builtins take data. Other builtins can
+    # interpret an argument as an option, shell expression or variable name.
+    allow_reads = verb ~ /^(:|true|false|echo|pwd|printf)$/ || write_external_command(verb)
+    if (write_inputs_parsed && !entry_functions[j] && stack_data_operands(words, arg + 1, count, allow_reads)) {
+        if (verb == "printf") {
+            target = stack_printf_target(words, arg + 1)
+            if (target != UNK) {
+                if (target != "") stack_variable_effect[target] = j
+                if (target == "DIRSTACK") stack_top_effect = stack_indirect_effect = j
+                if (target == "IFS") stack_scalar_effect = j
+                return
             }
+        } else if (command_preserves_options(verb) && verb !~ /^(pushd|popd)$/) return
+        if (verb == "dirs") {
+            for (k = arg + 1; k <= count && cmdword_static(words[k]) ~ /^-[lpv]+$/; k++) { }
+            if (k > count) return
         }
-        if (verb == "printf") stack_indirect_effect = j
-        if (verb == "shopt") stack_maybe_cdable = 1
-        stack_scalar_effect = stack_top_effect = stack_cdpath_effect = j
+        # The scoped resolver records declaration or unset operands.
+        if (verb ~ /^(set|shopt|export|readonly|unset|declare|typeset)$/ &&
+            unmask_ws(text) !~ /(^|[^A-Za-z0-9_])(cdable_vars|DIRSTACK)([^A-Za-z0-9_]|$)/) {
+            stack_scalar_effect = j
+            return
+        }
+    }
+    if (verb == "printf") stack_indirect_effect = j
+    if (verb == "shopt") stack_maybe_cdable = 1
+    stack_scalar_effect = stack_top_effect = stack_cdpath_effect = j
+}
+# Cache the last effect of each kind. A split inside a redirect belongs
+# to the same command. Do not consume the current command as prior input.
+function stack_input_barrier(kind,   j, text) {
+    while (stack_input_checked < i - 1) {
+        j = stack_input_checked + 1
+        text = write_rejoin_redirects(wsegs[j], j)
+        if (write_redirect_end >= i) break
+        stack_input_checked = write_redirect_end
+        if (!stack_inputs_preserved[j]) record_stack_input(j, text)
     }
     if (kind == "swap") return stack_top_effect
     if (kind == "popd") return stack_indirect_effect
