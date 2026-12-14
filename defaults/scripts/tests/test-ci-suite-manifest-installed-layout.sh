@@ -95,6 +95,34 @@ check 1 "$rc" "a missing bare-named entry is still reported"
 contains "$out" "nonexistent suite: test-create-pr-version-check.sh" "names the missing bare entry"
 mv "$victim.bak" "$victim"
 
+echo "test-spawn-freehand.sh in the installed layout"
+
+# Wired upstream (#17428) and shipped with two fixtures it reads from the
+# payload beside its scripts/ tree: runtimes/freehand.json and
+# roles/minimal/doctor.md. Both were looked up under defaults/ only, so the
+# installed suite recorded two false capability failures and then aborted on
+# the missing Doctor contract. From the shipped payload it must run to a
+# zero-failure summary, and a missing shipped fixture must still fail closed.
+DEFAULTS_SRC="$(cd "$SCRIPTS_SRC/.." && pwd)"
+PAYLOAD="$WORK/consumer-spawn"
+mkdir -p "$PAYLOAD/.loom/hooks"
+cp -RL "$SCRIPTS_SRC" "$PAYLOAD/.loom/scripts"
+cp "$DEFAULTS_SRC"/hooks/*.sh "$PAYLOAD/.loom/hooks/"
+cp -RL "$DEFAULTS_SRC/roles" "$PAYLOAD/.loom/roles"
+cp -R "$DEFAULTS_SRC/runtimes" "$PAYLOAD/.loom/runtimes"
+(cd "$PAYLOAD" && git init -q)
+spawn_suite="$PAYLOAD/.loom/scripts/tests/test-spawn-freehand.sh"
+rc=0; out="$(bash "$spawn_suite" 2>&1)" || rc=$?
+check 0 "$rc" "runs green from the shipped payload, with no defaults/"
+contains "$out" " passed, 0 failed ===" "ends with a zero-failure summary"
+dirty=0
+if [[ "$out" == *"FAIL:"* || "$out" == *"No such file or directory"* ]]; then dirty=1; fi
+check 0 "$dirty" "reports no failure and no missing-fixture diagnostic"
+rm "$PAYLOAD/.loom/runtimes/freehand.json"
+rc=0; out="$(bash "$spawn_suite" 2>&1)" || rc=$?
+check 1 "$rc" "a missing shipped fixture fails closed"
+contains "$out" "FAIL: missing fixture" "names the missing fixture"
+
 echo "test-create-pr-version-check.sh in the installed layout"
 
 # T5: wired upstream, so it must pass (not abort) where Loom's root
