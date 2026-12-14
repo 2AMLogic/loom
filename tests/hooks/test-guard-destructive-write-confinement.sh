@@ -6427,6 +6427,21 @@ BODY
 )\"
 echo sample > \"\$REPORT\"" "$WT_LINKED_DIR"
 
+# Directory-stack joins keep each working directory paired with its stack, and
+# prospective directories are retained when confinement follows from an
+# existing ancestor (including a build directory created in the same command).
+mkdir -p "$WT_LINKED_DIR/src"
+assert_allow "write-confinement (#16962): failed-push handler then popd returns to the starting directory" \
+    "dirs -c; pushd ./src || pwd; popd; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): unchecked pushd then popd round trip keeps the starting directory" \
+    "git status --short; pushd ./src; popd; mkdir -p ." "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): first-run build directory created then pushd allows a child write" \
+    "mkdir -p new-build; pushd ./new-build; mkdir -p generated" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): pushd .. from an existing child keeps both candidates known" \
+    "cd ./src; git status --short; pushd ..; mkdir -p ." "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16962): the same round trip from the main checkout still denies" \
+    "dirs -c; pushd ./src || pwd; popd; mkdir -p ." "$WT_REPO_LINKED"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 

@@ -14044,9 +14044,45 @@ function known_cwd_candidate(id,   raw, path) {
     if (!(id in cwd_candidate)) {
         raw = single_cwd(id)
         path = cmdword_static(raw)
-        cwd_candidate[id] = !CMDW_UNKNOWN && path == strip_cd_quoting(raw) && directory_status(path, 1) == 0
+        cwd_candidate[id] = !CMDW_UNKNOWN && path == strip_cd_quoting(raw) && candidate_directory_known(path)
     }
     return cwd_candidate[id]
+}
+# Lexically collapse dot and dot-dot components of a literal absolute path.
+# Returns "" if the path climbs above the root or is not a plain literal.
+function collapse_directory(path,   parts, count, j, out, depth, stack) {
+    if (path !~ /^\// || path ~ /[\047"\\$`[:cntrl:]*?{]/ || index(path, "[")) return ""
+    count = split(path, parts, "/")
+    for (j = 2; j <= count; j++) {
+        if (parts[j] == "" || parts[j] == ".") continue
+        if (parts[j] == "..") {
+            if (!depth) return ""
+            depth--
+        } else stack[++depth] = parts[j]
+    }
+    out = ""
+    for (j = 1; j <= depth; j++) out = out "/" stack[j]
+    return out == "" ? "/" : out
+}
+# A prospective directory is known when it exists and resolves physically to
+# its lexical spelling (no symlinks, so a logical .. equals the physical one),
+# or when it is a not-yet-created descendant of such an existing ancestor, for
+# example a build directory made earlier in the same command.
+function candidate_directory_known(path,   key, anc, rest, tries) {
+    if (directory_status(path, 1) == 0) return 1
+    key = collapse_directory(path)
+    if (key == "" || path ~ /^\/\//) return 0
+    if (path ~ /\/\.\.(\/|$)/) {
+        return system("cd -P " SQ path SQ " 2>/dev/null && /bin/test \"$PWD\" = " SQ key SQ) == 0
+    }
+    # Missing path: walk up to an existing ancestor and verify it physically.
+    anc = key
+    while (anc != "/" && ++tries <= 32) {
+        sub(/\/[^\/]*$/, "", anc)
+        if (anc == "") anc = "/"
+        if (directory_status(anc) == 0) return directory_status(anc, 1) == 0
+    }
+    return 0
 }
 function join_cwds(left, right,   ids, count, nseen, seen, j, id, result) {
     if (same_write_directory(left, right)) return left
@@ -14061,10 +14097,55 @@ function join_cwds(left, right,   ids, count, nseen, seen, j, id, result) {
     }
     return result
 }
-function merge_write_directory(entry, alternatives) {
+function merge_write_directory(entry, alternatives,   pre_cwd, pre_top, pairable) {
+    pre_cwd = curcwd
+    pre_top = pd_top
+    pairable = alternatives && !pd_poisoned && !entry_poisoned[entry] && pd_top != entry_top[entry]
     if (alternatives) curcwd = join_cwds(curcwd, entry_cwd[entry])
     else if (!same_write_directory(curcwd, entry_cwd[entry])) curcwd = 0
     if (pd_top != entry_top[entry] || pd_poisoned != entry_poisoned[entry]) pd_poisoned = 1
+    # Remember which saved stack goes with which working directory, so one
+    # immediately following pop can resolve each alternative separately.
+    pj_set = pairable && curcwd
+    if (pj_set) {
+        pj_cwd_a = pre_cwd; pj_top_a = pre_top
+        pj_cwd_b = entry_cwd[entry]; pj_top_b = entry_top[entry]
+        pj_stamp_cwd = curcwd; pj_stamp_top = pd_top
+    }
+}
+# Pop through a join of two histories. Each alternative pops its own stack;
+# the result is usable only when both end on the same saved history and
+# every destination is a proven directory. Returns 1 when handled.
+function track_write_pop_joined(   k, cwd, top, dest, ntop, ntop_first, result, saved_cur, ok) {
+    if (!pj_set || !pd_poisoned || curcwd != pj_stamp_cwd || pd_top != pj_stamp_top) return 0
+    saved_cur = curcwd
+    ok = 1
+    for (k = 1; k <= 2 && ok; k++) {
+        cwd = k == 1 ? pj_cwd_a : pj_cwd_b
+        top = k == 1 ? pj_top_a : pj_top_b
+        if (!top) { dest = cwd; ntop = 0 }
+        else if (!cwd) ok = 0
+        else {
+            curcwd = cwd
+            dest = saved_write_destination(top)
+            if (saved_directory_status != 0) ok = 0
+            ntop = pd_prev[top]
+        }
+        if (!dest) ok = 0
+        if (k == 1) { result = dest; ntop_first = ntop }
+        else {
+            if (ntop != ntop_first) ok = 0
+            result = join_cwds(result, dest)
+        }
+    }
+    curcwd = saved_cur
+    if (!ok || !result) return 0
+    if (!assume_stack_chdir_success(0)) return 1
+    curcwd = result
+    pd_top = ntop_first
+    pd_poisoned = 0
+    pj_set = 0
+    return 1
 }
 # Accumulate the possible failures independently of the success path being
 # scanned. Stack entries are immutable, so equal tops still identify the
@@ -17038,7 +17119,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     pd_poisoned = 1
                     pend_unknown = 1
                 } else if (pd_poisoned) {
-                    pend_unknown = 1
+                    if (!track_write_pop_joined()) pend_unknown = 1
                 } else if (pd_top) track_write_pop()
                 continue
             }
