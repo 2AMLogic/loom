@@ -286,8 +286,10 @@ assert_deny_reason_matches_env "#600: a relative cd from an unknown cwd stays un
     "$PEER_PIN" '$X /tmp && cd sub && echo x > rel.txt' 'repo#600' "$PEER_WT1"
 assert_allow_env "#600: an ABSOLUTE cd after an unknown cwd replaces it (write lands in /tmp)" \
     "$PEER_PIN" '$X /tmp && cd /tmp && echo x > rel.txt' "$PEER_WT1"
-assert_deny_reason_matches_env "#600: a cd behind a conditional prefix (then cd) leaves the cwd unknown" \
-    "$PEER_PIN" "if true; then cd /tmp; fi; echo x > rel.txt" 'repo#600' "$PEER_WT1"
+assert_allow_env "#600: either the pinned worktree or the literal temporary directory permits the relative target" \
+    "$PEER_PIN" "if true; then cd /tmp; fi; echo x > rel.txt" "$PEER_WT1"
+assert_deny_reason_matches_env "#600: an implicit conditional cd destination leaves the cwd unknown" \
+    "$PEER_PIN" "if true; then cd; fi; mkdir -p artifacts" 'repo#600' "$PEER_WT1"
 assert_allow_env "#600: an inert quoted mention of a disguised cd in an argument is not a cwd change" \
     "$PEER_PIN" "echo \"c''d $PEER_REPO\" > rel.txt" "$PEER_WT1"
 assert_allow_env "#600: leading NAME=\$(...) assignment before a literal cd is skipped, cd still tracked" \

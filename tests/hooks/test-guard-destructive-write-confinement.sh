@@ -2923,12 +2923,34 @@ assert_write_cwds "write-confinement (#16962): a pop after a possible filesystem
     "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src"
 assert_deny "write-confinement (#16962): a pop after a possible filesystem change still checks an escaping target" \
     "mkdir -p src; pushd src; mkdir -p out; popd; mkdir -p $WT_REPO_LINKED/x" "$WT_LINKED_DIR"
+# No operand and a dash select HOME and OLDPWD respectively. Exercise both
+# branches and the newline form, where cd starts a separate scanner segment.
+for navigation in 'if true; then cd; fi' 'if false; then :; else cd -; fi' \
+    'if true; then cd >/dev/null; fi' 'previous=-; cd "$previous"' \
+    'if true; then cd ~; fi' 'if true; then cd "$location"; fi' \
+    $'if true; then\ncd -L --\nfi' $'if true; then\ncd "-" 2>/dev/null\nfi'; do
+    assert_deny_reason_matches "write-confinement (#16995): unmodeled destination in $navigation is unknown" \
+        "$navigation; mkdir -p artifacts" 'Unknown working directories' "$WT_LINKED_DIR"
+done
+
+_cd_branches='if test -d src; then cd src && mkdir -p build; else cd docs && mkdir -p fallback; fi; mkdir -p artifacts'
+assert_write_cwds "write-confinement (#16995): then enters its own destination" \
+    "$_cd_branches" "$WT_LINKED_DIR" build "$WT_LINKED_DIR/src"
+assert_write_cwds "write-confinement (#16995): else starts from the failed condition" \
+    "$_cd_branches" "$WT_LINKED_DIR" fallback "$WT_LINKED_DIR/docs"
+assert_write_cwds "write-confinement (#16995): completed branches retain both destinations and cd failures" \
+    "$_cd_branches" "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/docs"
+
+assert_write_cwds "write-confinement (#16995): elif preserves earlier arms and starts from its own condition" \
+    'if test -d src; then cd src; elif test -d docs; then cd docs; else cd build; fi; mkdir -p artifacts' \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/docs" "$WT_LINKED_DIR/build"
+
 # A current-directory-only CDPATH selects the operand itself.
 for search_path in . ./ ':./:././/:'; do
     assert_write_cwds "write-confinement (#16995): CDPATH=$search_path resolves the build directory after mkdir" \
         "CDPATH=$search_path; mkdir -p src && pushd src && mkdir -p out" "$WT_LINKED_DIR" out "$WT_LINKED_DIR/src"
 done
-assert_deny_reason_matches "write-confinement (#16995): a non-dot search entry still requires a directory probe" \
+assert_deny_reason_matches "write-confinement (#16995): a non-dot search entry is uncertain after mkdir" \
     'CDPATH=./:search; mkdir -p src && pushd src && mkdir -p out' 'Unknown working directories' "$WT_LINKED_DIR"
 
 _nested_pushes=$'mkdir -p src/build\npushd src\npushd build'
@@ -3116,7 +3138,7 @@ assert_write_cwds "write-confinement (#16995): printf to stderr preserves physic
 assert_deny_reason_matches "write-confinement (#16995): a diagnostic that opens a file invalidates physical lookup" \
     $'echo building > build.log\ncd -P current-16995 && mkdir -p build' 'Unknown working directories' "$WT_LINKED_DIR"
 assert_write_cwds "write-confinement (#16995): an existence predicate preserves CDPATH lookup" \
-    $'CDPATH=.:src\ntest -e src && command pushd src && mkdir -p build' "$WT_LINKED_DIR" build "$WT_LINKED_DIR/./src"
+    $'CDPATH=.:src\ntest -e src && command pushd src && mkdir -p build' "$WT_LINKED_DIR" build "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/src/src"
 assert_deny_reason_matches "write-confinement (#16995): output redirection on set invalidates physical directory lookup" \
     $'set -e > options.log\ncd -P current-16995 && mkdir -p build' 'Unknown working directories' "$WT_LINKED_DIR"
 ln -s "$WT_REPO_LINKED/defaults" "$WT_LINKED_DIR/main-16995"
@@ -3149,7 +3171,7 @@ assert_write_cwds "write-confinement (#16995): mkdir with a scalar argument pres
 for diagnostic in 'echo "$PWD"' 'printf "%s" "${PWD}"' 'echo cwd=$PWD'; do
     assert_write_cwds "write-confinement (#16995): $diagnostic preserves CDPATH lookup" \
         "CDPATH=.:src; $diagnostic; pushd src && mkdir -p artifacts" \
-        "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/./src"
+        "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/src/src"
 done
 assert_deny_reason_matches "write-confinement (#16995): mkdir with a scalar argument still invalidates CDPATH probes" \
     'build_dir=build; CDPATH=.:src; mkdir -p "$build_dir"; pushd src && mkdir -p artifacts' \
@@ -3185,20 +3207,38 @@ assert_allow "write-confinement (#16962): cdable_vars with a worktree-local dire
     'shopt -s cdable_vars; location=src; pushd location && mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): a diagnostic preserves a later worktree-local directory binding" \
     'shopt -s cdable_vars; echo ready; location=src; pushd location && mkdir -p .' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16962): a diagnostic preserves a literal worktree directory lookup" \
-    'shopt -s cdable_vars; echo ready; pushd src && mkdir -p .' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): an existing local directory cannot rule out an unknown cdable_vars fallback" \
+    'shopt -s cdable_vars; echo ready; pushd src && mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): dirs -c leaves no saved directory for a later pop" \
     "pushd -n \"$WT_REPO_LINKED\"; dirs -c; popd; mkdir -p ." "$WT_LINKED_DIR"
 
-# Bash searches CDPATH before the local directory, even with cdable_vars off.
-assert_allow_env "write-confinement (#16995): a wrapped push finds the linked worktree through inherited CDPATH" \
-    "CDPATH=$WT_LINKED_DIR" 'command pushd "src" && mkdir -p .' "$WT_REPO_LINKED"
-assert_allow "write-confinement (#16995): an assigned CDPATH also applies to an expanded relative operand" \
-    "CDPATH=\"$WT_LINKED_DIR\"; dir=src; builtin pushd \"\$dir\" && mkdir -p ." "$WT_REPO_LINKED"
+# The search order at execution time depends on which directories exist.
+# Even a hit in the first entry leaves later entries and the local fallback
+# possible. The absent search directory is a prospective destination too.
+mkdir -p "$WT_LINKED_DIR/search-16995/src"
+for navigation in 'cd src' 'command pushd src' 'pushd -n src && popd'; do
+    assert_write_cwds "write-confinement (#16995): $navigation checks every search destination" \
+        "CDPATH=search-16995:missing-16995:.; $navigation && mkdir -p artifacts" "$WT_LINKED_DIR" artifacts \
+        "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/search-16995/src" "$WT_LINKED_DIR/missing-16995/src"
+done
+assert_write_cwds "write-confinement (#16995): a successful search can use CDPATH, the operand, or its variable" \
+    'shopt -s cdable_vars; CDPATH=search-16995; src=docs; cd src && mkdir -p artifacts' \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/search-16995/src" "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/docs"
+assert_deny_reason_matches "write-confinement (#16995): a search exceeding the directory bound is unknown" \
+    'CDPATH=a:b:c:d:e:f:g:h; cd src && mkdir -p artifacts' 'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a shell-maintained variable leaves the fallback unknown" \
+    'shopt -s cdable_vars; SECONDS=0; cd SECONDS && mkdir -p artifacts' 'Unknown working directories' "$WT_LINKED_DIR"
+CDPATH="$WT_LINKED_DIR" assert_deny_reason_matches "write-confinement (#16995): a wrapped push also checks the local fallback of inherited CDPATH" \
+    'command pushd "src" && mkdir -p .' \
+    "write to '$_P16962_MAIN_RE/src' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_write_cwds "write-confinement (#16995): an assigned CDPATH applies to an expanded relative operand" \
+    'CDPATH=search-16995; dir=src; builtin pushd "$dir" && mkdir -p artifacts' "$WT_LINKED_DIR" artifacts \
+    "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/search-16995/src"
+assert_write_cwds "write-confinement (#16995): exported CDPATH retains a missing first entry" \
+    'export CDPATH=missing-16995:search-16995; echo CDPATH; builtin pushd src && mkdir -p artifacts' \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/search-16995/src" "$WT_LINKED_DIR/missing-16995/src"
 mkdir -p "$WT_LINKED_DIR/defaults"
-assert_allow "write-confinement (#16995): an exported search path selects its first matching entry before the local directory" \
-    'export CDPATH=missing:.loom/worktrees/issue-1; echo CDPATH; builtin pushd defaults && mkdir -p .' "$WT_REPO_LINKED"
-assert_deny_reason_matches "write-confinement (#16995): an empty first CDPATH entry selects the local directory" \
+assert_deny_reason_matches "write-confinement (#16995): an empty first CDPATH entry includes the local directory" \
     'CDPATH=:.loom/worktrees/issue-1; command pushd defaults && mkdir -p .' \
     "write to '$_P16962_MAIN_RE/defaults' resolves to the main repository checkout" "$WT_REPO_LINKED"
 assert_allow_env "write-confinement (#16995): an explicit dot component uses the incoming directory" \
@@ -3212,15 +3252,13 @@ assert_allow_env "write-confinement (#16995): builtin unset clears inherited CDP
     "CDPATH=$WT_REPO_LINKED" 'builtin unset -v -- "CDPATH"; pushd src; mkdir -p .' "$WT_LINKED_DIR"
 assert_allow_env "write-confinement (#16995): unset clears inherited CDPATH before a wrapped push" \
     "CDPATH=$WT_REPO_LINKED" 'unset CDPATH; builtin pushd src; mkdir -p .' "$WT_LINKED_DIR"
-assert_allow_env "write-confinement (#16995): a subshell unset leaves the caller CDPATH intact" \
-    "CDPATH=$WT_LINKED_DIR" '(unset CDPATH); command pushd src && mkdir -p .' "$WT_REPO_LINKED"
-assert_allow_env "write-confinement (#16995): a temporary CDPATH leaves the caller binding intact" \
-    "CDPATH=$WT_LINKED_DIR" 'CDPATH= true; command pushd src && mkdir -p .' "$WT_REPO_LINKED"
+for transient in '(unset CDPATH)' 'CDPATH= true'; do
+    CDPATH=search-16995 assert_write_cwds "write-confinement (#16995): $transient preserves inherited CDPATH" \
+        "$transient; command pushd src && mkdir -p artifacts" "$WT_LINKED_DIR" artifacts \
+        "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/search-16995/src"
+done
 assert_allow "write-confinement (#16995): printing CDPATH leaves the binding alone" \
     'printf "%s\n" CDPATH; pushd src && mkdir -p .' "$WT_LINKED_DIR"
-# A separate search directory makes the destination depend on the tracked
-# CDPATH. With CDPATH=., lookup can resolve src from the incoming cwd alone.
-mkdir -p "$WT_LINKED_DIR/search-16995/src"
 assert_allow "write-confinement (#16995): a literal directory test preserves CDPATH lookup" \
     'CDPATH=search-16995; builtin test -d src; pushd src; mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a literal bracket directory test preserves CDPATH lookup" \
@@ -3345,8 +3383,9 @@ assert_deny_reason_matches "write-confinement (#16962): a disabled dirs builtin 
     'pushd -n src; enable -n dirs; dirs -c; popd; mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16962): a subshell clear preserves the parent stack" \
     'pushd -n hooks; (dirs -c); popd; mkdir -p rel.txt' "$_P16962_HOOKS" "$_P16962_MAIN/defaults"
-assert_deny_reason_matches "write-confinement (#16962): directory lookup after a diagnostic resolves the fresh binding" \
-    'shopt -s cdable_vars; echo ready; location=defaults; pushd location && mkdir -p rel.txt' "$_P16962_DEFAULTS" "$_P16962_MAIN"
+assert_write_cwds "write-confinement (#16962): a diagnostic preserves the fresh cdable_vars fallback" \
+    'shopt -s cdable_vars; echo ready; location=src; pushd location && mkdir -p artifacts' \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/location" "$WT_LINKED_DIR/src"
 assert_deny_reason_matches "write-confinement (#16962): creating a lookup candidate makes the directory uncertain" \
     'shopt -s cdable_vars; mkdir -p location; location=src; pushd location && mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): a rejected two-directory push leaves the worktree cwd alone" \
@@ -3357,9 +3396,10 @@ assert_deny_reason_matches "write-confinement (#16962): a rejected push with a q
     'pushd hooks; builtin pushd .. "${10}"; popd; mkdir -p rel.txt' "$_P16962_DEFAULTS" "$_P16962_MAIN/defaults"
 assert_deny_reason_matches "write-confinement (#16962): a rejected push preserves the earlier saved entry" \
     'pushd hooks; builtin pushd .. .; popd; mkdir -p rel.txt' "$_P16962_DEFAULTS" "$_P16962_MAIN/defaults"
-assert_deny_reason_matches "write-confinement (#16962): cdable_vars follows the binding when the literal directory is absent" \
-    'shopt -s cdable_vars; location=defaults; pushd location && mkdir -p rel.txt' "$_P16962_DEFAULTS" "$_P16962_MAIN"
-assert_deny_reason_matches "write-confinement (#16962): cdable_vars prefers an existing literal directory" \
+assert_write_cwds "write-confinement (#16995): cdable_vars includes its fallback even with an existing local directory" \
+    'shopt -s cdable_vars; src=search-16995; pushd src && mkdir -p artifacts' \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/search-16995"
+assert_deny_reason_matches "write-confinement (#16995): cdable_vars also checks an existing local directory" \
     'shopt -s cdable_vars; hooks=..; pushd hooks && mkdir -p rel.txt' "$_P16962_HOOKS" "$_P16962_MAIN/defaults"
 assert_allow "write-confinement (#16962): a failed pop keeps the worktree cwd in its fallback" \
     "command pushd -n \"$_P16962_MAIN/missing-16962\"; builtin popd || mkdir -p ." "$WT_LINKED_DIR"
