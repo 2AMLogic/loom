@@ -877,9 +877,7 @@ mod tests {
 
         let plain = step_command_for(None, &["true"]);
         assert!(
-            !plain
-                .get_envs()
-                .any(|(k, _)| *k == "UV_PROJECT_ENVIRONMENT"),
+            !plain.get_envs().any(|(k, _)| k == "UV_PROJECT_ENVIRONMENT"),
             "non-private invocations keep the container's own UV_PROJECT_ENVIRONMENT"
         );
 
