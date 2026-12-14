@@ -298,6 +298,9 @@ fn child_env(
         "LOOM_RUNTIME=codex".into(),
         "LOOM_PRIVATE_WORKSPACE=1".into(),
         "CARGO_INCREMENTAL=0".into(),
+        // Set on the host's Docker exec so a baked worker from before the
+        // migration also passes the cache-volume path to its child.
+        UV_PROJECT_ENV.into(),
         format!("LOOM_ACCOUNT_NAME={}", config.account),
         "LOOM_ACCOUNT_PROVIDER=codex".into(),
     ];
@@ -408,6 +411,7 @@ mod tests {
                 "LOOM_RUN_JOB_HOST=host".into(),
                 "LOOM_ROLE=guide".into(),
                 "LOOM_WORK_ORIGIN=autonomous".into(),
+                "UV_PROJECT_ENVIRONMENT=/host/venv".into(),
             ],
             &config,
             &job,
@@ -423,6 +427,16 @@ mod tests {
         // come from the host lease, never from caller-supplied environment.
         assert!(env.contains(&format!("LOOM_PRIVATE_CONTROL={}", "b".repeat(64))));
         assert!(env.contains(&"LOOM_PRIVATE_BASE_REVISION=".to_string()));
+        // The older worker inherits the Docker exec environment. The host
+        // must supply the pin even if the seat's image still defaults to /tmp.
+        let mut args = host_args(REPO);
+        args.container = job.container_id.clone();
+        args.env = env.clone();
+        let command = crate::session_exec::exec_command(&args, "id-1");
+        let argv = command.get_args().collect::<Vec<_>>();
+        assert!(argv.windows(2).any(|pair| {
+            pair[0] == "--env" && pair[1] == "UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv"
+        }));
         assert!(!env
             .iter()
             .any(|v| v.contains("/host/") || v.starts_with("LOOM_RUN_JOB")));
