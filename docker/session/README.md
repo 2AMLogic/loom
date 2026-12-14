@@ -27,6 +27,11 @@ This layer adds exactly these things:
 | `CODEX_HOME` convention | `ENV CODEX_HOME=/home/loom/.codex-profile` — an empty, read-write directory owned by uid `1000` at build time. A per-account Codex profile volume binds over this path at container-start time (Phase 2's session lifecycle); it is never baked with content. |
 | `uv` + `UV_PROJECT_ENVIRONMENT` | Pinned static `uv` binary (multi-arch, from `ghcr.io/astral-sh/uv`) so Judge/Auditor sessions can `uv run pytest` a Python repo; `python3` and `git` already come from loom-worker. `UV_PROJECT_ENVIRONMENT=/tmp/loom-uv-venv` (and `UV_CACHE_DIR=/tmp/loom-uv-cache`) keep uv's venv out of the mounted checkout, whose `.venv` may be a macOS one. `/tmp` is the image default for the non-private host-mounted shape (where `/workspace` is the checkout itself). A private-workspace seat overrides `UV_CACHE_DIR` and `UV_PROJECT_ENVIRONMENT` (`/workspace/cache/uv-venv`, outside `/workspace/repo` and on the same volume as `/workspace/cache/uv` so `uv` hardlinks packages instead of copying 330+ MiB onto `/tmp`), plus `GH_CACHE_DIR` and the Loom state dirs, to `/workspace/cache/*` at container create (#14929) — keeping the seat's 512 MB `/tmp` tmpfs clear; a step's own scratch is pointed at `/workspace/cache/<role>-<issue>.<id>` too, for the same reason (#17174, `defaults/docs/private-session-dispatch.md` → "A step's scratch directory"). |
 
+On the next job admission after a host daemon update, Loom frees the legacy
+`/tmp/loom-uv-venv` under the idle private seat's lease and sets
+`UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv` on the Docker exec. The
+running container can keep using its existing worker binary.
+
 **Zero secrets in this image**, same guarantee as the base image — verified
 by [`test-image.sh`](test-image.sh)'s `docker history` scan (extended with
 Codex/`CODEX_HOME`-adjacent patterns on top of the base image's own set).

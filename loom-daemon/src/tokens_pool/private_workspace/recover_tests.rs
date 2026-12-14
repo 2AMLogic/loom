@@ -774,6 +774,122 @@ fn message(error: &anyhow::Error) -> String {
     format!("{error:#}")
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn an_updated_host_reclaims_the_legacy_uv_venv_before_preparing_a_reused_seat() {
+    use crate::env_test_support::EnvGuard;
+
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let _environment = EnvGuard::clear(&[
+        "CODEX_HOME",
+        "LOOM_CODEX_HOME",
+        "LOOM_CODEX_PROFILE",
+        "LOOM_CODEX_NO_EXEC",
+        "LOOM_CODEX_SESSION_EXEC",
+        "LOOM_SPAWN_NO_EXPORT",
+    ]);
+    let _probe = EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let env = setup();
+    let root = env.workspace.path();
+    let git = crate::test_git_helpers::run;
+    git(root, &["init", "-q"]);
+    git(root, &["remote", "add", "origin", &env.config.repository]);
+    install_codex_dispatch_manifest(root);
+    super::super::session_lifecycle::mark_session_managed(
+        &env.config.profile,
+        &env.config.container,
+    )
+    .unwrap();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+
+    let container_tmp = tempfile::tempdir().unwrap();
+    let alternate_tmp = tempfile::tempdir().unwrap();
+    let legacy = container_tmp.path().join("loom-uv-venv");
+    let unrelated = alternate_tmp.path().join("loom-uv-venv");
+    std::fs::create_dir(&legacy).unwrap();
+    std::fs::create_dir(&unrelated).unwrap();
+    std::fs::write(legacy.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    let sentinel = unrelated.join("keep");
+    std::fs::write(&sentinel, "keep").unwrap();
+    env.with(|engine| {
+        engine.containers.get_mut(&env.config.container).unwrap()["Config"]["Env"] = json!([
+            "UV_PROJECT_ENVIRONMENT=/tmp/loom-uv-venv",
+            format!("TMPDIR={}", alternate_tmp.path().display())
+        ]);
+    });
+
+    let engine = env.engine.clone();
+    let lease_dir = env.dir.clone();
+    let tmp_path = container_tmp.path().to_owned();
+    let tmp_override = alternate_tmp.path().to_owned();
+    let old_venv = legacy.clone();
+    let _engine = docker::fake::install(Box::new(move |args| match args {
+        ["exec", CONTAINER_ID, "/usr/bin/find", "-P", "/tmp", find_args @ ..] => {
+            assert!(lease::Lease::acquire(&lease_dir).is_err());
+            assert_eq!(lease::read(&lease_dir)?.unwrap().container_id, CONTAINER_ID);
+            // Run the real cleanup argv, mapping the container's /tmp mount
+            // to this test's fixture. The alternate TMPDIR stays distinct.
+            let status = std::process::Command::new("/usr/bin/find")
+                .arg("-P")
+                .arg(&tmp_path)
+                .args(find_args)
+                .env("TMPDIR", &tmp_override)
+                .status()?;
+            anyhow::ensure!(status.success(), "legacy venv cleanup failed");
+            Ok(String::new())
+        }
+        ["exec", rest @ ..] if rest.contains(&"prepare") => {
+            assert!(!std::fs::symlink_metadata(&old_venv).is_ok_and(|meta| meta.is_dir()));
+            engine.borrow_mut().handle(args)
+        }
+        _ => engine.borrow_mut().handle(args),
+    }));
+    let prepare = || {
+        dispatch::Selection::prepare_named(
+            root,
+            &env.config,
+            JobKind::Role,
+            None,
+            "test-uv-migration",
+            dispatch::ForgeNeed::Any,
+        )
+    };
+
+    env.with(|engine| {
+        engine
+            .processes
+            .get_mut(&env.config.container)
+            .unwrap()
+            .push("codex exec".into());
+    });
+    let error = prepare()
+        .err()
+        .expect("a busy seat must refuse preparation");
+    assert!(error.is::<AccountBusy>(), "{error:#}");
+    assert!(legacy.is_dir());
+    env.with(|engine| {
+        engine
+            .processes
+            .insert(env.config.container.clone(), idle_processes());
+    });
+
+    let selection = prepare().unwrap().unwrap();
+    assert!(selection.lease().is_some());
+    assert!(!legacy.exists());
+    assert!(sentinel.exists());
+    assert_eq!(env.engine().containers[&env.config.container]["Id"], CONTAINER_ID);
+    drop(selection);
+
+    // A same-named symlink in the legacy location is left intact on reuse.
+    std::os::unix::fs::symlink(&unrelated, &legacy).unwrap();
+    let selection = prepare().unwrap().unwrap();
+    assert!(selection.lease().is_some());
+    assert!(std::fs::symlink_metadata(&legacy).unwrap().is_symlink());
+    assert!(sentinel.exists());
+}
+
 #[test]
 #[serial]
 fn a_stopped_private_session_is_started_in_place_never_removed_or_recreated() {
