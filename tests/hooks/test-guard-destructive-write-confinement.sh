@@ -2969,6 +2969,27 @@ assert_write_cwds "write-confinement (#16995): a missing expanded cd operand kee
 assert_write_cwds "write-confinement (#16995): a missing expanded cd operand keeps the saved stack" \
     "$_missing_build"$'\npopd\nmkdir -p artifacts' \
     "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
+
+# Shell quoting belongs to the cd operand. The checkout path and the result
+# of a physical cd come from the filesystem.
+_quoted_parent=$(mktemp -d)
+mkdir "$_quoted_parent/O'Brien"
+_quoted_repo=$(TMPDIR="$_quoted_parent/O'Brien" make_wt_repo_linked)
+assert_allow "write-confinement (#16995): apostrophes in the starting cwd survive an AND list" \
+    $'cd src && pwd\nmkdir -p artifacts' "$_quoted_repo/.loom/worktrees/issue-1"
+mkdir "$WT_LINKED_DIR/Developer's Guide"
+assert_allow "write-confinement (#16995): an apostrophe inside a quoted cd operand is literal" \
+    $'cd "Developer\'s Guide" && pwd\nmkdir -p artifacts' "$WT_LINKED_DIR"
+ln -s src "$WT_LINKED_DIR/current-16995"
+assert_write_cwds "write-confinement (#16995): physical cd tracks the resolved worktree directory" \
+    $'cd -P current-16995 && pwd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/src"
+assert_write_cwds "write-confinement (#16995): a failed physical cd keeps the incoming directory" \
+    $'cd -P missing-physical-16995 && pwd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
+ln -s "$WT_REPO_LINKED/defaults" "$WT_LINKED_DIR/main-16995"
+assert_deny_reason_matches "write-confinement (#16995): a physical destination in the main checkout is checked" \
+    $'cd -P main-16995 && pwd\nmkdir -p artifacts' 'defaults/artifacts.*main repository checkout' "$WT_LINKED_DIR"
+rm -rf "$_quoted_parent"
+
 assert_write_cwds "write-confinement (#16995): a stack swap restores each history independently" \
     "$_build_push"$'\npushd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
 assert_write_cwds "write-confinement (#16995): an indexed rotation restores each history independently" \
@@ -3224,7 +3245,7 @@ _pop16995_saved="$WT_LINKED_DIR/saved-16995"
 mkdir -p "$_pop16995_saved"
 assert_write_cwds "write-confinement (#16995): removing the saved directory can leave popd in either directory" \
     "pushd \"$WT_LINKED_DIR\"; if true; then rmdir saved-16995; fi; builtin popd; mkdir -p ." \
-    "$_pop16995_saved" . "$_pop16995_saved" "\"$WT_LINKED_DIR\""
+    "$_pop16995_saved" . "$_pop16995_saved" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): an unproven push to dot retains the worktree cwd" \
     'git status --short; pushd .; mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): redundant dot components retain the worktree cwd" \

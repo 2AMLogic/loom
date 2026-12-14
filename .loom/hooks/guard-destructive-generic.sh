@@ -13869,8 +13869,8 @@ _extract_write_targets_scan() {
     _read_pipeline_options
     if shopt -qo posix; then posix_mode=1; fi
     if shopt -qo allexport; then allexport_mode=1; fi
-    printf '%s' "$1" | WRITE_SHELL_WORDS="$(compgen -A keyword -b)" \
-        _run_awk_prog -v startcwd="$2" -v home="$HOME" -v initial_options="$pipeline_options" \
+    printf '%s' "$1" | WRITE_SHELL_WORDS="$(compgen -A keyword -b)" WRITE_START_CWD="$2" \
+        _run_awk_prog -v initial_options="$pipeline_options" \
         -v initial_posix="$posix_mode" -v initial_allexport="$allexport_mode" \
         -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK""$_PIPELINE_OPTIONS_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
@@ -14007,34 +14007,47 @@ function restore_write_options(entry) {
     write_directory_bindings_uncertain = entry_directory_bindings_uncertain[entry]
     directory_status_ambiguous = entry_directory_status_ambiguous[entry]
 }
-# Cwd snapshots contain space-separated path IDs. Keeping path text in its
-# own table preserves spaces and quoting and keeps input out of the set syntax.
+# Cwd snapshots contain space-separated path IDs. Literal paths hold
+# filesystem data. Unresolved shell words retain their syntax for the
+# downstream variable and scratch-root checks.
 # Zero denotes an unknown directory. Only fully specified alternatives may
 # widen a singleton, and each relative target is checked under every member.
-function cwd_id(path) {
-    if (path == UNK || path == "") return 0
-    if (!(path in path_id)) {
-        path_id[path] = ++cwd_count
-        cwd_path[cwd_count] = path
+function cwd_id(path, literal,   key, id) {
+    if (path == UNK || path == "" || index(path, SEP) || index(path, "\n")) return 0
+    key = (literal + 0) SUBSEP path
+    if (!(key in path_id)) {
+        path_id[key] = id = ++cwd_count
+        cwd_word[id] = path
+        if (literal) {
+            cwd_value[id] = path
+            if (path ~ /[\047"\\$`]/) cwd_word[id] = write_path_word(path)
+        }
     }
-    return path_id[path]
+    return path_id[key]
 }
-function single_cwd(dirs) {
-    return (dirs in cwd_path) ? cwd_path[dirs] : UNK
+function write_path_word(path,   sq, pieces, count, j, word) {
+    sq = sprintf("%c", 39)
+    count = split(path, pieces, sq)
+    word = sq pieces[1]
+    for (j = 2; j <= count; j++) word = word sq "\\" sq sq pieces[j]
+    return word sq
+}
+function write_cwd_word(id) {
+    return (id in cwd_word) ? cwd_word[id] : UNK
 }
 function emit_write_target(dirs, target,   ids, count, j) {
     if (!index(dirs, " ")) {
-        print single_cwd(dirs) SEP target
+        print write_cwd_word(dirs) SEP target
         return
     }
     count = split(dirs, ids, " ")
-    for (j = 1; j <= count; j++) print single_cwd(ids[j]) SEP target
+    for (j = 1; j <= count; j++) print write_cwd_word(ids[j]) SEP target
 }
 # For a join, compare literal spellings without discarding the tracked path.
 # Dot and repeated separators do not require resolving symlinks. Leave
-# double-leading slashes and nonliteral paths to exact comparison.
+# double-leading slashes to exact comparison.
 function write_directory_key(path) {
-    if (!directory_path_literal(path) || path ~ /^\/\// || path ~ /[*?{]/ || index(path, "[")) return ""
+    if (!directory_path_literal(path) || path ~ /^\/\//) return ""
     gsub(/\/+/, "/", path)
     gsub(/\/(\.\/)+/, "/", path)
     sub(/\/\.$/, "/", path)
@@ -14043,22 +14056,18 @@ function write_directory_key(path) {
 }
 function same_write_directory(left, right,   key) {
     if (left == right) return 1
-    key = write_directory_key(single_cwd(left))
-    return key != "" && key == write_directory_key(single_cwd(right))
+    key = write_directory_key(cwd_value[left])
+    return key != "" && key == write_directory_key(cwd_value[right])
 }
 # Probe each static spelling at most once per scan before using it in a join.
-function known_cwd_candidate(id,   raw, path) {
-    if (!(id in cwd_candidate)) {
-        raw = single_cwd(id)
-        path = cmdword_static(raw)
-        cwd_candidate[id] = !CMDW_UNKNOWN && path == strip_cd_quoting(raw) && candidate_directory_known(path)
-    }
+function known_cwd_candidate(id) {
+    if (!(id in cwd_candidate)) cwd_candidate[id] = candidate_directory_known(cwd_value[id])
     return cwd_candidate[id]
 }
 # Lexically collapse dot and dot-dot components of a literal absolute path.
 # Returns "" if the path climbs above the root or is not a plain literal.
 function collapse_directory(path,   parts, count, j, out, depth, stack) {
-    if (path !~ /^\// || path ~ /[\047"\\$`[:cntrl:]*?{]/ || index(path, "[")) return ""
+    if (path !~ /^\// || path ~ /[[:cntrl:]]/) return ""
     count = split(path, parts, "/")
     for (j = 2; j <= count; j++) {
         if (parts[j] == "" || parts[j] == ".") continue
@@ -14081,12 +14090,15 @@ function candidate_directory_known(path,   key, child, tries, probe, status) {
     for (tries = 0; tries <= 32; tries++) {
         # Only a failed cd may try the parent. Once inside a directory,
         # a physical mismatch or an unreadable listing is conclusive.
-        probe = "cd -P " SQ path SQ " || exit 3; [ \"$PWD\" = " SQ key SQ " ]"
+        probe = "command cd -P " write_path_word(path) " || exit 3; [ \"$PWD\" = " write_path_word(key) " ]"
         if (child != "") {
             # A successful listing distinguishes an absent name from a file,
             # dangling link, or other entry that could not be entered.
-            probe = probe " && [ ! -e " SQ child SQ " ] && [ ! -L " SQ child SQ " ]" \
-                          " && found=$(/usr/bin/find . ! -name . -prune -name " SQ child SQ " -print) && [ -z \"$found\" ]"
+            # Only use find -name with a literal pattern.
+            if (child ~ /[\\*?]/ || index(child, "[")) return 0
+            child = write_path_word(child)
+            probe = probe " && [ ! -e " child " ] && [ ! -L " child " ]" \
+                          " && found=$(/usr/bin/find . ! -name . -prune -name " child " -print) && [ -z \"$found\" ]"
         }
         status = system("(" probe ") 2>/dev/null")
         if (status != 3) return status == 0
@@ -16286,7 +16298,7 @@ function pushd_form(words, arg, count,   value, raw, path, endopts, extra) {
         path = words[arg]
         if (!CMDW_UNKNOWN && path ~ /^~/) {
             raw = directory_binding("HOME", home)
-            path = path ~ /^~($|\/)/ && directory_path_literal(raw) ? raw substr(value, 2) : UNK
+            path = path ~ /^~($|\/)/ && directory_path_literal(raw) ? write_path_word(raw substr(value, 2)) : UNK
         }
         if (CMDW_UNKNOWN) {
             raw = strip_cd_quoting(words[arg])
@@ -16342,7 +16354,7 @@ function write_cd_arg(word,   plain, resolved) {
     plain = cmdword_static(word)
     if (!CMDW_UNKNOWN) {
         cd_arg_proven = plain != "" && plain !~ /^[-~]/
-        return expand_cd_arg(word, home)
+        return expand_cd_arg(word, home_word)
     }
     plain = strip_cd_quoting(word)
     resolved = resolve_var(plain)
@@ -16351,7 +16363,7 @@ function write_cd_arg(word,   plain, resolved) {
         (write_quoted_scalar(word) ||
          (word == plain && write_cd_variable_root(word) != "" && resolved !~ /[[:space:]]/ &&
           directory_binding("IFS", "") == ""))
-    return resolved != plain ? resolved : expand_cd_arg(word, home)
+    return resolved != plain ? resolved : expand_cd_arg(word, home_word)
 }
 function write_cd_variable_root(path) {
     if (path !~ /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)(\/.*)?$/) return ""
@@ -16365,7 +16377,7 @@ function write_pushd_word(word,   path, base) {
         if (!directory_path_literal(base)) return UNK
         path = strip_cd_quoting(word)
         sub(/^\$(HOME|\{HOME\})/, "", path)
-        return base path
+        return write_path_word(base path)
     }
     return resolve_var(strip_cd_quoting(word))
 }
@@ -16397,16 +16409,27 @@ function command_cdpath(text,   words, count, arg, value, binding) {
     }
     return binding
 }
-# Only pass literal absolute paths to the filesystem probe. In particular,
-# never interpolate shell syntax or apply physical traversal to a logical ..
-# component. An unrepresentable candidate leaves the lookup unknown.
+# Only probe absolute paths. Logical checks cannot use physical traversal
+# through a parent component. Quote filesystem data for the probe shell.
 function directory_path_literal(path) {
-    return path ~ /^\// && path !~ /[\047"\\$`[:cntrl:]]/ && path !~ /\/\.\.(\/|$)/
+    return path ~ /^\// && path !~ /[[:cntrl:]]/ && path !~ /\/\.\.(\/|$)/
 }
 function directory_status(path,   literal) {
     if (!directory_path_literal(path)) return -1
-    literal = SQ path SQ
+    literal = write_path_word(path)
     return system("/bin/test -d " literal " && /bin/test -x " literal)
+}
+# Resolve a physical chdir with the original components intact. A failed
+# chdir reports an empty result. A missing or unrepresentable pwd is unknown.
+function write_physical_directory(path,   probe, result, extra, first, rest, status) {
+    if (path !~ /^\// || path ~ /[[:cntrl:]]/) return UNK
+    probe = "(if command cd -P " write_path_word(path) "; then command pwd -P; else command printf \"0\\n\"; fi) 2>/dev/null"
+    first = (probe | getline result)
+    rest = (probe | getline extra)
+    status = close(probe)
+    if (first != 1 || rest != 0 || status != 0) return UNK
+    if (result == "0") return ""
+    return directory_path_literal(result) ? result : UNK
 }
 function dot_directory(path) {
     return path ~ /^\.(\/+\.)*\/*$/
@@ -16420,7 +16443,7 @@ function write_directory_lookup(path,   name, cwd, entries, count, j, base, cand
     name = cmdword_static(path)
     if (CMDW_UNKNOWN) return UNK
     if (name ~ /^(\/|\.\.?($|\/))/) return path
-    cwd = strip_cd_quoting(single_cwd(curcwd))
+    cwd = cwd_value[curcwd]
     # Search entries that all mean the current directory can only select the
     # operand itself, whatever the filesystem now holds. Failure is judged
     # separately, so a possible earlier change does not unsettle the target.
@@ -16442,7 +16465,7 @@ function write_directory_lookup(path,   name, cwd, entries, count, j, base, cand
             }
             candidate = base "/" name
             status = directory_status(candidate)
-            if (!status) return candidate
+            if (!status) return write_path_word(candidate)
             if (status != 1) return UNK
         }
     }
@@ -16458,21 +16481,22 @@ function write_directory_lookup(path,   name, cwd, entries, count, j, base, cand
     if (write_cdable_vars != 1) return UNK
     bound = resolve_var("$" name)
     if (bound == "" || bound ~ /^~/ || bound ~ /[\047"\\$`[:cntrl:]]/) return UNK
-    return bound
+    return write_path_word(bound)
 }
-# Classify a partially quoted absolute path using its unquoted value (#4933,
-# #5363). Keep the spelling for the shell-layer dollar and mktemp checks:
-# an unresolved leading variable supplies its own root at runtime (#7294).
-function write_cd_destination(cwd, path,   plain, literal) {
+# Decode the operand before joining it to the filesystem path. Preserve
+# unresolved shell words for the shell-layer dollar and mktemp checks.
+function write_cd_destination(cwd, path,   plain) {
     if (path == UNK) return 0
+    plain = cmdword_static(path)
+    if (!CMDW_UNKNOWN && path !~ /^(~|[<>]\()/) {
+        if (plain ~ /^\//) return cwd_id(plain, 1)
+        if (plain == "" || dot_directory(plain)) return cwd
+        if (cwd_value[cwd] != "") return cwd_id(cwd_value[cwd] "/" plain, 1)
+    }
     plain = strip_cd_quoting(path)
     if (plain ~ /^\// || write_cd_variable_root(plain)) return cwd_id(path)
     if (!cwd || plain == "") return cwd
-    # A literal dot path denotes the incoming cwd even when quoted. Compare
-    # the operand alone so quotes in the incoming filesystem path stay literal.
-    literal = cmdword_static(path)
-    if (!CMDW_UNKNOWN && dot_directory(literal)) return cwd
-    return cwd_id(cwd_path[cwd] "/" path)
+    return cwd_id(write_cwd_word(cwd) "/" path)
 }
 # The logical parent of a directory may differ from the physical
 # parent of a symlink. Probe the logical spelling in this common case.
@@ -16481,7 +16505,7 @@ function write_stack_chdir_status(path,   name, base, dest) {
     if (write_cdable_search_uncertain || path == UNK) return -1
     name = cmdword_static(path)
     if (CMDW_UNKNOWN || name == "") return -1
-    base = strip_cd_quoting(single_cwd(curcwd))
+    base = cwd_value[curcwd]
     if (name ~ /^\.\.\/?$/ && directory_path_literal(base) && directory_status(base) == 0) {
         sub(/\/+$/, "", base)
         sub(/\/[^\/]*$/, "", base)
@@ -16588,11 +16612,13 @@ function replace_write_directory(word, conditional,   size, slot, entry, prefix,
         binding = scoped_binding_key(write_var_key("PWD"), cur_chain)
         # A later chdir can replace a user-assigned PWD. With no override,
         # Bash maintains PWD separately for each incoming directory.
-        if (binding != "" && pwd_assignment_at[binding] >= cwd_change) value = var_value("PWD")
-        else if (binding == "" && !write_scope_opaque(cur_chain) && !directory_status_ambiguous)
-            value = strip_cd_quoting(single_cwd(curcwd))
+        if (binding != "" && pwd_assignment_at[binding] >= cwd_change) {
+            value = var_value("PWD")
+            if (value ~ /[\047"\\$`]/) value = UNK
+        } else if (binding == "" && !write_scope_opaque(cur_chain) && !directory_status_ambiguous)
+            value = cwd_value[curcwd]
     }
-    if (conditional || !directory_path_literal(value)) value = UNK
+    value = !conditional && directory_path_literal(value) ? write_path_word(value) : UNK
     pd_top = pd_prev[entry]
     save_write_directory(value, 1)
     while (--depth) {
@@ -16634,7 +16660,7 @@ function saved_write_destination(entry,   path) {
 }
 # Evaluate one operation against a single cwd/stack pair. Leave its
 # success state in curcwd/pd_top and return the status of the stack builtin.
-function write_directory_step(verb, operand, conditional, joined_cd,   path, status, dest) {
+function write_directory_step(verb, operand, conditional, joined_cd,   path, status, dest, physical) {
     if (verb == "cd") {
         if (joined_cd) {
             operand = write_directory_lookup(operand)
@@ -16652,11 +16678,19 @@ function write_directory_step(verb, operand, conditional, joined_cd,   path, sta
         if (verb == "pushd" && pd_nocd) save_write_directory(operand, 1)
         else {
             path = write_directory_lookup(operand)
-            status = write_stack_chdir_status(path)
             dest = write_cd_destination(curcwd, path)
-            # The logical probe cannot settle a physical cd when a symlink
-            # makes the two spellings differ. Retain its failure history.
-            if (verb == "and-cd" && CDW_MODE == "P" && !directory_lookup_failed && !known_cwd_candidate(dest)) status = -1
+            if (verb == "and-cd" && CDW_MODE == "P" && !directory_lookup_failed) {
+                if (write_cdable_search_uncertain) {
+                    # An earlier mutation can make cd fail. Keep only a
+                    # prospective success path with no symlink ambiguity.
+                    status = -1
+                    if (!known_cwd_candidate(dest)) dest = 0
+                } else {
+                    physical = write_physical_directory(cwd_value[dest])
+                    status = physical == "" ? 1 : (physical == UNK ? -1 : 0)
+                    if (status != 1) dest = cwd_id(physical, 1)
+                }
+            } else status = write_stack_chdir_status(path)
             if (verb == "pushd") save_write_directory(curcwd)
             curcwd = dest
         }
@@ -16893,8 +16927,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
     BEGIN {
         SEP = sprintf("%c", 31)
         UNK = unknown_cwd()
-        cwd_path[0] = UNK
-        curcwd = cwd_id(startcwd)
+        home = ENVIRON["HOME"]
+        home_word = home == "" ? "" : write_path_word(home)
+        curcwd = cwd_id(ENVIRON["WRITE_START_CWD"], 1)
         cur_chain = ","                             # #16923 top-level scope
         split("BASH_ENV BASHOPTS SHELLOPTS POSIXLY_CORRECT", startup_names, " ")
         for (k in startup_names) {
@@ -18881,20 +18916,9 @@ if worktree_isolation_guard_enabled && \
         _wclassify="$_wtarget"
         strip_target_quoting "$_wtarget" && _wclassify="$_UNQUOTED_TARGET"
 
-        # Same split for the CWD half of the pair (#4933). A tracked
-        # `cd <dir>` argument reaches here with its quote characters intact
-        # too — extract_write_targets() deliberately builds curcwd from the
-        # RAW, quote-preserved token so the unresolved-`$` block ABOVE can
-        # still tell a literal single-quoted `$` from an expandable one
-        # (stripping the quotes in awk instead turned every `$` in the last
-        # `cd` segment into an "unresolvable" deny). By the time we get here
-        # that judgement is already made, so unquote a COPY for the join —
-        # otherwise a quoted absolute `cd` argument would be joined with its
-        # quote characters embedded and normalize to a path the write never
-        # has. Only touched when a quote character is actually present, so a
-        # quote-free cwd (every ordinary case) stays byte-identical; an
-        # unterminated quote falls back to the raw value, i.e. today's
-        # verdict, never widening a deny into an allow.
+        # The scanner emits literal cwd values with quoting where needed to
+        # preserve their bytes. It keeps shell syntax on unresolved cwd
+        # words for the dollar checks above. Remove quoting for the path join.
         _wcwdclassify="$_wcwd"
         if [[ "$_wcwd" == *"'"* || "$_wcwd" == *'"'* ]]; then
             strip_target_quoting "$_wcwd" && _wcwdclassify="$_UNQUOTED_TARGET"
