@@ -146,9 +146,14 @@ fn parked_agent_acknowledges_within_budget_after_a_delay() {
     };
     assert_eq!(event["item_id"], "parked");
     assert!(event["teardown_ms"].is_u64(), "{event}");
-    let wait = Duration::from_millis(event["safe_point_wait_ms"].as_u64().unwrap());
-    assert!(wait > Duration::from_secs(1), "safe point was only delayed by {wait:?}");
+    assert!(event["safe_point_wait_ms"].is_u64(), "{event}");
+    // The stop phase starts before the helper can see the request. The event's
+    // wait clock starts after the request's directory sync finishes.
     let stop_phase = Duration::from_millis(m.roll.pause_duration_ms.unwrap());
+    assert!(
+        stop_phase > Duration::from_secs(1),
+        "stop phase finished too early: {stop_phase:?}"
+    );
     assert!(stop_phase < t.pause_budget, "stop phase exceeded the budget: {stop_phase:?}");
 }
 
