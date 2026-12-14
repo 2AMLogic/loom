@@ -323,3 +323,70 @@ fn a_partial_walk_restarts_when_the_row_or_trust_changes() {
     first_page(&row, &narrow);
     first_page(&row, &wide);
 }
+
+/// #16722: an SSH host alias in the remote URL names no API. The reads go
+/// to the host `gh` resolves, which is also what keys their caches.
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn github_reads_address_the_api_host_not_the_remotes_ssh_alias() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "origin", "git@gh-work:acme/app.git"],
+    ] {
+        let git = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(git.success());
+    }
+    let gh = stub(
+        root,
+        "gh",
+        r#"echo "$*" | tr '\n' ' ' >> requests
+echo >> requests
+case "$*" in
+    *graphql*) echo '{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}' ;;
+    *git/ref/heads/main*) echo '{"object":{"type":"commit","sha":"cccccccccccccccccccccccccccccccccccccccc"}}' ;;
+    *issues/5/comments*) printf 'HTTP/2.0 200 OK\r\n\r\n[]\n' ;;
+    *) exit 1 ;;
+esac"#,
+    );
+    let policy = TrustPolicy::default();
+    let trust = policy.digest();
+    let requests = |host: &str| {
+        let _env = EnvGuard::set("LOOM_GH_BIN", &gh)
+            .and_set("LOOM_FORGE_TYPE", Some("github".as_ref()))
+            .and_set("GH_HOST", Some(host.as_ref()));
+        let _ = fs::remove_file(root.join("requests"));
+        let repo = ForgeRepo::new(root, "acme/app");
+        let reader = ThreadReader {
+            repo: &repo,
+            policy: &policy,
+            trust: &trust,
+            tick: Instant::now(),
+        };
+        let pr = row(5, &[], "", true);
+        assert!(repo.review_page(5, None).is_some());
+        assert!(repo.base_tip("main").is_some());
+        assert!(reader.comments(&pr, &Cell::new(1)).is_ok());
+        let sent = fs::read_to_string(root.join("requests")).unwrap();
+        (repo, sent)
+    };
+    let (public, sent) = requests("github.com");
+    assert_eq!(sent.lines().count(), 3, "{sent}");
+    for request in sent.lines() {
+        assert!(request.contains("--hostname github.com"), "{request}");
+        assert!(!request.contains("gh-work"), "{request}");
+    }
+    // An Enterprise host is addressed and keyed as itself.
+    let (enterprise, sent) = requests("GitHub.Example.com");
+    assert_eq!(sent.lines().count(), 3, "{sent}");
+    for request in sent.lines() {
+        assert!(request.contains("--hostname github.example.com"), "{request}");
+    }
+    assert!(public != enterprise);
+}

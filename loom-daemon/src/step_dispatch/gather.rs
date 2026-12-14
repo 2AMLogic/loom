@@ -596,8 +596,8 @@ pub fn hold_ci_pending(
 /// asks the forge and is called at most `max_reads` times. Fails open: a PR
 /// with no head or labels, past the budget, or whose comments cannot be
 /// read is drawn — the pre-claim's own backstop still stands it down. Pure.
-pub fn hold_judge_backstop(
-    items: &mut [Item],
+pub fn hold_judge_backstop<'a>(
+    items: impl IntoIterator<Item = &'a mut Item>,
     heads: &HashMap<u32, String>,
     labels: &HashMap<u32, Vec<String>>,
     max_reads: usize,
@@ -607,7 +607,7 @@ pub fn hold_judge_backstop(
 ) -> usize {
     let mut reads = 0usize;
     let mut held = 0usize;
-    for item in items.iter_mut() {
+    for item in items {
         if item.step() != Some(Step::Judge) || item.second_review.is_some() {
             continue;
         }
@@ -829,8 +829,8 @@ impl InputSource<'_> {
 /// Set the fingerprints of the drawn scoped steps. Each contributes exactly
 /// once to its own kind's counters, including independent second reviews
 /// which always use the time-only path.
-fn fill_step_inputs(
-    items: &mut [Item],
+fn fill_step_inputs<'a>(
+    items: impl IntoIterator<Item = &'a mut Item>,
     rows: &[RestIssue],
     source: &mut InputSource<'_>,
 ) -> super::input_fingerprint::InputCounts {
@@ -1156,10 +1156,12 @@ fn pull_markers(
     };
     // #12310: the hold-marker comment reads are discovery.
     let _discovery = crate::gh_invocation::purpose::discovery();
-    for row in rows
+    // Fixed row order would let one long thread whose row keeps changing
+    // spend every marker read of every tick.
+    let wanted = rows
         .iter()
-        .filter(|r| needs_pull_markers(r, full.get(&r.number)))
-    {
+        .filter(|r| needs_pull_markers(r, full.get(&r.number)));
+    for row in threads::in_comment_turn_order(repo, wanted, |r| Some(r.number)) {
         let key = (repo.clone(), row.number);
         // The lock is held only for the lookup and the insert, never across
         // the comment read: several repos are gathered at once (#12256).
@@ -1180,11 +1182,25 @@ fn pull_markers(
         // the live thread, so an older TTL-cached listing cannot be memoized
         // under the new comment count.
         let Some(trusted) = read_thread(row, &budget) else {
-            if let Some(mut markers) = cached {
-                // The last notice identifies the hold. The failed read
-                // cannot establish what the thread says about release now.
-                markers.hold_thread_stale = true;
-                out.insert(row.number, markers);
+            // The last notice still identifies a standing hold, which keeps
+            // its timed retry. Nothing else the old thread said is carried:
+            // the failed read cannot establish a release, a pending second
+            // review, or whether a stacked PR has been replaced.
+            if let Some(last) = cached.filter(|m| m.champion_hold) {
+                out.insert(
+                    row.number,
+                    PullMarkers {
+                        champion_hold: true,
+                        hold_head: last.hold_head,
+                        hold_auth: last.hold_auth,
+                        hold_at: last.hold_at,
+                        hold_thread: last.hold_thread,
+                        doctor_cycle_capped: last.doctor_cycle_capped,
+                        explicit_cycle_cap: last.explicit_cycle_cap,
+                        hold_thread_stale: true,
+                        ..PullMarkers::default()
+                    },
+                );
             }
             continue;
         };
@@ -1626,7 +1642,7 @@ pub fn list(
             .map(|r| (r.number, r.labels.clone()))
             .collect();
         let backstop = hold_judge_backstop(
-            &mut items,
+            threads::in_comment_turn_order(&repo, &mut items, |i| i.target()),
             &heads,
             &labels,
             MAX_MARKER_READS,
@@ -1646,14 +1662,27 @@ pub fn list(
     }
     // #15967: the per-head bound's own `loom:operator` hold lifts on a new
     // head or a change in the head's CI state — exactly one more look.
+    let operator_held: Vec<RestIssue> = threads::in_comment_turn_order(
+        &repo,
+        rows.iter().filter(|r| {
+            r.is_pull_request
+                && r.labels
+                    .iter()
+                    .any(|l| l == crate::judge_backstop::OPERATOR_LABEL)
+        }),
+        |r| Some(r.number),
+    )
+    .into_iter()
+    .cloned()
+    .collect();
     let (holds_lifted, hold_reads) = super::hold_release::release_holds(
         &slug,
         root,
-        &rows,
+        &operator_held,
         &heads,
         Path::new(&gh_bin),
         Instant::now(),
-        |row, budget| threads.comments(row, budget).ok(),
+        |row, budget| threads.comments_written_through_gh(row, budget),
     );
     if holds_lifted > 0 {
         log::debug!(
@@ -1725,7 +1754,7 @@ pub fn list(
         crate::pr_planning::ci_gate_cached_facts(&root_dir, sha)
     };
     let counts = fill_step_inputs(
-        &mut items,
+        threads::in_comment_turn_order(&repo, &mut items, |i| i.target()),
         &rows,
         &mut InputSource {
             heads: &heads,

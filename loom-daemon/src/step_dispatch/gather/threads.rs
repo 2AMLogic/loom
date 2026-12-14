@@ -35,14 +35,13 @@ impl ForgeRepo {
             gitea_connection(root)
                 .map_or(Endpoint::Unavailable, |cfg| Endpoint::Gitea(cfg.base_url))
         } else {
-            let host = crate::forge_cmd::get_remote_url(root)
-                .and_then(|url| crate::forge_cmd::parse_remote_url(&url))
-                .map(|(host, _)| host)
-                .or_else(|| {
-                    std::env::var("GH_HOST")
-                        .ok()
-                        .filter(|host| !host.is_empty())
-                })
+            // The API host `gh` resolves for every other read and write of
+            // this checkout: `GH_HOST` (GitHub Enterprise), else github.com.
+            // The remote URL's host is not it: an SSH alias names no API.
+            let host = std::env::var("GH_HOST")
+                .ok()
+                .map(|host| host.trim().to_ascii_lowercase())
+                .filter(|host| !host.is_empty())
                 .unwrap_or_else(|| "github.com".into());
             Endpoint::GitHub(host)
         };
@@ -382,6 +381,21 @@ impl<C: Clone + Eq + std::hash::Hash> Reading<C> {
     }
 }
 
+/// `things` with the threads that last had comment-read budget longest ago
+/// first, and those that never had any ahead of them (`pr` names a thing's
+/// thread). Every pass that walks threads against a shared page budget reads
+/// in this order, so a thread that spends a whole tick's budget is behind
+/// the ones it kept waiting on the next tick. Only the read order changes.
+pub(super) fn in_comment_turn_order<T>(
+    repo: &ForgeRepo,
+    things: impl IntoIterator<Item = T>,
+    pr: impl Fn(&T) -> Option<u32>,
+) -> Vec<T> {
+    let mut things: Vec<T> = things.into_iter().collect();
+    things.sort_by_cached_key(|thing| pr(thing).and_then(|pr| comments().last_turn(repo, pr)));
+    things
+}
+
 fn comments() -> &'static ThreadCache<u32, Vec<Value>> {
     static COMMENTS: OnceLock<ThreadCache<u32, Vec<Value>>> = OnceLock::new();
     COMMENTS.get_or_init(|| ThreadCache::new(false))
@@ -398,6 +412,31 @@ impl ThreadReader<'_> {
         budget: &Cell<usize>,
     ) -> Result<Vec<Value>, StepInputSkip> {
         self.comment_pages(row, budget, |page| self.repo.comment_page(row.number, page))
+    }
+
+    /// The thread behind a release whose label and record are written
+    /// through `gh` (the no-change hold). Only a thread `gh` itself supplied
+    /// is offered: a record read from another forge would be answered with a
+    /// write the client sends elsewhere, where a 404 reads as done. On any
+    /// other forge the thread is unread and the hold stands.
+    pub(super) fn comments_written_through_gh(
+        &self,
+        row: &RestIssue,
+        budget: &Cell<usize>,
+    ) -> Option<Vec<Value>> {
+        self.pages_written_through_gh(row, budget, |page| self.repo.comment_page(row.number, page))
+    }
+
+    pub(super) fn pages_written_through_gh(
+        &self,
+        row: &RestIssue,
+        budget: &Cell<usize>,
+        read: impl FnMut(Option<&u32>) -> Option<RecordPage<u32>>,
+    ) -> Option<Vec<Value>> {
+        if !matches!(self.repo.endpoint, Endpoint::GitHub(_)) {
+            return None;
+        }
+        self.comment_pages(row, budget, read).ok()
     }
 
     pub(super) fn comment_pages(

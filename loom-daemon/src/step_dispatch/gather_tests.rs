@@ -2679,6 +2679,200 @@ mod held_at_head {
         }
     }
 
+    /// #16722: the no-change hold's label and record are written through
+    /// `gh`. A record read from another forge is never offered to that
+    /// release: with the head moved on, nothing is read, nothing is lifted
+    /// and no release is reported. The same thread read through `gh` is.
+    #[test]
+    fn a_hold_record_read_from_another_forge_is_not_released_through_gh() {
+        use crate::judge_backstop::{hold_marker, Hold, PassRole, OPERATOR_LABEL};
+        use crate::step_dispatch::hold_release::{release_holds, standing};
+
+        const PUSHED: &str = "89abcdef0123456789abcdef0123456789abcdef";
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = crate::comment_trust::TrustPolicy::default();
+        let trust = policy.digest();
+        let record = hold_marker(&Hold {
+            head: HEAD.into(),
+            ci: "p1:abc".into(),
+            count: 3,
+            role: PassRole::Judge,
+            released: None,
+        });
+        let thread = vec![thread_comment(1, &record, RECORD_TIME, RECORD_TIME)];
+        let mut held = row(5, &["loom:review-requested", OPERATOR_LABEL], "", true);
+        held.comments = Some(1);
+        let rows = [held.clone()];
+        // A push since the trip: the hold is due for release.
+        let heads = HashMap::from([(5, PUSHED.to_string())]);
+        let page = || {
+            Some(crate::comment_trust::records::pages::RecordPage {
+                records: thread.clone(),
+                next: None,
+                total: Some(1),
+                hidden: false,
+            })
+        };
+
+        let native = ForgeRepo::gitea(tmp.path(), "example/native-hold-record");
+        let reader = thread_reader(&native, &policy, &trust);
+        let reads = Cell::new(0);
+        let (lifted, spent) = release_holds(
+            &native.slug,
+            tmp.path(),
+            &rows,
+            &heads,
+            // Any write would have to run this.
+            &tmp.path().join("no-forge-client"),
+            Instant::now(),
+            |row, budget| {
+                reader.pages_written_through_gh(row, budget, |_| {
+                    reads.set(reads.get() + 1);
+                    page()
+                })
+            },
+        );
+        assert_eq!((lifted, spent, reads.get()), (0, 0, 0));
+
+        // Read through `gh`, the same thread is the release pass's input.
+        let hosted = ForgeRepo::github(tmp.path(), "example/hosted-hold-record");
+        let reader = thread_reader(&hosted, &policy, &trust);
+        let comments = reader
+            .pages_written_through_gh(&held, &Cell::new(1), |_| page())
+            .expect("the thread `gh` served");
+        let (_, hold, _) = standing(&comments).expect("the hold record stands");
+        assert_eq!(hold.head, HEAD);
+    }
+
+    /// #16722: marker threads are read against one page budget. A long
+    /// thread whose row changes every tick is read again from its first
+    /// page each time and can spend the whole budget; the PR it kept
+    /// waiting reads first on the next tick, and its release is drawn and
+    /// granted by the captain.
+    #[test]
+    fn a_busy_marker_thread_leaves_room_for_another_held_prs_release() {
+        use crate::step_dispatch::outcome_ledger::OutcomeLedger;
+        use crate::step_dispatch::reeval_ladder::advance;
+
+        const PAGES: u32 = 8;
+        let policy = crate::comment_trust::TrustPolicy::default();
+        let trust = policy.digest();
+        let repo = ForgeRepo::github(Path::new("."), "example/busy-marker-thread");
+        let recorded = parse_time(Some(RECORD_TIME)).unwrap();
+        let (body, rung) = advance("", StepRole::ChampionMerge, recorded, Some(HEAD), None);
+        let mut busy = row(5, &["loom:pr", "loom:blocked"], &body, true);
+        busy.comments = Some(701);
+        let mut waiting = row(6, &["loom:pr", "loom:blocked"], &body, true);
+        waiting.comments = Some(2);
+        let released = vec![
+            thread_comment(1, &operator_hold_notice(), RECORD_TIME, RECORD_TIME),
+            thread_comment(2, "clear the hold", "2026-12-03T10:01:00Z", "2026-12-03T10:01:00Z"),
+        ];
+        let mut seen = None;
+        for tick in 1..=4 {
+            // The busy row has a new revision on every tick.
+            busy.updated_at = Some(format!("2026-12-03T11:0{tick}:00Z"));
+            let rows = [busy.clone(), waiting.clone()];
+            let reader = thread_reader(&repo, &policy, &trust);
+            let calls = std::cell::RefCell::new(Vec::new());
+            let (markers, reads) =
+                pull_markers(&repo, &rows, &HashMap::new(), 0, &trust, |row, budget| {
+                    let comments = reader
+                        .comment_pages(row, budget, |page| {
+                            let page = page.copied().unwrap_or(1);
+                            calls.borrow_mut().push((row.number, page));
+                            let records = if row.number == 6 {
+                                released.clone()
+                            } else {
+                                let first = (page - 1) * 100 + 1;
+                                let last = if page == PAGES { 701 } else { page * 100 };
+                                (first..=last)
+                                    .map(|id| {
+                                        thread_comment(id, "Noted.", RECORD_TIME, RECORD_TIME)
+                                    })
+                                    .collect()
+                            };
+                            Some(crate::comment_trust::records::pages::RecordPage {
+                                records,
+                                next: (row.number == 5 && page < PAGES).then_some(page + 1),
+                                total: None,
+                                hidden: false,
+                            })
+                        })
+                        .ok()?;
+                    Some(TrustedComments::filtered(&policy, comments))
+                });
+            let calls = calls.into_inner();
+            assert!(reads as usize <= MAX_MARKER_READS, "tick {tick}: {calls:?}");
+            assert_eq!(calls.len(), reads as usize, "tick {tick}");
+            if tick == 1 {
+                // The long thread takes the whole tick, as any may once.
+                let whole: Vec<_> = (1..=PAGES).map(|page| (5, page)).collect();
+                assert_eq!(calls, whole);
+                assert!(!markers.contains_key(&6));
+                continue;
+            }
+            if tick == 2 {
+                assert_eq!(calls.first(), Some(&(6, 1)), "the waiting PR reads first");
+            }
+            assert!(calls.iter().all(|call| tick == 2 || call.0 == 5), "tick {tick}: {calls:?}");
+            seen = markers.get(&6).cloned();
+            assert!(seen.is_some(), "tick {tick}: the waiting PR's markers are read");
+        }
+        // The release that waited one tick is drawn inside the hold's
+        // cooldown, and the captain grants it.
+        let marker = seen.unwrap();
+        let now = recorded + chrono::Duration::minutes(5);
+        assert!(now < rung.next);
+        let gathered = gather_hold_without_ci(&marker, &body, now, ReviewInputs::from_records(&[]));
+        let pool = weigh_gathered(&gathered, &OutcomeLedger::default(), now).pool;
+        assert_eq!(pool.len(), 1);
+        assert_the_captain_lifts_the_hold(5, pool[0].step, &pool[0].item);
+    }
+
+    /// #16722: a thread refresh that fails leaves nothing known about a
+    /// stacked PR's replacement. A warm worker passes it as a cold one
+    /// does, instead of drawing Doctor for a PR that was already replaced
+    /// on the last record it happened to hold.
+    #[test]
+    fn a_failed_refresh_leaves_a_stacked_prs_replacement_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stacked = {
+            let mut row = row(5, &["loom:changes-requested", "loom:merge-conflict"], "", true);
+            row.comments = Some(1);
+            row
+        };
+        let finding = thread_comment(1, "The stack needs a rebase.", RECORD_TIME, RECORD_TIME);
+        let replaced = thread_comment(
+            2,
+            &crate::orphan_replace::replaced_marker(9),
+            "2026-12-03T10:05:00Z",
+            "2026-12-03T10:05:00Z",
+        );
+        let before = Some((vec![finding.clone()], Some(1)));
+        let after = Some((vec![finding, replaced], Some(2)));
+        let unknown = Verdict::Pass(PassReason::OrphanStackMarkersUnknown);
+
+        let warm = ForgeRepo::gitea(tmp.path(), "example/warm-stacked");
+        let (marker, verdict, _) = hold_tick(&warm, &stacked, before);
+        assert_eq!(marker.unwrap().orphan_stack_replaced, Some(false));
+        assert_eq!(verdict, Verdict::Step(Step::Doctor));
+
+        // The refresh period ends and the refresh fails.
+        super::super::TEST_THREAD_TTL.with(|ttl| ttl.set(Some(Duration::ZERO)));
+        let (marker, verdict, reads) = hold_tick(&warm, &stacked, None);
+        assert!(marker.is_none());
+        assert_eq!((verdict, reads), (unknown, 1));
+        // A cold worker has the same answer for the same failed read.
+        let cold = ForgeRepo::gitea(tmp.path(), "example/cold-stacked");
+        assert_eq!(hold_tick(&cold, &stacked, None).1, unknown);
+        // The refresh that succeeds carries the replacement.
+        let (marker, verdict, _) = hold_tick(&warm, &stacked, after);
+        super::super::TEST_THREAD_TTL.with(|ttl| ttl.set(None));
+        assert_eq!(marker.unwrap().orphan_stack_replaced, Some(true));
+        assert_eq!(verdict, Verdict::Pass(PassReason::Stacked));
+    }
+
     /// #16722: a trusted comment written before the hold and edited after
     /// it brings new findings to the same head. The edit keeps the comment's
     /// place in the thread, so the hold's record still follows it; its edit
