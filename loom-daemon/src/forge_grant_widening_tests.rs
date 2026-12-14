@@ -368,9 +368,9 @@ const HOOK: &str = "defaults/hooks/guard-destructive-generic.sh";
 
 #[test]
 fn an_omitted_patch_decides_like_the_same_patch_inline() {
-    // The forge's entry for the consumer resync (sg13g2-vco#606): counted lines, no patch.
+    // The patch reader below supplies the same hunks as the inline case.
     let omitted = entries(serde_json::json!([
-        {"filename": HOOK, "status": "modified", "additions": 4090, "deletions": 636}
+        {"filename": HOOK, "status": "modified"}
     ]));
     let inline = |patch: &str| {
         entries(serde_json::json!([{"filename": HOOK, "status": "modified", "patch": patch}]))
@@ -455,6 +455,63 @@ fn a_line_moved_between_an_inline_and_a_recovered_patch_is_not_a_widening() {
 }
 
 #[test]
+fn an_omitted_workflow_patch_still_accounts_for_moves_to_a_script() {
+    const WORKFLOW: &str = ".github/workflows/ci.yml";
+    const LINE: &str = "echo 'permissions: write-all'";
+    let removed = format!("@@ -7 +7 @@\n-          {LINE}\n+          ./scripts/run.sh\n");
+    let added = format!("@@ -0,0 +1 @@\n+{LINE}\n");
+    let head = "permissions: {contents: read}\njobs:\n  check:\n    runs-on: x\n    steps:\n      - run: |\n          ./scripts/run.sh\n";
+    let base = head.replace("./scripts/run.sh", LINE);
+    let read_base = |_: &str| Ok(base.clone());
+    let read_head = |_: &str| Ok(head.to_string());
+    for patch in [Some(&removed), None] {
+        let files = entries(serde_json::json!([
+            {"filename": WORKFLOW, "status": "modified", "patch": patch},
+            {"filename": "scripts/run.sh", "status": "added", "patch": added}
+        ]));
+        let recover = |e: &FileEntry| {
+            assert!(patch.is_none());
+            assert_eq!(e.filename, WORKFLOW);
+            Ok(removed.clone())
+        };
+        assert_eq!(decide_files(&files, read_base, read_head, recover), Verdict::NoWidening);
+        // Recovering the moved line does not clear a separate structural permission increase.
+        let write = |_: &str| Ok(head.replace("contents: read", "contents: write"));
+        assert_eq!(
+            decide_files(&files, read_base, write, recover),
+            Verdict::Widening(vec![format!("{WORKFLOW}: token:contents: read -> write")])
+        );
+    }
+}
+
+#[test]
+fn unavailable_move_evidence_only_defers_a_possible_move() {
+    let workflow = |_: &str| Ok(JOB.to_string());
+    let unavailable = |_: &FileEntry| Err("incomplete comparison".to_string());
+    for (sign, line, additions, deletions) in [
+        ('+', "echo 'permissions: write-all'", 1, 0),
+        ('-', "  --data '{repositories: [demo]}'", 0, 1),
+    ] {
+        let files = |added, deleted| {
+            entries(serde_json::json!([
+                {"filename": ".github/workflows/ci.yml", "status": "modified",
+                 "additions": added, "deletions": deleted},
+                {"filename": "tool.sh", "status": "modified", "patch": format!("@@\n{sign}{line}\n")}
+            ]))
+        };
+        assert_eq!(
+            decide_files(&files(1, 1), workflow, workflow, unavailable),
+            Verdict::Unreadable(".github/workflows/ci.yml: incomplete comparison".into())
+        );
+        // There was no opposite-side edit in the workflow that could account for this line.
+        assert!(matches!(
+            decide_files(&files(additions, deletions), workflow, workflow, unavailable),
+            Verdict::Widening(_)
+        ));
+    }
+}
+
+#[test]
 fn a_patch_that_cannot_be_recovered_defers_naming_the_file_and_why() {
     let omitted = entries(serde_json::json!([
         {"filename": "src/token.rs", "status": "modified", "patch": "@@\n+let level = Level::Read;\n"},
@@ -500,11 +557,11 @@ fn a_unified_diff_splits_into_hunks_by_head_path() {
         "diff --git a/scripts/mode b.sh b/scripts/mode b.sh\nold mode 100644\nnew mode 100755\n",
         "diff --git a/scripts/a b.sh b/scripts/a b.sh\nindex 4cb5f6ff..641489e2 100755\n",
         "--- a/scripts/a b.sh\t\n+++ b/scripts/a b.sh\t\n",
-        "@@ -1,2 +1,2 @@ _loom_hook_log_dir() {\n # kept\n",
+        "@@ -1,2 +1,3 @@ _loom_hook_log_dir() {\n # kept\n",
         "-DECISION_LOG=\"${LOOM_GUARD_DECISION_LOG_FILE:-}\"\n",
         "+diff --git a/not a header b/not a header\n",
         "+gh auth refresh --scopes admin:org\n",
-        "@@@ -9,1 +9,1 @@\n \\ No newline at end of file\n",
+        "\\ No newline at end of file\n",
         "diff --git a/scripts/old.sh b/scripts/new.sh\nsimilarity index 92%\n",
         "rename from scripts/old.sh\nrename to scripts/new.sh\n",
         "--- a/scripts/old.sh\n+++ b/scripts/new.sh\n@@ -1 +1 @@\n-a\n+b\n",
@@ -524,6 +581,7 @@ fn a_unified_diff_splits_into_hunks_by_head_path() {
         "diff --git a/scripts/z b/q b/scripts/z b/q\nGIT binary patch\n",
     );
     let files = split_diff(diff);
+    assert!(files.values().all(|sections| sections.len() == 1));
     let keys: Vec<&str> = files.keys().map(String::as_str).collect();
     assert_eq!(
         keys,
@@ -541,26 +599,29 @@ fn a_unified_diff_splits_into_hunks_by_head_path() {
     // Hunks only: the `---` / `+++` headers are not lines the file lost or gained, while a
     // hunk line that merely looks like a header is kept.
     let hunks = concat!(
-        "@@ -1,2 +1,2 @@ _loom_hook_log_dir() {\n # kept\n",
+        "@@ -1,2 +1,3 @@ _loom_hook_log_dir() {\n # kept\n",
         "-DECISION_LOG=\"${LOOM_GUARD_DECISION_LOG_FILE:-}\"\n",
         "+diff --git a/not a header b/not a header\n",
         "+gh auth refresh --scopes admin:org\n",
-        "@@@ -9,1 +9,1 @@\n \\ No newline at end of file\n",
+        "\\ No newline at end of file\n",
     );
-    assert_eq!(files["scripts/a b.sh"].hunks, hunks);
+    assert_eq!(files["scripts/a b.sh"][0].hunks, hunks);
     assert_eq!(
-        line_widenings(hunks, &set(&[]), &set(&[])),
+        line_widenings(hunks, &set(&[]), &set(&[]))
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
         vec!["added grant: gh auth refresh --scopes admin:org"]
     );
-    assert_eq!(files["scripts/mode b.sh"].hunks, "");
-    assert!(!files["scripts/mode b.sh"].binary);
-    assert!(files["img/logo.png"].binary);
-    assert!(files["scripts/z b/q"].binary);
-    assert_eq!(files["gone.sh"].hunks, "@@ -1 +0,0 @@\n-x\n");
-    assert_eq!(files["scripts/new.sh"].hunks, "@@ -1 +1 @@\n-a\n+b\n");
-    assert_eq!(files["scripts/y.sh"].hunks, "");
+    assert_eq!(files["scripts/mode b.sh"][0].hunks, "");
+    assert!(!files["scripts/mode b.sh"][0].binary);
+    assert!(files["img/logo.png"][0].binary);
+    assert!(files["scripts/z b/q"][0].binary);
+    assert_eq!(files["gone.sh"][0].hunks, "@@ -1 +0,0 @@\n-x\n");
+    assert_eq!(files["scripts/new.sh"][0].hunks, "@@ -1 +1 @@\n-a\n+b\n");
+    assert_eq!(files["scripts/y.sh"][0].hunks, "");
     assert_eq!(
-        files["\u{201C}q\".sh"].hunks,
+        files["\u{201C}q\".sh"][0].hunks,
         "@@ -0,0 +1 @@\n+gh auth refresh --scopes admin:org\n"
     );
     // Nothing before the first header is a file.
@@ -915,13 +976,12 @@ fn verb(dir: &Path, files: &str, diff: Option<&str>, later: Option<&str>) -> Ver
 const HOOK_ENTRY: &str = r#"[{"filename":"defaults/hooks/guard-destructive-generic.sh","status":"modified","additions":4090,"deletions":636}]"#;
 
 #[cfg(unix)]
-fn hook_diff(tail: &str) -> String {
+fn hook_diff(last_line: &str) -> String {
     format!(
-        "diff --git a/{h} b/{h}\nindex 4cb5f6ff..641489e2 100755\n--- a/{h}\n+++ b/{h}\n\
-         @@ -176,13 +176,20 @@ _loom_hook_log_dir() {{\n # decision_log_enabled() below.\n\
-         -DECISION_LOG=\"${{LOOM_GUARD_DECISION_LOG_FILE:-}}\"\n+\n\
-         +# An append at the file-size limit raises SIGXFSZ.\n{tail}",
-        h = HOOK
+        "diff --git a/{HOOK} b/{HOOK}\n--- a/{HOOK}\n+++ b/{HOOK}\n\
+         @@ -1,636 +1,4090 @@\n{}{}+{last_line}\n",
+        "-old check\n".repeat(636),
+        "+# updated check\n".repeat(4089),
     )
 }
 
@@ -947,7 +1007,7 @@ fn an_omitted_patch_is_recovered_from_the_pinned_complete_diff() {
         verb(
             dir.path(),
             HOOK_ENTRY,
-            Some(&hook_diff("+gh auth refresh --scopes admin:org\n")),
+            Some(&hook_diff("gh auth refresh --scopes admin:org")),
             None
         ),
         Verdict::Widening(vec![format!(
@@ -958,10 +1018,73 @@ fn an_omitted_patch_is_recovered_from_the_pinned_complete_diff() {
 
 #[cfg(unix)]
 #[test]
+fn recovery_requires_complete_hunks_and_matching_file_totals() {
+    const FILE: &str =
+        r#"[{"filename":"tool.sh","status":"modified","additions":1,"deletions":1}]"#;
+    const HEADER: &str = "diff --git a/tool.sh b/tool.sh\n--- a/tool.sh\n+++ b/tool.sh\n";
+    // The first hunk has all the advertised edits but lacks its context line.
+    // The second diff ends on a hunk boundary before all advertised edits arrive.
+    for (hunks, reason) in [
+        ("@@ -1,2 +1,2 @@\n-a\n+b\n", "ends before the last hunk is complete"),
+        ("@@ -1 +0,0 @@\n-a\n", "contains +0/-1 lines, expected +1/-1 from the file list"),
+        ("@@ -1 +1 @@\n-a\n+b", "ends in the middle of a hunk line"),
+        ("@@ -1 +1 @@\n-a\n+b\n extra\n", "contains an invalid hunk body"),
+        ("@@ -1,2 +1,2 @@\n-a\n+b\n@@ -5 +5 @@\n tail\n", "contains an incomplete hunk"),
+        ("@@ -1 +1\n-a\n+b\n", "contains an invalid hunk header"),
+    ] {
+        let dir = tempdir().unwrap();
+        assert_eq!(
+            verb(dir.path(), FILE, Some(&format!("{HEADER}{hunks}")), None),
+            Verdict::Unreadable(format!(
+                "tool.sh: the complete diff {MERGE_BASE}...{HEAD} {reason}"
+            ))
+        );
+    }
+    let dir = tempdir().unwrap();
+    let missing_total = r#"[{"filename":"tool.sh","status":"modified","deletions":1}]"#;
+    let diff = format!("{HEADER}@@ -1 +1 @@\n-a\n+b\n");
+    assert!(
+        matches!(verb(dir.path(), missing_total, Some(&diff), None), Verdict::Unreadable(why) if why.contains("file-list additions and deletions"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_type_change_recovers_the_section_for_each_file_list_entry() {
+    const PATH: &str = "scripts/tool";
+    let removed = format!(
+        "diff --git a/{PATH} b/{PATH}\ndeleted file mode 120000\n--- a/{PATH}\n+++ /dev/null\n\
+         @@ -1 +0,0 @@\n-target\n\\ No newline at end of file\n"
+    );
+    let added = format!(
+        "diff --git a/{PATH} b/{PATH}\nnew file mode 100755\n--- /dev/null\n+++ b/{PATH}\n\
+         @@ -0,0 +1 @@\n+permissions: write-all\n"
+    );
+    let files = serde_json::json!([
+        {"filename":PATH, "status":"removed", "additions":0, "deletions":1},
+        {"filename":PATH, "status":"added", "additions":1, "deletions":0}
+    ]);
+    for diff in [format!("{removed}{added}"), format!("{added}{removed}")] {
+        let dir = tempdir().unwrap();
+        assert_eq!(
+            verb(dir.path(), &files.to_string(), Some(&diff), None),
+            Verdict::Widening(vec![format!("{PATH}: added grant: permissions: write-all")])
+        );
+    }
+    // A missing side, or two sections claiming the same side, cannot identify the addition.
+    for diff in [removed.clone(), format!("{removed}{added}{added}")] {
+        let dir = tempdir().unwrap();
+        let result = verb(dir.path(), &files.to_string(), Some(&diff), None);
+        assert!(matches!(&result, Verdict::Unreadable(why) if why.contains(PATH)), "{result:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn evidence_that_cannot_be_recovered_defers_with_an_actionable_reason() {
     const TOOL: &str = r#"[{"filename":"scripts/tool","status":"modified"}]"#;
-    let binary = "diff --git a/scripts/tool b/scripts/tool\nindex 0000000..abc\n\
-                  Binary files /dev/null and b/scripts/tool differ\n";
+    let binary = "diff --git a/scripts/tool b/scripts/tool\nindex abc..def 100644\n\
+                  Binary files a/scripts/tool and b/scripts/tool differ\n";
     let elsewhere = "diff --git a/other.sh b/other.sh\n@@ -1 +1 @@\n-a\n+b\n";
     let named = format!("scripts/tool: the complete diff {MERGE_BASE}...{HEAD}");
     for (diff, expected) in [

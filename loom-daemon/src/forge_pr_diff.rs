@@ -47,6 +47,8 @@ pub(crate) struct FileEntry {
     pub(crate) previous_filename: Option<String>,
     #[serde(default)]
     pub(crate) patch: Option<String>,
+    pub(crate) additions: Option<usize>,
+    pub(crate) deletions: Option<usize>,
 }
 
 /// Why [`list_files`] could not return the whole list.
@@ -193,8 +195,8 @@ pub(crate) fn gh_fetch_page(
 
 /// The complete unified diff of two pinned commits: the forge's
 /// `application/vnd.github.diff` read of `compare/<base>...<head>` (#17429). Unlike a file
-/// entry's `patch`, it carries every text hunk however large a file's diff is, and it names
-/// both commits, so it is evidence about exactly the reviewed change.
+/// entry's `patch`, it can include large hunks omitted by the file list. Callers must
+/// verify a recovered section against the file-list totals before treating it as complete.
 ///
 /// # Errors
 ///
