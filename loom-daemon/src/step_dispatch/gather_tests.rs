@@ -1859,8 +1859,10 @@ mod held_at_head {
     #[test]
     fn a_failed_review_continuation_leaves_room_for_another_held_prs_release() {
         use crate::comment_trust::records::reviews::{Cursor, ReviewPage};
+        use crate::fleet_dispatch::table::{ClaimDecision, Mono, Policy, Table, CHAMPION_HELD};
         use crate::step_dispatch::outcome_ledger::OutcomeLedger;
         use crate::step_dispatch::reeval_ladder::advance;
+        use crate::step_dispatch::tick::step_inputs;
 
         let policy = crate::comment_trust::TrustPolicy::default();
         let trust = policy.digest();
@@ -1930,6 +1932,26 @@ mod held_at_head {
                 },
             );
             assert!(holds.time_only.contains(&5), "a prefix remains unavailable");
+            // No CI rows: a drawn release carries its evidence, not a full
+            // fingerprint, and spends no further read.
+            fill_step_inputs(
+                &mut items,
+                &rows,
+                &mut InputSource {
+                    heads: &heads,
+                    checks: StepChecks {
+                        summaries: None,
+                        ci_facts: None,
+                        since: Instant::now(),
+                        now,
+                    },
+                    base: &mut |_| unreachable!(),
+                    auth: "",
+                    time_only_holds: &holds.time_only,
+                    listing: &mut |_| unreachable!(),
+                    reviews: &mut |_| unreachable!(),
+                },
+            );
             let inputs = draw_inputs(items, &rows, |_, _| None);
             let gathered = Gathered {
                 reevals: ladder_state_for_draw(&rows, now, &heads, &inputs),
@@ -1958,6 +1980,40 @@ mod held_at_head {
                         .unwrap()
                         .reviews
                         .is_some());
+
+                    // The captain holds the cooldown of the run that placed
+                    // the hold on #6. The drawn claim lifts it; a claim
+                    // without the review does not.
+                    let role = StepRole::ChampionMerge.as_str();
+                    let released = step_inputs(candidates[0].step, &candidates[0].item).unwrap();
+                    // Offset past the captain's startup grace.
+                    let at = |minute: u64| Mono(std::time::Duration::from_secs(120 + minute * 60));
+                    let mut captain = Table::new(
+                        "epoch",
+                        Policy::default(),
+                        Mono(std::time::Duration::ZERO),
+                        Default::default(),
+                    );
+                    let mut ask = |minute, inputs| {
+                        captain
+                            .claim_with_inputs(at(minute), "crew", "example/repo", 6, role, inputs)
+                            .0
+                    };
+                    let ClaimDecision::Granted { assignment_id, .. } = ask(0, None) else {
+                        panic!("the merge that places the hold");
+                    };
+                    assert!(
+                        captain
+                            .release_with_inputs(at(0), "crew", &assignment_id, CHAMPION_HELD, None)
+                            .known
+                    );
+                    let mut ask = |minute, inputs| {
+                        captain
+                            .claim_with_inputs(at(minute), "crew", "example/repo", 6, role, inputs)
+                            .0
+                    };
+                    assert!(matches!(ask(2, None), ClaimDecision::Refused { .. }));
+                    assert!(matches!(ask(2, Some(&released)), ClaimDecision::Granted { .. }));
                 }
                 5 => assert_eq!(calls, [(5, 1)], "new row revision restarts the paced walk"),
                 _ => assert_eq!(calls, [(5, (minute - 1) as usize)]),

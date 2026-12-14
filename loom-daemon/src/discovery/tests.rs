@@ -658,7 +658,7 @@ fn check_doctor_mirror_freshness() {
         r#"case "$*" in
         *"git/ref/heads/main"*) echo '{"object":{"type":"commit","sha":"base"}}' ;;
         *"graphql"*) echo '{"data":{"repository":{"pullRequest":{"reviews":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}' ;;
-        *"/comments"*) echo '[]' ;;
+        *"/comments"*"--include"*) printf 'HTTP/2.0 200 OK\r\n\r\n[]\n' ;;
         *) exit 1 ;;
     esac"#,
     );
