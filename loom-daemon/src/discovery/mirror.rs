@@ -19,7 +19,7 @@ use crate::forge_mirror::client::{self, Conditional, MirrorError};
 pub const PATH: &str = "/v1/mirror/worklist";
 
 /// The worklist request's deadline. It carries every readable repo, so it is
-/// allowed longer than the per-repo reads' [`client::REQUEST_TIMEOUT`].
+/// allowed longer than the client's own default ([`client::REQUEST_TIMEOUT`]).
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(20);
 
 /// What one worklist request answered, and how long it took.
@@ -46,6 +46,10 @@ pub struct TickWorklist {
     failure: Option<Failure>,
     pub latency_ms: u64,
     pub not_modified: bool,
+    /// `forge.mirror.maxStalenessSecs`, used to classify listing freshness.
+    /// A stale listing holds Builder dispatch for that repo.
+    /// [`Self::stale_repos`] applies it to the entire worklist, including
+    /// refused repos and those with no evidence timestamp.
     max_staleness: Duration,
 }
 
@@ -287,7 +291,8 @@ impl TickWorklist {
             .max()
     }
 
-    /// Repos whose newest evidence is older than the mirror's bound.
+    /// Worklist repos with no usable event or reconcile time, or whose newest
+    /// such time is older than the bound, regardless of status or admission.
     #[must_use]
     pub fn stale_repos(&self, now: DateTime<Utc>) -> usize {
         self.worklist.as_ref().map_or(0, |w| {
