@@ -42,14 +42,30 @@ DOC="$REPO_ROOT/defaults/docs/targeted-role-invocation.md"
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
+# The resync ships this suite into consumer repos as .loom/scripts/tests/,
+# where the defaults/ sources it lints do not exist (#17425). Skip only when
+# no fixture is present at all: a partially present defaults/ tree is a broken
+# source checkout and still fails below, and a consumer's own unrelated
+# defaults/ directory is not mistaken for the Loom source tree.
+present=0
+first_missing=""
 for f in "$CMDS/judge.md" "$CMDS/curator.md" "$CMDS/builder.md" "$CMDS/doctor.md" "$DOC" "$MINIMAL/curator.md" \
     "$SKILLS/loom-judge/SKILL.md" "$SKILLS/loom-curator/SKILL.md" \
     "$SKILLS/loom-builder/SKILL.md" "$SKILLS/loom-doctor/SKILL.md"; do
-    if [[ ! -f "$f" ]]; then
-        echo -e "${RED}FAIL${NC}: missing $f" >&2
-        exit 1
+    if [[ -f "$f" ]]; then
+        present=$((present + 1))
+    elif [[ -z "$first_missing" ]]; then
+        first_missing="$f"
     fi
 done
+if [[ "$present" -eq 0 ]]; then
+    echo "SKIP: source-tree-only test, $first_missing not found (the defaults/ sources are not shipped into an installed repo)" >&2
+    exit 0
+fi
+if [[ -n "$first_missing" ]]; then
+    echo -e "${RED}FAIL${NC}: missing $first_missing" >&2
+    exit 1
+fi
 
 # args <file> - print the "## Argument Handling" section only, so a match
 # elsewhere in a 2000-line prompt cannot satisfy an assertion.
