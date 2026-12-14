@@ -14544,7 +14544,7 @@ function write_group_closers(s,   count, words, k, word, balance, before) {
 # Finish the previous segment here so early continues in the write scan
 # cannot skip a boundary. Close groups before consuming the separator that
 # follows them in the enclosing list.
-function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, definition) {
+function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, definition, failed) {
     if (k == conditional_stack_end) merge_write_directory(conditional_stack_entry)
     while (sw_pending > 0) {
         entry = group_start[sw_depth]
@@ -14605,18 +14605,42 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
         if (op != "|" && options_at_entry < 0) merge_write_state(entry)
         else restore_write_state(entry)
     }
+    failed = failed_stack_chdir[scope]
+    if (op == "&&" && failed == ("stack-failure" SUBSEP k)) {
+        # Snapshot after all parts of the failed command, before scanning
+        # the skipped continuation for write targets.
+        failed_lookup_uncertain[failed] = write_cdable_search_uncertain
+        failed_status_ambiguous[failed] = directory_status_ambiguous
+        failed_dirs_uncertain[failed] = dirs_builtin_uncertain
+    }
+    # A known failure in the AND chain reaches the OR fallback directly.
+    # Its speculative tail cannot contribute a second fallback.
+    if (op == "||" && failed != "") {
+        join_unproven_stack_chdir(scope)
+        delete stack_failure_entry[k]
+    }
     follow_stack_failure(k, scope, op, prev)
-    if (op != "&&") join_unproven_stack_chdir(scope)
+    if (op != "&&" && (op != "|" || failed == "")) join_unproven_stack_chdir(scope, op == "&")
     command_start[scope] = k + 1
     if (op ~ /^(;|&|\n)$/) list_start[scope] = k + 1
     previous_op[scope] = op
 }
-# A directory change can fail before changing the cwd or stack. An && list
-# sees the successful state. Rejoin the skipped path at the list boundary.
-function join_unproven_stack_chdir(scope,   entry) {
-    entry = unproven_stack_chdir[scope]
-    if (entry > 0) merge_write_directory(entry)
-    else if (entry < 0) { curcwd = UNK; pd_poisoned = 1 }
+# The scanner still checks writes in an AND chain after a known failure.
+# At the boundary, discard that speculative state and join earlier failures.
+function join_unproven_stack_chdir(scope, background,   entry, failed) {
+    failed = failed_stack_chdir[scope]
+    if (!background) {
+        if (failed != "") {
+            restore_write_directory(failed)
+            write_cdable_search_uncertain = failed_lookup_uncertain[failed]
+            directory_status_ambiguous = failed_status_ambiguous[failed]
+            dirs_builtin_uncertain = failed_dirs_uncertain[failed]
+        }
+        entry = unproven_stack_chdir[scope]
+        if (entry == -1) { curcwd = UNK; pd_poisoned = 1 }
+        else if (entry != "") merge_write_directory(entry)
+    }
+    delete failed_stack_chdir[scope]
     delete unproven_stack_chdir[scope]
 }
 # Follow the failure of a directory-stack builtin into its || list. Keep
@@ -16184,11 +16208,16 @@ function write_directory_lookup(path,   name, cwd, entries, count, j, base, cand
 # Classify a partially quoted absolute path using its unquoted value (#4933,
 # #5363). Keep the spelling for the shell-layer dollar and mktemp checks:
 # an unresolved leading variable supplies its own root at runtime (#7294).
-function write_cd_destination(cwd, path,   plain) {
+function write_cd_destination(cwd, path,   plain, literal) {
     if (path == UNK) return UNK
     plain = strip_cd_quoting(path)
     if (plain ~ /^\// || write_cd_variable_root(plain)) return path
-    return (cwd == "" || cwd == UNK || plain == "") ? cwd : cwd "/" path
+    if (cwd == "" || cwd == UNK || plain == "") return cwd
+    # A literal dot path denotes the incoming cwd even when quoted. Compare
+    # the operand alone so quotes in the incoming filesystem path stay literal.
+    literal = cmdword_static(path)
+    if (!CMDW_UNKNOWN && literal ~ /^\.(\/+\.)*\/*$/) return cwd
+    return cwd "/" path
 }
 # The logical parent of a directory may differ from the physical
 # parent of a symlink. Probe the logical spelling in this common case.
@@ -16210,25 +16239,39 @@ function write_stack_chdir_status(path,   name, base, dest) {
     }
     return directory_status(dest)
 }
-# Path pushes and plain pops change the cwd and stack together. Keep the
-# hypothetical success path for && even when the probe predicts failure.
-function assume_stack_chdir_success(status,   scope) {
-    if (status == 1 && qsplit_op[pd_last_segment] != "&&") {
+# Record the cwd and stack left on failure before scanning the success path.
+# A swap or rotation has already rearranged its entries at this point.
+function assume_stack_chdir_success(status,   scope, entry, earlier, snapshot, and_list) {
+    and_list = qsplit_nops == n - 1 && qsplit_op[pd_last_segment] == "&&"
+    # Updating readonly PWD or OLDPWD can report failure after a chdir.
+    if (status == 0 && directory_status_ambiguous) status = -1
+    if (status == 0) return 1
+    if (status == 1 && (!and_list || write_negated)) {
         delete stack_failure_entry[pd_last_segment]
         return 0
     }
-    if (status != 0) {
-        if (write_negated) {
-            cwd_change = stack_change = i
-            curcwd = UNK
-            pd_poisoned = 1
-            return 0
-        }
-        if (!stack_failure_entry[pd_last_segment]) {
-            scope = write_list_scope(sw_depth, write_case_list[i])
-            unproven_stack_chdir[scope] = unproven_stack_chdir[scope] ? -1 : (glued ? glued : i)
-        }
+    if (write_negated) {
+        cwd_change = stack_change = i
+        curcwd = UNK
+        pd_poisoned = 1
+        return 0
     }
+    if (stack_failure_entry[pd_last_segment]) return 1
+    scope = write_list_scope(sw_depth, write_case_list[i])
+    if (failed_stack_chdir[scope] != "") return 1
+    snapshot = "stack-failure" SUBSEP pd_last_segment
+    save_write_directory_state(snapshot)
+    if (status == 1 && previous_op[scope] != "||" &&
+        previous_op[scope] != "|" && !stack_fallback[scope]) {
+        if (previous_op[scope] == "&&") {
+            # An earlier command might have failed before reaching this one.
+            entry = glued ? glued : i
+            earlier = list_start[scope]
+            if (entry_cwd_change[entry] != entry_cwd_change[earlier]) entry_cwd[snapshot] = UNK
+            if (entry_stack_change[entry] != entry_stack_change[earlier]) entry_poisoned[snapshot] = 1
+        }
+        failed_stack_chdir[scope] = snapshot
+    } else unproven_stack_chdir[scope] = unproven_stack_chdir[scope] != "" ? -1 : snapshot
     return 1
 }
 function track_write_push(   path) {
@@ -16309,48 +16352,46 @@ function saved_write_path(entry,   path) {
     saved_directory_status = pd_unchecked[entry] ? write_stack_chdir_status(path) : 0
     return path
 }
-function track_write_pop(   path, status) {
+function track_write_pop(   path) {
     path = saved_write_path(pd_top)
-    status = saved_directory_status
-    # Bash can change cwd and report failure updating PWD or OLDPWD,
-    # leaving the popped entry on the stack.
-    if (status == 0 && directory_status_ambiguous) status = -1
-    if (!assume_stack_chdir_success(status)) return
+    if (!assume_stack_chdir_success(saved_directory_status)) return
     curcwd = write_cd_destination(curcwd, path)
     pd_top = pd_prev[pd_top]
 }
-function saved_write_destination(entry,   path) {
-    path = saved_write_path(entry)
-    return saved_directory_status == 0 ? write_cd_destination(curcwd, path) : UNK
-}
-function rotate_write_stack(   entry, depth, slot, entries, j, dest) {
+function rotate_write_stack(   entry, depth, slot, entries, j, path) {
     if (pd_poisoned) {
         if (!pd_nocd) pend_unknown = 1
         return
     }
     if (!pd_top) return
     if (pd_form == "swap") {
-        dest = saved_write_destination(pd_top)
+        path = saved_write_path(pd_top)
         pd_top = pd_prev[pd_top]
         save_write_directory(curcwd)
-        curcwd = dest
-        return
+    } else {
+        # In dirs order, rotate the selected slot to zero. With -n Bash
+        # rotates the saved entries but keeps the actual cwd at slot zero.
+        for (entry = pd_top; entry; entry = pd_prev[entry]) entries[++depth] = entry
+        slot = substr(pd_index, 2) + 0
+        if (slot > depth) return
+        if (substr(pd_index, 1, 1) == "-") slot = depth - slot
+        if (!slot) return
+        if (!pd_nocd) path = saved_write_path(entries[slot])
+        pd_top = 0
+        for (j = depth; j > 0; j--) {
+            entry = entries[(slot + j) % (depth + 1)]
+            if (entry) save_write_directory(pd_saved[entry], pd_unchecked[entry])
+            else save_write_directory(curcwd)
+        }
     }
-    # In dirs order, rotate the selected slot to zero. With -n Bash
-    # rotates the saved entries but keeps the actual cwd at slot zero.
-    for (entry = pd_top; entry; entry = pd_prev[entry]) entries[++depth] = entry
-    slot = substr(pd_index, 2) + 0
-    if (slot > depth) return
-    if (substr(pd_index, 1, 1) == "-") slot = depth - slot
-    if (!slot) return
-    if (!pd_nocd) dest = saved_write_destination(entries[slot])
-    pd_top = 0
-    for (j = depth; j > 0; j--) {
-        entry = entries[(slot + j) % (depth + 1)]
-        if (entry) save_write_directory(pd_saved[entry], pd_unchecked[entry])
-        else save_write_directory(curcwd)
-    }
-    if (!pd_nocd) curcwd = dest
+    if (pd_nocd) return
+    # A failed redirection or prefix assignment can stop Bash before it
+    # reaches the reordering, even when the directory itself is inaccessible.
+    if (saved_directory_status != 0 && (write_options_redirected || write_command_prefixed || glued))
+        pd_poisoned = 1
+    # Keep a speculative rotation destination unknown unless it was verified.
+    if (assume_stack_chdir_success(saved_directory_status))
+        curcwd = saved_directory_status == 0 ? write_cd_destination(curcwd, path) : UNK
 }
 # sw_is_intro(w) -- a word after which bash expects a command, so that a `(`
 # directly after it opens a subshell (#17077). `{` and `!` count only as whole

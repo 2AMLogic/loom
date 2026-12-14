@@ -2940,8 +2940,16 @@ assert_allow "write-confinement (#16995): a failed push leaves the incoming cwd 
     $'command pushd ./missing-pr-16995\nmkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a failed push leaves the previous stack entry intact" \
     'pushd src; builtin pushd ./missing-pr-16995; builtin popd; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a failed push skips the rest of its AND list" \
+    'pushd ./missing-pr-16995 && pwd; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a failed push keeps its stack through the AND list join" \
+    $'pushd -n src; pushd ./missing-pr-16995 && { popd; pwd; }\npopd; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a failed push feeds the OR fallback from the incoming cwd" \
+    'pushd ./missing-pr-16995 && pwd || mkdir -p .' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): an unproven push retains the failure path at a semicolon" \
     'git status --short; builtin pushd ./missing-pr-16995; mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): an unproven push still joins both AND list outcomes" \
+    'git status --short; builtin pushd ./missing-pr-16995 && pwd; mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
 
 assert_allow "write-confinement (#16995): pop uses the replacement for its saved directory" \
     "pushd -n \"$WT_REPO_LINKED\"; DIRSTACK[1]=\"$WT_LINKED_DIR\"; popd; mkdir -p ." "$WT_LINKED_DIR"
@@ -3023,6 +3031,23 @@ assert_allow "write-confinement (#16995): an unproven push to dot retains the wo
     'git status --short; pushd .; mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): redundant dot components retain the worktree cwd" \
     'git status --short; pushd ././; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a quoted dot retains the worktree cwd" \
+    'git status --short; pushd "."; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): mixed quoting on dot components retains the worktree cwd" \
+    'git status --short; pushd ./"."/; mkdir -p .' "$WT_LINKED_DIR"
+
+assert_allow "write-confinement (#16995): a failed swap keeps the incoming cwd" \
+    'command pushd -n ./missing-pr-16995; builtin pushd; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a failed rotation keeps the incoming cwd" \
+    'command pushd -n ./missing-pr-16995; builtin pushd +1; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a failed swap replaces the failed entry with the incoming directory" \
+    "pushd -n \"$WT_LINKED_DIR/src\"; pushd -n ./missing-pr-16995; pushd; popd; popd; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): a failed rotation leaves the next rotated entry for popd" \
+    "pushd -n \"$WT_LINKED_DIR/src\"; pushd -n ./missing-pr-16995; pushd +1; popd; mkdir -p ." "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): a failed rotation preserves the reordered stack at an AND list boundary" \
+    "pushd -n \"$WT_LINKED_DIR/src\"; pushd -n ./missing-pr-16995; pushd +1 && pwd; popd; mkdir -p ." "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16995): an unproven rotation retains both cwd outcomes" \
+    'pushd -n src; git status --short; builtin pushd +1; mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
 
 assert_allow "write-confinement (#16962): an exiting pop fallback leaves only the successful cwd afterward" \
     'pushd src; builtin popd || exit 1; mkdir -p .' "$WT_LINKED_DIR"
