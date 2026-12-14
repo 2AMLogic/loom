@@ -879,14 +879,18 @@ pub(super) fn create_replacing(config: &Config, image: &str, retained: Option<&s
         // container's `$HOME`, which is `/home/loom` here. Point the store at
         // the cache volume so Loom's own lock stays out of the work tree.
         "LOOM_LEASE_RENEW_STATE_DIR=/workspace/cache/lease-renew".into(),
-        // The seat's 512 MB `/tmp` tmpfs filled with caches that live for the
-        // container's whole multi-day life (#14929): uv's cache alone was
-        // 395 MB after two days. Pin every long-lived cache and Loom state
-        // dir to the persistent cache volume (each consumer creates its dir
-        // on demand, so a seat created before this change needs no migration).
-        // `UV_PROJECT_ENVIRONMENT` stays on /tmp deliberately: it is one
-        // per-container venv uv recreates on repo switch, not a growing cache.
+        // The seat's 512 MB `/tmp` tmpfs filled with caches and large Python
+        // environments that live across multi-day container lifetimes (#14929):
+        // uv's cache alone was 395 MB after two days, and an EDA Python repo's
+        // `UV_PROJECT_ENVIRONMENT` (`/tmp/loom-uv-venv`) reaches ~332 MiB (65%
+        // of `/tmp`, forcing cross-filesystem copies instead of hardlinks and
+        // leaving <180 MiB before PreToolUse `mktemp` fails with ENOSPC /
+        // `masker-failed`). Pin every long-lived cache, the shared per-seat uv
+        // venv (`/workspace/cache/uv-venv`, outside `/workspace/repo` and on
+        // the same volume as `/workspace/cache/uv`), and Loom state dirs to the
+        // persistent cache volume.
         "UV_CACHE_DIR=/workspace/cache/uv".into(),
+        UV_PROJECT_ENV.into(),
         "GH_CACHE_DIR=/workspace/cache/gh".into(),
         "LOOM_LISTING_CACHE_DIR=/workspace/cache/forge-listing".into(),
         "LOOM_FORGE_CALL_STATS_DIR=/workspace/cache/forge-call-stats".into(),
@@ -1148,6 +1152,45 @@ pub(super) fn prepare(
     branch: Option<&str>,
 ) -> Result<String> {
     prepare_target(config, workspace, &config.primary(), id, branch)
+}
+
+/// Free the image's legacy venv before preparation probes the seat's temp
+/// space. The caller holds the account lease, has proved this seat idle and
+/// has recorded its immutable ID. Use the image's standard tools so this can
+/// run on seats whose baked daemon predates the migration.
+pub(super) fn reclaim_legacy_uv_venv(state: &Value, id: &str) -> Result<()> {
+    if !state["Config"]["Env"].as_array().is_some_and(|env| {
+        env.iter()
+            .any(|entry| entry == "UV_PROJECT_ENVIRONMENT=/tmp/loom-uv-venv")
+    }) {
+        return Ok(());
+    }
+
+    // The legacy path is independent of TMPDIR. Select only a real directory
+    // immediately below /tmp, with no symlink traversal, and leave any
+    // same-named directory under another temp base alone.
+    command(&[
+        "exec",
+        id,
+        "/usr/bin/find",
+        "-P",
+        "/tmp",
+        "-maxdepth",
+        "1",
+        "-name",
+        "loom-uv-venv",
+        "-type",
+        "d",
+        "-exec",
+        "/usr/bin/rm",
+        "-rf",
+        "--one-file-system",
+        "--",
+        "{}",
+        "+",
+    ])
+    .context("could not reclaim the legacy private-session uv environment")?;
+    Ok(())
 }
 
 /// Prepare one repository of the account: the primary, or a lazily cloned
