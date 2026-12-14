@@ -11946,7 +11946,9 @@ function shopt_change(words, count, first, target,   k, word, enable, disable, o
             if (word == target) hit = 1
         }
     }
-    if (hit && !oflag && enable != disable) return enable ? 1 : -1
+    # physical belongs to set -o; lastpipe and cdable_vars belong to shopt.
+    if (target == "physical" ? !oflag : oflag) return 0
+    if (hit && enable != disable) return enable ? 1 : -1
     return 0
 }
 # set -m / +m and set -o monitor / +o monitor change job control.
@@ -13865,13 +13867,14 @@ extract_write_targets() {
 }
 
 _extract_write_targets_scan() {
-    local pipeline_options posix_mode=0 allexport_mode=0
+    local pipeline_options posix_mode=0 allexport_mode=0 physical_mode=0
     _read_pipeline_options
     if shopt -qo posix; then posix_mode=1; fi
     if shopt -qo allexport; then allexport_mode=1; fi
+    if shopt -qo physical; then physical_mode=1; fi
     printf '%s' "$1" | WRITE_SHELL_WORDS="$(compgen -A keyword -b)" WRITE_START_CWD="$2" \
-        _run_awk_prog -v initial_options="$pipeline_options" \
-        -v initial_posix="$posix_mode" -v initial_allexport="$allexport_mode" \
+        WRITE_SET_OPTIONS="$(compgen -A setopt)" _run_awk_prog -v initial_options="$pipeline_options" \
+        -v initial_posix="$posix_mode" -v initial_allexport="$allexport_mode" -v initial_physical="$physical_mode" \
         -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK""$_PIPELINE_OPTIONS_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
@@ -13944,6 +13947,7 @@ function open_write_group(kind) {
     group_kind[sw_depth] = kind
     group_start[sw_depth] = i
     group_id[sw_depth] = ++group_count
+    if (pending_function != "") function_filesystem_entry[group_count] = write_filesystem_change
     group_function[sw_depth] = pending_function
     enclosing_function[sw_depth] = pending_function != "" ? group_count : enclosing_function[sw_depth - 1]
     pending_function = ""
@@ -13993,6 +13997,7 @@ function save_write_options(entry) {
     entry_lastpipe[entry] = write_lastpipe
     entry_monitor[entry] = write_monitor
     entry_posix[entry] = write_posix
+    entry_physical[entry] = write_physical
     entry_allexport[entry] = write_allexport
     entry_cdable_vars[entry] = write_cdable_vars
     entry_directory_bindings_uncertain[entry] = write_directory_bindings_uncertain
@@ -14002,6 +14007,7 @@ function restore_write_options(entry) {
     write_lastpipe = entry_lastpipe[entry]
     write_monitor = entry_monitor[entry]
     write_posix = entry_posix[entry]
+    write_physical = entry_physical[entry]
     write_allexport = entry_allexport[entry]
     write_cdable_vars = entry_cdable_vars[entry]
     write_directory_bindings_uncertain = entry_directory_bindings_uncertain[entry]
@@ -14178,6 +14184,7 @@ function merge_write_options(entry) {
     if (write_lastpipe != entry_lastpipe[entry]) write_lastpipe = -1
     if (write_monitor != entry_monitor[entry]) write_monitor = -1
     if (write_posix != entry_posix[entry]) write_posix = -1
+    if (write_physical != entry_physical[entry]) write_physical = -1
     if (write_allexport != entry_allexport[entry]) write_allexport = -1
     if (write_cdable_vars != entry_cdable_vars[entry]) write_cdable_vars = -1
     write_directory_bindings_uncertain = write_directory_bindings_uncertain || entry_directory_bindings_uncertain[entry]
@@ -14205,13 +14212,16 @@ function join_write_options(scope) {
     if (success_monitor[scope]) write_monitor = -1
     if (success_posix[scope]) write_posix = -1
     if (success_allexport[scope]) write_allexport = -1
+    if (success_physical[scope]) write_physical = -1
     delete success_lastpipe[scope]
     delete success_monitor[scope]
     delete success_posix[scope]
     delete success_allexport[scope]
+    delete success_physical[scope]
     delete success_option[scope]
     delete pending_posix[scope]
     delete pending_allexport[scope]
+    delete pending_physical[scope]
 }
 # A child restores its entry in the binding journal. Lookup also reports
 # whether a readonly mark or an opaque call can affect the definition.
@@ -14479,12 +14489,12 @@ function write_readonly_directory_vars(verb, words, arg, count,   word, readonly
     }
     return 0
 }
-function write_cdable_vars_change(words, count, arg,   k, normalized) {
+function write_shopt_change(words, count, arg, option,   k, normalized) {
     for (k = arg; k <= count; k++) {
         normalized[k] = cmdword_static(words[k])
         if (CMDW_UNKNOWN) return 2
     }
-    return shopt_change(normalized, count, arg, "cdable_vars")
+    return shopt_change(normalized, count, arg, option)
 }
 # Check expansions for effects without using their values to select a verb,
 # option, or path. A scalar read in an ordinary argument changes no binding.
@@ -14507,17 +14517,17 @@ function write_inert_arguments(words, arg, count, scalar_reads,   word, name) {
     }
     return 1
 }
-# Recognize static set options that do not affect path lookup. Positional
-# assignments, expansions, and options such as physical remain uncertain.
+# These static set options change shell state without changing directories
+# in the filesystem. Navigation mode is tracked in the option snapshot.
 function write_lookup_set_options(words, arg, count,   word, option) {
     for (; arg <= count; arg++) {
         word = cmdword_static(words[arg])
-        if (CMDW_UNKNOWN || word !~ /^[-+][abemuvo]+$/) return 0
+        if (CMDW_UNKNOWN || word !~ /^[-+][abemuvoP]+$/) return 0
         if (word !~ /o/ || arg == count) continue
         option = cmdword_static(words[arg + 1])
         if (CMDW_UNKNOWN) return 0
         if (option ~ /^[-+]/) continue
-        if (option !~ /^(allexport|errexit|monitor|notify|nounset|pipefail|verbose)$/) return 0
+        if (option !~ /^(allexport|errexit|monitor|notify|nounset|physical|pipefail|verbose)$/) return 0
         arg++
     }
     return 1
@@ -14554,7 +14564,6 @@ function write_lookup_observer(verb, words, arg, count, text,   reads, format) {
 # Filesystem effects can outlive the shell that caused them. A saved
 # directory predating a possibly mutating command can no longer prove chdir.
 function invalidate_write_directory_probes(preserves_bindings) {
-    write_cdable_search_uncertain = 1
     write_filesystem_change = i
     if (!preserves_bindings) write_directory_bindings_uncertain = 1
 }
@@ -14588,16 +14597,23 @@ function write_directory_in_and_list(scope, last) {
 }
 # Like monitor_change, recognize combined flags accepted by set.
 function read_write_set_options(words, count, first,   k, word, enable, option) {
-    set_posix = set_allexport = 0
+    set_physical = set_posix = set_allexport = 0
     for (k = first; k <= count; k++) {
         word = cmdword_static(words[k])
-        if (CMDW_UNKNOWN) { set_posix = set_allexport = 2; break }
+        if (CMDW_UNKNOWN) { set_physical = set_posix = set_allexport = 2; break }
         if (word !~ /^[-+][abefhkmnptuvxBCEHPTo]+$/) break
         enable = substr(word, 1, 1) == "-" ? 1 : -1
+        if (word ~ /P/) set_physical = enable
         if (word ~ /a/) set_allexport = enable
-        if (word ~ /o/ && k < count && words[k+1] !~ /^[-+]/) {
-            option = cmdword_static(words[++k])
-            if (CMDW_UNKNOWN) { set_posix = set_allexport = 2; break }
+        if (word ~ /o/ && k < count) {
+            option = cmdword_static(words[k + 1])
+            if (CMDW_UNKNOWN) { set_physical = set_posix = set_allexport = 2; break }
+            # A flag after -o starts the next argument. Bash stops option
+            # processing at an invalid name, retaining earlier changes.
+            if (option ~ /^[-+]/) continue
+            if (!index(write_set_options, "\n" option "\n")) break
+            k++
+            if (option == "physical") set_physical = enable
             if (option == "posix") set_posix = enable
             if (option == "allexport") set_allexport = enable
         }
@@ -14605,13 +14621,14 @@ function read_write_set_options(words, count, first,   k, word, enable, option) 
 }
 # Apply a function or option change. A directory-stack builtin is returned
 # to the cwd tracker with its operands from the same simple command.
-function record_write_command(text,   verb, changed, cdable_change, value, scope, conditional, words, count, arg, binding, k, known, moves, posix, allexport, limit, external) {
+function record_write_command(text,   verb, changed, cdable_change, value, scope, conditional, words, count, arg, binding, k, known, moves, posix, allexport, physical, limit, external, operand) {
     if (text == "") text = substr(wseg, write_command_offset)
 
     # Rejoin splits inside redirects so option and name operands stay in
     # the same simple command.
     text = write_rejoin_redirects(text, i)
     k = write_redirect_end
+    if (sw_pending && text ~ /^[ \t]*[)}]+[ \t]*$/) return ""
     count = write_option_words(text, words)
     if (!count) {
         invalidate_write_directory_probes()
@@ -14642,7 +14659,7 @@ function record_write_command(text,   verb, changed, cdable_change, value, scope
         mark_write_opaque(cur_chain, k, limit)
         write_allexport = -1
         if (!known) {
-            write_lastpipe = write_monitor = write_cdable_vars = -1
+            write_lastpipe = write_monitor = write_cdable_vars = write_physical = -1
             if (direct_shell_segment(i) || quoted_write_input(i)) write_posix = -1
             record_function_binding("opaque")
         }
@@ -14660,26 +14677,22 @@ function record_write_command(text,   verb, changed, cdable_change, value, scope
         }
         return ""
     }
-    # Only a simple, positive builtin supplies the success and failure
-    # states of its stage. A compound command can fail after other changes.
-    if (verb == "cd" && cdk == "cd" && simple_directory_stage() &&
-        !write_command_prefixed && !glued && cdtok == words[count] &&
-        CDW_ARGIDX == count && CDW_MODE != "unknown") {
-        scope = write_list_scope(sw_depth, 0)
-        if (write_directory_in_and_list(scope, k) &&
-            previous_op[scope] != "|" && previous_op[scope] != "||") {
-            pd_last_segment = k
-            return "list-cd"
-        }
+    if (verb == "cd" && cdk == "cd") {
+        # Parse the actual builtin arguments after prefixes and redirects.
+        # The enclosing list handles success and failure independently.
+        operand = cd_argidx(words, count, arg - 1)
+        if (operand) cdtok = words[operand]
+        cd_single_operand = operand && operand == count && CDW_MODE != "unknown"
+        pd_last_segment = k
+        return verb
     }
+    if (verb == "false" && !false_builtin_uncertain && simple_directory_stage()) stage_failed[k] = 1
     if (verb == "enable") {
         # A disabled or replaced dirs builtin cannot prove a stack clear.
         for (; arg <= count; arg++) {
             value = cmdword_static(words[arg])
-            if (CMDW_UNKNOWN || value == "dirs") {
-                dirs_builtin_uncertain = 1
-                break
-            }
+            if (CMDW_UNKNOWN || value == "dirs") dirs_builtin_uncertain = 1
+            if (CMDW_UNKNOWN || value == "false") false_builtin_uncertain = 1
         }
         return ""
     }
@@ -14714,7 +14727,7 @@ function record_write_command(text,   verb, changed, cdable_change, value, scope
     }
     if (verb == "eval" || verb == "source" || verb == ".") {
         record_function_binding("opaque")
-        write_cdable_vars = -1
+        write_cdable_vars = write_physical = -1
         if (direct_shell_segment(i) || quoted_write_input(i)) write_posix = write_allexport = -1
     }
     if (write_readonly_directory_vars(verb, words, arg, count)) directory_status_ambiguous = 1
@@ -14722,10 +14735,14 @@ function record_write_command(text,   verb, changed, cdable_change, value, scope
     # Only Bash provides shopt. An sh reader may be a different shell.
     if (verb == "shopt") {
         if (quoted_write_input(i) && _ov_shell[_ov_depth] != "bash") changed = 0
-        else cdable_change = write_cdable_vars_change(words, count, arg)
+        else {
+            cdable_change = write_shopt_change(words, count, arg, "cdable_vars")
+            physical = write_shopt_change(words, count, arg, "physical")
+        }
     }
     if (verb == "set" && (direct_shell_segment(i) || quoted_write_input(i))) {
         read_write_set_options(words, count, arg)
+        physical = set_physical
         posix = set_posix
         allexport = set_allexport
     }
@@ -14737,8 +14754,17 @@ function record_write_command(text,   verb, changed, cdable_change, value, scope
         write_allexport = -1
         allexport = 0
     }
-    if (!changed && !cdable_change && !posix && !allexport && verb !~ /^(unset|readonly|declare|typeset)$/) return ""
+    if (physical && (binding_uncertain || physical == 2)) {
+        write_physical = -1
+        physical = 0
+    }
+    if (!changed && !cdable_change && !physical && !posix && !allexport && verb !~ /^(unset|readonly|declare|typeset)$/) return ""
     conditional = write_change_conditional(verb)
+    if (physical && write_physical != (physical > 0)) {
+        if (conditional && assignment_success_end(k))
+            pending_physical[write_list_scope(sw_depth, 0)] = physical
+        write_physical = conditional ? -1 : (physical > 0)
+    }
     if (cdable_change == 2) write_cdable_vars = -1
     else if (cdable_change && write_cdable_vars != (cdable_change > 0))
         write_cdable_vars = conditional ? -1 : (cdable_change > 0)
@@ -14812,6 +14838,8 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
         join_write_options(scope)
         join_unproven_stack_chdir(scope)
         delete entry_cwd["and-failure" SUBSEP scope]
+        # Defining a function does not execute its body.
+        if (fn != "") write_filesystem_change = function_filesystem_entry[definition]
         if (group_kind[sw_depth] == "(" || fn != "") restore_write_state(entry)
         if (fn != "" && (!write_function_binding(fn) || !binding_locked))
             record_function_binding("define", fn, definition)
@@ -14844,6 +14872,10 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
         write_posix = pending_posix[scope] > 0
         success_posix[scope] = 1
     }
+    if (op == "&&" && pending_physical[scope]) {
+        write_physical = pending_physical[scope] > 0
+        success_physical[scope] = 1
+    }
     if (op == "&&" && pending_allexport[scope]) {
         write_allexport = pending_allexport[scope] > 0
         success_allexport[scope] = 1
@@ -14851,6 +14883,7 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
     delete success_option[scope]
     delete pending_posix[scope]
     delete pending_allexport[scope]
+    delete pending_physical[scope]
     if (op ~ /^(;|&|\n|\|\|)$/) join_write_options(scope)
     if (op == "&") restore_write_state(list_start[scope])
     else if (pipeline_stage_is_child(op, prev == "|", options_at_entry)) {
@@ -14868,8 +14901,9 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
     if (op == "&&" && failed == ("stack-failure" SUBSEP scope SUBSEP k)) {
         # Snapshot after all parts of the failed command, before scanning
         # the skipped continuation for write targets.
-        failed_lookup_uncertain[failed] = write_cdable_search_uncertain
+        failed_filesystem_change[failed] = write_filesystem_change
         failed_bindings_uncertain[failed] = write_directory_bindings_uncertain
+        failed_physical[failed] = write_physical
         failed_status_ambiguous[failed] = directory_status_ambiguous
         failed_dirs_uncertain[failed] = dirs_builtin_uncertain
     }
@@ -14909,8 +14943,9 @@ function join_unproven_stack_chdir(scope, op,   entry, failed, skipped) {
     if (op != "&") {
         if (failed != "") {
             restore_write_directory(failed)
-            write_cdable_search_uncertain = failed_lookup_uncertain[failed]
+            write_filesystem_change = failed_filesystem_change[failed]
             write_directory_bindings_uncertain = failed_bindings_uncertain[failed]
+            write_physical = failed_physical[failed]
             directory_status_ambiguous = failed_status_ambiguous[failed]
             dirs_builtin_uncertain = failed_dirs_uncertain[failed]
         }
@@ -14936,7 +14971,13 @@ function follow_stack_failure(k, scope, op, prev,   fallback, success, entry, ea
         delete stack_fallback[scope]
     }
     entry = stack_failure_entry[k]
-    if (op == "||" && entry && prev != "|" && (prev != "||" || fallback)) {
+    if (op == "||" && (prev == "|" || !stage_failed[k])) {
+        # Any successful stage skips the fallback, including an ordinary
+        # command such as pwd. Its cwd must rejoin after the fallback.
+        if (!entry || prev == "|") {
+            entry = "ordinary-failure"
+            save_write_directory_state(entry)
+        }
         # In a chain of alternatives, either successful builtin can skip
         # the remaining fallbacks. Accumulate their successful destinations.
         if (fallback) merge_write_directory("success" SUBSEP fallback, 1)
@@ -14953,6 +14994,9 @@ function follow_stack_failure(k, scope, op, prev,   fallback, success, entry, ea
         }
         # A swap or rotation rearranges the entries before trying to chdir.
         if (stack_failure_reordered[k]) pd_top = -1
+    } else if (op == "||" && prev == "&&") {
+        earlier = "and-failure" SUBSEP scope
+        if (earlier in entry_cwd) merge_write_directory(earlier, 1)
     }
 }
 # emit_redirs(cwd) -- print one write target per REAL output redirection of
@@ -15606,7 +15650,7 @@ function write_heredoc_reader(words, first, count, edits,   shell, k, word, enab
     shell = cmdword_static(words[first])
     sub(/^.*\//, "", shell)
     if (shell !~ /^(bash|sh|zsh|dash|ksh)$/) return ""
-    launch_allexport = launch_monitor = 0
+    launch_physical = launch_allexport = launch_monitor = 0
     launch_lastpipe = shell ~ /^(bash|dash)$/ ? 0 : -1
     launch_posix = shell ~ /^(sh|dash)$/ ? 1 : (shell == "bash" ? 0 : -1)
     if (shell !~ /^(bash|sh|dash)$/)
@@ -15629,11 +15673,13 @@ function write_heredoc_reader(words, first, count, edits,   shell, k, word, enab
         if (word !~ /^[-+][aefhmnosuvxBCEHPT]+$/) return ""
         enable = substr(word, 1, 1) == "-"
         if (word ~ /s/) stdin = enable
+        if (word ~ /P/) launch_physical = enable
         if (word ~ /a/) launch_allexport = enable
         if (word ~ /m/) launch_monitor = enable
         if (word ~ /o/) {
             option = cmdword_static(words[++k])
             if (CMDW_UNKNOWN || option !~ /^[a-z_]+$/) return ""
+            if (option == "physical") launch_physical = enable
             if (option == "allexport") launch_allexport = enable
             if (option == "monitor") launch_monitor = enable
             if (option == "posix") launch_posix = enable
@@ -15714,11 +15760,12 @@ function prepare_write_heredoc(words, first, count, last,   shell, hdc, start, c
     # Only transfer bindings for readers whose noninteractive startup we
     # can account for. In particular, zsh can run .zshenv even with env -i.
     _pv_startup = shell !~ /^(bash|sh|dash)$/ || (shell == "bash" && launch_export("BASH_ENV", explicit))
-    if (_pv_startup) launch_lastpipe = launch_monitor = launch_allexport = launch_posix = -1
+    if (_pv_startup) launch_physical = launch_lastpipe = launch_monitor = launch_allexport = launch_posix = -1
     else if (shell == "bash") {
         launch_lastpipe = imported_option(launch_lastpipe, launch_export("BASHOPTS", explicit), write_lastpipe)
         opts = launch_export("SHELLOPTS", explicit)
         launch_allexport = imported_option(launch_allexport, opts, write_allexport)
+        launch_physical = imported_option(launch_physical, opts, write_physical)
         launch_posix = imported_option(launch_posix, opts, write_posix)
         if (!launch_posix && launch_export("POSIXLY_CORRECT", explicit)) launch_posix = -1
         # Enabling job control at startup also needs a controlling terminal.
@@ -15818,6 +15865,7 @@ function enter_write_heredoc(   name, chain, kind, end, direct, parent, expansio
         save_write_options(-i)
         write_lastpipe = direct ? launch_lastpipe : -1
         write_monitor = direct ? launch_monitor : -1
+        write_physical = direct ? launch_physical : -1
         write_posix = direct ? launch_posix : -1
         write_allexport = direct ? launch_allexport : -1
     }
@@ -16487,7 +16535,7 @@ function write_directory_lookup(path,   name, cwd, entries, count, j, base, cand
                 if (entries[j] != "" && !dot_directory(entries[j])) break
             if (j > count) return path
         }
-        if (write_cdable_search_uncertain) return UNK
+        if (write_filesystem_change) return UNK
         for (j = 1; j <= count; j++) {
             if (j > 64) return UNK  # bound filesystem probes per search
             base = entries[j]
@@ -16502,7 +16550,7 @@ function write_directory_lookup(path,   name, cwd, entries, count, j, base, cand
         }
     }
     if (command_search_path == "" && name !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return path
-    if (write_cdable_search_uncertain || !directory_path_literal(cwd)) return UNK
+    if (write_filesystem_change || !directory_path_literal(cwd)) return UNK
     status = directory_status(cwd "/" name)
     if (!status) return path
     if (status != 1) return UNK
@@ -16533,7 +16581,7 @@ function write_cd_destination(cwd, path,   plain) {
 # Bash keeps the logical name for subsequent cd operations. Relative
 # writes start at the directory the kernel entered, including through links.
 function write_logical_cd_destination(dest,   path, logical, physical) {
-    if (!dest || cwd_physical[dest] || write_cdable_search_uncertain) return dest
+    if (!dest || cwd_physical[dest] || write_filesystem_change) return dest
     path = cwd_value[dest]
     logical = collapse_directory(path)
     if (logical == "" || path ~ /^\/\//) return dest
@@ -16544,12 +16592,29 @@ function write_logical_cd_destination(dest,   path, logical, physical) {
     cwd_candidate[dest] = 1
     return dest
 }
+# Resolve a builtin destination in its effective Bash navigation mode. A
+# logical cwd keeps its spelling for later cd .. and its physical write root.
+function write_navigation_destination(cwd, path, mode,   dest, physical, resolved, logical) {
+    dest = write_cd_destination(cwd, path)
+    if (mode == 0) return write_logical_cd_destination(dest)
+    if (cwd_physical[cwd]) physical = write_cd_destination(cwd_physical[cwd], path)
+    else physical = dest
+    resolved = write_filesystem_change ? "" : write_physical_directory(cwd_value[physical])
+    if (resolved != "") physical = cwd_id(resolved, 1)
+    else if (known_cwd_candidate(physical)) physical = cwd_id(collapse_directory(cwd_value[physical]), 1)
+    else physical = 0
+    if (mode == 1) return physical
+    # A conditional mode change is harmless when both modes give the same
+    # cwd, including the spelling needed for the next directory change.
+    logical = write_logical_cd_destination(dest)
+    return same_write_directory(logical, physical) ? logical : 0
+}
 function write_stack_chdir_status(path, and_list,   name, base, dest) {
     # An AND list keeps both outcomes because directory availability can
     # change before execution.
     if (and_list) return -1
     if (directory_lookup_failed) return 1
-    if (write_cdable_search_uncertain || path == UNK) return -1
+    if (write_filesystem_change || path == UNK) return -1
     name = cmdword_static(path)
     if (CMDW_UNKNOWN || name == "") return -1
     base = cwd_value[curcwd]
@@ -16577,7 +16642,7 @@ function assume_stack_chdir_success(status,   scope, earlier, snapshot, and_list
     if (status == 0 && directory_status_ambiguous) status = -1
     if (status == 0) {
         if (and_list && simple_directory_stage()) {
-            if (!write_command_prefixed && !write_options_redirected && !glued && !write_cdable_search_uncertain)
+            if (!write_command_prefixed && !write_options_redirected && !glued && !write_filesystem_change)
                 proven_stack_success[scope, pd_last_segment] = 1
             else {
                 # A prefix or redirection can fail before a stack operation.
@@ -16588,6 +16653,7 @@ function assume_stack_chdir_success(status,   scope, earlier, snapshot, and_list
         return 1
     }
     if (status == 1 && (!and_list || write_negated)) {
+        if (simple_directory_stage()) stage_failed[pd_last_segment] = 1
         delete stack_failure_entry[pd_last_segment]
         if (!write_negated && previous_op[scope] == "&&" && (earlier in entry_cwd)) {
             if (unproven_stack_chdir[scope] != "") merge_directory_entries(unproven_stack_chdir[scope], earlier)
@@ -16697,48 +16763,41 @@ function track_dirstack_assignment(text,   words, count, arg, word, declaration,
 }
 # Stack-only pushes and array assignments can save paths without entering
 # them. Resolve and probe such entries when a builtin tries to enter one.
-function saved_write_destination(entry, and_list,   path) {
+function saved_write_destination(entry, and_list,   path, dest) {
     if (!pd_unchecked[entry]) {
         saved_directory_status = and_list || write_filesystem_change > pd_saved_at[entry] ? -1 : 0
-        return pd_saved[entry]
+        dest = pd_saved[entry]
+        if (!write_physical && (!cwd_physical[dest] || write_filesystem_change == pd_saved_at[entry])) return dest
+        # Re-entering a saved logical name obeys the mode at pop time.
+        if (cwd_value[dest] == "") return 0
+        return write_navigation_destination(0, write_path_word(cwd_value[dest]), write_physical)
     }
     path = write_directory_lookup(pd_saved[entry])
     saved_directory_status = write_stack_chdir_status(path, and_list)
-    return write_cd_destination(curcwd, path)
+    return write_navigation_destination(curcwd, path, write_physical)
 }
 # Evaluate one operation against a single cwd/stack pair. Leave its
 # success state in curcwd/pd_top and return the status of the stack builtin.
-function write_directory_step(verb, operand, conditional, joined_cd, and_list,   path, status, dest, base, physical_mode, physical) {
-    if (verb == "cd") {
-        if (joined_cd) {
-            operand = write_directory_lookup(operand)
-            if (directory_lookup_failed) return 0
-        }
-        curcwd = write_cd_destination(curcwd, operand)
-        return 0
-    }
+function write_directory_step(verb, operand, conditional, and_list,   path, status, mode) {
     if (verb == "assign") {
         replace_write_directory(operand, conditional)
         return 0
     }
     if (verb == "rotate") return rotate_write_stack(and_list)
-    if (verb == "pushd" || verb == "list-cd") {
+    if (verb == "pushd" || verb == "cd") {
         if (verb == "pushd" && pd_nocd) save_write_directory(operand, 1)
         else {
             path = write_directory_lookup(operand)
-            physical_mode = verb == "list-cd" && CDW_MODE == "P"
-            base = physical_mode && cwd_physical[curcwd] ? cwd_physical[curcwd] : curcwd
-            dest = write_cd_destination(base, path)
-            if (physical_mode) {
-                # Resolve the physical spelling used on the success path.
-                physical = write_cdable_search_uncertain ? "" : write_physical_directory(cwd_value[dest])
-                if (physical != "") dest = cwd_id(physical, 1)
-                else if (known_cwd_candidate(dest)) dest = cwd_id(collapse_directory(cwd_value[dest]), 1)
-                else dest = 0
-            } else if (verb == "list-cd") dest = write_logical_cd_destination(dest)
+            mode = write_physical
+            if (verb == "cd" && CDW_MODE != "")
+                mode = CDW_MODE == "unknown" ? -1 : (CDW_MODE == "P")
             status = write_stack_chdir_status(path, and_list)
+            if (verb == "cd" && (!cd_single_operand || !cd_arg_proven)) status = -1
+            # A prefix assignment or a fallible redirect can stop the
+            # builtin before chdir even when the directory is accessible.
+            if (status == 0 && (assigned_prefix || write_lookup_redir_uncertain)) status = -1
             if (verb == "pushd") save_write_directory(curcwd)
-            curcwd = dest
+            curcwd = write_navigation_destination(curcwd, path, mode)
         }
     } else {
         if (!pd_top) return 1
@@ -16756,13 +16815,12 @@ function write_directory_step(verb, operand, conditional, joined_cd, and_list,  
 }
 # Apply the operation to every history before joining. Stack builtin
 # failures feed the list boundary separately from the success path.
-function track_write_directory(verb, operand, conditional,   histories, count, j, pair, cwd, top, status, successes, failures, failure, joined_cd, rotation, early_failure, scope, and_list) {
-    joined_cd = verb == "cd" && index(pd_top, ":")
+function track_write_directory(verb, operand, conditional,   histories, count, j, pair, cwd, top, status, successes, failures, failure, rotation, early_failure, scope, and_list) {
     rotation = verb == "rotate"
     early_failure = write_command_prefixed || write_options_redirected || glued
     scope = write_list_scope(sw_depth, write_case_list[i])
     and_list = write_directory_in_and_list(scope, pd_last_segment)
-    if (verb == "list-cd" && qsplit_op[pd_last_segment] == "||") {
+    if (verb == "cd" && simple_directory_stage() && qsplit_op[pd_last_segment] == "||") {
         stack_failure_entry[pd_last_segment] = i
         stack_failure_ambiguous[pd_last_segment] = directory_status_ambiguous
     }
@@ -16774,17 +16832,11 @@ function track_write_directory(verb, operand, conditional,   histories, count, j
         split(histories[j], pair, ":")
         curcwd = cwd = pair[1] + 0
         pd_top = top = pair[2] + 0
-        status = write_directory_step(verb, operand, conditional, joined_cd, and_list)
+        status = write_directory_step(verb, operand, conditional, and_list)
         if (status != 1) successes++
         # The scanner also checks a skipped && continuation. For a single
         # known failure it already has the hypothetical success state.
         if (status != 1 || count == 1) collect_write_directory("directory-success")
-        # Plain cd does not prove its status. Keep a possible unchanged
-        # directory paired with its own stack after a join.
-        if (joined_cd && !same_write_directory(curcwd, cwd)) {
-            curcwd = cwd
-            collect_write_directory("directory-success")
-        }
         if (status != 0) {
             curcwd = cwd
             # A rotation can reorder the stack before a failed chdir.
@@ -16793,7 +16845,7 @@ function track_write_directory(verb, operand, conditional,   histories, count, j
             failures++
         }
     }
-    if (verb == "cd" || verb == "assign") {
+    if (verb == "assign") {
         restore_write_directory("directory-success")
         return
     }
@@ -16817,7 +16869,7 @@ function track_write_directory(verb, operand, conditional,   histories, count, j
         curcwd = 0
         pd_top = -1
     }
-    if (verb != "list-cd") {
+    if (verb != "cd") {
         stack_change = i
         if (!pd_nocd) cwd_change = i
     }
@@ -17005,6 +17057,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         if (shell_words != "") shell_words = "\n" shell_words "\n"
         write_lastpipe = initial_options % 2
         write_monitor = int(initial_options / 2)
+        write_set_options = "\n" ENVIRON["WRITE_SET_OPTIONS"] "\n"
+        write_physical = initial_physical + 0
         write_posix = initial_posix + 0
         write_allexport = initial_allexport + 0
         # Bash exposes inherited option settings here when BASHOPTS is
@@ -17365,6 +17419,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             }
 
             directory_op = ""
+            pd_last_segment = i
+            cd_single_operand = 0
             # A compound closer can carry redirects, but has no simple command.
             if (!contseg[i] && !testseg[i] && !sudo_stripped && !write_control_closed) {
                 if (track_dirstack_assignment(substr(wsegs[i], simple_start))) pend_unknown = 0
@@ -17423,7 +17479,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     cwd_change = i
                     if (cdtok != "" && cdtok != "-") {
                         cd_path = write_cd_arg(cdtok)
-                        track_write_directory(directory_op == "list-cd" && cd_arg_proven ? "list-cd" : "cd", cd_path)
+                        track_write_directory("cd", cd_path)
                     }
                 } else track_write_directory(directory_op, pd_arg)
                 continue

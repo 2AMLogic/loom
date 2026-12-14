@@ -1338,6 +1338,7 @@ cp \"\$WORKTREE_ABS/src/a.sh\" \"\$WORKTREE_ABS/src/b.sh\"" "$WT_REPO"
 # and no command substitution at all.
 LOOM_ISSUE7294_OUTSIDE=$(mktemp -d)
 LOOM_ISSUE7294_OUTSIDE=$(cd "$LOOM_ISSUE7294_OUTSIDE" && pwd -P)
+mkdir "$LOOM_ISSUE7294_OUTSIDE/repo"
 
 # The issue's own exact repro shape: a literal (non-mktemp) same-command
 # assignment, `cd` into a subdirectory of it, then a bare RELATIVE write --
@@ -1366,7 +1367,7 @@ echo hi > \"\$TMP/out.txt\"" "$WT_REPO"
 # path before falling back to the pre-#7294 deny.
 assert_allow "write-confinement (#7294): \$(mktemp -d)-resolved \$VAR, cd into \"\$VAR/sub\", then a later RELATIVE write -> allow" \
     "tmp=\$(mktemp -d)
-cd \"\$tmp/repo\"
+mkdir -p \"\$tmp/repo\" && cd \"\$tmp/repo\" &&
 echo hi > README.md" "$WT_REPO"
 
 assert_allow "write-confinement (#16962): pushd into a same-command mktemp directory permits a relative write" \
@@ -2890,23 +2891,27 @@ EOF
 assert_write_cwds() {
     local description="$1" cmd="$2" cwd="$3" target="$4"
     shift 4
-    local output expected actual
+    local output expected actual contains=0
+    if [[ "${1:-}" == --contains ]]; then contains=1; shift; fi
     : > "$_pop16995_log"
     TOTAL=$((TOTAL + 1))
     expected=$(printf '%s\n' "$@" | LC_ALL=C sort -u)
     if output=$(LOOM_TEST_POP_CWD_LOG="$_pop16995_log" run_guard_env "BASH_ENV=$_pop16995_env" "$cmd" "$cwd") &&
         ! jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1 <<< "$output" &&
         actual=$(awk -F $'\037' -v target="$target" 'NF == 2 && $2 == target { print $1 }' "$_pop16995_log" | LC_ALL=C sort -u) &&
-        [[ "$actual" == "$expected" ]]; then
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: $description"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: $description"
-        printf '       Expected an allow and these directories for %s:\n%s\n' "$target" "$expected"
-        echo "       Guard output: $output"
-        cat "$_pop16995_log"
+        [[ -n "$actual" ]]; then
+        if (( contains )); then actual=$(grep -Fx -- "$expected" <<< "$actual" || true); fi
+        if [[ "$actual" == "$expected" ]]; then
+            PASS=$((PASS + 1))
+            echo -e "  ${GREEN}PASS${NC}: $description"
+            return
+        fi
     fi
+    FAIL=$((FAIL + 1))
+    echo -e "  ${RED}FAIL${NC}: $description"
+    printf '       Expected an allow and these directories for %s:\n%s\n' "$target" "$expected"
+    echo "       Guard output: $output"
+    cat "$_pop16995_log"
 }
 
 # Success returns to the saved directory. Failure keeps the current one.
@@ -2998,6 +3003,21 @@ for first_change in 'cd src' 'command pushd src'; do
     assert_write_cwds "write-confinement (#16995): the OR fallback sees failures from both cd stages" \
         "$final_cd || mkdir -p artifacts" "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$actual_cwd"
 done
+# Run only navigation in Bash. The guard scans a relative target on the next
+# line, which must include the directory Bash actually reached on either path.
+for navigation in 'cd src && CDPATH= cd unconfigured' \
+    'command pushd src && CDPATH= cd unconfigured || cd also-missing' \
+    'cd src; cd unconfigured' \
+    'cd src && CDPATH= cd build <missing-input' \
+    'cd src; shopt -s lastpipe; : | cd unconfigured' \
+    'cd src && false || cd unconfigured' \
+    'cd src && pwd || cd build' \
+    'cd src && CDPATH= cd unconfigured || cd also-missing || pwd' \
+    'command pushd src && CDPATH= cd unconfigured || cd also-missing; popd'; do
+    actual_cwd=$(cd "$WT_LINKED_DIR" && bash -c "{ $navigation; } >/dev/null 2>&1; pwd -P")
+    assert_write_cwds "write-confinement (#16995): retain Bash cwd after $navigation" \
+        "$navigation"$'\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts --contains "$actual_cwd"
+done
 assert_write_cwds "write-confinement (#16995): a redirected final physical cd retains its failure directory" \
     'cd src && cd -P unconfigured 2>/dev/null; mkdir -p artifacts' "$WT_LINKED_DIR" artifacts \
     "$WT_LINKED_DIR" "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/src/unconfigured"
@@ -3013,7 +3033,7 @@ mkdir "$WT_LINKED_DIR/Developer's Guide"
 assert_allow "write-confinement (#16995): an apostrophe inside a quoted cd operand is literal" \
     $'cd "Developer\'s Guide" && pwd\nmkdir -p artifacts' "$WT_LINKED_DIR"
 ln -s src "$WT_LINKED_DIR/current-16995"
-for change in cd 'cd -L'; do
+for change in cd 'cd -L' pushd 'builtin pushd' 'command pushd'; do
     logical_build="$change current-16995 && pwd"$'\nmkdir -p artifacts'
     assert_write_cwds "write-confinement (#16995): $change through a local symlink checks both outcomes" \
         "$logical_build" "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src"
@@ -3025,9 +3045,31 @@ assert_write_cwds "write-confinement (#16995): logical cd keeps the symlink spel
     'cd -L nested-link-16995 && cd -L .. && mkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
 assert_write_cwds "write-confinement (#16995): physical cd starts from the resolved directory after logical cd" \
     'cd -L nested-link-16995 && cd -P .. && mkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/src"
+# With a link to a nested directory, the parent distinguishes physical from
+# logical navigation. Check explicit cd flags, option changes, and scope.
+for navigation in 'set -P; cd -P' 'set -o physical; cd'; do
+    physical_build="$navigation current-16995 && pwd"$'\nmkdir -p artifacts'
+    assert_write_cwds "write-confinement (#16995): $navigation checks both directories after the list" \
+        "$physical_build" "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src"
+done
+for navigation in 'set -P; cd -P current-16995 && pwd' \
+    'set -o physical; cd nested-link-16995 && cd ..' \
+    'set -o "-P" >/dev/null && cd nested-link-16995 && cd ..' \
+    'set -eP; command pushd nested-link-16995 && cd ..' \
+    'set -P; set +o physical; cd nested-link-16995 && cd ..' \
+    'set -o physical; set +P; pushd nested-link-16995 && cd ..' \
+    'set -P; cd -L nested-link-16995 && cd -L ..' \
+    'pwd && set -P && cd nested-link-16995 && cd ..' \
+    'shopt -so physical; pushd nested-link-16995 && cd ..' \
+    "pushd nested-link-16995 && pushd '$WT_LINKED_DIR/src' && set -P && popd && cd .." \
+    '(set -P); cd nested-link-16995 && cd ..'; do
+    actual_cwd=$(cd "$WT_LINKED_DIR" && bash -c "{ $navigation; } >/dev/null && pwd -P")
+    assert_write_cwds "write-confinement (#16995): Bash navigation mode for $navigation" \
+        "$navigation && mkdir -p build" "$WT_LINKED_DIR" build "$actual_cwd"
+done
 for rotation in pushd 'pushd +1'; do
     assert_write_cwds "write-confinement (#16995): $rotation uses the saved symlink on success" \
-        "pushd -n current-16995; $rotation && mkdir -p build" "$WT_LINKED_DIR" build "$WT_LINKED_DIR/current-16995"
+        "pushd -n current-16995; $rotation && mkdir -p build" "$WT_LINKED_DIR" build "$WT_LINKED_DIR/src"
 done
 _physical_build=$'cd -P current-16995 && mkdir -p build\nmkdir -p artifacts'
 assert_write_cwds "write-confinement (#16995): the physical destination is used inside the AND list" \
@@ -3702,7 +3744,7 @@ assert_deny "write-confinement (#16942): a background pipeline keeps the lastpip
 for _closed16942 in 'if true; then :; fi' 'for item in one; do if true; then :; fi; done' \
     '( if true; then :; fi )' 'if true; then if true; then :; fi; fi'; do
     assert_allow "write-confinement (#17015): lastpipe after a completed construct ($_closed16942)" \
-        "$_closed16942; shopt -s lastpipe; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+        "$_closed16942; shopt -s lastpipe; : | cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
 done
 assert_deny "write-confinement (#17015): closing the inner if keeps the outer option change conditional" \
     "if false; then if true; then :; fi; shopt -s lastpipe; fi; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
@@ -3768,22 +3810,24 @@ assert_deny "write-confinement (#17015): a job containing the entire conditional
 assert_allow "write-confinement (#17015): closing the compound job restores the preceding foreground list" \
     "cd \"$WT_LINKED_DIR\"; : && if true & wait; then :; fi & wait; mkdir -p ." "$WT_REPO_LINKED"
 
+# A function or external reporter can change the filesystem. Condition this
+# write on cd succeeding to isolate whether the pipeline changed the parent.
 assert_allow "write-confinement (#17015): a print-only function preserves the caller's pipeline mode" \
-    "report() { printf '%s\\n' ready; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+    "report() { printf '%s\\n' ready; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
 for _report17015 in 'printf ready; return 0' 'test -n ready' '/usr/bin/printf ready' 'basename /ready'; do
     assert_allow "write-confinement (#17015): reporting with $_report17015 preserves pipeline mode" \
-        "report() { $_report17015; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+        "report() { $_report17015; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
 done
 assert_deny "write-confinement (#17015): a reporting command resolved to a shell function can change pipeline mode" \
-    "report() { basename /ready; }; basename() { shopt -u lastpipe; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+    "report() { basename /ready; }; basename() { shopt -u lastpipe; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
 assert_allow "write-confinement (#17015): command invokes the external reporter even with a function of the same name" \
-    "report() { command basename /ready; }; basename() { shopt -u lastpipe; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+    "report() { command basename /ready; }; basename() { shopt -u lastpipe; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
 assert_deny "write-confinement (#17015): a caller-side printf function can change pipeline mode" \
-    "report() { printf '%s\\n' ready; }; printf() { shopt -u lastpipe; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+    "report() { printf '%s\\n' ready; }; printf() { shopt -u lastpipe; }; shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
 assert_allow "write-confinement (#17015): builtin output preserves pipeline mode across a printf shadow" \
-    "report() { echo '(ready)'; builtin printf '%s' \"\$@\"; }; printf() { shopt -u lastpipe; }; shopt -s lastpipe; report ready; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+    "report() { echo '(ready)'; builtin printf '%s' \"\$@\"; }; printf() { shopt -u lastpipe; }; shopt -s lastpipe; report ready; : | cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
 assert_allow "write-confinement (#17015): a subshell function leaves the caller's options unchanged" \
-    "report() (shopt -u lastpipe; echo ready); shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
+    "report() (shopt -u lastpipe; echo ready); shopt -s lastpipe; report; : | cd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
 
 # Both option readers use the arguments after shell redirections are removed.
 for _option17015 in 'shopt >/dev/null -s lastpipe' 'shopt -s lastpipe >/dev/null' \
@@ -6352,9 +6396,10 @@ assert_deny_in_worktree "write-confinement (#16923): POSIX mode in a subshell le
 assert_deny_in_worktree "write-confinement (#16923): uncertain POSIX mode invalidates a conflicting older binding" \
     "OUT=/tmp; : && set -o posix; OUT=$WT_LINKED_DIR/src :; $_write16923" "$WT_LINKED_DIR"
 
-A17376="/tmp/loom-test-$$-17376-a"
-B17376="/tmp/loom-test-$$-17376-b"
-C17376="/tmp/loom-test-$$-17376-c"
+A17376="$TEST_REPO/17376-a"
+B17376="$TEST_REPO/17376-b"
+C17376="$TEST_REPO/17376-c"
+mkdir "$A17376" "$B17376" "$C17376"
 _C17376_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
 
 assert_deny_reason_matches "write-confinement (#17376): x=\$(:; cd B); echo hi > probe.txt denies naming probe.txt" \
@@ -6418,11 +6463,11 @@ echo hi > probe.txt" \
     "write to '$_C17376_MAIN_RE/probe\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
 
 assert_allow "write-confinement (#17376 control): cd after closed \$(...) still tracks" \
-    "x=\$(:; echo hi); cd $B17376; echo hi > probe.txt" "$WT_REPO_LINKED"
+    "x=\$(:; echo hi); cd $B17376 && echo hi > probe.txt" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#17376 control): cd after closed backticks still tracks" \
-    "x=\`:; echo hi\`; cd $B17376; echo hi > probe.txt" "$WT_REPO_LINKED"
+    "x=\`:; echo hi\`; cd $B17376 && echo hi > probe.txt" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#17376 control): cd after closed \$((...)) still tracks" \
-    "x=\$(( 1 + 2 )); cd $B17376; echo hi > probe.txt" "$WT_REPO_LINKED"
+    "x=\$(( 1 + 2 )); cd $B17376 && echo hi > probe.txt" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#17376 control): interior cd to MAIN inside \$(...) does not leak into worktree write" \
     "x=\$(:; cd \"$WT_REPO_LINKED\"); echo hi > src/inside.txt" "$WT_LINKED_DIR"
 

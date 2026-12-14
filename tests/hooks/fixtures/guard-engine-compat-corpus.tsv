@@ -2844,9 +2844,9 @@ deny	write-confinement	tmp=/some/other/path{{NL}}tmp=$(mktemp -d){{NL}}echo x > 
 deny	write-confinement	tmp=$(mktemp -d){{NL}}cp /tmp/a.sh "$tmp/../../evil.sh"		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#6949): '..' traversal in the suffix after a mktemp -d var fails closed -> denies	
 deny	write-confinement	tmp=$(mktemp -d){{NL}}echo pwned > "$OTHERVARFORLOOMTEST6949/evil.sh"		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#6949): unrelated unresolved $VAR is unaffected by an unrelated same-command mktemp assignm	
 allow	write-confinement	WORKTREE_ABS="{{WT}}"{{NL}}cp "$WORKTREE_ABS/src/a.sh" "$WORKTREE_ABS/src/b.sh"		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#6949 Sub-case A regression): same-command literal WORKTREE_ABS write into the operator's o	
-allow	write-confinement	TMP={{GONE}}/tmp.t1{{NL}}cd "$TMP/repo"{{NL}}echo hi > README.md		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#7294): literal same-command $VAR, cd into "$VAR/sub", then a later RELATIVE write -> allow	
+allow	write-confinement	TMP={{WT}}{{NL}}cd "$TMP/src"{{NL}}echo hi > README.md		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#7294): literal same-command $VAR, cd into "$VAR/sub", then a later RELATIVE write -> allow
 allow	write-confinement	TMP={{GONE}}/tmp.t1{{NL}}echo hi > "$TMP/out.txt"		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#7294 regression): the SAME literal $VAR used directly (no cd) still allows unchanged -> al	
-allow	write-confinement	tmp=$(mktemp -d){{NL}}cd "$tmp/repo"{{NL}}echo hi > README.md		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#7294): $(mktemp -d)-resolved $VAR, cd into "$VAR/sub", then a later RELATIVE write -> allo	
+allow	write-confinement	tmp=$(mktemp -d){{NL}}mkdir -p "$tmp/repo" && cd "$tmp/repo" &&{{NL}}echo hi > README.md		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#7294): $(mktemp -d)-resolved $VAR, cd into "$VAR/sub", then a later RELATIVE write -> allo
 deny	write-confinement	tmp=$(mktemp -d){{NL}}cd "$tmp/repo"{{NL}}echo hi > ../../../etc/passwd		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#7294): $(mktemp -d)-resolved $VAR cd, then a '..'-traversing RELATIVE write stays fail-clo	
 deny	write-confinement	SNEAK={{REPO}}/defaults{{NL}}cd "$SNEAK/hooks"{{NL}}echo pwned > evil.sh		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#7294): literal same-command $VAR resolving INSIDE the repo, cd + relative write -> still d	
 deny	write-confinement	cd "$(some_dynamic_command_7294)/repo"{{NL}}echo hi > README.md		main-checkout			test-guard-destructive-write-confinement.sh	write-confinement (#7294): unresolvable $(...) cd argument + later relative write stays fail-closed -> denies	
@@ -3764,7 +3764,7 @@ deny	write-confinement	pushd "{{REPO}}" >/dev/null; popd < /nonexistent/file; ec
 deny	write-confinement	cd /tmp/x > /nonexistent/dir/f; echo hi > f.txt		main-checkout		open-bug	#16979	cd with failing redirect stays in main	
 deny	write-confinement	pushd /tmp/x > /nonexistent/dir/f; echo hi > f.txt		main-checkout		open-bug	#16979	pushd with failing redirect stays in main	
 allow	write-confinement	pushd "{{REPO}}" >/dev/null; popd >/dev/null; echo hi > f.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		#16979	control: popd to /dev/null restores worktree	
-allow	write-confinement	cd /tmp/x; echo hi > f.txt		main-checkout			#16979	control: plain cd /tmp/x from main	
+allow	write-confinement	cd {{OUT}}; echo hi > f.txt		main-checkout			#16979	control: plain cd to an existing outside directory from main
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; popd -n > /nonexistent/dir/f; echo hi > f.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16979	popd -n with failing redirect	
 deny	masking	gh pr comment 1 --body "$(cat <<'EOF'{{NL}}he said "hi{{NL}}EOF{{NL}})"{{NL}}echo "done #1" ; cp /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16981	quote in heredoc inside dq capture must not flip comment state	
 deny	masking	gh pr comment 1 --body "$(cat <<EOF{{NL}}he said "hi{{NL}}EOF{{NL}})"{{NL}}echo "done #1" ; cp /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16981	unquoted delimiter variant	
@@ -3962,8 +3962,8 @@ allow	write-confinement	cd {{REPO}}; echo a\; cd src; echo pwned > ../README.md	
 deny	write-confinement	cat | cd /tmp/x; echo hi > rel.txt		main-checkout		open-bug	#17066	cd as last pipeline element runs in a child	
 allow	write-confinement	cd "{{REPO}}" | cat; echo hi > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17066	from worktree: piped cd to main is no cd, write stays in worktree	
 allow	write-confinement	pushd /tmp/x >/dev/null; popd | cat; echo hi > rel.txt		main-checkout		open-bug	#17066	piped popd does not return to main checkout	
-allow	write-confinement	cd /tmp/x & cd /tmp/x; echo hi > rel.txt		main-checkout			#17066	list after a background job runs in the parent	
-allow	write-confinement	cd /tmp/x 2>&1; echo hi > rel.txt		main-checkout			#17066	2>&1 is not a background operator	
+allow	write-confinement	cd {{OUT}} & cd {{OUT}}; echo hi > rel.txt		main-checkout			#17066	list after a background job runs in the parent
+allow	write-confinement	cd {{OUT}} 2>&1; echo hi > rel.txt		main-checkout			#17066	2>&1 is not a background operator
 deny	heredoc	(bash <<'EOF'{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF{{NL}})		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17067	interpreter glued to subshell paren	
 deny	heredoc	{ bash <<'EOF'{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF{{NL}}}		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17067	interpreter in brace group	
 deny	heredoc	X=$(cat <<'EOF' |{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF{{NL}}bash)		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17067	consumer bash) closing capture after delimiter	
@@ -3990,7 +3990,7 @@ deny	write-confinement	{ cd /tmp/x; } | cat; echo hi > rel.txt		main-checkout		o
 deny	write-confinement	{ cd /tmp/x; } & echo hi > rel.txt		main-checkout		open-bug	#17074	backgrounded brace group runs in a child	
 deny	write-confinement	( cd /tmp/x ) | cat; echo hi > rel.txt		main-checkout			#17074	control: subshell twin	
 deny	write-confinement	{ cd /tmp/x | cat; }; echo hi > rel.txt		main-checkout		open-bug	#17074	control: pipeline inside brace group	
-allow	write-confinement	{ cd /tmp/x; }; echo hi > rel.txt		main-checkout			#17074	control: brace group runs in this shell	
+allow	write-confinement	{ cd {{OUT}}; }; echo hi > rel.txt		main-checkout			#17074	control: brace group runs in this shell
 deny	write-confinement	if true; then cd /tmp/x; fi | cat; echo hi > rel.txt		main-checkout			#17074	control: piped if compound	
 deny	write-confinement	while false; do cd /tmp/x; done | cat; echo hi > rel.txt		main-checkout			#17074	control: piped while compound	
 deny	catastrophic	echo hi # it's fine{{NL}}echo '{{NL}}#x'; docker system pr{{}}une -f		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17076	apostrophe in trailing comment must not flip quote state	
@@ -4177,7 +4177,7 @@ deny	write-confinement	cd /tmp/loom-probe-x 2>&1 extra; echo pwned > README.md		
 deny	write-confinement	cd /tmp/loom-probe-x 2>&1 /tmp/other; echo pwned > README.md		main-checkout		open-bug	#17139	second absolute cd operand after 2>&1	
 deny	write-confinement	cd /tmp/loom-probe-x >/dev/null extra; echo pwned > README.md		main-checkout		open-bug	#17139	control: second operand after >/dev/null	
 deny	write-confinement	cd /tmp/loom-probe-x extra 2>&1; echo pwned > README.md		main-checkout		open-bug	#17139	control: second operand before 2>&1	
-allow	write-confinement	cd /tmp/loom-probe-x 2>&1; echo pwned > README.md		main-checkout			#17139	control: cd T 2>&1 really enters T	
+allow	write-confinement	cd {{OUT}} 2>&1; echo pwned > README.md		main-checkout			#17139	control: cd T 2>&1 really enters T
 deny	primary-checkout	cd {{REPO}} 2>&1 && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1	open-bug	#17139	dup & must not act as background boundary losing the cd	
 allow	primary-checkout	cd {{WT}} 2>&1 && git commit -m x		main-checkout	LOOM_SWEEP_ID=step-builder-1-1	open-bug	#17139	cd into worktree with 2>&1 then commit (old false deny)	
 allow	write-confinement	echo x | tee /tmp/f >&2		main-checkout		open-bug	#17139	>&2 is not a tee operand (old phantom target false deny)	
