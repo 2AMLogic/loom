@@ -24,7 +24,7 @@ const LEGACY_KEY: &str = "autonomous.workFinder.discovery";
 /// Which tier answered a repo's discovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tier {
-    /// The fleet mirror (the worklist, or a per-call listing it vouched for).
+    /// The fleet mirror's worklist.
     Mirror,
     /// The direct listing through the read gateway.
     Gateway,

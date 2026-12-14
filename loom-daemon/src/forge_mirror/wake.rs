@@ -270,9 +270,9 @@ fn served_repos(workspace_root: &Path, pool: &crate::workspace_pool::WorkspacePo
 }
 
 /// The daemon's mirror task: refresh `forge.mirror` every [`CHECK_INTERVAL`]
-/// (publishing the live mirror for the discovery reads) and, while one is
-/// live, pull the change stream every `changePollSecs`. With `forge.mirror`
-/// unset it only re-reads the config: no request, no file.
+/// (publishing the live mirror the worklist backend fetches from) and, while
+/// one is live, pull the change stream every `changePollSecs`. With
+/// `forge.mirror` unset it only re-reads the config: no request, no file.
 pub fn spawn(
     workspace_root: PathBuf,
     pool: Arc<crate::workspace_pool::WorkspacePool>,

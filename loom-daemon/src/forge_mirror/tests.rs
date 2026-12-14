@@ -1,4 +1,5 @@
-//! Tests for the state mirror's discovery reads and wakes (2am#4367 P5).
+//! Tests for the state mirror (2am#4367 P5): its config, client, watermark
+//! verdict and change stream.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::Write as _;
@@ -123,9 +124,9 @@ fn an_unusable_block_stays_off_and_says_why() {
     assert_eq!(w.len(), 1);
 }
 
-/// Break-glass: with `forge.mirror` unset nothing is live, so every
-/// discovery listing returns `None` (today's path) without resolving a repo
-/// or making a request, and setting then unsetting it restores exactly that.
+/// Break-glass: with `forge.mirror` unset nothing is live, so no worklist is
+/// requested (the discovery chain is `gh` alone) and no key is read, and
+/// setting then unsetting it restores exactly that.
 #[test]
 #[serial]
 fn break_glass_unset_is_todays_path() {

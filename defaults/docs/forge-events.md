@@ -42,8 +42,11 @@ poll.
 - **`awsProfile`** (optional): as for `forge.gateway`. Unset, an `ssm://`
   read runs as the host's instance role; set, it names a profile in the
   default `~/.aws` files; invalid, `ssm://` reads are refused.
-- **`maxStalenessSecs`** (default 600, clamped to 30-900): the discovery
-  bound. 900 is this ADR's hard staleness cap.
+- **`maxStalenessSecs`** (default 600, clamped to 30-900): the worklist's
+  own staleness bound. A served repo whose newest watermark evidence is
+  older than this is counted in `loom.discovery.stale_repos`. It never gates
+  a read: what refuses a repo is only the mirror not vouching for it (§1).
+  900 is ADR-0021's hard staleness cap.
 - **`changePollSecs`** (default 30, clamped to 10-300): the change-stream
   pull cadence.
 
@@ -53,12 +56,11 @@ minutes, or at once after a `401`.
 
 ### 1. Discovery reads
 
-Discovery reads the mirror once per step tick (§1.1). The per-listing mirror
-leg that used to precede each ETag-cached REST listing (`GET /v1/mirror/items`
-per label, per repo, per caller, with a two-minute stale hold and a 60-second
-error back-off) was removed in #12307: a configuration that selected it
-(`forge.mirror.discovery = "per_call"`, formerly the default) is accepted and
-now lists per repo exactly as `"direct"` does.
+On `forge.mirror.discovery = "worklist"` discovery reads the mirror once per
+step tick (§1.1). There is no per-listing mirror read: the per-call leg that
+used to precede each ETag-cached REST listing was removed in #12307, and
+`"per_call"`, the value that selected it, is accepted and reads as
+`"direct"`.
 
 The tick's one snapshot also feeds the other loops that used to list the forge
 on their own, so on `"worklist"` they make no listing of their own: the
@@ -92,8 +94,8 @@ answered (`loom.discovery.tier`):
 
 | Tier | Used when | How |
 |---|---|---|
-| `mirror` | first | the worklist, for every repo whose `status` is `ok` |
-| `gateway` | the request failed, or a repo's `status` is not `ok` | the direct per-repo listing through the read gateway; only the repos the mirror could not answer for |
+| `mirror` | first | the worklist, for every repo whose `status` is `ok` and whose watermark vouches for it |
+| `gateway` | the request failed, or a repo's `status` is not `ok`, or the mirror cannot vouch for it | the direct per-repo listing through the read gateway; only the repos the mirror could not answer for |
 | `gh` | standalone always; on the fleet when the gateway also fails | the same listing with the installation's credential |
 | `none` | every configured tier failed | no draw from that repo this tick; running sessions are unaffected |
 
@@ -149,9 +151,9 @@ captain's future use (#12810).
 
 ### 3. Measuring it
 
-- `loom.forge.mirror.reads{caller, repo, outcome}`: `outcome` is `hit`,
-  `stale`, `unknown`, `error` or `skipped`. Every non-`hit` fell back to the
-  forge. `caller = wake` counts change-stream requests (`repo = -`).
+- `loom.forge.mirror.reads{caller, repo, outcome}`: change-stream requests
+  only (`caller` = `wake`, `repo` = `-`); `outcome` is `hit` or `error`. The
+  worklist read is on the tick span instead (`loom.discovery.worklist.*`).
 - `loom.forge.mirror.changes{repo, kind}` and
   `loom.forge.mirror.wake_latency{repo}` (summed seconds from a change at the
   mirror to the pull that saw it; divide by `changes` for the mean).
@@ -169,13 +171,14 @@ and nothing depends on it having happened; the refusal cooldown still applies.
 `error` or `skipped`); the refused-for-staleness count per host is the
 daemon-side health measure for fleet discovery.
 
-That discovery no longer reaches GitHub shows as `loom.forge.calls` for
-`caller` `work_finder` falling while `reads{outcome=hit}`
-rises.
+That discovery no longer reaches GitHub shows as `loom.discovery.forge_reads`
+at 0 and `loom.discovery.tier = mirror` on the tick span, with
+`loom.forge.calls{purpose="discovery"}` falling.
 
-**Break-glass.** Unset `forge.mirror`. Within a minute no listing asks the
-mirror and no change stream is pulled; every read is exactly what it was
-before. The fleet store fetch never depends on the mirror.
+**Break-glass.** Unset `forge.mirror`. Within a minute no worklist is
+requested and no change stream is pulled; the chain is `gh` alone, each repo
+listed per tick as a standalone daemon lists it. The fleet store fetch never
+depends on the mirror.
 
 ## See also
 

@@ -1,10 +1,10 @@
-//! Discovery reads from a GitHub state mirror, and wakes from its change
+//! Discovery reads from a GitHub state mirror, and the pull of its change
 //! stream (2AMLogic/2am#4367 P5).
 //!
 //! A state mirror is an operator-run service that holds, per repo, what the
 //! fleet asks about (issues and PRs with their labels, state, author and body;
 //! check outcomes per head) kept current from GitHub App webhooks and a slow
-//! reconcile. Every answer carries the repo's **freshness watermark**
+//! reconcile. Every repo's entry carries its **freshness watermark**
 //! (`last_event_at`, `last_reconciled_at`, `served_at`). It also serves a
 //! per-repo, sequence-numbered **change stream** that a consumer pulls with its
 //! own cursor.
@@ -32,7 +32,11 @@
 //! a log line, a span or a status surface. `maxStalenessSecs` (default
 //! [`DEFAULT_MAX_STALENESS_SECS`], clamped to
 //! `[`[`MIN_STALENESS_SECS`]`, `[`MAX_STALENESS_CEILING_SECS`]`]`) is the
-//! discovery bound: the oldest watermark a listing may be served at.
+//! worklist backend's own staleness bound: a served repo whose newest
+//! watermark evidence is older than this is counted in
+//! `loom.discovery.stale_repos`. It never gates a read. A stale repo is served
+//! as it is; only a repo the mirror cannot vouch for
+//! ([`client::Freshness::Unknown`]) is refused.
 //! `changePollSecs` (default [`DEFAULT_CHANGE_POLL_SECS`]) is how often the
 //! change stream is pulled.
 //!
@@ -54,10 +58,10 @@
 //! # Break-glass
 //!
 //! With `forge.mirror` unset, [`active`] is `None`: no mirror request is made,
-//! no change stream is pulled, and every read is
-//! exactly today's. The daemon re-reads the
-//! block every [`CHECK_INTERVAL`], so unsetting it takes effect within a
-//! minute. The fleet store fetch never depends on the mirror.
+//! no change stream is pulled, and the discovery chain is `gh` alone (each
+//! repo is listed per tick). The daemon re-reads the block every
+//! [`CHECK_INTERVAL`], so unsetting it takes effect within a minute. The fleet
+//! store fetch never depends on the mirror.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,20 +79,16 @@ pub mod wake;
 #[cfg(test)]
 mod tests;
 
-/// How a mirror read ended, as the `outcome` label of
-/// `loom.forge.mirror.reads`.
+/// How a mirror request ended, as the `outcome` label of
+/// `loom.forge.mirror.reads`. Only change-stream requests are counted
+/// (`caller = wake`); the worklist read has its own tick-span facts
+/// (`loom.discovery.worklist.*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// Served from the mirror.
+    /// The mirror answered.
     Hit,
-    /// The watermark was older than the bound.
-    Stale,
-    /// The mirror cannot vouch for the repo.
-    Unknown,
     /// A request failed (transport, status, auth, malformed).
     Error,
-    /// Skipped without a request.
-    Skipped,
 }
 
 impl Outcome {
@@ -96,16 +96,13 @@ impl Outcome {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Hit => "hit",
-            Self::Stale => "stale",
-            Self::Unknown => "unknown",
             Self::Error => "error",
-            Self::Skipped => "skipped",
         }
     }
 }
 
-/// The lowercase `owner/name` a listing from `cwd` (or of `repo`) targets,
-/// resolved the way [`crate::forge_listing`] resolves it (`repo`, else
+/// The lowercase `owner/name` of the repo a workspace at `cwd` (or `repo`)
+/// targets, resolved the way [`crate::forge_listing`] resolves it (`repo`, else
 /// `LOOM_REPO`, else `cwd`'s `origin`), or `None` when it is not a
 /// `github.com` repo the mirror could hold.
 #[must_use]
@@ -129,10 +126,11 @@ pub fn valid_slug(slug: &str) -> bool {
 /// The config block.
 pub const CONFIG_KEY: &str = "forge.mirror";
 
-/// Default discovery bound.
+/// Default staleness bound of the worklist backend
+/// (`loom.discovery.stale_repos`).
 pub const DEFAULT_MAX_STALENESS_SECS: u64 = 600;
 
-/// The bound's floor: below this a healthy mirror would read stale between
+/// The bound's floor: below this a healthy mirror would count stale between
 /// two deliveries.
 pub const MIN_STALENESS_SECS: u64 = 30;
 
@@ -166,7 +164,8 @@ pub struct MirrorConfig {
     /// `forge.mirror.awsProfile`: the identity an `ssm://` ref is read as
     /// (unset: the instance role; invalid: `ssm://` refs are refused).
     pub aws_profile: AwsProfile,
-    /// The discovery bound.
+    /// The worklist backend's staleness bound (`loom.discovery.stale_repos`);
+    /// it never gates a read.
     pub max_staleness: Duration,
     /// The change-stream pull cadence.
     pub change_poll: Duration,
@@ -317,7 +316,8 @@ pub struct Active {
     /// `https://<host>` (a loopback `http://` origin only in tests).
     pub base_url: String,
     key: String,
-    /// The discovery bound.
+    /// The worklist backend's staleness bound (`loom.discovery.stale_repos`);
+    /// it never gates a read.
     pub max_staleness: Duration,
     /// The change-stream pull cadence.
     pub change_poll: Duration,
@@ -513,8 +513,8 @@ impl Refresher {
         let Some(cfg) = cfg else {
             if self.fingerprint.take().is_some() {
                 log::info!(
-                    "forge_mirror: forge.mirror is unset; discovery reads and wakes use \
-                     today's paths — 2am#4367"
+                    "forge_mirror: forge.mirror is unset; each repo is listed per tick and no \
+                     change stream is pulled — 2am#4367"
                 );
             }
             self.key_at = None;
@@ -544,8 +544,8 @@ impl Refresher {
             Ok(key) => {
                 if self.fingerprint.as_deref() != Some(fp.as_str()) {
                     log::info!(
-                        "forge_mirror: discovery reads from {} within {}s, change stream every \
-                         {}s — 2am#4367",
+                        "forge_mirror: discovery reads the worklist from {}, a repo counts \
+                         stale past {}s, change stream every {}s — 2am#4367",
                         cfg.host,
                         cfg.max_staleness.as_secs(),
                         cfg.change_poll.as_secs()

@@ -18,7 +18,7 @@ use crate::forge_mirror::client::{self, Conditional, Freshness, MirrorError};
 pub const PATH: &str = "/v1/mirror/worklist";
 
 /// The worklist request's deadline. It carries every readable repo, so it is
-/// allowed longer than the per-repo reads' [`client::REQUEST_TIMEOUT`].
+/// allowed longer than the client's own default ([`client::REQUEST_TIMEOUT`]).
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(20);
 
 /// What one worklist request answered, and how long it took.
@@ -45,6 +45,9 @@ pub struct TickWorklist {
     failure: Option<Failure>,
     pub latency_ms: u64,
     pub not_modified: bool,
+    /// The worklist backend's own staleness bound
+    /// (`forge.mirror.maxStalenessSecs`). It never gates a read: it only
+    /// decides which served repos [`Self::stale_repos`] counts.
     max_staleness: Duration,
 }
 
