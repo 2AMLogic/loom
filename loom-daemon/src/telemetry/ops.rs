@@ -975,9 +975,9 @@ macro_rules! metric_name_table {
             AgentScopeOomKills = "loom.agent_scope.oom_kills",
 
             // ---- The GitHub state mirror (2am#4367 P5) ----------------------------
-            /// Discovery listings and change-stream pulls that asked the mirror, by
-            /// `caller`, `repo` and `outcome` (`hit`, `stale`, `unknown`, `error`,
-            /// `skipped`; every non-`hit` listing fell back to the forge).
+            /// Change-stream pulls that asked the mirror, by `caller` (`wake`),
+            /// `repo` (`-`) and `outcome` (`hit`, `error`). The worklist read is
+            /// on the tick span (`loom.discovery.worklist.*`), not here.
             ForgeMirrorReads = "loom.forge.mirror.reads",
 
             /// Changes the mirror's change stream delivered, by `repo` and `kind`.
@@ -1404,7 +1404,7 @@ impl MetricName {
                 "Processes OOM-killed inside finished agent scopes, by repo and role."
             }
             Self::ForgeMirrorReads => {
-                "Reads that asked the GitHub state mirror, by caller, repo and outcome."
+                "Change-stream pulls that asked the GitHub state mirror, by caller, repo and outcome."
             }
             Self::ForgeMirrorChanges => "Changes the state mirror's change stream delivered.",
             Self::DiscoveryRecheck => {
