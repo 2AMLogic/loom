@@ -2957,9 +2957,18 @@ assert_write_cwds "write-confinement (#16995): skipped cd histories rejoin after
     "$_build_pipeline" "$WT_LINKED_DIR" artifacts \
     "$WT_LINKED_DIR" "$WT_LINKED_DIR/src" "$WT_LINKED_DIR/build" "$WT_LINKED_DIR/src/build"
 mkdir -p "$WT_LINKED_DIR/src/build"
-assert_write_cwds "write-confinement (#16995): a build followed by popd keeps the possible directories after the AND list" \
-    $'pushd src && cd build && mkdir -p out && popd\nmkdir -p artifacts' \
-    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src/build"
+for cd_args in 'build' '-L build' '-P build' '"$build_dir"' '-L -P -- "${build_dir}"' '$build_dir'; do
+    assert_write_cwds "write-confinement (#16995): cd $cd_args tracks a build through the AND list" \
+        $'build_dir=build\npushd src && cd '"$cd_args"$' && mkdir -p out && popd\nmkdir -p artifacts' \
+        "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR" "$WT_LINKED_DIR/src/build"
+done
+_missing_build=$'build_dir=missing-build\npushd src && cd -L "$build_dir" && popd'
+assert_write_cwds "write-confinement (#16995): a missing expanded cd operand keeps the incoming cwd" \
+    "$_missing_build"$'\nmkdir -p artifacts' \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/src"
+assert_write_cwds "write-confinement (#16995): a missing expanded cd operand keeps the saved stack" \
+    "$_missing_build"$'\npopd\nmkdir -p artifacts' \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
 assert_write_cwds "write-confinement (#16995): a stack swap restores each history independently" \
     "$_build_push"$'\npushd\nmkdir -p artifacts' "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR"
 assert_write_cwds "write-confinement (#16995): an indexed rotation restores each history independently" \
@@ -2977,6 +2986,17 @@ assert_write_cwds "write-confinement (#16995): assigning an existing slot uses t
 assert_write_cwds "write-confinement (#16995): mkdir preserves the current directory saved into DIRSTACK" \
     $'pushd src\nmkdir -p build\nDIRSTACK[1]="$PWD"\npopd\nmkdir -p artifacts' \
     "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/src"
+assert_write_cwds "write-confinement (#16995): mkdir with a scalar argument preserves the caller PWD" \
+    $'build_dir=build\npushd src\nmkdir -p "$build_dir"\nDIRSTACK[1]="$PWD"\npopd\nmkdir -p artifacts' \
+    "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/src"
+for diagnostic in 'echo "$PWD"' 'printf "%s" "${PWD}"' 'echo cwd=$PWD'; do
+    assert_write_cwds "write-confinement (#16995): $diagnostic preserves CDPATH lookup" \
+        "CDPATH=.:src; $diagnostic; pushd src && mkdir -p artifacts" \
+        "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/./src"
+done
+assert_deny_reason_matches "write-confinement (#16995): mkdir with a scalar argument still invalidates CDPATH probes" \
+    'build_dir=build; CDPATH=.:src; mkdir -p "$build_dir"; pushd src && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
 assert_write_cwds "write-confinement (#16995): popping a literal assigned after mkdir can succeed or fail" \
     "pushd src; mkdir -p build; DIRSTACK[1]=\"$WT_LINKED_DIR/src/build\"; popd; mkdir -p artifacts" \
     "$WT_LINKED_DIR" artifacts "$WT_LINKED_DIR/src/build" "$WT_LINKED_DIR/src"
