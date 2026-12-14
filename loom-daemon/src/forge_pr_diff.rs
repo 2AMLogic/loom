@@ -207,7 +207,7 @@ pub(crate) fn gh_fetch_diff(
     repo: &str,
     base: &str,
     head: &str,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
     let sha = |s: &str| (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
     if !sha(base) || !sha(head) {
@@ -221,10 +221,21 @@ pub(crate) fn gh_fetch_diff(
         crate::claim_reconciliation::gh_call::GH_TIMEOUT,
     )
     .program(gh_bin)
-    .args(["api", "-H", "Accept: application/vnd.github.diff", &path]);
-    let body = crate::verdict_equivalence::run_checked(inv)
-        .map_err(|e| format!("forge read of `{path}` failed: {e}"))?;
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    .arg("api");
+    let fetch = |inv: GhInvocation| {
+        crate::verdict_equivalence::run_checked(inv.args([
+            "-H",
+            "Accept: application/vnd.github.diff",
+            &path,
+        ]))
+    };
+    // stdout is captured, never displayed. Older gh versions already return the raw body
+    // and reject the newer flag before making a request.
+    match fetch(inv.clone().arg("--allow-escape-sequences")) {
+        Err(why) if why.ends_with(": unknown flag: --allow-escape-sequences") => fetch(inv),
+        result => result,
+    }
+    .map_err(|e| format!("forge read of `{path}` failed: {e}"))
 }
 
 /// Reject file names that could address a different API endpoint.
@@ -416,7 +427,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             diff,
-            "api -H Accept: application/vnd.github.diff repos/acme/widgets/compare/a1b2c3d...e4f5a6b\n"
+            b"api --allow-escape-sequences -H Accept: application/vnd.github.diff repos/acme/widgets/compare/a1b2c3d...e4f5a6b\n"
         );
         assert_eq!(
             gh_fetch_diff("forge.grant_widening", &gh, "acme/widgets", "main", "e4f5a6b")
@@ -434,6 +445,30 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("HTTP 502"), "{err}");
         assert!(err.contains("repos/acme/widgets/compare/a1b2c3d...e4f5a6b"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn older_gh_reads_diff_bytes_without_the_escape_flag() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+case " $* " in
+    *" --allow-escape-sequences "*) echo 'unknown flag: --allow-escape-sequences' >&2; exit 1 ;;
+esac
+printf '\033\377'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            gh_fetch_diff("forge.grant_widening", &gh, "acme/widgets", "a1b2c3d", "e4f5a6b")
+                .unwrap(),
+            b"\x1b\xff"
+        );
     }
 
     #[test]

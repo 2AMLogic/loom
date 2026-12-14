@@ -204,8 +204,8 @@ fn non_grant_permissions_maps_are_not_grants() {
 
 // ---- diff lines
 
-fn set(lines: &[&str]) -> HashSet<String> {
-    lines.iter().map(|s| (*s).to_string()).collect()
+fn set<'a>(lines: &[&'a str]) -> HashSet<&'a str> {
+    lines.iter().copied().collect()
 }
 
 #[test]
@@ -520,6 +520,53 @@ fn unavailable_move_evidence_only_defers_a_possible_move() {
 }
 
 #[test]
+fn unreadable_line_counts_bound_distinct_moves_across_files() {
+    for (sign, first, second, change) in [
+        ('+', "contents = \"write\"", "issues = \"write\"", "added grant"),
+        ('-', "permissions: read", "repositories: [demo]", "removed restriction"),
+    ] {
+        let decide = |other_line, separate_files, missing_counts: &[Option<usize>]| {
+            let first_patch = if separate_files {
+                format!("@@\n{sign}{first}\n")
+            } else {
+                format!("@@\n{sign}{first}\n{sign}{other_line}\n")
+            };
+            let mut files = vec![serde_json::json!({
+                "filename": "permissions.tf", "status": "modified", "patch": first_patch
+            })];
+            if separate_files {
+                files.push(serde_json::json!({
+                    "filename": "extra.tf", "status": "modified", "patch": format!("@@\n{sign}{other_line}\n")
+                }));
+            }
+            for (i, count) in missing_counts.iter().enumerate() {
+                files.push(serde_json::json!({
+                    "filename": format!("missing-{i}.tf"), "status": "modified",
+                    "additions": if sign == '-' { *count } else { Some(0) },
+                    "deletions": if sign == '+' { *count } else { Some(0) }
+                }));
+            }
+            decide_files(&entries(files.into()), no_read, no_read, |_| Err("unavailable".into()))
+        };
+        for (separate, paths) in [
+            (false, "permissions.tf"),
+            (true, "extra.tf, permissions.tf"),
+        ] {
+            assert_eq!(
+                decide(second, separate, &[Some(1)]),
+                Verdict::Widening(vec![format!(
+                    "{paths}: at least 1 of 2 distinct {change} lines cannot be explained by moves"
+                )])
+            );
+        }
+        for counts in [vec![Some(2)], vec![Some(1), Some(1)], vec![Some(1), None]] {
+            assert!(matches!(decide(second, false, &counts), Verdict::Unreadable(_)));
+        }
+        assert!(matches!(decide(first, true, &[Some(1)]), Verdict::Unreadable(_)));
+    }
+}
+
+#[test]
 fn a_patch_that_cannot_be_recovered_defers_naming_the_file_and_why() {
     let omitted = entries(serde_json::json!([
         {"filename": "src/token.rs", "status": "modified", "patch": "@@\n+let level = Level::Read;\n"},
@@ -588,7 +635,7 @@ fn a_unified_diff_splits_into_hunks_by_head_path() {
         "@@ -0,0 +1 @@\n+gh auth refresh --scopes admin:org\n",
         "diff --git a/scripts/z b/q b/scripts/z b/q\nGIT binary patch\n",
     );
-    let files = split_diff(diff);
+    let files = split_diff(diff.as_bytes());
     assert!(files.values().all(|sections| sections.len() == 1));
     let keys: Vec<&str> = files.keys().map(String::as_str).collect();
     assert_eq!(
@@ -613,7 +660,7 @@ fn a_unified_diff_splits_into_hunks_by_head_path() {
         "+gh auth refresh --scopes admin:org\n",
         "\\ No newline at end of file\n",
     );
-    assert_eq!(files["scripts/a b.sh"][0].hunks, hunks);
+    assert_eq!(files["scripts/a b.sh"][0].hunks, hunks.as_bytes());
     assert_eq!(
         line_widenings(hunks, &set(&[]), &set(&[]))
             .iter()
@@ -621,19 +668,19 @@ fn a_unified_diff_splits_into_hunks_by_head_path() {
             .collect::<Vec<_>>(),
         vec!["added grant: gh auth refresh --scopes admin:org"]
     );
-    assert_eq!(files["scripts/mode b.sh"][0].hunks, "");
+    assert!(files["scripts/mode b.sh"][0].hunks.is_empty());
     assert!(!files["scripts/mode b.sh"][0].binary);
     assert!(files["img/logo.png"][0].binary);
     assert!(files["scripts/z b/q"][0].binary);
-    assert_eq!(files["gone.sh"][0].hunks, "@@ -1 +0,0 @@\n-x\n");
-    assert_eq!(files["scripts/new.sh"][0].hunks, "@@ -1 +1 @@\n-a\n+b\n");
-    assert_eq!(files["scripts/y.sh"][0].hunks, "");
+    assert_eq!(files["gone.sh"][0].hunks, b"@@ -1 +0,0 @@\n-x\n");
+    assert_eq!(files["scripts/new.sh"][0].hunks, b"@@ -1 +1 @@\n-a\n+b\n");
+    assert!(files["scripts/y.sh"][0].hunks.is_empty());
     assert_eq!(
         files["\u{201C}q\".sh"][0].hunks,
-        "@@ -0,0 +1 @@\n+gh auth refresh --scopes admin:org\n"
+        b"@@ -0,0 +1 @@\n+gh auth refresh --scopes admin:org\n"
     );
     // Nothing before the first header is a file.
-    assert!(split_diff("@@ -1 +1 @@\n+x\n").is_empty());
+    assert!(split_diff(b"@@ -1 +1 @@\n+x\n").is_empty());
 }
 
 #[test]
@@ -915,8 +962,6 @@ fn oauth_scope_lists_compare_by_normalized_scope() {
 // ---- the verb over the forge (#17429)
 
 #[cfg(unix)]
-use std::path::PathBuf;
-#[cfg(unix)]
 use tempfile::tempdir;
 
 const BASE: &str = "1111111111111111111111111111111111111111";
@@ -929,7 +974,12 @@ const MOVED: &str = "4444444444444444444444444444444444444444";
 /// `application/vnd.github.diff` compare read (`None`: that read fails). Every argv is appended
 /// to `argv.log`.
 #[cfg(unix)]
-fn stub_gh(dir: &Path, files: &str, diff: Option<&str>, later: Option<(&str, &str)>) -> PathBuf {
+fn verb_with_bytes(
+    dir: &Path,
+    files: &str,
+    diff: Option<&[u8]>,
+    later: Option<(&str, &str)>,
+) -> Verdict {
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(dir.join("files.json"), files).unwrap();
     if let Some(diff) = diff {
@@ -959,25 +1009,28 @@ echo "unexpected: $*" >&2; exit 1
 "#,
             dir.display(),
             match diff {
-                Some(_) => format!("exec cat \"{}\"", dir.join("diff.txt").display()),
-                None => r#"echo 'gh: Resource not accessible (HTTP 502)' >&2; exit 1"#.to_string(),
+                Some(bytes) if bytes.contains(&0x1b) => r#"case " $* " in
+                    *" --allow-escape-sequences "*) exec cat "$d/diff.txt" ;;
+                    *) echo 'the response contains terminal escape sequences' >&2; exit 1 ;;
+                esac"#,
+                Some(_) => r#"exec cat "$d/diff.txt""#,
+                None => r#"echo 'gh: Resource not accessible (HTTP 502)' >&2; exit 1"#,
             },
         ),
     )
     .unwrap();
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    gh
-}
-
-#[cfg(unix)]
-fn verb(dir: &Path, files: &str, diff: Option<&str>, later: Option<(&str, &str)>) -> Verdict {
-    let gh = stub_gh(dir, files, diff, later);
     let args = Args {
         pr: 7,
         repo: None,
         head: Some(HEAD.into()),
     };
     run(&gh, "acme/widgets", &args)
+}
+
+#[cfg(unix)]
+fn verb(dir: &Path, files: &str, diff: Option<&str>, later: Option<(&str, &str)>) -> Verdict {
+    verb_with_bytes(dir, files, diff.map(str::as_bytes), later)
 }
 
 /// The forge's entry for the consumer resync's hook (sg13g2-vco#606): 4,090 additions and
@@ -1008,7 +1061,7 @@ fn an_omitted_patch_is_recovered_from_the_pinned_complete_diff() {
     assert_eq!(
         reads,
         [format!(
-            "api -H Accept: application/vnd.github.diff repos/acme/widgets/compare/{MERGE_BASE}...{HEAD}"
+            "api --allow-escape-sequences -H Accept: application/vnd.github.diff repos/acme/widgets/compare/{MERGE_BASE}...{HEAD}"
         )]
     );
     // The same hunks with a grant added: exit 1, naming the file.
@@ -1023,6 +1076,31 @@ fn an_omitted_patch_is_recovered_from_the_pinned_complete_diff() {
         Verdict::Widening(vec![format!(
             "{HOOK}: added grant: gh auth refresh --scopes admin:org"
         )])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn recovers_a_script_beside_files_with_other_encodings() {
+    let files = r#"[{"filename":"encoded.txt","status":"modified","additions":1,"deletions":1},
+                    {"filename":"tool.sh","status":"modified","additions":1,"deletions":1}]"#;
+    let header = b"diff --git a/encoded.txt b/encoded.txt\n@@ -1 +1 @@\n-\xff\n+\x1b$BF|\x1b(B\n\
+                   diff --git a/tool.sh b/tool.sh\n--- a/tool.sh\n+++ b/tool.sh\n@@ -1 +1 @@\n-old\n";
+    let run_diff = |edit: &[u8]| {
+        let dir = tempdir().unwrap();
+        verb_with_bytes(dir.path(), files, Some(&[header.as_slice(), edit].concat()), None)
+    };
+    assert_eq!(run_diff(b"+echo hello\n"), Verdict::NoWidening);
+    let Verdict::Widening(reasons) = run_diff(b"+echo '\x1b[31m permissions: write-all'\n") else {
+        panic!("expected a grant widening");
+    };
+    assert_eq!(
+        one_line(&reasons[0]),
+        "tool.sh: added grant: echo ' [31m permissions: write-all'"
+    );
+    // An undecodable hunk in the script itself cannot participate in exact line matching.
+    assert!(
+        matches!(run_diff(b"+\xff\n"), Verdict::Unreadable(why) if why.contains("tool.sh") && why.contains("non-UTF-8"))
     );
 }
 

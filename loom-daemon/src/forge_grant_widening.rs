@@ -1240,8 +1240,8 @@ impl fmt::Display for LineWidening<'_> {
 /// PR-wide trimmed removed/added lines, so a line that only moved is not a change.
 fn line_widenings<'a>(
     patch: &'a str,
-    removed_anywhere: &HashSet<String>,
-    added_anywhere: &HashSet<String>,
+    removed_anywhere: &HashSet<&str>,
+    added_anywhere: &HashSet<&str>,
 ) -> Vec<LineWidening<'a>> {
     let added = patch_lines(patch, '+');
     let mut out = Vec::new();
@@ -1359,6 +1359,44 @@ fn base_path(e: &FileEntry) -> &str {
     e.previous_filename.as_deref().unwrap_or(&e.filename)
 }
 
+/// How many distinct, otherwise unmatched lines could still be moves in one direction.
+#[derive(Default)]
+struct MissingCounterparts<'a> {
+    max_lines: usize,
+    first_error: Option<String>,
+    candidates: HashSet<&'a str>,
+    files: BTreeSet<&'a str>,
+}
+
+impl<'a> MissingCounterparts<'a> {
+    fn include_patch(&mut self, count: Option<usize>, file: &str, why: &str) {
+        if count != Some(0) {
+            // Without a file-list count there is no upper bound on this side of the patch.
+            self.max_lines = self.max_lines.saturating_add(count.unwrap_or(usize::MAX));
+            self.first_error
+                .get_or_insert_with(|| format!("{file}: {why}"));
+        }
+    }
+
+    /// Retain the candidate and the reason to defer if a missing patch could explain it.
+    fn possible_move(&mut self, line: &'a str, file: &'a str) -> Option<&str> {
+        let why = self.first_error.as_deref()?;
+        self.candidates.insert(line);
+        self.files.insert(file);
+        Some(why)
+    }
+
+    fn proven_excess(&self, change: &str) -> Option<String> {
+        let distinct = self.candidates.len();
+        (distinct > self.max_lines).then(|| {
+            // We can prove a widening across these files, but cannot name which line moved.
+            let files = self.files.iter().copied().collect::<Vec<_>>().join(", ");
+            let excess = distinct - self.max_lines;
+            format!("{files}: at least {excess} of {distinct} distinct {change} lines cannot be explained by moves")
+        })
+    }
+}
+
 /// Decide over the whole file list. `read_base` / `read_head` return a file's text at the merge
 /// base / the PR head. `read_patch` returns the hunks that the complete diff holds for a file
 /// whose patch the forge omitted, or why none could be read (#17429); it is asked only for a
@@ -1395,32 +1433,31 @@ where
             (e, base, head, patch)
         })
         .collect();
-    // Every examined patch can supply the other side of a move. If a patch is unavailable,
-    // its status and file totals can still rule out edits on one side.
+    // Every examined patch can supply the other side of a move. For unreadable patches,
+    // the status and file-list totals bound the number of unseen counterparts.
     let collect = |sign: char| {
         let mut lines = HashSet::new();
-        let mut missing = None;
+        let mut missing = MissingCounterparts::default();
         for (e, _, _, patch) in &evidence {
             match patch {
-                Ok(p) => lines.extend(patch_lines(p, sign).into_iter().map(str::to_owned)),
+                Ok(p) => lines.extend(patch_lines(p, sign)),
                 Err(why) => {
-                    let could_move = match sign {
-                        '-' => e.status != "added" && e.deletions != Some(0),
-                        _ => e.status != "removed" && e.additions != Some(0),
+                    let count = match (sign, e.status.as_str()) {
+                        ('-', "added") | ('+', "removed") => Some(0),
+                        ('-', _) => e.deletions,
+                        _ => e.additions,
                     };
-                    if could_move {
-                        missing.get_or_insert_with(|| format!("{}: {why}", e.filename));
-                    }
+                    missing.include_patch(count, &e.filename, why);
                 }
             }
         }
         (lines, missing)
     };
-    let (removed_all, missing_removals) = collect('-');
-    let (added_all, missing_additions) = collect('+');
+    let (removed_all, mut missing_removals) = collect('-');
+    let (added_all, mut missing_additions) = collect('+');
     let mut found = Vec::new();
     let mut unreadable = None;
-    for (e, base_kind, head_kind, patch) in evidence {
+    for &(e, base_kind, head_kind, ref patch) in &evidence {
         let base_path = base_path(e);
         if structural(base_kind) || structural(head_kind) {
             let side =
@@ -1456,13 +1493,17 @@ where
         }
         match patch {
             Ok(patch) => {
-                for change in line_widenings(&patch, &removed_all, &added_all) {
+                for change in line_widenings(patch, &removed_all, &added_all) {
                     let missing = match change {
-                        LineWidening::AddedGrant(_) => &missing_removals,
-                        LineWidening::RemovedRestriction(_) => &missing_additions,
+                        LineWidening::AddedGrant(line) => {
+                            missing_removals.possible_move(line, &e.filename)
+                        }
+                        LineWidening::RemovedRestriction(line) => {
+                            missing_additions.possible_move(line, &e.filename)
+                        }
                     };
                     if let Some(why) = missing {
-                        unreadable.get_or_insert_with(|| why.clone());
+                        unreadable.get_or_insert_with(|| why.to_owned());
                     } else {
                         found.push(format!("{}: {change}", e.filename));
                     }
@@ -1473,6 +1514,8 @@ where
             }
         }
     }
+    found.extend(missing_removals.proven_excess("added grant"));
+    found.extend(missing_additions.proven_excess("removed restriction"));
     if !found.is_empty() {
         Verdict::Widening(found)
     } else if let Some(why) = unreadable {
@@ -1490,19 +1533,24 @@ struct FileDiff {
     /// Base and head paths, initialized from `diff --git` and refined by the file headers.
     old_path: Option<String>,
     new_path: Option<String>,
-    /// The `@@` hunks: the text the file list's `patch` field carries.
-    hunks: String,
+    /// The `@@` hunks. Decode only the requested file, since its neighbors may use other encodings.
+    hunks: Vec<u8>,
     /// `Binary files … differ`: there is no text to read.
     binary: bool,
 }
 
 impl FileDiff {
     /// Take one line of the section that follows its `diff --git` header.
-    fn absorb(&mut self, raw: &str) {
-        let line = raw.trim_end_matches(['\n', '\r']);
-        if !self.hunks.is_empty() || line.starts_with("@@") {
-            self.hunks.push_str(raw);
-        } else if line.starts_with("new file mode ") {
+    fn absorb(&mut self, raw: &[u8]) {
+        if !self.hunks.is_empty() || raw.starts_with(b"@@") {
+            self.hunks.extend_from_slice(raw);
+            return;
+        }
+        let Ok(metadata) = std::str::from_utf8(raw) else {
+            return;
+        };
+        let line = metadata.trim_end_matches(['\n', '\r']);
+        if line.starts_with("new file mode ") {
             self.old_path = None;
         } else if line.starts_with("deleted file mode ") {
             self.new_path = None;
@@ -1547,13 +1595,14 @@ impl FileDiff {
         let (Some(additions), Some(deletions)) = (entry.additions, entry.deletions) else {
             return Err("cannot be verified without the file-list additions and deletions".into());
         };
-        let (added, deleted) = hunk_counts(&self.hunks)?;
+        let hunks = std::str::from_utf8(&self.hunks).map_err(|_| "contains non-UTF-8 hunk text")?;
+        let (added, deleted) = hunk_counts(hunks)?;
         if (added, deleted) != (additions, deletions) {
             return Err(format!(
                 "contains +{added}/-{deleted} lines, expected +{additions}/-{deletions} from the file list"
             ));
         }
-        Ok(&self.hunks)
+        Ok(hunks)
     }
 }
 
@@ -1710,7 +1759,7 @@ fn header_paths(rest: &str) -> (Option<String>, Option<String>) {
 /// Keep all sections for each file-list path (head for a rename, base for a deletion).
 type DiffSections = BTreeMap<String, Vec<FileDiff>>;
 
-fn split_diff(diff: &str) -> DiffSections {
+fn split_diff(diff: &[u8]) -> DiffSections {
     fn keep(out: &mut DiffSections, f: FileDiff) {
         if let Some(path) = f.new_path.as_ref().or(f.old_path.as_ref()) {
             out.entry(path.clone()).or_default().push(f);
@@ -1718,11 +1767,14 @@ fn split_diff(diff: &str) -> DiffSections {
     }
     let mut out = DiffSections::new();
     let mut current: Option<FileDiff> = None;
-    for line in diff.split_inclusive('\n') {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
+    for line in diff.split_inclusive(|b| *b == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"diff --git ") {
             if let Some(f) = current.take() {
                 keep(&mut out, f);
             }
+            let Ok(rest) = std::str::from_utf8(rest) else {
+                continue;
+            };
             let (old_path, new_path) = header_paths(rest.trim_end_matches(['\n', '\r']));
             current = Some(FileDiff {
                 old_path,
@@ -1938,7 +1990,7 @@ fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
 }
 
 fn one_line(s: &str) -> String {
-    s.replace(['\n', '\r'], " ")
+    s.replace(char::is_control, " ")
 }
 
 /// Handle `loom-daemon forge grant-widening <pr> [--head SHA] [--repo OWNER/REPO]`. Never
