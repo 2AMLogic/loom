@@ -13971,8 +13971,11 @@ function save_write_directory_state(entry) {
     entry_cwd[entry] = curcwd
     entry_top[entry] = pd_top
     entry_poisoned[entry] = pd_poisoned
+    entry_pair[entry] = stack_pair
 }
 function restore_write_directory(entry) {
+    # Only the most recent pair is cached. An older snapshot stays uncertain.
+    stack_pair = entry_pair[entry] == latest_stack_pair ? latest_stack_pair : 0
     curcwd = entry_cwd[entry]
     pd_top = entry_top[entry]
     pd_poisoned = entry_poisoned[entry]
@@ -14037,9 +14040,7 @@ function same_write_directory(left, right,   key) {
     key = write_directory_key(single_cwd(left))
     return key != "" && key == write_directory_key(single_cwd(right))
 }
-# Preserve the original unknown-cwd treatment if a prospective directory
-# is missing, dynamic, or cannot be represented by the target checker.
-# Probe each distinct spelling at most once per scan.
+# Probe each static spelling at most once per scan before using it in a join.
 function known_cwd_candidate(id,   raw, path) {
     if (!(id in cwd_candidate)) {
         raw = single_cwd(id)
@@ -14068,19 +14069,27 @@ function collapse_directory(path,   parts, count, j, out, depth, stack) {
 # its lexical spelling (no symlinks, so a logical .. equals the physical one),
 # or when it is a not-yet-created descendant of such an existing ancestor, for
 # example a build directory made earlier in the same command.
-function candidate_directory_known(path,   key, anc, rest, tries) {
-    if (directory_status(path, 1) == 0) return 1
+function candidate_directory_known(path,   key, child, tries, probe, status) {
     key = collapse_directory(path)
     if (key == "" || path ~ /^\/\//) return 0
-    if (path ~ /\/\.\.(\/|$)/) {
-        return system("cd -P " SQ path SQ " 2>/dev/null && /bin/test \"$PWD\" = " SQ key SQ) == 0
-    }
-    # Missing path: walk up to an existing ancestor and verify it physically.
-    anc = key
-    while (anc != "/" && ++tries <= 32) {
-        sub(/\/[^\/]*$/, "", anc)
-        if (anc == "") anc = "/"
-        if (directory_status(anc) == 0) return directory_status(anc, 1) == 0
+    for (tries = 0; tries <= 32; tries++) {
+        # Only a failed cd may try the parent. Once inside a directory,
+        # a physical mismatch or an unreadable listing is conclusive.
+        probe = "cd -P " SQ path SQ " || exit 3; [ \"$PWD\" = " SQ key SQ " ]"
+        if (child != "") {
+            # A successful listing distinguishes an absent name from a file,
+            # dangling link, or other entry that could not be entered.
+            probe = probe " && [ ! -e " SQ child SQ " ] && [ ! -L " SQ child SQ " ]" \
+                          " && found=$(/usr/bin/find . ! -name . -prune -name " SQ child SQ " -print) && [ -z \"$found\" ]"
+        }
+        status = system("(" probe ") 2>/dev/null")
+        if (status != 3) return status == 0
+        if (key == "/" || path ~ /\/\.\.(\/|$)/) return 0
+        child = key
+        sub(/^.*\//, "", child)
+        sub(/\/[^\/]*$/, "", key)
+        if (key == "") key = "/"
+        path = key
     }
     return 0
 }
@@ -14106,8 +14115,8 @@ function merge_write_directory(entry, alternatives,   pre_cwd, pre_top, pairable
     if (pd_top != entry_top[entry] || pd_poisoned != entry_poisoned[entry]) pd_poisoned = 1
     # Remember which saved stack goes with which working directory, so one
     # immediately following pop can resolve each alternative separately.
-    pj_set = pairable && curcwd
-    if (pj_set) {
+    stack_pair = pairable && curcwd ? ++latest_stack_pair : 0
+    if (stack_pair) {
         pj_cwd_a = pre_cwd; pj_top_a = pre_top
         pj_cwd_b = entry_cwd[entry]; pj_top_b = entry_top[entry]
         pj_stamp_cwd = curcwd; pj_stamp_top = pd_top
@@ -14117,7 +14126,7 @@ function merge_write_directory(entry, alternatives,   pre_cwd, pre_top, pairable
 # the result is usable only when both end on the same saved history and
 # every destination is a proven directory. Returns 1 when handled.
 function track_write_pop_joined(   k, cwd, top, dest, ntop, ntop_first, result, saved_cur, ok) {
-    if (!pj_set || !pd_poisoned || curcwd != pj_stamp_cwd || pd_top != pj_stamp_top) return 0
+    if (!stack_pair || !pd_poisoned || curcwd != pj_stamp_cwd || pd_top != pj_stamp_top) return 0
     saved_cur = curcwd
     ok = 1
     for (k = 1; k <= 2 && ok; k++) {
@@ -14144,7 +14153,7 @@ function track_write_pop_joined(   k, cwd, top, dest, ntop, ntop_first, result, 
     curcwd = result
     pd_top = ntop_first
     pd_poisoned = 0
-    pj_set = 0
+    stack_pair = 0
     return 1
 }
 # Accumulate the possible failures independently of the success path being
@@ -14155,9 +14164,11 @@ function merge_directory_entries(dest, src) {
         entry_cwd[dest] = entry_cwd[src]
         entry_top[dest] = entry_top[src]
         entry_poisoned[dest] = entry_poisoned[src]
+        entry_pair[dest] = entry_pair[src]
     } else {
         entry_cwd[dest] = join_cwds(entry_cwd[dest], entry_cwd[src])
         if (entry_top[dest] != entry_top[src] || entry_poisoned[src]) entry_poisoned[dest] = 1
+        if (entry_pair[dest] != entry_pair[src]) entry_pair[dest] = 0
     }
 }
 # Preserve the state on which the child and parent paths agree.
@@ -14314,7 +14325,10 @@ function join_control_stack(depth,   entry) {
     if (pd_top != entry_top[entry] || pd_poisoned != entry_poisoned[entry]) control_stack_diff[depth] = 1
     if (stack_change != entry_stack_change[entry]) {
         if (control_cwd_diff[depth]) curcwd = 0
-        if (control_stack_diff[depth]) pd_poisoned = 1
+        if (control_stack_diff[depth]) {
+            pd_poisoned = 1
+            stack_pair = 0
+        }
     }
 }
 # Each clause starts a fresh list. Return the number of bytes before its
@@ -14687,6 +14701,9 @@ function write_group_closers(s,   count, words, k, word, balance, before) {
 # cannot skip a boundary. Close groups before consuming the separator that
 # follows them in the enclosing list.
 function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, definition, failed) {
+    # Even a stack-only edit can invalidate the paired histories while
+    # leaving both the cwd and the top of an uncertain stack unchanged.
+    if (stack_change == k || cwd_change == k) stack_pair = 0
     if (k == conditional_stack_end) merge_write_directory(conditional_stack_entry)
     while (sw_pending > 0) {
         entry = group_start[sw_depth]
@@ -14780,7 +14797,10 @@ function remember_and_failure(scope, k, entry,   stage) {
         stage = "and-stage"
         save_write_directory_state(stage)
         if (cwd_change != entry_cwd_change[entry] || curcwd != entry_cwd[entry]) entry_cwd[stage] = 0
-        if (stack_change != entry_stack_change[entry] || pd_top != entry_top[entry]) entry_poisoned[stage] = 1
+        if (stack_change != entry_stack_change[entry] || pd_top != entry_top[entry]) {
+            entry_poisoned[stage] = 1
+            entry_pair[stage] = 0
+        }
     }
     merge_directory_entries("and-failure" SUBSEP scope, stage)
 }
@@ -14831,7 +14851,10 @@ function follow_stack_failure(k, scope, op, prev,   fallback, success, entry, ea
             pd_poisoned = 1
         }
         # A swap or rotation rearranges the entries before trying to chdir.
-        if (stack_failure_reordered[k]) pd_poisoned = 1
+        if (stack_failure_reordered[k]) {
+            pd_poisoned = 1
+            stack_pair = 0
+        }
     }
 }
 # emit_redirs(cwd) -- print one write target per REAL output redirection of
@@ -16313,16 +16336,9 @@ function command_cdpath(text,   words, count, arg, value, binding) {
 function directory_path_literal(path) {
     return path ~ /^\// && path !~ /[\047"\\$`[:cntrl:]]/ && path !~ /\/\.\.(\/|$)/
 }
-function directory_status(path, verify_physical,   literal, key) {
+function directory_status(path,   literal) {
     if (!directory_path_literal(path)) return -1
     literal = SQ path SQ
-    if (verify_physical) {
-        # Only newly enumerated alternatives need this proof. A symlink
-        # can put a relative write under a different checkout than its spelling.
-        key = write_directory_key(path)
-        if (key == "") return -1
-        return system("cd -P " literal " 2>/dev/null && /bin/test \"$PWD\" = " SQ key SQ)
-    }
     return system("/bin/test -d " literal " && /bin/test -x " literal)
 }
 # Bash tries CDPATH entries in order, then the local path, then cdable_vars.

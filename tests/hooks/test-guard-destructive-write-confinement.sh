@@ -2956,10 +2956,10 @@ assert_allow "write-confinement (#16995): a failed AND stage preserves the earli
     'command pushd ./src && builtin pushd ./missing-pr-16995 && pwd; popd; mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a redirected push keeps the known cwd alternatives through the AND list" \
     'pushd ./src >/dev/null && pushd ./missing-pr-16995 && pwd; mkdir -p .' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): an unproven push retains the failure path at a semicolon" \
-    'git status --short; builtin pushd ./missing-pr-16995; mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): an unproven push still joins both AND list outcomes" \
-    'git status --short; builtin pushd ./missing-pr-16995 && pwd; mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): both sides of an unproven push to a missing child are worktree-local at a semicolon" \
+    'git status --short; builtin pushd ./missing-pr-16995; mkdir -p .' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): both AND list outcomes of a push to a missing child are worktree-local" \
+    'git status --short; builtin pushd ./missing-pr-16995 && pwd; mkdir -p .' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): a relative write checks the incoming cwd as well as the push destination" \
     "git status --short; builtin pushd \"$WT_LINKED_DIR\"; mkdir -p rel.txt" \
     "write to '$_P16962_REL' resolves to the main repository checkout" "$_P16962_MAIN"
@@ -6435,8 +6435,27 @@ assert_allow "write-confinement (#16962): failed-push handler then popd returns 
     "dirs -c; pushd ./src || pwd; popd; mkdir -p ." "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): unchecked pushd then popd round trip keeps the starting directory" \
     "git status --short; pushd ./src; popd; mkdir -p ." "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16962): a stack-only pop invalidates the histories used by the next pop" \
+    'dirs -c; pushd ./src || pwd; popd -n; popd; mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): a stack-only pop in a subshell preserves the parent histories" \
+    'dirs -c; pushd ./src || pwd; (popd -n); popd; mkdir -p .' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): first-run build directory created then pushd allows a child write" \
     "mkdir -p new-build; pushd ./new-build; mkdir -p generated" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): a build directory may have multiple missing components" \
+    'mkdir -p first-run/build; pushd ./first-run/build; mkdir -p generated' "$WT_LINKED_DIR"
+ln -s src "$WT_LINKED_DIR/src-link-16962"
+ln -s absent-16962 "$WT_LINKED_DIR/dangling-16962"
+for candidate in .loom-managed .loom-managed/child src-link-16962 src-link-16962/child dangling-16962 dangling-16962/child; do
+    assert_deny_reason_matches "write-confinement (#16962): $candidate cannot establish a prospective cwd" \
+        "git status --short; pushd ./$candidate; mkdir -p ." 'Unknown working directories' "$WT_LINKED_DIR"
+done
+mkdir "$WT_LINKED_DIR/search-only-16962"
+chmod 100 "$WT_LINKED_DIR/search-only-16962"
+if [[ ! -r "$WT_LINKED_DIR/search-only-16962" ]]; then
+    assert_deny_reason_matches "write-confinement (#16962): an unreadable listing cannot prove a missing suffix" \
+        'git status --short; pushd ./search-only-16962/child; mkdir -p .' 'Unknown working directories' "$WT_LINKED_DIR"
+fi
+chmod 700 "$WT_LINKED_DIR/search-only-16962"
 assert_allow "write-confinement (#16962): pushd .. from an existing child keeps both candidates known" \
     "cd ./src; git status --short; pushd ..; mkdir -p ." "$WT_LINKED_DIR"
 assert_deny "write-confinement (#16962): the same round trip from the main checkout still denies" \
