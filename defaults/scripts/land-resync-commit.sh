@@ -314,6 +314,13 @@ fi
 # `defaults/.loom-README.md`) joins the list with its sibling's own
 # `collect_resync_dirt()` arm, so the parity test keeps the two equal.
 #
+# #17435: `.loom/AGENTS.md` (the guide resync backfills into an install that
+# never had one, #13576, byte for byte from `defaults/.loom/AGENTS.md`) was on
+# neither list, so a landing refused the file its own sibling had just
+# written as "non-resync dirt". Loom-owned like `.loom/CLAUDE.md` beside it:
+# the shell backfills it and the daemon resync re-renders a present copy, so
+# it is classified as that file is.
+#
 # The .agents entries also require evidence of ownership before staging.
 is_resync_surface_path() {
     case "$1" in
@@ -321,7 +328,7 @@ is_resync_surface_path() {
             .loom/bin/* | .loom/runtimes/* | .agents/skills/* | \
             .claude/commands/loom/* | .claude/agents/* | .claude/README.md | .claude/biome.jsonc | \
             .github/CONFIGURATION.md | .loom/README.md | .github/labels.yml | .loom/biome.jsonc | .loom/CLAUDE.md | \
-            .loom/install-metadata.json | .gitattributes | .gitignore | .loom/pricing.json | .agents/hooks.json)
+            .loom/AGENTS.md | .loom/install-metadata.json | .gitattributes | .gitignore | .loom/pricing.json | .agents/hooks.json)
             return 0
             ;;
         *)

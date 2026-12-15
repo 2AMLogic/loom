@@ -5125,7 +5125,12 @@ collect_resync_dirt() {
                     RESYNC_FOREIGN_DIRT=1
                 fi
                 ;;
-            .claude/README.md|.github/CONFIGURATION.md|.loom/README.md|.github/labels.yml|.loom/install-metadata.json|.loom/CLAUDE.md|.gitattributes|.gitignore|.loom/pricing.json)
+            # `.loom/AGENTS.md` (#17435): create_loom_agents_md_if_missing()
+            # backfills the guide into an install that never had one, copied
+            # byte for byte from defaults/.loom/AGENTS.md (#13576), and the
+            # daemon resync re-renders a present copy -- the same Loom-owned
+            # posture as `.loom/CLAUDE.md`, and classified the same way.
+            .claude/README.md|.github/CONFIGURATION.md|.loom/README.md|.github/labels.yml|.loom/install-metadata.json|.loom/CLAUDE.md|.loom/AGENTS.md|.gitattributes|.gitignore|.loom/pricing.json)
                 RESYNC_DIRT_PATHS+=("$path")
                 ;;
             *)

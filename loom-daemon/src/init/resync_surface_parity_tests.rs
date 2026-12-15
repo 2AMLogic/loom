@@ -120,14 +120,13 @@ const SHELL_ONLY_WRITES: &[(&str, Staging)] = &[
 ];
 
 /// Daemon inventory entries that the shell staging classifiers exclude.
+/// `.loom/AGENTS.md` is not here: the shell backfills it byte for byte from
+/// the template (#13576) and the daemon re-renders a present copy, so both
+/// classifiers stage it (#17435), like `.loom/CLAUDE.md`.
 const DAEMON_ROOTS_NOT_STAGED: &[(&str, &str)] = &[
     (
         ".claude/settings.json",
         "hook wiring shares this file with repo-owned permissions and hooks",
-    ),
-    (
-        ".loom/AGENTS.md",
-        "the shell only backfills a missing guide; operators stage it separately",
     ),
     (
         ".loom/credentials.md.example",
@@ -314,6 +313,7 @@ fn actual_shell_outputs_have_a_staging_policy() {
     let written: BTreeSet<_> = output.split_terminator('\0').collect();
     for witness in [
         ".agents/hooks.json",
+        ".loom/AGENTS.md", // backfilled by the shell from the root guide (#13576)
         ".loom/pricing.json",
         ".gitattributes",
         ".claude/agents/loom-judge.md",
