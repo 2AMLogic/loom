@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-15T06:02:16Z (snapshot; compare against live labels)_
+_Generated: 2026-12-15T10:38:05Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -17,9 +17,6 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17413**: feat: admit 2am replay Codex boundary and sealed hook verification (#17399) *(held: champion merge-risk hold)*
 - **#17415**: fix: check Claude role commands before step dispatch *(held: champion merge-risk hold)*
 - **#17422**: build(deps): bump the github-actions group across 1 directory with 3 updates *(held: champion critical-file hold)*
-- **#17423**: build(deps-dev): bump the npm-minor-patch group across 1 directory with 2 updates *(held: champion critical-file hold)*
-- **#17434**: fix(resync-waiver): prove .agents/hooks.json as the installer's render; hold the install set to the installer's surfaces *(held: champion merge-risk hold)*
-- **#17436**: fix(resync): stage the .agents/hooks.json the run writes, in either checkout shape *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -54,6 +51,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge
 - **#17177**: Epic: rewrite the destructive-command guard in Rust with a real shell parser that fails closed (retire guard-destructive-generic.sh)
 - **#17273**: merge-pr: add audited --allow-missing-required <context> override for unreported/pending required checks *(held)*
+- **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage *(held)*
 
 ## Ready
 
@@ -74,7 +72,7 @@ _None._
 - **#16738**: observability queue: every ack rewrites the whole journal file — heavy disk churn while the queue sits at capacity — open PR #16756 (held)
 - **#16928**: guard-destructive-generic.sh: an escaped quote ends a quoted span early in mask_catastrophic_comment_lines(), so a '#'-led line after a continuation is masked although live (catastrophic tier) — open PR #17079 (held)
 - **#16941**: guard-destructive-generic.sh: a force op that is the first command of a substitution in assignment position, or follows a cd inside one, is never seen (X=$(git -C MAIN reset --hard HEAD) allows where the bare form asks) (force-op scope) — open PR #16977 (held)
-- **#16962**: guard-destructive-generic.sh: a pushd / popd that is not the literal bare word is not tracked by the write-confinement cwd tracker ("pushd" MAIN && echo hi > f allows) (worktree confinement) — open PR #16995 (fix in progress)
+- **#16962**: guard-destructive-generic.sh: a pushd / popd that is not the literal bare word is not tracked by the write-confinement cwd tracker ("pushd" MAIN && echo hi > f allows) (worktree confinement) — open PR #16995 (changes requested)
 - **#16964**: guard-destructive-generic.sh: a pushd / popd word on a quoted continuation line runs the write-confinement cwd tracker (worktree confinement) — open PR #17003 (held)
 - **#16989**: guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement) — open PR #17308 (held)
 - **#17011**: guard-destructive-generic.sh: a cd / pushd in a pipeline element or a background job is tracked although it changes no cwd in the parent shell (cd /tmp | cat; echo hi > f allows) (worktree confinement) — open PR #17066 (held)
@@ -98,9 +96,7 @@ Issues currently being built (`loom:building`).
 - **#17399**: Support Codex Builder/Judge admission and managed hooks in restricted process-mode stages
 - **#17410**: Champion merge steps: pass.verdict says failed/no_step_line and the ledger says probe_failed while the span has merged or held
 - **#17411**: Claude step exits 0 with no outcome when /loom:<role> does not resolve; nothing reports that the role never ran
-- **#17427**: resync-waiver: in_install_set rejects .agents/hooks.json, so every v0.20.136 consumer resync PR is NOT_ELIGIBLE
 - **#17429**: forge grant-widening cannot evaluate large text diffs when GitHub omits the patch
-- **#17432**: resync-installed/land: collect_resync_dirt and is_resync_surface_path omit .agents/hooks.json, so the printed --output recipe drops the registration the run just wrote
 
 ## PRs Awaiting Review
 
@@ -120,9 +116,6 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#17413**: feat: admit 2am replay Codex boundary and sealed hook verification (#17399) *(held: champion merge-risk hold)*
 - **#17415**: fix: check Claude role commands before step dispatch — closes #17411 *(held: champion merge-risk hold)*
 - **#17422**: build(deps): bump the github-actions group across 1 directory with 3 updates *(held: champion critical-file hold)*
-- **#17423**: build(deps-dev): bump the npm-minor-patch group across 1 directory with 2 updates *(held: champion critical-file hold)*
-- **#17434**: fix(resync-waiver): prove .agents/hooks.json as the installer's render; hold the install set to the installer's surfaces — closes #17427 *(held: champion merge-risk hold)*
-- **#17436**: fix(resync): stage the .agents/hooks.json the run writes, in either checkout shape — closes #17432 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -253,9 +246,8 @@ Issues carrying `loom:curated`.
 - **#17399**: Support Codex Builder/Judge admission and managed hooks in restricted process-mode stages *(curated)*
 - **#17410**: Champion merge steps: pass.verdict says failed/no_step_line and the ledger says probe_failed while the span has merged or held *(curated)*
 - **#17411**: Claude step exits 0 with no outcome when /loom:<role> does not resolve; nothing reports that the role never ran *(curated)*
-- **#17427**: resync-waiver: in_install_set rejects .agents/hooks.json, so every v0.20.136 consumer resync PR is NOT_ELIGIBLE *(curated)*
 - **#17429**: forge grant-widening cannot evaluate large text diffs when GitHub omits the patch *(curated)*
-- **#17432**: resync-installed/land: collect_resync_dirt and is_resync_surface_path omit .agents/hooks.json, so the printed --output recipe drops the registration the run just wrote *(curated)*
+- **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage *(curated)* *(held)*
 
 ## Proposed (Architect / Hermit)
 
@@ -276,15 +268,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 8 |
+| Operator merge-risk holds | 5 |
 | Very important | 4 |
-| Important | 20 |
+| Important | 21 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 10 |
-| Held, no other bucket | 33 |
+| In Progress (`loom:building`) | 8 |
+| Held, no other bucket | 32 |
 | PRs awaiting review | 4 |
-| Approved PRs awaiting merge | 8 |
-| Curated | 128 |
+| Approved PRs awaiting merge | 5 |
+| Curated | 127 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 8 |
 <!-- guide:plan-body:end -->
