@@ -269,6 +269,21 @@ esac"#,
     check_snapshot(&mention, 0, "operator");
     mention["head"]["repo"] = json!(null);
     check_snapshot(&mention, 0, "operator-link-unverified");
+    // Declarations follow the verdict writer's Markdown and repository rules.
+    let mut declared = waiting.clone();
+    for (body, code, reason) in [
+        ("Closes #42", 0, "operator"),
+        ("Closes acme/widgets#42", 0, "operator"),
+        ("Closes ACME/Widgets#42", 0, "operator"),
+        ("Closes other/repo#42", 10, "awaiting-second-runtime"),
+        ("Example: `Closes #42`", 10, "awaiting-second-runtime"),
+        ("Example:\n\n```\nCloses #42\n```\n", 10, "awaiting-second-runtime"),
+        ("No declaration", 10, "awaiting-second-runtime"),
+        ("Part of acme/widgets#42", 10, "awaiting-second-runtime"),
+    ] {
+        declared["body"] = json!(body);
+        check_snapshot(&declared, code, reason);
+    }
     let mut fork = closing.clone();
     fork["head"]["repo"]["full_name"] = json!("fork/widgets");
     fork["author_association"] = json!("NONE");

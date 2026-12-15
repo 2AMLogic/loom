@@ -471,7 +471,28 @@ fn protected_review_linked_labels(
         .ok_or_else(|| format!("PR #{pr}'s issue links could not be read"))?;
     let policy = crate::comment_trust::TrustPolicy::for_root(root);
     let (same_repo, untrusted) = link_facts(&pull, repo, &policy);
-    let links = linked_issues(pull.body.as_deref(), pull.head_ref.as_deref(), same_repo, untrusted);
+    // Branch link and the foreign-untrusted rule come from the dispatcher's
+    // helper; body declarations use the verdict writer's Markdown and
+    // repository-identity rules (code examples skipped, `OWNER/REPO#N` of this
+    // repository is local, other repositories supply no local hold).
+    let mut links = linked_issues(None, pull.head_ref.as_deref(), same_repo, untrusted);
+    if same_repo || !untrusted {
+        for (target, kind) in gate::declared_links(pull.body.as_deref().unwrap_or_default()) {
+            let target = target.in_pr_repo(repo);
+            let Some(number) = target
+                .repo
+                .is_none()
+                .then(|| u32::try_from(target.number).ok())
+                .flatten()
+            else {
+                continue;
+            };
+            links
+                .entry(number)
+                .and_modify(|k| *k = (*k).min(kind))
+                .or_insert(kind);
+        }
+    }
     let mut issues = Vec::new();
     for &number in links.keys() {
         let unread = || format!("linked issue #{number}'s state or labels could not be read");

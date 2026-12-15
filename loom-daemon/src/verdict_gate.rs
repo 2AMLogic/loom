@@ -62,6 +62,7 @@ use pulldown_cmark::{Event, Parser, Tag};
 use serde_json::Value;
 
 use crate::claim_reconciliation::VerdictKind;
+use crate::worktree_ops::gh::LinkageKind;
 
 pub mod independent;
 
@@ -678,8 +679,22 @@ pub fn parse_issue_body_sha(arg: &str) -> Result<(IssueRef, String), String> {
 /// repository (case-insensitive) and number.
 #[must_use]
 pub fn closing_issues(pr_body: &str) -> Vec<IssueRef> {
+    let mut out: Vec<IssueRef> = declared_links(pr_body)
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect();
+    out.dedup();
+    out
+}
+
+/// [`closing_issues`] with the declaring family: a closing keyword is
+/// [`LinkageKind::Closes`], `Part of` / `Contributes to` is
+/// [`LinkageKind::PartOf`]. Same Markdown (code examples skipped) and
+/// repository-qualification rules; sorted by target, the first spelling kept.
+#[must_use]
+pub fn declared_links(pr_body: &str) -> Vec<(IssueRef, LinkageKind)> {
     let Ok(re) = regex::Regex::new(
-        r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part\s+of|contributes?\s+to)\s*:?\s+(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)",
+        r"(?i)\b(?:(close[sd]?|fix(?:e[sd])?|resolve[sd]?)|(part\s+of|contributes?\s+to))\s*:?\s+(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)",
     ) else {
         return Vec::new();
     };
@@ -691,7 +706,7 @@ pub fn closing_issues(pr_body: &str) -> Vec<IssueRef> {
             matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))).then_some(range)
         })
         .peekable();
-    let mut out: Vec<IssueRef> = re
+    let mut out: Vec<(IssueRef, LinkageKind)> = re
         .captures_iter(pr_body)
         .filter_map(|c| {
             let declaration = c.get(0)?;
@@ -707,19 +722,33 @@ pub fn closing_issues(pr_body: &str) -> Vec<IssueRef> {
             {
                 return None;
             }
-            let repo = c.get(1).map(|m| m.as_str());
+            let repo = c.get(3).map(|m| m.as_str());
             if repo.is_some_and(|slug| !crate::forge_slug::valid_slug(slug)) {
                 return None;
             }
-            Some(IssueRef {
-                repo: repo.map(str::to_owned),
-                number: c[2].parse().ok()?,
-            })
+            let kind = if c.get(1).is_some() {
+                LinkageKind::Closes
+            } else {
+                LinkageKind::PartOf
+            };
+            Some((
+                IssueRef {
+                    repo: repo.map(str::to_owned),
+                    number: c[4].parse().ok()?,
+                },
+                kind,
+            ))
         })
         .collect();
     // Stable: among equal targets the first spelling in the body is kept.
-    out.sort();
-    out.dedup();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|dup, kept| {
+        let same = dup.0 == kept.0;
+        if same {
+            kept.1 = kept.1.min(dup.1);
+        }
+        same
+    });
     out
 }
 
