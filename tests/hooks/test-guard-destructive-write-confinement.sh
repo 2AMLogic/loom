@@ -2899,6 +2899,45 @@ assert_allow "write-confinement (#16995): pushd accepts a quoted scalar with a p
     "build_dir=\"$WT_LINKED_DIR/src\"; pushd \"\$build_dir\" && mkdir -p artifacts" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16995): a bare scalar with a proven single field supplies a directory" \
     "build_dir=\"$WT_LINKED_DIR/src\"; pushd \$build_dir && mkdir -p artifacts" "$WT_REPO_LINKED"
+
+# Declarations update their named bindings. Shell options have separate state.
+for _setup16995 in 'export MODE=debug' 'export BUILD_ROOT="$PWD"' 'readonly MODE=debug' 'declare -x MODE=debug LOG=on' \
+    'unset -v MODE' 'export build_dir' 'set -euo pipefail' 'shopt -s lastpipe'; do
+    assert_allow "write-confinement (#16995): $_setup16995 preserves the build directory" \
+        "build_dir=src; $_setup16995; pushd \"\$build_dir\" && mkdir -p artifacts" "$WT_LINKED_DIR"
+done
+assert_allow "write-confinement (#16995): a declared directory is available to the next command" \
+    'export MODE=debug build_dir=src; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a conflicting exported directory stays unresolved" \
+    'build_dir=src; export MODE=debug build_dir=other; pushd "$build_dir" && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): unsetting the directory removes its binding" \
+    'build_dir=src; unset build_dir; pushd "$build_dir" && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): an expansion in another declaration can still assign" \
+    'build_dir=src; export MODE="${CDPATH:=search}"; pushd "$build_dir" && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): setting cdable_vars keeps a relative lookup uncertain" \
+    'build_dir=src; shopt -s cdable_vars; pushd "$build_dir" && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+
+assert_allow "write-confinement (#16995): an unused helper leaves progress output and CDPATH intact" \
+    "helper() { :; }; printf '%s\\n' ready; pushd src && mkdir -p artifacts" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a later function definition leaves earlier progress output intact" \
+    'helper() { :; }; printf "%s" ready; printf() { :; }; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): an unused function leaves a compound predicate intact" \
+    'helper() { :; }; build_dir=src; [[ -n "$build_dir" ]] && pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): removing a function restores builtin output and preserves scalar bindings" \
+    'printf() { :; }; build_dir=src; unset -f printf; printf ready; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): command printf invokes the builtin with a same-named function in scope" \
+    'printf() { :; }; command printf "%s" ready; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): an invoked function can change the search path" \
+    'printf() { CDPATH=search; }; printf "%s" ready; pushd src && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): function lookup also applies to the wrapper" \
+    'command() { CDPATH=search; }; command printf "%s" ready; pushd src && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+
 mkdir -p "$WT_LINKED_DIR/build dir"
 assert_allow "write-confinement (#16995): wrapped pushd accepts a braced scalar path with spaces" \
     "build_dir=\"$WT_LINKED_DIR\"; builtin pushd \"\${build_dir}/build dir\" && mkdir -p artifacts" "$WT_REPO_LINKED"

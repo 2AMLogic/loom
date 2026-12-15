@@ -14134,8 +14134,14 @@ function write_function_binding(name,   binding) {
         if (binding_event[binding] == "opaque") binding_locked = binding_uncertain = 1
         else if (binding_event[binding] == "readonly") {
             if (function_name[binding] == name || function_name[binding] == "") binding_locked = 1
-        } else if (function_name[binding] == name) return function_definition[binding]
+        } else if (function_name[binding] == name) {
+            if (function_definition[binding]) return function_definition[binding]
+            break
+        }
     }
+    # The stack scan reuses dispatch resolution at the command that ran.
+    # Each journal head identifies an immutable set of visible bindings.
+    if (function_top && !binding_uncertain) unshadowed_command[function_top, name] = 1
     return 0
 }
 function record_function_binding(event, name, definition,   binding) {
@@ -15223,10 +15229,17 @@ function conditional_write_context(verb, enclosing_only,   depth, scope, op) {
     }
     return 0
 }
+# A change to an ordinary named binding is covered by the assignment
+# resolver. Indirection, field splitting and the directory stack have
+# effects beyond the stored value of the named variable.
+function direct_stack_variable(name) {
+    return name ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && name !~ /^(IFS|DIRSTACK)$/ &&
+        !scoped_attribute(write_var_key(name), cur_chain, scoped_transform, 1)
+}
 # Bash exports or marks readonly the matching prefix bindings. Literal
 # unrelated operands leave them temporary. A dynamic operand, an attribute
 # we cannot model, or a possibly shadowed builtin cannot establish a value.
-function defer_declaration_assignments(words, first, count, last,   verb, arg, flags, name, word, value, uncertain, plain, k, mentioned, assigned, posix, declaration, redirected, child, definition, ro, ex, key, dynamic_operand, transforms) {
+function defer_declaration_assignments(words, first, count, last,   verb, arg, flags, name, word, value, uncertain, plain, k, mentioned, assigned, posix, declaration, redirected, child, definition, ro, ex, key, dynamic_operand, transforms, named) {
     verb = cmdword_static(words[first])
     arg = first + 1
     uncertain = CMDW_UNKNOWN
@@ -15255,9 +15268,14 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
         if (word ~ /^-[^+]*r/) ro = 1
         arg++
     }
+    # Function-only declarations operate on the separate function journal.
+    if (!uncertain && flags ~ /^(-f+)+$/ && (declaration || verb == "unset") &&
+        stack_data_operands(words, arg, count, 0)) stack_tracked_declaration[i] = verb
     if (verb == "unset" && flags ~ /^(-v+)*$/) {
+        named = !uncertain
         for (k = arg; k <= count; k++) {
             word = cmdword_static(words[k])
+            if (CMDW_UNKNOWN || !direct_stack_variable(word)) named = 0
             if (CMDW_UNKNOWN || word ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
                 begin_deferred_effect(last, redirected)
                 if (CMDW_UNKNOWN) {
@@ -15279,21 +15297,28 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
     if (write_negated || write_array_may_rebind) plain = 0
     transforms = verb ~ /^(declare|typeset|local)$/ && flags ~ /[ailnuA]/ && flags !~ /[pfF]/
     if (transforms && index(flags, "n")) transforms = 2
+    if (declaration) named = plain && !uncertain && !write_has_array
     for (; declaration && arg <= count; arg++) {
-        word = cmdword_static(words[arg])
+        name = word = cmdword_static(words[arg])
         if (words[arg] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) {
             name = words[arg]; sub(/\+?=.*/, "", name)
             value = literal_assignment_word(words[arg])
+            if (named && value == "" &&
+                !stack_single_data_word(substr(words[arg], index(words[arg], "=") + 1))) named = 0
             if (value == "" || ((name in assigned) && assigned[name] != value)) value = name "=" AMBIG
             assigned[name] = value
-        } else if (CMDW_UNKNOWN) uncertain = dynamic_operand = 1
-        else {
+        } else if (CMDW_UNKNOWN) {
+            uncertain = dynamic_operand = 1
+            name = ""
+        } else {
             mentioned[word] = 1
             # An attribute-only declaration can change the value stored by a
             # later literal assignment, including through a nameref.
             if (transforms && word ~ /^[A-Za-z_][A-Za-z0-9_]*$/) assigned[word] = word "=" AMBIG
         }
+        if (!direct_stack_variable(name)) named = 0
     }
+    if (named) stack_tracked_declaration[i] = verb
     if (verb == "export") ex = index(flags, "n") ? -1 : 1
     if (verb == "readonly") ro = 1
     if (flags ~ /[fF]/ || (verb ~ /^(declare|typeset|local)$/ && index(flags, "p"))) ro = ex = 0
@@ -16140,11 +16165,14 @@ function stack_data_operands(words, arg, count, allow_reads) {
         if (!stack_data_word(words[arg], allow_reads)) return 0
     return 1
 }
-# A dynamic operand must stay one word so test cannot reinterpret its
-# fields as operators. Bash already suppresses splitting inside [[ ]].
-function stack_test_operand(verb, word) {
+# A dynamic operand must stay one word. Extra fields can become additional
+# declaration operands or change how test interprets its operators.
+function stack_single_data_word(word) {
     return stack_data_word(word, 0) ||
-        ((verb == "[[" || word ~ /^"[^"\\]*"$/) && stack_data_word(word, 1))
+        (word ~ /^"[^"\\]*"$/ && stack_data_word(word, 1))
+}
+function stack_test_operand(verb, word) {
+    return verb == "[[" ? stack_data_word(word, 1) : stack_single_data_word(word)
 }
 function stack_passive_test(verb, words, arg, count,   op) {
     if (verb == "[[" && words[count--] != "]]") return 0
@@ -16199,15 +16227,20 @@ function record_stack_input(j, text, scope,   literal, name, words, count, arg, 
     # Includes a command consisting only of assignments or redirects.
     if (parsed && arg > count) return
     verb = cmdword_static(words[arg])
+    # A wrapper is itself subject to function lookup before it dispatches.
+    if (entry_functions[j] && !(testseg[j] && words[arg] == "[[") &&
+        !((entry_functions[j], verb) in unshadowed_command)) parsed = 0
     if (verb == "command" || verb == "builtin") {
         arg = wrapped_verb_index(words, verb, count, arg)
         verb = arg && arg <= count ? cmdword_static(words[arg]) : ""
     }
+    # The resolver has already applied all effects of a named declaration.
+    if (parsed && (j in stack_tracked_declaration) && stack_tracked_declaration[j] == verb) return
     # External commands and output builtins take data. Other builtins can
     # interpret an argument as an option, shell expression or variable name.
     allow_reads = verb ~ /^(:|true|false|echo|pwd|printf)$/ || write_external_command(verb)
-    if (parsed && !entry_functions[j] && verb ~ /^(test|\[|\[\[)$/ && stack_passive_test(verb, words, arg + 1, count)) return
-    if (parsed && !entry_functions[j] && stack_data_operands(words, arg + 1, count, allow_reads)) {
+    if (parsed && verb ~ /^(test|\[|\[\[)$/ && stack_passive_test(verb, words, arg + 1, count)) return
+    if (parsed && stack_data_operands(words, arg + 1, count, allow_reads)) {
         if (verb == "printf") {
             target = stack_printf_target(words, arg + 1)
             if (target != UNK) {
@@ -16221,9 +16254,14 @@ function record_stack_input(j, text, scope,   literal, name, words, count, arg, 
             for (k = arg + 1; k <= count && cmdword_static(words[k]) ~ /^-[lpv]+$/; k++) { }
             if (k > count) return
         }
-        # The scoped resolver records declaration or unset operands.
-        if (verb ~ /^(set|shopt|export|readonly|unset|declare|typeset)$/ &&
-            unmask_ws(text) !~ /(^|[^A-Za-z0-9_])(cdable_vars|DIRSTACK)([^A-Za-z0-9_]|$)/) {
+        if (verb == "set") return
+        if (verb == "shopt") {
+            for (k = arg + 1; k <= count; k++)
+                if (cmdword_static(words[k]) ~ /^(cdable_vars|extdebug)$/) break
+            if (k > count) return
+        }
+        if (verb ~ /^(export|readonly|unset|declare|typeset)$/ &&
+            unmask_ws(text) !~ /(^|[^A-Za-z0-9_])DIRSTACK([^A-Za-z0-9_]|$)/) {
             stack_input_effect[scope, "scalar"] = j
             return
         }
