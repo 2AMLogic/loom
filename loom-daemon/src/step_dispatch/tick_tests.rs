@@ -2003,7 +2003,10 @@ fn doctor_workspace(
         rows,
         pulls,
         &IssueFacts::default(),
-        RepoInput { main_red: true },
+        RepoInput {
+            main_red: true,
+            ..RepoInput::default()
+        },
         HostInput::default(),
     );
     let items = draw_inputs(step_item::classify(&inputs), rows, |_, _| None);
