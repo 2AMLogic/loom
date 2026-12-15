@@ -11925,6 +11925,7 @@ function apply_pipeline_option(state, change) {
 }
 # shopt consumes a list of names. Flags may be combined or separate.
 function shopt_change(words, count, first,   k, word, enable, disable, oflag, hit, names) {
+    shopt_clears_errexit = 0
     for (k = first; k <= count; k++) {
         if (words[k] ~ /^[<>&0-9]*[<>]/) break
         word = strip_cd_quoting(words[k])
@@ -11936,10 +11937,12 @@ function shopt_change(words, count, first,   k, word, enable, disable, oflag, hi
             if (word ~ /o/) oflag = 1
         } else {
             names = 1
-            if (word == "lastpipe") hit = 1
+            if (!oflag && word == "lastpipe") hit = 1
+            if (oflag && word == "monitor") hit = 2
+            if (oflag && disable && word == "errexit") shopt_clears_errexit = 1
         }
     }
-    if (hit && !oflag && enable != disable) return enable ? 1 : -1
+    if (hit && enable != disable) return enable ? hit : -hit
     return 0
 }
 # set -m / +m and set -o monitor / +o monitor change job control.
@@ -13874,7 +13877,7 @@ _extract_write_targets_scan() {
     _read_pipeline_options
     if shopt -qo posix; then posix_mode=1; fi
     if shopt -qo allexport; then allexport_mode=1; fi
-    printf '%s' "$1" | WRITE_SHELL_WORDS="$(compgen -A keyword -b)" \
+    printf '%s' "$1" | WRITE_SHELL_WORDS="$(compgen -A keyword -b)" WRITE_SET_OPTIONS="$(compgen -A setopt)" \
         _run_awk_prog -v startcwd="$2" -v home="$HOME" -v initial_options="$pipeline_options" \
         -v initial_posix="$posix_mode" -v initial_allexport="$allexport_mode" \
         -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK""$_PIPELINE_OPTIONS_AWK"'
@@ -14363,33 +14366,32 @@ function write_option_words(text, words, inspect_stack,   chars, size, pos, star
     }
     return count
 }
-# Like monitor_change, recognize combined flags accepted by set.
-function read_write_set_options(words, count, first,   k, word, enable, option, uncertain) {
-    set_posix = set_allexport = set_errexit = 0
-    for (k = first; k <= count; k++) {
+# Read tracked options in the order Bash applies them.
+function read_write_set_options(words, count, first,   k, word, pos, enable, option, uncertain) {
+    set_posix = set_allexport = set_errexit = set_monitor = 0
+    for (k = first; k <= count && !uncertain; k++) {
         word = cmdword_static(words[k])
-        if (CMDW_UNKNOWN) { set_posix = set_allexport = 2; uncertain = 1; break }
-        if (word !~ /^[-+][abefhkmnptuvxBCEHPTo]+$/) {
-            if (word != "--" && word ~ /^[-+]./) uncertain = 1
-            break
-        }
+        if (CMDW_UNKNOWN) { uncertain = 1; break }
+        if (word == "--" || word !~ /^[-+]./) break
         enable = substr(word, 1, 1) == "-" ? 1 : -1
-        if (word ~ /a/) set_allexport = enable
-        if (word ~ /e/) set_errexit = enable
-        option = ""
-        if (word ~ /o/ && k < count && words[k+1] !~ /^[-+]/) {
-            option = cmdword_static(words[++k])
-            if (CMDW_UNKNOWN) { set_posix = set_allexport = 2; uncertain = 1; break }
+        for (pos = 2; pos <= length(word); pos++) {
+            option = substr(word, pos, 1)
+            if (option == "o") {
+                # With no name, -o and +o list options. Each named option
+                # consumes one argument, even inside a short-option group.
+                if (k == count) continue
+                option = cmdword_static(words[k + 1])
+                if (!CMDW_UNKNOWN && option ~ /^[-+]/) continue
+                if (CMDW_UNKNOWN || !(option in write_set_options)) { uncertain = 1; break }
+                k++
+            } else if (!index("abefhkmnptuvxBCEHPT", option)) { uncertain = 1; break }
             if (option == "posix") set_posix = enable
-            if (option == "allexport") set_allexport = enable
-            if (option == "errexit") set_errexit = enable
+            if (option == "a" || option == "allexport") set_allexport = enable
+            if (option == "e" || option == "errexit") set_errexit = enable
+            if (option == "m" || option == "monitor") set_monitor = enable
         }
-        # A named option can reject the rest of the command. Only the
-        # supported names and an unambiguous -o/+o can establish errexit.
-        if (word ~ /o/ && (word !~ /^[-+][abefhkmnptuvxBCEHPT]*o$/ ||
-            option !~ /^(errexit|posix|allexport)$/)) uncertain = 1
     }
-    if (uncertain) set_errexit = 2
+    if (uncertain) set_posix = set_allexport = set_errexit = set_monitor = 2
 }
 # A group whose status is tested suppresses errexit throughout its body.
 # Require paired foreground groups whose entry and status we can account for.
@@ -14501,17 +14503,26 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
         record_function_binding("opaque")
         if (direct_shell_segment(i) || quoted_write_input(i)) write_posix = write_allexport = -1
     }
-    changed = pipeline_option_change(verb, words, count, arg)
-    # Only Bash provides shopt. An sh reader may be a different shell.
-    if (verb == "shopt" && quoted_write_input(i) && _ov_shell[_ov_depth] != "bash") changed = 0
     if (verb == "set" && (direct_shell_segment(i) || quoted_write_input(i))) {
         read_write_set_options(words, count, arg)
         posix = set_posix
         allexport = set_allexport
+        if (set_monitor == 2 || binding_uncertain) write_monitor = -1
+        else changed = 2 * set_monitor
         if (set_errexit < 0 || set_errexit == 2 || binding_uncertain) write_errexit = 0
         else if (set_errexit == 1 && write_inputs_parsed && !write_options_redirected &&
             !write_command_prefixed && !glued && stack_errexit_context() && !conditional_write_context(verb))
             write_errexit = 1
+    } else {
+        changed = pipeline_option_change(verb, words, count, arg)
+        # Only Bash provides shopt. An sh reader may be a different shell.
+        if (verb == "shopt") {
+            if (shopt_clears_errexit) write_errexit = 0
+            if (binding_uncertain || !stack_data_operands(words, arg, count, 0)) {
+                write_lastpipe = write_monitor = -1
+                write_errexit = changed = 0
+            } else if (quoted_write_input(i) && _ov_shell[_ov_depth] != "bash") changed = 0
+        }
     }
     if (posix && (binding_uncertain || posix == 2)) {
         write_posix = -1
@@ -14540,13 +14551,17 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
         return ""
     }
     value = (changed > 0)
-    if (conditional && !write_negated && !write_case_list[i] &&
-        ((verb == "shopt" && write_lastpipe != value) || (verb == "set" && write_monitor != value))) {
+    if (changed == 1 || changed == -1) {
+        if (write_lastpipe == value) return ""
+        write_lastpipe = conditional ? -1 : value
+    } else {
+        if (write_monitor == value) return ""
+        write_monitor = conditional ? -1 : value
+    }
+    if (conditional && !write_negated && !write_case_list[i]) {
         scope = write_list_scope(sw_depth, 0)
         success_option[scope] = changed
     }
-    if (verb == "shopt" && write_lastpipe != value) write_lastpipe = conditional ? -1 : value
-    if (verb == "set" && write_monitor != value) write_monitor = conditional ? -1 : value
     return ""
 }
 # A case pattern close is grammar, not a subshell close. Preserve offsets
@@ -14559,7 +14574,7 @@ function mask_case_parens(s, offset,   chars, count, k, out) {
 }
 # A redirect after a group closer opens at group entry. Index closers by
 # the number of tokens to their right, which survives command-prefix stripping.
-function write_group_closers(s,   count, words, k, word, balance, before) {
+function write_group_closers(s,   count, words, k, word, balance, before, depth, pipe) {
     delete redir_after
     count = split(s, words, /[ \t]+/)
     for (k = 1; k <= count; k++) {
@@ -14574,7 +14589,14 @@ function write_group_closers(s,   count, words, k, word, balance, before) {
             redir_after[count - k] = entry_cwd[group_start[sw_depth - sw_pending + 1]]
             sub(/^.*[)}]/, "", word)
         }
-        if (sw_pending && word ~ /[<>]/) stack_group_redirect[i] = stack_shell[sw_depth - sw_pending] + 0
+        if (sw_pending && word ~ /[<>]/) {
+            depth = sw_depth - sw_pending + 1
+            # The redirect belongs to the enclosing shell, inside any
+            # pipeline stage that contains the whole group.
+            pipe = stack_input_pipe[group_start[depth]]
+            while (pipe != "" && index(stack_input_pipe[i], pipe) != 1) pipe = parent_write_chain(pipe)
+            stack_group_redirect[i] = stack_shell[depth - 1] SUBSEP (pipe == "" ? "," : pipe)
+        }
     }
 }
 # For an AND/OR list, only one status continues to its next operand.
@@ -14970,10 +14992,12 @@ function _asg_walk(s,   C, m, k, c, nx, esc, L) {
 # unit spanning segments s..e is: its own group, a pipeline element, a
 # background job. id is the unit name, assub says whether the unit is a
 # subshell by itself.
-function _asg_unit_chain(s, e, id, ch, assub,   op, rhs, mode, async) {
+function _asg_unit_chain(s, e, id, ch, assub, frame,   op, rhs, mode, async) {
     if (assub) ch = "," id ch
     op = _asg_op_after(e)
-    rhs = _asg_op_before(s) == "|"
+    # A pipe feeding a compound command belongs to the outermost frame
+    # starting here. Its first command executes in that stage.
+    rhs = _asg_op_before(s) == "|" && (frame ? _asg_fopen[_asg_fpar[frame]] != s : seg_self[s] == "")
     mode = write_pipeline_mode(s)
     async = _asg_async(e)
     if (pipeline_stage_is_child(op, rhs, mode)) {
@@ -15766,13 +15790,13 @@ function _asg_segment_chain(i, enclosing_only,   ch, m, ids, k, f, e, base, firs
         for (k = m; k >= 1; k--) {
             f = ids[k]
             e = (_asg_fclose[f] > 0) ? _asg_fclose[f] : i
-            ch = _asg_unit_chain(i, e, "f" f, ch, _asg_scope(f))
+            ch = _asg_unit_chain(i, e, "f" f, ch, _asg_scope(f), f)
         }
         f = _asg_fpar[ids[1]]
     } else f = seg_of[i]
     while (f > 0 && _asg_fopen[f] >= first) {
         e = (_asg_fclose[f] > 0) ? _asg_fclose[f] : _asg_fopen[f]
-        ch = _asg_unit_chain(_asg_fopen[f], e, "f" f, ch, _asg_scope(f))
+        ch = _asg_unit_chain(_asg_fopen[f], e, "f" f, ch, _asg_scope(f), f)
         f = _asg_fpar[f]
     }
     return base substr(ch, 2)
@@ -16116,9 +16140,13 @@ function stack_data_operands(words, arg, count, allow_reads) {
         if (!stack_data_word(words[arg], allow_reads)) return 0
     return 1
 }
-# A unary file predicate only reads one path. In test and [, require a
-# quoted scalar so word splitting cannot change the shape of the test.
-function stack_file_test(verb, words, arg, count,   op, path) {
+# A dynamic operand must stay one word so test cannot reinterpret its
+# fields as operators. Bash already suppresses splitting inside [[ ]].
+function stack_test_operand(verb, word) {
+    return stack_data_word(word, 0) ||
+        ((verb == "[[" || word ~ /^"[^"\\]*"$/) && stack_data_word(word, 1))
+}
+function stack_passive_test(verb, words, arg, count,   op) {
     if (verb == "[[" && words[count--] != "]]") return 0
     if (verb == "[" && cmdword_static(words[count--]) != "]") return 0
     op = verb == "[[" ? words[arg] : cmdword_static(words[arg])
@@ -16126,10 +16154,12 @@ function stack_file_test(verb, words, arg, count,   op, path) {
         arg++
         op = verb == "[[" ? words[arg] : cmdword_static(words[arg])
     }
-    if (count != arg + 1 || op !~ /^-[abcdefghkprsuwxGLNOS]$/) return 0
-    path = words[arg + 1]
-    return stack_data_word(path, 0) ||
-        ((verb == "[[" || path ~ /^"[^"\\]*"$/) && stack_data_word(path, 1))
+    if (count == arg) return stack_test_operand(verb, words[arg])
+    if (count == arg + 1 && op ~ /^-[abcdefghknprsuwxzGLNOS]$/)
+        return stack_test_operand(verb, words[arg + 1])
+    if (count != arg + 2) return 0
+    op = verb == "[[" ? words[arg + 1] : cmdword_static(words[arg + 1])
+    return op ~ /^(=|==|!=)$/ && stack_test_operand(verb, words[arg]) && stack_test_operand(verb, words[count])
 }
 # An output-only printf can read dynamic data. Its options and format must
 # be known because -v names an assignment target and %n can assign indirectly.
@@ -16176,7 +16206,7 @@ function record_stack_input(j, text, scope,   literal, name, words, count, arg, 
     # External commands and output builtins take data. Other builtins can
     # interpret an argument as an option, shell expression or variable name.
     allow_reads = verb ~ /^(:|true|false|echo|pwd|printf)$/ || write_external_command(verb)
-    if (parsed && !entry_functions[j] && verb ~ /^(test|\[|\[\[)$/ && stack_file_test(verb, words, arg + 1, count)) return
+    if (parsed && !entry_functions[j] && verb ~ /^(test|\[|\[\[)$/ && stack_passive_test(verb, words, arg + 1, count)) return
     if (parsed && !entry_functions[j] && stack_data_operands(words, arg + 1, count, allow_reads)) {
         if (verb == "printf") {
             target = stack_printf_target(words, arg + 1)
@@ -16219,21 +16249,34 @@ function stack_group_input_barrier(   frame, end, text, barrier) {
     }
     return barrier
 }
-# Cache each effect in the shell that can observe it. Descendants inherit
-# prior effects, while a completed child cannot invalidate parent inputs.
-function stack_input_barrier(kind, name,   j, text, scope, effect, binding, barrier) {
+# Keep only definite pipeline children from the assignment tracker. A final
+# stage with uncertain lastpipe can change its parent, so its effects must
+# still be visible there.
+function stack_pipeline_chain(chain,   path) {
+    path = ","
+    while (match(chain, /p[sf][0-9]+,/)) {
+        path = path substr(chain, RSTART, RLENGTH)
+        chain = substr(chain, RSTART + RLENGTH)
+    }
+    return path
+}
+# Descendants inherit effects recorded in their group and pipeline ancestors.
+function stack_input_barrier(kind, name,   j, text, pipe, group, scope, effect, binding, barrier) {
     while (stack_input_checked < i - 1) {
         j = stack_input_checked + 1
         text = write_rejoin_redirects(j in stack_input_text ? stack_input_text[j] : wsegs[j], j)
         if (write_redirect_end >= i) break
         stack_input_checked = write_redirect_end
-        if (!stack_inputs_preserved[j]) record_stack_input(j, text, stack_input_scope[j])
+        if (!stack_inputs_preserved[j]) record_stack_input(j, text, stack_input_scope[j] SUBSEP stack_input_pipe[j])
     }
-    for (scope = stack_input_scope[i]; ; scope = stack_shell_parent[scope]) {
-        effect = stack_input_effect[scope, kind]
-        if (effect > barrier) barrier = effect
-        if (name != "" && (binding = stack_variable_effect[scope, name]) > barrier) barrier = binding
-        if (!scope) break
+    for (pipe = stack_input_pipe[i]; pipe != ""; pipe = parent_write_chain(pipe)) {
+        for (group = stack_input_scope[i]; ; group = stack_shell_parent[group]) {
+            scope = group SUBSEP pipe
+            effect = stack_input_effect[scope, kind]
+            if (effect > barrier) barrier = effect
+            if (name != "" && (binding = stack_variable_effect[scope, name]) > barrier) barrier = binding
+            if (!group) break
+        }
     }
     if (sw_depth && kind ~ /^(scalar|swap|CDPATH)$/) {
         effect = stack_group_input_barrier()
@@ -16522,6 +16565,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         stack_shell[0] = 0
         shell_words = ENVIRON["WRITE_SHELL_WORDS"]
         if (shell_words != "") shell_words = "\n" shell_words "\n"
+        split(ENVIRON["WRITE_SET_OPTIONS"], option_names, "\n")
+        for (k in option_names) write_set_options[option_names[k]] = 1
         write_lastpipe = initial_options % 2
         write_monitor = int(initial_options / 2)
         write_posix = initial_posix + 0
@@ -16677,6 +16722,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             entry_functions[i] = function_top
             # A redirect fragment belongs to the segment that opened it.
             if (!redir_entry[i - 1]) cur_chain = _asg_segment_chain(i)
+            stack_input_pipe[i] = stack_pipeline_chain(cur_chain)
             stack_input_scope[i] = stack_shell[sw_depth]
             if (heredoc_delimiter) continue
 

@@ -2950,12 +2950,18 @@ assert_deny_reason_matches "write-confinement (#16995): without an exit the sepa
 
 # A passive predicate can read a scalar without changing the directory inputs.
 for _predicate16995 in 'test -d "$build_dir"' '[ -d "$build_dir" ]' '[[ -d "$build_dir" ]]' \
-    'test "-d" "$build_dir"'; do
+    'test "-d" "$build_dir"' 'test "$build_dir"' 'test -n "$build_dir"' '[ ! -z "$build_dir" ]' \
+    '[ "$build_dir" = src ]' 'test src == "$build_dir"' '[[ "$build_dir" != other ]]'; do
     assert_allow "write-confinement (#16995 directory flow): $_predicate16995 preserves the build directory" \
         "build_dir=src; $_predicate16995 && pushd \"\$build_dir\" && mkdir -p artifacts" "$WT_LINKED_DIR"
 done
 assert_deny_reason_matches "write-confinement (#16995 directory flow): an assigning file test leaves the search path uncertain" \
     '[[ -d "${CDPATH:=search}" ]] && pushd src && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995 directory flow): a quoted string check preserves a literal push destination" \
+    'test -n "$PWD" && pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995 directory flow): a string comparison still checks its operand expansions" \
+    '[ "${CDPATH:=search}" = search ] && pushd src && mkdir -p artifacts' \
     'Unknown working directories' "$WT_LINKED_DIR"
 
 assert_allow "write-confinement (#16995 directory flow): a completed subshell leaves the parent search path intact" \
@@ -2966,6 +2972,23 @@ assert_allow "write-confinement (#16995 directory flow): passive commands leave 
     '(pwd; pushd src && mkdir -p artifacts)' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995 directory flow): a child assignment leaves the parent scalar intact" \
     'build_dir=src; (printf -v build_dir %s elsewhere); pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995 directory flow): the first pipeline stage leaves the parent scalar intact" \
+    'build_dir=src; printf -v build_dir %s elsewhere | cat; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995 directory flow): a piped read loop leaves the parent search path intact" \
+    'git ls-files | while read -r file; do echo "$file"; done; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995 directory flow): a redirect on a piped group stays in that pipeline stage" \
+    '(pwd) <"${CDPATH:=search}" | cat; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995 directory flow): a piped group sees its own directory mutation" \
+    'build_dir=src; echo ready | { printf -v build_dir %s elsewhere; pushd "$build_dir" && mkdir -p artifacts; }' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+for _monitor16995 in 'set +m' 'set +oo pipefail monitor' 'shopt -uo monitor'; do
+    assert_deny_reason_matches "write-confinement (#16995 directory flow): lastpipe reads into the parent after $_monitor16995" \
+        "set -m; shopt -s lastpipe; $_monitor16995; build_dir=src; echo other | read -r build_dir; pushd \"\$build_dir\" && mkdir -p artifacts" \
+        'Unknown working directories' "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#16995 directory flow): a possible lastpipe assignment affects the parent scalar" \
+    'set +m; test -d src && shopt -s lastpipe; build_dir=src; echo other | read -r build_dir; pushd "$build_dir" && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995 directory flow): a child assignment still affects later commands in that child" \
     '(printf -v CDPATH %s search; pushd src && mkdir -p artifacts)' \
     'Unknown working directories' "$WT_LINKED_DIR"
@@ -2976,7 +2999,8 @@ assert_deny_reason_matches "write-confinement (#16995 directory flow): a group r
     '(pwd; pushd src && mkdir -p artifacts) <"${CDPATH:=search}"' \
     'Unknown working directories' "$WT_LINKED_DIR"
 
-for _errexit16995 in 'set -e' 'set -o errexit'; do
+for _errexit16995 in 'set -e' 'set -o errexit' 'set -euo pipefail' 'set -e; set -o pipefail' \
+    'set -o noclobber -e' 'set -oe pipefail' 'set -oo pipefail errexit' 'set -e; set +o'; do
     assert_allow "write-confinement (#16995 directory flow): $_errexit16995 skips the build after an unhandled push failure" \
         "$_errexit16995; pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" "$WT_REPO_LINKED"
 done
@@ -2986,6 +3010,12 @@ assert_allow "write-confinement (#16995 directory flow): a foreground subshell h
     "(set -e; pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts)" "$WT_REPO_LINKED"
 assert_deny_reason_matches "write-confinement (#16995 directory flow): disabling errexit restores the failure continuation" \
     "set -e; set +e; pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" \
+    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16995 directory flow): shopt can clear errexit after strict mode" \
+    "set -euo pipefail; shopt -uo errexit; pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" \
+    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16995 directory flow): an invalid named option can stop set before errexit" \
+    "set -o unknown_option -e; pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" \
     "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
 assert_deny_reason_matches "write-confinement (#16995 directory flow): errexit keeps the continuation after a tested failure" \
     "set -e; pushd \"$WT_LINKED_DIR/src\" || true; mkdir -p artifacts" \
