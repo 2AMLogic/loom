@@ -318,13 +318,15 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
     cargo marked is removed while the worktree, its checkout and every
     tracked or untracked user file stay. The proof is the one the
     `pr-<N>` reaper uses (#11193): the marker (`CACHEDIR.TAG` or
-    `.rustc_info.json`) must be a regular file whose bytes are cargo's, the
-    directory must hold nothing but cargo's target layout (a stray `.rs`
-    beside a valid tag is mixed content and stays), git must track no file
-    under it, and the newest mtime anywhere beneath it must be past the
-    floor. A target-triple directory requires its own verified cache tag or
-    a Cargo profile. Discovery stops at nested Git repositories, including
-    submodules, so the tracking check uses the index that owns the files.
+    `.rustc_info.json`) must be a regular file with Cargo-specific content.
+    A cache tag needs both the shared signature and Cargo's creator line.
+    The directory must match Cargo's target layout. A stray `.rs` beside a
+    valid tag keeps the tree. A target-triple directory requires its own
+    verified Cargo cache tag or a Cargo profile. The worktree must have a
+    readable index, and both that index and `HEAD` must show no tracked
+    paths under the directory. Discovery stops at nested Git repositories,
+    including submodules. The newest mtime beneath the tree must be past
+    the age floor.
     One `reaper.removal` span,
     `kind = "build-tree"`, path `repo/.loom/worktrees/pr-<N>/target`. An
     untracked `target/` that was the only thing keeping an otherwise clean,
@@ -338,7 +340,7 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
     Git repositories, `.loom`, `.identity`, `.claude`, `.git`, `node_modules`
     and `.venv`.
   - **Step scratch under `work/`.** Real `<role>-<n>.<rand>` directories
-    qualify when the role is known and the suffix is eight alphanumeric
+    qualify when the role is known and the suffix is six or eight alphanumeric
     characters, including a letter. New activity anywhere below a step keeps
     it.
     Before either scratch sweep, the pass lists each recorded clone's Git

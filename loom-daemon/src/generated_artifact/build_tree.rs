@@ -20,10 +20,9 @@
 //!    `.fingerprint/` and only profile-shaped entries), or a target-triple
 //!    directory with a Cargo cache tag or profile and only Cargo output.
 //!    Anything else — a `.rs` file, a `src/`, a symlink, a stray note —
-//!    fails the proof and the
-//!    directory is kept as user work. The proof stops at cargo-owned
-//!    namespaces (`deps/`, `build/`, `.fingerprint/`, `incremental/`, ...):
-//!    nothing a person writes lives there.
+//!    fails the proof and the directory is kept as user work. The proof
+//!    stops at cargo-owned namespaces such as `deps/`, `build/`,
+//!    `.fingerprint/` and `incremental/`.
 //!
 //! Neither answer authorizes removing a worktree by itself. The `pr-<N>`
 //! classifier uses [`has_untracked_user_work`] only to stop proven build
@@ -31,7 +30,9 @@
 //! processes, editable installs, PR state, grace, tracked changes) still runs.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, DirEntry};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -294,18 +295,34 @@ pub fn prove_build_tree(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `Some(true)` when git tracks any file under `rel`, `Some(false)` when it
-/// tracks none, `None` when git cannot answer (callers keep the directory).
+/// Whether the worktree's index or HEAD tracks anything at `rel`.
+/// An unavailable index or an inconclusive Git query returns `None`.
 #[must_use]
 pub fn tracks_files_under(worktree: &Path, rel: &str) -> Option<bool> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["ls-files", "-z", "--"])
-        .arg(format!(":(literal,top){rel}"))
-        .output()
-        .ok()?;
-    out.status.success().then_some(!out.stdout.is_empty())
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .arg("--literal-pathspecs")
+            .args(args)
+            .output()
+            .ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    // ls-files can succeed with an empty listing when the index is missing.
+    // Linked worktrees have their own index, so resolve its path through Git.
+    let index = git(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    let index = Path::new(OsStr::from_bytes(index.strip_suffix(b"\n")?));
+    if !fs::symlink_metadata(index).ok()?.is_file() {
+        return None;
+    }
+    if !git(&["ls-files", "-z", "--", rel])?.is_empty() {
+        return Some(true);
+    }
+    // A staged removal leaves paths tracked in HEAD even when the index
+    // no longer lists them. A tree entry suffices without listing its files.
+    let head_entries = git(&["ls-tree", "-z", "--full-tree", "HEAD", "--", rel])?;
+    Some(!head_entries.is_empty())
 }
 
 /// The outermost proper ancestor directory of `path` (worktree-relative)

@@ -510,8 +510,8 @@ fn overlaps_checkout(path: &Path, protected: &[PathBuf]) -> bool {
 }
 
 /// Recognize legacy `mktemp` scratch in the shared `work/` namespace.
-/// Eight alphanumeric bytes fit the producer's suffix. An all-numeric
-/// suffix is still ambiguous with a version number.
+/// Observed step directories use six or eight alphanumeric bytes. The
+/// suffix must include a letter to distinguish it from a version number.
 fn is_work_step_name(name: &str) -> bool {
     let Some((role, rest)) = name.split_once('-') else {
         return false;
@@ -522,7 +522,7 @@ fn is_work_step_name(name: &str) -> bool {
     (role == "step" || StepRole::ALL.iter().any(|step| step.role_name() == role))
         && !issue.is_empty()
         && issue.bytes().all(|b| b.is_ascii_digit())
-        && suffix.len() == 8
+        && matches!(suffix.len(), 6 | 8)
         && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
         && suffix.bytes().any(|b| b.is_ascii_alphabetic())
 }
@@ -812,9 +812,10 @@ fn reap_pytest_trees(
 /// dirty — keeps its `target/` forever otherwise, and a multi-GiB one is
 /// most of what filled a seat. A tree goes only when it is found by
 /// content ([`discover_build_roots`]), proven to hold nothing but cargo's
-/// layout ([`prove_build_tree`]: mixed content is user work), tracks no
-/// file, and is idle by its newest file. A worktree about to be removed
-/// whole is swept first too, so its record never counts the same bytes.
+/// layout ([`prove_build_tree`]: mixed content is user work), has no files
+/// tracked in either the index or HEAD, and is idle by its newest file. A
+/// worktree about to be removed whole is swept first too, so its record
+/// never counts the same bytes.
 fn reap_build_trees(
     root: &Path,
     worktree: &Path,
@@ -3004,7 +3005,6 @@ mod tests {
         let tracked = pr.join("target-tracked");
         cargo_tree(&tracked);
         raw_git(&pr, &["add", "target-tracked/CACHEDIR.TAG"]);
-        raw_git(&pr, &["commit", "-m", "track the tag"]);
         // A nested repository can also sit below Cargo's opaque doc/ tree.
         // Its index owns these files even though the outer index is empty.
         let embedded = pr.join("target-with-repo");
@@ -3077,6 +3077,94 @@ mod tests {
             pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
         assert_eq!(outcome.build_trees_removed, 0);
         assert_eq!(std::fs::read_to_string(html).unwrap(), "unpublished edit");
+    }
+
+    #[test]
+    fn build_reclaim_requires_the_linked_worktree_index() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let pr = detached_pr(&volume, "pr-10");
+        let target = pr.join("target");
+        cargo_tree(&target);
+        raw_git(&pr, &["add", "target/doc/x/index.html"]);
+        raw_git(&pr, &["commit", "-m", "track documentation fixture"]);
+        let html = target.join("doc/x/index.html");
+        std::fs::write(&html, "unpublished edit").unwrap();
+        // Git can report an empty index successfully when the file is missing.
+        let index = PathBuf::from(raw_git(
+            &pr,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        ));
+        std::fs::rename(&index, index.with_extension("saved")).unwrap();
+        assert!(raw_git(&pr, &["ls-files", "--", "target"]).is_empty());
+        let untracked = pr.join("untracked-target");
+        cargo_tree(&untracked);
+        let now = Utc::now();
+        for path in [&target, &untracked] {
+            age_tree(path, now - Duration::hours(48));
+        }
+
+        let outcome =
+            pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+        assert_eq!(std::fs::read_to_string(html).unwrap(), "unpublished edit");
+        assert!(untracked.is_dir(), "without the index, tracking is unknown");
+        assert_eq!(outcome.build_trees_scanned, 2);
+        assert_eq!(outcome.build_trees_removed, 0);
+    }
+
+    #[test]
+    fn build_reclaim_preserves_head_files_staged_for_removal() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let pr = detached_pr(&volume, "pr-10");
+        let target = pr.join("target");
+        cargo_tree(&target);
+        raw_git(&pr, &["add", "target/doc/x/index.html"]);
+        raw_git(&pr, &["commit", "-m", "track documentation fixture"]);
+        raw_git(&pr, &["rm", "--cached", "target/doc/x/index.html"]);
+        let html = target.join("doc/x/index.html");
+        std::fs::write(&html, "unpublished edit").unwrap();
+        let now = Utc::now();
+        age_tree(&target, now - Duration::hours(48));
+
+        let outcome =
+            pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+        assert_eq!(std::fs::read_to_string(html).unwrap(), "unpublished edit");
+        assert_eq!(outcome.build_trees_scanned, 1);
+        assert_eq!(outcome.build_trees_removed, 0);
+    }
+
+    #[test]
+    fn build_reclaim_preserves_notes_beside_non_cargo_cache_tags() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let pr = detached_pr(&volume, "pr-10");
+        let reference = pr.join("offline-reference");
+        let target = pr.join("target");
+        cargo_tree(&target);
+        let foreign_triple = target.join("manual-review");
+        let now = Utc::now();
+        for path in [&reference, &foreign_triple] {
+            build_file(
+                &path.join("CACHEDIR.TAG"),
+                b"Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by pytest.\n",
+            );
+            build_file(&path.join("doc/field-notes.md"), b"unpublished notes");
+        }
+        for path in [&reference, &target] {
+            age_tree(path, now - Duration::hours(48));
+        }
+
+        let outcome =
+            pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+        assert_eq!(outcome.build_trees_scanned, 1, "only the Cargo-marked root qualifies");
+        assert_eq!(outcome.build_trees_removed, 0);
+        for path in [&reference, &foreign_triple] {
+            assert_eq!(
+                std::fs::read(path.join("doc/field-notes.md")).unwrap(),
+                b"unpublished notes"
+            );
+        }
     }
 
     /// A worktree the pass removes whole does not count its build tree
@@ -3180,8 +3268,9 @@ mod tests {
         std::fs::create_dir_all(&kept[0]).unwrap();
         std::fs::create_dir_all(&kept[1]).unwrap();
         let idle = work.join("builder-17174.VITbTlZZ");
-        std::fs::create_dir_all(idle.join("tmp.a1B2c3Dd")).unwrap();
-        std::fs::write(idle.join("tmp.a1B2c3Dd/blob"), "2 GB").unwrap();
+        build_file(&idle.join("tmp.a1B2c3Dd/blob"), b"2 GB");
+        let legacy = work.join("champion-358.QrTyUz");
+        build_file(&legacy.join("blob"), b"step output");
         let ordinary_file = work.join("release-2026-notes.md");
         std::fs::write(&ordinary_file, "release notes").unwrap();
         let lookalikes = [
@@ -3192,6 +3281,7 @@ mod tests {
             "bash-5.2",
             "bash-5.2C6789az",
             "builder-5.2",
+            "builder-5.202612",
             "builder-5.20261215",
         ];
         for name in lookalikes {
@@ -3202,7 +3292,7 @@ mod tests {
         build_file(&result, b"initial");
         let now = Utc::now();
         let old = now - Duration::hours(48);
-        for dir in [&idle, &active, &unrecorded, &bare] {
+        for dir in [&idle, &legacy, &active, &unrecorded, &bare] {
             age_tree(dir, old);
         }
         for name in lookalikes {
@@ -3216,6 +3306,7 @@ mod tests {
             pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
 
         assert!(!idle.exists());
+        assert!(!legacy.exists(), "an idle six-character scratch suffix is reclaimed");
         assert!(ordinary_file.is_file());
         assert!(result.is_file(), "fresh descendant protects an old step directory");
         for name in lookalikes {
@@ -3231,10 +3322,14 @@ mod tests {
         for path in &kept {
             assert!(path.exists(), "{} must stay", path.display());
         }
-        assert_eq!(outcome.scratch_removed, 1);
-        assert_eq!(outcome.removed.len(), 1);
-        assert_eq!(outcome.removed[0].kind, "scratch");
-        assert_eq!(outcome.removed[0].path, "work/builder-17174.VITbTlZZ");
+        assert_eq!(outcome.scratch_removed, 2);
+        assert_eq!(outcome.removed.len(), 2);
+        for path in ["work/builder-17174.VITbTlZZ", "work/champion-358.QrTyUz"] {
+            assert!(outcome
+                .removed
+                .iter()
+                .any(|item| item.kind == "scratch" && item.path == path));
+        }
         assert_eq!(outcome.bytes, outcome.scratch_bytes);
     }
 

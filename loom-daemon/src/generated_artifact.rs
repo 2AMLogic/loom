@@ -6,8 +6,9 @@
 //!   `stash_retirement` (#11075) so that over-threshold file stays frozen.
 //! - **Content-verified build trees** ([`is_build_tree_marker`]): a directory
 //!   holding a cargo marker whose *bytes* prove cargo wrote it — `CACHEDIR.TAG`
-//!   with the cache-dir-tagging signature, or `.rustc_info.json` (a JSON object
-//!   with `rustc_fingerprint`), which cargo writes at every target root.
+//!   with the cache-dir-tagging signature and Cargo's creator line, or
+//!   `.rustc_info.json` (a JSON object with `rustc_fingerprint`), which Cargo
+//!   writes at the target root.
 //!   Either suffices: 2 of worker-1's 16 bloated stashes held target trees with
 //!   no tag (`.loom/target-issue-9748/`, `.loom/target-issue-9989/`). A
 //!   directory *name* is never trusted — an unmarked `target/` may be real work.
@@ -93,8 +94,9 @@ pub(crate) fn is_generated_artifact(path: &str) -> bool {
     })
 }
 
-/// First bytes of every cargo-written `CACHEDIR.TAG` (cache-dir tagging spec).
-const CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+/// Cargo identifies itself after the signature shared by cache-producing tools.
+const CARGO_CACHE_TAG_HEADER: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by cargo.\n";
 
 /// Basenames of the cargo markers a target-tree root carries.
 const BUILD_TREE_MARKERS: [&str; 2] = ["CACHEDIR.TAG", ".rustc_info.json"];
@@ -103,7 +105,7 @@ const BUILD_TREE_MARKERS: [&str; 2] = ["CACHEDIR.TAG", ".rustc_info.json"];
 #[must_use]
 pub(crate) fn is_build_tree_marker(name: &str, bytes: &[u8]) -> bool {
     match name {
-        "CACHEDIR.TAG" => bytes.starts_with(CACHEDIR_TAG_SIGNATURE),
+        "CACHEDIR.TAG" => bytes.starts_with(CARGO_CACHE_TAG_HEADER),
         ".rustc_info.json" => serde_json::from_slice::<serde_json::Value>(bytes)
             .is_ok_and(|v| v.get("rustc_fingerprint").is_some()),
         _ => false,
@@ -223,10 +225,8 @@ pub(crate) fn quarantine_stash_args(worktree: &Path, msg: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::build_tree::tests::{RUSTC_INFO, SIG};
     use super::*;
-
-    const SIG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n";
-    const RUSTC_INFO: &str = r#"{"rustc_fingerprint":123,"outputs":{}}"#;
 
     #[test]
     fn generated_artifact_matches_the_no_real_work_class() {
