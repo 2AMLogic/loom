@@ -917,6 +917,19 @@ else
 fi
 drop_staging_of "$AGY" "$AGY-staging"
 
+echo "--- 13b2: a root AGENTS.md only in the caller's checkout does not backfill the target tree (#17440)"
+agy_consumer amd-caller-only
+rm -f "$AGY/AGENTS.md"
+agy_commit
+printf '# Agents\nUntracked in the caller only\n' > "$AGY/AGENTS.md"
+agy_run
+if [[ $AGY_RC -eq 0 && ! -e "$AGY-staging/$GUIDE" && "$AGY_RECIPE" != *"$GUIDE"* ]]; then
+    pass "(#17440) 13b2: no guide is created or staged for a target without a root AGENTS.md"
+else
+    fail "(#17440) 13b2: guide backfilled for the wrong tree (rc=$AGY_RC, recipe='$AGY_RECIPE')"
+fi
+drop_staging_of "$AGY" "$AGY-staging"
+
 echo "--- 13c: a guide a checkout hook wrote, and a neighbour beside it, stay outside the recipe"
 amd_consumer amd-hooked
 agy_commit
@@ -964,6 +977,15 @@ if [[ $AGY_RC -eq 0 && -f "$AGY/$GUIDE" && -n "$HINT" ]] && lists_path "$HINT" "
     pass "(#17435) 13d: the direct-run landing hint names .loom/AGENTS.md"
 else
     fail "(#17435) 13d: the direct-run landing hint does not name the backfilled guide (hint='$HINT'); out=$AGY_OUT"
+fi
+# #17440: the printed command must work for an unstamped install: it names the source.
+CMD_LINE="$(sed 's/\x1b\[[0-9;]*m//g' <<<"$AGY_OUT" | grep -o '\./\.loom/scripts/land-resync-commit\.sh.*' | head -1)"
+if [[ ! -e "$AGY/.loom/install-metadata.json" && "$CMD_LINE" == *" --source "* ]]; then
+    pass "(#17440) 13d: the landing hint names --source for an unstamped install ($CMD_LINE)"
+elif [[ -e "$AGY/.loom/install-metadata.json" ]]; then
+    pass "(#17440) 13d: stamped install, hint needs no --source"
+else
+    fail "(#17440) 13d: unstamped install hint lacks --source (cmd='$CMD_LINE')"
 fi
 amd_consumer amd-direct-notes
 cp -R "$AGY_SRC/defaults" "$AGY/defaults"

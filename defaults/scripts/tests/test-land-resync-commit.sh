@@ -1745,6 +1745,29 @@ else
 fi
 
 echo ""
+echo "=== (u5) a save after verification is not committed: the guide lands as verified (#17440) ==="
+gh_stub_reset
+guide_primary u5
+U5="$WORKDIR/primary-u5"
+ORIGIN_U5="$WORKDIR/origin-u5.git"
+guide_leave_backfill primary-u5
+# A pre-commit hook runs after staging: it models an editor saving in between.
+mkdir -p "$U5/.git/hooks"
+printf '#!/bin/sh\nprintf "late operator edit\\n" >> .loom/AGENTS.md\n' > "$U5/.git/hooks/pre-commit"
+chmod +x "$U5/.git/hooks/pre-commit"
+OUT="$(cd "$U5" && "$SCRIPT" 2>&1)"; RC=$?
+if [[ $RC -eq 0 ]] && cmp -s <(git --git-dir="$ORIGIN_U5" show main:.loom/AGENTS.md) "$GUIDE_TEMPLATE"; then
+    pass "the landed guide is the verified template, not the late save"
+else
+    fail "the landed guide differs from the verified template (rc=$RC, out=$OUT)"
+fi
+if grep -q "late operator edit" "$U5/.loom/AGENTS.md"; then
+    pass "the late save stays in the working tree"
+else
+    fail "the late save was lost from the working tree"
+fi
+
+echo ""
 echo "=== (u2) an untracked neighbour under .loom/ beside the backfilled guide is refused as non-resync dirt (#17435) ==="
 # .loom/ holds runtime state and operator notes too. Admitting the guide's
 # exact path must not admit its neighbours: an untracked sibling beside the

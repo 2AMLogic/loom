@@ -498,7 +498,10 @@ is_guide_backfill() {
         return 1
     fi
     # The writer copies the contents into a new regular, non-executable file.
-    matches_resync_file "$path" "$code" < "$template"
+    matches_resync_file "$path" "$code" < "$template" || return 1
+    # Bind the staged blob to the verified bytes: re-reading the working file
+    # at `git add` time would let a concurrent save slip in unverified content.
+    GUIDE_VERIFIED_OID="$(git -C "$REPO_ROOT" hash-object -w --path="$path" -- "$template")" || return 1
 }
 
 is_agent_skill_resync() {
@@ -644,6 +647,7 @@ TRUST_FILEMODE="$(git -C "$REPO_ROOT" config --bool --default true --get core.fi
 RELEASE_PAYLOAD_CHECKED=0
 RESYNC_PATHS=()
 UNSTAGED_RESYNC_PATHS=()
+GUIDE_VERIFIED_OID=""
 FOREIGN_PATHS=()
 RETIRED_PATHS=()
 CREDENTIAL_PATHS=()
@@ -688,7 +692,7 @@ while IFS= read -r -d '' line; do
     RESYNC_PATHS+=("$path")
     # A staged deletion no longer has a path to add. Other index-only
     # changes are likewise ready to commit.
-    [[ "${code:1:1}" == ' ' ]] || UNSTAGED_RESYNC_PATHS+=("$path")
+    [[ "${code:1:1}" == ' ' || "$path" == .loom/AGENTS.md ]] || UNSTAGED_RESYNC_PATHS+=("$path")
 done < "$STATUS_FILE"
 rm -rf -- "$STATUS_DIR"
 trap - EXIT
@@ -774,6 +778,11 @@ if [[ "${#RESYNC_PATHS[@]}" -gt 0 ]]; then
         exit "$EXIT_OK"
     fi
     require_identity
+    if [[ -n "$GUIDE_VERIFIED_OID" ]] \
+        && ! git --literal-pathspecs -C "$REPO_ROOT" update-index --add --cacheinfo "100644,$GUIDE_VERIFIED_OID,.loom/AGENTS.md"; then
+        err "Could not stage the verified .loom/AGENTS.md."
+        exit "$EXIT_ERROR"
+    fi
     if [[ "${#UNSTAGED_RESYNC_PATHS[@]}" -gt 0 ]] \
         && ! git --literal-pathspecs -C "$REPO_ROOT" add -- "${UNSTAGED_RESYNC_PATHS[@]}"; then
         err "Could not stage the resync paths."

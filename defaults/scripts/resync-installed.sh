@@ -3934,7 +3934,7 @@ create_loom_agents_md_if_missing() {
     local target="$WRITE_ROOT/$rel"
     local tmpl="$DEFAULTS_DIR/.loom/AGENTS.md"
     [[ -e "$target" || -L "$target" ]] && return 0
-    [[ -f "$WRITE_ROOT/AGENTS.md" || -f "$REPO_ROOT/AGENTS.md" ]] || return 0
+    [[ -f "$WRITE_ROOT/AGENTS.md" ]] || return 0
     [[ -f "$tmpl" ]] || return 0
 
     if is_ignored "$rel"; then
@@ -5195,7 +5195,12 @@ suggest_commit_if_resync_only_dirt() {
         if [[ "$QUIET" -eq 0 ]]; then
             printf "%b[resync] The tree is dirty with only resync output above (would be: %s) — land it so the main-health gate doesn't skip on it. This commits AND pushes (never rebasing or bypass-pushing — see .loom/docs/troubleshooting.md \"Landing a resync commit on the primary clone (#6646)\"):%b\n" "$BLUE" "$stage_command" "$NC"
         fi
-        printf '%b\n' "    ${BOLD}./.loom/scripts/land-resync-commit.sh${NC}"
+        local land_cmd="./.loom/scripts/land-resync-commit.sh"
+        # An unstamped install cannot recover the release, so name the source.
+        if [[ "$RESYNC_GUIDE_CREATED" -eq 1 && ! -e "$REPO_ROOT/.loom/install-metadata.json" ]]; then
+            land_cmd+=" --source $(printf '%q' "$(dirname "$DEFAULTS_DIR")")"
+        fi
+        printf '%b\n' "    ${BOLD}${land_cmd}${NC}"
     fi
 }
 [[ "$DRY_RUN" -eq 1 || "$N_FAILED" -gt 0 || "$N_BLOCKED" -gt 0 ]] || suggest_commit_if_resync_only_dirt
