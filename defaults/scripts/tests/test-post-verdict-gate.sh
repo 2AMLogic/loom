@@ -26,7 +26,8 @@
 #     of the same head from another runtime is posted (not deduped) and
 #     `forge verdict-proof` reads the pair back as COMPLETE only when each
 #     session matches the daemon's App-authored Judge step lease naming that
-#     runtime; one shell forging a second runtime (env override, or a
+#     runtime; recent or concurrent attended approvals cannot suppress a
+#     dispatched approval that adds evidence. One shell forging a second runtime (env override, or a
 #     hand-written record), a same-runtime repeat, a legacy record, a stale
 #     head, labels that did not go live and a superseding changes-requested
 #     leave it INCOMPLETE
@@ -892,19 +893,47 @@ proof
 check "same runtime: proof still exit 10" 10 "$PRC"
 
 echo "== #16709: the second review starts from the first approval's labels =="
-# No reset to loom:review-requested: the second Judge claims a `loom:pr` PR
-# (judge.md's independent second review) and adds only `loom:reviewing`.
-rm -f "$STUB_DIR/posted.log"
-printf 'loom:pr\nloom:blocked\nloom:reviewing\n' > "$STUB_DIR/labels.txt"
-LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 approved "$HEAD" --body "Approved: an independent second review."
-check "second runtime: exit 0" 0 "$RC"
-check "second runtime: posted" 16709 "$POSTED"
-check "two verdict comments stand beside the two dispatch records" 4 "$(jq length "$STUB_DIR/comments.json")"
-check "second runtime: loom:pr kept, loom:blocked untouched" "loom:pr loom:blocked " "$LABELS"
+WAITING="$(jq --arg sha "$HEAD" '. + [{
+  id: 4, author_association: "MEMBER",
+  body: "<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head=\($sha) -->\n<!-- champion:protected-merge state=waiting head=\($sha) -->"
+}]' "$STUB_DIR/comments.json")"
+ATTENDED="$(jq --arg sha "$HEAD" '. + [{
+  id: 5, author_association: "MEMBER", user: {login: "attended-judge", type: "User"},
+  created_at: (now - 60 | todateiso8601),
+  body: "<!-- loom:verdict-runtime runtime=codex session=attended-session -->\n<!-- loom:verdict-sha sha=\($sha) verdict=approved -->"
+}]' <<<"$WAITING")"
+for scenario in no-rival attended-approval concurrent-approval; do
+  fixture="$WAITING"; approval_id=5
+  if [[ "$scenario" == attended-approval ]]; then
+    fixture="$ATTENDED"; approval_id=6
+  fi
+  state "$fixture" loom:pr loom:blocked loom:reviewing
+  if [[ "$scenario" == concurrent-approval ]]; then
+    printf approved > "$STUB_DIR/rival-verdict"
+    approval_id=6
+  fi
+  LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 approved "$HEAD" --body "Approved: an independent second review."
+  check "$scenario: verdict exit 0" 0 "$RC"
+  check "$scenario: dispatched approval posted" 16709 "$POSTED"
+  check "$scenario: protected labels stand" "loom:pr loom:blocked " "$LABELS"
+  proof
+  check "$scenario: proof exit 0" 0 "$PRC"
+  contains "$scenario: both runtimes counted" "$PROOF" "COMPLETE repo=owner/repo pr=16709 head=$HEAD runtimes=claude,codex"
+  contains "$scenario: proof names both dispatches" "$PROOF" "claude:$JUDGE_A@3,codex:$JUDGE_B@$approval_id"
+done
+# A different runtime on the newest comment does not create work after the
+# counted approvals complete the proof.
+COMPLETED="$(jq --arg sha "$HEAD" '. + [{
+  id: 7, author_association: "MEMBER", user: {login: "attended-judge", type: "User"},
+  created_at: (now - 60 | todateiso8601),
+  body: "<!-- loom:verdict-runtime runtime=opencode session=attended-session -->\n<!-- loom:verdict-sha sha=\($sha) verdict=approved -->"
+}]' "$STUB_DIR/comments.json")"
+state "$COMPLETED" loom:pr loom:blocked loom:reviewing
+LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 approved "$HEAD" --body "Approved again in the same dispatch."
+check "counted runtime retry: verdict exit 0" 0 "$RC"
+check "counted runtime retry: no new approval" "" "$POSTED"
 proof
-check "two runtimes: proof exit 0" 0 "$PRC"
-contains "two runtimes: COMPLETE" "$PROOF" "COMPLETE repo=owner/repo pr=16709 head=$HEAD runtimes=claude,codex"
-contains "two runtimes: each attributed to its session" "$PROOF" "claude:$JUDGE_A@3,codex:$JUDGE_B@4"
+check "counted runtime retry: proof stays complete" 0 "$PRC"
 # #16712's Champion seam: the same verb as `distinct-runtime-approvals <pr> --head S`, repo from the checkout.
 "$LOOM_DAEMON_BIN" forge distinct-runtime-approvals 16709 --head "$HEAD" >/dev/null 2>&1
 check "Champion seam: distinct-runtime-approvals exits 0" 0 "$?"

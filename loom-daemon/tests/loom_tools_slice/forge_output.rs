@@ -30,7 +30,7 @@ fn with_gh_stub(home: &Path, handler: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn protected_second_review_requires_an_open_pr_snapshot() {
+fn protected_second_review_requires_a_readable_eligible_pr_snapshot() {
     const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
@@ -43,7 +43,13 @@ case "$1 $2" in
     'api repos/acme/widgets/issues/7/comments') exec cat "$HOME/comments.json" ;;
 esac"#,
     );
-    let comments = json!([
+    let live_lease = json!({
+        "id": 4,
+        "updated_at": chrono::Utc::now().to_rfc3339(),
+        "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+        "body": "<!-- loom:pr-lease role=judge host=host-codex sweep=step-judge-7-200 step=judge runtime=codex -->",
+    });
+    let mut comments = json!([
         {
             "id": 1,
             "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
@@ -61,10 +67,37 @@ esac"#,
         }
     ]);
     fs::write(home.join("comments.json"), comments.to_string()).unwrap();
+    fs::write(
+        repo.join(".loom/config.json"),
+        r#"{"autonomous":{"workFinder":{"extraSkipLabels":["codex-pilot"]}}}"#,
+    )
+    .unwrap();
     let waiting = json!({
+        "state": "open",
         "head": {"sha": HEAD},
         "labels": [{"name": "loom:pr"}, {"name": "loom:blocked"}],
     });
+    let check_snapshot = |pull: &serde_json::Value, code, reason| {
+        fs::write(home.join("pull.json"), pull.to_string()).unwrap();
+        let mut cmd = base(DAEMON, home, &repo);
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("LOOM_WRITE_SCOPE_CACHE_DIR", home.join("write-scope"))
+            .env("LOOM_SWEEP_RUN_ID", "step-judge-7-200")
+            .env("LOOM_LEASE_HOST_ID", "host-codex")
+            .env("LOOM_LEASE_PUBLISH_HOSTNAME", "1")
+            .args([
+                "forge",
+                "verdict-proof",
+                "7",
+                "--protected-second-review",
+                "--for-runtime",
+                "codex",
+            ]);
+        let out = run(cmd, None);
+        assert_eq!(out.status.code(), Some(code), "{pull}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(reason), "{pull}: {stdout}");
+    };
     for (state, code, reason) in [
         (Some(json!("open")), 10, "awaiting-second-runtime"),
         (Some(json!("closed")), 0, "closed-pr"),
@@ -73,32 +106,60 @@ esac"#,
         (Some(json!("unexpected")), 1, "the PR's state could not be read"),
     ] {
         let mut pull = waiting.clone();
-        if let Some(state) = &state {
-            pull["state"] = state.clone();
+        if let Some(state) = state {
+            pull["state"] = state;
+        } else {
+            pull.as_object_mut().unwrap().remove("state");
         }
-        fs::write(home.join("pull.json"), pull.to_string()).unwrap();
-        let out = shim_run(
-            DAEMON,
-            home,
-            &repo,
-            &bin,
-            &[
-                "forge",
-                "verdict-proof",
-                "7",
-                "--protected-second-review",
-                "--for-runtime",
-                "codex",
-            ],
-            None,
-        );
-        assert_eq!(out.status.code(), Some(code), "state {state:?}: {out:?}");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains(reason), "state {state:?}: {stdout}");
+        check_snapshot(&pull, code, reason);
     }
 
+    // Hold the first approval and head fixed while live labels change after dispatch.
+    let with_label = |label| {
+        let mut pull = waiting.clone();
+        pull["labels"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": label}));
+        pull
+    };
+    check_snapshot(&with_label("codex-pilot"), 0, "host-skip-label");
+    check_snapshot(&with_label("loom:treating"), 0, "claimed:");
+    check_snapshot(&with_label("loom:reviewing"), 0, "claimed:");
+    check_snapshot(&with_label("loom:building"), 10, "awaiting-second-runtime");
+
+    comments.as_array_mut().unwrap().push(live_lease);
+    fs::write(home.join("comments.json"), comments.to_string()).unwrap();
+    let reviewing = with_label("loom:reviewing");
+    check_snapshot(&reviewing, 10, "awaiting-second-runtime");
+    let mut treating = reviewing.clone();
+    treating["labels"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "loom:treating"}));
+    check_snapshot(&treating, 0, "claimed:");
+    comments[3]["body"] = json!("<!-- loom:pr-lease role=judge host=host-peer sweep=step-judge-7-200 step=judge runtime=codex -->");
+    fs::write(home.join("comments.json"), comments.to_string()).unwrap();
+    check_snapshot(&reviewing, 0, "claimed:");
+
+    let mut pull = waiting.clone();
+    pull.as_object_mut().unwrap().remove("labels");
+    check_snapshot(&pull, 1, "the PR's labels could not be read");
+    let mut malformed = waiting.clone();
+    malformed["labels"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": null}));
+    check_snapshot(&malformed, 1, "the PR's labels could not be read");
+    pull["labels"] = json!({"labels": []});
+    check_snapshot(&pull, 1, "the PR's labels could not be read");
+    pull["labels"] = json!([]);
+    check_snapshot(&pull, 0, "not-protected-hold-stage");
+
     // Ordinary proof still reports review evidence when the snapshot has no state.
-    fs::write(home.join("pull.json"), waiting.to_string()).unwrap();
+    let mut pull = waiting;
+    pull.as_object_mut().unwrap().remove("state");
+    fs::write(home.join("pull.json"), pull.to_string()).unwrap();
     let out = shim_run(DAEMON, home, &repo, &bin, &["forge", "verdict-proof", "7"], None);
     assert_eq!(out.status.code(), Some(10), "{out:?}");
     assert!(

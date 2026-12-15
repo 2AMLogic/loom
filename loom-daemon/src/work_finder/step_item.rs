@@ -966,11 +966,13 @@ fn decide(
         return pass(ItemState::Excluded, P::HardExclusion);
     }
     let skips = &inputs.host.extra_skip_labels;
-    if !skips.is_empty() && any(&|l| l.iter().any(|x| skips.contains(x))) {
+    if any(&|l| has_host_skip_label(l, skips)) {
         return pass(ItemState::Excluded, P::HostSkipLabel);
     }
     let pr_open = pr.is_some();
-    if is_claimed(labels.pr, true) || labels.linked.iter().any(|l| is_claimed(l, pr_open)) {
+    if is_claimed(labels.pr, true, None)
+        || labels.linked.iter().any(|l| is_claimed(l, pr_open, None))
+    {
         return pass(ItemState::Claimed, P::Claimed);
     }
     if let Some(pr) = pr {
@@ -1170,19 +1172,25 @@ fn is_proposal(labels: &[String]) -> bool {
     })
 }
 
-/// A live claim among `labels`: any registry `claim` label, except the issue's
-/// `loom:building` once a PR is open (it stays until the closing merge).
-fn is_claimed(labels: &[String], building_is_not_a_claim: bool) -> bool {
+pub(crate) fn has_host_skip_label(labels: &[String], skips: &[String]) -> bool {
+    !skips.is_empty() && labels.iter().any(|label| skips.contains(label))
+}
+
+/// A registry claim label blocks work, except `loom:building` once a PR is
+/// open (it stays until the closing merge) and the caller's own claim label.
+pub(crate) fn is_claimed(labels: &[String], pr_open: bool, own_claim_label: Option<&str>) -> bool {
     let claims = Registry::embedded().with_kind("claim");
-    labels
-        .iter()
-        .any(|l| claims.contains(&l.as_str()) && !(building_is_not_a_claim && l == BUILDING))
+    labels.iter().any(|l| {
+        claims.contains(&l.as_str())
+            && !(pr_open && l == BUILDING)
+            && Some(l.as_str()) != own_claim_label
+    })
 }
 
 /// `labels` with every retired name read as its replacement (dropped when it
 /// has none), and the replacement's `also_remove` labels dropped (#11795,
 /// #11860), through the registry.
-fn canonical_labels(labels: &[String]) -> Vec<String> {
+pub(crate) fn canonical_labels(labels: &[String]) -> Vec<String> {
     let reg = Registry::embedded();
     let mut out: Vec<String> = Vec::with_capacity(labels.len());
     let mut drop: BTreeSet<String> = BTreeSet::new();

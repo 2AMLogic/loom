@@ -152,7 +152,7 @@ pub fn dispatch_records(comments: &[Value]) -> BTreeMap<String, BTreeSet<Dispatc
 /// Whether an approval attributed `a`, in comment `approval`, is bound to a
 /// daemon dispatch record: exactly one record names its session, that record
 /// names the same runtime, and it was posted before the approval. Pure.
-fn bound(
+pub(super) fn bound(
     a: &Attribution,
     approval: Option<u64>,
     records: &BTreeMap<String, BTreeSet<DispatchRecord>>,
@@ -160,44 +160,53 @@ fn bound(
     let Some(approval) = approval else {
         return false;
     };
-    match records
-        .get(&a.session)
-        .map(|r| r.iter().collect::<Vec<_>>())
-    {
-        Some(one) if one.len() == 1 => one[0].runtime == a.runtime && one[0].comment < approval,
-        _ => false,
+    matching_dispatch(records, &a.session, &a.runtime)
+        .is_some_and(|record| record.comment < approval)
+}
+
+fn matching_dispatch<'a>(
+    records: &'a BTreeMap<String, BTreeSet<DispatchRecord>>,
+    session: &str,
+    runtime: &str,
+) -> Option<&'a DispatchRecord> {
+    let records = records.get(session)?;
+    let record = records.first()?;
+    (records.len() == 1 && record.runtime == runtime).then_some(record)
+}
+
+fn waiting_protected_head(bodies: &[String]) -> Option<String> {
+    use crate::champion_hold::{protected_hold, standing_hold, ProtectedHold};
+    match protected_hold(bodies, standing_hold(bodies)?) {
+        ProtectedHold::Waiting(head) => Some(head),
+        _ => None,
     }
 }
 
-/// A dispatched Judge may replace a legacy approval inside the normal
-/// duplicate window only to supply the missing first bound review of a protected hold.
-pub(super) fn first_bound_review(
+/// For a dispatched Judge on a waiting protected hold, test its runtime
+/// against the approvals the merge proof counts. Other reviews keep the
+/// ordinary verdict deduplication rules.
+pub(super) fn bound_review_adds_evidence(
     comments: &[Value],
     labels: &[String],
     head: &str,
     session: &str,
     runtime: &str,
-) -> bool {
-    use crate::champion_hold::{protected_hold, standing_hold, ProtectedHold};
+) -> Option<bool> {
     if !labels.iter().any(|l| l == "loom:pr") || !crate::work_finder::is_blocked_hold(labels) {
-        return false;
+        return None;
     }
     let bodies = crate::comment_trust::records::bodies(comments);
-    let Some(ProtectedHold::Waiting(waiting)) =
-        standing_hold(&bodies).map(|kind| protected_hold(&bodies, kind))
-    else {
-        return false;
-    };
-    if !same_sha(&waiting, head) {
-        return false;
+    if !same_sha(&waiting_protected_head(&bodies)?, head) {
+        return None;
     }
     let records = dispatch_records(comments);
-    let Some(own) = records.get(session) else {
-        return false;
-    };
-    own.len() == 1
-        && own.iter().any(|r| r.runtime == runtime)
-        && second_review_wanted(comments, head).is_some_and(|r| r.exclude_runtimes.is_empty())
+    matching_dispatch(&records, session, runtime)?;
+    Some(second_review_wanted(comments, head).is_some_and(|wanted| {
+        !wanted
+            .exclude_runtimes
+            .iter()
+            .any(|counted| counted == runtime)
+    }))
 }
 
 /// Who performed one review, as its verdict comment records it.
@@ -243,14 +252,13 @@ pub fn attribution(body: &str) -> Option<Attribution> {
     })
 }
 
-/// The runtime a comment's attribution names, if any.
+/// The runtime and session a comment's attribution names, if any.
 #[must_use]
-pub fn comment_runtime(record: &Value) -> Option<String> {
+pub(super) fn comment_attribution(record: &Value) -> Option<Attribution> {
     record
         .get("body")
         .and_then(Value::as_str)
         .and_then(attribution)
-        .map(|a| a.runtime)
 }
 
 /// Whether two runtimes are both known and differ: the only case in which a
@@ -607,6 +615,10 @@ pub struct ProtectedSecondReview<'a> {
     pub expected_sha: Option<&'a str>,
     /// Live labels on the PR (`None` when the read failed).
     pub labels: Option<&'a [String]>,
+    /// The dispatcher's resolved host/repo skip labels.
+    pub extra_skip_labels: &'a [String],
+    /// Whether the caller holds the winning live Judge lease.
+    pub owns_judge_lease: bool,
     /// Live PR body text (for superseding park checks).
     pub pr_body: Option<&'a str>,
     /// Optional `--for-runtime` override (`None` falls back to `LOOM_RUNTIME`).
@@ -623,14 +635,15 @@ pub struct ProtectedSecondReview<'a> {
 /// ([`crate::work_finder::step_item::decide_pr`],
 /// [`crate::work_finder::step_item::PullMarkers::from_trusted`] and
 /// `step_dispatch::gather`) by composing the same shared leaf helpers:
-/// - the PR is open and carries no hard-exclusion labels;
+/// - the PR is open and carries no hard-exclusion, host skip or competing
+///   claim labels (a Judge may reattach to its own `loom:reviewing` claim);
 /// - `loom:pr` and `loom:blocked` stand, with no `loom:sequenced`,
 ///   `loom:review-requested`, `loom:changes-requested`, `loom:frozen` or
 ///   `loom:operator*` park label;
 /// - no superseding park record in `pr_body` (`superseding_park_since`) since
 ///   Champion's last release (`blocked_release_at`);
-/// - Champion's standing hold (`standing_hold` + `protected_hold`) is
-///   `ProtectedHold::Waiting(hold_head)` at `live_head`, and
+/// - Champion's standing hold (`waiting_protected_head`) is
+///   waiting at `live_head`, and
 ///   `!doctor_stopped(bodies, thrash_heads)`;
 /// - [`second_review_wanted`] asks for a review at `live_head` and the resolved
 ///   runtime token (`for_runtime`, else `LOOM_RUNTIME` via [`own_runtime`]) is
@@ -642,10 +655,8 @@ pub struct ProtectedSecondReview<'a> {
 /// - `1` (`UNREAD`): a required forge read failed.
 #[must_use]
 pub fn protected_second_review(req: &ProtectedSecondReview<'_>) -> (String, i32) {
-    use crate::champion_hold::{
-        blocked_release_at, doctor_stopped, protected_hold, standing_hold, superseding_park_since,
-        ProtectedHold,
-    };
+    use crate::champion_hold::{blocked_release_at, doctor_stopped, superseding_park_since};
+    use crate::work_finder::step_item::{canonical_labels, has_host_skip_label, is_claimed};
 
     let repo = req.repo;
     let pr = req.pr;
@@ -678,8 +689,15 @@ pub fn protected_second_review(req: &ProtectedSecondReview<'_>) -> (String, i32)
     let Some(runtime) = runtime else {
         return noop("missing-runtime: no valid runtime token supplied");
     };
-    if let Some(label) = crate::hard_exclusion::declining_label(labels) {
+    let labels = canonical_labels(labels);
+    if let Some(label) = crate::hard_exclusion::declining_label(&labels) {
         return noop(&format!("hard-exclusion: the PR carries {label}"));
+    }
+    if has_host_skip_label(&labels, req.extra_skip_labels) {
+        return noop("host-skip-label: a configured skip label is present");
+    }
+    if is_claimed(&labels, true, req.owns_judge_lease.then_some("loom:reviewing")) {
+        return noop("claimed: the PR carries another claim label");
     }
     let has = |want: &str| labels.iter().any(|l| l == want);
     let non_blocked_park = labels.iter().any(|l| {
@@ -688,7 +706,7 @@ pub fn protected_second_review(req: &ProtectedSecondReview<'_>) -> (String, i32)
             && !crate::work_finder::BLOCKED_HOLD_NAMES.contains(&s)
     });
     if !has("loom:pr")
-        || !crate::work_finder::is_blocked_hold(labels)
+        || !crate::work_finder::is_blocked_hold(&labels)
         || non_blocked_park
         || has("loom:sequenced")
         || has("loom:review-requested")
@@ -700,9 +718,7 @@ pub fn protected_second_review(req: &ProtectedSecondReview<'_>) -> (String, i32)
         return noop("superseded-park: a non-Champion park record supersedes the hold");
     }
     let bodies = crate::comment_trust::records::bodies(comments);
-    let Some(ProtectedHold::Waiting(waiting_head)) =
-        standing_hold(&bodies).map(|kind| protected_hold(&bodies, kind))
-    else {
+    let Some(waiting_head) = waiting_protected_head(&bodies) else {
         return noop("not-waiting-protected-hold: no standing protected hold in state=waiting");
     };
     if !same_sha(&waiting_head, head) {
@@ -717,7 +733,7 @@ pub fn protected_second_review(req: &ProtectedSecondReview<'_>) -> (String, i32)
     if wanted.exclude_runtimes.iter().any(|r| r == &runtime) {
         return noop("runtime-already-counted: this runtime has already approved the live head");
     }
-    with_labels(prove(Some(comments), Some(head), req.expected_sha), Some(labels)).render(repo, pr)
+    with_labels(prove(Some(comments), Some(head), req.expected_sha), Some(&labels)).render(repo, pr)
 }
 
 #[cfg(test)]

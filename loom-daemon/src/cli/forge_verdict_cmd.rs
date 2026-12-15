@@ -391,7 +391,10 @@ pub(crate) fn verdict_proof(
             .and_then(Value::as_str)
             .map(str::to_string)
     });
-    let labels = pull.as_ref().map(pull_labels);
+    let labels = pull
+        .as_ref()
+        .filter(|doc| doc.is_object())
+        .and_then(gate::label_names);
     let pr_body = pull
         .as_ref()
         .and_then(|d| d.get("body"))
@@ -400,6 +403,15 @@ pub(crate) fn verdict_proof(
         crate::comment_trust::records::fetch_trusted_comments(repo, &pr.to_string(), &root, false);
     let (line, code) = if protected_second_review {
         let thrash_heads = crate::hyperparams::review_thrash_heads(&root);
+        let extra_skip_labels = crate::work_finder::resolve_extra_skip_labels_with_config(
+            &crate::work_finder::read_work_finder_config(&root),
+        );
+        let owns_judge_lease = labels
+            .as_ref()
+            .is_some_and(|labels| labels.iter().any(|label| label == "loom:reviewing"))
+            && comments
+                .as_deref()
+                .is_some_and(super::pr_lease::owns_judge_lease);
         gate::independent::protected_second_review(&gate::independent::ProtectedSecondReview {
             repo,
             pr,
@@ -411,6 +423,8 @@ pub(crate) fn verdict_proof(
             live_head: head.as_deref(),
             expected_sha: sha,
             labels: labels.as_deref(),
+            extra_skip_labels: &extra_skip_labels,
+            owns_judge_lease,
             pr_body,
             for_runtime,
             thrash_heads,
@@ -424,18 +438,6 @@ pub(crate) fn verdict_proof(
     };
     println!("{line}");
     std::process::exit(code)
-}
-
-/// The label names on a REST pull object (`labels[].name`).
-fn pull_labels(pull: &Value) -> Vec<String> {
-    pull.get("labels")
-        .and_then(Value::as_array)
-        .map(|ls| {
-            ls.iter()
-                .filter_map(|l| l.get("name").and_then(Value::as_str).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// `forge verdict-labels`.
