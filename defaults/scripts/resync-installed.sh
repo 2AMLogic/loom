@@ -3928,12 +3928,13 @@ strip_claude_md_version_header "CLAUDE.md" "#6612 -> #8147"
 #   placeholder and its link targets are already relative to `.loom/`, so
 #   there is nothing to substitute here and the created file does not depend
 #   on the install date, the repo or this host.
+RESYNC_GUIDE_CREATED=0
 create_loom_agents_md_if_missing() {
     local rel=".loom/AGENTS.md"
     local target="$WRITE_ROOT/$rel"
     local tmpl="$DEFAULTS_DIR/.loom/AGENTS.md"
     [[ -e "$target" || -L "$target" ]] && return 0
-    [[ -f "$WRITE_ROOT/AGENTS.md" || -f "$REPO_ROOT/AGENTS.md" ]] || return 0
+    [[ -f "$WRITE_ROOT/AGENTS.md" ]] || return 0
     [[ -f "$tmpl" ]] || return 0
 
     if is_ignored "$rel"; then
@@ -3950,8 +3951,8 @@ create_loom_agents_md_if_missing() {
 
     mkdir -p "$(dirname "$target")"
     local tmp="${target}.tmp.$$"
-    if cat "$tmpl" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
-        mv "$tmp" "$target"
+    if cat "$tmpl" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]] && mv "$tmp" "$target"; then
+        RESYNC_GUIDE_CREATED=1
         printf '%b\n' "  ${GREEN}created${NC}   $rel (was absent; copied from defaults/.loom/AGENTS.md, #13576)"
         N_UPDATED=$((N_UPDATED + 1))
     else
@@ -5125,6 +5126,15 @@ collect_resync_dirt() {
                     RESYNC_FOREIGN_DIRT=1
                 fi
                 ;;
+            .loom/AGENTS.md)
+                if [[ "$RESYNC_GUIDE_CREATED" -eq 1 && "${line:0:2}" == '??' \
+                    && -f "$WRITE_ROOT/$path" && ! -L "$WRITE_ROOT/$path" && ! -x "$WRITE_ROOT/$path" ]] \
+                    && cmp -s "$DEFAULTS_DIR/$path" "$WRITE_ROOT/$path"; then
+                    RESYNC_DIRT_PATHS+=("$path")
+                else
+                    RESYNC_FOREIGN_DIRT=1
+                fi
+                ;;
             .claude/README.md|.github/CONFIGURATION.md|.loom/README.md|.github/labels.yml|.loom/install-metadata.json|.loom/CLAUDE.md|.gitattributes|.gitignore|.loom/pricing.json)
                 RESYNC_DIRT_PATHS+=("$path")
                 ;;
@@ -5185,7 +5195,12 @@ suggest_commit_if_resync_only_dirt() {
         if [[ "$QUIET" -eq 0 ]]; then
             printf "%b[resync] The tree is dirty with only resync output above (would be: %s) — land it so the main-health gate doesn't skip on it. This commits AND pushes (never rebasing or bypass-pushing — see .loom/docs/troubleshooting.md \"Landing a resync commit on the primary clone (#6646)\"):%b\n" "$BLUE" "$stage_command" "$NC"
         fi
-        printf '%b\n' "    ${BOLD}./.loom/scripts/land-resync-commit.sh${NC}"
+        local land_cmd="./.loom/scripts/land-resync-commit.sh"
+        # An unstamped install cannot recover the release, so name the source.
+        if [[ "$RESYNC_GUIDE_CREATED" -eq 1 && ! -e "$REPO_ROOT/.loom/install-metadata.json" ]]; then
+            land_cmd+=" --source $(printf '%q' "$(dirname "$DEFAULTS_DIR")")"
+        fi
+        printf '%b\n' "    ${BOLD}${land_cmd}${NC}"
     fi
 }
 [[ "$DRY_RUN" -eq 1 || "$N_FAILED" -gt 0 || "$N_BLOCKED" -gt 0 ]] || suggest_commit_if_resync_only_dirt

@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use super::batch::Options;
-use super::batch_tests::{comment, fleet, issue, row, state, Fake};
+use super::batch_tests::{comment, epic_phase_child, fleet, issue, row, state, Fake};
 use super::budget::Floor;
 use super::notify::{gather_cited, has_marker, marker_for, CitedGathering};
 use super::{classify, Artifact, Verdict};
@@ -146,11 +146,67 @@ fn a_parked_pr_citer_gets_its_own_evidence() {
     assert!(fake.closing_calls.is_empty(), "a PR has no closing-PR arm");
 }
 
+// --- #17442: an epic-phase citer's parent link is not a citation --------------
+
+const PHASE: [&str; 2] = ["loom:blocked", "loom:epic-phase"];
+
+fn reasons_of(out: &CitedGathering) -> Vec<String> {
+    match classify(out.gathering.items[0].evidence.as_ref().unwrap()) {
+        Verdict::Stale(r) => r,
+        v => panic!("expected Stale, got {v:?}"),
+    }
+}
+
+#[test]
+fn an_epic_phase_citer_is_cleared_without_its_open_parent_epic() {
+    // iapyx#8's live report read `5:CLOSED, 7:OPEN`. #7 is the parent epic,
+    // open until every phase closes, and not a blocker.
+    let mut fake = Fake::default();
+    fake.rows.push(epic_phase_child(8, "", &PHASE));
+    fake.states.insert((None, 5), state("CLOSED"));
+    fake.states.insert((None, 7), state("OPEN"));
+
+    let out = run(&mut fake, &[5]);
+    assert_eq!(out.cited.get(&(Artifact::Issue, 8)), Some(&vec![5]));
+    assert_eq!(out.gathering.items.len(), 1);
+    let reasons = reasons_of(&out);
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(reasons[0].contains("5:CLOSED"), "{reasons:?}");
+    assert!(!reasons[0].contains("7:OPEN"), "{reasons:?}");
+    assert_eq!(fake.state_calls, vec![(None, 5)], "the parent is never read");
+}
+
+#[test]
+fn a_closing_parent_epic_does_not_select_its_phase_children() {
+    // Only #7 closed: no child cites it as a blocker, so nothing is read.
+    let mut fake = Fake::default();
+    fake.rows.push(epic_phase_child(8, "", &PHASE));
+    let out = run(&mut fake, &[7]);
+    assert!(out.gathering.items.is_empty());
+    assert!(out.cited.is_empty());
+    assert!(fake.state_calls.is_empty());
+    assert!(fake.closing_calls.is_empty());
+}
+
+#[test]
+fn an_open_blocker_beside_the_parent_link_is_still_named_in_the_report() {
+    let mut fake = Fake::default();
+    fake.rows
+        .push(epic_phase_child(9, "<!-- loom:park Blocked by: #10 by=curator -->", &PHASE));
+    fake.states.insert((None, 5), state("CLOSED"));
+    fake.states.insert((None, 10), state("OPEN"));
+    let out = run(&mut fake, &[5]);
+    assert_eq!(out.cited.get(&(Artifact::Issue, 9)), Some(&vec![5]));
+    let reasons = reasons_of(&out);
+    assert!(reasons[0].contains("5:CLOSED") && reasons[0].contains("10:OPEN"), "{reasons:?}");
+    assert!(!reasons[0].contains("7"), "{reasons:?}");
+}
+
 #[test]
 fn marker_is_matched_per_number() {
     let input = extract::Input {
         body: marker_for(180),
-        comments: Vec::new(),
+        ..extract::Input::default()
     };
     assert!(has_marker(&input, 180));
     assert!(!has_marker(&input, 18));

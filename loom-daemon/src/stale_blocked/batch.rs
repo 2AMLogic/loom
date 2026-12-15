@@ -495,7 +495,11 @@ fn read_text(
             .collect::<Vec<_>>();
         p.champion_hold = crate::champion_hold::standing_hold(&trusted);
     }
-    let input = extract::Input { body, comments };
+    let input = extract::Input {
+        body,
+        comments,
+        labels: p.row.labels.clone(),
+    };
     // A qualified park-record blocker is read in its own repo via `declared`,
     // never as a local `#N` (#10443). An issue's `## Dependencies` checklist
     // lines are judged by the checklist rule alone, never also as prose: a
@@ -508,6 +512,7 @@ fn read_text(
     let masked = extract::Input {
         body: crate::park_record::mask_qualified(&prose_body),
         comments: input.comments.clone(),
+        labels: input.labels.clone(),
     };
     p.prose = if named_pr_resweep {
         p.declared
