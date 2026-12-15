@@ -1690,6 +1690,18 @@ BASH
 assert_catastrophic_comment_mask "#6394: unquoted escaped quotes preserve a real whole-line comment boundary" \
     "$unquoted_line"$'\n# comment' "$unquoted_line"
 
+continued_text=$'label=sample\\\n#suffix\n# later note'
+assert_catastrophic_comment_mask "#16909: an unquoted continuation preserves the remaining text" \
+    $'# earlier note\n'"$continued_text" $'\n'"$continued_text"
+
+literal_backslash=$'label=sample\\\\'
+assert_catastrophic_comment_mask "#16909: an escaped backslash leaves a whole-line comment boundary" \
+    "$literal_backslash"$'\n# note' "$literal_backslash"
+
+quoted_continuation=$'label="sample\\\n#suffix"'
+assert_catastrophic_comment_mask "#16909: a quoted continuation preserves the string and the next comment boundary" \
+    "$quoted_continuation"$'\n# note' "$quoted_continuation"
+
 # 6. SAFETY FLOOR (AC2 heredoc-conservative): a '#'-prefixed line inside a
 #    heredoc body must stay visible to the scan and still deny — this pass
 #    fails closed (does nothing) for the WHOLE buffer whenever '<<' appears

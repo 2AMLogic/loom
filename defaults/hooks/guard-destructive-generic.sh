@@ -10366,8 +10366,10 @@ mask_catastrophic_forloop_wordlist() {
 #      In unquoted text an escaped quote cannot open a span, and in double
 #      and ANSI-C quotes an escaped quote cannot close one (#16928).
 #      Consume `$$` as a pair so its second dollar cannot open an ANSI-C span.
-#      Unquoted backslash-newline keeps the physical-line behavior tracked
-#      separately in #16909.
+#      An unquoted backslash-newline can join tokens across physical lines
+#      (#16909). Keep the rest of the buffer visible to the deny scan once
+#      that happens, since physical line starts no longer establish where
+#      comments begin reliably.
 #   3. HEREDOC-CONSERVATIVE: fails closed (does nothing) for the WHOLE buffer
 #      whenever a `<<` heredoc redirect appears anywhere in it, rather than
 #      attempting to reason about heredoc body boundaries or interpreter-fed
@@ -10400,7 +10402,11 @@ mask_catastrophic_comment_lines() {
             while (i <= n) {
                 c = substr(s, i, 1)
                 nxt = substr(s, i + 1, 1)
-                if (c == "\\" && mode != 1 && (mode != 0 || nxt != "\n")) {
+                if (c == "\\" && mode != 1) {
+                    if (mode == 0 && nxt == "\n") {
+                        out = out substr(s, i)
+                        break
+                    }
                     # Consume the escaped byte before it can change quote state.
                     out = out c nxt
                     atline = 0
