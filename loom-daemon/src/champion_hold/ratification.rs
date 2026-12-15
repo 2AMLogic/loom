@@ -567,6 +567,9 @@ pub enum Action {
     /// `loom:changes-requested` on, `loom:pr` off, one comment linking the ee
     /// review; `loom:blocked` off unless another Champion hold stands.
     Doctor,
+    /// The EE rejection closes a granted Doctor pass at its handback head.
+    /// Keep the park while moving the verdict labels.
+    Capped,
     /// Already routed at this very head (#16715): Doctor owns the next step.
     /// Nothing to write, but the pass stops — never `None`.
     Routed,
@@ -575,6 +578,25 @@ pub enum Action {
 }
 
 impl Action {
+    /// Apply the one-cycle bound after resolving the ordinary key eligibility
+    /// and the installed tick's handoff capability.
+    pub(crate) fn after_grant(
+        self,
+        trusted: &[Value],
+        policy: &crate::comment_trust::TrustPolicy,
+        head: &str,
+    ) -> Self {
+        if self == Self::Doctor
+            && super::doctor_grant::read(trusted, policy)
+                .consumed
+                .is_some_and(|c| c.handed_back_at(Some(head)))
+        {
+            Self::Capped
+        } else {
+            self
+        }
+    }
+
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -584,6 +606,7 @@ impl Action {
             Action::Release => "release",
             Action::Keys => "keys",
             Action::Doctor => "doctor",
+            Action::Capped => "capped",
             Action::Routed => "routed",
             Action::Clear => "clear",
         }

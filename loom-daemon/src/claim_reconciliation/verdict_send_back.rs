@@ -167,6 +167,23 @@ fn newest_marker_comment(
     Some(MarkerComment { author, at })
 }
 
+/// The complete issue timeline in forge order, including comments and
+/// label changes. A failed page read cannot establish a missing event.
+pub(crate) fn issue_timeline(
+    gh_bin: &Path,
+    root: &Path,
+    repo: &str,
+    pr: u32,
+) -> Option<Vec<Value>> {
+    let path = format!("repos/{repo}/issues/{pr}/timeline?per_page=100");
+    let out = gh_call::ok_stdout(gh_call::read("verdict.pr_timeline", gh_bin, root).args([
+        "api",
+        &path,
+        "--paginate",
+    ]))?;
+    comment_trust::parse_listing(&out)
+}
+
 /// The latest `labeled <label>` event on the PR's timeline, with the number
 /// of `committed` / `head_ref_force_pushed` events positioned after it.
 /// `None` — fail closed — when the timeline cannot be read or parsed, no such
@@ -177,13 +194,7 @@ pub(crate) fn latest_label_event(
     pr_number: u32,
     label: &str,
 ) -> Option<LabelEvent> {
-    let path = format!("repos/{{owner}}/{{repo}}/issues/{pr_number}/timeline?per_page=100");
-    let out = gh_call::ok_stdout(gh_call::read("verdict.pr_timeline", gh_bin, root).args([
-        "api",
-        &path,
-        "--paginate",
-    ]))?;
-    let entries = comment_trust::parse_listing(&out)?;
+    let entries = issue_timeline(gh_bin, root, "{owner}/{repo}", pr_number)?;
     let mut latest_index = None;
     for (i, entry) in entries.iter().enumerate() {
         if entry.get("event").and_then(Value::as_str) == Some("labeled")

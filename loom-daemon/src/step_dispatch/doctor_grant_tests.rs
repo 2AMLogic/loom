@@ -65,6 +65,8 @@ struct FakeForge {
     fail_comment: Option<&'static str>,
     fail_remove: bool,
     fail_add: bool,
+    fail_patch: bool,
+    timeline: Vec<Value>,
     /// `(comment id, body)` of every patch.
     patches: Vec<(u64, String)>,
 }
@@ -122,6 +124,9 @@ impl ConsumeForge for FakeForge {
         5
     }
 
+    fn routed_since(&mut self, _: u32, receipt: u64) -> Result<bool, String> {
+        routed_since_receipt(&self.timeline, receipt).ok_or("timeline unavailable".into())
+    }
     fn operator_application(&mut self, _: u32) -> Option<(String, chrono::DateTime<chrono::Utc>)> {
         self.operator_event.clone()
     }
@@ -166,12 +171,18 @@ impl ConsumeForge for FakeForge {
         }
         if !has(&self.labels, label) {
             self.labels.push(label.to_string());
+            self.timeline
+                .push(serde_json::json!({"event": "labeled", "label": {"name":label}}));
         }
         Ok(())
     }
 }
 
 impl CloseForge for FakeForge {
+    fn routed_since(&mut self, pr: u32, receipt: u64) -> Result<bool, String> {
+        ConsumeForge::routed_since(self, pr, receipt)
+    }
+
     fn comment(&mut self, pr: u32, body: &str) -> Result<(), String> {
         self.writes.push(format!("close:{pr}"));
         ConsumeForge::comment(self, pr, body).map(|_| ())
@@ -183,12 +194,16 @@ impl CloseForge for FakeForge {
 
     fn patch(&mut self, comment: u64, body: &str) -> Result<(), String> {
         self.patches.push((comment, body.to_string()));
-        Ok(())
+        if self.fail_patch {
+            return Err("receipt patch failed".into());
+        }
+        ConsumeForge::patch(self, comment, body)
     }
 }
 
 fn refusal(reason: &str, e: StepRefusal) -> StepRefusal {
     assert_eq!(e.reason, reason, "{e}");
+    assert!(crate::fleet_dispatch::proto::REFUSE_REASONS.contains(&e.reason));
     e
 }
 
@@ -373,12 +388,12 @@ fn a_blocking_review_of_the_produced_head_closes_the_cycle_with_a_cap_record() {
     let owed = due(std::slice::from_ref(&parked), &HashMap::from([(21, m)]), &heads);
     assert!(!owed[0].1.close && owed[0].1.route, "{owed:?}");
     let routed = row(21, &["loom:changes-requested", "loom:blocked", OPERATOR]);
-    assert!(due(
+    let owed = due(
         &[routed],
         &HashMap::from([(21, markers(thread_after_pass(true, true), H2))]),
-        &heads
-    )
-    .is_empty());
+        &heads,
+    );
+    assert!(owed[0].1.route, "a present label still needs receipt acknowledgement");
     // A Doctor still working (its claim on) is never re-routed mid-pass.
     let treating = row(21, &["loom:changes-requested", "loom:blocked", "loom:treating"]);
     assert!(due(
@@ -427,7 +442,11 @@ fn a_blocking_review_of_the_produced_head_closes_the_cycle_with_a_cap_record() {
 
 #[test]
 fn the_close_posts_the_record_then_the_routing_then_marks_the_record() {
-    let mut forge = FakeForge::default();
+    let mut forge = FakeForge {
+        thread: thread_after_pass(true, false),
+        timeline: vec![serde_json::json!({"event":"commented", "id":3})],
+        ..FakeForge::default()
+    };
     let cycle = markers(thread_after_pass(true, false), H2)
         .grant_cycle
         .unwrap();
@@ -471,6 +490,104 @@ fn the_close_posts_the_record_then_the_routing_then_marks_the_record() {
 }
 
 #[test]
+fn a_failed_receipt_patch_retries_without_reopening_a_cleared_inbox() {
+    let heads = HashMap::from([(21, H2.to_string())]);
+    for human_cleared in [false, true] {
+        let mut forge = FakeForge {
+            thread: thread_after_pass(true, true),
+            labels: vec![CHANGES.into(), "loom:blocked".into()],
+            // The original application predates the receipt; only a later one counts.
+            timeline: vec![
+                serde_json::json!({"event":"labeled","label":{"name":OPERATOR}}),
+                serde_json::json!({"event":"commented","id":3}),
+                serde_json::json!({"event":"unlabeled","label":{"name":OPERATOR}}),
+            ],
+            fail_patch: true,
+            ..FakeForge::default()
+        };
+        let owed = |f: &FakeForge| {
+            let labels: Vec<_> = f.labels.iter().map(String::as_str).collect();
+            due(
+                &[row(21, &labels)],
+                &HashMap::from([(21, markers(f.thread.clone(), H2))]),
+                &heads,
+            )
+        };
+        let first = owed(&forge);
+        apply(Some(&mut forge), &first);
+        assert!(has(&forge.labels, OPERATOR));
+        if human_cleared {
+            ConsumeForge::remove_label(&mut forge, 21, OPERATOR).unwrap();
+            forge
+                .timeline
+                .push(serde_json::json!({"event":"unlabeled","label":{"name":OPERATOR}}));
+        }
+        forge.fail_patch = false;
+        let retry = owed(&forge);
+        apply(Some(&mut forge), &retry);
+        assert_eq!(forge.patches.len(), 2);
+        assert_eq!(
+            forge
+                .writes
+                .iter()
+                .filter(|w| w.starts_with("add:"))
+                .count(),
+            1
+        );
+        assert_eq!(has(&forge.labels, OPERATOR), !human_cleared);
+        assert!(owed(&forge).is_empty());
+    }
+}
+
+#[test]
+fn expiration_needs_a_superseding_grant_or_a_verified_changed_head() {
+    let slug = "grant-transitions/supersession";
+    let policy = policy();
+    let records = |ids: &[u64]| {
+        let t = TrustedComments::filtered(
+            &policy,
+            ids.iter().map(|&id| grant_record(id, H1)).collect(),
+        );
+        PullMarkers::from_trusted(&t, slug, 21).with_cycle_grant(&t, &policy)
+    };
+    let seen = |id| {
+        *ledger()
+            .lock()
+            .unwrap()
+            .emitted
+            .get(&(slug.into(), 21, id))
+            .unwrap_or(&0)
+    };
+    let first = records(&[3]);
+    observe(slug, 21, &first, None);
+    assert_eq!(seen(3), 0);
+    observe(slug, 21, &first, Some(H1));
+    assert_eq!(seen(3), ISSUED);
+    let next = records(&[3, 4]);
+    for _ in 0..2 {
+        observe(slug, 21, &next, Some(H1));
+        assert_eq!(seen(3), ISSUED | EXPIRED);
+        assert_eq!(seen(4), ISSUED);
+    }
+    // A stale cached listing cannot expire the standing grant.
+    let rows = HashMap::from([(21, next.clone())]);
+    tick(
+        slug,
+        Path::new("."),
+        Path::new("gh"),
+        &[],
+        &rows,
+        &HashMap::from([(21, H2.into())]),
+        true,
+    );
+    observe(slug, 21, &next, None);
+    observe(slug, 21, &next, Some(H1));
+    assert_eq!(seen(4), ISSUED);
+    observe(slug, 21, &next, Some(H2));
+    assert_eq!(seen(4), ISSUED | EXPIRED);
+}
+
+#[test]
 fn a_transition_is_emitted_once_per_process_and_a_close_once_per_record() {
     let mut m = markers(thread_after_pass(false, false), H2);
     let g = Grant {
@@ -494,11 +611,11 @@ fn a_transition_is_emitted_once_per_process_and_a_close_once_per_record() {
     let cycle = markers(thread_after_pass(true, false), H2)
         .grant_cycle
         .unwrap();
-    let d = |at: usize, route| Due {
+    let d = |grant: u64, route| Due {
         close: true,
         route,
         cycle: Consumed {
-            at,
+            grant,
             ..cycle.clone()
         },
     };

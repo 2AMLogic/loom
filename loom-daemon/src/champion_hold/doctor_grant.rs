@@ -135,6 +135,8 @@ pub struct Reading {
     /// The latest operator grant, when no receipt names its ID:
     /// the one that can admit a Doctor pass while its head is the PR's.
     pub standing: Option<Grant>,
+    /// Earlier operator grants superseded without ever being spent.
+    pub superseded: Vec<Grant>,
     /// The most recently issued grant with a receipt, even if a new grant is pending.
     pub consumed: Option<Consumed>,
 }
@@ -206,7 +208,7 @@ pub fn restored_body(body: &str) -> Option<String> {
     Some(body.replacen(" routing=removed ", " routing=restored ", 1))
 }
 
-fn full_head(head: &str) -> bool {
+pub(crate) fn full_head(head: &str) -> bool {
     head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -242,9 +244,8 @@ pub(crate) fn handback_body(body: &str, grant: u64, head: &str) -> Option<String
 #[must_use]
 pub fn read(records: &[Value], policy: &crate::comment_trust::TrustPolicy) -> Reading {
     let mut latest = None;
-    let mut issued = std::collections::HashMap::new();
-    let mut spent = std::collections::HashSet::new();
-    let mut receipt = None;
+    let mut unspent = std::collections::BTreeMap::new();
+    let mut receipt: Option<Consumed> = None;
     for (at, record) in records.iter().enumerate() {
         let Some(body) = record["body"].as_str() else {
             continue;
@@ -254,63 +255,67 @@ pub fn read(records: &[Value], policy: &crate::comment_trust::TrustPolicy) -> Re
                 continue;
             };
             if policy.is_operator_json(record) {
-                issued.insert(id, at);
-                latest = Some(Grant {
+                latest = Some(id);
+                unspent.insert(
                     id,
-                    head,
-                    scope,
-                    at,
-                    by: record
-                        .pointer("/user/login")
-                        .or_else(|| record.pointer("/author/login"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                });
+                    Grant {
+                        id,
+                        head,
+                        scope,
+                        at,
+                        by: record
+                            .pointer("/user/login")
+                            .or_else(|| record.pointer("/author/login"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    },
+                );
             }
         } else if let Some((head, routing_removed, id)) = parse_consumed(body) {
-            if issued.contains_key(&id)
-                && spent.insert(id)
-                && receipt
-                    .as_ref()
-                    .is_none_or(|(_, _, _, previous, _)| issued[previous] < issued[&id])
-            {
-                receipt = Some((at, head, routing_removed, id, body));
+            // A verified handback is durable even if the operator later deletes
+            // the initial grant. An unfinished reservation alone confers no review.
+            let known = unspent.remove(&id).is_some();
+            let result = result_head(body);
+            let comment = record["id"].as_u64().unwrap_or_default();
+            let handed_back = result.is_some() && full_head(&head) && id > 0 && comment > id;
+            // The grant ID preserves issuance order even when its comment is
+            // gone or the receipt for an older grant was posted late.
+            if (known || handed_back) && receipt.as_ref().is_none_or(|prior| id > prior.grant) {
+                receipt = Some(Consumed {
+                    grant: id,
+                    head,
+                    result: result.map(str::to_owned),
+                    at,
+                    routing_removed,
+                    comment,
+                    body: body.to_owned(),
+                    ..Consumed::default()
+                });
             }
         }
     }
-    let standing = latest.filter(|g| !spent.contains(&g.id));
-    let Some((consumed_at, head, routing_removed, id, body)) = receipt else {
-        return Reading {
-            standing,
-            consumed: None,
-        };
-    };
-    let result = result_head(body).map(str::to_owned);
-    let reviewed = result.as_deref().unwrap_or(&head);
-    let after = crate::comment_trust::records::bodies(&records[consumed_at + 1..]);
-    let blocked_at = super::review_thrash::per_head(&after)
-        .into_iter()
-        .find(|h| crate::verdict_gate::same_sha(&h.findings.head, reviewed))
-        .and_then(|h| h.blocked_at)
-        .map(|i| consumed_at + 1 + i);
-    let cap_at = after
-        .iter()
-        .rposition(|b| b.starts_with(DOCTOR_CYCLE_CAP_MARKER))
-        .map(|i| consumed_at + 1 + i);
+    let standing = latest
+        .filter(|id| receipt.as_ref().is_none_or(|c| *id > c.grant))
+        .and_then(|id| unspent.remove(&id));
+    if let Some(cycle) = &mut receipt {
+        let reviewed = cycle.result.as_deref().unwrap_or(&cycle.head);
+        let start = cycle.at + 1;
+        let after = crate::comment_trust::records::bodies(&records[start..]);
+        cycle.blocked_at = super::review_thrash::per_head(&after)
+            .into_iter()
+            .find(|h| crate::verdict_gate::same_sha(&h.findings.head, reviewed))
+            .and_then(|h| h.blocked_at)
+            .map(|i| start + i);
+        cycle.cap_at = after
+            .iter()
+            .rposition(|b| b.starts_with(DOCTOR_CYCLE_CAP_MARKER))
+            .map(|i| start + i);
+    }
     Reading {
         standing,
-        consumed: Some(Consumed {
-            result,
-            grant: id,
-            head,
-            at: consumed_at,
-            routing_removed,
-            blocked_at,
-            cap_at,
-            comment: records[consumed_at]["id"].as_u64().unwrap_or_default(),
-            body: body.to_owned(),
-        }),
+        superseded: unspent.into_values().collect(),
+        consumed: receipt,
     }
 }
 

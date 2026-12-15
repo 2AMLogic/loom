@@ -301,7 +301,7 @@ if [ "$("$GH_READ" pr view "$PR_NUMBER" --json comments --jq "[.comments[].body]
   ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$REC
 **Champion: Held PR at the Doctor-cycle cap**
 
-<WHY_DOCTOR_CANNOT_FINISH_IT> A human should review it, close it, remove both \`loom:blocked\` and \`loom:operator\` to release the hold, or grant **one scoped Doctor cycle**: comment \`<!-- loom:doctor-cycle-grant head=<sha> -->\` (the PR's current head) followed by the scope, and the daemon admits exactly one Doctor pass at that head (\`label-state-machine.md\` → "The operator's one-cycle Doctor grant"). Removing only \`loom:operator\` clears the inbox item and releases nothing.
+<WHY_DOCTOR_CANNOT_FINISH_IT> A human should review it, close it, remove both \`loom:blocked\` and \`loom:operator\` to release the hold, or grant **one scoped Doctor cycle**: comment \`<!-- loom:doctor-cycle-grant head=<sha> -->\` (the PR's current head) followed by the scope, and the daemon admits exactly one Doctor pass at that head (\`label-state-machine.md\` → \"The operator's one-cycle Doctor grant\"). Removing only \`loom:operator\` clears the inbox item and releases nothing.
 
 ---
 *Automated by Champion role*"

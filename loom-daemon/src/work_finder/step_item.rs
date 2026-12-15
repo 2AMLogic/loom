@@ -396,6 +396,10 @@ pub struct PullMarkers {
     /// admits one Doctor pass. `None` after a failed thread refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cycle_grant: Option<crate::champion_hold::doctor_grant::Grant>,
+    /// Earlier unspent grants displaced by a later operator grant. Only
+    /// the gather's transition telemetry needs these, never the draw.
+    #[serde(skip)]
+    pub superseded_grants: Vec<crate::champion_hold::doctor_grant::Grant>,
     /// Current head is the exact repair submitted by the granted Doctor.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grant_review: bool,
@@ -1520,6 +1524,7 @@ impl PullMarkers {
             orphan_stack_replaced: Some(crate::orphan_replace::replaced_by(bodies).is_some()),
             capped_routed: champion_hold::capped_hold_routed(bodies),
             cycle_grant: None,
+            superseded_grants: Vec::new(),
             grant_cycle: None,
             grant_review: false,
         }
@@ -1549,6 +1554,7 @@ impl PullMarkers {
                     .is_some_and(|updated| self.hold_at.is_none_or(|hold| updated >= hold))
         });
         self.cycle_grant = reading.standing;
+        self.superseded_grants = reading.superseded;
         self.grant_cycle = reading.consumed;
         self
     }

@@ -354,7 +354,8 @@ the operator inbox with `loom:operator`.
 - **After the pass.** Doctor supplies its grant ID to `forge doctor-handback`.
   The command records the verified head as `result=<sha>` on the dispatch's
   receipt before routing it for review. Repeating handback at that head is
-  idempotent. Judge and eligible ratification keys review that head under
+  idempotent. A completed receipt still identifies that head if the operator
+  deletes the original grant. Judge and eligible ratification keys review it under
   their ordinary rules. A later unrelated push cannot use this receipt.
 - **Expiration.** A grant expires unconsumed when the PR's head is no longer
   the granted head (a push, including one unrelated to the pass, or a pass
@@ -363,6 +364,8 @@ the operator inbox with `loom:operator`.
   a PR the cap no longer stops.
 - **Return to the park.** A blocking review of the head the pass produced
   excludes Doctor on that same tick, including when writing the cap record fails.
+  An eligible EE rejection retains the blocked ratification park as Champion
+  moves the PR from approval to changes requested.
   The thrash bound posts its own record for a streak it
   completes, and for any other close the step gather posts the cap record
   (`Parked: the granted Doctor cycle ended in a blocking review`). The

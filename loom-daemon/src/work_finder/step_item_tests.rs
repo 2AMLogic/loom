@@ -1442,6 +1442,15 @@ mod cycle_grant {
                 Verdict::Step(Step::Judge)
             );
             if !hold {
+                thread.retain(|r| r["id"] != 30);
+                let mut deleted = markers(&thread);
+                assert!(deleted.cycle_grant.is_none());
+                deleted.bind_cycle_grant(Some(H2));
+                assert_eq!(
+                    item(&[REVIEW_REQUESTED, "loom:blocked"], deleted, Some(&body)).verdict,
+                    Verdict::Step(Step::Judge),
+                    "a completed handback survives deletion of the operator's grant"
+                );
                 let mut unrelated = markers(&thread);
                 unrelated.bind_cycle_grant(Some(&"3".repeat(40)));
                 assert_eq!(

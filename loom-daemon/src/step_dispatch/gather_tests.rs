@@ -1285,8 +1285,10 @@ mod held_at_head {
     }
 
     fn draw_ratification(labels: &[&str], comments: &[&str]) -> Verdict {
-        let markers =
-            PullMarkers::from_trusted(&review_records(comments), "example-org/tool-repo", 5);
+        let records = review_records(comments);
+        let mut markers = PullMarkers::from_trusted(&records, "example-org/tool-repo", 5)
+            .with_cycle_grant(&records, &crate::comment_trust::TrustPolicy::default());
+        markers.bind_cycle_grant(Some(HEAD));
         let read = HashMap::from([(5, markers.clone())]);
         let rows = vec![row(5, labels, "", true)];
         let pulls = vec![pull_from_row(&rows[0], markers)];
@@ -1430,6 +1432,86 @@ mod held_at_head {
             let comments: Vec<_> = state.comments.iter().map(String::as_str).collect();
             assert_eq!(&classify(&labels, &comments), class, "{scenario}");
             assert_eq!(draw_ratification(&labels, &comments), next, "{scenario}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ee_rejecting_a_granted_handback_parks_the_next_draw() {
+        use crate::champion_hold::doctor_grant::{consumed_body, handback_body, Grant};
+        use crate::champion_hold::ratification::{decide, Action, Keys, Verdict as Ratification};
+        use crate::champion_hold::DOCTOR_CYCLE_CAP_MARKER;
+        use crate::step_dispatch::doctor_grant::due;
+        let original = "a".repeat(40);
+        let grant = Grant {
+            id: 1,
+            at: 0,
+            by: "maintainer".into(),
+            head: original.clone(),
+            scope: "repair".into(),
+        };
+        let issued = format!("<!-- loom:doctor-cycle-grant head={original} -->\nrepair");
+        let receipt = handback_body(&consumed_body(&grant, false), 1, HEAD).unwrap();
+        let records = review_records(&[&issued, &receipt]);
+        let policy = crate::comment_trust::TrustPolicy::default();
+        let rejection = decide(
+            &Ratification::Hold(vec!["spec/spec.md".into()]),
+            &[],
+            HEAD,
+            Keys {
+                pass: false,
+                request_changes: true,
+            },
+        );
+        let action = rejection.after_grant(records.records(), &policy, HEAD);
+        assert_eq!(action, Action::Capped);
+        assert_eq!(rejection.after_grant(records.records(), &policy, &original), Action::Doctor);
+
+        for scenario in ["ee-before-hold", "ee-after-hold"] {
+            let fixture = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../defaults/scripts/tests/test-champion-ratification-hold.sh"
+            );
+            let output = std::process::Command::new("bash")
+                .args([
+                    fixture,
+                    "--dispatch-fixture",
+                    scenario,
+                    &stamp(&[]),
+                    "",
+                    action.as_str(),
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            #[derive(serde::Deserialize)]
+            struct State {
+                labels: Vec<String>,
+                comments: Vec<String>,
+            }
+            let state: State = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(state.labels, ["loom:blocked", "loom:changes-requested"]);
+            let labels: Vec<_> = state.labels.iter().map(String::as_str).collect();
+            let mut comments = vec![issued.as_str(), receipt.as_str()];
+            comments.extend(state.comments.iter().map(String::as_str));
+            let row = row(5, &labels, "", true);
+            assert!(needs_pull_markers(&row, None), "the gather will read the receipt");
+            let close_due = |comments: &[&str]| {
+                let trusted = review_records(comments);
+                let m = PullMarkers::from_trusted(&trusted, "example-org/tool-repo", 5)
+                    .with_cycle_grant(&trusted, &policy);
+                due(std::slice::from_ref(&row), &HashMap::from([(5, m)]), &map(HEAD))
+            };
+            assert!(close_due(&comments)[0].1.close);
+            let parked = Verdict::Pass(PassReason::Blocked);
+            assert_eq!(draw_ratification(&labels, &comments), parked);
+            comments.push(DOCTOR_CYCLE_CAP_MARKER);
+            assert!(close_due(&comments).is_empty());
+            assert_eq!(draw_ratification(&labels, &comments), parked);
+            let fresh =
+                format!("<!-- loom:doctor-cycle-grant head={HEAD} -->\nrepair the EE finding");
+            comments.push(&fresh);
+            assert_eq!(draw_ratification(&labels, &comments), Verdict::Step(Step::Doctor));
         }
     }
 

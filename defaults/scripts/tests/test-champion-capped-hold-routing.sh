@@ -95,6 +95,7 @@ else
     fail "the comment must open with the marker: $BODY"
 fi
 assert_contains "$BODY" 'remove both `loom:blocked` and `loom:operator` to release the hold' "names the release"
+assert_contains "$BODY" '`<!-- loom:doctor-cycle-grant head=<sha> -->`' "names the scoped grant marker"
 FIRST=$(head -n 1 <<<"$OUT")
 if [[ "$FIRST" == "gh pr edit 42 --add-label loom:operator" ]]; then
     pass "the label goes on before the comment (a failed label write leaves no marker)"

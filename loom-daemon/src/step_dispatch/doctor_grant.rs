@@ -27,7 +27,8 @@
 //!
 //! One `doctor_grant.issued` span per grant a daemon first sees at the PR's
 //! head, one `doctor_grant.expired` per grant it first sees unconsumed at
-//! another head, and one `doctor_grant.consumed` per consumption, emitted by
+//! another verified head or superseded by a newer grant, and one
+//! `doctor_grant.consumed` per consumption, emitted by
 //! the dispatcher that consumed. A process-wide ledger keeps a repeated tick
 //! from emitting a transition twice; it resets with the daemon, as the
 //! thrash ledger does.
@@ -75,7 +76,7 @@ const TREATING: &str = "loom:treating";
 #[derive(Default)]
 struct Ledger {
     emitted: HashMap<(String, u32, u64), u8>,
-    closed: HashMap<(String, u32), usize>,
+    closed: HashMap<(String, u32), u64>,
 }
 
 const ISSUED: u8 = 1;
@@ -190,22 +191,26 @@ fn cap_of(markers: &PullMarkers) -> &'static str {
     }
 }
 
-/// Emit the transitions a read of `markers` shows for the first time in
-/// this process: a standing grant at the PR's head is `issued`, at another
-/// head or with no vouched head it is `expired`. `consumed` is the
-/// consuming dispatcher's to emit ([`consume_with`]). Pure but for the
-/// ledger.
+/// Emit each supersession once. Expiration by head movement needs a
+/// verified listing head; a missing head leaves the transition undecided.
 pub fn observe(slug: &str, pr: u32, markers: &PullMarkers, head: Option<&str>) {
-    let Some(grant) = markers.cycle_grant.as_ref() else {
-        return;
+    let report = |grant: &Grant, transition: Transition| {
+        if claim(slug, pr, grant.id, transition.bit()) {
+            emit(slug, pr, grant, cap_of(markers), transition);
+        }
     };
-    let transition = if grant.is_at(head) {
-        Transition::Issued
-    } else {
-        Transition::Expired
-    };
-    if claim(slug, pr, grant.id, transition.bit()) {
-        emit(slug, pr, grant, cap_of(markers), transition);
+    for grant in &markers.superseded_grants {
+        report(grant, Transition::Expired);
+    }
+    if let (Some(grant), Some(head)) =
+        (&markers.cycle_grant, head.filter(|h| doctor_grant::full_head(h)))
+    {
+        let transition = if grant.is_at(Some(head)) {
+            Transition::Issued
+        } else {
+            Transition::Expired
+        };
+        report(grant, transition);
     }
 }
 
@@ -226,6 +231,7 @@ pub(crate) trait ConsumeForge {
     fn live_pull(&mut self, pr: u32) -> Option<LivePull>;
     fn thrash_heads(&self) -> usize;
     fn repo(&self) -> &str;
+    fn routed_since(&mut self, pr: u32, receipt: u64) -> Result<bool, String>;
     fn operator_application(&mut self, pr: u32) -> Option<(String, chrono::DateTime<chrono::Utc>)>;
     fn comment(&mut self, pr: u32, body: &str) -> Result<u64, String>;
     fn remove_label(&mut self, pr: u32, label: &str) -> Result<(), String>;
@@ -365,12 +371,18 @@ fn consume_with(
             format!("PR #{pr}'s live holds do not admit this cycle"),
         ));
     }
-    let restore_routing = routed
-        || pull
-            .markers
-            .grant_cycle
-            .as_ref()
-            .is_some_and(|c| c.routing_removed && c.blocked_at_current(Some(&head)));
+    let pending_routing = pull
+        .markers
+        .grant_cycle
+        .as_ref()
+        .filter(|c| c.routing_removed && c.blocked_at_current(Some(&head)));
+    let restore_routing = if let Some(cycle) = pending_routing.filter(|_| !routed) {
+        !forge
+            .routed_since(pr, cycle.comment)
+            .map_err(|e| StepRefusal::new(REASON_UNVERIFIED, e))?
+    } else {
+        routed
+    };
     // Record first. If the write is ambiguous, no child launches and no label
     // is removed. A second host sees the reservation under the same PR lease.
     let body = format!(
@@ -456,6 +468,10 @@ impl ConsumeForge for GhConsume<'_> {
 
     fn repo(&self) -> &str {
         self.slug
+    }
+
+    fn routed_since(&mut self, pr: u32, receipt: u64) -> Result<bool, String> {
+        routed_since(&self.gh, pr, receipt)
     }
 
     fn thrash_heads(&self) -> usize {
@@ -579,7 +595,7 @@ pub fn due(
             let route = cycle.routing_removed
                 && blocked
                 && r.labels.iter().any(|l| l == CHANGES)
-                && !r.labels.iter().any(|l| l == OPERATOR || l == TREATING);
+                && !has(&r.labels, TREATING);
             if !(close || route) {
                 return None;
             }
@@ -597,6 +613,9 @@ pub fn due(
 
 /// The forge I/O the close pass needs, so tests run without a network.
 pub trait CloseForge {
+    /// Whether the inbox label was applied after this receipt, even if
+    /// someone has since cleared it. A failed read defers reconciliation.
+    fn routed_since(&mut self, pr: u32, receipt: u64) -> Result<bool, String>;
     fn comment(&mut self, pr: u32, body: &str) -> Result<(), String>;
     fn add_label(&mut self, pr: u32, label: &str) -> Result<(), String>;
     /// Replace a comment's body.
@@ -623,20 +642,8 @@ pub fn apply<F: CloseForge>(mut forge: Option<&mut F>, due: &[(u32, Due)]) -> Ve
             }
         }
         if closed && d.route {
-            match f.add_label(*pr, OPERATOR) {
-                Ok(()) => {
-                    if let Some(body) = restored_body(d.cycle.body.as_str()) {
-                        if let Err(e) = f.patch(d.cycle.comment, &body) {
-                            log::warn!(
-                                "doctor_grant: marking the consumption on PR #{pr} restored \
-                                 failed: {e}; the routing label is on"
-                            );
-                        }
-                    }
-                }
-                Err(e) => log::warn!(
-                    "doctor_grant: `{OPERATOR}` could not go back on PR #{pr}: {e}; retrying"
-                ),
+            if let Err(e) = restore_routing(f, *pr, &d.cycle) {
+                log::warn!("doctor_grant: restoring operator routing on PR #{pr}: {e}; retrying");
             }
         }
         if closed && d.close {
@@ -644,6 +651,34 @@ pub fn apply<F: CloseForge>(mut forge: Option<&mut F>, due: &[(u32, Due)]) -> Ve
         }
     }
     posted
+}
+
+/// Label and receipt are separate forge writes. On retry the label's
+/// timeline event survives both a lost PATCH and a human clearing the inbox.
+fn restore_routing(forge: &mut impl CloseForge, pr: u32, cycle: &Consumed) -> Result<(), String> {
+    let body = restored_body(&cycle.body).ok_or("malformed grant receipt")?;
+    if !forge.routed_since(pr, cycle.comment)? {
+        forge.add_label(pr, OPERATOR)?;
+    }
+    forge.patch(cycle.comment, &body)
+}
+
+fn routed_since_receipt(events: &[Value], receipt: u64) -> Option<bool> {
+    let at = events
+        .iter()
+        .position(|e| e["event"] == "commented" && e["id"].as_u64() == Some(receipt))?;
+    Some(
+        events[at + 1..]
+            .iter()
+            .any(|e| e["event"] == "labeled" && e["label"]["name"] == OPERATOR),
+    )
+}
+
+fn routed_since(gh: &Gh, pr: u32, receipt: u64) -> Result<bool, String> {
+    let repo = gh.write_repo.as_ref().map_err(Clone::clone)?;
+    crate::claim_reconciliation::verdict_send_back::issue_timeline(&gh.bin, &gh.root, repo, pr)
+        .and_then(|events| routed_since_receipt(&events, receipt))
+        .ok_or_else(|| format!("could not verify inbox history for receipt {receipt}"))
 }
 
 struct GhClose {
@@ -659,6 +694,10 @@ fn post_failure(e: crate::cli::pr_lease::PostFailure) -> String {
 }
 
 impl CloseForge for GhClose {
+    fn routed_since(&mut self, pr: u32, receipt: u64) -> Result<bool, String> {
+        routed_since(&self.gh, pr, receipt)
+    }
+
     fn comment(&mut self, pr: u32, body: &str) -> Result<(), String> {
         self.gh
             .post_detail(u64::from(pr), body)
@@ -695,7 +734,7 @@ fn unposted(slug: &str, due: Vec<(u32, Due)>, ledger: &mut Ledger) -> Vec<(u32, 
                 && ledger
                     .closed
                     .get(&(slug.to_string(), pr))
-                    .is_some_and(|at| *at >= d.cycle.at)
+                    .is_some_and(|grant| *grant >= d.cycle.grant)
             {
                 d.close = false;
             }
@@ -718,11 +757,14 @@ pub fn tick(
     heads: &HashMap<u32, String>,
     stale_listing: bool,
 ) -> usize {
+    if stale_listing {
+        return 0;
+    }
     for (pr, m) in markers {
         observe(slug, *pr, m, heads.get(pr).map(String::as_str));
     }
     let owed = due(rows, markers, heads);
-    if stale_listing || owed.is_empty() {
+    if owed.is_empty() {
         return 0;
     }
     let owed = {
@@ -757,7 +799,7 @@ pub fn tick(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for pr in &posted {
             if let Some((_, d)) = owed.iter().find(|(p, _)| p == pr) {
-                ledger.closed.insert((slug.to_string(), *pr), d.cycle.at);
+                ledger.closed.insert((slug.to_string(), *pr), d.cycle.grant);
             }
         }
     }

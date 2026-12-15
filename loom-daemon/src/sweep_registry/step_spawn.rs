@@ -214,9 +214,10 @@ impl StepSpawnRequest {
             (Some(grant), Some(sweep)) if self.role == StepRole::Doctor => {
                 crate::step_dispatch::doctor_grant::launch(target, self.item, grant, sweep, launch)
             }
-            (Some(_), _) => {
-                Err(StepRefusal::new("grant_unverified", "a cycle grant requires the Doctor lease"))
-            }
+            (Some(_), _) => Err(StepRefusal::new(
+                crate::step_dispatch::doctor_grant::REASON_UNVERIFIED,
+                "a cycle grant requires the Doctor lease",
+            )),
             (None, _) => launch(),
         }
     }
