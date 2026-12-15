@@ -13634,8 +13634,9 @@ rm_scope_literal_same_command_resolve() {
 # =============================================================================
 # extract_write_targets() — Bash-tool write-idiom target extraction (#4178).
 #
-# Emits one "<cwd>\t<target>" line (TAB-separated, US separator 0x1f — mirrors
-# parse_force_ops' SEP convention) per recognized write idiom found in $1:
+# Emits one line per reachable cwd of a write target, with fields separated
+# by US (0x1f). The first field is 0 for a new target or 1 for an alternative
+# cwd of the same target, followed by the cwd and raw target. Recognizes:
 #   - `>` / `>>` redirection, bare or fd-prefixed (`2>file`), attached
 #     (`>file`) or spaced (`> file`). A dup-to-fd form (`>&1`, `2>&1`) is
 #     recognized and EXCLUDED — it never writes a file.
@@ -13967,6 +13968,35 @@ function write_list_scope(depth, arm,   scope, entry, clause) {
     }
     return scope
 }
+# Track a cwd as a list of path IDs, so joins can keep several literal
+# paths without reserving a delimiter in filenames. UNK absorbs any join.
+function write_cwd(path) {
+    if (!(path in write_path_id)) {
+        write_path_id[path] = ++write_path_count
+        write_path[write_path_count] = path
+    }
+    return write_path_id[path]
+}
+function join_write_cwds(left, right,   ids, seen, count, k, joined, size) {
+    if (left == right) return left
+    if (left == "" || right == "" || left == UNK || right == UNK) return UNK
+    count = split(left " " right, ids, " ")
+    for (k = 1; k <= count; k++) {
+        if (ids[k] in seen) continue
+        # A chain of relative pushes can otherwise grow exponentially.
+        if (++size > 8) return UNK
+        seen[ids[k]] = 1
+        joined = joined (joined == "" ? "" : " ") ids[k]
+    }
+    return joined
+}
+function append_write_cwd(cwds, suffix,   ids, count, k, joined) {
+    if (cwds == UNK) return UNK
+    count = split(cwds, ids, " ")
+    for (k = 1; k <= count; k++)
+        joined = joined (k == 1 ? "" : " ") write_cwd(write_path[ids[k]] "/" suffix)
+    return joined
+}
 function save_write_directory(entry) {
     entry_cwd[entry] = curcwd
     entry_top[entry] = pd_top
@@ -13997,8 +14027,8 @@ function restore_write_options(entry) {
     write_posix = entry_posix[entry]
     write_allexport = entry_allexport[entry]
 }
-function merge_write_directory(entry) {
-    if (curcwd != entry_cwd[entry]) curcwd = UNK
+function merge_write_directory(entry, keep_cwds) {
+    if (curcwd != entry_cwd[entry]) curcwd = keep_cwds ? join_write_cwds(curcwd, entry_cwd[entry]) : UNK
     if (pd_top != entry_top[entry] || pd_poisoned != entry_poisoned[entry]) pd_poisoned = 1
 }
 # Preserve the state on which the child and parent paths agree.
@@ -14353,6 +14383,13 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
         if (verb == "popd") pd_form = popd_form(words, arg, count)
         else pd_form = pushd_form(words, arg, count)
         if (write_bad_stack_redirect && pd_form != "unchanged") pd_form = "other"
+        stack_late_failure = pd_form != "unchanged" && pd_form != "nocd" &&
+            (binding_uncertain || write_scope_opaque(cur_chain) ||
+             scoped_attribute(write_var_key("PWD"), cur_chain, scoped_readonly, 1) ||
+             scoped_attribute(write_var_key("OLDPWD"), cur_chain, scoped_readonly, 1) ||
+             scoped_attribute(write_var_key("PWD"), cur_chain, scoped_transform, 1) ||
+             scoped_attribute(write_var_key("OLDPWD"), cur_chain, scoped_transform, 1))
+        stack_failure_changes_top = pd_form == "swap" || pd_form == "other"
         return verb
     }
     if (verb == "eval" || verb == "source" || verb == ".") {
@@ -14434,10 +14471,10 @@ function join_stack_paths(left, right) {
     if (!left || left == right) return right
     if (!right) return left
     restore_write_directory(left)
-    merge_write_directory(right)
+    merge_write_directory(right, 1)
     return save_write_directory("join" ++stack_joins)
 }
-function stack_list_boundary(k, scope, op, prev,   logical, direct, active, exits, after, success, failure, run) {
+function stack_list_boundary(k, scope, op, prev,   logical, direct, active, exits, after, success, failure, failed, run) {
     if (op == "|") return
     logical = op == "||" || op == "&&"
     direct = k == stack_end && stack_scope == scope && prev != "|"
@@ -14450,8 +14487,17 @@ function stack_list_boundary(k, scope, op, prev,   logical, direct, active, exit
         after = save_write_directory("after" k)
         success = failure = after
         if (direct) {
-            if (stack_inverted) success = stack_entry
-            else failure = stack_entry
+            failed = stack_entry
+            # Bash can change cwd before updating PWD and OLDPWD. If the
+            # update can fail, retain the moved cwd as well as the entry cwd.
+            if (stack_late_failure) {
+                restore_write_directory(stack_entry)
+                curcwd = join_write_cwds(entry_cwd[after], curcwd)
+                if (stack_failure_changes_top) pd_poisoned = 1
+                failed = save_write_directory("failed" k)
+            }
+            if (stack_inverted) success = failed
+            else failure = failed
         }
         if (stack_terminated[scope] || exits) success = failure = ""
         if (stack_skip_op[scope] == "||") success = join_stack_paths(success, stack_skipped[scope])
@@ -14549,9 +14595,8 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
     if (op ~ /^(;|&|\n)$/) list_start[scope] = k + 1
     previous_op[scope] = op
 }
-# emit_redirs(cwd) -- print one write target per REAL output redirection of
-# the segment tokenised in the globals toks[] / mtoks[] / m, resolved against
-# `cwd`. Shared by the ordinary scan and by the cd/pushd arm: bash opens a
+# emit_redirs(cwd) -- print the write targets of REAL output redirections
+# from toks[] / mtoks[] / m in each reachable cwd. Bash opens a
 # command own redirections in the directory it STARTS in, so `cd d > f` writes
 # `f` in the incoming cwd, before the cd takes effect (repo#600 review).
 #
@@ -14591,6 +14636,15 @@ function rw_target(j, rw,   op) {
     sub(/^[0-9]*<>/, "", op)
     return op
 }
+function emit_write_target(cwds, raw,   ids, count, k, target) {
+    target = resolve_var_q(raw)
+    if (cwds == UNK || cwds == "") {
+        print 0 SEP cwds SEP target
+        return
+    }
+    count = split(cwds, ids, " ")
+    for (k = 1; k <= count; k++) print (k > 1) SEP write_path[ids[k]] SEP target
+}
 # The operator prefix (#16826) is an optional fd number OR the `&` of the
 # combined stdout+stderr redirect (`&>`, `&>>`) -- never both: bash has no fd
 # form of `&>`. #16203 stopped qsplit() from reading that `&` as the
@@ -14613,14 +14667,14 @@ function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
         rw = rw_redir(mt)
         if (rw) {
             op = rw_target(j, rw)
-            if (op != "") print cwd SEP resolve_var_q(op)
+            if (op != "") emit_write_target(cwd, op)
             continue
         }
         if (mt ~ /^([0-9]*|&)>>?$/) {
             # Bare operator token. Dup-to-fd (`> &1`) is recognized by
             # the NEXT token starting with `&` and excluded.
             if (j + 1 <= m && toks[j+1] != "" && mtoks[j+1] !~ /^&/) {
-                print cwd SEP resolve_var_q(toks[j+1])
+                emit_write_target(cwd, toks[j+1])
             }
             continue
         }
@@ -14633,7 +14687,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
                 op = toks[k]
                 closed = (op ~ /\)$/)
                 sub(/\)+$/, "", op)
-                if (op != "" && op !~ /^-/) print cwd SEP resolve_var_q(op)
+                if (op != "" && op !~ /^-/) emit_write_target(cwd, op)
                 if (closed) break
             }
             continue
@@ -14643,7 +14697,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
             # process substitution, not an attached target (#13814).
             op = toks[j]
             sub(/^([0-9]*|&)>>?/, "", op)
-            if (op != "") print cwd SEP resolve_var_q(op)
+            if (op != "") emit_write_target(cwd, op)
         }
     }
 }
@@ -15099,6 +15153,10 @@ function defer_declaration_assignments(words, first, count, last,   verb, arg, f
                 # The expanded operand may itself be NAME=value.
                 deferred_word[++deferred_count] = key "=" AMBIG
             }
+        }
+        if (dynamic_operand && ro) {
+            pending_ro[write_var_key("PWD")] = 1
+            pending_ro[write_var_key("OLDPWD")] = 1
         }
         for (name in assigned) {
             key = write_var_key(name)
@@ -15619,7 +15677,7 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
                 if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
                 continue
             }
-            print curcwd SEP resolve_var_q(toks[j])
+            emit_write_target(curcwd, toks[j])
         }
     } else if (verb == "sed") {
         has_i = 0
@@ -15713,7 +15771,7 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
         # suffix token (sed_skip == 2 -> 1) is left to skip.
         if (have_script) sed_skip = (sed_skip == 2) ? 1 : 0
         if (has_i && nf > sed_skip) {
-            for (j = sed_skip + 1; j <= nf; j++) print curcwd SEP resolve_var_q(nfargs[j])
+            for (j = sed_skip + 1; j <= nf; j++) emit_write_target(curcwd, nfargs[j])
         }
     } else if (verb == "cp" || verb == "mv") {
         nf = 0
@@ -15790,7 +15848,7 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
             nf++
             nfargs[nf] = toks[j]
         }
-        if (nf >= 2) print curcwd SEP resolve_var_q(nfargs[nf])
+        if (nf >= 2) emit_write_target(curcwd, nfargs[nf])
     } else if (verb == "mkdir") {
         # `mkdir` (with or without `-p`, and other common flags such
         # as `-m`) is a write idiom -- it creates a directory -- but
@@ -15836,7 +15894,7 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
                 }
                 continue
             }
-            print curcwd SEP resolve_var_q(toks[j])
+            emit_write_target(curcwd, toks[j])
         }
     } else return 0
     return 1
@@ -15890,22 +15948,32 @@ function popd_form(words, arg, count,   value, nocd, endopts) {
     }
     return nocd ? "nocd" : "cd"
 }
-# Resolve one scalar reference. Only substitute bytes that retain their
-# literal meaning in the shell word reader. A compound path or a value
-# subject to field splitting needs the reference inside double quotes.
-# the prefix up to the dollar sign must accept a closing double quote.
-function pushd_scalar(word,   ref, prefix, suffix, value, field) {
+# Resolve a single scalar reference only when it contributes one field.
+# The remaining word must still pass the static reader after substitution.
+function pushd_scalar(word,   ref, prefix, suffix, value, field, bare, ifs, k) {
     if (!match(word, /\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) return ""
     prefix = substr(word, 1, RSTART - 1)
     ref = substr(word, RSTART, RLENGTH)
     suffix = substr(word, RSTART + RLENGTH)
-    value = resolve_var(ref)
-    if (value == ref || value ~ /[$\140\\\047"[:cntrl:]]/) return ""
-    if (word != ref || value ~ /[][[:space:]*?]/) {
-        # A trailing escape can quote the probe or the reference itself.
-        if (substr(prefix, length(prefix), 1) == "\\") return ""
+    if (substr(prefix, length(prefix), 1) == "\\") return ""
+    cmdword_static(prefix)
+    bare = !CMDW_UNKNOWN
+    if (!bare) {
         cmdword_static(prefix DQ)
         if (CMDW_UNKNOWN) return ""
+    }
+    value = resolve_var(ref)
+    # A nested interpreter may receive a different environment.
+    if (value == ref && !_ov_depth && ref ~ /^\$HOME$|^\$\{HOME\}$/ && home ~ /^\// &&
+        !write_scope_opaque(cur_chain) && !scoped_binding_key(write_var_key("HOME"), cur_chain, 0))
+        value = home
+    if (value == ref || value ~ /[$\140\\\047"[:cntrl:]]/) return ""
+    if (bare) {
+        if (value ~ /[][[:space:]*?]/ || scoped_attribute(write_var_key("IFS"), cur_chain, scoped_transform, 1)) return ""
+        ifs = write_value(write_var_key("IFS"), cur_chain, " \t\n")
+        if (ifs == AMBIG) return ""
+        for (k = 1; k <= length(ifs); k++)
+            if (index(value, substr(ifs, k, 1))) return ""
     }
     pd_arg = prefix value suffix
     field = cmdword_static(pd_arg)
@@ -16070,7 +16138,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
 }
     BEGIN {
         SEP = sprintf("%c", 31)
-        curcwd = startcwd
+        curcwd = startcwd == "" ? "" : write_cwd(startcwd)
         cur_chain = ","                             # #16923 top-level scope
         split("BASH_ENV BASHOPTS SHELLOPTS POSIXLY_CORRECT", startup_names, " ")
         for (k in startup_names) {
@@ -16603,9 +16671,9 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                     if (cdclass ~ /^\// || \
                         cdclass ~ /^\$\{[A-Za-z_][A-Za-z0-9_]*\}(\/.*)?$/ || \
                         cdclass ~ /^\$[A-Za-z_][A-Za-z0-9_]*(\/.*)?$/) {
-                        curcwd = cdarg
+                        curcwd = write_cwd(cdarg)
                     } else if (curcwd != "" && curcwd != UNK) {
-                        curcwd = curcwd "/" cdarg
+                        curcwd = append_write_cwd(curcwd, cdarg)
                     }
                 }
                 continue
@@ -17879,10 +17947,14 @@ if worktree_isolation_guard_enabled && \
         return 1
     }
 
-    # Split from `| head -20` (#16331), same reason as RM_TARGETS above.
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?" WRITE_TARGETS
-    WRITE_TARGETS=$(printf '%s\n' "$WRITE_TARGETS" | head -20)
-    while IFS=$'\037' read -r _wcwd _wtarget; do
+    _write_target_count=0
+    while IFS=$'\037' read -r _write_alt _wcwd _wtarget; do
+        # Count each target once, even if several reachable directories emit it.
+        if [[ "$_write_alt" == 0 ]]; then
+            ((_write_target_count += 1))
+            [[ "$_write_target_count" -le 20 ]] || break
+        fi
         [[ -z "$_wtarget" ]] && continue
 
         # mask_heredoc_bodies_selective() (repo#331 mechanism) stands in for

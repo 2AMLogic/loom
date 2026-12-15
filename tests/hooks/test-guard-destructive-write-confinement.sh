@@ -6143,17 +6143,17 @@ BODY
 )\"
 echo sample > \"\$REPORT\"" "$WT_LINKED_DIR"
 
-# #16962 review follow-ups: a failed push or pop leaves the incoming directory
-# to the || branch; a literal scalar names the pushed directory; a no-argument
-# swap exchanges two known directories.
+# #16962 review follow-ups: a failure before the directory changes leaves
+# the incoming directory for the || branch.
 assert_allow "write-confinement (#16962): wrapped pushd to main || write fallback writes in the incoming worktree" \
     "command pushd \"$WT_REPO_LINKED\" >/dev/null || echo hi > fallback" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): wrapped popd with failing redirect || write fallback writes in the pushed dir" \
     "pushd src >/dev/null; command popd <missing || echo hi > fallback" "$WT_LINKED_DIR"
 assert_deny "write-confinement (#16962): pushd main && write f still writes in main" \
     "command pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > f" "$WT_LINKED_DIR"
-assert_deny "write-confinement (#16962): fallback then later write is uncertain (pushd main || true; write f)" \
-    "command pushd \"$WT_REPO_LINKED\" >/dev/null || true; echo hi > f" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16962): a write after a fallback must also be safe after a successful push" \
+    "command pushd \"$WT_REPO_LINKED\" >/dev/null || true; echo hi > f" \
+    "write to '$_main16962/f' resolves to the main repository checkout" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16962): literal scalar operand of pushd keeps the tracked directory" \
     'dir=src; pushd "$dir" >/dev/null && mkdir -p artifacts' "$WT_LINKED_DIR"
 assert_deny "write-confinement (#16962): unproven scalar operand of pushd denies relative write" \
@@ -6180,8 +6180,9 @@ assert_allow "a direct exit leaves only the successful push at the separator" \
     "pushd \"$WT_LINKED_DIR/src\" || exit 1; mkdir -p artifacts" "$WT_REPO_LINKED"
 assert_allow "a failing branch can log before exiting a brace group" \
     "pushd \"$WT_LINKED_DIR/src\" || { echo fallback; exit 1; }; mkdir -p artifacts" "$WT_REPO_LINKED"
-assert_deny "a returning brace handler rejoins the successful push" \
-    "pushd \"$WT_LINKED_DIR/src\" || { echo fallback; :; }; mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_deny_reason_matches "a returning brace handler rejoins the successful push" \
+    "pushd \"$WT_LINKED_DIR/src\" || { echo fallback; :; }; mkdir -p artifacts" \
+    "$_artifacts16962" "$WT_REPO_LINKED"
 assert_deny "an exit in a subshell leaves its parent running" \
     "pushd \"$WT_LINKED_DIR/src\" || (exit 1); mkdir -p artifacts" "$WT_REPO_LINKED"
 assert_deny "a conditional exit leaves a continuing fallback path" \
@@ -6191,18 +6192,47 @@ assert_allow "an OR chain keeps the incoming directory through both fallback com
 assert_deny "a function named exit can return to the caller" \
     "exit() { :; }; pushd \"$WT_LINKED_DIR/src\" || exit 1; mkdir -p artifacts" "$WT_REPO_LINKED"
 
-mkdir -p "$WT_LINKED_DIR/src/build" "$WT_LINKED_DIR/src/test data"
+for _attribute16962 in PWD OLDPWD; do
+    assert_deny_reason_matches "a push can change directories before updating readonly $_attribute16962 fails" \
+        "readonly $_attribute16962; pushd defaults || mkdir -p artifacts" \
+        "write to '$_main16962/defaults/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+done
+assert_deny_reason_matches "an expanded declaration can export and mark the directory variable readonly" \
+    "PWD=\"$WT_REPO_LINKED\"; name=PWD; declare -rx \"\$name\"; pushd defaults || mkdir -p artifacts" \
+    "write to '$_main16962/defaults/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_allow "an OR fallback can leave two permitted worktree directories" \
+    'pushd src || echo using-root; mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "a missing destination leaves a permitted fallback directory" \
+    'pushd missing || echo using-root; mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "an equivalent directory spelling still permits a local write" \
+    'pushd . || echo using-root; mkdir -p artifacts' "$WT_LINKED_DIR"
+mkdir -p "$WT_LINKED_DIR/build" "$WT_LINKED_DIR/src/build" "$WT_LINKED_DIR/src/test data"
+assert_allow "a relative cd extends both directory alternatives" \
+    'pushd src || true; cd build && printf done > artifacts' "$WT_LINKED_DIR"
+
 assert_allow "a quoted scalar with a suffix names one directory" \
     'dir=src; pushd "$dir/build" && mkdir -p artifacts' "$WT_LINKED_DIR"
 assert_allow "a quoted scalar with a prefix names one directory" \
     'dir=src; pushd "./${dir}" && mkdir -p artifacts' "$WT_LINKED_DIR"
 assert_allow "a quoted directory value may contain spaces" \
     'dir="src/test data"; pushd "$dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "a braced scalar with an unquoted suffix still supplies one field" \
+    'dir=src; pushd ${dir}/build && mkdir -p artifacts' "$WT_LINKED_DIR"
+HOME="$WT_LINKED_DIR" assert_allow "an unquoted absolute HOME supplies one field" \
+    'pushd $HOME/src && mkdir -p artifacts' "$WT_REPO_LINKED"
+HOME="$WT_LINKED_DIR" assert_deny_reason_matches "a child shell can remove the inherited HOME" \
+    "env -u HOME bash <<'BODY'
+pushd \$HOME/src && mkdir -p artifacts
+BODY" 'repo#600' "$WT_LINKED_DIR"
 assert_deny_reason_matches "a literal suffix after a quoted scalar reaches the selected subdirectory" \
     'dir=defaults; pushd "$dir"/hooks && mkdir -p artifacts' \
     "write to '$_main16962/defaults/hooks/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
 assert_deny "an unquoted directory value containing spaces cannot prove one field" \
     'dir="src/test data"; pushd $dir && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny "a custom field separator can split an unquoted directory value" \
+    'IFS=:; dir=src:build; pushd ${dir}/output && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny "a directory glob can expand to multiple operands" \
+    'dir="src/*"; pushd $dir && mkdir -p artifacts' "$WT_LINKED_DIR"
 
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
