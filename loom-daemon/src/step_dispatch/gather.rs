@@ -1515,6 +1515,7 @@ pub fn list(
     let mode = resolve_merge_mode(root).map(|m| m.mode);
     let queue_mode = matches!(mode, Ok(MergeMode::Queue));
     let queue_unknown = read_queue_membership(mode, &gh_bin, &slug, &mut pulls);
+    let github_issue_urls = crate::verdict_gate::github_issue_urls(root);
     let linked_by_pr: Vec<u32> = pulls
         .iter()
         .flat_map(|p| {
@@ -1524,6 +1525,7 @@ pub fn list(
                 p.head_ref.as_deref(),
                 p.same_repo,
                 p.author_untrusted,
+                github_issue_urls,
             )
             .into_keys()
         })
@@ -1570,6 +1572,7 @@ pub fn list(
         &facts,
         RepoInput {
             slug: slug.clone(),
+            github_issue_urls,
             main_red,
         },
         HostInput {

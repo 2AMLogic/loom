@@ -21,17 +21,17 @@
 //! (#9548: drop a FORK PR whose author is known and untrusted) and either
 //!
 //! - its body declares a local issue link (`Closes/Fixes/Resolves #N`, `Part
-//!   of #N`, `Contributes to #N`). The same-repository `OWNER/REPO#N`
-//!   form counts and Markdown code examples are skipped; or
+//!   of #N`, `Contributes to #N`). Same-repository `OWNER/REPO#N` counts, as do
+//!   full issue URLs on GitHub.com. Markdown code examples are skipped; or
 //! - its head is the Builder branch `feature/issue-N` in this same repo. This
 //!   is a deliberate widening over the closes-graph/timeline union: a Builder
 //!   PR whose body lost its `Closes #N` still holds the guard.
 //!
 //! # Coverage the listing does not have
 //!
-//! The closes-graph also sees Development-sidebar manual links, URL-form
-//! closing references and cross-repo closing PRs. Those links require data
-//! beyond this listing's local PR body declarations.
+//! The closes-graph also sees Development-sidebar manual links and cross-repo
+//! closing PRs. Those links require data beyond this listing's local PR body
+//! declarations.
 //!
 //! # Failure
 //!
@@ -59,6 +59,7 @@ use std::time::{Duration, Instant};
 use crate::claim_reconciliation::open_pr_listing::MAX_PAGES;
 use crate::comment_trust::TrustPolicy;
 use crate::forge_pull_listing::{list_open_pulls_cached_within, RestPull};
+use crate::verdict_gate::{declared_links, github_issue_urls};
 
 use super::gh::{LinkageKind, OpenPrProbe};
 use super::naming::branch_name;
@@ -88,7 +89,8 @@ pub(crate) fn probe(
 ) -> Option<OpenPrProbe> {
     let rows = read_rows(caller, gh_bin, root, owner_repo, timeout)?;
     let policy = TrustPolicy::for_root(root);
-    match classify_open_linked_pr_rows(&rows, issue, owner_repo, &policy) {
+    let github_urls = github_issue_urls(root);
+    match classify_open_linked_pr_rows(&rows, issue, owner_repo, &policy, github_urls) {
         OpenPrProbe::ProbeFailed => None,
         verdict => Some(verdict),
     }
@@ -139,7 +141,7 @@ pub(crate) fn probe_many(
     };
     let policy = TrustPolicy::for_root(root);
     let mut by_issue = HashMap::<u32, u32>::new();
-    for (issue, pr) in open_pr_links(&rows, owner_repo, &policy) {
+    for (issue, pr) in open_pr_links(&rows, owner_repo, &policy, github_issue_urls(root)) {
         by_issue
             .entry(issue)
             .and_modify(|old| *old = (*old).min(pr))
@@ -276,8 +278,9 @@ pub(crate) fn classify_open_linked_pr_rows(
     issue: u32,
     owner_repo: &str,
     policy: &TrustPolicy,
+    github_issue_urls: bool,
 ) -> OpenPrProbe {
-    open_pr_links(rows, owner_repo, policy)
+    open_pr_links(rows, owner_repo, policy, github_issue_urls)
         .filter_map(|(number, pr)| (number == issue).then_some(pr))
         .min()
         .map_or(OpenPrProbe::NoneOpen, OpenPrProbe::Open)
@@ -287,10 +290,11 @@ fn open_pr_links<'a>(
     rows: &'a [RestPull],
     owner_repo: &'a str,
     policy: &'a TrustPolicy,
+    github_issue_urls: bool,
 ) -> impl Iterator<Item = (u32, u32)> + 'a {
     rows.iter()
         .filter(|row| row.state.eq_ignore_ascii_case("open"))
-        .flat_map(|row| {
+        .flat_map(move |row| {
             let (same_repo, untrusted) = link_facts(row, owner_repo, policy);
             linked_issues(
                 owner_repo,
@@ -298,6 +302,7 @@ fn open_pr_links<'a>(
                 row.head_ref.as_deref(),
                 same_repo,
                 untrusted,
+                github_issue_urls,
             )
             .into_keys()
             .map(|issue| (issue, row.number))
@@ -315,12 +320,13 @@ pub(crate) fn linked_issues(
     head_ref: Option<&str>,
     same_repo: bool,
     known_untrusted: bool,
+    github_issue_urls: bool,
 ) -> BTreeMap<u32, LinkageKind> {
     let mut linked = BTreeMap::<u32, LinkageKind>::new();
     if !same_repo && known_untrusted {
         return linked;
     }
-    for (target, kind) in crate::verdict_gate::declared_links(body.unwrap_or_default()) {
+    for (target, kind) in declared_links(body.unwrap_or_default(), github_issue_urls) {
         let target = target.in_pr_repo(owner_repo);
         let Ok(number) = u32::try_from(target.number) else {
             continue;

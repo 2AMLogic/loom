@@ -583,8 +583,8 @@ fn body_sha_matches(expected: &str, body: &str) -> bool {
 }
 
 /// An issue a PR body links or a `--issue-body-sha` key names. `repo` is
-/// `None` for a bare `#N` — the PR's own repository — and `Some` for an
-/// `OWNER/REPO#N` in another one (#16539). Identity is the repository,
+/// `None` for a bare `#N` — the PR's own repository — and `Some` for a
+/// qualified reference or an issue URL that names its repository. Identity is the repository,
 /// case-insensitive as GitHub is, plus the number.
 #[derive(Debug, Clone)]
 pub struct IssueRef {
@@ -672,17 +672,25 @@ pub fn parse_issue_body_sha(arg: &str) -> Result<(IssueRef, String), String> {
     Ok((IssueRef { repo, number }, hash.trim().to_string()))
 }
 
-/// The issues a PR body closes or contributes to (`Closes #N`, `Fixes: #N`,
+/// The issues a GitHub PR body closes or contributes to (`Closes #N`, `Fixes: #N`,
 /// `Resolves #N` and their inflections, plus `Part of #N` and
 /// `Contributes to #N`, #12714), each `#N` in the PR's own repository or
-/// `OWNER/REPO#N` in another one (#16539), ascending and deduplicated by
-/// repository (case-insensitive) and number.
+/// `OWNER/REPO#N` or a full GitHub issue URL carrying a repository (#16539),
+/// ascending and deduplicated by repository (case-insensitive) and number.
 #[must_use]
 pub fn closing_issues(pr_body: &str) -> Vec<IssueRef> {
-    declared_links(pr_body)
+    declared_links(pr_body, true)
         .into_iter()
         .map(|(r, _)| r)
         .collect()
+}
+
+/// A `github.com` URL can declare a link when the PR's forge is GitHub.com.
+/// Repository slugs alone do not distinguish GitHub from other forge hosts.
+pub(crate) fn github_issue_urls(root: &std::path::Path) -> bool {
+    !crate::gitea_read::on_gitea(root)
+        && crate::forge_etag_store::host_scope(&Default::default())
+            .eq_ignore_ascii_case("github.com")
 }
 
 /// [`closing_issues`] with the declaring family: a closing keyword is
@@ -690,7 +698,7 @@ pub fn closing_issues(pr_body: &str) -> Vec<IssueRef> {
 /// [`LinkageKind::PartOf`]. Emphasized keywords count and Markdown code is
 /// skipped. Targets are sorted, with the first spelling of each kept.
 #[must_use]
-pub fn declared_links(pr_body: &str) -> Vec<(IssueRef, LinkageKind)> {
+pub fn declared_links(pr_body: &str, github_issue_urls: bool) -> Vec<(IssueRef, LinkageKind)> {
     // Underscores can start Markdown emphasis, so a word boundary is too
     // strict. The captured declaration excludes the preceding delimiter.
     #[allow(clippy::expect_used)] // A broken static pattern must not erase every link.
@@ -698,7 +706,8 @@ pub fn declared_links(pr_body: &str) -> Vec<(IssueRef, LinkageKind)> {
         regex::Regex::new(concat!(
             r"(?i)(?:^|[^\pL\pN])(?P<declaration>",
             r"(?:(?P<closing>close[sd]?|fix(?:e[sd])?|resolve[sd]?)|part\s+of|contributes?\s+to)",
-            r"(?:[*_:\s]*#|[*_:\s]*?\s+(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#)",
+            r"(?:[*_:\s]*#|[*_:\s]*?\s+(?:(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#",
+            r"|https://github\.com/(?P<url_repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/))",
             r"(?P<number>[1-9][0-9]*))",
         ))
         .expect("valid issue declaration pattern")
@@ -727,7 +736,19 @@ pub fn declared_links(pr_body: &str) -> Vec<(IssueRef, LinkageKind)> {
             {
                 return None;
             }
-            let repo = c.name("repo").map(|m| m.as_str());
+            let url_repo = c.name("url_repo");
+            if url_repo.is_some() {
+                // A URL must end at the issue number, optionally followed by prose punctuation.
+                let after = pr_body[declaration.end()..].trim_start_matches([
+                    '.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '*', '_',
+                ]);
+                if !github_issue_urls
+                    || !(after.is_empty() || after.starts_with(char::is_whitespace))
+                {
+                    return None;
+                }
+            }
+            let repo = url_repo.or_else(|| c.name("repo")).map(|m| m.as_str());
             if repo.is_some_and(|slug| !crate::forge_slug::valid_slug(slug)) {
                 return None;
             }
@@ -769,9 +790,10 @@ pub fn linked_targets(
     pr_body: &str,
     hashes: &[(IssueRef, String)],
     pr_repo: &str,
+    github_issue_urls: bool,
 ) -> Vec<(IssueRef, Option<String>)> {
     let mut targets: std::collections::BTreeMap<IssueRef, Option<String>> = Default::default();
-    for r in closing_issues(pr_body) {
+    for (r, _) in declared_links(pr_body, github_issue_urls) {
         targets.entry(r.in_pr_repo(pr_repo)).or_insert(None);
     }
     for (r, hash) in hashes {

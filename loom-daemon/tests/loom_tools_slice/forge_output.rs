@@ -296,6 +296,19 @@ esac"#,
         ("**Closes:** ACME/Widgets#42", "loom:operator", operator),
         ("Part of #42, closes ACME/Widgets#42", "loom:operator", operator),
         ("Closes other/repo#42", "loom:frozen", judge),
+        ("Closes https://github.com/acme/widgets/issues/42", "loom:operator", operator),
+        ("**Closes:** https://github.com/ACME/Widgets/issues/42.", "loom:frozen", frozen),
+        ("Closes https://github.com/other/repo/issues/42", "loom:frozen", judge),
+        (
+            "Example: `Closes https://github.com/acme/widgets/issues/42`",
+            "loom:operator",
+            judge,
+        ),
+        (
+            "Example:\n\n```\nCloses https://github.com/acme/widgets/issues/42\n```\n",
+            "loom:frozen",
+            judge,
+        ),
         ("Example: `Closes #42`", "loom:operator", judge),
         ("Example:\n\n```\nCloses #42\n```\n", "loom:frozen", judge),
         ("Part of acme/widgets#42", "loom:operator", judge),
@@ -318,6 +331,7 @@ esac"#,
             )],
             repo: RepoInput {
                 slug: REPO.into(),
+                github_issue_urls: true,
                 ..RepoInput::default()
             },
             ..Inputs::default()

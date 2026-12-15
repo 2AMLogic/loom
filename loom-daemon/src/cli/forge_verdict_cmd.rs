@@ -160,7 +160,7 @@ fn read_linked_issues(
         crate::comment_trust::records::fetch_issue_object(repo, &pr.to_string(), root, false)?;
     let body = pr_obj.get("body").and_then(Value::as_str).unwrap_or("");
     Some(
-        gate::linked_targets(body, hashes, repo)
+        gate::linked_targets(body, hashes, repo, gate::github_issue_urls(root))
             .into_iter()
             .map(|(gate::IssueRef { repo: name, number }, expected_body_sha)| {
                 // Each read goes to the issue's own repository: the PR's for
@@ -471,8 +471,14 @@ fn protected_review_linked_labels(
         .ok_or_else(|| format!("PR #{pr}'s issue links could not be read"))?;
     let policy = crate::comment_trust::TrustPolicy::for_root(root);
     let (same_repo, untrusted) = link_facts(&pull, repo, &policy);
-    let links =
-        linked_issues(repo, pull.body.as_deref(), pull.head_ref.as_deref(), same_repo, untrusted);
+    let links = linked_issues(
+        repo,
+        pull.body.as_deref(),
+        pull.head_ref.as_deref(),
+        same_repo,
+        untrusted,
+        gate::github_issue_urls(root),
+    );
     let mut issues = Vec::new();
     for &number in links.keys() {
         let unread = || format!("linked issue #{number}'s state or labels could not be read");

@@ -1004,8 +1004,8 @@ fn qualified_links_name_another_repository() {
             foreign("org/b", 3)
         ]
     );
-    // A mention outside the recognized vocabulary is not a link, qualified or not;
-    // neither is a URL or a second target the keyword does not reach.
+    // A mention without a recognized keyword is not a link. The keyword
+    // reaches only its own target.
     assert!(closing_issues("Tracked as org/repo#12").is_empty());
     assert!(closing_issues("See https://github.com/org/repo/issues/12").is_empty());
     assert_eq!(closing_issues("Closes org/repo#12, org/repo#13"), vec![foreign("org/repo", 12)]);
@@ -1014,6 +1014,33 @@ fn qualified_links_name_another_repository() {
     assert_eq!(closing_issues("Closes #12"), vec![local(12)]);
     assert!(closing_issues("Closes /repo#12").is_empty());
     assert!(closing_issues("Closes org/#12").is_empty());
+}
+
+#[test]
+fn full_issue_urls_keep_linkage_kind_and_require_a_github_context() {
+    let body =
+        "Part of Acme/Widgets#42\n**Closes:** https://github.com/acme/widgets/issues/42.\n\n\
+                Part of https://github.com/acme/widgets/issues/43";
+    let issue = |number| IssueRef {
+        repo: Some("Acme/Widgets".to_string()),
+        number,
+    };
+    assert_eq!(
+        declared_links(body, true),
+        vec![
+            (issue(42), LinkageKind::Closes),
+            (issue(43), LinkageKind::PartOf)
+        ]
+    );
+    assert_eq!(declared_links(body, false), vec![(issue(42), LinkageKind::PartOf)]);
+    for body in [
+        "Closes https://forge.example/acme/widgets/issues/42",
+        "Closes https://github.com/acme/widgets/pull/42",
+        "Closes https://github.com/acme/widgets/issues/42/edit",
+        "Closes https://github.com/acme/widgets/issues/42.json",
+    ] {
+        assert!(closing_issues(body).is_empty(), "{body:?}");
+    }
 }
 
 #[test]
@@ -1122,25 +1149,22 @@ fn linked_targets_merge_links_and_hash_keys_by_repository_and_number() {
     };
     let sha = |arg: &str| parse_issue_body_sha(arg).unwrap();
     let pr_repo = "owner/repo";
+    let targets = |body, hashes: &[_]| linked_targets(body, hashes, pr_repo, true);
 
     // The live shape: a foreign-only link, no hash — still a target.
     let body = "Tracked as 2AMLogic/loom#16495\n\nPart of 2AMLogic/loom#16495";
-    assert_eq!(
-        linked_targets(body, &[], pr_repo),
-        vec![(foreign("2AMLogic/loom", 16495), None)]
-    );
+    assert_eq!(targets(body, &[]), vec![(foreign("2AMLogic/loom", 16495), None)]);
     // The same with the qualified hash the Judge read: one snapshot, hash attached.
     let hashes = [sha("2AMLogic/loom#16495=abc")];
     assert_eq!(
-        linked_targets(body, &hashes, pr_repo),
+        targets(body, &hashes),
         vec![(foreign("2AMLogic/loom", 16495), Some("abc".to_string()))]
     );
     // Local and foreign issue 42 are two independent targets; a bare hash key
     // resolves to the local one.
     let hashes = [sha("42=local-hash")];
-    let targets = linked_targets("Part of #42\nPart of org/upstream#42", &hashes, pr_repo);
     assert_eq!(
-        targets,
+        targets("Part of #42\nPart of org/upstream#42", &hashes),
         vec![
             (local(42), Some("local-hash".to_string())),
             (foreign("org/upstream", 42), None)
@@ -1148,38 +1172,28 @@ fn linked_targets_merge_links_and_hash_keys_by_repository_and_number() {
     );
     // A hash-only reference still names a target, with nothing else linked.
     assert_eq!(
-        linked_targets("no links here", &[sha("org/upstream#42=abc")], pr_repo),
+        targets("no links here", &[sha("org/upstream#42=abc")]),
         vec![(foreign("org/upstream", 42), Some("abc".to_string()))]
     );
-    assert_eq!(
-        linked_targets("", &[sha("42=abc")], pr_repo),
-        vec![(local(42), Some("abc".to_string()))]
-    );
+    assert_eq!(targets("", &[sha("42=abc")]), vec![(local(42), Some("abc".to_string()))]);
     // The same target in a link and a flag — bare or self-qualified, any case —
     // is one snapshot, and the flag's hash rides on it.
     let body = "Closes #5\nPart of Owner/Repo#5\nContributes to owner/REPO#5";
     for key in ["5=abc", "#5=abc", "Owner/Repo#5=abc", "owner/repo#5=abc"] {
-        assert_eq!(
-            linked_targets(body, &[sha(key)], pr_repo),
-            vec![(local(5), Some("abc".to_string()))],
-            "{key}"
-        );
+        assert_eq!(targets(body, &[sha(key)]), vec![(local(5), Some("abc".to_string()))], "{key}");
     }
     // A repository that merely looks like the PR's is another one.
-    assert_eq!(
-        linked_targets("Part of owner/repo-x#5", &[], pr_repo),
-        vec![(foreign("owner/repo-x", 5), None)]
-    );
-    assert_eq!(linked_targets(body, &[], pr_repo), vec![(local(5), None)]);
+    assert_eq!(targets("Part of owner/repo-x#5", &[]), vec![(foreign("owner/repo-x", 5), None)]);
+    assert_eq!(targets(body, &[]), vec![(local(5), None)]);
     let hashes = [sha("org/upstream#5=u"), sha("ORG/Upstream#5=u")];
     assert_eq!(
-        linked_targets("Part of #5\nPart of org/upstream#5", &hashes, pr_repo),
+        targets("Part of #5\nPart of org/upstream#5", &hashes),
         vec![
             (local(5), None),
             (foreign("org/upstream", 5), Some("u".to_string()))
         ]
     );
-    assert!(linked_targets("", &[], pr_repo).is_empty());
+    assert!(targets("", &[]).is_empty());
 }
 
 /// #16539: an issue in another repository is refused by name, repository

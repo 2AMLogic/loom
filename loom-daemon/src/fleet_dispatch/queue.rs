@@ -83,6 +83,8 @@ pub fn classify_repo(snapshot: &RepoSnapshot) -> Vec<Entry> {
         &gather::IssueFacts::default(),
         RepoInput {
             slug: snapshot.slug.clone(),
+            // The captain's mirror lists GitHub.com repositories.
+            github_issue_urls: true,
             ..RepoInput::default()
         },
         HostInput::default(),

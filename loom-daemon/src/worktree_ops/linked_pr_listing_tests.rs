@@ -31,7 +31,7 @@ fn fork(mut row: RestPull) -> RestPull {
 }
 
 fn verdict(rows: &[RestPull], issue: u32) -> OpenPrProbe {
-    classify_open_linked_pr_rows(rows, issue, REPO, &policy())
+    classify_open_linked_pr_rows(rows, issue, REPO, &policy(), true)
 }
 
 #[test]
@@ -111,19 +111,29 @@ fn a_non_open_row_never_links() {
 }
 
 #[test]
+fn a_github_url_does_not_link_a_same_slug_repository_on_another_forge() {
+    let rows = [pr(7, "Closes https://github.com/rjwalters/loom/issues/123")];
+    assert_eq!(
+        classify_open_linked_pr_rows(&rows, 123, REPO, &policy(), false),
+        OpenPrProbe::NoneOpen
+    );
+}
+
+#[test]
 fn the_join_and_cached_guard_use_the_same_local_declarations() {
     use LinkageKind::{Closes, PartOf};
     let with_branch = |mut row: RestPull, branch: &str| {
         row.head_ref = Some(branch.to_string());
         row
     };
-    let cases: [(RestPull, &[(u32, LinkageKind)]); 10] = [
+    let cases: [(RestPull, &[(u32, LinkageKind)]); 11] = [
         (pr(10, "Closes #123 and part of #124"), &[(123, Closes), (124, PartOf)]),
         (pr(11, "Part of #1234"), &[(1234, PartOf)]),
         (pr(12, "See #123"), &[]),
         (fork(pr(13, "Fixes #123")), &[]),
         (pr(14, "**Closes:** RJWalters/Loom#123"), &[(123, Closes)]),
         (pr(15, "Example: `Closes #123`"), &[]),
+        (pr(16, "Closes https://github.com/RJWalters/Loom/issues/123"), &[(123, Closes)]),
         (with_branch(pr(20, "Part of #123"), "feature/issue-123"), &[(123, Closes)]),
         (with_branch(fork(pr(21, "unrelated")), "feature/issue-123"), &[]),
         (with_branch(pr(22, "no phrase"), "feature/issue-0123"), &[]),
@@ -131,8 +141,14 @@ fn the_join_and_cached_guard_use_the_same_local_declarations() {
     ];
     for (row, expected) in &cases {
         let (same, untrusted) = link_facts(row, REPO, &policy());
-        let linked =
-            linked_issues(REPO, row.body.as_deref(), row.head_ref.as_deref(), same, untrusted);
+        let linked = linked_issues(
+            REPO,
+            row.body.as_deref(),
+            row.head_ref.as_deref(),
+            same,
+            untrusted,
+            true,
+        );
         assert_eq!(linked.into_iter().collect::<Vec<_>>(), *expected, "PR #{}", row.number);
         for issue in [123, 124, 1234, 12] {
             let expected_probe = if expected.iter().any(|&(n, _)| n == issue) {

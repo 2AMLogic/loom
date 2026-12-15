@@ -385,6 +385,9 @@ pub struct RepoInput {
     /// omitted slug allows bare local references only.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub slug: String,
+    /// Whether this repository is on GitHub.com, where full issue URLs can link it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub github_issue_urls: bool,
     /// `main` counts as red ([`super::RedMainLane::is_red`]).
     #[serde(default)]
     pub main_red: bool,
@@ -709,6 +712,7 @@ pub fn classify(inputs: &Inputs) -> Vec<Item> {
                 p.head_ref.as_deref(),
                 p.same_repo,
                 p.author_untrusted,
+                inputs.repo.github_issue_urls,
             );
             let open = linked
                 .into_iter()
