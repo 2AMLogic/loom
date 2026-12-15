@@ -2764,7 +2764,7 @@ function unknown_cwd() { return sprintf("%c", 14) "LOOM_UNKNOWN_CWD" }
 # A complete simple child capture has no nested shell syntax. Its output
 # is arbitrary data, and changes to shell bindings stay in the child.
 function simple_child_capture_length(text) {
-    return match(unmask_ws(text), /^\$\([[:alnum:][:blank:]_.\/:,%@=+-]*\)/) ? RLENGTH : 0
+    return match(unmask_ws(text), /^\$\([[:alnum:][:blank:]_.\/:,%@=+|-]*\)/) ? RLENGTH : 0
 }
 # Data modes return a representative word for expansion-effect checks only.
 # A digit stands for a numeric read and x for arbitrary scalar data. Keep
@@ -16411,14 +16411,88 @@ function stack_group_redirect_opaque(text,   words) {
     sub(/^[ \t)}]+/, "", text)
     return text == "" || write_option_words(text, words, 1) || !write_inputs_parsed
 }
+# Bindings that steer directory resolution or later command dispatch. A
+# verb that may assign one of them cannot be treated as passive.
+function stack_sensitive_name(name) {
+    return name ~ /^(CDPATH|IFS|DIRSTACK|PWD|OLDPWD|HOME|PATH|ENV|BASH_ENV|SHELLOPTS|BASHOPTS)$/ ||
+        scoped_attribute(write_var_key(name), cur_chain, scoped_transform, 1)
+}
+# Plain arithmetic text can only assign the scalar names it spells out.
+# Record them in assigned[]; refuse subscripts, expansions and steering names.
+function stack_arith_names(text, assigned,   rest, n) {
+    if (text !~ /^[A-Za-z0-9_+*\/%<>=!&|^~() \t,?:-]*$/) return 0
+    for (rest = text; match(rest, /[A-Za-z_][A-Za-z0-9_]*/); rest = substr(rest, RSTART + RLENGTH)) {
+        n = substr(rest, RSTART, RLENGTH)
+        if (stack_sensitive_name(n)) return 0
+        assigned[n] = 1
+    }
+    return 1
+}
+# Classify a verb by its effect on parent-shell bindings. These verbs only
+# touch their own tables, evaluate numeric text or assign the plain scalar
+# names they receive, so the directory inputs survive them. Any operand the
+# word reader cannot prove static, and any name that steers directory
+# resolution, leaves the verb opaque.
+function stack_passive_effect(scope, j, verb, words, arg, count,   k, w, n, assigned) {
+    if (verb !~ /^(hash|trap|let|read)$/) return 0
+    for (k = arg + 1; k <= count; k++) {
+        w = cmdword_static(words[k])
+        if (CMDW_UNKNOWN) return 0
+        if (verb == "hash") continue
+        if (verb == "trap") {
+            # Debug, return and error traps run commands in this shell.
+            if (toupper(w) ~ /^(DEBUG|RETURN|ERR)$/) return 0
+        } else if (verb == "read") {
+            if (w ~ /^-/ || w ~ /^[0-9]+$/) continue
+            if (w !~ /^[A-Za-z_][A-Za-z0-9_]*$/ || stack_sensitive_name(w)) return 0
+            assigned[w] = 1
+        } else if (!stack_arith_names(w, assigned)) return 0
+    }
+    for (n in assigned) stack_variable_effect[scope, n] = j
+    return 1
+}
 function record_stack_input(j, text, scope,   literal, name, words, count, arg, verb, allow_reads, k, target, parsed) {
     # Grouping parentheses in a conditional only order its predicates, but the
     # word reader stops at a closing one. Reduce them to blanks first.
     if (testseg[j] && text ~ /^[ \t]*\[\[[ \t]/ && text ~ /[ \t][()][ \t]/) {
         while (match(text, /[ \t][()][ \t]/)) text = substr(text, 1, RSTART) "  " substr(text, RSTART + RLENGTH - 1)
     }
+    # Later stages of a pipeline inside a simple capture run in the child.
+    if (stack_capture_open) {
+        literal = unmask_ws(text)
+        if (index(literal, "$(") || index(literal, "`")) stack_capture_open = 0
+        else if (match(literal, /\)/)) {
+            stack_capture_open = 0
+            if (substr(literal, RSTART + 1) !~ /^"?[ \t]*$/) invalidate_stack_inputs(scope, j)
+            return
+        } else if (literal ~ /^[[:alnum:][:blank:]_.\/:,%@=+-]*$/) return
+        else stack_capture_open = 0
+    }
     count = write_option_words(text, words, "effects")
     parsed = write_inputs_parsed
+    # A pipeline inside a simple capture ends this segment at the bar. The
+    # rest runs in the child, so read the words that precede the capture
+    # with a closed placeholder in its place.
+    if (!parsed && match(unmask_ws(text), /\$\([[:alnum:][:blank:]_.\/:,%@=+-]*$/)) {
+        literal = substr(text, 1, RSTART - 1)
+        gsub(/[^"]/, "", literal)
+        literal = substr(text, 1, RSTART - 1) "$(x)" (length(literal) % 2 ? "\"" : "")
+        count = write_option_words(literal, words, "effects")
+        parsed = write_inputs_parsed
+        stack_capture_open = parsed
+    }
+    # An arithmetic command evaluates one expression in this shell.
+    if (count == 0 && match(text, /^[ \t]*\(\([^$`"\047\\]*\)\)[ \t]*$/)) {
+        sub(/^[ \t]*\(\(/, "", text)
+        sub(/\)\)[ \t]*$/, "", text)
+        delete stack_arith_assigned
+        if (stack_arith_names(text, stack_arith_assigned)) {
+            for (name in stack_arith_assigned) stack_variable_effect[scope, name] = j
+            return
+        }
+        invalidate_stack_inputs(scope, j)
+        return
+    }
     if (j in stack_group_redirect && stack_group_redirect_opaque(write_input_tail))
         invalidate_stack_inputs(stack_group_redirect[j], j)
     for (arg = 1; arg <= count; arg++) {
@@ -16477,6 +16551,7 @@ function record_stack_input(j, text, scope,   literal, name, words, count, arg, 
             return
         }
     }
+    if (parsed && stack_passive_effect(scope, j, verb, words, arg, count)) return
     if (verb == "printf") stack_input_effect[scope, "popd"] = j
     if (verb == "shopt") write_cdable_vars = "unknown"
     invalidate_stack_inputs(scope, j)

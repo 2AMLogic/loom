@@ -6657,6 +6657,19 @@ assert_deny_reason_matches "write-confinement (#16995): a version field containi
     '[[ ${BASH_VERSINFO[5]} -eq 0 ]] && pushd src && mkdir -p artifacts' \
     'Unknown working directories' "$WT_LINKED_DIR"
 
+# Passive verbs keep the directory inputs: classified by effect on parent
+# bindings, not by an enumerated list (#16995 review round 5).
+for prefix in 'let n=1;' '(( 1 + 1 ));' 'read -r -t 0 < /dev/null;' \
+    "printf 'n=%d\\n' \"\$(ls -1 | wc -l)\";" 'hash git 2>/dev/null;' "trap 'echo done' EXIT;"; do
+    assert_allow "write-confinement (#16995): passive '$prefix' preserves the directory inputs" \
+        "$prefix pushd src && mkdir -p artifacts" "$WT_LINKED_DIR"
+done
+for prefix in 'let CDPATH=1;' '(( CDPATH = 1 ));' 'read -r CDPATH < /dev/null;' \
+    "trap 'cd /' DEBUG;" 'build_dir=src; read -r build_dir < /dev/null; pushd "$build_dir" &&'; do
+    assert_deny_reason_matches "write-confinement (#16995): '$prefix' keeps the directory inputs uncertain" \
+        "$prefix pushd src && mkdir -p artifacts" 'Unknown working directories|relative, but' "$WT_LINKED_DIR"
+done
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
