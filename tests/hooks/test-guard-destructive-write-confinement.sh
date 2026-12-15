@@ -6600,6 +6600,17 @@ BODY
 )\"
 echo sample > \"\$REPORT\"" "$WT_LINKED_DIR"
 
+# Equivalent spellings must not change whether the stack handler keeps the cwd.
+for _c16962 in \
+    'echo "Building $(git rev-parse --short HEAD)"' \
+    'echo "Building" "$(git rev-parse --short HEAD)"' \
+    '[[ ( -d src && -w src ) ]]' \
+    '[[ -d src && -w src ]]'; do
+    assert_allow "write-confinement (#16962): '$_c16962' before pushd src keeps the working directory" \
+        "$_c16962 && pushd src && mkdir -p artifacts" "$WT_LINKED_DIR"
+done
+unset _c16962
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 

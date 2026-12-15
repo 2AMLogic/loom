@@ -16285,10 +16285,16 @@ function stack_child_capture(word,   inner) {
     inner = _hd_extract_pure_cmdsubst(word)
     return inner != "" && _HD_CS_CLOSE == "" && inner ~ cwd_word_list_re()
 }
+# The caller has already checked the complete command against the word-list
+# grammar, which accepts a pure substitution inside a quoted word. Accept such
+# a word as data in the same way as a word that is only a substitution.
+function stack_embedded_capture(word) {
+    return index(word, "$(") && word ~ cwd_word_list_re()
+}
 function stack_data_operands(words, arg, count, allow_reads, allow_captures) {
     for (; arg <= count; arg++)
         if (!stack_data_word(words[arg], allow_reads) &&
-            !(allow_captures && stack_child_capture(words[arg]))) return 0
+            !(allow_captures && (stack_child_capture(words[arg]) || stack_embedded_capture(words[arg])))) return 0
     return 1
 }
 # A dynamic operand must stay one word. Extra fields can become additional
@@ -16314,16 +16320,22 @@ function stack_passive_predicate(verb, words, arg, count,   op) {
     # File and string comparisons do not evaluate their operands as arithmetic.
     return op ~ /^(=|==|!=|-ef|-nt|-ot)$/ && stack_test_operand(verb, words[arg]) && stack_test_operand(verb, words[count])
 }
-function stack_passive_test(verb, words, arg, count,   k) {
+function stack_passive_test(verb, words, arg, count,   k, lo, hi) {
     if (verb == "[" && cmdword_static(words[count--]) != "]") return 0
     if (verb == "[[") {
         if (words[count--] != "]]") return 0
-        for (k = arg; k <= count; k++) {
-            if (words[k] == "&&" || words[k] == "||") {
-                if (!stack_passive_predicate(verb, words, arg, k - 1)) return 0
+        # Grouping parentheses only change the evaluation order of predicates.
+        for (k = arg; k <= count + 1; k++) {
+            if (k > count || words[k] == "&&" || words[k] == "||") {
+                lo = arg
+                hi = k - 1
+                while (lo <= hi && words[lo] == "(") lo++
+                while (hi >= lo && words[hi] == ")") hi--
+                if (!stack_passive_predicate(verb, words, lo, hi)) return 0
                 arg = k + 1
             }
         }
+        return 1
     }
     return stack_passive_predicate(verb, words, arg, count)
 }
@@ -16351,6 +16363,11 @@ function stack_group_redirect_opaque(text,   words) {
     return text == "" || write_option_words(text, words, 1) || !write_inputs_parsed
 }
 function record_stack_input(j, text, scope,   literal, name, words, count, arg, verb, allow_reads, allow_captures, k, target, parsed, complete, unshadowed) {
+    # Grouping parentheses in a conditional only order its predicates, but the
+    # word reader stops at a closing one. Reduce them to blanks first.
+    if (testseg[j] && text ~ /^[ \t]*\[\[[ \t]/ && text ~ /[ \t][()][ \t]/) {
+        while (match(text, /[ \t][()][ \t]/)) text = substr(text, 1, RSTART) "  " substr(text, RSTART + RLENGTH - 1)
+    }
     count = write_option_words(text, words, 1)
     parsed = write_inputs_parsed
     complete = write_words_complete
