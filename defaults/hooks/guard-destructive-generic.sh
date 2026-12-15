@@ -2966,7 +2966,7 @@ function cwd_word_list_re(   literal, variable, expansion, quoted) {
 # parameter expansions replaced by word characters. Only the delimiter probe
 # reads this text. A newline cannot occur in a qsplit segment and signals
 # that its boundary is uncertain (for example, a split inside a substitution).
-function cwd_boundary_text(s,   C, n, i, c, nextc, q, sq, start, run) {
+function cwd_boundary_text(s, here_strings,   C, n, i, c, nextc, q, sq, start, run) {
     sq = sprintf("%c", 39)
     n = split(s, C, "")
     run = 1
@@ -2978,8 +2978,14 @@ function cwd_boundary_text(s,   C, n, i, c, nextc, q, sq, start, run) {
         if (q == sq) continue
         if (c == "`" || (c == "$" && nextc == "(")) return "\n"
         if (!q && (c == "#" || (c == "$" && nextc == sq) ||
-                   ((c == "<" || c == ">") && nextc == "(") ||
-                   (c == "<" && nextc == "<"))) return "\n"
+                   ((c == "<" || c == ">") && nextc == "("))) return "\n"
+        if (!q && c == "<" && nextc == "<") {
+            # The simple-command reader can already account for the
+            # operand of a here-string. A heredoc still spans later lines.
+            if (!here_strings || C[i + 2] != "<" || C[i + 3] == "<") return "\n"
+            i += 2
+            continue
+        }
 
         start = i
         if (c == "\\") {
@@ -13999,13 +14005,14 @@ function directory_state(cwd, top,   key, id) {
     }
     return directory_ids[key]
 }
-function stack_entry(cwd, top,   key, id) {
-    key = i SUBSEP top SUBSEP cwd
+function stack_entry(path, top, argument,   key, id) {
+    key = i SUBSEP top SUBSEP argument SUBSEP path
     if (!(key in stack_ids)) {
         stack_ids[key] = id = ++stack_count
-        stack_path[id] = cwd
+        stack_path[id] = path
         stack_parent[id] = top
         stack_created[id] = i
+        stack_argument[id] = argument
     }
     return stack_ids[key]
 }
@@ -14367,7 +14374,7 @@ function write_option_words(text, words, inspect_stack,   chars, size, pos, star
     # passive redirect operands. Group syntax belongs to the enclosing scan.
     if (inspect_stack && pos <= size) write_input_tail = substr(text, pos)
     if (inspect_stack && !redirect_effect && pos > size) {
-        syntax = cwd_boundary_text(text)
+        syntax = cwd_boundary_text(text, 1)
         write_inputs_parsed = syntax != "\n" && syntax !~ /[(){};]/
     }
     return count
@@ -14422,7 +14429,7 @@ function stack_errexit_context(   frame, depth, start, end, before, after) {
 function record_write_command(word, text,   verb, changed, value, scope, conditional, words, count, arg, binding, k, known, moves, posix, allexport, limit, preserves_inputs) {
     if (text == "") {
         verb = cmdword_static(word)
-        if (verb !~ /^(pushd|popd|:|true|false|exit|shopt|set|unset|readonly|declare|typeset|eval|source|\.|builtin|command)$/ &&
+        if (verb !~ /^(pushd|popd|:|true|false|exit|shopt|set|unset|readonly|declare|typeset|eval|source|\.|builtin|command|read|umask)$/ &&
             word !~ /[<>]/ && !write_function_binding(verb)) return ""
         text = substr(wseg, write_command_offset)
     }
@@ -14483,6 +14490,15 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
         !write_options_redirected && !write_command_prefixed && !glued &&
         (arg > count || (arg == count && cmdword_static(words[arg]) ~ /^[+-]?[0-9]+$/)))
         stack_exit[k] = 1
+    if (verb == "read" || verb == "umask") {
+        # Use dispatch and variable attributes at this command, before
+        # any later declaration can change what a name refers to.
+        if (write_inputs_parsed && !binding_uncertain && !write_command_prefixed && !glued &&
+            (direct_shell_segment(i) || quoted_write_input(i)) &&
+            (verb == "umask" ? stack_data_operands(words, arg, count, 1) : record_read_bindings(words, arg, count, k)))
+            stack_inputs_preserved[i] = 1
+        return ""
+    }
     if (verb == "pushd" || verb == "popd") {
         if ((control_condition[control_depth] && !stack_condition_succeeds(k)) || write_case_body[i] > segment_start + stripped + 1) {
             conditional_stack_end = k
@@ -14492,7 +14508,8 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
             stack_data_operands(words, arg, count, 1)
         if (binding_uncertain || write_dup_uncertain) pd_form = "other"
         else if (verb == "popd") pd_form = popd_form(words, arg, count)
-        else pd_form = pushd_form(words, arg, count)
+        else pd_form = pushd_form(words, arg, count, preserves_inputs)
+        if (pd_form == "nocd" && !preserves_inputs) pd_arg = ""
         if (pd_form != "other" && preserves_inputs) stack_inputs_preserved[i] = 1
         pd_end = k
         stack_scope[k] = write_list_scope(sw_depth, write_case_list[i])
@@ -15235,6 +15252,28 @@ function conditional_write_context(verb, enclosing_only,   depth, scope, op) {
 function direct_stack_variable(name) {
     return name ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && name !~ /^(IFS|DIRSTACK)$/ &&
         !scoped_attribute(write_var_key(name), cur_chain, scoped_transform, 1)
+}
+# A plain read only writes the named scalar destinations, or REPLY when
+# none are given. Options that can invoke other machinery stay opaque.
+function record_read_bindings(words, arg, count, last,   word, k, name, names) {
+    for (; arg <= count; arg++) {
+        word = cmdword_static(words[arg])
+        if (CMDW_UNKNOWN) return 0
+        if (word == "--") { arg++; break }
+        if (word !~ /^-[rs]+$/) break
+    }
+    if (arg > count) {
+        if (!direct_stack_variable("REPLY")) return 0
+        defer_assignment("REPLY=" AMBIG, last, write_options_redirected)
+        return 1
+    }
+    for (k = arg; k <= count; k++) {
+        name = cmdword_static(words[k])
+        if (!direct_stack_variable(name) || shell_owned_variable(name)) return 0
+        names[k] = name
+    }
+    for (k = arg; k <= count; k++) defer_assignment(names[k] "=" AMBIG, last, write_options_redirected)
+    return 1
 }
 # Bash exports or marks readonly the matching prefix bindings. Literal
 # unrelated operands leave them temporary. A dynamic operand, an attribute
@@ -16324,13 +16363,18 @@ function stack_input_barrier(kind, name,   j, text, pipe, group, scope, effect, 
 }
 # A quoted scalar supplies one argument. For a bare scalar also require
 # ordinary field splitting and a value with no separators or glob characters.
-function pushd_scalar(word,   raw, quoted, name, value, key, barrier) {
+function pushd_scalar(word, passive,   raw, quoted, embedded, dollar, reference, suffix, name, value, key, barrier) {
     raw = word
     quoted = substr(raw, 1, 1) == DQ && substr(raw, length(raw)) == DQ
     if (quoted) raw = substr(raw, 2, length(raw) - 2)
-    if (!match(raw, /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/) ||
-        substr(raw, RLENGTH + 1) !~ /^(\/[^"$\\\047\140[:cntrl:]]*)?$/) return ""
-    name = substr(raw, 2, RLENGTH - 1)
+    embedded = quoted && passive
+    dollar = index(raw, "$")
+    if (!dollar || (!embedded && dollar != 1) || raw ~ /["\\\047\140[:cntrl:]]/) return ""
+    reference = substr(raw, dollar)
+    if (!match(reference, /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) return ""
+    suffix = substr(reference, RLENGTH + 1)
+    if (index(suffix, "$") || (!embedded && suffix != "" && substr(suffix, 1, 1) != "/")) return ""
+    name = substr(reference, 2, RLENGTH - 1)
     gsub(/[{}]/, "", name)
     if (shell_owned_variable(name)) return ""
     key = scoped_binding_key(write_var_key(name), cur_chain)
@@ -16343,12 +16387,13 @@ function pushd_scalar(word,   raw, quoted, name, value, key, barrier) {
 }
 # Read options and a single directory. Classify a proven scalar value
 # before deciding whether it denotes an option or a path.
-function pushd_form(words, arg, count,   word, value, nocd, endopts, path) {
+function pushd_form(words, arg, count, passive,   word, value, nocd, endopts, path) {
+    pd_arg = ""
     for (; arg <= count; arg++) {
         word = words[arg]
         value = cmdword_static(word)
         if (CMDW_UNKNOWN) {
-            value = pushd_scalar(word)
+            value = pushd_scalar(word, passive)
             if (value == "") return nocd ? "nocd" : "other"
             path = DQ value DQ
         } else path = expand_cd_arg(word, home)
@@ -16356,17 +16401,23 @@ function pushd_form(words, arg, count,   word, value, nocd, endopts, path) {
         else if (!endopts && value == "--") endopts = 1
         else break
     }
-    if (nocd) return "nocd"
+    if (nocd) {
+        # A stack-only push stores the argument without a directory lookup.
+        if (arg == count && value != "" && value !~ /^[-+~]/ && value !~ /[\047"$\\\140[:cntrl:]]/)
+            pd_arg = DQ value DQ
+        return "nocd"
+    }
     if (arg > count) return "swap"
     if (arg != count || value == "" || value == "-" ||
         (!endopts && value ~ /^[-+]/)) return "other"
     pd_arg = path
     return "cd"
 }
-# Use the scoped value or a static assignment attached to pushd. A dynamic
+# Use the scoped value or a static assignment attached to the builtin. A dynamic
 # search path is different from the empty path, which searches only cwd.
-function pushd_search_path(   first, count, words, j, word, literal, key, value) {
+function stack_search_path(   first, count, words, j, word, literal, key, value) {
     if (write_scope_opaque(cur_chain) || _ov_depth || enclosing_function[sw_depth]) return UNK
+    if (index(":" ENVIRON["BASHOPTS"] ":", ":cdable_vars:") || stack_input_barrier("cdable_vars")) return UNK
     key = scoped_binding_key("CDPATH", cur_chain)
     value = key == "" ? ENVIRON["CDPATH"] : write_value("CDPATH", cur_chain, UNK)
     if (stack_input_barrier("CDPATH", "CDPATH") > scoped_assignment_at[key]) value = UNK
@@ -16391,10 +16442,13 @@ function stack_destination(cwd, path,   value) {
     if (value ~ /^\//) return path
     return cwd == "" || cwd == UNK ? UNK : cwd "/" path
 }
+function stack_uses_search_path(path) {
+    return path != UNK && strip_cd_quoting(path) !~ /^(\/|\.\.?($|\/))/
+}
 # CDPATH entries are searched in order. Any candidate can disappear or
 # appear between inspection and execution, including the final local
 # fallback. Keep their names without probing or running the command.
-function pushd_destinations(cwd, path, search, top,   entries, count, j, base, candidate, result) {
+function stack_path_destinations(cwd, path, search, top,   entries, count, j, base, candidate, result) {
     if (search == UNK) return directory_state(UNK, top)
     count = split(search, entries, ":")
     if (count > 8) return directory_state(UNK, top)
@@ -16409,28 +16463,33 @@ function pushd_destinations(cwd, path, search, top,   entries, count, j, base, c
 # Run the stack transition for each incoming cwd/stack pair. A redirect
 # or normal chdir failure leaves that pair live. A failed swap can have
 # reordered the stack, and a failed PWD update can follow a real chdir.
-function track_stack_directory(verb, form, last,   input, count, states, j, id, cwd, top, target, next_top, success, failure, search, name, barrier, result) {
+function track_stack_directory(verb, form, last,   input, count, states, j, id, cwd, top, target, next_top, success, failure, search, search_checked, barrier, saved_barrier, result) {
     input = cur_dirs
     count = split(input, states, " ")
-    if (verb == "pushd" && form == "cd") {
-        name = strip_cd_quoting(pd_arg)
-        if (name !~ /^(\/|\.\.?($|\/))/) {
-            search = pushd_search_path()
-            if (index(":" ENVIRON["BASHOPTS"] ":", ":cdable_vars:") || stack_input_barrier("cdable_vars"))
-                search = UNK
-        }
+    if (verb == "pushd" && form == "cd" && stack_uses_search_path(pd_arg)) {
+        search = stack_search_path()
+        search_checked = 1
     }
     if (form == "swap" || verb == "popd") barrier = stack_input_barrier(form == "swap" ? "swap" : "popd")
+    saved_barrier = -1
+    if (verb == "pushd" && form == "nocd" && pd_arg != "") saved_barrier = stack_input_barrier("swap")
     for (j = 1; j <= count; j++) {
         id = states[j]
         cwd = directory_path[id]
         top = directory_top[id]
         failure = join_directories(failure, id)
+        # Stack-only entries used to be opaque. Keep that fallback if
+        # an intervening command could have edited the saved entry.
+        if (stack_argument[top] && verb == "popd" && saved_barrier < 0) saved_barrier = stack_input_barrier("swap")
+        if (stack_argument[top] && stack_created[top] < saved_barrier) top = -1
         if (form == "other") {
             result = directory_state(UNK, -1)
         } else if (form == "nocd") {
             if (verb == "popd" && !top) continue
-            next_top = verb == "pushd" ? -1 : (top > 0 ? stack_parent[top] : top)
+            if (verb == "pushd") {
+                if (saved_barrier > 0 && stack_created[top] < saved_barrier) top = -1
+                next_top = pd_arg == "" ? -1 : stack_entry(pd_arg, top, 1)
+            } else next_top = top > 0 ? stack_parent[top] : top
             result = directory_state(cwd, next_top)
         } else if (form == "swap" || verb == "popd") {
             if (!top) continue
@@ -16443,10 +16502,17 @@ function track_stack_directory(verb, form, last,   input, count, states, j, id, 
                     next_top = stack_entry(cwd, next_top)
                     failure = join_directories(failure, directory_state(cwd, -1))
                 }
-                result = directory_state(target, next_top)
+                if (stack_argument[top] && stack_uses_search_path(target)) {
+                    if (!search_checked) {
+                        search = stack_search_path()
+                        search_checked = 1
+                    }
+                    result = stack_path_destinations(cwd, target, search, next_top)
+                } else if (stack_argument[top]) result = directory_state(stack_destination(cwd, target), next_top)
+                else result = directory_state(target, next_top)
             }
         } else {
-            result = pushd_destinations(cwd, pd_arg, search, stack_entry(cwd, top))
+            result = stack_path_destinations(cwd, pd_arg, search, stack_entry(cwd, top))
         }
         success = join_directories(success, result)
     }

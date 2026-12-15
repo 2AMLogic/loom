@@ -2899,6 +2899,13 @@ assert_allow "write-confinement (#16995): pushd accepts a quoted scalar with a p
     "build_dir=\"$WT_LINKED_DIR/src\"; pushd \"\$build_dir\" && mkdir -p artifacts" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16995): a bare scalar with a proven single field supplies a directory" \
     "build_dir=\"$WT_LINKED_DIR/src\"; pushd \$build_dir && mkdir -p artifacts" "$WT_REPO_LINKED"
+mkdir -p "$WT_LINKED_DIR/src/debug"
+assert_allow "write-confinement (#16995): a quoted path can have a literal prefix before its scalar" \
+    'variant=debug; pushd "src/$variant" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a quoted path can join a braced scalar and a literal suffix" \
+    'build_dir=src; pushd "./${build_dir}/debug" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): an unknown prefixed scalar leaves the directory unresolved" \
+    'pushd "src/$unknown_dir" && mkdir -p artifacts' 'Unknown working directories' "$WT_LINKED_DIR"
 
 # Declarations update their named bindings. Shell options have separate state.
 for _setup16995 in 'export MODE=debug' 'export BUILD_ROOT="$PWD"' 'readonly MODE=debug' 'declare -x MODE=debug LOG=on' \
@@ -2941,8 +2948,22 @@ assert_deny_reason_matches "write-confinement (#16995): function lookup also app
 mkdir -p "$WT_LINKED_DIR/build dir"
 assert_allow "write-confinement (#16995): wrapped pushd accepts a braced scalar path with spaces" \
     "build_dir=\"$WT_LINKED_DIR\"; builtin pushd \"\${build_dir}/build dir\" && mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): umask leaves the directory search path intact" \
+    'umask 022; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): reading a shell variable leaves the directory search path intact" \
+    'read -r mode <<< debug; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): reading an unrelated variable preserves a proven directory" \
+    'build_dir=src; command read -r mode <<< debug; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a pipeline child reading a variable leaves its parent binding intact" \
+    'build_dir=src; read -r build_dir <<< debug | cat; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
 assert_deny "write-confinement (#16995): a scalar rewritten by read no longer proves a directory" \
     'build_dir=src; read -r build_dir; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): reading CDPATH keeps the lookup uncertain" \
+    'CDPATH=.; read -r CDPATH <<< debug; pushd src && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): reading into REPLY invalidates the implicit destination" \
+    'REPLY=src; read -r <<< debug; pushd "$REPLY" && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a proven scalar option is interpreted as an option" \
     "opt=-n; builtin pushd \"\$opt\" \"$WT_REPO_LINKED\" && mkdir -p artifacts" "$WT_LINKED_DIR"
 assert_deny "write-confinement (#16995): pushd with an unresolved scalar keeps cwd unknown" \
@@ -2952,8 +2973,15 @@ assert_allow "write-confinement (#16995): no-argument pushd swaps back to the re
     'pushd src && pushd && mkdir -p artifacts' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): popd after a swap returns to the other directory" \
     "pushd \"$WT_LINKED_DIR/src\" && builtin pushd && popd && mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995): popd enters an absolute directory saved by pushd -n" \
+    "pushd -n \"$WT_LINKED_DIR/src\" && popd && mkdir -p artifacts" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): popd enters a relative directory saved by pushd -n" \
+    'pushd -n src && popd && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a relative saved entry uses CDPATH at pop time" \
+    'pushd -n src && { CDPATH=$search_path; popd && mkdir -p artifacts; }' \
+    'Unknown working directories' "$WT_LINKED_DIR"
 assert_deny "write-confinement (#16995): swapping an uncertain stack leaves cwd unknown" \
-    'pushd -n src; pushd && mkdir -p artifacts' "$WT_LINKED_DIR"
+    'pushd -n "$unknown_dir"; pushd && mkdir -p artifacts' "$WT_LINKED_DIR"
 
 # A literal CDPATH contributes its search directories before the local fallback.
 mkdir -p "$WT_REPO_LINKED/alpha" "$WT_REPO_LINKED/search/alpha"
