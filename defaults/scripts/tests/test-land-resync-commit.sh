@@ -932,9 +932,25 @@ mkdir -p "$Q_SOURCE/defaults/hooks" "$Q_SOURCE/defaults/${Q_SKILL%/*}" "$Q/${Q_S
 printf '.loom/loom-source-path\n' >> "$Q/.git/info/exclude"
 printf '%s\n' "$Q_SOURCE" > "$Q/.loom/loom-source-path"
 printf '<!-- loom-managed-skill -->\nbuilder skill\n' > "$Q_SOURCE/defaults/$Q_SKILL"
+Q_GUIDE="${Q_SKILL%/*}/"'guide\notes.md'
+printf 'shipped reference\n' > "$Q_SOURCE/defaults/$Q_GUIDE"
+git -C "$Q_SOURCE" init -q -b main
+git -C "$Q_SOURCE" config user.name "$LOOM_NAME"
+git -C "$Q_SOURCE" config user.email "$LOOM_EMAIL"
+git -C "$Q_SOURCE" add -- defaults
+git -C "$Q_SOURCE" commit -qm 'Ship the skill and its reference'
+printf '{"loom_commit":"%s"}\n' "$(git -C "$Q_SOURCE" rev-parse HEAD)" > "$Q/.loom/install-metadata.json"
+cp "$Q_SOURCE/defaults/$Q_GUIDE" "$Q/$Q_GUIDE"
 cp "$Q_SOURCE/defaults/$Q_SKILL" "$Q/$Q_SKILL"
 printf '# BEGIN LOOM-MANAGED\n.loom/tokens*\n# END LOOM-MANAGED\n' > "$Q/.gitignore"
 printf 'updated\n' > "$Q/.loom/hooks/foo.sh"
+OUT="$(cd "$Q" && "$SCRIPT" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 0 ]] && grep -Fxq "[dry-run]     $(printf '%q' "$Q_GUIDE")" <<< "$OUT"; then
+    pass "the dry run lists a literal backslash in one shell-quoted filename"
+else
+    fail "the reference was refused or misprinted (rc=$RC, out=$OUT)"
+fi
+git --literal-pathspecs -C "$Q" add -N -- "$Q_GUIDE"
 OUT="$(cd "$Q" && "$SCRIPT" 2>&1)"; RC=$?
 if [[ $RC -eq 0 ]] && ! grep -qi "refusing to land" <<< "$OUT"; then
     pass "a run touching .agents/skills/* and .gitignore is not refused as non-resync dirt"
@@ -943,10 +959,11 @@ else
 fi
 ORIGIN_TREE_Q="$(git --git-dir="$WORKDIR/origin-q.git" ls-tree -r --name-only main)"
 if grep -qF ".agents/skills/loom-builder-pr/SKILL.md" <<< "$ORIGIN_TREE_Q" && \
-   grep -qxF ".gitignore" <<< "$ORIGIN_TREE_Q"; then
-    pass "both surfaces landed in the resync commit"
+   grep -qxF ".gitignore" <<< "$ORIGIN_TREE_Q" && \
+   cmp -s <(git --git-dir="$WORKDIR/origin-q.git" show "main:$Q_GUIDE") "$Q_SOURCE/defaults/$Q_GUIDE"; then
+    pass "the skill, intent-to-add reference and .gitignore landed in the resync commit"
 else
-    fail "both surfaces landed in the resync commit (tree=$ORIGIN_TREE_Q)"
+    fail "the landed tree differs from the released files (tree=$ORIGIN_TREE_Q)"
 fi
 if [[ "$(git --git-dir="$WORKDIR/origin-q.git" log -1 --format='%s' main)" == "chore: resync installed Loom surfaces" ]]; then
     pass "they landed under the resync subject, not a hand-made commit"
@@ -995,6 +1012,17 @@ else
     fail "accepted the deletion of a still-shipped skill (rc=$RC, out=$OUT)"
 fi
 mv "$Q_SOURCE/defaults/${Q_SKILL%/*}" "$Q_SOURCE/defaults/.agents/skills/loom-survivor"
+git -C "$Q_SOURCE" add -A
+git -C "$Q_SOURCE" commit -qm 'Retire the old skill'
+OUT="$(cd "$Q" && "$SCRIPT" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"non-resync dirt"* && "$OUT" == *"$Q_SKILL"* ]]; then
+    pass "a newer checkout cannot authorize retirement before that release is installed"
+else
+    fail "landing used the checkout tip instead of the recorded release (rc=$RC, out=$OUT)"
+fi
+printf '{"loom_commit":"%s"}\n' "$(git -C "$Q_SOURCE" rev-parse HEAD)" > "$Q/.loom/install-metadata.json"
+git -C "$Q" add -- .loom/install-metadata.json
+git -C "$Q" commit -qm 'Scaffold the new release stamp'
 OUT="$(cd "$Q" && "$SCRIPT" --source "$Q_SOURCE" --dry-run 2>&1)"; RC=$?
 if [[ $RC -eq 0 && "$OUT" == *"Would commit 1 resync-managed path(s)"* && "$OUT" == *"$Q_SKILL"* ]]; then
     pass "the deletion of a marked skill retired from a populated release is accepted"
@@ -1252,6 +1280,14 @@ if [[ -z "$(git -C "$T" diff --cached --name-only)" && "$(git -C "$T" rev-parse 
     pass "the dry run staged nothing and moved nothing"
 else
     fail "the dry run mutated the index or HEAD"
+fi
+git -C "$T" add -N -- .agents/hooks.json
+OUT="$(cd "$T" && "$SCRIPT" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 0 && "$(staged_list <<< "$OUT")" == ".agents/hooks.json" \
+    && "$(git -C "$T" status --porcelain)" == " A .agents/hooks.json" ]] && git -C "$T" diff --cached --quiet; then
+    pass "an intent-to-add registration is accepted and its index entry is preserved"
+else
+    fail "intent-to-add registration preview failed (rc=$RC, out=$OUT)"
 fi
 OUT="$(cd "$T" && "$SCRIPT" 2>&1)"; RC=$?
 LANDED_T="$(git --git-dir="$ORIGIN_T" show --format= --name-status main | tr '\t' ' ')"
@@ -1525,6 +1561,74 @@ if [[ $RC -eq 1 && "$OUT" == *"Cannot verify $SKILL against the release"* && -z 
     pass "a different embedded release cannot prove skill ownership even with identical bytes"
 else
     fail "landing did not reject a mismatched embedded release (rc=$RC, out=$OUT)"
+fi
+
+echo "=== (t6) the source sidecar points to an older release than --source installed ==="
+gh_stub_reset
+make_origin origin-t6
+make_primary origin-t6 primary-t6
+T6="$WORKDIR/primary-t6"
+FEATURE=.agents/skills/loom-feature/SKILL.md
+OLD_SOURCE="$WORKDIR/older-loom-source"
+git -C "$AGY_SRC" init -q -b main
+git -C "$AGY_SRC" config user.name "$LOOM_NAME"
+git -C "$AGY_SRC" config user.email "$LOOM_EMAIL"
+# A's checkout attributes differ from B's for the new reference.
+printf 'reference.md text eol=crlf\n' > "$AGY_SRC/.gitattributes"
+git -C "$AGY_SRC" add -A
+git -C "$AGY_SRC" commit -qm 'Release A'
+git clone -q "$AGY_SRC" "$OLD_SOURCE"
+git -C "$AGY_SRC" rm -q -- .gitattributes
+mkdir -p "$AGY_SRC/defaults/${FEATURE%/*}"
+printf '%s\n' '<!-- loom-managed-skill -->' 'release B feature' > "$AGY_SRC/defaults/$FEATURE"
+FEATURE_REF="${FEATURE%/*}/reference.md"
+printf 'B reference\n' > "$AGY_SRC/defaults/$FEATURE_REF"
+git -C "$AGY_SRC" add -- "defaults/$FEATURE" "defaults/$FEATURE_REF"
+git -C "$AGY_SRC" commit -qm 'Release B adds a skill'
+printf '.loom/loom-source-path\n' >> "$T6/.git/info/exclude"
+printf '%s\n' "$OLD_SOURCE" > "$T6/.loom/loom-source-path"
+printf '{}\n' > "$T6/.loom/install-metadata.json"
+agy_leave_registration primary-t6 ":(exclude)$FEATURE_REF"
+t6_head="$(git -C "$T6" rev-parse HEAD)"
+if [[ "$(jq -r .loom_commit "$T6/.loom/install-metadata.json")" == "$(git -C "$AGY_SRC" rev-parse HEAD)" ]] \
+    && cmp -s "$T6/$FEATURE" "$AGY_SRC/defaults/$FEATURE"; then
+    pass "the actual writer installed and stamped release B while the sidecar still names A"
+else
+    fail "the fixture did not install release B"
+fi
+# Set the generated reference aside for the positive case. The deletion
+# must cause refusal even when every other change is the genuine wiring.
+mv -- "$T6/$FEATURE_REF" "$WORKDIR/installed-feature-reference"
+rm -- "$T6/$FEATURE"
+if [[ "$(git -C "$T6" status --porcelain -uall)" == " D $FEATURE"$'\n?? .agents/hooks.json' ]]; then
+    pass "only the deleted tracked skill and generated registration are dirty"
+else
+    fail "another path could mask the stale-source deletion"
+fi
+for source_state in missing-object object-available; do
+    if [[ "$source_state" == object-available ]]; then
+        # The old worktree and index still show A, but its object store now has B.
+        git -C "$OLD_SOURCE" fetch -q origin main
+    fi
+    OUT="$(cd "$T6" && LOOM_DAEMON_BIN="$FAKE_DAEMON" "$SCRIPT" 2>&1)"; RC=$?
+    if [[ $RC -eq 1 && "$OUT" == *"non-resync dirt"* && "$OUT" == *"$FEATURE"* \
+        && "$(git -C "$T6" rev-parse HEAD)" == "$t6_head" \
+        && "$(git --git-dir="$WORKDIR/origin-t6.git" rev-parse main)" == "$t6_head" ]] \
+        && git -C "$T6" diff --cached --quiet; then
+        pass "automatic discovery preserves the still-shipped deletion and index ($source_state)"
+    else
+        fail "stale source authorized a deletion or mutated the checkout ($source_state, rc=$RC, out=$OUT)"
+    fi
+done
+# Use the same stale checkout to prove a genuine B addition from its object store.
+git -C "$T6" restore -- "$FEATURE"
+mv -- "$WORKDIR/installed-feature-reference" "$T6/$FEATURE_REF"
+OUT="$(cd "$T6" && "$SCRIPT" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 0 && "$(staged_list <<< "$OUT")" == ".agents/hooks.json"$'\n'"$FEATURE_REF" \
+    && ! -e "$OLD_SOURCE/defaults/$FEATURE" && -z "$(git -C "$OLD_SOURCE" status --porcelain)" ]]; then
+    pass "the recorded release proves a new reference without checking it out in the source clone"
+else
+    fail "could not verify a real update from the recorded commit (rc=$RC, out=$OUT)"
 fi
 
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed"

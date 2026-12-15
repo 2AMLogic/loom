@@ -156,9 +156,9 @@ else
     NC=''
 fi
 
-err()  { printf '%b\n' "${RED}ERROR: $*${NC}" >&2; }
-warn() { printf '%b\n' "${YELLOW}WARN: $*${NC}" >&2; }
-note() { printf '%b\n' "${BLUE}$*${NC}"; }
+err()  { printf '%bERROR: %s%b\n' "$RED" "$*" "$NC" >&2; }
+warn() { printf '%bWARN: %s%b\n' "$YELLOW" "$*" "$NC" >&2; }
+note() { printf '%b%s%b\n' "$BLUE" "$*" "$NC"; }
 
 EXIT_OK=0
 EXIT_ERROR=1
@@ -407,22 +407,22 @@ is_agents_hooks_resync() {
     ' | matches_resync_file "$path" "$code"
 }
 
-# Use the same source as the writer. A marker alone survives edits to the
-# generated Markdown and cannot establish that those bytes came from a release.
-skill_defaults_dir() {
+# Locate a candidate checkout. Its current files may belong to a different
+# release than the one selected by the last resync's --source.
+skill_source_dir() {
     local source_root
     if [[ -n "$SOURCE_OVERRIDE" ]]; then
-        printf '%s\n' "$SOURCE_OVERRIDE/defaults"
+        printf '%s\n' "$SOURCE_OVERRIDE"
     elif [[ -d "$REPO_ROOT/defaults/hooks" || -d "$REPO_ROOT/defaults/scripts" ]]; then
-        printf '%s\n' "$REPO_ROOT/defaults"
+        printf '%s\n' "$REPO_ROOT"
     elif [[ -f "$REPO_ROOT/.loom/loom-source-path" ]] \
         && source_root="$(cat "$REPO_ROOT/.loom/loom-source-path")" \
         && [[ -n "$source_root" && ( -d "$source_root/defaults/hooks" || -d "$source_root/defaults/scripts" ) ]]; then
-        printf '%s\n' "$source_root/defaults"
+        printf '%s\n' "$source_root"
     elif [[ -f "$REPO_ROOT/.loom/install-metadata.json" ]] \
         && source_root="$(jq -er '.loom_source | strings | select(length > 0)' "$REPO_ROOT/.loom/install-metadata.json" 2>/dev/null)" \
         && [[ -d "$source_root/defaults/hooks" || -d "$source_root/defaults/scripts" ]]; then
-        printf '%s\n' "$source_root/defaults"
+        printf '%s\n' "$source_root"
     fi
 }
 
@@ -441,11 +441,52 @@ materialize_embedded_skills() {
     [[ "$(jq -ce '[.loom_version, .loom_commit]' "$dest/$metadata" 2>/dev/null)" == "$installed_stamp" ]]
 }
 
+# Check out only the recorded commit's skill files into the scratch directory.
+# A private index also works for a sparse or locally edited source checkout,
+# without changing its index, branch or working files.
+materialize_checkout_skills() (
+    local source_root="$1" dest="$2" recorded object git_dir
+    recorded="$(jq -er '.loom_commit | strings' "$REPO_ROOT/.loom/install-metadata.json" 2>/dev/null)" || return 1
+    [[ "$recorded" =~ ^[0-9a-f]{4,64}$ ]] || return 1
+    object="$(git -C "$source_root" rev-parse --quiet --verify "$recorded^{commit}")" || return 1
+    [[ "$object" == "$recorded"* ]] || return 1
+
+    git_dir="$(git -C "$source_root" rev-parse --absolute-git-dir)" || return 1
+    cd "$dest" || return 1
+    # Use the recorded tree's attributes as well. checkout-index otherwise
+    # falls back to .gitattributes in the source's current working tree.
+    export GIT_DIR="$git_dir" GIT_INDEX_FILE="$PWD/skill-index" GIT_WORK_TREE="$PWD"
+    git read-tree "$object" || return 1
+    git ls-files -z -- defaults/.agents/skills/ |
+        git checkout-index --ignore-skip-worktree-bits -z --stdin || return 1
+    [[ -d defaults/.agents/skills ]]
+)
+
+release_skill_defaults() {
+    local dest="$1" source_root
+    source_root="$(skill_source_dir)" || return 1
+    if [[ -n "$source_root" ]]; then
+        if [[ -n "$SOURCE_OVERRIDE" && ! -e "$REPO_ROOT/.loom/install-metadata.json" ]]; then
+            # An unstamped install can explicitly identify the source it used.
+            printf '%s\n' "$source_root/defaults"
+            return 0
+        fi
+        if materialize_checkout_skills "$source_root" "$dest"; then
+            printf '%s\n' "$dest/defaults"
+            return 0
+        fi
+    fi
+    # Discovery may have found an old clone that lacks the recorded object.
+    # The installed daemon can still prove its own release from its stamp.
+    [[ -z "$SOURCE_OVERRIDE" ]] && materialize_embedded_skills "$dest/payload" || return 1
+    printf '%s\n' "$dest/payload"
+}
+
 is_agent_skill_resync() {
     local path="$1" code="$2" marker='<!-- loom-managed-skill -->'
     local file="$REPO_ROOT/$path" skill
     if [[ -z "$SKILL_DEFAULTS" || ! -d "$SKILL_DEFAULTS/.agents/skills" ]]; then
-        err "Cannot verify $path against the release. Use the daemon release or --source checkout that performed the resync."
+        err "Cannot verify $(printf '%q' "$path") against the release. Use the daemon release or --source checkout that performed the resync."
         return 1
     fi
     case "$code" in
@@ -579,7 +620,7 @@ if [[ -f "$REPO_ROOT/.loom/resync-ignore" ]]; then
     # shellcheck source=./lib/installed-file-guard.sh
     source "$SCRIPT_DIR/lib/installed-file-guard.sh" || exit "$EXIT_ERROR"
 fi
-SKILL_DEFAULTS="$(skill_defaults_dir)"
+SKILL_DEFAULTS=""
 TRUST_FILEMODE="$(git -C "$REPO_ROOT" config --bool --default true --get core.fileMode)" || exit "$EXIT_ERROR"
 SKILL_PAYLOAD_CHECKED=0
 RESYNC_PATHS=()
@@ -590,6 +631,9 @@ CREDENTIAL_PATHS=()
 TRACKED_CREDENTIAL_PATHS=()
 while IFS= read -r -d '' line; do
     code="${line:0:2}"
+    # Intent-to-add has no staged blob. Validate and add its working copy
+    # exactly as for an untracked file; AM still verifies the staged version.
+    [[ "$code" != ' A' ]] || code='??'
     path="${line:3}"
     if is_credential_leak_path "$path"; then
         if is_tracked_path "$path"; then
@@ -603,11 +647,9 @@ while IFS= read -r -d '' line; do
         FOREIGN_PATHS+=("$path")
         continue
     fi
-    if [[ "$path" == .agents/skills/* && -z "$SKILL_DEFAULTS" && "$SKILL_PAYLOAD_CHECKED" -eq 0 ]]; then
+    if [[ "$path" == .agents/skills/* && "$SKILL_PAYLOAD_CHECKED" -eq 0 ]]; then
         SKILL_PAYLOAD_CHECKED=1
-        if materialize_embedded_skills "$STATUS_DIR/payload"; then
-            SKILL_DEFAULTS="$STATUS_DIR/payload"
-        fi
+        SKILL_DEFAULTS="$(release_skill_defaults "$STATUS_DIR")" || SKILL_DEFAULTS=""
     fi
     if { [[ "$path" == .agents/hooks.json ]] && ! is_agents_hooks_resync "$code"; } \
         || { [[ "$path" == .agents/skills/* ]] && ! is_agent_skill_resync "$path" "$code"; }; then
@@ -632,6 +674,7 @@ trap - EXIT
 if [[ "${#CREDENTIAL_PATHS[@]}" -gt 0 ]]; then
     warn "Excluded from the commit — never staged, even if .gitignore is missing/stale (#7818):"
     for p in "${CREDENTIAL_PATHS[@]}"; do
+        printf -v p '%q' "$p"
         warn "    $p"
     done
     warn "  These are credential-bearing paths (token pool, account keys, harness auth,"
@@ -643,6 +686,7 @@ fi
 if [[ "${#TRACKED_CREDENTIAL_PATHS[@]}" -gt 0 ]]; then
     err "Refusing to land: a credential-bearing path is already TRACKED by git (#8004/#8005):"
     for p in "${TRACKED_CREDENTIAL_PATHS[@]}"; do
+        printf -v p '%q' "$p"
         err "    $p"
     done
     err "  This is NOT the untracked case above, and excluding it from this commit"
@@ -662,6 +706,7 @@ fi
 if [[ "${#FOREIGN_PATHS[@]}" -gt 0 ]]; then
     err "Refusing to land: the working tree has non-resync dirt alongside resync output:"
     for p in "${FOREIGN_PATHS[@]}"; do
+        printf -v p '%q' "$p"
         err "    $p"
     done
     err "  This script only ever commits the known resync-managed surfaces."
@@ -672,6 +717,7 @@ fi
 if [[ "${#RETIRED_PATHS[@]}" -gt 0 ]]; then
     warn "Excluded from the commit (matches a pure-copy-surface path but has no defaults/ counterpart today -- presumed retired-but-unlisted, #6613/#7336):"
     for p in "${RETIRED_PATHS[@]}"; do
+        printf -v p '%q' "$p"
         warn "    $p"
     done
     warn "  Add it to defaults/.loom-retired.list (or delete it) if it is genuinely retired."
@@ -700,7 +746,7 @@ if [[ "${#RESYNC_PATHS[@]}" -gt 0 ]]; then
         # be staged, as resync-installed.sh's --output recipe does.
         note "[dry-run] Would commit ${#RESYNC_PATHS[@]} resync-managed path(s) as '$RESYNC_COMMIT_SUBJECT':"
         for p in "${RESYNC_PATHS[@]}"; do
-            note "[dry-run]     $p"
+            printf '%b[dry-run]     %q%b\n' "$BLUE" "$p" "$NC"
         done
         note "[dry-run] then attempt to land it onto '$DEFAULT_BRANCH' (never rebasing, never force/bypass-pushing)."
         exit "$EXIT_OK"

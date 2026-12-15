@@ -1017,16 +1017,6 @@ if [[ -n "$OUTPUT_DIR" && "$DRY_RUN" -eq 0 ]]; then
     done < <(git -C "$WRITE_ROOT" status --porcelain=v1 --no-renames -z -uall || printf '\0')
 fi
 
-# A checkout hook's changes and files skipped by the writer are outside the
-# generated staging recipe.
-_resync_foreign_input() {
-    local path="$1" prior
-    for prior in ${RESYNC_FOREIGN_INPUT_PATHS[@]+"${RESYNC_FOREIGN_INPUT_PATHS[@]}"}; do
-        [[ "$path" == "$prior" ]] && return 0
-    done
-    return 1
-}
-
 # ---------- resolve the defaults/ source tree ----------
 #
 # Mirrors the resolution order lib/repo-root.sh's find_loom_tools() used before
@@ -3292,7 +3282,7 @@ migration_duplicate() {
 # step never records a failure and never changes the run's exit status.
 migrate_repo_owned_to_project() {
     local dir legacy name target rel settings root registration inventory tracked ignore_path ignore_reason ignore_rc installed="" split_reason link
-    local count index action dest parent links
+    local count index action dest parent links pair_status
     local -a names actions tracked_sources
     local -a reference_roots=("$WRITE_ROOT")
     if [[ "$WRITE_ROOT" != "$REPO_ROOT" ]]; then
@@ -3336,12 +3326,19 @@ migrate_repo_owned_to_project() {
             if grep -Fxq -- "$rel" <<<"$installed"; then
                 continue
             fi
-            # The staging recipe excludes checkout-hook dirt. Keep both
-            # paths if either was already dirty, even for an identical copy,
-            # so the recipe cannot commit a deletion by itself.
-            if _resync_foreign_input "$rel" || _resync_foreign_input ".loom-project/$dir/$name"; then
-                note "  skipped   $rel (migration path already dirty before resync; left in place)"
-                continue
+            # Neither endpoint is a shipped file. In a disposable checkout,
+            # inspect just this pair before moving either half. A checkout
+            # hook can supply an untracked duplicate of the tracked source.
+            if [[ -n "$OUTPUT_DIR" ]]; then
+                if ! pair_status="$(git --literal-pathspecs -C "$WRITE_ROOT" status --porcelain=v1 --no-renames -uall \
+                    -- "$rel" ".loom-project/$dir/$name")"; then
+                    warn "Could not check dirty migration paths for $rel; left in place."
+                    continue
+                fi
+                if [[ -n "$pair_status" ]]; then
+                    note "  skipped   $rel (migration path already dirty before resync; left in place)"
+                    continue
+                fi
             fi
             # A tracked source needs a stageable replacement. An ignored
             # local source must never become a candidate for staging.
@@ -5040,36 +5037,38 @@ collect_resync_dirt() {
     # `?? <dir>/` entry, hiding individual paths such as the first
     # `.agents/hooks.json`. Classify each file using the ownership rules for
     # its surface so a consumer file beside that output still stays unstaged.
-    local line path src
+    local line path src excluded i
     local -a status_records=()
     while IFS= read -r -d '' line; do
+        [[ -n "$line" ]] || { err "Could not inventory the resync worktree."; exit 1; }
         status_records+=("$line")
-    done < <(git -C "$WRITE_ROOT" status --porcelain=v1 -z -uall 2>/dev/null)
-    [[ "${#status_records[@]}" -eq 0 ]] && return 0
+    done < <(git -C "$WRITE_ROOT" status --porcelain=v1 --no-renames -z -uall || printf '\0')
+    [[ "${#status_records[@]}" -gt 0 ]] || return 0
 
-    local i=0
-    while [[ "$i" -lt "${#status_records[@]}" ]]; do
-        line="${status_records[$i]}"
-        i=$((i + 1))
-        [[ -z "$line" ]] && continue
-        path="${line:3}"
-        # A rename/copy record is followed by its source path as its own
-        # NUL-terminated record; the destination (the record's own path) is
-        # what the recipe stages, as before.
-        # (A `[[ ]]` test, not a `case`: loom-daemon's surface-parity test
-        # reads the FIRST `case` in this function as the managed-path list.)
-        if [[ "${line:0:2}" == *R* || "${line:0:2}" == *C* ]]; then
-            i=$((i + 1))
-        fi
-        if _resync_foreign_input "$path"; then
+    # Classify checkout-hook dirt and pinned files in one pass. Bash 3.2 has
+    # no associative arrays. %q makes each pathname one unambiguous awk key,
+    # even for embedded newlines. Only numeric record indices come back.
+    if [[ "${#RESYNC_FOREIGN_INPUT_PATHS[@]}" -gt 0 ]]; then
+        excluded="$(
+            {
+                printf 'F%q\n' "${RESYNC_FOREIGN_INPUT_PATHS[@]}"
+                printf 'S%q\n' "${status_records[@]#???}"
+            } | awk '/^F/ { seen[substr($0, 2)] = 1; next }
+                     { if (substr($0, 2) in seen) print i + 0; i++ }'
+        )" || { err "Could not classify the resync worktree."; exit 1; }
+        for i in $excluded; do
+            unset 'status_records[i]'
             RESYNC_FOREIGN_DIRT=1
-            continue
-        fi
+        done
+    fi
+
+    for line in ${status_records[@]+"${status_records[@]}"}; do
+        path="${line:3}"
         # #16396: a path this run's migration wrote (either half of a move)
         # is its own output, whatever directory it sits in -- checked before
         # the pure-copy-surface branch, which would read the emptied legacy
         # path as a retirement and leave the move half-committed.
-        if _resync_migrated_this_run "$path"; then
+        if [[ -n "${RESYNC_MIGRATED_PATHS[0]+x}" ]] && _resync_migrated_this_run "$path"; then
             RESYNC_DIRT_PATHS+=("$path")
             continue
         fi
@@ -5173,15 +5172,13 @@ suggest_commit_if_resync_only_dirt() {
         warn "These look retired from defaults/ without a defaults/.loom-retired.list entry -- add one there (or delete the file directly if you are working from the source repo). Do NOT commit them."
     fi
 
-    [[ "${#RESYNC_DIRT_PATHS[@]}" -eq 0 ]] && return 0
+    # Output worktrees have their own index check and commit recipe below.
+    [[ -z "$OUTPUT_DIR" && "${#RESYNC_DIRT_PATHS[@]}" -gt 0 ]] || return 0
 
     echo ""
     local stage_command
     stage_command="$(_resync_stage_command "${RESYNC_DIRT_PATHS[@]}")"
-    if [[ -n "$OUTPUT_DIR" ]]; then
-        note "${BLUE}[resync] The staging worktree is dirty with only resync output above — stage and commit it there:${NC}"
-        printf "    %bcd %q && %s && git commit -m 'chore: resync installed Loom surfaces'%b\n" "$BOLD" "$OUTPUT_DIR" "$stage_command" "$NC"
-    elif [[ -n "${RESYNC_MIGRATED_PATHS[0]+x}" ]]; then
+    if [[ -n "${RESYNC_MIGRATED_PATHS[0]+x}" ]]; then
         note "${BLUE}[resync] Review the migrated consumer files and stage these paths on your PR branch:${NC}"
         printf '    %s\n' "$stage_command"
     else
@@ -5221,23 +5218,33 @@ print_output_mode_next_steps() {
     echo ""
     note "${GREEN}${BOLD}[resync] Complete resync staged — the primary checkout at $REPO_ROOT was never touched.${NC}"
     note "  staging base: $STAGING_BASE_SHA ($STAGING_BASE_DESC)"
-    note "Review it, then turn it into a commit (and PR) from the staging worktree:"
+    # An ordinary git commit includes everything already in the index. A
+    # checkout hook may have staged consumer files, even an earlier version
+    # of a file resync subsequently updated. Leave the index for inspection.
+    if ! git -C "$OUTPUT_DIR" diff --cached --quiet --no-ext-diff --ignore-submodules=none HEAD --; then
+        warn "Commit recipe withheld. Review the staging worktree's existing index and working tree:"
+        printf '    git -C %q diff --cached\n    git -C %q diff\n' "$OUTPUT_DIR" "$OUTPUT_DIR"
+        return 0
+    fi
+    note "Review the changes in the staging worktree:"
     printf '    %bcd %q%b\n' "$BOLD" "$OUTPUT_DIR" "$NC"
     printf '%b\n' "    ${BOLD}git status${NC}   # confirm only expected resync output is dirty"
-    printf '%b\n' "    ${BOLD}git checkout -b chore/resync-installed-$(date +%Y%m%d)${NC}"
     if [[ "${#RESYNC_DIRT_PATHS[@]}" -eq 0 ]]; then
-        note "    (nothing to stage — this run left the staging worktree clean)"
+        note "    (no resync output to commit)"
     else
         printf '    %b%s%b\n' "$BOLD" "$(_resync_stage_command "${RESYNC_DIRT_PATHS[@]}")" "$NC"
+        printf '%b\n' "    ${BOLD}git commit -m 'chore: resync installed Loom surfaces'${NC}"
+        # Creating the branch runs post-checkout again. Do that after the
+        # commit so a hook cannot insert new staged content into the recipe.
+        printf '%b\n' "    ${BOLD}git checkout -b chore/resync-installed-$(date +%Y%m%d)${NC}"
+        printf '%b\n' "    ${BOLD}git push -u origin HEAD${NC}   # then open a PR"
     fi
-    printf '%b\n' "    ${BOLD}git commit -m 'chore: resync installed Loom surfaces'${NC}"
-    printf '%b\n' "    ${BOLD}git push -u origin HEAD${NC}   # then open a PR"
     if [[ "$RESYNC_FOREIGN_DIRT" -eq 1 ]]; then
         warn "The staging worktree also holds path(s) OUTSIDE the resync-managed surfaces (see its \`git status\`)."
         warn "  They are deliberately absent from the \`git add\` above. Do NOT widen it to \`git add -A\` or \`git add .\`:"
         warn "  an untracked credential copy (e.g. .loom/tokens.<something>/) is exactly what that sweeps in (#9141)."
     fi
-    if [[ "$STAGING_BASE_SHA" != "$INVOKING_HEAD_SHA" && -n "$INVOKING_HEAD_SHA" ]]; then
+    if [[ "${#RESYNC_DIRT_PATHS[@]}" -gt 0 && "$STAGING_BASE_SHA" != "$INVOKING_HEAD_SHA" && -n "$INVOKING_HEAD_SHA" ]]; then
         note "The staging base is NOT the HEAD you invoked this from ($INVOKING_HEAD_SHA), so the commit you make above will not fast-forward onto it. Bring it over with:"
         printf '%b\n' "    ${BOLD}git -C $WORKTREE_TOP cherry-pick <the sha you just committed>${NC}   # BEFORE removing the staging worktree"
     fi

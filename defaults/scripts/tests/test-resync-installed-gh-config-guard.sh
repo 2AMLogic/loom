@@ -142,17 +142,10 @@ echo "Test group 2: the emitted recipe, actually run, stages no credential path 
 # at the end of a pipeline can SIGPIPE its producer under `pipefail`
 # (scripts/check-pipefail-early-exit.sh, #7790).
 #
-# In --output mode the script prints the allowlist TWICE -- once in
-# suggest_commit_if_resync_only_dirt()'s one-liner (`cd <dir> && git --literal-pathspecs add -- …
-# && git commit …`) and once in print_output_mode_next_steps()' step list.
-# Both are built from the same RESYNC_DIRT_PATHS array, so either is a valid
-# sample; this takes the first. Everything from the first ` && ` on is dropped
-# so only the `git add` runs: the chained `git commit` would consume the index
-# and leave `git diff --cached` empty, making every check below vacuous for a
-# reason that has nothing to do with what was staged.
+# Take just the standalone add step so the subsequent commit cannot consume
+# the index before the assertions below inspect it.
 ADD_LINE_PLAIN="$(sed -e $'s/\033\\[[0-9;]*m//g' <<< "$ADD_LINE_CTX")"
 ADD_CMD="$(grep -m1 -o "git --literal-pathspecs add -- .*" <<< "$ADD_LINE_PLAIN")"
-ADD_CMD="${ADD_CMD%% && *}"
 if [[ -n "$ADD_CMD" ]]; then
     pass "(#9141) the emitted git add command was extracted verbatim from the script's own output: $ADD_CMD"
 else

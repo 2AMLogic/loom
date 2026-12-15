@@ -741,6 +741,67 @@ else
     fail "the direct resync treated skipped edits as its output (rc=$AGY_RC, out=$AGY_OUT)"
 fi
 
+echo "--- 12g: pre-existing staged changes suppress the complete commit recipe"
+agy_consumer agy-existing-index
+cp -R "$AGY_SRC/defaults" "$AGY/defaults"
+cp "$AGY_SRC/package.json" "$AGY/package.json"
+mkdir -p "$AGY/${SKILL%/*}"
+printf '%s\n' '<!-- loom-managed-skill -->' 'old installed skill' > "$AGY/$SKILL"
+agy_commit
+cat > "$AGY/.git/hooks/post-checkout" <<'HOOK'
+#!/usr/bin/env bash
+set -eu
+printf 'consumer note\n' > .agents/notes.md
+printf '%s\n' '<!-- loom-managed-skill -->' 'staged intermediate' > .agents/skills/loom-fixture/SKILL.md
+git add -- .agents/notes.md .agents/skills/loom-fixture/SKILL.md
+git write-tree > "$FIXTURE_INDEX_TREE"
+HOOK
+chmod +x "$AGY/.git/hooks/post-checkout"
+git -C "$AGY" config core.hooksPath "$AGY/.git/hooks"
+AGY_OUT="$(cd "$AGY" && FIXTURE_INDEX_TREE="$WORKDIR/index-tree" bash "$SCRIPT" --force --output "$AGY-staging" 2>&1)"
+AGY_RC=$?
+if [[ $AGY_RC -eq 0 && "$AGY_OUT" == *"Commit recipe withheld"* && "$AGY_OUT" == *"diff --cached"* \
+    && "$AGY_OUT" != *'git commit -m'* && "$AGY_OUT" != *'git --literal-pathspecs add --'* && "$AGY_OUT" != *'git push -u'* \
+    && "$(git -C "$AGY-staging" write-tree)" == "$(cat "$WORKDIR/index-tree")" \
+    && "$(git -C "$AGY-staging" show :.agents/notes.md)" == 'consumer note' \
+    && "$(git -C "$AGY-staging" show ":$SKILL")" == *'staged intermediate' ]] \
+    && cmp -s "$AGY-staging/$SKILL" "$AGY/defaults/$SKILL"; then
+    pass "the operator can inspect the original index and the resynced working copy separately"
+else
+    fail "resync changed the existing index or offered to commit it (rc=$AGY_RC, out=$AGY_OUT)"
+fi
+drop_staging_of "$AGY" "$AGY-staging"
+
+echo "--- 12h: the printed commit excludes cache dirt and subsequent branch checkout hook changes"
+agy_consumer agy-cache
+agy_commit
+cat > "$AGY/.git/hooks/post-checkout" <<'HOOK'
+#!/usr/bin/env bash
+set -eu
+if [[ "$1" =~ ^0+$ ]]; then
+    mkdir -p cache
+    for ((n=0; n<4000; n++)); do : > "cache/file$n"; done
+else
+    printf 'staged by branch checkout\n' > branch-note
+    git add -- branch-note
+fi
+HOOK
+chmod +x "$AGY/.git/hooks/post-checkout"
+git -C "$AGY" config core.hooksPath "$AGY/.git/hooks"
+agy_run
+recipe="$(sed -n '/^    git /p' <<< "$AGY_OUT" | sed '/git push /d; /worktree remove /d')"
+if [[ $AGY_RC -eq 0 && "$AGY_OUT" == *"OUTSIDE the resync-managed surfaces"* \
+    && -f "$AGY-staging/cache/file3999" && -n "$AGY_RECIPE" ]] \
+    && (cd "$AGY-staging" && bash -e -c "$recipe" > "$WORKDIR/cache-recipe.log" 2>&1) \
+    && cmp -s <(git -C "$AGY-staging" show "HEAD:$SKILL") "$AGY_SRC/defaults/$SKILL" \
+    && [[ -z "$(git -C "$AGY-staging" ls-tree -r HEAD -- cache branch-note)" \
+        && "$(git -C "$AGY-staging" diff --cached --name-only)" == branch-note ]]; then
+    pass "following the recipe commits the release, excludes all cache files and preserves the later staged note"
+else
+    fail "the full recipe committed unrelated changes or missed the release (rc=$AGY_RC, out=$AGY_OUT)"
+fi
+drop_staging_of "$AGY" "$AGY-staging"
+
 # --- summary -----------------------------------------------------------------
 echo ""
 echo "========================================"

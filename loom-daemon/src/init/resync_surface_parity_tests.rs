@@ -514,7 +514,9 @@ fn all_case_patterns(content: &str, fn_name: &str) -> BTreeSet<String> {
             continue;
         }
         if !seen_case {
-            assert!(!t.starts_with('}'), "{fn_name}() ended before any `case ... in`");
+            // These top-level functions close at column zero. An indented
+            // brace can close a command group before the classifier's case.
+            assert!(!line.starts_with('}'), "{fn_name}() ended before any `case ... in`");
             if t.starts_with("case ") && t.ends_with(" in") {
                 seen_case = true;
             }
