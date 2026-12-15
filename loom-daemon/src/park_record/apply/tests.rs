@@ -311,7 +311,7 @@ fn an_applied_park_is_visible_to_check_stale_blocked() {
 
     let input = extract::Input {
         body: f.state.body.clone(),
-        comments: Vec::new(),
+        ..extract::Input::default()
     };
     assert_eq!(extract::extract(&input, "loom-bot"), "11");
 
