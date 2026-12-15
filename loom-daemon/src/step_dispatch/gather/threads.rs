@@ -440,17 +440,8 @@ impl ThreadReader<'_> {
         read: impl FnMut(Option<&u32>) -> Option<RecordPage<u32>>,
     ) -> Result<Vec<Value>, StepInputSkip> {
         comments().read(self, row, budget, read, |walk| {
-            // The comments endpoint's own total already proved the walk
-            // whole. The issue row's count is the fallback: Gitea adds formal
-            // reviews to it, which this endpoint never returns.
-            if walk.total().is_none()
-                && row
-                    .comments
-                    .is_some_and(|count| walk.count() != count as usize)
-            {
-                return Err(StepInputSkip::CountMismatch);
-            }
-            Ok(walk.records)
+            walk.into_complete_comments(row.comments.map(|n| n as usize))
+                .ok_or(StepInputSkip::CountMismatch)
         })
     }
 }

@@ -61,6 +61,77 @@ esac"#,
 }
 
 #[test]
+fn verdict_proof_requires_every_distinct_github_comment() {
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
+    let bin = with_gh_stub(
+        home,
+        r#"
+case "$1 $2" in
+    'api repos/acme/widgets/pulls/7') exec cat "$HOME/pull.json" ;;
+    'api repos/acme/widgets/issues/7/labels?per_page=100') echo '[{"name":"loom:pr"},{"name":"loom:blocked"}]'; exit 0 ;;
+    'api repos/acme/widgets/issues/7/comments') test "$3" = --paginate; exec cat "$HOME/pages.json" ;;
+    'api repos/acme/widgets/issues/7') touch "$HOME/extra-issue-read"; exit 1 ;;
+esac"#,
+    );
+    let check = |count: Option<u32>, pages: &str, judge, champion| {
+        let mut pull = json!({
+            "number": 7, "state": "open", "body": null,
+            "head": {"sha": HEAD, "ref": "topic", "repo": {"full_name": "acme/widgets"}},
+            "labels": [{"name": "loom:pr"}, {"name": "loom:blocked"}],
+        });
+        if let Some(count) = count {
+            pull["comments"] = json!(count);
+        }
+        fs::write(home.join("pull.json"), pull.to_string()).unwrap();
+        fs::write(home.join("pages.json"), pages).unwrap();
+        for (args, (code, reason)) in [
+            (
+                &[
+                    "forge",
+                    "verdict-proof",
+                    "7",
+                    "--protected-second-review",
+                    "--for-runtime",
+                    "codex",
+                ][..],
+                judge,
+            ),
+            (&["forge", "distinct-runtime-approvals", "7", "--head", HEAD], champion),
+        ] {
+            let out = shim_run(DAEMON, home, &repo, &bin, args, None);
+            assert_eq!(out.status.code(), Some(code), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains(reason), "{out:?}");
+        }
+        assert_eq!(home.join("extra-issue-read").exists(), count.is_none());
+    };
+
+    let unread = (1, "UNREAD");
+    let incomplete = (10, "no-attributed-approval");
+    check(Some(1), "[]", unread, unread);
+    check(Some(0), "[]", (0, "not-waiting-protected-hold"), incomplete);
+
+    // gh --paginate emits adjacent arrays. Untrusted rows count toward the
+    // total and their IDs must be distinct even though their bodies are ignored.
+    let first: Vec<_> = (1..=30)
+        .map(|id| json!({"id": id, "author_association": "NONE"}))
+        .collect();
+    let first = serde_json::Value::Array(first);
+    let hold = json!([{
+        "id": 31, "author_association": "MEMBER",
+        "body": format!("<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"),
+    }]);
+    check(Some(31), &format!("{first}\n{hold}"), incomplete, incomplete);
+    let overlap = json!([first[29]]);
+    check(Some(31), &format!("{first}\n{overlap}"), unread, unread);
+
+    // If only the issue could supply a count, a failed issue read is unread.
+    check(None, "[]", unread, unread);
+}
+
+#[test]
 fn protected_second_review_requires_a_readable_eligible_pr_snapshot() {
     const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
     let temp = tempfile::tempdir().unwrap();

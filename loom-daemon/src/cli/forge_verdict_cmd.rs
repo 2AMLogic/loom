@@ -360,17 +360,6 @@ pub(crate) fn verdict_reconcile(
     std::process::exit(code)
 }
 
-/// The PR's live labels on the checkout's configured forge (Gitea natively,
-/// else `gh`). `None` when the read failed.
-fn proof_labels(repo: &str, pr: u64, root: &Path) -> Option<Vec<String>> {
-    if crate::gitea_read::on_gitea(root) {
-        let (status, doc) =
-            crate::gitea_read::read(root, &format!("repos/{repo}/issues/{pr}")).ok()?;
-        return (status == 200).then(|| gate::label_names(&doc)).flatten();
-    }
-    read_labels(repo, pr, root)
-}
-
 /// The REST pull object on the configured forge. `None` when unreadable.
 fn read_pull(repo: &str, pr: u64, root: &Path) -> Option<Value> {
     let path = format!("repos/{repo}/pulls/{pr}");
@@ -383,59 +372,58 @@ fn read_pull(repo: &str, pr: u64, root: &Path) -> Option<Value> {
         .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
 }
 
-/// The comment count the live issue row reports (a PR is an issue here), the
-/// dispatcher's fallback when the comments endpoint advertises no total.
-fn issue_comment_count(repo: &str, pr: u64, root: &Path) -> Option<usize> {
-    let doc = if crate::gitea_read::on_gitea(root) {
+/// The issue row supplies Gitea's early label check and a fallback count when
+/// the pull omits its comment count.
+fn read_proof_issue(repo: &str, pr: u64, root: &Path) -> Option<Value> {
+    if crate::gitea_read::on_gitea(root) {
         let (status, doc) =
             crate::gitea_read::read(root, &format!("repos/{repo}/issues/{pr}")).ok()?;
-        (status == 200).then_some(doc)?
-    } else {
-        crate::comment_trust::records::fetch_issue_object(repo, &pr.to_string(), root, false)?
+        return (status == 200).then_some(doc);
+    }
+    crate::comment_trust::records::fetch_issue_object(repo, &pr.to_string(), root, false)
+}
+
+fn comment_count(row: &Value) -> Option<usize> {
+    usize::try_from(row["comments"].as_u64()?).ok()
+}
+
+/// The PR's trusted comments on the configured forge. Validate the full
+/// listing, including IDs from untrusted authors, before using it as proof.
+fn read_trusted_comments<'a>(
+    repo: &str,
+    pr: u64,
+    root: &Path,
+    pull_count: Option<usize>,
+    issue_row: impl FnOnce() -> Option<&'a Value>,
+) -> Option<Vec<Value>> {
+    use crate::comment_trust::records::{
+        self,
+        pages::{RecordListing, RecordPage},
     };
-    usize::try_from(doc["comments"].as_u64()?).ok()
-}
 
-/// Whether `raw` (every returned row, before the author filter) covers the
-/// listing: the endpoint's own `total` when it gave one, else the live row's
-/// count. Mirrors the dispatcher's `comment_pages` check; zero of zero is a
-/// valid empty listing, zero of one is not.
-fn listing_complete(
-    raw: usize,
-    total: Option<usize>,
-    row_count: impl FnOnce() -> Option<usize>,
-) -> bool {
-    total.map_or_else(|| row_count().map_or(true, |n| n == raw), |t| t == raw)
-}
-
-/// The PR's trusted comments on the configured forge. `None` when unreadable
-/// or when the rows returned do not cover the advertised comment count.
-fn read_trusted_comments(repo: &str, pr: u64, root: &Path) -> Option<Vec<Value>> {
-    use crate::comment_trust::records::{self, pages::RecordListing};
-
+    let page = if crate::gitea_read::on_gitea(root) {
+        records::fetch_gitea_comment_page(root, &format!("repos/{repo}/issues/{pr}/comments"))?
+    } else {
+        // gh follows pagination. Check IDs across all its pages together.
+        let bytes = records::fetch_comment_listing(repo, &pr.to_string(), root, false)?;
+        RecordPage {
+            records: crate::comment_trust::parse_listing(&bytes)?,
+            next: None,
+            total: None,
+            hidden: false,
+        }
+    };
     let policy = crate::comment_trust::TrustPolicy::for_root(root);
-    if crate::gitea_read::on_gitea(root) {
-        let path = format!("repos/{repo}/issues/{pr}/comments");
-        let mut listing = RecordListing::default();
-        let complete = listing.read_page(
-            |_| records::fetch_gitea_comment_page(root, &path),
-            |record| policy.trusts_json(record),
-        )?;
-        let covered = listing_complete(listing.count(), listing.total(), || {
-            issue_comment_count(repo, pr, root)
-        });
-        return (complete && covered).then_some(listing.records);
-    }
-    let raw = crate::comment_trust::parse_listing(&records::fetch_comment_listing(
-        repo,
-        &pr.to_string(),
-        root,
-        false,
-    )?)?;
-    if !listing_complete(raw.len(), None, || issue_comment_count(repo, pr, root)) {
-        return None;
-    }
-    Some(raw.into_iter().filter(|r| policy.trusts_json(r)).collect())
+    // Only a listing with neither count needs the issue fallback. A failed
+    // fallback read cannot establish that the issue omitted its count.
+    let row_count = if page.total.is_none() && pull_count.is_none() {
+        comment_count(issue_row()?)
+    } else {
+        pull_count
+    };
+    let mut listing = RecordListing::default();
+    listing.read_page(|_| Some(page), |record| policy.trusts_json(record))?;
+    listing.into_complete_comments(row_count)
 }
 
 /// Whether the dispatcher's queue-membership read confirms `pr` is in the merge
@@ -537,11 +525,18 @@ pub(crate) fn verdict_proof(
     };
     let repo = repo.as_str();
     let root = super::forge_identity_cmd::workspace();
-    // The ordinary-approval ruling needs only the live labels, read on the
-    // configured forge, before any head or comment read can fail it.
+    // Gitea exposes the early labels on its issue row. Keep that snapshot so
+    // a later count check can reuse it; other paths only fetch it on demand.
+    let issue = std::cell::LazyCell::new(|| read_proof_issue(repo, pr, &root));
     if protected_second_review {
-        if let Some((line, code)) = proof_labels(repo, pr, &root)
-            .and_then(|labels| gate::independent::ordinary_approval_noop(repo, pr, &labels))
+        let labels = if crate::gitea_read::on_gitea(&root) {
+            issue.as_ref().and_then(gate::label_names)
+        } else {
+            read_labels(repo, pr, &root)
+        };
+        if let Some((line, code)) = labels
+            .as_deref()
+            .and_then(|labels| gate::independent::ordinary_approval_noop(repo, pr, labels))
         {
             println!("{line}");
             std::process::exit(code)
@@ -561,7 +556,10 @@ pub(crate) fn verdict_proof(
         .as_ref()
         .and_then(|d| d.get("body"))
         .and_then(Value::as_str);
-    let comments = read_trusted_comments(repo, pr, &root);
+    let comments =
+        read_trusted_comments(repo, pr, &root, pull.as_ref().and_then(comment_count), || {
+            issue.as_ref()
+        });
     let (line, code) = if protected_second_review {
         let thrash_heads = crate::hyperparams::review_thrash_heads(&root);
         let extra_skip_labels = crate::work_finder::resolve_extra_skip_labels_with_config(
@@ -1550,19 +1548,5 @@ exit 1
             gate::label_problems(VerdictKind::Approved, &after),
             vec!["still carries loom:review-requested"]
         );
-    }
-
-    #[test]
-    fn listing_completeness_matches_the_dispatcher_rule() {
-        // Zero rows out of one live comment is unread; zero of zero is valid.
-        assert!(!listing_complete(0, None, || Some(1)));
-        assert!(listing_complete(0, None, || Some(0)));
-        assert!(listing_complete(2, None, || Some(2)));
-        assert!(!listing_complete(1, None, || Some(2)));
-        // The endpoint's own total wins and the row count is never read.
-        assert!(listing_complete(3, Some(3), || panic!("not consulted")));
-        assert!(!listing_complete(0, Some(1), || Some(0)));
-        // No count anywhere: nothing to compare against.
-        assert!(listing_complete(0, None, || None));
     }
 }

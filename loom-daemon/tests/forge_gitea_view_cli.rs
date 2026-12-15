@@ -130,17 +130,24 @@ fn verdict_proof_distinguishes_incomplete_and_empty_gitea_threads() {
         "/repos/qual/consumer",
         Reply::json("200 OK", json!({"permissions":{"push":true}})),
     );
-    for (pr, total, protected_result, champion_result) in [
-        (7, 1, (1, "UNREAD"), (1, "UNREAD")),
-        (8, 0, (0, "not-waiting-protected-hold"), (10, "no-attributed-approval")),
+    let unread = (1, "UNREAD");
+    let empty = ((0, "not-waiting-protected-hold"), (10, "no-attributed-approval"));
+    for (pr, row_count, endpoint_total, (protected_result, champion_result)) in [
+        (7, 0, Some(1), (unread, unread)),
+        (8, 1, Some(0), empty),
+        (9, 1, None, (unread, unread)),
+        (10, 0, None, empty),
     ] {
+        let mut issue_row = issue(pr, "open", labels);
+        issue_row["comments"] = json!(row_count);
+        let issue_path = format!("/issues/{pr}");
         f.stub
-            .route(&format!("/issues/{pr}"), Reply::json("200 OK", issue(pr, "open", labels)))
+            .route(&issue_path, Reply::json("200 OK", issue_row))
             .route(&format!("/pulls/{pr}"), Reply::json("200 OK", pull(pr, "open", labels, HEAD)))
             .route(
                 &format!("/issues/{pr}/comments"),
                 Reply {
-                    total_count: Some(total),
+                    total_count: endpoint_total,
                     ..Reply::json("200 OK", json!([]))
                 },
             );
@@ -150,7 +157,15 @@ fn verdict_proof_distinguishes_incomplete_and_empty_gitea_threads() {
             if protected {
                 args.extend(["--protected-second-review", "--for-runtime", "codex"]);
             }
+            let before = f.stub.requests().len();
             let out = f.run(&args);
+            // The protected probe already read the issue for its labels. A
+            // second read could fail or describe a different revision.
+            let issue_reads = f.stub.requests()[before..]
+                .iter()
+                .filter(|r| r.target().ends_with(&issue_path))
+                .count();
+            assert_eq!(issue_reads, usize::from(protected || endpoint_total.is_none()));
             assert_eq!(out.status.code(), Some(code), "{out:?}");
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(stdout.contains(reason), "{stdout}");
