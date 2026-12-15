@@ -126,10 +126,6 @@ const DAEMON_ROOTS_NOT_STAGED: &[(&str, &str)] = &[
         "hook wiring shares this file with repo-owned permissions and hooks",
     ),
     (
-        ".loom/AGENTS.md",
-        "the shell only backfills a missing guide; operators stage it separately",
-    ),
-    (
         ".loom/credentials.md.example",
         "the daemon payload includes the example; the shell has no writer for it",
     ),
@@ -314,6 +310,7 @@ fn actual_shell_outputs_have_a_staging_policy() {
     let written: BTreeSet<_> = output.split_terminator('\0').collect();
     for witness in [
         ".agents/hooks.json",
+        ".loom/AGENTS.md", // backfilled by the shell from the root guide (#13576)
         ".loom/pricing.json",
         ".gitattributes",
         ".claude/agents/loom-judge.md",

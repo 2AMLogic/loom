@@ -32,6 +32,10 @@
 #       the run itself writes, was on no managed-surface list either, and on
 #       a checkout tracking nothing under `.agents/` Git collapsed the new
 #       directory to one `?? .agents/` entry that no exact entry could match.
+#   (5) #17435 -- `.loom/AGENTS.md`, the guide the run backfills into an
+#       install that never had one (#13576), was on neither staging
+#       classifier: the recipe left out a file the run had just written and
+#       the run reported it as outside the resync-managed surfaces.
 #
 # Usage:
 #   ./.loom/scripts/tests/test-resync-installed-output-staging.sh
@@ -801,6 +805,220 @@ else
     fail "the full recipe committed unrelated changes or missed the release (rc=$AGY_RC, out=$AGY_OUT)"
 fi
 drop_staging_of "$AGY" "$AGY-staging"
+
+echo ""
+echo "Test group 13: a .loom/AGENTS.md the run backfilled reaches the recipe; a tracked copy and a neighbour's files stay out (#17435)"
+#
+# create_loom_agents_md_if_missing() (#13576) copies the guide into an
+# install that never had one, but the path was on neither staging
+# classifier: the recipe left out a file the run had just written, and the
+# run reported it as outside the resync-managed surfaces. The guide is
+# Loom-owned and byte-identical to the source template, so the recipe stages
+# its exact path. A copy the repo already tracks may have local edits.
+mkdir -p "$AGY_SRC/defaults/.loom"
+printf '# Loom guide\nSynthetic template.\n' > "$AGY_SRC/defaults/.loom/AGENTS.md"
+GUIDE=.loom/AGENTS.md
+NEIGHBOR=.loom/AGENTS.local.md
+
+# amd_consumer <name> -> a consumer with a root AGENTS.md (the backfill's
+# precondition) and no .loom/AGENTS.md; sets AGY.
+amd_consumer() {
+    agy_consumer "$1"
+    printf '# Agents\nSee .loom/AGENTS.md\n' > "$AGY/AGENTS.md"
+}
+# amd_unstaged <staging-dir> -- the entries a staging worktree still holds
+# after its recipe was applied, other than what the recipe staged.
+amd_unstaged() { git -C "$1" status --porcelain | grep -vE '^[AMDR]  ' || true; }
+
+echo "--- 13a: the backfilled guide reaches the recipe, byte for byte"
+amd_consumer amd-absent
+agy_commit
+agy_run
+if [[ $AGY_RC -eq 0 ]] && grep -qF "created   $GUIDE" <<<"$AGY_OUT" && [[ -f "$AGY-staging/$GUIDE" ]]; then
+    pass "(#17435) 13a: the run backfilled the guide in the staging worktree"
+else
+    fail "(#17435) 13a: the run did not backfill the guide (rc=$AGY_RC); out=$AGY_OUT"
+fi
+if [[ "$(git -C "$AGY-staging" status --porcelain -- "$GUIDE")" == "?? $GUIDE" ]]; then
+    pass "(#17435) 13a: Git reports the new guide as its own status entry"
+else
+    fail "(#17435) 13a: unexpected status at the guide (status=$(git -C "$AGY-staging" status --porcelain -- "$GUIDE"))"
+fi
+if lists_path "$AGY_RECIPE" "$GUIDE" && ! lists_path "$AGY_RECIPE" .loom/; then
+    pass "(#17435) 13a: the recipe stages the exact path .loom/AGENTS.md"
+else
+    fail "(#17435) 13a: the recipe does not name .loom/AGENTS.md exactly (recipe='$AGY_RECIPE')"
+fi
+if ! grep -q "OUTSIDE the resync-managed surfaces" <<<"$AGY_OUT"; then
+    pass "(#17435) 13a: the guide is not reported as outside the resync-managed surfaces"
+else
+    fail "(#17435) 13a: the run reported its own guide as outside the resync-managed surfaces; out=$AGY_OUT"
+fi
+if [[ -n "$AGY_RECIPE" ]] && ( cd "$AGY-staging" && eval "$AGY_RECIPE" ); then
+    pass "(#17435) 13a: the printed recipe applies cleanly in the staging worktree"
+else
+    fail "(#17435) 13a: the printed recipe could not be applied (recipe='$AGY_RECIPE')"
+fi
+if grep -qxF "A $GUIDE" <<<"$(git -C "$AGY-staging" diff --cached --name-status | tr '\t' ' ')"; then
+    pass "(#17435) 13a: applying the recipe stages 'A .loom/AGENTS.md'"
+else
+    fail "(#17435) 13a: applying the recipe did not stage the guide (staged='$(git -C "$AGY-staging" diff --cached --name-status | tr '\t' ' ')')"
+fi
+if cmp -s <(git -C "$AGY-staging" show ":$GUIDE") "$AGY_SRC/defaults/$GUIDE"; then
+    pass "(#17435) 13a: the staged guide is byte-identical to the source template"
+else
+    fail "(#17435) 13a: the staged guide differs from the source template"
+fi
+left="$(amd_unstaged "$AGY-staging")"
+if [[ -z "$left" ]]; then
+    pass "(#17435) 13a: nothing the run wrote is left unstaged after applying the recipe"
+else
+    fail "(#17435) 13a: the recipe left resync output unstaged (left='$left')"
+fi
+if [[ ! -e "$AGY/$GUIDE" ]]; then
+    pass "(#6106) 13a: --output left the consumer's own checkout without the guide"
+else
+    fail "(#6106) 13a: --output wrote the guide into the consumer's own checkout"
+fi
+drop_staging_of "$AGY" "$AGY-staging"
+
+echo "--- 13b: a tracked guide is preserved, and the recipe names none of it"
+amd_consumer amd-tracked
+printf 'TEAM GUIDE\n' > "$AGY/$GUIDE"
+agy_commit
+agy_run
+if [[ "$(cat "$AGY-staging/$GUIDE")" == "TEAM GUIDE" ]] && ! grep -qE "(created|updated) +$GUIDE" <<<"$AGY_OUT"; then
+    pass "(#13576) 13b: the run left the tracked guide byte-unchanged"
+else
+    fail "(#13576) 13b: the run touched the tracked guide; out=$AGY_OUT"
+fi
+if [[ -z "$(git -C "$AGY-staging" status --porcelain -- "$GUIDE")" ]]; then
+    pass "(#13576) 13b: Git reports no change at the tracked guide"
+else
+    fail "(#13576) 13b: the tracked guide is dirty (status=$(git -C "$AGY-staging" status --porcelain -- "$GUIDE"))"
+fi
+if ! lists_path "$AGY_RECIPE" "$GUIDE"; then
+    pass "(#17435) 13b: the recipe names no path the run did not touch"
+else
+    fail "(#17435) 13b: the recipe names the untouched tracked guide (recipe='$AGY_RECIPE')"
+fi
+if ! grep -q "OUTSIDE the resync-managed surfaces" <<<"$AGY_OUT"; then
+    pass "(#17435) 13b: a run beside a tracked guide emits no outside-surfaces warning"
+else
+    fail "(#17435) 13b: the run reported something as outside the resync-managed surfaces; out=$AGY_OUT"
+fi
+if [[ -n "$AGY_RECIPE" ]] && ( cd "$AGY-staging" && eval "$AGY_RECIPE" ) \
+    && [[ -z "$(amd_unstaged "$AGY-staging")" ]] \
+    && git -C "$AGY-staging" diff --cached --quiet -- "$GUIDE" \
+    && [[ "$(cat "$AGY-staging/$GUIDE")" == "TEAM GUIDE" ]]; then
+    pass "(#17435) 13b: applying the recipe stages the run's other output and leaves the tracked guide alone"
+else
+    fail "(#17435) 13b: applying the recipe touched the tracked guide (left='$(amd_unstaged "$AGY-staging")')"
+fi
+drop_staging_of "$AGY" "$AGY-staging"
+
+echo "--- 13b2: a root AGENTS.md only in the caller's checkout does not backfill the target tree (#17440)"
+agy_consumer amd-caller-only
+rm -f "$AGY/AGENTS.md"
+agy_commit
+printf '# Agents\nUntracked in the caller only\n' > "$AGY/AGENTS.md"
+agy_run
+if [[ $AGY_RC -eq 0 && ! -e "$AGY-staging/$GUIDE" && "$AGY_RECIPE" != *"$GUIDE"* ]]; then
+    pass "(#17440) 13b2: no guide is created or staged for a target without a root AGENTS.md"
+else
+    fail "(#17440) 13b2: guide backfilled for the wrong tree (rc=$AGY_RC, recipe='$AGY_RECIPE')"
+fi
+drop_staging_of "$AGY" "$AGY-staging"
+
+echo "--- 13c: a guide a checkout hook wrote, and a neighbour beside it, stay outside the recipe"
+amd_consumer amd-hooked
+agy_commit
+cat > "$AGY/.git/hooks/post-checkout" <<'HOOK'
+#!/usr/bin/env bash
+printf 'HOOK GUIDE\n' > .loom/AGENTS.md
+printf 'team notes\n' > .loom/AGENTS.local.md
+HOOK
+chmod +x "$AGY/.git/hooks/post-checkout"
+git -C "$AGY" config core.hooksPath "$AGY/.git/hooks"
+agy_run
+if [[ $AGY_RC -eq 0 && "$(cat "$AGY-staging/$GUIDE")" == "HOOK GUIDE" ]]; then
+    pass "(#17435) 13c: the run left the checkout hook's guide as written"
+else
+    fail "(#17435) 13c: the run did not leave the hook's guide alone (rc=$AGY_RC); out=$AGY_OUT"
+fi
+if ! lists_path "$AGY_RECIPE" "$GUIDE" && ! lists_path "$AGY_RECIPE" "$NEIGHBOR" \
+    && grep -q "OUTSIDE the resync-managed surfaces" <<<"$AGY_OUT"; then
+    pass "(#17435) 13c: neither the hook's guide nor its neighbour is in the recipe, and both are reported as outside the surfaces"
+else
+    fail "(#17435) 13c: the recipe or the warning misclassified the hook's files (recipe='$AGY_RECIPE'); out=$AGY_OUT"
+fi
+if [[ -n "$AGY_RECIPE" ]] && ( cd "$AGY-staging" && eval "$AGY_RECIPE" ) \
+    && [[ "$(git -C "$AGY-staging" status --porcelain -- "$GUIDE" "$NEIGHBOR")" == "?? $NEIGHBOR"$'\n'"?? $GUIDE" ]]; then
+    pass "(#17435) 13c: applying the recipe stages neither, and both stay untracked"
+else
+    fail "(#17435) 13c: applying the recipe consumed a file the run did not write (status=$(git -C "$AGY-staging" status --porcelain -- "$GUIDE" "$NEIGHBOR" | tr '\n' ';'))"
+fi
+drop_staging_of "$AGY" "$AGY-staging"
+
+echo "--- 13d: the direct-run landing hint names the backfilled guide, and a neighbour's dirt withholds it"
+# A direct run has no fresh checkout to inventory, so a neighbour the repo
+# already held reaches the classifier itself: an exact entry for the guide
+# must not admit the paths beside it. Each consumer gets one run -- dirt an
+# earlier run left (an unchanged .agents/hooks.json) is not this run's output
+# and would withhold the hint on its own.
+amd_consumer amd-direct
+cp -R "$AGY_SRC/defaults" "$AGY/defaults"
+cp "$AGY_SRC/package.json" "$AGY/package.json"
+agy_commit
+AGY_OUT="$(cd "$AGY" && LOOM_RESYNC_SKIP_USER_SCOPE=1 bash "$SCRIPT" 2>&1)"
+AGY_RC=$?
+HINT="$(grep -o 'would be: git --literal-pathspecs add -- [^)]*' <<<"$AGY_OUT" | head -1)"
+if [[ $AGY_RC -eq 0 && -f "$AGY/$GUIDE" && -n "$HINT" ]] && lists_path "$HINT" "$GUIDE"; then
+    pass "(#17435) 13d: the direct-run landing hint names .loom/AGENTS.md"
+else
+    fail "(#17435) 13d: the direct-run landing hint does not name the backfilled guide (hint='$HINT'); out=$AGY_OUT"
+fi
+# #17440: the printed command must work for an unstamped install: it names the source.
+CMD_LINE="$(sed 's/\x1b\[[0-9;]*m//g' <<<"$AGY_OUT" | grep -o '\./\.loom/scripts/land-resync-commit\.sh.*' | head -1)"
+if [[ ! -e "$AGY/.loom/install-metadata.json" && "$CMD_LINE" == *" --source "* ]]; then
+    pass "(#17440) 13d: the landing hint names --source for an unstamped install ($CMD_LINE)"
+elif [[ -e "$AGY/.loom/install-metadata.json" ]]; then
+    pass "(#17440) 13d: stamped install, hint needs no --source"
+else
+    fail "(#17440) 13d: unstamped install hint lacks --source (cmd='$CMD_LINE')"
+fi
+amd_consumer amd-direct-notes
+cp -R "$AGY_SRC/defaults" "$AGY/defaults"
+cp "$AGY_SRC/package.json" "$AGY/package.json"
+agy_commit
+printf 'team notes\n' > "$AGY/$NEIGHBOR"
+AGY_OUT="$(cd "$AGY" && LOOM_RESYNC_SKIP_USER_SCOPE=1 bash "$SCRIPT" 2>&1)"
+AGY_RC=$?
+if [[ $AGY_RC -eq 0 && -f "$AGY/$GUIDE" && "$AGY_OUT" != *"tree is dirty with only resync output"* ]]; then
+    pass "(#17435) 13d: a neighbour's untracked file withholds the landing hint"
+else
+    fail "(#17435) 13d: the hint was offered beside a neighbour's dirt (rc=$AGY_RC, out=$AGY_OUT)"
+fi
+
+echo "--- 13e: a direct resync preserves a dirty tracked guide and withholds the landing hint"
+amd_consumer amd-direct-edited
+cp -R "$AGY_SRC/defaults" "$AGY/defaults"
+cp "$AGY_SRC/package.json" "$AGY/package.json"
+printf 'committed guide\n' > "$AGY/$GUIDE"
+agy_commit
+# Even an operator edit that happens to match the template is not a backfill.
+cp "$AGY_SRC/defaults/$GUIDE" "$AGY/$GUIDE"
+AGY_OUT="$(cd "$AGY" && LOOM_RESYNC_SKIP_USER_SCOPE=1 bash "$SCRIPT" 2>&1)"
+AGY_RC=$?
+if [[ $AGY_RC -eq 0 && "$AGY_OUT" != *"tree is dirty with only resync output"* \
+    && "$AGY_OUT" != *"./.loom/scripts/land-resync-commit.sh"* ]] \
+    && cmp -s "$AGY/$GUIDE" "$AGY_SRC/defaults/$GUIDE" \
+    && [[ "$(git -C "$AGY" status --porcelain -- "$GUIDE")" == " M $GUIDE" ]] \
+    && git -C "$AGY" diff --cached --quiet; then
+    pass "a dirty tracked guide stays unstaged and suppresses the direct-run landing hint"
+else
+    fail "direct run misclassified an existing guide edit (rc=$AGY_RC, out=$AGY_OUT)"
+fi
 
 # --- summary -----------------------------------------------------------------
 echo ""
