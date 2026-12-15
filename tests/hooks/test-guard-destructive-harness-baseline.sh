@@ -65,7 +65,20 @@ BASELINE_NAMES=(
 WORK="$(mktemp -d 2>/dev/null || mktemp -d -t loom-harness-baseline)"
 trap 'rm -rf "$WORK"' EXIT
 GUARD_FIXTURE="$WORK/guard-fixture.sh"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$GUARD_FIXTURE"
+cat > "$GUARD_FIXTURE" <<'FIXTURE'
+#!/usr/bin/env bash
+echo "fixture diagnostic" >&2
+case "$(jq -r '.tool_input.command')" in
+  silent) ;;
+  context) echo '{"hookSpecificOutput":{"additionalContext":"fixture"}}' ;;
+  deny) echo '{"hookSpecificOutput":{"permissionDecision":"deny"}}' ;;
+  malformed) echo 'incomplete JSON' ;;
+  multiple) echo '{} {}' ;;
+  whitespace) printf '\n' ;;
+  error) exit 1 ;;
+esac
+FIXTURE
+chmod +x "$GUARD_FIXTURE"
 
 # The probe runs with only the environment named below, so nothing inherited
 # from the caller can stand in for a sentinel or satisfy a check.
@@ -112,6 +125,18 @@ else
   echo "       Got: ${GUARD:-<unset>}"
 fi
 
+# Exercise the real runner with a diagnostic on stderr in every case.
+for response in silent context deny malformed multiple whitespace error; do
+  case "$response" in silent|context) expected=1 ;; *) expected=0 ;; esac
+  rc=0
+  (
+    PASS=0 FAIL=0 TOTAL=0
+    assert_allow "fixture response" "$response" >/dev/null
+    [[ $TOTAL -eq 1 && $PASS -eq $expected && $FAIL -eq $((1 - expected)) ]]
+  ) || rc=$?
+  dl_assert "allow assertion classifies $response stdout with diagnostic stderr" "$rc" "Expected PASS count $expected"
+done
+
 print_summary
 PROBE
 
@@ -137,8 +162,8 @@ checked="none"
 if [[ "$probe_out" =~ $TOTAL_RE ]]; then
   checked="${BASH_REMATCH[1]}"
 fi
-check "probe asserted every expected name plus LOOM_GUARD_OVERRIDE" \
-    "$(( ${#BASELINE_NAMES[@]} + 1 ))" "$checked"
+check "probe asserted every expected name, the override, and seven guard responses" \
+    "$(( ${#BASELINE_NAMES[@]} + 1 + 7 ))" "$checked"
 
 echo ""
 echo "========================================="

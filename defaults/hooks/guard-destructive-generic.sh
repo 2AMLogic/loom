@@ -13988,10 +13988,13 @@ function write_function_header(text,   header, prefix_len, end) {
     pending_function = header
     return prefix_len + end
 }
-function write_list_scope(depth, arm,   scope, entry, clause, reader) {
+function write_list_scope(depth, segment,   scope, entry, clause, reader, arm) {
+    # GNU awk 5.2.1 can fail when an unset array element is passed directly
+    # to a function. Look up the case arm here, using zero outside a case.
+    arm = segment ? write_case_list[segment] + 0 : 0
     reader = stack_reader[_ov_depth]
     clause = control_start[control_depth]
-    scope = reader SUBSEP group_id[depth] SUBSEP (arm + 0) SUBSEP control_depth SUBSEP clause
+    scope = reader SUBSEP group_id[depth] SUBSEP arm SUBSEP control_depth SUBSEP clause
     if (!(scope in list_start)) {
         entry = group_start[depth]
         if (reader > entry) entry = reader
@@ -14318,7 +14321,7 @@ function track_write_control(text,   word, size) {
 # its body. A negated, skipped or inconclusive condition can leave either
 # directory in effect. Ignore blank lines between the command and then/do.
 function stack_condition_succeeds(last,   scope, j, nextseg) {
-    scope = write_list_scope(sw_depth, write_case_list[i])
+    scope = write_list_scope(sw_depth, i)
     if (write_negated || previous_op[scope] == "||" || control_condition[control_depth] == "until") return 0
     for (j = last; j < n && qsplit_op[j] ~ /^(;|\n)$/; j++) {
         nextseg = segs[j + 1]
@@ -14342,8 +14345,8 @@ function write_rejoin_redirects(text, first,   k) {
 # Split the simple command into words for the option and directory builtins.
 # A redirect and its operand can appear between any two words, even without spaces.
 # The target scan still handles those redirects in the original segment.
-function write_option_words(text, words, inspect_stack,   chars, size, pos, start, end, count, op, redirect, operand, c, may_have_array, array_at, redirect_effect, syntax) {
-    write_options_redirected = write_dup_uncertain = write_inputs_parsed = 0
+function write_option_words(text, words, inspect_stack, captures,   chars, size, pos, start, end, count, op, redirect, operand, c, may_have_array, array_at, redirect_effect, syntax, parent_text, resume, remainder) {
+    write_options_redirected = write_dup_uncertain = write_inputs_parsed = write_capture_inputs_parsed = 0
     write_words_complete = 0
     write_input_tail = ""
     write_has_array = write_array_may_rebind = 0
@@ -14381,8 +14384,21 @@ function write_option_words(text, words, inspect_stack,   chars, size, pos, star
             if (end == start) return 0
             operand = unmask_ws(substr(text, start, end - start))
         }
-        if (!op) words[++count] = operand
-        else {
+        if (!op) {
+            words[++count] = operand
+            # Keep the original argument for dispatch and format/option checks.
+            # A simple child capture contributes data. Check the remaining
+            # expansions for parent-shell effects and retain all redirections.
+            if (inspect_stack == "effects" && index(operand, "$(") && cwd_boundary_text(operand, 1) == "\n") {
+                remainder = operand
+                if (gsub(/\$\([[:alnum:][:blank:]_.\/:,%@=+-]*\)/, "w", remainder) && stack_data_word(remainder, 1)) {
+                    captures[count] = 1
+                    if (!resume) resume = 1
+                    parent_text = parent_text substr(text, resume, start - resume) remainder
+                    resume = end
+                }
+            }
+        } else {
             redirect = substr(text, pos, op)
             if (inspect_stack && (redirect ~ /^\{/ || !stack_data_word(operand, 1))) redirect_effect = 1
             if (redirect ~ /[<>]&$/ && !write_dup_ok(redirect, operand)) write_dup_uncertain = 1
@@ -14401,8 +14417,11 @@ function write_option_words(text, words, inspect_stack,   chars, size, pos, star
     write_words_complete = pos > size
     if (inspect_stack && !write_words_complete) write_input_tail = substr(text, pos)
     if (inspect_stack && !redirect_effect && write_words_complete) {
-        syntax = cwd_boundary_text(text, 1)
-        write_inputs_parsed = syntax != "\n" && syntax !~ /[(){};]/
+        syntax = cwd_boundary_text(resume ? parent_text substr(text, resume) : text, 1)
+        if (syntax != "\n" && syntax !~ /[(){};]/) {
+            if (resume) write_capture_inputs_parsed = 1
+            else write_inputs_parsed = 1
+        }
     }
     return count
 }
@@ -14548,7 +14567,7 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
         if (pd_form == "nocd" && !preserves_inputs) pd_arg = ""
         if (pd_form != "other" && preserves_inputs) stack_inputs_preserved[i] = 1
         pd_end = k
-        stack_scope[k] = write_list_scope(sw_depth, write_case_list[i])
+        stack_scope[k] = write_list_scope(sw_depth, i)
         stack_condition[k] = control_condition[control_depth] && stack_condition_succeeds(k)
         # Bash can report a failed PWD update after chdir has succeeded.
         stack_late_failure[k] = pd_form == "other" || write_scope_opaque(cur_chain) ||
@@ -14763,7 +14782,7 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
         sw_depth--
         sw_pending--
         if (brace_status) {
-            stack_scope[k] = write_list_scope(sw_depth, write_case_list[k])
+            stack_scope[k] = write_list_scope(sw_depth, k)
             stack_success[k] = success
             stack_failure[k] = failure
         }
@@ -14772,7 +14791,7 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
     # for scanning without ending the enclosing command or list.
     if (qsplit_nops != n - 1 || contseg[k + 1] || testseg[k] > k || write_case_syntax[k]) return
     op = qsplit_op[k]
-    scope = write_list_scope(sw_depth, write_case_list[k])
+    scope = write_list_scope(sw_depth, k)
     entry = command_start[scope]
     # The lexer marks redirection punctuation even when it is attached to a
     # command word. The parallel mask excludes arithmetic and test operands.
@@ -16285,16 +16304,9 @@ function stack_child_capture(word,   inner) {
     inner = _hd_extract_pure_cmdsubst(word)
     return inner != "" && _HD_CS_CLOSE == "" && inner ~ cwd_word_list_re()
 }
-# The caller has already checked the complete command against the word-list
-# grammar, which accepts a pure substitution inside a quoted word. Accept such
-# a word as data in the same way as a word that is only a substitution.
-function stack_embedded_capture(word) {
-    return index(word, "$(") && word ~ cwd_word_list_re()
-}
-function stack_data_operands(words, arg, count, allow_reads, allow_captures) {
+function stack_data_operands(words, arg, count, allow_reads, captures) {
     for (; arg <= count; arg++)
-        if (!stack_data_word(words[arg], allow_reads) &&
-            !(allow_captures && (stack_child_capture(words[arg]) || stack_embedded_capture(words[arg])))) return 0
+        if (!(allow_reads && captures[arg]) && !stack_data_word(words[arg], allow_reads)) return 0
     return 1
 }
 # A dynamic operand must stay one word. Extra fields can become additional
@@ -16305,6 +16317,16 @@ function stack_single_data_word(word) {
 }
 function stack_test_operand(verb, word) {
     return verb == "[[" ? stack_data_word(word, 1) : stack_single_data_word(word)
+}
+# Bash evaluates both sides of a numeric comparison as arithmetic. Literal
+# integers and the four numeric fields of its readonly version array cannot
+# name another variable or perform an assignment during that evaluation.
+function stack_numeric_operand(word,   value) {
+    value = cmdword_static(word)
+    if (!CMDW_UNKNOWN) return value ~ /^[+-]?[0-9]+$/
+    if (substr(word, 1, 1) == "\"" && substr(word, length(word)) == "\"")
+        word = substr(word, 2, length(word) - 2)
+    return (!_ov_depth || _ov_shell[_ov_depth] == "bash") && word ~ /^\$\{BASH_VERSINFO\[[0-3]\]\}$/
 }
 function stack_passive_predicate(verb, words, arg, count,   op) {
     op = verb == "[[" ? words[arg] : cmdword_static(words[arg])
@@ -16317,6 +16339,8 @@ function stack_passive_predicate(verb, words, arg, count,   op) {
         return stack_test_operand(verb, words[arg + 1])
     if (count != arg + 2) return 0
     op = verb == "[[" ? words[arg + 1] : cmdword_static(words[arg + 1])
+    if (verb == "[[" && op ~ /^-(eq|ne|lt|le|gt|ge)$/)
+        return stack_numeric_operand(words[arg]) && stack_numeric_operand(words[count])
     # File and string comparisons do not evaluate their operands as arithmetic.
     return op ~ /^(=|==|!=|-ef|-nt|-ot)$/ && stack_test_operand(verb, words[arg]) && stack_test_operand(verb, words[count])
 }
@@ -16362,15 +16386,15 @@ function stack_group_redirect_opaque(text,   words) {
     sub(/^[ \t)}]+/, "", text)
     return text == "" || write_option_words(text, words, 1) || !write_inputs_parsed
 }
-function record_stack_input(j, text, scope,   literal, name, words, count, arg, verb, allow_reads, allow_captures, k, target, parsed, complete, unshadowed) {
+function record_stack_input(j, text, scope,   literal, name, words, count, arg, verb, allow_reads, captures, capture_command, k, target, parsed, unshadowed) {
     # Grouping parentheses in a conditional only order its predicates, but the
     # word reader stops at a closing one. Reduce them to blanks first.
     if (testseg[j] && text ~ /^[ \t]*\[\[[ \t]/ && text ~ /[ \t][()][ \t]/) {
         while (match(text, /[ \t][()][ \t]/)) text = substr(text, 1, RSTART) "  " substr(text, RSTART + RLENGTH - 1)
     }
-    count = write_option_words(text, words, 1)
+    count = write_option_words(text, words, "effects", captures)
     parsed = write_inputs_parsed
-    complete = write_words_complete
+    capture_command = write_capture_inputs_parsed
     if (j in stack_group_redirect && stack_group_redirect_opaque(write_input_tail))
         invalidate_stack_inputs(stack_group_redirect[j], j)
     for (arg = 1; arg <= count; arg++) {
@@ -16394,12 +16418,9 @@ function record_stack_input(j, text, scope,   literal, name, words, count, arg, 
     # The resolver has already applied all effects of a named declaration.
     if (parsed && (j in stack_tracked_declaration) && stack_tracked_declaration[j] == verb) return
     allow_reads = write_external_command(verb) || verb ~ /^(:|true|false|echo|pwd|printf|type)$/
-    # A complete child capture can supply data without changing the parent.
-    # Restore quoted whitespace before checking the complete command.
-    allow_captures = !parsed && allow_reads && unshadowed && complete &&
-        unmask_ws(text) ~ cwd_word_list_re()
     if (parsed && verb ~ /^(test|\[|\[\[)$/ && stack_passive_test(verb, words, arg + 1, count)) return
-    if ((parsed || allow_captures) && stack_data_operands(words, arg + 1, count, allow_reads, allow_captures)) {
+    if (capture_command && allow_reads && unshadowed) parsed = 1
+    if (parsed && stack_data_operands(words, arg + 1, count, allow_reads, captures)) {
         if (verb == "printf") {
             target = stack_printf_target(words, arg + 1)
             if (target != UNK) {
