@@ -11930,19 +11930,23 @@ function apply_pipeline_option(state, change) {
     return state
 }
 # shopt consumes a list of names. Flags may be combined or separate.
-function shopt_change(words, count, first,   k, word, enable, disable, oflag, hit, names) {
-    shopt_clears_errexit = 0
+function shopt_change(words, count, first, decoded,   k, word, enable, disable, oflag, hit, names) {
+    shopt_clears_errexit = shopt_cdable = shopt_extdebug = 0
+    shopt_query = 1
     for (k = first; k <= count; k++) {
-        if (words[k] ~ /^[<>&0-9]*[<>]/) break
-        word = strip_cd_quoting(words[k])
+        if (!decoded && words[k] ~ /^[<>&0-9]*[<>]/) break
+        word = decoded ? words[k] : strip_cd_quoting(words[k])
         if (!names && word == "--") { names = 1; continue }
         if (!names && word ~ /^-/) {
-            if (word !~ /^-[suqpo]+$/) return 0
+            if (word !~ /^-[suqpo]+$/) { shopt_query = 0; return 0 }
             if (word ~ /s/) enable = 1
             if (word ~ /u/) disable = 1
             if (word ~ /o/) oflag = 1
         } else {
             names = 1
+            if (enable || disable) shopt_query = 0
+            if (!oflag && word == "cdable_vars" && enable != disable) shopt_cdable = enable ? 1 : -1
+            if (!oflag && word == "extdebug" && enable) shopt_extdebug = 1
             if (!oflag && word == "lastpipe") hit = 1
             if (oflag && word == "monitor") hit = 2
             if (oflag && disable && word == "errexit") shopt_clears_errexit = 1
@@ -13984,11 +13988,13 @@ function write_function_header(text,   header, prefix_len, end) {
     pending_function = header
     return prefix_len + end
 }
-function write_list_scope(depth, arm,   scope, entry, clause) {
+function write_list_scope(depth, arm,   scope, entry, clause, reader) {
+    reader = stack_reader[_ov_depth]
     clause = control_start[control_depth]
-    scope = group_id[depth] SUBSEP (arm + 0) SUBSEP control_depth SUBSEP clause
+    scope = reader SUBSEP group_id[depth] SUBSEP (arm + 0) SUBSEP control_depth SUBSEP clause
     if (!(scope in list_start)) {
         entry = group_start[depth]
+        if (reader > entry) entry = reader
         if (arm && write_case_entry[arm] > entry) entry = write_case_entry[arm]
         if (clause > entry) entry = clause
         command_start[scope] = list_start[scope] = entry
@@ -14049,14 +14055,16 @@ function join_directories(left, right,   count, states, j, id, seen, total, resu
     }
     return result
 }
-function replace_write_directory(path, relative, poison,   count, states, j, id, cwd, top, result) {
+function replace_write_directory(path, relative, new_top,   count, states, j, id, cwd, top, result) {
     count = split(cur_dirs, states, " ")
     for (j = 1; j <= count; j++) {
         id = states[j]
         cwd = directory_path[id]
-        top = poison ? -1 : directory_top[id]
-        if (!relative && path != "") cwd = path
-        else if (cwd != "" && cwd != UNK) cwd = cwd "/" path
+        top = new_top == "" ? directory_top[id] : new_top
+        if (path != "") {
+            if (!relative) cwd = path
+            else if (cwd != "" && cwd != UNK) cwd = cwd "/" path
+        }
         result = join_directories(result, directory_state(cwd, top))
     }
     cur_dirs = result
@@ -14066,6 +14074,13 @@ function save_write_directory(entry) {
 }
 function restore_write_directory(entry) {
     cur_dirs = entry_cwd[entry]
+}
+function save_write_state(entry) {
+    save_write_directory(entry)
+    entry_cwd_change[entry] = cwd_change
+    entry_stack_change[entry] = stack_change
+    save_write_options(entry)
+    entry_functions[entry] = function_top
 }
 function restore_write_state(entry) {
     restore_write_directory(entry)
@@ -14122,9 +14137,6 @@ function assume_write_option_success(scope, change) {
     if (change == 1 || change == -1) {
         write_lastpipe = change > 0
         success_lastpipe[scope] = 1
-    } else if (change == 3 || change == -3) {
-        write_cdable_vars = change > 0 ? "on" : "cleared"
-        success_cdable_vars[scope] = 1
     } else {
         write_monitor = change > 0
         success_monitor[scope] = 1
@@ -14144,6 +14156,7 @@ function join_write_options(scope) {
     delete success_option[scope]
     delete pending_posix[scope]
     delete pending_allexport[scope]
+    delete pending_cdable_vars[scope]
 }
 # A child restores its entry in the binding journal. Lookup also reports
 # whether a readonly mark or an opaque call can affect the definition.
@@ -14203,7 +14216,7 @@ function write_external_command(verb) {
         !index(shell_words, "\n" verb "\n")
 }
 function command_preserves_options(verb) {
-    return verb ~ /^(:|true|false|test|\[|return|echo|printf|pwd|cd|pushd|popd)$/ || write_external_command(verb)
+    return verb ~ /^(:|true|false|test|\[|return|echo|printf|pwd|type|cd|pushd|popd)$/ || write_external_command(verb)
 }
 # Only the first equals sign is syntax. Decode the value with the shell
 # word reader, then keep literals the path resolver can substitute verbatim.
@@ -14331,6 +14344,7 @@ function write_rejoin_redirects(text, first,   k) {
 # The target scan still handles those redirects in the original segment.
 function write_option_words(text, words, inspect_stack,   chars, size, pos, start, end, count, op, redirect, operand, c, may_have_array, array_at, redirect_effect, syntax) {
     write_options_redirected = write_dup_uncertain = write_inputs_parsed = 0
+    write_words_complete = 0
     write_input_tail = ""
     write_has_array = write_array_may_rebind = 0
     write_hd_count = write_hd_stdin = write_hd_strip = 0
@@ -14384,8 +14398,9 @@ function write_option_words(text, words, inspect_stack,   chars, size, pos, star
     }
     # For stack input proofs, require a complete simple command with
     # passive redirect operands. Group syntax belongs to the enclosing scan.
-    if (inspect_stack && pos <= size) write_input_tail = substr(text, pos)
-    if (inspect_stack && !redirect_effect && pos > size) {
+    write_words_complete = pos > size
+    if (inspect_stack && !write_words_complete) write_input_tail = substr(text, pos)
+    if (inspect_stack && !redirect_effect && write_words_complete) {
         syntax = cwd_boundary_text(text, 1)
         write_inputs_parsed = syntax != "\n" && syntax !~ /[(){};]/
     }
@@ -14438,7 +14453,7 @@ function stack_errexit_context(   frame, depth, start, end, before, after) {
 }
 # Apply a function or option change. A directory-stack builtin is returned
 # to the cwd tracker with its operands from the same simple command.
-function record_write_command(word, text,   verb, changed, value, scope, conditional, words, count, arg, binding, k, known, moves, posix, allexport, limit, preserves_inputs, simple, option) {
+function record_write_command(word, text,   verb, changed, value, scope, conditional, words, count, arg, binding, k, known, moves, posix, allexport, limit, preserves_inputs, simple, opt, options, cdable) {
     if (text == "") {
         verb = cmdword_static(word)
         if (verb !~ /^(pushd|popd|:|true|false|test|\[|exit|shopt|set|unset|readonly|declare|typeset|eval|source|\.|builtin|command|read|umask)$/ &&
@@ -14557,25 +14572,24 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
         else if (set_errexit == 1 && write_inputs_parsed && !write_options_redirected &&
             !write_command_prefixed && !glued && stack_errexit_context() && !conditional_write_context(verb))
             write_errexit = 1
-    } else {
-        changed = pipeline_option_change(verb, words, count, arg)
-        # Only Bash provides shopt. An sh reader may be a different shell.
-        if (verb == "shopt") {
+    } else if (verb == "shopt") {
+        for (opt = arg; opt <= count; opt++) {
+            options[opt] = cmdword_static(words[opt])
+            if (CMDW_UNKNOWN) break
+        }
+        if (binding_uncertain || opt <= count) {
+            write_lastpipe = write_monitor = -1
+            write_errexit = 0
+        } else if (!quoted_write_input(i) || _ov_shell[_ov_depth] == "bash") {
+            changed = shopt_change(options, count, arg, 1)
             if (shopt_clears_errexit) write_errexit = 0
-            if (binding_uncertain || !stack_data_operands(words, arg, count, 0)) {
-                write_lastpipe = write_monitor = -1
-                write_errexit = changed = 0
-            } else if (quoted_write_input(i) && _ov_shell[_ov_depth] != "bash") changed = 0
-            else if (simple && !_ov_depth && direct_shell_segment(i) && count == arg + 1 &&
-                cmdword_static(words[arg + 1]) == "cdable_vars") {
-                option = cmdword_static(words[arg])
-                if (option == "-u" || option == "-s") {
-                    changed = option == "-s" ? 3 : -3
-                    stack_inputs_preserved[i] = 1
-                }
+            if (simple && ((!_ov_depth && direct_shell_segment(i)) || fresh_bash_input()) &&
+                (shopt_query || (shopt_cdable && !shopt_extdebug))) {
+                cdable = shopt_cdable
+                stack_inputs_preserved[i] = 1
             }
         }
-    }
+    } else changed = pipeline_option_change(verb, words, count, arg)
     if (posix && (binding_uncertain || posix == 2)) {
         write_posix = -1
         posix = 0
@@ -14584,8 +14598,13 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
         write_allexport = -1
         allexport = 0
     }
-    if (!changed && !posix && !allexport && verb !~ /^(unset|readonly|declare|typeset)$/) return ""
+    if (!changed && !posix && !allexport && !cdable && verb !~ /^(unset|readonly|declare|typeset)$/) return ""
     conditional = write_options_redirected || write_command_prefixed || glued || write_negated || conditional_write_context(verb)
+    if (cdable) {
+        write_cdable_vars = conditional ? "unknown" : (cdable > 0 ? "on" : "cleared")
+        if (conditional && assignment_success_end(k))
+            pending_cdable_vars[write_list_scope(sw_depth, 0)] = cdable
+    }
     if (allexport && write_allexport != (allexport > 0)) {
         if (conditional && assignment_success_end(k))
             pending_allexport[write_list_scope(sw_depth, 0)] = allexport
@@ -14606,9 +14625,6 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
     if (changed == 1 || changed == -1) {
         if (write_lastpipe == value) return ""
         write_lastpipe = conditional ? -1 : value
-    } else if (changed == 3 || changed == -3) {
-        write_cdable_vars = conditional ? "unknown" : (value ? "on" : "cleared")
-        if (conditional && !assignment_success_end(k)) return ""
     } else {
         if (write_monitor == value) return ""
         write_monitor = conditional ? -1 : value
@@ -14782,9 +14798,14 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
         write_allexport = pending_allexport[scope] > 0
         success_allexport[scope] = 1
     }
+    if (op == "&&" && pending_cdable_vars[scope]) {
+        write_cdable_vars = pending_cdable_vars[scope] > 0 ? "on" : "cleared"
+        success_cdable_vars[scope] = 1
+    }
     delete success_option[scope]
     delete pending_posix[scope]
     delete pending_allexport[scope]
+    delete pending_cdable_vars[scope]
     if (op ~ /^(;|&|\n|\|\|)$/) join_write_options(scope)
     stage_in_parent = !pipeline_stage_is_child(op, prev == "|", options_at_entry)
     if (op == "&") restore_write_state(list_start[scope])
@@ -15286,6 +15307,23 @@ function direct_stack_variable(name) {
     return name ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && name !~ /^(IFS|DIRSTACK)$/ &&
         !scoped_attribute(write_var_key(name), cur_chain, scoped_transform, 1)
 }
+# The assignment resolver owns the named binding. A simple command
+# substitution runs in a child and contributes only its output to that name.
+# Require the complete assignment list so redirects, arithmetic and active
+# expansions in a neighbouring word still take the conservative path.
+function stack_assignment_list(words, count,   k, eq, name, rhs, inner) {
+    if (!count || !write_words_complete || write_has_array || write_options_redirected || enclosing_function[sw_depth]) return 0
+    for (k = 1; k <= count; k++) {
+        eq = index(words[k], "=")
+        name = substr(words[k], 1, eq - 1)
+        if (!direct_stack_variable(name) || shell_owned_variable(name)) return 0
+        rhs = substr(words[k], eq + 1)
+        if (stack_data_word(rhs, 1)) continue
+        inner = _hd_extract_pure_cmdsubst(rhs)
+        if (inner == "" || _HD_CS_CLOSE != "" || inner !~ cwd_word_list_re()) return 0
+    }
+    return 1
+}
 # A plain read only writes the named scalar destinations, or REPLY when
 # none are given. Options that can invoke other machinery stay opaque.
 function record_read_bindings(words, arg, count, last,   word, k, name, names) {
@@ -15439,6 +15477,7 @@ function record_write_assignments(text, control_prefixed,   words, count, first,
     first = 1
     while (first <= count && words[first] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) first++
     if (first > count) {
+        if (stack_assignment_list(words, count)) stack_inputs_preserved[i] = 1
         conditional = control_prefixed || conditional_write_context() || (write_has_array && write_negated)
         redirected = write_options_redirected
         if (conditional && redirected) {
@@ -15696,16 +15735,23 @@ function enter_write_heredoc(   name, chain, kind, end, direct, parent, expansio
     _ov_kind[_ov_depth] = kind
     _ov_shell[_ov_depth] = direct ? _pv_shell : ""
     _ov_quoted[_ov_depth] = direct && _pv_quoted
+    stack_reader[_ov_depth] = stack_reader[_ov_depth - 1]
     # Variable expansion in an unquoted body can belong to the parent.
     # Shell options belong to the reader even in that case. Negative entry
     # indexes keep the parent snapshot separate from the first body command.
     if (kind == "child" || kind == "uncertain") {
-        save_write_options(-i)
+        if (_ov_shell[_ov_depth] == "bash" && _ov_quoted[_ov_depth] && !expansion && interpreter_scope[chain] == "fresh") {
+            # The new Bash inherits cwd and starts with an empty directory stack.
+            stack_reader[_ov_depth] = i
+            save_write_state(-i)
+            replace_write_directory("", 0, 0)
+        } else save_write_options(-i)
         write_lastpipe = direct ? launch_lastpipe : -1
         write_monitor = direct ? launch_monitor : -1
         write_posix = direct ? launch_posix : -1
         write_allexport = direct ? launch_allexport : -1
         write_errexit = 0
+        write_cdable_vars = "unknown"
     }
 }
 function _asg_prepass(   i, s, kind, fh, pending_header, base, q0, real, pd, k, m, f, lead, closedf, hd_depth, hd_end, hd_owner, capture, words, first, last) {
@@ -15865,6 +15911,9 @@ function direct_shell_segment(i) {
 }
 function quoted_write_input(i) {
     return _ov_depth && _ov_quoted[_ov_depth] && _asg_hdinput[i] == _ov_end[_ov_depth]
+}
+function fresh_bash_input() {
+    return quoted_write_input(i) && stack_reader[_ov_depth] == _ov_start[_ov_depth]
 }
 # Resolve the enclosing shell at scan time, when the pipeline options at
 # each opener have been captured. A compound final stage keeps its entry
@@ -16310,7 +16359,7 @@ function record_stack_input(j, text, scope,   literal, name, words, count, arg, 
     if (parsed && (j in stack_tracked_declaration) && stack_tracked_declaration[j] == verb) return
     # External commands and output builtins take data. Other builtins can
     # interpret an argument as an option, shell expression or variable name.
-    allow_reads = verb ~ /^(:|true|false|echo|pwd|printf)$/ || write_external_command(verb)
+    allow_reads = verb ~ /^(:|true|false|echo|pwd|printf|type)$/ || write_external_command(verb)
     if (parsed && verb ~ /^(test|\[|\[\[)$/ && stack_passive_test(verb, words, arg + 1, count)) return
     if (parsed && stack_data_operands(words, arg + 1, count, allow_reads)) {
         if (verb == "printf") {
@@ -16328,8 +16377,14 @@ function record_stack_input(j, text, scope,   literal, name, words, count, arg, 
         }
         if (verb == "set") return
         if (verb == "shopt") {
-            for (k = arg + 1; k <= count; k++)
-                if (cmdword_static(words[k]) ~ /^(cdable_vars|extdebug)$/) break
+            # The option reader records definite settings. An unproved
+            # invocation can change the current bit, and a later explicit
+            # setting in this shell can establish it again.
+            for (k = arg + 1; k <= count; k++) {
+                target = cmdword_static(words[k])
+                if (target == "extdebug") break
+                if (target == "cdable_vars") write_cdable_vars = "unknown"
+            }
             if (k > count) return
         }
         if (verb ~ /^(export|readonly|unset|declare|typeset)$/ &&
@@ -16339,7 +16394,7 @@ function record_stack_input(j, text, scope,   literal, name, words, count, arg, 
         }
     }
     if (verb == "printf") stack_input_effect[scope, "popd"] = j
-    if (verb == "shopt") stack_input_effect[scope, "cdable_vars"] = j
+    if (verb == "shopt") write_cdable_vars = "unknown"
     invalidate_stack_inputs(scope, j)
 }
 # A redirect attached to a group opens before the first command inside.
@@ -16363,30 +16418,40 @@ function stack_group_input_barrier(   frame, end, text, barrier) {
 # stage with uncertain lastpipe can change its parent, so its effects must
 # still be visible there.
 function stack_pipeline_chain(chain,   path) {
-    path = ","
+    path = stack_reader[_ov_depth] ? ",h" stack_reader[_ov_depth] "," : ","
     while (match(chain, /p[sf][0-9]+,/)) {
         path = path substr(chain, RSTART, RLENGTH)
         chain = substr(chain, RSTART + RLENGTH)
     }
     return path
 }
-# Descendants inherit effects recorded in their group and pipeline ancestors.
-function stack_input_barrier(kind, name,   j, text, pipe, group, scope, effect, binding, barrier) {
-    while (stack_input_checked < i - 1) {
-        j = stack_input_checked + 1
-        text = write_rejoin_redirects(j in stack_input_text ? stack_input_text[j] : wsegs[j], j)
-        if (write_redirect_end >= i) break
-        stack_input_checked = write_redirect_end
-        if (!stack_inputs_preserved[j]) record_stack_input(j, text, stack_input_scope[j] SUBSEP stack_input_pipe[j])
+# Finish a command before leaving its shell or applying the next command.
+# Attribute and dispatch checks must use the bindings visible when it ran.
+function finish_stack_input(j,   text) {
+    if (!stack_input_first) {
+        stack_input_first = j
+        stack_command_text = stack_input_text
+        stack_command_scope = stack_shell[sw_depth] SUBSEP stack_input_pipe[j]
     }
+    if (write_redirect_cut(j)) return
+    if (!stack_inputs_preserved[stack_input_first]) {
+        text = write_rejoin_redirects(stack_command_text, stack_input_first)
+        record_stack_input(stack_input_first, text, stack_command_scope)
+    }
+    stack_input_first = 0
+}
+# A reader inherits the launch directory. Its local binding and option
+# effects are independent of earlier commands in the launching shell.
+function stack_input_barrier(kind, name,   pipe, group, scope, effect, binding, barrier) {
     for (pipe = stack_input_pipe[i]; pipe != ""; pipe = parent_write_chain(pipe)) {
-        for (group = stack_input_scope[i]; ; group = stack_shell_parent[group]) {
+        for (group = stack_shell[sw_depth]; ; group = stack_shell_parent[group]) {
             scope = group SUBSEP pipe
             effect = stack_input_effect[scope, kind]
             if (effect > barrier) barrier = effect
             if (name != "" && (binding = stack_variable_effect[scope, name]) > barrier) barrier = binding
             if (!group) break
         }
+        if (pipe ~ /,h[0-9]+,$/) break
     }
     if (sw_depth && kind ~ /^(scalar|swap|CDPATH)$/) {
         effect = stack_group_input_barrier()
@@ -16456,12 +16521,11 @@ function pushd_form(words, arg, count, passive,   word, value, nocd, endopts, pa
 # search path is different from the empty path, which searches only cwd.
 function stack_search_path(   first, count, words, j, word, literal, name, key, value) {
     # An explicit setting depends on resolving shopt in this shell.
-    if (write_scope_opaque(cur_chain) || _ov_depth || write_cdable_vars !~ /^(off|cleared)$/ ||
-        stack_input_barrier("cdable_vars") ||
+    if (write_scope_opaque(cur_chain) || (_ov_depth && !fresh_bash_input()) || write_cdable_vars !~ /^(off|cleared)$/ ||
         (write_cdable_vars == "cleared" && stack_input_barrier("opaque"))) return UNK
     name = write_var_key("CDPATH")
     key = scoped_binding_key(name, cur_chain)
-    if (enclosing_function[sw_depth]) value = UNK
+    if (enclosing_function[sw_depth] || (_ov_depth && !(key in scoped_value))) value = UNK
     else value = key == "" ? ENVIRON["CDPATH"] : write_value(name, cur_chain, UNK)
     if (stack_input_barrier("CDPATH", "CDPATH") > scoped_assignment_at[key]) value = UNK
     first = glued ? glued : i
@@ -16826,6 +16890,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         escape_cursor = 1
         segment_end = 0
         for (i = 1; i <= n; i++) {
+            if (i > 1) finish_stack_input(i - 1)
+            stack_input_text = wsegs[i]
             seg = segs[i]
             if (deferred_end && i > deferred_end) finish_assignments()
             if ((i - 1) in pipeline_count) join_pipeline_bindings(i - 1)
@@ -16833,7 +16899,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # Apply the prior command boundary before switching interpreters.
             # A shell group can still restore its entry directory afterwards.
             if (pend_unknown || pend_stack_unknown) {
-                replace_write_directory(pend_unknown ? UNK : "", 0, pend_stack_unknown)
+                replace_write_directory(pend_unknown ? UNK : "", 0, pend_stack_unknown ? -1 : "")
                 pend_unknown = pend_stack_unknown = 0
             }
             if (i > 1) write_boundary(i - 1)
@@ -16844,7 +16910,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 if (_ov_kind[_ov_depth] == "uncertain") {
                     join_write_bindings(closed_chain, parent_write_chain(closed_chain))
                     merge_write_options(-_ov_start[_ov_depth])
-                } else if (_ov_kind[_ov_depth] == "child") restore_write_options(-_ov_start[_ov_depth])
+                } else if (_ov_kind[_ov_depth] == "child") {
+                    if (stack_reader[_ov_depth] == _ov_start[_ov_depth]) restore_write_state(-_ov_start[_ov_depth])
+                    else restore_write_options(-_ov_start[_ov_depth])
+                }
                 _ov_depth--
             }
             if (i == _pv_start || (i in body_kind)) {
@@ -16865,15 +16934,10 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
 
             if (!redir_entry[i - 1]) write_negated = 0
             simple_start = 1
-            save_write_directory(i)
-            entry_cwd_change[i] = cwd_change
-            entry_stack_change[i] = stack_change
-            save_write_options(i)
-            entry_functions[i] = function_top
+            save_write_state(i)
             # A redirect fragment belongs to the segment that opened it.
             if (!redir_entry[i - 1]) cur_chain = _asg_segment_chain(i)
             stack_input_pipe[i] = stack_pipeline_chain(cur_chain)
-            stack_input_scope[i] = stack_shell[sw_depth]
             if (heredoc_delimiter) continue
 
             # Strip group openers to reach the command word. Parentheses run
@@ -16931,7 +16995,6 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 emit_redirs(cur_dirs)
                 seg = substr(seg, _swo)
             }
-            stack_input_scope[i] = stack_shell[sw_depth]
             if (!testseg[i] && sw_depth > 0 && seg ~ /[)}]/) {
                 group_text = substr(wsegs[i], origlen - length(seg) + 1)
                 if (write_case_parens[i])
@@ -16967,11 +17030,11 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # same-line then/else or case pattern may precede the assignment.
             assign_start = origlen - length(seg) + 1
             if (assign_start > 1 && substr(wsegs[i], 1, assign_start - 1) ~ /^[ \t({]+$/)
-                stack_input_text[i] = substr(wsegs[i], assign_start)
+                stack_input_text = substr(wsegs[i], assign_start)
             control_prefixed = simple_start > assign_start
             assign_text = write_assignment_text[i] = substr(wsegs[i], control_prefixed ? simple_start : assign_start)
             if (control_prefixed && !write_case_body[i] && !sudo_stripped)
-                stack_input_text[i] = assign_text
+                stack_input_text = assign_text
             declaration = ""
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
                 declaration = substr(wsegs[i], origlen - length(seg) + 1)

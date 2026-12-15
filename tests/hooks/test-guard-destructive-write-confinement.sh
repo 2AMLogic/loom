@@ -2946,6 +2946,58 @@ assert_deny_reason_matches "write-confinement (#16995): function lookup also app
     'Unknown working directories' "$WT_LINKED_DIR"
 
 # Proven stack inputs survive ordinary lookup, control syntax and quoting.
+# These commands determine a revision or inspect the shell without changing
+# the directory inputs used by a later worktree-local build.
+assert_allow "write-confinement (#16995): capturing the revision preserves the directory search path" \
+    'revision=$(git rev-parse --short HEAD); pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a quoted capture preserves an unrelated directory binding" \
+    'build_dir=src; ref=HEAD; revision="$(git rev-parse "$ref")"; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): looking up an executable with type preserves the directory search path" \
+    'type -P git >/dev/null && pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): capturing output in CDPATH leaves its value unknown" \
+    'CDPATH=$(git rev-parse --short HEAD); pushd src && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): the result of the capture cannot prove its own directory" \
+    'revision=$(git rev-parse --short HEAD); pushd "$revision" && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): an option query preserves a subsequent explicit clear" \
+    'shopt -q cdable_vars; shopt -u cdable_vars; CDPATH= pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): printing a cleared option preserves the search settings" \
+    'shopt -u cdable_vars; shopt -p cdable_vars; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a later clear supersedes a prefixed option mutation" \
+    'MODE=debug shopt -s cdable_vars; shopt -u cdable_vars; CDPATH= pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): querying an enabled directory option leaves it enabled" \
+    'shopt -s cdable_vars; shopt -q cdable_vars; CDPATH= pushd src && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): quiet mode can accompany a directory option mutation" \
+    'shopt -qs cdable_vars; CDPATH= pushd src && mkdir -p artifacts' 'Unknown working directories' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a Bash heredoc establishes its own directory settings" \
+    "bash <<'BUILD'
+shopt -u cdable_vars
+CDPATH= pushd src && mkdir -p artifacts
+BUILD" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a Bash heredoc reads a preceding child-local search path" \
+    "bash <<'BUILD'
+shopt -u cdable_vars
+CDPATH=.
+pushd src && mkdir -p artifacts
+BUILD" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): clearing a heredoc option leaves the parent option enabled" \
+    "shopt -s cdable_vars; bash <<'BUILD'
+shopt -u cdable_vars
+BUILD
+CDPATH= pushd src && mkdir -p artifacts" 'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a Bash heredoc with an unknown search path stays unresolved" \
+    "bash <<'BUILD'
+shopt -u cdable_vars
+CDPATH=\$search_path pushd src && mkdir -p artifacts
+BUILD" 'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): the launching shell keeps its cwd after a Bash heredoc" \
+    "bash <<'BUILD'
+shopt -u cdable_vars
+CDPATH= pushd src || exit
+BUILD
+mkdir -p artifacts" "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16995): command lookup preserves CDPATH" \
     'command -v git >/dev/null && pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a quoted lookup option preserves CDPATH" \
