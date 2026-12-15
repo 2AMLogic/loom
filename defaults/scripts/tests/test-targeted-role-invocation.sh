@@ -233,6 +233,10 @@ expect "judge-claim.md documents forge verdict-proof --protected-second-review" 
 expect "minimal judge: gates loom:pr second review through forge verdict-proof --protected-second-review" "$minimal_judge" 'loom-daemon forge verdict-proof <PR> --protected-second-review'
 expect "minimal judge: keeps full Review Bar architectural trajectory mandate" "$minimal_judge" "Judge **runtime reality and architectural trajectory**, not checklist ceremony"
 expect "minimal judge: keeps already_judged noop otherwise" "$minimal_judge" "\`noop\` / \`already_judged\`"
+expect "minimal judge: a failed eligibility probe is failed / probe_failed" "$minimal_judge" "exit \`1\`/\`2\` -> \`failed\`/\`probe_failed\`"
+for f in "$CMDS/judge-claim.md" "$SKILLS/loom-judge/references/judge-claim.md"; do
+    expect "${f#"$REPO_ROOT/"}: UNREAD or unsupported eligibility probe is probe_failed" "$(<"$f")" "report \`failed\` / \`probe_failed\`"
+done
 before "minimal judge: verdict-proof check precedes PR lease claim" "$minimal_judge" "loom-daemon forge verdict-proof <PR> --protected-second-review" "loom-daemon lease pr claim <PR> --role judge"
 doc_text="$(<"$DOC")"
 expect "targeted-role-invocation doc: names --protected-second-review gate" "$doc_text" 'loom-daemon forge verdict-proof <N> --protected-second-review'

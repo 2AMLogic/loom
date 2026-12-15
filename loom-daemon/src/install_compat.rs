@@ -119,12 +119,12 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// `defaults/.claude/commands/loom/judge.md`, `judge-claim.md`) gate
 /// protected-merge second-review claims with
 /// `forge verdict-proof --protected-second-review --for-runtime` (#16709).
-/// Its provisional floor is 0.20.138 (`VERSION` + 1, #14985).
+/// Its provisional floor is 0.20.139 (`VERSION` + 1, #14985).
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.138";
+pub const REQUIRES_DAEMON: &str = "0.20.139";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
