@@ -1204,8 +1204,11 @@ fn pull_markers(
             }
             continue;
         };
-        let markers =
+        let mut markers =
             PullMarkers::from_trusted_bounded(&trusted, &repo.slug, row.number, thrash_heads);
+        if !repo.supports_independent_review() {
+            markers.second_review = None;
+        }
         cache().insert(key, ThreadEntry::new(row, trust, markers.clone()));
         out.insert(row.number, markers);
     }

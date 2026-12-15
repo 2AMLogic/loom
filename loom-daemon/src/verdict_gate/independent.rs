@@ -647,6 +647,8 @@ pub(crate) struct ProtectedSecondReview<'a> {
     pub extra_skip_labels: &'a [String],
     /// Whether the caller holds the winning live Judge lease.
     pub owns_judge_lease: bool,
+    /// Whether the forge can record the dispatch-bound lease a review requires.
+    pub supports_independent_review: bool,
     /// Live PR body text (for superseding park checks).
     pub pr_body: Option<&'a str>,
     /// Optional `--for-runtime` override (`None` falls back to `LOOM_RUNTIME`).
@@ -686,6 +688,7 @@ pub(crate) fn ordinary_approval_noop(
 /// `step_dispatch::gather`) by composing the same shared leaf helpers:
 /// - the PR is open and passes dispatch's label checks together with its
 ///   linked open issues (a Judge may reattach to its own PR claim);
+/// - the forge can record a dispatch-bound Judge lease;
 /// - `loom:pr` and `loom:blocked` stand, with no `loom:sequenced`,
 ///   `loom:review-requested`, `loom:changes-requested`, `loom:frozen` or
 ///   `loom:operator*` park label;
@@ -776,6 +779,9 @@ pub(crate) fn protected_second_review(
     };
     if wanted.exclude_runtimes.iter().any(|r| r == &runtime) {
         return noop("runtime-already-counted: this runtime has already approved the live head");
+    }
+    if !req.supports_independent_review {
+        return noop("label-only-lease: this forge cannot record dispatch-bound Judge approvals");
     }
     // The dispatcher skips a PR with a confirmed merge-queue entry; a PR that
     // entered the queue between dispatch and claim must not take a Judge lease.

@@ -24,6 +24,9 @@ loads). This doc carries the reasoning, the outcome vocabulary, and the audit.
 | Doctor | none (as Judge) | one live read of `forge pr view <N>` (#14939): its non-zero exit names an issue number or a failed read | same read: `CLOSED` or `MERGED`, `loom:frozen`, any `loom:operator*` label → refuse; `.headRefOid` is the claim's head | `lease pr claim --role doctor`, then `loom:treating` | `claim-staleness.sh check --label loom:treating` |
 | Builder | none (as Judge) | `forge check-claim <N>` → `TARGET_IS_PR` | same probe → `CLOSED`, `FROZEN`, `OPERATOR`, `TRACKER`, `OPEN_PR`, `MERGED_PR`, `TRIAGE`; a hard-exclusion label → refuse | `loom:issue` → `loom:building`; `worktree.sh` runs `lease ensure` | `check-claim`'s `BUILDING` / `LEASE_ALREADY_HELD` / `BRANCH_EXISTS`, unless the invoker holds the claim |
 
+Protected Judge reviews require a dispatch-bound PR lease. On Gitea, where
+leases are label-only, the protected hold stays with Champion.
+
 Before admitting a protected Judge review, the gate re-reads the open issues
 linked by the PR body or its same-repository Builder branch. A frozen linked
 issue blocks the claim. An operator hold binds through a closing link,

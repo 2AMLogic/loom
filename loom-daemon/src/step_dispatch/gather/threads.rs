@@ -60,6 +60,11 @@ impl ForgeRepo {
         matches!(self.endpoint, Endpoint::GitHub(_))
     }
 
+    /// A protected review needs the dispatch record that a GitHub PR lease writes.
+    pub(super) fn supports_independent_review(&self) -> bool {
+        matches!(self.endpoint, Endpoint::GitHub(_))
+    }
+
     #[cfg(test)]
     pub(super) fn gitea(root: &Path, slug: &str) -> Self {
         Self {
@@ -142,19 +147,8 @@ impl ForgeRepo {
         let _discovery = crate::gh_invocation::purpose::discovery();
         let path = format!("repos/{}/issues/{pr}/comments", self.slug);
         match &self.endpoint {
-            // Gitea's issue comment endpoint returns the entire thread in one response.
             Endpoint::Gitea(_) if page.is_none() => {
-                let (status, value, total) =
-                    crate::gitea_read::read_counted(&self.root, &path).ok()?;
-                let Value::Array(records) = value else {
-                    return None;
-                };
-                (status == 200).then_some(RecordPage {
-                    records,
-                    next: None,
-                    total,
-                    hidden: false,
-                })
+                crate::comment_trust::records::fetch_gitea_comment_page(&self.root, &path)
             }
             Endpoint::GitHub(_) => {
                 let page = page.copied().unwrap_or(1);

@@ -385,13 +385,19 @@ fn read_pull(repo: &str, pr: u64, root: &Path) -> Option<Value> {
 
 /// The PR's trusted comments on the configured forge. `None` when unreadable.
 fn read_trusted_comments(repo: &str, pr: u64, root: &Path) -> Option<Vec<Value>> {
+    use crate::comment_trust::records::{self, pages::RecordListing};
+
     if crate::gitea_read::on_gitea(root) {
-        let doc = crate::gitea_read::read_page(root, &format!("repos/{repo}/issues/{pr}/comments"))
-            .ok()?;
-        let raw = serde_json::to_vec(&doc).ok()?;
-        return crate::comment_trust::TrustPolicy::for_root(root).trusted_listing(&raw);
+        let path = format!("repos/{repo}/issues/{pr}/comments");
+        let policy = crate::comment_trust::TrustPolicy::for_root(root);
+        let mut listing = RecordListing::default();
+        let complete = listing.read_page(
+            |_| records::fetch_gitea_comment_page(root, &path),
+            |record| policy.trusts_json(record),
+        )?;
+        return complete.then_some(listing.records);
     }
-    crate::comment_trust::records::fetch_trusted_comments(repo, &pr.to_string(), root, false)
+    records::fetch_trusted_comments(repo, &pr.to_string(), root, false)
 }
 
 /// Whether the dispatcher's queue-membership read confirms `pr` is in the merge
@@ -543,6 +549,7 @@ pub(crate) fn verdict_proof(
                 labels: labels.as_deref(),
                 extra_skip_labels: &extra_skip_labels,
                 owns_judge_lease,
+                supports_independent_review: !crate::gitea_read::on_gitea(&root),
                 pr_body,
                 for_runtime,
                 thrash_heads,
