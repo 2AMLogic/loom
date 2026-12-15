@@ -6143,6 +6143,26 @@ BODY
 )\"
 echo sample > \"\$REPORT\"" "$WT_LINKED_DIR"
 
+# #16962 review follow-ups: a failed push or pop leaves the incoming directory
+# to the || branch; a literal scalar names the pushed directory; a no-argument
+# swap exchanges two known directories.
+assert_allow "write-confinement (#16962): wrapped pushd to main || write fallback writes in the incoming worktree" \
+    "command pushd \"$WT_REPO_LINKED\" >/dev/null || echo hi > fallback" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): wrapped popd with failing redirect || write fallback writes in the pushed dir" \
+    "pushd src >/dev/null; command popd <missing || echo hi > fallback" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16962): pushd main && write f still writes in main" \
+    "command pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > f" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16962): fallback then later write is uncertain (pushd main || true; write f)" \
+    "command pushd \"$WT_REPO_LINKED\" >/dev/null || true; echo hi > f" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): literal scalar operand of pushd keeps the tracked directory" \
+    'dir=src; pushd "$dir" >/dev/null && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16962): unproven scalar operand of pushd denies relative write" \
+    'pushd "$dir" >/dev/null && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): pushd src; pushd (swap) writes in the worktree root" \
+    "pushd src >/dev/null; pushd >/dev/null; echo hi > a.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16962): pushd main; pushd (swap); popd lands in main" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; pushd >/dev/null; popd >/dev/null; echo hi > a.txt" "$WT_LINKED_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 

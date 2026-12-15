@@ -15816,11 +15816,22 @@ function popd_form(words, arg, count,   value, nocd, endopts) {
 }
 # Record a directory only for a single proven pathname. A stack operation
 # may change the saved entries even when it leaves the cwd alone.
-function pushd_form(words, arg, count,   value, endopts, j) {
+function pushd_form(words, arg, count,   value, endopts, j, unknown, quoted, resolved) {
     if (arg <= count && cmdword_static(words[arg]) == "--") { endopts = 1; arg++ }
-    if (arg > count) return "other"  # swap
+    if (arg > count) {
+        # A swap exchanges the cwd and the saved top. Both must be proven.
+        if (!pd_poisoned && pd_top && curcwd != UNK && entry_cwd[pd_top] != UNK) return "swap"
+        return "other"
+    }
     value = cmdword_static(words[arg])
-    if (CMDW_UNKNOWN || words[arg] ~ /^(#|[<>]\()/) return "other"
+    unknown = CMDW_UNKNOWN
+    # A scalar assigned a literal earlier in this command names one directory.
+    if (unknown && arg == count && words[arg] ~ /^"?\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"?$/) {
+        quoted = strip_cd_quoting(words[arg])
+        resolved = resolve_var(quoted)
+        if (resolved != quoted && resolved !~ /[$`\\ \t*?\[\]]/) { value = resolved; unknown = 0 }
+    }
+    if (unknown || words[arg] ~ /^(#|[<>]\()/) return "other"
     if (!endopts && value == "-n") return arg == count ? "unchanged" : "nocd"
     if (!endopts && value ~ /^[-+]/)
         return arg == count && value ~ /^\+0+$/ ? "unchanged" : "other"
@@ -16102,6 +16113,19 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # A shell group can still restore its entry directory afterwards.
             if (pend_unknown) { curcwd = UNK; pend_unknown = 0 }
             if (i > 1) write_boundary(i - 1)
+            if (i > 1 && stack_fail_end == i - 1 && qsplit_op[i - 1] == "||") {
+                # The fallback runs only when the builtin failed, so it sees
+                # the incoming directory. Merge both outcomes after it.
+                stack_fail_end = 0
+                entry_cwd["fb" i] = curcwd; entry_top["fb" i] = pd_top; entry_poisoned["fb" i] = pd_poisoned
+                curcwd = entry_cwd[stack_fail_entry]
+                pd_top = entry_top[stack_fail_entry]
+                pd_poisoned = entry_poisoned[stack_fail_entry]
+                if (conditional_stack_end < i) {
+                    conditional_stack_end = i
+                    conditional_stack_entry = "fb" i
+                }
+            }
             heredoc_delimiter = (i in _asg_hd_delimiter)
             while (_ov_depth && i >= _ov_end[_ov_depth]) {
                 heredoc_delimiter = 1
@@ -16327,6 +16351,20 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # Record possible mutations even if a pop sees an empty stack
             # at definition time. The caller supplies the stack at runtime.
             if (stack_builtin != "" && pd_form != "unchanged") stack_change = i
+            if (stack_builtin != "") {
+                # A failed push or pop leaves the incoming directory for a
+                # following || branch (#16962).
+                stack_fail_end = i
+                while (write_redirect_cut(stack_fail_end)) stack_fail_end++
+                stack_fail_entry = glued ? glued : i
+            }
+            if (stack_builtin == "pushd" && pd_form == "swap") {
+                emit_redirs(redirect_cwd)
+                pd_prev[i] = pd_prev[pd_top]
+                curcwd = entry_cwd[pd_top]
+                pd_top = i
+                continue
+            }
             if (stack_builtin == "pushd" && pd_form != "cd") {
                 emit_redirs(redirect_cwd)
                 if (pd_form != "unchanged") pd_poisoned = 1
