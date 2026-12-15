@@ -360,6 +360,59 @@ pub(crate) fn verdict_reconcile(
     std::process::exit(code)
 }
 
+/// The PR's live labels on the checkout's configured forge (Gitea natively,
+/// else `gh`). `None` when the read failed.
+fn proof_labels(repo: &str, pr: u64, root: &Path) -> Option<Vec<String>> {
+    if crate::gitea_read::on_gitea(root) {
+        let (status, doc) =
+            crate::gitea_read::read(root, &format!("repos/{repo}/issues/{pr}")).ok()?;
+        return (status == 200).then(|| gate::label_names(&doc)).flatten();
+    }
+    read_labels(repo, pr, root)
+}
+
+/// The REST pull object on the configured forge. `None` when unreadable.
+fn read_pull(repo: &str, pr: u64, root: &Path) -> Option<Value> {
+    let path = format!("repos/{repo}/pulls/{pr}");
+    if crate::gitea_read::on_gitea(root) {
+        let (status, doc) = crate::gitea_read::read(root, &path).ok()?;
+        return (status == 200).then_some(doc);
+    }
+    crate::script_helpers::gh_read("verdict.proof_head", &["api", &path], root, false)
+        .ok_output()
+        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+}
+
+/// The PR's trusted comments on the configured forge. `None` when unreadable.
+fn read_trusted_comments(repo: &str, pr: u64, root: &Path) -> Option<Vec<Value>> {
+    if crate::gitea_read::on_gitea(root) {
+        let doc = crate::gitea_read::read_page(root, &format!("repos/{repo}/issues/{pr}/comments"))
+            .ok()?;
+        let raw = serde_json::to_vec(&doc).ok()?;
+        return crate::comment_trust::TrustPolicy::for_root(root).trusted_listing(&raw);
+    }
+    crate::comment_trust::records::fetch_trusted_comments(repo, &pr.to_string(), root, false)
+}
+
+/// Whether the dispatcher's queue-membership read confirms `pr` is in the merge
+/// queue. Direct mode, Gitea, and an unreadable answer are all "not confirmed".
+fn in_merge_queue(repo: &str, pr: u64, root: &Path) -> bool {
+    use crate::forge_merge_queue::mode::{resolve_merge_mode, MergeMode};
+    if !matches!(resolve_merge_mode(root).map(|m| m.mode), Ok(MergeMode::Queue))
+        || crate::gitea_read::on_gitea(root)
+    {
+        return false;
+    }
+    let Ok(pr) = u32::try_from(pr) else {
+        return false;
+    };
+    let gh = crate::script_helpers::gh_cmd(root);
+    crate::forge_merge_queue::github::GhQueueApi::new(&gh.to_string_lossy(), repo)
+        .ok()
+        .and_then(|api| api.membership(&[pr]).get(&pr).copied())
+        .unwrap_or(false)
+}
+
 /// Resolve the dispatcher's issue links against live issue state. A PR can
 /// name a closed issue or another PR, neither of which supplies issue holds.
 fn protected_review_linked_labels(
@@ -440,10 +493,17 @@ pub(crate) fn verdict_proof(
     };
     let repo = repo.as_str();
     let root = super::forge_identity_cmd::workspace();
-    let path = format!("repos/{repo}/pulls/{pr}");
-    let pull = crate::script_helpers::gh_read("verdict.proof_head", &["api", &path], &root, false)
-        .ok_output()
-        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
+    // The ordinary-approval ruling needs only the live labels, read on the
+    // configured forge, before any head or comment read can fail it.
+    if protected_second_review {
+        if let Some((line, code)) = proof_labels(repo, pr, &root)
+            .and_then(|labels| gate::independent::ordinary_approval_noop(repo, pr, &labels))
+        {
+            println!("{line}");
+            std::process::exit(code)
+        }
+    }
+    let pull = read_pull(repo, pr, &root);
     let head = pull.as_ref().and_then(|d| {
         d.pointer("/head/sha")
             .and_then(Value::as_str)
@@ -457,8 +517,7 @@ pub(crate) fn verdict_proof(
         .as_ref()
         .and_then(|d| d.get("body"))
         .and_then(Value::as_str);
-    let comments =
-        crate::comment_trust::records::fetch_trusted_comments(repo, &pr.to_string(), &root, false);
+    let comments = read_trusted_comments(repo, pr, &root);
     let (line, code) = if protected_second_review {
         let thrash_heads = crate::hyperparams::review_thrash_heads(&root);
         let extra_skip_labels = crate::work_finder::resolve_extra_skip_labels_with_config(
@@ -489,6 +548,7 @@ pub(crate) fn verdict_proof(
                 thrash_heads,
             },
             || protected_review_linked_labels(repo, pr, pull.as_ref(), &root),
+            || in_merge_queue(repo, pr, &root),
         )
     } else {
         let proof = gate::independent::prove(comments.as_deref(), head.as_deref(), sha);

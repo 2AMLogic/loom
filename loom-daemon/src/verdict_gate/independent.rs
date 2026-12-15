@@ -655,6 +655,27 @@ pub(crate) struct ProtectedSecondReview<'a> {
     pub thrash_heads: usize,
 }
 
+/// Cheap pre-check from live labels alone (no head, comment or pull reads): an
+/// ordinary approval (`loom:pr` without the protected `loom:blocked` hold stage,
+/// or any other non-hold label set) can never need a protected second review.
+/// `Some` is the `NOOP` line and exit code; `None` means the full check must run.
+#[must_use]
+pub(crate) fn ordinary_approval_noop(
+    repo: &str,
+    pr: u64,
+    labels: &[String],
+) -> Option<(String, i32)> {
+    let labels = crate::work_finder::step_item::canonical_labels(labels);
+    (!approved_hold_labels(&labels)).then(|| {
+        (
+            format!(
+                "{PROOF_SENTINEL} NOOP repo={repo} pr={pr} not-protected-hold-stage: requires loom:pr + loom:blocked without loom:sequenced, contradicting verdict, or operator/frozen labels"
+            ),
+            0,
+        )
+    })
+}
+
 /// Composite targeted-Judge admission check: is `pr` currently in an uncapped
 /// waiting protected hold at `live_head` that needs `for_runtime`'s review right
 /// now (`forge verdict-proof --protected-second-review`, #16709).
@@ -685,6 +706,7 @@ pub(crate) struct ProtectedSecondReview<'a> {
 pub(crate) fn protected_second_review(
     req: &ProtectedSecondReview<'_>,
     read_linked: impl FnOnce() -> Result<crate::work_finder::step_item::LinkedIssueLabels, String>,
+    in_merge_queue: impl FnOnce() -> bool,
 ) -> (String, i32) {
     use crate::champion_hold::{blocked_release_at, doctor_stopped, superseding_park_since};
     use crate::work_finder::step_item::{canonical_labels, LinkedIssueLabels};
@@ -754,6 +776,13 @@ pub(crate) fn protected_second_review(
     };
     if wanted.exclude_runtimes.iter().any(|r| r == &runtime) {
         return noop("runtime-already-counted: this runtime has already approved the live head");
+    }
+    // The dispatcher skips a PR with a confirmed merge-queue entry; a PR that
+    // entered the queue between dispatch and claim must not take a Judge lease.
+    // Only a confirmed entry stops the review (unknown membership proceeds, as
+    // in dispatch, where only a Champion merge waits for proof of absence).
+    if in_merge_queue() {
+        return noop("queued: the PR is in the merge queue");
     }
     // Only a review that could otherwise be admitted needs issue reads. Use
     // the dispatcher's label gates on the fresh PR and all its linked open issues.

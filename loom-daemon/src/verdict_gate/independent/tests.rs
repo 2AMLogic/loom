@@ -453,6 +453,7 @@ fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
                 thrash_heads: thrash,
             },
             || Ok(Default::default()),
+            || false,
         )
     };
 
@@ -603,9 +604,48 @@ fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
                 for_runtime: Some("codex"),
                 thrash_heads: 5,
             },
-            || Ok(Default::default())
+            || Ok(Default::default()),
+            || false,
         )
         .1,
         1
     );
+
+    // 12. A confirmed merge-queue entry at claim time stops an otherwise
+    // admissible review; an unconfirmed one does not.
+    let first = verdict(10, HEAD, "approved", Some("claude"), "step-judge-7-100");
+    let hold = json!({
+        "id": 50,
+        "body": format!("<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"),
+    });
+    let comments = dispatched(&[first]);
+    let comments: Vec<Value> = comments.into_iter().chain([hold]).collect();
+    let run = |queued: bool| {
+        protected_second_review(
+            &ProtectedSecondReview {
+                repo: "owner/repo",
+                pr: 42,
+                pr_state: Some("open"),
+                comments: Some(&comments),
+                live_head: Some(HEAD),
+                expected_sha: None,
+                labels: Some(&held_labels),
+                extra_skip_labels: &[],
+                owns_judge_lease: false,
+                pr_body: None,
+                for_runtime: Some("codex"),
+                thrash_heads: 5,
+            },
+            || Ok(Default::default()),
+            || queued,
+        )
+    };
+    assert_eq!(run(false).1, 10, "{}", run(false).0);
+    let (line, rc) = run(true);
+    assert_eq!(rc, 0, "{line}");
+    assert!(line.contains("queued"), "{line}");
+
+    // 13. The label-only pre-check rules out ordinary approvals.
+    assert!(ordinary_approval_noop("o/r", 7, &mk_labels(&["loom:pr"])).is_some());
+    assert!(ordinary_approval_noop("o/r", 7, &held_labels).is_none());
 }

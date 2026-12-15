@@ -30,6 +30,37 @@ fn with_gh_stub(home: &Path, handler: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn protected_second_review_rules_out_ordinary_approvals_from_labels_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
+    // Only the label read answers; the pull and comment reads fail.
+    let bin = with_gh_stub(
+        home,
+        r#"
+case "$1 $2" in
+    'api repos/acme/widgets/issues/7/labels?per_page=100') echo '[{"name":"loom:pr"}]'; exit 0 ;;
+    'api repos/acme/widgets/pulls/7'|'api repos/acme/widgets/issues/7/comments'*) exit 1 ;;
+esac"#,
+    );
+    let mut cmd = base(DAEMON, home, &repo);
+    cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("LOOM_WRITE_SCOPE_CACHE_DIR", home.join("write-scope"))
+        .args([
+            "forge",
+            "verdict-proof",
+            "7",
+            "--protected-second-review",
+            "--for-runtime",
+            "codex",
+        ]);
+    let out = run(cmd, None);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("not-protected-hold-stage"), "{stdout}");
+}
+
+#[test]
 fn protected_second_review_requires_a_readable_eligible_pr_snapshot() {
     const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
     let temp = tempfile::tempdir().unwrap();
@@ -40,6 +71,7 @@ fn protected_second_review_requires_a_readable_eligible_pr_snapshot() {
         r#"
 case "$1 $2" in
     'api repos/acme/widgets/pulls/7') exec cat "$HOME/pull.json" ;;
+    'api repos/acme/widgets/issues/7/labels?per_page=100') exec cat "$HOME/labels.json" ;;
     'api repos/acme/widgets/issues/7/comments') exec cat "$HOME/comments.json" ;;
     'api repos/acme/widgets/issues/42') exec cat "$HOME/issue.json" ;;
     'api repos/acme/widgets/issues/23') echo '{"number":23,"state":"open","labels":[]}'; exit 0 ;;
@@ -83,6 +115,12 @@ esac"#,
     });
     let check_snapshot = |pull: &serde_json::Value, code, reason| {
         fs::write(home.join("pull.json"), pull.to_string()).unwrap();
+        let labels = if pull["labels"].is_array() {
+            pull["labels"].clone()
+        } else {
+            json!(null)
+        };
+        fs::write(home.join("labels.json"), labels.to_string()).unwrap();
         let mut cmd = base(DAEMON, home, &repo);
         cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("LOOM_WRITE_SCOPE_CACHE_DIR", home.join("write-scope"))
