@@ -222,6 +222,18 @@ minimal="$(<"$MINIMAL/curator.md")"
 before "minimal curator: GraphQL quota read precedes the kind probe" "$minimal" 'gh api graphql' 'gh api repos/{owner}/{repo}/issues/<N>'
 before "minimal curator: kind probe precedes the lease" "$minimal" 'gh api repos/{owner}/{repo}/issues/<N>' 'loom-daemon lease pr claim'
 expect "minimal curator: low or unreadable quota defers" "$minimal" "\`refused\` / \`pool_gate\`"
+
+echo ""
+echo "Minimal Judge contract: protected-merge independent second review (#16709)"
+minimal_judge="$(<"$MINIMAL/judge.md")"
+for f in "$CMDS/judge.md" "$SKILLS/loom-judge/SKILL.md"; do
+    expect "${f#"$REPO_ROOT/"} checks forge verdict-proof on loom:pr" "$(args "$f")" "loom-daemon forge verdict-proof <n>"
+done
+expect "minimal judge: checks forge verdict-proof on loom:pr" "$minimal_judge" "loom-daemon forge verdict-proof <PR>"
+expect "minimal judge: admits awaiting-second-runtime on a distinct LOOM_RUNTIME" "$minimal_judge" "awaiting-second-runtime"
+expect "minimal judge: admits no-attributed-approval on a waiting protected hold" "$minimal_judge" "no-attributed-approval"
+expect "minimal judge: keeps already_judged noop otherwise" "$minimal_judge" "\`noop\` / \`already_judged\`"
+before "minimal judge: verdict-proof check precedes PR lease claim" "$minimal_judge" "loom-daemon forge verdict-proof <PR>" "loom-daemon lease pr claim <PR> --role judge"
 rest_available='{"resources":{"core":{"remaining":500},"graphql":{"remaining":4999}}}'
 graphql_available='{"data":{"rateLimit":{"remaining":500}}}'
 expect_curator_pool_gate "quota probe admits 500 in both pools" proceed "$full_gate" "$rest_available" "$graphql_available"
