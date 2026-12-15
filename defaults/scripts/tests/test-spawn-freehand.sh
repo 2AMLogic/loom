@@ -216,8 +216,16 @@ assert_eq "/loom:sweep passes through unexpanded" "$(loom_expand_role_prompt "/l
 assert_eq "/loom:Sweep (mixed case) passes through unexpanded" "$(loom_expand_role_prompt "/loom:Sweep 42" "$REPO_ROOT" "minimal")" "/loom:Sweep 42"
 
 # Time-budget header injection on non-stock profiles (minimal + slim-tools) vs stock
-_budget_exp="$(LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" LOOM_STEP_TIMEOUT_SECS="1800" LOOM_STEP_DEADLINE_UTC="2026-12-09T18:30:00Z" loom_expand_role_prompt "/loom:judge 99" "$REPO_ROOT" "minimal")"
+_budget_exp="$(LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" LOOM_STEP_TIMEOUT_SECS="1800" LOOM_STEP_DEADLINE_UTC="2026-12-09T18:30:00Z" loom_expand_role_prompt "/loom:judge 17437" "$REPO_ROOT" "minimal")"
 assert_contains "minimal prompt injects truthful time-budget header" "$_budget_exp" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
+_budget_bytes="$(printf '%s' "$_budget_exp" | wc -c)"
+if (( _budget_bytes < 3500 )); then
+    PASS=$((PASS + 1))
+    printf '  PASS: minimal Judge with time-budget header is %d bytes (<3500)\n' "$_budget_bytes"
+else
+    FAIL=$((FAIL + 1))
+    printf '  FAIL: minimal Judge with time-budget header is %d bytes (expected <3500)\n' "$_budget_bytes" >&2
+fi
 _slim_budget_exp="$(LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" LOOM_STEP_TIMEOUT_SECS="1800" LOOM_STEP_DEADLINE_UTC="2026-12-09T18:30:00Z" loom_expand_role_prompt "/loom:judge 99" "$REPO_ROOT" "slim-tools")"
 assert_contains "slim-tools prompt injects truthful time-budget header" "$_slim_budget_exp" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
 assert_contains "slim-tools prompt retains stock role prompt body" "$_slim_budget_exp" "# Pull Request Reviewer (Judge)"

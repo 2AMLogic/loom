@@ -409,6 +409,7 @@ fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
         protected_second_review(&ProtectedSecondReview {
             repo: "owner/repo",
             pr: 42,
+            pr_state: Some("open"),
             comments: Some(cs),
             live_head: Some(HEAD),
             expected_sha: None,
@@ -504,6 +505,7 @@ fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
     );
     assert_eq!(eval(&waiting_cs, &held_labels, &human_park, Some("codex"), 5).1, 0);
     for extra in [
+        "external",
         "loom:operator",
         "loom:frozen",
         "loom:sequenced",
@@ -553,6 +555,7 @@ fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
         protected_second_review(&ProtectedSecondReview {
             repo: "owner/repo",
             pr: 42,
+            pr_state: Some("open"),
             comments: None,
             live_head: Some(HEAD),
             expected_sha: None,

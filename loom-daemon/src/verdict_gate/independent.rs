@@ -591,13 +591,14 @@ pub fn second_review_wanted(comments: &[Value], hold_head: &str) -> Option<Secon
     }
 }
 
-/// Whether `for_runtime` may claim a protected-merge review of `live_head` right
 /// Inputs to [`protected_second_review`] (`forge verdict-proof --protected-second-review`).
 pub struct ProtectedSecondReview<'a> {
     /// `owner/name`.
     pub repo: &'a str,
     /// PR number.
     pub pr: u64,
+    /// Live state from the REST pull object (`open` or `closed`, including merged PRs).
+    pub pr_state: Option<&'a str>,
     /// Trusted comments on the PR, oldest first (`None` when the read failed).
     pub comments: Option<&'a [Value]>,
     /// Live head SHA of the PR (`None` when the read failed).
@@ -622,6 +623,7 @@ pub struct ProtectedSecondReview<'a> {
 /// ([`crate::work_finder::step_item::decide_pr`],
 /// [`crate::work_finder::step_item::PullMarkers::from_trusted`] and
 /// `step_dispatch::gather`) by composing the same shared leaf helpers:
+/// - the PR is open and carries no hard-exclusion labels;
 /// - `loom:pr` and `loom:blocked` stand, with no `loom:sequenced`,
 ///   `loom:review-requested`, `loom:changes-requested`, `loom:frozen` or
 ///   `loom:operator*` park label;
@@ -650,6 +652,13 @@ pub fn protected_second_review(req: &ProtectedSecondReview<'_>) -> (String, i32)
     let Some(head) = req.live_head.map(str::trim).filter(|h| !h.is_empty()) else {
         return Proof::Unread("the PR's head could not be read".into()).render(repo, pr);
     };
+    let noop =
+        |why: &str| (format!("{PROOF_SENTINEL} NOOP repo={repo} pr={pr} head={head} {why}"), 0);
+    match req.pr_state {
+        Some("open") => {}
+        Some("closed") => return noop("closed-pr: the PR is closed"),
+        _ => return Proof::Unread("the PR's state could not be read".into()).render(repo, pr),
+    }
     let Some(comments) = req.comments else {
         return Proof::Unread("the PR's trusted comments could not be read".into())
             .render(repo, pr);
@@ -657,8 +666,6 @@ pub fn protected_second_review(req: &ProtectedSecondReview<'_>) -> (String, i32)
     let Some(labels) = req.labels else {
         return Proof::Unread("the PR's labels could not be read".into()).render(repo, pr);
     };
-    let noop =
-        |why: &str| (format!("{PROOF_SENTINEL} NOOP repo={repo} pr={pr} head={head} {why}"), 0);
     if let Some(exp) = req.expected_sha.map(str::trim).filter(|s| !s.is_empty()) {
         if !same_sha(exp, head) {
             return noop("stale-head: PR head moved from the expected SHA");
@@ -671,6 +678,9 @@ pub fn protected_second_review(req: &ProtectedSecondReview<'_>) -> (String, i32)
     let Some(runtime) = runtime else {
         return noop("missing-runtime: no valid runtime token supplied");
     };
+    if let Some(label) = crate::hard_exclusion::declining_label(labels) {
+        return noop(&format!("hard-exclusion: the PR carries {label}"));
+    }
     let has = |want: &str| labels.iter().any(|l| l == want);
     let non_blocked_park = labels.iter().any(|l| {
         let s = l.as_str();

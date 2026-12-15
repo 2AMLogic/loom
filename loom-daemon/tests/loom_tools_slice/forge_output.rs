@@ -5,8 +5,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
+use serde_json::json;
+
 use super::traced_attempt::run_in_attempt;
-use super::{base, managed_checkout, recording_gh_allowed, run, TOOLS};
+use super::{base, managed_checkout, recording_gh_allowed, run, shim_run, DAEMON, TOOLS};
 
 fn forge(home: &Path, repo: &Path, bin: &Path) -> Command {
     let mut cmd = base(TOOLS, home, repo);
@@ -25,6 +27,84 @@ fn with_gh_stub(home: &Path, handler: &str) -> std::path::PathBuf {
     fs::write(&gh, format!("#!/bin/sh\nset -eu\n{handler}\nexec fixture-gh \"$@\"\n")).unwrap();
     fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
     bin
+}
+
+#[test]
+fn protected_second_review_requires_an_open_pr_snapshot() {
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
+    let bin = with_gh_stub(
+        home,
+        r#"
+case "$1 $2" in
+    'api repos/acme/widgets/pulls/7') exec cat "$HOME/pull.json" ;;
+    'api repos/acme/widgets/issues/7/comments') exec cat "$HOME/comments.json" ;;
+esac"#,
+    );
+    let comments = json!([
+        {
+            "id": 1,
+            "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+            "body": "<!-- loom:pr-lease role=judge host=host-a sweep=step-judge-7-100 step=judge runtime=claude -->",
+        },
+        {
+            "id": 2,
+            "author_association": "MEMBER",
+            "body": format!("review\n\n<!-- loom:verdict-nonce=n2 -->\n<!-- loom:verdict-runtime runtime=claude session=step-judge-7-100 -->\n<!-- loom:verdict-sha sha={HEAD} verdict=approved -->"),
+        },
+        {
+            "id": 3,
+            "author_association": "MEMBER",
+            "body": format!("<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"),
+        }
+    ]);
+    fs::write(home.join("comments.json"), comments.to_string()).unwrap();
+    let waiting = json!({
+        "head": {"sha": HEAD},
+        "labels": [{"name": "loom:pr"}, {"name": "loom:blocked"}],
+    });
+    for (state, code, reason) in [
+        (Some(json!("open")), 10, "awaiting-second-runtime"),
+        (Some(json!("closed")), 0, "closed-pr"),
+        (None, 1, "the PR's state could not be read"),
+        (Some(json!(123)), 1, "the PR's state could not be read"),
+        (Some(json!("unexpected")), 1, "the PR's state could not be read"),
+    ] {
+        let mut pull = waiting.clone();
+        if let Some(state) = &state {
+            pull["state"] = state.clone();
+        }
+        fs::write(home.join("pull.json"), pull.to_string()).unwrap();
+        let out = shim_run(
+            DAEMON,
+            home,
+            &repo,
+            &bin,
+            &[
+                "forge",
+                "verdict-proof",
+                "7",
+                "--protected-second-review",
+                "--for-runtime",
+                "codex",
+            ],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(code), "state {state:?}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(reason), "state {state:?}: {stdout}");
+    }
+
+    // Ordinary proof still reports review evidence when the snapshot has no state.
+    fs::write(home.join("pull.json"), waiting.to_string()).unwrap();
+    let out = shim_run(DAEMON, home, &repo, &bin, &["forge", "verdict-proof", "7"], None);
+    assert_eq!(out.status.code(), Some(10), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("awaiting-second-runtime"),
+        "{out:?}"
+    );
 }
 
 #[test]

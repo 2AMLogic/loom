@@ -403,6 +403,10 @@ pub(crate) fn verdict_proof(
         gate::independent::protected_second_review(&gate::independent::ProtectedSecondReview {
             repo,
             pr,
+            pr_state: pull
+                .as_ref()
+                .and_then(|d| d.get("state"))
+                .and_then(Value::as_str),
             comments: comments.as_deref(),
             live_head: head.as_deref(),
             expected_sha: sha,
