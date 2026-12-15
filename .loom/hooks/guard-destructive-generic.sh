@@ -14204,7 +14204,7 @@ function write_rejoin_redirects(text, first,   k) {
 # A redirect and its operand can appear between any two words, even without spaces.
 # The target scan still handles those redirects in the original segment.
 function write_option_words(text, words,   chars, size, pos, start, end, count, op, redirect, operand, c, may_have_array, array_at) {
-    write_options_redirected = 0
+    write_options_redirected = write_bad_stack_redirect = 0
     write_has_array = write_array_may_rebind = 0
     write_hd_count = write_hd_stdin = write_hd_strip = 0
     write_hd_word = ""
@@ -14243,6 +14243,8 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
         if (!op) words[++count] = operand
         else {
             redirect = substr(text, pos, op)
+            if (operand ~ /^#/ || (redirect ~ /[<>]&$/ && !stack_dup_ok(redirect, operand)))
+                write_bad_stack_redirect = 1
             if (redirect ~ /^(0+[<>]|<)/) write_hd_stdin = 0
             if (redirect ~ /<<-?$/ && redirect !~ /<<</) {
                 write_hd_count++
@@ -14328,19 +14330,9 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
             conditional_stack_end = k
             conditional_stack_entry = glued ? glued : i
         }
-        # The resolved verb may sit behind quoting, escapes, or a builtin or
-        # command prefix (#16962): take the operand after the resolved word
-        # and the remaining text after the words that spell it.
-        pd_arg = count >= arg ? words[arg] : ""
-        if (verb == "popd") {
-            pd_rest = text
-            for (pd_i = 1; pd_i < arg; pd_i++) {
-                sub(/^[ \t]+/, "", pd_rest)
-                pd_rest = substr(pd_rest, length(words[pd_i]) + 1)
-            }
-            sub(/^[ \t]+/, "", pd_rest)
-            pd_form = popd_form(unmask_ws(pd_rest))
-        }
+        if (verb == "popd") pd_form = popd_form(words, arg, count)
+        else pd_form = pushd_form(words, arg, count)
+        if (write_bad_stack_redirect && pd_form != "unchanged") pd_form = "other"
         return verb
     }
     if (verb == "eval" || verb == "source" || verb == ".") {
@@ -15803,44 +15795,48 @@ function emit_escaped_write_verb(   base, cut, j, pos, last, chars, prefix_space
 # Bash accepts an fd number, a close (-), or a move (fd followed by an
 # unquoted -). Only stdout also accepts a filename with >&. A leading
 # unquoted - is a close token, so any suffix is not part of a filename.
-function popd_dup_ok(op, raw,   value) {
+function stack_dup_ok(op, raw,   value) {
     if (raw ~ /^-/) return raw == "-"
     value = cmdword_static(raw)
     if (CMDW_UNKNOWN || value == "") return 0
     if (raw ~ /-$/) return value ~ /^[0-9]+-$/
     return value ~ /^([0-9]+|-)$/ || op ~ /^(0*1)?>&$/
 }
-# Classify popd after consuming its shell redirections (#16955). Read one
-# operator and operand at a time, so an adjacent redirect starts a new token
-# and a redirect target named -n is never a builtin option. Counts and
-# unrecognized words leave the stack and cwd unknown. Filesystem and fd
-# availability at execution time are outside this syntax check (#16979).
-function popd_form(rest,   op, raw, value, nocd, endopts) {
-    while (1) {
-        sub(/^[ \t]+/, "", rest)
-        if (rest == "") return nocd ? "nocd" : "cd"
-        op = ""
-        if (match(rest, /^([0-9]*(<<<|<<-|<<|<>|>>|>\||[<>]&|[<>])|&>>?)/)) {
-            op = substr(rest, 1, RLENGTH)
-            rest = substr(rest, RLENGTH + 1)
-            sub(/^[ \t]+/, "", rest)
-        }
-        # One shell word made up of literal, escaped, or quoted pieces.
-        # Preserve quoting for cmdword_static; a metacharacter outside a
-        # word either starts the next redirect or leaves the form unknown.
-        if (rest ~ /^#/ || !match(rest, /^([^[:space:]\\\047"\140<>()&;|]|\\.|"([^"\\]|\\.)*"|\047[^\047]*\047)+/)) return "other"
-        raw = substr(rest, 1, RLENGTH)
-        rest = substr(rest, RLENGTH + 1)
-        if (op != "") {
-            if (op ~ /[<>]&$/ && !popd_dup_ok(op, raw)) return "other"
-        } else {
-            value = cmdword_static(raw)
-            if (CMDW_UNKNOWN) return "other"
-            if (value == "--") endopts = 1
-            else if (value == "-n") { if (!endopts) nocd = 1 }
-            else return "other"
-        }
+# Redirections have already consumed their own operands in write_option_words.
+# Classify only the arguments Bash passes to the resolved builtin.
+function popd_form(words, arg, count,   value, nocd, endopts) {
+    for (; arg <= count; arg++) {
+        value = cmdword_static(words[arg])
+        if (CMDW_UNKNOWN) return "other"
+        if (value == "--") endopts = 1
+        else if (value == "-n") { if (!endopts) nocd = 1 }
+        else return "other"
     }
+    return nocd ? "nocd" : "cd"
+}
+# Record a directory only for a single proven pathname. A stack operation
+# may change the saved entries even when it leaves the cwd alone.
+function pushd_form(words, arg, count,   value, endopts, j) {
+    if (arg <= count && cmdword_static(words[arg]) == "--") { endopts = 1; arg++ }
+    if (arg > count) return "other"  # swap
+    value = cmdword_static(words[arg])
+    if (CMDW_UNKNOWN || words[arg] ~ /^(#|[<>]\()/) return "other"
+    if (!endopts && value == "-n") return arg == count ? "unchanged" : "nocd"
+    if (!endopts && value ~ /^[-+]/)
+        return arg == count && value ~ /^\+0+$/ ? "unchanged" : "other"
+    if (arg < count) {
+        # A literal or a double-quoted scalar supplies a field even when
+        # empty. A bare expansion or "$@" may supply no extra fields.
+        for (j = arg + 1; j <= count && words[j] !~ /^#/; j++) {
+            cmdword_static(words[j])
+            if (!CMDW_UNKNOWN || words[j] ~ /^"\$([A-Za-z_][A-Za-z0-9_]*|[0-9]|\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+)\})"$/)
+                return "unchanged"
+        }
+        return "other"
+    }
+    if (value == "" || value == "-") return "other"
+    pd_arg = words[arg]
+    return "cd"
 }
 # sw_is_intro(w) -- a word after which bash expects a command, so that a `(`
 # directly after it opens a subshell (#17077). `{` and `!` count only as whole
@@ -16330,7 +16326,13 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 stack_builtin = record_write_command(command_word, declaration)
             # Record possible mutations even if a pop sees an empty stack
             # at definition time. The caller supplies the stack at runtime.
-            if (stack_builtin != "") stack_change = i
+            if (stack_builtin != "" && pd_form != "unchanged") stack_change = i
+            if (stack_builtin == "pushd" && pd_form != "cd") {
+                emit_redirs(redirect_cwd)
+                if (pd_form != "unchanged") pd_poisoned = 1
+                if (pd_form == "other") { cwd_change = i; pend_unknown = 1 }
+                continue
+            }
             # `popd` undoes the most recent `pushd` of THIS command (#12082) --
             # only the BARE builtin does. The words after it decide whether
             # bash changes directory at all (popd_form(), #16955): this arm
@@ -16368,12 +16370,12 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
             # replaces the old literal `toks[1] == "cd"` test. A statically
             # provable spelling of cd (c\d, "c"d, c<APOS><APOS>d) is tracked
             # exactly like the literal word, reading its argument from the
-            # token after it (cdtok, computed above). pushd keeps its own
-            # literal-word arm, read at cwi like popd (#16942). An unprovable
+            # token after it (cdtok, computed above). A directory push uses the
+            # operand classified by pushd_form (#16962). An unprovable
             # command word sets pend_unknown, which turns curcwd into the
             # UNKNOWN sentinel for LATER segments (this segment own
             # redirections open in the old cwd).
-            if (cdk == "cd" || (stack_builtin == "pushd" && pd_arg != "" && pd_arg !~ /^-/)) {
+            if (cdk == "cd" || stack_builtin == "pushd") {
                 cwd_change = i
                 emit_redirs(redirect_cwd)   # this command redirections open in the incoming cwd (repo#600 review)
                 if (stack_builtin == "pushd") {

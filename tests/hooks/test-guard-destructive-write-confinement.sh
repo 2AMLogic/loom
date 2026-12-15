@@ -2772,6 +2772,57 @@ assert_deny "write-confinement (#12082 control): popd restores the pre-pushd cwd
 assert_deny "write-confinement (#12082 control): main-checkout target still denies" \
     "echo hi > $WT_REPO/zz.txt" "$WT_REPO"
 
+# --- #16962: verify the resolved target for every spelling in the issue.
+_main16962=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+for _push16962 in '"pushd"' 'p""ushd' "pu''shd" '\pushd' 'builtin pushd' 'command pushd'; do
+    assert_deny_reason_matches "$_push16962 enters the fixture main checkout" \
+        "$_push16962 \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" \
+        "write to '$_main16962/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+done
+: > "$TEST_REPO/source-16962.txt"
+for _pop16962 in '"popd"' '\popd' 'builtin popd'; do
+    assert_deny_reason_matches "$_pop16962 restores the fixture main checkout" \
+        "pushd /tmp >/dev/null; $_pop16962 >/dev/null; cp \"$TEST_REPO/source-16962.txt\" rel.txt" \
+        "write to '$_main16962/rel\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+done
+
+_artifacts16962="write to '$_main16962/artifacts' resolves to the main repository checkout"
+assert_deny_reason_matches "rejected two-directory push keeps its incoming directory" \
+    'builtin pushd defaults hooks || mkdir -p artifacts' "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny_reason_matches "a quoted positional parameter supplies an extra field even when empty" \
+    'command pushd defaults "$1" || mkdir -p artifacts' "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny_reason_matches "a literal after an optional expansion still rejects the push" \
+    'command pushd defaults $extra hooks || mkdir -p artifacts' "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny_reason_matches "an optional extra argument leaves the push uncertain" \
+    'command pushd src "$@"; mkdir -p artifacts' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "rejected two-directory push keeps its saved stack" \
+    'pushd /tmp && command pushd / /tmp; popd && mkdir -p artifacts' "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny_reason_matches "pushd +0 keeps the current subdirectory" \
+    'pushd defaults && command pushd "+0" && mkdir -p artifacts' \
+    "write to '$_main16962/defaults/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "pushd +0 preserves the next pop" \
+    'pushd /tmp && builtin pushd +0 && popd && mkdir -p artifacts' "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny_reason_matches "quoted -n changes only the saved stack" \
+    "pushd defaults && command pushd '-n' . && mkdir -p artifacts" \
+    "write to '$_main16962/defaults/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+mkdir -p "$WT_REPO_LINKED/+0"
+assert_deny_reason_matches "a stack index after -- is a directory name" \
+    'command pushd -- +0 && mkdir -p artifacts' \
+    "write to '$_main16962/\\+0/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "a nonzero rotation has an uncertain destination" \
+    'pushd src && command pushd +1 && mkdir -p artifacts' 'repo#600' "$WT_LINKED_DIR"
+
+for _wrapper16962 in builtin command; do
+    assert_allow "$_wrapper16962 with an interposed redirect pops back to the fixture worktree" \
+        "pushd src && $_wrapper16962 >/dev/null popd && mkdir -p artifacts" "$WT_LINKED_DIR"
+    assert_deny_reason_matches "$_wrapper16962 with an interposed redirect pops to the saved checkout" \
+        "pushd /tmp && $_wrapper16962 >/dev/null popd && mkdir -p artifacts" "$_artifacts16962" "$WT_REPO_LINKED"
+done
+assert_allow "wrapped popd consumes a named descriptor with its redirect" \
+    'pushd src && builtin popd {logfd}>/dev/null -n && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "wrapped popd validates interposed descriptor operands" \
+    'pushd src && builtin 2>&/dev/null popd; mkdir -p artifacts' 'repo#600' "$WT_LINKED_DIR"
+
 # --- #16942: a pushd / popd BEHIND a leading redirection is the same directory
 # change as the bare word. The write-target scan read that word off the first
 # whitespace token of the segment, so in `> /dev/null pushd MAIN` the operator
