@@ -98,6 +98,15 @@
 #   (t2) an unrelated dirty sibling under     -> named as non-resync dirt and
 #        .agents/ beside that registration     in no staging recipe; nothing is
 #        (untracked, or modified tracked)      committed or pushed
+#   (u)  a .loom/AGENTS.md a real resync      -> --dry-run accepts it and lists
+#        backfilled, alone in the tree           it as the path it would stage;
+#        (#17435)                                the real run lands exactly it,
+#                                              byte for byte
+#   (u2) an untracked neighbour under .loom/   -> named as non-resync dirt and
+#        beside that backfilled guide            in no staging recipe; nothing is
+#                                                committed or pushed
+#   (u3) edited, deleted or wrong-release guide -> index and both tips preserved
+#   (u4) unstamped guide addition               -> requires the explicit resync source
 #
 # Usage:
 #   ./.loom/scripts/tests/test-land-resync-commit.sh
@@ -1523,7 +1532,7 @@ else
 fi
 
 echo ""
-echo "=== (t5) source-free skills are verified against the installed daemon release ==="
+echo "=== (t5) skills and a guide backfill can be verified from the installed daemon release ==="
 gh_stub_reset
 make_origin origin-t5
 make_primary origin-t5 primary-t5
@@ -1539,6 +1548,9 @@ release_commit="${FIXTURE_EMBEDDED_COMMIT:-1111111111111111111111111111111111111
 mkdir -p "$3/.loom" "$3/.agents/skills/loom-judge"
 printf '{"loom_version":"1.2.3","loom_commit":"%s"}\n' "$release_commit" > "$3/.loom/install-metadata.json"
 printf '%s\n' '<!-- loom-managed-skill -->' 'embedded release skill' > "$3/.agents/skills/loom-judge/SKILL.md"
+if [[ -f "$3/.loom/AGENTS.md" ]]; then
+    printf 'embedded release guide\n' > "$3/.loom/AGENTS.md"
+fi
 DAEMON
 chmod +x "$EMBEDDED_DAEMON"
 OUT="$(cd "$T5" && LOOM_DAEMON_BIN="$EMBEDDED_DAEMON" bash "$RESYNC" 2>&1)"; RC=$?
@@ -1547,18 +1559,22 @@ if [[ $RC -eq 0 && -f "$T5/$SKILL" && ! -e "$T5/.loom/loom-source-path" ]]; then
 else
     fail "the embedded skill fixture did not resync (rc=$RC, out=$OUT)"
 fi
-git -C "$T5" add -- .loom/install-metadata.json
+# A prior shell backfill can still be verified after its source checkout goes away.
+printf 'See .loom/AGENTS.md\n' > "$T5/AGENTS.md"
+printf 'embedded release guide\n' > "$T5/.loom/AGENTS.md"
+git -C "$T5" add -- AGENTS.md .loom/install-metadata.json
 git -C "$T5" commit -qm 'Scaffold the release stamp'
 OUT="$(cd "$T5" && LOOM_DAEMON_BIN="$EMBEDDED_DAEMON" "$SCRIPT" --dry-run 2>&1)"; RC=$?
-if [[ $RC -eq 0 && "$(staged_list <<< "$OUT")" == "$SKILL" ]]; then
-    pass "the matching embedded release proves the skill is resync output"
+if [[ $RC -eq 0 && "$(staged_list <<< "$OUT")" == "$SKILL"$'\n.loom/AGENTS.md' ]]; then
+    pass "the matching embedded release proves both the skill and the guide"
 else
-    fail "landing refused an embedded skill from the installed release (rc=$RC, out=$OUT)"
+    fail "landing refused output from the matching embedded release (rc=$RC, out=$OUT)"
 fi
 OUT="$(cd "$T5" && FIXTURE_EMBEDDED_COMMIT=2222222222222222222222222222222222222222 \
     LOOM_DAEMON_BIN="$EMBEDDED_DAEMON" "$SCRIPT" --dry-run 2>&1)"; RC=$?
-if [[ $RC -eq 1 && "$OUT" == *"Cannot verify $SKILL against the release"* && -z "$(staged_list <<< "$OUT")" ]]; then
-    pass "a different embedded release cannot prove skill ownership even with identical bytes"
+if [[ $RC -eq 1 && "$OUT" == *"Cannot verify $SKILL against the release"* \
+    && "$OUT" == *"Cannot verify .loom/AGENTS.md against the release"* && -z "$(staged_list <<< "$OUT")" ]]; then
+    pass "a different embedded release refuses both paths even with identical bytes"
 else
     fail "landing did not reject a mismatched embedded release (rc=$RC, out=$OUT)"
 fi
@@ -1629,6 +1645,223 @@ if [[ $RC -eq 0 && "$(staged_list <<< "$OUT")" == ".agents/hooks.json"$'\n'"$FEA
     pass "the recorded release proves a new reference without checking it out in the source clone"
 else
     fail "could not verify a real update from the recorded commit (rc=$RC, out=$OUT)"
+fi
+
+echo ""
+echo "=== (u) a resync-backfilled .loom/AGENTS.md alone is resync dirt: --dry-run names it, and it lands (#17435) ==="
+# What resync-installed.sh leaves behind when it backfills the guide an older
+# install never had (#13576): before #17435 the path was on no surface list,
+# so this script refused the file its own sibling had just written as
+# "non-resync dirt". The guide here is the real writer's output: a --source
+# that ships the template is resynced into a primary that has a root AGENTS.md
+# (the backfill's precondition), and everything that run wrote but
+# .loom/AGENTS.md is committed first.
+GUIDE_TEMPLATE="$AGY_SRC/defaults/.loom/AGENTS.md"
+mkdir -p "${GUIDE_TEMPLATE%/*}"
+printf '# Loom guide\nSynthetic template.\n' > "$GUIDE_TEMPLATE"
+git -C "$AGY_SRC" add -- defaults/.loom/AGENTS.md
+git -C "$AGY_SRC" commit -qm 'Ship the guide template'
+
+# guide_leave_backfill <clone-name> -> resync $AGY_SRC into the primary
+# checkout $WORKDIR/<clone-name>, then commit and push all of that run's
+# output but .loom/AGENTS.md: the backfilled guide is left as the checkout's
+# only dirt.
+guide_leave_backfill() {
+    local clone_name="$1" R="$WORKDIR/$1"
+    ( cd "$R" && LOOM_RESYNC_SKIP_USER_SCOPE=1 LOOM_DAEMON_BIN="$FAKE_DAEMON" \
+        bash "$RESYNC" --source "$AGY_SRC" >"$WORKDIR/guide-resync-$clone_name.out" 2>&1 )
+    if [[ ! -f "$R/.loom/AGENTS.md" ]]; then
+        fail "fixture: resync-installed.sh did not backfill .loom/AGENTS.md in $clone_name; out=$(sed 's/\x1b\[[0-9;]*m//g' "$WORKDIR/guide-resync-$clone_name.out" | tr '\n' ' ')"
+        return 1
+    fi
+    git -C "$R" add -A -- . ':(exclude).loom/AGENTS.md'
+    if ! git -C "$R" diff --cached --quiet; then
+        git -C "$R" commit -q -m "scaffold: the rest of the resync output"
+        git -C "$R" push -q origin main
+    fi
+}
+# guide_primary <suffix> [unstamped] -> a primary checkout with a root AGENTS.md committed
+# and pushed on top of make_primary's seed.
+guide_primary() {
+    local suffix="$1" R="$WORKDIR/primary-$1"
+    make_origin "origin-$suffix"
+    make_primary "origin-$suffix" "primary-$suffix"
+    printf '# Agents\nSee .loom/AGENTS.md\n' > "$R/AGENTS.md"
+    if [[ "${2:-stamped}" == stamped ]]; then
+        printf '{}\n' > "$R/.loom/install-metadata.json"
+    fi
+    printf '.loom/loom-source-path\n' >> "$R/.git/info/exclude"
+    printf '%s\n' "$AGY_SRC" > "$R/.loom/loom-source-path"
+    git -C "$R" add -A
+    git -C "$R" commit -q -m "scaffold: a root AGENTS.md pointing at the guide"
+    git -C "$R" push -q origin main
+}
+
+gh_stub_reset
+guide_primary u
+U="$WORKDIR/primary-u"
+ORIGIN_U="$WORKDIR/origin-u.git"
+guide_leave_backfill primary-u
+if [[ "$(git -C "$U" status --porcelain --untracked-files=all)" == "?? .loom/AGENTS.md" ]]; then
+    pass "fixture: the backfilled guide is the primary checkout's only dirt"
+else
+    fail "fixture: expected .loom/AGENTS.md as the only dirt (status=$(git -C "$U" status --porcelain --untracked-files=all))"
+fi
+U_HEAD_BEFORE="$(git -C "$U" rev-parse HEAD)"
+OUT="$(cd "$U" && "$SCRIPT" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 0 ]] && grep -q "Would commit 1 resync-managed path(s)" <<< "$OUT" && \
+   ! grep -qi "non-resync dirt" <<< "$OUT"; then
+    pass "--dry-run accepts a resync-backfilled .loom/AGENTS.md as resync dirt, not a refusal"
+else
+    fail "--dry-run accepts a resync-backfilled .loom/AGENTS.md as resync dirt, not a refusal (rc=$RC, out=$OUT)"
+fi
+if [[ "$(staged_list <<< "$OUT")" == ".loom/AGENTS.md" ]]; then
+    pass "--dry-run lists exactly .loom/AGENTS.md as the path it would stage"
+else
+    fail "--dry-run did not list .loom/AGENTS.md as the path it would stage (list='$(staged_list <<< "$OUT")')"
+fi
+if [[ -z "$(git -C "$U" diff --cached --name-only)" && "$(git -C "$U" rev-parse HEAD)" == "$U_HEAD_BEFORE" ]]; then
+    pass "the dry run staged nothing and moved nothing"
+else
+    fail "the dry run mutated the index or HEAD"
+fi
+OUT="$(cd "$U" && "$SCRIPT" 2>&1)"; RC=$?
+LANDED_U="$(git --git-dir="$ORIGIN_U" show --format= --name-status main | tr '\t' ' ')"
+if [[ $RC -eq 0 ]] && grep -q "pushed" <<< "$OUT" && [[ "$LANDED_U" == "A .loom/AGENTS.md" ]]; then
+    pass "the landed commit is exactly the backfilled guide, under the resync subject"
+else
+    fail "the landed commit is exactly the backfilled guide, under the resync subject (rc=$RC, landed='$LANDED_U', out=$OUT)"
+fi
+if [[ "$(git --git-dir="$ORIGIN_U" log -1 --format='%s' main)" == "chore: resync installed Loom surfaces" ]] \
+   && cmp -s <(git --git-dir="$ORIGIN_U" show main:.loom/AGENTS.md) "$GUIDE_TEMPLATE"; then
+    pass "origin carries the guide byte for byte as the run wrote it, under the resync subject"
+else
+    fail "origin's guide differs from the template the run copied, or carries another subject"
+fi
+if [[ -z "$(git -C "$U" status --porcelain)" ]]; then
+    pass "the primary checkout is clean afterwards (nothing was left behind as dirt)"
+else
+    fail "the primary checkout is clean afterwards (status=$(git -C "$U" status --porcelain))"
+fi
+
+echo ""
+echo "=== (u5) a save after verification is not committed: the guide lands as verified (#17440) ==="
+gh_stub_reset
+guide_primary u5
+U5="$WORKDIR/primary-u5"
+ORIGIN_U5="$WORKDIR/origin-u5.git"
+guide_leave_backfill primary-u5
+# A pre-commit hook runs after staging: it models an editor saving in between.
+mkdir -p "$U5/.git/hooks"
+printf '#!/bin/sh\nprintf "late operator edit\\n" >> .loom/AGENTS.md\n' > "$U5/.git/hooks/pre-commit"
+chmod +x "$U5/.git/hooks/pre-commit"
+OUT="$(cd "$U5" && "$SCRIPT" 2>&1)"; RC=$?
+if [[ $RC -eq 0 ]] && cmp -s <(git --git-dir="$ORIGIN_U5" show main:.loom/AGENTS.md) "$GUIDE_TEMPLATE"; then
+    pass "the landed guide is the verified template, not the late save"
+else
+    fail "the landed guide differs from the verified template (rc=$RC, out=$OUT)"
+fi
+if grep -q "late operator edit" "$U5/.loom/AGENTS.md"; then
+    pass "the late save stays in the working tree"
+else
+    fail "the late save was lost from the working tree"
+fi
+
+echo ""
+echo "=== (u2) an untracked neighbour under .loom/ beside the backfilled guide is refused as non-resync dirt (#17435) ==="
+# .loom/ holds runtime state and operator notes too. Admitting the guide's
+# exact path must not admit its neighbours: an untracked sibling beside the
+# backfilled guide is foreign dirt, and nothing at all is committed.
+gh_stub_reset
+guide_primary u2
+U2="$WORKDIR/primary-u2"
+ORIGIN_U2="$WORKDIR/origin-u2.git"
+guide_leave_backfill primary-u2
+U2_HEAD_BEFORE="$(git -C "$U2" rev-parse HEAD)"
+U2_ORIGIN_BEFORE="$(git --git-dir="$ORIGIN_U2" rev-parse main)"
+printf 'team notes\n' > "$U2/.loom/AGENTS.local.md"
+OUT="$(cd "$U2" && "$SCRIPT" --dry-run 2>&1)"; RC=$?
+if [[ $RC -ne 0 ]] && grep -qi "non-resync dirt" <<< "$OUT" && grep -qF ".loom/AGENTS.local.md" <<< "$OUT"; then
+    pass "--dry-run refuses an untracked neighbour of the guide and names it as non-resync dirt"
+else
+    fail "--dry-run refuses an untracked neighbour of the guide and names it as non-resync dirt (rc=$RC, out=$OUT)"
+fi
+if [[ -z "$(staged_list <<< "$OUT")" ]] && ! grep -q "Would commit" <<< "$OUT"; then
+    pass "no staging recipe is printed for a tree that holds the neighbour"
+else
+    fail "a staging recipe was printed beside the neighbour (list='$(staged_list <<< "$OUT")')"
+fi
+OUT="$(cd "$U2" && "$SCRIPT" 2>&1)"; RC=$?
+if [[ $RC -ne 0 ]] && grep -qi "non-resync dirt" <<< "$OUT" && ! grep -q "pushed" <<< "$OUT" \
+   && [[ "$(git -C "$U2" rev-parse HEAD)" == "$U2_HEAD_BEFORE" ]] \
+   && [[ "$(git --git-dir="$ORIGIN_U2" rev-parse main)" == "$U2_ORIGIN_BEFORE" ]] \
+   && ! git --git-dir="$ORIGIN_U2" cat-file -e main:.loom/AGENTS.md 2>/dev/null; then
+    pass "the real run commits and pushes nothing while the neighbour is dirty"
+else
+    fail "the real run committed or pushed beside the dirty neighbour (rc=$RC, out=$OUT)"
+fi
+if [[ "$(git -C "$U2" status --porcelain --untracked-files=all)" == $'?? .loom/AGENTS.local.md\n?? .loom/AGENTS.md' ]] \
+   && [[ -z "$(git -C "$U2" diff --cached --name-only)" ]]; then
+    pass "the tree is left exactly as dirty as before (both paths, nothing staged)"
+else
+    fail "the refused run altered the working tree (status=$(git -C "$U2" status --porcelain --untracked-files=all | tr '\n' ';'))"
+fi
+
+echo ""
+echo "=== (u3) the guide must be a new copy from the installed release ==="
+guide_refused() {
+    local repo="$1" origin="$2" description="$3" head index remote out rc flag
+    head="$(git -C "$repo" rev-parse HEAD)"
+    index="$(git -C "$repo" write-tree)"
+    remote="$(git --git-dir="$origin" rev-parse main)"
+    for flag in --dry-run ''; do
+        out="$(cd "$repo" && "$SCRIPT" ${flag:+"$flag"} 2>&1)"; rc=$?
+        if [[ $rc -eq 1 && "$out" == *"non-resync dirt"* && "$out" == *".loom/AGENTS.md"* \
+            && -z "$(staged_list <<< "$out")" && "$(git -C "$repo" rev-parse HEAD)" == "$head" \
+            && "$(git -C "$repo" write-tree)" == "$index" && "$(git --git-dir="$origin" rev-parse main)" == "$remote" ]]; then
+            pass "${flag:-land} refuses $description and preserves the index and both tips"
+        else
+            fail "${flag:-land} accepted $description or changed Git state (rc=$rc, out=$out)"
+        fi
+    done
+}
+
+printf 'operator edit\n' >> "$U/.loom/AGENTS.md"
+guide_refused "$U" "$ORIGIN_U" "a tracked guide edit"
+git -C "$U" rm -qf -- .loom/AGENTS.md
+guide_refused "$U" "$ORIGIN_U" "a staged guide deletion"
+
+# U2 still holds the genuine untracked backfill. Advance the source checkout
+# after its resync. Only the recorded release can prove the addition.
+rm -- "$U2/.loom/AGENTS.local.md"
+printf 'next release\n' >> "$GUIDE_TEMPLATE"
+git -C "$AGY_SRC" add -- defaults/.loom/AGENTS.md
+git -C "$AGY_SRC" commit -qm 'Change the guide after installation'
+OUT="$(cd "$U2" && "$SCRIPT" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 0 && "$(staged_list <<< "$OUT")" == ".loom/AGENTS.md" ]]; then
+    pass "the recorded release proves its guide even after the source checkout advances"
+else
+    fail "the recorded guide should still land (rc=$RC, out=$OUT)"
+fi
+cp "$GUIDE_TEMPLATE" "$U2/.loom/AGENTS.md"
+guide_refused "$U2" "$ORIGIN_U2" "an untracked guide matching only the newer source"
+git -C "$U2" add -- .loom/AGENTS.md
+git -C "$AGY_SRC" show HEAD^:defaults/.loom/AGENTS.md > "$U2/.loom/AGENTS.md"
+guide_refused "$U2" "$ORIGIN_U2" "a foreign staged guide behind a genuine working copy"
+
+echo "=== (u4) an unstamped install can identify its source explicitly ==="
+guide_primary u4 unstamped
+U4="$WORKDIR/primary-u4"
+ORIGIN_U4="$WORKDIR/origin-u4.git"
+guide_leave_backfill primary-u4
+guide_refused "$U4" "$ORIGIN_U4" "a guide with no recorded release or explicit source"
+git -C "$U4" add -- .loom/AGENTS.md
+OUT="$(cd "$U4" && "$SCRIPT" --source "$AGY_SRC" 2>&1)"; RC=$?
+if [[ $RC -eq 0 && "$(git --git-dir="$ORIGIN_U4" diff-tree --no-commit-id --name-only -r main)" == ".loom/AGENTS.md" ]] \
+    && cmp -s <(git --git-dir="$ORIGIN_U4" show main:.loom/AGENTS.md) "$GUIDE_TEMPLATE"; then
+    pass "the named source verifies an already-staged backfill and lands its exact bytes"
+else
+    fail "could not land the genuine backfill from the named source (rc=$RC, out=$OUT)"
 fi
 
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed"
