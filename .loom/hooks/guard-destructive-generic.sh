@@ -16266,13 +16266,15 @@ function stack_data_word(word, allow_reads,   parts, count, j, name, size) {
     ob_reset()
     ob_lit(parts[1])
     for (j = 2; j <= count; j++) {
-        if (!match(parts[j], /^(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) {
+        # A literal default reads the scalar without assigning to it.
+        if (!match(parts[j], /^(\{[A-Za-z_][A-Za-z0-9_]*(:-[[:alnum:]_.\/+ -]*)?\}|[A-Za-z_][A-Za-z0-9_]*)/)) {
             ob_lit("$" parts[j])
             continue
         }
         size = RLENGTH
         name = substr(parts[j], 1, size)
-        gsub(/[{}]/, "", name)
+        sub(/^\{/, "", name)
+        sub(/[:}].*$/, "", name)
         if (scoped_attribute(write_var_key(name), cur_chain, scoped_transform, 1) == 2) return 0
         ob_lit("_" substr(parts[j], size + 1))
     }
@@ -16309,7 +16311,8 @@ function stack_passive_predicate(verb, words, arg, count,   op) {
         return stack_test_operand(verb, words[arg + 1])
     if (count != arg + 2) return 0
     op = verb == "[[" ? words[arg + 1] : cmdword_static(words[arg + 1])
-    return op ~ /^(=|==|!=)$/ && stack_test_operand(verb, words[arg]) && stack_test_operand(verb, words[count])
+    # File and string comparisons do not evaluate their operands as arithmetic.
+    return op ~ /^(=|==|!=|-ef|-nt|-ot)$/ && stack_test_operand(verb, words[arg]) && stack_test_operand(verb, words[count])
 }
 function stack_passive_test(verb, words, arg, count,   k) {
     if (verb == "[" && cmdword_static(words[count--]) != "]") return 0
@@ -16347,7 +16350,7 @@ function stack_group_redirect_opaque(text,   words) {
     sub(/^[ \t)}]+/, "", text)
     return text == "" || write_option_words(text, words, 1) || !write_inputs_parsed
 }
-function record_stack_input(j, text, scope,   literal, name, words, count, arg, verb, external, allow_reads, k, target, parsed, complete, unshadowed) {
+function record_stack_input(j, text, scope,   literal, name, words, count, arg, verb, allow_reads, allow_captures, k, target, parsed, complete, unshadowed) {
     count = write_option_words(text, words, 1)
     parsed = write_inputs_parsed
     complete = write_words_complete
@@ -16373,14 +16376,13 @@ function record_stack_input(j, text, scope,   literal, name, words, count, arg, 
     }
     # The resolver has already applied all effects of a named declaration.
     if (parsed && (j in stack_tracked_declaration) && stack_tracked_declaration[j] == verb) return
-    # A complete simple child capture contributes data to an external command.
-    # The argument proof still rejects expansions evaluated in the parent.
-    external = write_external_command(verb)
-    if (!parsed && unshadowed && external && complete && text ~ cwd_word_list_re() &&
-        stack_data_operands(words, arg + 1, count, 1, 1)) return
-    allow_reads = external || verb ~ /^(:|true|false|echo|pwd|printf|type)$/
+    allow_reads = write_external_command(verb) || verb ~ /^(:|true|false|echo|pwd|printf|type)$/
+    # A complete child capture can supply data without changing the parent.
+    # Restore quoted whitespace before checking the complete command.
+    allow_captures = !parsed && allow_reads && unshadowed && complete &&
+        unmask_ws(text) ~ cwd_word_list_re()
     if (parsed && verb ~ /^(test|\[|\[\[)$/ && stack_passive_test(verb, words, arg + 1, count)) return
-    if (parsed && stack_data_operands(words, arg + 1, count, allow_reads)) {
+    if ((parsed || allow_captures) && stack_data_operands(words, arg + 1, count, allow_reads, allow_captures)) {
         if (verb == "printf") {
             target = stack_printf_target(words, arg + 1)
             if (target != UNK) {
@@ -16503,17 +16505,17 @@ function pushd_scalar(word, passive,   raw, quote_start, prefix, tail, embedded,
     embedded = quote_start && passive
     dollar = index(raw, "$")
     if (!dollar || (!embedded && (dollar != 1 || prefix != "" || tail != "")) || raw ~ /["\\\047\140[:cntrl:]]/) return ""
-    reference = substr(raw, dollar)
-    if (!match(reference, /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) return ""
-    suffix = substr(reference, RLENGTH + 1)
-    if (index(suffix, "$") || (!embedded && suffix != "" && substr(suffix, 1, 1) != "/")) return ""
-    name = substr(reference, 2, RLENGTH - 1)
-    gsub(/[{}]/, "", name)
-    if (shell_owned_variable(name)) return ""
-    # A quoted scalar after a non-option prefix supplies one directory
-    # operand. Even if its value is unknown, a successful push saves cwd.
+    # Quoted scalar reads after a literal non-option prefix supply one
+    # directory operand even when the value resolver cannot name it.
     leading = prefix substr(raw, 1, dollar - 1)
     unresolved = embedded && leading ~ /^[^-+~]/ ? UNK : ""
+    reference = substr(raw, dollar)
+    if (!match(reference, /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) return unresolved
+    suffix = substr(reference, RLENGTH + 1)
+    if (index(suffix, "$") || (!embedded && suffix != "" && substr(suffix, 1, 1) != "/")) return unresolved
+    name = substr(reference, 2, RLENGTH - 1)
+    gsub(/[{}]/, "", name)
+    if (shell_owned_variable(name)) return unresolved
     key = scoped_binding_key(write_var_key(name), cur_chain)
     barrier = stack_input_barrier("scalar", name)
     if (!(key in scoped_assignment_at) || scoped_assignment_at[key] <= barrier) return unresolved

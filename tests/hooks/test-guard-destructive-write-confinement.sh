@@ -2911,6 +2911,13 @@ assert_allow "write-confinement (#16995): popd restores the saved directory afte
 assert_deny_reason_matches "write-confinement (#16995): the saved directory is independent of the unresolved destination" \
     'read -r folder <<< src && pushd "./$folder" && mkdir -p artifacts' \
     'Unknown working directories' "$WT_LINKED_DIR"
+for _push_path16995 in './$folder/$variant' './${folder:-src}'; do
+    assert_allow "write-confinement (#16995): popd restores cwd after pushing $_push_path16995" \
+        "read -r folder variant <<< 'src sub' && pushd \"$_push_path16995\" && popd && mkdir -p artifacts" "$WT_LINKED_DIR"
+    assert_deny_reason_matches "write-confinement (#16995): the destination of $_push_path16995 stays unresolved" \
+        "read -r folder variant <<< 'src sub' && pushd \"$_push_path16995\" && mkdir -p artifacts" \
+        'Unknown working directories' "$WT_LINKED_DIR"
+done
 
 # Declarations update their named bindings. Shell options have separate state.
 for _setup16995 in 'export MODE=debug' 'export BUILD_ROOT="$PWD"' 'readonly MODE=debug' 'declare -x MODE=debug LOG=on' \
@@ -3011,6 +3018,10 @@ assert_allow "write-confinement (#16995): a test in an if condition preserves CD
     'if test -d src; then pushd src && mkdir -p artifacts; fi' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a compound file test preserves CDPATH" \
     '[[ -d src && -w src ]] && pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+for _file_test16995 in -nt -ot -ef; do
+    assert_allow "write-confinement (#16995): a $_file_test16995 file comparison preserves CDPATH" \
+        "[[ project.toml $_file_test16995 build.stamp ]] && pushd src && mkdir -p artifacts" "$WT_LINKED_DIR"
+done
 assert_allow "write-confinement (#16995): a multiline condition preserves the scalar directory binding" \
     'build_dir=src; if [[ -d "$build_dir" &&
         -w "$build_dir" || -e fallback ]]; then pushd "$build_dir" && mkdir -p artifacts; fi' "$WT_LINKED_DIR"
@@ -3019,6 +3030,12 @@ assert_deny_reason_matches "write-confinement (#16995): an arithmetic test inval
     'Unknown working directories' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a child capture in an external command preserves CDPATH" \
     'git -C "$(pwd)" status --short && pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): printing a child capture with echo preserves CDPATH" \
+    'echo "$(git rev-parse --short HEAD)"; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): printing a child capture with a literal format preserves the build directory" \
+    'build_dir=src; printf "%s\n" "$(git rev-parse --short HEAD)"; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a captured printf format leaves shell effects uncertain" \
+    'printf "$(pwd)"; pushd src && mkdir -p artifacts' 'Unknown working directories' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): an external argument can still change a parent binding" \
     'git -C "${CDPATH:=.}" status --short; pushd src && mkdir -p artifacts' \
     'Unknown working directories' "$WT_LINKED_DIR"
