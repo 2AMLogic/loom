@@ -2945,6 +2945,35 @@ assert_deny_reason_matches "write-confinement (#16995): function lookup also app
     'command() { CDPATH=search; }; command printf "%s" ready; pushd src && mkdir -p artifacts' \
     'Unknown working directories' "$WT_LINKED_DIR"
 
+# Proven stack inputs survive ordinary lookup, control syntax and quoting.
+assert_allow "write-confinement (#16995): command lookup preserves CDPATH" \
+    'command -v git >/dev/null && pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a quoted lookup option preserves CDPATH" \
+    'command "-V" git >/dev/null; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a test in an if condition preserves CDPATH" \
+    'if test -d src; then pushd src && mkdir -p artifacts; fi' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): clearing cdable_vars restores literal directory lookup" \
+    'shopt -s cdable_vars; shopt -u cdable_vars; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a function can establish its own directory search settings" \
+    'build() { shopt -u cdable_vars && CDPATH= pushd src && mkdir -p artifacts; }; build' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a function cannot assume its caller CDPATH" \
+    'build() { shopt -u cdable_vars && pushd src && mkdir -p artifacts; }; build' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a subshell clearing an option leaves it enabled in the parent" \
+    'shopt -s cdable_vars; (shopt -u cdable_vars); pushd src && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a skipped option change cannot establish directory lookup" \
+    'shopt -s cdable_vars; false && shopt -u cdable_vars; CDPATH= pushd src && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): a group redirection can prevent its option change" \
+    'shopt -s cdable_vars; { shopt -u cdable_vars; } <missing-input; CDPATH= pushd src && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): quotes around only the scalar preserve the directory operand" \
+    'variant=debug; pushd src/"$variant" && mkdir -p artifacts' "$WT_LINKED_DIR"
+mkdir -p "$WT_LINKED_DIR/src/debug build/output"
+assert_allow "write-confinement (#16995): a quoted scalar with spaces joins an unquoted prefix and suffix" \
+    'variant="debug build"; pushd src/"${variant}"/output && mkdir -p artifacts' "$WT_LINKED_DIR"
+
 mkdir -p "$WT_LINKED_DIR/build dir"
 assert_allow "write-confinement (#16995): wrapped pushd accepts a braced scalar path with spaces" \
     "build_dir=\"$WT_LINKED_DIR\"; builtin pushd \"\${build_dir}/build dir\" && mkdir -p artifacts" "$WT_REPO_LINKED"

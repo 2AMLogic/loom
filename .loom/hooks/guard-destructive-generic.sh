@@ -13966,6 +13966,7 @@ function open_write_group(kind) {
         stack_shell_parent[group_count] = stack_shell[sw_depth]
         stack_shell[sw_depth] = group_count
     }
+    if (pending_function != "") write_cdable_vars = "unknown"
     pending_function = ""
 }
 # Return the length of a declaration header, leaving its group opener for
@@ -14079,6 +14080,7 @@ function save_write_options(entry) {
     entry_posix[entry] = write_posix
     entry_allexport[entry] = write_allexport
     entry_errexit[entry] = write_errexit
+    entry_cdable_vars[entry] = write_cdable_vars
 }
 function restore_write_options(entry) {
     write_lastpipe = entry_lastpipe[entry]
@@ -14086,6 +14088,7 @@ function restore_write_options(entry) {
     write_posix = entry_posix[entry]
     write_allexport = entry_allexport[entry]
     write_errexit = entry_errexit[entry]
+    write_cdable_vars = entry_cdable_vars[entry]
 }
 function merge_write_directory(entry) {
     cur_dirs = join_directories(cur_dirs, entry_cwd[entry])
@@ -14102,6 +14105,10 @@ function merge_write_options(entry) {
     if (write_posix != entry_posix[entry]) write_posix = -1
     if (write_allexport != entry_allexport[entry]) write_allexport = -1
     if (!entry_errexit[entry]) write_errexit = 0
+    merge_cdable_vars(entry)
+}
+function merge_cdable_vars(entry) {
+    if (write_cdable_vars != entry_cdable_vars[entry]) write_cdable_vars = "unknown"
 }
 function write_pipeline_mode(entry) {
     if (entry_lastpipe[entry] == 0 || entry_monitor[entry] == 1) return 0
@@ -14115,6 +14122,9 @@ function assume_write_option_success(scope, change) {
     if (change == 1 || change == -1) {
         write_lastpipe = change > 0
         success_lastpipe[scope] = 1
+    } else if (change == 3 || change == -3) {
+        write_cdable_vars = change > 0 ? "on" : "cleared"
+        success_cdable_vars[scope] = 1
     } else {
         write_monitor = change > 0
         success_monitor[scope] = 1
@@ -14125,10 +14135,12 @@ function join_write_options(scope) {
     if (success_monitor[scope]) write_monitor = -1
     if (success_posix[scope]) write_posix = -1
     if (success_allexport[scope]) write_allexport = -1
+    if (success_cdable_vars[scope]) write_cdable_vars = "unknown"
     delete success_lastpipe[scope]
     delete success_monitor[scope]
     delete success_posix[scope]
     delete success_allexport[scope]
+    delete success_cdable_vars[scope]
     delete success_option[scope]
     delete pending_posix[scope]
     delete pending_allexport[scope]
@@ -14426,10 +14438,10 @@ function stack_errexit_context(   frame, depth, start, end, before, after) {
 }
 # Apply a function or option change. A directory-stack builtin is returned
 # to the cwd tracker with its operands from the same simple command.
-function record_write_command(word, text,   verb, changed, value, scope, conditional, words, count, arg, binding, k, known, moves, posix, allexport, limit, preserves_inputs) {
+function record_write_command(word, text,   verb, changed, value, scope, conditional, words, count, arg, binding, k, known, moves, posix, allexport, limit, preserves_inputs, simple, option) {
     if (text == "") {
         verb = cmdword_static(word)
-        if (verb !~ /^(pushd|popd|:|true|false|exit|shopt|set|unset|readonly|declare|typeset|eval|source|\.|builtin|command|read|umask)$/ &&
+        if (verb !~ /^(pushd|popd|:|true|false|test|\[|exit|shopt|set|unset|readonly|declare|typeset|eval|source|\.|builtin|command|read|umask)$/ &&
             word !~ /[<>]/ && !write_function_binding(verb)) return ""
         text = substr(wseg, write_command_offset)
     }
@@ -14440,6 +14452,8 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
     k = write_redirect_end
     count = write_option_words(text, words, 1)
     if (!count) return ""
+    simple = write_inputs_parsed && !write_command_prefixed && !glued &&
+        !write_case_body[i] && assign_text !~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/
     arg = 2
     verb = cmdword_static(words[1])
     binding = write_function_binding(verb)
@@ -14451,7 +14465,12 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
             return ""
         }
         if (arg > count) {
-            if (!binding_uncertain) pend_unknown = 0
+            if (!binding_uncertain) {
+                pend_unknown = 0
+                # Lookup or rejected syntax dispatches no command. Its
+                # operands and redirects must still be passive.
+                if (simple && stack_data_operands(words, 2, count, 1)) stack_inputs_preserved[i] = 1
+            }
             return ""
         }
         verb = cmdword_static(words[arg++])
@@ -14483,6 +14502,8 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
         }
         return ""
     }
+    if (simple && !binding_uncertain && verb ~ /^(test|\[)$/ && stack_passive_test(verb, words, arg, count))
+        stack_inputs_preserved[i] = 1
     if (verb ~ /^(:|true|false)$/ && !binding_uncertain && arg == 2 && count == 1 &&
         !write_options_redirected && !write_command_prefixed && !glued)
         stack_literal_status[k] = (verb == "false") != write_negated ? -1 : 1
@@ -14545,6 +14566,14 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
                 write_lastpipe = write_monitor = -1
                 write_errexit = changed = 0
             } else if (quoted_write_input(i) && _ov_shell[_ov_depth] != "bash") changed = 0
+            else if (simple && !_ov_depth && direct_shell_segment(i) && count == arg + 1 &&
+                cmdword_static(words[arg + 1]) == "cdable_vars") {
+                option = cmdword_static(words[arg])
+                if (option == "-u" || option == "-s") {
+                    changed = option == "-s" ? 3 : -3
+                    stack_inputs_preserved[i] = 1
+                }
+            }
         }
     }
     if (posix && (binding_uncertain || posix == 2)) {
@@ -14577,6 +14606,9 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
     if (changed == 1 || changed == -1) {
         if (write_lastpipe == value) return ""
         write_lastpipe = conditional ? -1 : value
+    } else if (changed == 3 || changed == -3) {
+        write_cdable_vars = conditional ? "unknown" : (value ? "on" : "cleared")
+        if (conditional && !assignment_success_end(k)) return ""
     } else {
         if (write_monitor == value) return ""
         write_monitor = conditional ? -1 : value
@@ -14709,6 +14741,7 @@ function write_boundary(k,   op, scope, prev, entry, options_at_entry, fn, defin
             failure = list_failure[scope]
         }
         if (group_kind[sw_depth] == "(" || fn != "") restore_write_state(entry)
+        else if (gsegs[k] ~ /[<>]/) merge_cdable_vars(entry)
         if (fn != "" && (!write_function_binding(fn) || !binding_locked))
             record_function_binding("define", fn, definition)
         sw_depth--
@@ -16361,15 +16394,21 @@ function stack_input_barrier(kind, name,   j, text, pipe, group, scope, effect, 
     }
     return barrier + 0
 }
-# A quoted scalar supplies one argument. For a bare scalar also require
-# ordinary field splitting and a value with no separators or glob characters.
-function pushd_scalar(word, passive,   raw, quoted, embedded, dollar, reference, suffix, name, value, key, barrier) {
+# One double-quoted span can protect the expansion even when the surrounding
+# path is unquoted. Require literal path characters outside that span.
+# A bare scalar also needs proof that it supplies one field.
+function pushd_scalar(word, passive,   raw, quote_start, prefix, tail, embedded, dollar, reference, suffix, name, value, key, barrier) {
     raw = word
-    quoted = substr(raw, 1, 1) == DQ && substr(raw, length(raw)) == DQ
-    if (quoted) raw = substr(raw, 2, length(raw) - 2)
-    embedded = quoted && passive
+    quote_start = match(word, /"[^"]*"/)
+    if (quote_start) {
+        prefix = substr(word, 1, quote_start - 1)
+        tail = substr(word, quote_start + RLENGTH)
+        raw = substr(word, quote_start + 1, RLENGTH - 2)
+        if (prefix tail ~ /[^[:alnum:]_.\/+-]/) return ""
+    }
+    embedded = quote_start && passive
     dollar = index(raw, "$")
-    if (!dollar || (!embedded && dollar != 1) || raw ~ /["\\\047\140[:cntrl:]]/) return ""
+    if (!dollar || (!embedded && (dollar != 1 || prefix != "" || tail != "")) || raw ~ /["\\\047\140[:cntrl:]]/) return ""
     reference = substr(raw, dollar)
     if (!match(reference, /^\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) return ""
     suffix = substr(reference, RLENGTH + 1)
@@ -16380,9 +16419,9 @@ function pushd_scalar(word, passive,   raw, quoted, embedded, dollar, reference,
     key = scoped_binding_key(write_var_key(name), cur_chain)
     barrier = stack_input_barrier("scalar", name)
     if (!(key in scoped_assignment_at) || scoped_assignment_at[key] <= barrier) return ""
-    value = resolve_var(raw)
+    value = prefix resolve_var(raw) tail
     if (value == "" || value ~ /[][\047"$\\\140*?[:cntrl:]]/ || substr(value, 1, 1) == "~") return ""
-    if (!quoted && (barrier || value !~ /^[[:alnum:]_.\/+-]+$/ || scoped_binding_key("IFS", cur_chain) != "")) return ""
+    if (!quote_start && (barrier || value !~ /^[[:alnum:]_.\/+-]+$/ || scoped_binding_key("IFS", cur_chain) != "")) return ""
     return value
 }
 # Read options and a single directory. Classify a proven scalar value
@@ -16415,11 +16454,15 @@ function pushd_form(words, arg, count, passive,   word, value, nocd, endopts, pa
 }
 # Use the scoped value or a static assignment attached to the builtin. A dynamic
 # search path is different from the empty path, which searches only cwd.
-function stack_search_path(   first, count, words, j, word, literal, key, value) {
-    if (write_scope_opaque(cur_chain) || _ov_depth || enclosing_function[sw_depth]) return UNK
-    if (index(":" ENVIRON["BASHOPTS"] ":", ":cdable_vars:") || stack_input_barrier("cdable_vars")) return UNK
-    key = scoped_binding_key("CDPATH", cur_chain)
-    value = key == "" ? ENVIRON["CDPATH"] : write_value("CDPATH", cur_chain, UNK)
+function stack_search_path(   first, count, words, j, word, literal, name, key, value) {
+    # An explicit setting depends on resolving shopt in this shell.
+    if (write_scope_opaque(cur_chain) || _ov_depth || write_cdable_vars !~ /^(off|cleared)$/ ||
+        stack_input_barrier("cdable_vars") ||
+        (write_cdable_vars == "cleared" && stack_input_barrier("opaque"))) return UNK
+    name = write_var_key("CDPATH")
+    key = scoped_binding_key(name, cur_chain)
+    if (enclosing_function[sw_depth]) value = UNK
+    else value = key == "" ? ENVIRON["CDPATH"] : write_value(name, cur_chain, UNK)
     if (stack_input_barrier("CDPATH", "CDPATH") > scoped_assignment_at[key]) value = UNK
     first = glued ? glued : i
     count = write_option_words(write_rejoin_redirects(write_assignment_text[first], first), words)
@@ -16429,7 +16472,9 @@ function stack_search_path(   first, count, words, j, word, literal, key, value)
         if (word ~ /^CDPATH=/) {
             literal = literal_assignment_word(word)
             if (literal == "" || scoped_attribute("CDPATH", cur_chain, scoped_readonly, 1) ||
-                scoped_attribute("CDPATH", cur_chain, scoped_transform, 1)) return UNK
+                scoped_attribute("CDPATH", cur_chain, scoped_transform, 1) ||
+                (name != "CDPATH" && (scoped_attribute(name, cur_chain, scoped_readonly, 1) ||
+                 scoped_attribute(name, cur_chain, scoped_transform, 1)))) return UNK
             value = substr(literal, 8)
         }
     }
@@ -16675,6 +16720,7 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         write_monitor = int(initial_options / 2)
         write_posix = initial_posix + 0
         write_allexport = initial_allexport + 0
+        write_cdable_vars = index(":" ENVIRON["BASHOPTS"] ":", ":cdable_vars:") ? "on" : "off"
         cmd_seen = 0                                 # #16942 command word read in the cut command
     }
     # Slurp the whole (possibly multi-line) command into ONE buffer,
@@ -16924,6 +16970,8 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
                 stack_input_text[i] = substr(wsegs[i], assign_start)
             control_prefixed = simple_start > assign_start
             assign_text = write_assignment_text[i] = substr(wsegs[i], control_prefixed ? simple_start : assign_start)
+            if (control_prefixed && !write_case_body[i] && !sudo_stripped)
+                stack_input_text[i] = assign_text
             declaration = ""
             if (seg ~ /^(export|readonly|declare|typeset|local)[ \t]/) {
                 declaration = substr(wsegs[i], origlen - length(seg) + 1)
