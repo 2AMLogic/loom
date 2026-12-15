@@ -2948,6 +2948,64 @@ assert_deny_reason_matches "write-confinement (#16995): without an exit the sepa
     "builtin pushd \"$WT_LINKED_DIR/src\" || true; mkdir -p artifacts" \
     "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
 
+# A passive predicate can read a scalar without changing the directory inputs.
+for _predicate16995 in 'test -d "$build_dir"' '[ -d "$build_dir" ]' '[[ -d "$build_dir" ]]' \
+    'test "-d" "$build_dir"'; do
+    assert_allow "write-confinement (#16995 directory flow): $_predicate16995 preserves the build directory" \
+        "build_dir=src; $_predicate16995 && pushd \"\$build_dir\" && mkdir -p artifacts" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#16995 directory flow): an assigning file test leaves the search path uncertain" \
+    '[[ -d "${CDPATH:=search}" ]] && pushd src && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+
+assert_allow "write-confinement (#16995 directory flow): a completed subshell leaves the parent search path intact" \
+    '(cd src && git status --short); pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995 directory flow): a static subshell redirect leaves the parent search path intact" \
+    '(pwd) >/dev/null; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995 directory flow): passive commands leave the search path intact inside a subshell" \
+    '(pwd; pushd src && mkdir -p artifacts)' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995 directory flow): a child assignment leaves the parent scalar intact" \
+    'build_dir=src; (printf -v build_dir %s elsewhere); pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995 directory flow): a child assignment still affects later commands in that child" \
+    '(printf -v CDPATH %s search; pushd src && mkdir -p artifacts)' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995 directory flow): a redirect on a subshell can assign in the parent" \
+    '(pwd) <"${CDPATH:=search}"; pushd src && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995 directory flow): a group redirect opens before the group runs" \
+    '(pwd; pushd src && mkdir -p artifacts) <"${CDPATH:=search}"' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+
+for _errexit16995 in 'set -e' 'set -o errexit'; do
+    assert_allow "write-confinement (#16995 directory flow): $_errexit16995 skips the build after an unhandled push failure" \
+        "$_errexit16995; pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" "$WT_REPO_LINKED"
+done
+assert_allow "write-confinement (#16995 directory flow): errexit applies to a final AND operand that ran" \
+    "set -e; true && pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_allow "write-confinement (#16995 directory flow): a foreground subshell honors its own errexit" \
+    "(set -e; pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts)" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16995 directory flow): disabling errexit restores the failure continuation" \
+    "set -e; set +e; pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" \
+    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16995 directory flow): errexit keeps the continuation after a tested failure" \
+    "set -e; pushd \"$WT_LINKED_DIR/src\" || true; mkdir -p artifacts" \
+    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16995 directory flow): errexit keeps the continuation after a skipped push" \
+    "set -e; false && pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" \
+    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16995 directory flow): errexit can be ignored throughout a tested group" \
+    "set -e; { pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts; } || true" \
+    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16995 directory flow): child errexit does not enable it in the parent" \
+    "(set -e); pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" \
+    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16995 directory flow): a failing group redirect can skip setting errexit" \
+    "{ set -e; } <missing-input; pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" \
+    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
+assert_deny_reason_matches "write-confinement (#16995 directory flow): negation suppresses errexit for the stack command" \
+    "set -e; ! pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" \
+    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
+
 # printf may assign through -v or %n. An output-only format leaves both
 # the resolved variable and the saved stack available to later commands.
 assert_allow "write-confinement (#16995): formatted progress output preserves a scalar path" \
