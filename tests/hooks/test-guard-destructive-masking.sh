@@ -1667,21 +1667,20 @@ assert_catastrophic_comment_mask() {
     fi
 }
 
-quoted_line=$(cat <<'BASH'
-printf '%s\n' "a\"b" x\" "line\
-# quoted"
+# Printable equivalents for the seeded-regression class: an escaped quote in
+# a span, then one in unquoted text, followed by a multiline quoted argument.
+# The last two fields are the physical lines of the input.
+while IFS='|' read -r label first_line second_line; do
+    quoted_line="$first_line"$'\n'"$second_line"
+    assert_catastrophic_comment_mask "#16928: $label preserves the multiline argument" \
+        "$quoted_line"$'\n# later note' "$quoted_line"
+done <<'BASH'
+double then unquoted double|printf '%s\n' "a\"b" x\" "line\|# quoted"
+double then unquoted single|printf '%s\n' "a\"b" x\' 'line|# quoted'
+ANSI-C then unquoted single|printf '%s\n' $'a\'b' x\' 'line|# quoted'
+ANSI-C then unquoted double|printf '%s\n' $'a\'b' x\" "line\|# quoted"
+locale then unquoted double|printf '%s\n' $"a\"b" x\" "line\|# quoted"
 BASH
-)
-assert_catastrophic_comment_mask "#6394: unquoted escaped double quote preserves the next quoted line" \
-    "$quoted_line" "$quoted_line"
-
-quoted_line=$(cat <<'BASH'
-printf '%s\n' $'a\'b' x\' 'line
-# quoted'
-BASH
-)
-assert_catastrophic_comment_mask "#6394: unquoted escaped apostrophe preserves the next quoted line" \
-    "$quoted_line" "$quoted_line"
 
 unquoted_line=$(cat <<'BASH'
 printf '%s\n' x\" y\'
@@ -1690,9 +1689,51 @@ BASH
 assert_catastrophic_comment_mask "#6394: unquoted escaped quotes preserve a real whole-line comment boundary" \
     "$unquoted_line"$'\n# comment' "$unquoted_line"
 
-continued_text=$'label=sample\\\n#suffix\n# later note'
-assert_catastrophic_comment_mask "#16909: an unquoted continuation preserves the remaining text" \
-    $'# earlier note\n'"$continued_text" $'\n'"$continued_text"
+continued_word=$'label=sample\\\n#suffix'
+assert_catastrophic_comment_mask "#16909: the continued word survives and the next independent comment is masked" \
+    $'# earlier note\n'"$continued_word"$'\n# later note\nnext' $'\n'"$continued_word"$'\n\nnext'
+
+continued_prefix=$'label=sample\\\n'
+for separator in ' ' $'\t'; do
+    continued_blank="label=sample$separator"$'\\\n'
+    assert_catastrophic_comment_mask "#16909: a blank before a continuation starts a comment word" \
+        "$continued_blank"$'# note (with punctuation)\nnext' "$continued_blank"$'\nnext'
+    assert_catastrophic_comment_mask "#16909: indentation on the continued line starts a comment word" \
+        "$continued_prefix$separator"$'# note\nnext' "$continued_prefix$separator"$'\nnext'
+done
+
+escaped_blank=$'label=sample\\ \\\n\\\n#suffix'
+assert_catastrophic_comment_mask "#16909: an escaped blank stays in the word across consecutive continuations" \
+    "$escaped_blank"$'\n# note' "$escaped_blank"
+
+for expression in \
+    $'label=${value:-some \\\n#suffix}' \
+    $'(( 1 + \\\n#suffix ))' \
+    $'labels[key \\\n#suffix]+=value' \
+    $'case name in @(key| \\\n#suffix)) :;; esac'; do
+    assert_catastrophic_comment_mask "#16909: a blank inside an expression keeps its continued text visible" \
+        "$expression"$'\n# note' "$expression"
+done
+
+substitution=$'label=$(printf value)\\\n#suffix'
+assert_catastrophic_comment_mask "#16909: a completed substitution is part of the continued word" \
+    "$substitution"$'\n# note' "$substitution"
+
+conditional=$'[[ value =~ suffix|\\\n#alternative ]]'
+assert_catastrophic_comment_mask "#16909: regex alternation inside a conditional keeps the continued pattern" \
+    "$conditional"$'\n# note' "$conditional"
+
+group=$'( printf word[[; \\\n'
+assert_catastrophic_comment_mask "#16909: ordinary command groups retain comment boundaries" \
+    "$group"$'# note\nnext )' "$group"$'\nnext )'
+
+trailing_comment=$'label=value # a trailing comment ending in \\'
+assert_catastrophic_comment_mask "#16909: a backslash in a trailing comment leaves the next line independent" \
+    "$trailing_comment"$'\n# note' "$trailing_comment"
+
+joined_heredoc=$'cat <\\\n<END\n# body\nEND'
+assert_catastrophic_comment_mask "#16909: a continuation in a heredoc operator keeps its body visible" \
+    "$joined_heredoc" "$joined_heredoc"
 
 literal_backslash=$'label=sample\\\\'
 assert_catastrophic_comment_mask "#16909: an escaped backslash leaves a whole-line comment boundary" \

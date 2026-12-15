@@ -7125,9 +7125,7 @@ dq_subst_span_text() {
 #   * a backtick is an ordinary byte, so a `#` inside an unquoted `...`
 #     body is read as outer text (#16862).
 # mask_catastrophic_comment_lines(), the catastrophic tier's own whole-line
-# masker further down, has no escape modelling at all and is untouched: a
-# `#` line glued on by a line continuation is live shell text that pass
-# still masks (#16909).
+# masker further down, has its own whole-line and continuation rules (#16909).
 #
 # An unterminated quote still just runs to the end of the buffer in that
 # quote state -- never crashes, never mis-indexes, and under-strips.
@@ -10366,10 +10364,10 @@ mask_catastrophic_forloop_wordlist() {
 #      In unquoted text an escaped quote cannot open a span, and in double
 #      and ANSI-C quotes an escaped quote cannot close one (#16928).
 #      Consume `$$` as a pair so its second dollar cannot open an ANSI-C span.
-#      An unquoted backslash-newline can join tokens across physical lines
-#      (#16909). Keep the rest of the buffer visible to the deny scan once
-#      that happens, since physical line starts no longer establish where
-#      comments begin reliably.
+#      An unquoted backslash-newline starts a physical line but preserves the
+#      shell word boundary (#16909). Keep a joined word visible. In nested
+#      expressions a blank can be data, so retain continued text there until
+#      the delimiters close. Ordinary newlines resume whole-line masking.
 #   3. HEREDOC-CONSERVATIVE: fails closed (does nothing) for the WHOLE buffer
 #      whenever a `<<` heredoc redirect appears anywhere in it, rather than
 #      attempting to reason about heredoc body boundaries or interpreter-fed
@@ -10388,55 +10386,79 @@ mask_catastrophic_comment_lines() {
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         s = buf
-        if (index(s, "<<") != 0) {
-            # Fail closed: a heredoc redirect is present somewhere in this
-            # buffer -- leave the whole buffer untouched (see contract #3
-            # above) rather than try to reason about heredoc boundaries here.
+        if (s ~ /<(\\\n)*</) {
+            # A continuation can join the two bytes of a heredoc operator.
+            # Keep the entire buffer visible (contract #3).
             printf "%s", s
         } else {
             out = ""
             n = length(s)
             i = 1
             mode = 0      # 0 = unquoted, 1 = plain single, 2 = double, 3 = ANSI-C
-            atline = 1    # true at buffer start and right after an unquoted \n
+            atline = 1    # only indentation seen on this physical line
+            prev = "\n"   # previous logical byte; "w" represents word data
+            depth = 0     # delimiters inside expressions where a blank can be word data
+            # A bare unmatched [ can be an ordinary argument.
+            last_bracket = match(s, /^.*]/) ? RLENGTH : 0
             while (i <= n) {
                 c = substr(s, i, 1)
-                nxt = substr(s, i + 1, 1)
                 if (c == "\\" && mode != 1) {
-                    if (mode == 0 && nxt == "\n") {
-                        out = out substr(s, i)
-                        break
-                    }
-                    # Consume the escaped byte before it can change quote state.
+                    nxt = substr(s, i + 1, 1)
                     out = out c nxt
-                    atline = 0
+                    if (mode == 0 && nxt == "\n") {
+                        # The pair disappears before Bash recognizes words or quotes.
+                        atline = 1
+                    } else {
+                        atline = 0
+                        prev = "w"
+                    }
                     i += 2
                     continue
                 }
                 if (mode == 0) {
-                    if (c == "$" && (nxt == "$" || nxt == SQ)) {
-                        if (nxt == SQ) mode = 3
-                        out = out c nxt
-                        atline = 0
-                        i += 2
-                        continue
-                    }
-                    if (c == "\n") { out = out c; atline = 1; i++; continue }
-                    if ((c == " " || c == "\t") && atline) { out = out c; i++; continue }
-                    if (c == "#" && atline) {
-                        # Whole-line comment: drop through to (but not
-                        # including) the terminating newline, mirroring the
-                        # deletion style mask_comment() uses above.
+                    # A closing parenthesis can end a substitution inside a word.
+                    # Require a separator before treating its following # as a comment.
+                    if (c == "#" && !depth && prev ~ /[ \t\n;&|<>(]/) {
+                        # Skip the comment for quote tracking. Only remove it
+                        # from the output when it occupies the physical line.
+                        start = i
                         while (i <= n && substr(s, i, 1) != "\n") i++
+                        if (!atline) out = out substr(s, start, i - start)
                         continue
                     }
-                    if (c == SQ) mode = 1
+                    # Track the delimiters of parameter and arithmetic expansions,
+                    # subscripts and extended patterns. A normal command group
+                    # still has shell word boundaries and comments of its own.
+                    closing = depth && (c == closer[depth] ||
+                              (closer[depth] == "]]" && prev == "]" && c == "]"))
+                    if (closing) {
+                        depth--
+                    } else if (c == "{" && (prev == "$" || closer[depth] == "}")) {
+                        closer[++depth] = "}"
+                    } else if (c == "(" && (depth || prev ~ /[(@*?!+]/)) {
+                        if (!depth && prev == "(") closer[++depth] = ")"
+                        closer[++depth] = ")"
+                    } else if (c == "[" && i < last_bracket) {
+                        if (prev == "[" && !depth) {
+                            # Shell metacharacters can be regex data in a conditional.
+                            closer[++depth] = "]]"
+                        } else if (depth || prev == "$" || prev ~ /[[:alnum:]_]/) {
+                            closer[++depth] = "]"
+                        }
+                    }
+
+                    if (c == SQ) mode = (prev == "$") ? 3 : 1
                     if (c == DQ) mode = 2
-                } else if ((mode == 2 && c == DQ) || ((mode == 1 || mode == 3) && c == SQ)) {
-                    mode = 0
+                    # A paired dollar cannot introduce an ANSI-C quote or expansion.
+                    prev = (closing || mode || (prev == "$" && c == "$")) ? "w" : c
+                    if (c == "\n") atline = 1
+                    else if (c != " " && c != "\t") atline = 0
+                } else {
+                    if ((mode == 2 && c == DQ) || ((mode == 1 || mode == 3) && c == SQ)) mode = 0
+                    prev = "w"
+                    atline = 0
                 }
                 out = out c
-                atline = 0
                 i++
             }
             printf "%s", out
