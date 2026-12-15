@@ -185,10 +185,8 @@ fn git_unquote(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generated_artifact::build_tree::tests::SIG;
     use crate::generated_artifact::worktree_build_tree_dirs;
-
-    const SIG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n";
-
     use crate::test_git_helpers::run as git;
 
     fn write(root: &Path, rel: &str, body: &str) {

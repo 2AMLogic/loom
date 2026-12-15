@@ -5,7 +5,9 @@ use super::*;
 use crate::test_git_helpers::run as git;
 use std::os::unix::fs::symlink;
 
-pub(crate) const SIG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n";
+pub(crate) const SIG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by cargo.\n\
+# For information about cache directory tags see https://bford.info/cachedir/\n";
 pub(crate) const RUSTC_INFO: &str = r#"{"rustc_fingerprint":123,"outputs":{}}"#;
 
 pub(crate) fn write(path: &Path, body: &[u8]) {
@@ -52,10 +54,11 @@ fn rels(roots: &[BuildRoot]) -> Vec<(&str, bool)> {
 }
 
 #[test]
-fn markers_require_the_full_signature() {
+fn cache_tags_require_the_signature_and_cargo_creator() {
     let tmp = tempfile::tempdir().unwrap();
     for (name, body, want) in [
         ("valid", SIG, true),
+        ("signature-only", "Signature: 8a477f597d28d172789f06886806bc55\n", false),
         ("invalid", "Signature: not-cargo\n", false),
         ("truncated", "Signature: 8a477f597d28", false),
         ("empty", "", false),
