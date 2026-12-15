@@ -947,6 +947,47 @@ fn secrets_check_report(has_verb: bool) -> (Report, String) {
 }
 
 #[test]
+fn protected_review_requires_the_floor_daemon_to_parse_the_option() {
+    let repo = prompt_repo("`loom-daemon forge verdict-proof <n> --protected-second-review`");
+    let scratch = tempfile::tempdir().unwrap();
+    for (answer, expected_failure) in [
+        (
+            r#"echo "error: unexpected argument '--protected-second-review' found" >&2; exit 2"#,
+            Some("does not support"),
+        ),
+        ("exit 1", Some("failed")),
+        ("exit 0", None),
+    ] {
+        let daemon = script(
+            scratch.path(),
+            "floor",
+            &format!(
+                r#"case "$*" in
+  --version) echo 'loom-daemon 0.19.895' ;;
+  'forge verdict-proof --help') exit 0 ;;
+  'forge verdict-proof 7 --protected-second-review --help') {answer} ;;
+  *) echo "error: unrecognized subcommand" >&2; exit 2 ;;
+esac"#
+            ),
+        );
+        let mut o = opts(repo.path(), "0.19.893", OldDaemon::Given(daemon));
+        o.command_tree = tree(&["forge verdict-proof"]);
+        let report = run(&o).unwrap();
+        match expected_failure {
+            Some(why) => {
+                assert_eq!(report.violations.len(), 1, "{report:?}");
+                let failure = &report.violations[0];
+                assert!(
+                    failure.contains(why) && failure.contains("--protected-second-review"),
+                    "{failure}"
+                );
+            }
+            None => assert!(report.violations.is_empty(), "{report:?}"),
+        }
+    }
+}
+
+#[test]
 fn a_prompt_verb_missing_from_the_old_daemon_is_a_violation_naming_both() {
     let (report, probes) = secrets_check_report(false);
     assert_eq!(report.violations.len(), 1, "{:?}", report.violations);
@@ -987,7 +1028,7 @@ fn a_prompt_verb_present_in_the_old_daemon_passes() {
 #[test]
 fn a_broken_probe_stays_apart_from_a_missing_verb() {
     // The daemon dies on the probe: one violation, worded as a crash, never
-    // as "has no `forge workflow-secrets-check` subcommand".
+    // as "does not support `forge workflow-secrets-check`".
     let repo = prompt_repo(&format!("```bash\n{SECRETS_CHECK}\n```\n"));
     let scratch = tempfile::tempdir().unwrap();
     let daemon = script(
@@ -1005,7 +1046,7 @@ esac"#,
     let v = &report.violations[0];
     assert!(v.contains("forge workflow-secrets-check --help"), "{v}");
     assert!(v.contains("was killed"), "{v}");
-    assert!(!v.contains("has no"), "{v}");
+    assert!(!v.contains("does not support"), "{v}");
 }
 
 #[test]
@@ -1123,6 +1164,8 @@ fn the_shipped_prompts_resolve_against_this_daemon() {
     let found: BTreeSet<String> = calls.pairs.iter().map(|(_, p)| p.clone()).collect();
     for path in [
         "forge workflow-secrets-check",
+        "forge verdict-proof",
+        "forge verdict-proof 7 --protected-second-review",
         "guide work-plan-receipt read",
         "guide work-plan-splice",
         "merge-pr-refs loom-issue-trailer-refs",

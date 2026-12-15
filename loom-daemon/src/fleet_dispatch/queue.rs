@@ -81,7 +81,12 @@ pub fn classify_repo(snapshot: &RepoSnapshot) -> Vec<Entry> {
         &snapshot.rows,
         pulls,
         &gather::IssueFacts::default(),
-        RepoInput::default(),
+        RepoInput {
+            slug: snapshot.slug.clone(),
+            // The captain's mirror lists GitHub.com repositories.
+            github_issue_urls: true,
+            ..RepoInput::default()
+        },
         HostInput::default(),
     );
     let updated: BTreeMap<u32, &str> = snapshot

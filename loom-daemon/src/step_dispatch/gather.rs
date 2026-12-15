@@ -1204,8 +1204,11 @@ fn pull_markers(
             }
             continue;
         };
-        let markers =
+        let mut markers =
             PullMarkers::from_trusted_bounded(&trusted, &repo.slug, row.number, thrash_heads);
+        if !repo.supports_independent_review() {
+            markers.second_review = None;
+        }
         cache().insert(key, ThreadEntry::new(row, trust, markers.clone()));
         out.insert(row.number, markers);
     }
@@ -1512,11 +1515,19 @@ pub fn list(
     let mode = resolve_merge_mode(root).map(|m| m.mode);
     let queue_mode = matches!(mode, Ok(MergeMode::Queue));
     let queue_unknown = read_queue_membership(mode, &gh_bin, &slug, &mut pulls);
+    let github_issue_urls = crate::verdict_gate::github_issue_urls(root);
     let linked_by_pr: Vec<u32> = pulls
         .iter()
         .flat_map(|p| {
-            linked_issues(p.body.as_deref(), p.head_ref.as_deref(), p.same_repo, p.author_untrusted)
-                .into_keys()
+            linked_issues(
+                &slug,
+                p.body.as_deref(),
+                p.head_ref.as_deref(),
+                p.same_repo,
+                p.author_untrusted,
+                github_issue_urls,
+            )
+            .into_keys()
         })
         .collect();
     let ready: Vec<u32> = rows
@@ -1559,7 +1570,11 @@ pub fn list(
         &rows,
         pulls,
         &facts,
-        RepoInput { main_red },
+        RepoInput {
+            slug: slug.clone(),
+            github_issue_urls,
+            main_red,
+        },
         HostInput {
             held_capabilities: held_capabilities.clone(),
             extra_skip_labels: crate::work_finder::resolve_extra_skip_labels_with_config(
