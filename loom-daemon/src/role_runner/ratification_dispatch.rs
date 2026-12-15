@@ -18,14 +18,36 @@
 //! Each session's prompt is built only from (a) that key's pinned instructions,
 //! (b) the PR reference, (c) Loom's own note on where the session runs and how
 //! to read the PR's tree without moving the workspace's primary checkout
-//! ([`tree_access_guidance`], #16371), (d) for a public target repo's market
-//! session, the public-sources line, and (e) last, Loom's own output contract
+//! ([`tree_access_guidance`], #16371), (d) for a stale or unverified target
+//! rubric, Loom's note on which rubric is the grading input
+//! ([`RubricCheck::note`], #17448), (e) for a public target repo's market
+//! session, the public-sources line, and (f) last, Loom's own output contract
 //! for that key
 //! ([`lane_contract`], #15315), generated from the parser's vocabulary. Nothing
 //! else crosses: no shared file, env var or prior-output argument, and a
 //! session never sees the other's outcome. All selected sessions run before
 //! any marker is posted (step 3 is a separate pass), so a newly posted result
 //! is never context for the other key.
+//!
+//! # Stale target rubric (#17448)
+//!
+//! The pinned instructions say "see `rubric.md`", a path relative to
+//! themselves — but the session runs in the *target* repo's checkout, where
+//! `ratification/<key>-key/rubric.md` is a retired reviewer tree's older
+//! rubric. A reviewer that followed the reference where it stands would grade
+//! by the stale one. So before a key's session is launched,
+//! [`check_rubric`] compares the Git blob at that target path in the exact
+//! head under review with the blob of the pinned central rubric: the file the
+//! instructions declare ([`declared_rubric`]), or when they declare none, the
+//! `rubric.md` beside them, both at the instruction pin's commit
+//! ([`central_rubric_pin`]). A differing blob is logged and named in the
+//! prompt with both sources, and the session is told the pinned central rubric
+//! is the only grading input. A matching rubric, or no rubric at the path (no
+//! tree there, or a pointer-only one), is the normal path, prompt unchanged. A
+//! read that fails is neither: it is logged and noted as unverified, never
+//! taken for absence, and never withholds the session — the check is a
+//! diagnostic, not a gate, so a repo with a retired tree is still reviewed
+//! while the cleanup (2AMLogic/2am#9747) is pending.
 //!
 //! # Echoed prompt
 //!
@@ -56,7 +78,8 @@
 //! rests on. A shed is a failure like any other unread read: a shed pin or
 //! instruction fetch is [`AttemptFailure::Pin`] (no session launched, not
 //! counted against the attempt cap), a shed head content leaves its file
-//! unread, and a shed visibility is `None`, treated as public.
+//! unread, a shed visibility is `None`, treated as public, and a shed rubric
+//! blob read is a [`RubricFound::Failed`] check (noted, never withheld).
 
 use super::ratification_lane::{Key, Pin};
 use super::{RoleInvocationRunner, RoleTickOutcome};
@@ -73,6 +96,15 @@ pub trait InstructionSource {
     fn fetch(&self, pin: &Pin) -> Result<String, String>;
     /// Whether `repo` is private; `None` when it could not be read.
     fn repo_is_private(&self, repo: &str) -> Option<bool>;
+    /// The Git blob SHA of `path` in `repo`'s tree at exactly `commit`
+    /// (#17448): `Ok(Some(sha))` when the tree carries it, `Ok(None)` when
+    /// it does not, and `Err` when the lookup itself failed — a shed or
+    /// refused read, an answer that is not a blob SHA — which says nothing
+    /// either way about the tree. The default is that failure: a source
+    /// which cannot look blobs up has not answered.
+    fn blob_sha(&self, _repo: &str, _commit: &str, _path: &str) -> Result<Option<String>, String> {
+        Err("this instruction source does not look up blobs".to_string())
+    }
 }
 
 /// The result for one key.
@@ -184,15 +216,231 @@ fn fetch_pinned(src: &dyn InstructionSource, pin: &Pin) -> Result<String, String
     Ok(body)
 }
 
-/// One key session's prompt: the pinned instructions, the PR reference, Loom's
-/// note on where the session runs ([`tree_access_guidance`]), the
-/// public-sources line when `public_only`, and **last** Loom's own output
-/// contract for `key` ([`lane_contract`]), so it is the final thing read.
+/// What comparing the PR tree's rubric with the pinned central one found
+/// for one key (#17448).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RubricFound {
+    /// The PR's head carries no rubric at [`target_rubric_path`]: no tree
+    /// there, or a pointer-only one. Nothing to compare.
+    Absent,
+    /// The PR's tree carries the pinned central rubric, blob for blob.
+    Match,
+    /// The PR's tree carries a stale rubric: `target_blob` at the head is
+    /// not the central `central_blob`.
+    Mismatch {
+        target_blob: String,
+        central_blob: String,
+    },
+    /// The comparison could not be made — a read failed, or the pinned
+    /// central rubric is not in the pin's tree — and `reason` says which.
+    /// Never read as absence.
+    Failed(String),
+}
+
+/// The rubric comparison for one key (#17448): what [`check_rubric`] found,
+/// and the two places it looked, so its warning and its prompt note name
+/// both sides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RubricCheck {
+    /// What was found.
+    pub found: RubricFound,
+    /// The rubric path in the repo under review, at the exact head under
+    /// review.
+    pub target: Pin,
+    /// The pinned central rubric it was compared with.
+    pub central: Pin,
+}
+
+impl RubricCheck {
+    /// The daemon log's line for a key the session must be told about
+    /// (`None` on the normal path): a stale target rubric, or a comparison
+    /// that could not be made, naming both sources.
+    #[must_use]
+    pub fn warning(&self) -> Option<String> {
+        match &self.found {
+            RubricFound::Absent | RubricFound::Match => None,
+            RubricFound::Mismatch {
+                target_blob,
+                central_blob,
+            } => Some(format!(
+                "stale target rubric: {} is blob {target_blob}, not the pinned central rubric {} \
+                 (blob {central_blob}); the pinned central rubric is the only grading input",
+                site(&self.target),
+                site(&self.central)
+            )),
+            RubricFound::Failed(reason) => Some(format!(
+                "rubric not checked: {reason} (target {}, pinned central rubric {}); the pinned \
+                 central rubric is the only grading input",
+                site(&self.target),
+                site(&self.central)
+            )),
+        }
+    }
+
+    /// Loom's note for the session's prompt (#17448): `None` on the normal
+    /// path ([`RubricFound::Absent`], [`RubricFound::Match`]); for a stale
+    /// target rubric, the target path and blob and the pinned central source
+    /// and blob; for a comparison that could not be made, the same sources
+    /// and why. Both end on the rule that the pinned central rubric is the
+    /// only grading input. Like [`tree_access_guidance`], the note carries
+    /// no review heading, verdict label or verdict token of either key, and
+    /// says nothing about the verdict.
+    #[must_use]
+    pub fn note(&self) -> Option<String> {
+        let head = "from Loom; where the instruction file differs, this wins";
+        let rule = "Grade against the pinned central rubric only, read from that source at that \
+                    commit. Do not read, cite or apply any rubric file in the PR's tree or in \
+                    this checkout.";
+        let central = format!(
+            "`{}:{}` at commit `{}`",
+            self.central.repo, self.central.path, self.central.commit
+        );
+        match &self.found {
+            RubricFound::Absent | RubricFound::Match => None,
+            RubricFound::Mismatch {
+                target_blob,
+                central_blob,
+            } => Some(format!(
+                "Stale rubric in the PR's tree ({head}). The PR's tree carries `{}` at `{}` as \
+                 blob `{target_blob}`, which is not the rubric: it differs from the pinned central \
+                 rubric {central} (blob `{central_blob}`). {rule}",
+                self.target.path, self.target.commit
+            )),
+            RubricFound::Failed(reason) => Some(format!(
+                "Rubric not verified ({head}). Loom could not confirm what the PR's tree carries \
+                 at `{}` at `{}`: {reason}. The pinned central rubric is {central}. {rule}",
+                self.target.path, self.target.commit
+            )),
+        }
+    }
+}
+
+/// `owner/repo:path@commit`, as a warning and a note name a source.
+fn site(pin: &Pin) -> String {
+    format!("{}:{}@{}", pin.repo, pin.path, pin.commit)
+}
+
+/// Where a target repo's retired reviewer tree keeps `key`'s rubric
+/// (#17448), the path compared with the pinned central rubric.
 #[must_use]
-pub fn build_prompt(key: Key, instructions: &str, pr_ref: &str, public_only: bool) -> String {
+pub fn target_rubric_path(key: Key) -> String {
+    format!("ratification/{}-key/rubric.md", key.wire())
+}
+
+/// The rubric file `instructions` declare (#17448), as a path relative to
+/// the instruction file's own directory: the target of the first Markdown
+/// link whose file name is `rubric.md` that points into the same tree — no
+/// scheme, not a bare `#fragment`. `None` when no such link is declared.
+#[must_use]
+pub fn declared_rubric(instructions: &str) -> Option<String> {
+    instructions.match_indices("](").find_map(|(at, _)| {
+        let rest = &instructions[at + 2..];
+        let end = rest.find(')')?;
+        // `<target>` or `<target> "title"`; a `#fragment` is dropped.
+        let target = rest[..end].split_whitespace().next().unwrap_or("");
+        let path = target.split('#').next().unwrap_or("");
+        if path.is_empty() || path.contains("://") || path.starts_with("mailto:") {
+            return None;
+        }
+        (std::path::Path::new(path).file_name()?.to_str()? == "rubric.md").then(|| path.to_string())
+    })
+}
+
+/// `target`, a path relative to `dir`, joined with its `.` and `..`
+/// components resolved; a `..` past the root is dropped, never escapes it.
+fn join_relative(dir: &str, target: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in dir.split('/').chain(target.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+/// The pinned central rubric of the instructions at `pin` (#17448): the
+/// file they declare ([`declared_rubric`]) beside them — or, when they
+/// declare none, the `rubric.md` beside them, the layout the target path
+/// mirrors — in the pin's repo at the pin's commit. The lane logs and notes
+/// that source either way, so an undeclared rubric is still read from the
+/// pin, never from the target tree.
+#[must_use]
+pub fn central_rubric_pin(instructions: &str, pin: &Pin) -> Pin {
+    let dir = pin.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let declared = declared_rubric(instructions).unwrap_or_else(|| "rubric.md".to_string());
+    Pin {
+        repo: pin.repo.clone(),
+        path: join_relative(dir, &declared),
+        commit: pin.commit.clone(),
+    }
+}
+
+/// Compare the rubric at [`target_rubric_path`] in `target_repo` at the
+/// exact `head_sha` under review with the pinned central rubric of the
+/// instructions at `pin` (#17448), before anything is graded. The central
+/// blob is read first: without it there is nothing to compare against, so
+/// the target tree is not read at all and the check is
+/// [`RubricFound::Failed`].
+pub fn check_rubric(
+    key: Key,
+    instructions: &str,
+    pin: &Pin,
+    target_repo: &str,
+    head_sha: &str,
+    src: &dyn InstructionSource,
+) -> RubricCheck {
+    let central = central_rubric_pin(instructions, pin);
+    let target = Pin {
+        repo: target_repo.to_string(),
+        path: target_rubric_path(key),
+        commit: head_sha.to_string(),
+    };
+    let found = match src.blob_sha(&central.repo, &central.commit, &central.path) {
+        Ok(Some(central_blob)) => match src.blob_sha(&target.repo, &target.commit, &target.path) {
+            Ok(None) => RubricFound::Absent,
+            Ok(Some(target_blob)) if target_blob == central_blob => RubricFound::Match,
+            Ok(Some(target_blob)) => RubricFound::Mismatch {
+                target_blob,
+                central_blob,
+            },
+            Err(reason) => RubricFound::Failed(reason),
+        },
+        Ok(None) => RubricFound::Failed(format!("{} is not in the pin's tree", site(&central))),
+        Err(reason) => RubricFound::Failed(reason),
+    };
+    RubricCheck {
+        found,
+        target,
+        central,
+    }
+}
+
+/// One key session's prompt: the pinned instructions, the PR reference, Loom's
+/// note on where the session runs ([`tree_access_guidance`]), Loom's note on
+/// the rubric when the target tree's is stale or unverified
+/// ([`RubricCheck::note`]), the public-sources line when `public_only`, and
+/// **last** Loom's own output contract for `key` ([`lane_contract`]), so it is
+/// the final thing read.
+#[must_use]
+pub fn build_prompt(
+    key: Key,
+    instructions: &str,
+    pr_ref: &str,
+    public_only: bool,
+    rubric_note: Option<&str>,
+) -> String {
     let mut p = format!("{}\n\nPR: {pr_ref}\n", instructions.trim_end());
     p.push('\n');
     p.push_str(&tree_access_guidance());
+    if let Some(note) = rubric_note {
+        p.push('\n');
+        p.push_str(note);
+        p.push('\n');
+    }
     if public_only {
         p.push('\n');
         p.push_str(PUBLIC_SOURCES_ONLY);
@@ -286,13 +534,19 @@ pub fn strip_prompt_echo(output: &str, prompt: &str) -> String {
 /// present the first-pass order is kept (EE, then market).
 ///
 /// `target_repo` is the repo the PR lives in (its visibility, not the
-/// instruction repo's, decides the market constraint); `pr_ref` is the only
-/// text the two prompts share. All selected sessions run before the caller
-/// posts any marker, so one key's result is never context for the other.
+/// instruction repo's, decides the market constraint) and `head_sha` the
+/// exact head under review, the commit its rubric is read at (#17448);
+/// `pr_ref` is the only text the two prompts share. Before a session is
+/// launched, its key's rubric is compared ([`check_rubric`]): a stale target
+/// rubric or a comparison that could not be made is logged and noted in the
+/// prompt, and nothing is withheld. All selected sessions run before the
+/// caller posts any marker, so one key's result is never context for the
+/// other.
 pub fn dispatch(
     ee: Option<&Pin>,
     market: Option<&Pin>,
     target_repo: &str,
+    head_sha: &str,
     pr_ref: &str,
     src: &dyn InstructionSource,
     runner: &mut dyn RoleInvocationRunner,
@@ -302,11 +556,16 @@ pub fn dispatch(
         match fetch_pinned(src, pin) {
             Err(reason) => (KeyOutcome::FailedClosed(reason), None, Some(AttemptFailure::Pin)),
             Ok(text) => {
+                let rubric = check_rubric(key, &text, pin, target_repo, head_sha, src);
+                if let Some(warning) = rubric.warning() {
+                    log::warn!("ratification_dispatch: {pr_ref} {}: {warning}", key.wire());
+                }
                 // Visibility decides the market constraint only, so it is
                 // read only when a market session actually runs (#14797).
                 let public_only =
                     key == Key::Market && src.repo_is_private(target_repo) != Some(true);
-                let prompt = build_prompt(key, &text, pr_ref, public_only);
+                let prompt =
+                    build_prompt(key, &text, pr_ref, public_only, rubric.note().as_deref());
                 let outcome = runner.invoke(role_name(key), &prompt);
                 // Read the evidence now: the next key reuses the same runner.
                 let raw = runner.last_output();
@@ -511,12 +770,7 @@ const NO_2XX_STATUS_BLOCK: &str = "exit 0 with no 2xx HTTP status block";
 /// non-2xx answer, or an exit 0 with no `2xx` status block to split, is an
 /// `Err`.
 fn read_gh(op: &'static str, root: &Path, args: &[&str]) -> Result<String, String> {
-    let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
-    let out = crate::claim_reconciliation::gh_call::read(op, &gh, root)
-        .read_class(ReadClass::Hygiene)
-        .args(["api", "--include"])
-        .args(args.iter().copied())
-        .run();
+    let out = run_gh(op, root, args);
     match &out {
         crate::cmd_out::CmdOutcome::Ran(o) if o.status.success() => {
             let raw = String::from_utf8_lossy(&o.stdout);
@@ -535,6 +789,37 @@ fn read_gh(op: &'static str, root: &Path, args: &[&str]) -> Result<String, Strin
     }
 }
 
+/// The raw outcome of one `gh api --include` read through the lane's reader
+/// path, as [`read_gh`] and [`read_gh_status`] both send it.
+fn run_gh(op: &'static str, root: &Path, args: &[&str]) -> crate::cmd_out::CmdOutcome {
+    let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
+    crate::claim_reconciliation::gh_call::read(op, &gh, root)
+        .read_class(ReadClass::Hygiene)
+        .args(["api", "--include"])
+        .args(args.iter().copied())
+        .run()
+}
+
+/// [`read_gh`] that hands back the HTTP status with the body, whatever the
+/// status (#17448): `gh api --include` prints the status block of a non-2xx
+/// answer too, so a caller can tell a `404` — the tree's own answer that it
+/// does not carry a path — from a read that failed. `Err` only when `gh`
+/// produced no status block to split: a shed, a spawn failure, a truncated
+/// answer, a non-zero exit with none.
+fn read_gh_status(op: &'static str, root: &Path, args: &[&str]) -> Result<(u16, String), String> {
+    let out = run_gh(op, root, args);
+    let crate::cmd_out::CmdOutcome::Ran(o) = &out else {
+        return Err(gh_failure_detail(&out));
+    };
+    let raw = String::from_utf8_lossy(&o.stdout);
+    if !raw.contains("\r\n\r\n") && !raw.contains("\n\n") {
+        return Err(gh_failure_detail(&out));
+    }
+    crate::forge_listing::parse_http_response(&raw)
+        .map(|response| (response.status, response.body))
+        .ok_or_else(|| gh_failure_detail(&out))
+}
+
 /// [`read_gh`] for the lane's head-content read (`ratification.raw`).
 pub(super) fn read_raw(root: &Path, endpoint: &str) -> Result<String, String> {
     read_gh(
@@ -542,6 +827,35 @@ pub(super) fn read_raw(root: &Path, endpoint: &str) -> Result<String, String> {
         root,
         &["-H", "Accept: application/vnd.github.raw", endpoint],
     )
+}
+
+/// The Git blob SHA of `path` in `repo` at exactly `commit` (#17448): the
+/// same `GET contents/{path}?ref=` as [`read_raw`], read for its `sha`
+/// instead of its body and booked `ratification.raw`. A `404` is the tree's
+/// own answer that it does not carry the path — `Ok(None)`; any other
+/// non-2xx status, a shed, and an answer that is not a full 40-hex SHA are
+/// `Err`, which says nothing about the tree.
+pub(super) fn read_blob_sha(
+    root: &Path,
+    repo: &str,
+    commit: &str,
+    path: &str,
+) -> Result<Option<String>, String> {
+    let endpoint = format!("repos/{repo}/contents/{path}?ref={commit}");
+    let body = match read_gh_status("ratification.raw", root, &[&endpoint, "--jq", ".sha"]) {
+        Ok((404, _)) => return Ok(None),
+        Ok((status, _)) if !(200..=299).contains(&status) => {
+            return Err(format!("HTTP {status} reading {}:{path}@{commit}", repo));
+        }
+        Ok((_, body)) => body,
+        Err(reason) => return Err(format!("{repo}:{path}@{commit}: {reason}")),
+    };
+    let sha = body.trim().to_ascii_lowercase();
+    if is_full_sha(&sha) {
+        Ok(Some(sha))
+    } else {
+        Err(format!("{repo}:{path}@{commit} answered {:?}, not a blob SHA", body.trim()))
+    }
 }
 
 impl InstructionSource for GhInstructionSource<'_> {
@@ -579,5 +893,9 @@ impl InstructionSource for GhInstructionSource<'_> {
             "false" => Some(false),
             _ => None,
         }
+    }
+
+    fn blob_sha(&self, repo: &str, commit: &str, path: &str) -> Result<Option<String>, String> {
+        read_blob_sha(self.root, repo, commit, path)
     }
 }

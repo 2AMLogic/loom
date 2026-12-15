@@ -76,8 +76,11 @@ them. Selection also honors `champion.ratificationPaths` / `ratificationPhrases`
    in the workspace's primary checkout; read the PR's tree through
    `./.loom/scripts/pr-worktree.sh <PR>` or `git show` / `git diff` at the
    named head, never `git checkout` / `git switch` / `gh pr checkout` there),
-   for a market review of a public repo the public-sources-only
-   line, and last **Loom's lane output contract** (#15315) — one line saying
+   when the PR's tree carries a rubric that is not the pinned one — or when
+   Loom could not check — **Loom's note on the stale rubric** (#17448:
+   [below](#stale-target-rubric-17448)), for a market review of a public
+   repo the public-sources-only line, and last **Loom's lane output
+   contract** (#15315) — one line saying
    that Loom posts the final message (so no comment and no
    `scripts/ratify-key.sh`), that the review starts at the key's review
    heading, that the template's angle-bracket parts are placeholders, and the
@@ -167,6 +170,7 @@ however the call is named. The lane's reads:
 | a PR's record (head and author) | `ratification.pr_head` | `pr.view-state` |
 | an instruction pin's commit | `ratification.pin_commit` | `git.read-objects` |
 | the target repo's visibility | `ratification.repo_private` | `repo.view` |
+| a rubric's blob SHA — the pinned central one, then the target tree's (#17448) | `ratification.raw` | `git.read-objects` |
 
 The listing and the two per-PR listings are the shared conditional reader:
 each page is one ETag'd request, an unchanged page answers `304`, and what a
@@ -207,6 +211,7 @@ listing selects nothing and forgets nothing, a shed file list or comment
 history counts the PR unread and settles nothing, a shed head content leaves
 its file unread, a shed pin's commit or instruction file fails that key
 closed as a pin failure (no session, not counted against the attempt cap),
+a shed rubric-blob read leaves the rubric unverified (noted, session run),
 a shed visibility check is treated as public, a shed re-read right before
 a candidate's dispatch withholds that PR's whole dispatch as `post_failed`,
 and a shed re-read right before a marker is posted withholds that key as
@@ -442,6 +447,44 @@ it always did in `ratification-lane status` (one effective, the other
 `loom.ratification.outcome=superseded`. If that count stays material once
 both re-checks are deployed, the next step is a cross-host lease on
 `(repo, PR, head, key)`, not another read.
+
+### Stale target rubric (#17448)
+
+The pinned instructions point at their rubric by a path relative to
+themselves (`See rubric.md`), but the session starts in the **target**
+repo's checkout, and some target repos still carry a retired reviewer tree
+whose `ratification/<key>-key/rubric.md` is an older rubric. A reviewer
+that followed the reference where it stands would grade by the stale one.
+
+So before a key's session is launched, Loom compares two Git blobs:
+
+- **the target**: `ratification/<key>-key/rubric.md` in the repo under
+  review, at the exact head under review (the head selection captured, passed
+  to the dispatch beside the PR reference);
+- **the pinned central rubric**: the `rubric.md` the pinned instructions
+  declare — the first Markdown link in them whose file name is `rubric.md`,
+  read relative to the instruction file's directory — in the pin's repo at
+  the pin's commit. When the instructions declare no such link, the
+  `rubric.md` beside them at the pin's commit is the central rubric (the
+  layout the target path mirrors), so the session is still pointed at the
+  pin and never at the target tree.
+
+What follows:
+
+| Comparison | Daemon log | Prompt | Session |
+|---|---|---|---|
+| same blob | — | unchanged | runs (normal path) |
+| no rubric at the target path (no tree there, or a pointer-only tree) | — | unchanged | runs (normal path) |
+| different blob | one `WARN` naming both sources | Loom's note: the target path and blob, the pinned central `repo:path` and commit and blob, and the rule that the pinned central rubric is the only grading input | runs |
+| a read failed (shed, non-2xx, not a blob SHA) or the pinned central rubric is not in the pin's tree | one `WARN` naming both sources and the reason | Loom's note: the rubric was not verified, the same two sources, and the same rule | runs |
+
+The check is a diagnostic, never a gate: a repo with a retired tree is still
+reviewed while the cleanup is pending, and a failed lookup is logged and
+noted as **unverified** — never taken for absence, and never read as a clean
+tree. Like the checkout guidance, the note carries no review heading, verdict
+label or verdict word, so an echoed prompt cannot supply a review from it.
+The central rubric's content is never injected into the prompt; the session
+reads it from the source the note names.
 
 ## Tick outcome counts
 
