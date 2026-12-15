@@ -6616,6 +6616,25 @@ for _c16962 in \
 done
 unset _c16962
 
+# Exercise read-only expansions in both the test builtin and the conditional
+# keyword, including a compound condition split across command segments.
+for _predicate16995 in \
+    '[ "${BASH_VERSINFO[0]}" -ge 4 ]' \
+    'command test "${BASH_VERSINFO[0]}" "-ge" 4' \
+    '[[ $# -eq 0 ]]' \
+    '[ $# -eq 0 ]' \
+    'builtin [ ! "${#}" -gt 0 ]' \
+    '[[ -d src && "${#PWD}" -gt 0 ]]' \
+    '[[ "$?" -eq 0 && 1 -le "${$}" ]]' \
+    '[ -v HOME ]' \
+    'test "${build_number:-4}" -ge 4'; do
+    assert_allow "write-confinement (#16995): $_predicate16995 preserves the cwd" \
+        "$_predicate16995 && pushd src && mkdir -p artifacts" "$WT_LINKED_DIR"
+done
+
+assert_deny_reason_matches "write-confinement (#16995): a positional argument has no known arithmetic value" \
+    '[[ "$1" -eq 0 ]] && pushd src && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): a version field containing text is unknown in arithmetic" \
     '[[ ${BASH_VERSINFO[5]} -eq 0 ]] && pushd src && mkdir -p artifacts' \
     'Unknown working directories' "$WT_LINKED_DIR"

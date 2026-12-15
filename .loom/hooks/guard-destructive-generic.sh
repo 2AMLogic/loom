@@ -2761,11 +2761,15 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # =============================================================================
 _CDWORD_AWK='
 function unknown_cwd() { return sprintf("%c", 14) "LOOM_UNKNOWN_CWD" }
-function cmdword_static(tok, mode,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C, array_elements, array_index) {
+# Data modes return a representative word for expansion-effect checks only.
+# A digit stands for a numeric read and x for arbitrary scalar data. Keep
+# those values out of command dispatch, option decoding and path resolution.
+function cmdword_static(tok, mode, reads,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C, array_elements, array_index, data, tail, sample, name) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
-    CMDW_UNKNOWN = 0
+    CMDW_UNKNOWN = CMDW_SPLITS = 0
+    data = mode == "data" || mode == "bash-data"
     if (tok == "[" || tok == "[[") return tok
     # For array elements the caller only needs to know whether expansion
     # might change another shell binding. A bracket glob is harmless, but
@@ -2781,6 +2785,24 @@ function cmdword_static(tok, mode,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C
         if (in_s) {
             if (c == SQ) in_s = 0
             else out = out c
+            continue
+        }
+        if (data && c == "$") {
+            tail = substr(tok, i + 1)
+            if (match(tail, /^([#?$]|\{[#?$]\})/)) sample = "0"
+            else if (mode == "bash-data" && match(tail, /^\{BASH_VERSINFO\[[0-5]\]\}/))
+                sample = substr(tail, 1, RLENGTH) ~ /\[[0-3]\]/ ? "0" : "x"
+            else if (match(tail, /^([0-9]|\{[0-9]+\})/)) sample = "x"
+            else if (match(tail, /^(\{#[A-Za-z_][A-Za-z0-9_]*\}|\{[A-Za-z_][A-Za-z0-9_]*(:-[[:alnum:]_.\/+ -]*)?\}|[A-Za-z_][A-Za-z0-9_]*)/)) {
+                name = substr(tail, 1, RLENGTH)
+                sample = substr(name, 1, 2) == "{#" ? "0" : "x"
+                sub(/^\{#?/, "", name)
+                sub(/[:}].*$/, "", name)
+                reads[name] = 1
+            } else { CMDW_UNKNOWN = 1; return "" }
+            i += RLENGTH
+            if (!in_d) CMDW_SPLITS = 1
+            out = out sample
             continue
         }
         if (array_elements && c == "$" &&
@@ -2997,6 +3019,7 @@ function cwd_boundary_text(s, here_strings,   C, n, i, c, nextc, q, sq, start, r
             # Braced operands may contain array subscripts, lengths, defaults
             # and patterns. Leave nested shell syntax to the conservative scan.
             i += 2
+            if (C[i] == "$" && C[i + 1] == "}") i++   # the braced shell PID
             while (i <= n && C[i] != "" && index("{}$" sq "\"`\\();&|<>", C[i]) == 0) i++
             if (C[i] != "}") return "\n"
         } else if (!q && (c == sq || c == "\"")) {
@@ -14503,7 +14526,7 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
                 pend_unknown = 0
                 # Lookup or rejected syntax dispatches no command. Its
                 # operands and redirects must still be passive.
-                if (simple && stack_data_operands(words, 2, count, 1)) stack_inputs_preserved[i] = 1
+                if (simple && stack_data_operands(words, 2, count, 1)) stack_input_recorded[i] = 1
             }
             return ""
         }
@@ -14536,8 +14559,10 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
         }
         return ""
     }
-    if (simple && !binding_uncertain && verb ~ /^(test|\[)$/ && stack_passive_test(verb, words, arg, count))
-        stack_inputs_preserved[i] = 1
+    if (simple && !binding_uncertain && verb ~ /^(test|\[)$/) {
+        record_stack_test(i, stack_shell[sw_depth] SUBSEP stack_input_pipe[i], verb, words, arg, count)
+        return ""
+    }
     if (verb ~ /^(:|true|false)$/ && !binding_uncertain && arg == 2 && count == 1 &&
         !write_options_redirected && !write_command_prefixed && !glued)
         stack_literal_status[k] = (verb == "false") != write_negated ? -1 : 1
@@ -14551,7 +14576,7 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
         if (write_inputs_parsed && !binding_uncertain && !write_command_prefixed && !glued &&
             (direct_shell_segment(i) || quoted_write_input(i)) &&
             (verb == "umask" ? stack_data_operands(words, arg, count, 1) : record_read_bindings(words, arg, count, k)))
-            stack_inputs_preserved[i] = 1
+            stack_input_recorded[i] = 1
         return ""
     }
     if (verb == "pushd" || verb == "popd") {
@@ -14565,7 +14590,7 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
         else if (verb == "popd") pd_form = popd_form(words, arg, count)
         else pd_form = pushd_form(words, arg, count, preserves_inputs)
         if (pd_form == "nocd" && !preserves_inputs) pd_arg = ""
-        if (pd_form != "other" && preserves_inputs) stack_inputs_preserved[i] = 1
+        if (pd_form != "other" && preserves_inputs) stack_input_recorded[i] = 1
         pd_end = k
         stack_scope[k] = write_list_scope(sw_depth, i)
         stack_condition[k] = control_condition[control_depth] && stack_condition_succeeds(k)
@@ -14605,7 +14630,7 @@ function record_write_command(word, text,   verb, changed, value, scope, conditi
             if (simple && ((!_ov_depth && direct_shell_segment(i)) || fresh_bash_input()) &&
                 (shopt_query || (shopt_cdable && !shopt_extdebug))) {
                 cdable = shopt_cdable
-                stack_inputs_preserved[i] = 1
+                stack_input_recorded[i] = 1
             }
         }
     } else changed = pipeline_option_change(verb, words, count, arg)
@@ -15494,7 +15519,7 @@ function record_write_assignments(text, control_prefixed,   words, count, first,
     first = 1
     while (first <= count && words[first] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) first++
     if (first > count) {
-        if (stack_assignment_list(words, count)) stack_inputs_preserved[i] = 1
+        if (stack_assignment_list(words, count)) stack_input_recorded[i] = 1
         conditional = control_prefixed || conditional_write_context() || (write_has_array && write_negated)
         redirected = write_options_redirected
         if (conditional && redirected) {
@@ -16275,30 +16300,16 @@ function printf_output_format(format,   percent) {
     }
     return 1
 }
-# A simple scalar read in a data operand need not have a known value.
-# Never use the placeholder to resolve a command, option, target or format.
-function stack_data_word(word, allow_reads,   parts, count, j, name, size) {
-    cmdword_static(word)
-    if (!CMDW_UNKNOWN) return 1
-    if (!allow_reads || !index(word, "$")) return 0
-    count = split(word, parts, /\$/)
-    ob_reset()
-    ob_lit(parts[1])
-    for (j = 2; j <= count; j++) {
-        # A literal default reads the scalar without assigning to it.
-        if (!match(parts[j], /^(\{[A-Za-z_][A-Za-z0-9_]*(:-[[:alnum:]_.\/+ -]*)?\}|[A-Za-z_][A-Za-z0-9_]*)/)) {
-            ob_lit("$" parts[j])
-            continue
-        }
-        size = RLENGTH
-        name = substr(parts[j], 1, size)
-        sub(/^\{/, "", name)
-        sub(/[:}].*$/, "", name)
+# A data operand may read a scalar if its binding cannot redirect that
+# read through a nameref. The word reader distinguishes quotes, unquoted
+# fields and numeric results while it consumes each expansion.
+function stack_data_word(word, allow_reads, required,   shape, mode, reads, name) {
+    if (allow_reads) mode = !_ov_depth || _ov_shell[_ov_depth] == "bash" ? "bash-data" : "data"
+    shape = cmdword_static(word, mode, reads)
+    if (CMDW_UNKNOWN || (required == "single" && CMDW_SPLITS)) return 0
+    for (name in reads)
         if (scoped_attribute(write_var_key(name), cur_chain, scoped_transform, 1) == 2) return 0
-        ob_lit("_" substr(parts[j], size + 1))
-    }
-    cmdword_static(ob_done())
-    return !CMDW_UNKNOWN
+    return required != "integer" || shape ~ /^[+-]?[0-9]+$/
 }
 function stack_child_capture(word,   inner) {
     inner = _hd_extract_pure_cmdsubst(word)
@@ -16312,39 +16323,38 @@ function stack_data_operands(words, arg, count, allow_reads, captures) {
 # A dynamic operand must stay one word. Extra fields can become additional
 # declaration operands or change how test interprets its operators.
 function stack_single_data_word(word) {
-    return stack_data_word(word, 0) ||
-        (word ~ /^"[^"\\]*"$/ && stack_data_word(word, 1))
+    return stack_data_word(word, 1, "single")
 }
 function stack_test_operand(verb, word) {
-    return verb == "[[" ? stack_data_word(word, 1) : stack_single_data_word(word)
+    return stack_data_word(word, 1, verb == "[[" ? "" : "single")
 }
-# Bash evaluates both sides of a numeric comparison as arithmetic. Literal
-# integers and the four numeric fields of its readonly version array cannot
-# name another variable or perform an assignment during that evaluation.
-function stack_numeric_operand(word,   value) {
-    value = cmdword_static(word)
-    if (!CMDW_UNKNOWN) return value ~ /^[+-]?[0-9]+$/
-    if (substr(word, 1, 1) == "\"" && substr(word, length(word)) == "\"")
-        word = substr(word, 2, length(word) - 2)
-    return (!_ov_depth || _ov_shell[_ov_depth] == "bash") && word ~ /^\$\{BASH_VERSINFO\[[0-3]\]\}$/
-}
-function stack_passive_predicate(verb, words, arg, count,   op) {
+function stack_passive_predicate(verb, words, arg, count,   op, name) {
     op = verb == "[[" ? words[arg] : cmdword_static(words[arg])
     if (op == "!") {
         arg++
         op = verb == "[[" ? words[arg] : cmdword_static(words[arg])
     }
     if (count == arg) return stack_test_operand(verb, words[arg])
+    if (count == arg + 1 && (op == "-v" || op == "-R")) {
+        name = cmdword_static(words[arg + 1])
+        return name ~ /^[A-Za-z_][A-Za-z0-9_]*$/ &&
+            scoped_attribute(write_var_key(name), cur_chain, scoped_transform, 1) != 2
+    }
     if (count == arg + 1 && op ~ /^-[abcdefghknprsuwxzGLNOS]$/)
         return stack_test_operand(verb, words[arg + 1])
     if (count != arg + 2) return 0
     op = verb == "[[" ? words[arg + 1] : cmdword_static(words[arg + 1])
-    if (verb == "[[" && op ~ /^-(eq|ne|lt|le|gt|ge)$/)
-        return stack_numeric_operand(words[arg]) && stack_numeric_operand(words[count])
+    if (op ~ /^-(eq|ne|lt|le|gt|ge)$/) {
+        # Bash test and [ parse integer arguments directly. [[ evaluates
+        # arithmetic expressions, so both results must already be numbers.
+        if (verb != "[[" && (!_ov_depth || _ov_shell[_ov_depth] == "bash") &&
+            stack_single_data_word(words[arg]) && stack_single_data_word(words[count])) return 1
+        return stack_data_word(words[arg], 1, "integer") && stack_data_word(words[count], 1, "integer")
+    }
     # File and string comparisons do not evaluate their operands as arithmetic.
     return op ~ /^(=|==|!=|-ef|-nt|-ot)$/ && stack_test_operand(verb, words[arg]) && stack_test_operand(verb, words[count])
 }
-function stack_passive_test(verb, words, arg, count,   k, lo, hi) {
+function stack_passive_test(verb, words, arg, count,   k, lo, hi, value) {
     if (verb == "[" && cmdword_static(words[count--]) != "]") return 0
     if (verb == "[[") {
         if (words[count--] != "]]") return 0
@@ -16361,7 +16371,22 @@ function stack_passive_test(verb, words, arg, count,   k, lo, hi) {
         }
         return 1
     }
-    return stack_passive_predicate(verb, words, arg, count)
+    if (stack_passive_predicate(verb, words, arg, count)) return 1
+    # Other literal Bash test expressions need no operand grammar unless
+    # they can ask the shell to resolve an indirect variable or subscript.
+    if (_ov_depth && _ov_shell[_ov_depth] != "bash") return 0
+    for (k = arg; k <= count; k++) {
+        value = cmdword_static(words[k])
+        if (CMDW_UNKNOWN || value == "-v" || value == "-R") return 0
+    }
+    return 1
+}
+# A simple builtin reaches this point with the dispatch and operand index
+# already resolved. A compound conditional arrives once its last segment
+# closes. Record either result so neither path reparses the command later.
+function record_stack_test(j, scope, verb, words, arg, count) {
+    if (!stack_passive_test(verb, words, arg, count)) invalidate_stack_inputs(scope, j)
+    stack_input_recorded[j] = 1
 }
 # An output-only printf can read dynamic data. Its options and format must
 # be known because -v names an assignment target and %n can assign indirectly.
@@ -16418,7 +16443,10 @@ function record_stack_input(j, text, scope,   literal, name, words, count, arg, 
     # The resolver has already applied all effects of a named declaration.
     if (parsed && (j in stack_tracked_declaration) && stack_tracked_declaration[j] == verb) return
     allow_reads = write_external_command(verb) || verb ~ /^(:|true|false|echo|pwd|printf|type)$/
-    if (parsed && verb ~ /^(test|\[|\[\[)$/ && stack_passive_test(verb, words, arg + 1, count)) return
+    if (parsed && verb ~ /^(test|\[|\[\[)$/) {
+        record_stack_test(j, scope, verb, words, arg + 1, count)
+        return
+    }
     if (capture_command && allow_reads && unshadowed) parsed = 1
     if (parsed && stack_data_operands(words, arg + 1, count, allow_reads, captures)) {
         if (verb == "printf") {
@@ -16495,7 +16523,7 @@ function finish_stack_input(j,   first, k, text) {
     }
     first = stack_input_first
     if (testseg[first] > j || write_redirect_cut(j)) return
-    if (!stack_inputs_preserved[first]) {
+    if (!stack_input_recorded[first]) {
         if (testseg[first] > first) {
             ob_reset()
             ob_lit(stack_command_text)
