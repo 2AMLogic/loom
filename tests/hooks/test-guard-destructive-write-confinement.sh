@@ -2906,6 +2906,11 @@ assert_allow "write-confinement (#16995): a quoted path can join a braced scalar
     'build_dir=src; pushd "./${build_dir}/debug" && mkdir -p artifacts' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): an unknown prefixed scalar leaves the directory unresolved" \
     'pushd "src/$unknown_dir" && mkdir -p artifacts' 'Unknown working directories' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): popd restores the saved directory after an unresolved path push" \
+    'read -r folder <<< src && pushd "./$folder" && popd && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): the saved directory is independent of the unresolved destination" \
+    'read -r folder <<< src && pushd "./$folder" && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
 
 # Declarations update their named bindings. Shell options have separate state.
 for _setup16995 in 'export MODE=debug' 'export BUILD_ROOT="$PWD"' 'readonly MODE=debug' 'declare -x MODE=debug LOG=on' \
@@ -3004,6 +3009,19 @@ assert_allow "write-confinement (#16995): a quoted lookup option preserves CDPAT
     'command "-V" git >/dev/null; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a test in an if condition preserves CDPATH" \
     'if test -d src; then pushd src && mkdir -p artifacts; fi' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a compound file test preserves CDPATH" \
+    '[[ -d src && -w src ]] && pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a multiline condition preserves the scalar directory binding" \
+    'build_dir=src; if [[ -d "$build_dir" &&
+        -w "$build_dir" || -e fallback ]]; then pushd "$build_dir" && mkdir -p artifacts; fi' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): an arithmetic test invalidates directory inputs" \
+    '[[ 1 -eq "count=1" && -d src ]] && pushd src && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16995): a child capture in an external command preserves CDPATH" \
+    'git -C "$(pwd)" status --short && pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): an external argument can still change a parent binding" \
+    'git -C "${CDPATH:=.}" status --short; pushd src && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): clearing cdable_vars restores literal directory lookup" \
     'shopt -s cdable_vars; shopt -u cdable_vars; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16995): a function can establish its own directory search settings" \

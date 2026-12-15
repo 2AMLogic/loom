@@ -15311,16 +15311,14 @@ function direct_stack_variable(name) {
 # substitution runs in a child and contributes only its output to that name.
 # Require the complete assignment list so redirects, arithmetic and active
 # expansions in a neighbouring word still take the conservative path.
-function stack_assignment_list(words, count,   k, eq, name, rhs, inner) {
+function stack_assignment_list(words, count,   k, eq, name, rhs) {
     if (!count || !write_words_complete || write_has_array || write_options_redirected || enclosing_function[sw_depth]) return 0
     for (k = 1; k <= count; k++) {
         eq = index(words[k], "=")
         name = substr(words[k], 1, eq - 1)
         if (!direct_stack_variable(name) || shell_owned_variable(name)) return 0
         rhs = substr(words[k], eq + 1)
-        if (stack_data_word(rhs, 1)) continue
-        inner = _hd_extract_pure_cmdsubst(rhs)
-        if (inner == "" || _HD_CS_CLOSE != "" || inner !~ cwd_word_list_re()) return 0
+        if (!stack_data_word(rhs, 1) && !stack_child_capture(rhs)) return 0
     }
     return 1
 }
@@ -16281,9 +16279,14 @@ function stack_data_word(word, allow_reads,   parts, count, j, name, size) {
     cmdword_static(ob_done())
     return !CMDW_UNKNOWN
 }
-function stack_data_operands(words, arg, count, allow_reads) {
+function stack_child_capture(word,   inner) {
+    inner = _hd_extract_pure_cmdsubst(word)
+    return inner != "" && _HD_CS_CLOSE == "" && inner ~ cwd_word_list_re()
+}
+function stack_data_operands(words, arg, count, allow_reads, allow_captures) {
     for (; arg <= count; arg++)
-        if (!stack_data_word(words[arg], allow_reads)) return 0
+        if (!stack_data_word(words[arg], allow_reads) &&
+            !(allow_captures && stack_child_capture(words[arg]))) return 0
     return 1
 }
 # A dynamic operand must stay one word. Extra fields can become additional
@@ -16295,9 +16298,7 @@ function stack_single_data_word(word) {
 function stack_test_operand(verb, word) {
     return verb == "[[" ? stack_data_word(word, 1) : stack_single_data_word(word)
 }
-function stack_passive_test(verb, words, arg, count,   op) {
-    if (verb == "[[" && words[count--] != "]]") return 0
-    if (verb == "[" && cmdword_static(words[count--]) != "]") return 0
+function stack_passive_predicate(verb, words, arg, count,   op) {
     op = verb == "[[" ? words[arg] : cmdword_static(words[arg])
     if (op == "!") {
         arg++
@@ -16309,6 +16310,19 @@ function stack_passive_test(verb, words, arg, count,   op) {
     if (count != arg + 2) return 0
     op = verb == "[[" ? words[arg + 1] : cmdword_static(words[arg + 1])
     return op ~ /^(=|==|!=)$/ && stack_test_operand(verb, words[arg]) && stack_test_operand(verb, words[count])
+}
+function stack_passive_test(verb, words, arg, count,   k) {
+    if (verb == "[" && cmdword_static(words[count--]) != "]") return 0
+    if (verb == "[[") {
+        if (words[count--] != "]]") return 0
+        for (k = arg; k <= count; k++) {
+            if (words[k] == "&&" || words[k] == "||") {
+                if (!stack_passive_predicate(verb, words, arg, k - 1)) return 0
+                arg = k + 1
+            }
+        }
+    }
+    return stack_passive_predicate(verb, words, arg, count)
 }
 # An output-only printf can read dynamic data. Its options and format must
 # be known because -v names an assignment target and %n can assign indirectly.
@@ -16333,9 +16347,10 @@ function stack_group_redirect_opaque(text,   words) {
     sub(/^[ \t)}]+/, "", text)
     return text == "" || write_option_words(text, words, 1) || !write_inputs_parsed
 }
-function record_stack_input(j, text, scope,   literal, name, words, count, arg, verb, allow_reads, k, target, parsed) {
+function record_stack_input(j, text, scope,   literal, name, words, count, arg, verb, external, allow_reads, k, target, parsed, complete, unshadowed) {
     count = write_option_words(text, words, 1)
     parsed = write_inputs_parsed
+    complete = write_words_complete
     if (j in stack_group_redirect && stack_group_redirect_opaque(write_input_tail))
         invalidate_stack_inputs(stack_group_redirect[j], j)
     for (arg = 1; arg <= count; arg++) {
@@ -16349,17 +16364,21 @@ function record_stack_input(j, text, scope,   literal, name, words, count, arg, 
     if (parsed && arg > count) return
     verb = cmdword_static(words[arg])
     # A wrapper is itself subject to function lookup before it dispatches.
-    if (entry_functions[j] && !(testseg[j] && words[arg] == "[[") &&
-        !((entry_functions[j], verb) in unshadowed_command)) parsed = 0
+    unshadowed = !entry_functions[j] || (testseg[j] && words[arg] == "[[") ||
+        ((entry_functions[j], verb) in unshadowed_command)
+    if (!unshadowed) parsed = 0
     if (verb == "command" || verb == "builtin") {
         arg = wrapped_verb_index(words, verb, count, arg)
         verb = arg && arg <= count ? cmdword_static(words[arg]) : ""
     }
     # The resolver has already applied all effects of a named declaration.
     if (parsed && (j in stack_tracked_declaration) && stack_tracked_declaration[j] == verb) return
-    # External commands and output builtins take data. Other builtins can
-    # interpret an argument as an option, shell expression or variable name.
-    allow_reads = verb ~ /^(:|true|false|echo|pwd|printf|type)$/ || write_external_command(verb)
+    # A complete simple child capture contributes data to an external command.
+    # The argument proof still rejects expansions evaluated in the parent.
+    external = write_external_command(verb)
+    if (!parsed && unshadowed && external && complete && text ~ cwd_word_list_re() &&
+        stack_data_operands(words, arg + 1, count, 1, 1)) return
+    allow_reads = external || verb ~ /^(:|true|false|echo|pwd|printf|type)$/
     if (parsed && verb ~ /^(test|\[|\[\[)$/ && stack_passive_test(verb, words, arg + 1, count)) return
     if (parsed && stack_data_operands(words, arg + 1, count, allow_reads)) {
         if (verb == "printf") {
@@ -16426,17 +16445,27 @@ function stack_pipeline_chain(chain,   path) {
     return path
 }
 # Finish a command before leaving its shell or applying the next command.
-# Attribute and dispatch checks must use the bindings visible when it ran.
-function finish_stack_input(j,   text) {
+# The existing expression boundaries also keep conditional operands from
+# being mistaken for separate commands with parent-shell effects.
+function finish_stack_input(j,   first, k, text) {
     if (!stack_input_first) {
         stack_input_first = j
         stack_command_text = stack_input_text
         stack_command_scope = stack_shell[sw_depth] SUBSEP stack_input_pipe[j]
     }
-    if (write_redirect_cut(j)) return
-    if (!stack_inputs_preserved[stack_input_first]) {
-        text = write_rejoin_redirects(stack_command_text, stack_input_first)
-        record_stack_input(stack_input_first, text, stack_command_scope)
+    first = stack_input_first
+    if (testseg[first] > j || write_redirect_cut(j)) return
+    if (!stack_inputs_preserved[first]) {
+        if (testseg[first] > first) {
+            ob_reset()
+            ob_lit(stack_command_text)
+            for (k = first; k < j; k++) {
+                ob_lit(qsplit_op[k] == "\n" ? " " : " " qsplit_op[k] " ")
+                ob_lit(wsegs[k + 1])
+            }
+            text = ob_done()
+        } else text = write_rejoin_redirects(stack_command_text, first)
+        record_stack_input(first, text, stack_command_scope)
     }
     stack_input_first = 0
 }
@@ -16462,7 +16491,7 @@ function stack_input_barrier(kind, name,   pipe, group, scope, effect, binding, 
 # One double-quoted span can protect the expansion even when the surrounding
 # path is unquoted. Require literal path characters outside that span.
 # A bare scalar also needs proof that it supplies one field.
-function pushd_scalar(word, passive,   raw, quote_start, prefix, tail, embedded, dollar, reference, suffix, name, value, key, barrier) {
+function pushd_scalar(word, passive,   raw, quote_start, prefix, tail, embedded, dollar, reference, suffix, name, leading, value, key, barrier, unresolved) {
     raw = word
     quote_start = match(word, /"[^"]*"/)
     if (quote_start) {
@@ -16481,11 +16510,15 @@ function pushd_scalar(word, passive,   raw, quote_start, prefix, tail, embedded,
     name = substr(reference, 2, RLENGTH - 1)
     gsub(/[{}]/, "", name)
     if (shell_owned_variable(name)) return ""
+    # A quoted scalar after a non-option prefix supplies one directory
+    # operand. Even if its value is unknown, a successful push saves cwd.
+    leading = prefix substr(raw, 1, dollar - 1)
+    unresolved = embedded && leading ~ /^[^-+~]/ ? UNK : ""
     key = scoped_binding_key(write_var_key(name), cur_chain)
     barrier = stack_input_barrier("scalar", name)
-    if (!(key in scoped_assignment_at) || scoped_assignment_at[key] <= barrier) return ""
+    if (!(key in scoped_assignment_at) || scoped_assignment_at[key] <= barrier) return unresolved
     value = prefix resolve_var(raw) tail
-    if (value == "" || value ~ /[][\047"$\\\140*?[:cntrl:]]/ || substr(value, 1, 1) == "~") return ""
+    if (value == "" || value ~ /[][\047"$\\\140*?[:cntrl:]]/ || substr(value, 1, 1) == "~") return unresolved
     if (!quote_start && (barrier || value !~ /^[[:alnum:]_.\/+-]+$/ || scoped_binding_key("IFS", cur_chain) != "")) return ""
     return value
 }
@@ -16499,7 +16532,7 @@ function pushd_form(words, arg, count, passive,   word, value, nocd, endopts, pa
         if (CMDW_UNKNOWN) {
             value = pushd_scalar(word, passive)
             if (value == "") return nocd ? "nocd" : "other"
-            path = DQ value DQ
+            path = value == UNK ? UNK : DQ value DQ
         } else path = expand_cd_arg(word, home)
         if (!endopts && value == "-n") nocd = 1
         else if (!endopts && value == "--") endopts = 1
@@ -16507,7 +16540,7 @@ function pushd_form(words, arg, count, passive,   word, value, nocd, endopts, pa
     }
     if (nocd) {
         # A stack-only push stores the argument without a directory lookup.
-        if (arg == count && value != "" && value !~ /^[-+~]/ && value !~ /[\047"$\\\140[:cntrl:]]/)
+        if (arg == count && value != "" && value != UNK && value !~ /^[-+~]/ && value !~ /[\047"$\\\140[:cntrl:]]/)
             pd_arg = DQ value DQ
         return "nocd"
     }
