@@ -679,25 +679,30 @@ pub fn parse_issue_body_sha(arg: &str) -> Result<(IssueRef, String), String> {
 /// repository (case-insensitive) and number.
 #[must_use]
 pub fn closing_issues(pr_body: &str) -> Vec<IssueRef> {
-    let mut out: Vec<IssueRef> = declared_links(pr_body)
+    declared_links(pr_body)
         .into_iter()
         .map(|(r, _)| r)
-        .collect();
-    out.dedup();
-    out
+        .collect()
 }
 
 /// [`closing_issues`] with the declaring family: a closing keyword is
 /// [`LinkageKind::Closes`], `Part of` / `Contributes to` is
-/// [`LinkageKind::PartOf`]. Same Markdown (code examples skipped) and
-/// repository-qualification rules; sorted by target, the first spelling kept.
+/// [`LinkageKind::PartOf`]. Emphasized keywords count and Markdown code is
+/// skipped. Targets are sorted, with the first spelling of each kept.
 #[must_use]
 pub fn declared_links(pr_body: &str) -> Vec<(IssueRef, LinkageKind)> {
-    let Ok(re) = regex::Regex::new(
-        r"(?i)\b(?:(close[sd]?|fix(?:e[sd])?|resolve[sd]?)|(part\s+of|contributes?\s+to))\s*:?\s+(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)",
-    ) else {
-        return Vec::new();
-    };
+    // Underscores can start Markdown emphasis, so a word boundary is too
+    // strict. The captured declaration excludes the preceding delimiter.
+    #[allow(clippy::expect_used)] // A broken static pattern must not erase every link.
+    static DECLARATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)(?:^|[^\pL\pN])(?P<declaration>",
+            r"(?:(?P<closing>close[sd]?|fix(?:e[sd])?|resolve[sd]?)|part\s+of|contributes?\s+to)",
+            r"(?:[*_:\s]*#|[*_:\s]*?\s+(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#)",
+            r"(?P<number>[1-9][0-9]*))",
+        ))
+        .expect("valid issue declaration pattern")
+    });
     // Match the original source so skipping an example cannot join prose on
     // its two sides into a new declaration. Both iterators are in source order.
     let mut code = Parser::new(pr_body)
@@ -706,10 +711,10 @@ pub fn declared_links(pr_body: &str) -> Vec<(IssueRef, LinkageKind)> {
             matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))).then_some(range)
         })
         .peekable();
-    let mut out: Vec<(IssueRef, LinkageKind)> = re
+    let mut out: Vec<(IssueRef, LinkageKind)> = DECLARATION
         .captures_iter(pr_body)
         .filter_map(|c| {
-            let declaration = c.get(0)?;
+            let declaration = c.name("declaration")?;
             while code
                 .peek()
                 .is_some_and(|range| range.end <= declaration.start())
@@ -722,11 +727,11 @@ pub fn declared_links(pr_body: &str) -> Vec<(IssueRef, LinkageKind)> {
             {
                 return None;
             }
-            let repo = c.get(3).map(|m| m.as_str());
+            let repo = c.name("repo").map(|m| m.as_str());
             if repo.is_some_and(|slug| !crate::forge_slug::valid_slug(slug)) {
                 return None;
             }
-            let kind = if c.get(1).is_some() {
+            let kind = if c.name("closing").is_some() {
                 LinkageKind::Closes
             } else {
                 LinkageKind::PartOf
@@ -734,7 +739,7 @@ pub fn declared_links(pr_body: &str) -> Vec<(IssueRef, LinkageKind)> {
             Some((
                 IssueRef {
                     repo: repo.map(str::to_owned),
-                    number: c[4].parse().ok()?,
+                    number: c["number"].parse().ok()?,
                 },
                 kind,
             ))

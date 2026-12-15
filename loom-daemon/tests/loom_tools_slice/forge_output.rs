@@ -133,7 +133,15 @@ esac"#,
 
 #[test]
 fn protected_second_review_requires_a_readable_eligible_pr_snapshot() {
+    use loom_daemon::comment_trust::TrustPolicy;
+    use loom_daemon::forge_pull_listing::RestPull;
+    use loom_daemon::work_finder::step_item::{
+        classify, Inputs, IssueInput, PassReason, PullInput, PullMarkers, RepoInput, Step,
+        TrustedComments, Verdict,
+    };
+
     const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+    const REPO: &str = "acme/widgets";
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
@@ -269,19 +277,57 @@ esac"#,
     check_snapshot(&mention, 0, "operator");
     mention["head"]["repo"] = json!(null);
     check_snapshot(&mention, 0, "operator-link-unverified");
-    // Declarations follow the verdict writer's Markdown and repository rules.
+    // Feed one waiting PR and its linked issue to both entry points. Freeze
+    // propagates through partial links; operator authority requires a close.
+    let policy = TrustPolicy::for_root(&repo);
+    let trusted = TrustedComments::filtered(&policy, comments.as_array().unwrap().clone());
+    let markers = PullMarkers::from_trusted(&trusted, REPO, 7);
+    let judge = Verdict::Step(Step::Judge);
+    let operator = Verdict::Pass(PassReason::Operator);
+    let frozen = Verdict::Pass(PassReason::Frozen);
     let mut declared = waiting.clone();
-    for (body, code, reason) in [
-        ("Closes #42", 0, "operator"),
-        ("Closes acme/widgets#42", 0, "operator"),
-        ("Closes ACME/Widgets#42", 0, "operator"),
-        ("Closes other/repo#42", 10, "awaiting-second-runtime"),
-        ("Example: `Closes #42`", 10, "awaiting-second-runtime"),
-        ("Example:\n\n```\nCloses #42\n```\n", 10, "awaiting-second-runtime"),
-        ("No declaration", 10, "awaiting-second-runtime"),
-        ("Part of acme/widgets#42", 10, "awaiting-second-runtime"),
+    for (body, issue_label, expected) in [
+        ("Closes #42", "loom:operator", operator),
+        ("**Closes:** #42", "loom:operator", operator),
+        ("**Part of:** #42", "loom:frozen", frozen),
+        ("**Part of:** #42", "loom:operator", judge),
+        ("_Contributes to_ #42", "loom:frozen", frozen),
+        ("Closes acme/widgets#42", "loom:operator", operator),
+        ("**Closes:** ACME/Widgets#42", "loom:operator", operator),
+        ("Part of #42, closes ACME/Widgets#42", "loom:operator", operator),
+        ("Closes other/repo#42", "loom:frozen", judge),
+        ("Example: `Closes #42`", "loom:operator", judge),
+        ("Example:\n\n```\nCloses #42\n```\n", "loom:frozen", judge),
+        ("Part of acme/widgets#42", "loom:operator", judge),
     ] {
         declared["body"] = json!(body);
+        set_issue(json!({"number": 42, "state": "open", "labels": [{"name":issue_label}]}));
+        let pull: RestPull = serde_json::from_value(declared.clone()).unwrap();
+        let items = classify(&Inputs {
+            issues: vec![IssueInput {
+                number: 42,
+                labels: vec![issue_label.into()],
+                ..IssueInput::default()
+            }],
+            pulls: vec![PullInput::from_rest(
+                &pull,
+                REPO,
+                &policy,
+                false,
+                markers.clone(),
+            )],
+            repo: RepoInput {
+                slug: REPO.into(),
+                ..RepoInput::default()
+            },
+            ..Inputs::default()
+        });
+        let dispatched = items.iter().find(|item| item.pr == Some(7)).unwrap();
+        assert_eq!(dispatched.verdict, expected, "dispatch for {body:?}");
+        let (code, reason) = match expected {
+            Verdict::Pass(reason) => (0, reason.as_str()),
+            Verdict::Step(_) => (10, "awaiting-second-runtime"),
+        };
         check_snapshot(&declared, code, reason);
     }
     let mut fork = closing.clone();

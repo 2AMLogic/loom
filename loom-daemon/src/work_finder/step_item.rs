@@ -378,9 +378,13 @@ pub struct PullMarkers {
 
 pub use crate::verdict_gate::independent::SecondReview;
 
-/// One repository's lanes this tick.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Repository facts used to classify a tick.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoInput {
+    /// The base repository's `owner/repo` for qualified issue links. An
+    /// omitted slug allows bare local references only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub slug: String,
     /// `main` counts as red ([`super::RedMainLane::is_red`]).
     #[serde(default)]
     pub main_red: bool,
@@ -700,6 +704,7 @@ pub fn classify(inputs: &Inputs) -> Vec<Item> {
         .iter()
         .map(|p| {
             let linked = linked_issues(
+                &inputs.repo.slug,
                 p.body.as_deref(),
                 p.head_ref.as_deref(),
                 p.same_repo,

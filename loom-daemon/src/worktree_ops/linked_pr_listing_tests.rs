@@ -110,41 +110,37 @@ fn a_non_open_row_never_links() {
     assert_eq!(verdict(&[row], 123), OpenPrProbe::NoneOpen);
 }
 
-/// The item join's [`linked_issues`] (#11895) answers exactly what
-/// [`classify_open_linked_pr_rows`] answers row by row, so the step engine and
-/// the open-PR guard agree on what links.
 #[test]
-fn linked_issues_agrees_with_the_per_issue_classifier() {
-    let mut branch_only = pr(20, "no phrase here");
-    branch_only.head_ref = Some("feature/issue-123".to_string());
-    let mut fork_branch = fork(pr(21, "unrelated"));
-    fork_branch.head_ref = Some("feature/issue-123".to_string());
-    let mut zero_padded = pr(22, "no phrase");
-    zero_padded.head_ref = Some("feature/issue-0123".to_string());
-    let mut plus_signed = pr(23, "no phrase");
-    plus_signed.head_ref = Some("feature/issue-+123".to_string());
-    let rows = [
-        zero_padded,
-        plus_signed,
-        pr(10, "Closes #123 and part of #124"),
-        pr(11, "Part of #1234"),
-        pr(12, "See #123"),
-        fork(pr(13, "Fixes #123")),
-        branch_only,
-        fork_branch,
+fn the_join_and_cached_guard_use_the_same_local_declarations() {
+    use LinkageKind::{Closes, PartOf};
+    let with_branch = |mut row: RestPull, branch: &str| {
+        row.head_ref = Some(branch.to_string());
+        row
+    };
+    let cases: [(RestPull, &[(u32, LinkageKind)]); 10] = [
+        (pr(10, "Closes #123 and part of #124"), &[(123, Closes), (124, PartOf)]),
+        (pr(11, "Part of #1234"), &[(1234, PartOf)]),
+        (pr(12, "See #123"), &[]),
+        (fork(pr(13, "Fixes #123")), &[]),
+        (pr(14, "**Closes:** RJWalters/Loom#123"), &[(123, Closes)]),
+        (pr(15, "Example: `Closes #123`"), &[]),
+        (with_branch(pr(20, "Part of #123"), "feature/issue-123"), &[(123, Closes)]),
+        (with_branch(fork(pr(21, "unrelated")), "feature/issue-123"), &[]),
+        (with_branch(pr(22, "no phrase"), "feature/issue-0123"), &[]),
+        (with_branch(pr(23, "no phrase"), "feature/issue-+123"), &[]),
     ];
-    for row in &rows {
+    for (row, expected) in &cases {
         let (same, untrusted) = link_facts(row, REPO, &policy());
-        let linked = linked_issues(row.body.as_deref(), row.head_ref.as_deref(), same, untrusted);
+        let linked =
+            linked_issues(REPO, row.body.as_deref(), row.head_ref.as_deref(), same, untrusted);
+        assert_eq!(linked.into_iter().collect::<Vec<_>>(), *expected, "PR #{}", row.number);
         for issue in [123, 124, 1234, 12] {
-            let one =
-                classify_open_linked_pr_rows(std::slice::from_ref(row), issue, REPO, &policy());
-            assert_eq!(
-                linked.contains_key(&issue),
-                one == OpenPrProbe::Open(row.number),
-                "PR #{} / issue #{issue}",
-                row.number
-            );
+            let expected_probe = if expected.iter().any(|&(n, _)| n == issue) {
+                OpenPrProbe::Open(row.number)
+            } else {
+                OpenPrProbe::NoneOpen
+            };
+            assert_eq!(verdict(std::slice::from_ref(row), issue), expected_probe);
         }
     }
 }

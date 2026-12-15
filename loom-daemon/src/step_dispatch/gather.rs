@@ -1518,8 +1518,14 @@ pub fn list(
     let linked_by_pr: Vec<u32> = pulls
         .iter()
         .flat_map(|p| {
-            linked_issues(p.body.as_deref(), p.head_ref.as_deref(), p.same_repo, p.author_untrusted)
-                .into_keys()
+            linked_issues(
+                &slug,
+                p.body.as_deref(),
+                p.head_ref.as_deref(),
+                p.same_repo,
+                p.author_untrusted,
+            )
+            .into_keys()
         })
         .collect();
     let ready: Vec<u32> = rows
@@ -1562,7 +1568,10 @@ pub fn list(
         &rows,
         pulls,
         &facts,
-        RepoInput { main_red },
+        RepoInput {
+            slug: slug.clone(),
+            main_red,
+        },
         HostInput {
             held_capabilities: held_capabilities.clone(),
             extra_skip_labels: crate::work_finder::resolve_extra_skip_labels_with_config(

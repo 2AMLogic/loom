@@ -115,8 +115,13 @@ fn read_repo(repo: &str, workspace: &Path, cwd: &Path, gh: &Path) -> RepoResult 
             if branch_metadata_unverified(pull) {
                 result.unverified_prs.push(pull.number);
             }
-            let links =
-                linked_issues(pull.body.as_deref(), pull.head_ref.as_deref(), same_repo, untrusted);
+            let links = linked_issues(
+                repo,
+                pull.body.as_deref(),
+                pull.head_ref.as_deref(),
+                same_repo,
+                untrusted,
+            );
             (!links.is_empty()).then_some((pull, links))
         })
         .collect();

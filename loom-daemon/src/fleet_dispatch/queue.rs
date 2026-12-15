@@ -81,7 +81,10 @@ pub fn classify_repo(snapshot: &RepoSnapshot) -> Vec<Entry> {
         &snapshot.rows,
         pulls,
         &gather::IssueFacts::default(),
-        RepoInput::default(),
+        RepoInput {
+            slug: snapshot.slug.clone(),
+            ..RepoInput::default()
+        },
         HostInput::default(),
     );
     let updated: BTreeMap<u32, &str> = snapshot
