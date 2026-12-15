@@ -18,8 +18,9 @@
 //!    allow-list: every top-level entry must be a cargo root file, a
 //!    cargo/tool-owned output directory, a profile directory (carries a
 //!    `.fingerprint/` and only profile-shaped entries), or a target-triple
-//!    directory holding only profile directories. Anything else — a `.rs`
-//!    file, a `src/`, a symlink, a stray note — fails the proof and the
+//!    directory with a Cargo cache tag or profile and only Cargo output.
+//!    Anything else — a `.rs` file, a `src/`, a symlink, a stray note —
+//!    fails the proof and the
 //!    directory is kept as user work. The proof stops at cargo-owned
 //!    namespaces (`deps/`, `build/`, `.fingerprint/`, `incremental/`, ...):
 //!    nothing a person writes lives there.
@@ -47,10 +48,14 @@ const DISCOVERY_MAX_ENTRIES: usize = 50_000;
 /// Never descended into: git metadata and the fixed-name dependency trees.
 const DISCOVERY_SKIP: &[&str] = &[".git", "node_modules", ".venv"];
 
+const CACHE_TAG: &str = "CACHEDIR.TAG";
+const RUSTDOC_FINGERPRINT: &str = ".rustdoc_fingerprint.json";
+
 /// Regular files cargo writes at a target root.
 const ROOT_FILES: &[&str] = &[
-    "CACHEDIR.TAG",
+    CACHE_TAG,
     ".rustc_info.json",
+    RUSTDOC_FINGERPRINT,
     ".future-incompat-report.json",
     ".cargo-lock",
     ".package-cache",
@@ -90,11 +95,15 @@ pub struct BuildRoot {
 /// Whether `dir` holds a cargo marker that is a regular file (not a symlink
 /// that could point outside the worktree) with genuine cargo content.
 fn has_regular_marker(dir: &Path) -> bool {
-    BUILD_TREE_MARKERS.iter().any(|name| {
-        let path = dir.join(name);
-        fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
-            && fs::read(&path).is_ok_and(|bytes| is_build_tree_marker(name, &bytes))
-    })
+    BUILD_TREE_MARKERS
+        .iter()
+        .any(|name| is_regular_marker(dir, name))
+}
+
+fn is_regular_marker(dir: &Path, name: &str) -> bool {
+    let path = dir.join(name);
+    fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+        && fs::read(&path).is_ok_and(|bytes| is_build_tree_marker(name, &bytes))
 }
 
 /// Whether the symlink at `path` points at a marked directory. Used only to
@@ -152,7 +161,7 @@ pub fn discover_build_roots(worktree: &Path) -> Vec<BuildRoot> {
             }
             // The caller checks tracking against the outer worktree's index.
             // A submodule, linked checkout or embedded repository has its own.
-            if !file_type.is_dir() || !crate::fs_util::git_marker_absent(&path) {
+            if !file_type.is_dir() || !crate::fs_util::git_metadata_absent(&path) {
                 continue;
             }
             if has_regular_marker(&path) {
@@ -211,24 +220,30 @@ fn is_profile_dir(dir: &Path) -> bool {
         .is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| profile_entry_ok(&e))))
 }
 
-/// A target-triple directory (`x86_64-unknown-linux-gnu/`): non-empty, and
-/// only profile directories or `doc/` inside it.
+/// A target-triple directory can include profiles, docs and Cargo metadata.
+/// Its own cache tag or a proven profile establishes that Cargo wrote there.
 fn is_triple_dir(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
-    let mut any = false;
+    let mut has_cargo_output = false;
     for entry in entries {
         let Ok(entry) = entry else {
             return false;
         };
-        any = true;
-        let real_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-        if !real_dir || !(entry.file_name() == "doc" || is_profile_dir(&entry.path())) {
+        let Ok(file_type) = entry.file_type() else {
             return false;
-        }
+        };
+        has_cargo_output |= match entry.file_name().to_str() {
+            Some(CACHE_TAG) if is_regular_marker(dir, CACHE_TAG) => true,
+            Some(RUSTDOC_FINGERPRINT) if file_type.is_file() => false,
+            Some("doc") if file_type.is_dir() => false,
+            Some(CACHE_TAG | RUSTDOC_FINGERPRINT | "doc") => return false,
+            _ if file_type.is_dir() && is_profile_dir(&entry.path()) => true,
+            _ => return false,
+        };
     }
-    any
+    has_cargo_output
 }
 
 /// Prove that `dir` is nothing but a cargo build tree, or say why not.

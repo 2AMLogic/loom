@@ -322,18 +322,25 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
     directory must hold nothing but cargo's target layout (a stray `.rs`
     beside a valid tag is mixed content and stays), git must track no file
     under it, and the newest mtime anywhere beneath it must be past the
-    floor. Discovery stops at nested Git checkouts, including submodules,
-    because they have their own index. One `reaper.removal` span,
+    floor. A target-triple directory requires its own verified cache tag or
+    a Cargo profile. Discovery stops at nested Git repositories, including
+    submodules, so the tracking check uses the index that owns the files.
+    One `reaper.removal` span,
     `kind = "build-tree"`, path `repo/.loom/worktrees/pr-<N>/target`. An
     untracked `target/` that was the only thing keeping an otherwise clean,
     merged checkout pinned no longer does once it is idle.
   - **`pytest-of-<user>` trees** under `cache/`, `work/` and the container's
     `/tmp` (up to three levels down, so a step's `mktemp` scratch is
-    covered), nested fixture `.git` directories included; `kind = "pytest"`.
-    Discovery uses real scan roots and skips Git checkouts, `.loom`,
-    `.identity`, `.claude`, `.git`, `node_modules` and `.venv`.
-  - **Step scratch under `work/`.** Only real `<role>-<n>.<rand>`
-    directories qualify. New activity anywhere below a step keeps it.
+    covered); `kind = "pytest"`. The root needs numbered `pytest-<n>` runs
+    and may contain pytest's current-run link and cleanup directories. Git
+    repositories at the root are kept. Fixture repositories inside runs
+    are reclaimed with the runs. Discovery uses real scan roots and skips
+    Git repositories, `.loom`, `.identity`, `.claude`, `.git`, `node_modules`
+    and `.venv`.
+  - **Step scratch under `work/`.** Real `<role>-<n>.<rand>` directories
+    qualify when the role is known and the suffix is eight alphanumeric
+    characters, including a letter. New activity anywhere below a step keeps
+    it.
     Before either scratch sweep, the pass lists each recorded clone's Git
     worktrees. It preserves scratch candidates inside, containing, or equal
     to a registered checkout, including locked and detached checkouts. An

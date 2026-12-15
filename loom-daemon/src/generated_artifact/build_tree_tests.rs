@@ -155,6 +155,35 @@ fn proof_accepts_only_cargo_layout() {
 }
 
 #[test]
+fn proof_accepts_cargo_documentation_and_explicit_target_layouts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let triple = root.join("x86_64-unknown-linux-gnu");
+    let rustdoc_fingerprint = br#"{"rustc_vv":"rustc 1.99.0"}"#;
+
+    // Native `cargo doc --no-deps` puts the fingerprint at the root.
+    cargo_tree(root);
+    write(&root.join(".rustdoc_fingerprint.json"), rustdoc_fingerprint);
+    assert_eq!(prove_build_tree(root), Ok(()));
+
+    // `cargo build --target` puts a cache tag alongside the target profile.
+    fs::remove_file(root.join(".rustdoc_fingerprint.json")).unwrap();
+    write(&triple.join("CACHEDIR.TAG"), SIG.as_bytes());
+    assert_eq!(prove_build_tree(root), Ok(()));
+
+    // `cargo doc --target` marks the triple directory and writes docs there.
+    write(&triple.join(".rustdoc_fingerprint.json"), rustdoc_fingerprint);
+    write(&triple.join("doc/x/index.html"), b"<html>");
+    assert_eq!(prove_build_tree(root), Ok(()));
+
+    // A forged or malformed tag is not evidence, even beside a profile.
+    write(&triple.join("CACHEDIR.TAG"), b"not a cache tag");
+    assert!(prove_build_tree(root)
+        .unwrap_err()
+        .contains("x86_64-unknown-linux-gnu"));
+}
+
+#[test]
 fn proven_untracked_build_output_is_not_user_work() {
     let tmp = tempfile::tempdir().unwrap();
     let wt = tmp.path();

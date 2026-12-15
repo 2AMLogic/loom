@@ -18,7 +18,8 @@
 //!   scratch directory ([`step_scratch_dir`], #17174) is one of these entries:
 //!   the worker removes it when the invocation ends, and this pass removes one
 //!   a killed worker left behind, past the same floor. Under `work/`, only
-//!   real `<role>-<n>.<rand>` directories qualify. Scratch sweeps require
+//!   real `<role>-<n>.<rand>` directories with a known role and an
+//!   eight-character scratch suffix qualify. Scratch sweeps require
 //!   the newest descendant to be idle and preserve any path overlapping
 //!   a registered clone or one of its linked worktrees.
 //! - **Reproducible build and test caches** (#17445): in every in-volume,
@@ -151,11 +152,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::repository;
-use crate::fs_util::git_marker_absent;
+use crate::fs_util::git_metadata_absent;
 use crate::generated_artifact::build_tree::{
     discover_build_roots, prove_build_tree, tracks_files_under,
 };
 use crate::proc_exec::run_bounded;
+use crate::step_role::StepRole;
 use crate::worktree_ops::clean::check_grace_period;
 use crate::worktree_ops::clean_owner::PrAtHead;
 
@@ -507,12 +509,22 @@ fn overlaps_checkout(path: &Path, protected: &[PathBuf]) -> bool {
         .any(|checkout| path.starts_with(checkout) || checkout.starts_with(path))
 }
 
-/// Unlike the volume root and cache/, work/ holds ordinary user paths as
-/// well. Only the directory name emitted by step_scratch_dir is eligible.
+/// Recognize legacy `mktemp` scratch in the shared `work/` namespace.
+/// Eight alphanumeric bytes fit the producer's suffix. An all-numeric
+/// suffix is still ambiguous with a version number.
 fn is_work_step_name(name: &str) -> bool {
-    step_scratch_suffix(name)
-        .and_then(|rest| rest.strip_prefix('.'))
-        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+    let Some((role, rest)) = name.split_once('-') else {
+        return false;
+    };
+    let Some((issue, suffix)) = rest.split_once('.') else {
+        return false;
+    };
+    (role == "step" || StepRole::ALL.iter().any(|step| step.role_name() == role))
+        && !issue.is_empty()
+        && issue.bytes().all(|b| b.is_ascii_digit())
+        && suffix.len() == 8
+        && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        && suffix.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
 fn reclaim_scratch(
@@ -545,7 +557,7 @@ fn reclaim_scratch(
                 continue;
             }
             let path = entry.path();
-            if overlaps_checkout(&path, protected) || (ty.is_dir() && !git_marker_absent(&path)) {
+            if overlaps_checkout(&path, protected) || (ty.is_dir() && !git_metadata_absent(&path)) {
                 continue;
             }
             outcome.scratch_scanned += 1;
@@ -581,12 +593,55 @@ const PYTEST_DISCOVERY_SKIP: &[&str] = &[
     ".venv",
 ];
 
-/// Whether `name` is pytest's per-user scratch root (`pytest-of-<user>`).
-/// Pure.
-#[must_use]
-fn is_pytest_root_name(name: &str) -> bool {
-    name.strip_prefix(PYTEST_ROOT_PREFIX)
-        .is_some_and(|user| !user.is_empty())
+fn is_pytest_run_name(name: &str) -> bool {
+    name.strip_prefix("pytest-")
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A pytest root contains numbered run directories. Pytest also maintains
+/// a current symlink and may leave a UUID-named directory during cleanup.
+/// Any other top-level content makes the root ambiguous.
+fn has_pytest_layout(root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    let mut has_run = false;
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let Ok(name) = entry.file_name().into_string() else {
+            return false;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        if file_type.is_dir() && is_pytest_run_name(&name) {
+            has_run = true;
+        } else if file_type.is_dir()
+            && name.strip_prefix("garbage-").is_some_and(|id| {
+                id.len() == 36
+                    && uuid::Uuid::parse_str(id).is_ok_and(|id| id.get_version_num() == 4)
+            })
+        {
+            continue;
+        } else if name == "pytest-current" && file_type.is_symlink() {
+            let Ok(target) = entry.path().read_link() else {
+                return false;
+            };
+            if !target
+                .parent()
+                .is_some_and(|parent| parent == root || parent.as_os_str().is_empty())
+                || !target
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_pytest_run_name)
+            {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    has_run
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -615,12 +670,11 @@ fn idle_tree_bytes(
             return None;
         }
         if meta.is_dir() {
+            if kind == ScratchKind::BuildTree && !git_metadata_absent(&path) {
+                return None;
+            }
             for entry in std::fs::read_dir(path).ok()? {
-                let entry = entry.ok()?;
-                if kind == ScratchKind::BuildTree && entry.file_name() == ".git" {
-                    return None;
-                }
-                pending.push(entry.path());
+                pending.push(entry.ok()?.path());
             }
         } else {
             bytes = bytes.saturating_add(meta.len());
@@ -696,7 +750,8 @@ fn pytest_roots(root: &Path, tmp: &Path, protected: &[PathBuf]) -> Vec<PathBuf> 
             .collect();
     let mut visited = 0usize;
     'walk: while let Some((dir, depth)) = stack.pop() {
-        if protected.iter().any(|checkout| dir.starts_with(checkout)) || !git_marker_absent(&dir) {
+        if protected.iter().any(|checkout| dir.starts_with(checkout)) || !git_metadata_absent(&dir)
+        {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -715,8 +770,14 @@ fn pytest_roots(root: &Path, tmp: &Path, protected: &[PathBuf]) -> Vec<PathBuf> 
                 continue;
             }
             let path = entry.path();
-            if is_pytest_root_name(&name) {
-                if !overlaps_checkout(&path, protected) && git_marker_absent(&path) {
+            if name
+                .strip_prefix(PYTEST_ROOT_PREFIX)
+                .is_some_and(|user| !user.is_empty())
+            {
+                if !overlaps_checkout(&path, protected)
+                    && git_metadata_absent(&path)
+                    && has_pytest_layout(&path)
+                {
                     found.push(path);
                 }
             } else if depth + 1 < PYTEST_DISCOVERY_MAX_DEPTH {
@@ -2330,7 +2391,7 @@ pub fn cooldown_skip(
 mod tests {
     use super::*;
     use crate::generated_artifact::build_tree::tests::{
-        cargo_tree, mixed_tree, write as build_file,
+        cargo_tree, mixed_tree, write as build_file, SIG,
     };
     use crate::test_git_helpers::{configure, run as raw_git};
     use crate::worktree_ops::clean_owner::pr_at_head_in_rows;
@@ -2891,6 +2952,8 @@ mod tests {
         for lock in [".cargo-build-lock", ".cargo-artifact-lock"] {
             build_file(&pr.join("target/debug").join(lock), b"");
         }
+        build_file(&pr.join("target/.rustdoc_fingerprint.json"), br#"{"rustc_vv":"rustc 1.99.0"}"#);
+        build_file(&pr.join("target/x86_64-unknown-linux-gnu/CACHEDIR.TAG"), SIG.as_bytes());
         let now = Utc::now();
         age_tree(&pr.join("target"), now - Duration::hours(48));
 
@@ -2934,6 +2997,10 @@ mod tests {
         build_file(&fake.join("debug/x"), b"x");
         let mixed = pr.join("target-mixed");
         mixed_tree(&mixed);
+        let mixed_docs = pr.join("target-mixed-docs");
+        cargo_tree(&mixed_docs);
+        let field_notes = mixed_docs.join("manual-review/doc/field-notes.md");
+        build_file(&field_notes, b"unpublished notes");
         let tracked = pr.join("target-tracked");
         cargo_tree(&tracked);
         raw_git(&pr, &["add", "target-tracked/CACHEDIR.TAG"]);
@@ -2950,7 +3017,7 @@ mod tests {
         let elsewhere = volume._temp.path().join("elsewhere-target");
         cargo_tree(&elsewhere);
         std::os::unix::fs::symlink(&elsewhere, pr.join("target-link")).unwrap();
-        for dir in [&fake, &mixed, &tracked, &embedded] {
+        for dir in [&fake, &mixed, &mixed_docs, &tracked, &embedded] {
             age_tree(dir, now - Duration::hours(48));
         }
 
@@ -2973,7 +3040,8 @@ mod tests {
             .file_type()
             .is_symlink());
         assert!(docs.join("index.html").is_file());
-        assert_eq!(outcome.build_trees_scanned, 4, "the fake target has no valid marker");
+        assert_eq!(std::fs::read(field_notes).unwrap(), b"unpublished notes");
+        assert_eq!(outcome.build_trees_scanned, 5, "the fake target has no valid marker");
         assert_eq!(outcome.build_trees_removed, 0);
         assert!(outcome.removed.is_empty(), "{:?}", outcome.removed);
         assert_eq!(outcome.bytes, 0);
@@ -3099,9 +3167,11 @@ mod tests {
             is_step_scratch_name("acme-1234-01234567"),
             "the fixture's slug must read like step scratch"
         );
-        let unrecorded = work.join("builder-7.repo");
+        let unrecorded = work.join("builder-7.P9aBC923");
         std::fs::create_dir_all(&unrecorded).unwrap();
         raw_git(&unrecorded, &["init", "-q", "-b", "main"]);
+        let bare = work.join("judge-7.Wx7YR023");
+        raw_git(&volume.repo(), &["clone", "-q", "--bare", ".", bare.to_str().unwrap()]);
         let kept = [
             work.join(".loom/leases"),
             work.join(".claude/sessions"),
@@ -3109,7 +3179,7 @@ mod tests {
         ];
         std::fs::create_dir_all(&kept[0]).unwrap();
         std::fs::create_dir_all(&kept[1]).unwrap();
-        let idle = work.join("builder-17174.1a2b3c4d");
+        let idle = work.join("builder-17174.VITbTlZZ");
         std::fs::create_dir_all(idle.join("tmp.a1B2c3Dd")).unwrap();
         std::fs::write(idle.join("tmp.a1B2c3Dd/blob"), "2 GB").unwrap();
         let ordinary_file = work.join("release-2026-notes.md");
@@ -3119,20 +3189,24 @@ mod tests {
             "release-2026-notes",
             "builder-9",
             "judge-9.",
+            "bash-5.2",
+            "bash-5.2C6789az",
+            "builder-5.2",
+            "builder-5.20261215",
         ];
         for name in lookalikes {
-            std::fs::create_dir(work.join(name)).unwrap();
+            build_file(&work.join(name).join("local-fix.patch"), b"unpublished");
         }
         let active = work.join("judge-1.deadbeef");
         let result = active.join("pytest-of-loom/pytest-0/result");
         build_file(&result, b"initial");
         let now = Utc::now();
         let old = now - Duration::hours(48);
-        for dir in [&idle, &active, &unrecorded] {
+        for dir in [&idle, &active, &unrecorded, &bare] {
             age_tree(dir, old);
         }
         for name in lookalikes {
-            set_mtime(&work.join(name), old);
+            age_tree(&work.join(name), old);
         }
         set_mtime(&ordinary_file, old);
         std::fs::write(&result, "rewritten").unwrap();
@@ -3145,17 +3219,22 @@ mod tests {
         assert!(ordinary_file.is_file());
         assert!(result.is_file(), "fresh descendant protects an old step directory");
         for name in lookalikes {
-            assert!(work.join(name).is_dir(), "{name}");
+            assert_eq!(
+                std::fs::read(work.join(name).join("local-fix.patch")).unwrap(),
+                b"unpublished",
+                "{name}"
+            );
         }
         assert!(clone.join(".git").is_dir() && clone.join("fixture").is_file());
         assert!(unrecorded.join(".git").is_dir(), "an unrecorded repository is not scratch");
+        assert_eq!(raw_git(&bare, &["rev-parse", "--is-bare-repository"]), "true");
         for path in &kept {
             assert!(path.exists(), "{} must stay", path.display());
         }
         assert_eq!(outcome.scratch_removed, 1);
         assert_eq!(outcome.removed.len(), 1);
         assert_eq!(outcome.removed[0].kind, "scratch");
-        assert_eq!(outcome.removed[0].path, "work/builder-17174.1a2b3c4d");
+        assert_eq!(outcome.removed[0].path, "work/builder-17174.VITbTlZZ");
         assert_eq!(outcome.bytes, outcome.scratch_bytes);
     }
 
@@ -3171,9 +3250,19 @@ mod tests {
         // The linked checkouts belong to an additional clone, and each has a
         // scratch-shaped ancestor. Both sweeps must consult its Git inventory.
         let mut files = vec![notes];
-        for parent in ["work/judge-9.abc", "cache/pytest-of-tools", "builder-7.tmp"] {
+        for parent in [
+            "work/judge-9.abcD1234",
+            "cache/pytest-of-tools",
+            "builder-7.tmp",
+        ] {
             let scratch = volume.root.join(parent);
-            let checkout = scratch.join("checkout");
+            // Put one checkout at a numbered run so its parent would
+            // otherwise pass the pytest layout check.
+            let checkout = scratch.join(if parent == "cache/pytest-of-tools" {
+                "pytest-0"
+            } else {
+                "checkout"
+            });
             raw_git(&clone, &["worktree", "add", "--detach", checkout.to_str().unwrap()]);
             raw_git(&clone, &["worktree", "lock", checkout.to_str().unwrap()]);
             let file = checkout.join("pytest-of-inner/notes");
@@ -3204,8 +3293,8 @@ mod tests {
         let (clone, _, _) = volume.additional_clone("acme-widget-01234567");
         // The record is intact but Git cannot enumerate its worktrees.
         std::fs::rename(clone.join(".git"), clone.join("git-backup")).unwrap();
-        let scratch = volume.root.join("work/judge-9.abc/pytest-of-loom");
-        build_file(&scratch.join("notes"), b"keep");
+        let scratch = volume.root.join("work/judge-9.abcD1234/pytest-of-loom");
+        build_file(&scratch.join("pytest-0/notes"), b"keep");
         let outcome = pass(
             &volume.root,
             &args(3600, 3600),
@@ -3215,7 +3304,7 @@ mod tests {
         .unwrap();
         assert!(outcome.inspection_error.is_some(), "{outcome:?}");
         assert!(outcome.removed.is_empty());
-        assert!(scratch.join("notes").is_file());
+        assert!(scratch.join("pytest-0/notes").is_file());
     }
 
     /// #17445: an idle `pytest-of-<user>` tree goes whole wherever it sits
@@ -3248,8 +3337,19 @@ mod tests {
             std::fs::write(fixture.join("tracked"), "x").unwrap();
             raw_git(&fixture, &["add", "."]);
             raw_git(&fixture, &["commit", "-q", "-m", "fixture"]);
-            std::os::unix::fs::symlink(run, root.join("pytest-current")).unwrap();
+            // Pytest currently makes an absolute symlink. Keep one
+            // relative symlink in the fixtures for relocated scratch.
+            let current = if root == &deep {
+                PathBuf::from(run)
+            } else {
+                root.join(run)
+            };
+            std::os::unix::fs::symlink(current, root.join("pytest-current")).unwrap();
         }
+        build_file(
+            &in_scratch.join("garbage-7a10f972-8390-40cf-bf3a-34ff181cb8e3/result"),
+            b"pytest's interrupted cleanup",
+        );
         let lookalikes = [
             cache.join("pytest-0"),
             cache.join("pytest-of-"),
@@ -3314,6 +3414,52 @@ mod tests {
     }
 
     #[test]
+    fn pytest_sweep_preserves_bare_repositories_and_ambiguous_roots() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let work = volume.root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let bare = work.join("pytest-of-tools.git");
+        raw_git(&volume.repo(), &["clone", "-q", "--bare", ".", bare.to_str().unwrap()]);
+        raw_git(&bare, &["branch", "local-only", "HEAD"]);
+        let branch = raw_git(&bare, &["rev-parse", "refs/heads/local-only"]);
+
+        let prefixed = work.join("pytest-of-notes");
+        let mixed = work.join("pytest-of-mixed");
+        let wrong_type = work.join("pytest-of-file");
+        let wrong_link = work.join("pytest-of-link");
+        build_file(&prefixed.join("notes.md"), b"keep");
+        build_file(&mixed.join("pytest-1/result"), b"result");
+        build_file(&mixed.join("notes.md"), b"keep");
+        build_file(&wrong_type.join("pytest-1"), b"keep");
+        build_file(&wrong_link.join("pytest-1/result"), b"keep");
+        std::os::unix::fs::symlink(&prefixed, wrong_link.join("pytest-current")).unwrap();
+        let now = Utc::now();
+        for path in [&bare, &prefixed, &mixed, &wrong_type, &wrong_link] {
+            age_tree(path, now - Duration::days(2));
+        }
+
+        let outcome = pass(
+            &volume.root,
+            &args_with_windows(86_400, 0, 0, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            now,
+        )
+        .unwrap();
+        assert!(outcome.removed.is_empty(), "{:?}", outcome.removed);
+        assert_eq!(outcome.pytest_scanned, 0);
+        assert_eq!(raw_git(&bare, &["rev-parse", "refs/heads/local-only"]), branch);
+        for path in [
+            prefixed.join("notes.md"),
+            mixed.join("notes.md"),
+            wrong_type.join("pytest-1"),
+            wrong_link.join("pytest-1/result"),
+        ] {
+            assert_eq!(std::fs::read(path).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
     fn tmp_pytest_cleanup_alone_does_not_relieve_seat_disk_pressure() {
         let _fork = super::super::tests::fork_guard();
         let volume = Volume::new();
@@ -3365,8 +3511,8 @@ mod tests {
             }
             symlink(outside.path(), &link).unwrap();
             for item in [
-                "judge-9.abc/note",
-                "pytest-of-loom/note",
+                "judge-9.AbC1x2y3/note",
+                "pytest-of-loom/pytest-0/note",
                 "uv/wheels-v1/note",
             ] {
                 build_file(&outside.path().join(item), b"keep");
@@ -3387,8 +3533,8 @@ mod tests {
             assert!(outcome.removed.is_empty(), "{name}: {outcome:?}");
             assert!(!called.exists(), "{name}: uv ran");
             for item in [
-                "judge-9.abc/note",
-                "pytest-of-loom/note",
+                "judge-9.AbC1x2y3/note",
+                "pytest-of-loom/pytest-0/note",
                 "uv/wheels-v1/note",
             ] {
                 assert!(outside.path().join(item).is_file(), "{name}/{item}");
