@@ -1404,6 +1404,78 @@ mod cycle_grant {
     }
 
     #[test]
+    fn sweep_cap_admits_one_scoped_repair_and_review_on_its_handback_head() {
+        let sweep = r#"<!-- loom:park by=sweep at=2026-12-10T00:00:00Z reason="doctor cycle exhausted" -->"#;
+        let champion = r#"<!-- loom:park by=champion at=2026-12-09T00:00:00Z reason="champion merge-risk hold" -->"#;
+        for (hold, body) in [
+            (false, sweep.to_owned()),
+            (true, format!("{champion}\n{sweep}")),
+        ] {
+            let mut thread = cycle_cap_thread();
+            if !hold {
+                thread.remove(0);
+            }
+            thread.push(operator(30, grant(H1, "repair the relay")));
+            let mut m = markers(&thread);
+            m.bind_cycle_grant(Some(H1));
+            let draw = item(&[CHANGES_REQUESTED, "loom:blocked"], m.clone(), Some(&body));
+            assert_eq!(draw.verdict, Verdict::Step(Step::Doctor));
+            assert_eq!(draw.cycle_grant.unwrap().id, 30);
+            for independent in [
+                r#"<!-- loom:park by=human reason="doctor cycle exhausted" -->"#,
+                r#"<!-- loom:park by=sweep reason="waiting for data" -->"#,
+                r#"<!-- loom:park Blocked by: #81 by=sweep reason="doctor cycle exhausted" -->"#,
+            ] {
+                let parked = format!("{body}\n{independent}");
+                assert_eq!(
+                    item(&[CHANGES_REQUESTED, "loom:blocked"], m.clone(), Some(&parked)).verdict,
+                    Verdict::Pass(PassReason::Blocked)
+                );
+            }
+            let receipt =
+                format!("{CONSUMED_PREFIX}head={H1} routing=kept grant=30 result={H2} -->");
+            thread.push(bot(31, receipt));
+            let mut submitted = markers(&thread);
+            submitted.bind_cycle_grant(Some(H2));
+            assert_eq!(
+                item(&[REVIEW_REQUESTED, "loom:blocked"], submitted, Some(&body)).verdict,
+                Verdict::Step(Step::Judge)
+            );
+            if !hold {
+                let mut unrelated = markers(&thread);
+                unrelated.bind_cycle_grant(Some(&"3".repeat(40)));
+                assert_eq!(
+                    item(&[REVIEW_REQUESTED, "loom:blocked"], unrelated, Some(&body)).verdict,
+                    Verdict::Pass(PassReason::Blocked)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_blocking_review_caps_the_same_draw_before_any_cap_write() {
+        let mut thread = cycle_cap_thread();
+        thread.extend([
+            operator(3, grant(H1, "repair")),
+            bot(4, format!("{CONSUMED_PREFIX}head={H1} routing=kept grant=3 result={H2} -->")),
+            bot(5, MERGE_RISK_HOLD_MARKER.into()),
+            bot(6, format!("<!-- loom:verdict-sha sha={H2} verdict=changes-requested -->")),
+        ]);
+        let mut m = markers(&thread);
+        assert!(!m.explicit_cycle_cap);
+        assert!(m.grant_cycle.as_ref().unwrap().close_due(Some(H2)));
+        m.bind_cycle_grant(Some(H2));
+        let shape = [CHANGES_REQUESTED, "loom:blocked"];
+        assert_eq!(item(&shape, m, None).verdict, Verdict::Pass(PassReason::Blocked));
+        thread.push(operator(7, grant(H2, "second repair")));
+        let mut fresh = markers(&thread);
+        fresh.bind_cycle_grant(Some(H2));
+        let draw = item(&shape, fresh, None);
+        assert_eq!(draw.verdict, Verdict::Step(Step::Doctor));
+        assert_eq!(draw.cycle_grant.unwrap().id, 7);
+    }
+
+    #[test]
     fn an_uncapped_pr_s_ordinary_doctor_step_carries_no_grant() {
         let thread = vec![
             bot(1, format!("{MERGE_RISK_HOLD_MARKER}\nheld")),

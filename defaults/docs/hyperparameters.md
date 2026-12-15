@@ -248,8 +248,9 @@ the scope. What matters for this surface:
   current grant.
 - **Consumption.** The step engine admits the pass only at the granted head
   and only while the grant stands; the spawn that holds the PR's Doctor
-  lease spends it with one consumption record before Doctor launches, so no
-  repeated tick, competing host or restart reuses it. It does not touch the
+  lease reserves it before launch. A confirmed pre-launch failure cancels
+  the receipt and restores the prior routing. Once Doctor starts, the
+  receipt spends the grant across ticks, hosts and restarts. It does not touch the
   bound's count: the produced head is a reviewed head like any other.
 - **Expiration.** Unconsumed, the grant expires when the head moves off the
   granted one or a newer grant stands; nothing is written and the bound

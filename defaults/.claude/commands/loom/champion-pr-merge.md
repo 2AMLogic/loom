@@ -4951,7 +4951,7 @@ fi
 recommendation above names it beside release and closure: an operator comments
 `<!-- loom:doctor-cycle-grant head=<sha> -->` followed by the scope, and the
 daemon's step engine admits exactly one scoped Doctor pass at that head,
-consuming the grant before Doctor launches. Champion never writes that marker
+reserving the grant under the Doctor lease and spending it when Doctor launches. Champion never writes that marker
 (an automation identity's grant is not one), never removes the `loom:operator`
 a grant supersedes (the consumption does), and needs no step of its own when a
 grant stands: the PR is Champion's again only once the pass is over.

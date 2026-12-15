@@ -130,6 +130,18 @@ pub struct RoleLeaseRow {
     pub body: String,
 }
 
+impl RoleLeaseRow {
+    pub(crate) fn from_comment(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            id: value.get("id")?.as_u64()?,
+            updated_at: DateTime::parse_from_rfc3339(value.get("updated_at")?.as_str()?)
+                .ok()?
+                .with_timezone(&Utc),
+            body: value.get("body")?.as_str()?.to_string(),
+        })
+    }
+}
+
 /// Parse the read's NDJSON (`{id, updated_at, body}` per line — never a
 /// `[...]` array, which `--paginate` corrupts, #4637). Malformed lines drop.
 #[must_use]
@@ -138,13 +150,7 @@ pub fn parse_role_lease_rows(ndjson: &[u8]) -> Vec<RoleLeaseRow> {
         .lines()
         .filter_map(|line| {
             let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-            Some(RoleLeaseRow {
-                id: v.get("id")?.as_u64()?,
-                updated_at: DateTime::parse_from_rfc3339(v.get("updated_at")?.as_str()?)
-                    .ok()?
-                    .with_timezone(&Utc),
-                body: v.get("body")?.as_str()?.to_string(),
-            })
+            RoleLeaseRow::from_comment(&v)
         })
         .collect()
 }

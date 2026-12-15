@@ -202,6 +202,25 @@ impl StepSpawnRequest {
         }
     }
 
+    /// Keep the lease until a failed launch has cancelled its receipt. Both
+    /// spawn paths use this boundary, including the unlocked roll recheck.
+    fn launch_claimed<T>(
+        &self,
+        target: Option<&(PathBuf, PathBuf, String)>,
+        lease: Option<&str>,
+        launch: impl FnOnce() -> std::result::Result<T, StepRefusal>,
+    ) -> std::result::Result<T, StepRefusal> {
+        match (&self.cycle_grant, lease) {
+            (Some(grant), Some(sweep)) if self.role == StepRole::Doctor => {
+                crate::step_dispatch::doctor_grant::launch(target, self.item, grant, sweep, launch)
+            }
+            (Some(_), _) => {
+                Err(StepRefusal::new("grant_unverified", "a cycle grant requires the Doctor lease"))
+            }
+            (None, _) => launch(),
+        }
+    }
+
     fn kind(&self) -> SweepKind {
         SweepKind::Step {
             item: self.item,
@@ -413,34 +432,23 @@ pub struct PreparedStep {
 
 /// #17447: a granted Doctor step's prompt: the role's own, then the grant
 /// as a flag on the invocation's first line and a block below it. The
-/// scope is the operator's own text, so it is the one thing beside the
-/// item number this launch puts in the prompt; control characters are
-/// flattened so the flag line stays the first line.
+/// grant ID and full head identify the dispatch. Preserve the operator's
+/// multiline scope as a separate block below the invocation.
 pub(crate) fn granted_cycle_prompt(
     base: &str,
     grant: &crate::champion_hold::doctor_grant::Grant,
 ) -> String {
-    let scope: String = if grant.scope.is_empty() {
-        "Doctor's ordinary scope for this PR's outstanding findings (the operator named no \
-         narrower scope)"
-            .to_string()
+    let scope = if grant.scope.is_empty() {
+        "Doctor's ordinary scope for this PR's outstanding findings (the operator named no narrower scope)"
     } else {
-        grant.scope.clone()
+        &grant.scope
     };
-    let scope = scope
-        .split(['\r', '\n'])
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let head: String = grant.head.chars().take(12).collect();
     format!(
-        "{base} --cycle-grant\n\nOperator cycle grant (#17447): this invocation is the one \
-         Doctor pass {by} granted at head {head}. Scope: {scope} — stay within it, then hand \
-         back as usual; the Champion hold stays in force, and the grant is spent on this pass.",
-        by = grant.by,
-        head = head,
-        scope = scope,
+        "{base} --cycle-grant\n\nOperator cycle grant (#17447) from {by} at {head}. \
+         Verify this exact head at claim. Include `--cycle-grant-id {id}` in the \
+         forge doctor-handback command to record your submitted head. Keep the blocked hold in force.\n\n\
+         Authorized scope\n{scope}",
+        id = grant.id, by = grant.by, head = grant.head,
     )
 }
 
@@ -670,9 +678,19 @@ impl SweepRegistry {
                 return Err(gated(refusal));
             }
         };
-        let mut prepared = self
-            .spawn_prepared_step(request, &sweep_id, launch, false)
-            .map_err(gated)?;
+        let target = request
+            .cycle_grant
+            .as_ref()
+            .and_then(|_| self.open_pr_listing_target());
+        let spawned = request.launch_claimed(
+            target.as_ref(),
+            claim.as_ref().map(|_| sweep_id.as_str()),
+            || self.spawn_prepared_step(request, &sweep_id, launch, false),
+        );
+        let mut prepared = spawned.map_err(|refusal| {
+            self.unwind_step_claim(item, role, &sweep_id, true);
+            gated(refusal)
+        })?;
         prepared.claim = claim;
         prepared.ci_gate = ci_gate;
         Ok(prepared)
@@ -725,8 +743,8 @@ impl SweepRegistry {
         Err(StepRefusal::new("workspace_commands_missing", detail))
     }
 
-    /// The claimed step's launch: the stagger and the child. A failed spawn
-    /// undoes the claim. `host_gate` (a concurrent tick's spawn, #12298)
+    /// The claimed step's launch: the stagger and the child. The caller
+    /// unwinds the claim after any grant reservation has been cancelled. `host_gate` (a concurrent tick's spawn, #12298)
     /// also launches through the host-wide gap
     /// ([`launch_gate::HOST_LAUNCH_GATE`]), so children in different repos
     /// launch at least the stagger apart too.
@@ -743,7 +761,11 @@ impl SweepRegistry {
         let log_path = self.compute_step_log_path(item, role);
         // #11913: a preference, never eligibility. Any reason not to resume
         // runs the step fresh, exactly as before.
-        let resume = self.step_session_resume(item, role, &launch);
+        let resume = request
+            .cycle_grant
+            .is_none()
+            .then(|| self.step_session_resume(item, role, &launch))
+            .flatten();
         let mut request = request.clone();
         request.resumed = resume.is_some();
         let request = &request;
@@ -782,10 +804,7 @@ impl SweepRegistry {
                 ci_gate: None,
                 _mid_spawn: self.roll_gate.enter(),
             }),
-            Err(e) => {
-                self.unwind_step_claim(item, role, &sweep_id, true);
-                Err(StepRefusal::new("spawn_failed", format!("{e:#}")))
-            }
+            Err(e) => Err(StepRefusal::new("spawn_failed", format!("{e:#}"))),
         }
     }
 

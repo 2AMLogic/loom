@@ -99,7 +99,9 @@ fn read_repo(repo: &str, workspace: &Path, cwd: &Path, gh: &Path) -> RepoResult 
         return result;
     };
     result.prs_examined = pulls.len();
-    let policy = TrustPolicy::for_root(if workspace.is_dir() { workspace } else { cwd });
+    let root = if workspace.is_dir() { workspace } else { cwd };
+    let policy = TrustPolicy::for_root(root);
+    let github_issue_urls = crate::verdict_gate::github_issue_urls(root);
     let candidates: Vec<_> = pulls
         .iter()
         .filter_map(|pull| {
@@ -115,8 +117,14 @@ fn read_repo(repo: &str, workspace: &Path, cwd: &Path, gh: &Path) -> RepoResult 
             if branch_metadata_unverified(pull) {
                 result.unverified_prs.push(pull.number);
             }
-            let links =
-                linked_issues(pull.body.as_deref(), pull.head_ref.as_deref(), same_repo, untrusted);
+            let links = linked_issues(
+                repo,
+                pull.body.as_deref(),
+                pull.head_ref.as_deref(),
+                same_repo,
+                untrusted,
+                github_issue_urls,
+            );
             (!links.is_empty()).then_some((pull, links))
         })
         .collect();

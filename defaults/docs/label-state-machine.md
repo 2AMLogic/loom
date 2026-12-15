@@ -315,17 +315,10 @@ visible to Doctor's Priority-1 `CONFLICTING` queue again.
 
 ### The operator's one-cycle Doctor grant (#17447)
 
-A Champion-held PR that a rework cap parked — the Doctor-cycle cap
-(`sweep-execution-model.md` → "Doctor-cycle cap") or the multi-reviewer
-thrash bound (`hyperparameters.md`; both stop Doctor through the same
-`<!-- loom:doctor-cycle-cap -->` record) — is routed to the operator inbox
-once: the Capped-PR Recovery Pass adds `loom:operator` beside
-`loom:blocked` + `loom:changes-requested` (`champion-pr-merge.md`). Before
-the grant, a person who wanted one more bounded pass had to release the
-hold outright. The grant is the narrower instrument: it lifts **only the
-cap**, for **one Doctor pass**, at **one head**, within **one scope**. The
-hold (`loom:blocked` and the park record), the review requirements and the
-merge authority are untouched.
+A human operator can authorize one scoped Doctor pass at the current head of
+a PR parked by the sweep's Doctor-cycle cap or the multi-reviewer thrash bound.
+On a Champion-held PR, the Capped-PR Recovery Pass can also route the cap to
+the operator inbox with `loom:operator`.
 
 - **Authority.** Only an **operator** may grant: a human account with
   authority over the repository (`comment_trust::TrustPolicy::is_operator`,
@@ -340,42 +333,37 @@ merge authority are untouched.
   Fix only the ee key's finding on the bias relay; leave the digital block alone.
   ```
 
-  `<sha>` is the PR's current head (`gh pr view <N> --json headRefOid`), 7–40
-  hex characters. An empty scope is Doctor's ordinary scope for the PR's
+  `<sha>` is the PR's current head (`gh pr view <N> --json headRefOid`), in full
+  (40 hex characters). The scope can contain up to 4,000 characters. An empty scope is Doctor's ordinary scope for the PR's
   outstanding findings.
 - **Scope.** The scope travels to the Doctor session in its prompt
   (`/loom:doctor <N> --cycle-grant`, `doctor.md` → "Operator cycle grant")
   and nowhere else: it narrows the pass, it never widens a gate. Fixing
   something outside it waits for the ordinary flow.
-- **Eligibility.** A Champion-held PR in Doctor shape (`loom:changes-requested`
-  + `loom:blocked` + a standing trusted hold marker) that the cap keeps out
-  of the Doctor draw. The `loom:operator` the recovery pass applied is the
-  cap's own routing and the grant supersedes it; every other hold is
-  independent and keeps the PR — `loom:frozen`, an operator label with no
-  recommendation on record, a park record newer than the hold (a `by=human`
-  park, #17037), a linked issue's operator hold. The grant never yields
-  Judge or Champion merge, and a held approval (`loom:pr` + `loom:blocked`)
-  is not in Doctor shape.
-- **Consumption.** The step engine draws the Doctor step under the grant
-  and, once it holds the PR's Doctor lease, re-reads the thread and the live
-  head, takes the recovery pass's `loom:operator` off, and posts one record
-  (`<!-- loom:doctor-cycle-grant consumed head=<sha> routing=<removed|kept>
-  grant=<id> -->`). The record is what makes the grant single-use: repeated
-  ticks, a competing host and a restart after the consumption all read it
-  as spent, whether or not the pass produced a new head. The role runner's
-  own Doctor queue never draws a granted pass.
-- **After the pass.** Doctor hands back as on any held PR: Judge reviews the
-  new head on its normal path and the ratification lane reviews it for its
-  missing keys (`ratification-lane.md`'s current-head rules — a marker at
-  the old head satisfies nothing, a key already present at the new head is
-  not rerun). Approval, ratification and merge follow their existing rules.
+- **Eligibility.** The PR must have `loom:changes-requested` and `loom:blocked`
+  at a trusted cap. A sweep park with `by=sweep` and reason `doctor cycle exhausted`
+  or `doctor cap` qualifies with or without a Champion hold. Independent parks,
+  frozen labels and linked-issue holds keep their authority.
+- **Consumption.** With the Doctor lease held, the dispatcher checks the current
+  grant ID, operator, scope, head, PR and linked-issue holds. Removing inbox
+  routing requires a live label application attributable to the recovery record.
+  The dispatcher posts a receipt naming the grant comment and its original head
+  before launching Doctor. If launch is refused before a child exists, it restores
+  the routing and cancels that receipt under the lease. Once the child starts,
+  the receipt spends the grant across ticks, hosts and restarts.
+- **After the pass.** Doctor supplies its grant ID to `forge doctor-handback`.
+  The command records the verified head as `result=<sha>` on the dispatch's
+  receipt before routing it for review. Repeating handback at that head is
+  idempotent. Judge and eligible ratification keys review that head under
+  their ordinary rules. A later unrelated push cannot use this receipt.
 - **Expiration.** A grant expires unconsumed when the PR's head is no longer
   the granted head (a push, including one unrelated to the pass, or a pass
   the cap did not need) or when a newer grant stands; the cap and the hold
   stay as they were, and nothing is written. A grant is never consulted on
   a PR the cap no longer stops.
 - **Return to the park.** A blocking review of the head the pass produced
-  parks the PR again: the thrash bound posts its own record for a streak it
+  excludes Doctor on that same tick, including when writing the cap record fails.
+  The thrash bound posts its own record for a streak it
   completes, and for any other close the step gather posts the cap record
   (`Parked: the granted Doctor cycle ended in a blocking review`). The
   operator routing the consumption took off goes back on, once (the record

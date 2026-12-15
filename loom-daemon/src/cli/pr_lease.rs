@@ -642,6 +642,57 @@ pub(crate) fn resolve_sweep(
         .unwrap_or_else(|| "pr-lease-unknown".to_string())
 }
 
+/// Use the same session identity for a lease verb and a read-only reattachment
+/// check. A dispatched step has a sweep override and needs no watched PID.
+fn session_watch_pid(sweep_id: Option<&str>, watch_pid: Option<u32>) -> Option<u32> {
+    use super::lease_ensure::session::{
+        non_empty_env, process_proc_info, resolve_optional_watch_pid_with,
+    };
+    let env_lookup = |k: &str| std::env::var(k).ok();
+    let has_sweep_override = sweep_id.is_some_and(|s| !s.trim().is_empty())
+        || non_empty_env(&env_lookup, "LOOM_SWEEP_RUN_ID").is_some()
+        || non_empty_env(&env_lookup, "LOOM_TERMINAL_ID")
+            .is_some_and(|t| t.starts_with("daemon-") && t.len() > "daemon-".len());
+    resolve_optional_watch_pid_with(
+        watch_pid,
+        std::process::id(),
+        !has_sweep_override,
+        env_lookup,
+        process_proc_info,
+    )
+}
+
+fn lease_ttl() -> chrono::Duration {
+    let minutes = crate::claim_reconciliation::resolve_lease_ttl_minutes();
+    chrono::Duration::seconds((minutes * 60.0) as i64)
+}
+
+/// Does this Judge own the winning live lease in an already trusted thread?
+/// Verdict proof can decide reattachment without a second forge read.
+pub(super) fn owns_judge_lease(comments: &[serde_json::Value]) -> bool {
+    let sweep = resolve_sweep(None, session_watch_pid(None, None), |k| std::env::var(k).ok());
+    if sweep == "pr-lease-unknown" {
+        return false;
+    }
+    let Ok(me) = Identity::new(Role::Judge, published_host(), sweep, None) else {
+        return false;
+    };
+    let rows: Vec<_> = comments
+        .iter()
+        .filter(|comment| {
+            comment
+                .get("body")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|body| body.starts_with(FAMILY_PREFIX))
+        })
+        .filter_map(RoleLeaseRow::from_comment)
+        .collect();
+    matches!(
+        claim_state(Some(&rows), &me, Utc::now(), lease_ttl()),
+        ClaimState::HeldBySelf { .. }
+    )
+}
+
 /// The stderr warning for a Judge claim that resolved to `pr-lease-unknown`
 /// (#13264): `post-verdict.sh` re-checks with `--watch-pid`, resolves a
 /// different identity, and sees the Judge's own lease as a peer's (exit 10).
@@ -1327,28 +1378,13 @@ fn with_context_as(
         eprintln!("lease pr: PR leases are GitHub-only; on Gitea the label claim stands alone");
         return EXIT_HELD;
     }
-    let env_lookup = |k: &str| std::env::var(k).ok();
-    let has_sweep_override = common
-        .sweep_id
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-        || super::lease_ensure::session::non_empty_env(&env_lookup, "LOOM_SWEEP_RUN_ID").is_some()
-        || super::lease_ensure::session::non_empty_env(&env_lookup, "LOOM_TERMINAL_ID")
-            .is_some_and(|t| t.starts_with("daemon-") && t.len() > "daemon-".len());
     let mut common = common.clone();
-    common.watch_pid = super::lease_ensure::session::resolve_optional_watch_pid_with(
-        common.watch_pid,
-        std::process::id(),
-        !has_sweep_override,
-        env_lookup,
-        super::lease_ensure::session::process_proc_info,
-    );
+    common.watch_pid = session_watch_pid(common.sweep_id.as_deref(), common.watch_pid);
     let sweep =
         resolve_sweep(common.sweep_id.as_deref(), common.watch_pid, |k| std::env::var(k).ok());
     if let Some(w) = unknown_identity_warning(common.role, &sweep) {
         eprintln!("{w}");
     }
-    let ttl_minutes = crate::claim_reconciliation::resolve_lease_ttl_minutes();
     let me = match Identity::new(
         common.role,
         host.map_or_else(published_host, str::to_string),
@@ -1373,7 +1409,7 @@ fn with_context_as(
             },
         },
         policy: TrustPolicy::for_root(&root),
-        ttl: chrono::Duration::seconds((ttl_minutes * 60.0) as i64),
+        ttl: lease_ttl(),
         now: Utc::now,
         manage_renewer: true,
         lease_file: crate::pr_lease_reap::file_from_env(),

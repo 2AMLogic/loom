@@ -139,15 +139,29 @@ fn mark_champion_holds(root: &Path, gh: &Path, role: PrRole, rows: &mut [Value])
             let number = row["number"].as_u64().context("PR number missing")?;
             let records = trusted_comments(root, gh, number, &policy)?;
             let bodies = crate::comment_trust::records::bodies(&records);
+            let cycle = crate::champion_hold::doctor_grant::read(&records, &policy).consumed;
+            let head = row.pointer("/head/sha").and_then(Value::as_str);
+            let released = crate::champion_hold::blocked_release_at(&records);
             row[super::CHAMPION_HOLD_FIELD] = Value::Bool(match role {
-                PrRole::Doctor => crate::champion_hold::doctor_may_work_since_release(
-                    &labels,
-                    &bodies,
-                    row["body"].as_str(),
-                    thrash_heads,
-                    crate::champion_hold::blocked_release_at(&records),
-                ),
-                _ => crate::champion_hold::judge_may_review(&labels, &bodies),
+                PrRole::Doctor => {
+                    !cycle.as_ref().is_some_and(|c| c.stops_doctor_at(head))
+                        && crate::champion_hold::doctor_may_work_since_release(
+                            &labels,
+                            &bodies,
+                            row["body"].as_str(),
+                            thrash_heads,
+                            released,
+                        )
+                }
+                _ => {
+                    crate::champion_hold::judge_may_review(&labels, &bodies)
+                        || (cycle.is_some_and(|c| c.review_at(head))
+                            && crate::champion_hold::grantable_park(
+                                row["body"].as_str().unwrap_or_default(),
+                                false,
+                                released,
+                            ))
+                }
             });
         }
     }

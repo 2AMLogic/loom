@@ -967,6 +967,43 @@ mod held_at_head {
     }
 
     #[test]
+    fn protected_wait_only_dispatches_a_second_review_with_pr_leases() {
+        let rows = [row(5, &["loom:pr", "loom:blocked"], "", true)];
+        let markers = serde_json::json!([{
+            "id": 1,
+            "author_association": "MEMBER",
+            "body": format!("<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"),
+        }]);
+        let policy = crate::comment_trust::TrustPolicy::default();
+        let slug = "example/protected-review-lease";
+        for (repo, expected) in [
+            (ForgeRepo::github(Path::new("."), slug), Step::Judge),
+            (ForgeRepo::gitea(Path::new("."), slug), Step::ChampionHoldReevaluate),
+        ] {
+            let (markers, _) = pull_markers(
+                &repo,
+                &rows,
+                &HashMap::new(),
+                0,
+                &policy.digest(),
+                &policy,
+                |_, _| {
+                    Some(TrustedComments::filtered(&policy, markers.as_array().unwrap().clone()))
+                },
+            );
+            let pulls = vec![pull_from_row(&rows[0], markers[&5].clone())];
+            let items = step_item::classify(&build_inputs(
+                &rows,
+                pulls,
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            ));
+            assert_eq!(items[0].step(), Some(expected));
+        }
+    }
+
+    #[test]
     fn protected_wait_reaches_champion_at_the_recorded_head() {
         use crate::champion_hold::{
             ratification, CRITICAL_FILE_HOLD_MARKER, MERGE_RISK_HOLD_MARKER,

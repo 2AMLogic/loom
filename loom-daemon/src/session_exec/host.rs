@@ -352,6 +352,7 @@ pub(super) fn seat_context_env() -> Vec<String> {
                         | "LOOM_ACCOUNT_PROVIDER"
                         | "LOOM_ACCOUNT_UPSTREAM_ID"
                         | "LOOM_DAEMON_ITEM_ID"
+                        | "LOOM_DOCTOR_CYCLE_GRANT_ID"
                         | "LOOM_WORKTREE_PATH"
                         | "LOOM_WORKTREE_ROOT"
                         | "LOOM_PROJECT_ROOT"

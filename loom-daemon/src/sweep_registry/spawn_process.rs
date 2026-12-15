@@ -158,6 +158,11 @@ impl SweepRegistry {
         };
         let mut cmd = Command::new(&spawn_bin);
         cmd.env(crate::provenance::origin::ENV, "autonomous");
+        if let Some(grant) = cycle_grant {
+            cmd.env("LOOM_DOCTOR_CYCLE_GRANT_ID", grant.id.to_string());
+        } else {
+            cmd.env_remove("LOOM_DOCTOR_CYCLE_GRANT_ID");
+        }
         match resume {
             None => {
                 cmd.arg("-p").arg(&prompt);

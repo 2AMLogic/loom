@@ -59,9 +59,7 @@ fn the_marker_is_the_first_line_and_names_a_well_formed_head() {
     let (head, scope) = parse(&grant_body(H1, "  the bias relay only \n")).unwrap();
     assert_eq!(head, H1);
     assert_eq!(scope, "the bias relay only");
-    // A short head is accepted and lowercased, as every verdict marker is.
-    let (head, scope) = parse("  <!-- loom:doctor-cycle-grant head=ABC1234 -->  ").unwrap();
-    assert_eq!((head.as_str(), scope.as_str()), ("abc1234", ""));
+    assert!(parse("<!-- loom:doctor-cycle-grant head=ABC1234 -->").is_none());
     for prose in [
         format!("As I said before: {}", grant_body(H1, "x")),
         format!("{}\n{}", GRANT_MARKER, "x"),
@@ -74,7 +72,7 @@ fn the_marker_is_the_first_line_and_names_a_well_formed_head() {
         assert!(parse(&prose).is_none(), "{prose}");
     }
     let long: String = "x".repeat(SCOPE_MAX_CHARS + 500);
-    assert_eq!(parse(&grant_body(H1, &long)).unwrap().1.chars().count(), SCOPE_MAX_CHARS);
+    assert!(parse(&grant_body(H1, &long)).is_none());
 }
 
 #[test]
@@ -114,7 +112,7 @@ fn a_consumption_record_spends_the_grant_and_describes_the_cycle() {
     // Doctor pushes H2, a reviewer blocks it, and the daemon closes.
     let records = vec![
         operator(10, &grant_body(H1, "scope")),
-        self_app(11, &consumed),
+        self_app(11, &handback_body(&consumed, 10, H2).unwrap()),
         self_app(12, "<!-- loom:pr-lease role=doctor -->\nlease"),
         fleet_app(13, &verdict(H2, "judge")),
         self_app(14, &format!("{DOCTOR_CYCLE_CAP_MARKER}\nParked")),
@@ -127,21 +125,18 @@ fn a_consumption_record_spends_the_grant_and_describes_the_cycle() {
         (10, H1, 1, true)
     );
     assert_eq!(cycle.comment, 11);
-    assert_eq!(cycle.blocked_after.len(), 1, "the lease comment blocks nothing");
-    assert_eq!(cycle.blocked_after[0].at, 3);
-    assert_eq!(cycle.caps_after, vec![4]);
+    assert_eq!(cycle.blocked_at, Some(3));
+    assert_eq!(cycle.cap_at, Some(4));
 
     // Before the close record: the produced head's block is due a record.
     let open = read(&records[..4], &p).consumed.unwrap();
-    assert!(open.close_due(Some(H2)).is_some());
-    assert!(open.close_due(Some(H1)).is_none(), "the granted head is not a produced head");
-    assert!(open.close_due(None).is_none(), "no vouched head: nothing is touched");
-    assert!(open
-        .close_due(Some("3333333333333333333333333333333333333333"))
-        .is_none());
+    assert!(open.close_due(Some(H2)));
+    assert!(!open.close_due(Some(H1)), "the granted head is not a produced head");
+    assert!(!open.close_due(None), "no vouched head: nothing is touched");
+    assert!(!open.close_due(Some("3333333333333333333333333333333333333333")));
     // After it, and on the granted head (Doctor pushed nothing), the cycle
     // still ended blocked, so the routing is owed.
-    assert!(cycle.close_due(Some(H2)).is_none(), "a cap record follows the verdict");
+    assert!(!cycle.close_due(Some(H2)), "a cap record follows the verdict");
     assert!(cycle.blocked_at_current(Some(H2)));
     let same = read(
         &[
@@ -153,7 +148,7 @@ fn a_consumption_record_spends_the_grant_and_describes_the_cycle() {
     )
     .consumed
     .unwrap();
-    assert!(same.close_due(Some(H1)).is_none(), "the old cap record still stands");
+    assert!(!same.close_due(Some(H1)), "the old cap record still stands");
     assert!(
         same.blocked_at_current(Some(H1)),
         "but the cycle ended blocked at the granted head"
@@ -179,7 +174,7 @@ fn a_newer_grant_supersedes_an_older_one_and_its_consumption() {
     ];
     let reading = read(&records, &p);
     assert_eq!(reading.standing.unwrap().scope, "two", "only the latest grant counts");
-    assert!(reading.consumed.is_none());
+    assert_eq!(reading.consumed.unwrap().grant, 10);
 }
 
 #[test]
@@ -199,7 +194,7 @@ fn the_restored_record_round_trips() {
 }
 
 #[test]
-fn a_grant_matches_its_head_by_prefix_and_never_an_unknown_head() {
+fn a_grant_requires_the_exact_head() {
     let grant = Grant {
         head: H1.into(),
         scope: String::new(),
@@ -208,8 +203,35 @@ fn a_grant_matches_its_head_by_prefix_and_never_an_unknown_head() {
         at: 0,
     };
     assert!(grant.is_at(Some(H1)));
-    assert!(grant.is_at(Some(&H1[..12])));
+    assert!(!grant.is_at(Some(&H1[..12])));
     assert!(!grant.is_at(Some(H2)));
     assert!(!grant.is_at(None));
     assert!(!grant.is_at(Some("")));
+}
+
+#[test]
+fn delayed_receipts_and_unrelated_review_heads_do_not_change_the_grant() {
+    let p = policy();
+    let first = operator(3, &grant_body(H1, "one"));
+    let g = read(std::slice::from_ref(&first), &p).standing.unwrap();
+    let receipt = consumed_body(&g, true);
+    let handed = handback_body(&receipt, 3, H2).unwrap();
+    assert_eq!(handback_body(&handed, 3, H2).unwrap(), handed);
+    assert!(handback_body(&handed, 3, H1).is_none());
+    assert!(handback_body(&receipt, 4, H2).is_none());
+    let third = "3".repeat(40);
+    let thread = [
+        first,
+        operator(4, &grant_body(H2, "two")),
+        self_app(5, &handed),
+        fleet_app(6, &verdict(H2, "judge")),
+        self_app(7, DOCTOR_CYCLE_CAP_MARKER),
+        fleet_app(8, &verdict(&third, "judge")),
+    ];
+    let r = read(&thread, &p);
+    assert_eq!(r.standing.unwrap().id, 4);
+    let c = r.consumed.unwrap();
+    assert!(!c.close_due(Some(&third)));
+    assert!(!c.blocked_at_current(Some(&third)));
+    assert_eq!(result_head(&restored_body(&handed).unwrap()), Some(H2));
 }

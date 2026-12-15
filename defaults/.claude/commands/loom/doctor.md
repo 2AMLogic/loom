@@ -46,7 +46,7 @@ If `<number>` is provided (e.g., `/loom:doctor 123`), fix that PR directly and s
 3. Fix all feedback/CI/conflicts and complete via Step 11 (`forge doctor-handback`).
 4. End with the outcome line from `.loom/docs/targeted-role-invocation.md`: `LOOM_STEP_OUTCOME role=doctor target=<n> class=<verdict|noop|refused|failed> reason=<token>`. Full edge cases: [`doctor-reference.md`](doctor-reference.md#pr-fix-mode).
 
-**Operator cycle grant (`--cycle-grant`, #17447).** When `$ARGUMENTS` carries `--cycle-grant`, this invocation is the one Doctor pass a human operator granted on a PR a rework cap parked (`.loom/docs/label-state-machine.md` → "The operator's one-cycle Doctor grant"). The grant block after the command names the operator, the head and the scope: read it first, and fix only what the scope allows — anything outside it becomes a follow-up issue, not a commit. The PR's `loom:blocked` is the Champion hold and stays on; the cap is lifted for this pass only; Step 11's hand-back is unchanged. The grant was consumed before this session launched, so it is spent whether or not you push, and a push outside the scope is not what the operator authorized.
+**Operator cycle grant (`--cycle-grant`, #17447).** Verify the head in the dispatch prompt against the live PR before working. Fix only the operator's supplied scope and retain `loom:blocked`. During Step 11 pass the supplied `--cycle-grant-id <id>` to `forge doctor-handback` so it records the resulting head on the grant receipt. Starting this session spent the grant, including when the pass produces no new head.
 
 ## Work Process
 

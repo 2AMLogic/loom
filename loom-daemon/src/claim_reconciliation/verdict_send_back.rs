@@ -73,9 +73,9 @@ pub(super) struct MarkerComment {
 /// head-moving events (`committed` / `head_ref_force_pushed`) sit AFTER it by
 /// position.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct LabelEvent {
-    pub(super) actor: String,
-    pub(super) at: DateTime<Utc>,
+pub(crate) struct LabelEvent {
+    pub(crate) actor: String,
+    pub(crate) at: DateTime<Utc>,
     pub(super) head_moves_after: usize,
 }
 
@@ -171,7 +171,7 @@ fn newest_marker_comment(
 /// of `committed` / `head_ref_force_pushed` events positioned after it.
 /// `None` — fail closed — when the timeline cannot be read or parsed, no such
 /// event exists, or its actor or timestamp is missing or unparseable.
-fn latest_label_event(
+pub(crate) fn latest_label_event(
     gh_bin: &Path,
     root: &Path,
     pr_number: u32,

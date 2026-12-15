@@ -26,7 +26,8 @@
 #     of the same head from another runtime is posted (not deduped) and
 #     `forge verdict-proof` reads the pair back as COMPLETE only when each
 #     session matches the daemon's App-authored Judge step lease naming that
-#     runtime; one shell forging a second runtime (env override, or a
+#     runtime; recent or concurrent attended approvals cannot suppress a
+#     dispatched approval that adds evidence. One shell forging a second runtime (env override, or a
 #     hand-written record), a same-runtime repeat, a legacy record, a stale
 #     head, labels that did not go live and a superseding changes-requested
 #     leave it INCOMPLETE
@@ -174,7 +175,9 @@ if [[ "${1:-} ${2:-}" == "issue comment" ]]; then
   # A rival Judge on ANOTHER host passed its gate read before either of us wrote
   # (the host lock cannot order it); its comment lands just before ours.
   if [[ -f "$D/rival-verdict" ]]; then
-    jq --arg b "rival review\n\n<!-- loom:verdict-sha sha=$(cat "$D/cur-sha") verdict=$(cat "$D/rival-verdict") -->" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    jq --arg b "rival review
+<!-- loom:verdict-runtime runtime=codex session=attended-session -->
+<!-- loom:verdict-sha sha=$(cat "$D/cur-sha") verdict=$(cat "$D/rival-verdict") -->" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
       '. + [{id: ((map(.id // 0) | max // 0) + 1), body: $b, created_at: $t, user: {login: "rival-judge", type: "User"}, author_association: "MEMBER"}]' \
       "$D/comments.json" > "$D/c.tmp" && mv "$D/c.tmp" "$D/comments.json"
   fi
@@ -251,6 +254,10 @@ cr_at() { # a trusted changes-requested marker for $1, posted $2 seconds ago
   local t; t="$(date -u -d "@$(($(date +%s) - $2))" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$(($(date +%s) - $2))" +%Y-%m-%dT%H:%M:%SZ)"
   jq -n --arg s "$1" --arg t "$t" \
     '[{body: ("Changes requested.\n\n<!-- loom:verdict-sha sha=" + $s + " verdict=changes-requested -->"), created_at: $t, user: {login: "a-judge", type: "User"}, author_association: "MEMBER"}]'
+}
+lease_rec() { # id session runtime [login type]
+  jq -n --argjson id "$1" --arg s "$2" --arg r "$3" --arg l "${4:-loom-fleet-dispatch[bot]}" --arg ty "${5:-Bot}" \
+    '{id: $id, body: ("<!-- loom:pr-lease-released role=judge host=host-a sweep=" + $s + " step=judge runtime=" + $r + " -->\nreleased"), created_at: "2026-01-01T00:00:00Z", user: {login: $l, type: $ty}, author_association: "NONE"}'
 }
 pv() { printf %s "$3" > "$STUB_DIR/cur-sha"; OUT="$("$POST_VERDICT" "$@" 2>&1)"; RC=$?; LABELS="$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"; POSTED="$(cat "$STUB_DIR/posted.log" 2>/dev/null)"; }
 
@@ -438,14 +445,20 @@ check "changes-requested exits 0" 0 "$RC"
 check "changes-requested labels, never loom:pr" "loom:changes-requested " "$LABELS"
 
 echo "== cross-host race: an identical approval lands first (lower comment id) =="
-state "[]" loom:review-requested loom:reviewing
-printf approved > "$STUB_DIR/rival-verdict"
-pv 10713 approved "$HEAD" --body "Approved: covered by the new tests."
-check "the duplicate exits 0" 0 "$RC"
-contains "says it landed first" "$OUT" "landed first"
-check "exactly one approval comment stands" 1 "$(jq '[.[] | select(.body | contains("verdict=approved -->"))] | length' "$STUB_DIR/comments.json")"
-check "the survivor is the rival's (lowest id)" rival-judge "$(jq -r '.[0].user.login' "$STUB_DIR/comments.json")"
-check "the duplicate touched no labels" "loom:review-requested loom:reviewing " "$LABELS"
+RACE_SESSION="step-judge-10713-$(date +%s)"
+for dispatch in attended dispatched; do
+  fixture="[]"
+  if [[ "$dispatch" == dispatched ]]; then
+    fixture="$(jq -n --argjson lease "$(lease_rec 1 "$RACE_SESSION" codex)" '[$lease]')"
+  fi
+  state "$fixture" loom:review-requested loom:reviewing
+  printf approved > "$STUB_DIR/rival-verdict"
+  LOOM_RUNTIME=codex LOOM_SWEEP_ID="$RACE_SESSION" pv 10713 approved "$HEAD" --body "Approved: covered by the new tests."
+  check "$dispatch: the duplicate exits 0" 0 "$RC"
+  contains "$dispatch: says it landed first" "$OUT" "landed first"
+  check "$dispatch: only the earlier approval survives" rival-judge "$(jq -r '.[] | select(.body | contains("verdict=approved -->")) | .user.login' "$STUB_DIR/comments.json")"
+  check "$dispatch: the duplicate touched no labels" "loom:review-requested loom:reviewing " "$LABELS"
+done
 
 echo "== cross-host race: an identical changes-requested lands first =="
 state "[]" loom:review-requested loom:reviewing
@@ -843,10 +856,6 @@ check "exactly one lag line: the post-label re-read listed it at once" 1 "$(grep
 
 # #16709 round 2: an approval counts only when the Judge step lease the daemon
 # pre-claimed (App-authored, `step=judge runtime=R`) names its session.
-lease_rec() { # id session runtime [login type]
-  jq -n --argjson id "$1" --arg s "$2" --arg r "$3" --arg l "${4:-loom-fleet-dispatch[bot]}" --arg ty "${5:-Bot}" \
-    '{id: $id, body: ("<!-- loom:pr-lease-released role=judge host=host-a sweep=" + $s + " step=judge runtime=" + $r + " -->\nreleased"), created_at: "2026-01-01T00:00:00Z", user: {login: $l, type: $ty}, author_association: "NONE"}'
-}
 JUDGE_A="step-judge-16709-$(date +%s)"
 JUDGE_B="step-judge-16709-$(( $(date +%s) + 1 ))"
 JUDGE_C="step-judge-16709-$(( $(date +%s) + 3 ))"
@@ -892,19 +901,47 @@ proof
 check "same runtime: proof still exit 10" 10 "$PRC"
 
 echo "== #16709: the second review starts from the first approval's labels =="
-# No reset to loom:review-requested: the second Judge claims a `loom:pr` PR
-# (judge.md's independent second review) and adds only `loom:reviewing`.
-rm -f "$STUB_DIR/posted.log"
-printf 'loom:pr\nloom:blocked\nloom:reviewing\n' > "$STUB_DIR/labels.txt"
-LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 approved "$HEAD" --body "Approved: an independent second review."
-check "second runtime: exit 0" 0 "$RC"
-check "second runtime: posted" 16709 "$POSTED"
-check "two verdict comments stand beside the two dispatch records" 4 "$(jq length "$STUB_DIR/comments.json")"
-check "second runtime: loom:pr kept, loom:blocked untouched" "loom:pr loom:blocked " "$LABELS"
+WAITING="$(jq --arg sha "$HEAD" '. + [{
+  id: 4, author_association: "MEMBER",
+  body: "<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head=\($sha) -->\n<!-- champion:protected-merge state=waiting head=\($sha) -->"
+}]' "$STUB_DIR/comments.json")"
+ATTENDED="$(jq --arg sha "$HEAD" '. + [{
+  id: 5, author_association: "MEMBER", user: {login: "attended-judge", type: "User"},
+  created_at: (now - 60 | todateiso8601),
+  body: "<!-- loom:verdict-runtime runtime=codex session=attended-session -->\n<!-- loom:verdict-sha sha=\($sha) verdict=approved -->"
+}]' <<<"$WAITING")"
+for scenario in no-rival attended-approval concurrent-approval; do
+  fixture="$WAITING"; approval_id=5
+  if [[ "$scenario" == attended-approval ]]; then
+    fixture="$ATTENDED"; approval_id=6
+  fi
+  state "$fixture" loom:pr loom:blocked loom:reviewing
+  if [[ "$scenario" == concurrent-approval ]]; then
+    printf approved > "$STUB_DIR/rival-verdict"
+    approval_id=6
+  fi
+  LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 approved "$HEAD" --body "Approved: an independent second review."
+  check "$scenario: verdict exit 0" 0 "$RC"
+  check "$scenario: dispatched approval posted" 16709 "$POSTED"
+  check "$scenario: protected labels stand" "loom:pr loom:blocked " "$LABELS"
+  proof
+  check "$scenario: proof exit 0" 0 "$PRC"
+  contains "$scenario: both runtimes counted" "$PROOF" "COMPLETE repo=owner/repo pr=16709 head=$HEAD runtimes=claude,codex"
+  contains "$scenario: proof names both dispatches" "$PROOF" "claude:$JUDGE_A@3,codex:$JUDGE_B@$approval_id"
+done
+# A different runtime on the newest comment does not create work after the
+# counted approvals complete the proof.
+COMPLETED="$(jq --arg sha "$HEAD" '. + [{
+  id: 7, author_association: "MEMBER", user: {login: "attended-judge", type: "User"},
+  created_at: (now - 60 | todateiso8601),
+  body: "<!-- loom:verdict-runtime runtime=opencode session=attended-session -->\n<!-- loom:verdict-sha sha=\($sha) verdict=approved -->"
+}]' "$STUB_DIR/comments.json")"
+state "$COMPLETED" loom:pr loom:blocked loom:reviewing
+LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 approved "$HEAD" --body "Approved again in the same dispatch."
+check "counted runtime retry: verdict exit 0" 0 "$RC"
+check "counted runtime retry: no new approval" "" "$POSTED"
 proof
-check "two runtimes: proof exit 0" 0 "$PRC"
-contains "two runtimes: COMPLETE" "$PROOF" "COMPLETE repo=owner/repo pr=16709 head=$HEAD runtimes=claude,codex"
-contains "two runtimes: each attributed to its session" "$PROOF" "claude:$JUDGE_A@3,codex:$JUDGE_B@4"
+check "counted runtime retry: proof stays complete" 0 "$PRC"
 # #16712's Champion seam: the same verb as `distinct-runtime-approvals <pr> --head S`, repo from the checkout.
 "$LOOM_DAEMON_BIN" forge distinct-runtime-approvals 16709 --head "$HEAD" >/dev/null 2>&1
 check "Champion seam: distinct-runtime-approvals exits 0" 0 "$?"

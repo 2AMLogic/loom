@@ -5,19 +5,10 @@
 //!
 //! # Consumption (the step spawn)
 //!
-//! A Doctor step the classifier drew under a grant carries it
-//! ([`crate::work_finder::step_item::Item::cycle_grant`]). Once the step
-//! holds the PR's Doctor lease — the one mutex two hosts share —
-//! [`consume_with`] re-reads the trusted thread and the PR's live head, and
-//! only then spends the grant: it takes the recovery pass's `loom:operator`
-//! off (Doctor's own gate refuses that label) and posts one record opening
-//! with [`CONSUMED_PREFIX`]. The record is durable and shared, so repeated
-//! ticks, a competing host with a stale marker cache, and a restart all read
-//! the grant as spent; a second dispatcher that reaches the lease finds the
-//! record on its re-read and is refused `grant_consumed`. Nothing else is
-//! consumed: a stale head (`grant_stale`), an unreadable thread or PR
-//! (`grant_unverified`) or a label write that failed (`grant_routing`)
-//! refuse the step with the grant unspent.
+//! Under the PR lease, the dispatcher verifies the current grant, head and
+//! holds, then reserves the grant with a durable receipt. A launch refusal
+//! restores routing and cancels the receipt before the lease is released.
+//! A started child spends the grant even if it exits without pushing.
 //!
 //! # The close pass (the gather)
 //!
@@ -58,7 +49,10 @@ use crate::cli::pr_lease::{write_target, Gh};
 use crate::comment_trust::TrustPolicy;
 use crate::forge_listing::RestIssue;
 use crate::sweep_registry::step_spawn::StepRefusal;
-use crate::work_finder::step_item::PullMarkers;
+use crate::work_finder::step_item::{
+    canonical_labels, decide_pr, LinkedIssueLabels, PullInput, PullMarkers, Step, TrustedComments,
+    Verdict,
+};
 
 /// The spawn refusals of a granted Doctor step (the `loom.dispatch.step`
 /// span's reason).
@@ -227,18 +221,52 @@ pub(crate) fn note_consumed(slug: &str, pr: u32, grant: &Grant) {
 // ---------------------------------------------------------------------------
 
 /// The forge I/O a consumption needs, so tests run without a network.
-pub trait ConsumeForge {
-    /// The PR's trusted comments, oldest first, read live; `None` when
-    /// unreadable.
+pub(crate) trait ConsumeForge {
     fn trusted_comments(&mut self, pr: u32) -> Option<Vec<Value>>;
-    /// The open PR's live head and labels; `None` when unreadable or closed.
-    fn head_and_labels(&mut self, pr: u32) -> Option<(String, Vec<String>)>;
-    /// Post a comment; the text is logged on failure.
-    fn comment(&mut self, pr: u32, body: &str) -> Result<(), String>;
-    /// Remove one label (absent is success).
+    fn live_pull(&mut self, pr: u32) -> Option<LivePull>;
+    fn thrash_heads(&self) -> usize;
+    fn repo(&self) -> &str;
+    fn operator_application(&mut self, pr: u32) -> Option<(String, chrono::DateTime<chrono::Utc>)>;
+    fn comment(&mut self, pr: u32, body: &str) -> Result<u64, String>;
     fn remove_label(&mut self, pr: u32, label: &str) -> Result<(), String>;
-    /// Add one label back, undoing a removal whose consumption did not land.
     fn add_label(&mut self, pr: u32, label: &str) -> Result<(), String>;
+    fn patch(&mut self, comment: u64, body: &str) -> Result<(), String>;
+}
+
+pub(crate) struct LivePull {
+    head: String,
+    labels: Vec<String>,
+    body: String,
+    base_ref: Option<String>,
+    linked: LinkedIssueLabels,
+    skips: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Receipt {
+    comment: u64,
+    routed: bool,
+}
+
+/// Champion labels before posting its recommendation. When a previous cycle
+/// restored that label it also stamped its receipt. An intervening label
+/// application has a different actor or a later forge timestamp.
+fn owns_routing(records: &[Value], applied: &(String, chrono::DateTime<chrono::Utc>)) -> bool {
+    records.iter().any(|record| {
+        let body = record["body"].as_str().unwrap_or_default();
+        let at = if body.starts_with(crate::champion_hold::CAPPED_HOLD_RECOMMENDATION_MARKER) {
+            crate::comment_trust::records::created_at(record)
+        } else if doctor_grant::restored_routing(body) {
+            record["updated_at"].as_str().and_then(|s| s.parse().ok())
+        } else {
+            None
+        };
+        at.is_some_and(|t| applied.1 <= t)
+            && record
+                .pointer("/user/login")
+                .and_then(Value::as_str)
+                .is_some_and(|login| login.eq_ignore_ascii_case(&applied.0))
+    })
 }
 
 /// Whether `labels` carry the label, under any of its names.
@@ -246,31 +274,37 @@ fn has(labels: &[String], label: &str) -> bool {
     labels.iter().any(|l| l == label)
 }
 
-/// Spend `grant` on `pr`: verify it still stands for the PR's live head,
-/// take the operator routing off, post the one consumption record. Returns
-/// whether the routing came off. Every refusal leaves the grant unspent.
-pub fn consume_with(
+/// Reserve the verified grant and remove only its recovery routing.
+fn consume_with(
     forge: &mut impl ConsumeForge,
     pr: u32,
     grant: &Grant,
     policy: &TrustPolicy,
-) -> Result<bool, StepRefusal> {
+    sweep: &str,
+) -> Result<Receipt, StepRefusal> {
     let Some(records) = forge.trusted_comments(pr) else {
         return Err(StepRefusal::new(
             REASON_UNVERIFIED,
             format!("PR #{pr}'s comments could not be re-read; the cycle grant is unspent"),
         ));
     };
-    let reading = doctor_grant::read(&records, policy);
-    match &reading.standing {
-        Some(standing) if standing.id == grant.id && standing.head == grant.head => {}
+    let trusted = TrustedComments::filtered(policy, records);
+    let mut markers =
+        PullMarkers::from_trusted_bounded(&trusted, forge.repo(), pr, forge.thrash_heads())
+            .with_cycle_grant(&trusted, policy);
+    match &markers.cycle_grant {
+        Some(standing)
+            if standing.id == grant.id
+                && standing.head == grant.head
+                && standing.scope == grant.scope
+                && standing.by == grant.by => {}
         Some(_) => {
             return Err(StepRefusal::new(
                 REASON_GONE,
                 format!("PR #{pr}'s latest cycle grant is not the one this step drew under"),
             ));
         }
-        None if reading.consumed.is_some() => {
+        None if markers.grant_cycle.is_some() => {
             return Err(StepRefusal::new(
                 REASON_CONSUMED,
                 format!("PR #{pr}'s cycle grant was already consumed; one pass per grant"),
@@ -283,53 +317,101 @@ pub fn consume_with(
             ));
         }
     }
-    let Some((head, labels)) = forge.head_and_labels(pr) else {
+    let Some(live) = forge.live_pull(pr) else {
         return Err(StepRefusal::new(
             REASON_UNVERIFIED,
             format!("PR #{pr}'s head could not be re-read; the cycle grant is unspent"),
         ));
     };
+    let head = live.head;
     if !grant.is_at(Some(&head)) {
         return Err(StepRefusal::new(
             REASON_STALE,
             format!(
                 "PR #{pr} is at head {}, not the granted {}; the grant admits nothing here",
-                &head[..head.len().min(12)],
-                &grant.head[..grant.head.len().min(12)]
+                head, grant.head
             ),
         ));
     }
-    let routed = has(&labels, OPERATOR);
-    if routed {
-        forge.remove_label(pr, OPERATOR).map_err(|e| {
-            StepRefusal::new(REASON_ROUTING, format!("`{OPERATOR}` stayed on PR #{pr}: {e}"))
-        })?;
+    markers.bind_cycle_grant(Some(&head));
+    let routed = has(&live.labels, OPERATOR);
+    let labels = canonical_labels(&live.labels);
+    let pull = PullInput {
+        number: pr,
+        body: Some(live.body),
+        base_ref: live.base_ref,
+        markers,
+        ..PullInput::default()
+    };
+    // Use the same PR classification as the draw (sequencing, orphan-stack
+    // replacements and park records included). Only the owned claim is exempt.
+    if !pull.markers.doctor_cycle_capped
+        || !crate::work_finder::is_blocked_hold(&labels)
+        || decide_pr(&pull, &labels).1 != Verdict::Step(Step::Doctor)
+        || live
+            .linked
+            .label_pass(&labels, false, true, &live.skips, Some(TREATING))
+            .is_some()
+        || live.labels.iter().any(|label| {
+            label != OPERATOR && crate::work_finder::OPERATOR_HOLD_NAMES.contains(&label.as_str())
+        })
+        || (routed
+            && !forge
+                .operator_application(pr)
+                .is_some_and(|app| owns_routing(trusted.records(), &app)))
+    {
+        return Err(StepRefusal::new(
+            REASON_ROUTING,
+            format!("PR #{pr}'s live holds do not admit this cycle"),
+        ));
     }
-    match forge.comment(pr, &consumed_body(grant, routed)) {
-        Ok(()) => Ok(routed),
-        Err(e) => {
-            // The record is what spends the grant; without it the label
-            // goes back, so the retry on the next tick finds the PR as it
-            // was and the close can still restore the routing.
-            if routed {
-                // Put the label back: the grant is unspent, so the retry on
-                // the next tick must find the PR as it was.
-                if let Err(undo) = forge.add_label(pr, OPERATOR) {
-                    log::warn!(
-                        "doctor_grant: PR #{pr}: the consumption record failed ({e}) and \
-                         `{OPERATOR}` could not be put back ({undo})"
-                    );
-                }
-            }
-            Err(StepRefusal::new(
-                REASON_UNVERIFIED,
-                format!(
-                    "PR #{pr}'s consumption record could not be posted ({e}); the grant is \
-                         unspent"
-                ),
-            ))
+    let restore_routing = routed
+        || pull
+            .markers
+            .grant_cycle
+            .as_ref()
+            .is_some_and(|c| c.routing_removed && c.blocked_at_current(Some(&head)));
+    // Record first. If the write is ambiguous, no child launches and no label
+    // is removed. A second host sees the reservation under the same PR lease.
+    let body = format!(
+        "{}\n<!-- loom:doctor-grant-dispatch sweep={sweep} -->",
+        consumed_body(grant, restore_routing)
+    );
+    let comment = forge
+        .comment(pr, &body)
+        .map_err(|e| StepRefusal::new(REASON_UNVERIFIED, format!("PR #{pr} grant receipt: {e}")))?;
+    let receipt = Receipt { comment, routed };
+    if routed {
+        if let Err(e) = forge.remove_label(pr, OPERATOR) {
+            cancel(forge, pr, grant, &receipt)?;
+            return Err(StepRefusal::new(REASON_ROUTING, e));
         }
     }
+    Ok(receipt)
+}
+
+/// Only a confirmed failure before the child exists may reopen the grant.
+/// Restore its former routing before making the durable receipt retryable.
+fn cancel(
+    forge: &mut impl ConsumeForge,
+    pr: u32,
+    grant: &Grant,
+    receipt: &Receipt,
+) -> Result<(), StepRefusal> {
+    let failed = |e| {
+        StepRefusal::new(
+            REASON_ROUTING,
+            format!("PR #{pr} could not restore grant {}: {e}", grant.id),
+        )
+    };
+    if receipt.routed {
+        forge.add_label(pr, OPERATOR).map_err(failed)?;
+    }
+    let routing = if receipt.routed { "restored" } else { "kept" };
+    let prefix = doctor_grant::CANCELLED;
+    let id = grant.id;
+    let body = format!("{prefix}grant={id} routing={routing} -->\nDoctor did not launch. The grant is available for retry.");
+    forge.patch(receipt.comment, &body).map_err(failed)
 }
 
 /// The production forge for a consumption: `gh` through the vetted write
@@ -350,16 +432,56 @@ impl ConsumeForge for GhConsume<'_> {
         )
     }
 
-    fn head_and_labels(&mut self, pr: u32) -> Option<(String, Vec<String>)> {
-        let (open, head, labels) = self.gh.pr_head(u64::from(pr))?;
-        open.then_some((head, labels))
+    fn live_pull(&mut self, pr: u32) -> Option<LivePull> {
+        use crate::cli::forge_verdict_cmd::{live_linked_labels, read_pull};
+        let doc = read_pull(self.slug, pr.into(), self.root)?;
+        if doc["state"] != "open" {
+            return None;
+        }
+        let linked = live_linked_labels(self.slug, pr.into(), Some(&doc), self.root).ok()?;
+        Some(LivePull {
+            head: doc.pointer("/head/sha")?.as_str()?.to_owned(),
+            labels: crate::verdict_gate::label_names(&doc)?,
+            body: doc["body"].as_str().unwrap_or_default().to_owned(),
+            base_ref: doc
+                .pointer("/base/ref")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            linked,
+            skips: crate::work_finder::resolve_extra_skip_labels_with_config(
+                &crate::work_finder::read_work_finder_config(self.root),
+            ),
+        })
     }
 
-    fn comment(&mut self, pr: u32, body: &str) -> Result<(), String> {
+    fn repo(&self) -> &str {
+        self.slug
+    }
+
+    fn thrash_heads(&self) -> usize {
+        crate::hyperparams::review_thrash_heads(self.root)
+    }
+
+    fn operator_application(&mut self, pr: u32) -> Option<(String, chrono::DateTime<chrono::Utc>)> {
+        let event = crate::claim_reconciliation::verdict_send_back::latest_label_event(
+            &self.gh.bin,
+            self.root,
+            pr,
+            OPERATOR,
+        )?;
+        Some((event.actor, event.at))
+    }
+
+    fn comment(&mut self, pr: u32, body: &str) -> Result<u64, String> {
         self.gh
             .post_detail(u64::from(pr), body)
-            .map(|_| ())
             .map_err(post_failure)
+    }
+
+    fn patch(&mut self, comment: u64, body: &str) -> Result<(), String> {
+        self.gh
+            .patch(comment, body)
+            .map_err(|_| format!("editing grant receipt {comment} failed"))
     }
 
     fn remove_label(&mut self, pr: u32, label: &str) -> Result<(), String> {
@@ -377,36 +499,47 @@ impl ConsumeForge for GhConsume<'_> {
     }
 }
 
-/// [`consume_with`] on the forge of `target` (the registry's `(gh, root,
-/// slug)`): what a granted Doctor step runs once it holds the PR's lease,
-/// and the one emitter of the grant's `consumed` span. `None` with no
-/// target: nothing can be verified, so nothing is spent.
-pub fn consume(
+/// Launch under the Doctor lease, emitting consumption only after a child starts.
+pub(crate) fn launch<T>(
     target: Option<&(PathBuf, PathBuf, String)>,
     pr: u32,
     grant: &Grant,
-) -> Result<bool, StepRefusal> {
+    sweep: &str,
+    spawn: impl FnOnce() -> Result<T, StepRefusal>,
+) -> Result<T, StepRefusal> {
     let Some((gh_bin, root, slug)) = target else {
-        return Err(StepRefusal::new(
-            REASON_UNVERIFIED,
-            format!("PR #{pr} has no listing target; the cycle grant is unspent"),
-        ));
+        return Err(StepRefusal::new(REASON_UNVERIFIED, format!("PR #{pr} has no listing target")));
     };
     let gh = Gh {
         bin: gh_bin.clone(),
         root: root.clone(),
         write_repo: write_target(root),
     };
-    let policy = TrustPolicy::for_root(root);
-    let routed = consume_with(&mut GhConsume { gh, slug, root }, pr, grant, &policy)?;
+    let launched = launch_with(
+        &mut GhConsume { gh, root, slug },
+        pr,
+        grant,
+        &TrustPolicy::for_root(root),
+        sweep,
+        spawn,
+    )?;
     note_consumed(slug, pr, grant);
-    log::warn!(
-        "sweep_registry: {slug}: PR #{pr} cycle grant consumed at head {}: one Doctor pass under \
-         {by}'s scope (#17447)",
-        &grant.head[..grant.head.len().min(12)],
-        by = grant.by
-    );
-    Ok(routed)
+    Ok(launched)
+}
+
+fn launch_with<T>(
+    forge: &mut impl ConsumeForge,
+    pr: u32,
+    grant: &Grant,
+    policy: &TrustPolicy,
+    sweep: &str,
+    spawn: impl FnOnce() -> Result<T, StepRefusal>,
+) -> Result<T, StepRefusal> {
+    let receipt = consume_with(forge, pr, grant, policy, sweep)?;
+    spawn().or_else(|failure| {
+        cancel(forge, pr, grant, &receipt)?;
+        Err(failure)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -441,7 +574,7 @@ pub fn due(
             let m = markers.get(&r.number)?;
             let cycle = m.grant_cycle.clone()?;
             let head = heads.get(&r.number)?;
-            let close = m.thrash_record_due.is_none() && cycle.close_due(Some(head)).is_some();
+            let close = m.thrash_record_due.is_none() && cycle.close_due(Some(head));
             let blocked = cycle.blocked_at_current(Some(head));
             let route = cycle.routing_removed
                 && blocked

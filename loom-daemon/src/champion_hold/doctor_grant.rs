@@ -15,7 +15,7 @@
 //!
 //! # The record
 //!
-//! The grant is one PR comment by an **operator** ([`TrustPolicy::is_operator`]:
+//! The grant is one PR comment by an **operator** ([`crate::comment_trust::TrustPolicy::is_operator`]:
 //! a human account with authority over the repository — never an App or bot,
 //! however trusted its markers are), whose first line is the marker and
 //! whose remainder is the scope:
@@ -65,7 +65,17 @@ pub const GRANT_MARKER: &str = "<!-- loom:doctor-cycle-grant head=";
 /// back; `kept`: there was none to take.
 pub const CONSUMED_PREFIX: &str = "<!-- loom:doctor-cycle-grant consumed ";
 
-/// The most scope a grant carries; the rest is dropped when read.
+pub(crate) fn restored_routing(body: &str) -> bool {
+    let first = body.lines().next().unwrap_or_default();
+    (parse_consumed(first).is_some() || first.starts_with(CANCELLED))
+        && first
+            .split_whitespace()
+            .any(|field| field == "routing=restored")
+}
+
+pub(crate) const CANCELLED: &str = "<!-- loom:doctor-cycle-grant cancelled ";
+
+/// Maximum scope length. An overlong grant cannot authorize a partial scope.
 pub const SCOPE_MAX_CHARS: usize = 4_000;
 
 /// An operator's grant: the head it names and the scope it allows.
@@ -86,14 +96,6 @@ pub struct Grant {
     pub at: usize,
 }
 
-/// A reviewed head that drew a blocking verdict after a consumption.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlockedHead {
-    pub head: String,
-    /// The trusted comment at which the block was completed.
-    pub at: usize,
-}
-
 /// What the thread says about a consumed grant's cycle.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Consumed {
@@ -103,6 +105,9 @@ pub struct Consumed {
     /// The head the grant named.
     #[serde(default)]
     pub head: String,
+    /// Exact head Doctor submitted to handback under this grant.
+    #[serde(default)]
+    pub result: Option<String>,
     /// The consumption record's place among the trusted comments.
     #[serde(default)]
     pub at: usize,
@@ -110,12 +115,12 @@ pub struct Consumed {
     /// close has not put it back yet (`routing=removed` on the record).
     #[serde(default)]
     pub routing_removed: bool,
-    /// Every head whose blocking verdict completed after the consumption.
+    /// Effective blocking review of the handback head (or the original
+    /// head for a no-push pass), and the newest following cap record.
     #[serde(default)]
-    pub blocked_after: Vec<BlockedHead>,
-    /// Every Doctor-cycle-cap record after the consumption, by place.
+    pub blocked_at: Option<usize>,
     #[serde(default)]
-    pub caps_after: Vec<usize>,
+    pub cap_at: Option<usize>,
     /// The consumption record's comment id and body, for the close to mark
     /// it `routing=restored`.
     #[serde(default)]
@@ -127,10 +132,10 @@ pub struct Consumed {
 /// What one read of a PR's trusted comments says about the grant.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Reading {
-    /// The latest grant, by an operator, that no consumption record follows:
+    /// The latest operator grant, when no receipt names its ID:
     /// the one that can admit a Doctor pass while its head is the PR's.
     pub standing: Option<Grant>,
-    /// The latest grant was consumed, and what its cycle looks like.
+    /// The most recently issued grant with a receipt, even if a new grant is pending.
     pub consumed: Option<Consumed>,
 }
 
@@ -143,10 +148,10 @@ pub fn parse(body: &str) -> Option<(String, String)> {
         .trim()
         .strip_prefix(GRANT_MARKER)?
         .strip_suffix(" -->")?;
-    if !(7..=40).contains(&head.len()) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !full_head(head) || rest.trim().chars().count() > SCOPE_MAX_CHARS {
         return None;
     }
-    let scope: String = rest.trim().chars().take(SCOPE_MAX_CHARS).collect();
+    let scope: String = rest.trim().to_owned();
     Some((head.to_ascii_lowercase(), scope))
 }
 
@@ -197,132 +202,146 @@ pub fn consumed_body(grant: &Grant, routing_removed: bool) -> String {
 /// below the line is kept. `None` when `body` is not a consumption record.
 #[must_use]
 pub fn restored_body(body: &str) -> Option<String> {
-    let (head, _, grant) = parse_consumed(body)?;
-    let rest = body
-        .split_once('\n')
-        .map_or(String::new(), |(_, r)| r.to_string());
-    Some(format!(
-        "{CONSUMED_PREFIX}head={head} routing=restored grant={grant} -->\n{rest}"
-    ))
+    parse_consumed(body)?;
+    Some(body.replacen(" routing=removed ", " routing=restored ", 1))
+}
+
+fn full_head(head: &str) -> bool {
+    head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn result_head(body: &str) -> Option<&str> {
+    body.lines()
+        .next()?
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("result=").filter(|head| full_head(head)))
+}
+
+/// Pin the first handback. Repeating it is idempotent across process restarts.
+pub(crate) fn handback_body(body: &str, grant: u64, head: &str) -> Option<String> {
+    let (_, _, id) = parse_consumed(body)?;
+    if id != grant || !full_head(head) {
+        return None;
+    }
+    match result_head(body) {
+        Some(previous) => previous.eq_ignore_ascii_case(head).then(|| body.to_owned()),
+        None => Some(body.replacen(" -->", &format!(" result={head} -->"), 1)),
+    }
 }
 
 /// Read the grant off a PR's **trusted** comment records (`records`, oldest
 /// first), under `policy`. Only the latest grant comment counts:
 ///
-/// - its author must be an operator ([`TrustPolicy::is_operator_json`]):
+/// - its author must be an operator ([`crate::comment_trust::TrustPolicy::is_operator_json`]):
 ///   anyone else's marker — an outsider's, or a trusted App's — is prose, and
 ///   reads as no grant at all;
-/// - a consumption record after it means the grant is spent ([`Reading::consumed`]);
+/// - a receipt naming the grant ID spends it ([`Reading::consumed`]);
 /// - otherwise it stands ([`Reading::standing`]). Whether its head is the
 ///   PR's current head is the caller's question ([`Grant::is_at`]), since the
 ///   listing, not the thread, answers it.
 #[must_use]
 pub fn read(records: &[Value], policy: &crate::comment_trust::TrustPolicy) -> Reading {
-    let Some(at) = records.iter().rposition(|r| {
-        r.get("body")
-            .and_then(Value::as_str)
-            .is_some_and(|b| parse(b).is_some())
-    }) else {
-        return Reading::default();
-    };
-    if !policy.is_operator_json(&records[at]) {
-        return Reading::default();
+    let mut latest = None;
+    let mut issued = std::collections::HashMap::new();
+    let mut spent = std::collections::HashSet::new();
+    let mut receipt = None;
+    for (at, record) in records.iter().enumerate() {
+        let Some(body) = record["body"].as_str() else {
+            continue;
+        };
+        if let Some((head, scope)) = parse(body) {
+            let Some(id) = record["id"].as_u64().filter(|id| *id > 0) else {
+                continue;
+            };
+            if policy.is_operator_json(record) {
+                issued.insert(id, at);
+                latest = Some(Grant {
+                    id,
+                    head,
+                    scope,
+                    at,
+                    by: record
+                        .pointer("/user/login")
+                        .or_else(|| record.pointer("/author/login"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                });
+            }
+        } else if let Some((head, routing_removed, id)) = parse_consumed(body) {
+            if issued.contains_key(&id)
+                && spent.insert(id)
+                && receipt
+                    .as_ref()
+                    .is_none_or(|(_, _, _, previous, _)| issued[previous] < issued[&id])
+            {
+                receipt = Some((at, head, routing_removed, id, body));
+            }
+        }
     }
-    let body = records[at]["body"].as_str().unwrap_or_default();
-    let Some((head, scope)) = parse(body) else {
-        return Reading::default();
-    };
-    let grant = Grant {
-        head,
-        scope,
-        id: records[at]["id"].as_u64().unwrap_or_default(),
-        by: records[at]
-            .pointer("/user/login")
-            .or_else(|| records[at].pointer("/author/login"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        at,
-    };
-    let consumed_at = records[at + 1..].iter().position(|r| {
-        r.get("body")
-            .and_then(Value::as_str)
-            .is_some_and(|b| b.starts_with(CONSUMED_PREFIX))
-    });
-    let Some(offset) = consumed_at else {
+    let standing = latest.filter(|g| !spent.contains(&g.id));
+    let Some((consumed_at, head, routing_removed, id, body)) = receipt else {
         return Reading {
-            standing: Some(grant),
+            standing,
             consumed: None,
         };
     };
-    let consumed_at = at + 1 + offset;
-    let (head, routing_removed, id) = records[consumed_at]["body"]
-        .as_str()
-        .and_then(parse_consumed)
-        .unwrap_or((grant.head.clone(), false, grant.id));
-    let bodies = super::review_thrash::per_head(&crate::comment_trust::records::bodies(
-        &records[consumed_at..],
-    ));
-    let blocked_after = bodies
+    let result = result_head(body).map(str::to_owned);
+    let reviewed = result.as_deref().unwrap_or(&head);
+    let after = crate::comment_trust::records::bodies(&records[consumed_at + 1..]);
+    let blocked_at = super::review_thrash::per_head(&after)
         .into_iter()
-        .filter_map(|h| {
-            h.blocked_at.filter(|b| *b > 0).map(|b| BlockedHead {
-                head: h.findings.head,
-                at: consumed_at + b,
-            })
-        })
-        .collect();
-    let caps_after = records[consumed_at + 1..]
+        .find(|h| crate::verdict_gate::same_sha(&h.findings.head, reviewed))
+        .and_then(|h| h.blocked_at)
+        .map(|i| consumed_at + 1 + i);
+    let cap_at = after
         .iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            r.get("body")
-                .and_then(Value::as_str)
-                .is_some_and(|b| b.starts_with(DOCTOR_CYCLE_CAP_MARKER))
-        })
-        .map(|(i, _)| consumed_at + 1 + i)
-        .collect();
+        .rposition(|b| b.starts_with(DOCTOR_CYCLE_CAP_MARKER))
+        .map(|i| consumed_at + 1 + i);
     Reading {
-        standing: None,
+        standing,
         consumed: Some(Consumed {
+            result,
             grant: id,
             head,
             at: consumed_at,
             routing_removed,
-            blocked_after,
-            caps_after,
+            blocked_at,
+            cap_at,
             comment: records[consumed_at]["id"].as_u64().unwrap_or_default(),
-            body: records[consumed_at]["body"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
+            body: body.to_owned(),
         }),
     }
 }
 
 impl Grant {
-    /// The grant names `head` (prefix comparison, as every verdict marker
-    /// is matched). `None` (an unknown head) never matches: fail closed.
+    /// Only the full, exact live commit can exercise a grant.
     #[must_use]
     pub fn is_at(&self, head: Option<&str>) -> bool {
-        head.is_some_and(|h| crate::verdict_gate::same_sha(h, &self.head))
+        head.is_some_and(|h| full_head(h) && h.eq_ignore_ascii_case(&self.head))
     }
 }
 
 impl Consumed {
-    /// The blocking verdict after the consumption on a head other than the
-    /// granted one — the head the pass produced — when it is the PR's
-    /// current head. A block at the granted head is the verdict the pass
-    /// answered (Doctor pushed nothing), not a produced head's.
-    #[must_use]
-    pub fn produced_block(&self, current: Option<&str>) -> Option<&BlockedHead> {
-        let current = current?;
-        if crate::verdict_gate::same_sha(current, &self.head) {
-            return None;
-        }
-        self.blocked_after
-            .iter()
-            .find(|b| crate::verdict_gate::same_sha(&b.head, current))
+    pub(crate) fn handed_back_at(&self, current: Option<&str>) -> bool {
+        self.result
+            .as_deref()
+            .zip(current)
+            .is_some_and(|(result, current)| result.eq_ignore_ascii_case(current))
+    }
+
+    /// The Doctor queue and the classifier must agree while the cap write
+    /// is pending, including a pass which produced no head.
+    pub(crate) fn stops_doctor_at(&self, current: Option<&str>) -> bool {
+        self.result.is_none()
+            || current.is_none()
+            || self.blocked_at_current(current)
+            || current.is_some_and(|head| crate::verdict_gate::same_sha(&self.head, head))
+    }
+
+    pub(crate) fn review_at(&self, current: Option<&str>) -> bool {
+        self.handed_back_at(current)
+            && current.is_some_and(|head| !crate::verdict_gate::same_sha(head, &self.head))
     }
 
     /// The cycle ended in a blocking review of the PR's current head: a
@@ -330,11 +349,9 @@ impl Consumed {
     /// or on the granted one when Doctor pushed nothing.
     #[must_use]
     pub fn blocked_at_current(&self, current: Option<&str>) -> bool {
-        current.is_some_and(|current| {
-            self.blocked_after
-                .iter()
-                .any(|b| crate::verdict_gate::same_sha(&b.head, current))
-        })
+        let reviewed = self.result.as_deref().unwrap_or(&self.head);
+        self.blocked_at.is_some()
+            && current.is_some_and(|current| crate::verdict_gate::same_sha(reviewed, current))
     }
 
     /// The cycle's close needs a cap record: the produced head drew a
@@ -342,9 +359,11 @@ impl Consumed {
     /// bound's own record closes a streak it completes; this is the record
     /// for every other close (the Doctor-cycle cap's record predates it).
     #[must_use]
-    pub fn close_due(&self, current: Option<&str>) -> Option<&BlockedHead> {
-        self.produced_block(current)
-            .filter(|b| self.caps_after.iter().all(|c| *c < b.at))
+    pub fn close_due(&self, current: Option<&str>) -> bool {
+        self.review_at(current)
+            && self
+                .blocked_at
+                .is_some_and(|b| self.cap_at.is_none_or(|c| c < b))
     }
 }
 

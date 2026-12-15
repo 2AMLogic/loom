@@ -249,49 +249,39 @@ impl SweepRegistry {
             }
         }
         lap(&mut timings.claim);
-        // #17447: a granted Doctor step spends its grant here, under the PR's
-        // lease and after every refusal that costs nothing: the live thread
-        // and head are re-read, the operator routing comes off and the one
-        // consumption record is posted. A refusal releases the lease and
-        // leaves the grant unspent, so the next tick draws it again.
-        if let Some(cycle) = request.cycle_grant.as_ref() {
-            let target = locked(registry).open_pr_listing_target();
-            let spent = blocking(|| {
-                crate::step_dispatch::doctor_grant::consume(target.as_ref(), item, cycle)
-            });
-            if let Err(refusal) = spent {
-                locked(registry).unwind_step_claim(item, role, &sweep_id, true);
+        let target = request
+            .cycle_grant
+            .as_ref()
+            .and_then(|_| locked(registry).open_pr_listing_target());
+        let mut claimed = role != StepRole::Builder;
+        let spawned = blocking(|| {
+            request.launch_claimed(
+                target.as_ref(),
+                claim.as_ref().map(|_| sweep_id.as_str()),
+                || {
+                    let mut reg = locked(registry);
+                    // A roll can pause dispatch during the preclaim or reservation.
+                    // A refusal here returns the grant before releasing the lease.
+                    reg.roll_gate
+                        .admit(&kind)
+                        .map_err(|e| StepRefusal::new("roll_paused", e))?;
+                    if role == StepRole::Builder {
+                        lap(&mut timings.launch);
+                        let result = reg.pre_claim_step(item, role, &sweep_id, launch.runtime());
+                        lap(&mut timings.claim);
+                        result?;
+                        claimed = true;
+                    }
+                    reg.spawn_prepared_step(request, &sweep_id, launch, host_gate)
+                },
+            )
+        });
+        lap(&mut timings.launch);
+        let mut prepared = match spawned {
+            Ok(p) => p,
+            Err(refusal) => {
+                locked(registry).unwind_step_claim(item, role, &sweep_id, claimed);
                 return Err(refuse(refusal));
-            }
-        }
-        let mut prepared = {
-            let mut reg = locked(registry);
-            // A roll may have paused spawns while the lock was released (B5):
-            // admit again before the child, under the same lock the spawn's
-            // `MidSpawn` is entered under.
-            if let Err(e) = reg.roll_gate.admit(&kind) {
-                reg.unwind_step_claim(item, role, &sweep_id, role != StepRole::Builder);
-                drop(reg);
-                return Err(refuse(StepRefusal::new("roll_paused", e)));
-            }
-            if role == StepRole::Builder {
-                lap(&mut timings.launch);
-                let claimed = reg.pre_claim_step(item, role, &sweep_id, launch.runtime());
-                lap(&mut timings.claim);
-                if let Err(refusal) = claimed {
-                    reg.unwind_step_claim(item, role, &sweep_id, false);
-                    drop(reg);
-                    return Err(refuse(refusal));
-                }
-            }
-            let spawned = reg.spawn_prepared_step(request, &sweep_id, launch, host_gate);
-            lap(&mut timings.launch);
-            match spawned {
-                Ok(p) => p,
-                Err(refusal) => {
-                    drop(reg);
-                    return Err(refuse(refusal));
-                }
             }
         };
         prepared.claim = claim;
