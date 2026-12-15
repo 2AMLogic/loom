@@ -60,6 +60,13 @@
 //!   for `hold_at_recorded_head` beside `loom:auto-merge-ok`, the standing
 //!   authorization and a trusted comment after the record.
 //!
+//! - **the cycle grant** (#17447, [`super::doctor_grant`]): read with the
+//!   hold markers of every blocked PR and bound to the PR's vouched head
+//!   (a grant for another head, or an unverified listing, admits nothing).
+//!   The gather emits the grant's lifecycle spans and closes a granted
+//!   cycle that ended in a blocking review: the cap record when the thrash
+//!   bound posts none, and the operator routing the consumption took off.
+//!
 //! - **the Champion ladder's head scope** (#16798, [`ladder_due`]): no
 //!   read of its own. A PR's rung, parsed from the
 //!   body the listing carries, is compared with the head the open-PR listing
@@ -1145,6 +1152,7 @@ fn pull_markers(
     full: &HashMap<u32, RestPull>,
     thrash_heads: usize,
     trust: &str,
+    policy: &crate::comment_trust::TrustPolicy,
     mut read_thread: impl FnMut(&RestIssue, &Cell<usize>) -> Option<TrustedComments>,
 ) -> (HashMap<u32, PullMarkers>, u64) {
     let mut out = HashMap::new();
@@ -1205,7 +1213,8 @@ fn pull_markers(
             continue;
         };
         let markers =
-            PullMarkers::from_trusted_bounded(&trusted, &repo.slug, row.number, thrash_heads);
+            PullMarkers::from_trusted_bounded(&trusted, &repo.slug, row.number, thrash_heads)
+                .with_cycle_grant(&trusted, policy);
         cache().insert(key, ThreadEntry::new(row, trust, markers.clone()));
         out.insert(row.number, markers);
     }
@@ -1490,7 +1499,7 @@ pub fn list(
         tick: gather_start,
     };
     let (markers, marker_reads) =
-        pull_markers(&repo, &rows, &full, thrash_heads, &trust, |row, budget| {
+        pull_markers(&repo, &rows, &full, thrash_heads, &trust, &policy, |row, budget| {
             let comments = threads.comments(row, budget).ok()?;
             Some(TrustedComments::filtered(&policy, comments))
         });
@@ -1498,7 +1507,10 @@ pub fn list(
         .iter()
         .filter(|r| r.is_pull_request)
         .map(|r| {
-            let m = markers.get(&r.number).cloned().unwrap_or_default();
+            let mut m = markers.get(&r.number).cloned().unwrap_or_default();
+            // #17447: a cycle grant admits a pass only at the head the
+            // listing vouches for; `heads` is empty when it cannot.
+            m.bind_cycle_grant(heads.get(&r.number).map(String::as_str));
             match full.get(&r.number) {
                 Some(p) => {
                     let mut pull = PullInput::from_rest(p, &slug, &policy, false, m);
@@ -1708,6 +1720,22 @@ pub fn list(
     if thrash_records > 0 {
         log::debug!(
             "work_finder: {slug}: {thrash_records} cap record(s) posted at the review thrash bound"
+        );
+    }
+    // #17447: the cycle grants the markers show — their lifecycle spans,
+    // and the close of a granted cycle that ended in a blocking review.
+    let grant_closes = super::doctor_grant::tick(
+        &slug,
+        root,
+        Path::new(&gh_bin),
+        &rows,
+        &markers,
+        &heads,
+        stale_listing,
+    );
+    if grant_closes > 0 {
+        log::debug!(
+            "work_finder: {slug}: {grant_closes} granted cycle(s) closed with a cap record"
         );
     }
     let released: HashSet<u32> = rows

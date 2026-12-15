@@ -174,6 +174,12 @@ pub struct StepSpawnRequest {
     /// not run on (those that already approved the head). Empty for every
     /// other step, which leaves the launch unchanged.
     pub exclude_runtimes: Vec<String>,
+    /// #17447: the operator's one-cycle grant a capped PR's Doctor step is
+    /// drawn under. Once the step holds the PR's lease the launch consumes
+    /// it (`step_dispatch::doctor_grant::consume`) — one pass, at the
+    /// granted head — and the session's prompt carries its scope. `None`
+    /// for every other step.
+    pub cycle_grant: Option<crate::champion_hold::doctor_grant::Grant>,
 }
 
 impl StepSpawnRequest {
@@ -192,6 +198,7 @@ impl StepSpawnRequest {
             hold_observation: None,
             inputs: None,
             exclude_runtimes: Vec::new(),
+            cycle_grant: None,
         }
     }
 
@@ -402,6 +409,39 @@ pub struct PreparedStep {
     assignment: Option<crate::fleet_dispatch::worker::Grant>,
     ci_gate: Option<Box<CiGateReading>>,
     _mid_spawn: roll_gate::MidSpawn,
+}
+
+/// #17447: a granted Doctor step's prompt: the role's own, then the grant
+/// as a flag on the invocation's first line and a block below it. The
+/// scope is the operator's own text, so it is the one thing beside the
+/// item number this launch puts in the prompt; control characters are
+/// flattened so the flag line stays the first line.
+pub(crate) fn granted_cycle_prompt(
+    base: &str,
+    grant: &crate::champion_hold::doctor_grant::Grant,
+) -> String {
+    let scope: String = if grant.scope.is_empty() {
+        "Doctor's ordinary scope for this PR's outstanding findings (the operator named no \
+         narrower scope)"
+            .to_string()
+    } else {
+        grant.scope.clone()
+    };
+    let scope = scope
+        .split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let head: String = grant.head.chars().take(12).collect();
+    format!(
+        "{base} --cycle-grant\n\nOperator cycle grant (#17447): this invocation is the one \
+         Doctor pass {by} granted at head {head}. Scope: {scope} — stay within it, then hand \
+         back as usual; the Champion hold stays in force, and the grant is spent on this pass.",
+        by = grant.by,
+        head = head,
+        scope = scope,
+    )
 }
 
 fn non_empty(value: String) -> Option<String> {
@@ -718,6 +758,7 @@ impl SweepRegistry {
                 launch.admission.admitted.as_ref(),
                 launch.selection.as_ref(),
                 resume.as_ref(),
+                request.cycle_grant.as_ref(),
             )
         };
         let spawned = if host_gate {

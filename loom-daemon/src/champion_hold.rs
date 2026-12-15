@@ -34,6 +34,7 @@
 
 pub mod calibration;
 pub mod classify;
+pub mod doctor_grant;
 pub mod ratification;
 pub mod review_thrash;
 
@@ -463,6 +464,27 @@ pub fn doctor_shape<L: AsRef<str>>(labels: &[L]) -> bool {
         .iter()
         .any(|l| l.as_ref() == "loom:changes-requested")
         && only_the_blocked_park(labels)
+}
+
+/// [`doctor_shape`] for a PR an operator's cycle grant admits (#17447,
+/// [`doctor_grant`]): the `loom:operator` the Capped-PR Recovery Pass
+/// routed it with (#11905) may stand beside the blocked hold, because the
+/// grant supersedes that routing and the consumption takes the label off
+/// before Doctor's own gate reads it. Every other park still excludes the
+/// PR, and the caller decides whether the operator label is that routing
+/// ([`capped_hold_routed`]) or an independent hold.
+#[must_use]
+pub fn doctor_shape_granted<L: AsRef<str>>(labels: &[L]) -> bool {
+    labels
+        .iter()
+        .any(|l| l.as_ref() == "loom:changes-requested")
+        && crate::work_finder::is_blocked_hold(labels)
+        && !labels.iter().any(|l| {
+            let l = l.as_ref();
+            crate::work_finder::PARK_LABELS.contains(&l)
+                && !crate::work_finder::BLOCKED_HOLD_NAMES.contains(&l)
+                && !crate::work_finder::OPERATOR_HOLD_NAMES.contains(&l)
+        })
 }
 
 /// The label shape of a Champion-held PR that Doctor handed back for review

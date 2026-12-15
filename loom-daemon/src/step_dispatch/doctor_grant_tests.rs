@@ -1,0 +1,503 @@
+//! The cycle grant's consumption, close pass and ledger (#17447).
+
+use super::*;
+use crate::champion_hold::DOCTOR_CYCLE_CAP_MARKER;
+use crate::work_finder::step_item::TrustedComments;
+
+const H1: &str = "1111111111111111111111111111111111111111";
+const H2: &str = "2222222222222222222222222222222222222222";
+
+fn policy() -> TrustPolicy {
+    TrustPolicy::new(
+        crate::forge_identity::FleetLogins::of(&crate::forge_identity::Roster::default()),
+        Some("loom-self[bot]".to_string()),
+        Vec::new(),
+    )
+}
+
+fn operator(id: u64, body: &str) -> Value {
+    serde_json::json!({
+        "id": id, "body": body,
+        "user": {"login": "rjwalters", "type": "User"}, "author_association": "OWNER"
+    })
+}
+
+fn bot(id: u64, body: &str) -> Value {
+    serde_json::json!({
+        "id": id, "body": body,
+        "user": {"login": "loom-self[bot]", "type": "Bot"}, "author_association": "NONE"
+    })
+}
+
+fn grant(id: u64, head: &str) -> Grant {
+    Grant {
+        head: head.into(),
+        scope: "the bias relay only".into(),
+        id,
+        by: "rjwalters".into(),
+        at: 1,
+    }
+}
+
+fn grant_record(id: u64, head: &str) -> Value {
+    operator(
+        id,
+        &format!("<!-- loom:doctor-cycle-grant head={head} -->\nthe bias relay only"),
+    )
+}
+
+fn verdict(head: &str) -> Value {
+    bot(90, &format!("<!-- loom:verdict-sha sha={head} verdict=changes-requested -->"))
+}
+
+/// An in-memory forge: the thread, the PR, and every write it received.
+#[derive(Default)]
+struct FakeForge {
+    thread: Vec<Value>,
+    head: Option<String>,
+    labels: Vec<String>,
+    writes: Vec<String>,
+    fail_read: bool,
+    /// A comment whose body starts with this is refused.
+    fail_comment: Option<&'static str>,
+    fail_remove: bool,
+    fail_add: bool,
+    /// `(comment id, body)` of every patch.
+    patches: Vec<(u64, String)>,
+}
+
+impl FakeForge {
+    fn capped(head: &str) -> Self {
+        Self {
+            thread: vec![
+                bot(1, "<!-- champion:merge-risk-hold -->\nheld"),
+                bot(2, "<!-- loom:doctor-cycle-cap -->\nparked"),
+                grant_record(3, head),
+            ],
+            head: Some(head.into()),
+            labels: vec![
+                "loom:changes-requested".into(),
+                "loom:blocked".into(),
+                OPERATOR.into(),
+            ],
+            ..Self::default()
+        }
+    }
+
+    fn spent(&mut self) {
+        let last = self
+            .writes
+            .iter()
+            .rev()
+            .find(|w| w.starts_with("comment:"))
+            .unwrap()
+            .clone();
+        self.thread
+            .push(bot(50, last.strip_prefix("comment:").unwrap()));
+    }
+}
+
+impl ConsumeForge for FakeForge {
+    fn trusted_comments(&mut self, pr: u32) -> Option<Vec<Value>> {
+        self.writes.push(format!("read:comments:{pr}"));
+        (!self.fail_read).then(|| self.thread.clone())
+    }
+
+    fn head_and_labels(&mut self, pr: u32) -> Option<(String, Vec<String>)> {
+        self.writes.push(format!("read:head:{pr}"));
+        self.head.clone().map(|h| (h, self.labels.clone()))
+    }
+
+    fn comment(&mut self, pr: u32, body: &str) -> Result<(), String> {
+        self.writes.push(format!("comment:{body}"));
+        if self
+            .fail_comment
+            .is_some_and(|prefix| body.starts_with(prefix))
+        {
+            return Err(format!("403 on PR #{pr}"));
+        }
+        Ok(())
+    }
+
+    fn remove_label(&mut self, pr: u32, label: &str) -> Result<(), String> {
+        self.writes.push(format!("remove:{pr}:{label}"));
+        if self.fail_remove {
+            return Err("500".into());
+        }
+        self.labels.retain(|l| l != label);
+        Ok(())
+    }
+
+    fn add_label(&mut self, pr: u32, label: &str) -> Result<(), String> {
+        self.writes.push(format!("add:{pr}:{label}"));
+        if self.fail_add {
+            return Err("500".into());
+        }
+        self.labels.push(label.to_string());
+        Ok(())
+    }
+}
+
+impl CloseForge for FakeForge {
+    fn comment(&mut self, pr: u32, body: &str) -> Result<(), String> {
+        self.writes.push(format!("close:{pr}"));
+        ConsumeForge::comment(self, pr, body)
+    }
+
+    fn add_label(&mut self, pr: u32, label: &str) -> Result<(), String> {
+        ConsumeForge::add_label(self, pr, label)
+    }
+
+    fn patch(&mut self, comment: u64, body: &str) -> Result<(), String> {
+        self.patches.push((comment, body.to_string()));
+        Ok(())
+    }
+}
+
+fn refusal(reason: &str, e: StepRefusal) -> StepRefusal {
+    assert_eq!(e.reason, reason, "{e}");
+    e
+}
+
+#[test]
+fn a_current_grant_is_consumed_once_under_the_lease_with_the_routing_off() {
+    let p = policy();
+    let mut forge = FakeForge::capped(H1);
+    let g = grant(3, H1);
+    assert_eq!(consume_with(&mut forge, 21, &g, &p), Ok(true));
+    assert_eq!(forge.writes[1..3], ["read:head:21", "remove:21:loom:operator"]);
+    let posted = &forge.writes[3];
+    assert!(
+        posted.starts_with("comment:<!-- loom:doctor-cycle-grant consumed head=1111"),
+        "{posted}"
+    );
+    assert!(posted.contains("routing=removed grant=3 -->"), "{posted}");
+    assert!(!forge.labels.contains(&OPERATOR.to_string()));
+
+    // A competing dispatch after a restart: the record is on the thread, so
+    // the grant reads as spent and nothing more is written.
+    forge.spent();
+    let writes = forge.writes.len();
+    let e = consume_with(&mut forge, 21, &g, &p).unwrap_err();
+    refusal(REASON_CONSUMED, e);
+    assert_eq!(forge.writes.len(), writes + 1, "one read, no write");
+    assert_eq!(forge.labels, vec!["loom:changes-requested", "loom:blocked"]);
+
+    // The PR without the routing label: nothing to take off, `kept`.
+    let mut plain = FakeForge::capped(H1);
+    plain.labels.pop();
+    assert_eq!(consume_with(&mut plain, 21, &g, &p), Ok(false));
+    assert!(plain.writes[2].contains("routing=kept grant=3"), "{:?}", plain.writes);
+}
+
+#[test]
+fn every_refusal_leaves_the_grant_unspent() {
+    let p = policy();
+    let g = grant(3, H1);
+
+    // A stale head: a push landed between the draw and the spawn.
+    let mut stale = FakeForge::capped(H1);
+    stale.head = Some(H2.into());
+    refusal(REASON_STALE, consume_with(&mut stale, 21, &g, &p).unwrap_err());
+    assert!(!stale
+        .writes
+        .iter()
+        .any(|w| w.starts_with("remove") || w.starts_with("comment:")));
+    assert_eq!(stale.labels.len(), 3);
+
+    // An unreadable thread, and an unreadable PR.
+    let mut unreadable = FakeForge::capped(H1);
+    unreadable.fail_read = true;
+    refusal(REASON_UNVERIFIED, consume_with(&mut unreadable, 21, &g, &p).unwrap_err());
+    let mut closed = FakeForge::capped(H1);
+    closed.head = None;
+    refusal(REASON_UNVERIFIED, consume_with(&mut closed, 21, &g, &p).unwrap_err());
+    assert_eq!(closed.writes, ["read:comments:21", "read:head:21"]);
+
+    // A newer grant stands: this step drew under a superseded one.
+    let mut superseded = FakeForge::capped(H1);
+    superseded.thread.push(grant_record(4, H1));
+    refusal(REASON_GONE, consume_with(&mut superseded, 21, &g, &p).unwrap_err());
+
+    // An operator's grant whose author lost authority reads as no grant.
+    let mut revoked = FakeForge::capped(H1);
+    revoked.thread[2]["author_association"] = serde_json::json!("NONE");
+    refusal(REASON_GONE, consume_with(&mut revoked, 21, &g, &p).unwrap_err());
+
+    // The label write failed: nothing is posted.
+    let mut stuck = FakeForge::capped(H1);
+    stuck.fail_remove = true;
+    refusal(REASON_ROUTING, consume_with(&mut stuck, 21, &g, &p).unwrap_err());
+    assert!(!stuck.writes.iter().any(|w| w.starts_with("comment:")));
+
+    // The record failed: the label goes back, so the retry finds the PR as
+    // it was and the close can still restore the routing.
+    let mut failed = FakeForge::capped(H1);
+    failed.fail_comment = Some("<!-- loom:doctor-cycle-grant consumed");
+    refusal(REASON_UNVERIFIED, consume_with(&mut failed, 21, &g, &p).unwrap_err());
+    assert_eq!(failed.writes[0], "read:comments:21");
+    assert_eq!(failed.writes[1..3], ["read:head:21", "remove:21:loom:operator"]);
+    assert!(
+        failed.writes[3].starts_with("comment:<!-- loom:doctor-cycle-grant consumed"),
+        "{:?}",
+        failed.writes
+    );
+    assert_eq!(failed.writes[4], "add:21:loom:operator");
+    assert_eq!(failed.writes.len(), 5);
+    assert_eq!(failed.labels.len(), 3);
+}
+
+fn thread_after_pass(blocked: bool, cap_record: bool) -> Vec<Value> {
+    let mut thread = vec![
+        bot(1, "<!-- champion:merge-risk-hold -->\nheld"),
+        grant_record(2, H1),
+        bot(3, "<!-- loom:doctor-cycle-grant consumed head=111111111111 routing=removed grant=2 -->\nspent"),
+    ];
+    if blocked {
+        thread.push(verdict(H2));
+    }
+    if cap_record {
+        thread.push(bot(4, "<!-- loom:doctor-cycle-cap -->\nParked"));
+    }
+    thread
+}
+
+/// The markers of `thread`, bound to the PR's head as the gather assembles
+/// them.
+fn markers(thread: Vec<Value>, head: &str) -> PullMarkers {
+    let p = policy();
+    let trusted = TrustedComments::filtered(&p, thread);
+    let mut m =
+        PullMarkers::from_trusted_bounded(&trusted, "o/r", 21, 5).with_cycle_grant(&trusted, &p);
+    m.bind_cycle_grant(Some(head));
+    m
+}
+
+fn row(pr: u32, labels: &[&str]) -> RestIssue {
+    RestIssue {
+        number: pr,
+        title: Some(format!("row {pr}")),
+        labels: labels.iter().map(ToString::to_string).collect(),
+        created_at: None,
+        updated_at: None,
+        closed_at: None,
+        state: "open".into(),
+        body: None,
+        author: Some("bot".into()),
+        author_association: None,
+        is_pull_request: true,
+        comments: Some(0),
+        open_sub_issues: None,
+        labels_at: None,
+        draft: false,
+    }
+}
+
+#[test]
+fn a_blocking_review_of_the_produced_head_closes_the_cycle_with_a_cap_record() {
+    let heads = HashMap::from([(21, H2.to_string())]);
+    let parked = row(21, &["loom:changes-requested", "loom:blocked"]);
+
+    // Blocked at H2, no cap record after the verdict: the record is owed,
+    // and the routing the consumption took off with it.
+    let m = markers(thread_after_pass(true, false), H2);
+    assert!(m.grant_cycle.as_ref().is_some_and(|c| c.routing_removed));
+    let owed = due(std::slice::from_ref(&parked), &HashMap::from([(21, m)]), &heads);
+    assert_eq!(owed.len(), 1);
+    assert!(owed[0].1.close && owed[0].1.route, "{owed:?}");
+
+    // The thrash pass is recording its own cap this tick: no second record,
+    // but the routing is still owed.
+    let mut thrash = markers(thread_after_pass(true, false), H2);
+    thrash.thrash_record_due = Some(crate::champion_hold::review_thrash::Thrash {
+        heads: Vec::new(),
+        completed_at: 3,
+    });
+    let owed = due(std::slice::from_ref(&parked), &HashMap::from([(21, thrash)]), &heads);
+    assert!(!owed[0].1.close && owed[0].1.route, "{owed:?}");
+
+    // After the record stands, only the routing is owed, until the human
+    // has the label back.
+    let m = markers(thread_after_pass(true, true), H2);
+    let owed = due(std::slice::from_ref(&parked), &HashMap::from([(21, m)]), &heads);
+    assert!(!owed[0].1.close && owed[0].1.route, "{owed:?}");
+    let routed = row(21, &["loom:changes-requested", "loom:blocked", OPERATOR]);
+    assert!(due(
+        &[routed],
+        &HashMap::from([(21, markers(thread_after_pass(true, true), H2))]),
+        &heads
+    )
+    .is_empty());
+    // A Doctor still working (its claim on) is never re-routed mid-pass.
+    let treating = row(21, &["loom:changes-requested", "loom:blocked", "loom:treating"]);
+    assert!(due(
+        &[treating],
+        &HashMap::from([(21, markers(thread_after_pass(true, true), H2))]),
+        &heads
+    )
+    .is_empty());
+    // Nor a PR on its way to Judge, nor one whose head the listing cannot vouch for.
+    let reviewing = row(21, &["loom:review-requested", "loom:blocked"]);
+    assert!(due(
+        &[reviewing],
+        &HashMap::from([(21, markers(thread_after_pass(true, true), H2))]),
+        &heads
+    )
+    .is_empty());
+    let unknown = HashMap::new();
+    assert!(due(
+        std::slice::from_ref(&parked),
+        &HashMap::from([(21, markers(thread_after_pass(true, true), H2))]),
+        &unknown
+    )
+    .is_empty());
+
+    // Approved, or nobody has reviewed the produced head yet: nothing is owed.
+    let m = markers(thread_after_pass(false, false), H2);
+    assert!(due(std::slice::from_ref(&parked), &HashMap::from([(21, m)]), &heads).is_empty());
+    // Doctor pushed nothing and the old verdict stands: no second record,
+    // but the cycle ended blocked, so the routing is owed.
+    let same = vec![
+        bot(1, "<!-- champion:merge-risk-hold -->\nheld"),
+        grant_record(2, H1),
+        bot(
+            3,
+            "<!-- loom:doctor-cycle-grant consumed head=111111111111 routing=removed grant=2 -->",
+        ),
+        verdict(H1),
+    ];
+    let owed = due(
+        &[parked],
+        &HashMap::from([(21, markers(same, H1))]),
+        &HashMap::from([(21, H1.to_string())]),
+    );
+    assert!(!owed[0].1.close && owed[0].1.route, "{owed:?}");
+}
+
+#[test]
+fn the_close_posts_the_record_then_the_routing_then_marks_the_record() {
+    let mut forge = FakeForge::default();
+    let cycle = markers(thread_after_pass(true, false), H2)
+        .grant_cycle
+        .unwrap();
+    let d = vec![(
+        21,
+        Due {
+            close: true,
+            route: true,
+            cycle: cycle.clone(),
+        },
+    )];
+    assert_eq!(apply(Some(&mut forge), &d), vec![21]);
+    assert_eq!(forge.writes[0], "close:21");
+    let cap = &forge.writes[1];
+    assert!(cap.starts_with(&format!("comment:{DOCTOR_CYCLE_CAP_MARKER}")), "{cap}");
+    assert!(cap.contains("#17447"), "{cap}");
+    assert_eq!(forge.writes[2], "add:21:loom:operator");
+    assert_eq!(forge.patches.len(), 1);
+    assert_eq!(forge.patches[0].0, cycle.comment);
+    assert!(forge.patches[0].1.starts_with(
+        "<!-- loom:doctor-cycle-grant consumed head=111111111111 routing=restored grant=2 -->"
+    ));
+    // The marked record reads as restored: the routing is no longer owed.
+    let mut thread = thread_after_pass(true, false);
+    thread[2]["body"] = serde_json::json!(forge.patches[0].1);
+    assert!(!markers(thread, H2).grant_cycle.unwrap().routing_removed);
+
+    // A failed record: no routing, no patch; the next tick retries both.
+    let mut failed = FakeForge {
+        fail_comment: Some(DOCTOR_CYCLE_CAP_MARKER),
+        ..FakeForge::default()
+    };
+    assert!(apply(Some(&mut failed), &d).is_empty());
+    assert_eq!(failed.writes.len(), 2, "the record was attempted, the label and patch were not");
+    assert!(failed.writes[1].starts_with(&format!("comment:{DOCTOR_CYCLE_CAP_MARKER}")));
+    assert!(failed.patches.is_empty());
+    // No writer: nothing is written.
+    let none = FakeForge::default();
+    assert!(apply(None::<&mut FakeForge>, &d).is_empty());
+    assert!(none.writes.is_empty());
+}
+
+#[test]
+fn a_transition_is_emitted_once_per_process_and_a_close_once_per_record() {
+    let mut m = markers(thread_after_pass(false, false), H2);
+    let g = Grant {
+        head: H2.into(),
+        scope: "x".into(),
+        id: 77,
+        by: "rjwalters".into(),
+        at: 0,
+    };
+    m.cycle_grant = Some(g.clone());
+    // Repeated ticks: the first claims, the rest do not.
+    assert!(claim("emit-once/o", 21, 77, ISSUED));
+    assert!(!claim("emit-once/o", 21, 77, ISSUED));
+    assert!(claim("emit-once/o", 21, 77, EXPIRED));
+    assert!(!claim("emit-once/o", 21, 77, EXPIRED));
+    assert!(claim("emit-once/o", 21, 77, CONSUMED));
+    assert!(!claim("emit-once/o", 21, 77, CONSUMED));
+    // Another grant on the same PR is its own lifecycle.
+    assert!(claim("emit-once/o", 21, 78, ISSUED));
+
+    let cycle = markers(thread_after_pass(true, false), H2)
+        .grant_cycle
+        .unwrap();
+    let d = |at: usize, route| Due {
+        close: true,
+        route,
+        cycle: Consumed {
+            at,
+            ..cycle.clone()
+        },
+    };
+    let mut ledger = Ledger::default();
+    assert_eq!(unposted("close-once/o", vec![(21, d(3, true))], &mut ledger).len(), 1);
+    ledger.closed.insert(("close-once/o".into(), 21), 3);
+    // Inside the read-after-write lag the same close is not posted twice;
+    // its routing still is, and a close with no routing waits for nothing.
+    let left = unposted("close-once/o", vec![(21, d(3, true))], &mut ledger);
+    assert!(!left[0].1.close && left[0].1.route);
+    assert!(unposted("close-once/o", vec![(21, d(3, false))], &mut ledger).is_empty());
+    // A later consumption on the same PR closes on its own record.
+    assert!(
+        unposted("close-once/o", vec![(21, d(9, false))], &mut ledger)[0]
+            .1
+            .close
+    );
+}
+
+#[test]
+fn a_granted_doctor_step_s_prompt_carries_the_flag_and_the_scope() {
+    use crate::sweep_registry::step_spawn::granted_cycle_prompt;
+    let g = Grant {
+        head: H1.into(),
+        scope: "Fix only the ee key's finding\non the bias relay.".into(),
+        id: 3,
+        by: "rjwalters".into(),
+        at: 0,
+    };
+    let prompt = granted_cycle_prompt("/loom:doctor 21", &g);
+    let mut lines = prompt.lines();
+    assert_eq!(lines.next(), Some("/loom:doctor 21 --cycle-grant"));
+    let rest: Vec<&str> = lines.collect();
+    assert!(rest[1].starts_with("Operator cycle grant (#17447): this invocation is the one Doctor pass rjwalters granted at head 111111111111"), "{rest:?}");
+    assert!(
+        rest[1]
+            .contains("Scope: Fix only the ee key's finding on the bias relay. — stay within it"),
+        "{rest:?}"
+    );
+    let bare = granted_cycle_prompt(
+        "/loom:doctor 21",
+        &Grant {
+            scope: String::new(),
+            ..g
+        },
+    );
+    assert!(bare.contains("named no"), "{bare}");
+    assert_eq!(
+        crate::step_role::StepRole::Doctor.prompt(21),
+        "/loom:doctor 21",
+        "an ordinary step is unchanged"
+    );
+}

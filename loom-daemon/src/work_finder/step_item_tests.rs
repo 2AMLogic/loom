@@ -1197,3 +1197,243 @@ fn ratification_keys_do_not_intercept_a_second_review_for_a_merge_risk_hold() {
     assert!(!refreshed.retry_protected);
     assert_eq!(refreshed.hold_head.as_deref(), Some(HEAD));
 }
+
+// ---- #17447: the operator's one-cycle Doctor grant -------------------------
+
+mod cycle_grant {
+    use super::*;
+    use crate::champion_hold::doctor_grant::{Grant, CONSUMED_PREFIX};
+    use crate::champion_hold::CAPPED_HOLD_RECOMMENDATION_MARKER;
+    use crate::comment_trust::TrustPolicy;
+    use serde_json::{json, Value};
+
+    const H1: &str = "1111111111111111111111111111111111111111";
+    const H2: &str = "2222222222222222222222222222222222222222";
+    const OPERATOR: &str = "loom:operator";
+
+    fn policy() -> TrustPolicy {
+        TrustPolicy::new(
+            crate::forge_identity::FleetLogins::of(&crate::forge_identity::Roster::default()),
+            Some("loom-self[bot]".to_string()),
+            Vec::new(),
+        )
+    }
+
+    fn comment(id: u64, body: String, login: &str, kind: &str, assoc: &str) -> Value {
+        json!({"id": id, "body": body, "user": {"login": login, "type": kind},
+               "author_association": assoc})
+    }
+
+    fn operator(id: u64, body: String) -> Value {
+        comment(id, body, "rjwalters", "User", "OWNER")
+    }
+
+    fn bot(id: u64, body: String) -> Value {
+        comment(id, body, "loom-fleet-dispatch[bot]", "Bot", "NONE")
+    }
+
+    fn grant(head: &str, scope: &str) -> String {
+        format!("<!-- loom:doctor-cycle-grant head={head} -->\n{scope}")
+    }
+
+    fn key(verdict: &str, head: usize) -> String {
+        format!(
+            "<!-- RATIFY-KEY: ee verdict={verdict} block=o/r#21 sha={head:040x} \
+             reviewer=ratification-ee date=2026-12-06T00:00:00Z -->"
+        )
+    }
+
+    /// The Doctor-cycle cap: a hold notice, then the cap record.
+    fn cycle_cap_thread() -> Vec<Value> {
+        vec![
+            bot(1, format!("{MERGE_RISK_HOLD_MARKER}\nheld")),
+            bot(2, format!("{DOCTOR_CYCLE_CAP_MARKER}\nPR parked")),
+        ]
+    }
+
+    /// The thrash bound: five reviewed heads, each blocked by the ee key.
+    fn thrash_thread() -> Vec<Value> {
+        let mut thread = vec![bot(1, format!("{MERGE_RISK_HOLD_MARKER}\nheld"))];
+        for head in 0..5 {
+            thread.push(bot(2 + head as u64, key("request-changes", head)));
+        }
+        thread
+    }
+
+    fn markers(thread: &[Value]) -> PullMarkers {
+        let policy = policy();
+        let trusted = TrustedComments::filtered(&policy, thread.to_vec());
+        PullMarkers::from_trusted_bounded(&trusted, "o/r", 21, 5)
+            .with_cycle_grant(&trusted, &policy)
+    }
+
+    fn item(ls: &[&str], markers: PullMarkers, body: Option<&str>) -> Item {
+        classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 21,
+                labels: labels(ls),
+                body: body.map(str::to_string),
+                markers,
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        })
+        .remove(0)
+    }
+
+    fn capped(thread: &[Value]) -> PullMarkers {
+        let m = markers(thread);
+        assert!(m.champion_hold && m.doctor_cycle_capped && m.cycle_grant.is_none());
+        m
+    }
+
+    #[test]
+    fn for_each_cap_a_current_operator_grant_admits_one_doctor_step() {
+        let shape = [CHANGES_REQUESTED, "loom:blocked"];
+        for (name, thread) in [
+            ("cycle cap", cycle_cap_thread()),
+            ("thrash", thrash_thread()),
+        ] {
+            let mut granted = thread.clone();
+            granted.push(operator(30, grant(H1, "the bias relay only")));
+            let m = markers(&granted);
+            let want = Grant {
+                head: H1.into(),
+                scope: "the bias relay only".into(),
+                id: 30,
+                by: "rjwalters".into(),
+                at: thread.len(),
+            };
+            assert_eq!(m.cycle_grant, Some(want.clone()), "{name}: the grant stands");
+            let mut bound = m.clone();
+            bound.bind_cycle_grant(Some(H1));
+            let it = item(&shape, bound, None);
+            assert_eq!(it.verdict, Verdict::Step(Step::Doctor), "{name}: Doctor under the grant");
+            assert_eq!(it.cycle_grant, Some(want), "{name}: the step carries the grant");
+            assert_eq!(it.state, ItemState::Held);
+
+            // Without the grant, and with a stale one, the cap holds.
+            assert_eq!(
+                item(&shape, capped(&thread), None).verdict,
+                Verdict::Pass(PassReason::Blocked)
+            );
+            for head in [Some(H2), None] {
+                let mut stale = m.clone();
+                stale.bind_cycle_grant(head);
+                assert!(stale.cycle_grant.is_none(), "{name}: {head:?} is not the granted head");
+                let it = item(&shape, stale, None);
+                assert_eq!(it.verdict, Verdict::Pass(PassReason::Blocked), "{name}: {head:?}");
+                assert!(it.cycle_grant.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn an_outsider_s_a_bot_s_and_a_spent_grant_admit_nothing() {
+        let shape = [CHANGES_REQUESTED, "loom:blocked"];
+        let thread = cycle_cap_thread();
+        for who in [
+            comment(30, grant(H1, "x"), "drive-by", "User", "NONE"),
+            bot(30, grant(H1, "x")),
+            comment(30, grant(H1, "x"), "loom-self", "User", "NONE"),
+        ] {
+            let mut records = thread.clone();
+            records.push(who.clone());
+            assert!(markers(&records).cycle_grant.is_none(), "{who}");
+            assert_eq!(
+                item(&shape, markers(&records), None).verdict,
+                Verdict::Pass(PassReason::Blocked)
+            );
+        }
+        // Spent: a consumption record follows the grant, whether or not the
+        // pass produced a head.
+        let mut spent = thread.clone();
+        spent.push(operator(30, grant(H1, "x")));
+        spent.push(bot(31, format!("{CONSUMED_PREFIX}head={H1} routing=kept grant=30 -->\nspent")));
+        let m = markers(&spent);
+        assert!(m.cycle_grant.is_none() && m.grant_cycle.is_some());
+        let it = item(&shape, m, None);
+        assert_eq!(it.verdict, Verdict::Pass(PassReason::Blocked));
+        assert!(it.cycle_grant.is_none());
+    }
+
+    #[test]
+    fn the_grant_supersedes_the_recovery_pass_s_routing_and_no_other_hold() {
+        let shape = [CHANGES_REQUESTED, "loom:blocked", OPERATOR];
+        let mut thread = cycle_cap_thread();
+        thread.push(bot(3, CAPPED_HOLD_RECOMMENDATION_MARKER.to_string()));
+        assert_eq!(
+            item(&shape, capped(&thread), None).verdict,
+            Verdict::Pass(PassReason::Operator)
+        );
+
+        thread.push(operator(30, grant(H1, "")));
+        let m = markers(&thread);
+        assert!(m.capped_routed && m.cycle_grant.is_some());
+        assert_eq!(
+            item(&shape, m.clone(), None).verdict,
+            Verdict::Step(Step::Doctor),
+            "the routing is the cap's own, and the grant supersedes it"
+        );
+        // An operator label with no recommendation on record is an
+        // independent hold: the grant does not open it.
+        let mut independent = cycle_cap_thread();
+        independent.push(operator(30, grant(H1, "")));
+        assert_eq!(
+            item(&shape, markers(&independent), None).verdict,
+            Verdict::Pass(PassReason::Operator)
+        );
+        // Nor a frozen PR, nor a park record newer than the hold.
+        let rec = |by: &str, at: &str, reason: &str| {
+            crate::park_record::render_park(&[], Some(by), Some(at), Some(reason))
+        };
+        let champion = rec(
+            crate::champion_hold::HOLD_BY,
+            "2026-11-30T22:59:34Z",
+            "champion merge-risk hold",
+        );
+        let human = rec("human", "2026-12-05T04:27:21Z", "parked until after the tapeout");
+        let superseded = format!("A change.\n\n{champion}\n\n{human}\n");
+        assert_eq!(
+            item(&[CHANGES_REQUESTED, "loom:blocked", "loom:frozen"], m.clone(), None).verdict,
+            Verdict::Pass(PassReason::Frozen)
+        );
+        let it = item(&[CHANGES_REQUESTED, "loom:blocked"], m, Some(&superseded));
+        assert_eq!(it.verdict, Verdict::Pass(PassReason::Blocked));
+        assert!(it.cycle_grant.is_none());
+    }
+
+    #[test]
+    fn an_uncapped_pr_s_ordinary_doctor_step_carries_no_grant() {
+        let thread = vec![
+            bot(1, format!("{MERGE_RISK_HOLD_MARKER}\nheld")),
+            operator(2, grant(H1, "x")),
+        ];
+        let m = markers(&thread);
+        assert!(m.cycle_grant.is_some() && !m.doctor_cycle_capped);
+        let it = item(&[CHANGES_REQUESTED, "loom:blocked"], m, None);
+        assert_eq!(it.verdict, Verdict::Step(Step::Doctor));
+        assert!(it.cycle_grant.is_none(), "the cap did not refuse it; nothing is consumed");
+        // A capped PR staged for Judge is Judge's as before.
+        let it = item(&[REVIEW_REQUESTED, "loom:blocked"], markers(&cycle_cap_thread()), None);
+        assert_eq!(it.verdict, Verdict::Step(Step::Judge));
+        assert!(it.cycle_grant.is_none());
+    }
+
+    #[test]
+    fn a_grant_that_is_not_in_doctor_shape_is_ignored() {
+        let mut thread = cycle_cap_thread();
+        thread.push(operator(30, grant(H1, "x")));
+        let m = markers(&thread);
+        assert!(m.cycle_grant.is_some());
+        for shape in [
+            vec!["loom:pr", "loom:blocked"],
+            vec![CHANGES_REQUESTED, "loom:blocked", "loom:sequenced"],
+            vec![CHANGES_REQUESTED, "loom:blocked", "loom:frozen"],
+        ] {
+            let it = item(&shape, m.clone(), None);
+            assert_ne!(it.verdict, Verdict::Step(Step::Doctor), "{shape:?}");
+            assert!(it.cycle_grant.is_none(), "{shape:?}");
+        }
+    }
+}

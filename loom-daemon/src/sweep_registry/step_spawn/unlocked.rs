@@ -16,7 +16,10 @@
 //!    Judge step's CI-pending check ([`ci_pending_at_spawn`], #15972);
 //! 3. **locked**: the sweep id, the item's lock, and the pre-claim
 //!    command;
-//! 4. **unlocked**: the pre-claim (non-Builder roles);
+//! 4. **unlocked**: the pre-claim (non-Builder roles), then a granted Doctor
+//!    step's consumption of its cycle grant (#17447,
+//!    `step_dispatch::doctor_grant::consume`): the one forge write that
+//!    makes the grant single-use, made only once this step holds the lease;
 //! 5. **locked**: the roll gate again (a roll may have paused spawns while the
 //!    lock was released), a Builder's claim flip and lease comment (the same
 //!    phase a sweep takes it in), the stagger and the spawn;
@@ -246,6 +249,21 @@ impl SweepRegistry {
             }
         }
         lap(&mut timings.claim);
+        // #17447: a granted Doctor step spends its grant here, under the PR's
+        // lease and after every refusal that costs nothing: the live thread
+        // and head are re-read, the operator routing comes off and the one
+        // consumption record is posted. A refusal releases the lease and
+        // leaves the grant unspent, so the next tick draws it again.
+        if let Some(cycle) = request.cycle_grant.as_ref() {
+            let target = locked(registry).open_pr_listing_target();
+            let spent = blocking(|| {
+                crate::step_dispatch::doctor_grant::consume(target.as_ref(), item, cycle)
+            });
+            if let Err(refusal) = spent {
+                locked(registry).unwind_step_claim(item, role, &sweep_id, true);
+                return Err(refuse(refusal));
+            }
+        }
         let mut prepared = {
             let mut reg = locked(registry);
             // A roll may have paused spawns while the lock was released (B5):
@@ -341,6 +359,45 @@ mod tests {
         for id in ids {
             let _ = reg.cancel(&id, Duration::from_millis(50));
         }
+    }
+
+    /// #17447: a granted Doctor step spends its grant through the forge, once
+    /// it holds the PR's lease. A registry with no listing target can verify
+    /// nothing, so the step is refused before any launch and the grant is
+    /// unspent: the same request is refused the same way again, and no
+    /// child ever carried `--cycle-grant`.
+    #[test]
+    #[serial]
+    fn a_granted_doctor_step_without_a_listing_target_is_refused_before_the_launch() {
+        let dir = tempdir().unwrap();
+        let (reg, record) = fixture_registry(dir.path());
+        let registry = Arc::new(Mutex::new(reg));
+        let mut request = StepSpawnRequest::new(9_400, StepRole::Doctor);
+        request.cycle_grant = Some(crate::champion_hold::doctor_grant::Grant {
+            head: "1".repeat(40),
+            scope: "the bias relay only".into(),
+            id: 7,
+            by: "rjwalters".into(),
+            at: 2,
+        });
+        for _ in 0..2 {
+            let refused = SweepRegistry::spawn_step_unlocked(&registry, &request)
+                .unwrap_err()
+                .downcast::<StepRefusal>()
+                .unwrap();
+            assert_eq!(refused.reason, "grant_unverified", "{refused}");
+        }
+        assert!(
+            !registry
+                .lock()
+                .unwrap()
+                .entries
+                .values()
+                .any(|e| matches!(e.kind, SweepKind::Step { item: 9_400, .. })),
+            "nothing launched"
+        );
+        let log = std::fs::read_to_string(&record).unwrap_or_default();
+        assert!(!log.contains("--cycle-grant"), "{log}");
     }
 
     /// #12298: concurrent spawns in two repos' registries launch through the

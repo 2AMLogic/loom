@@ -4938,7 +4938,7 @@ if [ "$("$GH_READ" pr view "$PR_NUMBER" --json comments --jq "[.comments[].body]
   ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$REC
 **Champion: Held PR at the Doctor-cycle cap**
 
-<WHY_DOCTOR_CANNOT_FINISH_IT> A human should review it, close it, or remove both \`loom:blocked\` and \`loom:operator\` to release the hold. Removing only \`loom:operator\` clears the inbox item and releases nothing.
+<WHY_DOCTOR_CANNOT_FINISH_IT> A human should review it, close it, remove both \`loom:blocked\` and \`loom:operator\` to release the hold, or grant **one scoped Doctor cycle**: comment \`<!-- loom:doctor-cycle-grant head=<sha> -->\` (the PR's current head) followed by the scope, and the daemon admits exactly one Doctor pass at that head (\`label-state-machine.md\` → "The operator's one-cycle Doctor grant"). Removing only \`loom:operator\` clears the inbox item and releases nothing.
 
 ---
 *Automated by Champion role*"
@@ -4946,6 +4946,15 @@ fi
 ```
 
 **The query skips any PR with an operator hold**: it is already routed to a human. Process the rest oldest first.
+
+**The one-cycle grant is a human's to give** (#17447). On a held capped PR the
+recommendation above names it beside release and closure: an operator comments
+`<!-- loom:doctor-cycle-grant head=<sha> -->` followed by the scope, and the
+daemon's step engine admits exactly one scoped Doctor pass at that head,
+consuming the grant before Doctor launches. Champion never writes that marker
+(an automation identity's grant is not one), never removes the `loom:operator`
+a grant supersedes (the consumption does), and needs no step of its own when a
+grant stands: the PR is Champion's again only once the pass is over.
 
 Two more entry guards, checked against the thread in Step 2 before any decision is made:
 
