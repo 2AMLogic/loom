@@ -3928,6 +3928,7 @@ strip_claude_md_version_header "CLAUDE.md" "#6612 -> #8147"
 #   placeholder and its link targets are already relative to `.loom/`, so
 #   there is nothing to substitute here and the created file does not depend
 #   on the install date, the repo or this host.
+RESYNC_GUIDE_CREATED=0
 create_loom_agents_md_if_missing() {
     local rel=".loom/AGENTS.md"
     local target="$WRITE_ROOT/$rel"
@@ -3950,8 +3951,8 @@ create_loom_agents_md_if_missing() {
 
     mkdir -p "$(dirname "$target")"
     local tmp="${target}.tmp.$$"
-    if cat "$tmpl" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
-        mv "$tmp" "$target"
+    if cat "$tmpl" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]] && mv "$tmp" "$target"; then
+        RESYNC_GUIDE_CREATED=1
         printf '%b\n' "  ${GREEN}created${NC}   $rel (was absent; copied from defaults/.loom/AGENTS.md, #13576)"
         N_UPDATED=$((N_UPDATED + 1))
     else
@@ -5125,12 +5126,16 @@ collect_resync_dirt() {
                     RESYNC_FOREIGN_DIRT=1
                 fi
                 ;;
-            # `.loom/AGENTS.md` (#17435): create_loom_agents_md_if_missing()
-            # backfills the guide into an install that never had one, copied
-            # byte for byte from defaults/.loom/AGENTS.md (#13576), and the
-            # daemon resync re-renders a present copy -- the same Loom-owned
-            # posture as `.loom/CLAUDE.md`, and classified the same way.
-            .claude/README.md|.github/CONFIGURATION.md|.loom/README.md|.github/labels.yml|.loom/install-metadata.json|.loom/CLAUDE.md|.loom/AGENTS.md|.gitattributes|.gitignore|.loom/pricing.json)
+            .loom/AGENTS.md)
+                if [[ "$RESYNC_GUIDE_CREATED" -eq 1 && "${line:0:2}" == '??' \
+                    && -f "$WRITE_ROOT/$path" && ! -L "$WRITE_ROOT/$path" && ! -x "$WRITE_ROOT/$path" ]] \
+                    && cmp -s "$DEFAULTS_DIR/$path" "$WRITE_ROOT/$path"; then
+                    RESYNC_DIRT_PATHS+=("$path")
+                else
+                    RESYNC_FOREIGN_DIRT=1
+                fi
+                ;;
+            .claude/README.md|.github/CONFIGURATION.md|.loom/README.md|.github/labels.yml|.loom/install-metadata.json|.loom/CLAUDE.md|.gitattributes|.gitignore|.loom/pricing.json)
                 RESYNC_DIRT_PATHS+=("$path")
                 ;;
             *)

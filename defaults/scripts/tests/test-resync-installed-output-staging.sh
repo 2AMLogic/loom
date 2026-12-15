@@ -814,9 +814,7 @@ echo "Test group 13: a .loom/AGENTS.md the run backfilled reaches the recipe; a 
 # classifier: the recipe left out a file the run had just written, and the
 # run reported it as outside the resync-managed surfaces. The guide is
 # Loom-owned and byte-identical to the source template, so the recipe stages
-# its exact path. A copy the repo already tracks is never touched, so it is
-# never dirt; a file of the consumer's own beside it, or at its path, is
-# still foreign.
+# its exact path. A copy the repo already tracks may have local edits.
 mkdir -p "$AGY_SRC/defaults/.loom"
 printf '# Loom guide\nSynthetic template.\n' > "$AGY_SRC/defaults/.loom/AGENTS.md"
 GUIDE=.loom/AGENTS.md
@@ -978,6 +976,26 @@ if [[ $AGY_RC -eq 0 && -f "$AGY/$GUIDE" && "$AGY_OUT" != *"tree is dirty with on
     pass "(#17435) 13d: a neighbour's untracked file withholds the landing hint"
 else
     fail "(#17435) 13d: the hint was offered beside a neighbour's dirt (rc=$AGY_RC, out=$AGY_OUT)"
+fi
+
+echo "--- 13e: a direct resync preserves a dirty tracked guide and withholds the landing hint"
+amd_consumer amd-direct-edited
+cp -R "$AGY_SRC/defaults" "$AGY/defaults"
+cp "$AGY_SRC/package.json" "$AGY/package.json"
+printf 'committed guide\n' > "$AGY/$GUIDE"
+agy_commit
+# Even an operator edit that happens to match the template is not a backfill.
+cp "$AGY_SRC/defaults/$GUIDE" "$AGY/$GUIDE"
+AGY_OUT="$(cd "$AGY" && LOOM_RESYNC_SKIP_USER_SCOPE=1 bash "$SCRIPT" 2>&1)"
+AGY_RC=$?
+if [[ $AGY_RC -eq 0 && "$AGY_OUT" != *"tree is dirty with only resync output"* \
+    && "$AGY_OUT" != *"./.loom/scripts/land-resync-commit.sh"* ]] \
+    && cmp -s "$AGY/$GUIDE" "$AGY_SRC/defaults/$GUIDE" \
+    && [[ "$(git -C "$AGY" status --porcelain -- "$GUIDE")" == " M $GUIDE" ]] \
+    && git -C "$AGY" diff --cached --quiet; then
+    pass "a dirty tracked guide stays unstaged and suppresses the direct-run landing hint"
+else
+    fail "direct run misclassified an existing guide edit (rc=$AGY_RC, out=$AGY_OUT)"
 fi
 
 # --- summary -----------------------------------------------------------------

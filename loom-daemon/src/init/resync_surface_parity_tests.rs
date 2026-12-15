@@ -120,9 +120,6 @@ const SHELL_ONLY_WRITES: &[(&str, Staging)] = &[
 ];
 
 /// Daemon inventory entries that the shell staging classifiers exclude.
-/// `.loom/AGENTS.md` is not here: the shell backfills it byte for byte from
-/// the template (#13576) and the daemon re-renders a present copy, so both
-/// classifiers stage it (#17435), like `.loom/CLAUDE.md`.
 const DAEMON_ROOTS_NOT_STAGED: &[(&str, &str)] = &[
     (
         ".claude/settings.json",
