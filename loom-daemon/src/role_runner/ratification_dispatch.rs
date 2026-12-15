@@ -770,7 +770,7 @@ const NO_2XX_STATUS_BLOCK: &str = "exit 0 with no 2xx HTTP status block";
 /// non-2xx answer, or an exit 0 with no `2xx` status block to split, is an
 /// `Err`.
 fn read_gh(op: &'static str, root: &Path, args: &[&str]) -> Result<String, String> {
-    let out = run_gh(op, root, args);
+    let out = send_gh(op, root, args);
     match &out {
         crate::cmd_out::CmdOutcome::Ran(o) if o.status.success() => {
             let raw = String::from_utf8_lossy(&o.stdout);
@@ -791,7 +791,7 @@ fn read_gh(op: &'static str, root: &Path, args: &[&str]) -> Result<String, Strin
 
 /// The raw outcome of one `gh api --include` read through the lane's reader
 /// path, as [`read_gh`] and [`read_gh_status`] both send it.
-fn run_gh(op: &'static str, root: &Path, args: &[&str]) -> crate::cmd_out::CmdOutcome {
+fn send_gh(op: &'static str, root: &Path, args: &[&str]) -> crate::cmd_out::CmdOutcome {
     let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
     crate::claim_reconciliation::gh_call::read(op, &gh, root)
         .read_class(ReadClass::Hygiene)
@@ -807,7 +807,7 @@ fn run_gh(op: &'static str, root: &Path, args: &[&str]) -> crate::cmd_out::CmdOu
 /// produced no status block to split: a shed, a spawn failure, a truncated
 /// answer, a non-zero exit with none.
 fn read_gh_status(op: &'static str, root: &Path, args: &[&str]) -> Result<(u16, String), String> {
-    let out = run_gh(op, root, args);
+    let out = send_gh(op, root, args);
     let crate::cmd_out::CmdOutcome::Ran(o) = &out else {
         return Err(gh_failure_detail(&out));
     };
