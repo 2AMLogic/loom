@@ -18,8 +18,8 @@
 //! Each session's prompt is built only from (a) that key's pinned instructions,
 //! (b) the PR reference, (c) Loom's own note on where the session runs and how
 //! to read the PR's tree without moving the workspace's primary checkout
-//! ([`tree_access_guidance`], #16371), (d) for a stale or unverified target
-//! rubric, Loom's note on which rubric is the grading input
+//! ([`tree_access_guidance`], #16371), (d) Loom's note naming the pinned
+//! central rubric and any mismatch or lookup failure
 //! ([`RubricCheck::note`], #17448), (e) for a public target repo's market
 //! session, the public-sources line, and (f) last, Loom's own output contract
 //! for that key
@@ -40,14 +40,11 @@
 //! head under review with the blob of the pinned central rubric: the file the
 //! instructions declare ([`declared_rubric`]), or when they declare none, the
 //! `rubric.md` beside them, both at the instruction pin's commit
-//! ([`central_rubric_pin`]). A differing blob is logged and named in the
-//! prompt with both sources, and the session is told the pinned central rubric
-//! is the only grading input. A matching rubric, or no rubric at the path (no
-//! tree there, or a pointer-only one), is the normal path, prompt unchanged. A
-//! read that fails is neither: it is logged and noted as unverified, never
-//! taken for absence, and never withholds the session — the check is a
-//! diagnostic, not a gate, so a repo with a retired tree is still reviewed
-//! while the cleanup (2AMLogic/2am#9747) is pending.
+//! ([`central_rubric_pin`]). Every prompt names the central source at its
+//! pinned commit as the sole grading input. A differing blob or failed
+//! lookup adds a warning to the log and details to the prompt. A matching
+//! rubric or a verified missing path needs no warning. The session runs in
+//! each case while cleanup (2AMLogic/2am#9747) is pending.
 //!
 //! # Echoed prompt
 //!
@@ -84,6 +81,7 @@
 use super::ratification_lane::{Key, Pin};
 use super::{RoleInvocationRunner, RoleTickOutcome};
 use crate::forge_identity::ReadClass;
+use pulldown_cmark::{Event, Parser, Tag};
 use std::path::Path;
 
 /// Appended to the market prompt when the target repo is public.
@@ -252,9 +250,8 @@ pub struct RubricCheck {
 }
 
 impl RubricCheck {
-    /// The daemon log's line for a key the session must be told about
-    /// (`None` on the normal path): a stale target rubric, or a comparison
-    /// that could not be made, naming both sources.
+    /// The daemon warning for a stale target rubric or an unverified
+    /// comparison, naming both sources.
     #[must_use]
     pub fn warning(&self) -> Option<String> {
         match &self.found {
@@ -277,41 +274,32 @@ impl RubricCheck {
         }
     }
 
-    /// Loom's note for the session's prompt (#17448): `None` on the normal
-    /// path ([`RubricFound::Absent`], [`RubricFound::Match`]); for a stale
-    /// target rubric, the target path and blob and the pinned central source
-    /// and blob; for a comparison that could not be made, the same sources
-    /// and why. Both end on the rule that the pinned central rubric is the
-    /// only grading input. Like [`tree_access_guidance`], the note carries
-    /// no review heading, verdict label or verdict token of either key, and
-    /// says nothing about the verdict.
+    /// The pinned central rubric and the rule for using it in every session.
+    /// A comparison that found a mismatch or failed adds diagnostic detail.
     #[must_use]
-    pub fn note(&self) -> Option<String> {
-        let head = "from Loom; where the instruction file differs, this wins";
-        let rule = "Grade against the pinned central rubric only, read from that source at that \
-                    commit. Do not read, cite or apply any rubric file in the PR's tree or in \
-                    this checkout.";
-        let central = format!(
-            "`{}:{}` at commit `{}`",
-            self.central.repo, self.central.path, self.central.commit
-        );
-        match &self.found {
-            RubricFound::Absent | RubricFound::Match => None,
+    pub fn note(&self) -> String {
+        let detail = match &self.found {
+            RubricFound::Absent | RubricFound::Match => String::new(),
             RubricFound::Mismatch {
                 target_blob,
                 central_blob,
-            } => Some(format!(
-                "Stale rubric in the PR's tree ({head}). The PR's tree carries `{}` at `{}` as \
-                 blob `{target_blob}`, which is not the rubric: it differs from the pinned central \
-                 rubric {central} (blob `{central_blob}`). {rule}",
+            } => format!(
+                " Stale rubric in the PR's tree: `{}` at `{}` has blob `{target_blob}`. \
+                 The central rubric has blob `{central_blob}`.",
                 self.target.path, self.target.commit
-            )),
-            RubricFound::Failed(reason) => Some(format!(
-                "Rubric not verified ({head}). Loom could not confirm what the PR's tree carries \
-                 at `{}` at `{}`: {reason}. The pinned central rubric is {central}. {rule}",
+            ),
+            RubricFound::Failed(reason) => format!(
+                " Rubric not verified. Loom could not confirm what the PR's tree carries \
+                 at `{}` at `{}`: {reason}.",
                 self.target.path, self.target.commit
-            )),
-        }
+            ),
+        };
+        format!(
+            "Rubric source from Loom. The pinned central rubric is `{}:{}` at commit `{}`. \
+             Grade against the pinned central rubric only, read from that source at that commit. \
+             Do not read, cite or apply any rubric file in the PR's tree or in this checkout.{detail}",
+            self.central.repo, self.central.path, self.central.commit
+        )
     }
 }
 
@@ -328,21 +316,20 @@ pub fn target_rubric_path(key: Key) -> String {
 }
 
 /// The rubric file `instructions` declare (#17448), as a path relative to
-/// the instruction file's own directory: the target of the first Markdown
-/// link whose file name is `rubric.md` that points into the same tree — no
-/// scheme, not a bare `#fragment`. `None` when no such link is declared.
+/// the instruction file's own directory. Use the first relative Markdown
+/// link whose file name is `rubric.md`.
 #[must_use]
 pub fn declared_rubric(instructions: &str) -> Option<String> {
-    instructions.match_indices("](").find_map(|(at, _)| {
-        let rest = &instructions[at + 2..];
-        let end = rest.find(')')?;
-        // `<target>` or `<target> "title"`; a `#fragment` is dropped.
-        let target = rest[..end].split_whitespace().next().unwrap_or("");
-        let path = target.split('#').next().unwrap_or("");
-        if path.is_empty() || path.contains("://") || path.starts_with("mailto:") {
+    Parser::new(instructions).find_map(|event| {
+        let Event::Start(Tag::Link { dest_url, .. }) = event else {
             return None;
-        }
-        (std::path::Path::new(path).file_name()?.to_str()? == "rubric.md").then(|| path.to_string())
+        };
+        let path = dest_url.split(['?', '#']).next()?;
+        let first_segment = path.split('/').next()?;
+        (!first_segment.is_empty()
+            && !first_segment.contains(':')
+            && path.rsplit('/').next() == Some("rubric.md"))
+        .then(|| path.to_string())
     })
 }
 
@@ -420,27 +407,23 @@ pub fn check_rubric(
 }
 
 /// One key session's prompt: the pinned instructions, the PR reference, Loom's
-/// note on where the session runs ([`tree_access_guidance`]), Loom's note on
-/// the rubric when the target tree's is stale or unverified
+/// checkout guidance ([`tree_access_guidance`]), the pinned central rubric
 /// ([`RubricCheck::note`]), the public-sources line when `public_only`, and
-/// **last** Loom's own output contract for `key` ([`lane_contract`]), so it is
-/// the final thing read.
+/// **last** Loom's output contract for `key` ([`lane_contract`]).
 #[must_use]
 pub fn build_prompt(
     key: Key,
     instructions: &str,
     pr_ref: &str,
     public_only: bool,
-    rubric_note: Option<&str>,
+    rubric_note: &str,
 ) -> String {
     let mut p = format!("{}\n\nPR: {pr_ref}\n", instructions.trim_end());
     p.push('\n');
     p.push_str(&tree_access_guidance());
-    if let Some(note) = rubric_note {
-        p.push('\n');
-        p.push_str(note);
-        p.push('\n');
-    }
+    p.push('\n');
+    p.push_str(rubric_note);
+    p.push('\n');
     if public_only {
         p.push('\n');
         p.push_str(PUBLIC_SOURCES_ONLY);
@@ -537,9 +520,9 @@ pub fn strip_prompt_echo(output: &str, prompt: &str) -> String {
 /// instruction repo's, decides the market constraint) and `head_sha` the
 /// exact head under review, the commit its rubric is read at (#17448);
 /// `pr_ref` is the only text the two prompts share. Before a session is
-/// launched, its key's rubric is compared ([`check_rubric`]): a stale target
-/// rubric or a comparison that could not be made is logged and noted in the
-/// prompt, and nothing is withheld. All selected sessions run before the
+/// launched, its key's rubric is compared ([`check_rubric`]). The prompt
+/// names the central pin and describes any mismatch or lookup failure,
+/// which is also logged. All selected sessions run before the
 /// caller posts any marker, so one key's result is never context for the
 /// other.
 pub fn dispatch(
@@ -564,8 +547,7 @@ pub fn dispatch(
                 // read only when a market session actually runs (#14797).
                 let public_only =
                     key == Key::Market && src.repo_is_private(target_repo) != Some(true);
-                let prompt =
-                    build_prompt(key, &text, pr_ref, public_only, rubric.note().as_deref());
+                let prompt = build_prompt(key, &text, pr_ref, public_only, &rubric.note());
                 let outcome = runner.invoke(role_name(key), &prompt);
                 // Read the evidence now: the next key reuses the same runner.
                 let raw = runner.last_output();
@@ -801,11 +783,9 @@ fn send_gh(op: &'static str, root: &Path, args: &[&str]) -> crate::cmd_out::CmdO
 }
 
 /// [`read_gh`] that hands back the HTTP status with the body, whatever the
-/// status (#17448): `gh api --include` prints the status block of a non-2xx
-/// answer too, so a caller can tell a `404` — the tree's own answer that it
-/// does not carry a path — from a read that failed. `Err` only when `gh`
-/// produced no status block to split: a shed, a spawn failure, a truncated
-/// answer, a non-zero exit with none.
+/// status (#17448). `gh api --include` prints the status block of a non-2xx
+/// answer too. A 404 triggers a separate tree lookup. A shed, spawn failure
+/// or truncated response without a complete status block returns `Err`.
 fn read_gh_status(op: &'static str, root: &Path, args: &[&str]) -> Result<(u16, String), String> {
     let out = send_gh(op, root, args);
     let crate::cmd_out::CmdOutcome::Ran(o) = &out else {
@@ -829,12 +809,9 @@ pub(super) fn read_raw(root: &Path, endpoint: &str) -> Result<String, String> {
     )
 }
 
-/// The Git blob SHA of `path` in `repo` at exactly `commit` (#17448): the
-/// same `GET contents/{path}?ref=` as [`read_raw`], read for its `sha`
-/// instead of its body and booked `ratification.raw`. A `404` is the tree's
-/// own answer that it does not carry the path — `Ok(None)`; any other
-/// non-2xx status, a shed, and an answer that is not a full 40-hex SHA are
-/// `Err`, which says nothing about the tree.
+/// Read the Git blob SHA at `path` in the exact commit. The Contents API
+/// uses 404 for missing files and for an unreadable ref. Resolve the path
+/// through the Git Trees API in that case so absence requires a readable tree.
 pub(super) fn read_blob_sha(
     root: &Path,
     repo: &str,
@@ -843,7 +820,10 @@ pub(super) fn read_blob_sha(
 ) -> Result<Option<String>, String> {
     let endpoint = format!("repos/{repo}/contents/{path}?ref={commit}");
     let body = match read_gh_status("ratification.raw", root, &[&endpoint, "--jq", ".sha"]) {
-        Ok((404, _)) => return Ok(None),
+        Ok((404, _)) => {
+            return lookup_blob_in_tree(root, repo, commit, path)
+                .map_err(|reason| format!("could not verify {repo}:{path}@{commit}: {reason}"));
+        }
         Ok((status, _)) if !(200..=299).contains(&status) => {
             return Err(format!("HTTP {status} reading {}:{path}@{commit}", repo));
         }
@@ -856,6 +836,59 @@ pub(super) fn read_blob_sha(
     } else {
         Err(format!("{repo}:{path}@{commit} answered {:?}, not a blob SHA", body.trim()))
     }
+}
+
+/// Walk only the directories on the requested path, starting at the
+/// reviewed commit. A partial tree cannot establish absence.
+fn lookup_blob_in_tree(
+    root: &Path,
+    repo: &str,
+    commit: &str,
+    path: &str,
+) -> Result<Option<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Tree {
+        truncated: bool,
+        tree: Vec<Entry>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        path: String,
+        sha: String,
+        #[serde(rename = "type")]
+        kind: String,
+    }
+
+    let mut treeish = commit.to_string();
+    let mut components = path.split('/').peekable();
+    while let Some(component) = components.next() {
+        let endpoint = format!("repos/{repo}/git/trees/{treeish}");
+        let body = read_gh("ratification.raw", root, &[&endpoint])?;
+        let tree: Tree = serde_json::from_str(&body)
+            .map_err(|err| format!("invalid Git tree {treeish}: {err}"))?;
+        if tree.truncated {
+            return Err(format!("Git tree {treeish} was truncated"));
+        }
+        let Some(entry) = tree.tree.into_iter().find(|entry| entry.path == component) else {
+            return Ok(None);
+        };
+        if !is_full_sha(&entry.sha) {
+            return Err(format!("invalid object SHA in Git tree {treeish}"));
+        }
+        if components.peek().is_none() {
+            return if entry.kind == "blob" {
+                Ok(Some(entry.sha.to_ascii_lowercase()))
+            } else {
+                Err(format!("{component} in Git tree {treeish} is not a blob"))
+            };
+        }
+        if entry.kind != "tree" {
+            return Ok(None);
+        }
+        treeish = entry.sha;
+    }
+    Ok(None)
 }
 
 impl InstructionSource for GhInstructionSource<'_> {

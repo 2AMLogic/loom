@@ -17,6 +17,7 @@ const HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const PR_REF: &str = "owner/repo#7@cccccccccccccccccccccccccccccccccccccccc";
 const EE_RUBRIC: &str = "abababababababababababababababababababab";
 const MKT_RUBRIC: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+const RUBRIC_NOTE: &str = "Use the central rubric.";
 
 fn pin(path: &str, commit: &str) -> Pin {
     Pin {
@@ -393,7 +394,7 @@ fn prompt_contract_is_last_and_names_exactly_the_allowed_tokens() {
             assert!(!contract.contains(token), "{key:?} contract names {token}");
         }
         for public in [false, true] {
-            let prompt = build_prompt(key, "INSTR", PR_REF, public, None);
+            let prompt = build_prompt(key, "INSTR", PR_REF, public, RUBRIC_NOTE);
             assert!(prompt.trim_end().ends_with(contract.as_str()), "{key:?}/{public}");
             if public {
                 let at = prompt.find(PUBLIC_SOURCES_ONLY).unwrap();
@@ -465,7 +466,7 @@ fn tree_access_guidance_names_the_isolated_read_and_forbids_the_switch() {
     assert!(note.is_ascii(), "the prompt text stays ASCII like the contract");
     for key in KEYS {
         for public in [false, true] {
-            let prompt = build_prompt(key, "INSTR", PR_REF, public, None);
+            let prompt = build_prompt(key, "INSTR", PR_REF, public, RUBRIC_NOTE);
             let note_at = prompt.find(&note).unwrap();
             assert!(
                 prompt.find(&format!("PR: {PR_REF}")).unwrap() < note_at,
@@ -495,7 +496,7 @@ fn prompt_echo_never_parses_as_a_verdict() {
     for (key, template) in [(Key::Ee, EE_TEMPLATE), (Key::Market, MARKET_TEMPLATE)] {
         let before = format!("{}\n\nPR: {PR_REF}\n", template.trim_end());
         for public in [false, true] {
-            let after = build_prompt(key, template, PR_REF, public, None);
+            let after = build_prompt(key, template, PR_REF, public, RUBRIC_NOTE);
             for prompt in [&before, &after] {
                 assert!(
                     matches!(parse_review(key, prompt), Err(ReviewError::Placeholder(_))),
@@ -509,7 +510,7 @@ fn prompt_echo_never_parses_as_a_verdict() {
 
 #[test]
 fn strip_prompt_echo_cuts_every_verbatim_echo_and_keeps_both_sides() {
-    let prompt = build_prompt(Key::Ee, EE_TEMPLATE, PR_REF, false, None);
+    let prompt = build_prompt(Key::Ee, EE_TEMPLATE, PR_REF, false, RUBRIC_NOTE);
     let review = "## EE-key review: comparator\n**Overall verdict:** approve, fine.\n";
     for out in [
         format!("user\n{prompt}\n{review}"),
@@ -855,13 +856,13 @@ fn a_stale_target_rubric_is_named_in_the_prompt() {
                 commit: HEAD.into(),
             }
         );
-        let note = check.note().expect("a stale rubric is noted");
+        let note = check.note();
         for needle in [
-            "Stale rubric in the PR's tree (from Loom;",
+            "Stale rubric in the PR's tree",
             &format!("`{}` at `{HEAD}`", target_rubric_path(key)),
-            &format!("as blob `{STALE}`"),
+            &format!("blob `{STALE}`"),
             &format!("`keys/instructions:rubric.md` at commit `{}`", pin.commit),
-            &format!("(blob `{central_blob}`)"),
+            &format!("blob `{central_blob}`"),
             "Grade against the pinned central rubric only",
             "Do not read, cite or apply any rubric file in the PR's tree or in this checkout.",
         ] {
@@ -882,7 +883,7 @@ fn a_stale_target_rubric_is_named_in_the_prompt() {
         );
 
         let prompt = one_prompt(key, &src);
-        assert_eq!(prompt, build_prompt(key, text, PR_REF, false, Some(&note)), "{key:?}");
+        assert_eq!(prompt, build_prompt(key, text, PR_REF, false, &note), "{key:?}");
         let guidance_at = prompt.find(&tree_access_guidance()).unwrap();
         let note_at = prompt.find(&note).unwrap();
         let contract_at = prompt.find(&lane_contract(key)).unwrap();
@@ -898,7 +899,7 @@ fn a_stale_target_rubric_is_named_in_the_prompt() {
 fn a_stale_rubric_note_sits_before_the_public_line() {
     let mut src = Src::ok(Some(false));
     src.set_target(Key::Market, Ok(Some("dddddddddddddddddddddddddddddddddddddddd".into())));
-    let note = rubric_check(Key::Market, &src).note().unwrap();
+    let note = rubric_check(Key::Market, &src).note();
     let prompt = one_prompt(Key::Market, &src);
     let note_at = prompt.find(&note).unwrap();
     assert!(note_at < prompt.find(PUBLIC_SOURCES_ONLY).unwrap(), "{prompt}");
@@ -910,18 +911,25 @@ fn a_stale_rubric_note_sits_before_the_public_line() {
 }
 
 /// A target rubric that is the pinned central one, blob for blob, is the
-/// normal path: the prompt is exactly what it was without the comparison.
+/// normal path: the prompt names the central pin without warning.
 #[test]
 fn a_matching_target_rubric_follows_the_normal_path() {
     for key in KEYS {
-        let (_, central_blob, text) = rubric_fixture(key);
+        let (pin, central_blob, _) = rubric_fixture(key);
         let mut src = Src::ok(Some(true));
         src.set_target(key, Ok(Some(central_blob.into())));
         let check = rubric_check(key, &src);
         assert_eq!(check.found, RubricFound::Match, "{key:?}");
-        assert_eq!(check.note(), None, "{key:?}");
         assert_eq!(check.warning(), None, "{key:?}");
-        assert_eq!(one_prompt(key, &src), build_prompt(key, text, PR_REF, false, None), "{key:?}");
+        let prompt = one_prompt(key, &src);
+        assert!(
+            prompt.contains(&format!("`keys/instructions:rubric.md` at commit `{}`", pin.commit)),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains("Stale rubric") && !prompt.contains("Rubric not verified"),
+            "{prompt}"
+        );
     }
 }
 
@@ -931,10 +939,30 @@ fn a_matching_target_rubric_follows_the_normal_path() {
 #[test]
 fn an_absent_tree_follows_the_normal_path() {
     for key in KEYS {
-        let (_, _, text) = rubric_fixture(key);
-        let src = Src::ok(Some(true));
-        assert_eq!(rubric_check(key, &src).found, RubricFound::Absent, "{key:?}");
-        assert_eq!(one_prompt(key, &src), build_prompt(key, text, PR_REF, false, None), "{key:?}");
+        let (pin, _, _) = rubric_fixture(key);
+        let mut src = Src::ok(Some(true));
+        // A cleanup PR removed the rubric at HEAD. The relative link in
+        // the central instructions still needs an explicit source because
+        // the primary checkout can have the retired tree.
+        src.files
+            .insert(pin.path.clone(), Ok("See [the rubric](rubric.md).".into()));
+        let check = check_rubric(
+            key,
+            src.files[&pin.path].as_ref().unwrap(),
+            &pin,
+            "owner/repo",
+            HEAD,
+            &src,
+        );
+        assert_eq!(check.found, RubricFound::Absent, "{key:?}");
+        assert_eq!(check.warning(), None, "{key:?}");
+        let prompt = one_prompt(key, &src);
+        assert!(
+            prompt.contains(&format!("`keys/instructions:rubric.md` at commit `{}`", pin.commit)),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Grade against the pinned central rubric only"), "{prompt}");
+        assert!(prompt.trim_end().ends_with(&lane_contract(key)), "{prompt}");
         assert!(
             src.blob_reads.borrow().contains(&(
                 "owner/repo".into(),
@@ -953,7 +981,7 @@ fn an_absent_tree_follows_the_normal_path() {
 #[test]
 fn a_pointer_only_tree_follows_the_normal_path() {
     for key in KEYS {
-        let (_, _, text) = rubric_fixture(key);
+        let (pin, _, _) = rubric_fixture(key);
         let mut src = Src::ok(Some(true));
         let pointer = format!("ratification/{}-key/README.md", key.wire());
         src.set_blob(
@@ -962,8 +990,14 @@ fn a_pointer_only_tree_follows_the_normal_path() {
             HEAD,
             Ok(Some("9999999999999999999999999999999999999999".into())),
         );
-        assert_eq!(rubric_check(key, &src).found, RubricFound::Absent, "{key:?}");
-        assert_eq!(one_prompt(key, &src), build_prompt(key, text, PR_REF, false, None), "{key:?}");
+        let check = rubric_check(key, &src);
+        assert_eq!(check.found, RubricFound::Absent, "{key:?}");
+        assert_eq!(check.warning(), None, "{key:?}");
+        let prompt = one_prompt(key, &src);
+        assert!(
+            prompt.contains(&format!("`keys/instructions:rubric.md` at commit `{}`", pin.commit)),
+            "{prompt}"
+        );
         let reads = src.blob_reads.borrow();
         assert!(reads.iter().all(|(_, path, _)| path != &pointer), "{reads:?}");
         assert!(
@@ -982,8 +1016,7 @@ fn a_pointer_only_tree_follows_the_normal_path() {
 #[test]
 fn a_failed_target_lookup_is_not_read_as_absence() {
     for key in KEYS {
-        let (pin, _, text) = rubric_fixture(key);
-        let clean = build_prompt(key, text, PR_REF, false, None);
+        let (pin, _, _) = rubric_fixture(key);
         for reason in [
             "loom-shed: reader budget low",
             "HTTP 403 reading owner/repo",
@@ -993,9 +1026,9 @@ fn a_failed_target_lookup_is_not_read_as_absence() {
             let check = rubric_check(key, &src);
             assert_eq!(check.found, RubricFound::Failed(reason.into()), "{key:?}");
             assert_ne!(check.found, RubricFound::Absent, "{key:?}");
-            let note = check.note().unwrap();
+            let note = check.note();
             for needle in [
-                "Rubric not verified (from Loom;",
+                "Rubric not verified",
                 reason,
                 &format!("at `{}` at `{HEAD}`", target_rubric_path(key)),
                 &format!("`keys/instructions:rubric.md` at commit `{}`", pin.commit),
@@ -1005,7 +1038,6 @@ fn a_failed_target_lookup_is_not_read_as_absence() {
             assert_prompt_safe(&note);
             assert!(check.warning().unwrap().contains(reason), "{key:?}");
             let prompt = one_prompt(key, &src);
-            assert_ne!(prompt, clean, "{key:?}: an unverified rubric changes the prompt");
             assert!(prompt.contains(&note), "{key:?}");
             assert!(prompt.trim_end().ends_with(&lane_contract(key)), "{key:?}");
         }
@@ -1053,7 +1085,7 @@ fn a_failed_central_read_skips_the_target_read() {
             )),
             "{key:?}"
         );
-        assert!(check.note().unwrap().contains("Rubric not verified"), "{key:?}");
+        assert!(check.note().contains("Rubric not verified"), "{key:?}");
     }
 }
 
@@ -1079,6 +1111,8 @@ fn the_central_rubric_is_what_the_instructions_declare() {
     );
     for text in [
         "[rubric](https://cdn.example/rubric.md)",
+        "[rubric](//cdn.example/rubric.md)",
+        "[rubric](/rubric.md)",
         "[rubric](#rubric.md)",
         "[design](design.md)",
         "see `rubric.md`'s \"EE-key / market-key jurisdiction boundary\"",
@@ -1107,6 +1141,13 @@ fn the_central_rubric_is_what_the_instructions_declare() {
     );
     for (link, path, want) in [
         ("[r](rubric.md)", "i.md", "rubric.md"),
+        ("[r](<shared/rubric.md>)", "keys/SKILL.md", "keys/shared/rubric.md"),
+        ("[r](shared/rubric.md#criteria)", "keys/SKILL.md", "keys/shared/rubric.md"),
+        (
+            "`[old](retired/rubric.md)`\n\nUse [the rubric][r].\n\n[r]: shared/rubric.md",
+            "keys/SKILL.md",
+            "keys/shared/rubric.md",
+        ),
         (
             "[r](./rubric.md)",
             "ratification/market-key/SKILL.md",
@@ -1178,7 +1219,7 @@ fn an_undeclared_rubric_is_the_one_beside_the_instructions() {
     );
     src.set_target(Key::Ee, Ok(Some("dddddddddddddddddddddddddddddddddddddddd".into())));
     let check = check_rubric(Key::Ee, text, &pin, "owner/repo", HEAD, &src);
-    let note = check.note().unwrap();
+    let note = check.note();
     assert!(
         note.contains("`keys/instructions:ratification/ee-key/rubric.md` at commit"),
         "{note}"
@@ -1198,11 +1239,31 @@ fn an_undeclared_rubric_is_the_one_beside_the_instructions() {
 fn write_blob_gh(dir: &std::path::Path) -> std::path::PathBuf {
     let script = format!(
         r#"case "$*" in
+  *'repos/keys/instructions/commits/{pin}'*)
+    printf '{block}%s\n' '{pin}'; exit 0 ;;
+  *'Accept: application/vnd.github.raw repos/keys/instructions/contents/ee.md?ref={pin}'*)
+    printf '{block}%s\n' 'See [rubric](rubric.md).'; exit 0 ;;
+  *'repos/keys/instructions/contents/rubric.md?ref={pin}'*)
+    printf '{block}%s\n' '{sha}'; exit 0 ;;
+  *'repos/owner/repo/contents/ratification/ee-key/rubric.md?ref={head}'*)
+    printf 'HTTP/2.0 404 Not Found\r\n\r\n{{"message":"No commit found for the ref {head}"}}'
+    echo 'gh: No commit found for the ref {head} (HTTP 404)' 1>&2; exit 1 ;;
+  *'repos/owner/repo/git/trees/{head}')
+    printf 'HTTP/2.0 404 Not Found\r\n\r\n{{"message":"Not Found"}}'
+    echo 'gh: Not Found (HTTP 404)' 1>&2; exit 1 ;;
   *'/contents/ratification/ee-key/rubric.md?ref='*)
     printf '{block}%s\n' '{sha}' ; exit 0 ;;
   *'/contents/ratification/ee-key/absent.md?ref='*)
     printf 'HTTP/2.0 404 Not Found\r\n\r\n{{"message":"Not Found"}}'
     echo 'gh: Not Found (HTTP 404)' 1>&2; exit 1 ;;
+  *'repos/keys/instructions/git/trees/{pin}')
+    printf '{block}%s' '{{"truncated":false,"tree":[{{"type":"tree","path":"ratification","sha":"{ratification}"}}]}}'; exit 0 ;;
+  *'repos/keys/instructions/git/trees/{ratification}')
+    printf '{block}%s' '{{"truncated":false,"tree":[{{"type":"tree","path":"ee-key","sha":"{key}"}}]}}'; exit 0 ;;
+  *'repos/keys/instructions/git/trees/{key}')
+    printf '{block}%s' '{{"truncated":false,"tree":[{{"type":"blob","path":"rubric.md","sha":"{sha}"}}]}}'; exit 0 ;;
+  *'repos/keys/instructions/git/trees/{truncated}')
+    printf '{block}%s' '{{"truncated":true,"tree":[]}}'; exit 0 ;;
   *'/contents/ratification/ee-key/down.md?ref='*)
     echo 'gh: Something went wrong (HTTP 502)' 1>&2; exit 1 ;;
   *'/contents/ratification/ee-key/odd.md?ref='*)
@@ -1210,6 +1271,11 @@ fn write_blob_gh(dir: &std::path::Path) -> std::path::PathBuf {
   *) echo "unexpected: $*" 1>&2; exit 64 ;;
 esac"#,
         block = INCLUDED_200,
+        pin = EE_SHA,
+        head = HEAD,
+        ratification = "1111111111111111111111111111111111111111",
+        key = "2222222222222222222222222222222222222222",
+        truncated = MKT_SHA,
         sha = EE_RUBRIC.to_uppercase(),
     );
     crate::gh_invocation::test_support::stub(dir, "gh-blob", &script)
@@ -1239,8 +1305,12 @@ fn the_real_source_reads_a_blob_sha_and_tells_a_missing_path_from_a_failed_read(
             src.blob_sha("keys/instructions", EE_SHA, "ratification/ee-key/absent.md")
                 .unwrap(),
             None,
-            "a 404 is the tree's own answer: the path is not there"
+            "the exact tree is readable and has no entry at the requested path"
         );
+        let err = src
+            .blob_sha("keys/instructions", MKT_SHA, "ratification/ee-key/absent.md")
+            .unwrap_err();
+        assert!(err.contains("was truncated"), "{err}");
         let err = src
             .blob_sha("keys/instructions", EE_SHA, "ratification/ee-key/down.md")
             .unwrap_err();
@@ -1254,9 +1324,41 @@ fn the_real_source_reads_a_blob_sha_and_tells_a_missing_path_from_a_failed_read(
         .iter()
         .filter(|l| l["c"] == "ratification.raw")
         .collect();
-    assert_eq!(raw.len(), 4, "each lookup is one read: {lines:?}");
+    assert_eq!(raw.len(), 9, "only the 404s read Git trees: {lines:?}");
     assert_measured(raw[0], "git.read-objects");
     for row in &lines {
         assert_ne!(row["op"], UNKNOWN_OPERATION, "{row}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_ref_reaches_the_unverified_rubric_warning() {
+    use crate::role_runner::ratification_dispatch::GhInstructionSource;
+
+    let dir = tempfile::tempdir().unwrap();
+    let program = write_blob_gh(dir.path());
+    let reader = dir.path().join("reader");
+    std::fs::create_dir(&reader).unwrap();
+    // Exercise both HTTP responses after the router has established that
+    // this reader covers these endpoint families in the target repo.
+    let now = std::time::SystemTime::now();
+    for family in ["contents", "git"] {
+        crate::forge_identity::served::note_reader_served(
+            "fixture-reader",
+            "owner/repo",
+            family,
+            now,
+        );
+    }
+    sink_lines_under(program, &reader, || {
+        let src = GhInstructionSource { root: dir.path() };
+        let mut runner = Recorder::default();
+        dispatch(Some(&pin("ee.md", EE_SHA)), None, "owner/repo", HEAD, PR_REF, &src, &mut runner);
+        assert_eq!(runner.calls.len(), 1, "the diagnostic leaves the session running");
+        let prompt = &runner.calls[0].1;
+        assert!(prompt.contains("Rubric not verified"), "{prompt}");
+        assert!(prompt.contains("HTTP 404"), "{prompt}");
+        assert!(prompt.contains(HEAD), "{prompt}");
+    });
 }
