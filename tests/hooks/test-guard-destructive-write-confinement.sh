@@ -6616,6 +6616,21 @@ for _c16962 in \
 done
 unset _c16962
 
+# Read-only predicates and progress output keep the directory search path
+# available for the next relative push, including in compound conditions.
+for _passive16995 in \
+    'set -e; [ -o errexit ]' \
+    'set -e; [[ -o errexit ]]' \
+    '[[ -x "$(command -v git)" ]]' \
+    '[[ -x $(command -v git) && -d src ]]' \
+    'test -x "$(command -v git)"' \
+    "printf 'Build started at %(%T)T\n' -1" \
+    "printf 'Build started at %(%T)T: %s\n' -1 preparing"; do
+    assert_allow_env "write-confinement (#16995): $_passive16995 preserves the directory search path" \
+        'CDPATH=' "$_passive16995 && pushd src && mkdir -p artifacts" "$WT_LINKED_DIR"
+done
+unset _passive16995
+
 # Exercise read-only expansions in both the test builtin and the conditional
 # keyword, including a compound condition split across command segments.
 for _predicate16995 in \
@@ -6634,6 +6649,9 @@ done
 
 assert_deny_reason_matches "write-confinement (#16995): a positional argument has no known arithmetic value" \
     '[[ "$1" -eq 0 ]] && pushd src && mkdir -p artifacts' \
+    'Unknown working directories' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16995): child output is still unknown in arithmetic" \
+    '[[ "$(printf 1)" -eq 1 ]] && pushd src && mkdir -p artifacts' \
     'Unknown working directories' "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16995): a version field containing text is unknown in arithmetic" \
     '[[ ${BASH_VERSINFO[5]} -eq 0 ]] && pushd src && mkdir -p artifacts' \

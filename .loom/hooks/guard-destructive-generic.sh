@@ -2761,10 +2761,15 @@ function strip_cd_quoting(tok,   out, n, i, c, in_s, in_d, sq, dq) {
 # =============================================================================
 _CDWORD_AWK='
 function unknown_cwd() { return sprintf("%c", 14) "LOOM_UNKNOWN_CWD" }
+# A complete simple child capture has no nested shell syntax. Its output
+# is arbitrary data, and changes to shell bindings stay in the child.
+function simple_child_capture_length(text) {
+    return match(unmask_ws(text), /^\$\([[:alnum:][:blank:]_.\/:,%@=+-]*\)/) ? RLENGTH : 0
+}
 # Data modes return a representative word for expansion-effect checks only.
 # A digit stands for a numeric read and x for arbitrary scalar data. Keep
 # those values out of command dispatch, option decoding and path resolution.
-function cmdword_static(tok, mode, reads,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C, array_elements, array_index, data, tail, sample, name) {
+function cmdword_static(tok, mode, reads, allow_capture,   n, i, c, nc, out, in_s, in_d, SQ, DQ, BQ, C, array_elements, array_index, data, tail, sample, name, capture_len) {
     SQ = sprintf("%c", 39)
     DQ = sprintf("%c", 34)
     BQ = sprintf("%c", 96)
@@ -2789,6 +2794,12 @@ function cmdword_static(tok, mode, reads,   n, i, c, nc, out, in_s, in_d, SQ, DQ
         }
         if (data && c == "$") {
             tail = substr(tok, i + 1)
+            if (allow_capture && C[i + 1] == "(" && (capture_len = simple_child_capture_length(substr(tok, i)))) {
+                i += capture_len - 1
+                if (!in_d) CMDW_SPLITS = 1
+                out = out "x"
+                continue
+            }
             if (match(tail, /^([#?$]|\{[#?$]\})/)) sample = "0"
             else if (mode == "bash-data" && match(tail, /^\{BASH_VERSINFO\[[0-5]\]\}/))
                 sample = substr(tail, 1, RLENGTH) ~ /\[[0-3]\]/ ? "0" : "x"
@@ -2988,7 +2999,7 @@ function cwd_word_list_re(   literal, variable, expansion, quoted) {
 # parameter expansions replaced by word characters. Only the delimiter probe
 # reads this text. A newline cannot occur in a qsplit segment and signals
 # that its boundary is uncertain (for example, a split inside a substitution).
-function cwd_boundary_text(s, here_strings,   C, n, i, c, nextc, q, sq, start, run) {
+function cwd_boundary_text(s, here_strings, allow_capture,   C, n, i, c, nextc, q, sq, start, run, capture_len) {
     sq = sprintf("%c", 39)
     n = split(s, C, "")
     run = 1
@@ -2998,7 +3009,7 @@ function cwd_boundary_text(s, here_strings,   C, n, i, c, nextc, q, sq, start, r
         nextc = C[i + 1]
         if (q && c == q) { q = ""; run = i + 1; continue }
         if (q == sq) continue
-        if (c == "`" || (c == "$" && nextc == "(")) return "\n"
+        if (c == "`") return "\n"
         if (!q && (c == "#" || (c == "$" && nextc == sq) ||
                    ((c == "<" || c == ">") && nextc == "("))) return "\n"
         if (!q && c == "<" && nextc == "<") {
@@ -3012,6 +3023,9 @@ function cwd_boundary_text(s, here_strings,   C, n, i, c, nextc, q, sq, start, r
         start = i
         if (c == "\\") {
             if (++i > n) return "\n"
+        } else if (c == "$" && nextc == "(") {
+            if (!allow_capture || !(capture_len = simple_child_capture_length(substr(s, i)))) return "\n"
+            i += capture_len - 1
         } else if (c == "$" && nextc == "#") {
             # The argument count is one parameter expansion, including its #.
             i++
@@ -3377,7 +3391,7 @@ function cwd_qsplit(s, contseg, testseg, write_scope,   buf, n, a, i, p, words, 
         # Require an unambiguous command boundary. qsplit deliberately also
         # splits escaped operators and live substitutions. Leave such input,
         # comments, heredocs and unfinished quotes to the conservative scan.
-        p = cwd_boundary_text(p)
+        p = cwd_boundary_text(p, 0, write_scope)
         if (p == "\n") break
         if (!first) {
             if (i > 1 && qsplit_op[i - 1] !~ /^(;|&&|\|\||\n)$/) continue
@@ -14368,8 +14382,8 @@ function write_rejoin_redirects(text, first,   k) {
 # Split the simple command into words for the option and directory builtins.
 # A redirect and its operand can appear between any two words, even without spaces.
 # The target scan still handles those redirects in the original segment.
-function write_option_words(text, words, inspect_stack, captures,   chars, size, pos, start, end, count, op, redirect, operand, c, may_have_array, array_at, redirect_effect, syntax, parent_text, resume, remainder) {
-    write_options_redirected = write_dup_uncertain = write_inputs_parsed = write_capture_inputs_parsed = 0
+function write_option_words(text, words, inspect_stack,   chars, size, pos, start, end, count, op, redirect, operand, c, may_have_array, array_at, redirect_effect, syntax) {
+    write_options_redirected = write_dup_uncertain = write_inputs_parsed = 0
     write_words_complete = 0
     write_input_tail = ""
     write_has_array = write_array_may_rebind = 0
@@ -14409,18 +14423,6 @@ function write_option_words(text, words, inspect_stack, captures,   chars, size,
         }
         if (!op) {
             words[++count] = operand
-            # Keep the original argument for dispatch and format/option checks.
-            # A simple child capture contributes data. Check the remaining
-            # expansions for parent-shell effects and retain all redirections.
-            if (inspect_stack == "effects" && index(operand, "$(") && cwd_boundary_text(operand, 1) == "\n") {
-                remainder = operand
-                if (gsub(/\$\([[:alnum:][:blank:]_.\/:,%@=+-]*\)/, "w", remainder) && stack_data_word(remainder, 1)) {
-                    captures[count] = 1
-                    if (!resume) resume = 1
-                    parent_text = parent_text substr(text, resume, start - resume) remainder
-                    resume = end
-                }
-            }
         } else {
             redirect = substr(text, pos, op)
             if (inspect_stack && (redirect ~ /^\{/ || !stack_data_word(operand, 1))) redirect_effect = 1
@@ -14440,11 +14442,8 @@ function write_option_words(text, words, inspect_stack, captures,   chars, size,
     write_words_complete = pos > size
     if (inspect_stack && !write_words_complete) write_input_tail = substr(text, pos)
     if (inspect_stack && !redirect_effect && write_words_complete) {
-        syntax = cwd_boundary_text(resume ? parent_text substr(text, resume) : text, 1)
-        if (syntax != "\n" && syntax !~ /[(){};]/) {
-            if (resume) write_capture_inputs_parsed = 1
-            else write_inputs_parsed = 1
-        }
+        syntax = cwd_boundary_text(text, 1, inspect_stack == "effects")
+        write_inputs_parsed = syntax != "\n" && syntax !~ /[(){};]/
     }
     return count
 }
@@ -16291,11 +16290,12 @@ function popd_form(words, arg, count,   value, nocd, endopts) {
     return nocd ? "nocd" : "cd"
 }
 # A static printf format containing only output conversions cannot
-# perform a %n assignment. %% consumes both percent signs.
+# perform a %n assignment. Skip %% and consume a simple %(fmt)T conversion
+# as a unit so the strftime specifiers are not interpreted as printf syntax.
 function printf_output_format(format,   percent) {
     while (percent = index(format, "%")) {
         format = substr(format, percent + 1)
-        if (!match(format, /^(%|[-+ #0\047]*([0-9]+|\*)?(\.([0-9]*|\*))?[diouxXfeEgGaAcspbqQ])/)) return 0
+        if (!match(format, /^(%|[-+ #0\047]*([0-9]+|\*)?(\.([0-9]*|\*))?([diouxXfeEgGaAcspbqQ]|\([^()\\]*\)T))/)) return 0
         format = substr(format, RLENGTH + 1)
     }
     return 1
@@ -16303,9 +16303,9 @@ function printf_output_format(format,   percent) {
 # A data operand may read a scalar if its binding cannot redirect that
 # read through a nameref. The word reader distinguishes quotes, unquoted
 # fields and numeric results while it consumes each expansion.
-function stack_data_word(word, allow_reads, required,   shape, mode, reads, name) {
+function stack_data_word(word, allow_reads, required, allow_capture,   shape, mode, reads, name) {
     if (allow_reads) mode = !_ov_depth || _ov_shell[_ov_depth] == "bash" ? "bash-data" : "data"
-    shape = cmdword_static(word, mode, reads)
+    shape = cmdword_static(word, mode, reads, allow_capture)
     if (CMDW_UNKNOWN || (required == "single" && CMDW_SPLITS)) return 0
     for (name in reads)
         if (scoped_attribute(write_var_key(name), cur_chain, scoped_transform, 1) == 2) return 0
@@ -16315,9 +16315,9 @@ function stack_child_capture(word,   inner) {
     inner = _hd_extract_pure_cmdsubst(word)
     return inner != "" && _HD_CS_CLOSE == "" && inner ~ cwd_word_list_re()
 }
-function stack_data_operands(words, arg, count, allow_reads, captures) {
+function stack_data_operands(words, arg, count, allow_reads, allow_capture) {
     for (; arg <= count; arg++)
-        if (!(allow_reads && captures[arg]) && !stack_data_word(words[arg], allow_reads)) return 0
+        if (!stack_data_word(words[arg], allow_reads, "", allow_capture)) return 0
     return 1
 }
 # A dynamic operand must stay one word. Extra fields can become additional
@@ -16326,7 +16326,7 @@ function stack_single_data_word(word) {
     return stack_data_word(word, 1, "single")
 }
 function stack_test_operand(verb, word) {
-    return stack_data_word(word, 1, verb == "[[" ? "" : "single")
+    return stack_data_word(word, 1, verb == "[[" ? "" : "single", 1)
 }
 function stack_passive_predicate(verb, words, arg, count,   op, name) {
     op = verb == "[[" ? words[arg] : cmdword_static(words[arg])
@@ -16340,7 +16340,7 @@ function stack_passive_predicate(verb, words, arg, count,   op, name) {
         return name ~ /^[A-Za-z_][A-Za-z0-9_]*$/ &&
             scoped_attribute(write_var_key(name), cur_chain, scoped_transform, 1) != 2
     }
-    if (count == arg + 1 && op ~ /^-[abcdefghknprsuwxzGLNOS]$/)
+    if (count == arg + 1 && (op == "-o" || op ~ /^-[abcdefghknprsuwxzGLNOS]$/))
         return stack_test_operand(verb, words[arg + 1])
     if (count != arg + 2) return 0
     op = verb == "[[" ? words[arg + 1] : cmdword_static(words[arg + 1])
@@ -16411,15 +16411,14 @@ function stack_group_redirect_opaque(text,   words) {
     sub(/^[ \t)}]+/, "", text)
     return text == "" || write_option_words(text, words, 1) || !write_inputs_parsed
 }
-function record_stack_input(j, text, scope,   literal, name, words, count, arg, verb, allow_reads, captures, capture_command, k, target, parsed, unshadowed) {
+function record_stack_input(j, text, scope,   literal, name, words, count, arg, verb, allow_reads, k, target, parsed) {
     # Grouping parentheses in a conditional only order its predicates, but the
     # word reader stops at a closing one. Reduce them to blanks first.
     if (testseg[j] && text ~ /^[ \t]*\[\[[ \t]/ && text ~ /[ \t][()][ \t]/) {
         while (match(text, /[ \t][()][ \t]/)) text = substr(text, 1, RSTART) "  " substr(text, RSTART + RLENGTH - 1)
     }
-    count = write_option_words(text, words, "effects", captures)
+    count = write_option_words(text, words, "effects")
     parsed = write_inputs_parsed
-    capture_command = write_capture_inputs_parsed
     if (j in stack_group_redirect && stack_group_redirect_opaque(write_input_tail))
         invalidate_stack_inputs(stack_group_redirect[j], j)
     for (arg = 1; arg <= count; arg++) {
@@ -16433,9 +16432,8 @@ function record_stack_input(j, text, scope,   literal, name, words, count, arg, 
     if (parsed && arg > count) return
     verb = cmdword_static(words[arg])
     # A wrapper is itself subject to function lookup before it dispatches.
-    unshadowed = !entry_functions[j] || (testseg[j] && words[arg] == "[[") ||
-        ((entry_functions[j], verb) in unshadowed_command)
-    if (!unshadowed) parsed = 0
+    if (entry_functions[j] && !(testseg[j] && words[arg] == "[[") &&
+        !((entry_functions[j], verb) in unshadowed_command)) parsed = 0
     if (verb == "command" || verb == "builtin") {
         arg = wrapped_verb_index(words, verb, count, arg)
         verb = arg && arg <= count ? cmdword_static(words[arg]) : ""
@@ -16447,8 +16445,7 @@ function record_stack_input(j, text, scope,   literal, name, words, count, arg, 
         record_stack_test(j, scope, verb, words, arg + 1, count)
         return
     }
-    if (capture_command && allow_reads && unshadowed) parsed = 1
-    if (parsed && stack_data_operands(words, arg + 1, count, allow_reads, captures)) {
+    if (parsed && stack_data_operands(words, arg + 1, count, allow_reads, 1)) {
         if (verb == "printf") {
             target = stack_printf_target(words, arg + 1)
             if (target != UNK) {
