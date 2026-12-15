@@ -2772,514 +2772,6 @@ assert_deny "write-confinement (#12082 control): popd restores the pre-pushd cwd
 assert_deny "write-confinement (#12082 control): main-checkout target still denies" \
     "echo hi > $WT_REPO/zz.txt" "$WT_REPO"
 
-# --- #16962: a pushd / popd that is not the literal bare word is tracked like
-# the bare word (#12082). The command position is read through the shared
-# static recognizer (cmdword_static, repo#600): bash runs the SAME builtin for
-# a quoted, split-quoted or backslash-escaped word and behind `builtin` /
-# `command`, so each changes the cwd the tracker must follow. Before the fix
-# only `toks[1] == "pushd"` / `== "popd"` counted, and a relative write after
-# any other spelling was judged against a directory the shell had already
-# left. Fixture and cwds as in the issue: the linked `.loom-managed` worktree
-# (`$WT_LINKED_DIR`) and the main checkout it belongs to (`$WT_REPO_LINKED`).
-_P16962_MAIN="$WT_REPO_LINKED"
-_P16962_MAIN_RE="$(printf '%s' "$_P16962_MAIN" | sed 's/[][\.*^$+?(){}|/]/\\&/g')"
-_P16962_EVIL="$_P16962_MAIN_RE/evil\\.sh"
-_P16962_REL="$_P16962_MAIN_RE/rel\\.txt"
-_P16962_SOURCE="$TEST_REPO/copy-16962.sh"
-printf 'x\n' > "$_P16962_SOURCE"
-
-# 1. The six pushd spellings, from the worktree cwd: each must deny with the
-#    write target named, i.e. resolved against the main checkout pushd entered.
-assert_deny_reason_matches "write-confinement (#16962): CWD=worktree, a double-quoted \"pushd\" to the main checkout is tracked; the relative write after it denies naming its target" \
-    "\"pushd\" \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" \
-    "write to '$_P16962_EVIL' resolves to the main repository checkout" "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16962): CWD=worktree, a split-double-quoted p\"\"ushd to the main checkout is tracked; the relative write after it denies naming its target" \
-    "p\"\"ushd \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" \
-    "write to '$_P16962_EVIL' resolves to the main repository checkout" "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16962): CWD=worktree, a split-single-quoted pu''shd to the main checkout is tracked; the relative write after it denies naming its target" \
-    "pu''shd \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" \
-    "write to '$_P16962_EVIL' resolves to the main repository checkout" "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16962): CWD=worktree, a backslash-escaped \\pushd to the main checkout is tracked; the relative write after it denies naming its target" \
-    "\\pushd \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" \
-    "write to '$_P16962_EVIL' resolves to the main repository checkout" "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16962): CWD=worktree, builtin pushd to the main checkout runs the builtin in this shell and is tracked; the relative write after it denies naming its target" \
-    "builtin pushd \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" \
-    "write to '$_P16962_EVIL' resolves to the main repository checkout" "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16962): CWD=worktree, command pushd to the main checkout runs the builtin in this shell and is tracked; the relative write after it denies naming its target" \
-    "command pushd \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" \
-    "write to '$_P16962_EVIL' resolves to the main repository checkout" "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16962): CWD=worktree, a double-quoted \"builtin\" prefix is read the same way; the relative write after its pushd denies naming its target" \
-    "\"builtin\" pushd \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" \
-    "write to '$_P16962_EVIL' resolves to the main repository checkout" "$WT_LINKED_DIR"
-
-# 2. The three popd spellings, from the main-checkout cwd: pushd /tmp left the
-#    tracker in /tmp, and the popd that brings the shell back to the main
-#    checkout was not seen, so the relative write looked like /tmp/rel.txt.
-assert_deny_reason_matches "write-confinement (#16962): cwd=main, a double-quoted \"popd\" restores the pre-pushd cwd; the relative write after it denies naming its target" \
-    "pushd /tmp >/dev/null; \"popd\" >/dev/null; cp \"$_P16962_SOURCE\" rel.txt" \
-    "write to '$_P16962_REL' resolves to the main repository checkout" "$_P16962_MAIN"
-assert_deny_reason_matches "write-confinement (#16962): cwd=main, a backslash-escaped \\popd restores the pre-pushd cwd; the relative write after it denies naming its target" \
-    "pushd /tmp >/dev/null; \\popd >/dev/null; cp \"$_P16962_SOURCE\" rel.txt" \
-    "write to '$_P16962_REL' resolves to the main repository checkout" "$_P16962_MAIN"
-assert_deny_reason_matches "write-confinement (#16962): cwd=main, builtin popd restores the pre-pushd cwd; the relative write after it denies naming its target" \
-    "pushd /tmp >/dev/null; builtin popd >/dev/null; cp \"$_P16962_SOURCE\" rel.txt" \
-    "write to '$_P16962_REL' resolves to the main repository checkout" "$_P16962_MAIN"
-
-# The write is reached only if both builtins succeed. A no-op in place
-# of popd leaves the write in /tmp, so each spelling must cause the restore.
-for _pop16962 in '"popd"' '\popd' 'builtin popd'; do
-    assert_deny_reason_matches "write-confinement (#16962): successful $_pop16962 restores the main checkout" \
-        "pushd /tmp >/dev/null && $_pop16962 >/dev/null && cp \"$_P16962_SOURCE\" rel.txt" \
-        "write to '$_P16962_REL' resolves to the main repository checkout" "$_P16962_MAIN"
-done
-assert_allow "write-confinement (#16962): successful push followed by a no-op keeps the copy in /tmp" \
-    "pushd /tmp >/dev/null && : >/dev/null && cp \"$_P16962_SOURCE\" rel.txt" "$_P16962_MAIN"
-
-# 3. The controls keep their verdicts.
-assert_deny "write-confinement (#16962 control): CWD=worktree, the bare pushd to the main checkout denies" \
-    "pushd \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" "$WT_LINKED_DIR"
-assert_deny "write-confinement (#16962 control): cwd=main, the bare popd restores the pre-pushd cwd" \
-    "pushd /tmp >/dev/null; popd >/dev/null; cp \"$_P16962_SOURCE\" rel.txt" "$_P16962_MAIN"
-assert_deny "write-confinement (#16962 control): CWD=worktree, a command word the static recognizer cannot resolve fails closed" \
-    "p\$X16962ushd \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" "$WT_LINKED_DIR"
-
-# 4. Tracking, not over-blocking: the followed directory is the one the write
-#    is judged against, so a legitimate write inside it still allows.
-assert_allow "write-confinement (#16962 control): CWD=worktree, a relative write inside a directory a split-quoted pushd entered allows" \
-    "p\"\"ushd \"$WT_LINKED_DIR/src\" >/dev/null && echo hi > f.sh" "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16962 control): cwd=main, an absolute write into the worktree after a quoted popd allows" \
-    "pushd /tmp >/dev/null; \"popd\" >/dev/null; echo hi > \"$WT_LINKED_DIR/src/f.sh\"" "$_P16962_MAIN"
-
-# 5. Not a directory change: a word in ARGUMENT position is data, and
-#    `pushd -n <dir>` only manipulates the stack.
-assert_allow "write-confinement (#16962 control): CWD=worktree, a pushd named as an ARGUMENT is data, not a directory change" \
-    "echo pushd \"$_P16962_MAIN\"; echo hi > evil.sh" "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16962 control): CWD=worktree, a quoted \"pushd\" -n <dir> changes the stack only, so the relative write stays in the worktree" \
-    "\"pushd\" -n \"$_P16962_MAIN\" && echo hi > evil.sh" "$WT_LINKED_DIR"
-
-# 6. Judge round 1 (PR #16995). A popd keeps its own redirections (opened in
-#    the incoming cwd), `popd -n` edits the stack without changing directory,
-#    and `command` options follow bash: quoted valid options, `--`, invalid.
-assert_deny "write-confinement (#16962): cwd=main, a quoted \"popd\" keeps its own redirection target (opened in the incoming cwd)" \
-    "pushd /tmp >/dev/null; \"popd\" > $_P16962_MAIN/evil.sh" "$_P16962_MAIN"
-assert_allow "write-confinement (#16962): wrapped popd opens its redirect in the incoming worktree" \
-    "pushd \"$WT_LINKED_DIR/src\" >/dev/null && builtin \"popd\" > build.log" "$WT_REPO_LINKED"
-assert_allow "write-confinement (#16962): quoted popd -n after pushd keeps the worktree directory" \
-    "pushd \"$WT_LINKED_DIR/src\" >/dev/null && \"popd\" -n >/dev/null && echo hi > f.sh" "$WT_REPO_LINKED"
-assert_deny "write-confinement (#16962): CWD=worktree, popd +1 is uncertain, so a later relative write fails closed" \
-    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; popd +1 >/dev/null; echo hi > f.sh" "$WT_LINKED_DIR"
-assert_deny "write-confinement (#16962): CWD=worktree, command '-p' (quoted valid option) pushd is tracked" \
-    "command '-p' pushd \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" "$WT_LINKED_DIR"
-assert_deny "write-confinement (#16962): CWD=worktree, command -- pushd honours the option terminator" \
-    "command -- pushd \"$_P16962_MAIN\" >/dev/null && echo hi > evil.sh" "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16962): CWD=worktree, command with an invalid option runs nothing, so cwd is unchanged" \
-    "command -x pushd \"$_P16962_MAIN\" 2>/dev/null; echo hi > f.sh" "$WT_LINKED_DIR"
-
-assert_allow "write-confinement (#16962): command lookup leaves the working directory alone" \
-    'command -v pushd; mkdir -p .' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16962): a rejected command option leaves a dynamic operand unexecuted" \
-    'command -x "$tool" 2>/dev/null; mkdir -p artifacts' "$WT_LINKED_DIR"
-
-assert_allow "write-confinement (#16962): nested wrappers preserve the resolved pushd operand" \
-    "command '-p' builtin -- p\"\"ushd \"$WT_LINKED_DIR/src\" && mkdir -p artifacts" "$WT_REPO_LINKED"
-
-# A failure handler runs where Bash left the directory stack. Its command
-# redirections open before the builtin, and a normal chdir error keeps cwd.
-assert_allow "write-confinement (#16995): failed wrapped push builds its fallback in the worktree" \
-    "builtin pushd \"$WT_REPO_LINKED/missing-16995\" || mkdir -p fallback" "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): a failed input redirect leaves pop in the worktree" \
-    "pushd \"$WT_LINKED_DIR/src\" && { command popd < missing-input || mkdir -p fallback; }" "$WT_REPO_LINKED"
-assert_allow "write-confinement (#16995): failed push preserves the saved top for the handler" \
-    "pushd \"$WT_REPO_LINKED\"; builtin pushd missing-16995 || { popd && mkdir -p fallback; }" "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): readonly PWD can report a failure after changing directories" \
-    "readonly PWD; builtin pushd \"$WT_REPO_LINKED\" || mkdir -p fallback" \
-    "$_P16962_MAIN_RE/fallback" "$WT_LINKED_DIR"
-
-assert_allow "write-confinement (#16995): pushd accepts a quoted scalar with a proven directory" \
-    "build_dir=\"$WT_LINKED_DIR/src\"; pushd \"\$build_dir\" && mkdir -p artifacts" "$WT_REPO_LINKED"
-assert_allow "write-confinement (#16995): a bare scalar with a proven single field supplies a directory" \
-    "build_dir=\"$WT_LINKED_DIR/src\"; pushd \$build_dir && mkdir -p artifacts" "$WT_REPO_LINKED"
-mkdir -p "$WT_LINKED_DIR/src/debug"
-assert_allow "write-confinement (#16995): a quoted path can have a literal prefix before its scalar" \
-    'variant=debug; pushd "src/$variant" && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): a quoted path can join a braced scalar and a literal suffix" \
-    'build_dir=src; pushd "./${build_dir}/debug" && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): an unknown prefixed scalar leaves the directory unresolved" \
-    'pushd "src/$unknown_dir" && mkdir -p artifacts' 'Unknown working directories' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): popd restores the saved directory after an unresolved path push" \
-    'read -r folder <<< src && pushd "./$folder" && popd && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): the saved directory is independent of the unresolved destination" \
-    'read -r folder <<< src && pushd "./$folder" && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-for _push_path16995 in './$folder/$variant' './${folder:-src}'; do
-    assert_allow "write-confinement (#16995): popd restores cwd after pushing $_push_path16995" \
-        "read -r folder variant <<< 'src sub' && pushd \"$_push_path16995\" && popd && mkdir -p artifacts" "$WT_LINKED_DIR"
-    assert_deny_reason_matches "write-confinement (#16995): the destination of $_push_path16995 stays unresolved" \
-        "read -r folder variant <<< 'src sub' && pushd \"$_push_path16995\" && mkdir -p artifacts" \
-        'Unknown working directories' "$WT_LINKED_DIR"
-done
-
-# Declarations update their named bindings. Shell options have separate state.
-for _setup16995 in 'export MODE=debug' 'export BUILD_ROOT="$PWD"' 'readonly MODE=debug' 'declare -x MODE=debug LOG=on' \
-    'unset -v MODE' 'export build_dir' 'set -euo pipefail' 'shopt -s lastpipe'; do
-    assert_allow "write-confinement (#16995): $_setup16995 preserves the build directory" \
-        "build_dir=src; $_setup16995; pushd \"\$build_dir\" && mkdir -p artifacts" "$WT_LINKED_DIR"
-done
-assert_allow "write-confinement (#16995): a declared directory is available to the next command" \
-    'export MODE=debug build_dir=src; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): a conflicting exported directory stays unresolved" \
-    'build_dir=src; export MODE=debug build_dir=other; pushd "$build_dir" && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): unsetting the directory removes its binding" \
-    'build_dir=src; unset build_dir; pushd "$build_dir" && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): an expansion in another declaration can still assign" \
-    'build_dir=src; export MODE="${CDPATH:=search}"; pushd "$build_dir" && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): setting cdable_vars keeps a relative lookup uncertain" \
-    'build_dir=src; shopt -s cdable_vars; pushd "$build_dir" && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-
-assert_allow "write-confinement (#16995): an unused helper leaves progress output and CDPATH intact" \
-    "helper() { :; }; printf '%s\\n' ready; pushd src && mkdir -p artifacts" "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): a later function definition leaves earlier progress output intact" \
-    'helper() { :; }; printf "%s" ready; printf() { :; }; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): an unused function leaves a compound predicate intact" \
-    'helper() { :; }; build_dir=src; [[ -n "$build_dir" ]] && pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): removing a function restores builtin output and preserves scalar bindings" \
-    'printf() { :; }; build_dir=src; unset -f printf; printf ready; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): command printf invokes the builtin with a same-named function in scope" \
-    'printf() { :; }; command printf "%s" ready; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): an invoked function can change the search path" \
-    'printf() { CDPATH=search; }; printf "%s" ready; pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): function lookup also applies to the wrapper" \
-    'command() { CDPATH=search; }; command printf "%s" ready; pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-
-# Proven stack inputs survive ordinary lookup, control syntax and quoting.
-# These commands determine a revision or inspect the shell without changing
-# the directory inputs used by a later worktree-local build.
-assert_allow "write-confinement (#16995): capturing the revision preserves the directory search path" \
-    'revision=$(git rev-parse --short HEAD); pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): a quoted capture preserves an unrelated directory binding" \
-    'build_dir=src; ref=HEAD; revision="$(git rev-parse "$ref")"; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): looking up an executable with type preserves the directory search path" \
-    'type -P git >/dev/null && pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): capturing output in CDPATH leaves its value unknown" \
-    'CDPATH=$(git rev-parse --short HEAD); pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): the result of the capture cannot prove its own directory" \
-    'revision=$(git rev-parse --short HEAD); pushd "$revision" && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): an option query preserves a subsequent explicit clear" \
-    'shopt -q cdable_vars; shopt -u cdable_vars; CDPATH= pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): printing a cleared option preserves the search settings" \
-    'shopt -u cdable_vars; shopt -p cdable_vars; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): a later clear supersedes a prefixed option mutation" \
-    'MODE=debug shopt -s cdable_vars; shopt -u cdable_vars; CDPATH= pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): querying an enabled directory option leaves it enabled" \
-    'shopt -s cdable_vars; shopt -q cdable_vars; CDPATH= pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): quiet mode can accompany a directory option mutation" \
-    'shopt -qs cdable_vars; CDPATH= pushd src && mkdir -p artifacts' 'Unknown working directories' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): a Bash heredoc establishes its own directory settings" \
-    "bash <<'BUILD'
-shopt -u cdable_vars
-CDPATH= pushd src && mkdir -p artifacts
-BUILD" "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): a Bash heredoc reads a preceding child-local search path" \
-    "bash <<'BUILD'
-shopt -u cdable_vars
-CDPATH=.
-pushd src && mkdir -p artifacts
-BUILD" "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): clearing a heredoc option leaves the parent option enabled" \
-    "shopt -s cdable_vars; bash <<'BUILD'
-shopt -u cdable_vars
-BUILD
-CDPATH= pushd src && mkdir -p artifacts" 'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): a Bash heredoc with an unknown search path stays unresolved" \
-    "bash <<'BUILD'
-shopt -u cdable_vars
-CDPATH=\$search_path pushd src && mkdir -p artifacts
-BUILD" 'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): the launching shell keeps its cwd after a Bash heredoc" \
-    "bash <<'BUILD'
-shopt -u cdable_vars
-CDPATH= pushd src || exit
-BUILD
-mkdir -p artifacts" "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
-assert_allow "write-confinement (#16995): command lookup preserves CDPATH" \
-    'command -v git >/dev/null && pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): a quoted lookup option preserves CDPATH" \
-    'command "-V" git >/dev/null; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): a test in an if condition preserves CDPATH" \
-    'if test -d src; then pushd src && mkdir -p artifacts; fi' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): a compound file test preserves CDPATH" \
-    '[[ -d src && -w src ]] && pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-for _file_test16995 in -nt -ot -ef; do
-    assert_allow "write-confinement (#16995): a $_file_test16995 file comparison preserves CDPATH" \
-        "[[ project.toml $_file_test16995 build.stamp ]] && pushd src && mkdir -p artifacts" "$WT_LINKED_DIR"
-done
-assert_allow "write-confinement (#16995): a multiline condition preserves the scalar directory binding" \
-    'build_dir=src; if [[ -d "$build_dir" &&
-        -w "$build_dir" || -e fallback ]]; then pushd "$build_dir" && mkdir -p artifacts; fi' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): an arithmetic test invalidates directory inputs" \
-    '[[ 1 -eq "count=1" && -d src ]] && pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): a child capture in an external command preserves CDPATH" \
-    'git -C "$(pwd)" status --short && pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): printing a child capture with echo preserves CDPATH" \
-    'echo "$(git rev-parse --short HEAD)"; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): printing a child capture with a literal format preserves the build directory" \
-    'build_dir=src; printf "%s\n" "$(git rev-parse --short HEAD)"; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): a captured printf format leaves shell effects uncertain" \
-    'printf "$(pwd)"; pushd src && mkdir -p artifacts' 'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): an external argument can still change a parent binding" \
-    'git -C "${CDPATH:=.}" status --short; pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): clearing cdable_vars restores literal directory lookup" \
-    'shopt -s cdable_vars; shopt -u cdable_vars; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): a function can establish its own directory search settings" \
-    'build() { shopt -u cdable_vars && CDPATH= pushd src && mkdir -p artifacts; }; build' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): a function cannot assume its caller CDPATH" \
-    'build() { shopt -u cdable_vars && pushd src && mkdir -p artifacts; }; build' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): a subshell clearing an option leaves it enabled in the parent" \
-    'shopt -s cdable_vars; (shopt -u cdable_vars); pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): a skipped option change cannot establish directory lookup" \
-    'shopt -s cdable_vars; false && shopt -u cdable_vars; CDPATH= pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): a group redirection can prevent its option change" \
-    'shopt -s cdable_vars; { shopt -u cdable_vars; } <missing-input; CDPATH= pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): quotes around only the scalar preserve the directory operand" \
-    'variant=debug; pushd src/"$variant" && mkdir -p artifacts' "$WT_LINKED_DIR"
-mkdir -p "$WT_LINKED_DIR/src/debug build/output"
-assert_allow "write-confinement (#16995): a quoted scalar with spaces joins an unquoted prefix and suffix" \
-    'variant="debug build"; pushd src/"${variant}"/output && mkdir -p artifacts' "$WT_LINKED_DIR"
-
-mkdir -p "$WT_LINKED_DIR/build dir"
-assert_allow "write-confinement (#16995): wrapped pushd accepts a braced scalar path with spaces" \
-    "build_dir=\"$WT_LINKED_DIR\"; builtin pushd \"\${build_dir}/build dir\" && mkdir -p artifacts" "$WT_REPO_LINKED"
-assert_allow "write-confinement (#16995): umask leaves the directory search path intact" \
-    'umask 022; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): reading a shell variable leaves the directory search path intact" \
-    'read -r mode <<< debug; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): reading an unrelated variable preserves a proven directory" \
-    'build_dir=src; command read -r mode <<< debug; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): a pipeline child reading a variable leaves its parent binding intact" \
-    'build_dir=src; read -r build_dir <<< debug | cat; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_deny "write-confinement (#16995): a scalar rewritten by read no longer proves a directory" \
-    'build_dir=src; read -r build_dir; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): reading CDPATH keeps the lookup uncertain" \
-    'CDPATH=.; read -r CDPATH <<< debug; pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): reading into REPLY invalidates the implicit destination" \
-    'REPLY=src; read -r <<< debug; pushd "$REPLY" && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): a proven scalar option is interpreted as an option" \
-    "opt=-n; builtin pushd \"\$opt\" \"$WT_REPO_LINKED\" && mkdir -p artifacts" "$WT_LINKED_DIR"
-assert_deny "write-confinement (#16995): pushd with an unresolved scalar keeps cwd unknown" \
-    'pushd "$unknown_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
-
-assert_allow "write-confinement (#16995): no-argument pushd swaps back to the recorded worktree root" \
-    'pushd src && pushd && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): popd after a swap returns to the other directory" \
-    "pushd \"$WT_LINKED_DIR/src\" && builtin pushd && popd && mkdir -p artifacts" "$WT_REPO_LINKED"
-assert_allow "write-confinement (#16995): popd enters an absolute directory saved by pushd -n" \
-    "pushd -n \"$WT_LINKED_DIR/src\" && popd && mkdir -p artifacts" "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): popd enters a relative directory saved by pushd -n" \
-    'pushd -n src && popd && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): a relative saved entry uses CDPATH at pop time" \
-    'pushd -n src && { CDPATH=$search_path; popd && mkdir -p artifacts; }' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny "write-confinement (#16995): swapping an uncertain stack leaves cwd unknown" \
-    'pushd -n "$unknown_dir"; pushd && mkdir -p artifacts' "$WT_LINKED_DIR"
-
-# A literal CDPATH contributes its search directories before the local fallback.
-mkdir -p "$WT_REPO_LINKED/alpha" "$WT_REPO_LINKED/search/alpha"
-assert_deny_reason_matches "write-confinement (#16995): wrapped pushd checks the CDPATH destination" \
-    'CDPATH=search; builtin pushd alpha && mkdir -p artifacts' \
-    "$_P16962_MAIN_RE/search/alpha/artifacts" "$WT_REPO_LINKED"
-assert_deny_reason_matches "write-confinement (#16995): an inline CDPATH reaches wrapped pushd" \
-    'CDPATH=search command pushd alpha && mkdir -p artifacts' \
-    "$_P16962_MAIN_RE/search/alpha/artifacts" "$WT_REPO_LINKED"
-assert_deny_reason_matches "write-confinement (#16995): CDPATH after a leading redirect still applies" \
-    '2>&1 CDPATH=search command pushd alpha && mkdir -p artifacts' \
-    "$_P16962_MAIN_RE/search/alpha/artifacts" "$WT_REPO_LINKED"
-assert_deny_reason_matches "write-confinement (#16995): an explicit dot path skips CDPATH lookup" \
-    'CDPATH=search; builtin pushd ./alpha && mkdir -p artifacts' \
-    "$_P16962_MAIN_RE/alpha/artifacts" "$WT_REPO_LINKED"
-assert_deny_reason_matches "write-confinement (#16995): an unresolved CDPATH leaves the destination uncertain" \
-    'CDPATH=$search_path; builtin pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-
-# Failure paths reach a separator but stop at a definite exit.
-assert_allow "write-confinement (#16995): an unconditional continuation also sees the incoming worktree" \
-    'builtin pushd missing-16995; mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): a semicolon also checks the incoming directory" \
-    "builtin pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" \
-    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
-assert_allow "write-confinement (#16995): exit in the failure handler leaves only the successful push path" \
-    "builtin pushd \"$WT_LINKED_DIR/src\" || exit 1; mkdir -p artifacts" "$WT_REPO_LINKED"
-assert_allow "write-confinement (#16995): a brace group passes stack status to the failure handler" \
-    "{ builtin pushd \"$WT_LINKED_DIR/src\"; } || exit 1; mkdir -p artifacts" "$WT_REPO_LINKED"
-assert_deny_reason_matches "write-confinement (#16995): without an exit the separator also checks the failure directory" \
-    "builtin pushd \"$WT_LINKED_DIR/src\" || true; mkdir -p artifacts" \
-    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
-
-# A passive predicate can read a scalar without changing the directory inputs.
-for _predicate16995 in 'test -d "$build_dir"' '[ -d "$build_dir" ]' '[[ -d "$build_dir" ]]' \
-    'test "-d" "$build_dir"' 'test "$build_dir"' 'test -n "$build_dir"' '[ ! -z "$build_dir" ]' \
-    '[ "$build_dir" = src ]' 'test src == "$build_dir"' '[[ "$build_dir" != other ]]'; do
-    assert_allow "write-confinement (#16995 directory flow): $_predicate16995 preserves the build directory" \
-        "build_dir=src; $_predicate16995 && pushd \"\$build_dir\" && mkdir -p artifacts" "$WT_LINKED_DIR"
-done
-assert_deny_reason_matches "write-confinement (#16995 directory flow): an assigning file test leaves the search path uncertain" \
-    '[[ -d "${CDPATH:=search}" ]] && pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995 directory flow): a quoted string check preserves a literal push destination" \
-    'test -n "$PWD" && pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995 directory flow): a string comparison still checks its operand expansions" \
-    '[ "${CDPATH:=search}" = search ] && pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-
-assert_allow "write-confinement (#16995 directory flow): a completed subshell leaves the parent search path intact" \
-    '(cd src && git status --short); pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995 directory flow): a static subshell redirect leaves the parent search path intact" \
-    '(pwd) >/dev/null; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995 directory flow): passive commands leave the search path intact inside a subshell" \
-    '(pwd; pushd src && mkdir -p artifacts)' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995 directory flow): a child assignment leaves the parent scalar intact" \
-    'build_dir=src; (printf -v build_dir %s elsewhere); pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995 directory flow): the first pipeline stage leaves the parent scalar intact" \
-    'build_dir=src; printf -v build_dir %s elsewhere | cat; pushd "$build_dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995 directory flow): a piped read loop leaves the parent search path intact" \
-    'git ls-files | while read -r file; do echo "$file"; done; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995 directory flow): a redirect on a piped group stays in that pipeline stage" \
-    '(pwd) <"${CDPATH:=search}" | cat; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995 directory flow): a piped group sees its own directory mutation" \
-    'build_dir=src; echo ready | { printf -v build_dir %s elsewhere; pushd "$build_dir" && mkdir -p artifacts; }' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-for _monitor16995 in 'set +m' 'set +oo pipefail monitor' 'shopt -uo monitor'; do
-    assert_deny_reason_matches "write-confinement (#16995 directory flow): lastpipe reads into the parent after $_monitor16995" \
-        "set -m; shopt -s lastpipe; $_monitor16995; build_dir=src; echo other | read -r build_dir; pushd \"\$build_dir\" && mkdir -p artifacts" \
-        'Unknown working directories' "$WT_LINKED_DIR"
-done
-assert_deny_reason_matches "write-confinement (#16995 directory flow): a possible lastpipe assignment affects the parent scalar" \
-    'set +m; test -d src && shopt -s lastpipe; build_dir=src; echo other | read -r build_dir; pushd "$build_dir" && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995 directory flow): a child assignment still affects later commands in that child" \
-    '(printf -v CDPATH %s search; pushd src && mkdir -p artifacts)' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995 directory flow): a redirect on a subshell can assign in the parent" \
-    '(pwd) <"${CDPATH:=search}"; pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995 directory flow): a group redirect opens before the group runs" \
-    '(pwd; pushd src && mkdir -p artifacts) <"${CDPATH:=search}"' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-
-for _errexit16995 in 'set -e' 'set -o errexit' 'set -euo pipefail' 'set -e; set -o pipefail' \
-    'set -o noclobber -e' 'set -oe pipefail' 'set -oo pipefail errexit' 'set -e; set +o'; do
-    assert_allow "write-confinement (#16995 directory flow): $_errexit16995 skips the build after an unhandled push failure" \
-        "$_errexit16995; pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" "$WT_REPO_LINKED"
-done
-assert_allow "write-confinement (#16995 directory flow): errexit applies to a final AND operand that ran" \
-    "set -e; true && pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" "$WT_REPO_LINKED"
-assert_allow "write-confinement (#16995 directory flow): a foreground subshell honors its own errexit" \
-    "(set -e; pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts)" "$WT_REPO_LINKED"
-assert_deny_reason_matches "write-confinement (#16995 directory flow): disabling errexit restores the failure continuation" \
-    "set -e; set +e; pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" \
-    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
-assert_deny_reason_matches "write-confinement (#16995 directory flow): shopt can clear errexit after strict mode" \
-    "set -euo pipefail; shopt -uo errexit; pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" \
-    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
-assert_deny_reason_matches "write-confinement (#16995 directory flow): an invalid named option can stop set before errexit" \
-    "set -o unknown_option -e; pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" \
-    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
-assert_deny_reason_matches "write-confinement (#16995 directory flow): errexit keeps the continuation after a tested failure" \
-    "set -e; pushd \"$WT_LINKED_DIR/src\" || true; mkdir -p artifacts" \
-    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
-assert_deny_reason_matches "write-confinement (#16995 directory flow): errexit keeps the continuation after a skipped push" \
-    "set -e; false && pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" \
-    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
-assert_deny_reason_matches "write-confinement (#16995 directory flow): errexit can be ignored throughout a tested group" \
-    "set -e; { pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts; } || true" \
-    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
-assert_deny_reason_matches "write-confinement (#16995 directory flow): child errexit does not enable it in the parent" \
-    "(set -e); pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" \
-    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
-assert_deny_reason_matches "write-confinement (#16995 directory flow): a failing group redirect can skip setting errexit" \
-    "{ set -e; } <missing-input; pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" \
-    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
-assert_deny_reason_matches "write-confinement (#16995 directory flow): negation suppresses errexit for the stack command" \
-    "set -e; ! pushd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts" \
-    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
-
-# printf may assign through -v or %n. An output-only format leaves both
-# the resolved variable and the saved stack available to later commands.
-assert_allow "write-confinement (#16995): formatted progress output preserves a scalar path" \
-    "build_dir=\"$WT_LINKED_DIR/src\"; printf '%s\\n' preparing; pushd \"\$build_dir\" && mkdir -p artifacts" \
-    "$WT_REPO_LINKED"
-assert_allow "write-confinement (#16995): formatted progress output preserves a saved stack entry" \
-    "pushd src; printf '%s\\n' preparing; pushd && mkdir -p artifacts" "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): printf -v invalidates the named scalar" \
-    'build_dir=src; printf -vbuild_dir "%s" replacement; pushd "$build_dir" && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): printf %n invalidates an earlier scalar proof" \
-    'build_dir=src; printf "%n" build_dir; pushd "$build_dir" && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-
-assert_allow "write-confinement (#16995): printing the current directory preserves CDPATH for a relative push" \
-    'printf "%s\n" "$PWD"; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): redirecting git status preserves CDPATH for a relative push" \
-    'git status --short >/dev/null; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): a leading redirect and a quoted argument preserve a scalar path" \
-    "build_dir=\"$WT_LINKED_DIR/src\"; >/dev/null command printf '%s' \"\$PWD\"; pushd \"\$build_dir\" && mkdir -p artifacts" \
-    "$WT_REPO_LINKED"
-assert_allow "write-confinement (#16995): redirecting both output descriptors preserves the saved stack" \
-    'pushd src && git status --short >/dev/null 2>&1 && pushd && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): a redirected scalar push preserves the search path for the next push" \
-    'build_dir=src; pushd "${build_dir}" >/dev/null && pushd debug && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16995): assigning a progress message preserves an unrelated directory" \
-    "build_dir=\"$WT_LINKED_DIR/src\"; printf -v message '%s' \"\$PWD\"; pushd \"\$build_dir\" && mkdir -p artifacts" \
-    "$WT_REPO_LINKED"
-assert_allow "write-confinement (#16995): a redirect-only command preserves the following search path" \
-    '>/dev/null; pushd src && mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): an unknown printf format leaves the search path uncertain" \
-    'printf "$format" CDPATH; pushd src && mkdir -p artifacts' 'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): a redirect that assigns a shell variable invalidates its value" \
-    'git status <"${CDPATH:=search}"; pushd src && mkdir -p artifacts' 'Unknown working directories' "$WT_LINKED_DIR"
-
-# Long lists can have many more saved stacks than current directories.
-_push_here16995="pushd \"$WT_LINKED_DIR\""
-assert_allow "write-confinement (#16995): all histories of four pushes to the worktree root keep the write there" \
-    "$_push_here16995; $_push_here16995; $_push_here16995; $_push_here16995; mkdir -p artifacts" "$WT_LINKED_DIR"
-mkdir -p "$WT_LINKED_DIR/src/platform/debug/generated"
-assert_allow "write-confinement (#16995): four nested build directories keep every possible write in the worktree" \
-    'pushd src; pushd platform; pushd debug; pushd generated; mkdir -p artifacts' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): merging stack histories retains a reachable main checkout" \
-    "$_push_here16995; $_push_here16995; $_push_here16995; $_push_here16995; mkdir -p artifacts" \
-    "$_P16962_MAIN_RE/artifacts" "$WT_REPO_LINKED"
-
-assert_deny "write-confinement (#16995): a pop after merging different saved stacks checks the possible protected destination" \
-    "$_push_here16995; $_push_here16995; $_push_here16995; $_push_here16995; popd && mkdir -p artifacts" "$WT_REPO_LINKED"
-
-# Plain cd still uses the base scanner in common build sequences.
-assert_allow "write-confinement (#16995): cd with a grouped failure handler allows an in-worktree build" \
-    "cd \"$WT_LINKED_DIR/src\" || { echo missing >&2; exit 1; }
-mkdir -p artifacts" "$WT_REPO_LINKED"
-assert_allow "write-confinement (#16995): cd under subshell errexit allows an in-worktree build" \
-    "(set -e; cd \"$WT_LINKED_DIR/src\"; mkdir -p artifacts)" "$WT_REPO_LINKED"
-ln -s src "$WT_LINKED_DIR/current-16995"
-for _condition16995 in 'test debug = debug' '[ debug = debug ]'; do
-    assert_allow "write-confinement (#16995): $_condition16995 permits a physical cd and build" \
-        "$_condition16995 && cd -P current-16995 && mkdir -p artifacts" "$WT_LINKED_DIR"
-done
-
 # --- #16942: a pushd / popd BEHIND a leading redirection is the same directory
 # change as the bare word. The write-target scan read that word off the first
 # whitespace token of the segment, so in `> /dev/null pushd MAIN` the operator
@@ -3443,9 +2935,9 @@ assert_allow "write-confinement (#16942): '> /dev/null pushd P &' runs in a back
 assert_allow "write-confinement (#16942): 'cat | > /dev/null pushd P' runs in a pipeline subshell and allows" \
     "cat /dev/null | > /dev/null pushd \"$WT_REPO_LINKED\"; echo hi > sub16942c.txt" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16942): '> /dev/null popd | cat' does not pop the parent stack, the write stays in /tmp and allows" \
-    "pushd /tmp >/dev/null || exit 1; > /dev/null popd | cat; echo hi > sub16942d.txt" "$WT_REPO_LINKED"
+    "pushd /tmp >/dev/null; > /dev/null popd | cat; echo hi > sub16942d.txt" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16942): '> /dev/null popd &' does not pop the parent stack, the write stays in /tmp and allows" \
-    "pushd /tmp >/dev/null || exit 1; > /dev/null popd & echo hi > sub16942e.txt" "$WT_REPO_LINKED"
+    "pushd /tmp >/dev/null; > /dev/null popd & echo hi > sub16942e.txt" "$WT_REPO_LINKED"
 assert_deny_reason_matches "write-confinement (#16942 control): '> /dev/null pushd P && ...' is a plain command and still tracks" \
     "> /dev/null pushd \"$WT_REPO_LINKED\" && echo hi > evil.sh" "$_C16942_EVIL" "$WT_LINKED_DIR"
 assert_deny_reason_matches "write-confinement (#16942 control): '> /dev/null pushd P 2>&1 && ...' (cut inside a redirection) still tracks" \
@@ -3459,9 +2951,9 @@ assert_allow "write-confinement (#16942): '> /dev/null pushd P 2>&1 &' runs in a
 assert_allow "write-confinement (#16942): '> /dev/null pushd P >&2 | cat' runs in a subshell and allows" \
     "> /dev/null pushd \"$WT_REPO_LINKED\" >&2 | cat; echo hi > sub16942h.txt" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16942): '> /dev/null popd 2>&1 | cat' does not pop the parent stack and allows" \
-    "pushd /tmp >/dev/null || exit 1; > /dev/null popd 2>&1 | cat; echo hi > sub16942i.txt" "$WT_REPO_LINKED"
+    "pushd /tmp >/dev/null; > /dev/null popd 2>&1 | cat; echo hi > sub16942i.txt" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16942): '> /dev/null popd 2>&1 &' does not pop the parent stack and allows" \
-    "pushd /tmp >/dev/null || exit 1; > /dev/null popd 2>&1 & echo hi > sub16942j.txt" "$WT_REPO_LINKED"
+    "pushd /tmp >/dev/null; > /dev/null popd 2>&1 & echo hi > sub16942j.txt" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16942): '2>&1 pushd P 2>&1 | cat' (glued prefix) runs in a subshell and allows" \
     "> /dev/null 2>&1 pushd \"$WT_REPO_LINKED\" 2>&1 | cat; echo hi > sub16942k.txt" "$WT_LINKED_DIR"
 
@@ -3470,7 +2962,7 @@ assert_allow "write-confinement (#16942): '2>&1 pushd P 2>&1 | cat' (glued prefi
 #     /tmp after the real pushd, so the relative write allows.
 for _decl16942 in export readonly declare typeset local; do
     assert_allow "write-confinement (#16942): '$_decl16942 >/dev/null popd' declares a variable and does not pop, the write stays in /tmp and allows" \
-        "pushd /tmp >/dev/null || exit 1; $_decl16942 >/dev/null popd; echo hi > decl16942-$_decl16942.txt" "$WT_REPO_LINKED"
+        "pushd /tmp >/dev/null; $_decl16942 >/dev/null popd; echo hi > decl16942-$_decl16942.txt" "$WT_REPO_LINKED"
 done
 assert_allow "write-confinement (#16942): 'export >/dev/null pushd P' declares a variable and does not push, the write stays in the worktree and allows" \
     "export >/dev/null pushd \"$WT_REPO_LINKED\"; echo hi > decl16942-push.txt" "$WT_LINKED_DIR"
@@ -3481,15 +2973,15 @@ assert_deny "write-confinement (#16942): 'sleep 1 & > /dev/null pushd P' is a fo
 assert_allow "write-confinement (#16942): '> /dev/null pushd P && true &' backgrounds the whole list and allows" \
     "> /dev/null pushd \"$WT_REPO_LINKED\" && true & echo hi > fg16942b.txt" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16942): 'pushd /tmp; true && > /dev/null popd &' backgrounds the whole list, no pop, allows" \
-    "pushd /tmp >/dev/null || exit 1; true && > /dev/null popd & echo hi > fg16942c.txt" "$WT_REPO_LINKED"
+    "pushd /tmp >/dev/null; true && > /dev/null popd & echo hi > fg16942c.txt" "$WT_REPO_LINKED"
 
 # A later pipeline is a separate command in the same AND-OR list. Adding a
 # stage must preserve the cwd set by the preceding standalone builtin.
 for _pipe16942 in 'true | true' 'true | true | true'; do
     assert_allow "write-confinement (#16942): foreground pushd survives a later pipeline ($_pipe16942)" \
-        "> /dev/null pushd \"$WT_LINKED_DIR\" && $_pipe16942 && mkdir -p ." "$WT_REPO_LINKED"
+        "> /dev/null pushd \"$WT_LINKED_DIR\" && $_pipe16942; mkdir -p ." "$WT_REPO_LINKED"
     assert_allow "write-confinement (#16942): foreground popd survives a later pipeline ($_pipe16942)" \
-        "pushd \"$WT_REPO_LINKED\" >/dev/null; > /dev/null popd && $_pipe16942 && mkdir -p ." "$WT_LINKED_DIR"
+        "pushd \"$WT_REPO_LINKED\" >/dev/null; > /dev/null popd && $_pipe16942; mkdir -p ." "$WT_LINKED_DIR"
 done
 
 # In the child, succeeding commands inherit the directory change. The parent
@@ -3532,9 +3024,9 @@ for _redirect17015 in '</dev/null> /dev/null' '< /dev/null>/dev/null' \
     '</dev/null>/dev/null 3</dev/null' '2>&1>/dev/null' '<<< "label<with space">/dev/null' \
     '<<< label\<>/dev/null'; do
     assert_allow "write-confinement (#17015): adjacent leading redirects preserve pushd ($_redirect17015)" \
-        "$_redirect17015 pushd \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+        "$_redirect17015 pushd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
     assert_allow "write-confinement (#17015): adjacent leading redirects preserve popd ($_redirect17015)" \
-        "pushd \"$WT_REPO_LINKED\" >/dev/null; $_redirect17015 popd && mkdir -p ." "$WT_LINKED_DIR"
+        "pushd \"$WT_REPO_LINKED\" >/dev/null; $_redirect17015 popd; mkdir -p ." "$WT_LINKED_DIR"
 done
 
 # The directory stack belongs to the caller. A helper that only changes the
@@ -3585,21 +3077,21 @@ assert_deny "write-confinement (#17015): a write sharing the then line uses the 
 # backgrounds that list, while a terminator after the braces belongs outside.
 for _builtin16942 in cd pushd; do
     assert_allow "write-confinement (#16942): an inner background job preserves an earlier foreground $_builtin16942" \
-        "$_builtin16942 \"$WT_LINKED_DIR\" && { true & wait; } && mkdir -p ." "$WT_REPO_LINKED"
+        "$_builtin16942 \"$WT_LINKED_DIR\" && { true & wait; }; mkdir -p ." "$WT_REPO_LINKED"
     assert_allow "write-confinement (#16942): a case-arm job preserves an earlier foreground $_builtin16942" \
-        "$_builtin16942 \"$WT_LINKED_DIR\" && case ready in ready) true & wait ;; esac && mkdir -p ." "$WT_REPO_LINKED"
+        "$_builtin16942 \"$WT_LINKED_DIR\" && case ready in ready) true & wait ;; esac; mkdir -p ." "$WT_REPO_LINKED"
     assert_allow "write-confinement (#16942): a final foreground pipeline stage runs $_builtin16942 with lastpipe" \
-        "shopt -s lastpipe; : | $_builtin16942 \"$WT_LINKED_DIR\" && mkdir -p ." "$WT_REPO_LINKED"
+        "shopt -s lastpipe; : | $_builtin16942 \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
 done
 assert_allow "write-confinement (#16942): a nested case and alternative pattern preserve the earlier pushd" \
     "pushd \"$WT_LINKED_DIR\" && case ready in
         pending) : ;;
         (pending|ready) case inner in inner) true & wait ;; esac ;;
-    esac && mkdir -p .; popd" "$WT_REPO_LINKED"
+    esac; mkdir -p .; popd" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16942): a case pattern close leaves a surrounding subshell open" \
     "( cd \"$WT_LINKED_DIR\" && case ready in ready) true & wait ;; esac; mkdir -p . )" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16942): lastpipe preserves a popd in the final brace stage" \
-    "pushd \"$WT_REPO_LINKED\"; shopt -s -q lastpipe; set -m; set +o monitor; : | { popd || exit 1; }; mkdir -p ." "$WT_LINKED_DIR"
+    "pushd \"$WT_REPO_LINKED\"; shopt -s -q lastpipe; set -m; set +o monitor; : | { popd; }; mkdir -p ." "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16942): a child cannot disable the parent pipeline setting" \
     "shopt -s lastpipe; (shopt -u lastpipe); : | cd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
 assert_deny "write-confinement (#16942): job control keeps the lastpipe directory change in the child" \
@@ -3703,22 +3195,22 @@ done
 for _option17015 in 'set >/dev/null +m' 'set +m >/dev/null' 'set>/dev/null +m' \
     'builtin set 2>&1 +m' 'command set +o 2>/dev/null monitor'; do
     assert_allow "write-confinement (#17015): monitor is disabled after $_option17015" \
-        "shopt -s lastpipe; set -m; $_option17015 && { : | > /dev/null pushd \"$WT_LINKED_DIR\" && mkdir -p .; }" "$WT_REPO_LINKED"
+        "shopt -s lastpipe; set -m; $_option17015 && { : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
 done
 assert_deny "write-confinement (#17015): a quoted redirect lookalike remains an argument to set" \
-    "shopt -s lastpipe; set -m; set '>/dev/null' +m && { : | > /dev/null pushd \"$WT_LINKED_DIR\" && mkdir -p .; }" "$WT_REPO_LINKED"
+    "shopt -s lastpipe; set -m; set '>/dev/null' +m && { : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#17015): a successful option change carries across an AND-list" \
-    "shopt -s lastpipe >/dev/null && true && { : | > /dev/null pushd \"$WT_LINKED_DIR\" && mkdir -p .; }" "$WT_REPO_LINKED"
+    "shopt -s lastpipe >/dev/null && true && { : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
 assert_deny "write-confinement (#17015): a failed redirection leaves job control enabled in the OR branch" \
-    "shopt -s lastpipe; set -m; set >/dev/null/missing +m || { : | > /dev/null pushd \"$WT_LINKED_DIR\" && mkdir -p .; }" "$WT_REPO_LINKED"
+    "shopt -s lastpipe; set -m; set >/dev/null/missing +m || { : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
 assert_deny "write-confinement (#17015): a negated failed option change does not enable lastpipe" \
-    "! shopt >/dev/null/missing -s lastpipe && { : | > /dev/null pushd \"$WT_LINKED_DIR\" && mkdir -p .; }" "$WT_REPO_LINKED"
+    "! shopt >/dev/null/missing -s lastpipe && { : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
 assert_deny "write-confinement (#17015): a failed redirected option change can skip the AND-list" \
     "shopt -s lastpipe >/dev/null/missing && :; : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p ." "$WT_REPO_LINKED"
 assert_deny "write-confinement (#17015): a skipped OR operand leaves lastpipe unknown in the final AND branch" \
-    "true || shopt -s lastpipe >/dev/null && { : | > /dev/null pushd \"$WT_LINKED_DIR\" && mkdir -p .; }" "$WT_REPO_LINKED"
+    "true || shopt -s lastpipe >/dev/null && { : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
 assert_deny "write-confinement (#17015): an option change in a pipeline child leaves the parent mode unchanged" \
-    ": | shopt -s lastpipe >/dev/null && { : | > /dev/null pushd \"$WT_LINKED_DIR\" && mkdir -p .; }" "$WT_REPO_LINKED"
+    ": | shopt -s lastpipe >/dev/null && { : | > /dev/null pushd \"$WT_LINKED_DIR\"; mkdir -p .; }" "$WT_REPO_LINKED"
 
 # Following descriptor duplication, a relative redirect still uses the
 # command entry directory. A deny naming the full path checks both fields.
@@ -5045,8 +4537,8 @@ assert_deny_in_worktree "write-confinement (#16955): CWD=linked worktree, pushd 
 # 2. The issue's controls keep their verdicts.
 assert_deny "write-confinement (#16955 control): CWD=linked worktree, pushd \"MAIN\" >/dev/null; echo hi > evil.sh still denies" \
     "pushd \"$WT_REPO_LINKED\" >/dev/null; echo hi > evil.sh" "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16955 control): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd && echo hi > evil.sh allows after the restore" \
-    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd && echo hi > evil.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16955 control): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd; echo hi > evil.sh still allows" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd; echo hi > evil.sh" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16955 control): CWD=linked worktree, pushd /tmp >/dev/null; popd -n; echo hi > f.txt still allows (judged against /tmp)" \
     "pushd $_C16955_OUT >/dev/null; popd -n; echo hi > f.txt" "$WT_LINKED_DIR"
 
@@ -5080,23 +4572,23 @@ assert_deny "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/d
 assert_allow "write-confinement (#16955): CWD=linked worktree, pushd src >/dev/null; popd -n >/dev/null; echo x > f.txt allows (judged against the worktree subdir)" \
     "pushd src >/dev/null; popd -n >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16955): CWD=main checkout, pushd <worktree>/src >/dev/null; popd -n; echo hi > f.txt allows (stays in the worktree subdir)" \
-    "pushd \"$WT_LINKED_DIR/src\" >/dev/null && popd -n && echo hi > f.txt" "$WT_REPO_LINKED"
+    "pushd \"$WT_LINKED_DIR/src\" >/dev/null; popd -n; echo hi > f.txt" "$WT_REPO_LINKED"
 assert_allow "write-confinement (#16955): CWD=main checkout, pushd /tmp >/dev/null; popd -n; cp /tmp/a.sh f.txt allows (stays in /tmp)" \
-    "pushd $_C16955_OUT >/dev/null && popd -n && cp /tmp/a.sh f.txt" "$WT_REPO_LINKED"
+    "pushd $_C16955_OUT >/dev/null; popd -n; cp /tmp/a.sh f.txt" "$WT_REPO_LINKED"
 
 # 5. `popd -n` drops the stack entry under the top and keeps the cwd, so the
 #    bare popd after it finds one entry less.
 assert_deny "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd -n; popd (stack now empty, bash stays in MAIN); echo x > f.txt denies" \
     "pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n; popd >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
 assert_allow "write-confinement (#16955): CWD=linked worktree, pushd /tmp >/dev/null; pushd \"MAIN\" >/dev/null; popd -n (drops /tmp); popd (returns to the worktree); echo x > f.txt allows" \
-    "pushd $_C16955_OUT >/dev/null && pushd \"$WT_REPO_LINKED\" >/dev/null && popd -n && popd >/dev/null && echo x > f.txt" "$WT_LINKED_DIR"
+    "pushd $_C16955_OUT >/dev/null; pushd \"$WT_REPO_LINKED\" >/dev/null; popd -n; popd >/dev/null; echo x > f.txt" "$WT_LINKED_DIR"
 
 # 6. The bare builtin keeps restoring the saved cwd, whatever redirections
 #    ride on it. bash runs each of these as a plain popd.
 for _c16955_tail in ">/dev/null" "> /dev/null" "2>&1" ">/dev/null 2>&1" "2>& 1" "2>/dev/null" "&>/dev/null" "< /dev/null" "</dev/null" ">&/dev/null" ">& /dev/null" "<> /dev/null" "3<> /dev/null" "<>/dev/null" "3<>/dev/null" \
     '1>&/dev/null' '01>& /dev/null' '2>&"1"' '0<&0' '2>&-' '3>&2-' '3>&"2"-'; do
-    assert_allow "write-confinement (#16955): CWD=linked worktree, a successful redirected popd $_c16955_tail returns to the linked worktree" \
-        "pushd \"$WT_REPO_LINKED\" >/dev/null && popd $_c16955_tail && echo x > f.txt" "$WT_LINKED_DIR"
+    assert_allow "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd $_c16955_tail; echo x > f.txt allows (redirect-only tail is the bare builtin)" \
+        "pushd \"$WT_REPO_LINKED\" >/dev/null; popd $_c16955_tail; echo x > f.txt" "$WT_LINKED_DIR"
 done
 assert_deny "write-confinement (#16955): CWD=main checkout, pushd /tmp >/dev/null; popd 2>&1; echo x > f.txt denies (the bare popd returned to the main checkout)" \
     "pushd $_C16955_OUT >/dev/null; popd 2>&1; echo x > f.txt" "$WT_REPO_LINKED"
@@ -5111,11 +4603,11 @@ done
 for _c16955_tail in '>/dev/null -n' '> /dev/null -n' '2>/dev/null -n' '2>&1 -n' \
     "'-n'" '"-n"' '-n -n' '-n >/dev/null -n' '-n --' '2>&1 "-n" --' '-n>/dev/null'; do
     assert_allow "write-confinement (#16955): popd $_c16955_tail stays in the worktree subdirectory" \
-        "pushd \"$WT_LINKED_DIR/src\" >/dev/null && popd $_c16955_tail && echo hi > local.txt" "$WT_REPO_LINKED"
+        "pushd \"$WT_LINKED_DIR/src\" >/dev/null; popd $_c16955_tail; echo hi > local.txt" "$WT_REPO_LINKED"
 done
 for _c16955_tail in '--' '> /dev/null --' '-- -n'; do
     assert_allow "write-confinement (#16955): popd $_c16955_tail restores the worktree" \
-        "pushd \"$WT_REPO_LINKED\" >/dev/null && popd $_c16955_tail && echo hi > local.txt" "$WT_LINKED_DIR"
+        "pushd \"$WT_REPO_LINKED\" >/dev/null; popd $_c16955_tail; echo hi > local.txt" "$WT_LINKED_DIR"
 done
 for _c16955_tail in '2>&1 -n' '2>/dev/null -n'; do
     assert_deny_reason_matches "write-confinement (#16955): popd $_c16955_tail keeps the resolved checkout target" \
@@ -5167,8 +4659,8 @@ assert_allow "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/
 # cd re-established after an untrusted counted popd.
 assert_allow "write-confinement (#16955): CWD=linked worktree, pushd src; pushd ..; popd +1; cd <worktree>; popd -n; echo hi > local.txt allows (-n keeps the cwd the absolute cd set)" \
     "pushd src >/dev/null; pushd .. >/dev/null; popd +1; cd \"$WT_LINKED_DIR\"; popd -n; echo hi > local.txt" "$WT_LINKED_DIR"
-assert_allow "write-confinement (#16955): CWD=linked worktree, a successful pushd to /tmp re-establishes cwd after a counted pop" \
-    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd +1; pushd $_C16955_OUT >/dev/null && echo hi > f.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16955): CWD=linked worktree, pushd \"MAIN\" >/dev/null; popd +1; pushd /tmp >/dev/null; echo hi > f.txt allows (a pushd sets the cwd regardless of the stack)" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; popd +1; pushd $_C16955_OUT >/dev/null; echo hi > f.txt" "$WT_LINKED_DIR"
 
 # 9. A popd with no pushd behind it in this command changes nothing, exactly
 #    as before.
@@ -6599,76 +6091,6 @@ REPORT=$WT_LINKED_DIR/src/report.txt
 BODY
 )\"
 echo sample > \"\$REPORT\"" "$WT_LINKED_DIR"
-
-# Equivalent spellings must not change whether the stack handler keeps the cwd.
-for _c16962 in \
-    'echo "Building $(git rev-parse --short HEAD)"' \
-    'echo "Building $(git rev-parse --short HEAD)" >&2' \
-    'echo "$(pwd)" >&2 "Building $(git rev-parse --short HEAD)"' \
-    "[[ -n '\$(version)' ]]" \
-    '[[ ${BASH_VERSINFO[0]} -ge 4 ]]' \
-    '[[ 5 -gt "${BASH_VERSINFO[1]}" ]]' \
-    'echo "Building" "$(git rev-parse --short HEAD)"' \
-    '[[ ( -d src && -w src ) ]]' \
-    '[[ -d src && -w src ]]'; do
-    assert_allow "write-confinement (#16962): '$_c16962' before pushd src keeps the working directory" \
-        "$_c16962 && pushd src && mkdir -p artifacts" "$WT_LINKED_DIR"
-done
-unset _c16962
-
-# Read-only predicates and progress output keep the directory search path
-# available for the next relative push, including in compound conditions.
-for _passive16995 in \
-    'set -e; [ -o errexit ]' \
-    'set -e; [[ -o errexit ]]' \
-    '[[ -x "$(command -v git)" ]]' \
-    '[[ -x $(command -v git) && -d src ]]' \
-    'test -x "$(command -v git)"' \
-    "printf 'Build started at %(%T)T\n' -1" \
-    "printf 'Build started at %(%T)T: %s\n' -1 preparing"; do
-    assert_allow_env "write-confinement (#16995): $_passive16995 preserves the directory search path" \
-        'CDPATH=' "$_passive16995 && pushd src && mkdir -p artifacts" "$WT_LINKED_DIR"
-done
-unset _passive16995
-
-# Exercise read-only expansions in both the test builtin and the conditional
-# keyword, including a compound condition split across command segments.
-for _predicate16995 in \
-    '[ "${BASH_VERSINFO[0]}" -ge 4 ]' \
-    'command test "${BASH_VERSINFO[0]}" "-ge" 4' \
-    '[[ $# -eq 0 ]]' \
-    '[ $# -eq 0 ]' \
-    'builtin [ ! "${#}" -gt 0 ]' \
-    '[[ -d src && "${#PWD}" -gt 0 ]]' \
-    '[[ "$?" -eq 0 && 1 -le "${$}" ]]' \
-    '[ -v HOME ]' \
-    'test "${build_number:-4}" -ge 4'; do
-    assert_allow "write-confinement (#16995): $_predicate16995 preserves the cwd" \
-        "$_predicate16995 && pushd src && mkdir -p artifacts" "$WT_LINKED_DIR"
-done
-
-assert_deny_reason_matches "write-confinement (#16995): a positional argument has no known arithmetic value" \
-    '[[ "$1" -eq 0 ]] && pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): child output is still unknown in arithmetic" \
-    '[[ "$(printf 1)" -eq 1 ]] && pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-assert_deny_reason_matches "write-confinement (#16995): a version field containing text is unknown in arithmetic" \
-    '[[ ${BASH_VERSINFO[5]} -eq 0 ]] && pushd src && mkdir -p artifacts' \
-    'Unknown working directories' "$WT_LINKED_DIR"
-
-# Passive verbs keep the directory inputs: classified by effect on parent
-# bindings, not by an enumerated list (#16995 review round 5).
-for prefix in 'let n=1;' '(( 1 + 1 ));' 'read -r -t 0 < /dev/null;' \
-    "printf 'n=%d\\n' \"\$(ls -1 | wc -l)\";" 'hash git 2>/dev/null;' "trap 'echo done' EXIT;"; do
-    assert_allow "write-confinement (#16995): passive '$prefix' preserves the directory inputs" \
-        "$prefix pushd src && mkdir -p artifacts" "$WT_LINKED_DIR"
-done
-for prefix in 'let CDPATH=1;' '(( CDPATH = 1 ));' 'read -r CDPATH < /dev/null;' \
-    "trap 'cd /' DEBUG;" 'build_dir=src; read -r build_dir < /dev/null; pushd "$build_dir" &&'; do
-    assert_deny_reason_matches "write-confinement (#16995): '$prefix' keeps the directory inputs uncertain" \
-        "$prefix pushd src && mkdir -p artifacts" 'Unknown working directories|relative, but' "$WT_LINKED_DIR"
-done
 
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"

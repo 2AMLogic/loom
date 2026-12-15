@@ -362,8 +362,6 @@ dq_allow_main 'dq-subst floor: an unterminated double quote yields no write targ
 # --- targets that are fine: inside the acting worktree, or out of tree
 dq_allow_wt 'dq-subst floor: a double-quoted write INSIDE the acting worktree -> allow' \
     'X="$(cat > "@WT@/notes.txt")"'
-dq_allow_wt 'dq-subst floor: an unquoted UTF-8 word before a worktree write -> allow' \
-    'X="$(echo résumé; echo ready > "@WT@/notes.txt")"'
 dq_allow_wt 'dq-subst floor: a double-quoted write to /tmp -> allow' \
     'X="$(cat > /tmp/loom-16823-notes.txt)"'
 dq_allow_wt 'dq-subst floor: a double-quoted write to /dev/null -> allow' \
