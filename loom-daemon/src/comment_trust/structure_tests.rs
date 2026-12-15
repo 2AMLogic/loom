@@ -194,13 +194,9 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
     (
         "worktree_ops/linked_pr_listing.rs",
         "probe",
-        "classify_open_linked_pr_rows(&rows, issue, owner_repo, &policy)",
+        "classify_open_linked_pr_rows(&rows, issue, owner_repo, &policy, github_urls)",
     ),
-    (
-        "worktree_ops/linked_pr_listing.rs",
-        "classify_open_linked_pr_rows",
-        "policy.known_untrusted(",
-    ),
+    ("worktree_ops/linked_pr_listing.rs", "link_facts", "policy.known_untrusted("),
     ("worktree_ops/gh.rs", "parse_open_linked_pr_trusted", "drop_untrusted_fork_prs("),
     // Posting-dedup of its own notice, not a control read.
     ("worktree_ops/gh.rs", "has_recent_orphan_comment", ""),

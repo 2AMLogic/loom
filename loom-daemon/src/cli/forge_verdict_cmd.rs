@@ -160,7 +160,7 @@ fn read_linked_issues(
         crate::comment_trust::records::fetch_issue_object(repo, &pr.to_string(), root, false)?;
     let body = pr_obj.get("body").and_then(Value::as_str).unwrap_or("");
     Some(
-        gate::linked_targets(body, hashes, repo)
+        gate::linked_targets(body, hashes, repo, gate::github_issue_urls(root))
             .into_iter()
             .map(|(gate::IssueRef { repo: name, number }, expected_body_sha)| {
                 // Each read goes to the issue's own repository: the PR's for
@@ -313,17 +313,21 @@ pub(crate) fn verdict_reconcile(
     let kind = verdict_or_exit("verdict-reconcile", verdict);
     let root = super::forge_identity_cmd::workspace();
     let (outcome, reads) = gate::reconcile_until_visible(
-        kind,
-        sha,
-        seen_opposite,
-        seen_same_max_id,
-        nonce,
         || {
-            crate::comment_trust::records::fetch_trusted_comments(
+            let comments = crate::comment_trust::records::fetch_trusted_comments(
                 repo,
                 &pr.to_string(),
                 &root,
                 false,
+            );
+            gate::reconcile(
+                kind,
+                sha,
+                seen_opposite,
+                seen_same_max_id,
+                nonce,
+                comments.as_deref(),
+                || read_labels(repo, pr, &root),
             )
         },
         crate::forge_retry::thread_sleep,
@@ -356,10 +360,163 @@ pub(crate) fn verdict_reconcile(
     std::process::exit(code)
 }
 
+/// The REST pull object on the configured forge. `None` when unreadable.
+fn read_pull(repo: &str, pr: u64, root: &Path) -> Option<Value> {
+    let path = format!("repos/{repo}/pulls/{pr}");
+    if crate::gitea_read::on_gitea(root) {
+        let (status, doc) = crate::gitea_read::read(root, &path).ok()?;
+        return (status == 200).then_some(doc);
+    }
+    crate::script_helpers::gh_read("verdict.proof_head", &["api", &path], root, false)
+        .ok_output()
+        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+}
+
+/// The issue row supplies Gitea's early label check and a fallback count when
+/// the pull omits its comment count.
+fn read_proof_issue(repo: &str, pr: u64, root: &Path) -> Option<Value> {
+    if crate::gitea_read::on_gitea(root) {
+        let (status, doc) =
+            crate::gitea_read::read(root, &format!("repos/{repo}/issues/{pr}")).ok()?;
+        return (status == 200).then_some(doc);
+    }
+    crate::comment_trust::records::fetch_issue_object(repo, &pr.to_string(), root, false)
+}
+
+fn comment_count(row: &Value) -> Option<usize> {
+    usize::try_from(row["comments"].as_u64()?).ok()
+}
+
+/// The PR's trusted comments on the configured forge. Validate the full
+/// listing, including IDs from untrusted authors, before using it as proof.
+fn read_trusted_comments<'a>(
+    repo: &str,
+    pr: u64,
+    root: &Path,
+    pull_count: Option<usize>,
+    issue_row: impl FnOnce() -> Option<&'a Value>,
+) -> Option<Vec<Value>> {
+    use crate::comment_trust::records::{
+        self,
+        pages::{RecordListing, RecordPage},
+    };
+
+    let page = if crate::gitea_read::on_gitea(root) {
+        records::fetch_gitea_comment_page(root, &format!("repos/{repo}/issues/{pr}/comments"))?
+    } else {
+        // gh follows pagination. Check IDs across all its pages together.
+        let bytes = records::fetch_comment_listing(repo, &pr.to_string(), root, false)?;
+        RecordPage {
+            records: crate::comment_trust::parse_listing(&bytes)?,
+            next: None,
+            total: None,
+            hidden: false,
+        }
+    };
+    let policy = crate::comment_trust::TrustPolicy::for_root(root);
+    // Only a listing with neither count needs the issue fallback. A failed
+    // fallback read cannot establish that the issue omitted its count.
+    let row_count = if page.total.is_none() && pull_count.is_none() {
+        comment_count(issue_row()?)
+    } else {
+        pull_count
+    };
+    let mut listing = RecordListing::default();
+    listing.read_page(|_| Some(page), |record| policy.trusts_json(record))?;
+    listing.into_complete_comments(row_count)
+}
+
+/// Whether the dispatcher's queue-membership read confirms `pr` is in the merge
+/// queue. Direct mode, Gitea, and an unreadable answer are all "not confirmed".
+fn in_merge_queue(repo: &str, pr: u64, root: &Path) -> bool {
+    use crate::forge_merge_queue::mode::{resolve_merge_mode, MergeMode};
+    if !matches!(resolve_merge_mode(root).map(|m| m.mode), Ok(MergeMode::Queue))
+        || crate::gitea_read::on_gitea(root)
+    {
+        return false;
+    }
+    let Ok(pr) = u32::try_from(pr) else {
+        return false;
+    };
+    let gh = crate::script_helpers::gh_cmd(root);
+    crate::forge_merge_queue::github::GhQueueApi::new(&gh.to_string_lossy(), repo)
+        .ok()
+        .and_then(|api| api.membership(&[pr]).get(&pr).copied())
+        .unwrap_or(false)
+}
+
+/// Resolve the dispatcher's issue links against live issue state. A PR can
+/// name a closed issue or another PR, neither of which supplies issue holds.
+fn protected_review_linked_labels(
+    repo: &str,
+    pr: u64,
+    pull: Option<&Value>,
+    root: &Path,
+) -> std::result::Result<crate::work_finder::step_item::LinkedIssueLabels, String> {
+    use crate::forge_pull_listing::RestPull;
+    use crate::work_finder::step_item::{branch_metadata_unverified, LinkedIssueLabels};
+    use crate::worktree_ops::linked_pr_listing::{link_facts, linked_issues};
+    use serde::Deserialize;
+    let pull = pull
+        .filter(|p| {
+            p["number"].as_u64() == Some(pr)
+                && p.get("body").is_some()
+                && p["head"]["ref"].as_str().is_some_and(|s| !s.is_empty())
+                && (p.pointer("/head/repo") == Some(&Value::Null)
+                    || p.pointer("/head/repo/full_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty()))
+        })
+        .and_then(|p| RestPull::deserialize(p).ok())
+        .ok_or_else(|| format!("PR #{pr}'s issue links could not be read"))?;
+    let policy = crate::comment_trust::TrustPolicy::for_root(root);
+    let (same_repo, untrusted) = link_facts(&pull, repo, &policy);
+    let links = linked_issues(
+        repo,
+        pull.body.as_deref(),
+        pull.head_ref.as_deref(),
+        same_repo,
+        untrusted,
+        gate::github_issue_urls(root),
+    );
+    let mut issues = Vec::new();
+    for &number in links.keys() {
+        let unread = || format!("linked issue #{number}'s state or labels could not be read");
+        let issue = crate::comment_trust::records::fetch_issue_object(
+            repo,
+            &number.to_string(),
+            root,
+            false,
+        )
+        .filter(|i| i["number"].as_u64() == Some(u64::from(number)))
+        .ok_or_else(unread)?;
+        if issue["pull_request"].is_object() || issue["state"] == "closed" {
+            continue;
+        }
+        if issue["state"] != "open" || !issue["pull_request"].is_null() {
+            return Err(unread());
+        }
+        let labels = gate::label_names(&issue).ok_or_else(unread)?;
+        issues.push((number, labels));
+    }
+    Ok(LinkedIssueLabels::new(
+        issues.iter().map(|(n, labels)| (*n, labels.as_slice())),
+        Some(&links),
+        branch_metadata_unverified(&pull),
+    ))
+}
+
 /// `forge verdict-proof` (#16709, read-only): are there approvals from two
 /// different runtimes at the PR's live head, read from its trusted comments?
-/// See [`gate::independent::prove`]; exits 0 COMPLETE, 10 INCOMPLETE, 1 UNREAD.
-pub(crate) fn verdict_proof(pr: u64, repo: Option<&str>, sha: Option<&str>) -> Result<()> {
+/// See [`gate::independent::prove`]; exits 0 COMPLETE (or NOOP under
+/// `--protected-second-review`), 10 INCOMPLETE, 1 UNREAD.
+pub(crate) fn verdict_proof(
+    pr: u64,
+    repo: Option<&str>,
+    sha: Option<&str>,
+    protected_second_review: bool,
+    for_runtime: Option<&str>,
+) -> Result<()> {
     // No `--repo` (Champion's `distinct-runtime-approvals` seam, #16712): the
     // checkout's own vetted origin, as `doctor-handback` resolves it.
     let cwd = std::env::current_dir()?;
@@ -375,36 +532,83 @@ pub(crate) fn verdict_proof(pr: u64, repo: Option<&str>, sha: Option<&str>) -> R
     };
     let repo = repo.as_str();
     let root = super::forge_identity_cmd::workspace();
-    let path = format!("repos/{repo}/pulls/{pr}");
-    let pull = crate::script_helpers::gh_read("verdict.proof_head", &["api", &path], &root, false)
-        .ok_output()
-        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
+    // Gitea exposes the early labels on its issue row. Keep that snapshot so
+    // a later count check can reuse it; other paths only fetch it on demand.
+    let issue = std::cell::LazyCell::new(|| read_proof_issue(repo, pr, &root));
+    if protected_second_review {
+        let labels = if crate::gitea_read::on_gitea(&root) {
+            issue.as_ref().and_then(gate::label_names)
+        } else {
+            read_labels(repo, pr, &root)
+        };
+        if let Some((line, code)) = labels
+            .as_deref()
+            .and_then(|labels| gate::independent::ordinary_approval_noop(repo, pr, labels))
+        {
+            println!("{line}");
+            std::process::exit(code)
+        }
+    }
+    let pull = read_pull(repo, pr, &root);
     let head = pull.as_ref().and_then(|d| {
         d.pointer("/head/sha")
             .and_then(Value::as_str)
             .map(str::to_string)
     });
+    let labels = pull
+        .as_ref()
+        .filter(|doc| doc.is_object())
+        .and_then(gate::label_names);
+    let pr_body = pull
+        .as_ref()
+        .and_then(|d| d.get("body"))
+        .and_then(Value::as_str);
     let comments =
-        crate::comment_trust::records::fetch_trusted_comments(repo, &pr.to_string(), &root, false);
-    let proof = gate::independent::prove(comments.as_deref(), head.as_deref(), sha);
-    // The proof never claims more than the labels do: an approval whose label
-    // transition did not hold (post-verdict.sh exit 8) leaves no `loom:pr`.
-    let proof = gate::independent::with_labels(proof, pull.as_ref().map(pull_labels).as_deref());
-    let (line, code) = proof.render(repo, pr);
+        read_trusted_comments(repo, pr, &root, pull.as_ref().and_then(comment_count), || {
+            issue.as_ref()
+        });
+    let (line, code) = if protected_second_review {
+        let thrash_heads = crate::hyperparams::review_thrash_heads(&root);
+        let extra_skip_labels = crate::work_finder::resolve_extra_skip_labels_with_config(
+            &crate::work_finder::read_work_finder_config(&root),
+        );
+        let owns_judge_lease = labels
+            .as_ref()
+            .is_some_and(|labels| labels.iter().any(|label| label == "loom:reviewing"))
+            && comments
+                .as_deref()
+                .is_some_and(super::pr_lease::owns_judge_lease);
+        gate::independent::protected_second_review(
+            &gate::independent::ProtectedSecondReview {
+                repo,
+                pr,
+                pr_state: pull
+                    .as_ref()
+                    .and_then(|d| d.get("state"))
+                    .and_then(Value::as_str),
+                comments: comments.as_deref(),
+                live_head: head.as_deref(),
+                expected_sha: sha,
+                labels: labels.as_deref(),
+                extra_skip_labels: &extra_skip_labels,
+                owns_judge_lease,
+                supports_independent_review: !crate::gitea_read::on_gitea(&root),
+                pr_body,
+                for_runtime,
+                thrash_heads,
+            },
+            || protected_review_linked_labels(repo, pr, pull.as_ref(), &root),
+            || in_merge_queue(repo, pr, &root),
+        )
+    } else {
+        let proof = gate::independent::prove(comments.as_deref(), head.as_deref(), sha);
+        // The proof never claims more than the labels do: an approval whose label
+        // transition did not hold (post-verdict.sh exit 8) leaves no `loom:pr`.
+        let proof = gate::independent::with_labels(proof, labels.as_deref());
+        proof.render(repo, pr)
+    };
     println!("{line}");
     std::process::exit(code)
-}
-
-/// The label names on a REST pull object (`labels[].name`).
-fn pull_labels(pull: &Value) -> Vec<String> {
-    pull.get("labels")
-        .and_then(Value::as_array)
-        .map(|ls| {
-            ls.iter()
-                .filter_map(|l| l.get("name").and_then(Value::as_str).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// `forge verdict-labels`.

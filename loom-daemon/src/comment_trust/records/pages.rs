@@ -100,12 +100,19 @@ impl<C> RecordListing<C> {
         self.next.is_some()
     }
 
-    pub(crate) fn count(&self) -> usize {
-        self.ids.len()
-    }
-
-    /// The listing size the forge advertised, if it advertised one.
-    pub(crate) fn total(&self) -> Option<usize> {
-        self.total
+    /// Finish an issue comment listing. Its endpoint total takes precedence:
+    /// Gitea's issue count can also include formal reviews. Without a total,
+    /// compare the available row count against every distinct ID, including
+    /// comments excluded by the trust policy.
+    pub(crate) fn into_complete_comments(self, row_count: Option<usize>) -> Option<Vec<Value>> {
+        if self.has_continuation()
+            || self
+                .total
+                .or(row_count)
+                .is_some_and(|n| n != self.ids.len())
+        {
+            return None;
+        }
+        Some(self.records)
     }
 }

@@ -378,9 +378,16 @@ pub struct PullMarkers {
 
 pub use crate::verdict_gate::independent::SecondReview;
 
-/// One repository's lanes this tick.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Repository facts used to classify a tick.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoInput {
+    /// The base repository's `owner/repo` for qualified issue links. An
+    /// omitted slug allows bare local references only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub slug: String,
+    /// Whether this repository is on GitHub.com, where full issue URLs can link it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub github_issue_urls: bool,
     /// `main` counts as red ([`super::RedMainLane::is_red`]).
     #[serde(default)]
     pub main_red: bool,
@@ -700,10 +707,12 @@ pub fn classify(inputs: &Inputs) -> Vec<Item> {
         .iter()
         .map(|p| {
             let linked = linked_issues(
+                &inputs.repo.slug,
                 p.body.as_deref(),
                 p.head_ref.as_deref(),
                 p.same_repo,
                 p.author_untrusted,
+                inputs.repo.github_issue_urls,
             );
             let open = linked
                 .into_iter()
@@ -872,36 +881,34 @@ fn classify_item(
     let issue_labels = issue
         .map(|i| canonical_labels(&i.labels))
         .unwrap_or_default();
-    let linked_labels: Vec<Vec<String>> =
-        linked.iter().map(|i| canonical_labels(&i.labels)).collect();
     let pr_labels = pr.map(|p| canonical_labels(&p.labels)).unwrap_or_default();
     let lane = if inputs.repo.main_red && issue.is_some_and(|i| i.red_fix) {
         Lane::RedMain
     } else {
         Lane::Normal
     };
-    let linked_hold = pr_links.and_then(|links| {
-        linked_operator_hold(links, pr.is_some_and(|p| p.linkage_unverified), |n| {
-            linked
-                .iter()
-                .any(|i| i.number == n && super::is_operator_hold(&i.labels))
-        })
-    });
+    let linked_labels = LinkedIssueLabels::new(
+        linked.iter().map(|i| (i.number, i.labels.as_slice())),
+        pr_links,
+        pr.is_some_and(|p| p.linkage_unverified),
+    );
     let operator_on_pr = super::is_operator_hold(&pr_labels);
-    let holding_issue = match linked_hold {
+    let holding_issue = match linked_labels.operator_hold {
         Some(LinkedOperatorHold::JoinedIssue(number)) if !operator_on_pr => Some(number),
         _ => None,
     };
-    let labels = Labels {
-        operator_held: operator_on_pr
-            || (pr_links.is_none() && super::is_operator_hold(&issue_labels))
-            || holding_issue.is_some(),
-        operator_link_unverified: linked_hold == Some(LinkedOperatorHold::Unverified),
-        issue: &issue_labels,
-        linked: &linked_labels,
-        pr: &pr_labels,
+    let direct_operator_hold =
+        operator_on_pr || (pr_links.is_none() && super::is_operator_hold(&issue_labels));
+    let (state, verdict) = match linked_labels.label_pass(
+        &pr_labels,
+        direct_operator_hold,
+        pr.is_some(),
+        &inputs.host.extra_skip_labels,
+        None,
+    ) {
+        Some((state, reason)) => (state, Verdict::Pass(reason)),
+        None => decide(issue, pr, &issue_labels, &pr_labels, shared, inputs),
     };
-    let (state, verdict) = decide(issue, pr, &labels, shared, inputs);
     let lane = match verdict {
         Verdict::Step(Step::Builder) if state == ItemState::Blocked => Lane::Capability,
         _ => lane,
@@ -929,50 +936,87 @@ fn classify_item(
     }
 }
 
-/// One item's canonical labels.
-struct Labels<'a> {
-    /// The item's own issue.
-    issue: &'a [String],
-    /// The open issues read by the frozen, hard exclusion and claim gates.
-    linked: &'a [Vec<String>],
-    operator_held: bool,
-    operator_link_unverified: bool,
-    /// The item's PR.
-    pr: &'a [String],
+/// Live labels of the open issues linked to one item. Both step dispatch and
+/// a targeted protected Judge apply the same label gates before admitting it.
+#[derive(Default)]
+pub(crate) struct LinkedIssueLabels {
+    labels: Vec<Vec<String>>,
+    operator_hold: Option<LinkedOperatorHold>,
 }
 
-/// The §4.1 table, in order (module docs).
+impl LinkedIssueLabels {
+    pub(crate) fn new<'a>(
+        issues: impl Iterator<Item = (u32, &'a [String])>,
+        links: Option<&BTreeMap<u32, LinkageKind>>,
+        linkage_unverified: bool,
+    ) -> Self {
+        let mut held = BTreeSet::new();
+        let labels = issues
+            .map(|(number, labels)| {
+                if super::is_operator_hold(labels) {
+                    held.insert(number);
+                }
+                canonical_labels(labels)
+            })
+            .collect();
+        let operator_hold = links.and_then(|links| {
+            linked_operator_hold(links, linkage_unverified, |n| held.contains(&n))
+        });
+        Self {
+            labels,
+            operator_hold,
+        }
+    }
+
+    /// Evaluate the direct and linked labels in dispatcher priority order.
+    /// A Judge may reattach to its own PR claim, never to a linked issue's claim.
+    pub(crate) fn label_pass(
+        &self,
+        pr: &[String],
+        direct_operator_hold: bool,
+        pr_open: bool,
+        skips: &[String],
+        own_pr_claim: Option<&str>,
+    ) -> Option<(ItemState, PassReason)> {
+        use PassReason as P;
+        let any = |f: &dyn Fn(&[String]) -> bool| f(pr) || self.labels.iter().any(|l| f(l));
+        if any(&|l| has(l, FROZEN)) {
+            return Some((ItemState::Frozen, P::Frozen));
+        }
+        if direct_operator_hold
+            || matches!(self.operator_hold, Some(LinkedOperatorHold::JoinedIssue(_)))
+        {
+            return Some((ItemState::Operator, P::Operator));
+        }
+        if self.operator_hold == Some(LinkedOperatorHold::Unverified) {
+            return Some((ItemState::Operator, P::OperatorLinkUnverified));
+        }
+        if any(&crate::hard_exclusion::is_hard_excluded) {
+            return Some((ItemState::Excluded, P::HardExclusion));
+        }
+        if any(&|l| has_host_skip_label(l, skips)) {
+            return Some((ItemState::Excluded, P::HostSkipLabel));
+        }
+        if is_claimed(pr, true, own_pr_claim)
+            || self.labels.iter().any(|l| is_claimed(l, pr_open, None))
+        {
+            return Some((ItemState::Claimed, P::Claimed));
+        }
+        None
+    }
+}
+
+/// The §4.1 table after the shared label gates, in order (module docs).
 fn decide(
     issue: Option<&IssueInput>,
     pr: Option<&PullInput>,
-    labels: &Labels<'_>,
+    issue_labels: &[String],
+    pr_labels: &[String],
     shared: bool,
     inputs: &Inputs,
 ) -> (ItemState, Verdict) {
     use PassReason as P;
     let pass = |s: ItemState, r: PassReason| (s, Verdict::Pass(r));
-    let any = |f: &dyn Fn(&[String]) -> bool| f(labels.pr) || labels.linked.iter().any(|l| f(l));
-
-    if any(&|l| has(l, FROZEN)) {
-        return pass(ItemState::Frozen, P::Frozen);
-    }
-    if labels.operator_held {
-        return pass(ItemState::Operator, P::Operator);
-    }
-    if labels.operator_link_unverified {
-        return pass(ItemState::Operator, P::OperatorLinkUnverified);
-    }
-    if any(&crate::hard_exclusion::is_hard_excluded) {
-        return pass(ItemState::Excluded, P::HardExclusion);
-    }
-    let skips = &inputs.host.extra_skip_labels;
-    if !skips.is_empty() && any(&|l| l.iter().any(|x| skips.contains(x))) {
-        return pass(ItemState::Excluded, P::HostSkipLabel);
-    }
-    let pr_open = pr.is_some();
-    if is_claimed(labels.pr, true) || labels.linked.iter().any(|l| is_claimed(l, pr_open)) {
-        return pass(ItemState::Claimed, P::Claimed);
-    }
     if let Some(pr) = pr {
         if pr.queued {
             return pass(ItemState::Queued, P::Queued);
@@ -980,12 +1024,12 @@ fn decide(
         if shared {
             return pass(ItemState::SharedPr, P::SharedPr);
         }
-        return decide_pr(pr, labels.pr);
+        return decide_pr(pr, pr_labels);
     }
     let Some(issue) = issue else {
         return pass(ItemState::NoStage, P::NoStage);
     };
-    decide_issue(issue, labels.issue, &inputs.host)
+    decide_issue(issue, issue_labels, &inputs.host)
 }
 
 /// Doctor candidates with a stackable or unknown base need a trusted thread
@@ -1170,19 +1214,25 @@ fn is_proposal(labels: &[String]) -> bool {
     })
 }
 
-/// A live claim among `labels`: any registry `claim` label, except the issue's
-/// `loom:building` once a PR is open (it stays until the closing merge).
-fn is_claimed(labels: &[String], building_is_not_a_claim: bool) -> bool {
+fn has_host_skip_label(labels: &[String], skips: &[String]) -> bool {
+    !skips.is_empty() && labels.iter().any(|label| skips.contains(label))
+}
+
+/// A registry claim label blocks work, except `loom:building` once a PR is
+/// open (it stays until the closing merge) and the caller's own claim label.
+fn is_claimed(labels: &[String], pr_open: bool, own_claim_label: Option<&str>) -> bool {
     let claims = Registry::embedded().with_kind("claim");
-    labels
-        .iter()
-        .any(|l| claims.contains(&l.as_str()) && !(building_is_not_a_claim && l == BUILDING))
+    labels.iter().any(|l| {
+        claims.contains(&l.as_str())
+            && !(pr_open && l == BUILDING)
+            && Some(l.as_str()) != own_claim_label
+    })
 }
 
 /// `labels` with every retired name read as its replacement (dropped when it
 /// has none), and the replacement's `also_remove` labels dropped (#11795,
 /// #11860), through the registry.
-fn canonical_labels(labels: &[String]) -> Vec<String> {
+pub(crate) fn canonical_labels(labels: &[String]) -> Vec<String> {
     let reg = Registry::embedded();
     let mut out: Vec<String> = Vec::with_capacity(labels.len());
     let mut drop: BTreeSet<String> = BTreeSet::new();
