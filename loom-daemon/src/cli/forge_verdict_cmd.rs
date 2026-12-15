@@ -400,17 +400,17 @@ pub(crate) fn verdict_proof(
         crate::comment_trust::records::fetch_trusted_comments(repo, &pr.to_string(), &root, false);
     let (line, code) = if protected_second_review {
         let thrash_heads = crate::hyperparams::review_thrash_heads(&root);
-        gate::independent::protected_second_review(
+        gate::independent::protected_second_review(&gate::independent::ProtectedSecondReview {
             repo,
             pr,
-            comments.as_deref(),
-            head.as_deref(),
-            sha,
-            labels.as_deref(),
+            comments: comments.as_deref(),
+            live_head: head.as_deref(),
+            expected_sha: sha,
+            labels: labels.as_deref(),
             pr_body,
             for_runtime,
             thrash_heads,
-        )
+        })
     } else {
         let proof = gate::independent::prove(comments.as_deref(), head.as_deref(), sha);
         // The proof never claims more than the labels do: an approval whose label

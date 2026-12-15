@@ -1161,11 +1161,13 @@ pub(crate) enum ForgeAction {
     /// and a comment with no (or an `unknown`) runtime counts for nothing.
     /// Prints `LOOM-VERDICT-PROOF COMPLETE|INCOMPLETE|UNREAD …`; exits 0, 10
     /// (keep waiting for review: the line names what is missing) or 1.
+    ///
     /// With `--protected-second-review`, exits 10 ONLY when the PR is currently
     /// eligible for a protected-merge Judge review by `--for-runtime` (else
-    /// `LOOM_RUNTIME`), mirroring the dispatcher's own `ProtectedHold::Waiting`
-    /// + `!doctor_stopped` + `second_review_wanted` gate; exits 0 (`NOOP`)
+    /// `LOOM_RUNTIME`), mirroring the dispatcher's own `ProtectedHold::Waiting`,
+    /// `!doctor_stopped` and `second_review_wanted` gate; exits 0 (`NOOP`)
     /// otherwise and 1 on a failed read.
+    ///
     /// `--sha` is the head the caller means; a PR that has moved off it is
     /// INCOMPLETE (stale-head). Also spelled `distinct-runtime-approvals
     /// <pr> --head S`, the seam Champion's protected-merge path calls (#16712).

@@ -406,17 +406,17 @@ fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
         })
     };
     let eval = |cs: &[Value], ls: &[String], body: &str, rt: Option<&str>, thrash: usize| {
-        protected_second_review(
-            "owner/repo",
-            42,
-            Some(cs),
-            Some(HEAD),
-            None,
-            Some(ls),
-            Some(body),
-            rt,
-            thrash,
-        )
+        protected_second_review(&ProtectedSecondReview {
+            repo: "owner/repo",
+            pr: 42,
+            comments: Some(cs),
+            live_head: Some(HEAD),
+            expected_sha: None,
+            labels: Some(ls),
+            pr_body: Some(body),
+            for_runtime: rt,
+            thrash_heads: thrash,
+        })
     };
 
     // 1. Ordinary `loom:pr` without `loom:blocked` / hold: NOOP (exit 0).
@@ -431,12 +431,18 @@ fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
     assert_eq!(rc, 10, "{line}");
     assert!(line.contains("awaiting-second-runtime"), "{line}");
 
-    // 3. Waiting critical-file hold with uppercase short SHA: INCOMPLETE (exit 10).
+    // 3. Waiting critical-file hold with lowercase short SHA: INCOMPLETE (exit 10);
+    //    uppercase `champion:hold-state` markers are unseen by `hold_state::recorded_head`
+    //    and `step_dispatch`, so the gate stays faithful to dispatch (NOOP, exit 0).
     let mut cf_cs = one_bound.clone();
+    cf_cs.push(waiting_hold("<!-- champion:critical-file-hold -->", "waiting", &HEAD[..7]));
+    let (line, rc) = eval(&cf_cs, &held_labels, "", Some("codex"), 5);
+    assert_eq!(rc, 10, "{line}");
+
+    let mut upper_cs = one_bound.clone();
     let upper_short = HEAD[..7].to_ascii_uppercase();
-    cf_cs.push(waiting_hold("<!-- champion:critical-file-hold -->", "waiting", &upper_short));
-    let (_, rc) = eval(&cf_cs, &held_labels, "", Some("codex"), 5);
-    assert_eq!(rc, 10);
+    upper_cs.push(waiting_hold("<!-- champion:critical-file-hold -->", "waiting", &upper_short));
+    assert_eq!(eval(&upper_cs, &held_labels, "", Some("codex"), 5).1, 0);
 
     // 4. Protected hold in `state=operator` or `state=independent`: NOOP (exit 0).
     for non_waiting in ["operator", "independent"] {
@@ -471,19 +477,25 @@ fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
 
     // 7. Doctor-cycle-capped (marker or legacy line) or review-thrash-stopped: NOOP (exit 0).
     let mut capped = waiting_cs.clone();
-    capped.push(json!({"id": 70, "body": "<!-- champion:doctor-cycle-cap -->\ncapped"}));
+    capped.push(json!({"id": 70, "body": "<!-- loom:doctor-cycle-cap -->\ncapped"}));
     assert_eq!(eval(&capped, &held_labels, hold_body, Some("codex"), 5).1, 0);
+
+    let mut legacy_capped = waiting_cs.clone();
+    legacy_capped.push(json!({
+        "id": 71,
+        "body": "PR #42 blocked: doctor cycle exhausted after 3 Doctor→Judge round(s)."
+    }));
+    assert_eq!(eval(&legacy_capped, &held_labels, hold_body, Some("codex"), 5).1, 0);
 
     let mut thrash_cs = Vec::new();
     thrash_cs.push(verdict(1, OLD, "changes-requested", Some("claude"), "step-judge-7-1"));
-    thrash_cs.push(verdict(
-        2,
-        "2222222222222222222222222222222222222222",
-        "changes-requested",
-        Some("codex"),
-        "step-judge-7-2",
-    ));
     thrash_cs.extend(waiting_cs.clone());
+    thrash_cs.push(json!({
+        "id": 72,
+        "body": format!(
+            "<!-- RATIFY-KEY: ee verdict=changes-requested block=owner/repo#42 sha={HEAD} reviewer=ee-bot date=2026-12-15 -->"
+        ),
+    }));
     assert_eq!(eval(&thrash_cs, &held_labels, hold_body, Some("codex"), 2).1, 0);
 
     // 8. Superseding human park record in PR body, or operator/frozen/review-requested label: NOOP (exit 0).
@@ -494,6 +506,7 @@ fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
     for extra in [
         "loom:operator",
         "loom:frozen",
+        "loom:sequenced",
         "loom:review-requested",
         "loom:changes-requested",
     ] {
@@ -537,17 +550,17 @@ fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
 
     // 11. Unread inputs return UNREAD (exit 1).
     assert_eq!(
-        protected_second_review(
-            "owner/repo",
-            42,
-            None,
-            Some(HEAD),
-            None,
-            Some(&held_labels),
-            None,
-            Some("codex"),
-            5
-        )
+        protected_second_review(&ProtectedSecondReview {
+            repo: "owner/repo",
+            pr: 42,
+            comments: None,
+            live_head: Some(HEAD),
+            expected_sha: None,
+            labels: Some(&held_labels),
+            pr_body: None,
+            for_runtime: Some("codex"),
+            thrash_heads: 5,
+        })
         .1,
         1
     );

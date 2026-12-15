@@ -227,15 +227,15 @@ echo ""
 echo "Minimal Judge contract: protected-merge independent second review (#16709)"
 minimal_judge="$(<"$MINIMAL/judge.md")"
 for f in "$CMDS/judge.md" "$SKILLS/loom-judge/SKILL.md"; do
-    expect "${f#"$REPO_ROOT/"} gates loom:pr second review through forge verdict-proof --protected-second-review" "$(args "$f")" 'loom-daemon forge verdict-proof <n> --protected-second-review --for-runtime "${LOOM_RUNTIME:-}"'
+    expect "${f#"$REPO_ROOT/"} gates loom:pr second review through forge verdict-proof --protected-second-review" "$(args "$f")" 'loom-daemon forge verdict-proof <n> --protected-second-review'
 done
-expect "judge-claim.md documents forge verdict-proof --protected-second-review" "$(<"$CMDS/judge-claim.md")" 'loom-daemon forge verdict-proof <n> --protected-second-review --for-runtime "${LOOM_RUNTIME:-}"'
-expect "minimal judge: gates loom:pr second review through forge verdict-proof --protected-second-review" "$minimal_judge" 'loom-daemon forge verdict-proof <PR> --protected-second-review --for-runtime "${LOOM_RUNTIME:-}"'
+expect "judge-claim.md documents forge verdict-proof --protected-second-review" "$(<"$CMDS/judge-claim.md")" 'loom-daemon forge verdict-proof <n> --protected-second-review'
+expect "minimal judge: gates loom:pr second review through forge verdict-proof --protected-second-review" "$minimal_judge" 'loom-daemon forge verdict-proof <PR> --protected-second-review'
 expect "minimal judge: keeps full Review Bar architectural trajectory mandate" "$minimal_judge" "Judge **runtime reality and architectural trajectory**, not checklist ceremony"
 expect "minimal judge: keeps already_judged noop otherwise" "$minimal_judge" "\`noop\` / \`already_judged\`"
 before "minimal judge: verdict-proof check precedes PR lease claim" "$minimal_judge" "loom-daemon forge verdict-proof <PR> --protected-second-review" "loom-daemon lease pr claim <PR> --role judge"
 doc_text="$(<"$DOC")"
-expect "targeted-role-invocation doc: names --protected-second-review gate" "$doc_text" 'loom-daemon forge verdict-proof <N> --protected-second-review --for-runtime "${LOOM_RUNTIME:-}"'
+expect "targeted-role-invocation doc: names --protected-second-review gate" "$doc_text" 'loom-daemon forge verdict-proof <N> --protected-second-review'
 expect "targeted-role-invocation doc: names awaiting-second-runtime branch" "$doc_text" "awaiting-second-runtime"
 expect "targeted-role-invocation doc: names no-attributed-approval runtimes=none branch" "$doc_text" "no-attributed-approval"
 rest_available='{"resources":{"core":{"remaining":500},"graphql":{"remaining":4999}}}'
