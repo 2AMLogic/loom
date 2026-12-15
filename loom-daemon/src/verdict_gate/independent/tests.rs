@@ -390,3 +390,165 @@ fn a_bound_approval_one_runtime_short_asks_for_a_second_review() {
     ]);
     assert_eq!(second_review_wanted(&cs, HEAD).map(|r| r.head), Some(HEAD.to_string()));
 }
+
+#[test]
+fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
+    let first = verdict(10, HEAD, "approved", Some("claude"), "step-judge-7-100");
+    let one_bound = dispatched(std::slice::from_ref(&first));
+    let mk_labels = |ls: &[&str]| ls.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    let held_labels = mk_labels(&["loom:pr", "loom:blocked"]);
+    let hold_body =
+        "<!-- loom:park Blocked by: (unstated) by=champion reason=\"champion merge-risk hold\" -->";
+    let waiting_hold = |kind_marker: &str, state: &str, sha: &str| {
+        json!({
+            "id": 50,
+            "body": format!("{kind_marker}\n<!-- champion:hold-state head={sha} -->\n<!-- champion:protected-merge state={state} head={sha} -->"),
+        })
+    };
+    let eval = |cs: &[Value], ls: &[String], body: &str, rt: Option<&str>, thrash: usize| {
+        protected_second_review(
+            "owner/repo",
+            42,
+            Some(cs),
+            Some(HEAD),
+            None,
+            Some(ls),
+            Some(body),
+            rt,
+            thrash,
+        )
+    };
+
+    // 1. Ordinary `loom:pr` without `loom:blocked` / hold: NOOP (exit 0).
+    let (line, rc) = eval(&one_bound, &mk_labels(&["loom:pr"]), "", Some("codex"), 5);
+    assert_eq!(rc, 0, "{line}");
+    assert!(line.contains("NOOP"), "{line}");
+
+    // 2. Waiting merge-risk hold at live head + distinct runtime: INCOMPLETE (exit 10).
+    let mut waiting_cs = one_bound.clone();
+    waiting_cs.push(waiting_hold("<!-- champion:merge-risk-hold -->", "waiting", HEAD));
+    let (line, rc) = eval(&waiting_cs, &held_labels, hold_body, Some("codex"), 5);
+    assert_eq!(rc, 10, "{line}");
+    assert!(line.contains("awaiting-second-runtime"), "{line}");
+
+    // 3. Waiting critical-file hold with uppercase short SHA: INCOMPLETE (exit 10).
+    let mut cf_cs = one_bound.clone();
+    let upper_short = HEAD[..7].to_ascii_uppercase();
+    cf_cs.push(waiting_hold("<!-- champion:critical-file-hold -->", "waiting", &upper_short));
+    let (_, rc) = eval(&cf_cs, &held_labels, "", Some("codex"), 5);
+    assert_eq!(rc, 10);
+
+    // 4. Protected hold in `state=operator` or `state=independent`: NOOP (exit 0).
+    for non_waiting in ["operator", "independent"] {
+        let mut cs = one_bound.clone();
+        cs.push(waiting_hold("<!-- champion:merge-risk-hold -->", non_waiting, HEAD));
+        let (line, rc) = eval(&cs, &held_labels, hold_body, Some("codex"), 5);
+        assert_eq!(rc, 0, "{non_waiting}: {line}");
+        assert!(line.contains("not-waiting-protected-hold"), "{line}");
+    }
+
+    // 5. Waiting hold later reassessed to `state=operator` (including after an unknown state token).
+    let mut reassessed = waiting_cs.clone();
+    reassessed.push(json!({
+        "id": 60,
+        "body": format!("<!-- champion:protected-assessment kind=merge-risk -->\n<!-- champion:protected-merge state=operator head={HEAD} -->"),
+    }));
+    assert_eq!(eval(&reassessed, &held_labels, hold_body, Some("codex"), 5).1, 0);
+
+    let mut unknown_above_waiting = one_bound.clone();
+    unknown_above_waiting.push(json!({
+        "id": 50,
+        "body": format!("<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=future-token head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"),
+    }));
+    assert_eq!(eval(&unknown_above_waiting, &held_labels, hold_body, Some("codex"), 5).1, 10);
+
+    // 6. Stale waiting hold head: NOOP (exit 0).
+    let mut stale_hold = one_bound.clone();
+    stale_hold.push(waiting_hold("<!-- champion:merge-risk-hold -->", "waiting", OLD));
+    let (line, rc) = eval(&stale_hold, &held_labels, hold_body, Some("codex"), 5);
+    assert_eq!(rc, 0, "{line}");
+    assert!(line.contains("stale-hold-head"), "{line}");
+
+    // 7. Doctor-cycle-capped (marker or legacy line) or review-thrash-stopped: NOOP (exit 0).
+    let mut capped = waiting_cs.clone();
+    capped.push(json!({"id": 70, "body": "<!-- champion:doctor-cycle-cap -->\ncapped"}));
+    assert_eq!(eval(&capped, &held_labels, hold_body, Some("codex"), 5).1, 0);
+
+    let mut thrash_cs = Vec::new();
+    thrash_cs.push(verdict(1, OLD, "changes-requested", Some("claude"), "step-judge-7-1"));
+    thrash_cs.push(verdict(
+        2,
+        "2222222222222222222222222222222222222222",
+        "changes-requested",
+        Some("codex"),
+        "step-judge-7-2",
+    ));
+    thrash_cs.extend(waiting_cs.clone());
+    assert_eq!(eval(&thrash_cs, &held_labels, hold_body, Some("codex"), 2).1, 0);
+
+    // 8. Superseding human park record in PR body, or operator/frozen/review-requested label: NOOP (exit 0).
+    let human_park = format!(
+        "{hold_body}\n<!-- loom:park Blocked by: (unstated) by=human at=2026-12-15T00:00:00Z reason=\"hold for operator\" -->"
+    );
+    assert_eq!(eval(&waiting_cs, &held_labels, &human_park, Some("codex"), 5).1, 0);
+    for extra in [
+        "loom:operator",
+        "loom:frozen",
+        "loom:review-requested",
+        "loom:changes-requested",
+    ] {
+        assert_eq!(
+            eval(
+                &waiting_cs,
+                &mk_labels(&["loom:pr", "loom:blocked", extra]),
+                hold_body,
+                Some("codex"),
+                5
+            )
+            .1,
+            0,
+            "{extra}"
+        );
+    }
+
+    // 9. Same runtime or empty runtime: NOOP (exit 0).
+    assert_eq!(eval(&waiting_cs, &held_labels, hold_body, Some("claude"), 5).1, 0);
+    assert_eq!(eval(&waiting_cs, &held_labels, hold_body, Some(""), 5).1, 0);
+
+    // 10. First dispatch-bound review (`runtimes=none`, legacy approval) admitted ONLY on waiting hold.
+    let legacy_waiting = [
+        verdict(10, HEAD, "approved", None, ""),
+        waiting_hold("<!-- champion:merge-risk-hold -->", "waiting", HEAD),
+    ];
+    let (line, rc) = eval(&legacy_waiting, &held_labels, hold_body, Some("claude"), 5);
+    assert_eq!(rc, 10, "{line}");
+    assert!(line.contains("no-attributed-approval"), "{line}");
+    assert_eq!(
+        eval(
+            &[verdict(10, HEAD, "approved", None, "")],
+            &mk_labels(&["loom:pr"]),
+            "",
+            Some("claude"),
+            5
+        )
+        .1,
+        0
+    );
+
+    // 11. Unread inputs return UNREAD (exit 1).
+    assert_eq!(
+        protected_second_review(
+            "owner/repo",
+            42,
+            None,
+            Some(HEAD),
+            None,
+            Some(&held_labels),
+            None,
+            Some("codex"),
+            5
+        )
+        .1,
+        1
+    );
+}

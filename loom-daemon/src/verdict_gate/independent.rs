@@ -591,5 +591,104 @@ pub fn second_review_wanted(comments: &[Value], hold_head: &str) -> Option<Secon
     }
 }
 
+/// Whether `for_runtime` may claim a protected-merge review of `live_head` right
+/// now (`forge verdict-proof --protected-second-review`, #16709).
+///
+/// Shares the dispatcher's own eligibility predicate
+/// ([`crate::work_finder::step_item::decide_pr`] and
+/// [`crate::work_finder::step_item::PullMarkers::from_trusted`]) so the prompt
+/// gate and `step_dispatch` cannot drift:
+/// - `loom:pr` and `loom:blocked` stand, with no `loom:review-requested`,
+///   `loom:changes-requested`, `loom:frozen` or `loom:operator*` park label;
+/// - no superseding park record in `pr_body` since Champion's last release;
+/// - Champion's standing hold is `ProtectedHold::Waiting(hold_head)` at
+///   `live_head`, and `!doctor_stopped(bodies, thrash_heads)`;
+/// - [`second_review_wanted`] asks for a review at `live_head` and the resolved
+///   runtime token (`for_runtime`, else `LOOM_RUNTIME`) is not in
+///   `exclude_runtimes`.
+///
+/// Exit codes match `forge verdict-proof`'s Targeted-Judge contract:
+/// - `10` (`INCOMPLETE`): admitted — this runtime should claim and review;
+/// - `0` (`NOOP`): not a waiting protected hold needing this runtime;
+/// - `1` (`UNREAD`): a required forge read failed.
+#[must_use]
+pub fn protected_second_review(
+    repo: &str,
+    pr: u64,
+    comments: Option<&[Value]>,
+    live_head: Option<&str>,
+    expected_sha: Option<&str>,
+    labels: Option<&[String]>,
+    pr_body: Option<&str>,
+    for_runtime: Option<&str>,
+    thrash_heads: usize,
+) -> (String, i32) {
+    use crate::champion_hold::{
+        blocked_release_at, doctor_stopped, protected_hold, standing_hold, superseding_park_since,
+        ProtectedHold,
+    };
+
+    let Some(head) = live_head.map(str::trim).filter(|h| !h.is_empty()) else {
+        return Proof::Unread("the PR's head could not be read".into()).render(repo, pr);
+    };
+    let Some(comments) = comments else {
+        return Proof::Unread("the PR's trusted comments could not be read".into())
+            .render(repo, pr);
+    };
+    let Some(labels) = labels else {
+        return Proof::Unread("the PR's labels could not be read".into()).render(repo, pr);
+    };
+    let noop =
+        |why: &str| (format!("{PROOF_SENTINEL} NOOP repo={repo} pr={pr} head={head} {why}"), 0);
+    if let Some(exp) = expected_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        if !same_sha(exp, head) {
+            return noop("stale-head: PR head moved from the expected SHA");
+        }
+    }
+    let runtime = match for_runtime {
+        Some(raw) => token(Some(raw)),
+        None => own_runtime(),
+    };
+    let Some(runtime) = runtime else {
+        return noop("missing-runtime: no valid runtime token supplied");
+    };
+    let has = |want: &str| labels.iter().any(|l| l == want);
+    let non_blocked_park = labels.iter().any(|l| {
+        let s = l.as_str();
+        crate::work_finder::PARK_LABELS.contains(&s)
+            && !crate::work_finder::BLOCKED_HOLD_NAMES.contains(&s)
+    });
+    if !has("loom:pr")
+        || !crate::work_finder::is_blocked_hold(labels)
+        || non_blocked_park
+        || has("loom:review-requested")
+        || has("loom:changes-requested")
+    {
+        return noop("not-protected-hold-stage: requires loom:pr + loom:blocked without contradicting verdict or operator/frozen labels");
+    }
+    if superseding_park_since(pr_body.unwrap_or_default(), blocked_release_at(comments)) {
+        return noop("superseded-park: a non-Champion park record supersedes the hold");
+    }
+    let bodies = crate::comment_trust::records::bodies(comments);
+    let Some(ProtectedHold::Waiting(waiting_head)) =
+        standing_hold(&bodies).map(|kind| protected_hold(&bodies, kind))
+    else {
+        return noop("not-waiting-protected-hold: no standing protected hold in state=waiting");
+    };
+    if !same_sha(&waiting_head, head) {
+        return noop("stale-hold-head: the waiting protected hold recorded another head");
+    }
+    if doctor_stopped(&bodies, thrash_heads) {
+        return noop("doctor-stopped: hold is doctor-cycle-capped or review-thrash-stopped");
+    }
+    let Some(wanted) = second_review_wanted(comments, head) else {
+        return noop("no-second-review-wanted: proof is complete or superseded at live head");
+    };
+    if wanted.exclude_runtimes.iter().any(|r| r == &runtime) {
+        return noop("runtime-already-counted: this runtime has already approved the live head");
+    }
+    with_labels(prove(Some(comments), Some(head), expected_sha), Some(labels)).render(repo, pr)
+}
+
 #[cfg(test)]
 mod tests;

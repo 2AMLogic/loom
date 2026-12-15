@@ -358,8 +358,15 @@ pub(crate) fn verdict_reconcile(
 
 /// `forge verdict-proof` (#16709, read-only): are there approvals from two
 /// different runtimes at the PR's live head, read from its trusted comments?
-/// See [`gate::independent::prove`]; exits 0 COMPLETE, 10 INCOMPLETE, 1 UNREAD.
-pub(crate) fn verdict_proof(pr: u64, repo: Option<&str>, sha: Option<&str>) -> Result<()> {
+/// See [`gate::independent::prove`]; exits 0 COMPLETE (or NOOP under
+/// `--protected-second-review`), 10 INCOMPLETE, 1 UNREAD.
+pub(crate) fn verdict_proof(
+    pr: u64,
+    repo: Option<&str>,
+    sha: Option<&str>,
+    protected_second_review: bool,
+    for_runtime: Option<&str>,
+) -> Result<()> {
     // No `--repo` (Champion's `distinct-runtime-approvals` seam, #16712): the
     // checkout's own vetted origin, as `doctor-handback` resolves it.
     let cwd = std::env::current_dir()?;
@@ -384,13 +391,33 @@ pub(crate) fn verdict_proof(pr: u64, repo: Option<&str>, sha: Option<&str>) -> R
             .and_then(Value::as_str)
             .map(str::to_string)
     });
+    let labels = pull.as_ref().map(pull_labels);
+    let pr_body = pull
+        .as_ref()
+        .and_then(|d| d.get("body"))
+        .and_then(Value::as_str);
     let comments =
         crate::comment_trust::records::fetch_trusted_comments(repo, &pr.to_string(), &root, false);
-    let proof = gate::independent::prove(comments.as_deref(), head.as_deref(), sha);
-    // The proof never claims more than the labels do: an approval whose label
-    // transition did not hold (post-verdict.sh exit 8) leaves no `loom:pr`.
-    let proof = gate::independent::with_labels(proof, pull.as_ref().map(pull_labels).as_deref());
-    let (line, code) = proof.render(repo, pr);
+    let (line, code) = if protected_second_review {
+        let thrash_heads = crate::hyperparams::review_thrash_heads(&root);
+        gate::independent::protected_second_review(
+            repo,
+            pr,
+            comments.as_deref(),
+            head.as_deref(),
+            sha,
+            labels.as_deref(),
+            pr_body,
+            for_runtime,
+            thrash_heads,
+        )
+    } else {
+        let proof = gate::independent::prove(comments.as_deref(), head.as_deref(), sha);
+        // The proof never claims more than the labels do: an approval whose label
+        // transition did not hold (post-verdict.sh exit 8) leaves no `loom:pr`.
+        let proof = gate::independent::with_labels(proof, labels.as_deref());
+        proof.render(repo, pr)
+    };
     println!("{line}");
     std::process::exit(code)
 }
