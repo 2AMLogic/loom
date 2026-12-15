@@ -6163,6 +6163,47 @@ assert_allow "write-confinement (#16962): pushd src; pushd (swap) writes in the 
 assert_deny "write-confinement (#16962): pushd main; pushd (swap); popd lands in main" \
     "pushd \"$WT_REPO_LINKED\" >/dev/null; pushd >/dev/null; popd >/dev/null; echo hi > a.txt" "$WT_LINKED_DIR"
 
+# The status of the pipeline determines which directory enters the handler.
+assert_allow "a negated push enters its successful directory on OR" \
+    "! pushd \"$WT_LINKED_DIR/src\" || mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_allow "a negated push keeps its incoming directory on AND" \
+    "! command pushd \"$WT_REPO_LINKED/missing\" && mkdir -p artifacts" "$WT_LINKED_DIR"
+assert_allow "two negations restore the original status" \
+    "! ! pushd \"$WT_REPO_LINKED/missing\" || mkdir -p artifacts" "$WT_LINKED_DIR"
+assert_allow "a negated pop enters its restored directory on OR" \
+    "pushd \"$WT_REPO_LINKED\"; ! builtin popd || mkdir -p artifacts" "$WT_LINKED_DIR"
+assert_allow "a grouped fallback keeps the incoming directory across its commands" \
+    'pushd missing || { echo "using local build"; mkdir -p artifacts; }' "$WT_LINKED_DIR"
+assert_allow "the failed push keeps its saved stack throughout nested braces" \
+    "pushd \"$WT_REPO_LINKED\"; pushd missing || { echo fallback; { popd && mkdir -p artifacts; }; }" "$WT_LINKED_DIR"
+assert_allow "a direct exit leaves only the successful push at the separator" \
+    "pushd \"$WT_LINKED_DIR/src\" || exit 1; mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_allow "a failing branch can log before exiting a brace group" \
+    "pushd \"$WT_LINKED_DIR/src\" || { echo fallback; exit 1; }; mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_deny "a returning brace handler rejoins the successful push" \
+    "pushd \"$WT_LINKED_DIR/src\" || { echo fallback; :; }; mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_deny "an exit in a subshell leaves its parent running" \
+    "pushd \"$WT_LINKED_DIR/src\" || (exit 1); mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_deny "a conditional exit leaves a continuing fallback path" \
+    "pushd \"$WT_LINKED_DIR/src\" || { test -d optional && exit 1; }; mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_allow "an OR chain keeps the incoming directory through both fallback commands" \
+    "pushd \"$WT_REPO_LINKED/missing\" || test -e cached || mkdir -p artifacts" "$WT_LINKED_DIR"
+assert_deny "a function named exit can return to the caller" \
+    "exit() { :; }; pushd \"$WT_LINKED_DIR/src\" || exit 1; mkdir -p artifacts" "$WT_REPO_LINKED"
+
+mkdir -p "$WT_LINKED_DIR/src/build" "$WT_LINKED_DIR/src/test data"
+assert_allow "a quoted scalar with a suffix names one directory" \
+    'dir=src; pushd "$dir/build" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "a quoted scalar with a prefix names one directory" \
+    'dir=src; pushd "./${dir}" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "a quoted directory value may contain spaces" \
+    'dir="src/test data"; pushd "$dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "a literal suffix after a quoted scalar reaches the selected subdirectory" \
+    'dir=defaults; pushd "$dir"/hooks && mkdir -p artifacts' \
+    "write to '$_main16962/defaults/hooks/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny "an unquoted directory value containing spaces cannot prove one field" \
+    'dir="src/test data"; pushd $dir && mkdir -p artifacts' "$WT_LINKED_DIR"
+
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
 
