@@ -75,7 +75,7 @@ pub const CLOSING_FIRST: usize = 100;
 
 /// Comment pages are read until one is short; the cap bounds a runaway.
 const COMMENT_PAGE: usize = 100;
-const COMMENT_MAX_PAGES: u32 = 50;
+pub(super) const COMMENT_MAX_PAGES: u32 = 50;
 
 /// Deadline for one GraphQL batch.
 const GRAPHQL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -458,7 +458,7 @@ fn read_text(
     if named_pr_resweep && p.declared.is_empty() && !super::is_reason_only_conflict_park(&p.body) {
         return (p, None);
     }
-    let comments = if p.row.comments == 0 {
+    let comments = if p.row.comments == Some(0) {
         Vec::new()
     } else {
         if let Err(stop) = guard.core_stop(&forge.meter()) {
@@ -1157,8 +1157,7 @@ fn owner_name(slug: &str) -> Option<(&str, &str)> {
 }
 
 /// One aliased query (`i<N>: issue(number: N)`), with `gh`'s own
-/// `closedByPullRequestsReferences` arguments. Modelled on
-/// `ci_telemetry::story::closing_refs_query`, which asks the mirror relation.
+/// `closedByPullRequestsReferences` arguments, asking the mirror relation.
 #[must_use]
 pub fn closing_refs_query(owner: &str, name: &str, issues: &[u32]) -> String {
     let fields: String = issues

@@ -83,6 +83,7 @@ pub fn select_pinned_token(
         key,
         mode: "pinned",
         upstream_id: upstream_id_for(&manifest, pin),
+        cache_affinity_hit: None,
     })
 }
 

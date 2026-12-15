@@ -662,6 +662,16 @@ unit-tested per capability:
 | `forge-secrets` | `gh secret`, `gh variable`, `gh auth token/login/refresh/logout/setup-git`, `gh auth status --show-token`, `gh api …/secrets` or `…/variables`, also behind leading options (`gh -R o/r secret list`) |
 | `credential-store` | any word, redirect target or Edit/Write path is under `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, `~/.kube`, `~/.azure`, `~/.config/gh`, `~/.config/gcloud`, `~/.docker/config.json`, `~/.loom/tokens` or `~/.claude/.credentials.json` |
 
+**Heredoc bodies** are data only when every command on the heredoc's line is a
+recognised non-executing reader (`cat`, `tee`, `printf`, `echo`, `git commit`) and any file it writes
+is a data file (`.md`, `.txt`, `.json`, `.yml`, `.log`), so a review body that
+starts a line with `ssh` or `kubectl` can be written with `cat > f.md <<'EOF'`.
+Everything else is live and scanned like commands: a shell or interpreter
+(`bash`, `sh -s`, `python`, `ssh host`), a pipe into one (`cat <<'EOF' | bash`),
+an unknown consumer, a `.sh`, extensionless or other-extension target, and a
+line the lexer cannot classify. An unquoted delimiter's `$( )`/backtick bodies
+are scanned regardless of the target.
+
 A command word is found the way the shell would find it. Quotes and backslashes
 are honoured, so `"s"sh` is `ssh` and `gh pr comment --body "use ssh"` is not a
 command. `;`, `&&`, `|` and newlines separate commands. `$(…)`, backticks and
@@ -1451,10 +1461,10 @@ DEST=/tmp/scratch; echo hi > $DEST/file.txt
 This reuses the write-confinement scan's own same-command resolver
 (`record_assign()` / `resolve_var()`, #4881) — no new guard logic, and no
 bespoke annotation syntax (`# loom:write-root <path>` and similar were
-considered and rejected in ADR-0016). A `NAME=value` assignment earlier in
-the *same* command's text is captured into `varmap`, and a later `$NAME` /
-`${NAME}` token in that same command is substituted with the captured
-literal before the deny/allow decision is made.
+considered and rejected in ADR-0016). The scan records a `NAME=value`
+assignment in the scope of the shell that makes it. A later `$NAME` or
+`${NAME}` in the same tool call resolves to the recorded literal when the
+writing shell holds that binding (#16923).
 
 **Soundness argument.** Declaring the variable literally only removes
 *ambiguity* about what the write target resolves to — it never weakens
@@ -1477,7 +1487,14 @@ cannot expand what a known target is permitted to do.
 |---|---|---|
 | Nested loops, loop-bound variables at all, shadowed loop names, multiple bindings via a loop construct | **Deny** for every `$VAR`-rooted or directory-bearing path, and whenever any whole-command binding is non-literal, `/`-bearing, or a `.`/`..` component, any suffix carries `/` or `..`, or `ln` appears in the command — **except** the narrow `/tmp` scratch-loop leaf exception below (#12285, ratified by ADR-0016's 2026-12-02 amendment, #15453). Root/directory path inference and `do...done` body-boundary scanning remain permanently barred; `resolve_var()` itself never resolves loop bindings. | `wt_write_tmp_cwd_loop_var_safe()` checks bindings across the whole command. Its segment numbers establish order only within a single input line. |
 | Unresolvable reassignment: command substitution (`$(...)`, backticks), `read`, a chained unresolved `$OTHER` | **Deny.** `resolve_var()` returns the token unchanged when the mapped value itself is not a plain literal (starts with `$`, or was never captured because `read`/pipelines don't produce a `NAME=value` token at all). | Verified directly (table above); Phase 2 adds this as a *named, tested* contract rather than an implicit one. |
-| Multiple/conflicting same-name assignments in one command | **Deny.** `record_assign()` poisons to `AMBIG` on the second differing assignment to the same name. | Verified directly (table above). |
+| A command prefix, subshell, pipeline or background job | The writing shell must hold the binding. A command with a temporary environment prefix opens its redirections with the caller’s values. A child shell reading a quoted heredoc can use its prefix binding until the delimiter. A declaration such as `OUT=src export OUT` can retain its named prefix. A final foreground pipeline stage can retain a binding with Bash’s `lastpipe` enabled and job control off. When that mode is uncertain, the scan keeps a literal for an affected name only if the caller and the final stage agree. | The #16923 suite pairs child writes with reads of the same name in the parent. |
+| Function definitions and calls | A call cannot establish a path from the spelling of an assignment in the definition. A function can change values or attributes in its caller. Subsequent variable-derived paths in that shell stay unresolved. A local declaration can inherit caller attributes at each invocation. Its directory stays unresolved when the input can call the function. The scanner still checks literal locals in a standalone function definition. | The #16923 suite covers direct calls, child calls, and uppercase variables. |
+| Assignments in conditional arms and lists | An assignment inside an `if`, `case`, loop or conditionally entered group cannot establish a directory for a later command. A direct literal established before the arm remains usable if the arm leaves it intact. An assignment-only command can use its proven scalars in its own redirections. A conditional simple command can supply its binding through the entire compound command on its successful `&&` continuation and into subsequent `&&` operands. A fresh unconditional assignment can establish a literal after that binding expires. Uncertainty about value-changing attributes persists. | The #16923 suite covers assignment-only redirections, writes inside arms, writes after joins, and direct AND lists. |
+| Declarations that transform values | A declaration such as `declare -u OUT` makes subsequent values of `OUT` uncertain even if their source is literal. The guard applies the unresolved-variable rule to a target rooted at that name. | The #16923 suite covers uppercase, lowercase, integer and nameref declarations. |
+| Scalar and compound array assignments in the same simple command | Literal elements, positional-argument copies, and ordinary filename globs preserve adjacent scalar assignments. The array name remains unresolved. Expansions and arithmetic indices that may change shell bindings also leave adjacent assignments unresolved. | The #16923 suite covers both word orders, declaration operands, positional copies, globs, assigning expansions, and a guarded array append. |
+| Conflicting assignments to the same name in the same shell | **Deny.** Different values leave the binding unresolved. | Verified directly (table above). |
+| Heredoc body assignments | A quoted heredoc can use exported values and shell command prefixes when the reader’s startup preserves them. For Bash, the scan checks whether `BASH_ENV` is absent or empty in the launching scope after prefix assignments and `env` edits. For zsh and ksh, the scan leaves incoming paths unresolved. Shell-managed variables such as `PWD` and `SHLVL` stay unresolved when the launch value is the only evidence. An `env` wrapper preserves unaffected exports when the scan can prove the edited names and argument boundaries. A cleared, removed, or replaced entry cannot establish the caller’s directory in the child. The caller expands unquoted input before the body runs. A child’s assignments and shell option changes expire at the delimiter. A quoted stdin script uses the reader’s launch options, including POSIX mode for `sh` or `bash --posix`. A proven `source`, `.` or captured `eval` body can update caller bindings. If ownership is uncertain, changed caller facts become unresolved. | The masker classifies each visible body by physical line. The write scanner maps those boundaries onto the segments produced by `qsplit()`. The #16890 tests cover nested bodies, redirected input and partially consumed input. |
+| Shell variable attributes | A subshell inherits variable attributes. A new interpreter receives its environment at launch, including the command prefix and variables exported on the path that reached the command. Readonly restrictions end at that boundary. Assignments made with `set -a` retain their export attribute when the option is cleared. When a heredoc may run in the caller, a value-changing declaration can affect a later assignment even if the name was previously unset. | The #16923 and #17007 tests cover attribute-only declarations, export removal, unset and interpreter entry. |
 | No assignment found for the referenced name | **Deny.** Baseline #4921 behavior, unchanged. | Verified directly (table above). |
 | Anything the bounded per-idiom tokenizer cannot classify (unrecognized command shape, unterminated/unbalanced quote, an idiom wrapped in a pipe/subshell the extractor does not specifically model) | **Deny**, via the existing fallback: an unclassified/unresolved token is emitted raw and cwd-prefixed into a candidate absolute path, which is then judged by the same containment test as every other target. "I don't understand this command" never falls through to an allow. | Existing #4921 fallback contract, unchanged by this design. |
 
@@ -1985,9 +2002,9 @@ It asks when **both** hold:
 
 It sees through `bash -c`, `eval`, wrappers (`sudo`, `timeout`, `env`, …), `$( … )` and heredocs fed to a local shell. `ssh host 'git status'`, a read-only script, and any host off the roster (a dev VM) are unaffected; prose in a `--body` / `-m` value is never an invocation, because the classifier's lexer is quote-aware.
 
-The ask text states the approval rule — `continue`, `go on` and silence are **not** approval; only an explicit yes to the specific action counts — and names the **break-glass record** to write if approved (FLEET.md §"Changing the fleet"): `break-glass/<YYYY-MM-DD>-<host>.md` in the fleet store repo (named from the fleet-sync status when known). The same text is returned as `additionalContext`, so the session still sees the reminder after the operator approves.
+The ask text states the approval rule — `continue`, `go on` and silence are **not** approval; only an explicit yes to the specific action counts — and names the **break-glass record** to leave if approved (#11568): a pull request on the fleet store that adds `break-glass/<YYYY-MM-DD>-<host>.md`, saying what ran, on which hosts, why, and who approved it. It is a PR, never a direct write: a store run the Loom way is read-only from a host (every edit lands as a branch + PR, see `fleet_store::propose`) and refuses a push to its default branch, so an instruction to write a file "in" the store could not be followed and the record of an approved change would be lost. The store it names is the one this host is configured to read — `LOOM_FLEET_REPO`, else config key `fleet.repo`, through the same lookup the sync pass uses (`fleet_store::resolve_location`) over the config tiers of the workspace enclosing the command's directory. A `~/.loom/fleet-sync-status.json` snapshot is never passed off as that store: nothing rewrites the file once the daemon stops, so it goes on naming a store that was renamed or replaced. With nothing configured the ask says so — a snapshot is then cited only as *last synced from*, and with neither it names no store; a configured value that is not a usable `OWNER/REPO` is reported as unusable rather than named. The same text is returned as `additionalContext`, so the session still sees the reminder after the operator approves.
 
-Parsing, script reading, the roster and the toggle read live in `loom-daemon guards remote-exec --for-command <cmd> --cwd <dir>` (`loom-daemon/src/remote_fleet_exec/`); the hook passes the raw command, asks on exit 1 plus the `ASK [remote-fleet-exec]` prefix, and runs last so every deny above it wins. A fork-free prefilter (`ssh`/`scp`/`rsync`/`ssm`) keeps the daemon off every other command; a `loom-daemon` without the verb leaves the rule inert. `LOOM_GUARD_TAILSCALE_STATUS_FILE` replaces the `tailscale status --json` call with a file (a test seam; an empty file means no peers).
+Parsing, script reading, the roster, the toggle and the store lookup live in `loom-daemon guards remote-exec --for-command <cmd> --cwd <dir>` (`loom-daemon/src/remote_fleet_exec/`); the hook passes the raw command, asks on exit 1 plus the `ASK [remote-fleet-exec]` prefix, and runs last so every deny above it wins. A fork-free prefilter (`ssh`/`scp`/`rsync`/`ssm`) keeps the daemon off every other command; a `loom-daemon` without the verb leaves the rule inert. `LOOM_GUARD_TAILSCALE_STATUS_FILE` replaces the `tailscale status --json` call with a file (a test seam; an empty file means no peers).
 
 The category is **on by default** and sits **above** the ungated floor — a repo may opt out:
 
@@ -2639,7 +2656,7 @@ contamination, preserved for investigation." The pop happened to conflict, so
 nothing was lost this time (the Judge ran `git reset --hard` to discard the
 partial application and verified the stash stack was intact afterward) — but a
 **clean** pop would have silently dropped the preserved entry with no recovery
-path. See `defaults/roles/judge.md`'s "Rebase Check" section for the
+path. See `defaults/.claude/commands/loom/judge-merge-conflicts.md` (ex-`judge.md`'s "Rebase Check" section, issue #13957) for the
 prescribed alternative (merge `origin/main` into the PR branch inside an
 isolated worktree, never a main-checkout test-merge).
 
@@ -3085,6 +3102,32 @@ LOOM_GUARD_DECISION_LOG=1 claude -p "/loom:builder" --dangerously-skip-permissio
 # Force off for one command even when the repo opts in
 LOOM_GUARD_DECISION_LOG=0 <command>
 ```
+
+### Verdict telemetry (`guard.verdict`, epic #17177)
+
+Separate from the opt-in decision log above, **every** deny and ask from `guard-destructive-generic.sh` becomes one `guard.verdict` instant span whenever the session runs inside a traced execution (`LOOM_TRACE_CONTEXT_FILE` and `LOOM_TRACEPARENT` set, as for every dispatched step). The hook pipes the command on stdin to `loom-daemon guards verdict --verdict <ask|deny> --rule <tag>`, which appends the span to the execution's trace journal; the daemon drains it to its OTLP exporters, the same route as `guard.cargo_target_dir.denied`. It carries:
+
+- `loom.guard.verdict` (`ask`, `deny`) and `loom.guard.category`, the rule family from the tag prefix (`catastrophic`, `write-confinement`, `primary-checkout-mutation`, `rm-scope`, `force-op`, `stash-scope`, `ask`, `cloud`, `reversible-gh`, `sql`, `lifecycle`, `gh-body-literal`, `cargo-clean`, `git-read-tree`, `masker-failed`, `untagged`, `other`);
+- `loom.guard.rule`, the stable rule tag: kept verbatim when it is a plain token (`stash-scope:main-checkout`), else its leading word plus `h` and a 12-hex sha256 of the suffix (`ask:printenv:h…`, `catastrophic:h…` for a regex pattern), so no command-derived text survives;
+- `loom.guard.command_sha`, the first 12 hex digits of the command's sha256, to group repeats;
+- `loom.role`, `loom.runtime`, `loom.repo`, `loom.sweep_id` from the environment when set.
+
+It never carries the command, a path from it, or the reason text. Outside a traced execution the hook spawns nothing. Every failure (no binary, unwritable journal) is silent, and the verdict is decided before the call, so telemetry can never change it. Allows are not recorded.
+
+### Rust guard shadow (`guard.shadow`, `guards.rustShadow`, epic #17177)
+
+The Rust guard ([`2AMLogic/loom-guard`](https://github.com/2AMLogic/loom-guard), linked into `loom-daemon`, ADR 0028) runs in **shadow** beside `guard-destructive-generic.sh`: it judges the same Bash call and records what it found, and the bash guard stays the only enforcer. Inside a traced execution the bash guard installs an `EXIT` trap that, after its own decision is written, pipes the original hook JSON on stdin to `loom-daemon guard bash --shadow --bash-verdict <allow|ask|deny> --bash-rule <tag>`. That subcommand is dispatched in `main` before the tokio runtime starts, prints nothing, stops itself at its own deadline (`--deadline-ms`, 50 ms by default; no `timeout(1)` needed), and always exits 0. A missing, failing or slow binary never changes the bash verdict, its output or its exit status.
+
+It writes one `guard.shadow` instant span to the execution's trace journal **only when** the Rust decision is not allow, a log-mode rule fired (`would` set), the parse status is not `understood`, or the Rust decision differs from bash's. A clean allow both engines agree on (nearly every call) writes nothing. The span carries:
+
+- the Rust side on `guard.verdict`'s keys: `loom.guard.verdict` (`allow`, `ask`, `deny`), `loom.guard.rule` and `loom.guard.category` when a rule fired, and `loom.guard.command_sha` (the same hash as the bash guard's `guard.verdict` span, so the two join);
+- `loom.guard.would` (what a `log`-mode rule would have done), `loom.guard.parse` (`understood`, `unresolved`, `failed`), `loom.guard.unresolved` (the crate's construct classes, comma-separated), `loom.guard.eval_us`;
+- `loom.guard.bash_verdict`, `loom.guard.bash_rule` (the bash tag through the same rule-id mapping), and `loom.guard.agree`: whether bash's verdict equals what the Rust guard would enforce if its firing rule were promoted (its decision when not allow, else `would`, else allow);
+- `loom.role`, `loom.runtime`, `loom.repo`, `loom.sweep_id`.
+
+Never the command, a path or a reason text. Outside a traced execution the hook spawns nothing.
+
+Turn it off with `guards.rustShadow: false` (`.loom-project/project.json`, else `.loom/config.json`; read by the binary) or `LOOM_GUARD_RUST_SHADOW=0` (`0|false|no|off`; checked by the hook, which then spawns nothing). Default **on**. Without `--shadow`, `loom-daemon guard bash` is the enforcing hook contract (nothing on allow, the decision JSON on ask/deny, exit 0); nothing wires it as a hook yet.
 
 ### Autonomous Guard Defaults + Standing Per-Trigger Review Policy (#3898)
 

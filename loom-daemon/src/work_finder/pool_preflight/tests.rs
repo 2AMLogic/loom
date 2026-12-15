@@ -63,6 +63,7 @@ fn readmit_all(root: &Path) {
 /// The core #7708 acceptance criterion at its smallest: a pool that HOLDS
 /// accounts but has zero spawnable ones must hold dispatch.
 #[test]
+#[serial]
 fn a_fully_bad_marked_pool_arms_the_hold() {
     let ws = workspace_with_pool(&["a", "b", "c"]);
     bad_mark_all(ws.path(), &["a", "b", "c"]);
@@ -83,6 +84,7 @@ fn a_fully_bad_marked_pool_arms_the_hold() {
 /// A healthy pool must never hold — the property that keeps this brake from
 /// becoming a fleet-wide stall.
 #[test]
+#[serial]
 fn a_healthy_pool_never_arms_the_hold() {
     let ws = workspace_with_pool(&["a", "b"]);
     let host = PoolHoldState::new();
@@ -94,6 +96,7 @@ fn a_healthy_pool_never_arms_the_hold() {
 /// than we would like" — a partially-exhausted pool still dispatches, exactly
 /// as it did before this change.
 #[test]
+#[serial]
 fn one_remaining_spawnable_account_is_enough_to_stay_open() {
     let ws = workspace_with_pool(&["a", "b", "c"]);
     bad_mark_all(ws.path(), &["a", "b"]);
@@ -106,6 +109,7 @@ fn one_remaining_spawnable_account_is_enough_to_stay_open() {
 /// pool had both shapes at once (`agent2` bad-marked, `agent3` hard-excluded),
 /// and a brake that saw only one of them would not have fired.
 #[test]
+#[serial]
 fn ranking_hard_exclusions_count_toward_exhaustion() {
     let ws = workspace_with_pool(&["a", "b"]);
     let pool = ws.path().join(".loom").join("tokens");
@@ -120,6 +124,7 @@ fn ranking_hard_exclusions_count_toward_exhaustion() {
 /// not arm THIS hold, whose operator message would send someone to
 /// `tokens unblock` for a pool that does not exist.
 #[test]
+#[serial]
 fn an_empty_pool_is_not_an_exhausted_pool() {
     let ws = tempfile::tempdir().unwrap();
     fs::create_dir_all(ws.path().join(".loom").join("tokens")).unwrap();
@@ -133,6 +138,7 @@ fn an_empty_pool_is_not_an_exhausted_pool() {
 /// verdict — the property `.loom/docs/token-pool.md` documents for #7607 and
 /// the reason this brake is safe to arm aggressively.
 #[test]
+#[serial]
 fn the_hold_clears_on_the_very_next_tick_after_readmission() {
     let ws = workspace_with_pool(&["a"]);
     bad_mark_all(ws.path(), &["a"]);
@@ -149,6 +155,7 @@ fn the_hold_clears_on_the_very_next_tick_after_readmission() {
 /// roots sharing one pool share one hold. This is what makes a workspace-level
 /// check behave as the host-level brake the issue asks for.
 #[test]
+#[serial]
 fn two_roots_resolving_to_the_same_pool_share_one_hold() {
     let ws = workspace_with_pool(&["a"]);
     bad_mark_all(ws.path(), &["a"]);
@@ -165,6 +172,7 @@ fn two_roots_resolving_to_the_same_pool_share_one_hold() {
 /// operator reading the status surface needs "how long has this pool been
 /// dead", not "when was it last re-observed".
 #[test]
+#[serial]
 fn refreshing_a_hold_preserves_when_it_first_armed() {
     let ws = workspace_with_pool(&["a"]);
     bad_mark_all(ws.path(), &["a"]);
@@ -186,6 +194,7 @@ fn refreshing_a_hold_preserves_when_it_first_armed() {
 /// is fine. The wrapper wins until the TTL — otherwise the very next tick
 /// re-dispatches into the same dead pool, which is the #7708 storm.
 #[test]
+#[serial]
 fn a_wrapper_observed_death_outranks_a_disagreeing_live_read() {
     let ws = workspace_with_pool(&["a"]);
     // Deliberately NOT bad-marked: the live read will report 1/1 spawnable.
@@ -204,6 +213,7 @@ fn a_wrapper_observed_death_outranks_a_disagreeing_live_read() {
 /// 900s out, so the worst case is one doomed dispatch per host per TTL — not
 /// a permanent stall that needs an operator to notice.
 #[test]
+#[serial]
 fn a_wrapper_observed_hold_expires_on_its_own_ttl() {
     let ws = workspace_with_pool(&["a"]);
     let host = PoolHoldState::new();
@@ -284,6 +294,7 @@ fn ticks_for_host(host: Option<&PoolHoldState>, root: &Path, issue: u32, ticks: 
 /// **zero**: no host ever reaches the dispatch path at all, because each one
 /// reads the dead pool before flipping anything.
 #[test]
+#[serial]
 fn four_hosts_one_ready_issue_and_a_dead_pool_dispatch_nothing() {
     let ws = workspace_with_pool(&["agent2", "agent3", "agent8", "robb", "rjwalters"]);
     bad_mark_all(ws.path(), &["agent2", "agent3", "agent8", "robb", "rjwalters"]);
@@ -326,6 +337,7 @@ fn four_hosts_one_ready_issue_and_a_dead_pool_dispatch_nothing() {
 /// hosts resume on their next tick. A brake that needs an operator to release
 /// it would just be a different outage.
 #[test]
+#[serial]
 fn all_four_hosts_resume_on_the_tick_after_the_pool_recovers() {
     let ws = workspace_with_pool(&["a", "b"]);
     bad_mark_all(ws.path(), &["a", "b"]);
@@ -374,7 +386,7 @@ const PREFERENCE_ENV: [&str; 8] = [
 /// the third the crate-wide `LOOM_CODEX_HOME` lock (#15174), acquired before it
 /// and released after (see `codex_home_env`'s documented lock order).
 struct PreferenceEnvGuard(
-    Vec<(&'static str, Option<String>)>,
+    #[allow(dead_code)] crate::env_test_support::EnvGuard,
     #[allow(dead_code)] crate::tokens_pool::profile_root_env::ProfileRootLock,
     #[allow(dead_code)] crate::tokens_pool::codex_home_env::CodexHomeLock,
 );
@@ -383,26 +395,9 @@ impl PreferenceEnvGuard {
     fn new(profile_root: &Path) -> Self {
         let codex_home_lock = crate::tokens_pool::codex_home_env::lock();
         let lock = crate::tokens_pool::profile_root_env::lock();
-        let prior = PREFERENCE_ENV
-            .iter()
-            .map(|key| (*key, std::env::var(key).ok()))
-            .collect();
-        for key in PREFERENCE_ENV {
-            std::env::remove_var(key);
-        }
-        std::env::set_var("LOOM_CODEX_PROFILE_ROOT", profile_root);
-        Self(prior, lock, codex_home_lock)
-    }
-}
-
-impl Drop for PreferenceEnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in self.0.drain(..) {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
+        let env = crate::env_test_support::EnvGuard::clear(&PREFERENCE_ENV)
+            .and_set("LOOM_CODEX_PROFILE_ROOT", Some(profile_root.as_os_str()));
+        Self(env, lock, codex_home_lock)
     }
 }
 
@@ -825,6 +820,7 @@ fn a_per_workspace_preference_hold_survives_a_sibling_root_on_the_same_pool() {
 /// starting at the arm instant and ending at the clear; the steady-state
 /// ticks in between emit none.
 #[test]
+#[serial]
 fn an_armed_then_cleared_hold_emits_one_hold_span() {
     let ws = workspace_with_pool(&["a", "b"]);
     bad_mark_all(ws.path(), &["a", "b"]);
@@ -917,6 +913,7 @@ fn class_mark_all(root: &Path, names: &[&str], classes: &[&str]) {
 /// leave usable. With the block absent, the same pool holds exactly as
 /// before: an absent block reproduces today's behaviour byte-for-byte.
 #[test]
+#[serial]
 fn a_class_marked_pool_holds_only_without_the_fallback_block() {
     let ws = workspace_with_pool(&["a", "b"]);
     class_mark_all(ws.path(), &["a", "b"], &["fable"]);

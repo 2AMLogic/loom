@@ -323,7 +323,12 @@ impl RegistrySpawner {
                     })
                     .and_then(|r| r.hold_secs)
                 {
-                    lock(registry).arm_captain_hold(request.item, request.role, secs);
+                    lock(registry).arm_captain_hold(
+                        request.item,
+                        request.role,
+                        secs,
+                        request.inputs.as_ref(),
+                    );
                 }
                 // #13746: a confirmed writer rate limit arms its route hold,
                 // so the next tick's candidates wait before the draw until
@@ -407,7 +412,7 @@ pub(crate) fn probe_exhausted_roles(
     let probe = DispatchContext {
         intent: Intent::Probe,
         role_tick: true,
-        escalation: None,
+        ..Default::default()
     };
     // Private-account health is shared by this workspace's mutable roles.
     // Their draw tables, active attempts and operator pins are role-specific.
@@ -815,17 +820,14 @@ impl StepDriver {
             if journal_state {
                 reevals.insert(idx, gathered.reevals.clone());
             }
-            let (mut cooldowns, mut claims) = {
+            let (cooldowns, mut claims) = {
                 let reg = registry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (reg.step_cooldowns_at_heads(now, &gathered.heads), reg.draw_claims())
+                (reg.draw_cooldowns(now, &gathered), reg.draw_claims())
             };
             // #13026: read each tick, so a change needs no roll.
             claims.merge_concurrency = crate::config_resolver::champion_merge_concurrency(root);
-            for (item, role, until) in &gathered.ladder {
-                cooldowns.insert(*item, *role, *until);
-            }
             let ctx = WeighContext {
                 now,
                 build_backoff_engaged: input.build_backoff.get(idx).copied().unwrap_or(false),

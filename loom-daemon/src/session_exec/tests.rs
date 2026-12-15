@@ -270,3 +270,61 @@ fn seat_binding_refuses_a_missing_state_mount_in_the_kinds_words() {
     );
     assert_eq!(args.container, "loom-opencode-session-alice", "nothing was bound");
 }
+
+/// #17271: `forward_gateway_env` forwards `LOOM_GH_GATEWAY_DIR` by name into
+/// host-mode Codex, Claude seat and OpenCode seat containers when the host's
+/// gateway directory is actually mounted there, warns without refusing an
+/// older container that predates the mount, and never touches a private-clone
+/// container (which mounts `/run/loom/.loom/gh-config-gateway` at create time).
+#[test]
+fn forward_gateway_env_forwards_only_when_mounted_and_never_into_private_clones() {
+    use std::ffi::OsStr;
+    let host_args = || HostArgs {
+        owner_pid: None,
+        container: "loom-codex-session-agent-16".into(),
+        workdir: "/w/repo".into(),
+        env: vec![],
+        child_env: vec![],
+        stderr_file: None,
+        command: vec![],
+    };
+    let gw = "/d/.loom/gh-config-gateway";
+
+    // Mounted in a host-mode container: forwarded by name, no warning.
+    let mounted_state = serde_json::json!({
+        "Config": {"Labels": {"loom.session-posture": "container-boundary-v1"}},
+        "Mounts": [{"Type": "bind", "Source": gw, "Destination": gw, "RW": false}],
+    });
+    let mut args = host_args();
+    assert!(host::forward_gateway_env(&mut args, &mounted_state, Some(OsStr::new(gw))).is_none());
+    assert_eq!(args.env, vec!["LOOM_GH_GATEWAY_DIR"]);
+
+    // Already present: not duplicated.
+    assert!(host::forward_gateway_env(&mut args, &mounted_state, Some(OsStr::new(gw))).is_none());
+    assert_eq!(args.env, vec!["LOOM_GH_GATEWAY_DIR"]);
+
+    // Older live container without the mount: non-fatal warning, not forwarded.
+    let unmounted_state = serde_json::json!({
+        "Config": {"Labels": {"loom.session-posture": "container-boundary-v1"}},
+        "Mounts": [{"Type": "bind", "Source": "/d/.loom/gh-config", "Destination": "/d/.loom/gh-config", "RW": false}],
+    });
+    let mut args = host_args();
+    let warning = host::forward_gateway_env(&mut args, &unmounted_state, Some(OsStr::new(gw)))
+        .expect("expected warning for unmounted gateway");
+    assert!(warning.contains("LOOM_GH_GATEWAY_DIR"), "{warning}");
+    assert!(args.env.is_empty());
+
+    // Private-clone container: untouched (owns its own container path).
+    let private_state = serde_json::json!({
+        "Config": {"Labels": {"loom.workspace-mode": "private-clone"}},
+        "Mounts": [],
+    });
+    let mut args = host_args();
+    assert!(host::forward_gateway_env(&mut args, &private_state, Some(OsStr::new(gw))).is_none());
+    assert!(args.env.is_empty());
+
+    // Unset on host: no-op.
+    let mut args = host_args();
+    assert!(host::forward_gateway_env(&mut args, &unmounted_state, None).is_none());
+    assert!(args.env.is_empty());
+}

@@ -55,7 +55,12 @@ fn assert_close(span: &serde_json::Value, result: &str, class: Option<&str>) {
     assert_eq!(attr("loom.result"), Some(result));
     assert_eq!(attr("loom.timing_source"), Some("child_exit_observed"));
     assert_eq!(span["status"]["code"], if result == "success" { 1 } else { 2 });
-    assert!(span["status"]["message"].as_str().unwrap_or("").is_empty());
+    let msg = span["status"]["message"].as_str().unwrap_or("");
+    if result == "success" {
+        assert!(msg.is_empty(), "success span must have empty message: {msg}");
+    } else {
+        assert_eq!(msg, format!("runtime run ended with {result} ({})", class.unwrap_or("")));
+    }
     assert!(!span.to_string().contains("PRIVATE_DIAGNOSTIC"));
 }
 

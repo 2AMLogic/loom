@@ -32,6 +32,9 @@
 //! - [`review_lane_park`]: the repo-level breaker over those holds — once K
 //!   PRs of a red repo are held for one cause, its Judge and Doctor steps
 //!   are parked and one operator item names the cause (#15971).
+//! - [`review_thrash`]: the multi-reviewer thrash bound's cap record (#17167)
+//!   — a held PR whose last N reviewed heads each drew a blocking verdict
+//!   gets the Doctor-cycle cap record, and Doctor is not drawn for it again.
 //! - [`glm_escalation`]: the per-issue count of failed GLM-route Builder
 //!   attempts that pins an issue's next Builder draw to Codex (#16802).
 //! - [`driver`]: the production tick the work-finder loop calls, over the
@@ -51,6 +54,7 @@ pub mod listing;
 pub mod outcome_ledger;
 pub mod reeval_ladder;
 pub mod review_lane_park;
+pub mod review_thrash;
 pub mod session_ledger;
 pub mod stage_entry;
 pub mod state_rows;

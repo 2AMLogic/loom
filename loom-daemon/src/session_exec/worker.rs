@@ -2,8 +2,12 @@ use super::*;
 use anyhow::{bail, Context, Result};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
+
+use crate::tokens_pool::private_workspace::seat_reclaim::{is_step_scratch_dir, STEP_SCRATCH_ENV};
+use crate::tokens_pool::private_workspace::CACHE;
 
 /// Direct children cannot have their PIDs reused until WE reap them. Repeated
 /// subreaper adoption reaches detached descendants without scanning/killing
@@ -191,11 +195,9 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
     // Entries this invocation can own are created at/after this instant
     // (#14929: the drain's ownership gate).
     let invocation_start = std::time::SystemTime::now();
-    let child = Command::new(&args.command[0])
-        .args(&args.command[1..])
-        .stdin(Stdio::null())
-        .process_group(0)
-        .spawn();
+    let scratch = StepScratch::named(CACHE, std::env::var(STEP_SCRATCH_ENV).ok().as_deref())
+        .filter(|scratch| scratch.create());
+    let child = step_command(&args, scratch.as_ref()).spawn();
     let root = match child {
         Ok(child) => child.id() as i32,
         Err(error) => {
@@ -215,7 +217,11 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
             // resolved temp base (#14929) — a seat whose tmpfs never drains
             // between jobs fills its 512 MB `/tmp` across days. Best-effort:
             // the age-gated seat reclaim stays the backstop for a worker
-            // killed before it reaches here.
+            // killed before it reaches here. The scratch directory this
+            // invocation created goes first, whole (#17174).
+            if let Some(scratch) = &scratch {
+                scratch.remove();
+            }
             clean_step_scratch(&crate::forge_etag_store::host_tmp_base(), invocation_start);
             std::io::stderr().write_all(&ack(&args.id))?;
             return Ok(if cancelled {
@@ -269,6 +275,90 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
             })?;
         }
         std::thread::sleep(POLL);
+    }
+}
+
+/// The step's process: its command, stdio and process group, and — when the
+/// host named a scratch directory this invocation created — `TMPDIR` pointed
+/// at it. Without one (another seat kind, an older host, a directory that
+/// could not be made) the child inherits the container's own temp base.
+fn step_command(args: &WorkerArgs, scratch: Option<&StepScratch>) -> Command {
+    let mut command = Command::new(&args.command[0]);
+    command
+        .args(&args.command[1..])
+        .stdin(Stdio::null())
+        .process_group(0);
+    if let Some(scratch) = scratch {
+        command.env("TMPDIR", &scratch.dir);
+    }
+    super::worker_env::apply(&mut command);
+    command
+}
+
+/// The per-step scratch directory this invocation owns (#17174).
+///
+/// A private-clone seat's `/tmp` is a 512 MB tmpfs that no in-volume pass
+/// sees, and the lease-end drain below knows two name shapes only: scratch a
+/// step made under any other name — `mktemp -t judge497-release.XXXXXX`,
+/// `tmp.XXXXXXXXXX` — stayed there until the container was recreated. So the
+/// host names the step a directory on the seat's cache volume, this worker
+/// creates it and points the step's `TMPDIR` at it, and removes it — contents
+/// whatever their names — once the invocation's process tree is reaped. A
+/// worker killed before that leaves a step-scratch-shaped entry under `cache/`
+/// ([`is_step_scratch_dir`]), which the idle seat pass reclaims past its age
+/// floor. The worker's own environment is left alone, so the drain below
+/// still reads the temp base it always did.
+struct StepScratch {
+    dir: PathBuf,
+}
+
+impl StepScratch {
+    /// The directory the host named for this invocation, when it is one this
+    /// worker may act on: `value` is the entry's value, `root` the cache root
+    /// it has to sit directly below.
+    fn named(root: &str, value: Option<&str>) -> Option<Self> {
+        value
+            .filter(|value| is_step_scratch_dir(root, value))
+            .map(|dir| Self {
+                dir: PathBuf::from(dir),
+            })
+    }
+
+    /// Create the directory. `false`, with the cause on stderr, when it cannot
+    /// be used; the step then keeps the container's own temp base exactly as
+    /// before #17174.
+    fn create(&self) -> bool {
+        // Never adopt a link or a file: the removal below deletes a directory
+        // tree, and the seat's own earlier steps can write under the cache.
+        if std::fs::symlink_metadata(&self.dir).is_ok_and(|meta| !meta.is_dir()) {
+            eprintln!(
+                "session-exec: step scratch {} is not a directory; the step's temp files stay on the container's temp base",
+                self.dir.display()
+            );
+            return false;
+        }
+        match std::fs::create_dir_all(&self.dir) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!(
+                    "session-exec: step scratch {} not created ({error}); the step's temp files stay on the container's temp base",
+                    self.dir.display()
+                );
+                false
+            }
+        }
+    }
+
+    /// Remove the directory with everything the step left in it. Nothing else
+    /// under the cache root is touched, and a link swapped in for the
+    /// directory is left alone rather than followed.
+    fn remove(&self) {
+        if !std::fs::symlink_metadata(&self.dir).is_ok_and(|meta| meta.is_dir()) {
+            return;
+        }
+        if let Err(error) = std::fs::remove_dir_all(&self.dir) {
+            log::debug!("session-exec: step scratch not removed: {}: {error}", self.dir.display());
+        }
     }
 }
 
@@ -429,6 +519,194 @@ mod tests {
         let gone = base.path().join("gone");
         assert_eq!(clean_step_scratch(&gone, since), 0);
         assert_eq!(clean_step_scratch(base.path(), since), 0, "a second pass is a no-op");
+    }
+
+    fn step_command_for(scratch: Option<&StepScratch>, command: &[&str]) -> Command {
+        step_command(
+            &WorkerArgs {
+                id: "step-17174-1".into(),
+                command: command.iter().map(|c| (*c).to_string()).collect(),
+            },
+            scratch,
+        )
+    }
+
+    /// What `mktemp` prints when run as the step's process.
+    fn mktemp_as_the_step(scratch: Option<&StepScratch>, args: &[&str]) -> PathBuf {
+        let mut command = vec!["mktemp"];
+        command.extend_from_slice(args);
+        let output = step_command_for(scratch, &command)
+            .output()
+            .expect("mktemp runs");
+        assert!(output.status.success(), "mktemp {args:?}: {:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap().trim().into()
+    }
+
+    /// #17174: with the step scratch directory the host named, the step's
+    /// process runs with `TMPDIR` pointed at it, so what `mktemp` makes lands
+    /// there — the names the filing found filling a seat's `/tmp` included —
+    /// and not in the inherited temp base, where the same command goes without
+    /// one. The directory goes whole when the invocation ends, its contents
+    /// matched by no name rule, while the rest of the cache root stays.
+    #[test]
+    fn a_named_step_scratch_dir_holds_the_steps_mktemp_and_goes_at_invocation_end() {
+        use crate::tokens_pool::private_workspace::seat_reclaim::{
+            is_step_scratch_name, is_tmp_step_name, step_scratch_dir,
+        };
+        use std::path::Path;
+
+        let root = tempfile::tempdir().unwrap();
+        let named = |role: &str, issue: u64, id: &str| {
+            format!(
+                "{}/{}",
+                root.path().display(),
+                Path::new(&step_scratch_dir(Some(role), Some(issue), id))
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            )
+        };
+        let scratch = StepScratch::named(
+            root.path().to_str().unwrap(),
+            Some(&named("judge", 1414, "1a2b3c4d")),
+        )
+        .expect("a step scratch name directly under the root");
+        assert!(scratch.create());
+        assert!(scratch.dir.is_dir());
+        assert_eq!(named("judge", 1414, "1a2b3c4d"), scratch.dir.display().to_string());
+
+        // The long-lived caches and a step's direct volume scratch are the
+        // worker's to leave alone.
+        let uv = root.path().join("uv");
+        std::fs::create_dir(&uv).unwrap();
+        let verdict = root.path().join("judge-9661.json");
+        std::fs::write(&verdict, "verdict").unwrap();
+
+        // The control: with no step scratch directory the same command lands
+        // in the inherited temp base, where no pass of the seat volume reaches.
+        let inherited = mktemp_as_the_step(None, &["-d"]);
+        assert_eq!(inherited.parent(), Some(std::env::temp_dir().as_path()));
+        std::fs::remove_dir(&inherited).unwrap();
+
+        // The bare form, and `-t` under each template behind a name the filing
+        // found (`loom-judge-1414.VITbTlZZ`, `judge497-release.vWFeYu`,
+        // `tpor574-loom.nUOMhzok`).
+        let mut made = vec![mktemp_as_the_step(Some(&scratch), &["-d"])];
+        for template in [
+            "loom-judge-1414.XXXXXXXX",
+            "judge497-release.XXXXXX",
+            "tpor574-loom.XXXXXXXX",
+        ] {
+            made.push(mktemp_as_the_step(Some(&scratch), &["-d", "-t", template]));
+        }
+        for path in &made {
+            assert!(
+                path.parent().is_some_and(|parent| parent == scratch.dir),
+                "{path:?} is not directly under the step scratch dir"
+            );
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(
+                !is_step_scratch_name(name) && !is_tmp_step_name(name),
+                "{name} is a shape the drain never matched"
+            );
+        }
+        std::fs::write(made[1].join("evidence.log"), "x").unwrap();
+
+        scratch.remove();
+        assert!(!scratch.dir.exists(), "the step scratch dir goes whole at invocation end");
+        assert!(uv.is_dir());
+        assert!(verdict.exists());
+        // Again, and for one that was never made: nothing to do.
+        scratch.remove();
+        let never = StepScratch::named(
+            root.path().to_str().unwrap(),
+            Some(&named("judge", 1414, "ffffffff")),
+        )
+        .unwrap();
+        never.remove();
+        assert!(!never.dir.exists());
+    }
+
+    /// The worker acts on the host's entry only as one step-scratch-shaped
+    /// directory directly under the cache root: anything else the value could
+    /// name — the root, a cache, a path off the volume, a traversal — is
+    /// ignored, and the step runs as before.
+    #[test]
+    fn a_step_scratch_entry_is_acted_on_only_as_one_directory_under_the_cache_root() {
+        use crate::tokens_pool::private_workspace::CACHE;
+        for value in [
+            "/workspace/cache/builder-17174.1a2b3c4d",
+            "/workspace/cache/step-0.0",
+            "/workspace/cache/sweep_lifecycle-9.abcdef01",
+        ] {
+            assert_eq!(
+                StepScratch::named(CACHE, Some(value)).map(|scratch| scratch.dir),
+                Some(PathBuf::from(value)),
+                "{value}"
+            );
+        }
+        for value in [
+            "",
+            "builder-17174.1a2b3c4d",
+            "/workspace/cache",
+            "/workspace/cache/",
+            "/workspace/cache/uv",
+            "/workspace/cache/builder-x",
+            "/workspace/cache/builder-1714.x/y",
+            "/workspace/cache/../repo/builder-1.x",
+            "/workspace/cache/loom-judge-1414.VITbTlZZ",
+            "/tmp/builder-17174.1a2b3c4d",
+            "/workspace/cachex/builder-1.x",
+        ] {
+            assert!(StepScratch::named(CACHE, Some(value)).is_none(), "{value}");
+        }
+        assert!(StepScratch::named(CACHE, None).is_none());
+    }
+
+    /// The removal deletes a directory tree, so the worker takes possession
+    /// only of a real directory: a link — which the seat's own earlier steps
+    /// could plant under the cache — is neither created through nor followed,
+    /// and a file in its place is refused the same way.
+    #[test]
+    fn a_link_or_file_where_the_step_scratch_dir_would_be_is_left_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("keep"), "x").unwrap();
+        let name = format!("{}/builder-17174.1a2b3c4d", root.path().display());
+        std::os::unix::fs::symlink(&elsewhere, &name).unwrap();
+        let scratch = StepScratch::named(root.path().to_str().unwrap(), Some(&name)).unwrap();
+
+        assert!(!scratch.create());
+        scratch.remove();
+        assert!(std::fs::symlink_metadata(&name)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(elsewhere.join("keep").exists(), "the link's target is never followed");
+
+        std::fs::remove_file(&name).unwrap();
+        std::fs::write(&name, "x").unwrap();
+        assert!(!scratch.create());
+        scratch.remove();
+        assert!(std::fs::symlink_metadata(&name).unwrap().is_file());
+    }
+
+    /// A directory that cannot be made is reported and skipped: the step then
+    /// inherits the container's own temp base, exactly as before #17174.
+    #[test]
+    fn a_step_scratch_dir_that_cannot_be_made_leaves_the_step_on_the_temp_base() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("not-a-directory");
+        std::fs::write(&file, "x").unwrap();
+        let name = format!("{}/builder-17174.1a2b3c4d", file.display());
+        let scratch = StepScratch::named(file.to_str().unwrap(), Some(&name)).unwrap();
+
+        assert!(!scratch.create());
+        assert!(step_command_for(None, &["true"])
+            .get_envs()
+            .all(|(key, _)| key != "TMPDIR"));
     }
 
     #[test]

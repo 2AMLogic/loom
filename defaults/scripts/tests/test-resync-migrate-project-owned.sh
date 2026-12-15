@@ -387,7 +387,7 @@ if [[ "$(cat "$stage/.claude/commands/team/tools/alias.md")" == "namespaced role
 else
     fail "staged migration broke a command link outside the loom namespace"
 fi
-recipe="$(sed -n '/git add --/p' <<<"$OUT")"
+recipe="$(sed -n '/git --literal-pathspecs add --/p' <<<"$OUT")"
 if [[ "$recipe" == *"ordinary.md"* && "$recipe" != *"ordinary.sh"* && "$recipe" != *"local.sh"* ]]; then
     pass "the recipe stages an independent role and keeps the locally registered hook layout intact"
 else
@@ -413,7 +413,7 @@ git -C "$REPO" commit -qm 'Track consumer files and ignore two destinations'
 git -C "$REPO" config status.showUntrackedFiles no
 stage="$WORKDIR/ignored-destinations"
 OUT="$(cd "$REPO" && bash "$SCRIPT" --output "$stage" 2>&1)"
-recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")"
+recipe="$(sed -n 's/^    \(git --literal-pathspecs add -- .*\)$/\1/p' <<<"$OUT")"
 if [[ -n "$recipe" ]] && (cd "$stage" && bash -c "$recipe"); then
     pass "the printed git add command succeeds in the staging worktree"
 else
@@ -502,7 +502,7 @@ for layout in pin settings file-link directory-link movable; do
     if [[ "$layout" == movable ]]; then
         if [[ -x "$REPO/.loom-project/hooks/post-worktree.sh" && ! -e "$hooks/setup.sh" ]]; then
             pass "a hook and its movable helper migrate together"
-            recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")"
+            recipe="$(sed -n 's/^    \(git --literal-pathspecs add -- .*\)$/\1/p' <<<"$OUT")"
             if [[ "$OUT" != *"./.loom/scripts/land-resync-commit.sh"* && -n "$recipe" ]] &&
                (cd "$REPO" && bash -c "$recipe") &&
                git -C "$REPO" ls-files --error-unmatch -- .loom-project/hooks/{setup,post-worktree}.sh >/dev/null &&
@@ -549,7 +549,7 @@ else
 fi
 OUT="$(cd "$invoker" && bash "$SCRIPT" --output "$stage" 2>&1)"
 stage_rc=$?
-recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")"
+recipe="$(sed -n 's/^    \(git --literal-pathspecs add -- .*\)$/\1/p' <<<"$OUT")"
 if [[ $stage_rc == 0 && -n "$recipe" ]] && (cd "$stage" && bash -c "$recipe" && git commit -qm 'Resync consumer files') &&
    staged_commit="$(git -C "$stage" rev-parse HEAD)" &&
    git -C "$REPO" cherry-pick "$staged_commit" >/dev/null && git -C "$invoker" cherry-pick "$staged_commit" >/dev/null &&
@@ -571,7 +571,7 @@ printf 'tracked prompt\n' > "$REPO/.loom/roles/team.md"
 git -C "$REPO" add -- .gitignore .loom/roles/team.md
 git -C "$REPO" commit -qm 'Ignore local extensions and track the team role'
 OUT="$(run_resync "$REPO")"
-recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")"
+recipe="$(sed -n 's/^    \(git --literal-pathspecs add -- .*\)$/\1/p' <<<"$OUT")"
 if [[ -n "$recipe" ]] && (cd "$REPO" && bash -c "$recipe") &&
    [[ "$(git -C "$REPO" diff --cached --name-only -- .loom-project)" == ".loom-project/roles/team.md" ]]; then
     pass "the printed git add stages only the public role under .loom-project"
@@ -637,7 +637,7 @@ for mode in in-place output; do
     fi
     rc=0
     OUT="$(cd "$REPO" && bash "$SCRIPT" "${args[@]}" 2>&1)" || rc=$?
-    recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")"
+    recipe="$(sed -n 's/^    \(git --literal-pathspecs add -- .*\)$/\1/p' <<<"$OUT")"
     if [[ "$rc" == 0 && -n "$recipe" ]] && (cd "$stage" && bash -c "$recipe" && git commit -qm 'Migrate team extensions'); then
         for path in hooks/team.sh roles/team.md; do
             original="$(git -C "$stage" ls-tree --format='%(objectmode) %(objectname)' HEAD^ -- ".loom/$path")"
@@ -721,7 +721,7 @@ printf 'local-role\n' > "$invoker/.loom-project/roles/team.md"
 printf '[manual]: </.loom/roles/manual.md>\nUse the [manual].\n' > "$invoker/LOCAL.markdown"
 stage="$WORKDIR/destination-stage"
 OUT="$(cd "$invoker" && bash "$SCRIPT" --output "$stage" 2>&1)"
-recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")"
+recipe="$(sed -n 's/^    \(git --literal-pathspecs add -- .*\)$/\1/p' <<<"$OUT")"
 if [[ -n "$recipe" ]] && (cd "$stage" && bash -c "$recipe" && git commit -qm 'Apply staged resync') &&
    commit="$(git -C "$stage" rev-parse HEAD)" &&
    git -C "$REPO" merge --ff-only "$commit" >/dev/null && git -C "$invoker" merge --ff-only "$commit" >/dev/null &&
@@ -790,7 +790,7 @@ for mode in output in-place; do
     fi
     rc=0
     OUT="$(cd "$REPO" && bash "$SCRIPT" "${args[@]}" 2>&1)" || rc=$?
-    recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")"
+    recipe="$(sed -n 's/^    \(git --literal-pathspecs add -- .*\)$/\1/p' <<<"$OUT")"
     if [[ "$rc" == 0 && -n "$recipe" ]] &&
        (cd "$target" && bash -c "$recipe" && git commit -qm 'Resync with Markdown links') &&
        git -C "$REPO" merge --ff-only "$(git -C "$target" rev-parse HEAD)" >/dev/null &&
@@ -842,7 +842,7 @@ for mode in output in-place; do
     fi
     rc=0
     OUT="$(cd "$REPO" && bash "$SCRIPT" "${args[@]}" 2>&1)" || rc=$?
-    recipe="$(sed -n 's/^    \(git add -- .*\)$/\1/p' <<<"$OUT")"
+    recipe="$(sed -n 's/^    \(git --literal-pathspecs add -- .*\)$/\1/p' <<<"$OUT")"
     if [[ "$rc" == 0 && -n "$recipe" ]] &&
        (cd "$target" && bash -c "$recipe" && git commit -qm 'Resync with registrations') &&
        git -C "$REPO" merge --ff-only "$(git -C "$target" rev-parse HEAD)" >/dev/null &&
@@ -853,6 +853,169 @@ for mode in output in-place; do
     fi
     assert_checker_clean "$checker" "$REPO" "$mode"
 done
+
+echo "Test group 24: links that spell a filename space as %20 survive resync"
+for mode in output in-place; do
+    REPO="$(make_fixture)"
+    mkdir -p "$REPO/.loom/docs"
+    printf '%s\n' '[Reviewer](.loom/roles/Team%20Reviewer.md#team)' > "$REPO/README.md"
+    printf '# Team\n' > "$REPO/.loom/roles/Team Reviewer.md"
+    printf '%s\n' '[Handbook](../docs/Team%20Handbook.md)' > "$REPO/.loom/roles/team.md"
+    printf '# Handbook\n' > "$REPO/.loom/docs/Team Handbook.md"
+    printf '# Independent role\n' > "$REPO/.loom/roles/mobile.md"
+    git -C "$REPO" add -A
+    git -C "$REPO" commit -qm 'Link to filenames containing spaces'
+    target="$REPO"
+    args=()
+    if [[ "$mode" == output ]]; then
+        target="$WORKDIR/encoded-stage"
+        args=(--output "$target")
+    fi
+    OUT="$(cd "$REPO" && bash "$SCRIPT" "${args[@]}" 2>&1)"
+    RC=$?
+    if [[ "$mode" == output && "$RC" -eq 0 ]]; then
+        recipe="$(sed -n 's/^    \(git --literal-pathspecs add -- .*\)$/\1/p' <<<"$OUT")"
+        if [[ -n "$recipe" ]] && (cd "$target" && bash -c "$recipe" && git commit -qm 'Resync with encoded links'); then
+            git -C "$REPO" merge --ff-only "$(git -C "$target" rev-parse HEAD)" >/dev/null || RC=1
+        else
+            RC=1
+        fi
+    fi
+    if [[ "$RC" -eq 0 && -f "$REPO/.loom/roles/Team Reviewer.md" && -f "$REPO/.loom/roles/team.md" &&
+          -f "$REPO/.loom/docs/Team Handbook.md" && -f "$REPO/.loom-project/roles/mobile.md" &&
+          ! -e "$REPO/.loom/roles/mobile.md" && ! -e "$REPO/.loom-project/roles/Team Reviewer.md" &&
+          ! -e "$REPO/.loom-project/roles/team.md" && "$OUT" == *"README.md:1"* &&
+          "$OUT" == *".loom/roles/team.md:1"* ]]; then
+        pass "$mode: keeps and reports the encoded links into and out of role prompts and moves the independent prompt"
+    else
+        fail "$mode: migration broke an encoded link or omitted its location; out=$OUT"
+    fi
+done
+
+echo "Test group 25: Git's active hooks directory survives resync with its helpers"
+for mode in in-place output; do
+    REPO="$(make_fixture)"
+    printf '#!/bin/sh\n. "$(dirname "$0")/helper.sh"\n' > "$REPO/.loom/hooks/post-commit"
+    printf 'echo post-commit-ran\n' > "$REPO/.loom/hooks/helper.sh"
+    chmod +x "$REPO/.loom/hooks/post-commit"
+    git -C "$REPO" add .loom/hooks
+    git -C "$REPO" commit -qm 'Install a Git hook with a sibling helper'
+
+    receiver="$REPO"
+    if [[ "$mode" == output ]]; then
+        receiver="$WORKDIR/git-hook-receiver"
+        git -C "$REPO" worktree add -qb git-hook-test "$receiver"
+        git -C "$REPO" config extensions.worktreeConfig true
+        # Only the receiving worktree uses the hooks, through a directory alias.
+        ln -s .loom/hooks "$receiver/.githooks"
+        git -C "$receiver" config --worktree core.hooksPath .githooks
+    else
+        git -C "$REPO" config core.hooksPath .loom/hooks
+    fi
+    if marker="$(git -C "$receiver" hook run post-commit 2>&1)" && [[ "$marker" == post-commit-ran ]]; then
+        pass "$mode: Git runs the hook and helper before resync"
+    else
+        fail "$mode: fixture hook failed before resync: $marker"
+        continue
+    fi
+
+    if [[ "$mode" == output ]]; then
+        stage="$WORKDIR/git-hook-stage"
+        if (cd "$receiver" && bash "$SCRIPT" --output "$stage") >/dev/null &&
+           git -C "$stage" add -A && git -C "$stage" commit -qm 'Apply staged resync' &&
+           git -C "$stage" ls-files --error-unmatch -- .loom/hooks/{post-commit,helper.sh} >/dev/null &&
+           git -C "$receiver" merge --ff-only "$(git -C "$stage" rev-parse HEAD)" >/dev/null; then
+            pass "the staged commit retains both hook files and applies to the receiving worktree"
+        else
+            fail "the staged commit lost a hook file or could not be applied to the receiving worktree"
+            continue
+        fi
+    elif ! run_resync "$REPO" >/dev/null; then
+        fail "in-place resync failed"
+        continue
+    fi
+    if marker="$(git -C "$receiver" hook run post-commit 2>&1)" && [[ "$marker" == post-commit-ran ]]; then
+        pass "$mode: Git still runs the hook and its sibling helper after resync"
+    else
+        fail "$mode: Git hook failed after resync: $marker"
+    fi
+done
+
+echo "Test group 26: receive hooks and hooks shared between worktrees survive resync"
+# A relative core.hooksPath resolves from the Git directory for receive hooks.
+REPO="$(make_fixture)"
+printf '#!/bin/sh\n. "$(dirname "$0")/helper.sh"\n' > "$REPO/.loom/hooks/pre-receive"
+printf 'echo pre-receive-ran >&2\n' > "$REPO/.loom/hooks/helper.sh"
+chmod +x "$REPO/.loom/hooks/pre-receive"
+git -C "$REPO" add .loom/hooks
+git -C "$REPO" commit -qm 'Install a receive hook with a helper'
+git -C "$REPO" config receive.denyCurrentBranch updateInstead
+git -C "$REPO" config core.hooksPath ../.loom/hooks
+clone="$WORKDIR/receive-clone"
+rm -rf "$clone"
+git clone -q "$REPO" "$clone"
+push_out() {
+    git -C "$clone" commit -q --allow-empty -m "push $1" &&
+        git -C "$clone" push -q origin HEAD:refs/heads/receive-"$1" 2>&1
+}
+if [[ "$(push_out before)" == *pre-receive-ran* ]] && run_resync "$REPO" >/dev/null &&
+   [[ "$(push_out after)" == *pre-receive-ran* ]]; then
+    pass "in-place: a relative core.hooksPath keeps its receive hook and helper"
+else
+    fail "in-place: the receive hook stopped running after resync"
+fi
+
+# One checkout's worktree-specific hooks path names another checkout's directory.
+REPO="$(make_fixture)"
+printf '#!/bin/sh\n. "$(dirname "$0")/helper.sh"\n' > "$REPO/.loom/hooks/post-commit"
+printf 'echo post-commit-ran\n' > "$REPO/.loom/hooks/helper.sh"
+chmod +x "$REPO/.loom/hooks/post-commit"
+git -C "$REPO" add .loom/hooks
+git -C "$REPO" commit -qm 'Install a Git hook with a sibling helper'
+linked="$WORKDIR/shared-hook-linked"
+rm -rf "$linked" "$WORKDIR/shared-hook-stage"
+git -C "$REPO" worktree add -qb shared-hook-test "$linked"
+git -C "$REPO" config extensions.worktreeConfig true
+git -C "$REPO" config --worktree core.hooksPath "$linked/.loom/hooks"
+if [[ "$(git -C "$REPO" hook run post-commit 2>&1)" == post-commit-ran ]] &&
+   (cd "$linked" && bash "$SCRIPT" --output "$WORKDIR/shared-hook-stage") >/dev/null &&
+   git -C "$WORKDIR/shared-hook-stage" add -A &&
+   git -C "$WORKDIR/shared-hook-stage" commit -qm 'Apply staged resync' &&
+   git -C "$linked" merge --ff-only "$(git -C "$WORKDIR/shared-hook-stage" rev-parse HEAD)" >/dev/null &&
+   [[ "$(git -C "$REPO" hook run post-commit 2>&1)" == post-commit-ran ]]; then
+    pass "staged: a hooks directory named by another checkout keeps its files"
+else
+    fail "staged: the hook shared between worktrees stopped running"
+fi
+
+echo "Test group 27: a checkout-hook duplicate cannot strand a tracked role"
+REPO="$(make_fixture)"
+legacy=.loom/roles/team.md
+replacement=.loom-project/roles/team.md
+printf 'team role\n' > "$REPO/$legacy"
+git -C "$REPO" add -- "$legacy"
+git -C "$REPO" commit -qm 'Track the team role'
+cat > "$REPO/.git/hooks/post-checkout" <<'HOOK'
+#!/bin/sh
+mkdir -p .loom-project/roles
+cp .loom/roles/team.md .loom-project/roles/team.md
+HOOK
+chmod +x "$REPO/.git/hooks/post-checkout"
+git -C "$REPO" config core.hooksPath "$REPO/.git/hooks"
+stage="$WORKDIR/checkout-hook-duplicate"
+OUT="$(cd "$REPO" && bash "$SCRIPT" --output "$stage" 2>&1)"
+RC=$?
+recipe="$(sed -n 's/^    \(git --literal-pathspecs add -- .*\)$/\1/p' <<<"$OUT")"
+if [[ $RC -eq 0 && "$OUT" == *"migration path already dirty before resync"* \
+    && "$OUT" == *"OUTSIDE the resync-managed surfaces"* && -n "$recipe" ]] \
+    && (cd "$stage" && bash -c "$recipe" && git commit -qm 'Apply staged resync') \
+    && [[ "$(git -C "$stage" show "HEAD:$legacy")" == 'team role' \
+       && "$(git -C "$stage" status --porcelain -uall -- "$replacement")" == "?? $replacement" ]] \
+    && cmp -s "$stage/$legacy" "$stage/$replacement"; then
+    pass "applying the recipe keeps the role tracked and leaves the checkout-hook copy unstaged"
+else
+    fail "the recipe did not preserve the tracked role and the checkout-hook copy (rc=$RC, out=$OUT)"
+fi
 
 # --- summary -----------------------------------------------------------------
 echo ""

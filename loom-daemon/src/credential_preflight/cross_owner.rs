@@ -395,15 +395,14 @@ fn invalidate_write_scope(dirs: &[Option<PathBuf>]) {
 /// Bind a registered root that no establishment plan covered to its owner's
 /// registered writer, the first time the daemon needs it (#13306).
 ///
-/// A workspace registered while the daemon runs — over IPC
-/// (`RegisterWorkspace`), by the roster pass, or through a registry file
-/// another process wrote — is saved to `WorkspaceRegistry` alone: the pass
-/// that binds every other root to its owner's writer ran at startup and
-/// never sees it. Left alone the root fell through to the process
-/// credential, the workspace-root owner's writer, and its dispatch was
-/// refused "not in this App installation" until a restart — the 2026-11-05
-/// fleet incident, where a 2AMLogic repository was asked of the rjwalters
-/// installation.
+/// A workspace registered while the daemon runs — by the roster pass, the
+/// `workspace add` CLI, or through a registry file another process wrote — is
+/// saved to `WorkspaceRegistry` alone: the pass that binds every other root
+/// to its owner's writer ran at startup and never sees it. Left alone the
+/// root fell through to the process credential, the workspace-root owner's
+/// writer, and its dispatch was refused "not in this App installation" until
+/// a restart — the 2026-11-05 fleet incident, where a 2AMLogic repository
+/// was asked of the rjwalters installation.
 ///
 /// `root` is resolved from its own `origin`, so only the writer registered
 /// for *that* owner can be bound, never another owner's, and only a

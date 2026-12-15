@@ -383,7 +383,6 @@ fn toml_string(s: &str) -> String {
 #[must_use]
 pub fn owner_for_path(path: &str) -> &'static str {
     const PREFIXES: &[(&str, &str)] = &[
-        ("loom-daemon/src/ci_telemetry", "daemon-ci-telemetry"),
         ("loom-daemon/src/fleet", "daemon-fleet"),
         ("loom-daemon/src/release", "daemon-delivery"),
         ("loom-daemon/src/auto_update", "daemon-delivery"),

@@ -175,18 +175,20 @@ impl MountDrift {
     }
 }
 
-/// Whether a bind destination is one of the daemon's GitHub App token dirs
-/// (`<root>/.loom/gh-config`, `<root>/.loom/gh-config-by-owner`), which
+/// Whether a bind destination is one of the daemon's GitHub App token or
+/// gateway read-profile dirs (`<root>/.loom/gh-config`,
+/// `<root>/.loom/gh-config-by-owner`, `<root>/.loom/gh-config-gateway`), which
 /// `session_lifecycle::gh_credential_dirs` binds read-only and which may lie
 /// inside a mounted repository.
 fn is_gh_credential_dir(destination: &Path) -> bool {
-    destination
-        .file_name()
-        .is_some_and(|name| name == "gh-config" || name == "gh-config-by-owner")
-        && destination
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == ".loom")
+    destination.file_name().is_some_and(|name| {
+        name == "gh-config"
+            || name == "gh-config-by-owner"
+            || name == crate::forge_gateway::DIR_NAME
+    }) && destination
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == ".loom")
 }
 
 /// The container's workspace bind mounts: path-parity binds whose
@@ -1155,6 +1157,14 @@ esac"#,
             let snap = snapshot(&docker, &DriftInputs::registry(&[]), Duration::from_millis(300));
             assert!(matches!(&snap, Snapshot::Unavailable(r) if r.contains("timed out")));
             assert!(started.elapsed() < Duration::from_secs(5));
+        }
+
+        #[test]
+        fn gateway_dir_bind_is_not_counted_as_workspace_mount() {
+            assert!(is_gh_credential_dir(Path::new("/w/loom/.loom/gh-config-gateway")));
+            assert!(is_gh_credential_dir(Path::new("/w/loom/.loom/gh-config")));
+            assert!(is_gh_credential_dir(Path::new("/w/loom/.loom/gh-config-by-owner")));
+            assert!(!is_gh_credential_dir(Path::new("/w/loom/gh-config-gateway")));
         }
     }
 }

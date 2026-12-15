@@ -11,10 +11,11 @@
 //! Sources, with no new crate dependency (the the former `ram_headroom` module
 //! precedent): Linux reads `/proc/meminfo`; macOS uses `vm_stat` (free +
 //! inactive pages, the `MemAvailable` analogue), `sysctl -n hw.memsize` and
-//! `sysctl -n vm.swapusage`. The worktree volume is the same single `df -Pk`
-//! sample `host.health` reads ([`crate::disk_headroom::worktree_root_disk_bytes`]),
-//! handed in by the collector.
+//! `sysctl -n vm.swapusage`. The collector passes both disk readings from
+//! [`crate::disk_headroom::sample_host_disks`] and reuses the worktree sample
+//! for `host.health`.
 
+use crate::disk_headroom::HostDiskSample;
 use crate::telemetry::ops::{MetricName, MetricPoint};
 use crate::tokens_pool::private_workspace::{reader_image, SeatVolumeSamples, SeatVolumeUsage};
 use crate::tokens_pool::session_image;
@@ -29,10 +30,19 @@ pub struct HostResources {
     pub swap_total: Option<u64>,
     pub worktree_volume_free: Option<u64>,
     pub worktree_volume_total: Option<u64>,
+    pub root_volume_free: Option<u64>,
+    pub root_volume_total: Option<u64>,
+    pub root_volume_shared_with_worktree: Option<bool>,
 }
 
 impl HostResources {
-    /// One gauge per measured field.
+    pub(super) fn emit_to(&self, sink: &super::OpsSink) {
+        // A reader with the old metric vocabulary must be able to replay the first envelope.
+        sink.emit_metrics(self.points());
+        sink.emit_metrics(self.root_volume_points());
+    }
+
+    /// One gauge per measured legacy host-resource field (memory, swap, worktree volume).
     #[must_use]
     pub fn points(&self) -> Vec<MetricPoint> {
         [
@@ -48,6 +58,29 @@ impl HostResources {
             Some(MetricPoint::int(name, i64::try_from(value?).unwrap_or(i64::MAX)))
         })
         .collect()
+    }
+
+    /// Root-filesystem gauges, emitted in their own `metric.points` batch so
+    /// older readers that reject unknown `MetricName` variants retain the
+    /// legacy host and worktree points.
+    #[must_use]
+    pub fn root_volume_points(&self) -> Vec<MetricPoint> {
+        let mut points: Vec<MetricPoint> = [
+            (MetricName::HostRootVolumeFreeBytes, self.root_volume_free),
+            (MetricName::HostRootVolumeTotalBytes, self.root_volume_total),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| {
+            Some(MetricPoint::int(name, i64::try_from(value?).unwrap_or(i64::MAX)))
+        })
+        .collect();
+        if let Some(shared) = self.root_volume_shared_with_worktree {
+            points.push(MetricPoint::int(
+                MetricName::HostRootVolumeSharedWithWorktree,
+                i64::from(shared),
+            ));
+        }
+        points
     }
 }
 
@@ -164,31 +197,43 @@ fn sample_memory() -> HostResources {
     HostResources::default()
 }
 
-/// Sample memory and swap, and combine them with the worktree-volume
-/// `(free, total)` bytes the caller already probed. Blocking (subprocesses on
-/// macOS): call from `spawn_blocking`.
-///
-/// The volume reading is passed in rather than probed here so one `df` sample
-/// per `host.health` tick serves both `host.health`'s GB fields and these
-/// byte gauges (#8857; it used to run `df` twice per tick).
+/// Sample memory and swap, and combine them with the worktree-volume and `/`
+/// readings the caller already probed. Blocking (subprocesses on macOS): call
+/// from `spawn_blocking`.
 #[must_use]
-pub fn sample(worktree_volume: (Option<u64>, Option<u64>)) -> HostResources {
-    let (worktree_volume_free, worktree_volume_total) = worktree_volume;
+pub fn sample(disks: HostDiskSample) -> HostResources {
+    let memory = sample_memory();
     HostResources {
-        worktree_volume_free,
-        worktree_volume_total,
-        ..sample_memory()
+        memory_available: memory.memory_available,
+        memory_total: memory.memory_total,
+        swap_used: memory.swap_used,
+        swap_total: memory.swap_total,
+        ..HostResources::from(disks)
+    }
+}
+
+/// The disk gauges of one probe sample; memory fields stay unmeasured.
+impl From<HostDiskSample> for HostResources {
+    fn from(disks: HostDiskSample) -> Self {
+        HostResources {
+            worktree_volume_free: disks.worktree_free,
+            worktree_volume_total: disks.worktree_total,
+            root_volume_free: disks.root_free,
+            root_volume_total: disks.root_total,
+            root_volume_shared_with_worktree: disks.root_shared_with_worktree,
+            ..HostResources::default()
+        }
     }
 }
 
 /// Sample and export, when an ops sink is registered. Async so the collector
 /// can await it; the memory probes run on the blocking pool.
-pub async fn record(worktree_volume: (Option<u64>, Option<u64>)) {
+pub async fn record(disks: HostDiskSample) {
     let Some(sink) = super::global_ops_sink() else {
         return;
     };
-    if let Ok(resources) = tokio::task::spawn_blocking(move || sample(worktree_volume)).await {
-        sink.emit_metrics(resources.points());
+    if let Ok(resources) = tokio::task::spawn_blocking(move || sample(disks)).await {
+        resources.emit_to(sink);
     }
 }
 

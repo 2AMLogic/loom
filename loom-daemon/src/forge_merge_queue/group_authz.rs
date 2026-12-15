@@ -45,13 +45,11 @@
 //! determine membership (the group at position *k* holds entries `1..=k`)
 //! and the entry's group commit (`headCommit`) to identify the group. No
 //! `gh-readonly-queue/*` ref name is parsed.
-//! [`super::group_run::run_group_check`] runs [`group_check`] and posts the
-//! `loom/merge-authorization` status through
-//! `loom-daemon forge merge-queue group-check`: the `merge_group` workflow
-//! (`.github/workflows/merge-group-check.yml`) runs it on
-//! `checks_requested`, which posts `pending` while the other required checks
-//! run, and again when the group's CI completes; the daemon tick repeats the
-//! pass in queue mode, as an accelerator only.
+//! The queue-mode daemon calls [`super::group_run::run_group_check`] for
+//! each live group. It evaluates [`group_check`] and publishes
+//! `loom/merge-authorization` through the trusted writer App or its enrolled
+//! broker. The ruleset binds that context to the publisher's App ID. The
+//! `merge_group` workflows supply the group's independent CI results.
 //!
 //! Wired is not enabled: `merge_group` fires only on a queue-enabled branch
 //! and Loom enqueues only under `champion.mergeMode: queue` (the default is

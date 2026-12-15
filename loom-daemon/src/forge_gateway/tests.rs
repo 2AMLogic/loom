@@ -579,6 +579,65 @@ fn a_front_routes_only_when_its_gh_is_the_checked_one() {
     assert!(!publish::gh_marker_matches(&tmp.path().join("none"), &gh));
 }
 
+/// #17271: when a host's `.loom/gh-config-gateway` is bind-mounted into a
+/// Linux session container from a host whose `gh` lives at a path that does
+/// not exist inside the container (e.g. `/opt/homebrew/bin/gh` on macOS),
+/// `gh_marker_matches` verifies the container's `gh --version >= 2.100.0`.
+/// When the recorded path *does* exist, another `gh` is still rejected even
+/// if it reports a recent version.
+#[test]
+fn gh_marker_cross_os_fallback_verifies_version_only_when_recorded_path_is_absent() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_gh = |name: &str, version: &str, status: u8| {
+        let p = tmp.path().join(name);
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+test "$#" = 1
+test "$1" = --version
+test "$GH_CONFIG_DIR" -ef "${{0%/*}}"
+test "$GH_NO_UPDATE_NOTIFIER" = 1
+test -z "${{GH_TOKEN+x}}${{GITHUB_TOKEN+x}}${{GH_ENTERPRISE_TOKEN+x}}${{GITHUB_ENTERPRISE_TOKEN+x}}"
+echo 'gh version {version} (2026-10-01)'
+exit {status}
+"#
+        );
+        std::fs::write(&p, script).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let good_gh = fake_gh("gh-good", "2.102.0", 0);
+    let old_gh = fake_gh("gh-old", "2.99.0", 0);
+    let failed_gh = fake_gh("gh-failed", "2.102.0", 1);
+    // Host path does not exist in this container: version probe decides.
+    std::fs::write(tmp.path().join("gh-ok"), "/nonexistent-host/opt/homebrew/bin/gh").unwrap();
+    assert!(publish::gh_marker_matches(tmp.path(), &good_gh));
+    assert!(!publish::gh_marker_matches(tmp.path(), &old_gh));
+    assert!(!publish::gh_marker_matches(tmp.path(), &failed_gh));
+    // Host path DOES exist: a different binary is still refused even if >= 2.100.0.
+    let existing = fake_gh("gh-recorded", "2.102.0", 0);
+    std::fs::write(
+        tmp.path().join("gh-ok"),
+        std::fs::canonicalize(&existing)
+            .unwrap()
+            .to_string_lossy()
+            .as_bytes(),
+    )
+    .unwrap();
+    assert!(publish::gh_marker_matches(tmp.path(), &existing));
+    assert!(!publish::gh_marker_matches(tmp.path(), &good_gh));
+}
+
+#[test]
+fn uid_trusted_accepts_root_only_inside_container() {
+    assert!(publish::uid_trusted(1000, 1000, false));
+    assert!(!publish::uid_trusted(0, 1000, false));
+    assert!(publish::uid_trusted(0, 1000, true));
+    assert!(publish::uid_trusted(1000, 1000, true));
+    assert!(!publish::uid_trusted(1001, 1000, true));
+}
+
 /// 2AMLogic/2am#4367: a CLI run by a host job routes through the daemon's
 /// published profiles only on the front's terms: the variable is set, its
 /// marker names the `gh` the facade will exec, and no front outage holds.

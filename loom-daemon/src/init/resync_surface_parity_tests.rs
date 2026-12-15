@@ -25,71 +25,55 @@
 //! `_manifest_prune_source_path()` plus the shared
 //! `_is_loom_pure_copy_surface_path()`; the tests compare the two sets in
 //! both directions.
+//!
+//! #17432 adds a third, mid-file: which surfaces the two shell STAGING
+//! classifiers accept, checked against the write inventory in both
+//! directions, so a surface missing from both at once cannot pass unnoticed
+//! again.
 
 use std::collections::BTreeSet;
 
 const LAND_RESYNC_COMMIT: &str = include_str!("../../../defaults/scripts/land-resync-commit.sh");
 const RESYNC_INSTALLED: &str = include_str!("../../../defaults/scripts/resync-installed.sh");
 
-/// The patterns of the FIRST `case` arm inside `<fn_name>()`.
-///
-/// Deliberately tolerant of how the two scripts actually spell their arms:
-/// one pattern list on a single line, or several `\`-continued lines, with
-/// comment lines interleaved between `case ... in` and the arm (both forms
-/// occur). Parsing stops at the `)` that closes the pattern list, so comment
-/// prose containing parentheses above it cannot confuse the scan.
-fn case_patterns(content: &str, fn_name: &str) -> BTreeSet<String> {
-    let needle = format!("\n{fn_name}() {{\n");
-    let start = content
-        .find(&needle)
-        .unwrap_or_else(|| panic!("{fn_name}() must be defined (as `{fn_name}() {{`)"));
-    let body = &content[start + needle.len()..];
-
-    let mut seen_case = false;
-    let mut collected = String::new();
-    let mut closed = false;
-    for line in body.lines() {
-        let t = line.trim();
-        if !seen_case {
-            assert!(!t.starts_with('}'), "{fn_name}() ended before any `case ... in`");
-            if t.starts_with("case ") && t.ends_with(" in") {
-                seen_case = true;
-            }
-            continue;
-        }
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        collected.push(' ');
-        if let Some(idx) = t.find(')') {
-            collected.push_str(&t[..idx]);
-            closed = true;
-            break;
-        }
-        collected.push_str(t.trim_end_matches('\\'));
-    }
-    assert!(seen_case, "{fn_name}() must contain a `case ... in`");
-    assert!(closed, "{fn_name}()'s first case arm must be closed with `)`");
-
-    collected
-        .split('|')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
 /// Everything `resync-installed.sh` classifies as its own output: the
 /// directory-shaped "pure copy" surfaces plus the single-file cases.
 fn resync_installed_surfaces() -> BTreeSet<String> {
-    let mut set = case_patterns(RESYNC_INSTALLED, "_is_loom_pure_copy_surface_path");
-    set.extend(case_patterns(RESYNC_INSTALLED, "collect_resync_dirt"));
+    let mut set = all_case_patterns(RESYNC_INSTALLED, "_is_loom_pure_copy_surface_path");
+    set.extend(all_case_patterns(RESYNC_INSTALLED, "collect_resync_dirt"));
+    set
+}
+
+/// Literal surface paths checked via `is_ignored "<path>"` in
+/// `resync-installed.sh` outside `collect_resync_dirt()` (such as hook-wiring
+/// configs and install-time-only migrations).
+fn resync_installed_literal_pin_surfaces() -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    for line in RESYNC_INSTALLED.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let mut rest = trimmed;
+        while let Some(idx) = rest.find("is_ignored \"") {
+            let after = &rest[idx + "is_ignored \"".len()..];
+            let Some(end) = after.find('"') else {
+                break;
+            };
+            let arg = &after[..end];
+            if !arg.is_empty() && !arg.contains('$') {
+                set.insert(arg.to_string());
+            }
+            rest = &after[end + 1..];
+        }
+    }
     set
 }
 
 #[test]
 fn land_allowlist_matches_resync_installed_surfaces() {
     assert_eq!(
-        case_patterns(LAND_RESYNC_COMMIT, "is_resync_surface_path"),
+        all_case_patterns(LAND_RESYNC_COMMIT, "is_resync_surface_path"),
         resync_installed_surfaces(),
         "defaults/scripts/land-resync-commit.sh's is_resync_surface_path() has drifted from \
          defaults/scripts/resync-installed.sh's own surface classification \
@@ -104,12 +88,260 @@ fn land_allowlist_matches_resync_installed_surfaces() {
 fn the_two_surfaces_9345_reported_missing_are_present() {
     // Named explicitly so a future "simplification" of either list cannot
     // quietly drop the pair that caused the incident.
-    let land = case_patterns(LAND_RESYNC_COMMIT, "is_resync_surface_path");
+    let land = all_case_patterns(LAND_RESYNC_COMMIT, "is_resync_surface_path");
     for required in [".agents/skills/*", ".gitignore"] {
         assert!(
             land.contains(required),
             "{required} must stay in land-resync-commit.sh's is_resync_surface_path() (#9345)"
         );
+    }
+}
+
+// ---------- staging parity (#17432) ----------
+
+enum Staging {
+    Automatic,
+    Manual(&'static str),
+}
+
+/// Shell writers outside the daemon's payload inventory and their staging policy.
+const SHELL_ONLY_WRITES: &[(&str, Staging)] = &[
+    (".gitattributes", Staging::Automatic), // ensure_install_metadata_merge_driver()
+    (
+        "CLAUDE.md",
+        Staging::Manual("the shell removes a legacy version line from the repo-owned guide"),
+    ),
+    (
+        "package.json",
+        Staging::Manual(
+            "the shell removes the legacy stub's version field and preserves repo-owned scripts",
+        ),
+    ),
+];
+
+/// Daemon inventory entries that the shell staging classifiers exclude.
+const DAEMON_ROOTS_NOT_STAGED: &[(&str, &str)] = &[
+    (
+        ".claude/settings.json",
+        "hook wiring shares this file with repo-owned permissions and hooks",
+    ),
+    (
+        ".loom/AGENTS.md",
+        "the shell only backfills a missing guide; operators stage it separately",
+    ),
+    (
+        ".loom/credentials.md.example",
+        "the daemon payload includes the example; the shell has no writer for it",
+    ),
+];
+
+/// Read the named destinations from the shell writers. The generic per-file
+/// calls inside tree walks receive computed filenames; their directory writer
+/// names the root. Resolve directory aliases (e.g. INSTALLED_HOOKS) from the
+/// script itself so a new directory cannot silently disappear from the fixture.
+#[derive(Default)]
+struct CopyDestinations {
+    files: BTreeSet<String>,
+    directories: BTreeSet<String>,
+}
+
+fn copy_destinations() -> CopyDestinations {
+    let script = RESYNC_INSTALLED.replace("\\\n", " ");
+    let mut outputs = CopyDestinations::default();
+    for line in script.lines() {
+        let Some((writer, args)) = line.trim_start().split_once(char::is_whitespace) else {
+            continue;
+        };
+        let paths = match writer {
+            "sync_one" => &mut outputs.files,
+            "resync_tree" | "resync_agent_skills" => &mut outputs.directories,
+            _ => continue,
+        };
+        // The source and installed destination are the first two quoted args.
+        let dest = args
+            .split('"')
+            .nth(3)
+            .expect("copy writer needs a destination");
+        let path = if let Some(path) = dest.strip_prefix("$WRITE_ROOT/") {
+            path.to_string()
+        } else if writer == "sync_one" {
+            continue; // A computed filename from an enclosing tree walk.
+        } else {
+            let (var, tail) = dest.split_once('/').expect("expected a named directory");
+            let name = var.strip_prefix('$').expect("expected a WRITE_ROOT alias");
+            let assignment = format!("{name}=\"$WRITE_ROOT/");
+            let root = script
+                .lines()
+                .find_map(|line| line.strip_prefix(&assignment)?.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("cannot resolve directory writer destination {dest}"));
+            format!("{root}/{tail}")
+        };
+        assert!(!path.contains('$'), "unresolved writer destination {path}");
+        paths.insert(path);
+    }
+    outputs
+}
+
+#[test]
+fn shell_staging_matches_the_resync_write_inventory() {
+    let defaults = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults");
+    let mut inventory = super::payload::resync_roots(&defaults);
+    inventory.push(crate::install_compat::INSTALL_METADATA_PATH.to_string());
+
+    for (path, reason) in DAEMON_ROOTS_NOT_STAGED {
+        assert!(!reason.trim().is_empty(), "{path} needs a reason");
+        assert!(
+            inventory.iter().any(|root| root == path),
+            "{path} is excluded from staging but no longer in the inventory"
+        );
+    }
+
+    let trees = tree_roots(&inventory);
+    let mut expected: BTreeSet<String> = inventory
+        .into_iter()
+        .filter(|surface| {
+            DAEMON_ROOTS_NOT_STAGED
+                .iter()
+                .all(|(path, _)| *path != surface)
+        })
+        .map(|surface| {
+            if trees.contains(&surface) {
+                format!("{surface}/*")
+            } else {
+                surface
+            }
+        })
+        .collect();
+    for (path, policy) in SHELL_ONLY_WRITES {
+        match policy {
+            Staging::Automatic => {
+                expected.insert(path.to_string());
+            }
+            Staging::Manual(reason) => assert!(!reason.trim().is_empty(), "{path} needs a reason"),
+        }
+    }
+
+    // Include directory writers even when their install preconditions are
+    // false or this release ships no files beneath them. A directory policy
+    // covers its children; a policy for one file does not.
+    let mut policies = expected.clone();
+    policies.extend(DAEMON_ROOTS_NOT_STAGED.iter().map(|(p, _)| p.to_string()));
+    policies.extend(SHELL_ONLY_WRITES.iter().map(|(p, _)| p.to_string()));
+    let copies = copy_destinations();
+    for path in resync_installed_literal_pin_surfaces()
+        .into_iter()
+        .chain(copies.files)
+        .chain(copies.directories.iter().map(|dir| format!("{dir}/*")))
+    {
+        assert!(
+            matches_arm(&path, &policies),
+            "shell writer {path} needs an explicit staging policy"
+        );
+    }
+
+    for (script, actual) in [
+        (
+            "land-resync-commit.sh",
+            all_case_patterns(LAND_RESYNC_COMMIT, "is_resync_surface_path"),
+        ),
+        ("resync-installed.sh", resync_installed_surfaces()),
+    ] {
+        let missing: Vec<_> = expected.difference(&actual).collect();
+        let extra: Vec<_> = actual.difference(&expected).collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "{script} differs from the write inventory: missing {missing:?}, unexpected {extra:?}"
+        );
+    }
+}
+
+/// Check what the shell actually writes, including writers that pass a variable
+/// to `is_ignored()` or have no pin at all. Use this checkout's release as the
+/// source and seed every named file and directory, including optional installs.
+#[cfg(unix)]
+#[test]
+fn actual_shell_outputs_have_a_staging_policy() {
+    use std::process::Command;
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let consumer = temp.path().join("consumer");
+    let copies = copy_destinations();
+    for dir in copies.directories {
+        std::fs::create_dir_all(consumer.join(dir)).unwrap();
+    }
+    for path in copies.files {
+        let dest = consumer.join(path);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(dest, "old installed file\n").unwrap();
+    }
+    let run = Command::new("bash")
+        .args([
+            "-eu",
+            "-o",
+            "pipefail",
+            "-c",
+            r#"
+            source_root="$1"
+            mkdir -p bin home consumer/.loom/hooks
+            ln -s "$(type -P false)" bin/gh
+            ln -s "$(type -P true)" bin/loom-daemon
+            export PATH="$PWD/bin:$PATH" HOME="$PWD/home" LOOM_DAEMON_BIN="$PWD/bin/loom-daemon"
+            cd consumer
+            git init -q -b main
+            git remote add origin https://github.com/example/resync-fixture.git
+            touch AGENTS.md
+            git add -- .
+            git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm fixture
+            bash "$source_root/defaults/scripts/resync-installed.sh" --source "$source_root" --force >&2
+            git ls-files --modified --others -z
+        "#,
+            "resync-inventory",
+        ])
+        .arg(repo)
+        .current_dir(temp.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("LOOM_RESYNC_SKIP_USER_SCOPE", "1")
+        .env("LOOM_FORGE_TYPE", "github")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let output = std::str::from_utf8(&run.stdout).unwrap();
+    let written: BTreeSet<_> = output.split_terminator('\0').collect();
+    for witness in [
+        ".agents/hooks.json",
+        ".loom/pricing.json",
+        ".gitattributes",
+        ".claude/agents/loom-judge.md",
+    ] {
+        assert!(written.contains(witness), "fixture did not exercise {witness}");
+    }
+
+    let manual: BTreeSet<String> = DAEMON_ROOTS_NOT_STAGED
+        .iter()
+        .map(|(path, _)| *path)
+        .chain(
+            SHELL_ONLY_WRITES
+                .iter()
+                .filter_map(|(path, policy)| matches!(policy, Staging::Manual(_)).then_some(*path)),
+        )
+        .map(str::to_string)
+        .collect();
+    for classifier in [
+        resync_installed_surfaces(),
+        all_case_patterns(LAND_RESYNC_COMMIT, "is_resync_surface_path"),
+    ] {
+        for path in &written {
+            assert_eq!(
+                matches_arm(path, &classifier),
+                !matches_arm(path, &manual),
+                "shell wrote {path} but its staging classification disagrees with the write policy"
+            );
+        }
     }
 }
 
@@ -134,7 +366,25 @@ fn every_script_surface_is_covered_by_the_daemon_or_declared_install_time_only()
     let roots = super::payload::resync_roots(&defaults);
     let install_time: BTreeSet<&str> = INSTALL_TIME_ONLY.iter().map(|(p, _)| *p).collect();
 
-    let undecided: Vec<String> = resync_installed_surfaces()
+    let literal_pins = resync_installed_literal_pin_surfaces();
+    for expected in [
+        "package.json",
+        ".claude/settings.json",
+        ".agents/hooks.json",
+    ] {
+        assert!(
+            literal_pins.contains(expected),
+            "expected literal is_ignored surface {expected} in resync-installed.sh: {literal_pins:?}"
+        );
+    }
+
+    let script_surfaces: BTreeSet<String> = resync_installed_surfaces()
+        .into_iter()
+        .chain(literal_pins)
+        .chain(SHELL_ONLY_WRITES.iter().map(|(path, _)| path.to_string()))
+        .collect();
+
+    let undecided: Vec<String> = script_surfaces
         .into_iter()
         .filter(|p| !daemon_covers(p, &roots) && !install_time.contains(p.as_str()))
         .collect();
@@ -160,6 +410,8 @@ fn every_script_surface_is_covered_by_the_daemon_or_declared_install_time_only()
         ".loom/CLAUDE.md",
         ".claude/biome.jsonc",
         ".claude/agents",
+        ".claude/settings.json",
+        ".agents/hooks.json",
     ] {
         assert!(EXTRA_SURFACES.iter().any(|s| s.path == covered), "{covered}");
     }
@@ -170,6 +422,95 @@ fn every_script_surface_is_covered_by_the_daemon_or_declared_install_time_only()
         ".gitattributes",
     ] {
         assert!(install_time.contains(left), "{left}");
+    }
+}
+
+/// The path the waiver proof would see for a surface: a child of a directory
+/// surface (a `/*` pattern), the exact path of a file.
+fn waiver_probe(pattern: &str) -> String {
+    pattern
+        .strip_suffix("/*")
+        .map_or_else(|| pattern.to_string(), |dir| format!("{dir}/probe"))
+}
+
+/// #17427: the third copy of the surface list. Whether a resync PR may land
+/// on the waiver proof at all is decided by `waiver::Kind::in_install_set`,
+/// and that copy refused `.agents/hooks.json` for the whole of v0.20.136
+/// while the two tests above passed: the installer wrote the file, the daemon
+/// resync refreshed it, and the waiver called it foreign before comparing a
+/// byte, so every consumer resync PR of that release lost its eligibility.
+/// Every surface the installer writes that is not install-time only must be
+/// inside the waiver's install set, so the next surface added to
+/// `EXTRA_SURFACES` or to the script cannot ship with the waiver refusing it.
+#[test]
+fn every_installer_surface_is_inside_the_resync_waivers_install_set() {
+    use super::payload::surfaces::{Rule, EXTRA_SURFACES, INSTALL_TIME_ONLY};
+    use crate::fleet_sync::workspace_resync::waiver::Kind;
+
+    let install_time: BTreeSet<&str> = INSTALL_TIME_ONLY.iter().map(|(p, _)| *p).collect();
+    // A directory surface reaches a PR as a child of it, never as itself.
+    let is_tree = |s: &super::payload::surfaces::Surface| {
+        matches!(s.rule, Rule::MarkerGatedSkills | Rule::CopyTreeIfDir)
+    };
+    let mut probes: BTreeSet<String> = resync_installed_surfaces()
+        .into_iter()
+        .map(|p| waiver_probe(&p))
+        .collect();
+    probes.extend(resync_installed_literal_pin_surfaces());
+    probes.extend(EXTRA_SURFACES.iter().map(|s| {
+        if is_tree(s) {
+            format!("{}/probe", s.path)
+        } else {
+            s.path.to_string()
+        }
+    }));
+    probes.retain(|p| !install_time.contains(p.as_str()));
+
+    // #17427's surface, and the ones the proof and this fix are about, named
+    // so a "simplification" of any list cannot quietly drop them from the
+    // comparison.
+    probes.insert(".agents/hooks.json".to_string());
+    for named in [
+        ".gitignore",
+        ".claude/settings.json",
+        ".agents/skills/probe",
+        ".claude/agents/probe",
+    ] {
+        assert!(probes.contains(named), "{named} is missing: {probes:?}");
+    }
+
+    let refused: Vec<&String> = probes
+        .iter()
+        .filter(|p| !Kind::Loom.in_install_set(p))
+        .collect();
+    assert!(
+        refused.is_empty(),
+        "the installer writes {refused:?}, which waiver.rs's Kind::Loom::in_install_set refuses \
+         before any content proof, so every resync PR carrying one is NOT_ELIGIBLE. Add it to \
+         the install set with a proof of its own (waiver.rs, #16325 and #17427), or declare it \
+         install-time only in INSTALL_TIME_ONLY with a reason."
+    );
+    // Named the other way round too: the directory roots and single files
+    // are inside it, and a path of the consumer's own is not.
+    for inside in [
+        ".loom/hooks/guard-x.sh",
+        ".claude/commands/loom/loom.md",
+        ".agents/skills/loom-judge/SKILL.md",
+        ".github/CONFIGURATION.md",
+        ".github/labels.yml",
+        ".gitignore",
+        ".claude/settings.json",
+        ".agents/hooks.json",
+    ] {
+        assert!(Kind::Loom.in_install_set(inside), "{inside}");
+    }
+    for outside in [
+        "src/main.rs",
+        ".agents/hooks.json.bak",
+        ".agents/other.json",
+        "package.json",
+    ] {
+        assert!(!Kind::Loom.in_install_set(outside), "{outside}");
     }
 }
 
@@ -239,10 +580,8 @@ fn no_exclusion_based_staging_recipe_anywhere_an_operator_would_run_one() {
 /// its entry, so the daemon dropping a stale one is the accurate side.
 const DAEMON_ONLY_PRUNE_SURFACES: &[&str] = &[".loom/credentials.md.example"];
 
-/// Every pattern of EVERY `case` arm inside `<fn_name>()`, the catch-all `*`
-/// arm dropped. [`case_patterns`] reads the first arm only, which is all the
-/// surface classifiers need; `_manifest_prune_source_path()` has one arm per
-/// surface plus comments between them, so this reads on to the `esac`.
+/// Every pattern of the first `case` inside `<fn_name>()`, except the
+/// catch-all `*` arm.
 /// Anything between an arm's `)` and its `;;` is that arm's body, never a
 /// pattern.
 fn all_case_patterns(content: &str, fn_name: &str) -> BTreeSet<String> {
@@ -264,7 +603,9 @@ fn all_case_patterns(content: &str, fn_name: &str) -> BTreeSet<String> {
             continue;
         }
         if !seen_case {
-            assert!(!t.starts_with('}'), "{fn_name}() ended before any `case ... in`");
+            // These top-level functions close at column zero. An indented
+            // brace can close a command group before the classifier's case.
+            assert!(!line.starts_with('}'), "{fn_name}() ended before any `case ... in`");
             if t.starts_with("case ") && t.ends_with(" in") {
                 seen_case = true;
             }
@@ -321,7 +662,7 @@ fn probe(pattern: &str) -> String {
 
 /// Does `entry` match one of the script's arm patterns? `/*` matches anything
 /// under the directory, as bash's `*` matches the rest of the word.
-fn shell_prunes(entry: &str, patterns: &BTreeSet<String>) -> bool {
+fn matches_arm(entry: &str, patterns: &BTreeSet<String>) -> bool {
     patterns.iter().any(|p| {
         p.strip_suffix('*')
             .map_or(p == entry, |prefix| entry.starts_with(prefix))
@@ -435,7 +776,7 @@ fn every_daemon_prune_surface_is_the_scripts_or_declared_daemon_only() {
             continue;
         }
         assert!(
-            shell_prunes(&entry, &shell) || DAEMON_ONLY_PRUNE_SURFACES.contains(&root.as_str()),
+            matches_arm(&entry, &shell) || DAEMON_ONLY_PRUNE_SURFACES.contains(&root.as_str()),
             "the daemon prunes an already-absent entry on {root} ({entry}) that \
              resync-installed.sh's _manifest_prune_source_path() never touches, so the two \
              prunes disagree. Add the arm to the script, or declare the surface in \
@@ -457,7 +798,7 @@ fn every_daemon_prune_surface_is_the_scripts_or_declared_daemon_only() {
              the declaration"
         );
         assert!(
-            !shell_prunes(surface, &shell),
+            !matches_arm(surface, &shell),
             "{surface} is declared daemon-only but _manifest_prune_source_path() now covers \
              it; drop the declaration"
         );
@@ -480,8 +821,9 @@ fn the_surfaces_neither_prune_touches_agree() {
         ".gitignore",
         ".github/labels.yml",
         ".claude/settings.json",
+        ".agents/hooks.json",
     ] {
         assert!(!surfaces::manifest_prune_eligible(entry), "the daemon prunes {entry}");
-        assert!(!shell_prunes(entry, &shell), "resync-installed.sh prunes {entry}");
+        assert!(!matches_arm(entry, &shell), "resync-installed.sh prunes {entry}");
     }
 }

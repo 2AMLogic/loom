@@ -860,6 +860,35 @@ mod verdict {
     }
 
     #[test]
+    fn effective_class_recovers_verdict_when_outcome_line_was_omitted() {
+        let p = projection("approved", "judge_v1", Some("bbb222"));
+        let outcome = crate::sweep_registry::step_spawn::capture::tick_outcome(
+            StepRole::Judge,
+            StepEnd::Exited(Some(0)),
+            None,
+        );
+        let (_, c) = sweep_close(
+            StepEnd::Exited(Some(0)),
+            None,
+            &outcome,
+            StepRole::Judge,
+            Some("claude"),
+            Some("claude-opus-5"),
+            None,
+            None,
+            Some(99),
+            None,
+            None,
+            Some(&p),
+            None,
+            None,
+        );
+        assert_eq!(c["loom.step.outcome.class"], "none", "raw line class stays none");
+        assert_eq!(c["loom.step.outcome.effective_class"], "verdict");
+        assert_eq!(c["loom.lane"], "step");
+    }
+
+    #[test]
     fn without_a_projection_no_verdict_attribute_is_fabricated() {
         let c = close_attrs(None);
         for key in [VERDICT, REASON_SET, HEAD] {
@@ -987,6 +1016,30 @@ mod verdict {
         for key in [VERDICT, REASON_SET, HEAD] {
             assert!(!sweep.attributes.contains_key(key), "{key} with nothing recorded");
         }
+    }
+
+    /// #14841: a real Claude Judge step's final reply — a review summary, the
+    /// verdict posted, no outcome line (its session `echo`ed the line inside
+    /// its last Bash call, which the captured output never includes). The
+    /// close keeps the raw class `none`, the value the live window counts,
+    /// with the verdict of record and the effective class beside it.
+    #[test]
+    #[serial]
+    fn a_real_final_reply_without_the_line_closes_none_with_its_verdict_beside_it() {
+        let capture = include_str!("fixtures/claude_judge_final_message_no_line.txt");
+        // The fixture is one dispatch section: its header names another sweep,
+        // so the replay takes the section's body alone.
+        let section = capture.split_once('\n').expect("a header line").1;
+        assert!(!section.contains("==== loom-daemon dispatch:"));
+        let sweep =
+            closed_step(4242, &[verdict_write(1, 4242, "changes_requested", "abc1234")], section);
+        assert_eq!(sweep.status, SpanStatus::Ok, "it exited 0 after a full review");
+        assert_eq!(sweep.attributes["loom.step.outcome.class"], "none");
+        assert!(!sweep.attributes.contains_key("loom.step.outcome.reason"));
+        assert_eq!(sweep.attributes["loom.step.outcome.effective_class"], "verdict");
+        assert_eq!(sweep.attributes[VERDICT], "changes_requested");
+        assert_eq!(sweep.attributes[REASON_SET], "judge_v1");
+        assert_eq!(sweep.attributes[HEAD], "abc1234");
     }
 
     /// A judge step with no verdict-class projection (here a noop line)

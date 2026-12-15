@@ -700,23 +700,6 @@ async fn host_health_sample_populates_worktree_root_free_and_total_together() {
     assert_eq!(unknown.worktree_root_total_gb, None);
 }
 
-#[test]
-fn byte_gb_floor_matches_the_df_gb_parsers() {
-    // One `df -Pk` row, read both ways: the GB parsers and the byte probe's
-    // floor must agree, or host.health's fields would shift under #8857.
-    let df = "Filesystem 1024-blocks Used Available Capacity Mounted\n\
-              /dev/disk1 10485759 1 5767168 1% /\n";
-    let (avail_k, total_k) = (5_767_168_u64, 10_485_759_u64);
-    assert_eq!(
-        crate::disk_headroom::parse_df_available_gb(df),
-        Some(crate::disk_headroom::bytes_to_whole_gb(avail_k * 1024))
-    );
-    assert_eq!(
-        crate::disk_headroom::parse_df_total_gb(df),
-        Some(crate::disk_headroom::bytes_to_whole_gb(total_k * 1024))
-    );
-}
-
 #[tokio::test]
 async fn host_health_sample_stamps_the_running_binarys_build_identity() {
     let dir = tempfile::tempdir().unwrap();
@@ -1225,7 +1208,6 @@ fn all_other_axes_healthy_inputs(now: DateTime<Utc>, roots: &[&str]) -> health::
         // added — `None` (not collected) is fine here since this fixture is
         // not about the `tmpfs_visibility` axis.
         tmpfs_visibility: None,
-        ci_telemetry: None,
         fleet_sync: None,
         resync_pins: Vec::new(),
         // `HealthInputs` gained this field in #14223 after this fixture was

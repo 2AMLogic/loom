@@ -1,4 +1,5 @@
-//! Tests for the state mirror's discovery reads and wakes (2am#4367 P5).
+//! Tests for the state mirror (2am#4367 P5): its config, client, watermark
+//! verdict and change stream.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::Write as _;
@@ -123,9 +124,7 @@ fn an_unusable_block_stays_off_and_says_why() {
     assert_eq!(w.len(), 1);
 }
 
-/// Break-glass: with `forge.mirror` unset nothing is live, so every
-/// discovery listing returns `None` (today's path) without resolving a repo
-/// or making a request, and setting then unsetting it restores exactly that.
+/// Removing the worker's mirror clears its client and stops mirror key reads.
 #[test]
 #[serial]
 fn break_glass_unset_is_todays_path() {
@@ -142,7 +141,15 @@ fn break_glass_unset_is_todays_path() {
     assert_eq!(reads.get(), 0, "no key is read while unset");
 
     let on = cfg(json!({"origin": "events.example.com", "keyRef": "file:/k"}));
-    assert_eq!(r.pass_with(&on, t0, &read_key), PassOutcome::Active);
+    let logs = crate::test_log_capture::capture_logs(|| {
+        assert_eq!(r.pass_with(&on, t0, &read_key), PassOutcome::Active);
+    });
+    assert!(logs
+        .iter()
+        .any(|(_, msg)| msg.contains("mirror client ready for events.example.com")));
+    assert!(!logs
+        .iter()
+        .any(|(_, msg)| msg.contains("reads the worklist")));
     let a = super::active().unwrap();
     assert_eq!(a.base_url, "https://events.example.com");
     assert!(!format!("{a:?}").contains("0123456789abcdef"), "Debug redacts the key");

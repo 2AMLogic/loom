@@ -1143,7 +1143,7 @@ pub fn build_recovery_pr_body(issue: i64, worktree: &str, rate_limited: bool) ->
 
 /// The remote-tracking ref a Loom worktree branched from — `origin/HEAD`'s
 /// target when it resolves, else `origin/main`.
-fn resolve_default_branch(wt: &Path) -> String {
+pub(crate) fn resolve_default_branch(wt: &Path) -> String {
     let r = run_git(wt, &["rev-parse", "--abbrev-ref", "origin/HEAD"]);
     if r.succeeded() && !r.stdout_trimmed().is_empty() {
         r.stdout_trimmed().to_string()
@@ -1183,7 +1183,7 @@ pub fn is_substantive_path(path: &str) -> bool {
 /// When this returns true the recovery path proceeds instead of failing: the
 /// push is a no-op and the PR is opened from what is already on the remote —
 /// no rebuild, no orphaned branch.
-fn pushed_branch_is_adoptable(wt: &Path) -> bool {
+pub(crate) fn pushed_branch_is_adoptable(wt: &Path) -> bool {
     let range = format!("{}..HEAD", resolve_default_branch(wt));
     let log = run_git(wt, &["log", "--oneline", &range]);
     if !log.succeeded() || log.stdout_trimmed().is_empty() {
@@ -1204,8 +1204,17 @@ fn pushed_branch_is_adoptable(wt: &Path) -> bool {
 ///
 /// `stars` are the closing issue's priority labels (#10518), applied on BOTH
 /// paths so the recovery PR carries the star like any other.
-fn create_recovery_pr(
+///
+/// `gated` is the checkout the script's own gates read (#17036): the pre-PR
+/// gate receipt lives in a worktree's git dir (`preflight::check`), and the
+/// version-bearing sync reads the checkout it runs in, so a recovery run for
+/// a worktree passes that worktree and the sweep passes its `repo_root`, as
+/// before. The script's `gh` calls run as this daemon writes for `repo_root`
+/// (`credential_preflight::apply_gh_config_for_root`); outside the daemon
+/// that is a no-op and the credential is the caller's own.
+pub(crate) fn create_recovery_pr(
     repo_root: &Path,
+    gated: &Path,
     branch: &str,
     title: &str,
     body: &str,
@@ -1220,8 +1229,9 @@ fn create_recovery_pr(
         let mut cmd = Command::new("bash");
         cmd.arg(&script)
             .args(&args)
-            .current_dir(repo_root)
+            .current_dir(gated)
             .stdin(std::process::Stdio::null());
+        crate::credential_preflight::apply_gh_config_for_root(&mut cmd, repo_root);
         // A spawn failure (no bash, unreadable script) is the only case that
         // falls through — a script that RAN and failed has already exhausted
         // the escalation ladder, and a bare `gh pr create` behind it would
@@ -1847,7 +1857,7 @@ pub fn validate_builder(repo_root: &Path, opts: &ValidateOpts) -> ValidationResu
     let pr_body = build_recovery_pr_body(issue, worktree, rate_limited);
 
     let stars = crate::forge_priority_labels::labels_for_body(repo_root, &pr_body);
-    let created = create_recovery_pr(repo_root, &branch, &pr_title, &pr_body, &stars);
+    let created = create_recovery_pr(repo_root, repo_root, &branch, &pr_title, &pr_body, &stars);
     if !created.succeeded() {
         let head: String = created.stderr_trimmed().chars().take(200).collect();
         let diag = gather_builder_diagnostics(repo_root, issue, worktree);
@@ -2459,13 +2469,45 @@ mod tests {
         .unwrap();
 
         let star = vec!["loom:important".to_string()];
-        let r = create_recovery_pr(dir.path(), "feature/issue-1", "fix: t", "Closes #1", &star);
+        let r = create_recovery_pr(
+            dir.path(),
+            dir.path(),
+            "feature/issue-1",
+            "fix: t",
+            "Closes #1",
+            &star,
+        );
         assert!(r.succeeded());
         assert_eq!(r.stdout_trimmed(), "https://github.test/o/r/pull/9");
         let argv = std::fs::read_to_string(scripts.join("argv")).unwrap();
         assert!(argv.contains("--head feature/issue-1"), "argv: {argv}");
         assert!(argv.contains("--label loom:review-requested"), "argv: {argv}");
         assert!(argv.contains("--label loom:important"), "#10518: argv: {argv}");
+    }
+
+    /// #17036: the script runs in the checkout whose gates it must read — a
+    /// worktree's own pre-PR gate receipt — which need not be the repo root
+    /// the script is found in.
+    #[test]
+    fn the_recovery_pr_script_runs_in_the_gated_checkout() {
+        let dir = tempdir().unwrap();
+        let scripts = dir.path().join(".loom").join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let gated = dir.path().join("worktrees").join("issue-1");
+        std::fs::create_dir_all(&gated).unwrap();
+        std::fs::write(
+            scripts.join("create-pr.sh"),
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$PWD\"\n",
+        )
+        .unwrap();
+
+        let r =
+            create_recovery_pr(dir.path(), &gated, "feature/issue-1", "fix: t", "Closes #1", &[]);
+        assert!(r.succeeded());
+        assert_eq!(
+            std::fs::canonicalize(r.stdout_trimmed()).unwrap(),
+            gated.canonicalize().unwrap()
+        );
     }
 
     /// Test-only helper mirroring the Python's "lowercase the first character"

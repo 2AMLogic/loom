@@ -2,6 +2,9 @@
 //! with its source, hook wiring, decision-log summary, and misconfiguration
 //! warnings. Argument parsing and rendering only; the logic is
 //! [`crate::guards_status`]. Always exits 0 (it is a diagnostic).
+//!
+//! `guards verdict` (epic #17177) journals one `guard.verdict` span for the
+//! generic guard's ask/deny; the logic is [`crate::guard_verdict`].
 
 use std::path::PathBuf;
 
@@ -21,6 +24,28 @@ pub enum GuardsCommand {
     /// unresolvable) remote payload on, or pushes files onto, a fleet host;
     /// exit 0 otherwise, or when `guards.remoteFleetExec=false`.
     RemoteExec(RemoteExecArgs),
+    /// Record one ask or deny from the generic destructive-command guard as a
+    /// `guard.verdict` span (epic #17177). Reads the command on stdin (hashed,
+    /// never stored) and appends the span to the execution's trace journal
+    /// (`LOOM_TRACE_CONTEXT_FILE` + `LOOM_TRACEPARENT`). Silent, and always
+    /// exits 0: with no traced execution it records nothing.
+    Verdict(VerdictArgs),
+}
+
+#[derive(clap::Args)]
+pub struct VerdictArgs {
+    /// The guard's decision.
+    #[arg(long, value_enum)]
+    verdict: crate::guard_verdict::Verdict,
+
+    /// The guard's rule tag (the second argument of its deny/ask helper).
+    #[arg(
+        long,
+        value_name = "TAG",
+        default_value = "",
+        allow_hyphen_values = true
+    )]
+    rule: String,
 }
 
 #[derive(clap::Args)]
@@ -55,6 +80,10 @@ impl GuardsCommand {
     pub fn run(self) -> Result<()> {
         match self {
             GuardsCommand::Status(args) => args.run(),
+            GuardsCommand::Verdict(args) => {
+                crate::guard_verdict::record_process(args.verdict, &args.rule);
+                Ok(())
+            }
             GuardsCommand::RemoteExec(args) => {
                 let cwd = args
                     .cwd

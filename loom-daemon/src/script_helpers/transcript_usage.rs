@@ -53,6 +53,10 @@ pub struct UsageRecord {
     pub cache_read: i64,
     pub cache_write_5m: i64,
     pub cache_write_1h: i64,
+    /// Whether [`Self::cache_write_5m`] / [`Self::cache_write_1h`] came from
+    /// an explicit `usage.cache_creation` TTL split (`true`) rather than the
+    /// legacy flat-only `cache_creation_input_tokens` fallback (`false`).
+    pub cache_write_ttl_measured: bool,
     pub output: i64,
 }
 
@@ -110,13 +114,13 @@ pub fn usage_from_record(obj: &Value) -> Option<UsageRecord> {
     };
 
     let get = |k: &str| usage.get(k).and_then(Value::as_f64).unwrap_or(0.0) as i64;
-    let (cache_write_5m, cache_write_1h) =
+    let (cache_write_5m, cache_write_1h, cache_write_ttl_measured) =
         match usage.get("cache_creation").and_then(Value::as_object) {
             Some(c) => {
                 let field = |k: &str| c.get(k).and_then(Value::as_f64).unwrap_or(0.0) as i64;
-                (field("ephemeral_5m_input_tokens"), field("ephemeral_1h_input_tokens"))
+                (field("ephemeral_5m_input_tokens"), field("ephemeral_1h_input_tokens"), true)
             }
-            None => (0, get("cache_creation_input_tokens")),
+            None => (0, get("cache_creation_input_tokens"), false),
         };
 
     Some(UsageRecord {
@@ -138,6 +142,7 @@ pub fn usage_from_record(obj: &Value) -> Option<UsageRecord> {
         cache_read: get("cache_read_input_tokens"),
         cache_write_5m,
         cache_write_1h,
+        cache_write_ttl_measured,
         output: get("output_tokens"),
     })
 }
@@ -187,6 +192,17 @@ impl UsageFold {
         };
         if let Some(&at) = self.by_id.get(&id) {
             let kept = &mut self.messages[at];
+            let prev_writes = kept.cache_write_5m.saturating_add(kept.cache_write_1h);
+            let next_writes = record.cache_write_5m.saturating_add(record.cache_write_1h);
+            kept.cache_write_ttl_measured = combine_cache_write_ttl_measured(
+                prev_writes,
+                kept.cache_write_ttl_measured,
+                next_writes,
+                record.cache_write_ttl_measured,
+            );
+            if matches!((record.at(), kept.at()), (Some(next), Some(cur)) if next < cur) {
+                kept.timestamp = record.timestamp;
+            }
             kept.input = kept.input.max(record.input);
             kept.cache_read = kept.cache_read.max(record.cache_read);
             kept.cache_write_5m = kept.cache_write_5m.max(record.cache_write_5m);
@@ -243,6 +259,49 @@ impl UsageFold {
     }
 }
 
+/// Combine TTL-measurement flags when folding two usage totals: any non-zero
+/// cache-write contribution without a measured TTL split renders the combined
+/// split unmeasured, while zero-write records do not taint a measured split.
+#[must_use]
+pub(crate) fn combine_cache_write_ttl_measured(
+    existing_writes: i64,
+    existing_measured: bool,
+    incoming_writes: i64,
+    incoming_measured: bool,
+) -> bool {
+    match (existing_writes > 0, incoming_writes > 0) {
+        (true, true) => existing_measured && incoming_measured,
+        (true, false) => existing_measured,
+        (false, true) => incoming_measured,
+        (false, false) => existing_measured || incoming_measured,
+    }
+}
+
+/// Merge a candidate first-turn cache measurement into `entry`, keeping
+/// whichever turn occurred chronologically first. When either side lacks a
+/// timestamp, the first-seen value is kept so untimestamped fixtures preserve
+/// insertion order.
+pub(crate) fn merge_first_turn(
+    entry: &mut ModelUsageTotals,
+    candidate_at: Option<DateTime<Utc>>,
+    candidate_read: Option<i64>,
+    candidate_write: Option<i64>,
+) {
+    if candidate_read.is_none() && candidate_write.is_none() {
+        return;
+    }
+    let take = if entry.first_turn_cache_read.is_none() && entry.first_turn_cache_write.is_none() {
+        true
+    } else {
+        matches!((candidate_at, entry.first_turn_at), (Some(cand), Some(cur)) if cand < cur)
+    };
+    if take {
+        entry.first_turn_at = candidate_at;
+        entry.first_turn_cache_read = candidate_read;
+        entry.first_turn_cache_write = candidate_write;
+    }
+}
+
 /// Accumulate already-deduped [`UsageRecord`]s into the per-`(model, speed,
 /// service_tier)` accumulator `into` — the grouping [`UsageFold::rows`]
 /// performs, exposed (Issue #9443) so a caller partitioning one fold's
@@ -260,6 +319,16 @@ pub fn merge_records<'a>(
             service_tier: rec.service_tier.clone(),
             ..ModelUsageTotals::default()
         });
+        let prev_writes = entry.cache_write_5m.saturating_add(entry.cache_write_1h);
+        let rec_writes = rec.cache_write_5m.saturating_add(rec.cache_write_1h);
+        entry.cache_write_ttl_measured = combine_cache_write_ttl_measured(
+            prev_writes,
+            entry.cache_write_ttl_measured,
+            rec_writes,
+            rec.cache_write_ttl_measured,
+        );
+        merge_first_turn(entry, rec.at(), Some(rec.cache_read), Some(rec_writes));
+        entry.turn_count = entry.turn_count.saturating_add(1);
         entry.input += rec.input;
         entry.cache_read += rec.cache_read;
         entry.cache_write_5m += rec.cache_write_5m;
@@ -278,11 +347,26 @@ pub fn merge_rows(
         let key = (row.model.clone(), row.speed.clone(), row.service_tier.clone());
         match into.get_mut(&key) {
             Some(entry) => {
+                let prev_writes = entry.cache_write_5m.saturating_add(entry.cache_write_1h);
+                let row_writes = row.cache_write_5m.saturating_add(row.cache_write_1h);
+                entry.cache_write_ttl_measured = combine_cache_write_ttl_measured(
+                    prev_writes,
+                    entry.cache_write_ttl_measured,
+                    row_writes,
+                    row.cache_write_ttl_measured,
+                );
+                merge_first_turn(
+                    entry,
+                    row.first_turn_at,
+                    row.first_turn_cache_read,
+                    row.first_turn_cache_write,
+                );
                 entry.input += row.input;
                 entry.cache_read += row.cache_read;
                 entry.cache_write_5m += row.cache_write_5m;
                 entry.cache_write_1h += row.cache_write_1h;
                 entry.output += row.output;
+                entry.turn_count = entry.turn_count.saturating_add(row.turn_count);
             }
             None => {
                 into.insert(key, row);
