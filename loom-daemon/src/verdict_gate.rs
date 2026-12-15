@@ -49,7 +49,7 @@
 //!   two-runtime proof a protected merge consumes (#16709). A same-head
 //!   approval can add independent review evidence. For a dispatched Judge on
 //!   a waiting protected hold, [`decide`] compares counted runtimes.
-//!   [`reconcile`] preserves bound approvals when unbound rivals land first.
+//!   [`reconcile`] retains a racing bound approval when that hold needs its evidence.
 //!
 //! The exact-head CI read (#10485) is deliberately NOT here: that gate reads
 //! check runs through `forge wait-checks`. This one only reads what the forge
@@ -277,6 +277,8 @@ pub enum Reconciled {
     Duplicate(u64),
     /// The re-read failed. Never treated as stable.
     Unread,
+    /// A racing approval may supply protected proof, but the live hold labels are unknown.
+    UnreadLabels,
     /// The re-read **succeeded** but does not list this caller's own comment
     /// (the carried nonce): the write was accepted, yet the forge's
     /// read-after-write lag keeps it invisible (#15992). Not a failed read —
@@ -303,6 +305,9 @@ impl Reconciled {
             ),
             Self::Unread => {
                 (format!("{RECONCILE_SENTINEL} UNREAD the PR's comments could not be re-read"), 1)
+            }
+            Self::UnreadLabels => {
+                (format!("{RECONCILE_SENTINEL} UNREAD the PR's labels could not be re-read"), 1)
             }
             // Same `UNREAD` token and exit code as a failed read, so a caller
             // that only knows that shape still fails closed; the sub-token
@@ -342,9 +347,9 @@ impl Reconciled {
 /// opposite-verdict same-head markers the caller's gate saw; any extra now
 /// arrived concurrently. Deterministic: changes-requested wins over approval,
 /// and among equivalent verdicts the lowest comment id wins. Approvals from
-/// different runtimes may each stand. An unbound approval cannot displace
-/// a dispatch-bound approval. Each caller writes before it re-reads, so at
-/// least one of two racing callers sees the other.
+/// different runtimes may each stand. A waiting protected hold also retains a
+/// dispatch-bound approval that adds missing evidence. Each caller writes
+/// before it re-reads, so at least one of two racing callers sees the other.
 ///
 /// `own_nonce` is the token this caller put in its comment (empty when it
 /// posted nothing, e.g. a deduped caller); `seen_same_max_id` is the newest
@@ -357,6 +362,7 @@ pub fn reconcile(
     seen_same_max_id: u64,
     own_nonce: &str,
     comments: Option<&[Value]>,
+    read_labels: impl FnOnce() -> Option<Vec<String>>,
 ) -> Reconciled {
     let Some(comments) = comments else {
         return Reconciled::Unread;
@@ -414,29 +420,32 @@ pub fn reconcile(
     };
     let own_attribution = attribution_of(own);
     let own_runtime = own_attribution.as_ref().map(|a| a.runtime.as_str());
-    let own_dispatch = own_attribution.as_ref().and_then(|a| {
-        let records = independent::dispatch_records(comments);
-        independent::bound(a, Some(own), &records).then_some(records)
-    });
     let rival_first = earlier.any(|id| {
         let rival = attribution_of(id);
-        let rival_runtime = rival.as_ref().map(|a| a.runtime.as_str());
-        !independent::independent(own_runtime, rival_runtime)
-            && own_dispatch.as_ref().is_none_or(|records| {
-                rival.is_some_and(|a| independent::bound(&a, Some(id), records))
-            })
+        !independent::independent(own_runtime, rival.as_ref().map(|a| a.runtime.as_str()))
     });
-    if rival_first {
-        Reconciled::Duplicate(own)
-    } else {
-        Reconciled::Stable
+    if !rival_first {
+        return Reconciled::Stable;
     }
+    if own_attribution.is_some_and(|a| {
+        independent::bound_review_adds_evidence(comments, sha, &a.session, &a.runtime, Some(own))
+            == Some(true)
+    }) {
+        // Only a race for missing protected evidence needs a live label read.
+        let Some(labels) = read_labels() else {
+            return Reconciled::UnreadLabels;
+        };
+        if independent::approved_hold_labels(&labels) {
+            return Reconciled::Stable;
+        }
+    }
+    Reconciled::Duplicate(own)
 }
 
 /// [`reconcile`] against the forge until this caller's own comment is listed
 /// or the wait budget is spent (#15992).
 ///
-/// `read` fetches the trusted comment listing (`None` when the read failed).
+/// `read` arbitrates a fresh trusted comment listing.
 /// It is called again, after [`OWN_VISIBILITY_BACKOFF`] (`sleep`), **only**
 /// while the previous read succeeded without listing `own_nonce`: the forge
 /// accepted the comment, but a listing read right after the write can still
@@ -452,22 +461,14 @@ pub fn reconcile(
 /// was needed, which [`Reconciled::render_after_reads`] turns into the
 /// ` listed-after=N` suffix on a quiet answer.
 pub fn reconcile_until_visible(
-    verdict: VerdictKind,
-    sha: &str,
-    seen_opposite: usize,
-    seen_same_max_id: u64,
-    own_nonce: &str,
-    mut read: impl FnMut() -> Option<Vec<Value>>,
+    mut read: impl FnMut() -> Reconciled,
     mut sleep: impl FnMut(Duration),
 ) -> (Reconciled, u32) {
-    let arbitrate = |comments: Option<&[Value]>| {
-        reconcile(verdict, sha, seen_opposite, seen_same_max_id, own_nonce, comments)
-    };
-    let mut outcome = arbitrate(read().as_deref());
+    let mut outcome = read();
     let mut reads = 1;
     while matches!(outcome, Reconciled::OwnNotVisible(_)) && reads < OWN_VISIBILITY_ATTEMPTS {
         sleep(OWN_VISIBILITY_BACKOFF);
-        outcome = arbitrate(read().as_deref());
+        outcome = read();
         reads += 1;
     }
     (outcome, reads)
@@ -989,22 +990,23 @@ pub fn decide(input: &GateInput<'_>) -> Decision {
     // An unknown age counts as recent: for a dedupe that is the harmless side.
     let recent = age.is_none_or(|a| a < input.window_secs);
     if approving && prior.verdict == input.verdict {
-        let bound_evidence = if recent {
-            input
-                .own_sweep
-                .zip(input.own_runtime)
-                .and_then(|(session, runtime)| {
-                    independent::bound_review_adds_evidence(
-                        input.comments.unwrap_or_default(),
-                        input.labels.unwrap_or_default(),
-                        input.sha,
-                        session,
-                        runtime,
-                    )
-                })
-        } else {
-            None
-        };
+        let bound_evidence =
+            if recent && input.labels.is_some_and(independent::approved_hold_labels) {
+                input
+                    .own_sweep
+                    .zip(input.own_runtime)
+                    .and_then(|(session, runtime)| {
+                        independent::bound_review_adds_evidence(
+                            input.comments.unwrap_or_default(),
+                            input.sha,
+                            session,
+                            runtime,
+                            None,
+                        )
+                    })
+            } else {
+                None
+            };
         if bound_evidence == Some(true) {
             return Decision::Proceed(format!(
                 "dispatch-bound approval adds runtime evidence for protected head {}",

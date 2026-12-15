@@ -210,10 +210,10 @@ fn two_callers_that_both_passed_the_gate_converge_on_changes_requested() {
         comment(HEAD, "approved", "2026-10-06T13:46:00Z"),
         comment(HEAD, "changes-requested", "2026-10-06T13:46:01Z"),
     ];
-    let approver = reconcile(VerdictKind::Approved, HEAD, 0, 0, "", Some(&both));
+    let approver = reconcile(VerdictKind::Approved, HEAD, 0, 0, "", Some(&both), || None);
     assert!(matches!(approver, Reconciled::Superseded(_)), "{approver:?}");
     assert_eq!(approver.render().1, EXIT_SUPERSEDED);
-    let rejecter = reconcile(VerdictKind::ChangesRequested, HEAD, 0, 0, "", Some(&both));
+    let rejecter = reconcile(VerdictKind::ChangesRequested, HEAD, 0, 0, "", Some(&both), || None);
     assert!(matches!(rejecter, Reconciled::Prevails(_)), "{rejecter:?}");
     assert_eq!(rejecter.render().1, 0);
 }
@@ -224,11 +224,11 @@ fn two_callers_that_both_passed_the_gate_converge_on_changes_requested() {
 fn the_earlier_writer_may_miss_its_rival_and_the_later_one_still_arbitrates() {
     let only_approval = vec![comment(HEAD, "approved", "2026-10-06T13:46:00Z")];
     assert_eq!(
-        reconcile(VerdictKind::Approved, HEAD, 0, 0, "", Some(&only_approval)),
+        reconcile(VerdictKind::Approved, HEAD, 0, 0, "", Some(&only_approval), || None),
         Reconciled::Stable
     );
     assert!(matches!(
-        reconcile(VerdictKind::ChangesRequested, HEAD, 0, 0, "", Some(&only_approval)),
+        reconcile(VerdictKind::ChangesRequested, HEAD, 0, 0, "", Some(&only_approval), || None),
         Reconciled::Prevails(_)
     ));
 }
@@ -240,18 +240,21 @@ fn an_opposite_marker_the_gate_already_saw_is_not_a_race() {
         comment(HEAD, "changes-requested", "2026-10-06T13:00:00Z"),
         comment(HEAD, "approved", "2026-10-06T13:46:00Z"),
     ];
-    assert_eq!(reconcile(VerdictKind::Approved, HEAD, 1, 0, "", Some(&cs)), Reconciled::Stable);
+    assert_eq!(
+        reconcile(VerdictKind::Approved, HEAD, 1, 0, "", Some(&cs), || None),
+        Reconciled::Stable
+    );
     // Another head's verdicts are irrelevant.
     let other = vec![comment(OTHER, "changes-requested", "2026-10-06T13:46:00Z")];
     assert_eq!(
-        reconcile(VerdictKind::Approved, HEAD, 0, 0, "", Some(&other)),
+        reconcile(VerdictKind::Approved, HEAD, 0, 0, "", Some(&other), || None),
         Reconciled::Stable
     );
 }
 
 #[test]
 fn an_unread_reconcile_is_never_stable() {
-    let r = reconcile(VerdictKind::Approved, HEAD, 0, 0, "", None);
+    let r = reconcile(VerdictKind::Approved, HEAD, 0, 0, "", None, || None);
     assert_eq!(r, Reconciled::Unread);
     assert_ne!(r.render().1, 0);
 }
@@ -273,12 +276,15 @@ fn identical_verdicts_that_both_passed_the_gate_arbitrate_by_lowest_id() {
             with_id(comment(HEAD, verdict, "2026-10-06T13:46:00Z"), 100, "host-a"),
             with_id(comment(HEAD, verdict, "2026-10-06T13:46:01Z"), 101, "host-b"),
         ];
-        assert_eq!(reconcile(kind, HEAD, 0, 0, "host-a", Some(&both)), Reconciled::Stable);
-        let loser = reconcile(kind, HEAD, 0, 0, "host-b", Some(&both));
+        assert_eq!(reconcile(kind, HEAD, 0, 0, "host-a", Some(&both), || None), Reconciled::Stable);
+        let loser = reconcile(kind, HEAD, 0, 0, "host-b", Some(&both), || None);
         assert_eq!(loser, Reconciled::Duplicate(101));
         assert_eq!(loser.render().1, EXIT_DUPLICATE);
         // The earlier host re-reading late (after the loser withdrew) is still stable.
-        assert_eq!(reconcile(kind, HEAD, 0, 0, "host-a", Some(&both[..1])), Reconciled::Stable);
+        assert_eq!(
+            reconcile(kind, HEAD, 0, 0, "host-a", Some(&both[..1]), || None),
+            Reconciled::Stable
+        );
     }
 }
 
@@ -290,7 +296,7 @@ fn an_identical_marker_the_gate_already_saw_is_not_a_duplicate() {
         with_id(comment(HEAD, "approved", "2026-10-06T13:46:00Z"), 100, "mine"),
     ];
     assert_eq!(
-        reconcile(VerdictKind::Approved, HEAD, 0, 90, "mine", Some(&cs)),
+        reconcile(VerdictKind::Approved, HEAD, 0, 90, "mine", Some(&cs), || None),
         Reconciled::Stable
     );
 }
@@ -302,7 +308,10 @@ fn a_deduped_caller_is_stable_without_a_comment_of_its_own() {
         100,
         "other",
     )];
-    assert_eq!(reconcile(VerdictKind::Approved, HEAD, 0, 0, "", Some(&cs)), Reconciled::Stable);
+    assert_eq!(
+        reconcile(VerdictKind::Approved, HEAD, 0, 0, "", Some(&cs), || None),
+        Reconciled::Stable
+    );
 }
 
 // --- #15992: a successful re-read that does not list the caller's comment ---
@@ -316,7 +325,7 @@ fn a_posted_verdict_missing_from_a_successful_reread_is_own_not_visible() {
         100,
         "other",
     )];
-    let r = reconcile(VerdictKind::Approved, HEAD, 0, 0, "mine", Some(&cs));
+    let r = reconcile(VerdictKind::Approved, HEAD, 0, 0, "mine", Some(&cs), || None);
     assert_eq!(r, Reconciled::OwnNotVisible("mine".to_string()));
     assert_ne!(r, Reconciled::Unread, "the read did not fail");
     assert_ne!(r, Reconciled::Stable, "arbitration is impossible until it is listed");
@@ -375,14 +384,10 @@ fn visible_after_as(
     let mut calls = 0;
     let mut sleeps = Vec::new();
     let (outcome, reads) = reconcile_until_visible(
-        verdict,
-        HEAD,
-        0,
-        0,
-        nonce,
         || {
             calls += 1;
-            answers.next().unwrap_or(None)
+            let comments = answers.next().unwrap_or(None);
+            reconcile(verdict, HEAD, 0, 0, nonce, comments.as_deref(), || None)
         },
         |d| sleeps.push(d),
     );
@@ -1358,7 +1363,7 @@ fn a_concurrent_approval_from_another_runtime_is_never_withdrawn() {
         ),
     ];
     assert_eq!(
-        reconcile(VerdictKind::Approved, HEAD, 0, 0, "host-b", Some(&both)),
+        reconcile(VerdictKind::Approved, HEAD, 0, 0, "host-b", Some(&both), || None),
         Reconciled::Stable
     );
     // The same two on one runtime still arbitrate by lowest id.
@@ -1375,7 +1380,7 @@ fn a_concurrent_approval_from_another_runtime_is_never_withdrawn() {
         })
         .collect();
     assert_eq!(
-        reconcile(VerdictKind::Approved, HEAD, 0, 0, "host-b", Some(&same)),
+        reconcile(VerdictKind::Approved, HEAD, 0, 0, "host-b", Some(&same), || None),
         Reconciled::Duplicate(101)
     );
 }

@@ -41,6 +41,8 @@ fn protected_second_review_requires_a_readable_eligible_pr_snapshot() {
 case "$1 $2" in
     'api repos/acme/widgets/pulls/7') exec cat "$HOME/pull.json" ;;
     'api repos/acme/widgets/issues/7/comments') exec cat "$HOME/comments.json" ;;
+    'api repos/acme/widgets/issues/42') exec cat "$HOME/issue.json" ;;
+    'api repos/acme/widgets/issues/23') echo '{"number":23,"state":"open","labels":[]}'; exit 0 ;;
 esac"#,
     );
     let live_lease = json!({
@@ -73,8 +75,10 @@ esac"#,
     )
     .unwrap();
     let waiting = json!({
+        "number": 7,
         "state": "open",
-        "head": {"sha": HEAD},
+        "body": null,
+        "head": {"sha": HEAD, "ref": "topic", "repo": {"full_name": "acme/widgets"}},
         "labels": [{"name": "loom:pr"}, {"name": "loom:blocked"}],
     });
     let check_snapshot = |pull: &serde_json::Value, code, reason| {
@@ -114,7 +118,55 @@ esac"#,
         check_snapshot(&pull, code, reason);
     }
 
-    // Hold the first approval and head fixed while live labels change after dispatch.
+    // The same protected PR and first approval, with only the linked issue changing.
+    let mut closing = waiting.clone();
+    closing["body"] = json!("Closes #42");
+    let set_issue = |issue: serde_json::Value| {
+        fs::write(home.join("issue.json"), issue.to_string()).unwrap();
+    };
+    for (labels, code, reason) in [
+        (json!([]), 10, "awaiting-second-runtime"),
+        (json!([{"name":"loom:operator"}]), 0, "operator"),
+        (json!([{"name":"loom:frozen"}]), 0, "frozen"),
+        (json!([{"name":"codex-pilot"}]), 0, "host-skip-label"),
+        (json!([{"name":"loom:treating"}]), 0, "claimed"),
+        (json!([{"name":"loom:building"}]), 10, "awaiting-second-runtime"),
+    ] {
+        set_issue(json!({"number": 42, "state": "open", "labels": labels}));
+        check_snapshot(&closing, code, reason);
+    }
+    set_issue(json!({"number": 42, "state": "open"}));
+    check_snapshot(&closing, 1, "issue #42");
+    set_issue(json!({"number": 42, "state": "closed", "labels": [{"name":"loom:frozen"}]}));
+    check_snapshot(&closing, 10, "awaiting-second-runtime");
+    set_issue(
+        json!({"number": 42, "state":"open", "pull_request": {}, "labels":[{"name":"loom:frozen"}]}),
+    );
+    check_snapshot(&closing, 10, "awaiting-second-runtime");
+
+    set_issue(json!({"number": 42, "state": "open", "labels": [{"name":"loom:operator"}]}));
+    closing["body"] = json!("Closes #23 and resolves #42");
+    check_snapshot(&closing, 0, "operator");
+    let mut missing_links = waiting.clone();
+    missing_links.as_object_mut().unwrap().remove("body");
+    check_snapshot(&missing_links, 1, "issue links could not be read");
+    missing_links = waiting.clone();
+    missing_links["head"].as_object_mut().unwrap().remove("ref");
+    check_snapshot(&missing_links, 1, "issue links could not be read");
+    let mut mention = waiting.clone();
+    mention["body"] = json!("Part of #42");
+    check_snapshot(&mention, 10, "awaiting-second-runtime");
+    mention["head"]["ref"] = json!("feature/issue-42");
+    check_snapshot(&mention, 0, "operator");
+    mention["head"]["repo"] = json!(null);
+    check_snapshot(&mention, 0, "operator-link-unverified");
+    let mut fork = closing.clone();
+    fork["head"]["repo"]["full_name"] = json!("fork/widgets");
+    fork["author_association"] = json!("NONE");
+    fork["user"] = json!({"login":"outside", "type":"User"});
+    check_snapshot(&fork, 10, "awaiting-second-runtime");
+
+    // Hold the first approval and head fixed while live PR labels change after dispatch.
     let with_label = |label| {
         let mut pull = waiting.clone();
         pull["labels"]

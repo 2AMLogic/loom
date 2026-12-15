@@ -392,6 +392,37 @@ fn a_bound_approval_one_runtime_short_asks_for_a_second_review() {
 }
 
 #[test]
+fn same_runtime_race_preserves_only_needed_evidence_on_a_still_held_pr() {
+    use crate::verdict_gate::{reconcile, Reconciled};
+
+    let session = "step-judge-7-200";
+    let mut comments = vec![
+        lease(1, session, "codex"),
+        json!({"id": 2, "body": format!("<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->")}),
+        verdict(10, HEAD, "approved", Some("codex"), "attended"),
+        verdict(20, HEAD, "approved", Some("codex"), session),
+    ];
+    let check = |comments: &[Value], labels: Option<&[&str]>| {
+        reconcile(VerdictKind::Approved, HEAD, 0, 0, "n20", Some(comments), || {
+            labels.map(|ls| ls.iter().map(|l| (*l).to_owned()).collect())
+        })
+    };
+    let held: &[&str] = &["loom:pr", "loom:blocked"];
+    assert_eq!(check(&comments, Some(held)), Reconciled::Stable);
+    assert_eq!(check(&comments, Some(&["loom:pr"])), Reconciled::Duplicate(20));
+    assert_eq!(
+        check(&comments, Some(&["loom:pr", "loom:blocked", "loom:operator"])),
+        Reconciled::Duplicate(20)
+    );
+    assert_eq!(check(&comments, None), Reconciled::UnreadLabels);
+
+    // Once the earlier approval itself counts, the later bound approval is a duplicate.
+    comments.insert(1, lease(3, "step-judge-7-100", "codex"));
+    comments[3] = verdict(10, HEAD, "approved", Some("codex"), "step-judge-7-100");
+    assert_eq!(check(&comments, Some(held)), Reconciled::Duplicate(20));
+}
+
+#[test]
 fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
     let first = verdict(10, HEAD, "approved", Some("claude"), "step-judge-7-100");
     let one_bound = dispatched(std::slice::from_ref(&first));
@@ -406,20 +437,23 @@ fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
         })
     };
     let eval = |cs: &[Value], ls: &[String], body: &str, rt: Option<&str>, thrash: usize| {
-        protected_second_review(&ProtectedSecondReview {
-            repo: "owner/repo",
-            pr: 42,
-            pr_state: Some("open"),
-            comments: Some(cs),
-            live_head: Some(HEAD),
-            expected_sha: None,
-            labels: Some(ls),
-            extra_skip_labels: &[],
-            owns_judge_lease: false,
-            pr_body: Some(body),
-            for_runtime: rt,
-            thrash_heads: thrash,
-        })
+        protected_second_review(
+            &ProtectedSecondReview {
+                repo: "owner/repo",
+                pr: 42,
+                pr_state: Some("open"),
+                comments: Some(cs),
+                live_head: Some(HEAD),
+                expected_sha: None,
+                labels: Some(ls),
+                extra_skip_labels: &[],
+                owns_judge_lease: false,
+                pr_body: Some(body),
+                for_runtime: rt,
+                thrash_heads: thrash,
+            },
+            || Ok(Default::default()),
+        )
     };
 
     // 1. Ordinary `loom:pr` without `loom:blocked` / hold: NOOP (exit 0).
@@ -554,20 +588,23 @@ fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
 
     // 11. Unread inputs return UNREAD (exit 1).
     assert_eq!(
-        protected_second_review(&ProtectedSecondReview {
-            repo: "owner/repo",
-            pr: 42,
-            pr_state: Some("open"),
-            comments: None,
-            live_head: Some(HEAD),
-            expected_sha: None,
-            labels: Some(&held_labels),
-            extra_skip_labels: &[],
-            owns_judge_lease: false,
-            pr_body: None,
-            for_runtime: Some("codex"),
-            thrash_heads: 5,
-        })
+        protected_second_review(
+            &ProtectedSecondReview {
+                repo: "owner/repo",
+                pr: 42,
+                pr_state: Some("open"),
+                comments: None,
+                live_head: Some(HEAD),
+                expected_sha: None,
+                labels: Some(&held_labels),
+                extra_skip_labels: &[],
+                owns_judge_lease: false,
+                pr_body: None,
+                for_runtime: Some("codex"),
+                thrash_heads: 5,
+            },
+            || Ok(Default::default())
+        )
         .1,
         1
     );

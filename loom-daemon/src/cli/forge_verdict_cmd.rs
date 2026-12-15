@@ -313,17 +313,21 @@ pub(crate) fn verdict_reconcile(
     let kind = verdict_or_exit("verdict-reconcile", verdict);
     let root = super::forge_identity_cmd::workspace();
     let (outcome, reads) = gate::reconcile_until_visible(
-        kind,
-        sha,
-        seen_opposite,
-        seen_same_max_id,
-        nonce,
         || {
-            crate::comment_trust::records::fetch_trusted_comments(
+            let comments = crate::comment_trust::records::fetch_trusted_comments(
                 repo,
                 &pr.to_string(),
                 &root,
                 false,
+            );
+            gate::reconcile(
+                kind,
+                sha,
+                seen_opposite,
+                seen_same_max_id,
+                nonce,
+                comments.as_deref(),
+                || read_labels(repo, pr, &root),
             )
         },
         crate::forge_retry::thread_sleep,
@@ -354,6 +358,60 @@ pub(crate) fn verdict_reconcile(
     let (line, code) = outcome.render_after_reads(reads);
     println!("{line}");
     std::process::exit(code)
+}
+
+/// Resolve the dispatcher's issue links against live issue state. A PR can
+/// name a closed issue or another PR, neither of which supplies issue holds.
+fn protected_review_linked_labels(
+    repo: &str,
+    pr: u64,
+    pull: Option<&Value>,
+    root: &Path,
+) -> std::result::Result<crate::work_finder::step_item::LinkedIssueLabels, String> {
+    use crate::forge_pull_listing::RestPull;
+    use crate::work_finder::step_item::{branch_metadata_unverified, LinkedIssueLabels};
+    use crate::worktree_ops::linked_pr_listing::{link_facts, linked_issues};
+    use serde::Deserialize;
+    let pull = pull
+        .filter(|p| {
+            p["number"].as_u64() == Some(pr)
+                && p.get("body").is_some()
+                && p["head"]["ref"].as_str().is_some_and(|s| !s.is_empty())
+                && (p.pointer("/head/repo") == Some(&Value::Null)
+                    || p.pointer("/head/repo/full_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty()))
+        })
+        .and_then(|p| RestPull::deserialize(p).ok())
+        .ok_or_else(|| format!("PR #{pr}'s issue links could not be read"))?;
+    let policy = crate::comment_trust::TrustPolicy::for_root(root);
+    let (same_repo, untrusted) = link_facts(&pull, repo, &policy);
+    let links = linked_issues(pull.body.as_deref(), pull.head_ref.as_deref(), same_repo, untrusted);
+    let mut issues = Vec::new();
+    for &number in links.keys() {
+        let unread = || format!("linked issue #{number}'s state or labels could not be read");
+        let issue = crate::comment_trust::records::fetch_issue_object(
+            repo,
+            &number.to_string(),
+            root,
+            false,
+        )
+        .filter(|i| i["number"].as_u64() == Some(u64::from(number)))
+        .ok_or_else(unread)?;
+        if issue["pull_request"].is_object() || issue["state"] == "closed" {
+            continue;
+        }
+        if issue["state"] != "open" || !issue["pull_request"].is_null() {
+            return Err(unread());
+        }
+        let labels = gate::label_names(&issue).ok_or_else(unread)?;
+        issues.push((number, labels));
+    }
+    Ok(LinkedIssueLabels::new(
+        issues.iter().map(|(n, labels)| (*n, labels.as_slice())),
+        Some(&links),
+        branch_metadata_unverified(&pull),
+    ))
 }
 
 /// `forge verdict-proof` (#16709, read-only): are there approvals from two
@@ -412,23 +470,26 @@ pub(crate) fn verdict_proof(
             && comments
                 .as_deref()
                 .is_some_and(super::pr_lease::owns_judge_lease);
-        gate::independent::protected_second_review(&gate::independent::ProtectedSecondReview {
-            repo,
-            pr,
-            pr_state: pull
-                .as_ref()
-                .and_then(|d| d.get("state"))
-                .and_then(Value::as_str),
-            comments: comments.as_deref(),
-            live_head: head.as_deref(),
-            expected_sha: sha,
-            labels: labels.as_deref(),
-            extra_skip_labels: &extra_skip_labels,
-            owns_judge_lease,
-            pr_body,
-            for_runtime,
-            thrash_heads,
-        })
+        gate::independent::protected_second_review(
+            &gate::independent::ProtectedSecondReview {
+                repo,
+                pr,
+                pr_state: pull
+                    .as_ref()
+                    .and_then(|d| d.get("state"))
+                    .and_then(Value::as_str),
+                comments: comments.as_deref(),
+                live_head: head.as_deref(),
+                expected_sha: sha,
+                labels: labels.as_deref(),
+                extra_skip_labels: &extra_skip_labels,
+                owns_judge_lease,
+                pr_body,
+                for_runtime,
+                thrash_heads,
+            },
+            || protected_review_linked_labels(repo, pr, pull.as_ref(), &root),
+        )
     } else {
         let proof = gate::independent::prove(comments.as_deref(), head.as_deref(), sha);
         // The proof never claims more than the labels do: an approval whose label

@@ -1164,8 +1164,8 @@ pub(crate) enum ForgeAction {
     ///
     /// With `--protected-second-review`, exits 10 ONLY when the PR is currently
     /// eligible for a protected-merge Judge review by `--for-runtime` (else
-    /// `LOOM_RUNTIME`), mirroring the dispatcher's own `ProtectedHold::Waiting`,
-    /// `!doctor_stopped` and `second_review_wanted` gate; exits 0 (`NOOP`)
+    /// `LOOM_RUNTIME`). Checks live linked-issue labels and mirrors dispatch's
+    /// `ProtectedHold::Waiting`, `!doctor_stopped` and `second_review_wanted` gate; exits 0 (`NOOP`)
     /// otherwise and 1 on a failed read.
     ///
     /// `--sha` is the head the caller means; a PR that has moved off it is
