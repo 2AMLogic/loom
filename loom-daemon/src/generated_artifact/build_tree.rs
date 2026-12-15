@@ -69,8 +69,8 @@ const OPAQUE_ROOT_DIRS: &[&str] = &[
 /// Directories inside a profile directory (`debug/`, `release/`, `<custom>/`).
 const PROFILE_SUBDIRS: &[&str] = &[".fingerprint", "build", "deps", "examples", "incremental"];
 
-/// Regular files inside a profile directory with no extension to judge by.
-const PROFILE_FILES: &[&str] = &[".cargo-lock", ".cargo-artifact-lock"];
+/// Cargo lock files inside a profile directory.
+const PROFILE_FILES: &[&str] = &[".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock"];
 
 /// Extensions of uplifted cargo outputs in a profile directory.
 const PROFILE_FILE_EXTS: &[&str] = &[
@@ -124,7 +124,11 @@ pub fn discover_build_roots(worktree: &Path) -> Vec<BuildRoot> {
             if visited > DISCOVERY_MAX_ENTRIES {
                 break 'walk;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
+            // BuildRoot carries a UTF-8 path. A lossy spelling could identify
+            // a different directory when the caller joins it to the worktree.
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
             if DISCOVERY_SKIP.contains(&name.as_str()) {
                 continue;
             }
@@ -146,7 +150,9 @@ pub fn discover_build_roots(worktree: &Path) -> Vec<BuildRoot> {
                 }
                 continue;
             }
-            if !file_type.is_dir() {
+            // The caller checks tracking against the outer worktree's index.
+            // A submodule, linked checkout or embedded repository has its own.
+            if !file_type.is_dir() || !crate::fs_util::git_marker_absent(&path) {
                 continue;
             }
             if has_regular_marker(&path) {

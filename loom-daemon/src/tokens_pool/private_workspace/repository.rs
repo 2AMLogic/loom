@@ -1185,9 +1185,9 @@ pub(super) fn has_stash(repo: &Path) -> Result<bool> {
 }
 
 /// The prefix of the directory an in-progress whole-clone removal moved the
-/// clone to (#16145): `work/.removing-<slug>`. It fails `safe_segment`, so
-/// `seat_reclaim::volume_clones` never enumerates it, and `prepare` only
-/// ever looks at `.cloning-<slug>`.
+/// clone to (#16145): `work/.removing-<slug>`. Registered clone names must
+/// pass `safe_segment`, which excludes this prefix. Preparation uses
+/// `.cloning-<slug>` for staging.
 pub(super) const REMOVING_PREFIX: &str = ".removing-";
 
 /// Remove an additional clone whole, `.git` included, with its identity

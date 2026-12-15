@@ -253,6 +253,14 @@ pub fn dir_size_bytes(path: &Path) -> Option<u64> {
     fs::read_dir(path).ok().map(sum_entries)
 }
 
+/// True only when the directory has no `.git` entry. A submodule's gitfile,
+/// a dangling symlink, or an error inspecting the entry all keep a cleanup
+/// walk from treating this directory as part of its enclosing checkout.
+#[must_use]
+pub(crate) fn git_marker_absent(dir: &Path) -> bool {
+    matches!(fs::symlink_metadata(dir.join(".git")), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
 /// Best-effort byte size of `path`, which may be a file or a directory tree:
 /// a non-directory (including a symlink, never followed) is its own length, a
 /// directory is [`dir_size_bytes`], and anything unreadable is `0`. The

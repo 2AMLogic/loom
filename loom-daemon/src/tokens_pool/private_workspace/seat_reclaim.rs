@@ -17,10 +17,10 @@
 //!   `autonomous.worktreeReaper.scratchReclaim.maxAgeHours`. A step's own
 //!   scratch directory ([`step_scratch_dir`], #17174) is one of these entries:
 //!   the worker removes it when the invocation ends, and this pass removes one
-//!   a killed worker left behind, past the same floor. Since #17445 the same
-//!   shapes a tool parked directly under `work/` are scratch too, minus
-//!   anything that is a recorded clone (by its `.identity` record, whatever
-//!   its name) or holds a `.git`.
+//!   a killed worker left behind, past the same floor. Under `work/`, only
+//!   real `<role>-<n>.<rand>` directories qualify. Scratch sweeps require
+//!   the newest descendant to be idle and preserve any path overlapping
+//!   a registered clone or one of its linked worktrees.
 //! - **Reproducible build and test caches** (#17445): in every in-volume,
 //!   unlocked worktree the pass enumerates, a content-verified cargo build
 //!   tree ([`crate::generated_artifact::build_tree`]) whose newest
@@ -151,6 +151,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::repository;
+use crate::fs_util::git_marker_absent;
 use crate::generated_artifact::build_tree::{
     discover_build_roots, prove_build_tree, tracks_files_under,
 };
@@ -202,15 +203,13 @@ pub struct SeatReclaimArgs {
 }
 
 /// One item the pass removed (#14889): what the host logs per item and
-/// exports as one `reaper.removal` span. `path` is relative to the seat
-/// volume (`cache/judge-42`, `repo/.loom/worktrees/issue-7`, `work/<slug>`),
-/// so an operator can tell a cached scratch entry from a top-level one without
-/// ever seeing a host path.
+/// exports as one `reaper.removal` span. Volume paths are relative to the
+/// seat, and a removal on the container's separate tmpfs starts with `/tmp/`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovedItem {
     /// `worktree`, `scratch`, `tree`, `clone`, `build-tree` or `pytest`.
     pub kind: String,
-    /// The item's path relative to the seat volume.
+    /// Volume-relative path, or the container's absolute tmpfs path.
     pub path: String,
     /// The removed worktree's branch (worktree removals only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -267,10 +266,10 @@ pub struct SeatReclaimOutcome {
     pub worktrees_failed: usize,
     /// The preserve wording of every worktree left in place.
     pub preserved: Vec<String>,
-    /// Bytes freed by worktree removals, scratch removals, and clone
-    /// working-tree evictions.
+    /// Bytes freed on the seat volume. Reclaiming the separate /tmp tmpfs
+    /// does not relieve disk pressure.
     pub bytes: u64,
-    /// Step-scratch entries removed (cache and top-level).
+    /// Step-scratch entries removed from the volume root, cache/ and work/.
     pub scratch_removed: usize,
     /// Step-scratch entries evaluated (shape-matched candidates).
     pub scratch_scanned: usize,
@@ -325,9 +324,12 @@ pub struct SeatReclaimOutcome {
     /// Idle `pytest-of-<user>` trees removed (#17445).
     #[serde(default)]
     pub pytest_removed: usize,
-    /// Bytes freed by `pytest-of-<user>` tree removals alone (#17445).
+    /// Seat-volume bytes freed by `pytest-of-<user>` tree removals (#17445).
     #[serde(default)]
     pub pytest_bytes: u64,
+    /// Bytes freed by pytest cleanup on the container's separate /tmp tmpfs.
+    #[serde(default)]
+    pub tmp_pytest_bytes: u64,
     /// Bytes `uv cache prune` freed (#17445); `0` without `uv`, without
     /// `cache/uv`, or when the prune found nothing.
     #[serde(default)]
@@ -338,10 +340,8 @@ pub struct SeatReclaimOutcome {
     /// above.
     #[serde(default)]
     pub removed: Vec<RemovedItem>,
-    /// A Git error that stopped the worktree half's inspection (#14889).
-    /// Inspection stops there exactly as before, but the removals already
-    /// recorded are complete and stand: the host reports both the failure
-    /// and every earlier removal.
+    /// An error reading the initial checkout inventory or inspecting a
+    /// worktree or clone. The host also reports every completed removal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inspection_error: Option<String>,
 }
@@ -385,13 +385,23 @@ fn reclaim(
     if args.account.is_empty() {
         anyhow::bail!("seat reclaim requires the account identity");
     }
+    anyhow::ensure!(real_dir(root), "seat volume root must be a real directory");
     let root = root.canonicalize()?;
     let mut outcome = SeatReclaimOutcome::default();
-    reclaim_scratch(&root, args.max_age_secs, now, &mut outcome);
-    reap_pytest_trees(&root, tmp, args.max_age_secs, now, &mut outcome);
-    reap_merged_worktrees(&root, args, pr_at_head, now, &mut outcome);
-    evict_idle_trees(&root, args, now, &mut outcome);
-    prune_uv_cache(&root, uv, &mut outcome);
+    // Scratch names can also be the names of clones or the ancestors of
+    // linked worktrees. Snapshot all registrations before removing anything.
+    let inventory = match CheckoutInventory::read(&root) {
+        Ok(inventory) => inventory,
+        Err(error) => {
+            outcome.inspection_error = Some(error.to_string());
+            return Ok(outcome);
+        }
+    };
+    reclaim_scratch(&root, &inventory.paths, args.max_age_secs, now, &mut outcome);
+    reap_pytest_trees(&root, tmp, &inventory.paths, args.max_age_secs, now, &mut outcome);
+    reap_merged_worktrees(&root, &inventory.clones, args, pr_at_head, now, &mut outcome);
+    evict_idle_trees(&root, &inventory.clones, args, now, &mut outcome);
+    prune_uv_cache(&root, uv, &inventory.paths, &mut outcome);
     Ok(outcome)
 }
 
@@ -406,18 +416,18 @@ fn reclaim(
 /// this shape. Pure.
 #[must_use]
 pub fn is_step_scratch_name(name: &str) -> bool {
-    let Some((role, rest)) = name.split_once('-') else {
-        return false;
-    };
-    if role.is_empty() || !role.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return false;
+    step_scratch_suffix(name)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('-'))
+}
+
+/// Remainder after a step's role and decimal issue number.
+fn step_scratch_suffix(name: &str) -> Option<&str> {
+    let (role, rest) = name.split_once('-')?;
+    if role.is_empty() || !role.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return None;
     }
-    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digits == 0 {
-        return false;
-    }
-    let remainder = &rest[digits..];
-    remainder.is_empty() || remainder.starts_with('.') || remainder.starts_with('-')
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0).then(|| &rest[digits..])
 }
 
 /// Whether `name` is a top-level step dir ending in `-tmp`:
@@ -485,97 +495,63 @@ fn relative(root: &Path, path: &Path) -> String {
         .map_or_else(|| format!("{path:?}"), str::to_owned)
 }
 
+/// A scan may start only at a real directory. The volume root is canonical
+/// and each intermediate component is checked before inspecting its children.
+fn real_dir(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+}
+
+fn overlaps_checkout(path: &Path, protected: &[PathBuf]) -> bool {
+    protected
+        .iter()
+        .any(|checkout| path.starts_with(checkout) || checkout.starts_with(path))
+}
+
+/// Unlike the volume root and cache/, work/ holds ordinary user paths as
+/// well. Only the directory name emitted by step_scratch_dir is eligible.
+fn is_work_step_name(name: &str) -> bool {
+    step_scratch_suffix(name)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 fn reclaim_scratch(
     root: &Path,
+    protected: &[PathBuf],
     max_age_secs: i64,
     now: DateTime<Utc>,
     outcome: &mut SeatReclaimOutcome,
 ) {
-    let max_age_secs = max_age_secs.max(0);
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(root.join("cache")) {
+    let work = root.join("work");
+    let cache = root.join("cache");
+    for dir in [root, &cache, &work] {
+        if !real_dir(dir) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if is_step_scratch_name(&name) {
-                candidates.push(entry.path());
-            }
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if is_step_scratch_name(&name) || is_tmp_step_name(&name) {
-                candidates.push(entry.path());
-            }
-        }
-    }
-    candidates.extend(work_step_scratch(&root.join("work")));
-    for path in candidates {
-        outcome.scratch_scanned += 1;
-        let Ok(metadata) = std::fs::metadata(&path) else {
-            continue;
-        };
-        let Ok(modified) = metadata.modified() else {
-            continue;
-        };
-        let modified: DateTime<Utc> = modified.into();
-        let age_secs = (now - modified).num_seconds();
-        if !crate::scratch_reclaim::is_reclaimable_age(age_secs, max_age_secs) {
-            continue;
-        }
-        let bytes = if path.is_dir() {
-            crate::fs_util::dir_size_bytes(&path).unwrap_or(0)
-        } else {
-            metadata.len()
-        };
-        let removed = if path.is_dir() {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
-        if removed.is_ok() {
-            outcome.scratch_removed += 1;
-            outcome.scratch_bytes += bytes;
-            outcome.bytes += bytes;
-            outcome.removed.push(RemovedItem {
-                kind: "scratch".into(),
-                path: relative(root, &path),
-                branch: None,
-                tip: None,
-                bytes: Some(bytes),
-            });
-        } else {
-            log::debug!("seat_reclaim: could not remove {}: {:?}", path.display(), removed);
-        }
-    }
-}
-
-/// Step scratch a tool parked directly under `work/` (#17445): the shapes
-/// the sweep accepts under `cache/`, and nothing that is a recorded clone
-/// — its `.identity` record is what says so, so a slug that happens to read
-/// like `<role>-<n>` (`acme-1234-01234567`) stays — or holds a `.git` (an
-/// unrecorded clone or worktree), or is a symlink. Dot-entries (`work/.loom`,
-/// `work/.identity`) match no shape and never reach the record check.
-fn work_step_scratch(work: &Path) -> Vec<PathBuf> {
-    let identities = work.join(".identity");
-    let Ok(entries) = std::fs::read_dir(work) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|entry| {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            (is_step_scratch_name(&name) || is_tmp_step_name(&name))
-                && entry.file_type().is_ok_and(|t| !t.is_symlink())
-                && !identities
-                    .join(format!("{name}.json"))
-                    .symlink_metadata()
-                    .is_ok()
-                && !entry.path().join(".git").symlink_metadata().is_ok()
-        })
-        .map(|entry| entry.path())
-        .collect()
+            let Ok(ty) = entry.file_type() else { continue };
+            let matches = if dir == work {
+                ty.is_dir() && is_work_step_name(&name)
+            } else {
+                (ty.is_dir() || ty.is_file())
+                    && (is_step_scratch_name(&name) || (dir == root && is_tmp_step_name(&name)))
+            };
+            if !matches {
+                continue;
+            }
+            let path = entry.path();
+            if overlaps_checkout(&path, protected) || (ty.is_dir() && !git_marker_absent(&path)) {
+                continue;
+            }
+            outcome.scratch_scanned += 1;
+            reclaim_idle_entry(root, &path, ScratchKind::Step, max_age_secs, now, outcome);
+        }
+    }
 }
 
 // ============================================================================
@@ -613,59 +589,114 @@ fn is_pytest_root_name(name: &str) -> bool {
         .is_some_and(|user| !user.is_empty())
 }
 
-/// `Some(bytes)` when the newest mtime anywhere under the real directory
-/// `path` — not the directory's own, which an in-place rewrite never
-/// touches — is at least `max_age_secs` old; `None` when it was written
-/// recently, is clock-skewed into the future, or cannot be read. The rule
-/// the host-side target-dir passes use ([`crate::target_orphan_reclaim`]).
-fn idle_tree_bytes(path: &Path, max_age_secs: i64, now: DateTime<Utc>) -> Option<u64> {
-    let (newest, bytes) = crate::fs_util::newest_mtime_and_size(path).ok()?;
-    let age_secs = (now - newest).num_seconds();
-    crate::scratch_reclaim::is_reclaimable_age(age_secs, max_age_secs.max(0)).then_some(bytes)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScratchKind {
+    Step,
+    BuildTree,
+    Pytest,
 }
 
-/// Remove `path` whole and record it under `kind` with the bytes the idle
-/// check already counted.
-fn remove_and_record(
-    root: &Path,
+/// A single walk proves idleness and measures the removal. Every entry must
+/// be readable and old enough, including a symlink's own mtime. A checkout
+/// inside an otherwise opaque Cargo output directory has a separate index.
+fn idle_tree_bytes(
     path: &Path,
-    kind: &str,
-    bytes: u64,
-    outcome: &mut SeatReclaimOutcome,
-) -> bool {
-    match std::fs::remove_dir_all(path) {
-        Ok(()) => {
-            outcome.bytes += bytes;
-            outcome.removed.push(RemovedItem {
-                kind: kind.into(),
-                path: relative(root, path),
-                branch: None,
-                tip: None,
-                bytes: Some(bytes),
-            });
-            true
+    kind: ScratchKind,
+    max_age_secs: i64,
+    now: DateTime<Utc>,
+) -> Option<u64> {
+    let mut pending = vec![path.to_path_buf()];
+    let mut bytes = 0u64;
+    while let Some(path) = pending.pop() {
+        let meta = path.symlink_metadata().ok()?;
+        let modified: DateTime<Utc> = meta.modified().ok()?.into();
+        if !crate::scratch_reclaim::is_reclaimable_age((now - modified).num_seconds(), max_age_secs)
+        {
+            return None;
         }
-        Err(error) => {
-            log::debug!("seat_reclaim: could not remove {}: {error}", path.display());
-            false
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(path).ok()? {
+                let entry = entry.ok()?;
+                if kind == ScratchKind::BuildTree && entry.file_name() == ".git" {
+                    return None;
+                }
+                pending.push(entry.path());
+            }
+        } else {
+            bytes = bytes.saturating_add(meta.len());
         }
     }
+    Some(bytes)
+}
+
+fn reclaim_idle_entry(
+    root: &Path,
+    path: &Path,
+    kind: ScratchKind,
+    max_age_secs: i64,
+    now: DateTime<Utc>,
+    outcome: &mut SeatReclaimOutcome,
+) {
+    let Some(bytes) = idle_tree_bytes(path, kind, max_age_secs, now) else {
+        return;
+    };
+    let result = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    if let Err(error) = result {
+        log::debug!("seat_reclaim: could not remove {}: {error}", path.display());
+        return;
+    }
+    let on_volume = path.starts_with(root);
+    if on_volume {
+        outcome.bytes += bytes;
+    }
+    let name = match kind {
+        ScratchKind::Step => {
+            outcome.scratch_removed += 1;
+            outcome.scratch_bytes += bytes;
+            "scratch"
+        }
+        ScratchKind::BuildTree => {
+            outcome.build_trees_removed += 1;
+            outcome.build_tree_bytes += bytes;
+            "build-tree"
+        }
+        ScratchKind::Pytest => {
+            outcome.pytest_removed += 1;
+            if on_volume {
+                outcome.pytest_bytes += bytes;
+            } else {
+                outcome.tmp_pytest_bytes += bytes;
+            }
+            "pytest"
+        }
+    };
+    outcome.removed.push(RemovedItem {
+        kind: name.into(),
+        path: relative(root, path),
+        branch: None,
+        tip: None,
+        bytes: Some(bytes),
+    });
 }
 
 /// Every real `pytest-of-<user>` directory under `cache/`, `work/` and
 /// `tmp`, never below a recorded clone: a clone and its worktrees keep their
 /// own. A found root is not descended into.
-fn pytest_roots(root: &Path, tmp: &Path) -> Vec<PathBuf> {
-    let clones = volume_clones(root);
+fn pytest_roots(root: &Path, tmp: &Path, protected: &[PathBuf]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut stack: Vec<(PathBuf, usize)> =
         [root.join("cache"), root.join("work"), tmp.to_path_buf()]
             .into_iter()
-            .map(|dir| (dir, 0))
+            .filter(|dir| real_dir(dir))
+            .filter_map(|dir| dir.canonicalize().ok().map(|dir| (dir, 0)))
             .collect();
     let mut visited = 0usize;
     'walk: while let Some((dir, depth)) = stack.pop() {
-        if clones.iter().any(|clone| clone.path == dir) {
+        if protected.iter().any(|checkout| dir.starts_with(checkout)) || !git_marker_absent(&dir) {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -685,7 +716,9 @@ fn pytest_roots(root: &Path, tmp: &Path) -> Vec<PathBuf> {
             }
             let path = entry.path();
             if is_pytest_root_name(&name) {
-                found.push(path);
+                if !overlaps_checkout(&path, protected) && git_marker_absent(&path) {
+                    found.push(path);
+                }
             } else if depth + 1 < PYTEST_DISCOVERY_MAX_DEPTH {
                 stack.push((path, depth + 1));
             }
@@ -702,19 +735,14 @@ fn pytest_roots(root: &Path, tmp: &Path) -> Vec<PathBuf> {
 fn reap_pytest_trees(
     root: &Path,
     tmp: &Path,
+    protected: &[PathBuf],
     max_age_secs: i64,
     now: DateTime<Utc>,
     outcome: &mut SeatReclaimOutcome,
 ) {
-    for path in pytest_roots(root, tmp) {
+    for path in pytest_roots(root, tmp, protected) {
         outcome.pytest_scanned += 1;
-        let Some(bytes) = idle_tree_bytes(&path, max_age_secs, now) else {
-            continue;
-        };
-        if remove_and_record(root, &path, "pytest", bytes, outcome) {
-            outcome.pytest_removed += 1;
-            outcome.pytest_bytes += bytes;
-        }
+        reclaim_idle_entry(root, &path, ScratchKind::Pytest, max_age_secs, now, outcome);
     }
 }
 
@@ -744,13 +772,7 @@ fn reap_build_trees(
         {
             continue;
         }
-        let Some(bytes) = idle_tree_bytes(&path, max_age_secs, now) else {
-            continue;
-        };
-        if remove_and_record(root, &path, "build-tree", bytes, outcome) {
-            outcome.build_trees_removed += 1;
-            outcome.build_tree_bytes += bytes;
-        }
+        reclaim_idle_entry(root, &path, ScratchKind::BuildTree, max_age_secs, now, outcome);
     }
 }
 
@@ -758,9 +780,10 @@ fn reap_build_trees(
 /// directory and the binary runs: no `uv`, no cache, a rejected or a hung
 /// prune is a quiet no-op, never an error. The freed bytes are the size
 /// before minus the size after, since `uv` reports none.
-fn prune_uv_cache(root: &Path, uv: &Path, outcome: &mut SeatReclaimOutcome) {
-    let cache = root.join("cache").join("uv");
-    if !std::fs::symlink_metadata(&cache).is_ok_and(|m| m.is_dir()) {
+fn prune_uv_cache(root: &Path, uv: &Path, protected: &[PathBuf], outcome: &mut SeatReclaimOutcome) {
+    let parent = root.join("cache");
+    let cache = parent.join("uv");
+    if !real_dir(&parent) || !real_dir(&cache) || overlaps_checkout(&cache, protected) {
         return;
     }
     let Some(before) = crate::fs_util::dir_size_bytes(&cache) else {
@@ -798,49 +821,95 @@ struct VolumeClone {
     repository: String,
     identity_record: PathBuf,
     is_primary: bool,
+    worktrees: Vec<repository::WorktreeEntry>,
 }
 
-/// Every clone of the volume with its recorded repository: the legacy primary
-/// (`repo`, identity at the volume root) and each `work/<slug>` carrying a
-/// `work/.identity/<slug>.json` record. A staging dir (`.cloning-*`) and an
-/// unrecorded directory are not ours to touch and are not enumerated.
-fn volume_clones(root: &Path) -> Vec<VolumeClone> {
-    let mut clones = Vec::new();
-    let primary_record = root.join("identity.json");
-    let primary = root.join("repo");
-    if primary.is_dir() {
-        if let Ok(Some((repository, _))) = repository::recorded_identity(&primary_record) {
-            clones.push(VolumeClone {
-                path: primary,
-                repository,
-                identity_record: primary_record,
-                is_primary: true,
-            });
+/// Git registrations at the start of the idle pass. Scratch selection uses
+/// resolved paths for containment. Git operations retain the registered names.
+#[derive(Default)]
+struct CheckoutInventory {
+    paths: Vec<PathBuf>,
+    clones: Vec<VolumeClone>,
+}
+
+impl CheckoutInventory {
+    fn read(root: &Path) -> anyhow::Result<Self> {
+        let mut inventory = Self::default();
+        inventory.register(root, root.join("repo"), root.join("identity.json"), true)?;
+        let work = root.join("work");
+        let identities = work.join(".identity");
+        for dir in [&work, &identities] {
+            match dir.symlink_metadata() {
+                Ok(m) => {
+                    anyhow::ensure!(m.is_dir(), "{} is not a real directory", relative(root, dir))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(inventory),
+                Err(e) => return Err(e.into()),
+            }
         }
-    }
-    let work = root.join("work");
-    let identities = work.join(".identity");
-    if let Ok(entries) = std::fs::read_dir(&work) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
+        for entry in std::fs::read_dir(&identities)? {
+            let record = entry?.path();
+            if record.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
+            }
+            let slug = record
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|slug| super::safe_segment(slug) && !slug.contains(".."))
+                .ok_or_else(|| anyhow::anyhow!("invalid clone identity filename"))?;
+            inventory.register(root, work.join(slug), record, false)?;
+        }
+        Ok(inventory)
+    }
+
+    fn register(
+        &mut self,
+        root: &Path,
+        path: PathBuf,
+        identity_record: PathBuf,
+        is_primary: bool,
+    ) -> anyhow::Result<()> {
+        // An interrupted whole-clone removal can leave a record for a path
+        // that no longer exists.
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        match identity_record.symlink_metadata() {
+            Ok(meta) => anyhow::ensure!(meta.is_file(), "clone identity must be a regular file"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && is_primary => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        let (repository, _) = repository::recorded_identity(&identity_record)?
+            .ok_or_else(|| anyhow::anyhow!("clone identity disappeared during inspection"))?;
+        anyhow::ensure!(
+            real_dir(&path) && real_dir(&path.join(".git")),
+            "recorded clone {} is not a real checkout",
+            relative(root, &path)
+        );
+        let worktrees = repository::worktree_entries(&path)?;
+        anyhow::ensure!(
+            worktrees.iter().any(|entry| entry.path == path),
+            "Git did not list the recorded clone {}",
+            relative(root, &path)
+        );
+        for entry in &worktrees {
+            let resolved = match entry.path.canonicalize() {
+                Ok(canonical) => canonical,
+                // Git can retain registrations for missing worktrees.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => entry.path.clone(),
+                Err(e) => return Err(e.into()),
             };
-            if !entry.path().is_dir() || !super::safe_segment(name) || name.contains("..") {
-                continue;
-            }
-            let record = identities.join(format!("{name}.json"));
-            if let Ok(Some((repository, _))) = repository::recorded_identity(&record) {
-                clones.push(VolumeClone {
-                    path: entry.path(),
-                    repository,
-                    identity_record: record,
-                    is_primary: false,
-                });
-            }
+            self.paths.push(resolved);
         }
+        self.clones.push(VolumeClone {
+            path,
+            repository,
+            identity_record,
+            is_primary,
+            worktrees,
+        });
+        Ok(())
     }
-    clones
 }
 
 /// The merged-only reap. A Git error no longer aborts the verb past the
@@ -851,26 +920,20 @@ fn volume_clones(root: &Path) -> Vec<VolumeClone> {
 /// old `?` propagated away).
 fn reap_merged_worktrees(
     root: &Path,
+    clones: &[VolumeClone],
     args: &SeatReclaimArgs,
     pr_at_head: &PrLookup<'_>,
     now: DateTime<Utc>,
     outcome: &mut SeatReclaimOutcome,
 ) {
-    'pass: for recorded in volume_clones(root) {
+    'pass: for recorded in clones {
         let clone = CloneUnderInspection {
             root,
             path: &recorded.path,
             repository: &recorded.repository,
         };
-        let entries = match repository::worktree_entries(clone.path) {
-            Ok(entries) => entries,
-            Err(error) => {
-                outcome.inspection_error = Some(error.to_string());
-                break 'pass;
-            }
-        };
-        for entry in entries {
-            if let Err(error) = inspect_entry(&clone, &entry, args, pr_at_head, now, outcome) {
+        for entry in &recorded.worktrees {
+            if let Err(error) = inspect_entry(&clone, entry, args, pr_at_head, now, outcome) {
                 outcome.inspection_error = Some(error.to_string());
                 break 'pass;
             }
@@ -1003,6 +1066,7 @@ fn inspect_entry(
 /// clone removal, and with both off this half of the pass does nothing.
 fn evict_idle_trees(
     root: &Path,
+    clones: &[VolumeClone],
     args: &SeatReclaimArgs,
     now: DateTime<Utc>,
     outcome: &mut SeatReclaimOutcome,
@@ -1032,7 +1096,7 @@ fn evict_idle_trees(
             outcome.bytes += swept;
         }
     }
-    for clone in volume_clones(root) {
+    for clone in clones {
         if clone.is_primary {
             continue;
         }
@@ -1545,7 +1609,7 @@ impl SeatReclaimReport {
             || self.bytes() > 0
     }
 
-    /// Bytes freed across every seat that ran.
+    /// Bytes freed on the seat volumes, excluding the containers' tmpfs mounts.
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.seats
@@ -1787,7 +1851,7 @@ pub(super) fn report_seat(
         log::info!(
             "private_workspace seat_reclaim: seat {account} removed {} worktree(s), {} \
              scratch entries, {} tree(s), {} clone(s), {} build tree(s), {} pytest tree(s); \
-             uv cache prune freed {} ({} in all) — preserved worktrees={preserved:?} \
+             uv cache prune freed {} ({} on volume, {} on tmpfs) — preserved worktrees={preserved:?} \
              trees={trees_preserved:?} clones={clones_preserved:?}",
             outcome.worktrees_removed,
             outcome.scratch_removed,
@@ -1797,6 +1861,7 @@ pub(super) fn report_seat(
             outcome.pytest_removed,
             crate::fs_util::human_size(outcome.uv_cache_bytes),
             crate::fs_util::human_size(outcome.bytes),
+            crate::fs_util::human_size(outcome.tmp_pytest_bytes),
         );
     } else {
         log::debug!(
@@ -2658,7 +2723,11 @@ mod tests {
             volume.root.join("builder-6940.x"),
             cache.join("tool-cache"),
         ] {
-            set_mtime(&path, now - Duration::hours(48));
+            if path.is_dir() {
+                age_tree(&path, now - Duration::hours(48));
+            } else {
+                set_mtime(&path, now - Duration::hours(48));
+            }
         }
         // Clock skew: an mtime in the future.
         set_mtime(&cache.join("skewed-8888.tar"), now + Duration::hours(2));
@@ -2736,7 +2805,7 @@ mod tests {
         let uv = cache.join("uv");
         std::fs::create_dir(&uv).unwrap();
         let now = Utc::now();
-        set_mtime(&leftover, now - Duration::hours(48));
+        age_tree(&leftover, now - Duration::hours(48));
 
         let outcome =
             pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
@@ -2818,6 +2887,10 @@ mod tests {
         let pr = detached_pr(&volume, "pr-9");
         std::fs::write(pr.join("notes.md"), "hand written").unwrap();
         cargo_tree(&pr.join("target"));
+        // Alongside .cargo-lock, Cargo 1.99 writes two more profile locks.
+        for lock in [".cargo-build-lock", ".cargo-artifact-lock"] {
+            build_file(&pr.join("target/debug").join(lock), b"");
+        }
         let now = Utc::now();
         age_tree(&pr.join("target"), now - Duration::hours(48));
 
@@ -2865,19 +2938,33 @@ mod tests {
         cargo_tree(&tracked);
         raw_git(&pr, &["add", "target-tracked/CACHEDIR.TAG"]);
         raw_git(&pr, &["commit", "-m", "track the tag"]);
+        // A nested repository can also sit below Cargo's opaque doc/ tree.
+        // Its index owns these files even though the outer index is empty.
+        let embedded = pr.join("target-with-repo");
+        cargo_tree(&embedded);
+        let docs = embedded.join("doc/x");
+        raw_git(&docs, &["init", "-q", "-b", "main"]);
+        raw_git(&docs, &["add", "index.html"]);
         let fresh = pr.join("target-fresh");
         cargo_tree(&fresh);
         let elsewhere = volume._temp.path().join("elsewhere-target");
         cargo_tree(&elsewhere);
         std::os::unix::fs::symlink(&elsewhere, pr.join("target-link")).unwrap();
-        for dir in [&fake, &mixed, &tracked] {
+        for dir in [&fake, &mixed, &tracked, &embedded] {
             age_tree(dir, now - Duration::hours(48));
         }
 
         let outcome =
             pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
 
-        for dir in [&fake, &mixed, &tracked, &fresh, &pr.join("target-link")] {
+        for dir in [
+            &fake,
+            &mixed,
+            &tracked,
+            &embedded,
+            &fresh,
+            &pr.join("target-link"),
+        ] {
             assert!(dir.exists(), "{} must stay", dir.display());
         }
         assert!(elsewhere.join("CACHEDIR.TAG").is_file(), "a link's target is never touched");
@@ -2885,10 +2972,43 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
-        assert_eq!(outcome.build_trees_scanned, 3, "mixed, tracked and fresh; the fake is no root");
+        assert!(docs.join("index.html").is_file());
+        assert_eq!(outcome.build_trees_scanned, 4, "the fake target has no valid marker");
         assert_eq!(outcome.build_trees_removed, 0);
         assert!(outcome.removed.is_empty(), "{:?}", outcome.removed);
         assert_eq!(outcome.bytes, 0);
+    }
+
+    #[test]
+    fn build_reclaim_preserves_files_tracked_by_a_submodule() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let pr = detached_pr(&volume, "pr-10");
+        let vendor = pr.join("vendor");
+        raw_git(
+            &pr,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                volume.remote.to_str().unwrap(),
+                "vendor",
+            ],
+        );
+        let target = vendor.join("target");
+        cargo_tree(&target);
+        raw_git(&vendor, &["add", "target/doc/x/index.html"]);
+        raw_git(&vendor, &["commit", "-m", "track documentation fixture"]);
+        let html = target.join("doc/x/index.html");
+        std::fs::write(&html, "unpublished edit").unwrap();
+        let now = Utc::now();
+        age_tree(&target, now - Duration::hours(48));
+
+        let outcome =
+            pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+        assert_eq!(outcome.build_trees_removed, 0);
+        assert_eq!(std::fs::read_to_string(html).unwrap(), "unpublished edit");
     }
 
     /// A worktree the pass removes whole does not count its build tree
@@ -2992,51 +3112,110 @@ mod tests {
         let idle = work.join("builder-17174.1a2b3c4d");
         std::fs::create_dir_all(idle.join("tmp.a1B2c3Dd")).unwrap();
         std::fs::write(idle.join("tmp.a1B2c3Dd/blob"), "2 GB").unwrap();
-        std::fs::write(work.join("judge-9661.log"), "log").unwrap();
-        std::fs::create_dir_all(work.join("curator-repro-tmp")).unwrap();
-        let fresh = work.join("judge-1.deadbeef");
-        std::fs::create_dir(&fresh).unwrap();
-        let now = Utc::now();
-        for path in [
-            &idle,
-            &work.join("judge-9661.log"),
-            &work.join("curator-repro-tmp"),
-        ] {
-            set_mtime(path, now - Duration::hours(48));
+        let ordinary_file = work.join("release-2026-notes.md");
+        std::fs::write(&ordinary_file, "release notes").unwrap();
+        let lookalikes = [
+            "curator-repro-tmp",
+            "release-2026-notes",
+            "builder-9",
+            "judge-9.",
+        ];
+        for name in lookalikes {
+            std::fs::create_dir(work.join(name)).unwrap();
         }
+        let active = work.join("judge-1.deadbeef");
+        let result = active.join("pytest-of-loom/pytest-0/result");
+        build_file(&result, b"initial");
+        let now = Utc::now();
+        let old = now - Duration::hours(48);
+        for dir in [&idle, &active, &unrecorded] {
+            age_tree(dir, old);
+        }
+        for name in lookalikes {
+            set_mtime(&work.join(name), old);
+        }
+        set_mtime(&ordinary_file, old);
+        std::fs::write(&result, "rewritten").unwrap();
+        set_mtime(&result, now - Duration::minutes(5));
 
         let outcome =
             pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
 
-        for gone in [
-            &idle,
-            &work.join("judge-9661.log"),
-            &work.join("curator-repro-tmp"),
-        ] {
-            assert!(!gone.exists(), "{} must be reclaimed", gone.display());
+        assert!(!idle.exists());
+        assert!(ordinary_file.is_file());
+        assert!(result.is_file(), "fresh descendant protects an old step directory");
+        for name in lookalikes {
+            assert!(work.join(name).is_dir(), "{name}");
         }
-        assert!(fresh.exists(), "a directory younger than the floor is kept");
         assert!(clone.join(".git").is_dir() && clone.join("fixture").is_file());
         assert!(unrecorded.join(".git").is_dir(), "an unrecorded repository is not scratch");
         for path in &kept {
             assert!(path.exists(), "{} must stay", path.display());
         }
-        assert_eq!(outcome.scratch_removed, 3);
-        let paths: BTreeSet<String> = outcome
-            .removed
-            .iter()
-            .map(|item| item.path.clone())
-            .collect();
-        assert_eq!(
-            paths,
-            BTreeSet::from([
-                "work/builder-17174.1a2b3c4d".to_owned(),
-                "work/curator-repro-tmp".to_owned(),
-                "work/judge-9661.log".to_owned(),
-            ])
-        );
-        assert!(outcome.removed.iter().all(|item| item.kind == "scratch"));
+        assert_eq!(outcome.scratch_removed, 1);
+        assert_eq!(outcome.removed.len(), 1);
+        assert_eq!(outcome.removed[0].kind, "scratch");
+        assert_eq!(outcome.removed[0].path, "work/builder-17174.1a2b3c4d");
         assert_eq!(outcome.bytes, outcome.scratch_bytes);
+    }
+
+    #[test]
+    fn scratch_sweeps_preserve_registered_checkouts_regardless_of_location_or_name() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (clone, _, _) = volume.additional_clone("pytest-of-tools-01234567");
+        let now = Utc::now();
+        let old = now - Duration::days(2);
+        let notes = clone.join("notes.md");
+        std::fs::write(&notes, "unpublished").unwrap();
+        // The linked checkouts belong to an additional clone, and each has a
+        // scratch-shaped ancestor. Both sweeps must consult its Git inventory.
+        let mut files = vec![notes];
+        for parent in ["work/judge-9.abc", "cache/pytest-of-tools", "builder-7.tmp"] {
+            let scratch = volume.root.join(parent);
+            let checkout = scratch.join("checkout");
+            raw_git(&clone, &["worktree", "add", "--detach", checkout.to_str().unwrap()]);
+            raw_git(&clone, &["worktree", "lock", checkout.to_str().unwrap()]);
+            let file = checkout.join("pytest-of-inner/notes");
+            build_file(&file, b"unpublished");
+            files.push(file);
+            age_tree(&scratch, old);
+        }
+
+        age_tree(&clone, old);
+        let outcome = pass(
+            &volume.root,
+            &args_with_windows(86_400, 0, 0, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            now,
+        )
+        .unwrap();
+        assert!(outcome.inspection_error.is_none(), "{outcome:?}");
+        assert!(outcome.removed.is_empty(), "{outcome:?}");
+        for file in files {
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "unpublished");
+        }
+    }
+
+    #[test]
+    fn an_incomplete_checkout_inventory_preserves_scratch() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (clone, _, _) = volume.additional_clone("acme-widget-01234567");
+        // The record is intact but Git cannot enumerate its worktrees.
+        std::fs::rename(clone.join(".git"), clone.join("git-backup")).unwrap();
+        let scratch = volume.root.join("work/judge-9.abc/pytest-of-loom");
+        build_file(&scratch.join("notes"), b"keep");
+        let outcome = pass(
+            &volume.root,
+            &args(3600, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            Utc::now() + Duration::days(2),
+        )
+        .unwrap();
+        assert!(outcome.inspection_error.is_some(), "{outcome:?}");
+        assert!(outcome.removed.is_empty());
+        assert!(scratch.join("notes").is_file());
     }
 
     /// #17445: an idle `pytest-of-<user>` tree goes whole wherever it sits
@@ -3052,7 +3231,7 @@ mod tests {
         let cache = volume.root.join("cache");
         let in_scratch = cache.join("builder-17174.1a2b3c4d/pytest-of-loom");
         let deep = cache.join("judge-9661.deadbeef/tmp.a1B2c3/pytest-of-loom");
-        let in_tmp = tmp.path().join("pytest-of-loom");
+        let in_tmp = tmp.path().canonicalize().unwrap().join("pytest-of-loom");
         let fresh = cache.join("curator-2.abcdef01/pytest-of-loom");
         let (clone, _record, _remote) = volume.additional_clone("acme-widget-01234567");
         let in_clone = clone.join("scratch/pytest-of-loom");
@@ -3107,7 +3286,16 @@ mod tests {
         assert_eq!(outcome.pytest_scanned, 4, "the clone's tree is never found");
         assert_eq!(outcome.pytest_removed, 3);
         assert!(outcome.pytest_bytes > 0);
+        assert!(outcome.tmp_pytest_bytes > 0);
         assert_eq!(outcome.bytes, outcome.pytest_bytes);
+        assert_eq!(
+            outcome.bytes + outcome.tmp_pytest_bytes,
+            outcome
+                .removed
+                .iter()
+                .filter_map(|item| item.bytes)
+                .sum::<u64>()
+        );
         assert_eq!(outcome.scratch_removed, 0);
         assert!(outcome.removed.iter().all(|item| item.kind == "pytest"));
         let paths: BTreeSet<String> = outcome
@@ -3123,6 +3311,89 @@ mod tests {
                 in_tmp.display().to_string(),
             ])
         );
+    }
+
+    #[test]
+    fn tmp_pytest_cleanup_alone_does_not_relieve_seat_disk_pressure() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let pytest = tmp.path().join("pytest-of-loom");
+        build_file(&pytest.join("pytest-0/result"), &[1; 4096]);
+        let now = Utc::now();
+        age_tree(&pytest, now - Duration::days(2));
+        let outcome = reclaim(
+            &volume.root,
+            tmp.path(),
+            Path::new("__no_uv__"),
+            &args(86_400, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            now,
+        )
+        .unwrap();
+        assert!(!pytest.exists());
+        assert_eq!(outcome.pytest_removed, 1);
+        assert_eq!(outcome.removed[0].bytes, Some(4096));
+        assert_eq!(outcome.tmp_pytest_bytes, 4096);
+        assert_eq!(outcome.pytest_bytes, 0);
+        assert_eq!(outcome.bytes, 0);
+        let report = walk(vec![SeatWalkResult {
+            account: "fixture".into(),
+            result: Ok(outcome),
+            elapsed: std::time::Duration::ZERO,
+            image: None,
+        }]);
+        assert!(!report.reclaimed_anything());
+    }
+
+    #[test]
+    fn symlinked_scan_roots_are_never_cleaned_through() {
+        let _fork = super::super::tests::fork_guard();
+        use std::os::unix::fs::symlink;
+
+        for name in ["work", "cache", "tmp"] {
+            let volume = Volume::new();
+            let outside = tempfile::tempdir().unwrap();
+            let tmp = volume._temp.path().join("tmp");
+            let link = if name == "tmp" {
+                tmp.clone()
+            } else {
+                volume.root.join(name)
+            };
+            if link.exists() {
+                std::fs::rename(&link, volume._temp.path().join("original-root")).unwrap();
+            }
+            symlink(outside.path(), &link).unwrap();
+            for item in [
+                "judge-9.abc/note",
+                "pytest-of-loom/note",
+                "uv/wheels-v1/note",
+            ] {
+                build_file(&outside.path().join(item), b"keep");
+            }
+            let now = Utc::now();
+            age_tree(outside.path(), now - Duration::days(2));
+            let called = volume._temp.path().join("uv-called");
+            let uv = script(volume._temp.path(), "uv", &format!("touch '{}'", called.display()));
+            let outcome = reclaim(
+                &volume.root,
+                &tmp,
+                &uv,
+                &args(86_400, 3600),
+                &|_, _, _, _| PrAtHead::NoPr,
+                now,
+            )
+            .unwrap();
+            assert!(outcome.removed.is_empty(), "{name}: {outcome:?}");
+            assert!(!called.exists(), "{name}: uv ran");
+            for item in [
+                "judge-9.abc/note",
+                "pytest-of-loom/note",
+                "uv/wheels-v1/note",
+            ] {
+                assert!(outside.path().join(item).is_file(), "{name}/{item}");
+            }
+        }
     }
 
     /// #17445: the uv cache is pruned only when both `cache/uv` and the
@@ -3350,7 +3621,7 @@ mod tests {
             std::fs::write(cache.join(name), b"same").unwrap();
         }
         let mut outcome = SeatReclaimOutcome::default();
-        reclaim_scratch(volume.path(), 86_400, Utc::now() + Duration::days(2), &mut outcome);
+        reclaim_scratch(volume.path(), &[], 86_400, Utc::now() + Duration::days(2), &mut outcome);
         assert_eq!(outcome.scratch_removed, names.len());
         let (logs, captured) = crate::observability::ops::capture::capture(|| {
             crate::test_log_capture::capture_logs(|| {
@@ -3407,24 +3678,12 @@ mod tests {
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(cache.join("sta-6421"), "4 GB").unwrap();
         set_mtime(&cache.join("sta-6421"), Utc::now() - Duration::hours(48));
-        // A recorded clone that is not a git repository: the worktree half's
-        // Git inspection fails on it.
-        let work = volume.root.join("work");
-        std::fs::create_dir_all(work.join(".identity")).unwrap();
-        std::fs::create_dir_all(work.join("broken-clone")).unwrap();
-        std::fs::write(
-            work.join(".identity").join("broken-clone.json"),
-            serde_json::json!({
-                "protocol": super::super::PROTOCOL,
-                "account": "fixture",
-                "repository": volume.remote.to_string_lossy(),
-                "container_id": "test-container",
-                "revision": "0".repeat(40),
-            })
-            .to_string(),
-        )
-        .unwrap();
-
+        // Git can enumerate this checkout before either scratch sweep, but
+        // its status inspection fails later in the worktree phase.
+        let broken = volume.worktree("broken-index", true);
+        let index =
+            raw_git(&broken, &["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+        std::fs::write(index, b"invalid index").unwrap();
         let outcome =
             pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, Utc::now())
                 .unwrap();
