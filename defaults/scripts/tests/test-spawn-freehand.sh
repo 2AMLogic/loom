@@ -230,6 +230,9 @@ _slim_budget_exp="$(LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" LOOM_STEP_TIMEO
 assert_contains "slim-tools prompt injects truthful time-budget header" "$_slim_budget_exp" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
 assert_contains "slim-tools prompt retains stock role prompt body" "$_slim_budget_exp" "# Pull Request Reviewer (Judge)"
 _stock_budget_exp="$(LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" LOOM_STEP_TIMEOUT_SECS="1800" LOOM_STEP_DEADLINE_UTC="2026-12-09T18:30:00Z" loom_expand_role_prompt "/loom:judge 99" "$REPO_ROOT" "stock")"
+_protected_review_outcomes='Exit `10` → claim as in step 2, exit `0` → `noop` / `already_judged`, exit `1` or `2` → `failed` / `probe_failed`'
+assert_contains "stock Judge maps the protected probe's exit codes" "$_stock_budget_exp" "$_protected_review_outcomes"
+assert_contains "slim-tools Judge maps the protected probe's exit codes" "$_slim_budget_exp" "$_protected_review_outcomes"
 if [[ "$_stock_budget_exp" != *"Time budget:"* ]]; then
     PASS=$((PASS + 1))
     echo "  PASS: stock prompt omits time-budget header"

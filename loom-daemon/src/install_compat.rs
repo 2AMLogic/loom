@@ -118,8 +118,9 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// The targeted Judge prompts (`defaults/roles/minimal/judge.md`,
 /// `defaults/.claude/commands/loom/judge.md`, `judge-claim.md`) gate
 /// protected-merge second-review claims with
-/// `forge verdict-proof --protected-second-review --for-runtime` (#16709).
-/// Its provisional floor is 0.20.139 (`VERSION` + 1, #14985).
+/// `forge verdict-proof <PR> --protected-second-review` (#16709).
+/// Direction B checks that the floor daemon parses the option. Its
+/// provisional floor is 0.20.139 (`VERSION` + 1, #14985).
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with

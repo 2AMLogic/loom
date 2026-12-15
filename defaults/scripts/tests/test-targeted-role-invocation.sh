@@ -114,7 +114,10 @@ check_judge() {
     expect "$where judge: the Gitea read names the inherited credential" "$J" "$GITEA_CRED"
     expect "$where judge: fallback PRs stay review-only" "$J" "\"Fallback Queue\" rules (guard, review only, never claim or label)"
     expect "$where judge: a priority label alone is unlabelled" "$J" "Neither those nor a verdict label (e.g. only \`loom:important\`)"
-    expect "$where judge: a judged PR is a no-op"      "$J" "A verdict label without \`loom:review-requested\` → no-op"
+    expect "$where judge: changes requested without a new review request is a no-op" "$J" '`loom:changes-requested` → `noop` / `already_judged`'
+    expect "$where judge: exit 10 admits the protected review" "$J" 'Exit `10` → claim'
+    expect "$where judge: exit 0 declines the protected review" "$J" 'exit `0` → `noop` / `already_judged`'
+    expect "$where judge: unreadable or unsupported protected probe fails" "$J" 'exit `1` or `2` → `failed` / `probe_failed`'
     expect "$where judge: outcome line"                "$J" "LOOM_STEP_OUTCOME role=judge"
     before "$where judge: probe precedes the claim"    "$J" "$PROBE" "claim exactly as Primary Queue step 2"
 }
