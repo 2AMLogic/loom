@@ -338,8 +338,9 @@ impl Consumed {
     /// The Doctor queue and the classifier must agree while the cap write
     /// is pending, including a pass which produced no head.
     pub(crate) fn stops_doctor_at(&self, current: Option<&str>) -> bool {
-        self.result.is_none()
-            || current.is_none()
+        // A receipt with no result head only binds the granted head: a later
+        // head is new work the spent grant must not suppress.
+        current.is_none()
             || self.blocked_at_current(current)
             || current.is_some_and(|head| crate::verdict_gate::same_sha(&self.head, head))
     }
