@@ -341,16 +341,19 @@ the operator inbox with `loom:operator`.
   and nowhere else: it narrows the pass, it never widens a gate. Fixing
   something outside it waits for the ordinary flow.
 - **Eligibility.** The PR must have `loom:changes-requested` and `loom:blocked`
-  at a trusted cap. A sweep park with `by=sweep` and reason `doctor cycle exhausted`
-  or `doctor cap` qualifies with or without a Champion hold. Independent parks,
-  frozen labels and linked-issue holds keep their authority.
+  at a trusted cap on a GitHub repository with exclusive PR leases. A sweep
+  park with `by=sweep` and reason `doctor cycle exhausted` or `doctor cap`
+  qualifies with or without a Champion hold. Independent parks, frozen labels
+  and linked-issue holds keep their authority.
 - **Consumption.** With the Doctor lease held, the dispatcher checks the current
   grant ID, operator, scope, head, PR and linked-issue holds. Removing inbox
   routing requires a live label application attributable to the recovery record.
   The dispatcher posts a receipt naming the grant comment and its original head
-  before launching Doctor. If launch is refused before a child exists, it restores
-  the routing and cancels that receipt under the lease. Once the child starts,
-  the receipt spends the grant across ticks, hosts and restarts.
+  before spawning the wrapper and holds that reservation through preflight.
+  A confirmed launch refusal records cancellation under the lease. If routing
+  restoration fails, the next gather completes it before retrying the grant.
+  Once the CLI starts, the receipt spends the grant across ticks, hosts and
+  restarts. An unverified launch keeps its reservation.
 - **After the pass.** Doctor supplies its grant ID to `forge doctor-handback`.
   The command records the verified head as `result=<sha>` on the dispatch's
   receipt before routing it for review. Repeating handback at that head is
@@ -371,7 +374,8 @@ the operator inbox with `loom:operator`.
   (`Parked: the granted Doctor cycle ended in a blocking review`). The
   operator routing the consumption took off goes back on, once (the record
   then reads `routing=restored`, so a human's later removal is never
-  undone). Another pass needs a fresh grant.
+  undone). A trusted `doctor-no-fix` completion at the granted head also
+  restores the inbox once. Another pass needs a fresh grant.
 
 Each lifecycle transition is one span (`telemetry-schema.md`:
 `doctor_grant.issued`, `doctor_grant.consumed`, `doctor_grant.expired`).

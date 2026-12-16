@@ -5159,10 +5159,7 @@ fn a_cycle_grant_is_read_with_the_hold_markers_and_never_off_a_stale_thread() {
     let slug = "example/cycle-grant-listing";
     let policy = crate::comment_trust::TrustPolicy::default();
     let trust = policy.digest();
-    // A Gitea repo: its row revision does not cover comment edits, so every
-    // tick re-derives the markers from the thread, and a failed refresh
-    // falls back to the last read's.
-    let repo = ForgeRepo::gitea(Path::new("."), slug);
+    let repo = ForgeRepo::github(Path::new("."), slug);
     let mut row = row(17447, &["loom:changes-requested", "loom:blocked"], "", true);
     row.updated_at = Some("2026-12-15T12:00:00Z".into());
     row.comments = Some(3);
@@ -5221,10 +5218,32 @@ fn a_cycle_grant_is_read_with_the_hold_markers_and_never_off_a_stale_thread() {
     let it = verdict(None);
     assert_eq!(it.verdict, Verdict::Pass(PassReason::Blocked), "no vouched head: fail closed");
 
-    // The thread cannot be re-read: the last markers stand in for the
-    // hold only, never for a grant.
+    // The same trusted thread on Gitea still shows the cap, but grants
+    // require the exclusive lease supplied by GitHub.
+    let gitea = ForgeRepo::gitea(Path::new("."), slug);
+    let (on_gitea, _) =
+        pull_markers(&gitea, rows, &HashMap::new(), 0, &trust, &policy, |_r, _budget| {
+            let records = serde_json::from_str(&thread).unwrap();
+            Some(TrustedComments::filtered(&policy, records))
+        });
+    let on_gitea = &on_gitea[&17447];
+    assert!(on_gitea.champion_hold && on_gitea.doctor_cycle_capped);
+    assert!(on_gitea.cycle_grant.is_none() && on_gitea.grant_cycle.is_none());
+    let pull = pull_from_row(&row, on_gitea.clone());
+    let classified = step_item::classify(&build_inputs(
+        rows,
+        vec![pull],
+        &IssueFacts::default(),
+        RepoInput::default(),
+        HostInput::default(),
+    ));
+    assert_eq!(classified[0].verdict, Verdict::Pass(PassReason::Blocked));
+
+    // The thread cannot be re-read after the row changes: the last markers
+    // stand in for the hold only, never for a grant.
+    row.updated_at = Some("2026-12-15T12:01:00Z".into());
     let (markers, _) =
-        pull_markers(&repo, rows, &HashMap::new(), 0, &trust, &policy, |_r, _budget| None);
+        pull_markers(&repo, &[row], &HashMap::new(), 0, &trust, &policy, |_r, _budget| None);
     let stale = &markers[&17447];
     assert!(stale.champion_hold && stale.hold_thread_stale && stale.doctor_cycle_capped);
     assert!(stale.cycle_grant.is_none() && stale.grant_cycle.is_none());

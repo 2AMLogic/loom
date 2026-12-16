@@ -36,13 +36,12 @@
 //! - **Expired**: unconsumed, and the PR's head is no longer the granted
 //!   head (a push, or a pass the cap did not need), or a newer grant stands.
 //!   The cap and the hold stay exactly as they were.
-//! - **Consumed**: the dispatcher, holding the Doctor lease, re-reads the
-//!   thread and the live head, posts one record opening with
-//!   [`CONSUMED_PREFIX`] and takes the recovery pass's `loom:operator`
-//!   routing off (`crate::step_dispatch::doctor_grant`). The record is what
-//!   makes the grant single-use across repeated ticks, competing hosts and a
-//!   restart: a later read finds it and reads the grant as spent, whether or
-//!   not the pass produced a new head.
+//! - **Reserved**: the dispatcher, holding the Doctor lease, checks the
+//!   thread and live head, then posts a receipt and removes recovery routing.
+//!   This receipt excludes other launches even if the dispatcher restarts
+//!   during preflight. Confirmed refusal cancels it after restoring routing.
+//! - **Consumed**: once the CLI starts, that same receipt spends the grant,
+//!   whether or not the pass produces a new head.
 //!
 //! [`read`] is the one parser; the classifier's marker read
 //! (`work_finder::step_item::PullMarkers`), the gather's telemetry and close
@@ -74,6 +73,25 @@ pub(crate) fn restored_routing(body: &str) -> bool {
 }
 
 pub(crate) const CANCELLED: &str = "<!-- loom:doctor-cycle-grant cancelled ";
+pub(crate) const CANCEL_PENDING: &str = "cancel=confirmed";
+
+pub(crate) fn cancellation_proof(grant: u64, receipt: u64) -> String {
+    format!("<!-- loom:doctor-grant-launch-refused grant={grant} receipt={receipt} -->")
+}
+
+pub(crate) fn no_fix_head(body: &str) -> Option<&str> {
+    body.lines()
+        .next()?
+        .strip_prefix("<!-- loom:doctor-no-fix head=")?
+        .strip_suffix(" -->")
+        .filter(|head| full_head(head))
+}
+
+fn cancellation_confirmed(body: &str) -> bool {
+    body.lines()
+        .next()
+        .is_some_and(|line| line.split_whitespace().any(|field| field == CANCEL_PENDING))
+}
 
 /// Maximum scope length. An overlong grant cannot authorize a partial scope.
 pub const SCOPE_MAX_CHARS: usize = 4_000;
@@ -115,8 +133,13 @@ pub struct Consumed {
     /// close has not put it back yet (`routing=removed` on the record).
     #[serde(default)]
     pub routing_removed: bool,
-    /// Effective blocking review of the handback head (or the original
-    /// head for a no-push pass), and the newest following cap record.
+    /// A confirmed launch refusal awaiting restoration of the inbox.
+    #[serde(default)]
+    pub cancel_pending: bool,
+    /// A trusted no-fix completion on the original head, after this receipt.
+    #[serde(default)]
+    pub no_fix: bool,
+    /// Effective blocking review after the receipt, and the newest following cap record.
     #[serde(default)]
     pub blocked_at: Option<usize>,
     #[serde(default)]
@@ -188,9 +211,9 @@ pub fn consumed_body(grant: &Grant, routing_removed: bool) -> String {
     let routing = if routing_removed { "removed" } else { "kept" };
     format!(
         "{CONSUMED_PREFIX}head={head} routing={routing} grant={id} -->\n\
-         **Doctor cycle grant consumed**\n\n\
-         One Doctor pass at `{short}` is dispatched under {by}'s grant (#17447). The grant is \
-         spent: a further pass needs a fresh one. The Champion hold stays in force, and a \
+         **Doctor cycle grant reserved**\n\n\
+         One Doctor pass at `{short}` is reserved under {by}'s grant (#17447). The receipt \
+         prevents another launch under the same grant. The Champion hold stays in force, and a \
          blocking review of the head this pass produces parks the PR again.\n\n\
          ---\n*Automated by loom-daemon*",
         head = grant.head,
@@ -222,7 +245,7 @@ fn result_head(body: &str) -> Option<&str> {
 /// Pin the first handback. Repeating it is idempotent across process restarts.
 pub(crate) fn handback_body(body: &str, grant: u64, head: &str) -> Option<String> {
     let (_, _, id) = parse_consumed(body)?;
-    if id != grant || !full_head(head) {
+    if id != grant || !full_head(head) || cancellation_confirmed(body) {
         return None;
     }
     match result_head(body) {
@@ -288,6 +311,7 @@ pub fn read(records: &[Value], policy: &crate::comment_trust::TrustPolicy) -> Re
                     result: result.map(str::to_owned),
                     at,
                     routing_removed,
+                    cancel_pending: cancellation_confirmed(body),
                     comment,
                     body: body.to_owned(),
                     ..Consumed::default()
@@ -302,6 +326,18 @@ pub fn read(records: &[Value], policy: &crate::comment_trust::TrustPolicy) -> Re
         let reviewed = cycle.result.as_deref().unwrap_or(&cycle.head);
         let start = cycle.at + 1;
         let after = crate::comment_trust::records::bodies(&records[start..]);
+        let proof = cancellation_proof(cycle.grant, cycle.comment);
+        cycle.cancel_pending |= cycle.result.is_none()
+            && after
+                .iter()
+                .any(|body| body.lines().next() == Some(proof.as_str()));
+        cycle.no_fix = cycle
+            .result
+            .as_deref()
+            .is_none_or(|result| result.eq_ignore_ascii_case(&cycle.head))
+            && after.iter().any(|body| {
+                no_fix_head(body).is_some_and(|head| head.eq_ignore_ascii_case(&cycle.head))
+            });
         cycle.blocked_at = super::review_thrash::per_head(&after)
             .into_iter()
             .find(|h| crate::verdict_gate::same_sha(&h.findings.head, reviewed))
@@ -360,13 +396,23 @@ impl Consumed {
             && current.is_some_and(|current| crate::verdict_gate::same_sha(reviewed, current))
     }
 
+    /// When the original inbox obligation is due, either after review or
+    /// after the same head completed without a fix or failed to launch.
+    pub(crate) fn routing_due_at(&self, current: Option<&str>) -> bool {
+        self.routing_removed
+            && (self.blocked_at_current(current)
+                || ((self.no_fix || self.cancel_pending)
+                    && current.is_some_and(|head| head.eq_ignore_ascii_case(&self.head))))
+    }
+
     /// The cycle's close needs a cap record: the produced head drew a
     /// blocking verdict that no Doctor-cycle-cap record follows. The thrash
     /// bound's own record closes a streak it completes; this is the record
     /// for every other close (the Doctor-cycle cap's record predates it).
     #[must_use]
     pub fn close_due(&self, current: Option<&str>) -> bool {
-        self.review_at(current)
+        !self.cancel_pending
+            && self.review_at(current)
             && self
                 .blocked_at
                 .is_some_and(|b| self.cap_at.is_none_or(|c| c < b))

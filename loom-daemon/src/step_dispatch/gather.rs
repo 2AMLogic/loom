@@ -1213,9 +1213,10 @@ fn pull_markers(
             continue;
         };
         let mut markers =
-            PullMarkers::from_trusted_bounded(&trusted, &repo.slug, row.number, thrash_heads)
-                .with_cycle_grant(&trusted, policy);
-        if !repo.supports_independent_review() {
+            PullMarkers::from_trusted_bounded(&trusted, &repo.slug, row.number, thrash_heads);
+        if repo.supports_pr_leases() {
+            markers = markers.with_cycle_grant(&trusted, policy);
+        } else {
             markers.second_review = None;
         }
         cache().insert(key, ThreadEntry::new(row, trust, markers.clone()));

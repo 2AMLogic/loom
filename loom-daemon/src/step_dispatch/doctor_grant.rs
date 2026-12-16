@@ -6,9 +6,9 @@
 //! # Consumption (the step spawn)
 //!
 //! Under the PR lease, the dispatcher verifies the current grant, head and
-//! holds, then reserves the grant with a durable receipt. A launch refusal
-//! restores routing and cancels the receipt before the lease is released.
-//! A started child spends the grant even if it exits without pushing.
+//! holds, then reserves the grant with a durable receipt before spawning.
+//! A confirmed preflight refusal records cancellation before restoring
+//! routing. An unknown launch stays reserved to preserve single use.
 //!
 //! # The close pass (the gather)
 //!
@@ -251,7 +251,8 @@ pub(crate) struct LivePull {
 #[derive(Debug, PartialEq, Eq)]
 struct Receipt {
     comment: u64,
-    routed: bool,
+    body: String,
+    restore_routing: bool,
 }
 
 /// Champion labels before posting its recommendation. When a previous cycle
@@ -375,7 +376,7 @@ fn consume_with(
         .markers
         .grant_cycle
         .as_ref()
-        .filter(|c| c.routing_removed && c.blocked_at_current(Some(&head)));
+        .filter(|c| c.routing_due_at(Some(&head)));
     let restore_routing = if let Some(cycle) = pending_routing.filter(|_| !routed) {
         !forge
             .routed_since(pr, cycle.comment)
@@ -392,7 +393,11 @@ fn consume_with(
     let comment = forge
         .comment(pr, &body)
         .map_err(|e| StepRefusal::new(REASON_UNVERIFIED, format!("PR #{pr} grant receipt: {e}")))?;
-    let receipt = Receipt { comment, routed };
+    let receipt = Receipt {
+        comment,
+        body,
+        restore_routing,
+    };
     if routed {
         if let Err(e) = forge.remove_label(pr, OPERATOR) {
             cancel(forge, pr, grant, &receipt)?;
@@ -402,8 +407,8 @@ fn consume_with(
     Ok(receipt)
 }
 
-/// Only a confirmed failure before the child exists may reopen the grant.
-/// Restore its former routing before making the durable receipt retryable.
+/// Publish confirmed cancellation before restoring routing. If either
+/// routing write fails, a later gather can finish it from the receipt.
 fn cancel(
     forge: &mut impl ConsumeForge,
     pr: u32,
@@ -416,14 +421,42 @@ fn cancel(
             format!("PR #{pr} could not restore grant {}: {e}", grant.id),
         )
     };
-    if receipt.routed {
-        forge.add_label(pr, OPERATOR).map_err(failed)?;
+    let body = if receipt.restore_routing {
+        receipt
+            .body
+            .replacen(" -->", &format!(" {} -->", doctor_grant::CANCEL_PENDING), 1)
+    } else {
+        cancelled_body(grant.id, false)
+    };
+    if let Err(patch_error) = forge.patch(receipt.comment, &body) {
+        let proof = doctor_grant::cancellation_proof(grant.id, receipt.comment);
+        return forge.comment(pr, &proof).map(|_| ()).map_err(|post_error| {
+            failed(format!("{patch_error}; recording the launch refusal also failed: {post_error}"))
+        });
     }
-    let routing = if receipt.routed { "restored" } else { "kept" };
+    if !receipt.restore_routing {
+        return Ok(());
+    }
+    let live = forge.live_pull(pr);
+    if let Some(live) = live.filter(|live| {
+        grant.is_at(Some(&live.head)) && crate::work_finder::is_blocked_hold(&live.labels)
+    }) {
+        if !has(&live.labels, OPERATOR)
+            && !forge.routed_since(pr, receipt.comment).map_err(failed)?
+        {
+            forge.add_label(pr, OPERATOR).map_err(failed)?;
+        }
+        forge
+            .patch(receipt.comment, &cancelled_body(grant.id, true))
+            .map_err(failed)?;
+    }
+    Ok(())
+}
+
+fn cancelled_body(id: u64, restored: bool) -> String {
+    let routing = if restored { "restored" } else { "kept" };
     let prefix = doctor_grant::CANCELLED;
-    let id = grant.id;
-    let body = format!("{prefix}grant={id} routing={routing} -->\nDoctor did not launch. The grant is available for retry.");
-    forge.patch(receipt.comment, &body).map_err(failed)
+    format!("{prefix}grant={id} routing={routing} -->\nDoctor did not launch. The grant is available for retry.")
 }
 
 /// The production forge for a consumption: `gh` through the vetted write
@@ -515,32 +548,99 @@ impl ConsumeForge for GhConsume<'_> {
     }
 }
 
-/// Launch under the Doctor lease, emitting consumption only after a child starts.
+/// A reservation stays exclusive through the wrapper's preflight. The
+/// receipt also keeps a launch with no conclusive evidence from being retried.
+#[derive(Debug)]
+pub(crate) struct Reservation {
+    gh: Gh,
+    slug: String,
+    pr: u32,
+    grant: Grant,
+    receipt: Receipt,
+    sweep: String,
+}
+
+impl Reservation {
+    pub(crate) fn started(&self) {
+        note_consumed(&self.slug, self.pr, &self.grant);
+    }
+
+    pub(crate) fn cancel(&self) -> Result<(), StepRefusal> {
+        let root = &self.gh.root;
+        let policy = TrustPolicy::for_root(root);
+        if !crate::cli::pr_lease::doctor_dispatch_owns(&self.gh, &policy, self.pr, &self.sweep) {
+            return Err(StepRefusal::new(
+                REASON_UNVERIFIED,
+                "the Doctor grant lease is no longer verified",
+            ));
+        }
+        let mut forge = GhConsume {
+            gh: self.gh.clone(),
+            root,
+            slug: &self.slug,
+        };
+        cancel(&mut forge, self.pr, &self.grant, &self.receipt)
+    }
+}
+
 pub(crate) fn launch<T>(
     target: Option<&(PathBuf, PathBuf, String)>,
     pr: u32,
     grant: &Grant,
     sweep: &str,
     spawn: impl FnOnce() -> Result<T, StepRefusal>,
-) -> Result<T, StepRefusal> {
+) -> Result<(T, Option<Reservation>), StepRefusal> {
     let Some((gh_bin, root, slug)) = target else {
         return Err(StepRefusal::new(REASON_UNVERIFIED, format!("PR #{pr} has no listing target")));
     };
+    if !supports_grants(root) {
+        return Err(StepRefusal::new(
+            REASON_UNVERIFIED,
+            "Doctor cycle grants require a GitHub PR lease",
+        ));
+    }
     let gh = Gh {
         bin: gh_bin.clone(),
         root: root.clone(),
         write_repo: write_target(root),
     };
-    let launched = launch_with(
-        &mut GhConsume { gh, root, slug },
+    let policy = TrustPolicy::for_root(root);
+    if !gh
+        .write_repo
+        .as_ref()
+        .is_ok_and(|repo| repo.eq_ignore_ascii_case(slug))
+        || !crate::cli::pr_lease::doctor_dispatch_owns(&gh, &policy, pr, sweep)
+    {
+        return Err(StepRefusal::new(
+            REASON_UNVERIFIED,
+            "the Doctor grant lease is not verified for this repository",
+        ));
+    }
+    let (child, receipt) = launch_with(
+        &mut GhConsume {
+            gh: gh.clone(),
+            root,
+            slug,
+        },
         pr,
         grant,
-        &TrustPolicy::for_root(root),
+        &policy,
         sweep,
         spawn,
     )?;
-    note_consumed(slug, pr, grant);
-    Ok(launched)
+    let reservation = Reservation {
+        gh,
+        slug: slug.clone(),
+        pr,
+        grant: grant.clone(),
+        receipt,
+        sweep: sweep.to_owned(),
+    };
+    Ok((child, Some(reservation)))
+}
+
+fn supports_grants(root: &Path) -> bool {
+    !crate::gitea_read::on_gitea(root)
 }
 
 fn launch_with<T>(
@@ -550,12 +650,15 @@ fn launch_with<T>(
     policy: &TrustPolicy,
     sweep: &str,
     spawn: impl FnOnce() -> Result<T, StepRefusal>,
-) -> Result<T, StepRefusal> {
+) -> Result<(T, Receipt), StepRefusal> {
     let receipt = consume_with(forge, pr, grant, policy, sweep)?;
-    spawn().or_else(|failure| {
-        cancel(forge, pr, grant, &receipt)?;
-        Err(failure)
-    })
+    match spawn() {
+        Ok(child) => Ok((child, receipt)),
+        Err(failure) => {
+            cancel(forge, pr, grant, &receipt)?;
+            Err(failure)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -571,6 +674,7 @@ pub struct Due {
     pub close: bool,
     pub route: bool,
     pub cycle: Consumed,
+    pub head: String,
 }
 
 /// The held PRs among `rows` whose granted cycle the gather must close.
@@ -585,34 +689,57 @@ pub fn due(
     heads: &HashMap<u32, String>,
 ) -> Vec<(u32, Due)> {
     rows.iter()
-        .filter(|r| r.is_pull_request && crate::work_finder::is_blocked_hold(&r.labels))
+        .filter(|r| r.is_pull_request)
         .filter_map(|r| {
-            let m = markers.get(&r.number)?;
-            let cycle = m.grant_cycle.clone()?;
-            let head = heads.get(&r.number)?;
-            let close = m.thrash_record_due.is_none() && cycle.close_due(Some(head));
-            let blocked = cycle.blocked_at_current(Some(head));
-            let route = cycle.routing_removed
-                && blocked
-                && r.labels.iter().any(|l| l == CHANGES)
-                && !has(&r.labels, TREATING);
-            if !(close || route) {
-                return None;
-            }
-            Some((
-                r.number,
-                Due {
-                    close,
-                    route,
-                    cycle,
-                },
-            ))
+            let d = current_due(&r.labels, markers.get(&r.number)?, heads.get(&r.number)?)?;
+            Some((r.number, d))
         })
         .collect()
 }
 
+fn current_due(labels: &[String], markers: &PullMarkers, head: &str) -> Option<Due> {
+    if !doctor_grant::full_head(head)
+        || !crate::work_finder::is_blocked_hold(labels)
+        || has(labels, TREATING)
+        || has(labels, "loom:frozen")
+    {
+        return None;
+    }
+    let cycle = markers.grant_cycle.as_ref()?;
+    let close = markers.thrash_record_due.is_none() && cycle.close_due(Some(head));
+    let route = has(labels, CHANGES)
+        && (cycle.routing_due_at(Some(head))
+            || (cycle.cancel_pending && head.eq_ignore_ascii_case(&cycle.head)));
+    (close || route).then(|| Due {
+        close,
+        route,
+        cycle: cycle.clone(),
+        head: head.to_owned(),
+    })
+}
+
+fn still_due(planned: &Due, mut live: Due) -> Option<Due> {
+    if live.cycle.grant != planned.cycle.grant
+        || live.cycle.comment != planned.cycle.comment
+        || !live.head.eq_ignore_ascii_case(&planned.head)
+    {
+        return None;
+    }
+    live.close &= planned.close;
+    live.route &= planned.route;
+    (live.close || live.route).then_some(live)
+}
+
 /// The forge I/O the close pass needs, so tests run without a network.
 pub trait CloseForge {
+    /// Re-read due work while excluding concurrent Doctor claims.
+    fn with_current(
+        &mut self,
+        pr: u32,
+        planned: &Due,
+        write: impl FnOnce(&mut Self, &Due) -> bool,
+    ) -> bool;
+
     /// Whether the inbox label was applied after this receipt, even if
     /// someone has since cleared it. A failed read defers reconciliation.
     fn routed_since(&mut self, pr: u32, receipt: u64) -> Result<bool, String>;
@@ -632,34 +759,39 @@ pub fn apply<F: CloseForge>(mut forge: Option<&mut F>, due: &[(u32, Due)]) -> Ve
         let Some(f) = forge.as_deref_mut() else {
             continue;
         };
-        let mut closed = !d.close;
-        if d.close {
-            match f.comment(*pr, &close_cap_comment(&d.cycle)) {
-                Ok(()) => closed = true,
-                Err(e) => log::warn!(
-                    "doctor_grant: posting the cap record on PR #{pr} failed: {e}; retrying"
-                ),
-            }
-        }
-        if closed && d.route {
-            if let Err(e) = restore_routing(f, *pr, &d.cycle) {
-                log::warn!("doctor_grant: restoring operator routing on PR #{pr}: {e}; retrying");
-            }
-        }
-        if closed && d.close {
+        if f.with_current(*pr, d, |forge, current| apply_current(forge, *pr, current)) {
             posted.push(*pr);
         }
     }
     posted
 }
 
+fn apply_current(forge: &mut impl CloseForge, pr: u32, due: &Due) -> bool {
+    if due.close {
+        if let Err(e) = forge.comment(pr, &close_cap_comment(&due.cycle)) {
+            log::warn!("doctor_grant: posting the cap record on PR #{pr} failed: {e}; retrying");
+            return false;
+        }
+    }
+    if due.route {
+        if let Err(e) = restore_routing(forge, pr, &due.cycle) {
+            log::warn!("doctor_grant: restoring operator routing on PR #{pr}: {e}; retrying");
+        }
+    }
+    due.close
+}
+
 /// Label and receipt are separate forge writes. On retry the label's
 /// timeline event survives both a lost PATCH and a human clearing the inbox.
 fn restore_routing(forge: &mut impl CloseForge, pr: u32, cycle: &Consumed) -> Result<(), String> {
-    let body = restored_body(&cycle.body).ok_or("malformed grant receipt")?;
-    if !forge.routed_since(pr, cycle.comment)? {
+    if cycle.routing_removed && !forge.routed_since(pr, cycle.comment)? {
         forge.add_label(pr, OPERATOR)?;
     }
+    let body = if cycle.cancel_pending {
+        cancelled_body(cycle.grant, cycle.routing_removed)
+    } else {
+        restored_body(&cycle.body).ok_or("malformed grant receipt")?
+    };
     forge.patch(cycle.comment, &body)
 }
 
@@ -683,6 +815,34 @@ fn routed_since(gh: &Gh, pr: u32, receipt: u64) -> Result<bool, String> {
 
 struct GhClose {
     gh: Gh,
+    slug: String,
+}
+
+impl GhClose {
+    fn current(&self, pr: u32, planned: &Due, policy: &TrustPolicy) -> Option<Due> {
+        let root = &self.gh.root;
+        let doc = crate::cli::forge_verdict_cmd::read_pull(&self.slug, pr.into(), root)?;
+        if doc["state"] != "open" {
+            return None;
+        }
+        let head = doc.pointer("/head/sha")?.as_str()?;
+        let labels = crate::verdict_gate::label_names(&doc)?;
+        let records = crate::comment_trust::records::fetch_trusted_comments(
+            &self.slug,
+            &pr.to_string(),
+            root,
+            false,
+        )?;
+        let records = TrustedComments::filtered(policy, records);
+        let markers = PullMarkers::from_trusted_bounded(
+            &records,
+            &self.slug,
+            pr,
+            crate::hyperparams::review_thrash_heads(root),
+        )
+        .with_cycle_grant(&records, policy);
+        still_due(planned, current_due(&labels, &markers, head)?)
+    }
 }
 
 /// A failed comment POST's bounded reason.
@@ -694,6 +854,21 @@ fn post_failure(e: crate::cli::pr_lease::PostFailure) -> String {
 }
 
 impl CloseForge for GhClose {
+    fn with_current(
+        &mut self,
+        pr: u32,
+        planned: &Due,
+        write: impl FnOnce(&mut Self, &Due) -> bool,
+    ) -> bool {
+        let gh = self.gh.clone();
+        let policy = TrustPolicy::for_root(&gh.root);
+        crate::cli::pr_lease::with_doctor_reconciliation_lease(&gh, pr, &policy, || {
+            self.current(pr, planned, &policy)
+                .is_some_and(|current| write(self, &current))
+        })
+        .unwrap_or(false)
+    }
+
     fn routed_since(&mut self, pr: u32, receipt: u64) -> Result<bool, String> {
         routed_since(&self.gh, pr, receipt)
     }
@@ -757,7 +932,7 @@ pub fn tick(
     heads: &HashMap<u32, String>,
     stale_listing: bool,
 ) -> usize {
-    if stale_listing {
+    if stale_listing || !supports_grants(root) {
         return 0;
     }
     for (pr, m) in markers {
@@ -788,10 +963,21 @@ pub fn tick(
             gh_bin,
             "doctor cycle grant close (#17447)",
         );
-    let posted = if writes {
-        apply(Some(&mut GhClose { gh }), &owed)
+    let posted = if writes
+        && gh
+            .write_repo
+            .as_ref()
+            .is_ok_and(|repo| repo.eq_ignore_ascii_case(slug))
+    {
+        apply(
+            Some(&mut GhClose {
+                gh,
+                slug: slug.to_owned(),
+            }),
+            &owed,
+        )
     } else {
-        apply(None::<&mut GhClose>, &owed)
+        Vec::new()
     };
     {
         let mut ledger = ledger()

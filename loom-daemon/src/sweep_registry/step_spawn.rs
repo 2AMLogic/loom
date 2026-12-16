@@ -107,7 +107,10 @@ use crate::forge_merge_queue::status_route::{self, HOST_BROKER_CONTAINMENT_NOTE}
 use crate::observability::ops::dispatch_step::{self, StepDispatch};
 use crate::pr_planning::CiGateReading;
 use crate::runtime_preference::role_draw::RoleDrawRecord;
-use crate::step_dispatch::glm_escalation::{self, Escalation};
+use crate::step_dispatch::{
+    doctor_grant::Reservation,
+    glm_escalation::{self, Escalation},
+};
 use crate::step_role::StepRole;
 use crate::tokens_pool::private_workspace::{containment::Preparer, JobKind};
 
@@ -209,7 +212,7 @@ impl StepSpawnRequest {
         target: Option<&(PathBuf, PathBuf, String)>,
         lease: Option<&str>,
         launch: impl FnOnce() -> std::result::Result<T, StepRefusal>,
-    ) -> std::result::Result<T, StepRefusal> {
+    ) -> std::result::Result<(T, Option<Reservation>), StepRefusal> {
         match (&self.cycle_grant, lease) {
             (Some(grant), Some(sweep)) if self.role == StepRole::Doctor => {
                 crate::step_dispatch::doctor_grant::launch(target, self.item, grant, sweep, launch)
@@ -218,7 +221,7 @@ impl StepSpawnRequest {
                 crate::step_dispatch::doctor_grant::REASON_UNVERIFIED,
                 "a cycle grant requires the Doctor lease",
             )),
-            (None, _) => launch(),
+            (None, _) => launch().map(|launched| (launched, None)),
         }
     }
 
@@ -428,7 +431,94 @@ pub struct PreparedStep {
     /// The captain's grant, when it gave one (#12450).
     assignment: Option<crate::fleet_dispatch::worker::Grant>,
     ci_gate: Option<Box<CiGateReading>>,
+    grant_reservation: Option<Reservation>,
+    grant_refusal: Option<&'static str>,
     _mid_spawn: roll_gate::MidSpawn,
+}
+
+impl PreparedStep {
+    fn poll(&mut self) -> (String, String, Option<&'static str>) {
+        let observed =
+            poll_and_classify_spawned_child(&mut self.child, &self.log_path, &self.header_anchor);
+        if self.grant_reservation.is_some() {
+            let exited = matches!(self.child.try_wait(), Ok(Some(_)));
+            self.grant_refusal = settle_grant_preflight(
+                &mut self.grant_reservation,
+                &self.log_path,
+                &self.header_anchor,
+                exited,
+                false,
+            );
+        }
+        observed
+    }
+}
+
+/// Resolve only evidence from this dispatch. Token selection itself does
+/// not start the CLI. A missing marker or log leaves launch status unknown.
+fn settle_grant_preflight(
+    reservation: &mut Option<Reservation>,
+    log_path: &Path,
+    anchor: &str,
+    exited: bool,
+    launch_rejected: bool,
+) -> Option<&'static str> {
+    let grant = reservation.as_ref()?;
+    let evidence = std::fs::read_to_string(log_path)
+        .ok()
+        .and_then(|log| {
+            // A later line imitating a dispatch header must not hide that
+            // this dispatch already crossed the runtime's start boundary.
+            let dispatch = log
+                .match_indices(crash_signals::DISPATCH_HEADER_MARKER)
+                .find_map(|(index, _)| {
+                    let region = &log[index..];
+                    region
+                        .lines()
+                        .next()?
+                        .split_whitespace()
+                        .any(|part| part == anchor)
+                        .then_some(region)
+                })?;
+            grant_preflight(dispatch, exited, launch_rejected)
+        })
+        .or_else(|| (exited && launch_rejected).then_some(Err("spawn_failed")))?;
+    match evidence {
+        Ok(()) => grant.started(),
+        Err(_) => {
+            if let Err(error) = grant.cancel() {
+                log::warn!("doctor_grant: {error}");
+            }
+        }
+    }
+    *reservation = None;
+    evidence.err()
+}
+
+fn grant_preflight(
+    region: &str,
+    exited: bool,
+    launch_rejected: bool,
+) -> Option<Result<(), &'static str>> {
+    if region.lines().any(|line| {
+        line.starts_with(crash_signals::CLI_START_MARKER)
+            || line == crash_signals::CLAUDE_CLI_START_MARKER
+    }) {
+        return Some(Ok(()));
+    }
+    if exited {
+        if crash_signals::is_no_usable_account_death(region) {
+            return Some(Err("token_selection_failed"));
+        }
+        if launch_rejected
+            || region.lines().any(|line| {
+                matches!(line.trim(), "# MCP_PREFLIGHT_FAILED" | "# AUTH_PREFLIGHT_FAILED")
+            })
+        {
+            return Some(Err("spawn_failed"));
+        }
+    }
+    None
 }
 
 /// #17447: a granted Doctor step's prompt: the role's own, then the grant
@@ -569,11 +659,7 @@ impl SweepRegistry {
     /// A [`StepRefusal`] (downcastable) naming why nothing ran.
     pub fn spawn_step(&mut self, request: &StepSpawnRequest) -> Result<DispatchOutcome> {
         let mut prepared = self.begin_step_spawn(request)?;
-        let (token_name, runtime, death) = poll_and_classify_spawned_child(
-            &mut prepared.child,
-            &prepared.log_path,
-            &prepared.header_anchor,
-        );
+        let (token_name, runtime, death) = prepared.poll();
         self.finish_step_spawn(prepared, token_name, runtime, death)
     }
 
@@ -688,10 +774,11 @@ impl SweepRegistry {
             claim.as_ref().map(|_| sweep_id.as_str()),
             || self.spawn_prepared_step(request, &sweep_id, launch, false),
         );
-        let mut prepared = spawned.map_err(|refusal| {
+        let (mut prepared, reservation) = spawned.map_err(|refusal| {
             self.unwind_step_claim(item, role, &sweep_id, true);
             gated(refusal)
         })?;
+        prepared.grant_reservation = reservation;
         prepared.claim = claim;
         prepared.ci_gate = ci_gate;
         Ok(prepared)
@@ -803,6 +890,8 @@ impl SweepRegistry {
                 claim: None,
                 assignment: None,
                 ci_gate: None,
+                grant_reservation: None,
+                grant_refusal: None,
                 _mid_spawn: self.roll_gate.enter(),
             }),
             Err(e) => Err(StepRefusal::new("spawn_failed", format!("{e:#}"))),
@@ -993,17 +1082,32 @@ impl SweepRegistry {
             claim,
             assignment,
             ci_gate,
+            grant_reservation,
+            grant_refusal,
             ..
         } = prepared;
         let (item, role) = (request.item, request.role);
-        if immediate_preflight_death == Some("preflight-token-selection-failed") {
-            self.unwind_step_claim(item, role, &sweep_id, true);
-            self.record_role_tick_pool_exhausted(role.role_name());
+        let refusal_reason = if request.cycle_grant.is_some() {
+            grant_refusal
+        } else {
+            (immediate_preflight_death == Some("preflight-token-selection-failed"))
+                .then_some("token_selection_failed")
+        };
+        if let Some(reason) = refusal_reason {
+            if request.cycle_grant.is_some() {
+                self.reap_step_leases(&sweep_id, crate::pr_lease_reap::REASON_LAUNCH_REJECTED);
+                self.unwind_step_claim(item, role, &sweep_id, false);
+            } else {
+                self.unwind_step_claim(item, role, &sweep_id, true);
+            }
+            if reason == "token_selection_failed" {
+                self.record_role_tick_pool_exhausted(role.role_name());
+            }
             let refusal = give_back(
                 assignment.as_ref(),
                 StepRefusal::new(
-                    "token_selection_failed",
-                    format!("no account could be selected; see {}", log_path.display()),
+                    reason,
+                    format!("step preflight refused the launch; see {}", log_path.display()),
                 ),
             );
             self.record_step_dispatch(
@@ -1018,6 +1122,10 @@ impl SweepRegistry {
                 launch.escalation.as_ref(),
             );
             return Err(refusal.into());
+        }
+        if let Some(reservation) = grant_reservation {
+            self.pending_doctor_grants
+                .insert(sweep_id.clone(), reservation);
         }
         let pid = child.id();
         crate::runtime_preference::handoff::attach(launch.admission.backstop.take(), pid);

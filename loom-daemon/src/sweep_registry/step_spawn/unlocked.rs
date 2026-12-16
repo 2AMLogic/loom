@@ -66,7 +66,7 @@ pub struct StepSpawnTimings {
     /// Phase 5 but the Builder's claim: the roll gate, the stagger, the
     /// spawn.
     pub launch: Duration,
-    /// Phases 6 and 7: the account-selection poll and the record.
+    /// Phases 6 and 7: the preflight poll, grant settlement and the record.
     pub account: Duration,
 }
 
@@ -277,23 +277,18 @@ impl SweepRegistry {
             )
         });
         lap(&mut timings.launch);
-        let mut prepared = match spawned {
+        let (mut prepared, reservation) = match spawned {
             Ok(p) => p,
             Err(refusal) => {
                 locked(registry).unwind_step_claim(item, role, &sweep_id, claimed);
                 return Err(refuse(refusal));
             }
         };
+        prepared.grant_reservation = reservation;
         prepared.claim = claim;
         prepared.assignment = grant.get().cloned();
         prepared.ci_gate = ci_gate;
-        let (token_name, runtime, death) = blocking(|| {
-            poll_and_classify_spawned_child(
-                &mut prepared.child,
-                &prepared.log_path,
-                &prepared.header_anchor,
-            )
-        });
+        let (token_name, runtime, death) = blocking(|| prepared.poll());
         let finished = locked(registry).finish_step_spawn(prepared, token_name, runtime, death);
         lap(&mut timings.account);
         finished

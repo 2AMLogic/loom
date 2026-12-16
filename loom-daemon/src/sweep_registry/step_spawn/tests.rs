@@ -4255,3 +4255,19 @@ mod glm_escalation {
         assert!(!reg.step_escalations.contains_key(&sweep_id), "spent at the close");
     }
 }
+
+#[test]
+fn doctor_grant_reservations_only_cancel_on_confirmed_preflight_refusal() {
+    let refused = "spawn-claude: token selection failed";
+    assert_eq!(grant_preflight(refused, false, false), None);
+    assert_eq!(grant_preflight(refused, true, false), Some(Err("token_selection_failed")));
+    assert_eq!(
+        grant_preflight("# MCP_PREFLIGHT_FAILED", true, false),
+        Some(Err("spawn_failed"))
+    );
+    assert_eq!(grant_preflight("wrapper was interrupted", true, false), None);
+    assert_eq!(grant_preflight("account selected", false, false), None);
+    assert_eq!(grant_preflight("worker startup error", true, true), Some(Err("spawn_failed")));
+    let started = format!("{refused}\n# LOOM_CLI_START runtime=claude\n");
+    assert_eq!(grant_preflight(&started, true, false), Some(Ok(())));
+}

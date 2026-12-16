@@ -795,10 +795,7 @@ pub(crate) fn record_doctor_proof(repo: &str, pr: u64, posted: &Value, root: &Pa
     else {
         return;
     };
-    let Some(head) = body.lines().next().and_then(|line| {
-        line.strip_prefix("<!-- loom:doctor-no-fix head=")?
-            .strip_suffix(" -->")
-    }) else {
+    let Some(head) = crate::champion_hold::doctor_grant::no_fix_head(body) else {
         return;
     };
     if journal_path().is_none() || head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit())

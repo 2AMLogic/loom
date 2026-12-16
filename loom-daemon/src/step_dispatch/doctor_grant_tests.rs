@@ -66,6 +66,7 @@ struct FakeForge {
     fail_remove: bool,
     fail_add: bool,
     fail_patch: bool,
+    peer_doctor_lease: bool,
     timeline: Vec<Value>,
     /// `(comment id, body)` of every patch.
     patches: Vec<(u64, String)>,
@@ -139,12 +140,23 @@ impl ConsumeForge for FakeForge {
         {
             return Err(format!("403 on PR #{pr}"));
         }
-        let id = 50 + self.thread.len() as u64;
+        let id = self
+            .thread
+            .iter()
+            .filter_map(|r| r["id"].as_u64())
+            .max()
+            .unwrap_or(50)
+            + 1;
         self.thread.push(bot(id, body));
+        self.timeline
+            .push(serde_json::json!({"event": "commented", "id": id}));
         Ok(id)
     }
 
     fn patch(&mut self, id: u64, body: &str) -> Result<(), String> {
+        if self.fail_patch {
+            return Err("receipt patch failed".into());
+        }
         let record = self
             .thread
             .iter_mut()
@@ -179,6 +191,24 @@ impl ConsumeForge for FakeForge {
 }
 
 impl CloseForge for FakeForge {
+    fn with_current(
+        &mut self,
+        pr: u32,
+        planned: &Due,
+        write: impl FnOnce(&mut Self, &Due) -> bool,
+    ) -> bool {
+        assert_eq!(pr, 21);
+        if self.peer_doctor_lease {
+            return false;
+        }
+        let Some(head) = &self.head else {
+            return write(self, planned);
+        };
+        let fresh = current_due(&self.labels, &markers(self.thread.clone(), head), head)
+            .and_then(|live| still_due(planned, live));
+        fresh.is_some_and(|current| write(self, &current))
+    }
+
     fn routed_since(&mut self, pr: u32, receipt: u64) -> Result<bool, String> {
         ConsumeForge::routed_since(self, pr, receipt)
     }
@@ -215,7 +245,7 @@ fn a_current_grant_is_consumed_once_under_the_lease_with_the_routing_off() {
     assert!(
         consume_with(&mut forge, 21, &g, &p, "step-doctor-21-1")
             .unwrap()
-            .routed
+            .restore_routing
     );
     assert_eq!(forge.writes[3], "remove:21:loom:operator");
     let posted = &forge.writes[2];
@@ -240,7 +270,7 @@ fn a_current_grant_is_consumed_once_under_the_lease_with_the_routing_off() {
     assert!(
         !consume_with(&mut plain, 21, &g, &p, "step-doctor-21-1")
             .unwrap()
-            .routed
+            .restore_routing
     );
     assert!(plain.writes[2].contains("routing=kept grant=3"), "{:?}", plain.writes);
 }
@@ -456,6 +486,7 @@ fn the_close_posts_the_record_then_the_routing_then_marks_the_record() {
             close: true,
             route: true,
             cycle: cycle.clone(),
+            head: H2.into(),
         },
     )];
     assert_eq!(apply(Some(&mut forge), &d), vec![21]);
@@ -614,6 +645,7 @@ fn a_transition_is_emitted_once_per_process_and_a_close_once_per_record() {
     let d = |grant: u64, route| Due {
         close: true,
         route,
+        head: H2.into(),
         cycle: Consumed {
             grant,
             ..cycle.clone()
@@ -690,6 +722,117 @@ fn a_prelaunch_refusal_restores_the_grant_but_a_started_child_spends_it() {
         .reason,
         REASON_CONSUMED
     );
+}
+
+fn current_work(forge: &FakeForge) -> Vec<(u32, Due)> {
+    let head = forge.head.as_deref().unwrap();
+    current_due(&forge.labels, &markers(forge.thread.clone(), head), head)
+        .map(|work| vec![(21, work)])
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_failed_cancellation_write_leaves_recoverable_proof_on_the_thread() {
+    let p = policy();
+    let g = grant(3, H1);
+    for fail_patch in [false, true] {
+        let mut forge = FakeForge::capped(H1);
+        forge.fail_add = !fail_patch;
+        forge.fail_patch = fail_patch;
+        let _ = launch_with(&mut forge, 21, &g, &p, "step-doctor-21-1", || {
+            Err::<(), _>(StepRefusal::new("roll_paused", "no child"))
+        })
+        .unwrap_err();
+        assert!(!has(&forge.labels, OPERATOR));
+        let read = doctor_grant::read(&forge.thread, &p);
+        assert!(read.standing.is_none());
+        assert!(read.consumed.unwrap().cancel_pending);
+        refusal(
+            REASON_CONSUMED,
+            consume_with(&mut forge, 21, &g, &p, "step-doctor-21-2").unwrap_err(),
+        );
+
+        forge.fail_add = false;
+        forge.fail_patch = false;
+        let owed = current_work(&forge);
+        apply(Some(&mut forge), &owed);
+        assert!(has(&forge.labels, OPERATOR));
+        assert!(current_work(&forge).is_empty());
+        assert_eq!(doctor_grant::read(&forge.thread, &p).standing.unwrap().id, g.id);
+        assert!(consume_with(&mut forge, 21, &g, &p, "step-doctor-21-3").is_ok());
+    }
+}
+
+#[test]
+fn trusted_no_fix_at_the_granted_head_restores_routing_without_reopening_the_cycle() {
+    let p = policy();
+    let mut forge = FakeForge::capped(H1);
+    let g = grant(3, H1);
+    forge.thread.insert(2, verdict(H1));
+    let receipt = consume_with(&mut forge, 21, &g, &p, "step-doctor-21-1").unwrap();
+    let proof = |head| format!("<!-- loom:doctor-no-fix head={head} -->\nNo fix was needed.");
+    forge
+        .thread
+        .push(serde_json::json!({"id": 101, "body": proof(H1),
+        "user": {"login": "outsider"}, "author_association": "NONE"}));
+    forge.thread.push(bot(102, &proof(H2)));
+    assert!(current_work(&forge).is_empty());
+
+    forge.thread.push(bot(103, &proof(H1)));
+    let owed = current_work(&forge);
+    assert_eq!(owed.len(), 1);
+    assert!(owed[0].1.route && !owed[0].1.close);
+    apply(Some(&mut forge), &owed);
+    assert!(has(&forge.labels, OPERATOR));
+    assert!(current_work(&forge).is_empty());
+    let read = doctor_grant::read(&forge.thread, &p);
+    assert!(read.standing.is_none());
+    let cycle = read.consumed.unwrap();
+    assert_eq!(cycle.comment, receipt.comment);
+    assert!(cycle.stops_doctor_at(Some(H1)));
+    assert!(!cycle.stops_doctor_at(Some(H2)));
+}
+
+#[test]
+fn a_stale_close_cannot_route_over_the_next_doctor_lease_or_receipt() {
+    let p = policy();
+    let mut forge = FakeForge {
+        thread: thread_after_pass(true, true),
+        head: Some(H2.into()),
+        labels: vec![CHANGES.into(), "loom:blocked".into()],
+        timeline: vec![serde_json::json!({"event": "commented", "id": 3})],
+        ..FakeForge::default()
+    };
+    let stale = current_work(&forge);
+    assert_eq!(stale.len(), 1);
+    assert!(stale[0].1.route);
+
+    // A second dispatcher acquired the lease but has yet to post its receipt.
+    forge.peer_doctor_lease = true;
+    apply(Some(&mut forge), &stale);
+    assert!(forge.writes.is_empty());
+
+    forge.thread.push(grant_record(100, H2));
+    let next = consume_with(&mut forge, 21, &grant(100, H2), &p, "step-doctor-21-2").unwrap();
+    assert!(next.restore_routing);
+    forge.labels.push(TREATING.into());
+    let writes = forge.writes.len();
+    apply(Some(&mut forge), &stale);
+    assert_eq!(forge.writes.len(), writes);
+
+    // Even if the second pass already released its lease, only its own
+    // receipt can restore the inbox it inherited.
+    forge.labels.retain(|label| label != TREATING);
+    forge.peer_doctor_lease = false;
+    forge
+        .thread
+        .push(bot(102, &format!("<!-- loom:doctor-no-fix head={H2} -->")));
+    apply(Some(&mut forge), &stale);
+    assert_eq!(forge.writes.len(), writes);
+    let now = current_work(&forge);
+    assert_eq!(now[0].1.cycle.comment, next.comment);
+    apply(Some(&mut forge), &now);
+    assert!(has(&forge.labels, OPERATOR));
 }
 
 #[test]
