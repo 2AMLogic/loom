@@ -153,12 +153,9 @@ impl SweepRegistry {
             // Doctor step's scope rides the same text (#17447): a flag and
             // a block inside the `-p` string are in the session's context
             // by construction, where an environment variable is not.
-            SweepKind::Step { item, role } => match cycle_grant {
-                Some((grant, _)) => {
-                    super::step_spawn::granted_cycle_prompt(&role.prompt(*item), grant)
-                }
-                None => role.prompt(*item),
-            },
+            SweepKind::Step { item, role } => {
+                super::step_spawn::step_prompt(*item, *role, cycle_grant.map(|(grant, _)| grant))
+            }
         };
         let mut cmd = Command::new(&spawn_bin);
         cmd.env(crate::provenance::origin::ENV, "autonomous");

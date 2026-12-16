@@ -2592,6 +2592,90 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
     }
 }
 
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn a_granted_doctor_checks_the_fresh_command_even_with_a_resumable_session() {
+    use crate::env_test_support::EnvGuard;
+    use crate::step_dispatch::session_ledger::{self, Ledger, SessionRecord};
+    use crate::sweep_registry::test_support::lease_order_dispatch_registry;
+
+    let ws = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let _env = EnvGuard::set("CLAUDE_CONFIG_DIR", home.path())
+        .and_set("LOOM_CLAUDE_SEAT_ROOT", Some(home.path().join("seats").as_os_str()))
+        .and_set("LOOM_RUNTIME_DOCTOR", Some("claude".as_ref()))
+        .and_set("LOOM_STEP_SESSION_RESUME", Some("1".as_ref()))
+        .and_set("LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES", Some("2048".as_ref()));
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (reg, calls, child_log, _) = lease_order_dispatch_registry(ws.path(), &[]);
+    std::fs::write(
+        ws.path().join(".loom/roles/doctor.json"),
+        r#"{"runtimeRequirements":["worktreeIsolation"]}"#,
+    )
+    .unwrap();
+    let mut request = StepSpawnRequest::new(17415, StepRole::Doctor);
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let projects = home.path().join("projects/test");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(projects.join(format!("{session_id}.jsonl")), "{}").unwrap();
+    session_ledger::save(
+        ws.path(),
+        &Ledger {
+            records: vec![SessionRecord {
+                item: request.item,
+                role: StepRole::Builder,
+                host: crate::host_identity::lease_host_identity(),
+                runtime: "claude".into(),
+                session_id: session_id.clone(),
+                account: None,
+                session_store: None,
+                ended_at: Utc::now(),
+                context_size: 2,
+            }],
+        },
+    )
+    .unwrap();
+    let ordinary = SweepRegistry::resolve_step_launch(&reg.config, &request, None).unwrap();
+    assert_eq!(ordinary.command.resume.unwrap().session_id, session_id);
+
+    request.cycle_grant = Some(crate::champion_hold::doctor_grant::Grant {
+        head: "1".repeat(40),
+        scope: "Repair the failing check. ".repeat(100),
+        id: 7,
+        by: "operator".into(),
+        at: 2,
+    });
+    let scripts = ws.path().join(".loom/scripts/lib");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("expand-role-prompt.sh"), "# adapter supports role expansion")
+        .unwrap();
+    std::fs::write(ws.path().join(".loom/roles/doctor.md"), "Repair $ARGUMENTS").unwrap();
+    let pr_lock = reg.config.locks_dir().join("pr-17415");
+    let registry = Arc::new(Mutex::new(reg));
+
+    for profile in ["stock", "minimal"] {
+        // Stock needs a slash command. Minimal needs one too if the grant's
+        // scope pushes the expanded prompt beyond the adapter's argv budget.
+        let _profile = EnvGuard::set("LOOM_PROMPT_PROFILE", profile);
+        let refusal = SweepRegistry::spawn_step_unlocked(&registry, &request)
+            .unwrap_err()
+            .downcast::<StepRefusal>()
+            .unwrap();
+        assert_eq!(refusal.reason, UNRESOLVED, "{profile}: {refusal}");
+        assert!(!pr_lock.exists() && !calls.exists() && !child_log.exists());
+        assert!(registry.lock().unwrap().entries.is_empty());
+    }
+
+    let _profile = EnvGuard::set("LOOM_PROMPT_PROFILE", "minimal");
+    request.cycle_grant.as_mut().unwrap().scope = "Repair the failing check.".into();
+    let inline =
+        SweepRegistry::resolve_step_launch(&registry.lock().unwrap().config, &request, None)
+            .unwrap();
+    assert_eq!(inline.runtime(), Some("claude"));
+    assert!(inline.command.resume.is_none());
+}
+
 /// Champion's promote and merge steps share `champion.md`.
 #[test]
 fn champion_steps_resolve_the_same_command_file() {

@@ -558,14 +558,17 @@ fn grant_preflight(
     None
 }
 
-/// #17447: a granted Doctor step's prompt: the role's own, then the grant
-/// as a flag on the invocation's first line and a block below it. The
-/// grant ID and full head identify the dispatch. Preserve the operator's
-/// multiline scope as a separate block below the invocation.
-pub(crate) fn granted_cycle_prompt(
-    base: &str,
-    grant: &crate::champion_hold::doctor_grant::Grant,
+/// The prompt for a fresh step. For a granted Doctor step (#17447), attach
+/// the flag to the invocation and preserve the operator's scope below it.
+pub(crate) fn step_prompt(
+    item: u32,
+    role: StepRole,
+    grant: Option<&crate::champion_hold::doctor_grant::Grant>,
 ) -> String {
+    let base = role.prompt(item);
+    let Some(grant) = grant else {
+        return base;
+    };
     let scope = if grant.scope.is_empty() {
         "Doctor's ordinary scope for this PR's outstanding findings (the operator named no narrower scope)"
     } else {
@@ -879,13 +882,7 @@ impl SweepRegistry {
         let sweep_id = sweep_id.to_string();
         self.apply_dispatch_stagger();
         let log_path = self.compute_step_log_path(item, role);
-        // #11913: a preference, never eligibility. Any reason not to resume
-        // runs the step fresh, exactly as before.
-        let resume = request
-            .cycle_grant
-            .is_none()
-            .then_some(launch.command.resume.as_ref())
-            .flatten();
+        let resume = launch.command.resume.as_ref();
         let mut request = request.clone();
         request.resumed = resume.is_some();
         let request = &request;
@@ -932,14 +929,18 @@ impl SweepRegistry {
     }
 
     /// The session this step resumes, when the session ledger (#11913) says
-    /// so; `None` runs it fresh. A fresh step on an item that had a session
-    /// logs the written handoff the ledger composed.
+    /// so; `None` runs it fresh. A fresh ledger decision can carry a handoff
+    /// summary for the log.
     fn step_session_resume(
         root: &Path,
-        item: u32,
-        role: StepRole,
+        request: &StepSpawnRequest,
     ) -> Option<super::resume_handle::RollResumeLaunch> {
         use crate::step_dispatch::session_ledger::{self as ledger, Decision};
+        // The grant's head and scope enter the session through its fresh prompt.
+        if request.cycle_grant.is_some() {
+            return None;
+        }
+        let (item, role) = (request.item, request.role);
         match ledger::decide_for(root, item, role) {
             Decision::Resume(record) => Some(super::resume_handle::RollResumeLaunch {
                 runtime: record.runtime.clone(),
@@ -1460,7 +1461,7 @@ impl SweepRegistry {
                 with_model_fallback(root, kind, role, model);
             return Ok(StepLaunch {
                 command: claude_command::ClaudeCommand {
-                    resume: Self::step_session_resume(root, request.item, role),
+                    resume: Self::step_session_resume(root, request),
                     ..Default::default()
                 },
                 admission: crate::runtime_preference::DispatchAdmission::none(),

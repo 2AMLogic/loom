@@ -52,7 +52,7 @@ impl ContainmentPreparer for StepPreparer<'_> {
         }
         let root = &self.config.workspace_root;
         let role = self.request.role;
-        self.command.resume = SweepRegistry::step_session_resume(root, self.request.item, role);
+        self.command.resume = SweepRegistry::step_session_resume(root, self.request);
         // A command in the parity-mounted workspace is visible on every route.
         // A symlink leaving that mount depends on the selected child's home.
         let project = self.config.role_command_path(role);
@@ -121,7 +121,7 @@ impl ContainmentPreparer for StepPreparer<'_> {
                 &crate::worker_spawn::modified_adapter_prompt(
                     root,
                     "claude",
-                    &role.prompt(self.request.item),
+                    &super::step_prompt(self.request.item, role, self.request.cycle_grant.as_ref()),
                 ),
                 model.as_deref(),
                 &admitted.adapter,
