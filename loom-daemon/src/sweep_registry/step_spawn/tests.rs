@@ -937,6 +937,7 @@ fn a_second_review_draws_only_from_runtimes_that_can_review_the_head() {
 fn a_second_review_refuses_an_excluded_runtime() {
     use crate::runtime_preference::DispatchAdmission;
     let launch = |runtime: Option<&str>| StepLaunch {
+        command: Default::default(),
         admission: DispatchAdmission {
             admitted: runtime.map(|r| crate::runtime_admission::ResolvedRuntime {
                 role: "judge".into(),
@@ -2299,44 +2300,581 @@ fn only_a_builder_step_names_its_item_as_the_owned_claim() {
 
 // ---- workspace role command (#12048) ----------------------------------------
 
-/// A non-hermetic registry refuses a step whose `/loom:<role>` command is not
-/// installed, before any lock; once the file exists that refusal stops.
+/// The locked path uses the same candidate gate and re-arms its warning
+/// once the command resolves.
 #[test]
 #[serial]
+#[serial(loom_shared_tokens_dir_env)]
 fn a_step_without_its_role_command_is_refused_before_any_lock() {
+    use crate::env_test_support::EnvGuard;
     let dir = tempdir().unwrap();
-    let (mut reg, _record) = fixture_registry(dir.path());
-    reg.config.skip_label_flip = false;
-    let request = StepSpawnRequest::new(9_200, StepRole::Judge);
-
-    let (result, signals) = capture(|| reg.spawn_step(&request));
-    let refusal = result.unwrap_err();
-    let refusal = refusal.downcast_ref::<StepRefusal>().unwrap();
-    assert_eq!(refusal.reason, "workspace_commands_missing");
-    assert!(!reg.config.locks_dir().join("pr-9200").exists(), "no lock may be left behind");
-    assert!(reg.entries.is_empty());
-    assert_eq!(
-        step_span_reason(&signals.spans),
-        vec![("refused".into(), "workspace_commands_missing".into())]
-    );
-
-    // A second refusal records the span again but does not WARN again.
-    assert!(reg.missing_command_warned.contains("judge"));
-    let _ = reg.spawn_step(&request).unwrap_err();
-    assert_eq!(reg.missing_command_warned.len(), 1);
-
-    let commands = dir.path().join(".claude").join("commands").join("loom");
-    std::fs::create_dir_all(&commands).unwrap();
-    std::fs::write(commands.join("judge.md"), "# judge").unwrap();
-    // The non-hermetic fixture has no credential pool, so the step may still be
-    // refused further on; the guard owns only that it is no longer refused for
-    // the missing command and that its WARN re-arms.
-    if let Err(err) = reg.spawn_step(&request) {
-        let refusal = err.downcast_ref::<StepRefusal>().unwrap();
-        assert_ne!(refusal.reason, "workspace_commands_missing");
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let _runtime = EnvGuard::set("LOOM_RUNTIME_JUDGE", "claude");
+    let _profile = EnvGuard::set("CLAUDE_CONFIG_DIR", dir.path().join("empty-profile"));
+    let (gh, calls) = fake_ci_gh(dir.path());
+    let (mut reg, record) = judge_spawn_registry(dir.path(), gh);
+    let command = reg.config.role_command_path(StepRole::Judge);
+    std::fs::remove_file(&command).unwrap();
+    let request = StepSpawnRequest::new(7, StepRole::Judge);
+    for _ in 0..2 {
+        let (result, signals) = capture(|| reg.spawn_step(&request));
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast::<StepRefusal>()
+                .unwrap()
+                .reason,
+            UNRESOLVED
+        );
+        assert_eq!(step_span_reason(&signals.spans), [("refused".into(), UNRESOLVED.into())]);
+        assert!(reg.missing_command_warned.contains("judge"));
+        assert_eq!(reg.missing_command_warned.len(), 1);
+        assert!(!reg.config.locks_dir().join("pr-7").exists());
+        assert!(reg.entries.is_empty() && !calls.exists() && !record.exists());
     }
-    assert!(reg.missing_command_warned.is_empty(), "the WARN re-arms once the file is seen");
-    cancel_all(&mut reg);
+    std::fs::write(command, "# judge").unwrap();
+    set_ci(dir.path(), "in_progress", 1);
+    assert_eq!(
+        reg.spawn_step(&request)
+            .unwrap_err()
+            .downcast::<StepRefusal>()
+            .unwrap()
+            .reason,
+        CI_PENDING_REASON
+    );
+    assert!(reg.missing_command_warned.is_empty());
+}
+
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn claude_command_sources_and_fallback_on_production_step_spawn() {
+    use crate::env_test_support::EnvGuard;
+    use crate::sweep_registry::test_support::lease_order_dispatch_registry;
+    let _env = EnvGuard::clear(&[
+        "LOOM_RUNTIME",
+        "LOOM_RUNTIME_BUILDER",
+        "CLAUDE_CONFIG_DIR",
+        "LOOM_PROMPT_PROFILE",
+        "LOOM_SPAWN_CONTAINERIZED",
+        "LOOM_SWEEP_CREDENTIAL_PROXY",
+        "LOOM_CLAUDE_SEAT_ACTIVE",
+        "LOOM_PRIVATE_LEASE_FD",
+        "LOOM_SPAWN_NO_EXPORT",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "LOOM_TOKEN_NAME",
+        "LOOM_RESUME_ACCOUNT",
+        crate::session_exec::EXPECTED_CONTAINER_ENV,
+        "CARGO_TARGET_DIR",
+        crate::worktree_ops::cargo_target::provision::ENABLE_ENV,
+        "LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES",
+        "LOOM_STEP_SESSION_RESUME",
+        crate::runtime_preference::ceiling::MAX_CONCURRENT_ENV,
+    ]);
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let codex_profile = tempdir().unwrap();
+    let _codex_lock = crate::tokens_pool::codex_home_env::lock();
+    let _codex = EnvGuard::set("LOOM_CODEX_HOME", codex_profile.path());
+    for (case, expected) in [
+        ("project", Some("claude")),
+        ("home", Some("claude")),
+        ("override", Some("claude")),
+        ("mixed-dot-account", Some("claude")),
+        ("mixed-hyphen-account", Some("claude")),
+        ("private-seat", Some("claude")),
+        ("host-only-on-seat", None),
+        ("seat-unmounted-sibling", None),
+        ("seat-read-only-bind", Some("claude")),
+        ("seat-image-command", Some("claude")),
+        ("seat-image-inline", Some("claude")),
+        ("seat-image-oversize", None),
+        ("seat-relative-link", Some("claude")),
+        ("seat-unmounted-project", None),
+        ("seat-invalid-home", None),
+        ("seat-invalid-posture", None),
+        ("seat-exec-failed", None),
+        ("inline", Some("claude")),
+        ("resume", Some("claude")),
+        ("oversize", None),
+        ("dangling", None),
+        ("ephemeral-host-only", None),
+        ("ephemeral-project-link-outside", None),
+        ("ephemeral-inline-link-outside", None),
+        ("ephemeral-workspace-config", Some("claude")),
+        ("ephemeral-cargo-config", Some("claude")),
+        ("ephemeral-cargo-worktree", Some("claude")),
+        ("ephemeral-cargo-shared-with-worktree", None),
+        ("missing", None),
+        ("fallback", Some("codex")),
+        ("pinned", None),
+        ("excluded-fallback", None),
+        ("metered-claude", None),
+    ] {
+        let checkouts = tempdir().unwrap();
+        let ws = tempfile::tempdir_in(checkouts.path()).unwrap();
+        let home = tempdir().unwrap();
+        let _home = EnvGuard::set("HOME", home.path());
+        let per_worktree =
+            matches!(case, "ephemeral-cargo-worktree" | "ephemeral-cargo-shared-with-worktree");
+        let override_home = match case {
+            "ephemeral-workspace-config" => ws.path().join("claude-config"),
+            "ephemeral-cargo-worktree" => home.path().join("wt/issue-17411/config"),
+            _ => home.path().join("config"),
+        };
+        let _override =
+            (case != "home").then(|| EnvGuard::set("CLAUDE_CONFIG_DIR", &override_home));
+        let _cargo_target = case.starts_with("ephemeral-cargo-").then(|| {
+            std::fs::write(ws.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+            EnvGuard::set("CARGO_TARGET_DIR", home.path())
+        });
+        let reservations = home.path().join("backstop");
+        let _leases =
+            EnvGuard::set(crate::runtime_preference::ceiling::LEASE_DIR_ENV, &reservations);
+        let seat_root = home.path().join("seats");
+        let _seats = EnvGuard::set("LOOM_CLAUDE_SEAT_ROOT", &seat_root);
+        let _containment = EnvGuard::set(
+            "LOOM_SWEEP_CONTAINERIZED",
+            if case.starts_with("ephemeral-") {
+                "1"
+            } else {
+                "0"
+            },
+        );
+        let _pin = (case == "pinned").then(|| EnvGuard::set("LOOM_RUNTIME_BUILDER", "claude"));
+        let _small = matches!(case, "oversize" | "seat-image-oversize")
+            .then(|| EnvGuard::set("LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES", "4"));
+        let (mut reg, calls, record, _) = lease_order_dispatch_registry(ws.path(), &[]);
+        let captain = (case == "pinned").then(|| {
+            crate::fleet_dispatch::worker::reset_for_test();
+            captain::granted()
+        });
+        let scripts = ws.path().join(".loom/scripts");
+        std::fs::write(
+            scripts.join("spawn-claude.sh"),
+            r#"#!/bin/sh
+printf '%s' "$LOOM_RUNTIME_PREFERENCE_MARKER" >preference.log
+printf '%s' "${LOOM_CLAUDE_EXPECTED_CONTAINER_ID:-}" >seat-container.log
+printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocations.log
+"#,
+        )
+        .unwrap();
+        std::fs::copy(scripts.join("spawn-claude.sh"), scripts.join("spawn-codex.sh")).unwrap();
+        if per_worktree {
+            let spawn_worker = scripts.join("spawn-worker.sh");
+            std::fs::copy(scripts.join("spawn-claude.sh"), &spawn_worker).unwrap();
+            reg.config.spawn_bin = Some(spawn_worker);
+        }
+        std::fs::write(
+            ws.path().join(".loom/runtimes/codex.json"),
+            r#"{"runtime":"codex","capabilities":{"worktreeIsolation":"yes","mcp":"yes"}}"#,
+        )
+        .unwrap();
+        let write = |p: PathBuf, value: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, value).unwrap();
+        };
+        let body = ws.path().join(".loom/roles/builder.md");
+        let inline_from_image = matches!(case, "seat-image-inline" | "seat-image-oversize");
+        if case == "ephemeral-inline-link-outside" {
+            let outside = home.path().join("builder-body.md");
+            write(outside.clone(), "Build $ARGUMENTS");
+            std::os::unix::fs::symlink(outside, body).unwrap();
+        } else if !inline_from_image {
+            write(body, "Build $ARGUMENTS");
+        }
+        if case == "resume" {
+            use crate::step_dispatch::session_ledger::{self, Ledger, SessionRecord};
+            let id = uuid::Uuid::new_v4().to_string();
+            write(override_home.join(format!("projects/test/{id}.jsonl")), "{}");
+            let record = SessionRecord {
+                item: 17411,
+                role: StepRole::Builder,
+                host: crate::host_identity::lease_host_identity(),
+                runtime: "claude".into(),
+                session_id: id,
+                account: None,
+                session_store: None,
+                ended_at: Utc::now(),
+                context_size: 2,
+            };
+            session_ledger::save(
+                ws.path(),
+                &Ledger {
+                    records: vec![record],
+                },
+            )
+            .unwrap();
+        }
+        let project = reg.config.role_command_path(StepRole::Builder);
+        let user = Path::new("commands/loom/builder.md");
+        match case {
+            "project" | "mixed-dot-account" | "mixed-hyphen-account" => {
+                write(project, "project role")
+            }
+            "home" => write(home.path().join(".claude").join(user), "home role"),
+            "override"
+            | "host-only-on-seat"
+            | "ephemeral-host-only"
+            | "ephemeral-workspace-config"
+            | "ephemeral-cargo-config"
+            | "ephemeral-cargo-worktree"
+            | "ephemeral-cargo-shared-with-worktree" => {
+                write(override_home.join(user), "user role")
+            }
+            "ephemeral-project-link-outside" => {
+                let outside = home.path().join("external-command.md");
+                write(outside.clone(), "host role");
+                std::os::unix::fs::symlink(outside, project).unwrap();
+            }
+            "seat-unmounted-project" => write(project, "project role"),
+            "dangling" => {
+                std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink("missing.md", project).unwrap();
+            }
+            _ => {}
+        }
+        let is_seat =
+            matches!(case, "private-seat" | "host-only-on-seat") || case.starts_with("seat-");
+        let mixed_account = match case {
+            "mixed-dot-account" => Some(".night"),
+            "mixed-hyphen-account" => Some("-night"),
+            _ => None,
+        };
+        let _mixed_pool = mixed_account.map(|name| {
+            let pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+            std::fs::rename(
+                pool.path().join("fake.token"),
+                pool.path().join(format!("{name}.token")),
+            )
+            .unwrap();
+            write(seat_root.join("different-account/.session-managed.json"), "{}");
+            pool
+        });
+        let docker = home.path().join("docker");
+        let container_id = "a".repeat(64);
+        let _docker = EnvGuard::set(crate::docker_bin::DOCKER_BIN_ENV, &docker);
+        if is_seat {
+            use crate::tokens_pool::claude_seat::CONTAINER_CLAUDE_HOME;
+            use std::os::unix::fs::symlink;
+
+            write(seat_root.join("fake/.session-managed.json"), "{}");
+            let registered_home = seat_root.join("fake/home");
+            std::fs::create_dir_all(&registered_home).unwrap();
+            let mut mounts = vec![serde_json::json!({
+                "Type":"bind", "Source": if case == "seat-invalid-home" {
+                    home.path().canonicalize().unwrap()
+                } else {
+                    registered_home.canonicalize().unwrap()
+                },
+                "Destination": CONTAINER_CLAUDE_HOME, "RW":true
+            })];
+            if case != "seat-unmounted-project" {
+                mounts.push(serde_json::json!({
+                    "Type":"bind", "Source":ws.path(), "Destination":ws.path(), "RW":true
+                }));
+            }
+            // Model the exec filesystem in a separate tree. Translate the
+            // exec arguments to that tree and run the actual probe there.
+            let filesystem = docker.with_extension("fs");
+            let in_seat = |path: &Path| filesystem.join(path.strip_prefix("/").unwrap());
+            let seat_home = in_seat(Path::new(CONTAINER_CLAUDE_HOME));
+            let commands = seat_home.join("commands");
+            std::fs::create_dir_all(&commands).unwrap();
+            if case != "seat-unmounted-project" {
+                let mounted = in_seat(ws.path());
+                std::fs::create_dir_all(mounted.parent().unwrap()).unwrap();
+                symlink(ws.path(), mounted).unwrap();
+            }
+            let library = checkouts.path().join("role-library");
+            match case {
+                "private-seat"
+                | "seat-exec-failed"
+                | "seat-invalid-home"
+                | "seat-invalid-posture" => write(seat_home.join(user), "seat role"),
+                "seat-unmounted-sibling" => {
+                    write(library.join("builder.md"), "sibling role");
+                    symlink(in_seat(&library), commands.join("loom")).unwrap();
+                }
+                "seat-read-only-bind" => {
+                    write(library.join("builder.md"), "read-only role");
+                    let child = in_seat(Path::new("/opt/loom-role-library"));
+                    std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+                    symlink(&library, &child).unwrap();
+                    symlink(child, commands.join("loom")).unwrap();
+                    mounts.push(serde_json::json!({
+                        "Type":"bind", "Source":library, "Destination":"/opt/loom-role-library", "RW":false
+                    }));
+                }
+                "seat-image-command" => {
+                    let child = in_seat(Path::new("/opt/loom-roles"));
+                    write(child.join("builder.md"), "role supplied by the image");
+                    symlink(child, commands.join("loom")).unwrap();
+                }
+                "seat-image-inline" | "seat-image-oversize" => {
+                    let child = in_seat(Path::new("/opt/loom-roles/builder.md"));
+                    write(child.clone(), "Build $ARGUMENTS");
+                    let body = ws.path().join(".loom/roles/builder.md");
+                    std::fs::create_dir_all(body.parent().unwrap()).unwrap();
+                    symlink(child, body).unwrap();
+                }
+                "seat-relative-link" => {
+                    let dir = ws.path().join("role-library");
+                    write(dir.join("builder.md"), "workspace role");
+                    let child = Path::new("../../../..").join(dir.strip_prefix("/").unwrap());
+                    symlink(child, commands.join("loom")).unwrap();
+                }
+                _ => {}
+            }
+            let inspect = serde_json::json!([{
+                "Id": container_id, "Image": "sha256:fixture",
+                "State": {"Running":true},
+                "Config":{"Image":"fixture/session", "Labels":{
+                    "loom.session-runtime":"claude", "loom.containment":"claude-session",
+                    "loom.session-posture":"container-boundary-v1"
+                }},
+                "HostConfig":{"Privileged":case == "seat-invalid-posture", "CapDrop":["ALL"],
+                              "SecurityOpt":["no-new-privileges"]},
+                "Mounts":mounts
+            }]);
+            write(docker.with_extension("inspect"), &inspect.to_string());
+            write(docker.with_extension("id"), &container_id);
+            if case == "seat-exec-failed" {
+                write(docker.with_extension("fail"), "");
+            }
+            write(
+                docker.clone(),
+                r#"#!/bin/sh
+if [ "$1" = inspect ]; then
+    [ "$*" = "inspect --type container loom-claude-session-fake" ] || exit 1
+    printf 'inspect\n' >>"$0.calls"
+    exec cat "$0.inspect"
+fi
+[ "$1" = exec ] || exit 1
+printf 'exec %s\n' "$2" >>"$0.calls"
+[ "$2" = "$(cat "$0.id")" ] && [ "$3" = env ] && [ ! -e "$0.fail" ] || exit 1
+shift 3
+while [ "${1#*=}" != "$1" ]; do export "$1"; shift; done
+[ "$1" = /bin/bash ] && [ "$2" = -c ] && [ "$4" = loom-role-probe ] || exit 1
+export CLAUDE_CONFIG_DIR="$0.fs/home/loom/.claude"
+export LOOM_DAEMON_BIN="$0.fs/no-native-expander"
+unset LOOM_DAEMON_SELF_BIN
+exec "$1" "$2" "$3" "$4" "$0.fs$5" "$0.fs$6" "$7" "$8"
+"#,
+            );
+            std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let profile = if inline_from_image
+            || matches!(case, "inline" | "oversize" | "ephemeral-inline-link-outside")
+        {
+            "minimal"
+        } else {
+            "stock"
+        };
+        write(
+            scripts.join("lib/expand-role-prompt.sh"),
+            include_str!("../../../../defaults/scripts/lib/expand-role-prompt.sh"),
+        );
+        let taps: &[&str] = match case {
+            "fallback" | "pinned" | "excluded-fallback" => &["claude", "codex"],
+            "metered-claude" => &["codex", "claude"],
+            _ => &["claude"],
+        };
+        write_config(
+            ws.path(),
+            &serde_json::json!({
+                "cargo":{"perWorktreeTargetDir":per_worktree},
+                "autonomous":{"stepSessionResume":{"enabled":case == "resume"}},
+                "fleetDispatch":{"enabled":captain.is_some(),"url":captain.as_ref().map(|s| s.url())},
+                "runtimes":{
+                    "rolePreference":{"builder":taps},
+                    "promptProfile":profile,
+                    "backstopCeiling":{"maxConcurrent":1,"appliesFrom":1}
+                }
+            })
+            .to_string(),
+        );
+        let reg = Arc::new(Mutex::new(reg));
+        let mut request = StepSpawnRequest::new(17411, StepRole::Builder);
+        if matches!(case, "excluded-fallback" | "metered-claude") {
+            request.exclude_runtimes.push("codex".into());
+        }
+        let (result, signals) = capture(|| SweepRegistry::spawn_step_unlocked(&reg, &request));
+        if is_seat {
+            let calls = std::fs::read_to_string(docker.with_extension("calls")).unwrap();
+            if matches!(
+                case,
+                "seat-invalid-home" | "seat-invalid-posture" | "seat-unmounted-project"
+            ) {
+                assert_eq!(calls, "inspect\n", "{case}");
+            } else {
+                assert_eq!(calls, format!("inspect\nexec {container_id}\n"), "{case}");
+            }
+        }
+        let span = signals
+            .spans
+            .iter()
+            .find(|s| s.name.as_str() == "loom.dispatch.step")
+            .unwrap()
+            .clone()
+            .bounded();
+        if let Some(runtime) = expected {
+            result.unwrap_or_else(|e| panic!("{case}: {e}"));
+            let account = mixed_account.unwrap_or(if is_seat { "fake" } else { "none" });
+            let invocation = assert_child_wrote(&record, runtime);
+            assert_eq!(invocation, format!("{runtime} {account}\n"), "{case}");
+            let expected_id = if is_seat { &container_id } else { "" };
+            assert_eq!(
+                std::fs::read_to_string(ws.path().join("seat-container.log")).unwrap(),
+                expected_id,
+                "{case}",
+            );
+            if mixed_account.is_some() {
+                use crate::tokens_pool::select::{select_launch_seat, LaunchSeatRequest};
+                let (_, pin) = invocation.trim_end().split_once(' ').unwrap();
+                // The Rust launcher and stock spawn-claude 'tokens select'
+                // both consume the pin through this exact-account selector.
+                let selected = select_launch_seat(
+                    ws.path(),
+                    LaunchSeatRequest {
+                        model: None,
+                        role: Some("builder"),
+                        pin_account: Some(pin),
+                        auto_unpin: true,
+                        probe: false,
+                    },
+                )
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+                assert_eq!(selected.name, account, "{case}");
+            }
+            assert_eq!(span.attributes["loom.runtime"], runtime, "{case}");
+            if case == "fallback" {
+                let marker = std::fs::read_to_string(ws.path().join("preference.log")).unwrap();
+                assert!(marker.contains("tap=codex") && marker.contains(UNRESOLVED), "{marker}");
+            }
+            assert_eq!(
+                span.attributes
+                    .get("loom.dispatch.claude_skip_reason")
+                    .map(String::as_str),
+                (case == "fallback").then_some(UNRESOLVED)
+            );
+            cancel_all(&mut reg.lock().unwrap());
+        } else {
+            let refusal = result.expect_err(case).downcast::<StepRefusal>().unwrap();
+            assert_eq!(refusal.reason, UNRESOLVED, "{case}: {refusal}");
+            assert_eq!(span.attributes["loom.dispatch.reason"], UNRESOLVED);
+            assert!(!record.exists());
+            assert!(!reg
+                .lock()
+                .unwrap()
+                .config
+                .locks_dir()
+                .join("issue-17411")
+                .exists());
+            assert!(!std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .contains("issue edit"));
+            assert_eq!(crate::runtime_preference::ceiling::live_count(&reservations).unwrap(), 0);
+            crate::step_dispatch::step_end::record_refusal(
+                ws.path(),
+                &reg,
+                &request,
+                Some(&refusal),
+                false,
+            );
+            let cooldowns = reg.lock().unwrap().step_cooldowns(Utc::now());
+            assert_eq!(cooldowns.until(request.item, request.role), None);
+            if let Some(captain) = captain {
+                let returned = captain.wait_for(crate::fleet_dispatch::proto::REFUSE_PATH, 1);
+                assert_eq!(returned.len(), 1);
+                assert_eq!(returned[0]["assignment_id"], "a-12450");
+                assert_eq!(returned[0]["reason"], UNRESOLVED);
+            }
+        }
+    }
+}
+
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn a_granted_doctor_checks_the_fresh_command_even_with_a_resumable_session() {
+    use crate::env_test_support::EnvGuard;
+    use crate::step_dispatch::session_ledger::{self, Ledger, SessionRecord};
+    use crate::sweep_registry::test_support::lease_order_dispatch_registry;
+
+    let ws = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let _env = EnvGuard::set("CLAUDE_CONFIG_DIR", home.path())
+        .and_set("LOOM_CLAUDE_SEAT_ROOT", Some(home.path().join("seats").as_os_str()))
+        .and_set("LOOM_RUNTIME_DOCTOR", Some("claude".as_ref()))
+        .and_set("LOOM_STEP_SESSION_RESUME", Some("1".as_ref()))
+        .and_set("LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES", Some("2048".as_ref()));
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (reg, calls, child_log, _) = lease_order_dispatch_registry(ws.path(), &[]);
+    std::fs::write(
+        ws.path().join(".loom/roles/doctor.json"),
+        r#"{"runtimeRequirements":["worktreeIsolation"]}"#,
+    )
+    .unwrap();
+    let mut request = StepSpawnRequest::new(17415, StepRole::Doctor);
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let projects = home.path().join("projects/test");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(projects.join(format!("{session_id}.jsonl")), "{}").unwrap();
+    session_ledger::save(
+        ws.path(),
+        &Ledger {
+            records: vec![SessionRecord {
+                item: request.item,
+                role: StepRole::Builder,
+                host: crate::host_identity::lease_host_identity(),
+                runtime: "claude".into(),
+                session_id: session_id.clone(),
+                account: None,
+                session_store: None,
+                ended_at: Utc::now(),
+                context_size: 2,
+            }],
+        },
+    )
+    .unwrap();
+    let ordinary = SweepRegistry::resolve_step_launch(&reg.config, &request, None).unwrap();
+    assert_eq!(ordinary.command.resume.unwrap().session_id, session_id);
+
+    request.cycle_grant = Some(crate::champion_hold::doctor_grant::Grant {
+        head: "1".repeat(40),
+        scope: "Repair the failing check. ".repeat(100),
+        id: 7,
+        by: "operator".into(),
+        at: 2,
+    });
+    let scripts = ws.path().join(".loom/scripts/lib");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("expand-role-prompt.sh"), "# adapter supports role expansion")
+        .unwrap();
+    std::fs::write(ws.path().join(".loom/roles/doctor.md"), "Repair $ARGUMENTS").unwrap();
+    let pr_lock = reg.config.locks_dir().join("pr-17415");
+    let registry = Arc::new(Mutex::new(reg));
+
+    for profile in ["stock", "minimal"] {
+        // Stock needs a slash command. Minimal needs one too if the grant's
+        // scope pushes the expanded prompt beyond the adapter's argv budget.
+        let _profile = EnvGuard::set("LOOM_PROMPT_PROFILE", profile);
+        let refusal = SweepRegistry::spawn_step_unlocked(&registry, &request)
+            .unwrap_err()
+            .downcast::<StepRefusal>()
+            .unwrap();
+        assert_eq!(refusal.reason, UNRESOLVED, "{profile}: {refusal}");
+        assert!(!pr_lock.exists() && !calls.exists() && !child_log.exists());
+        assert!(registry.lock().unwrap().entries.is_empty());
+    }
+
+    let _profile = EnvGuard::set("LOOM_PROMPT_PROFILE", "minimal");
+    request.cycle_grant.as_mut().unwrap().scope = "Repair the failing check.".into();
+    let inline =
+        SweepRegistry::resolve_step_launch(&registry.lock().unwrap().config, &request, None)
+            .unwrap();
+    assert_eq!(inline.runtime(), Some("claude"));
+    assert!(inline.command.resume.is_none());
 }
 
 /// Champion's promote and merge steps share `champion.md`.
@@ -3244,7 +3782,7 @@ mod captain {
             "retry_after_s":30}))
     }
 
-    fn granted() -> TestServer {
+    pub(super) fn granted() -> TestServer {
         server(json!({"server_epoch":"e1","granted":true,"assignment_id":"a-12450","ttl_s":1200}))
     }
 
@@ -4224,6 +4762,7 @@ mod glm_escalation {
         };
         let request = StepSpawnRequest::new(9_168, StepRole::Builder);
         let launch = StepLaunch {
+            command: Default::default(),
             admission: crate::runtime_preference::DispatchAdmission::none(),
             model: None,
             effort: None,

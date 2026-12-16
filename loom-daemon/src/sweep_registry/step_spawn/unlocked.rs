@@ -191,6 +191,7 @@ impl SweepRegistry {
         let resolved =
             blocking(|| Self::resolve_step_launch(&config, request, escalation.as_ref()));
         lap(&mut timings.resolve);
+        locked(registry).note_command_resolution(role, &resolved);
         let launch = match resolved {
             Ok(launch) => launch,
             Err(refusal) => {

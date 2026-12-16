@@ -19,6 +19,7 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-16
 
+- **PR #17456**: chore(harness): track latest CLIs — codex 0.177.4→0.178.0
 - **PR #17003**: fix(guard): ignore pushd/popd words on quoted continuation lines
 - **PR #16995**: fix: track non-literal pushd/popd spellings in the guard cwd tracker
 - **Issue #16964** (closed): guard-destructive-generic.sh: a pushd / popd word on a quoted continuation line runs the write-confinement cwd tracker (worktree confinement)

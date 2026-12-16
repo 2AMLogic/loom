@@ -267,6 +267,26 @@ pub fn spawn_target_dir_with(
     containerized: bool,
     resolve_root: &dyn Fn(&Path) -> PathBuf,
 ) -> Option<PathBuf> {
+    let dir = plan_spawn_target_dir(repo_root, claim_owned, containerized, resolve_root)?;
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// The worker's target directory before provisioning it. Step admission uses
+/// this to check the bind mount without creating a build directory.
+pub(crate) fn planned_spawn_target_dir(
+    repo_root: &Path,
+    claim_owned: Option<&str>,
+) -> Option<PathBuf> {
+    plan_spawn_target_dir(repo_root, claim_owned, false, &resolve_root)
+}
+
+fn plan_spawn_target_dir(
+    repo_root: &Path,
+    claim_owned: Option<&str>,
+    containerized: bool,
+    resolve_root: &dyn Fn(&Path) -> PathBuf,
+) -> Option<PathBuf> {
     if containerized {
         return None;
     }
@@ -279,9 +299,7 @@ pub fn spawn_target_dir_with(
     // the marker `provision` writes at creation names this same directory
     // rather than nesting a second `wt/issue-N` level inside it.
     let worktree = crate::worktree_root::worktree_root(repo_root).join(format!("issue-{issue}"));
-    let dir = planned_dir_with(repo_root, &worktree, resolve_root)?;
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir)
+    planned_dir_with(repo_root, &worktree, resolve_root)
 }
 
 /// Cargo's own answer for `root`, with this process's `CARGO_TARGET_DIR` and a

@@ -927,6 +927,7 @@ mod verdict {
         traced(dir.path());
         let pid = dead_pid();
         let id = insert_step(&mut reg, item, StepRole::Judge, pid);
+        reg.entries.get_mut(&id).unwrap().runtime = "claude".into();
         let journal = journal_file(dir.path(), &id, entries);
         let log = reg.compute_step_log_path(item, StepRole::Judge);
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
@@ -982,6 +983,9 @@ mod verdict {
             assert_eq!(sweep.attributes[REASON_SET], "judge_v1", "{action}");
             assert_eq!(sweep.attributes[HEAD], sha, "{action}");
             assert_eq!(sweep.attributes["loom.step.outcome.class"], "verdict");
+            assert!(!sweep
+                .attributes
+                .contains_key("loom.step.missing_outcome.reason"));
         }
     }
 
@@ -1037,9 +1041,33 @@ mod verdict {
         assert_eq!(sweep.attributes["loom.step.outcome.class"], "none");
         assert!(!sweep.attributes.contains_key("loom.step.outcome.reason"));
         assert_eq!(sweep.attributes["loom.step.outcome.effective_class"], "verdict");
+        assert_eq!(sweep.attributes["loom.step.missing_outcome.reason"], "no_outcome_line");
         assert_eq!(sweep.attributes[VERDICT], "changes_requested");
         assert_eq!(sweep.attributes[REASON_SET], "judge_v1");
         assert_eq!(sweep.attributes[HEAD], "abc1234");
+    }
+
+    #[test]
+    #[serial]
+    fn command_diagnostic_alone_explains_the_missing_judge_outcome() {
+        let section = include_str!("fixtures/claude_judge_unknown_command.txt");
+        for diagnostic in [
+            section.to_owned(),
+            section.replace("/loom:judge", "/loom:judge 4242"),
+            section.replace("Unknown command: /", "Unknown skill: "),
+        ] {
+            let sweep = closed_step(4242, &[], &diagnostic);
+            assert_eq!(sweep.attributes["loom.step.outcome.class"], "none");
+            assert_eq!(sweep.attributes["loom.step.missing_outcome.reason"], "command_unresolved");
+        }
+        for other in [
+            section.replace("/loom:judge", "/loom:builder"),
+            section.replace("/loom:judge", "/loom:judge 7"),
+            section.replace("Unknown command", "Review completed.\nUnknown command"),
+        ] {
+            let sweep = closed_step(4242, &[], &other);
+            assert_eq!(sweep.attributes["loom.step.missing_outcome.reason"], "no_outcome_line");
+        }
     }
 
     /// A judge step with no verdict-class projection (here a noop line)
@@ -1147,6 +1175,7 @@ mod champion {
         traced(dir.path());
         let pid = dead_pid();
         let id = insert_step(&mut reg, item, role, pid);
+        reg.entries.get_mut(&id).unwrap().runtime = "claude".into();
         let log = reg.compute_step_log_path(item, role);
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
         std::fs::write(
@@ -1187,6 +1216,7 @@ mod champion {
         ] {
             let a = closed_step(m, 7, "", body).attributes;
             assert_eq!(a[CLASS], class, "{body}");
+            assert!(!a.contains_key("loom.step.missing_outcome.reason"));
             assert_eq!(a[REASON], reason, "{body}");
             assert_eq!(a.get(GATE).map(String::as_str), gate, "{body}");
         }
@@ -1216,7 +1246,10 @@ mod champion {
     fn an_earlier_dispatchs_line_is_not_this_steps_outcome() {
         let before = "==== loom-daemon dispatch: t sweep_id=old item=7 step=champion_merge ====\n\
                       CHAMPION-STEP mode=pr item=7 outcome=merged\n";
-        let a = closed_step(StepRole::ChampionMerge, 7, before, "no line here\n").attributes;
+        let before =
+            format!("{before}# LOOM_CLI_START runtime=claude\nUnknown command: /loom:champion\n");
+        let a = closed_step(StepRole::ChampionMerge, 7, &before, "no line here\n").attributes;
+        assert_eq!(a["loom.step.missing_outcome.reason"], "no_outcome_line");
         assert_eq!(a[CLASS], "none");
         for key in [REASON, GATE] {
             assert!(!a.contains_key(key), "{key}");

@@ -342,6 +342,15 @@ impl SweepRegistryConfig {
         ))
     }
 
+    fn is_standard_spawn_worker(&self, path: &Path) -> bool {
+        [
+            ".loom/scripts/spawn-worker.sh",
+            "defaults/scripts/spawn-worker.sh",
+        ]
+        .iter()
+        .any(|adapter| path == self.workspace_root.join(adapter))
+    }
+
     /// Directory holding per-issue claim locks.
     #[must_use]
     pub fn locks_dir(&self) -> PathBuf {

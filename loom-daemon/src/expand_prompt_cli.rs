@@ -161,6 +161,27 @@ pub fn expand_adapter_role_prompt(
     timeout_secs: Option<&str>,
     deadline_utc: Option<&str>,
 ) -> String {
+    expand_adapter_role_prompt_with(
+        repo_root,
+        prompt,
+        profile,
+        started_utc,
+        timeout_secs,
+        deadline_utc,
+        |path| path.is_file().then(|| path.to_path_buf()),
+    )
+}
+
+/// Run the adapter's lookup against the files visible to its launch.
+pub(crate) fn expand_adapter_role_prompt_with(
+    repo_root: &Path,
+    prompt: &str,
+    profile: &str,
+    started_utc: Option<&str>,
+    timeout_secs: Option<&str>,
+    deadline_utc: Option<&str>,
+    backing: impl Fn(&Path) -> Option<PathBuf>,
+) -> String {
     if !prompt.starts_with("/loom:") || prompt.to_ascii_lowercase().starts_with("/loom:sweep") {
         return prompt.to_string();
     }
@@ -189,7 +210,7 @@ pub fn expand_adapter_role_prompt(
             repo_root.join("defaults/roles-minimal").join(&file),
         ]
         .into_iter()
-        .find(|p| p.is_file());
+        .find_map(|p| backing(&p));
     }
     if candidate.is_none() {
         candidate = [
@@ -198,13 +219,15 @@ pub fn expand_adapter_role_prompt(
             repo_root.join("defaults/roles").join(&file),
         ]
         .into_iter()
-        .find(|p| p.is_file());
+        .find_map(|p| backing(&p));
     }
 
     let Some(path) = candidate else {
         return prompt.to_string();
     };
-    let Ok(raw_body) = std::fs::read_to_string(&path) else {
+    // Read only the first file found. A read failure passes through exactly
+    // as the adapter does, even if a lower-priority file is readable.
+    let Ok(raw_body) = std::fs::read_to_string(path) else {
         return prompt.to_string();
     };
 

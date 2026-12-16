@@ -216,8 +216,8 @@ fn seat_binding_passes_every_non_state_mount_source_to_the_mount_check() {
         command: vec![],
     };
     let mut checked = Vec::new();
-    host::bind_seat_launch(
-        &mut args,
+    host::verify_seat(
+        &args.container,
         &state,
         "OpenCode",
         "opencode",
@@ -231,7 +231,8 @@ fn seat_binding_passes_every_non_state_mount_source_to_the_mount_check() {
             Ok(())
         },
     )
-    .unwrap();
+    .unwrap()
+    .bind(&mut args);
     assert_eq!(checked, ["/ws/repo", "/opt/pdk", "/srv/ro-config"]);
     assert_eq!(args.container, "abc123", "the exec targets the inspected instance");
 }
@@ -257,17 +258,8 @@ fn seat_binding_refuses_a_missing_state_mount_in_the_kinds_words() {
              "Destination": "/home/loom/.loom-opencode-seat/data"},
         ],
     });
-    let mut args = HostArgs {
-        owner_pid: None,
-        container: "loom-opencode-session-alice".into(),
-        workdir: "/ws".into(),
-        env: vec![],
-        child_env: vec![],
-        stderr_file: None,
-        command: vec![],
-    };
-    let error = host::bind_seat_launch(
-        &mut args,
+    let error = host::verify_seat(
+        "loom-opencode-session-alice",
         &state,
         "OpenCode",
         "opencode",
@@ -280,12 +272,12 @@ fn seat_binding_refuses_a_missing_state_mount_in_the_kinds_words() {
             unreachable!("a missing state mount must refuse before the mount check")
         },
     )
-    .unwrap_err();
+    .err()
+    .expect("missing config mount must fail validation");
     assert_eq!(
         error.to_string(),
         "OpenCode seat does not mount its registered config directory"
     );
-    assert_eq!(args.container, "loom-opencode-session-alice", "nothing was bound");
 }
 
 /// #17271: `forward_gateway_env` forwards `LOOM_GH_GATEWAY_DIR` by name into

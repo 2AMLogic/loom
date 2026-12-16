@@ -710,7 +710,8 @@ fn a_transition_is_emitted_once_per_process_and_a_close_once_per_record() {
 
 #[test]
 fn a_granted_doctor_step_s_prompt_carries_the_flag_and_the_scope() {
-    use crate::sweep_registry::step_spawn::granted_cycle_prompt;
+    use crate::step_role::StepRole;
+    use crate::sweep_registry::step_spawn::step_prompt;
     let g = Grant {
         head: H1.into(),
         scope: "Fix only the ee key's finding\non the bias relay.".into(),
@@ -718,22 +719,23 @@ fn a_granted_doctor_step_s_prompt_carries_the_flag_and_the_scope() {
         by: "rjwalters".into(),
         at: 0,
     };
-    let prompt = granted_cycle_prompt("/loom:doctor 21", &g);
+    let prompt = step_prompt(21, StepRole::Doctor, Some(&g));
     let mut lines = prompt.lines();
     assert_eq!(lines.next(), Some("/loom:doctor 21 --cycle-grant"));
     assert!(prompt.contains(&format!("from rjwalters at {H1}")));
     assert!(prompt.contains("--cycle-grant-id 3"));
     assert!(prompt.ends_with(&g.scope));
-    let bare = granted_cycle_prompt(
-        "/loom:doctor 21",
-        &Grant {
+    let bare = step_prompt(
+        21,
+        StepRole::Doctor,
+        Some(&Grant {
             scope: String::new(),
             ..g
-        },
+        }),
     );
     assert!(bare.contains("named no"), "{bare}");
     assert_eq!(
-        crate::step_role::StepRole::Doctor.prompt(21),
+        step_prompt(21, StepRole::Doctor, None),
         "/loom:doctor 21",
         "an ordinary step is unchanged"
     );

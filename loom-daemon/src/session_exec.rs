@@ -3,6 +3,7 @@
 //! setsid/double-fork descendants owned until they have all been reaped.
 
 mod claude;
+pub(crate) use claude::{verified_container as verified_claude_container, EXPECTED_CONTAINER_ENV};
 mod host;
 #[cfg(test)]
 pub(crate) use host::exec_command;
