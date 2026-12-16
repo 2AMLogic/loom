@@ -3,6 +3,7 @@
 //! responsible for deadlines/process-group teardown. Models are profiles, not adapters.
 pub mod cargo_debuginfo;
 mod claim_owned;
+pub(crate) mod claude_ephemeral;
 pub mod containment;
 // `pub(crate)` rather than private since #8436: `runtime_preference::
 // availability` mirrors `credential::resolve`'s ladder to decide whether a

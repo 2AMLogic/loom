@@ -2357,12 +2357,16 @@ fn claude_command_sources_and_fallback_on_production_step_spawn() {
         "CLAUDE_CONFIG_DIR",
         "LOOM_PROMPT_PROFILE",
         "LOOM_SPAWN_CONTAINERIZED",
+        "LOOM_SWEEP_CREDENTIAL_PROXY",
         "LOOM_CLAUDE_SEAT_ACTIVE",
         "LOOM_PRIVATE_LEASE_FD",
         "LOOM_SPAWN_NO_EXPORT",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "LOOM_TOKEN_NAME",
         "LOOM_RESUME_ACCOUNT",
+        crate::session_exec::EXPECTED_CONTAINER_ENV,
+        "CARGO_TARGET_DIR",
+        crate::worktree_ops::cargo_target::provision::ENABLE_ENV,
         "LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES",
         "LOOM_STEP_SESSION_RESUME",
         crate::runtime_preference::ceiling::MAX_CONCURRENT_ENV,
@@ -2386,6 +2390,8 @@ fn claude_command_sources_and_fallback_on_production_step_spawn() {
         ("seat-image-oversize", None),
         ("seat-relative-link", Some("claude")),
         ("seat-unmounted-project", None),
+        ("seat-invalid-home", None),
+        ("seat-invalid-posture", None),
         ("seat-exec-failed", None),
         ("inline", Some("claude")),
         ("resume", Some("claude")),
@@ -2395,6 +2401,9 @@ fn claude_command_sources_and_fallback_on_production_step_spawn() {
         ("ephemeral-project-link-outside", None),
         ("ephemeral-inline-link-outside", None),
         ("ephemeral-workspace-config", Some("claude")),
+        ("ephemeral-cargo-config", Some("claude")),
+        ("ephemeral-cargo-worktree", Some("claude")),
+        ("ephemeral-cargo-shared-with-worktree", None),
         ("missing", None),
         ("fallback", Some("codex")),
         ("pinned", None),
@@ -2405,13 +2414,19 @@ fn claude_command_sources_and_fallback_on_production_step_spawn() {
         let ws = tempfile::tempdir_in(checkouts.path()).unwrap();
         let home = tempdir().unwrap();
         let _home = EnvGuard::set("HOME", home.path());
-        let override_home = if case == "ephemeral-workspace-config" {
-            ws.path().join("claude-config")
-        } else {
-            home.path().join("config")
+        let per_worktree =
+            matches!(case, "ephemeral-cargo-worktree" | "ephemeral-cargo-shared-with-worktree");
+        let override_home = match case {
+            "ephemeral-workspace-config" => ws.path().join("claude-config"),
+            "ephemeral-cargo-worktree" => home.path().join("wt/issue-17411/config"),
+            _ => home.path().join("config"),
         };
         let _override =
             (case != "home").then(|| EnvGuard::set("CLAUDE_CONFIG_DIR", &override_home));
+        let _cargo_target = case.starts_with("ephemeral-cargo-").then(|| {
+            std::fs::write(ws.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+            EnvGuard::set("CARGO_TARGET_DIR", home.path())
+        });
         let reservations = home.path().join("backstop");
         let _leases =
             EnvGuard::set(crate::runtime_preference::ceiling::LEASE_DIR_ENV, &reservations);
@@ -2428,7 +2443,7 @@ fn claude_command_sources_and_fallback_on_production_step_spawn() {
         let _pin = (case == "pinned").then(|| EnvGuard::set("LOOM_RUNTIME_BUILDER", "claude"));
         let _small = matches!(case, "oversize" | "seat-image-oversize")
             .then(|| EnvGuard::set("LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES", "4"));
-        let (reg, calls, record, _) = lease_order_dispatch_registry(ws.path(), &[]);
+        let (mut reg, calls, record, _) = lease_order_dispatch_registry(ws.path(), &[]);
         let captain = (case == "pinned").then(|| {
             crate::fleet_dispatch::worker::reset_for_test();
             captain::granted()
@@ -2438,11 +2453,17 @@ fn claude_command_sources_and_fallback_on_production_step_spawn() {
             scripts.join("spawn-claude.sh"),
             r#"#!/bin/sh
 printf '%s' "$LOOM_RUNTIME_PREFERENCE_MARKER" >preference.log
+printf '%s' "${LOOM_CLAUDE_EXPECTED_CONTAINER_ID:-}" >seat-container.log
 printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocations.log
 "#,
         )
         .unwrap();
         std::fs::copy(scripts.join("spawn-claude.sh"), scripts.join("spawn-codex.sh")).unwrap();
+        if per_worktree {
+            let spawn_worker = scripts.join("spawn-worker.sh");
+            std::fs::copy(scripts.join("spawn-claude.sh"), &spawn_worker).unwrap();
+            reg.config.spawn_bin = Some(spawn_worker);
+        }
         std::fs::write(
             ws.path().join(".loom/runtimes/codex.json"),
             r#"{"runtime":"codex","capabilities":{"worktreeIsolation":"yes","mcp":"yes"}}"#,
@@ -2494,7 +2515,12 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
             "override"
             | "host-only-on-seat"
             | "ephemeral-host-only"
-            | "ephemeral-workspace-config" => write(override_home.join(user), "user role"),
+            | "ephemeral-workspace-config"
+            | "ephemeral-cargo-config"
+            | "ephemeral-cargo-worktree"
+            | "ephemeral-cargo-shared-with-worktree" => {
+                write(override_home.join(user), "user role")
+            }
             "ephemeral-project-link-outside" => {
                 let outside = home.path().join("external-command.md");
                 write(outside.clone(), "host role");
@@ -2525,12 +2551,28 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
             pool
         });
         let docker = home.path().join("docker");
+        let container_id = "a".repeat(64);
         let _docker = EnvGuard::set(crate::docker_bin::DOCKER_BIN_ENV, &docker);
         if is_seat {
             use crate::tokens_pool::claude_seat::CONTAINER_CLAUDE_HOME;
             use std::os::unix::fs::symlink;
 
             write(seat_root.join("fake/.session-managed.json"), "{}");
+            let registered_home = seat_root.join("fake/home");
+            std::fs::create_dir_all(&registered_home).unwrap();
+            let mut mounts = vec![serde_json::json!({
+                "Type":"bind", "Source": if case == "seat-invalid-home" {
+                    home.path().canonicalize().unwrap()
+                } else {
+                    registered_home.canonicalize().unwrap()
+                },
+                "Destination": CONTAINER_CLAUDE_HOME, "RW":true
+            })];
+            if case != "seat-unmounted-project" {
+                mounts.push(serde_json::json!({
+                    "Type":"bind", "Source":ws.path(), "Destination":ws.path(), "RW":true
+                }));
+            }
             // Model the exec filesystem in a separate tree. Translate the
             // exec arguments to that tree and run the actual probe there.
             let filesystem = docker.with_extension("fs");
@@ -2545,7 +2587,10 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
             }
             let library = checkouts.path().join("role-library");
             match case {
-                "private-seat" | "seat-exec-failed" => write(seat_home.join(user), "seat role"),
+                "private-seat"
+                | "seat-exec-failed"
+                | "seat-invalid-home"
+                | "seat-invalid-posture" => write(seat_home.join(user), "seat role"),
                 "seat-unmounted-sibling" => {
                     write(library.join("builder.md"), "sibling role");
                     symlink(in_seat(&library), commands.join("loom")).unwrap();
@@ -2554,8 +2599,11 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
                     write(library.join("builder.md"), "read-only role");
                     let child = in_seat(Path::new("/opt/loom-role-library"));
                     std::fs::create_dir_all(child.parent().unwrap()).unwrap();
-                    symlink(library, &child).unwrap();
+                    symlink(&library, &child).unwrap();
                     symlink(child, commands.join("loom")).unwrap();
+                    mounts.push(serde_json::json!({
+                        "Type":"bind", "Source":library, "Destination":"/opt/loom-role-library", "RW":false
+                    }));
                 }
                 "seat-image-command" => {
                     let child = in_seat(Path::new("/opt/loom-roles"));
@@ -2577,13 +2625,33 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
                 }
                 _ => {}
             }
+            let inspect = serde_json::json!([{
+                "Id": container_id, "Image": "sha256:fixture",
+                "State": {"Running":true},
+                "Config":{"Image":"fixture/session", "Labels":{
+                    "loom.session-runtime":"claude", "loom.containment":"claude-session",
+                    "loom.session-posture":"container-boundary-v1"
+                }},
+                "HostConfig":{"Privileged":case == "seat-invalid-posture", "CapDrop":["ALL"],
+                              "SecurityOpt":["no-new-privileges"]},
+                "Mounts":mounts
+            }]);
+            write(docker.with_extension("inspect"), &inspect.to_string());
+            write(docker.with_extension("id"), &container_id);
             if case == "seat-exec-failed" {
-                write(docker.clone(), "#!/bin/sh\nexit 1\n");
-            } else {
-                write(
-                    docker.clone(),
-                    r#"#!/bin/sh
-[ "$1" = exec ] && [ "$2" = loom-claude-session-fake ] && [ "$3" = env ] || exit 1
+                write(docker.with_extension("fail"), "");
+            }
+            write(
+                docker.clone(),
+                r#"#!/bin/sh
+if [ "$1" = inspect ]; then
+    [ "$*" = "inspect --type container loom-claude-session-fake" ] || exit 1
+    printf 'inspect\n' >>"$0.calls"
+    exec cat "$0.inspect"
+fi
+[ "$1" = exec ] || exit 1
+printf 'exec %s\n' "$2" >>"$0.calls"
+[ "$2" = "$(cat "$0.id")" ] && [ "$3" = env ] && [ ! -e "$0.fail" ] || exit 1
 shift 3
 while [ "${1#*=}" != "$1" ]; do export "$1"; shift; done
 [ "$1" = /bin/bash ] && [ "$2" = -c ] && [ "$4" = loom-role-probe ] || exit 1
@@ -2592,8 +2660,7 @@ export LOOM_DAEMON_BIN="$0.fs/no-native-expander"
 unset LOOM_DAEMON_SELF_BIN
 exec "$1" "$2" "$3" "$4" "$0.fs$5" "$0.fs$6" "$7" "$8"
 "#,
-                );
-            }
+            );
             std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let profile = if inline_from_image
@@ -2615,6 +2682,7 @@ exec "$1" "$2" "$3" "$4" "$0.fs$5" "$0.fs$6" "$7" "$8"
         write_config(
             ws.path(),
             &serde_json::json!({
+                "cargo":{"perWorktreeTargetDir":per_worktree},
                 "autonomous":{"stepSessionResume":{"enabled":case == "resume"}},
                 "fleetDispatch":{"enabled":captain.is_some(),"url":captain.as_ref().map(|s| s.url())},
                 "runtimes":{
@@ -2631,6 +2699,17 @@ exec "$1" "$2" "$3" "$4" "$0.fs$5" "$0.fs$6" "$7" "$8"
             request.exclude_runtimes.push("codex".into());
         }
         let (result, signals) = capture(|| SweepRegistry::spawn_step_unlocked(&reg, &request));
+        if is_seat {
+            let calls = std::fs::read_to_string(docker.with_extension("calls")).unwrap();
+            if matches!(
+                case,
+                "seat-invalid-home" | "seat-invalid-posture" | "seat-unmounted-project"
+            ) {
+                assert_eq!(calls, "inspect\n", "{case}");
+            } else {
+                assert_eq!(calls, format!("inspect\nexec {container_id}\n"), "{case}");
+            }
+        }
         let span = signals
             .spans
             .iter()
@@ -2643,6 +2722,12 @@ exec "$1" "$2" "$3" "$4" "$0.fs$5" "$0.fs$6" "$7" "$8"
             let account = mixed_account.unwrap_or(if is_seat { "fake" } else { "none" });
             let invocation = assert_child_wrote(&record, runtime);
             assert_eq!(invocation, format!("{runtime} {account}\n"), "{case}");
+            let expected_id = if is_seat { &container_id } else { "" };
+            assert_eq!(
+                std::fs::read_to_string(ws.path().join("seat-container.log")).unwrap(),
+                expected_id,
+                "{case}",
+            );
             if mixed_account.is_some() {
                 use crate::tokens_pool::select::{select_launch_seat, LaunchSeatRequest};
                 let (_, pin) = invocation.trim_end().split_once(' ').unwrap();

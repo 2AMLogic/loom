@@ -59,7 +59,7 @@ impl SweepRegistry {
     /// freshly pinned id. Everything else (log, model, credentials, runtime
     /// pin, process group, provenance) is the ordinary dispatch.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub(crate) fn spawn_child_process_for(
+    pub(super) fn spawn_child_process_for(
         &self,
         kind: &SweepKind,
         log_path: &Path,
@@ -70,7 +70,7 @@ impl SweepRegistry {
         runtime_admission: Option<&crate::runtime_admission::ResolvedRuntime>,
         selection: Option<&crate::tokens_pool::private_workspace::dispatch::Selection>,
         resume: Option<&super::resume_handle::RollResumeLaunch>,
-        claude_account: Option<&str>,
+        claude_command: Option<&super::step_spawn::claude_command::ClaudeCommand>,
         cycle_grant: Option<(&crate::champion_hold::doctor_grant::Grant, uuid::Uuid)>,
     ) -> Result<SpawnedChild> {
         let spawn_bin = self.config.resolve_spawn_bin()?;
@@ -467,15 +467,16 @@ impl SweepRegistry {
         }
         // The same account pin that keeps a resume with its transcript keeps
         // a fresh slash invocation with the command in its selected home.
-        if let Some(account) = claude_account {
+        if let Some(account) = claude_command.and_then(|command| command.account.as_deref()) {
             cmd.env(crate::roll_pause::resume::RESUME_ACCOUNT_ENV, account);
         }
-        let standard_worker = [
-            ".loom/scripts/spawn-worker.sh",
-            "defaults/scripts/spawn-worker.sh",
-        ]
-        .iter()
-        .any(|path| spawn_bin == self.config.workspace_root.join(path));
+        let expected_seat = crate::session_exec::EXPECTED_CONTAINER_ENV;
+        // Only the fresh step that checked this instance carries the pin.
+        cmd.env_remove(expected_seat);
+        if let Some(id) = claude_command.and_then(|command| command.container_id.as_deref()) {
+            cmd.env(expected_seat, id);
+        }
+        let standard_worker = self.config.is_standard_spawn_worker(&spawn_bin);
         let rejection = rejection::Receiver::prepare(
             &mut cmd,
             matches!(kind, SweepKind::Step { .. }) && standard_worker,

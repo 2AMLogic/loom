@@ -6,15 +6,17 @@ use crate::runtime_preference::ContainmentPreparer;
 use crate::sweep_registry::resume_handle::RollResumeLaunch;
 use crate::tokens_pool::session_lifecycle::{ContainerRunner, ProcessContainerRunner};
 use crate::tokens_pool::{claude_seat, private_workspace::containment::Preparer};
+use crate::worker_spawn::claude_ephemeral;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub(crate) const UNRESOLVED: &str = "command_unresolved";
 
 #[derive(Debug, Default)]
-pub(super) struct ClaudeCommand {
+pub(in crate::sweep_registry) struct ClaudeCommand {
     pub resume: Option<RollResumeLaunch>,
     pub account: Option<String>,
+    pub container_id: Option<String>,
     pub skipped: bool,
 }
 
@@ -48,6 +50,7 @@ impl ContainmentPreparer for StepPreparer<'_> {
         drawn: Option<&str>,
     ) -> Result<(), RuntimeRejection> {
         self.command.account = None;
+        self.command.container_id = None;
         if admitted.runtime != "claude" {
             self.command.resume = None;
             return self.seats.reserve_seat(admitted, drawn);
@@ -91,30 +94,56 @@ impl ContainmentPreparer for StepPreparer<'_> {
             )
         };
         let available = if let Some(name) = seat {
-            seat_has_command(name, root, &project, &prompt(), model.as_deref(), role)
+            self.command.container_id = crate::session_exec::verified_claude_container(name, root)
+                .ok()
+                .filter(|id| {
+                    seat_has_command(id, root, &project, &prompt(), model.as_deref(), role)
+                });
+            self.command.container_id.is_some()
         } else {
             let ephemeral = !inside
                 && crate::observability::agent_relay::containerized(
                     &std::process::Command::new(&admitted.adapter),
                     root,
                 );
-            let workspace_mount = [(root.clone(), root.clone())];
+            let mounts = ephemeral.then(|| {
+                let proxy = claude_ephemeral::credential_proxy_enabled(root);
+                let worker_step = self
+                    .config
+                    .resolve_spawn_bin()
+                    .is_ok_and(|path| self.config.is_standard_spawn_worker(&path))
+                    .then_some((self.request.item, role));
+                let binds = claude_ephemeral::Mounts::for_step(root, worker_step, proxy)
+                    .binds
+                    .into_iter()
+                    .map(|bind| (bind.source, bind.destination))
+                    .collect::<Vec<_>>();
+                let masked = if proxy {
+                    crate::worker_spawn::egress_proxy::exec::masked_pool_dirs(root, |name| {
+                        std::env::var_os(name)
+                    })
+                } else {
+                    Vec::new()
+                };
+                (binds, masked)
+            });
             let backing = |path: &Path| {
-                if ephemeral {
-                    resolve_in_mounts(path, &workspace_mount)
+                if let Some((binds, masked)) = &mounts {
+                    resolve_in_mounts(path, binds, masked)
                 } else {
                     path.is_file().then(|| path.to_path_buf())
                 }
             };
             let visible =
                 |path: &Path| backing(path).is_some_and(|host| std::fs::File::open(host).is_ok());
-            let home = std::env::var_os("CLAUDE_CONFIG_DIR")
-                .filter(|v| !v.is_empty())
-                .map(|v| root.join(v))
-                .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))
-                // An outside host directory can link into a mount and still
-                // be absent at the path Claude looks up in the container.
-                .filter(|home| !ephemeral || home.starts_with(root));
+            let home = if ephemeral {
+                Some(claude_ephemeral::config_home(root))
+            } else {
+                std::env::var_os("CLAUDE_CONFIG_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(|v| root.join(v))
+                    .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))
+            };
             visible(&project)
                 || home.is_some_and(|home| {
                     visible(
@@ -167,7 +196,7 @@ LC_ALL=C
 "#;
 
 fn seat_has_command(
-    name: &str,
+    container_id: &str,
     root: &Path,
     project: &Path,
     prompt: &str,
@@ -210,7 +239,7 @@ fn seat_has_command(
         model.unwrap_or(""),
     ]);
     ProcessContainerRunner
-        .exec_capture(&claude_seat::container_name(name), &argv, Duration::from_secs(15))
+        .exec_capture(container_id, &argv, Duration::from_secs(15))
         .is_ok_and(|result| result.success)
 }
 
@@ -226,7 +255,11 @@ fn has_seats(root: &Path) -> bool {
 /// step through `mounts` (host source, child destination) so absolute and
 /// relative links resolve against the child's filesystem, not the host's.
 /// Returns the host file backing the final target, if every hop is mounted.
-fn resolve_in_mounts(path: &Path, mounts: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
+fn resolve_in_mounts(
+    path: &Path,
+    mounts: &[(PathBuf, PathBuf)],
+    masked: &[PathBuf],
+) -> Option<PathBuf> {
     let to_host = |child: &Path| {
         mounts
             .iter()
@@ -261,6 +294,9 @@ fn resolve_in_mounts(path: &Path, mounts: &[(PathBuf, PathBuf)]) -> Option<PathB
             }
             if matches!(comp, std::path::Component::RootDir) {
                 continue;
+            }
+            if masked.iter().any(|mount| walked.starts_with(mount)) {
+                return None; // An empty tmpfs hides the host directory.
             }
             let Some(host) = to_host(&walked) else {
                 // An unmounted ancestor directory: only fine while walking to
@@ -371,9 +407,9 @@ mod tests {
             (other.clone(), other.clone()),
         ];
         let child = Path::new(claude_seat::CONTAINER_CLAUDE_HOME).join("commands/loom/builder.md");
-        assert!(resolve_in_mounts(&child, &mounts).is_some());
+        assert!(resolve_in_mounts(&child, &mounts, &[]).is_some());
         // Without the second checkout mounted, the child cannot read it.
-        assert!(resolve_in_mounts(&child, &mounts[..1]).is_none());
+        assert!(resolve_in_mounts(&child, &mounts[..1], &[]).is_none());
     }
 
     #[test]
@@ -386,7 +422,7 @@ mod tests {
         symlink(home.join("store"), home.join("commands/loom")).unwrap();
         let mounts = vec![(home.clone(), PathBuf::from(claude_seat::CONTAINER_CLAUDE_HOME))];
         let child = Path::new(claude_seat::CONTAINER_CLAUDE_HOME).join("commands/loom/builder.md");
-        assert!(resolve_in_mounts(&child, &mounts).is_none());
+        assert!(resolve_in_mounts(&child, &mounts, &[]).is_none());
     }
 
     #[test]
@@ -400,7 +436,7 @@ mod tests {
         symlink(inside, home.join("commands/loom")).unwrap();
         let mounts = vec![(home.clone(), PathBuf::from(claude_seat::CONTAINER_CLAUDE_HOME))];
         let child = Path::new(claude_seat::CONTAINER_CLAUDE_HOME).join("commands/loom/builder.md");
-        assert!(resolve_in_mounts(&child, &mounts).is_some());
+        assert!(resolve_in_mounts(&child, &mounts, &[]).is_some());
     }
 
     #[test]
@@ -415,8 +451,8 @@ mod tests {
         symlink(ws.join("cmds/builder.md"), alias.join("builder.md")).unwrap();
         symlink(alias.join("builder.md"), ws.join("builder.md")).unwrap();
         let mounts = [(ws.clone(), ws.clone())];
-        assert!(resolve_in_mounts(&ws.join("builder.md"), &mounts).is_none());
-        assert!(resolve_in_mounts(&ws.join("cmds/builder.md"), &mounts).is_some());
+        assert!(resolve_in_mounts(&ws.join("builder.md"), &mounts, &[]).is_none());
+        assert!(resolve_in_mounts(&ws.join("cmds/builder.md"), &mounts, &[]).is_some());
     }
 
     #[test]
@@ -428,7 +464,7 @@ mod tests {
         std::fs::write(real.join("builder.md"), "x").unwrap();
         symlink(&real, &ws).unwrap();
         let mounts = [(ws.clone(), ws.clone())];
-        assert!(resolve_in_mounts(&ws.join("builder.md"), &mounts).is_some());
+        assert!(resolve_in_mounts(&ws.join("builder.md"), &mounts, &[]).is_some());
     }
 
     #[test]
@@ -438,7 +474,7 @@ mod tests {
         std::fs::write(&source, "role").unwrap();
         let dest = Path::new("/opt/roles/builder.md");
         let mounts = [(source.clone(), dest.to_path_buf())];
-        assert_eq!(resolve_in_mounts(dest, &mounts), Some(source));
+        assert_eq!(resolve_in_mounts(dest, &mounts, &[]), Some(source));
     }
 
     #[test]
@@ -451,12 +487,12 @@ mod tests {
         symlink("builder.md/", ws.join("directory-link.md")).unwrap();
         let mounts = [(ws.to_path_buf(), dest.to_path_buf())];
         assert_eq!(
-            resolve_in_mounts(&dest.join("dir/../builder.md"), &mounts),
+            resolve_in_mounts(&dest.join("dir/../builder.md"), &mounts, &[]),
             Some(ws.join("builder.md")),
         );
-        assert!(resolve_in_mounts(&dest.join("missing/../builder.md"), &mounts).is_none());
-        assert!(resolve_in_mounts(&dest.join("builder.md/../builder.md"), &mounts).is_none());
-        assert!(resolve_in_mounts(&dest.join("directory-link.md"), &mounts).is_none());
+        assert!(resolve_in_mounts(&dest.join("missing/../builder.md"), &mounts, &[]).is_none());
+        assert!(resolve_in_mounts(&dest.join("builder.md/../builder.md"), &mounts, &[]).is_none());
+        assert!(resolve_in_mounts(&dest.join("directory-link.md"), &mounts, &[]).is_none());
     }
 
     #[test]
@@ -477,7 +513,7 @@ mod tests {
             None,
             None,
             None,
-            |p| resolve_in_mounts(p, &mounts),
+            |p| resolve_in_mounts(p, &mounts, &[]),
         );
         assert_eq!(out, "/loom:builder 1");
     }

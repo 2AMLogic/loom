@@ -117,7 +117,7 @@ use crate::tokens_pool::private_workspace::{containment::Preparer, JobKind};
 mod builder_pr_recovery;
 mod builder_rollback;
 pub(crate) mod capture;
-mod claude_command;
+pub(super) mod claude_command;
 pub(crate) use claude_command::UNRESOLVED;
 pub mod draw_claims;
 pub mod ended;
@@ -897,7 +897,7 @@ impl SweepRegistry {
                 launch.admission.admitted.as_ref(),
                 launch.selection.as_ref(),
                 resume,
-                launch.command.account.as_deref(),
+                Some(&launch.command),
                 request.cycle_grant.as_ref().zip(refusal_nonce),
             )
         };
