@@ -1163,19 +1163,16 @@ them as follows:
   supported. An operator extra mount can never squat the `/mirrors`
   namespace. A borrowed-from clone whose mirror bind cannot be restored
   refuses the recreation rather than dangling (`mirror::ensure_bound`).
-  With `accounts.session.objectMirrors` back off, the seat's next
-  recreation carries no binds, and a clone that already borrows its own
-  canonical mirror is made self-owned at preparation instead of being
-  refused for good (`repository::recover_unbound_borrower`, #17459): origin
-  is read once more through the same verified route, its objects are copied
-  in, the stale tracking refs go as `fetch --prune` would take them, and
-  `fsck --connectivity-only --no-reflogs --cache` from every worktree
-  proves the clone connects before the alternate is removed — all under the
-  account lease, keeping every branch, worktree and edit. Origin cannot
-  supply every object the clone references (a branch squash-merged and
-  deleted since the seat borrowed it) → the clone is left borrowing and
-  preparation refuses with the remedy (recreate the seat with the bind, or
-  remove the clone by hand). Any other alternate — another repository's
+  A seat prepared without a bind can recover a clone that borrows its own
+  canonical mirror (#17459). Under the account lease, the worker stages
+  origin's objects through the verified route and checks connectivity for local
+  refs, every saved stash, and each worktree's HEAD and index. The check uses
+  current origin tips in place of obsolete tracking tips. After validation,
+  the worker installs the objects, updates and prunes the tracking refs in one
+  transaction, and removes the alternate. If a required object is unavailable,
+  the clone keeps borrowing and preparation refuses. Restore the bind if the
+  host mirror still has the missing objects, or inspect the local work before
+  removing references or replacing the clone. Any other alternate — another repository's
   mirror, a second entry, an arbitrary path — is refused fail-closed at
   preparation (`repository::verify_alternates`) — "workspace must own a
   real clone and private Git objects; its object alternate is not

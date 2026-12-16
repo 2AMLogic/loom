@@ -13,6 +13,7 @@ use serial_test::serial;
 
 const CANONICAL: &str = "https://forge.example/acme/widget";
 const ACCOUNT: &str = "fixture";
+const SAVED_ALTERNATE: &str = ".git/objects/info/alternates.loom-recovering";
 
 fn no_finished_pr(_: &Path, _: &str, _: &str, _: &str) -> bool {
     false
@@ -249,7 +250,7 @@ impl BorrowingSeat {
         std::fs::remove_dir_all(&self.host_mirror).unwrap();
     }
 
-    /// The staging clone of a recovery and where its removal renames it.
+    /// The staging directory and the former cleanup path.
     fn recovery_dirs(&self) -> (PathBuf, PathBuf) {
         let name = match self.layout {
             Layout::Primary => "repo".to_owned(),
@@ -284,6 +285,33 @@ impl BorrowingSeat {
 
     fn objects_dir(&self) -> PathBuf {
         self.repo().join(".git/objects")
+    }
+
+    fn tracking_refs(&self) -> String {
+        git(
+            &self.repo(),
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/remotes/origin/",
+            ],
+        )
+    }
+
+    fn restore_test_mirror(&self) {
+        self.write_alternate(&self.repo(), &self.host_mirror.join("objects").display().to_string());
+    }
+
+    fn remove_feature_worktree(&self, work: &LocalWork) {
+        self.restore_test_mirror();
+        let repo = self.repo();
+        git(&repo, &["worktree", "remove", work.worktree.to_str().unwrap()]);
+        git(&repo, &["branch", "-D", "feature/issue-7"]);
+        self.write_alternate(&repo, &self.canonical());
+    }
+
+    fn push_origin(&self, refspec: &str) {
+        git(&self.origin_work, &["push", "-q", self.origin.to_str().unwrap(), refspec]);
     }
 
     /// Every object file of the clone, packs and loose objects alike, as
@@ -388,7 +416,7 @@ impl BorrowingSeat {
         let info = repo.join(".git/objects/info");
         assert!(!self.host_mirror.exists(), "no mirror is in reach of this proof");
         assert!(!info.join("alternates").exists(), "the alternate is gone");
-        assert!(!repo.join(repository::RECOVERY_SET_ASIDE).exists());
+        assert!(!repo.join(SAVED_ALTERNATE).exists());
         assert!(!repo.join(repository::MIRROR_MIGRATED).exists());
         // What `containment::in_bound_container` asks of the clone at
         // admission: no alternate at all is the always-supported shape.
@@ -436,7 +464,7 @@ impl BorrowingSeat {
     fn assert_still_borrowing(&self, work: &LocalWork) {
         let repo = self.repo();
         assert_eq!(self.alternate(&repo), format!("{}\n", self.canonical()));
-        assert!(!repo.join(repository::RECOVERY_SET_ASIDE).exists());
+        assert!(!repo.join(SAVED_ALTERNATE).exists());
         assert!(
             repository::verify_alternates(&repo, None).is_err(),
             "no partial replacement was published: the clone still borrows"
@@ -448,7 +476,7 @@ impl BorrowingSeat {
         );
         let (staging, garbage) = self.recovery_dirs();
         assert!(!staging.exists() && !garbage.exists(), "no staging residue");
-        self.write_alternate(&repo, &self.host_mirror.join("objects").display().to_string());
+        self.restore_test_mirror();
         assert_eq!(git(&repo, &["rev-parse", "unpublished"]), work.unpublished);
         git(&repo, &["fsck", "--full"]);
     }
@@ -571,15 +599,23 @@ fn an_object_origin_no_longer_serves_refuses_with_the_remedy_and_keeps_the_clone
             seat.drop_host_mirror();
         }
 
-        let failure = seat
-            .prepare()
-            .expect_err("a dropped object cannot be restored");
-        let text = failure.to_string();
-        assert!(text.contains(repository::UNBOUND_BORROWER), "{text}");
-        assert!(text.contains("recreate the seat with its mirror bind"), "{text}");
-        assert!(text.contains(&format!("accounts session attach {}", seat.account)), "{text}");
-        assert!(text.contains("git fsck --connectivity-only --no-reflogs"), "{text}");
-        assert!(!text.contains(SEAT_DIRTY_REASON), "{text}");
+        let refs = seat.tracking_refs();
+        let objects = seat.object_files();
+        for revision in ["first retry", "second retry"] {
+            seat.advance_origin(revision);
+            let failure = seat
+                .prepare()
+                .expect_err("a dropped object cannot be restored");
+            let text = failure.to_string();
+            assert!(text.contains(repository::UNBOUND_BORROWER), "{text}");
+            assert!(text.contains("recreate the seat with its mirror bind"), "{text}");
+            assert!(text.contains(&format!("accounts session attach {}", seat.account)), "{text}");
+            assert!(text.contains("git fsck --connectivity-only --no-reflogs"), "{text}");
+            assert!(!text.contains(SEAT_DIRTY_REASON), "{text}");
+            assert_eq!(seat.tracking_refs(), refs, "proof refusal keeps all tracking refs");
+            assert_eq!(seat.object_files(), objects, "proof refusal installs no origin packs");
+            assert!(!seat.recovery_dirs().0.exists(), "the refused proof's snapshot is discarded");
+        }
 
         if host_mirror {
             // Restoring the mirror (what recreating the seat with the bind
@@ -588,11 +624,94 @@ fn an_object_origin_no_longer_serves_refuses_with_the_remedy_and_keeps_the_clone
         } else {
             let repo = seat.repo();
             assert_eq!(seat.alternate(&repo), format!("{}\n", seat.canonical()));
-            assert!(!repo.join(repository::RECOVERY_SET_ASIDE).exists());
+            assert!(!repo.join(SAVED_ALTERNATE).exists());
             assert!(repository::verify_alternates(&repo, None).is_err());
             seat.assert_dirty_files(&work);
         }
     }
+}
+
+#[test]
+#[serial(private_workspace_fork)]
+fn an_older_stash_blocks_recovery_until_its_base_is_available() {
+    let _fork = super::tests::fork_guard();
+    let (seat, work) = BorrowingSeat::new(Layout::Primary, false);
+    seat.remove_feature_worktree(&work);
+    let repo = seat.repo();
+    seat.restore_test_mirror();
+    for (branch, base, body) in [
+        ("old-stash-base", "origin/feat", "old stash content"),
+        ("new-stash-base", "origin/main", "new stash content"),
+    ] {
+        git(&repo, &["switch", "-c", branch, base]);
+        std::fs::write(repo.join("fixture"), body).unwrap();
+        git(&repo, &["stash", "push", "-m", branch]);
+    }
+    git(&repo, &["branch", "-D", "old-stash-base"]);
+    let older = git(&repo, &["stash", "show", "-p", "stash@{1}"]);
+    let newer = git(&repo, &["stash", "show", "-p", "stash@{0}"]);
+    assert!(older.contains("old stash content") && newer.contains("new stash content"));
+    seat.write_alternate(&repo, &seat.canonical());
+    seat.push_origin(":feat");
+
+    let refs = seat.tracking_refs();
+    let objects = seat.object_files();
+    let failure = seat
+        .prepare()
+        .expect_err("the older stash's base is unavailable");
+    assert!(
+        failure
+            .to_string()
+            .contains("could not prove local work connects"),
+        "{failure}"
+    );
+    assert_eq!(seat.tracking_refs(), refs);
+    assert_eq!(seat.object_files(), objects);
+    assert_eq!(seat.alternate(&repo), format!("{}\n", seat.canonical()));
+
+    seat.push_origin("feat:feat");
+    seat.drop_host_mirror();
+    assert!(seat.prepare().unwrap().recovered);
+    assert_eq!(git(&repo, &["stash", "show", "-p", "stash@{1}"]), older);
+    assert_eq!(git(&repo, &["stash", "show", "-p", "stash@{0}"]), newer);
+    git(&repo, &["fsck", "--full"]);
+}
+
+#[test]
+#[serial(private_workspace_fork)]
+fn a_force_pushed_tracking_tip_is_updated_with_the_prune_in_one_transaction() {
+    let _fork = super::tests::fork_guard();
+    let (seat, work) = BorrowingSeat::new(Layout::Primary, false);
+    seat.remove_feature_worktree(&work);
+    let replacement = seat.advance_origin("replacement");
+    seat.push_origin("+main:feat");
+    seat.drop_host_mirror();
+    let repo = seat.repo();
+
+    let refs = seat.tracking_refs();
+    let objects = seat.object_files();
+    let lock = repo.join(".git/refs/remotes/origin/retired.lock");
+    std::fs::write(&lock, "").unwrap();
+    let failure = seat
+        .prepare()
+        .expect_err("a locked ref prevents the whole transaction");
+    assert!(
+        failure
+            .to_string()
+            .contains("could not reconcile origin tracking refs"),
+        "{failure}"
+    );
+    assert_eq!(seat.tracking_refs(), refs);
+    assert_eq!(seat.object_files(), objects);
+    assert_eq!(seat.alternate(&repo), format!("{}\n", seat.canonical()));
+    std::fs::remove_file(lock).unwrap();
+
+    assert!(seat.prepare().unwrap().recovered);
+    assert_eq!(git(&repo, &["rev-parse", "origin/feat"]), replacement);
+    assert!(!seat.tracking_refs().contains("origin/retired"));
+    assert_eq!(git(&repo, &["rev-parse", "unpublished"]), work.unpublished);
+    assert!(!repo.join(".git/objects/info/alternates").exists());
+    git(&repo, &["fsck", "--connectivity-only", "--no-reflogs"]);
 }
 
 /// AC3: a recovery killed at any point is resumed safely by the next
@@ -603,16 +722,17 @@ fn an_object_origin_no_longer_serves_refuses_with_the_remedy_and_keeps_the_clone
 fn an_interrupted_recovery_is_resumed_by_the_next_preparation() {
     let _fork = super::tests::fork_guard();
     use repository::RecoveryStep::*;
-    for (step, alternate_set_aside, packs_copied) in [
-        (Staged, false, false),
-        (Copied, false, true),
-        (SetAside, true, true),
-        (Proven, true, true),
+    for (step, packs_copied) in [
+        (Staging, false),
+        (Staged, false),
+        (Proven, false),
+        (Copied, true),
+        (UpdatedRefs, true),
     ] {
         let (seat, work) = BorrowingSeat::new(Layout::Primary, false);
         let base = seat.advance_origin("second");
         let repo = seat.repo();
-        let (staging, garbage) = seat.recovery_dirs();
+        let (staging, _) = seat.recovery_dirs();
         let before = seat.object_files();
 
         repository::stop_recovery_after(Some(step));
@@ -625,23 +745,18 @@ fn an_interrupted_recovery_is_resumed_by_the_next_preparation() {
             "{failure}"
         );
         assert!(staging.is_dir(), "the staging clone of the interrupted run is left behind");
-        assert_eq!(
-            repo.join(".git/objects/info/alternates").exists(),
-            !alternate_set_aside,
-            "{step:?}"
-        );
-        assert_eq!(
-            repo.join(repository::RECOVERY_SET_ASIDE).exists(),
-            alternate_set_aside,
-            "{step:?}"
-        );
+        assert!(repo.join(".git/objects/info/alternates").exists(), "{step:?}");
+        assert!(!repo.join(SAVED_ALTERNATE).exists(), "{step:?}");
         assert_eq!(seat.object_files().len() > before.len(), packs_copied, "{step:?}");
 
-        // Residue of a copy killed midway and of a removal killed midway.
-        std::fs::write(seat.objects_dir().join("pack/loom-recovering-pack-x.pack"), "partial")
-            .unwrap();
-        std::fs::create_dir_all(garbage.join("objects")).unwrap();
-        std::fs::write(garbage.join("objects/partial"), "").unwrap();
+        if step == Staging {
+            // A clone can die before it has a repository or usable config.
+            std::fs::create_dir_all(staging.join("origin.git/objects")).unwrap();
+            std::fs::write(staging.join("origin.git/objects/partial"), "").unwrap();
+        } else if step == Copied {
+            std::fs::write(seat.objects_dir().join("pack/loom-recovering-pack-x.pack"), "partial")
+                .unwrap();
+        }
 
         let outcome = seat.prepare().expect("the retry completes the recovery");
         assert!(outcome.recovered, "{step:?}");
@@ -684,12 +799,56 @@ fn a_foreign_directory_at_the_staging_path_refuses_and_stays() {
     assert!(!garbage.exists());
     std::fs::remove_dir_all(&staging).unwrap();
 
+    std::fs::create_dir(&garbage).unwrap();
+    let notes = garbage.join("notes");
+    std::fs::write(&notes, "also not ours").unwrap();
     let outcome = seat
         .prepare()
         .expect("with the foreign directory gone, the recovery runs");
     assert!(outcome.recovered);
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "also not ours");
+    std::fs::remove_file(notes).unwrap();
+    std::fs::remove_dir(garbage).unwrap();
     seat.drop_host_mirror();
     seat.assert_self_owned(&work);
+}
+
+#[test]
+#[serial(private_workspace_fork)]
+fn recovery_checks_the_work_directory_and_leaves_saved_files_on_identity_refusal() {
+    let _fork = super::tests::fork_guard();
+    let (seat, _) = BorrowingSeat::new(Layout::Primary, false);
+    let outside = seat.temp().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let work = seat.volume.join("work");
+    if work.exists() {
+        std::fs::remove_dir(&work).unwrap();
+    }
+    std::os::unix::fs::symlink(&outside, &work).unwrap();
+    let failure = seat
+        .prepare()
+        .expect_err("the primary work directory is a symlink");
+    assert!(failure.to_string().contains("must be a real directory"), "{failure}");
+    assert!(outside.read_dir().unwrap().next().is_none());
+    std::fs::remove_file(&work).unwrap();
+
+    let repo = seat.repo();
+    let saved = repo.join(SAVED_ALTERNATE);
+    let contents = seat.alternate(&repo);
+    std::fs::write(&saved, &contents).unwrap();
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://forge.example/acme/other",
+        ],
+    );
+    let failure = seat.prepare().expect_err("origin was changed");
+    assert!(failure.to_string().contains("private clone origin changed"), "{failure}");
+    assert_eq!(std::fs::read_to_string(saved).unwrap(), contents);
+    assert_eq!(seat.alternate(&repo), contents);
 }
 
 /// AC4: every other unauthorized alternate keeps its refusal untouched, an
@@ -705,6 +864,7 @@ fn every_unauthorized_alternate_and_an_unverified_identity_keep_their_refusals()
     for body in [
         format!("{other}\n"),
         format!("{canonical}\n{other}\n"),
+        format!(" {canonical}\n"),
         "/tmp/objects\n".to_owned(),
     ] {
         let (seat, _) = BorrowingSeat::new(Layout::Primary, false);
