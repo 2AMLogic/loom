@@ -200,14 +200,17 @@ assert_not_contains "refusing daemon: a second draw" "$out" \
 
 echo ""
 echo "A fresh mixed-host pin reaches the stock selector..."
-mkdir -p "$STUBS/seats/other" "$STUBS/shared-pool"
+mkdir -p "$STUBS/seats/other" "$STUBS/shared-pool" "$STUBS/mixed-workspace/.loom"
 chmod 700 "$STUBS/shared-pool"
+ln -s "$SCRIPTS_DIR" "$STUBS/mixed-workspace/.loom/scripts"
+cp "$WS/.loom/config.json" "$STUBS/mixed-workspace/.loom/config.json"
 echo '{}' > "$STUBS/seats/other/.session-managed.json"
 echo -n "$OTHER_TOKEN" > "$STUBS/shared-pool/other.token"
 for account in .night -night; do
     echo -n "$PINNED_TOKEN" > "$STUBS/shared-pool/$account.token"
     chmod 600 "$STUBS/shared-pool/$account.token"
-    out="$(run_spawn LOOM_DAEMON_BIN="$DAEMON_BIN" LOOM_CLAUDE_SEAT_ROOT="$STUBS/seats" \
+    out="$(run_spawn LOOM_WORKSPACE="$STUBS/mixed-workspace" \
+        LOOM_DAEMON_BIN="$DAEMON_BIN" LOOM_CLAUDE_SEAT_ROOT="$STUBS/seats" \
         LOOM_SHARED_TOKENS_DIR="$STUBS/shared-pool" LOOM_RESUME_ACCOUNT="$account")" || true
     assert_contains "stub-claude ran" "$out" "a fresh pin to $account reaches Claude"
     if child_env_has "LOOM_TOKEN_NAME=$account"; then
