@@ -5239,14 +5239,18 @@ fn a_cycle_grant_is_read_with_the_hold_markers_and_never_off_a_stale_thread() {
     ));
     assert_eq!(classified[0].verdict, Verdict::Pass(PassReason::Blocked));
 
-    // The thread cannot be re-read after the row changes: the last markers
-    // stand in for the hold only, never for a grant.
-    row.updated_at = Some("2026-12-15T12:01:00Z".into());
+    // Gitea can retain the standing hold from the same row revision if
+    // the thread refresh fails. GitHub's changed row cannot use that cache.
     let (markers, _) =
-        pull_markers(&repo, &[row], &HashMap::new(), 0, &trust, &policy, |_r, _budget| None);
+        pull_markers(&gitea, rows, &HashMap::new(), 0, &trust, &policy, |_r, _budget| None);
     let stale = &markers[&17447];
     assert!(stale.champion_hold && stale.hold_thread_stale && stale.doctor_cycle_capped);
     assert!(stale.cycle_grant.is_none() && stale.grant_cycle.is_none());
+
+    row.updated_at = Some("2026-12-15T12:01:00Z".into());
+    let (markers, _) =
+        pull_markers(&repo, &[row], &HashMap::new(), 0, &trust, &policy, |_r, _budget| None);
+    assert!(markers.is_empty());
 }
 
 #[test]
