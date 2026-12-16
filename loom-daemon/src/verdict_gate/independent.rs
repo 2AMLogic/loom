@@ -152,7 +152,7 @@ pub fn dispatch_records(comments: &[Value]) -> BTreeMap<String, BTreeSet<Dispatc
 /// Whether an approval attributed `a`, in comment `approval`, is bound to a
 /// daemon dispatch record: exactly one record names its session, that record
 /// names the same runtime, and it was posted before the approval. Pure.
-fn bound(
+pub(super) fn bound(
     a: &Attribution,
     approval: Option<u64>,
     records: &BTreeMap<String, BTreeSet<DispatchRecord>>,
@@ -160,44 +160,81 @@ fn bound(
     let Some(approval) = approval else {
         return false;
     };
-    match records
-        .get(&a.session)
-        .map(|r| r.iter().collect::<Vec<_>>())
-    {
-        Some(one) if one.len() == 1 => one[0].runtime == a.runtime && one[0].comment < approval,
-        _ => false,
+    matching_dispatch(records, &a.session, &a.runtime)
+        .is_some_and(|record| record.comment < approval)
+}
+
+fn matching_dispatch<'a>(
+    records: &'a BTreeMap<String, BTreeSet<DispatchRecord>>,
+    session: &str,
+    runtime: &str,
+) -> Option<&'a DispatchRecord> {
+    let records = records.get(session)?;
+    let record = records.first()?;
+    (records.len() == 1 && record.runtime == runtime).then_some(record)
+}
+
+fn waiting_protected_head(bodies: &[String]) -> Option<String> {
+    use crate::champion_hold::{protected_hold, standing_hold, ProtectedHold};
+    match protected_hold(bodies, standing_hold(bodies)?) {
+        ProtectedHold::Waiting(head) => Some(head),
+        _ => None,
     }
 }
 
-/// A dispatched Judge may replace a legacy approval inside the normal
-/// duplicate window only to supply the missing first bound review of a protected hold.
-pub(super) fn first_bound_review(
+/// The verdict writer only needs protected-review evidence while the PR is
+/// approved and held. Champion may have released the hold between reads.
+pub(super) fn approved_hold_labels(labels: &[String]) -> bool {
+    let has = |want: &str| labels.iter().any(|label| label == want);
+    has("loom:pr")
+        && crate::work_finder::is_blocked_hold(labels)
+        && !has("loom:sequenced")
+        && !has("loom:review-requested")
+        && !has("loom:changes-requested")
+        && !labels.iter().any(|label| {
+            crate::work_finder::PARK_LABELS.contains(&label.as_str())
+                && !crate::work_finder::BLOCKED_HOLD_NAMES.contains(&label.as_str())
+        })
+}
+
+/// For a dispatched Judge on a waiting protected hold, test its runtime
+/// against the approvals the merge proof counts. Other reviews keep the
+/// ordinary verdict deduplication rules.
+pub(super) fn bound_review_adds_evidence(
     comments: &[Value],
-    labels: &[String],
     head: &str,
     session: &str,
     runtime: &str,
-) -> bool {
-    use crate::champion_hold::{protected_hold, standing_hold, ProtectedHold};
-    if !labels.iter().any(|l| l == "loom:pr") || !crate::work_finder::is_blocked_hold(labels) {
-        return false;
-    }
+    posted_id: Option<u64>,
+) -> Option<bool> {
     let bodies = crate::comment_trust::records::bodies(comments);
-    let Some(ProtectedHold::Waiting(waiting)) =
-        standing_hold(&bodies).map(|kind| protected_hold(&bodies, kind))
-    else {
-        return false;
-    };
-    if !same_sha(&waiting, head) {
-        return false;
+    if !same_sha(&waiting_protected_head(&bodies)?, head) {
+        return None;
     }
     let records = dispatch_records(comments);
-    let Some(own) = records.get(session) else {
-        return false;
+    let dispatch = matching_dispatch(&records, session, runtime)?;
+    let earlier;
+    let prior = if let Some(id) = posted_id {
+        if dispatch.comment >= id {
+            return None;
+        }
+        // At reconciliation the caller's approval is already visible. Arbitrate
+        // in forge order against the evidence before it, using the current hold.
+        earlier = comments
+            .iter()
+            .filter(|c| c["id"].as_u64().is_some_and(|n| n < id))
+            .cloned()
+            .collect::<Vec<_>>();
+        &earlier[..]
+    } else {
+        comments
     };
-    own.len() == 1
-        && own.iter().any(|r| r.runtime == runtime)
-        && second_review_wanted(comments, head).is_some_and(|r| r.exclude_runtimes.is_empty())
+    Some(second_review_wanted(prior, head).is_some_and(|wanted| {
+        !wanted
+            .exclude_runtimes
+            .iter()
+            .any(|counted| counted == runtime)
+    }))
 }
 
 /// Who performed one review, as its verdict comment records it.
@@ -243,14 +280,13 @@ pub fn attribution(body: &str) -> Option<Attribution> {
     })
 }
 
-/// The runtime a comment's attribution names, if any.
+/// The runtime and session a comment's attribution names, if any.
 #[must_use]
-pub fn comment_runtime(record: &Value) -> Option<String> {
+pub(super) fn comment_attribution(record: &Value) -> Option<Attribution> {
     record
         .get("body")
         .and_then(Value::as_str)
         .and_then(attribution)
-        .map(|a| a.runtime)
 }
 
 /// Whether two runtimes are both known and differ: the only case in which a
@@ -589,6 +625,184 @@ pub fn second_review_wanted(comments: &[Value], hold_head: &str) -> Option<Secon
         }
         _ => None,
     }
+}
+
+/// Inputs to [`protected_second_review`] (`forge verdict-proof --protected-second-review`).
+pub(crate) struct ProtectedSecondReview<'a> {
+    /// `owner/name`.
+    pub repo: &'a str,
+    /// PR number.
+    pub pr: u64,
+    /// Live state from the REST pull object (`open` or `closed`, including merged PRs).
+    pub pr_state: Option<&'a str>,
+    /// Trusted comments on the PR, oldest first (`None` when the read failed).
+    pub comments: Option<&'a [Value]>,
+    /// Live head SHA of the PR (`None` when the read failed).
+    pub live_head: Option<&'a str>,
+    /// Optional `--sha` pin expected by the caller.
+    pub expected_sha: Option<&'a str>,
+    /// Live labels on the PR (`None` when the read failed).
+    pub labels: Option<&'a [String]>,
+    /// The dispatcher's resolved host/repo skip labels.
+    pub extra_skip_labels: &'a [String],
+    /// Whether the caller holds the winning live Judge lease.
+    pub owns_judge_lease: bool,
+    /// Whether the forge can record the dispatch-bound lease a review requires.
+    pub supports_independent_review: bool,
+    /// Live PR body text (for superseding park checks).
+    pub pr_body: Option<&'a str>,
+    /// Optional `--for-runtime` override (`None` falls back to `LOOM_RUNTIME`).
+    pub for_runtime: Option<&'a str>,
+    /// Configured `rework.reviewThrashHeads` cap (`0` disables thrash stop).
+    pub thrash_heads: usize,
+}
+
+/// Cheap pre-check from live labels alone (no head, comment or pull reads): an
+/// ordinary approval (`loom:pr` without the protected `loom:blocked` hold stage,
+/// or any other non-hold label set) can never need a protected second review.
+/// `Some` is the `NOOP` line and exit code; `None` means the full check must run.
+#[must_use]
+pub(crate) fn ordinary_approval_noop(
+    repo: &str,
+    pr: u64,
+    labels: &[String],
+) -> Option<(String, i32)> {
+    let labels = crate::work_finder::step_item::canonical_labels(labels);
+    (!approved_hold_labels(&labels)).then(|| {
+        (
+            format!(
+                "{PROOF_SENTINEL} NOOP repo={repo} pr={pr} not-protected-hold-stage: requires loom:pr + loom:blocked without loom:sequenced, contradicting verdict, or operator/frozen labels"
+            ),
+            0,
+        )
+    })
+}
+
+/// Composite targeted-Judge admission check: is `pr` currently in an uncapped
+/// waiting protected hold at `live_head` that needs `for_runtime`'s review right
+/// now (`forge verdict-proof --protected-second-review`, #16709).
+///
+/// Mirrors the dispatcher's protected-second-review path
+/// ([`crate::work_finder::step_item::decide_pr`],
+/// [`crate::work_finder::step_item::PullMarkers::from_trusted`] and
+/// `step_dispatch::gather`) by composing the same shared leaf helpers:
+/// - the PR is open and passes dispatch's label checks together with its
+///   linked open issues (a Judge may reattach to its own PR claim);
+/// - the forge can record a dispatch-bound Judge lease;
+/// - `loom:pr` and `loom:blocked` stand, with no `loom:sequenced`,
+///   `loom:review-requested`, `loom:changes-requested`, `loom:frozen` or
+///   `loom:operator*` park label;
+/// - no superseding park record in `pr_body` (`superseding_park_since`) since
+///   Champion's last release (`blocked_release_at`);
+/// - Champion's standing hold (`waiting_protected_head`) is
+///   waiting at `live_head`, and
+///   `!doctor_stopped(bodies, thrash_heads)`;
+/// - [`second_review_wanted`] asks for a review at `live_head` and the resolved
+///   runtime token (`for_runtime`, else `LOOM_RUNTIME` via [`own_runtime`]) is
+///   not in `exclude_runtimes`.
+///
+/// Exit codes match `forge verdict-proof`'s Targeted-Judge contract:
+/// - `10` (`INCOMPLETE`): admitted — this runtime should claim and review;
+/// - `0` (`NOOP`): not a waiting protected hold needing this runtime;
+/// - `1` (`UNREAD`): a required forge read failed.
+#[must_use]
+pub(crate) fn protected_second_review(
+    req: &ProtectedSecondReview<'_>,
+    read_linked: impl FnOnce() -> Result<crate::work_finder::step_item::LinkedIssueLabels, String>,
+    in_merge_queue: impl FnOnce() -> bool,
+) -> (String, i32) {
+    use crate::champion_hold::{blocked_release_at, doctor_stopped, superseding_park_since};
+    use crate::work_finder::step_item::{canonical_labels, LinkedIssueLabels};
+
+    let repo = req.repo;
+    let pr = req.pr;
+    let Some(head) = req.live_head.map(str::trim).filter(|h| !h.is_empty()) else {
+        return Proof::Unread("the PR's head could not be read".into()).render(repo, pr);
+    };
+    let noop =
+        |why: &str| (format!("{PROOF_SENTINEL} NOOP repo={repo} pr={pr} head={head} {why}"), 0);
+    match req.pr_state {
+        Some("open") => {}
+        Some("closed") => return noop("closed-pr: the PR is closed"),
+        _ => return Proof::Unread("the PR's state could not be read".into()).render(repo, pr),
+    }
+    let Some(comments) = req.comments else {
+        return Proof::Unread("the PR's trusted comments could not be read".into())
+            .render(repo, pr);
+    };
+    let Some(labels) = req.labels else {
+        return Proof::Unread("the PR's labels could not be read".into()).render(repo, pr);
+    };
+    if let Some(exp) = req.expected_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        if !same_sha(exp, head) {
+            return noop("stale-head: PR head moved from the expected SHA");
+        }
+    }
+    let runtime = match req.for_runtime {
+        Some(raw) => token(Some(raw)),
+        None => own_runtime(),
+    };
+    let Some(runtime) = runtime else {
+        return noop("missing-runtime: no valid runtime token supplied");
+    };
+    let labels = canonical_labels(labels);
+    if let Some((_, reason)) = LinkedIssueLabels::default().label_pass(
+        &labels,
+        crate::work_finder::is_operator_hold(&labels),
+        true,
+        req.extra_skip_labels,
+        req.owns_judge_lease.then_some("loom:reviewing"),
+    ) {
+        return noop(&format!(
+            "{}: the PR carries a dispatch-blocking label",
+            reason.as_str().replace('_', "-")
+        ));
+    }
+    if !approved_hold_labels(&labels) {
+        return noop("not-protected-hold-stage: requires loom:pr + loom:blocked without loom:sequenced, contradicting verdict, or operator/frozen labels");
+    }
+    if superseding_park_since(req.pr_body.unwrap_or_default(), blocked_release_at(comments)) {
+        return noop("superseded-park: a non-Champion park record supersedes the hold");
+    }
+    let bodies = crate::comment_trust::records::bodies(comments);
+    let Some(waiting_head) = waiting_protected_head(&bodies) else {
+        return noop("not-waiting-protected-hold: no standing protected hold in state=waiting");
+    };
+    if !same_sha(&waiting_head, head) {
+        return noop("stale-hold-head: the waiting protected hold recorded another head");
+    }
+    if doctor_stopped(&bodies, req.thrash_heads) {
+        return noop("doctor-stopped: hold is doctor-cycle-capped or review-thrash-stopped");
+    }
+    let Some(wanted) = second_review_wanted(comments, head) else {
+        return noop("no-second-review-wanted: proof is complete or superseded at live head");
+    };
+    if wanted.exclude_runtimes.iter().any(|r| r == &runtime) {
+        return noop("runtime-already-counted: this runtime has already approved the live head");
+    }
+    if !req.supports_independent_review {
+        return noop("label-only-lease: this forge cannot record dispatch-bound Judge approvals");
+    }
+    // The dispatcher skips a PR with a confirmed merge-queue entry; a PR that
+    // entered the queue between dispatch and claim must not take a Judge lease.
+    // Only a confirmed entry stops the review (unknown membership proceeds, as
+    // in dispatch, where only a Champion merge waits for proof of absence).
+    if in_merge_queue() {
+        return noop("queued: the PR is in the merge queue");
+    }
+    // Only a review that could otherwise be admitted needs issue reads. Use
+    // the dispatcher's label gates on the fresh PR and all its linked open issues.
+    let linked = match read_linked() {
+        Ok(linked) => linked,
+        Err(why) => return Proof::Unread(why).render(repo, pr),
+    };
+    if let Some((_, reason)) = linked.label_pass(&[], false, true, req.extra_skip_labels, None) {
+        return noop(&format!(
+            "{}: a linked open issue blocks dispatch",
+            reason.as_str().replace('_', "-")
+        ));
+    }
+    with_labels(prove(Some(comments), Some(head), req.expected_sha), Some(&labels)).render(repo, pr)
 }
 
 #[cfg(test)]

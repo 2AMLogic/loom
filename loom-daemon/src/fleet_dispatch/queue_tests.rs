@@ -31,7 +31,7 @@ fn row(number: u32, labels: &[&str], updated_at: &str) -> RestIssue {
         author: None,
         author_association: None,
         is_pull_request: false,
-        comments: 0,
+        comments: Some(0),
         open_sub_issues: None,
         labels_at: None,
         draft: false,

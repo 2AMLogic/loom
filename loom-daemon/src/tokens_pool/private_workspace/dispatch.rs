@@ -695,6 +695,7 @@ impl Selection {
             repository: job_repository(&target),
         };
         lease.begin(&job)?;
+        docker::reclaim_legacy_uv_venv(&state, id)?;
         // The issue helper owns creation of its worktree/branch in the clone.
         job.base_revision = docker::prepare_target(&config, root, &target, id, None)?;
         docker::setup(&config)?;

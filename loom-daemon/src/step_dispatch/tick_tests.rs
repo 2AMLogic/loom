@@ -34,7 +34,7 @@ fn row(number: u32, labels: &[&str], body: &str, pr: bool) -> RestIssue {
         author: None,
         author_association: None,
         is_pull_request: pr,
-        comments: 0,
+        comments: Some(0),
         open_sub_issues: None,
         labels_at: None,
         draft: false,
@@ -2003,7 +2003,10 @@ fn doctor_workspace(
         rows,
         pulls,
         &IssueFacts::default(),
-        RepoInput { main_red: true },
+        RepoInput {
+            main_red: true,
+            ..RepoInput::default()
+        },
         HostInput::default(),
     );
     let items = draw_inputs(step_item::classify(&inputs), rows, |_, _| None);

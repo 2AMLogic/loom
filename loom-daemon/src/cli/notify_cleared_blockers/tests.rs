@@ -19,6 +19,7 @@ fn input_with_comment(body: &str) -> extract::Input {
             body: body.to_string(),
             ..extract::Comment::default()
         }],
+        ..extract::Input::default()
     }
 }
 

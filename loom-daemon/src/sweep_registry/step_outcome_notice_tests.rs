@@ -244,6 +244,7 @@ fn with_attempt(
         memory_ceiling: None,
         runtime: None,
         pr_recovery: None,
+        hold_observation: None,
     });
     run
 }

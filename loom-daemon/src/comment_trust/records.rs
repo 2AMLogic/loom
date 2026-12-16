@@ -247,6 +247,25 @@ pub(crate) fn fetch_comment_listing_with(
     crate::forge_retry::bounded_option(&mut read, sleep)
 }
 
+pub(crate) mod pages;
+pub(crate) mod reviews;
+pub use reviews::fetch_review_listing;
+
+/// Gitea serves the issue comment thread in one response. Keep the advertised
+/// count so the listing reader can validate the full thread before trusting it.
+pub(crate) fn fetch_gitea_comment_page(root: &Path, path: &str) -> Option<pages::RecordPage<u32>> {
+    let (status, value, total) = crate::gitea_read::read_counted(root, path).ok()?;
+    let Value::Array(records) = value else {
+        return None;
+    };
+    (status == 200).then_some(pages::RecordPage {
+        records,
+        next: None,
+        total,
+        hidden: false,
+    })
+}
+
 /// The REST issue object for `number` of `repo` (a PR is an issue here), the
 /// one shape that carries the body's author (`user`, `author_association`).
 #[must_use]

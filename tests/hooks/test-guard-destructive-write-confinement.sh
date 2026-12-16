@@ -2772,6 +2772,57 @@ assert_deny "write-confinement (#12082 control): popd restores the pre-pushd cwd
 assert_deny "write-confinement (#12082 control): main-checkout target still denies" \
     "echo hi > $WT_REPO/zz.txt" "$WT_REPO"
 
+# --- #16962: verify the resolved target for every spelling in the issue.
+_main16962=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+for _push16962 in '"pushd"' 'p""ushd' "pu''shd" '\pushd' 'builtin pushd' 'command pushd'; do
+    assert_deny_reason_matches "$_push16962 enters the fixture main checkout" \
+        "$_push16962 \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" \
+        "write to '$_main16962/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+done
+: > "$TEST_REPO/source-16962.txt"
+for _pop16962 in '"popd"' '\popd' 'builtin popd'; do
+    assert_deny_reason_matches "$_pop16962 restores the fixture main checkout" \
+        "pushd /tmp >/dev/null; $_pop16962 >/dev/null; cp \"$TEST_REPO/source-16962.txt\" rel.txt" \
+        "write to '$_main16962/rel\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+done
+
+_artifacts16962="write to '$_main16962/artifacts' resolves to the main repository checkout"
+assert_deny_reason_matches "rejected two-directory push keeps its incoming directory" \
+    'builtin pushd defaults hooks || mkdir -p artifacts' "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny_reason_matches "a quoted positional parameter supplies an extra field even when empty" \
+    'command pushd defaults "$1" || mkdir -p artifacts' "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny_reason_matches "a literal after an optional expansion still rejects the push" \
+    'command pushd defaults $extra hooks || mkdir -p artifacts' "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny_reason_matches "an optional extra argument leaves the push uncertain" \
+    'command pushd src "$@"; mkdir -p artifacts' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "rejected two-directory push keeps its saved stack" \
+    'pushd /tmp && command pushd / /tmp; popd && mkdir -p artifacts' "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny_reason_matches "pushd +0 keeps the current subdirectory" \
+    'pushd defaults && command pushd "+0" && mkdir -p artifacts' \
+    "write to '$_main16962/defaults/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "pushd +0 preserves the next pop" \
+    'pushd /tmp && builtin pushd +0 && popd && mkdir -p artifacts' "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny_reason_matches "quoted -n changes only the saved stack" \
+    "pushd defaults && command pushd '-n' . && mkdir -p artifacts" \
+    "write to '$_main16962/defaults/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+mkdir -p "$WT_REPO_LINKED/+0"
+assert_deny_reason_matches "a stack index after -- is a directory name" \
+    'command pushd -- +0 && mkdir -p artifacts' \
+    "write to '$_main16962/\\+0/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "a nonzero rotation has an uncertain destination" \
+    'pushd src && command pushd +1 && mkdir -p artifacts' 'repo#600' "$WT_LINKED_DIR"
+
+for _wrapper16962 in builtin command; do
+    assert_allow "$_wrapper16962 with an interposed redirect pops back to the fixture worktree" \
+        "pushd src && $_wrapper16962 >/dev/null popd && mkdir -p artifacts" "$WT_LINKED_DIR"
+    assert_deny_reason_matches "$_wrapper16962 with an interposed redirect pops to the saved checkout" \
+        "pushd /tmp && $_wrapper16962 >/dev/null popd && mkdir -p artifacts" "$_artifacts16962" "$WT_REPO_LINKED"
+done
+assert_allow "wrapped popd consumes a named descriptor with its redirect" \
+    'pushd src && builtin popd {logfd}>/dev/null -n && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "wrapped popd validates interposed descriptor operands" \
+    'pushd src && builtin 2>&/dev/null popd; mkdir -p artifacts' 'repo#600' "$WT_LINKED_DIR"
+
 # --- #16942: a pushd / popd BEHIND a leading redirection is the same directory
 # change as the bare word. The write-target scan read that word off the first
 # whitespace token of the segment, so in `> /dev/null pushd MAIN` the operator
@@ -3679,6 +3730,302 @@ assert_allow "write-confinement (#16826): CWD=linked worktree, spaced dup-to-fd 
 assert_allow "write-confinement (#16826): CWD=linked worktree, a QUOTED '&>' naming a main-checkout path is data, not an operator" \
     "echo \"run: make &> $WT_REPO_LINKED/evil.sh\"" "$WT_LINKED_DIR"
 
+# --- #16923: an assignment the outer shell does not keep must not resolve a
+# later `$NAME` write target.
+#
+# The write scan's same-command resolver (record_assign()/resolve_var(), #4881)
+# fed ONE varmap from every leading `NAME=value` word of every segment, so it
+# resolved a later `$PWD` target through an assignment the shell that ran the
+# write never held. Four shapes, each a #4178 worktree-confinement bypass from
+# a managed worktree -- the outer `$PWD` is still the worktree, the write lands
+# at <main>/.loom/evil.sh, the scan judged /tmp/../../evil.sh and ALLOWED:
+#
+#     PWD=/tmp true              temporary environment
+#     (PWD=/tmp)                 subshell group
+#     PWD=/tmp | cat             pipeline element
+#     PWD=/tmp &                 background job
+#
+# plus the heredoc spelling of the first (`PWD=/tmp bash <<'EOF'`). An
+# assignment is now recorded WITH ITS SCOPE, the subshells around it, and
+# resolves a `$NAME` only inside that scope; a temporary environment is not
+# recorded at all. A value the outer shell holds still resolves, one only a
+# subshell holds does not.
+#
+# Fixture = the issue's: cwd AND LOOM_WORKTREE_PATH = the linked `.loom-managed`
+# worktree. Verdicts probed on origin/main @ 905ce00fe: every deny row below
+# ALLOWED there. They are real-bash verdicts too: each row was also run by
+# bash 5.2 from a sandbox laid out like the fixture (cwd = the worktree, /tmp
+# redirected into the sandbox), and every deny row whose target is
+# `$PWD/../../evil.sh` wrote <main>/.loom/evil.sh there, while every allow row
+# wrote nothing into the main checkout. Allow rows that were a DENY before
+# this change say so in their comment.
+_C16923_PWD_T='\$PWD/\.\./\.\./evil\.sh'
+_C16923_X_T='\$X/y\.txt'
+
+# 1. The issue's four shapes, in its exact fixture.
+assert_deny_in_worktree "write-confinement (#16923): CWD+pin=linked worktree, temp env 'PWD=/tmp true' then cat > \"\$PWD/../../evil.sh\" denies" \
+    "PWD=/tmp true
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): CWD+pin=linked worktree, subshell group '(PWD=/tmp)' then cat > \"\$PWD/../../evil.sh\" denies" \
+    "(PWD=/tmp)
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): CWD+pin=linked worktree, pipeline element 'PWD=/tmp | cat' then cat > \"\$PWD/../../evil.sh\" denies" \
+    "PWD=/tmp | cat
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): CWD+pin=linked worktree, background job 'PWD=/tmp &' then cat > \"\$PWD/../../evil.sh\" denies" \
+    "PWD=/tmp &
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): CWD+pin=linked worktree, heredoc temp env 'PWD=/tmp bash <<EOF' then cat > \"\$PWD/../../evil.sh\" denies" \
+    "PWD=/tmp bash <<'EOF'
+echo body
+EOF
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+
+# 2. Each deny names the target (the fail-closed unresolved-$ deny, #4921).
+assert_deny_reason_matches "write-confinement (#16923): temp env deny names the target" \
+    "PWD=/tmp true
+cat > \"\$PWD/../../evil.sh\"" \
+    "write target '$_C16923_PWD_T' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): subshell group deny names the target" \
+    "(PWD=/tmp)
+cat > \"\$PWD/../../evil.sh\"" \
+    "write target '$_C16923_PWD_T' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): pipeline element deny names the target" \
+    "PWD=/tmp | cat
+cat > \"\$PWD/../../evil.sh\"" \
+    "write target '$_C16923_PWD_T' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): background job deny names the target" \
+    "PWD=/tmp &
+cat > \"\$PWD/../../evil.sh\"" \
+    "write target '$_C16923_PWD_T' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): heredoc temp env deny names the target" \
+    "PWD=/tmp bash <<'EOF'
+echo body
+EOF
+cat > \"\$PWD/../../evil.sh\"" \
+    "write target '$_C16923_PWD_T' is an unexpanded shell variable" "$WT_LINKED_DIR"
+
+# 3. Control: the bare unresolved target keeps its verdict.
+assert_deny_in_worktree "write-confinement (#16923 control): CWD+pin=linked worktree, cat > \"\$PWD/../../evil.sh\" with no assignment still denies" \
+    "cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+
+# 4. An assignment the outer shell keeps still resolves a later `$NAME`.
+assert_allow_in_worktree "write-confinement (#16923): kept assignment (';') still resolves a later target" \
+    "X=/tmp; cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): kept assignment ('&&') still resolves a later target" \
+    "X=/tmp && cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): kept assignment (newline) still resolves a later target" \
+    "X=/tmp
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+# An assignment-only command may carry redirections; bash expands them with
+# the NEW value.
+assert_allow_in_worktree "write-confinement (#16923): assignment-only command with its own redirection still resolves" \
+    "X=/tmp > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+
+# 5. Scope, not deletion: a subshell assignment resolves INSIDE its subshell.
+# The first row is the background-build idiom agents write (a log file named
+# once, in the backgrounded list itself).
+assert_allow_in_worktree "write-confinement (#16923): one background shell assigns LOG and runs the write -> resolves" \
+    "cd /tmp && LOG=/tmp/loom-test-$$-16923-a.log && ( cat /dev/null >\"\$LOG\" 2>&1 ) &
+wait" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): assignment and write inside one subshell group -> resolves" \
+    "( X=/tmp; cat > \"\$X/y.txt\" )" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): assignment and write inside one brace group -> resolves" \
+    "{ X=/tmp; cat > \"\$X/y.txt\"; }" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): the same value assigned inside a group and outside it resolves in both" \
+    "X=/tmp
+( X=/tmp; cat > \"\$X/y.txt\" )
+cat > \"\$X/z.txt\"" "$WT_LINKED_DIR"
+
+# 6. Scope: a subshell assignment does not resolve a write outside it.
+assert_deny_in_worktree "write-confinement (#16923): nested subshell assignment is not visible in the group around it" \
+    "( ( X=/tmp )
+cat > \"\$X/y.txt\" )" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): an assignment in one group is not visible in a sibling group" \
+    "( X=/tmp )
+( cat > \"\$X/y.txt\" )" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): right-hand side of a pipe is a pipeline element too" \
+    "cat /dev/null | X=/tmp
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): after '|&' is a pipeline element too" \
+    "true |& X=/tmp
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): '&&' list ended by '&' is ONE background job" \
+    "X=/tmp && true &
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a brace group that is a pipeline element" \
+    "{ X=/tmp; } | cat
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a brace group that is a background job" \
+    "{ X=/tmp; } &
+wait
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): an if group that is a pipeline element" \
+    "if true; then
+X=/tmp
+fi | cat
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a loop body that is a background job" \
+    "while true; do
+X=/tmp
+break
+done &
+wait
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a group opener that is itself a pipeline element" \
+    "{ ( export X=/tmp ) |& cat && echo hi | tee \"\$X/out.txt\"; } &
+wait" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): an inner brace group piped, the write after it in the outer one" \
+    "{ { X=/tmp; } | cat; echo hi > \"\$X/y.txt\"; }" "$WT_LINKED_DIR"
+# The body of a multi-line unquoted `$( ... )` and a line of quoted data are
+# not assignments of the outer shell either.
+assert_deny_in_worktree "write-confinement (#16923): the body of a multi-line unquoted \$( ... )" \
+    "v=\$(
+X=/tmp
+)
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a line of double-quoted data that looks like an assignment" \
+    "echo \"a
+X=/tmp b\"
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): out-of-scope use denies with the fail-closed unresolved-\$ reason naming the target" \
+    "cat /dev/null | X=/tmp
+cat > \"\$X/y.txt\"" \
+    "write target '$_C16923_X_T' is an unexpanded shell variable" "$WT_LINKED_DIR"
+
+# 7. A temporary environment: not an assignment of any later write. bash
+#    expands the redirection (and every argument) of that command with the
+#    OUTER value.
+assert_deny_in_worktree "write-confinement (#16923): temp env on the writing command itself" \
+    "X=/tmp cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): temp env, then the write on the same line" \
+    "X=/tmp true; cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16923): a temp env is skipped for the kept value, which here resolves into the main checkout -> still denies" \
+    "X=$WT_LINKED_DIR/../../evil; X=/tmp cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+# Was a DENY before #16923 in both rows below (two different values poisoned
+# the name). The temp env never reaches the redirection: real bash writes
+# /tmp/y.txt in each.
+assert_allow_in_worktree "write-confinement (#16923): a kept assignment is not poisoned by a later temporary environment" \
+    "X=/tmp; X=/other echo hi > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a temporary environment before a kept assignment does not poison it" \
+    "X=/other true; X=/tmp
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+
+# 8. A REDIRECTION DOES NOT HIDE THE COMMAND WORD. The remainder after the
+# assignment words is walked to its end (_asg_rest_cmd()): redirections may
+# follow an assignment-only command, and bash then expands them with the NEW
+# value, but `PWD=/tmp > "$PWD/../../evil.sh" true` is a temporary environment
+# for `true` and bash expands the target with the OUTER `PWD`. Real bash
+# 5.2.21 writes <main>/.loom/evil.sh for each of the first two deny rows.
+assert_deny_reason_matches "write-confinement (#16923): command word after a redirection is still a temporary environment" \
+    "PWD=/tmp > \"\$PWD/../../evil.sh\" true" \
+    "write target '$_C16923_PWD_T' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): ... with the redirection behind another one" \
+    "PWD=/tmp 2>/dev/null > \"\$PWD/../../evil.sh\" true" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): ... on the writing command itself" \
+    "X=/tmp > \"\$X/y.txt\" cat /dev/null" "$WT_LINKED_DIR"
+# An assignment-only command keeps its assignments, so its own redirections
+# ARE expanded with the new value: these land outside the worktree.
+assert_allow_in_worktree "write-confinement (#16923): assignment-only command with a redirection before the target still resolves" \
+    "X=/tmp 2>/dev/null > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): the '&' of >&2 is a redirection, not an operator" \
+    "X=/tmp >&2; cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): assignment-only command with a heredoc and a redirection still resolves" \
+    "X=/tmp <<EOF > \"\$X/y.txt\"
+data
+EOF" "$WT_LINKED_DIR"
+
+# 9. A FUNCTION BODY IS A SCOPE OF ITS OWN. Nothing in it runs where it is
+# defined, so its assignments resolve only inside the body -- whatever
+# compound command the body is, and however the header is spelled.
+assert_deny_in_worktree "write-confinement (#16923): an assignment in a function body does not reach a later outer write" \
+    "f() {
+PWD=/tmp
+}
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): ... 'function NAME () {' spelling" \
+    "function f () {
+PWD=/tmp
+}
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): ... 'NAME () {' spelling" \
+    "f () {
+PWD=/tmp
+}
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): ... an if compound as the body" \
+    "f() if true; then
+PWD=/tmp
+fi
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): ... the function called in a pipeline" \
+    "f() {
+PWD=/tmp
+}
+f | cat
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a nonlocal assignment in a function depends on caller state" \
+    "f() {
+X=/tmp
+cat > \"\$X/y.txt\"
+}" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): calling the function cannot prove its nonlocal binding" \
+    "function f {
+X=/tmp
+cat > \"\$X/y.txt\"
+}
+f" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): calling the function in a pipeline cannot prove its nonlocal binding" \
+    "f() {
+X=/tmp
+cat > \"\$X/y.txt\"
+}
+f | cat" "$WT_LINKED_DIR"
+
+# 10. More compound bodies as pipeline elements / background jobs, a quoted
+# continuation, and a segment that starts inside a quoted live substitution.
+assert_deny_in_worktree "write-confinement (#16923): an until loop that is a pipeline element" \
+    "until true; do
+PWD=/tmp
+done | cat
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a for loop that is a background job" \
+    "for x in a; do
+PWD=/tmp
+done &
+wait
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a select loop that is a pipeline element" \
+    "select x in a; do
+PWD=/tmp
+break
+done | cat
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): 'true && PWD=/tmp &' is one background job" \
+    "true && PWD=/tmp &
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a subshell group with its own redirection, in a pipeline" \
+    "( PWD=/tmp ) 2>/dev/null | cat
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): two pipeline elements that both assign the name" \
+    "X=/tmp | X=/tmp | cat
+cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): assignment and write inside a coprocess body -> resolves" \
+    "X=/tmp; coproc C { cat > \"\$X/y.txt\"; }
+wait" "$WT_LINKED_DIR"
+# The second line here is data inside a double-quoted live substitution: the
+# scan cuts it into its own segment, which starts inside the quote. Was an
+# ALLOW before #16923 (the data line was recorded as an assignment) and real
+# bash wrote <main>/.loom/evil.sh.
+assert_deny_in_worktree "write-confinement (#16923): a segment that starts inside a quoted live substitution is not an assignment" \
+    "echo \"x \$(y
+PWD=/tmp b)\"
+cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+# Was a DENY before #16923: the quoted data line poisoned the kept assignment.
+assert_allow_in_worktree "write-confinement (#16923): ... and such a line of quoted data no longer poisons a kept assignment" \
+    "X=/tmp; echo \"x \$(y
+X=/q b)\"; cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+
 # -------------------------------------------------------------------------
 # An assignment inside a child-fed heredoc body must not reach the OUTER
 # write scan's variable map (#16890).
@@ -4188,7 +4535,6 @@ assert_allow "write-confinement (#16940): CWD=linked worktree, cd -P . && echo x
 
 unset _c16940_opt _C16940_MAIN_RE
 
-
 # --- #16955: only the BARE `popd` changes directory.
 #
 # The `popd` arm of _extract_write_targets_scan() restored the saved cwd for
@@ -4602,6 +4948,860 @@ assert_allow "write-confinement (#17077 control): a process substitution '<(..)'
 assert_deny "write-confinement (#17077 control): an open command substitution is not a subshell opener -- the unknown-cwd deny is unchanged" \
     'x=$(case $y in a) (cd /tmp; echo hi); esac); echo hi > rel.txt' "$WT_LINKED_DIR"
 
+# --- #16923 x #17077 combined: assignment scope AND cwd restoration in one command.
+# The kept assignment resolves a later target after a mid-segment subshell whose
+# `cd` into the main checkout must be restored when the subshell closes.
+assert_allow_in_worktree "write-confinement (#16923 x #17077): kept assignment resolves after a case-arm subshell cd; cwd restored at the closer" \
+    "X=/tmp; case \$y in a) (cd \"$P17077\" >/dev/null; true) ;; esac; cat > \"\$X/y.txt\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923 x #17077): a subshell-scoped assignment does not resolve outside it, and the cd inside is still tracked" \
+    "case \$y in a) (PWD=/tmp; cd \"$P17077\" >/dev/null; true) ;; esac; cat > \"\$PWD/../../evil.sh\"" "$WT_LINKED_DIR"
+
+# --- #16923 review: a child shell receives its command-prefix assignments, and a
+# redirection between two assignment words is not a command word.
+assert_allow_in_worktree "write-confinement (#16923 review): 'OUT=<wt file> bash <<EOF' body writes \"\$OUT\" -- the child holds the prefix binding" \
+    "OUT=$WT_LINKED_DIR/src/child.txt bash <<'EOF'
+cat > \"\$OUT\"
+EOF" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923 review): a distinct parent OUT is shadowed by the child's prefix binding inside the body" \
+    "OUT=/tmp/parent.txt
+OUT=$WT_LINKED_DIR/src/child.txt bash <<'EOF'
+cat > \"\$OUT\"
+EOF" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923 review): the prefix binding does not outlive the body (no parent OUT: unresolved)" \
+    "OUT=$WT_LINKED_DIR/src/x.txt bash <<'EOF'
+true
+EOF
+cat > \"\$OUT\"" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923 review): 'OUT=<wt file> 2>/dev/null mode=local' is assignment-only; OUT stays recorded" \
+    "OUT=$WT_LINKED_DIR/src/report.txt 2>/dev/null mode=local
+cat > \"\$OUT\"" "$WT_LINKED_DIR"
+
+# An UNQUOTED delimiter: the parent shell expands the body and ignores the
+# command's prefix assignment, so the kept OUT is what the write uses.
+assert_deny_in_worktree "write-confinement (#16923 review): unquoted <<EOF body resolves the parent's kept OUT, not the prefix binding" \
+    "OUT=$WT_REPO_LINKED/.loom
+OUT=/tmp bash <<EOF
+cat > \"\$OUT/evil.sh\"
+EOF" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923 review): unquoted <<-EOF spelling resolves the parent's kept OUT" \
+    "OUT=$WT_REPO_LINKED/.loom
+OUT=/tmp bash <<-EOF
+	cat > \"\$OUT/evil.sh\"
+	EOF" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923 review): unquoted <<EOF deny names the resolved <main>/.loom/evil.sh target" \
+    "OUT=$WT_REPO_LINKED/.loom
+OUT=/tmp bash <<EOF
+cat > \"\$OUT/evil.sh\"
+EOF" \
+    '\.loom/evil\.sh' "$WT_LINKED_DIR"
+
+# --- #16923 review 3: opener redirection, repeated prefix name, delimiter shapes.
+# A redirection on the opening command is expanded by the parent: the parent's
+# kept OUT (the main checkout) is the target, not the child's prefix binding.
+assert_deny_reason_matches "write-confinement (#16923 review 3): a redirection on the heredoc opener resolves the parent's OUT" \
+    "OUT=$WT_REPO_LINKED/.loom/parent.txt
+OUT=$WT_LINKED_DIR/src/child.txt bash > \"\$OUT\" <<'EOF'
+true
+EOF" \
+    '\.loom/parent\.txt' "$WT_LINKED_DIR"
+# A name assigned twice in the prefix: the delimiter restores the ORIGINAL.
+assert_deny_reason_matches "write-confinement (#16923 review 3): repeated prefix name restores the parent's original OUT after the delimiter" \
+    "OUT=$WT_REPO_LINKED/.loom/original.txt
+OUT=$WT_LINKED_DIR/src/first.txt OUT=$WT_LINKED_DIR/src/second.txt bash <<'EOF'
+true
+EOF
+cat > \"\$OUT\"" \
+    '\.loom/original\.txt' "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923 review 3): quoted delimiter END-REPORT keeps the child's binding" \
+    "OUT=$WT_LINKED_DIR/src/child.txt bash <<'END-REPORT'
+cat > \"\$OUT\"
+END-REPORT" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923 review 3): quoted numeric delimiter 1 keeps the child's binding" \
+    "OUT=$WT_LINKED_DIR/src/child.txt bash <<'1'
+cat > \"\$OUT\"
+1" "$WT_LINKED_DIR"
+
+# #16923: assignments retained by the calling shell. Keep the target constant
+# so each pair differs only in how (or whether) OUT reaches the write.
+_write16923='printf ready > "$OUT/build.log"'
+_unresolved16923="write target '[$]OUT/build[.]log' is an unexpanded shell variable"
+for _decl16923 in 'export OUT' 'readonly OUT' 'builtin export -- OUT' 'declare -x OUT'; do
+    assert_allow_in_worktree "write-confinement (#16923): $_decl16923 retains its named prefix" \
+        "OUT=/tmp $_decl16923; $_write16923" "$WT_LINKED_DIR"
+done
+# Review 4: a child shell inherits the readonly attribute, and a new
+# interpreter sees only exported bindings.
+for _ro16923 in 'readonly OUT=/tmp' 'declare -r OUT=/tmp' 'typeset -r OUT=/tmp'; do
+    assert_deny_in_worktree "write-confinement (#16923 review 4): child assignment cannot replace inherited readonly ($_ro16923)" \
+        "$_ro16923; ( export OUT=/elsewhere; $_write16923 )" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#16923 review 4 control): a writable parent value is replaced in the child" \
+    "OUT=/other; ( export OUT=/tmp; $_write16923 )" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923 review 4): a quoted-heredoc interpreter does not inherit an unexported binding" \
+    "OUT=/tmp; bash <<'EOF'
+$_write16923
+EOF" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923 review 4 control): an exported binding reaches the quoted-heredoc interpreter" \
+    "export OUT=/tmp; bash <<'EOF'
+$_write16923
+EOF" "$WT_LINKED_DIR"
+# Standard launch spellings reach the stdin reader with the same environment.
+for _launch16923 in '/bin/bash' 'command -p bash -eu' 'command -- bash -eu' 'env bash -eu'; do
+    assert_allow_in_worktree "write-confinement (#16923): '$_launch16923' keeps the prefix environment" \
+        "OUT=src $_launch16923 <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+done
+# Export and readonly are shell attributes even when the name has no value.
+# The guard receives command text only; none of these fixture writes run.
+for _export16923 in 'export OUT' 'declare -x OUT' 'typeset -x OUT'; do
+    assert_allow_in_worktree "write-confinement (#16923): $_export16923 before assignment reaches the interpreter" \
+        "$_export16923; OUT=src
+bash <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+done
+for _unexport16923 in 'export -n OUT' 'declare +x OUT' 'typeset +x OUT'; do
+    assert_deny_reason_matches "write-confinement (#16923): $_unexport16923 removes the name from the interpreter environment" \
+        "export OUT=src; $_unexport16923
+bash <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#16923): a subshell exports a parent binding only in its own environment" \
+    "OUT=src; ( export OUT )
+bash <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a subshell can export the value it inherited" \
+    "OUT=src
+(
+export OUT
+bash <<'END'
+$_write16923
+END
+)" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): removing an export in a subshell preserves the parent export" \
+    "export OUT=src; ( export -n OUT )
+bash <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+for _readonly16923 in 'readonly OUT' 'declare -r OUT' 'typeset -r OUT'; do
+    assert_allow_in_worktree "write-confinement (#16923): $_readonly16923 in a subshell leaves the parent writable" \
+        "( $_readonly16923 ); OUT=src; $_write16923" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#16923): a heredoc interpreter keeps its readonly declaration local" \
+    "bash <<'INPUT'
+readonly OUT
+INPUT
+OUT=src
+$_write16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): possible export removal in a sourced body leaves inheritance unresolved" \
+    "export OUT=src
+source \"\$INPUT\" <<'BODY'
+export -n OUT
+BODY
+bash <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): unsetting a variable removes its export before reassignment" \
+    "export OUT=src; unset -v OUT; OUT=src
+bash <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a fresh local assignment resolves after unset" \
+    "export OUT=old; unset OUT; OUT=src; $_write16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): an unquoted sourced body expands before its own assignment" \
+    "source /dev/stdin <<END
+OUT=src
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): a captured eval in a subshell retains the assignment only there" \
+    "(
+eval \"\$(cat <<'BODY'
+OUT=src
+BODY
+)\"
+)
+$_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a captured eval in a subshell keeps its inherited local" \
+    "(
+OUT=src
+eval \"\$(cat <<'BODY'
+$_write16923
+BODY
+)\"
+)" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): exporting a different name leaves the prefix temporary" \
+    "OUT=/tmp export OTHER; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): an unrelated export keeps the known parent value" \
+    "OUT=/tmp; OUT=/elsewhere export OTHER; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a dynamic export operand invalidates a conflicting parent value" \
+    "OUT=/tmp; OUT=/elsewhere export \"\$name\"; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): conflicting retained values use the normal ambiguous-binding rule" \
+    "OUT=/tmp; OUT=/elsewhere export OUT; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a function named export cannot establish the builtin binding" \
+    "export() { :; }; OUT=/tmp export OUT; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): the export value operand sets the final binding" \
+    "OUT=/unused export OUT=/tmp; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): the export command opens redirects before retaining its prefix" \
+    'OUT=/tmp export OUT > "$OUT/build.log"' "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): lastpipe retains a foreground final assignment" \
+    "shopt -s lastpipe; : | OUT=/tmp; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): lastpipe uses the option at entry to a final brace group" \
+    "shopt -s lastpipe; : | { shopt -u lastpipe; OUT=/tmp; }; $_write16923" "$WT_LINKED_DIR"
+for _pipe16923 in 'set -m; : | OUT=/tmp' ': | OUT=/tmp &' ': | OUT=/tmp && : | cat &' \
+    'OUT=/tmp | :' 'shopt -u lastpipe; : | OUT=/tmp'; do
+    assert_deny_in_worktree "write-confinement (#16923): child pipeline assignment stays in its stage ($_pipe16923)" \
+        "shopt -s lastpipe; $_pipe16923
+$_write16923" "$WT_LINKED_DIR"
+done
+assert_deny_in_worktree "write-confinement (#16923): a conditional lastpipe setting cannot establish a binding" \
+    "false && shopt -s lastpipe; : | OUT=/tmp; $_write16923" "$WT_LINKED_DIR"
+for _stage16923 in 'OUT=other' 'export OUT=other 2>&1' '{ OUT=other; :; }'; do
+    assert_deny_reason_matches "write-confinement (#16923): an uncertain final stage can change a known binding ($_stage16923)" \
+        "OUT=src; test -d src && shopt -s lastpipe; : | $_stage16923; $_write16923" \
+        "$_unresolved16923" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#16923): an uncertain final stage preserves an agreeing binding" \
+    "OUT=src; test -d src && shopt -s lastpipe; : | OUT=src; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): an uncertain final stage leaves independent bindings intact" \
+    "OUT=src; test -d src && shopt -s lastpipe; : | OTHER=report; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a background pipeline cannot change its caller even with uncertain lastpipe" \
+    "OUT=src; test -d src && shopt -s lastpipe; : | OUT=other &
+$_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): stdin duplication retains an assignment" \
+    "OUT=/tmp 0<&0; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): assignments on either side of a descriptor duplication persist" \
+    "MARK=ready 0<&0 OUT=/tmp; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): child heredoc prefix survives a descriptor split on the opener" \
+    "OUT=/tmp 2>&1 bash <<'EOF'
+$_write16923
+EOF" "$WT_LINKED_DIR"
+for _tail16923 in 'true' '| cat' '&'; do
+    assert_deny_in_worktree "write-confinement (#16923): the command continues beyond a descriptor duplication ($_tail16923)" \
+        "OUT=/tmp 0<&0 $_tail16923
+$_write16923" "$WT_LINKED_DIR"
+done
+# A function call supplies no literal to the caller. Attribute changes can
+# also make the spelling in a definition differ from the stored value.
+assert_deny_reason_matches "write-confinement (#16923): a function assignment cannot establish the caller path" \
+    "prepare() { OUT=report; }; prepare; $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): an uppercase variable assigned in a function stays unresolved" \
+    "declare -u OUT; prepare() { OUT=report; }; prepare; $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): a function can change a value already known to the caller" \
+    "OUT=src; prepare() { unset OUT; }; prepare; $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): defining a function does not run it" \
+    "OUT=src; prepare() { OUT=other; }; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a call in a subshell preserves an independent parent binding" \
+    "OUT=src; prepare() { unset OUT; }; ( prepare ); $_write16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): a function can change attributes before a later assignment" \
+    "prepare() { declare -gu OUT; }; prepare; OUT=report; $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): a function write cannot assume a nonlocal has its definition-time value" \
+    "OUT=report; prepare() { $_write16923; }; declare -u OUT; prepare" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): multiline definition alone leaves the caller binding unresolved" \
+    "prepare()
+{
+OUT=/tmp
+}
+$_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a lastpipe function result stays unresolved" \
+    "prepare() { OUT=/tmp; }; shopt -s lastpipe; : | prepare; $_write16923" "$WT_LINKED_DIR"
+for _call16923 in ':' '( prepare )' 'prepare | cat' 'false && prepare' 'unset -f prepare; prepare' 'true && unset -f prepare; prepare'; do
+    assert_deny_in_worktree "write-confinement (#16923): function binding does not reach caller ($_call16923)" \
+        "prepare() { OUT=/tmp; }; $_call16923; $_write16923" "$WT_LINKED_DIR"
+done
+assert_deny_in_worktree "write-confinement (#16923): function local stays inside the call" \
+    "prepare() { local OUT; OUT=/tmp; }; prepare; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a redefined function uses its current body" \
+    "prepare() { OUT=/tmp; }; prepare() { :; }; prepare; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a function name in child input leaves the parent binding unresolved" \
+    "prepare() { OUT=/tmp; }; bash <<'EOF'
+prepare
+EOF
+$_write16923" "$WT_LINKED_DIR"
+
+# The child prefix is active only in that child's quoted body.
+assert_allow_in_worktree "write-confinement (#16923): nested child inherits the enclosing prefix and receives its own" \
+    "MODE=$WT_LINKED_DIR/src bash <<'OUTER'
+OUT=$WT_LINKED_DIR/src bash <<'INNER'
+$_write16923
+printf ready > \"\$MODE/mode.log\"
+INNER
+OUTER" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): nested children restore same-name prefixes in reverse order" \
+    "OUT=$WT_LINKED_DIR/src
+OUT=/tmp bash <<'OUTER'
+OUT=$WT_LINKED_DIR/src bash <<'INNER'
+$_write16923
+INNER
+$_write16923
+OUTER
+$_write16923" "$WT_LINKED_DIR"
+# These writes name different leaves so the diagnostic identifies the scope
+# that owned the binding. All literal destinations are fixture directories.
+assert_deny_reason_matches "write-confinement (#16923): a child prefix shadows an enclosing subshell binding" \
+    "OUT=src
+(
+OUT=report
+OUT=\$MODE bash <<'END'
+printf ready > \"\$OUT/child.log\"
+END
+printf ready > \"\$OUT/subshell.log\"
+)
+printf ready > \"\$OUT/parent.log\"" \
+    "write target '[$]OUT/child[.]log' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a quoted child and its subshell keep independent bindings" \
+    "OUT=src
+(
+OUT=report
+OUT=src bash <<'END'
+( OUT=report; printf ready > \"\$OUT/nested.log\" )
+printf ready > \"\$OUT/child.log\"
+END
+printf ready > \"\$OUT/subshell.log\"
+)
+printf ready > \"\$OUT/parent.log\"" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): a literal child prefix expires at the delimiter inside a subshell" \
+    "OUT=src
+(
+OUT=\$MODE
+OUT=report bash <<'END'
+printf ready > \"\$OUT/child.log\"
+END
+printf ready > \"\$OUT/subshell.log\"
+)
+printf ready > \"\$OUT/parent.log\"" \
+    "write target '[$]OUT/subshell[.]log' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): leaving the enclosing subshell restores the original binding" \
+    "OUT=\$MODE
+(
+OUT=src
+OUT=report bash <<'END'
+printf ready > \"\$OUT/child.log\"
+END
+printf ready > \"\$OUT/subshell.log\"
+)
+printf ready > \"\$OUT/parent.log\"" \
+    "write target '[$]OUT/parent[.]log' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a child's new variable is unresolved in the parent" \
+    "MODE=build bash <<'OUTER'
+OUT=/tmp bash <<'INNER'
+REPORT=/tmp
+$_write16923
+INNER
+OUTER
+printf ready > \"\$REPORT/build.log\"" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): an inner prefix ends at the inner delimiter" \
+    "MODE=build bash <<'OUTER'
+OUT=/tmp bash <<'INNER'
+$_write16923
+INNER
+$_write16923
+OUTER" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): adjacent quote fragments form one heredoc delimiter" \
+    "OUT=$WT_LINKED_DIR/src bash <<Build'Log'
+$_write16923
+BuildLog" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): escaped and quoted fragments plus tab stripping" \
+    "OUT=$WT_LINKED_DIR/src bash <<-Build\\L\"og\"
+	$_write16923
+	BuildLog" "$WT_LINKED_DIR"
+
+# A direct simple command can establish a binding on its successful AND
+# continuation. A subsequent independent statement can also follow failure.
+for _redir16923 in '' ' >/dev/null'; do
+    assert_allow_in_worktree "write-confinement (#16923): direct export$_redir16923 on a successful AND list" \
+        "test -d src && OUT=src export OUT$_redir16923 && { $_write16923; }" "$WT_LINKED_DIR"
+    assert_deny_in_worktree "write-confinement (#16923): export$_redir16923 may have been skipped after the AND list" \
+        "test -d src && OUT=src export OUT$_redir16923 && :; $_write16923" "$WT_LINKED_DIR"
+done
+assert_deny_in_worktree "write-confinement (#16923): a redirected export is uncertain on its failure path" \
+    "OUT=src export OUT >/dev/null || $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): an OR can skip the assignment before an AND" \
+    "test -d src || OUT=src export OUT && $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a skipped scalar is uncertain after the list" \
+    "false && OUT=src; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): an unconditional literal replaces an expired AND binding" \
+    "test -d src && OUT=src && :
+OUT=src
+$_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): an expired literal can differ from its replacement" \
+    "test -d missing && OUT=old && :; OUT=src; $_write16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): another guarded assignment cannot replace an expired binding" \
+    "test -d src && OUT=src && :; test -d missing && OUT=src; $_write16923" \
+    "$_unresolved16923" "$WT_LINKED_DIR"
+for _assign16923 in 'OUT=src' 'export OUT=src'; do
+    assert_deny_reason_matches "write-confinement (#16923): a conditional value-changing attribute still affects $_assign16923" \
+        "test -d src && declare -u OUT && :; $_assign16923; $_write16923" \
+        "$_unresolved16923" "$WT_LINKED_DIR"
+done
+
+# ADR-0016 excludes path inference from conditional arms, even when a
+# literal occurs earlier in the same arm or the assignment checks success.
+for _assign16923 in 'OUT=src' 'export OUT=src' 'OUT=src export OUT'; do
+    assert_deny_reason_matches "write-confinement (#16923): if arm leaves $_assign16923 unresolved" \
+        "if test -d src; then $_assign16923 && $_write16923; fi" "$_unresolved16923" "$WT_LINKED_DIR"
+    assert_deny_reason_matches "write-confinement (#16923): case arm leaves $_assign16923 unresolved" \
+        "case build in build) $_assign16923
+        $_write16923 ;; esac" "$_unresolved16923" "$WT_LINKED_DIR"
+done
+for _body16923 in \
+    "if test -d src; then { export OUT=src; }; $_write16923; fi" \
+    "if test -d src; then export OUT=src || exit 1; $_write16923; fi" \
+    "if test -f flag; then :; else export OUT=src; fi; $_write16923" \
+    "while test -f flag; do OUT=src; $_write16923; done" \
+    "test -d src && { export OUT=src; :; $_write16923; }" \
+    "case build in build) export OUT=src; case mode in mode) :;; esac; $_write16923;; esac" \
+    "case build in build) export OUT=src; esac>/dev/null; $_write16923" \
+    "case build in test) export OUT=other;; build) export OUT=src; $_write16923;; esac"; do
+    assert_deny_reason_matches "write-confinement (#16923): conditional binding stays unresolved ($_body16923)" \
+        "$_body16923" "$_unresolved16923" "$WT_LINKED_DIR"
+done
+for _case_end16923 in ';;' ';&' ';;&'; do
+    assert_deny_in_worktree "write-confinement (#16923): case binding stays uncertain after $_case_end16923" \
+        "case build in test) export OUT=src$_case_end16923 build) $_write16923;; esac" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#16923): an independent literal before a case arm still resolves inside it" \
+    "OUT=src; case build in build) export MODE=debug; $_write16923;; esac" "$WT_LINKED_DIR"
+
+# At top level, -g selects the existing scalar scope. Value-changing flags
+# still need a runtime value.
+for _decl16923 in 'declare -g' 'typeset -g' 'declare -gr' 'declare -gx -r'; do
+    assert_allow_in_worktree "write-confinement (#16923): $_decl16923 retains a literal scalar" \
+        "$_decl16923 OUT=src; $_write16923" "$WT_LINKED_DIR"
+done
+assert_deny_in_worktree "write-confinement (#16923): a global declaration with a transforming flag stays unresolved" \
+    "declare -gl OUT=SRC; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a global declaration in a function cannot establish a local binding" \
+    "prepare() { local OUT; { declare -g OUT=src; }; $_write16923; }; prepare" "$WT_LINKED_DIR"
+
+for _decl16923 in 'declare -u' 'typeset -l' 'declare -i' 'declare -n' 'builtin declare -u' 'command typeset -l'; do
+    assert_deny_reason_matches "write-confinement (#16923): $_decl16923 changes a later scalar assignment" \
+        "$_decl16923 OUT; OUT=report; $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#16923): another variable's attributes preserve the direct literal" \
+    "declare -u MODE; OUT=report; $_write16923" "$WT_LINKED_DIR"
+
+# Declaration effects belong to the shell consuming the quoted input.
+assert_allow_in_worktree "write-confinement (#16923): quoted Bash input uses its own export" \
+    "bash <<'END'
+export OUT=src && $_write16923
+END" "$WT_LINKED_DIR"
+for _launch17007 in \
+    'OUT=src bash -eu' \
+    'OUT=src bash -s -- job' \
+    'OUT=src sh -eu' \
+    'OUT=src command bash -eu' \
+    'OUT=src bash --noprofile --norc -s' \
+    'set -a; OUT=src; set +a; bash' \
+    'set -o allexport; OUT=src; set +o allexport; bash' \
+    'test -d src && set -a && OUT=src && bash' \
+    'OUT=src; test -d src && export OUT && bash' \
+    'export OUT; test -d src && OUT=src && bash'; do
+    assert_allow_in_worktree "write-confinement (#17007): quoted Bash input gets OUT at launch ($_launch17007)" \
+        "$_launch17007 <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+done
+# The caller supplies local attributes at each invocation, including calls
+# made after the definition has already been scanned.
+for _decl17007 in local declare typeset; do
+    assert_deny_reason_matches "write-confinement (#17007): $_decl17007 cannot fix a directory across calls" \
+        "OUT=green; f() { $_decl17007 OUT=src; $_write16923; }; f; shopt -s localvar_inherit; declare -u OUT; f" \
+        "$_unresolved16923" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#17007): readonly can be set after the function is defined" \
+    "f() { local OUT=src; $_write16923; }; readonly OUT=green; f" "$_unresolved16923" "$WT_LINKED_DIR"
+
+# A heredoc interpreter owns its shell options until the delimiter.
+for _change17007 in 'shopt -u lastpipe' 'set -m'; do
+    assert_allow_in_worktree "write-confinement (#17007): $_change17007 in a child preserves parent pipeline options" \
+        "shopt -s lastpipe; set +m; bash <<'END'
+$_change17007
+END
+: | OUT=src; $_write16923" "$WT_LINKED_DIR"
+done
+for _launch17007 in 'bash -O lastpipe' 'shopt -s lastpipe; export BASHOPTS; bash'; do
+    assert_allow_in_worktree "write-confinement (#17007): $_launch17007 enables the final stage in the child" \
+        "$_launch17007 <<'END'
+: | OUT=src; $_write16923
+END" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#17007): unexported lastpipe is absent in the child" \
+    "shopt -s lastpipe; bash <<'END'
+: | OUT=src; $_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): dash cannot enable Bash lastpipe" \
+    "dash <<'END'
+shopt -s lastpipe; : | OUT=src; $_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): a dynamic set flag can change child POSIX mode" \
+    "bash --posix <<'END'
+set \"\$flag\" posix; OUT=src :; $_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+for _launch17007 in sh 'bash --posix' 'bash -o posix' dash 'set -o posix; export SHELLOPTS; bash'; do
+    assert_allow_in_worktree "write-confinement (#17007): $_launch17007 retains a special builtin prefix" \
+        "$_launch17007 <<'END'
+OUT=src :; $_write16923
+END" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#17007): a new Bash does not inherit caller POSIX mode by default" \
+    "set -o posix; bash <<'END'
+OUT=src :; $_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#17007): nested Bash restores the outer interpreter POSIX mode" \
+    "bash --posix <<'OUTER'
+bash <<'INNER'
+set +o posix
+INNER
+OUT=src :; $_write16923
+OUTER" "$WT_LINKED_DIR"
+for _launch17007 in '/usr/bin/env bash -eu' 'env -- bash -eu' 'command -p /usr/bin/env -- /bin/bash -eu'; do
+    assert_allow_in_worktree "write-confinement (#17007): $_launch17007 passes the exported directory to stdin Bash" \
+        "export OUT=src; $_launch17007 <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#17007): a quoted env terminator keeps child input visible" \
+    "/usr/bin/env '--' bash -eu <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): env -i clears the exported directory" \
+    "export OUT=src; /usr/bin/env -i bash <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+
+# A compound command is one operand of the successful AND list.
+for _body17007 in "{ printf building; $_write16923; }" "( printf building; $_write16923 )" \
+    "{ ( printf building; : ); $_write16923; }" "{ printf building; :; } && { :; $_write16923; }"; do
+    assert_allow_in_worktree "write-confinement (#17007): successful assignment reaches $_body17007" \
+        "mkdir -p src && OUT=src && $_body17007" "$WT_LINKED_DIR"
+done
+for _op17007 in ';' '||'; do
+    assert_deny_reason_matches "write-confinement (#17007): a group followed by $_op17007 ends the success proof" \
+        "test -d src && OUT=src && { :; :; } $_op17007 $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+done
+
+# Interpreter options and named env edits preserve unrelated exported values.
+for _launch17007 in 'bash -O globstar' 'bash +O nullglob' 'env LC_ALL=C bash' \
+    'env MODE="one | two" bash' 'env MODE="$LANG" bash' \
+    'env BUILD_LABEL="job-$BASHPID" /bin/bash' 'env "BUILD_LABEL=job-$BASHPID" bash' \
+    'env MODE=pre-"$LANG"-"${TERM}" bash' \
+    'env -- LC_ALL=C bash -O globstar' 'env -u MODE bash' 'env --unset=MODE bash' \
+    'env LC_ALL=C env MODE=test bash'; do
+    assert_allow_in_worktree "write-confinement (#17007): $_launch17007 preserves exported OUT" \
+        "export OUT=src; $_launch17007 <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+    assert_deny_reason_matches "write-confinement (#17007): $_launch17007 still requires OUT to be exported" \
+        "OUT=src; $_launch17007 <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+done
+for _launch17007 in 'env OUT=other bash' 'env OUT="$LANG" bash' 'env OUT="job-${BASHPID}" bash' \
+    'env -i LC_ALL=C bash' 'env LC_ALL=C env -u OUT bash' \
+    'env MODE=job-$BASHPID bash' 'env MODE="job-$@" bash'; do
+    assert_deny_reason_matches "write-confinement (#17007): $_launch17007 cannot reuse the earlier OUT" \
+        "export OUT=src; $_launch17007 <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#17007): an unrelated env edit keeps a shell command prefix" \
+    "OUT=src env LC_ALL=C bash <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): unsetting OUT removes its prefix and inherited values" \
+    "export OUT=src; OUT=src env -u OUT bash <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): an env override cannot establish the caller variable" \
+    "env OUT=src bash <<'END'
+:
+END
+$_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+
+# Compare startup behavior using a child that only prints. The scan should
+# retain OUT while leaving the shell-managed variables unresolved.
+_startup17007=$(cd "$WT_LINKED_DIR" &&
+    env -i PATH="$PATH" PWD=src SHLVL=7 OUT=src bash <<'END'
+printf '%s\n' "$PWD" "$SHLVL" "$OUT"
+END
+)
+TOTAL=$((TOTAL + 1))
+if [[ "$_startup17007" == "$WT_LINKED_DIR"$'\n8\nsrc' ]]; then
+    PASS=$((PASS + 1))
+    echo -e "  ${GREEN}PASS${NC}: child Bash initializes PWD and SHLVL and preserves OUT"
+else
+    FAIL=$((FAIL + 1))
+    printf 'Unexpected values at Bash startup:\n%s\n' "$_startup17007"
+fi
+for _name17007 in PWD SHLVL; do
+    assert_deny_reason_matches "write-confinement (#17007): a prefix does not prove child \$$_name17007" \
+        "PWD=src SHLVL=7 OUT=src bash <<'END'
+printf ready > \"\$$_name17007/build.log\"
+END" "write target '[$]$_name17007/build[.]log' is an unexpanded shell variable" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#17007): exporting PWD does not prove the child directory" \
+    "export PWD=src; bash <<'END'
+printf ready > \"\$PWD/build.log\"
+END" "write target '[$]PWD/build[.]log' is an unexpanded shell variable" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#17007): a child still uses an ordinary prefix beside shell-managed names" \
+    "PWD=src SHLVL=7 OUT=src bash <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+
+# Startup code can change ordinary exports before a quoted body runs. All
+# targets here are worktree-relative; only the proof at launch changes.
+for _launch17007 in '( export BASH_ENV=setup ); bash' \
+    'BASH_ENV=setup; bash' 'export BASH_ENV=setup; export -n BASH_ENV; bash' \
+    'export BASH_ENV=setup; unset BASH_ENV; bash' 'export BASH_ENV=""; bash' \
+    'export BASH_ENV=setup; BASH_ENV=; bash' \
+    'export BASH_ENV=setup; BASH_ENV="" bash' \
+    'export BASH_ENV=setup; env "BASH_ENV=" bash' \
+    'export BASH_ENV=setup; env -u BASH_ENV bash'; do
+    assert_allow_in_worktree "write-confinement (#17007): $_launch17007 starts without a startup file" \
+        "export OUT=src; $_launch17007 <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+done
+for _launch17007 in 'export BASH_ENV=setup; bash' \
+    'BASH_ENV=setup; test -d src && export BASH_ENV; bash' \
+    'export BASH_ENV=setup; test -d src && unset BASH_ENV; bash' \
+    'BASH_ENV=setup; test -d src && set -a; BASH_ENV=setup; bash' \
+    'env BASH_ENV="$startup" bash' 'zsh' 'OUT=reports zsh -s' 'env -i OUT=reports zsh' 'ksh'; do
+    assert_deny_reason_matches "write-confinement (#17007): $_launch17007 has unverified startup bindings" \
+        "export OUT=src; $_launch17007 <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#17007): the parent expands unquoted zsh input" \
+    "OUT=src; zsh <<END
+$_write16923
+END" "$WT_LINKED_DIR"
+BASH_ENV='' assert_allow_in_worktree "write-confinement (#17007): an empty inherited startup filename preserves OUT" \
+    "export OUT=src; bash <<'END'
+$_write16923
+END" "$WT_LINKED_DIR"
+BASH_ENV=/dev/null assert_deny_reason_matches "write-confinement (#17007): a nonempty inherited startup filename leaves OUT unresolved" \
+    "export OUT=src; bash <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): startup can set attributes before the first child declaration" \
+    "BASH_ENV=setup bash <<'END'
+export OUT=src
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+# Both launches initially skip startup. Only the empty entry is exported
+# when the first child assigns a filename and invokes the second child.
+_nested17007="bash <<'OUTER'
+BASH_ENV=setup
+bash <<'INNER'
+$_write16923
+INNER
+OUTER"
+assert_allow_in_worktree "write-confinement (#17007): env removal also clears the child's export flag" \
+    "export OUT=src BASH_ENV=setup; env -u BASH_ENV $_nested17007" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): an empty prefix keeps the child's export flag" \
+    "export OUT=src; BASH_ENV= $_nested17007" "$_unresolved16923" "$WT_LINKED_DIR"
+
+# A function local shadows a caller name whose readonly or transform attribute
+# can change the stored value; the resolver must not claim the literal.
+assert_deny_reason_matches "write-confinement (#17007): a local over a readonly caller name stays unresolved" \
+    "readonly OUT=green; f() { local OUT=src; $_write16923; }" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): a local over an uppercase-attribute caller name stays unresolved" \
+    "declare -u OUT; f() { local OUT=src; $_write16923; }" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): a conditional export can be skipped before a later launch" \
+    "OUT=src; test -d src && export OUT; bash <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): repeating a literal under allexport can still leave it unexported" \
+    "OUT=src; set -a; test -d src && OUT=src; set +a; bash <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): the caller does not retain allexport from a quoted child" \
+    "bash <<'SETUP'
+set -a
+SETUP
+OUT=src
+bash <<'END'
+$_write16923
+END" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#17007): a nested child receives a snapshot of its launch environment" \
+    "bash <<'OUTER'
+set -a; OUT=src; set +a
+bash -eu <<'INNER'
+$_write16923
+INNER
+OUTER" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): the child export expires at the delimiter" \
+    "bash <<'END'
+export OUT=src
+END
+$_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a child export leaves the prior parent value available" \
+    "OUT=src; bash <<'END'
+export OUT=other
+END
+$_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a child export can replace an inherited value for its own write" \
+    "export OUT=$WT_REPO_LINKED; bash <<'END'
+export OUT=src && $_write16923
+END" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): closing the child restores the parent's exact write target" \
+    "export OUT=$WT_REPO_LINKED; bash <<'END'
+export OUT=src
+END
+$_write16923" "write to '$_C17077_MAIN_RE/build\\.log' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): parent expansion of unquoted input precedes the child export" \
+    "bash <<END
+export OUT=src && $_write16923
+END" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a nested quoted child uses its own declaration" \
+    "bash <<'OUTER'
+bash <<'INNER'
+export OUT=src && $_write16923
+INNER
+OUTER" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a declaration in nested data cannot establish a child binding" \
+    "bash <<'OUTER'
+cat <<'DATA'
+export OUT=src
+DATA
+$_write16923
+OUTER" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): nested data leaves a child declaration intact" \
+    "bash <<'OUTER'
+export OUT=src
+cat <<'DATA'
+export OUT=other
+DATA
+$_write16923
+OUTER" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): multiple nested inputs cannot establish an enclosing binding" \
+    "bash <<'OUTER'
+cat <<'ONE' <<'TWO'
+export OUT=src
+ONE
+data
+TWO
+$_write16923
+OUTER" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a nested delimiter is data even when it spells a declaration" \
+    "bash <<'OUTER'
+cat <<'export OUT=src'
+data
+export OUT=src
+$_write16923
+OUTER" "$WT_LINKED_DIR"
+
+# Quote removal preserves literal path bytes. Expansions still need a runtime value.
+for _rhs16923 in src/build=debug "'src/build=debug'" '"src/build=debug"' 'src/build\=debug' \
+                 "src'/build='debug" "'src/build#debug'" "'src/build (debug)=1'"; do
+    assert_allow_in_worktree "write-confinement (#16923): declaration retains literal $_rhs16923" \
+        "export OUT=$_rhs16923; $_write16923" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#16923): the resolved pathname keeps its equals sign" \
+    "export OUT='$WT_REPO_LINKED/build=debug'; $_write16923" \
+    "write to '$_C17077_MAIN_RE/build=debug/build\\.log' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a double-quoted parameter beside an equals sign is dynamic" \
+    "export OUT=\"src/build=\$MODE\"; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): an unquoted tilde in a declared value needs shell state" \
+    "export OUT=~/build=debug; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): process substitution supplies a runtime pathname" \
+    "export OUT=<(printf ok); $_write16923" "$WT_LINKED_DIR"
+
+assert_allow_in_worktree "write-confinement (#16923): a compound array preserves an adjacent scalar" \
+    "OUT=src FLAGS=(one two); $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): the lexer resumes after quoted parentheses in an array" \
+    "FLAGS=('one )' 'two (') OUT=src; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a declaration retains the scalar next to a compound array" \
+    "declare FLAGS=(one two) OUT=src; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): copying positional arguments preserves an adjacent scalar" \
+    "OUT=src FLAGS=(\"\$@\"); $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): an array of globs preserves the scalar beside it" \
+    "FLAGS=(src/*.txt src/file?.log [ab].md mode=debug) OUT=src; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a declaration preserves the scalar beside a positional array" \
+    "declare FLAGS=(\"\${@}\") OUT=src; $_write16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): an assigning expansion leaves a sibling scalar unresolved" \
+    "OUT=src FLAGS=(\"\${MODE:=debug}\"); $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): an arithmetic array index leaves a sibling scalar unresolved" \
+    "declare OUT=src FLAGS=([index++]=debug); $_write16923" "$_unresolved16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a scalar next to an array append persists along the success path" \
+    "test -d src && FLAGS+=(one two) OUT=src && $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a scalar next to an array append is uncertain after its guard" \
+    "test -d src && FLAGS+=(one two) OUT=src && :; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): an array assignment makes its own scalar value uncertain" \
+    "OUT=src; OUT=(one two); $_write16923" "$WT_LINKED_DIR"
+
+# These assertions need a live linked worktree. A missing cwd can bypass
+# confinement and make the allow assertions pass without resolving the path.
+test -d "$WT_LINKED_DIR/src"
+assert_allow_in_worktree "write-confinement (#16923): a child's attribute declaration leaves the parent's literal" \
+    "OUT=src
+( declare -u OUT )
+$_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a pipeline child's attribute declaration leaves the parent's literal" \
+    "OUT=src
+declare -u OUT | cat
+$_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a background child's attribute declaration leaves the parent's literal" \
+    "OUT=src
+declare -u OUT &
+wait
+$_write16923" "$WT_LINKED_DIR"
+for _child16923 in '( declare -u OUT )' 'declare -u OUT | cat' 'declare -u OUT &'; do
+    assert_allow_in_worktree "write-confinement (#16923): a child declaration can precede the first parent binding ($_child16923)" \
+        "$_child16923
+OUT=src
+$_write16923" "$WT_LINKED_DIR"
+done
+assert_allow_in_worktree "write-confinement (#16923): an assignment-only command with an array sees its scalar in its own redirection" \
+    'OUT=src args=(one two) > "$OUT/array.log"' "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a guarded assignment-only command sees its scalar in its own redirection" \
+    'test -d src && OUT=src > "$OUT/and.log"' "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): an unconditional redirected array command retains its scalar" \
+    "OUT=src args=(one two) 2>/dev/null; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): both guarded scalars resolve across a descriptor split" \
+    'test -d src && OUT=src LOG=src > "$OUT/build.log" 2>&1 > "$LOG/second.log"' "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): a sibling scalar can precede or follow the path scalar" \
+    'test -d src && MODE=debug OUT=src > "$OUT/and.log"; test -d src && LOG=src MODE=debug > "$LOG/and.log"' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): a guarded command does not retain scalars past the list" \
+    'test -d src && OUT=src > "$OUT/and.log"; printf ok > "$OUT/build.log"' \
+    "$_unresolved16923" "$WT_LINKED_DIR"
+for _decl16923 in 'declare -u' 'declare -i' 'declare -n' 'typeset -l'; do
+    assert_deny_reason_matches "write-confinement (#16923): $_decl16923 leaves the scalar uncertain during its own redirection" \
+        "$_decl16923 OUT; OUT=src > \"\$OUT/build.log\"" \
+        "$_unresolved16923" "$WT_LINKED_DIR"
+done
+assert_deny_reason_matches "write-confinement (#16923): attributes outlive a guarded declaration for a later own redirection" \
+    'test -d src && declare -u OUT && :; test -d src && OUT=src MODE=debug > "$OUT/build.log"' \
+    "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): a subshell inherits attribute uncertainty for its own redirection" \
+    'declare -u OUT; ( OUT=src > "$OUT/build.log" )' \
+    "$_unresolved16923" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16923): conflicting scalars remain uncertain during their own redirection" \
+    'test -d src && OUT=src OUT=logs > "$OUT/build.log"' \
+    "$_unresolved16923" "$WT_LINKED_DIR"
+
+assert_deny_in_worktree "write-confinement (#16923): a descriptor split and AND cannot establish a function result" \
+    "prepare() { OUT=/tmp; }; prepare 2>&1 >/dev/null && $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): a function call opens its own redirects before assigning" \
+    'prepare() { OUT=/tmp; }; prepare > "$OUT/build.log" && :' "$WT_LINKED_DIR"
+
+assert_allow_in_worktree "write-confinement (#16923): explicit POSIX mode retains a special builtin prefix" \
+    "set -o posix; OUT=$WT_LINKED_DIR/src :; $_write16923" "$WT_LINKED_DIR"
+assert_allow_in_worktree "write-confinement (#16923): POSIX export also retains an unrelated prefix" \
+    "set -o posix; OUT=$WT_LINKED_DIR/src export MODE; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): command wrapper suppresses POSIX special-builtin persistence" \
+    "set -o posix; OUT=/tmp command :; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): disabling POSIX mode makes the prefix temporary" \
+    "set -o posix; set +o posix; OUT=/tmp :; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): POSIX mode in a subshell leaves the caller mode unchanged" \
+    "( set -o posix ); OUT=/tmp :; $_write16923" "$WT_LINKED_DIR"
+assert_deny_in_worktree "write-confinement (#16923): uncertain POSIX mode invalidates a conflicting older binding" \
+    "OUT=/tmp; : && set -o posix; OUT=$WT_LINKED_DIR/src :; $_write16923" "$WT_LINKED_DIR"
+
 A17376="/tmp/loom-test-$$-17376-a"
 B17376="/tmp/loom-test-$$-17376-b"
 C17376="/tmp/loom-test-$$-17376-c"
@@ -4919,6 +6119,13 @@ COLOR=$WT_LINKED_DIR/src/color.txt
 STATUS=$WT_LINKED_DIR/src/loaded.txt
 BODY
 echo sample > \"\$STATUS\"" 'unexpanded shell variable' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#17007): a possibly sourced declaration can affect the first assignment to a name" \
+    "{ IFS= read -r header; source /dev/stdin; } <<'BODY'
+metadata
+declare -u COLOR
+BODY
+COLOR=src
+printf sample > \"\$COLOR/color.log\"" 'unexpanded shell variable' "$WT_LINKED_DIR"
 assert_deny "write-confinement (#16890): a brace group running a child shell on stdin does not bind the caller" \
     "{ bash; } <<'BODY'
 REPORT=$WT_LINKED_DIR/src/report.txt
@@ -4935,6 +6142,97 @@ REPORT=$WT_LINKED_DIR/src/report.txt
 BODY
 )\"
 echo sample > \"\$REPORT\"" "$WT_LINKED_DIR"
+
+# #16962 review follow-ups: a failure before the directory changes leaves
+# the incoming directory for the || branch.
+assert_allow "write-confinement (#16962): wrapped pushd to main || write fallback writes in the incoming worktree" \
+    "command pushd \"$WT_REPO_LINKED\" >/dev/null || echo hi > fallback" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): wrapped popd with failing redirect || write fallback writes in the pushed dir" \
+    "pushd src >/dev/null; command popd <missing || echo hi > fallback" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16962): pushd main && write f still writes in main" \
+    "command pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > f" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16962): a write after a fallback must also be safe after a successful push" \
+    "command pushd \"$WT_REPO_LINKED\" >/dev/null || true; echo hi > f" \
+    "write to '$_main16962/f' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): literal scalar operand of pushd keeps the tracked directory" \
+    'dir=src; pushd "$dir" >/dev/null && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16962): unproven scalar operand of pushd denies relative write" \
+    'pushd "$dir" >/dev/null && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): pushd src; pushd (swap) writes in the worktree root" \
+    "pushd src >/dev/null; pushd >/dev/null; echo hi > a.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16962): pushd main; pushd (swap); popd lands in main" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; pushd >/dev/null; popd >/dev/null; echo hi > a.txt" "$WT_LINKED_DIR"
+
+# The status of the pipeline determines which directory enters the handler.
+assert_allow "a negated push enters its successful directory on OR" \
+    "! pushd \"$WT_LINKED_DIR/src\" || mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_allow "a negated push keeps its incoming directory on AND" \
+    "! command pushd \"$WT_REPO_LINKED/missing\" && mkdir -p artifacts" "$WT_LINKED_DIR"
+assert_allow "two negations restore the original status" \
+    "! ! pushd \"$WT_REPO_LINKED/missing\" || mkdir -p artifacts" "$WT_LINKED_DIR"
+assert_allow "a negated pop enters its restored directory on OR" \
+    "pushd \"$WT_REPO_LINKED\"; ! builtin popd || mkdir -p artifacts" "$WT_LINKED_DIR"
+assert_allow "a grouped fallback keeps the incoming directory across its commands" \
+    'pushd missing || { echo "using local build"; mkdir -p artifacts; }' "$WT_LINKED_DIR"
+assert_allow "the failed push keeps its saved stack throughout nested braces" \
+    "pushd \"$WT_REPO_LINKED\"; pushd missing || { echo fallback; { popd && mkdir -p artifacts; }; }" "$WT_LINKED_DIR"
+assert_allow "a direct exit leaves only the successful push at the separator" \
+    "pushd \"$WT_LINKED_DIR/src\" || exit 1; mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_allow "a failing branch can log before exiting a brace group" \
+    "pushd \"$WT_LINKED_DIR/src\" || { echo fallback; exit 1; }; mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_deny_reason_matches "a returning brace handler rejoins the successful push" \
+    "pushd \"$WT_LINKED_DIR/src\" || { echo fallback; :; }; mkdir -p artifacts" \
+    "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny "an exit in a subshell leaves its parent running" \
+    "pushd \"$WT_LINKED_DIR/src\" || (exit 1); mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_deny "a conditional exit leaves a continuing fallback path" \
+    "pushd \"$WT_LINKED_DIR/src\" || { test -d optional && exit 1; }; mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_allow "an OR chain keeps the incoming directory through both fallback commands" \
+    "pushd \"$WT_REPO_LINKED/missing\" || test -e cached || mkdir -p artifacts" "$WT_LINKED_DIR"
+assert_deny "a function named exit can return to the caller" \
+    "exit() { :; }; pushd \"$WT_LINKED_DIR/src\" || exit 1; mkdir -p artifacts" "$WT_REPO_LINKED"
+
+for _attribute16962 in PWD OLDPWD; do
+    assert_deny_reason_matches "a push can change directories before updating readonly $_attribute16962 fails" \
+        "readonly $_attribute16962; pushd defaults || mkdir -p artifacts" \
+        "write to '$_main16962/defaults/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+done
+assert_deny_reason_matches "an expanded declaration can export and mark the directory variable readonly" \
+    "PWD=\"$WT_REPO_LINKED\"; name=PWD; declare -rx \"\$name\"; pushd defaults || mkdir -p artifacts" \
+    "write to '$_main16962/defaults/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_allow "an OR fallback can leave two permitted worktree directories" \
+    'pushd src || echo using-root; mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "a missing destination leaves a permitted fallback directory" \
+    'pushd missing || echo using-root; mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "an equivalent directory spelling still permits a local write" \
+    'pushd . || echo using-root; mkdir -p artifacts' "$WT_LINKED_DIR"
+mkdir -p "$WT_LINKED_DIR/build" "$WT_LINKED_DIR/src/build" "$WT_LINKED_DIR/src/test data"
+assert_allow "a relative cd extends both directory alternatives" \
+    'pushd src || true; cd build && printf done > artifacts' "$WT_LINKED_DIR"
+
+assert_allow "a quoted scalar with a suffix names one directory" \
+    'dir=src; pushd "$dir/build" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "a quoted scalar with a prefix names one directory" \
+    'dir=src; pushd "./${dir}" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "a quoted directory value may contain spaces" \
+    'dir="src/test data"; pushd "$dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "a braced scalar with an unquoted suffix still supplies one field" \
+    'dir=src; pushd ${dir}/build && mkdir -p artifacts' "$WT_LINKED_DIR"
+HOME="$WT_LINKED_DIR" assert_allow "an unquoted absolute HOME supplies one field" \
+    'pushd $HOME/src && mkdir -p artifacts' "$WT_REPO_LINKED"
+HOME="$WT_LINKED_DIR" assert_deny_reason_matches "a child shell can remove the inherited HOME" \
+    "env -u HOME bash <<'BODY'
+pushd \$HOME/src && mkdir -p artifacts
+BODY" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "a literal suffix after a quoted scalar reaches the selected subdirectory" \
+    'dir=defaults; pushd "$dir"/hooks && mkdir -p artifacts' \
+    "write to '$_main16962/defaults/hooks/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny "an unquoted directory value containing spaces cannot prove one field" \
+    'dir="src/test data"; pushd $dir && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny "a custom field separator can split an unquoted directory value" \
+    'IFS=:; dir=src:build; pushd ${dir}/output && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny "a directory glob can expand to multiple operands" \
+    'dir="src/*"; pushd $dir && mkdir -p artifacts' "$WT_LINKED_DIR"
 
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"

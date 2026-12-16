@@ -4489,7 +4489,7 @@ mod glm_escalation {
         };
         let sweep_id = "step-builder-9168-1".to_string();
         let prepared = reg
-            .spawn_prepared_step(&request, &sweep_id, launch, false)
+            .spawn_prepared_step(&request, &sweep_id, launch, false, None)
             .unwrap();
         assert!(reg.step_escalations.is_empty(), "nothing stored before the spawn is recorded");
         let outcome = reg
@@ -4508,4 +4508,66 @@ mod glm_escalation {
         );
         assert!(!reg.step_escalations.contains_key(&sweep_id), "spent at the close");
     }
+}
+
+#[test]
+fn doctor_grant_reservations_only_cancel_on_confirmed_preflight_refusal() {
+    let nonce = uuid::Uuid::new_v4();
+    let refused = "spawn-claude: token selection failed";
+    assert_eq!(grant_preflight(refused, false, false, nonce), None);
+    assert_eq!(
+        grant_preflight(refused, true, false, nonce),
+        Some(Err("token_selection_failed"))
+    );
+    assert_eq!(
+        grant_preflight("# MCP_PREFLIGHT_FAILED", true, false, nonce),
+        Some(Err("spawn_failed"))
+    );
+    assert_eq!(grant_preflight("wrapper was interrupted", true, false, nonce), None);
+    assert_eq!(grant_preflight("account selected", false, false, nonce), None);
+    assert_eq!(
+        grant_preflight("worker startup error", true, true, nonce),
+        Some(Err("spawn_failed"))
+    );
+    let started = format!("{refused}\n# LOOM_CLI_START runtime=claude\n");
+    assert_eq!(grant_preflight(&started, true, false, nonce), Some(Ok(())));
+}
+
+#[test]
+fn managed_codex_settles_a_doctor_grant_at_the_worker_boundary() {
+    let nonce = uuid::Uuid::new_v4();
+    use crate::session_exec::{
+        CODEX_STARTED_MARKER, CODEX_TRANSPORT_ADMITTED, CODEX_TRANSPORT_REFUSED,
+    };
+    let legacy = "# LOOM_CLI_START runtime=codex";
+    let adapter = "# LOOM_CLI_START runtime=codex transport=session-exec";
+    let stale = "# LOOM_SESSION_REFUSAL v=1 category=SESSION_MOUNT_STALE";
+    let refused = format!("{adapter}\n{stale}\n{CODEX_TRANSPORT_REFUSED}\n");
+    let admitted = format!("{adapter}\n{CODEX_TRANSPORT_ADMITTED}\n");
+    let started = format!("{admitted}{CODEX_STARTED_MARKER}\n");
+    assert_eq!(grant_preflight(adapter, false, false, nonce), None);
+    assert_eq!(grant_preflight(adapter, true, false, nonce), None);
+    assert_eq!(grant_preflight(legacy, true, false, nonce), None);
+    assert_eq!(grant_preflight(&refused, false, false, nonce), None);
+    assert_eq!(grant_preflight(&refused, true, false, nonce), Some(Err("spawn_failed")));
+    assert_eq!(grant_preflight(&admitted, true, false, nonce), None);
+    assert_eq!(grant_preflight(&started, false, false, nonce), Some(Ok(())));
+    // Output after the host delivered the lease cannot claim preflight refusal.
+    let forged_refusal = format!("{admitted}{stale}\n{CODEX_TRANSPORT_REFUSED}\n");
+    assert_eq!(grant_preflight(&forged_refusal, true, false, nonce), None);
+    let proof = crate::session_exec::worker_refusal_report(nonce);
+    let refused_by_worker = format!("{admitted}{proof}\n");
+    assert_eq!(
+        grant_preflight(&refused_by_worker, true, false, nonce),
+        Some(Err("spawn_failed"))
+    );
+    assert_eq!(grant_preflight(&refused_by_worker, true, false, uuid::Uuid::new_v4()), None);
+    assert_eq!(grant_preflight(&refused_by_worker, false, false, nonce), None);
+    assert_eq!(grant_preflight(&format!("{started}{proof}"), true, false, nonce), Some(Ok(())));
+    let legacy_session = format!("{legacy}\nsession id: 019b0000-0000-7000-8000-000000000002");
+    assert_eq!(grant_preflight(&legacy_session, false, false, nonce), Some(Ok(())));
+    assert_eq!(
+        grant_preflight("# LOOM_CLI_START runtime=codex transport=direct", false, false, nonce),
+        Some(Ok(()))
+    );
 }
