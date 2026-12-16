@@ -198,6 +198,61 @@ fn read_linked_issues(
     )
 }
 
+/// The evidence needed to rerun the approval gate and its cross-host arbitration.
+/// Older approvals without this record require a fresh review.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReviewInputs {
+    started: chrono::DateTime<chrono::Utc>,
+    issue_body_sha: Vec<String>,
+    reviewed_issues: Vec<String>,
+    sweep: Option<String>,
+    acknowledged: Vec<u64>,
+    seen_opposite: usize,
+    seen_same: u64,
+}
+
+// linked_targets orders and deduplicates these by repository and issue number.
+fn reviewed_issues(issues: &[gate::IssueSnapshot]) -> Option<Vec<String>> {
+    issues
+        .iter()
+        .map(|issue| {
+            let hash = gate::body_sha(issue.body.as_deref()?);
+            Some(format!("{}={hash}", issue.render()))
+        })
+        .collect()
+}
+
+const INPUT_MARKER: &str = "<!-- loom:review-inputs ";
+
+fn saved_approval(record: &Value) -> Result<(ReviewInputs, &str, u64)> {
+    let body = record["body"].as_str().unwrap_or_default();
+    let field = |prefix: &str| {
+        let mut fields = body
+            .lines()
+            .filter_map(|line| line.strip_prefix(prefix)?.strip_suffix(" -->"));
+        let value = fields.next()?;
+        fields.next().is_none().then_some(value)
+    };
+    let inputs = field(INPUT_MARKER)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "the original review inputs are unavailable; a fresh Judge review is required"
+            )
+        })?;
+    let nonce = field("<!-- loom:verdict-nonce=")
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        .ok_or_else(|| anyhow::anyhow!("the approval has no unique verdict nonce"))?;
+    let id = record["id"]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("the approval has no comment ID"))?;
+    Ok((inputs, nonce, id))
+}
+
 /// `forge verdict-gate`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verdict_gate(
@@ -210,6 +265,7 @@ pub(crate) fn verdict_gate(
     review_started: Option<&str>,
     issue_body_sha: &[String],
     acknowledged_comment: &[u64],
+    repair: bool,
 ) -> Result<()> {
     let kind = verdict_or_exit("verdict-gate", verdict);
     let root = super::forge_identity_cmd::workspace();
@@ -218,6 +274,24 @@ pub(crate) fn verdict_gate(
     // leaves the evaluated head on the step's evidence, and a later PR tip
     // can never stand in for it. Telemetry only; no forge call.
     crate::observability::pick_journal::record_review(pr, sha);
+    let comments = if repair {
+        anyhow::ensure!(kind == VerdictKind::Approved, "only approvals have saved review inputs");
+        Some(repair_comments(repo, pr, &root).map_err(anyhow::Error::msg)?)
+    } else {
+        crate::comment_trust::records::fetch_trusted_comments(repo, &pr.to_string(), &root, false)
+    };
+    let saved = if let Some(records) = comments.as_deref().filter(|_| repair) {
+        let record = current_repair_record(records, kind, sha).map_err(anyhow::Error::msg)?;
+        Some(saved_approval(record)?)
+    } else {
+        None
+    };
+    let issue_body_sha = saved
+        .as_ref()
+        .map_or(issue_body_sha, |(s, _, _)| &s.issue_body_sha);
+    let acknowledged_comment = saved
+        .as_ref()
+        .map_or(acknowledged_comment, |(s, _, _)| &s.acknowledged);
     let flag_started = review_started.map(|s| {
         chrono::DateTime::parse_from_rfc3339(s.trim())
             .map(|d| d.with_timezone(&chrono::Utc))
@@ -235,21 +309,25 @@ pub(crate) fn verdict_gate(
             })
         })
         .collect();
-    let comments =
-        crate::comment_trust::records::fetch_trusted_comments(repo, &pr.to_string(), &root, false);
     // The start comes from the dispatch, not the agent (#12714): the agent's
     // value may only move it earlier.
     let dispatch = std::env::var("LOOM_SWEEP_ID")
         .ok()
         .and_then(|id| gate::dispatch_epoch(&id))
         .or_else(|| comments.as_deref().and_then(gate::lease_start));
-    let started = gate::resolve_start(flag_started, dispatch);
+    let started = saved
+        .as_ref()
+        .map(|(s, _, _)| s.started)
+        .or_else(|| gate::resolve_start(flag_started, dispatch));
     let issues = match (started, kind) {
         (Some(_), VerdictKind::Approved) => read_linked_issues(repo, pr, &hashes, &root),
         _ => Some(Vec::new()),
     };
     let labels = read_labels(repo, pr, &root);
-    let own_sweep = std::env::var("LOOM_SWEEP_ID").ok();
+    let own_sweep = match &saved {
+        Some((inputs, _, _)) => inputs.sweep.clone(),
+        None => std::env::var("LOOM_SWEEP_ID").ok(),
+    };
     // #16709: the runtime this caller's comment records (the same env value
     // `post-verdict.sh` writes), so a same-head approval from another runtime
     // is not deduped as a repeat.
@@ -274,6 +352,16 @@ pub(crate) fn verdict_gate(
              a changes-requested verdict posts anyway (it cannot merge anything)"
         );
     }
+    if let Some((inputs, nonce, id)) = &saved {
+        if !matches!(decision, Decision::Refuse(_)) {
+            anyhow::ensure!(
+                issues.as_deref().and_then(reviewed_issues).as_ref() == Some(&inputs.reviewed_issues),
+                "linked requirements changed since the original review; a fresh Judge review is required"
+            );
+            println!("{} PROCEED repair-id={id} repair-nonce={nonce} seen-opposite={} seen-same-max-id={}", gate::GATE_SENTINEL, inputs.seen_opposite, inputs.seen_same);
+            return Ok(());
+        }
+    }
     let (line, code) = decision.render();
     // What this caller's gate saw, for `verdict-reconcile` to compare against.
     let seen = comments
@@ -283,6 +371,21 @@ pub(crate) fn verdict_gate(
         .as_deref()
         .map_or(0, |c| gate::max_marker_id(c, sha, kind));
     println!("{line} seen-opposite={seen} seen-same-max-id={seen_same}");
+    if let (VerdictKind::Approved, Decision::Proceed(_), Some(started), Some(issues)) =
+        (kind, &decision, started, issues)
+    {
+        let inputs = ReviewInputs {
+            started,
+            issue_body_sha: issue_body_sha.to_vec(),
+            reviewed_issues: reviewed_issues(&issues)
+                .ok_or_else(|| anyhow::anyhow!("could not record the reviewed issue bodies"))?,
+            sweep: gate::independent::token(own_sweep.as_deref()),
+            acknowledged: acknowledged_comment.to_vec(),
+            seen_opposite: seen,
+            seen_same,
+        };
+        println!("{INPUT_MARKER}{} -->", serde_json::to_string(&inputs)?);
+    }
     std::process::exit(code)
 }
 
@@ -618,6 +721,7 @@ pub(crate) fn verdict_labels(
     verdict: &str,
     sha: &str,
     repair: bool,
+    posted_comment_id: Option<u64>,
 ) -> Result<()> {
     let kind = verdict_or_exit("verdict-labels", verdict);
     let root = super::forge_identity_cmd::workspace();
@@ -632,7 +736,28 @@ pub(crate) fn verdict_labels(
     } else {
         verified_label_head(repo, pr, &sha, &root).map_err(anyhow::Error::msg)?
     };
-    match apply_labels(pr, repo, kind, &pin, &root, repair) {
+    if repair && kind == VerdictKind::Approved {
+        // Run the same CI, review-feedback, stale-input and post-label arbitration
+        // as the original approval, resuming the comment instead of posting again.
+        let records = repair_comments(repo, pr, &root).map_err(anyhow::Error::msg)?;
+        current_repair_record(&records, kind, &pin).map_err(anyhow::Error::msg)?;
+        let me = std::env::current_exe()?;
+        let mut writer = std::process::Command::new(root.join(".loom/scripts/post-verdict.sh"));
+        writer
+            .current_dir(&root)
+            .env("LOOM_REPO", repo)
+            .env("LOOM_DAEMON_SELF_BIN", &me);
+        if std::env::var_os("LOOM_DAEMON_BIN").is_none() {
+            writer.env("LOOM_DAEMON_BIN", me);
+        }
+        let status = writer
+            .args([&pr.to_string(), "approved", &pin, "--repair"])
+            .status()?;
+        anyhow::ensure!(status.success(), "approval repair refused or incomplete");
+        println!("{} OK {}", gate::LABELS_SENTINEL, gate::transition(kind).0.join(","));
+        return Ok(());
+    }
+    match apply_labels(pr, repo, kind, &pin, &root, repair, posted_comment_id) {
         Ok(()) => {
             // Telemetry only (#12362): the verdict the run observed, from this
             // write; no forge call.
@@ -660,24 +785,21 @@ pub(crate) fn verdict_labels(
 
 /// A delayed repair must yield to newer workflow activity, even if no new
 /// verdict or commit has landed yet.
-fn verify_repair(
-    repo: &str,
-    pr: u64,
-    kind: VerdictKind,
-    sha: &str,
-    root: &Path,
-) -> Result<(), String> {
-    use super::pr_lease::{parse_record, Record, Role};
-    use crate::claim_reconciliation::ci_gate_recovery::RECOVERY_MARKER_PREFIX;
-
+fn repair_comments(repo: &str, pr: u64, root: &Path) -> Result<Vec<Value>, String> {
     let pull = read_pull(repo, pr, root);
     let issue = std::cell::LazyCell::new(|| read_proof_issue(repo, pr, root));
-    let comments =
-        read_trusted_comments(repo, pr, root, pull.as_ref().and_then(comment_count), || {
-            issue.as_ref()
-        })
-        .ok_or_else(|| "could not verify the trusted verdict comments".to_string())?;
-    let (marker, record) = gate::latest_marker_record_for(&comments, sha)
+    read_trusted_comments(repo, pr, root, pull.as_ref().and_then(comment_count), || issue.as_ref())
+        .ok_or_else(|| "could not verify the trusted verdict comments".to_string())
+}
+
+fn current_repair_record<'a>(
+    comments: &'a [Value],
+    kind: VerdictKind,
+    sha: &str,
+) -> Result<&'a Value, String> {
+    use super::pr_lease::{parse_record, Record, Role};
+    use crate::claim_reconciliation::ci_gate_recovery::RECOVERY_MARKER_PREFIX;
+    let (marker, record) = gate::latest_marker_record_for(comments, sha)
         .ok_or_else(|| format!("no trusted verdict was found at {sha}"))?;
     if marker.verdict != kind {
         return Err(format!(
@@ -702,40 +824,7 @@ fn verify_repair(
             return Err(format!("CI recovery returned {sha} to the review queue"));
         }
     }
-    Ok(())
-}
-
-/// A saved approval cannot disposition feedback that arrived after the review.
-/// Use the same formal-review and inline-thread gate as the verdict writer.
-fn verify_approval_feedback(repo: &str, pr: u64, sha: &str, root: &Path) -> Result<(), String> {
-    let unread = || "could not verify review feedback for this approval repair".to_string();
-    let findings = tempfile::NamedTempFile::new().map_err(|_| unread())?;
-    let daemon = std::env::current_exe().map_err(|_| unread())?;
-    let gate = std::process::Command::new(root.join(".loom/scripts/check-review-feedback.sh"))
-        .current_dir(root)
-        .env("LOOM_DAEMON_SELF_BIN", daemon)
-        .args([
-            "--repo",
-            repo,
-            "--number",
-            &pr.to_string(),
-            "--head-sha",
-            sha,
-        ])
-        .args(["--quiet", "--json", "--findings-file"])
-        .arg(findings.path())
-        .output()
-        .map_err(|_| unread())?;
-    let feedback: Value = serde_json::from_slice(&gate.stdout).map_err(|_| unread())?;
-    match (gate.status.code(), feedback["state"].as_str()) {
-        (Some(0), Some("CLEAR")) => Ok(()),
-        (Some(10), Some(state @ "BLOCKING")) | (Some(11), Some(state @ "NEEDS_RECONCILIATION")) => {
-            Err(format!(
-                "review feedback is {state}; reconcile the findings through post-verdict.sh"
-            ))
-        }
-        _ => Err(unread()),
-    }
+    Ok(record)
 }
 
 /// An uncached head for this verdict. The caller passes its full pin after
@@ -791,21 +880,22 @@ fn apply_labels(
     sha: &str,
     root: &Path,
     repair: bool,
+    posted_comment_id: Option<u64>,
 ) -> Result<(), Vec<String>> {
     // The issue-label API has no expected-head parameter. Fence each mutation
     // and the successful read-back, including after a lost DELETE is retried.
     let check = || {
-        if repair {
-            verify_repair(repo, pr, kind, sha, root).map_err(|e| vec![e])?;
+        if repair || posted_comment_id.is_some() {
+            let records = repair_comments(repo, pr, root).map_err(|e| vec![e])?;
+            let record = current_repair_record(&records, kind, sha).map_err(|e| vec![e])?;
+            if posted_comment_id.is_some() && record["id"].as_u64() != posted_comment_id {
+                return Err(vec!["a different approval superseded this repair".into()]);
+            }
         }
         verified_label_head(repo, pr, sha, root)
             .map(|_| ())
             .map_err(|e| vec![e])
     };
-    if repair && kind == VerdictKind::Approved {
-        check()?;
-        verify_approval_feedback(repo, pr, sha, root).map_err(|e| vec![e])?;
-    }
     let (add, remove) = gate::transition(kind);
     let base = format!("repos/{repo}/issues/{pr}/labels");
     let before = if has_ambient_context() {
@@ -824,11 +914,18 @@ fn apply_labels(
     // Never delete the source/claim labels unless the add landed: a failed
     // POST followed by the DELETEs would drop the PR out of its queue with
     // no verdict label to replace it.
-    check()?;
-    if crate::script_helpers::gh_write("verdict.add_labels", &argv, root, false)
-        .ok_output()
-        .is_none()
-    {
+    if let Err(e) = check() {
+        println!("{} UNCHANGED", gate::LABELS_SENTINEL);
+        return Err(e);
+    }
+    let add_result = crate::script_helpers::gh_write("verdict.add_labels", &argv, root, false);
+    if !add_result.succeeded() {
+        let error = add_result.stderr_trimmed();
+        let status = crate::gh_invocation::accounting::stderr_status(&error)
+            .or_else(|| error.trim().strip_prefix("HTTP ")?.parse().ok());
+        if matches!(status, Some(400 | 401 | 403 | 404 | 405 | 410 | 422 | 429)) {
+            println!("{} UNCHANGED", gate::LABELS_SENTINEL);
+        }
         return Err(vec![format!(
             "the {} label could not be added; the existing queue/claim labels were left in place",
             kind.marker_token()
@@ -1639,7 +1736,7 @@ exit 1
     fn a_lost_delete_is_healed_inside_the_transaction() {
         let (dir, fake) = fixture("heal");
         std::fs::write(fake.join("drop-review-requested-once"), "").unwrap();
-        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path(), false);
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path(), false, None);
         teardown(&fake);
         assert!(out.is_ok(), "{out:?}");
         let state = std::fs::read_to_string(fake.join("state")).unwrap();
@@ -1657,7 +1754,7 @@ exit 1
         let (dir, fake) = fixture("retry-after-push");
         std::fs::write(fake.join("drop-review-requested-once"), "").unwrap();
         std::fs::write(fake.join("push-on-readback"), MOVED).unwrap();
-        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path(), false);
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path(), false, None);
         teardown(&fake);
         assert!(out.unwrap_err().join(" ").contains(MOVED));
         assert_eq!(deletions_of(&fake, "loom%3Areview-requested"), 1);
@@ -1672,8 +1769,16 @@ exit 1
         let (dir, fake) = fixture("unverified");
         for live in ["", "846ed44", MOVED] {
             std::fs::write(fake.join("head"), live).unwrap();
-            assert!(apply_labels(7, "o/r", VerdictKind::ChangesRequested, HEAD, dir.path(), false)
-                .is_err());
+            assert!(apply_labels(
+                7,
+                "o/r",
+                VerdictKind::ChangesRequested,
+                HEAD,
+                dir.path(),
+                false,
+                None
+            )
+            .is_err());
         }
         teardown(&fake);
         assert!(!log(&fake).contains("-X "), "no label mutations: {}", log(&fake));
@@ -1684,7 +1789,7 @@ exit 1
     fn a_never_converging_transition_fails_loudly() {
         let (dir, fake) = fixture("stuck");
         std::fs::write(fake.join("drop-review-requested-always"), "").unwrap();
-        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path(), false);
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path(), false, None);
         teardown(&fake);
         let problems = out.expect_err("the label set never matched");
         assert!(
@@ -1704,7 +1809,7 @@ exit 1
     #[serial(loom_config_env)]
     fn every_verifying_read_carries_a_cache_defeating_component() {
         let (dir, fake) = fixture("nonce");
-        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path(), false);
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path(), false, None);
         teardown(&fake);
         assert!(out.is_ok(), "{out:?}");
         let argv = log(&fake);
@@ -1724,7 +1829,7 @@ exit 1
     fn a_failed_add_never_touches_the_removals() {
         let (dir, fake) = fixture("addfail");
         std::fs::write(fake.join("post-fail"), "").unwrap();
-        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path(), false);
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path(), false, None);
         teardown(&fake);
         let problems = out.expect_err("a failed add is a failed transition");
         assert!(problems.iter().any(|p| p.contains("could not be added")), "{problems:?}");

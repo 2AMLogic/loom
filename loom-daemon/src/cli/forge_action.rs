@@ -1054,6 +1054,9 @@ pub(crate) enum ForgeAction {
         /// Never excuses a body edit, a body-hash mismatch or another comment.
         #[arg(long = "acknowledged-comment")]
         acknowledged_comment: Vec<u64>,
+        /// Recheck the recorded approval's original review inputs.
+        #[arg(long)]
+        repair: bool,
     },
 
     /// `forge verdict-labels <pr> --repo R --verdict V --sha S` (#10581) — apply the
@@ -1080,6 +1083,9 @@ pub(crate) enum ForgeAction {
         /// A saved approval also requires a clear review-feedback gate.
         #[arg(long)]
         repair: bool,
+        /// Fence each write to the saved approval that passed the repair gates.
+        #[arg(long, conflicts_with = "repair")]
+        posted_comment_id: Option<u64>,
     },
 
     /// `forge doctor-handback <pr> --expected-head-sha S [--repo R]` (#9388) —
@@ -1457,6 +1463,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             review_started,
             issue_body_sha,
             acknowledged_comment,
+            repair,
         } => {
             return super::forge_verdict_cmd::verdict_gate(
                 pr,
@@ -1468,6 +1475,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
                 review_started.as_deref(),
                 &issue_body_sha,
                 &acknowledged_comment,
+                repair,
             );
         }
         ForgeAction::VerdictLock { action, pr, repo } => {
@@ -1513,8 +1521,16 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             verdict,
             sha,
             repair,
+            posted_comment_id,
         } => {
-            return super::forge_verdict_cmd::verdict_labels(pr, &repo, &verdict, &sha, repair);
+            return super::forge_verdict_cmd::verdict_labels(
+                pr,
+                &repo,
+                &verdict,
+                &sha,
+                repair,
+                posted_comment_id,
+            );
         }
         ForgeAction::ClaimLiveness {
             number,
@@ -1949,6 +1965,7 @@ mod write_target_tests {
             verdict: "approved".into(),
             sha: "a".repeat(40),
             repair: false,
+            posted_comment_id: None,
         };
         assert_eq!(write_target(&labels), Some(Some("unmanaged/repo".into())));
         let gate = ForgeAction::VerdictGate {
@@ -1961,6 +1978,7 @@ mod write_target_tests {
             review_started: None,
             issue_body_sha: Vec::new(),
             acknowledged_comment: Vec::new(),
+            repair: false,
         };
         assert_eq!(write_target(&gate), None);
     }

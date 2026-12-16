@@ -263,6 +263,15 @@ BODY_FILE=""
 HAVE_BODY=false
 RECONCILED="" OVERRULE="" REVIEW_STARTED="" ISSUE_HASHES=() ACKED=()
 
+# A saved approval re-enters the normal writer with its original verdict
+# comment and review inputs. The gate reads these from the trusted thread.
+REPAIR=false
+REPAIR_ID=""
+if [[ "$VERDICT" == approved && "$#" -eq 1 && "$1" == --repair ]]; then
+  REPAIR=true
+  shift
+fi
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --body)
@@ -321,30 +330,37 @@ if [[ -n "$BODY_FILE" ]]; then
   fi
 fi
 
-[[ -n "$BODY" ]] || { echo "post-verdict.sh: --body or --body-file is required (and must be non-empty)" >&2; exit 2; }
-# #16709: the runtime record is the script's to write, never the body's.
-if [[ "$BODY" == *"<!-- loom:verdict-runtime"* ]]; then
-  echo "post-verdict.sh: refusing to post: the body carries a loom:verdict-runtime line; this script appends the runtime record itself (#16709). Remove it and retry." >&2
-  exit 2
-fi
-# Is the body a rationale at all? (#9258) `gh pr comment --body @path` / `--body
-# @-` post the literal string (PR #4457 lost a review that way; #9258 merged on an
-# approval whose whole body was `@-`). The Bash guard matches literal command text
-# and cannot see this call, and `--body-file` content was never checked, so every
-# body spelling goes through `loom-daemon forge verdict-body-check`
-# (loom_daemon::verdict_body): empty, `-`, a lone `@`-token or under 20
-# non-whitespace chars is refused here; this script owns none of those rules. A
-# binary WITHOUT the verb (the #10581 capability-probe posture) keeps a degraded
-# shell refusal of a lone `-`/`@`-token (never weaker than pre-#9258), loudly; one
-# that has the verb but gives no answer refuses an approval (fail closed).
-VB_OUT="$(printf '%s' "$BODY" | "${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-body-check 2>&1)"; VB_RC=$?
-case "$VB_RC:$VB_OUT" in
-  "0:LOOM-VERDICT-BODY OK"*) ;;
-  "1:LOOM-VERDICT-BODY REJECT"*) echo "post-verdict.sh: refusing to post: ${VB_OUT#LOOM-VERDICT-BODY REJECT } (#9258). Nothing was posted; write the rationale to a file and pass --body-file <path>." >&2; exit 2 ;;
-  *) "${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-body-check --help >/dev/null 2>&1 && [[ "$VERDICT" == approved ]] && { echo "post-verdict.sh: REFUSING to post an approval: 'forge verdict-body-check' gave no answer: ${VB_OUT:0:300} (#9258). Nothing was posted." >&2; exit 2; }
-     [[ "$BODY" =~ ^[[:space:]]*(-|@[^[:space:]]*)[[:space:]]*$ ]] && { echo "post-verdict.sh: refusing to post: the body is a lone '-' or '@' token, which reads nothing (#9258; degraded check, 'forge verdict-body-check' unavailable). Nothing was posted; write the rationale to a file and pass --body-file <path>." >&2; exit 2; }
-     echo "post-verdict.sh: WARNING — verdict body check unavailable (${VB_OUT:0:200}); posting with only the degraded lone-token check. Roll loom-daemon to a build with 'forge verdict-body-check' (#9258)." >&2 ;;
-esac
+check_verdict_body() {
+  [[ -n "$BODY" ]] || { echo "post-verdict.sh: --body or --body-file is required (and must be non-empty)" >&2; exit 2; }
+  # #16709: the runtime record is the script's to write, never the body's.
+  if [[ "$BODY" == *"<!-- loom:review-inputs "* ]]; then
+    echo "post-verdict.sh: the approval gate supplies the review inputs." >&2
+    exit 2
+  fi
+  if [[ "$BODY" == *"<!-- loom:verdict-runtime"* ]]; then
+    echo "post-verdict.sh: refusing to post: the body carries a loom:verdict-runtime line; this script appends the runtime record itself (#16709). Remove it and retry." >&2
+    exit 2
+  fi
+  # Is the body a rationale at all? (#9258) `gh pr comment --body @path` / `--body
+  # @-` post the literal string (PR #4457 lost a review that way; #9258 merged on an
+  # approval whose whole body was `@-`). The Bash guard matches literal command text
+  # and cannot see this call, and `--body-file` content was never checked, so every
+  # body spelling goes through `loom-daemon forge verdict-body-check`
+  # (loom_daemon::verdict_body): empty, `-`, a lone `@`-token or under 20
+  # non-whitespace chars is refused here; this script owns none of those rules. A
+  # binary WITHOUT the verb (the #10581 capability-probe posture) keeps a degraded
+  # shell refusal of a lone `-`/`@`-token (never weaker than pre-#9258), loudly; one
+  # that has the verb but gives no answer refuses an approval (fail closed).
+  VB_OUT="$(printf '%s' "$BODY" | "${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-body-check 2>&1)"; VB_RC=$?
+  case "$VB_RC:$VB_OUT" in
+    "0:LOOM-VERDICT-BODY OK"*) ;;
+    "1:LOOM-VERDICT-BODY REJECT"*) echo "post-verdict.sh: refusing to post: ${VB_OUT#LOOM-VERDICT-BODY REJECT } (#9258). Nothing was posted; write the rationale to a file and pass --body-file <path>." >&2; exit 2 ;;
+    *) "${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-body-check --help >/dev/null 2>&1 && [[ "$VERDICT" == approved ]] && { echo "post-verdict.sh: REFUSING to post an approval: 'forge verdict-body-check' gave no answer: ${VB_OUT:0:300} (#9258). Nothing was posted." >&2; exit 2; }
+       [[ "$BODY" =~ ^[[:space:]]*(-|@[^[:space:]]*)[[:space:]]*$ ]] && { echo "post-verdict.sh: refusing to post: the body is a lone '-' or '@' token, which reads nothing (#9258; degraded check, 'forge verdict-body-check' unavailable). Nothing was posted; write the rationale to a file and pass --body-file <path>." >&2; exit 2; }
+       echo "post-verdict.sh: WARNING — verdict body check unavailable (${VB_OUT:0:200}); posting with only the degraded lone-token check. Roll loom-daemon to a build with 'forge verdict-body-check' (#9258)." >&2 ;;
+  esac
+}
+if [[ "$REPAIR" != true ]]; then check_verdict_body; fi
 
 # --- Formal-review reconciliation gate (#7647) -----------------------------
 # Runs on APPROVALS ONLY — a changes-requested verdict cannot merge anything,
@@ -359,6 +375,10 @@ RECONCILIATION_NOTE=""
 
 if [[ "$VERDICT" == "approved" ]]; then
   if [[ ! -x "$REVIEW_GATE" ]]; then
+    if [[ "$REPAIR" == true ]]; then
+      echo "post-verdict.sh: saved approval requires the review-feedback gate." >&2
+      exit 3
+    fi
     # The gate script is not installed next to this one. That is an INSTALL
     # defect, not an unread review — and it is the one case where failing
     # closed would be worse than the disease: it would stall every approval on
@@ -373,7 +393,9 @@ if [[ "$VERDICT" == "approved" ]]; then
 fi
 
 if [[ "$VERDICT" == "approved" && "${GATE_SKIPPED:-false}" != "true" ]]; then
-  GATE_OUT="$("$REVIEW_GATE" --number "$PR" --head-sha "$SHA" --quiet 2>&1)"
+  GATE_REPO=()
+  if [[ "$REPAIR" == true ]]; then GATE_REPO=(--repo "${LOOM_REPO:?missing repair repository}"); fi
+  GATE_OUT="$("$REVIEW_GATE" ${GATE_REPO[@]+"${GATE_REPO[@]}"} --number "$PR" --head-sha "$SHA" --quiet 2>&1)"
   GATE_RC=$?
 
   gate_field() {
@@ -397,6 +419,10 @@ if [[ "$VERDICT" == "approved" && "${GATE_SKIPPED:-false}" != "true" ]]; then
   GATE_STATE="$(gate_field REVIEW_FEEDBACK_STATE)"
   if [[ "$GATE_STATE" != "$GATE_STATE_FROM_RC" ]]; then
     GATE_STATE="UNKNOWN"
+  fi
+  if [[ "$REPAIR" == true && "$GATE_STATE" != CLEAR ]]; then
+    echo "post-verdict.sh: review feedback is $GATE_STATE; a fresh Judge review is required." >&2
+    exit 3
   fi
   GATE_REVIEWS="$(gate_field REVIEWS_TOTAL)"
   GATE_BLOCK_CURRENT="$(gate_field REVIEWS_BLOCKING_CURRENT_HEAD)"
@@ -585,7 +611,7 @@ fi
 # PR_LEASE_STATE= line; check exits 0 for free AND held-self. Only held-self
 # proceeds; free / held-peer / unknown / no line refuse (exit 10). A binary
 # without `lease pr` exits 2 (lease-record.md "Older binaries"): warn, proceed.
-if [[ "$VERDICT" == "approved" ]]; then
+if [[ "$VERDICT" == "approved" && "$REPAIR" != true ]]; then
   LEASE_RC=0
   LEASE_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" lease pr check "$PR" --role judge --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}" 2>&1)" || LEASE_RC=$?
   if [[ "$LEASE_RC" -eq 2 ]]; then
@@ -629,11 +655,7 @@ verdict_runtime_token() {
   if [[ "$1" =~ ^[A-Za-z0-9._:-]{1,128}$ ]]; then printf '%s' "$1"; else printf 'unknown'; fi
 }
 RUNTIME_MARKER="<!-- loom:verdict-runtime runtime=$(verdict_runtime_token "${LOOM_RUNTIME:-}") session=$(verdict_runtime_token "${LOOM_SWEEP_ID:-}") -->"
-FULL_BODY="$FULL_BODY
 
-<!-- loom:verdict-nonce=$NONCE -->
-$RUNTIME_MARKER
-<!-- loom:verdict-sha sha=$SHA verdict=$VERDICT -->"
 
 # Loom writes only to repos it manages (#9548): vet the target, then name it
 # explicitly, so gh's preference for an `upstream` remote cannot redirect the
@@ -663,6 +685,7 @@ for verb in verdict-lock verdict-gate verdict-labels verdict-reconcile; do
   "${LOOM_DAEMON_BIN:-loom-daemon}" forge "$verb" --help >/dev/null 2>&1 || MISSING_VERBS="$MISSING_VERBS forge $verb"
 done
 if [[ -n "$MISSING_VERBS" ]]; then
+  if [[ "$REPAIR" == true ]]; then echo "Approval repair requires the verdict gate and reconciliation verbs." >&2; exit 8; fi
   BIN_VERSION="$("${LOOM_DAEMON_BIN:-loom-daemon}" --version 2>/dev/null)" || BIN_VERSION=""
   WHY="the daemon binary $(command -v "${LOOM_DAEMON_BIN:-loom-daemon}" || echo "${LOOM_DAEMON_BIN:-loom-daemon} (not found)") (version: ${BIN_VERSION%%$'\n'*}) lacks${MISSING_VERBS} (#10581)"
   echo "post-verdict.sh: WARNING — $WHY. Posting the $VERDICT verdict on PR #$PR on the legacy path (no verdict gate, lock, cross-host arbitration or exclusive verdict-label gating); roll loom-daemon to a build that includes #10684 to get them." >&2
@@ -671,14 +694,32 @@ else
   trap '"${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-lock release "$PR" --repo "$REPO"' EXIT
 
   # Decide whether to post, dedupe or refuse before the final head read.
-  VG_RC=0; VG_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-gate "$PR" --repo "$REPO" --verdict "$VERDICT" --sha "$SHA" --overrules-prior "$OVERRULE" ${REVIEW_STARTED:+--review-started "$REVIEW_STARTED"} ${ISSUE_HASHES[@]+"${ISSUE_HASHES[@]/#/--issue-body-sha=}"} ${ACKED[@]+"${ACKED[@]/#/--acknowledged-comment=}"} 2>&1)" || VG_RC=$?
+  GATE_MODE=()
+  if [[ "$REPAIR" == true ]]; then GATE_MODE=(--repair); fi
+  VG_RC=0; VG_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-gate "$PR" ${GATE_MODE[@]+"${GATE_MODE[@]}"} --repo "$REPO" --verdict "$VERDICT" --sha "$SHA" --overrules-prior "$OVERRULE" ${REVIEW_STARTED:+--review-started "$REVIEW_STARTED"} ${ISSUE_HASHES[@]+"${ISSUE_HASHES[@]/#/--issue-body-sha=}"} ${ACKED[@]+"${ACKED[@]/#/--acknowledged-comment=}"} 2>&1)" || VG_RC=$?
   case "$VG_RC:$VG_OUT" in
     "0:LOOM-VERDICT-GATE PROCEED"*) ;;
     "10:LOOM-VERDICT-GATE DEDUPE"*) NONCE="" ;;
     "3:LOOM-VERDICT-GATE REFUSE"*) echo "post-verdict.sh: REFUSING to post the $VERDICT verdict on PR #$PR — nothing was posted: $VG_OUT" >&2; exit 7 ;;
-    *) [[ "$VERDICT" == "approved" ]] && { echo "post-verdict.sh: REFUSING to post an approval on PR #$PR: '${LOOM_DAEMON_BIN:-loom-daemon} forge verdict-gate' gave no answer (missing or older daemon?): ${VG_OUT:0:500}. An unrun gate is never a pass; roll loom-daemon / run ./.loom/scripts/resync-installed.sh." >&2; exit 7; }
+    *) if [[ "$REPAIR" == true ]]; then echo "post-verdict.sh: approval repair refused: ${VG_OUT:0:500}" >&2; exit 8; fi
+       [[ "$VERDICT" == "approved" ]] && { echo "post-verdict.sh: REFUSING to post an approval on PR #$PR: '${LOOM_DAEMON_BIN:-loom-daemon} forge verdict-gate' gave no answer (missing or older daemon?): ${VG_OUT:0:500}. An unrun gate is never a pass; roll loom-daemon / run ./.loom/scripts/resync-installed.sh." >&2; exit 7; }
        echo "post-verdict.sh: WARNING — verdict gate unavailable (${VG_OUT:0:200}); posting the changes-requested verdict anyway" >&2 ;;
   esac
+  if [[ "$REPAIR" == true ]]; then
+    if [[ "$VG_OUT" =~ ^LOOM-VERDICT-GATE\ PROCEED\ repair-id=([0-9]+)\ repair-nonce=([[:alnum:]-]+)\ seen-opposite=([0-9]+)\ seen-same-max-id=([0-9]+)$ ]]; then
+      REPAIR_ID="${BASH_REMATCH[1]}" NONCE="${BASH_REMATCH[2]}"
+    else
+      echo "post-verdict.sh: could not bind the saved approval to its original review." >&2
+      exit 8
+    fi
+  elif [[ "$VERDICT" == approved && -n "$NONCE" ]]; then
+    # Older daemons do not supply this line. Such comments require a fresh
+    # review if recovery later needs evidence that was never recorded.
+    INPUTS_LINE="${VG_OUT##*$'\n'}"
+    if [[ "$INPUTS_LINE" == '<!-- loom:review-inputs '*' -->' ]]; then
+      FULL_BODY="$FULL_BODY"$'\n\n'"$INPUTS_LINE"
+    fi
+  fi
 fi
 # Resolve an abbreviated review SHA once. All later writes use the full pin,
 # including when comment reconciliation takes long enough for a push to land.
@@ -687,7 +728,14 @@ PINNED_HEAD="$(forge_reviewed_head "$REPO" "$PR" "$SHA")" || exit 5
 # #9774: through the shared transport (never a bare `gh pr comment`), so the
 # verdict posts via the daemon chokepoint when a binary resolves — dashboard
 # footer included — and via the gh ladder when it does not.
-if [[ -n "$NONCE" ]]; then
+if [[ "$REPAIR" == true ]]; then
+  echo "post-verdict.sh: resuming approval comment $REPAIR_ID on PR #$PR at $PINNED_HEAD" >&2
+elif [[ -n "$NONCE" ]]; then
+  FULL_BODY="$FULL_BODY
+
+<!-- loom:verdict-nonce=$NONCE -->
+$RUNTIME_MARKER
+<!-- loom:verdict-sha sha=$SHA verdict=$VERDICT -->"
   forge_gh_comment_rl_safe "$REPO" "$PR" "$FULL_BODY" 1 || exit 1
 else
   echo "post-verdict.sh: not posting a duplicate verdict on PR #$PR (applying its labels only): $VG_OUT" >&2
@@ -731,7 +779,13 @@ apply_compat_labels() {
   else
     # Add the new verdict before removing queue labels. A DELETE for an absent
     # label returns 404, so the final read-back verifies every removal.
-    write_compat_labels_at_head api -X POST "$endpoint" -f "labels[]=$add" || return 1
+    local add_error
+    local denial_status='(^HTTP |\(HTTP )(400|401|403|404|405|410|422|429)([):]|$)'
+    if ! add_error="$(write_compat_labels_at_head api -X POST "$endpoint" -f "labels[]=$add" 2>&1)"; then
+      printf '%s\n' "$add_error" >&2
+      if [[ "${add_error##*$'\n'}" =~ $denial_status ]]; then LABELS_UNCHANGED=true; fi
+      return 1
+    fi
     pending=("${remove[@]}")
   fi
   for attempt in 1 2 3; do
@@ -766,6 +820,11 @@ apply_compat_labels() {
 
 VL_HELP="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-labels --help 2>/dev/null)" || VL_HELP=""
 
+if [[ "$REPAIR" == true && "$VL_HELP" != *--posted-comment-id* ]]; then
+  echo "post-verdict.sh: the label writer cannot fence this saved approval." >&2
+  exit 8
+fi
+
 record_compat_verdict() {
   local journal="${LOOM_PICK_JOURNAL:-}" line
   [[ "$journal" == /* ]] || return 0
@@ -778,10 +837,16 @@ record_compat_verdict() {
   (umask 077; printf '%s\n' "$line" >> "$journal") 2>/dev/null || true
 }
 
+LABELS_UNCHANGED=false
 apply_verdict_labels() {
   local verdict="$1" detail
+  local -a repair_pin=()
+  if [[ "$REPAIR" == true && "$verdict" == approved ]]; then
+    repair_pin=(--posted-comment-id "$REPAIR_ID")
+  fi
   if [[ "$VL_HELP" == *--expected-head-sha* && -z "$MISSING_VERBS" ]]; then
-    detail="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-labels "$PR" --repo "$REPO" --verdict "$verdict" --expected-head-sha "$PINNED_HEAD" 2>&1)" && return 0
+    detail="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-labels "$PR" --repo "$REPO" --verdict "$verdict" --expected-head-sha "$PINNED_HEAD" ${repair_pin[@]+"${repair_pin[@]}"} 2>&1)" && return 0
+    if [[ "${detail%%$'\n'*}" == "LOOM-VERDICT-LABELS UNCHANGED" ]]; then LABELS_UNCHANGED=true; fi
     printf '%s\n' "${detail%%Repair:*}" >&2
   elif apply_compat_labels "$verdict"; then
     record_compat_verdict "$verdict"
@@ -797,7 +862,7 @@ label_transition_failed() {
     # The verdict belongs to an earlier review, but the live claim belongs to
     # this caller. A delayed repair of that comment must yield to this claim.
     echo "Retry the same post-verdict.sh command while you still hold the live Judge lease. It rechecks the lease, head, CI and review feedback before reusing the existing approval." >&2
-  elif [[ "$VL_HELP" == *--repair* ]]; then
+  elif [[ "$VL_HELP" == *--repair* && ( "$verdict" != approved || "$VL_HELP" == *--posted-comment-id* ) ]]; then
     printf 'Repair: %s\n' "$(label_repair "$verdict")" >&2
   else
     echo "Update loom-daemon to a version with verdict-labels --repair before repairing the posted verdict." >&2
@@ -838,7 +903,7 @@ superseded_approval() {
 own_verdict_not_visible() {
   printf 'post-verdict.sh: the %s verdict on PR #%s IS POSTED (comment nonce %s) — do NOT post it again. A re-read of the PR'"'"'s comments succeeded but did not list it yet (#15992, read-after-write lag on the forge): %s\n' "$VERDICT" "$PR" "$NONCE" "${1:0:300}" >&2
   echo "$2. Do NOT re-run this command now: inside the lag its dedupe read is just as blind and would post a duplicate verdict comment. Wait ~2 min, then run only these (the labels only when the reconcile exits 0):" >&2
-  if [[ "$VL_HELP" != *--repair* ]]; then
+  if [[ "$VL_HELP" != *--repair* || ( "$VERDICT" == approved && "$VL_HELP" != *--posted-comment-id* ) ]]; then
     echo "Update loom-daemon to a version with verdict-labels --repair before running these commands." >&2
   fi
   printf '  loom-daemon forge verdict-reconcile %s --repo %s --verdict %s --sha %s --seen-opposite %s --seen-same-max-id %s --nonce %s &&\n  %s\n' "$PR" "$REPO" "$VERDICT" "$SHA" "$SEEN_OPP" "$SEEN_SAME" "$NONCE" "$(label_repair "$VERDICT")" >&2
@@ -858,7 +923,9 @@ SEEN_OPP=0 SEEN_SAME=0; [[ "$VG_OUT" =~ seen-opposite=([0-9]+) ]] && SEEN_OPP="$
 RC_RC=0; RC_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-reconcile "$PR" --repo "$REPO" --verdict "$VERDICT" --sha "$SHA" --seen-opposite "$SEEN_OPP" --seen-same-max-id "$SEEN_SAME" --nonce "$NONCE" 2>&1)" || RC_RC=$?
 case "$RC_RC:$RC_OUT" in
   "0:LOOM-VERDICT-RECONCILE STABLE"*|"0:LOOM-VERDICT-RECONCILE PREVAILS"*) listed_after_lag "$RC_OUT" "post-write" ;; # PREVAILS: our labels below win over a rival approval's
-  "12:LOOM-VERDICT-RECONCILE DUPLICATE"*) echo "post-verdict.sh: an identical $VERDICT verdict landed first on PR #$PR at $SHA; this duplicate comment was withdrawn and no labels were touched (#10581): $RC_OUT" >&2; exit 0 ;;
+  "12:LOOM-VERDICT-RECONCILE DUPLICATE"*)
+     if [[ "$REPAIR" == true ]]; then echo "post-verdict.sh: saved approval was a duplicate and was withdrawn." >&2; exit 8; fi
+     echo "post-verdict.sh: an identical $VERDICT verdict landed first on PR #$PR at $SHA; this duplicate comment was withdrawn and no labels were touched (#10581): $RC_OUT" >&2; exit 0 ;;
   "11:LOOM-VERDICT-RECONCILE SUPERSEDED"*) superseded_approval "$RC_OUT" ;;
   # Same UNREAD family as a failed read below, but the comment IS posted: never advise re-running this command for it (#15992).
   "1:LOOM-VERDICT-RECONCILE UNREAD OWN-NOT-VISIBLE"*)
@@ -875,12 +942,18 @@ apply_verdict_labels "$VERDICT" || LABELS_RC=$?
 # have removed a rival's changes-requested label. Restore a superseding rejection
 # at the pinned head. If arbitration is unreadable, withdraw the unconfirmed
 # approval at that head.
-if [[ "$VERDICT" == "approved" ]]; then
+if [[ "$VERDICT" == "approved" && "$LABELS_UNCHANGED" != true ]]; then
   RC2_RC=0; RC2_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-reconcile "$PR" --repo "$REPO" --verdict "$VERDICT" --sha "$SHA" --seen-opposite "$SEEN_OPP" --seen-same-max-id "$SEEN_SAME" --nonce "$NONCE" 2>&1)" || RC2_RC=$?
   case "$RC2_RC:$RC2_OUT" in
     "0:LOOM-VERDICT-RECONCILE STABLE"*|"12:LOOM-VERDICT-RECONCILE DUPLICATE"*) listed_after_lag "$RC2_OUT" "post-label" ;;
     "11:LOOM-VERDICT-RECONCILE SUPERSEDED"*) superseded_approval "$RC2_OUT" ;;
     *) WITHDRAWN="loom:pr was withdrawn; the approval is NOT live"
+       forge_reviewed_head "$REPO" "$PR" "$PINNED_HEAD" >/dev/null || exit 8
+       # The transition may already have removed the review queue. Establish
+       # the retry destination before withdrawing the unconfirmed approval.
+       write_compat_labels_at_head api -X POST "repos/$REPO/issues/$PR/labels" -f 'labels[]=loom:review-requested' || {
+         echo "post-verdict.sh: restoring the review queue failed. Verify the queue after withdrawal." >&2
+       }
        forge_reviewed_head "$REPO" "$PR" "$PINNED_HEAD" >/dev/null || exit 8
        DEL_RC=0
        _forge_review_read_run gh api -X DELETE "repos/$REPO/issues/$PR/labels/loom%3Apr" >/dev/null 2>&1 || DEL_RC=$?
@@ -908,6 +981,8 @@ fi
 # Best-effort: a subagent can skip the prompt's release step, and a surviving
 # Judge lease blocks the Doctor's `lease pr claim` (exit 7) until it expires.
 # Never fails the verdict: an older binary (exit 2) or any error only warns.
+# A saved approval is fenced to the original comment. Its caller owns no lease.
+[[ "$REPAIR" == true ]] && exit 0
 REL_RC=0
 REL_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" lease pr release "$PR" --role judge --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}" 2>&1)" || REL_RC=$?
 if [[ "$REL_RC" -ne 0 ]]; then

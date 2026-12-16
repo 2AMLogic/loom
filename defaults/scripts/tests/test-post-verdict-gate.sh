@@ -126,7 +126,7 @@ if [[ "${1:-}" == "api" ]]; then
       # read-back asks for '.[].name').
       jq -R '{name: .}' < "$D/labels.txt" | jq -s . | if [[ "$jqf" == ".[].name" ]]; then jq -r "$jqf"; else cat; fi; exit 0 ;;
     "POST repos/owner/repo/issues/"*/labels)
-      [[ -f "$D/labels-post-fail" || -f "$D/labels-write-fail" ]] && { echo "HTTP 403" >&2; exit 1; }
+      [[ -f "$D/labels-post-fail" || -f "$D/labels-write-fail" ]] && { echo "gh: Forbidden (HTTP 403)" >&2; exit 1; }
       if [[ " ${adds[*]} " == *" loom:pr "* && -f "$D/reject-on-approval-label" ]]; then
         rm "$D/reject-on-approval-label"
         jq --arg sha "$(cat "$D/cur-sha")" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
@@ -163,6 +163,15 @@ if [[ "${1:-}" == "api" ]]; then
     "DELETE repos/owner/repo/issues/"*/labels/*)
       [[ -f "$D/labels-write-fail" ]] && { echo "HTTP 403" >&2; exit 1; }
       l="${path##*/}"; l="${l//%3A/:}"
+      if [[ "$l" == loom:changes-requested && -f "$D/reject-before-delete" ]]; then
+        # The other host finishes its rejection after the repair's last read.
+        mv "$D/reject-before-delete" "$D/rejection-landed"
+        jq --arg sha "$(cat "$D/cur-sha")" '. + [{id: (.[-1].id + 1),
+          body: "<!-- loom:verdict-sha sha=\($sha) verdict=changes-requested -->",
+          created_at: (now | todateiso8601), user: {login: "rival"}, author_association: "MEMBER"}]' \
+          "$D/comments.json" > "$D/c.tmp" && mv "$D/c.tmp" "$D/comments.json"
+        echo loom:changes-requested > "$D/labels.txt"
+      fi
       if [[ "$l" == loom:review-requested ]]; then
         echo "$l" >> "$D/queue-removals.log"
         [[ -f "$D/lose-all-queue-removals" ]] && exit 0
@@ -270,7 +279,10 @@ export LOOM_DAEMON_SELF_BIN="$STUB_DIR/self-daemon"
 REAL_DAEMON="${LOOM_DAEMON_BIN:-loom-daemon}"
 cat > "$STUB_DIR/daemon" <<WRAP
 #!/usr/bin/env bash
-[[ "\${1:-} \${2:-}" == "forge wait-checks" ]] && { echo "LOOM-CHECKS-GREEN \$(cat "$STUB_DIR/cur-sha")"; exit 0; }
+if [[ "\${1:-} \${2:-}" == "forge wait-checks" ]]; then
+  if [[ -f "$STUB_DIR/ci-answer" ]]; then cat "$STUB_DIR/ci-answer"; else echo "LOOM-CHECKS-GREEN \$(cat "$STUB_DIR/cur-sha")"; fi
+  exit 0
+fi
 # #13055: approvals are gated on a live Judge lease; the caller holds it here.
 if [[ "\${1:-} \${2:-}" == "lease pr" ]]; then
   if [[ -f "$STUB_DIR/real-lease-check" ]]; then
@@ -415,6 +427,48 @@ check "repair refuses an unreadable feedback gate" 1 "$?"
 check "unreadable feedback preserves the queue" "loom:review-requested loom:reviewing " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
 rm "$STUB_DIR/rev-fail"
 
+echo "== saved approval rechecks exact-head CI and the inputs the Judge reviewed =="
+for status in RED TIMEOUT; do
+  state "$APPROVAL_COMMENTS" loom:review-requested loom:reviewing
+  echo "LOOM-CHECKS-$status $HEAD" > "$STUB_DIR/ci-answer"
+  "$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+  check "repair refuses $status CI" 1 "$?"
+  contains "repair checked current CI" "$(cat "$STUB_DIR/repair.out")" "LOOM-CHECKS-$status"
+  check "$status leaves the review queued" "loom:review-requested loom:reviewing " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+done
+rm "$STUB_DIR/ci-answer"
+state "$APPROVAL_COMMENTS" loom:review-requested loom:reviewing loom:ci-failure
+"$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+check "repair refuses a new CI failure label" 1 "$?"
+check "CI label and review queue stay intact" "loom:review-requested loom:reviewing loom:ci-failure " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+
+state '[]' loom:review-requested loom:reviewing
+echo '{"body":"Closes #50"}' > "$STUB_DIR/issue-10605.json"
+echo '{"body":"Original requirement"}' > "$STUB_DIR/issue-50.json"
+touch "$STUB_DIR/labels-post-fail"
+pv 10605 approved "$HEAD" --body "Approved against the original requirement." --issue-body-sha "50=$(printf %s 'Original requirement' | sha256sum | cut -d' ' -f1)"
+check "review of the linked requirement was posted" 8 "$RC"
+rm "$STUB_DIR/labels-post-fail"
+echo '{"body":"Changed requirement"}' > "$STUB_DIR/issue-50.json"
+"$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+check "saved approval refuses the changed linked issue" 1 "$?"
+contains "the gate compared the original body hash" "$(cat "$STUB_DIR/repair.out")" "body changed"
+check "changed requirement remains queued for review" "loom:review-requested loom:reviewing " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+rm "$STUB_DIR/issue-10605.json" "$STUB_DIR/issue-50.json"
+
+state "$(jq 'map(.body |= (split("\n") | map(select(startswith("<!-- loom:review-inputs ") | not)) | join("\n")))' <<<"$APPROVAL_COMMENTS")" loom:review-requested loom:reviewing
+"$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+check "an approval without original review inputs requires a fresh review" 1 "$?"
+check "legacy approval leaves the review queued" "loom:review-requested loom:reviewing " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+
+echo "== a saved approval that raced a rejection restores the Doctor queue =="
+state "$APPROVAL_COMMENTS" loom:review-requested loom:reviewing
+touch "$STUB_DIR/reject-before-delete"
+"$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+check "repair reports that the newer verdict won" 1 "$?"
+contains "repair ran post-label arbitration" "$(cat "$STUB_DIR/repair.out")" "SUPERSEDED"
+check "Doctor sees the concurrent rejection" "loom:changes-requested " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+rm -f "$STUB_DIR/rejection-landed"
 echo "== a deduped Judge retries the normal writer under its current lease =="
 RETRY_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 RETRY_SWEEP="step-judge-10605-$(date +%s)"
@@ -589,6 +643,9 @@ cat > "$STUB_DIR/unfenced-daemon" <<'UNFENCED'
 #!/usr/bin/env bash
 # Optionally exercise the verdict verbs from the actual supported release.
 if [[ -n "${LOOM_TEST_COMPAT_DAEMON_BIN:-}" && "${1:-} ${2:-}" == "forge verdict-"* && "${2:-}" != verdict-body-check ]]; then
+  if [[ "$2" == verdict-reconcile && -f "$LOOM_TEST_STUB_DIR/reconcile-answer" ]]; then
+    exec "$LOOM_TEST_STUB_DIR/daemon" "$@"
+  fi
   exec "$LOOM_TEST_COMPAT_DAEMON_BIN" "$@"
 fi
 if [[ "${1:-} ${2:-}" == "forge verdict-labels" ]]; then
@@ -1053,7 +1110,7 @@ check "post-label: the verdict comment was posted exactly once" 15993 "$POSTED"
 contains "post-label: says the comment IS posted" "$OUT" "approved verdict on PR #15993 IS POSTED"
 contains "post-label: announces the withdrawal and forbids the re-run" "$OUT" "loom:pr was withdrawn; the approval is NOT live. Do NOT re-run this command now"
 contains "post-label: gives the reconcile to run" "$OUT" "forge verdict-reconcile 15993 --repo owner/repo --verdict approved"
-check "post-label: loom:pr withdrawn" "" "$LABELS"
+check "post-label: review requeued after withdrawal" "loom:review-requested " "$LABELS"
 lacks "post-label: no re-run advice" "$OUT" "Re-run this command"
 
 echo "== #15992: a changes-requested the re-read does not list yet still gets its (safe) label =="
@@ -1140,6 +1197,22 @@ ATTENDED="$(jq --arg sha "$HEAD" '. + [{
   created_at: (now - 60 | todateiso8601),
   body: "<!-- loom:verdict-runtime runtime=codex session=attended-session -->\n<!-- loom:verdict-sha sha=\($sha) verdict=approved -->"
 }]' <<<"$WAITING")"
+for writer in daemon unfenced-daemon; do
+  state "$WAITING" loom:pr loom:blocked loom:reviewing
+  touch "$STUB_DIR/labels-post-fail"
+  echo "0 LOOM-VERDICT-RECONCILE STABLE" > "$STUB_DIR/reconcile-answer"
+  echo "1 LOOM-VERDICT-RECONCILE UNREAD" > "$STUB_DIR/reconcile-answer.2"
+  LOOM_DAEMON_BIN="$STUB_DIR/$writer" LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 approved "$HEAD" --body "Independent second review on the protected head."
+  check "$writer: definitive label denial exits 8" 8 "$RC"
+  check "$writer: a denied add needs no post-label arbitration" 1 "$(cat "$STUB_DIR/reconcile-calls")"
+  check "$writer: first Judge approval and hold survive" "loom:pr loom:blocked loom:reviewing " "$LABELS"
+done
+state "$WAITING" loom:pr loom:blocked loom:reviewing
+echo "0 LOOM-VERDICT-RECONCILE STABLE" > "$STUB_DIR/reconcile-answer"
+echo "1 LOOM-VERDICT-RECONCILE UNREAD" > "$STUB_DIR/reconcile-answer.2"
+LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 approved "$HEAD" --body "Independent second review on the protected head."
+check "unconfirmed second approval exits 8" 8 "$RC"
+check "withdrawal leaves a Judge queue beside the hold" "loom:blocked loom:review-requested " "$LABELS"
 # A second Judge checked out HEAD, then someone pushed MOVED. Try the stale
 # rejection and run each profile's documented label edit as the owning Judge.
 for profile in judge.md minimal/judge.md; do

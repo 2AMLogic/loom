@@ -260,6 +260,7 @@ if [[ "${1:-}" == forge && "${2:-}" == verdict-* && "${3:-}" == --help ]]; then
     else
       echo "      --sha <SHA>  check the head [aliases: --expected-head-sha]"
       echo "      --repair     repair a posted verdict"
+      echo "      --posted-comment-id <ID>  fence a saved approval"
     fi
   fi
   exit 0
