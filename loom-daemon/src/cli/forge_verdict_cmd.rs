@@ -1880,9 +1880,21 @@ mod labels_verify_tests {
             r#"#!/usr/bin/env bash
 D="${LOOM_LABELS_FAKE_DIR:?}"
 printf '%s\n' "$*" >> "$D/gh.log"
+labels_json() {
+  printf '['
+  first=1
+  while IFS= read -r l; do
+    (( first )) || printf ','
+    first=0
+    printf '{"name":"%s"}' "$l"
+  done < "$D/state"
+  printf ']'
+}
 if [[ "$*" == *"repos/o/r/pulls/7?verify="* ]]; then
-  cat "$D/head"
-  exit $?
+  printf '{"state":"open","head":{"sha":"%s"},"labels":' "$(cat "$D/head")"
+  labels_json
+  printf '}\n'
+  exit 0
 fi
 if [[ "$*" == *" -X POST repos/o/r/issues/7/labels"* ]]; then
   [[ -f "$D/post-fail" ]] && { echo "HTTP 502" >&2; exit 1; }
@@ -1914,14 +1926,7 @@ if [[ "$*" == *"repos/o/r/issues/7/labels?per_page=100&verify="* ]]; then
     mv "$D/push-on-readback" "$D/head"
   fi
   [[ -f "$D/labels-read-fail" ]] && { echo "HTTP 502" >&2; exit 1; }
-  printf '['
-  first=1
-  while IFS= read -r l; do
-    (( first )) || printf ','
-    first=0
-    printf '{"name":"%s"}' "$l"
-  done < "$D/state"
-  printf ']'
+  labels_json
   exit 0
 fi
 echo "fake-gh: no route for: $*" 1>&2
