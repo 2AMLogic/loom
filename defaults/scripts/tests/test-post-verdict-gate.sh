@@ -61,6 +61,7 @@ STUB_DIR="$(mktemp -d)"
 trap 'rm -rf "$STUB_DIR" 2>/dev/null || true' EXIT
 export LOOM_TEST_STUB_DIR="$STUB_DIR"
 export LOOM_VERDICT_LOCK_DIR="$STUB_DIR/locks"
+unset LOOM_PICK_JOURNAL
 # #12714: the review start is the dispatch epoch in the sweep id, not the agent's word.
 export LOOM_SWEEP_ID="step-judge-1-$(date +%s)"
 
@@ -85,7 +86,16 @@ if [[ "${1:-}" == "api" ]]; then
   # the #10485 final head compare reads exactly pulls/<N> (not /reviews, /comments)
   # (#16709: `forge verdict-proof` reads the same object without --jq, as JSON.)
   if [[ "$method" == GET && "${path%%\?*}" =~ ^repos/owner/repo/pulls/[0-9]+$ ]]; then
-    if [[ -n "$jqf" ]]; then cat "$D/cur-sha"; else printf '{"head":{"sha":"%s"},"labels":%s}\n' "$(cat "$D/cur-sha")" "$(jq -R '{name: .}' < "$D/labels.txt" | jq -sc .)"; fi; exit 0; fi
+    if [[ -n "$jqf" ]]; then
+      cat "$D/cur-sha"
+      if [[ -f "$D/push-after-head-check" ]]; then
+        mv "$D/push-after-head-check" "$D/cur-sha"
+      fi
+    else
+      printf '{"head":{"sha":"%s"},"labels":%s}\n' "$(cat "$D/cur-sha")" "$(jq -R '{name: .}' < "$D/labels.txt" | jq -sc .)"
+    fi
+    exit 0
+  fi
   # #13927: a wedged formal-reviews read — the reconciliation gate's fetch
   # never writes and never exits on its own.
   [[ -f "$D/rev-hang" && "$path" == *"/reviews"* ]] && sleep 30
@@ -99,8 +109,8 @@ if [[ "${1:-}" == "api" ]]; then
       cat "$D/comments.json"; exit 0 ;;
     "GET repos/owner/repo/issues/"*/labels\?*)
       [[ -f "$D/labels-read-fail" ]] && { echo "HTTP 502" >&2; exit 1; }
-      if [[ "$path" == *verify=* && -f "$D/push-on-label-readback" ]]; then
-        mv "$D/push-on-label-readback" "$D/cur-sha"
+      if [[ "$path" == *verify=* && -f "$D/push-before-label-retry" ]]; then
+        mv "$D/push-before-label-retry" "$D/push-after-head-check"
       fi
       # Honour a server-side --jq like the real gh (#15185: the legacy
       # read-back asks for '.[].name').
@@ -129,9 +139,13 @@ if [[ "${1:-}" == "api" ]]; then
     "DELETE repos/owner/repo/issues/"*/labels/*)
       [[ -f "$D/labels-write-fail" ]] && { echo "HTTP 403" >&2; exit 1; }
       l="${path##*/}"; l="${l//%3A/:}"
-      if [[ "$l" == loom:review-requested && -f "$D/lose-queue-removal" ]]; then
-        rm "$D/lose-queue-removal"
-        exit 0
+      if [[ "$l" == loom:review-requested ]]; then
+        echo "$l" >> "$D/queue-removals.log"
+        [[ -f "$D/lose-all-queue-removals" ]] && exit 0
+        if [[ -f "$D/lose-queue-removal" ]]; then
+          rm "$D/lose-queue-removal"
+          exit 0
+        fi
       fi
       grep -qxF "$l" "$D/labels.txt" || { echo "HTTP 404" >&2; exit 1; }
       grep -vxF "$l" "$D/labels.txt" > "$D/labels.tmp"; mv "$D/labels.tmp" "$D/labels.txt"; exit 0 ;;
@@ -334,6 +348,19 @@ jq --arg sha "$HEAD" '. + [{id: (.[-1].id + 1), user: {login: "outsider", type: 
 check "repair succeeds despite an untrusted rejection" 0 "$?"
 check "repair applies approval labels" "loom:pr " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
 
+echo "== a later protected-review claim supersedes a same-head approval repair =="
+APPROVAL_COMMENTS="$(cat "$STUB_DIR/comments.json")"
+state "$(jq --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+  . + [{id: (.[-1].id + 1), user: {login: "peer", type: "User"}, author_association: "MEMBER",
+        created_at: $t, updated_at: $t,
+        body: "<!-- loom:pr-lease role=judge host=host-b sweep=step-judge-10605-2 step=judge runtime=codex -->"}]
+' <<< "$APPROVAL_COMMENTS")" loom:blocked loom:pr loom:reviewing
+"$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+check "repair yields to the second Judge" 1 "$?"
+contains "repair names the newer claim" "$(cat "$STUB_DIR/repair.out")" "later Judge or Doctor claim"
+check "repair preserves the protected hold and new claim" "loom:blocked loom:pr loom:reviewing " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+state "$APPROVAL_COMMENTS" loom:pr
+
 # Leave a different verdict on exactly the same SHA, then try the saved hint.
 pv 10605 changes-requested "$HEAD" --body "Please fix the failing unit test."
 check "newer rejection posts successfully" 0 "$RC"
@@ -341,6 +368,25 @@ check "newer rejection posts successfully" 0 "$RC"
 check "delayed approval repair is refused" 1 "$?"
 contains "repair names the newer verdict" "$(cat "$STUB_DIR/repair.out")" "is changes-requested"
 check "repair preserves rejection labels" "loom:changes-requested " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+
+echo "== same-head CI recovery supersedes the old CI-only rejection repair =="
+state "[]" loom:review-requested
+touch "$STUB_DIR/labels-write-fail"
+pv 10606 changes-requested "$HEAD" --body $'Changes Requested - CI Failing\n\n<!-- loom:ci-gate-only -->'
+check "CI verdict posted with an unverified label transition" 8 "$RC"
+read -r -a ci_repair <<< "$(sed -n 's/^Repair: //p' <<< "$OUT")"
+RECOVERED_COMMENTS="$(jq --arg sha "$HEAD" '
+  . + [{id: (.[-1].id + 1), user: {login: "reconciler", type: "User"}, author_association: "MEMBER",
+        body: "<!-- loom:ci-gate-recovery sha=\($sha) -->\n**CI gate cleared**"}]
+' "$STUB_DIR/comments.json")"
+for labels in loom:ci-failure,loom:changes-requested loom:review-requested; do
+  IFS=, read -r -a recovery_labels <<< "$labels"
+  state "$RECOVERED_COMMENTS" "${recovery_labels[@]}"
+  "$LOOM_DAEMON_BIN" "${ci_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+  check "repair yields to CI recovery ($labels)" 1 "$?"
+  contains "repair names the newer requeue" "$(cat "$STUB_DIR/repair.out")" "CI recovery returned"
+  check "recovery labels stay intact" "${labels//,/ } " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+done
 
 echo "== a failed label add leaves the queue/claim labels in place =="
 state "[]" loom:review-requested loom:reviewing
@@ -449,18 +495,23 @@ check "comment posted" 10721 "$POSTED"
 contains "verdict marker on the posted body" "$(jq -r '.[-1].body' "$STUB_DIR/comments.json")" "verdict=changes-requested -->"
 check "exclusive changes-requested labels, loom:ci-failure kept" "loom:ci-failure loom:changes-requested " "$LABELS"
 
-echo "== the legacy path's label failure is loud (exit 8, repair command) =="
+echo "== the legacy path's label failure is loud (exit 8, upgrade guidance) =="
 state "[]" loom:pr loom:reviewing
 touch "$STUB_DIR/labels-write-fail"
 LOOM_DAEMON_BIN="$STUB_DIR/old-daemon" pv 10722 changes-requested "$HEAD" --body "Please fix the failing unit test."
 check "exit 8" 8 "$RC"
 check "the comment was posted" 10722 "$POSTED"
-contains "repair command" "$OUT" "Repair: loom-daemon forge verdict-labels 10722 --repo owner/repo --verdict changes-requested --expected-head-sha $HEAD --repair"
+contains "repair requires an update" "$OUT" "Update loom-daemon to a version with verdict-labels --repair"
+lacks "no command the old binary would reject" "$OUT" "Repair: loom-daemon"
 
 # A mixed installation has the verdict gate and reconcile, but its label
 # writer advertises only the telemetry --sha. That writer must never be used.
 cat > "$STUB_DIR/unfenced-daemon" <<'UNFENCED'
 #!/usr/bin/env bash
+# Optionally exercise the verdict verbs from the actual supported release.
+if [[ -n "${LOOM_TEST_COMPAT_DAEMON_BIN:-}" && "${1:-} ${2:-}" == "forge verdict-"* && "${2:-}" != verdict-body-check ]]; then
+  exec "$LOOM_TEST_COMPAT_DAEMON_BIN" "$@"
+fi
 if [[ "${1:-} ${2:-}" == "forge verdict-labels" ]]; then
   if [[ "${3:-}" == --help ]]; then
     echo '      --sha <SHA>  record the head in the pick journal'
@@ -473,14 +524,42 @@ exec "$LOOM_TEST_STUB_DIR/daemon" "$@"
 UNFENCED
 chmod +x "$STUB_DIR/unfenced-daemon"
 
-echo "== a push during compatibility label verification keeps the new head queued =="
+echo "== compatibility verdict retries a lost deletion at the reviewed head =="
 state "[]" loom:review-requested loom:reviewing
 touch "$STUB_DIR/lose-queue-removal"
-printf %s "$MOVED" > "$STUB_DIR/push-on-label-readback"
-LOOM_DAEMON_BIN="$STUB_DIR/unfenced-daemon" pv 10724 approved "$HEAD" --body "Approved: covered by the new tests."
+rm -f "$STUB_DIR/queue-removals.log"
+LOOM_PICK_JOURNAL="$STUB_DIR/stable-journal" LOOM_DAEMON_BIN="$STUB_DIR/unfenced-daemon" pv 10725 approved "$HEAD" --body "Approved: covered by the new tests."
+check "verified transition exits 0" 0 "$RC"
+check "the lost removal was retried once" 2 "$(wc -l < "$STUB_DIR/queue-removals.log" | tr -d ' ')"
+check "only loom:pr survives" "loom:pr " "$LABELS"
+check "one verdict comment" 1 "$(jq length "$STUB_DIR/comments.json")"
+check "verified compatibility verdict records Applied on the reviewed head" 1 "$(jq -s --arg head "$HEAD" '
+  map(select(.kind == "applied" and .number == 10725 and .is_pr
+             and .action == "approved" and .by == "verdict-labels" and .head_sha == $head)) | length
+' "$STUB_DIR/stable-journal")"
+
+echo "== a persistent deletion failure stops after bounded retries =="
+state "[]" loom:review-requested loom:reviewing
+touch "$STUB_DIR/lose-all-queue-removals"
+rm -f "$STUB_DIR/queue-removals.log"
+LOOM_DAEMON_BIN="$STUB_DIR/unfenced-daemon" pv 10726 approved "$HEAD" --body "Approved: covered by the new tests."
 check "unverified transition exits 8" 8 "$RC"
-check "head advanced during read-back" "$MOVED" "$(cat "$STUB_DIR/cur-sha")"
+check "the compatibility writer attempted the removal three times" 3 "$(wc -l < "$STUB_DIR/queue-removals.log" | tr -d ' ')"
+contains "the remaining label is named" "$OUT" "loom:review-requested is still present"
+lacks "no unsupported repair command is printed" "$OUT" "Repair: loom-daemon"
+rm -f "$STUB_DIR/lose-all-queue-removals"
+
+echo "== a push after compatibility label verification keeps the new head queued =="
+state "[]" loom:review-requested loom:reviewing
+touch "$STUB_DIR/lose-queue-removal"
+rm -f "$STUB_DIR/queue-removals.log"
+printf %s "$MOVED" > "$STUB_DIR/push-before-label-retry"
+LOOM_PICK_JOURNAL="$STUB_DIR/moved-journal" LOOM_DAEMON_BIN="$STUB_DIR/unfenced-daemon" pv 10724 approved "$HEAD" --body "Approved: covered by the new tests."
+check "unverified transition exits 8" 8 "$RC"
+check "head advanced between read-back and retry" "$MOVED" "$(cat "$STUB_DIR/cur-sha")"
 contains "new head retains the review request" "$LABELS" "loom:review-requested "
+check "no removal retried on the new head" 1 "$(wc -l < "$STUB_DIR/queue-removals.log" | tr -d ' ')"
+check "failed transition never records Applied" 0 "$(jq -s 'map(select(.kind == "applied")) | length' "$STUB_DIR/moved-journal")"
 check "unfenced label retries were bypassed" "" "$(cat "$STUB_DIR/unfenced-writes" 2>/dev/null)"
 
 echo "== cross-host race: a rival changes-requested lands after our gate read (#10581) =="

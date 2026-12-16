@@ -1076,7 +1076,7 @@ pub(crate) enum ForgeAction {
         /// Also record it with the verdict in the pick journal (#12362).
         #[arg(long, visible_alias = "expected-head-sha")]
         sha: String,
-        /// Repair a posted verdict only while it is the newest trusted verdict at this head.
+        /// Repair only while the verdict is current and no later review or repair has started.
         #[arg(long)]
         repair: bool,
     },

@@ -658,15 +658,18 @@ pub(crate) fn verdict_labels(
     }
 }
 
-/// A delayed repair must agree with the current trusted review record,
-/// including when it retries a label mutation on an unchanged head.
-fn verify_repair_verdict(
+/// A delayed repair must yield to newer workflow activity, even if no new
+/// verdict or commit has landed yet.
+fn verify_repair(
     repo: &str,
     pr: u64,
     kind: VerdictKind,
     sha: &str,
     root: &Path,
 ) -> Result<(), String> {
+    use super::pr_lease::{parse_record, Record, Role};
+    use crate::claim_reconciliation::ci_gate_recovery::RECOVERY_MARKER_PREFIX;
+
     let pull = read_pull(repo, pr, root);
     let issue = std::cell::LazyCell::new(|| read_proof_issue(repo, pr, root));
     let comments =
@@ -674,14 +677,32 @@ fn verify_repair_verdict(
             issue.as_ref()
         })
         .ok_or_else(|| "could not verify the trusted verdict comments".to_string())?;
-    match gate::latest_marker_for(&comments, sha) {
-        Some(marker) if marker.verdict == kind => Ok(()),
-        Some(marker) => Err(format!(
+    let (marker, record) = gate::latest_marker_record_for(&comments, sha)
+        .ok_or_else(|| format!("no trusted verdict was found at {sha}"))?;
+    if marker.verdict != kind {
+        return Err(format!(
             "the newest trusted verdict at {sha} is {}",
             marker.verdict.marker_token()
-        )),
-        None => Err(format!("no trusted verdict was found at {sha}")),
+        ));
     }
+    // IDs preserve forge order even for events in the same second. A released
+    // lease keeps its original comment ID, so it still shows who came later.
+    let verdict_id = record["id"].as_u64();
+    let recovery = format!("{RECOVERY_MARKER_PREFIX}{sha} -->");
+    for comment in comments.iter().filter(|c| c["id"].as_u64() > verdict_id) {
+        let body = comment["body"].as_str().unwrap_or_default();
+        if matches!(
+            parse_record(body),
+            Some(Record::Lease(holder) | Record::Released(holder))
+                if matches!(holder.role, Role::Judge | Role::Doctor)
+        ) {
+            return Err("a later Judge or Doctor claim superseded this repair".into());
+        }
+        if body.lines().next() == Some(recovery.as_str()) {
+            return Err(format!("CI recovery returned {sha} to the review queue"));
+        }
+    }
+    Ok(())
 }
 
 /// An uncached head for this verdict. The caller passes its full pin after
@@ -742,7 +763,7 @@ fn apply_labels(
     // and the successful read-back, including after a lost DELETE is retried.
     let check = || {
         if repair {
-            verify_repair_verdict(repo, pr, kind, sha, root).map_err(|e| vec![e])?;
+            verify_repair(repo, pr, kind, sha, root).map_err(|e| vec![e])?;
         }
         verified_label_head(repo, pr, sha, root)
             .map(|_| ())

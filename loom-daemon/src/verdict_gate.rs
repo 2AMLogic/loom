@@ -178,6 +178,13 @@ pub fn same_sha(a: &str, b: &str) -> bool {
 /// SHAs are ignored: a verdict on another tree says nothing about this one.
 #[must_use]
 pub fn latest_marker_for(records: &[Value], sha: &str) -> Option<PriorMarker> {
+    latest_marker_record_for(records, sha).map(|(marker, _)| marker)
+}
+
+pub(crate) fn latest_marker_record_for<'a>(
+    records: &'a [Value],
+    sha: &str,
+) -> Option<(PriorMarker, &'a Value)> {
     let re = regex::Regex::new(
         r"<!-- loom:verdict-sha sha=([0-9a-f]{7,40}) verdict=(approved|changes-requested) -->",
     )
@@ -195,12 +202,15 @@ pub fn latest_marker_for(records: &[Value], sha: &str) -> Option<PriorMarker> {
         for cap in re.captures_iter(body) {
             if same_sha(&cap[1], sha) {
                 if let Some(verdict) = parse_verdict(&cap[2]) {
-                    latest = Some(PriorMarker {
-                        sha: cap[1].to_string(),
-                        verdict,
-                        created_at,
-                        runtime: independent::attribution(body).map(|a| a.runtime),
-                    });
+                    latest = Some((
+                        PriorMarker {
+                            sha: cap[1].to_string(),
+                            verdict,
+                            created_at,
+                            runtime: independent::attribution(body).map(|a| a.runtime),
+                        },
+                        record,
+                    ));
                 }
             }
         }

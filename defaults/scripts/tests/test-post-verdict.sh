@@ -49,6 +49,7 @@ fi
 
 STUB_DIR="$(mktemp -d)"
 trap 'rm -rf "$STUB_DIR" 2>/dev/null || true' EXIT
+unset LOOM_PICK_JOURNAL
 
 # --- Stub gh on PATH ---------------------------------------------------
 #   gh pr comment <N> --body <b>  -> append "<N>\t<b>" to comment-writes.log
@@ -258,6 +259,7 @@ if [[ "${1:-}" == forge && "${2:-}" == verdict-* && "${3:-}" == --help ]]; then
       echo "      --sha <SHA>  record the head in the pick journal"
     else
       echo "      --sha <SHA>  check the head [aliases: --expected-head-sha]"
+      echo "      --repair     repair a posted verdict"
     fi
   fi
   exit 0
@@ -1079,7 +1081,7 @@ touch "$STUB_DIR/old-daemon" "$STUB_DIR/pr-edit-fail"
 run_pv 332 changes-requested abc1234 --body "please fix"
 assert_eq "8" "$EXIT_CODE" "legacy path label failure -> exit 8"
 assert_eq "332" "$(cat "$STUB_DIR/last-pr.txt" 2>/dev/null || true)" "the comment itself was posted"
-assert_contains "$OUTPUT" "Repair: loom-daemon forge verdict-labels 332 --repo owner/repo --verdict changes-requested --expected-head-sha $FULL_HEAD --repair" "guarded repair command is printed"
+assert_contains "$OUTPUT" "Update loom-daemon to a version with verdict-labels --repair" "repair requires an update"
 
 # --- #15185: the legacy path's label edit is verified by a read-back ---------
 
@@ -1095,15 +1097,15 @@ assert_contains "$(cat "$STUB_DIR/api-labels-read.log" 2>/dev/null || true)" "la
 
 # The #15185 shape: the edit exits 0 but a removal was silently lost — the
 # state still holds loom:review-requested beside the verdict label. The
-# read-back must catch it: exit 8, the still-present label named, the repair
-# command printed.
+# read-back must catch it: exit 8, the still-present label named, and upgrade
+# guidance for a guarded repair.
 reset_state
 touch "$STUB_DIR/old-daemon" "$STUB_DIR/pr-edit-lies"
 run_pv 335 approved abc1234 --body "ok"
 assert_eq "8" "$EXIT_CODE" "half-applied legacy transition -> exit 8"
 assert_eq "335" "$(cat "$STUB_DIR/last-pr.txt" 2>/dev/null || true)" "the comment itself was posted"
 assert_contains "$OUTPUT" "loom:review-requested is still present" "the contradicting label is named"
-assert_contains "$OUTPUT" "Repair: loom-daemon forge verdict-labels 335 --repo owner/repo --verdict approved --expected-head-sha $FULL_HEAD --repair" "guarded repair command is printed"
+assert_contains "$OUTPUT" "Update loom-daemon to a version with verdict-labels --repair" "repair requires an update"
 
 # An unreadable label set is an unverified transition, never a pass.
 reset_state

@@ -708,13 +708,13 @@ write_compat_labels_at_head() {
   ' "$SCRIPT_DIR/lib/forge-helpers.sh" "$REPO" "$PR" "$PINNED_HEAD" "$@" >/dev/null
 }
 
-# Older binaries can retry a lost removal without ever checking the head.
-# Send each label mutation once and verify, leaving any repair to a daemon
-# that supports --repair. Keep the gate and reconciliation when available.
+# Older binaries still provide arbitration, but their label writer retries
+# without checking the head. Keep the bounded retry with a head check on
+# each write, and retry only the removals that the read-back still sees.
 apply_compat_labels() {
-  local verdict="$1" add l names problems=0
+  local verdict="$1" add l names attempt
   local endpoint="repos/$REPO/issues/$PR/labels"
-  local -a remove edit
+  local -a remove edit pending=()
   if [[ "$verdict" == "approved" ]]; then
     add=loom:pr
     remove=(loom:review-requested loom:reviewing)
@@ -732,43 +732,67 @@ apply_compat_labels() {
     # Add the new verdict before removing queue labels. A DELETE for an absent
     # label returns 404, so the final read-back verifies every removal.
     write_compat_labels_at_head api -X POST "$endpoint" -f "labels[]=$add" || return 1
-    for l in "${remove[@]}"; do
+    pending=("${remove[@]}")
+  fi
+  for attempt in 1 2 3; do
+    for l in "${pending[@]}"; do
       write_compat_labels_at_head api -X DELETE "$endpoint/${l//:/%3A}" 2>/dev/null || true
     done
-  fi
-  # A lost removal can leave the queue label beside the verdict (#15185).
-  # Bypass the label cache and check the head again after reading back.
-  names="$(_forge_review_read_run gh api "$endpoint?per_page=100&verify=$RANDOM-$RANDOM-$$" --jq '.[].name' 2>/dev/null)" || {
-    echo "post-verdict.sh: the labels of PR #$PR could not be read back to verify the $verdict label transition." >&2
-    return 1
-  }
-  forge_reviewed_head "$REPO" "$PR" "$PINNED_HEAD" >/dev/null || return 1
-  if ! grep -Fxq "$add" <<<"$names"; then
-    echo "post-verdict.sh: after the $verdict verdict on PR #$PR, label $add is missing." >&2
-    problems=1
-  fi
-  for l in "${remove[@]}"; do
-    if grep -Fxq "$l" <<<"$names"; then
-      echo "post-verdict.sh: after the $verdict verdict on PR #$PR, label $l is still present." >&2
-      problems=1
+    # A lost removal can leave the queue label beside the verdict (#15185).
+    # Bypass the label cache and check the head again after reading back.
+    names="$(_forge_review_read_run gh api "$endpoint?per_page=100&verify=$RANDOM-$RANDOM-$$" --jq '.[].name' 2>/dev/null)" || {
+      echo "post-verdict.sh: the labels of PR #$PR could not be read back to verify the $verdict label transition." >&2
+      return 1
+    }
+    forge_reviewed_head "$REPO" "$PR" "$PINNED_HEAD" >/dev/null || return 1
+    pending=()
+    for l in "${remove[@]}"; do
+      if grep -Fxq "$l" <<<"$names"; then pending+=("$l"); fi
+    done
+    if ! grep -Fxq "$add" <<<"$names"; then
+      echo "post-verdict.sh: after the $verdict verdict on PR #$PR, label $add is missing." >&2
+      break
     fi
+    (( ${#pending[@]} == 0 )) && return 0
+    # The pre-arbitration legacy path has only its single gh pr edit.
+    [[ -z "$MISSING_VERBS" && "$attempt" -lt 3 ]] || break
+    sleep 0.4
   done
-  return "$problems"
+  for l in "${pending[@]}"; do
+    echo "post-verdict.sh: after the $verdict verdict on PR #$PR, label $l is still present." >&2
+  done
+  return 1
 }
 
 VL_HELP="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-labels --help 2>/dev/null)" || VL_HELP=""
+
+record_compat_verdict() {
+  local journal="${LOOM_PICK_JOURNAL:-}" line
+  [[ "$journal" == /* ]] || return 0
+  [[ ! -f "$journal" || "$(wc -c < "$journal")" -le 1048576 ]] || return 0
+  # The older verdict-labels verb would record this Applied entry itself.
+  line="$(jq -cn --arg pr "$PR" --arg action "${1//-/_}" --arg head "$PINNED_HEAD" '
+    {kind: "applied", at: (now | todateiso8601), number: ($pr | tonumber),
+     is_pr: true, action: $action, by: "verdict-labels", head_sha: $head}
+  ')" || return 0
+  (umask 077; printf '%s\n' "$line" >> "$journal") 2>/dev/null || true
+}
 
 apply_verdict_labels() {
   local verdict="$1" detail
   if [[ "$VL_HELP" == *--expected-head-sha* && -z "$MISSING_VERBS" ]]; then
     detail="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-labels "$PR" --repo "$REPO" --verdict "$verdict" --expected-head-sha "$PINNED_HEAD" 2>&1)" && return 0
-    # Use the checked repair hint even if the daemon predates --repair.
     printf '%s\n' "${detail%%Repair:*}" >&2
-  else
-    apply_compat_labels "$verdict" && return 0
-    echo "post-verdict.sh: label repair requires a loom-daemon with verdict-labels --repair." >&2
+  elif apply_compat_labels "$verdict"; then
+    record_compat_verdict "$verdict"
+    return 0
   fi
-  printf 'post-verdict.sh: the %s verdict on PR #%s is posted, but its label transition did not verify (#10581).\nRepair: %s\n' "$verdict" "$PR" "$(label_repair "$verdict")" >&2
+  printf 'post-verdict.sh: the %s verdict on PR #%s is posted, but its label transition did not verify (#10581).\n' "$verdict" "$PR" >&2
+  if [[ "$VL_HELP" == *--repair* ]]; then
+    printf 'Repair: %s\n' "$(label_repair "$verdict")" >&2
+  else
+    echo "Update loom-daemon to a version with verdict-labels --repair before repairing the posted verdict." >&2
+  fi
   return 1
 }
 
@@ -806,6 +830,9 @@ superseded_approval() {
 own_verdict_not_visible() {
   printf 'post-verdict.sh: the %s verdict on PR #%s IS POSTED (comment nonce %s) — do NOT post it again. A re-read of the PR'"'"'s comments succeeded but did not list it yet (#15992, read-after-write lag on the forge): %s\n' "$VERDICT" "$PR" "$NONCE" "${1:0:300}" >&2
   echo "$2. Do NOT re-run this command now: inside the lag its dedupe read is just as blind and would post a duplicate verdict comment. Wait ~2 min, then run only these (the labels only when the reconcile exits 0):" >&2
+  if [[ "$VL_HELP" != *--repair* ]]; then
+    echo "Update loom-daemon to a version with verdict-labels --repair before running these commands." >&2
+  fi
   printf '  loom-daemon forge verdict-reconcile %s --repo %s --verdict %s --sha %s --seen-opposite %s --seen-same-max-id %s --nonce %s &&\n  %s\n' "$PR" "$REPO" "$VERDICT" "$SHA" "$SEEN_OPP" "$SEEN_SAME" "$NONCE" "$(label_repair "$VERDICT")" >&2
 }
 # #16004: the forge's read-after-write lag (#15992) that CLEARED inside the verb's
