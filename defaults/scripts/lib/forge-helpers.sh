@@ -1641,20 +1641,38 @@ _forge_review_read_run() {
   bounded_run "$_LOOM_FORGE_REVIEW_READ_TIMEOUT" "$@"
 }
 
-# Print the full head if it matches this review. The first read can resolve a
-# reviewer's abbreviated SHA. Subsequent calls pass the full SHA it returned.
+# Print the matching full head of an open PR that permits verdict writes.
+# The compatibility writer calls this again before every mutation.
 forge_reviewed_head() {
-  local repo="$1" pr="$2" expected="$3" live rc=0
-  live="$(_forge_review_read_run gh api "repos/$repo/pulls/$pr?verify=$RANDOM-$RANDOM-$$" --jq '.head.sha' 2>/dev/null)" || rc=$?
+  local repo="$1" pr="$2" expected="$3" require_approval="${4:-}"
+  local pull snapshot live open held approved rc=0
+  pull="$(_forge_review_read_run gh api "repos/$repo/pulls/$pr?verify=$RANDOM-$RANDOM-$$" 2>/dev/null)" || rc=$?
   if [[ "$rc" -eq 124 ]]; then
-    echo "forge: the final head read (gh api repos/$repo/pulls/$pr --jq .head.sha) timed out after ${LOOM_FORGE_REVIEW_READ_TIMEOUT:-60}s (LOOM_FORGE_REVIEW_READ_TIMEOUT, #14169)." >&2
+    echo "forge: the final head read (gh api repos/$repo/pulls/$pr) timed out after ${LOOM_FORGE_REVIEW_READ_TIMEOUT:-60}s (LOOM_FORGE_REVIEW_READ_TIMEOUT, #14169)." >&2
   fi
-  if [[ "$rc" -ne 0 || ! "$live" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "forge: could not read the live PR head for PR #$pr." >&2
+  if [[ "$rc" -ne 0 ]] || ! snapshot="$(jq -er '
+    select(.head.sha | strings | test("^[0-9a-f]{40}$"))
+    | select(.labels | type == "array" and all(.[]; .name | type == "string" and test("\\S")))
+    | [.head.sha, (.state == "open"),
+       any(.labels[].name; . == "loom:frozen" or startswith("loom:operator")),
+       (any(.labels[].name; . == "loom:pr") and
+        (any(.labels[].name; IN("loom:review-requested", "loom:reviewing", "loom:changes-requested", "loom:ci-failure")) | not))]
+    | @tsv
+  ' <<< "$pull")"; then
+    echo "forge: could not read the live PR head and labels for PR #$pr." >&2
     return 1
   fi
+  IFS=$'\t' read -r live open held approved <<< "$snapshot"
   if [[ "$live" != "$expected"* ]]; then
     echo "forge: PR head moved to $live after review of $expected." >&2
+    return 1
+  fi
+  if [[ "$open" != true || "$held" != false ]]; then
+    echo "forge: PR #$pr is closed, frozen or held by the operator." >&2
+    return 1
+  fi
+  if [[ "$require_approval" == approved && "$approved" != true ]]; then
+    echo "forge: PR #$pr does not have a verified approval label transition." >&2
     return 1
   fi
   echo "$live"

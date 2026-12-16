@@ -70,7 +70,7 @@ if [[ "$1" == "api" ]]; then
   # #14169: a wedged withdrawal — the file holds the sleep seconds (default 15).
   [[ " $* " == *" -X DELETE "* && -f "$LOOM_TEST_STUB_DIR/delete-hang" ]] && { sleep "$(cat "$LOOM_TEST_STUB_DIR/delete-hang" 2>/dev/null || echo 15)"; exit 0; }
   [[ "$*" == *"/labels?"* && -f "$LOOM_TEST_STUB_DIR/labels-read-fail" ]] && { echo "HTTP 502" >&2; exit 1; }
-  # #10485: the final head compare reads `repos/O/R/pulls/N --jq .head.sha`.
+  # #10485: the final verdict write checks the live pull object.
   if [[ "${2%%\?*}" =~ ^repos/[^/]+/[^/]+/pulls/[0-9]+$ ]]; then
     [[ -f "$LOOM_TEST_STUB_DIR/final-head-fail" ]] && exit 1
     # #14169: a wedged read — the file holds the sleep seconds (default 15);
@@ -79,11 +79,12 @@ if [[ "$1" == "api" ]]; then
       sleep "$(cat "$LOOM_TEST_STUB_DIR/final-head-hang" 2>/dev/null || echo 15)"
     fi
     if [[ -f "$LOOM_TEST_STUB_DIR/final-head" ]]; then
-      cat "$LOOM_TEST_STUB_DIR/final-head"
+      head="$(cat "$LOOM_TEST_STUB_DIR/final-head")"
     else
       # The API returns a full SHA even when the reviewer passed an abbreviation.
-      printf '%-40s\n' "$(cat "$LOOM_TEST_STUB_DIR/cur-sha")" | tr ' ' 0
+      head="$(printf '%-40s' "$(cat "$LOOM_TEST_STUB_DIR/cur-sha")" | tr ' ' 0)"
     fi
+    jq -cn --arg sha "$head" '{state: "open", head: {sha: $sha}, labels: []}'
     exit 0
   fi
   if [[ "$2" == "graphql" ]]; then
@@ -263,6 +264,7 @@ if [[ "${1:-}" == forge && "${2:-}" == verdict-* && "${3:-}" == --help ]]; then
       echo "      --posted-comment-id <ID>  fence a saved approval"
     fi
   fi
+  [[ "$2" == verdict-reconcile ]] && echo '      --confirm-approval'
   exit 0
 fi
 # #13055: `lease pr check` answers from lease-state ("<rc> <line>"); default held-self.

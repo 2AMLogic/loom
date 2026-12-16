@@ -43,7 +43,7 @@ cat > "$STUB/gh" <<'EOF'
 printf '%s\n' "$*" >> "$GH_LOG"
 case "$1 $2" in
   "api graphql") echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}' ;;
-  "api repos/me/widgets/pulls/7?verify="*) echo '0123456789abcdef0123456789abcdef01234567' ;;
+  "api repos/me/widgets/pulls/7?verify="*) echo '{"state":"open","head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"labels":[]}' ;;
   "api "*) printf '' ;;
   "pr comment"|"issue comment") echo "https://github.com/x/y/pull/1#issuecomment-1" ;;
 esac

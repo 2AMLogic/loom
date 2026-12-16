@@ -536,12 +536,11 @@ fn publish_approval(
     let Some(confirmed_body) = gate::independent::confirm_approval(body) else {
         return Ok(()); // A confirmed or legacy approval already records its runtime.
     };
-    let labels = live_mutable_labels(repo, pr, root)?;
+    let (_, labels) = verify_mutable_pr(repo, pr, sha, root)?;
     let problems = gate::label_problems(VerdictKind::Approved, &labels);
     if !problems.is_empty() {
         return Err(problems.join("; "));
     }
-    verified_label_head(repo, pr, sha, root)?;
     let path = format!("repos/{repo}/issues/comments/{id}");
     let value = format!("body={confirmed_body}");
     let write = crate::script_helpers::gh_write(
@@ -561,12 +560,15 @@ fn publish_approval(
 
 /// The REST pull object on the configured forge. `None` when unreadable.
 pub(crate) fn read_pull(repo: &str, pr: u64, root: &Path) -> Option<Value> {
-    let path = format!("repos/{repo}/pulls/{pr}");
+    read_pull_path(&format!("repos/{repo}/pulls/{pr}"), root)
+}
+
+fn read_pull_path(path: &str, root: &Path) -> Option<Value> {
     if crate::gitea_read::on_gitea(root) {
-        let (status, doc) = crate::gitea_read::read(root, &path).ok()?;
+        let (status, doc) = crate::gitea_read::read(root, path).ok()?;
         return (status == 200).then_some(doc);
     }
-    crate::script_helpers::gh_read("verdict.proof_head", &["api", &path], root, false)
+    crate::script_helpers::gh_read("verdict.proof_head", &["api", path], root, false)
         .ok_output()
         .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
 }
@@ -831,7 +833,9 @@ pub(crate) fn verdict_labels(
     let pin = if sha.len() == 40 {
         sha
     } else {
-        verified_label_head(repo, pr, &sha, &root).map_err(anyhow::Error::msg)?
+        verify_mutable_pr(repo, pr, &sha, &root)
+            .map_err(anyhow::Error::msg)?
+            .0
     };
     if withdraw_approval {
         anyhow::ensure!(kind == VerdictKind::Approved, "only approvals can be withdrawn");
@@ -843,7 +847,7 @@ pub(crate) fn verdict_labels(
         // as the original approval, resuming the comment instead of posting again.
         let records = repair_comments(repo, pr, &root).map_err(anyhow::Error::msg)?;
         current_repair_record(&records, kind, &pin).map_err(anyhow::Error::msg)?;
-        live_mutable_labels(repo, pr, &root).map_err(anyhow::Error::msg)?;
+        verify_mutable_pr(repo, pr, &pin, &root).map_err(anyhow::Error::msg)?;
         let me = std::env::current_exe()?;
         let mut writer = std::process::Command::new(root.join(".loom/scripts/post-verdict.sh"));
         writer
@@ -930,32 +934,28 @@ fn current_repair_record<'a>(
     Ok(record)
 }
 
-/// An uncached head for this verdict. The caller passes its full pin after
-/// resolving any abbreviation, so a later push sharing its prefix is refused.
-fn verified_label_head(repo: &str, pr: u64, expected: &str, root: &Path) -> Result<String, String> {
+/// Verify workflow state from one uncached pull read before modifying a verdict.
+/// Once resolved, use the full SHA so a later push sharing its prefix is refused.
+fn verify_mutable_pr(
+    repo: &str,
+    pr: u64,
+    expected: &str,
+    root: &Path,
+) -> Result<(String, Vec<String>), String> {
     let nonce = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
     let path = format!("repos/{repo}/pulls/{pr}?verify={nonce}");
-    let read = crate::script_helpers::gh_read(
-        "verdict.label_head",
-        &["api", &path, "--jq", ".head.sha"],
-        root,
-        false,
-    );
-    let live = read
-        .ok_output()
-        .and_then(|out| std::str::from_utf8(&out.stdout).ok())
-        .map(str::trim)
-        .filter(|s| crate::merge_pr::sequence::is_full_sha(s))
+    let pull = read_pull_path(&path, root).ok_or("could not verify the live PR state")?;
+    if pull["state"].as_str() != Some("open") {
+        return Err("the PR is not open".into());
+    }
+    let live = pull["head"]["sha"]
+        .as_str()
+        .filter(|sha| crate::merge_pr::sequence::is_full_sha(sha))
         .ok_or_else(|| format!("could not verify the live head against {expected}"))?;
     if !live.starts_with(expected) {
         return Err(format!("PR head moved from {expected} to {live}"));
     }
-    Ok(live.to_string())
-}
-
-fn live_mutable_labels(repo: &str, pr: u64, root: &Path) -> Result<Vec<String>, String> {
-    let labels =
-        read_labels_uncached(repo, pr, root).ok_or("could not verify the live PR labels")?;
+    let labels = gate::label_names(&pull["labels"]).ok_or("could not verify the live PR labels")?;
     if crate::work_finder::is_frozen(&labels)
         || crate::work_finder::is_operator_hold(&labels)
         || labels
@@ -964,7 +964,7 @@ fn live_mutable_labels(repo: &str, pr: u64, root: &Path) -> Result<Vec<String>, 
     {
         return Err("the PR is frozen or held by the operator".into());
     }
-    Ok(labels)
+    Ok((live.to_string(), labels))
 }
 
 fn add_labels(endpoint: &str, labels: &[&str], root: &Path) -> crate::cmd_out::CmdOutcome {
@@ -1000,22 +1000,19 @@ fn withdraw_unconfirmed_approval(
         if attempt > 0 {
             std::thread::sleep(VERIFY_RETRY_PAUSE);
         }
-        let mut labels = live_mutable_labels(repo, pr, root)?;
+        let (_, mut labels) = verify_mutable_pr(repo, pr, sha, root)?;
         if !queued(&labels) {
-            verified_label_head(repo, pr, sha, root)?;
             let _ = add_labels(&endpoint, &["loom:review-requested"], root);
-            labels = live_mutable_labels(repo, pr, root)?;
+            (_, labels) = verify_mutable_pr(repo, pr, sha, root)?;
         }
         if !queued(&labels) {
             continue;
         }
         if labels.iter().any(|l| l == "loom:pr") {
-            verified_label_head(repo, pr, sha, root)?;
             remove_label(&endpoint, "loom:pr", root);
-            labels = live_mutable_labels(repo, pr, root)?;
+            (_, labels) = verify_mutable_pr(repo, pr, sha, root)?;
         }
         if queued(&labels) && !labels.iter().any(|l| l == "loom:pr") {
-            verified_label_head(repo, pr, sha, root)?;
             return Ok(());
         }
     }
@@ -1091,7 +1088,6 @@ fn repair_pin(
     if expected_id.is_some_and(|expected| expected != id) {
         return Err("a different verdict superseded this repair".into());
     }
-    live_mutable_labels(repo, pr, root)?;
     Ok(id)
 }
 
@@ -1138,7 +1134,7 @@ fn write_label_transition(
         if repair_id.is_some() {
             repair_pin(repo, pr, kind, sha, root, repair_id).map_err(|e| vec![e])?;
         }
-        verified_label_head(repo, pr, sha, root)
+        verify_mutable_pr(repo, pr, sha, root)
             .map(|_| ())
             .map_err(|e| vec![e])
     };

@@ -89,19 +89,20 @@ if [[ "${1:-}" == "api" ]]; then
   # the #10485 final head compare reads exactly pulls/<N> (not /reviews, /comments)
   # (#16709: `forge verdict-proof` reads the same object without --jq, as JSON.)
   if [[ "$method" == GET && "${path%%\?*}" =~ ^repos/owner/repo/pulls/[0-9]+$ ]]; then
-    if [[ -n "$jqf" ]]; then
-      if [[ -f "$D/fail-next-head-read" ]]; then
-        rm "$D/fail-next-head-read"
-        touch "$D/head-read-failed"
-        echo "HTTP 503" >&2
-        exit 1
-      fi
+    if [[ "$path" == *verify=* && -f "$D/fail-next-head-read" ]]; then
+      rm "$D/fail-next-head-read"
+      touch "$D/head-read-failed"
+      echo "HTTP 503" >&2
+      exit 1
+    fi
+    if [[ "$jqf" == '.head.sha' ]]; then
       cat "$D/cur-sha"
-      if [[ -f "$D/push-after-head-check" ]]; then
-        mv "$D/push-after-head-check" "$D/cur-sha"
-      fi
     else
-      printf '{"head":{"sha":"%s"},"labels":%s}\n' "$(cat "$D/cur-sha")" "$(jq -R '{name: .}' < "$D/labels.txt" | jq -sc .)"
+      printf '{"state":"%s","head":{"sha":"%s"},"labels":%s}\n' \
+        "$(cat "$D/pull-state")" "$(cat "$D/cur-sha")" "$(jq -R '{name: .}' < "$D/labels.txt" | jq -sc .)"
+    fi
+    if [[ "$path" == *verify=* && -f "$D/push-after-head-check" ]]; then
+      mv "$D/push-after-head-check" "$D/cur-sha"
     fi
     exit 0
   fi
@@ -129,6 +130,7 @@ if [[ "${1:-}" == "api" ]]; then
       # read-back asks for '.[].name').
       jq -R '{name: .}' < "$D/labels.txt" | jq -s . | if [[ "$jqf" == ".[].name" ]]; then jq -r "$jqf"; else cat; fi; exit 0 ;;
     "POST repos/owner/repo/issues/"*/labels)
+      echo "$method $path" >> "$D/label-writes.log"
       [[ -f "$D/labels-post-fail" || -f "$D/labels-write-fail" ]] && { echo "gh: Forbidden (HTTP 403)" >&2; exit 1; }
       if [[ " ${adds[*]} " == *" loom:review-requested "* && -f "$D/lose-all-queue-adds" ]]; then
         echo '[]'
@@ -180,6 +182,7 @@ if [[ "${1:-}" == "api" ]]; then
     "DELETE repos/owner/repo/issues/comments/"*)
       jq --argjson id "${path##*/}" 'map(select(.id != $id))' "$D/comments.json" > "$D/c.tmp" && mv "$D/c.tmp" "$D/comments.json"; exit 0 ;;
     "DELETE repos/owner/repo/issues/"*/labels/*)
+      echo "$method $path" >> "$D/label-writes.log"
       [[ -f "$D/labels-write-fail" ]] && { echo "HTTP 403" >&2; exit 1; }
       l="${path##*/}"; l="${l//%3A/:}"
       if [[ "$l" == loom:pr ]]; then
@@ -273,6 +276,10 @@ if [[ "${1:-} ${2:-}" == "issue comment" ]]; then
   jq --arg b "$body" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     '. + [{id: ((map(.id // 0) | max // 0) + 1), body: $b, created_at: $t, user: {login: "a-judge", type: "User"}, author_association: "MEMBER"}]' \
     "$D/comments.json" > "$D/c.tmp" && mv "$D/c.tmp" "$D/comments.json"
+  if [[ -f "$D/hold-on-comment" ]]; then
+    cat "$D/hold-on-comment" >> "$D/labels.txt"
+    rm "$D/hold-on-comment"
+  fi
   # #15992: with comments-lag set, this write is accepted but the next listing read answers without it (read-after-write lag); the read after that lists it.
   if [[ -f "$D/comments-lag" ]]; then jq -r '.[-1].id' "$D/comments.json" > "$D/lagged-id"; touch "$D/lag-one-read"; fi
   echo "https://github.com/owner/repo/pull/$3#issuecomment-1"; exit 0
@@ -359,6 +366,8 @@ OVERRULE="the flaky check was re-run green on this head; the size concern was wi
 state() {
   printf '%s' "$1" > "$STUB_DIR/comments.json"; shift
   printf '%s\n' "$@" | sed '/^$/d' > "$STUB_DIR/labels.txt"
+  echo open > "$STUB_DIR/pull-state"
+  rm -f "$STUB_DIR/label-writes.log"
   rm -f "$STUB_DIR"/labels-*-fail "$STUB_DIR/posted.log" "$STUB_DIR/rival-verdict" "$STUB_DIR"/reconcile-answer* "$STUB_DIR/reconcile-calls" "$STUB_DIR/comments-lag" "$STUB_DIR/lag-one-read" "$STUB_DIR/lagged-id" "$STUB_DIR/rest.log" "$STUB_DIR/edits-queries.log"
 }
 cr_at() { # a trusted changes-requested marker for $1, posted $2 seconds ago
@@ -446,6 +455,15 @@ check "repair yields to the second Judge" 1 "$?"
 contains "repair names the newer claim" "$(cat "$STUB_DIR/repair.out")" "later Judge or Doctor claim"
 check "repair preserves the protected hold and new claim" "loom:blocked loom:pr loom:reviewing " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
 state "$APPROVAL_COMMENTS" loom:pr
+
+echo "== an approval saved while open cannot be repaired after the PR closes =="
+state "$APPROVAL_COMMENTS" loom:review-requested loom:reviewing
+echo closed > "$STUB_DIR/pull-state"
+"$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+check "closed PR refuses the saved approval" 1 "$?"
+contains "repair names the closed PR" "$(cat "$STUB_DIR/repair.out")" "the PR is not open"
+check "closed PR retains its review labels" "loom:review-requested loom:reviewing " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+check "repair makes no label mutations on the closed PR" "" "$(cat "$STUB_DIR/label-writes.log" 2>/dev/null)"
 
 echo "== a formal review blocks delayed approval repair =="
 state "$APPROVAL_COMMENTS" loom:review-requested loom:reviewing
@@ -747,7 +765,7 @@ cat > "$STUB_DIR/unfenced-daemon" <<'UNFENCED'
 #!/usr/bin/env bash
 # Optionally exercise the verdict verbs from the actual supported release.
 if [[ -n "${LOOM_TEST_COMPAT_DAEMON_BIN:-}" && "${1:-} ${2:-}" == "forge verdict-"* && "${2:-}" != verdict-body-check ]]; then
-  if [[ "$2" == verdict-reconcile && -f "$LOOM_TEST_STUB_DIR/reconcile-answer" ]]; then
+  if [[ "$2" == verdict-reconcile && "${3:-}" != --help && -f "$LOOM_TEST_STUB_DIR/reconcile-answer" ]]; then
     exec "$LOOM_TEST_STUB_DIR/daemon" "$@"
   fi
   exec "$LOOM_TEST_COMPAT_DAEMON_BIN" "$@"
@@ -760,9 +778,26 @@ if [[ "${1:-} ${2:-}" == "forge verdict-labels" ]]; then
   echo 'called the unfenced label writer' >> "$LOOM_TEST_STUB_DIR/unfenced-writes"
   exit 1
 fi
+if [[ "${1:-} ${2:-} ${3:-}" == "forge verdict-reconcile --help" ]]; then
+  echo 'Usage: loom-daemon forge verdict-reconcile [OPTIONS]'
+  exit 0
+fi
 exec "$LOOM_TEST_STUB_DIR/daemon" "$@"
 UNFENCED
 chmod +x "$STUB_DIR/unfenced-daemon"
+
+echo "== a hold applied as the verdict is posted prevents any label write =="
+for writer in daemon unfenced-daemon; do
+  for hold in loom:frozen loom:operator-action; do
+    state '[]' loom:review-requested loom:reviewing
+    echo "$hold" > "$STUB_DIR/hold-on-comment"
+    LOOM_DAEMON_BIN="$STUB_DIR/$writer" pv 10605 approved "$HEAD" --body "Approved: reviewed before the hold was applied."
+    check "$writer: publication refuses $hold" 8 "$RC"
+    check "$writer: $hold landed after the comment" 10605 "$POSTED"
+    check "$writer: $hold preserves the review queue" "loom:review-requested loom:reviewing $hold " "$LABELS"
+    check "$writer: no label mutations under $hold" "" "$(cat "$STUB_DIR/label-writes.log" 2>/dev/null)"
+  done
+done
 
 echo "== compatibility verdict retries a lost deletion at the reviewed head =="
 state "[]" loom:review-requested loom:reviewing
@@ -1310,12 +1345,20 @@ for writer in daemon unfenced-daemon; do
   check "$writer: definitive label denial exits 8" 8 "$RC"
   check "$writer: a denied add needs no post-label arbitration" 1 "$(cat "$STUB_DIR/reconcile-calls")"
   check "$writer: first Judge approval and hold survive" "loom:pr loom:blocked loom:reviewing " "$LABELS"
-  if [[ "$writer" == daemon ]]; then
-    proof
-    check "a denied second approval supplies no proof" 10 "$PRC"
-    contains "the first approval still stands" "$PROOF" "runtimes=claude awaiting-second-runtime"
+  proof
+  check "$writer: a denied second approval supplies no proof" 10 "$PRC"
+  contains "$writer: the first approval still stands" "$PROOF" "runtimes=claude awaiting-second-runtime"
+  if [[ -n "${LOOM_TEST_COMPAT_DAEMON_BIN:-}" ]]; then
+    LOOM_DAEMON_BIN="$LOOM_TEST_COMPAT_DAEMON_BIN" proof
+    check "$writer: the released proof reader also excludes the pending approval" 10 "$PRC"
   fi
 done
+state "$WAITING" loom:pr loom:blocked loom:reviewing
+LOOM_DAEMON_BIN="$STUB_DIR/unfenced-daemon" LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 approved "$HEAD" --body "Independent second review on the protected head."
+check "compatibility writer publishes a successful second approval" 0 "$RC"
+proof
+check "the proof counts a published compatibility approval" 0 "$PRC"
+contains "the published approval counts the original dispatch" "$PROOF" "codex:$JUDGE_B@5"
 state "$WAITING" loom:pr loom:blocked loom:reviewing
 touch "$STUB_DIR/lose-queue-add-once" "$STUB_DIR/lose-approval-delete-once"
 echo "0 LOOM-VERDICT-RECONCILE STABLE" > "$STUB_DIR/reconcile-answer"
@@ -1341,15 +1384,17 @@ check "Champion still needs a successful second approval" 10 "$PRC"
 contains "only the first review counts" "$PROOF" "runtimes=claude awaiting-second-runtime"
 rm "$STUB_DIR/lose-all-queue-adds"
 
-state "$WAITING" loom:pr loom:blocked loom:reviewing
-touch "$STUB_DIR/lose-approval-confirmation"
-LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 approved "$HEAD" --body "Independent second review on the protected head."
-check "an acknowledged but unconfirmed comment update fails the writer" 8 "$RC"
-contains "the writer names the unconfirmed update" "$OUT" "could not verify the approval comment update"
-check "the PR returns to review beside the hold" "loom:blocked loom:review-requested " "$LABELS"
-proof
-check "Champion cannot use the pending runtime after a lost update" 10 "$PRC"
-rm "$STUB_DIR/lose-approval-confirmation"
+for writer in daemon unfenced-daemon; do
+  state "$WAITING" loom:pr loom:blocked loom:reviewing
+  touch "$STUB_DIR/lose-approval-confirmation"
+  LOOM_DAEMON_BIN="$STUB_DIR/$writer" LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 approved "$HEAD" --body "Independent second review on the protected head."
+  check "$writer: an acknowledged but unconfirmed comment update fails the writer" 8 "$RC"
+  contains "$writer: the writer names the unconfirmed update" "$OUT" "could not verify the approval comment update"
+  check "$writer: the PR returns to review beside the hold" "loom:blocked loom:review-requested " "$LABELS"
+  proof
+  check "$writer: Champion cannot use the pending runtime after a lost update" 10 "$PRC"
+  rm "$STUB_DIR/lose-approval-confirmation"
+done
 # A second Judge checked out HEAD, then someone pushed MOVED. Try the stale
 # rejection and run each profile's documented label edit as the owning Judge.
 for profile in judge.md minimal/judge.md; do

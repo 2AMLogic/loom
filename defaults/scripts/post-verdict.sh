@@ -133,8 +133,8 @@
 # or empty with required contexts, e.g. approval-required workflows), ERROR,
 # HEAD-MOVED, a head other than <sha>, no sentinel (older/missing daemon) or a
 # failed head read all refuse with exit 5. Immediately before either verdict
-# writes a comment or applies a deduped verdict, the live PR head must still
-# match <sha>. A mismatch or failed read exits 5 without writing the verdict.
+# writes a comment or applies a deduped verdict, verify that the PR is open,
+# permits verdict writes and is still at <sha>. A failed check exits 5.
 #
 # Usage:
 #   post-verdict.sh <pr-number> <approved|changes-requested> <sha> \
@@ -200,7 +200,7 @@
 #       including ANY gate state UNKNOWN — a read that TIMED OUT (#13927) or
 #       that failed, truncated or mismatched for any other reason (#15781):
 #       retry or park; --reviews-reconciled cannot clear an UNKNOWN
-#   5 - either verdict refused because the live head moved or could not be read;
+#   5 - the PR moved, closed, acquired a hold or could not be verified;
 #       also an approval with unsettled or unverifiable CI on <sha> (#10485).
 #       No verdict was posted and no verdict labels were applied.
 #   6 - approval refused, a check on <sha> is red (#10485), required or not.
@@ -655,6 +655,10 @@ verdict_runtime_token() {
   if [[ "$1" =~ ^[A-Za-z0-9._:-]{1,128}$ ]]; then printf '%s' "$1"; else printf 'unknown'; fi
 }
 RUNTIME_MARKER="<!-- loom:verdict-runtime runtime=$(verdict_runtime_token "${LOOM_RUNTIME:-}") session=$(verdict_runtime_token "${LOOM_SWEEP_ID:-}") -->"
+POSTED_RUNTIME_MARKER="$RUNTIME_MARKER"
+if [[ "$VERDICT" == approved ]]; then
+  POSTED_RUNTIME_MARKER="${RUNTIME_MARKER/loom:verdict-runtime /loom:verdict-runtime-pending }"
+fi
 
 
 # Loom writes only to repos it manages (#9548): vet the target, then name it
@@ -695,7 +699,6 @@ else
     RECONCILE_HELP="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-reconcile --help 2>/dev/null)" || RECONCILE_HELP=""
     if [[ "$RECONCILE_HELP" == *--confirm-approval* ]]; then
       CONFIRM_APPROVAL=true
-      RUNTIME_MARKER="${RUNTIME_MARKER/loom:verdict-runtime /loom:verdict-runtime-pending }"
     fi
   fi
   "${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-lock acquire "$PR" --repo "$REPO" || { echo "post-verdict.sh: could not take the per-PR verdict lock: another verdict transaction on PR #$PR holds it on this host (or the lock directory is unwritable); nothing was posted (#10581). Retry on a later pass." >&2; exit 9; }
@@ -742,7 +745,7 @@ elif [[ -n "$NONCE" ]]; then
   FULL_BODY="$FULL_BODY
 
 <!-- loom:verdict-nonce=$NONCE -->
-$RUNTIME_MARKER
+$POSTED_RUNTIME_MARKER
 <!-- loom:verdict-sha sha=$SHA verdict=$VERDICT -->"
   forge_gh_comment_rl_safe "$REPO" "$PR" "$FULL_BODY" 1 || exit 1
 else
@@ -752,16 +755,41 @@ label_repair() {
   echo "loom-daemon forge verdict-labels $PR --repo $REPO --verdict $1 --expected-head-sha $PINNED_HEAD --repair"
 }
 
-write_labels_at_head() {
+write_verdict_at_head() {
   # The permission ladder can retry with another credential. Check the head
   # inside each attempt so even that retry remains bound to the review.
   # shellcheck disable=SC2016 # The attempted command expands its own arguments.
   forge_cmd_perm_safe bash -c '
     source "$0"
-    repo=$1 pr=$2 pin=$3
-    shift 3
-    forge_reviewed_head "$repo" "$pr" "$pin" >/dev/null && _forge_review_read_run gh "$@"
-  ' "$SCRIPT_DIR/lib/forge-helpers.sh" "$REPO" "$PR" "$PINNED_HEAD" "$@" >/dev/null
+    repo=$1 pr=$2 pin=$3 required=$4
+    shift 4
+    forge_reviewed_head "$repo" "$pr" "$pin" "$required" >/dev/null || exit 125
+    _forge_review_read_run gh "$@"
+  ' "$SCRIPT_DIR/lib/forge-helpers.sh" "$REPO" "$PR" "$PINNED_HEAD" "$@"
+}
+
+write_labels_at_head() {
+  write_verdict_at_head "" "$@" >/dev/null
+}
+
+# With an older arbitrating daemon, promote the runtime in the shell.
+# Match the trusted comment this transaction posted, keep its footer, and
+# require the verified approval labels at the PATCH.
+confirm_compat_approval() {
+  local records record id body verified
+  records="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge trusted-comments --fetch "$PR" --repo "$REPO")" || return 1
+  record="$(jq -ce --arg posted "$FULL_BODY" '
+    map(select(.body | strings | . == $posted or startswith($posted + "\n")))
+    | select(length == 1) | .[0]
+  ' <<< "$records")" || return 1
+  id="$(jq -er '.id | numbers' <<< "$record")" || return 1
+  [[ "$id" =~ ^[0-9]+$ ]] || return 1
+  # A sentinel preserves the dashboard footer's trailing newline.
+  body="$(jq -jr '.body + "\u0001"' <<< "$record")" || return 1
+  body="${body%$'\x01'}"
+  body="${body/"$POSTED_RUNTIME_MARKER"/"$RUNTIME_MARKER"}"
+  verified="$(write_verdict_at_head approved api -X PATCH "repos/$REPO/issues/comments/$id" -f "body=$body")" || return 1
+  jq -e --arg body "$body" '.body == $body' <<< "$verified" >/dev/null
 }
 
 # A successful label API call can still be lost. Confirm the queue before
@@ -823,11 +851,12 @@ apply_compat_labels() {
   else
     # Add the new verdict before removing queue labels. A DELETE for an absent
     # label returns 404, so the final read-back verifies every removal.
-    local add_error
+    local add_error add_rc=0
     local denial_status='(^HTTP |\(HTTP )(400|401|403|404|405|410|422|429)([):]|$)'
-    if ! add_error="$(write_labels_at_head api -X POST "$endpoint" -f "labels[]=$add" 2>&1)"; then
+    add_error="$(write_labels_at_head api -X POST "$endpoint" -f "labels[]=$add" 2>&1)" || add_rc=$?
+    if [[ "$add_rc" -ne 0 ]]; then
       printf '%s\n' "$add_error" >&2
-      if [[ "${add_error##*$'\n'}" =~ $denial_status ]]; then LABELS_UNCHANGED=true; fi
+      if [[ "$add_rc" -eq 125 || "${add_error##*$'\n'}" =~ $denial_status ]]; then LABELS_UNCHANGED=true; fi
       return 1
     fi
     pending=("${remove[@]}")
@@ -914,6 +943,7 @@ label_transition_failed() {
 }
 
 if [[ -n "$MISSING_VERBS" ]]; then
+  # This path predates arbitration and cannot publish independent-review evidence.
   apply_verdict_labels "$VERDICT" || { label_transition_failed "$VERDICT"; exit 8; }
   exit 0
 fi
@@ -1001,6 +1031,11 @@ if [[ "$VERDICT" == "approved" && "$LABELS_UNCHANGED" != true ]]; then
     CONFIRM_ARGS=(--confirm-approval)
   fi
   RC2_RC=0; RC2_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-reconcile "$PR" --repo "$REPO" --verdict "$VERDICT" --sha "$PINNED_HEAD" --seen-opposite "$SEEN_OPP" --seen-same-max-id "$SEEN_SAME" --nonce "$NONCE" ${CONFIRM_ARGS[@]+"${CONFIRM_ARGS[@]}"} 2>&1)" || RC2_RC=$?
+  if [[ "$CONFIRM_APPROVAL" == false && "$LABELS_RC" -eq 0 && -n "$NONCE" &&
+        "$RC2_RC:$RC2_OUT" == "0:LOOM-VERDICT-RECONCILE STABLE"* ]] && ! confirm_compat_approval; then
+    RC2_RC=1
+    RC2_OUT="LOOM-VERDICT-RECONCILE UNREAD could not verify the approval comment update"
+  fi
   case "$RC2_RC:$RC2_OUT" in
     "0:LOOM-VERDICT-RECONCILE STABLE"*|"12:LOOM-VERDICT-RECONCILE DUPLICATE"*) listed_after_lag "$RC2_OUT" "post-label" ;;
     "11:LOOM-VERDICT-RECONCILE SUPERSEDED"*) superseded_approval "$RC2_OUT" ;;
