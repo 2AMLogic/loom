@@ -1076,6 +1076,9 @@ pub(crate) enum ForgeAction {
         /// Also record it with the verdict in the pick journal (#12362).
         #[arg(long, visible_alias = "expected-head-sha")]
         sha: String,
+        /// Repair a posted verdict only while it is the newest trusted verdict at this head.
+        #[arg(long)]
+        repair: bool,
     },
 
     /// `forge doctor-handback <pr> --expected-head-sha S [--repo R]` (#9388) —
@@ -1508,8 +1511,9 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             repo,
             verdict,
             sha,
+            repair,
         } => {
-            return super::forge_verdict_cmd::verdict_labels(pr, &repo, &verdict, &sha);
+            return super::forge_verdict_cmd::verdict_labels(pr, &repo, &verdict, &sha, repair);
         }
         ForgeAction::ClaimLiveness {
             number,
@@ -1943,6 +1947,7 @@ mod write_target_tests {
             repo: "unmanaged/repo".into(),
             verdict: "approved".into(),
             sha: "a".repeat(40),
+            repair: false,
         };
         assert_eq!(write_target(&labels), Some(Some("unmanaged/repo".into())));
         let gate = ForgeAction::VerdictGate {

@@ -210,8 +210,8 @@
 #       a same-head changes-requested verdict not overruled, an unread PR
 #       state, or a gate that gave no answer; nothing was posted
 #   8 - the comment is posted (or deduped) but the label transition did not
-#       hold, or the live head changed after the comment. Any retry must verify
-#       the reviewed head (#10581).
+#       hold, or the live head changed after the comment. A label repair must
+#       verify the reviewed head and the newest trusted verdict (#10581).
 #   9 - the per-PR verdict lock is held by another verdict transaction on
 #       this host (loom-daemon forge verdict-lock, #10581); nothing was posted
 #  10 - approval refused, the caller does not hold a live Judge lease on the PR
@@ -684,8 +684,6 @@ fi
 # including when comment reconciliation takes long enough for a push to land.
 source "$SCRIPT_DIR/lib/forge-helpers.sh"
 PINNED_HEAD="$(forge_reviewed_head "$REPO" "$PR" "$SHA")" || exit 5
-# Prefix repairs for older binaries whose label command has no head guard.
-HEAD_CONDITION="[ \"\$(gh api repos/$REPO/pulls/$PR --jq .head.sha)\" = $PINNED_HEAD ] && "
 # #9774: through the shared transport (never a bare `gh pr comment`), so the
 # verdict posts via the daemon chokepoint when a binary resolves — dashboard
 # footer included — and via the gh ladder when it does not.
@@ -694,101 +692,97 @@ if [[ -n "$NONCE" ]]; then
 else
   echo "post-verdict.sh: not posting a duplicate verdict on PR #$PR (applying its labels only): $VG_OUT" >&2
 fi
-# The legacy path (no verdict verbs, see the probe above): post, then one label
-# write. An approval's is exactly main's Judge-prompt write (+loom:pr, minus the
-# queue/claim labels). It never removes loom:changes-requested: without the gate
-# and reconcile, a rival same-head rejection must leave both labels so
-# merge-pr.sh's contradiction guard (#8112) refuses the merge (#4560). A
-# changes-requested also strips loom:pr (stricter than main, the safe side).
-# loom:ci-failure is left as it is; the exact-head CI gate above already refused
-# an approval on a red head.
-if [[ -n "$MISSING_VERBS" ]]; then
-  if [[ "$VERDICT" == "approved" ]]; then
-    LEGACY_ADD=(loom:pr)
-    LEGACY_REMOVE=(loom:review-requested loom:reviewing)
-  else
-    LEGACY_ADD=(loom:changes-requested)
-    LEGACY_REMOVE=(loom:pr loom:review-requested loom:reviewing)
-  fi
-  LEGACY_LABELS=()
-  for l in "${LEGACY_ADD[@]}"; do LEGACY_LABELS+=(--add-label "$l"); done
-  for l in "${LEGACY_REMOVE[@]}"; do LEGACY_LABELS+=(--remove-label "$l"); done
-  # The permission ladder can retry the edit with a different credential.
-  # Keep the head check inside each credential attempt.
+label_repair() {
+  echo "loom-daemon forge verdict-labels $PR --repo $REPO --verdict $1 --expected-head-sha $PINNED_HEAD --repair"
+}
+
+write_compat_labels_at_head() {
+  # The permission ladder can retry with another credential. Check the head
+  # inside each attempt so even that retry remains bound to the review.
   # shellcheck disable=SC2016 # The attempted command expands its own arguments.
-  if forge_cmd_perm_safe bash -c '
+  forge_cmd_perm_safe bash -c '
     source "$0"
     repo=$1 pr=$2 pin=$3
     shift 3
-    forge_reviewed_head "$repo" "$pr" "$pin" >/dev/null && exec gh pr edit "$pr" --repo "$repo" "$@"
-  ' "$SCRIPT_DIR/lib/forge-helpers.sh" "$REPO" "$PR" "$PINNED_HEAD" "${LEGACY_LABELS[@]}" >/dev/null; then
-    # #15185: the edit's exit 0 is not evidence the transition held — a
-    # removal lost inside gh's own sequencing leaves the verdict label beside
-    # loom:review-requested, which re-dispatches Judge onto a reviewed PR.
-    # Read the labels back and check both sides; the unique verify= component
-    # keeps any URL-keyed cache layer from answering for the forge. An
-    # unreadable label set is an unverified transition, never a pass.
-    VL_RC=0
-    VL_NAMES="$(_forge_review_read_run gh api "repos/$REPO/issues/$PR/labels?per_page=100&verify=$RANDOM-$RANDOM-$$" --jq '.[].name' 2>/dev/null)" || VL_RC=$?
-    if [[ "$VL_RC" -eq 0 ]]; then
-      VL_OK=1
-      for l in "${LEGACY_ADD[@]}"; do
-        if ! grep -Fxq "$l" <<<"$VL_NAMES"; then
-          echo "post-verdict.sh: after the $VERDICT verdict on PR #$PR, label $l is missing." >&2
-          VL_OK=0
-        fi
-      done
-      for l in "${LEGACY_REMOVE[@]}"; do
-        if grep -Fxq "$l" <<<"$VL_NAMES"; then
-          echo "post-verdict.sh: after the $VERDICT verdict on PR #$PR, label $l is still present." >&2
-          VL_OK=0
-        fi
-      done
-      if [[ "$VL_OK" -eq 1 ]]; then
-        forge_reviewed_head "$REPO" "$PR" "$PINNED_HEAD" >/dev/null || exit 8
-        exit 0
-      fi
-    else
-      echo "post-verdict.sh: the labels of PR #$PR could not be read back to verify the $VERDICT label transition." >&2
-    fi
-    echo "post-verdict.sh: the $VERDICT verdict on PR #$PR is posted, but its label transition did not verify. Repair: ${HEAD_CONDITION}gh pr edit $PR --repo $REPO ${LEGACY_LABELS[*]}" >&2
-    exit 8
+    forge_reviewed_head "$repo" "$pr" "$pin" >/dev/null && _forge_review_read_run gh "$@"
+  ' "$SCRIPT_DIR/lib/forge-helpers.sh" "$REPO" "$PR" "$PINNED_HEAD" "$@" >/dev/null
+}
+
+# Older binaries can retry a lost removal without ever checking the head.
+# Send each label mutation once and verify, leaving any repair to a daemon
+# that supports --repair. Keep the gate and reconciliation when available.
+apply_compat_labels() {
+  local verdict="$1" add l names problems=0
+  local endpoint="repos/$REPO/issues/$PR/labels"
+  local -a remove edit
+  if [[ "$verdict" == "approved" ]]; then
+    add=loom:pr
+    remove=(loom:review-requested loom:reviewing)
+    # Without arbitration, leave a rival rejection visible to the merge guard.
+    [[ -z "$MISSING_VERBS" ]] && remove+=(loom:changes-requested loom:ci-failure)
+  else
+    add=loom:changes-requested
+    remove=(loom:pr loom:review-requested loom:reviewing)
   fi
-  echo "post-verdict.sh: the $VERDICT verdict on PR #$PR is posted, but its label transition did not complete. Repair: ${HEAD_CONDITION}gh pr edit $PR --repo $REPO ${LEGACY_LABELS[*]}" >&2
-  exit 8
+  if [[ -n "$MISSING_VERBS" ]]; then
+    edit=(--add-label "$add")
+    for l in "${remove[@]}"; do edit+=(--remove-label "$l"); done
+    write_compat_labels_at_head pr edit "$PR" --repo "$REPO" "${edit[@]}" || return 1
+  else
+    # Add the new verdict before removing queue labels. A DELETE for an absent
+    # label returns 404, so the final read-back verifies every removal.
+    write_compat_labels_at_head api -X POST "$endpoint" -f "labels[]=$add" || return 1
+    for l in "${remove[@]}"; do
+      write_compat_labels_at_head api -X DELETE "$endpoint/${l//:/%3A}" 2>/dev/null || true
+    done
+  fi
+  # A lost removal can leave the queue label beside the verdict (#15185).
+  # Bypass the label cache and check the head again after reading back.
+  names="$(_forge_review_read_run gh api "$endpoint?per_page=100&verify=$RANDOM-$RANDOM-$$" --jq '.[].name' 2>/dev/null)" || {
+    echo "post-verdict.sh: the labels of PR #$PR could not be read back to verify the $verdict label transition." >&2
+    return 1
+  }
+  forge_reviewed_head "$REPO" "$PR" "$PINNED_HEAD" >/dev/null || return 1
+  if ! grep -Fxq "$add" <<<"$names"; then
+    echo "post-verdict.sh: after the $verdict verdict on PR #$PR, label $add is missing." >&2
+    problems=1
+  fi
+  for l in "${remove[@]}"; do
+    if grep -Fxq "$l" <<<"$names"; then
+      echo "post-verdict.sh: after the $verdict verdict on PR #$PR, label $l is still present." >&2
+      problems=1
+    fi
+  done
+  return "$problems"
+}
+
+VL_HELP="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-labels --help 2>/dev/null)" || VL_HELP=""
+
+apply_verdict_labels() {
+  local verdict="$1" detail
+  if [[ "$VL_HELP" == *--expected-head-sha* && -z "$MISSING_VERBS" ]]; then
+    detail="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-labels "$PR" --repo "$REPO" --verdict "$verdict" --expected-head-sha "$PINNED_HEAD" 2>&1)" && return 0
+    # Use the checked repair hint even if the daemon predates --repair.
+    printf '%s\n' "${detail%%Repair:*}" >&2
+  else
+    apply_compat_labels "$verdict" && return 0
+    echo "post-verdict.sh: label repair requires a loom-daemon with verdict-labels --repair." >&2
+  fi
+  printf 'post-verdict.sh: the %s verdict on PR #%s is posted, but its label transition did not verify (#10581).\nRepair: %s\n' "$verdict" "$PR" "$(label_repair "$verdict")" >&2
+  return 1
+}
+
+if [[ -n "$MISSING_VERBS" ]]; then
+  apply_verdict_labels "$VERDICT" || exit 8
+  exit 0
 fi
+
 # Cross-host arbitration (#10581), BEFORE any label moves: the lock above orders
 # callers on THIS host only, so two hosts can both pass the gate read before either
 # writes. Re-read the forge now that the writes are visible: changes-requested
 # beats an approval, and of two identical verdicts the lowest comment id stands
 # (the other withdraws its comment). An approval stays non-actionable (no loom:pr)
 # until this succeeds, so an unreadable arbitration never leaves one live.
-# A current daemon fences each label write itself. A daemon with only the
-# telemetry --sha option (or neither option) needs a live read at its call site.
-VL_HELP="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-labels --help 2>/dev/null)" || VL_HELP=""
-VL_SHA_ARGS=()
-LABEL_CONDITION="$HEAD_CONDITION"
-case "$VL_HELP" in
-  *--expected-head-sha*) VL_SHA_ARGS=(--expected-head-sha "$PINNED_HEAD"); LABEL_CONDITION="" ;;
-  *--sha*) VL_SHA_ARGS=(--sha "$PINNED_HEAD") ;;
-esac
-
-apply_verdict_labels() {
-  if [[ -n "$LABEL_CONDITION" ]]; then
-    forge_reviewed_head "$REPO" "$PR" "$PINNED_HEAD" >/dev/null || return 1
-  fi
-  local detail
-  if ! detail="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-labels "$PR" --repo "$REPO" --verdict "$1" ${VL_SHA_ARGS[@]+"${VL_SHA_ARGS[@]}"} 2>&1)"; then
-    # Older daemons suggest a bare gh pr edit. Offer only a head-checked retry.
-    printf 'post-verdict.sh: the %s verdict on PR #%s is posted, but its label transition did not complete (#10581):\n%s\nRepair: %s\n' "$1" "$PR" "${detail%%Repair:*}" "$(label_repair "$1")" >&2
-    return 1
-  fi
-}
-
-label_repair() {
-  echo "${LABEL_CONDITION}loom-daemon forge verdict-labels $PR --repo $REPO --verdict $1${VL_SHA_ARGS[*]+ ${VL_SHA_ARGS[*]}}"
-}
-
 # An approval that lost a cross-host race: post the superseding marker, flip the
 # labels to changes-requested, exit 7. Used before AND after the label write.
 superseded_approval() {
@@ -858,7 +852,7 @@ if [[ "$VERDICT" == "approved" ]]; then
          echo "post-verdict.sh: the loom:pr label withdrawal (gh api -X DELETE repos/$REPO/issues/$PR/labels/loom%3Apr) timed out after ${LOOM_FORGE_REVIEW_READ_TIMEOUT:-60}s (LOOM_FORGE_REVIEW_READ_TIMEOUT, #14169)." >&2
        fi
        if [[ "$DEL_RC" -ne 0 ]]; then
-         WITHDRAWN="loom:pr could NOT be withdrawn (the DELETE failed), so the unconfirmed approval may still be actionable. Remove it at the reviewed head: ${HEAD_CONDITION}gh pr edit $PR --repo $REPO --remove-label loom:pr"
+         WITHDRAWN="loom:pr could NOT be withdrawn (the DELETE failed), so the unconfirmed approval may still be actionable. Verify the PR head and latest trusted verdict before correcting labels"
        fi
        if [[ "$RC2_OUT" == "LOOM-VERDICT-RECONCILE UNREAD OWN-NOT-VISIBLE"* ]]; then
          # #15992: the approval comment IS posted (this re-read succeeded without listing it), so the remedy is the verdict verbs later — never this command again.

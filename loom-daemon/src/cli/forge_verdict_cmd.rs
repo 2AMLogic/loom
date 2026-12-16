@@ -612,7 +612,13 @@ pub(crate) fn verdict_proof(
 }
 
 /// `forge verdict-labels`.
-pub(crate) fn verdict_labels(pr: u64, repo: &str, verdict: &str, sha: &str) -> Result<()> {
+pub(crate) fn verdict_labels(
+    pr: u64,
+    repo: &str,
+    verdict: &str,
+    sha: &str,
+    repair: bool,
+) -> Result<()> {
     let kind = verdict_or_exit("verdict-labels", verdict);
     let root = super::forge_identity_cmd::workspace();
     anyhow::ensure!(
@@ -626,7 +632,7 @@ pub(crate) fn verdict_labels(pr: u64, repo: &str, verdict: &str, sha: &str) -> R
     } else {
         verified_label_head(repo, pr, &sha, &root).map_err(anyhow::Error::msg)?
     };
-    match apply_labels(pr, repo, kind, &pin, &root) {
+    match apply_labels(pr, repo, kind, &pin, &root, repair) {
         Ok(()) => {
             // Telemetry only (#12362): the verdict the run observed, from this
             // write; no forge call.
@@ -639,14 +645,42 @@ pub(crate) fn verdict_labels(pr: u64, repo: &str, verdict: &str, sha: &str) -> R
             Ok(())
         }
         Err(problems) => {
-            let repair = gate::repair_command(pr, repo, kind, &pin);
             eprintln!(
-                "forge verdict-labels: PR #{pr}'s {} label transition did not hold: {}.\n  Repair: {repair}",
+                "forge verdict-labels: PR #{pr}'s {} label transition did not hold: {}.",
                 kind.marker_token(),
                 problems.join("; ")
             );
+            if !repair {
+                eprintln!("  Repair: {}", gate::repair_command(pr, repo, kind, &pin));
+            }
             std::process::exit(1)
         }
+    }
+}
+
+/// A delayed repair must agree with the current trusted review record,
+/// including when it retries a label mutation on an unchanged head.
+fn verify_repair_verdict(
+    repo: &str,
+    pr: u64,
+    kind: VerdictKind,
+    sha: &str,
+    root: &Path,
+) -> Result<(), String> {
+    let pull = read_pull(repo, pr, root);
+    let issue = std::cell::LazyCell::new(|| read_proof_issue(repo, pr, root));
+    let comments =
+        read_trusted_comments(repo, pr, root, pull.as_ref().and_then(comment_count), || {
+            issue.as_ref()
+        })
+        .ok_or_else(|| "could not verify the trusted verdict comments".to_string())?;
+    match gate::latest_marker_for(&comments, sha) {
+        Some(marker) if marker.verdict == kind => Ok(()),
+        Some(marker) => Err(format!(
+            "the newest trusted verdict at {sha} is {}",
+            marker.verdict.marker_token()
+        )),
+        None => Err(format!("no trusted verdict was found at {sha}")),
     }
 }
 
@@ -702,10 +736,14 @@ fn apply_labels(
     kind: VerdictKind,
     sha: &str,
     root: &Path,
+    repair: bool,
 ) -> Result<(), Vec<String>> {
     // The issue-label API has no expected-head parameter. Fence each mutation
     // and the successful read-back, including after a lost DELETE is retried.
-    let check_head = || {
+    let check = || {
+        if repair {
+            verify_repair_verdict(repo, pr, kind, sha, root).map_err(|e| vec![e])?;
+        }
         verified_label_head(repo, pr, sha, root)
             .map(|_| ())
             .map_err(|e| vec![e])
@@ -728,7 +766,7 @@ fn apply_labels(
     // Never delete the source/claim labels unless the add landed: a failed
     // POST followed by the DELETEs would drop the PR out of its queue with
     // no verdict label to replace it.
-    check_head()?;
+    check()?;
     if crate::script_helpers::gh_write("verdict.add_labels", &argv, root, false)
         .ok_output()
         .is_none()
@@ -744,7 +782,7 @@ fn apply_labels(
     for attempt in 0..VERIFY_ATTEMPTS {
         for l in remove {
             let path = format!("{base}/{}", l.replace(':', "%3A"));
-            check_head()?;
+            check()?;
             let _ = crate::script_helpers::gh_write(
                 "verdict.remove_label",
                 &["api", "-X", "DELETE", &path],
@@ -778,7 +816,7 @@ fn apply_labels(
             None => vec!["the labels could not be re-read to verify the transition".to_string()],
         };
         if problems.is_empty() {
-            return check_head();
+            return check();
         }
     }
     Err(problems)
@@ -1543,7 +1581,7 @@ exit 1
     fn a_lost_delete_is_healed_inside_the_transaction() {
         let (dir, fake) = fixture("heal");
         std::fs::write(fake.join("drop-review-requested-once"), "").unwrap();
-        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path());
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path(), false);
         teardown(&fake);
         assert!(out.is_ok(), "{out:?}");
         let state = std::fs::read_to_string(fake.join("state")).unwrap();
@@ -1561,7 +1599,7 @@ exit 1
         let (dir, fake) = fixture("retry-after-push");
         std::fs::write(fake.join("drop-review-requested-once"), "").unwrap();
         std::fs::write(fake.join("push-on-readback"), MOVED).unwrap();
-        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path());
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path(), false);
         teardown(&fake);
         assert!(out.unwrap_err().join(" ").contains(MOVED));
         assert_eq!(deletions_of(&fake, "loom%3Areview-requested"), 1);
@@ -1576,9 +1614,8 @@ exit 1
         let (dir, fake) = fixture("unverified");
         for live in ["", "846ed44", MOVED] {
             std::fs::write(fake.join("head"), live).unwrap();
-            assert!(
-                apply_labels(7, "o/r", VerdictKind::ChangesRequested, HEAD, dir.path()).is_err()
-            );
+            assert!(apply_labels(7, "o/r", VerdictKind::ChangesRequested, HEAD, dir.path(), false)
+                .is_err());
         }
         teardown(&fake);
         assert!(!log(&fake).contains("-X "), "no label mutations: {}", log(&fake));
@@ -1589,7 +1626,7 @@ exit 1
     fn a_never_converging_transition_fails_loudly() {
         let (dir, fake) = fixture("stuck");
         std::fs::write(fake.join("drop-review-requested-always"), "").unwrap();
-        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path());
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path(), false);
         teardown(&fake);
         let problems = out.expect_err("the label set never matched");
         assert!(
@@ -1609,7 +1646,7 @@ exit 1
     #[serial(loom_config_env)]
     fn every_verifying_read_carries_a_cache_defeating_component() {
         let (dir, fake) = fixture("nonce");
-        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path());
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path(), false);
         teardown(&fake);
         assert!(out.is_ok(), "{out:?}");
         let argv = log(&fake);
@@ -1629,7 +1666,7 @@ exit 1
     fn a_failed_add_never_touches_the_removals() {
         let (dir, fake) = fixture("addfail");
         std::fs::write(fake.join("post-fail"), "").unwrap();
-        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path());
+        let out = apply_labels(7, "o/r", VerdictKind::Approved, HEAD, dir.path(), false);
         teardown(&fake);
         let problems = out.expect_err("a failed add is a failed transition");
         assert!(problems.iter().any(|p| p.contains("could not be added")), "{problems:?}");

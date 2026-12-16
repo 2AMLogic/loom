@@ -1149,11 +1149,11 @@ pub fn label_problems(verdict: VerdictKind, labels: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Retry a half-applied transition only on the head it reviewed.
+/// Retry a half-applied transition only while the reviewed head and verdict stand.
 #[must_use]
 pub fn repair_command(pr: u64, repo: &str, verdict: VerdictKind, sha: &str) -> String {
     format!(
-        "loom-daemon forge verdict-labels {pr} --repo {repo} --verdict {} --expected-head-sha {sha}",
+        "loom-daemon forge verdict-labels {pr} --repo {repo} --verdict {} --expected-head-sha {sha} --repair",
         verdict.marker_token()
     )
 }

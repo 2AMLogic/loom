@@ -296,7 +296,11 @@ fi
 # #13055: approvals are gated on a live Judge lease; the caller holds it here.
 [[ "${1:-} ${2:-} ${3:-}" == "lease pr check" ]] && { echo "PR_LEASE_STATE=held-self"; exit 0; }
 [[ "${1:-} ${2:-}" == "forge verdict-gate" ]] && { echo "LOOM-VERDICT-GATE PROCEED ok"; exit 0; }
-[[ "${1:-} ${2:-}" == "forge verdict-labels" ]] && { echo "LOOM-VERDICT-LABELS OK"; exit 0; }
+if [[ "${1:-} ${2:-}" == "forge verdict-labels" ]]; then
+  [[ "${3:-}" == --help ]] && { echo '--expected-head-sha'; exit 0; }
+  echo "LOOM-VERDICT-LABELS OK"
+  exit 0
+fi
 [[ "${1:-} ${2:-}" == "forge verdict-lock" ]] && exit 0
 [[ "${1:-} ${2:-}" == "forge verdict-reconcile" ]] && { echo "LOOM-VERDICT-RECONCILE STABLE"; exit 0; }
 # #9865: comments post only through the daemon; the mock lands them on the

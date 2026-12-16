@@ -175,7 +175,7 @@ fn label_transition_is_exclusive() {
 fn label_repair_rechecks_the_reviewed_head() {
     assert_eq!(
         repair_command(10605, "o/r", VerdictKind::Approved, HEAD),
-        format!("loom-daemon forge verdict-labels 10605 --repo o/r --verdict approved --expected-head-sha {HEAD}")
+        format!("loom-daemon forge verdict-labels 10605 --repo o/r --verdict approved --expected-head-sha {HEAD} --repair")
     );
 }
 

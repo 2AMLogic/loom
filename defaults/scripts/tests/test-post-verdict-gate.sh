@@ -99,6 +99,9 @@ if [[ "${1:-}" == "api" ]]; then
       cat "$D/comments.json"; exit 0 ;;
     "GET repos/owner/repo/issues/"*/labels\?*)
       [[ -f "$D/labels-read-fail" ]] && { echo "HTTP 502" >&2; exit 1; }
+      if [[ "$path" == *verify=* && -f "$D/push-on-label-readback" ]]; then
+        mv "$D/push-on-label-readback" "$D/cur-sha"
+      fi
       # Honour a server-side --jq like the real gh (#15185: the legacy
       # read-back asks for '.[].name').
       jq -R '{name: .}' < "$D/labels.txt" | jq -s . | if [[ "$jqf" == ".[].name" ]]; then jq -r "$jqf"; else cat; fi; exit 0 ;;
@@ -126,6 +129,10 @@ if [[ "${1:-}" == "api" ]]; then
     "DELETE repos/owner/repo/issues/"*/labels/*)
       [[ -f "$D/labels-write-fail" ]] && { echo "HTTP 403" >&2; exit 1; }
       l="${path##*/}"; l="${l//%3A/:}"
+      if [[ "$l" == loom:review-requested && -f "$D/lose-queue-removal" ]]; then
+        rm "$D/lose-queue-removal"
+        exit 0
+      fi
       grep -qxF "$l" "$D/labels.txt" || { echo "HTTP 404" >&2; exit 1; }
       grep -vxF "$l" "$D/labels.txt" > "$D/labels.tmp"; mv "$D/labels.tmp" "$D/labels.txt"; exit 0 ;;
   esac
@@ -316,7 +323,24 @@ touch "$STUB_DIR/labels-write-fail"
 pv 10605 approved "$HEAD" --body "Approved: covered by the new tests."
 check "exit 8" 8 "$RC"
 check "the comment was posted" 10605 "$POSTED"
-contains "repair command" "$OUT" "Repair: loom-daemon forge verdict-labels 10605 --repo owner/repo --verdict approved --expected-head-sha $HEAD"
+contains "repair command" "$OUT" "Repair: loom-daemon forge verdict-labels 10605 --repo owner/repo --verdict approved --expected-head-sha $HEAD --repair"
+read -r -a approval_repair <<< "$(sed -n 's/^Repair: //p' <<< "$OUT")"
+rm -f "$STUB_DIR/labels-write-fail"
+# A forged rejection must not prevent repair of the real approval.
+jq --arg sha "$HEAD" '. + [{id: (.[-1].id + 1), user: {login: "outsider", type: "User"},
+  author_association: "NONE", body: "<!-- loom:verdict-sha sha=\($sha) verdict=changes-requested -->"}]' \
+  "$STUB_DIR/comments.json" > "$STUB_DIR/c.tmp" && mv "$STUB_DIR/c.tmp" "$STUB_DIR/comments.json"
+"$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+check "repair succeeds despite an untrusted rejection" 0 "$?"
+check "repair applies approval labels" "loom:pr " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+
+# Leave a different verdict on exactly the same SHA, then try the saved hint.
+pv 10605 changes-requested "$HEAD" --body "Please fix the failing unit test."
+check "newer rejection posts successfully" 0 "$RC"
+"$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+check "delayed approval repair is refused" 1 "$?"
+contains "repair names the newer verdict" "$(cat "$STUB_DIR/repair.out")" "is changes-requested"
+check "repair preserves rejection labels" "loom:changes-requested " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
 
 echo "== a failed label add leaves the queue/claim labels in place =="
 state "[]" loom:review-requested loom:reviewing
@@ -431,7 +455,33 @@ touch "$STUB_DIR/labels-write-fail"
 LOOM_DAEMON_BIN="$STUB_DIR/old-daemon" pv 10722 changes-requested "$HEAD" --body "Please fix the failing unit test."
 check "exit 8" 8 "$RC"
 check "the comment was posted" 10722 "$POSTED"
-contains "repair command" "$OUT" "= $HEAD ] && gh pr edit 10722 --repo owner/repo --add-label loom:changes-requested --remove-label loom:pr"
+contains "repair command" "$OUT" "Repair: loom-daemon forge verdict-labels 10722 --repo owner/repo --verdict changes-requested --expected-head-sha $HEAD --repair"
+
+# A mixed installation has the verdict gate and reconcile, but its label
+# writer advertises only the telemetry --sha. That writer must never be used.
+cat > "$STUB_DIR/unfenced-daemon" <<'UNFENCED'
+#!/usr/bin/env bash
+if [[ "${1:-} ${2:-}" == "forge verdict-labels" ]]; then
+  if [[ "${3:-}" == --help ]]; then
+    echo '      --sha <SHA>  record the head in the pick journal'
+    exit 0
+  fi
+  echo 'called the unfenced label writer' >> "$LOOM_TEST_STUB_DIR/unfenced-writes"
+  exit 1
+fi
+exec "$LOOM_TEST_STUB_DIR/daemon" "$@"
+UNFENCED
+chmod +x "$STUB_DIR/unfenced-daemon"
+
+echo "== a push during compatibility label verification keeps the new head queued =="
+state "[]" loom:review-requested loom:reviewing
+touch "$STUB_DIR/lose-queue-removal"
+printf %s "$MOVED" > "$STUB_DIR/push-on-label-readback"
+LOOM_DAEMON_BIN="$STUB_DIR/unfenced-daemon" pv 10724 approved "$HEAD" --body "Approved: covered by the new tests."
+check "unverified transition exits 8" 8 "$RC"
+check "head advanced during read-back" "$MOVED" "$(cat "$STUB_DIR/cur-sha")"
+contains "new head retains the review request" "$LABELS" "loom:review-requested "
+check "unfenced label retries were bypassed" "" "$(cat "$STUB_DIR/unfenced-writes" 2>/dev/null)"
 
 echo "== cross-host race: a rival changes-requested lands after our gate read (#10581) =="
 state "[]" loom:review-requested loom:reviewing
@@ -955,7 +1005,7 @@ check "the duplicate posted no comment" "" "$POSTED"
 # A delayed manual repair cannot bypass the guard by omitting the reviewed SHA.
 "$LOOM_DAEMON_BIN" forge verdict-labels 16709 --repo owner/repo --verdict approved > "$STUB_DIR/repair.out" 2>&1
 check "unqualified repair refused" 2 "$?"
-"$LOOM_DAEMON_BIN" forge verdict-labels 16709 --repo owner/repo --verdict approved --expected-head-sha "$HEAD" > "$STUB_DIR/repair.out" 2>&1
+"$LOOM_DAEMON_BIN" forge verdict-labels 16709 --repo owner/repo --verdict approved --expected-head-sha "$HEAD" --repair > "$STUB_DIR/repair.out" 2>&1
 check "repair at the old head refused" 1 "$?"
 check "repair preserves the new head's queue" "loom:review-requested loom:reviewing " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
 

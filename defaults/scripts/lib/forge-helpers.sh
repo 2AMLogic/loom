@@ -1645,7 +1645,7 @@ _forge_review_read_run() {
 # reviewer's abbreviated SHA. Subsequent calls pass the full SHA it returned.
 forge_reviewed_head() {
   local repo="$1" pr="$2" expected="$3" live rc=0
-  live="$(_forge_review_read_run gh api "repos/$repo/pulls/$pr" --jq '.head.sha' 2>/dev/null)" || rc=$?
+  live="$(_forge_review_read_run gh api "repos/$repo/pulls/$pr?verify=$RANDOM-$RANDOM-$$" --jq '.head.sha' 2>/dev/null)" || rc=$?
   if [[ "$rc" -eq 124 ]]; then
     echo "forge: the final head read (gh api repos/$repo/pulls/$pr --jq .head.sha) timed out after ${LOOM_FORGE_REVIEW_READ_TIMEOUT:-60}s (LOOM_FORGE_REVIEW_READ_TIMEOUT, #14169)." >&2
   fi
