@@ -744,7 +744,7 @@ label_repair() {
   echo "loom-daemon forge verdict-labels $PR --repo $REPO --verdict $1 --expected-head-sha $PINNED_HEAD --repair"
 }
 
-write_compat_labels_at_head() {
+write_labels_at_head() {
   # The permission ladder can retry with another credential. Check the head
   # inside each attempt so even that retry remains bound to the review.
   # shellcheck disable=SC2016 # The attempted command expands its own arguments.
@@ -754,6 +754,18 @@ write_compat_labels_at_head() {
     shift 3
     forge_reviewed_head "$repo" "$pr" "$pin" >/dev/null && _forge_review_read_run gh "$@"
   ' "$SCRIPT_DIR/lib/forge-helpers.sh" "$REPO" "$PR" "$PINNED_HEAD" "$@" >/dev/null
+}
+
+# A successful label API call can still be lost. Confirm the queue before
+# removing the unverified approval, including on a protected PR with only a hold.
+restore_review_queue() {
+  local endpoint="repos/$REPO/issues/$PR/labels" attempt names
+  for attempt in 1 2 3; do
+    write_labels_at_head api -X POST "$endpoint" -f 'labels[]=loom:review-requested' || true
+    names="$(_forge_review_read_run gh api "$endpoint?per_page=100&verify=$$-$RANDOM-$attempt" --jq '.[].name')" || continue
+    if grep -Fxq loom:review-requested <<<"$names"; then return 0; fi
+  done
+  return 1
 }
 
 # Older binaries still provide arbitration, but their label writer retries
@@ -775,13 +787,13 @@ apply_compat_labels() {
   if [[ -n "$MISSING_VERBS" ]]; then
     edit=(--add-label "$add")
     for l in "${remove[@]}"; do edit+=(--remove-label "$l"); done
-    write_compat_labels_at_head pr edit "$PR" --repo "$REPO" "${edit[@]}" || return 1
+    write_labels_at_head pr edit "$PR" --repo "$REPO" "${edit[@]}" || return 1
   else
     # Add the new verdict before removing queue labels. A DELETE for an absent
     # label returns 404, so the final read-back verifies every removal.
     local add_error
     local denial_status='(^HTTP |\(HTTP )(400|401|403|404|405|410|422|429)([):]|$)'
-    if ! add_error="$(write_compat_labels_at_head api -X POST "$endpoint" -f "labels[]=$add" 2>&1)"; then
+    if ! add_error="$(write_labels_at_head api -X POST "$endpoint" -f "labels[]=$add" 2>&1)"; then
       printf '%s\n' "$add_error" >&2
       if [[ "${add_error##*$'\n'}" =~ $denial_status ]]; then LABELS_UNCHANGED=true; fi
       return 1
@@ -790,7 +802,7 @@ apply_compat_labels() {
   fi
   for attempt in 1 2 3; do
     for l in "${pending[@]}"; do
-      write_compat_labels_at_head api -X DELETE "$endpoint/${l//:/%3A}" 2>/dev/null || true
+      write_labels_at_head api -X DELETE "$endpoint/${l//:/%3A}" 2>/dev/null || true
     done
     # A lost removal can leave the queue label beside the verdict (#15185).
     # Bypass the label cache and check the head again after reading back.
@@ -948,12 +960,9 @@ if [[ "$VERDICT" == "approved" && "$LABELS_UNCHANGED" != true ]]; then
     "0:LOOM-VERDICT-RECONCILE STABLE"*|"12:LOOM-VERDICT-RECONCILE DUPLICATE"*) listed_after_lag "$RC2_OUT" "post-label" ;;
     "11:LOOM-VERDICT-RECONCILE SUPERSEDED"*) superseded_approval "$RC2_OUT" ;;
     *) WITHDRAWN="loom:pr was withdrawn; the approval is NOT live"
-       forge_reviewed_head "$REPO" "$PR" "$PINNED_HEAD" >/dev/null || exit 8
-       # The transition may already have removed the review queue. Establish
-       # the retry destination before withdrawing the unconfirmed approval.
-       write_compat_labels_at_head api -X POST "repos/$REPO/issues/$PR/labels" -f 'labels[]=loom:review-requested' || {
-         echo "post-verdict.sh: restoring the review queue failed. Verify the queue after withdrawal." >&2
-       }
+       if ! restore_review_queue; then
+         echo "post-verdict.sh: could not verify the review queue after three attempts. Check the queue after withdrawal." >&2
+       fi
        forge_reviewed_head "$REPO" "$PR" "$PINNED_HEAD" >/dev/null || exit 8
        DEL_RC=0
        _forge_review_read_run gh api -X DELETE "repos/$REPO/issues/$PR/labels/loom%3Apr" >/dev/null 2>&1 || DEL_RC=$?

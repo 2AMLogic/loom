@@ -127,6 +127,11 @@ if [[ "${1:-}" == "api" ]]; then
       jq -R '{name: .}' < "$D/labels.txt" | jq -s . | if [[ "$jqf" == ".[].name" ]]; then jq -r "$jqf"; else cat; fi; exit 0 ;;
     "POST repos/owner/repo/issues/"*/labels)
       [[ -f "$D/labels-post-fail" || -f "$D/labels-write-fail" ]] && { echo "gh: Forbidden (HTTP 403)" >&2; exit 1; }
+      if [[ " ${adds[*]} " == *" loom:review-requested "* && -f "$D/lose-queue-add-once" ]]; then
+        mv "$D/lose-queue-add-once" "$D/queue-add-dropped"
+        echo '[]'
+        exit 0
+      fi
       if [[ " ${adds[*]} " == *" loom:pr "* && -f "$D/reject-on-approval-label" ]]; then
         rm "$D/reject-on-approval-label"
         jq --arg sha "$(cat "$D/cur-sha")" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
@@ -1208,10 +1213,12 @@ for writer in daemon unfenced-daemon; do
   check "$writer: first Judge approval and hold survive" "loom:pr loom:blocked loom:reviewing " "$LABELS"
 done
 state "$WAITING" loom:pr loom:blocked loom:reviewing
+touch "$STUB_DIR/lose-queue-add-once"
 echo "0 LOOM-VERDICT-RECONCILE STABLE" > "$STUB_DIR/reconcile-answer"
 echo "1 LOOM-VERDICT-RECONCILE UNREAD" > "$STUB_DIR/reconcile-answer.2"
 LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 approved "$HEAD" --body "Independent second review on the protected head."
 check "unconfirmed second approval exits 8" 8 "$RC"
+check "the first queue restoration was lost" yes "$(test -f "$STUB_DIR/queue-add-dropped" && echo yes)"
 check "withdrawal leaves a Judge queue beside the hold" "loom:blocked loom:review-requested " "$LABELS"
 # A second Judge checked out HEAD, then someone pushed MOVED. Try the stale
 # rejection and run each profile's documented label edit as the owning Judge.
