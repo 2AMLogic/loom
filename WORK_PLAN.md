@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-16T06:01:39Z (snapshot; compare against live labels)_
+_Generated: 2026-12-16T09:02:02Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -52,6 +52,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17273**: merge-pr: add audited --allow-missing-required <context> override for unreported/pending required checks *(held)*
 - **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage *(held)*
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
+- **#17457**: Verify epic #12304 with fleet discovery rollout measurements
 
 ## Ready
 
@@ -95,6 +96,7 @@ Issues currently being built (`loom:building`).
 - **#17411**: Claude step exits 0 with no outcome when /loom:<role> does not resolve; nothing reports that the role never ran
 - **#17429**: forge grant-widening cannot evaluate large text diffs when GitHub omits the patch
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
+- **#17457**: Verify epic #12304 with fleet discovery rollout measurements
 
 ## PRs Awaiting Review
 
@@ -243,6 +245,7 @@ Issues carrying `loom:curated`.
 - **#17429**: forge grant-widening cannot evaluate large text diffs when GitHub omits the patch *(curated)*
 - **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage *(curated)* *(held)*
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work} *(curated)*
+- **#17457**: Verify epic #12304 with fleet discovery rollout measurements *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -265,13 +268,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 4 |
 | Very important | 4 |
-| Important | 22 |
+| Important | 23 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 9 |
+| In Progress (`loom:building`) | 10 |
 | Held, no other bucket | 32 |
 | PRs awaiting review | 3 |
 | Approved PRs awaiting merge | 4 |
-| Curated | 126 |
+| Curated | 127 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 8 |
 <!-- guide:plan-body:end -->
