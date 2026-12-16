@@ -115,9 +115,8 @@
 # The direct `gh api` calls this script itself makes — the final head compare
 # (#10485) and the loom:pr-withdrawal DELETE (#10581) — run under the same
 # budget (#14169): on expiry they fall to their existing unreadable/failed
-# paths (the exit-5 approval refusal; the NOT-withdrawn announcement) after a
-# stderr line names the timed-out read. An approval that cannot confirm the
-# head is refused, never posted.
+# paths (the exit-5 verdict refusal; the NOT-withdrawn announcement) after a
+# stderr line names the timed-out read. Both verdicts require a readable head.
 #
 # EXACT-HEAD ALL-CI GATE (#10485)
 #
@@ -133,9 +132,9 @@
 # neutral and skipped count as green) refuses with exit 6; TIMEOUT (pending,
 # or empty with required contexts, e.g. approval-required workflows), ERROR,
 # HEAD-MOVED, a head other than <sha>, no sentinel (older/missing daemon) or a
-# failed head read all refuse with exit 5. Immediately before posting, the PR
-# head is re-read and must still be <sha>. Nothing is posted on a refusal, so
-# the caller's `&&`-chained `loom:pr` label edit cannot run either.
+# failed head read all refuse with exit 5. Immediately before either verdict
+# writes a comment or applies a deduped verdict, the live PR head must still
+# match <sha>. A mismatch or failed read exits 5 without writing the verdict.
 #
 # Usage:
 #   post-verdict.sh <pr-number> <approved|changes-requested> <sha> \
@@ -201,9 +200,9 @@
 #       including ANY gate state UNKNOWN — a read that TIMED OUT (#13927) or
 #       that failed, truncated or mismatched for any other reason (#15781):
 #       retry or park; --reviews-reconciled cannot clear an UNKNOWN
-#   5 - approval refused, CI not settled or unverifiable on <sha> (#10485):
-#       pending, head moved, reader error/absent. Post nothing approving,
-#       leave loom:review-requested, retry on a later pass.
+#   5 - either verdict refused because the live head moved or could not be read;
+#       also an approval with unsettled or unverifiable CI on <sha> (#10485).
+#       No verdict was posted and no verdict labels were applied.
 #   6 - approval refused, a check on <sha> is red (#10485), required or not.
 #   4 - refused: the PR's repo is not one this installation may write to
 #       (loom_write_repo, lib/forge-helpers.sh, #9548); nothing was posted
@@ -217,7 +216,7 @@
 #  10 - approval refused, the caller does not hold a live Judge lease on the PR
 #       (loom-daemon lease pr check, #13055): its reclaim was refused, it was
 #       displaced, or the state is unreadable. Stand down: do NOT retry, release
-#       the lease; nothing was posted. changes-requested is never gated.
+#       the lease; nothing was posted. This lease check applies only to approvals.
 #
 #   A resolved loom-daemon without the #10581 verdict verbs (a capability
 #   probe, not a version guess) takes the legacy path for either verdict: the
@@ -689,27 +688,43 @@ if [[ -n "$MISSING_VERBS" ]]; then
 else
   "${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-lock acquire "$PR" --repo "$REPO" || { echo "post-verdict.sh: could not take the per-PR verdict lock: another verdict transaction on PR #$PR holds it on this host (or the lock directory is unwritable); nothing was posted (#10581). Retry on a later pass." >&2; exit 9; }
   trap '"${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-lock release "$PR" --repo "$REPO"' EXIT
+
+  # Decide whether to post, dedupe or refuse before the final head read.
+  VG_RC=0; VG_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-gate "$PR" --repo "$REPO" --verdict "$VERDICT" --sha "$SHA" --overrules-prior "$OVERRULE" ${REVIEW_STARTED:+--review-started "$REVIEW_STARTED"} ${ISSUE_HASHES[@]+"${ISSUE_HASHES[@]/#/--issue-body-sha=}"} ${ACKED[@]+"${ACKED[@]/#/--acknowledged-comment=}"} 2>&1)" || VG_RC=$?
+  case "$VG_RC:$VG_OUT" in
+    "0:LOOM-VERDICT-GATE PROCEED"*) ;;
+    "10:LOOM-VERDICT-GATE DEDUPE"*) NONCE="" ;;
+    "3:LOOM-VERDICT-GATE REFUSE"*) echo "post-verdict.sh: REFUSING to post the $VERDICT verdict on PR #$PR — nothing was posted: $VG_OUT" >&2; exit 7 ;;
+    *) [[ "$VERDICT" == "approved" ]] && { echo "post-verdict.sh: REFUSING to post an approval on PR #$PR: '${LOOM_DAEMON_BIN:-loom-daemon} forge verdict-gate' gave no answer (missing or older daemon?): ${VG_OUT:0:500}. An unrun gate is never a pass; roll loom-daemon / run ./.loom/scripts/resync-installed.sh." >&2; exit 7; }
+       echo "post-verdict.sh: WARNING — verdict gate unavailable (${VG_OUT:0:200}); posting the changes-requested verdict anyway" >&2 ;;
+  esac
 fi
-# Final compare (#10485): the head must still be the reviewed one right before
-# the write; an unreadable head is a refusal, never a pass.
-if [[ "$VERDICT" == "approved" ]]; then
-  HEAD_RC=0
-  FINAL_HEAD="$(_bounded_gh_run gh api "repos/$REPO/pulls/$PR" --jq '.head.sha' 2>/dev/null)" || HEAD_RC=$?
+# Re-read after the verdict gate: a push during review invalidates approvals,
+# rejections and deduped label writes alike, including on the legacy path.
+FINAL_HEAD="$(_bounded_gh_run gh api "repos/$REPO/pulls/$PR" --jq '.head.sha' 2>/dev/null)" || {
+  HEAD_RC=$?
   if [[ "$HEAD_RC" -eq 124 ]]; then
-    echo "post-verdict.sh: the final head read (gh api repos/$REPO/pulls/$PR --jq .head.sha) timed out after ${LOOM_FORGE_REVIEW_READ_TIMEOUT:-60}s (LOOM_FORGE_REVIEW_READ_TIMEOUT, #14169) — treating the head as unreadable." >&2
-    FINAL_HEAD=""
-  elif [[ "$HEAD_RC" -ne 0 ]]; then
-    FINAL_HEAD=""
+    echo "post-verdict.sh: the final head read (gh api repos/$REPO/pulls/$PR --jq .head.sha) timed out after ${LOOM_FORGE_REVIEW_READ_TIMEOUT:-60}s (LOOM_FORGE_REVIEW_READ_TIMEOUT, #14169)." >&2
   fi
-  if [[ -z "$FINAL_HEAD" || "$FINAL_HEAD" != "$SHA"* ]]; then
-    echo "post-verdict.sh: REFUSING to post an approval — PR head is ${FINAL_HEAD:-unreadable}, not the reviewed $SHA (moved or unreadable between the CI read and the post, #10485). Nothing was posted; re-review the new head." >&2
-    exit 5
-  fi
+  FINAL_HEAD=""
+}
+if [[ ! "$FINAL_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "post-verdict.sh: could not read the live PR head before the $VERDICT verdict. Nothing was posted." >&2
+  exit 5
+fi
+if [[ "$FINAL_HEAD" != "$SHA"* ]]; then
+  echo "post-verdict.sh: PR head moved to $FINAL_HEAD after review of $SHA. Nothing was posted." >&2
+  exit 5
 fi
 # #9774: through the shared transport (never a bare `gh pr comment`), so the
 # verdict posts via the daemon chokepoint when a binary resolves — dashboard
 # footer included — and via the gh ladder when it does not.
 source "$SCRIPT_DIR/lib/forge-helpers.sh"
+if [[ -n "$NONCE" ]]; then
+  forge_gh_comment_rl_safe "$REPO" "$PR" "$FULL_BODY" 1 || exit 1
+else
+  echo "post-verdict.sh: not posting a duplicate verdict on PR #$PR (applying its labels only): $VG_OUT" >&2
+fi
 # The legacy path (no verdict verbs, see the probe above): post, then one label
 # write. An approval's is exactly main's Judge-prompt write (+loom:pr, minus the
 # queue/claim labels). It never removes loom:changes-requested: without the gate
@@ -729,7 +744,6 @@ if [[ -n "$MISSING_VERBS" ]]; then
   LEGACY_LABELS=()
   for l in "${LEGACY_ADD[@]}"; do LEGACY_LABELS+=(--add-label "$l"); done
   for l in "${LEGACY_REMOVE[@]}"; do LEGACY_LABELS+=(--remove-label "$l"); done
-  forge_gh_comment_rl_safe "$REPO" "$PR" "$FULL_BODY" 1 || exit 1
   if forge_gh_perm_safe pr edit "$PR" --repo "$REPO" "${LEGACY_LABELS[@]}" >/dev/null; then
     # #15185: the edit's exit 0 is not evidence the transition held — a
     # removal lost inside gh's own sequencing leaves the verdict label beside
@@ -765,20 +779,6 @@ if [[ -n "$MISSING_VERBS" ]]; then
   echo "post-verdict.sh: the $VERDICT verdict on PR #$PR is posted, but its label transition did not complete. Repair: gh pr edit $PR --repo $REPO ${LEGACY_LABELS[*]}" >&2
   exit 8
 fi
-# Verdict gate + label transition (#10581): the logic is the daemon's
-# (loom_daemon::verdict_gate); only a positive sentinel lets an approval post.
-# The verdict verbs (verdict-gate/-labels/-lock/-reconcile, #10581) first ship in
-# the build that merges #10684; no version floor is declared for them, because the
-# capability probe above checks them on the resolved binary. Roll loom-daemon
-# before (or with) these scripts: until then, verdicts take the legacy path.
-VG_RC=0; VG_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-gate "$PR" --repo "$REPO" --verdict "$VERDICT" --sha "$SHA" --overrules-prior "$OVERRULE" ${REVIEW_STARTED:+--review-started "$REVIEW_STARTED"} ${ISSUE_HASHES[@]+"${ISSUE_HASHES[@]/#/--issue-body-sha=}"} ${ACKED[@]+"${ACKED[@]/#/--acknowledged-comment=}"} 2>&1)" || VG_RC=$?  # set -e is on (forge-helpers.sh)
-case "$VG_RC:$VG_OUT" in
-  "0:LOOM-VERDICT-GATE PROCEED"*) forge_gh_comment_rl_safe "$REPO" "$PR" "$FULL_BODY" 1 || exit 1 ;;
-  "10:LOOM-VERDICT-GATE DEDUPE"*) NONCE=""; echo "post-verdict.sh: not posting a duplicate verdict on PR #$PR (applying its labels only): $VG_OUT" >&2 ;;
-  "3:LOOM-VERDICT-GATE REFUSE"*) echo "post-verdict.sh: REFUSING to post the $VERDICT verdict on PR #$PR — nothing was posted: $VG_OUT" >&2; exit 7 ;;
-  *) [[ "$VERDICT" == "approved" ]] && { echo "post-verdict.sh: REFUSING to post an approval on PR #$PR: '${LOOM_DAEMON_BIN:-loom-daemon} forge verdict-gate' gave no answer (missing or older daemon?): ${VG_OUT:0:500}. An unrun gate is never a pass; roll loom-daemon / run ./.loom/scripts/resync-installed.sh." >&2; exit 7; }
-     echo "post-verdict.sh: WARNING — verdict gate unavailable (${VG_OUT:0:200}); posting the changes-requested verdict anyway" >&2; forge_gh_comment_rl_safe "$REPO" "$PR" "$FULL_BODY" 1 || exit 1 ;;
-esac
 # Cross-host arbitration (#10581), BEFORE any label moves: the lock above orders
 # callers on THIS host only, so two hosts can both pass the gate read before either
 # writes. Re-read the forge now that the writes are visible: changes-requested

@@ -231,9 +231,11 @@ echo "Minimal Judge contract: protected-merge independent second review (#16709)
 minimal_judge="$(<"$MINIMAL/judge.md")"
 for f in "$CMDS/judge.md" "$SKILLS/loom-judge/SKILL.md"; do
     expect "${f#"$REPO_ROOT/"} gates loom:pr second review through forge verdict-proof --protected-second-review" "$(args "$f")" 'loom-daemon forge verdict-proof <n> --protected-second-review'
+    before "${f#"$REPO_ROOT/"} checks the proof head before early CI verdicts" "$(<"$f")" "match \`REVIEW_HEAD_SHA\` to the proof's \`head=<sha>\`" '2b. **CI pre-check'
     before "${f#"$REPO_ROOT/"} checks the proof head before the docs-only path" "$(<"$f")" "match \`REVIEW_HEAD_SHA\` to the proof's \`head=<sha>\`" '4b. **Check docs-only fast-path eligibility**'
 done
 expect "minimal judge checks the protected review worktree head" "$minimal_judge" "match worktree \`HEAD\` to the proof's \`head=<sha>\`"
+before "minimal Judge rechecks the live head before either verdict" "$minimal_judge" 're-read `loom-daemon forge pr view <PR> --json headRefOid` against the pinned `HEAD_SHA`' './.loom/scripts/post-verdict.sh <PR>'
 expect "judge-claim.md documents forge verdict-proof --protected-second-review" "$(<"$CMDS/judge-claim.md")" 'loom-daemon forge verdict-proof <n> --protected-second-review'
 expect "minimal judge: gates loom:pr second review through forge verdict-proof --protected-second-review" "$minimal_judge" 'loom-daemon forge verdict-proof <PR> --protected-second-review'
 expect "minimal judge: keeps full Review Bar architectural trajectory mandate" "$minimal_judge" "Judge **runtime reality and architectural trajectory**, not checklist ceremony"

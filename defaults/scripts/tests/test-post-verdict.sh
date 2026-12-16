@@ -77,7 +77,12 @@ if [[ "$1" == "api" ]]; then
     if [[ -f "$LOOM_TEST_STUB_DIR/final-head-hang" ]]; then
       sleep "$(cat "$LOOM_TEST_STUB_DIR/final-head-hang" 2>/dev/null || echo 15)"
     fi
-    if [[ -f "$LOOM_TEST_STUB_DIR/final-head" ]]; then cat "$LOOM_TEST_STUB_DIR/final-head"; else cat "$LOOM_TEST_STUB_DIR/cur-sha"; fi
+    if [[ -f "$LOOM_TEST_STUB_DIR/final-head" ]]; then
+      cat "$LOOM_TEST_STUB_DIR/final-head"
+    else
+      # The API returns a full SHA even when the reviewer passed an abbreviation.
+      printf '%-40s\n' "$(cat "$LOOM_TEST_STUB_DIR/cur-sha")" | tr ' ' 0
+    fi
     exit 0
   fi
   if [[ "$2" == "graphql" ]]; then
@@ -252,6 +257,8 @@ if [[ "${1:-}" == --version ]]; then echo "loom-daemon 0.19.870 (mock)"; exit 0;
 if [[ "${1:-} ${2:-}" == "forge trusted-comments" ]]; then cat; exit 0; fi
 if [[ "${1:-} ${2:-}" == "forge verdict-gate" ]]; then
   printf '%s\n' "$*" >> "$D/daemon-calls.log"
+  # A push while the verdict gate is reading the PR.
+  if [[ -n "${PUSH_DURING_GATE:-}" ]]; then echo "$PUSH_DURING_GATE" > "$D/cur-sha"; fi
   [[ -f "$D/gate-answer" ]] || { echo "LOOM-VERDICT-GATE PROCEED ok"; exit 0; }
   read -r rc line < "$D/gate-answer"; echo "$line"; exit "$rc"
 fi
@@ -661,15 +668,34 @@ reset_state
 echo "fedcba9876543210fedcba9876543210fedcba98" > "$STUB_DIR/final-head"
 run_pv 309 approved "$CI_SHA_FULL" --body "ok"
 assert_eq "5" "$EXIT_CODE" "head moved between CI read and post -> exit 5"
-assert_contains "$OUTPUT" "moved or unreadable" "final compare: reason shown"
+assert_contains "$OUTPUT" "PR head moved" "final compare: reason shown"
 no_comment "final compare"
+
+# A push after checkout, even during the last gate, invalidates either verdict.
+for verdict in approved changes-requested; do
+  reset_state
+  PUSH_DURING_GATE=fedcba9876543210fedcba9876543210fedcba98 run_pv 309 "$verdict" "$CI_SHA_FULL" --body "Reviewed the previous head."
+  assert_eq "5" "$EXIT_CODE" "$verdict: push during verdict gate refuses the old head"
+  no_comment "$verdict on moved head"
+  assert_not_contains "$(cat "$STUB_DIR/daemon-calls.log")" "forge verdict-labels" "$verdict: no verdict label write"
+done
 
 # head unreadable at the final compare fails closed
 reset_state
 touch "$STUB_DIR/final-head-fail"
-run_pv 310 approved "$CI_SHA_FULL" --body "ok"
-assert_eq "5" "$EXIT_CODE" "final head read failure -> exit 5"
-no_comment "final head read failure"
+for verdict in approved changes-requested; do
+  run_pv 310 "$verdict" "$CI_SHA_FULL" --body "Reviewed the previous head."
+  assert_eq "5" "$EXIT_CODE" "$verdict: final head read failure -> exit 5"
+  no_comment "$verdict: final head read failure"
+done
+
+# A broken head read can start with the reviewed SHA. It must parse as a SHA.
+reset_state
+echo "${CI_SHA_FULL}invalid" > "$STUB_DIR/final-head"
+run_pv 310 changes-requested "$CI_SHA_FULL" --body "Reviewed the previous head."
+assert_eq "5" "$EXIT_CODE" "malformed head on final read -> exit 5"
+assert_contains "$OUTPUT" "could not read the live PR head" "malformed head is unreadable"
+no_comment "malformed head"
 
 # a HUNG final head read is bounded (#14169): the unbounded read wedged this
 # script for 11 minutes; the read now times out into the same exit-5 refusal.
@@ -800,6 +826,11 @@ run_pv 302 changes-requested abc1234 --body "dup"
 assert_eq "0" "$EXIT_CODE" "gate DEDUPE -> exit 0"
 no_comment "dedupe"
 assert_contains "$(cat "$STUB_DIR/daemon-calls.log")" "forge verdict-labels 302" "dedupe: labels still applied"
+
+# Even with no comment to post, a duplicate must not reapply old verdict labels.
+PUSH_DURING_GATE=fedcba9876543210fedcba9876543210fedcba98 run_pv 307 changes-requested abc1234 --body "duplicate"
+assert_eq "5" "$EXIT_CODE" "dedupe after a push refuses the label transition"
+assert_not_contains "$(cat "$STUB_DIR/daemon-calls.log")" "forge verdict-labels 307" "no deduped labels on moved head"
 
 # A gate answer without the sentinel (old daemon, crash) never passes an approval...
 reset_state

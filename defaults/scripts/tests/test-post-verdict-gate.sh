@@ -402,13 +402,15 @@ check "loom:pr added; loom:changes-requested and loom:ci-failure left alone" "lo
 contains "a rival rejection's label survives, so merge-pr.sh's #8112 guard sees the contradiction" "$LABELS" "loom:changes-requested"
 check "no lock taken" "" "$(ls "$STUB_DIR/locks" 2>/dev/null)"
 
-echo "== the legacy approval still refuses a moved head (exit 5) =="
+echo "== the legacy path refuses either verdict on a moved head =="
 state "[]" loom:review-requested
 printf %s "$HEAD" > "$STUB_DIR/cur-sha"
-OUT="$(LOOM_DAEMON_BIN="$STUB_DIR/old-daemon" "$POST_VERDICT" 10723 approved "$MOVED" --body "Approved: covered by the new tests." 2>&1)"; RC=$?
-check "exit 5" 5 "$RC"
-check "nothing posted" "" "$(cat "$STUB_DIR/posted.log" 2>/dev/null)"
-check "labels untouched" "loom:review-requested " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+for verdict in approved changes-requested; do
+  OUT="$(LOOM_DAEMON_BIN="$STUB_DIR/old-daemon" "$POST_VERDICT" 10723 "$verdict" "$MOVED" --body "Reviewed the previous head." 2>&1)"; RC=$?
+  check "$verdict: exit 5" 5 "$RC"
+  check "$verdict: nothing posted" "" "$(cat "$STUB_DIR/posted.log" 2>/dev/null)"
+  check "$verdict: labels untouched" "loom:review-requested " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+done
 
 echo "== a daemon without the verdict verbs still posts changes-requested (legacy path) =="
 state "[]" loom:pr loom:reviewing loom:review-requested loom:ci-failure
@@ -910,6 +912,26 @@ ATTENDED="$(jq --arg sha "$HEAD" '. + [{
   created_at: (now - 60 | todateiso8601),
   body: "<!-- loom:verdict-runtime runtime=codex session=attended-session -->\n<!-- loom:verdict-sha sha=\($sha) verdict=approved -->"
 }]' <<<"$WAITING")"
+# A second Judge checked out HEAD, then someone pushed MOVED. Try the stale
+# rejection and run each profile's documented label edit as the owning Judge.
+for profile in judge.md minimal/judge.md; do
+  state "$WAITING" loom:pr loom:blocked loom:reviewing
+  printf %s "$MOVED" > "$STUB_DIR/cur-sha"
+  "$POST_VERDICT" 16709 changes-requested "$HEAD" --body "Found a defect on the old head." > "$STUB_DIR/verdict.out" 2>&1
+  check "$profile: stale rejection refused" 5 "$?"
+  check "$profile: previous verdict and hold intact" "$WAITING" "$(cat "$STUB_DIR/comments.json")"
+  check "$profile: no verdict labels applied" "loom:pr loom:blocked loom:reviewing " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+
+  # Extract the edit arguments from the mismatch branch without evaluating prose.
+  branch=$(grep -F 'On any head mismatch' "$SCRIPTS_DIR/../roles/$profile")
+  contains "$profile: release after the owned edit" "$branch" 'while owned, then release'
+  contains "$profile: moved head outcome" "$branch" '`refused` / `head_moved`'
+  edit=$(sed -nE 's/.*`gh pr edit <PR> ([^`]+)`.*/\1/p' <<<"$branch")
+  read -r -a edit_args <<< "$edit"
+  gh pr edit 16709 "${edit_args[@]}"
+  check "$profile: only the claim label was removed" "loom:pr loom:blocked " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+done
+
 for scenario in no-rival attended-approval concurrent-approval; do
   fixture="$WAITING"; approval_id=5
   if [[ "$scenario" == attended-approval ]]; then
