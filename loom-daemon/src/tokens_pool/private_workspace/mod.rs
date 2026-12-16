@@ -43,7 +43,7 @@ pub use lifecycle::{
     registrations, roll, run_job, session_recover, start, status, stop, Converged,
     ImageUnavailable, Rolled,
 };
-pub(crate) use lifecycle::{converge_batch_on_profile, ConfiguredSeatMissing};
+pub(crate) use lifecycle::{converge_batch_on_profile, ConfiguredSeatMissing, SeatRefused};
 /// The read-authority proof contract for host mirror admission (#14716):
 /// the stable grant a store pins, the verified credential a proof carries,
 /// and the separate attach/publication decisions over them.
