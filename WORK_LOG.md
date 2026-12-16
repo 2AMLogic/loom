@@ -19,6 +19,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-16
 
+- **PR #17003**: fix(guard): ignore pushd/popd words on quoted continuation lines
+- **PR #16995**: fix: track non-literal pushd/popd spellings in the guard cwd tracker
+- **Issue #16964** (closed): guard-destructive-generic.sh: a pushd / popd word on a quoted continuation line runs the write-confinement cwd tracker (worktree confinement)
+- **Issue #16962** (closed): [title redacted]
 - **PR #17449**: feat(step-dispatch): operator one-cycle Doctor grant on rework-capped PRs (#17447)
 - **PR #17453**: fix(workspace_resync): log a workspace skipped for an active backoff at DEBUG
 - **Issue #17447** (closed): Operator grant for one more cycle on a rework-capped PR (thrash bound / Doctor-cycle cap)
