@@ -361,7 +361,7 @@ pub(crate) fn verdict_reconcile(
 }
 
 /// The REST pull object on the configured forge. `None` when unreadable.
-fn read_pull(repo: &str, pr: u64, root: &Path) -> Option<Value> {
+pub(crate) fn read_pull(repo: &str, pr: u64, root: &Path) -> Option<Value> {
     let path = format!("repos/{repo}/pulls/{pr}");
     if crate::gitea_read::on_gitea(root) {
         let (status, doc) = crate::gitea_read::read(root, &path).ok()?;
@@ -447,7 +447,7 @@ fn in_merge_queue(repo: &str, pr: u64, root: &Path) -> bool {
 
 /// Resolve the dispatcher's issue links against live issue state. A PR can
 /// name a closed issue or another PR, neither of which supplies issue holds.
-fn protected_review_linked_labels(
+pub(crate) fn live_linked_labels(
     repo: &str,
     pr: u64,
     pull: Option<&Value>,
@@ -597,7 +597,7 @@ pub(crate) fn verdict_proof(
                 for_runtime,
                 thrash_heads,
             },
-            || protected_review_linked_labels(repo, pr, pull.as_ref(), &root),
+            || live_linked_labels(repo, pr, pull.as_ref(), &root),
             || in_merge_queue(repo, pr, &root),
         )
     } else {
@@ -772,6 +772,7 @@ struct GhHandback<'a> {
     /// what the Doctor route journals once the outcome says the PR is on
     /// review at it.
     confirmed_head: Option<String>,
+    cycle_grant_id: Option<u64>,
 }
 
 pub(crate) mod held_review;
@@ -802,6 +803,13 @@ impl GhHandback<'_> {
 }
 
 impl crate::doctor_handback::Forge for GhHandback<'_> {
+    fn record_grant_head(&mut self, head: &str) -> Result<(), String> {
+        if let Some(grant) = self.cycle_grant_id {
+            self.record_cycle_handback(grant, head)?;
+        }
+        Ok(())
+    }
+
     fn held_approval(&mut self, expected_head: &str) -> Option<crate::doctor_handback::Outcome> {
         held_review::doctor(self, expected_head)
     }
@@ -1033,6 +1041,7 @@ pub(crate) fn doctor_handback(
     deadline_secs: Option<u64>,
     recover_held: bool,
     watch_pid: Option<u32>,
+    cycle_grant_id: Option<u64>,
 ) -> Result<()> {
     use crate::doctor_handback as hb;
     if expected_head.trim().is_empty() {
@@ -1064,6 +1073,7 @@ pub(crate) fn doctor_handback(
             publish_held_lock(&lock);
             let mut forge = GhHandback::new(repo, pr, &root);
             forge.watch_pid = watch_pid;
+            forge.cycle_grant_id = cycle_grant_id;
             let outcome = if recover_held {
                 held_review::recover_cli(&mut forge, expected_head)
             } else {

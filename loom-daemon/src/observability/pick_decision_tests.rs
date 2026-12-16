@@ -749,6 +749,7 @@ fn item_draw_record_carries_terms_age_source_and_exclusion_counts() {
             operator_hold_issue: None,
             inputs: None,
             second_review: None,
+            cycle_grant: None,
         },
         step: Step::Judge,
         terms: weight_terms(

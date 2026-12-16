@@ -2030,7 +2030,7 @@ mod unanchored_verdict;
 /// hardened by #14516) — a trusted human's `loom:changes-requested` label at
 /// an unmoved head pins the verdict to that head — a sibling file, so the
 /// I/O stays out of [`decide_verdict`].
-mod verdict_send_back;
+pub(crate) mod verdict_send_back;
 
 pub mod merge_sequence;
 /// The #8922 base-conflict pass for `loom:review-requested` PRs — a sibling

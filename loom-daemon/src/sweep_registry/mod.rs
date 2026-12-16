@@ -916,6 +916,7 @@ pub struct SweepRegistry {
     step_hold_auth: HashMap<SweepId, String>,
     /// Claim-time release evidence until the hold's outcome is settled.
     step_hold_observations: HashMap<SweepId, crate::step_dispatch::reeval_ladder::HoldObservation>,
+    pending_doctor_grants: HashMap<SweepId, crate::step_dispatch::doctor_grant::Reservation>,
     /// #16802: each live step's Builder escalation, keyed by sweep id, from
     /// its launch: the step's `loom.sweep` close says it was escalated. In
     /// memory only; pruned to the registry's entries on every insert.
@@ -1146,6 +1147,7 @@ impl SweepRegistry {
             step_points: HashMap::new(),
             step_hold_auth: HashMap::new(),
             step_hold_observations: HashMap::new(),
+            pending_doctor_grants: HashMap::new(),
             step_escalations: HashMap::new(),
             builder_pr_recoveries: HashMap::new(),
         };

@@ -844,6 +844,14 @@ impl SweepRegistry {
             step_exit_evidence(end, line.as_ref(), rejection, || {
                 sandbox_unavailable_in(&log_path, sweep_id)
             });
+        let mut reservation = self.pending_doctor_grants.remove(sweep_id);
+        let grant_refusal = super::settle_grant_preflight(
+            &mut reservation,
+            &log_path,
+            &format!("sweep_id={sweep_id}"),
+            matches!(end, StepEnd::Exited(_)),
+            launch_rejection.is_some(),
+        );
         let line = if sandbox_unavailable {
             Some(StepOutcomeLine {
                 role: role.role_name().to_string(),
@@ -985,11 +993,15 @@ impl SweepRegistry {
             release_gate,
         );
         if !self.config.skip_label_flip {
-            let reason = seat_busy.or(never_started).unwrap_or(match end {
-                StepEnd::TimedOut => crate::pr_lease_reap::REASON_TIMEOUT,
-                StepEnd::Cancelled => "cancelled",
-                StepEnd::Exited(_) => "exited",
-            });
+            let reason = grant_refusal
+                .map(|_| crate::pr_lease_reap::REASON_LAUNCH_REJECTED)
+                .or(seat_busy)
+                .or(never_started)
+                .unwrap_or(match end {
+                    StepEnd::TimedOut => crate::pr_lease_reap::REASON_TIMEOUT,
+                    StepEnd::Cancelled => "cancelled",
+                    StepEnd::Exited(_) => "exited",
+                });
             if role == StepRole::Builder {
                 self.yield_finished_builder_lease(item, sweep_id, reason);
             }

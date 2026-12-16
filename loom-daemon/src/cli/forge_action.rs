@@ -1106,6 +1106,13 @@ pub(crate) enum ForgeAction {
         /// fails with a named reason — inside it (#14165).
         #[arg(long)]
         deadline_secs: Option<u64>,
+        /// Grant comment ID supplied to this Doctor dispatch.
+        #[arg(
+            long,
+            env = "LOOM_DOCTOR_CYCLE_GRANT_ID",
+            conflicts_with = "recover_held"
+        )]
+        cycle_grant_id: Option<u64>,
         /// Recover a recorded held Doctor handback without claiming a new one.
         #[arg(long)]
         recover_held: bool,
@@ -1523,6 +1530,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             repo,
             deadline_secs,
             recover_held,
+            cycle_grant_id,
             watch_pid,
         } => {
             return super::forge_verdict_cmd::doctor_handback(
@@ -1532,6 +1540,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
                 deadline_secs,
                 recover_held,
                 watch_pid,
+                cycle_grant_id,
             );
         }
         ForgeAction::VerdictStaleNotice {
@@ -1960,6 +1969,7 @@ mod write_target_tests {
             repo: Some("unmanaged/repo".into()),
             deadline_secs: None,
             recover_held: false,
+            cycle_grant_id: None,
             watch_pid: None,
         };
         assert_eq!(write_target(&explicit), Some(Some("unmanaged/repo".into())));
@@ -1969,6 +1979,7 @@ mod write_target_tests {
             repo: None,
             deadline_secs: None,
             recover_held: false,
+            cycle_grant_id: None,
             watch_pid: None,
         };
         assert_eq!(write_target(&implicit), Some(None));

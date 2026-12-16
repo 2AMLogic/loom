@@ -37,6 +37,7 @@ fn input(issue: Option<u32>, pr: Option<u32>, verdict: Verdict) -> DrawInput {
             operator_hold_issue: None,
             inputs: None,
             second_review: None,
+            cycle_grant: None,
         },
         labels: Vec::new(),
         host_constraint: crate::host_affinity::HostConstraint::default(),
