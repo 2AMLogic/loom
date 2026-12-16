@@ -2772,6 +2772,57 @@ assert_deny "write-confinement (#12082 control): popd restores the pre-pushd cwd
 assert_deny "write-confinement (#12082 control): main-checkout target still denies" \
     "echo hi > $WT_REPO/zz.txt" "$WT_REPO"
 
+# --- #16962: verify the resolved target for every spelling in the issue.
+_main16962=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+for _push16962 in '"pushd"' 'p""ushd' "pu''shd" '\pushd' 'builtin pushd' 'command pushd'; do
+    assert_deny_reason_matches "$_push16962 enters the fixture main checkout" \
+        "$_push16962 \"$WT_REPO_LINKED\" >/dev/null && echo hi > evil.sh" \
+        "write to '$_main16962/evil\\.sh' resolves to the main repository checkout" "$WT_LINKED_DIR"
+done
+: > "$TEST_REPO/source-16962.txt"
+for _pop16962 in '"popd"' '\popd' 'builtin popd'; do
+    assert_deny_reason_matches "$_pop16962 restores the fixture main checkout" \
+        "pushd /tmp >/dev/null; $_pop16962 >/dev/null; cp \"$TEST_REPO/source-16962.txt\" rel.txt" \
+        "write to '$_main16962/rel\\.txt' resolves to the main repository checkout" "$WT_REPO_LINKED"
+done
+
+_artifacts16962="write to '$_main16962/artifacts' resolves to the main repository checkout"
+assert_deny_reason_matches "rejected two-directory push keeps its incoming directory" \
+    'builtin pushd defaults hooks || mkdir -p artifacts' "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny_reason_matches "a quoted positional parameter supplies an extra field even when empty" \
+    'command pushd defaults "$1" || mkdir -p artifacts' "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny_reason_matches "a literal after an optional expansion still rejects the push" \
+    'command pushd defaults $extra hooks || mkdir -p artifacts' "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny_reason_matches "an optional extra argument leaves the push uncertain" \
+    'command pushd src "$@"; mkdir -p artifacts' 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "rejected two-directory push keeps its saved stack" \
+    'pushd /tmp && command pushd / /tmp; popd && mkdir -p artifacts' "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny_reason_matches "pushd +0 keeps the current subdirectory" \
+    'pushd defaults && command pushd "+0" && mkdir -p artifacts' \
+    "write to '$_main16962/defaults/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "pushd +0 preserves the next pop" \
+    'pushd /tmp && builtin pushd +0 && popd && mkdir -p artifacts' "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny_reason_matches "quoted -n changes only the saved stack" \
+    "pushd defaults && command pushd '-n' . && mkdir -p artifacts" \
+    "write to '$_main16962/defaults/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+mkdir -p "$WT_REPO_LINKED/+0"
+assert_deny_reason_matches "a stack index after -- is a directory name" \
+    'command pushd -- +0 && mkdir -p artifacts' \
+    "write to '$_main16962/\\+0/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny_reason_matches "a nonzero rotation has an uncertain destination" \
+    'pushd src && command pushd +1 && mkdir -p artifacts' 'repo#600' "$WT_LINKED_DIR"
+
+for _wrapper16962 in builtin command; do
+    assert_allow "$_wrapper16962 with an interposed redirect pops back to the fixture worktree" \
+        "pushd src && $_wrapper16962 >/dev/null popd && mkdir -p artifacts" "$WT_LINKED_DIR"
+    assert_deny_reason_matches "$_wrapper16962 with an interposed redirect pops to the saved checkout" \
+        "pushd /tmp && $_wrapper16962 >/dev/null popd && mkdir -p artifacts" "$_artifacts16962" "$WT_REPO_LINKED"
+done
+assert_allow "wrapped popd consumes a named descriptor with its redirect" \
+    'pushd src && builtin popd {logfd}>/dev/null -n && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny_reason_matches "wrapped popd validates interposed descriptor operands" \
+    'pushd src && builtin 2>&/dev/null popd; mkdir -p artifacts' 'repo#600' "$WT_LINKED_DIR"
+
 # --- #16942: a pushd / popd BEHIND a leading redirection is the same directory
 # change as the bare word. The write-target scan read that word off the first
 # whitespace token of the segment, so in `> /dev/null pushd MAIN` the operator
@@ -6091,6 +6142,97 @@ REPORT=$WT_LINKED_DIR/src/report.txt
 BODY
 )\"
 echo sample > \"\$REPORT\"" "$WT_LINKED_DIR"
+
+# #16962 review follow-ups: a failure before the directory changes leaves
+# the incoming directory for the || branch.
+assert_allow "write-confinement (#16962): wrapped pushd to main || write fallback writes in the incoming worktree" \
+    "command pushd \"$WT_REPO_LINKED\" >/dev/null || echo hi > fallback" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): wrapped popd with failing redirect || write fallback writes in the pushed dir" \
+    "pushd src >/dev/null; command popd <missing || echo hi > fallback" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16962): pushd main && write f still writes in main" \
+    "command pushd \"$WT_REPO_LINKED\" >/dev/null && echo hi > f" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16962): a write after a fallback must also be safe after a successful push" \
+    "command pushd \"$WT_REPO_LINKED\" >/dev/null || true; echo hi > f" \
+    "write to '$_main16962/f' resolves to the main repository checkout" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): literal scalar operand of pushd keeps the tracked directory" \
+    'dir=src; pushd "$dir" >/dev/null && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16962): unproven scalar operand of pushd denies relative write" \
+    'pushd "$dir" >/dev/null && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16962): pushd src; pushd (swap) writes in the worktree root" \
+    "pushd src >/dev/null; pushd >/dev/null; echo hi > a.txt" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#16962): pushd main; pushd (swap); popd lands in main" \
+    "pushd \"$WT_REPO_LINKED\" >/dev/null; pushd >/dev/null; popd >/dev/null; echo hi > a.txt" "$WT_LINKED_DIR"
+
+# The status of the pipeline determines which directory enters the handler.
+assert_allow "a negated push enters its successful directory on OR" \
+    "! pushd \"$WT_LINKED_DIR/src\" || mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_allow "a negated push keeps its incoming directory on AND" \
+    "! command pushd \"$WT_REPO_LINKED/missing\" && mkdir -p artifacts" "$WT_LINKED_DIR"
+assert_allow "two negations restore the original status" \
+    "! ! pushd \"$WT_REPO_LINKED/missing\" || mkdir -p artifacts" "$WT_LINKED_DIR"
+assert_allow "a negated pop enters its restored directory on OR" \
+    "pushd \"$WT_REPO_LINKED\"; ! builtin popd || mkdir -p artifacts" "$WT_LINKED_DIR"
+assert_allow "a grouped fallback keeps the incoming directory across its commands" \
+    'pushd missing || { echo "using local build"; mkdir -p artifacts; }' "$WT_LINKED_DIR"
+assert_allow "the failed push keeps its saved stack throughout nested braces" \
+    "pushd \"$WT_REPO_LINKED\"; pushd missing || { echo fallback; { popd && mkdir -p artifacts; }; }" "$WT_LINKED_DIR"
+assert_allow "a direct exit leaves only the successful push at the separator" \
+    "pushd \"$WT_LINKED_DIR/src\" || exit 1; mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_allow "a failing branch can log before exiting a brace group" \
+    "pushd \"$WT_LINKED_DIR/src\" || { echo fallback; exit 1; }; mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_deny_reason_matches "a returning brace handler rejoins the successful push" \
+    "pushd \"$WT_LINKED_DIR/src\" || { echo fallback; :; }; mkdir -p artifacts" \
+    "$_artifacts16962" "$WT_REPO_LINKED"
+assert_deny "an exit in a subshell leaves its parent running" \
+    "pushd \"$WT_LINKED_DIR/src\" || (exit 1); mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_deny "a conditional exit leaves a continuing fallback path" \
+    "pushd \"$WT_LINKED_DIR/src\" || { test -d optional && exit 1; }; mkdir -p artifacts" "$WT_REPO_LINKED"
+assert_allow "an OR chain keeps the incoming directory through both fallback commands" \
+    "pushd \"$WT_REPO_LINKED/missing\" || test -e cached || mkdir -p artifacts" "$WT_LINKED_DIR"
+assert_deny "a function named exit can return to the caller" \
+    "exit() { :; }; pushd \"$WT_LINKED_DIR/src\" || exit 1; mkdir -p artifacts" "$WT_REPO_LINKED"
+
+for _attribute16962 in PWD OLDPWD; do
+    assert_deny_reason_matches "a push can change directories before updating readonly $_attribute16962 fails" \
+        "readonly $_attribute16962; pushd defaults || mkdir -p artifacts" \
+        "write to '$_main16962/defaults/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+done
+assert_deny_reason_matches "an expanded declaration can export and mark the directory variable readonly" \
+    "PWD=\"$WT_REPO_LINKED\"; name=PWD; declare -rx \"\$name\"; pushd defaults || mkdir -p artifacts" \
+    "write to '$_main16962/defaults/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_allow "an OR fallback can leave two permitted worktree directories" \
+    'pushd src || echo using-root; mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "a missing destination leaves a permitted fallback directory" \
+    'pushd missing || echo using-root; mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "an equivalent directory spelling still permits a local write" \
+    'pushd . || echo using-root; mkdir -p artifacts' "$WT_LINKED_DIR"
+mkdir -p "$WT_LINKED_DIR/build" "$WT_LINKED_DIR/src/build" "$WT_LINKED_DIR/src/test data"
+assert_allow "a relative cd extends both directory alternatives" \
+    'pushd src || true; cd build && printf done > artifacts' "$WT_LINKED_DIR"
+
+assert_allow "a quoted scalar with a suffix names one directory" \
+    'dir=src; pushd "$dir/build" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "a quoted scalar with a prefix names one directory" \
+    'dir=src; pushd "./${dir}" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "a quoted directory value may contain spaces" \
+    'dir="src/test data"; pushd "$dir" && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_allow "a braced scalar with an unquoted suffix still supplies one field" \
+    'dir=src; pushd ${dir}/build && mkdir -p artifacts' "$WT_LINKED_DIR"
+HOME="$WT_LINKED_DIR" assert_allow "an unquoted absolute HOME supplies one field" \
+    'pushd $HOME/src && mkdir -p artifacts' "$WT_REPO_LINKED"
+HOME="$WT_LINKED_DIR" assert_deny_reason_matches "a child shell can remove the inherited HOME" \
+    "env -u HOME bash <<'BODY'
+pushd \$HOME/src && mkdir -p artifacts
+BODY" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "a literal suffix after a quoted scalar reaches the selected subdirectory" \
+    'dir=defaults; pushd "$dir"/hooks && mkdir -p artifacts' \
+    "write to '$_main16962/defaults/hooks/artifacts' resolves to the main repository checkout" "$WT_REPO_LINKED"
+assert_deny "an unquoted directory value containing spaces cannot prove one field" \
+    'dir="src/test data"; pushd $dir && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny "a custom field separator can split an unquoted directory value" \
+    'IFS=:; dir=src:build; pushd ${dir}/output && mkdir -p artifacts' "$WT_LINKED_DIR"
+assert_deny "a directory glob can expand to multiple operands" \
+    'dir="src/*"; pushd $dir && mkdir -p artifacts' "$WT_LINKED_DIR"
 
 rm -rf "$HOME_FIXTURE_OUTSIDE"
 rm -rf "$WT_REPO" "$WT_REPO_NOWT" "$WT_REPO_OFF" "$WT_REPO_LINKED"
