@@ -17,6 +17,18 @@ SPAWN="$SCRIPTS_DIR/spawn-freehand.sh"
 BRIDGE="$HOOKS_DIR/guard-freehand-bridge.sh"
 EXPANDER="$SCRIPTS_DIR/lib/expand-role-prompt.sh"
 
+# The fixtures ship alongside scripts/. Follow the source checkout's
+# .loom/scripts symlink before taking its parent (#17428).
+PAYLOAD_DIR="$(cd -P "$SCRIPTS_DIR/.." && pwd -P)"
+FREEHAND_JSON="$PAYLOAD_DIR/runtimes/freehand.json"
+DOCTOR_MD="$PAYLOAD_DIR/roles/minimal/doctor.md"
+for _fixture in "$FREEHAND_JSON" "$DOCTOR_MD"; do
+    if [[ ! -f "$_fixture" ]]; then
+        echo "  FAIL: missing fixture $_fixture" >&2
+        exit 1
+    fi
+done
+
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/test-freehand-XXXXXX")"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
@@ -204,12 +216,23 @@ assert_eq "/loom:sweep passes through unexpanded" "$(loom_expand_role_prompt "/l
 assert_eq "/loom:Sweep (mixed case) passes through unexpanded" "$(loom_expand_role_prompt "/loom:Sweep 42" "$REPO_ROOT" "minimal")" "/loom:Sweep 42"
 
 # Time-budget header injection on non-stock profiles (minimal + slim-tools) vs stock
-_budget_exp="$(LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" LOOM_STEP_TIMEOUT_SECS="1800" LOOM_STEP_DEADLINE_UTC="2026-12-09T18:30:00Z" loom_expand_role_prompt "/loom:judge 99" "$REPO_ROOT" "minimal")"
+_budget_exp="$(LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" LOOM_STEP_TIMEOUT_SECS="1800" LOOM_STEP_DEADLINE_UTC="2026-12-09T18:30:00Z" loom_expand_role_prompt "/loom:judge 17437" "$REPO_ROOT" "minimal")"
 assert_contains "minimal prompt injects truthful time-budget header" "$_budget_exp" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
+_budget_bytes="$(printf '%s' "$_budget_exp" | wc -c)"
+if (( _budget_bytes < 3500 )); then
+    PASS=$((PASS + 1))
+    printf '  PASS: minimal Judge with time-budget header is %d bytes (<3500)\n' "$_budget_bytes"
+else
+    FAIL=$((FAIL + 1))
+    printf '  FAIL: minimal Judge with time-budget header is %d bytes (expected <3500)\n' "$_budget_bytes" >&2
+fi
 _slim_budget_exp="$(LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" LOOM_STEP_TIMEOUT_SECS="1800" LOOM_STEP_DEADLINE_UTC="2026-12-09T18:30:00Z" loom_expand_role_prompt "/loom:judge 99" "$REPO_ROOT" "slim-tools")"
 assert_contains "slim-tools prompt injects truthful time-budget header" "$_slim_budget_exp" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
 assert_contains "slim-tools prompt retains stock role prompt body" "$_slim_budget_exp" "# Pull Request Reviewer (Judge)"
 _stock_budget_exp="$(LOOM_STEP_STARTED_UTC="2026-12-09T18:00:00Z" LOOM_STEP_TIMEOUT_SECS="1800" LOOM_STEP_DEADLINE_UTC="2026-12-09T18:30:00Z" loom_expand_role_prompt "/loom:judge 99" "$REPO_ROOT" "stock")"
+_protected_review_outcomes='Exit `10` → claim as in step 2, exit `0` → `noop` / `already_judged`, exit `1` or `2` → `failed` / `probe_failed`'
+assert_contains "stock Judge maps the protected probe's exit codes" "$_stock_budget_exp" "$_protected_review_outcomes"
+assert_contains "slim-tools Judge maps the protected probe's exit codes" "$_slim_budget_exp" "$_protected_review_outcomes"
 if [[ "$_stock_budget_exp" != *"Time budget:"* ]]; then
     PASS=$((PASS + 1))
     echo "  PASS: stock prompt omits time-budget header"
@@ -301,8 +324,8 @@ else
 fi
 
 # Truthful freehand.json capabilities
-assert_eq "freehand.json declares mcp=no" "$(jq -r '.capabilities.mcp' "$REPO_ROOT/defaults/runtimes/freehand.json")" "no"
-assert_eq "freehand.json declares skills=no" "$(jq -r '.capabilities.skills' "$REPO_ROOT/defaults/runtimes/freehand.json")" "no"
+assert_eq "freehand.json declares mcp=no" "$(jq -r '.capabilities.mcp' "$FREEHAND_JSON")" "no"
+assert_eq "freehand.json declares skills=no" "$(jq -r '.capabilities.skills' "$FREEHAND_JSON")" "no"
 
 # Tier-3 spawn-generic.sh (agy, etc.) non-stock prompt expansion vs stock passthrough (#17339)
 _gen_stock_out="$(
@@ -432,7 +455,6 @@ echo "=== 5. Minimal Doctor hands back from the PR worktree it pushed from (#173
 # released `loom:treating` and left the review-failure labels on. The contract pins the
 # worktree, reads the SHA through it and maps the verb's exits; the commands it names are
 # extracted from the contract and executed below.
-DOCTOR_MD="$REPO_ROOT/defaults/roles/minimal/doctor.md"
 _min_doctor_doc="$(LC_ALL=C LOOM_STEP_STARTED_UTC="2026-12-10T10:00:00Z" LOOM_STEP_TIMEOUT_SECS="1800" LOOM_STEP_DEADLINE_UTC="2026-12-10T10:30:00Z" loom_expand_role_prompt "/loom:doctor 17346" "$REPO_ROOT" "minimal")"
 assert_contains "minimal doctor expands with the invocation and time-budget headers" "$_min_doctor_doc" \
     'This session was invoked as `/loom:doctor 17346`, with the argument `17346`.

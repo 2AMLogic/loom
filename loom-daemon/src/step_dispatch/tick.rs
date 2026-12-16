@@ -480,8 +480,7 @@ pub struct StepTick {
 }
 
 /// The inputs a step on `item` sends the captain (#16722): its kind (the
-/// step's wire name) and the fingerprint its gather computed, or `None` when
-/// the kind is not compared by input or the gather set none. Pure.
+/// step's wire name) and the fingerprint its gather computed. Pure.
 #[must_use]
 pub fn step_inputs(
     step: crate::work_finder::step_item::Step,
@@ -933,6 +932,7 @@ pub(crate) fn run_with_role_holds(
             draw: None,
             story_points: c.item.story_points,
             hold_auth: c.item.hold_auth.clone(),
+            hold_observation: c.item.hold_observation,
             inputs: step_inputs(c.step, &c.item),
             exclude_runtimes: c
                 .item
@@ -940,6 +940,7 @@ pub(crate) fn run_with_role_holds(
                 .as_ref()
                 .map(|r| r.exclude_runtimes.clone())
                 .unwrap_or_default(),
+            cycle_grant: c.item.cycle_grant.clone(),
         };
         match spawner.spawn(idx, &request) {
             SpawnResult::Spawned => {
@@ -1110,6 +1111,7 @@ pub(crate) fn run_with_role_holds(
                         }),
                         story_points: picked.item.story_points,
                         hold_auth: picked.item.hold_auth.clone(),
+                        hold_observation: picked.item.hold_observation,
                         inputs: step_inputs(picked.step, &picked.item),
                         exclude_runtimes: picked
                             .item
@@ -1117,6 +1119,7 @@ pub(crate) fn run_with_role_holds(
                             .as_ref()
                             .map(|r| r.exclude_runtimes.clone())
                             .unwrap_or_default(),
+                        cycle_grant: picked.item.cycle_grant.clone(),
                     },
                     key,
                 });

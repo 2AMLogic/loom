@@ -44,6 +44,7 @@ impl SweepRegistry {
             runtime_admission,
             selection,
             None,
+            None,
         )?;
         Ok((spawned.child, spawned.header_anchor))
     }
@@ -68,6 +69,7 @@ impl SweepRegistry {
         runtime_admission: Option<&crate::runtime_admission::ResolvedRuntime>,
         selection: Option<&crate::tokens_pool::private_workspace::dispatch::Selection>,
         resume: Option<&super::resume_handle::RollResumeLaunch>,
+        cycle_grant: Option<(&crate::champion_hold::doctor_grant::Grant, uuid::Uuid)>,
     ) -> Result<SpawnedChild> {
         let spawn_bin = self.config.resolve_spawn_bin()?;
 
@@ -145,11 +147,26 @@ impl SweepRegistry {
             }
             // A step is one targeted role session (#11898): `/loom:<role> N`.
             // The claim is the daemon's, said by `LOOM_SWEEP_CLAIM_OWNED`
-            // (`child_env_markers`), so no prompt flag is needed.
-            SweepKind::Step { item, role } => role.prompt(*item),
+            // (`child_env_markers`), so no prompt flag is needed. A granted
+            // Doctor step's scope rides the same text (#17447): a flag and
+            // a block inside the `-p` string are in the session's context
+            // by construction, where an environment variable is not.
+            SweepKind::Step { item, role } => match cycle_grant {
+                Some((grant, _)) => {
+                    super::step_spawn::granted_cycle_prompt(&role.prompt(*item), grant)
+                }
+                None => role.prompt(*item),
+            },
         };
         let mut cmd = Command::new(&spawn_bin);
         cmd.env(crate::provenance::origin::ENV, "autonomous");
+        if let Some((grant, nonce)) = cycle_grant {
+            cmd.env(crate::session_exec::WORKER_REFUSAL_NONCE, nonce.to_string());
+            cmd.env("LOOM_DOCTOR_CYCLE_GRANT_ID", grant.id.to_string());
+        } else {
+            cmd.env_remove("LOOM_DOCTOR_CYCLE_GRANT_ID")
+                .env_remove(crate::session_exec::WORKER_REFUSAL_NONCE);
+        }
         match resume {
             None => {
                 cmd.arg("-p").arg(&prompt);

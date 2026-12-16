@@ -607,35 +607,138 @@ pub fn note_spawned(root: &Path, sweep_id: &str, grant: Grant) {
 
 /// Step `sweep_id` ended with `outcome` (its release token) and, when its
 /// outcome line named one, `reason`: release its assignment, if it had one,
-/// with the inputs its claim sent when the outcome is a no-progress one that
+/// with the inputs it observed when the outcome is a no-progress one that
 /// carries them ([`release_inputs`], #16722). A no-op for a step the captain
 /// never granted.
 pub fn release(sweep_id: &str, outcome: &str, reason: Option<&str>) {
+    release_with_gate(sweep_id, outcome, reason, None);
+}
+
+/// [`release`] for a Champion step whose outcome line named its gate beside
+/// the outcome word (#12715): `gate` decides whether a `requeued` wait sends
+/// the claim's inputs, since only a wait that ends on an input the
+/// fingerprint reads does ([`release_inputs`]).
+pub fn release_with_gate(sweep_id: &str, outcome: &str, reason: Option<&str>, gate: Option<&str>) {
     let Some(assigned) = state().assignments.remove(sweep_id) else {
         return;
     };
-    let inputs = release_inputs(assigned.grant.inputs.as_deref(), outcome, reason);
+    let inputs = release_inputs(assigned.grant.inputs.as_deref(), outcome, reason, gate).and_then(
+        |mut inputs| {
+            if inputs.kind == "doctor" {
+                let journal =
+                    crate::observability::pick_journal::peek_step(&assigned.root, sweep_id);
+                apply_doctor_proofs(
+                    &mut inputs,
+                    &journal,
+                    &assigned.grant.repo,
+                    assigned.grant.item,
+                )?;
+            }
+            Some(inputs)
+        },
+    );
+    // A later release of this hold can end its timer. Keep other no-ops
+    // and independent failure cooldowns distinct.
+    let outcome = if outcome == "noop"
+        && reason == Some("held")
+        && assigned.grant.step == StepRole::ChampionMerge.as_str()
+    {
+        super::table::CHAMPION_HELD
+    } else {
+        outcome
+    };
     send_release(&assigned.grant, outcome, inputs, Some(assigned.root));
+}
+
+/// Add only this dispatch's successful evidence posts for this repo, PR and
+/// head. Missing receipts (including older roles) leave the retry timed.
+fn apply_doctor_proofs(
+    inputs: &mut Inputs,
+    journal: &crate::observability::pick_journal::Journal,
+    repo: &str,
+    pr: u64,
+) -> Option<()> {
+    use crate::observability::pick_journal::JournalEntry;
+    let reviewed = inputs.fingerprint.head.as_deref()?;
+    let mut receipts: Vec<_> = journal
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            JournalEntry::DoctorProof {
+                repo: posted_repo,
+                pr: number,
+                head,
+                id,
+                updated_at,
+                body_digest,
+            } if posted_repo.eq_ignore_ascii_case(repo) && *number == pr && head == reviewed => {
+                Some((*id, updated_at.as_str(), body_digest.as_deref()))
+            }
+            _ => None,
+        })
+        .collect();
+    if receipts.is_empty() {
+        return None;
+    }
+    receipts.sort_unstable();
+    receipts.dedup();
+    for (id, edited, body_digest) in receipts {
+        inputs
+            .fingerprint
+            .append_doctor_proof(id, edited, body_digest?)?;
+    }
+    Some(())
 }
 
 /// The inputs a release of `outcome` / `reason` sends: the claim's, only for
 /// a no-progress ending its kind lists
-/// ([`crate::step_dispatch::input_fingerprint::release_carries_inputs`]).
-/// Anything else (a verdict, a failure, a peer's claim, a moved head, an
-/// unknown reason) sends none, so its hold stays time-only. Pure.
+/// ([`crate::step_dispatch::input_fingerprint::release_carries_inputs`]; a
+/// Champion wait only at a gate an input ends, `gate`). Anything else (a
+/// verdict, a failure, a peer's claim, a moved head, an unknown reason) sends
+/// none, so its hold stays time-only. So does an ending that turns on CI
+/// the claim did not itself see in the state the role reported
+/// ([`crate::step_dispatch::input_fingerprint::release_ci_requirement`]): a
+/// `ci_pending` wait drawn on a settled summary, or a Doctor's no-fix stop
+/// beside CI that is not green. A sequencing wait needs the sequencing
+/// label in the claim. A Champion hold may also carry the verified release
+/// the run evaluated when a complete fingerprint is unavailable. Pure.
 #[must_use]
 pub fn release_inputs(
     claimed: Option<&Inputs>,
     outcome: &str,
     reason: Option<&str>,
+    gate: Option<&str>,
 ) -> Option<Inputs> {
-    claimed
-        .filter(|i| {
-            crate::step_dispatch::input_fingerprint::release_carries_inputs(
-                &i.kind, outcome, reason,
-            )
-        })
-        .cloned()
+    use crate::step_dispatch::input_fingerprint::{release_carries_inputs, release_ci_requirement};
+    let claimed = claimed?;
+    let fp = &claimed.fingerprint;
+    let sequencing_wait = claimed.kind.starts_with("champion_")
+        && outcome.trim() == "ci_wait"
+        && gate.map(str::trim) == Some("sequenced_hold");
+    if release_carries_inputs(&claimed.kind, outcome, reason, gate)
+        && fp.is_complete_for(&claimed.kind)
+        && (!sequencing_wait || fp.sequenced)
+        && release_ci_requirement(&claimed.kind, reason, gate).is_none_or(|ci| fp.ci == ci)
+    {
+        return Some(claimed.clone());
+    }
+    // An ordinary merge can write a fresh hold, and an external safeguard
+    // can leave a re-evaluation with incomplete inputs. In either case
+    // remember only the verified release this run already evaluated.
+    if outcome == "noop" && reason == Some("held") && fp.verified_hold_release(&claimed.kind) {
+        let mut seen = fp.hold_observation?;
+        seen.inputs = None;
+        return Some(Inputs {
+            kind: claimed.kind.clone(),
+            fingerprint: crate::step_dispatch::input_fingerprint::InputFingerprint {
+                head: fp.head.clone(),
+                released_hold: true,
+                hold_observation: Some(seen),
+                ..Default::default()
+            },
+        });
+    }
+    None
 }
 
 /// The items the captain ordered this host to park for the repo at `root`

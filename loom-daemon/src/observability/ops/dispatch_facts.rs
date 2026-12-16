@@ -137,7 +137,7 @@ pub fn discovery_attributes(d: &crate::discovery::SnapshotStats) -> Vec<(String,
         ("loom.discovery.live_reads.markers".into(), d.live_reads.markers.to_string()),
         ("loom.discovery.live_reads.ci".into(), d.live_reads.ci.to_string()),
     ];
-    out.extend(judge_input_attributes(&d.judge_inputs));
+    out.extend(step_input_attributes(&d.step_inputs));
     if let Some(reason) = &d.fallback_reason {
         out.push(("loom.discovery.fallback_reason".into(), reason.clone()));
     }
@@ -165,21 +165,28 @@ pub fn discovery_attributes(d: &crate::discovery::SnapshotStats) -> Vec<(String,
     out
 }
 
-/// The tick span's Judge input counts (#16781): drawn Judge steps that
-/// carried an input fingerprint, and one counter per closed-set reason the
-/// rest did not, every key present (a `0` is a reading). Pure.
+/// Preserve the Judge series even on an empty tick. Emit the same counters
+/// independently for each other scoped kind observed on this tick.
 #[must_use]
-pub fn judge_input_attributes(
-    s: &crate::step_dispatch::input_fingerprint::JudgeInputStats,
+pub fn step_input_attributes(
+    counts: &crate::step_dispatch::input_fingerprint::InputCounts,
 ) -> Vec<(String, String)> {
-    use crate::step_dispatch::input_fingerprint::JudgeInputSkip;
-    let mut out = vec![("loom.dispatch.judge_inputs.set".to_string(), s.set.to_string())];
-    out.extend(JudgeInputSkip::ALL.iter().map(|r| {
-        (
-            format!("loom.dispatch.judge_inputs.skip.{}", r.as_str()),
-            s.skipped(*r).to_string(),
-        )
-    }));
+    use crate::step_dispatch::input_fingerprint::{StepInputSkip, SCOPED_KINDS};
+    let mut out = Vec::new();
+    for kind in SCOPED_KINDS {
+        let stats = match counts.get(kind) {
+            Some(stats) => *stats,
+            None if kind == "judge" => Default::default(),
+            None => continue,
+        };
+        out.push((format!("loom.dispatch.{kind}_inputs.set"), stats.set.to_string()));
+        for reason in StepInputSkip::ALL {
+            out.push((
+                format!("loom.dispatch.{kind}_inputs.skip.{}", reason.as_str()),
+                stats.skipped(reason).to_string(),
+            ));
+        }
+    }
     out
 }
 
@@ -382,14 +389,14 @@ mod tests {
                 markers: 3,
                 ci: 1,
             },
-            judge_inputs: {
-                use crate::step_dispatch::input_fingerprint::{JudgeInputSkip, JudgeInputStats};
-                let mut s = JudgeInputStats::default();
+            step_inputs: {
+                use crate::step_dispatch::input_fingerprint::{StepInputSkip, StepInputStats};
+                let mut s = StepInputStats::default();
                 s.set = 4;
-                s.note_skip(JudgeInputSkip::NoListing);
-                s.note_skip(JudgeInputSkip::NoListing);
-                s.note_skip(JudgeInputSkip::BackendDirect);
-                s
+                s.note_skip(StepInputSkip::NoListing);
+                s.note_skip(StepInputSkip::NoListing);
+                s.note_skip(StepInputSkip::BackendDirect);
+                [("judge", s), ("doctor", StepInputStats::default())].into()
             },
         };
         let report = TickReport {
@@ -416,6 +423,7 @@ mod tests {
         assert_eq!(get("loom.discovery.live_reads.landed"), Some("2"));
         assert_eq!(get("loom.discovery.live_reads.markers"), Some("3"));
         assert_eq!(get("loom.discovery.live_reads.ci"), Some("1"));
+        assert_eq!(get("loom.dispatch.doctor_inputs.set"), Some("0"));
         // #16781: every Judge input key, a 0 included.
         assert_eq!(get("loom.dispatch.judge_inputs.set"), Some("4"));
         assert_eq!(get("loom.dispatch.judge_inputs.skip.no_listing"), Some("2"));
@@ -454,7 +462,7 @@ mod tests {
 
     /// #16781: the Judge input keys survive the gateway collector too.
     #[test]
-    fn the_collector_keeps_every_judge_input_key() {
+    fn the_collector_keeps_every_step_input_key() {
         const CONFIG: &str =
             include_str!("../../../../defaults/observability/collector/config.yaml");
         let mut span = false;
@@ -468,9 +476,11 @@ mod tests {
                 keep.extend(t.split('"').skip(1).step_by(2).map(str::to_string));
             }
         }
-        let keys = judge_input_attributes(
-            &crate::step_dispatch::input_fingerprint::JudgeInputStats::default(),
-        );
+        let counts = crate::step_dispatch::input_fingerprint::SCOPED_KINDS
+            .into_iter()
+            .map(|kind| (kind, Default::default()))
+            .collect();
+        let keys = step_input_attributes(&counts);
         for (key, _) in keys {
             assert!(keep.contains(&key), "collector span keep_keys lacks {key}");
         }

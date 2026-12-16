@@ -156,8 +156,8 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.discovery.live_reads.landed",
     "loom.discovery.live_reads.markers",
     "loom.discovery.live_reads.ci",
-    // #16781: drawn Judge steps that carried inputs, and why the rest did
-    // not (`ops::dispatch_facts::judge_input_attributes`).
+    // #16781: drawn scoped steps that carried inputs, and why the rest did
+    // not (`ops::dispatch_facts::step_input_attributes`).
     "loom.dispatch.judge_inputs.set",
     "loom.dispatch.judge_inputs.skip.backend_direct",
     "loom.dispatch.judge_inputs.skip.no_checks",
@@ -169,6 +169,39 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.dispatch.judge_inputs.skip.untrusted_listing",
     "loom.dispatch.judge_inputs.skip.incomplete",
     "loom.dispatch.judge_inputs.skip.second_review",
+    "loom.dispatch.doctor_inputs.set",
+    "loom.dispatch.doctor_inputs.skip.backend_direct",
+    "loom.dispatch.doctor_inputs.skip.no_checks",
+    "loom.dispatch.doctor_inputs.skip.checks_undecided",
+    "loom.dispatch.doctor_inputs.skip.no_row",
+    "loom.dispatch.doctor_inputs.skip.no_head",
+    "loom.dispatch.doctor_inputs.skip.no_listing",
+    "loom.dispatch.doctor_inputs.skip.count_mismatch",
+    "loom.dispatch.doctor_inputs.skip.untrusted_listing",
+    "loom.dispatch.doctor_inputs.skip.incomplete",
+    "loom.dispatch.doctor_inputs.skip.second_review",
+    "loom.dispatch.champion_merge_inputs.set",
+    "loom.dispatch.champion_merge_inputs.skip.backend_direct",
+    "loom.dispatch.champion_merge_inputs.skip.no_checks",
+    "loom.dispatch.champion_merge_inputs.skip.checks_undecided",
+    "loom.dispatch.champion_merge_inputs.skip.no_row",
+    "loom.dispatch.champion_merge_inputs.skip.no_head",
+    "loom.dispatch.champion_merge_inputs.skip.no_listing",
+    "loom.dispatch.champion_merge_inputs.skip.count_mismatch",
+    "loom.dispatch.champion_merge_inputs.skip.untrusted_listing",
+    "loom.dispatch.champion_merge_inputs.skip.incomplete",
+    "loom.dispatch.champion_merge_inputs.skip.second_review",
+    "loom.dispatch.champion_hold_reevaluate_inputs.set",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.backend_direct",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.no_checks",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.checks_undecided",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.no_row",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.no_head",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.no_listing",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.count_mismatch",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.untrusted_listing",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.incomplete",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.second_review",
     "loom.discovery.stale_repos",
     "loom.discovery.oldest_watermark_age_secs",
     // #14738: one actual workspace-resync release tag lookup.
@@ -622,6 +655,15 @@ macro_rules! metric_name_table {
             /// Capacity of the worktree-root volume.
             HostWorktreeVolumeTotalBytes = "loom.host.worktree_volume.total_bytes",
 
+            /// Space available to unprivileged processes on `/`.
+            HostRootVolumeFreeBytes = "loom.host.root_volume.free_bytes",
+
+            /// Total capacity of `/`.
+            HostRootVolumeTotalBytes = "loom.host.root_volume.total_bytes",
+
+            /// 1 when `/` and the resolved worktree probe path share a filesystem, 0 when distinct.
+            HostRootVolumeSharedWithWorktree = "loom.host.root_volume.shared_with_worktree",
+
             /// Allocated bytes on a measured Codex private workspace volume, by account.
             HostCodexWorkspaceVolumeUsedBytes = "loom.host.codex_workspace_volume.used_bytes",
 
@@ -933,9 +975,9 @@ macro_rules! metric_name_table {
             AgentScopeOomKills = "loom.agent_scope.oom_kills",
 
             // ---- The GitHub state mirror (2am#4367 P5) ----------------------------
-            /// Discovery listings and change-stream pulls that asked the mirror, by
-            /// `caller`, `repo` and `outcome` (`hit`, `stale`, `unknown`, `error`,
-            /// `skipped`; every non-`hit` listing fell back to the forge).
+            /// Change-stream pulls that asked the mirror, by `caller` (`wake`),
+            /// `repo` (`-`) and `outcome` (`hit`, `error`). The worklist read is
+            /// on the tick span (`loom.discovery.worklist.*`), not here.
             ForgeMirrorReads = "loom.forge.mirror.reads",
 
             /// Changes the mirror's change stream delivered, by `repo` and `kind`.
@@ -1176,6 +1218,7 @@ impl MetricName {
             Self::TokensFleetProbeAge => "s",
             Self::FleetDispatchRefusals | Self::FleetDispatchClaimLostAfterGrant => "{claim}",
             Self::FleetDispatchExpired => "{assignment}",
+            Self::HostRootVolumeSharedWithWorktree => "1",
             _ => "By",
         }
     }
@@ -1206,6 +1249,13 @@ impl MetricName {
             Self::HostSwapTotalBytes => "Swap space configured.",
             Self::HostWorktreeVolumeFreeBytes => "Free space on the worktree-root volume.",
             Self::HostWorktreeVolumeTotalBytes => "Capacity of the worktree-root volume.",
+            Self::HostRootVolumeFreeBytes => {
+                "Space available to unprivileged processes on `/`."
+            }
+            Self::HostRootVolumeTotalBytes => "Total capacity of `/`.",
+            Self::HostRootVolumeSharedWithWorktree => {
+                "1 when `/` and the worktree probe path share a filesystem, 0 when distinct."
+            }
             Self::HostCodexWorkspaceVolumeUsedBytes => "Allocated bytes on a Codex workspace volume.",
             Self::HostCodexWorkspaceVolumeTotalUsedBytes => {
                 "Allocated bytes on all discovered Codex workspace volumes when fully measured."
@@ -1354,7 +1404,7 @@ impl MetricName {
                 "Processes OOM-killed inside finished agent scopes, by repo and role."
             }
             Self::ForgeMirrorReads => {
-                "Reads that asked the GitHub state mirror, by caller, repo and outcome."
+                "Change-stream pulls that asked the GitHub state mirror, by caller, repo and outcome."
             }
             Self::ForgeMirrorChanges => "Changes the state mirror's change stream delivered.",
             Self::DiscoveryRecheck => {

@@ -567,7 +567,7 @@ fn record_gaps(label: &str, daemon: &Path, gaps: &Gaps, tree: &Path, report: &mu
     for (sub, files) in &gaps.missing {
         let users: Vec<String> = files.iter().map(|f| display(f, tree)).collect();
         report.violations.push(format!(
-            "{label}: daemon {} has no `{sub}` subcommand, called by {}",
+            "{label}: daemon {} does not support `{sub}`, called by {}",
             daemon.display(),
             users.join(", ")
         ));
@@ -690,7 +690,18 @@ impl Probe {
             .arg("--help")
             .stdin(Stdio::null());
         let outcome = crate::proc_exec::output(&mut cmd);
-        let result = classify_probe(&outcome);
+        let result = match (&outcome, classify_probe(&outcome)) {
+            // Bare-verb probes allow custom help exits (e.g. gh-shim). A
+            // clap option probe must parse the full argv successfully.
+            (Ok(out), Probed::Present) if sub.contains(" --") && !out.status.success() => {
+                if String::from_utf8_lossy(&out.stderr).contains("error: unexpected argument") {
+                    Probed::Missing
+                } else {
+                    Probed::Broken(format!("failed ({})", out.status))
+                }
+            }
+            (_, result) => result,
+        };
         match (&outcome, &result) {
             (Err(_), Probed::Broken(why)) => {
                 self.unusable.insert(key.0, why.clone());
@@ -717,10 +728,7 @@ impl Probe {
                             daemon.display()
                         )
                     } else {
-                        format!(
-                            "`{} {sub} --help` {why}; a crash does not show that `{sub}` exists",
-                            daemon.display()
-                        )
+                        format!("inconclusive probe: `{} {sub} --help` {why}", daemon.display())
                     };
                     if self.reported.insert(text.clone()) {
                         gaps.broken.push(text);

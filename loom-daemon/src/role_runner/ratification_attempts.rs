@@ -512,6 +512,12 @@ impl InstructionSource for CachedInstructions<'_> {
         self.visibility.borrow_mut().insert(repo.to_string(), v);
         v
     }
+
+    /// Not cached (#17448): the central rubric is read once per session
+    /// launch, and a target rubric once per head — nothing a pass repeats.
+    fn blob_sha(&self, repo: &str, commit: &str, path: &str) -> Result<Option<String>, String> {
+        self.inner.blob_sha(repo, commit, path)
+    }
 }
 
 /// One key's attempt state for the status report: its counted attempts in

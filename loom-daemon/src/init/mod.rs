@@ -34,7 +34,7 @@ pub mod payload;
 mod post_init;
 mod repo_owned;
 mod retired;
-mod scaffolding;
+pub(crate) mod scaffolding;
 pub mod session_mode;
 mod templates;
 
