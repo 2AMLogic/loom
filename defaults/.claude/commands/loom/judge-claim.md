@@ -139,7 +139,7 @@ For a lost claim, a raced verdict or a moved head, use the marked standing-down 
 - [ ] All CI checks pass (verified via `loom-daemon forge wait-checks`)
 - [ ] I checked `gh pr view --json mergeStateStatus` for `CLEAN` or `BEHIND`. I review a `BEHIND` head as-is without pushing. On a strict base, the merge waits for `merge-pr.sh` to update the branch. [BEHIND guidance](judge-merge-conflicts.md#behind-review-as-is-12063)
 - [ ] I will NEVER call `gh pr review` in any form
-- [ ] `post-verdict.sh` exited 0 (it applied the verdict label; exit 8 = run its repair command)
+- [ ] `post-verdict.sh` exited 0 (it applied the verdict label; on exit 8, follow its recovery instructions)
 - [ ] If my review body came from a scratch file, the filename is namespaced by
       the PR/issue number (`review-<N>.md`, never a fixed name like
       `review.md` — wave subagents share one scratchpad, #6381), I passed it

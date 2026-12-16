@@ -87,6 +87,12 @@ if [[ "${1:-}" == "api" ]]; then
   # (#16709: `forge verdict-proof` reads the same object without --jq, as JSON.)
   if [[ "$method" == GET && "${path%%\?*}" =~ ^repos/owner/repo/pulls/[0-9]+$ ]]; then
     if [[ -n "$jqf" ]]; then
+      if [[ -f "$D/fail-next-head-read" ]]; then
+        rm "$D/fail-next-head-read"
+        touch "$D/head-read-failed"
+        echo "HTTP 503" >&2
+        exit 1
+      fi
       cat "$D/cur-sha"
       if [[ -f "$D/push-after-head-check" ]]; then
         mv "$D/push-after-head-check" "$D/cur-sha"
@@ -103,22 +109,40 @@ if [[ "${1:-}" == "api" ]]; then
   # #15009 GraphQL fallback below) — the gate's non-timeout UNKNOWN.
   [[ -f "$D/rev-fail" && "$path" == *"/reviews"* ]] && { echo "HTTP 502" >&2; exit 1; }
   case "$method $path" in
-    "GET repos/owner/repo/issues/"*/comments)
+    "GET repos/owner/repo/issues/"*/comments|"GET repos/owner/repo/issues/"*/comments\?*)
       # #15992: the forge accepted a write, but the NEXT listing read still answers without it.
       if [[ -f "$D/lag-one-read" ]]; then rm -f "$D/lag-one-read"; jq --argjson id "$(cat "$D/lagged-id")" 'map(select(.id != $id))' "$D/comments.json"; exit 0; fi
-      cat "$D/comments.json"; exit 0 ;;
+      if [[ -n "$jqf" ]]; then jq -c "$jqf" "$D/comments.json"; else cat "$D/comments.json"; fi
+      exit 0 ;;
     "GET repos/owner/repo/issues/"*/labels\?*)
       [[ -f "$D/labels-read-fail" ]] && { echo "HTTP 502" >&2; exit 1; }
       if [[ "$path" == *verify=* && -f "$D/push-before-label-retry" ]]; then
         mv "$D/push-before-label-retry" "$D/push-after-head-check"
+      fi
+      if [[ "$path" == *verify=* && -f "$D/fail-head-after-readback" && -f "$D/rejection-landed" ]]; then
+        mv "$D/fail-head-after-readback" "$D/fail-next-head-read"
       fi
       # Honour a server-side --jq like the real gh (#15185: the legacy
       # read-back asks for '.[].name').
       jq -R '{name: .}' < "$D/labels.txt" | jq -s . | if [[ "$jqf" == ".[].name" ]]; then jq -r "$jqf"; else cat; fi; exit 0 ;;
     "POST repos/owner/repo/issues/"*/labels)
       [[ -f "$D/labels-post-fail" || -f "$D/labels-write-fail" ]] && { echo "HTTP 403" >&2; exit 1; }
+      if [[ " ${adds[*]} " == *" loom:pr "* && -f "$D/reject-on-approval-label" ]]; then
+        rm "$D/reject-on-approval-label"
+        jq --arg sha "$(cat "$D/cur-sha")" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+          . + [{id: (.[-1].id + 1), body: "<!-- loom:verdict-sha sha=\($sha) verdict=changes-requested -->",
+                created_at: $t, user: {login: "rival-judge", type: "User"}, author_association: "MEMBER"}]
+        ' "$D/comments.json" > "$D/c.tmp" && mv "$D/c.tmp" "$D/comments.json"
+        echo loom:changes-requested > "$D/labels.txt"
+        touch "$D/rejection-landed"
+      fi
       for l in "${adds[@]}"; do grep -qxF "$l" "$D/labels.txt" || echo "$l" >> "$D/labels.txt"; done
       echo '[]'; exit 0 ;;
+    "GET repos/owner/repo/pulls/"*/reviews\?*)
+      if [[ -f "$D/formal-reviews.json" ]]; then
+        jq -r "$jqf" "$D/formal-reviews.json"
+      fi
+      exit 0 ;;
     "GET repos/owner/repo/issues/"[0-9]*)
       # #12614: the PR / linked-issue objects the stale-read check re-reads.
       n="${path##*/}"
@@ -228,9 +252,14 @@ if [[ "${1:-} ${2:-}" == "forge comment" ]]; then
   done
   exec gh issue comment "$_n" --repo "$_repo" --body "$_body"
 fi
-# #12475: the reconciliation gate reads comment verdicts through the trust
-# filter on this binary; the stub gh lists none, so echo the (empty) stdin.
-if [[ "${1:-} ${2:-}" == "forge trusted-comments" ]]; then cat; exit 0; fi
+# The ordinary writer cases exercise comment arbitration in verdict-gate.
+# Keep their review-feedback gate focused on formal reviews and inline threads.
+# Direct approval repair invokes the real daemon for comment filtering.
+if [[ "${1:-} ${2:-}" == "forge trusted-comments" ]]; then
+  cat >/dev/null
+  echo '[]'
+  exit 0
+fi
 exit 127
 SELF
 chmod +x "$STUB_DIR/self-daemon"
@@ -243,7 +272,14 @@ cat > "$STUB_DIR/daemon" <<WRAP
 #!/usr/bin/env bash
 [[ "\${1:-} \${2:-}" == "forge wait-checks" ]] && { echo "LOOM-CHECKS-GREEN \$(cat "$STUB_DIR/cur-sha")"; exit 0; }
 # #13055: approvals are gated on a live Judge lease; the caller holds it here.
-[[ "\${1:-} \${2:-} \${3:-}" == "lease pr check" ]] && { echo "PR_LEASE_STATE=held-self"; exit 0; }
+if [[ "\${1:-} \${2:-}" == "lease pr" ]]; then
+  if [[ -f "$STUB_DIR/real-lease-check" ]]; then
+    export LOOM_LEASE_HOST_ID=doctor-fixture LOOM_LEASE_PUBLISH_HOSTNAME=1 LOOM_SWEEP_RUN_ID="\$LOOM_SWEEP_ID"
+  elif [[ "\${3:-}" == "check" ]]; then
+    echo "PR_LEASE_STATE=held-self"
+    exit 0
+  fi
+fi
 # Push while the writer is reconciling comments, after its pre-post head check.
 if [[ "\${1:-} \${2:-}" == "forge verdict-reconcile" && "\${3:-}" != "--help" && -f "$STUB_DIR/push-on-reconcile" ]]; then
   mv "$STUB_DIR/push-on-reconcile" "$STUB_DIR/cur-sha"
@@ -262,6 +298,7 @@ WRAP
 chmod +x "$STUB_DIR/daemon"
 export LOOM_DAEMON_BIN="$STUB_DIR/daemon"
 write_scope_register "$STUB_DIR/checkout" owner/repo
+ln -s "$SCRIPTS_DIR" "$STUB_DIR/checkout/.loom/scripts"
 cd "$STUB_DIR/checkout" || exit 2
 
 HEAD=846ed44c14e7dd4e87bf17efb554bca0d57c05b2
@@ -359,6 +396,48 @@ state "$(jq --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
 check "repair yields to the second Judge" 1 "$?"
 contains "repair names the newer claim" "$(cat "$STUB_DIR/repair.out")" "later Judge or Doctor claim"
 check "repair preserves the protected hold and new claim" "loom:blocked loom:pr loom:reviewing " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+state "$APPROVAL_COMMENTS" loom:pr
+
+echo "== a formal review blocks delayed approval repair =="
+state "$APPROVAL_COMMENTS" loom:review-requested loom:reviewing
+jq -n --arg sha "$HEAD" '[{
+  id: 7001, state: "CHANGES_REQUESTED", commit_id: $sha, submitted_at: "2026-01-01T00:00:00Z",
+  author_association: "MEMBER", user: {login: "formal-reviewer"}, body: "Please resolve this finding."
+}]' > "$STUB_DIR/formal-reviews.json"
+"$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+check "repair cannot activate the old approval" 1 "$?"
+contains "repair names the blocking review feedback" "$(cat "$STUB_DIR/repair.out")" "review feedback is BLOCKING"
+check "repair leaves the review queued" "loom:review-requested loom:reviewing " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+rm "$STUB_DIR/formal-reviews.json"
+touch "$STUB_DIR/rev-fail"
+"$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+check "repair refuses an unreadable feedback gate" 1 "$?"
+check "unreadable feedback preserves the queue" "loom:review-requested loom:reviewing " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+rm "$STUB_DIR/rev-fail"
+
+echo "== a deduped Judge retries the normal writer under its current lease =="
+RETRY_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+RETRY_SWEEP="step-judge-10605-$(date +%s)"
+state "$(jq --arg sha "$HEAD" --arg t "$RETRY_TIME" --arg sweep "$RETRY_SWEEP" '
+  .[:1] | .[0].created_at = $t | .[0].body += "\n<!-- loom:verdict-runtime runtime=codex session=earlier-review -->"
+  | . + [{id: (.[-1].id + 1), body: "<!-- loom:pr-lease role=judge host=doctor-fixture sweep=\($sweep) step=judge runtime=codex -->",
+          created_at: $t, updated_at: $t, user: {login: "loom-fleet-dispatch[bot]", type: "Bot"}, author_association: "NONE"}]
+' <<< "$APPROVAL_COMMENTS")" loom:review-requested loom:reviewing
+touch "$STUB_DIR/real-lease-check" "$STUB_DIR/labels-write-fail"
+LOOM_RUNTIME=codex LOOM_SWEEP_ID="$RETRY_SWEEP" pv 10605 approved "$HEAD" --body "Approved: covered by the new tests."
+check "deduped label failure exits 8" 8 "$RC"
+contains "retry uses the ordinary writer and the active lease" "$OUT" "Retry the same post-verdict.sh command while you still hold the live Judge lease"
+lacks "deduped caller gets no repair for another Judge's verdict" "$OUT" "--repair"
+check "deduped attempt posts no comment" "" "$POSTED"
+rm "$STUB_DIR/labels-write-fail"
+LOOM_RUNTIME=codex LOOM_SWEEP_ID="step-judge-10605-1" pv 10605 approved "$HEAD" --body "Approved: covered by the new tests."
+check "a peer cannot perform the retry" 10 "$RC"
+check "peer leaves review requested" "loom:review-requested loom:reviewing " "$LABELS"
+LOOM_RUNTIME=codex LOOM_SWEEP_ID="$RETRY_SWEEP" pv 10605 approved "$HEAD" --body "Approved: covered by the new tests."
+check "lease holder repairs labels by retrying" 0 "$RC"
+check "retry posts no duplicate" "" "$POSTED"
+check "retry activates the approval" "loom:pr " "$LABELS"
+rm "$STUB_DIR/real-lease-check"
 state "$APPROVAL_COMMENTS" loom:pr
 
 # Leave a different verdict on exactly the same SHA, then try the saved hint.
@@ -571,6 +650,22 @@ contains "says it was superseded" "$OUT" "SUPERSEDED"
 check "only the changes-requested label remains" "loom:changes-requested " "$LABELS"
 LAST="$(jq -r '.[-1].body' "$STUB_DIR/comments.json")"
 contains "newest marker is changes-requested" "$LAST" "verdict=changes-requested -->"
+
+echo "== a rival rejection wins even if the final approval head read fails =="
+for writer in daemon unfenced-daemon; do
+  for final_read in ok unavailable; do
+    state "[]" loom:review-requested loom:reviewing
+    touch "$STUB_DIR/reject-on-approval-label"
+    [[ "$final_read" == unavailable ]] && touch "$STUB_DIR/fail-head-after-readback"
+    LOOM_DAEMON_BIN="$STUB_DIR/$writer" pv 10710 approved "$HEAD" --body "Approved: covered by the new tests."
+    check "$writer, $final_read: superseded approval exits 7" 7 "$RC"
+    check "$writer, $final_read: only the rejection label remains" "loom:changes-requested " "$LABELS"
+    if [[ "$final_read" == unavailable && ! -f "$STUB_DIR/head-read-failed" ]]; then
+      fail "$writer: the fixture did not fail the head read"
+    fi
+    rm -f "$STUB_DIR/rejection-landed" "$STUB_DIR/head-read-failed"
+  done
+done
 
 echo "== cross-host race: a rival approval lands after our changes-requested gate read =="
 state "[]" loom:review-requested loom:reviewing

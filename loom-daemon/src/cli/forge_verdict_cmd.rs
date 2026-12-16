@@ -705,6 +705,39 @@ fn verify_repair(
     Ok(())
 }
 
+/// A saved approval cannot disposition feedback that arrived after the review.
+/// Use the same formal-review and inline-thread gate as the verdict writer.
+fn verify_approval_feedback(repo: &str, pr: u64, sha: &str, root: &Path) -> Result<(), String> {
+    let unread = || "could not verify review feedback for this approval repair".to_string();
+    let findings = tempfile::NamedTempFile::new().map_err(|_| unread())?;
+    let daemon = std::env::current_exe().map_err(|_| unread())?;
+    let gate = std::process::Command::new(root.join(".loom/scripts/check-review-feedback.sh"))
+        .current_dir(root)
+        .env("LOOM_DAEMON_SELF_BIN", daemon)
+        .args([
+            "--repo",
+            repo,
+            "--number",
+            &pr.to_string(),
+            "--head-sha",
+            sha,
+        ])
+        .args(["--quiet", "--json", "--findings-file"])
+        .arg(findings.path())
+        .output()
+        .map_err(|_| unread())?;
+    let feedback: Value = serde_json::from_slice(&gate.stdout).map_err(|_| unread())?;
+    match (gate.status.code(), feedback["state"].as_str()) {
+        (Some(0), Some("CLEAR")) => Ok(()),
+        (Some(10), Some(state @ "BLOCKING")) | (Some(11), Some(state @ "NEEDS_RECONCILIATION")) => {
+            Err(format!(
+                "review feedback is {state}; reconcile the findings through post-verdict.sh"
+            ))
+        }
+        _ => Err(unread()),
+    }
+}
+
 /// An uncached head for this verdict. The caller passes its full pin after
 /// resolving any abbreviation, so a later push sharing its prefix is refused.
 fn verified_label_head(repo: &str, pr: u64, expected: &str, root: &Path) -> Result<String, String> {
@@ -769,6 +802,10 @@ fn apply_labels(
             .map(|_| ())
             .map_err(|e| vec![e])
     };
+    if repair && kind == VerdictKind::Approved {
+        check()?;
+        verify_approval_feedback(repo, pr, sha, root).map_err(|e| vec![e])?;
+    }
     let (add, remove) = gate::transition(kind);
     let base = format!("repos/{repo}/issues/{pr}/labels");
     let before = if has_ambient_context() {

@@ -1077,6 +1077,7 @@ pub(crate) enum ForgeAction {
         #[arg(long, visible_alias = "expected-head-sha")]
         sha: String,
         /// Repair only while the verdict is current and no later review or repair has started.
+        /// A saved approval also requires a clear review-feedback gate.
         #[arg(long)]
         repair: bool,
     },

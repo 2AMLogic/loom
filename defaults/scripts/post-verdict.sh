@@ -37,7 +37,7 @@
 # +loom:pr, -loom:changes-requested -loom:ci-failure -loom:reviewing
 # -loom:review-requested; changes-requested: +loom:changes-requested, -loom:pr
 # -loom:reviewing -loom:review-requested), verifies it, and on failure this
-# script exits 8 with a repair command — a verdict comment never silently
+# script exits 8 with recovery instructions — a verdict comment never silently
 # lacks its label (#10605). Companion labels a verdict ADDS (loom:ci-failure,
 # loom:merge-conflict on a changes-requested) stay with the caller.
 #
@@ -787,17 +787,25 @@ apply_verdict_labels() {
     record_compat_verdict "$verdict"
     return 0
   fi
+  return 1
+}
+
+label_transition_failed() {
+  local verdict="$1"
   printf 'post-verdict.sh: the %s verdict on PR #%s is posted, but its label transition did not verify (#10581).\n' "$verdict" "$PR" >&2
-  if [[ "$VL_HELP" == *--repair* ]]; then
+  if [[ "$verdict" == approved && -z "$NONCE" ]]; then
+    # The verdict belongs to an earlier review, but the live claim belongs to
+    # this caller. A delayed repair of that comment must yield to this claim.
+    echo "Retry the same post-verdict.sh command while you still hold the live Judge lease. It rechecks the lease, head, CI and review feedback before reusing the existing approval." >&2
+  elif [[ "$VL_HELP" == *--repair* ]]; then
     printf 'Repair: %s\n' "$(label_repair "$verdict")" >&2
   else
     echo "Update loom-daemon to a version with verdict-labels --repair before repairing the posted verdict." >&2
   fi
-  return 1
 }
 
 if [[ -n "$MISSING_VERBS" ]]; then
-  apply_verdict_labels "$VERDICT" || exit 8
+  apply_verdict_labels "$VERDICT" || { label_transition_failed "$VERDICT"; exit 8; }
   exit 0
 fi
 
@@ -814,7 +822,7 @@ superseded_approval() {
   forge_gh_comment_rl_safe "$REPO" "$PR" "**Approval superseded (#10581)** — $1. A changes-requested verdict at this same head landed concurrently from another Judge; changes-requested wins. Read it, and re-review after the next push.
 
 <!-- loom:verdict-sha sha=$SHA verdict=changes-requested -->" 1 || true
-  apply_verdict_labels changes-requested || exit 8
+  apply_verdict_labels changes-requested || { label_transition_failed changes-requested; exit 8; }
   echo "post-verdict.sh: the approval on PR #$PR was SUPERSEDED by a concurrent changes-requested verdict at the same head; it does not stand: $1" >&2
   exit 7
 }
@@ -859,13 +867,14 @@ case "$RC_RC:$RC_OUT" in
   *) printf 'post-verdict.sh: %s verdict on PR #%s posted, but the cross-host reconcile was unconfirmed (#10581): %s\n' "$VERDICT" "$PR" "${RC_OUT:0:300}" >&2
      [[ "$VERDICT" == "approved" ]] && { echo "The approval is NOT live (no loom:pr applied). Re-run this command; the gate dedupes the comment and retries the arbitration." >&2; exit 8; } ;; # changes-requested: labels below, the safe side
 esac
-apply_verdict_labels "$VERDICT" || exit 8
+LABELS_RC=0
+apply_verdict_labels "$VERDICT" || LABELS_RC=$?
 # Post-label re-arbitration (#10581): the reconcile above ran BEFORE the label
 # write, and another host can post a changes-requested verdict in between. Re-read
-# once the approval's labels are on: a rival that landed since then supersedes it
-# (labels flipped back); an unreadable re-read withdraws loom:pr rather than leave
-# a possibly-stale approval actionable. Any rival posting after this read applies
-# its own labels after ours, so the newest verdict's labels always end up last.
+# after the attempt even if verification failed, because the writes may already
+# have removed a rival's changes-requested label. Restore a superseding rejection
+# at the pinned head. If arbitration is unreadable, withdraw the unconfirmed
+# approval at that head.
 if [[ "$VERDICT" == "approved" ]]; then
   RC2_RC=0; RC2_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-reconcile "$PR" --repo "$REPO" --verdict "$VERDICT" --sha "$SHA" --seen-opposite "$SEEN_OPP" --seen-same-max-id "$SEEN_SAME" --nonce "$NONCE" 2>&1)" || RC2_RC=$?
   case "$RC2_RC:$RC2_OUT" in
@@ -889,6 +898,10 @@ if [[ "$VERDICT" == "approved" ]]; then
        fi
        exit 8 ;;
   esac
+fi
+if [[ "$LABELS_RC" -ne 0 ]]; then
+  label_transition_failed "$VERDICT"
+  exit 8
 fi
 
 # --- Release the Judge lease once the verdict is posted (#13264) ------------
