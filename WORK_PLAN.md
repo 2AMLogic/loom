@@ -7,11 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-15T23:36:36Z (snapshot; compare against live labels)_
+_Generated: 2026-12-16T03:35:11Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
+- **#16995**: fix: track non-literal pushd/popd spellings in the guard cwd tracker *(held: champion merge-risk hold)*
 - **#17003**: fix(guard): ignore pushd/popd words on quoted continuation lines *(held: champion merge-risk hold)*
 - **#17079**: fix(guard): model escaped quotes in the catastrophic comment masker *(held: champion merge-risk hold: merge order)*
 - **#17406**: Check second-runtime proof before a targeted Judge skips an approved PR *(held: champion merge-risk hold)*
@@ -75,7 +76,7 @@ _None._
 - **#16738**: observability queue: every ack rewrites the whole journal file — heavy disk churn while the queue sits at capacity — open PR #16756 (held)
 - **#16928**: guard-destructive-generic.sh: an escaped quote ends a quoted span early in mask_catastrophic_comment_lines(), so a '#'-led line after a continuation is masked although live (catastrophic tier) — open PR #17079 (held)
 - **#16941**: guard-destructive-generic.sh: a force op that is the first command of a substitution in assignment position, or follows a cd inside one, is never seen (X=$(git -C MAIN reset --hard HEAD) allows where the bare form asks) (force-op scope) — open PR #16977 (held)
-- **#16962**: guard-destructive-generic.sh: a pushd / popd that is not the literal bare word is not tracked by the write-confinement cwd tracker ("pushd" MAIN && echo hi > f allows) (worktree confinement) — open PR #16995 (in review)
+- **#16962**: guard-destructive-generic.sh: a pushd / popd that is not the literal bare word is not tracked by the write-confinement cwd tracker ("pushd" MAIN && echo hi > f allows) (worktree confinement) — open PR #16995 (held)
 - **#16964**: guard-destructive-generic.sh: a pushd / popd word on a quoted continuation line runs the write-confinement cwd tracker (worktree confinement) — open PR #17003 (held)
 - **#16989**: guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement) — open PR #17308 (held)
 - **#17011**: guard-destructive-generic.sh: a cd / pushd in a pipeline element or a background job is tracked although it changes no cwd in the parent shell (cd /tmp | cat; echo hi > f allows) (worktree confinement) — open PR #17066 (held)
@@ -100,8 +101,6 @@ Issues currently being built (`loom:building`).
 - **#17411**: Claude step exits 0 with no outcome when /loom:<role> does not resolve; nothing reports that the role never ran
 - **#17429**: forge grant-widening cannot evaluate large text diffs when GitHub omits the patch
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
-- **#17447**: Operator grant for one more cycle on a rework-capped PR (thrash bound / Doctor-cycle cap)
-- **#17451**: workspace_resync logs a WARN every 60s pass for workspaces already in active backoff
 
 ## PRs Awaiting Review
 
@@ -109,13 +108,13 @@ PRs waiting on Judge (`loom:review-requested`).
 
 - **#14612**: fix: launch eager reclaim detached so it cannot hold back a work-finder tick *(held)*
 - **#16695**: fix: back off transient Z.ai refusals per pool key *(held)*
-- **#16995**: fix: track non-literal pushd/popd spellings in the guard cwd tracker
 - **#17148**: fix(guard): judge write operands behind an escaped separator *(held)*
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
+- **#16995**: fix: track non-literal pushd/popd spellings in the guard cwd tracker — closes #16962 *(held: champion merge-risk hold)*
 - **#17003**: fix(guard): ignore pushd/popd words on quoted continuation lines — closes #16964 *(held: champion merge-risk hold)*
 - **#17079**: fix(guard): model escaped quotes in the catastrophic comment masker — closes #16928 *(held: champion merge-risk hold: merge order)*
 - **#17406**: Check second-runtime proof before a targeted Judge skips an approved PR *(held: champion merge-risk hold)*
@@ -256,8 +255,6 @@ Issues carrying `loom:curated`.
 - **#17429**: forge grant-widening cannot evaluate large text diffs when GitHub omits the patch *(curated)*
 - **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage *(curated)* *(held)*
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work} *(curated)*
-- **#17447**: Operator grant for one more cycle on a rework-capped PR (thrash bound / Doctor-cycle cap) *(curated)*
-- **#17451**: workspace_resync logs a WARN every 60s pass for workspaces already in active backoff *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -278,15 +275,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 7 |
+| Operator merge-risk holds | 8 |
 | Very important | 4 |
 | Important | 22 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 11 |
+| In Progress (`loom:building`) | 9 |
 | Held, no other bucket | 32 |
-| PRs awaiting review | 4 |
-| Approved PRs awaiting merge | 7 |
-| Curated | 130 |
+| PRs awaiting review | 3 |
+| Approved PRs awaiting merge | 8 |
+| Curated | 128 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 8 |
 <!-- guide:plan-body:end -->
