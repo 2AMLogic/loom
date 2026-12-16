@@ -438,7 +438,9 @@ struct Candidate {
 /// workspace records its disposition in `report.reason`. Abnormal stops
 /// ([`Self::Offline`], [`Self::Breaker`], [`Self::Deadline`]) warn per
 /// workspace; routine per-pass pacing ([`Self::Budget`], [`Self::AttemptSlot`])
-/// logs per workspace at DEBUG with one per-pass INFO summary (#17383). The
+/// logs per workspace at DEBUG with one per-pass INFO summary (#17383). A
+/// workspace skipped for an active backoff alone is DEBUG too, with no summary
+/// (#17451): its diagnostic was logged, and alerted, when it failed. The
 /// classification half owns [`Self::Budget`]; the rest are the write half's
 /// early stops.
 #[derive(Debug, Clone, Copy)]
@@ -577,6 +579,9 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], mode: Mode, memory: &mut Memory) ->
     let mut reports: Vec<Option<WorkspaceReport>> = vec![None; count];
     // Why each workspace was left for a later pass, when it was (#14848).
     let mut wait: Vec<Option<Wait>> = vec![None; count];
+    // Which workspaces classification skipped for an active backoff alone
+    // (#17451): nothing was tried for them this pass.
+    let mut backing_off = vec![false; count];
     let mut candidates = Vec::new();
     let mut resume = None;
     for step in 0..count {
@@ -588,13 +593,14 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], mode: Mode, memory: &mut Memory) ->
             resume = Some(index);
         }
         let nwo = names.get(index).cloned().flatten();
-        let (report, found) = if resume.is_some() {
+        let (report, found, in_backoff) = if resume.is_some() {
             wait[index] = Some(Wait::Budget);
-            (carried(root, nwo, memory), None)
+            (carried(root, nwo, memory), None, false)
         } else {
             let head = asked.remove(root).unwrap_or(Asked::No);
             classify(env, root, nwo, head, gate, memory, &mut scan)
         };
+        backing_off[index] = in_backoff;
         if let Some((nwo, branch, commit)) = found {
             candidates.push(Candidate {
                 index,
@@ -690,7 +696,11 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], mode: Mode, memory: &mut Memory) ->
                 });
             }
             let why = report.reason.as_deref().unwrap_or("no reason recorded");
-            let level = match (host_refusal.is_none() && !had_reason, wait[index]) {
+            // A skip for an active backoff alone repeats a diagnostic that was
+            // logged, and alerted, when the failure happened (#17451). A host
+            // refusal, or anything this pass recorded afresh, is still WARN.
+            let routine = host_refusal.is_none() && (backing_off[index] || !had_reason);
+            let level = match (routine, wait[index]) {
                 (true, Some(Wait::AttemptSlot)) => {
                     deferred_slot += 1;
                     log::Level::Debug
@@ -699,6 +709,7 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], mode: Mode, memory: &mut Memory) ->
                     deferred_budget += 1;
                     log::Level::Debug
                 }
+                (true, None) if backing_off[index] => log::Level::Debug,
                 _ => log::Level::Warn,
             };
             log::log!(
@@ -852,6 +863,9 @@ fn record_failure_at(
 
 /// Classify one workspace. The second value is set for a stale workspace that
 /// could be resynced: its repo, default branch and the commit that was read.
+/// The third says classification skipped the workspace because an earlier
+/// failure is still in backoff (#17451): nothing was tried for it this pass,
+/// and the report carries that failure's detail.
 fn classify(
     env: &Env<'_>,
     root: &Path,
@@ -860,12 +874,12 @@ fn classify(
     gate: std::result::Result<(), NotCurrent>,
     memory: &mut Memory,
     scan: &mut Scan,
-) -> (WorkspaceReport, Option<(String, String, String)>) {
+) -> (WorkspaceReport, Option<(String, String, String)>, bool) {
     let mut report = report_for(root);
     let skip = |mut report: WorkspaceReport, why: &str| {
         report.state = WState::Skipped;
         report.reason = Some(why.to_string());
-        (report, None)
+        (report, None, false)
     };
     if crate::init::is_loom_source_repo(root) {
         // Self-heal the gitignored dogfood symlinks (#11681): a source-repo
@@ -911,7 +925,7 @@ fn classify(
             report.refusal.clone_from(&b.refusal);
             report.reason =
                 Some(format!("backoff until {}: {}", stamp(b.next_attempt), b.last_error));
-            return (report, None);
+            return (report, None, true);
         }
     }
     // A pass that has stopped asking (three remotes in a row did not answer)
@@ -927,7 +941,7 @@ fn classify(
             if answered && found.is_none() {
                 memory.clear_refused(root);
             }
-            (report, found.map(|(branch, commit)| (nwo, branch, commit)))
+            (report, found.map(|(branch, commit)| (nwo, branch, commit)), false)
         }
         Err(e) => {
             if let Some(low) = e.downcast_ref::<git::LowDisk>() {
@@ -945,7 +959,7 @@ fn classify(
                     report = offline;
                 }
                 report.reason = Some(format!("low-disk: {}", low.0));
-                return (report, None);
+                return (report, None, false);
             }
             // Which kind of failure: the remote did not answer (the host's,
             // reported once for the pass), the remote or the forge refused
@@ -968,7 +982,7 @@ fn classify(
                 }
             }
             record_failure(env, &mut report, kind, &detail, memory, &mut scan.alerts);
-            (report, None)
+            (report, None, false)
         }
     }
 }

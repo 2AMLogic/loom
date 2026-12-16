@@ -57,6 +57,7 @@
 //! | PR `loom:pr` + `loom:blocked` + a waiting protected hold, no newer park record in the body, Doctor cycle not capped, the newest verdict an approval one runtime short of the two-runtime proof (#16709, #17365) | Judge (independent second review, on another runtime) |
 //! | PR `loom:pr` + `loom:blocked` + trusted Champion hold marker, no newer park record in the body | Champion hold re-evaluation |
 //! | PR `loom:changes-requested` + `loom:blocked` + hold marker, Doctor cycle not capped, no newer park record in the body | Doctor |
+//! | the same, Doctor cycle capped (either cap), with an operator's one-cycle grant for the PR's live head (#17447) | Doctor, under the grant: the spawn consumes it |
 //! | PR `loom:review-requested` + `loom:blocked` + hold marker | Judge |
 //! | any other blocked PR | pass `blocked` |
 //! | PR `loom:changes-requested` | Doctor |
@@ -109,6 +110,15 @@
 //!   held PR — makes the held approval and the Doctor repair pass `blocked`.
 //!   A trusted release acknowledgement followed by a re-armed critical-file
 //!   hold retires parks dated before the release (#17037, #17365).
+//! - **A cycle grant.** An operator's grant (#17447, `champion_hold::doctor_grant`)
+//!   is read from the PR's trusted comments and bound to the PR's live head
+//!   by the gather. It lifts one thing: the cap (the Doctor-cycle cap or the
+//!   thrash bound) that keeps a held PR in Doctor shape out of the Doctor
+//!   draw, and the recovery pass's `loom:operator` routing that goes with
+//!   it. A frozen PR, a superseding park record, a linked issue's hold and
+//!   an operator label with no recommendation on record pass as before; the
+//!   grant never yields Judge or Champion merge, and an uncapped PR's
+//!   ordinary Doctor step carries none.
 //! - **Triage.** An unlabelled PR (hand-opened, or a role stopped before
 //!   labelling it) is Champion's, not Judge's (#12499): Champion adds
 //!   `loom:review-requested`, or blocks it with a reason, or asks the
@@ -320,6 +330,11 @@ pub struct PullMarkers {
     /// Champion must inspect a legacy hold or retry its same-head safeguards.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry_protected: bool,
+    /// The standing ratification hold's Doctor handoff is still pending
+    /// ([`crate::champion_hold::ratification_handoff_pending`]): Champion
+    /// retries it, and no PR input records whether the retry can succeed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_ratification: bool,
     /// Doctor must not be drawn for this held PR: the Doctor-cycle cap was
     /// hit after the latest hold ([`crate::champion_hold::doctor_cycle_capped`]),
     /// or the multi-reviewer thrash bound fired on the same comments
@@ -341,6 +356,19 @@ pub struct PullMarkers {
     /// (#12933); `None` for a legacy hold, which is redrawn once.
     #[serde(default)]
     pub hold_auth: Option<String>,
+    /// A trusted comment after the newest hold notice requests another look.
+    /// Dispatch bookkeeping and Champion's own notices do not count.
+    #[serde(default)]
+    pub newer_hold_input: bool,
+    /// Trusted thread identity for a release at the same head, excluding leases.
+    #[serde(skip)]
+    pub hold_thread: Option<String>,
+    /// The last known markers identify the hold after a failed thread refresh.
+    #[serde(skip)]
+    pub hold_thread_stale: bool,
+    /// Creation time of that notice, used to order formal reviews against it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The independent second review the verdict record still asks for
     /// (#16709, [`crate::verdict_gate::independent::second_review_wanted`]):
     /// the approved head and the runtimes that already approved it.
@@ -356,13 +384,44 @@ pub struct PullMarkers {
     /// recovery flag completes cannot cancel its own Doctor handoff.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub explicit_cycle_cap: bool,
+    /// The Capped-PR Recovery Pass routed this held PR to the operator
+    /// (#11905, [`crate::champion_hold::capped_hold_routed`]): its
+    /// `loom:operator` is the cap's routing, which a cycle grant supersedes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capped_routed: bool,
+    /// An operator's one-cycle grant stands on a capped PR (#17447,
+    /// [`crate::champion_hold::doctor_grant`]): authorized and not yet
+    /// consumed. Whether its head is the PR's is checked against the
+    /// listing ([`PullMarkers::bind_cycle_grant`]); the cap alone then
+    /// admits one Doctor pass. `None` after a failed thread refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_grant: Option<crate::champion_hold::doctor_grant::Grant>,
+    /// Earlier unspent grants displaced by a later operator grant. Only
+    /// the gather's transition telemetry needs these, never the draw.
+    #[serde(skip)]
+    pub superseded_grants: Vec<crate::champion_hold::doctor_grant::Grant>,
+    /// Current head is the exact repair submitted by the granted Doctor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grant_review: bool,
+    /// The latest grant was consumed (#17447): what the thread says about
+    /// its cycle, for the gather's close pass
+    /// (`crate::step_dispatch::doctor_grant`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_cycle: Option<crate::champion_hold::doctor_grant::Consumed>,
 }
 
 pub use crate::verdict_gate::independent::SecondReview;
 
-/// One repository's lanes this tick.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Repository facts used to classify a tick.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoInput {
+    /// The base repository's `owner/repo` for qualified issue links. An
+    /// omitted slug allows bare local references only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub slug: String,
+    /// Whether this repository is on GitHub.com, where full issue URLs can link it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub github_issue_urls: bool,
     /// `main` counts as red ([`super::RedMainLane::is_red`]).
     #[serde(default)]
     pub main_red: bool,
@@ -411,6 +470,9 @@ pub struct Item {
     /// ([`PullMarkers::hold_auth`]); telemetry only (#13029), never a draw term.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_auth: Option<String>,
+    /// Release evidence read by gather for a Champion hold re-evaluation.
+    #[serde(skip)]
+    pub hold_observation: Option<crate::step_dispatch::reeval_ladder::HoldObservation>,
     /// This item's PR is in the Judge or Doctor lane, even if it passes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pr_review: bool,
@@ -419,8 +481,8 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator_hold_issue: Option<u32>,
     /// What the draw saw of the step's PR (#16722): set by the step tick's
-    /// gather for a step compared by input, from reads it already made, and
-    /// sent with the captain claim. Never a draw term; not serialized.
+    /// gather from reads it already made and sent with the captain claim.
+    /// A verified Champion release can carry just the head and release evidence.
     #[serde(skip)]
     pub inputs: Option<crate::step_dispatch::input_fingerprint::InputFingerprint>,
     /// #16709: set on a Judge step drawn as an independent second review;
@@ -428,6 +490,12 @@ pub struct Item {
     /// head against the PR's live head (`step_dispatch::gather`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_review: Option<SecondReview>,
+    /// #17447: set on a Doctor step the cap alone would have refused, drawn
+    /// under an operator's one-cycle grant at the PR's current head; the
+    /// spawn consumes the grant before the session launches and carries its
+    /// scope to Doctor. `None` on every other step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_grant: Option<crate::champion_hold::doctor_grant::Grant>,
 }
 
 impl Item {
@@ -679,10 +747,12 @@ pub fn classify(inputs: &Inputs) -> Vec<Item> {
         .iter()
         .map(|p| {
             let linked = linked_issues(
+                &inputs.repo.slug,
                 p.body.as_deref(),
                 p.head_ref.as_deref(),
                 p.same_repo,
                 p.author_untrusted,
+                inputs.repo.github_issue_urls,
             );
             let open = linked
                 .into_iter()
@@ -851,36 +921,38 @@ fn classify_item(
     let issue_labels = issue
         .map(|i| canonical_labels(&i.labels))
         .unwrap_or_default();
-    let linked_labels: Vec<Vec<String>> =
-        linked.iter().map(|i| canonical_labels(&i.labels)).collect();
     let pr_labels = pr.map(|p| canonical_labels(&p.labels)).unwrap_or_default();
     let lane = if inputs.repo.main_red && issue.is_some_and(|i| i.red_fix) {
         Lane::RedMain
     } else {
         Lane::Normal
     };
-    let linked_hold = pr_links.and_then(|links| {
-        linked_operator_hold(links, pr.is_some_and(|p| p.linkage_unverified), |n| {
-            linked
-                .iter()
-                .any(|i| i.number == n && super::is_operator_hold(&i.labels))
-        })
-    });
+    let linked_labels = LinkedIssueLabels::new(
+        linked.iter().map(|i| (i.number, i.labels.as_slice())),
+        pr_links,
+        pr.is_some_and(|p| p.linkage_unverified),
+    );
     let operator_on_pr = super::is_operator_hold(&pr_labels);
-    let holding_issue = match linked_hold {
-        Some(LinkedOperatorHold::JoinedIssue(number)) if !operator_on_pr => Some(number),
+    let routing_opened = operator_on_pr
+        && pr.is_some_and(|p| p.markers.capped_routed && p.granted_doctor(&pr_labels));
+    let holding_issue = match linked_labels.operator_hold {
+        Some(LinkedOperatorHold::JoinedIssue(number)) if !operator_on_pr || routing_opened => {
+            Some(number)
+        }
         _ => None,
     };
-    let labels = Labels {
-        operator_held: operator_on_pr
-            || (pr_links.is_none() && super::is_operator_hold(&issue_labels))
-            || holding_issue.is_some(),
-        operator_link_unverified: linked_hold == Some(LinkedOperatorHold::Unverified),
-        issue: &issue_labels,
-        linked: &linked_labels,
-        pr: &pr_labels,
+    let direct_operator_hold = (operator_on_pr && !routing_opened)
+        || (pr_links.is_none() && super::is_operator_hold(&issue_labels));
+    let (state, verdict) = match linked_labels.label_pass(
+        &pr_labels,
+        direct_operator_hold,
+        pr.is_some(),
+        &inputs.host.extra_skip_labels,
+        None,
+    ) {
+        Some((state, reason)) => (state, Verdict::Pass(reason)),
+        None => decide(issue, pr, &issue_labels, &pr_labels, shared, inputs),
     };
-    let (state, verdict) = decide(issue, pr, &labels, shared, inputs);
     let lane = match verdict {
         Verdict::Step(Step::Builder) if state == ItemState::Blocked => Lane::Capability,
         _ => lane,
@@ -893,6 +965,7 @@ fn classify_item(
         lane,
         send_back: issue.is_some_and(|i| i.markers.send_back),
         story_points: None,
+        hold_observation: None,
         hold_auth: pr.and_then(|p| p.markers.hold_auth.clone()),
         pr_review: !shared && is_review_pr(&pr_labels),
         inputs: None,
@@ -908,53 +981,99 @@ fn classify_item(
                     && has(&pr_labels, APPROVED)
             })
             .and_then(|p| p.markers.second_review.clone()),
+        // #17447: the grant rides only on the Doctor step the cap would
+        // have refused, so an uncapped PR's ordinary Doctor step never
+        // consumes a grant that happens to stand on it.
+        cycle_grant: match verdict {
+            Verdict::Step(Step::Doctor) if pr.is_some_and(|p| p.markers.doctor_cycle_capped) => {
+                pr.and_then(|p| p.markers.cycle_grant.clone())
+            }
+            _ => None,
+        },
     }
 }
 
-/// One item's canonical labels.
-struct Labels<'a> {
-    /// The item's own issue.
-    issue: &'a [String],
-    /// The open issues read by the frozen, hard exclusion and claim gates.
-    linked: &'a [Vec<String>],
-    operator_held: bool,
-    operator_link_unverified: bool,
-    /// The item's PR.
-    pr: &'a [String],
+/// Live labels of the open issues linked to one item. Both step dispatch and
+/// a targeted protected Judge apply the same label gates before admitting it.
+#[derive(Clone, Default)]
+pub(crate) struct LinkedIssueLabels {
+    labels: Vec<Vec<String>>,
+    operator_hold: Option<LinkedOperatorHold>,
 }
 
-/// The §4.1 table, in order (module docs).
+impl LinkedIssueLabels {
+    pub(crate) fn new<'a>(
+        issues: impl Iterator<Item = (u32, &'a [String])>,
+        links: Option<&BTreeMap<u32, LinkageKind>>,
+        linkage_unverified: bool,
+    ) -> Self {
+        let mut held = BTreeSet::new();
+        let labels = issues
+            .map(|(number, labels)| {
+                if super::is_operator_hold(labels) {
+                    held.insert(number);
+                }
+                canonical_labels(labels)
+            })
+            .collect();
+        let operator_hold = links.and_then(|links| {
+            linked_operator_hold(links, linkage_unverified, |n| held.contains(&n))
+        });
+        Self {
+            labels,
+            operator_hold,
+        }
+    }
+
+    /// Evaluate the direct and linked labels in dispatcher priority order.
+    /// A Judge may reattach to its own PR claim, never to a linked issue's claim.
+    pub(crate) fn label_pass(
+        &self,
+        pr: &[String],
+        direct_operator_hold: bool,
+        pr_open: bool,
+        skips: &[String],
+        own_pr_claim: Option<&str>,
+    ) -> Option<(ItemState, PassReason)> {
+        use PassReason as P;
+        let any = |f: &dyn Fn(&[String]) -> bool| f(pr) || self.labels.iter().any(|l| f(l));
+        if any(&|l| has(l, FROZEN)) {
+            return Some((ItemState::Frozen, P::Frozen));
+        }
+        if direct_operator_hold
+            || matches!(self.operator_hold, Some(LinkedOperatorHold::JoinedIssue(_)))
+        {
+            return Some((ItemState::Operator, P::Operator));
+        }
+        if self.operator_hold == Some(LinkedOperatorHold::Unverified) {
+            return Some((ItemState::Operator, P::OperatorLinkUnverified));
+        }
+        if any(&crate::hard_exclusion::is_hard_excluded) {
+            return Some((ItemState::Excluded, P::HardExclusion));
+        }
+        if any(&|l| has_host_skip_label(l, skips)) {
+            return Some((ItemState::Excluded, P::HostSkipLabel));
+        }
+        if is_claimed(pr, true, own_pr_claim)
+            || self.labels.iter().any(|l| is_claimed(l, pr_open, None))
+        {
+            return Some((ItemState::Claimed, P::Claimed));
+        }
+        None
+    }
+}
+
+/// The §4.1 table after the shared label gates, in order (module docs).
 fn decide(
     issue: Option<&IssueInput>,
     pr: Option<&PullInput>,
-    labels: &Labels<'_>,
+    issue_labels: &[String],
+    pr_labels: &[String],
     shared: bool,
     inputs: &Inputs,
 ) -> (ItemState, Verdict) {
     use PassReason as P;
     let pass = |s: ItemState, r: PassReason| (s, Verdict::Pass(r));
-    let any = |f: &dyn Fn(&[String]) -> bool| f(labels.pr) || labels.linked.iter().any(|l| f(l));
-
-    if any(&|l| has(l, FROZEN)) {
-        return pass(ItemState::Frozen, P::Frozen);
-    }
-    if labels.operator_held {
-        return pass(ItemState::Operator, P::Operator);
-    }
-    if labels.operator_link_unverified {
-        return pass(ItemState::Operator, P::OperatorLinkUnverified);
-    }
-    if any(&crate::hard_exclusion::is_hard_excluded) {
-        return pass(ItemState::Excluded, P::HardExclusion);
-    }
-    let skips = &inputs.host.extra_skip_labels;
-    if !skips.is_empty() && any(&|l| l.iter().any(|x| skips.contains(x))) {
-        return pass(ItemState::Excluded, P::HostSkipLabel);
-    }
-    let pr_open = pr.is_some();
-    if is_claimed(labels.pr, true) || labels.linked.iter().any(|l| is_claimed(l, pr_open)) {
-        return pass(ItemState::Claimed, P::Claimed);
-    }
     if let Some(pr) = pr {
         if pr.queued {
             return pass(ItemState::Queued, P::Queued);
@@ -962,12 +1081,12 @@ fn decide(
         if shared {
             return pass(ItemState::SharedPr, P::SharedPr);
         }
-        return decide_pr(pr, labels.pr);
+        return decide_pr(pr, pr_labels);
     }
     let Some(issue) = issue else {
         return pass(ItemState::NoStage, P::NoStage);
     };
-    decide_issue(issue, labels.issue, &inputs.host)
+    decide_issue(issue, issue_labels, &inputs.host)
 }
 
 /// Doctor candidates with a stackable or unknown base need a trusted thread
@@ -980,7 +1099,7 @@ pub(crate) fn needs_orphan_stack_markers(labels: &[String], base: Option<&str>) 
 }
 
 /// The PR rows of the table.
-fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
+pub(crate) fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
     let step = |s: ItemState, st: Step| (s, Verdict::Step(st));
     let changes_requested = has(labels, CHANGES_REQUESTED);
     let conflict_repair = changes_requested && has(labels, MERGE_CONFLICT);
@@ -1015,16 +1134,25 @@ fn decide_pr(pr: &PullInput, labels: &[String]) -> (ItemState, Verdict) {
         // A newer park record in the body (an operator's `by=human` park)
         // supersedes the hold: the PR is parked for a person, not repaired
         // (#17037).
-        if hold
+        // #17447: an operator's one-cycle grant admits one Doctor step past
+        // either cap (the Doctor-cycle cap or the thrash bound) and past
+        // the recovery pass's operator routing; the gather has bound it to
+        // the PR's live head, and the spawn consumes it before Doctor runs.
+        let ordinary = hold
+            && !pr.markers.hold_thread_stale
             && !pr.markers.doctor_cycle_capped
-            && !orphan_replaced
-            && !orphan_markers_unknown
-            && crate::champion_hold::doctor_shape(labels)
             && !superseded
-        {
+            && crate::champion_hold::doctor_shape(labels);
+        if (ordinary || pr.granted_doctor(labels)) && !orphan_replaced && !orphan_markers_unknown {
             return step(ItemState::Held, Step::Doctor);
         }
-        if hold && crate::champion_hold::judge_shape(labels) {
+        if (hold
+            || (pr.markers.grant_review
+                && pr
+                    .markers
+                    .grant_park_allows(pr.body.as_deref().unwrap_or_default())))
+            && crate::champion_hold::judge_shape(labels)
+        {
             return step(ItemState::Held, Step::Judge);
         }
         return (ItemState::Blocked, Verdict::Pass(PassReason::Blocked));
@@ -1152,19 +1280,25 @@ fn is_proposal(labels: &[String]) -> bool {
     })
 }
 
-/// A live claim among `labels`: any registry `claim` label, except the issue's
-/// `loom:building` once a PR is open (it stays until the closing merge).
-fn is_claimed(labels: &[String], building_is_not_a_claim: bool) -> bool {
+fn has_host_skip_label(labels: &[String], skips: &[String]) -> bool {
+    !skips.is_empty() && labels.iter().any(|label| skips.contains(label))
+}
+
+/// A registry claim label blocks work, except `loom:building` once a PR is
+/// open (it stays until the closing merge) and the caller's own claim label.
+fn is_claimed(labels: &[String], pr_open: bool, own_claim_label: Option<&str>) -> bool {
     let claims = Registry::embedded().with_kind("claim");
-    labels
-        .iter()
-        .any(|l| claims.contains(&l.as_str()) && !(building_is_not_a_claim && l == BUILDING))
+    labels.iter().any(|l| {
+        claims.contains(&l.as_str())
+            && !(pr_open && l == BUILDING)
+            && Some(l.as_str()) != own_claim_label
+    })
 }
 
 /// `labels` with every retired name read as its replacement (dropped when it
 /// has none), and the replacement's `also_remove` labels dropped (#11795,
 /// #11860), through the registry.
-fn canonical_labels(labels: &[String]) -> Vec<String> {
+pub(crate) fn canonical_labels(labels: &[String]) -> Vec<String> {
     let reg = Registry::embedded();
     let mut out: Vec<String> = Vec::with_capacity(labels.len());
     let mut drop: BTreeSet<String> = BTreeSet::new();
@@ -1323,6 +1457,10 @@ impl IssueMarkers {
 }
 
 impl PullMarkers {
+    pub(crate) fn grant_park_allows(&self, body: &str) -> bool {
+        crate::champion_hold::grantable_park(body, self.champion_hold, self.blocked_release_at)
+    }
+
     /// From a PR's trusted comments, the thrash bound at its default length
     /// ([`crate::champion_hold::review_thrash::DEFAULT_HEADS`]).
     #[must_use]
@@ -1352,9 +1490,16 @@ impl PullMarkers {
         // Its review stamp wakes Champion on new key evidence, and Champion
         // applies the author/session gate before routing to Doctor.
         let protected = standing.map_or(ProtectedHold::Bound, |kind| protected_hold(bodies, kind));
-        let record = champion_hold::hold_at_reviewed_head(bodies, trusted.records(), nwo, pr);
-        let (hold_head, hold_auth) = record.unzip();
-        let thrash = champion_hold::review_thrash::read(bodies, thrash_heads);
+        let (hold_head, hold_auth) = champion_hold::unreleased_hold(bodies).unzip();
+        let reviews = hold_head.as_deref().and_then(|head| {
+            champion_hold::ratification_reviews(bodies, trusted.records(), nwo, pr, head)
+        });
+        let (hold_at, newer_hold_input) = champion_hold::hold_inputs(trusted.records());
+        let thrash = champion_hold::review_thrash::read_for_pr(
+            bodies,
+            thrash_heads,
+            Some(&format!("{nwo}#{pr}")),
+        );
         let stopped = thrash.thrash.is_some();
         let record_due = thrash.record_due;
         let explicit_cycle_cap = champion_hold::doctor_cycle_capped(bodies);
@@ -1363,11 +1508,21 @@ impl PullMarkers {
             champion_hold: standing.is_some(),
             blocked_release_at: champion_hold::blocked_release_at(trusted.records()),
             retry_protected: protected != ProtectedHold::Bound && !doctor_cycle_capped,
+            retry_ratification: champion_hold::ratification_handoff_pending(bodies),
             doctor_cycle_capped,
             explicit_cycle_cap,
             thrash_record_due: thrash.thrash.filter(|_| record_due),
             hold_head,
             hold_auth: hold_auth.flatten(),
+            hold_thread_stale: false,
+            newer_hold_input: newer_hold_input || reviews.as_ref().is_some_and(|r| r.changed),
+            hold_thread: hold_at.and_then(|_| {
+                crate::step_dispatch::input_fingerprint::hold_comments(
+                    trusted.records(),
+                    reviews.as_ref().map(|r| r.stamp.as_str()),
+                )
+            }),
+            hold_at,
             second_review: match protected {
                 ProtectedHold::Waiting(head) if !doctor_cycle_capped => {
                     crate::verdict_gate::independent::second_review_wanted(trusted.records(), &head)
@@ -1375,6 +1530,56 @@ impl PullMarkers {
                 _ => None,
             },
             orphan_stack_replaced: Some(crate::orphan_replace::replaced_by(bodies).is_some()),
+            capped_routed: champion_hold::capped_hold_routed(bodies),
+            cycle_grant: None,
+            superseded_grants: Vec::new(),
+            grant_cycle: None,
+            grant_review: false,
+        }
+    }
+
+    /// Read the cycle grant (#17447) off the same trusted comments under
+    /// `policy`: a standing grant ([`Self::cycle_grant`]) and the latest
+    /// consumption's cycle ([`Self::grant_cycle`]). Only an operator's
+    /// grant stands; the head it names is bound by
+    /// [`Self::bind_cycle_grant`], against the listing.
+    #[must_use]
+    pub fn with_cycle_grant(
+        mut self,
+        trusted: &TrustedComments,
+        policy: &crate::comment_trust::TrustPolicy,
+        block_id: &str,
+    ) -> Self {
+        let reading = crate::champion_hold::doctor_grant::read(trusted.records(), policy, block_id);
+        // The close or a cancelled launch can reapply inbox routing after
+        // the original recommendation. Its edit is the routing acknowledgement.
+        self.capped_routed |= trusted.records().iter().any(|r| {
+            r["body"]
+                .as_str()
+                .is_some_and(crate::champion_hold::doctor_grant::restored_routing)
+                && r["updated_at"]
+                    .as_str()
+                    .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
+                    .is_some_and(|updated| self.hold_at.is_none_or(|hold| updated >= hold))
+        });
+        self.cycle_grant = reading.standing;
+        self.superseded_grants = reading.superseded;
+        self.grant_cycle = reading.consumed;
+        self
+    }
+
+    /// Bind the standing grant to the PR's live `head`, as the open-PR
+    /// listing gave it: a grant for another head, or an unknown head (fail
+    /// closed), admits nothing and is dropped here.
+    pub fn bind_cycle_grant(&mut self, head: Option<&str>) {
+        if let Some(cycle) = &self.grant_cycle {
+            // A failed cap write cannot reopen Doctor on this classification.
+            // The consumed head stays spent even if a fresh hold resets the old cap.
+            self.doctor_cycle_capped |= cycle.stops_doctor_at(head);
+            self.grant_review = cycle.review_at(head);
+        }
+        if self.cycle_grant.as_ref().is_some_and(|g| !g.is_at(head)) {
+            self.cycle_grant = None;
         }
     }
 }
@@ -1386,6 +1591,20 @@ pub(crate) fn branch_metadata_unverified(row: &crate::forge_pull_listing::RestPu
 }
 
 impl PullInput {
+    fn granted_doctor(&self, labels: &[String]) -> bool {
+        self.markers.cycle_grant.is_some()
+            && self.markers.doctor_cycle_capped
+            && crate::champion_hold::doctor_shape_granted(labels)
+            && (!super::is_operator_hold(labels)
+                || (self.markers.capped_routed
+                    && !crate::operator_decision::render::has_decision_block(
+                        self.body.as_deref().unwrap_or_default(),
+                    )))
+            && self
+                .markers
+                .grant_park_allows(self.body.as_deref().unwrap_or_default())
+    }
+
     /// From an open-PR listing row of `owner_repo`, with the trust facts the
     /// open-PR guard reads (`policy`), merge-queue membership and markers.
     #[must_use]

@@ -28,10 +28,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use loom_daemon::disk_headroom::path_free_gb;
 use serde_json::{json, Value};
 
 mod common;
-mod exec_support;
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_loom-daemon");
 const WORKFLOW_HOOK: &str =
@@ -661,6 +661,7 @@ fn refused_child_leaves_the_unmarked_session_directory_intact() {
 
 #[test]
 fn guards_status_probes_the_effective_scratch_volume_from_a_subdirectory() {
+    const WARN_FREE_GB: u64 = 1;
     let f = Fixture::new();
     let src = f.repo.join("src");
     let config_root = f.root.path().join("configured-volume");
@@ -668,7 +669,6 @@ fn guards_status_probes_the_effective_scratch_volume_from_a_subdirectory() {
     let settings = f.root.path().join("settings-volume");
     for dir in [
         &src,
-        &config_root,
         &inherited,
         &settings,
         &f.repo.join(".loom"),
@@ -676,54 +676,56 @@ fn guards_status_probes_the_effective_scratch_volume_from_a_subdirectory() {
     ] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    let config = json!({"guards":{"scratchRoot":config_root}, "autonomous":{"worktreeReaper":{"diskWarnFreeGb":5}}});
+    // On Linux procfs provides a distinct volume with zero available space
+    // without changing mounts or allocating blocks.
+    if cfg!(target_os = "linux") {
+        std::os::unix::fs::symlink("/proc", &config_root).unwrap();
+        assert_eq!(path_free_gb(&config_root), Some(0));
+    } else {
+        std::fs::create_dir(&config_root).unwrap();
+    }
+    let config = json!({
+        "guards": {"scratchRoot": config_root},
+        "autonomous": {"worktreeReaper": {"diskWarnFreeGb": WARN_FREE_GB}},
+    });
     std::fs::write(f.repo.join(".loom/config.json"), config.to_string()).unwrap();
 
-    let bin = f.root.path().join("bin");
-    exec_support::write_executable(
-        &bin.join("df"),
-        r#"#!/bin/sh
-case "$2" in
-    */configured-volume) free=0 ;;
-    */launcher-volume|*/settings-volume) free=10485760 ;;
-    *) exit 1 ;;
-esac
-printf 'Filesystem 1024-blocks Used Available Capacity Mounted-on\nvolume 20000000 0 %s 0%% /\n' "$free"
-"#,
-    );
-    let mut paths = vec![bin];
-    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    let path = std::env::join_paths(paths).unwrap();
-    let check =
-        |cwd: &Path, launcher: Option<&Path>, root: &Path, source, origin: Option<&str>, free| {
-            let mut cmd = f.command(DAEMON);
-            cmd.current_dir(cwd)
-                .args(["guards", "status", "--json"])
-                .env("PATH", &path)
-                .env_remove("LOOM_WORKTREE_REAPER_DISK_WARN_GB");
-            if let Some(launcher) = launcher {
-                cmd.env("LOOM_GUARD_SCRATCH_ROOT", launcher);
-            }
-            let out = Fixture::output(&mut cmd);
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-            let scratch = &report["scratch"];
-            assert_eq!(scratch["root"], json!(root));
-            assert_eq!(scratch["source"], json!(source));
-            assert_eq!(scratch["origin"], json!(origin));
-            assert_eq!(scratch["free_gb"], json!(free));
-            assert_eq!(scratch["warn_free_gb"], 5);
-            let low = report["warnings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|warning| warning["headline"] == "SCRATCH-ROOT-LOW-DISK");
-            assert_eq!(low, free < 5);
-        };
+    let check = |cwd: &Path, launcher: Option<&Path>, root: &Path, source, origin: Option<&str>| {
+        let mut cmd = f.command(DAEMON);
+        cmd.current_dir(cwd)
+            .args(["guards", "status", "--json"])
+            .env_remove("LOOM_WORKTREE_REAPER_DISK_WARN_GB");
+        if let Some(launcher) = launcher {
+            cmd.env("LOOM_GUARD_SCRATCH_ROOT", launcher);
+        }
+        let before = path_free_gb(root).unwrap();
+        let out = Fixture::output(&mut cmd);
+        let after = path_free_gb(root).unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let scratch = &report["scratch"];
+        assert_eq!(scratch["root"], json!(root));
+        assert_eq!(scratch["source"], json!(source));
+        assert_eq!(scratch["origin"], json!(origin));
+        let free = scratch["free_gb"].as_u64().unwrap();
+        // Allow for other processes changing the volume's free space.
+        assert!(
+            (before.min(after)..=before.max(after)).contains(&free),
+            "{} reported {free} GiB between readings of {before} and {after} GiB",
+            root.display()
+        );
+        assert_eq!(scratch["warn_free_gb"], WARN_FREE_GB);
+        let low = report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning["headline"] == "SCRATCH-ROOT-LOW-DISK");
+        assert_eq!(low, free < WARN_FREE_GB);
+    };
     for cwd in [&f.repo, &src] {
-        check(cwd, None, &config_root, "config", Some(".loom/config.json"), 0);
+        check(cwd, None, &config_root, "config", Some(".loom/config.json"));
     }
-    check(&src, Some(&inherited), &inherited, "env", None, 10);
+    check(&src, Some(&inherited), &inherited, "env", None);
     let settings_path = f.repo.join(".claude/settings.local.json");
     let set = |value: &Path| {
         let env = json!({"env":{"LOOM_GUARD_SCRATCH_ROOT":value}});
@@ -732,14 +734,21 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted-on\nvolume 200000
     set(&settings);
     check(
         &src,
-        Some(&inherited),
+        Some(&config_root),
         &settings,
         "env",
         Some("repo .claude/settings.local.json"),
-        10,
+    );
+    set(&config_root);
+    check(
+        &src,
+        Some(&inherited),
+        &config_root,
+        "env",
+        Some("repo .claude/settings.local.json"),
     );
     set(Path::new(""));
-    check(&src, Some(&inherited), &config_root, "config", Some(".loom/config.json"), 0);
+    check(&src, Some(&inherited), &config_root, "config", Some(".loom/config.json"));
 }
 
 #[test]

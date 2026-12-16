@@ -2125,3 +2125,36 @@ fn a_session_refusal_carries_its_seat_beside_the_reason() {
     };
     assert!(!admission_attributes(&load).contains_key("loom.codex.account"));
 }
+
+#[test]
+fn pending_journal_retry_warning_is_rate_limited_per_path_and_cleared_on_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal_a = dir.path().join("sweep-a.jsonl");
+    let journal_b = dir.path().join("sweep-b.jsonl");
+    let t0 = std::time::Instant::now();
+
+    assert!(pending_journal_warn_due(&journal_a, t0));
+    assert!(
+        !pending_journal_warn_due(&journal_a, t0 + std::time::Duration::from_secs(60)),
+        "repeats within the hour must be suppressed from warn"
+    );
+    assert!(
+        pending_journal_warn_due(&journal_b, t0 + std::time::Duration::from_secs(60)),
+        "rate limit is per journal path"
+    );
+    assert!(
+        pending_journal_warn_due(&journal_a, t0 + PENDING_JOURNAL_WARN_EVERY),
+        "after the rate-limit window expires, warn fires again"
+    );
+
+    clear_pending_journal_warn(&journal_a);
+    assert!(
+        pending_journal_warn_due(
+            &journal_a,
+            t0 + PENDING_JOURNAL_WARN_EVERY + std::time::Duration::from_secs(1),
+        ),
+        "draining/retiring a journal resets its warning window"
+    );
+    clear_pending_journal_warn(&journal_a);
+    clear_pending_journal_warn(&journal_b);
+}

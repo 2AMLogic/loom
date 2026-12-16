@@ -85,6 +85,26 @@ scan() {
     fi
 }
 
+# BWK awk checks the sum of formal parameters and supplied arguments at call
+# time. More than 50 formals fails even with no supplied arguments. The macOS
+# dq-subst suite exercises real calls, including the nine-argument eval path.
+overlong_declarations() {
+    awk '
+        /^[[:blank:]]*function[[:blank:]]+[[:alnum:]_]+[[:blank:]]*\(/ {
+            name = $2
+            sub(/\(.*/, "", name)
+            sub(/^[^(]*\(/, "")
+            commas = 0
+            do {
+                sub(/#.*/, "")
+                closed = sub(/\).*/, "")
+                commas += gsub(/,/, "")
+            } while (!closed && (getline > 0))
+            if (commas >= 50) print name, commas + 1
+        }
+    ' "$1"
+}
+
 echo ""
 echo -e "=== Testing guard-destructive.sh awk portability (static) ==="
 echo ""
@@ -153,7 +173,20 @@ count=$(scan -c "$FIXTURE/fixed.awk")
 check "and accepts the escaped form, a bracket that closes before the slash, escaped slashes outside brackets, and a pattern-position rule" \
     "0" "$count"
 
+# Include a wrapped parameter list and commas in a comment and function body.
+awk 'BEGIN {
+    for (n = 50; n <= 51; n++) {
+        printf "function f%d(p1", n
+        for (i = 2; i <= n; i++) printf ",%sp%d", (i == 2 ? " # comment,\n  " : " "), i
+        print ") { f(a,b) }"
+    }
+}' > "$FIXTURE/arity.awk"
+hits=$(overlong_declarations "$FIXTURE/arity.awk")
+check "only a declaration over 50 formal parameters is reported" "f51 51" "$hits"
+
 for file in "$GUARD" "$MIRROR"; do
+    hits=$(overlong_declarations "$file")
+    check "${file#"$REPO_ROOT"/}: awk declarations fit the 50-formal-parameter limit" "" "$hits"
     hits=$(scan -n "$file")
     if [[ -z "$hits" ]]; then
         PASS=$((PASS + 1))

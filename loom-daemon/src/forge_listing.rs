@@ -77,9 +77,9 @@ pub struct RestIssue {
     /// Present when the row is actually a pull request (REST issue listings
     /// include PRs). Call sites filter on this to keep pre-#4428 semantics.
     pub is_pull_request: bool,
-    /// The REST `comments` count (#10480): a row with `0` needs no comment
-    /// read at all. `0` when the forge omitted it.
-    pub comments: u32,
+    /// The forge's comment count, when supplied. Only an observed zero
+    /// establishes an empty thread without a listing.
+    pub comments: Option<u32>,
     /// Open native sub-issues (`sub_issues_summary.total - completed`, #11483):
     /// a tracking parent with open slices is not dispatchable. `None` when the
     /// forge omitted the summary or sent a malformed one (Gitea, older
@@ -965,7 +965,7 @@ pub fn parse_rest_issues(body: &str) -> Result<Vec<RestIssue>> {
         #[serde(default)]
         pull_request: Option<serde_json::Value>,
         #[serde(default)]
-        comments: u32,
+        comments: Option<u32>,
         #[serde(default)]
         sub_issues_summary: Option<serde_json::Value>,
         #[serde(default)]

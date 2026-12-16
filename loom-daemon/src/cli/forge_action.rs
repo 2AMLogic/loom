@@ -1106,6 +1106,13 @@ pub(crate) enum ForgeAction {
         /// fails with a named reason — inside it (#14165).
         #[arg(long)]
         deadline_secs: Option<u64>,
+        /// Grant comment ID supplied to this Doctor dispatch.
+        #[arg(
+            long,
+            env = "LOOM_DOCTOR_CYCLE_GRANT_ID",
+            conflicts_with = "recover_held"
+        )]
+        cycle_grant_id: Option<u64>,
         /// Recover a recorded held Doctor handback without claiming a new one.
         #[arg(long)]
         recover_held: bool,
@@ -1153,7 +1160,7 @@ pub(crate) enum ForgeAction {
         nonce: String,
     },
 
-    /// `forge verdict-proof <pr> --repo R [--sha S]` (#16709) — read-only:
+    /// `forge verdict-proof <pr> --repo R [--sha S] [--protected-second-review [--for-runtime RT]]` (#16709) — read-only:
     /// do trusted approvals from at least two different runtimes stand at the
     /// PR's live head? Each verdict comment `post-verdict.sh` posts records
     /// `<!-- loom:verdict-runtime runtime=R session=S -->`; approvals posted
@@ -1161,6 +1168,13 @@ pub(crate) enum ForgeAction {
     /// and a comment with no (or an `unknown`) runtime counts for nothing.
     /// Prints `LOOM-VERDICT-PROOF COMPLETE|INCOMPLETE|UNREAD …`; exits 0, 10
     /// (keep waiting for review: the line names what is missing) or 1.
+    ///
+    /// With `--protected-second-review`, exits 10 ONLY when the PR is currently
+    /// eligible for a protected-merge Judge review by `--for-runtime` (else
+    /// `LOOM_RUNTIME`). Checks live linked-issue labels and mirrors dispatch's
+    /// `ProtectedHold::Waiting`, `!doctor_stopped` and `second_review_wanted` gate; exits 0 (`NOOP`)
+    /// otherwise and 1 on a failed read.
+    ///
     /// `--sha` is the head the caller means; a PR that has moved off it is
     /// INCOMPLETE (stale-head). Also spelled `distinct-runtime-approvals
     /// <pr> --head S`, the seam Champion's protected-merge path calls (#16712).
@@ -1174,14 +1188,13 @@ pub(crate) enum ForgeAction {
         /// The head the caller expects the approvals to be for.
         #[arg(long, visible_alias = "head")]
         sha: Option<String>,
-    },
-
-    /// Check whether this runtime can claim the live head for an independent
-    /// Judge review. Read-only. Exits 0 (prints the head), 10 (ineligible),
-    /// or 1 (unreadable).
-    SecondReview {
-        /// The PR number in the current GitHub checkout.
-        pr: u32,
+        /// Gate targeted Judge admission (#16709): exit 10 only when an uncapped
+        /// waiting protected hold at the live head needs this runtime's review.
+        #[arg(long)]
+        protected_second_review: bool,
+        /// Runtime token for `--protected-second-review` (default: `$LOOM_RUNTIME`).
+        #[arg(long, value_name = "RUNTIME")]
+        for_runtime: Option<String>,
     },
 
     /// `forge verdict-lock acquire|release <pr> --repo R` (#10581) — the
@@ -1456,11 +1469,20 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
         ForgeAction::VerdictLock { action, pr, repo } => {
             return super::forge_verdict_cmd::verdict_lock(&action, pr, &repo);
         }
-        ForgeAction::VerdictProof { pr, repo, sha } => {
-            return super::forge_verdict_cmd::verdict_proof(pr, repo.as_deref(), sha.as_deref());
-        }
-        ForgeAction::SecondReview { pr } => {
-            return super::forge_verdict_cmd::second_review(pr);
+        ForgeAction::VerdictProof {
+            pr,
+            repo,
+            sha,
+            protected_second_review,
+            for_runtime,
+        } => {
+            return super::forge_verdict_cmd::verdict_proof(
+                pr,
+                repo.as_deref(),
+                sha.as_deref(),
+                protected_second_review,
+                for_runtime.as_deref(),
+            );
         }
         ForgeAction::VerdictReconcile {
             pr,
@@ -1508,6 +1530,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             repo,
             deadline_secs,
             recover_held,
+            cycle_grant_id,
             watch_pid,
         } => {
             return super::forge_verdict_cmd::doctor_handback(
@@ -1517,6 +1540,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
                 deadline_secs,
                 recover_held,
                 watch_pid,
+                cycle_grant_id,
             );
         }
         ForgeAction::VerdictStaleNotice {
@@ -1945,6 +1969,7 @@ mod write_target_tests {
             repo: Some("unmanaged/repo".into()),
             deadline_secs: None,
             recover_held: false,
+            cycle_grant_id: None,
             watch_pid: None,
         };
         assert_eq!(write_target(&explicit), Some(Some("unmanaged/repo".into())));
@@ -1954,6 +1979,7 @@ mod write_target_tests {
             repo: None,
             deadline_secs: None,
             recover_held: false,
+            cycle_grant_id: None,
             watch_pid: None,
         };
         assert_eq!(write_target(&implicit), Some(None));

@@ -193,6 +193,11 @@ dq_deny_names 'dq-subst (d): a heredoc opener after non-ASCII text, then a write
 body
 EOF
 )"; echo "$(cat > "@MAIN@/evil.sh")"' "$DQ_MAIN/evil.sh"
+LOOM_WORKTREE_PATH="$DQ_WT" assert_allow_silent \
+    'dq-subst (d) control: a word with an ASCII digit and UTF-8 before a heredoc -> allow the in-worktree write' \
+    'printf %s 1é <<EOF > src/notes.txt
+body
+EOF' "$DQ_WT"
 # A heredoc body fed to a real shell is live code (#5351); the unquoted
 # redirect there was already denied, the double-quoted substitution was not.
 dq_deny_names 'dq-subst (d): bash <<EOF body (quoted delimiter), double-quoted redirect -> deny, target named' \
@@ -207,6 +212,14 @@ dq_deny_names 'dq-subst (d) control: bash <<EOF body (quoted delimiter), plain r
     'bash <<'"'"'EOF'"'"'
 cat > "@MAIN@/evil.sh"
 EOF' "$DQ_MAIN/evil.sh"
+# Exercise the eval classifier on the macOS leg. The later target comes from
+# the captured body, so the assertion also checks that its binding survives.
+dq_deny_names 'dq-subst (d): eval of a double-quoted heredoc capture resolves the later target' \
+    'eval "$(cat <<EOF
+REPORT=@MAIN@/report.txt
+EOF
+)"
+echo done > "$REPORT"' "$DQ_MAIN/report.txt"
 # A relative target from the MAIN checkout cwd (no worktree pin): the write
 # lands in the checkout exactly as the unquoted form does.
 dq_deny_main 'dq-subst (d): a RELATIVE double-quoted write from the main checkout cwd -> deny' \

@@ -287,19 +287,4 @@ change the stand-down behavior to accommodate this sweep.
 
 ## Independent Second Review (#16709)
 
-A protected PR needs two approvals of the same head from different runtimes.
-With `loom:pr` as the sole verdict and no review request, run
-`loom-daemon forge second-review <number>` before the PR lease. This uses the
-dispatcher's protected-review decision on the live PR and its trusted thread.
-The decision accounts for blocked-label aliases, newer human parks, Doctor
-cycle and review-thrash caps, and the hold's head. When no approval has been
-attributed, any runtime can supply the first bound review. When one runtime
-has approved, `$LOOM_RUNTIME` must identify a different runtime.
-
-- Exit 0 prints `LOOM-SECOND-REVIEW ELIGIBLE head=<sha>`. Claim as Primary
-  Queue step 2, verify the worktree still matches that SHA, and post through
-  `post-verdict.sh`. A daemon Judge lease must bind the runtime and session for
-  an approval to count. Changes requested are posted as usual.
-- Exit 10 means ineligible. An ordinary approved PR stays `noop` /
-  `already_judged` during automated review.
-- Other exits mean `failed` / `probe_failed`. Leave the PR unclaimed.
+**Independent second review (#16709).** A protected PR (Champion's `loom:pr` + `loom:blocked` hold in `champion:protected-merge state=waiting` at the live head) needs two dispatch-bound approvals of one head from two different runtimes, and the daemon draws a Judge step for a held `loom:pr` PR whose proof is still incomplete on a runtime not yet counted. When `loom:pr` stands without `loom:review-requested`, run `loom-daemon forge verdict-proof <n> --protected-second-review`. It checks the dispatcher's own uncapped waiting-hold predicate and exits `10` (`LOOM-VERDICT-PROOF INCOMPLETE … head=<sha> runtimes=<list> <awaiting-second-runtime|no-attributed-approval>…`) only when this runtime may claim that protected review right now (either `awaiting-second-runtime` with `$LOOM_RUNTIME` absent from `<list>`, or `no-attributed-approval` with `runtimes=none` for the first dispatch-bound review of a waiting hold): claim exactly as step 2 (PR lease, then add `loom:reviewing`), review `<sha>` (the live head), and post through `post-verdict.sh`, whose gate posts a different-runtime (or first bound) approval of the same head instead of deduping it. Changes requested are posted as usual. Exit `0` (`NOOP`) keeps the no-op (`noop` / `already_judged`). Exit `1` (`UNREAD`, a forge read that could not answer) or an unsupported invocation (`2`, older daemon) is a failed probe, not a completed eligibility decision: report `failed` / `probe_failed`. Only a daemon-dispatched Judge counts toward the proof: an approval counts only when a daemon Judge step lease on the PR records the session and runtime, so an in-session run reviews for the record but never completes it.

@@ -51,6 +51,8 @@ pub use read_authority::{
     Admission, AdmissionRefusal, AuthorityGap, BorrowerAuthority, Publication, PublicationRefusal,
     ReadGrant, ReadProof, Verification,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use repository::verify_alternates;
 pub use repository::WorkerCommand;
 pub(crate) use volume_usage::{
     reader_image, SeatVolumeSamples, SeatVolumeUsage, SEAT_VOLUME_SAMPLE_INTERVAL,
@@ -77,6 +79,7 @@ pub const MIRRORS: &str = "/mirrors";
 /// long-lived cache is pinned at container create (#14929), and where a step's
 /// own scratch directory lives (#17174) so the in-volume pass can reach it.
 pub const CACHE: &str = "/workspace/cache";
+const UV_PROJECT_ENV: &str = "UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv";
 pub const MODE: &str = "private-clone";
 const VOLUME_PREFIX: &str = "loom-codex-workspace-";
 

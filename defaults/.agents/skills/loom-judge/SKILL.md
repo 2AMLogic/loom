@@ -61,13 +61,11 @@ Full convention and rationale: `.loom/docs/untrusted-external-content.md`. A mar
 
 **Arguments**: `$ARGUMENTS`
 
-`/judge <number>`: skip discovery; gate before writing (#11863).
-1. **Probe**: `gh api "repos/{owner}/{repo}/issues/<number>" --jq '[(.pull_request != null), .state, ([.labels[].name] | join(","))] | @tsv'`. Refuse on `false` (an issue number; Judge is a PR role), `closed`, `loom:frozen`, any `loom:operator*` label (#11861; retired names too), or a failed read. On Gitea use `loom-daemon forge pr view <number> --json number,state,labels,headRefOid,mergeable` (#14939) using `GITEA_URL` and `GITEA_TOKEN` (non-zero exit refuses).
-2. **Stage**:
-   - For `loom:pr` as sole verdict without a review request, run `loom-daemon forge second-review <number>`. Exit 0 → [review the reported head](./references/judge-claim.md#independent-second-review-16709). Exit 10 → verdict rule below. Other exits → `failed` / `probe_failed`.
-   - `loom:review-requested` takes precedence over verdict labels. With it or `loom:reviewing` alone, claim exactly as Primary Queue step 2.
-   - A verdict label without `loom:review-requested` → no-op (`already_judged`) unless eligible above or the user explicitly requested an unheld PR (never `closed` / `loom:frozen` / `loom:operator` / an issue number).
-   - Neither those nor a verdict label (e.g. only `loom:important`) → "Fallback Queue" rules (guard, review only, never claim or label).
+A numbered target skips discovery. Gate before writing (#11863).
+1. Read `gh api "repos/{owner}/{repo}/issues/<number>" --jq '[(.pull_request != null), .state, ([.labels[].name] | join(","))] | @tsv'`. Refuse on `false` (an issue number; Judge is a PR role), `closed`, `loom:frozen`, any `loom:operator*` label (#11861; retired names too), or a failed read. On Gitea, use `loom-daemon forge pr view <number> --json number,state,labels,headRefOid,mergeable` with inherited `GITEA_URL` and `GITEA_TOKEN` (#14939, refuse on error).
+2. **Stage**: `loom:review-requested` (or `loom:reviewing` alone) → claim exactly as Primary Queue step 2 (reattach own `$LOOM_SWEEP_ID` lease). Neither those nor a verdict label (e.g. only `loom:important`) → "Fallback Queue" rules (guard, review only, never claim or label). With a verdict and no review request, re-review an unheld PR on explicit user request (never `closed` / `loom:frozen` / `loom:operator` / an issue number). Otherwise use the label.
+   - `loom:changes-requested` → `noop` / `already_judged`.
+   - For `loom:pr`, run `loom-daemon forge verdict-proof <n> --protected-second-review`. Exit `10` → claim as in step 2, exit `0` → `noop` / `already_judged`, exit `1` or `2` → `failed` / `probe_failed`.
 3. End the final reply with `LOOM_STEP_OUTCOME role=judge target=<n> class=<verdict|noop|refused|failed> reason=<token>` (bare PR number). Never `echo` or `printf` it from a tool call. The step counts as `class=none` because a tool call's output returns to you and is never captured (#14841).
 ## Label Workflow
 
@@ -121,6 +119,7 @@ fi
    IFS=$'\t' read -r REVIEW_BASE_SHA REVIEW_HEAD_SHA <<< "$REVIEW_REFS"
    [[ "$REVIEW_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$REVIEW_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
    ```
+   For a protected second review, match `REVIEW_HEAD_SHA` to the proof's `head=<sha>`. On mismatch, release the lease and report `refused` / `head_moved`.
 4b. **Check docs-only fast-path eligibility** (load [`judge-docs-only-fast-path.md`](./references/judge-docs-only-fast-path.md) per "Docs-Only Fast Path (WORK_LOG / WORK_PLAN / README, #6134)" below, only when the changed-file list is confined to the allowlist) — if the changed-file list is an exact match against the fast-path allowlist **and the PR has no closing-issue reference** (Step 3 of the sibling, #14182) **and every WORK_LOG record the diff adds verifies against the base repository** (Step 4 of the sibling, #13760) **and any change to WORK_PLAN.md's `guide:plan-body` region carries the machine-rendered `written` receipt with a matching render-hash** (Step 5 of the sibling, #15220), skip the checkout and [Evaluation Focus Areas](./references/judge-evaluation.md#evaluation-focus-areas). Proceed to CI Status Check, formal-review reconciliation (#7647), and the fast-path approval write. Read the changed-file list **here, always, before the load decision** (never `gh pr view --json files`, which truncates at 100 files, #4613):
    ```bash
    FILES=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename') || FILES=""

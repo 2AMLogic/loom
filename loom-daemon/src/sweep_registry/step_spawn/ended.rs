@@ -94,6 +94,8 @@ pub struct AttemptEvidence {
     /// What the claim release did with a clean-exit Builder step's pushed
     /// branch that had no PR (#17036); `None` for every other step.
     pub pr_recovery: Option<PrRecovery>,
+    /// Release evidence at launch, retained until the Champion rung is written.
+    pub hold_observation: Option<crate::step_dispatch::reeval_ladder::HoldObservation>,
 }
 
 /// What became of a clean-exit Builder step's pushed, PR-less branch
