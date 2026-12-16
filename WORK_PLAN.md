@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-16T09:02:02Z (snapshot; compare against live labels)_
+_Generated: 2026-12-16T20:46:17Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -48,11 +48,11 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#16710**: Watch required main CI for protected merges and automatically revert a confirmed failure
 - **#16734**: Builder failure spans: record exit code, model, failure category, artifact state and cost
 - **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge
-- **#17177**: Epic: rewrite the destructive-command guard in Rust with a real shell parser that fails closed (retire guard-destructive-generic.sh)
+- **#17177**: Epic: rewrite the destructive-command guard in Rust with a real shell parser that fails closed (retire guard-destructive-generic.sh) *(held)*
 - **#17273**: merge-pr: add audited --allow-missing-required <context> override for unreported/pending required checks *(held)*
 - **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage *(held)*
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
-- **#17457**: Verify epic #12304 with fleet discovery rollout measurements
+- **#17457**: Verify epic #12304 with fleet discovery rollout measurements *(held)*
 
 ## Ready
 
@@ -93,10 +93,9 @@ Issues currently being built (`loom:building`).
 - **#17303**: guard-destructive-generic.sh: a pushd / popd in a `case` arm is not tracked by the write-confinement cwd tracker (case a in a) pushd MAIN >/dev/null; echo x > rel.txt;; esac allows) (worktree confinement)
 - **#17399**: Support Codex Builder/Judge admission and managed hooks in restricted process-mode stages
 - **#17410**: Champion merge steps: pass.verdict says failed/no_step_line and the ledger says probe_failed while the span has merged or held
-- **#17411**: Claude step exits 0 with no outcome when /loom:<role> does not resolve; nothing reports that the role never ran
 - **#17429**: forge grant-widening cannot evaluate large text diffs when GitHub omits the patch
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
-- **#17457**: Verify epic #12304 with fleet discovery rollout measurements
+- **#17459**: crew-2 Codex seats refuse private-workspace preparation for 23 repos: borrowing clones with no mirror bind are refused permanently (follow-up to #17218)
 
 ## PRs Awaiting Review
 
@@ -104,6 +103,7 @@ PRs waiting on Judge (`loom:review-requested`).
 
 - **#14612**: fix: launch eager reclaim detached so it cannot hold back a work-finder tick *(held)*
 - **#16695**: fix: back off transient Z.ai refusals per pool key *(held)*
+- **#17075**: fix(guard): judge each mv source as a write target in confinement *(held)*
 - **#17148**: fix(guard): judge write operands behind an escaped separator *(held)*
 
 ## Approved (Awaiting Merge)
@@ -241,11 +241,11 @@ Issues carrying `loom:curated`.
 - **#17305**: guard-destructive-generic.sh: a cd inside a sourced file or a same-command function body is not tracked by the cwd trackers (. ./s.sh && echo hi > f allows; f() { cd ~; }; f && echo hi > f too) (worktree confinement) *(curated)* *(held)*
 - **#17399**: Support Codex Builder/Judge admission and managed hooks in restricted process-mode stages *(curated)*
 - **#17410**: Champion merge steps: pass.verdict says failed/no_step_line and the ledger says probe_failed while the span has merged or held *(curated)*
-- **#17411**: Claude step exits 0 with no outcome when /loom:<role> does not resolve; nothing reports that the role never ran *(curated)*
 - **#17429**: forge grant-widening cannot evaluate large text diffs when GitHub omits the patch *(curated)*
 - **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage *(curated)* *(held)*
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work} *(curated)*
-- **#17457**: Verify epic #12304 with fleet discovery rollout measurements *(curated)*
+- **#17457**: Verify epic #12304 with fleet discovery rollout measurements *(curated)* *(held)*
+- **#17459**: crew-2 Codex seats refuse private-workspace preparation for 23 repos: borrowing clones with no mirror bind are refused permanently (follow-up to #17218) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -260,7 +260,7 @@ _None._
 - **#11287**: Umbrella: Z.ai GLM-5.3-Flash seats landing code in the fleet via OpenCode *(held)*
 - **#12304**: Epic: fleet discovery from one mirror read per tick — zero forge reads for discovery; delete per-host listing paths
 - **#12708**: Epic: loom-tools CLI for agents, shared Rust implementation with the daemon
-- **#17177**: Epic: rewrite the destructive-command guard in Rust with a real shell parser that fails closed (retire guard-destructive-generic.sh)
+- **#17177**: Epic: rewrite the destructive-command guard in Rust with a real shell parser that fails closed (retire guard-destructive-generic.sh) *(held)*
 
 ## Backlog Balance
 
@@ -270,9 +270,9 @@ _None._
 | Very important | 4 |
 | Important | 23 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 10 |
+| In Progress (`loom:building`) | 9 |
 | Held, no other bucket | 32 |
-| PRs awaiting review | 3 |
+| PRs awaiting review | 4 |
 | Approved PRs awaiting merge | 4 |
 | Curated | 127 |
 | Architect / Hermit proposals | 0 |

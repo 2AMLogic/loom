@@ -19,6 +19,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-16
 
+- **PR #17461**: fix: isolate Champion capped-hold routing tests from the forge
+- **PR #17406**: Check second-runtime proof before a targeted Judge skips an approved PR
+- **PR #17415**: fix: check Claude role commands before step dispatch
+- **Issue #17460** (closed): Champion capped-hold test reaches live GitHub when its mock setup fails
+- **Issue #17411** (closed): Claude step exits 0 with no outcome when /loom:<role> does not resolve; nothing reports that the role never ran
 - **PR #17456**: chore(harness): track latest CLIs — codex 0.177.4→0.178.0
 - **PR #17003**: fix(guard): ignore pushd/popd words on quoted continuation lines
 - **PR #16995**: fix: track non-literal pushd/popd spellings in the guard cwd tracker
