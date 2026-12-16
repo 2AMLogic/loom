@@ -118,7 +118,7 @@ approval, the minor-PR-description-fix approval, and the trivial-fix approval
 loom-daemon lease pr fence $N --role judge --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"; [[ $? =~ ^[02]$ ]] || { echo "CLAIM LOST" >&2; exit 1; }
 CURRENT=$(gh pr view $N --json labels,headRefOid,baseRefOid) || exit 1
 CURRENT_LABELS=$(printf '%s\n' "$CURRENT" | jq -r '[.labels[].name] | join(",")')
-VERDICT_SHA=$(printf '%s\n' "$CURRENT" | jq -r '.headRefOid')
+VERDICT_SHA=$(jq -er '.headRefOid | strings | select(test("^[0-9a-f]{40}$"))' <<<"$CURRENT") || exit 1
 VERDICT_BASE_SHA=$(printf '%s\n' "$CURRENT" | jq -r '.baseRefOid')
 ```
 
@@ -128,8 +128,8 @@ Then decide:
 |-----------|---------|--------|
 | `loom:reviewing` is still present (your claim intact), neither `loom:pr` nor `loom:changes-requested` has appeared, **and** `$VERDICT_SHA` equals the head SHA you actually reviewed | **Safe** | Proceed with the verdict write as planned, stamping `$VERDICT_SHA` into the verdict comment's marker (see "Verdict SHA Marker" below). |
 | The lease fence printed `CLAIM LOST`, or `loom:reviewing` was removed or replaced (e.g. reclaimed as stale by another Judge while you were still working) | **Claim lost** | **ABORT.** Discard your verdict — do not write any label. Post a short standing-down note ([judge-verdicts.md](./judge-verdicts.md) has the template). Do NOT re-add `loom:reviewing`. |
+| The live head differs from the pinned review head (including the protected proof's head) | **Tree moved (#5686)** | **ABORT.** Discard the verdict. While you own the claim, drop only `loom:reviewing`, then release the lease and report `refused` / `head_moved`. [judge-verdicts.md](./judge-verdicts.md) has the note. |
 | A verdict label (`loom:pr` or `loom:changes-requested`) is already present that you did not just write — except the `loom:pr` an independent second review was drawn for (Argument Handling step 2, #16709): it is not a race while it is still the only verdict label and `$VERDICT_SHA` is still the head that review checked | **Raced** | **ABORT.** Another Judge's verdict landed first. Discard your verdict and post a short note citing the label you observed — do NOT overwrite their verdict, even if you disagree with it (raise disagreement as a plain PR comment, not a second label write). |
-| `$VERDICT_SHA` differs from the head SHA you checked out and evaluated (someone pushed or force-pushed while you reviewed) | **Tree moved (#5686)** | **ABORT.** Your verdict is about a tree that is no longer here — writing it would create exactly the stale verdict this whole convention exists to prevent. Do not write any label. Post the tree-moved note ([judge-verdicts.md](./judge-verdicts.md) has the template), drop `loom:reviewing`, and let a fresh pass evaluate the current head. |
 | The `gh pr view` call fails or returns empty | **Unknown — fail safe** | Treat as raced/claim-lost: do NOT write the verdict. Retry the recheck once; if it still fails, abort and note the API failure rather than guessing. |
 
 Use the `REVIEW_HEAD_SHA` captured before step 4b for both full reviews and docs-only approvals. A changed head requires a fresh evaluation from the start.
@@ -144,7 +144,7 @@ For a lost claim, a raced verdict or a moved head, use the marked standing-down 
 - [ ] All CI checks pass (verified via `loom-daemon forge wait-checks`)
 - [ ] I checked `gh pr view --json mergeStateStatus` for `CLEAN` or `BEHIND`. I review a `BEHIND` head as-is without pushing. On a strict base, the merge waits for `merge-pr.sh` to update the branch. [BEHIND guidance](./judge-merge-conflicts.md#behind-review-as-is-12063)
 - [ ] I will NEVER call `gh pr review` in any form
-- [ ] `post-verdict.sh` exited 0 (it applied the verdict label; exit 8 = run its repair command)
+- [ ] `post-verdict.sh` exited 0 (it applied the verdict label; on exit 8, follow its recovery instructions)
 - [ ] If my review body came from a scratch file, the filename is namespaced by
       the PR/issue number (`review-<N>.md`, never a fixed name like
       `review.md` — wave subagents share one scratchpad, #6381), I passed it

@@ -975,7 +975,11 @@ fn classify_item(
             None
         },
         second_review: pr
-            .filter(|_| state == ItemState::Held && verdict == Verdict::Step(Step::Judge))
+            .filter(|_| {
+                state == ItemState::Held
+                    && verdict == Verdict::Step(Step::Judge)
+                    && has(&pr_labels, APPROVED)
+            })
             .and_then(|p| p.markers.second_review.clone()),
         // #17447: the grant rides only on the Doctor step the cap would
         // have refused, so an uncapped PR's ordinary Doctor step never
