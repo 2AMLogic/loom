@@ -169,6 +169,7 @@ pub fn expand_adapter_role_prompt(
         timeout_secs,
         deadline_utc,
         Path::is_file,
+        |path| std::fs::read_to_string(path).ok(),
     )
 }
 
@@ -181,6 +182,7 @@ pub(crate) fn expand_adapter_role_prompt_with(
     timeout_secs: Option<&str>,
     deadline_utc: Option<&str>,
     is_file: impl Fn(&Path) -> bool,
+    read: impl Fn(&Path) -> Option<String>,
 ) -> String {
     if !prompt.starts_with("/loom:") || prompt.to_ascii_lowercase().starts_with("/loom:sweep") {
         return prompt.to_string();
@@ -225,7 +227,7 @@ pub(crate) fn expand_adapter_role_prompt_with(
     let Some(path) = candidate else {
         return prompt.to_string();
     };
-    let Ok(raw_body) = std::fs::read_to_string(&path) else {
+    let Some(raw_body) = read(&path) else {
         return prompt.to_string();
     };
 
