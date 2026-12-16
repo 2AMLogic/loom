@@ -684,12 +684,20 @@ MISSING_VERBS=""
 for verb in verdict-lock verdict-gate verdict-labels verdict-reconcile; do
   "${LOOM_DAEMON_BIN:-loom-daemon}" forge "$verb" --help >/dev/null 2>&1 || MISSING_VERBS="$MISSING_VERBS forge $verb"
 done
+CONFIRM_APPROVAL=false
 if [[ -n "$MISSING_VERBS" ]]; then
   if [[ "$REPAIR" == true ]]; then echo "Approval repair requires the verdict gate and reconciliation verbs." >&2; exit 8; fi
   BIN_VERSION="$("${LOOM_DAEMON_BIN:-loom-daemon}" --version 2>/dev/null)" || BIN_VERSION=""
   WHY="the daemon binary $(command -v "${LOOM_DAEMON_BIN:-loom-daemon}" || echo "${LOOM_DAEMON_BIN:-loom-daemon} (not found)") (version: ${BIN_VERSION%%$'\n'*}) lacks${MISSING_VERBS} (#10581)"
   echo "post-verdict.sh: WARNING — $WHY. Posting the $VERDICT verdict on PR #$PR on the legacy path (no verdict gate, lock, cross-host arbitration or exclusive verdict-label gating); roll loom-daemon to a build that includes #10684 to get them." >&2
 else
+  if [[ "$VERDICT" == approved ]]; then
+    RECONCILE_HELP="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-reconcile --help 2>/dev/null)" || RECONCILE_HELP=""
+    if [[ "$RECONCILE_HELP" == *--confirm-approval* ]]; then
+      CONFIRM_APPROVAL=true
+      RUNTIME_MARKER="${RUNTIME_MARKER/loom:verdict-runtime /loom:verdict-runtime-pending }"
+    fi
+  fi
   "${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-lock acquire "$PR" --repo "$REPO" || { echo "post-verdict.sh: could not take the per-PR verdict lock: another verdict transaction on PR #$PR holds it on this host (or the lock directory is unwritable); nothing was posted (#10581). Retry on a later pass." >&2; exit 9; }
   trap '"${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-lock release "$PR" --repo "$REPO"' EXIT
 
@@ -764,6 +772,30 @@ restore_review_queue() {
     write_labels_at_head api -X POST "$endpoint" -f 'labels[]=loom:review-requested' || true
     names="$(_forge_review_read_run gh api "$endpoint?per_page=100&verify=$$-$RANDOM-$attempt" --jq '.[].name')" || continue
     if grep -Fxq loom:review-requested <<<"$names"; then return 0; fi
+  done
+  return 1
+}
+
+withdraw_approval() {
+  if [[ "$VL_HELP" == *--withdraw-approval* ]]; then
+    "${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-labels "$PR" --repo "$REPO" \
+      --verdict approved --expected-head-sha "$PINNED_HEAD" --withdraw-approval
+    return $?
+  fi
+  local endpoint="repos/$REPO/issues/$PR/labels" attempt names rc
+  for attempt in 1 2 3; do
+    restore_review_queue || return 1
+    forge_reviewed_head "$REPO" "$PR" "$PINNED_HEAD" >/dev/null || return 1
+    rc=0
+    _forge_review_read_run gh api -X DELETE "$endpoint/loom%3Apr" >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" -eq 124 ]]; then
+      echo "post-verdict.sh: removing loom:pr timed out after ${LOOM_FORGE_REVIEW_READ_TIMEOUT:-60}s (#14169)." >&2
+    fi
+    names="$(_forge_review_read_run gh api "$endpoint?per_page=100&verify=$$-$RANDOM-$attempt" --jq '.[].name')" || continue
+    if grep -Fxq loom:review-requested <<<"$names" && ! grep -Fxq loom:pr <<<"$names"; then
+      forge_reviewed_head "$REPO" "$PR" "$PINNED_HEAD" >/dev/null
+      return $?
+    fi
   done
   return 1
 }
@@ -896,6 +928,11 @@ fi
 # labels to changes-requested, exit 7. Used before AND after the label write.
 superseded_approval() {
   forge_reviewed_head "$REPO" "$PR" "$PINNED_HEAD" >/dev/null || exit 8
+  if [[ "$REPAIR" == true ]]; then
+    # The fenced label transition reconciles a newer rejection after a partial repair.
+    echo "post-verdict.sh: the saved approval on PR #$PR was SUPERSEDED by a concurrent changes-requested verdict: $1" >&2
+    exit 7
+  fi
   forge_gh_comment_rl_safe "$REPO" "$PR" "**Approval superseded (#10581)** — $1. A changes-requested verdict at this same head landed concurrently from another Judge; changes-requested wins. Read it, and re-review after the next push.
 
 <!-- loom:verdict-sha sha=$SHA verdict=changes-requested -->" 1 || true
@@ -944,7 +981,11 @@ case "$RC_RC:$RC_OUT" in
      if [[ "$VERDICT" == "approved" ]]; then own_verdict_not_visible "$RC_OUT" "The approval is NOT live (no loom:pr applied)"; exit 8; fi
      own_verdict_not_visible "$RC_OUT" "Its changes-requested label is applied below (the safe side); the cross-host arbitration itself is still pending" ;; # changes-requested: labels below, the safe side
   *) printf 'post-verdict.sh: %s verdict on PR #%s posted, but the cross-host reconcile was unconfirmed (#10581): %s\n' "$VERDICT" "$PR" "${RC_OUT:0:300}" >&2
-     [[ "$VERDICT" == "approved" ]] && { echo "The approval is NOT live (no loom:pr applied). Re-run this command; the gate dedupes the comment and retries the arbitration." >&2; exit 8; } ;; # changes-requested: labels below, the safe side
+     if [[ "$VERDICT" == "approved" ]]; then
+       echo "This approval is NOT live. Arbitration did not finish." >&2
+       label_transition_failed "$VERDICT"
+       exit 8
+     fi ;; # changes-requested: labels below, the safe side
 esac
 LABELS_RC=0
 apply_verdict_labels "$VERDICT" || LABELS_RC=$?
@@ -955,28 +996,24 @@ apply_verdict_labels "$VERDICT" || LABELS_RC=$?
 # at the pinned head. If arbitration is unreadable, withdraw the unconfirmed
 # approval at that head.
 if [[ "$VERDICT" == "approved" && "$LABELS_UNCHANGED" != true ]]; then
-  RC2_RC=0; RC2_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-reconcile "$PR" --repo "$REPO" --verdict "$VERDICT" --sha "$SHA" --seen-opposite "$SEEN_OPP" --seen-same-max-id "$SEEN_SAME" --nonce "$NONCE" 2>&1)" || RC2_RC=$?
+  CONFIRM_ARGS=()
+  if [[ "$CONFIRM_APPROVAL" == true && "$LABELS_RC" -eq 0 && -n "$NONCE" ]]; then
+    CONFIRM_ARGS=(--confirm-approval)
+  fi
+  RC2_RC=0; RC2_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" forge verdict-reconcile "$PR" --repo "$REPO" --verdict "$VERDICT" --sha "$PINNED_HEAD" --seen-opposite "$SEEN_OPP" --seen-same-max-id "$SEEN_SAME" --nonce "$NONCE" ${CONFIRM_ARGS[@]+"${CONFIRM_ARGS[@]}"} 2>&1)" || RC2_RC=$?
   case "$RC2_RC:$RC2_OUT" in
     "0:LOOM-VERDICT-RECONCILE STABLE"*|"12:LOOM-VERDICT-RECONCILE DUPLICATE"*) listed_after_lag "$RC2_OUT" "post-label" ;;
     "11:LOOM-VERDICT-RECONCILE SUPERSEDED"*) superseded_approval "$RC2_OUT" ;;
     *) WITHDRAWN="loom:pr was withdrawn; the approval is NOT live"
-       if ! restore_review_queue; then
-         echo "post-verdict.sh: could not verify the review queue after three attempts. Check the queue after withdrawal." >&2
-       fi
-       forge_reviewed_head "$REPO" "$PR" "$PINNED_HEAD" >/dev/null || exit 8
-       DEL_RC=0
-       _forge_review_read_run gh api -X DELETE "repos/$REPO/issues/$PR/labels/loom%3Apr" >/dev/null 2>&1 || DEL_RC=$?
-       if [[ "$DEL_RC" -eq 124 ]]; then
-         echo "post-verdict.sh: the loom:pr label withdrawal (gh api -X DELETE repos/$REPO/issues/$PR/labels/loom%3Apr) timed out after ${LOOM_FORGE_REVIEW_READ_TIMEOUT:-60}s (LOOM_FORGE_REVIEW_READ_TIMEOUT, #14169)." >&2
-       fi
-       if [[ "$DEL_RC" -ne 0 ]]; then
-         WITHDRAWN="loom:pr could NOT be withdrawn (the DELETE failed), so the unconfirmed approval may still be actionable. Verify the PR head and latest trusted verdict before correcting labels"
+       if ! withdraw_approval; then
+         WITHDRAWN="loom:pr could NOT be withdrawn with a verified review queue. Verify the PR head and latest trusted verdict before correcting labels"
        fi
        if [[ "$RC2_OUT" == "LOOM-VERDICT-RECONCILE UNREAD OWN-NOT-VISIBLE"* ]]; then
          # #15992: the approval comment IS posted (this re-read succeeded without listing it), so the remedy is the verdict verbs later — never this command again.
          own_verdict_not_visible "$RC2_OUT" "$WITHDRAWN"
        else
-         echo "post-verdict.sh: the approval on PR #$PR was posted and labelled, but the post-label re-arbitration was unconfirmed (#10581): ${RC2_OUT:0:300}. $WITHDRAWN. Re-run this command." >&2
+         echo "post-verdict.sh: the approval on PR #$PR was posted, but post-label re-arbitration was unconfirmed (#10581): ${RC2_OUT:0:300}. $WITHDRAWN." >&2
+         label_transition_failed "$VERDICT"
        fi
        exit 8 ;;
   esac

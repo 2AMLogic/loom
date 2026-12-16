@@ -1086,6 +1086,9 @@ pub(crate) enum ForgeAction {
         /// Fence each write to the saved approval that passed the repair gates.
         #[arg(long, conflicts_with = "repair")]
         posted_comment_id: Option<u64>,
+        /// Restore the review queue, then withdraw an approval whose arbitration failed.
+        #[arg(long, conflicts_with_all = ["repair", "posted_comment_id"])]
+        withdraw_approval: bool,
     },
 
     /// `forge doctor-handback <pr> --expected-head-sha S [--repo R]` (#9388) —
@@ -1133,7 +1136,7 @@ pub(crate) enum ForgeAction {
     },
 
     /// `forge verdict-reconcile <pr> --repo R --verdict V --sha S
-    /// --seen-opposite N` (#10581) — read-only post-write arbitration. The host
+    /// --seen-opposite N` (#10581) — post-write arbitration. The host
     /// lock cannot order two hosts, so after posting and labelling each caller
     /// re-reads: if more opposite-verdict same-head markers exist than its gate
     /// saw (`seen-opposite=N` on the gate line), a rival landed concurrently.
@@ -1168,6 +1171,9 @@ pub(crate) enum ForgeAction {
         /// lowest comment id stands, the other withdraws (exit 12).
         #[arg(long, default_value = "")]
         nonce: String,
+        /// Publish a pending approval's runtime after successful label verification and arbitration.
+        #[arg(long)]
+        confirm_approval: bool,
     },
 
     /// `forge verdict-proof <pr> --repo R [--sha S] [--protected-second-review [--for-runtime RT]]` (#16709) — read-only:
@@ -1504,6 +1510,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             seen_opposite,
             seen_same_max_id,
             nonce,
+            confirm_approval,
         } => {
             return super::forge_verdict_cmd::verdict_reconcile(
                 pr,
@@ -1513,6 +1520,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
                 seen_opposite,
                 seen_same_max_id,
                 &nonce,
+                confirm_approval,
             );
         }
         ForgeAction::VerdictLabels {
@@ -1522,6 +1530,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             sha,
             repair,
             posted_comment_id,
+            withdraw_approval,
         } => {
             return super::forge_verdict_cmd::verdict_labels(
                 pr,
@@ -1530,6 +1539,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
                 &sha,
                 repair,
                 posted_comment_id,
+                withdraw_approval,
             );
         }
         ForgeAction::ClaimLiveness {
@@ -1966,6 +1976,7 @@ mod write_target_tests {
             sha: "a".repeat(40),
             repair: false,
             posted_comment_id: None,
+            withdraw_approval: false,
         };
         assert_eq!(write_target(&labels), Some(Some("unmanaged/repo".into())));
         let gate = ForgeAction::VerdictGate {
@@ -2021,6 +2032,7 @@ mod write_target_tests {
             seen_opposite: 0,
             seen_same_max_id: 0,
             nonce: String::new(),
+            confirm_approval: false,
         };
         assert_eq!(write_target(&reconcile), Some(Some("unmanaged/repo".into())));
     }

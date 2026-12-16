@@ -360,7 +360,7 @@ fn forge_op_for(op: &str) -> Option<crate::forge_call_stats::ForgeOp> {
         | "curator.release_claim" => inv::ISSUE_EDIT_LABELS,
         "validate_phase.fail_comment" | "dep.comment" | "notify.comment" => inv::COMMENT_CREATE,
         "dep.edit_body" => inv::ISSUE_EDIT_BODY,
-        "verdict.withdraw_comment" => inv::COMMENT_EDIT_DELETE,
+        "verdict.withdraw_comment" | "verdict.confirm_approval" => inv::COMMENT_EDIT_DELETE,
         _ => return None,
     })
 }

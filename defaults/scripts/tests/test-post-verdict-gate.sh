@@ -74,7 +74,10 @@ method=GET path="" body="" jqf="" adds=()
 for ((i = 0; i < ${#args[@]}; i++)); do
   case "${args[i]}" in
     -X) method="${args[i + 1]}" ;;
-    -f) [[ "${args[i + 1]}" == labels\[\]=* ]] && adds+=("${args[i + 1]#labels[]=}") ;;
+    -f) case "${args[i + 1]}" in
+          labels\[\]=*) adds+=("${args[i + 1]#labels[]=}") ;;
+          body=*) body="${args[i + 1]#body=}" ;;
+        esac ;;
     --jq) jqf="${args[i + 1]}" ;;
     --body) body="${args[i + 1]}" ;;
     repos/*) path="${args[i]}" ;;
@@ -127,6 +130,10 @@ if [[ "${1:-}" == "api" ]]; then
       jq -R '{name: .}' < "$D/labels.txt" | jq -s . | if [[ "$jqf" == ".[].name" ]]; then jq -r "$jqf"; else cat; fi; exit 0 ;;
     "POST repos/owner/repo/issues/"*/labels)
       [[ -f "$D/labels-post-fail" || -f "$D/labels-write-fail" ]] && { echo "gh: Forbidden (HTTP 403)" >&2; exit 1; }
+      if [[ " ${adds[*]} " == *" loom:review-requested "* && -f "$D/lose-all-queue-adds" ]]; then
+        echo '[]'
+        exit 0
+      fi
       if [[ " ${adds[*]} " == *" loom:review-requested "* && -f "$D/lose-queue-add-once" ]]; then
         mv "$D/lose-queue-add-once" "$D/queue-add-dropped"
         echo '[]'
@@ -163,11 +170,33 @@ if [[ "${1:-}" == "api" ]]; then
       [[ -f "$D/foreign-issue-$n-read-fail" ]] && { echo "HTTP 502" >&2; exit 1; }
       [[ -f "$D/foreign-issue-$n.json" ]] && { cat "$D/foreign-issue-$n.json"; exit 0; }
       echo "HTTP 404" >&2; exit 1 ;;
+    "PATCH repos/owner/repo/issues/comments/"*)
+      [[ -f "$D/lose-approval-confirmation" ]] && { echo '{}'; exit 0; }
+      jq --argjson id "${path##*/}" --arg body "$body" \
+        'map(if .id == $id then .body = $body else . end)' "$D/comments.json" > "$D/c.tmp" &&
+        mv "$D/c.tmp" "$D/comments.json" &&
+        jq --argjson id "${path##*/}" '.[] | select(.id == $id)' "$D/comments.json"
+      exit $? ;;
     "DELETE repos/owner/repo/issues/comments/"*)
       jq --argjson id "${path##*/}" 'map(select(.id != $id))' "$D/comments.json" > "$D/c.tmp" && mv "$D/c.tmp" "$D/comments.json"; exit 0 ;;
     "DELETE repos/owner/repo/issues/"*/labels/*)
       [[ -f "$D/labels-write-fail" ]] && { echo "HTTP 403" >&2; exit 1; }
       l="${path##*/}"; l="${l//%3A/:}"
+      if [[ "$l" == loom:pr ]]; then
+        if [[ -f "$D/lose-approval-delete-once" ]]; then
+          mv "$D/lose-approval-delete-once" "$D/approval-delete-dropped"
+          exit 0
+        fi
+        if [[ -f "$D/approve-before-delete" ]]; then
+          rm "$D/approve-before-delete"
+          # The approval finished after the rejection repair's last read.
+          jq --arg sha "$(cat "$D/cur-sha")" '. + [{id: (.[-1].id + 1),
+            body: "<!-- loom:verdict-runtime runtime=codex session=other-judge -->\n<!-- loom:verdict-sha sha=\($sha) verdict=approved -->",
+            created_at: (now | todateiso8601), user: {login: "rival"}, author_association: "MEMBER"}]' \
+            "$D/comments.json" > "$D/c.tmp" && mv "$D/c.tmp" "$D/comments.json"
+          echo loom:pr > "$D/labels.txt"
+        fi
+      fi
       if [[ "$l" == loom:changes-requested && -f "$D/reject-before-delete" ]]; then
         # The other host finishes its rejection after the repair's last read.
         mv "$D/reject-before-delete" "$D/rejection-landed"
@@ -447,6 +476,33 @@ state "$APPROVAL_COMMENTS" loom:review-requested loom:reviewing loom:ci-failure
 check "repair refuses a new CI failure label" 1 "$?"
 check "CI label and review queue stay intact" "loom:review-requested loom:reviewing loom:ci-failure " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
 
+echo "== approval and rejection repairs honor live operator holds =="
+for hold in loom:frozen loom:operator-action; do
+  state "$APPROVAL_COMMENTS" loom:review-requested loom:reviewing "$hold"
+  "$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+  check "saved approval refuses $hold" 1 "$?"
+  contains "repair names the live hold" "$(cat "$STUB_DIR/repair.out")" "frozen or held by the operator"
+  check "approval repair preserves $hold and its queue" "loom:review-requested loom:reviewing $hold " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+done
+state '[]' loom:pr loom:reviewing
+touch "$STUB_DIR/labels-post-fail"
+pv 10605 changes-requested "$HEAD" --body "Please fix the failing unit test."
+check "rejection awaiting repair was posted" 8 "$RC"
+read -r -a rejection_repair <<< "$(sed -n 's/^Repair: //p' <<< "$OUT")"
+REJECTION_COMMENTS="$(cat "$STUB_DIR/comments.json")"
+state "$REJECTION_COMMENTS" loom:pr loom:reviewing loom:frozen
+"$LOOM_DAEMON_BIN" "${rejection_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+check "a frozen PR refuses the saved rejection" 1 "$?"
+check "rejection repair preserves the frozen workflow" "loom:pr loom:reviewing loom:frozen " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+
+echo "== a saved rejection that races a successful approval restores the winning label =="
+state "$REJECTION_COMMENTS" loom:pr loom:reviewing
+touch "$STUB_DIR/approve-before-delete"
+"$LOOM_DAEMON_BIN" "${rejection_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+check "the superseded rejection repair exits 1" 1 "$?"
+contains "the repair reports the newer approval" "$(cat "$STUB_DIR/repair.out")" "is approved"
+check "the concurrent approval remains actionable" "loom:pr " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+
 state '[]' loom:review-requested loom:reviewing
 echo '{"body":"Closes #50"}' > "$STUB_DIR/issue-10605.json"
 echo '{"body":"Original requirement"}' > "$STUB_DIR/issue-50.json"
@@ -460,6 +516,41 @@ check "saved approval refuses the changed linked issue" 1 "$?"
 contains "the gate compared the original body hash" "$(cat "$STUB_DIR/repair.out")" "body changed"
 check "changed requirement remains queued for review" "loom:review-requested loom:reviewing " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
 rm "$STUB_DIR/issue-10605.json" "$STUB_DIR/issue-50.json"
+
+echo "== a saved approval is bound to the PR's declaration as well as the issue body =="
+state '[]' loom:review-requested loom:reviewing
+echo '{"body":"Part of #50"}' > "$STUB_DIR/issue-10605.json"
+echo '{"body":"Original requirement"}' > "$STUB_DIR/issue-50.json"
+touch "$STUB_DIR/labels-post-fail"
+pv 10605 approved "$HEAD" --body "Approved against the original requirement." --issue-body-sha "50=$(printf %s 'Original requirement' | sha256sum | cut -d' ' -f1)"
+check "the partial implementation approval awaits repair" 8 "$RC"
+rm "$STUB_DIR/labels-post-fail"
+for declaration in 'Closes #50' ''; do
+  jq -n --arg body "$declaration" '{body: $body}' > "$STUB_DIR/issue-10605.json"
+  "$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+  check "repair refuses declaration ${declaration:-removed}" 1 "$?"
+  contains "repair names the changed requirements" "$(cat "$STUB_DIR/repair.out")" "linked requirements changed"
+  check "the pending review stays queued" "loom:review-requested loom:reviewing " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+done
+echo '{"body":"Contributes to Owner/Repo#50"}' > "$STUB_DIR/issue-10605.json"
+"$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+check "an equivalent partial declaration still repairs" 0 "$?"
+check "the equivalent declaration allows a standing approval" "loom:pr " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+rm "$STUB_DIR/issue-10605.json" "$STUB_DIR/issue-50.json"
+
+state "$(jq 'map(.body |= sub(",\"declarations\":\\[\\]"; ""))' <<<"$APPROVAL_COMMENTS")" loom:review-requested
+"$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+check "an older snapshot with no linked issues can still be repaired" 0 "$?"
+check "the older unlinked approval is restored" "loom:pr " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
+
+state "$(cr_at "$HEAD" 360 | jq '.[0].id = 1')" loom:changes-requested loom:reviewing
+touch "$STUB_DIR/labels-post-fail"
+pv 10605 approved "$HEAD" --body "Approved because the original findings were resolved." --overrules-prior "$OVERRULE"
+check "an explicit overrule awaiting repair was posted" 8 "$RC"
+rm "$STUB_DIR/labels-post-fail"
+"$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
+check "the saved approval retains its original overrule" 0 "$?"
+check "the overrule repair verifies the approval label" "loom:pr " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
 
 state "$(jq 'map(.body |= (split("\n") | map(select(startswith("<!-- loom:review-inputs ") | not)) | join("\n")))' <<<"$APPROVAL_COMMENTS")" loom:review-requested loom:reviewing
 "$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
@@ -478,7 +569,8 @@ echo "== a deduped Judge retries the normal writer under its current lease =="
 RETRY_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 RETRY_SWEEP="step-judge-10605-$(date +%s)"
 state "$(jq --arg sha "$HEAD" --arg t "$RETRY_TIME" --arg sweep "$RETRY_SWEEP" '
-  .[:1] | .[0].created_at = $t | .[0].body += "\n<!-- loom:verdict-runtime runtime=codex session=earlier-review -->"
+  .[:1] | .[0].created_at = $t
+  | .[0].body |= (sub("loom:verdict-runtime-pending"; "loom:verdict-runtime") + "\n<!-- loom:verdict-runtime runtime=codex session=earlier-review -->")
   | . + [{id: (.[-1].id + 1), body: "<!-- loom:pr-lease role=judge host=doctor-fixture sweep=\($sweep) step=judge runtime=codex -->",
           created_at: $t, updated_at: $t, user: {login: "loom-fleet-dispatch[bot]", type: "Bot"}, author_association: "NONE"}]
 ' <<< "$APPROVAL_COMMENTS")" loom:review-requested loom:reviewing
@@ -1211,15 +1303,46 @@ for writer in daemon unfenced-daemon; do
   check "$writer: definitive label denial exits 8" 8 "$RC"
   check "$writer: a denied add needs no post-label arbitration" 1 "$(cat "$STUB_DIR/reconcile-calls")"
   check "$writer: first Judge approval and hold survive" "loom:pr loom:blocked loom:reviewing " "$LABELS"
+  if [[ "$writer" == daemon ]]; then
+    proof
+    check "a denied second approval supplies no proof" 10 "$PRC"
+    contains "the first approval still stands" "$PROOF" "runtimes=claude awaiting-second-runtime"
+  fi
 done
 state "$WAITING" loom:pr loom:blocked loom:reviewing
-touch "$STUB_DIR/lose-queue-add-once"
+touch "$STUB_DIR/lose-queue-add-once" "$STUB_DIR/lose-approval-delete-once"
 echo "0 LOOM-VERDICT-RECONCILE STABLE" > "$STUB_DIR/reconcile-answer"
 echo "1 LOOM-VERDICT-RECONCILE UNREAD" > "$STUB_DIR/reconcile-answer.2"
 LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 approved "$HEAD" --body "Independent second review on the protected head."
 check "unconfirmed second approval exits 8" 8 "$RC"
 check "the first queue restoration was lost" yes "$(test -f "$STUB_DIR/queue-add-dropped" && echo yes)"
+check "the first withdrawal DELETE was lost" yes "$(test -f "$STUB_DIR/approval-delete-dropped" && echo yes)"
 check "withdrawal leaves a Judge queue beside the hold" "loom:blocked loom:review-requested " "$LABELS"
+proof
+check "Champion cannot count a withdrawn second approval" 10 "$PRC"
+
+state "$WAITING" loom:pr loom:blocked loom:reviewing
+touch "$STUB_DIR/lose-all-queue-adds"
+echo "0 LOOM-VERDICT-RECONCILE STABLE" > "$STUB_DIR/reconcile-answer"
+echo "1 LOOM-VERDICT-RECONCILE UNREAD" > "$STUB_DIR/reconcile-answer.2"
+LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 approved "$HEAD" --body "Independent second review on the protected head."
+check "lost queue additions fail the writer" 8 "$RC"
+contains "the writer reports the unconfirmed withdrawal" "$OUT" "could NOT be withdrawn with a verified review queue"
+check "the writer keeps the first approval when all queue additions are lost" "loom:pr loom:blocked " "$LABELS"
+proof
+check "Champion still needs a successful second approval" 10 "$PRC"
+contains "only the first review counts" "$PROOF" "runtimes=claude awaiting-second-runtime"
+rm "$STUB_DIR/lose-all-queue-adds"
+
+state "$WAITING" loom:pr loom:blocked loom:reviewing
+touch "$STUB_DIR/lose-approval-confirmation"
+LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 approved "$HEAD" --body "Independent second review on the protected head."
+check "an acknowledged but unconfirmed comment update fails the writer" 8 "$RC"
+contains "the writer names the unconfirmed update" "$OUT" "could not verify the approval comment update"
+check "the PR returns to review beside the hold" "loom:blocked loom:review-requested " "$LABELS"
+proof
+check "Champion cannot use the pending runtime after a lost update" 10 "$PRC"
+rm "$STUB_DIR/lose-approval-confirmation"
 # A second Judge checked out HEAD, then someone pushed MOVED. Try the stale
 # rejection and run each profile's documented label edit as the owning Judge.
 for profile in judge.md minimal/judge.md; do

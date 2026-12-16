@@ -1023,6 +1023,7 @@ reset_state
 echo "0 LOOM-VERDICT-RECONCILE STABLE" > "$STUB_DIR/reconcile-answer.1"
 echo "1 LOOM-VERDICT-RECONCILE UNREAD x" > "$STUB_DIR/reconcile-answer.2"
 echo 15 > "$STUB_DIR/delete-hang"
+echo loom:pr > "$STUB_DIR/label-state"
 DEL_T0=$SECONDS
 set +e
 printf '%s' "abc1234" > "$STUB_DIR/cur-sha"

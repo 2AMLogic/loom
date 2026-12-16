@@ -32,6 +32,7 @@ fn input<'a>(
         comments,
         labels,
         overrule,
+        resuming_approval: false,
         now: now(),
         window_secs: DEFAULT_WINDOW_SECS,
         review_started: Some(now()),

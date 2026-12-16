@@ -150,17 +150,33 @@ fn body_edits_of_a_foreign_issue_route_to_that_repository() {
 /// the PR body links plus every `--issue-body-sha` key, each re-read now, in
 /// its own repository — a bare `#N` in the PR's, an `OWNER/REPO#N` in that
 /// one (#16539). `None` when the PR itself could not be read.
-fn read_linked_issues(
+fn read_review_scope(
     repo: &str,
     pr: u64,
     hashes: &[(gate::IssueRef, String)],
     root: &Path,
-) -> Option<Vec<gate::IssueSnapshot>> {
+) -> Option<ReviewScope> {
     let pr_obj =
         crate::comment_trust::records::fetch_issue_object(repo, &pr.to_string(), root, false)?;
     let body = pr_obj.get("body").and_then(Value::as_str).unwrap_or("");
-    Some(
-        gate::linked_targets(body, hashes, repo, gate::github_issue_urls(root))
+    let github_issue_urls = gate::github_issue_urls(root);
+    let mut declarations = std::collections::BTreeMap::new();
+    for (issue, kind) in gate::declared_links(body, github_issue_urls) {
+        declarations
+            .entry(issue.in_pr_repo(repo))
+            .and_modify(|existing: &mut crate::worktree_ops::gh::LinkageKind| {
+                *existing = (*existing).min(kind);
+            })
+            .or_insert(kind);
+    }
+    Some(ReviewScope {
+        declarations: declarations
+            .into_iter()
+            .map(|(issue, kind)| {
+                format!("{}={}", issue.render().to_ascii_lowercase(), kind.as_str())
+            })
+            .collect(),
+        issues: gate::linked_targets(body, hashes, repo, github_issue_urls)
             .into_iter()
             .map(|(gate::IssueRef { repo: name, number }, expected_body_sha)| {
                 // Each read goes to the issue's own repository: the PR's for
@@ -195,7 +211,13 @@ fn read_linked_issues(
                 }
             })
             .collect(),
-    )
+    })
+}
+
+#[derive(Default)]
+struct ReviewScope {
+    declarations: Vec<String>,
+    issues: Vec<gate::IssueSnapshot>,
 }
 
 /// The evidence needed to rerun the approval gate and its cross-host arbitration.
@@ -204,6 +226,7 @@ fn read_linked_issues(
 struct ReviewInputs {
     started: chrono::DateTime<chrono::Utc>,
     issue_body_sha: Vec<String>,
+    declarations: Option<Vec<String>>,
     reviewed_issues: Vec<String>,
     sweep: Option<String>,
     acknowledged: Vec<u64>,
@@ -217,7 +240,7 @@ fn reviewed_issues(issues: &[gate::IssueSnapshot]) -> Option<Vec<String>> {
         .iter()
         .map(|issue| {
             let hash = gate::body_sha(issue.body.as_deref()?);
-            Some(format!("{}={hash}", issue.render()))
+            Some(format!("{}={hash}", issue.render().to_ascii_lowercase()))
         })
         .collect()
 }
@@ -319,9 +342,9 @@ pub(crate) fn verdict_gate(
         .as_ref()
         .map(|(s, _, _)| s.started)
         .or_else(|| gate::resolve_start(flag_started, dispatch));
-    let issues = match (started, kind) {
-        (Some(_), VerdictKind::Approved) => read_linked_issues(repo, pr, &hashes, &root),
-        _ => Some(Vec::new()),
+    let scope = match (started, kind) {
+        (Some(_), VerdictKind::Approved) => read_review_scope(repo, pr, &hashes, &root),
+        _ => Some(ReviewScope::default()),
     };
     let labels = read_labels(repo, pr, &root);
     let own_sweep = match &saved {
@@ -338,10 +361,11 @@ pub(crate) fn verdict_gate(
         comments: comments.as_deref(),
         labels: labels.as_deref(),
         overrule,
+        resuming_approval: saved.is_some(),
         now: chrono::Utc::now(),
         window_secs,
         review_started: started,
-        issues: issues.as_deref(),
+        issues: scope.as_ref().map(|scope| scope.issues.as_slice()),
         own_sweep: own_sweep.as_deref(),
         acknowledged: acknowledged_comment,
         own_runtime: own_runtime.as_deref(),
@@ -355,7 +379,14 @@ pub(crate) fn verdict_gate(
     if let Some((inputs, nonce, id)) = &saved {
         if !matches!(decision, Decision::Refuse(_)) {
             anyhow::ensure!(
-                issues.as_deref().and_then(reviewed_issues).as_ref() == Some(&inputs.reviewed_issues),
+                scope.as_ref().is_some_and(|scope| {
+                    // Old snapshots prove there were no declarations only if
+                    // their complete set of reviewed issues was empty.
+                    (inputs.declarations.is_some() || inputs.reviewed_issues.is_empty())
+                        && scope.declarations.as_slice()
+                            == inputs.declarations.as_deref().unwrap_or_default()
+                        && reviewed_issues(&scope.issues).as_ref() == Some(&inputs.reviewed_issues)
+                }),
                 "linked requirements changed since the original review; a fresh Judge review is required"
             );
             println!("{} PROCEED repair-id={id} repair-nonce={nonce} seen-opposite={} seen-same-max-id={}", gate::GATE_SENTINEL, inputs.seen_opposite, inputs.seen_same);
@@ -371,13 +402,14 @@ pub(crate) fn verdict_gate(
         .as_deref()
         .map_or(0, |c| gate::max_marker_id(c, sha, kind));
     println!("{line} seen-opposite={seen} seen-same-max-id={seen_same}");
-    if let (VerdictKind::Approved, Decision::Proceed(_), Some(started), Some(issues)) =
-        (kind, &decision, started, issues)
+    if let (VerdictKind::Approved, Decision::Proceed(_), Some(started), Some(scope)) =
+        (kind, &decision, started, scope)
     {
         let inputs = ReviewInputs {
             started,
             issue_body_sha: issue_body_sha.to_vec(),
-            reviewed_issues: reviewed_issues(&issues)
+            declarations: Some(scope.declarations),
+            reviewed_issues: reviewed_issues(&scope.issues)
                 .ok_or_else(|| anyhow::anyhow!("could not record the reviewed issue bodies"))?,
             sweep: gate::independent::token(own_sweep.as_deref()),
             acknowledged: acknowledged_comment.to_vec(),
@@ -396,7 +428,7 @@ fn opposite_of(kind: VerdictKind) -> VerdictKind {
     }
 }
 
-/// `forge verdict-reconcile` (read-only): after the post and label transition,
+/// `forge verdict-reconcile`: after the post and label transition,
 /// re-read the PR and say whether a rival verdict landed at the same head
 /// after this caller's gate read (a cross-host race the host lock cannot see).
 ///
@@ -404,6 +436,7 @@ fn opposite_of(kind: VerdictKind) -> VerdictKind {
 /// forge's read-after-write lag (#15992), so it is re-read with a bounded
 /// backoff until the comment shows up ([`gate::reconcile_until_visible`]); a
 /// failed read keeps the reader's own #14002 retry and nothing more.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn verdict_reconcile(
     pr: u64,
     repo: &str,
@@ -412,12 +445,18 @@ pub(crate) fn verdict_reconcile(
     seen_opposite: usize,
     seen_same_max_id: u64,
     nonce: &str,
+    confirm: bool,
 ) -> Result<()> {
     let kind = verdict_or_exit("verdict-reconcile", verdict);
     let root = super::forge_identity_cmd::workspace();
+    anyhow::ensure!(
+        !confirm || (kind == VerdictKind::Approved && !nonce.is_empty()),
+        "approval confirmation requires an approved verdict and its original nonce"
+    );
+    let mut latest = None;
     let (outcome, reads) = gate::reconcile_until_visible(
         || {
-            let comments = crate::comment_trust::records::fetch_trusted_comments(
+            latest = crate::comment_trust::records::fetch_trusted_comments(
                 repo,
                 &pr.to_string(),
                 &root,
@@ -429,12 +468,18 @@ pub(crate) fn verdict_reconcile(
                 seen_opposite,
                 seen_same_max_id,
                 nonce,
-                comments.as_deref(),
+                latest.as_deref(),
                 || read_labels(repo, pr, &root),
             )
         },
         crate::forge_retry::thread_sleep,
     );
+    if confirm && matches!(outcome, gate::Reconciled::Stable) {
+        if let Err(why) = publish_approval(repo, pr, sha, nonce, &root, latest.as_deref()) {
+            println!("{} UNREAD {why}", gate::RECONCILE_SENTINEL);
+            std::process::exit(1);
+        }
+    }
     // The loser of an identical-verdict race withdraws its own comment, so
     // exactly one stands. A failed delete is an unconfirmed state, not a pass.
     if let gate::Reconciled::Duplicate(id) = &outcome {
@@ -461,6 +506,57 @@ pub(crate) fn verdict_reconcile(
     let (line, code) = outcome.render_after_reads(reads);
     println!("{line}");
     std::process::exit(code)
+}
+
+fn publish_approval(
+    repo: &str,
+    pr: u64,
+    sha: &str,
+    nonce: &str,
+    root: &Path,
+    comments: Option<&[Value]>,
+) -> Result<(), String> {
+    let marker = format!("<!-- loom:verdict-nonce={nonce} -->");
+    let mut matches = comments.unwrap_or_default().iter().filter_map(|record| {
+        let body = record["body"].as_str()?;
+        let id = record["id"].as_u64()?;
+        body.lines()
+            .any(|line| line == marker)
+            .then_some((id, body, record))
+    });
+    let (id, body, record) = matches
+        .next()
+        .filter(|_| matches.next().is_none())
+        .ok_or("could not uniquely identify the approval comment")?;
+    if !gate::latest_marker_for(std::slice::from_ref(record), sha)
+        .is_some_and(|marker| marker.verdict == VerdictKind::Approved)
+    {
+        return Err("the approval comment does not name the reviewed head".into());
+    }
+    let Some(confirmed_body) = gate::independent::confirm_approval(body) else {
+        return Ok(()); // A confirmed or legacy approval already records its runtime.
+    };
+    let labels = live_mutable_labels(repo, pr, root)?;
+    let problems = gate::label_problems(VerdictKind::Approved, &labels);
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
+    }
+    verified_label_head(repo, pr, sha, root)?;
+    let path = format!("repos/{repo}/issues/comments/{id}");
+    let value = format!("body={confirmed_body}");
+    let write = crate::script_helpers::gh_write(
+        "verdict.confirm_approval",
+        &["api", "-X", "PATCH", &path, "-f", &value],
+        root,
+        false,
+    );
+    let published = write
+        .ok_output()
+        .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok())
+        .is_some_and(|doc| doc["body"].as_str() == Some(&confirmed_body));
+    published
+        .then_some(())
+        .ok_or_else(|| "could not verify the approval comment update".into())
 }
 
 /// The REST pull object on the configured forge. `None` when unreadable.
@@ -722,6 +818,7 @@ pub(crate) fn verdict_labels(
     sha: &str,
     repair: bool,
     posted_comment_id: Option<u64>,
+    withdraw_approval: bool,
 ) -> Result<()> {
     let kind = verdict_or_exit("verdict-labels", verdict);
     let root = super::forge_identity_cmd::workspace();
@@ -736,11 +833,17 @@ pub(crate) fn verdict_labels(
     } else {
         verified_label_head(repo, pr, &sha, &root).map_err(anyhow::Error::msg)?
     };
+    if withdraw_approval {
+        anyhow::ensure!(kind == VerdictKind::Approved, "only approvals can be withdrawn");
+        withdraw_unconfirmed_approval(repo, pr, &pin, &root).map_err(anyhow::Error::msg)?;
+        return Ok(());
+    }
     if repair && kind == VerdictKind::Approved {
         // Run the same CI, review-feedback, stale-input and post-label arbitration
         // as the original approval, resuming the comment instead of posting again.
         let records = repair_comments(repo, pr, &root).map_err(anyhow::Error::msg)?;
         current_repair_record(&records, kind, &pin).map_err(anyhow::Error::msg)?;
+        live_mutable_labels(repo, pr, &root).map_err(anyhow::Error::msg)?;
         let me = std::env::current_exe()?;
         let mut writer = std::process::Command::new(root.join(".loom/scripts/post-verdict.sh"));
         writer
@@ -850,6 +953,75 @@ fn verified_label_head(repo: &str, pr: u64, expected: &str, root: &Path) -> Resu
     Ok(live.to_string())
 }
 
+fn live_mutable_labels(repo: &str, pr: u64, root: &Path) -> Result<Vec<String>, String> {
+    let labels =
+        read_labels_uncached(repo, pr, root).ok_or("could not verify the live PR labels")?;
+    if crate::work_finder::is_frozen(&labels)
+        || crate::work_finder::is_operator_hold(&labels)
+        || labels
+            .iter()
+            .any(|label| label.starts_with("loom:operator"))
+    {
+        return Err("the PR is frozen or held by the operator".into());
+    }
+    Ok(labels)
+}
+
+fn add_labels(endpoint: &str, labels: &[&str], root: &Path) -> crate::cmd_out::CmdOutcome {
+    let fields: Vec<String> = labels.iter().map(|l| format!("labels[]={l}")).collect();
+    let mut args = vec!["api", "-X", "POST", endpoint];
+    for field in &fields {
+        args.extend(["-f", field]);
+    }
+    crate::script_helpers::gh_write("verdict.add_labels", &args, root, false)
+}
+
+fn remove_label(endpoint: &str, label: &str, root: &Path) {
+    let path = format!("{endpoint}/{}", label.replace(':', "%3A"));
+    let _ = crate::script_helpers::gh_write(
+        "verdict.remove_label",
+        &["api", "-X", "DELETE", &path],
+        root,
+        false,
+    );
+}
+
+/// Keep the review actionable even when the forge acknowledges a lost write.
+/// Leave any standing approval in place if we cannot verify a replacement queue.
+fn withdraw_unconfirmed_approval(
+    repo: &str,
+    pr: u64,
+    sha: &str,
+    root: &Path,
+) -> Result<(), String> {
+    let endpoint = format!("repos/{repo}/issues/{pr}/labels");
+    let queued = |labels: &[String]| labels.iter().any(|l| l == "loom:review-requested");
+    for attempt in 0..VERIFY_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(VERIFY_RETRY_PAUSE);
+        }
+        let mut labels = live_mutable_labels(repo, pr, root)?;
+        if !queued(&labels) {
+            verified_label_head(repo, pr, sha, root)?;
+            let _ = add_labels(&endpoint, &["loom:review-requested"], root);
+            labels = live_mutable_labels(repo, pr, root)?;
+        }
+        if !queued(&labels) {
+            continue;
+        }
+        if labels.iter().any(|l| l == "loom:pr") {
+            verified_label_head(repo, pr, sha, root)?;
+            remove_label(&endpoint, "loom:pr", root);
+            labels = live_mutable_labels(repo, pr, root)?;
+        }
+        if queued(&labels) && !labels.iter().any(|l| l == "loom:pr") {
+            verified_label_head(repo, pr, sha, root)?;
+            return Ok(());
+        }
+    }
+    Err("could not verify both the review queue and withdrawal of loom:pr".into())
+}
+
 /// How many times [`apply_labels`] reads the labels back before a mismatching
 /// set is reported as a failed transition (#15185). The first read-back is
 /// the #10605 verify; the extras re-issue the removals a lost DELETE left
@@ -882,15 +1054,89 @@ fn apply_labels(
     repair: bool,
     posted_comment_id: Option<u64>,
 ) -> Result<(), Vec<String>> {
+    let pin = if repair || posted_comment_id.is_some() {
+        match repair_pin(repo, pr, kind, sha, root, posted_comment_id) {
+            Ok(id) => Some(id),
+            Err(reason) => {
+                println!("{} UNCHANGED", gate::LABELS_SENTINEL);
+                return Err(vec![reason]);
+            }
+        }
+    } else {
+        None
+    };
+    let mut wrote = false;
+    let mut result = write_label_transition(pr, repo, kind, sha, root, pin, &mut wrote);
+    if let (true, Some(old), Err(problems)) = (wrote, pin, &mut result) {
+        if let Err(why) = restore_repair_winner(repo, pr, sha, root, kind, old) {
+            problems.push(why);
+        }
+    }
+    result
+}
+
+fn repair_pin(
+    repo: &str,
+    pr: u64,
+    kind: VerdictKind,
+    sha: &str,
+    root: &Path,
+    expected_id: Option<u64>,
+) -> Result<u64, String> {
+    let records = repair_comments(repo, pr, root)?;
+    let record = current_repair_record(&records, kind, sha)?;
+    let id = record["id"]
+        .as_u64()
+        .ok_or("the verdict has no comment ID")?;
+    if expected_id.is_some_and(|expected| expected != id) {
+        return Err("a different verdict superseded this repair".into());
+    }
+    live_mutable_labels(repo, pr, root)?;
+    Ok(id)
+}
+
+/// A rival can finish between the check and the DELETE. If a repair already
+/// wrote, reapply the newer verdict through the same fenced transition.
+fn restore_repair_winner(
+    repo: &str,
+    pr: u64,
+    sha: &str,
+    root: &Path,
+    old_kind: VerdictKind,
+    old_id: u64,
+) -> Result<(), String> {
+    let records = repair_comments(repo, pr, root)?;
+    let winner = opposite_of(old_kind);
+    let (marker, record) = gate::latest_marker_record_for(&records, sha)
+        .ok_or("could not verify the verdict after the partial repair")?;
+    let Some(id) = record["id"].as_u64().filter(|id| *id > old_id) else {
+        return Ok(());
+    };
+    if marker.verdict != winner
+        || (winner == VerdictKind::Approved
+            && gate::independent::approval_pending(record["body"].as_str().unwrap_or_default()))
+    {
+        return Ok(());
+    }
+    let mut wrote = false;
+    write_label_transition(pr, repo, winner, sha, root, Some(id), &mut wrote)
+        .map_err(|problems| format!("could not restore the newer verdict: {}", problems.join("; ")))
+}
+
+fn write_label_transition(
+    pr: u64,
+    repo: &str,
+    kind: VerdictKind,
+    sha: &str,
+    root: &Path,
+    repair_id: Option<u64>,
+    wrote: &mut bool,
+) -> Result<(), Vec<String>> {
     // The issue-label API has no expected-head parameter. Fence each mutation
     // and the successful read-back, including after a lost DELETE is retried.
     let check = || {
-        if repair || posted_comment_id.is_some() {
-            let records = repair_comments(repo, pr, root).map_err(|e| vec![e])?;
-            let record = current_repair_record(&records, kind, sha).map_err(|e| vec![e])?;
-            if posted_comment_id.is_some() && record["id"].as_u64() != posted_comment_id {
-                return Err(vec!["a different approval superseded this repair".into()]);
-            }
+        if repair_id.is_some() {
+            repair_pin(repo, pr, kind, sha, root, repair_id).map_err(|e| vec![e])?;
         }
         verified_label_head(repo, pr, sha, root)
             .map(|_| ())
@@ -905,12 +1151,6 @@ fn apply_labels(
     };
     // Add first: a failure after this point leaves the verdict label on,
     // never a verdict with no label (#10605).
-    let mut args: Vec<String> = vec!["api".into(), "-X".into(), "POST".into(), base.clone()];
-    for l in add {
-        args.push("-f".into());
-        args.push(format!("labels[]={l}"));
-    }
-    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     // Never delete the source/claim labels unless the add landed: a failed
     // POST followed by the DELETEs would drop the PR out of its queue with
     // no verdict label to replace it.
@@ -918,12 +1158,13 @@ fn apply_labels(
         println!("{} UNCHANGED", gate::LABELS_SENTINEL);
         return Err(e);
     }
-    let add_result = crate::script_helpers::gh_write("verdict.add_labels", &argv, root, false);
+    let add_result = add_labels(&base, add, root);
     if !add_result.succeeded() {
         let error = add_result.stderr_trimmed();
         let status = crate::gh_invocation::accounting::stderr_status(&error)
             .or_else(|| error.trim().strip_prefix("HTTP ")?.parse().ok());
-        if matches!(status, Some(400 | 401 | 403 | 404 | 405 | 410 | 422 | 429)) {
+        *wrote = !matches!(status, Some(400 | 401 | 403 | 404 | 405 | 410 | 422 | 429));
+        if !*wrote {
             println!("{} UNCHANGED", gate::LABELS_SENTINEL);
         }
         return Err(vec![format!(
@@ -931,19 +1172,14 @@ fn apply_labels(
             kind.marker_token()
         )]);
     }
+    *wrote = true;
     // A DELETE of a label the PR does not carry is a 404; the read-back below
     // is what decides success, so the individual results are not consulted.
     let mut problems = Vec::new();
     for attempt in 0..VERIFY_ATTEMPTS {
         for l in remove {
-            let path = format!("{base}/{}", l.replace(':', "%3A"));
             check()?;
-            let _ = crate::script_helpers::gh_write(
-                "verdict.remove_label",
-                &["api", "-X", "DELETE", &path],
-                root,
-                false,
-            );
+            remove_label(&base, l, root);
         }
         if attempt > 0 {
             std::thread::sleep(VERIFY_RETRY_PAUSE);
