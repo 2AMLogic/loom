@@ -66,6 +66,7 @@ struct FakeForge {
     linked: LinkedIssueLabels,
     /// A comment whose body starts with this is refused.
     fail_comment: Option<&'static str>,
+    lose_receipt_response: bool,
     fail_remove: bool,
     fail_add: bool,
     fail_patch: bool,
@@ -162,11 +163,18 @@ impl ConsumeForge for FakeForge {
         }
         self.timeline
             .push(serde_json::json!({"event": "commented", "id": id}));
+        if self.lose_receipt_response && body.starts_with(doctor_grant::CONSUMED_PREFIX) {
+            self.lose_receipt_response = false;
+            return Err("connection closed after saving the receipt".into());
+        }
         Ok(id)
     }
 
     fn patch(&mut self, id: u64, body: &str) -> Result<(), String> {
-        if self.fail_patch {
+        if self.fail_patch
+            && (body.contains(doctor_grant::CANCEL_PENDING)
+                || body.starts_with(doctor_grant::CANCELLED))
+        {
             return Err("receipt patch failed".into());
         }
         let record = self
@@ -354,7 +362,9 @@ fn every_refusal_leaves_the_grant_unspent() {
         REASON_ROUTING,
         consume_with(&mut stuck, 21, &g, &p, "step-doctor-21-1").unwrap_err(),
     );
-    assert!(doctor_grant::read(&stuck.thread, &p).standing.is_some());
+    assert!(doctor_grant::read(&stuck.thread, &p, "o/r#21")
+        .standing
+        .is_some());
 
     let mut failed = FakeForge::capped(H1);
     failed.fail_comment = Some("<!-- loom:doctor-cycle-grant consumed");
@@ -386,8 +396,8 @@ fn thread_after_pass(blocked: bool, cap_record: bool) -> Vec<Value> {
 fn markers(thread: Vec<Value>, head: &str) -> PullMarkers {
     let p = policy();
     let trusted = TrustedComments::filtered(&p, thread);
-    let mut m =
-        PullMarkers::from_trusted_bounded(&trusted, "o/r", 21, 5).with_cycle_grant(&trusted, &p);
+    let mut m = PullMarkers::from_trusted_bounded(&trusted, "o/r", 21, 5)
+        .with_cycle_grant(&trusted, &p, "o/r#21");
     m.bind_cycle_grant(Some(head));
     m
 }
@@ -610,7 +620,7 @@ fn expiration_needs_a_superseding_grant_or_a_verified_changed_head() {
             &policy,
             ids.iter().map(|&id| grant_record(id, H1)).collect(),
         );
-        PullMarkers::from_trusted(&t, slug, 21).with_cycle_grant(&t, &policy)
+        PullMarkers::from_trusted(&t, slug, 21).with_cycle_grant(&t, &policy, &format!("{slug}#21"))
     };
     let seen = |id| {
         *ledger()
@@ -741,7 +751,13 @@ fn a_prelaunch_refusal_restores_the_grant_but_a_started_child_spends_it() {
         .unwrap_err();
         assert_eq!(refused.reason, reason);
         assert!(has(&forge.labels, OPERATOR));
-        assert_eq!(doctor_grant::read(&forge.thread, &p).standing.unwrap().id, g.id);
+        assert_eq!(
+            doctor_grant::read(&forge.thread, &p, "o/r#21")
+                .standing
+                .unwrap()
+                .id,
+            g.id
+        );
     }
     launch_with(&mut forge, 21, &g, &p, "step-doctor-21-1", || Ok(())).unwrap();
     assert!(!has(&forge.labels, OPERATOR));
@@ -767,6 +783,32 @@ fn current_work(forge: &FakeForge) -> Vec<(u32, Due)> {
 }
 
 #[test]
+fn a_lost_receipt_response_is_recovered_before_another_launch() {
+    let mut forge = FakeForge::capped(H1);
+    let g = grant(3, H1);
+    forge.lose_receipt_response = true;
+    let fail = launch_with(&mut forge, 21, &g, &policy(), "first", || -> Result<(), _> {
+        panic!("an unacknowledged reservation cannot launch")
+    })
+    .unwrap_err();
+    assert_eq!(fail.reason, REASON_UNVERIFIED);
+    assert!(has(&forge.labels, OPERATOR));
+    let owed = current_work(&forge);
+    assert_eq!(owed.len(), 1);
+    assert!(owed[0].1.cycle.cancel_pending);
+    // A stale gather cannot cancel the next dispatch's receipt.
+    apply(Some(&mut forge), &owed);
+    let (_, active) = launch_with(&mut forge, 21, &g, &policy(), "retry", || Ok(())).unwrap();
+    apply(Some(&mut forge), &owed);
+    let spent = doctor_grant::read(&forge.thread, &policy(), "o/r#21")
+        .consumed
+        .unwrap();
+    assert_eq!(spent.comment, active.comment);
+    assert!(!spent.cancel_pending);
+    assert!(current_work(&forge).is_empty());
+}
+
+#[test]
 fn a_failed_cancellation_write_leaves_recoverable_proof_on_the_thread() {
     let p = policy();
     let g = grant(3, H1);
@@ -779,7 +821,7 @@ fn a_failed_cancellation_write_leaves_recoverable_proof_on_the_thread() {
         })
         .unwrap_err();
         assert!(!has(&forge.labels, OPERATOR));
-        let read = doctor_grant::read(&forge.thread, &p);
+        let read = doctor_grant::read(&forge.thread, &p, "o/r#21");
         assert!(read.standing.is_none());
         assert!(read.consumed.unwrap().cancel_pending);
         refusal(
@@ -793,7 +835,13 @@ fn a_failed_cancellation_write_leaves_recoverable_proof_on_the_thread() {
         apply(Some(&mut forge), &owed);
         assert!(has(&forge.labels, OPERATOR));
         assert!(current_work(&forge).is_empty());
-        assert_eq!(doctor_grant::read(&forge.thread, &p).standing.unwrap().id, g.id);
+        assert_eq!(
+            doctor_grant::read(&forge.thread, &p, "o/r#21")
+                .standing
+                .unwrap()
+                .id,
+            g.id
+        );
         assert!(consume_with(&mut forge, 21, &g, &p, "step-doctor-21-3").is_ok());
     }
 }
@@ -813,7 +861,9 @@ fn a_forge_outage_preserves_a_confirmed_refusal_for_gather() {
     .unwrap_err();
 
     assert!(!has(&forge.labels, OPERATOR));
-    let cycle = doctor_grant::read(&forge.thread, &p).consumed.unwrap();
+    let cycle = doctor_grant::read(&forge.thread, &p, "o/r#21")
+        .consumed
+        .unwrap();
     assert!(!cycle.cancel_pending, "the forge recorded no cancellation");
     let journal = refusal_path(Some(dir.path()), 21, g.id, cycle.comment).unwrap();
     assert!(journal.is_file());
@@ -829,7 +879,13 @@ fn a_forge_outage_preserves_a_confirmed_refusal_for_gather() {
     assert!(has(&forge.labels, OPERATOR));
     assert!(!journal.exists());
     assert!(current_work(&forge).is_empty());
-    assert_eq!(doctor_grant::read(&forge.thread, &p).standing.unwrap().id, g.id);
+    assert_eq!(
+        doctor_grant::read(&forge.thread, &p, "o/r#21")
+            .standing
+            .unwrap()
+            .id,
+        g.id
+    );
     assert!(consume_with(&mut forge, 21, &g, &p, "step-doctor-21-2").is_ok());
 }
 
@@ -851,6 +907,17 @@ fn market_escalation_restores_the_inbox_on_a_judge_approved_head() {
             &format!("<!-- RATIFY-KEY: {key} verdict={verdict} block=o/r#21 sha={H2} reviewer=ratification-{key} date=2026-12-06T00:00:00Z -->"),
         ));
     }
+    let market = forge.thread.last_mut().unwrap();
+    let original = market["body"].as_str().unwrap().to_owned();
+    market["body"] = original.replace("block=o/r#21", "block=o/r#22").into();
+    assert!(current_work(&forge).is_empty(), "another PR's key cannot close this grant");
+    let trusted = TrustedComments::filtered(&policy(), forge.thread.clone());
+    let strict = PullMarkers::from_trusted_bounded(&trusted, "o/r", 21, 1);
+    assert!(
+        strict.thrash_record_due.is_none(),
+        "the same foreign key cannot create a thrash park"
+    );
+    forge.thread.last_mut().unwrap()["body"] = original.into();
     let owed = current_work(&forge);
     assert_eq!(owed.len(), 1);
     assert!(owed[0].1.close && owed[0].1.route);
@@ -886,7 +953,7 @@ fn trusted_no_fix_at_the_granted_head_restores_routing_without_reopening_the_cyc
     apply(Some(&mut forge), &owed);
     assert!(!has(&forge.labels, OPERATOR));
     assert!(current_work(&forge).is_empty());
-    let read = doctor_grant::read(&forge.thread, &p);
+    let read = doctor_grant::read(&forge.thread, &p, "o/r#21");
     assert!(read.standing.is_none());
     let cycle = read.consumed.unwrap();
     assert_eq!(cycle.comment, receipt.comment);
@@ -1023,5 +1090,7 @@ fn an_operator_decision_added_after_reservation_stops_the_launch() {
     );
     assert!(!forge.writes.iter().any(|w| w.starts_with("remove:")));
     assert!(has(&forge.labels, OPERATOR));
-    assert!(doctor_grant::read(&forge.thread, &p).standing.is_some());
+    assert!(doctor_grant::read(&forge.thread, &p, "o/r#21")
+        .standing
+        .is_some());
 }

@@ -585,9 +585,10 @@ impl Action {
         trusted: &[Value],
         policy: &crate::comment_trust::TrustPolicy,
         head: &str,
+        block_id: &str,
     ) -> Self {
         if self == Self::Doctor
-            && super::doctor_grant::read(trusted, policy)
+            && super::doctor_grant::read(trusted, policy, block_id)
                 .consumed
                 .is_some_and(|c| c.handed_back_at(Some(head)))
         {

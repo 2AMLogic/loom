@@ -1491,7 +1491,11 @@ impl PullMarkers {
             champion_hold::ratification_reviews(bodies, trusted.records(), nwo, pr, head)
         });
         let (hold_at, newer_hold_input) = champion_hold::hold_inputs(trusted.records());
-        let thrash = champion_hold::review_thrash::read(bodies, thrash_heads);
+        let thrash = champion_hold::review_thrash::read_for_pr(
+            bodies,
+            thrash_heads,
+            Some(&format!("{nwo}#{pr}")),
+        );
         let stopped = thrash.thrash.is_some();
         let record_due = thrash.record_due;
         let explicit_cycle_cap = champion_hold::doctor_cycle_capped(bodies);
@@ -1540,8 +1544,9 @@ impl PullMarkers {
         mut self,
         trusted: &TrustedComments,
         policy: &crate::comment_trust::TrustPolicy,
+        block_id: &str,
     ) -> Self {
-        let reading = crate::champion_hold::doctor_grant::read(trusted.records(), policy);
+        let reading = crate::champion_hold::doctor_grant::read(trusted.records(), policy, block_id);
         // The close or a cancelled launch can reapply inbox routing after
         // the original recommendation. Its edit is the routing acknowledgement.
         self.capped_routed |= trusted.records().iter().any(|r| {

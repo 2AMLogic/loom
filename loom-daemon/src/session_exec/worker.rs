@@ -129,6 +129,15 @@ fn read_lease(
     None
 }
 
+fn acknowledge_no_launch(id: &str) -> std::io::Result<()> {
+    let frame = if std::env::var_os(WORKER_STARTUP_ACK).is_some() {
+        unlaunched_ack(id)
+    } else {
+        ack(id)
+    };
+    std::io::stderr().write_all(&frame)
+}
+
 pub(super) fn run(args: WorkerArgs) -> Result<i32> {
     // The ID binds only the acknowledgement, never a PID lookup or kill target.
     uuid::Uuid::parse_str(&args.id).context("invalid invocation ID")?;
@@ -193,7 +202,7 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
             expiry,
             now_ms()
         );
-        std::io::stderr().write_all(&ack(&args.id))?;
+        acknowledge_no_launch(&args.id)?;
         return Ok(143);
     }
     // Entries this invocation can own are created at/after this instant
@@ -211,7 +220,7 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
         }
         Err(error) => {
             eprintln!("session-exec: worker launch failed: {error}");
-            std::io::stderr().write_all(&ack(&args.id))?;
+            acknowledge_no_launch(&args.id)?;
             return Ok(127);
         }
     };

@@ -1215,7 +1215,11 @@ fn pull_markers(
         let mut markers =
             PullMarkers::from_trusted_bounded(&trusted, &repo.slug, row.number, thrash_heads);
         if repo.supports_pr_leases() {
-            markers = markers.with_cycle_grant(&trusted, policy);
+            markers = markers.with_cycle_grant(
+                &trusted,
+                policy,
+                &format!("{}#{}", repo.slug, row.number),
+            );
         } else {
             markers.second_review = None;
         }

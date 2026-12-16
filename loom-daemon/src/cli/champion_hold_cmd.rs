@@ -48,6 +48,10 @@ pub enum ChampionHoldCommand {
     /// Exit 3 with no stdout when a read failed.
     Classify(TargetArgs),
 
+    /// Whether Champion may consider its ordinary forward-progress exception.
+    /// A human-granted cycle on the current head stays under operator control.
+    CappedRecovery(TargetArgs),
+
     /// Print the marker to post a "Merge Failed" notice under, when no trusted
     /// notice for `--head` stands yet (exit 0); exit 1 when one does, so the
     /// notice posts at most once per head (#11932); exit 3 when unreadable.
@@ -195,8 +199,40 @@ impl ChampionHoldCommand {
     pub fn run_with_gate(self, gate: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
         let root = super::forge_identity_cmd::workspace();
         gate(&root)?;
+        // The step engine only honors operator grants on GitHub. Preserve
+        // ordinary capped recovery on a forge without the PR lease protocol.
+        if matches!(self, Self::CappedRecovery(_)) && crate::gitea_read::on_gitea(&root) {
+            println!("eligible");
+            return Ok(());
+        }
         crate::forge_cmd::decline_gitea(Some(&root));
         match self {
+            ChampionHoldCommand::CappedRecovery(t) => {
+                use crate::champion_hold::doctor_grant;
+                let repo = t.repo();
+                let pull =
+                    TargetArgs::read_json(repo, &format!("repos/{repo}/pulls/{}", t.pr), &root)
+                        .unwrap_or_else(|| unreadable("capped-recovery", t.pr, "pull"));
+                let head = pull
+                    .pointer("/head/sha")
+                    .and_then(Value::as_str)
+                    .filter(|head| doctor_grant::full_head(head))
+                    .unwrap_or_else(|| unreadable("capped-recovery", t.pr, "head"));
+                let policy = TrustPolicy::for_root(&root);
+                let records = trusted_comments(repo, t.pr, &root, &policy)
+                    .unwrap_or_else(|| unreadable("capped-recovery", t.pr, "trusted comments"));
+                let cycle =
+                    doctor_grant::read(&records, &policy, &doctor_grant::block_id(&pull, t.pr));
+                println!(
+                    "{}",
+                    if cycle.operator_cycle_at(head) {
+                        "parked"
+                    } else {
+                        "eligible"
+                    }
+                );
+                Ok(())
+            }
             ChampionHoldCommand::Classify(t) => {
                 let labels = t
                     .labels(&root)
@@ -379,7 +415,12 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
             );
         }
     }
-    let action = action.after_grant(&records, &policy, &head);
+    let action = action.after_grant(
+        &records,
+        &policy,
+        &head,
+        &crate::champion_hold::doctor_grant::block_id(&pull, t.pr),
+    );
     let (name, hit) = match &verdict {
         Verdict::Clear => ("clear", Vec::new()),
         Verdict::Hold(h) => ("hold", h.clone()),

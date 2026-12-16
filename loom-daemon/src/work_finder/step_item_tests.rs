@@ -1264,7 +1264,7 @@ mod cycle_grant {
         let policy = policy();
         let trusted = TrustedComments::filtered(&policy, thread.to_vec());
         PullMarkers::from_trusted_bounded(&trusted, "o/r", 21, 5)
-            .with_cycle_grant(&trusted, &policy)
+            .with_cycle_grant(&trusted, &policy, "o/r#21")
     }
 
     fn item(ls: &[&str], markers: PullMarkers, body: Option<&str>) -> Item {

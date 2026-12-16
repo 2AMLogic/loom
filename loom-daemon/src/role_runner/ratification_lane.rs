@@ -2664,6 +2664,12 @@ pub struct MarkerFound {
     pub reviewer: Option<String>,
 }
 
+impl MarkerFound {
+    pub(crate) fn on_pr(&self, block_id: &str) -> bool {
+        self.block.as_deref().is_none_or(|block| block == block_id)
+    }
+}
+
 /// Every standalone key marker in `body` outside indented or fenced code
 /// and block quotes (#14834).
 ///
@@ -2737,12 +2743,15 @@ fn wire_key(name: &str) -> Key {
 /// always carries — names exactly this PR. A marker naming another head or
 /// another PR is no marker for this PR. When one comment holds both shapes
 /// for the key, the verdict-carrying one is the marker.
-fn marker_for(body: &str, key: Key, head_sha: &str, block_id: &str) -> Option<MarkerFound> {
-    let mut found = scan_markers(body).into_iter().filter(|m| {
-        m.key == key
-            && m.sha.eq_ignore_ascii_case(head_sha)
-            && m.block.as_deref().is_none_or(|b| b == block_id)
-    });
+pub(crate) fn marker_for(
+    body: &str,
+    key: Key,
+    head_sha: &str,
+    block_id: &str,
+) -> Option<MarkerFound> {
+    let mut found = scan_markers(body)
+        .into_iter()
+        .filter(|m| m.key == key && m.sha.eq_ignore_ascii_case(head_sha) && m.on_pr(block_id));
     let first = found.next()?;
     Some(
         found

@@ -352,6 +352,10 @@ the operator inbox with `loom:operator`.
   before spawning the wrapper and holds that reservation through preflight.
   A confirmed launch refusal records cancellation under the lease. If routing
   restoration fails, the next gather completes it before retrying the grant.
+  The initial receipt remains recoverable until its dispatcher acknowledges
+  the forge comment ID. A lost response can be settled under the next Doctor
+  lease. A managed worker reports a confirmed pre-launch refusal through its
+  host even if the Docker client already started.
   Once the CLI starts, the receipt spends the grant across ticks, hosts and
   restarts. An unverified launch keeps its reservation.
 - **After the pass.** Doctor supplies its grant ID to `forge doctor-handback`.
@@ -375,7 +379,9 @@ the operator inbox with `loom:operator`.
   operator routing the consumption took off goes back on, once (the record
   then reads `routing=restored`, so a human's later removal is never
   undone). A trusted `doctor-no-fix` completion at the granted head also
-  restores the inbox once. Another pass needs a fresh grant.
+  restores the inbox once. Another pass needs a fresh grant. Champion checks
+  this cycle before applying its forward-progress exception, including on a
+  sweep-capped PR that never carried a Champion hold or an inbox label.
 
 Each lifecycle transition is one span (`telemetry-schema.md`:
 `doctor_grant.issued`, `doctor_grant.consumed`, `doctor_grant.expired`).

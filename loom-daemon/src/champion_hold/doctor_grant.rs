@@ -74,6 +74,9 @@ pub(crate) fn restored_routing(body: &str) -> bool {
 }
 
 pub(crate) const CANCELLED: &str = "<!-- loom:doctor-cycle-grant cancelled ";
+/// A receipt at this stage has never authorized a launcher. The lease holder
+/// must acknowledge its comment ID and remove this marker before spawning.
+pub(crate) const PREPARING: &str = "<!-- loom:doctor-grant-preparing -->";
 pub(crate) const CANCEL_PENDING: &str = "cancel=confirmed";
 
 pub(crate) fn cancellation_proof(grant: u64, receipt: u64) -> String {
@@ -88,10 +91,11 @@ pub(crate) fn no_fix_head(body: &str) -> Option<&str> {
         .filter(|head| full_head(head))
 }
 
-fn cancellation_confirmed(body: &str) -> bool {
+fn prelaunch_recoverable(body: &str) -> bool {
     body.lines()
         .next()
         .is_some_and(|line| line.split_whitespace().any(|field| field == CANCEL_PENDING))
+        || body.lines().any(|line| line == PREPARING)
 }
 
 /// Maximum scope length. An overlong grant cannot authorize a partial scope.
@@ -246,7 +250,7 @@ fn result_head(body: &str) -> Option<&str> {
 /// Pin the first handback. Repeating it is idempotent across process restarts.
 pub(crate) fn handback_body(body: &str, grant: u64, head: &str) -> Option<String> {
     let (_, _, id) = parse_consumed(body)?;
-    if id != grant || !full_head(head) || cancellation_confirmed(body) {
+    if id != grant || !full_head(head) || prelaunch_recoverable(body) {
         return None;
     }
     match result_head(body) {
@@ -266,7 +270,11 @@ pub(crate) fn handback_body(body: &str, grant: u64, head: &str) -> Option<String
 ///   PR's current head is the caller's question ([`Grant::is_at`]), since the
 ///   listing, not the thread, answers it.
 #[must_use]
-pub fn read(records: &[Value], policy: &crate::comment_trust::TrustPolicy) -> Reading {
+pub fn read(
+    records: &[Value],
+    policy: &crate::comment_trust::TrustPolicy,
+    block_id: &str,
+) -> Reading {
     let mut latest = None;
     let mut unspent = std::collections::BTreeMap::new();
     let mut receipt: Option<Consumed> = None;
@@ -316,7 +324,7 @@ pub fn read(records: &[Value], policy: &crate::comment_trust::TrustPolicy) -> Re
                     result: result.map(str::to_owned),
                     at,
                     routing_removed,
-                    cancel_pending: cancellation_confirmed(body),
+                    cancel_pending: prelaunch_recoverable(body),
                     comment,
                     body: body.to_owned(),
                     ..Consumed::default()
@@ -341,11 +349,17 @@ pub fn read(records: &[Value], policy: &crate::comment_trust::TrustPolicy) -> Re
             .as_deref()
             .is_none_or(|result| result.eq_ignore_ascii_case(&cycle.head))
             && no_fix_after(records, cycle.at, &cycle.head);
-        cycle.blocked_at = super::review_thrash::per_head(&after)
-            .into_iter()
-            .find(|h| crate::verdict_gate::same_sha(&h.findings.head, reviewed))
-            .and_then(|h| h.blocked_at)
-            .map(|i| start + i);
+        cycle.blocked_at = super::review_thrash::per_head_for(
+            &after,
+            Some(super::review_thrash::KeyScope::Handback {
+                head: reviewed,
+                block: block_id,
+            }),
+        )
+        .into_iter()
+        .find(|h| crate::verdict_gate::same_sha(&h.findings.head, reviewed))
+        .and_then(|h| h.blocked_at)
+        .map(|i| start + i);
         cycle.cap_at = after
             .iter()
             .rposition(|b| b.starts_with(DOCTOR_CYCLE_CAP_MARKER))
@@ -370,6 +384,25 @@ fn no_fix_after(records: &[Value], receipt_at: usize, head: &str) -> bool {
         });
     later
         .any(|body| no_fix_head(body).is_some_and(|completed| completed.eq_ignore_ascii_case(head)))
+}
+
+/// The canonical key identity from a REST pull. An unknown repository admits no key.
+pub(crate) fn block_id(pull: &Value, pr: u64) -> String {
+    pull.pointer("/base/repo/full_name")
+        .and_then(Value::as_str)
+        .map_or_else(String::new, |repo| format!("{repo}#{pr}"))
+}
+
+impl Reading {
+    /// Champion's automatic forward-progress exception cannot override the
+    /// operator's single-use decision on either end of the granted pass.
+    pub(crate) fn operator_cycle_at(&self, head: &str) -> bool {
+        self.standing.as_ref().is_some_and(|g| g.is_at(Some(head)))
+            || self
+                .consumed
+                .as_ref()
+                .is_some_and(|c| c.stops_doctor_at(Some(head)) || c.handed_back_at(Some(head)))
+    }
 }
 
 impl Grant {

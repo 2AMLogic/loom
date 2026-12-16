@@ -298,7 +298,7 @@ fn consume_with(
     let trusted = TrustedComments::filtered(policy, records);
     let mut markers =
         PullMarkers::from_trusted_bounded(&trusted, forge.repo(), pr, forge.thrash_heads())
-            .with_cycle_grant(&trusted, policy);
+            .with_cycle_grant(&trusted, policy, &format!("{}#{pr}", forge.repo()));
     match &markers.cycle_grant {
         Some(standing)
             if standing.id == grant.id
@@ -391,8 +391,12 @@ fn consume_with(
         "{}\n<!-- loom:doctor-grant-dispatch sweep={sweep} -->",
         consumed_body(grant, restore_routing)
     );
+    // A POST can commit even when the caller receives no ID. Until this
+    // dispatch acknowledges its particular receipt, every host can recover
+    // it under the Doctor lease without guessing whether a child started.
+    let preparing = format!("{body}\n{}", doctor_grant::PREPARING);
     let comment = forge
-        .comment(pr, &body)
+        .comment(pr, &preparing)
         .map_err(|e| StepRefusal::new(REASON_UNVERIFIED, format!("PR #{pr} grant receipt: {e}")))?;
     let receipt = Receipt {
         comment,
@@ -413,6 +417,10 @@ fn consume_with(
             cancel(forge, pr, grant, &receipt)?;
             return Err(StepRefusal::new(REASON_ROUTING, e));
         }
+    }
+    if let Err(error) = forge.patch(comment, &receipt.body) {
+        cancel(forge, pr, grant, &receipt)?;
+        return Err(StepRefusal::new(REASON_UNVERIFIED, error));
     }
     Ok(receipt)
 }
@@ -616,6 +624,7 @@ impl ConsumeForge for GhConsume<'_> {
 /// receipt also keeps a launch with no conclusive evidence from being retried.
 #[derive(Debug)]
 pub(crate) struct Reservation {
+    pub(crate) refusal_nonce: uuid::Uuid,
     gh: Gh,
     slug: String,
     pr: u32,
@@ -653,7 +662,7 @@ pub(crate) fn launch<T>(
     pr: u32,
     grant: &Grant,
     sweep: &str,
-    spawn: impl FnOnce() -> Result<T, StepRefusal>,
+    spawn: impl FnOnce(uuid::Uuid) -> Result<T, StepRefusal>,
 ) -> Result<(T, Option<Reservation>), StepRefusal> {
     let Some((gh_bin, root, slug)) = target else {
         return Err(StepRefusal::new(REASON_UNVERIFIED, format!("PR #{pr} has no listing target")));
@@ -681,6 +690,7 @@ pub(crate) fn launch<T>(
             "the Doctor grant lease is not verified for this repository",
         ));
     }
+    let refusal_nonce = uuid::Uuid::new_v4();
     let (child, receipt) = launch_with(
         &mut GhConsume {
             gh: gh.clone(),
@@ -691,9 +701,10 @@ pub(crate) fn launch<T>(
         grant,
         &policy,
         sweep,
-        spawn,
+        || spawn(refusal_nonce),
     )?;
     let reservation = Reservation {
+        refusal_nonce,
         gh,
         slug: slug.clone(),
         pr,
@@ -924,7 +935,7 @@ impl GhClose {
             pr,
             crate::hyperparams::review_thrash_heads(root),
         )
-        .with_cycle_grant(&records, policy);
+        .with_cycle_grant(&records, policy, &format!("{}#{pr}", self.slug));
         still_due(planned, current_due(&labels, &markers, head, Some(root), pr)?)
     }
 }

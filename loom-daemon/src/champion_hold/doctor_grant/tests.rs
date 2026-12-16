@@ -79,7 +79,7 @@ fn the_marker_is_the_first_line_and_names_a_well_formed_head() {
 fn only_an_operator_s_grant_stands() {
     let p = policy();
     let body = grant_body(H1, "the ee key's finding only");
-    let reading = read(&[operator(10, &body)], &p);
+    let reading = read(&[operator(10, &body)], &p, "o/r#21");
     let grant = reading.standing.unwrap();
     assert_eq!((grant.head.as_str(), grant.scope.as_str()), (H1, "the ee key's finding only"));
     assert_eq!((grant.id, grant.by.as_str(), grant.at), (10, "rjwalters", 0));
@@ -93,16 +93,16 @@ fn only_an_operator_s_grant_stands() {
         self_app(10, &body),
     ] {
         let records = vec![who.clone(), self_app(11, &consumed_body(&grant, false))];
-        let reading = read(&records, &p);
+        let reading = read(&records, &p, "o/r#21");
         assert!(reading.standing.is_none() && reading.consumed.is_none(), "{who}");
     }
-    assert_eq!(read(&[], &p), Reading::default());
+    assert_eq!(read(&[], &p, "o/r#21"), Reading::default());
 }
 
 #[test]
 fn a_consumption_record_spends_the_grant_and_describes_the_cycle() {
     let p = policy();
-    let grant = read(&[operator(10, &grant_body(H1, "scope"))], &p)
+    let grant = read(&[operator(10, &grant_body(H1, "scope"))], &p, "o/r#21")
         .standing
         .unwrap();
     let consumed = consumed_body(&grant, true);
@@ -117,7 +117,7 @@ fn a_consumption_record_spends_the_grant_and_describes_the_cycle() {
         fleet_app(13, &verdict(H2, "judge")),
         self_app(14, &format!("{DOCTOR_CYCLE_CAP_MARKER}\nParked")),
     ];
-    let reading = read(&records, &p);
+    let reading = read(&records, &p, "o/r#21");
     assert!(reading.standing.is_none(), "spent: no pass without a fresh grant");
     let cycle = reading.consumed.unwrap();
     assert_eq!(
@@ -129,7 +129,7 @@ fn a_consumption_record_spends_the_grant_and_describes_the_cycle() {
     assert_eq!(cycle.cap_at, Some(4));
 
     // Before the close record: the produced head's block is due a record.
-    let open = read(&records[..4], &p).consumed.unwrap();
+    let open = read(&records[..4], &p, "o/r#21").consumed.unwrap();
     assert!(open.close_due(Some(H2)));
     assert!(!open.close_due(Some(H1)), "the granted head is not a produced head");
     assert!(!open.close_due(None), "no vouched head: nothing is touched");
@@ -145,6 +145,7 @@ fn a_consumption_record_spends_the_grant_and_describes_the_cycle() {
             fleet_app(12, &verdict(H1, "key")),
         ],
         &p,
+        "o/r#21",
     )
     .consumed
     .unwrap();
@@ -154,6 +155,23 @@ fn a_consumption_record_spends_the_grant_and_describes_the_cycle() {
         "but the cycle ended blocked at the granted head"
     );
     assert!(!same.blocked_at_current(Some(H2)));
+}
+
+#[test]
+fn champion_keeps_a_sweep_park_under_operator_control() {
+    let p = policy();
+    let mut thread = vec![self_app(1, DOCTOR_CYCLE_CAP_MARKER)];
+    let reading = |records: &[Value]| read(records, &p, "o/r#21");
+    assert!(!reading(&thread).operator_cycle_at(H1));
+    thread.push(operator(2, &grant_body(H1, "one repair")));
+    let granted = reading(&thread);
+    assert!(granted.operator_cycle_at(H1));
+    let receipt = consumed_body(&granted.standing.unwrap(), false);
+    thread.push(self_app(3, &handback_body(&receipt, 2, H2).unwrap()));
+    thread.push(fleet_app(4, &verdict(H2, "judge")));
+    thread.push(self_app(5, DOCTOR_CYCLE_CAP_MARKER));
+    assert!(reading(&thread).operator_cycle_at(H2));
+    assert!(!reading(&thread).operator_cycle_at(&"3".repeat(40)));
 }
 
 #[test]
@@ -172,7 +190,7 @@ fn a_newer_grant_supersedes_an_older_one_and_its_consumption() {
         fleet_app(12, &verdict(H2, "judge")),
         operator(13, &grant_body(H2, "two")),
     ];
-    let reading = read(&records, &p);
+    let reading = read(&records, &p, "o/r#21");
     assert_eq!(reading.standing.unwrap().scope, "two", "only the latest grant counts");
     assert_eq!(reading.consumed.unwrap().grant, 10);
 }
@@ -213,7 +231,9 @@ fn a_grant_requires_the_exact_head() {
 fn delayed_receipts_and_unrelated_review_heads_do_not_change_the_grant() {
     let p = policy();
     let first = operator(3, &grant_body(H1, "one"));
-    let g = read(std::slice::from_ref(&first), &p).standing.unwrap();
+    let g = read(std::slice::from_ref(&first), &p, "o/r#21")
+        .standing
+        .unwrap();
     let receipt = consumed_body(&g, true);
     let handed = handback_body(&receipt, 3, H2).unwrap();
     assert_eq!(handback_body(&handed, 3, H2).unwrap(), handed);
@@ -228,7 +248,7 @@ fn delayed_receipts_and_unrelated_review_heads_do_not_change_the_grant() {
         self_app(7, DOCTOR_CYCLE_CAP_MARKER),
         fleet_app(8, &verdict(&third, "judge")),
     ];
-    let r = read(&thread, &p);
+    let r = read(&thread, &p, "o/r#21");
     assert_eq!(r.standing.unwrap().id, 4);
     let c = r.consumed.unwrap();
     assert!(!c.close_due(Some(&third)));

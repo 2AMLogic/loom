@@ -25,6 +25,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// heartbeat. The worker separately reports that it spawned Codex.
 pub(crate) const CODEX_TRANSPORT_ADMITTED: &str = "# LOOM_SESSION_CODEX_TRANSPORT admitted";
 pub(crate) const CODEX_TRANSPORT_REFUSED: &str = "# LOOM_SESSION_CODEX_TRANSPORT refused";
+// The dispatcher gives only the host this attempt's nonce. The container
+// receives the protocol opt-in, never the value used to attest its answer.
+pub(crate) const WORKER_REFUSAL_NONCE: &str = "LOOM_CODEX_WORKER_REFUSAL_NONCE";
+const WORKER_STARTUP_ACK: &str = "LOOM_SESSION_WORKER_STARTUP_ACK";
+pub(crate) fn worker_refusal_report(nonce: uuid::Uuid) -> String {
+    format!("# LOOM_SESSION_CODEX_WORKER_REFUSED {nonce}")
+}
 pub(crate) const CODEX_STARTED_MARKER: &str = "# LOOM_SESSION_CODEX_STARTED";
 
 pub const PROTOCOL: &str = "loom-session-exec-v1";
@@ -150,6 +157,10 @@ fn now_ms() -> u64 {
 
 fn ack(id: &str) -> Vec<u8> {
     format!("\x1eloom-session-clean:{id}\x1f").into_bytes()
+}
+
+fn unlaunched_ack(id: &str) -> Vec<u8> {
+    format!("\x1eloom-session-unrun:{id}\x1f").into_bytes()
 }
 
 #[cfg(test)]

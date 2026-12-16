@@ -1287,7 +1287,11 @@ mod held_at_head {
     fn draw_ratification(labels: &[&str], comments: &[&str]) -> Verdict {
         let records = review_records(comments);
         let mut markers = PullMarkers::from_trusted(&records, "example-org/tool-repo", 5)
-            .with_cycle_grant(&records, &crate::comment_trust::TrustPolicy::default());
+            .with_cycle_grant(
+                &records,
+                &crate::comment_trust::TrustPolicy::default(),
+                "example-org/tool-repo#5",
+            );
         markers.bind_cycle_grant(Some(HEAD));
         let read = HashMap::from([(5, markers.clone())]);
         let rows = vec![row(5, labels, "", true)];
@@ -1463,9 +1467,13 @@ mod held_at_head {
                 request_changes: true,
             },
         );
-        let action = rejection.after_grant(records.records(), &policy, HEAD);
+        let action =
+            rejection.after_grant(records.records(), &policy, HEAD, "example-org/tool-repo#5");
         assert_eq!(action, Action::Capped);
-        assert_eq!(rejection.after_grant(records.records(), &policy, &original), Action::Doctor);
+        assert_eq!(
+            rejection.after_grant(records.records(), &policy, &original, "example-org/tool-repo#5"),
+            Action::Doctor
+        );
 
         for scenario in ["ee-before-hold", "ee-after-hold"] {
             let fixture = concat!(
@@ -1499,7 +1507,7 @@ mod held_at_head {
             let close_due = |comments: &[&str]| {
                 let trusted = review_records(comments);
                 let m = PullMarkers::from_trusted(&trusted, "example-org/tool-repo", 5)
-                    .with_cycle_grant(&trusted, &policy);
+                    .with_cycle_grant(&trusted, &policy, "example-org/tool-repo#5");
                 due(std::slice::from_ref(&row), &HashMap::from([(5, m)]), &map(HEAD), None)
             };
             assert!(close_due(&comments)[0].1.close);

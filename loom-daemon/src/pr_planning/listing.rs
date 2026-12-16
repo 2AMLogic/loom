@@ -139,7 +139,9 @@ fn mark_champion_holds(root: &Path, gh: &Path, role: PrRole, rows: &mut [Value])
             let number = row["number"].as_u64().context("PR number missing")?;
             let records = trusted_comments(root, gh, number, &policy)?;
             let bodies = crate::comment_trust::records::bodies(&records);
-            let cycle = crate::champion_hold::doctor_grant::read(&records, &policy).consumed;
+            let block_id = crate::champion_hold::doctor_grant::block_id(row, number);
+            let cycle =
+                crate::champion_hold::doctor_grant::read(&records, &policy, &block_id).consumed;
             let head = row.pointer("/head/sha").and_then(Value::as_str);
             let released = crate::champion_hold::blocked_release_at(&records);
             row[super::CHAMPION_HOLD_FIELD] = Value::Bool(match role {

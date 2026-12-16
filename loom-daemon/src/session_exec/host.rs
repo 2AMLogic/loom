@@ -10,40 +10,69 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Instant;
 
-/// Strip only this invocation's private acknowledgement. Everything else is
-/// copied byte-for-byte, including partial lines and non-UTF8 worker output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkerExit {
+    Clean,
+    NeverLaunched,
+}
+
+/// Strip this invocation's control frames, forwarding all other bytes. The
+/// worker emits its final frame after reaping its children, so its normal
+/// cleanup supersedes any earlier frame in a child's stderr.
 pub(super) fn forward_stderr(
     mut input: impl Read,
     mut output: impl Write,
     mut capture: Option<File>,
-    marker: &[u8],
-    clean: &AtomicBool,
-) -> std::io::Result<()> {
+    id: &str,
+) -> std::io::Result<Option<WorkerExit>> {
+    let clean = ack(id);
+    let unrun = unlaunched_ack(id);
+    let mut result = None;
     let mut pending = Vec::new();
     let mut bytes = [0; 4096];
+    let mut forward = |data: &[u8]| -> std::io::Result<()> {
+        output.write_all(data)?;
+        output.flush()?;
+        if let Some(file) = &mut capture {
+            file.write_all(data)?;
+        }
+        Ok(())
+    };
     loop {
         let count = input.read(&mut bytes)?;
         pending.extend_from_slice(&bytes[..count]);
-        while let Some(at) = pending.windows(marker.len()).position(|w| w == marker) {
-            pending.drain(at..at + marker.len());
-            clean.store(true, Ordering::Release);
+        while let Some((at, outcome)) =
+            pending
+                .windows(clean.len())
+                .enumerate()
+                .find_map(|(at, w)| {
+                    if w == clean {
+                        Some((at, WorkerExit::Clean))
+                    } else if w == unrun {
+                        Some((at, WorkerExit::NeverLaunched))
+                    } else {
+                        None
+                    }
+                })
+        {
+            forward(&pending[..at])?;
+            pending.drain(..at + clean.len());
+            result = Some(outcome);
         }
         let flush = if count == 0 {
             pending.len()
         } else {
-            pending.len().saturating_sub(marker.len() - 1)
+            pending.len().saturating_sub(clean.len() - 1)
         };
-        output.write_all(&pending[..flush])?;
-        output.flush()?;
-        if let Some(file) = &mut capture {
-            file.write_all(&pending[..flush])?;
+        forward(&pending[..flush])?;
+        if flush > 0 && result == Some(WorkerExit::NeverLaunched) {
+            result = None; // A refusal is authoritative only as the terminal frame.
         }
         pending.drain(..flush);
         if count == 0 {
-            return Ok(());
+            return Ok(result);
         }
     }
 }
@@ -646,6 +675,16 @@ fn run_supervised(
     let capture = args.stderr_file.as_ref().map(File::create).transpose()?;
     // Docker's client must survive the caller's process-group TERM so it can
     // deliver cancellation and collect the container cleanup acknowledgement.
+    let refusal_nonce = if codex.pending {
+        std::env::var(WORKER_REFUSAL_NONCE)
+            .ok()
+            .and_then(|s| s.parse::<uuid::Uuid>().ok())
+    } else {
+        None
+    };
+    if refusal_nonce.is_some() {
+        args.env.push(format!("{WORKER_STARTUP_ACK}=1"));
+    }
     let mut child = exec_command(&args, &id)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
@@ -659,21 +698,13 @@ fn run_supervised(
         let flags = libc::fcntl(fd, libc::F_GETFL);
         libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
     }
-    let clean = Arc::new(AtomicBool::new(false));
-    let reader_clean = clean.clone();
     let stderr = child.stderr.take().unwrap();
     let reader_timing = timing.clone();
     let (reader_done, reader_result) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result = match &reader_timing {
-            Some(timing) => forward_stderr(
-                timing.watch(stderr),
-                std::io::stderr(),
-                capture,
-                &ack(&id),
-                &reader_clean,
-            ),
-            None => forward_stderr(stderr, std::io::stderr(), capture, &ack(&id), &reader_clean),
+            Some(timing) => forward_stderr(timing.watch(stderr), std::io::stderr(), capture, &id),
+            None => forward_stderr(stderr, std::io::stderr(), capture, &id),
         };
         let _ = reader_done.send(result);
     });
@@ -681,19 +712,25 @@ fn run_supervised(
     let mut stopping = None;
     loop {
         if let Some(status) = child.try_wait()? {
-            let drained =
-                matches!(reader_result.recv_timeout(Duration::from_millis(250)), Ok(Ok(())));
+            let outcome = reader_result
+                .recv_timeout(Duration::from_millis(250))
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
             // #17083: the exec has ended, so the container's copy of the pick
             // journal is drained into the host's file before this transport
             // returns — whatever the acknowledgement below then says.
             if let Some(relay) = &relay {
                 relay.drain(&args.container, parent);
             }
-            if !drained || !clean.load(Ordering::Acquire) {
+            if outcome.is_none() {
                 // Transport failure is NOT a cleanup acknowledgement. Allow
                 // the last lease + TERM grace to expire before returning.
                 std::thread::sleep(Duration::from_millis(LEASE_MS) + GRACE);
                 bail!("container cleanup acknowledgement missing; lease recovery window elapsed; verify container health before redispatch");
+            }
+            if let (Some(WorkerExit::NeverLaunched), Some(nonce)) = (outcome, refusal_nonce) {
+                eprintln!("{}", worker_refusal_report(nonce));
             }
             if let Some(timing) = &timing {
                 timing.finish();

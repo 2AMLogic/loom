@@ -258,7 +258,7 @@ impl SweepRegistry {
             request.launch_claimed(
                 target.as_ref(),
                 claim.as_ref().map(|_| sweep_id.as_str()),
-                || {
+                |nonce| {
                     let mut reg = locked(registry);
                     // A roll can pause dispatch during the preclaim or reservation.
                     // A refusal here returns the grant before releasing the lease.
@@ -272,7 +272,7 @@ impl SweepRegistry {
                         result?;
                         claimed = true;
                     }
-                    reg.spawn_prepared_step(request, &sweep_id, launch, host_gate)
+                    reg.spawn_prepared_step(request, &sweep_id, launch, host_gate, nonce)
                 },
             )
         });

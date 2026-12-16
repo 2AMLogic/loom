@@ -5011,6 +5011,10 @@ This is the **same test** as the sweep's in-sweep distinct-defect exception ([Do
 
 ### Step 4a: Outcome — grant another Doctor cycle
 
+A scoped operator grant controls recovery at its granted head and its handback
+head, including a sweep park with no Champion hold or inbox label. Read the
+live grant state before applying the forward-progress exception.
+
 Remove **only** `loom:blocked`. `loom:changes-requested` stays, and it is what routes the PR back to Doctor via the normal flow (the fleet role runner, or the next `/loom:sweep --prs` at C1b). Do **not** add `loom:pr` or `loom:review-requested`, and do not dispatch anything yourself — there is no new dispatch surface here.
 
 ```bash
@@ -5018,7 +5022,9 @@ PR_NUMBER=<number>
 GRANT_MARKER="<!-- champion:capped-pr-grant -->"
 # PRIOR_GRANTS from Step 2 (0 on a first-time decision).
 
-./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$GRANT_MARKER
+# Only an affirmative live read permits this automatic grant.
+if RECOVERY=$(loom-daemon champion-hold capped-recovery --pr "$PR_NUMBER") && [ "$RECOVERY" = eligible ]; then
+  ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$GRANT_MARKER
 **Champion: Extra Doctor Cycle Granted**
 
 Parked at the Doctor-cycle cap; the latest rejection shows forward progress, so it is returned to the Doctor→Judge flow for one more bounded cycle.
@@ -5033,9 +5039,12 @@ Removing \`loom:blocked\`; \`loom:changes-requested\` stays, so Doctor picks thi
 ---
 *Automated by Champion role*"
 
-# Remove ONLY loom:blocked — never touch loom:changes-requested here.
-gh pr edit "$PR_NUMBER" --remove-label "loom:blocked"
-echo "Granted an extra Doctor cycle on #$PR_NUMBER (loom:blocked removed)"
+  # Remove ONLY loom:blocked — never touch loom:changes-requested here.
+  gh pr edit "$PR_NUMBER" --remove-label "loom:blocked" &&
+    echo "Granted an extra Doctor cycle on #$PR_NUMBER (loom:blocked removed)"
+else
+  echo "Keeping #$PR_NUMBER parked: operator cycle active or grant state unavailable."
+fi
 ```
 
 A granted PR leaves the parked set at once, so this outcome is self-idempotent.

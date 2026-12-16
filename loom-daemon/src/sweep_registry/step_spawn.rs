@@ -211,17 +211,23 @@ impl StepSpawnRequest {
         &self,
         target: Option<&(PathBuf, PathBuf, String)>,
         lease: Option<&str>,
-        launch: impl FnOnce() -> std::result::Result<T, StepRefusal>,
+        launch: impl FnOnce(Option<uuid::Uuid>) -> std::result::Result<T, StepRefusal>,
     ) -> std::result::Result<(T, Option<Reservation>), StepRefusal> {
         match (&self.cycle_grant, lease) {
             (Some(grant), Some(sweep)) if self.role == StepRole::Doctor => {
-                crate::step_dispatch::doctor_grant::launch(target, self.item, grant, sweep, launch)
+                crate::step_dispatch::doctor_grant::launch(
+                    target,
+                    self.item,
+                    grant,
+                    sweep,
+                    |nonce| launch(Some(nonce)),
+                )
             }
             (Some(_), _) => Err(StepRefusal::new(
                 crate::step_dispatch::doctor_grant::REASON_UNVERIFIED,
                 "a cycle grant requires the Doctor lease",
             )),
-            (None, _) => launch().map(|launched| (launched, None)),
+            (None, _) => launch(None).map(|launched| (launched, None)),
         }
     }
 
@@ -480,7 +486,7 @@ fn settle_grant_preflight(
                         .any(|part| part == anchor)
                         .then_some(region)
                 })?;
-            grant_preflight(dispatch, exited, launch_rejected)
+            grant_preflight(dispatch, exited, launch_rejected, grant.refusal_nonce)
         })
         .or_else(|| (exited && launch_rejected).then_some(Err("spawn_failed")))?;
     match evidence {
@@ -499,6 +505,7 @@ fn grant_preflight(
     region: &str,
     exited: bool,
     launch_rejected: bool,
+    refusal_nonce: uuid::Uuid,
 ) -> Option<Result<(), &'static str>> {
     use crate::session_exec::{
         CODEX_STARTED_MARKER, CODEX_TRANSPORT_ADMITTED, CODEX_TRANSPORT_REFUSED,
@@ -533,8 +540,11 @@ fn grant_preflight(
         if crash_signals::is_no_usable_account_death(before_codex) {
             return Some(Err("token_selection_failed"));
         }
+        let worker_refusal = crate::session_exec::worker_refusal_report(refusal_nonce);
         if launch_rejected
             || transport == Some(CODEX_TRANSPORT_REFUSED)
+            || (transport == Some(CODEX_TRANSPORT_ADMITTED)
+                && region.lines().any(|line| line == worker_refusal))
             || before_codex.lines().any(|line| {
                 matches!(line.trim(), "# MCP_PREFLIGHT_FAILED" | "# AUTH_PREFLIGHT_FAILED")
             })
@@ -796,7 +806,7 @@ impl SweepRegistry {
         let spawned = request.launch_claimed(
             target.as_ref(),
             claim.as_ref().map(|_| sweep_id.as_str()),
-            || self.spawn_prepared_step(request, &sweep_id, launch, false),
+            |nonce| self.spawn_prepared_step(request, &sweep_id, launch, false, nonce),
         );
         let (mut prepared, reservation) = spawned.map_err(|refusal| {
             self.unwind_step_claim(item, role, &sweep_id, true);
@@ -866,6 +876,7 @@ impl SweepRegistry {
         sweep_id: &str,
         launch: StepLaunch,
         host_gate: bool,
+        refusal_nonce: Option<uuid::Uuid>,
     ) -> std::result::Result<PreparedStep, StepRefusal> {
         let (item, role, kind) = (request.item, request.role, request.kind());
         let sweep_id = sweep_id.to_string();
@@ -892,7 +903,7 @@ impl SweepRegistry {
                 launch.admission.admitted.as_ref(),
                 launch.selection.as_ref(),
                 resume.as_ref(),
-                request.cycle_grant.as_ref(),
+                request.cycle_grant.as_ref().zip(refusal_nonce),
             )
         };
         let spawned = if host_gate {

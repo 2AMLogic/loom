@@ -157,6 +157,50 @@ assert_eq "0" "$(printf '%s\n' "$REAL_ERR" | grep -c '^# LOOM_SESSION_REFUSAL ' 
 assert_eq "inspect exec" "$(tr '\n' ' ' <"$WORK/docker-calls" | sed 's/ $//')" \
     "dispatch makes one inspect, then goes on to the protocol exec"
 
+# Exercise the actual Linux worker behind the host. The stand-in passes only
+# the worker protocol opt-in across the container boundary.
+if [[ "$(uname -s)" == Linux ]]; then
+    mkdir -p "$WORK/worker-bin"
+    export WORK REAL_DAEMON
+    export LOOM_CODEX_WORKER_REFUSAL_NONCE=63e61b89-9f78-47bb-b252-bc6571007cc9
+    cat >"$WORK/bin/docker" <<'DOCKER'
+#!/usr/bin/env bash
+if [[ "$1" == inspect ]]; then
+    printf '[{"State":{"Running":true},"Mounts":[{"Type":"bind","Destination":"%s","RW":true}]}]\n' "$WORK/ws"
+    exit 0
+fi
+worker_env=()
+while [[ $# -gt 0 && "$1" != loom-daemon ]]; do
+    if [[ "$1" == --env ]]; then
+        shift
+        [[ "$1" != LOOM_CODEX_WORKER_REFUSAL_NONCE* ]] || exit 98
+        [[ "$1" != LOOM_SESSION_WORKER_STARTUP_ACK=1 ]] || worker_env+=("$1")
+    fi
+    shift
+done
+[[ "$1" == loom-daemon ]] || exit 99
+shift
+if [[ "$2" == worker && "$TEST_WORKER" == closed ]]; then exec </dev/null; fi
+exec env -i PATH="$WORK/worker-bin" "${worker_env[@]}" "$REAL_DAEMON" "$@"
+DOCKER
+    for TEST_WORKER in closed missing started; do
+        export TEST_WORKER
+        case "$TEST_WORKER" in
+            closed) expected=143; proof=1 ;;
+            missing) expected=127; proof=1 ;;
+            started)
+                expected=127; proof=0
+                printf '#!/bin/sh\nexit 127\n' >"$WORK/worker-bin/codex"
+                chmod +x "$WORK/worker-bin/codex"
+                ;;
+        esac
+        real_host
+        assert_eq "$expected" "$REAL_RC" "$TEST_WORKER preserves the worker exit code"
+        assert_eq "$proof" "$(grep -cxF "# LOOM_SESSION_CODEX_WORKER_REFUSED $LOOM_CODEX_WORKER_REFUSAL_NONCE" <<<"$REAL_ERR" || true)" \
+            "$TEST_WORKER reports refusal only for a confirmed pre-launch exit"
+    done
+fi
+
 echo ""
 echo "========================================"
 echo "Tests run:    $TESTS_RUN"
