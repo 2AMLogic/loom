@@ -299,6 +299,9 @@ fi
 # Keep their review-feedback gate focused on formal reviews and inline threads.
 # Direct approval repair invokes the real daemon for comment filtering.
 if [[ "${1:-} ${2:-}" == "forge trusted-comments" ]]; then
+  if [[ -f "$LOOM_TEST_STUB_DIR/real-comment-feedback" ]]; then
+    exec "$LOOM_DAEMON_BIN" "$@"
+  fi
   cat >/dev/null
   echo '[]'
   exit 0
@@ -544,10 +547,12 @@ check "an older snapshot with no linked issues can still be repaired" 0 "$?"
 check "the older unlinked approval is restored" "loom:pr " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
 
 state "$(cr_at "$HEAD" 360 | jq '.[0].id = 1')" loom:changes-requested loom:reviewing
-touch "$STUB_DIR/labels-post-fail"
-pv 10605 approved "$HEAD" --body "Approved because the original findings were resolved." --overrules-prior "$OVERRULE"
+touch "$STUB_DIR/labels-post-fail" "$STUB_DIR/real-comment-feedback"
+pv 10605 approved "$HEAD" --body "Approved because the original findings were resolved." \
+  --overrules-prior "$OVERRULE" --reviews-reconciled "Review comment 1 is resolved by rerunning the previously failing test at this head."
 check "an explicit overrule awaiting repair was posted" 8 "$RC"
-rm "$STUB_DIR/labels-post-fail"
+contains "the original review reconciled the blocking comment" "$(jq -r '.[-1].body' "$STUB_DIR/comments.json")" "reconciled=yes"
+rm "$STUB_DIR/labels-post-fail" "$STUB_DIR/real-comment-feedback"
 "$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
 check "the saved approval retains its original overrule" 0 "$?"
 check "the overrule repair verifies the approval label" "loom:pr " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
