@@ -7,17 +7,13 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-16T03:35:11Z (snapshot; compare against live labels)_
+_Generated: 2026-12-16T06:01:39Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#16995**: fix: track non-literal pushd/popd spellings in the guard cwd tracker *(held: champion merge-risk hold)*
-- **#17003**: fix(guard): ignore pushd/popd words on quoted continuation lines *(held: champion merge-risk hold)*
 - **#17079**: fix(guard): model escaped quotes in the catastrophic comment masker *(held: champion merge-risk hold: merge order)*
-- **#17406**: Check second-runtime proof before a targeted Judge skips an approved PR *(held: champion merge-risk hold)*
 - **#17413**: feat: admit 2am replay Codex boundary and sealed hook verification (#17399) *(held: champion merge-risk hold)*
-- **#17415**: fix: check Claude role commands before step dispatch *(held: champion merge-risk hold)*
 - **#17422**: build(deps): bump the github-actions group across 1 directory with 3 updates *(held: champion critical-file hold)*
 - **#17446**: feat(seat-reclaim): reclaim idle build trees, pytest scratch and the uv cache in seat volumes *(held: champion merge-risk hold)*
 
@@ -76,8 +72,6 @@ _None._
 - **#16738**: observability queue: every ack rewrites the whole journal file — heavy disk churn while the queue sits at capacity — open PR #16756 (held)
 - **#16928**: guard-destructive-generic.sh: an escaped quote ends a quoted span early in mask_catastrophic_comment_lines(), so a '#'-led line after a continuation is masked although live (catastrophic tier) — open PR #17079 (held)
 - **#16941**: guard-destructive-generic.sh: a force op that is the first command of a substitution in assignment position, or follows a cd inside one, is never seen (X=$(git -C MAIN reset --hard HEAD) allows where the bare form asks) (force-op scope) — open PR #16977 (held)
-- **#16962**: guard-destructive-generic.sh: a pushd / popd that is not the literal bare word is not tracked by the write-confinement cwd tracker ("pushd" MAIN && echo hi > f allows) (worktree confinement) — open PR #16995 (held)
-- **#16964**: guard-destructive-generic.sh: a pushd / popd word on a quoted continuation line runs the write-confinement cwd tracker (worktree confinement) — open PR #17003 (held)
 - **#16989**: guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement) — open PR #17308 (held)
 - **#17011**: guard-destructive-generic.sh: a cd / pushd in a pipeline element or a background job is tracked although it changes no cwd in the parent shell (cd /tmp | cat; echo hi > f allows) (worktree confinement) — open PR #17066 (held)
 - **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge — open PR #17051 (held)
@@ -114,12 +108,8 @@ PRs waiting on Judge (`loom:review-requested`).
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#16995**: fix: track non-literal pushd/popd spellings in the guard cwd tracker — closes #16962 *(held: champion merge-risk hold)*
-- **#17003**: fix(guard): ignore pushd/popd words on quoted continuation lines — closes #16964 *(held: champion merge-risk hold)*
 - **#17079**: fix(guard): model escaped quotes in the catastrophic comment masker — closes #16928 *(held: champion merge-risk hold: merge order)*
-- **#17406**: Check second-runtime proof before a targeted Judge skips an approved PR *(held: champion merge-risk hold)*
 - **#17413**: feat: admit 2am replay Codex boundary and sealed hook verification (#17399) *(held: champion merge-risk hold)*
-- **#17415**: fix: check Claude role commands before step dispatch — closes #17411 *(held: champion merge-risk hold)*
 - **#17422**: build(deps): bump the github-actions group across 1 directory with 3 updates *(held: champion critical-file hold)*
 - **#17446**: feat(seat-reclaim): reclaim idle build trees, pytest scratch and the uv cache in seat volumes — closes #17445 *(held: champion merge-risk hold)*
 
@@ -144,7 +134,7 @@ Issues carrying `loom:curated`.
 - **#12063**: Umbrella: refactor merge-pr to a minimal contract (deletion-first slices; merge queue after the 2AMLogic move) *(curated)*
 - **#12094**: Retire the telemetry replay subsystem and the kinds left without a producer by #11301 *(curated)*
 - **#12248**: Retired hold labels: remove core registry/work_finder readers (1/3 of #11843) *(curated)* *(held)*
-- **#12304**: Epic: fleet discovery from one mirror read per tick — zero forge reads for discovery; delete per-host listing paths *(curated)* *(held)*
+- **#12304**: Epic: fleet discovery from one mirror read per tick — zero forge reads for discovery; delete per-host listing paths *(curated)*
 - **#12418**: Verify epic #10698 acceptance: completed-vs-not-planned dispositions and live fleet receipts *(curated)* *(held)*
 - **#12703**: Add a per-repo setting to turn off Champion's out-of-band acceptance-criteria hold (#6883) *(curated)* *(held)*
 - **#12966**: Bound Codex session/thread history inside live profiles (the real codex-profiles growth) + uv cache *(curated)* *(held)*
@@ -210,8 +200,6 @@ Issues carrying `loom:curated`.
 - **#16943**: guard-destructive-generic.sh: a redirection on a popd segment is never judged as a write (popd > MAIN/f allows) (worktree confinement) *(curated)* *(held)*
 - **#16952**: guard-destructive-generic.sh: a bare operator glued to an attached redirect token displaces the cp/mv destination (worktree confinement) *(curated)* *(held)*
 - **#16961**: guard-destructive-generic.sh: a write inside a heredoc body captured into a variable and then eval'd (R=$(cat <<'EOF' ... EOF); eval "$R") is masked out of the write-confinement scan *(curated)* *(held)*
-- **#16962**: guard-destructive-generic.sh: a pushd / popd that is not the literal bare word is not tracked by the write-confinement cwd tracker ("pushd" MAIN && echo hi > f allows) (worktree confinement) *(curated)*
-- **#16964**: guard-destructive-generic.sh: a pushd / popd word on a quoted continuation line runs the write-confinement cwd tracker (worktree confinement) *(curated)*
 - **#16986**: guard-destructive-generic.sh: an array assignment prefix is cut at its first space, hiding the write idiom and the force op after it (X=(a b) tee MAIN/f allows) (worktree confinement) *(curated)* *(held)*
 - **#16989**: guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement) *(curated)*
 - **#17011**: guard-destructive-generic.sh: a cd / pushd in a pipeline element or a background job is tracked although it changes no cwd in the parent shell (cd /tmp | cat; echo hi > f allows) (worktree confinement) *(curated)*
@@ -267,7 +255,7 @@ _None._
 - **#10420**: loom-daemon on Linux: ~2.2 GB RSS baseline (Macs ~200 MB); ci_telemetry adds ~2.2 GB and its spans overflow the 2000-record export queue *(held)*
 - **#10698**: Fleet version floor: the daemon enforces `loom_min_version` from the fleet store, rolls itself forward, and brings each repo's installed Loom up to its own version
 - **#11287**: Umbrella: Z.ai GLM-5.3-Flash seats landing code in the fleet via OpenCode *(held)*
-- **#12304**: Epic: fleet discovery from one mirror read per tick — zero forge reads for discovery; delete per-host listing paths *(held)*
+- **#12304**: Epic: fleet discovery from one mirror read per tick — zero forge reads for discovery; delete per-host listing paths
 - **#12708**: Epic: loom-tools CLI for agents, shared Rust implementation with the daemon
 - **#17177**: Epic: rewrite the destructive-command guard in Rust with a real shell parser that fails closed (retire guard-destructive-generic.sh)
 
@@ -275,15 +263,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 8 |
+| Operator merge-risk holds | 4 |
 | Very important | 4 |
 | Important | 22 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 9 |
 | Held, no other bucket | 32 |
 | PRs awaiting review | 3 |
-| Approved PRs awaiting merge | 8 |
-| Curated | 128 |
+| Approved PRs awaiting merge | 4 |
+| Curated | 126 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 8 |
 <!-- guide:plan-body:end -->
