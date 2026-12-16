@@ -207,13 +207,13 @@ fn resolve_in_mounts(path: &Path, mounts: &[(PathBuf, PathBuf)]) -> Option<PathB
                 std::fs::read_link(&host).ok()
             };
             if let Some(target) = target {
-                let rest = &comps[i + 1..];
-                current = if target.is_absolute() {
+                let mut next = if target.is_absolute() {
                     target
                 } else {
                     walked.parent().unwrap_or(Path::new("/")).join(target)
                 };
-                current.extend(rest);
+                next.extend(&comps[i + 1..]);
+                current = next;
                 relinked = true;
                 break;
             }
