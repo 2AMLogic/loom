@@ -1001,38 +1001,6 @@ impl ProcessContainerRunner {
         )
     }
 
-    /// The running container's bind sources and destinations, including
-    /// read-only binds. The inspect output is limited to mount metadata.
-    pub(crate) fn running_bind_mounts(container: &str) -> Option<Vec<(PathBuf, PathBuf)>> {
-        let (success, stdout, _) = Self::run_capture(&[
-            "inspect",
-            "--type",
-            "container",
-            "--format",
-            "{{if and .State.Running (not .State.Restarting)}}{{json .Mounts}}{{end}}",
-            container,
-        ])
-        .ok()?;
-        if !success {
-            return None;
-        }
-        let mounts: Vec<serde_json::Value> = serde_json::from_str(&stdout).ok()?;
-        Some(
-            mounts
-                .iter()
-                .filter_map(|mount| {
-                    if mount["Type"] != "bind" {
-                        return None;
-                    }
-                    let source = PathBuf::from(mount["Source"].as_str()?);
-                    let destination = PathBuf::from(mount["Destination"].as_str()?);
-                    (source.is_absolute() && destination.is_absolute())
-                        .then_some((source, destination))
-                })
-                .collect(),
-        )
-    }
-
     pub(super) fn run_create(image: &str, args: &[String]) -> Result<()> {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let (success, _stdout, stderr) = Self::run_capture(&arg_refs)?;

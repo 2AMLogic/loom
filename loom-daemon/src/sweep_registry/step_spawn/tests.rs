@@ -2375,13 +2375,18 @@ fn claude_command_sources_and_fallback_on_production_step_spawn() {
         ("project", Some("claude")),
         ("home", Some("claude")),
         ("override", Some("claude")),
+        ("mixed-dot-account", Some("claude")),
+        ("mixed-hyphen-account", Some("claude")),
         ("private-seat", Some("claude")),
         ("host-only-on-seat", None),
         ("seat-unmounted-sibling", None),
         ("seat-read-only-bind", Some("claude")),
+        ("seat-image-command", Some("claude")),
+        ("seat-image-inline", Some("claude")),
+        ("seat-image-oversize", None),
         ("seat-relative-link", Some("claude")),
         ("seat-unmounted-project", None),
-        ("seat-inspect-failed", None),
+        ("seat-exec-failed", None),
         ("inline", Some("claude")),
         ("resume", Some("claude")),
         ("oversize", None),
@@ -2421,8 +2426,8 @@ fn claude_command_sources_and_fallback_on_production_step_spawn() {
             },
         );
         let _pin = (case == "pinned").then(|| EnvGuard::set("LOOM_RUNTIME_BUILDER", "claude"));
-        let _small =
-            (case == "oversize").then(|| EnvGuard::set("LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES", "4"));
+        let _small = matches!(case, "oversize" | "seat-image-oversize")
+            .then(|| EnvGuard::set("LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES", "4"));
         let (reg, calls, record, _) = lease_order_dispatch_registry(ws.path(), &[]);
         let captain = (case == "pinned").then(|| {
             crate::fleet_dispatch::worker::reset_for_test();
@@ -2448,11 +2453,12 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
             std::fs::write(p, value).unwrap();
         };
         let body = ws.path().join(".loom/roles/builder.md");
+        let inline_from_image = matches!(case, "seat-image-inline" | "seat-image-oversize");
         if case == "ephemeral-inline-link-outside" {
             let outside = home.path().join("builder-body.md");
             write(outside.clone(), "Build $ARGUMENTS");
             std::os::unix::fs::symlink(outside, body).unwrap();
-        } else {
+        } else if !inline_from_image {
             write(body, "Build $ARGUMENTS");
         }
         if case == "resume" {
@@ -2481,7 +2487,9 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
         let project = reg.config.role_command_path(StepRole::Builder);
         let user = Path::new("commands/loom/builder.md");
         match case {
-            "project" => write(project, "project role"),
+            "project" | "mixed-dot-account" | "mixed-hyphen-account" => {
+                write(project, "project role")
+            }
             "home" => write(home.path().join(".claude").join(user), "home role"),
             "override"
             | "host-only-on-seat"
@@ -2492,9 +2500,6 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
                 write(outside.clone(), "host role");
                 std::os::unix::fs::symlink(outside, project).unwrap();
             }
-            "private-seat" | "seat-inspect-failed" => {
-                write(seat_root.join("fake/home").join(user), "seat role");
-            }
             "seat-unmounted-project" => write(project, "project role"),
             "dangling" => {
                 std::fs::create_dir_all(project.parent().unwrap()).unwrap();
@@ -2504,43 +2509,65 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
         }
         let is_seat =
             matches!(case, "private-seat" | "host-only-on-seat") || case.starts_with("seat-");
+        let mixed_account = match case {
+            "mixed-dot-account" => Some(".night"),
+            "mixed-hyphen-account" => Some("-night"),
+            _ => None,
+        };
+        let _mixed_pool = mixed_account.map(|name| {
+            let pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+            std::fs::rename(
+                pool.path().join("fake.token"),
+                pool.path().join(format!("{name}.token")),
+            )
+            .unwrap();
+            write(seat_root.join("different-account/.session-managed.json"), "{}");
+            pool
+        });
         let docker = home.path().join("docker");
         let _docker = EnvGuard::set(crate::docker_bin::DOCKER_BIN_ENV, &docker);
-        let registry = home.path().join("workspaces.json");
-        let _workspaces = EnvGuard::set(crate::workspace_registry::REGISTRY_PATH_ENV, &registry);
         if is_seat {
             use crate::tokens_pool::claude_seat::CONTAINER_CLAUDE_HOME;
-            use serde_json::json;
             use std::os::unix::fs::symlink;
 
             write(seat_root.join("fake/.session-managed.json"), "{}");
-            let seat_home = seat_root.join("fake/home");
+            // Model the exec filesystem in a separate tree. Translate the
+            // exec arguments to that tree and run the actual probe there.
+            let filesystem = docker.with_extension("fs");
+            let in_seat = |path: &Path| filesystem.join(path.strip_prefix("/").unwrap());
+            let seat_home = in_seat(Path::new(CONTAINER_CLAUDE_HOME));
             let commands = seat_home.join("commands");
             std::fs::create_dir_all(&commands).unwrap();
-            let mut mounts = vec![
-                json!({"Type":"bind", "Source":seat_home, "Destination":CONTAINER_CLAUDE_HOME, "RW":true}),
-            ];
             if case != "seat-unmounted-project" {
-                mounts.push(
-                    json!({"Type":"bind", "Source":ws.path(), "Destination":ws.path(), "RW":true}),
-                );
+                let mounted = in_seat(ws.path());
+                std::fs::create_dir_all(mounted.parent().unwrap()).unwrap();
+                symlink(ws.path(), mounted).unwrap();
             }
-            let mut workspaces = vec![json!({"root":ws.path().canonicalize().unwrap()})];
             let library = checkouts.path().join("role-library");
             match case {
+                "private-seat" | "seat-exec-failed" => write(seat_home.join(user), "seat role"),
                 "seat-unmounted-sibling" => {
                     write(library.join("builder.md"), "sibling role");
-                    let library = library.canonicalize().unwrap();
-                    workspaces.push(json!({"root":library}));
-                    symlink(library, commands.join("loom")).unwrap();
+                    symlink(in_seat(&library), commands.join("loom")).unwrap();
                 }
                 "seat-read-only-bind" => {
                     write(library.join("builder.md"), "read-only role");
-                    let child = "/opt/loom-role-library";
-                    mounts.push(
-                        json!({"Type":"bind", "Source":library, "Destination":child, "RW":false}),
-                    );
+                    let child = in_seat(Path::new("/opt/loom-role-library"));
+                    std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+                    symlink(library, &child).unwrap();
                     symlink(child, commands.join("loom")).unwrap();
+                }
+                "seat-image-command" => {
+                    let child = in_seat(Path::new("/opt/loom-roles"));
+                    write(child.join("builder.md"), "role supplied by the image");
+                    symlink(child, commands.join("loom")).unwrap();
+                }
+                "seat-image-inline" | "seat-image-oversize" => {
+                    let child = in_seat(Path::new("/opt/loom-roles/builder.md"));
+                    write(child.clone(), "Build $ARGUMENTS");
+                    let body = ws.path().join(".loom/roles/builder.md");
+                    std::fs::create_dir_all(body.parent().unwrap()).unwrap();
+                    symlink(child, body).unwrap();
                 }
                 "seat-relative-link" => {
                     let dir = ws.path().join("role-library");
@@ -2550,36 +2577,36 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
                 }
                 _ => {}
             }
-            write(registry, &json!({"workspaces":workspaces}).to_string());
-            // Older admission saw the checkout-parent label and reconstructed
-            // its binds. The reported table reflects the container at creation.
-            if case == "seat-inspect-failed" {
+            if case == "seat-exec-failed" {
                 write(docker.clone(), "#!/bin/sh\nexit 1\n");
             } else {
-                write(docker.with_extension("mounts"), &json!(mounts).to_string());
-                write(
-                    docker.with_extension("state"),
-                    &format!("id\ttrue\tfalse\tnow\timage\t{}\n", checkouts.path().display(),),
-                );
                 write(
                     docker.clone(),
                     r#"#!/bin/sh
-case "$*" in
-  'inspect '*'.Mounts'*' loom-claude-session-fake') cat "$0.mounts" ;;
-  'inspect '*'.Config.Labels'*' loom-claude-session-fake') cat "$0.state" ;;
-  *) exit 1 ;;
-esac
+[ "$1" = exec ] && [ "$2" = loom-claude-session-fake ] && [ "$3" = env ] || exit 1
+shift 3
+while [ "${1#*=}" != "$1" ]; do export "$1"; shift; done
+[ "$1" = /bin/bash ] && [ "$2" = -c ] && [ "$4" = loom-role-probe ] || exit 1
+export CLAUDE_CONFIG_DIR="$0.fs/home/loom/.claude"
+export LOOM_DAEMON_BIN="$0.fs/no-native-expander"
+unset LOOM_DAEMON_SELF_BIN
+exec "$1" "$2" "$3" "$4" "$0.fs$5" "$0.fs$6" "$7" "$8"
 "#,
                 );
             }
             std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let profile = if matches!(case, "inline" | "oversize" | "ephemeral-inline-link-outside") {
+        let profile = if inline_from_image
+            || matches!(case, "inline" | "oversize" | "ephemeral-inline-link-outside")
+        {
             "minimal"
         } else {
             "stock"
         };
-        write(scripts.join("lib/expand-role-prompt.sh"), "# adapter supports role expansion");
+        write(
+            scripts.join("lib/expand-role-prompt.sh"),
+            include_str!("../../../../defaults/scripts/lib/expand-role-prompt.sh"),
+        );
         let taps: &[&str] = match case {
             "fallback" | "pinned" | "excluded-fallback" => &["claude", "codex"],
             "metered-claude" => &["codex", "claude"],
@@ -2613,12 +2640,27 @@ esac
             .bounded();
         if let Some(runtime) = expected {
             result.unwrap_or_else(|e| panic!("{case}: {e}"));
-            let account = if is_seat { "fake" } else { "none" };
-            assert_eq!(
-                assert_child_wrote(&record, runtime),
-                format!("{runtime} {account}\n"),
-                "{case}"
-            );
+            let account = mixed_account.unwrap_or(if is_seat { "fake" } else { "none" });
+            let invocation = assert_child_wrote(&record, runtime);
+            assert_eq!(invocation, format!("{runtime} {account}\n"), "{case}");
+            if mixed_account.is_some() {
+                use crate::tokens_pool::select::{select_launch_seat, LaunchSeatRequest};
+                let (_, pin) = invocation.trim_end().split_once(' ').unwrap();
+                // The Rust launcher and stock spawn-claude 'tokens select'
+                // both consume the pin through this exact-account selector.
+                let selected = select_launch_seat(
+                    ws.path(),
+                    LaunchSeatRequest {
+                        model: None,
+                        role: Some("builder"),
+                        pin_account: Some(pin),
+                        auto_unpin: true,
+                        probe: false,
+                    },
+                )
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+                assert_eq!(selected.name, account, "{case}");
+            }
             assert_eq!(span.attributes["loom.runtime"], runtime, "{case}");
             if case == "fallback" {
                 let marker = std::fs::read_to_string(ws.path().join("preference.log")).unwrap();

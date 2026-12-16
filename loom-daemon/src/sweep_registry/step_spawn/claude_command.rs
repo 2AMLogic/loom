@@ -4,9 +4,10 @@ use super::{with_model_fallback, StepSpawnRequest, SweepRegistry, SweepRegistryC
 use crate::runtime_admission::{ResolvedRuntime, RuntimeRejection};
 use crate::runtime_preference::ContainmentPreparer;
 use crate::sweep_registry::resume_handle::RollResumeLaunch;
-use crate::tokens_pool::session_lifecycle::ProcessContainerRunner;
+use crate::tokens_pool::session_lifecycle::{ContainerRunner, ProcessContainerRunner};
 use crate::tokens_pool::{claude_seat, private_workspace::containment::Preparer};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub(crate) const UNRESOLVED: &str = "command_unresolved";
 
@@ -81,66 +82,136 @@ impl ContainmentPreparer for StepPreparer<'_> {
             .zip(self.command.account.as_deref())
             .filter(|(dir, name)| claude_seat::is_seat(dir, name))
             .map(|(_, name)| name);
-        let ephemeral = !inside
-            && seat.is_none()
-            && crate::observability::agent_relay::containerized(
-                &std::process::Command::new(&admitted.adapter),
+        let project = self.config.role_command_path(role);
+        let prompt = || {
+            crate::worker_spawn::modified_adapter_prompt(
                 root,
-            );
-        let mounts = match seat {
-            Some(name) => Some(
-                ProcessContainerRunner::running_bind_mounts(&claude_seat::container_name(name))
-                    .unwrap_or_default(),
-            ),
-            None if ephemeral => Some(vec![(root.clone(), root.clone())]),
-            None => None,
+                "claude",
+                &super::step_prompt(self.request.item, role, self.request.cycle_grant.as_ref()),
+            )
         };
-        // A failed seat inspection leaves an empty view of the child's files.
-        let backing = |path: &Path| -> Option<PathBuf> {
-            match &mounts {
-                Some(mounts) => resolve_in_mounts(path, mounts),
-                None => path.is_file().then(|| path.to_path_buf()),
-            }
-        };
-        let visible =
-            |path: &Path| backing(path).is_some_and(|host| std::fs::File::open(host).is_ok());
-        let home = seat
-            .map(|_| PathBuf::from(claude_seat::CONTAINER_CLAUDE_HOME))
-            .or_else(|| {
-                std::env::var_os("CLAUDE_CONFIG_DIR")
+        let available = if let Some(name) = seat {
+            seat_has_command(name, root, &project, &prompt(), model.as_deref(), role)
+        } else {
+            let ephemeral = !inside
+                && crate::observability::agent_relay::containerized(
+                    &std::process::Command::new(&admitted.adapter),
+                    root,
+                );
+            let workspace_mount = [(root.clone(), root.clone())];
+            let backing = |path: &Path| {
+                if ephemeral {
+                    resolve_in_mounts(path, &workspace_mount)
+                } else {
+                    path.is_file().then(|| path.to_path_buf())
+                }
+            };
+            let visible =
+                |path: &Path| backing(path).is_some_and(|host| std::fs::File::open(host).is_ok());
+            let home = std::env::var_os("CLAUDE_CONFIG_DIR")
                 .filter(|v| !v.is_empty())
                 .map(|v| root.join(v))
                 .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))
                 // An outside host directory can link into a mount and still
                 // be absent at the path Claude looks up in the container.
-                .filter(|home| !ephemeral || home.starts_with(root))
-            });
-        if visible(&self.config.role_command_path(role))
-            || home.is_some_and(|home| {
-                visible(
-                    &home
-                        .join("commands/loom")
-                        .join(format!("{}.md", role.role_name())),
-                )
-            })
-            || adapter_inlines(
-                root,
-                role,
-                &crate::worker_spawn::modified_adapter_prompt(
+                .filter(|home| !ephemeral || home.starts_with(root));
+            visible(&project)
+                || home.is_some_and(|home| {
+                    visible(
+                        &home
+                            .join("commands/loom")
+                            .join(format!("{}.md", role.role_name())),
+                    )
+                })
+                || adapter_inlines(
                     root,
-                    "claude",
-                    &super::step_prompt(self.request.item, role, self.request.cycle_grant.as_ref()),
-                ),
-                model.as_deref(),
-                &admitted.adapter,
-                backing,
-            )
-        {
-            return Ok(());
+                    role,
+                    &prompt(),
+                    model.as_deref(),
+                    &admitted.adapter,
+                    backing,
+                )
+        };
+        if available {
+            Ok(())
+        } else {
+            self.command.skipped = true;
+            Err(reject(UNRESOLVED))
         }
-        self.command.skipped = true;
-        Err(reject(UNRESOLVED))
     }
+}
+
+/// Use the running seat's account and namespace, including the image layers.
+/// Only the exit status crosses the boundary. In particular, a role body
+/// used for an inline prompt stays in the seat.
+const SEAT_COMMAND_PROBE: &str = r#"
+exec >/dev/null 2>&1
+root=$1 project=$2 prompt=$3 model=$4
+cd -- "$root" || exit 1
+readable() { [[ -f "$1" && -r "$1" ]] && { : < "$1"; }; }
+if readable "$project" ||
+   readable "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/commands/loom/${project##*/}"; then
+    exit 0
+fi
+helper="$root/.loom/scripts/lib/expand-role-prompt.sh"
+[[ -f "$helper" ]] || exit 1
+source "$helper" || exit 1
+configured=$(loom_read_configured_prompt_profile "$root" "$LOOM_ROLE") || exit 1
+profile=$(loom_resolve_effective_prompt_profile "$configured" claude "$model" "$prompt") || exit 1
+case "$profile" in slim-tools|minimal|freehand) ;; *) exit 1 ;; esac
+expanded=$(loom_expand_role_prompt "$prompt" "$root" "$profile") || exit 1
+limit=${LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES:-100000}
+[[ $limit =~ ^[0-9]+$ ]] || limit=100000
+LC_ALL=C
+[[ "$expanded" != "$prompt" ]] && (( ${#expanded} <= limit ))
+"#;
+
+fn seat_has_command(
+    name: &str,
+    root: &Path,
+    project: &Path,
+    prompt: &str,
+    model: Option<&str>,
+    role: crate::step_role::StepRole,
+) -> bool {
+    let (Some(workspace), Some(project)) = (root.to_str(), project.to_str()) else {
+        return false;
+    };
+    // The real budget header uses two fixed-width UTC timestamps.
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let timeout = super::step_timeout(root, role).as_secs();
+    let mut env = vec![
+        format!("LOOM_WORKSPACE={workspace}"),
+        format!("LOOM_ROLE={}", role.role_name()),
+        format!("LOOM_STEP_STARTED_UTC={now}"),
+        format!("LOOM_STEP_DEADLINE_UTC={now}"),
+        format!("LOOM_STEP_TIMEOUT_SECS={timeout}"),
+    ];
+    // spawn-worker forwards the host's configured non-stock profile, and
+    // otherwise lets the seat's adapter resolve its own default.
+    let profile_override = std::env::var("LOOM_PROMPT_PROFILE").ok();
+    let profile = configured_profile(root, role, profile_override.as_deref());
+    if profile_override.is_some() || profile != "stock" {
+        env.push(format!("LOOM_PROMPT_PROFILE={profile}"));
+    }
+    if let Ok(limit) = std::env::var("LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES") {
+        env.push(format!("LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES={limit}"));
+    }
+    let mut argv = vec!["env"];
+    argv.extend(env.iter().map(String::as_str));
+    argv.extend([
+        "/bin/bash",
+        "-c",
+        SEAT_COMMAND_PROBE,
+        "loom-role-probe",
+        workspace,
+        project,
+        prompt,
+        model.unwrap_or(""),
+    ]);
+    ProcessContainerRunner
+        .exec_capture(&claude_seat::container_name(name), &argv, Duration::from_secs(15))
+        .is_ok_and(|result| result.success)
 }
 
 fn has_seats(root: &Path) -> bool {
@@ -246,11 +317,8 @@ fn adapter_inlines(
     {
         return false;
     }
-    let configured = crate::worker_spawn::prompt::resolve_prompt_profile(
-        &crate::config_resolver::resolve_effective_config(root),
-        Some(role.role_name()),
-        std::env::var("LOOM_PROMPT_PROFILE").ok().as_deref(),
-    );
+    let configured =
+        configured_profile(root, role, std::env::var("LOOM_PROMPT_PROFILE").ok().as_deref());
     let profile = resolve_effective_prompt_profile(&configured, "claude", model, Some(prompt));
     if profile == "stock" {
         return false;
@@ -274,6 +342,14 @@ fn adapter_inlines(
         .and_then(|s| s.parse().ok())
         .unwrap_or(100_000);
     expanded != prompt && expanded.len() <= limit
+}
+
+fn configured_profile(root: &Path, role: crate::step_role::StepRole, env: Option<&str>) -> String {
+    crate::worker_spawn::prompt::resolve_prompt_profile(
+        &crate::config_resolver::resolve_effective_config(root),
+        Some(role.role_name()),
+        env,
+    )
 }
 
 #[cfg(test)]

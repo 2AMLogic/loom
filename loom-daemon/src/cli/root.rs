@@ -1876,15 +1876,14 @@ pub enum TokensAction {
         #[arg(long, value_name = "ROLE", env = "LOOM_ROLE")]
         role: Option<String>,
 
-        /// Select exactly this Claude account (issue #14981): a seat-stored
-        /// session resume only works in the account whose `CLAUDE_CONFIG_DIR`
-        /// holds the transcript. Never a draw: when the account is missing,
+        /// Select exactly this Claude account for a resume or a fresh launch
+        /// whose account was already drawn during admission. When it is missing,
         /// empty, bad-marked or ranked exhausted/blocked the command exits
         /// non-zero (78) and selects nothing. Deliberately NOT env-backed: a
         /// stray exported value must not re-pin `claude-wrapper.sh`'s
         /// post-failure rotation. Claude only; ignored with `--provider codex`
         /// (Codex pins through `LOOM_CODEX_HOME`).
-        #[arg(long, value_name = "ACCOUNT")]
+        #[arg(long, value_name = "ACCOUNT", allow_hyphen_values = true)]
         pin_account: Option<String>,
     },
 
