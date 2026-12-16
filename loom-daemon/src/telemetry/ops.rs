@@ -285,6 +285,7 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     // `loom.dispatch.admission` spans (Issue #8907).
     "loom.dispatch.admission_result",
     "loom.dispatch.reason",
+    "loom.dispatch.claude_skip_reason",
     // `loom.dispatch.step` spans (Issue #11906), beside the two above.
     "loom.step.item",
     "loom.step.role",

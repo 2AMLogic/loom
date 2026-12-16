@@ -262,7 +262,7 @@ SH
 chmod +x "$CLAUDE_STUB_DIR/claude"
 
 run_hermetic_spawn_claude() {
-    env -u LOOM_MODEL -u LOOM_EFFORT -u LOOM_SERVICE_TIER \
+    env -u LOOM_MODEL -u LOOM_EFFORT -u LOOM_SERVICE_TIER -u LOOM_DAEMON_SELF_BIN \
         PATH="$CLAUDE_STUB_DIR:$PATH" \
         CLAUDE_CODE_OAUTH_TOKEN="fake-oauth-token" \
         LOOM_SPAWN_NO_EXPORT=1 \
@@ -270,7 +270,7 @@ run_hermetic_spawn_claude() {
         LOOM_CLAUDE_SEAT_ROOT="" \
         LOOM_DAEMON_BIN=/bin/false \
         LOOM_WORKSPACE="$CLAUDE_TEST_WS" \
-        LOOM_PROMPT_PROFILE="slim-tools" \
+        LOOM_PROMPT_PROFILE="${CLAUDE_TEST_PROFILE:-slim-tools}" \
         LOOM_SWEEP_CONTAINERIZED=0 \
         LOOM_SWEEP_CPU_QUOTA=0 \
         LOOM_SWEEP_NICE=0 \
@@ -285,6 +285,22 @@ run_hermetic_spawn_claude() {
 _claude_slim_builder="$(run_hermetic_spawn_claude -p "/loom:builder 99")"
 assert_contains "spawn-claude slim-tools (<=100KB) injects inline Time budget header" "$_claude_slim_builder" "Time budget: 1800s hard timeout (started 2026-12-09T18:00:00Z, deadline 2026-12-09T18:30:00Z)."
 assert_contains "spawn-claude slim-tools (<=100KB) disables slash commands" "$_claude_slim_builder" "ARG:--disable-slash-commands"
+
+# A user-scope command has no generic role body for the adapter to inline.
+_claude_user_command="$(run_hermetic_spawn_claude -p "/loom:site-local 99")"
+assert_contains "user command reaches Claude unchanged" "$_claude_user_command" "ARG:/loom:site-local 99"
+assert_eq "slash commands remain enabled for a user command" "$(grep -cFx 'ARG:--disable-slash-commands' <<<"$_claude_user_command" || true)" "0"
+
+# Exercise an expander error after it picks the preferred role file. The
+# Python fallback cannot decode this file, even when the test runs as root.
+CLAUDE_FAILURE_WS="$TMP_ROOT/claude-expansion-failure"
+mkdir -p "$CLAUDE_FAILURE_WS/.loom/roles/minimal" "$CLAUDE_FAILURE_WS/user/commands/loom"
+printf '\377\n' >"$CLAUDE_FAILURE_WS/.loom/roles/minimal/builder.md"
+printf 'User Builder role\n' >"$CLAUDE_FAILURE_WS/user/commands/loom/builder.md"
+_claude_failed_expansion="$(CLAUDE_TEST_WS="$CLAUDE_FAILURE_WS" CLAUDE_TEST_PROFILE=minimal \
+    CLAUDE_CONFIG_DIR="$CLAUDE_FAILURE_WS/user" run_hermetic_spawn_claude -p "/loom:builder 99")"
+assert_contains "expansion failure preserves the Builder invocation" "$_claude_failed_expansion" "ARG:/loom:builder 99"
+assert_eq "expansion failure leaves slash commands enabled" "$(grep -cFx 'ARG:--disable-slash-commands' <<<"$_claude_failed_expansion" || true)" "0"
 
 # 2) Oversized stock role: the split prompts (#17278) keep every role entry point well under
 #    100 KB, so the guard is exercised by lowering LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES for this one

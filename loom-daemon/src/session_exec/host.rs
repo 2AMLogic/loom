@@ -109,6 +109,8 @@ pub(super) fn probe_program() -> Result<std::path::PathBuf> {
     })
 }
 
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
 fn probe(args: &[&str], parent: i32) -> Result<Probed> {
     let mut child = Command::new(probe_program()?)
         .args(args)
@@ -137,11 +139,11 @@ fn probe(args: &[&str], parent: i32) -> Result<Probed> {
                 Probed::Failed
             });
         }
-        if started.elapsed() >= Duration::from_secs(3)
+        if started.elapsed() >= PROBE_TIMEOUT
             || SIGNAL.load(Ordering::Relaxed) != 0
             || unsafe { libc::getppid() } != parent
         {
-            let trigger = if started.elapsed() >= Duration::from_secs(3) {
+            let trigger = if started.elapsed() >= PROBE_TIMEOUT {
                 "probe-deadline"
             } else if SIGNAL.load(Ordering::Relaxed) != 0 {
                 "host-signal"
@@ -201,6 +203,25 @@ pub(super) fn preflight(inspect: &Probed, workdir: &str) -> Preflight {
         Some(state) if workdir_unmounted(&state, workdir) => Preflight::MountStale(state),
         Some(state) => Preflight::Ready(state),
         None => Preflight::NotRunning,
+    }
+}
+
+/// The daemon's read-only admission probe uses the same inspect and preflight
+/// as the supervised launcher, without the standalone CLI's signal handling.
+pub(super) fn inspect_ready(container: &str, workdir: &str) -> Result<Value> {
+    let mut command = Command::new(probe_program()?);
+    command
+        .args(["inspect", "--type", "container", container])
+        .stdin(Stdio::null());
+    let answer = match crate::proc_exec::run_bounded(command, PROBE_TIMEOUT)? {
+        crate::proc_exec::Completion::Exited(output) if output.status.success() => {
+            Probed::Answered(String::from_utf8(output.stdout)?)
+        }
+        _ => bail!("could not inspect seat {container}"),
+    };
+    match preflight(&answer, workdir) {
+        Preflight::Ready(state) => Ok(state),
+        _ => bail!("seat {container} cannot run in {workdir}"),
     }
 }
 
@@ -281,25 +302,23 @@ pub(super) trait Seat {
 /// hardened posture — and mount each entry of `state_mounts` (`(destination,
 /// host directory, what a refusal calls it)`) read-write from its registered
 /// host directory; every other mount's host source must pass
-/// `check_mount_sources`. Then both the launch record and the exec are bound
-/// to the inspected instance: a container recreated under the same name
-/// cannot receive this launch.
-pub(super) fn bind_seat_launch(
-    args: &mut HostArgs,
-    state: &Value,
+/// `check_mount_sources`. The resulting identity can address a read-only
+/// probe or bind a launch to this inspected instance.
+pub(super) fn verify_seat<'a>(
+    container: &str,
+    state: &'a Value,
     kind: &str,
     runtime: &str,
-    containment: &str,
+    containment: &'static str,
     state_mounts: &[(&str, &Path, &str)],
     check_mount_sources: impl FnOnce(&[&Path]) -> Result<()>,
-) -> Result<()> {
+) -> Result<VerifiedSeat<'a>> {
     let labels = &state["Config"]["Labels"];
     ensure!(
         labels[RUNTIME_LABEL] == runtime
             && labels[CONTAINMENT_LABEL] == containment
             && labels[SESSION_POSTURE_LABEL] == SESSION_POSTURE,
-        "container {} is not a managed {kind} seat",
-        args.container
+        "container {container} is not a managed {kind} seat"
     );
     let violations = posture::container_violations(state);
     ensure!(violations.is_empty(), "{kind} seat posture mismatch: {}", violations.join(", "));
@@ -331,11 +350,6 @@ pub(super) fn bind_seat_launch(
         .filter_map(|mount| mount["Source"].as_str().map(Path::new))
         .collect();
     check_mount_sources(&others)?;
-    if let Ok(dir) = std::env::var("GH_CONFIG_DIR") {
-        if !dir.is_empty() && posture::mounted(state, &dir) {
-            args.env.push("GH_CONFIG_DIR".into());
-        }
-    }
     let (Some(id), Some(digest), Some(image)) =
         (state["Id"].as_str(), state["Image"].as_str(), state["Config"]["Image"].as_str())
     else {
@@ -345,9 +359,40 @@ pub(super) fn bind_seat_launch(
         !id.is_empty() && digest.starts_with("sha256:") && !image.is_empty(),
         "incomplete {kind} seat launch identity"
     );
-    eprintln!("# LOOM_DISPATCH_MODE mode=container image={image} cpus=none memory=none containment={containment} container_id={id} image_digest={digest}");
-    args.container = id.to_owned();
-    Ok(())
+    Ok(VerifiedSeat {
+        id,
+        digest,
+        image,
+        containment,
+        state,
+    })
+}
+
+pub(super) struct VerifiedSeat<'a> {
+    pub(super) id: &'a str,
+    digest: &'a str,
+    image: &'a str,
+    containment: &'static str,
+    state: &'a Value,
+}
+
+impl VerifiedSeat<'_> {
+    pub(super) fn bind(self, args: &mut HostArgs) {
+        if let Ok(dir) = std::env::var("GH_CONFIG_DIR") {
+            if !dir.is_empty() && posture::mounted(self.state, &dir) {
+                args.env.push("GH_CONFIG_DIR".into());
+            }
+        }
+        let Self {
+            id,
+            digest,
+            image,
+            containment,
+            ..
+        } = self;
+        eprintln!("# LOOM_DISPATCH_MODE mode=container image={image} cpus=none memory=none containment={containment} container_id={id} image_digest={digest}");
+        args.container = id.to_owned();
+    }
 }
 
 /// Launch context every seat forwards into its exec, BY NAME only — never a
