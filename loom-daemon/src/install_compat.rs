@@ -121,11 +121,14 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// `forge verdict-proof <PR> --protected-second-review` (#16709).
 /// Daemon 0.20.139 shipped without the option, so the provisional floor is
 /// 0.20.140 (`VERSION` + 1, #14985). Direction B probes the option at that floor.
+/// The Champion prompt (`defaults/.claude/commands/loom/champion-pr-merge.md`)
+/// calls `champion-hold capped-recovery` (#17447). Daemon 0.20.140 lacks the
+/// verb, so the provisional floor is 0.20.141 (`VERSION` + 1, #14985).
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.140";
+pub const REQUIRES_DAEMON: &str = "0.20.141";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
@@ -473,6 +476,7 @@ pub const TOOLS_COMMANDS: &[&str] = &[
     "resolve-model",
     "resolve-role-model",
     "capabilities",
+    "champion-hold capped-recovery",
     "champion-hold classify",
     "champion-hold merge-failed-marker",
     "champion-hold ratification",
