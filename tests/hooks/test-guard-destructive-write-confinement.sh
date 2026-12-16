@@ -3153,6 +3153,19 @@ assert_allow "write-confinement (#17058): CWD=linked worktree, mv --backup --suf
 assert_deny "write-confinement (#17058): CWD=linked worktree, mv -S .old with a main-checkout source still denies (real operands stay judged)" \
     "mv -S .old $_17058_MAIN/g /tmp/x" "$WT_LINKED_DIR"
 
+# 5e. The suffix skip applies only while options are parsed and only when the
+#     separate argument is really owed: an attached suffix ending in `S`
+#     (`-SNEWS`) and a file literally named `-S` after `--` must not eat the
+#     destination.
+assert_deny "write-confinement (#17058): CWD=linked worktree, cp -SNEWS (attached suffix ending in S) to a main-checkout destination still denies" \
+    "cp -SNEWS a $_17058_MAIN/f.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058): CWD=linked worktree, cp -- a -S <main> (file named -S after --) still denies on the destination" \
+    "cp -- a -S $_17058_MAIN/f.sh" "$WT_LINKED_DIR"
+assert_deny "write-confinement (#17058): CWD=linked worktree, mv -- -S <main>/f (file named -S, main destination) still denies" \
+    "mv -- -S $_17058_MAIN/f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#17058): CWD=linked worktree, cp -- a -S out/ allows (all operands in the worktree)" \
+    "cp -- a -S out/" "$WT_LINKED_DIR"
+
 # 6. The same removal with the session pinned to its worktree.
 assert_deny_in_worktree "write-confinement (#17058): CWD and LOOM_WORKTREE_PATH = linked worktree, mv of a main-checkout file out of tree denies" \
     "mv $_17058_MAIN/g $_17058_OUT/f" "$WT_LINKED_DIR"

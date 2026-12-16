@@ -12533,7 +12533,7 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     for (j = sed_skip + 1; j <= nf; j++) print curcwd SEP resolve_var_q(nfargs[j])
                 }
             } else if (toks[1] == "cp" || toks[1] == "mv") {
-                nf = 0
+                nf = 0; eoo = 0
                 delete nfargs
                 for (j = 2; j <= m; j++) {
                     if (j in stdin_redir) continue
@@ -12542,11 +12542,18 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     # also `-bS SUFFIX`) takes the NEXT token as the backup
                     # suffix: option data, never a file operand (#17058). The
                     # attached forms (`-S.old`, `--suffix=.old`) carry it in-token.
-                    if (toks[j] == "--suffix" || toks[j] ~ /^-[a-zA-Z]*S$/) {
+                    #
+                    # Only while options are still being parsed: after `--`
+                    # every word is a file operand (a file may be named `-S`),
+                    # and a cluster whose `S` (or `t`) is not the FIRST
+                    # argument-taking letter carries its argument attached
+                    # (`-SNEWS` is suffix `NEWS`), so nothing is consumed.
+                    if (!eoo && toks[j] == "--") { eoo = 1; continue }
+                    if (!eoo && (toks[j] == "--suffix" || toks[j] ~ /^-[^St-]*S$/)) {
                         if (j + 1 <= m) j++
                         continue
                     }
-                    if (toks[j] ~ /^-/) continue
+                    if (!eoo && toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
                     # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
                     # attached to the command is a REDIRECTION OPERATOR (plus, in
