@@ -1234,24 +1234,31 @@ fn stash_roots(repo: &Path, roots: &mut BTreeSet<String>) -> Result<()> {
         Some(0) => {}
         _ => bail!("could not check the stash reflog"),
     }
-    let mut index = 0;
-    loop {
+    // The entry count comes from the reflog file itself, not from parsing a
+    // Git error message whose wording differs between Git versions.
+    let log = git(
+        repo,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "logs/refs/stash",
+        ],
+    )?;
+    let entries = std::fs::read_to_string(log.trim())
+        .context("read the stash reflog")?
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    for index in 0..entries {
         let selector = format!("refs/stash@{{{index}}}");
-        let output = git_command(repo, &["rev-parse", "--verify", &selector])
-            .env("LC_ALL", "C")
-            .output()?;
-        if output.status.success() {
-            roots.insert(String::from_utf8(output.stdout)?.trim().into());
-            index += 1;
-        } else if output
-            .stderr
-            .starts_with(b"fatal: log for 'refs/stash' only has ")
-        {
-            return Ok(());
-        } else {
+        let output = git_command(repo, &["rev-parse", "--verify", &selector]).output()?;
+        if !output.status.success() {
             bail!("could not read saved stash entry {index}");
         }
+        roots.insert(String::from_utf8(output.stdout)?.trim().into());
     }
+    Ok(())
 }
 
 /// Explicit roots keep fsck from reading obsolete tracking tips. Run from
