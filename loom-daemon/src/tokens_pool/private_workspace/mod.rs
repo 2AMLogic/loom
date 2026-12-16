@@ -33,6 +33,8 @@ pub(crate) mod seat_reclaim;
 #[cfg(test)]
 mod tests;
 pub mod transport;
+#[cfg(test)]
+mod unbound_mirror_tests;
 mod volume_usage;
 mod worker_setup;
 

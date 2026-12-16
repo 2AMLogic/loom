@@ -5571,6 +5571,89 @@ fn a_recreated_session_needs_its_bound_mirrors_back() {
     assert!(created_runs(&env).is_empty());
 }
 
+/// #17459: a seat whose container carries no mirror bind prepares a clone
+/// that already borrows through the normal leased path. The `prepare` exec
+/// hands no `--mirror-objects` down, the worker's own `prepare` entry makes
+/// the clone self-owned while the account lease is held, and the host gets
+/// origin's base back.
+#[test]
+#[serial]
+fn a_seat_without_a_bind_prepares_its_borrowing_clone_self_owned_under_the_lease() {
+    use super::unbound_mirror_tests::Layout;
+    let env = setup();
+    env.seed_container(CONTAINER_ID, true);
+    let (seat, work) = super::unbound_mirror_tests::BorrowingSeat::new_for(
+        &env.config.repository,
+        &env.config.account,
+        Layout::Primary,
+        false,
+    );
+    let base = seat.advance_origin("second");
+    let engine = env.engine.clone();
+    let volume = seat.volume.clone();
+    let relay = seat.relay();
+    let temp = seat.temp().to_path_buf();
+    let lease_dir = env.dir.clone();
+    let lease_held = Rc::new(std::cell::Cell::new(true));
+    let preparations = Rc::new(std::cell::Cell::new(0));
+    let held = lease_held.clone();
+    let count = preparations.clone();
+    let repository = env.config.repository.clone();
+    let _fake = docker::fake::install(Box::new(move |args| {
+        if !args.contains(&"prepare") {
+            return engine.borrow_mut().handle(args);
+        }
+        // What a seat created without the bind is asked, nothing more.
+        assert!(!args.contains(&"--mirror-objects"), "{args:?}");
+        let value = |flag: &str| {
+            args.iter()
+                .position(|arg| *arg == flag)
+                .and_then(|at| args.get(at + 1))
+                .expect("the worker's flag")
+                .to_string()
+        };
+        let worker_args = repository::PrepareArgs {
+            account: value("--account"),
+            repository: value("--repository"),
+            base: value("--base"),
+            container_id: value("--container-id"),
+            branch: None,
+            slug: None,
+            mirror_objects: None,
+        };
+        assert_eq!(worker_args.repository, repository);
+        assert_eq!(worker_args.account, "alice");
+        // The worker runs inside the leased section `run_job` holds.
+        held.set(lease::Lease::acquire(&lease_dir).is_err());
+        let outcome = repository::prepare_with_relay(
+            &volume,
+            &worker_args,
+            &|_, _, _, _| false,
+            &temp,
+            Some(&relay),
+        );
+        count.set(count.get() + 1);
+        Ok(repository::prepare_response(outcome).to_string())
+    }));
+
+    // `run_job`'s own order: the exclusive account lease, then the prepare
+    // exec of a seat with no recorded bind.
+    let lease = lease::Lease::acquire(&env.dir).unwrap();
+    let auth = forge_auth::ExecAuth::resolve(env.workspace.path(), &env.config.repository);
+    let revision =
+        docker::prepare_with(&env.config, &env.config.primary(), CONTAINER_ID, None, &auth, None)
+            .unwrap();
+    lease.finish().unwrap();
+    drop(lease);
+    drop(super::tests::reacquire(&env.dir));
+    assert_eq!(revision, base, "origin's current base came back");
+    assert_eq!(preparations.get(), 1);
+    assert!(lease_held.get(), "the recovery ran while the account lease was held");
+    seat.drop_host_mirror();
+    seat.assert_on_base(&base);
+    seat.assert_self_owned(&work);
+}
+
 // ---------------------------------------------------------------------------
 // #16550: converging several bindings of one account in a single leased batch.
 // ---------------------------------------------------------------------------

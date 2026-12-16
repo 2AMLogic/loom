@@ -1640,16 +1640,25 @@ pub(super) fn prepare_with(
         args.extend(["--mirror-objects", objects]);
     }
     let output = command_env(&args, &child_env, EXEC_TIMEOUT).context("private workspace endpoint failed; use a current session image supporting private-workspace protocol")?;
-    prepare_result(&output, |path| {
+    let (revision, recovered) = prepare_result(&output, |path| {
         log::info!(
             "private session {}: reaped finished-PR worktree {path} in {}",
             config.account,
             target.repository
         );
-    })
+    })?;
+    if recovered {
+        log::info!(
+            "private session {}: clone of {} borrows its origin mirror but the seat carries no \
+             bind for it; preparation restored origin's objects and made it self-owned (#17459)",
+            config.account,
+            target.repository
+        );
+    }
+    Ok(revision)
 }
 
-fn prepare_result(output: &str, mut report_reaped: impl FnMut(&str)) -> Result<String> {
+fn prepare_result(output: &str, mut report_reaped: impl FnMut(&str)) -> Result<(String, bool)> {
     let result: Value = serde_json::from_str(output)
         .context("private workspace endpoint unavailable; update the session image before reuse")?;
     if result["protocol"] != PROTOCOL {
@@ -1668,15 +1677,29 @@ fn prepare_result(output: &str, mut report_reaped: impl FnMut(&str)) -> Result<S
     if let Some(error) = result["error"].as_str() {
         bail!("private workspace preparation refused: {error}");
     }
-    result["revision"]
+    let revision = result["revision"]
         .as_str()
         .map(str::to_owned)
-        .context("private clone did not resolve a base revision")
+        .context("private clone did not resolve a base revision")?;
+    // Optional like the reap list: an older image never reports a recovery.
+    Ok((revision, result["recovered"] == true))
 }
 
 #[cfg(test)]
 mod prepare_tests {
     use super::*;
+
+    #[test]
+    fn a_recovery_is_reported_only_when_the_worker_names_one() {
+        let plain = json!({"protocol": PROTOCOL, "revision": "a".repeat(40)}).to_string();
+        let (revision, recovered) = prepare_result(&plain, |_| {}).unwrap();
+        assert_eq!(revision, "a".repeat(40));
+        assert!(!recovered, "an older image never reports a recovery");
+        let mut reply: Value = serde_json::from_str(&plain).unwrap();
+        reply["recovered"] = json!(true);
+        let (_, recovered) = prepare_result(&reply.to_string(), |_| {}).unwrap();
+        assert!(recovered);
+    }
 
     #[test]
     fn prepare_refusal_reports_paths_before_returning_the_same_error() {

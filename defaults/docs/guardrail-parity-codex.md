@@ -1163,16 +1163,25 @@ them as follows:
   supported. An operator extra mount can never squat the `/mirrors`
   namespace. A borrowed-from clone whose mirror bind cannot be restored
   refuses the recreation rather than dangling (`mirror::ensure_bound`).
-  Opting in is one-way per seat: with `accounts.session.objectMirrors`
-  back off, the seat's next recreation carries no binds and a clone that
-  already borrows is refused fail-closed at preparation
-  (`repository::verify_alternates`) — "workspace must own a real
-  clone and private Git objects; its object alternate is not authorized for
-  this session (a clone that already borrows needs its
+  With `accounts.session.objectMirrors` back off, the seat's next
+  recreation carries no binds, and a clone that already borrows its own
+  canonical mirror is made self-owned at preparation instead of being
+  refused for good (`repository::recover_unbound_borrower`, #17459): origin
+  is read once more through the same verified route, its objects are copied
+  in, the stale tracking refs go as `fetch --prune` would take them, and
+  `fsck --connectivity-only --no-reflogs --cache` from every worktree
+  proves the clone connects before the alternate is removed — all under the
+  account lease, keeping every branch, worktree and edit. Origin cannot
+  supply every object the clone references (a branch squash-merged and
+  deleted since the seat borrowed it) → the clone is left borrowing and
+  preparation refuses with the remedy (recreate the seat with the bind, or
+  remove the clone by hand). Any other alternate — another repository's
+  mirror, a second entry, an arbitrary path — is refused fail-closed at
+  preparation (`repository::verify_alternates`) — "workspace must own a
+  real clone and private Git objects; its object alternate is not
+  authorized for this session (a clone that already borrows needs its
   mirror bind back: restore the mirror, or re-enable
-  accounts.session.objectMirrors)" — and the supported remedies are
-  restoring the mirror / re-enabling the flag, or discarding that seat's
-  clone and re-cloning; no supported path un-borrows a live clone.
+  accounts.session.objectMirrors)".
 - **Migration, in place and retryable.** At preparation, a fresh clone
   borrows from creation and an existing clone migrates in place
   (`repository::borrow_published`): the alternate is verified and written,
