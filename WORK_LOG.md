@@ -19,11 +19,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-15
 
+- **PR #17450**: fix: name a stale target-repo rubric before each ratification key session
+- **PR #17437**: fix(judge): admit #16709 protected-merge second reviews in minimal Judge contract
 - **PR #17443**: fix(stale-blocked): skip the parent **Epic** link on loom:epic-phase children
 - **PR #17440**: fix(resync): stage the .loom/AGENTS.md the run backfills, in either classifier
 - **PR #17423**: build(deps-dev): bump the npm-minor-patch group across 1 directory with 2 updates
 - **PR #17436**: fix(resync): stage the .agents/hooks.json the run writes, in either checkout shape
 - **PR #17434**: fix(resync-waiver): prove .agents/hooks.json as the installer's render; hold the install set to the installer's surfaces
+- **Issue #17448** (closed): Warn or refuse when the ratification lane finds a stale target-repo rubric
 - **Issue #17442** (closed): dep_recheck / notify-cleared-blockers: parent **Epic** #N link on loom:epic-phase children is counted as an open blocker
 - **Issue #17435** (closed): resync-installed/land: neither staging classifier names .loom/AGENTS.md, which the shell resync creates when absent (same class as #17432)
 - **Issue #17432** (closed): resync-installed/land: collect_resync_dirt and is_resync_surface_path omit .agents/hooks.json, so the printed --output recipe drops the registration the run just wrote
