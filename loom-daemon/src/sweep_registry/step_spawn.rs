@@ -1050,6 +1050,9 @@ impl SweepRegistry {
                     self.note_label_flip(item);
                     self.yield_finished_builder_lease(item, sweep_id, "spawn_failed");
                 }
+                StepRole::Doctor => {
+                    self.reap_step_leases(sweep_id, crate::pr_lease_reap::REASON_LAUNCH_REJECTED);
+                }
                 _ => self.reap_step_leases(sweep_id, "spawn_failed"),
             }
         }
@@ -1094,12 +1097,7 @@ impl SweepRegistry {
                 .then_some("token_selection_failed")
         };
         if let Some(reason) = refusal_reason {
-            if request.cycle_grant.is_some() {
-                self.reap_step_leases(&sweep_id, crate::pr_lease_reap::REASON_LAUNCH_REJECTED);
-                self.unwind_step_claim(item, role, &sweep_id, false);
-            } else {
-                self.unwind_step_claim(item, role, &sweep_id, true);
-            }
+            self.unwind_step_claim(item, role, &sweep_id, true);
             if reason == "token_selection_failed" {
                 self.record_role_tick_pool_exhausted(role.role_name());
             }

@@ -784,6 +784,9 @@ fn trusted_no_fix_at_the_granted_head_restores_routing_without_reopening_the_cyc
     assert!(owed[0].1.route && !owed[0].1.close);
     apply(Some(&mut forge), &owed);
     assert!(has(&forge.labels, OPERATOR));
+    ConsumeForge::remove_label(&mut forge, 21, OPERATOR).unwrap();
+    apply(Some(&mut forge), &owed);
+    assert!(!has(&forge.labels, OPERATOR));
     assert!(current_work(&forge).is_empty());
     let read = doctor_grant::read(&forge.thread, &p);
     assert!(read.standing.is_none());
