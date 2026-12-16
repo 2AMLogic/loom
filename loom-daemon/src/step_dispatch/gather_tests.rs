@@ -1500,7 +1500,7 @@ mod held_at_head {
                 let trusted = review_records(comments);
                 let m = PullMarkers::from_trusted(&trusted, "example-org/tool-repo", 5)
                     .with_cycle_grant(&trusted, &policy);
-                due(std::slice::from_ref(&row), &HashMap::from([(5, m)]), &map(HEAD))
+                due(std::slice::from_ref(&row), &HashMap::from([(5, m)]), &map(HEAD), None)
             };
             assert!(close_due(&comments)[0].1.close);
             let parked = Verdict::Pass(PassReason::Blocked);

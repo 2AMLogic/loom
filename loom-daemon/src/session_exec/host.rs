@@ -223,7 +223,12 @@ pub(crate) fn exec_command(args: &HostArgs, id: &str) -> Command {
 }
 
 pub fn run(args: HostArgs) -> Result<i32> {
-    run_with_seat(args, None)
+    let codex = CodexAdmission::new(&args.command);
+    run_with_admission(args, codex)
+}
+
+pub(crate) fn run_with_admission(args: HostArgs, codex: CodexAdmission) -> Result<i32> {
+    run_supervised(args, None, codex)
 }
 
 /// A per-seat launch (Claude #14371, OpenCode #14370): what the supervisor
@@ -455,7 +460,45 @@ pub(super) fn forward_gateway_env(
     }
 }
 
-pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Result<i32> {
+/// A return before the host creates the supervised exec proves that this
+/// invocation could not have launched Codex. Emit one host-side result before
+/// the worker receives a lease or can put agent output on the stream.
+pub(crate) struct CodexAdmission {
+    pending: bool,
+}
+
+impl CodexAdmission {
+    pub(crate) fn new(command: &[String]) -> Self {
+        Self {
+            pending: command.first().is_some_and(|program| program == "codex"),
+        }
+    }
+
+    fn admitted(&mut self) {
+        if self.pending {
+            self.pending = false;
+            eprintln!("{}", super::CODEX_TRANSPORT_ADMITTED);
+        }
+    }
+}
+
+impl Drop for CodexAdmission {
+    fn drop(&mut self) {
+        if self.pending {
+            eprintln!("{}", super::CODEX_TRANSPORT_REFUSED);
+        }
+    }
+}
+
+pub(super) fn run_with_seat(args: HostArgs, seat: Option<&dyn Seat>) -> Result<i32> {
+    run_supervised(args, seat, CodexAdmission { pending: false })
+}
+
+fn run_supervised(
+    mut args: HostArgs,
+    seat: Option<&dyn Seat>,
+    mut codex: CodexAdmission,
+) -> Result<i32> {
     signals();
     let parent = unsafe { libc::getppid() };
     // A unique temporary marker revokes the captured shell's invocation without
@@ -598,8 +641,7 @@ pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Resu
         relay.prepare(&args.container, parent);
     }
     let id = uuid::Uuid::new_v4().to_string();
-    // Seats only (Claude #14371 AC7, OpenCode #14370 AC6): Codex output stays
-    // byte-identical.
+    // Seat timing is only for Claude (#14371 AC7) and OpenCode (#14370 AC6).
     let timing = seat.is_some().then(seat_timing::SeatTiming::dispatch);
     let capture = args.stderr_file.as_ref().map(File::create).transpose()?;
     // Docker's client must survive the caller's process-group TERM so it can
@@ -610,6 +652,7 @@ pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Resu
         .process_group(0)
         .spawn()
         .context("start supervised Docker exec")?;
+    codex.admitted();
     let mut input = child.stdin.take().unwrap();
     unsafe {
         let fd = input.as_raw_fd();

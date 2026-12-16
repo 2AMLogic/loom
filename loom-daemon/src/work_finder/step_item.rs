@@ -1586,7 +1586,11 @@ impl PullInput {
         self.markers.cycle_grant.is_some()
             && self.markers.doctor_cycle_capped
             && crate::champion_hold::doctor_shape_granted(labels)
-            && (!super::is_operator_hold(labels) || self.markers.capped_routed)
+            && (!super::is_operator_hold(labels)
+                || (self.markers.capped_routed
+                    && !crate::operator_decision::render::has_decision_block(
+                        self.body.as_deref().unwrap_or_default(),
+                    )))
             && self
                 .markers
                 .grant_park_allows(self.body.as_deref().unwrap_or_default())

@@ -7,8 +7,8 @@
 //!
 //! Under the PR lease, the dispatcher verifies the current grant, head and
 //! holds, then reserves the grant with a durable receipt before spawning.
-//! A confirmed preflight refusal records cancellation before restoring
-//! routing. An unknown launch stays reserved to preserve single use.
+//! A confirmed refusal is saved locally until the forge records cancellation.
+//! An unknown launch stays reserved to preserve single use.
 //!
 //! # The close pass (the gather)
 //!
@@ -64,7 +64,6 @@ pub const REASON_GONE: &str = "grant_gone";
 pub const REASON_ROUTING: &str = "grant_routing";
 
 const OPERATOR: &str = "loom:operator";
-const CHANGES: &str = "loom:changes-requested";
 const TREATING: &str = "loom:treating";
 
 // ---------------------------------------------------------------------------
@@ -237,6 +236,7 @@ pub(crate) trait ConsumeForge {
     fn remove_label(&mut self, pr: u32, label: &str) -> Result<(), String>;
     fn add_label(&mut self, pr: u32, label: &str) -> Result<(), String>;
     fn patch(&mut self, comment: u64, body: &str) -> Result<(), String>;
+    fn refusal_root(&self) -> Option<&Path>;
 }
 
 pub(crate) struct LivePull {
@@ -372,11 +372,12 @@ fn consume_with(
             format!("PR #{pr}'s live holds do not admit this cycle"),
         ));
     }
-    let pending_routing = pull
-        .markers
-        .grant_cycle
-        .as_ref()
-        .filter(|c| c.routing_due_at(Some(&head)));
+    // A replacement grant inherits outstanding routing at this head even
+    // if another daemon could not publish the previous reservation's refusal.
+    let pending_routing = pull.markers.grant_cycle.filter(|cycle| {
+        cycle.routing_removed
+            && (cycle.handed_back_at(Some(&head)) || head.eq_ignore_ascii_case(&cycle.head))
+    });
     let restore_routing = if let Some(cycle) = pending_routing.filter(|_| !routed) {
         !forge
             .routed_since(pr, cycle.comment)
@@ -399,7 +400,16 @@ fn consume_with(
         restore_routing,
     };
     if routed {
-        if let Err(e) = forge.remove_label(pr, OPERATOR) {
+        let remove = match forge.live_pull(pr) {
+            Some(current)
+                if grant.is_at(Some(&current.head))
+                    && !crate::operator_decision::render::has_decision_block(&current.body) =>
+            {
+                forge.remove_label(pr, OPERATOR)
+            }
+            _ => Err(format!("PR #{pr}'s head or decision changed before removing routing")),
+        };
+        if let Err(e) = remove {
             cancel(forge, pr, grant, &receipt)?;
             return Err(StepRefusal::new(REASON_ROUTING, e));
         }
@@ -407,13 +417,60 @@ fn consume_with(
     Ok(receipt)
 }
 
-/// Publish confirmed cancellation before restoring routing. If either
-/// routing write fails, a later gather can finish it from the receipt.
+/// Persist a confirmed refusal before any forge writes. The per-receipt
+/// record survives a daemon restart and cannot cancel a later pass.
+fn refusal_path(root: Option<&Path>, pr: u32, grant: u64, receipt: u64) -> Option<PathBuf> {
+    Some(
+        root?
+            .join(".loom/state/doctor-grant-refusals")
+            .join(format!("{pr}-{grant}-{receipt}")),
+    )
+}
+
+fn remember_refusal(root: Option<&Path>, pr: u32, grant: u64, receipt: u64) -> Option<PathBuf> {
+    let path = refusal_path(root, pr, grant, receipt)?;
+    if let Err(error) = crate::fs_util::write_atomic(&path, b"", Default::default()) {
+        log::warn!("doctor_grant: could not retain refusal of receipt {receipt}: {error}");
+        return None;
+    }
+    Some(path)
+}
+
+fn forget_refusal(path: Option<PathBuf>) {
+    if let Some(path) = path {
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("doctor_grant: removing refusal record {}: {error}", path.display());
+            }
+        }
+    }
+}
+
+fn with_local_refusal(mut cycle: Consumed, root: Option<&Path>, pr: u32) -> Consumed {
+    cycle.cancel_pending |= cycle.result.is_none()
+        && !cycle.no_fix
+        && refusal_path(root, pr, cycle.grant, cycle.comment).is_some_and(|path| path.is_file());
+    cycle
+}
+
 fn cancel(
     forge: &mut impl ConsumeForge,
     pr: u32,
     grant: &Grant,
     receipt: &Receipt,
+) -> Result<(), StepRefusal> {
+    let journal = remember_refusal(forge.refusal_root(), pr, grant.id, receipt.comment);
+    publish_cancellation(forge, pr, grant, receipt, journal)
+}
+
+/// Publish cancellation before restoring routing. Once the forge has the
+/// proof, any dispatcher can finish the remaining writes.
+fn publish_cancellation(
+    forge: &mut impl ConsumeForge,
+    pr: u32,
+    grant: &Grant,
+    receipt: &Receipt,
+    journal: Option<PathBuf>,
 ) -> Result<(), StepRefusal> {
     let failed = |e| {
         StepRefusal::new(
@@ -430,10 +487,13 @@ fn cancel(
     };
     if let Err(patch_error) = forge.patch(receipt.comment, &body) {
         let proof = doctor_grant::cancellation_proof(grant.id, receipt.comment);
-        return forge.comment(pr, &proof).map(|_| ()).map_err(|post_error| {
+        forge.comment(pr, &proof).map_err(|post_error| {
             failed(format!("{patch_error}; recording the launch refusal also failed: {post_error}"))
-        });
+        })?;
+        forget_refusal(journal);
+        return Ok(());
     }
+    forget_refusal(journal);
     if !receipt.restore_routing {
         return Ok(());
     }
@@ -503,6 +563,10 @@ impl ConsumeForge for GhConsume<'_> {
         self.slug
     }
 
+    fn refusal_root(&self) -> Option<&Path> {
+        Some(self.root)
+    }
+
     fn routed_since(&mut self, pr: u32, receipt: u64) -> Result<bool, String> {
         routed_since(&self.gh, pr, receipt)
     }
@@ -567,6 +631,7 @@ impl Reservation {
 
     pub(crate) fn cancel(&self) -> Result<(), StepRefusal> {
         let root = &self.gh.root;
+        let journal = remember_refusal(Some(root), self.pr, self.grant.id, self.receipt.comment);
         let policy = TrustPolicy::for_root(root);
         if !crate::cli::pr_lease::doctor_dispatch_owns(&self.gh, &policy, self.pr, &self.sweep) {
             return Err(StepRefusal::new(
@@ -579,7 +644,7 @@ impl Reservation {
             root,
             slug: &self.slug,
         };
-        cancel(&mut forge, self.pr, &self.grant, &self.receipt)
+        publish_cancellation(&mut forge, self.pr, &self.grant, &self.receipt, journal)
     }
 }
 
@@ -681,23 +746,36 @@ pub struct Due {
 /// `heads` is each PR's head as the open-PR listing gave it (a PR with no
 /// vouched head is never touched). A streak the thrash pass is recording
 /// this tick ([`PullMarkers::thrash_record_due`]) needs no second record.
-/// Pure.
+/// Reads confirmed refusals retained locally through a forge outage.
 #[must_use]
 pub fn due(
     rows: &[RestIssue],
     markers: &HashMap<u32, PullMarkers>,
     heads: &HashMap<u32, String>,
+    refusal_root: Option<&Path>,
 ) -> Vec<(u32, Due)> {
     rows.iter()
         .filter(|r| r.is_pull_request)
         .filter_map(|r| {
-            let d = current_due(&r.labels, markers.get(&r.number)?, heads.get(&r.number)?)?;
+            let d = current_due(
+                &r.labels,
+                markers.get(&r.number)?,
+                heads.get(&r.number)?,
+                refusal_root,
+                r.number,
+            )?;
             Some((r.number, d))
         })
         .collect()
 }
 
-fn current_due(labels: &[String], markers: &PullMarkers, head: &str) -> Option<Due> {
+fn current_due(
+    labels: &[String],
+    markers: &PullMarkers,
+    head: &str,
+    refusal_root: Option<&Path>,
+    pr: u32,
+) -> Option<Due> {
     if !doctor_grant::full_head(head)
         || !crate::work_finder::is_blocked_hold(labels)
         || has(labels, TREATING)
@@ -705,15 +783,16 @@ fn current_due(labels: &[String], markers: &PullMarkers, head: &str) -> Option<D
     {
         return None;
     }
-    let cycle = markers.grant_cycle.as_ref()?;
+    let cycle = with_local_refusal(markers.grant_cycle.clone()?, refusal_root, pr);
     let close = markers.thrash_record_due.is_none() && cycle.close_due(Some(head));
-    let route = has(labels, CHANGES)
+    let route = !has(labels, "loom:review-requested")
+        && !has(labels, "loom:reviewing")
         && (cycle.routing_due_at(Some(head))
             || (cycle.cancel_pending && head.eq_ignore_ascii_case(&cycle.head)));
     (close || route).then(|| Due {
         close,
         route,
-        cycle: cycle.clone(),
+        cycle,
         head: head.to_owned(),
     })
 }
@@ -747,6 +826,7 @@ pub trait CloseForge {
     fn add_label(&mut self, pr: u32, label: &str) -> Result<(), String>;
     /// Replace a comment's body.
     fn patch(&mut self, comment: u64, body: &str) -> Result<(), String>;
+    fn refusal_root(&self) -> Option<&Path>;
 }
 
 /// Close each due cycle, in `due`'s order: the cap record first, then the
@@ -792,7 +872,11 @@ fn restore_routing(forge: &mut impl CloseForge, pr: u32, cycle: &Consumed) -> Re
     } else {
         restored_body(&cycle.body).ok_or("malformed grant receipt")?
     };
-    forge.patch(cycle.comment, &body)
+    forge.patch(cycle.comment, &body)?;
+    if cycle.cancel_pending {
+        forget_refusal(refusal_path(forge.refusal_root(), pr, cycle.grant, cycle.comment));
+    }
+    Ok(())
 }
 
 fn routed_since_receipt(events: &[Value], receipt: u64) -> Option<bool> {
@@ -841,7 +925,7 @@ impl GhClose {
             crate::hyperparams::review_thrash_heads(root),
         )
         .with_cycle_grant(&records, policy);
-        still_due(planned, current_due(&labels, &markers, head)?)
+        still_due(planned, current_due(&labels, &markers, head, Some(root), pr)?)
     }
 }
 
@@ -867,6 +951,10 @@ impl CloseForge for GhClose {
                 .is_some_and(|current| write(self, &current))
         })
         .unwrap_or(false)
+    }
+
+    fn refusal_root(&self) -> Option<&Path> {
+        Some(&self.gh.root)
     }
 
     fn routed_since(&mut self, pr: u32, receipt: u64) -> Result<bool, String> {
@@ -938,7 +1026,7 @@ pub fn tick(
     for (pr, m) in markers {
         observe(slug, *pr, m, heads.get(pr).map(String::as_str));
     }
-    let owed = due(rows, markers, heads);
+    let owed = due(rows, markers, heads, Some(root));
     if owed.is_empty() {
         return 0;
     }

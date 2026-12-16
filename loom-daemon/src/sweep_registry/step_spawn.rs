@@ -500,18 +500,42 @@ fn grant_preflight(
     exited: bool,
     launch_rejected: bool,
 ) -> Option<Result<(), &'static str>> {
-    if region.lines().any(|line| {
+    use crate::session_exec::{
+        CODEX_STARTED_MARKER, CODEX_TRANSPORT_ADMITTED, CODEX_TRANSPORT_REFUSED,
+    };
+
+    // Older adapters also printed this line before starting session-exec.
+    // Only an explicitly direct start or evidence from Codex itself spends
+    // the grant. A launch without decisive evidence stays reserved.
+    const CODEX_ADAPTER_START: &str = "# LOOM_CLI_START runtime=codex";
+    const CODEX_DIRECT_START: &str = "# LOOM_CLI_START runtime=codex transport=direct";
+    let codex_offset = region
+        .match_indices(CODEX_ADAPTER_START)
+        .find(|(offset, _)| *offset == 0 || region.as_bytes()[*offset - 1] == b'\n')
+        .map(|(offset, _)| offset);
+    let before_codex = codex_offset.map_or(region, |offset| &region[..offset]);
+    let transport = region
+        .lines()
+        .find(|line| matches!(*line, CODEX_TRANSPORT_ADMITTED | CODEX_TRANSPORT_REFUSED));
+    let started = before_codex.lines().any(|line| {
         line.starts_with(crash_signals::CLI_START_MARKER)
             || line == crash_signals::CLAUDE_CLI_START_MARKER
-    }) {
+    }) || region
+        .lines()
+        .any(|line| matches!(line, CODEX_DIRECT_START | CODEX_STARTED_MARKER))
+        || codex_offset.is_some_and(|offset| {
+            crate::roll_pause::resume::parse_codex_session_id(&region[offset..]).is_some()
+        });
+    if started {
         return Some(Ok(()));
     }
     if exited {
-        if crash_signals::is_no_usable_account_death(region) {
+        if crash_signals::is_no_usable_account_death(before_codex) {
             return Some(Err("token_selection_failed"));
         }
         if launch_rejected
-            || region.lines().any(|line| {
+            || transport == Some(CODEX_TRANSPORT_REFUSED)
+            || before_codex.lines().any(|line| {
                 matches!(line.trim(), "# MCP_PREFLIGHT_FAILED" | "# AUTH_PREFLIGHT_FAILED")
             })
         {

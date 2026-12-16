@@ -1375,6 +1375,12 @@ mod cycle_grant {
             Verdict::Step(Step::Doctor),
             "the routing is the cap's own, and the grant supersedes it"
         );
+        let decision = r#"```decision
+{"question":"Operator ruling needed","options":[{"id":"a","label":"A","why":"First."},{"id":"b","label":"B","why":"Second."}]}
+```"#;
+        let routed_for_decision = item(&shape, m.clone(), Some(decision));
+        assert_eq!(routed_for_decision.verdict, Verdict::Pass(PassReason::Operator));
+        assert!(routed_for_decision.cycle_grant.is_none());
         // An operator label with no recommendation on record is an
         // independent hold: the grant does not open it.
         let mut independent = cycle_cap_thread();

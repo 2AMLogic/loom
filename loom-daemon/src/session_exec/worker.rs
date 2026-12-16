@@ -149,6 +149,10 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
     let mut expiry = 0;
     let mut received = Instant::now();
     let start = Instant::now();
+    let launches_codex = args
+        .command
+        .first()
+        .is_some_and(|command| command == "codex");
     let mut lease_valid = false;
     let mut startup_trigger = "";
     // STALL_MS, not LEASE_MS: a docker exec attach under CI load can take
@@ -199,7 +203,12 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
         .filter(|scratch| scratch.create());
     let child = step_command(&args, scratch.as_ref()).spawn();
     let root = match child {
-        Ok(child) => child.id() as i32,
+        Ok(child) => {
+            if launches_codex {
+                eprintln!("{}", super::CODEX_STARTED_MARKER);
+            }
+            child.id() as i32
+        }
         Err(error) => {
             eprintln!("session-exec: worker launch failed: {error}");
             std::io::stderr().write_all(&ack(&args.id))?;

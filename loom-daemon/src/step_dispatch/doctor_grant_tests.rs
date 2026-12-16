@@ -4,6 +4,7 @@ use super::*;
 use crate::champion_hold::DOCTOR_CYCLE_CAP_MARKER;
 use crate::work_finder::step_item::TrustedComments;
 
+const CHANGES: &str = "loom:changes-requested";
 const H1: &str = "1111111111111111111111111111111111111111";
 const H2: &str = "2222222222222222222222222222222222222222";
 
@@ -59,6 +60,8 @@ struct FakeForge {
     writes: Vec<String>,
     fail_read: bool,
     body: String,
+    decision_on_reservation: Option<String>,
+    refusal_root: Option<PathBuf>,
     operator_event: Option<(String, chrono::DateTime<chrono::Utc>)>,
     linked: LinkedIssueLabels,
     /// A comment whose body starts with this is refused.
@@ -118,6 +121,10 @@ impl ConsumeForge for FakeForge {
         })
     }
 
+    fn refusal_root(&self) -> Option<&Path> {
+        self.refusal_root.as_deref()
+    }
+
     fn repo(&self) -> &str {
         "o/r"
     }
@@ -148,6 +155,11 @@ impl ConsumeForge for FakeForge {
             .unwrap_or(50)
             + 1;
         self.thread.push(bot(id, body));
+        if body.starts_with(doctor_grant::CONSUMED_PREFIX) {
+            if let Some(decision) = self.decision_on_reservation.take() {
+                self.body = decision;
+            }
+        }
         self.timeline
             .push(serde_json::json!({"event": "commented", "id": id}));
         Ok(id)
@@ -204,9 +216,19 @@ impl CloseForge for FakeForge {
         let Some(head) = &self.head else {
             return write(self, planned);
         };
-        let fresh = current_due(&self.labels, &markers(self.thread.clone(), head), head)
-            .and_then(|live| still_due(planned, live));
+        let fresh = current_due(
+            &self.labels,
+            &markers(self.thread.clone(), head),
+            head,
+            self.refusal_root.as_deref(),
+            pr,
+        )
+        .and_then(|live| still_due(planned, live));
         fresh.is_some_and(|current| write(self, &current))
+    }
+
+    fn refusal_root(&self) -> Option<&Path> {
+        self.refusal_root.as_deref()
     }
 
     fn routed_since(&mut self, pr: u32, receipt: u64) -> Result<bool, String> {
@@ -247,7 +269,8 @@ fn a_current_grant_is_consumed_once_under_the_lease_with_the_routing_off() {
             .unwrap()
             .restore_routing
     );
-    assert_eq!(forge.writes[3], "remove:21:loom:operator");
+    assert_eq!(forge.writes[3], "read:head:21");
+    assert_eq!(forge.writes[4], "remove:21:loom:operator");
     let posted = &forge.writes[2];
     assert!(
         posted.starts_with("comment:<!-- loom:doctor-cycle-grant consumed head=1111"),
@@ -367,6 +390,14 @@ fn markers(thread: Vec<Value>, head: &str) -> PullMarkers {
         PullMarkers::from_trusted_bounded(&trusted, "o/r", 21, 5).with_cycle_grant(&trusted, &p);
     m.bind_cycle_grant(Some(head));
     m
+}
+
+fn due(
+    rows: &[RestIssue],
+    markers: &HashMap<u32, PullMarkers>,
+    heads: &HashMap<u32, String>,
+) -> Vec<(u32, Due)> {
+    super::due(rows, markers, heads, None)
 }
 
 fn row(pr: u32, labels: &[&str]) -> RestIssue {
@@ -726,9 +757,13 @@ fn a_prelaunch_refusal_restores_the_grant_but_a_started_child_spends_it() {
 
 fn current_work(forge: &FakeForge) -> Vec<(u32, Due)> {
     let head = forge.head.as_deref().unwrap();
-    current_due(&forge.labels, &markers(forge.thread.clone(), head), head)
-        .map(|work| vec![(21, work)])
-        .unwrap_or_default()
+    let labels: Vec<_> = forge.labels.iter().map(String::as_str).collect();
+    super::due(
+        &[row(21, &labels)],
+        &HashMap::from([(21, markers(forge.thread.clone(), head))]),
+        &HashMap::from([(21, head.to_owned())]),
+        forge.refusal_root.as_deref(),
+    )
 }
 
 #[test]
@@ -764,6 +799,67 @@ fn a_failed_cancellation_write_leaves_recoverable_proof_on_the_thread() {
 }
 
 #[test]
+fn a_forge_outage_preserves_a_confirmed_refusal_for_gather() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = policy();
+    let g = grant(3, H1);
+    let mut forge = FakeForge::capped(H1);
+    forge.refusal_root = Some(dir.path().to_owned());
+    forge.fail_patch = true;
+    forge.fail_comment = Some("<!-- loom:doctor-grant-launch-refused");
+    launch_with(&mut forge, 21, &g, &p, "step-doctor-21-1", || {
+        Err::<(), _>(StepRefusal::new("roll_paused", "no child"))
+    })
+    .unwrap_err();
+
+    assert!(!has(&forge.labels, OPERATOR));
+    let cycle = doctor_grant::read(&forge.thread, &p).consumed.unwrap();
+    assert!(!cycle.cancel_pending, "the forge recorded no cancellation");
+    let journal = refusal_path(Some(dir.path()), 21, g.id, cycle.comment).unwrap();
+    assert!(journal.is_file());
+    let owed = current_work(&forge);
+    assert_eq!(owed.len(), 1);
+    assert!(owed[0].1.cycle.cancel_pending);
+    assert!(owed[0].1.route);
+    assert!(!owed[0].1.close);
+
+    forge.fail_patch = false;
+    forge.fail_comment = None;
+    apply(Some(&mut forge), &owed);
+    assert!(has(&forge.labels, OPERATOR));
+    assert!(!journal.exists());
+    assert!(current_work(&forge).is_empty());
+    assert_eq!(doctor_grant::read(&forge.thread, &p).standing.unwrap().id, g.id);
+    assert!(consume_with(&mut forge, 21, &g, &p, "step-doctor-21-2").is_ok());
+}
+
+#[test]
+fn market_escalation_restores_the_inbox_on_a_judge_approved_head() {
+    let mut forge = FakeForge {
+        thread: thread_after_pass(false, false),
+        head: Some(H2.into()),
+        labels: vec!["loom:pr".into(), "loom:blocked".into()],
+        timeline: vec![serde_json::json!({"event": "commented", "id": 3})],
+        ..FakeForge::default()
+    };
+    forge
+        .thread
+        .push(bot(4, &format!("<!-- loom:verdict-sha sha={H2} verdict=approved -->")));
+    for (id, key, verdict) in [(5, "ee", "approve"), (6, "market", "escalate")] {
+        forge.thread.push(bot(
+            id,
+            &format!("<!-- RATIFY-KEY: {key} verdict={verdict} block=o/r#21 sha={H2} reviewer=ratification-{key} date=2026-12-06T00:00:00Z -->"),
+        ));
+    }
+    let owed = current_work(&forge);
+    assert_eq!(owed.len(), 1);
+    assert!(owed[0].1.close && owed[0].1.route);
+    apply(Some(&mut forge), &owed);
+    assert_eq!(forge.labels, ["loom:pr", "loom:blocked", OPERATOR]);
+    assert!(current_work(&forge).is_empty());
+}
+
+#[test]
 fn trusted_no_fix_at_the_granted_head_restores_routing_without_reopening_the_cycle() {
     let p = policy();
     let mut forge = FakeForge::capped(H1);
@@ -778,6 +874,8 @@ fn trusted_no_fix_at_the_granted_head_restores_routing_without_reopening_the_cyc
     forge.thread.push(bot(102, &proof(H2)));
     assert!(current_work(&forge).is_empty());
 
+    forge.thread.retain(|r| r["id"] != g.id);
+    assert!(current_work(&forge).is_empty());
     forge.thread.push(bot(103, &proof(H1)));
     let owed = current_work(&forge);
     assert_eq!(owed.len(), 1);
@@ -794,6 +892,19 @@ fn trusted_no_fix_at_the_granted_head_restores_routing_without_reopening_the_cyc
     assert_eq!(cycle.comment, receipt.comment);
     assert!(cycle.stops_doctor_at(Some(H1)));
     assert!(!cycle.stops_doctor_at(Some(H2)));
+}
+
+#[test]
+fn a_replacement_grant_inherits_routing_from_an_unsettled_reservation() {
+    let p = policy();
+    let mut forge = FakeForge::capped(H1);
+    consume_with(&mut forge, 21, &grant(3, H1), &p, "step-doctor-21-1").unwrap();
+    assert!(!has(&forge.labels, OPERATOR));
+    assert!(current_work(&forge).is_empty());
+
+    forge.thread.push(grant_record(100, H1));
+    let next = consume_with(&mut forge, 21, &grant(100, H1), &p, "step-doctor-21-2").unwrap();
+    assert!(next.restore_routing);
 }
 
 #[test]
@@ -855,6 +966,7 @@ fn a_changed_scope_or_independent_live_hold_is_preserved() {
         "unread",
         "no-recommendation",
         "park",
+        "decision",
         "frozen",
         "linked",
     ] {
@@ -869,6 +981,7 @@ fn a_changed_scope_or_independent_live_hold_is_preserved() {
                 f.thread.remove(2);
             }
             "park" => f.body = "<!-- loom:park by=human reason=\"wait\" -->".into(),
+            "decision" => f.body = DECISION.into(),
             "frozen" => f.labels.push("loom:frozen".into()),
             "linked" => {
                 let ls = [OPERATOR.to_owned()];
@@ -888,4 +1001,27 @@ fn a_changed_scope_or_independent_live_hold_is_preserved() {
         assert!(f.writes.iter().all(|w| w.starts_with("read:")), "{change}");
         assert!(has(&f.labels, OPERATOR));
     }
+}
+
+const DECISION: &str = r#"
+```decision
+{"question":"Which option?","options":[{"id":"a","label":"A","why":"First."},{"id":"b","label":"B","why":"Second."}]}
+```"#;
+
+#[test]
+fn an_operator_decision_added_after_reservation_stops_the_launch() {
+    let p = policy();
+    let g = grant(3, H1);
+    let mut forge = FakeForge::capped(H1);
+    forge.decision_on_reservation = Some(DECISION.into());
+    refusal(
+        REASON_ROUTING,
+        launch_with(&mut forge, 21, &g, &p, "step-doctor-21-1", || -> Result<(), _> {
+            panic!("Doctor cannot launch over the decision")
+        })
+        .unwrap_err(),
+    );
+    assert!(!forge.writes.iter().any(|w| w.starts_with("remove:")));
+    assert!(has(&forge.labels, OPERATOR));
+    assert!(doctor_grant::read(&forge.thread, &p).standing.is_some());
 }

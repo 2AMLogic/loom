@@ -39,7 +39,8 @@
 //! - **Reserved**: the dispatcher, holding the Doctor lease, checks the
 //!   thread and live head, then posts a receipt and removes recovery routing.
 //!   This receipt excludes other launches even if the dispatcher restarts
-//!   during preflight. Confirmed refusal cancels it after restoring routing.
+//!   during preflight. A confirmed refusal is retained locally until the
+//!   forge can record it. Reconciliation restores routing and reopens the grant.
 //! - **Consumed**: once the CLI starts, that same receipt spends the grant,
 //!   whether or not the pass produces a new head.
 //!
@@ -296,15 +297,19 @@ pub fn read(records: &[Value], policy: &crate::comment_trust::TrustPolicy) -> Re
                 );
             }
         } else if let Some((head, routing_removed, id)) = parse_consumed(body) {
-            // A verified handback is durable even if the operator later deletes
-            // the initial grant. An unfinished reservation alone confers no review.
+            // A completed pass is durable even if the operator later deletes
+            // the grant. An unfinished reservation alone confers no review.
             let known = unspent.remove(&id).is_some();
             let result = result_head(body);
             let comment = record["id"].as_u64().unwrap_or_default();
-            let handed_back = result.is_some() && full_head(&head) && id > 0 && comment > id;
+            let completed = !known
+                && full_head(&head)
+                && id > 0
+                && comment > id
+                && (result.is_some() || no_fix_after(records, at, &head));
             // The grant ID preserves issuance order even when its comment is
             // gone or the receipt for an older grant was posted late.
-            if (known || handed_back) && receipt.as_ref().is_none_or(|prior| id > prior.grant) {
+            if (known || completed) && receipt.as_ref().is_none_or(|prior| id > prior.grant) {
                 receipt = Some(Consumed {
                     grant: id,
                     head,
@@ -335,9 +340,7 @@ pub fn read(records: &[Value], policy: &crate::comment_trust::TrustPolicy) -> Re
             .result
             .as_deref()
             .is_none_or(|result| result.eq_ignore_ascii_case(&cycle.head))
-            && after.iter().any(|body| {
-                no_fix_head(body).is_some_and(|head| head.eq_ignore_ascii_case(&cycle.head))
-            });
+            && no_fix_after(records, cycle.at, &cycle.head);
         cycle.blocked_at = super::review_thrash::per_head(&after)
             .into_iter()
             .find(|h| crate::verdict_gate::same_sha(&h.findings.head, reviewed))
@@ -353,6 +356,20 @@ pub fn read(records: &[Value], policy: &crate::comment_trust::TrustPolicy) -> Re
         superseded: unspent.into_values().collect(),
         consumed: receipt,
     }
+}
+
+/// The same-head proof belongs to the latest receipt on that head at the time
+/// of the proof. A later reservation's completion cannot revive an old receipt.
+fn no_fix_after(records: &[Value], receipt_at: usize, head: &str) -> bool {
+    let mut later = records[receipt_at + 1..]
+        .iter()
+        .filter_map(|record| record["body"].as_str())
+        .take_while(|body| {
+            !parse_consumed(body)
+                .is_some_and(|(later, _, _)| crate::verdict_gate::same_sha(&later, head))
+        });
+    later
+        .any(|body| no_fix_head(body).is_some_and(|completed| completed.eq_ignore_ascii_case(head)))
 }
 
 impl Grant {

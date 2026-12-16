@@ -93,6 +93,8 @@ echo "--- a stale-mount refusal announced by session-exec passes through, exit 7
 run_spawn "$HOST" 78 "$MARKER"
 assert_eq "78" "$SPAWN_RC" "the refusal exit code (78) still passes through"
 assert_eq "1" "$(markers)" "the daemon's refusal announcement reaches stderr once, untouched"
+assert_eq "1" "$(grep -cxF '# LOOM_CLI_START runtime=codex transport=session-exec' <<<"$SPAWN_ERR")" \
+    "the adapter identifies its start as a transport attempt"
 assert_eq "RECOVERABLE" "$(category)" \
     "the adapter reports its classifier's category; the daemon relabels it, not the shell"
 assert_eq "0" "$(grep -c 'SESSION_MOUNT_STALE' "$SPAWN_CODEX" || true)" \
@@ -119,7 +121,7 @@ DOCKER
 }
 real_host() {
     REAL_ERR="$(PATH="$WORK/bin:$PATH" "$REAL_DAEMON" session-exec host \
-        --container loom-codex-session-acct --workdir "$WORK/ws" -- true 2>&1 >/dev/null)"
+        --container loom-codex-session-acct --workdir "$WORK/ws" -- codex 2>&1 >/dev/null)"
     REAL_RC=$?
 }
 
@@ -137,6 +139,8 @@ case $'\n'"$REAL_ERR"$'\n' in
 esac
 assert_eq "announced" "$actual" "session-exec host announces SESSION_MOUNT_STALE"
 assert_eq "78" "$REAL_RC" "…and refuses with 78"
+assert_eq "1" "$(grep -cxF '# LOOM_SESSION_CODEX_TRANSPORT refused' <<<"$REAL_ERR")" \
+    "the host reports a confirmed launch refusal"
 assert_eq "inspect" "$(tr '\n' ' ' <"$WORK/docker-calls" | sed 's/ $//')" \
     "the refusal costs one docker inspect and no exec"
 case "$REAL_ERR" in

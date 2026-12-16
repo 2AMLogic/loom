@@ -7,6 +7,7 @@ mod host;
 #[cfg(test)]
 pub(crate) use host::exec_command;
 pub use host::run as run_host;
+pub(crate) use host::{run_with_admission, CodexAdmission};
 pub(crate) mod journal_relay;
 mod opencode;
 mod owner;
@@ -19,6 +20,12 @@ mod worker_env;
 
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The host reports transport admission before delivering the worker's lease
+/// heartbeat. The worker separately reports that it spawned Codex.
+pub(crate) const CODEX_TRANSPORT_ADMITTED: &str = "# LOOM_SESSION_CODEX_TRANSPORT admitted";
+pub(crate) const CODEX_TRANSPORT_REFUSED: &str = "# LOOM_SESSION_CODEX_TRANSPORT refused";
+pub(crate) const CODEX_STARTED_MARKER: &str = "# LOOM_SESSION_CODEX_STARTED";
 
 pub const PROTOCOL: &str = "loom-session-exec-v1";
 pub const LEASE_MS: u64 = 2000;

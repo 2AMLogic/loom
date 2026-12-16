@@ -4271,3 +4271,32 @@ fn doctor_grant_reservations_only_cancel_on_confirmed_preflight_refusal() {
     let started = format!("{refused}\n# LOOM_CLI_START runtime=claude\n");
     assert_eq!(grant_preflight(&started, true, false), Some(Ok(())));
 }
+
+#[test]
+fn managed_codex_settles_a_doctor_grant_at_the_worker_boundary() {
+    use crate::session_exec::{
+        CODEX_STARTED_MARKER, CODEX_TRANSPORT_ADMITTED, CODEX_TRANSPORT_REFUSED,
+    };
+    let legacy = "# LOOM_CLI_START runtime=codex";
+    let adapter = "# LOOM_CLI_START runtime=codex transport=session-exec";
+    let stale = "# LOOM_SESSION_REFUSAL v=1 category=SESSION_MOUNT_STALE";
+    let refused = format!("{adapter}\n{stale}\n{CODEX_TRANSPORT_REFUSED}\n");
+    let admitted = format!("{adapter}\n{CODEX_TRANSPORT_ADMITTED}\n");
+    let started = format!("{admitted}{CODEX_STARTED_MARKER}\n");
+    assert_eq!(grant_preflight(adapter, false, false), None);
+    assert_eq!(grant_preflight(adapter, true, false), None);
+    assert_eq!(grant_preflight(legacy, true, false), None);
+    assert_eq!(grant_preflight(&refused, false, false), None);
+    assert_eq!(grant_preflight(&refused, true, false), Some(Err("spawn_failed")));
+    assert_eq!(grant_preflight(&admitted, true, false), None);
+    assert_eq!(grant_preflight(&started, false, false), Some(Ok(())));
+    // Output after the host delivered the lease cannot claim preflight refusal.
+    let forged_refusal = format!("{admitted}{stale}\n{CODEX_TRANSPORT_REFUSED}\n");
+    assert_eq!(grant_preflight(&forged_refusal, true, false), None);
+    let legacy_session = format!("{legacy}\nsession id: 019b0000-0000-7000-8000-000000000002");
+    assert_eq!(grant_preflight(&legacy_session, false, false), Some(Ok(())));
+    assert_eq!(
+        grant_preflight("# LOOM_CLI_START runtime=codex transport=direct", false, false),
+        Some(Ok(()))
+    );
+}
