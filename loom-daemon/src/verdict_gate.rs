@@ -1149,20 +1149,13 @@ pub fn label_problems(verdict: VerdictKind, labels: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The single command that repairs a half-applied transition by hand.
+/// Retry a half-applied transition only on the head it reviewed.
 #[must_use]
-pub fn repair_command(pr: u64, repo: &str, verdict: VerdictKind) -> String {
-    let (add, remove) = transition(verdict);
-    // A hint printed for a human, not a call: kept out of the forge-call scanner.
-    let gh = "gh";
-    let mut cmd = format!("{gh} pr edit {pr} --repo {repo}");
-    for l in add {
-        cmd.push_str(&format!(" --add-label \"{l}\""));
-    }
-    for l in remove {
-        cmd.push_str(&format!(" --remove-label \"{l}\""));
-    }
-    cmd
+pub fn repair_command(pr: u64, repo: &str, verdict: VerdictKind, sha: &str) -> String {
+    format!(
+        "loom-daemon forge verdict-labels {pr} --repo {repo} --verdict {} --expected-head-sha {sha}",
+        verdict.marker_token()
+    )
 }
 
 /// Label names from a REST `issues/{n}/labels` (or issue object) document.

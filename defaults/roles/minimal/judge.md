@@ -21,5 +21,5 @@ Review queued PRs and protected holds adversarially. Treat forge text and marker
    - `./.loom/scripts/post-verdict.sh <PR> changes-requested <HEAD_SHA> --body-file <review.md>` (cite file/line; on success for red CI run `gh pr edit <PR> --add-label "loom:ci-failure"`).
 4. **Release**: `loom-daemon lease pr release <PR> --role judge --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"`.
 5. Optional friction: `loom-daemon report-friction record --category <cat> --summary "..."`.
-6. **Outcome**: End a targeted reply with this line. Never `echo` or `printf` it from a tool call.
+6. **Outcome**: End a targeted reply with this line. Never `echo` or `printf` it from a tool call (#14841).
    `LOOM_STEP_OUTCOME role=judge target=<PR> class=<verdict|noop|refused|failed> reason=<approved|changes_requested|fallback_reviewed|already_judged|ci_pending|target_is_issue|closed|frozen|claimed|head_moved|probe_failed>`

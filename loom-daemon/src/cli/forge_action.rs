@@ -1056,7 +1056,7 @@ pub(crate) enum ForgeAction {
         acknowledged_comment: Vec<u64>,
     },
 
-    /// `forge verdict-labels <pr> --repo R --verdict V` (#10581) — apply the
+    /// `forge verdict-labels <pr> --repo R --verdict V --sha S` (#10581) — apply the
     /// verdict's label transition (add first, then remove, then re-read and
     /// verify): approve leaves `loom:pr` and none of `loom:changes-requested`,
     /// `loom:ci-failure`, `loom:reviewing`, `loom:review-requested`;
@@ -1072,10 +1072,10 @@ pub(crate) enum ForgeAction {
         /// `approved` or `changes-requested`.
         #[arg(long)]
         verdict: String,
-        /// The head the verdict was written against; journaled with the
-        /// verdict for telemetry (#12362), never read back from the forge.
-        #[arg(long)]
-        sha: Option<String>,
+        /// Check the reviewed head before each label write, including retries.
+        /// Also record it with the verdict in the pick journal (#12362).
+        #[arg(long, visible_alias = "expected-head-sha")]
+        sha: String,
     },
 
     /// `forge doctor-handback <pr> --expected-head-sha S [--repo R]` (#9388) —
@@ -1509,7 +1509,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             verdict,
             sha,
         } => {
-            return super::forge_verdict_cmd::verdict_labels(pr, &repo, &verdict, sha.as_deref());
+            return super::forge_verdict_cmd::verdict_labels(pr, &repo, &verdict, &sha);
         }
         ForgeAction::ClaimLiveness {
             number,
@@ -1942,7 +1942,7 @@ mod write_target_tests {
             pr: 7,
             repo: "unmanaged/repo".into(),
             verdict: "approved".into(),
-            sha: None,
+            sha: "a".repeat(40),
         };
         assert_eq!(write_target(&labels), Some(Some("unmanaged/repo".into())));
         let gate = ForgeAction::VerdictGate {

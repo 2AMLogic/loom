@@ -84,7 +84,7 @@ if [[ "${1:-}" == "api" ]]; then
   [[ "$method" == GET && -n "$path" ]] && echo "$path" >> "$D/rest.log"
   # the #10485 final head compare reads exactly pulls/<N> (not /reviews, /comments)
   # (#16709: `forge verdict-proof` reads the same object without --jq, as JSON.)
-  if [[ "$method" == GET && "$path" =~ ^repos/owner/repo/pulls/[0-9]+$ ]]; then
+  if [[ "$method" == GET && "${path%%\?*}" =~ ^repos/owner/repo/pulls/[0-9]+$ ]]; then
     if [[ -n "$jqf" ]]; then cat "$D/cur-sha"; else printf '{"head":{"sha":"%s"},"labels":%s}\n' "$(cat "$D/cur-sha")" "$(jq -R '{name: .}' < "$D/labels.txt" | jq -sc .)"; fi; exit 0; fi
   # #13927: a wedged formal-reviews read — the reconciliation gate's fetch
   # never writes and never exits on its own.
@@ -223,6 +223,10 @@ cat > "$STUB_DIR/daemon" <<WRAP
 [[ "\${1:-} \${2:-}" == "forge wait-checks" ]] && { echo "LOOM-CHECKS-GREEN \$(cat "$STUB_DIR/cur-sha")"; exit 0; }
 # #13055: approvals are gated on a live Judge lease; the caller holds it here.
 [[ "\${1:-} \${2:-} \${3:-}" == "lease pr check" ]] && { echo "PR_LEASE_STATE=held-self"; exit 0; }
+# Push while the writer is reconciling comments, after its pre-post head check.
+if [[ "\${1:-} \${2:-}" == "forge verdict-reconcile" && "\${3:-}" != "--help" && -f "$STUB_DIR/push-on-reconcile" ]]; then
+  mv "$STUB_DIR/push-on-reconcile" "$STUB_DIR/cur-sha"
+fi
 # #15992: a scripted answer for the cross-host reconcile ("<exit code> <answer line>"), for the
 # one outcome the stub gh's lag models only with a real 20 s wait: the comment never listed.
 # reconcile-answer.N answers the Nth call of the current case, reconcile-answer the rest;
@@ -312,7 +316,7 @@ touch "$STUB_DIR/labels-write-fail"
 pv 10605 approved "$HEAD" --body "Approved: covered by the new tests."
 check "exit 8" 8 "$RC"
 check "the comment was posted" 10605 "$POSTED"
-contains "repair command" "$OUT" "Repair: gh pr edit 10605 --repo owner/repo --add-label \"loom:pr\""
+contains "repair command" "$OUT" "Repair: loom-daemon forge verdict-labels 10605 --repo owner/repo --verdict approved --expected-head-sha $HEAD"
 
 echo "== a failed label add leaves the queue/claim labels in place =="
 state "[]" loom:review-requested loom:reviewing
@@ -427,7 +431,7 @@ touch "$STUB_DIR/labels-write-fail"
 LOOM_DAEMON_BIN="$STUB_DIR/old-daemon" pv 10722 changes-requested "$HEAD" --body "Please fix the failing unit test."
 check "exit 8" 8 "$RC"
 check "the comment was posted" 10722 "$POSTED"
-contains "repair command" "$OUT" "Repair: gh pr edit 10722 --repo owner/repo --add-label loom:changes-requested --remove-label loom:pr"
+contains "repair command" "$OUT" "= $HEAD ] && gh pr edit 10722 --repo owner/repo --add-label loom:changes-requested --remove-label loom:pr"
 
 echo "== cross-host race: a rival changes-requested lands after our gate read (#10581) =="
 state "[]" loom:review-requested loom:reviewing
@@ -931,6 +935,29 @@ for profile in judge.md minimal/judge.md; do
   gh pr edit 16709 "${edit_args[@]}"
   check "$profile: only the claim label was removed" "loom:pr loom:blocked " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
 done
+
+# Both callers pass the pre-post check. The first writes its rejection at HEAD;
+# the duplicate reuses its existing approval. Neither may relabel MOVED.
+state "$WAITING" loom:pr loom:blocked loom:reviewing
+printf %s "$MOVED" > "$STUB_DIR/push-on-reconcile"
+LOOM_RUNTIME=codex LOOM_SWEEP_ID="$JUDGE_B" pv 16709 changes-requested "$HEAD" --body "Found a defect on the reviewed head."
+check "push during rejection reconciliation: label transition refused" 8 "$RC"
+check "the protected verdict and hold survive" "loom:pr loom:blocked loom:reviewing " "$LABELS"
+check "the posted rejection names only the reviewed head" "$HEAD" "$(jq -r '.[-1].body | capture("verdict-sha sha=(?<sha>[0-9a-f]+) verdict=changes-requested").sha' "$STUB_DIR/comments.json")"
+
+state "$WAITING" loom:review-requested loom:reviewing
+printf %s "$MOVED" > "$STUB_DIR/push-on-reconcile"
+LOOM_RUNTIME=claude LOOM_SWEEP_ID="$JUDGE_C" pv 16709 approved "$HEAD" --body "Duplicate review of the previous head."
+check "push during duplicate reconciliation: label transition refused" 8 "$RC"
+check "the new head stays queued" "loom:review-requested loom:reviewing " "$LABELS"
+check "the duplicate posted no comment" "" "$POSTED"
+
+# A delayed manual repair cannot bypass the guard by omitting the reviewed SHA.
+"$LOOM_DAEMON_BIN" forge verdict-labels 16709 --repo owner/repo --verdict approved > "$STUB_DIR/repair.out" 2>&1
+check "unqualified repair refused" 2 "$?"
+"$LOOM_DAEMON_BIN" forge verdict-labels 16709 --repo owner/repo --verdict approved --expected-head-sha "$HEAD" > "$STUB_DIR/repair.out" 2>&1
+check "repair at the old head refused" 1 "$?"
+check "repair preserves the new head's queue" "loom:review-requested loom:reviewing " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
 
 for scenario in no-rival attended-approval concurrent-approval; do
   fixture="$WAITING"; approval_id=5

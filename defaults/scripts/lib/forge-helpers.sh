@@ -1641,6 +1641,25 @@ _forge_review_read_run() {
   bounded_run "$_LOOM_FORGE_REVIEW_READ_TIMEOUT" "$@"
 }
 
+# Print the full head if it matches this review. The first read can resolve a
+# reviewer's abbreviated SHA. Subsequent calls pass the full SHA it returned.
+forge_reviewed_head() {
+  local repo="$1" pr="$2" expected="$3" live rc=0
+  live="$(_forge_review_read_run gh api "repos/$repo/pulls/$pr" --jq '.head.sha' 2>/dev/null)" || rc=$?
+  if [[ "$rc" -eq 124 ]]; then
+    echo "forge: the final head read (gh api repos/$repo/pulls/$pr --jq .head.sha) timed out after ${LOOM_FORGE_REVIEW_READ_TIMEOUT:-60}s (LOOM_FORGE_REVIEW_READ_TIMEOUT, #14169)." >&2
+  fi
+  if [[ "$rc" -ne 0 || ! "$live" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "forge: could not read the live PR head for PR #$pr." >&2
+    return 1
+  fi
+  if [[ "$live" != "$expected"* ]]; then
+    echo "forge: PR head moved to $live after review of $expected." >&2
+    return 1
+  fi
+  echo "$live"
+}
+
 # jq filter shared by both forges' review reads. Emits one compact JSON record
 # per review. Gitea spells two states differently (REQUEST_CHANGES / COMMENT);
 # they are normalized to GitHub's vocabulary so callers reconcile against one

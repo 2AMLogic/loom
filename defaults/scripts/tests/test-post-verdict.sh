@@ -269,6 +269,7 @@ if [[ "${1:-} ${2:-}" == "forge verdict-lock" ]]; then
 fi
 if [[ "${1:-} ${2:-}" == "forge verdict-reconcile" ]]; then
   printf '%s\n' "$*" >> "$D/daemon-calls.log"
+  if [[ -n "${PUSH_DURING_RECONCILE:-}" ]]; then echo "$PUSH_DURING_RECONCILE" > "$D/cur-sha"; fi
   # reconcile-answer.N answers the Nth call (an interleaving); else reconcile-answer
   N="$(grep -c '^forge verdict-reconcile' "$D/daemon-calls.log")"
   F="$D/reconcile-answer"; [[ -f "$F.$N" ]] && F="$F.$N"
@@ -800,6 +801,13 @@ assert_eq "0" "$(grep -c -- '--sha' <<<"$(grep 'forge verdict-labels 308' "$STUB
 assert_eq "1" "$(grep -c 'forge verdict-labels 308 --repo owner/repo --verdict approved' "$STUB_DIR/daemon-calls.log")" "pre-#12362 daemon: label transition still runs"
 rm -f "$STUB_DIR/no-sha-daemon"
 
+# An older label command only journals --sha. The shell must protect that
+# call even when the new commit shares the reviewer's abbreviated prefix.
+reset_state
+PUSH_DURING_RECONCILE=abc1234111111111111111111111111111111111 run_pv 308 changes-requested abc1234 --body "Reviewed the previous head."
+assert_eq "8" "$EXIT_CODE" "push during reconciliation refuses the older label command"
+assert_not_contains "$(cat "$STUB_DIR/daemon-calls.log")" "forge verdict-labels 308" "older daemon never receives the stale write"
+
 # Lock timeout: exit 9 (fail closed), the gate never runs, nothing is posted.
 reset_state
 touch "$STUB_DIR/lock-fail"
@@ -857,8 +865,8 @@ reset_state
 touch "$STUB_DIR/labels-fail"
 run_pv 306 approved abc1234 --body "ok"
 assert_eq "8" "$EXIT_CODE" "label transition failure -> exit 8"
-assert_contains "$OUTPUT" "Repair: gh pr edit 306" "repair command is printed"
-assert_contains "$OUTPUT" "forge verdict-labels 306 --repo owner/repo --verdict approved" "re-run command is printed"
+assert_not_contains "$OUTPUT" "Repair: gh pr edit 306" "the older daemon's unguarded repair is omitted"
+assert_contains "$OUTPUT" ' ] && loom-daemon forge verdict-labels 306 --repo owner/repo --verdict approved --sha abc1234' "the retry checks the head before the older daemon runs"
 assert_eq "306" "$(cat "$STUB_DIR/last-pr.txt" 2>/dev/null || true)" "the comment itself was posted"
 
 # --- T16: cross-host reconcile wiring (#10581) ------------------------------
@@ -1049,7 +1057,7 @@ touch "$STUB_DIR/old-daemon" "$STUB_DIR/pr-edit-fail"
 run_pv 332 changes-requested abc1234 --body "please fix"
 assert_eq "8" "$EXIT_CODE" "legacy path label failure -> exit 8"
 assert_eq "332" "$(cat "$STUB_DIR/last-pr.txt" 2>/dev/null || true)" "the comment itself was posted"
-assert_contains "$OUTPUT" "Repair: gh pr edit 332 --repo owner/repo --add-label loom:changes-requested" "repair command is printed"
+assert_contains "$OUTPUT" " ] && gh pr edit 332 --repo owner/repo --add-label loom:changes-requested" "repair command is printed"
 
 # --- #15185: the legacy path's label edit is verified by a read-back ---------
 
@@ -1073,7 +1081,7 @@ run_pv 335 approved abc1234 --body "ok"
 assert_eq "8" "$EXIT_CODE" "half-applied legacy transition -> exit 8"
 assert_eq "335" "$(cat "$STUB_DIR/last-pr.txt" 2>/dev/null || true)" "the comment itself was posted"
 assert_contains "$OUTPUT" "loom:review-requested is still present" "the contradicting label is named"
-assert_contains "$OUTPUT" "Repair: gh pr edit 335 --repo owner/repo --add-label loom:pr --remove-label loom:review-requested" "repair command is printed"
+assert_contains "$OUTPUT" " ] && gh pr edit 335 --repo owner/repo --add-label loom:pr --remove-label loom:review-requested" "repair command is printed"
 
 # An unreadable label set is an unverified transition, never a pass.
 reset_state
