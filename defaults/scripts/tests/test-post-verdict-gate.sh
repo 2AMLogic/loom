@@ -535,7 +535,9 @@ for declaration in 'Closes #50' ''; do
   contains "repair names the changed requirements" "$(cat "$STUB_DIR/repair.out")" "linked requirements changed"
   check "the pending review stays queued" "loom:review-requested loom:reviewing " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
 done
-echo '{"body":"Contributes to Owner/Repo#50"}' > "$STUB_DIR/issue-10605.json"
+# The stub PR lives in owner/repo; spell it with different case (GitHub names are case-insensitive).
+stub_repo_cased="$(printf '%s' "owner/repo" | tr '[:lower:]' '[:upper:]')"
+jq -n --arg body "Contributes to ${stub_repo_cased}#50" '{body: $body}' > "$STUB_DIR/issue-10605.json"
 "$LOOM_DAEMON_BIN" "${approval_repair[@]:1}" > "$STUB_DIR/repair.out" 2>&1
 check "an equivalent partial declaration still repairs" 0 "$?"
 check "the equivalent declaration allows a standing approval" "loom:pr " "$(tr '\n' ' ' < "$STUB_DIR/labels.txt")"
