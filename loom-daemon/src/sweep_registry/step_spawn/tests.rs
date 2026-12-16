@@ -2377,6 +2377,11 @@ fn claude_command_sources_and_fallback_on_production_step_spawn() {
         ("override", Some("claude")),
         ("private-seat", Some("claude")),
         ("host-only-on-seat", None),
+        ("seat-unmounted-sibling", None),
+        ("seat-read-only-bind", Some("claude")),
+        ("seat-relative-link", Some("claude")),
+        ("seat-unmounted-project", None),
+        ("seat-inspect-failed", None),
         ("inline", Some("claude")),
         ("resume", Some("claude")),
         ("oversize", None),
@@ -2391,7 +2396,8 @@ fn claude_command_sources_and_fallback_on_production_step_spawn() {
         ("excluded-fallback", None),
         ("metered-claude", None),
     ] {
-        let ws = tempdir().unwrap();
+        let checkouts = tempdir().unwrap();
+        let ws = tempfile::tempdir_in(checkouts.path()).unwrap();
         let home = tempdir().unwrap();
         let _home = EnvGuard::set("HOME", home.path());
         let override_home = if case == "ephemeral-workspace-config" {
@@ -2486,15 +2492,87 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
                 write(outside.clone(), "host role");
                 std::os::unix::fs::symlink(outside, project).unwrap();
             }
-            "private-seat" => write(seat_root.join("fake/home").join(user), "seat role"),
+            "private-seat" | "seat-inspect-failed" => {
+                write(seat_root.join("fake/home").join(user), "seat role");
+            }
+            "seat-unmounted-project" => write(project, "project role"),
             "dangling" => {
                 std::fs::create_dir_all(project.parent().unwrap()).unwrap();
                 std::os::unix::fs::symlink("missing.md", project).unwrap();
             }
             _ => {}
         }
-        if matches!(case, "private-seat" | "host-only-on-seat") {
+        let is_seat =
+            matches!(case, "private-seat" | "host-only-on-seat") || case.starts_with("seat-");
+        let docker = home.path().join("docker");
+        let _docker = EnvGuard::set(crate::docker_bin::DOCKER_BIN_ENV, &docker);
+        let registry = home.path().join("workspaces.json");
+        let _workspaces = EnvGuard::set(crate::workspace_registry::REGISTRY_PATH_ENV, &registry);
+        if is_seat {
+            use crate::tokens_pool::claude_seat::CONTAINER_CLAUDE_HOME;
+            use serde_json::json;
+            use std::os::unix::fs::symlink;
+
             write(seat_root.join("fake/.session-managed.json"), "{}");
+            let seat_home = seat_root.join("fake/home");
+            let commands = seat_home.join("commands");
+            std::fs::create_dir_all(&commands).unwrap();
+            let mut mounts = vec![
+                json!({"Type":"bind", "Source":seat_home, "Destination":CONTAINER_CLAUDE_HOME, "RW":true}),
+            ];
+            if case != "seat-unmounted-project" {
+                mounts.push(
+                    json!({"Type":"bind", "Source":ws.path(), "Destination":ws.path(), "RW":true}),
+                );
+            }
+            let mut workspaces = vec![json!({"root":ws.path().canonicalize().unwrap()})];
+            let library = checkouts.path().join("role-library");
+            match case {
+                "seat-unmounted-sibling" => {
+                    write(library.join("builder.md"), "sibling role");
+                    let library = library.canonicalize().unwrap();
+                    workspaces.push(json!({"root":library}));
+                    symlink(library, commands.join("loom")).unwrap();
+                }
+                "seat-read-only-bind" => {
+                    write(library.join("builder.md"), "read-only role");
+                    let child = "/opt/loom-role-library";
+                    mounts.push(
+                        json!({"Type":"bind", "Source":library, "Destination":child, "RW":false}),
+                    );
+                    symlink(child, commands.join("loom")).unwrap();
+                }
+                "seat-relative-link" => {
+                    let dir = ws.path().join("role-library");
+                    write(dir.join("builder.md"), "workspace role");
+                    let child = Path::new("../../../..").join(dir.strip_prefix("/").unwrap());
+                    symlink(child, commands.join("loom")).unwrap();
+                }
+                _ => {}
+            }
+            write(registry, &json!({"workspaces":workspaces}).to_string());
+            // Older admission saw the checkout-parent label and reconstructed
+            // its binds. The reported table reflects the container at creation.
+            if case == "seat-inspect-failed" {
+                write(docker.clone(), "#!/bin/sh\nexit 1\n");
+            } else {
+                write(docker.with_extension("mounts"), &json!(mounts).to_string());
+                write(
+                    docker.with_extension("state"),
+                    &format!("id\ttrue\tfalse\tnow\timage\t{}\n", checkouts.path().display(),),
+                );
+                write(
+                    docker.clone(),
+                    r#"#!/bin/sh
+case "$*" in
+  'inspect '*'.Mounts'*' loom-claude-session-fake') cat "$0.mounts" ;;
+  'inspect '*'.Config.Labels'*' loom-claude-session-fake') cat "$0.state" ;;
+  *) exit 1 ;;
+esac
+"#,
+                );
+            }
+            std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let profile = if matches!(case, "inline" | "oversize" | "ephemeral-inline-link-outside") {
             "minimal"
@@ -2535,11 +2613,7 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
             .bounded();
         if let Some(runtime) = expected {
             result.unwrap_or_else(|e| panic!("{case}: {e}"));
-            let account = if case == "private-seat" {
-                "fake"
-            } else {
-                "none"
-            };
+            let account = if is_seat { "fake" } else { "none" };
             assert_eq!(
                 assert_child_wrote(&record, runtime),
                 format!("{runtime} {account}\n"),
@@ -2558,7 +2632,7 @@ printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocati
             );
             cancel_all(&mut reg.lock().unwrap());
         } else {
-            let refusal = result.unwrap_err().downcast::<StepRefusal>().unwrap();
+            let refusal = result.expect_err(case).downcast::<StepRefusal>().unwrap();
             assert_eq!(refusal.reason, UNRESOLVED, "{case}: {refusal}");
             assert_eq!(span.attributes["loom.dispatch.reason"], UNRESOLVED);
             assert!(!record.exists());

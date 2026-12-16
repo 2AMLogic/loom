@@ -4,6 +4,7 @@ use super::{with_model_fallback, StepSpawnRequest, SweepRegistry, SweepRegistryC
 use crate::runtime_admission::{ResolvedRuntime, RuntimeRejection};
 use crate::runtime_preference::ContainmentPreparer;
 use crate::sweep_registry::resume_handle::RollResumeLaunch;
+use crate::tokens_pool::session_lifecycle::ProcessContainerRunner;
 use crate::tokens_pool::{claude_seat, private_workspace::containment::Preparer};
 use std::path::{Path, PathBuf};
 
@@ -53,13 +54,7 @@ impl ContainmentPreparer for StepPreparer<'_> {
         let root = &self.config.workspace_root;
         let role = self.request.role;
         self.command.resume = SweepRegistry::step_session_resume(root, self.request);
-        // A command in the parity-mounted workspace is visible on every route.
-        // A symlink leaving that mount depends on the selected child's home.
-        let project = self.config.role_command_path(role);
-        // Walk every hop against that mount: a host-only alias on the way to
-        // a file inside the workspace is absent in a contained child.
-        let workspace_mount = [(root.clone(), root.clone())];
-        if self.command.resume.is_some() || readable_in_mounts(&project, &workspace_mount) {
+        if self.command.resume.is_some() {
             return Ok(());
         }
         let model = self.seats.model_for_runtime("claude", drawn);
@@ -72,8 +67,8 @@ impl ContainmentPreparer for StepPreparer<'_> {
             reason: why.into(),
             exhausted_summary_line: None,
         };
-        // A seat mounts its private home at CLAUDE_CONFIG_DIR. When command
-        // resolution depends on that home, bind the launch to the same draw.
+        // A seat's view is fixed when its container is created. Pin the draw
+        // so admission checks the same seat that the adapter will enter.
         let inside = std::env::var_os("LOOM_SPAWN_CONTAINERIZED").is_some_and(|v| !v.is_empty());
         let seat_root = claude_seat::seat_root().filter(|dir| !inside && has_seats(dir));
         if seat_root.is_some() {
@@ -81,41 +76,46 @@ impl ContainmentPreparer for StepPreparer<'_> {
                 crate::worker_spawn::step_claude_account(root, admitted, model.as_deref())
                     .map_err(|e| reject(&e.message))?;
         }
-        let seat_home = seat_root
+        let seat = seat_root
             .as_deref()
             .zip(self.command.account.as_deref())
             .filter(|(dir, name)| claude_seat::is_seat(dir, name))
-            .map(|(dir, name)| claude_seat::home_dir(dir, name));
+            .map(|(_, name)| name);
         let ephemeral = !inside
-            && seat_home.is_none()
+            && seat.is_none()
             && crate::observability::agent_relay::containerized(
                 &std::process::Command::new(&admitted.adapter),
                 root,
             );
-        // The host file backing `path` as the selected child sees it.
-        let seat_mounts = seat_home
-            .as_deref()
-            .map(|seat| seat_mounts(seat, root, self.command.account.as_deref()));
+        let mounts = match seat {
+            Some(name) => Some(
+                ProcessContainerRunner::running_bind_mounts(&claude_seat::container_name(name))
+                    .unwrap_or_default(),
+            ),
+            None if ephemeral => Some(vec![(root.clone(), root.clone())]),
+            None => None,
+        };
+        // A failed seat inspection leaves an empty view of the child's files.
         let backing = |path: &Path| -> Option<PathBuf> {
-            if let (Some(seat), Some(mounts)) = (&seat_home, &seat_mounts) {
-                resolve_in_seat(path, seat, mounts)
-            } else if ephemeral {
-                resolve_in_mounts(path, &workspace_mount)
-            } else {
-                path.is_file().then(|| path.to_path_buf())
+            match &mounts {
+                Some(mounts) => resolve_in_mounts(path, mounts),
+                None => path.is_file().then(|| path.to_path_buf()),
             }
         };
-        let visible = |path: &Path| backing(path).is_some_and(|host| readable(&host));
-        let home = seat_home.clone().or_else(|| {
-            std::env::var_os("CLAUDE_CONFIG_DIR")
+        let visible =
+            |path: &Path| backing(path).is_some_and(|host| std::fs::File::open(host).is_ok());
+        let home = seat
+            .map(|_| PathBuf::from(claude_seat::CONTAINER_CLAUDE_HOME))
+            .or_else(|| {
+                std::env::var_os("CLAUDE_CONFIG_DIR")
                 .filter(|v| !v.is_empty())
                 .map(|v| root.join(v))
                 .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))
                 // An outside host directory can link into a mount and still
                 // be absent at the path Claude looks up in the container.
                 .filter(|home| !ephemeral || home.starts_with(root))
-        });
-        if visible(&project)
+            });
+        if visible(&self.config.role_command_path(role))
             || home.is_some_and(|home| {
                 visible(
                     &home
@@ -133,7 +133,7 @@ impl ContainmentPreparer for StepPreparer<'_> {
                 ),
                 model.as_deref(),
                 &admitted.adapter,
-                &backing,
+                backing,
             )
         {
             return Ok(());
@@ -151,56 +151,6 @@ fn has_seats(root: &Path) -> bool {
         .any(|entry| crate::tokens_pool::session_lifecycle::is_session_managed(&entry.path()))
 }
 
-fn readable(path: &Path) -> bool {
-    path.is_file() && std::fs::File::open(path).is_ok()
-}
-
-/// The seat child's mount layout: its private home at the container path and
-/// every workspace root the seat container was created with, each at its own
-/// host path. The container's `loom.workspace` label (a checkout parent or one
-/// repository) fixes those roots, so ask it rather than the dispatch repo.
-fn seat_mounts(seat_home: &Path, root: &Path, account: Option<&str>) -> Vec<(PathBuf, PathBuf)> {
-    use crate::tokens_pool::session_lifecycle::{ContainerRunner, ProcessContainerRunner};
-    let mut mounts =
-        vec![(seat_home.to_path_buf(), PathBuf::from(claude_seat::CONTAINER_CLAUDE_HOME))];
-    let label = account
-        .and_then(|name| {
-            ProcessContainerRunner
-                .inspect(&claude_seat::container_name(name))
-                .ok()
-                .flatten()
-        })
-        .and_then(|state| state.workspace);
-    let roots = label
-        .and_then(|ws| crate::tokens_pool::session_mount_gate::create_roots(&ws).ok())
-        .unwrap_or_else(|| vec![root.to_path_buf()]);
-    mounts.extend(
-        roots
-            .into_iter()
-            .chain([root.to_path_buf()])
-            .map(|r| (r.clone(), r)),
-    );
-    mounts
-}
-
-/// The host file `path` resolves to inside the seat's mounts, where `path` is
-/// spelled either under the host seat home or as the child sees it.
-fn resolve_in_seat(
-    path: &Path,
-    seat_home: &Path,
-    mounts: &[(PathBuf, PathBuf)],
-) -> Option<PathBuf> {
-    let child = path.strip_prefix(seat_home).map_or_else(
-        |_| path.to_path_buf(),
-        |rest| Path::new(claude_seat::CONTAINER_CLAUDE_HOME).join(rest),
-    );
-    resolve_in_mounts(&child, mounts)
-}
-
-fn readable_in_mounts(path: &Path, mounts: &[(PathBuf, PathBuf)]) -> bool {
-    resolve_in_mounts(path, mounts).is_some_and(|host| readable(&host))
-}
-
 /// Follow `path` (a child-side path) one component at a time, translating each
 /// step through `mounts` (host source, child destination) so absolute and
 /// relative links resolve against the child's filesystem, not the host's.
@@ -211,10 +161,21 @@ fn resolve_in_mounts(path: &Path, mounts: &[(PathBuf, PathBuf)]) -> Option<PathB
             .iter()
             .filter(|(_, dest)| child.starts_with(dest))
             .max_by_key(|(_, dest)| dest.components().count())
-            .map(|(src, dest)| src.join(child.strip_prefix(dest).unwrap_or(Path::new(""))))
+            .and_then(|(src, dest)| {
+                let rest = child.strip_prefix(dest).ok()?;
+                Some(if rest.as_os_str().is_empty() {
+                    src.clone()
+                } else {
+                    src.join(rest)
+                })
+            })
     };
     let mut current = path.to_path_buf();
     for _ in 0..40 {
+        let spelling = current.as_os_str().as_encoded_bytes();
+        if spelling.ends_with(b"/") || spelling.ends_with(b"/.") {
+            return None; // The final target must be a directory.
+        }
         let mut walked = PathBuf::new();
         let mut relinked = false;
         let comps: Vec<_> = current.components().collect();
@@ -238,24 +199,31 @@ fn resolve_in_mounts(path: &Path, mounts: &[(PathBuf, PathBuf)]) -> Option<PathB
                 }
                 return None;
             };
-            // A mount point is bound at its destination whatever it links to.
-            if mounts.iter().any(|(_, dest)| *dest == walked) {
-                continue;
-            }
-            if let Ok(target) = std::fs::read_link(&host) {
-                let rest: PathBuf = comps[i + 1..].iter().collect();
-                let base = if target.is_absolute() {
+            // A mount point is bound at its destination whatever its host
+            // source links to. Other links are interpreted in the child.
+            let target = if mounts.iter().any(|(_, dest)| *dest == walked) {
+                None
+            } else {
+                std::fs::read_link(&host).ok()
+            };
+            if let Some(target) = target {
+                let rest = &comps[i + 1..];
+                current = if target.is_absolute() {
                     target
                 } else {
                     walked.parent().unwrap_or(Path::new("/")).join(target)
                 };
-                current = base.join(rest);
+                current.extend(rest);
                 relinked = true;
                 break;
             }
+            // A subsequent component, including `..`, requires a directory.
+            if i + 1 < comps.len() && !host.is_dir() {
+                return None;
+            }
         }
         if !relinked {
-            return to_host(&current).filter(|h| h.is_file());
+            return to_host(&walked).filter(|h| h.is_file());
         }
     }
     None
@@ -299,8 +267,7 @@ fn adapter_inlines(
         stamp,
         Some(&timeout),
         stamp,
-        |path| backing(path).is_some(),
-        |path| std::fs::read_to_string(backing(path)?).ok(),
+        backing,
     );
     let limit = std::env::var("LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES")
         .ok()
@@ -372,8 +339,8 @@ mod tests {
         symlink(ws.join("cmds/builder.md"), alias.join("builder.md")).unwrap();
         symlink(alias.join("builder.md"), ws.join("builder.md")).unwrap();
         let mounts = [(ws.clone(), ws.clone())];
-        assert!(!readable_in_mounts(&ws.join("builder.md"), &mounts));
-        assert!(readable_in_mounts(&ws.join("cmds/builder.md"), &mounts));
+        assert!(resolve_in_mounts(&ws.join("builder.md"), &mounts).is_none());
+        assert!(resolve_in_mounts(&ws.join("cmds/builder.md"), &mounts).is_some());
     }
 
     #[test]
@@ -385,7 +352,35 @@ mod tests {
         std::fs::write(real.join("builder.md"), "x").unwrap();
         symlink(&real, &ws).unwrap();
         let mounts = [(ws.clone(), ws.clone())];
-        assert!(readable_in_mounts(&ws.join("builder.md"), &mounts));
+        assert!(resolve_in_mounts(&ws.join("builder.md"), &mounts).is_some());
+    }
+
+    #[test]
+    fn a_bind_can_supply_the_command_file_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("builder.md");
+        std::fs::write(&source, "role").unwrap();
+        let dest = Path::new("/opt/roles/builder.md");
+        let mounts = [(source.clone(), dest.to_path_buf())];
+        assert_eq!(resolve_in_mounts(dest, &mounts), Some(source));
+    }
+
+    #[test]
+    fn a_parent_component_requires_a_traversable_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let dest = Path::new("/opt/roles");
+        std::fs::create_dir(ws.join("dir")).unwrap();
+        std::fs::write(ws.join("builder.md"), "role").unwrap();
+        symlink("builder.md/", ws.join("directory-link.md")).unwrap();
+        let mounts = [(ws.to_path_buf(), dest.to_path_buf())];
+        assert_eq!(
+            resolve_in_mounts(&dest.join("dir/../builder.md"), &mounts),
+            Some(ws.join("builder.md")),
+        );
+        assert!(resolve_in_mounts(&dest.join("missing/../builder.md"), &mounts).is_none());
+        assert!(resolve_in_mounts(&dest.join("builder.md/../builder.md"), &mounts).is_none());
+        assert!(resolve_in_mounts(&dest.join("directory-link.md"), &mounts).is_none());
     }
 
     #[test]
@@ -394,7 +389,7 @@ mod tests {
         let ws = tmp.path();
         std::fs::create_dir_all(ws.join(".loom/roles/minimal")).unwrap();
         std::fs::create_dir_all(ws.join(".loom/roles")).unwrap();
-        std::fs::write(ws.join(".loom/roles/minimal/builder.md"), "preferred").unwrap();
+        std::fs::write(ws.join(".loom/roles/minimal/builder.md"), [0xff]).unwrap();
         std::fs::write(ws.join(".loom/roles/builder.md"), "fallback").unwrap();
         let mounts = [(ws.to_path_buf(), ws.to_path_buf())];
         // The preferred body exists but cannot be read: the adapter selects
@@ -406,8 +401,7 @@ mod tests {
             None,
             None,
             None,
-            |p| resolve_in_mounts(p, &mounts).is_some(),
-            |p| (!p.ends_with("minimal/builder.md")).then(|| "x".to_string()),
+            |p| resolve_in_mounts(p, &mounts),
         );
         assert_eq!(out, "/loom:builder 1");
     }
