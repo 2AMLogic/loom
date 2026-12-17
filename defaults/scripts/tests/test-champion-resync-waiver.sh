@@ -2,14 +2,14 @@
 # test-champion-resync-waiver.sh - Regression tests for the Champion resync
 # waiver (#13096): a `chore(loom): resync installed Loom to vX` PR passes the
 # merge-risk kept-set hold only when every changed kept-set file has the same
-# blob SHA as its defaults/ counterpart at tag vX. Current merge writes hold
-# because they only enforce a head SHA.
+# blob SHA as its defaults/ counterpart at tag vX. Newly mapped Repo Skills
+# reference guides require a base pin and hold on head-only merge writes.
 #
 # The rules live once, in loom-daemon (fleet_sync/workspace_resync/waiver.rs,
 # unit-tested there; #13487). champion-pr-merge.md is prose an LLM executes, so
 # this extracts the real resync_waiver_eval wrapper from it and runs it against
-# a stubbed `loom-daemon forge resync-waiver`: only an exit-0 ELIGIBLE answer
-# with pinned revisions, a tag and a record produces a content proof. #15867: on a
+# a stubbed `loom-daemon forge resync-waiver`. Only an explicit release waiver
+# authorizes a head-pinned merge. Content-only evidence holds. #15867: on a
 # hold, the proof's stderr reason (`not a resync PR`) reaches the hold text.
 #
 # Usage:
@@ -63,13 +63,12 @@ chmod +x "$STUB"
 # Exercise the pass allocation from the live PR-facts block as well.
 awk '/^PASS_DIR=\$\(mktemp -d /{on=1} on{print} /^echo "CHAMPION_PASS=/{exit}' "$CHAMPION_MD" > "$WORK/start-pass.sh"
 new_pass() {
-    # Sourcing in a one-PR loop mirrors the block's error/continue path.
-    local PR_NUMBER=7 P CHAMPION_PASS PASS_DIR EVALUATED_HEAD
-    P=$(jq -n --arg head "$PROOF_HEAD" '{head:{sha:$head}}')
-    for once in 1; do
-        source "$WORK/start-pass.sh" >/dev/null
-        printf '%s\n' "$CHAMPION_PASS"
-    done
+    local facts
+    facts=$(jq -n --arg head "$PROOF_HEAD" '{head:{sha:$head}}') || return 1
+    # Supply the same loop and inputs as the installed block.
+    P="$facts" CHAMPION_KEY="$CHAMPION_KEY" bash -c '
+        for PR_NUMBER in "${@:2}"; do source "$1"; done
+    ' _ "$WORK/start-pass.sh" 7 | sed -n 's/^CHAMPION_PASS=\([^ ]*\) .*/\1/p'
 }
 new_fx() { FX="$(mktemp -d "$WORK/fx.XXXXXX")"; }
 # run_eval [bin]: prints "<RESULT>|<TAG>|<RECORD>|<REASON>"
@@ -86,11 +85,12 @@ run_eval() {
 result_of() { printf '%s' "${1%%|*}"; }
 reason_of() { printf '%s' "${1##*|}"; }
 
-echo "--- an ELIGIBLE answer ---"
+echo "--- a content-only answer ---"
 new_fx
 PROOF_HEAD=1111111111111111111111111111111111111111
 PROOF_BASE=2222222222222222222222222222222222222222
-printf 'RESYNC_WAIVER=ELIGIBLE\nRESYNC_WAIVER_TAG=v0.19.1209\nRESYNC_WAIVER_RECORD=.loom/scripts/spawn-claude.sh: aaa111\nRESYNC_WAIVER_RECORD=.loom/scripts/guard-foo.sh: bbb222\n' >"$FX/stdout"
+echo 3 >"$FX/rc"
+printf 'RESYNC_WAIVER=CONTENT_VERIFIED\nRESYNC_WAIVER_TAG=v0.19.1209\nRESYNC_WAIVER_RECORD=.loom/scripts/spawn-claude.sh: aaa111\nRESYNC_WAIVER_RECORD=.loom/scripts/guard-foo.sh: bbb222\n' >"$FX/stdout"
 printf 'RESYNC_WAIVER_HEAD=%s\nRESYNC_WAIVER_BASE=%s\n' "$PROOF_HEAD" "$PROOF_BASE" >>"$FX/stdout"
 out="$(run_eval)"
 assert_eq "NOT ELIGIBLE" "$(result_of "$out")" "a read-only proof cannot authorize a head-only merge"
@@ -101,7 +101,7 @@ assert_contains "$(reason_of "$out")" "cannot enforce the proven base" "a succes
 
 echo "--- everything else fails closed ---"
 sed -i.bak '/^RESYNC_WAIVER_BASE=/d' "$FX/stdout"
-assert_eq "NOT ELIGIBLE" "$(result_of "$(run_eval)")" "an older eligible answer without a base pin holds"
+assert_eq "NOT ELIGIBLE" "$(result_of "$(run_eval)")" "a content proof without the required base holds"
 new_fx; printf 'RESYNC_WAIVER=NOT_ELIGIBLE\n' >"$FX/stdout"; echo 1 >"$FX/rc"
 assert_eq "NOT ELIGIBLE" "$(result_of "$(run_eval)")" "a NOT_ELIGIBLE answer holds"
 new_fx; printf 'RESYNC_WAIVER=ELIGIBLE\nRESYNC_WAIVER_TAG=v1.2.3\nRESYNC_WAIVER_RECORD=a: b\n' >"$FX/stdout"; echo 1 >"$FX/rc"
@@ -156,12 +156,13 @@ consume() {
     PATH="$WORK:$PATH" bash "$WORK/step3.sh" "${2:-7}" "${1:-}" 2>&1
 }
 new_fx
-printf 'RESYNC_WAIVER=ELIGIBLE\nRESYNC_WAIVER_TAG=v1.2.3\nRESYNC_WAIVER_RECORD=a: b\nRESYNC_WAIVER_HEAD=%s\nRESYNC_WAIVER_BASE=%s\n' "$PROOF_HEAD" "$PROOF_BASE" >"$FX/stdout"
+echo 3 >"$FX/rc"
+printf 'RESYNC_WAIVER=CONTENT_VERIFIED\nRESYNC_WAIVER_TAG=v1.2.3\nRESYNC_WAIVER_RECORD=a: b\nRESYNC_WAIVER_HEAD=%s\nRESYNC_WAIVER_BASE=%s\n' "$PROOF_HEAD" "$PROOF_BASE" >"$FX/stdout"
 waived=$(new_pass)
 ordinary=$(new_pass)
 EVAL_PASS="$waived" run_eval >/dev/null
 pass_dir="$TMPDIR/loom-champion-$CHAMPION_KEY-pr-7.$waived"
-assert_eq "waived $PROOF_HEAD $PROOF_BASE" "$(cat "$pass_dir/decision")" "the waiver decision binds both revisions"
+assert_eq "base-required $PROOF_HEAD $PROOF_BASE" "$(cat "$pass_dir/decision")" "the waiver decision binds both revisions"
 record_ordinary() {
     PR_NUMBER=7 CHAMPION_PASS="$1" bash -c 'source "$1"; champion_record_merge_decision ordinary "$2"' _ "$SRC" "$PROOF_HEAD"
 }
@@ -173,6 +174,32 @@ assert_eq "" "$(cat "$TEST_WRITES")" "waiver reaches neither head-only merge ope
 out=$(consume "$ordinary")
 assert_contains "$out" "rc=0" "an independent ordinary evaluation can merge"
 assert_eq "$(printf 'forge merge-queue step 7 --approved-sha %s\nmerge 7 --auto --expected-head %s' "$PROOF_HEAD" "$PROOF_HEAD")" "$(cat "$TEST_WRITES")" "both ordinary writes use the evaluated head"
+
+# The standing release waiver and its evidence survive into the fresh shell.
+new_fx
+printf 'RESYNC_WAIVER=ELIGIBLE\nRESYNC_WAIVER_TAG=v1.2.3\nRESYNC_WAIVER_RECORD=a: b\nRESYNC_WAIVER_HEAD=%s\nRESYNC_WAIVER_BASE=%s\n' "$PROOF_HEAD" "$PROOF_BASE" >"$FX/stdout"
+assert_eq "NOT ELIGIBLE" "$(result_of "$(run_eval)")" "an old producer with ambiguous ELIGIBLE and both revisions holds"
+sed -i.bak '1a\
+RESYNC_WAIVER_PIN=head
+' "$FX/stdout"
+release_pass=$(new_pass)
+assert_eq "ELIGIBLE" "$(result_of "$(EVAL_PASS=$release_pass run_eval)")" "a standing head waiver clears the kept-set entry"
+out=$(consume "$release_pass")
+assert_contains "$out" "rc=0" "Step 3 accepts the recorded release waiver"
+assert_contains "$(cat "$TEST_WRITES")" "merge 7 --auto --expected-head $PROOF_HEAD" "the release merge is pinned to the evaluated head"
+
+# Read the actual Step 2 decision in another shell before posting its comment.
+awk '/^PASS_HEAD=\$\(cat "\$PASS_DIR\/head"/{on=1} /^PR_DATA=/{on=0} on{print}' "$CHAMPION_MD" > "$WORK/comment-decision.sh"
+comment_bullet() {
+    PASS_DIR="$TMPDIR/loom-champion-$CHAMPION_KEY-pr-7.$1" bash -c '
+        source "$1" && printf "%s\n" "$RESYNC_BULLET"
+    ' _ "$WORK/comment-decision.sh"
+}
+bullet=$(comment_bullet "$release_pass")
+assert_contains "$bullet" 'champion:resync-waiver tag=v1.2.3' "Step 2 reads the release tag from this pass"
+assert_contains "$bullet" '  - a: b' "Step 2 reads the verified blob record in a fresh shell"
+assert_eq "" "$(comment_bullet "$ordinary")" "an ordinary decision makes no waiver claim"
+if comment_bullet "$waived" >/dev/null; then fail "content-only proof reached the merge comment"; else pass "Step 2 holds on a content-only proof"; fi
 
 assert_blocked() {
     local result
@@ -186,8 +213,8 @@ new_fx; echo 1 > "$FX/rc"
 refused=$(new_pass)
 EVAL_PASS="$refused" run_eval >/dev/null
 assert_blocked "$refused"
-assert_eq "waived $PROOF_HEAD $PROOF_BASE" "$(cat "$pass_dir/decision")" "another pass's refusal leaves the first proof intact"
-printf 'waived %s\n' "$PROOF_HEAD" > "$pass_dir/decision"
+assert_eq "base-required $PROOF_HEAD $PROOF_BASE" "$(cat "$pass_dir/decision")" "another pass's refusal leaves the first proof intact"
+printf 'base-required %s\n' "$PROOF_HEAD" > "$pass_dir/decision"
 assert_blocked "$waived"
 rm "$pass_dir/decision"
 RESYNC_WAIVER_RESULT=ELIGIBLE assert_blocked "$waived"

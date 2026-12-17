@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -395,8 +395,8 @@ fn tree_mode(
 
 impl Landing for Gh<'_> {
     fn supports_base_pin(&self) -> bool {
-        // The GitHub merge endpoint accepts only a head SHA. Do not grant
-        // loom:pr during a rollout, even if the installed script accepts both flags.
+        // An installed helper accepting two flags cannot add a base
+        // precondition to GitHub's head-only PR merge endpoint.
         false
     }
 
@@ -486,8 +486,49 @@ impl Landing for Gh<'_> {
         .map(|_| ())
     }
 
-    fn merge(&self, _number: u32, _head: &str, _base: &str) -> Result<(), String> {
-        Err(crate::merge_pr::merge_exec::BASE_PIN_UNSUPPORTED.to_string())
+    fn merge(&self, number: u32, head: &str, required_base: Option<&str>) -> Result<(), String> {
+        if required_base.is_some() {
+            return Err(crate::merge_pr::merge_exec::BASE_PIN_UNSUPPORTED.to_string());
+        }
+        let script = self.root.join(".loom/scripts/merge-pr.sh");
+        if !script.is_file() {
+            return Err("the repo has no .loom/scripts/merge-pr.sh".to_string());
+        }
+        let out = Command::new(script)
+            .args([&number.to_string(), "--expected-head", head])
+            .current_dir(self.root)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(err.lines().last().unwrap_or("non-zero exit").to_string());
+        }
+        confirm_landing(number, head, &out.stdout, || {
+            self.json("resync_waiver.landed_head", &format!("repos/{}/pulls/{number}", self.nwo))
+        })
+    }
+}
+
+/// The installed helper also exits zero on a terminal retry. Only its confirmed
+/// merge path (both native and shell, including older installations) prints
+/// this success line. Verify the landed head before issuing the waiver receipt.
+fn confirm_landing(
+    number: u32,
+    head: &str,
+    output: &[u8],
+    read_pr: impl FnOnce() -> Result<Value, String>,
+) -> Result<(), String> {
+    let success = format!("PR #{number} merged successfully");
+    let output = crate::script_helpers::log_filter::strip_ansi(&String::from_utf8_lossy(output));
+    if !output.lines().any(|line| line == success) {
+        return Err("merge-pr.sh did not confirm a new merge".into());
+    }
+    let pr = read_pr()?;
+    if pr["merged"] == true && pr["head"]["sha"].as_str() == Some(head) {
+        Ok(())
+    } else {
+        Err(format!("could not verify the merged PR at head {head}"))
     }
 }
 
@@ -515,8 +556,10 @@ pub fn waive(root: &Path, nwo: &str, number: u32) -> Waived {
 /// `loom-daemon forge resync-waiver <PR> [--repo OWNER/REPO]`: the proof for
 /// Champion's `resync_waiver_eval` (#13487). Exit 0 prints
 /// `RESYNC_WAIVER=ELIGIBLE`, the tag, the proven head and base SHAs, and one
-/// `RESYNC_WAIVER_RECORD=<path>: <sha>` line per kept-set file; any other
-/// outcome exits 1 with `RESYNC_WAIVER=NOT_ELIGIBLE` and the reason on
+/// `RESYNC_WAIVER_RECORD=<path>: <sha>` line per kept-set file. A
+/// newly mapped Repo Skills reference is content-only (exit 3,
+/// `RESYNC_WAIVER=CONTENT_VERIFIED`, with the same evidence). A failed proof
+/// exits 1 with `RESYNC_WAIVER=NOT_ELIGIBLE` and the reason on
 /// stderr. Callers treat any non-zero exit as `NOT ELIGIBLE`. With `strict`
 /// (#13668) it runs the daemon's landing proof instead, read-only: no label,
 /// comment or merge is written. A removal the strict proof admits
@@ -560,12 +603,18 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
             tag,
             head,
             base,
+            requires_base_pin,
             record,
             gate_paths_included,
             retired_removed,
             ..
         } => {
-            println!("RESYNC_WAIVER=ELIGIBLE");
+            if requires_base_pin {
+                println!("RESYNC_WAIVER=CONTENT_VERIFIED");
+            } else {
+                println!("RESYNC_WAIVER=ELIGIBLE");
+                println!("RESYNC_WAIVER_PIN=head");
+            }
             println!("RESYNC_WAIVER_TAG={tag}");
             println!("RESYNC_WAIVER_HEAD={head}");
             println!("RESYNC_WAIVER_BASE={base}");
@@ -576,7 +625,12 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
             for path in retired_removed {
                 println!("RESYNC_WAIVER_REMOVED={path}");
             }
-            0
+            if requires_base_pin {
+                eprintln!("{}", crate::merge_pr::merge_exec::BASE_PIN_UNSUPPORTED);
+                3
+            } else {
+                0
+            }
         }
         waiver::Verdict::NotEligible(why) => {
             println!("RESYNC_WAIVER=NOT_ELIGIBLE");
@@ -590,6 +644,18 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
 mod tests {
     use super::tree_mode;
     use serde_json::json;
+
+    #[test]
+    fn waiver_receipt_requires_a_new_merge_confirmed_at_the_evaluated_head() {
+        let merged = || Ok(json!({"merged":true,"head":{"sha":"evaluated"}}));
+        let ok = b"\x1b[0;32mPR #7 merged successfully\x1b[0m\n";
+        assert!(super::confirm_landing(7, "evaluated", ok, merged).is_ok());
+        assert!(
+            super::confirm_landing(7, "evaluated", b"PR #7 is already merged\n", merged).is_err()
+        );
+        assert!(super::confirm_landing(7, "different", ok, merged).is_err());
+        assert!(super::confirm_landing(7, "evaluated", ok, || Err("unreadable".into())).is_err());
+    }
 
     #[test]
     fn release_tree_distinguishes_a_missing_path_from_any_present_entry() {

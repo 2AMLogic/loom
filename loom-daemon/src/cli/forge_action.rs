@@ -749,7 +749,9 @@ pub(crate) enum ForgeAction {
     /// (#13096): is PR `<pr>` a `chore(loom): resync installed Loom to vX` whose changed
     /// kept-set files are byte-identical to the tag? Exit 0 prints `RESYNC_WAIVER=ELIGIBLE`,
     /// `RESYNC_WAIVER_TAG=`, the proven `RESYNC_WAIVER_HEAD=` and `RESYNC_WAIVER_BASE=`,
-    /// and `RESYNC_WAIVER_RECORD=` lines. An ineligible PR exits 1.
+    /// and `RESYNC_WAIVER_RECORD=` lines. New Repo Skills reference proofs print
+    /// `RESYNC_WAIVER=CONTENT_VERIFIED` with the same evidence and exit 3.
+    /// An ineligible PR exits 1.
     /// The daemon's own resync landing runs the same function.
     #[command(name = "resync-waiver")]
     ResyncWaiver {

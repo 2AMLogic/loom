@@ -1409,10 +1409,11 @@ four-axis judgment below.
 A `chore(loom): resync installed Loom to vX` PR copies files Loom already reviewed and merged, so
 its kept-set files (`merge-pr.sh`, `verdict-staleness-guard.sh`, ...) carry no new gate logic.
 `resync_waiver_eval` checks the content proof against the PR head and base.
-A waiver-backed merge also needs a forge operation that compares both revisions at
-the write. The current direct and queue operations accept only the head. Retain
-the protected kept-set hold even when the read-only proof succeeds. Independent
-admission through the protected-merge safeguards still permits an ordinary merge.
+The standing release waivers (#13487, #13435) authorize the existing installed
+surfaces at the evaluated head. The newly mapped Repo Skills references also
+depend on consumer pins and ownership at the base. Their content proof retains
+the protected hold on a forge that can enforce only the head at merge time.
+Independent protected-merge admission can still authorize a later pass.
 `KEPT_SET_PATTERNS` stays hardcoded (no config key).
 
 The content proof requires all of the following in this pass:
@@ -1497,8 +1498,8 @@ A differing byte, a local-only file, a missing or unparsable tag, or any failed 
 # resync_waiver_eval: sets the merge verdict RESYNC_WAIVER_RESULT, RESYNC_WAIVER_TAG,
 # RESYNC_WAIVER_HEAD, RESYNC_WAIVER_BASE, RESYNC_WAIVER_RECORD and RESYNC_WAIVER_REASON.
 # Reads PR_NUMBER. The rules are NOT here: they live once, in loom-daemon
-# (`fleet_sync/workspace_resync/waiver.rs`), shared with the daemon's strict proof (#13487). Exit 0 plus RESYNC_WAIVER=ELIGIBLE proves content only; a missing or
-# older binary, any other exit, or any other output is NOT ELIGIBLE (fail closed).
+# (`fleet_sync/workspace_resync/waiver.rs`), shared with the daemon's strict proof (#13487). Exit 0 with a head-pin authorization grants the standing waiver.
+# Exit 3 reports verified content that still requires a base-pinned write.
 # #15867: on a refusal the proof prints WHY on stderr (`not a resync PR`, a file outside the
 # install set, an unreadable tag); the first line of it is kept in RESYNC_WAIVER_REASON for the
 # hold bullet. Before, stderr went to /dev/null and every held PR read "exit 1", so an operator
@@ -1514,7 +1515,9 @@ champion_record_merge_decision() {
   head=$(cat "$dir/head") && [[ "$head" =~ $oid && "$head" == "${2:-}" ]] || return 1
   case "$1" in
     ordinary) [[ $# == 2 ]] || return 1; record="ordinary $head" ;;
-    waived) [[ $# == 3 && "$3" =~ $oid ]] || return 1; record="waived $head $3" ;;
+    head-waiver) [[ $# == 4 && "$3" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && -n "$4" ]] || return 1
+      printf -v record 'head-waiver %s %s\n%s' "$head" "$3" "$4" ;;
+    base-required) [[ $# == 3 && "$3" =~ $oid ]] || return 1; record="base-required $head $3" ;;
     *) return 1 ;;
   esac
   (set -C; printf '%s\n' "$record" > "$dir/decision")
@@ -1527,35 +1530,44 @@ resync_waiver_eval() {
   errf=$(mktemp)
   out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>"$errf") || rc=$?
   why=$(grep -m1 . "$errf" 2>/dev/null | head -c 300); rm -f "$errf"
-  if [ "$rc" -ne 0 ]; then RESYNC_WAIVER_REASON="waiver proof did not hold (exit $rc)${why:+: $why}"; return 0; fi
-  printf '%s\n' "$out" | grep -qx 'RESYNC_WAIVER=ELIGIBLE' || { RESYNC_WAIVER_REASON="no ELIGIBLE answer${why:+: $why}"; return 0; }
+  local decision
+  case "$rc:$out" in
+    "0:RESYNC_WAIVER=ELIGIBLE"$'\n'"RESYNC_WAIVER_PIN=head"$'\n'*) decision=head-waiver ;;
+    "3:RESYNC_WAIVER=CONTENT_VERIFIED"$'\n'*) decision=base-required ;;
+    *) RESYNC_WAIVER_REASON="waiver proof did not hold (exit $rc)${why:+: $why}"; return 0 ;;
+  esac
   RESYNC_WAIVER_TAG=$(printf '%s\n' "$out" | sed -n 's/^RESYNC_WAIVER_TAG=//p' | head -n1)
   while IFS= read -r line; do RESYNC_WAIVER_RECORD="${RESYNC_WAIVER_RECORD}${line}"$'\n'; done \
     < <(printf '%s\n' "$out" | sed -n 's/^RESYNC_WAIVER_RECORD=//p')
   if [ -z "$RESYNC_WAIVER_TAG" ] || [ -z "$RESYNC_WAIVER_RECORD" ]; then
     RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_TAG=""; RESYNC_WAIVER_RECORD=""
-    RESYNC_WAIVER_REASON="ELIGIBLE answer without a tag or record"; return 0
+    RESYNC_WAIVER_REASON="proof without a tag or record"; return 0
   fi
   RESYNC_WAIVER_HEAD=$(sed -n 's/^RESYNC_WAIVER_HEAD=//p' <<<"$out")
   RESYNC_WAIVER_BASE=$(sed -n 's/^RESYNC_WAIVER_BASE=//p' <<<"$out")
   local oid='^([0-9a-f]{40}|[0-9a-f]{64})$'
   if ! [[ "$RESYNC_WAIVER_HEAD" =~ $oid && "$RESYNC_WAIVER_BASE" =~ $oid ]]; then
-    RESYNC_WAIVER_REASON="ELIGIBLE answer without verified head and base SHAs"; return 0
+    RESYNC_WAIVER_REASON="proof without verified head and base SHAs"; return 0
   fi
-  if ! champion_record_merge_decision waived "$RESYNC_WAIVER_HEAD" "$RESYNC_WAIVER_BASE"; then
-    RESYNC_WAIVER_REASON="could not record the waiver for this evaluation"; return 0
+  if [[ "$decision" == base-required ]]; then
+    champion_record_merge_decision base-required "$RESYNC_WAIVER_HEAD" "$RESYNC_WAIVER_BASE" ||
+      { RESYNC_WAIVER_REASON="could not record the base requirement"; return 0; }
+    RESYNC_WAIVER_REASON="content verified; the forge cannot enforce the proven base at merge time"
+  elif champion_record_merge_decision head-waiver "$RESYNC_WAIVER_HEAD" "$RESYNC_WAIVER_TAG" "$RESYNC_WAIVER_RECORD"; then
+    RESYNC_WAIVER_RESULT="ELIGIBLE"
+  else
+    RESYNC_WAIVER_REASON="could not record the release waiver for this evaluation"
   fi
-  # The read-only proof succeeded, but the merge verdict stays NOT ELIGIBLE.
-  RESYNC_WAIVER_REASON="content verified; the forge cannot enforce the proven base at merge time"
 }
 ```
 
 Run `resync_waiver_eval` only when the merge would depend on the resync waiver.
 If the protected-merge safeguards independently admitted this head, skip the waiver
 and record the ordinary decision in Step 1. If evidence arrives after this pass
-recorded a waiver, evaluate the new evidence in a fresh pass. An `ELIGIBLE` answer from the read-only CLI records the waived decision and both revisions.
-The merge verdict remains `NOT ELIGIBLE` because the write cannot enforce the base.
-Report the tag when available, hold under the kept set and cite
+recorded a waiver, evaluate the new evidence in a fresh pass. For an eligible
+standing waiver, evaluate the remaining criteria and include
+the recorded tag and blobs in the pre-merge comment. For a content-only proof or
+a refusal, hold under the kept set and cite
 `$RESYNC_WAIVER_REASON` verbatim in the hold bullet — it carries the proof's own reason (for
 example `not a resync PR` for a versionless `chore: resync installed Loom surfaces` PR, or the
 file the proof found outside the install set), which is what tells an operator whether the fix is
@@ -1722,11 +1734,11 @@ echo "WF_BLAST=$WF_BLAST${WF_BLAST_REASON:+ ($WF_BLAST_REASON)}"
 
 **Claim/label machinery is not red by itself (#11416).** Loom's own claim, lease, label-transition, dispatch and hand-back code is judged like any other code. Writing labels or claims *when it runs* is not a one-way action: `git revert` restores the old writer, and the state it wrote is re-derivable (janitors, lease reapers, `loom-recover-orphans` and the next tick repair a stranded claim or misrouted label). "Reverting cannot undo forge labels already changed" or "a defect could strand work fleet-wide" is **not** a red reason. Judge-approved + CI green + revert restores the behavior -> green on blast radius and revertability. "Mediates merging" in the table means the merge-gate entry of the kept set, nothing wider. **Kept set** — only these stay red (name the entry in the hold bullet). Red no longer means "held for an operator" (#16712): "Self-release" step 1 sends a kept-set PR to the protected-merge safeguards ([`champion-protected-merge.md`](champion-protected-merge.md)), which admit it on mechanical evidence, and only a grant widening waits for a human:
 - **Irreversible migration, no rollback step**: a bulk relabel, or a rename/delete in `.github/labels.yml`, of live labels without a restore step; a lease/checkpoint/registry format the previous release cannot read.
-- **The merge gate itself** — code whose output decides *whether a PR merges*: the `judge-approval`, `merge-risk`, `critical-files`, `mergeable`, `recency` and `ci-green` criteria and the sticky-hold logic (this file, `champion-critical-file-hold.md`, `champion-protected-merge.md`); `merge-pr.sh`'s verdict/label/ordering guards; any code that writes or invalidates a verdict label or marker (`post-verdict.sh`, `verdict-staleness-guard.sh`, the daemon's `reconcile_pr_verdicts`, `check-review-feedback.sh`) or decides whose markers and comments are trusted (`comment_trust.rs`, `forge trusted-comments`). The gate cannot vouch for a change to itself on one review, so a change to it needs the protected-merge safeguards' second, different-runtime Judge (#16712); a resync content proof alone cannot authorize the current forge merge write (#13096). Writing a verdict label (the Judge's `loom:pr` approval) is part of the gate, not a role hand-back; only routing that cannot make a PR mergeable (Builder/Doctor hand-backs, claims) is outside it.
+- **The merge gate itself** — code whose output decides *whether a PR merges*: the `judge-approval`, `merge-risk`, `critical-files`, `mergeable`, `recency` and `ci-green` criteria and the sticky-hold logic (this file, `champion-critical-file-hold.md`, `champion-protected-merge.md`); `merge-pr.sh`'s verdict/label/ordering guards; any code that writes or invalidates a verdict label or marker (`post-verdict.sh`, `verdict-staleness-guard.sh`, the daemon's `reconcile_pr_verdicts`, `check-review-feedback.sh`) or decides whose markers and comments are trusted (`comment_trust.rs`, `forge trusted-comments`). The gate cannot vouch for a change to itself on one review, so a change to it needs the protected-merge safeguards' second, different-runtime Judge (#16712); the standing release waiver admits matching gate files under its published-tag rule (#13096, #13982). Writing a verdict label (the Judge's `loom:pr` approval) is part of the gate, not a role hand-back; only routing that cannot make a PR mergeable (Builder/Doctor hand-backs, claims) is outside it.
 - **The other red entries in the table above**, unchanged. A CI-workflow change with `WF_BLAST=green` (#12677) is not red for being a workflow; the rest of its diff is judged as usual. Critical files fail `critical-files` regardless, except where a `coversCriticalFiles` or `criticalFilesOnly` class applies (see `critical-files` below). A `criticalFilesOnly` class (#12648) does not change this judgment: the PR is judged on these axes as usual.
 
-**Resync proof (#13096).** Keep the protected hold on a waiver-dependent decision.
-The read-only proof records which files matched the tag at the proven revisions.
+**Resync proof (#13096).** A head-pinned release waiver clears the applicable
+kept-set entry. A content-only Repo Skills proof retains the protected hold.
 
 **No standing authorization satisfies the kept set (#12528), except additive SQL migrations (#13102).** An opt-in `additiveMigrations` class lifts the `*migrations/*` kept-set entry for a PR that `loom-daemon forge additive-migrations` clears (only newly added `.sql` files of additive statements); that is the only kept-set carve-out, and it does not touch the "Irreversible migration, no rollback step" entry above, which concerns bulk relabels and persisted-format changes, not additive SQL. The irreversible-migration and merge-gate entries and the remaining red entries (credential/token selection, guard hooks, installers/updaters that rewrite installed files on roll) can never be waived for the `critical-files` criterion by a class, with or without `coversCriticalFiles` or `criticalFilesOnly` (the additive-migrations carve-out above aside): the `KEPT_SET_PATTERNS` floor in "Standing operator authorization" disqualifies the PR from every covering class.
 
@@ -3722,8 +3734,9 @@ for the kept-set hold” using the pass token from “0. PR facts”:
 champion_record_merge_decision ordinary "$EVALUATED_HEAD" || { echo "Hold: merge decision was not recorded"; exit 1; }
 ```
 
-`resync_waiver_eval` itself records `waived` on a successful proof. Skip Steps 2–3
-for that pass. A missing proof or decision never supplies an ordinary authorization.
+For a release waiver, the evaluator records `head-waiver` with the head, tag and
+blob records. Continue to Step 2 only after the remaining criteria pass. A
+`base-required` record holds the pass. A missing decision also holds.
 
 ### Step 2: Add Pre-Merge Comment
 
@@ -3774,7 +3787,17 @@ CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum
 [[ "${2:-}" =~ ^[[:alnum:]]{8}$ ]] || { echo "Hold: missing pass token"; exit 1; }
 PASS_DIR="${TMPDIR:-/tmp}/loom-champion-$CHAMPION_KEY-pr-$PR_NUMBER.$2"
 PASS_HEAD=$(cat "$PASS_DIR/head") && [[ "$PASS_HEAD" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] &&
-  [[ "$(cat "$PASS_DIR/decision")" == "ordinary $PASS_HEAD" ]] || { echo "Hold: no ordinary merge decision for this pass"; exit 1; }
+  DECISION=$(cat "$PASS_DIR/decision") || { echo "Hold: missing merge decision"; exit 1; }
+HEAD_WAIVER_RE="^head-waiver $PASS_HEAD (v[0-9]+\.[0-9]+\.[0-9]+)"$'\n''(.+)$'
+RESYNC_BULLET=""
+if [[ "$DECISION" =~ $HEAD_WAIVER_RE ]]; then
+  TAG=${BASH_REMATCH[1]}; RECORD=${BASH_REMATCH[2]}
+  RESYNC_BULLET="- Kept-set hold waived (#13096, #13435) at upstream tag \`$TAG\` (blob SHAs):
+$(printf '%s\n' "$RECORD" | sed 's/^/  - /')
+<!-- champion:resync-waiver tag=$TAG -->"
+elif [[ "$DECISION" != "ordinary $PASS_HEAD" ]]; then
+  echo "Hold: no merge authorization for this pass"; exit 1
+fi
 PR_DATA=$(cat "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-$PR_NUMBER.json")
 [[ "$(jq -r '.headRefOid' <<<"$PR_DATA")" == "$PASS_HEAD" ]] || { echo "Hold: PR facts changed during this evaluation"; exit 1; }
 ADDITIONS=$(printf '%s\n' "$PR_DATA" | jq -r '.additions')
@@ -3829,7 +3852,8 @@ This PR meets all safety criteria for automatic merging:
 - Merge-risk judgment passed: <ONE_LINE_RATIONALE — e.g. "diff is tests plus one self-contained module; no high-blast-radius surface; fully revertable">
 - Diff size: $TOTAL_LINES lines (+$ADDITIONS/-$DELETIONS) — informational, not a gate
 - $CRITICAL_BULLET
-- No merge conflicts
+${RESYNC_BULLET:+$RESYNC_BULLET
+}- No merge conflicts
 - Updated recently ($HOURS_AGO hours ago)
 - $CI_STATUS
 
@@ -3882,9 +3906,8 @@ fi
 
 **Ordering invariant**: Step 2's comment is on the PR before this runs.
 
-Supply the PR number and this evaluation's pass token to the block. An ordinary
-decision pins the queue or direct merge to its evaluated head. A waived decision
-retains the protected hold because neither operation enforces the proven base.
+Supply the PR number and this evaluation's pass token to the block. Ordinary
+and standing-waiver decisions pin the queue or direct merge to the evaluated head. A content-only decision retains the protected hold.
 
 **Protected merge (#16712)**: when this pass admitted the PR through the protected-merge safeguards (`PROTECTED_MERGE_RESULT=ADMIT`), prefix this block with `EXPECTED_HEAD=<PROTECTED_MERGE_HEAD>`. The admission, the two Judge approvals and the revert-watch registration are for that head only; the pin makes the direct merge (`--expected-head`) and the queue handoff (`--approved-sha`) refuse anything pushed after it.
 `merge-pr.sh` names no actor, so a merge without Step 2 looks like a human ran
@@ -3915,10 +3938,11 @@ if [[ "${2:-}" =~ ^[[:alnum:]]{8}$ ]]; then
     DECISION=$(cat "$PASS_DIR/decision" 2>/dev/null)
   fi
 fi
-WAIVER_BASE=${DECISION#"waived $PASS_HEAD "}
-if [[ "$PASS_HEAD" =~ $OID && "$DECISION" == "waived $PASS_HEAD $WAIVER_BASE" && "$WAIVER_BASE" =~ $OID ]]; then
+HEAD_WAIVER_RE="^head-waiver $PASS_HEAD (v[0-9]+\.[0-9]+\.[0-9]+)"$'\n''(.+)$'
+WAIVER_BASE=${DECISION#"base-required $PASS_HEAD "}
+if [[ "$PASS_HEAD" =~ $OID && "$DECISION" == "base-required $PASS_HEAD $WAIVER_BASE" && "$WAIVER_BASE" =~ $OID ]]; then
   MERGE_RC=5; echo "Resync waiver for PR #$PR_NUMBER: the forge cannot enforce the proven base at merge time. Kept-set hold applies."
-elif ! [[ "$PASS_HEAD" =~ $OID && "$DECISION" == "ordinary $PASS_HEAD" ]]; then
+elif ! [[ "$PASS_HEAD" =~ $OID && ( "$DECISION" == "ordinary $PASS_HEAD" || "$DECISION" =~ $HEAD_WAIVER_RE ) ]]; then
   MERGE_RC=9; echo "CHAMPION-WAIVER-PROOF-MISSING pr=$PR_NUMBER: missing or invalid merge decision for this pass"
 elif [ -n "$PIN" ] && [ "${EXPECTED_HEAD:-}" != "$PIN" ]; then MERGE_RC=9; echo "CHAMPION-PIN-MISSING pr=$PR_NUMBER: set EXPECTED_HEAD=$PIN in this block; not merging";
 # #11932: only `state=clear` (or exit 2: a daemon older than the verb) merges.

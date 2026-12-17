@@ -621,5 +621,6 @@ for the kept-set hold” using the pass token from “0. PR facts”:
 champion_record_merge_decision ordinary "$EVALUATED_HEAD" || { echo "Hold: merge decision was not recorded"; exit 1; }
 ```
 
-`resync_waiver_eval` itself records `waived` on a successful proof. Skip Steps 2–3
-for that pass. A missing proof or decision never supplies an ordinary authorization.
+For a release waiver, the evaluator records `head-waiver` with the head, tag and
+blob records. Continue to Step 2 only after the remaining criteria pass. A
+`base-required` record holds the pass. A missing decision also holds.

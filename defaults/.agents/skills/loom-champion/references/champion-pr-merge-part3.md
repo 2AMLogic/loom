@@ -581,10 +581,11 @@ four-axis judgment below.
 A `chore(loom): resync installed Loom to vX` PR copies files Loom already reviewed and merged, so
 its kept-set files (`merge-pr.sh`, `verdict-staleness-guard.sh`, ...) carry no new gate logic.
 `resync_waiver_eval` checks the content proof against the PR head and base.
-A waiver-backed merge also needs a forge operation that compares both revisions at
-the write. The current direct and queue operations accept only the head. Retain
-the protected kept-set hold even when the read-only proof succeeds. Independent
-admission through the protected-merge safeguards still permits an ordinary merge.
+The standing release waivers (#13487, #13435) authorize the existing installed
+surfaces at the evaluated head. The newly mapped Repo Skills references also
+depend on consumer pins and ownership at the base. Their content proof retains
+the protected hold on a forge that can enforce only the head at merge time.
+Independent protected-merge admission can still authorize a later pass.
 `KEPT_SET_PATTERNS` stays hardcoded (no config key).
 
 The content proof requires all of the following in this pass:
@@ -661,6 +662,3 @@ The content proof requires all of the following in this pass:
   head blob SHA equals that counterpart's blob SHA at the tag;
 - the PR head and the live tip of its target branch still match the commits used for the proof.
   The daemon's strict proof honors existing Loom pins from the base and the head.
-
-A differing byte, a local-only file, a missing or unparsable tag, or any failed read gives
-`NOT ELIGIBLE` and the kept-set hold applies exactly as before. A non-resync PR never matches.

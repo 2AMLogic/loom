@@ -274,6 +274,7 @@ fn a_byte_identical_resync_is_eligible_and_records_the_kept_set_file() {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
             base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -356,6 +357,7 @@ fn a_test_under_scripts_tests_is_compared_not_refused_as_a_gate_path() {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
             base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![(t.to_string(), "t1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -400,6 +402,7 @@ fn a_repo_skills_bump_is_proved_against_the_repo_tag() {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
             base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![(".claude/skills/repo/hooks/guard-y.sh".to_string(), "r1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -784,6 +787,7 @@ fn settings_json_that_is_exactly_the_installers_hook_wiring_is_eligible() {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
             base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![(SETTINGS.to_string(), "s1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -1401,6 +1405,7 @@ fn a_labels_block_confined_to_the_managed_block_and_equal_to_the_tags_is_eligibl
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
             base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![
                 (LABELS.to_string(), "l1".to_string()),
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
@@ -1558,6 +1563,7 @@ fn a_gitignore_that_only_adds_the_daemons_own_patterns_is_eligible() {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
             base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -1671,6 +1677,7 @@ fn a_gitignore_exactly_as_the_installer_refreshes_the_block_is_eligible() {
                 tag: "v1.2.3".to_string(),
                 head: HEAD.to_string(),
                 base: BASE.to_string(),
+                requires_base_pin: false,
                 record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
                 gate_paths_included: false,
                 meta_admitted: None,
@@ -1856,6 +1863,7 @@ fn an_agents_hooks_json_that_is_the_base_plus_the_releases_bundle_is_eligible() 
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
             base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 (BRIDGE.to_string(), BRIDGE_BLOB.to_string()),
@@ -2210,27 +2218,34 @@ impl Landing for Fx {
         self.comments.borrow_mut().push(body.to_string());
         Ok(())
     }
-    fn merge(&self, _: u32, head: &str, base: &str) -> Result<(), String> {
-        assert_eq!(base, BASE, "merge receives the proven base");
+    fn merge(&self, _: u32, head: &str, required_base: Option<&str>) -> Result<(), String> {
+        if let Some(base) = required_base {
+            assert!(self.supports_base_pin);
+            assert_eq!(base, BASE, "merge receives the proven base");
+        }
         self.merged.set(Some(head.to_string()));
         self.merge.clone()
     }
 }
 
 #[test]
-fn github_hands_an_eligible_proof_to_review_without_a_landing_receipt() {
+fn github_holds_a_new_reference_proof_and_keeps_the_standing_release_waivers() {
     let root = tempfile::tempdir().unwrap();
     let gh = crate::fleet_sync::workspace_resync::waiver_gh::Gh::new(root.path(), "owner/repo");
     let fx = Fx {
         supports_base_pin: gh.supports_base_pin(),
         ..Fx::new(Checks::Green, Ok(()))
     };
-    let outcome = land(&Fake::ok(), &fx, 1);
+    let outcome = land(&repo_skills_reference(CLAUDE_GUIDE), &fx, 1);
     assert!(fx.labels.borrow().is_empty());
     assert!(fx.merged.take().is_none());
     assert!(fx.comments.borrow().is_empty());
     assert_eq!(outcome.word(), "handed-to-lane");
     assert!(outcome.reason().contains("cannot enforce the proven base"));
+    for existing in [Fake::ok(), repo_skills()] {
+        assert!(matches!(land(&existing, &fx, 1), Waived::Landed(_)));
+        assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
+    }
 }
 
 #[test]
@@ -2343,6 +2358,7 @@ fn a_version_bump_resync_lands_with_the_install_metadata_exception_in_its_record
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
             base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 (".loom/docs/readme.md".to_string(), "b2".to_string()),
@@ -2616,6 +2632,7 @@ fn a_symlinked_role_whose_head_is_the_targets_blob_is_eligible() {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
             base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![(JUDGE_CI_RED_ROLE.to_string(), JUDGE_CI_RED_TARGET_BLOB.to_string())],
             gate_paths_included: true,
             meta_admitted: None,
@@ -2760,6 +2777,7 @@ fn byte_identical_gate_role_and_skill_files_waive_non_strict_too() {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
             base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![
                 (".loom/scripts/merge-pr.sh".to_string(), "g1".to_string()),
                 (".claude/commands/loom/champion-pr-merge.md".to_string(), "g4".to_string()),
@@ -2840,6 +2858,7 @@ fn byte_identical_single_file_surfaces_waive_strict_and_non_strict() {
         tag: "v1.2.3".to_string(),
         head: HEAD.to_string(),
         base: BASE.to_string(),
+        requires_base_pin: false,
         record,
         gate_paths_included: false,
         meta_admitted: None,
@@ -3160,6 +3179,7 @@ fn a_retired_regular_file_removal_is_admitted_strict_and_never_recorded_as_a_byt
         tag: "v1.2.3".to_string(),
         head: HEAD.to_string(),
         base: BASE.to_string(),
+        requires_base_pin: false,
         record: record.clone(),
         gate_paths_included: false,
         meta_admitted: None,
@@ -3175,6 +3195,7 @@ fn a_retired_regular_file_removal_is_admitted_strict_and_never_recorded_as_a_byt
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
             base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -3710,6 +3731,7 @@ fn a_mode_only_change_whose_pr_listing_omits_the_blob_sha_resolves_it_at_head() 
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
             base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 (".loom/docs/readme.md".to_string(), "b2".to_string()),

@@ -598,7 +598,7 @@ effect that happens on merge or roll, not for one an operator later triggers
 by hand. Absent `coversCriticalFiles`, nothing changes.
 
 **Resync waiver (#13096)** checks installed content against its upstream source. A `chore(loom): resync installed Loom to vX` PR
-passes the kept-set **content proof** when `resync_waiver_eval` (a call to `loom-daemon forge resync-waiver`, the implementation shared with the daemon's strict proof, #13487) proves every
+passes the kept-set entry when `resync_waiver_eval` (a call to `loom-daemon forge resync-waiver`, the implementation shared with the daemon's strict proof, #13487) proves every
 changed kept-set file has the same blob SHA as its `defaults/` counterpart at
 tag `vX` (the title and `.loom/install-metadata.json` must both name `X`;
 `.loom/roles/<f>` maps to `defaults/roles/<f>` and `.agents/skills/<f>` to
@@ -618,8 +618,10 @@ against the `2AMLogic/repo` tag `vX.Y.Z`, mapped through that installer's copy l
 changes `.claude/settings.json` holds, and its gate paths still hold outright (the ruling
 concerns Loom's own gate). After a resync PR merges, Step 3b closes open
 resync PRs for lower versions as superseded. The proof lists the tag and each file's SHA.
-The current merge and queue writes cannot enforce the proven base; a waiver-dependent
-decision retains the protected hold. See `champion-pr-merge.md`
+The standing release waiver pins the evaluated head and records the tag and blobs in
+the pre-merge comment. The added Repo Skills reference mappings require the
+consumer ownership and pins at the proven base, so their content-only result
+retains the protected hold on head-only merge and queue writes. See `champion-pr-merge.md`
 "Resync waiver for the kept-set hold".
 
 **Critical files only (#12648)**: `"criticalFilesOnly": true` narrows a class

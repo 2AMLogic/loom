@@ -283,16 +283,18 @@ pub fn repo_skills_upstream_path(installed: &str) -> Option<String> {
     }
     // Both reference surfaces come from the installer's skills/repo/references/*.md
     // loop. Rendering on copy can still change the bytes checked by the proof.
-    if let Some(name) = installed
-        .strip_prefix(".claude/skills/repo/references/")
-        .or_else(|| installed.strip_prefix(".agents/skills/repo/references/"))
-    {
+    if let Some(name) = repo_reference_name(installed) {
         return (name.ends_with(".md") && !name.starts_with('.') && !name.contains('/'))
             .then(|| format!("skills/repo/references/{name}"));
     }
     installed
         .strip_prefix(".claude/commands/repo/")
         .map(|rest| format!("commands/repo/{rest}"))
+}
+
+fn repo_reference_name(path: &str) -> Option<&str> {
+    path.strip_prefix(".claude/skills/repo/references/")
+        .or_else(|| path.strip_prefix(".agents/skills/repo/references/"))
 }
 
 const REPO_CODEX_SKILL: &str = ".agents/skills/repo/SKILL.md";
@@ -522,6 +524,10 @@ pub enum Verdict {
         head: String,
         /// The base commit whose policy and installed files the proof used.
         base: String,
+        /// The new Repo Skills reference mapping depends on consumer ownership
+        /// at the base. The standing release waiver (#13487, #13435) covers
+        /// the existing surfaces with a head-pinned merge.
+        requires_base_pin: bool,
         /// One `(path, blob sha)` per kept-set file.
         record: Vec<(String, String)>,
         /// Whether a merge-gate path is among the byte-checked files
@@ -1266,8 +1272,11 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     // be proved against it (#16535).
     let mut retired = None;
     let mut release_skills: Option<Result<(), String>> = None;
+    let mut requires_base_pin = false;
     for f in &files {
         let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
+        requires_base_pin |= kind == Kind::RepoSkills
+            && (repo_reference_name(&f.filename).is_some() || repo_reference_name(prev).is_some());
         if !kind.in_install_set(&f.filename) {
             return no(format!("{} is outside the install set", f.filename));
         }
@@ -1430,6 +1439,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         tag,
         head: pr.head_sha,
         base: pr.base_sha,
+        requires_base_pin,
         record,
         gate_paths_included,
         meta_admitted,
@@ -1721,8 +1731,9 @@ pub trait Landing {
     fn relabel(&self, number: u32, add: &[&str], remove: &[&str]) -> Result<(), String>;
     /// Post a comment on the PR.
     fn comment(&self, number: u32, body: &str) -> Result<(), String>;
-    /// Report success only for a merge that atomically compared both proven revisions.
-    fn merge(&self, number: u32, head: &str, base: &str) -> Result<(), String>;
+    /// Merge at the proven head. When a base is required the write must
+    /// compare it atomically as well.
+    fn merge(&self, number: u32, head: &str, required_base: Option<&str>) -> Result<(), String>;
 }
 
 /// `a`, `a` and `b`, or `a`, `b` and `c`, each in backticks: the list form
@@ -1880,79 +1891,85 @@ pub fn record_comment(
 /// holds with green checks on the same head, merge.
 /// The caller labels `loom:review-requested` on anything but [`Waived::Landed`].
 pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
-    let (tag, head, base, record, gate, meta_admitted, retired_removed) =
-        match prove(src, number, true) {
-            Verdict::Eligible {
-                tag,
-                head,
-                base,
-                record,
-                gate_paths_included,
-                meta_admitted,
-                retired_removed,
-            } => (tag, head, base, record, gate_paths_included, meta_admitted, retired_removed),
-            Verdict::NotEligible(why) => {
-                return Waived::Lane(format!("waiver proof failed: {why}"))
+    match prove(src, number, true) {
+        Verdict::NotEligible(why) => Waived::Lane(format!("waiver proof failed: {why}")),
+        Verdict::Eligible {
+            tag,
+            head,
+            base,
+            requires_base_pin,
+            record,
+            gate_paths_included: gate,
+            meta_admitted,
+            retired_removed,
+        } => {
+            if requires_base_pin && !landing.supports_base_pin() {
+                return Waived::Lane(crate::merge_pr::merge_exec::BASE_PIN_UNSUPPORTED.to_string());
             }
-        };
-    if !landing.supports_base_pin() {
-        return Waived::Lane(crate::merge_pr::merge_exec::BASE_PIN_UNSUPPORTED.to_string());
-    }
-    if let Checks::NotGreen(why) = landing.checks(number, &head) {
-        return Waived::Lane(format!("checks not green on {head}: {why}"));
-    }
-    // `loom:pr` may already be a Judge's approval: add it only if absent, and
-    // take back only what this call added.
-    let had_pr = match landing.labels(number) {
-        Ok(l) => l.iter().any(|n| n == "loom:pr"),
-        Err(e) => return Waived::Lane(format!("could not read labels: {e}")),
-    };
-    let current = || {
-        verify_revisions(src, number, &head, &base)
-            .map_err(|why| format!("waiver requires re-evaluation: {why}"))
-    };
-    if !had_pr {
-        if let Err(why) = current() {
-            return Waived::Lane(why);
-        }
-        if let Err(e) = landing.relabel(number, &["loom:pr"], &[]) {
-            return Waived::Lane(format!("could not label loom:pr: {e}"));
-        }
-    }
-    // Granting the label is a forge round trip. Check again at merge handoff
-    // and withdraw our own label if the proof expired during the write.
-    match current().and_then(|()| {
-        landing
-            .merge(number, &head, &base)
-            .map_err(|e| format!("merge-pr.sh refused: {e}"))
-    }) {
-        Ok(()) => {
-            // Record only a merge that happened: a refusal retried every pass
-            // must not accumulate "the daemon merges this" comments.
-            let _ = landing.comment(
-                number,
-                &record_comment(&tag, &head, &record, gate, meta_admitted, &retired_removed),
-            );
-            let files = record.len();
-            // The status line (and the caller's log line) carry the telemetry.
-            let landed = format!(
-                "merged on the waiver proof against {tag} (tag={tag} files={files} \
-                 gate_paths_included={gate})"
-            );
-            log::info!(
-                "resync_waiver: PR #{number} landed: tag={tag} head={head} files={files} \
-                 gate_paths_included={gate} retired_removed={} daemon={}",
-                retired_removed.len(),
-                env!("CARGO_PKG_VERSION")
-            );
-            Waived::Landed(landed)
-        }
-        Err(e) => {
+            if let Checks::NotGreen(why) = landing.checks(number, &head) {
+                return Waived::Lane(format!("checks not green on {head}: {why}"));
+            }
+            // `loom:pr` may already be a Judge's approval: add it only if absent, and
+            // take back only what this call added.
+            let had_pr = match landing.labels(number) {
+                Ok(l) => l.iter().any(|n| n == "loom:pr"),
+                Err(e) => return Waived::Lane(format!("could not read labels: {e}")),
+            };
+            let current = || {
+                verify_revisions(src, number, &head, &base)
+                    .map_err(|why| format!("waiver requires re-evaluation: {why}"))
+            };
             if !had_pr {
-                // Put the PR back on the ordinary lane's label.
-                let _ = landing.relabel(number, &[], &["loom:pr"]);
+                if let Err(why) = current() {
+                    return Waived::Lane(why);
+                }
+                if let Err(e) = landing.relabel(number, &["loom:pr"], &[]) {
+                    return Waived::Lane(format!("could not label loom:pr: {e}"));
+                }
             }
-            Waived::Lane(e)
+            // Granting the label is a forge round trip. Check again at merge handoff
+            // and withdraw our own label if the proof expired during the write.
+            match current().and_then(|()| {
+                landing
+                    .merge(number, &head, requires_base_pin.then_some(base.as_str()))
+                    .map_err(|e| format!("merge-pr.sh refused: {e}"))
+            }) {
+                Ok(()) => {
+                    // Record only a merge that happened: a refusal retried every pass
+                    // must not accumulate "the daemon merges this" comments.
+                    let _ = landing.comment(
+                        number,
+                        &record_comment(
+                            &tag,
+                            &head,
+                            &record,
+                            gate,
+                            meta_admitted,
+                            &retired_removed,
+                        ),
+                    );
+                    let files = record.len();
+                    // The status line (and the caller's log line) carry the telemetry.
+                    let landed = format!(
+                        "merged on the waiver proof against {tag} (tag={tag} files={files} \
+                 gate_paths_included={gate})"
+                    );
+                    log::info!(
+                        "resync_waiver: PR #{number} landed: tag={tag} head={head} files={files} \
+                 gate_paths_included={gate} retired_removed={} daemon={}",
+                        retired_removed.len(),
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    Waived::Landed(landed)
+                }
+                Err(e) => {
+                    if !had_pr {
+                        // Put the PR back on the ordinary lane's label.
+                        let _ = landing.relabel(number, &[], &["loom:pr"]);
+                    }
+                    Waived::Lane(e)
+                }
+            }
         }
     }
 }

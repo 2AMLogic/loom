@@ -57,7 +57,17 @@ CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum
 [[ "${2:-}" =~ ^[[:alnum:]]{8}$ ]] || { echo "Hold: missing pass token"; exit 1; }
 PASS_DIR="${TMPDIR:-/tmp}/loom-champion-$CHAMPION_KEY-pr-$PR_NUMBER.$2"
 PASS_HEAD=$(cat "$PASS_DIR/head") && [[ "$PASS_HEAD" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] &&
-  [[ "$(cat "$PASS_DIR/decision")" == "ordinary $PASS_HEAD" ]] || { echo "Hold: no ordinary merge decision for this pass"; exit 1; }
+  DECISION=$(cat "$PASS_DIR/decision") || { echo "Hold: missing merge decision"; exit 1; }
+HEAD_WAIVER_RE="^head-waiver $PASS_HEAD (v[0-9]+\.[0-9]+\.[0-9]+)"$'\n''(.+)$'
+RESYNC_BULLET=""
+if [[ "$DECISION" =~ $HEAD_WAIVER_RE ]]; then
+  TAG=${BASH_REMATCH[1]}; RECORD=${BASH_REMATCH[2]}
+  RESYNC_BULLET="- Kept-set hold waived (#13096, #13435) at upstream tag \`$TAG\` (blob SHAs):
+$(printf '%s\n' "$RECORD" | sed 's/^/  - /')
+<!-- champion:resync-waiver tag=$TAG -->"
+elif [[ "$DECISION" != "ordinary $PASS_HEAD" ]]; then
+  echo "Hold: no merge authorization for this pass"; exit 1
+fi
 PR_DATA=$(cat "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-$PR_NUMBER.json")
 [[ "$(jq -r '.headRefOid' <<<"$PR_DATA")" == "$PASS_HEAD" ]] || { echo "Hold: PR facts changed during this evaluation"; exit 1; }
 ADDITIONS=$(printf '%s\n' "$PR_DATA" | jq -r '.additions')
@@ -112,7 +122,8 @@ This PR meets all safety criteria for automatic merging:
 - Merge-risk judgment passed: <ONE_LINE_RATIONALE — e.g. "diff is tests plus one self-contained module; no high-blast-radius surface; fully revertable">
 - Diff size: $TOTAL_LINES lines (+$ADDITIONS/-$DELETIONS) — informational, not a gate
 - $CRITICAL_BULLET
-- No merge conflicts
+${RESYNC_BULLET:+$RESYNC_BULLET
+}- No merge conflicts
 - Updated recently ($HOURS_AGO hours ago)
 - $CI_STATUS
 
@@ -165,9 +176,8 @@ fi
 
 **Ordering invariant**: Step 2's comment is on the PR before this runs.
 
-Supply the PR number and this evaluation's pass token to the block. An ordinary
-decision pins the queue or direct merge to its evaluated head. A waived decision
-retains the protected hold because neither operation enforces the proven base.
+Supply the PR number and this evaluation's pass token to the block. Ordinary
+and standing-waiver decisions pin the queue or direct merge to the evaluated head. A content-only decision retains the protected hold.
 
 **Protected merge (#16712)**: when this pass admitted the PR through the protected-merge safeguards (`PROTECTED_MERGE_RESULT=ADMIT`), prefix this block with `EXPECTED_HEAD=<PROTECTED_MERGE_HEAD>`. The admission, the two Judge approvals and the revert-watch registration are for that head only; the pin makes the direct merge (`--expected-head`) and the queue handoff (`--approved-sha`) refuse anything pushed after it.
 `merge-pr.sh` names no actor, so a merge without Step 2 looks like a human ran
@@ -198,10 +208,11 @@ if [[ "${2:-}" =~ ^[[:alnum:]]{8}$ ]]; then
     DECISION=$(cat "$PASS_DIR/decision" 2>/dev/null)
   fi
 fi
-WAIVER_BASE=${DECISION#"waived $PASS_HEAD "}
-if [[ "$PASS_HEAD" =~ $OID && "$DECISION" == "waived $PASS_HEAD $WAIVER_BASE" && "$WAIVER_BASE" =~ $OID ]]; then
+HEAD_WAIVER_RE="^head-waiver $PASS_HEAD (v[0-9]+\.[0-9]+\.[0-9]+)"$'\n''(.+)$'
+WAIVER_BASE=${DECISION#"base-required $PASS_HEAD "}
+if [[ "$PASS_HEAD" =~ $OID && "$DECISION" == "base-required $PASS_HEAD $WAIVER_BASE" && "$WAIVER_BASE" =~ $OID ]]; then
   MERGE_RC=5; echo "Resync waiver for PR #$PR_NUMBER: the forge cannot enforce the proven base at merge time. Kept-set hold applies."
-elif ! [[ "$PASS_HEAD" =~ $OID && "$DECISION" == "ordinary $PASS_HEAD" ]]; then
+elif ! [[ "$PASS_HEAD" =~ $OID && ( "$DECISION" == "ordinary $PASS_HEAD" || "$DECISION" =~ $HEAD_WAIVER_RE ) ]]; then
   MERGE_RC=9; echo "CHAMPION-WAIVER-PROOF-MISSING pr=$PR_NUMBER: missing or invalid merge decision for this pass"
 elif [ -n "$PIN" ] && [ "${EXPECTED_HEAD:-}" != "$PIN" ]; then MERGE_RC=9; echo "CHAMPION-PIN-MISSING pr=$PR_NUMBER: set EXPECTED_HEAD=$PIN in this block; not merging";
 # #11932: only `state=clear` (or exit 2: a daemon older than the verb) merges.
