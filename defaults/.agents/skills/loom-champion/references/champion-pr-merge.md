@@ -457,19 +457,20 @@ printf '%s\n' "$P" "$K" "$C" | jq -s '.[0] as $p | {labels: [$p.labels[] | {name
   createdAt: $p.created_at, updatedAt: $p.updated_at, additions: $p.additions, deletions: $p.deletions,
   commits: [.[1:-1][][] | {oid: .sha, committedDate: .commit.committer.date}], comments: .[-1]}' > "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" \
   || { rm -f "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json"; echo "SKIP #$PR_NUMBER: PR facts unread (or comments unauthenticated) — no merge, no comment"; continue; }  # single-PR step: outcome=skipped reason=facts_unread
-# One private, single-decision directory per evaluation, including overlapping passes on one PR.
-PASS_DIR=$(mktemp -d "${TMPDIR:-/tmp}/loom-champion-$CHAMPION_KEY-pr-$PR_NUMBER.XXXXXXXX") &&
+# Each pass gets a private directory. Keep the scratch root literal in write
+# targets so the worktree guard can verify their location before Bash runs.
+PASS_DIR=$(mktemp -d "/tmp/loom-champion/$CHAMPION_KEY/pass-pr-$PR_NUMBER.XXXXXXXX") &&
+  CHAMPION_PASS=${PASS_DIR##*.} &&
   EVALUATED_HEAD=$(jq -er '.head.sha | select(test("^([0-9a-f]{40}|[0-9a-f]{64})$"))' <<<"$P") &&
-  printf '%s\n' "$EVALUATED_HEAD" > "$PASS_DIR/head" ||
+  printf '%s\n' "$EVALUATED_HEAD" > "/tmp/loom-champion/$CHAMPION_KEY/pass-pr-$PR_NUMBER.$CHAMPION_PASS/head" ||
   { echo "SKIP #$PR_NUMBER: could not start a merge evaluation"; continue; }
-CHAMPION_PASS=${PASS_DIR##*.}
 echo "CHAMPION_PASS=$CHAMPION_PASS EVALUATED_HEAD=$EVALUATED_HEAD"
 ```
 
 Carry this evaluation's printed eight-character `CHAMPION_PASS` literally into the
 merge-risk shell along with the printed evaluated head, and pass the token as argument 2 to Steps 2 and 3. A new evaluation uses a new
-directory. After its last step remove that directory's `head` and `decision` files
-and remove the empty directory.
+directory. After the last step, use the literal pass directory path to remove
+its `head` and `decision` files, then remove the empty directory.
 
 The other blocks re-derive the path with the same `PR_FACTS=` line, because
 shell variables do not survive between tool calls. After the PR's last step

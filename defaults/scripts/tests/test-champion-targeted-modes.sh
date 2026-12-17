@@ -99,7 +99,8 @@ chmod +x "$TMP"/bin/* "$TMP/.loom/scripts/merge-pr.sh"
 EVAL_SHA=2222222222222222222222222222222222222222
 export TMPDIR="$TMP"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/champion-merge-pass.sh"
-PASS_TOKEN=$(cd "$TMP" && PATH="$TMP/bin:$PATH" champion_test_ordinary_pass 42 "$EVAL_SHA")
+CHAMPION_STATE_DIR=$PIN_DIR
+PASS_TOKEN=$(champion_test_ordinary_pass 42 "$EVAL_SHA")
 run_step3() { # [EXPECTED_HEAD]
   rm -f "$TMP/gh-calls" "$TMP/queue-argv" "$TMP/merge-argv"
   if [[ -n "${1:-}" ]]; then

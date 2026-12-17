@@ -39,6 +39,8 @@ mkdir -p "$TMP/bin" "$TMP/.loom/scripts"
 export TMPDIR="$TMP"
 source "$SCRIPT_DIR/lib/champion-merge-pass.sh"
 git init -q -b main "$TMP"
+CHAMPION_STATE_DIR=$(cd "$TMP" && champion_test_state_dir) || exit 1
+trap 'rm -rf "$TMP" "$CHAMPION_STATE_DIR"' EXIT
 
 # Step 3 block = the bash fence containing the `merge-queue step` call.
 awk '/^```bash$/{buf="";inb=1;next} /^```$/{if(inb&&buf~/merge-queue step/){printf "%s",buf;exit} inb=0} inb{buf=buf $0 "\n"}' "$DOC" > "$TMP/step3.sh"
@@ -85,7 +87,7 @@ echo "unexpected loom-daemon \$*" >&2; exit 99
 S
   chmod +x "$TMP/bin/loom-daemon"
   local pass
-  pass=$(cd "$TMP" && champion_test_ordinary_pass 42 "${FAKE_HEAD:-deadbeefdeadbeefdeadbeefdeadbeefdeadbeef}")
+  pass=$(champion_test_ordinary_pass 42 "${FAKE_HEAD:-deadbeefdeadbeefdeadbeefdeadbeefdeadbeef}")
   out=$( cd "$TMP" && PATH="$TMP/bin:$PATH" bash "$TMP/step3.sh" 42 "$pass" 2>&1 )
 }
 reset_comments() { rm -f "$TMP/comments"; }

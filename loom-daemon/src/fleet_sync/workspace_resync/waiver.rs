@@ -1691,7 +1691,7 @@ pub enum Waived {
     Landed(String),
     /// The PR is closed or merged, without an attributable waiver write.
     Terminal(String),
-    /// Pass this evaluated head to the guarded merge queue.
+    /// Pass this proven head with green checks to the guarded merge queue.
     QueueProof(String),
     /// Not provable or not green: the ordinary lane (`loom:review-requested`).
     Lane(String),
@@ -1949,13 +1949,12 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32, mode: MergeMod
             if requires_base_pin && (mode == MergeMode::Queue || !landing.supports_base_pin()) {
                 return Waived::Lane(crate::merge_pr::merge_exec::BASE_PIN_UNSUPPORTED.to_string());
             }
-            // The queue enforces checks and its own authorization on the exact head.
-            // A proof replaces only the separate Champion-clear requirement.
-            if mode == MergeMode::Queue {
-                return Waived::QueueProof(head);
-            }
             if let Checks::NotGreen(why) = landing.checks(number, &head) {
                 return Waived::Lane(format!("checks not green on {head}: {why}"));
+            }
+            // A green standing waiver replaces only the queue's Champion clearance.
+            if mode == MergeMode::Queue {
+                return Waived::QueueProof(head);
             }
             // `loom:pr` may already be a Judge's approval: add it only if absent, and
             // take back only what this call added.

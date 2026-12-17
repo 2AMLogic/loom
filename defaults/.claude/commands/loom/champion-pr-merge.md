@@ -434,19 +434,20 @@ printf '%s\n' "$P" "$K" "$C" | jq -s '.[0] as $p | {labels: [$p.labels[] | {name
   createdAt: $p.created_at, updatedAt: $p.updated_at, additions: $p.additions, deletions: $p.deletions,
   commits: [.[1:-1][][] | {oid: .sha, committedDate: .commit.committer.date}], comments: .[-1]}' > "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" \
   || { rm -f "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json"; echo "SKIP #$PR_NUMBER: PR facts unread (or comments unauthenticated) — no merge, no comment"; continue; }  # single-PR step: outcome=skipped reason=facts_unread
-# One private, single-decision directory per evaluation, including overlapping passes on one PR.
-PASS_DIR=$(mktemp -d "${TMPDIR:-/tmp}/loom-champion-$CHAMPION_KEY-pr-$PR_NUMBER.XXXXXXXX") &&
+# Each pass gets a private directory. Keep the scratch root literal in write
+# targets so the worktree guard can verify their location before Bash runs.
+PASS_DIR=$(mktemp -d "/tmp/loom-champion/$CHAMPION_KEY/pass-pr-$PR_NUMBER.XXXXXXXX") &&
+  CHAMPION_PASS=${PASS_DIR##*.} &&
   EVALUATED_HEAD=$(jq -er '.head.sha | select(test("^([0-9a-f]{40}|[0-9a-f]{64})$"))' <<<"$P") &&
-  printf '%s\n' "$EVALUATED_HEAD" > "$PASS_DIR/head" ||
+  printf '%s\n' "$EVALUATED_HEAD" > "/tmp/loom-champion/$CHAMPION_KEY/pass-pr-$PR_NUMBER.$CHAMPION_PASS/head" ||
   { echo "SKIP #$PR_NUMBER: could not start a merge evaluation"; continue; }
-CHAMPION_PASS=${PASS_DIR##*.}
 echo "CHAMPION_PASS=$CHAMPION_PASS EVALUATED_HEAD=$EVALUATED_HEAD"
 ```
 
 Carry this evaluation's printed eight-character `CHAMPION_PASS` literally into the
 merge-risk shell along with the printed evaluated head, and pass the token as argument 2 to Steps 2 and 3. A new evaluation uses a new
-directory. After its last step remove that directory's `head` and `decision` files
-and remove the empty directory.
+directory. After the last step, use the literal pass directory path to remove
+its `head` and `decision` files, then remove the empty directory.
 
 The other blocks re-derive the path with the same `PR_FACTS=` line, because
 shell variables do not survive between tool calls. After the PR's last step
@@ -1507,12 +1508,12 @@ A differing byte, a local-only file, a missing or unparsable tag, or any failed 
 # Publish only the explicit result of this pass. The directory was created by
 # "0. PR facts". noclobber makes the decision write-once even on a retry.
 champion_record_merge_decision() {
-  local key common dir head record oid='^([0-9a-f]{40}|[0-9a-f]{64})$'
+  local key common pass head record oid='^([0-9a-f]{40}|[0-9a-f]{64})$'
   [[ "${CHAMPION_PASS:-}" =~ ^[[:alnum:]]{8}$ && "$PR_NUMBER" =~ ^[0-9]+$ ]] || return 1
   common=$(git rev-parse --path-format=absolute --git-common-dir) || return 1
   key=$(printf '%s\n' "$common" | sha256sum | cut -c1-12)
-  dir="${TMPDIR:-/tmp}/loom-champion-$key-pr-$PR_NUMBER.$CHAMPION_PASS"
-  head=$(cat "$dir/head") && [[ "$head" =~ $oid && "$head" == "${2:-}" ]] || return 1
+  pass="$key/pass-pr-$PR_NUMBER.$CHAMPION_PASS"
+  head=$(cat "/tmp/loom-champion/$pass/head") && [[ "$head" =~ $oid && "$head" == "${2:-}" ]] || return 1
   case "$1" in
     ordinary) [[ $# == 2 ]] || return 1; record="ordinary $head" ;;
     head-waiver) [[ $# == 4 && "$3" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && -n "$4" ]] || return 1
@@ -1520,16 +1521,17 @@ champion_record_merge_decision() {
     base-required) [[ $# == 3 && "$3" =~ $oid ]] || return 1; record="base-required $head $3" ;;
     *) return 1 ;;
   esac
-  (set -C; printf '%s\n' "$record" > "$dir/decision")
+  (set -C; printf '%s\n' "$record" > "/tmp/loom-champion/$pass/decision")
 }
 
 resync_waiver_eval() {
   local out rc=0 line errf why
   RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_TAG=""; RESYNC_WAIVER_RECORD=""; RESYNC_WAIVER_REASON=""
   RESYNC_WAIVER_HEAD=""; RESYNC_WAIVER_BASE=""
-  errf=$(mktemp)
-  out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>"$errf") || rc=$?
-  why=$(grep -m1 . "$errf" 2>/dev/null | head -c 300); rm -f "$errf"
+  errf=$(mktemp /tmp/loom-champion/waiver-stderr.XXXXXXXX) ||
+    { RESYNC_WAIVER_REASON="could not capture waiver diagnostics"; return 0; }
+  out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>"/tmp/loom-champion/${errf##*/}") || rc=$?
+  why=$(grep -m1 . "$errf" 2>/dev/null | head -c 300); rm -f "/tmp/loom-champion/${errf##*/}"
   local decision
   case "$rc:$out" in
     "0:RESYNC_WAIVER=ELIGIBLE"$'\n'"RESYNC_WAIVER_PIN=head"$'\n'*) decision=head-waiver ;;
@@ -3785,7 +3787,7 @@ PR_NUMBER=$1
 # pass; a cached answer is restating from memory (#4613, "Cached forge reads").
 CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
 [[ "${2:-}" =~ ^[[:alnum:]]{8}$ ]] || { echo "Hold: missing pass token"; exit 1; }
-PASS_DIR="${TMPDIR:-/tmp}/loom-champion-$CHAMPION_KEY-pr-$PR_NUMBER.$2"
+PASS_DIR="/tmp/loom-champion/$CHAMPION_KEY/pass-pr-$PR_NUMBER.$2"
 PASS_HEAD=$(cat "$PASS_DIR/head") && [[ "$PASS_HEAD" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] &&
   DECISION=$(cat "$PASS_DIR/decision") || { echo "Hold: missing merge decision"; exit 1; }
 HEAD_WAIVER_RE="^head-waiver $PASS_HEAD (v[0-9]+\.[0-9]+\.[0-9]+)"$'\n''(.+)$'
@@ -3932,7 +3934,7 @@ PF="/tmp/loom-champion/$CHAMPION_KEY/pin-pr-$PR_NUMBER"; PIN=; PIN_PID=; { read 
 # Only a complete decision from this PR evaluation can reach either write path.
 DECISION=; PASS_HEAD=; OID='^([0-9a-f]{40}|[0-9a-f]{64})$'
 if [[ "${2:-}" =~ ^[[:alnum:]]{8}$ ]]; then
-  PASS_DIR="${TMPDIR:-/tmp}/loom-champion-$CHAMPION_KEY-pr-$PR_NUMBER.$2"
+  PASS_DIR="/tmp/loom-champion/$CHAMPION_KEY/pass-pr-$PR_NUMBER.$2"
   if [[ -n "$(find "$PASS_DIR/head" -type f -mmin -30 2>/dev/null)" ]]; then
     PASS_HEAD=$(cat "$PASS_DIR/head" 2>/dev/null)
     DECISION=$(cat "$PASS_DIR/decision" 2>/dev/null)

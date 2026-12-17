@@ -55,7 +55,7 @@ PR_NUMBER=$1
 # pass; a cached answer is restating from memory (#4613, "Cached forge reads").
 CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
 [[ "${2:-}" =~ ^[[:alnum:]]{8}$ ]] || { echo "Hold: missing pass token"; exit 1; }
-PASS_DIR="${TMPDIR:-/tmp}/loom-champion-$CHAMPION_KEY-pr-$PR_NUMBER.$2"
+PASS_DIR="/tmp/loom-champion/$CHAMPION_KEY/pass-pr-$PR_NUMBER.$2"
 PASS_HEAD=$(cat "$PASS_DIR/head") && [[ "$PASS_HEAD" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] &&
   DECISION=$(cat "$PASS_DIR/decision") || { echo "Hold: missing merge decision"; exit 1; }
 HEAD_WAIVER_RE="^head-waiver $PASS_HEAD (v[0-9]+\.[0-9]+\.[0-9]+)"$'\n''(.+)$'
@@ -202,7 +202,7 @@ PF="/tmp/loom-champion/$CHAMPION_KEY/pin-pr-$PR_NUMBER"; PIN=; PIN_PID=; { read 
 # Only a complete decision from this PR evaluation can reach either write path.
 DECISION=; PASS_HEAD=; OID='^([0-9a-f]{40}|[0-9a-f]{64})$'
 if [[ "${2:-}" =~ ^[[:alnum:]]{8}$ ]]; then
-  PASS_DIR="${TMPDIR:-/tmp}/loom-champion-$CHAMPION_KEY-pr-$PR_NUMBER.$2"
+  PASS_DIR="/tmp/loom-champion/$CHAMPION_KEY/pass-pr-$PR_NUMBER.$2"
   if [[ -n "$(find "$PASS_DIR/head" -type f -mmin -30 2>/dev/null)" ]]; then
     PASS_HEAD=$(cat "$PASS_DIR/head" 2>/dev/null)
     DECISION=$(cat "$PASS_DIR/decision" 2>/dev/null)

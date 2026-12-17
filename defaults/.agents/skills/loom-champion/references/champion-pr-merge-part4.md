@@ -24,12 +24,12 @@ A differing byte, a local-only file, a missing or unparsable tag, or any failed 
 # Publish only the explicit result of this pass. The directory was created by
 # "0. PR facts". noclobber makes the decision write-once even on a retry.
 champion_record_merge_decision() {
-  local key common dir head record oid='^([0-9a-f]{40}|[0-9a-f]{64})$'
+  local key common pass head record oid='^([0-9a-f]{40}|[0-9a-f]{64})$'
   [[ "${CHAMPION_PASS:-}" =~ ^[[:alnum:]]{8}$ && "$PR_NUMBER" =~ ^[0-9]+$ ]] || return 1
   common=$(git rev-parse --path-format=absolute --git-common-dir) || return 1
   key=$(printf '%s\n' "$common" | sha256sum | cut -c1-12)
-  dir="${TMPDIR:-/tmp}/loom-champion-$key-pr-$PR_NUMBER.$CHAMPION_PASS"
-  head=$(cat "$dir/head") && [[ "$head" =~ $oid && "$head" == "${2:-}" ]] || return 1
+  pass="$key/pass-pr-$PR_NUMBER.$CHAMPION_PASS"
+  head=$(cat "/tmp/loom-champion/$pass/head") && [[ "$head" =~ $oid && "$head" == "${2:-}" ]] || return 1
   case "$1" in
     ordinary) [[ $# == 2 ]] || return 1; record="ordinary $head" ;;
     head-waiver) [[ $# == 4 && "$3" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && -n "$4" ]] || return 1
@@ -37,16 +37,17 @@ champion_record_merge_decision() {
     base-required) [[ $# == 3 && "$3" =~ $oid ]] || return 1; record="base-required $head $3" ;;
     *) return 1 ;;
   esac
-  (set -C; printf '%s\n' "$record" > "$dir/decision")
+  (set -C; printf '%s\n' "$record" > "/tmp/loom-champion/$pass/decision")
 }
 
 resync_waiver_eval() {
   local out rc=0 line errf why
   RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_TAG=""; RESYNC_WAIVER_RECORD=""; RESYNC_WAIVER_REASON=""
   RESYNC_WAIVER_HEAD=""; RESYNC_WAIVER_BASE=""
-  errf=$(mktemp)
-  out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>"$errf") || rc=$?
-  why=$(grep -m1 . "$errf" 2>/dev/null | head -c 300); rm -f "$errf"
+  errf=$(mktemp /tmp/loom-champion/waiver-stderr.XXXXXXXX) ||
+    { RESYNC_WAIVER_REASON="could not capture waiver diagnostics"; return 0; }
+  out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>"/tmp/loom-champion/${errf##*/}") || rc=$?
+  why=$(grep -m1 . "$errf" 2>/dev/null | head -c 300); rm -f "/tmp/loom-champion/${errf##*/}"
   local decision
   case "$rc:$out" in
     "0:RESYNC_WAIVER=ELIGIBLE"$'\n'"RESYNC_WAIVER_PIN=head"$'\n'*) decision=head-waiver ;;

@@ -3177,20 +3177,23 @@ fn a_renamed_or_removed_install_metadata_is_not_exempt() {
 }
 
 #[test]
-fn red_or_pending_checks_take_the_lane_without_a_comment_or_label() {
+fn direct_and_queue_waivers_require_green_checks_on_the_proven_head() {
     for why in [
-        "LOOM-CHECKS-RED aaaa build",
+        "LOOM-CHECKS-RED aaaa optional-lint",
         "LOOM-CHECKS-TIMEOUT aaaa build",
+        "checks unreadable",
     ] {
-        let fx = Fx::new(Checks::NotGreen(why.to_string()), Ok(()));
-        let out = land(&Fake::ok(), &fx, 1);
-        assert_eq!(out.word(), "handed-to-lane");
-        assert!(out.reason().contains(why), "{out:?}");
-        assert!(
-            fx.merged.take().is_none()
-                && fx.comments.borrow().is_empty()
-                && fx.labels.borrow().is_empty()
-        );
+        for mode in [MergeMode::Direct, MergeMode::Queue] {
+            let fx = Fx::new(Checks::NotGreen(why.into()), Ok(()));
+            let out = super::land(&Fake::ok(), &fx, 1, mode);
+            assert!(
+                matches!(&out, Waived::Lane(reason) if reason.contains(why)),
+                "{mode:?}: {out:?}"
+            );
+            assert!(fx.merged.take().is_none());
+            assert!(fx.comments.borrow().is_empty());
+            assert!(fx.labels.borrow().is_empty());
+        }
     }
 }
 

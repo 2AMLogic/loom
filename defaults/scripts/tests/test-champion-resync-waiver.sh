@@ -36,7 +36,10 @@ export TMPDIR="$WORK/tmp"
 mkdir -p "$TMPDIR" "$WORK/repo"
 git init -q -b main "$WORK/repo"
 cd "$WORK/repo" || exit 1
-CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
+source "$TEST_DIR/lib/champion-merge-pass.sh"
+CHAMPION_STATE_DIR=$(champion_test_state_dir) || exit 1
+trap 'rm -rf "$WORK" "$CHAMPION_STATE_DIR"' EXIT
+CHAMPION_KEY=${CHAMPION_STATE_DIR##*/}
 
 # --- extract the shipped code -------------------------------------------------
 SRC="$WORK/src.sh"
@@ -161,7 +164,7 @@ printf 'RESYNC_WAIVER=CONTENT_VERIFIED\nRESYNC_WAIVER_TAG=v1.2.3\nRESYNC_WAIVER_
 waived=$(new_pass)
 ordinary=$(new_pass)
 EVAL_PASS="$waived" run_eval >/dev/null
-pass_dir="$TMPDIR/loom-champion-$CHAMPION_KEY-pr-7.$waived"
+pass_dir="$CHAMPION_STATE_DIR/pass-pr-7.$waived"
 assert_eq "base-required $PROOF_HEAD $PROOF_BASE" "$(cat "$pass_dir/decision")" "the waiver decision binds both revisions"
 record_ordinary() {
     PR_NUMBER=7 CHAMPION_PASS="$1" bash -c 'source "$1"; champion_record_merge_decision ordinary "$2"' _ "$SRC" "$PROOF_HEAD"
@@ -191,7 +194,7 @@ assert_contains "$(cat "$TEST_WRITES")" "merge 7 --auto --expected-head $PROOF_H
 # Read the actual Step 2 decision in another shell before posting its comment.
 awk '/^PASS_HEAD=\$\(cat "\$PASS_DIR\/head"/{on=1} /^PR_DATA=/{on=0} on{print}' "$CHAMPION_MD" > "$WORK/comment-decision.sh"
 comment_bullet() {
-    PASS_DIR="$TMPDIR/loom-champion-$CHAMPION_KEY-pr-7.$1" bash -c '
+    PASS_DIR="$CHAMPION_STATE_DIR/pass-pr-7.$1" bash -c '
         source "$1" && printf "%s\n" "$RESYNC_BULLET"
     ' _ "$WORK/comment-decision.sh"
 }
@@ -218,7 +221,7 @@ printf 'base-required %s\n' "$PROOF_HEAD" > "$pass_dir/decision"
 assert_blocked "$waived"
 rm "$pass_dir/decision"
 RESYNC_WAIVER_RESULT=ELIGIBLE assert_blocked "$waived"
-touch -t 202001010000 "$TMPDIR/loom-champion-$CHAMPION_KEY-pr-7.$ordinary/head"
+touch -t 202001010000 "$CHAMPION_STATE_DIR/pass-pr-7.$ordinary/head"
 assert_blocked "$ordinary"
 
 echo "--- docs ---"

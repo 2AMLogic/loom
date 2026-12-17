@@ -2425,8 +2425,10 @@ In direct mode, the daemon records `landed-by-daemon` and posts the waiver
 comment when GitHub confirms the merge commit returned by its own pinned write.
 A concurrent merge or a merge observed through an older helper without a write
 receipt ends as `already-terminal` and skips review handback. In queue mode,
-`verified-for-queue` identifies the head covered by a standing waiver. The queue
-checks that head and applies its usual approval, hold and required-check gates.
+the daemon returns `verified-for-queue` only when CI is green on the head
+covered by the standing waiver. If an optional check fails, checks are pending
+or their result is unreadable, the queue still requires Champion clearance.
+Its usual approval, hold and required-check gates apply to the proven head.
 
 The merge comment and status line record the tag, file count and
 `gate_paths_included`. The daemon log also records `retired_removed`.

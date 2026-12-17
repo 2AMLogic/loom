@@ -394,6 +394,16 @@ fn tree_mode(
     Err("empty tree path".into())
 }
 
+/// Only a successful snapshot for the requested commit can authorize a waiver.
+fn wait_checks_verdict(head: &str, success: bool, stdout: &[u8]) -> Checks {
+    let text = String::from_utf8_lossy(stdout);
+    match text.trim() {
+        "" => Checks::NotGreen("no verdict from wait-checks".into()),
+        line if success && line.strip_prefix("LOOM-CHECKS-GREEN ") == Some(head) => Checks::Green,
+        line => Checks::NotGreen(line.into()),
+    }
+}
+
 impl Landing for Gh<'_> {
     fn supports_base_pin(&self) -> bool {
         // An installed helper accepting two flags cannot add a base
@@ -416,12 +426,9 @@ impl Landing for Gh<'_> {
             "0",
         ])
         .current_dir(self.root);
-        let out = output_tracked("workspace_resync_waiver_checks", &mut cmd);
-        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        match text.as_deref().map(str::trim) {
-            Ok(t) if t.starts_with("LOOM-CHECKS-GREEN") => Checks::Green,
-            Ok(t) if !t.is_empty() => Checks::NotGreen(t.to_string()),
-            _ => Checks::NotGreen("no verdict from wait-checks".to_string()),
+        match output_tracked("workspace_resync_waiver_checks", &mut cmd) {
+            Ok(out) => wait_checks_verdict(head, out.status.success(), &out.stdout),
+            Err(e) => Checks::NotGreen(format!("wait-checks failed: {e}")),
         }
     }
 
@@ -677,6 +684,22 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
 mod tests {
     use super::tree_mode;
     use serde_json::json;
+
+    #[test]
+    fn waiver_accepts_only_a_successful_green_snapshot_for_the_proven_head() {
+        use super::{wait_checks_verdict, Checks};
+        let green = b"LOOM-CHECKS-GREEN aaaa\n";
+        assert_eq!(wait_checks_verdict("aaaa", true, green), Checks::Green);
+        for (success, out) in [
+            (false, green.as_slice()),
+            (true, b"LOOM-CHECKS-GREEN bbbb"),
+            (true, b"LOOM-CHECKS-GREEN"),
+            (true, b"LOOM-CHECKS-NONE aaaa"),
+            (true, b""),
+        ] {
+            assert!(matches!(wait_checks_verdict("aaaa", success, out), Checks::NotGreen(_)));
+        }
+    }
 
     #[cfg(unix)]
     #[test]

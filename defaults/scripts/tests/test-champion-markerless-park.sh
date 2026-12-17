@@ -123,6 +123,9 @@ echo "MERGE $*" >>"$STUB_LOG"; exit "${MERGE_STUB_RC:-0}"
 S
 chmod +x "$WORK"/bin/* "$WORK/.loom/scripts/"*.sh
 
+CHAMPION_STATE_DIR=$(cd "$WORK" && PATH="$WORK/bin:$PATH" champion_test_state_dir) || exit 1
+trap 'rm -rf "$WORK" "$CHAMPION_STATE_DIR"' EXIT
+
 reset() { : >"$STUB_LOG"; }
 line() { echo "LOOM-CHAMPION-HOLD state=$1 pr=42 detail=${2:--}"; }
 
@@ -134,7 +137,7 @@ echo JANITOR-FELL-THROUGH; done" 2>&1)
 }
 run_step3() { # <classify line> [rc]
     local pass
-    pass=$(cd "$WORK" && PATH="$WORK/bin:$PATH" champion_test_ordinary_pass 42 1111111111111111111111111111111111111111)
+    pass=$(champion_test_ordinary_pass 42 1111111111111111111111111111111111111111)
     out=$(cd "$WORK" && FIX_HC="$1" FIX_HC_RC="${2:-0}" PATH="$WORK/bin:$PATH" \
         env -u EXPECTED_HEAD bash -c "$STEP3" step3 42 "$pass" 2>&1)
 }
