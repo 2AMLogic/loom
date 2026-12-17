@@ -1593,6 +1593,10 @@ jobs:
         run: cd "$FIXTURE" && bash .loom/scripts/verify-install.sh check-links
 
       # component: Compatibility Contract
+      - name: Check guard dispatch during the upgrade from v0.20.146
+        if: ${{ !cancelled() }}
+        run: bash tests/install/test-guard-first-resync.sh
+
       # #10716 (tracker #10698 D3/D4): prove the two claims across adjacent
       # releases. A: the previous release's installed files against this
       # daemon (skipped when SUPPORTS_INSTALLED declares the break). B: this
