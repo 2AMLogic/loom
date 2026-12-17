@@ -541,7 +541,26 @@ printf '[build]\ntarget-dir = "/dev/shm/from-repo-config"\n' > "$TMPFS_CFG/repo/
 printf '[build]\ntarget-dir = "/dev/shm/from-ancestor"\n'    > "$TMPFS_CFG/anc/.cargo/config.toml"
 printf '[build]\ntarget-dir = "/dev/shm/from-cargo-home"\n'  > "$TMPFS_CFG/home/config.toml"
 printf '[build]\ntarget-dir = "%s/target"\n' "$TMPFS_CWD"    > "$TMPFS_CFG/ondisk/.cargo/config.toml"
-printf '[build]\ntarget-dir = "/dev/shm/from-relative"\n'    > "$TMPFS_CFG/rel/.cargo/config.toml"
+printf '[build]\ntarget-dir = "target"\n'                    > "$TMPFS_CFG/rel/.cargo/config.toml"
+
+# Give each source its own RAM mount. In ondisk, ignoring the inline
+# CARGO_BUILD_TARGET_DIR would select the disk-backed config and allow.
+printf 'tmpfs %s tmpfs rw 0 0\n' "$fixture_mount/cfg/rel/target" \
+    "$fixture_mount/cfg/ondisk/ramtarget" >> "$TMPFS_FIXTURE_MOUNTS"
+assert_tmpfs_deny "a relative repo config selects its RAM-backed target" \
+    'cargo build' "$TMPFS_CFG/rel"
+assert_tmpfs_deny "a relative inline CARGO_BUILD_TARGET_DIR selects RAM over a disk-backed config" \
+    'CARGO_BUILD_TARGET_DIR=ramtarget cargo build' "$TMPFS_CFG/ondisk"
+
+# A worker can export a disk-backed CARGO_TARGET_DIR before the hook starts.
+assert_tmpfs_allow "an inherited disk CARGO_TARGET_DIR shadows the relative repo config" \
+    'cargo build' "$TMPFS_CFG/rel" CARGO_TARGET_DIR=disk
+assert_tmpfs_allow "an inherited disk CARGO_TARGET_DIR shadows inline CARGO_BUILD_TARGET_DIR" \
+    'CARGO_BUILD_TARGET_DIR=ramtarget cargo build' "$TMPFS_CFG/ondisk" CARGO_TARGET_DIR=disk
+assert_tmpfs_deny "an inline CARGO_TARGET_DIR replaces the inherited disk target" \
+    'CARGO_TARGET_DIR=ramtarget cargo build' "$TMPFS_CFG/ondisk" CARGO_TARGET_DIR=disk
+assert_tmpfs_deny "a target-dir flag replaces the inherited disk target" \
+    'cargo build --target-dir ramtarget' "$TMPFS_CFG/ondisk" CARGO_TARGET_DIR=disk
 
 assert_tmpfs_deny "a pre-existing repo-local .cargo/config.toml target-dir denies" \
     "cargo build" "$TMPFS_CFG/repo"
