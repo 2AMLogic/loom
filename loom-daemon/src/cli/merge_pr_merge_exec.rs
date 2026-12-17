@@ -19,9 +19,10 @@ use std::io::Write;
 
 use anyhow::Result;
 
+use crate::forge_merge_queue::mode::{resolve_merge_mode, MergeMode};
 use crate::merge_pr::merge_exec::{
-    execute, Inputs, Outcome, SystemHost, DEFAULT_INITIAL_DELAY_SECS, DEFAULT_MAX_RETRIES,
-    DEFAULT_VERIFY_RETRY_DELAY_SECS,
+    execute, ExecutionResult, Inputs, Outcome, SystemHost, DEFAULT_INITIAL_DELAY_SECS,
+    DEFAULT_MAX_RETRIES, DEFAULT_VERIFY_RETRY_DELAY_SECS,
 };
 use crate::telemetry::trace::journal::forge_output::{record_ambient, ForgeOutput};
 
@@ -38,6 +39,10 @@ pub(crate) struct MergeExecArgs {
     /// Optimistic-concurrency head SHA precondition (`$MERGE_PRECONDITION_SHA`).
     #[arg(long, value_name = "SHA", default_value = "")]
     precondition_sha: String,
+
+    /// Base SHA used by the waiver. Re-read it before every merge attempt.
+    #[arg(long, value_name = "SHA")]
+    expected_base: Option<String>,
 
     /// Repository merge method (`squash`, `merge`, `rebase`).
     #[arg(long, value_name = "METHOD", default_value = "squash")]
@@ -78,10 +83,20 @@ pub(crate) struct MergeExecArgs {
 
 impl MergeExecArgs {
     pub(crate) fn run(self) -> Result<()> {
+        let mode_hold = if self.expected_base.is_some() {
+            match resolve_merge_mode(std::path::Path::new(&self.repo_root)) {
+                Ok(mode) if mode.mode == MergeMode::Direct => None,
+                Ok(_) => Some("a base-pinned merge requires direct mode".to_string()),
+                Err(err) => Some(format!("merge mode unreadable: {err}")),
+            }
+        } else {
+            None
+        };
         let inputs = Inputs {
             repo: self.repo,
             pr_number: self.pr,
             precondition_sha: self.precondition_sha,
+            expected_base: self.expected_base,
             merge_method: self.merge_method,
             max_retries: self.max_retries,
             initial_delay_secs: self.delay,
@@ -90,7 +105,16 @@ impl MergeExecArgs {
         };
         let host =
             SystemHost::new(self.forge_helpers, self.forge_type, self.gh_cmd, self.repo_root);
-        let result = execute(&inputs, &host);
+        let result = if let Some(reason) = mode_hold {
+            ExecutionResult {
+                records: Vec::new(),
+                outcome: Outcome::HeldBase {
+                    warning: format!("Merge held: {reason}").into_bytes(),
+                },
+            }
+        } else {
+            execute(&inputs, &host)
+        };
         if let (Outcome::Merged { .. }, Ok(pr)) = (&result.outcome, inputs.pr_number.parse()) {
             record_ambient(&ForgeOutput::Merged(pr));
         }

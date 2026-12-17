@@ -146,6 +146,8 @@
 #                          self-sync retry is declined (its check reads only the
 #                          merge commit's parents, never its tree), so a fresh
 #                          evaluation of the new head always comes first.
+#   --expected-base <sha>  With --expected-head, require verified direct mode
+#                          and check the proven base before every merge attempt.
 #
 # By default, the local worktree AND the local branch it held are cleaned up
 # after a successful merge (#4100). Pass --no-cleanup-worktree to skip both
@@ -227,6 +229,7 @@
 #       pending or red (#12063 slice 2). On a strict base, merge-exec may
 #       update a BEHIND head once before this hold so CI runs on the new head
 #       (#17231). The shell fallback leaves the branch update to its owner.
+#       A base-pinned merge also exits 5 when the base cannot be verified.
 #   7 = held by a sequencing order (#11330): the PR carries loom:pr +
 #       loom:sequenced and no other blocker. Prints `LOOM-SEQUENCED-HOLD
 #       pr=<N> after=<M>`; the predecessor landing clears it (#9378). Re-queue
@@ -437,13 +440,14 @@ CLEANUP_PRIMARY_CHECKOUT=true; DRY_RUN=false; WORKTREE_PATH_OVERRIDE=""; REMOVE_
 # _check_required_checks may merge over missing/pending (never red). MERGE_METHOD_REQUESTED (#8845): explicit
 # --merge-method override, resolved against REPO_MERGE_METHOD once parsing is done.
 # ALLOW_STALE_CHECKS (#16144): --release-hold only; skips its stale-check guard.
-RELEASE_HOLD=false; ALLOW_STALE_CHECKS=false; ALLOW_UNAPPROVED=false; ALLOW_RED_TREE=false; ALLOW_RED_REQUIRED=(); ALLOW_MISSING_REQUIRED=(); MERGE_METHOD_REQUESTED=""; EXPECTED_HEAD_SHA=""
+RELEASE_HOLD=false; ALLOW_STALE_CHECKS=false; ALLOW_UNAPPROVED=false; ALLOW_RED_TREE=false; ALLOW_RED_REQUIRED=(); ALLOW_MISSING_REQUIRED=(); MERGE_METHOD_REQUESTED=""; EXPECTED_HEAD_SHA=""; EXPECTED_BASE_SHA=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --cleanup-worktree|--cleanup-primary) shift ;;  # no-ops, both cleanups are now the default (one arm: #11859 offset)
     --no-cleanup-worktree) CLEANUP_WORKTREE=false; shift ;;
     --expected-head) [[ $# -ge 2 && "$2" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || error "--expected-head requires a full lowercase hex commit SHA (40 or 64 chars)"; EXPECTED_HEAD_SHA="$2"; shift 2 ;;
+    --expected-base) [[ $# -ge 2 && "$2" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || error "--expected-base requires a full lowercase hex commit SHA (40 or 64 chars)"; EXPECTED_BASE_SHA="$2"; shift 2 ;;
     --no-cleanup-primary) CLEANUP_PRIMARY_CHECKOUT=false; shift ;;
     # The two --worktree-path arms are joined onto one line each.
     --worktree-path) [[ $# -lt 2 ]] && error "--worktree-path requires a value"; WORKTREE_PATH_OVERRIDE="$2"; shift 2 ;;
@@ -468,8 +472,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ -z "$PR_NUMBER" ]] && error "Usage: merge-pr.sh <pr-number> [--no-cleanup-worktree] [--no-cleanup-primary] [--worktree-path <dir>] [--remove-ignored] [--dry-run] [--auto] [--allow-stacked-children] [--allow-unapproved] [--allow-red-tree] [--allow-red-required <context>]... [--allow-missing-required <context>]... [--release-hold] [--allow-stale-checks] [--merge-method squash|merge|rebase] [--expected-head <sha>]"
+[[ -z "$PR_NUMBER" ]] && error "Usage: merge-pr.sh <pr-number> [--no-cleanup-worktree] [--no-cleanup-primary] [--worktree-path <dir>] [--remove-ignored] [--dry-run] [--auto] [--allow-stacked-children] [--allow-unapproved] [--allow-red-tree] [--allow-red-required <context>]... [--allow-missing-required <context>]... [--release-hold] [--allow-stale-checks] [--merge-method squash|merge|rebase] [--expected-head <sha> [--expected-base <sha>]]"
 [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || error "PR number must be numeric: $PR_NUMBER"
+[[ -z "$EXPECTED_BASE_SHA" || -n "$EXPECTED_HEAD_SHA" ]] || error "--expected-base requires --expected-head"
 # #16144: the stale-check override exists only for --release-hold. On its own it is an error, not a silent no-op: the normal merge flow has no such guard to override (#12063), and a flag accepted-and-ignored would tell an operator a guard ran.
 [[ "$ALLOW_STALE_CHECKS" != "true" || "$RELEASE_HOLD" == "true" ]] || error "--allow-stale-checks is valid only together with --release-hold (#16144): the normal merge flow has no stale-check guard to override (#12063). Nothing was done."
 
@@ -1504,8 +1509,15 @@ _execute_merge_and_verify() {
   local out="" rc=0 nl=$'\n' seen=false sentinel="" payload="" payload_started=false line level text
   local pre_lines=() help valid=true
   if ! help="$("$bin" merge-pr --help 2>/dev/null)" || ! grep -Eq '^[[:blank:]]+merge-exec([[:blank:]]|$)' <<<"$help"; then
+    [[ -z "$EXPECTED_BASE_SHA" ]] || error "A base-pinned merge requires 'merge-pr merge-exec --expected-base'. $(_mp_daemon_roll_hint merge-pr "$bin")"
     warning "PR #$PR_NUMBER: 'merge-pr merge-exec' unavailable on '$bin'; falling back to the shell merge loop. $(_mp_daemon_roll_hint merge-pr "$(command -v "$bin" 2>/dev/null || true)")"
     return 0
+  fi
+  if [[ -n "$EXPECTED_BASE_SHA" ]]; then
+    if ! help="$("$bin" merge-pr merge-exec --help 2>/dev/null)" || ! grep -Eq '^[[:blank:]]+--expected-base([[:blank:]]|$)' <<<"$help"; then
+      error "A base-pinned merge requires 'merge-pr merge-exec --expected-base'. $(_mp_daemon_roll_hint merge-pr "$bin")"
+    fi
+    base+=(--expected-base "$EXPECTED_BASE_SHA")
   fi
   out="$("$bin" "${base[@]}" 2>/dev/null)" || rc=$?
   while IFS= read -r line || [[ -n "$line" ]]; do

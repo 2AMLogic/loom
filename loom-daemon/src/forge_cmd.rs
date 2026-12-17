@@ -89,6 +89,32 @@ use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 /// where it was — only the execution management is now shared.
 pub(crate) const FORGE_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Read the current target of a GitHub PR's base ref. The PR's own base SHA
+/// can lag behind the branch tip while GitHub refreshes the merge commit.
+pub(crate) fn github_pr_base_tip(
+    repo: &str,
+    pr: &Value,
+    read: impl FnOnce(&str) -> Result<Value, String>,
+) -> Result<String, String> {
+    let branch = pr
+        .pointer("/base/ref")
+        .and_then(Value::as_str)
+        .ok_or("PR has no base ref")?;
+    crate::refname::check_refname(branch).map_err(|err| err.to_string())?;
+    let reference = format!("refs/heads/{branch}");
+    let response = read(&format!("repos/{repo}/git/ref/heads/{branch}"))?;
+    if response["ref"].as_str() != Some(reference.as_str())
+        || response["object"]["type"] != "commit"
+    {
+        return Err(format!("GitHub did not return a commit for {reference}"));
+    }
+    response["object"]["sha"]
+        .as_str()
+        .filter(|sha| matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{reference} has no valid commit SHA"))
+}
+
 /// Exit code the native subcommands use to signal "this forge is not handled
 /// natively; fall back to the shell path". Distinct from a genuine failure
 /// (exit 1) so `merge-pr.sh` can tell a Gitea decline from a GitHub auto-merge

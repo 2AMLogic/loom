@@ -52,10 +52,6 @@ cat > "$TMP/bin/gh" <<S
 #!/usr/bin/env bash
 C="$TMP/comments"
 case "\$*" in
-  *"--json headRefOid,baseRefOid"*)
-    base="\${FAKE_BASE:-base}"
-    [[ ! -s "$TMP/queue-call" ]] || base="\${FAKE_AFTER_QUEUE_BASE:-\$base}"
-    echo "\${FAKE_HEAD:-deadbeef} \$base" ;;
   *"--json headRefOid"*) echo "\${FAKE_HEAD:-deadbeef}" ;;
   *"--json comments"*) cat "\$C" 2>/dev/null ;;
   "pr comment"*) shift 2; while [ \$# -gt 0 ]; do [ "\$1" = --body ] && { printf '%s\n' "\$2" >> "\$C"; shift; }; shift; done ;;
@@ -113,19 +109,28 @@ check "MERGED (by the queue) -> merge-pr.sh not run, silent" \
 
 echo "--- resync waiver applies to its proven head and base ---"
 export RESYNC_WAIVER_RESULT=ELIGIBLE RESYNC_WAIVER_HEAD=deadbeef RESYNC_WAIVER_BASE=base
-run_case 'LOOM-MERGE-QUEUE-DIRECT' '' 0
-check "queue receives the proven waiver head" grep -Fq -- "--approved-sha deadbeef" "$TMP/queue-call"
-check "direct merge receives the proven waiver head" has "DIRECT_MERGE_CALLED 42 --auto --expected-head deadbeef"
+DIRECT_MODE='merge-queue: mode=direct source=default execution=enabled'
+QUEUE_MODE='merge-queue: mode=queue source=config execution=enabled'
+run_case 'LOOM-MERGE-QUEUE-DIRECT' '' 0 "$DIRECT_MODE"
+check "a waiver uses read-only mode resolution" test ! -s "$TMP/queue-call"
+check "direct merge receives the proven revisions" has "DIRECT_MERGE_CALLED 42 --auto --expected-head deadbeef --expected-base base"
 
-FAKE_BASE=new-base run_case 'LOOM-MERGE-QUEUE-DIRECT' '' 0
-check "a moved base blocks queue admission" test ! -s "$TMP/queue-call"
-check "a moved base blocks direct merge" hasnt DIRECT_MERGE_CALLED
-check "a moved base requires re-evaluation" has "CHAMPION-MERGE-OUTCOME pr=42 rc=9"
+EXPECTED_HEAD=new-head run_case 'LOOM-MERGE-QUEUE-DIRECT' '' 0 "$DIRECT_MODE"
+check "a waiver conflicting with the approved head requires re-evaluation" \
+  eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-MERGE-OUTCOME pr=42 rc=9"'
 
-FAKE_AFTER_QUEUE_BASE=new-base run_case 'LOOM-MERGE-QUEUE-DIRECT' '' 0
-check "queue resolution saw the original base" test -s "$TMP/queue-call"
-check "a base change during queue resolution blocks direct merge" hasnt DIRECT_MERGE_CALLED
-check "direct merge defers for a fresh evaluation" has "CHAMPION-MERGE-OUTCOME pr=42 rc=9"
+run_case 'LOOM-MERGE-QUEUE-HANDED-OFF pr=42 head=deadbeef' '' 7 "$QUEUE_MODE"
+check "queue mode writes no head-only grant even with the proven revisions" test ! -s "$TMP/queue-call"
+check "queue mode keeps the waiver hold" \
+  eval 'hasnt DIRECT_MERGE_CALLED && has "Kept-set hold applies" && has "CHAMPION-MERGE-OUTCOME pr=42 rc=7"'
+
+RESYNC_WAIVER_BASE=new-base run_case 'LOOM-MERGE-QUEUE-QUEUED pr=42 head=deadbeef' '' 7 "$QUEUE_MODE"
+check "an updated proof for the same head in queue mode still reaches neither merge operation" \
+  eval 'test ! -s "$TMP/queue-call" && hasnt DIRECT_MERGE_CALLED'
+
+run_case 'LOOM-MERGE-QUEUE-DIRECT' '' 0 "$DIRECT_MODE" 2
+check "an unreadable mode neither enqueues nor attempts a direct merge" \
+  eval 'test ! -s "$TMP/queue-call" && hasnt DIRECT_MERGE_CALLED'
 unset RESYNC_WAIVER_RESULT RESYNC_WAIVER_HEAD RESYNC_WAIVER_BASE
 
 echo "--- old daemon without \`step\` (#10628) ---"

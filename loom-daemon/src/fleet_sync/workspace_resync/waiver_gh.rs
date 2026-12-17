@@ -12,6 +12,8 @@ use serde_json::Value;
 
 use super::waiver::{self, Checks, File, Kind, Landing, Pr, Source, Waived};
 use crate::cmd_out::CmdOutcome;
+use crate::forge_cmd::github_pr_base_tip;
+use crate::forge_merge_queue::mode::{resolve_merge_mode, MergeMode};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 use crate::self_spawn_log::output_tracked;
 
@@ -130,7 +132,9 @@ impl Source for Gh<'_> {
         Ok(Pr {
             title: v["title"].as_str().ok_or("no title")?.to_string(),
             head_sha: v["head"]["sha"].as_str().ok_or("no head")?.to_string(),
-            base_sha: v["base"]["sha"].as_str().unwrap_or_default().to_string(),
+            base_sha: github_pr_base_tip(self.nwo, &v, |path| {
+                self.json("resync_waiver.base_tip", path)
+            })?,
             changed_files: usize::try_from(v["changed_files"].as_u64().ok_or("no count")?)
                 .map_err(|e| e.to_string())?,
         })
@@ -476,13 +480,19 @@ impl Landing for Gh<'_> {
         .map(|_| ())
     }
 
-    fn merge(&self, number: u32, head: &str) -> Result<(), String> {
+    fn merge(&self, number: u32, head: &str, base: &str) -> Result<(), String> {
         let script = self.root.join(".loom/scripts/merge-pr.sh");
         if !script.is_file() {
             return Err("the repo has no .loom/scripts/merge-pr.sh".to_string());
         }
         let out = Command::new(script)
-            .args([&number.to_string(), "--expected-head", head])
+            .args([
+                &number.to_string(),
+                "--expected-head",
+                head,
+                "--expected-base",
+                base,
+            ])
             .current_dir(self.root)
             .stdin(Stdio::null())
             .output()
@@ -498,6 +508,11 @@ impl Landing for Gh<'_> {
 
 /// The production `waive` hook.
 pub fn waive(root: &Path, nwo: &str, number: u32) -> Waived {
+    match resolve_merge_mode(root) {
+        Ok(mode) if mode.mode == MergeMode::Direct => {}
+        Ok(_) => return Waived::Lane("resync waiver requires direct merge mode".to_string()),
+        Err(err) => return Waived::Lane(format!("merge mode unreadable: {err}")),
+    }
     // The label, comment and merge below are daemon forge writes: scoped by
     // `write_scope` (#9548) here too, not only by the pass that calls this.
     if !crate::write_scope::gate_repo_with(

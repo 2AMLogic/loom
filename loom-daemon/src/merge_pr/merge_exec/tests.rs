@@ -65,6 +65,11 @@ impl Host for FakeHost {
         }
     }
 
+    fn get_git_ref(&self, path: &str) -> Result<Value, String> {
+        assert_eq!(path, "repos/owner/repo/git/ref/heads/main");
+        serde_json::from_str(&self.get_pr_nocache("", "")).map_err(|err| err.to_string())
+    }
+
     fn update_branch(
         &self,
         repo: &str,
@@ -266,6 +271,75 @@ fn base_modified_backs_off_5_then_10_then_fails_on_third_attempt() {
                 .to_vec()
         }
     );
+}
+
+const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PR_WITH_STALE_BASE: &str = r#"{"merged":false,"base":{"ref":"main","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"head":{"sha":"abc123"}}"#;
+const PROVEN_BASE: &str = r#"{"ref":"refs/heads/main","object":{"type":"commit","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#;
+const MOVED_BASE: &str = r#"{"ref":"refs/heads/main","object":{"type":"commit","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#;
+
+fn base_pinned_inputs() -> Inputs {
+    Inputs {
+        expected_base: Some(BASE.into()),
+        ..default_inputs()
+    }
+}
+
+#[test]
+fn base_pinned_merge_holds_before_any_write_if_base_is_changed_or_unreadable() {
+    for snapshot in [MOVED_BASE, "{}", "malformed"] {
+        let host = FakeHost::new(vec![], vec![PR_WITH_STALE_BASE, snapshot]);
+        let res = execute(&base_pinned_inputs(), &host);
+        assert_eq!(res.exit_code(), 5);
+        assert!(host.merge_calls.borrow().is_empty());
+        assert!(matches!(res.outcome, Outcome::HeldBase { .. }));
+    }
+}
+
+#[test]
+fn base_pinned_merge_never_retries_an_explicit_base_refusal() {
+    let host = FakeHost::new(
+        vec![err_call(
+            b"Base branch was modified. Review and try the merge again.",
+        )],
+        vec![PR_WITH_STALE_BASE, PROVEN_BASE, PR_WITH_STALE_BASE],
+    );
+    let res = execute(&base_pinned_inputs(), &host);
+    assert_eq!(res.exit_code(), 5);
+    assert_eq!(host.merge_calls.borrow().len(), 1);
+    assert!(host.sleeps.borrow().is_empty());
+    assert!(matches!(res.outcome, Outcome::HeldBase { .. }));
+}
+
+#[test]
+fn base_pinned_merge_checks_base_again_after_waiting_on_a_concurrent_merge() {
+    let host = FakeHost::new(
+        vec![err_call(b"Merge already in progress (HTTP 405)")],
+        vec![
+            PR_WITH_STALE_BASE,
+            PROVEN_BASE,
+            PR_WITH_STALE_BASE,
+            PR_WITH_STALE_BASE,
+            PR_WITH_STALE_BASE,
+            MOVED_BASE,
+        ],
+    );
+    let res = execute(&base_pinned_inputs(), &host);
+    assert_eq!(res.exit_code(), 5);
+    assert_eq!(host.merge_calls.borrow().len(), 1);
+    assert_eq!(*host.sleeps.borrow(), vec![5]);
+    assert!(matches!(res.outcome, Outcome::HeldBase { .. }));
+}
+
+#[test]
+fn base_pinned_merge_with_the_proven_base_keeps_the_forge_head_precondition() {
+    let host =
+        FakeHost::new(vec![ok_call()], vec![PR_WITH_STALE_BASE, PROVEN_BASE, r#"{"merged":true}"#]);
+    let res = execute(&base_pinned_inputs(), &host);
+    assert_eq!(res.exit_code(), 0);
+    let calls = host.merge_calls.borrow();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].2, "abc123");
 }
 
 #[test]

@@ -42,6 +42,10 @@ assert_not_contains "$(cat "$SRC")" "gh api" "the wrapper holds no second copy o
 STUB="$WORK/loom-daemon"
 cat >"$STUB" <<'STUBEOF'
 #!/usr/bin/env bash
+if [ "$*" = "forge merge-queue mode" ]; then
+    printf 'merge-queue: mode=%s source=config execution=enabled\n' "${FAKE_MODE:-direct}"
+    exit "${FAKE_MODE_RC:-0}"
+fi
 [ "$1 $2" = "forge resync-waiver" ] || exit 2
 [ -f "$FX/stdout" ] && cat "$FX/stdout"
 [ -f "$FX/stderr" ] && cat "$FX/stderr" >&2
@@ -75,6 +79,10 @@ assert_contains "$out" "|v0.19.1209|" "the tag is carried through"
 assert_contains "$out" ".loom/scripts/spawn-claude.sh: aaa111" "the record lists each file with its blob SHA"
 assert_contains "$out" ".loom/scripts/guard-foo.sh: bbb222" "the record lists every kept-set file"
 assert_eq "" "$(reason_of "$out")" "an ELIGIBLE answer carries no reason"
+out="$(FAKE_MODE=queue run_eval)"
+assert_eq "NOT ELIGIBLE" "$(result_of "$out")" "queue mode retains the kept-set hold"
+assert_contains "$out" "resync waiver requires verified direct merge mode" "queue refusal explains the hold"
+assert_eq "NOT ELIGIBLE" "$(result_of "$(FAKE_MODE_RC=2 run_eval)")" "an unreadable mode retains the hold"
 
 echo "--- everything else fails closed ---"
 sed -i.bak '/^RESYNC_WAIVER_BASE=/d' "$FX/stdout"

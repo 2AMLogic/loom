@@ -245,6 +245,10 @@ impl Host for RecordingHost<'_> {
             .unwrap_or_else(|| "{}".to_string())
     }
 
+    fn get_git_ref(&self, path: &str) -> Result<serde_json::Value, String> {
+        panic!("unpinned differential must not read {path}");
+    }
+
     fn update_branch(
         &self,
         _repo: &str,
@@ -624,9 +628,10 @@ source "$repo_root/funcs.sh"
 REPO_NWO=owner/repo
 PR_NUMBER=42
 MERGE_PRECONDITION_SHA=aaaa1111bbbb2222cccc3333dddd4444eeee5555
+EXPECTED_BASE_SHA="${TEST_EXPECTED_BASE_SHA:-}"
 REPO_MERGE_METHOD=squash
 FORGE_TYPE=github
-GH=gh
+GH="${TEST_GH:-gh}"
 export REPO_ROOT="$repo_root"
 _LOOM_FORGE_HELPERS_LIB_DIR="$(dirname "$helpers")"
 SCRIPT_DIR="$repo_root"
@@ -670,6 +675,7 @@ forge_merge_pr() {
       return 1
       ;;
     bad_state) echo "Base branch was modified"; return 1 ;;
+    base_refusal) echo "Base branch was modified. Review and try the merge again."; return 1 ;;
     req_check)
       echo "Required status check \"ci/unit\" is pending"
       return 1
@@ -696,6 +702,7 @@ forge_merge_pr() {
 forge_get_pr_nocache() {
   case "${TEST_MODE:-ok}" in
     ok) echo '{"merged":true,"merged_at":"2026-12-02T12:34:56Z"}' ;;
+    base_refusal) echo '{"merged":false,"base":{"ref":"main","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' ;;
     bad_state) echo "upstream temporarily unavailable" ;;
     head_moved) echo '{"merged":false,"head":{"sha":"9999888877776666555544443333222211110000"}}' ;;
     strict_behind|strict_update_race|strict_old_helper)
@@ -810,6 +817,48 @@ fn live_wrapper_drives_real_binary_for_every_outcome() {
 /// is ONE `forge_update_branch_pinned` pinned to the gated head, then the HOLD
 /// sentinel — exit 5, the same silent re-queue as any hold, and never a
 /// second merge call.
+#[test]
+fn live_wrapper_keeps_the_base_pin_through_a_forge_refusal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let helpers = write_stub_forge_helpers(tmp.path());
+    let gh = tmp.path().join("gh");
+    fs::write(
+        &gh,
+        r#"#!/bin/bash
+[[ "$*" == "api repos/owner/repo/git/ref/heads/main" ]] || exit 1
+printf '{"ref":"refs/heads/main","object":{"type":"commit","sha":"%s"}}\n' "$TEST_LIVE_BASE"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let base = "bbbb1111cccc2222dddd3333eeee4444ffff5555";
+    let writes = tmp.path().join("writes");
+    for live_base in ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", base] {
+        let out = Command::new("bash")
+            .env("LC_ALL", "C")
+            .env("LOOM_MERGE_MODE", "direct")
+            .env("TEST_GH", &gh)
+            .env("TEST_EXPECTED_BASE_SHA", base)
+            .env("TEST_LIVE_BASE", live_base)
+            .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
+            .arg(merge_pr_path())
+            .arg(&helpers)
+            .arg(tmp.path())
+            .args(["base_refusal", env!("CARGO_BIN_EXE_loom-daemon"), "-"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(5), "stdout={stdout}\nstderr={stderr}");
+        assert!(stdout.contains("Re-evaluate against the current base"), "{stdout}");
+        if live_base == base {
+            assert_eq!(fs::read_to_string(&writes).unwrap(), "merge\n");
+        } else {
+            assert!(!writes.exists(), "a stale base reached the merge endpoint");
+        }
+    }
+}
+
 #[test]
 fn live_wrapper_recovers_a_strict_base_refusal_with_one_update_then_exit_5() {
     let tmp = tempfile::tempdir().unwrap();

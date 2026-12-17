@@ -588,6 +588,8 @@ still cannot waive the kept set, and `KEPT_SET_PATTERNS` stays hardcoded (no con
 
 It is eligible only when **all** hold, each read live in this pass:
 
+- merge mode is direct. Queue authorization binds only the PR head, so it cannot enforce
+  the waiver's proof of the base and the kept-set hold still applies in queue mode;
 - the PR title is `chore(loom): resync installed Loom to v<X.Y.Z>`, or, for the Repo Skills
   variant (#13435, operator ruling 2026-11-01), `Bump Repo Skills <from> -> <X.Y.Z>` /
   `chore(repo-skills): ... v<X.Y.Z>`. The Repo Skills variant runs the same rule against
@@ -605,61 +607,3 @@ It is eligible only when **all** hold, each read live in this pass:
   .claude/skills/repo/references/*.md      skills/repo/references/*.md
   .agents/skills/repo/references/*.md      skills/repo/references/*.md
   ```
-
-  For either destination, the byte comparison uses the guide with the same filename at the tag.
-  If rendering a `{{PLACEHOLDER}}` changes its bytes, that guide holds. Both proofs honor exact
-  paths and directory pins ending in `/` in either consumer pin list at the PR base
-  (`.claude/skills/repo/resync-ignore` and `.repo/resync-ignore`). An optional pin list counts
-  as absent only when the base Git tree proves absence. A symlink or unreadable list holds.
-  For changes under the Codex repo skill, the base copy of `.agents/skills/repo/SKILL.md`
-  must carry the installer's ownership marker. The installer generates the
-  `repo-skills:codex-managed` entry points (`.agents/skills/repo/SKILL.md` and
-  `.agents/skills/repo-<verb>/SKILL.md`) and the Claude and Codex `repo/install-metadata.json` files.
-  These hold whenever a byte-copy proof is required. The strict proof separately admits the
-  Claude metadata on its version check for an in-place addition or modification.
-  `.claude/settings.json` has no upstream counterpart, so a bump that changes it holds, which
-  keeps the 2AMLogic/repo#733 guard-wiring PRs held;
-- every changed file is under `.loom/`, `.claude/` or `.agents/skills/`, or is one of the two
-  co-owned files a resync rewrites through a managed block, `.github/labels.yml` and `.gitignore`,
-  which the next bullet proves on their diff instead (#16325). A merge-gate path (the
-  daemon's `GATE` list: `champion*`, `judge*`, `merge-pr.sh`, `merge_pr*`, `verdict*`,
-  comment-trust files, `config.json`) is no longer refused outright: it is byte-checked like any
-  kept-set file, and when any gate path is among the changed files the tag must additionally be a
-  published, non-draft release upstream — fail closed if the release cannot be read (operator
-  ruling 2026-11-17, #13982). The gate never waives a change to itself (#12945): a gate file that
-  differs from the tag by even one byte, has no upstream counterpart, or is renamed or removed,
-  holds. A file under `.loom/scripts/tests/` (name and previous name both) is not a gate path,
-  since no merge path sources it: it is compared byte-for-byte like any kept-set file (#13486).
-  The Repo Skills variant keeps refusing gate paths outright (the ruling concerns Loom's own
-  gate). Both proofs — the daemon's strict landing and Champion's non-strict waiver — apply this
-  same gate rule; they differ only in scope (strict byte-checks every changed file, not just the
-  kept set);
-- `.github/labels.yml` and `.gitignore` (#16325) have no `defaults/` counterpart to byte-compare — a
-  consumer keeps its own labels and ignore rules in both — so each is proved instead to be exactly
-  the resync's own rewrite of the base, in both proofs: **`.github/labels.yml`** must carry one
-  well-formed `# BEGIN LOOM LABELS` / `# END LOOM LABELS` pair at the base, every byte outside it
-  unchanged at the head, and the head's block byte-identical to the block of
-  `defaults/.github/labels.yml` at the tag (`refresh_labels_block()`'s rule); **`.gitignore`** at the
-  head must be the base plus added lines only, each one a pattern of the running daemon's
-  `EPHEMERAL_PATTERNS` (`update-gitignore`'s rule), so a daemon older than the tag holds, unable to
-  vouch for a pattern it does not know. A change outside the labels block, a malformed or absent
-  marker pair at the base, a block that differs from the tag's, a dropped, moved or changed
-  `.gitignore` line, an added line that is not a Loom runtime pattern, a removal or rename of either
-  file, or an unreadable base, head or tag file holds, and the reason names the file. A first-time
-  block — the file added, or the block appended because the base had no markers — is not waived. The
-  Repo Skills variant is unchanged;
-- `.loom/install-metadata.json` at the PR head has `loom_version` equal to `<X.Y.Z>`, and
-  `refs/tags/v<X.Y.Z>` exists in `2AMLogic/loom`;
-- the files read is complete (count equals `changed_files`) and at least one changed file is a
-  kept-set path;
-- **every** kept-set file is `added` or `modified` (a removal, rename or copy holds), maps to a
-  `defaults/` counterpart — through the surface map in `resync-installed.sh` (`.loom/hooks`,
-  `.loom/scripts`, `.loom/docs`, `.loom/runtimes`, `.loom/bin`, `.claude/commands/loom`,
-  `.claude/agents`) plus the proof's own mappings for `.loom/roles` (→ `defaults/roles`) and
-  `.agents/skills` (→ `defaults/.agents/skills`, #13665); any other kept-set path, such as
-  `.claude/settings.json`, `.githooks/*` or `.loom/config.json`, has none and holds — and its
-  head blob SHA equals that counterpart's blob SHA at the tag;
-- the PR head and base still match the commits used for the proof.
-
-A differing byte, a local-only file, a missing or unparsable tag, or any failed read gives
-`NOT ELIGIBLE` and the kept-set hold applies exactly as before. A non-resync PR never matches.

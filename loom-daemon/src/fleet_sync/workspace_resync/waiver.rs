@@ -1232,16 +1232,21 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             return no(why);
         }
     }
-    // A pin is the repo's declaration that a path is its own: the daemon never
-    // lands a resync that touches one (#13665).
+    // A pin on either revision is the repo's declaration that a path is its
+    // own. The base can gain a pin after the bump was branched (#13665).
     if strict {
-        let Ok(ignore) = src.resync_ignore(&pr.head_sha) else {
-            return no(".loom/resync-ignore unreadable");
-        };
-        for f in &files {
-            let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
-            if pinned(&ignore, &f.filename) || pinned(&ignore, prev) {
-                return no(format!("{} is pinned in .loom/resync-ignore", f.filename));
+        for (revision, sha) in [("base", &pr.base_sha), ("head", &pr.head_sha)] {
+            let Ok(ignore) = src.resync_ignore(sha) else {
+                return no(format!(".loom/resync-ignore unreadable at {revision}"));
+            };
+            for f in &files {
+                let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
+                if pinned(&ignore, &f.filename) || pinned(&ignore, prev) {
+                    return no(format!(
+                        "{} is pinned in .loom/resync-ignore at {revision}",
+                        f.filename
+                    ));
+                }
             }
         }
     }
@@ -1714,8 +1719,8 @@ pub trait Landing {
     fn relabel(&self, number: u32, add: &[&str], remove: &[&str]) -> Result<(), String>;
     /// Post a comment on the PR.
     fn comment(&self, number: u32, body: &str) -> Result<(), String>;
-    /// Merge through the repo's `merge-pr.sh`, pinned to `head`.
-    fn merge(&self, number: u32, head: &str) -> Result<(), String>;
+    /// Merge through the repo's `merge-pr.sh` with the proven head and base.
+    fn merge(&self, number: u32, head: &str, base: &str) -> Result<(), String>;
 }
 
 /// `a`, `a` and `b`, or `a`, `b` and `c`, each in backticks: the list form
@@ -1913,7 +1918,7 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
     // and withdraw our own label if the proof expired during the write.
     match current().and_then(|()| {
         landing
-            .merge(number, &head)
+            .merge(number, &head, &base)
             .map_err(|e| format!("merge-pr.sh refused: {e}"))
     }) {
         Ok(()) => {

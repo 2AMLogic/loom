@@ -55,10 +55,14 @@ fn file(name: &str, sha: &str, status: &str) -> File {
 
 impl Fake {
     fn set_pin_file(&mut self, text: &str) {
+        self.set_pin_file_at(HEAD, text);
+    }
+
+    fn set_pin_file_at(&mut self, sha: &str, text: &str) {
         self.modes
-            .push((crate::resync_pin::IGNORE_FILE.into(), HEAD.into(), "100644".into()));
+            .push((crate::resync_pin::IGNORE_FILE.into(), sha.into(), "100644".into()));
         self.texts
-            .push((crate::resync_pin::IGNORE_FILE.into(), HEAD.into(), Some(text.into())));
+            .push((crate::resync_pin::IGNORE_FILE.into(), sha.into(), Some(text.into())));
     }
 
     fn set_base_codex_skill(&mut self, mode: &str, text: &str) {
@@ -490,6 +494,25 @@ fn repo_skills_pinned_guides_hold_even_when_they_match_the_tag() {
 }
 
 #[test]
+fn strict_repo_skills_proof_honors_loom_pins_at_either_revision() {
+    for (revision, sha) in [("base", BASE), ("head", HEAD)] {
+        let mut f = repo_skills_reference(CLAUDE_GUIDE);
+        assert_eq!(why(&evaluate_strict(&f, 1)), "ELIGIBLE");
+        f.set_pin_file_at(sha, CLAUDE_GUIDE);
+        assert_eq!(
+            why(&evaluate_strict(&f, 1)),
+            format!("{CLAUDE_GUIDE} is pinned in .loom/resync-ignore at {revision}"),
+        );
+        f.fail_reads
+            .push((crate::resync_pin::IGNORE_FILE.into(), sha.into()));
+        assert_eq!(
+            why(&evaluate_strict(&f, 1)),
+            format!(".loom/resync-ignore unreadable at {revision}"),
+        );
+    }
+}
+
+#[test]
 fn repo_skills_only_waives_an_absent_pin_list_when_its_tree_proves_absence() {
     for list in [".claude/skills/repo/resync-ignore", ".repo/resync-ignore"] {
         let parent = list.rsplit_once('/').unwrap().0;
@@ -557,7 +580,7 @@ fn a_base_change_during_labeling_withdraws_the_waiver_before_merge() {
 fn strict_loom_pin_policy_also_requires_proven_absence() {
     let mut f = Fake::ok();
     f.modes.push((".loom".into(), HEAD.into(), "120000".into()));
-    assert_eq!(why(&evaluate_strict(&f, 1)), ".loom/resync-ignore unreadable");
+    assert_eq!(why(&evaluate_strict(&f, 1)), ".loom/resync-ignore unreadable at head");
 }
 
 #[test]
@@ -2181,7 +2204,8 @@ impl Landing for Fx {
         self.comments.borrow_mut().push(body.to_string());
         Ok(())
     }
-    fn merge(&self, _: u32, head: &str) -> Result<(), String> {
+    fn merge(&self, _: u32, head: &str, base: &str) -> Result<(), String> {
+        assert_eq!(base, BASE, "merge receives the proven base");
         self.merged.set(Some(head.to_string()));
         self.merge.clone()
     }
@@ -3160,7 +3184,7 @@ fn an_annotated_pin_blocks_an_otherwise_eligible_retirement() {
         f.set_pin_file(&format!("  # local overrides\n\n  {pin}  # maintained here\n"));
         assert_eq!(
             evaluate_strict(&f, 1),
-            Verdict::NotEligible(format!("{RETIRED} is pinned in .loom/resync-ignore")),
+            Verdict::NotEligible(format!("{RETIRED} is pinned in .loom/resync-ignore at head")),
             "{pin}"
         );
     }
@@ -3637,7 +3661,9 @@ fn every_pin_spelling_blocks_a_retired_generated_skill_removal() {
         f.set_pin_file(&format!("{pin} # keep local skill\n"));
         assert_eq!(
             evaluate_strict(&f, 1),
-            Verdict::NotEligible(format!("{RETIRED_SKILL} is pinned in .loom/resync-ignore")),
+            Verdict::NotEligible(format!(
+                "{RETIRED_SKILL} is pinned in .loom/resync-ignore at head"
+            )),
             "{pin}"
         );
     }

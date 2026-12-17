@@ -60,7 +60,7 @@ mod tests {
         // after `$(...)` strips it, so a second one would print a blank line.
         assert!(USAGE.ends_with('\n'));
         assert!(!USAGE.ends_with("\n\n"));
-        assert_eq!(USAGE.lines().count(), 230);
+        assert_eq!(USAGE.lines().count(), 233);
     }
 
     #[test]
@@ -87,6 +87,7 @@ mod tests {
             "--allow-missing-required <context>",
             "--allow-unapproved",
             "--merge-method M",
+            "--expected-base <sha>",
             "-h, --help",
             "Exit codes:",
             "0 = merged (or --help) · 1 = failed",
