@@ -603,7 +603,7 @@ It is eligible only when **all** hold, each read live in this pass:
   `scripts/repo/X`, `.claude/commands/repo/X` <- `commands/repo/X`). A file the installer
   renders (a `{{PLACEHOLDER}}` substituted on copy) never byte-matches and holds.
   `.claude/settings.json` has no upstream counterpart, so a bump that changes it holds, which
-  keeps the Repo Skills guard-wiring PRs held (2AMLogic/repo#733);
+  keeps the Repo Skills guard-wiring PRs held;
 - every changed file is under `.loom/`, `.claude/` or `.agents/skills/`, or is one of the two
   co-owned files a resync rewrites through a managed block, `.github/labels.yml` and `.gitignore`,
   which the next bullet proves on their diff instead (#16325). A merge-gate path (the

@@ -3607,11 +3607,10 @@ mod rollout {
         "repos/2AMLogic/repo/contents/scripts/repo/resync-installed.sh?ref=v0.29.20";
     const CANONICAL_LINK: &str = "https://github.com/2AMLogic/repo";
 
-    /// What the stub answers one read with: a reply body, or a refusal on
-    /// stderr with a non-zero exit, as `gh api` reports an HTTP error.
+    /// A successful body, or a gh diagnostic with the HTTP status if the server answered.
     enum Reply {
         Body(String),
-        Refused(&'static str),
+        Refused(Option<u16>, &'static str),
     }
 
     /// A stub `gh` answering the proof's reads from canned replies and
@@ -3642,11 +3641,7 @@ mod rollout {
                     tag_reply = Some(path.clone());
                 }
                 Self::write(&path, reply);
-                arms.push_str(&format!(
-                    "  *'{needle}'*) r='{}'; s=$(cat \"$r.status\" 2>/dev/null); if [ -n \"$s\" ]; \
-                     then cat \"$r\" >&2; exit \"$s\"; fi; cat \"$r\" ;;\n",
-                    path.display()
-                ));
+                arms.push_str(&format!("  *'{needle}'*) r='{}' ;;\n", path.display()));
             }
             let reader = dir.path().join("reader");
             std::fs::create_dir_all(&reader).unwrap();
@@ -3664,8 +3659,15 @@ mod rollout {
                     dir.path(),
                     "gh-waiver",
                     &format!(
-                        "printf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n{arms}  *) echo \
-                         \"unexpected: $*\" >&2; exit 64 ;;\nesac",
+                        r#"printf '%s\n' "$*" >> '{}'
+case "$*" in
+{arms}  *) echo "unexpected: $*" >&2; exit 64 ;;
+esac
+status=$(cat "$r.status")
+case " $* " in
+  *" --include "*) [ -z "$status" ] || printf 'HTTP/2.0 %s\r\n\r\n' "$status" ;;
+esac
+if [ "$status" = 200 ]; then cat "$r"; else cat "$r" >&2; exit 1; fi"#,
                         log.display(),
                     ),
                 ),
@@ -3678,19 +3680,17 @@ mod rollout {
             }
         }
 
-        /// `reply` at `path`: its body, and for a refusal the exit status
-        /// that makes the stub print the body on stderr.
         fn write(path: &std::path::Path, reply: &Reply) {
-            match reply {
-                Reply::Body(body) => {
-                    std::fs::write(path, body).unwrap();
-                    let _ = std::fs::remove_file(path.with_extension("status"));
-                }
-                Reply::Refused(stderr) => {
-                    std::fs::write(path, stderr).unwrap();
-                    std::fs::write(path.with_extension("status"), "1").unwrap();
-                }
-            }
+            let (status, text) = match reply {
+                Reply::Body(body) => (Some(200), body.as_str()),
+                Reply::Refused(status, stderr) => (*status, *stderr),
+            };
+            std::fs::write(path, text).unwrap();
+            std::fs::write(
+                path.with_extension("status"),
+                status.map(|s| s.to_string()).unwrap_or_default(),
+            )
+            .unwrap();
         }
 
         /// Answer the tag ref's next reads with `reply` instead.
@@ -3870,26 +3870,30 @@ mod rollout {
         // The forge's 404 is its "no such ref". From this reader, which just
         // served the release repo, it is the item's own answer: a confirmed
         // absence, after which the proof reads nothing further upstream.
-        f.retag(Reply::Refused("gh: Not Found (HTTP 404)"));
+        f.retag(Reply::Refused(Some(404), "gh: Not Found (HTTP 404)"));
         let held = eligible(&f);
         assert_eq!(why(&held), format!("tag {TAG} not found upstream"));
         assert_eq!(f.release_reads_since(mark), [TAG_REF]);
 
-        // A transport fault settles nothing, and the reason carries it.
-        f.retag(Reply::Refused("gh: HTTP 502 (https://docs.github.com/rest)"));
-        let held = eligible(&f);
-        assert_eq!(
-            why(&held),
-            format!(
-                "tag {TAG} lookup unresolved upstream: gh: HTTP 502 (https://docs.github.com/rest)"
-            )
-        );
-        assert_eq!(f.release_reads_since(mark), [TAG_REF, TAG_REF]);
+        // Neither a request ID nor an HTTP-looking diagnostic is a response status.
+        for (status, diagnostic) in [
+            (Some(503), "gh: Service Unavailable (HTTP 503), request ID 40417"),
+            (None, "gh: Not Found in the local response cache for request 40417"),
+        ] {
+            let mark = f.endpoints().len();
+            f.retag(Reply::Refused(status, diagnostic));
+            assert_eq!(
+                why(&eligible(&f)),
+                format!("tag {TAG} lookup unresolved upstream: {diagnostic}")
+            );
+            assert_eq!(f.release_reads_since(mark), [TAG_REF]);
+        }
 
         // A refused credential settles nothing either: the facade withdraws
         // the reader that refused and sheds the read (`loom-shed`), which is
         // what the rollout that found #17470 was told was a missing tag.
-        f.retag(Reply::Refused("gh: Bad credentials (HTTP 401)"));
+        let mark = f.endpoints().len();
+        f.retag(Reply::Refused(Some(401), "gh: Bad credentials (HTTP 401)"));
         let held = eligible(&f);
         let held = why(&held);
         assert!(
@@ -3897,7 +3901,7 @@ mod rollout {
                 && held.contains("loom-shed"),
             "{held}"
         );
-        assert_eq!(f.release_reads_since(mark), [TAG_REF, TAG_REF, TAG_REF]);
+        assert_eq!(f.release_reads_since(mark), [TAG_REF]);
 
         // Nor does a reply that is not the exact ref: another ref, no ref at
         // all, or a body that is not JSON.
@@ -3907,6 +3911,7 @@ mod rollout {
             json!({}).to_string(),
             "<html>upstream connect error</html>".to_string(),
         ] {
+            let mark = f.endpoints().len();
             f.retag(Reply::Body(ambiguous.clone()));
             let held = eligible(&f);
             let held = why(&held);
@@ -3915,8 +3920,46 @@ mod rollout {
                     && !held.contains("not found"),
                 "{ambiguous}: {held}"
             );
+            assert_eq!(f.release_reads_since(mark), [TAG_REF]);
         }
-        assert_eq!(f.release_reads_since(mark), [TAG_REF; 6]);
+    }
+
+    #[test]
+    fn json_error_at_column_404_leaves_the_lookup_unresolved() {
+        let truncated = format!("{{{}", " ".repeat(403));
+        let f = forge(Reply::Body(truncated), file(UPDATER_BLOB), CANONICAL_LINK);
+        assert_eq!(
+            why(&eligible(&f)),
+            format!("tag {TAG} lookup unresolved upstream: EOF while parsing an object at line 1 column 404")
+        );
+    }
+
+    #[test]
+    fn optional_file_reads_only_treat_http_404_as_absent() {
+        let f = Forge::install(&[
+            (TAG_REF, annotated_tag()),
+            ("/contents/text?", Reply::Body("first\r\n\r\nlast\n".into())),
+            ("/contents/blob?", file(UPDATER_BLOB)),
+            ("/contents/missing?", Reply::Refused(Some(404), "gh: Not Found (HTTP 404)")),
+            (
+                "/contents/unreadable?",
+                Reply::Refused(Some(503), "gh: HTTP 503, request ID 40417"),
+            ),
+        ]);
+        let gh = f.gh();
+        // Establish that this reader covers the contents API in both repositories.
+        let text = Some("first\r\n\r\nlast\n".into());
+        assert_eq!(gh.upstream_text(Kind::RepoSkills, "text", TAG).unwrap(), text);
+        assert_eq!(gh.repo_text("text", PR_BASE).unwrap(), text);
+        assert_eq!(gh.repo_blob("blob", PR_HEAD).unwrap().as_deref(), Some(UPDATER_BLOB));
+        for (path, expected) in [
+            ("missing", Ok(None)),
+            ("unreadable", Err("gh: HTTP 503, request ID 40417".to_string())),
+        ] {
+            assert_eq!(gh.upstream_text(Kind::RepoSkills, path, TAG), expected);
+            assert_eq!(gh.repo_text(path, PR_BASE), expected);
+            assert_eq!(gh.repo_blob(path, PR_HEAD), expected);
+        }
     }
 
     /// A read the router sheds before any `gh` runs, as a reader pool out of
