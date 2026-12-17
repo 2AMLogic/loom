@@ -66,7 +66,11 @@ impl Host for FakeHost {
     }
 
     fn get_git_ref(&self, path: &str) -> Result<Value, String> {
-        assert_eq!(path, "repos/owner/repo/git/ref/heads/main");
+        assert!(
+            path == "repos/owner/repo/git/ref/heads/main"
+                || path.starts_with("repos/owner/repo/commits/"),
+            "unexpected path {path}"
+        );
         serde_json::from_str(&self.get_pr_nocache("", "")).map_err(|err| err.to_string())
     }
 
@@ -333,13 +337,37 @@ fn base_pinned_merge_checks_base_again_after_waiting_on_a_concurrent_merge() {
 
 #[test]
 fn base_pinned_merge_with_the_proven_base_keeps_the_forge_head_precondition() {
-    let host =
-        FakeHost::new(vec![ok_call()], vec![PR_WITH_STALE_BASE, PROVEN_BASE, r#"{"merged":true}"#]);
+    let host = FakeHost::new(
+        vec![ok_call()],
+        vec![
+            PR_WITH_STALE_BASE,
+            PROVEN_BASE,
+            MERGED_WITH_COMMIT,
+            PARENT_PROVEN,
+        ],
+    );
     let res = execute(&base_pinned_inputs(), &host);
     assert_eq!(res.exit_code(), 0);
     let calls = host.merge_calls.borrow();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].2, "abc123");
+}
+
+const MERGED_WITH_COMMIT: &str = r#"{"merged":true,"merge_commit_sha":"cccc"}"#;
+const PARENT_PROVEN: &str = r#"{"parents":[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#;
+const PARENT_MOVED: &str = r#"{"parents":[{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}"#;
+
+#[test]
+fn base_pinned_merge_reports_a_base_that_advanced_after_the_final_read() {
+    for commit in [PARENT_MOVED, "{}"] {
+        let host = FakeHost::new(
+            vec![ok_call()],
+            vec![PR_WITH_STALE_BASE, PROVEN_BASE, MERGED_WITH_COMMIT, commit],
+        );
+        let res = execute(&base_pinned_inputs(), &host);
+        assert_ne!(res.exit_code(), 0);
+        assert!(matches!(res.outcome, Outcome::Failed { .. }));
+    }
 }
 
 #[test]

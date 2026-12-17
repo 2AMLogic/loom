@@ -408,6 +408,40 @@ fn base_hold(pr: &str) -> Outcome {
     }
 }
 
+/// `Some(diagnostic)` when the merge commit did not land on `expected`.
+/// Unverifiable counts as a violation: a waiver granted against one base must
+/// not be silently accepted against another.
+fn landed_base_violation(
+    host: &dyn Host,
+    inputs: &Inputs,
+    merged_pr: &Value,
+    expected: &str,
+) -> Option<String> {
+    let pr = &inputs.pr_number;
+    let Some(sha) = merged_pr
+        .pointer("/merge_commit_sha")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Some(format!(
+            "PR #{pr} merged but its merge commit could not be read to confirm base {expected}; review the merge manually"
+        ));
+    };
+    let path = format!("repos/{}/commits/{sha}", inputs.repo);
+    let parent = host.get_git_ref(&path).ok().and_then(|c| {
+        c.pointer("/parents/0/sha")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    if parent.as_deref() == Some(expected) {
+        return None;
+    }
+    Some(format!(
+        "PR #{pr} merged on a base other than the proven {expected} (parent {}); the base advanced after the final check. Re-evaluate the waiver and revert if the new base pins the merged files.",
+        parent.as_deref().unwrap_or("unreadable")
+    ))
+}
+
 fn base_matches(host: &dyn Host, repo: &str, pr: &Value, expected: &str) -> bool {
     github_pr_base_tip(repo, pr, |path| host.get_git_ref(path)).as_deref() == Ok(expected)
 }
@@ -599,6 +633,20 @@ fn merge_and_verify(
         }
     }
 
+    // The forge cannot enforce a base condition at merge time, so a base that
+    // advanced between the last read and the write is only observable here:
+    // the squash/merge commit's first parent is the base tip it landed on.
+    if let Some(expected) = &inputs.expected_base {
+        if matches!(inputs.merge_method.as_str(), "squash" | "merge") {
+            let merged_pr: Value = serde_json::from_str(&verify_json).unwrap_or_default();
+            if let Some(message) = landed_base_violation(host, inputs, &merged_pr, expected) {
+                return Ok(Outcome::Failed {
+                    message: message.into_bytes(),
+                });
+            }
+        }
+    }
+
     let merged_at = json_merged_at(&verify_json);
     if !merged_at.is_empty() {
         records.push(rec("MERGED_AT", &merged_at));
@@ -704,13 +752,16 @@ impl Host for SystemHost {
         if self.forge_type != "github" {
             return Err("base-pinned merges require GitHub".to_string());
         }
-        let mut args = vec!["api", path];
-        if Path::new(&self.gh_cmd)
-            .file_name()
-            .is_some_and(|name| name != "gh")
-        {
-            args.insert(0, "--no-cache");
-        }
+        // `api <path>` must stay the leading arguments so the reader router
+        // classifies this as a routable read. `--no-cache` as the first
+        // argument made `gh-cached` installs unroutable (exit 5). A unique
+        // query string bypasses the wrapper's per-argv cache instead.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let uncached = format!("{path}{sep}loom_nocache={nonce}");
+        let args = ["api", uncached.as_str()];
         let outcome = GhInvocation::new(
             Operation::new("merge_pr.base_tip"),
             AccessIntent::Read,

@@ -125,6 +125,18 @@ assert_not_contains "$(cat "$SRC")" "2>/dev/null) || rc" "the proof's stderr is 
 # The #13486 (tests/ exemption) and #13435 (Repo Skills) cases now run against the native proof:
 # see fleet_sync/tests/workspace_resync_waiver.rs.
 
+echo "--- the waiver survives into a fresh Step 3 shell ---"
+WKEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
+WFILE="/tmp/loom-champion/$WKEY/waiver-pr-7"
+new_fx
+printf 'RESYNC_WAIVER=ELIGIBLE\nRESYNC_WAIVER_TAG=v1.2.3\nRESYNC_WAIVER_RECORD=a: b\nRESYNC_WAIVER_HEAD=%s\nRESYNC_WAIVER_BASE=%s\n' "$PROOF_HEAD" "$PROOF_BASE" >"$FX/stdout"
+run_eval >/dev/null
+assert_eq "$PROOF_HEAD $PROOF_BASE" "$(cat "$WFILE" 2>/dev/null)" "a granted waiver persists both proven revisions"
+new_fx; printf 'RESYNC_WAIVER=NOT_ELIGIBLE\n' >"$FX/stdout"; echo 1 >"$FX/rc"
+run_eval >/dev/null
+[[ ! -e "$WFILE" ]] && pass "a later refusal clears the persisted waiver" || fail "stale waiver file survived a refusal"
+rm -f "$WFILE"
+
 echo "--- docs ---"
 assert_doc() { assert_contains "$(cat "$1")" "$2" "$3"; }
 assert_doc "$CHAMPION_MD" "Resync waiver for the kept-set hold (#13096)" "champion-pr-merge.md documents the waiver"
@@ -137,6 +149,9 @@ assert_doc "$CHAMPION_MD" "Step 3b: Close Superseded Resync PRs" "champion-pr-me
 assert_doc "$CHAMPION_MD" 'hold under the kept set and cite' "the hold bullet is told to cite the waiver reason"
 assert_doc "$CHAMPION_MD" '$RESYNC_WAIVER_REASON` verbatim in the hold bullet' "the reason is cited verbatim, not restated as a bare exit (#15867)"
 assert_doc "$CHAMPION_MD" "not a resync PR" "the doc names the reason an ineligible title gets (#15867)"
+
+assert_doc "$CHAMPION_MD" "CHAMPION-WAIVER-PROOF-MISSING" "Step 3 holds a granted waiver whose proof is unreadable"
+assert_doc "$CHAMPION_MD" 'waiver-pr-$PR_NUMBER' "Step 3 reloads the persisted waiver across shells"
 
 echo
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed, $TESTS_FAILED failed"

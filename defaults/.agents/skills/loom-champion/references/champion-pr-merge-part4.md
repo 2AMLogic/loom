@@ -81,6 +81,9 @@ resync_waiver_eval() {
   local out rc=0 line errf why mode
   RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_TAG=""; RESYNC_WAIVER_RECORD=""; RESYNC_WAIVER_REASON=""
   RESYNC_WAIVER_HEAD=""; RESYNC_WAIVER_BASE=""
+  # Step 3 runs in a fresh shell: a granted waiver is persisted below, so clear any stale one first.
+  local wkey wdir; wkey=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null | sha256sum | cut -c1-12)
+  wdir="/tmp/loom-champion/$wkey"; rm -f "$wdir/waiver-pr-$PR_NUMBER"
   errf=$(mktemp)
   out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>"$errf") || rc=$?
   why=$(grep -m1 . "$errf" 2>/dev/null | head -c 300); rm -f "$errf"
@@ -104,6 +107,10 @@ resync_waiver_eval() {
     RESYNC_WAIVER_REASON="resync waiver requires verified direct merge mode"; return 0
   fi
   RESYNC_WAIVER_RESULT="ELIGIBLE"
+  # Persist the decision and both proven revisions (head, base) for Step 3 in a later shell.
+  mkdir -p -m 700 /tmp/loom-champion "$wdir" &&
+    printf '%s %s\n' "$RESYNC_WAIVER_HEAD" "$RESYNC_WAIVER_BASE" > "$wdir/waiver-pr-$PR_NUMBER" || {
+      RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_REASON="could not persist the waiver decision for Step 3"; return 0; }
 }
 ```
 
