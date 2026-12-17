@@ -52,7 +52,7 @@
 # that would otherwise silently stop running (the Repo Skills 0.7.0 shape:
 # repo#29 WITHOUT write-confinement, #4894).
 LOOM_CANONICAL_GUARD_MARKERS=(
-    # (a) VERSION probe (#4894). The canonical guard carries the
+    # (a) VERSION probe (#4041). The canonical guard carries the
     #     rjwalters/repo#29 curl-pipe false-positive fix, detected by the
     #     marker comment standing in for "has the fix" (no semver arithmetic).
     'repo#29'

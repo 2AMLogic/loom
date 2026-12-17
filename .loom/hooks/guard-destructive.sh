@@ -79,12 +79,13 @@ CANONICAL_GUARD="$CANONICAL_ROOT/.claude/skills/repo/hooks/guard-destructive.sh"
 # Vendored copy of the canonical guard, shipped by Loom for standalone repos.
 VENDORED_GUARD="$SCRIPT_DIR/guard-destructive-generic.sh"
 
-# The shared compatibility predicate (#17473 — see the header). It ships in
-# scripts/lib/, beside this file in every layout: <defaults>/hooks/ in a
-# checkout or the machine-level install, .loom/hooks/ in a per-repo copy whose
-# .loom/scripts/ the same install populated. Unreachable (a torn install), it
-# leaves the canonical guard unverified, so the vendored fallback runs instead —
-# never the unverified canonical guard, which may lack a category.
+# The shared compatibility predicate (#17473 — see the header). It ships beside
+# this file in every layout, at ../scripts/lib/: <defaults>/scripts/lib/ in a
+# checkout or the machine-level install, .loom/scripts/lib/ in a per-repo copy
+# (populated by the same install that copied this file). If it cannot be
+# sourced (a torn install), the canonical guard stays unverified and the
+# vendored fallback runs instead — never the unverified canonical guard, which
+# may lack a category.
 # shellcheck source=../scripts/lib/guard-probes.sh
 source "$SCRIPT_DIR/../scripts/lib/guard-probes.sh" 2>/dev/null || true
 
