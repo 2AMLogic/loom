@@ -85,6 +85,26 @@
 #            ln/install/touch creator cases are dropped (this copy has no
 #            creator scan) and its mkdir scan is covered instead.
 # ------------------------------------------------------------------------
+# FORWARD-PORT (Loom #17469, 2026-12-17) -- the `tmpfs-scratch-dir` category,
+# same route again. Repo Skills' installer unwires its own guard wherever this
+# dispatcher is wired, so the vendored path is the ONLY generic guard in a
+# dual-install repo: a category the canonical guard has and this copy lacks is
+# silently dropped there. tests/hooks/test-guard-vendored-superset.sh fails on
+# the next such drift.
+#
+#   Source : 2AMLogic/repo, tag v0.29.20
+#            = commit 384f56c7f3a07359c9da2d0d9a51e7251c11ef35
+#            hooks/repo/guard-destructive.sh @ that commit, 21,111 lines
+#   Ported : repo#454 + repo#462 + the repo#1034 write-scan boundary
+#            (tmpfs_mount_table_path, _mount_entry_for_path,
+#            tmpfs_scratch_assignments, tmpfs_ambient_target_dir,
+#            tmpfs_cargo_command_present, and the TMPFS BUILD/SCRATCH DIR
+#            block below the cargo-clean scope deny)
+#   Adapted: an incomplete write-target scan records _mask_failed (#16331),
+#            this copy's fail-closed bookkeeping, instead of denying inline;
+#            the opt-out is named as .loom/config.json, not the Repo Skills
+#            config path. See each port site for the rest.
+# ------------------------------------------------------------------------
 # ============================================================================
 #
 # Claude Code PreToolUse hook that intercepts Bash commands before execution.
@@ -1060,6 +1080,55 @@ cargo_clean_guard_enabled() {
         _CARGO_CLEAN_GUARD_CACHE="$enabled"
     fi
     [[ "$_CARGO_CLEAN_GUARD_CACHE" == "true" ]]
+}
+
+# =============================================================================
+# tmpfs build/scratch-dir guard toggle — default ON (#17469).
+#
+# An assignment that parks build or scratch output on a RAM-backed mount
+# (`CARGO_TARGET_DIR=/dev/shm/x cargo build`, `TMPDIR=/dev/shm/s make`, a
+# `--target-dir` flag, or a `target-dir = …` line written into a cargo config)
+# holds the host's memory for as long as that output exists. The category is
+# toggleable because a host may deliberately build in RAM; everyone else keeps
+# the guard on. See the TMPFS BUILD/SCRATCH DIR block below the cargo-clean
+# scope deny for what is classified and how.
+#
+# Resolution order (highest precedence first):
+#   1. REPO_GUARD_TMPFS_SCRATCH env var (0/false/no disables, 1/true/yes forces on)
+#   2. LOOM_GUARD_TMPFS_SCRATCH env var (same values; the Loom spelling)
+#   3. .loom/config.json  ->  guards.tmpfsScratch  (default true when absent)
+#   4. Default: true (guard on)
+#
+# Both env names are read because the category is forward-ported from Repo
+# Skills' canonical guard (#17469), whose documented toggle is the REPO_*
+# name; a consumer that already exports it keeps the same behaviour on the
+# vendored fallback path. As in the canonical guard the REPO_* name wins.
+#
+# Mirrors cargo_clean_guard_enabled(): cached in _TMPFS_SCRATCH_CACHE and
+# invoked LAZILY, only after the command has already matched the cheap
+# substring pre-check, so the config read never touches the hot path. The
+# config read is best-effort: any parse failure falls through to guard-ON.
+# =============================================================================
+_TMPFS_SCRATCH_CACHE=""
+tmpfs_scratch_guard_enabled() {
+    if [[ -z "$_TMPFS_SCRATCH_CACHE" ]]; then
+        local enabled=true raw
+        if [[ -n "$REPO_ROOT" ]]; then
+            raw=$(loom_config_get "$REPO_ROOT" "guards.tmpfsScratch" "true" 2>/dev/null) || raw=true
+            [[ "$raw" == "false" ]] && enabled=false
+        fi
+        # Env overrides win over config; REPO_* wins over the LOOM_* name.
+        case "${LOOM_GUARD_TMPFS_SCRATCH:-}" in
+            0|false|no)  enabled=false ;;
+            1|true|yes)  enabled=true ;;
+        esac
+        case "${REPO_GUARD_TMPFS_SCRATCH:-}" in
+            0|false|no)  enabled=false ;;
+            1|true|yes)  enabled=true ;;
+        esac
+        _TMPFS_SCRATCH_CACHE="$enabled"
+    fi
+    [[ "$_TMPFS_SCRATCH_CACHE" == "true" ]]
 }
 
 # =============================================================================
@@ -10725,6 +10794,7 @@ toggle_hint_for_tag() {
         cloud-cli:*)                  env="LOOM_GUARD_CLOUD=0";             key='"guards.cloudCli": false' ;;
         reversible-gh:*)              env="LOOM_GUARD_REVERSIBLE_GH=1";     key='"guards.reversibleGh": true' ;;
         cargo-clean-scope-outside-repo) env="LOOM_GUARD_CARGO_CLEAN=0";     key='"guards.cargoCleanScope": false' ;;
+        tmpfs-scratch-dir:*)          env="LOOM_GUARD_TMPFS_SCRATCH=0";     key='"guards.tmpfsScratch": false' ;;
         rm-scope-unresolved-var|rm-scope-outside-repo) env="LOOM_RM_SCOPE=off"; key='"guards.rmScope": "off"' ;;
         force-op:*)                   env="LOOM_FORCE_SCOPE=off";           key='"guards.forceScope": "off"' ;;
         stash-scope:*)                env="LOOM_GUARD_STASH_SCOPE=0";       key='"guards.stashScope": false' ;;
@@ -19045,8 +19115,10 @@ _cargo_toml_target_dir_value() {
 # CLOSEST ancestor that sets `build.target-dir` wins. A relative value is
 # resolved against the directory the config file itself was found in (cargo's
 # documented behavior: relative target-dir paths are relative to the config
-# file's own location, not the invocation cwd). Returns 1 when no ancestor
-# sets it, $_CARGO_TOML_AWK_FAILED when one could not be read.
+# file's own location, not the invocation cwd). Prints "<path><TAB><config
+# file>" (#17469: the tmpfs-scratch deny names the file to edit, the record
+# shape the canonical guard's own copy of this walk-up prints). Returns 1 when
+# no ancestor sets it, $_CARGO_TOML_AWK_FAILED when one could not be read.
 _cargo_config_walk_up_target_dir() {
     local dir="$1" f val rc
     while [[ -n "$dir" ]]; do
@@ -19057,7 +19129,7 @@ _cargo_config_walk_up_target_dir() {
                 [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
                 if [[ -n "$val" ]]; then
                     [[ "$val" != /* ]] && val="$dir/$val"
-                    printf '%s' "$val"
+                    printf '%s\t%s' "$val" "$f"
                     return 0
                 fi
             fi
@@ -19070,7 +19142,8 @@ _cargo_config_walk_up_target_dir() {
 
 # Lowest-precedence fallback: the user-global $CARGO_HOME/config.toml (default
 # ~/.cargo/config.toml) — this is the actual file the #6684 incident hit.
-# Same status contract as _cargo_config_walk_up_target_dir.
+# Same "<path><TAB><config file>" output and status contract as
+# _cargo_config_walk_up_target_dir.
 _cargo_home_config_target_dir() {
     local home="${CARGO_HOME:-$HOME/.cargo}" f val rc
     [[ -n "$home" ]] || return 1
@@ -19081,7 +19154,7 @@ _cargo_home_config_target_dir() {
             [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
             if [[ -n "$val" ]]; then
                 [[ "$val" != /* ]] && val="$home/$val"
-                printf '%s' "$val"
+                printf '%s\t%s' "$val" "$f"
                 return 0
             fi
         fi
@@ -19120,11 +19193,14 @@ cargo_clean_effective_target_dir() {
             rc=0
             resolved=$(_cargo_config_walk_up_target_dir "$base_cwd") || rc=$?
             [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
+            # "<path><TAB><config file>": only the path is classified here.
+            resolved="${resolved%%$'\t'*}"
         fi
         if [[ -z "$resolved" ]]; then
             rc=0
             resolved=$(_cargo_home_config_target_dir) || rc=$?
             [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
+            resolved="${resolved%%$'\t'*}"
         fi
         if [[ -z "$resolved" ]]; then
             # No config anywhere sets target-dir — cargo's own default.
@@ -19190,6 +19266,528 @@ if echo "$COMMAND_ASK_SCAN" | grep -qE '(^|[;&|(`[:space:]])cargo[[:space:]]+cle
                 deny "Blocked: $COMMAND (cargo's target-dir is shared at '$_CARGO_TD_PATH' — OUTSIDE this repo — so this clears the build output of every project on this host, including whatever sweep is compiling right now. Nothing has been deleted: your target-dir is untouched, so just rerun with a scoped form. Package-scoped: 'cargo clean -p <pkg>'. Repo-scoped: prefix with CARGO_TARGET_DIR=<repo>/target. To opt out repo-wide set guards.cargoCleanScope:false in .loom/config.json, or export LOOM_GUARD_CARGO_CLEAN=0 in the agent's OWN environment before the session — an inline 'LOOM_GUARD_CARGO_CLEAN=0 cargo clean' prefix does not reach this hook, which runs as a separate process)" "cargo-clean-scope-outside-repo"  # scan-reads: COMMAND_ASK_SCAN
             fi
         fi
+    fi
+fi
+
+# =============================================================================
+# TMPFS BUILD/SCRATCH DIR — deny an assignment that parks build output in RAM
+# (Repo Skills repo#454 and repo#462, split out of loom#8512 via loom#8570;
+# forward-ported to this vendored copy by Loom #17469 — see the FORWARD-PORT
+# provenance at the top of this file)
+#
+# THE INCIDENT: a sweep parked a Cargo target dir in `/dev/shm`. `/dev/shm` is
+# a tmpfs — a RAM-backed filesystem — so the 6.2 GB of build output written
+# there was 6.2 GB of the host's memory, held for 2.5 days after the build
+# exited (nothing deletes a scratch dir nobody remembers creating), and it
+# drove a 15.7 GiB worker into a kernel OOM-kill storm. Loom has a RECLAIM pass
+# (`loom-daemon`'s autonomous.tmpfsScratchGc) that frees an orphan hours after
+# its last write; it is a backstop, not a licence. This block is the PREVENTION
+# half: no reclaim can help at all while a build is actively writing into RAM
+# it should never have been pointed at, and it classifies by MOUNT TYPE while
+# the reclaim pass only knows a few name patterns.
+#
+# WHY IT LIVES HERE TOO: Repo Skills' installer unwires its own guard wherever
+# Loom's dispatcher is wired (its repo#733 "deferral heal"), so in a repo with
+# both installed the dispatcher's vendored path is the only generic guard that
+# runs. A category the canonical guard carries and this copy lacks is dropped
+# there silently (#17469).
+#
+# WHAT IS CLASSIFIED — an EXPLICIT build/scratch-dir assignment carried by the
+# command itself, in any of the four shapes the incident family can take:
+#   1. a same-command (or `env`/`export`/`sudo`-prefixed) `CARGO_TARGET_DIR=…`
+#   2. the same for `TMPDIR=…` (the generic scratch root — covers every build
+#      tool, not just cargo, which is why this block is NOT cargo-specific)
+#   3. `--target-dir <path>` / `--target-dir=<path>` in a cargo/cross segment
+#   4. a `target-dir = <path>` line being WRITTEN into a cargo config file
+#      (`.cargo/config.toml`) — the persistent form of the same mistake
+#
+# …plus, since repo#462, the AMBIENT effective target dir on a bare `cargo`
+# invocation that assigns nothing at all: an exported `CARGO_TARGET_DIR`
+# inherited from the agent's environment, or a PRE-EXISTING `[build]
+# target-dir` in `.cargo/config.toml` (repo-local, walked-up, or
+# `$CARGO_HOME`).
+#
+# CLASSIFY BY MOUNT TYPE, NEVER BY PATH PREFIX. A hardcoded `/dev/shm` check
+# would be both over- and under-inclusive: a systemd host very commonly mounts
+# `/tmp` as tmpfs (so `TMPDIR=/tmp/build` is the same hazard under a completely
+# ordinary-looking path), while a disk-backed bind mount at `/dev/shm/…` is not
+# a hazard at all. So the resolved path is matched against the LONGEST-PREFIX
+# entry of the kernel's own mount table and gated on its fs type being `tmpfs`
+# or `ramfs`.
+#
+# UNMEASURABLE MUST NOT DENY. There is no `/proc/mounts` on macOS (and none in
+# a sandbox that hides it). "Unknown" means NO OPINION — the block exits
+# silently, exactly the contract the tmpfs reclaim pass uses. This is also why
+# the whole block is a no-op on every developer Mac: it can only ever fire
+# where it can actually read the mount table.
+#
+# THE "ALREADY IN RAM" EXEMPTION. If the acting cwd is itself on the SAME RAM
+# mount as the resolved target dir, the assignment is not redirecting anything
+# into RAM that wasn't already there (a whole checkout under a tmpfs `/tmp` is
+# a different, pre-existing situation), and the deny message's advice — "use
+# the on-disk default `<repo>/target` instead" — would be nonsense, because
+# that default is on the same tmpfs. Staying silent there keeps the deny
+# honest: it fires only when there IS a sanctioned on-disk alternative to name.
+#
+# Tier is DENY, not ask: the failure is host-wide, silent, and outlives the
+# command by days, while refusing costs nothing (no work is lost — the build
+# simply has to name an on-disk path), and an ask is unanswerable in the
+# headless sweeps where this actually happens.
+#
+# Gated by tmpfs_scratch_guard_enabled() (guards.tmpfsScratch /
+# LOOM_GUARD_TMPFS_SCRATCH / REPO_GUARD_TMPFS_SCRATCH), consulted only AFTER
+# the cheap substring pre-check has matched, so the config read never touches
+# the hot path.
+#
+# PORT ADAPTATIONS (#17469), each marked where it applies: an awk pass that
+# fails is recorded through _mask_failed (#16331) so the final ALLOW refuses;
+# an incomplete write-target scan is recorded the same way instead of denying
+# inline; the config walk-up helpers print "<path><TAB><config file>" so the
+# ambient deny can name the file to edit.
+# =============================================================================
+
+# The mount table to classify against. `/proc/mounts` is the kernel's live view
+# on Linux; the env override exists so this block's tests can drive a FIXTURE
+# table (there is no portable way to create a real tmpfs mount in a test, and a
+# test that only ran on a tmpfs-having Linux host would be a test that never
+# ran in CI). REPO_* wins over the LOOM_* name, the precedence every other
+# toggle in this file uses for the two spellings.
+tmpfs_mount_table_path() {
+    printf '%s' "${REPO_GUARD_MOUNTS_FILE:-${LOOM_GUARD_MOUNTS_FILE:-/proc/mounts}}"
+}
+
+# _mount_entry_for_path() — longest-prefix mount lookup.
+#
+# Args: $1 = an ABSOLUTE, already-normalize_abs_path'd path; $2 = mount table.
+# Prints "<fstype><TAB><mountpoint>" for the mount that actually backs that
+# path, or nothing at all when the table is unreadable/has no covering entry.
+# "Nothing" is the unmeasurable signal the caller treats as no-opinion.
+#
+# Longest-prefix is the whole point: `/dev/shm` and `/` both "match" a path
+# under `/dev/shm`, and only the longer one describes the filesystem the bytes
+# land on. Ties go to the LAST entry, because a later mount at the same
+# mountpoint is an overmount that shadows the earlier one.
+#
+# Mountpoints in /proc/mounts are octal-escaped (a space is `\040`), so they are
+# decoded before comparison. The decode is written out by hand rather than using
+# awk's strtonum(), which is a gawk extension absent from the one-true-awk that
+# ships as /usr/bin/awk on macOS and the BSDs.
+_mount_entry_for_path() {
+    local path="$1" table="$2"
+    [[ -n "$path" && -n "$table" && -r "$table" ]] || return 1
+    awk -v path="$path" '
+        function decode(s,   out, i, n, c, code) {
+            if (index(s, "\\") == 0) return s
+            out = ""; n = length(s); i = 1
+            while (i <= n) {
+                c = substr(s, i, 1)
+                if (c == "\\" && i + 3 <= n && substr(s, i + 1, 3) ~ /^[0-7][0-7][0-7]$/) {
+                    code = (substr(s, i + 1, 1) + 0) * 64 + (substr(s, i + 2, 1) + 0) * 8 + (substr(s, i + 3, 1) + 0)
+                    out = out sprintf("%c", code)
+                    i += 4
+                } else {
+                    out = out c
+                    i++
+                }
+            }
+            return out
+        }
+        BEGIN { bestlen = -1; bestfs = ""; bestmp = "" }
+        NF >= 3 {
+            mp = decode($2); fs = $3
+            ok = 0
+            if (mp == "/") ok = (substr(path, 1, 1) == "/")
+            else if (path == mp) ok = 1
+            else if (substr(path, 1, length(mp) + 1) == mp "/") ok = 1
+            if (ok && length(mp) >= bestlen) { bestlen = length(mp); bestfs = fs; bestmp = mp }
+        }
+        END { if (bestlen >= 0) printf "%s\t%s\n", bestfs, bestmp }
+    ' "$table" 2>/dev/null
+}
+
+# =============================================================================
+# tmpfs_scratch_assignments() — extract explicit build/scratch-dir assignments.
+#
+# Prints one `<name><TAB><value>` line per assignment found, where <name> is the
+# human-facing spelling used in the deny message (`CARGO_TARGET_DIR`, `TMPDIR`,
+# `--target-dir`). Values keep their raw spelling (relative paths are resolved
+# by the caller, which is the only place that knows the cwd).
+#
+# Segmentation reuses this file's own qsplit() so a `foo && CARGO_TARGET_DIR=…
+# cargo build` is seen as two segments and the assignment is still read from the
+# segment it actually belongs to. Leading `VAR=value` runs are walked in the
+# same order a shell reads them, and `sudo` / `env` / `export` prefixes are
+# stepped over (each may carry its own flags before the assignments resume) —
+# `export CARGO_TARGET_DIR=/dev/shm/x && cargo build` is the same hazard as the
+# same-command form and must not escape by wearing a different hat.
+#
+# Reads the deny-safe COMMAND_ASK_SCAN ($1): an assignment is only ever taken
+# from a segment's LEADING `VAR=value` run, and a `--target-dir` only from a
+# segment whose command word is cargo/cross, so quoted prose that merely
+# mentions either spelling has no command-word position to be read from.
+# =============================================================================
+tmpfs_scratch_assignments() {
+    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    function unq(v) {
+        sub(/^["\047]/, "", v); sub(/["\047]$/, "", v)
+        return v
+    }
+    function emitassign(t,   nm, vl) {
+        nm = substr(t, 1, index(t, "=") - 1)
+        if (nm != "CARGO_TARGET_DIR" && nm != "TMPDIR") return
+        vl = unq(substr(t, index(t, "=") + 1))
+        if (vl == "") return
+        print nm "\t" vl
+    }
+    {
+        $0 = qsplit($0)
+        n = split($0, segs, "\n")
+        for (i = 1; i <= n; i++) {
+            seg = segs[i]
+            sub(/^[ \t]+/, "", seg)
+            m = split(seg, toks, /[ \t]+/)
+            if (m == 0) continue
+            j = 1
+            while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { emitassign(toks[j]); j++ }
+            # `sudo`, `env` and `export` may each be followed by their own
+            # flags and then by a further run of assignments; loop so a
+            # `sudo -E env TMPDIR=… cargo build` is fully unwrapped.
+            while (j <= m && (toks[j] == "sudo" || toks[j] == "env" || toks[j] == "export")) {
+                j++
+                while (j <= m && toks[j] ~ /^-/) j++
+                while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { emitassign(toks[j]); j++ }
+            }
+            # `--target-dir` is a cargo flag and is meaningless outside a
+            # cargo invocation; anchor on the command word so this scan does
+            # not fire on prose or write targets that merely mention the flag
+            # text (git commit -am, sed -i, heredoc bodies, repo#461 review).
+            if (!(toks[j] == "cargo" || toks[j] == "cross")) continue
+            for (k = j; k <= m; k++) {
+                if (toks[k] ~ /^--target-dir=/) {
+                    v = unq(substr(toks[k], index(toks[k], "=") + 1))
+                    if (v != "") print "--target-dir\t" v
+                } else if (toks[k] == "--target-dir" && k < m) {
+                    v = unq(toks[k + 1])
+                    if (v != "") print "--target-dir\t" v
+                }
+            }
+        }
+    }'
+}
+
+# =============================================================================
+# AMBIENT effective target dir (repo#462) — the PERSISTENT form of the same
+# hazard, where the command itself carries no assignment at all.
+#
+# Everything above keys on an EXPLICIT assignment carried by the command
+# (`CARGO_TARGET_DIR=…`, `TMPDIR=…`, `--target-dir`, a `target-dir = …` write
+# into a cargo config). That covers the loom#8512 incident shape, but it goes
+# silent on the two shapes where the RAM-backed target dir was configured
+# EARLIER and every subsequent build inherits it invisibly:
+#
+#   1. `CARGO_TARGET_DIR` already exported in the agent's own environment (a
+#      parent shell, a profile, a daemon env) — the hook is a child process,
+#      so it simply reads its own inherited value;
+#   2. a PRE-EXISTING `[build] target-dir` in `.cargo/config.toml` — repo-local,
+#      any walked-up ancestor, or `$CARGO_HOME/config.toml`.
+#
+# In both, the command is a bare `cargo build`, so the first build after the
+# setup is unguarded and so is every one after it.
+#
+# The resolution chain is the one cargo_clean_effective_target_dir() above
+# already uses for the cargo-clean-scope guard (_cargo_toml_target_dir_value,
+# _cargo_config_walk_up_target_dir, _cargo_home_config_target_dir). As in the
+# canonical guard there is deliberately NO `cargo config get build.target-dir`
+# probe here: that site fires only on a bare `cargo clean` (rare), whereas this
+# one sees EVERY cargo invocation — spawning a cargo process on each one is a
+# real, per-command latency cost on the hot path, and `cargo config get` still
+# requires `-Z unstable-options` on stable cargo, so it fails and falls through
+# to this same manual walk-up in the overwhelmingly common case.
+# =============================================================================
+
+# tmpfs_ambient_target_dir() — resolve the effective cargo target dir for a
+# command that carries NO explicit assignment of its own.
+#
+# Arg $1 = the acting cwd. Prints a single `<name><TAB><value><TAB><origin>`
+# record in exactly the shape the classification loop below consumes, or
+# nothing when no ambient setting exists (cargo's on-disk `<repo>/target`
+# default is never a hazard and is deliberately not emitted — "no ambient
+# setting" and "the default" are the same no-opinion answer here). Returns
+# $_CARGO_TOML_AWK_FAILED when a config file could not be read (#16393).
+#
+# Precedence follows cargo's own: the exported CARGO_TARGET_DIR wins over any
+# config file, and the closest ancestor config wins over $CARGO_HOME's.
+tmpfs_ambient_target_dir() {
+    local base="$1" hit="" rc=0
+    if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+        printf '%s\t%s\t%s\n' "CARGO_TARGET_DIR" "$CARGO_TARGET_DIR" \
+            "exported in the agent's own environment, not by this command"
+        return 0
+    fi
+    [[ -n "$base" ]] || return 1
+    hit=$(_cargo_config_walk_up_target_dir "$base") || rc=$?
+    [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
+    if [[ -z "$hit" ]]; then
+        hit=$(_cargo_home_config_target_dir) || rc=$?
+        [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
+    fi
+    [[ -n "$hit" ]] || return 1
+    printf '%s\t%s\t%s\n' "build.target-dir" "${hit%%$'\t'*}" \
+        "already set in ${hit#*$'\t'}, not by this command"
+}
+
+# =============================================================================
+# tmpfs_cargo_command_present() — the ambient path's cheap gate.
+#
+# The ambient shapes have NO substring in the command to key on (the command is
+# a bare `cargo build`), so the gate is a COMMAND-WORD anchor instead: prints
+# "1" only when some segment's actual command word — after stepping over
+# leading `VAR=value` assignments and `sudo`/`env`/`export` prefixes exactly as
+# tmpfs_scratch_assignments() does — is `cargo` or `cross`.
+#
+# This is what keeps the config walk-up and the guards.tmpfsScratch jq read off
+# the hot path: `git commit -m "note about cargo"` and `echo cargo build` reach
+# this awk (they contain the substring) but stop here, and a command with no
+# `cargo` substring at all never even reaches the awk.
+# =============================================================================
+tmpfs_cargo_command_present() {
+    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    {
+        $0 = qsplit($0)
+        n = split($0, segs, "\n")
+        for (i = 1; i <= n; i++) {
+            seg = segs[i]
+            sub(/^[ \t]+/, "", seg)
+            m = split(seg, toks, /[ \t]+/)
+            if (m == 0) continue
+            j = 1
+            while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
+            while (j <= m && (toks[j] == "sudo" || toks[j] == "env" || toks[j] == "export")) {
+                j++
+                while (j <= m && toks[j] ~ /^-/) j++
+                while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) j++
+            }
+            if (j <= m && (toks[j] == "cargo" || toks[j] == "cross")) { found = 1; exit }
+        }
+    }
+    END { if (found) print "1" }'
+}
+
+# Cheap substring pre-check: nothing below runs — not the mount-table read, not
+# the config read — unless the command literally carries one of the assignment
+# spellings, or (for the ambient path) the bare word `cargo`/`cross`. Note
+# `CARGO_TARGET_DIR` does not contain the lowercase `target-dir`, so both
+# spellings are needed here. The pre-check reads the comment-stripped copy (the
+# superset) rather than COMMAND_ASK_SCAN, because shape 4 below deliberately
+# scans that superset — gating the whole block on the masked copy would skip
+# shape 4 entirely. Both arms are pure-bash `[[ == * *]]` globs: a command that
+# carries neither spelling nor the word `cargo` forks nothing at all.
+_TMPFS_EXPLICIT_HINT=0
+if [[ "$COMMAND_NO_COMMENT" == *"CARGO_TARGET_DIR="* || "$COMMAND_NO_COMMENT" == *"TMPDIR="* || \
+      "$COMMAND_NO_COMMENT" == *"target-dir"* ]]; then
+    _TMPFS_EXPLICIT_HINT=1
+fi
+# `cross` is here for the same reason it is in shape 3's anchor: it is a cargo
+# wrapper and reads cargo's own config/env, so the ambient value applies to it
+# identically. It does mean a command containing an unrelated `cross`/`across`
+# pays one awk in tmpfs_cargo_command_present() — but no jq and no config read,
+# because that anchor rejects it on the command word.
+_TMPFS_CARGO_HINT=0
+if [[ "$COMMAND_NO_COMMENT" == *cargo* || "$COMMAND_NO_COMMENT" == *cross* ]]; then
+    _TMPFS_CARGO_HINT=1
+fi
+
+if [[ "$_TMPFS_EXPLICIT_HINT" == 1 || "$_TMPFS_CARGO_HINT" == 1 ]]; then
+    _TMPFS_MOUNTS="$(tmpfs_mount_table_path)"
+    # Unmeasurable => no opinion. This is the macOS/no-/proc/mounts exit, and it
+    # is checked FIRST so a host that cannot classify never even reads config.
+    _TMPFS_CARGO_CMD=0
+    if [[ -r "$_TMPFS_MOUNTS" && "$_TMPFS_CARGO_HINT" == 1 ]]; then
+        # Command-word anchor for the ambient path. Runs at most one awk, and
+        # only on a command that already contains the `cargo` substring.
+        # PORT ADAPTATION (#17469): the status of that awk pass is this
+        # assignment's to see (#16331) — a broken awk must not read as "not a
+        # cargo command".
+        _TMPFS_CARGO_PRESENT="$(tmpfs_cargo_command_present "$COMMAND_ASK_SCAN")" || _mask_failed tmpfs_cargo_command_present "$?"
+        [[ "$_TMPFS_CARGO_PRESENT" == "1" ]] && _TMPFS_CARGO_CMD=1
+    fi
+    if [[ -r "$_TMPFS_MOUNTS" ]] && \
+       [[ "$_TMPFS_EXPLICIT_HINT" == 1 || "$_TMPFS_CARGO_CMD" == 1 ]] && \
+       tmpfs_scratch_guard_enabled; then
+        # Explicit shapes 1-3. Skipped entirely when only the ambient gate let
+        # us in (a bare `cargo build` carries none of their spellings, so this
+        # awk could only ever return empty).
+        _TMPFS_ASSIGNMENTS=""
+        if [[ "$_TMPFS_EXPLICIT_HINT" == 1 ]]; then
+            # PORT ADAPTATION (#17469): record a failed pass (#16331) instead of
+            # reading its empty output as "no assignment".
+            _TMPFS_ASSIGNMENTS="$(tmpfs_scratch_assignments "$COMMAND_ASK_SCAN")" || _mask_failed tmpfs_scratch_assignments "$?"
+        fi
+
+        _TMPFS_BASE="${CWD:-$REPO_ROOT}"
+        [[ -n "$_TMPFS_BASE" ]] || _TMPFS_BASE="$PWD"
+
+        # Shape 4: a `target-dir = <path>` line being written INTO a cargo
+        # config file. The three substrings this used to gate on (TOML key,
+        # cargo config filename, write idiom — each checked independently
+        # ANYWHERE in the command) are uncorrelated and false-deny on ordinary
+        # prose ABOUT this hazard, because nothing ties the write idiom to the
+        # config file or either to the TOML key (repo#461 review):
+        #   gh pr comment 461 --body "target-dir = /dev/shm/x lands in
+        #     .cargo/config.toml; use > /dev/null to hide"
+        #   echo "in .cargo/config.toml, target-dir = /dev/shm/x is a hazard" > notes.md
+        # Neither writes into a cargo config — the first writes nothing at all
+        # (its only `>` is inside the quoted --body value), the second writes
+        # notes.md — yet both satisfied all three substrings.
+        #
+        # So gate on extract_write_targets()'s RESOLVED destination instead of
+        # hoping the substrings imply each other: it already tokenizes every
+        # `>`/`>>`/tee/sed -i/cp/mv target in the command, and its `>` scan is
+        # independently quote-aware (mask_gt(), #4245) — a `>` inside a quoted
+        # argument is never treated as a redirection operator, which is why
+        # the --body example above naturally yields no write target at all.
+        # This reads COMMAND_NO_COMMENT, NOT COMMAND_ASK_SCAN, on purpose: the
+        # canonical spelling of this write is `echo 'target-dir = "…"' >>
+        # .cargo/config.toml`, and strip_datasink_literals() redacts exactly
+        # that quoted echo argument, which would hide the TOML value extracted
+        # below (COMMAND_ASK_SCAN's own literal-text redaction plays no part
+        # in extract_write_targets()'s quote-awareness, which is independent
+        # of it).
+        # A brace expansion can assemble the config basename. Keep brace
+        # candidates in the pre-check and let the extracted paths decide.
+        if [[ "$COMMAND_NO_COMMENT" == *"target-dir"* && \
+              ( "$COMMAND_NO_COMMENT" == *".cargo/config"* || \
+                "$COMMAND_NO_COMMENT" == *"config.toml"* || \
+                "$COMMAND_NO_COMMENT" == *'{'*'}'* ) ]]; then
+            _TMPFS_CARGO_CONFIG_WRITE=""
+            # PORT ADAPTATION (#17469): this copy's extract_write_targets()
+            # takes (text, startcwd) and emits "<alt><US><cwd><US><target>"
+            # records. An incomplete scan (its non-zero status) is recorded
+            # through _mask_failed (#16331) — the same bookkeeping the
+            # write-confinement site uses — so the final ALLOW refuses with a
+            # reason that names the pass, rather than denying inline.
+            _TMPFS_WRITE_TARGETS="$(extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE")" || _mask_failed extract_write_targets "$?" _TMPFS_WRITE_TARGETS
+            while IFS=$'\037' read -r _tmpfs_walt _tmpfs_wcwd _tmpfs_wtarget; do
+                [[ -n "$_tmpfs_wtarget" ]] || continue
+                # repo#600: an unknown cwd still ends in the target's own
+                # path, which is all the cargo-config suffix test reads.
+                [[ "$_tmpfs_wcwd" == "$_LOOM_UNKNOWN_CWD" ]] && _tmpfs_wcwd="/__loom_unknown_cwd__"
+                # Remove source quoting while preserving filename bytes
+                # supplied by a variable.
+                _tmpfs_wabs="$_tmpfs_wtarget"
+                strip_target_quoting "$_tmpfs_wtarget" && _tmpfs_wabs="$_UNQUOTED_TARGET"
+                [[ -n "$_tmpfs_wabs" ]] || continue
+                [[ "$_tmpfs_wabs" != /* ]] && _tmpfs_wabs="${_tmpfs_wcwd:-$_TMPFS_BASE}/$_tmpfs_wabs"
+                [[ "$_tmpfs_wabs" == /* ]] || continue
+                _tmpfs_wabs="$(normalize_abs_path "$_tmpfs_wabs")"
+                case "$_tmpfs_wabs" in
+                    */.cargo/config.toml|*/.cargo/config) _TMPFS_CARGO_CONFIG_WRITE=1; break ;;
+                esac
+            done <<< "$_TMPFS_WRITE_TARGETS"
+
+            if [[ -n "$_TMPFS_CARGO_CONFIG_WRITE" ]]; then
+                # The quote class is a RUN (`*`, and it includes a literal
+                # backslash) rather than a single optional quote, because the
+                # `echo "target-dir = \"…\"" >> …` spelling reaches this scan with
+                # its inner quotes still backslash-escaped — matching only one
+                # unescaped quote character would capture the backslash as the
+                # whole path and silently classify nothing.
+                _TMPFS_TOML_VALUES="$(printf '%s' "$COMMAND_NO_COMMENT" \
+                    | grep -oE '(^|[^-[:alnum:]])target-dir[[:space:]]*=[[:space:]]*[\"'"'"']*[^\"'"'"'[:space:],]+' \
+                    | sed -E 's/.*target-dir[[:space:]]*=[[:space:]]*[\"'"'"']*//')" || _TMPFS_TOML_VALUES=""
+                while IFS= read -r _tmpfs_tv; do
+                    [[ -n "$_tmpfs_tv" ]] || continue
+                    _TMPFS_ASSIGNMENTS+=$'\n'"build.target-dir"$'\t'"$_tmpfs_tv"
+                done <<< "$_TMPFS_TOML_VALUES"
+            fi
+        fi
+
+        # Ambient shapes (repo#462): an exported CARGO_TARGET_DIR or a
+        # pre-existing `[build] target-dir` config, on a command that assigns
+        # nothing itself. Only consulted when a real cargo command word is
+        # present AND the command names no cargo target dir of its own —
+        # anything explicit SHADOWS the ambient value in cargo's own precedence
+        # (`--target-dir` > CARGO_TARGET_DIR > config), so classifying the
+        # ambient one too would deny on a path the build will never write to.
+        # TMPDIR is not an override of the cargo target dir and so does not
+        # shadow it (a `TMPDIR=… cargo build` still inherits the ambient one).
+        if [[ "$_TMPFS_CARGO_CMD" == 1 ]]; then
+            _TMPFS_EXPLICIT_TARGET=""
+            while IFS=$'\t' read -r _tmpfs_en _tmpfs_ev; do
+                [[ -n "$_tmpfs_ev" ]] || continue
+                case "$_tmpfs_en" in
+                    CARGO_TARGET_DIR|--target-dir|build.target-dir) _TMPFS_EXPLICIT_TARGET=1; break ;;
+                esac
+            done <<< "$_TMPFS_ASSIGNMENTS"
+            if [[ -z "$_TMPFS_EXPLICIT_TARGET" ]]; then
+                # PORT ADAPTATION (#17469): the status of the config read is
+                # this assignment's to see (#16393, as at the cargo-clean
+                # site). "No ambient setting" is the ordinary rc 1 and is not
+                # a failure; only $_CARGO_TOML_AWK_FAILED means a config file
+                # was present and could not be read.
+                _tmpfs_amb_rc=0
+                _TMPFS_AMBIENT="$(tmpfs_ambient_target_dir "$_TMPFS_BASE")" || _tmpfs_amb_rc=$?
+                [[ "$_tmpfs_amb_rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && _mask_failed _cargo_toml_target_dir_value "$_tmpfs_amb_rc"
+                [[ -n "$_TMPFS_AMBIENT" ]] && _TMPFS_ASSIGNMENTS+=$'\n'"$_TMPFS_AMBIENT"
+            fi
+        fi
+
+        # The acting cwd's own mount, for the "already in RAM" exemption above.
+        _TMPFS_CWD_MP=""
+        if [[ "$_TMPFS_BASE" == /* ]]; then
+            _tmpfs_cwd_entry="$(_mount_entry_for_path "$(normalize_abs_path "$_TMPFS_BASE")" "$_TMPFS_MOUNTS")" || _tmpfs_cwd_entry=""
+            [[ -n "$_tmpfs_cwd_entry" ]] && _TMPFS_CWD_MP="${_tmpfs_cwd_entry#*$'\t'}"
+        fi
+
+        # The third field is the AMBIENT origin (repo#462) — empty for every
+        # explicit shape above, which keeps their two-field records readable
+        # here unchanged.
+        while IFS=$'\t' read -r _tmpfs_name _tmpfs_value _tmpfs_origin; do
+            [[ -n "$_tmpfs_name" && -n "$_tmpfs_value" ]] || continue
+            # An unexpanded shell variable / substitution is unknowable to a
+            # static scan — same no-opinion rule as an unreadable mount table.
+            case "$_tmpfs_value" in
+                *'$'*|*'`'*) continue ;;
+            esac
+            _tmpfs_abs="$_tmpfs_value"
+            [[ "$_tmpfs_abs" != /* ]] && _tmpfs_abs="$_TMPFS_BASE/$_tmpfs_abs"
+            [[ "$_tmpfs_abs" == /* ]] || continue
+            _tmpfs_abs="$(normalize_abs_path "$_tmpfs_abs")"
+            _tmpfs_entry="$(_mount_entry_for_path "$_tmpfs_abs" "$_TMPFS_MOUNTS")" || _tmpfs_entry=""
+            [[ -n "$_tmpfs_entry" ]] || continue
+            _tmpfs_fs="${_tmpfs_entry%%$'\t'*}"
+            _tmpfs_mp="${_tmpfs_entry#*$'\t'}"
+            case "$_tmpfs_fs" in
+                tmpfs|ramfs) ;;
+                *) continue ;;
+            esac
+            # Already-in-RAM exemption: nothing is being redirected into RAM,
+            # and there would be no on-disk alternative to recommend.
+            [[ -n "$_TMPFS_CWD_MP" && "$_TMPFS_CWD_MP" == "$_tmpfs_mp" ]] && continue
+            # The suggested fix differs by assignment: CARGO_TARGET_DIR / --target-dir
+            # are cargo-specific, so the repo's on-disk `target/` is the natural
+            # default; TMPDIR is a generic scratch root with no such default, so
+            # naming `<repo>/target` there would be inapplicable advice (repo#461 review).
+            _tmpfs_suggest="${REPO_ROOT:-$_TMPFS_BASE}/target"
+            if [[ -n "$_tmpfs_origin" ]]; then
+                # AMBIENT (repo#462): there is no assignment in this command to
+                # drop, so "drop the assignment" would be unfollowable advice —
+                # name the thing that actually has to change instead.
+                if [[ "$_tmpfs_name" == "CARGO_TARGET_DIR" ]]; then
+                    _tmpfs_advice="unset CARGO_TARGET_DIR (or re-export it at a disk-backed path) so the build lands on disk — cargo's own default is $_tmpfs_suggest"
+                else
+                    _tmpfs_advice="edit that file's [build] target-dir to a disk-backed path, or delete the key to fall back to cargo's default $_tmpfs_suggest"
+                fi
+                _tmpfs_where=" ($_tmpfs_origin)"
+            elif [[ "$_tmpfs_name" == "TMPDIR" ]]; then
+                _tmpfs_advice="point it at a disk-backed scratch path instead (e.g. ${REPO_ROOT:-$_TMPFS_BASE}/.tmp)"
+                _tmpfs_where=""
+            else
+                _tmpfs_advice="drop the assignment to build into the default $_tmpfs_suggest, or point it at another disk-backed path (e.g. an on-disk [build] target-dir in .cargo/config.toml)"
+                _tmpfs_where=""
+            fi
+            deny "BLOCKED: $_tmpfs_name=$_tmpfs_value$_tmpfs_where resolves to $_tmpfs_abs, which is on a RAM-backed $_tmpfs_fs mount ($_tmpfs_mp). Build/scratch output written there consumes the host's memory for as long as it exists, and nothing deletes it when the build ends (loom#8512: a 6.2 GB target dir left in /dev/shm pinned RAM for 2.5 days and drove a worker into an OOM-kill storm). Use an on-disk location instead: $_tmpfs_advice. To opt out repo-wide set guards.tmpfsScratch:false in .loom/config.json, or export LOOM_GUARD_TMPFS_SCRATCH=0 in the agent's OWN environment before the session — an inline 'LOOM_GUARD_TMPFS_SCRATCH=0 cargo build' prefix does not reach this hook, which runs as a separate process" "tmpfs-scratch-dir:$_tmpfs_name"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_NO_COMMENT
+        done <<< "$_TMPFS_ASSIGNMENTS"
     fi
 fi
 

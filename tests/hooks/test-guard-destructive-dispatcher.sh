@@ -38,6 +38,12 @@
 # `repo#29`, write-confinement, and search/jq masking WITHOUT the `--body
 # @path` literal-string hard deny was exec'd anyway and silently dropped that
 # protection. Cases 10-11 below are the regression tests for that gap.
+# The probes only guard ONE direction (does the canonical guard carry the
+# Loom-side categories?). The other direction — does the VENDORED fallback
+# carry a category the canonical guard has? — is enforced by
+# tests/hooks/test-guard-vendored-superset.sh (#17469); Case 12 below is this
+# suite's own receipt that the fallback the dispatcher execs carries the
+# tmpfs build/scratch-dir category that check was added for.
 #
 # These tests build an isolated fake repo tree, drop the real dispatcher +
 # vendored generic into <repo>/.loom/hooks/, and stub the canonical guard so we
@@ -279,6 +285,37 @@ check "Bash-tool write to main checkout still denied (worktree-write-confinement
   "deny" \
   "$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecision' 2>/dev/null)"
 rm -rf "$REPO"
+
+# --- Case 12: the vendored fallback carries the tmpfs-scratch-dir category (#17469) ---
+# The dispatcher promises that a canonical guard failing any probe routes to a
+# fallback with equal-or-better coverage. That promise was false for the tmpfs
+# build/scratch-dir deny until #17469: the vendored copy lacked the category
+# the canonical guard has. Run the incident shape through the dispatcher, with
+# a canonical guard that fails probe (c) (today's real-world Repo Skills shape,
+# so the vendored path is the one that runs in every dual-install repo), against
+# a FIXTURE mount table (a test cannot mount a real tmpfs): the verdict must be
+# a deny from the vendored path's own tmpfs category.
+echo "Case 12: capability-gap canonical guard → a tmpfs-assigned build still denies through the dispatcher's vendored fallback (#17469)"
+REPO="$(make_repo)"
+printf '#!/usr/bin/env bash\n# fixed per %s\n# implements worktree-write-confinement\necho CANON-RAN\nexit 0\n' "$MARK" \
+  > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
+chmod +x "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
+MOUNTS_FIXTURE="$(mktemp)"
+printf '/dev/sda1 / ext4 rw 0 0\ntmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n' > "$MOUNTS_FIXTURE"
+OUT="$(jq -n --arg cmd "CARGO_TARGET_DIR=/dev/shm/x cargo build" --arg cwd "$REPO" \
+    '{tool_input: {command: $cmd}, cwd: $cwd}' \
+  | LOOM_PROJECT_ROOT="$REPO" REPO_GUARD_MOUNTS_FILE="$MOUNTS_FIXTURE" \
+        CARGO_HOME=/nonexistent-loom-dispatcher-test \
+        bash "$REPO/.loom/hooks/guard-destructive.sh" 2>/dev/null)"
+check "capability-gap canonical guard is NOT run" "" \
+  "$(printf '%s' "$OUT" | grep -o 'CANON-RAN' | head -1)"
+check "tmpfs-assigned build still denied via the vendored generic's tmpfs category" \
+  "deny" \
+  "$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecision' 2>/dev/null)"
+_tmpfs_reason="$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)"
+if [[ "$_tmpfs_reason" == *"RAM-backed tmpfs mount"* ]]; then _vf_from=1; else _vf_from=0; fi
+check "the deny is the tmpfs category's own (its reason names the RAM-backed mount)" "1" "$_vf_from"
+rm -rf "$REPO" "$MOUNTS_FIXTURE"
 
 # --- Case 4: neither guard available → fail-open allow (exit 0, no output) ---
 echo "Case 4: no guard available → fail-open allow"

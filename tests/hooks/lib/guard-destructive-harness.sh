@@ -50,13 +50,20 @@ set -euo pipefail
 # a traced session exports them, and every deny/ask a suite provokes would
 # then journal a guard.verdict span into the REAL execution's trace. The
 # verdict-telemetry suite sets them per invocation instead.
+# LOOM_GUARD_TMPFS_SCRATCH / REPO_GUARD_TMPFS_SCRATCH and the two
+# *_GUARD_MOUNTS_FILE names (#17469): the tmpfs-scratch guard classifies
+# against the mount table those name and is switched off by the toggle names,
+# so an ambient value would silently change what every suite that runs
+# `cargo`/`TMPDIR=…` is testing. The tmpfs suite injects them per invocation.
 unset LOOM_FORCE_SCOPE LOOM_DEFAULT_BRANCH LOOM_GUARD_SQL LOOM_GUARD_CLOUD \
       LOOM_GUARD_REVERSIBLE_GH LOOM_RM_SCOPE LOOM_GUARD_READONLY_FASTPATH \
       LOOM_GUARD_WORKTREE_ISOLATION LOOM_WORKTREE_PATH LOOM_WORKTREE_ROOT \
       LOOM_WORKSPACE \
       LOOM_GUARD_DECISION_LOG LOOM_GUARD_DECISION_LOG_FILE LOOM_GUARD_STASH_SCOPE \
       LOOM_ROLE LOOM_GUARD_CARGO_CLEAN CARGO_TARGET_DIR LOOM_GUARD_SCRATCH_ROOT \
-      LOOM_SWEEP_ID LOOM_TRACE_CONTEXT_FILE LOOM_TRACEPARENT LOOM_DAEMON_SELF_BIN
+      LOOM_SWEEP_ID LOOM_TRACE_CONTEXT_FILE LOOM_TRACEPARENT LOOM_DAEMON_SELF_BIN \
+      LOOM_GUARD_TMPFS_SCRATCH REPO_GUARD_TMPFS_SCRATCH \
+      LOOM_GUARD_MOUNTS_FILE REPO_GUARD_MOUNTS_FILE
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"

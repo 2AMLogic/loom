@@ -114,6 +114,17 @@ const CATEGORIES: &[Category] = &[
         tags: &["cargo-clean-scope"],
     },
     Category {
+        // tmpfs build/scratch-dir deny in the generic guard (#17469). The hook
+        // reads a second spelling, REPO_GUARD_TMPFS_SCRATCH, which wins over
+        // the LOOM_* name; the status reports the one the hook's own Toggle
+        // hint names.
+        key: "tmpfsScratch",
+        env: "LOOM_GUARD_TMPFS_SCRATCH",
+        kind: tiered_bool(true),
+        tiers: Tiers::All,
+        tags: &["tmpfs-scratch-dir:"],
+    },
+    Category {
         key: "reversibleGh",
         env: "LOOM_GUARD_REVERSIBLE_GH",
         kind: tiered_bool(false),
@@ -1246,6 +1257,7 @@ mod tests {
         assert_eq!(category_for_tag("cloud-cli:aws"), Some("cloudCli"));
         assert_eq!(category_for_tag("force-op:detached"), Some("forceScope"));
         assert_eq!(category_for_tag("stash-scope:main-checkout"), Some("stashScope"));
+        assert_eq!(category_for_tag("tmpfs-scratch-dir:CARGO_TARGET_DIR"), Some("tmpfsScratch"));
         assert_eq!(category_for_tag("rm-protected-path"), None);
         assert_eq!(category_for_tag("catastrophic:x"), None);
     }

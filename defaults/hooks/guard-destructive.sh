@@ -56,6 +56,21 @@
 # missing any one of the four still routes to the vendored fallback, which
 # always carries all four.
 #
+# THE OTHER DIRECTION (#17469): every probe above asks whether the canonical
+# guard carries a Loom-side category. None asks whether the VENDORED fallback
+# carries a category the canonical guard HAS — and since Repo Skills' installer
+# unwires its own guard wherever this dispatcher is wired, the vendored path is
+# the only generic guard that runs in a dual-install repo, so a category the
+# fallback lacks is dropped there silently. The tmpfs build/scratch-dir deny
+# (Repo Skills repo#454) was missing from the fallback exactly that way until
+# #17469. That direction is enforced by
+# tests/hooks/test-guard-vendored-superset.sh, deliberately NOT by a fifth
+# probe here: scripts/install/manifest.sh and defaults/scripts/resync-
+# installed.sh keep their own copies of this probe list and decide whether the
+# vendored file is installed at all, so a dispatcher stricter than they are
+# routes to a fallback they have already removed — zero generic guards
+# (#17473 tracks single-sourcing the list; a fifth probe belongs with that).
+#
 # Probe (c) is INERT today (never yet passing): as of 2026-08-10,
 # rjwalters/repo has not ported an equivalent search/jq masking fix upstream,
 # so every real-world canonical guard fails this probe and the dispatcher
