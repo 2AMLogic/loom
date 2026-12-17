@@ -446,7 +446,7 @@ fn repo_skills_references_require_the_shared_tag_blob() {
         f.set_base_codex_skill("100644", MANAGED_SKILL);
         for check in [evaluate, evaluate_strict] {
             assert!(
-                matches!(check(&f, 1), Verdict::Eligible { record, .. }
+                matches!(check(&f, 1), Verdict::Eligible { requires_base_pin: true, record, .. }
                 if record == [(path.into(), "ref1".into())]),
                 "{path}"
             );

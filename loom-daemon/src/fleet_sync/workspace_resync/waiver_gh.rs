@@ -645,6 +645,33 @@ mod tests {
     use super::tree_mode;
     use serde_json::json;
 
+    #[cfg(unix)]
+    #[test]
+    fn github_delegates_only_head_pinned_releases_to_the_installed_helper() {
+        use super::{Gh, Landing};
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let gh = Gh::new(root.path(), "owner/repo");
+        let scripts = root.path().join(".loom/scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        let helper = scripts.join("merge-pr.sh");
+        // Simulate the installed helper's idempotent retry. The terminal
+        // message must never produce a waiver receipt or a forge read.
+        fs::write(
+            &helper,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\necho 'PR #7 is already merged'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        let args = root.path().join("args");
+        assert!(gh.merge(7, "evaluated", Some("base")).is_err());
+        assert!(!args.exists());
+        let error = gh.merge(7, "evaluated", None).unwrap_err();
+        assert!(error.contains("did not confirm a new merge"));
+        assert_eq!(fs::read_to_string(args).unwrap(), "7\n--expected-head\nevaluated\n");
+    }
+
     #[test]
     fn waiver_receipt_requires_a_new_merge_confirmed_at_the_evaluated_head() {
         let merged = || Ok(json!({"merged":true,"head":{"sha":"evaluated"}}));
