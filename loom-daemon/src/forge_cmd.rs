@@ -89,6 +89,12 @@ use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 /// where it was — only the execution management is now shared.
 pub(crate) const FORGE_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+pub(crate) fn github_commit_sha(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|sha| matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Read the current target of a GitHub PR's base ref. The PR's own base SHA
 /// can lag behind the branch tip while GitHub refreshes the merge commit.
 pub(crate) fn github_pr_base_tip(
@@ -108,9 +114,7 @@ pub(crate) fn github_pr_base_tip(
     {
         return Err(format!("GitHub did not return a commit for {reference}"));
     }
-    response["object"]["sha"]
-        .as_str()
-        .filter(|sha| matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+    github_commit_sha(&response["object"]["sha"])
         .map(str::to_owned)
         .ok_or_else(|| format!("{reference} has no valid commit SHA"))
 }

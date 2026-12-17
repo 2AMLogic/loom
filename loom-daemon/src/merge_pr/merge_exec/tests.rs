@@ -65,7 +65,7 @@ impl Host for FakeHost {
         }
     }
 
-    fn get_git_ref(&self, path: &str) -> Result<Value, String> {
+    fn get_api_json_nocache(&self, path: &str) -> Result<Value, String> {
         assert!(
             path == "repos/owner/repo/git/ref/heads/main"
                 || path.starts_with("repos/owner/repo/commits/"),
@@ -290,6 +290,22 @@ fn base_pinned_inputs() -> Inputs {
 }
 
 #[test]
+fn rebase_with_a_base_pin_holds_before_the_merge() {
+    let host =
+        FakeHost::new(vec![ok_call()], vec![PR_WITH_STALE_BASE, PROVEN_BASE, MERGED_WITH_COMMIT]);
+    let inputs = Inputs {
+        merge_method: "rebase".into(),
+        ..base_pinned_inputs()
+    };
+    let res = execute(&inputs, &host);
+    assert_eq!(res.exit_code(), 5);
+    assert!(host.merge_calls.borrow().is_empty());
+    assert!(String::from_utf8(res.render_wire())
+        .unwrap()
+        .contains("requires squash or merge"));
+}
+
+#[test]
 fn base_pinned_merge_holds_before_any_write_if_base_is_changed_or_unreadable() {
     for snapshot in [MOVED_BASE, "{}", "malformed"] {
         let host = FakeHost::new(vec![], vec![PR_WITH_STALE_BASE, snapshot]);
@@ -353,20 +369,27 @@ fn base_pinned_merge_with_the_proven_base_keeps_the_forge_head_precondition() {
     assert_eq!(calls[0].2, "abc123");
 }
 
-const MERGED_WITH_COMMIT: &str = r#"{"merged":true,"merge_commit_sha":"cccc"}"#;
+const MERGED_WITH_COMMIT: &str =
+    r#"{"merged":true,"merge_commit_sha":"cccccccccccccccccccccccccccccccccccccccc"}"#;
 const PARENT_PROVEN: &str = r#"{"parents":[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#;
 const PARENT_MOVED: &str = r#"{"parents":[{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}"#;
 
 #[test]
-fn base_pinned_merge_reports_a_base_that_advanced_after_the_final_read() {
-    for commit in [PARENT_MOVED, "{}"] {
+fn base_pinned_merge_reports_whether_the_landed_base_changed_or_was_unreadable() {
+    for (merged_pr, commit, reason) in [
+        (MERGED_WITH_COMMIT, PARENT_MOVED, "instead of the proven"),
+        (MERGED_WITH_COMMIT, "{}", "first parent could not be verified"),
+        (r#"{"merged":true}"#, "{}", "first parent could not be verified"),
+    ] {
         let host = FakeHost::new(
             vec![ok_call()],
-            vec![PR_WITH_STALE_BASE, PROVEN_BASE, MERGED_WITH_COMMIT, commit],
+            vec![PR_WITH_STALE_BASE, PROVEN_BASE, merged_pr, commit],
         );
         let res = execute(&base_pinned_inputs(), &host);
-        assert_ne!(res.exit_code(), 0);
-        assert!(matches!(res.outcome, Outcome::Failed { .. }));
+        assert_eq!(res.exit_code(), 1);
+        assert!(String::from_utf8(res.render_wire())
+            .unwrap()
+            .contains(reason));
     }
 }
 

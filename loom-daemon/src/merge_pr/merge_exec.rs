@@ -75,7 +75,7 @@ use serde_json::Value;
 use super::merge_route::{self, Route};
 use super::response;
 use super::strict_base;
-use crate::forge_cmd::{github_pr_base_tip, FORGE_CMD_TIMEOUT};
+use crate::forge_cmd::{github_commit_sha, github_pr_base_tip, FORGE_CMD_TIMEOUT};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 
 pub use super::response::is_required_status_check_response;
@@ -294,8 +294,8 @@ pub trait Host {
     /// Fresh uncached PR read (`forge_get_pr_nocache ... 2>/dev/null || echo '{}'`).
     fn get_pr_nocache(&self, repo: &str, pr_number: &str) -> String;
 
-    /// Read an uncached GitHub Git ref.
-    fn get_git_ref(&self, path: &str) -> Result<Value, String>;
+    /// Read a GitHub API resource without using a cached response.
+    fn get_api_json_nocache(&self, path: &str) -> Result<Value, String>;
 
     /// Update the PR through its base repository. Authorize the head repository
     /// that owns the branch and pin the write to the gated SHA.
@@ -399,13 +399,22 @@ fn hold_warning(pr: &str, response: &[u8]) -> Result<Vec<u8>, HelperError> {
     Ok(warning)
 }
 
-fn base_hold(pr: &str) -> Outcome {
+fn base_hold(pr: &str, reason: &str) -> Outcome {
     Outcome::HeldBase {
-        warning: format!(
-            "Merge held: PR #{pr} base has changed or could not be verified. Re-evaluate against the current base."
-        )
-        .into_bytes(),
+        warning: format!("Merge held for PR #{pr}: {reason}").into_bytes(),
     }
+}
+
+fn check_base_pin(host: &dyn Host, inputs: &Inputs, pr: &Value, expected: &str) -> Option<Outcome> {
+    let reason = match github_pr_base_tip(&inputs.repo, pr, |path| host.get_api_json_nocache(path))
+    {
+        Ok(actual) if actual == expected => return None,
+        Ok(actual) => format!(
+            "base changed from {expected} to {actual}. Re-evaluate against the current base."
+        ),
+        Err(_) => format!("could not verify the base against {expected}. Retry the base read."),
+    };
+    Some(base_hold(&inputs.pr_number, &reason))
 }
 
 /// `Some(diagnostic)` when the merge commit did not land on `expected`.
@@ -418,32 +427,22 @@ fn landed_base_violation(
     expected: &str,
 ) -> Option<String> {
     let pr = &inputs.pr_number;
-    let Some(sha) = merged_pr
-        .pointer("/merge_commit_sha")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    else {
-        return Some(format!(
-            "PR #{pr} merged but its merge commit could not be read to confirm base {expected}; review the merge manually"
-        ));
-    };
-    let path = format!("repos/{}/commits/{sha}", inputs.repo);
-    let parent = host.get_git_ref(&path).ok().and_then(|c| {
-        c.pointer("/parents/0/sha")
-            .and_then(Value::as_str)
-            .map(str::to_string)
+    let commit = github_commit_sha(&merged_pr["merge_commit_sha"]).and_then(|sha| {
+        host.get_api_json_nocache(&format!("repos/{}/commits/{sha}", inputs.repo))
+            .ok()
     });
-    if parent.as_deref() == Some(expected) {
-        return None;
+    let parent = commit
+        .as_ref()
+        .and_then(|c| github_commit_sha(&c["parents"][0]["sha"]));
+    match parent {
+        Some(actual) if actual == expected => None,
+        Some(actual) => Some(format!(
+            "PR #{pr} merged on {actual} instead of the proven {expected}. Re-evaluate the waiver and revert if the new base pins the merged files."
+        )),
+        None => Some(format!(
+            "PR #{pr} merged but its first parent could not be verified against {expected}. Review the merge manually."
+        )),
     }
-    Some(format!(
-        "PR #{pr} merged on a base other than the proven {expected} (parent {}); the base advanced after the final check. Re-evaluate the waiver and revert if the new base pins the merged files.",
-        parent.as_deref().unwrap_or("unreadable")
-    ))
-}
-
-fn base_matches(host: &dyn Host, repo: &str, pr: &Value, expected: &str) -> bool {
-    github_pr_base_tip(repo, pr, |path| host.get_git_ref(path)).as_deref() == Ok(expected)
 }
 
 /// Matches `jq -r '.head.sha // empty'`.
@@ -506,6 +505,14 @@ fn merge_and_verify(
     host: &dyn Host,
     records: &mut Vec<Record>,
 ) -> Result<Outcome, HelperError> {
+    // Only these methods place the base at the first parent of the landed commit.
+    if inputs.expected_base.is_some() && !matches!(inputs.merge_method.as_str(), "squash" | "merge")
+    {
+        return Ok(base_hold(
+            &inputs.pr_number,
+            "verifying the landed base requires squash or merge.",
+        ));
+    }
     let mut delay = inputs.initial_delay_secs;
 
     for attempt in 1..=inputs.max_retries {
@@ -514,8 +521,8 @@ fn merge_and_verify(
         if let Some(expected) = &inputs.expected_base {
             let raw = host.get_pr_nocache(&inputs.repo, &inputs.pr_number);
             let pr: Value = serde_json::from_str(&raw).unwrap_or_default();
-            if !base_matches(host, &inputs.repo, &pr, expected) {
-                return Ok(base_hold(&inputs.pr_number));
+            if let Some(hold) = check_base_pin(host, inputs, &pr, expected) {
+                return Ok(hold);
             }
         }
         let call = host.merge_pr(
@@ -549,16 +556,19 @@ fn merge_and_verify(
 
         // A forge refusal can detect a base race sooner than the read API.
         if inputs.expected_base.is_some() && kind == response::MergeResponseKind::BaseModified {
-            return Ok(base_hold(&inputs.pr_number));
+            return Ok(base_hold(
+                &inputs.pr_number,
+                "the forge reported that the base changed. Re-evaluate against the current base.",
+            ));
         }
 
         if kind == response::MergeResponseKind::StrictBaseStale {
-            if inputs
+            if let Some(hold) = inputs
                 .expected_base
                 .as_deref()
-                .is_some_and(|expected| !base_matches(host, &inputs.repo, &pr, expected))
+                .and_then(|expected| check_base_pin(host, inputs, &pr, expected))
             {
-                return Ok(base_hold(&inputs.pr_number));
+                return Ok(hold);
             }
             return Ok(strict_base::recover(inputs, host, &pr, &call.response));
         }
@@ -637,13 +647,11 @@ fn merge_and_verify(
     // advanced between the last read and the write is only observable here:
     // the squash/merge commit's first parent is the base tip it landed on.
     if let Some(expected) = &inputs.expected_base {
-        if matches!(inputs.merge_method.as_str(), "squash" | "merge") {
-            let merged_pr: Value = serde_json::from_str(&verify_json).unwrap_or_default();
-            if let Some(message) = landed_base_violation(host, inputs, &merged_pr, expected) {
-                return Ok(Outcome::Failed {
-                    message: message.into_bytes(),
-                });
-            }
+        let merged_pr: Value = serde_json::from_str(&verify_json).unwrap_or_default();
+        if let Some(message) = landed_base_violation(host, inputs, &merged_pr, expected) {
+            return Ok(Outcome::Failed {
+                message: message.into_bytes(),
+            });
         }
     }
 
@@ -748,7 +756,7 @@ impl Host for SystemHost {
         }
     }
 
-    fn get_git_ref(&self, path: &str) -> Result<Value, String> {
+    fn get_api_json_nocache(&self, path: &str) -> Result<Value, String> {
         if self.forge_type != "github" {
             return Err("base-pinned merges require GitHub".to_string());
         }
@@ -761,7 +769,6 @@ impl Host for SystemHost {
             .map_or(0, |d| d.as_nanos());
         let sep = if path.contains('?') { '&' } else { '?' };
         let uncached = format!("{path}{sep}loom_nocache={nonce}");
-        let args = ["api", uncached.as_str()];
         let outcome = GhInvocation::new(
             Operation::new("merge_pr.base_tip"),
             AccessIntent::Read,
@@ -769,11 +776,11 @@ impl Host for SystemHost {
             FORGE_CMD_TIMEOUT,
         )
         .program(&self.gh_cmd)
-        .args(&args)
+        .args(["api", uncached.as_str()])
         .current_dir(&self.repo_root)
         .reader_only()
         .run();
-        let output = outcome.ok_output().ok_or("base ref could not be read")?;
+        let output = outcome.ok_output().ok_or("GitHub API read failed")?;
         serde_json::from_slice(&output.stdout).map_err(|err| err.to_string())
     }
 

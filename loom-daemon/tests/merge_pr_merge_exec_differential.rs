@@ -245,7 +245,7 @@ impl Host for RecordingHost<'_> {
             .unwrap_or_else(|| "{}".to_string())
     }
 
-    fn get_git_ref(&self, path: &str) -> Result<serde_json::Value, String> {
+    fn get_api_json_nocache(&self, path: &str) -> Result<serde_json::Value, String> {
         panic!("unpinned differential must not read {path}");
     }
 
@@ -806,28 +806,38 @@ fn live_wrapper_drives_real_binary_for_every_outcome() {
     assert!(!stdout.contains("FALLBACK_ENTERED"), "{stdout}");
 }
 
-/// #17231 through the real wrapper: a strict base's refusal on a BEHIND head
-/// is ONE `forge_update_branch_pinned` pinned to the gated head, then the HOLD
-/// sentinel — exit 5, the same silent re-queue as any hold, and never a
-/// second merge call.
 #[test]
 fn live_wrapper_keeps_the_base_pin_through_a_forge_refusal() {
-    let tmp = tempfile::tempdir().unwrap();
-    let helpers = write_stub_forge_helpers(tmp.path());
-    let gh = tmp.path().join("gh");
-    fs::write(
-        &gh,
-        r#"#!/bin/bash
-[[ "$*" == "api repos/owner/repo/git/ref/heads/main" ]] || exit 1
+    let base = "bbbb1111cccc2222dddd3333eeee4444ffff5555";
+    let moved = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for (live_base, warning, writes) in [
+        (base, "forge reported that the base changed", "merge\n"),
+        (moved, "base changed from", ""),
+        ("", "could not verify the base", ""),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let helpers = write_stub_forge_helpers(tmp.path());
+        let gh = tmp.path().join("gh");
+        fs::write(
+            &gh,
+            r#"#!/bin/bash
+[[ $# == 2 && $1 == api && $2 =~ ^repos/owner/repo/git/ref/heads/main[?]loom_nocache=[0-9]+$ ]] || exit 1
+echo base >> "$REPO_ROOT/reads"
+[[ -n "$TEST_LIVE_BASE" ]] || exit 1
 printf '{"ref":"refs/heads/main","object":{"type":"commit","sha":"%s"}}\n' "$TEST_LIVE_BASE"
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
-    let base = "bbbb1111cccc2222dddd3333eeee4444ffff5555";
-    let writes = tmp.path().join("writes");
-    for live_base in ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", base] {
+        )
+        .unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        let read_log = tmp.path().join("reads");
+        let write_log = tmp.path().join("writes");
+        fs::write(&read_log, "").unwrap();
+        fs::write(&write_log, "").unwrap();
         let out = Command::new("bash")
+            .current_dir(tmp.path())
+            .env_clear()
+            .env("HOME", tmp.path())
+            .env("PATH", std::env::var_os("PATH").unwrap())
             .env("LC_ALL", "C")
             .env("LOOM_MERGE_MODE", "direct")
             .env("TEST_GH", &gh)
@@ -843,15 +853,20 @@ printf '{"ref":"refs/heads/main","object":{"type":"commit","sha":"%s"}}\n' "$TES
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(5), "stdout={stdout}\nstderr={stderr}");
-        assert!(stdout.contains("Re-evaluate against the current base"), "{stdout}");
-        if live_base == base {
-            assert_eq!(fs::read_to_string(&writes).unwrap(), "merge\n");
-        } else {
-            assert!(!writes.exists(), "a stale base reached the merge endpoint");
-        }
+        assert_eq!(
+            fs::read_to_string(read_log).unwrap(),
+            "base\n",
+            "expected one uncached base read: {stdout}"
+        );
+        assert!(stdout.contains(warning), "{stdout}");
+        assert_eq!(fs::read_to_string(write_log).unwrap(), writes, "{stdout}");
     }
 }
 
+/// #17231 through the real wrapper: a strict base's refusal on a BEHIND head
+/// is ONE `forge_update_branch_pinned` pinned to the gated head, then the HOLD
+/// sentinel — exit 5, the same silent re-queue as any hold, and never a
+/// second merge call.
 #[test]
 fn live_wrapper_recovers_a_strict_base_refusal_with_one_update_then_exit_5() {
     let tmp = tempfile::tempdir().unwrap();

@@ -146,8 +146,8 @@
 #                          self-sync retry is declined (its check reads only the
 #                          merge commit's parents, never its tree), so a fresh
 #                          evaluation of the new head always comes first.
-#   --expected-base <sha>  With --expected-head, require verified direct mode
-#                          and check the proven base before every merge attempt.
+#   --expected-base <sha>  With --expected-head, use GitHub direct mode with squash
+#                          or merge. Check the base before each attempt and verify it after landing.
 #
 # By default, the local worktree AND the local branch it held are cleaned up
 # after a successful merge (#4100). Pass --no-cleanup-worktree to skip both

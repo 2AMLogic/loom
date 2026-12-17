@@ -155,9 +155,9 @@ Options:
                          the forge merge call on it. Any later head move exits
                          3 (the #8164 self-sync retry is declined under the
                          pin). A targeted Champion passes the head it evaluated.
-  --expected-base <sha>  With --expected-head, require GitHub direct mode and
-                         verify the live base before each merge attempt. Exit 5
-                         if either the base read or the forge invalidates it.
+  --expected-base <sha>  With --expected-head, use GitHub direct mode with squash
+                         or merge. Check the base before each attempt (exit 5 on
+                         hold) and verify the landed commit's first parent.
   -h, --help             Show this help and exit
 
 By default, the local worktree AND the local branch it held are cleaned up

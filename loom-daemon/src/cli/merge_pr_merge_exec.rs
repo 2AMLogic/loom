@@ -40,7 +40,7 @@ pub(crate) struct MergeExecArgs {
     #[arg(long, value_name = "SHA", default_value = "")]
     precondition_sha: String,
 
-    /// Base SHA used by the waiver. Re-read it before every merge attempt.
+    /// Require this base before and after a direct squash or merge.
     #[arg(long, value_name = "SHA")]
     expected_base: Option<String>,
 
