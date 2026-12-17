@@ -398,14 +398,12 @@ fn run_live(
         spent: &|| started.elapsed() >= PASS_BUDGET,
         overdue: &|| started.elapsed() >= PASS_DEADLINE,
         heads: &super::heads::live,
-        land: &|root, _, pr| {
+        land: &|root, _, pr, proven_head| {
             crate::forge_merge_queue::gh_lifecycle::land_for_root(
                 std::path::Path::new(&crate::gh_invocation::gh_bin()),
                 root,
                 pr,
-                // `land` runs only after the byte-identity waiver did not
-                // land the PR, so the proof (a) did not hold; (b) decides.
-                false,
+                proven_head,
             )
         },
         waive: &super::waiver_gh::waive,

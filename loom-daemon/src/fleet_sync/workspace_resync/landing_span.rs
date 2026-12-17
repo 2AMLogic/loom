@@ -4,9 +4,10 @@
 //!
 //! Attributes: `github.repo`, `github.number`, `loom.head_sha`, `path`
 //! (`queue_handoff` | `waiver`), `outcome` (`Queued` | `Waiting` | `Failed` |
-//! `Merged` | `NotQueueMode`), `reason`, `gate_paths_included`.
+//! `Merged` | `NotQueueMode` | `AlreadyTerminal` | `VerifiedForQueue`), `reason`, `gate_paths_included`.
 //!
-//! The waiver path's [`Waived`] maps onto the same outcome vocabulary:
+//! The waiver path reports `AlreadyTerminal` for a closed or merged PR and
+//! `VerifiedForQueue` for a standing proof passed to queue authorization.
 //! `Landed` -> `Merged` (the daemon merged it on the proof), `Lane` ->
 //! `Failed` (not provable or not green; left to the ordinary lane), `Held` ->
 //! `Waiting` (a gate says not now). `gate_paths_included` is `false` until
@@ -54,6 +55,8 @@ pub fn queue_outcome(landed: &Landed) -> (&'static str, String) {
 pub fn waiver_outcome(waived: &Waived) -> (&'static str, String) {
     match waived {
         Waived::Landed(why) => ("Merged", why.clone()),
+        Waived::Terminal(why) => ("AlreadyTerminal", why.clone()),
+        Waived::QueueProof(head) => ("VerifiedForQueue", head.clone()),
         Waived::Lane(why) => ("Failed", why.clone()),
         Waived::Held(why) => ("Waiting", why.clone()),
     }
@@ -168,6 +171,8 @@ mod tests {
     #[test]
     fn waiver_variants_map_to_the_vocabulary() {
         assert_eq!(waiver_outcome(&Waived::Landed("m".into())).0, "Merged");
+        assert_eq!(waiver_outcome(&Waived::Terminal("closed".into())).0, "AlreadyTerminal");
+        assert_eq!(waiver_outcome(&Waived::QueueProof("head".into())).0, "VerifiedForQueue");
         assert_eq!(waiver_outcome(&Waived::Lane("l".into())).0, "Failed");
         assert_eq!(waiver_outcome(&Waived::Held("h".into())).0, "Waiting");
     }

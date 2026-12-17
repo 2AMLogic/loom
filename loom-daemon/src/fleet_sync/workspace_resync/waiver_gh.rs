@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::waiver::{self, Checks, File, Kind, Landing, Pr, Source, Waived};
+use super::waiver::{self, Checks, File, Kind, Landing, MergeOutcome, Pr, Source, Waived};
 use crate::cmd_out::CmdOutcome;
-use crate::forge_cmd::github_pr_base_tip;
-use crate::forge_merge_queue::mode::{resolve_merge_mode, MergeMode};
+use crate::forge_cmd::{github_commit_sha, github_pr_base_tip};
+use crate::forge_merge_queue::{gh_lifecycle::pr_state, mode::resolve_merge_mode, ops::PrState};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 use crate::self_spawn_log::output_tracked;
 
@@ -130,6 +130,7 @@ impl Source for Gh<'_> {
     fn pr(&self, number: u32) -> Result<Pr, String> {
         let v = self.json("resync_waiver.pr", &format!("repos/{}/pulls/{number}", self.nwo))?;
         Ok(Pr {
+            state: pr_state(&v)?,
             title: v["title"].as_str().ok_or("no title")?.to_string(),
             head_sha: v["head"]["sha"].as_str().ok_or("no head")?.to_string(),
             base_sha: github_pr_base_tip(self.nwo, &v, |path| {
@@ -486,59 +487,91 @@ impl Landing for Gh<'_> {
         .map(|_| ())
     }
 
-    fn merge(&self, number: u32, head: &str, required_base: Option<&str>) -> Result<(), String> {
+    fn merge(
+        &self,
+        number: u32,
+        head: &str,
+        required_base: Option<&str>,
+    ) -> Result<MergeOutcome, String> {
         if required_base.is_some() {
             return Err(crate::merge_pr::merge_exec::BASE_PIN_UNSUPPORTED.to_string());
         }
-        let script = self.root.join(".loom/scripts/merge-pr.sh");
-        if !script.is_file() {
-            return Err("the repo has no .loom/scripts/merge-pr.sh".to_string());
-        }
-        let out = Command::new(script)
-            .args([&number.to_string(), "--expected-head", head])
-            .current_dir(self.root)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(err.lines().last().unwrap_or("non-zero exit").to_string());
-        }
-        confirm_landing(number, head, &out.stdout, || {
+        merge_with_script(self.root, self.nwo, number, head, || {
             self.json("resync_waiver.landed_head", &format!("repos/{}/pulls/{number}", self.nwo))
         })
     }
 }
 
-/// The installed helper also exits zero on a terminal retry. Only its confirmed
-/// merge path (both native and shell, including older installations) prints
-/// this success line. Verify the landed head before issuing the waiver receipt.
-fn confirm_landing(
+fn merge_with_script(
+    root: &Path,
+    nwo: &str,
     number: u32,
     head: &str,
-    output: &[u8],
     read_pr: impl FnOnce() -> Result<Value, String>,
-) -> Result<(), String> {
-    let success = format!("PR #{number} merged successfully");
-    let output = crate::script_helpers::log_filter::strip_ansi(&String::from_utf8_lossy(output));
-    if !output.lines().any(|line| line == success) {
-        return Err("merge-pr.sh did not confirm a new merge".into());
+) -> Result<MergeOutcome, String> {
+    let script = root.join(".loom/scripts/merge-pr.sh");
+    if !script.is_file() {
+        return Err("the repo has no .loom/scripts/merge-pr.sh".to_string());
     }
+    let receipt = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    let out = Command::new(script)
+        .env("LOOM_MERGE_WRITE_RECEIPT", receipt.path())
+        .args([&number.to_string(), "--expected-head", head])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    // Read the terminal state even on helper failure: cleanup can fail
+    // after a merge, or another actor can win the race on the same head.
     let pr = read_pr()?;
-    if pr["merged"] == true && pr["head"]["sha"].as_str() == Some(head) {
-        Ok(())
-    } else {
-        Err(format!("could not verify the merged PR at head {head}"))
+    let ack = serde_json::from_reader(receipt.as_file()).unwrap_or(Value::Null);
+    match confirm_landing(nwo, number, head, &pr, &ack)? {
+        Some(outcome) => Ok(outcome),
+        None if out.status.success() => Err("merge-pr.sh returned with the PR still open".into()),
+        None => Err(String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .last()
+            .unwrap_or("non-zero exit")
+            .into()),
+    }
+}
+
+/// A successful pinned PUT and the resulting merge commit establish who
+/// landed this head. Older helpers and concurrent merges have no such receipt.
+fn confirm_landing(
+    repo: &str,
+    number: u32,
+    head: &str,
+    pr: &Value,
+    ack: &Value,
+) -> Result<Option<MergeOutcome>, String> {
+    match pr_state(pr)? {
+        PrState::Open => Ok(None),
+        PrState::Closed => Ok(Some(MergeOutcome::Terminal("PR is closed".into()))),
+        PrState::Merged => {
+            let commit = github_commit_sha(&pr["merge_commit_sha"]);
+            let applied = pr["head"]["sha"] == head
+                && ack["repo"] == repo
+                && ack["pr"] == number
+                && ack["head"] == head
+                && commit.is_some_and(|sha| ack["commit"] == sha);
+            Ok(Some(if applied {
+                MergeOutcome::Applied
+            } else {
+                MergeOutcome::Terminal(
+                    "PR is merged without a matching waiver write receipt".into(),
+                )
+            }))
+        }
     }
 }
 
 /// The production `waive` hook.
 pub fn waive(root: &Path, nwo: &str, number: u32) -> Waived {
-    match resolve_merge_mode(root) {
-        Ok(mode) if mode.mode == MergeMode::Direct => {}
-        Ok(_) => return Waived::Lane("resync waiver requires direct merge mode".to_string()),
+    let mode = match resolve_merge_mode(root) {
+        Ok(mode) => mode.mode,
         Err(err) => return Waived::Lane(format!("merge mode unreadable: {err}")),
-    }
+    };
     // The label, comment and merge below are daemon forge writes: scoped by
     // `write_scope` (#9548) here too, not only by the pass that calls this.
     if !crate::write_scope::gate_repo_with(
@@ -550,13 +583,13 @@ pub fn waive(root: &Path, nwo: &str, number: u32) -> Waived {
         return Waived::Held("the write scope does not allow this repo".to_string());
     }
     let gh = Gh::new(root, nwo);
-    waiver::land(&gh, &gh, number)
+    waiver::land(&gh, &gh, number, mode)
 }
 
 /// `loom-daemon forge resync-waiver <PR> [--repo OWNER/REPO]`: the proof for
 /// Champion's `resync_waiver_eval` (#13487). Exit 0 prints
 /// `RESYNC_WAIVER=ELIGIBLE`, the tag, the proven head and base SHAs, and one
-/// `RESYNC_WAIVER_RECORD=<path>: <sha>` line per kept-set file. A
+/// `RESYNC_WAIVER_RECORD=<path>: <sha>` line per checked blob. A
 /// newly mapped Repo Skills reference is content-only (exit 3,
 /// `RESYNC_WAIVER=CONTENT_VERIFIED`, with the same evidence). A failed proof
 /// exits 1 with `RESYNC_WAIVER=NOT_ELIGIBLE` and the reason on
@@ -656,32 +689,54 @@ mod tests {
         let scripts = root.path().join(".loom/scripts");
         fs::create_dir_all(&scripts).unwrap();
         let helper = scripts.join("merge-pr.sh");
-        // Simulate the installed helper's idempotent retry. The terminal
-        // message must never produce a waiver receipt or a forge read.
+        // Execute the installed helper with an older merge loop. Its generic
+        // success line can also follow a failed PUT and a concurrent merge.
         fs::write(
             &helper,
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\necho 'PR #7 is already merged'\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\necho 'PR #7 merged successfully'\n",
         )
         .unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
         let args = root.path().join("args");
         assert!(gh.merge(7, "evaluated", Some("base")).is_err());
         assert!(!args.exists());
-        let error = gh.merge(7, "evaluated", None).unwrap_err();
-        assert!(error.contains("did not confirm a new merge"));
+        let merged =
+            || Ok(json!({"merged": true, "head":{"sha":"evaluated"}, "merge_commit_sha":"merged"}));
+        let outcome =
+            super::merge_with_script(root.path(), "owner/repo", 7, "evaluated", merged).unwrap();
+        assert!(matches!(outcome, super::MergeOutcome::Terminal(_)));
         assert_eq!(fs::read_to_string(args).unwrap(), "7\n--expected-head\nevaluated\n");
     }
 
     #[test]
-    fn waiver_receipt_requires_a_new_merge_confirmed_at_the_evaluated_head() {
-        let merged = || Ok(json!({"merged":true,"head":{"sha":"evaluated"}}));
-        let ok = b"\x1b[0;32mPR #7 merged successfully\x1b[0m\n";
-        assert!(super::confirm_landing(7, "evaluated", ok, merged).is_ok());
-        assert!(
-            super::confirm_landing(7, "evaluated", b"PR #7 is already merged\n", merged).is_err()
-        );
-        assert!(super::confirm_landing(7, "different", ok, merged).is_err());
-        assert!(super::confirm_landing(7, "evaluated", ok, || Err("unreadable".into())).is_err());
+    fn waiver_receipt_binds_the_write_to_the_pr_head_and_merge_commit() {
+        let commit = "6dcb09b5b57875f334f61aebed695e2e4193db5e";
+        let merged = json!({"merged":true,"head":{"sha":"evaluated"},"merge_commit_sha":commit});
+        let ack = json!({"repo":"owner/repo","pr":7,"head":"evaluated","commit":commit});
+        let check = |pr: &serde_json::Value, ack: &serde_json::Value| {
+            super::confirm_landing("owner/repo", 7, "evaluated", pr, ack)
+        };
+        assert_eq!(check(&merged, &ack), Ok(Some(super::MergeOutcome::Applied)));
+        for (field, other) in [
+            ("repo", json!("another/repo")),
+            ("pr", json!(8)),
+            ("head", json!("other")),
+            ("commit", json!("other")),
+        ] {
+            let mut wrong = ack.clone();
+            wrong[field] = other;
+            assert!(matches!(check(&merged, &wrong), Ok(Some(super::MergeOutcome::Terminal(_)))));
+        }
+        assert!(matches!(
+            check(&json!({"merged":true,"head":{"sha":"other"},"merge_commit_sha":commit}), &ack),
+            Ok(Some(super::MergeOutcome::Terminal(_)))
+        ));
+        assert_eq!(check(&json!({"state":"open","merged":false}), &ack), Ok(None));
+        assert!(matches!(
+            check(&json!({"state":"closed","merged":false}), &ack),
+            Ok(Some(super::MergeOutcome::Terminal(_)))
+        ));
+        assert!(check(&json!({}), &ack).is_err());
     }
 
     #[test]

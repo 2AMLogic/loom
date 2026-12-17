@@ -17,6 +17,7 @@ const TITLE: &str = "chore(loom): resync installed Loom to v1.2.3";
 
 struct Fake {
     title: String,
+    states: RefCell<VecDeque<PrState>>,
     /// Optional sequence of (head, base) snapshots for a changing PR.
     revisions: RefCell<VecDeque<(&'static str, &'static str)>>,
     base: String,
@@ -77,6 +78,7 @@ impl Fake {
     fn ok() -> Self {
         Self {
             title: TITLE.to_string(),
+            states: RefCell::default(),
             revisions: RefCell::default(),
             base: BASE.to_string(),
             meta: Ok(r#"{"loom_version":"1.2.3"}"#.to_string()),
@@ -117,6 +119,11 @@ impl Source for Fake {
             .pop_front()
             .unwrap_or((HEAD, &self.base));
         Ok(Pr {
+            state: self
+                .states
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(PrState::Open),
             title: self.title.clone(),
             head_sha: head.into(),
             base_sha: base.into(),
@@ -466,6 +473,28 @@ fn repo_skills_references_require_the_shared_tag_blob() {
         ".agents/skills/repo-other/references/guard.md",
     ] {
         assert_eq!(repo_skills_upstream_path(path), None, "{path}");
+    }
+}
+
+#[test]
+fn a_non_kept_reference_in_a_mixed_bump_is_compared_and_recorded() {
+    for dir in [".claude/skills/repo", ".agents/skills/repo"] {
+        let path = format!("{dir}/references/deps-reference.md");
+        let upstream = "skills/repo/references/deps-reference.md";
+        let mut f = repo_skills(); // includes the kept guard hook
+        f.set_base_codex_skill("100644", MANAGED_SKILL);
+        f.files
+            .as_mut()
+            .unwrap()
+            .push(file(&path, "ref1", "modified"));
+        f.changed = 2;
+        f.upstream.push((upstream.into(), "different".into()));
+        assert_eq!(why(&evaluate(&f, 1)), format!("{path} differs from v1.2.3:{upstream}"));
+        f.upstream.last_mut().unwrap().1 = "ref1".into();
+        assert!(
+            matches!(evaluate(&f, 1), Verdict::Eligible { requires_base_pin: true, record, .. }
+            if record.contains(&(path, "ref1".into())) && record.len() == 2)
+        );
     }
 }
 
@@ -2171,10 +2200,15 @@ fn a_head_that_moves_while_reading_holds() {
     assert_eq!(why(&evaluate(&f, 1)), "head moved while reading");
 }
 
+// Most fixtures exercise the direct landing route.
+fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
+    super::land(src, landing, number, MergeMode::Direct)
+}
+
 struct Fx {
     supports_base_pin: bool,
     checks: Checks,
-    merge: Result<(), String>,
+    merge: Result<MergeOutcome, String>,
     comments: RefCell<Vec<String>>,
     labels: RefCell<Vec<(Vec<String>, Vec<String>)>>,
     merged: Cell<Option<String>>,
@@ -2186,7 +2220,7 @@ impl Fx {
         Self {
             supports_base_pin: true,
             checks,
-            merge,
+            merge: merge.map(|()| MergeOutcome::Applied),
             comments: RefCell::default(),
             labels: RefCell::default(),
             merged: Cell::new(None),
@@ -2218,7 +2252,12 @@ impl Landing for Fx {
         self.comments.borrow_mut().push(body.to_string());
         Ok(())
     }
-    fn merge(&self, _: u32, head: &str, required_base: Option<&str>) -> Result<(), String> {
+    fn merge(
+        &self,
+        _: u32,
+        head: &str,
+        required_base: Option<&str>,
+    ) -> Result<MergeOutcome, String> {
         if let Some(base) = required_base {
             assert!(self.supports_base_pin);
             assert_eq!(base, BASE, "merge receives the proven base");
@@ -2246,6 +2285,54 @@ fn github_holds_a_new_reference_proof_and_keeps_the_standing_release_waivers() {
         assert!(matches!(land(&existing, &fx, 1), Waived::Landed(_)));
         assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
     }
+}
+
+#[test]
+fn queue_mode_passes_only_standing_proofs_without_making_direct_writes() {
+    let fx = Fx::new(Checks::Green, Ok(()));
+    for existing in [Fake::ok(), repo_skills()] {
+        assert_eq!(
+            super::land(&existing, &fx, 1, MergeMode::Queue),
+            Waived::QueueProof(HEAD.into())
+        );
+    }
+    let mut changed = Fake::ok();
+    changed.upstream[1].1 = "different".into();
+    for held in [changed, repo_skills_reference(CLAUDE_GUIDE)] {
+        assert!(matches!(super::land(&held, &fx, 1, MergeMode::Queue), Waived::Lane(_)));
+    }
+    assert!(
+        fx.merged.take().is_none()
+            && fx.comments.borrow().is_empty()
+            && fx.labels.borrow().is_empty()
+    );
+}
+
+#[test]
+fn terminal_prs_never_earn_a_waiver_receipt_or_take_the_review_lane() {
+    let f = Fake::ok();
+    let mut fx = Fx::new(Checks::Green, Ok(()));
+    for states in [
+        vec![PrState::Closed],
+        vec![PrState::Merged],
+        vec![PrState::Open, PrState::Merged],
+        vec![PrState::Open, PrState::Open, PrState::Merged],
+    ] {
+        f.states.borrow_mut().extend(states);
+        assert!(matches!(land(&f, &fx, 1), Waived::Terminal(_)));
+    }
+    f.states
+        .borrow_mut()
+        .extend([PrState::Open, PrState::Merged]);
+    f.revisions
+        .borrow_mut()
+        .extend([(HEAD, BASE), (HEAD, "advanced-by-merge")]);
+    assert!(matches!(land(&f, &fx, 1), Waived::Terminal(_)));
+    assert!(fx.merged.take().is_none() && fx.labels.borrow().is_empty());
+    fx.merge = Ok(MergeOutcome::Terminal("concurrent merge".into()));
+    assert!(matches!(land(&f, &fx, 1), Waived::Terminal(_)));
+    assert!(fx.comments.borrow().is_empty());
+    assert_eq!(*fx.labels.borrow(), [(vec!["loom:pr".into()], vec![])]);
 }
 
 #[test]

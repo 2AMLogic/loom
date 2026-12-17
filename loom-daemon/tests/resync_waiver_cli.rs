@@ -37,7 +37,7 @@ fn old_champion_holds_content_only_proofs_from_the_new_binary() {
 if [[ $1 == repo && $2 == view ]]; then echo owner/repo; exit 0; fi
 case "${!#}" in
   repos/owner/repo/pulls/7)
-    echo '{"title":"Bump Repo Skills 1.0.0 -> 1.2.3","changed_files":1,"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"base":{"ref":"main"}}' ;;
+    echo '{"state":"open","title":"Bump Repo Skills 1.0.0 -> 1.2.3","changed_files":1,"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"base":{"ref":"main"}}' ;;
   repos/owner/repo/git/ref/heads/main)
     echo '{"ref":"refs/heads/main","object":{"type":"commit","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}' ;;
   repos/owner/repo/contents/.claude/skills/repo/install-metadata.json*) echo '{"version":"1.2.3"}' ;;

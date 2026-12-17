@@ -2415,12 +2415,21 @@ Repo Skills kind still refuses gate paths. Since operator ruling 2026-11-17
 (#13982) Champion's non-strict `forge resync-waiver` proof applies the same
 gate rule as the strict proof: byte-identical merge-gate, role and skill files
 waive against a published release tag, and a gate file that differs from the
-tag, has no upstream counterpart, or is renamed or removed still holds (#12945);
-the non-strict proof still byte-checks only the kept set. `forge resync-waiver
-<PR> --strict` replays the daemon's strict proof read-only (#13668). The merge comment and the
-`landed-by-daemon` status line record the tag, the file count and
-`gate_paths_included`; the daemon log line `resync_waiver: PR #N landed:` carries
-the same fields and `retired_removed`.
+tag, has no upstream counterpart, or is renamed or removed still holds (#12945).
+The non-strict proof also compares each changed Repo Skills reference with
+its tagged source before reporting `CONTENT_VERIFIED`. These references
+require a base pin to authorize a merge. `forge resync-waiver <PR> --strict`
+replays the daemon's strict proof read-only (#13668).
+
+In direct mode, the daemon records `landed-by-daemon` and posts the waiver
+comment when GitHub confirms the merge commit returned by its own pinned write.
+A concurrent merge or a merge observed through an older helper without a write
+receipt ends as `already-terminal` and skips review handback. In queue mode,
+`verified-for-queue` identifies the head covered by a standing waiver. The queue
+checks that head and applies its usual approval, hold and required-check gates.
+
+The merge comment and status line record the tag, file count and
+`gate_paths_included`. The daemon log also records `retired_removed`.
 
 A **removal** lands on the strict proof only as a retirement the installer
 itself makes (#16535), and only for the Loom kind. Two installer mechanisms

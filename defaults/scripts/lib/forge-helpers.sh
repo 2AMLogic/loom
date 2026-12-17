@@ -428,16 +428,26 @@ forge_merge_pr() {
     # failure (409 head-mismatch, "Base branch was modified", 405 merge in
     # progress) carries no such signature and falls through unretried, so the
     # callers' existing substring classifiers are unaffected.
-    if [[ -n "$expected_head_sha" ]]; then
-      forge_gh_perm_safe api "repos/$nwo/pulls/$pr_number/merge" \
-        -X PUT \
-        -f merge_method="$merge_method" \
-        -f sha="$expected_head_sha" 2>&1
-    else
-      forge_gh_perm_safe api "repos/$nwo/pulls/$pr_number/merge" \
-        -X PUT \
-        -f merge_method="$merge_method" 2>&1
+    local args=(api "repos/$nwo/pulls/$pr_number/merge" -X PUT -f merge_method="$merge_method")
+    [[ -z "$expected_head_sha" ]] || args+=(-f sha="$expected_head_sha")
+    if [[ -z "${LOOM_MERGE_WRITE_RECEIPT:-}" || -z "$expected_head_sha" ]]; then
+      forge_gh_perm_safe "${args[@]}" 2>&1
+      return $?
     fi
+
+    # The resync daemon supplies a private file for this invocation. Both merge
+    # loops reach this PUT. Only its affirmative reply can attribute a merge;
+    # a later GET can also observe another actor's merge at the same head.
+    local reply rc=0
+    reply=$(forge_gh_perm_safe "${args[@]}") || rc=$?
+    [[ -z "$reply" ]] || printf '%s\n' "$reply"
+    if [[ $rc == 0 ]]; then
+      jq -c --arg repo "$nwo" --argjson pr "$pr_number" --arg head "$expected_head_sha" '
+        select(.merged == true and .message == "Pull Request successfully merged")
+        | {repo: $repo, pr: $pr, head: $head, commit: .sha}
+      ' <<<"$reply" >"$LOOM_MERGE_WRITE_RECEIPT" || true
+    fi
+    return "$rc"
   fi
 }
 

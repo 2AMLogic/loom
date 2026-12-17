@@ -720,6 +720,60 @@ fi
 }
 
 #[test]
+fn resync_receipt_comes_from_the_successful_put_in_both_merge_loops() {
+    let tmp = tempfile::tempdir().unwrap();
+    let helpers = tmp.path().join("forge-helpers.sh");
+    fs::write(
+        &helpers,
+        r#"
+source "$REAL_FORGE_HELPERS"
+_LOOM_FORGE_HELPERS_LIB_DIR="$REPO_ROOT"
+FORGE_TYPE=github
+forge_detect() { FORGE_TYPE=github; }
+loom_write_repo() { echo "$1"; }
+forge_gh_perm_safe() {
+  case "$TEST_MODE" in
+    applied) echo '{"merged":true,"sha":"commit","message":"Pull Request successfully merged"}' ;;
+    concurrent) echo 'merge refused' >&2; return 1 ;;
+    observed) echo '{"merged":true,"sha":"commit","message":"Pull Request is already merged"}' ;;
+  esac
+}
+forge_get_pr_nocache() { echo '{"merged":true,"merge_commit_sha":"commit"}'; }
+"#,
+    )
+    .unwrap();
+    let receipt = tmp.path().join("receipt");
+    for executor in [env!("CARGO_BIN_EXE_loom-daemon"), "/bin/false"] {
+        for mode in ["applied", "concurrent", "observed"] {
+            fs::write(&receipt, "").unwrap();
+            let out = Command::new("bash")
+                .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
+                .arg(merge_pr_path())
+                .arg(&helpers)
+                .arg(tmp.path())
+                .args([mode, executor, "-"])
+                .env(
+                    "REAL_FORGE_HELPERS",
+                    manifest().join("../defaults/scripts/lib/forge-helpers.sh"),
+                )
+                .env("LOOM_MERGE_WRITE_RECEIPT", &receipt)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{mode}: {out:?}");
+            let text = fs::read_to_string(&receipt).unwrap();
+            if mode == "applied" {
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                    serde_json::json!({"repo":"owner/repo","pr":42,"head":"aaaa1111bbbb2222cccc3333dddd4444eeee5555","commit":"commit"})
+                );
+            } else {
+                assert!(text.is_empty(), "{mode}: {text}");
+            }
+        }
+    }
+}
+
+#[test]
 fn live_wrapper_drives_real_binary_for_every_outcome() {
     let tmp = tempfile::tempdir().unwrap();
     let helpers = write_stub_forge_helpers(tmp.path());

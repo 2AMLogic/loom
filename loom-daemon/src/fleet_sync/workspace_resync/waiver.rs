@@ -31,12 +31,13 @@
 //!
 //! [`land`] is the daemon's use of the proof: eligible, and green checks on
 //! the same head, merges through the repo's own `merge-pr.sh` pinned to that
-//! head. Anything else is [`Waived::Lane`] and the caller labels the PR
-//! `loom:review-requested`, as before.
+//! head. Queue mode passes the proven head to queue authorization. A PR already
+//! merged or closed leaves the landing path without a new waiver record.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use crate::forge_merge_queue::{mode::MergeMode, ops::PrState};
 use crate::init::hook_wiring::Wiring;
 use crate::init::payload::surfaces::retired_targets;
 
@@ -430,6 +431,7 @@ impl Kind {
 /// A pull request as the proof reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pr {
+    pub state: PrState,
     pub title: String,
     pub head_sha: String,
     /// The base branch tip; empty when the forge did not report one.
@@ -528,7 +530,7 @@ pub enum Verdict {
         /// at the base. The standing release waiver (#13487, #13435) covers
         /// the existing surfaces with a head-pinned merge.
         requires_base_pin: bool,
-        /// One `(path, blob sha)` per kept-set file.
+        /// One `(path, blob sha)` per checked blob.
         record: Vec<(String, String)>,
         /// Whether a merge-gate path is among the byte-checked files
         /// (#13665, #13982).
@@ -1177,9 +1179,8 @@ fn upstream_file_blob(
     }
 }
 
-/// The proof, for PR `number`. Fails closed on every read error. Only the
-/// kept-set files are byte-checked: Champion's waiver lifts just that hold and
-/// leaves the rest to Judge and the other merge-risk axes.
+/// Champion's proof covers the kept set and every Repo Skills reference that
+/// requires a base pin. It fails closed on every read error.
 #[must_use]
 pub fn evaluate(src: &dyn Source, number: u32) -> Verdict {
     prove(src, number, false)
@@ -1203,6 +1204,20 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         Ok(p) => p,
         Err(_) => return no("PR unreadable"),
     };
+    let verdict = prove_at(src, number, strict, pr);
+    if let Verdict::Eligible { head, base, .. } = &verdict {
+        let checked = src
+            .pr(number)
+            .map_err(|_| "PR revisions unreadable")
+            .and_then(|now| verify_revisions(&now, head, base));
+        if let Err(why) = checked {
+            return no(why);
+        }
+    }
+    verdict
+}
+
+fn prove_at(src: &dyn Source, number: u32, strict: bool, pr: Pr) -> Verdict {
     let Some((kind, version)) = classify(&pr.title) else {
         return no("not a resync PR");
     };
@@ -1273,10 +1288,14 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     let mut retired = None;
     let mut release_skills: Option<Result<(), String>> = None;
     let mut requires_base_pin = false;
+    let mut has_kept_file = false;
     for f in &files {
         let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
-        requires_base_pin |= kind == Kind::RepoSkills
+        let is_reference = kind == Kind::RepoSkills
             && (repo_reference_name(&f.filename).is_some() || repo_reference_name(prev).is_some());
+        requires_base_pin |= is_reference;
+        let kept = matches_any(KEPT_SET, &f.filename) || matches_any(KEPT_SET, prev);
+        has_kept_file |= kept;
         if !kind.in_install_set(&f.filename) {
             return no(format!("{} is outside the install set", f.filename));
         }
@@ -1331,7 +1350,8 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             meta_admitted = Some(kind);
             continue;
         }
-        if !strict && !(matches_any(KEPT_SET, &f.filename) || matches_any(KEPT_SET, prev)) {
+        // Every reference contributing to CONTENT_VERIFIED needs its own blob comparison.
+        if !(strict || is_reference || kept) {
             continue;
         }
         // A removal is no byte-copy of anything: it is admitted on being
@@ -1414,12 +1434,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             Err(why) => return no(why),
         }
     }
-    if (record.is_empty() && retired_removed.is_empty())
-        || !files.iter().any(|f| {
-            let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
-            matches_any(KEPT_SET, &f.filename) || matches_any(KEPT_SET, prev)
-        })
-    {
+    if !has_kept_file || (record.is_empty() && retired_removed.is_empty()) {
         return no("no kept-set file to waive");
     }
     if gate_paths_included {
@@ -1431,9 +1446,6 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
                 ));
             }
         }
-    }
-    if let Err(why) = verify_revisions(src, number, &pr.head_sha, &pr.base_sha) {
-        return no(why);
     }
     Verdict::Eligible {
         tag,
@@ -1448,13 +1460,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
 }
 
 /// Recheck both inputs before issuing the proof or acting on it after CI.
-fn verify_revisions(
-    src: &dyn Source,
-    number: u32,
-    head: &str,
-    base: &str,
-) -> Result<(), &'static str> {
-    let current = src.pr(number).map_err(|_| "PR revisions unreadable")?;
+fn verify_revisions(current: &Pr, head: &str, base: &str) -> Result<(), &'static str> {
     if current.head_sha != head {
         return Err("head moved while reading");
     }
@@ -1681,9 +1687,12 @@ fn retired_skill_removal(
 /// How the daemon's attempt to land its own resync PR ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Waived {
-    /// Merged (or handed to the repo's merge queue) by the daemon on the
-    /// waiver proof. The PR carries `loom:pr`, never `loom:review-requested`.
+    /// Merged by this daemon on the waiver proof.
     Landed(String),
+    /// The PR is closed or merged, without an attributable waiver write.
+    Terminal(String),
+    /// Pass this evaluated head to the guarded merge queue.
+    QueueProof(String),
     /// Not provable or not green: the ordinary lane (`loom:review-requested`).
     Lane(String),
     /// A gate says not now (`fleet.autoApply` off, not H0): nothing is done
@@ -1692,11 +1701,13 @@ pub enum Waived {
 }
 
 impl Waived {
-    /// The status word: `landed-by-daemon`, `handed-to-lane` or `held`.
+    /// The status word for the pass report.
     #[must_use]
     pub fn word(&self) -> &'static str {
         match self {
             Self::Landed(_) => "landed-by-daemon",
+            Self::Terminal(_) => "already-terminal",
+            Self::QueueProof(_) => "verified-for-queue",
             Self::Lane(_) => "handed-to-lane",
             Self::Held(_) => "held",
         }
@@ -1706,7 +1717,11 @@ impl Waived {
     #[must_use]
     pub fn reason(&self) -> &str {
         match self {
-            Self::Landed(r) | Self::Lane(r) | Self::Held(r) => r,
+            Self::Landed(r)
+            | Self::Terminal(r)
+            | Self::QueueProof(r)
+            | Self::Lane(r)
+            | Self::Held(r) => r,
         }
     }
 }
@@ -1717,6 +1732,13 @@ pub enum Checks {
     Green,
     /// Red, pending, none, moved or unreadable: the reason.
     NotGreen(String),
+}
+
+/// The result of the pinned merge request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeOutcome {
+    Applied,
+    Terminal(String),
 }
 
 /// The writes of a landing.
@@ -1733,7 +1755,12 @@ pub trait Landing {
     fn comment(&self, number: u32, body: &str) -> Result<(), String>;
     /// Merge at the proven head. When a base is required the write must
     /// compare it atomically as well.
-    fn merge(&self, number: u32, head: &str, required_base: Option<&str>) -> Result<(), String>;
+    fn merge(
+        &self,
+        number: u32,
+        head: &str,
+        required_base: Option<&str>,
+    ) -> Result<MergeOutcome, String>;
 }
 
 /// `a`, `a` and `b`, or `a`, `b` and `c`, each in backticks: the list form
@@ -1887,11 +1914,14 @@ pub fn record_comment(
     )
 }
 
-/// Run the strict proof (every changed file, not only the kept set) and, if it
-/// holds with green checks on the same head, merge.
-/// The caller labels `loom:review-requested` on anything but [`Waived::Landed`].
-pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
-    match prove(src, number, true) {
+/// Evaluate the strict proof before handing the head to its configured merge path.
+pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32, mode: MergeMode) -> Waived {
+    let pr = match src.pr(number) {
+        Ok(pr) if pr.state == PrState::Open => pr,
+        Ok(pr) => return Waived::Terminal(format!("PR is already {}", pr.state.as_str())),
+        Err(_) => return Waived::Lane("waiver proof failed: PR unreadable".into()),
+    };
+    match prove_at(src, number, true, pr) {
         Verdict::NotEligible(why) => Waived::Lane(format!("waiver proof failed: {why}")),
         Verdict::Eligible {
             tag,
@@ -1903,8 +1933,26 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
             meta_admitted,
             retired_removed,
         } => {
-            if requires_base_pin && !landing.supports_base_pin() {
+            let current = || {
+                let now = src
+                    .pr(number)
+                    .map_err(|_| Waived::Lane("PR revisions unreadable".into()))?;
+                if now.state != PrState::Open {
+                    return Err(Waived::Terminal(format!("PR is already {}", now.state.as_str())));
+                }
+                verify_revisions(&now, &head, &base)
+                    .map_err(|why| Waived::Lane(format!("waiver requires re-evaluation: {why}")))
+            };
+            if let Err(outcome) = current() {
+                return outcome;
+            }
+            if requires_base_pin && (mode == MergeMode::Queue || !landing.supports_base_pin()) {
                 return Waived::Lane(crate::merge_pr::merge_exec::BASE_PIN_UNSUPPORTED.to_string());
+            }
+            // The queue enforces checks and its own authorization on the exact head.
+            // A proof replaces only the separate Champion-clear requirement.
+            if mode == MergeMode::Queue {
+                return Waived::QueueProof(head);
             }
             if let Checks::NotGreen(why) = landing.checks(number, &head) {
                 return Waived::Lane(format!("checks not green on {head}: {why}"));
@@ -1915,13 +1963,9 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
                 Ok(l) => l.iter().any(|n| n == "loom:pr"),
                 Err(e) => return Waived::Lane(format!("could not read labels: {e}")),
             };
-            let current = || {
-                verify_revisions(src, number, &head, &base)
-                    .map_err(|why| format!("waiver requires re-evaluation: {why}"))
-            };
             if !had_pr {
-                if let Err(why) = current() {
-                    return Waived::Lane(why);
+                if let Err(outcome) = current() {
+                    return outcome;
                 }
                 if let Err(e) = landing.relabel(number, &["loom:pr"], &[]) {
                     return Waived::Lane(format!("could not label loom:pr: {e}"));
@@ -1932,9 +1976,10 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
             match current().and_then(|()| {
                 landing
                     .merge(number, &head, requires_base_pin.then_some(base.as_str()))
-                    .map_err(|e| format!("merge-pr.sh refused: {e}"))
+                    .map_err(|e| Waived::Lane(format!("merge-pr.sh refused: {e}")))
             }) {
-                Ok(()) => {
+                Ok(MergeOutcome::Terminal(why)) => Waived::Terminal(why),
+                Ok(MergeOutcome::Applied) => {
                     // Record only a merge that happened: a refusal retried every pass
                     // must not accumulate "the daemon merges this" comments.
                     let _ = landing.comment(
@@ -1962,12 +2007,11 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
                     );
                     Waived::Landed(landed)
                 }
-                Err(e) => {
-                    if !had_pr {
-                        // Put the PR back on the ordinary lane's label.
+                Err(outcome) => {
+                    if !had_pr && matches!(outcome, Waived::Lane(_)) {
                         let _ = landing.relabel(number, &[], &["loom:pr"]);
                     }
-                    Waived::Lane(e)
+                    outcome
                 }
             }
         }

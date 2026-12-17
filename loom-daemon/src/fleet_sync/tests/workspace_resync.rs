@@ -249,7 +249,7 @@ struct Host<'f> {
     /// What the waiver landing answers, and every `(repo, PR)` it was asked.
     waiver: RefCell<Waived>,
     waived: RefCell<Vec<(String, u32)>>,
-    landed: RefCell<Vec<(String, u32)>>,
+    landed: RefCell<Vec<(String, u32, Option<String>)>>,
 }
 
 impl<'f> Host<'f> {
@@ -347,8 +347,12 @@ impl<'f> Host<'f> {
             },
             overdue: &|| self.overdue.get(),
             heads: &|asks| self.heads.answer(asks),
-            land: &|_, nwo, pr| {
-                self.landed.borrow_mut().push((nwo.to_string(), pr));
+            land: &|_, nwo, pr, proven_head| {
+                self.landed.borrow_mut().push((
+                    nwo.to_string(),
+                    pr,
+                    proven_head.map(str::to_owned),
+                ));
                 self.landing.borrow().clone()
             },
             waive: &|_, nwo, pr| {
@@ -1100,6 +1104,32 @@ fn a_provable_resync_pull_request_lands_without_a_judge_label() {
 }
 
 #[test]
+fn a_terminal_waiver_outcome_skips_review_and_queue_handoff() {
+    let fx = Fixture::new(STALE);
+    refuse_main_only(&fx);
+    let host = Host::new(&fx, "host-a");
+    *host.waiver.borrow_mut() = Waived::Terminal("merged concurrently".into());
+    assert!(reason(only(&host.pass())).contains("already-terminal: merged concurrently"));
+    assert!(fx.forge.labels.borrow().is_empty());
+    assert!(host.landed.borrow().is_empty());
+}
+
+#[test]
+fn the_queue_handoff_receives_the_proven_head_and_owns_authorization() {
+    for landing in [Landed::Queued, Landed::Waiting("no Judge approval".into())] {
+        let fx = Fixture::new(STALE);
+        refuse_main_only(&fx);
+        let host = Host::new(&fx, "host-a");
+        *host.waiver.borrow_mut() = Waived::QueueProof("evaluated".into());
+        *host.landing.borrow_mut() = landing.clone();
+        let pass = host.pass();
+        assert!(reason(only(&pass)).contains("verified-for-queue: evaluated"));
+        assert_eq!(*host.landed.borrow(), [(REPO.to_string(), 1, Some("evaluated".into()))]);
+        assert_eq!(fx.forge.labels.borrow().is_empty(), landing == Landed::Queued);
+    }
+}
+
+#[test]
 fn an_unprovable_resync_pull_request_takes_the_ordinary_lane_with_the_reason() {
     let fx = Fixture::new(STALE);
     refuse_main_only(&fx);
@@ -1113,7 +1143,7 @@ fn an_unprovable_resync_pull_request_takes_the_ordinary_lane_with_the_reason() {
         "{pass:?}"
     );
     assert_eq!(*fx.forge.labels.borrow(), vec![(1, "loom:review-requested".to_string())]);
-    assert_eq!(*host.landed.borrow(), vec![(REPO.to_string(), 1)]);
+    assert_eq!(*host.landed.borrow(), vec![(REPO.to_string(), 1, None)]);
 }
 
 #[test]
@@ -1128,7 +1158,7 @@ fn the_daemon_hands_its_own_resync_pull_request_to_the_queue() {
         reason(only(&first)).contains("landing: waiting (no Judge approval)"),
         "{first:?}"
     );
-    assert_eq!(*host.landed.borrow(), vec![(REPO.to_string(), 1)]);
+    assert_eq!(*host.landed.borrow(), vec![(REPO.to_string(), 1, None)]);
 
     // Judge approves; the next look hands it over without any Champion step.
     *host.landing.borrow_mut() = Landed::Queued;
