@@ -400,6 +400,59 @@ fn a_repo_skills_bump_is_proved_against_the_repo_tag() {
 }
 
 #[test]
+fn repo_skills_references_require_the_shared_tag_blob() {
+    let source = "skills/repo/references/guard-config.md";
+    for path in [
+        ".claude/skills/repo/references/guard-config.md",
+        ".agents/skills/repo/references/guard-config.md",
+    ] {
+        let mut f = repo_skills();
+        f.files = Ok(vec![file(path, "ref1", "added")]);
+        f.upstream = vec![(source.into(), "ref1".into())];
+        for check in [evaluate, evaluate_strict] {
+            assert!(
+                matches!(check(&f, 1), Verdict::Eligible { record, .. }
+                if record == [(path.into(), "ref1".into())]),
+                "{path}"
+            );
+        }
+        f.files = Ok(vec![file(path, "rendered", "modified")]);
+        assert_eq!(why(&evaluate(&f, 1)), format!("{path} differs from v1.2.3:{source}"));
+    }
+    for path in [
+        ".agents/skills/repo/references/nested/guard.md",
+        ".agents/skills/repo/references/.guard.md",
+        ".claude/skills/repo/references/guard.sh",
+        ".agents/skills/repo-other/references/guard.md",
+    ] {
+        assert_eq!(repo_skills_upstream_path(path), None, "{path}");
+    }
+}
+
+#[test]
+fn repo_skills_generated_files_have_no_byte_copy_proof() {
+    for path in [
+        ".agents/skills/repo/SKILL.md",
+        ".agents/skills/repo-guard/SKILL.md",
+        ".agents/skills/repo/install-metadata.json",
+    ] {
+        let mut f = repo_skills();
+        f.files = Ok(vec![file(path, "generated", "modified")]);
+        assert_eq!(why(&evaluate_strict(&f, 1)), format!("{path} is installer-generated"));
+    }
+    let mut f = repo_skills();
+    f.files = Ok(vec![file(
+        ".agents/skills/repo-guard/SKILL.md",
+        "generated",
+        "modified",
+    )]);
+    assert_eq!(
+        why(&evaluate(&f, 1)),
+        ".agents/skills/repo-guard/SKILL.md is installer-generated"
+    );
+}
+
+#[test]
 fn the_repo_skills_title_shape_is_strict() {
     for title in [
         "Bump Repo Skills 1.2.2 -> 1.2",

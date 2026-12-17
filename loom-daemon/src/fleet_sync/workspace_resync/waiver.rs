@@ -281,9 +281,31 @@ pub fn repo_skills_upstream_path(installed: &str) -> Option<String> {
     if installed == ".claude/skills/repo/SKILL.md" {
         return Some("skills/repo/SKILL.md".to_string());
     }
+    // Both reference surfaces come from the installer's skills/repo/references/*.md
+    // loop. Rendering on copy can still change the bytes checked by the proof.
+    if let Some(name) = installed
+        .strip_prefix(".claude/skills/repo/references/")
+        .or_else(|| installed.strip_prefix(".agents/skills/repo/references/"))
+    {
+        return (name.ends_with(".md") && !name.starts_with('.') && !name.contains('/'))
+            .then(|| format!("skills/repo/references/{name}"));
+    }
     installed
         .strip_prefix(".claude/commands/repo/")
         .map(|rest| format!("commands/repo/{rest}"))
+}
+
+/// Destinations the Repo Skills installer generates. The managed marker in a
+/// Codex entry point identifies its owner but cannot prove its contents.
+fn repo_skills_generated(installed: &str) -> bool {
+    matches!(
+        installed,
+        ".agents/skills/repo/SKILL.md" | ".agents/skills/repo/install-metadata.json"
+    ) || installed == Kind::RepoSkills.meta_path()
+        || installed
+            .strip_prefix(".agents/skills/repo-")
+            .and_then(|rest| rest.strip_suffix("/SKILL.md"))
+            .is_some_and(|verb| !verb.is_empty() && !verb.contains('/'))
 }
 
 /// Which resync the PR claims to be: Loom's own, or the Repo Skills bump
@@ -1295,6 +1317,9 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             continue;
         }
         let Some(up) = kind.upstream_path(&f.filename) else {
+            if kind == Kind::RepoSkills && repo_skills_generated(&f.filename) {
+                return no(format!("{} is installer-generated", f.filename));
+            }
             return no(format!("{} has no upstream counterpart", f.filename));
         };
         match upstream_file_blob(src, kind, &up, &tag) {

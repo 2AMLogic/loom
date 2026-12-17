@@ -1410,10 +1410,21 @@ It is eligible only when **all** hold, each read live in this pass:
   `rjwalters/repo`: install set `.claude/skills/repo/`, `.claude/commands/repo/`,
   `.agents/skills/repo*`, `.claude/settings.json`, `.gitignore`, `CLAUDE.md`; metadata
   `.claude/skills/repo/install-metadata.json` `version`; tag `refs/tags/v<X.Y.Z>` in
-  `rjwalters/repo`; kept-set files map through `install.sh`'s copy lines
-  (`.claude/skills/repo/hooks/X` <- `hooks/repo/X`, `.claude/skills/repo/scripts/X` <-
-  `scripts/repo/X`, `.claude/commands/repo/X` <- `commands/repo/X`). A file the installer
-  renders (a `{{PLACEHOLDER}}` substituted on copy) never byte-matches and holds.
+  `rjwalters/repo`. The byte-copy proof follows `install.sh`'s source paths.
+
+  - `.claude/skills/repo/hooks/X` ← `hooks/repo/X`
+  - `.claude/skills/repo/scripts/X` ← `scripts/repo/X`
+  - `.claude/commands/repo/X` ← `commands/repo/X`
+  - `.claude/skills/repo/SKILL.md` ← `skills/repo/SKILL.md`
+  - `.claude/skills/repo/references/X` and `.agents/skills/repo/references/X` ←
+    `skills/repo/references/X` for each guide matched by the installer's `*.md` glob.
+
+  Both installed guides must match their shared source blob whenever checked. If rendering a
+  `{{PLACEHOLDER}}` changes its bytes, that guide holds. The installer generates the
+  `repo-skills:codex-managed` entry points (`.agents/skills/repo/SKILL.md` and
+  `.agents/skills/repo-<verb>/SKILL.md`) and the Claude and Codex `repo/install-metadata.json` files.
+  These hold whenever a byte-copy proof is required. The strict proof separately admits the
+  Claude metadata on its version check for an in-place addition or modification.
   `.claude/settings.json` has no upstream counterpart, so a bump that changes it holds, which
   keeps the rjwalters/repo#733 guard-wiring PRs held;
 - every changed file is under `.loom/`, `.claude/` or `.agents/skills/`, or is one of the two
