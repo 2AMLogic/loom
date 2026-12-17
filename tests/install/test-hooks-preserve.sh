@@ -16,7 +16,7 @@
 # The same function decides whether the vendored generic guard is skippable
 # (#4041). That verdict must match the guard-destructive.sh dispatcher's for
 # every canonical guard, so Test 11 runs every subset of the shared marker list
-# (defaults/scripts/lib/guard-probes.sh) through both (#17473).
+# (defaults/hooks/guard-destructive.sh) through both (#17473).
 #
 # Exit code 0 = all tests pass, 1 = failures detected.
 
@@ -54,12 +54,9 @@ if [[ -z "$_HELPER_SRC" ]]; then
 fi
 eval "$_HELPER_SRC"
 
-# canonical_guard_present() delegates to the shared predicate (#17473) — the
-# ONE probe list the guard-destructive.sh dispatcher, the install manifest and
-# resync-installed.sh also read. Source the real library, as install.sh does at
-# its top level.
-# shellcheck source=../../defaults/scripts/lib/guard-probes.sh
-source "$REPO_ROOT/defaults/scripts/lib/guard-probes.sh"
+# Read the shared predicate as install.sh does (#17473).
+# shellcheck source=../../defaults/hooks/guard-destructive.sh
+source "$REPO_ROOT/defaults/hooks/guard-destructive.sh" || exit 1
 
 # Build a fake loom_root whose defaults/hooks ships a canonical guard hook (the
 # dispatcher stand-in) plus the vendored generic guard (#4041).
@@ -81,17 +78,15 @@ make_real_loom_root() {
      "$REPO_ROOT/defaults/hooks/guard-destructive-generic.sh" "$root/defaults/hooks/"
 }
 
-# What `loom-daemon init` puts beside the per-repo hooks: the libraries the
-# dispatcher sources from ../scripts/lib/ (#16397, #17473).
-stage_installed_libs() {
+# Stage the repo-root resolver beside the per-repo hook (#16397).
+stage_repo_root_helper() {
   local target="$1"
   mkdir -p "$target/.loom/scripts/lib"
-  cp "$REPO_ROOT/defaults/scripts/lib/repo-root.sh" \
-     "$REPO_ROOT/defaults/scripts/lib/guard-probes.sh" "$target/.loom/scripts/lib/"
+  cp "$REPO_ROOT/defaults/scripts/lib/repo-root.sh" "$target/.loom/scripts/lib/"
 }
 
 # Install the canonical Repo Skills guard (carrying EVERY marker in the shared
-# probe list, lib/guard-probes.sh — generated from the list, so the fixture
+# probe list in the dispatcher — generated from the list, so the fixture
 # cannot fall behind a probe added there; #17473) into a target so
 # canonical_guard_present() returns true for it. Any marker named after the
 # target is left out, which makes a build that lacks exactly those.
@@ -393,7 +388,7 @@ while (( mask < (1 << N_MARKERS) )); do
   target="$PARITY_DIR/$mask"
   mkdir -p "$target"
   install_canonical_repo_skills_guard "$target" ${omit[@]+"${omit[@]}"}
-  stage_installed_libs "$target"
+  stage_repo_root_helper "$target"
   install_hooks_and_cli "$REAL_ROOT" "$target"
   engine="$(engine_in_target "$target")"
   if (( ${#omit[@]} == 0 )); then want=canonical; else want=vendored; fi

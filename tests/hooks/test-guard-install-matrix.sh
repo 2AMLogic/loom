@@ -8,7 +8,7 @@
 # $HOME/$LOOM_HOME (nothing under the real ~/.claude or ~/.local is touched) and
 # a STUB Repo Skills tree (.claude/skills/repo/hooks/guard-destructive.sh) that
 # carries every marker in the shared probe list — and nothing else
-# (defaults/scripts/lib/guard-probes.sh, #17473; read from the list itself, so
+# (defaults/hooks/guard-destructive.sh, #17473; read from the list itself, so
 # the stub cannot fall behind a probe added there). Hermetic: no Repo Skills
 # checkout, network or forge is needed, so this runs in CI.
 #
@@ -34,16 +34,15 @@ REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 PROVISION="$REPO_ROOT/scripts/install/provision-hooks.sh"
 CHECK="$REPO_ROOT/defaults/scripts/check-guards-installed.sh"
 HOOKS_SRC="$REPO_ROOT/defaults/hooks"
-PROBES_LIB="$REPO_ROOT/defaults/scripts/lib/guard-probes.sh"
 
 command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 2; }
-for f in "$PROVISION" "$CHECK" "$HOOKS_SRC/guard-destructive.sh" "$HOOKS_SRC/guard-destructive-generic.sh" "$PROBES_LIB"; do
+for f in "$PROVISION" "$CHECK" "$HOOKS_SRC/guard-destructive.sh" "$HOOKS_SRC/guard-destructive-generic.sh"; do
     [[ -r "$f" ]] || { echo "missing prerequisite: $f" >&2; exit 2; }
 done
 
-# The shared marker list (#17473), read from the library that defines it.
-# shellcheck source=../../defaults/scripts/lib/guard-probes.sh
-source "$PROBES_LIB"
+# Read the shared marker list from the dispatcher (#17473).
+# shellcheck source=../../defaults/hooks/guard-destructive.sh
+source "$HOOKS_SRC/guard-destructive.sh" || exit 1
 
 # Hermetic env: ambient overrides must not steer either engine or the sandbox.
 unset LOOM_FORCE_SCOPE LOOM_GUARD_OVERRIDE LOOM_GUARD_DECISION_LOG LOOM_HOOKS_HOME \
@@ -97,11 +96,9 @@ write_stub_repo_skills() { # <repo> [omit-marker ...]
 remove_stub_repo_skills() { rm -rf "$1/.claude/skills/repo"; }
 
 copy_project_hooks() { # <repo>: simulate `loom-daemon init` per-repo copy (quick install)
-    mkdir -p "$1/.loom/hooks" "$1/.loom/scripts/lib"
+    mkdir -p "$1/.loom/hooks"
     cp -p "$HOOKS_SRC"/*.sh "$1/.loom/hooks/"
-    # The dispatcher reads the probe list from ../scripts/lib/ (#17473); a real
-    # init ships the whole defaults/scripts/lib/ there beside the hooks.
-    cp -p "$PROBES_LIB" "$1/.loom/scripts/lib/"
+
 }
 
 PROBE='{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}'

@@ -3190,12 +3190,10 @@ This is a **detect → fix** pair:
   (#4041): the vendored generic guard `hooks/guard-destructive-generic.sh` is
   **not** resynced (and any stale copy is removed) in a repo where the canonical
   Repo Skills guard (`.claude/skills/repo/hooks/guard-destructive.sh`) is
-  installed and passes the shared probe list
-  (`defaults/scripts/lib/guard-probes.sh`) — the `guard-destructive.sh`
-  dispatcher defers to the canonical guard there. During an upgrade the list is
-  read twice, from the release installed in the repo and from the one being
-  resynced from, and the copy is removed only if both accept the canonical
-  guard (#17473).
+  compatible with both the installed and incoming dispatchers (#17473). Each
+  dispatcher carries its probe list, so the compatibility check is in effect
+  as soon as the hook is replaced. An older dispatcher without a sourceable
+  predicate keeps the vendored guard in place for that upgrade.
 
 **Out of scope** (resync never touches these — they update by other mechanisms):
 `.loom/config.json` (operator-owned; needs merge-semantics design), `CLAUDE.md`

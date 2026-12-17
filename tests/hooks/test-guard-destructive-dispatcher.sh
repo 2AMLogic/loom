@@ -44,14 +44,8 @@
 # can assert which one the dispatcher execs across the marker-present / marker-
 # absent / canonical-absent cases. Exit 0 = all pass, 1 = failures.
 #
-# The probe list itself is not the dispatcher's (#17473): it is
-# defaults/scripts/lib/guard-probes.sh, ONE definition the dispatcher, the
-# installers (install.sh, scripts/install/manifest.sh) and
-# defaults/scripts/resync-installed.sh all read. So each fake tree also stages
-# that library at .loom/scripts/lib/, where a real install puts it beside the
-# hooks, and the last section runs EVERY subset of the list through the
-# dispatcher: only the complete set may be exec'd, and every subset must still
-# leave exactly one engine deciding.
+# The dispatcher defines the probes for the installers and resync (#17473).
+# The subset matrix at the end runs every combination of its markers.
 
 set -uo pipefail
 
@@ -59,12 +53,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DISPATCHER_SRC="$REPO_ROOT/defaults/hooks/guard-destructive.sh"
 GENERIC_SRC="$REPO_ROOT/defaults/hooks/guard-destructive-generic.sh"
-LIB_SRC="$REPO_ROOT/defaults/scripts/lib/guard-probes.sh"
 
-# The shared marker list (#17473) — read from the library itself, never
-# restated here, so this suite cannot fall behind a probe added there.
-# shellcheck source=../../defaults/scripts/lib/guard-probes.sh
-source "$LIB_SRC"
+# shellcheck source=../../defaults/hooks/guard-destructive.sh
+source "$DISPATCHER_SRC" || exit 1
 N_MARKERS="${#LOOM_CANONICAL_GUARD_MARKERS[@]}"
 
 RED='\033[0;31m'
@@ -90,18 +81,13 @@ DANGER="rm -r""f /"
 
 # Build an isolated fake repo; returns its path on stdout.
 #
-# Besides the two hook files, the tree gets lib/guard-probes.sh at
-# .loom/scripts/lib/ — where the installers put it beside the hooks, and where
-# the dispatcher reads the probe list from (#17473). Without it the dispatcher
-# cannot verify a canonical guard at all (see Case 12).
+# Stage just the two hooks. The compatibility check lives in the dispatcher.
 stage_dispatcher() { # <hooks-dir>
   local hooks_dir="$1"
   mkdir -p "$hooks_dir"
   cp "$DISPATCHER_SRC" "$hooks_dir/guard-destructive.sh"
   cp "$GENERIC_SRC" "$hooks_dir/guard-destructive-generic.sh"
   chmod +x "$hooks_dir"/*.sh
-  mkdir -p "$hooks_dir/../scripts/lib"
-  cp "$LIB_SRC" "$hooks_dir/../scripts/lib/guard-probes.sh"
 }
 
 make_repo() {
@@ -372,69 +358,31 @@ check "canonical guard resolved via LOOM_PROJECT_ROOT (checkout-shaped SCRIPT_DI
   "$(printf '%s' "$OUT" | grep -o 'CANON-RAN' | head -1)"
 rm -rf "$CHECKOUT" "$REPO"
 
-# --- #17473: the probe list is ONE definition, lib/guard-probes.sh ------------
-#
-# Case 12: the library missing beside the dispatcher. The dispatcher no longer
-# carries the list, so an unverifiable canonical guard must not be exec'd: the
-# vendored fallback runs. That is the direction that keeps coverage — never the
-# unverified canonical guard (it may lack a category), and never zero engines.
-echo "Case 12: shared probe library missing beside the dispatcher → canonical guard NOT trusted, vendored generic runs (#17473)"
+# During the first upgrade an older resync can remove the vendored engine
+# before it renames the dispatcher into place. With only the dispatcher
+# installed, it must distinguish a compatible canonical guard from one
+# missing a required capability.
+echo "Case 13: the dispatcher verifies a compatible canonical guard on its own (#17473)"
 REPO="$(make_repo)"
-rm -rf "$REPO/.loom/scripts"
-write_canonical "$REPO"
-OUT="$(run_dispatcher "$REPO" "$DANGER")"
-check "canonical guard is NOT run when the probe library is missing" "" \
-  "$(printf '%s' "$OUT" | grep -o 'CANON-RAN' | head -1)"
-check "vendored generic still decides — exactly one engine" "vendored" "$(engine_of_out "$OUT")"
-rm -rf "$REPO"
-
-# Case 13: the first upgrade's window. The release before the library decides
-# by its own inline probes and removes the vendored copy when the canonical
-# guard passes them, then installs this dispatcher in its hooks walk and the
-# library only in its scripts walk. In that window — and for good, if the run
-# is interrupted — the dispatcher is live, the vendored copy is gone and no
-# library exists. It must not fail open: the repo has a working canonical
-# guard, so that guard runs, unverified. Coverage is continuous across the
-# window: once the library arrives the same guard is exec'd, now verified.
-echo "Case 13: first-upgrade window — dispatcher live, library not yet installed, vendored copy removed → canonical guard still runs (#17473)"
-REPO="$(make_repo)"
-rm -rf "$REPO/.loom/scripts" "$REPO/.loom/hooks/guard-destructive-generic.sh"
+rm -f "$REPO/.loom/hooks/guard-destructive-generic.sh"
 write_canonical "$REPO"
 OUT="$(run_dispatcher "$REPO" "$DANGER")"
 RC=$?
-check "window: exactly one engine, the canonical guard (not a fail-open no-decision)" "canonical" "$(engine_of_out "$OUT")"
-check "window: exit 0" "0" "$RC"
-mkdir -p "$REPO/.loom/scripts/lib"
-cp "$LIB_SRC" "$REPO/.loom/scripts/lib/guard-probes.sh"
-OUT="$(run_dispatcher "$REPO" "$DANGER")"
-check "library arrives: still the canonical guard, now verified" "canonical" "$(engine_of_out "$OUT")"
+check "first upgrade: exactly one engine, the compatible canonical guard" "canonical" "$(engine_of_out "$OUT")"
+check "first upgrade: exit 0" "0" "$RC"
 rm -rf "$REPO"
 
-# Case 13b: the window does not judge. A canonical guard that would FAIL the
-# probes also runs there — unverified coverage beats none — and the verified
-# branch's refusal applies as soon as the library exists.
-echo "Case 13b: in the window even a probe-failing canonical guard runs; once the library exists it is refused again"
+echo "Case 13b: an incompatible canonical guard stays unexecuted without the vendored engine (#17473)"
 REPO="$(make_repo)"
-rm -rf "$REPO/.loom/scripts" "$REPO/.loom/hooks/guard-destructive-generic.sh"
+rm -f "$REPO/.loom/hooks/guard-destructive-generic.sh"
 write_canonical "$REPO" 'gh-comment-body-literal-at'
 OUT="$(run_dispatcher "$REPO" "$DANGER")"
-check "window: probe-failing canonical guard runs too (coverage over verification)" "canonical" "$(engine_of_out "$OUT")"
-mkdir -p "$REPO/.loom/scripts/lib"
-cp "$LIB_SRC" "$REPO/.loom/scripts/lib/guard-probes.sh"
-OUT="$(run_dispatcher "$REPO" "$DANGER")"
-check "library present: the probe-failing canonical guard is no longer exec'd" "" \
-  "$(printf '%s' "$OUT" | grep -o 'CANON-RAN' | head -1)"
-rm -rf "$REPO"
-
-# Case 14: with no canonical guard either, the window still fails open exactly
-# as in Case 4: exit 0, no decision, never a crash.
-echo "Case 14: probe library missing AND no guard of either kind → fail-open allow, as in Case 4 (#17473)"
-REPO="$(make_repo)"
-rm -rf "$REPO/.loom/scripts" "$REPO/.loom/hooks/guard-destructive-generic.sh"
-OUT="$(run_dispatcher "$REPO" "$DANGER")"
 RC=$?
-check "no guard available → empty output" "" "$OUT"
-check "no guard available → exit 0" "0" "$RC"
+check "first upgrade: the incompatible canonical guard never runs" "" "$OUT"
+check "first upgrade: existing no-engine exit status" "0" "$RC"
+cp "$GENERIC_SRC" "$REPO/.loom/hooks/guard-destructive-generic.sh"
+OUT="$(run_dispatcher "$REPO" "$DANGER")"
+check "restored fallback: the vendored guard decides" "vendored" "$(engine_of_out "$OUT")"
 rm -rf "$REPO"
 
 # Control: the list is satisfiable, and by the vendored engine itself. Placed
@@ -448,7 +396,7 @@ check "vendored engine as the canonical guard reads as compatible" "compatible" 
 rm -rf "$REPO"
 
 # Subset matrix: every subset of the shared list, built from the list itself
-# (2^N stubs; a marker added to the library extends this automatically). Only
+# (2^N stubs; a marker added to the dispatcher extends this automatically). Only
 # the complete set may be exec'd; every other subset must route to the vendored
 # engine — and every subset, complete or not, must leave exactly ONE engine.
 echo "Subset matrix: every subset of the shared marker list (#17473)"
@@ -484,7 +432,7 @@ check "$((1 << N_MARKERS)) subsets: complete set exec'd, every other subset fall
 # cannot be observed.)
 echo "Single source: no consumer carries a marker outside a comment (#17473)"
 leaks=""
-for site in "$DISPATCHER_SRC" "$REPO_ROOT/install.sh" "$REPO_ROOT/scripts/install/manifest.sh" \
+for site in "$REPO_ROOT/install.sh" "$REPO_ROOT/scripts/install/manifest.sh" \
             "$REPO_ROOT/defaults/scripts/resync-installed.sh"; do
   for marker in "${LOOM_CANONICAL_GUARD_MARKERS[@]}"; do
     while IFS= read -r hit; do
@@ -492,7 +440,7 @@ for site in "$DISPATCHER_SRC" "$REPO_ROOT/install.sh" "$REPO_ROOT/scripts/instal
     done < <(grep -nF -- "$marker" "$site" | grep -Ev '^[0-9]+:[[:space:]]*#')
   done
 done
-check "dispatcher, install.sh, manifest.sh and resync-installed.sh mention a marker in comments only" "" "$leaks"
+check "install.sh, manifest.sh and resync-installed.sh mention a marker in comments only" "" "$leaks"
 [[ -z "$leaks" ]] || printf '%s' "$leaks" | sed 's/^/    /'
 
 echo ""

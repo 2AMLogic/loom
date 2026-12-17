@@ -88,7 +88,7 @@ mkdir -p "$FAKE_ROOT/scripts"
 ln -s "$REPO_ROOT/scripts/install" "$FAKE_ROOT/scripts/install"
 ln -s "$REPO_ROOT/scripts/uninstall-loom.sh" "$FAKE_ROOT/scripts/uninstall-loom.sh"
 ln -s "$REPO_ROOT/install.sh" "$FAKE_ROOT/install.sh"
-# install.sh sources defaults/scripts/lib/guard-probes.sh at its top level
+# install.sh sources the probe predicate from the dispatcher at its top level
 # (#17473), the same way it sources scripts/install/*.sh, so a fake root needs
 # defaults/ beside install.sh exactly as a real checkout has it.
 ln -s "$REPO_ROOT/defaults" "$FAKE_ROOT/defaults"

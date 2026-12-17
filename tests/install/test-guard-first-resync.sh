@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise the last release before the shared probe library (#17473).
+# Exercise the upgrade from the last release with its own probe list (#17473).
 # The Lint job has the release history needed for this copy-mode upgrade.
 set -euo pipefail
 
@@ -14,14 +14,13 @@ git -C "$root" archive v0.20.146 defaults/scripts/resync-installed.sh defaults/s
     defaults/hooks/guard-destructive{,-generic}.sh | tar -x -C "$repo/.loom" --strip-components=1
 
 cd "$repo"
-mkdir -p defaults/hooks defaults/scripts/lib
+mkdir -p defaults/hooks defaults/scripts
 cp "$root"/defaults/hooks/guard-destructive{,-generic}.sh defaults/hooks/
 cp "$root/defaults/scripts/resync-installed.sh" defaults/scripts/
-cp "$root/defaults/scripts/lib/guard-probes.sh" defaults/scripts/lib/
 
 # A compatible canonical guard gives an explicit decision on a harmless probe.
-# shellcheck source=../../defaults/scripts/lib/guard-probes.sh
-source "$root/defaults/scripts/lib/guard-probes.sh"
+# shellcheck source=../../defaults/hooks/guard-destructive.sh
+source "$root/defaults/hooks/guard-destructive.sh"
 printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"pwd"}}' > request.json
 printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}' > expected.json
 {
@@ -37,14 +36,14 @@ mv() {
     command mv "$@" || return 1
     [[ "${!#}" == "$LOOM_PROJECT_ROOT/.loom/hooks/guard-destructive.sh" ]] || return 0
     cmp defaults/hooks/guard-destructive.sh .loom/hooks/guard-destructive.sh || return 1
-    [[ ! -e .loom/hooks/guard-destructive-generic.sh && ! -e .loom/scripts/lib/guard-probes.sh ]] || return 1
+    [[ ! -e .loom/hooks/guard-destructive-generic.sh ]] || return 1
     bash .loom/hooks/guard-destructive.sh < request.json > during.json
 }
 export -f mv
 exec bash .loom/scripts/resync-installed.sh
 SH
 cmp expected.json during.json
-cmp defaults/scripts/lib/guard-probes.sh .loom/scripts/lib/guard-probes.sh
+cmp defaults/hooks/guard-destructive.sh .loom/hooks/guard-destructive.sh
 [[ ! -e .loom/hooks/guard-destructive-generic.sh ]]
 "${fixture_env[@]}" bash .loom/hooks/guard-destructive.sh < request.json > after.json
 cmp expected.json after.json

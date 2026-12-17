@@ -44,16 +44,15 @@ Two copies of the generic guard exist and have drifted:
 
 `defaults/hooks/guard-destructive.sh` is the runtime dispatcher. It `exec`s the
 installed Repo Skills guard only if it passes the shared compatibility
-predicate (`defaults/scripts/lib/guard-probes.sh`, #17473: five grep markers —
+predicate in the dispatcher itself (#17473). Its five grep markers are
 `repo#29`, `worktree-write-confinement`, `--comment|--search`,
-`--arg|--argjson`, `gh-comment-body-literal-at`), else the vendored copy, else
-exits 0. The invariant to keep is "exactly one generic guard runs, never zero".
+`--arg|--argjson`, and `gh-comment-body-literal-at`. When the compatibility
+check fails, it falls back to the vendored guard if available.
 
-The dispatcher works but the arrangement has no shared contract: the probes are
-grep heuristics duplicated in the dispatcher and in `resync-installed.sh`
-(~line 2176), with the marker strings also referenced by
-`scripts/check-guard-scan-contracts.sh` and `test-resync-installed.sh`. Parity
-is by re-vendoring at release time, which no script performs.
+Installers and resync source the same predicate. The probe strings are still
+text heuristics, with no machine-readable capability contract from the
+canonical engine. Parity of the underlying behavior relies on re-vendoring
+at release time.
 
 ## 2. Pinned inputs
 
@@ -239,7 +238,7 @@ One contract replaces the grep probes:
    <engine> <required-caps> <min-version>`, instead of its own grep chain. The
    four shell consumers (dispatcher, `install.sh`, `scripts/install/manifest.sh`,
    `resync-installed.sh`) already read one list,
-   `defaults/scripts/lib/guard-probes.sh` (#17473), so they no longer need
+   `defaults/hooks/guard-destructive.sh` (#17473), so they no longer need
    lockstep edits; the marker strings are also pinned by
    `check-guard-scan-contracts.sh`, which the predicate removes.
 3. Each product **pins** a version range and records the pin where it already
