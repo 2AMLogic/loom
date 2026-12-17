@@ -5854,6 +5854,60 @@ fn a_known_account_that_is_busy_held_or_missing_reports_present_and_the_typed_re
         .all(|r| r.as_ref().unwrap_err().is::<AccountAbsent>()));
 }
 
+/// #17464: a stale lease retained because a worker is still alive refuses
+/// every pending binding of the batch with one typed seat refusal (what the
+/// reconciler WARNs once per seat), while the registered primary reports
+/// `Present`. The job and the workspace survive the refusal, and the retry
+/// registers the batch once the worker is gone.
+#[test]
+#[serial]
+fn a_retained_stale_lease_refuses_the_pending_batch_with_one_seat_refusal() {
+    let primary = "https://forge.example/a/b";
+    let mut all = vec![primary];
+    all.extend(&BATCH_REPOS[..2]);
+    let pairs: Vec<(&str, &str)> = all.iter().map(|r| (*r, "main")).collect();
+
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    save(&env.dir.join("job.json"), &stale_job(CONTAINER_ID)).unwrap();
+    let live = exec_id(2);
+    env.seed_exec(&live, exec_record(&live, CONTAINER_ID, true, json!(null), 99));
+    let results = converge_batch(env.workspace.path(), "alice", &pairs, &|| Ok(()), None);
+    assert!(matches!(results[0], Ok(Converged::Present)), "{results:?}");
+    let refusal = SeatRefused(format!(
+        "stale lease still has a surviving or unverified container worker \
+         (container exec {live} is running); retain lease and workspace"
+    ));
+    assert!(results.len() == 3);
+    for result in &results[1..] {
+        let error = result.as_ref().unwrap_err();
+        assert_eq!(error.downcast_ref::<SeatRefused>(), Some(&refusal), "{error:#}");
+    }
+    // The durable lease and the workspace survive the refusal intact.
+    assert!(env.dir.join("job.json").exists());
+    assert!(!env.dir.join("last-job.json").exists());
+    assert!(registered(&env).is_empty(), "nothing was written");
+    assert_eq!(env.mutations(), Vec::<String>::new());
+
+    // The worker gone, the same batch converges and archives the stale job.
+    let mirrors = tempfile::tempdir().unwrap();
+    let _root = MirrorRoot::set(mirrors.path());
+    let (_refreshed, _fake) = record_mirrors();
+    env.seed_exec(&live, exec_record(&live, CONTAINER_ID, false, json!(0), 99));
+    let results = converge_batch(env.workspace.path(), "alice", &pairs, &|| Ok(()), None);
+    assert!(matches!(results[0], Ok(Converged::Present)), "{results:?}");
+    assert!(
+        results[1..]
+            .iter()
+            .all(|r| matches!(r, Ok(Converged::Registered))),
+        "{results:?}"
+    );
+    assert!(!env.dir.join("job.json").exists());
+    assert!(env.dir.join("last-job.json").exists());
+    assert_eq!(registered(&env), &BATCH_REPOS[..2]);
+}
+
 #[test]
 #[serial]
 fn a_refused_binding_in_a_batch_never_blocks_its_valid_siblings() {
