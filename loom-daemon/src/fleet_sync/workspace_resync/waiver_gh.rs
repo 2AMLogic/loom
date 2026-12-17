@@ -106,6 +106,13 @@ impl Gh<'_> {
     }
 }
 
+/// Whether a failed `gh` call is the forge's 404: the one failure that is an
+/// answer, "nothing is there". A refused credential, a shed or absent reader,
+/// a transport fault or a server error says nothing either way.
+fn not_found(e: &str) -> bool {
+    e.contains("404") || e.contains("Not Found")
+}
+
 /// Percent-encode each path segment, keeping the slashes.
 fn encode_path(path: &str) -> String {
     path.split('/')
@@ -178,10 +185,21 @@ impl Source for Gh<'_> {
         )
     }
 
+    /// `Ok(false)` only for a 404, the forge's own "no such ref": a
+    /// confirmed absence. Every other failed call is `Err`, and so is a
+    /// reply that does not name the exact ref asked for — a body the API
+    /// resolved loosely, or no ref at all — since that settles nothing
+    /// (#17470). The object the ref points at plays no part: an annotated
+    /// tag's is the tag object, a lightweight tag's the commit.
     fn tag_exists(&self, kind: Kind, tag: &str) -> Result<bool, String> {
-        let v = self
-            .json("resync_waiver.tag", &format!("repos/{}/git/ref/tags/{tag}", kind.upstream()))?;
-        Ok(v["ref"].as_str() == Some(&format!("refs/tags/{tag}")))
+        let got = self
+            .json("resync_waiver.tag", &format!("repos/{}/git/ref/tags/{tag}", kind.upstream()));
+        match got {
+            Ok(v) if v["ref"].as_str() == Some(&format!("refs/tags/{tag}")) => Ok(true),
+            Err(e) if not_found(&e) => Ok(false),
+            Ok(_) => Err(format!("the reply does not name refs/tags/{tag}")),
+            Err(e) => Err(e),
+        }
     }
 
     fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, String> {
@@ -286,7 +304,7 @@ impl Source for Gh<'_> {
         match got {
             Ok(raw) => Ok(Some(raw)),
             // Absent, as a tag that ships no such file; anything else is unreadable.
-            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
+            Err(e) if not_found(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -310,7 +328,7 @@ impl Source for Gh<'_> {
         match got {
             Ok(raw) => Ok(Some(raw)),
             // Absent, as a file the PR adds is at its base; anything else is unreadable.
-            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
+            Err(e) if not_found(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -324,7 +342,7 @@ impl Source for Gh<'_> {
             Ok(v) => Ok((v["type"].as_str() == Some("file"))
                 .then(|| v["sha"].as_str().map(str::to_string))
                 .flatten()),
-            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
+            Err(e) if not_found(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }

@@ -124,6 +124,13 @@ assert_doc "$CHAMPION_MD" "Step 3b: Close Superseded Resync PRs" "champion-pr-me
 assert_doc "$CHAMPION_MD" 'hold under the kept set and cite' "the hold bullet is told to cite the waiver reason"
 assert_doc "$CHAMPION_MD" '$RESYNC_WAIVER_REASON` verbatim in the hold bullet' "the reason is cited verbatim, not restated as a bare exit (#15867)"
 assert_doc "$CHAMPION_MD" "not a resync PR" "the doc names the reason an ineligible title gets (#15867)"
+# #17470: the Repo Skills waiver reads the canonical release source alone, and
+# a hold tells a tag the source lacks from a lookup that did not complete.
+assert_doc "$CHAMPION_MD" "canonical Repo Skills release source" "champion-pr-merge.md names the canonical Repo Skills release source (#17470)"
+assert_doc "$CHAMPION_REF_MD" 'the canonical Repo Skills release' "champion-reference.md names the canonical Repo Skills release source (#17470)"
+assert_not_contains "$(cat "$CHAMPION_MD")" "rjwalters/repo" "champion-pr-merge.md names no previous owner as the proof source (#17470)"
+assert_doc "$CHAMPION_MD" 'tag vX.Y.Z not found upstream' "the doc names the reason a tag the release source lacks gets (#17470)"
+assert_doc "$CHAMPION_MD" 'tag vX.Y.Z lookup unresolved upstream' "the doc names the reason a tag lookup that did not complete gets (#17470)"
 
 echo
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed, $TESTS_FAILED failed"

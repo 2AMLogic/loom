@@ -16,9 +16,11 @@
 # resync PR (#13487). Exit 0 plus RESYNC_WAIVER=ELIGIBLE is the only eligible answer; a missing or
 # older binary, any other exit, or any other output is NOT ELIGIBLE (fail closed).
 # #15867: on a refusal the proof prints WHY on stderr (`not a resync PR`, a file outside the
-# install set, an unreadable tag); the first line of it is kept in RESYNC_WAIVER_REASON for the
-# hold bullet. Before, stderr went to /dev/null and every held PR read "exit 1", so an operator
-# could not tell an ineligible title from an off-surface file. The proof's output is unchanged.
+# install set, `tag ... not found upstream` for a tag the release source lacks, or
+# `tag ... lookup unresolved upstream` for a lookup that did not complete, #17470); the first
+# line of it is kept in RESYNC_WAIVER_REASON for the hold bullet. Before, stderr went to
+# /dev/null and every held PR read "exit 1", so an operator could not tell an ineligible title
+# from an off-surface file. The proof's output is unchanged.
 resync_waiver_eval() {
   local out rc=0 line errf why
   RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_TAG=""; RESYNC_WAIVER_RECORD=""; RESYNC_WAIVER_REASON=""
