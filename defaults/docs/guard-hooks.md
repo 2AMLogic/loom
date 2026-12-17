@@ -922,11 +922,9 @@ that names nothing about the real cause). The cost is "only" recompilation
 (build output is derived state), but it lands on unrelated in-flight work with
 no way to attribute it.
 
-`guard-destructive.sh` **denies** a bare, **unscoped** `cargo clean` only when
-the resolved `build.target-dir` is **outside** the current repo. `cargo clean
--p <pkg>` / `--package <pkg>` (package-scoped) and a repo-local target dir are
-completely unaffected — no resolution is even attempted, so this adds zero
-friction to the common case.
+`guard-destructive.sh` denies an unscoped `cargo clean` when its resolved
+target directory lies outside the current repo. `--help`, `--dry-run`, and
+package-scoped cleans (`-p` / `--package`) skip target lookup.
 
 **Tier: deny since #7795** (an ask from #6684 until then). The refusal is
 **lossless** — nothing is deleted when the guard says no, so the caller simply
@@ -937,37 +935,20 @@ The category toggle below is unchanged and remains the escape hatch for a repo
 whose shared-target-dir clean is intentional; the denial message names it. See
 "Ask-Tier Composition (#7795)" above for the full sizing rationale.
 
-Detection reads cargo's own resolution precedence, not a config-file grep:
+The clean and tmpfs guards use the same per-invocation Cargo target
+resolution. They check `--target-dir`, then `CARGO_TARGET_DIR`, then
+`--config`, then `CARGO_BUILD_TARGET_DIR`, followed by the nearest applicable
+`.cargo/config` or `.cargo/config.toml` and the config under `CARGO_HOME`.
+Cargo selects the legacy `config` when both filenames exist. Config file
+paths are relative to the parent of the config directory. The resolver
+parses complete documents as TOML, including quoted, dotted, and inline
+table keys. The shipped daemon provides the parser. Shell-only checkouts and
+older daemons can use Python 3.11 or newer's standard-library parser.
 
-1. A same-command `CARGO_TARGET_DIR=<value> cargo clean` assignment, or the
-   guard's own process `CARGO_TARGET_DIR` env var. Either form is always
-   treated as an explicit, deliberate scoping decision and is **never gated**,
-   however it resolves — it is the exact fix the denial message itself
-   recommends, so treating it as unsafe would defeat its own purpose.
-2. `cargo config get build.target-dir` (best-effort; this cargo subcommand is
-   unstable on some toolchains, so a failure here is expected and silent).
-3. A manual walk-up from the command's cwd to the filesystem root looking for
-   `.cargo/config` or `.cargo/config.toml`. Cargo selects the legacy `config`
-   when both exist. The closest selected file that sets `build.target-dir`
-   wins.
-4. The config in `$CARGO_HOME` (default `~/.cargo`) as the lowest-precedence
-   fallback, with the same filename selection. Relative paths are resolved
-   from the parent of the config directory for both lookup paths.
-5. Cargo's own default, `<repo>/target` — always in-repo, never asks.
-
-Only a target-dir resolved from steps 2-4 above (a **config**-derived value)
-is ever compared against the repo root; steps 1 and 5 are never gated.
-
-That comparison resolves symlinks on **both** sides before deciding. The repo
-root comes from `git rev-parse --show-toplevel`, which always reports the
-symlink-resolved spelling, while a config-derived target-dir is built from the
-command's own cwd with symlinks intact — so a repo reached through a symlinked
-ancestor produced two different-looking strings for one directory and a
-genuinely repo-local target-dir read as "outside the repo". That is the
-**default** state of any `$TMPDIR`/`mktemp -d` repo on macOS, where `/var` is a
-symlink to `/private/var`. Both spellings must agree that the target-dir is
-outside the repo before the guard fires; the denial message still names the
-path as you configured it, not its resolved form.
+An effective `CARGO_TARGET_DIR` retains its explicit opt-in for intentional
+cleanups. Cargo's implicit workspace target needs no scope check. The guard
+resolves symlinks on both the target and the repo root before comparing them
+and reports the configured target path in the denial.
 
 The cargo-clean-scope guard is **on by default**. It is resolved in this order
 (highest precedence first):

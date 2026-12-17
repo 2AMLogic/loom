@@ -6,7 +6,7 @@
 //! `guards verdict` (epic #17177) journals one `guard.verdict` span for the
 //! generic guard's ask/deny; the logic is [`crate::guard_verdict`].
 
-use std::path::PathBuf;
+use std::{io, path::PathBuf};
 
 use anyhow::Result;
 
@@ -30,6 +30,9 @@ pub enum GuardsCommand {
     /// (`LOOM_TRACE_CONTEXT_FILE` + `LOOM_TRACEPARENT`). Silent, and always
     /// exits 0: with no traced execution it records nothing.
     Verdict(VerdictArgs),
+    /// Read a complete Cargo TOML document on stdin. Print its
+    /// build.target-dir value when set. Used by the vendored guard.
+    CargoTargetDir,
 }
 
 #[derive(clap::Args)]
@@ -84,6 +87,12 @@ impl GuardsCommand {
                 crate::guard_verdict::record_process(args.verdict, &args.rule);
                 Ok(())
             }
+            GuardsCommand::CargoTargetDir => {
+                if let Some(target) = cargo_target_dir(&io::read_to_string(io::stdin().lock())?)? {
+                    println!("{target}");
+                }
+                Ok(())
+            }
             GuardsCommand::RemoteExec(args) => {
                 let cwd = args
                     .cwd
@@ -100,6 +109,26 @@ impl GuardsCommand {
             }
         }
     }
+}
+
+fn cargo_target_dir(config: &str) -> Result<Option<String>> {
+    let config: toml::Table = config
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid Cargo TOML"))?;
+    let Some(target) = config
+        .get("build")
+        .and_then(|build| build.get("target-dir"))
+    else {
+        return Ok(None);
+    };
+    let target = target
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("Cargo build.target-dir must be a string"))?;
+    anyhow::ensure!(
+        !target.contains(['\0', '\n', '\r', '\x1f']),
+        "Cargo build.target-dir cannot be passed to the guard's path scan"
+    );
+    Ok(Some(if target.is_empty() { "." } else { target }.to_owned()))
 }
 
 impl StatusArgs {
@@ -124,5 +153,31 @@ impl StatusArgs {
             print!("{}", guards_status::render(&report));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cargo_target_dir;
+
+    #[test]
+    fn cargo_target_dir_reads_toml_keys_and_values() {
+        for config in [
+            "[build]\ntarget-dir = 'some path'",
+            "[\"build\"]\n\"target-dir\" = 'some path'",
+            "'build'.\"target-dir\" = 'some path'",
+            r#"build = { "target\u002ddir" = "some\u0020path" }"#,
+        ] {
+            assert_eq!(cargo_target_dir(config).unwrap().as_deref(), Some("some path"));
+        }
+        assert_eq!(cargo_target_dir("[alias]\ntarget-dir = 'elsewhere'").unwrap(), None);
+        assert_eq!(
+            cargo_target_dir("build.target-dir = ''")
+                .unwrap()
+                .as_deref(),
+            Some(".")
+        );
+        assert!(cargo_target_dir("build.target-dir = 10").is_err());
+        assert!(cargo_target_dir("build.target-dir = '").is_err());
     }
 }

@@ -295,8 +295,8 @@ assert_stub_deny_reason "A worktree-write-confinement: masker-failed names extra
     "echo x > $MF_CONF_REPO/f" "$MF_CONF_WT" 'masker-failed.*extract_write_targets' LOOM_WORKTREE_PATH="$MF_CONF_WT"
 assert_stub_deny_reason "A force-op:*: masker-failed names parse_force_ops" \
     "git reset --hard HEAD~1" "$TEST_REPO" 'masker-failed.*parse_force_ops'
-assert_stub_deny_reason "A cargo-clean-scope-outside-repo: masker-failed names cargo_clean_scope_match" \
-    "cargo clean" "$MF_CARGO_REPO" 'masker-failed.*cargo_clean_scope_match'
+assert_stub_deny_reason "A cargo-clean-scope-outside-repo: masker-failed names the shared command scan" \
+    "cargo clean" "$MF_CARGO_REPO" 'masker-failed.*tmpfs_command_targets'
 assert_stub_deny_reason "A tmpfs-scratch-dir: masker-failed names tmpfs_command_targets" \
     "CARGO_TARGET_DIR=/dev/shm/x cargo build" "$TEST_REPO" 'masker-failed.*tmpfs_command_targets' \
     REPO_GUARD_MOUNTS_FILE="$MF_TMPFS_MOUNTS"
@@ -389,39 +389,31 @@ assert_stub_deny_reason "accepted cost: git commit -m x is denied masker-failed 
 echo ""
 echo -e "${YELLOW}--- Partial awk failure (#16393): one program fails, the rest run ---${NC}"
 # =============================================================================
-# Two passes feed a deny site from inside a construct that DROPS an exit
-# status, so neither the ERR trap nor _mask_failed saw the failure, and each
-# was a silent allow when only its own program failed:
-#   resolve_primary_mutations    -- consumed through a process substitution
-#   _cargo_toml_target_dir_value -- two command substitutions deep
-# Each token below is carried by exactly one awk program in the hook, so the
-# stub breaks that pass and nothing else. The cross rows are what prove the
-# stub is selective: the site that does NOT read the broken program keeps the
-# decision its control row above records.
+# The mutation pass formerly lost its exit status through a process
+# substitution. The TOML reader is also nested in command substitutions.
+# A failed pass must reach the final masker-failed verdict (#16393).
 PCM_AWK='PCM_LCTX'
-TOML_AWK='value = cargo_toml_target($0, 0)'
 assert_sel_deny_reason "P primary-checkout-mutation: only resolve_primary_mutations' program fails -> masker-failed names it" \
     "$PCM_AWK" "git commit -m x" "$MF_WT_REPO" 'masker-failed.*resolve_primary_mutations' LOOM_SWEEP_ID=step-builder-1-1
-assert_sel_deny_reason "P cargo-clean-scope-outside-repo: only _cargo_toml_target_dir_value's program fails -> masker-failed names it" \
-    "$TOML_AWK" "cargo clean" "$MF_CARGO_REPO" 'masker-failed.*_cargo_toml_target_dir_value'
-assert_sel_deny_reason "P cross: primary-checkout-mutation keeps its own deny while the cargo reader's program fails" \
-    "$TOML_AWK" "git commit -m x" "$MF_WT_REPO" 'PRIMARY checkout' LOOM_SWEEP_ID=step-builder-1-1
 assert_sel_deny_reason "P cross: cargo-clean-scope-outside-repo keeps its own deny while resolve_primary_mutations' program fails" \
     "$PCM_AWK" "cargo clean" "$MF_CARGO_REPO" 'target-dir is shared'
-# Fail-closed cost, as in the blast-radius block: a config the pass can no
-# longer read is not PROVEN repo-local, so it is denied rather than waved
-# through unread. It was a silent allow before #16393.
-assert_sel_deny_reason "P accepted cost: a repo-LOCAL target-dir is denied masker-failed, not allowed unread" \
-    "$TOML_AWK" "cargo clean" "$MF_CARGO_LOCAL_REPO" 'masker-failed.*_cargo_toml_target_dir_value'
-# The same reader feeds the tmpfs-scratch site's ambient shape (#17469): a
-# bare `cargo build` resolving a PRE-EXISTING config target-dir. An unreadable
-# value is neither proven RAM-backed nor proven on-disk, so it is denied with
-# the pass named; the cross row shows the stub is selective.
-assert_sel_deny_reason "P tmpfs-scratch-dir (ambient config): only _cargo_toml_target_dir_value's program fails -> masker-failed names it" \
-    "$TOML_AWK" "cargo build" "$MF_TMPFS_CARGO_REPO" 'masker-failed.*_cargo_toml_target_dir_value' \
-    REPO_GUARD_MOUNTS_FILE="$MF_TMPFS_MOUNTS"
 assert_sel_deny_reason "P cross: tmpfs-scratch-dir keeps its own deny while resolve_primary_mutations' program fails" \
     "$PCM_AWK" "cargo build" "$MF_TMPFS_CARGO_REPO" 'RAM-backed' REPO_GUARD_MOUNTS_FILE="$MF_TMPFS_MOUNTS"
+
+# Invalid complete TOML makes the parser fail rather than resolving a value
+# from an unread file. Both policies must preserve that failure. A help
+# command or an explicit target never needs that config reader.
+for config_repo in "$MF_CARGO_REPO" "$MF_CARGO_LOCAL_REPO" "$MF_TMPFS_CARGO_REPO"; do
+    printf '[build]\ntarget-dir = "unclosed\n' >> "$config_repo/.cargo/config.toml"
+done
+assert_deny_reason_matches "P shared cargo clean: parser failure is reported by name" \
+    "cargo clean" 'masker-failed.*_cargo_toml_target_dir_value' "$MF_CARGO_REPO"
+assert_deny_reason_matches "P repo-local cargo clean: parser failure is reported by name" \
+    "cargo clean" 'masker-failed.*_cargo_toml_target_dir_value' "$MF_CARGO_LOCAL_REPO"
+assert_sel_deny_reason "P Cargo build with invalid ambient TOML fails closed" \
+    PCM_TEST_NO_FAILURE "cargo build" "$MF_TMPFS_CARGO_REPO" 'masker-failed.*_cargo_toml_target_dir_value' \
+    REPO_GUARD_MOUNTS_FILE="$MF_TMPFS_MOUNTS"
+assert_allow "P cargo clean help does not read TOML" "cargo clean --help" "$MF_CARGO_REPO"
 # A successful resolve_primary_mutations that found no mutation prints nothing.
 # Its output is now captured so the status is observable, and the capture must
 # not turn "nothing found" into a failure record or an empty-line record:

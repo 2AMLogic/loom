@@ -574,6 +574,26 @@ assert_tmpfs_deny "a target-dir flag replaces the inherited disk target" \
 assert_tmpfs_deny "a pre-existing repo-local .cargo/config.toml target-dir denies" \
     "cargo build" "$TMPFS_CFG/repo"
 
+# These are equivalent complete TOML documents. A missed project key would
+# wrongly select the RAM-backed CARGO_HOME target in every allow case.
+KEY_REPO="$TMPFS_CFG/key-spellings"
+mkdir -p "$KEY_REPO/.cargo" "$KEY_REPO/src"
+printf '[package]\nname = "guard-fixture"\nversion = "0.0.0"\n' > "$KEY_REPO/Cargo.toml"
+printf 'fn main() {}\n' > "$KEY_REPO/src/main.rs"
+for config in $'[build]\ntarget-dir = "target"' $'[build]\n"target-dir" = "target"' \
+    'build = { jobs = 1, target-dir = "target" }' \
+    '"build"."target\u002ddir" = "target"'; do
+    printf '%s\n' "$config" > "$KEY_REPO/.cargo/config.toml"
+    if command -v cargo >/dev/null 2>&1; then
+        metadata=$(cd "$KEY_REPO" && CARGO_HOME="$TMPFS_CFG/home" cargo metadata --offline --no-deps --format-version 1)
+        jq -e --arg target "$KEY_REPO/target" '.target_directory == $target' <<< "$metadata" >/dev/null
+    fi
+    assert_tmpfs_allow "Cargo's project target wins over the user target for ${config##*$'\n'}" \
+        'cargo build' "$KEY_REPO" CARGO_HOME="$TMPFS_CFG/home"
+done
+printf 'build = { "target-dir" = "/dev/shm/inline-table" }\n' > "$KEY_REPO/.cargo/config.toml"
+assert_tmpfs_deny "an inline build table selecting RAM still denies" 'cargo build' "$KEY_REPO"
+
 assert_tmpfs_allow "an inherited CARGO_BUILD_TARGET_DIR overrides a RAM-backed config" \
     'cargo build' "$TMPFS_CFG/repo" CARGO_BUILD_TARGET_DIR=target
 

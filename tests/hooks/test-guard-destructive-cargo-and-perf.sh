@@ -93,6 +93,22 @@ assert_allow "Cargo clean -p <pkg>: unaffected even with a shared external targe
     "cargo clean -p somepkg" "$CARGO_SHARED_REPO"
 assert_allow "Cargo clean --package <pkg>: unaffected even with a shared external target-dir" \
     "cargo clean --package somepkg" "$CARGO_SHARED_REPO"
+assert_allow "Cargo clean --help is read-only even with global options and a shared target" \
+    'cargo --color always clean --help' "$CARGO_SHARED_REPO"
+assert_allow "Cargo clean --dry-run leaves a shared target untouched" \
+    'cargo --color always clean --dry-run' "$CARGO_SHARED_REPO"
+assert_allow "Cargo clean with both a local override and --dry-run allows" \
+    'cargo --color always clean --target-dir target --dry-run' "$CARGO_SHARED_REPO"
+assert_allow "Cargo clean uses its local target override even after a redirection" \
+    'cargo clean >clean.log --target-dir target' "$CARGO_SHARED_REPO"
+assert_allow "Cargo clean uses a local --config override" \
+    'cargo --config '\''build.target-dir="target"'\'' clean' "$CARGO_SHARED_REPO"
+assert_deny "Cargo clean with global options still denies a real shared clean" \
+    'cargo --color always clean' "$CARGO_SHARED_REPO"
+assert_deny "A local clean override does not carry over to a second clean" \
+    'cargo clean --target-dir target && cargo clean' "$CARGO_SHARED_REPO"
+assert_deny "Cargo clean rejects an explicit external target even from a local config" \
+    'cargo clean --target-dir=/tmp/loom-test-shared-cargo-target-6684' "$CARGO_LOCAL_REL_REPO"
 
 # --- Hermetic case 4 (acceptance criteria): CARGO_TARGET_DIR pointing at
 #     scratch -> no prompt (an explicit override is always treated as

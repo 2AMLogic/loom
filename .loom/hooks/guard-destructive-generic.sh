@@ -13920,7 +13920,7 @@ rm_scope_literal_same_command_resolve() {
 # dq_subst_span_text(); see each wrapper's own header. A command with none of
 # them pays nothing at all.
 # =============================================================================
-# The file reader and literal write scan recognize the same Cargo key.
+# Recognize target-dir in literal shell writes and sed replacement fragments.
 # A fragment appended to an existing file or inserted by sed may start
 # inside [build]. A table header in the payload settles the context.
 _CARGO_TOML_TARGET_AWK='
@@ -13931,10 +13931,10 @@ function cargo_toml_target(line, fragment,   value) {
         cargo_toml_in_build = line ~ /^[ \t]*\[[ \t]*(build|"build"|\047build\047)[ \t]*\][ \t]*(#.*)?$/
         return ""
     }
-    if (!cargo_toml_table && sub(/^[ \t]*build[ \t]*\.[ \t]*target-dir[ \t]*=[ \t]*/, "", line))
+    if (!cargo_toml_table && sub(/^[ \t]*(build|"build"|\047build\047)[ \t]*\.[ \t]*(target-dir|"target-dir"|\047target-dir\047)[ \t]*=[ \t]*/, "", line))
         value = line
     else if ((cargo_toml_in_build || (fragment && !cargo_toml_table)) &&
-        sub(/^[ \t]*target-dir[ \t]*=[ \t]*/, "", line))
+        sub(/^[ \t]*(target-dir|"target-dir"|\047target-dir\047)[ \t]*=[ \t]*/, "", line))
         value = line
     else return ""
     if (match(value, /^\047[^\047]*\047|^"([^"\\]|\\.)*"/))
@@ -19197,49 +19197,11 @@ if [[ -n "$_PRINTENV_ASK" ]]; then
 fi
 
 # =============================================================================
-# CARGO CLEAN SCOPE DENY — bare `cargo clean` clearing a build.target-dir
-# SHARED outside the current repo (#6684), gated by cargo_clean_guard_enabled()
-#
-# TIER: ask → deny (#7795). This was an ask from #6684 until the ask-tier
-# sizing pass; see the deny() call site at the bottom of this block for the
-# rationale (lossless refusal + a named replacement = a deny is strictly more
-# useful than an ask in both run modes).
-#
-# On a host whose `~/.cargo/config.toml` (or an ancestor `.cargo/config.toml`)
-# sets a single `build.target-dir` shared across every project — e.g. an
-# external volume used after the internal disk hit ENOSPC — a bare `cargo
-# clean` is not a local operation: it deletes the build output of EVERY
-# project on that host, including whatever sweep is compiling concurrently
-# elsewhere. The failure this produces names nothing about the cause (a mid-
-# build "No such file or directory" on the victim's OWN target dir), so the
-# agent that gets hit has no way to tell a shared-clean collision apart from a
-# faulted volume.
-#
-# `cargo clean -p <pkg>` (package-scoped) and a repo-local target dir are
-# completely unaffected — no resolution is attempted, no decision emitted — so
-# this adds zero friction to the common case.
-#
-# Detection is segment-parsed (qsplit(), #3755) and command-word anchored,
-# mirroring systemctl_ask_reason()/ssh_cat_ask_reason() immediately above:
-# only a segment whose actual command word is `cargo` (after stripping a
-# leading sudo) with `clean` as the very next token, and no `-p`/`--package`
-# flag anywhere in its remaining tokens, is a candidate. A same-command
-# `CARGO_TARGET_DIR=<value> cargo clean` assignment immediately preceding the
-# command word is captured too (cargo's own env-override precedence).
-#
-# CARGO_TARGET_DIR — same-command OR the guard's own process env — is always
-# treated as an explicit, deliberate scoping decision and is NEVER gated, however
-# it resolves: it is the exact fix this guard's own message recommends, so
-# treating it as unsafe would be self-defeating. Only the CONFIG-derived
-# resolution (`cargo config get build.target-dir`, falling back to a manual
-# `.cargo/config.toml` walk-up from cwd to the filesystem root, then
-# `$CARGO_HOME/config.toml`) is compared against the repo root — matching
-# cargo's own real precedence, and the exact silent, invisible-to-the-agent
-# sharing mechanism this issue is about.
+# CARGO TARGET CONFIG — shared by the clean-scope and tmpfs policies.
 # =============================================================================
-_CARGO_GLOBAL_OPTIONS_AWK='
-function cargo_global_operand(word) {
-    return word ~ /^(--color|--config|-C|-Z)$/
+_CARGO_OPTIONS_AWK='
+function cargo_option_operand(word) {
+    return word ~ /^(--color|--config|--manifest-path|--profile|--target|--features|--jobs|--message-format|-C|-Z|-F|-j)$/
 }
 function cargo_terminal_option(word, before_verb) {
     return word ~ /^(--help|-h|--version|-V|--list)$/ ||
@@ -19247,62 +19209,33 @@ function cargo_terminal_option(word, before_verb) {
 }
 '
 
-cargo_clean_scope_match() {
-    printf '%s' "$1" | awk "$_QSPLIT_AWK""$_MASKWS_AWK""$_CDWORD_AWK""$_CARGO_GLOBAL_OPTIONS_AWK"'
-    {
-        $0 = mask_ws(qsplit($0))
-        n = split($0, segs, "\n")
-        for (i = 1; i <= n; i++) {
-            seg = segs[i]
-            sub(/^[ \t]+/, "", seg)
-            m = split(seg, toks, /[ \t]+/)
-            if (m == 0) continue
-            for (k = 1; k <= m; k++) toks[k] = unmask_ws(toks[k])
-            j = 1
-            envval = ""
-            # Strip leading bare `VAR=value` assignment(s), capturing
-            # CARGO_TARGET_DIR if one is present among them (ordinary shell
-            # same-command env override, no `env` wrapper required).
-            while (j <= m && toks[j] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
-                if (toks[j] ~ /^CARGO_TARGET_DIR=/) {
-                    envval = substr(toks[j], index(toks[j], "=") + 1)
-                    gsub(/[\047\042]/, "", envval)
-                }
-                j++
-            }
-            if (j <= m && toks[j] == "sudo") j++
-            if (j > m || toks[j] != "cargo") continue
-            j++
-            while (j <= m) {
-                word = cmdword_static(toks[j])
-                if (word !~ /^[-+]/ || word == "--" || cargo_terminal_option(word, 1)) break
-                if (cargo_global_operand(word)) j++
-                j++
-            }
-            if (j > m || toks[j] != "clean") continue
-            j++
-            scoped = 0
-            for (k = j; k <= m; k++) {
-                if (toks[k] == "-p" || toks[k] == "--package" || toks[k] ~ /^--package=/) { scoped = 1; break }
-            }
-            if (scoped) continue
-            print "1"
-            print envval
-            exit
-        }
-        print "0"
-    }'
+# An absent file (1), a valid TOML document with no target-dir (0, empty),
+# and a failed read/parse (3) are distinct results. In particular, a failure
+# in a closer config must not fall through to a lower-priority file.
+_CARGO_TOML_FAILED=3
+_cargo_toml_parse() {
+    local bin="${LOOM_DAEMON_SELF_BIN:-loom-daemon}" rc=0
+    "$bin" guards cargo-target-dir 2>/dev/null || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        2|126|127) ;;  # older daemon or a shell-only checkout
+        *) return "$_CARGO_TOML_FAILED" ;;
+    esac
+    # Shell-only checkouts and rolling upgrades can use Python's stdlib
+    # parser with the same exit and output contract.
+    python3 -I -c '
+import sys
+import tomllib
+
+build = tomllib.load(sys.stdin.buffer).get("build")
+if isinstance(build, dict) and "target-dir" in build:
+    path = build["target-dir"]
+    if not isinstance(path, str) or any(c in path for c in "\0\r\n\x1f"):
+        sys.exit(1)
+    print(path or ".")
+' 2>/dev/null || return "$_CARGO_TOML_FAILED"
 }
 
-# Minimal TOML reader for Cargo's build.target-dir setting (#6684). Read the
-# key in the [build] table or as a top-level dotted key. A filename of "-"
-# reads a literal --config KEY=VALUE argument from stdin.
-#
-# Exit status (#16393): 0 = parsed (the value is printed, or nothing when the
-# file sets none); 1 = no such file; $_CARGO_TOML_AWK_FAILED = the awk pass
-# failed. Both target resolvers propagate that status through their command
-# substitutions so the main shell can record the failure via _mask_failed.
-_CARGO_TOML_AWK_FAILED=3
 _cargo_config_is_replacement() {
     [[ -n "$2" ]] && [[ "$(tmpfs_physical_path "$1")" == "$2" ]]
 }
@@ -19314,15 +19247,17 @@ _cargo_toml_target_dir_value() {
         return 0
     fi
     [[ "$f" == - || -f "$f" ]] || return 1
-    awk "$_CARGO_TOML_TARGET_AWK"'
-        { value = cargo_toml_target($0, 0); if (value != "") { print value; exit } }
-    ' "$f" 2>/dev/null || return "$_CARGO_TOML_AWK_FAILED"
+    if [[ "$f" == - ]]; then
+        _cargo_toml_parse
+    else
+        _cargo_toml_parse < "$f" 2>/dev/null || return "$_CARGO_TOML_FAILED"
+    fi
 }
 
 # Cargo selects one file per directory: legacy config wins if both exist,
 # even when it has no target-dir. Relative paths are based one level above
 # the config directory (the parent of .cargo or of a custom CARGO_HOME).
-# Print "<path><TAB><config file>" so the tmpfs guard can name the file.
+# Print "<path><unit separator><config file>" so the tmpfs guard can name the file.
 _cargo_config_dir_target_dir() {
     local config_dir="$1" relative_base="$2" f val
     shift 2
@@ -19333,11 +19268,11 @@ _cargo_config_dir_target_dir() {
     val=$(_cargo_toml_target_dir_value "$f" "$@") || return "$?"
     [[ -n "$val" ]] || return 1
     [[ "$val" == /* ]] || val="${relative_base%/}/$val"
-    printf '%s\t%s' "$val" "$f"
+    printf '%s\037%s' "$val" "$f"
 }
 
 # Search ancestor .cargo directories, nearest first. Return 1 when none sets
-# build.target-dir, or $_CARGO_TOML_AWK_FAILED when a file could not be read.
+# build.target-dir, or $_CARGO_TOML_FAILED when a file could not be read.
 _cargo_config_walk_up_target_dir() {
     local dir="$1" rc
     shift
@@ -19352,8 +19287,7 @@ _cargo_config_walk_up_target_dir() {
 }
 
 # Lowest-precedence fallback: the user-global config in $CARGO_HOME.
-# Same "<path><TAB><config file>" output and status contract as
-# _cargo_config_walk_up_target_dir.
+# Same output and status contract as _cargo_config_walk_up_target_dir.
 _cargo_home_config_target_dir() {
     local base_cwd="$1" home="${2-${CARGO_HOME:-}}" relative_base
     home="${home:-$HOME/.cargo}"
@@ -19362,112 +19296,17 @@ _cargo_home_config_target_dir() {
     _cargo_config_dir_target_dir "$home" "$relative_base" "${@:3}"
 }
 
-# Resolves the effective cargo target-dir for a candidate bare `cargo clean`
-# and reports WHERE it came from, printed as two lines: SOURCE (env|config|
-# default) then the resolved absolute path. Only a "config" source is ever
-# compared against the repo root by the caller — see the block header above
-# for why an explicit CARGO_TARGET_DIR (env) is never treated as the hazard.
-# Returns $_CARGO_TOML_AWK_FAILED, printing nothing, when a config file's
-# target-dir could not be read (#16393): a value nobody could parse is neither
-# proven shared nor proven repo-local.
-cargo_clean_effective_target_dir() {
-    local repo_root="$1" cwd="$2" same_cmd_env="$3"
-    local base_cwd="${cwd:-$repo_root}"
-    local resolved="" source="" rc
-    if [[ -n "$same_cmd_env" ]]; then
-        resolved="$same_cmd_env"
-        source="env"
-    elif [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
-        resolved="$CARGO_TARGET_DIR"
-        source="env"
-    else
-        source="config"
-        if command -v cargo >/dev/null 2>&1; then
-            local cg
-            cg=$(cd "$base_cwd" 2>/dev/null && cargo config get build.target-dir 2>/dev/null) || cg=""
-            if [[ -n "$cg" ]]; then
-                resolved=$(printf '%s' "$cg" | sed -e 's/^build\.target-dir[[:space:]]*=[[:space:]]*//' -e 's/^"//' -e 's/"$//')
-            fi
-        fi
-        if [[ -z "$resolved" ]]; then
-            rc=0
-            resolved=$(_cargo_config_walk_up_target_dir "$base_cwd") || rc=$?
-            [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
-            # "<path><TAB><config file>": only the path is classified here.
-            resolved="${resolved%%$'\t'*}"
-        fi
-        if [[ -z "$resolved" ]]; then
-            rc=0
-            resolved=$(_cargo_home_config_target_dir "$base_cwd") || rc=$?
-            [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
-            resolved="${resolved%%$'\t'*}"
-        fi
-        if [[ -z "$resolved" ]]; then
-            # No config anywhere sets target-dir — cargo's own default.
-            resolved="${repo_root}/target"
-            source="default"
-        fi
+# A non-package clean can clear other projects' artifacts when Cargo uses
+# a shared target outside the repo (#6684, #7795). Preserve the established
+# CARGO_TARGET_DIR opt-in for intentionally scoped clean commands.
+cargo_clean_check_shared_target() {
+    local path="$1" physical_path physical_repo
+    physical_path=$(tmpfs_physical_path "$path")
+    physical_repo=$(tmpfs_physical_path "$REPO_ROOT")
+    if [[ "$physical_path" != "$physical_repo" && "$physical_path" != "$physical_repo"/* ]]; then
+        deny "Blocked: $COMMAND (cargo's target-dir is shared at '$path' — OUTSIDE this repo — so this clears the build output of every project on this host, including whatever sweep is compiling right now. Nothing has been deleted: your target-dir is untouched, so just rerun with a scoped form. Package-scoped: 'cargo clean -p <pkg>'. Repo-scoped: prefix with CARGO_TARGET_DIR=<repo>/target. To opt out repo-wide set guards.cargoCleanScope:false in .loom/config.json, or export LOOM_GUARD_CARGO_CLEAN=0 in the agent's OWN environment before the session — an inline 'LOOM_GUARD_CARGO_CLEAN=0 cargo clean' prefix does not reach this hook, which runs as a separate process)" "cargo-clean-scope-outside-repo"  # scan-reads: COMMAND_ASK_SCAN
     fi
-    if [[ -n "$resolved" && "$resolved" != /* ]]; then
-        resolved="$base_cwd/$resolved"
-    fi
-    [[ "$resolved" = /* ]] && resolved=$(normalize_abs_path "$resolved")
-    printf '%s\n%s\n' "$source" "$resolved"
 }
-
-if [[ "$COMMAND_ASK_SCAN" == *cargo*clean* ]]; then
-    _CARGO_CLEAN_MATCH=$(cargo_clean_scope_match "$COMMAND_ASK_SCAN") || _mask_failed cargo_clean_scope_match "$?"
-    _CARGO_CLEAN_FLAG=$(printf '%s\n' "$_CARGO_CLEAN_MATCH" | sed -n '1p')
-    if [[ "$_CARGO_CLEAN_FLAG" == "1" ]] && [[ -n "$REPO_ROOT" ]] && cargo_clean_guard_enabled; then
-        _CARGO_CLEAN_ENV=$(printf '%s\n' "$_CARGO_CLEAN_MATCH" | sed -n '2p')
-        # #16393: the status of the target-dir read is this assignment's to
-        # see. The awk pass itself runs two command substitutions deeper, where
-        # a `_mask_failed` record would be lost, and a read that failed prints
-        # nothing -- so SOURCE below is empty, this site stays quiet, and the
-        # final ALLOW refuses masker-failed (#16331).
-        _CARGO_TD_INFO=$(cargo_clean_effective_target_dir "$REPO_ROOT" "$CWD" "$_CARGO_CLEAN_ENV") || _mask_failed _cargo_toml_target_dir_value "$?"
-        _CARGO_TD_SOURCE=$(printf '%s\n' "$_CARGO_TD_INFO" | sed -n '1p')
-        _CARGO_TD_PATH=$(printf '%s\n' "$_CARGO_TD_INFO" | sed -n '2p')
-        if [[ "$_CARGO_TD_SOURCE" == "config" ]] && [[ -n "$_CARGO_TD_PATH" ]] && \
-           [[ "$_CARGO_TD_PATH" != "$REPO_ROOT" && "$_CARGO_TD_PATH" != "$REPO_ROOT"/* ]]; then
-            # The comparison above is LEXICAL on both sides, and the two sides
-            # are not built the same way: $_CARGO_TD_PATH comes from the
-            # config walk-up (rooted at the guard's raw $CWD, symlinks intact,
-            # only normalize_abs_path'd), while $REPO_ROOT comes from `git
-            # rev-parse --show-toplevel`, which returns the symlink-RESOLVED
-            # spelling. For a repo reached through a symlinked ancestor the
-            # two never string-match even when the target-dir is genuinely
-            # repo-local — on macOS that is every $TMPDIR/mktemp -d repo,
-            # because /var is a symlink to /private/var (#6684). So before
-            # asking, re-run the containment test with BOTH sides resolved the
-            # same way; only a target-dir that is outside the repo under the
-            # physical spelling too is really shared with other projects.
-            _CARGO_TD_PATH_PHYS=$(physical_abs_path "$_CARGO_TD_PATH")
-            _CARGO_REPO_ROOT_PHYS=$(physical_abs_path "$REPO_ROOT")
-            if [[ "$_CARGO_TD_PATH_PHYS" != "$_CARGO_REPO_ROOT_PHYS" && \
-                  "$_CARGO_TD_PATH_PHYS" != "$_CARGO_REPO_ROOT_PHYS"/* ]]; then
-                # Report the path as CONFIGURED (logical spelling), not the
-                # physically-resolved one — that is the string the operator
-                # will recognize from their own .cargo/config.toml.
-                #
-                # DENY, not ask (#7795 tier-sizing pass). This site already
-                # steers toward two named, guard-free alternatives, and
-                # refusing is LOSSLESS — nothing has been deleted, so the
-                # caller simply reruns with the scoped form. An ask here was
-                # the worst of both worlds: headless it blocks anyway (an
-                # unanswered ask denies, see defaults/docs/guard-hooks.md) but
-                # with no actionable verdict, and interactively it invites a
-                # reflex "yes" to a host-wide delete. A deny that names the
-                # replacement is strictly more useful in both modes. The
-                # category toggle (guards.cargoCleanScope:false /
-                # LOOM_GUARD_CARGO_CLEAN=0) remains the escape hatch for a
-                # repo whose shared target-dir clean is intentional, and is
-                # named in the message.
-                deny "Blocked: $COMMAND (cargo's target-dir is shared at '$_CARGO_TD_PATH' — OUTSIDE this repo — so this clears the build output of every project on this host, including whatever sweep is compiling right now. Nothing has been deleted: your target-dir is untouched, so just rerun with a scoped form. Package-scoped: 'cargo clean -p <pkg>'. Repo-scoped: prefix with CARGO_TARGET_DIR=<repo>/target. To opt out repo-wide set guards.cargoCleanScope:false in .loom/config.json, or export LOOM_GUARD_CARGO_CLEAN=0 in the agent's OWN environment before the session — an inline 'LOOM_GUARD_CARGO_CLEAN=0 cargo clean' prefix does not reach this hook, which runs as a separate process)" "cargo-clean-scope-outside-repo"  # scan-reads: COMMAND_ASK_SCAN
-            fi
-        fi
-    fi
-fi
 
 # =============================================================================
 # TMPFS BUILD/SCRATCH DIR — deny an assignment that parks build output in RAM
@@ -19611,12 +19450,13 @@ _mount_entry_for_path() {
 # command order. Shell words are decoded here. The consumer resolves literal
 # directory changes and Cargo config paths against the actual filesystem.
 # The unit-separator records carry a kind followed by its operands:
-# cd (mode, directory), assignment (name, value), cargo (target source,
+# cd (mode, directory), assignment (name, value), cargo/cargo-clean (target source,
 # value, origin, Cargo home, preceding replacement file and target, then
 # any --config arguments), or subshell enter/leave (no operands).
 # =============================================================================
 tmpfs_command_targets() {
-    printf '%s' "$1" | _run_awk_prog -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDWORD_AWK""$_MASKWS_AWK""$_CARGO_GLOBAL_OPTIONS_AWK""$_CARGO_TOML_TARGET_AWK""$_CARGO_CONFIG_PRINTF_AWK"'
+    printf '%s' "$1" | _run_awk_prog -v check_builds="$2" -v check_cleans="$3" \
+        -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDWORD_AWK""$_MASKWS_AWK""$_CARGO_OPTIONS_AWK""$_CARGO_TOML_TARGET_AWK""$_CARGO_CONFIG_PRINTF_AWK"'
     function record_value(value) {
         return !index(value, SEP) && !index(value, "\n")
     }
@@ -19681,14 +19521,15 @@ tmpfs_command_targets() {
         replacement_file = file
         replacement_target = target
     }
-    # Cargo aliases and external subcommands can build. Skip the built-ins
-    # that only inspect, clean, or manage Cargo data outside its build target.
-    function cargo_target(toks, count, arg,   k, word, configs, verb, target_flag, path, name, origin, home, uncertain) {
+    # Cargo aliases and external subcommands can build. Emit potentially
+    # destructive cleans separately from build-target writers.
+    function cargo_target(command, toks, count, arg,   k, word, configs, verb, kind, target_flag, path, name, origin, home, uncertain) {
         for (k = arg + 1; k <= count; k++) {
             word = cmdword_static(toks[k])
             if (CMDW_UNKNOWN || word ~ /^-C/) uncertain = 1
             if (word == "--") break
             if (cargo_terminal_option(word, verb == "")) return
+            if (verb == "clean" && (word == "--dry-run" || word ~ /^--package(=|$)|^-p/)) return
             if (word == "--target-dir" && k < count) {
                 target_flag = 1
                 path = path_value(toks[++k])
@@ -19702,16 +19543,22 @@ tmpfs_command_targets() {
                 else word = substr(word, length("--config=") + 1)
                 if (CMDW_UNKNOWN) uncertain = 1
                 if (!CMDW_UNKNOWN && word != "" && record_value(word)) configs = configs SEP word
-            } else if (cargo_global_operand(word)) {
+            } else if (cargo_option_operand(word)) {
                 k++
             } else if (verb == "" && word !~ /^[-+]/ && word != "") {
                 verb = word
             }
         }
-        if (verb == "" || verb ~ /^(add|clean|config|fetch|fmt|generate-lockfile|help|info|init|locate-project|login|logout|metadata|new|owner|remove|report|search|tree|uninstall|update|vendor|verify-project|version|yank)$/)
-            return
+        if (verb == "clean") {
+            if (!check_cleans || command != "cargo") return
+            kind = "cargo-clean"
+        } else {
+            if (!check_builds || verb == "" || verb ~ /^(add|config|fetch|fmt|generate-lockfile|help|info|init|locate-project|login|logout|metadata|new|owner|remove|report|search|tree|uninstall|update|vendor|verify-project|version|yank)$/)
+                return
+            kind = "cargo"
+        }
         if (target_flag) {
-            print "cargo" SEP "--target-dir" SEP path
+            print kind SEP "--target-dir" SEP path
             return
         }
         # CARGO_TARGET_DIR is separate from Cargo config and beats --config.
@@ -19728,7 +19575,7 @@ tmpfs_command_targets() {
         if (!record_value(home)) home = unknown_cwd()
         if (uncertain) replacement_file = replacement_target = ""
         if (record_value(path))
-            print "cargo" SEP name SEP path SEP origin SEP home SEP replacement_file SEP replacement_target configs
+            print kind SEP name SEP path SEP origin SEP home SEP replacement_file SEP replacement_target configs
     }
     function physical_setting(toks, first, last,   k, opt, setting) {
         for (k = first; k <= last; k++) {
@@ -19807,7 +19654,7 @@ tmpfs_command_targets() {
             }
 
         if (command == "cargo" || command == "cross") {
-            cargo_target(toks, m, j)
+            cargo_target(command, toks, m, j)
             return
         }
         for (name in target_env)
@@ -19874,10 +19721,10 @@ tmpfs_command_targets() {
 # Resolve Cargo's effective target without launching Cargo. The command scan
 # handles --target-dir and the two environment variables. Between the two
 # environment variables, --config is a separate, higher-priority config layer.
-# Reuse the cargo-clean policy's file lookup for the remaining config layers.
+# The remaining config layers are shared by both guard policies.
 # =============================================================================
 
-tmpfs_cargo_target_dir() {
+cargo_effective_target_dir() {
     local base="$1" name="$2" value="$3" origin="$4" home="$5" replacement="$6" replacement_value="$7" hit="" rc=0
     shift 7
     if [[ -n "$replacement" && "$replacement" != /* ]]; then
@@ -19898,7 +19745,6 @@ tmpfs_cargo_target_dir() {
             rc=0
             case "$arg" in
                 *=*)
-                    [[ "$arg" == *target-dir* ]] || continue
                     hit=$(_cargo_toml_target_dir_value - <<< "$arg") || rc=$?
                     config_origin=""
                     ;;
@@ -19916,7 +19762,7 @@ tmpfs_cargo_target_dir() {
                     config_origin="set by --config $path"
                     ;;
             esac
-            [[ "$rc" -ne "$_CARGO_TOML_AWK_FAILED" ]] || return "$rc"
+            [[ "$rc" -ne "$_CARGO_TOML_FAILED" ]] || return "$rc"
             if [[ -n "$hit" ]]; then
                 printf '%s\037%s\037%s\n' "build.target-dir" "$hit" "$config_origin"
                 return 0
@@ -19931,14 +19777,14 @@ tmpfs_cargo_target_dir() {
     [[ -n "$base" ]] || return 1
     rc=0
     hit=$(_cargo_config_walk_up_target_dir "$base" "$replacement" "$replacement_value") || rc=$?
-    [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
+    [[ "$rc" -eq "$_CARGO_TOML_FAILED" ]] && return "$rc"
     if [[ -z "$hit" && "$home" != "$_LOOM_UNKNOWN_CWD" ]]; then
         hit=$(_cargo_home_config_target_dir "$base" "$home" "$replacement" "$replacement_value") || rc=$?
-        [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
+        [[ "$rc" -eq "$_CARGO_TOML_FAILED" ]] && return "$rc"
     fi
     [[ -n "$hit" ]] || return 1
-    printf '%s\037%s\037%s\n' "build.target-dir" "${hit%%$'\t'*}" \
-        "already set in ${hit#*$'\t'}, not by this command"
+    printf '%s\037%s\037%s\n' "build.target-dir" "${hit%%$'\037'*}" \
+        "already set in ${hit#*$'\037'}, not by this command"
 }
 
 # Replay only decoded literal cd operands. Keep the logical path between
@@ -19967,12 +19813,20 @@ if [[ "$COMMAND_NO_COMMENT" == *"CARGO_TARGET_DIR="* || "$COMMAND_NO_COMMENT" ==
       "$COMMAND_NO_COMMENT" == *"TMPDIR="* ||
       "$COMMAND_NO_COMMENT" == *"target-dir"* || "$COMMAND_NO_COMMENT" == *cargo* ||
       "$COMMAND_NO_COMMENT" == *cross* ]]; then
+    _TMPFS_ACTIVE=0
+    _CARGO_CLEAN_ACTIVE=0
     _TMPFS_MOUNTS="$(tmpfs_mount_table_path)"
-    # An unreadable mount table supplies no verdict.
+    # Clean scope is independent of the tmpfs toggle and mount-table access.
     if [[ -r "$_TMPFS_MOUNTS" ]] && tmpfs_scratch_guard_enabled; then
+        _TMPFS_ACTIVE=1
+    fi
+    if [[ -n "$REPO_ROOT" && "$COMMAND_ASK_SCAN" == *cargo*clean* ]] && cargo_clean_guard_enabled; then
+        _CARGO_CLEAN_ACTIVE=1
+    fi
+    if [[ "$_TMPFS_ACTIVE" == 1 || "$_CARGO_CLEAN_ACTIVE" == 1 ]]; then
         _TMPFS_BASE="${CWD:-${REPO_ROOT:-$PWD}}"
         _TMPFS_SCAN_RC=0
-        _TMPFS_ASSIGNMENTS="$(tmpfs_command_targets "$COMMAND_ASK_SCAN")" || _TMPFS_SCAN_RC=$?
+        _TMPFS_ASSIGNMENTS="$(tmpfs_command_targets "$COMMAND_ASK_SCAN" "$_TMPFS_ACTIVE" "$_CARGO_CLEAN_ACTIVE")" || _TMPFS_SCAN_RC=$?
         if [[ "$_TMPFS_SCAN_RC" != 0 ]]; then
             _mask_failed tmpfs_command_targets "$_TMPFS_SCAN_RC" _TMPFS_ASSIGNMENTS
         fi
@@ -19980,7 +19834,7 @@ if [[ "$COMMAND_NO_COMMENT" == *"CARGO_TARGET_DIR="* || "$COMMAND_NO_COMMENT" ==
         # Scan unredacted literal data, paired with the exact write target.
         # COMMAND_ASK_SCAN masks echo/printf payloads. The write scan still
         # handles quoting and destinations, and reports incomplete scans.
-        if [[ "$COMMAND_NO_COMMENT" == *"target-dir"* && \
+        if [[ "$_TMPFS_ACTIVE" == 1 && "$COMMAND_NO_COMMENT" == *"target-dir"* && \
               ( "$COMMAND_NO_COMMENT" == *".cargo/config"* || \
                 "$COMMAND_NO_COMMENT" == *"config.toml"* || \
                 "$COMMAND_NO_COMMENT" == *'{'*'}'* ) ]]; then
@@ -20041,12 +19895,15 @@ if [[ "$COMMAND_NO_COMMENT" == *"CARGO_TARGET_DIR="* || "$COMMAND_NO_COMMENT" ==
                 if [[ "$_tmpfs_cwd" == /* ]]; then
                     _tmpfs_cwd="$(tmpfs_physical_path "$_tmpfs_cwd")"
                 fi
-                if [[ "$_tmpfs_kind" == cargo ]]; then
+                if [[ "$_tmpfs_kind" == cargo-clean && "$_tmpfs_name" == CARGO_TARGET_DIR && -n "$_tmpfs_value" ]]; then
+                    continue
+                fi
+                if [[ "$_tmpfs_kind" == cargo || "$_tmpfs_kind" == cargo-clean ]]; then
                     _tmpfs_cargo_rc=0
-                    _tmpfs_resolved="$(tmpfs_cargo_target_dir "$_tmpfs_cwd" "$_tmpfs_name" "$_tmpfs_value" \
+                    _tmpfs_resolved="$(cargo_effective_target_dir "$_tmpfs_cwd" "$_tmpfs_name" "$_tmpfs_value" \
                         "${_tmpfs_fields[3]:-}" "${_tmpfs_fields[4]:-}" "${_tmpfs_fields[5]:-}" \
                         "${_tmpfs_fields[6]:-}" "${_tmpfs_fields[@]:7}")" || _tmpfs_cargo_rc=$?
-                    if [[ "$_tmpfs_cargo_rc" -eq "$_CARGO_TOML_AWK_FAILED" ]]; then
+                    if [[ "$_tmpfs_cargo_rc" -eq "$_CARGO_TOML_FAILED" ]]; then
                         _mask_failed _cargo_toml_target_dir_value "$_tmpfs_cargo_rc"
                     fi
                     IFS=$'\037' read -r _tmpfs_name _tmpfs_value _tmpfs_origin <<< "$_tmpfs_resolved"
@@ -20057,6 +19914,11 @@ if [[ "$COMMAND_NO_COMMENT" == *"CARGO_TARGET_DIR="* || "$COMMAND_NO_COMMENT" ==
                     [[ "$_tmpfs_cwd" == /* ]] || continue
                     _tmpfs_abs="$_tmpfs_cwd/$_tmpfs_abs"
                 fi
+                if [[ "$_tmpfs_kind" == cargo-clean ]]; then
+                    cargo_clean_check_shared_target "$_tmpfs_abs"
+                    continue
+                fi
+                [[ "$_TMPFS_ACTIVE" == 1 ]] || continue
                 _tmpfs_abs="$(tmpfs_physical_path "$_tmpfs_abs")"
                 _tmpfs_entry="$(_mount_entry_for_path "$_tmpfs_abs" "$_TMPFS_MOUNTS")" || _tmpfs_entry=""
                 [[ -n "$_tmpfs_entry" ]] || continue
