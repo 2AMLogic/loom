@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-16T20:46:17Z (snapshot; compare against live labels)_
+_Generated: 2026-12-17T06:45:45Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -16,6 +16,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17413**: feat: admit 2am replay Codex boundary and sealed hook verification (#17399) *(held: champion merge-risk hold)*
 - **#17422**: build(deps): bump the github-actions group across 1 directory with 3 updates *(held: champion critical-file hold)*
 - **#17446**: feat(seat-reclaim): reclaim idle build trees, pytest scratch and the uv cache in seat volumes *(held: champion merge-risk hold)*
+- **#17463**: Recover a borrowing seat clone whose mirror bind is absent *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -96,6 +97,8 @@ Issues currently being built (`loom:building`).
 - **#17429**: forge grant-widening cannot evaluate large text diffs when GitHub omits the patch
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
 - **#17459**: crew-2 Codex seats refuse private-workspace preparation for 23 repos: borrowing clones with no mirror bind are refused permanently (follow-up to #17218)
+- **#17467**: Champion resync waiver: Repo Skills variant has no path mapping for skills/repo/references/ or the generated .agents tree, so byte-identical files report 'no upstream counterpart'
+- **#17469**: Vendored guard-destructive-generic.sh lacks the tmpfs-scratch-dir category the canonical guard has, so Repo Skills' deferral heal silently drops it
 
 ## PRs Awaiting Review
 
@@ -105,6 +108,7 @@ PRs waiting on Judge (`loom:review-requested`).
 - **#16695**: fix: back off transient Z.ai refusals per pool key *(held)*
 - **#17075**: fix(guard): judge each mv source as a write target in confinement *(held)*
 - **#17148**: fix(guard): judge write operands behind an escaped separator *(held)*
+- **#17468**: fix(resync-waiver): verify Repo Skills references against their shared source
 
 ## Approved (Awaiting Merge)
 
@@ -114,6 +118,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#17413**: feat: admit 2am replay Codex boundary and sealed hook verification (#17399) *(held: champion merge-risk hold)*
 - **#17422**: build(deps): bump the github-actions group across 1 directory with 3 updates *(held: champion critical-file hold)*
 - **#17446**: feat(seat-reclaim): reclaim idle build trees, pytest scratch and the uv cache in seat volumes — closes #17445 *(held: champion merge-risk hold)*
+- **#17463**: Recover a borrowing seat clone whose mirror bind is absent — closes #17459 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -246,6 +251,9 @@ Issues carrying `loom:curated`.
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work} *(curated)*
 - **#17457**: Verify epic #12304 with fleet discovery rollout measurements *(curated)* *(held)*
 - **#17459**: crew-2 Codex seats refuse private-workspace preparation for 23 repos: borrowing clones with no mirror bind are refused permanently (follow-up to #17218) *(curated)*
+- **#17467**: Champion resync waiver: Repo Skills variant has no path mapping for skills/repo/references/ or the generated .agents tree, so byte-identical files report 'no upstream counterpart' *(curated)*
+- **#17469**: Vendored guard-destructive-generic.sh lacks the tmpfs-scratch-dir category the canonical guard has, so Repo Skills' deferral heal silently drops it *(curated)*
+- **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -266,15 +274,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 4 |
+| Operator merge-risk holds | 5 |
 | Very important | 4 |
 | Important | 23 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 9 |
-| Held, no other bucket | 32 |
-| PRs awaiting review | 4 |
-| Approved PRs awaiting merge | 4 |
-| Curated | 127 |
+| In Progress (`loom:building`) | 11 |
+| Held, no other bucket | 33 |
+| PRs awaiting review | 5 |
+| Approved PRs awaiting merge | 5 |
+| Curated | 130 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 8 |
 <!-- guide:plan-body:end -->
