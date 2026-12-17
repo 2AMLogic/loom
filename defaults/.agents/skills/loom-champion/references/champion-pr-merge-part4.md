@@ -10,7 +10,7 @@
 
 ```bash
 # resync_waiver_eval: sets RESYNC_WAIVER_RESULT (ELIGIBLE|NOT ELIGIBLE), RESYNC_WAIVER_TAG,
-# RESYNC_WAIVER_RECORD (one "path: sha" line per kept-set file) and RESYNC_WAIVER_REASON.
+# RESYNC_WAIVER_HEAD, RESYNC_WAIVER_BASE, RESYNC_WAIVER_RECORD and RESYNC_WAIVER_REASON.
 # Reads PR_NUMBER. The rules are NOT here: they live once, in loom-daemon
 # (`fleet_sync/workspace_resync/waiver.rs`), which also runs them when the daemon lands its own
 # resync PR (#13487). Exit 0 plus RESYNC_WAIVER=ELIGIBLE is the only eligible answer; a missing or
@@ -18,10 +18,11 @@
 # #15867: on a refusal the proof prints WHY on stderr (`not a resync PR`, a file outside the
 # install set, an unreadable tag); the first line of it is kept in RESYNC_WAIVER_REASON for the
 # hold bullet. Before, stderr went to /dev/null and every held PR read "exit 1", so an operator
-# could not tell an ineligible title from an off-surface file. The proof's output is unchanged.
+# could not tell an ineligible title from an off-surface file.
 resync_waiver_eval() {
   local out rc=0 line errf why
   RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_TAG=""; RESYNC_WAIVER_RECORD=""; RESYNC_WAIVER_REASON=""
+  RESYNC_WAIVER_HEAD=""; RESYNC_WAIVER_BASE=""
   errf=$(mktemp)
   out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>"$errf") || rc=$?
   why=$(grep -m1 . "$errf" 2>/dev/null | head -c 300); rm -f "$errf"
@@ -33,6 +34,12 @@ resync_waiver_eval() {
   if [ -z "$RESYNC_WAIVER_TAG" ] || [ -z "$RESYNC_WAIVER_RECORD" ]; then
     RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_TAG=""; RESYNC_WAIVER_RECORD=""
     RESYNC_WAIVER_REASON="ELIGIBLE answer without a tag or record"; return 0
+  fi
+  RESYNC_WAIVER_HEAD=$(sed -n 's/^RESYNC_WAIVER_HEAD=//p' <<<"$out")
+  RESYNC_WAIVER_BASE=$(sed -n 's/^RESYNC_WAIVER_BASE=//p' <<<"$out")
+  local oid='^([0-9a-f]{40}|[0-9a-f]{64})$'
+  if ! [[ "$RESYNC_WAIVER_HEAD" =~ $oid && "$RESYNC_WAIVER_BASE" =~ $oid ]]; then
+    RESYNC_WAIVER_REASON="ELIGIBLE answer without verified head and base SHAs"; return 0
   fi
   RESYNC_WAIVER_RESULT="ELIGIBLE"
 }

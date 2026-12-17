@@ -514,7 +514,7 @@ pub fn waive(root: &Path, nwo: &str, number: u32) -> Waived {
 
 /// `loom-daemon forge resync-waiver <PR> [--repo OWNER/REPO]`: the proof for
 /// Champion's `resync_waiver_eval` (#13487). Exit 0 prints
-/// `RESYNC_WAIVER=ELIGIBLE`, `RESYNC_WAIVER_TAG=<tag>` and one
+/// `RESYNC_WAIVER=ELIGIBLE`, the tag, the proven head and base SHAs, and one
 /// `RESYNC_WAIVER_RECORD=<path>: <sha>` line per kept-set file; any other
 /// outcome exits 1 with `RESYNC_WAIVER=NOT_ELIGIBLE` and the reason on
 /// stderr. Callers treat any non-zero exit as `NOT ELIGIBLE`. With `strict`
@@ -558,6 +558,8 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
     match verdict {
         waiver::Verdict::Eligible {
             tag,
+            head,
+            base,
             record,
             gate_paths_included,
             retired_removed,
@@ -565,6 +567,8 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
         } => {
             println!("RESYNC_WAIVER=ELIGIBLE");
             println!("RESYNC_WAIVER_TAG={tag}");
+            println!("RESYNC_WAIVER_HEAD={head}");
+            println!("RESYNC_WAIVER_BASE={base}");
             println!("RESYNC_WAIVER_GATE_PATHS_INCLUDED={gate_paths_included}");
             for (path, sha) in record {
                 println!("RESYNC_WAIVER_RECORD={path}: {sha}");
@@ -629,5 +633,14 @@ mod tests {
             assert!(tree_mode("old", "tag", |_| Ok(listing.clone())).is_err(), "{listing}");
         }
         assert!(tree_mode("old", "tag", |_| Err("HTTP 404".into())).is_err());
+    }
+
+    #[test]
+    fn a_pin_list_below_a_directory_symlink_is_not_absent() {
+        let root = json!({"truncated": false, "tree": [
+            {"path": ".repo", "mode": "120000", "type": "blob", "sha": "link"}
+        ]});
+        let result = tree_mode(".repo/resync-ignore", "base", |_| Ok(root.clone()));
+        assert_eq!(result, Err("cannot traverse tree entry .repo".into()));
     }
 }

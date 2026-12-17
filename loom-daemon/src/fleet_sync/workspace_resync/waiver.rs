@@ -268,7 +268,7 @@ fn strict_upstream_path(installed: &str) -> Option<String> {
     })
 }
 
-/// The `rjwalters/repo` source path of an installed Repo Skills path, per that
+/// The `2AMLogic/repo` source path of an installed Repo Skills path, per that
 /// installer's own copy lines (#13435). `None` when the path has none.
 #[must_use]
 pub fn repo_skills_upstream_path(installed: &str) -> Option<String> {
@@ -313,10 +313,13 @@ fn repo_skills_ownership(src: &dyn Source, base: &str, files: &[File]) -> Result
         if paths().any(|p| p == list) {
             return Err(format!("{list} is a consumer-owned pin list"));
         }
-        let text = src
-            .repo_text(list, base)
-            .map_err(|e| format!("{list} unreadable at base: {e}"))?;
-        for entry in crate::resync_pin::pin_entries(text.as_deref().unwrap_or_default()) {
+        let Some(text) = src
+            .regular_repo_text(list, base)
+            .map_err(|e| format!("{list} unreadable at base: {e}"))?
+        else {
+            continue;
+        };
+        for entry in crate::resync_pin::pin_entries(&text) {
             let pin = entry.strip_prefix("./").unwrap_or(entry);
             if let Some(path) =
                 paths().find(|p| *p == pin || (pin.ends_with('/') && p.starts_with(pin)))
@@ -327,12 +330,9 @@ fn repo_skills_ownership(src: &dyn Source, base: &str, files: &[File]) -> Result
     }
 
     if paths().any(|p| p.starts_with(".agents/skills/repo/")) {
-        let unreadable = |e| format!("{REPO_CODEX_SKILL} unreadable at base: {e}");
-        let mode = src.repo_mode(REPO_CODEX_SKILL, base).map_err(unreadable)?;
-        if !mode.as_deref().is_some_and(|m| REGULAR.contains(&m)) {
-            return Err(format!("{REPO_CODEX_SKILL} must be a regular file at base"));
-        }
-        let skill = src.repo_text(REPO_CODEX_SKILL, base).map_err(unreadable)?;
+        let skill = src
+            .regular_repo_text(REPO_CODEX_SKILL, base)
+            .map_err(|e| format!("{REPO_CODEX_SKILL} unreadable at base: {e}"))?;
         if !skill.is_some_and(|text| text.contains(REPO_CODEX_MARKER)) {
             return Err(format!(
                 "{REPO_CODEX_SKILL} lacks the Repo Skills ownership marker at base"
@@ -354,7 +354,7 @@ fn repo_skills_generated(installed: &str) -> bool {
 }
 
 /// Which resync the PR claims to be: Loom's own, or the Repo Skills bump
-/// (#13435), which runs the same rule against the `rjwalters/repo` tag.
+/// (#13435), which runs the same rule against the `2AMLogic/repo` tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Loom,
@@ -367,7 +367,7 @@ impl Kind {
     pub fn upstream(self) -> &'static str {
         match self {
             Self::Loom => "2AMLogic/loom",
-            Self::RepoSkills => "rjwalters/repo",
+            Self::RepoSkills => "2AMLogic/repo",
         }
     }
 
@@ -448,7 +448,7 @@ pub struct File {
 /// Every read the proof makes. `Err` is any failure to read: the proof treats
 /// it as `NotEligible`.
 pub trait Source {
-    /// The PR: title, head SHA, `changed_files`.
+    /// The PR title, head and base SHAs, and changed file count.
     fn pr(&self, number: u32) -> Result<Pr, String>;
     /// Every changed file, all pages.
     fn files(&self, number: u32) -> Result<Vec<File>, String>;
@@ -462,7 +462,7 @@ pub trait Source {
     /// (empty when the file does not exist). `Err` on any other failure.
     fn resync_ignore(&self, sha: &str) -> Result<Vec<String>, String> {
         let text = self
-            .repo_text(crate::resync_pin::IGNORE_FILE, sha)?
+            .regular_repo_text(crate::resync_pin::IGNORE_FILE, sha)?
             .unwrap_or_default();
         Ok(crate::resync_pin::pin_entries(&text)
             .map(str::to_owned)
@@ -493,6 +493,18 @@ pub trait Source {
     /// The text of `path` at `sha` in the PR's repo; `None` when it is not a
     /// file there. `Err` on any other failure.
     fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
+    /// Read policy only from a regular file. A complete Git tree walk can
+    /// prove absence; a Contents API 404 can also mean an untraversable path.
+    fn regular_repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        match self.repo_mode(path, sha)?.as_deref() {
+            None => Ok(None),
+            Some(mode) if REGULAR.contains(&mode) => self
+                .repo_text(path, sha)?
+                .ok_or_else(|| "file listed in the Git tree has no readable contents".into())
+                .map(Some),
+            Some(mode) => Err(format!("expected a regular file, found Git mode {mode}")),
+        }
+    }
     /// The blob SHA of `path` at `sha` in the PR's repo; `None` when it is
     /// not a file there. `Err` on any other failure.
     fn repo_blob(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
@@ -508,6 +520,8 @@ pub enum Verdict {
     Eligible {
         tag: String,
         head: String,
+        /// The base commit whose policy and installed files the proof used.
+        base: String,
         /// One `(path, blob sha)` per kept-set file.
         record: Vec<(String, String)>,
         /// Whether a merge-gate path is among the byte-checked files
@@ -1404,17 +1418,38 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             }
         }
     }
-    match src.pr(number) {
-        Ok(again) if again.head_sha == pr.head_sha => Verdict::Eligible {
-            tag,
-            head: pr.head_sha,
-            record,
-            gate_paths_included,
-            meta_admitted,
-            retired_removed,
-        },
-        _ => no("head moved while reading"),
+    if let Err(why) = verify_revisions(src, number, &pr.head_sha, &pr.base_sha) {
+        return no(why);
     }
+    Verdict::Eligible {
+        tag,
+        head: pr.head_sha,
+        base: pr.base_sha,
+        record,
+        gate_paths_included,
+        meta_admitted,
+        retired_removed,
+    }
+}
+
+/// Recheck both inputs before issuing the proof or acting on it after CI.
+fn verify_revisions(
+    src: &dyn Source,
+    number: u32,
+    head: &str,
+    base: &str,
+) -> Result<(), &'static str> {
+    let current = src.pr(number).map_err(|_| "PR revisions unreadable")?;
+    if current.head_sha != head {
+        return Err("head moved while reading");
+    }
+    if base.is_empty() || current.base_sha.is_empty() {
+        return Err("PR base unreadable");
+    }
+    if current.base_sha != base {
+        return Err("base moved while reading");
+    }
+    Ok(())
 }
 
 /// The blob SHA of an added or modified file at `head`. GitHub's
@@ -1838,17 +1873,21 @@ pub fn record_comment(
 /// holds with green checks on the same head, merge.
 /// The caller labels `loom:review-requested` on anything but [`Waived::Landed`].
 pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
-    let (tag, head, record, gate, meta_admitted, retired_removed) = match prove(src, number, true) {
-        Verdict::Eligible {
-            tag,
-            head,
-            record,
-            gate_paths_included,
-            meta_admitted,
-            retired_removed,
-        } => (tag, head, record, gate_paths_included, meta_admitted, retired_removed),
-        Verdict::NotEligible(why) => return Waived::Lane(format!("waiver proof failed: {why}")),
-    };
+    let (tag, head, base, record, gate, meta_admitted, retired_removed) =
+        match prove(src, number, true) {
+            Verdict::Eligible {
+                tag,
+                head,
+                base,
+                record,
+                gate_paths_included,
+                meta_admitted,
+                retired_removed,
+            } => (tag, head, base, record, gate_paths_included, meta_admitted, retired_removed),
+            Verdict::NotEligible(why) => {
+                return Waived::Lane(format!("waiver proof failed: {why}"))
+            }
+        };
     if let Checks::NotGreen(why) = landing.checks(number, &head) {
         return Waived::Lane(format!("checks not green on {head}: {why}"));
     }
@@ -1858,12 +1897,25 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
         Ok(l) => l.iter().any(|n| n == "loom:pr"),
         Err(e) => return Waived::Lane(format!("could not read labels: {e}")),
     };
+    let current = || {
+        verify_revisions(src, number, &head, &base)
+            .map_err(|why| format!("waiver requires re-evaluation: {why}"))
+    };
     if !had_pr {
+        if let Err(why) = current() {
+            return Waived::Lane(why);
+        }
         if let Err(e) = landing.relabel(number, &["loom:pr"], &[]) {
             return Waived::Lane(format!("could not label loom:pr: {e}"));
         }
     }
-    match landing.merge(number, &head) {
+    // Granting the label is a forge round trip. Check again at merge handoff
+    // and withdraw our own label if the proof expired during the write.
+    match current().and_then(|()| {
+        landing
+            .merge(number, &head)
+            .map_err(|e| format!("merge-pr.sh refused: {e}"))
+    }) {
         Ok(()) => {
             // Record only a merge that happened: a refusal retried every pass
             // must not accumulate "the daemon merges this" comments.
@@ -1890,7 +1942,7 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
                 // Put the PR back on the ordinary lane's label.
                 let _ = landing.relabel(number, &[], &["loom:pr"]);
             }
-            Waived::Lane(format!("merge-pr.sh refused: {e}"))
+            Waived::Lane(e)
         }
     }
 }

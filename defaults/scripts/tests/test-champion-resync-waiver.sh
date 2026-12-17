@@ -8,7 +8,7 @@
 # unit-tested there; #13487). champion-pr-merge.md is prose an LLM executes, so
 # this extracts the real resync_waiver_eval wrapper from it and runs it against
 # a stubbed `loom-daemon forge resync-waiver`: only an exit-0 ELIGIBLE answer
-# with a tag and a record passes, everything else fails closed. #15867: on a
+# with pinned revisions, a tag and a record passes, everything else fails closed. #15867: on a
 # hold, the proof's stderr reason (`not a resync PR`) reaches the hold text.
 #
 # Usage:
@@ -65,7 +65,10 @@ reason_of() { printf '%s' "${1##*|}"; }
 
 echo "--- an ELIGIBLE answer ---"
 new_fx
+PROOF_HEAD=1111111111111111111111111111111111111111
+PROOF_BASE=2222222222222222222222222222222222222222
 printf 'RESYNC_WAIVER=ELIGIBLE\nRESYNC_WAIVER_TAG=v0.19.1209\nRESYNC_WAIVER_RECORD=.loom/scripts/spawn-claude.sh: aaa111\nRESYNC_WAIVER_RECORD=.loom/scripts/guard-foo.sh: bbb222\n' >"$FX/stdout"
+printf 'RESYNC_WAIVER_HEAD=%s\nRESYNC_WAIVER_BASE=%s\n' "$PROOF_HEAD" "$PROOF_BASE" >>"$FX/stdout"
 out="$(run_eval)"
 assert_eq "ELIGIBLE" "$(result_of "$out")" "an exit-0 ELIGIBLE answer passes the kept-set hold"
 assert_contains "$out" "|v0.19.1209|" "the tag is carried through"
@@ -74,6 +77,8 @@ assert_contains "$out" ".loom/scripts/guard-foo.sh: bbb222" "the record lists ev
 assert_eq "" "$(reason_of "$out")" "an ELIGIBLE answer carries no reason"
 
 echo "--- everything else fails closed ---"
+sed -i.bak '/^RESYNC_WAIVER_BASE=/d' "$FX/stdout"
+assert_eq "NOT ELIGIBLE" "$(result_of "$(run_eval)")" "an older eligible answer without a base pin holds"
 new_fx; printf 'RESYNC_WAIVER=NOT_ELIGIBLE\n' >"$FX/stdout"; echo 1 >"$FX/rc"
 assert_eq "NOT ELIGIBLE" "$(result_of "$(run_eval)")" "a NOT_ELIGIBLE answer holds"
 new_fx; printf 'RESYNC_WAIVER=ELIGIBLE\nRESYNC_WAIVER_TAG=v1.2.3\nRESYNC_WAIVER_RECORD=a: b\n' >"$FX/stdout"; echo 1 >"$FX/rc"

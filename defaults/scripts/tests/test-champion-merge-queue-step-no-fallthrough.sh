@@ -52,6 +52,10 @@ cat > "$TMP/bin/gh" <<S
 #!/usr/bin/env bash
 C="$TMP/comments"
 case "\$*" in
+  *"--json headRefOid,baseRefOid"*)
+    base="\${FAKE_BASE:-base}"
+    [[ ! -s "$TMP/queue-call" ]] || base="\${FAKE_AFTER_QUEUE_BASE:-\$base}"
+    echo "\${FAKE_HEAD:-deadbeef} \$base" ;;
   *"--json headRefOid"*) echo "\${FAKE_HEAD:-deadbeef}" ;;
   *"--json comments"*) cat "\$C" 2>/dev/null ;;
   "pr comment"*) shift 2; while [ \$# -gt 0 ]; do [ "\$1" = --body ] && { printf '%s\n' "\$2" >> "\$C"; shift; }; shift; done ;;
@@ -60,7 +64,7 @@ exit 0
 S
 cat > "$TMP/.loom/scripts/merge-pr.sh" <<'S'
 #!/usr/bin/env bash
-echo DIRECT_MERGE_CALLED
+echo "DIRECT_MERGE_CALLED $*"
 exit 0
 S
 chmod +x "$TMP"/bin/* "$TMP/.loom/scripts/merge-pr.sh"
@@ -72,12 +76,13 @@ CLAP_MQ=$'error: unrecognized subcommand \'merge-queue\'\n\n  tip: a similar sub
 #   -> $out = the block's combined output. Comments persist across cases
 #   unless reset_comments is called.
 run_case() {
+  : > "$TMP/queue-call"
   printf '%s' "$1" > "$TMP/step.out"; printf '%s' "$2" > "$TMP/step.err"
   printf '%s' "${4-}" > "$TMP/mode.out"
   cat > "$TMP/bin/loom-daemon" <<S
 #!/usr/bin/env bash
 case "\$*" in
-  "forge merge-queue step "*) cat "$TMP/step.out"; cat "$TMP/step.err" >&2; exit $3 ;;
+  "forge merge-queue step "*) echo "\$*" > "$TMP/queue-call"; cat "$TMP/step.out"; cat "$TMP/step.err" >&2; exit $3 ;;
   "forge merge-queue mode") cat "$TMP/mode.out"; exit ${5:-0} ;;
   "champion-hold classify "*) echo "LOOM-CHAMPION-HOLD state=clear pr=42 detail=-"; exit 0 ;; # #11932
 esac
@@ -105,6 +110,23 @@ check "HANDED-OFF -> no direct merge, silent" \
 run_case $'LOOM-MERGE-QUEUE-MERGED pr=42 recorded=true after_revocation=false\n' '' 0
 check "MERGED (by the queue) -> merge-pr.sh not run, silent" \
   eval 'hasnt DIRECT_MERGE_CALLED && hasnt STALL && [[ $(ncomments) -eq 0 ]]'
+
+echo "--- resync waiver applies to its proven head and base ---"
+export RESYNC_WAIVER_RESULT=ELIGIBLE RESYNC_WAIVER_HEAD=deadbeef RESYNC_WAIVER_BASE=base
+run_case 'LOOM-MERGE-QUEUE-DIRECT' '' 0
+check "queue receives the proven waiver head" grep -Fq -- "--approved-sha deadbeef" "$TMP/queue-call"
+check "direct merge receives the proven waiver head" has "DIRECT_MERGE_CALLED 42 --auto --expected-head deadbeef"
+
+FAKE_BASE=new-base run_case 'LOOM-MERGE-QUEUE-DIRECT' '' 0
+check "a moved base blocks queue admission" test ! -s "$TMP/queue-call"
+check "a moved base blocks direct merge" hasnt DIRECT_MERGE_CALLED
+check "a moved base requires re-evaluation" has "CHAMPION-MERGE-OUTCOME pr=42 rc=9"
+
+FAKE_AFTER_QUEUE_BASE=new-base run_case 'LOOM-MERGE-QUEUE-DIRECT' '' 0
+check "queue resolution saw the original base" test -s "$TMP/queue-call"
+check "a base change during queue resolution blocks direct merge" hasnt DIRECT_MERGE_CALLED
+check "direct merge defers for a fresh evaluation" has "CHAMPION-MERGE-OUTCOME pr=42 rc=9"
+unset RESYNC_WAIVER_RESULT RESYNC_WAIVER_HEAD RESYNC_WAIVER_BASE
 
 echo "--- old daemon without \`step\` (#10628) ---"
 run_case '' "$CLAP_STEP" 2 'merge-queue: mode=direct source=default execution=dormant' 0

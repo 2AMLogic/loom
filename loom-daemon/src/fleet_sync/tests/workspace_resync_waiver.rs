@@ -4,6 +4,7 @@
 //! (which is what a merge-queue repo without a Judge verdict gives).
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 
 use serde_json::{json, Value};
 
@@ -16,7 +17,8 @@ const TITLE: &str = "chore(loom): resync installed Loom to v1.2.3";
 
 struct Fake {
     title: String,
-    heads: RefCell<Vec<String>>,
+    /// Optional sequence of (head, base) snapshots for a changing PR.
+    revisions: RefCell<VecDeque<(&'static str, &'static str)>>,
     base: String,
     meta: Result<String, String>,
     tag: Result<bool, String>,
@@ -53,6 +55,8 @@ fn file(name: &str, sha: &str, status: &str) -> File {
 
 impl Fake {
     fn set_pin_file(&mut self, text: &str) {
+        self.modes
+            .push((crate::resync_pin::IGNORE_FILE.into(), HEAD.into(), "100644".into()));
         self.texts
             .push((crate::resync_pin::IGNORE_FILE.into(), HEAD.into(), Some(text.into())));
     }
@@ -69,7 +73,7 @@ impl Fake {
     fn ok() -> Self {
         Self {
             title: TITLE.to_string(),
-            heads: RefCell::new(vec![HEAD.to_string(), HEAD.to_string()]),
+            revisions: RefCell::default(),
             base: BASE.to_string(),
             meta: Ok(r#"{"loom_version":"1.2.3"}"#.to_string()),
             tag: Ok(true),
@@ -103,16 +107,15 @@ impl Fake {
 
 impl Source for Fake {
     fn pr(&self, _: u32) -> Result<Pr, String> {
-        let mut heads = self.heads.borrow_mut();
-        let head_sha = if heads.len() > 1 {
-            heads.remove(0)
-        } else {
-            heads[0].clone()
-        };
+        let (head, base) = self
+            .revisions
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or((HEAD, &self.base));
         Ok(Pr {
             title: self.title.clone(),
-            head_sha,
-            base_sha: self.base.clone(),
+            head_sha: head.into(),
+            base_sha: base.into(),
             changed_files: self.changed,
         })
     }
@@ -230,6 +233,13 @@ impl Source for Fake {
         if self.fail_reads.iter().any(|(p, s)| p == path && s == sha) {
             return Err("HTTP 502".to_string());
         }
+        // A non-tree parent cannot be traversed by the Git Trees API. The
+        // Contents API can still respond with a plain 404 for the requested path.
+        for (parent, revision, mode) in &self.modes {
+            if revision == sha && mode != "040000" && path.starts_with(&format!("{parent}/")) {
+                return Err(format!("cannot traverse tree entry {parent}"));
+            }
+        }
         Ok(self
             .modes
             .iter()
@@ -248,7 +258,7 @@ fn why(v: &Verdict) -> &str {
 #[test]
 fn kind_upstream_names_the_canonical_owner_of_each_repo() {
     assert_eq!(Kind::Loom.upstream(), "2AMLogic/loom");
-    assert_eq!(Kind::RepoSkills.upstream(), "rjwalters/repo");
+    assert_eq!(Kind::RepoSkills.upstream(), "2AMLogic/repo");
 }
 
 #[test]
@@ -259,6 +269,7 @@ fn a_byte_identical_resync_is_eligible_and_records_the_kept_set_file() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -340,6 +351,7 @@ fn a_test_under_scripts_tests_is_compared_not_refused_as_a_gate_path() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
             record: vec![(t.to_string(), "t1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -383,6 +395,7 @@ fn a_repo_skills_bump_is_proved_against_the_repo_tag() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
             record: vec![(".claude/skills/repo/hooks/guard-y.sh".to_string(), "r1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -462,6 +475,7 @@ fn repo_skills_pinned_guides_hold_even_when_they_match_the_tag() {
             ] {
                 let mut f = repo_skills_reference(guide);
                 f.set_base_codex_skill("100644", MANAGED_SKILL);
+                f.modes.push((list.into(), BASE.into(), "100644".into()));
                 f.texts.push((
                     list.into(),
                     BASE.into(),
@@ -473,6 +487,77 @@ fn repo_skills_pinned_guides_hold_even_when_they_match_the_tag() {
             }
         }
     }
+}
+
+#[test]
+fn repo_skills_only_waives_an_absent_pin_list_when_its_tree_proves_absence() {
+    for list in [".claude/skills/repo/resync-ignore", ".repo/resync-ignore"] {
+        let parent = list.rsplit_once('/').unwrap().0;
+        for (entry, mode) in [
+            (parent, "120000"),
+            (list, "120000"),
+            (list, "040000"),
+            (list, "100644"),
+        ] {
+            let mut f = repo_skills_reference(CLAUDE_GUIDE);
+            // No text response, including for a regular file that the tree says exists.
+            f.modes.push((entry.into(), BASE.into(), mode.into()));
+            for check in [evaluate, evaluate_strict] {
+                let verdict = check(&f, 1);
+                assert!(why(&verdict).contains(list), "{entry} ({mode}): {verdict:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_repo_skills_base_change_invalidates_the_proof_with_the_same_head() {
+    for check in [evaluate, evaluate_strict] {
+        let f = repo_skills_reference(CLAUDE_GUIDE);
+        f.revisions
+            .borrow_mut()
+            .extend([(HEAD, BASE), (HEAD, "new-base")]);
+        assert!(why(&check(&f, 1)).contains("base moved"));
+    }
+}
+
+#[test]
+fn a_base_change_after_proof_prevents_landing_on_stale_pins() {
+    let f = repo_skills_reference(CLAUDE_GUIDE);
+    f.revisions
+        .borrow_mut()
+        .extend([(HEAD, BASE), (HEAD, BASE), (HEAD, "new-base")]);
+    let fx = Fx::new(Checks::Green, Ok(()));
+    let out = land(&f, &fx, 1);
+    assert!(matches!(&out, Waived::Lane(why) if why.contains("base moved")), "{out:?}");
+    assert!(fx.merged.take().is_none() && fx.comments.borrow().is_empty());
+    assert!(fx.labels.borrow().is_empty());
+}
+
+#[test]
+fn a_base_change_during_labeling_withdraws_the_waiver_before_merge() {
+    let f = repo_skills_reference(CLAUDE_GUIDE);
+    f.revisions
+        .borrow_mut()
+        .extend([(HEAD, BASE), (HEAD, BASE), (HEAD, BASE), (HEAD, "new-base")]);
+    let fx = Fx::new(Checks::Green, Ok(()));
+    let out = land(&f, &fx, 1);
+    assert!(matches!(&out, Waived::Lane(why) if why.contains("base moved")), "{out:?}");
+    assert!(fx.merged.take().is_none() && fx.comments.borrow().is_empty());
+    assert_eq!(
+        *fx.labels.borrow(),
+        [
+            (vec!["loom:pr".into()], vec![]),
+            (vec![], vec!["loom:pr".into()])
+        ]
+    );
+}
+
+#[test]
+fn strict_loom_pin_policy_also_requires_proven_absence() {
+    let mut f = Fake::ok();
+    f.modes.push((".loom".into(), HEAD.into(), "120000".into()));
+    assert_eq!(why(&evaluate_strict(&f, 1)), ".loom/resync-ignore unreadable");
 }
 
 #[test]
@@ -675,6 +760,7 @@ fn settings_json_that_is_exactly_the_installers_hook_wiring_is_eligible() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
             record: vec![(SETTINGS.to_string(), "s1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -1291,6 +1377,7 @@ fn a_labels_block_confined_to_the_managed_block_and_equal_to_the_tags_is_eligibl
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
             record: vec![
                 (LABELS.to_string(), "l1".to_string()),
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
@@ -1447,6 +1534,7 @@ fn a_gitignore_that_only_adds_the_daemons_own_patterns_is_eligible() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -1559,6 +1647,7 @@ fn a_gitignore_exactly_as_the_installer_refreshes_the_block_is_eligible() {
             Verdict::Eligible {
                 tag: "v1.2.3".to_string(),
                 head: HEAD.to_string(),
+                base: BASE.to_string(),
                 record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
                 gate_paths_included: false,
                 meta_admitted: None,
@@ -1743,6 +1832,7 @@ fn an_agents_hooks_json_that_is_the_base_plus_the_releases_bundle_is_eligible() 
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
             record: vec![
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 (BRIDGE.to_string(), BRIDGE_BLOB.to_string()),
@@ -2044,7 +2134,9 @@ fn the_agents_hooks_json_carve_out_is_the_loom_proofs_alone() {
 #[test]
 fn a_head_that_moves_while_reading_holds() {
     let f = Fake::ok();
-    *f.heads.borrow_mut() = vec![HEAD.to_string(), "bbbb".to_string()];
+    f.revisions
+        .borrow_mut()
+        .extend([(HEAD, BASE), ("bbbb", BASE)]);
     assert_eq!(why(&evaluate(&f, 1)), "head moved while reading");
 }
 
@@ -2204,6 +2296,7 @@ fn a_version_bump_resync_lands_with_the_install_metadata_exception_in_its_record
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
             record: vec![
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 (".loom/docs/readme.md".to_string(), "b2".to_string()),
@@ -2476,6 +2569,7 @@ fn a_symlinked_role_whose_head_is_the_targets_blob_is_eligible() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
             record: vec![(JUDGE_CI_RED_ROLE.to_string(), JUDGE_CI_RED_TARGET_BLOB.to_string())],
             gate_paths_included: true,
             meta_admitted: None,
@@ -2619,6 +2713,7 @@ fn byte_identical_gate_role_and_skill_files_waive_non_strict_too() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
             record: vec![
                 (".loom/scripts/merge-pr.sh".to_string(), "g1".to_string()),
                 (".claude/commands/loom/champion-pr-merge.md".to_string(), "g4".to_string()),
@@ -2698,6 +2793,7 @@ fn byte_identical_single_file_surfaces_waive_strict_and_non_strict() {
     let eligible = |record| Verdict::Eligible {
         tag: "v1.2.3".to_string(),
         head: HEAD.to_string(),
+        base: BASE.to_string(),
         record,
         gate_paths_included: false,
         meta_admitted: None,
@@ -3017,6 +3113,7 @@ fn a_retired_regular_file_removal_is_admitted_strict_and_never_recorded_as_a_byt
     let eligible = |retired_removed: Vec<String>| Verdict::Eligible {
         tag: "v1.2.3".to_string(),
         head: HEAD.to_string(),
+        base: BASE.to_string(),
         record: record.clone(),
         gate_paths_included: false,
         meta_admitted: None,
@@ -3031,6 +3128,7 @@ fn a_retired_regular_file_removal_is_admitted_strict_and_never_recorded_as_a_byt
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -3563,6 +3661,7 @@ fn a_mode_only_change_whose_pr_listing_omits_the_blob_sha_resolves_it_at_head() 
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
             record: vec![
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 (".loom/docs/readme.md".to_string(), "b2".to_string()),

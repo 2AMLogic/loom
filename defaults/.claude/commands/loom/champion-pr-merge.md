@@ -1407,10 +1407,10 @@ It is eligible only when **all** hold, each read live in this pass:
 - the PR title is `chore(loom): resync installed Loom to v<X.Y.Z>`, or, for the Repo Skills
   variant (#13435, operator ruling 2026-11-01), `Bump Repo Skills <from> -> <X.Y.Z>` /
   `chore(repo-skills): ... v<X.Y.Z>`. The Repo Skills variant runs the same rule against
-  `rjwalters/repo`: install set `.claude/skills/repo/`, `.claude/commands/repo/`,
+  `2AMLogic/repo`: install set `.claude/skills/repo/`, `.claude/commands/repo/`,
   `.agents/skills/repo*`, `.claude/settings.json`, `.gitignore`, `CLAUDE.md`; metadata
   `.claude/skills/repo/install-metadata.json` `version`; tag `refs/tags/v<X.Y.Z>` in
-  `rjwalters/repo`. The byte-copy proof follows `install.sh`'s source paths.
+  `2AMLogic/repo`. The byte-copy proof follows `install.sh`'s source paths.
 
   ```text
   Installed destination                    Upstream source
@@ -1425,15 +1425,16 @@ It is eligible only when **all** hold, each read live in this pass:
   For either destination, the byte comparison uses the guide with the same filename at the tag.
   If rendering a `{{PLACEHOLDER}}` changes its bytes, that guide holds. Both proofs honor exact
   paths and directory pins ending in `/` in either consumer pin list at the PR base
-  (`.claude/skills/repo/resync-ignore` and `.repo/resync-ignore`). For changes under the
-  Codex repo skill, the base copy of `.agents/skills/repo/SKILL.md` must carry the installer's
-  ownership marker. The installer generates the
+  (`.claude/skills/repo/resync-ignore` and `.repo/resync-ignore`). An optional pin list counts
+  as absent only when the base Git tree proves absence. A symlink or unreadable list holds.
+  For changes under the Codex repo skill, the base copy of `.agents/skills/repo/SKILL.md`
+  must carry the installer's ownership marker. The installer generates the
   `repo-skills:codex-managed` entry points (`.agents/skills/repo/SKILL.md` and
   `.agents/skills/repo-<verb>/SKILL.md`) and the Claude and Codex `repo/install-metadata.json` files.
   These hold whenever a byte-copy proof is required. The strict proof separately admits the
   Claude metadata on its version check for an in-place addition or modification.
   `.claude/settings.json` has no upstream counterpart, so a bump that changes it holds, which
-  keeps the rjwalters/repo#733 guard-wiring PRs held;
+  keeps the 2AMLogic/repo#733 guard-wiring PRs held;
 - every changed file is under `.loom/`, `.claude/` or `.agents/skills/`, or is one of the two
   co-owned files a resync rewrites through a managed block, `.github/labels.yml` and `.gitignore`,
   which the next bullet proves on their diff instead (#16325). A merge-gate path (the
@@ -1474,14 +1475,14 @@ It is eligible only when **all** hold, each read live in this pass:
   `.agents/skills` (→ `defaults/.agents/skills`, #13665); any other kept-set path, such as
   `.claude/settings.json`, `.githooks/*` or `.loom/config.json`, has none and holds — and its
   head blob SHA equals that counterpart's blob SHA at the tag;
-- the PR head did not move while it was read.
+- the PR head and base still match the commits used for the proof.
 
 A differing byte, a local-only file, a missing or unparsable tag, or any failed read gives
 `NOT ELIGIBLE` and the kept-set hold applies exactly as before. A non-resync PR never matches.
 
 ```bash
 # resync_waiver_eval: sets RESYNC_WAIVER_RESULT (ELIGIBLE|NOT ELIGIBLE), RESYNC_WAIVER_TAG,
-# RESYNC_WAIVER_RECORD (one "path: sha" line per kept-set file) and RESYNC_WAIVER_REASON.
+# RESYNC_WAIVER_HEAD, RESYNC_WAIVER_BASE, RESYNC_WAIVER_RECORD and RESYNC_WAIVER_REASON.
 # Reads PR_NUMBER. The rules are NOT here: they live once, in loom-daemon
 # (`fleet_sync/workspace_resync/waiver.rs`), which also runs them when the daemon lands its own
 # resync PR (#13487). Exit 0 plus RESYNC_WAIVER=ELIGIBLE is the only eligible answer; a missing or
@@ -1489,10 +1490,11 @@ A differing byte, a local-only file, a missing or unparsable tag, or any failed 
 # #15867: on a refusal the proof prints WHY on stderr (`not a resync PR`, a file outside the
 # install set, an unreadable tag); the first line of it is kept in RESYNC_WAIVER_REASON for the
 # hold bullet. Before, stderr went to /dev/null and every held PR read "exit 1", so an operator
-# could not tell an ineligible title from an off-surface file. The proof's output is unchanged.
+# could not tell an ineligible title from an off-surface file.
 resync_waiver_eval() {
   local out rc=0 line errf why
   RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_TAG=""; RESYNC_WAIVER_RECORD=""; RESYNC_WAIVER_REASON=""
+  RESYNC_WAIVER_HEAD=""; RESYNC_WAIVER_BASE=""
   errf=$(mktemp)
   out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>"$errf") || rc=$?
   why=$(grep -m1 . "$errf" 2>/dev/null | head -c 300); rm -f "$errf"
@@ -1504,6 +1506,12 @@ resync_waiver_eval() {
   if [ -z "$RESYNC_WAIVER_TAG" ] || [ -z "$RESYNC_WAIVER_RECORD" ]; then
     RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_TAG=""; RESYNC_WAIVER_RECORD=""
     RESYNC_WAIVER_REASON="ELIGIBLE answer without a tag or record"; return 0
+  fi
+  RESYNC_WAIVER_HEAD=$(sed -n 's/^RESYNC_WAIVER_HEAD=//p' <<<"$out")
+  RESYNC_WAIVER_BASE=$(sed -n 's/^RESYNC_WAIVER_BASE=//p' <<<"$out")
+  local oid='^([0-9a-f]{40}|[0-9a-f]{64})$'
+  if ! [[ "$RESYNC_WAIVER_HEAD" =~ $oid && "$RESYNC_WAIVER_BASE" =~ $oid ]]; then
+    RESYNC_WAIVER_REASON="ELIGIBLE answer without verified head and base SHAs"; return 0
   fi
   RESYNC_WAIVER_RESULT="ELIGIBLE"
 }
@@ -3831,6 +3839,9 @@ fi
 
 **Ordering invariant**: Step 2's comment is on the PR before this runs.
 
+When this pass used the resync waiver, carry `RESYNC_WAIVER_RESULT=ELIGIBLE`, the proven
+`RESYNC_WAIVER_HEAD` and `RESYNC_WAIVER_BASE` into this block. Re-evaluate the PR on the next pass if either revision has moved.
+
 **Protected merge (#16712)**: when this pass admitted the PR through the protected-merge safeguards (`PROTECTED_MERGE_RESULT=ADMIT`), prefix this block with `EXPECTED_HEAD=<PROTECTED_MERGE_HEAD>`. The admission, the two Judge approvals and the revert-watch registration are for that head only; the pin makes the direct merge (`--expected-head`) and the queue handoff (`--approved-sha`) refuse anything pushed after it.
 `merge-pr.sh` names no actor, so a merge without Step 2 looks like a human ran
 it (#4742).
@@ -3844,6 +3855,13 @@ PR_NUMBER=$1
 
 echo "Attempting to merge PR #$PR_NUMBER..."
 
+resync_waiver_current() {
+  local live
+  live=$(gh pr view "$PR_NUMBER" --json headRefOid,baseRefOid --jq '.headRefOid + " " + .baseRefOid') &&
+    [ -n "${RESYNC_WAIVER_HEAD:-}" ] && [ -n "${RESYNC_WAIVER_BASE:-}" ] &&
+    [ "$live" = "$RESYNC_WAIVER_HEAD $RESYNC_WAIVER_BASE" ]
+}
+
 # On main, so .loom/scripts/merge-pr.sh exists (#2289)
 git checkout main 2>/dev/null || true
 
@@ -3854,9 +3872,15 @@ PF="/tmp/loom-champion/$CHAMPION_KEY/pin-pr-$PR_NUMBER"; PIN=; PIN_PID=; { read 
 if [ -n "$PIN" ] && [ "${EXPECTED_HEAD:-}" != "$PIN" ]; then MERGE_RC=9; echo "CHAMPION-PIN-MISSING pr=$PR_NUMBER: set EXPECTED_HEAD=$PIN in this block; not merging";
 # #11932: only `state=clear` (or exit 2: a daemon older than the verb) merges.
 elif HC=$(loom-daemon champion-hold classify --pr "$PR_NUMBER" 2>/dev/null); case "$? $HC" in "0 "*" state=clear "*|"2 ") false ;; esac; then MERGE_RC=10; echo "CHAMPION-HOLD-SKIP pr=$PR_NUMBER: ${HC:-unreadable}; not merging"
+elif [ "${RESYNC_WAIVER_RESULT:-}" = ELIGIBLE ] && {
+  ! resync_waiver_current || [ "${EXPECTED_HEAD:-$RESYNC_WAIVER_HEAD}" != "$RESYNC_WAIVER_HEAD" ] ||
+    { [ "${CF_HANDOFF:-0}" = 1 ] && [ "${CF_HANDOFF_SHA:-}" != "$RESYNC_WAIVER_HEAD" ]; }
+}; then
+  MERGE_RC=9; echo "Resync waiver revisions changed or unreadable for PR #$PR_NUMBER. Re-evaluate before merge."
 # #13321: a released critical-file handoff is pinned to the released head; a moved or unreadable head enqueues nothing.
 elif [ "${CF_HANDOFF:-0}" = 1 ] && [ "$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid 2>/dev/null)" != "${CF_HANDOFF_SHA:-unset}" ]; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: head != ${CF_HANDOFF_SHA:-unset}; not enqueued"; else
 # Queue mode (#10256): only a DIRECT first stdout line + rc 0 falls through.
+[ "${RESYNC_WAIVER_RESULT:-}" != ELIGIBLE ] || EXPECTED_HEAD=$RESYNC_WAIVER_HEAD
 HEAD_SHA=${EXPECTED_HEAD:-$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid)}
 [ "${CF_HANDOFF:-0}" = 1 ] && HEAD_SHA=$CF_HANDOFF_SHA   # #13321: the released head, nothing else
 QE=$(mktemp); QOUT=$(loom-daemon forge merge-queue step "$PR_NUMBER" \
@@ -3888,6 +3912,11 @@ case "$MERGE_RC ${QOUT%%$'\n'*}" in "0 "*) ;; # direct: merge-pr.sh below
 
 $QM" >/dev/null ;;
 esac
+fi
+
+# Queue resolution can take time. Revalidate at direct merge handoff too.
+if [ "$MERGE_RC" -eq 0 ] && [ "${RESYNC_WAIVER_RESULT:-}" = ELIGIBLE ] && ! resync_waiver_current; then
+  MERGE_RC=9; echo "Resync waiver revisions changed or unreadable for PR #$PR_NUMBER. Re-evaluate before merge."
 fi
 
 # Forge-API merge: one call, head-SHA precondition (#5579). No wait, no re-date (#12063): GitHub gates required checks.

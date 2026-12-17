@@ -169,6 +169,9 @@ fi
 
 **Ordering invariant**: Step 2's comment is on the PR before this runs.
 
+When this pass used the resync waiver, carry `RESYNC_WAIVER_RESULT=ELIGIBLE`, the proven
+`RESYNC_WAIVER_HEAD` and `RESYNC_WAIVER_BASE` into this block. Re-evaluate the PR on the next pass if either revision has moved.
+
 **Protected merge (#16712)**: when this pass admitted the PR through the protected-merge safeguards (`PROTECTED_MERGE_RESULT=ADMIT`), prefix this block with `EXPECTED_HEAD=<PROTECTED_MERGE_HEAD>`. The admission, the two Judge approvals and the revert-watch registration are for that head only; the pin makes the direct merge (`--expected-head`) and the queue handoff (`--approved-sha`) refuse anything pushed after it.
 `merge-pr.sh` names no actor, so a merge without Step 2 looks like a human ran
 it (#4742).
@@ -182,6 +185,13 @@ PR_NUMBER=$1
 
 echo "Attempting to merge PR #$PR_NUMBER..."
 
+resync_waiver_current() {
+  local live
+  live=$(gh pr view "$PR_NUMBER" --json headRefOid,baseRefOid --jq '.headRefOid + " " + .baseRefOid') &&
+    [ -n "${RESYNC_WAIVER_HEAD:-}" ] && [ -n "${RESYNC_WAIVER_BASE:-}" ] &&
+    [ "$live" = "$RESYNC_WAIVER_HEAD $RESYNC_WAIVER_BASE" ]
+}
+
 # On main, so .loom/scripts/merge-pr.sh exists (#2289)
 git checkout main 2>/dev/null || true
 
@@ -192,9 +202,15 @@ PF="/tmp/loom-champion/$CHAMPION_KEY/pin-pr-$PR_NUMBER"; PIN=; PIN_PID=; { read 
 if [ -n "$PIN" ] && [ "${EXPECTED_HEAD:-}" != "$PIN" ]; then MERGE_RC=9; echo "CHAMPION-PIN-MISSING pr=$PR_NUMBER: set EXPECTED_HEAD=$PIN in this block; not merging";
 # #11932: only `state=clear` (or exit 2: a daemon older than the verb) merges.
 elif HC=$(loom-daemon champion-hold classify --pr "$PR_NUMBER" 2>/dev/null); case "$? $HC" in "0 "*" state=clear "*|"2 ") false ;; esac; then MERGE_RC=10; echo "CHAMPION-HOLD-SKIP pr=$PR_NUMBER: ${HC:-unreadable}; not merging"
+elif [ "${RESYNC_WAIVER_RESULT:-}" = ELIGIBLE ] && {
+  ! resync_waiver_current || [ "${EXPECTED_HEAD:-$RESYNC_WAIVER_HEAD}" != "$RESYNC_WAIVER_HEAD" ] ||
+    { [ "${CF_HANDOFF:-0}" = 1 ] && [ "${CF_HANDOFF_SHA:-}" != "$RESYNC_WAIVER_HEAD" ]; }
+}; then
+  MERGE_RC=9; echo "Resync waiver revisions changed or unreadable for PR #$PR_NUMBER. Re-evaluate before merge."
 # #13321: a released critical-file handoff is pinned to the released head; a moved or unreadable head enqueues nothing.
 elif [ "${CF_HANDOFF:-0}" = 1 ] && [ "$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid 2>/dev/null)" != "${CF_HANDOFF_SHA:-unset}" ]; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: head != ${CF_HANDOFF_SHA:-unset}; not enqueued"; else
 # Queue mode (#10256): only a DIRECT first stdout line + rc 0 falls through.
+[ "${RESYNC_WAIVER_RESULT:-}" != ELIGIBLE ] || EXPECTED_HEAD=$RESYNC_WAIVER_HEAD
 HEAD_SHA=${EXPECTED_HEAD:-$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid)}
 [ "${CF_HANDOFF:-0}" = 1 ] && HEAD_SHA=$CF_HANDOFF_SHA   # #13321: the released head, nothing else
 QE=$(mktemp); QOUT=$(loom-daemon forge merge-queue step "$PR_NUMBER" \
@@ -226,6 +242,11 @@ case "$MERGE_RC ${QOUT%%$'\n'*}" in "0 "*) ;; # direct: merge-pr.sh below
 
 $QM" >/dev/null ;;
 esac
+fi
+
+# Queue resolution can take time. Revalidate at direct merge handoff too.
+if [ "$MERGE_RC" -eq 0 ] && [ "${RESYNC_WAIVER_RESULT:-}" = ELIGIBLE ] && ! resync_waiver_current; then
+  MERGE_RC=9; echo "Resync waiver revisions changed or unreadable for PR #$PR_NUMBER. Re-evaluate before merge."
 fi
 
 # Forge-API merge: one call, head-SHA precondition (#5579). No wait, no re-date (#12063): GitHub gates required checks.

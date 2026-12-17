@@ -181,7 +181,7 @@ fail closed if the release cannot be read (operator ruling 2026-11-17,
 counterpart still holds, because the gate never waives a change to itself
 (#12945). Files under `.loom/scripts/tests/` are compared byte-for-byte rather
 than treated as gate paths (#13486). The same rule covers a Repo Skills bump PR (`Bump Repo Skills <from> -> <X.Y.Z>`, #13435)
-against the `rjwalters/repo` tag `vX.Y.Z`, mapped through that installer's copy lines; a bump that
+against the `2AMLogic/repo` tag `vX.Y.Z`, mapped through that installer's copy lines; a bump that
 changes `.claude/settings.json` holds, and its gate paths still hold outright (the ruling
 concerns Loom's own gate). After a resync PR merges, Step 3b closes open
 resync PRs for lower versions as superseded. The pre-merge
