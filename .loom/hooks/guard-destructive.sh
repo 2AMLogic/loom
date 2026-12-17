@@ -32,8 +32,12 @@
 # of them, so the dispatcher only ever defers to a canonical guard that
 # genuinely offers equal-or-better coverage.
 #
-# Exactly one generic guard runs; never zero. Because the choice is made here at
-# runtime rather than by rewriting .claude/settings.json, this file stays the
+# Exactly one generic guard runs; never zero. That includes the window of the
+# upgrade that first ships the probe library, when an older resync has installed
+# this dispatcher but not yet the library: with no vendored copy either, the
+# canonical guard runs unverified rather than no guard at all. Because the
+# choice is made here at runtime rather than by rewriting .claude/settings.json,
+# this file stays the
 # `${CLAUDE_PROJECT_DIR}/.loom/hooks/guard-destructive.sh` entry in settings —
 # so Loom-ownership detection, the settings.json merge, and uninstall are all
 # preserved, and there is never a window with zero generic guard wired even when
@@ -84,8 +88,8 @@ VENDORED_GUARD="$SCRIPT_DIR/guard-destructive-generic.sh"
 # checkout or the machine-level install, .loom/scripts/lib/ in a per-repo copy
 # (populated by the same install that copied this file). If it cannot be
 # sourced (a torn install), the canonical guard stays unverified and the
-# vendored fallback runs instead — never the unverified canonical guard, which
-# may lack a category.
+# vendored fallback runs instead; only when that is missing too does the
+# canonical guard run unverified (the last resort below).
 # shellcheck source=../scripts/lib/guard-probes.sh
 source "$SCRIPT_DIR/../scripts/lib/guard-probes.sh" 2>/dev/null || true
 
@@ -96,8 +100,24 @@ source "$SCRIPT_DIR/../scripts/lib/guard-probes.sh" 2>/dev/null || true
 # marker greps cost at most one fork per marker per command before the
 # canonical guard's own fast path runs; each grep -qF short-circuits at the
 # first match, and each later probe only runs once the earlier one has matched.
-if declare -F _canonical_guard_compatible >/dev/null 2>&1 \
-   && _canonical_guard_compatible "$CANONICAL_GUARD"; then
+if declare -F _canonical_guard_compatible >/dev/null 2>&1; then
+    # The list is available, so it is authoritative: the canonical guard runs
+    # only when it passes every shared probe.
+    if _canonical_guard_compatible "$CANONICAL_GUARD"; then
+        exec bash "$CANONICAL_GUARD"
+    fi
+elif [[ ! -r "$VENDORED_GUARD" && -r "$CANONICAL_GUARD" ]]; then
+    # Last resort, for one window only: this dispatcher is installed but its
+    # library is not. That is the upgrade that introduces the library, seen
+    # from a dual-install repo. The previous release's resync decides by its
+    # own inline probes, removes the vendored copy because the canonical guard
+    # passes them, installs this dispatcher in its hooks walk, and installs the
+    # library only in the later scripts walk. Failing open here would leave a
+    # repo that HAS a working canonical guard with no engine at all until the
+    # library lands — or forever, if that run is interrupted. So, with nothing
+    # else to run, the canonical guard runs unverified: it may lack a Loom-only
+    # category, which is still more coverage than none. With the library
+    # present the branch above is authoritative again, refusal included.
     exec bash "$CANONICAL_GUARD"
 fi
 

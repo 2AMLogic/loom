@@ -388,17 +388,53 @@ check "canonical guard is NOT run when the probe library is missing" "" \
 check "vendored generic still decides — exactly one engine" "vendored" "$(engine_of_out "$OUT")"
 rm -rf "$REPO"
 
-# Case 13: ... and with the vendored guard gone too (a double fault no install
-# produces on its own), the dispatcher still fails open exactly as in Case 4:
-# exit 0, no decision, never a crash.
-echo "Case 13: probe library missing AND no vendored guard → fail-open allow, as in Case 4 (#17473)"
+# Case 13: the first upgrade's window. The release before the library decides
+# by its own inline probes and removes the vendored copy when the canonical
+# guard passes them, then installs this dispatcher in its hooks walk and the
+# library only in its scripts walk. In that window — and for good, if the run
+# is interrupted — the dispatcher is live, the vendored copy is gone and no
+# library exists. It must not fail open: the repo has a working canonical
+# guard, so that guard runs, unverified. Coverage is continuous across the
+# window: once the library arrives the same guard is exec'd, now verified.
+echo "Case 13: first-upgrade window — dispatcher live, library not yet installed, vendored copy removed → canonical guard still runs (#17473)"
 REPO="$(make_repo)"
 rm -rf "$REPO/.loom/scripts" "$REPO/.loom/hooks/guard-destructive-generic.sh"
 write_canonical "$REPO"
 OUT="$(run_dispatcher "$REPO" "$DANGER")"
 RC=$?
-check "neither engine available → empty output" "" "$OUT"
-check "neither engine available → exit 0" "0" "$RC"
+check "window: exactly one engine, the canonical guard (not a fail-open no-decision)" "canonical" "$(engine_of_out "$OUT")"
+check "window: exit 0" "0" "$RC"
+mkdir -p "$REPO/.loom/scripts/lib"
+cp "$LIB_SRC" "$REPO/.loom/scripts/lib/guard-probes.sh"
+OUT="$(run_dispatcher "$REPO" "$DANGER")"
+check "library arrives: still the canonical guard, now verified" "canonical" "$(engine_of_out "$OUT")"
+rm -rf "$REPO"
+
+# Case 13b: the window does not judge. A canonical guard that would FAIL the
+# probes also runs there — unverified coverage beats none — and the verified
+# branch's refusal applies as soon as the library exists.
+echo "Case 13b: in the window even a probe-failing canonical guard runs; once the library exists it is refused again"
+REPO="$(make_repo)"
+rm -rf "$REPO/.loom/scripts" "$REPO/.loom/hooks/guard-destructive-generic.sh"
+write_canonical "$REPO" 'gh-comment-body-literal-at'
+OUT="$(run_dispatcher "$REPO" "$DANGER")"
+check "window: probe-failing canonical guard runs too (coverage over verification)" "canonical" "$(engine_of_out "$OUT")"
+mkdir -p "$REPO/.loom/scripts/lib"
+cp "$LIB_SRC" "$REPO/.loom/scripts/lib/guard-probes.sh"
+OUT="$(run_dispatcher "$REPO" "$DANGER")"
+check "library present: the probe-failing canonical guard is no longer exec'd" "" \
+  "$(printf '%s' "$OUT" | grep -o 'CANON-RAN' | head -1)"
+rm -rf "$REPO"
+
+# Case 14: with no canonical guard either, the window still fails open exactly
+# as in Case 4: exit 0, no decision, never a crash.
+echo "Case 14: probe library missing AND no guard of either kind → fail-open allow, as in Case 4 (#17473)"
+REPO="$(make_repo)"
+rm -rf "$REPO/.loom/scripts" "$REPO/.loom/hooks/guard-destructive-generic.sh"
+OUT="$(run_dispatcher "$REPO" "$DANGER")"
+RC=$?
+check "no guard available → empty output" "" "$OUT"
+check "no guard available → exit 0" "0" "$RC"
 rm -rf "$REPO"
 
 # Control: the list is satisfiable, and by the vendored engine itself. Placed

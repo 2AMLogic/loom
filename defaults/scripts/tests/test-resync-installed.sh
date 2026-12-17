@@ -53,6 +53,9 @@
 #       (its own release's library beside it, the incoming release's under
 #       defaults/): the vendored copy survives the upgrade, and exactly one
 #       engine decides during it and on the run after
+#   (p4) (#17473) the FIRST upgrade (the release before the probe library):
+#       the state its resync leaves between installing the new dispatcher and
+#       its library still has exactly one engine
 # Worktree-isolation refusal (#4563):
 #   (q) invoked from a linked worktree -> non-zero exit, NOTHING written to main
 #   (r) --allow-worktree / LOOM_RESYNC_ALLOW_WORKTREE=1 -> permitted (warns)
@@ -2229,6 +2232,34 @@ for upgrade_case in incoming-adds-a-marker installed-requires-an-extra-marker; d
         fail "(#17473) $upgrade_case: the vendored copy is $copy_state once the release has settled (want $want_copy_after_settle)"
     fi
 done
+
+# --- (#17473) the FIRST upgrade: the release before the probe library ---------
+#
+# That release's resync decides by its own inline probes. In a dual-install repo
+# it removes the vendored copy, installs the incoming dispatcher in its hooks
+# walk, and installs the probe library only in its scripts walk. The older
+# script is not in a shallow checkout, so this group builds the state it leaves
+# between those two walks -- dispatcher live, vendored copy gone, no library
+# yet -- and asserts coverage from the moment the dispatcher is live. Then this
+# release's resync finishes the upgrade and coverage must not change.
+echo "Test group 15h: the first upgrade keeps one engine from the moment the new dispatcher is live (#17473)"
+REPO="$(make_fixture)"
+write_canonical_guard "$REPO"
+stage_quick_install "$REPO"
+rm -f "$REPO/.loom/hooks/guard-destructive-generic.sh" "$REPO/.loom/scripts/lib/guard-probes.sh"
+engine="$(engine_in_repo "$REPO")"
+if [[ "$engine" == canonical ]]; then
+    pass "(#17473) new dispatcher live, library not yet installed, vendored copy removed: the canonical guard decides"
+else
+    fail "(#17473) new dispatcher live before its library: got '$engine', want 'canonical' (a fail-open no-decision leaves no engine)"
+fi
+OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
+engine="$(engine_in_repo "$REPO")"
+if [[ "$engine" == canonical && -f "$REPO/.loom/scripts/lib/guard-probes.sh" ]]; then
+    pass "(#17473) once the resync has installed the library: still the canonical guard, now verified"
+else
+    fail "(#17473) after the resync completes: got '$engine' (library installed: $([[ -f "$REPO/.loom/scripts/lib/guard-probes.sh" ]] && echo yes || echo no))"
+fi
 fi
 
 # --- (#4563) refuse to run from a linked worktree ----------------------------
