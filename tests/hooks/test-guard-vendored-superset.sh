@@ -130,7 +130,7 @@ guard_rule_tags() {
         /^[ \t]*#/ { next }
         {
             line = $0
-            if (!match(line, /(^|[^A-Za-z0-9_.-])(deny|ask)[ \t]+"/)) next
+            if (!match(line, /(^|[^A-Za-z0-9_.-])(deny|ask)[ \t]+["\047]/)) next
             tag = lex_tag()
             # A call whose arguments span lines: join continuation lines
             # until the tag argument closes (bounded, so a truncated file
@@ -430,6 +430,20 @@ for tag in brand-new-upstream-category:x catastrophic-inventory-fixture:probe; d
         echo -e "       $out"
     fi
 done
+
+# Include a known category so missing the single-quoted call would pass.
+cat > "$WORK/single-quoted.sh" <<'EOF' || exit 2
+deny "BLOCKED: known fixture category" "force-op:fixture"
+ask 'ASK: a single-quoted reason with spaces' 'single-quoted-category:fixture'
+EOF
+out="$(superset_check "$VENDORED" "$WORK/single-quoted.sh")"
+rc=$?
+if [[ "$rc" -ne 0 ]] && grep -Fq "unclassified canonical rule tag 'single-quoted-category:fixture'" <<< "$out"; then
+    ok "a new category with a single-quoted reason and tag FAILS the re-pin form"
+else
+    no "the re-pin form missed a category with a single-quoted reason and tag"
+    echo -e "       $out"
+fi
 
 # The canonical tag is a variable, so its mapping must point to a family
 # the vendored guard actually emits.

@@ -1036,8 +1036,9 @@ What is classified — by the resolved path's **mount fs type** (`tmpfs` or
 - a same-command (or `env`/`export`/`sudo`-prefixed) assignment to
   `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` or `TMPDIR`;
 - `--target-dir <path>` / `--target-dir=<path>` in a `cargo`/`cross` segment;
-- a literal `target-dir = <path>` line written into `.cargo/config` or
-  `.cargo/config.toml`, including the replacement text of a sed substitution;
+- a literal `build.target-dir = <path>` or `[build]` table written into
+  `.cargo/config` or `.cargo/config.toml`, including `target-dir` lines in
+  append fragments and the replacement text of sed substitutions;
 - the effective target dir of a Cargo build, including `--config`, the two
   target environment variables, and a pre-existing `build.target-dir` in
   the Cargo config for the repo, an ancestor, or `$CARGO_HOME`.
@@ -1048,11 +1049,13 @@ Cleanup stays governed by the Cargo clean scope policy. Inspection commands
 such as `cargo --version` skip the target check. The guard reads Cargo's
 options regardless of where shell redirections occur.
 
-Each invocation uses the working directory reached by preceding literal
-`cd` commands. The guard preserves the shell's logical path between
-directory changes and follows symlinks when the shell's physical option or
-`cd -P` selects physical mode. Mount lookup uses physical paths, including
-for targets whose final directories do not exist yet.
+Each invocation uses its effective `CARGO_HOME` and the working directory
+reached by preceding literal `cd` commands. A parenthesized subshell starts
+with its parent's directory and environment and can change both for its own
+commands. The guard preserves the shell's logical path between directory
+changes and follows symlinks when the shell's physical option or `cd -P`
+selects physical mode. Mount lookup uses physical paths, including for
+targets whose final directories do not exist yet.
 
 Silent by design: an on-disk path; prose that merely mentions the hazard (a
 `--body` value, an `echo` argument, a non-cargo command word); an assignment

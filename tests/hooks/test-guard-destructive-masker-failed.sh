@@ -399,7 +399,7 @@ echo -e "${YELLOW}--- Partial awk failure (#16393): one program fails, the rest 
 # stub is selective: the site that does NOT read the broken program keeps the
 # decision its control row above records.
 PCM_AWK='PCM_LCTX'
-TOML_AWK='in_build'
+TOML_AWK='value = cargo_toml_target($0, 0)'
 assert_sel_deny_reason "P primary-checkout-mutation: only resolve_primary_mutations' program fails -> masker-failed names it" \
     "$PCM_AWK" "git commit -m x" "$MF_WT_REPO" 'masker-failed.*resolve_primary_mutations' LOOM_SWEEP_ID=step-builder-1-1
 assert_sel_deny_reason "P cargo-clean-scope-outside-repo: only _cargo_toml_target_dir_value's program fails -> masker-failed names it" \

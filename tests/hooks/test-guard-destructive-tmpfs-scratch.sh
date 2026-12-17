@@ -288,13 +288,13 @@ assert_tmpfs_deny "the same config write via tee denies" \
     "printf 'target-dir = \"/dev/shm/t\"\n' | tee -a .cargo/config.toml"
 
 assert_tmpfs_deny "a literal printf substitution is associated with its attached redirect" \
-    "printf 'target-dir = \"%s\"\n' /dev/shm/t>.cargo/config.toml"
+    "printf 'build.target-dir = \"%s\"\n' /dev/shm/t>.cargo/config.toml"
 
 assert_tmpfs_allow "a superseded stdout redirect does not receive the config data" \
-    "echo 'target-dir = \"/dev/shm/t\"' > .cargo/config.toml > notes.md"
+    "echo 'build.target-dir = \"/dev/shm/t\"' > .cargo/config.toml > notes.md"
 
 assert_tmpfs_allow "redirecting only stderr does not write stdout to the Cargo config" \
-    "echo 'target-dir = \"/dev/shm/t\"' 2> .cargo/config.toml"
+    "echo 'build.target-dir = \"/dev/shm/t\"' 2> .cargo/config.toml"
 
 assert_tmpfs_deny "the same config write via sed -i denies" \
     "sed -i 's|^target-dir.*|target-dir = \"/dev/shm/t\"|' .cargo/config.toml"
@@ -316,6 +316,15 @@ assert_tmpfs_allow "a separate Cargo config write does not inspect an unrelated 
 
 assert_tmpfs_deny "a literal heredoc written into Cargo config denies" \
     "$(printf 'cat > .cargo/config.toml <<EOF\n[build]\ntarget-dir = "/dev/shm/heredoc"\nEOF')"
+
+assert_tmpfs_deny "a complete Cargo config write can use a top-level dotted build key" \
+    "printf 'build . target-dir = \"/dev/shm/dotted\"\n' > .cargo/config.toml"
+
+assert_tmpfs_allow "writing a complete alias table does not set Cargo's build target" \
+    "$(printf 'cat > .cargo/config.toml <<EOF\n[alias]\ntarget-dir = "/dev/shm/alias"\nEOF')"
+
+assert_tmpfs_allow "overwriting a Cargo config with a top-level bare key does not set its build target" \
+    "printf 'target-dir = \"/dev/shm/bare\"\n' | tee .cargo/config.toml"
 
 assert_tmpfs_allow "a separate Cargo config write does not inspect an unrelated heredoc" \
     "$(printf 'cat > notes.md <<EOF\ntarget-dir = "/dev/shm/unrelated"\nEOF\necho '\''target-dir = "disk-target"'\'' > .cargo/config.toml')"
@@ -661,6 +670,28 @@ assert_tmpfs_deny "the config is found by walking UP to an ancestor, as cargo do
 assert_tmpfs_deny "the \$CARGO_HOME config is the lowest-precedence fallback" \
     "cargo build" "$TMPFS_CFG/plain" CARGO_HOME="$TMPFS_CFG/home"
 
+mkdir -p "$TMPFS_CFG/disk home"
+printf '[build]\ntarget-dir = "disk-target"\n' > "$TMPFS_CFG/disk home/config.toml"
+assert_tmpfs_allow "an inline Cargo home replaces an inherited RAM target config" \
+    'CARGO_HOME="../disk home" cargo build' "$TMPFS_CFG/plain" CARGO_HOME="$TMPFS_CFG/home"
+
+assert_tmpfs_deny "a relative inline Cargo home supplies its RAM target config" \
+    'CARGO_HOME=../home cargo build' "$TMPFS_CFG/plain" CARGO_HOME="$TMPFS_CFG/disk home"
+
+assert_tmpfs_deny "an inline Cargo home applies only to its own invocation" \
+    'CARGO_HOME="../disk home" cargo build && cargo build' "$TMPFS_CFG/plain" CARGO_HOME="$TMPFS_CFG/home"
+
+assert_tmpfs_deny "an exported Cargo home applies to subsequent invocations" \
+    'export CARGO_HOME=../home; cargo build' "$TMPFS_CFG/plain" CARGO_HOME="$TMPFS_CFG/disk home"
+
+mkdir -p "$TMPFS_CFG/default-home/.cargo"
+printf '[build]\ntarget-dir = "/dev/shm/default-cargo-home"\n' > "$TMPFS_CFG/default-home/.cargo/config.toml"
+assert_tmpfs_deny "an empty inline Cargo home selects the default user config" \
+    'CARGO_HOME= cargo build' "$TMPFS_CFG/plain" CARGO_HOME="$TMPFS_CFG/disk home" HOME="$TMPFS_CFG/default-home"
+
+assert_tmpfs_deny "repo config still wins over an inline Cargo home config" \
+    'CARGO_HOME="../disk home" cargo build' "$TMPFS_CFG/repo" CARGO_HOME="$TMPFS_EMPTY_CARGO_HOME"
+
 assert_tmpfs_allow "an on-disk pre-existing config target-dir is silent" \
     "cargo build" "$TMPFS_CFG/ondisk"
 
@@ -683,6 +714,27 @@ assert_tmpfs_allow "Cargo sees the child config when invoked directly in the chi
 
 assert_tmpfs_allow "Cargo sees the same child config after a quoted cd" \
     'cd "tools with space" && cargo build' "$TMPFS_CFG/repo"
+
+assert_tmpfs_allow "Cargo sees the same disk-backed child config inside a subshell" \
+    '(cd "tools with space" && cargo build)' "$TMPFS_CFG/repo"
+
+assert_tmpfs_deny "Cargo sees the RAM-backed child config inside a subshell" \
+    '(cd rel && cargo build)' "$TMPFS_CFG"
+
+assert_tmpfs_deny "leaving a subshell restores the parent Cargo config" \
+    '(cd "tools with space" && cargo build); cargo build' "$TMPFS_CFG/repo"
+
+assert_tmpfs_allow "a multiline subshell restores the parent cwd after a standalone close" \
+    "$(printf '(\ncd rel\nprintf "literal )"\ncargo build --target-dir disk-target\n)\ncargo build\n')" "$TMPFS_CFG"
+
+assert_tmpfs_allow "a nested subshell restores the outer subshell cwd before Cargo runs" \
+    '(cd "tools with space" && (cd ..); cargo build)' "$TMPFS_CFG/repo"
+
+assert_tmpfs_allow "a subshell on the right side of a pipe keeps its own directory changes" \
+    'printf input | (cd "tools with space" && cargo build)' "$TMPFS_CFG/repo"
+
+assert_tmpfs_allow "a subshell does not export its Cargo home to the parent" \
+    '(export CARGO_HOME=../home); cargo build' "$TMPFS_CFG/plain" CARGO_HOME="$TMPFS_CFG/disk home"
 
 assert_tmpfs_deny "the next Cargo invocation looks up config from its own directory" \
     'cd "tools with space" && cargo build && cd .. && cargo build' "$TMPFS_CFG/repo"
@@ -739,7 +791,7 @@ assert_tmpfs_allow "cd -L overrides the physical shell default" \
     'cd logical-link && set -P && cd -L .. && cargo build --target-dir target'
 
 assert_tmpfs_deny "each config write classifies a relative target against its own destination" \
-    "echo 'target-dir = \"target\"' > .cargo/config.toml; echo 'target-dir = \"target\"' > '$TMPFS_RAM/.cargo/config'"
+    "echo 'build.target-dir = \"target\"' > .cargo/config.toml; echo 'build.target-dir = \"target\"' > '$TMPFS_RAM/.cargo/config'"
 
 assert_tmpfs_allow "a missing target below a link on RAM resolves to disk" \
     "cargo build --target-dir '$TMPFS_RAM/disk-link/missing/nested'"
