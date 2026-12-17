@@ -339,8 +339,7 @@ check "Bash-tool write to main checkout still denied (worktree-write-confinement
 # fallback with equal-or-better coverage. That promise was false for the tmpfs
 # build/scratch-dir deny until #17469: the vendored copy lacked the category
 # the canonical guard has. Run the incident shape through the dispatcher, with
-# a canonical guard that fails probe (c) (today's real-world Repo Skills shape,
-# so the vendored path is the one that runs in every dual-install repo), against
+# a synthetic canonical guard that fails probe (c), against
 # a FIXTURE mount table (a test cannot mount a real tmpfs): the verdict must be
 # a deny from the vendored path's own tmpfs category.
 echo "Case 12: capability-gap canonical guard → a tmpfs-assigned build still denies through the dispatcher's vendored fallback (#17469)"

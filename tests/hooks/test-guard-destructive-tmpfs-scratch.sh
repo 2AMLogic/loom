@@ -1070,17 +1070,17 @@ run_dispatch() {
               bash "$repo/.loom/hooks/guard-destructive.sh" 2>/dev/null || true
 }
 
-# assert_dispatch <verdict: deny|allow> <description> <output>
+# assert_dispatch <verdict: deny|allow> <description> <output> [reason text]
 # The dispatcher is wired exactly as in a consumer repo, so its verdict is
 # read the way Claude Code reads it: no output at all means allow.
 assert_dispatch() {
-    local want="$1" description="$2" out="$3" got="allow"
+    local want="$1" description="$2" out="$3" reason="${4:-}" got="allow"
     TOTAL=$((TOTAL + 1))
     if [[ -n "$out" ]]; then
         got="$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)"
         [[ -n "$got" ]] || got="unparseable"
     fi
-    if [[ "$got" == "$want" ]]; then
+    if [[ "$got" == "$want" && ( -z "$reason" || "$out" == *"$reason"* ) ]]; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
@@ -1137,6 +1137,34 @@ else
     FAIL=$((FAIL + 1))
     echo -e "  ${RED}FAIL${NC}: a canonical guard passing all four probes IS run (dispatcher contract unchanged)"
     echo -e "       Got: $DSP_OUT"
+fi
+
+# CI supplies the checksum-verified v0.29.20 guard used by the superset suite.
+# It passes Quick Install's former check, and the dispatcher requires the
+# additional comment-body marker. Exercise both fresh copy and reinstall.
+if [[ -n "${LOOM_GUARD_SUPERSET_CANONICAL:-}" ]]; then
+    copy_quick_install_hooks() (
+        # shellcheck source=../../defaults/scripts/lib/guard-probes.sh
+        source "$REPO_ROOT/defaults/scripts/lib/guard-probes.sh"
+        # shellcheck source=../install/lib/quick-install-hooks.sh
+        source "$REPO_ROOT/tests/install/lib/quick-install-hooks.sh"
+        info() { :; }
+        success() { :; }
+        warning() { :; }
+        install_hooks_and_cli "$REPO_ROOT" "$1"
+    )
+    for install_mode in fresh reinstall; do
+        quick_repo="$(make_tmpfs_repo '{}')"
+        if [[ "$install_mode" == reinstall ]]; then
+            copy_quick_install_hooks "$quick_repo"
+        fi
+        canonical_dir="$quick_repo/.claude/skills/repo/hooks"
+        mkdir -p "$canonical_dir"
+        cp "$LOOM_GUARD_SUPERSET_CANONICAL" "$canonical_dir/guard-destructive.sh"
+        copy_quick_install_hooks "$quick_repo"
+        assert_dispatch deny "Quick Install ($install_mode) retains the vendored tmpfs guard with pinned Repo Skills" \
+            "$(run_dispatch "$quick_repo" "$TMPFS_INCIDENT")" 'guards.tmpfsScratch:false in .loom/config.json'
+    done
 fi
 
 # ---------------------------------------------------------------------------
