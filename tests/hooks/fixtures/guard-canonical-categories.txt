@@ -18,7 +18,7 @@
 #
 # TO RE-PIN at a re-vendor or a Repo Skills bump, run the check against the
 # new canonical guard:
-#   LOOM_GUARD_CANONICAL=<path/to/canonical/guard-destructive.sh> \
+#   LOOM_GUARD_SUPERSET_CANONICAL=<path/to/canonical/guard-destructive.sh> \
 #     tests/hooks/test-guard-vendored-superset.sh
 # It re-derives the category list from that file and fails on any tag this
 # snapshot does not classify (a NEW upstream category: forward-port it, or

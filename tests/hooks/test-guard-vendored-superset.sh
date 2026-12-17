@@ -21,7 +21,7 @@
 #      the vendored guard. Deleting a category's deny()/ask() call sites from
 #      the vendored file fails the run.
 #   2. Re-pin form (a re-vendor or a Repo Skills bump):
-#        LOOM_GUARD_CANONICAL=<canonical guard> tests/hooks/test-guard-vendored-superset.sh
+#        LOOM_GUARD_SUPERSET_CANONICAL=<canonical guard> tests/hooks/test-guard-vendored-superset.sh
 #      Also reads the canonical guard itself: a rule tag the snapshot does not
 #      classify (a NEW upstream category) fails the run until it is
 #      forward-ported or recorded as a known gap with its tracking issue.
@@ -46,7 +46,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 VENDORED="${LOOM_GUARD_OVERRIDE:-$REPO_ROOT/defaults/hooks/guard-destructive-generic.sh}"
 SNAPSHOT="$HERE/fixtures/guard-canonical-categories.txt"
-CANONICAL="${LOOM_GUARD_CANONICAL:-}"
+CANONICAL="${LOOM_GUARD_SUPERSET_CANONICAL:-}"
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -213,6 +213,7 @@ snap_load() {
         if [[ "$name" == '$'* ]]; then
             [[ "$target" =~ ^[A-Za-z0-9_.-]+$ && -z "$status" ]] || { echo "bad opaque row: $row" >&2; return 1; }
             OPAQUE+="$name"$'\t'"$target"$'\n'
+            KEYS+="$target"$'\n'
         else
             if [[ "$status" == "KNOWN-GAP" ]]; then
                 [[ "$name" =~ ^[A-Za-z0-9_.-]+$ && -z "$target" ]] || { echo "bad known-gap row: $row" >&2; return 1; }
@@ -238,24 +239,26 @@ snap_load() {
 # snapshot. Findings are printed; the caller counts them.
 superset_check() {
     local vendored="$1" canonical="$2"
-    local vtags="" ctags="" row c target status f found problems=0
+    local vtags ctags row c target status f found tag families="" problems=0
     vtags="$(guard_rule_tags "$vendored")"
     if [[ -z "$vtags" ]]; then
         echo "no deny()/ask() rule tags found in $vendored"
         return 1
     fi
 
+    while IFS= read -r tag; do
+        [[ -n "$tag" ]] || continue
+        f="$(family "$tag" "$KEYS")"
+        families+="$f"$'\n'
+    done <<< "$vtags"
+
     while IFS=$'\t' read -r c target status; do
         [[ -n "$c" ]] || continue
         found=""
-        while IFS= read -r tag; do
-            [[ -n "$tag" ]] || continue
-            f="$(family "$tag" "$KEYS")"
-            [[ "$f" == "$target" ]] && { found="$tag"; break; }
-        done <<< "$vtags"
+        if grep -Fxq -- "$target" <<< "$families"; then found=1; fi
         if [[ "$status" == "KNOWN-GAP" ]]; then
             if [[ -n "$found" ]]; then
-                echo "stale known-gap row: the vendored guard now carries '$c' (tag '$found'); delete the row"
+                echo "stale known-gap row: the vendored guard now carries '$c'; delete the row"
                 problems=$((problems + 1))
             else
                 echo "known gap: vendored guard lacks '$c' (recorded, tracked by its issue)"
@@ -267,6 +270,14 @@ superset_check() {
             problems=$((problems + 1))
         fi
     done <<< "$CATS"
+
+    while IFS=$'\t' read -r tag target; do
+        [[ -n "$tag" ]] || continue
+        if ! grep -Fxq -- "$target" <<< "$families"; then
+            echo "vendored guard lacks opaque mapping target '$target' for canonical tag '$tag'"
+            problems=$((problems + 1))
+        fi
+    done <<< "$OPAQUE"
 
     [[ -n "$canonical" ]] || { [[ "$problems" -eq 0 ]]; return; }
 
@@ -308,7 +319,7 @@ superset_check() {
 [[ -r "$VENDORED" ]] || { echo "vendored guard not readable: $VENDORED" >&2; exit 2; }
 [[ -r "$SNAPSHOT" ]] || { echo "snapshot not readable: $SNAPSHOT" >&2; exit 2; }
 if [[ -n "$CANONICAL" && ! -r "$CANONICAL" ]]; then
-    echo "LOOM_GUARD_CANONICAL is set but not readable: $CANONICAL" >&2
+    echo "LOOM_GUARD_SUPERSET_CANONICAL is set but not readable: $CANONICAL" >&2
     exit 2
 fi
 
@@ -441,6 +452,21 @@ if [[ "$rc" -ne 0 ]] && grep -q "unclassified canonical rule tag 'brand-new-upst
     ok "a canonical guard with an unclassified rule tag FAILS the re-pin form"
 else
     no "an unclassified canonical rule tag did not fail the re-pin form"
+    echo -e "       $out"
+fi
+
+# The canonical tag is a variable, so its mapping must point to a family
+# the vendored guard actually emits.
+printf '%s\n' 'deny "BLOCKED: self-test" "$gh_body_rule"' > "$WORK/opaque-canonical.sh"
+guard_rule_tags "$VENDORED" | awk '$0 !~ /^gh-comment-body-literal-at($|[:-])/ {
+    print "deny \"BLOCKED: self-test\" \"" $0 "\""
+}' > "$WORK/no-opaque-target.sh"
+out="$(superset_check "$WORK/no-opaque-target.sh" "$WORK/opaque-canonical.sh")"
+rc=$?
+if [[ "$rc" -ne 0 ]] && grep -Fq "lacks opaque mapping target 'gh-comment-body-literal-at'" <<< "$out"; then
+    ok "a canonical variable tag with a missing vendored mapping target FAILS the check"
+else
+    no "a missing vendored mapping target did not fail the check"
     echo -e "       $out"
 fi
 

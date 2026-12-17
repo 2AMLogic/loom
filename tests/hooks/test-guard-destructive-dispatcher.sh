@@ -52,10 +52,30 @@
 
 set -uo pipefail
 
+# Use the fixture worktree layout and category settings even when this suite
+# is launched by a worker whose session supplies its own overrides.
+unset LOOM_WORKTREE_ROOT LOOM_WORKTREE_PATH LOOM_GUARD_WORKTREE_ISOLATION \
+     LOOM_GUARD_TMPFS_SCRATCH REPO_GUARD_TMPFS_SCRATCH
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DISPATCHER_SRC="$REPO_ROOT/defaults/hooks/guard-destructive.sh"
 GENERIC_SRC="$REPO_ROOT/defaults/hooks/guard-destructive-generic.sh"
+
+# Allocate one owned directory for every fixture. Failed allocations must
+# never send setup or cleanup into the directory that launched the suite.
+FIXTURE_PARENT="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)" || exit 1
+FIXTURE_ROOT="$(mktemp -d "${FIXTURE_PARENT%/}/loom-guard-dispatcher.XXXXXX")" || exit 1
+[[ "$FIXTURE_ROOT" == "${FIXTURE_PARENT%/}"/loom-guard-dispatcher.* && -d "$FIXTURE_ROOT" &&
+   -O "$FIXTURE_ROOT" && ! -L "$FIXTURE_ROOT" ]] || exit 1
+: > "$FIXTURE_ROOT/.dispatcher-fixture" || exit 1
+cleanup() {
+  if [[ -d "$FIXTURE_ROOT" && -O "$FIXTURE_ROOT" && ! -L "$FIXTURE_ROOT" &&
+        -f "$FIXTURE_ROOT/.dispatcher-fixture" ]]; then
+    rm -rf -- "$FIXTURE_ROOT"
+  fi
+}
+trap cleanup EXIT
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -81,11 +101,11 @@ DANGER="rm -r""f /"
 # Build an isolated fake repo; returns its path on stdout.
 make_repo() {
   local repo
-  repo="$(mktemp -d)"
-  mkdir -p "$repo/.loom/hooks" "$repo/.claude/skills/repo/hooks"
-  cp "$DISPATCHER_SRC" "$repo/.loom/hooks/guard-destructive.sh"
-  cp "$GENERIC_SRC" "$repo/.loom/hooks/guard-destructive-generic.sh"
-  chmod +x "$repo/.loom/hooks/"*.sh
+  repo="$(mktemp -d "$FIXTURE_ROOT/repo.XXXXXX")" || return 1
+  mkdir -p "$repo/.loom/hooks" "$repo/.claude/skills/repo/hooks" || return 1
+  cp "$DISPATCHER_SRC" "$repo/.loom/hooks/guard-destructive.sh" || return 1
+  cp "$GENERIC_SRC" "$repo/.loom/hooks/guard-destructive-generic.sh" || return 1
+  chmod +x "$repo/.loom/hooks/"*.sh || return 1
   printf '%s' "$repo"
 }
 
@@ -96,23 +116,10 @@ make_repo() {
 # managed worktree. Used by the #4894 capability-probe regression cases below.
 make_repo_gitwt() {
   local repo
-  repo="$(make_repo)"
-  # Canonicalize (mktemp -d can return a macOS /var/folders symlink whose real
-  # target is /private/var/folders; the guard's git-resolved root is always
-  # the symlink-resolved form, so comparisons must start from the same form).
-  local real_repo
-  real_repo="$(cd "$repo" && pwd -P)"
-  if [[ "$real_repo" != "$repo" ]]; then
-    rm -rf "$repo"
-    repo="$real_repo"
-    mkdir -p "$repo/.loom/hooks" "$repo/.claude/skills/repo/hooks"
-    cp "$DISPATCHER_SRC" "$repo/.loom/hooks/guard-destructive.sh"
-    cp "$GENERIC_SRC" "$repo/.loom/hooks/guard-destructive-generic.sh"
-    chmod +x "$repo/.loom/hooks/"*.sh
-  fi
-  git -C "$repo" init -q >/dev/null 2>&1
-  mkdir -p "$repo/.loom/worktrees/issue-1/src" "$repo/defaults/hooks"
-  : > "$repo/.loom/worktrees/issue-1/.loom-managed"
+  repo="$(make_repo)" || return 1
+  git -C "$repo" init -q >/dev/null 2>&1 || return 1
+  mkdir -p "$repo/.loom/worktrees/issue-1/src" "$repo/defaults/hooks" || return 1
+  : > "$repo/.loom/worktrees/issue-1/.loom-managed" || return 1
   printf '%s' "$repo"
 }
 
@@ -135,18 +142,17 @@ run_dispatcher_json() {
 
 # --- Case 1: canonical absent → vendored generic denies the dangerous payload ---
 echo "Case 1: canonical absent → vendored generic runs"
-REPO="$(make_repo)"
+REPO="$(make_repo)" || exit 1
 OUT="$(run_dispatcher "$REPO" "$DANGER")"
 check "dangerous payload denied via vendored generic" \
   "deny" \
   "$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecision' 2>/dev/null)"
 OUT="$(run_dispatcher "$REPO" "ls -la")"
 check "benign command allowed (empty output)" "" "$OUT"
-rm -rf "$REPO"
 
 # --- Case 2: canonical present but NO marker → still uses vendored generic ---
 echo "Case 2: canonical present without repo#29 marker → vendored generic runs"
-REPO="$(make_repo)"
+REPO="$(make_repo)" || exit 1
 printf '#!/usr/bin/env bash\necho CANON-RAN\nexit 0\n' \
   > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
 chmod +x "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
@@ -156,11 +162,10 @@ check "canonical without marker is NOT run" "" \
 check "dangerous payload still denied via vendored generic" \
   "deny" \
   "$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecision' 2>/dev/null)"
-rm -rf "$REPO"
 
 # --- Case 3: canonical present WITH ALL FOUR markers → dispatcher execs canonical ---
 echo "Case 3: canonical present with repo#29 marker, write-confinement marker, search/jq-mask markers, AND body-literal-at marker → canonical runs"
-REPO="$(make_repo)"
+REPO="$(make_repo)" || exit 1
 # assemble the marker so this file itself has no literal 'repo#29' token
 MARK="repo#""29"
 printf '#!/usr/bin/env bash\n# fixed per %s\n# implements worktree-write-confinement\n# masks --comment|--search and --arg|--argjson\n# denies gh-comment-body-literal-at\necho CANON-RAN\nexit 0\n' "$MARK" \
@@ -169,7 +174,6 @@ chmod +x "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
 OUT="$(run_dispatcher "$REPO" "$DANGER")"
 check "canonical guard is exec'd (all four probes pass)" "CANON-RAN" \
   "$(printf '%s' "$OUT" | grep -o 'CANON-RAN' | head -1)"
-rm -rf "$REPO"
 
 # --- Case 8: canonical has repo#29 + write-confinement but NOT search/jq-mask markers (#5916) → still vendored ---
 # This is the exact real-world shape that motivated #5916: as of this writing
@@ -178,7 +182,7 @@ rm -rf "$REPO"
 # false-DENY `gh --search`/`jq --arg`/`--argjson` commands. Probe (c) closes
 # this the same way probe (b) closed the #4894 gap.
 echo "Case 8: canonical has repo#29 + write-confinement markers but NOT search/jq-mask markers → vendored generic runs (#5916)"
-REPO="$(make_repo)"
+REPO="$(make_repo)" || exit 1
 printf '#!/usr/bin/env bash\n# fixed per %s\n# implements worktree-write-confinement\necho CANON-RAN\nexit 0\n' "$MARK" \
   > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
 chmod +x "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
@@ -188,7 +192,6 @@ check "canonical WITHOUT search/jq-mask markers is NOT run" "" \
 check "dangerous payload still denied via vendored generic" \
   "deny" \
   "$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecision' 2>/dev/null)"
-rm -rf "$REPO"
 
 # --- Case 9: regression AC (#5916) — search/jq-mask capability gap must not defeat #5797/#5803/#5809 ---
 # With a canonical guard that carries repo#29 + write-confinement but NOT the
@@ -198,7 +201,7 @@ rm -rf "$REPO"
 # through the dispatcher, proving the vendored fallback's already-fixed
 # strip_literal_text() ran, not the stub canonical guard.
 echo "Case 9: search/jq-mask capability-gap canonical guard → gh --search + jq pipe command still allowed through dispatcher (#5916 regression)"
-REPO="$(make_repo)"
+REPO="$(make_repo)" || exit 1
 printf '#!/usr/bin/env bash\n# fixed per %s\n# implements worktree-write-confinement\necho CANON-RAN\nexit 0\n' "$MARK" \
   > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
 chmod +x "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
@@ -208,7 +211,6 @@ check "search/jq-mask capability-gap canonical guard is NOT run" "" \
   "$(printf '%s' "$OUT" | grep -o 'CANON-RAN' | head -1)"
 check "gh --search + jq pipe command allowed (not denied) via vendored generic's masking fix" "" \
   "$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecision' 2>/dev/null)"
-rm -rf "$REPO"
 
 # --- Case 10: canonical has probes (a)-(c) but NOT the body-literal-at marker (#5974) → still vendored ---
 # This is the exact real-world shape #5974 identified: a canonical guard can
@@ -216,7 +218,7 @@ rm -rf "$REPO"
 # have ported the `--body @path` literal-string hard deny (issue #4523), so
 # the dispatcher used to exec it anyway and silently drop that protection.
 echo "Case 10: canonical has repo#29 + write-confinement + search/jq-mask markers but NOT the body-literal-at marker → vendored generic runs (#5974)"
-REPO="$(make_repo)"
+REPO="$(make_repo)" || exit 1
 printf '#!/usr/bin/env bash\n# fixed per %s\n# implements worktree-write-confinement\n# masks --comment|--search and --arg|--argjson\necho CANON-RAN\nexit 0\n' "$MARK" \
   > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
 chmod +x "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
@@ -226,7 +228,6 @@ check "canonical WITHOUT body-literal-at marker is NOT run" "" \
 check "dangerous payload still denied via vendored generic" \
   "deny" \
   "$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecision' 2>/dev/null)"
-rm -rf "$REPO"
 
 # --- Case 11: regression AC (#5974) — body-literal-at capability gap must not defeat #4523 ---
 # With a canonical guard that carries probes (a)-(c) but NOT the
@@ -236,7 +237,7 @@ rm -rf "$REPO"
 # run through the dispatcher must still deny — proving the vendored
 # fallback's --body @path hard deny ran, not the stub canonical guard.
 echo "Case 11: body-literal-at capability-gap canonical guard → 'gh pr comment --body @path' still denies through dispatcher (#5974 regression)"
-REPO="$(make_repo)"
+REPO="$(make_repo)" || exit 1
 printf '#!/usr/bin/env bash\n# fixed per %s\n# implements worktree-write-confinement\n# masks --comment|--search and --arg|--argjson\necho CANON-RAN\nexit 0\n' "$MARK" \
   > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
 chmod +x "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
@@ -247,7 +248,6 @@ check "body-literal-at capability-gap canonical guard is NOT run" "" \
 check "'gh pr comment --body @path' still denied via vendored generic's literal-string hard deny" \
   "deny" \
   "$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecision' 2>/dev/null)"
-rm -rf "$REPO"
 
 # --- Case 6: canonical has repo#29 but NOT write-confinement (#4894) → still vendored ---
 # This is the exact Repo Skills 0.7.0 shape that motivated #4894: the version
@@ -255,7 +255,7 @@ rm -rf "$REPO"
 # guard that never implements the Loom-only Bash-tool write-confinement
 # category, silently dropping that coverage. The capability probe closes this.
 echo "Case 6: canonical has repo#29 marker but NOT the write-confinement marker → vendored generic runs (#4894)"
-REPO="$(make_repo)"
+REPO="$(make_repo)" || exit 1
 printf '#!/usr/bin/env bash\n# fixed per %s\necho CANON-RAN\nexit 0\n' "$MARK" \
   > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
 chmod +x "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
@@ -265,7 +265,6 @@ check "canonical WITHOUT write-confinement marker is NOT run" "" \
 check "dangerous payload still denied via vendored generic" \
   "deny" \
   "$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecision' 2>/dev/null)"
-rm -rf "$REPO"
 
 # --- Case 7: regression AC (#4894) — capability gap must not defeat #4178 ---
 # With a canonical guard that carries the version marker but NOT the
@@ -274,7 +273,7 @@ rm -rf "$REPO"
 # produce a deny — proving the vendored fallback's real write-confinement
 # category ran, not the stub canonical guard.
 echo "Case 7: capability-gap canonical guard + managed worktree present → Bash-tool write to main checkout still denies (#4894 regression)"
-REPO="$(make_repo_gitwt)"
+REPO="$(make_repo_gitwt)" || exit 1
 printf '#!/usr/bin/env bash\n# fixed per %s\necho CANON-RAN\nexit 0\n' "$MARK" \
   > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
 chmod +x "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
@@ -284,7 +283,6 @@ check "capability-gap canonical guard is NOT run" "" \
 check "Bash-tool write to main checkout still denied (worktree-write-confinement, #4178)" \
   "deny" \
   "$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecision' 2>/dev/null)"
-rm -rf "$REPO"
 
 # --- Case 12: the vendored fallback carries the tmpfs-scratch-dir category (#17469) ---
 # The dispatcher promises that a canonical guard failing any probe routes to a
@@ -296,11 +294,11 @@ rm -rf "$REPO"
 # a FIXTURE mount table (a test cannot mount a real tmpfs): the verdict must be
 # a deny from the vendored path's own tmpfs category.
 echo "Case 12: capability-gap canonical guard → a tmpfs-assigned build still denies through the dispatcher's vendored fallback (#17469)"
-REPO="$(make_repo)"
+REPO="$(make_repo)" || exit 1
 printf '#!/usr/bin/env bash\n# fixed per %s\n# implements worktree-write-confinement\necho CANON-RAN\nexit 0\n' "$MARK" \
   > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
 chmod +x "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
-MOUNTS_FIXTURE="$(mktemp)"
+MOUNTS_FIXTURE="$(mktemp "$FIXTURE_ROOT/mounts.XXXXXX")" || exit 1
 printf '/dev/sda1 / ext4 rw 0 0\ntmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n' > "$MOUNTS_FIXTURE"
 OUT="$(jq -n --arg cmd "CARGO_TARGET_DIR=/dev/shm/x cargo build" --arg cwd "$REPO" \
     '{tool_input: {command: $cmd}, cwd: $cwd}' \
@@ -315,11 +313,10 @@ check "tmpfs-assigned build still denied via the vendored generic's tmpfs catego
 _tmpfs_reason="$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null)"
 if [[ "$_tmpfs_reason" == *"RAM-backed tmpfs mount"* ]]; then _vf_from=1; else _vf_from=0; fi
 check "the deny is the tmpfs category's own (its reason names the RAM-backed mount)" "1" "$_vf_from"
-rm -rf "$REPO" "$MOUNTS_FIXTURE"
 
 # --- Case 4: neither guard available → fail-open allow (exit 0, no output) ---
 echo "Case 4: no guard available → fail-open allow"
-REPO="$(mktemp -d)"
+REPO="$(mktemp -d "$FIXTURE_ROOT/repo.XXXXXX")" || exit 1
 mkdir -p "$REPO/.loom/hooks"
 cp "$DISPATCHER_SRC" "$REPO/.loom/hooks/guard-destructive.sh"
 chmod +x "$REPO/.loom/hooks/guard-destructive.sh"
@@ -327,7 +324,6 @@ OUT="$(run_dispatcher "$REPO" "$DANGER")"
 RC=$?
 check "no guard → empty output" "" "$OUT"
 check "no guard → exit 0" "0" "$RC"
-rm -rf "$REPO"
 
 
 # --- Case 5: machine-level layout (Epic #3835 Phase 5, #4262) --------------
@@ -337,12 +333,12 @@ rm -rf "$REPO"
 # resolves the repo root itself and passes it via LOOM_PROJECT_ROOT — confirm
 # the dispatcher prefers that over its SCRIPT_DIR-relative fallback.
 echo "Case 5: LOOM_PROJECT_ROOT env fallback resolves canonical guard from a checkout-shaped SCRIPT_DIR"
-CHECKOUT="$(mktemp -d)"
+CHECKOUT="$(mktemp -d "$FIXTURE_ROOT/checkout.XXXXXX")" || exit 1
 mkdir -p "$CHECKOUT/defaults/hooks"
 cp "$DISPATCHER_SRC" "$CHECKOUT/defaults/hooks/guard-destructive.sh"
 cp "$GENERIC_SRC" "$CHECKOUT/defaults/hooks/guard-destructive-generic.sh"
 chmod +x "$CHECKOUT/defaults/hooks/"*.sh
-REPO="$(mktemp -d)"
+REPO="$(mktemp -d "$FIXTURE_ROOT/repo.XXXXXX")" || exit 1
 mkdir -p "$REPO/.claude/skills/repo/hooks"
 MARK="repo#""29"
 printf '#!/usr/bin/env bash\n# fixed per %s\n# implements worktree-write-confinement\n# masks --comment|--search and --arg|--argjson\n# denies gh-comment-body-literal-at\necho CANON-RAN\nexit 0\n' "$MARK" \
@@ -352,7 +348,6 @@ OUT="$(printf '{"tool_input":{"command":"%s"},"cwd":"%s"}\n' "$DANGER" "$REPO" \
   | LOOM_PROJECT_ROOT="$REPO" bash "$CHECKOUT/defaults/hooks/guard-destructive.sh" 2>/dev/null)"
 check "canonical guard resolved via LOOM_PROJECT_ROOT (checkout-shaped SCRIPT_DIR, all four probes pass)" "CANON-RAN" \
   "$(printf '%s' "$OUT" | grep -o 'CANON-RAN' | head -1)"
-rm -rf "$CHECKOUT" "$REPO"
 
 echo ""
 echo "========================================="

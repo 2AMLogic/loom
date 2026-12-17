@@ -42,6 +42,11 @@ CARGO_OFF_REPO=$(make_cargo_repo "$(printf '[build]\ntarget-dir = "/tmp/loom-tes
 CARGO_SYMLINK_LOCAL_REPO=$(make_cargo_symlinked_repo "$(printf '[build]\ntarget-dir = "target"\n')")
 CARGO_SYMLINK_SHARED_REPO=$(make_cargo_symlinked_repo "$(printf '[build]\ntarget-dir = "/tmp/loom-test-shared-cargo-target-6684"\n')")
 
+# These cases exercise Cargo clean's scope policy. Model a disk-backed
+# fixture so a real tmpfs /tmp cannot change their verdicts.
+export REPO_GUARD_MOUNTS_FILE="$CARGO_SHARED_REPO/.cargo/fixture-mounts"
+printf '/dev/fixture / ext4 rw 0 0\n' > "$REPO_GUARD_MOUNTS_FILE"
+
 # --- Hermetic case 1 (acceptance criteria): repo-local target -> no prompt ---
 assert_allow "Cargo clean: no .cargo/config.toml at all (implicit repo-local <repo>/target) allows" \
     "cargo clean" "$CARGO_NOCONFIG_REPO"
@@ -109,6 +114,8 @@ assert_allow_env "LOOM_GUARD_CARGO_CLEAN=0 overrides config-on: shared target-di
 # --- Opt-out must NOT weaken unrelated guards ---
 assert_deny "Cargo clean config-off: rm -rf / still blocked" \
     "rm -rf /" "$CARGO_OFF_REPO"
+
+unset REPO_GUARD_MOUNTS_FILE
 
 # Clean up temp repos created above.
 for _cargo_dir in "$CARGO_NOCONFIG_REPO" "$CARGO_SHARED_REPO" "$CARGO_LOCAL_REL_REPO" "$CARGO_OFF_REPO"; do

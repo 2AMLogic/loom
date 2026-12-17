@@ -43,7 +43,8 @@ DISPATCHER_SRC="$REPO_ROOT/defaults/hooks/guard-destructive.sh"
 # systemd-style tmpfs /tmp has to be caught exactly like /dev/shm is. The
 # other rows each exercise one property of the lookup:
 #   ramfs            classified like tmpfs
-#   /mnt/ram\040disk an octal-escaped space in the mountpoint (must decode)
+#   /mnt/ram\040disk an escaped, disk-backed sibling of /mnt/ram
+#   /mnt/build\040fast an escaped RAM mount under the disk-backed /mnt
 #   /dev/shm, twice  a later mount at the same mountpoint is an overmount
 #                    that shadows the earlier one (ties go to the LAST entry)
 #   /home, /var/tmp  disk-backed rows for the silent cases
@@ -54,8 +55,10 @@ proc /proc proc rw,nosuid,nodev,noexec 0 0
 /dev/sdb1 /var/tmp ext4 rw,relatime 0 0
 tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0
 tmpfs /tmp tmpfs rw,nosuid,nodev,size=8G 0 0
+tmpfs /private/tmp tmpfs rw,nosuid,nodev,size=8G 0 0
 ramfs /mnt/ram ramfs rw,relatime 0 0
-tmpfs /mnt/ram\040disk tmpfs rw,relatime 0 0
+/dev/sdb2 /mnt/ram\040disk ext4 rw,relatime 0 0
+tmpfs /mnt/build\040fast tmpfs rw,relatime 0 0
 /dev/sda2 /home ext4 rw,relatime 0 0
 EOF
 
@@ -95,7 +98,8 @@ assert_tmpfs_deny() {
     TOTAL=$((TOTAL + 1))
     local output
     output=$(run_guard_tmpfs "$cmd" "$cwd" "${@:4}")
-    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+    if jq -e '.hookSpecificOutput | .permissionDecision == "deny" and
+        (.permissionDecisionReason | test("RAM-backed (tmpfs|ramfs) mount"))' <<< "$output" >/dev/null 2>&1; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
@@ -187,7 +191,25 @@ assert_tmpfs_deny "longest-prefix wins: a path under tmpfs /dev/shm is not class
     "CARGO_TARGET_DIR=/dev/shm cargo build"
 
 assert_tmpfs_deny "an octal-escaped space in a mountpoint is decoded before matching" \
-    "CARGO_TARGET_DIR='/mnt/ram disk/t' cargo build"
+    "CARGO_TARGET_DIR='/mnt/build fast/t' cargo build"
+
+assert_tmpfs_deny "the equals flag keeps an escaped space inside its value" \
+    'cargo build --target-dir=/mnt/build\ fast/new'
+
+assert_tmpfs_allow "a quoted assignment selects the disk mount with a space in its name" \
+    'CARGO_TARGET_DIR="/mnt/ram disk/t" cargo build'
+
+assert_tmpfs_allow "a quoted flag operand selects the disk mount with a space in its name" \
+    'cargo build --target-dir "/mnt/ram disk/t"'
+
+assert_tmpfs_allow "joining quoted and unquoted fragments preserves the target path" \
+    'cargo build --target-dir=/mnt/"ram disk"/t'
+
+assert_tmpfs_allow "a quoted TOML assignment selects the disk mount with a space in its name" \
+    'echo "target-dir = \"/mnt/ram disk/t\"" >> .cargo/config.toml'
+
+assert_tmpfs_deny "a quoted TOML assignment selects the RAM mount with a space in its name" \
+    'echo "target-dir = \"/mnt/build fast/t\"" >> .cargo/config.toml'
 
 assert_tmpfs_deny "writing a tmpfs build.target-dir into .cargo/config.toml denies" \
     'echo "target-dir = \"/dev/shm/t\"" >> .cargo/config.toml'
@@ -440,6 +462,64 @@ assert_tmpfs_allow "no config anywhere means cargo's on-disk default: silent" \
 assert_tmpfs_allow "an explicit on-disk --target-dir shadows a tmpfs config target-dir" \
     "cargo build --target-dir $TMPFS_CWD/target" "$TMPFS_CFG/repo"
 
+# Relative paths and Cargo's config lookup use the directory of each
+# invocation. A CLI override has scope only in its own invocation.
+TMPFS_TOOLS="$TMPFS_CFG/repo/tools with space"
+mkdir -p "$TMPFS_TOOLS/.cargo" "$TMPFS_TOOLS/build-output"
+printf '[build]\ntarget-dir = "target"\n' > "$TMPFS_TOOLS/.cargo/config.toml"
+printf 'tmpfs %s tmpfs rw 0 0\n' "${TMPFS_TOOLS// /\\040}/build-output" >> "$TMPFS_FIXTURE_MOUNTS"
+
+assert_tmpfs_allow "Cargo sees the child config when invoked directly in the child" \
+    'cargo build' "$TMPFS_TOOLS"
+
+assert_tmpfs_allow "Cargo sees the same child config after a quoted cd" \
+    'cd "tools with space" && cargo build' "$TMPFS_CFG/repo"
+
+assert_tmpfs_deny "the next Cargo invocation looks up config from its own directory" \
+    'cd "tools with space" && cargo build && cd .. && cargo build' "$TMPFS_CFG/repo"
+
+assert_tmpfs_deny "a disk flag on the first invocation does not shadow config on the second" \
+    'cargo build --target-dir target && cargo build' "$TMPFS_CFG/repo"
+
+assert_tmpfs_deny "an inline disk target on the second invocation does not shadow the first" \
+    'cargo build && CARGO_TARGET_DIR=target cargo build' "$TMPFS_CFG/repo"
+
+assert_tmpfs_allow "the Cargo flag wins over the inline and inherited targets in its segment" \
+    'CARGO_TARGET_DIR=/mnt/ram/build cargo build --target-dir target' "$TMPFS_CWD" CARGO_TARGET_DIR=/dev/shm/ambient
+
+assert_tmpfs_allow "an exported disk target replaces the inherited target for later segments" \
+    'export CARGO_TARGET_DIR=target && cargo build' "$TMPFS_CWD" CARGO_TARGET_DIR=/dev/shm/ambient
+
+assert_tmpfs_deny "a relative flag resolves inside the directory reached by cd" \
+    'cd "tools with space" && cargo build --target-dir build-output/new' "$TMPFS_CFG/repo"
+
+assert_tmpfs_deny "a relative inherited target also resolves inside the directory reached by cd" \
+    'cd "tools with space" && cargo build' "$TMPFS_CFG/repo" CARGO_TARGET_DIR=build-output/new
+
+# Fixtures contain real symlinks but only simulated mount types.
+TMPFS_RAM="$TMPFS_WORK/ram-mount"
+mkdir -p "$TMPFS_RAM"
+printf 'tmpfs %s tmpfs rw 0 0\n' "${TMPFS_RAM// /\\040}" >> "$TMPFS_FIXTURE_MOUNTS"
+ln -s "$TMPFS_CWD" "$TMPFS_RAM/disk-link"
+ln -s "$TMPFS_RAM" "$TMPFS_CWD/ram-link"
+ln -s "$TMPFS_TOOLS" "$TMPFS_RAM/tools-link"
+ln -s "$TMPFS_CFG/anc/a/b" "$TMPFS_CWD/ancestor-link"
+
+assert_tmpfs_allow "a missing target below a link on RAM resolves to disk" \
+    "cargo build --target-dir '$TMPFS_RAM/disk-link/missing/nested'"
+
+assert_tmpfs_deny "the mount is read from the physical parent of a missing target" \
+    'cargo build --target-dir ram-link/missing/nested'
+
+assert_tmpfs_allow "the cwd alias and target share the same physical RAM mount" \
+    "cargo build --target-dir '$TMPFS_RAM/missing'" "$TMPFS_CWD/ram-link"
+
+assert_tmpfs_allow "a symlinked cwd finds the child config at its physical location" \
+    'cargo build' "$TMPFS_RAM/tools-link"
+
+assert_tmpfs_deny "a symlinked cwd finds config in a physical ancestor" \
+    'cargo build' "$TMPFS_CWD/ancestor-link"
+
 # The deny must name the config FILE, since that is what has to be edited.
 TOTAL=$((TOTAL + 1))
 _tmpfs_cfg_msg=$(run_guard_tmpfs "cargo build" "$TMPFS_CFG/repo" \
@@ -470,7 +550,7 @@ assert_tmpfs_allow "echo cargo build is not a cargo invocation" \
 assert_tmpfs_allow "a non-cargo command in a repo with a tmpfs config target-dir is silent" \
     "ls -la" "$TMPFS_CFG/repo"
 
-# …and the prefixes tmpfs_scratch_assignments() steps over are stepped over
+# …and the prefixes tmpfs_command_targets() steps over are stepped over
 # here too, so the anchor must not weaken the positives.
 assert_tmpfs_deny "an env-prefixed bare cargo build still resolves the ambient value" \
     "env cargo build" "$TMPFS_CWD" CARGO_TARGET_DIR=/dev/shm/x
@@ -531,21 +611,21 @@ assert_tmpfs_allow "config-off: a disk-backed assignment stays silent" \
 
 # --- Opting out must NOT weaken any other guard ----------------------------
 
-assert_tmpfs_deny "config-off: the catastrophic floor still blocks" \
+assert_deny "config-off: the catastrophic floor still blocks" \
     "$DANGER" "$TMPFS_OFF_REPO"
 
-assert_tmpfs_deny "config-off: force-push to main still blocked" \
+assert_deny "config-off: force-push to main still blocked" \
     "git push --force origin main" "$TMPFS_OFF_REPO"
 
-assert_tmpfs_deny "config-off: gh repo delete still blocked" \
+assert_deny "config-off: gh repo delete still blocked" \
     "gh repo delete myrepo --yes" "$TMPFS_OFF_REPO"
 
 # The neighbouring cargo category keeps its own toggle.
 _cargo_home_shared="$TMPFS_WORK/shared-cargo-home"
 mkdir -p "$_cargo_home_shared"
 printf '[build]\ntarget-dir = "%s/shared-target"\n' "$TMPFS_WORK" > "$_cargo_home_shared/config.toml"
-assert_tmpfs_deny "config-off: the cargo-clean-scope deny is untouched (its own toggle)" \
-    "cargo clean" "$TMPFS_ABSENT_REPO" CARGO_HOME="$_cargo_home_shared"
+assert_deny_env "config-off: the cargo-clean-scope deny is untouched (its own toggle)" \
+    "CARGO_HOME=$_cargo_home_shared" "cargo clean" "$TMPFS_OFF_REPO"
 
 # --- Env: each spelling disables the category ------------------------------
 
@@ -585,11 +665,11 @@ assert_tmpfs_deny "an unrecognized toggle value leaves the guard on" \
 
 # --- Env opt-out must NOT weaken any other guard ---------------------------
 
-assert_tmpfs_deny "env-off: the catastrophic floor still blocks" \
-    "$DANGER" "$TMPFS_ABSENT_REPO" LOOM_GUARD_TMPFS_SCRATCH=0
+assert_deny_env "env-off: the catastrophic floor still blocks" \
+    LOOM_GUARD_TMPFS_SCRATCH=0 "$DANGER" "$TMPFS_ABSENT_REPO"
 
-assert_tmpfs_deny "env-off: force-push to main still blocked" \
-    "git push --force origin main" "$TMPFS_ABSENT_REPO" LOOM_GUARD_TMPFS_SCRATCH=0
+assert_deny_env "env-off: force-push to main still blocked" \
+    LOOM_GUARD_TMPFS_SCRATCH=0 "git push --force origin main" "$TMPFS_ABSENT_REPO"
 
 for _tmpfs_dir in "$TMPFS_OFF_REPO" "$TMPFS_ON_REPO" "$TMPFS_ABSENT_REPO" "$TMPFS_BAD_REPO"; do
     [[ -n "$_tmpfs_dir" && "$_tmpfs_dir" != "/" && -d "$_tmpfs_dir/.loom" ]] && rm -rf "$_tmpfs_dir"
@@ -705,7 +785,7 @@ echo ""
 echo -e "${YELLOW}--- tmpfs-scratch-dir: fail closed on a failed awk pass (#16331) ---${NC}"
 # ---------------------------------------------------------------------------
 
-# tmpfs_scratch_assignments() is an awk pass. A broken awk must not read as
+# tmpfs_command_targets() is an awk pass. A broken awk must not read as
 # "no assignment": the status reaches _mask_failed and the final ALLOW
 # refuses, naming the pass.
 TMPFS_STUB_DIR="$TMPFS_WORK/stub-awk"
@@ -718,12 +798,12 @@ _tmpfs_out=$(make_input "TMPDIR=/dev/shm/s make" "$TMPFS_CWD" \
 TOTAL=$((TOTAL + 1))
 if printf '%s' "$_tmpfs_out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
    printf '%s' "$_tmpfs_out" | jq -r '.hookSpecificOutput.permissionDecisionReason // ""' 2>/dev/null \
-       | grep -q 'tmpfs_scratch_assignments'; then
+       | grep -q 'tmpfs_command_targets'; then
     PASS=$((PASS + 1))
-    echo -e "  ${GREEN}PASS${NC}: a broken awk denies masker-failed and names tmpfs_scratch_assignments"
+    echo -e "  ${GREEN}PASS${NC}: a broken awk denies masker-failed and names tmpfs_command_targets"
 else
     FAIL=$((FAIL + 1))
-    echo -e "  ${RED}FAIL${NC}: a broken awk denies masker-failed and names tmpfs_scratch_assignments"
+    echo -e "  ${RED}FAIL${NC}: a broken awk denies masker-failed and names tmpfs_command_targets"
     echo -e "       Got: $_tmpfs_out"
 fi
 

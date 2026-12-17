@@ -297,13 +297,13 @@ assert_stub_deny_reason "A force-op:*: masker-failed names parse_force_ops" \
     "git reset --hard HEAD~1" "$TEST_REPO" 'masker-failed.*parse_force_ops'
 assert_stub_deny_reason "A cargo-clean-scope-outside-repo: masker-failed names cargo_clean_scope_match" \
     "cargo clean" "$MF_CARGO_REPO" 'masker-failed.*cargo_clean_scope_match'
-assert_stub_deny_reason "A tmpfs-scratch-dir: masker-failed names tmpfs_scratch_assignments" \
-    "CARGO_TARGET_DIR=/dev/shm/x cargo build" "$TEST_REPO" 'masker-failed.*tmpfs_scratch_assignments' \
+assert_stub_deny_reason "A tmpfs-scratch-dir: masker-failed names tmpfs_command_targets" \
+    "CARGO_TARGET_DIR=/dev/shm/x cargo build" "$TEST_REPO" 'masker-failed.*tmpfs_command_targets' \
     REPO_GUARD_MOUNTS_FILE="$MF_TMPFS_MOUNTS"
 # ...and the ambient path's command-word anchor, on a bare `cargo` invocation
-# that carries no assignment for tmpfs_scratch_assignments() to find.
-assert_stub_deny_reason "A tmpfs-scratch-dir (ambient): masker-failed names tmpfs_cargo_command_present" \
-    "cargo build" "$TEST_REPO" 'masker-failed.*tmpfs_cargo_command_present' \
+# whose segment requests an ambient target lookup.
+assert_stub_deny_reason "A tmpfs-scratch-dir (ambient): masker-failed names tmpfs_command_targets" \
+    "cargo build" "$TEST_REPO" 'masker-failed.*tmpfs_command_targets' \
     REPO_GUARD_MOUNTS_FILE="$MF_TMPFS_MOUNTS"
 # Ask sites whose parser failed: denied rather than silently allowed. In a
 # headless session an ask blocks anyway, so deny is the same outcome with a
