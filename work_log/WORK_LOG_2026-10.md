@@ -2,6 +2,161 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-17
+
+- **Issue #12704** (closed): Step tick: remember captain cooldowns on the host so a tick skips cooled-down items instead of re-asking the captain
+- **PR #12710**: feat: arm a step cooldown from a captain cooldown refusal's retry_after_s
+- **PR #12705**: feat: add champion.outOfBandAcGate switch for the out-of-band AC hold
+- **PR #12706**: docs: define fleet, local daemon, and operator-directed modes
+- **Issue #12634** (closed): WORK_LOG archival (2/4): Guide runs rotation with archive-aware dedup, staging and batching
+- **PR #12680**: feat(guide): rotate WORK_LOG into archives in Document Maintenance
+- **Issue #12668** (closed): Dedupe logical_cwd/same_dir helpers copied across daemon_start and daemon_update
+- **PR #12693**: refactor: share logical_cwd/same_dir helpers across daemon_start, daemon_update and worktree cleanup
+- **Issue #12691** (closed): judge.md cites bare `forge wait-checks`; only `loom-daemon forge wait-checks` resolves
+- **PR #12695**: fix: qualify bare forge wait-checks in Judge/Doctor prompts and lint it
+- **Issue #12694** (closed): deep_clean: a per-workspace keepBuildArtifacts setting honoured by the disk-pressure path, not just wrapper scripts
+- **PR #12697**: feat(clean): add clean.keepBuildArtifacts opt-out for primary-checkout sweeps
+- **Issue #12681** (closed): Dedupe identical pass()/fail() helpers copied into ~100 test suites via lib/assert.sh
+- **PR #12687**: test: dedupe pass()/fail() helpers into lib/assert.sh
+- **Issue #12699** (closed): Remove orphaned role_tick_targets test fixtures (reader deleted in 1fb64a154)
+- **PR #12702**: chore: remove orphaned role_tick_targets test fixtures
+- **Issue #12700** (closed): Step tick: captain_cooldown refusals spend the tick's passes, so every tick stops at pass_limit with slots empty
+- **PR #12701**: step tick: captain refusals are free passes on their own bound (#12700)
+- **PR #12698**: docs: design restore of previous daemon binary on failed roll
+- **Issue #12676** (closed): Remove 49 redundant assert_* copies in 35 test suites that already source lib/assert.sh
+- **PR #12685**: refactor: drop shadowing assert helpers from suites sourcing lib/assert.sh
+- **Issue #12635** (closed): WORK_LOG archival (3/4): WORK_PLAN archival that never hides open work
+- **PR #12674**: feat: marker-driven WORK_PLAN archival for work-docs --plan
+- **Issue #12050** (closed): Design captain-owned fleet coordination before removing later peer-claim safeguards
+- **PR #12690**: docs: add ADR-0027 captain-owned fleet coordination design
+- **Issue #12667** (closed): Export merge.queue.observed and on-change queue-regime snapshot
+- **PR #12669**: feat: export the observed merge queue to OTLP as merge.queue.observed
+- **Issue #12664** (closed): Remove 15 orphaned pub helpers in loom-daemon with no callers
+- **PR #12673**: refactor: remove 15 orphaned pub helpers from loom-daemon
+- **Issue #11441** (closed): Fleet policy lives in fleet-gitops only: move runtimes/autonomous policy out of committed .loom/config.json (tier 2 silently shadows the fleet tier)
+- **PR #12688**: jev_merge_risk: sync BLAST_RADIUS_RED with the #12678 axis-table edit (main CI red)
+- **Issue #12677** (closed): Champion criterion #2: a vetted CI-workflow change is not red on blast radius (operator ruling)
+- **PR #12678**: Champion criterion #2: a vetted CI-workflow change is not red on blast radius
+- **PR #12663**: fix: classify GitHub's snake_case merge-queue removal reasons
+- **PR #12660**: Champion: critical-files-only standing authorization (criticalFilesOnly)
+- **PR #12659**: feat: export merge-queue records to OTLP as merge_queue.event
+- **Issue #12661** (closed): Merge-queue removal classifier misses GitHub's snake_case reasons: checks_timed_out → Unknown → loom:operator
+- **Issue #12648** (closed): Champion: a critical-files-only standing authorization (waive #3 for named critical files, keep #2 judgment for the rest)
+- **PR #12657**: fix: log tick-deadline listing stops at debug in the intake singleton
+- **PR #12654**: fix: resolve the loom-ui floor incident when an alerted stall is dropped
+- **Issue #12652** (closed): fleet.floor-unsatisfiable never posts Resolved after the host rolls (set_basis drops the stored alert)
+- **Issue #12650** (closed): intake_reconcile singleton: treat TickDeadlineReached like ReadShed on listing
+- **Issue #12633** (closed): WORK_LOG archival (1/4): archive layout and a content-preserving loom-daemon rotation verb
+- **PR #12651**: test: measure guard engines across all suites and the install matrix
+- **PR #12647**: feat: add work-docs archive/check verbs to rotate WORK_LOG.md
+- **PR #12644**: refactor: remove orphaned park_record helpers
+- **PR #12642**: fix: give the tick-deadline deferral its own outcome and wording
+- **Issue #12643** (closed): Remove orphaned park_record helpers: drop_blockers, has_qualified_ref, has_record
+- **Issue #12641** (closed): step_ledger: the work-finder tick-deadline deferral reuses the reader-shed wording ("reader budget low until <now>")
+- **Issue #12456** (closed): [ci-daily] Session and Private-Workspace Docker Fixtures (unfiltered)
+- **Issue #12455** (closed): [ci-daily] Full Suite (clean, unpartitioned)
+- **Issue #12093** (closed): Simplify: retire the dispatch-inert tier:* axis (Level::of ignores it; no consumer) — it only adds confusion beside the real priority labels
+- **Issue #12051** (closed): pass_shard: run the stale-blocked release pass and fleet.state listings on one host per repo
+- **PR #12646**: chore: remove orphaned observability::cycle_guard module
+- **PR #12640**: Route reads for pinned checkouts and managed-checkout resync to readers (closes #12630)
+- **PR #12625**: fix: close feature/issue-N on merge without a closing keyword and block claims on merged branch PRs
+- **PR #12624**: feat: refuse approvals made against a stale read of the PR or linked-issue spec
+- **PR #12623**: feat: record the Champion step outcome on the released PR lease
+- **PR #12622**: refactor: remove unused daily-velocity query chain
+- **PR #12620**: refactor: remove unread CheckRun actions_run_id/actions_job_id
+- **PR #12617**: write_scope: check a write with the same per-owner credential that performs it (closes #12606)
+- **PR #12629**: test: cover update-tools subject and symlinked sources in resync lineage guard
+- **PR #12628**: fix(step_end): target the item's repo in the spawn-refusal ledger write
+- **PR #12627**: docs: rewrite health guide and align release docs with generated notes
+- **PR #12608**: feat: ignore CHANGELOG-only conflicts in merge sequencing and explain held followers
+- **PR #12605**: fix: find a custom-socket daemon via /proc and report a missing socket accurately
+- **PR #12603**: refactor: remove test-only parse_launch_tap_after reader
+- **PR #12602**: docs: design loom-guard extraction with dual-engine guard comparison tool
+- **PR #12600**: test: pin write-confinement containment and interpreter-heredoc allow cases
+- **PR #12598**: feat: read Champion standing authorizations from the resolved effective config
+- **PR #12586**: fix: fail closed on an unverified issue-sweep lease order and a shed PR label read
+- **Issue #12645** (closed): Remove orphaned observability::cycle_guard (sole consumer deleted in #11098)
+- **Issue #12630** (closed): Readers: gate reads shed as 'no reader can serve' while reader installations have GitHub-reported headroom (per-host bucket accounting)
+- **Issue #12621** (closed): step_end::record_refusal: build its forge with the item's repo so owner-only cross-owner refusal writes use the repo owner's writer
+- **Issue #12618** (closed): resync guard: decide local divergence by content at loom_commit, not by last-commit subject
+- **Issue #12616** (closed): Champion merge step releases its lease on an approved, green PR without merging or saying why
+- **Issue #12615** (closed): Merged feature/issue-N PR without a closing keyword leaves issue N open and re-dispatchable
+- **Issue #12614** (closed): Judge approves against a stale read: re-check for operator comments / issue rescopes made during review before posting a verdict
+- **Issue #12609** (closed): Remove unread CheckRun actions_run_id/actions_job_id fields and parsers
+- **Issue #12606** (closed): Re-eval ladder marker writes refused on cross-owner repos since 0.19.1177: wrong installation credential
+- **Issue #12597** (closed): CLI over a plain ssh session can't find the running daemon ("Is the daemon running?") without LOOM_SOCKET_PATH/LOOM_WORKSPACE
+- **Issue #12596** (closed): Worktree-isolation guard: false positives on out-of-repo paths containing the repo dir name, and on heredoc open() in python -
+- **Issue #12595** (closed): Merge sequencing: follower stays loom:sequenced behind a loom:blocked predecessor; CHANGELOG-only overlap shouldn't serialise
+- **Issue #12592** (closed): Remove parse_launch_tap_after: test-only reader in launch_record.rs
+- **Issue #12591** (closed): Champion standing authorizations: read the resolved effective config, not only the committed .loom/config.json
+- **Issue #12571** (closed): Follow-ups to #12564: fail-closed issue-sweep lease tie-break; no relabel on a shed label read; break-glass docs; stronger test
+- **Issue #12569** (closed): Remove dead daily-velocity query chain in activity/stats
+- **Issue #9725** (closed): docs: generated release notes, historical CHANGELOG and current health guide
+- **PR #12593**: test: cover a match on a non-first forbiddenDiffPatterns entry
+- **Issue #12607** (closed): 1177: write-scope guard refuses step_ledger ladder writes as 'not in this App installation' after reads moved to readers
+- **Issue #12590** (closed): Champion standing authorization: test a hit on a non-first forbiddenDiffPatterns entry (follow-up to #12529)
+- **Issue #11332** (closed): A real fleet commit is authored as the test-fixture identity Loom CI <ci@loom.test>
+- **Issue #10862** (closed): Issue body rewritten mid-build is invisible to the in-flight Builder and to the Judge: stale-spec PR approved and merged
+- **PR #12588**: Make every daemon read reader-only, whatever builder made it (#12584)
+- **PR #12587**: fix: treat merged group predecessor as satisfied; skip unchanged group statuses
+- **PR #12583**: fix: make merge-queue handoff idempotent and refuse a writer that cannot post statuses
+- **PR #12582**: fix: retry once when a merge-group failure is lost infrastructure
+- **PR #12581**: fix: give a no-progress hold refusal its own captain_cooldown reason
+- **PR #12580**: feat(workspace_resync): open a resync PR when the default branch refuses a direct push
+- **PR #12577**: fix(checkout_ff): reuse the cached remote head on network-off freshness passes
+- **PR #12576**: refactor: remove unused DaemonError constructors and ErrorCode constants
+- **PR #12575**: feat(ram_peaks): report Config as scope-memory limit source
+- **PR #12560**: fix: post pending, not failure, when the merge-queue enqueue fails
+- **PR #12557**: feat: judge reconciles current linked-issue spec before approving
+- **PR #12542**: refactor: share one paginated fetch helper for guide work-log issues and PRs
+- **PR #12538**: refactor: remove attended-session telemetry emitters
+- **PR #12529**: feat: let a Champion standing authorization cover critical files with mechanical exclusions
+- **PR #12477**: fix: gate approvals on comment-posted changes-requested verdicts
+- **PR #12428**: feat: show a read-only host update state in status and tick records
+- **PR #12268**: refactor: retire the operator-presence hook path (daemon records only its own work)
+- **PR #12155**: feat: warn when effective git user.email is a fixture address
+- **PR #12561**: fix: hold CI-waiting steps briefly and attribute the no-progress metric exactly
+- **PR #12562**: fix: make 'loom update --help' side-effect free
+- **PR #12564**: Daemon reads are reader-only: no writer pins on claim/guard/verdict reads (closes #12555)
+- **PR #12566**: fix: stop treating a bare Out of Scope heading as Champion follow-on work
+- **PR #12543**: refactor: remove unwired Rust uninstall helpers from init scaffolding
+- **PR #12544**: refactor: remove unused activity self-tuning module
+- **PR #12545**: test: dedupe HostHealthRecord literals behind baseline_host_health()
+- **PR #12547**: fix: place frozen opt-out comment directly above epic child query
+- **PR #12550**: feat: record run-state IPC callers and link daemon.exit to the request
+- **PR #12531**: test: share gh_invocation stub/rows_after/calls helpers in one test_support module
+- **PR #12532**: fix: exclude merge-authorization context from wait-checks verdict
+- **PR #12549**: HOTFIX: captain-side no-progress cooldown so champion steps stop looping across hosts
+- **Issue #12585** (closed): group-check fails a merge group once a PR ahead of it merges ('authorization store unavailable: PR is merged'), and reposts pending every pass
+- **Issue #12584** (closed): Writer still serves reads after #12564: fleet_store sync, pr-lease CLI, comment.api_get and a few others
+- **Issue #12579** (closed): Merge-queue handoff from a credential that can't post statuses revokes another identity's live grant and dequeues the PR
+- **Issue #12573** (closed): Merge queue: a group CI job cancelled by a lost runner is classified check-failure, routing a green PR to Doctor and refusing re-enqueue
+- **Issue #12572** (closed): Auto-resync is refused by a merge_queue ruleset on main (GH013) and the repo stays on an old Loom version
+- **Issue #12567** (closed): Remove unused DaemonError constructors and ErrorCode constants in errors.rs
+- **Issue #12565** (closed): checkout.freshness: reuse the cached remote head on passes that skip the network
+- **Issue #12554** (closed): Merge queue: a transient handoff failure leaves loom/merge-authorization=failure, so re-approving the same head is routed to Doctor as a CI failure
+- **Issue #12540** (closed): Finish stale TODO(#12246): scope-memory telemetry never reports LimitSource::Config
+- **Issue #12536** (closed): Telemetry: daemon work only — remove CLI emitters attended sessions use (usage-record, attended session.output, any others)
+- **Issue #12535** (closed): Dedupe fetch_merged_prs_complete / fetch_closed_issues_complete in guide.md
+- **Issue #12528** (closed): Champion: let an operator standing authorization cover criterion #3 (critical files), with mechanical exclusions; one-way = on merge/roll only
+- **Issue #12475** (closed): Judge re-review ignores prior changes-requested verdicts posted as comments (review-reconciliation reads formal reviews only)
+- **Issue #12420** (closed): status/gauges: expose host state H0-H7, target and its source, and per-workspace W state
+- **Issue #12121** (closed): Telemetry: daemon derives operator.presence and in-session sweep.* from observed sessions
+- **Issue #12558** (closed): loom update --help rebuilds the user MCP bundle before printing help
+- **Issue #12555** (closed): Writer still serves in-process daemon reads: claim/guard/verdict lease, comment and timeline reads (follow-up to #12394/#12412)
+- **Issue #11761** (closed): Keep-it-simple beyond Curator: Judge and Champion gate on unjustified complexity; Curator checks 'already covered' first (follow-up to #11662)
+- **Issue #12509** (closed): Prompt-tree telemetry for attended sessions: report checkout commit and commits behind GitHub's tip, not only on daemon role ticks
+- **Issue #12530** (closed): Remove test-only remove_loom_hooks/remove_loom_permissions from init scaffolding
+- **Issue #12537** (closed): Remove unused activity self-tuning module (tuning.rs): WIP never integrated
+- **Issue #12534** (closed): Dedupe HostHealthRecord test literals behind one baseline constructor
+- **Issue #12416** (closed): main CI red: every_role_queue_query_excludes_frozen flags champion-common.md:283 (#10935)
+- **Issue #12546** (closed): Telemetry gap: daemon run-state IPC (pause/drain/stop/restart) records no caller identity; exit says only requested_by ipc-drain / unknown
+- **Issue #12523** (closed): Consolidate duplicated gh_invocation test helpers (stub, rows_after, calls)
+- **Issue #12553** (closed): Fix stale 'daemon-derived presence' comments left by #12268
+- **Issue #12556** (closed): Writer still serves in-process step claim/guard/verdict reads (lease comments, PR timeline, PR comments): #12394 follow-up
+- **Issue #12526** (closed): Merge-queue deadlock: approval gate (forge wait-checks) waits on loom/merge-authorization, which is only posted after approval
+- **Issue #12541** (closed): HOTFIX: champion steps loop across hosts; add captain-side no-progress cooldown
+
 ### 2026-10-16
 
 - **PR #12520**: fix: make MCP pre-flight smoke-test bound configurable and skip rebuild on timeout
