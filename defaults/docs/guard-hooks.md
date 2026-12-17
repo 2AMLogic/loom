@@ -1045,9 +1045,12 @@ What is classified — by the resolved path's **mount fs type** (`tmpfs` or
 
 Cargo checks `--target-dir` first, followed by `CARGO_TARGET_DIR`, `--config`,
 `CARGO_BUILD_TARGET_DIR`, and the nearest config file that sets the target.
+The config reader accepts padded build table headers and CRLF line endings.
+When a literal `printf` replaces a config immediately before `&& cargo …`,
+the build uses the replacement if Cargo selects that file.
 Cleanup stays governed by the Cargo clean scope policy. Inspection commands
-such as `cargo --version` skip the target check. The guard reads Cargo's
-options regardless of where shell redirections occur.
+such as `cargo --color always metadata` skip the target check. The guard
+reads Cargo's options regardless of where shell redirections occur.
 
 Each invocation uses its effective `CARGO_HOME` and the working directory
 reached by preceding literal `cd` commands. A parenthesized subshell starts

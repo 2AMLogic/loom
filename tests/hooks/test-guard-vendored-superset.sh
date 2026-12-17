@@ -157,9 +157,9 @@ PINNED=""
 trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; printf '%s' "${s%"${s##*[![:space:]]}"}"; }
 
 snap_load() {
-    local line raw row name target status
+    local snapshot="$1" raw row name target status
     CATS=""; OPAQUE=""
-    PINNED="$(sed -n 's|^#   \(2AMLogic/repo@[0-9a-f]*\).*(tag \(v[0-9.]*\))$|\1 (\2)|p' "$SNAPSHOT" | head -1)"
+    PINNED="$(sed -n 's|^#   \(2AMLogic/repo@[0-9a-f]*\).*(tag \(v[0-9.]*\))$|\1 (\2)|p' "$snapshot" | head -1)"
     while IFS= read -r raw || [[ -n "$raw" ]]; do
         # A known-gap row keeps its tracking issue, which the comment strip
         # below would otherwise eat (`#17472`).
@@ -191,7 +191,7 @@ snap_load() {
             fi
             CATS+="$name"$'\t'"$target"$'\t'"$status"$'\n'
         fi
-    done < "$SNAPSHOT"
+    done < "$snapshot"
     [[ -n "$PINNED" && -n "$CATS" ]]
 }
 
@@ -304,7 +304,7 @@ echo -e "${YELLOW}=== vendored guard is a superset of the canonical guard's cate
 echo ""
 
 # --- 1. The snapshot parses and names its pinned upstream revision -----------
-if snap_load; then
+if snap_load "$SNAPSHOT"; then
     ok "snapshot parses; pinned to $PINNED"
 else
     no "snapshot does not parse: $SNAPSHOT"
@@ -399,21 +399,28 @@ else
     fi
 fi
 
-# A vendored copy that carries the recorded known gap must fail on the stale
-# row, so an exception cannot linger after the forward-port lands.
-awk '{ print } /"catastrophic:\$pattern"/ && !done { print "deny \"BLOCKED: self-test\" \"catastrophic-dequoted:$pattern\""; done = 1 }' \
-    "$VENDORED" > "$WORK/gap-closed.sh" || exit 2
-if grep -q 'catastrophic-dequoted' "$WORK/gap-closed.sh"; then
-    out="$(superset_check "$WORK/gap-closed.sh" "" )"
-    rc=$?
-    if [[ "$rc" -ne 0 ]] && grep -q 'stale known-gap row' <<< "$out"; then
-        ok "a vendored guard that closes the recorded known gap FAILS on the stale row"
-    else
-        no "a closed known gap did not fail on its stale row"
-        echo -e "       $out"
-    fi
+# Check the gap lifecycle with a synthetic inventory. Real gaps can close
+# and their snapshot rows can become required without changing this test.
+cat > "$WORK/gap-snapshot.txt" <<'EOF' || exit 2
+#   2AMLogic/repo@abc (tag v0.0.0)
+fixture-required
+fixture-gap  # KNOWN-GAP #1
+EOF
+printf 'deny "BLOCKED: self-test" "fixture-required:probe"\n' > "$WORK/gap-open.sh" || exit 2
+cp "$WORK/gap-open.sh" "$WORK/gap-closed.sh" || exit 2
+printf 'deny "BLOCKED: self-test" "fixture-gap:probe"\n' >> "$WORK/gap-closed.sh" || exit 2
+if (snap_load "$WORK/gap-snapshot.txt" && superset_check "$WORK/gap-open.sh" "") >/dev/null; then
+    ok "an absent category recorded as a known gap passes the check"
 else
-    no "self-test could not stage the closed-gap fixture (catastrophic:\$pattern call site not found)"
+    no "an absent category recorded as a known gap failed the check"
+fi
+out="$(snap_load "$WORK/gap-snapshot.txt" && superset_check "$WORK/gap-closed.sh" "")"
+rc=$?
+if [[ "$rc" -ne 0 ]] && grep -Fq "stale known-gap row: the vendored guard now carries 'fixture-gap'" <<< "$out"; then
+    ok "a vendored guard that closes a known gap FAILS on the stale row"
+else
+    no "a closed known gap did not fail on its stale row"
+    echo -e "       $out"
 fi
 
 # A canonical guard with a tag the snapshot has never seen — a new upstream

@@ -13925,9 +13925,10 @@ rm_scope_literal_same_command_resolve() {
 # inside [build]. A table header in the payload settles the context.
 _CARGO_TOML_TARGET_AWK='
 function cargo_toml_target(line, fragment,   value) {
+    sub(/\r$/, "", line)
     if (line ~ /^[ \t]*\[/) {
         cargo_toml_table = 1
-        cargo_toml_in_build = line ~ /^[ \t]*\[build\][ \t]*(#.*)?$/
+        cargo_toml_in_build = line ~ /^[ \t]*\[[ \t]*(build|"build"|\047build\047)[ \t]*\][ \t]*(#.*)?$/
         return ""
     }
     if (!cargo_toml_table && sub(/^[ \t]*build[ \t]*\.[ \t]*target-dir[ \t]*=[ \t]*/, "", line))
@@ -13940,6 +13941,60 @@ function cargo_toml_target(line, fragment,   value) {
         return substr(value, 2, RLENGTH - 2)
     sub(/[ \t]*(#.*)?$/, "", value)
     return value
+}
+
+# A replacement can supersede the on-disk value only when the complete
+# payload proves a single literal target. Other TOML constructs still go
+# through the ordinary write scan.
+function cargo_replacement_target(payload,   lines, count, k, line, target) {
+    if (payload ~ /[\\$`]/) return ""
+    cargo_toml_table = cargo_toml_in_build = 0
+    count = split(payload, lines, "\n")
+    for (k = 1; k <= count; k++) {
+        line = lines[k]
+        sub(/\r$/, "", line)
+        if (line ~ /^[ \t]*(#.*)?$/) continue
+        if (line ~ /^[ \t]*\[/ && !cargo_toml_table && target == "") {
+            cargo_toml_target(line, 0)
+            if (!cargo_toml_in_build) return ""
+            continue
+        }
+        if (target != "" || line !~ /=[ \t]*("[^"]*"|\047[^\047]*\047)[ \t]*(#.*)?$/) return ""
+        target = cargo_toml_target(line, 0)
+        if (target == "") return ""
+    }
+    return target
+}
+'
+
+# Decode the literal subset of printf shared by the config write scan and
+# the successful replacement preview. The latter requires exact output.
+_CARGO_CONFIG_PRINTF_AWK='
+function config_printf_text(words, arg, count, exact,   format, fields, nfields, k, value, data) {
+    format = cmdword_static(words[arg++])
+    if (CMDW_UNKNOWN || (exact && index(format, "\\\\"))) return ""
+    gsub(/\\n/, "\n", format)
+    gsub(/\\r/, "\r", format)
+    gsub(/\\t/, "\t", format)
+    if (exact && index(format, "\\")) return ""
+    nfields = split(format, fields, /%s/)
+    for (k = 1; k <= nfields; k++) if (index(fields[k], "%")) return ""
+    if (nfields < 2) {
+        for (; exact && arg <= count; arg++) {
+            cmdword_static(words[arg])
+            if (CMDW_UNKNOWN) return ""
+        }
+        return format
+    }
+    do {
+        data = data fields[1]
+        for (k = 2; k <= nfields; k++) {
+            value = arg <= count ? cmdword_static(words[arg++]) : ""
+            if (CMDW_UNKNOWN) return ""
+            data = data value fields[k]
+        }
+    } while (arg <= count)
+    return data
 }
 '
 
@@ -13968,7 +14023,7 @@ _extract_write_targets_scan() {
     printf '%s' "$1" | WRITE_SHELL_WORDS="$(compgen -A keyword -b)" \
         _run_awk_prog -v startcwd="$2" -v home="$HOME" -v initial_options="$pipeline_options" \
         -v initial_posix="$posix_mode" -v initial_allexport="$allexport_mode" -v cargo_config_payloads="$3" \
-        -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK""$_PIPELINE_OPTIONS_AWK""$_CARGO_TOML_TARGET_AWK"'
+        -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK""$_PIPELINE_OPTIONS_AWK""$_CARGO_TOML_TARGET_AWK""$_CARGO_CONFIG_PRINTF_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
     # _VARRESOLVE_AWK snippet above (#6152) — see its header comment for the
@@ -14814,23 +14869,6 @@ function config_stdout_text(source, piped,   words, count, arg, verb, value, dat
         if (CMDW_UNKNOWN) return ""
         data = data (data == "" ? "" : " ") value
     }
-    return data
-}
-function config_printf_text(words, arg, count,   format, fields, nfields, k, value, data) {
-    format = cmdword_static(words[arg++])
-    if (CMDW_UNKNOWN) return ""
-    gsub(/\\n/, "\n", format)
-    nfields = split(format, fields, /%s/)
-    for (k = 1; k <= nfields; k++) if (index(fields[k], "%")) return ""
-    if (nfields < 2) return format
-    do {
-        data = data fields[1]
-        for (k = 2; k <= nfields; k++) {
-            value = arg <= count ? cmdword_static(words[arg++]) : ""
-            if (CMDW_UNKNOWN) return ""
-            data = data value fields[k]
-        }
-    } while (arg <= count)
     return data
 }
 function config_tee_input(source,   words, count, k, word) {
@@ -19199,16 +19237,27 @@ fi
 # cargo's own real precedence, and the exact silent, invisible-to-the-agent
 # sharing mechanism this issue is about.
 # =============================================================================
+_CARGO_GLOBAL_OPTIONS_AWK='
+function cargo_global_operand(word) {
+    return word ~ /^(--color|--config|-C|-Z)$/
+}
+function cargo_terminal_option(word, before_verb) {
+    return word ~ /^(--help|-h|--version|-V|--list)$/ ||
+        (before_verb && word ~ /^--explain(=.*)?$/)
+}
+'
+
 cargo_clean_scope_match() {
-    printf '%s' "$1" | awk "$_QSPLIT_AWK"'
+    printf '%s' "$1" | awk "$_QSPLIT_AWK""$_MASKWS_AWK""$_CDWORD_AWK""$_CARGO_GLOBAL_OPTIONS_AWK"'
     {
-        $0 = qsplit($0)
+        $0 = mask_ws(qsplit($0))
         n = split($0, segs, "\n")
         for (i = 1; i <= n; i++) {
             seg = segs[i]
             sub(/^[ \t]+/, "", seg)
             m = split(seg, toks, /[ \t]+/)
             if (m == 0) continue
+            for (k = 1; k <= m; k++) toks[k] = unmask_ws(toks[k])
             j = 1
             envval = ""
             # Strip leading bare `VAR=value` assignment(s), capturing
@@ -19224,6 +19273,12 @@ cargo_clean_scope_match() {
             if (j <= m && toks[j] == "sudo") j++
             if (j > m || toks[j] != "cargo") continue
             j++
+            while (j <= m) {
+                word = cmdword_static(toks[j])
+                if (word !~ /^[-+]/ || word == "--" || cargo_terminal_option(word, 1)) break
+                if (cargo_global_operand(word)) j++
+                j++
+            }
             if (j > m || toks[j] != "clean") continue
             j++
             scoped = 0
@@ -19248,8 +19303,16 @@ cargo_clean_scope_match() {
 # failed. Both target resolvers propagate that status through their command
 # substitutions so the main shell can record the failure via _mask_failed.
 _CARGO_TOML_AWK_FAILED=3
+_cargo_config_is_replacement() {
+    [[ -n "$2" ]] && [[ "$(tmpfs_physical_path "$1")" == "$2" ]]
+}
+
 _cargo_toml_target_dir_value() {
     local f="$1"
+    if [[ "$f" != - ]] && _cargo_config_is_replacement "$f" "${2:-}"; then
+        printf '%s\n' "$3"
+        return 0
+    fi
     [[ "$f" == - || -f "$f" ]] || return 1
     awk "$_CARGO_TOML_TARGET_AWK"'
         { value = cargo_toml_target($0, 0); if (value != "") { print value; exit } }
@@ -19262,9 +19325,12 @@ _cargo_toml_target_dir_value() {
 # Print "<path><TAB><config file>" so the tmpfs guard can name the file.
 _cargo_config_dir_target_dir() {
     local config_dir="$1" relative_base="$2" f val
+    shift 2
     f="${config_dir%/}/config"
-    [[ -f "$f" ]] || f="${f}.toml"
-    val=$(_cargo_toml_target_dir_value "$f") || return "$?"
+    if [[ ! -f "$f" ]] && ! _cargo_config_is_replacement "$f" "${1:-}"; then
+        f="${f}.toml"
+    fi
+    val=$(_cargo_toml_target_dir_value "$f" "$@") || return "$?"
     [[ -n "$val" ]] || return 1
     [[ "$val" == /* ]] || val="${relative_base%/}/$val"
     printf '%s\t%s' "$val" "$f"
@@ -19274,9 +19340,10 @@ _cargo_config_dir_target_dir() {
 # build.target-dir, or $_CARGO_TOML_AWK_FAILED when a file could not be read.
 _cargo_config_walk_up_target_dir() {
     local dir="$1" rc
+    shift
     while [[ -n "$dir" ]]; do
         rc=0
-        _cargo_config_dir_target_dir "${dir%/}/.cargo" "$dir" || rc=$?
+        _cargo_config_dir_target_dir "${dir%/}/.cargo" "$dir" "$@" || rc=$?
         [[ "$rc" -ne 1 ]] && return "$rc"
         [[ "$dir" == "/" ]] && break
         dir=$(dirname "$dir")
@@ -19292,7 +19359,7 @@ _cargo_home_config_target_dir() {
     home="${home:-$HOME/.cargo}"
     [[ "$home" == /* ]] || home="$base_cwd/$home"
     relative_base=$(dirname -- "$home") || return 1
-    _cargo_config_dir_target_dir "$home" "$relative_base"
+    _cargo_config_dir_target_dir "$home" "$relative_base" "${@:3}"
 }
 
 # Resolves the effective cargo target-dir for a candidate bare `cargo clean`
@@ -19348,7 +19415,7 @@ cargo_clean_effective_target_dir() {
     printf '%s\n%s\n' "$source" "$resolved"
 }
 
-if echo "$COMMAND_ASK_SCAN" | grep -qE '(^|[;&|(`[:space:]])cargo[[:space:]]+clean'; then
+if [[ "$COMMAND_ASK_SCAN" == *cargo*clean* ]]; then
     _CARGO_CLEAN_MATCH=$(cargo_clean_scope_match "$COMMAND_ASK_SCAN") || _mask_failed cargo_clean_scope_match "$?"
     _CARGO_CLEAN_FLAG=$(printf '%s\n' "$_CARGO_CLEAN_MATCH" | sed -n '1p')
     if [[ "$_CARGO_CLEAN_FLAG" == "1" ]] && [[ -n "$REPO_ROOT" ]] && cargo_clean_guard_enabled; then
@@ -19545,11 +19612,11 @@ _mount_entry_for_path() {
 # directory changes and Cargo config paths against the actual filesystem.
 # The unit-separator records carry a kind followed by its operands:
 # cd (mode, directory), assignment (name, value), cargo (target source,
-# value, origin, Cargo home, then any --config arguments), or subshell
-# enter/leave (no operands).
+# value, origin, Cargo home, preceding replacement file and target, then
+# any --config arguments), or subshell enter/leave (no operands).
 # =============================================================================
 tmpfs_command_targets() {
-    printf '%s' "$1" | _run_awk_prog -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDWORD_AWK""$_MASKWS_AWK"'
+    printf '%s' "$1" | _run_awk_prog -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDWORD_AWK""$_MASKWS_AWK""$_CARGO_GLOBAL_OPTIONS_AWK""$_CARGO_TOML_TARGET_AWK""$_CARGO_CONFIG_PRINTF_AWK"'
     function record_value(value) {
         return !index(value, SEP) && !index(value, "\n")
     }
@@ -19568,9 +19635,11 @@ tmpfs_command_targets() {
             if (name == "CARGO_HOME" && PATH_UNKNOWN) vars[name] = unknown_cwd()
         }
     }
-    function command_words(text, words,   chars, len, pos, redir, end, count) {
+    function command_words(text, words,   chars, len, pos, redir, op, end, count) {
         split("", words)
         group_opens = group_closes = 0
+        redirect_count = 0
+        replacement_word = ""
         len = split(text, chars, "")
         for (pos = 1; pos <= len; pos = end) {
             while (chars[pos] == " " || chars[pos] == "\t") pos++
@@ -19587,22 +19656,39 @@ tmpfs_command_targets() {
             }
             redir = shell_redir_len(text, pos)
             if (redir) {
+                redirect_count++
+                op = substr(text, pos, redir)
                 pos += redir
                 while (chars[pos] == " " || chars[pos] == "\t") pos++
             }
             end = shell_word_end(chars, len, pos, 1)
             if (end == pos) break
             if (!redir && !group_closes) words[++count] = substr(text, pos, end - pos)
+            if (redir && op ~ /^(1)?>[|]?$/) replacement_word = substr(text, pos, end - pos)
         }
         return count
     }
+    # Only use a successful, complete literal replacement for the next
+    # command of an AND-list. The ordinary config write scan covers other
+    # producers, appends, and conditional or asynchronous writes.
+    function next_cargo_replacement(toks, m,   file, arg, target) {
+        if (redirect_count != 1 || replacement_word == "" || toks[1] != "printf") return
+        file = path_value(replacement_word)
+        if (file == "") return
+        arg = toks[2] == "--" ? 3 : 2
+        target = cargo_replacement_target(config_printf_text(toks, arg, m, 1))
+        if (target == "" || !record_value(target)) return
+        replacement_file = file
+        replacement_target = target
+    }
     # Cargo aliases and external subcommands can build. Skip the built-ins
     # that only inspect, clean, or manage Cargo data outside its build target.
-    function cargo_target(toks, count, arg,   k, word, configs, verb, target_flag, path, name, origin, home) {
+    function cargo_target(toks, count, arg,   k, word, configs, verb, target_flag, path, name, origin, home, uncertain) {
         for (k = arg + 1; k <= count; k++) {
             word = cmdword_static(toks[k])
+            if (CMDW_UNKNOWN || word ~ /^-C/) uncertain = 1
             if (word == "--") break
-            if (word ~ /^(--help|-h|--version|-V|--list)$/) return
+            if (cargo_terminal_option(word, verb == "")) return
             if (word == "--target-dir" && k < count) {
                 target_flag = 1
                 path = path_value(toks[++k])
@@ -19614,8 +19700,9 @@ tmpfs_command_targets() {
             } else if (word == "--config" || word ~ /^--config=/) {
                 if (word == "--config" && k < count) word = cmdword_static(toks[++k])
                 else word = substr(word, length("--config=") + 1)
+                if (CMDW_UNKNOWN) uncertain = 1
                 if (!CMDW_UNKNOWN && word != "" && record_value(word)) configs = configs SEP word
-            } else if (word == "-Z" || word == "-C") {
+            } else if (cargo_global_operand(word)) {
                 k++
             } else if (verb == "" && word !~ /^[-+]/ && word != "") {
                 verb = word
@@ -19639,7 +19726,9 @@ tmpfs_command_targets() {
         if ("CARGO_HOME" in vars) home = vars["CARGO_HOME"]
         else if ((depth, "CARGO_HOME") in exported) home = exported[depth, "CARGO_HOME"]
         if (!record_value(home)) home = unknown_cwd()
-        if (record_value(path)) print "cargo" SEP name SEP path SEP origin SEP home configs
+        if (uncertain) replacement_file = replacement_target = ""
+        if (record_value(path))
+            print "cargo" SEP name SEP path SEP origin SEP home SEP replacement_file SEP replacement_target configs
     }
     function physical_setting(toks, first, last,   k, opt, setting) {
         for (k = first; k <= last; k++) {
@@ -19752,8 +19841,16 @@ tmpfs_command_targets() {
     END {
         n = split(cwd_qsplit(buf, continuation, testseg), segs, "\n")
         for (i = 1; i <= n; i++) {
-            if (continuation[i] || testseg[i]) continue
-            previous_op = qsplit_op[i - 1]
+            if (qsplit_op[i] == "\n" && segs[i] ~ /^[ \t]*$/) continue
+            if (continuation[i] || testseg[i]) {
+                replacement_file = replacement_target = ""
+                continue
+            }
+            # A newline immediately after a list operator continues the
+            # list. Walk back over the blank segments qsplit emits.
+            preceding = i - 1
+            while (qsplit_op[preceding] == "\n" && segs[preceding] ~ /^[ \t]*$/) preceding--
+            previous_op = qsplit_op[preceding]
             seg = segs[i]
             while (qsplit_op[i] == "quoted-newline" || qsplit_redir[i]) {
                 join = qsplit_redir[i] ? qsplit_op[i] : "\n"
@@ -19761,9 +19858,13 @@ tmpfs_command_targets() {
             }
             op = qsplit_op[i]
             m = command_words(seg, toks)
+            if (previous_op != "&&" || group_opens) replacement_file = replacement_target = ""
             for (k = 0; k < group_opens; k++) enter_subshell()
             scoped = (previous_op == "|" && !group_opens) || op == "|" || op == "&"
             if (m) scan_command(toks, m, scoped, op)
+            replacement_file = replacement_target = ""
+            if (m && !scoped && !group_closes && op == "&&" && previous_op != "||")
+                next_cargo_replacement(toks, m)
             for (k = 0; k < group_closes; k++) leave_subshell()
         }
     }'
@@ -19777,8 +19878,16 @@ tmpfs_command_targets() {
 # =============================================================================
 
 tmpfs_cargo_target_dir() {
-    local base="$1" name="$2" value="$3" origin="$4" home="$5" hit="" rc=0
-    shift 5
+    local base="$1" name="$2" value="$3" origin="$4" home="$5" replacement="$6" replacement_value="$7" hit="" rc=0
+    shift 7
+    if [[ -n "$replacement" && "$replacement" != /* ]]; then
+        if [[ "$base" == /* ]]; then
+            replacement="${base%/}/$replacement"
+        else
+            replacement=""
+        fi
+    fi
+    [[ -z "$replacement" ]] || replacement="$(tmpfs_physical_path "$replacement")"
     # Repeated --config arguments are merged left to right. The last one
     # that sets this key wins, including an explicit config file.
     if [[ "$name" != --target-dir && "$name" != CARGO_TARGET_DIR ]]; then
@@ -19799,7 +19908,7 @@ tmpfs_cargo_target_dir() {
                         [[ "$base" == /* ]] || continue
                         path="${base%/}/$path"
                     fi
-                    hit=$(_cargo_toml_target_dir_value "$path") || rc=$?
+                    hit=$(_cargo_toml_target_dir_value "$path" "$replacement" "$replacement_value") || rc=$?
                     if [[ -n "$hit" && "$hit" != /* ]]; then
                         anchor=$(dirname -- "$(dirname -- "$path")")
                         hit="${anchor%/}/$hit"
@@ -19821,10 +19930,10 @@ tmpfs_cargo_target_dir() {
     fi
     [[ -n "$base" ]] || return 1
     rc=0
-    hit=$(_cargo_config_walk_up_target_dir "$base") || rc=$?
+    hit=$(_cargo_config_walk_up_target_dir "$base" "$replacement" "$replacement_value") || rc=$?
     [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
     if [[ -z "$hit" && "$home" != "$_LOOM_UNKNOWN_CWD" ]]; then
-        hit=$(_cargo_home_config_target_dir "$base" "$home") || rc=$?
+        hit=$(_cargo_home_config_target_dir "$base" "$home" "$replacement" "$replacement_value") || rc=$?
         [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
     fi
     [[ -n "$hit" ]] || return 1
@@ -19935,7 +20044,8 @@ if [[ "$COMMAND_NO_COMMENT" == *"CARGO_TARGET_DIR="* || "$COMMAND_NO_COMMENT" ==
                 if [[ "$_tmpfs_kind" == cargo ]]; then
                     _tmpfs_cargo_rc=0
                     _tmpfs_resolved="$(tmpfs_cargo_target_dir "$_tmpfs_cwd" "$_tmpfs_name" "$_tmpfs_value" \
-                        "${_tmpfs_fields[3]:-}" "${_tmpfs_fields[4]:-}" "${_tmpfs_fields[@]:5}")" || _tmpfs_cargo_rc=$?
+                        "${_tmpfs_fields[3]:-}" "${_tmpfs_fields[4]:-}" "${_tmpfs_fields[5]:-}" \
+                        "${_tmpfs_fields[6]:-}" "${_tmpfs_fields[@]:7}")" || _tmpfs_cargo_rc=$?
                     if [[ "$_tmpfs_cargo_rc" -eq "$_CARGO_TOML_AWK_FAILED" ]]; then
                         _mask_failed _cargo_toml_target_dir_value "$_tmpfs_cargo_rc"
                     fi

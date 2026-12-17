@@ -619,6 +619,18 @@ assert_tmpfs_deny "a later config argument setting the same key wins over an exp
 assert_tmpfs_allow "Cargo help remains available when a build would target RAM" \
     'cargo build --help' "$TMPFS_CFG/repo"
 
+assert_tmpfs_allow "Cargo metadata with a separate global color value remains available" \
+    'cargo --color always metadata --offline' "$TMPFS_CFG/repo"
+
+assert_tmpfs_allow "Cargo metadata with an equals-form global color value remains available" \
+    'cargo --color=always metadata --offline' "$TMPFS_CFG/repo"
+
+assert_tmpfs_allow "Cargo package cleanup with a separate global color value remains available" \
+    'cargo --color always clean -p fixture --dry-run' "$TMPFS_CFG/repo"
+
+assert_tmpfs_deny "a global color operand still leaves a Cargo build to check" \
+    'cargo --color never build --offline' "$TMPFS_CFG/repo"
+
 assert_tmpfs_allow "a dynamic equals-form target flag leaves the configured target shadowed" \
     'cargo build --target-dir="$TARGET"' "$TMPFS_CFG/repo"
 
@@ -827,6 +839,55 @@ printf '[alias]\ntarget-dir = "/dev/shm/nope"\n' > "$TMPFS_CFG/wrongtable/.cargo
 assert_tmpfs_allow "a target-dir outside the [build] table is not a target-dir" \
     "cargo build" "$TMPFS_CFG/wrongtable"
 
+# Cargo accepts LF and CRLF, including whitespace inside a table header.
+# A project target must beat a conflicting home target in each spelling.
+mkdir -p "$TMPFS_CFG/table/.cargo"
+for line_ending in LF CRLF; do
+    ending=$'\n'
+    [[ "$line_ending" != CRLF ]] || ending=$'\r\n'
+    for table_header in '[build]' '[ build ] # comment' '["build"]'; do
+        printf '%s%s%s%s' "$table_header" "$ending" 'target-dir = "target"' "$ending" \
+            > "$TMPFS_CFG/table/.cargo/config.toml"
+        assert_tmpfs_allow "Cargo project config overrides a RAM-backed home with $line_ending $table_header" \
+            'cargo build' "$TMPFS_CFG/table" CARGO_HOME="$TMPFS_CFG/home"
+    done
+done
+printf '[ build ]\r\ntarget-dir = "/dev/shm/project"\r\n' > "$TMPFS_CFG/table/.cargo/config.toml"
+assert_tmpfs_deny "a RAM-backed target in a padded CRLF table still denies" \
+    'cargo build' "$TMPFS_CFG/table" CARGO_HOME="$TMPFS_CFG/disk home"
+assert_tmpfs_deny "a literal config write recognizes a padded CRLF table" \
+    "printf '[ build ]\r\ntarget-dir = \"/dev/shm/replacement\"\r\n' > .cargo/config.toml" "$TMPFS_CFG/table"
+
+# The hook sees the pre-command config. Only a proven full replacement can
+# change the target it checks for a subsequent build.
+repair_config="printf '[build]\ntarget-dir = \"target\"\n' > .cargo/config.toml"
+assert_tmpfs_allow "Cargo sees a literal config replacement before its build" \
+    "$repair_config && cargo build --offline" "$TMPFS_CFG/repo"
+mkdir -p "$TMPFS_CFG/plain/.cargo"
+assert_tmpfs_allow "a new project config can shadow a RAM-backed home before the build" \
+    "$repair_config && cargo build --offline" "$TMPFS_CFG/plain" CARGO_HOME="$TMPFS_CFG/home"
+assert_tmpfs_allow "Cargo sees the replacement across an AND-list line break" \
+    "$repair_config &&"$'\n cargo build --offline' "$TMPFS_CFG/repo"
+assert_tmpfs_allow "a config replacement is resolved from the directory where it runs" \
+    "cd repo && $repair_config && cargo build" "$TMPFS_CFG"
+assert_tmpfs_deny "a replacement after a build leaves its pre-command RAM target in effect" \
+    "cargo build && $repair_config" "$TMPFS_CFG/repo"
+assert_tmpfs_deny "a replacement on an alternate branch cannot establish the build target" \
+    "true || $repair_config && cargo build" "$TMPFS_CFG/repo"
+assert_tmpfs_deny "a newline after an OR operator still leaves the replacement conditional" \
+    'true ||'$'\n '"$repair_config && cargo build" "$TMPFS_CFG/repo"
+assert_tmpfs_deny "an append cannot replace an existing target-dir" \
+    "printf '[build]\ntarget-dir = \"target\"\n' >> .cargo/config.toml && cargo build" "$TMPFS_CFG/repo"
+assert_tmpfs_deny "a write to a different file leaves the RAM-backed config in effect" \
+    "printf '[build]\ntarget-dir = \"target\"\n' > .cargo/other.toml && cargo build" "$TMPFS_CFG/repo"
+printf '[build]\ntarget-dir = "/dev/shm/legacy"\n' > "$TMPFS_CFG/table/.cargo/config"
+assert_tmpfs_deny "a literal replacement of a non-selected Cargo file leaves the legacy config in effect" \
+    "$repair_config && cargo build" "$TMPFS_CFG/table"
+assert_tmpfs_allow "replacing the selected legacy config changes the build target" \
+    "${repair_config%.toml} && cargo build" "$TMPFS_CFG/table"
+assert_tmpfs_deny "an explicit Cargo target takes priority over a repaired config" \
+    "$repair_config && cargo build --target-dir /dev/shm/explicit" "$TMPFS_CFG/repo"
+
 # The ambient path's gate: an ambient value only matters to a command that
 # actually invokes cargo.
 assert_tmpfs_allow "a non-cargo command does not consult the ambient target dir" \
@@ -910,6 +971,8 @@ mkdir -p "$_cargo_home_shared"
 printf '[build]\ntarget-dir = "%s/shared-target"\n' "$TMPFS_WORK" > "$_cargo_home_shared/config.toml"
 assert_deny_env "config-off: the cargo-clean-scope deny is untouched (its own toggle)" \
     "CARGO_HOME=$_cargo_home_shared" "cargo clean" "$TMPFS_OFF_REPO"
+assert_deny_env "the cargo-clean-scope check also applies after a global color option" \
+    "CARGO_HOME=$_cargo_home_shared" "cargo --color always clean" "$TMPFS_OFF_REPO"
 
 # --- Env: each spelling disables the category ------------------------------
 
@@ -961,10 +1024,9 @@ echo -e "${YELLOW}--- tmpfs-scratch-dir through the dispatcher (the #17469 fallb
 # ---------------------------------------------------------------------------
 
 # Repo Skills' installer unwires its own guard wherever Loom's dispatcher is
-# wired, and every real canonical guard today fails dispatcher probe (c), so
-# the vendored path is the ONLY generic guard that runs in a dual-install
-# repo. The category has to survive that handoff: this is the exact path
-# #17469 was reported from.
+# wired. The vendored path needs the category when the standalone canonical
+# hook is absent or fails a capability probe. The pinned v0.29.20 guard passes
+# probe (c) and falls back at probe (d).
 
 # make_dispatch_repo — an isolated fake repo with the real dispatcher and
 # the real vendored guard in <repo>/.loom/hooks/. Echoes its path.
@@ -1020,11 +1082,9 @@ assert_dispatch allow "standalone-Loom repo: a disk-backed assignment stays sile
 assert_dispatch allow "standalone-Loom repo: the toggle disables the category through the dispatcher" \
     "$(run_dispatch "$DSP_REPO" "$TMPFS_INCIDENT" REPO_GUARD_TMPFS_SCRATCH=0)"
 
-# A canonical Repo Skills guard that carries the version and
-# write-confinement markers but not the search/jq-mask ones (probe (c),
-# #5916 — today's real-world Repo Skills shape, and the reason the vendored
-# path is the one that runs in every dual-install repo). The dispatcher must
-# not exec it: the vendored path keeps the category.
+# This synthetic canonical hook passes the version and write-confinement
+# probes and fails probe (c), which requires the search and jq-mask markers.
+# The dispatcher uses the vendored hook to check the tmpfs assignment.
 DSP_MARK="repo#""29"
 printf '#!/usr/bin/env bash\n# fixed per %s\n# implements worktree-write-confinement\necho CANON-RAN\nexit 0\n' "$DSP_MARK" \
     > "$DSP_REPO/.claude/skills/repo/hooks/guard-destructive.sh"
