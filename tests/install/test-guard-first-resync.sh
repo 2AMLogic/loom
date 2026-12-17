@@ -19,8 +19,12 @@ cp "$root"/defaults/hooks/guard-destructive{,-generic}.sh defaults/hooks/
 cp "$root/defaults/scripts/resync-installed.sh" defaults/scripts/
 
 # A compatible canonical guard gives an explicit decision on a harmless probe.
-# shellcheck source=../../defaults/hooks/guard-destructive.sh
-source "$root/defaults/hooks/guard-destructive.sh"
+# shellcheck source=../../defaults/scripts/lib/guard-probes.sh
+source "$root/defaults/scripts/lib/guard-probes.sh" || exit 1
+_guard_dispatcher_matches_probes "$root/defaults/hooks/guard-destructive.sh" || {
+    echo "Dispatcher fixture does not match the shared probe definition" >&2
+    exit 1
+}
 printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"pwd"}}' > request.json
 printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}' > expected.json
 {

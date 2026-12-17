@@ -1172,8 +1172,8 @@ if [[ -f "$LOOM_ROOT/scripts/install/manifest.sh" ]]; then
 fi
 
 # Load the predicate used by the dispatcher we install (#17473).
-# shellcheck source=defaults/hooks/guard-destructive.sh
-source "$LOOM_ROOT/defaults/hooks/guard-destructive.sh"
+# shellcheck source=defaults/scripts/lib/guard-probes.sh
+source "$LOOM_ROOT/defaults/scripts/lib/guard-probes.sh"
 
 # Machine-level loom-daemon provisioning helper (#3922). Sourced so the Quick
 # Install path (which runs `loom-daemon init` directly, without delegating to

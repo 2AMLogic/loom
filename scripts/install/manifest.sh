@@ -116,8 +116,8 @@ _has_symlink_ancestor_under() {
 # shellcheck source=../../defaults/scripts/lib/install-metadata-json.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../../defaults/scripts/lib" && pwd)/install-metadata-json.sh"
 # Read the compatibility predicate from the dispatcher we ship (#17473).
-# shellcheck source=../../defaults/hooks/guard-destructive.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../../defaults/hooks" && pwd)/guard-destructive.sh"
+# shellcheck source=../../defaults/scripts/lib/guard-probes.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../../defaults/scripts/lib" && pwd)/guard-probes.sh"
 
 # _parse_installed_files <metadata_path>
 #   Prints the "installed_files" entries of an install-metadata.json as a

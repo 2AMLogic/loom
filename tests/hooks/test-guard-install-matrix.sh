@@ -18,8 +18,7 @@
 # defaults/hooks/guard-destructive.sh, the real vendored engine, and the real
 # defaults/scripts/check-guards-installed.sh.
 # What is SIMULATED: the Repo Skills installer (a stub tree is copied in/out) and
-# `loom-daemon init`'s file copy (a `cp` of defaults/hooks into .loom/hooks, plus
-# the one library the dispatcher reads).
+# `loom-daemon init`'s file copy (a `cp` of defaults/hooks into .loom/hooks).
 # Nothing here proves how the real /repo installer behaves; that is "not
 # measured" in the design.
 #
@@ -41,8 +40,12 @@ for f in "$PROVISION" "$CHECK" "$HOOKS_SRC/guard-destructive.sh" "$HOOKS_SRC/gua
 done
 
 # Read the shared marker list from the dispatcher (#17473).
-# shellcheck source=../../defaults/hooks/guard-destructive.sh
-source "$HOOKS_SRC/guard-destructive.sh" || exit 1
+# shellcheck source=../../defaults/scripts/lib/guard-probes.sh
+source "$REPO_ROOT/defaults/scripts/lib/guard-probes.sh" || exit 1
+_guard_dispatcher_matches_probes "$HOOKS_SRC/guard-destructive.sh" || {
+    echo "Dispatcher fixture does not match the shared probe definition" >&2
+    exit 1
+}
 
 # Hermetic env: ambient overrides must not steer either engine or the sandbox.
 unset LOOM_FORCE_SCOPE LOOM_GUARD_OVERRIDE LOOM_GUARD_DECISION_LOG LOOM_HOOKS_HOME \

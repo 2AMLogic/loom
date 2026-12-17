@@ -1816,12 +1816,12 @@ for fixture in "$dispatcher_src" "$generic_src"; do
         exit 1
     fi
 done
-if ! grep -qxF '# loom:guard-probes-sourceable' "$dispatcher_src"; then
-    fail "canonical guard resync fixture lacks the shared predicate: $dispatcher_src"
+# shellcheck source=../lib/guard-probes.sh
+source "$HELPERS_DIR/lib/guard-probes.sh" || exit 1
+if ! _guard_dispatcher_matches_probes "$dispatcher_src"; then
+    fail "canonical guard resync fixture does not match the shared probe definition: $dispatcher_src"
     exit 1
 fi
-# shellcheck source=../../hooks/guard-destructive.sh
-source "$dispatcher_src" || exit 1
 
 stage_dispatchers() {
     cp "$dispatcher_src" "$1/defaults/hooks/guard-destructive.sh" &&
@@ -1910,6 +1910,17 @@ printf '#!/usr/bin/env bash\necho vendored\n' \
     > "$REPO/.loom/hooks/guard-destructive-generic.sh"
 # Note: intentionally NOT git-added, so this is the normal consumer-repo case
 # where .loom/ isn't committed.
+# Exercise the positive preview path with unchanged release hooks. Trace
+# only this synthetic repository to verify which files the shell sources.
+trace="$WORKDIR/guard-preview.trace"
+RC=0
+OUT="$(cd "$REPO" && env -i HOME="$WORKDIR" PATH="$PATH" BASH_XTRACEFD=3 \
+    bash -x "$SCRIPT" --dry-run 3>"$trace" 2>&1)" || RC=$?
+assert_eq 2 "$RC" "(#17473) preview reports the untracked fallback as removable"
+assert_contains "$OUT" "would remove hooks/guard-destructive-generic.sh" \
+    "(#17473) preview checks the compatible canonical guard"
+assert_no_grep '^[+]+ (source|\.) .*/hooks/guard-destructive[.]sh' "$trace" \
+    "(#17473) preview inspects the installed and release hooks without sourcing either"
 OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
 RC=$?
 if [[ $RC -eq 0 ]]; then pass "(#4403) apply exits 0 with an untracked vendored guard present"; else fail "(#4403) apply exits 0 (got $RC)"; fi
@@ -2128,6 +2139,7 @@ stage_upgrade() {
     local repo="$1" installed_dispatcher="$2" incoming_dispatcher="$3"
     stage_quick_install "$repo" &&
         cp "$incoming_dispatcher" "$repo/defaults/hooks/guard-destructive.sh" &&
+        sed '/^# End of shared canonical guard probes[.]$/q' "$incoming_dispatcher" > "$repo/defaults/scripts/lib/guard-probes.sh" &&
         cp "$installed_dispatcher" "$repo/.loom/hooks/guard-destructive.sh" &&
         cp "$SCRIPT" "$repo/.loom/scripts/resync-installed.sh" &&
         cp -R "$HELPERS_DIR/lib/." "$repo/.loom/scripts/lib/"
@@ -2135,11 +2147,16 @@ stage_upgrade() {
 
 extra_marker_dispatcher="$WORKDIR/extra-marker-dispatcher.sh"
 with_extra_marker "$dispatcher_src" "$extra_marker_dispatcher" "$upgrade_marker" || exit 1
+# A customization can leave every probe intact while changing the hook bytes.
+# Keep the fallback until the release hook has actually been deployed.
+custom_dispatcher="$WORKDIR/custom-dispatcher.sh"
+cp "$dispatcher_src" "$custom_dispatcher" || exit 1
+echo '# Local copy-mode customization' >> "$custom_dispatcher"
 # A historical hook did not have a predicate-only source mode. Sourcing such
 # a hook would run it, potentially consuming resync's stdin.
 legacy_dispatcher="$WORKDIR/legacy-dispatcher.sh"
 printf '%s\n' '#!/usr/bin/env bash' 'touch legacy-dispatcher-ran' 'exit 0' > "$legacy_dispatcher"
-for upgrade_case in incoming-adds-a-marker installed-requires-an-extra-marker legacy-dispatcher; do
+for upgrade_case in incoming-adds-a-marker installed-requires-an-extra-marker legacy-dispatcher customized-dispatcher; do
     REPO="$(make_fixture)"
     case "$upgrade_case" in
         incoming-adds-a-marker)
@@ -2154,8 +2171,12 @@ for upgrade_case in incoming-adds-a-marker installed-requires-an-extra-marker le
             want_engine=canonical
             want_copy_after_settle=absent
             ;;
-        legacy-dispatcher)
-            installed="$legacy_dispatcher"
+        legacy-dispatcher|customized-dispatcher)
+            if [[ "$upgrade_case" == legacy-dispatcher ]]; then
+                installed="$legacy_dispatcher"
+            else
+                installed="$custom_dispatcher"
+            fi
             incoming="$dispatcher_src"
             want_engine=canonical
             want_copy_after_settle=absent
@@ -2164,6 +2185,14 @@ for upgrade_case in incoming-adds-a-marker installed-requires-an-extra-marker le
     stage_upgrade "$REPO" "$installed" "$incoming" || exit 1
     write_canonical_guard "$REPO" || exit 1
     INSTALLED_RESYNC="$REPO/.loom/scripts/resync-installed.sh"
+    if [[ "$upgrade_case" == customized-dispatcher ]]; then
+        RC=0
+        OUT="$(cd "$REPO" && bash "$INSTALLED_RESYNC" --dry-run 2>&1)" || RC=$?
+        assert_eq 2 "$RC" "(#17473) preview reports the customized dispatcher as drift"
+        assert_not_contains "$OUT" "would remove hooks/guard-destructive-generic.sh" \
+            "(#17473) preview keeps the fallback while dispatcher bytes differ"
+        cmp -s "$installed" "$REPO/.loom/hooks/guard-destructive.sh" || { fail "preview modified the installed hook"; exit 1; }
+    fi
     if ! OUT="$(cd "$REPO" && bash "$INSTALLED_RESYNC" 2>&1)"; then
         fail "(#17473) $upgrade_case: resync failed: $OUT"
         exit 1
@@ -2211,6 +2240,19 @@ for upgrade_case in incoming-adds-a-marker installed-requires-an-extra-marker le
         pass "(#17473) $upgrade_case: the vendored copy is $want_copy_after_settle once the release has settled"
     else
         fail "(#17473) $upgrade_case: the vendored copy is $copy_state once the release has settled (want $want_copy_after_settle)"
+    fi
+    if [[ "$upgrade_case" == incoming-adds-a-marker ]]; then
+        echo "# $upgrade_marker" >> "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
+        if ! OUT="$(cd "$REPO" && bash "$INSTALLED_RESYNC" 2>&1)"; then
+            fail "(#17473) resync failed with the upgraded canonical guard: $OUT"
+            exit 1
+        fi
+        assert_eq canonical "$(engine_in_repo "$REPO")" "(#17473) upgraded canonical guard passes the new probe"
+        if [[ -e "$REPO/.loom/hooks/guard-destructive-generic.sh" ]]; then
+            fail "(#17473) the settled incoming release kept an unnecessary vendored copy"
+        else
+            pass "(#17473) the settled incoming release removes the fallback when its new probe passes"
+        fi
     fi
 done
 

@@ -55,8 +55,12 @@ fi
 eval "$_HELPER_SRC"
 
 # Read the shared predicate as install.sh does (#17473).
-# shellcheck source=../../defaults/hooks/guard-destructive.sh
-source "$REPO_ROOT/defaults/hooks/guard-destructive.sh" || exit 1
+# shellcheck source=../../defaults/scripts/lib/guard-probes.sh
+source "$REPO_ROOT/defaults/scripts/lib/guard-probes.sh" || exit 1
+_guard_dispatcher_matches_probes "$REPO_ROOT/defaults/hooks/guard-destructive.sh" || {
+    echo "Dispatcher fixture does not match the shared probe definition" >&2
+    exit 1
+}
 
 # Build a fake loom_root whose defaults/hooks ships a canonical guard hook (the
 # dispatcher stand-in) plus the vendored generic guard (#4041).

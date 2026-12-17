@@ -2620,10 +2620,8 @@ remove_retired_files() {
 
 # ---------- canonical Repo Skills guard detection (#17473) ----------
 #
-# The vendored engine can be skipped only when the canonical guard satisfies
-# both the currently installed dispatcher and the incoming dispatcher. Either
-# can be active during the sync. Older or missing dispatchers that cannot
-# provide their predicate keep the vendored engine through the upgrade.
+# Either dispatcher can be active during the sync. Keep the vendored engine
+# across dispatcher changes, then check compatibility once the release settles.
 
 # Guard against #4403: the canonical Repo Skills guard is a LOCAL, typically
 # gitignored, per-host install (`.claude/skills/repo/`), but the vendored guard
@@ -2645,19 +2643,20 @@ remove_retired_files() {
 # `git rm .loom/hooks/guard-destructive-generic.sh`, after which this branch stops
 # firing entirely.
 
-# Source only dispatchers that advertise a predicate-only source mode. Use a
-# subshell so the two release definitions cannot overwrite each other.
-_guard_compatible_under() (
-    grep -qxF '# loom:guard-probes-sourceable' "$1" 2>/dev/null \
-        && source "$1" \
-        && _canonical_guard_compatible "$2"
-)
-
+# Read the two hooks as data, including during --dry-run. Only load code
+# shipped alongside the running resync, just like its other script libraries.
+_incoming_dispatcher="$DEFAULTS_DIR/hooks/guard-destructive.sh"
 _canonical_guard="$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh"
 CANONICAL_GUARD_PRESENT=0
-if [[ -r "$_canonical_guard" ]] \
-    && _guard_compatible_under "$INSTALLED_HOOKS/guard-destructive.sh" "$_canonical_guard" \
-    && _guard_compatible_under "$DEFAULTS_DIR/hooks/guard-destructive.sh" "$_canonical_guard"; then
+if [[ -f "$_canonical_guard" && -r "$_canonical_guard" ]] \
+    && [[ -f "$INSTALLED_HOOKS/guard-destructive.sh" && -f "$_incoming_dispatcher" ]] \
+    && cmp -s "$INSTALLED_HOOKS/guard-destructive.sh" "$_incoming_dispatcher" \
+    && (
+        # shellcheck source=lib/guard-probes.sh
+        source "$(dirname "${BASH_SOURCE[0]}")/lib/guard-probes.sh" &&
+            _guard_dispatcher_matches_probes "$_incoming_dispatcher" &&
+            _canonical_guard_compatible "$_canonical_guard"
+    ); then
     CANONICAL_GUARD_PRESENT=1
 fi
 

@@ -54,8 +54,12 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DISPATCHER_SRC="$REPO_ROOT/defaults/hooks/guard-destructive.sh"
 GENERIC_SRC="$REPO_ROOT/defaults/hooks/guard-destructive-generic.sh"
 
-# shellcheck source=../../defaults/hooks/guard-destructive.sh
-source "$DISPATCHER_SRC" || exit 1
+# shellcheck source=../../defaults/scripts/lib/guard-probes.sh
+source "$REPO_ROOT/defaults/scripts/lib/guard-probes.sh" || exit 1
+_guard_dispatcher_matches_probes "$DISPATCHER_SRC" || {
+    echo "Dispatcher fixture does not match the shared probe definition" >&2
+    exit 1
+}
 N_MARKERS="${#LOOM_CANONICAL_GUARD_MARKERS[@]}"
 
 RED='\033[0;31m'

@@ -1,14 +1,7 @@
 #!/usr/bin/env bash
-# PreToolUse dispatcher for the generic Bash guard (#4041).
-#
-# The preferred engine is the Repo Skills guard in the consuming repo. The
-# vendored guard provides the fallback whenever the canonical guard is absent
-# or fails a required capability check. Both use the original stdin payload.
-#
-# Installers and resync source this file for the same predicate the dispatcher
-# uses (#17473). Keeping it here publishes the probes with the hook in one
-# rename, even when an older resync copies hooks before scripts.
-# loom:guard-probes-sourceable
+# The canonical probe definition lives in defaults/hooks/guard-destructive.sh.
+# Refresh the source-only library after changing the block (#17473):
+#   sed '/^# End of shared canonical guard probes[.]$/q' defaults/hooks/guard-destructive.sh > defaults/scripts/lib/guard-probes.sh
 
 # Fixed strings checked in order. Every marker is required. The search/jq
 # capability has two markers because either flag family can be masked alone.
@@ -35,7 +28,15 @@ _canonical_guard_compatible() {
     return 0
 }
 
-# Sourcing exposes only the compatibility check and its markers.
+# When sourced from the extracted library, verify an incoming dispatcher
+# carries these exact rules without executing any of its code.
+_guard_dispatcher_matches_probes() {
+    [[ -f "$1" && -r "$1" ]] &&
+        cmp -s "${BASH_SOURCE[0]}" <(sed '/^# End of shared canonical guard probes[.]$/q' "$1")
+}
+# End of shared canonical guard probes.
+
+# Preserve the predicate-only interface for installers from earlier revisions.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return 0
 fi

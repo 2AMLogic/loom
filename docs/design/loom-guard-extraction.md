@@ -49,7 +49,9 @@ predicate in the dispatcher itself (#17473). Its five grep markers are
 `--arg|--argjson`, and `gh-comment-body-literal-at`. When the compatibility
 check fails, it falls back to the vendored guard if available.
 
-Installers and resync source the same predicate. The probe strings are still
+Installers and resync load the predicate from a source-only copy of the
+dispatcher’s probe block. Resync compares the installed and incoming hooks
+as files and keeps the fallback across changes. The probe strings are still
 text heuristics, with no machine-readable capability contract from the
 canonical engine. Parity of the underlying behavior relies on re-vendoring
 at release time.
