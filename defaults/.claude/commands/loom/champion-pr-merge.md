@@ -1412,15 +1412,22 @@ It is eligible only when **all** hold, each read live in this pass:
   `.claude/skills/repo/install-metadata.json` `version`; tag `refs/tags/v<X.Y.Z>` in
   `rjwalters/repo`. The byte-copy proof follows `install.sh`'s source paths.
 
-  - `.claude/skills/repo/hooks/X` ← `hooks/repo/X`
-  - `.claude/skills/repo/scripts/X` ← `scripts/repo/X`
-  - `.claude/commands/repo/X` ← `commands/repo/X`
-  - `.claude/skills/repo/SKILL.md` ← `skills/repo/SKILL.md`
-  - `.claude/skills/repo/references/X` and `.agents/skills/repo/references/X` ←
-    `skills/repo/references/X` for each guide matched by the installer's `*.md` glob.
+  ```text
+  Installed destination                    Upstream source
+  .claude/skills/repo/hooks/X              hooks/repo/X
+  .claude/skills/repo/scripts/X            scripts/repo/X
+  .claude/commands/repo/X                  commands/repo/X
+  .claude/skills/repo/SKILL.md             skills/repo/SKILL.md
+  .claude/skills/repo/references/*.md      skills/repo/references/*.md
+  .agents/skills/repo/references/*.md      skills/repo/references/*.md
+  ```
 
-  Both installed guides must match their shared source blob whenever checked. If rendering a
-  `{{PLACEHOLDER}}` changes its bytes, that guide holds. The installer generates the
+  For either destination, the byte comparison uses the guide with the same filename at the tag.
+  If rendering a `{{PLACEHOLDER}}` changes its bytes, that guide holds. Both proofs honor exact
+  paths and directory pins ending in `/` in either consumer pin list at the PR base
+  (`.claude/skills/repo/resync-ignore` and `.repo/resync-ignore`). For changes under the
+  Codex repo skill, the base copy of `.agents/skills/repo/SKILL.md` must carry the installer's
+  ownership marker. The installer generates the
   `repo-skills:codex-managed` entry points (`.agents/skills/repo/SKILL.md` and
   `.agents/skills/repo-<verb>/SKILL.md`) and the Claude and Codex `repo/install-metadata.json` files.
   These hold whenever a byte-copy proof is required. The strict proof separately admits the

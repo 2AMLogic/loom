@@ -57,6 +57,13 @@ impl Fake {
             .push((crate::resync_pin::IGNORE_FILE.into(), HEAD.into(), Some(text.into())));
     }
 
+    fn set_base_codex_skill(&mut self, mode: &str, text: &str) {
+        self.modes
+            .push((CODEX_SKILL.into(), BASE.into(), mode.into()));
+        self.texts
+            .push((CODEX_SKILL.into(), BASE.into(), Some(text.into())));
+    }
+
     /// A resync with one kept-set file (`.loom/hooks/guard-x.sh`) and one
     /// ordinary file, both byte-identical to the tag.
     fn ok() -> Self {
@@ -399,16 +406,24 @@ fn a_repo_skills_bump_is_proved_against_the_repo_tag() {
     assert!(why(&evaluate(&f, 1)).contains("outside the install set"));
 }
 
+const CLAUDE_GUIDE: &str = ".claude/skills/repo/references/guard-config.md";
+const CODEX_GUIDE: &str = ".agents/skills/repo/references/guard-config.md";
+const CODEX_SKILL: &str = ".agents/skills/repo/SKILL.md";
+const MANAGED_SKILL: &str = "# Repo Skills\n<!-- repo-skills:codex-managed -->\n";
+
+fn repo_skills_reference(path: &str) -> Fake {
+    let mut f = repo_skills();
+    f.files = Ok(vec![file(path, "ref1", "modified")]);
+    f.upstream = vec![("skills/repo/references/guard-config.md".into(), "ref1".into())];
+    f
+}
+
 #[test]
 fn repo_skills_references_require_the_shared_tag_blob() {
-    let source = "skills/repo/references/guard-config.md";
-    for path in [
-        ".claude/skills/repo/references/guard-config.md",
-        ".agents/skills/repo/references/guard-config.md",
-    ] {
-        let mut f = repo_skills();
+    for path in [CLAUDE_GUIDE, CODEX_GUIDE] {
+        let mut f = repo_skills_reference(path);
         f.files = Ok(vec![file(path, "ref1", "added")]);
-        f.upstream = vec![(source.into(), "ref1".into())];
+        f.set_base_codex_skill("100644", MANAGED_SKILL);
         for check in [evaluate, evaluate_strict] {
             assert!(
                 matches!(check(&f, 1), Verdict::Eligible { record, .. }
@@ -417,7 +432,12 @@ fn repo_skills_references_require_the_shared_tag_blob() {
             );
         }
         f.files = Ok(vec![file(path, "rendered", "modified")]);
-        assert_eq!(why(&evaluate(&f, 1)), format!("{path} differs from v1.2.3:{source}"));
+        for check in [evaluate, evaluate_strict] {
+            assert_eq!(
+                why(&check(&f, 1)),
+                format!("{path} differs from v1.2.3:skills/repo/references/guard-config.md")
+            );
+        }
     }
     for path in [
         ".agents/skills/repo/references/nested/guard.md",
@@ -430,6 +450,86 @@ fn repo_skills_references_require_the_shared_tag_blob() {
 }
 
 #[test]
+fn repo_skills_pinned_guides_hold_even_when_they_match_the_tag() {
+    for list in [".claude/skills/repo/resync-ignore", ".repo/resync-ignore"] {
+        for guide in [CLAUDE_GUIDE, CODEX_GUIDE] {
+            let directory = guide.strip_suffix("guard-config.md").unwrap();
+            let held = format!("{guide} is pinned in {list}");
+            for (pin, expected) in [
+                (guide, held.as_str()),
+                (directory, held.as_str()),
+                (directory.trim_end_matches('/'), "ELIGIBLE"),
+            ] {
+                let mut f = repo_skills_reference(guide);
+                f.set_base_codex_skill("100644", MANAGED_SKILL);
+                f.texts.push((
+                    list.into(),
+                    BASE.into(),
+                    Some(format!("# consumer pins\n  ./{pin}  # local copy")),
+                ));
+                for check in [evaluate, evaluate_strict] {
+                    assert_eq!(why(&check(&f, 1)), expected, "{list}: {pin}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn repo_skills_requires_the_consumers_pin_policy() {
+    for list in [".claude/skills/repo/resync-ignore", ".repo/resync-ignore"] {
+        let mut f = repo_skills_reference(CLAUDE_GUIDE);
+        f.fail_reads.push((list.into(), BASE.into()));
+        for check in [evaluate, evaluate_strict] {
+            assert!(why(&check(&f, 1)).contains(&format!("{list} unreadable at base")));
+        }
+        let mut f = repo_skills_reference(CLAUDE_GUIDE);
+        f.files
+            .as_mut()
+            .unwrap()
+            .push(file(list, "policy", "modified"));
+        f.changed = 2;
+        for check in [evaluate, evaluate_strict] {
+            assert!(why(&check(&f, 1)).contains(&format!("{list} is a consumer-owned pin list")));
+        }
+    }
+    let mut f = repo_skills_reference(CLAUDE_GUIDE);
+    f.base.clear();
+    for check in [evaluate, evaluate_strict] {
+        assert!(matches!(check(&f, 1), Verdict::NotEligible(_)));
+    }
+}
+
+#[test]
+fn repo_skills_requires_a_managed_codex_skill_at_the_base() {
+    for entry in [
+        None,
+        Some(("100644", "A consumer skill mentioning repo-skills:codex-managed")),
+        Some(("120000", MANAGED_SKILL)),
+    ] {
+        let mut f = repo_skills_reference(CODEX_GUIDE);
+        if let Some((mode, text)) = entry {
+            f.set_base_codex_skill(mode, text);
+        }
+        // A marker supplied by the PR cannot establish pre-existing ownership.
+        f.texts
+            .push((CODEX_SKILL.into(), HEAD.into(), Some(MANAGED_SKILL.into())));
+        for check in [evaluate, evaluate_strict] {
+            assert!(why(&check(&f, 1)).contains(CODEX_SKILL));
+        }
+        f.files = Ok(vec![file(CLAUDE_GUIDE, "ref1", "added")]);
+        for check in [evaluate, evaluate_strict] {
+            assert!(matches!(check(&f, 1), Verdict::Eligible { .. }));
+        }
+    }
+    let mut f = repo_skills_reference(CODEX_GUIDE);
+    f.fail_reads.push((CODEX_SKILL.into(), BASE.into()));
+    for check in [evaluate, evaluate_strict] {
+        assert!(why(&check(&f, 1)).contains(&format!("{CODEX_SKILL} unreadable at base")));
+    }
+}
+
+#[test]
 fn repo_skills_generated_files_have_no_byte_copy_proof() {
     for path in [
         ".agents/skills/repo/SKILL.md",
@@ -437,6 +537,7 @@ fn repo_skills_generated_files_have_no_byte_copy_proof() {
         ".agents/skills/repo/install-metadata.json",
     ] {
         let mut f = repo_skills();
+        f.set_base_codex_skill("100644", MANAGED_SKILL);
         f.files = Ok(vec![file(path, "generated", "modified")]);
         assert_eq!(why(&evaluate_strict(&f, 1)), format!("{path} is installer-generated"));
     }

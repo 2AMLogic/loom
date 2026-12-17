@@ -295,13 +295,58 @@ pub fn repo_skills_upstream_path(installed: &str) -> Option<String> {
         .map(|rest| format!("commands/repo/{rest}"))
 }
 
+const REPO_CODEX_SKILL: &str = ".agents/skills/repo/SKILL.md";
+const REPO_CODEX_MARKER: &str = "<!-- repo-skills:codex-managed -->";
+
+/// Check the consumer's ownership rules once per bump, before either proof
+/// admits files. Only the base can establish what the installer may replace.
+fn repo_skills_ownership(src: &dyn Source, base: &str, files: &[File]) -> Result<(), String> {
+    if base.is_empty() {
+        return Err("PR base unreadable for Repo Skills ownership check".into());
+    }
+    let paths = || {
+        files.iter().flat_map(|f| {
+            std::iter::once(f.filename.as_str()).chain(f.previous_filename.as_deref())
+        })
+    };
+    for list in [".claude/skills/repo/resync-ignore", ".repo/resync-ignore"] {
+        if paths().any(|p| p == list) {
+            return Err(format!("{list} is a consumer-owned pin list"));
+        }
+        let text = src
+            .repo_text(list, base)
+            .map_err(|e| format!("{list} unreadable at base: {e}"))?;
+        for entry in crate::resync_pin::pin_entries(text.as_deref().unwrap_or_default()) {
+            let pin = entry.strip_prefix("./").unwrap_or(entry);
+            if let Some(path) =
+                paths().find(|p| *p == pin || (pin.ends_with('/') && p.starts_with(pin)))
+            {
+                return Err(format!("{path} is pinned in {list}"));
+            }
+        }
+    }
+
+    if paths().any(|p| p.starts_with(".agents/skills/repo/")) {
+        let unreadable = |e| format!("{REPO_CODEX_SKILL} unreadable at base: {e}");
+        let mode = src.repo_mode(REPO_CODEX_SKILL, base).map_err(unreadable)?;
+        if !mode.as_deref().is_some_and(|m| REGULAR.contains(&m)) {
+            return Err(format!("{REPO_CODEX_SKILL} must be a regular file at base"));
+        }
+        let skill = src.repo_text(REPO_CODEX_SKILL, base).map_err(unreadable)?;
+        if !skill.is_some_and(|text| text.contains(REPO_CODEX_MARKER)) {
+            return Err(format!(
+                "{REPO_CODEX_SKILL} lacks the Repo Skills ownership marker at base"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Destinations the Repo Skills installer generates. The managed marker in a
 /// Codex entry point identifies its owner but cannot prove its contents.
 fn repo_skills_generated(installed: &str) -> bool {
-    matches!(
-        installed,
-        ".agents/skills/repo/SKILL.md" | ".agents/skills/repo/install-metadata.json"
-    ) || installed == Kind::RepoSkills.meta_path()
+    matches!(installed, REPO_CODEX_SKILL | ".agents/skills/repo/install-metadata.json")
+        || installed == Kind::RepoSkills.meta_path()
         || installed
             .strip_prefix(".agents/skills/repo-")
             .and_then(|rest| rest.strip_suffix("/SKILL.md"))
@@ -1167,6 +1212,11 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     };
     if files.is_empty() || files.len() != pr.changed_files {
         return no("files read incomplete");
+    }
+    if kind == Kind::RepoSkills {
+        if let Err(why) = repo_skills_ownership(src, &pr.base_sha, &files) {
+            return no(why);
+        }
     }
     // A pin is the repo's declaration that a path is its own: the daemon never
     // lands a resync that touches one (#13665).
