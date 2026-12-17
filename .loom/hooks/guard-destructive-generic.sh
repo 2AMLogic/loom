@@ -19221,41 +19221,38 @@ cargo_clean_scope_match() {
     }'
 }
 
-# Minimal TOML reader for a single `[build]` -> `target-dir` key (#6684). Not a
-# general TOML parser: only tracks top-level `[table]` headers to know when a
-# `target-dir = "..."` line is inside the literal `[build]` table (not
-# `[build.foo]` or an unrelated table), matching the one key cargo's own
-# resolution needs here.
+# Minimal TOML reader for Cargo's build.target-dir setting (#6684). Read the
+# key in the [build] table or as a top-level dotted key. A filename of "-"
+# reads a literal --config KEY=VALUE argument from stdin.
 #
 # Exit status (#16393): 0 = parsed (the value is printed, or nothing when the
 # file sets none); 1 = no such file; $_CARGO_TOML_AWK_FAILED = the awk pass
-# failed, so the file could not be read at all. Every caller below runs inside
-# a command substitution, where nothing a `_mask_failed` record sets would
-# survive, so the failure leaves as THAT status instead -- up through the two
-# walk-up functions, out of cargo_clean_effective_target_dir -- to the one
-# main-shell assignment that records it.
+# failed. Both target resolvers propagate that status through their command
+# substitutions so the main shell can record the failure via _mask_failed.
 _CARGO_TOML_AWK_FAILED=3
 _cargo_toml_target_dir_value() {
     local f="$1"
-    [[ -f "$f" ]] || return 1
+    [[ "$f" == - || -f "$f" ]] || return 1
     awk '
         function strip(v) {
-            gsub(/^[ \t]+/, "", v); gsub(/[ \t]+$/, "", v)
-            gsub(/^"/, "", v); gsub(/"$/, "", v)
-            gsub(/^\047/, "", v); gsub(/\047$/, "", v)
+            sub(/^[ \t]+/, "", v)
+            if (match(v, /^\047[^\047]*\047|^"([^"\\]|\\.)*"/)) {
+                return substr(v, 2, RLENGTH - 2)
+            }
+            sub(/[ \t]*(#.*)?$/, "", v)
             return v
         }
-        BEGIN { in_build = 0 }
         /^[ \t]*\[/ {
             line = $0
             gsub(/^[ \t]+/, "", line)
             in_build = (line ~ /^\[build\][ \t]*(#.*)?$/) ? 1 : 0
+            in_table = 1
             next
         }
-        in_build && /^[ \t]*target-dir[ \t]*=/ {
+        (in_build && /^[ \t]*target-dir[ \t]*=/) ||
+        (!in_table && /^[ \t]*build[ \t]*\.[ \t]*target-dir[ \t]*=/) {
             val = $0
             sub(/^[^=]*=/, "", val)
-            sub(/#.*$/, "", val)
             print strip(val)
             exit
         }
@@ -19545,29 +19542,29 @@ _mount_entry_for_path() {
 }
 
 # =============================================================================
-# tmpfs_command_targets() emits <cwd><US><name><US><value> records. A
-# Cargo segment without an explicit target emits an ambient lookup request.
-# Keep the explicit targets, overrides, and cwd together in one scan.
-# It only reads leading assignments and Cargo flags from COMMAND_ASK_SCAN;
-# prose after other command words is not a target assignment.
+# Emit directory changes, standalone assignments and Cargo invocations in
+# command order. Shell words are decoded here. The consumer resolves literal
+# directory changes and Cargo config paths against the actual filesystem.
+# The unit-separator records carry a kind followed by its operands:
+# cd (mode, directory), assignment (name, value), or cargo (target source,
+# value, origin, then zero or more --config arguments in command order).
 # =============================================================================
 tmpfs_command_targets() {
-    printf '%s' "$1" | LOOM_TMPFS_SCAN_CWD="$2" _run_awk_prog -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDWORD_AWK""$_MASKWS_AWK"'
-    function emit(cwd, name, value) {
-        if (index(cwd, SEP) || index(cwd, "\n") || index(value, SEP) || index(value, "\n")) return
-        print cwd SEP name SEP value
+    printf '%s' "$1" | _run_awk_prog -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDWORD_AWK""$_MASKWS_AWK"'
+    function record_value(value) {
+        return !index(value, SEP) && !index(value, "\n")
     }
     function path_value(raw,   v) {
         if (raw == "~" || substr(raw, 1, 2) == "~/")
             return expand_cd_arg(raw, ENVIRON["HOME"])
         v = cmdword_static(raw, "assignment-value")
-        return CMDW_UNKNOWN ? "" : v
+        return CMDW_UNKNOWN || !record_value(v) ? "" : v
     }
     function record_assignment(word,   eq, name) {
         eq = index(word, "=")
         name = substr(word, 1, eq - 1)
-        if (name == "TMPDIR" || name == "CARGO_TARGET_DIR")
-            vars[name] = substr(word, eq + 1)
+        if (name == "TMPDIR" || name in target_env)
+            vars[name] = path_value(substr(word, eq + 1))
     }
     function command_words(text, words,   chars, len, pos, redir, end, count) {
         split("", words)
@@ -19586,7 +19583,80 @@ tmpfs_command_targets() {
         }
         return count
     }
-    BEGIN { cwd = ENVIRON["LOOM_TMPFS_SCAN_CWD"]; SEP = sprintf("%c", 31) }
+    # Cargo aliases and external subcommands can build. Skip the built-ins
+    # that only inspect, clean, or manage Cargo data outside its build target.
+    function cargo_target(toks, count, arg,   k, word, configs, verb, target_flag, path, name, origin) {
+        for (k = arg + 1; k <= count; k++) {
+            word = cmdword_static(toks[k])
+            if (word == "--") break
+            if (word ~ /^(--help|-h|--version|-V|--list)$/) return
+            if (word == "--target-dir" && k < count) {
+                target_flag = 1
+                path = path_value(toks[++k])
+            } else if (toks[k] ~ /^--target-dir=/ || word ~ /^--target-dir=/) {
+                target_flag = 1
+                path = toks[k] ~ /^--target-dir=/ ? path_value(substr(toks[k], length("--target-dir=") + 1)) \
+                    : substr(word, length("--target-dir=") + 1)
+                if (!record_value(path)) path = ""
+            } else if (word == "--config" || word ~ /^--config=/) {
+                if (word == "--config" && k < count) word = cmdword_static(toks[++k])
+                else word = substr(word, length("--config=") + 1)
+                if (!CMDW_UNKNOWN && word != "" && record_value(word)) configs = configs SEP word
+            } else if (word == "-Z" || word == "-C") {
+                k++
+            } else if (verb == "" && word !~ /^[-+]/ && word != "") {
+                verb = word
+            }
+        }
+        if (verb == "" || verb ~ /^(add|clean|config|fetch|fmt|generate-lockfile|help|info|init|locate-project|login|logout|metadata|new|owner|remove|report|search|tree|uninstall|update|vendor|verify-project|version|yank)$/)
+            return
+        if (target_flag) {
+            print "cargo" SEP "--target-dir" SEP path
+            return
+        }
+        # CARGO_TARGET_DIR is separate from Cargo config and beats --config.
+        # CARGO_BUILD_TARGET_DIR is the env spelling of the config key.
+        if ("CARGO_TARGET_DIR" in vars || "CARGO_TARGET_DIR" in exported) name = "CARGO_TARGET_DIR"
+        else if ("CARGO_BUILD_TARGET_DIR" in vars || "CARGO_BUILD_TARGET_DIR" in exported) name = "CARGO_BUILD_TARGET_DIR"
+        if (name in vars) path = vars[name]
+        else if (name in exported) {
+            path = exported[name]
+            if (inherited[name]) origin = "exported in the agent\047s own environment, not by this command"
+        }
+        if (record_value(path)) print "cargo" SEP name SEP path SEP origin configs
+    }
+    function physical_setting(toks, first, last,   k, opt, setting) {
+        for (k = first; k <= last; k++) {
+            opt = cmdword_static(toks[k])
+            if (opt !~ /^[-+][abefhkmnptuvxBCEHPTo]+$/) break
+            setting = substr(opt, 1, 1) == "-" ? "-P" : "-L"
+            if (opt ~ /P/) cd_default = setting
+            if (opt ~ /o/ && k < last && cmdword_static(toks[k+1]) !~ /^[-+]/) {
+                if (cmdword_static(toks[++k]) == "physical") cd_default = setting
+            }
+        }
+    }
+    function cd_mode(toks, first, stop,   mode, k, opt, j) {
+        mode = cd_default
+        for (k = first; k < stop; k++) {
+            opt = cmdword_static(toks[k])
+            if (opt == "--") break
+            for (j = 2; j <= length(opt); j++)
+                if (substr(opt, j, 1) ~ /^[LP]$/) mode = "-" substr(opt, j, 1)
+        }
+        return mode
+    }
+    BEGIN {
+        SEP = sprintf("%c", 31)
+        cd_default = "-L"
+        target_env["CARGO_TARGET_DIR"] = target_env["CARGO_BUILD_TARGET_DIR"] = 1
+        for (name in target_env) {
+            if (name in ENVIRON) {
+                inherited[name] = 1
+                exported[name] = ENVIRON[name]
+            }
+        }
+    }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
         n = split(cwd_qsplit(buf, continuation, testseg), segs, "\n")
@@ -19610,9 +19680,17 @@ tmpfs_command_targets() {
             bare_assignment = j > m
             command = j <= m ? cmdword_static(toks[j]) : ""
             shell_export = (command == "export")
-            if (!scoped && command == "unset" && toks[j + 1] == "CARGO_TARGET_DIR") {
-                target_export = "unset"
+            if (!scoped && command == "unset") {
+                k = j + 1
+                name = cmdword_static(toks[k])
+                if (name == "-v" || name == "--") k++
+                for (; k <= m; k++) {
+                    name = cmdword_static(toks[k])
+                    if (CMDW_UNKNOWN || name ~ /^-/) break
+                    if (name in target_env) delete exported[name]
+                }
             }
+            if (!scoped && command == "set") physical_setting(toks, j + 1, m)
             while (j <= m && (command == "sudo" || command == "env" || command == "export")) {
                 j++
                 while (j <= m && toks[j] ~ /^-/) j++
@@ -19621,117 +19699,86 @@ tmpfs_command_targets() {
                 command = j <= m ? cmdword_static(toks[j]) : ""
             }
 
-            scratch = path_value(vars["TMPDIR"])
-            if (scratch != "") emit(cwd, "TMPDIR", scratch)
-            have_env = ("CARGO_TARGET_DIR" in vars)
-            # Cache the literal assignment for later Cargo segments only when
-            # it changes the shell environment (not a one-command prefix).
-            if (!scoped && have_env && (shell_export ||
-                (bare_assignment && (target_export == "assigned" ||
-                 (target_export != "unset" && ENVIRON["CARGO_TARGET_DIR"] != ""))))) {
-                target_export = "assigned"
-                exported_target = vars["CARGO_TARGET_DIR"]
-            }
+            if (vars["TMPDIR"] != "") print "assignment" SEP "TMPDIR" SEP vars["TMPDIR"]
+            for (name in target_env)
+                if (!scoped && name in vars && (shell_export || (bare_assignment && name in exported))) {
+                    exported[name] = vars[name]
+                    inherited[name] = 0
+                }
 
             if (command == "cargo" || command == "cross") {
-                have_flag = 0
-                for (k = j + 1; k <= m; k++) {
-                    if (toks[k] ~ /^--target-dir=/) {
-                        have_flag = 1
-                        target = path_value(substr(toks[k], length("--target-dir=") + 1))
-                        continue
-                    }
-                    word = cmdword_static(toks[k])
-                    if (word == "--") break
-                    if (word == "--target-dir" && k < m) {
-                        have_flag = 1
-                        target = path_value(toks[++k])
-                    } else if (word ~ /^--target-dir=/) {
-                        have_flag = 1
-                        target = substr(word, length("--target-dir=") + 1)
-                    }
-                }
-                if (have_flag) {
-                    if (target != "") emit(cwd, "--target-dir", target)
-                } else if (have_env || target_export == "assigned") {
-                    target = path_value(have_env ? vars["CARGO_TARGET_DIR"] : exported_target)
-                    if (target != "") emit(cwd, "CARGO_TARGET_DIR", target)
-                } else {
-                    emit(cwd, target_export == "unset" ? "config" : "ambient", "")
-                }
+                cargo_target(toks, m, j)
                 continue
             }
-            if (have_env) {
-                target = path_value(vars["CARGO_TARGET_DIR"])
-                if (target != "") emit(cwd, "CARGO_TARGET_DIR", target)
-            }
+            for (name in target_env)
+                if (vars[name] != "") print "assignment" SEP name SEP vars[name]
 
             if (scoped) continue
             cd_kind = cd_word_class(toks, m, 1)
-            if (cd_kind == "unknown") cwd = ""
+            if (cd_kind == "unknown") print "cd"
             if (cd_kind != "cd") continue
             arg = cd_argidx(toks, m, CDW_IDX)
             dir = CDW_ARG_UNK ? "" : (arg ? toks[arg] : "~")
             dir = expand_cd_arg(dir, ENVIRON["HOME"])
             dir = path_value(dir)
-            if (op == "||" || dir == "" || dir == "-") cwd = ""
-            else if (substr(dir, 1, 1) == "/") cwd = dir
-            else if (cwd != "") cwd = cwd "/" dir
+            if (op == "||" || dir == "-") dir = ""
+            print "cd" SEP cd_mode(toks, CDW_IDX + 1, arg ? arg : m + 1) SEP dir
         }
     }'
 }
 
 # =============================================================================
-# AMBIENT effective target dir (repo#462) — the PERSISTENT form of the same
-# hazard, where the command itself carries no assignment at all.
-#
-# Everything above keys on an EXPLICIT assignment carried by the command
-# (`CARGO_TARGET_DIR=…`, `TMPDIR=…`, `--target-dir`, a `target-dir = …` write
-# into a cargo config). That covers the loom#8512 incident shape, but it goes
-# silent on the two shapes where the RAM-backed target dir was configured
-# EARLIER and every subsequent build inherits it invisibly:
-#
-#   1. `CARGO_TARGET_DIR` already exported in the agent's own environment (a
-#      parent shell, a profile, a daemon env) — the hook is a child process,
-#      so it simply reads its own inherited value;
-#   2. a PRE-EXISTING `[build] target-dir` in `.cargo/config.toml` — repo-local,
-#      any walked-up ancestor, or `$CARGO_HOME/config.toml`.
-#
-# In both, the command is a bare `cargo build`, so the first build after the
-# setup is unguarded and so is every one after it.
-#
-# The resolution chain is the one cargo_clean_effective_target_dir() above
-# already uses for the cargo-clean-scope guard (_cargo_toml_target_dir_value,
-# _cargo_config_walk_up_target_dir, _cargo_home_config_target_dir). As in the
-# canonical guard there is deliberately NO `cargo config get build.target-dir`
-# probe here: that site fires only on a bare `cargo clean` (rare), whereas this
-# one sees EVERY cargo invocation — spawning a cargo process on each one is a
-# real, per-command latency cost on the hot path, and `cargo config get` still
-# requires `-Z unstable-options` on stable cargo, so it fails and falls through
-# to this same manual walk-up in the overwhelmingly common case.
+# Resolve Cargo's effective target without launching Cargo. The command scan
+# handles --target-dir and the two environment variables. Between the two
+# environment variables, --config is a separate, higher-priority config layer.
+# Reuse the cargo-clean policy's file lookup for the remaining config layers.
 # =============================================================================
 
-# tmpfs_ambient_target_dir() — resolve the effective cargo target dir for a
-# command that carries NO explicit assignment of its own.
-#
-# Arg $1 = the acting cwd, $2 says whether to consult the inherited env.
-# Prints a single `<name><TAB><value><TAB><origin>`
-# record in exactly the shape the classification loop below consumes, or
-# nothing when no ambient setting exists (cargo's on-disk `<repo>/target`
-# default is never a hazard and is deliberately not emitted — "no ambient
-# setting" and "the default" are the same no-opinion answer here). Returns
-# $_CARGO_TOML_AWK_FAILED when a config file could not be read (#16393).
-#
-# Precedence follows cargo's own: the exported CARGO_TARGET_DIR wins over any
-# config file, and the closest ancestor config wins over $CARGO_HOME's.
-tmpfs_ambient_target_dir() {
-    local base="$1" hit="" rc=0
-    if [[ "$2" == ambient && -n "${CARGO_TARGET_DIR:-}" ]]; then
-        printf '%s\t%s\t%s\n' "CARGO_TARGET_DIR" "$CARGO_TARGET_DIR" \
-            "exported in the agent's own environment, not by this command"
+tmpfs_cargo_target_dir() {
+    local base="$1" name="$2" value="$3" origin="$4" hit="" rc=0
+    shift 4
+    # Repeated --config arguments are merged left to right. The last one
+    # that sets this key wins, including an explicit config file.
+    if [[ "$name" != --target-dir && "$name" != CARGO_TARGET_DIR ]]; then
+        local -a configs=("$@")
+        local i arg path anchor config_origin
+        for ((i = ${#configs[@]} - 1; i >= 0; i--)); do
+            arg="${configs[i]}"
+            rc=0
+            case "$arg" in
+                *=*)
+                    [[ "$arg" == *target-dir* ]] || continue
+                    hit=$(_cargo_toml_target_dir_value - <<< "$arg") || rc=$?
+                    config_origin=""
+                    ;;
+                *)
+                    path="$arg"
+                    if [[ "$path" != /* ]]; then
+                        [[ "$base" == /* ]] || continue
+                        path="${base%/}/$path"
+                    fi
+                    hit=$(_cargo_toml_target_dir_value "$path") || rc=$?
+                    if [[ -n "$hit" && "$hit" != /* ]]; then
+                        anchor=$(dirname -- "$(dirname -- "$path")")
+                        hit="${anchor%/}/$hit"
+                    fi
+                    config_origin="set by --config $path"
+                    ;;
+            esac
+            [[ "$rc" -ne "$_CARGO_TOML_AWK_FAILED" ]] || return "$rc"
+            if [[ -n "$hit" ]]; then
+                printf '%s\037%s\037%s\n' "build.target-dir" "$hit" "$config_origin"
+                return 0
+            fi
+        done
+    fi
+    if [[ -n "$name" ]]; then
+        [[ -n "$value" ]] || return 1
+        printf '%s\037%s\037%s\n' "$name" "$value" "$origin"
         return 0
     fi
     [[ -n "$base" ]] || return 1
+    rc=0
     hit=$(_cargo_config_walk_up_target_dir "$base") || rc=$?
     [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
     if [[ -z "$hit" ]]; then
@@ -19739,9 +19786,21 @@ tmpfs_ambient_target_dir() {
         [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
     fi
     [[ -n "$hit" ]] || return 1
-    printf '%s\t%s\t%s\n' "build.target-dir" "${hit%%$'\t'*}" \
+    printf '%s\037%s\037%s\n' "build.target-dir" "${hit%%$'\t'*}" \
         "already set in ${hit#*$'\t'}, not by this command"
 }
+
+# Replay only decoded literal cd operands. Keep the logical path between
+# segments so a later cd .. uses the shell's parent, even after a symlink.
+# A physical cd changes that spelling. Mount lookup is always physical.
+tmpfs_cd() (
+    local cwd="$1" mode="$2" dir="$3"
+    [[ -n "$dir" ]] || return 1
+    if [[ "$dir" != /* ]]; then
+        [[ "$cwd" == /* ]] && CDPATH='' builtin cd -L -- "$cwd" 2>/dev/null || return 1
+    fi
+    CDPATH='' builtin cd "$mode" -- "$dir" 2>/dev/null && builtin pwd -L
+)
 
 # Use the physical destination, including symlinks before a missing leaf.
 # The live mount table is Linux-only. The shared portable resolver also
@@ -19753,16 +19812,17 @@ tmpfs_physical_path() {
 # Skip command parsing and config lookup for unrelated commands. The
 # unmasked pre-check must still see config writes whose payload is masked
 # in the command-word scan.
-if [[ "$COMMAND_NO_COMMENT" == *"CARGO_TARGET_DIR="* || "$COMMAND_NO_COMMENT" == *"TMPDIR="* ||
+if [[ "$COMMAND_NO_COMMENT" == *"CARGO_TARGET_DIR="* || "$COMMAND_NO_COMMENT" == *"CARGO_BUILD_TARGET_DIR="* ||
+      "$COMMAND_NO_COMMENT" == *"TMPDIR="* ||
       "$COMMAND_NO_COMMENT" == *"target-dir"* || "$COMMAND_NO_COMMENT" == *cargo* ||
       "$COMMAND_NO_COMMENT" == *cross* ]]; then
     _TMPFS_MOUNTS="$(tmpfs_mount_table_path)"
     # An unreadable mount table supplies no verdict.
-    if [[ -r "$_TMPFS_MOUNTS" ]]; then
+    if [[ -r "$_TMPFS_MOUNTS" ]] && tmpfs_scratch_guard_enabled; then
         _TMPFS_BASE="${CWD:-${REPO_ROOT:-$PWD}}"
         _TMPFS_SCAN_RC=0
-        _TMPFS_ASSIGNMENTS="$(tmpfs_command_targets "$COMMAND_ASK_SCAN" "$_TMPFS_BASE")" || _TMPFS_SCAN_RC=$?
-        if [[ "$_TMPFS_SCAN_RC" != 0 ]] && tmpfs_scratch_guard_enabled; then
+        _TMPFS_ASSIGNMENTS="$(tmpfs_command_targets "$COMMAND_ASK_SCAN")" || _TMPFS_SCAN_RC=$?
+        if [[ "$_TMPFS_SCAN_RC" != 0 ]]; then
             _mask_failed tmpfs_command_targets "$_TMPFS_SCAN_RC" _TMPFS_ASSIGNMENTS
         fi
 
@@ -19772,7 +19832,7 @@ if [[ "$COMMAND_NO_COMMENT" == *"CARGO_TARGET_DIR="* || "$COMMAND_NO_COMMENT" ==
         if [[ "$COMMAND_NO_COMMENT" == *"target-dir"* && \
               ( "$COMMAND_NO_COMMENT" == *".cargo/config"* || \
                 "$COMMAND_NO_COMMENT" == *"config.toml"* || \
-                "$COMMAND_NO_COMMENT" == *'{'*'}'* ) ]] && tmpfs_scratch_guard_enabled; then
+                "$COMMAND_NO_COMMENT" == *'{'*'}'* ) ]]; then
             _TMPFS_CONFIG_WRITES="$(extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE" 1)" ||
                 _mask_failed extract_write_targets "$?" _TMPFS_CONFIG_WRITES
             while IFS=$'\037' read -r _tmpfs_walt _tmpfs_wcwd _tmpfs_wtarget _tmpfs_tv; do
@@ -19792,26 +19852,41 @@ if [[ "$COMMAND_NO_COMMENT" == *"CARGO_TARGET_DIR="* || "$COMMAND_NO_COMMENT" ==
                 case "$_tmpfs_wabs" in
                     */.cargo/config.toml|*/.cargo/config)
                         [[ "$_tmpfs_tv" == /* ]] || _tmpfs_tv="${_tmpfs_wabs%/.cargo/*}/$_tmpfs_tv"
-                        _TMPFS_ASSIGNMENTS+=$'\n'"$_tmpfs_wcwd"$'\037'"build.target-dir"$'\037'"$_tmpfs_tv"
+                        _TMPFS_ASSIGNMENTS+=$'\nconfig-write\037'"$_tmpfs_wcwd"$'\037'"$_tmpfs_tv"
                         ;;
                 esac
             done <<< "$_TMPFS_CONFIG_WRITES"
         fi
 
-        if [[ -n "$_TMPFS_ASSIGNMENTS" ]] && tmpfs_scratch_guard_enabled; then
-            while IFS=$'\037' read -r _tmpfs_cwd _tmpfs_name _tmpfs_value; do
-                [[ -n "$_tmpfs_name" ]] || continue
+        if [[ -n "$_TMPFS_ASSIGNMENTS" ]]; then
+            _tmpfs_shell_cwd="$_TMPFS_BASE"
+            while IFS=$'\037' read -r -a _tmpfs_fields; do
+                _tmpfs_kind="${_tmpfs_fields[0]:-}"
+                [[ -n "$_tmpfs_kind" ]] || continue
+                if [[ "$_tmpfs_kind" == cd ]]; then
+                    _tmpfs_shell_cwd="$(tmpfs_cd "$_tmpfs_shell_cwd" "${_tmpfs_fields[1]:--L}" "${_tmpfs_fields[2]:-}")" ||
+                        _tmpfs_shell_cwd=""
+                    continue
+                fi
+                _tmpfs_cwd="$_tmpfs_shell_cwd"
+                _tmpfs_name="${_tmpfs_fields[1]:-}"
+                _tmpfs_value="${_tmpfs_fields[2]:-}"
                 _tmpfs_origin=""
+                if [[ "$_tmpfs_kind" == config-write ]]; then
+                    _tmpfs_cwd="$_tmpfs_name"
+                    _tmpfs_name=build.target-dir
+                fi
                 if [[ "$_tmpfs_cwd" == /* ]]; then
                     _tmpfs_cwd="$(tmpfs_physical_path "$_tmpfs_cwd")"
                 fi
-                if [[ "$_tmpfs_name" == ambient || "$_tmpfs_name" == config ]]; then
-                    _tmpfs_amb_rc=0
-                    _tmpfs_ambient="$(tmpfs_ambient_target_dir "$_tmpfs_cwd" "$_tmpfs_name")" || _tmpfs_amb_rc=$?
-                    if [[ "$_tmpfs_amb_rc" -eq "$_CARGO_TOML_AWK_FAILED" ]]; then
-                        _mask_failed _cargo_toml_target_dir_value "$_tmpfs_amb_rc"
+                if [[ "$_tmpfs_kind" == cargo ]]; then
+                    _tmpfs_cargo_rc=0
+                    _tmpfs_resolved="$(tmpfs_cargo_target_dir "$_tmpfs_cwd" "$_tmpfs_name" "$_tmpfs_value" \
+                        "${_tmpfs_fields[3]:-}" "${_tmpfs_fields[@]:4}")" || _tmpfs_cargo_rc=$?
+                    if [[ "$_tmpfs_cargo_rc" -eq "$_CARGO_TOML_AWK_FAILED" ]]; then
+                        _mask_failed _cargo_toml_target_dir_value "$_tmpfs_cargo_rc"
                     fi
-                    IFS=$'\t' read -r _tmpfs_name _tmpfs_value _tmpfs_origin <<< "$_tmpfs_ambient"
+                    IFS=$'\037' read -r _tmpfs_name _tmpfs_value _tmpfs_origin <<< "$_tmpfs_resolved"
                 fi
                 [[ -n "$_tmpfs_value" ]] || continue
                 _tmpfs_abs="$_tmpfs_value"
@@ -19843,8 +19918,8 @@ if [[ "$COMMAND_NO_COMMENT" == *"CARGO_TARGET_DIR="* || "$COMMAND_NO_COMMENT" ==
                     # AMBIENT (repo#462): there is no assignment in this command to
                     # drop, so "drop the assignment" would be unfollowable advice —
                     # name the thing that actually has to change instead.
-                    if [[ "$_tmpfs_name" == "CARGO_TARGET_DIR" ]]; then
-                        _tmpfs_advice="unset CARGO_TARGET_DIR (or re-export it at a disk-backed path) so the build lands on disk — cargo's own default is $_tmpfs_suggest"
+                    if [[ "$_tmpfs_name" == CARGO_*_DIR ]]; then
+                        _tmpfs_advice="unset $_tmpfs_name (or re-export it at a disk-backed path) so the build lands on disk — cargo's own default is $_tmpfs_suggest"
                     else
                         _tmpfs_advice="edit that file's [build] target-dir to a disk-backed path, or delete the key to fall back to cargo's default $_tmpfs_suggest"
                     fi

@@ -697,7 +697,7 @@ fi
 chmod 755 "$_SCR_RO" 2>/dev/null || true
 rm -rf "$_SCR_BASE"
 
-rm -rf "$STUB_AWK_DIR" "$SEL_STUB_DIR" "$MF_WT_REPO" "$MF_CONF_REPO" "$MF_CARGO_REPO" "$MF_CARGO_LOCAL_REPO" /tmp/mf-16331-f.md
+rm -rf "$STUB_AWK_DIR" "$SEL_STUB_DIR" "$MF_WT_REPO" "$MF_CONF_REPO" "$MF_CARGO_REPO" /tmp/mf-16331-f.md
 echo ""
 
 # =========================================================================

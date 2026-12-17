@@ -29,9 +29,8 @@
 #
 #   <category> [= <vendored category>] [KNOWN-GAP #<issue>]
 #
-# A canonical deny()/ask() rule tag belongs to <category> when the tag's
-# STATIC prefix (its text before the first `$`) equals <category>, starts
-# with `<category>:`, or starts with `<category>-`. The longest match wins.
+# The category is the exact name before the first colon in the rule tag,
+# or the entire tag if there is no colon. Hyphenated names get their own rows.
 # Sub-case tags therefore share one row: `force-op:protected`,
 # `force-op:undecodable` and `force-op:unresolved-target` are all `force-op`.
 #
@@ -53,19 +52,27 @@ cargo-clean-scope-outside-repo
 catastrophic
 catastrophic-dequoted = KNOWN-GAP #17472
 cloud-cli
-cloud-delete
+# The vendored lifecycle scan's fail-closed result uses a shared tag.
+cloud-delete-incomplete-scan = masker-failed
 force-op
 git-read-tree
 lifecycle-or-cloud-delete = lifecycle
 primary-checkout-mutation
 reversible-gh
 rm-protected-path
-rm-scope
+rm-scope-outside-repo
+rm-scope-unresolved-var
 sql-ddl
 sql-delete-no-where
 stash-scope
 tmpfs-scratch-dir
 worktree-write-confinement
+# Both guards refuse writes whose destinations cannot be established.
+worktree-write-confinement-ambiguous-comment = worktree-write-confinement-unknown-cwd
+worktree-write-confinement-opaque-heredoc
+worktree-write-confinement-peer
+worktree-write-confinement-unknown-cwd
+worktree-write-confinement-unresolved-var
 
 # --- Opaque tags (variable at the call site) --------------------------------
 # <variable> = <vendored category>

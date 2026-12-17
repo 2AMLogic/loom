@@ -1033,21 +1033,26 @@ repo.
 What is classified — by the resolved path's **mount fs type** (`tmpfs` or
 `ramfs`), read from `/proc/mounts`, never by path name:
 
-- a same-command (or `env`/`export`/`sudo`-prefixed) `CARGO_TARGET_DIR=…` or
-  `TMPDIR=…`;
+- a same-command (or `env`/`export`/`sudo`-prefixed) assignment to
+  `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` or `TMPDIR`;
 - `--target-dir <path>` / `--target-dir=<path>` in a `cargo`/`cross` segment;
 - a literal `target-dir = <path>` line written into `.cargo/config` or
   `.cargo/config.toml`, including the replacement text of a sed substitution;
-- the **ambient** target dir on a bare `cargo` invocation: a `CARGO_TARGET_DIR`
-  exported in the hook's own environment, or a pre-existing `[build]
-  target-dir` in the Cargo config for the repo, an ancestor, or `$CARGO_HOME`.
+- the effective target dir of a Cargo build, including `--config`, the two
+  target environment variables, and a pre-existing `build.target-dir` in
+  the Cargo config for the repo, an ancestor, or `$CARGO_HOME`.
 
-Each Cargo invocation uses its own working directory, including a preceding
-literal `cd` in the command. Cargo's `--target-dir` takes precedence over
-`CARGO_TARGET_DIR`, which takes precedence over the closest configured target.
-Shell redirections can appear anywhere in the command's argument list.
-The mount lookup follows symlinks in both the working directory and the
-target's existing ancestors, including when the target still needs to be created.
+Cargo checks `--target-dir` first, followed by `CARGO_TARGET_DIR`, `--config`,
+`CARGO_BUILD_TARGET_DIR`, and the nearest config file that sets the target.
+Cleanup stays governed by the Cargo clean scope policy. Inspection commands
+such as `cargo --version` skip the target check. The guard reads Cargo's
+options regardless of where shell redirections occur.
+
+Each invocation uses the working directory reached by preceding literal
+`cd` commands. The guard preserves the shell's logical path between
+directory changes and follows symlinks when the shell's physical option or
+`cd -P` selects physical mode. Mount lookup uses physical paths, including
+for targets whose final directories do not exist yet.
 
 Silent by design: an on-disk path; prose that merely mentions the hazard (a
 `--body` value, an `echo` argument, a non-cargo command word); an assignment

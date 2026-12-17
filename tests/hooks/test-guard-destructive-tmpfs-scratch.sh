@@ -546,6 +546,57 @@ printf '[build]\ntarget-dir = "/dev/shm/from-relative"\n'    > "$TMPFS_CFG/rel/.
 assert_tmpfs_deny "a pre-existing repo-local .cargo/config.toml target-dir denies" \
     "cargo build" "$TMPFS_CFG/repo"
 
+assert_tmpfs_allow "an inherited CARGO_BUILD_TARGET_DIR overrides a RAM-backed config" \
+    'cargo build' "$TMPFS_CFG/repo" CARGO_BUILD_TARGET_DIR=target
+
+assert_tmpfs_allow "an inline CARGO_BUILD_TARGET_DIR overrides a RAM-backed config" \
+    'env CARGO_BUILD_TARGET_DIR=target cargo build' "$TMPFS_CFG/repo"
+
+assert_tmpfs_deny "an inline RAM-backed CARGO_BUILD_TARGET_DIR overrides a disk-backed export and config" \
+    'CARGO_BUILD_TARGET_DIR=/dev/shm/inline cargo build' "$TMPFS_CFG/ondisk" CARGO_BUILD_TARGET_DIR=target
+
+assert_tmpfs_deny "an inherited RAM-backed CARGO_BUILD_TARGET_DIR overrides a disk-backed config" \
+    'cargo build' "$TMPFS_CFG/ondisk" CARGO_BUILD_TARGET_DIR=/dev/shm/inherited
+
+assert_tmpfs_allow "an exported build target applies to a subsequent Cargo invocation" \
+    'export CARGO_BUILD_TARGET_DIR=target && cargo build' "$TMPFS_CFG/repo"
+
+assert_tmpfs_allow "unset removes the inherited build target for subsequent invocations" \
+    'unset CARGO_BUILD_TARGET_DIR && cargo build' "$TMPFS_CFG/ondisk" CARGO_BUILD_TARGET_DIR=/dev/shm/inherited
+
+assert_tmpfs_allow "an inline Cargo config value overrides a RAM-backed config and build-target environment" \
+    "cargo --config 'build.target-dir=\"target\"' build" "$TMPFS_CFG/repo" CARGO_BUILD_TARGET_DIR=/dev/shm/inherited
+
+assert_tmpfs_deny "a RAM-backed equals-form Cargo config argument overrides a disk-backed build-target environment" \
+    "cargo build --config='build.target-dir=\"/dev/shm/cli\"'" "$TMPFS_CFG/ondisk" CARGO_BUILD_TARGET_DIR=target
+
+assert_tmpfs_allow "CARGO_TARGET_DIR takes priority over the config layer including --config" \
+    "cargo build --config 'build.target-dir=\"/dev/shm/cli\"'" "$TMPFS_CFG/repo" \
+    CARGO_TARGET_DIR=target CARGO_BUILD_TARGET_DIR=/dev/shm/inherited
+
+assert_tmpfs_allow "--target-dir takes priority over CARGO_TARGET_DIR and --config" \
+    "cargo build --config 'build.target-dir=\"/dev/shm/cli\"' --target-dir target" "$TMPFS_CFG/repo" \
+    CARGO_TARGET_DIR=/dev/shm/inherited
+
+assert_tmpfs_deny "a command-local config option does not change the next build's target" \
+    "cargo build --config 'build.target-dir=\"target\"' && cargo build" "$TMPFS_CFG/repo"
+
+printf 'build.target-dir = "target"\n' > "$TMPFS_CFG/repo/.cargo/override.toml"
+assert_tmpfs_allow "an explicit config file anchors a relative target at its containing directory's parent" \
+    "cargo build --config 'build.target-dir=\"/dev/shm/cli\"' --config .cargo/override.toml" "$TMPFS_CFG/repo"
+
+assert_tmpfs_deny "a later config argument setting the same key wins over an explicit config file" \
+    "cargo build --config .cargo/override.toml --config 'build.target-dir=\"/dev/shm/cli\"'" "$TMPFS_CFG/repo"
+
+assert_tmpfs_allow "Cargo help remains available when a build would target RAM" \
+    'cargo build --help' "$TMPFS_CFG/repo"
+
+assert_tmpfs_allow "a dynamic equals-form target flag leaves the configured target shadowed" \
+    'cargo build --target-dir="$TARGET"' "$TMPFS_CFG/repo"
+
+assert_tmpfs_deny "test-runner arguments after -- still leave a Cargo build to check" \
+    'cargo test -- --help' "$TMPFS_CFG/repo"
+
 assert_tmpfs_allow "stdout redirection after the Cargo target flag leaves the override in effect" \
     'cargo build --offline --target-dir target >build.log' "$TMPFS_CFG/repo"
 
@@ -643,6 +694,30 @@ ln -s "$TMPFS_CWD" "$TMPFS_RAM/disk-link"
 ln -s "$TMPFS_RAM" "$TMPFS_CWD/ram-link"
 ln -s "$TMPFS_TOOLS" "$TMPFS_RAM/tools-link"
 ln -s "$TMPFS_CFG/anc/a/b" "$TMPFS_CWD/ancestor-link"
+
+# The logical parent of the link is the fixture repo. Its physical parent
+# instead has a target directory on a separate fixture RAM mount.
+mkdir -p "$TMPFS_CFG/outside/deep"
+ln -s "$TMPFS_CFG/outside/deep" "$TMPFS_CWD/logical-link"
+printf 'tmpfs %s/target tmpfs rw 0 0\n' "${TMPFS_CFG// /\\040}/outside" >> "$TMPFS_FIXTURE_MOUNTS"
+
+assert_tmpfs_allow "cd .. after a symlink follows Bash's logical parent by default" \
+    'cd logical-link && cd .. && cargo build --target-dir target'
+
+assert_tmpfs_deny "cd -P .. follows the link's physical parent" \
+    'cd logical-link && cd -P .. && cargo build --target-dir target'
+
+assert_tmpfs_deny "cd -P into the link keeps a physical cwd for the next cd .." \
+    'cd -P logical-link && cd .. && cargo build --target-dir target'
+
+assert_tmpfs_allow "the final cd mode flag wins when -L follows -P" \
+    'cd logical-link && cd -PL .. && cargo build --target-dir target'
+
+assert_tmpfs_deny "set -o physical changes the default cd behavior across a link" \
+    'cd logical-link && set -o physical && cd .. && cargo build --target-dir target'
+
+assert_tmpfs_allow "cd -L overrides the physical shell default" \
+    'cd logical-link && set -P && cd -L .. && cargo build --target-dir target'
 
 assert_tmpfs_deny "each config write classifies a relative target against its own destination" \
     "echo 'target-dir = \"target\"' > .cargo/config.toml; echo 'target-dir = \"target\"' > '$TMPFS_RAM/.cargo/config'"

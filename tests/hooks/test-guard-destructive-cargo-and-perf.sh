@@ -115,18 +115,36 @@ assert_allow_env "LOOM_GUARD_CARGO_CLEAN=0 overrides config-on: shared target-di
 assert_deny "Cargo clean config-off: rm -rf / still blocked" \
     "rm -rf /" "$CARGO_OFF_REPO"
 
+# The target is repo-local but lives on a different (RAM-backed) mount.
+# Builds still exercise the tmpfs rule while cleanup and inspection remain usable.
+CARGO_RAM_TARGET="$(printf '%s/target' "$CARGO_LOCAL_REL_REPO" | sed -e 's/\\/\\134/g' -e 's/ /\\040/g')"
+printf 'tmpfs %s tmpfs rw 0 0\n' "$CARGO_RAM_TARGET" >> "$REPO_GUARD_MOUNTS_FILE"
+assert_deny_reason_matches "Cargo build: a repo-local config on a RAM-backed mount still denies" \
+    "cargo build" "RAM-backed tmpfs mount" "$CARGO_LOCAL_REL_REPO"
+assert_allow "Cargo clean -p remains available on a repo-local RAM-backed target" \
+    "cargo clean -p somepkg" "$CARGO_LOCAL_REL_REPO"
+assert_allow "Cargo clean --dry-run remains available on a repo-local RAM-backed target" \
+    "cargo clean --dry-run" "$CARGO_LOCAL_REL_REPO"
+assert_allow "Cargo --version remains available on a repo-local RAM-backed target" \
+    "cargo --version" "$CARGO_LOCAL_REL_REPO"
+assert_allow "Cargo metadata remains available on a repo-local RAM-backed target" \
+    "cargo metadata --offline --no-deps" "$CARGO_LOCAL_REL_REPO"
+
 unset REPO_GUARD_MOUNTS_FILE
 
-# Clean up temp repos created above.
-for _cargo_dir in "$CARGO_NOCONFIG_REPO" "$CARGO_SHARED_REPO" "$CARGO_LOCAL_REL_REPO" "$CARGO_OFF_REPO"; do
-    [[ -n "$_cargo_dir" && "$_cargo_dir" != "/" && -d "$_cargo_dir/.git" ]] && rm -rf "$_cargo_dir"
-done
-# The symlinked repos are <tmp-base>/link/repo — remove the whole <tmp-base>
-# (removing the echoed path itself would delete through the symlink and leave
-# the base behind).
-for _cargo_dir in "$CARGO_SYMLINK_LOCAL_REPO" "$CARGO_SYMLINK_SHARED_REPO"; do
-    _cargo_base="${_cargo_dir%/link/repo}"
-    [[ -n "$_cargo_base" && "$_cargo_base" != "/" && "$_cargo_base" != "$_cargo_dir" && -d "$_cargo_base/real/repo/.git" ]] && rm -rf "$_cargo_base"
+# A failed allocator must stop each helper before setup and print no path.
+# Give the stub a safe stand-in so a regression cannot write outside the suite.
+for cargo_fixture in make_cargo_repo make_cargo_symlinked_repo; do
+    failed_dir="$(mktemp -d "$TEST_REPO/cargo-failed.XXXXXX")"
+    TOTAL=$((TOTAL + 1))
+    if fixture_result=$(mktemp() { printf '%s\n' "$failed_dir"; return 1; }; "$cargo_fixture" '[build]' '{}') ||
+       [[ -n "$fixture_result" || -e "$failed_dir/.git" || -e "$failed_dir/real" ]]; then
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $cargo_fixture continued after failed allocation"
+    else
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $cargo_fixture stops before setup when allocation fails"
+    fi
 done
 
 # =========================================================================

@@ -145,53 +145,20 @@ guard_rule_tags() {
     ' "$1"
 }
 
-# tag_static <tag> — the tag's static prefix: its text before the first `$`.
-tag_static() { printf '%s' "${1%%\$*}"; }
-
-# classify <tag> <keys> — prints the LONGEST key the tag belongs to: its
-# static prefix equals the key, or starts with `<key>:` or `<key>-`. Prints
-# nothing (rc 1) for an opaque tag (a variable at the call site) or one no
-# key classifies.
-classify() {
-    local tag="$1" keys="$2" s k best=""
-    s="$(tag_static "$tag")"
-    [[ -n "$s" ]] || return 1
-    while IFS= read -r k; do
-        [[ -n "$k" ]] || continue
-        if [[ "$s" == "$k" || "$s" == "$k":* || "$s" == "$k"-* ]]; then
-            [[ ${#k} -gt ${#best} ]] && best="$k"
-        fi
-    done <<< "$keys"
-    [[ -n "$best" ]] || return 1
-    printf '%s' "$best"
-}
-
-# family <tag> <keys> — the category a tag names: classify() when a key
-# matches, else the tag's own static prefix with a trailing `:` dropped (a
-# category only this guard has).
-family() {
-    local f
-    f="$(classify "$1" "$2")" && { printf '%s' "$f"; return 0; }
-    f="$(tag_static "$1")"
-    printf '%s' "${f%:}"
-}
-
 # ---------------------------------------------------------------------------
 # The snapshot
 # ---------------------------------------------------------------------------
 # CATS   newline-separated rows: <category><TAB><target><TAB><status>
 # OPAQUE newline-separated rows: <variable><TAB><target>
-# KEYS   newline-separated classification keys (categories and targets)
 CATS=""
 OPAQUE=""
-KEYS=""
 PINNED=""
 
 trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; printf '%s' "${s%"${s##*[![:space:]]}"}"; }
 
 snap_load() {
     local line raw row name target status
-    CATS=""; OPAQUE=""; KEYS=""
+    CATS=""; OPAQUE=""
     PINNED="$(sed -n 's|^#   \(2AMLogic/repo@[0-9a-f]*\).*(tag \(v[0-9.]*\))$|\1 (\2)|p' "$SNAPSHOT" | head -1)"
     while IFS= read -r raw || [[ -n "$raw" ]]; do
         # A known-gap row keeps its tracking issue, which the comment strip
@@ -213,7 +180,6 @@ snap_load() {
         if [[ "$name" == '$'* ]]; then
             [[ "$target" =~ ^[A-Za-z0-9_.-]+$ && -z "$status" ]] || { echo "bad opaque row: $row" >&2; return 1; }
             OPAQUE+="$name"$'\t'"$target"$'\n'
-            KEYS+="$target"$'\n'
         else
             if [[ "$status" == "KNOWN-GAP" ]]; then
                 [[ "$name" =~ ^[A-Za-z0-9_.-]+$ && -z "$target" ]] || { echo "bad known-gap row: $row" >&2; return 1; }
@@ -224,7 +190,6 @@ snap_load() {
                 [[ -n "$target" ]] || target="$name"
             fi
             CATS+="$name"$'\t'"$target"$'\t'"$status"$'\n'
-            KEYS+="$name"$'\n'"$target"$'\n'
         fi
     done < "$SNAPSHOT"
     [[ -n "$PINNED" && -n "$CATS" ]]
@@ -233,13 +198,14 @@ snap_load() {
 # ---------------------------------------------------------------------------
 # The check
 # ---------------------------------------------------------------------------
-# superset_check <vendored> <canonical-or-empty> <label>
+# superset_check <vendored> <canonical-or-empty>
 # Returns 0 when every snapshot category is carried by <vendored> and, when
 # a canonical guard is given, every one of its rule tags is classified by the
 # snapshot. Findings are printed; the caller counts them.
 superset_check() {
     local vendored="$1" canonical="$2"
-    local vtags ctags row c target status f found tag families="" problems=0
+    local vtags ctags row c target status found tag
+    local families=$'\n' keys=$'\n' canonical_families=$'\n' problems=0
     vtags="$(guard_rule_tags "$vendored")"
     if [[ -z "$vtags" ]]; then
         echo "no deny()/ask() rule tags found in $vendored"
@@ -248,14 +214,14 @@ superset_check() {
 
     while IFS= read -r tag; do
         [[ -n "$tag" ]] || continue
-        f="$(family "$tag" "$KEYS")"
-        families+="$f"$'\n'
+        families+="${tag%%:*}"$'\n'
     done <<< "$vtags"
 
     while IFS=$'\t' read -r c target status; do
         [[ -n "$c" ]] || continue
+        keys+="$c"$'\n'
         found=""
-        if grep -Fxq -- "$target" <<< "$families"; then found=1; fi
+        if [[ "$families" == *$'\n'"$target"$'\n'* ]]; then found=1; fi
         if [[ "$status" == "KNOWN-GAP" ]]; then
             if [[ -n "$found" ]]; then
                 echo "stale known-gap row: the vendored guard now carries '$c'; delete the row"
@@ -273,7 +239,7 @@ superset_check() {
 
     while IFS=$'\t' read -r tag target; do
         [[ -n "$tag" ]] || continue
-        if ! grep -Fxq -- "$target" <<< "$families"; then
+        if [[ "$families" != *$'\n'"$target"$'\n'* ]]; then
             echo "vendored guard lacks opaque mapping target '$target' for canonical tag '$tag'"
             problems=$((problems + 1))
         fi
@@ -289,14 +255,16 @@ superset_check() {
     # Every canonical rule tag must be classified by the snapshot.
     while IFS= read -r tag; do
         [[ -n "$tag" ]] || continue
-        if [[ "$(tag_static "$tag")" == "" ]]; then
+        if [[ "$tag" == '$'* ]]; then
             row="$(printf '%s\n' "$OPAQUE" | awk -F'\t' -v t="$tag" '$1 == t { print $2; exit }')"
             [[ -n "$row" ]] && continue
             echo "unclassified canonical rule tag '$tag' (a variable at the call site): add it to the snapshot's opaque list"
             problems=$((problems + 1))
             continue
         fi
-        if ! classify "$tag" "$(printf '%s\n' "$CATS" | awk -F'\t' '{ print $1 }')" >/dev/null; then
+        c="${tag%%:*}"
+        canonical_families+="$c"$'\n'
+        if [[ "$keys" != *$'\n'"$c"$'\n'* ]]; then
             echo "unclassified canonical rule tag '$tag': a NEW upstream category? forward-port it, or record it as KNOWN-GAP with its tracking issue"
             problems=$((problems + 1))
         fi
@@ -304,13 +272,9 @@ superset_check() {
     # A snapshot category the canonical guard no longer emits is stale.
     while IFS=$'\t' read -r c target status; do
         [[ -n "$c" ]] || continue
-        found=""
-        while IFS= read -r tag; do
-            [[ -n "$tag" ]] || continue
-            f="$(classify "$tag" "$(printf '%s\n' "$CATS" | awk -F'\t' '{ print $1 }')")" || continue
-            [[ "$f" == "$c" ]] && { found=1; break; }
-        done <<< "$ctags"
-        [[ -n "$found" ]] || echo "stale row: canonical guard no longer emits a '$c' rule tag (re-pin the snapshot)"
+        if [[ "$canonical_families" != *$'\n'"$c"$'\n'* ]]; then
+            echo "stale row: canonical guard no longer emits a '$c' rule tag (re-pin the snapshot)"
+        fi
     done <<< "$CATS"
     [[ "$problems" -eq 0 ]]
 }
@@ -455,20 +419,22 @@ fi
 # A canonical guard with a tag the snapshot has never seen — a new upstream
 # category — must fail the re-pin form. The stand-in canonical is one call
 # site, so the only finding is the one being staged.
-printf '%s\n' 'deny "BLOCKED: self-test" "brand-new-upstream-category:x"' > "$WORK/new-upstream.sh" || exit 2
-out="$(superset_check "$VENDORED" "$WORK/new-upstream.sh" )"
-rc=$?
-if [[ "$rc" -ne 0 ]] && grep -q "unclassified canonical rule tag 'brand-new-upstream-category:x'" <<< "$out"; then
-    ok "a canonical guard with an unclassified rule tag FAILS the re-pin form"
-else
-    no "an unclassified canonical rule tag did not fail the re-pin form"
-    echo -e "       $out"
-fi
+for tag in brand-new-upstream-category:x catastrophic-inventory-fixture:probe; do
+    printf 'deny "BLOCKED: self-test" "%s"\n' "$tag" > "$WORK/new-upstream.sh" || exit 2
+    out="$(superset_check "$VENDORED" "$WORK/new-upstream.sh")"
+    rc=$?
+    if [[ "$rc" -ne 0 ]] && grep -Fq "unclassified canonical rule tag '$tag'" <<< "$out"; then
+        ok "an unclassified canonical rule tag '$tag' FAILS the re-pin form"
+    else
+        no "unclassified canonical rule tag '$tag' did not fail the re-pin form"
+        echo -e "       $out"
+    fi
+done
 
 # The canonical tag is a variable, so its mapping must point to a family
 # the vendored guard actually emits.
 printf '%s\n' 'deny "BLOCKED: self-test" "$gh_body_rule"' > "$WORK/opaque-canonical.sh" || exit 2
-guard_rule_tags "$VENDORED" | awk '$0 !~ /^gh-comment-body-literal-at($|[:-])/ {
+guard_rule_tags "$VENDORED" | awk '$0 !~ /^gh-comment-body-literal-at($|:)/ {
     print "deny \"BLOCKED: self-test\" \"" $0 "\""
 }' > "$WORK/no-opaque-target.sh" || exit 2
 out="$(superset_check "$WORK/no-opaque-target.sh" "$WORK/opaque-canonical.sh")"
@@ -484,7 +450,7 @@ fi
 # new category: it must pass (the snapshot's other categories are reported
 # as stale for a one-line stand-in, which is a note, not a failure).
 printf '%s\n' 'deny "BLOCKED: self-test" "force-op:some-new-sub-case"' > "$WORK/new-subcase.sh" || exit 2
-if superset_check "$VENDORED" "$WORK/new-subcase.sh" self >/dev/null; then
+if superset_check "$VENDORED" "$WORK/new-subcase.sh" >/dev/null; then
     ok "a new sub-case tag of a known category passes the re-pin form"
 else
     no "a new sub-case tag of a known category failed the re-pin form"
@@ -500,18 +466,6 @@ else
     no "an unlisted opaque canonical rule tag did not fail the re-pin form"
     echo -e "       $out"
 fi
-
-# The classification rules the check rests on, pinned one by one.
-classify_case() { # <description> <tag> <expected>
-    local got
-    got="$(classify "$2" "$KEYS")" || got="<unclassified>"
-    if [[ "$got" == "$3" ]]; then ok "$1"; else no "$1" "expected '$3', got '$got'"; fi
-}
-classify_case "a ':' sub-case tag classifies to its category" "force-op:undecodable" "force-op"
-classify_case "a '-' variant tag classifies to its category" "worktree-write-confinement-peer" "worktree-write-confinement"
-classify_case "a variable-suffixed tag classifies by its static prefix" "tmpfs-scratch-dir:\$_tmpfs_name" "tmpfs-scratch-dir"
-classify_case "the longest category wins" "catastrophic-dequoted:\$pattern" "catastrophic-dequoted"
-classify_case "an exact tag is its own category" "git-read-tree" "git-read-tree"
 
 echo ""
 echo "========================================="
