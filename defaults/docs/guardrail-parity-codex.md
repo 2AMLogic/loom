@@ -1165,12 +1165,14 @@ them as follows:
   refuses the recreation rather than dangling (`mirror::ensure_bound`).
   A seat prepared without a bind can recover a clone that borrows its own
   canonical mirror (#17459). Under the account lease, the worker stages
-  origin's objects through the verified route and checks connectivity for local
-  refs, every saved stash, and each worktree's HEAD and index. The check uses
-  current origin tips in place of obsolete tracking tips. After validation,
-  the worker installs the objects, updates and prunes the tracking refs in one
-  transaction, and removes the alternate. If a required object is unavailable,
-  the clone keeps borrowing and preparation refuses. Restore the bind if the
+  objects from all refs advertised through the verified origin route. The
+  worker checks local refs, every saved stash, and each worktree's HEAD, index,
+  and pending Git operation state. It keeps borrowing if a registered worktree
+  is offline or its operation cannot be verified. The proof uses current
+  origin tips in place of obsolete tracking tips. The worker stages tracking
+  ref changes under Git-compatible locks and installs the proven objects before
+  publishing the refs. It removes the alternate last. If a required object is
+  unavailable, the clone keeps borrowing and preparation refuses. Restore the bind if the
   host mirror still has the missing objects, or inspect the local work before
   removing references or replacing the clone. Any other alternate — another repository's
   mirror, a second entry, an arbitrary path — is refused fail-closed at

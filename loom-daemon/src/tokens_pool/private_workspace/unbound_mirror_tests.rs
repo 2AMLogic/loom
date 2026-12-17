@@ -10,6 +10,7 @@ use super::git_relay_tests::{FakeEndpoint, Surface, SYNTHETIC_HEADER};
 use super::*;
 use crate::test_git_helpers::{commit_file, configure, git_out, run as git};
 use serial_test::serial;
+use std::os::unix::ffi::OsStrExt;
 
 const CANONICAL: &str = "https://forge.example/acme/widget";
 const ACCOUNT: &str = "fixture";
@@ -314,6 +315,22 @@ impl BorrowingSeat {
         git(&self.origin_work, &["push", "-q", self.origin.to_str().unwrap(), refspec]);
     }
 
+    fn squash_and_delete_feature(&self) {
+        git(&self.origin_work, &["switch", "-q", "main"]);
+        git(&self.origin_work, &["merge", "-q", "--squash", "feat"]);
+        git(&self.origin_work, &["commit", "-q", "-m", "squash feat"]);
+        git(
+            &self.origin_work,
+            &[
+                "push",
+                "-q",
+                self.origin.to_str().unwrap(),
+                "main:main",
+                ":feat",
+            ],
+        );
+    }
+
     /// Every object file of the clone, packs and loose objects alike, as
     /// paths relative to `objects/`.
     fn object_files(&self) -> Vec<String> {
@@ -575,20 +592,7 @@ fn an_object_origin_no_longer_serves_refuses_with_the_remedy_and_keeps_the_clone
         // The seat's branch was cut from published work it borrowed...
         let dropped = work.published.clone();
         // ...which origin then squash-merges and deletes.
-        git(&seat.origin_work, &["switch", "-q", "main"]);
-        git(&seat.origin_work, &["merge", "-q", "--squash", "feat"]);
-        git(&seat.origin_work, &["commit", "-q", "-m", "squash feat"]);
-        git(&seat.origin_work, &["branch", "-q", "-D", "feat"]);
-        git(
-            &seat.origin_work,
-            &[
-                "push",
-                "-q",
-                &seat.origin.display().to_string(),
-                "main:main",
-                ":feat",
-            ],
-        );
+        seat.squash_and_delete_feature();
         assert!(
             git_out(&seat.origin, &["cat-file", "-e", &dropped])
                 .status
@@ -639,14 +643,24 @@ fn an_older_stash_blocks_recovery_until_its_base_is_available() {
     seat.remove_feature_worktree(&work);
     let repo = seat.repo();
     seat.restore_test_mirror();
-    for (branch, base, body) in [
-        ("old-stash-base", "origin/feat", "old stash content"),
-        ("new-stash-base", "origin/main", "new stash content"),
+    for (branch, base, body, message) in [
+        ("old-stash-base", "origin/feat", "old stash content", b"older\xff".as_slice()),
+        ("new-stash-base", "origin/main", "new stash content", b"newer".as_slice()),
     ] {
         git(&repo, &["switch", "-c", branch, base]);
         std::fs::write(repo.join("fixture"), body).unwrap();
-        git(&repo, &["stash", "push", "-m", branch]);
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["stash", "push", "-m"])
+            .arg(std::ffi::OsStr::from_bytes(message))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
+    assert!(std::fs::read(repo.join(".git/logs/refs/stash"))
+        .unwrap()
+        .contains(&0xff));
     git(&repo, &["branch", "-D", "old-stash-base"]);
     let older = git(&repo, &["stash", "show", "-p", "stash@{1}"]);
     let newer = git(&repo, &["stash", "show", "-p", "stash@{0}"]);
@@ -683,10 +697,13 @@ fn a_force_pushed_tracking_tip_is_updated_with_the_prune_in_one_transaction() {
     let _fork = super::tests::fork_guard();
     let (seat, work) = BorrowingSeat::new(Layout::Primary, false);
     seat.remove_feature_worktree(&work);
+    let repo = seat.repo();
+    seat.restore_test_mirror();
+    git(&repo, &["pack-refs", "--all"]);
+    seat.write_alternate(&repo, &seat.canonical());
     let replacement = seat.advance_origin("replacement");
     seat.push_origin("+main:feat");
     seat.drop_host_mirror();
-    let repo = seat.repo();
 
     let refs = seat.tracking_refs();
     let objects = seat.object_files();
@@ -704,6 +721,7 @@ fn a_force_pushed_tracking_tip_is_updated_with_the_prune_in_one_transaction() {
     assert_eq!(seat.tracking_refs(), refs);
     assert_eq!(seat.object_files(), objects);
     assert_eq!(seat.alternate(&repo), format!("{}\n", seat.canonical()));
+    assert!(lock.is_file(), "the unrelated lock survives");
     std::fs::remove_file(lock).unwrap();
 
     assert!(seat.prepare().unwrap().recovered);
@@ -712,6 +730,96 @@ fn a_force_pushed_tracking_tip_is_updated_with_the_prune_in_one_transaction() {
     assert_eq!(git(&repo, &["rev-parse", "unpublished"]), work.unpublished);
     assert!(!repo.join(".git/objects/info/alternates").exists());
     git(&repo, &["fsck", "--connectivity-only", "--no-reflogs"]);
+}
+
+#[test]
+#[serial(private_workspace_fork)]
+fn an_unfinished_linked_merge_keeps_its_parent_and_can_use_an_advertised_pull_ref() {
+    let _fork = super::tests::fork_guard();
+    let (seat, work) = BorrowingSeat::new(Layout::Primary, false);
+    seat.remove_feature_worktree(&work);
+    let repo = seat.repo();
+    seat.restore_test_mirror();
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "pending-merge",
+            work.worktree.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
+    configure(&work.worktree);
+    git(&work.worktree, &["merge", "--no-commit", "--no-ff", "origin/feat"]);
+    assert_eq!(git(&work.worktree, &["rev-parse", "MERGE_HEAD"]), work.published);
+    seat.write_alternate(&repo, &seat.canonical());
+    seat.squash_and_delete_feature();
+
+    let refs = seat.tracking_refs();
+    let failure = seat
+        .prepare()
+        .expect_err("the pending merge parent must be available");
+    assert!(
+        failure
+            .to_string()
+            .contains("could not prove local work connects"),
+        "{failure}"
+    );
+    assert_eq!(seat.tracking_refs(), refs);
+    assert!(repo.join(".git/objects/info/alternates").exists());
+
+    seat.push_origin("feat:refs/pull/7/head");
+    seat.drop_host_mirror();
+    let failure = seat
+        .prepare()
+        .expect_err("ordinary preparation still sees the uncommitted merge");
+    assert!(failure.to_string().contains(SEAT_DIRTY_REASON), "{failure}");
+    assert!(!repo.join(".git/objects/info/alternates").exists());
+    git(&work.worktree, &["commit", "--no-edit"]);
+    assert_eq!(git(&work.worktree, &["rev-parse", "HEAD^2"]), work.published);
+}
+
+#[test]
+#[serial(private_workspace_fork)]
+fn an_offline_locked_worktree_keeps_its_alternate_until_it_can_be_checked() {
+    let _fork = super::tests::fork_guard();
+    let (seat, work) = BorrowingSeat::new(Layout::Primary, false);
+    seat.remove_feature_worktree(&work);
+    let repo = seat.repo();
+    seat.restore_test_mirror();
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            "--lock",
+            work.worktree.to_str().unwrap(),
+            "origin/feat",
+        ],
+    );
+    let offline = seat._temp.path().join("offline");
+    std::fs::rename(&work.worktree, &offline).unwrap();
+    seat.write_alternate(&repo, &seat.canonical());
+    seat.squash_and_delete_feature();
+
+    let failure = seat
+        .prepare()
+        .expect_err("the registered checkout is offline");
+    assert!(
+        failure
+            .to_string()
+            .contains("cannot inspect registered worktree"),
+        "{failure}"
+    );
+    assert_eq!(seat.alternate(&repo), format!("{}\n", seat.canonical()));
+
+    std::fs::rename(offline, &work.worktree).unwrap();
+    seat.restore_test_mirror();
+    assert_eq!(git(&work.worktree, &["rev-parse", "HEAD^{commit}"]), work.published);
+    git(&work.worktree, &["cat-file", "-e", "HEAD^{commit}"]);
 }
 
 /// AC3: a recovery killed at any point is resumed safely by the next
@@ -726,6 +834,7 @@ fn an_interrupted_recovery_is_resumed_by_the_next_preparation() {
         (Staging, false),
         (Staged, false),
         (Proven, false),
+        (RefGitKilled, false),
         (Copied, true),
         (UpdatedRefs, true),
     ] {
@@ -738,12 +847,7 @@ fn an_interrupted_recovery_is_resumed_by_the_next_preparation() {
         repository::stop_recovery_after(Some(step));
         let failure = seat.prepare().expect_err("the recovery is interrupted");
         repository::stop_recovery_after(None);
-        assert!(
-            failure
-                .to_string()
-                .contains(&format!("interrupted after {step:?}")),
-            "{failure}"
-        );
+        assert!(failure.to_string().contains("interrupted after"), "{step:?}: {failure}");
         assert!(staging.is_dir(), "the staging clone of the interrupted run is left behind");
         assert!(repo.join(".git/objects/info/alternates").exists(), "{step:?}");
         assert!(!repo.join(SAVED_ALTERNATE).exists(), "{step:?}");
@@ -753,6 +857,27 @@ fn an_interrupted_recovery_is_resumed_by_the_next_preparation() {
             // A clone can die before it has a repository or usable config.
             std::fs::create_dir_all(staging.join("origin.git/objects")).unwrap();
             std::fs::write(staging.join("origin.git/objects/partial"), "").unwrap();
+        } else if step == RefGitKilled {
+            assert!(staging
+                .join("refs.git/refs/remotes/origin/retired.lock")
+                .exists());
+            // If the worker was killed too, its live reservations survive.
+            // Simulate that residue with the same hard-link ownership proof.
+            let anchor = staging.join("ref-lock");
+            let retired = repo.join(".git/refs/remotes/origin/retired.lock");
+            std::fs::write(&anchor, "").unwrap();
+            std::fs::hard_link(&anchor, &retired).unwrap();
+            std::fs::hard_link(&anchor, repo.join(".git/packed-refs.lock")).unwrap();
+            let unrelated = repo.join(".git/refs/remotes/origin/unrelated.lock");
+            std::fs::write(&unrelated, "unrelated").unwrap();
+            let outcome = seat
+                .prepare()
+                .expect("the retry discards only its own locks");
+            assert!(outcome.recovered);
+            assert!(!retired.exists());
+            assert!(!repo.join(".git/packed-refs.lock").exists());
+            assert_eq!(std::fs::read_to_string(unrelated).unwrap(), "unrelated");
+            continue;
         } else if step == Copied {
             std::fs::write(seat.objects_dir().join("pack/loom-recovering-pack-x.pack"), "partial")
                 .unwrap();

@@ -100,10 +100,11 @@ normal daemon dispatch and Codex capability admission follow in #8786/#8787.
   mirror and is prepared without the bind (flag
   `accounts.session.objectMirrors` off, or a seat recreated without it) is
   made self-owned at preparation (#17459): origin's objects are restored
-  through the clone's verified route. Recovery stages those objects and checks
-  local refs, the stash stack, and worktree HEADs and indexes for connectivity
-  before changing the clone. If origin cannot supply a required object, the
-  clone keeps borrowing and preparation reports how to recover. Any other
+  through the clone's verified route, including objects from advertised pull
+  request refs. Before removing the alternate, recovery checks local refs,
+  the stash stack, and each worktree's HEAD, index, and pending Git state.
+  The clone keeps borrowing if a registered worktree is offline, Git operation
+  state cannot be verified, or origin cannot supply a required object. Any other
   alternate — another repository's mirror, a second
   entry, an arbitrary path — is refused fail-closed at preparation —
   "workspace must own a real clone and private Git objects; its object

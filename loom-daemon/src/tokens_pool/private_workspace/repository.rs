@@ -3,7 +3,7 @@ use super::*;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::process::{Command, Stdio};
 
 #[derive(clap::Subcommand)]
@@ -873,6 +873,8 @@ pub(super) const UNBOUND_BORROWER: &str =
 const RECOVERY_OWNER: &str = "loom-recovery";
 const RECOVERY_ORIGIN: &str = "origin.git";
 const RECOVERY_LOCAL_OBJECTS: &str = "local-objects";
+const RECOVERY_REFS: &str = "refs.git";
+const RECOVERY_REF_LOCK: &str = "ref-lock";
 const RECOVERY_TMP_PREFIX: &str = "loom-recovering-";
 const ORIGIN_TRACKING: &str = "refs/remotes/origin/";
 const STANDARD_ORIGIN_FETCH: &str = "+refs/heads/*:refs/remotes/origin/*";
@@ -882,6 +884,8 @@ pub(super) enum RecoveryStep {
     Staging,
     Staged,
     Proven,
+    #[cfg(test)]
+    RefGitKilled,
     Copied,
     UpdatedRefs,
 }
@@ -926,7 +930,7 @@ fn unbound_borrower(repo: &Path, canonical: Option<&str>) -> Result<bool> {
 /// the clone creates any payload. A kill after mkdir can leave an empty
 /// directory, and a kill during cleanup leaves the marker until the payload
 /// is gone. Paths used by other work stay outside this directory.
-fn open_recovery_staging(staging: &Path) -> Result<()> {
+fn open_recovery_staging(staging: &Path, git_dir: &Path) -> Result<()> {
     let work = staging.parent().context("recovery has no work directory")?;
     for path in [work, staging] {
         match std::fs::create_dir(path) {
@@ -958,22 +962,25 @@ fn open_recovery_staging(staging: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
         Ok(_) => bail!("unrecognized recovery owner marker at {}", marker.display()),
     }
-    clear_recovery_payload(staging)
+    clear_recovery_payload(staging, git_dir)
 }
 
-fn clear_recovery_payload(staging: &Path) -> Result<()> {
+fn clear_recovery_payload(staging: &Path, git_dir: &Path) -> Result<()> {
     for entry in std::fs::read_dir(staging)? {
         let entry = entry?;
-        if entry.file_name() == RECOVERY_OWNER {
-            continue;
-        }
-        if !matches!(entry.file_name().to_str(), Some(RECOVERY_ORIGIN | RECOVERY_LOCAL_OBJECTS))
-            || !entry.file_type()?.is_dir()
-        {
+        let recognized = match entry.file_name().to_str() {
+            Some(RECOVERY_OWNER | RECOVERY_REF_LOCK) => entry.file_type()?.is_file(),
+            Some(RECOVERY_ORIGIN | RECOVERY_LOCAL_OBJECTS | RECOVERY_REFS) => {
+                entry.file_type()?.is_dir()
+            }
+            _ => false,
+        };
+        if !recognized {
             bail!("unrecognized recovery staging entry at {}", entry.path().display());
         }
     }
-    for child in [RECOVERY_ORIGIN, RECOVERY_LOCAL_OBJECTS] {
+    release_recovery_locks(staging, git_dir)?;
+    for child in [RECOVERY_ORIGIN, RECOVERY_LOCAL_OBJECTS, RECOVERY_REFS] {
         match std::fs::remove_dir_all(staging.join(child)) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -983,8 +990,8 @@ fn clear_recovery_payload(staging: &Path) -> Result<()> {
     Ok(())
 }
 
-fn close_recovery_staging(staging: &Path) -> Result<()> {
-    clear_recovery_payload(staging)?;
+fn close_recovery_staging(staging: &Path, git_dir: &Path) -> Result<()> {
+    clear_recovery_payload(staging, git_dir)?;
     std::fs::remove_file(staging.join(RECOVERY_OWNER))?;
     std::fs::remove_dir(staging)?;
     Ok(())
@@ -1013,17 +1020,18 @@ fn recover_unbound_borrower(
              `git fsck --connectivity-only --no-reflogs`"
         )
     };
-    open_recovery_staging(staging).map_err(|error| refused(error.to_string()))?;
+    let git_dir = repo.join(".git");
+    open_recovery_staging(staging, &git_dir).map_err(|error| refused(error.to_string()))?;
     checkpoint(RecoveryStep::Staging)?;
 
     let origin = staging.join(RECOVERY_ORIGIN);
     let staged_objects = origin.join("objects");
-    let live_objects = repo.join(".git/objects");
+    let live_objects = git_dir.join("objects");
     if let Err(error) = git_relay::git_read(
         staging,
         &[
             "clone",
-            "--bare",
+            "--mirror",
             "--no-local",
             "--",
             repository,
@@ -1032,7 +1040,7 @@ fn recover_unbound_borrower(
         relay,
         repository,
     ) {
-        close_recovery_staging(staging)?;
+        close_recovery_staging(staging, &git_dir)?;
         return Err(refused(format!("its objects could not be staged from origin ({error})")));
     }
     checkpoint(RecoveryStep::Staged)?;
@@ -1047,7 +1055,7 @@ fn recover_unbound_borrower(
     let changes = match proof {
         Ok(changes) => changes,
         Err(error) => {
-            close_recovery_staging(staging)?;
+            close_recovery_staging(staging, &git_dir)?;
             return Err(refused(format!(
                 "could not prove local work connects using origin's objects ({error})"
             )));
@@ -1055,11 +1063,11 @@ fn recover_unbound_borrower(
     };
     checkpoint(RecoveryStep::Proven)?;
 
-    install_recovery(repo, &staged_objects, &live_objects, &changes)
+    install_recovery(repo, &git_dir, staging, &staged_objects, &changes)
         .map_err(|error| refused(error.to_string()))?;
     checkpoint(RecoveryStep::UpdatedRefs)?;
 
-    close_recovery_staging(staging)?;
+    close_recovery_staging(staging, &git_dir)?;
     let info = live_objects.join("info");
     match std::fs::remove_file(repo.join(MIRROR_MIGRATED)) {
         Ok(()) => {}
@@ -1156,14 +1164,79 @@ fn recovery_refs(repo: &Path, origin: &Path) -> Result<(BTreeSet<String>, Vec<Tr
     Ok((roots, changes))
 }
 
+/// Reserve the live files using Git's lock names, with hard links that let a
+/// retry identify exactly the locks owned by an interrupted recovery. Git's
+/// subprocess only writes to scratch, where its own locks can be discarded
+/// even if it is killed in the middle of preparing the transaction.
+fn reserve_recovery_refs(staging: &Path, git_dir: &Path, changes: &[TrackingChange]) -> Result<()> {
+    let anchor = staging.join(RECOVERY_REF_LOCK);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&anchor)?;
+    for relative in
+        std::iter::once("packed-refs").chain(changes.iter().map(|change| change.name.as_str()))
+    {
+        let lock = git_dir.join(format!("{relative}.lock"));
+        std::fs::create_dir_all(lock.parent().context("ref lock has no parent")?)?;
+        std::fs::hard_link(&anchor, lock)?;
+    }
+    Ok(())
+}
+
+fn release_recovery_locks(staging: &Path, git_dir: &Path) -> Result<()> {
+    fn remove_owned_lock(path: &Path, anchor: &std::fs::Metadata) -> std::io::Result<()> {
+        match path.symlink_metadata() {
+            Ok(meta)
+                if meta.is_file() && meta.dev() == anchor.dev() && meta.ino() == anchor.ino() =>
+            {
+                std::fs::remove_file(path)
+            }
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn release_tracking_locks(dir: &Path, anchor: &std::fs::Metadata) -> std::io::Result<()> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                release_tracking_locks(&entry.path(), anchor)?;
+            } else if entry.file_name().as_encoded_bytes().ends_with(b".lock") {
+                remove_owned_lock(&entry.path(), anchor)?;
+            }
+        }
+        Ok(())
+    }
+
+    let path = staging.join(RECOVERY_REF_LOCK);
+    let anchor = match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => meta,
+        Ok(_) => bail!("invalid recovery ref lock anchor"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    remove_owned_lock(&git_dir.join("packed-refs.lock"), &anchor)?;
+    release_tracking_locks(&git_dir.join(ORIGIN_TRACKING), &anchor)?;
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
 fn install_recovery(
     repo: &Path,
+    git_dir: &Path,
+    staging: &Path,
     staged_objects: &Path,
-    live_objects: &Path,
     changes: &[TrackingChange],
 ) -> Result<()> {
     let install_objects = || {
-        copy_origin_objects(staged_objects, live_objects)
+        copy_origin_objects(staged_objects, &git_dir.join("objects"))
             .context("could not install origin's proven objects")?;
         checkpoint(RecoveryStep::Copied)
     };
@@ -1171,19 +1244,105 @@ fn install_recovery(
         return install_objects();
     }
 
-    // Git verifies expected tips and locks all changes using the staged
-    // objects. A lock or expected-tip failure therefore happens before the
-    // live clone receives any objects. Closing the input before commit
-    // aborts the transaction and releases its locks.
-    let mut child = git_command(repo, &["update-ref", "--no-deref", "--stdin"])
-        .env("GIT_OBJECT_DIRECTORY", staged_objects)
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("start origin tracking ref transaction")?;
+    let result: Result<()> = (|| {
+        reserve_recovery_refs(staging, git_dir, changes)
+            .context("could not reconcile origin tracking refs")?;
+        let refs = stage_tracking_refs(repo, git_dir, staging, staged_objects, changes)?;
+        install_objects()?;
+        // All expected tips were checked under the live reservations.
+        // Publish each file by rename, keeping the reservations until the
+        // last write. On interruption the alternate is still present and
+        // the next proof computes a fresh transaction from the current refs.
+        for change in changes {
+            let log = Path::new("logs").join(&change.name);
+            publish_ref_file(&refs.join(&log), &git_dir.join(&log))?;
+        }
+        publish_ref_file(&refs.join("packed-refs"), &git_dir.join("packed-refs"))?;
+        for change in changes {
+            publish_ref_file(&refs.join(&change.name), &git_dir.join(&change.name))?;
+        }
+        Ok(())
+    })();
+    let released = release_recovery_locks(staging, git_dir);
+    result?;
+    released
+}
+
+fn stage_tracking_refs(
+    repo: &Path,
+    git_dir: &Path,
+    staging: &Path,
+    objects: &Path,
+    changes: &[TrackingChange],
+) -> Result<PathBuf> {
+    let format = git(
+        repo,
+        &[
+            "config",
+            "--default",
+            "files",
+            "--get",
+            "extensions.refStorage",
+        ],
+    )?;
+    if format.trim() != "files" {
+        bail!("recovery cannot reconcile origin tracking refs with this Git ref storage format");
+    }
+    let hash = git(repo, &["rev-parse", "--show-object-format"])?;
+    let refs = staging.join(RECOVERY_REFS);
+    git(
+        staging,
+        &[
+            "init",
+            "--bare",
+            "--template=",
+            &format!("--object-format={}", hash.trim()),
+            RECOVERY_REFS,
+        ],
+    )?;
+
+    let snapshot = |relative: &Path| -> Result<()> {
+        let from = git_dir.join(relative);
+        if from.try_exists()? {
+            let to = refs.join(relative);
+            std::fs::create_dir_all(to.parent().context("ref snapshot has no parent")?)?;
+            std::fs::copy(from, to)?;
+        }
+        Ok(())
+    };
+    snapshot(Path::new("packed-refs"))?;
+    for change in changes {
+        snapshot(Path::new(&change.name))?;
+        snapshot(&Path::new("logs").join(&change.name))?;
+    }
+    let reflogs = git(
+        repo,
+        &[
+            "config",
+            "--default",
+            "true",
+            "--get",
+            "core.logAllRefUpdates",
+        ],
+    )?;
+    let mut child = git_command(
+        &refs,
+        &[
+            "-c",
+            &format!("core.logAllRefUpdates={}", reflogs.trim()),
+            "update-ref",
+            "--no-deref",
+            "--stdin",
+        ],
+    )
+    .env("GIT_OBJECT_DIRECTORY", objects)
+    .env("GIT_NO_REPLACE_OBJECTS", "1")
+    .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .spawn()
+    .context("start origin tracking ref transaction")?;
     let mut input = child.stdin.take().expect("piped update-ref input");
     let mut output = BufReader::new(child.stdout.take().expect("piped update-ref output"));
     let result = (|| {
@@ -1202,7 +1361,11 @@ fn install_recovery(
         if response != "start: ok\nprepare: ok\n" {
             bail!("could not reconcile origin tracking refs");
         }
-        install_objects()?;
+        #[cfg(test)]
+        if checkpoint(RecoveryStep::RefGitKilled).is_err() {
+            child.kill()?;
+            bail!("interrupted after killing the prepared Git ref transaction");
+        }
         writeln!(input, "commit")?;
         response.clear();
         output.read_line(&mut response)?;
@@ -1218,6 +1381,20 @@ fn install_recovery(
     result?;
     if !status.success() {
         bail!("origin tracking ref transaction exited with {status}");
+    }
+    Ok(refs)
+}
+
+fn publish_ref_file(staged: &Path, live: &Path) -> Result<()> {
+    if staged.try_exists()? {
+        std::fs::create_dir_all(live.parent().context("ref file has no parent")?)?;
+        std::fs::rename(staged, live)?;
+    } else {
+        match std::fs::remove_file(live) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(())
 }
@@ -1245,10 +1422,10 @@ fn stash_roots(repo: &Path, roots: &mut BTreeSet<String>) -> Result<()> {
             "logs/refs/stash",
         ],
     )?;
-    let entries = std::fs::read_to_string(log.trim())
+    let entries = std::fs::read(log.trim())
         .context("read the stash reflog")?
-        .lines()
-        .filter(|line| !line.trim().is_empty())
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
         .count();
     for index in 0..entries {
         let selector = format!("refs/stash@{{{index}}}");
@@ -1269,20 +1446,27 @@ fn prove_connected(
     objects: &Path,
     roots: &BTreeSet<String>,
 ) -> Result<()> {
-    for entry in worktree_entries(repo)?
-        .into_iter()
-        .filter(|entry| entry.path.is_dir())
-    {
-        let worktree = entry.path.canonicalize()?;
+    for entry in worktree_entries(repo)? {
+        // The registered worktree can still hold local work even if its
+        // checkout is offline. Keep borrowing until we can check its index
+        // and operation state as well as the recorded HEAD.
+        let worktree = entry.path.canonicalize().with_context(|| {
+            format!("recovery cannot inspect registered worktree {}", entry.path.display())
+        })?;
         if !worktree.starts_with(root) {
             bail!("recovery worktree is outside the private volume");
         }
         let mut roots: Vec<_> = roots.iter().map(String::as_str).collect();
+        let main_git_dir = repo.join(".git");
+        let git_dir = git(&worktree, &["rev-parse", "--absolute-git-dir"])?;
+        let git_dir = Path::new(git_dir.trim_end_matches('\n')).canonicalize()?;
         let private_refs;
         if worktree != repo {
             let common =
                 git(&worktree, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-            if Path::new(common.trim()).canonicalize()? != repo.join(".git") {
+            if Path::new(common.trim_end_matches('\n')).canonicalize()? != main_git_dir
+                || git_dir.parent() != Some(main_git_dir.join("worktrees").as_path())
+            {
                 bail!("recovery worktree is outside this clone's Git metadata");
             }
             private_refs = git(
@@ -1298,6 +1482,8 @@ fn prove_connected(
             roots.extend(private_refs.lines());
         }
         roots.extend(entry.head.as_deref());
+        let operations = operation_roots(&worktree, &git_dir)?;
+        roots.extend(operations.iter().map(String::as_str));
         // Bound argv size for repositories with very large ref sets.
         let mut batches = roots.chunks(4096);
         loop {
@@ -1325,6 +1511,50 @@ fn prove_connected(
         }
     }
     Ok(())
+}
+
+/// Git's operation state is per worktree. Merge can name several parents,
+/// and an autostash or conflict-resolution tree may exist only here.
+fn operation_roots(worktree: &Path, git_dir: &Path) -> Result<Vec<String>> {
+    for state in ["rebase-apply", "rebase-merge", "sequencer", "BISECT_START"] {
+        if git_dir.join(state).try_exists()? {
+            bail!("finish the Git operation ({state}) in {} before recovering", worktree.display());
+        }
+    }
+
+    let mut roots = Vec::new();
+    for state in [
+        "MERGE_HEAD",
+        "MERGE_AUTOSTASH",
+        "AUTO_MERGE",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "REBASE_HEAD",
+        "ORIG_HEAD",
+    ] {
+        // ORIG_HEAD alone is historical. During an operation it can also
+        // be the commit used to abort the operation.
+        if state == "ORIG_HEAD" && roots.is_empty() {
+            break;
+        }
+        match std::fs::read_to_string(git_dir.join(state)) {
+            Ok(value) => {
+                let oids = value.trim_end_matches('\n');
+                for oid in oids.split('\n') {
+                    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        bail!("invalid Git operation state ({state}) in {}", worktree.display());
+                    }
+                    roots.push(oid.to_owned());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("read Git operation state {state}"));
+            }
+        }
+    }
+    Ok(roots)
 }
 
 /// Copy every object the staging clone holds into the clone's object store
