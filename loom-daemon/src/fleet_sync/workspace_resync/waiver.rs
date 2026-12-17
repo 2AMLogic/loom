@@ -395,8 +395,8 @@ pub trait Source {
     /// Whether `refs/tags/<tag>` exists in `kind.upstream()`. `Ok(false)` is
     /// a confirmed absence: the upstream answered and has no ref of that
     /// exact name. `Err` is a lookup that did not complete — a shed or
-    /// refused reader, a transport failure, or a reply that names some other
-    /// ref — and settles nothing either way (#17470).
+    /// refused reader, a transport failure, or an incomplete or malformed
+    /// listing — and settles nothing either way (#17470).
     fn tag_exists(&self, kind: Kind, tag: &str) -> Result<bool, String>;
     /// Whether `tag` in `kind.upstream()` is a published, non-draft release.
     fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, String>;

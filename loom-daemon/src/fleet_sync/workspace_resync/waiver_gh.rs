@@ -112,7 +112,7 @@ impl Gh<'_> {
         }
     }
 
-    /// Read an optional resource using the HTTP status emitted by `gh api --include`.
+    /// Read one complete response using the HTTP status emitted by `gh api --include`.
     /// Only the forge's 404 establishes absence. Routing and decoding errors propagate.
     fn optional_get(
         &self,
@@ -138,6 +138,9 @@ impl Gh<'_> {
         }
         match (out.status.code(), response.status) {
             (Some(1), 404) => Ok(None),
+            (Some(0), 200) if response.next_page => {
+                Err(format!("gh ({op}): incomplete response (more pages)"))
+            }
             (Some(0), 200) => Ok(Some(response.body)),
             _ => Err(error(&format!("HTTP {}", response.status))),
         }
@@ -228,19 +231,27 @@ impl Source for Gh<'_> {
         )
     }
 
-    /// `Ok(false)` only for a 404, the forge's own "no such ref": a
-    /// confirmed absence. Every other failed call is `Err`, and so is a
-    /// reply that does not name the exact ref asked for — a body the API
-    /// resolved loosely, or no ref at all — since that settles nothing
-    /// (#17470). The object the ref points at plays no part: an annotated
-    /// tag's is the tag object, a lightweight tag's the commit.
+    /// A fresh reader can prove absence from a successful matching-refs list.
+    /// An exact-ref 404 would require prior evidence that the reader can see
+    /// the upstream git API. Both annotated and lightweight tags have a ref.
     fn tag_exists(&self, kind: Kind, tag: &str) -> Result<bool, String> {
-        let path = format!("repos/{}/git/ref/tags/{tag}", kind.upstream());
-        match self.optional_json("resync_waiver.tag", &path)? {
-            None => Ok(false),
-            Some(v) if v["ref"].as_str() == Some(&format!("refs/tags/{tag}")) => Ok(true),
-            Some(_) => Err(format!("the reply does not name refs/tags/{tag}")),
+        let path = format!("repos/{}/git/matching-refs/tags/{tag}", kind.upstream());
+        let listing = self
+            .optional_json("resync_waiver.tag", &path)?
+            .ok_or("matching refs listing returned HTTP 404")?;
+        let refs = listing
+            .as_array()
+            .ok_or("expected an array of matching refs")?;
+        let exact = format!("refs/tags/{tag}");
+        let mut found = false;
+        for entry in refs {
+            let name = entry["ref"]
+                .as_str()
+                .filter(|name| name.starts_with(&exact))
+                .ok_or_else(|| format!("invalid ref in matching refs for {exact}"))?;
+            found |= name == exact;
         }
+        Ok(found)
     }
 
     fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, String> {

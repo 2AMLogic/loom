@@ -649,9 +649,8 @@ It is eligible only when **all** hold, each read live in this pass:
 A differing byte, a local-only file, a missing or unparsable tag, or any failed read gives
 `NOT ELIGIBLE` and the kept-set hold applies exactly as before. A non-resync PR never matches.
 
-The hold's reason keeps two tag failures apart (#17470). `tag vX.Y.Z not found upstream` is the
-release source's own answer that it has no ref of that name. A lookup that did not complete — the
-reader was shed (`loom-shed`), a credential was refused, the transport failed, or the reply did
-not name the exact ref — holds as `tag vX.Y.Z lookup unresolved upstream: ...` instead: it
-settles nothing either way, and the tag may well exist. Cite it as what it is; a re-run of the
-pass once the read can complete tells a missing tag from a shed one, and neither is ever waived.
+Champion reports `tag vX.Y.Z not found upstream` when the release source returns a complete
+list of matching refs that omits the exact tag (#17470). This includes an empty list and a list
+containing only longer tag names with the same prefix. A shed reader (`loom-shed`), a refused
+credential, a transport failure, or an incomplete or malformed listing produces
+`tag vX.Y.Z lookup unresolved upstream: ...`. Both outcomes hold the PR.
