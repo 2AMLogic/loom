@@ -329,36 +329,24 @@ run_dry_run_preview() {
 }
 
 # Detect whether the canonical Repo Skills generic guard is present in the
-# target repo AND passes ALL THREE runtime probes the guard-destructive.sh
-# dispatcher requires (issue #4041, #4894, #5916):
-#   1. VERSION probe — carries the rjwalters/repo#29 curl-pipe fix (the
-#      marker comment stands in for "has the fix", so no version arithmetic
-#      is needed).
-#   2. CAPABILITY probe (b) — also carries the `worktree-write-confinement`
-#      decision tag, i.e. actually implements the Loom-only Bash-tool
-#      write-confinement category (issue #4178), not just the unrelated
-#      repo#29 fix.
-#   3. CAPABILITY probe (c, #5916) — also carries BOTH the `--comment|--search`
-#      and `--arg|--argjson` regex-alternation substrings, i.e. actually masks
-#      `gh --search`/`jq --arg`/`--argjson` quoted values before the
-#      catastrophic/ask substring scans (the #5797/#5803/#5809 fix), not just
-#      the unrelated version/write-confinement fixes.
-# All three are required, matching the identical three-probe runtime check in
-# the guard-destructive.sh dispatcher, so install-time and runtime always
-# agree on which guard wins — and, critically, so this function never treats
-# the vendored copy as installable-skippable while the dispatcher would still
-# fall back to it (#4894: before this, a canonical guard with repo#29 but
-# without write-confinement caused the vendored fallback to be skipped/removed
-# at install time even though the dispatcher needed it; #5916 closes the same
-# class of gap for the search/jq masking capability).
+# target repo AND compatible (issue #4041, #4894, #5916, #5974, #17473): it
+# passes EVERY probe the guard-destructive.sh dispatcher requires, from the ONE
+# shared list, defaults/scripts/lib/guard-probes.sh (sourced at the top level,
+# below) — the markers and the reasoning behind each probe live there, not
+# here.
+#
+# This must be the dispatcher's own predicate, never a private copy. The two
+# decide two halves of one outcome: this function says whether the vendored
+# copy is skippable at install time, the dispatcher whether the canonical guard
+# is exec'able at runtime. #4894 and #5916 each closed a gap where this check
+# lagged the dispatcher; #17473 closed the class — the copy here (and in
+# scripts/install/manifest.sh) was still one probe behind, so a canonical guard
+# carrying everything but the `--body @path` marker made Quick Install skip and
+# remove the vendored fallback the dispatcher still needed: neither guard
+# available, a fail-open ALLOW with no generic guard at all.
 canonical_guard_present() {
   local target="$1"
-  local canonical="$target/.claude/skills/repo/hooks/guard-destructive.sh"
-  [[ -r "$canonical" ]] \
-    && grep -q 'repo#29' "$canonical" 2>/dev/null \
-    && grep -q 'worktree-write-confinement' "$canonical" 2>/dev/null \
-    && grep -qF -- '--comment|--search' "$canonical" 2>/dev/null \
-    && grep -qF -- '--arg|--argjson' "$canonical" 2>/dev/null
+  _canonical_guard_compatible "$target/.claude/skills/repo/hooks/guard-destructive.sh"
 }
 
 # Install hooks and CLI wrapper that loom-daemon init doesn't handle.
@@ -1197,6 +1185,16 @@ if [[ -f "$LOOM_ROOT/scripts/install/manifest.sh" ]]; then
   # shellcheck source=scripts/install/manifest.sh
   source "$LOOM_ROOT/scripts/install/manifest.sh"
 fi
+
+# The canonical Repo Skills guard's compatibility predicate (#17473):
+# _canonical_guard_compatible, backed by the ONE probe list the
+# guard-destructive.sh dispatcher, the install manifest and
+# defaults/scripts/resync-installed.sh also read. canonical_guard_present()
+# (Quick Install's "is the vendored guard skippable" check) delegates to it, so
+# install-time and runtime cannot disagree about which guard wins — a
+# disagreement leaves a repo with no generic guard at all.
+# shellcheck source=defaults/scripts/lib/guard-probes.sh
+source "$LOOM_ROOT/defaults/scripts/lib/guard-probes.sh"
 
 # Machine-level loom-daemon provisioning helper (#3922). Sourced so the Quick
 # Install path (which runs `loom-daemon init` directly, without delegating to

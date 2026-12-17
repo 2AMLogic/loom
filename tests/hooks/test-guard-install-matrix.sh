@@ -7,8 +7,10 @@
 # Exercises the six install-matrix cells in throwaway repos, with a sandboxed
 # $HOME/$LOOM_HOME (nothing under the real ~/.claude or ~/.local is touched) and
 # a STUB Repo Skills tree (.claude/skills/repo/hooks/guard-destructive.sh) that
-# carries the five dispatcher probe markers. Hermetic: no Repo Skills checkout,
-# network or forge is needed, so this runs in CI.
+# carries every marker in the shared probe list — and nothing else
+# (defaults/scripts/lib/guard-probes.sh, #17473; read from the list itself, so
+# the stub cannot fall behind a probe added there). Hermetic: no Repo Skills
+# checkout, network or forge is needed, so this runs in CI.
 #
 # What is REAL here: scripts/install/provision-hooks.sh (provision_loom_hooks,
 # deprovision_loom_hooks, ensure_project_hook_wiring), the user-scope command
@@ -16,7 +18,8 @@
 # defaults/hooks/guard-destructive.sh, the real vendored engine, and the real
 # defaults/scripts/check-guards-installed.sh.
 # What is SIMULATED: the Repo Skills installer (a stub tree is copied in/out) and
-# `loom-daemon init`'s file copy (a `cp` of defaults/hooks into .loom/hooks).
+# `loom-daemon init`'s file copy (a `cp` of defaults/hooks into .loom/hooks, plus
+# the one library the dispatcher reads).
 # Nothing here proves how the real /repo installer behaves; that is "not
 # measured" in the design.
 #
@@ -31,11 +34,16 @@ REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 PROVISION="$REPO_ROOT/scripts/install/provision-hooks.sh"
 CHECK="$REPO_ROOT/defaults/scripts/check-guards-installed.sh"
 HOOKS_SRC="$REPO_ROOT/defaults/hooks"
+PROBES_LIB="$REPO_ROOT/defaults/scripts/lib/guard-probes.sh"
 
 command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 2; }
-for f in "$PROVISION" "$CHECK" "$HOOKS_SRC/guard-destructive.sh" "$HOOKS_SRC/guard-destructive-generic.sh"; do
+for f in "$PROVISION" "$CHECK" "$HOOKS_SRC/guard-destructive.sh" "$HOOKS_SRC/guard-destructive-generic.sh" "$PROBES_LIB"; do
     [[ -r "$f" ]] || { echo "missing prerequisite: $f" >&2; exit 2; }
 done
+
+# The shared marker list (#17473), read from the library that defines it.
+# shellcheck source=../../defaults/scripts/lib/guard-probes.sh
+source "$PROBES_LIB"
 
 # Hermetic env: ambient overrides must not steer either engine or the sandbox.
 unset LOOM_FORCE_SCOPE LOOM_GUARD_OVERRIDE LOOM_GUARD_DECISION_LOG LOOM_HOOKS_HOME \
@@ -68,16 +76,18 @@ new_repo() { # <name> -> prints path of a fresh Loom-workspace git repo
     printf '%s' "$(cd "$r" && pwd -P)"
 }
 
-# Stub Repo Skills guard: carries every dispatcher marker, logs each run, and
-# denies everything with a sentinel reason so the engine is identifiable.
-write_stub_repo_skills() { # <repo> [omit-marker]
+# Stub Repo Skills guard: carries EVERY marker in the shared list except the
+# ones named (one comment line each, generated from the list), logs each run,
+# and denies everything with a sentinel reason so the engine is identifiable.
+write_stub_repo_skills() { # <repo> [omit-marker ...]
     local d="$1/.claude/skills/repo/hooks"
     mkdir -p "$d"
+    local marker
     {
         echo '#!/usr/bin/env bash'
-        echo '# stub canonical guard: repo#29 worktree-write-confinement'
-        [[ "${2:-}" == "search" ]] || echo '# markers: --comment|--search and --arg|--argjson'
-        [[ "${2:-}" == "bodyat" ]] || echo '# marker: gh-comment-body-literal-at'
+        for marker in "${LOOM_CANONICAL_GUARD_MARKERS[@]}"; do
+            [[ " ${*:2} " == *" $marker "* ]] || echo "# marker: $marker"
+        done
         echo 'cat >/dev/null'
         echo 'echo canonical >>"$ENGINE_LOG"'
         echo "echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"STUB-CANONICAL\"}}'"
@@ -87,8 +97,11 @@ write_stub_repo_skills() { # <repo> [omit-marker]
 remove_stub_repo_skills() { rm -rf "$1/.claude/skills/repo"; }
 
 copy_project_hooks() { # <repo>: simulate `loom-daemon init` per-repo copy (quick install)
-    mkdir -p "$1/.loom/hooks"
+    mkdir -p "$1/.loom/hooks" "$1/.loom/scripts/lib"
     cp -p "$HOOKS_SRC"/*.sh "$1/.loom/hooks/"
+    # The dispatcher reads the probe list from ../scripts/lib/ (#17473); a real
+    # init ships the whole defaults/scripts/lib/ there beside the hooks.
+    cp -p "$PROBES_LIB" "$1/.loom/scripts/lib/"
 }
 
 PROBE='{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}'
@@ -138,6 +151,13 @@ source "$PROVISION"
 provision() { provision_loom_hooks "$HOME/.claude" >/dev/null 2>&1; }
 deprovision() { deprovision_loom_hooks "$HOME/.claude" >/dev/null 2>&1; }
 reset_user_scope() { rm -f "$HOME/.claude/settings.json"; rm -f "$HOME/.claude/settings.json".bak* 2>/dev/null; }
+
+echo "=== Fixture contract: the stub is exactly the shared marker list (#17473) ==="
+R0="$WORK/contract"
+mkdir -p "$R0"
+write_stub_repo_skills "$R0"
+expect "stub with nothing omitted is compatible per the shared predicate" \
+    "$(_canonical_guard_compatible "$R0/.claude/skills/repo/hooks/guard-destructive.sh" && echo compatible || echo incompatible)" "compatible"
 
 echo "=== Cell 1: /loom only, full install (user-scope wiring, machine checkout) ==="
 R1="$(new_repo cell1)"
@@ -211,9 +231,9 @@ ensure_project_hook_wiring "$R4" >/dev/null 2>&1
 expect "install /loom after /repo: one engine, the compatible Repo Skills guard" "$(engine_project "$R4")" "canonical 1"
 expect "install: check-guards-installed" "$(check_installed "$R4")" "0"
 HASH4="$(sha256sum "$R4/.loom/hooks/guard-destructive.sh" | cut -c1-16)"
-write_stub_repo_skills "$R4" search
+write_stub_repo_skills "$R4" '--comment|--search' '--arg|--argjson'
 expect "update: Repo Skills updated to a build lacking probe (c): fallback to vendored, still one engine" "$(engine_project "$R4")" "vendored 1"
-write_stub_repo_skills "$R4" bodyat
+write_stub_repo_skills "$R4" 'gh-comment-body-literal-at'
 expect "update: build lacking probe (d): fallback to vendored, still one engine" "$(engine_project "$R4")" "vendored 1"
 write_stub_repo_skills "$R4"
 expect "update: compatible build again: canonical, one engine" "$(engine_project "$R4")" "canonical 1"

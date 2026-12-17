@@ -43,10 +43,11 @@ Two copies of the generic guard exist and have drifted:
   search/jq masking) plus later fixes the canonical file lacks.
 
 `defaults/hooks/guard-destructive.sh` is the runtime dispatcher. It `exec`s the
-installed Repo Skills guard only if five grep probes pass (`repo#29`,
-`worktree-write-confinement`, `--comment|--search`, `--arg|--argjson`,
-`gh-comment-body-literal-at`), else the vendored copy, else exits 0. The
-invariant to keep is "exactly one generic guard runs, never zero".
+installed Repo Skills guard only if it passes the shared compatibility
+predicate (`defaults/scripts/lib/guard-probes.sh`, #17473: five grep markers —
+`repo#29`, `worktree-write-confinement`, `--comment|--search`,
+`--arg|--argjson`, `gh-comment-body-literal-at`), else the vendored copy, else
+exits 0. The invariant to keep is "exactly one generic guard runs, never zero".
 
 The dispatcher works but the arrangement has no shared contract: the probes are
 grep heuristics duplicated in the dispatcher and in `resync-installed.sh`
@@ -235,10 +236,12 @@ One contract replaces the grep probes:
    `# loom-guard-manifest: version=1.4.0 source=<sha> caps=tmpfs,write-confinement,body-literal-at,search-mask`.
 2. A consumer (dispatcher, `resync-installed.sh`, `check-guards-installed.sh`,
    `/repo` installer) calls one shared predicate, `loom-guard-compatible
-   <engine> <required-caps> <min-version>`, instead of its own grep chain. Today
-   the dispatcher and `resync-installed.sh` (~2176) must be edited in lockstep,
-   and the marker strings are also pinned by `check-guard-scan-contracts.sh`;
-   the predicate removes that.
+   <engine> <required-caps> <min-version>`, instead of its own grep chain. The
+   four shell consumers (dispatcher, `install.sh`, `scripts/install/manifest.sh`,
+   `resync-installed.sh`) already read one list,
+   `defaults/scripts/lib/guard-probes.sh` (#17473), so they no longer need
+   lockstep edits; the marker strings are also pinned by
+   `check-guard-scan-contracts.sh`, which the predicate removes.
 3. Each product **pins** a version range and records the pin where it already
    records install metadata (`.loom/install-metadata.json` for Loom). A
    product installs the pinned artifact; it never takes "latest".

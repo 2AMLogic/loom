@@ -46,6 +46,9 @@
 #   (o) canonical guard + git-TRACKED vendored guard -> preserved, tree clean, and
 #       reported as an informational note (NOT a WARN) that --quiet suppresses
 #   (p) canonical guard + UNTRACKED vendored guard   -> removed (unchanged behavior)
+#   (p2) (#17473) every subset of the shared probe list (lib/guard-probes.sh)
+#       through a real Quick-Install-shaped repo: the vendored copy is removed
+#       only for the complete set, and exactly one engine decides either way
 # Worktree-isolation refusal (#4563):
 #   (q) invoked from a linked worktree -> non-zero exit, NOTHING written to main
 #   (r) --allow-worktree / LOOM_RESYNC_ALLOW_WORKTREE=1 -> permitted (warns)
@@ -1977,6 +1980,113 @@ if [[ -f "$REPO/.loom/hooks/guard-destructive-generic.sh" ]]; then
     pass "(#5916) vendored guard-destructive-generic.sh is KEPT (dispatcher's fallback preserved)"
 else
     fail "(#5916) vendored guard-destructive-generic.sh was removed despite the canonical guard lacking search/jq-mask markers"
+fi
+
+# --- (#17473) every marker subset leaves exactly ONE engine -------------------
+# The dispatcher, the installers and this script read ONE probe list
+# (lib/guard-probes.sh) instead of a private copy each, so they cannot disagree
+# about which guard wins. This is this script's half of that agreement, end to
+# end: for EVERY subset of the list (built from the list itself, so a marker
+# added there extends this automatically), a repo whose canonical guard carries
+# exactly that subset must, after a resync, be left with exactly one engine
+# through the REAL dispatcher — never zero, never two:
+#   complete subset   -> this script removed the untracked vendored copy, and
+#                        the dispatcher runs the canonical guard;
+#   any other subset  -> this script kept (and refreshed) the vendored copy,
+#                        and the dispatcher runs it.
+# Before #17473 the copies had drifted 4 / 4 / 3 / 3, and a canonical guard that
+# satisfied an installer's three probes but not the dispatcher's four was left
+# with no engine at all.
+echo "Test group 15f: every subset of the shared marker list leaves exactly one engine after resync (#17473)"
+# This group runs the REAL dispatcher and engine. They are not what this suite
+# is shipped beside: in an installed copy without per-repo hooks they live in
+# the machine-level checkout, so the group skips there rather than fail.
+hooks_src="$(cd "$HELPERS_DIR/../hooks" 2>/dev/null && pwd -P || true)"
+if [[ ! -r "$HELPERS_DIR/lib/guard-probes.sh" ]] \
+    || [[ -z "$hooks_src" ]] \
+    || [[ ! -r "$hooks_src/guard-destructive.sh" ]] \
+    || [[ ! -r "$hooks_src/guard-destructive-generic.sh" ]]; then
+    skip "(#17473) needs lib/guard-probes.sh and the real dispatcher and engine beside this suite; not present in this installed copy"
+else
+# shellcheck source=../lib/guard-probes.sh
+source "$HELPERS_DIR/lib/guard-probes.sh"
+n_markers="${#LOOM_CANONICAL_GUARD_MARKERS[@]}"
+# Assembled so no literal appears in this file.
+danger="rm -r""f /"
+bad_verdict=0
+bad_engine=0
+first_verdict=""
+first_engine=""
+mask=0
+while (( mask < (1 << n_markers) )); do
+    omit=()
+    for ((i = 0; i < n_markers; i++)); do
+        if (( (mask & (1 << i)) == 0 )); then omit+=("${LOOM_CANONICAL_GUARD_MARKERS[i]}"); fi
+    done
+    REPO="$(make_fixture)"
+    mkdir -p "$REPO/.claude/skills/repo/hooks"
+    {
+        printf '%s\n' '#!/usr/bin/env bash' '# canonical Repo Skills guard'
+        for marker in "${LOOM_CANONICAL_GUARD_MARKERS[@]}"; do
+            [[ " ${omit[*]-} " == *" $marker "* ]] || printf '# marker: %s\n' "$marker"
+        done
+        printf '%s\n' 'echo CANON-RAN' 'exit 0'
+    } > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
+
+    # The state a Quick Install leaves behind (untracked here, like group 15):
+    # the REAL dispatcher with a vendored copy beside it under .loom/hooks/,
+    # the libraries the dispatcher sources under .loom/scripts/lib/, and the
+    # real vendored engine as the defaults/ source this script copies from.
+    cp "$hooks_src/guard-destructive.sh" "$REPO/.loom/hooks/guard-destructive.sh"
+    printf '#!/usr/bin/env bash\necho vendored\n' > "$REPO/.loom/hooks/guard-destructive-generic.sh"
+    cp "$hooks_src/guard-destructive-generic.sh" "$REPO/defaults/hooks/guard-destructive-generic.sh"
+    cp "$HELPERS_DIR/lib/repo-root.sh" "$HELPERS_DIR/lib/guard-probes.sh" "$REPO/.loom/scripts/lib/"
+
+    OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
+
+    # This script's verdict, read off what it did to the vendored copy...
+    if [[ ${#omit[@]} -eq 0 ]]; then
+        # Complete set: the canonical guard decides, so the untracked copy goes.
+        if [[ -f "$REPO/.loom/hooks/guard-destructive-generic.sh" ]]; then
+            bad_verdict=$((bad_verdict + 1))
+            [[ -n "$first_verdict" ]] || first_verdict="complete marker set, but the vendored copy was kept"
+        fi
+    else
+        # Incomplete: the fallback stays, refreshed from defaults/.
+        if ! cmp -s "$REPO/.loom/hooks/guard-destructive-generic.sh" "$hooks_src/guard-destructive-generic.sh"; then
+            bad_verdict=$((bad_verdict + 1))
+            [[ -n "$first_verdict" ]] || first_verdict="a guard lacking [${omit[*]}] lost its vendored fallback"
+        fi
+    fi
+
+    # ...and what the REAL dispatcher then does with that state.
+    engine_out="$(printf '{"tool_input":{"command":"%s"},"cwd":"%s"}\n' "$danger" "$REPO" \
+        | LOOM_PROJECT_ROOT="$REPO" bash "$REPO/.loom/hooks/guard-destructive.sh" 2>/dev/null)"
+    ran_canonical=no
+    ran_vendored=no
+    grep -q 'CANON-RAN' <<<"$engine_out" && ran_canonical=yes
+    grep -q '"permissionDecision"[[:space:]]*:[[:space:]]*"deny"' <<<"$engine_out" && ran_vendored=yes
+    if [[ "$ran_canonical" == yes && "$ran_vendored" == yes ]]; then engine=MULTI
+    elif [[ "$ran_canonical" == yes ]]; then engine=canonical
+    elif [[ "$ran_vendored" == yes ]]; then engine=vendored
+    else engine=none; fi
+    if [[ ${#omit[@]} -eq 0 ]]; then want=canonical; else want=vendored; fi
+    if [[ "$engine" != "$want" ]]; then
+        bad_engine=$((bad_engine + 1))
+        [[ -n "$first_engine" ]] || first_engine="a guard lacking [${omit[*]-}] left '$engine', want '$want'"
+    fi
+    mask=$((mask + 1))
+done
+if [[ $bad_verdict -eq 0 ]]; then
+    pass "(#17473) resync removes the vendored copy for the complete marker set and keeps it for all $(( (1 << n_markers) - 1 )) incomplete subsets"
+else
+    fail "(#17473) resync's verdict disagrees with the shared predicate on $bad_verdict subsets (first: $first_verdict)"
+fi
+if [[ $bad_engine -eq 0 ]]; then
+    pass "(#17473) all $((1 << n_markers)) marker subsets leave exactly one engine through the real dispatcher (never zero, never two)"
+else
+    fail "(#17473) $bad_engine of $((1 << n_markers)) marker subsets leave the wrong engine (first: $first_engine)"
+fi
 fi
 
 # --- (#4563) refuse to run from a linked worktree ----------------------------

@@ -2618,33 +2618,28 @@ remove_retired_files() {
     done < "$list"
 }
 
-# ---------- canonical Repo Skills guard detection (#4041, #4894, #5916, #5974) ----------
+# ---------- canonical Repo Skills guard detection (#4041, #4894, #5916, #5974, #17473) ----------
 #
-# When the canonical generic guard is installed in this repo AND passes ALL
-# FOUR runtime probes the guard-destructive.sh dispatcher requires — the
-# rjwalters/repo#29 VERSION marker, the `worktree-write-confinement`
-# CAPABILITY marker (proving it actually implements the Loom-only Bash-tool
-# write-confinement category, issue #4178, not just the unrelated repo#29 fix),
-# the `--comment|--search` / `--arg|--argjson` CAPABILITY markers (proving
-# it actually masks `gh --search`/`jq --arg`/`--argjson` quoted values before
-# the catastrophic/ask scans, issue #5916, not just the unrelated
-# version/write-confinement fixes), and the `gh-comment-body-literal-at`
-# CAPABILITY marker (proving it actually carries the `--body @path`
-# literal-string hard deny, issue #4523/#5974, not just the unrelated
-# version/write-confinement/search-mask fixes) — Loom's vendored generic guard
-# (guard-destructive-generic.sh) is intentionally NOT installed — the
-# guard-destructive.sh dispatcher defers to the canonical guard at runtime.
-# Resync must therefore neither resurrect the vendored copy nor leave a stale
-# one behind. Same four-probe check the dispatcher/installer use, so all
-# four agree on which guard wins (#4894: requiring only the version probe
-# here would strip the vendored fallback out from under the dispatcher the
-# moment a canonical guard picked up repo#29 without write-confinement,
-# leaving zero coverage instead of the intended fallback; #5916 closes the
-# same class of gap for the search/jq masking capability; #5974 closes it
-# again for the --body @path hard-deny capability — see
-# defaults/hooks/guard-destructive.sh's header comment for why a single
-# `gh-comment-body-literal-at` marker is an adequate proxy for that whole
-# rule family rather than a probe per decision-tag).
+# When the canonical generic guard is installed in this repo AND is compatible
+# — it passes EVERY probe the guard-destructive.sh dispatcher requires — Loom's
+# vendored generic guard (guard-destructive-generic.sh) is intentionally NOT
+# installed: the dispatcher defers to the canonical guard at runtime. Resync
+# must therefore neither resurrect the vendored copy nor leave a stale one
+# behind.
+#
+# #17473: "every probe the dispatcher requires" used to be a private copy of
+# its probe chain, and the copies drifted — the installers carried three
+# probes, this file and the dispatcher four. An installer that accepted a
+# canonical guard the dispatcher refused skipped the vendored fallback and left
+# the repo with no generic guard (#4894, #5916 and #5974 each closed one such
+# gap after the fact). The markers, and the reasoning behind each probe, now
+# live in ONE place, lib/guard-probes.sh, read by the dispatcher, install.sh,
+# scripts/install/manifest.sh and this file, so they cannot disagree again. It
+# is sourced from beside this script like lib/install-metadata-json.sh above,
+# which is how the INSTALLED copy of this script reaches it. Missing (a torn
+# install — the state a resync exists to repair), the canonical guard counts as
+# NOT compatible and the vendored copy is kept: that errs toward coverage, and
+# the dispatcher still runs exactly one engine.
 #
 # Guard against #4403: the canonical Repo Skills guard is a LOCAL, typically
 # gitignored, per-host install (`.claude/skills/repo/`), but the vendored guard
@@ -2665,13 +2660,11 @@ remove_retired_files() {
 # that genuinely wants posture (b) drops the vendored copy deliberately with
 # `git rm .loom/hooks/guard-destructive-generic.sh`, after which this branch stops
 # firing entirely.
+# shellcheck source=lib/guard-probes.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/guard-probes.sh" 2>/dev/null || :
 CANONICAL_GUARD_PRESENT=0
-if [[ -r "$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh" ]] && \
-   grep -q 'repo#29' "$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh" 2>/dev/null && \
-   grep -q 'worktree-write-confinement' "$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh" 2>/dev/null && \
-   grep -qF -- '--comment|--search' "$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh" 2>/dev/null && \
-   grep -qF -- '--arg|--argjson' "$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh" 2>/dev/null && \
-   grep -q -- 'gh-comment-body-literal-at' "$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh" 2>/dev/null; then
+if declare -F _canonical_guard_compatible >/dev/null 2>&1 \
+    && _canonical_guard_compatible "$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh"; then
     CANONICAL_GUARD_PRESENT=1
 fi
 
