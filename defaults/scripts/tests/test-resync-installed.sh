@@ -2237,11 +2237,10 @@ done
 #
 # That release's resync decides by its own inline probes. In a dual-install repo
 # it removes the vendored copy, installs the incoming dispatcher in its hooks
-# walk, and installs the probe library only in its scripts walk. The older
-# script is not in a shallow checkout, so this group builds the state it leaves
-# between those two walks -- dispatcher live, vendored copy gone, no library
-# yet -- and asserts coverage from the moment the dispatcher is live. Then this
-# release's resync finishes the upgrade and coverage must not change.
+# walk, and installs the probe library only in its scripts walk.
+# tests/install/test-guard-first-resync.sh observes the dispatcher rename in
+# a real v0.20.146 resync. This fixture starts at the interruption and checks
+# that coverage continues as the current resync completes the upgrade.
 echo "Test group 15h: the first upgrade keeps one engine from the moment the new dispatcher is live (#17473)"
 REPO="$(make_fixture)"
 write_canonical_guard "$REPO"
