@@ -323,6 +323,18 @@ if [[ -n "$CANONICAL" && ! -r "$CANONICAL" ]]; then
     exit 2
 fi
 
+FIXTURE_PARENT="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)" || exit 2
+WORK="$(mktemp -d "${FIXTURE_PARENT%/}/loom-guard-superset.XXXXXX")" || exit 2
+[[ "$WORK" == "${FIXTURE_PARENT%/}"/loom-guard-superset.* && -d "$WORK" &&
+   -O "$WORK" && ! -L "$WORK" ]] || exit 2
+: > "$WORK/.superset-fixture" || exit 2
+cleanup() {
+    if [[ -d "$WORK" && -O "$WORK" && ! -L "$WORK" && -f "$WORK/.superset-fixture" ]]; then
+        rm -rf -- "$WORK"
+    fi
+}
+trap cleanup EXIT
+
 echo ""
 echo -e "${YELLOW}=== vendored guard is a superset of the canonical guard's categories (#17469) ===${NC}"
 echo ""
@@ -405,13 +417,11 @@ fi
 # --- 5. The check's own discriminating power -------------------------------
 echo ""
 echo -e "${YELLOW}--- self-test: the check fails when it must ---${NC}"
-WORK="$(mktemp -d 2>/dev/null || mktemp -d -t loom-guard-superset)"
-trap 'rm -rf "$WORK"' EXIT
 
 # A vendored copy with the tmpfs category's deny() call site deleted — the
 # exact regression #17469 is about — must fail the CI-form check and name
 # the category.
-sed '/"tmpfs-scratch-dir:\$_tmpfs_name"/d' "$VENDORED" > "$WORK/no-tmpfs.sh"
+sed '/"tmpfs-scratch-dir:\$_tmpfs_name"/d' "$VENDORED" > "$WORK/no-tmpfs.sh" || exit 2
 if cmp -s "$WORK/no-tmpfs.sh" "$VENDORED"; then
     no "self-test could not stage the regression (tmpfs deny() call site not found in the vendored guard)"
 else
@@ -428,7 +438,7 @@ fi
 # A vendored copy that carries the recorded known gap must fail on the stale
 # row, so an exception cannot linger after the forward-port lands.
 awk '{ print } /"catastrophic:\$pattern"/ && !done { print "deny \"BLOCKED: self-test\" \"catastrophic-dequoted:$pattern\""; done = 1 }' \
-    "$VENDORED" > "$WORK/gap-closed.sh"
+    "$VENDORED" > "$WORK/gap-closed.sh" || exit 2
 if grep -q 'catastrophic-dequoted' "$WORK/gap-closed.sh"; then
     out="$(superset_check "$WORK/gap-closed.sh" "" )"
     rc=$?
@@ -445,7 +455,7 @@ fi
 # A canonical guard with a tag the snapshot has never seen — a new upstream
 # category — must fail the re-pin form. The stand-in canonical is one call
 # site, so the only finding is the one being staged.
-printf '%s\n' 'deny "BLOCKED: self-test" "brand-new-upstream-category:x"' > "$WORK/new-upstream.sh"
+printf '%s\n' 'deny "BLOCKED: self-test" "brand-new-upstream-category:x"' > "$WORK/new-upstream.sh" || exit 2
 out="$(superset_check "$VENDORED" "$WORK/new-upstream.sh" )"
 rc=$?
 if [[ "$rc" -ne 0 ]] && grep -q "unclassified canonical rule tag 'brand-new-upstream-category:x'" <<< "$out"; then
@@ -457,10 +467,10 @@ fi
 
 # The canonical tag is a variable, so its mapping must point to a family
 # the vendored guard actually emits.
-printf '%s\n' 'deny "BLOCKED: self-test" "$gh_body_rule"' > "$WORK/opaque-canonical.sh"
+printf '%s\n' 'deny "BLOCKED: self-test" "$gh_body_rule"' > "$WORK/opaque-canonical.sh" || exit 2
 guard_rule_tags "$VENDORED" | awk '$0 !~ /^gh-comment-body-literal-at($|[:-])/ {
     print "deny \"BLOCKED: self-test\" \"" $0 "\""
-}' > "$WORK/no-opaque-target.sh"
+}' > "$WORK/no-opaque-target.sh" || exit 2
 out="$(superset_check "$WORK/no-opaque-target.sh" "$WORK/opaque-canonical.sh")"
 rc=$?
 if [[ "$rc" -ne 0 ]] && grep -Fq "lacks opaque mapping target 'gh-comment-body-literal-at'" <<< "$out"; then
@@ -473,7 +483,7 @@ fi
 # ...and a tag that merely names a new SUB-CASE of a known category is not a
 # new category: it must pass (the snapshot's other categories are reported
 # as stale for a one-line stand-in, which is a note, not a failure).
-printf '%s\n' 'deny "BLOCKED: self-test" "force-op:some-new-sub-case"' > "$WORK/new-subcase.sh"
+printf '%s\n' 'deny "BLOCKED: self-test" "force-op:some-new-sub-case"' > "$WORK/new-subcase.sh" || exit 2
 if superset_check "$VENDORED" "$WORK/new-subcase.sh" self >/dev/null; then
     ok "a new sub-case tag of a known category passes the re-pin form"
 else
@@ -481,7 +491,7 @@ else
 fi
 
 # An opaque tag the snapshot's opaque list does not name must fail too.
-printf '%s\n' 'deny "BLOCKED: self-test" "$SOME_NEW_RULE"' > "$WORK/new-opaque.sh"
+printf '%s\n' 'deny "BLOCKED: self-test" "$SOME_NEW_RULE"' > "$WORK/new-opaque.sh" || exit 2
 out="$(superset_check "$VENDORED" "$WORK/new-opaque.sh" )"
 rc=$?
 if [[ "$rc" -ne 0 ]] && grep -q "unclassified canonical rule tag '\$SOME_NEW_RULE'" <<< "$out"; then

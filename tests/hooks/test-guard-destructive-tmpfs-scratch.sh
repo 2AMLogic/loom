@@ -29,9 +29,31 @@
 # Usage: ./tests/hooks/test-guard-destructive-tmpfs-scratch.sh
 
 set -euo pipefail
-# shellcheck source=tests/hooks/lib/guard-destructive-harness.sh
-. "$(cd "$(dirname "$0")" && pwd)/lib/guard-destructive-harness.sh"
 
+# Own one root for all fixtures, including every nested repo. Prefer /var/tmp
+# so the test cwd is on disk both in the fixture table and on most hosts.
+if ! FIXTURE_PARENT="$(cd -- /var/tmp && pwd -P)" ||
+   ! TMPFS_WORK="$(mktemp -d "${FIXTURE_PARENT%/}/loom-tmpfs-suite.XXXXXX" 2>/dev/null)"; then
+    FIXTURE_PARENT="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)" || exit 1
+    TMPFS_WORK="$(mktemp -d "${FIXTURE_PARENT%/}/loom-tmpfs-suite.XXXXXX")" || exit 1
+fi
+[[ "$TMPFS_WORK" == "${FIXTURE_PARENT%/}"/loom-tmpfs-suite.* && -d "$TMPFS_WORK" &&
+   -O "$TMPFS_WORK" && ! -L "$TMPFS_WORK" ]] || exit 1
+: > "$TMPFS_WORK/.tmpfs-fixture" || exit 1
+cleanup() {
+    if [[ -d "$TMPFS_WORK" && -O "$TMPFS_WORK" && ! -L "$TMPFS_WORK" &&
+          -f "$TMPFS_WORK/.tmpfs-fixture" ]]; then
+        rm -rf -- "$TMPFS_WORK"
+    fi
+}
+trap cleanup EXIT
+
+# The common harness creates its default repo in TMPDIR during sourcing.
+# Keep it under our root too, and retain the harness's abort diagnostics.
+# shellcheck source=tests/hooks/lib/guard-destructive-harness.sh
+TMPDIR="$TMPFS_WORK" . "$(cd "$(dirname "$0")" && pwd)/lib/guard-destructive-harness.sh"
+trap '_guard_harness_on_exit "$?" "$BASH_COMMAND"; cleanup' EXIT
+[[ "$TEST_REPO" == "$TMPFS_WORK/"* ]] || exit 1
 DISPATCHER_SRC="$REPO_ROOT/defaults/hooks/guard-destructive.sh"
 
 # ---------------------------------------------------------------------------
@@ -48,7 +70,7 @@ DISPATCHER_SRC="$REPO_ROOT/defaults/hooks/guard-destructive.sh"
 #   /dev/shm, twice  a later mount at the same mountpoint is an overmount
 #                    that shadows the earlier one (ties go to the LAST entry)
 #   /home, /var/tmp  disk-backed rows for the silent cases
-TMPFS_FIXTURE_MOUNTS="$(mktemp)"
+TMPFS_FIXTURE_MOUNTS="$TMPFS_WORK/mounts"
 cat > "$TMPFS_FIXTURE_MOUNTS" <<'EOF'
 /dev/sda1 / ext4 rw,relatime 0 0
 proc /proc proc rw,nosuid,nodev,noexec 0 0
@@ -62,13 +84,10 @@ tmpfs /mnt/build\040fast tmpfs rw,relatime 0 0
 /dev/sda2 /home ext4 rw,relatime 0 0
 EOF
 
-# A real on-disk cwd for these cases, deliberately NOT under /tmp: in the
-# fixture table /tmp is a tmpfs, and the guard's "already in RAM" exemption
-# is keyed on the cwd's own mount. /var/tmp is ext4 in the fixture, so the
-# exemption never applies to this cwd and a deny can always name it as the
-# on-disk alternative.
-TMPFS_WORK="$(mktemp -d /var/tmp/loom-tmpfs-suite.XXXXXX 2>/dev/null || mktemp -d)"
-TMPFS_WORK="$(cd "$TMPFS_WORK" && pwd -P)"
+# Keep the fixture root disk-backed in the mount table even when it had to
+# be allocated below a mock tmpfs like /tmp. Escape it as /proc/mounts does.
+fixture_mount="$(printf '%s' "$TMPFS_WORK" | sed -e 's/\\/\\134/g' -e 's/ /\\040/g' -e $'s/\t/\\\\011/g')"
+printf '/dev/sdb3 %s ext4 rw 0 0\n' "$fixture_mount" >> "$TMPFS_FIXTURE_MOUNTS"
 TMPFS_CWD="$TMPFS_WORK/repo"
 mkdir -p "$TMPFS_CWD"
 git -C "$TMPFS_CWD" init -q >/dev/null 2>&1
@@ -129,18 +148,69 @@ assert_tmpfs_allow() {
     fi
 }
 
-# make_tmpfs_repo <config-json> — a git repo under /var/tmp (disk-backed in
-# the fixture table) whose .loom/config.json holds the given JSON. Echoes
+# make_tmpfs_repo <config-json> — a git repo in the owned fixture root
+# whose .loom/config.json holds the given JSON. Echoes
 # the repo path, which becomes the guard's cwd / resolved REPO_ROOT.
 make_tmpfs_repo() {
     local dir
-    dir="$(mktemp -d /var/tmp/loom-tmpfs-repo.XXXXXX 2>/dev/null || mktemp -d)"
-    dir="$(cd "$dir" && pwd -P)"
-    git -C "$dir" init -q >/dev/null 2>&1
-    mkdir -p "$dir/.loom"
-    printf '%s' "$1" > "$dir/.loom/config.json"
+    dir="$(mktemp -d "$TMPFS_WORK/repo.XXXXXX")" || return 1
+    [[ "$dir" == "$TMPFS_WORK"/repo.* && -d "$dir" && -O "$dir" && ! -L "$dir" ]] || return 1
+    git -C "$dir" init -q >/dev/null 2>&1 || return 1
+    mkdir -p "$dir/.loom" || return 1
+    printf '%s' "$1" > "$dir/.loom/config.json" || return 1
     printf '%s' "$dir"
 }
+
+TMPFS_OFF_REPO=$(make_tmpfs_repo '{"guards":{"tmpfsScratch":false}}')
+TMPFS_ON_REPO=$(make_tmpfs_repo '{"guards":{"tmpfsScratch":true}}')
+TMPFS_ABSENT_REPO=$(make_tmpfs_repo '{"champion":{"auto_merge_max_lines":200}}')
+TMPFS_BAD_REPO=$(make_tmpfs_repo '{ this is not valid json ')
+
+# Run failed allocations from a disposable checkout canary. In the nested
+# failure case the suite has already allocated its own root and must clean it.
+ALLOCATION_TEST="$TMPFS_WORK/allocation-test"
+mkdir -p "$ALLOCATION_TEST/bin" "$ALLOCATION_TEST/caller/.loom"
+printf '%s\n' 'caller config' > "$ALLOCATION_TEST/caller/.loom/config.json"
+cat > "$ALLOCATION_TEST/bin/mktemp" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${2:-}" == $FAIL_TEMPLATE ]]; then
+    echo 'simulated fixture allocation failure' >&2
+    exit 1
+fi
+if [[ "${2:-}" == */loom-tmpfs-suite.* ]]; then
+    root="$("$REAL_MKTEMP" "$@")" || exit "$?"
+    printf '%s\n' "$root" > "$ALLOCATION_RECEIPT"
+    printf '%s\n' "$root"
+else
+    exec "$REAL_MKTEMP" "$@"
+fi
+STUB
+chmod +x "$ALLOCATION_TEST/bin/mktemp"
+
+assert_allocation_failure() {
+    local suite="$1" template="$2" expected="$3" rc=0 out allocated
+    : > "$ALLOCATION_TEST/root"
+    out=$(cd "$ALLOCATION_TEST/caller" &&
+        env PATH="$ALLOCATION_TEST/bin:$PATH" REAL_MKTEMP="$(command -v mktemp)" \
+            FAIL_TEMPLATE="$template" ALLOCATION_RECEIPT="$ALLOCATION_TEST/root" \
+            bash "$REPO_ROOT/tests/hooks/$suite" 2>&1) || rc=$?
+    allocated="$(cat "$ALLOCATION_TEST/root")"
+    TOTAL=$((TOTAL + 1))
+    if [[ "$rc" -eq "$expected" && "$out" == *"simulated fixture allocation failure"* &&
+          ( "$template" != '*/repo.*' || -n "$allocated" ) &&
+          ( -z "$allocated" || ! -e "$allocated" ) ]] &&
+       grep -qx 'caller config' "$ALLOCATION_TEST/caller/.loom/config.json"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $suite stops on fixture allocation failure ($template)"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $suite fixture failure ($template), exit $rc: $out"
+    fi
+}
+
+assert_allocation_failure test-guard-destructive-tmpfs-scratch.sh '*/loom-tmpfs-suite.*' 1
+assert_allocation_failure test-guard-destructive-tmpfs-scratch.sh '*/repo.*' 1
+assert_allocation_failure test-guard-vendored-superset.sh '*/loom-guard-superset.*' 2
 
 # A dangerous payload assembled so no literal appears in this file (which
 # would trip a running guard when the file is edited/scanned elsewhere).
@@ -217,8 +287,38 @@ assert_tmpfs_deny "writing a tmpfs build.target-dir into .cargo/config.toml deni
 assert_tmpfs_deny "the same config write via tee denies" \
     "printf 'target-dir = \"/dev/shm/t\"\n' | tee -a .cargo/config.toml"
 
+assert_tmpfs_deny "a literal printf substitution is associated with its attached redirect" \
+    "printf 'target-dir = \"%s\"\n' /dev/shm/t>.cargo/config.toml"
+
+assert_tmpfs_allow "a superseded stdout redirect does not receive the config data" \
+    "echo 'target-dir = \"/dev/shm/t\"' > .cargo/config.toml > notes.md"
+
+assert_tmpfs_allow "redirecting only stderr does not write stdout to the Cargo config" \
+    "echo 'target-dir = \"/dev/shm/t\"' 2> .cargo/config.toml"
+
 assert_tmpfs_deny "the same config write via sed -i denies" \
     "sed -i 's|^target-dir.*|target-dir = \"/dev/shm/t\"|' .cargo/config.toml"
+
+assert_tmpfs_allow "sed can replace a RAM target with a disk target in Cargo config" \
+    "sed -i 's|target-dir = \"/dev/shm/old\"|target-dir = \"disk-target\"|' .cargo/config.toml"
+
+assert_tmpfs_deny "sed cannot replace a disk target with a RAM target in Cargo config" \
+    "sed -i 's|target-dir = \"disk-target\"|target-dir = \"/dev/shm/new\"|' .cargo/config.toml"
+
+assert_tmpfs_allow "sed -e reads only the replacement even with an escaped delimiter in the search" \
+    "sed -i -e 's/target-dir = \"\\/dev\\/shm\\/old\"/target-dir = \"disk-target\"/' .cargo/config.toml"
+
+assert_tmpfs_deny "sed -i with a separate suffix and attached script writes its literal replacement" \
+    "sed -i '' -e's|target-dir = \"disk-target\"|target-dir = \"/dev/shm/new\"|' .cargo/config"
+
+assert_tmpfs_allow "a separate Cargo config write does not inspect an unrelated sed replacement" \
+    "sed -i 's|old|target-dir = \"/dev/shm/unrelated\"|' notes.md; echo 'target-dir = \"disk-target\"' > .cargo/config.toml"
+
+assert_tmpfs_deny "a literal heredoc written into Cargo config denies" \
+    "$(printf 'cat > .cargo/config.toml <<EOF\n[build]\ntarget-dir = "/dev/shm/heredoc"\nEOF')"
+
+assert_tmpfs_allow "a separate Cargo config write does not inspect an unrelated heredoc" \
+    "$(printf 'cat > notes.md <<EOF\ntarget-dir = "/dev/shm/unrelated"\nEOF\necho '\''target-dir = "disk-target"'\'' > .cargo/config.toml')"
 
 # A cross invocation reads cargo's own config/env, so it is classified too.
 assert_tmpfs_deny "cross counts as a cargo command word for --target-dir" \
@@ -258,7 +358,7 @@ fi
 
 # Overmount tie: a LATER mount at the same mountpoint shadows the earlier one.
 # A second fixture table mounts /dev/shm ext4 after the tmpfs row.
-TMPFS_OVERMOUNT="$(mktemp)"
+TMPFS_OVERMOUNT="$TMPFS_WORK/overmount"
 sed 's|^tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0$|&\n/dev/sdc1 /dev/shm ext4 rw 0 0|' \
     "$TMPFS_FIXTURE_MOUNTS" > "$TMPFS_OVERMOUNT"
 if grep -q '^/dev/sdc1 /dev/shm ext4' "$TMPFS_OVERMOUNT"; then
@@ -446,6 +546,45 @@ printf '[build]\ntarget-dir = "/dev/shm/from-relative"\n'    > "$TMPFS_CFG/rel/.
 assert_tmpfs_deny "a pre-existing repo-local .cargo/config.toml target-dir denies" \
     "cargo build" "$TMPFS_CFG/repo"
 
+assert_tmpfs_allow "stdout redirection after the Cargo target flag leaves the override in effect" \
+    'cargo build --offline --target-dir target >build.log' "$TMPFS_CFG/repo"
+
+assert_tmpfs_allow "stdout redirection before the Cargo target flag leaves the override in effect" \
+    'cargo build --offline >build.log --target-dir target' "$TMPFS_CFG/repo"
+
+assert_tmpfs_allow "leading redirection and fd duplication leave the Cargo override in effect" \
+    '>|build.log cargo build 2>&1 --target-dir=target' "$TMPFS_CFG/repo"
+
+assert_tmpfs_deny "a redirect operand that looks like a Cargo flag is not an override" \
+    "cargo build > '--target-dir'" "$TMPFS_CFG/repo"
+
+assert_tmpfs_deny "a RAM target flag after redirection is still classified" \
+    'cargo build >build.log --target-dir=/dev/shm/redirected' "$TMPFS_CFG/ondisk"
+
+mkdir -p "$TMPFS_CFG/legacy/.cargo" "$TMPFS_CFG/legacy-home" "$TMPFS_CFG/relative-home"
+printf '[build]\ntarget-dir = "/dev/shm/ignored"\n' > "$TMPFS_CFG/legacy/.cargo/config.toml"
+printf '[build]\ntarget-dir = "target"\n' > "$TMPFS_CFG/legacy/.cargo/config"
+assert_tmpfs_allow "Cargo selects .cargo/config when both filenames exist" \
+    'cargo build' "$TMPFS_CFG/legacy"
+
+printf '[alias]\nb = "build"\n' > "$TMPFS_CFG/legacy/.cargo/config"
+assert_tmpfs_allow "a legacy config without a target still shadows its sibling TOML file" \
+    'cargo build' "$TMPFS_CFG/legacy"
+
+printf '[build]\ntarget-dir = "/dev/shm/ignored"\n' > "$TMPFS_CFG/legacy-home/config.toml"
+printf '[build]\ntarget-dir = "target"\n' > "$TMPFS_CFG/legacy-home/config"
+assert_tmpfs_allow "Cargo also selects legacy config in CARGO_HOME" \
+    'cargo build' "$TMPFS_CFG/plain" CARGO_HOME="$TMPFS_CFG/legacy-home"
+
+printf '[build]\ntarget-dir = "artifacts"\n' > "$TMPFS_CFG/relative-home/config.toml"
+printf 'tmpfs %s/relative-home tmpfs rw 0 0\n' "$fixture_mount/cfg" >> "$TMPFS_FIXTURE_MOUNTS"
+assert_tmpfs_allow "a relative Cargo home target resolves beside a RAM-backed CARGO_HOME" \
+    'cargo build' "$TMPFS_CFG/plain" CARGO_HOME="$TMPFS_CFG/relative-home"
+
+printf 'tmpfs %s/artifacts tmpfs rw 0 0\n' "$fixture_mount/cfg" >> "$TMPFS_FIXTURE_MOUNTS"
+assert_tmpfs_deny "a relative Cargo home target beside CARGO_HOME still denies when on RAM" \
+    'cargo build' "$TMPFS_CFG/plain" CARGO_HOME="../relative-home"
+
 assert_tmpfs_deny "the config is found by walking UP to an ancestor, as cargo does" \
     "cargo build" "$TMPFS_CFG/anc/a/b"
 
@@ -504,6 +643,9 @@ ln -s "$TMPFS_CWD" "$TMPFS_RAM/disk-link"
 ln -s "$TMPFS_RAM" "$TMPFS_CWD/ram-link"
 ln -s "$TMPFS_TOOLS" "$TMPFS_RAM/tools-link"
 ln -s "$TMPFS_CFG/anc/a/b" "$TMPFS_CWD/ancestor-link"
+
+assert_tmpfs_deny "each config write classifies a relative target against its own destination" \
+    "echo 'target-dir = \"target\"' > .cargo/config.toml; echo 'target-dir = \"target\"' > '$TMPFS_RAM/.cargo/config'"
 
 assert_tmpfs_allow "a missing target below a link on RAM resolves to disk" \
     "cargo build --target-dir '$TMPFS_RAM/disk-link/missing/nested'"
@@ -580,10 +722,6 @@ echo ""
 echo -e "${YELLOW}--- tmpfs-scratch-dir: the toggles disable only this category ---${NC}"
 # ---------------------------------------------------------------------------
 
-TMPFS_OFF_REPO=$(make_tmpfs_repo '{"guards":{"tmpfsScratch":false}}')
-TMPFS_ON_REPO=$(make_tmpfs_repo '{"guards":{"tmpfsScratch":true}}')
-TMPFS_ABSENT_REPO=$(make_tmpfs_repo '{"champion":{"auto_merge_max_lines":200}}')
-TMPFS_BAD_REPO=$(make_tmpfs_repo '{ this is not valid json ')
 TMPFS_INCIDENT="CARGO_TARGET_DIR=/dev/shm/x cargo build"
 
 # --- Config: guards.tmpfsScratch -------------------------------------------
@@ -671,10 +809,6 @@ assert_deny_env "env-off: the catastrophic floor still blocks" \
 assert_deny_env "env-off: force-push to main still blocked" \
     LOOM_GUARD_TMPFS_SCRATCH=0 "git push --force origin main" "$TMPFS_ABSENT_REPO"
 
-for _tmpfs_dir in "$TMPFS_OFF_REPO" "$TMPFS_ON_REPO" "$TMPFS_ABSENT_REPO" "$TMPFS_BAD_REPO"; do
-    [[ -n "$_tmpfs_dir" && "$_tmpfs_dir" != "/" && -d "$_tmpfs_dir/.loom" ]] && rm -rf "$_tmpfs_dir"
-done
-
 # ---------------------------------------------------------------------------
 echo ""
 echo -e "${YELLOW}--- tmpfs-scratch-dir through the dispatcher (the #17469 fallback gap) ---${NC}"
@@ -690,11 +824,11 @@ echo -e "${YELLOW}--- tmpfs-scratch-dir through the dispatcher (the #17469 fallb
 # the real vendored guard in <repo>/.loom/hooks/. Echoes its path.
 make_dispatch_repo() {
     local repo
-    repo="$(make_tmpfs_repo '{}')"
-    mkdir -p "$repo/.loom/hooks" "$repo/.claude/skills/repo/hooks"
-    cp "$DISPATCHER_SRC" "$repo/.loom/hooks/guard-destructive.sh"
-    cp "$GUARD" "$repo/.loom/hooks/guard-destructive-generic.sh"
-    chmod +x "$repo/.loom/hooks/"*.sh
+    repo="$(make_tmpfs_repo '{}')" || return 1
+    mkdir -p "$repo/.loom/hooks" "$repo/.claude/skills/repo/hooks" || return 1
+    cp "$DISPATCHER_SRC" "$repo/.loom/hooks/guard-destructive.sh" || return 1
+    cp "$GUARD" "$repo/.loom/hooks/guard-destructive-generic.sh" || return 1
+    chmod +x "$repo/.loom/hooks/"*.sh || return 1
     printf '%s' "$repo"
 }
 
@@ -778,7 +912,6 @@ else
     echo -e "  ${RED}FAIL${NC}: a canonical guard passing all four probes IS run (dispatcher contract unchanged)"
     echo -e "       Got: $DSP_OUT"
 fi
-rm -rf "$DSP_REPO"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -806,12 +939,6 @@ else
     echo -e "  ${RED}FAIL${NC}: a broken awk denies masker-failed and names tmpfs_command_targets"
     echo -e "       Got: $_tmpfs_out"
 fi
-
-# ---------------------------------------------------------------------------
-# Cleanup
-# ---------------------------------------------------------------------------
-rm -f "$TMPFS_FIXTURE_MOUNTS"
-rm -rf "$TMPFS_WORK"
 
 echo ""
 

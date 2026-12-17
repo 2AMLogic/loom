@@ -947,10 +947,12 @@ Detection reads cargo's own resolution precedence, not a config-file grep:
 2. `cargo config get build.target-dir` (best-effort; this cargo subcommand is
    unstable on some toolchains, so a failure here is expected and silent).
 3. A manual walk-up from the command's cwd to the filesystem root looking for
-   `.cargo/config.toml` / `.cargo/config`, mirroring cargo's own ancestor
-   search — the closest ancestor that sets `build.target-dir` wins.
-4. `$CARGO_HOME/config.toml` (default `~/.cargo/config.toml`) as the final,
-   lowest-precedence fallback — the actual file the #6684 incident hit.
+   `.cargo/config` or `.cargo/config.toml`. Cargo selects the legacy `config`
+   when both exist. The closest selected file that sets `build.target-dir`
+   wins.
+4. The config in `$CARGO_HOME` (default `~/.cargo`) as the lowest-precedence
+   fallback, with the same filename selection. Relative paths are resolved
+   from the parent of the config directory for both lookup paths.
 5. Cargo's own default, `<repo>/target` — always in-repo, never asks.
 
 Only a target-dir resolved from steps 2-4 above (a **config**-derived value)
@@ -1034,15 +1036,16 @@ What is classified — by the resolved path's **mount fs type** (`tmpfs` or
 - a same-command (or `env`/`export`/`sudo`-prefixed) `CARGO_TARGET_DIR=…` or
   `TMPDIR=…`;
 - `--target-dir <path>` / `--target-dir=<path>` in a `cargo`/`cross` segment;
-- a `target-dir = <path>` line being **written** into `.cargo/config.toml`;
+- a literal `target-dir = <path>` line written into `.cargo/config` or
+  `.cargo/config.toml`, including the replacement text of a sed substitution;
 - the **ambient** target dir on a bare `cargo` invocation: a `CARGO_TARGET_DIR`
   exported in the hook's own environment, or a pre-existing `[build]
-  target-dir` in a `.cargo/config.toml` (repo-local, an ancestor's, or
-  `$CARGO_HOME`'s).
+  target-dir` in the Cargo config for the repo, an ancestor, or `$CARGO_HOME`.
 
 Each Cargo invocation uses its own working directory, including a preceding
 literal `cd` in the command. Cargo's `--target-dir` takes precedence over
 `CARGO_TARGET_DIR`, which takes precedence over the closest configured target.
+Shell redirections can appear anywhere in the command's argument list.
 The mount lookup follows symlinks in both the working directory and the
 target's existing ancestors, including when the target still needs to be created.
 

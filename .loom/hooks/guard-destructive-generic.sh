@@ -3018,6 +3018,16 @@ function shell_word_end(C, n, i, redirs, array_value,   c, nx, lvl, q, qs, par, 
     if (array_value) return 0
     return i <= n ? i : n + 1
 }
+# Length of a redirect operator (including an adjacent fd) at a shell word
+# boundary. Process substitution starts a word, not a redirect operator.
+function shell_redir_len(text, pos,   c) {
+    c = substr(text, pos, 1)
+    if (index("0123456789<>&{", c) &&
+        !((c == "<" || c == ">") && substr(text, pos + 1, 1) == "(") &&
+        match(substr(text, pos), /^(&>>?|([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?(<<<|<<-?|<>|<&|>&|>\||>>?|<))/))
+        return RLENGTH
+    return 0
+}
 # A complete preceding command can contain quoted arguments, escaped bytes,
 # and a simple $(command args). Match the whole segment so a partial escape,
 # quote or substitution at a qsplit boundary cannot establish the next one.
@@ -13913,16 +13923,16 @@ rm_scope_literal_same_command_resolve() {
 extract_write_targets() {
     # Preserve failures and available targets as in extract_rm_targets().
     local _wt_rc=0
-    _extract_write_targets_scan "$1" "$2" || _wt_rc=$?
+    _extract_write_targets_scan "$1" "$2" "${3:-0}" || _wt_rc=$?
     heredoc_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_HD_SPAN_TEXT" ]]; then
-        _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" || _wt_rc=$?
+        _extract_write_targets_scan "$_HD_SPAN_TEXT" "$2" "${3:-0}" || _wt_rc=$?
     fi
     # A third text over the same scanner (#16823): the live substitutions that
     # hide behind a double quote, which the first scan cannot see through.
     dq_subst_span_text "$1" || _wt_rc=$?
     if [[ -n "$_DQ_SPAN_TEXT" ]]; then
-        _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" || _wt_rc=$?
+        _extract_write_targets_scan "$_DQ_SPAN_TEXT" "$2" "${3:-0}" || _wt_rc=$?
     fi
     return "$_wt_rc"
 }
@@ -13934,7 +13944,7 @@ _extract_write_targets_scan() {
     if shopt -qo allexport; then allexport_mode=1; fi
     printf '%s' "$1" | WRITE_SHELL_WORDS="$(compgen -A keyword -b)" \
         _run_awk_prog -v startcwd="$2" -v home="$HOME" -v initial_options="$pipeline_options" \
-        -v initial_posix="$posix_mode" -v initial_allexport="$allexport_mode" \
+        -v initial_posix="$posix_mode" -v initial_allexport="$allexport_mode" -v cargo_config_payloads="$3" \
         -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDQUOTE_AWK""$_CDWORD_AWK""$_VARRESOLVE_AWK""$_MASKGT_AWK""$_MASKWS_AWK""$_MASKHEREDOC_AWK""$_PIPELINE_OPTIONS_AWK"'
     # resolve_var()/record_assign() (same-command $VAR resolution, #4881) and
     # the DQ/SQ/AMBIG constants they use now come from the shared
@@ -14312,23 +14322,20 @@ function write_rejoin_redirects(text, first,   k) {
 # Split the simple command into words for the option and directory builtins.
 # A redirect and its operand can appear between any two words, even without spaces.
 # The target scan still handles those redirects in the original segment.
-function write_option_words(text, words,   chars, size, pos, start, end, count, op, redirect, operand, c, may_have_array, array_at) {
+function write_option_words(text, words,   chars, size, pos, start, end, count, op, redirect, operand, may_have_array, array_at) {
     write_options_redirected = write_bad_stack_redirect = 0
     write_has_array = write_array_may_rebind = 0
     write_hd_count = write_hd_stdin = write_hd_strip = 0
     write_hd_word = ""
+    write_config_stdin = write_config_stdout = 0
+    write_config_here_string = write_config_stdout_target = ""
     may_have_array = index(text, "=(")
     size = split(text, chars, "")
     pos = 1
     while (pos <= size) {
         while (chars[pos] == " " || chars[pos] == "\t") pos++
         if (pos > size || chars[pos] == ")") break
-        op = 0
-        c = chars[pos]
-        if (index("0123456789<>&{", c) &&
-            !((c == "<" || c == ">") && chars[pos + 1] == "(") &&
-            match(substr(text, pos), /^(&>>?|([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?(<<<|<<-?|<>|<&|>&|>\||>>?|<))/))
-            op = RLENGTH
+        op = shell_redir_len(text, pos)
         start = pos + op
         if (op) {
             write_options_redirected = 1
@@ -14352,6 +14359,18 @@ function write_option_words(text, words,   chars, size, pos, start, end, count, 
         if (!op) words[++count] = operand
         else {
             redirect = substr(text, pos, op)
+            if (cargo_config_payloads) {
+                if (redirect ~ /^(0*<)/) {
+                    write_config_stdin = 1
+                    write_config_here_string = redirect ~ /<<<$/ ? operand : ""
+                }
+                if (redirect ~ /^(&>|(0*1)?>)/) {
+                    write_config_stdout = 1
+                    write_config_stdout_target = operand
+                    if (redirect ~ />&$/ && cmdword_static(operand) ~ /^([0-9]+-?|-)$/)
+                        write_config_stdout_target = ""
+                }
+            }
             if (operand ~ /^#/ || (redirect ~ /[<>]&$/ && !stack_dup_ok(redirect, operand)))
                 write_bad_stack_redirect = 1
             if (redirect ~ /^(0+[<>]|<)/) write_hd_stdin = 0
@@ -14705,14 +14724,135 @@ function rw_target(j, rw,   op) {
     sub(/^[0-9]*<>/, "", op)
     return op
 }
-function emit_write_target(cwds, raw,   ids, count, k, target) {
+# Config mode adds one field for the target-dir actually written. Ordinary
+# write-confinement callers keep their original three-field record.
+function emit_write_target(cwds, raw, value,   ids, count, k, target, suffix) {
+    if (cargo_config_payloads && value == "") return
     target = resolve_var_q(raw)
+    if (cargo_config_payloads && (index(target, SEP) || index(target, "\n"))) return
+    suffix = cargo_config_payloads ? SEP value : ""
     if (cwds == UNK || cwds == "") {
-        print 0 SEP cwds SEP target
+        print 0 SEP cwds SEP target suffix
         return
     }
     count = split(cwds, ids, " ")
-    for (k = 1; k <= count; k++) print (k > 1) SEP write_path[ids[k]] SEP target
+    for (k = 1; k <= count; k++) print (k > 1) SEP write_path[ids[k]] SEP target suffix
+}
+# Read literal target-dir lines from the data for this destination. This is
+# the same narrow key/value shape as the config reader, without requiring a
+# [build] header in an append fragment or a sed replacement.
+function emit_config_write(cwds, raw, payload,   lines, count, k, line, delim, stop, value) {
+    if (!cargo_config_payloads) { emit_write_target(cwds, raw); return }
+    count = split(payload, lines, "\n")
+    for (k = 1; k <= count; k++) {
+        line = lines[k]
+        if (!sub(/^[[:blank:]]*target-dir[[:blank:]]*=[[:blank:]]*/, "", line)) continue
+        delim = substr(line, 1, 1)
+        if (delim == DQ || delim == SQ) {
+            line = substr(line, 2)
+            stop = index(line, delim)
+            if (!stop) continue
+            value = substr(line, 1, stop - 1)
+        } else if (match(line, /^[^[:space:]#,]+/)) {
+            value = substr(line, 1, RLENGTH)
+        } else continue
+        if (value != "" && value !~ /[$\140]/ && !index(value, SEP)) emit_write_target(cwds, raw, value)
+    }
+}
+# A cat/tee can take its literal input from a single heredoc or here-string.
+# The main write scan masks heredoc bodies, so read the original lines using
+# the opener segment and the same delimiter matching as the masker.
+function config_literal_stdin(   line, close_at, k, data) {
+    if (write_config_here_string != "") return cmdword_static(write_config_here_string)
+    if (write_hd_count != 1 || !write_hd_stdin) return ""
+    line = config_segment_line[config_word_end] + qsplit_joined_lines[config_word_end]
+    close_at = _hd_close_line(config_lines, line + 1, config_line_count,
+        strip_cd_quoting(write_hd_word), write_hd_strip)
+    for (k = line + 1; k < close_at; k++) data = data config_lines[k] "\n"
+    return data
+}
+function config_command_words(source, words,   text, join) {
+    while (source > 1 && (qsplit_op[source - 1] == "quoted-newline" || write_redirect_cut(source - 1))) source--
+    text = wsegs[source]
+    while (qsplit_op[source] == "quoted-newline" || write_redirect_cut(source)) {
+        join = qsplit_op[source] == "quoted-newline" ? "\n" : qsplit_op[source]
+        text = text join wsegs[++source]
+    }
+    config_word_end = source
+    return write_option_words(text, words)
+}
+# Literal stdout producers used for ordinary config writes. Do not run a
+# command to discover its output. Recognize literal echo words and printf
+# formats with literal text and %s fields.
+function config_stdout_text(source, piped,   words, count, arg, verb, value, data) {
+    count = config_command_words(source, words)
+    if (!count || (piped && write_config_stdout)) return ""
+    arg = 1
+    while (arg <= count && words[arg] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) arg++
+    verb = cmdword_static(words[arg++])
+    if (verb == "cat" && (arg > count || (arg == count && words[arg] == "-"))) return config_literal_stdin()
+    if (verb == "printf") {
+        if (words[arg] == "--") arg++
+        return config_printf_text(words, arg, count)
+    }
+    if (verb != "echo") return ""
+    while (arg <= count && words[arg] ~ /^-[neE]+$/) arg++
+    for (; arg <= count; arg++) {
+        value = cmdword_static(words[arg])
+        if (CMDW_UNKNOWN) return ""
+        data = data (data == "" ? "" : " ") value
+    }
+    return data
+}
+function config_printf_text(words, arg, count,   format, fields, nfields, k, value, data) {
+    format = cmdword_static(words[arg++])
+    if (CMDW_UNKNOWN) return ""
+    gsub(/\\n/, "\n", format)
+    nfields = split(format, fields, /%s/)
+    for (k = 1; k <= nfields; k++) if (index(fields[k], "%")) return ""
+    if (nfields < 2) return format
+    do {
+        data = data fields[1]
+        for (k = 2; k <= nfields; k++) {
+            value = arg <= count ? cmdword_static(words[arg++]) : ""
+            if (CMDW_UNKNOWN) return ""
+            data = data value fields[k]
+        }
+    } while (arg <= count)
+    return data
+}
+function config_tee_input(source,   words) {
+    config_command_words(source, words)
+    if (write_config_stdin) return config_literal_stdin()
+    if (qsplit_op[source - 1] == "|") return config_stdout_text(source - 1, 1)
+    return ""
+}
+# Read only the replacement of a literal sed substitution. Honor escaped
+# delimiters and decline replacements that depend on the matched text.
+function config_sed_replacement(raw,   script, delim, field, k, c, nextc, value, unknown) {
+    script = cmdword_static(raw)
+    sub(/^[[:blank:]]*/, "", script)
+    if (CMDW_UNKNOWN || substr(script, 1, 1) != "s" || length(script) < 4) return ""
+    delim = substr(script, 2, 1)
+    if (delim ~ /[[:blank:]\n\\]/) return ""
+    field = 1
+    for (k = 3; k <= length(script); k++) {
+        c = substr(script, k, 1)
+        if (c == "\\") {
+            nextc = substr(script, ++k, 1)
+            if (field == 2) {
+                if (nextc ~ /[1-9]/) unknown = 1
+                value = value (nextc == "n" ? "\n" : nextc)
+            }
+        } else if (c == delim) {
+            if (field == 2) return unknown ? "" : value
+            field = 2
+        } else if (field == 2) {
+            if (c == "&") unknown = 1
+            value = value c
+        }
+    }
+    return ""
 }
 # The operator prefix (#16826) is an optional fd number OR the `&` of the
 # combined stdout+stderr redirect (`&>`, `&>>`) -- never both: bash has no fd
@@ -14726,7 +14866,12 @@ function emit_write_target(cwds, raw,   ids, count, k, target) {
 # file), so each test takes the same alternative. It can only ADD a target --
 # those tokens matched nothing before -- so no pre-existing verdict flips
 # from deny to allow.
-function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
+function emit_redirs(cwd,   j, k, mt, op, closed, rw, data) {
+    if (cargo_config_payloads) {
+        data = config_stdout_text(i, 0)
+        if (write_config_stdout_target != "") emit_config_write(cwd, write_config_stdout_target, data)
+        return
+    }
     for (j = 1; j <= m; j++) {
         if (sw_pending && ((m - j + 1) in redir_after)) cwd = redir_after[m - j + 1]
         mt = mtoks[j]
@@ -15718,8 +15863,9 @@ function _asg_segment_chain(i, enclosing_only,   ch, m, ids, k, f, e, base, firs
 }
 # Emit targets for a write idiom using operand indexes in the original segment.
 # Return whether the verb was recognized so the legacy match stops at one.
-function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pending, have_script, end_opts, sed_skip, mkdir_skip) {
+function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pending, have_script, end_opts, sed_skip, mkdir_skip, data) {
     if (verb == "tee") {
+        if (cargo_config_payloads) data = config_tee_input(i)
         for (j = first_operand; j <= m; j++) {
             if (j in stdin_redir) continue
             if (j in numfd_redir) continue
@@ -15746,7 +15892,7 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
                 if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
                 continue
             }
-            emit_write_target(curcwd, toks[j])
+            emit_config_write(curcwd, toks[j], data)
         }
     } else if (verb == "sed") {
         has_i = 0
@@ -15813,9 +15959,13 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
             # way there is no positional script: every remaining
             # non-option token is a file.
             if (toks[j] == "--expression" || toks[j] == "--file" || toks[j] ~ /^-[^-eif]*[ef]$/) {
+                if (cargo_config_payloads && (toks[j] == "--expression" || toks[j] ~ /^-[^-eif]*e$/))
+                    data = data config_sed_replacement(toks[j + 1]) "\n"
                 have_script = 1; bare_i_pending = 0; j++; continue
             }
             if (toks[j] ~ /^--(expression|file)=/ || toks[j] ~ /^-[^-eif]*[ef]./) {
+                if (cargo_config_payloads && match(toks[j], /^(--expression=|-[^-eif]*e)/))
+                    data = data config_sed_replacement(substr(toks[j], RLENGTH + 1)) "\n"
                 have_script = 1; bare_i_pending = 0; continue
             }
             if (toks[j] ~ /^-/) continue
@@ -15840,7 +15990,8 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
         # suffix token (sed_skip == 2 -> 1) is left to skip.
         if (have_script) sed_skip = (sed_skip == 2) ? 1 : 0
         if (has_i && nf > sed_skip) {
-            for (j = sed_skip + 1; j <= nf; j++) emit_write_target(curcwd, nfargs[j])
+            if (cargo_config_payloads && !have_script) data = config_sed_replacement(nfargs[sed_skip])
+            for (j = sed_skip + 1; j <= nf; j++) emit_config_write(curcwd, nfargs[j], data)
         }
     } else if (verb == "cp" || verb == "mv") {
         nf = 0
@@ -16279,14 +16430,16 @@ function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skip
         # still scans and still denies -- shell_only=1 only removes
         # python[0-9.]*/perl/ruby/node/nodejs from the "leave visible"
         # bucket, per the header comment on is_interpreter_opener().
+        if (cargo_config_payloads) config_line_count = split(buf, config_lines, "\n")
         buf = mask_heredoc_bodies_selective(buf, 1, "", 1)
         $0 = cwd_qsplit(buf, contseg, testseg, 1)   # quote-aware segmentation (#3755)
-        if (_HD_SPAN_N) {
+        if (_HD_SPAN_N || cargo_config_payloads) {
             # Use the physical line where each segment starts. Operators
             # inserted as newlines do not advance the physical line, while a
             # backslash continuation advances it without creating a segment.
             hd_line = 1
             for (i = 1; i <= qsplit_nops + 1; i++) {
+                if (cargo_config_payloads) config_segment_line[i] = hd_line
                 if (!(hd_line in hd_line_start)) hd_line_start[hd_line] = i
                 hd_line += qsplit_joined_lines[i]
                 if (qsplit_op[i] == "\n" || qsplit_op[i] == "quoted-newline") hd_line++
@@ -19109,56 +19262,42 @@ _cargo_toml_target_dir_value() {
     ' "$f" 2>/dev/null || return "$_CARGO_TOML_AWK_FAILED"
 }
 
-# Walks up from $1 to the filesystem root looking for `.cargo/config.toml` /
-# `.cargo/config`, mirroring cargo's own directory-ancestor search order — the
-# CLOSEST ancestor that sets `build.target-dir` wins. A relative value is
-# resolved against the directory the config file itself was found in (cargo's
-# documented behavior: relative target-dir paths are relative to the config
-# file's own location, not the invocation cwd). Prints "<path><TAB><config
-# file>" (#17469: the tmpfs-scratch deny names the file to edit, the record
-# shape the canonical guard's own copy of this walk-up prints). Returns 1 when
-# no ancestor sets it, $_CARGO_TOML_AWK_FAILED when one could not be read.
+# Cargo selects one file per directory: legacy config wins if both exist,
+# even when it has no target-dir. Relative paths are based one level above
+# the config directory (the parent of .cargo or of a custom CARGO_HOME).
+# Print "<path><TAB><config file>" so the tmpfs guard can name the file.
+_cargo_config_dir_target_dir() {
+    local config_dir="$1" relative_base="$2" f val
+    f="${config_dir%/}/config"
+    [[ -f "$f" ]] || f="${f}.toml"
+    val=$(_cargo_toml_target_dir_value "$f") || return "$?"
+    [[ -n "$val" ]] || return 1
+    [[ "$val" == /* ]] || val="${relative_base%/}/$val"
+    printf '%s\t%s' "$val" "$f"
+}
+
+# Search ancestor .cargo directories, nearest first. Return 1 when none sets
+# build.target-dir, or $_CARGO_TOML_AWK_FAILED when a file could not be read.
 _cargo_config_walk_up_target_dir() {
-    local dir="$1" f val rc
+    local dir="$1" rc
     while [[ -n "$dir" ]]; do
-        for f in "$dir/.cargo/config.toml" "$dir/.cargo/config"; do
-            if [[ -f "$f" ]]; then
-                rc=0
-                val=$(_cargo_toml_target_dir_value "$f") || rc=$?
-                [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
-                if [[ -n "$val" ]]; then
-                    [[ "$val" != /* ]] && val="$dir/$val"
-                    printf '%s\t%s' "$val" "$f"
-                    return 0
-                fi
-            fi
-        done
+        rc=0
+        _cargo_config_dir_target_dir "${dir%/}/.cargo" "$dir" || rc=$?
+        [[ "$rc" -ne 1 ]] && return "$rc"
         [[ "$dir" == "/" ]] && break
         dir=$(dirname "$dir")
     done
     return 1
 }
 
-# Lowest-precedence fallback: the user-global $CARGO_HOME/config.toml (default
-# ~/.cargo/config.toml) — this is the actual file the #6684 incident hit.
+# Lowest-precedence fallback: the user-global config in $CARGO_HOME.
 # Same "<path><TAB><config file>" output and status contract as
 # _cargo_config_walk_up_target_dir.
 _cargo_home_config_target_dir() {
-    local home="${CARGO_HOME:-$HOME/.cargo}" f val rc
-    [[ -n "$home" ]] || return 1
-    for f in "$home/config.toml" "$home/config"; do
-        if [[ -f "$f" ]]; then
-            rc=0
-            val=$(_cargo_toml_target_dir_value "$f") || rc=$?
-            [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
-            if [[ -n "$val" ]]; then
-                [[ "$val" != /* ]] && val="$home/$val"
-                printf '%s\t%s' "$val" "$f"
-                return 0
-            fi
-        fi
-    done
-    return 1
+    local base_cwd="$1" home="${CARGO_HOME:-$HOME/.cargo}" relative_base
+    [[ "$home" == /* ]] || home="$base_cwd/$home"
+    relative_base=$(dirname -- "$home") || return 1
+    _cargo_config_dir_target_dir "$home" "$relative_base"
 }
 
 # Resolves the effective cargo target-dir for a candidate bare `cargo clean`
@@ -19197,7 +19336,7 @@ cargo_clean_effective_target_dir() {
         fi
         if [[ -z "$resolved" ]]; then
             rc=0
-            resolved=$(_cargo_home_config_target_dir) || rc=$?
+            resolved=$(_cargo_home_config_target_dir "$base_cwd") || rc=$?
             [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
             resolved="${resolved%%$'\t'*}"
         fi
@@ -19430,6 +19569,23 @@ tmpfs_command_targets() {
         if (name == "TMPDIR" || name == "CARGO_TARGET_DIR")
             vars[name] = substr(word, eq + 1)
     }
+    function command_words(text, words,   chars, len, pos, redir, end, count) {
+        split("", words)
+        len = split(text, chars, "")
+        for (pos = 1; pos <= len; pos = end) {
+            while (chars[pos] == " " || chars[pos] == "\t") pos++
+            if (pos > len) break
+            redir = shell_redir_len(text, pos)
+            if (redir) {
+                pos += redir
+                while (chars[pos] == " " || chars[pos] == "\t") pos++
+            }
+            end = shell_word_end(chars, len, pos, 1)
+            if (end == pos) break
+            if (!redir) words[++count] = substr(text, pos, end - pos)
+        }
+        return count
+    }
     BEGIN { cwd = ENVIRON["LOOM_TMPFS_SCAN_CWD"]; SEP = sprintf("%c", 31) }
     { buf = buf (NR > 1 ? "\n" : "") $0 }
     END {
@@ -19438,20 +19594,13 @@ tmpfs_command_targets() {
             if (continuation[i] || testseg[i]) continue
             previous_op = qsplit_op[i - 1]
             seg = segs[i]
-            while (qsplit_op[i] == "quoted-newline") seg = seg "\n" segs[++i]
+            while (qsplit_op[i] == "quoted-newline" || qsplit_redir[i]) {
+                join = qsplit_redir[i] ? qsplit_op[i] : "\n"
+                seg = seg join segs[++i]
+            }
             op = qsplit_op[i]
             scoped = (previous_op == "|" || op == "|" || op == "&")
-            len = split(seg, chars, "")
-            m = 0
-            for (j = 1; j <= len;) {
-                if (chars[j] == " " || chars[j] == "\t") { j++; continue }
-                end = shell_word_end(chars, len, j, 1)
-                # Redirections and closing punctuation end the argument list
-                # read here. The separate write scanner handles their targets.
-                if (end == j) break
-                toks[++m] = substr(seg, j, end - j)
-                j = end
-            }
+            m = command_words(seg, toks)
             if (m == 0) continue
 
             split("", vars)
@@ -19586,7 +19735,7 @@ tmpfs_ambient_target_dir() {
     hit=$(_cargo_config_walk_up_target_dir "$base") || rc=$?
     [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
     if [[ -z "$hit" ]]; then
-        hit=$(_cargo_home_config_target_dir) || rc=$?
+        hit=$(_cargo_home_config_target_dir "$base") || rc=$?
         [[ "$rc" -eq "$_CARGO_TOML_AWK_FAILED" ]] && return "$rc"
     fi
     [[ -n "$hit" ]] || return 1
@@ -19599,37 +19748,6 @@ tmpfs_ambient_target_dir() {
 # supports fixture tables on systems without GNU realpath.
 tmpfs_physical_path() {
     realpath -m -- "$1" 2>/dev/null || physical_abs_path "$1"
-}
-
-# Preserve whitespace in literal TOML strings, including escaped quotes
-# in a double-quoted shell word being written into the config.
-tmpfs_config_write_values() {
-    printf '%s\n' "$1" | awk '
-        BEGIN {
-            double_quote = sprintf("%c", 34)
-            single_quote = sprintf("%c", 39)
-            escaped_quote = sprintf("%c%c", 92, 34)
-        }
-        {
-            line = $0
-            while (match(line, /(^|[^-[:alnum:]_])target-dir[[:blank:]]*=[[:blank:]]*/)) {
-                line = substr(line, RSTART + RLENGTH)
-                delim = substr(line, 1, 1)
-                if (substr(line, 1, 2) == escaped_quote) delim = escaped_quote
-                if (delim == double_quote || delim == escaped_quote || delim == single_quote) {
-                    line = substr(line, length(delim) + 1)
-                    stop = index(line, delim)
-                    if (!stop) continue
-                    value = substr(line, 1, stop - 1)
-                    line = substr(line, stop + length(delim))
-                } else {
-                    if (!match(line, /^[^"\047[:space:],]+/)) continue
-                    value = substr(line, 1, RLENGTH)
-                    line = substr(line, RLENGTH + 1)
-                }
-                if (value != "" && value !~ /[$\140]/ && !index(value, sprintf("%c", 31))) print value
-            }
-        }'
 }
 
 # Skip command parsing and config lookup for unrelated commands. The
@@ -19648,77 +19766,36 @@ if [[ "$COMMAND_NO_COMMENT" == *"CARGO_TARGET_DIR="* || "$COMMAND_NO_COMMENT" ==
             _mask_failed tmpfs_command_targets "$_TMPFS_SCAN_RC" _TMPFS_ASSIGNMENTS
         fi
 
-        # Shape 4: a `target-dir = <path>` line being written INTO a cargo
-        # config file. The three substrings this used to gate on (TOML key,
-        # cargo config filename, write idiom — each checked independently
-        # ANYWHERE in the command) are uncorrelated and false-deny on ordinary
-        # prose ABOUT this hazard, because nothing ties the write idiom to the
-        # config file or either to the TOML key (repo#461 review):
-        #   gh pr comment 461 --body "target-dir = /dev/shm/x lands in
-        #     .cargo/config.toml; use > /dev/null to hide"
-        #   echo "in .cargo/config.toml, target-dir = /dev/shm/x is a hazard" > notes.md
-        # Neither writes into a cargo config — the first writes nothing at all
-        # (its only `>` is inside the quoted --body value), the second writes
-        # notes.md — yet both satisfied all three substrings.
-        #
-        # So gate on extract_write_targets()'s RESOLVED destination instead of
-        # hoping the substrings imply each other: it already tokenizes every
-        # `>`/`>>`/tee/sed -i/cp/mv target in the command, and its `>` scan is
-        # independently quote-aware (mask_gt(), #4245) — a `>` inside a quoted
-        # argument is never treated as a redirection operator, which is why
-        # the --body example above naturally yields no write target at all.
-        # This reads COMMAND_NO_COMMENT, NOT COMMAND_ASK_SCAN, on purpose: the
-        # canonical spelling of this write is `echo 'target-dir = "…"' >>
-        # .cargo/config.toml`, and strip_datasink_literals() redacts exactly
-        # that quoted echo argument, which would hide the TOML value extracted
-        # below (COMMAND_ASK_SCAN's own literal-text redaction plays no part
-        # in extract_write_targets()'s quote-awareness, which is independent
-        # of it).
-        # A brace expansion can assemble the config basename. Keep brace
-        # candidates in the pre-check and let the extracted paths decide.
+        # Scan unredacted literal data, paired with the exact write target.
+        # COMMAND_ASK_SCAN masks echo/printf payloads. The write scan still
+        # handles quoting and destinations, and reports incomplete scans.
         if [[ "$COMMAND_NO_COMMENT" == *"target-dir"* && \
               ( "$COMMAND_NO_COMMENT" == *".cargo/config"* || \
                 "$COMMAND_NO_COMMENT" == *"config.toml"* || \
                 "$COMMAND_NO_COMMENT" == *'{'*'}'* ) ]] && tmpfs_scratch_guard_enabled; then
-            _TMPFS_CARGO_CONFIG_WRITE=""
-            # PORT ADAPTATION (#17469): this copy's extract_write_targets()
-            # takes (text, startcwd) and emits "<alt><US><cwd><US><target>"
-            # records. An incomplete scan (its non-zero status) is recorded
-            # through _mask_failed (#16331) — the same bookkeeping the
-            # write-confinement site uses — so the final ALLOW refuses with a
-            # reason that names the pass, rather than denying inline.
-            _TMPFS_WRITE_TARGETS="$(extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE")" || _mask_failed extract_write_targets "$?" _TMPFS_WRITE_TARGETS
-            while IFS=$'\037' read -r _tmpfs_walt _tmpfs_wcwd _tmpfs_wtarget; do
-                [[ -n "$_tmpfs_wtarget" ]] || continue
-                # repo#600: an unknown cwd still ends in the target's own
-                # path, which is all the cargo-config suffix test reads.
-                [[ "$_tmpfs_wcwd" == "$_LOOM_UNKNOWN_CWD" ]] && _tmpfs_wcwd="/__loom_unknown_cwd__"
-                # Remove source quoting while preserving filename bytes
-                # supplied by a variable.
+            _TMPFS_CONFIG_WRITES="$(extract_write_targets "$COMMAND_NO_COMMENT" "$_TMPFS_BASE" 1)" ||
+                _mask_failed extract_write_targets "$?" _TMPFS_CONFIG_WRITES
+            while IFS=$'\037' read -r _tmpfs_walt _tmpfs_wcwd _tmpfs_wtarget _tmpfs_tv; do
+                [[ -n "$_tmpfs_wtarget" && -n "$_tmpfs_tv" ]] || continue
+                # Preserve source quoting until the path is resolved.
                 _tmpfs_wabs="$_tmpfs_wtarget"
                 strip_target_quoting "$_tmpfs_wtarget" && _tmpfs_wabs="$_UNQUOTED_TARGET"
                 [[ -n "$_tmpfs_wabs" ]] || continue
-                [[ "$_tmpfs_wabs" != /* ]] && _tmpfs_wabs="${_tmpfs_wcwd:-$_TMPFS_BASE}/$_tmpfs_wabs"
-                [[ "$_tmpfs_wabs" == /* ]] || continue
+                if [[ "$_tmpfs_wcwd" == "$_LOOM_UNKNOWN_CWD" ]]; then
+                    # Both an absolute value and a .cargo/config suffix are
+                    # meaningful without a proved cwd; a relative value is not.
+                    [[ "$_tmpfs_tv" == /* ]] || continue
+                    _tmpfs_wcwd=""
+                fi
+                [[ "$_tmpfs_wabs" == /* ]] || _tmpfs_wabs="${_tmpfs_wcwd:-/}/$_tmpfs_wabs"
                 _tmpfs_wabs="$(normalize_abs_path "$_tmpfs_wabs")"
                 case "$_tmpfs_wabs" in
-                    */.cargo/config.toml|*/.cargo/config) _TMPFS_CARGO_CONFIG_WRITE=1; break ;;
+                    */.cargo/config.toml|*/.cargo/config)
+                        [[ "$_tmpfs_tv" == /* ]] || _tmpfs_tv="${_tmpfs_wabs%/.cargo/*}/$_tmpfs_tv"
+                        _TMPFS_ASSIGNMENTS+=$'\n'"$_tmpfs_wcwd"$'\037'"build.target-dir"$'\037'"$_tmpfs_tv"
+                        ;;
                 esac
-            done <<< "$_TMPFS_WRITE_TARGETS"
-
-            if [[ -n "$_TMPFS_CARGO_CONFIG_WRITE" ]]; then
-                _TMPFS_TOML_VALUES="$(tmpfs_config_write_values "$COMMAND_NO_COMMENT")" ||
-                    _mask_failed tmpfs_config_write_values "$?" _TMPFS_TOML_VALUES
-                _tmpfs_config_base="${_tmpfs_wabs%/.cargo/*}"
-                while IFS= read -r _tmpfs_tv; do
-                    [[ -n "$_tmpfs_tv" ]] || continue
-                    if [[ "$_tmpfs_tv" != /* ]]; then
-                        [[ "$_tmpfs_wcwd" != /__loom_unknown_cwd__ ]] || continue
-                        _tmpfs_tv="$_tmpfs_config_base/$_tmpfs_tv"
-                    fi
-                    _TMPFS_ASSIGNMENTS+=$'\n'"$_tmpfs_wcwd"$'\037'"build.target-dir"$'\037'"$_tmpfs_tv"
-                done <<< "$_TMPFS_TOML_VALUES"
-            fi
+            done <<< "$_TMPFS_CONFIG_WRITES"
         fi
 
         if [[ -n "$_TMPFS_ASSIGNMENTS" ]] && tmpfs_scratch_guard_enabled; then
