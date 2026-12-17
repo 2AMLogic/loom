@@ -49,6 +49,10 @@
 #   (p2) (#17473) every subset of the shared probe list (lib/guard-probes.sh)
 #       through a real Quick-Install-shaped repo: the vendored copy is removed
 #       only for the complete set, and exactly one engine decides either way
+#   (p3) (#17473) an INSTALLED resync upgrading across differing probe lists
+#       (its own release's library beside it, the incoming release's under
+#       defaults/): the vendored copy survives the upgrade, and exactly one
+#       engine decides during it and on the run after
 # Worktree-isolation refusal (#4563):
 #   (q) invoked from a linked worktree -> non-zero exit, NOTHING written to main
 #   (r) --allow-worktree / LOOM_RESYNC_ALLOW_WORKTREE=1 -> permitted (warns)
@@ -1796,9 +1800,19 @@ else
     fail "(#6621) unrelated 'Last updated:' line was clobbered despite no Loom Version header"
 fi
 
+# The release being installed from ships the probe library beside its
+# dispatcher (#17473), and resync consults that copy too before it treats a
+# canonical guard as compatible, so a fixture with a fully capable canonical
+# guard carries it under defaults/.
+ship_probes_lib() {
+    mkdir -p "$1/defaults/scripts/lib"
+    cp "$HELPERS_DIR/lib/guard-probes.sh" "$1/defaults/scripts/lib/guard-probes.sh"
+}
+
 # --- (#4403) canonical-guard-defer: git-tracked target must NOT be removed --
 echo "Test group 14: canonical guard present + tracked vendored guard is preserved (#4403)"
 REPO="$(make_fixture)"
+ship_probes_lib "$REPO"
 mkdir -p "$REPO/.claude/skills/repo/hooks"
 printf '#!/usr/bin/env bash\n# rjwalters/repo#29 canonical guard\n# implements worktree-write-confinement\n# masks --comment|--search and --arg|--argjson\n# denies gh-comment-body-literal-at\necho canonical\n' \
     > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
@@ -1855,6 +1869,7 @@ fi
 # --- (#4403) canonical-guard-defer: untracked target keeps existing behavior -
 echo "Test group 15: canonical guard present + UNTRACKED vendored guard is still removed (#4403)"
 REPO="$(make_fixture)"
+ship_probes_lib "$REPO"
 mkdir -p "$REPO/.claude/skills/repo/hooks"
 printf '#!/usr/bin/env bash\n# rjwalters/repo#29 canonical guard\n# implements worktree-write-confinement\n# masks --comment|--search and --arg|--argjson\n# denies gh-comment-body-literal-at\necho canonical\n' \
     > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
@@ -1881,6 +1896,7 @@ fi
 # --- (#13680) a pin on the generic guard is not a dead pin ---------------------
 echo "Test group 15d: pin on hooks/guard-destructive-generic.sh is not reported dead (#13680)"
 _mk_canonical() {
+    ship_probes_lib "$1"
     mkdir -p "$1/.claude/skills/repo/hooks"
     printf '#!/usr/bin/env bash\n# rjwalters/repo#29 canonical guard\n# implements worktree-write-confinement\n# masks --comment|--search and --arg|--argjson\n# denies gh-comment-body-literal-at\necho canonical\n' \
         > "$1/.claude/skills/repo/hooks/guard-destructive.sh"
@@ -1998,9 +2014,9 @@ fi
 # satisfied an installer's three probes but not the dispatcher's four was left
 # with no engine at all.
 echo "Test group 15f: every subset of the shared marker list leaves exactly one engine after resync (#17473)"
-# This group runs the REAL dispatcher and engine. They are not what this suite
-# is shipped beside: in an installed copy without per-repo hooks they live in
-# the machine-level checkout, so the group skips there rather than fail.
+# This group and 15g run the REAL dispatcher and engine. They are not what this
+# suite is shipped beside: in an installed copy without per-repo hooks they live
+# in the machine-level checkout, so both groups skip there rather than fail.
 hooks_src="$(cd "$HELPERS_DIR/../hooks" 2>/dev/null && pwd -P || true)"
 if [[ ! -r "$HELPERS_DIR/lib/guard-probes.sh" ]] \
     || [[ -z "$hooks_src" ]] \
@@ -2013,6 +2029,53 @@ source "$HELPERS_DIR/lib/guard-probes.sh"
 n_markers="${#LOOM_CANONICAL_GUARD_MARKERS[@]}"
 # Assembled so no literal appears in this file.
 danger="rm -r""f /"
+
+# write_canonical_guard <repo> [omit-marker ...]: a canonical Repo Skills guard
+# carrying every shared marker except the ones named. It prints a sentinel and
+# allows, so a run of it is identifiable.
+write_canonical_guard() {
+    local repo="$1"
+    shift
+    mkdir -p "$repo/.claude/skills/repo/hooks"
+    {
+        printf '%s\n' '#!/usr/bin/env bash' '# canonical Repo Skills guard'
+        for marker in "${LOOM_CANONICAL_GUARD_MARKERS[@]}"; do
+            [[ " $* " == *" $marker "* ]] || printf '# marker: %s\n' "$marker"
+        done
+        printf '%s\n' 'echo CANON-RAN' 'exit 0'
+    } > "$repo/.claude/skills/repo/hooks/guard-destructive.sh"
+}
+
+# stage_quick_install <repo>: the state a Quick Install leaves behind (all of it
+# untracked here): the REAL dispatcher with a vendored copy beside it under
+# .loom/hooks/, the libraries the dispatcher sources under .loom/scripts/lib/,
+# and the real vendored engine as the defaults/ source this script copies from
+# -- plus, under defaults/scripts/lib/, the library the incoming release ships
+# beside its dispatcher (#17473).
+stage_quick_install() {
+    local repo="$1"
+    mkdir -p "$repo/defaults/scripts/lib"
+    cp "$hooks_src/guard-destructive.sh" "$repo/.loom/hooks/guard-destructive.sh"
+    printf '#!/usr/bin/env bash\necho vendored\n' > "$repo/.loom/hooks/guard-destructive-generic.sh"
+    cp "$hooks_src/guard-destructive-generic.sh" "$repo/defaults/hooks/guard-destructive-generic.sh"
+    cp "$HELPERS_DIR/lib/repo-root.sh" "$HELPERS_DIR/lib/guard-probes.sh" "$repo/.loom/scripts/lib/"
+    cp "$HELPERS_DIR/lib/guard-probes.sh" "$repo/defaults/scripts/lib/guard-probes.sh"
+}
+
+# engine_in_repo <repo> -> canonical | vendored | none | MULTI: which engine the
+# REAL dispatcher installed in <repo> decides with for a destructive payload.
+engine_in_repo() {
+    local repo="$1" engine_out ran_canonical=no ran_vendored=no
+    engine_out="$(printf '{"tool_input":{"command":"%s"},"cwd":"%s"}\n' "$danger" "$repo" \
+        | LOOM_PROJECT_ROOT="$repo" bash "$repo/.loom/hooks/guard-destructive.sh" 2>/dev/null)"
+    grep -q 'CANON-RAN' <<<"$engine_out" && ran_canonical=yes
+    grep -q '"permissionDecision"[[:space:]]*:[[:space:]]*"deny"' <<<"$engine_out" && ran_vendored=yes
+    if [[ "$ran_canonical" == yes && "$ran_vendored" == yes ]]; then echo MULTI
+    elif [[ "$ran_canonical" == yes ]]; then echo canonical
+    elif [[ "$ran_vendored" == yes ]]; then echo vendored
+    else echo none; fi
+}
+
 bad_verdict=0
 bad_engine=0
 first_verdict=""
@@ -2024,23 +2087,8 @@ while (( mask < (1 << n_markers) )); do
         if (( (mask & (1 << i)) == 0 )); then omit+=("${LOOM_CANONICAL_GUARD_MARKERS[i]}"); fi
     done
     REPO="$(make_fixture)"
-    mkdir -p "$REPO/.claude/skills/repo/hooks"
-    {
-        printf '%s\n' '#!/usr/bin/env bash' '# canonical Repo Skills guard'
-        for marker in "${LOOM_CANONICAL_GUARD_MARKERS[@]}"; do
-            [[ " ${omit[*]-} " == *" $marker "* ]] || printf '# marker: %s\n' "$marker"
-        done
-        printf '%s\n' 'echo CANON-RAN' 'exit 0'
-    } > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
-
-    # The state a Quick Install leaves behind (untracked here, like group 15):
-    # the REAL dispatcher with a vendored copy beside it under .loom/hooks/,
-    # the libraries the dispatcher sources under .loom/scripts/lib/, and the
-    # real vendored engine as the defaults/ source this script copies from.
-    cp "$hooks_src/guard-destructive.sh" "$REPO/.loom/hooks/guard-destructive.sh"
-    printf '#!/usr/bin/env bash\necho vendored\n' > "$REPO/.loom/hooks/guard-destructive-generic.sh"
-    cp "$hooks_src/guard-destructive-generic.sh" "$REPO/defaults/hooks/guard-destructive-generic.sh"
-    cp "$HELPERS_DIR/lib/repo-root.sh" "$HELPERS_DIR/lib/guard-probes.sh" "$REPO/.loom/scripts/lib/"
+    write_canonical_guard "$REPO" ${omit[@]+"${omit[@]}"}
+    stage_quick_install "$REPO"
 
     OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
 
@@ -2060,16 +2108,7 @@ while (( mask < (1 << n_markers) )); do
     fi
 
     # ...and what the REAL dispatcher then does with that state.
-    engine_out="$(printf '{"tool_input":{"command":"%s"},"cwd":"%s"}\n' "$danger" "$REPO" \
-        | LOOM_PROJECT_ROOT="$REPO" bash "$REPO/.loom/hooks/guard-destructive.sh" 2>/dev/null)"
-    ran_canonical=no
-    ran_vendored=no
-    grep -q 'CANON-RAN' <<<"$engine_out" && ran_canonical=yes
-    grep -q '"permissionDecision"[[:space:]]*:[[:space:]]*"deny"' <<<"$engine_out" && ran_vendored=yes
-    if [[ "$ran_canonical" == yes && "$ran_vendored" == yes ]]; then engine=MULTI
-    elif [[ "$ran_canonical" == yes ]]; then engine=canonical
-    elif [[ "$ran_vendored" == yes ]]; then engine=vendored
-    else engine=none; fi
+    engine="$(engine_in_repo "$REPO")"
     if [[ ${#omit[@]} -eq 0 ]]; then want=canonical; else want=vendored; fi
     if [[ "$engine" != "$want" ]]; then
         bad_engine=$((bad_engine + 1))
@@ -2087,6 +2126,109 @@ if [[ $bad_engine -eq 0 ]]; then
 else
     fail "(#17473) $bad_engine of $((1 << n_markers)) marker subsets leave the wrong engine (first: $first_engine)"
 fi
+
+# --- (#17473) an installed resync upgrading across DIFFERING probe lists ------
+#
+# Group 15f gives both sides of the resync the same library. A real upgrade
+# does not: the installed script runs with its own release's library beside it,
+# and installs a dispatcher that reads the incoming release's. If the incoming
+# release ADDS a marker, a canonical guard that satisfies only the installed
+# rules must not cost the repo its vendored fallback -- this run would remove
+# the copy and install a dispatcher that declines the canonical guard. So the
+# copy is skippable only under BOTH lists; the run after the upgrade (one
+# release settled) removes it if it is skippable then. Each case below runs the
+# INSTALLED copy of this script the way a consumer does, with the two releases'
+# libraries in their real places.
+echo "Test group 15g: an installed resync upgrading across differing probe lists keeps exactly one engine (#17473)"
+upgrade_marker="fixture-only-upgrade-marker"
+
+# with_extra_marker <src-lib> <dst-lib> <marker>: the same library, requiring
+# one more marker (the shape of a release that adds a probe). The marker is
+# added as the last entry of the array, before its closing parenthesis.
+with_extra_marker() {
+    awk -v m="$3" '
+        BEGIN { q = sprintf("%c", 39) }
+        $0 == ")" && !done { print "    " q m q; done = 1 }
+        { print }
+    ' "$1" > "$2"
+}
+
+# stage_upgrade <repo> <installed-lib> <incoming-lib>: a Quick Install's hooks
+# state, the INSTALLED copy of this script with <installed-lib> beside it (and
+# the rest of this release's libraries), and <incoming-lib> as the library the
+# source tree ships -- the one this run installs beside the dispatcher.
+stage_upgrade() {
+    local repo="$1" installed_lib="$2" incoming_lib="$3"
+    mkdir -p "$repo/defaults/scripts/lib"
+    stage_quick_install "$repo"
+    cp "$incoming_lib" "$repo/defaults/scripts/lib/guard-probes.sh"
+    cp "$SCRIPT" "$repo/.loom/scripts/resync-installed.sh"
+    cp -R "$HELPERS_DIR/lib/." "$repo/.loom/scripts/lib/"
+    cp "$installed_lib" "$repo/.loom/scripts/lib/guard-probes.sh"
+}
+
+for upgrade_case in incoming-adds-a-marker installed-requires-an-extra-marker; do
+    REPO="$(make_fixture)"
+    case "$upgrade_case" in
+        incoming-adds-a-marker)
+            # The guard satisfies what is installed here, but not what the
+            # upgrade is about to require of the dispatcher.
+            with_extra_marker "$HELPERS_DIR/lib/guard-probes.sh" "$WORKDIR/incoming-probes.sh" "$upgrade_marker"
+            stage_upgrade "$REPO" "$HELPERS_DIR/lib/guard-probes.sh" "$WORKDIR/incoming-probes.sh"
+            incoming="$WORKDIR/incoming-probes.sh"
+            want_engine=vendored
+            want_copy_after_settle=present
+            ;;
+        installed-requires-an-extra-marker)
+            # The other direction: the guard satisfies the incoming rules but
+            # not the installed ones. The copy must survive this run, while the
+            # dispatcher is not yet reading the incoming rules, and go on the
+            # next.
+            with_extra_marker "$HELPERS_DIR/lib/guard-probes.sh" "$WORKDIR/installed-probes.sh" "$upgrade_marker"
+            stage_upgrade "$REPO" "$WORKDIR/installed-probes.sh" "$HELPERS_DIR/lib/guard-probes.sh"
+            incoming="$HELPERS_DIR/lib/guard-probes.sh"
+            want_engine=canonical
+            want_copy_after_settle=absent
+            ;;
+    esac
+    write_canonical_guard "$REPO"
+    INSTALLED_RESYNC="$REPO/.loom/scripts/resync-installed.sh"
+    OUT="$(cd "$REPO" && bash "$INSTALLED_RESYNC" 2>&1)"
+
+    engine="$(engine_in_repo "$REPO")"
+    if [[ "$engine" == "$want_engine" ]]; then
+        pass "(#17473) $upgrade_case: exactly one engine through the upgrade ($want_engine)"
+    else
+        fail "(#17473) $upgrade_case: wrong engine through the upgrade (got '$engine', want '$want_engine')"
+    fi
+    if cmp -s "$REPO/.loom/scripts/lib/guard-probes.sh" "$incoming"; then
+        pass "(#17473) $upgrade_case: the incoming release's library is installed beside the dispatcher"
+    else
+        fail "(#17473) $upgrade_case: the installed library was not upgraded to the incoming release's"
+    fi
+    if cmp -s "$REPO/.loom/hooks/guard-destructive-generic.sh" "$hooks_src/guard-destructive-generic.sh"; then
+        pass "(#17473) $upgrade_case: the vendored fallback was carried through the upgrade"
+    else
+        fail "(#17473) $upgrade_case: the vendored fallback was lost through the upgrade"
+    fi
+
+    # The run after the upgrade, with one release settled: the copy goes only
+    # if the canonical guard now satisfies the rules the dispatcher reads.
+    OUT="$(cd "$REPO" && bash "$INSTALLED_RESYNC" 2>&1)"
+    engine="$(engine_in_repo "$REPO")"
+    if [[ "$engine" == "$want_engine" ]]; then
+        pass "(#17473) $upgrade_case: still exactly one engine on the run after the upgrade"
+    else
+        fail "(#17473) $upgrade_case: wrong engine on the run after the upgrade (got '$engine', want '$want_engine')"
+    fi
+    copy_state=present
+    [[ -f "$REPO/.loom/hooks/guard-destructive-generic.sh" ]] || copy_state=absent
+    if [[ "$copy_state" == "$want_copy_after_settle" ]]; then
+        pass "(#17473) $upgrade_case: the vendored copy is $want_copy_after_settle once the release has settled"
+    else
+        fail "(#17473) $upgrade_case: the vendored copy is $copy_state once the release has settled (want $want_copy_after_settle)"
+    fi
+done
 fi
 
 # --- (#4563) refuse to run from a linked worktree ----------------------------

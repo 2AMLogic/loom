@@ -2634,12 +2634,24 @@ remove_retired_files() {
 # the repo with no generic guard (#4894, #5916 and #5974 each closed one such
 # gap after the fact). The markers, and the reasoning behind each probe, now
 # live in ONE place, lib/guard-probes.sh, read by the dispatcher, install.sh,
-# scripts/install/manifest.sh and this file, so they cannot disagree again. It
-# is sourced from beside this script like lib/install-metadata-json.sh above,
-# which is how the INSTALLED copy of this script reaches it. Missing (a torn
-# install — the state a resync exists to repair), the canonical guard counts as
-# NOT compatible and the vendored copy is kept: that errs toward coverage, and
-# the dispatcher still runs exactly one engine.
+# scripts/install/manifest.sh and this file, so they cannot disagree again.
+#
+# WHICH copy of that library answers is the whole question during an upgrade.
+# This script usually runs as the installed copy, so the library beside it is
+# the release already installed here; but the dispatcher this run is about to
+# install reads the one under DEFAULTS_DIR/scripts/lib/, and the two releases
+# can carry different lists. Deciding by the installed list alone strips the
+# vendored fallback when the incoming release ADDS a marker: this run removes
+# the copy, installs a dispatcher that declines the canonical guard, and leaves
+# the repo with no engine. So the vendored copy is skippable only when the
+# canonical guard satisfies BOTH lists — the one in force now and the one this
+# run is about to put in force. A library that is missing or unreadable counts
+# as "not compatible": the installed one missing is a torn install (the state a
+# resync exists to repair), and the incoming one missing means the source
+# release predates the library, so this run would install a dispatcher whose
+# rules it cannot read. Either way the vendored copy is kept, which errs
+# toward coverage; the dispatcher still runs exactly one engine, and the next
+# run from the settled release removes the copy if it is skippable then.
 #
 # Guard against #4403: the canonical Repo Skills guard is a LOCAL, typically
 # gitignored, per-host install (`.claude/skills/repo/`), but the vendored guard
@@ -2660,11 +2672,28 @@ remove_retired_files() {
 # that genuinely wants posture (b) drops the vendored copy deliberately with
 # `git rm .loom/hooks/guard-destructive-generic.sh`, after which this branch stops
 # firing entirely.
-# shellcheck source=lib/guard-probes.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/guard-probes.sh" 2>/dev/null || :
+
+# _guard_compatible_under <library> <guard>
+#   Returns 0 when <library> defines the shared predicate and <guard> passes
+#   it; 1 otherwise. Sourced in a subshell, so one run can consult two
+#   releases' lists without one definition clobbering the other.
+_guard_compatible_under() {
+    (
+        source "$1" 2>/dev/null \
+            && declare -F _canonical_guard_compatible >/dev/null 2>&1 \
+            && _canonical_guard_compatible "$2"
+    )
+}
+
+_canonical_guard="$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh"
+# The library beside THIS script: the release already installed here.
+_installed_probes_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/guard-probes.sh"
+# The library this run installs beside the dispatcher: the incoming release's.
+_incoming_probes_lib="$DEFAULTS_DIR/scripts/lib/guard-probes.sh"
 CANONICAL_GUARD_PRESENT=0
-if declare -F _canonical_guard_compatible >/dev/null 2>&1 \
-    && _canonical_guard_compatible "$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh"; then
+if [[ -r "$_canonical_guard" ]] \
+    && _guard_compatible_under "$_installed_probes_lib" "$_canonical_guard" \
+    && _guard_compatible_under "$_incoming_probes_lib" "$_canonical_guard"; then
     CANONICAL_GUARD_PRESENT=1
 fi
 

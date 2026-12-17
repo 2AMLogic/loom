@@ -37,6 +37,12 @@
 # copy of resync-installed.sh reaches it. A consumer that cannot source it
 # treats the canonical guard as NOT compatible, the direction that keeps the
 # vendored fallback in place.
+#
+# resync-installed.sh consults TWO copies: the one beside itself (the release
+# already installed) and the one in the source tree it is installing from (the
+# release whose dispatcher this run installs). The canonical guard counts as
+# compatible only when both agree, so an upgrade that adds a marker never
+# strips the fallback the incoming dispatcher is about to need.
 
 # EVERY marker is required; none is either/or. Each is matched as a fixed
 # string (grep -F), so a marker may contain regex metacharacters (`|`) without
