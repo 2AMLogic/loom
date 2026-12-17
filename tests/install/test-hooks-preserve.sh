@@ -9,9 +9,7 @@
 # skip-unless-force behavior in scripts/install-loom.sh:1099-1116; the previous
 # install.sh implementation did an unconditional cp overwrite.
 #
-# install.sh runs top-level installer logic when sourced, so we extract just the
-# install_hooks_and_cli() function definition and eval it in isolation with stub
-# logging helpers.
+# Load the installer's hook functions in isolation with stub logging helpers.
 #
 # The same function decides whether the vendored generic guard is skippable
 # (#4041). That verdict must match the guard-destructive.sh dispatcher's for
@@ -24,7 +22,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-INSTALL_SH="$REPO_ROOT/install.sh"
 
 source "$SCRIPT_DIR/lib/assert.sh"
 
@@ -35,24 +32,7 @@ warning() { WARNINGS+="$*"$'\n'; }
 WARNINGS=""
 error()   { echo "error: $*" >&2; return 1; }
 
-# Extract the install_hooks_and_cli() function body from install.sh and define
-# it here. awk grabs from the function header to the first closing brace at
-# column 0.
-_FN_SRC="$(awk '/^install_hooks_and_cli\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$INSTALL_SH")"
-if [[ -z "$_FN_SRC" ]]; then
-  echo -e "${RED}FATAL${NC}: could not extract install_hooks_and_cli() from $INSTALL_SH"
-  exit 1
-fi
-eval "$_FN_SRC"
-
-# install_hooks_and_cli() calls canonical_guard_present() (#4041) — extract and
-# define it too so the isolated function has its dependency in scope.
-_HELPER_SRC="$(awk '/^canonical_guard_present\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$INSTALL_SH")"
-if [[ -z "$_HELPER_SRC" ]]; then
-  echo -e "${RED}FATAL${NC}: could not extract canonical_guard_present() from $INSTALL_SH"
-  exit 1
-fi
-eval "$_HELPER_SRC"
+source "$SCRIPT_DIR/lib/quick-install-hooks.sh" || exit 1
 
 # Read the shared predicate as install.sh does (#17473).
 # shellcheck source=../../defaults/scripts/lib/guard-probes.sh

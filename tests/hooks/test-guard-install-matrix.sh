@@ -16,16 +16,11 @@
 # deprovision_loom_hooks, ensure_project_hook_wiring), the user-scope command
 # wrapper it writes (executed verbatim from settings.json), the real dispatcher
 # defaults/hooks/guard-destructive.sh, the real vendored engine, and the real
-# defaults/scripts/check-guards-installed.sh.
-# What is SIMULATED: the Repo Skills installer (a stub tree is copied in/out) and
-# `loom-daemon init`'s file copy (a `cp` of defaults/hooks into .loom/hooks).
-# Nothing here proves how the real /repo installer behaves; that is "not
-# measured" in the design.
+# defaults/scripts/check-guards-installed.sh, Quick Install's hook step, and
+# resync-installed.sh. The Repo Skills installer is simulated by the stub.
 #
-# Invariant asserted after every operation: exactly ONE engine decides (the stub
-# canonical logs each invocation; the vendored engine is identified by a deny
-# that does not carry the stub sentinel), and check-guards-installed.sh reports
-# no BROKEN hook.
+# Each observation counts decisions. After Quick Install omits its fallback,
+# changing or removing the compatible stub can leave zero until resync.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -98,10 +93,29 @@ write_stub_repo_skills() { # <repo> [omit-marker ...]
 }
 remove_stub_repo_skills() { rm -rf "$1/.claude/skills/repo"; }
 
-copy_project_hooks() { # <repo>: simulate `loom-daemon init` per-repo copy (quick install)
-    mkdir -p "$1/.loom/hooks"
-    cp -p "$HOOKS_SRC"/*.sh "$1/.loom/hooks/"
+# Quick Install applies its conditional fallback policy after loom-daemon init.
+source "$REPO_ROOT/tests/install/lib/quick-install-hooks.sh" || exit 1
+info() { :; }
+success() { :; }
+warning() { :; }
+install_project_hooks() {
+    # The installed dispatcher normally reads the root resolver from daemon init.
+    mkdir -p "$1/.loom/scripts/lib" &&
+        cp "$REPO_ROOT/defaults/scripts/lib/repo-root.sh" "$1/.loom/scripts/lib/" &&
+        install_hooks_and_cli "$REPO_ROOT" "$1"
+}
 
+hook_state() { # <installed hook> -> absent | release | different
+    if [[ ! -e "$1" && ! -L "$1" ]]; then echo absent
+    elif cmp -s "$HOOKS_SRC/${1##*/}" "$1"; then echo release
+    else echo different; fi
+}
+
+resync_project_hooks() {
+    (cd "$1" && bash .loom/scripts/resync-installed.sh --source "$WORK/hook-release") >"$WORK/resync.log" 2>&1 || {
+        cat "$WORK/resync.log" >&2
+        return 1
+    }
 }
 
 PROBE='{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}'
@@ -113,17 +127,19 @@ engine_of_cmd() {
     local repo="$1"; shift
     : >"$ENGINE_LOG"
     local out
-    out="$(cd "$repo" && printf '%s' "$(jq -c --arg d "$repo" '. + {cwd:$d}' <<<"$PROBE")" | "$@" 2>/dev/null)"
+    out="$(cd "$repo" && printf '%s' "$(jq -c --arg d "$repo" '. + {cwd:$d}' <<<"$PROBE")" | "$@" 2>/dev/null)" || {
+        echo "hook command failed"; return
+    }
     local n runs
-    n="$(printf '%s' "$out" | jq -s 'length' 2>/dev/null || echo 0)"
+    n="$(printf '%s' "$out" | jq -s 'length' 2>/dev/null)" || { echo "invalid hook output"; return; }
     runs="$(grep -c canonical "$ENGINE_LOG" 2>/dev/null || true)"
-    if [[ "$n" -eq 0 ]]; then echo "none 0"; return; fi
+    if [[ "$n" -eq 0 && "$runs" -eq 0 ]]; then echo "none 0"; return; fi
     if [[ "$n" -gt 1 || "$runs" -gt 1 ]]; then echo "MULTI $n"; return; fi
     if printf '%s' "$out" | grep -q STUB-CANONICAL; then echo "canonical 1"; return; fi
     if printf '%s' "$out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
         echo "vendored 1"; return
     fi
-    echo "none 0"
+    echo "unexpected hook output ($n decisions, $runs canonical runs)"
 }
 
 # The user-scope wrapper exactly as provision_loom_hooks wrote it to settings.json.
@@ -183,7 +199,7 @@ expect "uninstall: user-scope wrapper gone, so no engine is wired" "$(engine_use
 echo "=== Cell 2: /loom only, quick install (per-repo .loom/hooks copy + project settings) ==="
 R2="$(new_repo cell2)"
 reset_user_scope
-copy_project_hooks "$R2"
+install_project_hooks "$R2" || exit 1
 ensure_project_hook_wiring "$R2" >/dev/null 2>&1
 # PROJECT_HOOKS_WIRED is the number of project-level entries asserted, not a boolean.
 [[ "${PROJECT_HOOKS_WIRED:-0}" -gt 0 ]] && ok "install: project wiring recorded (${PROJECT_HOOKS_WIRED} entries)" || bad "install: no project wiring recorded"
@@ -205,7 +221,8 @@ EMPTY_LOOM_HOME="$WORK/empty-loom-home"; mkdir -p "$EMPTY_LOOM_HOME"
 expect "negative control: wired dispatcher missing AND no machine checkout is BROKEN (exit 2)" \
     "$(LOOM_HOME="$EMPTY_LOOM_HOME" check_installed "$R2")" "2"
 mv "$WORK/dispatcher.saved" "$R2/.loom/hooks/guard-destructive.sh"
-expect "update: re-copy hooks keeps one engine" "$(copy_project_hooks "$R2"; engine_project "$R2")" "vendored 1"
+install_project_hooks "$R2" || exit 1
+expect "update: reinstalling hooks keeps one engine" "$(engine_project "$R2")" "vendored 1"
 rm -rf "$R2/.loom/hooks"
 expect "uninstall: per-repo hooks removed, project settings still wire them, machine checkout present: DEGRADED (exit 0)" "$(check_installed "$R2")" "0"
 expect "uninstall: same, but no machine checkout: BROKEN (exit 2)" "$(LOOM_HOME="$WORK/empty-loom-home" check_installed "$R2")" "2"
@@ -220,31 +237,58 @@ expect "install: check-guards-installed treats a non-Loom repo as a clean no-op"
 reset_user_scope
 expect "no Loom wiring present, so no Loom engine can double-fire" "$(engine_user_scope "$R3")" "none 0"
 remove_stub_repo_skills "$R3"
-expect "uninstall: Repo Skills removal leaves no engine (the /repo side owns this)" "$(engine_of_cmd "$R3" bash "$R3/.claude/skills/repo/hooks/guard-destructive.sh")" "none 0"
+expect "uninstall: Repo Skills guard removed" "$(hook_state "$R3/.claude/skills/repo/hooks/guard-destructive.sh")" "absent"
 
 echo "=== Cell 4: both, /repo installed first, then /loom ==="
 R4="$(new_repo cell4)"
 reset_user_scope
 write_stub_repo_skills "$R4"
-copy_project_hooks "$R4"
+# Stage the scripts that daemon init supplies, including the installed smoke suite.
+cp -R "$REPO_ROOT/defaults/scripts" "$R4/.loom/" || exit 1
+install_project_hooks "$R4" || exit 1
 ensure_project_hook_wiring "$R4" >/dev/null 2>&1
+dispatcher="$R4/.loom/hooks/guard-destructive.sh"
+vendored="$R4/.loom/hooks/guard-destructive-generic.sh"
+expect "Quick Install installed the release dispatcher" "$(hook_state "$dispatcher")" "release"
+expect "Quick Install omitted the vendored fallback" "$(hook_state "$vendored")" "absent"
 expect "install /loom after /repo: one engine, the compatible Repo Skills guard" "$(engine_project "$R4")" "canonical 1"
 expect "install: check-guards-installed" "$(check_installed "$R4")" "0"
-HASH4="$(sha256sum "$R4/.loom/hooks/guard-destructive.sh" | cut -c1-16)"
+
+# Check the summary as well as the status to catch a premature exit 0 at the
+# omitted fixture. Later, independent resync groups must still run.
+if (cd "$R4" && bash .loom/scripts/tests/test-resync-installed.sh) >"$WORK/smoke.log" 2>&1 &&
+    grep -E '^Results: [0-9]+/[0-9]+ passed$' "$WORK/smoke.log"; then
+    ok "installed resync smoke suite passed in the dispatcher-only layout"
+else
+    cat "$WORK/smoke.log" >&2
+    bad "installed resync smoke suite failed in the dispatcher-only layout"
+fi
+
 write_stub_repo_skills "$R4" '--comment|--search' '--arg|--argjson'
-expect "update: Repo Skills updated to a build lacking probe (c): fallback to vendored, still one engine" "$(engine_project "$R4")" "vendored 1"
+expect "update: incompatible Repo Skills leaves no engine before resync" "$(engine_project "$R4")" "none 0"
+# Limit the source to the release hooks so the consumer needs no forge remote.
+mkdir -p "$WORK/hook-release/defaults"
+ln -s "$HOOKS_SRC" "$WORK/hook-release/defaults/hooks" || exit 1
+resync_project_hooks "$R4" || exit 1
+expect "resync restored the release fallback" "$(hook_state "$vendored")" "release"
+expect "after resync: vendored engine handles the request" "$(engine_project "$R4")" "vendored 1"
 write_stub_repo_skills "$R4" 'gh-comment-body-literal-at'
-expect "update: build lacking probe (d): fallback to vendored, still one engine" "$(engine_project "$R4")" "vendored 1"
+expect "update: build lacking probe (d) uses the restored fallback" "$(engine_project "$R4")" "vendored 1"
 write_stub_repo_skills "$R4"
 expect "update: compatible build again: canonical, one engine" "$(engine_project "$R4")" "canonical 1"
+resync_project_hooks "$R4" || exit 1
+expect "resync removed the redundant fallback" "$(hook_state "$vendored")" "absent"
 remove_stub_repo_skills "$R4"
-expect "uninstall /repo: Loom falls back to vendored (rollback), one engine" "$(engine_project "$R4")" "vendored 1"
-expect "uninstall /repo: Loom dispatcher untouched" "$(sha256sum "$R4/.loom/hooks/guard-destructive.sh" | cut -c1-16)" "$HASH4"
+expect "uninstall /repo: no engine before resync" "$(engine_project "$R4")" "none 0"
+expect "uninstall /repo: check-guards-installed reports the missing engine" "$(check_installed "$R4")" "2"
+resync_project_hooks "$R4" || exit 1
+expect "after resync: vendored coverage restored" "$(engine_project "$R4")" "vendored 1"
+expect "dispatcher matches the release after recovery" "$(hook_state "$dispatcher")" "release"
 
 echo "=== Cell 5: both, /loom installed first, then /repo ==="
 R5="$(new_repo cell5)"
 reset_user_scope
-copy_project_hooks "$R5"
+install_project_hooks "$R5" || exit 1
 ensure_project_hook_wiring "$R5" >/dev/null 2>&1
 HASH5="$(sha256sum "$R5/.claude/settings.json" | cut -c1-16)"
 expect "install /loom alone: vendored" "$(engine_project "$R5")" "vendored 1"
@@ -252,16 +296,16 @@ write_stub_repo_skills "$R5"
 expect "install /repo after /loom: one engine, canonical" "$(engine_project "$R5")" "canonical 1"
 expect "install /repo does not rewrite Loom's settings wiring (simulated installer: nothing writes it)" "$(sha256sum "$R5/.claude/settings.json" | cut -c1-16)" "$HASH5"
 expect "install: check-guards-installed" "$(check_installed "$R5")" "0"
-rm -rf "$R5/.loom/hooks"
-copy_project_hooks "$R5"
+install_project_hooks "$R5" || exit 1
+expect "Quick Install update removed the existing fallback" "$(hook_state "$R5/.loom/hooks/guard-destructive-generic.sh")" "absent"
 expect "update /loom with /repo present: one engine" "$(engine_project "$R5")" "canonical 1"
 remove_stub_repo_skills "$R5"
-expect "uninstall /repo: vendored again, one engine" "$(engine_project "$R5")" "vendored 1"
+expect "uninstall /repo after Quick Install removed the fallback: no engine" "$(engine_project "$R5")" "none 0"
 
 echo "=== Cell 6: transition (per-repo copy AND user-scope wiring present, #4200 dedup) ==="
 R6="$(new_repo cell6)"
 reset_user_scope
-copy_project_hooks "$R6"
+install_project_hooks "$R6" || exit 1
 ensure_project_hook_wiring "$R6" >/dev/null 2>&1
 provision
 expect "user-scope wrapper defers to the project copy (no decision, so no double fire)" "$(engine_user_scope "$R6")" "none 0"

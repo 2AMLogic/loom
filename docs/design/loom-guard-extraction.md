@@ -266,8 +266,9 @@ below). What the fixture does **not** run is any *future* behavior (the manifest
 line and `loom-guard-compatible` predicate of section 5 do not exist yet) and any
 installer owned by the other product.
 
-Invariant asserted in every cell: after the operation, the dispatcher resolves
-exactly one engine, and `check-guards-installed.sh` reports no BROKEN hook.
+The design calls for one active engine while either product remains installed.
+The measurements below include the interval after a compatible Repo Skills
+guard changes or disappears from a Quick Install that omitted its fallback.
 
 | Scenario | Install | Update | Uninstall | Rollback |
 |---|---|---|---|---|
@@ -286,28 +287,23 @@ Path variants:
 - **Transition (per-repo copy still present, #4200 dedup):** the project copy
   wins until stripped, so each guard still runs once.
 
-### Receipts (`tests/hooks/test-guard-install-matrix.sh`, Loom `3170d473084b`)
+### Receipts (`tests/hooks/test-guard-install-matrix.sh`)
 
-Command: `bash tests/hooks/test-guard-install-matrix.sh`; result `42 passed, 0 failed`
-on 2026-10-17. Sandbox: temporary `$HOME` and `$LOOM_HOME` (`$LOOM_HOME/defaults`
-symlinks the worktree's `defaults/`), so no real `~/.claude` or `~/.local` is
-touched. **Real:** `provision_loom_hooks`, `deprovision_loom_hooks`,
-`ensure_project_hook_wiring` from `scripts/install/provision-hooks.sh`, the
-user-scope wrapper command executed verbatim from the written `settings.json`,
-the real dispatcher and vendored engine, the real `check-guards-installed.sh`.
-**Simulated:** the Repo Skills installer (a stub tree carrying all five probe
-markers, logging each invocation and denying with a sentinel) and
-`loom-daemon init`'s per-repo copy (`cp defaults/hooks/*.sh .loom/hooks/`).
-The stub is not Repo Skills; "canonical" in this table means "a guard that
-passes all five dispatcher probes".
+Run `bash tests/hooks/test-guard-install-matrix.sh` to reproduce these
+observations. The suite uses temporary repositories and a temporary home.
+It runs Quick Install's `install_hooks_and_cli`, project and user hook wiring,
+the dispatcher, the vendored engine and `check-guards-installed.sh`. Cell 4
+also runs the installed resync script against the same release hooks. The
+canonical engine is a stub that records each invocation and emits an
+identifiable decision. Each update varies which capability markers it carries.
 
 | Cell | Install | Update | Uninstall | Rollback | One engine after each op | `check-guards-installed` |
 |---|---|---|---|---|---|---|
 | 1. `/loom` only, full (user-scope) | measured: 13 hooks wired, vendored decides | measured: re-provision idempotent (13 entries) | measured: all Loom entries removed, user-owned settings key preserved, no engine wired afterwards | measured: compatible stub appears then is removed, dispatcher returns to vendored | yes (every step) | 0 |
 | 2. `/loom` only, quick (per-repo copy) | measured: project wiring written, vendored decides | measured: re-copy keeps one engine | measured: copies removed, project settings still wire them (see findings) | not applicable (no second engine) | yes | 0 |
 | 3. `/repo` only | measured (stub): stub decides alone; no Loom wiring exists | not measured (no real Repo Skills installer) | measured (stub): removal leaves no engine, owned by `/repo` | not measured | yes | 0 (non-Loom repo is a no-op) |
-| 4. both, `/repo` then `/loom` | measured: dispatcher picks the compatible guard, one engine | measured: a build lacking probe (c) or probe (d) falls back to vendored, a compatible build returns to canonical | measured: removing `/repo` returns to vendored, Loom dispatcher byte-identical | same as uninstall | yes | 0 |
-| 5. both, `/loom` then `/repo` | measured: vendored, then canonical once the stub appears; Loom's `settings.json` unchanged by that step | measured: re-copy with `/repo` present keeps canonical | measured: removing `/repo` returns to vendored | same as uninstall | yes | 0 |
+| 4. both, `/repo` then `/loom` | Quick Install omits the vendored file and the canonical guard decides | Losing probe (c) leaves zero decisions until resync installs the fallback. A build lacking probe (d) then uses that fallback. Restoring compatibility selects the canonical guard and resync removes the untracked fallback. | Removing `/repo` after that cleanup leaves zero decisions | Resync restores one vendored decision with the release dispatcher | Zero before recovery, one afterwards | 0 at install, 2 after removal and before recovery |
+| 5. both, `/loom` then `/repo` | The vendored guard decides until the compatible stub appears. Loom's settings stay intact. | Rerunning Quick Install keeps the canonical guard and removes the fallback | Removing `/repo` after that update leaves zero decisions | Recovery exercised in cell 4 | One until removal | 0 with the compatible stub |
 | 6. transition (copy + user-scope wiring) | measured: user-scope wrapper emits no decision while the per-repo copy exists, project entry decides alone | n/a | measured: stripping the copy hands over to the user-scope wrapper, one engine | measured: with and without the stub | yes (0 or 1 decision each time, never 2) | 0 |
 
 Findings that change the earlier text:
@@ -332,9 +328,8 @@ Findings that change the earlier text:
    weaker than "the intended engine is installed".
 3. `PROJECT_HOOKS_WIRED` is a count of asserted entries, not a boolean.
 
-Not measured: the real `/repo` installer in any order; `resync-installed.sh`
-(it resolves against the primary checkout and is unsafe to run from a
-worktree); `loom-daemon init`'s real copy and `loom-daemon` deprovision; older
+Not measured: the real `/repo` installer in any order;
+`loom-daemon init`'s real copy and `loom-daemon` deprovision; older
 installed Repo Skills copies (e.g. the 5,379-line one) through the probes;
 macOS; and the quick-versus-full install paths of the *proposed* manifest
 mechanism.
@@ -393,7 +388,7 @@ this protection and is independent of the guard.
 | 3 (rows done) | Unreadable-mount-table and tmpfs-`/tmp` rows added (section 4); make the corpus runnable in CI against a pinned Repo Skills tarball if one is provided (otherwise CI keeps exit-3 semantics and does not run it) | Owner decision on how CI obtains the pinned artifact |
 | 4 | Draft the union engine in a scratch location: canonical's tmpfs predicate plus the vendored-only fixes, produced upstream-first, not by editing the vendored file here | Union engine passes all vendored suites **and** all canonical suites with zero net regressions |
 | 5 | Propose manifest line and `loom-guard-compatible` predicate; replace the grep-probe sites behind a feature flag defaulting to the current probes | Dispatcher suite (20 cases) green with both mechanisms |
-| 6 (done for current code) | `tests/hooks/test-guard-install-matrix.sh` exercises the six cells of section 6 in temp repos with stub `.claude/skills/repo/` trees; wired into CI because it needs no Repo Skills checkout | Each cell has a receipt; "exactly one engine" asserted; real `/repo` installer cells remain not measured |
+| 6 (done for current code) | `tests/hooks/test-guard-install-matrix.sh` exercises the six cells of section 6 in temp repos with stub `.claude/skills/repo/` trees; wired into CI because it needs no Repo Skills checkout | Each cell records the observed decisions, including Quick Install recovery after a Repo Skills change |
 | 7 | Release/publish, fleet install, switching a live guard | Separate authorization (section 9) |
 
 Technical prerequisite at step 3/7, recorded rather than worked around: there

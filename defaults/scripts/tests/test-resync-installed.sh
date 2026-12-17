@@ -1801,21 +1801,20 @@ else
     fail "(#6621) unrelated 'Last updated:' line was clobbered despite no Loom Version header"
 fi
 
-# These groups need the real guard payload. A consumer installation can omit
-# both per-repo hooks when it uses machine-level wiring.
 hooks_src="${HELPERS_DIR%/*}/hooks"
 dispatcher_src="$hooks_src/guard-destructive.sh"
 generic_src="$hooks_src/guard-destructive-generic.sh"
-if [[ "${HELPERS_DIR%/*}" == */.loom && ! -e "$dispatcher_src" && ! -e "$generic_src" \
-        && ! -L "$dispatcher_src" && ! -L "$generic_src" ]]; then
-    skip "canonical guard resync tests require per-repo hooks (omitted by this installed copy)"
+# Machine-level wiring can omit both hooks. Quick Install with a compatible
+# Repo Skills guard omits just the vendored engine. A dangling link is an error.
+installed_hook_omitted() {
+    [[ "${HELPERS_DIR%/*}" == */.loom && ! -e "$1" && ! -L "$1" ]]
+}
+if installed_hook_omitted "$dispatcher_src" && installed_hook_omitted "$generic_src"; then
+    skip "dispatcher resync tests require a per-repo dispatcher (omitted by this installed copy)"
+elif [[ ! -f "$dispatcher_src" || ! -r "$dispatcher_src" ]]; then
+    fail "canonical guard resync fixture missing or unreadable: $dispatcher_src"
+    exit 1
 else
-for fixture in "$dispatcher_src" "$generic_src"; do
-    if [[ ! -r "$fixture" ]]; then
-        fail "canonical guard resync fixture missing or unreadable: $fixture"
-        exit 1
-    fi
-done
 # shellcheck source=../lib/guard-probes.sh
 source "$HELPERS_DIR/lib/guard-probes.sh" || exit 1
 if ! _guard_dispatcher_matches_probes "$dispatcher_src"; then
@@ -2036,6 +2035,15 @@ if [[ -f "$REPO/.loom/hooks/guard-destructive-generic.sh" ]]; then
 else
     fail "(#5916) vendored guard-destructive-generic.sh was removed despite the canonical guard lacking search/jq-mask markers"
 fi
+
+fi # dispatcher fixture available
+
+if installed_hook_omitted "$generic_src"; then
+    skip "vendored engine resync tests require guard-destructive-generic.sh (omitted by this installed copy)"
+elif [[ ! -f "$generic_src" || ! -r "$generic_src" ]]; then
+    fail "canonical guard resync fixture missing or unreadable: $generic_src"
+    exit 1
+else
 
 # Run every subset of the shared probe list through real resync and dispatch.
 # The complete set removes the untracked fallback. All other subsets keep it.
