@@ -1711,6 +1711,8 @@ pub enum Checks {
 
 /// The writes of a landing.
 pub trait Landing {
+    /// Whether the merge write compares both revisions atomically.
+    fn supports_base_pin(&self) -> bool;
     /// Checks on exactly `head`.
     fn checks(&self, number: u32, head: &str) -> Checks;
     /// The PR's current label names.
@@ -1719,7 +1721,7 @@ pub trait Landing {
     fn relabel(&self, number: u32, add: &[&str], remove: &[&str]) -> Result<(), String>;
     /// Post a comment on the PR.
     fn comment(&self, number: u32, body: &str) -> Result<(), String>;
-    /// Merge through the repo's `merge-pr.sh` with the proven head and base.
+    /// Report success only for a merge that atomically compared both proven revisions.
     fn merge(&self, number: u32, head: &str, base: &str) -> Result<(), String>;
 }
 
@@ -1893,6 +1895,9 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
                 return Waived::Lane(format!("waiver proof failed: {why}"))
             }
         };
+    if !landing.supports_base_pin() {
+        return Waived::Lane(crate::merge_pr::merge_exec::BASE_PIN_UNSUPPORTED.to_string());
+    }
     if let Checks::NotGreen(why) = landing.checks(number, &head) {
         return Waived::Lane(format!("checks not green on {head}: {why}"));
     }

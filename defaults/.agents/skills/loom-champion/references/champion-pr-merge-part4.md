@@ -8,82 +8,37 @@
 
 > **Part 4 of 12** of [`champion-pr-merge.md`](./champion-pr-merge.md).
 
-  For either destination, the byte comparison uses the guide with the same filename at the tag.
-  If rendering a `{{PLACEHOLDER}}` changes its bytes, that guide holds. Both proofs honor exact
-  paths and directory pins ending in `/` in either consumer pin list at the PR base
-  (`.claude/skills/repo/resync-ignore` and `.repo/resync-ignore`). An optional pin list counts
-  as absent only when the base Git tree proves absence. A symlink or unreadable list holds.
-  For changes under the Codex repo skill, the base copy of `.agents/skills/repo/SKILL.md`
-  must carry the installer's ownership marker. The installer generates the
-  `repo-skills:codex-managed` entry points (`.agents/skills/repo/SKILL.md` and
-  `.agents/skills/repo-<verb>/SKILL.md`) and the Claude and Codex `repo/install-metadata.json` files.
-  These hold whenever a byte-copy proof is required. The strict proof separately admits the
-  Claude metadata on its version check for an in-place addition or modification.
-  `.claude/settings.json` has no upstream counterpart, so a bump that changes it holds;
-- every changed file is under `.loom/`, `.claude/` or `.agents/skills/`, or is one of the two
-  co-owned files a resync rewrites through a managed block, `.github/labels.yml` and `.gitignore`,
-  which the next bullet proves on their diff instead (#16325). A merge-gate path (the
-  daemon's `GATE` list: `champion*`, `judge*`, `merge-pr.sh`, `merge_pr*`, `verdict*`,
-  comment-trust files, `config.json`) is no longer refused outright: it is byte-checked like any
-  kept-set file, and when any gate path is among the changed files the tag must additionally be a
-  published, non-draft release upstream — fail closed if the release cannot be read (operator
-  ruling 2026-11-17, #13982). The gate never waives a change to itself (#12945): a gate file that
-  differs from the tag by even one byte, has no upstream counterpart, or is renamed or removed,
-  holds. A file under `.loom/scripts/tests/` (name and previous name both) is not a gate path,
-  since no merge path sources it: it is compared byte-for-byte like any kept-set file (#13486).
-  The Repo Skills variant keeps refusing gate paths outright (the ruling concerns Loom's own
-  gate). Both proofs — the daemon's strict landing and Champion's non-strict waiver — apply this
-  same gate rule; they differ only in scope (strict byte-checks every changed file, not just the
-  kept set);
-- `.github/labels.yml` and `.gitignore` (#16325) have no `defaults/` counterpart to byte-compare — a
-  consumer keeps its own labels and ignore rules in both — so each is proved instead to be exactly
-  the resync's own rewrite of the base, in both proofs: **`.github/labels.yml`** must carry one
-  well-formed `# BEGIN LOOM LABELS` / `# END LOOM LABELS` pair at the base, every byte outside it
-  unchanged at the head, and the head's block byte-identical to the block of
-  `defaults/.github/labels.yml` at the tag (`refresh_labels_block()`'s rule); **`.gitignore`** at the
-  head must be the base plus added lines only, each one a pattern of the running daemon's
-  `EPHEMERAL_PATTERNS` (`update-gitignore`'s rule), so a daemon older than the tag holds, unable to
-  vouch for a pattern it does not know. A change outside the labels block, a malformed or absent
-  marker pair at the base, a block that differs from the tag's, a dropped, moved or changed
-  `.gitignore` line, an added line that is not a Loom runtime pattern, a removal or rename of either
-  file, or an unreadable base, head or tag file holds, and the reason names the file. A first-time
-  block — the file added, or the block appended because the base had no markers — is not waived. The
-  Repo Skills variant is unchanged;
-- `.loom/install-metadata.json` at the PR head has `loom_version` equal to `<X.Y.Z>`, and
-  `refs/tags/v<X.Y.Z>` exists in `2AMLogic/loom`;
-- the files read is complete (count equals `changed_files`) and at least one changed file is a
-  kept-set path;
-- **every** kept-set file is `added` or `modified` (a removal, rename or copy holds), maps to a
-  `defaults/` counterpart — through the surface map in `resync-installed.sh` (`.loom/hooks`,
-  `.loom/scripts`, `.loom/docs`, `.loom/runtimes`, `.loom/bin`, `.claude/commands/loom`,
-  `.claude/agents`) plus the proof's own mappings for `.loom/roles` (→ `defaults/roles`) and
-  `.agents/skills` (→ `defaults/.agents/skills`, #13665); any other kept-set path, such as
-  `.claude/settings.json`, `.githooks/*` or `.loom/config.json`, has none and holds — and its
-  head blob SHA equals that counterpart's blob SHA at the tag;
-- the PR head and the live tip of its target branch still match the commits used for the proof.
-  The daemon's strict proof honors existing Loom pins from the base and the head.
-
-A differing byte, a local-only file, a missing or unparsable tag, or any failed read gives
-`NOT ELIGIBLE` and the kept-set hold applies exactly as before. A non-resync PR never matches.
-
 ```bash
-# resync_waiver_eval: sets RESYNC_WAIVER_RESULT (ELIGIBLE|NOT ELIGIBLE), RESYNC_WAIVER_TAG,
+# resync_waiver_eval: sets the merge verdict RESYNC_WAIVER_RESULT, RESYNC_WAIVER_TAG,
 # RESYNC_WAIVER_HEAD, RESYNC_WAIVER_BASE, RESYNC_WAIVER_RECORD and RESYNC_WAIVER_REASON.
 # Reads PR_NUMBER. The rules are NOT here: they live once, in loom-daemon
-# (`fleet_sync/workspace_resync/waiver.rs`), which also runs them when the daemon lands its own
-# resync PR (#13487). Exit 0 plus RESYNC_WAIVER=ELIGIBLE is the only eligible answer; a missing or
+# (`fleet_sync/workspace_resync/waiver.rs`), shared with the daemon's strict proof (#13487). Exit 0 plus RESYNC_WAIVER=ELIGIBLE proves content only; a missing or
 # older binary, any other exit, or any other output is NOT ELIGIBLE (fail closed).
 # #15867: on a refusal the proof prints WHY on stderr (`not a resync PR`, a file outside the
 # install set, an unreadable tag); the first line of it is kept in RESYNC_WAIVER_REASON for the
 # hold bullet. Before, stderr went to /dev/null and every held PR read "exit 1", so an operator
 # could not tell an ineligible title from an off-surface file.
+# Publish only the explicit result of this pass. The directory was created by
+# "0. PR facts". noclobber makes the decision write-once even on a retry.
+champion_record_merge_decision() {
+  local key common dir head record oid='^([0-9a-f]{40}|[0-9a-f]{64})$'
+  [[ "${CHAMPION_PASS:-}" =~ ^[[:alnum:]]{8}$ && "$PR_NUMBER" =~ ^[0-9]+$ ]] || return 1
+  common=$(git rev-parse --path-format=absolute --git-common-dir) || return 1
+  key=$(printf '%s\n' "$common" | sha256sum | cut -c1-12)
+  dir="${TMPDIR:-/tmp}/loom-champion-$key-pr-$PR_NUMBER.$CHAMPION_PASS"
+  head=$(cat "$dir/head") && [[ "$head" =~ $oid && "$head" == "${2:-}" ]] || return 1
+  case "$1" in
+    ordinary) [[ $# == 2 ]] || return 1; record="ordinary $head" ;;
+    waived) [[ $# == 3 && "$3" =~ $oid ]] || return 1; record="waived $head $3" ;;
+    *) return 1 ;;
+  esac
+  (set -C; printf '%s\n' "$record" > "$dir/decision")
+}
+
 resync_waiver_eval() {
-  local out rc=0 line errf why mode
+  local out rc=0 line errf why
   RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_TAG=""; RESYNC_WAIVER_RECORD=""; RESYNC_WAIVER_REASON=""
   RESYNC_WAIVER_HEAD=""; RESYNC_WAIVER_BASE=""
-  # Step 3 runs in a fresh shell: a granted waiver is persisted below, so clear any stale one first.
-  local wkey wdir; wkey=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null | sha256sum | cut -c1-12)
-  wdir="/tmp/loom-champion/$wkey"; rm -f "$wdir/waiver-pr-$PR_NUMBER"
   errf=$(mktemp)
   out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>"$errf") || rc=$?
   why=$(grep -m1 . "$errf" 2>/dev/null | head -c 300); rm -f "$errf"
@@ -102,23 +57,20 @@ resync_waiver_eval() {
   if ! [[ "$RESYNC_WAIVER_HEAD" =~ $oid && "$RESYNC_WAIVER_BASE" =~ $oid ]]; then
     RESYNC_WAIVER_REASON="ELIGIBLE answer without verified head and base SHAs"; return 0
   fi
-  if ! mode=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge merge-queue mode 2>/dev/null) ||
-     [ "${mode%% source=*}" != "merge-queue: mode=direct" ]; then
-    RESYNC_WAIVER_REASON="resync waiver requires verified direct merge mode"; return 0
+  if ! champion_record_merge_decision waived "$RESYNC_WAIVER_HEAD" "$RESYNC_WAIVER_BASE"; then
+    RESYNC_WAIVER_REASON="could not record the waiver for this evaluation"; return 0
   fi
-  RESYNC_WAIVER_RESULT="ELIGIBLE"
-  # Persist the decision and both proven revisions (head, base) for Step 3 in a later shell.
-  mkdir -p -m 700 /tmp/loom-champion "$wdir" &&
-    printf '%s %s\n' "$RESYNC_WAIVER_HEAD" "$RESYNC_WAIVER_BASE" > "$wdir/waiver-pr-$PR_NUMBER" || {
-      RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_REASON="could not persist the waiver decision for Step 3"; return 0; }
+  # The read-only proof succeeded, but the merge verdict stays NOT ELIGIBLE.
+  RESYNC_WAIVER_REASON="content verified; the forge cannot enforce the proven base at merge time"
 }
 ```
 
-Run it once per pass, when `merge-risk` reads a kept-set path as red (`PR_NUMBER`,
-`KEPT_SET_PATTERNS` and `standing_auth_fetch_diff` come from "Standing operator authorization"
-above). On `ELIGIBLE`, the kept-set entries for these files are not red: judge the remaining axes
-as usual, and name the tag in the pre-merge comment (Step 2 renders `$RESYNC_BULLET` from
-`RESYNC_WAIVER_TAG` and `RESYNC_WAIVER_RECORD`). On `NOT ELIGIBLE`, hold under the kept set and cite
+Run `resync_waiver_eval` only when the merge would depend on the resync waiver.
+If the protected-merge safeguards independently admitted this head, skip the waiver
+and record the ordinary decision in Step 1. If evidence arrives after this pass
+recorded a waiver, evaluate the new evidence in a fresh pass. An `ELIGIBLE` answer from the read-only CLI records the waived decision and both revisions.
+The merge verdict remains `NOT ELIGIBLE` because the write cannot enforce the base.
+Report the tag when available, hold under the kept set and cite
 `$RESYNC_WAIVER_REASON` verbatim in the hold bullet — it carries the proof's own reason (for
 example `not a resync PR` for a versionless `chore: resync installed Loom surfaces` PR, or the
 file the proof found outside the install set), which is what tells an operator whether the fix is
@@ -285,10 +237,11 @@ echo "WF_BLAST=$WF_BLAST${WF_BLAST_REASON:+ ($WF_BLAST_REASON)}"
 
 **Claim/label machinery is not red by itself (#11416).** Loom's own claim, lease, label-transition, dispatch and hand-back code is judged like any other code. Writing labels or claims *when it runs* is not a one-way action: `git revert` restores the old writer, and the state it wrote is re-derivable (janitors, lease reapers, `loom-recover-orphans` and the next tick repair a stranded claim or misrouted label). "Reverting cannot undo forge labels already changed" or "a defect could strand work fleet-wide" is **not** a red reason. Judge-approved + CI green + revert restores the behavior -> green on blast radius and revertability. "Mediates merging" in the table means the merge-gate entry of the kept set, nothing wider. **Kept set** — only these stay red (name the entry in the hold bullet). Red no longer means "held for an operator" (#16712): "Self-release" step 1 sends a kept-set PR to the protected-merge safeguards ([`champion-protected-merge.md`](./champion-protected-merge.md)), which admit it on mechanical evidence, and only a grant widening waits for a human:
 - **Irreversible migration, no rollback step**: a bulk relabel, or a rename/delete in `.github/labels.yml`, of live labels without a restore step; a lease/checkpoint/registry format the previous release cannot read.
-- **The merge gate itself** — code whose output decides *whether a PR merges*: the `judge-approval`, `merge-risk`, `critical-files`, `mergeable`, `recency` and `ci-green` criteria and the sticky-hold logic (this file, `champion-critical-file-hold.md`, `champion-protected-merge.md`); `merge-pr.sh`'s verdict/label/ordering guards; any code that writes or invalidates a verdict label or marker (`post-verdict.sh`, `verdict-staleness-guard.sh`, the daemon's `reconcile_pr_verdicts`, `check-review-feedback.sh`) or decides whose markers and comments are trusted (`comment_trust.rs`, `forge trusted-comments`). The gate cannot vouch for a change to itself on one review, so a change to it needs the protected-merge safeguards' second, different-runtime Judge (#16712); in addition a Loom resync PR whose every kept-set file byte-matches the upstream tag passes this entry ("Resync waiver", #13096). Writing a verdict label (the Judge's `loom:pr` approval) is part of the gate, not a role hand-back; only routing that cannot make a PR mergeable (Builder/Doctor hand-backs, claims) is outside it.
+- **The merge gate itself** — code whose output decides *whether a PR merges*: the `judge-approval`, `merge-risk`, `critical-files`, `mergeable`, `recency` and `ci-green` criteria and the sticky-hold logic (this file, `champion-critical-file-hold.md`, `champion-protected-merge.md`); `merge-pr.sh`'s verdict/label/ordering guards; any code that writes or invalidates a verdict label or marker (`post-verdict.sh`, `verdict-staleness-guard.sh`, the daemon's `reconcile_pr_verdicts`, `check-review-feedback.sh`) or decides whose markers and comments are trusted (`comment_trust.rs`, `forge trusted-comments`). The gate cannot vouch for a change to itself on one review, so a change to it needs the protected-merge safeguards' second, different-runtime Judge (#16712); a resync content proof alone cannot authorize the current forge merge write (#13096). Writing a verdict label (the Judge's `loom:pr` approval) is part of the gate, not a role hand-back; only routing that cannot make a PR mergeable (Builder/Doctor hand-backs, claims) is outside it.
 - **The other red entries in the table above**, unchanged. A CI-workflow change with `WF_BLAST=green` (#12677) is not red for being a workflow; the rest of its diff is judged as usual. Critical files fail `critical-files` regardless, except where a `coversCriticalFiles` or `criticalFilesOnly` class applies (see `critical-files` below). A `criticalFilesOnly` class (#12648) does not change this judgment: the PR is judged on these axes as usual.
 
-**A resync PR can pass the kept-set hold, by byte equality only (#13096).** When `resync_waiver_eval` ("Resync waiver for the kept-set hold") returns `ELIGIBLE`, the merge-gate and installer entries are not red for the files it recorded; the other axes are judged as usual. Any difference, missing tag or failed read holds as before.
+**Resync proof (#13096).** Keep the protected hold on a waiver-dependent decision.
+The read-only proof records which files matched the tag at the proven revisions.
 
 **No standing authorization satisfies the kept set (#12528), except additive SQL migrations (#13102).** An opt-in `additiveMigrations` class lifts the `*migrations/*` kept-set entry for a PR that `loom-daemon forge additive-migrations` clears (only newly added `.sql` files of additive statements); that is the only kept-set carve-out, and it does not touch the "Irreversible migration, no rollback step" entry above, which concerns bulk relabels and persisted-format changes, not additive SQL. The irreversible-migration and merge-gate entries and the remaining red entries (credential/token selection, guard hooks, installers/updaters that rewrite installed files on roll) can never be waived for the `critical-files` criterion by a class, with or without `coversCriticalFiles` or `criticalFilesOnly` (the additive-migrations carve-out above aside): the `KEPT_SET_PATTERNS` floor in "Standing operator authorization" disqualifies the PR from every covering class.
 
@@ -460,3 +413,20 @@ fi
 **Optional shadow pre-score (#8545).** Only with `TYPESAFE_API_KEY` set, and only *after* your verdict above is final, log a score per [`champion-merge-risk-shadow.md`](./champion-merge-risk-shadow.md) — telemetry about this rubric, never an input to it. Unset: skip; nothing changes.
 
 #### Sticky holds — a hold does NOT clear on a re-read alone (#4742)
+
+Axis scoring is a judgment call, so it is **not deterministic across ticks**: the
+same diff read by a later Champion pass can score green where an earlier pass
+scored red. Before this rule existed, that alone was enough to merge — the hold
+carried no state, so the later pass never knew a hold existed, and the
+idempotency guard (which correctly suppresses *repeat hold* comments) meant the
+reversal produced no comment either. On PR #4700 (2026-07-31) a documented hold
+on two red axes was followed ~7h later by a merge with **no** `loom:auto-merge-ok`
+label and **no** comment of any kind: the last comment on the PR is still the
+hold notice. A hold that can silently evaporate is not a hold.
+
+**The rule**: once `<!-- champion:merge-risk-hold -->` is on a PR, that hold
+**binds every later tick** until a *durable, externally-observable* release
+signal exists. Your own re-read of the same diff is never such a signal.
+
+**Run this precheck before judging the axes** (it also computes the reversal
+block Step 2 is required to post):

@@ -245,10 +245,6 @@ impl Host for RecordingHost<'_> {
             .unwrap_or_else(|| "{}".to_string())
     }
 
-    fn get_api_json_nocache(&self, path: &str) -> Result<serde_json::Value, String> {
-        panic!("unpinned differential must not read {path}");
-    }
-
     fn update_branch(
         &self,
         _repo: &str,
@@ -621,10 +617,9 @@ source "$repo_root/funcs.sh"
 REPO_NWO=owner/repo
 PR_NUMBER=42
 MERGE_PRECONDITION_SHA=aaaa1111bbbb2222cccc3333dddd4444eeee5555
-EXPECTED_BASE_SHA="${TEST_EXPECTED_BASE_SHA:-}"
 REPO_MERGE_METHOD=squash
 FORGE_TYPE=github
-GH="${TEST_GH:-gh}"
+GH=gh
 export REPO_ROOT="$repo_root"
 _LOOM_FORGE_HELPERS_LIB_DIR="$(dirname "$helpers")"
 SCRIPT_DIR="$repo_root"
@@ -668,7 +663,6 @@ forge_merge_pr() {
       return 1
       ;;
     bad_state) echo "Base branch was modified"; return 1 ;;
-    base_refusal) echo "Base branch was modified. Review and try the merge again."; return 1 ;;
     req_check)
       echo "Required status check \"ci/unit\" is pending"
       return 1
@@ -695,7 +689,6 @@ forge_merge_pr() {
 forge_get_pr_nocache() {
   case "${TEST_MODE:-ok}" in
     ok) echo '{"merged":true,"merged_at":"2026-12-02T12:34:56Z"}' ;;
-    base_refusal) echo '{"merged":false,"base":{"ref":"main","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' ;;
     bad_state) echo "upstream temporarily unavailable" ;;
     head_moved) echo '{"merged":false,"head":{"sha":"9999888877776666555544443333222211110000"}}' ;;
     strict_behind|strict_update_race|strict_old_helper)
@@ -807,60 +800,76 @@ fn live_wrapper_drives_real_binary_for_every_outcome() {
 }
 
 #[test]
-fn live_wrapper_keeps_the_base_pin_through_a_forge_refusal() {
-    let base = "bbbb1111cccc2222dddd3333eeee4444ffff5555";
-    let moved = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    for (live_base, warning, writes) in [
-        (base, "forge reported that the base changed", "merge\n"),
-        (moved, "base changed from", ""),
-        ("", "could not verify the base", ""),
-    ] {
-        let tmp = tempfile::tempdir().unwrap();
-        let helpers = write_stub_forge_helpers(tmp.path());
-        let gh = tmp.path().join("gh");
-        fs::write(
-            &gh,
-            r#"#!/bin/bash
-[[ $# == 2 && $1 == api && $2 =~ ^repos/owner/repo/git/ref/heads/main[?]loom_nocache=[0-9]+$ ]] || exit 1
-echo base >> "$REPO_ROOT/reads"
-[[ -n "$TEST_LIVE_BASE" ]] || exit 1
-printf '{"ref":"refs/heads/main","object":{"type":"commit","sha":"%s"}}\n' "$TEST_LIVE_BASE"
+fn base_advance_after_the_proof_leaves_the_target_branch_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let helpers = tmp.path().join("forge-helpers.sh");
+    fs::write(
+        &helpers,
+        r#"
+forge_detect() { FORGE_TYPE=github; }
+forge_merge_pr() { git -c user.name=test -c user.email=test@example.invalid merge --no-ff --no-edit "$3"; }
+forge_get_pr_nocache() {
+  if git merge-base --is-ancestor feature main; then
+    printf '{"merged":true,"merge_commit_sha":"%s"}\n' "$(git rev-parse main)"
+  else
+    printf '{"merged":false,"base":{"ref":"main"},"head":{"sha":"%s"}}\n' "$(git rev-parse feature)"
+  fi
+}
 "#,
-        )
+    )
+    .unwrap();
+    // Model a forge which accepts a valid head even if the base advanced.
+    // The unpinned control demonstrates that its write really moves main.
+    let script = r#"
+set -eu
+git init -q -b main
+git -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m base
+base=$(git rev-parse main)
+# This successful ref read is in flight when a concurrent writer advances main.
+printf '{"ref":"refs/heads/main","object":{"type":"commit","sha":"%s"}}\n' "$base" >base-read.json
+git checkout -qb feature
+git -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m feature
+head=$(git rev-parse feature)
+git checkout -q main
+git -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m 'new consumer pin'
+advanced=$(git rev-parse main)
+cat >gh-read <<'GH'
+#!/bin/sh
+case "$2" in
+  repos/owner/repo/git/ref/heads/main*) cat base-read.json ;;
+  repos/owner/repo/commits/*) printf '{"parents":[{"sha":"%s"}]}\n' "$(git rev-parse main^1)" ;;
+  *) exit 1 ;;
+esac
+GH
+chmod +x gh-read
+args=(merge-pr merge-exec --repo owner/repo --pr 42 --merge-method merge --precondition-sha "$head"
+      --forge-helpers "$2" --repo-root "$PWD" --gh-cmd "$PWD/gh-read")
+rc=0
+"$1" "${args[@]}" --expected-base "$base" >out || rc=$?
+if [[ "$(git rev-parse main)" != "$advanced" ]]; then
+    echo "The base-pinned call changed main after the concurrent commit" >&2
+    cat out >&2
+    exit 1
+fi
+test "$rc" = 5
+grep -q '^LOOM-MERGE-EXEC HOLD$' out
+grep -q 'cannot enforce the proven base' out
+"$1" "${args[@]}" >out
+grep -q '^LOOM-MERGE-EXEC DONE$' out
+test "$(git rev-parse main^1)" = "$advanced"
+test "$(git rev-parse main^2)" = "$head"
+"#;
+    let out = Command::new("bash")
+        .current_dir(tmp.path())
+        .env_clear()
+        .env("HOME", tmp.path())
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("LOOM_MERGE_MODE", "direct")
+        .args(["-c", script, "harness", env!("CARGO_BIN_EXE_loom-daemon")])
+        .arg(helpers)
+        .output()
         .unwrap();
-        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
-        let read_log = tmp.path().join("reads");
-        let write_log = tmp.path().join("writes");
-        fs::write(&read_log, "").unwrap();
-        fs::write(&write_log, "").unwrap();
-        let out = Command::new("bash")
-            .current_dir(tmp.path())
-            .env_clear()
-            .env("HOME", tmp.path())
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("LC_ALL", "C")
-            .env("LOOM_MERGE_MODE", "direct")
-            .env("TEST_GH", &gh)
-            .env("TEST_EXPECTED_BASE_SHA", base)
-            .env("TEST_LIVE_BASE", live_base)
-            .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
-            .arg(merge_pr_path())
-            .arg(&helpers)
-            .arg(tmp.path())
-            .args(["base_refusal", env!("CARGO_BIN_EXE_loom-daemon"), "-"])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(5), "stdout={stdout}\nstderr={stderr}");
-        assert_eq!(
-            fs::read_to_string(read_log).unwrap(),
-            "base\n",
-            "expected one uncached base read: {stdout}"
-        );
-        assert!(stdout.contains(warning), "{stdout}");
-        assert_eq!(fs::read_to_string(write_log).unwrap(), writes, "{stdout}");
-    }
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// #17231 through the real wrapper: a strict base's refusal on a BEHIND head

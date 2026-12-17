@@ -66,7 +66,8 @@ done
 
 WORK="$(mktemp -d)" && trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/.loom/scripts" "$WORK/gitdir"
-export STUB_LOG="$WORK/log"
+export STUB_LOG="$WORK/log" TMPDIR="$WORK"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/champion-merge-pass.sh"
 
 # ---- stubs ------------------------------------------------------------------
 # FIX_HC        the `champion-hold classify` line; FIX_HC_RC its exit code
@@ -100,7 +101,7 @@ esac
 S
 cat >"$WORK/bin/git" <<S
 #!/usr/bin/env bash
-[ "\$*" = "rev-parse --git-common-dir" ] && echo "$WORK/gitdir"
+case "\$*" in *--git-common-dir) echo "$WORK/gitdir" ;; esac
 exit 0
 S
 cat >"$WORK/bin/gh_read" <<'S'
@@ -132,8 +133,10 @@ $JANITOR
 echo JANITOR-FELL-THROUGH; done" 2>&1)
 }
 run_step3() { # <classify line> [rc]
+    local pass
+    pass=$(cd "$WORK" && PATH="$WORK/bin:$PATH" champion_test_ordinary_pass 42 1111111111111111111111111111111111111111)
     out=$(cd "$WORK" && FIX_HC="$1" FIX_HC_RC="${2:-0}" PATH="$WORK/bin:$PATH" \
-        env -u EXPECTED_HEAD bash -c "$STEP3" step3 42 2>&1)
+        env -u EXPECTED_HEAD bash -c "$STEP3" step3 42 "$pass" 2>&1)
 }
 run_notice() { # <head> [merge-failed-marker rc]
     out=$(cd "$WORK" && FIX_HEAD="$1" FIX_MF_RC="${2:-0}" PATH="$WORK/bin:$PATH" \

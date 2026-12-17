@@ -146,8 +146,8 @@
 #                          self-sync retry is declined (its check reads only the
 #                          merge commit's parents, never its tree), so a fresh
 #                          evaluation of the new head always comes first.
-#   --expected-base <sha>  With --expected-head, use GitHub direct mode with squash
-#                          or merge. Check the base before each attempt and verify it after landing.
+#   --expected-base <sha>  Require the forge to compare the proven base at the merge write.
+#                          Current forges hold (exit 5) before making any changes.
 #
 # By default, the local worktree AND the local branch it held are cleaned up
 # after a successful merge (#4100). Pass --no-cleanup-worktree to skip both
@@ -229,7 +229,7 @@
 #       pending or red (#12063 slice 2). On a strict base, merge-exec may
 #       update a BEHIND head once before this hold so CI runs on the new head
 #       (#17231). The shell fallback leaves the branch update to its owner.
-#       A base-pinned merge also exits 5 when the base cannot be verified.
+#       A base-pinned merge also exits 5 when the write cannot enforce the pin.
 #   7 = held by a sequencing order (#11330): the PR carries loom:pr +
 #       loom:sequenced and no other blocker. Prints `LOOM-SEQUENCED-HOLD
 #       pr=<N> after=<M>`; the predecessor landing clears it (#9378). Re-queue
@@ -558,10 +558,26 @@ check_branch_name "$PR_BRANCH" "head branch of PR #$PR_NUMBER" || error "Merge b
 
 # Terminal-state gate: `loom-daemon merge-pr pr-state` (#8191 slice) — merged wins over
 # closed. No verdict (missing/older daemon) falls back to the retired PR_MERGED/PR_STATE predicate, like revalidate-head.
-case "$("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr pr-state --state "$PR_STATE" --merged "$PR_MERGED" 2>/dev/null)" in
-  "LOOM-PR-STATE MERGED") warning "PR #$PR_NUMBER is already merged"; exit 0 ;;
-  "LOOM-PR-STATE CLOSED") error "PR #$PR_NUMBER is closed (not merged)" ;; "LOOM-PR-STATE OPEN") ;;
-  *) [[ "$PR_MERGED" != "true" ]] || { warning "PR #$PR_NUMBER is already merged"; exit 0; }; [[ "$PR_STATE" != "closed" ]] || error "PR #$PR_NUMBER is closed (not merged)" ;; esac
+_pr_state=$("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr pr-state --state "$PR_STATE" --merged "$PR_MERGED" 2>/dev/null) || _pr_state=""
+case "$_pr_state" in
+  "LOOM-PR-STATE MERGED"|"LOOM-PR-STATE CLOSED"|"LOOM-PR-STATE OPEN") ;;
+  *) if [[ "$PR_MERGED" == true ]]; then _pr_state="LOOM-PR-STATE MERGED"
+     elif [[ "$PR_STATE" == closed ]]; then _pr_state="LOOM-PR-STATE CLOSED"; fi ;;
+esac
+if [[ "$_pr_state" == "LOOM-PR-STATE MERGED" ]]; then
+  if [[ -n "$EXPECTED_BASE_SHA" ]]; then
+    warning "PR #$PR_NUMBER is already merged; its landing on the proven base is unverified" >&2
+    exit 5
+  fi
+  warning "PR #$PR_NUMBER is already merged"; exit 0
+fi
+[[ "$_pr_state" != "LOOM-PR-STATE CLOSED" ]] || error "PR #$PR_NUMBER is closed (not merged)"
+# A read before the write and a first-parent check after it cannot prevent
+# a merge on a newly pinned base. Hold before any label, ref or queue write.
+if [[ -n "$EXPECTED_BASE_SHA" ]]; then
+  warning "Merge held for PR #$PR_NUMBER: the forge cannot enforce the proven base at merge time; protected review is required" >&2
+  exit 5
+fi
 # #11859: pin the caller's evaluated head BEFORE any gate below can write (a
 # parent-ref pin, a label) on behalf of a tree it never saw.
 _check_expected_head "$PR_HEAD_SHA"
@@ -1509,15 +1525,8 @@ _execute_merge_and_verify() {
   local out="" rc=0 nl=$'\n' seen=false sentinel="" payload="" payload_started=false line level text
   local pre_lines=() help valid=true
   if ! help="$("$bin" merge-pr --help 2>/dev/null)" || ! grep -Eq '^[[:blank:]]+merge-exec([[:blank:]]|$)' <<<"$help"; then
-    [[ -z "$EXPECTED_BASE_SHA" ]] || error "A base-pinned merge requires 'merge-pr merge-exec --expected-base'. $(_mp_daemon_roll_hint merge-pr "$bin")"
     warning "PR #$PR_NUMBER: 'merge-pr merge-exec' unavailable on '$bin'; falling back to the shell merge loop. $(_mp_daemon_roll_hint merge-pr "$(command -v "$bin" 2>/dev/null || true)")"
     return 0
-  fi
-  if [[ -n "$EXPECTED_BASE_SHA" ]]; then
-    if ! help="$("$bin" merge-pr merge-exec --help 2>/dev/null)" || ! grep -Eq '^[[:blank:]]+--expected-base([[:blank:]]|$)' <<<"$help"; then
-      error "A base-pinned merge requires 'merge-pr merge-exec --expected-base'. $(_mp_daemon_roll_hint merge-pr "$bin")"
-    fi
-    base+=(--expected-base "$EXPECTED_BASE_SHA")
   fi
   out="$("$bin" "${base[@]}" 2>/dev/null)" || rc=$?
   while IFS= read -r line || [[ -n "$line" ]]; do

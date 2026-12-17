@@ -1857,7 +1857,7 @@ else
 fi
 rm -f "$_dlw_inst_root/.loom/logs/guard-decisions.log"
 make_input "gh pr merge 123" "$_dlw_nonrepo" | \
-    env LOOM_GUARD_DECISION_LOG=1 CLAUDE_PROJECT_DIR="$_dlw_inst_root" \
+    env -u LOOM_PROJECT_ROOT LOOM_GUARD_DECISION_LOG=1 CLAUDE_PROJECT_DIR="$_dlw_inst_root" \
         "$_dlw_inst_root/.loom/hooks/guard-loom-workflow.sh" >/dev/null 2>&1 || true
 if [[ "$(_dlw_last_decision "$_dlw_inst_root/.loom/logs/guard-decisions.log")" == "deny" ]]; then
     dlw_assert "#16394: installed layout logs to the consumer's .loom/logs/ via CLAUDE_PROJECT_DIR too" 0
@@ -1975,15 +1975,16 @@ unset _wf_fn _wf_body _wf_walk_pat
 # Every assert_allow row above is the negative test: with a working awk this
 # never fires.
 _wf_stub_dir=$(mktemp -d)
-printf '%s\n' '#!/bin/sh' 'exit 2' > "$_wf_stub_dir/awk"
+printf '%s\n' '#!/bin/sh' 'echo "test awk failed" >&2' 'exit 2' > "$_wf_stub_dir/awk"
 chmod +x "$_wf_stub_dir/awk"
 TOTAL=$((TOTAL + 1))
-_wf_masker_out=$(PATH="$_wf_stub_dir:$PATH" make_input 'gh pr merge 123' | PATH="$_wf_stub_dir:$PATH" "$GUARD" 2>&1) || true
+_wf_masker_out=$(PATH="$_wf_stub_dir:$PATH" make_input 'gh pr merge 123' | PATH="$_wf_stub_dir:$PATH" "$GUARD" 2>"$_wf_stub_dir/stderr") || true
 if echo "$_wf_masker_out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && echo "$_wf_masker_out" | grep -q 'masker-failed'; then
     PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: a masker awk that answers nothing denies instead of allowing (#16267)"
 else
     FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: a masker awk that answers nothing denies instead of allowing (#16267)"
     echo -e "       Got: $_wf_masker_out"
+    cat "$_wf_stub_dir/stderr"
 fi
 rm -rf "$_wf_stub_dir"
 unset _wf_masker_out

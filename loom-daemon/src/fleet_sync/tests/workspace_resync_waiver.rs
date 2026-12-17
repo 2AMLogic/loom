@@ -2164,6 +2164,7 @@ fn a_head_that_moves_while_reading_holds() {
 }
 
 struct Fx {
+    supports_base_pin: bool,
     checks: Checks,
     merge: Result<(), String>,
     comments: RefCell<Vec<String>>,
@@ -2175,6 +2176,7 @@ struct Fx {
 impl Fx {
     fn new(checks: Checks, merge: Result<(), String>) -> Self {
         Self {
+            supports_base_pin: true,
             checks,
             merge,
             comments: RefCell::default(),
@@ -2186,6 +2188,10 @@ impl Fx {
 }
 
 impl Landing for Fx {
+    fn supports_base_pin(&self) -> bool {
+        self.supports_base_pin
+    }
+
     fn checks(&self, _: u32, head: &str) -> Checks {
         assert_eq!(head, HEAD, "checks are read on the proven head");
         self.checks.clone()
@@ -2209,6 +2215,22 @@ impl Landing for Fx {
         self.merged.set(Some(head.to_string()));
         self.merge.clone()
     }
+}
+
+#[test]
+fn github_hands_an_eligible_proof_to_review_without_a_landing_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let gh = crate::fleet_sync::workspace_resync::waiver_gh::Gh::new(root.path(), "owner/repo");
+    let fx = Fx {
+        supports_base_pin: gh.supports_base_pin(),
+        ..Fx::new(Checks::Green, Ok(()))
+    };
+    let outcome = land(&Fake::ok(), &fx, 1);
+    assert!(fx.labels.borrow().is_empty());
+    assert!(fx.merged.take().is_none());
+    assert!(fx.comments.borrow().is_empty());
+    assert_eq!(outcome.word(), "handed-to-lane");
+    assert!(outcome.reason().contains("cannot enforce the proven base"));
 }
 
 #[test]

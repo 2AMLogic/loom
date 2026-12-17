@@ -65,15 +65,6 @@ impl Host for FakeHost {
         }
     }
 
-    fn get_api_json_nocache(&self, path: &str) -> Result<Value, String> {
-        assert!(
-            path == "repos/owner/repo/git/ref/heads/main"
-                || path.starts_with("repos/owner/repo/commits/"),
-            "unexpected path {path}"
-        );
-        serde_json::from_str(&self.get_pr_nocache("", "")).map_err(|err| err.to_string())
-    }
-
     fn update_branch(
         &self,
         repo: &str,
@@ -277,119 +268,20 @@ fn base_modified_backs_off_5_then_10_then_fails_on_third_attempt() {
     );
 }
 
-const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const PR_WITH_STALE_BASE: &str = r#"{"merged":false,"base":{"ref":"main","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"head":{"sha":"abc123"}}"#;
-const PROVEN_BASE: &str = r#"{"ref":"refs/heads/main","object":{"type":"commit","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#;
-const MOVED_BASE: &str = r#"{"ref":"refs/heads/main","object":{"type":"commit","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#;
-
-fn base_pinned_inputs() -> Inputs {
-    Inputs {
-        expected_base: Some(BASE.into()),
-        ..default_inputs()
-    }
-}
-
 #[test]
-fn rebase_with_a_base_pin_holds_before_the_merge() {
-    let host =
-        FakeHost::new(vec![ok_call()], vec![PR_WITH_STALE_BASE, PROVEN_BASE, MERGED_WITH_COMMIT]);
-    let inputs = Inputs {
-        merge_method: "rebase".into(),
-        ..base_pinned_inputs()
-    };
-    let res = execute(&inputs, &host);
-    assert_eq!(res.exit_code(), 5);
-    assert!(host.merge_calls.borrow().is_empty());
-    assert!(String::from_utf8(res.render_wire())
-        .unwrap()
-        .contains("requires squash or merge"));
-}
-
-#[test]
-fn base_pinned_merge_holds_before_any_write_if_base_is_changed_or_unreadable() {
-    for snapshot in [MOVED_BASE, "{}", "malformed"] {
-        let host = FakeHost::new(vec![], vec![PR_WITH_STALE_BASE, snapshot]);
-        let res = execute(&base_pinned_inputs(), &host);
+fn base_pinned_merges_hold_without_calling_the_head_only_endpoint() {
+    for method in ["squash", "merge", "rebase"] {
+        let inputs = Inputs {
+            expected_base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            merge_method: method.into(),
+            ..default_inputs()
+        };
+        let host = FakeHost::new(vec![ok_call()], vec![]);
+        let res = execute(&inputs, &host);
         assert_eq!(res.exit_code(), 5);
-        assert!(host.merge_calls.borrow().is_empty());
         assert!(matches!(res.outcome, Outcome::HeldBase { .. }));
-    }
-}
-
-#[test]
-fn base_pinned_merge_never_retries_an_explicit_base_refusal() {
-    let host = FakeHost::new(
-        vec![err_call(
-            b"Base branch was modified. Review and try the merge again.",
-        )],
-        vec![PR_WITH_STALE_BASE, PROVEN_BASE, PR_WITH_STALE_BASE],
-    );
-    let res = execute(&base_pinned_inputs(), &host);
-    assert_eq!(res.exit_code(), 5);
-    assert_eq!(host.merge_calls.borrow().len(), 1);
-    assert!(host.sleeps.borrow().is_empty());
-    assert!(matches!(res.outcome, Outcome::HeldBase { .. }));
-}
-
-#[test]
-fn base_pinned_merge_checks_base_again_after_waiting_on_a_concurrent_merge() {
-    let host = FakeHost::new(
-        vec![err_call(b"Merge already in progress (HTTP 405)")],
-        vec![
-            PR_WITH_STALE_BASE,
-            PROVEN_BASE,
-            PR_WITH_STALE_BASE,
-            PR_WITH_STALE_BASE,
-            PR_WITH_STALE_BASE,
-            MOVED_BASE,
-        ],
-    );
-    let res = execute(&base_pinned_inputs(), &host);
-    assert_eq!(res.exit_code(), 5);
-    assert_eq!(host.merge_calls.borrow().len(), 1);
-    assert_eq!(*host.sleeps.borrow(), vec![5]);
-    assert!(matches!(res.outcome, Outcome::HeldBase { .. }));
-}
-
-#[test]
-fn base_pinned_merge_with_the_proven_base_keeps_the_forge_head_precondition() {
-    let host = FakeHost::new(
-        vec![ok_call()],
-        vec![
-            PR_WITH_STALE_BASE,
-            PROVEN_BASE,
-            MERGED_WITH_COMMIT,
-            PARENT_PROVEN,
-        ],
-    );
-    let res = execute(&base_pinned_inputs(), &host);
-    assert_eq!(res.exit_code(), 0);
-    let calls = host.merge_calls.borrow();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].2, "abc123");
-}
-
-const MERGED_WITH_COMMIT: &str =
-    r#"{"merged":true,"merge_commit_sha":"cccccccccccccccccccccccccccccccccccccccc"}"#;
-const PARENT_PROVEN: &str = r#"{"parents":[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#;
-const PARENT_MOVED: &str = r#"{"parents":[{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}"#;
-
-#[test]
-fn base_pinned_merge_reports_whether_the_landed_base_changed_or_was_unreadable() {
-    for (merged_pr, commit, reason) in [
-        (MERGED_WITH_COMMIT, PARENT_MOVED, "instead of the proven"),
-        (MERGED_WITH_COMMIT, "{}", "first parent could not be verified"),
-        (r#"{"merged":true}"#, "{}", "first parent could not be verified"),
-    ] {
-        let host = FakeHost::new(
-            vec![ok_call()],
-            vec![PR_WITH_STALE_BASE, PROVEN_BASE, merged_pr, commit],
-        );
-        let res = execute(&base_pinned_inputs(), &host);
-        assert_eq!(res.exit_code(), 1);
-        assert!(String::from_utf8(res.render_wire())
-            .unwrap()
-            .contains(reason));
+        assert!(host.merge_calls.borrow().is_empty());
+        assert!(host.update_calls.borrow().is_empty());
     }
 }
 

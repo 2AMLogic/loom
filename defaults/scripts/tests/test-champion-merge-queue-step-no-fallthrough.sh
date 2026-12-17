@@ -36,16 +36,15 @@ ncomments() { grep -c 'champion:merge-queue-stall' "$TMP/comments" 2>/dev/null |
 
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/bin" "$TMP/.loom/scripts"
+export TMPDIR="$TMP"
+source "$SCRIPT_DIR/lib/champion-merge-pass.sh"
+git init -q -b main "$TMP"
 
 # Step 3 block = the bash fence containing the `merge-queue step` call.
 awk '/^```bash$/{buf="";inb=1;next} /^```$/{if(inb&&buf~/merge-queue step/){printf "%s",buf;exit} inb=0} inb{buf=buf $0 "\n"}' "$DOC" > "$TMP/step3.sh"
 [[ -s "$TMP/step3.sh" ]] || { echo "FAIL: could not extract Step 3 block"; exit 1; }
 bash -n "$TMP/step3.sh" || { echo "FAIL: Step 3 block is not valid bash"; exit 1; }
 
-cat > "$TMP/bin/git" <<'S'
-#!/usr/bin/env bash
-exit 0
-S
 # gh: head read prints $FAKE_HEAD; `pr comment` appends to $TMP/comments;
 # `pr view --json comments` returns what was posted (for the dedup check).
 cat > "$TMP/bin/gh" <<S
@@ -85,7 +84,9 @@ esac
 echo "unexpected loom-daemon \$*" >&2; exit 99
 S
   chmod +x "$TMP/bin/loom-daemon"
-  out=$( cd "$TMP" && PATH="$TMP/bin:$PATH" bash "$TMP/step3.sh" 42 2>&1 )
+  local pass
+  pass=$(cd "$TMP" && champion_test_ordinary_pass 42 "${FAKE_HEAD:-deadbeefdeadbeefdeadbeefdeadbeefdeadbeef}")
+  out=$( cd "$TMP" && PATH="$TMP/bin:$PATH" bash "$TMP/step3.sh" 42 "$pass" 2>&1 )
 }
 reset_comments() { rm -f "$TMP/comments"; }
 
@@ -106,32 +107,6 @@ check "HANDED-OFF -> no direct merge, silent" \
 run_case $'LOOM-MERGE-QUEUE-MERGED pr=42 recorded=true after_revocation=false\n' '' 0
 check "MERGED (by the queue) -> merge-pr.sh not run, silent" \
   eval 'hasnt DIRECT_MERGE_CALLED && hasnt STALL && [[ $(ncomments) -eq 0 ]]'
-
-echo "--- resync waiver applies to its proven head and base ---"
-export RESYNC_WAIVER_RESULT=ELIGIBLE RESYNC_WAIVER_HEAD=deadbeef RESYNC_WAIVER_BASE=base
-DIRECT_MODE='merge-queue: mode=direct source=default execution=enabled'
-QUEUE_MODE='merge-queue: mode=queue source=config execution=enabled'
-run_case 'LOOM-MERGE-QUEUE-DIRECT' '' 0 "$DIRECT_MODE"
-check "a waiver uses read-only mode resolution" test ! -s "$TMP/queue-call"
-check "direct merge receives the proven revisions" has "DIRECT_MERGE_CALLED 42 --auto --expected-head deadbeef --expected-base base"
-
-EXPECTED_HEAD=new-head run_case 'LOOM-MERGE-QUEUE-DIRECT' '' 0 "$DIRECT_MODE"
-check "a waiver conflicting with the approved head requires re-evaluation" \
-  eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-MERGE-OUTCOME pr=42 rc=9"'
-
-run_case 'LOOM-MERGE-QUEUE-HANDED-OFF pr=42 head=deadbeef' '' 7 "$QUEUE_MODE"
-check "queue mode writes no head-only grant even with the proven revisions" test ! -s "$TMP/queue-call"
-check "queue mode keeps the waiver hold" \
-  eval 'hasnt DIRECT_MERGE_CALLED && has "Kept-set hold applies" && has "CHAMPION-MERGE-OUTCOME pr=42 rc=7"'
-
-RESYNC_WAIVER_BASE=new-base run_case 'LOOM-MERGE-QUEUE-QUEUED pr=42 head=deadbeef' '' 7 "$QUEUE_MODE"
-check "an updated proof for the same head in queue mode still reaches neither merge operation" \
-  eval 'test ! -s "$TMP/queue-call" && hasnt DIRECT_MERGE_CALLED'
-
-run_case 'LOOM-MERGE-QUEUE-DIRECT' '' 0 "$DIRECT_MODE" 2
-check "an unreadable mode neither enqueues nor attempts a direct merge" \
-  eval 'test ! -s "$TMP/queue-call" && hasnt DIRECT_MERGE_CALLED'
-unset RESYNC_WAIVER_RESULT RESYNC_WAIVER_HEAD RESYNC_WAIVER_BASE
 
 echo "--- old daemon without \`step\` (#10628) ---"
 run_case '' "$CLAP_STEP" 2 'merge-queue: mode=direct source=default execution=dormant' 0
@@ -210,7 +185,7 @@ run_case $'LOOM-MERGE-QUEUE-REFUSED pr=42\nmerge-queue: handoff of PR #42 refuse
 check "an untyped REFUSED -> still a stall, with one notice" \
   eval 'hasnt DIRECT_MERGE_CALLED && has CHAMPION-MERGE-QUEUE-STALL && hasnt BROKER-UNAVAILABLE && [[ $(ncomments) -eq 1 ]]'
 
-export FAKE_HEAD=cafef00d
+export FAKE_HEAD=cafef00dcafef00dcafef00dcafef00dcafef00d
 run_case "$UND" '' 3
 check "new head -> a fresh notice" \
   eval '[[ $(ncomments) -eq 2 ]] && grep -q "sha=cafef00d" "$TMP/comments"'

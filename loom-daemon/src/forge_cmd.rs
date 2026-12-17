@@ -89,7 +89,7 @@ use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 /// where it was — only the execution management is now shared.
 pub(crate) const FORGE_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-pub(crate) fn github_commit_sha(value: &Value) -> Option<&str> {
+fn github_commit_sha(value: &Value) -> Option<&str> {
     value
         .as_str()
         .filter(|sha| matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()))

@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -394,6 +394,12 @@ fn tree_mode(
 }
 
 impl Landing for Gh<'_> {
+    fn supports_base_pin(&self) -> bool {
+        // The GitHub merge endpoint accepts only a head SHA. Do not grant
+        // loom:pr during a rollout, even if the installed script accepts both flags.
+        false
+    }
+
     fn checks(&self, _number: u32, head: &str) -> Checks {
         let Ok(exe) = std::env::current_exe() else {
             return Checks::NotGreen("cannot locate loom-daemon".to_string());
@@ -480,29 +486,8 @@ impl Landing for Gh<'_> {
         .map(|_| ())
     }
 
-    fn merge(&self, number: u32, head: &str, base: &str) -> Result<(), String> {
-        let script = self.root.join(".loom/scripts/merge-pr.sh");
-        if !script.is_file() {
-            return Err("the repo has no .loom/scripts/merge-pr.sh".to_string());
-        }
-        let out = Command::new(script)
-            .args([
-                &number.to_string(),
-                "--expected-head",
-                head,
-                "--expected-base",
-                base,
-            ])
-            .current_dir(self.root)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| e.to_string())?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            let err = String::from_utf8_lossy(&out.stderr);
-            Err(err.lines().last().unwrap_or("non-zero exit").to_string())
-        }
+    fn merge(&self, _number: u32, _head: &str, _base: &str) -> Result<(), String> {
+        Err(crate::merge_pr::merge_exec::BASE_PIN_UNSUPPORTED.to_string())
     }
 }
 

@@ -8,23 +8,6 @@
 
 > **Part 5 of 12** of [`champion-pr-merge.md`](./champion-pr-merge.md).
 
-Axis scoring is a judgment call, so it is **not deterministic across ticks**: the
-same diff read by a later Champion pass can score green where an earlier pass
-scored red. Before this rule existed, that alone was enough to merge — the hold
-carried no state, so the later pass never knew a hold existed, and the
-idempotency guard (which correctly suppresses *repeat hold* comments) meant the
-reversal produced no comment either. On PR #4700 (2026-07-31) a documented hold
-on two red axes was followed ~7h later by a merge with **no** `loom:auto-merge-ok`
-label and **no** comment of any kind: the last comment on the PR is still the
-hold notice. A hold that can silently evaporate is not a hold.
-
-**The rule**: once `<!-- champion:merge-risk-hold -->` is on a PR, that hold
-**binds every later tick** until a *durable, externally-observable* release
-signal exists. Your own re-read of the same diff is never such a signal.
-
-**Run this precheck before judging the axes** (it also computes the reversal
-block Step 2 is required to post):
-
 ```bash
 PR_NUMBER=<number>
 HOLD_MARKER="<!-- champion:merge-risk-hold -->"

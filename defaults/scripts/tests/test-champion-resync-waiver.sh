@@ -2,13 +2,14 @@
 # test-champion-resync-waiver.sh - Regression tests for the Champion resync
 # waiver (#13096): a `chore(loom): resync installed Loom to vX` PR passes the
 # merge-risk kept-set hold only when every changed kept-set file has the same
-# blob SHA as its defaults/ counterpart at tag vX, and holds on anything else.
+# blob SHA as its defaults/ counterpart at tag vX. Current merge writes hold
+# because they only enforce a head SHA.
 #
 # The rules live once, in loom-daemon (fleet_sync/workspace_resync/waiver.rs,
 # unit-tested there; #13487). champion-pr-merge.md is prose an LLM executes, so
 # this extracts the real resync_waiver_eval wrapper from it and runs it against
 # a stubbed `loom-daemon forge resync-waiver`: only an exit-0 ELIGIBLE answer
-# with pinned revisions, a tag and a record passes, everything else fails closed. #15867: on a
+# with pinned revisions, a tag and a record produces a content proof. #15867: on a
 # hold, the proof's stderr reason (`not a resync PR`) reaches the hold text.
 #
 # Usage:
@@ -31,10 +32,16 @@ source "$TEST_DIR/lib/assert.sh"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+export TMPDIR="$WORK/tmp"
+mkdir -p "$TMPDIR" "$WORK/repo"
+git init -q -b main "$WORK/repo"
+cd "$WORK/repo" || exit 1
+CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
 
 # --- extract the shipped code -------------------------------------------------
 SRC="$WORK/src.sh"
-awk '/^resync_waiver_eval\(\) \{/{f=1} f{print} f&&/^}/{exit}' "$CHAMPION_MD" >"$SRC"
+awk '/^champion_record_merge_decision\(\) \{/{f=1} f{print} f&&/^}/{exit}' "$CHAMPION_MD" >"$SRC"
+awk '/^resync_waiver_eval\(\) \{/{f=1} f{print} f&&/^}/{exit}' "$CHAMPION_MD" >>"$SRC"
 if grep -q "resync_waiver_eval" "$SRC"; then pass "extracted resync_waiver_eval from champion-pr-merge.md"; else fail "could not extract resync_waiver_eval"; fi
 assert_not_contains "$(cat "$SRC")" "gh api" "the wrapper holds no second copy of the rules (no forge reads)"
 
@@ -42,10 +49,10 @@ assert_not_contains "$(cat "$SRC")" "gh api" "the wrapper holds no second copy o
 STUB="$WORK/loom-daemon"
 cat >"$STUB" <<'STUBEOF'
 #!/usr/bin/env bash
-if [ "$*" = "forge merge-queue mode" ]; then
-    printf 'merge-queue: mode=%s source=config execution=enabled\n' "${FAKE_MODE:-direct}"
-    exit "${FAKE_MODE_RC:-0}"
-fi
+case "$*" in
+    "champion-hold classify "*) echo "LOOM-CHAMPION-HOLD state=clear pr=7 detail=-"; exit 0 ;;
+    "forge merge-queue step "*) echo "$*" >> "$TEST_WRITES"; echo LOOM-MERGE-QUEUE-DIRECT; exit 0 ;;
+esac
 [ "$1 $2" = "forge resync-waiver" ] || exit 2
 [ -f "$FX/stdout" ] && cat "$FX/stdout"
 [ -f "$FX/stderr" ] && cat "$FX/stderr" >&2
@@ -53,10 +60,22 @@ exit "$(cat "$FX/rc" 2>/dev/null || echo 0)"
 STUBEOF
 chmod +x "$STUB"
 
+# Exercise the pass allocation from the live PR-facts block as well.
+awk '/^PASS_DIR=\$\(mktemp -d /{on=1} on{print} /^echo "CHAMPION_PASS=/{exit}' "$CHAMPION_MD" > "$WORK/start-pass.sh"
+new_pass() {
+    # Sourcing in a one-PR loop mirrors the block's error/continue path.
+    local PR_NUMBER=7 P CHAMPION_PASS PASS_DIR EVALUATED_HEAD
+    P=$(jq -n --arg head "$PROOF_HEAD" '{head:{sha:$head}}')
+    for once in 1; do
+        source "$WORK/start-pass.sh" >/dev/null
+        printf '%s\n' "$CHAMPION_PASS"
+    done
+}
 new_fx() { FX="$(mktemp -d "$WORK/fx.XXXXXX")"; }
 # run_eval [bin]: prints "<RESULT>|<TAG>|<RECORD>|<REASON>"
 run_eval() {
-    FX="$FX" LOOM_DAEMON_BIN="${1:-$STUB}" bash -c '
+    local token=${EVAL_PASS:-$(new_pass)}
+    CHAMPION_PASS="$token" FX="$FX" LOOM_DAEMON_BIN="${1:-$STUB}" bash -c '
         set -u
         PR_NUMBER=7
         source "'"$SRC"'"
@@ -74,15 +93,11 @@ PROOF_BASE=2222222222222222222222222222222222222222
 printf 'RESYNC_WAIVER=ELIGIBLE\nRESYNC_WAIVER_TAG=v0.19.1209\nRESYNC_WAIVER_RECORD=.loom/scripts/spawn-claude.sh: aaa111\nRESYNC_WAIVER_RECORD=.loom/scripts/guard-foo.sh: bbb222\n' >"$FX/stdout"
 printf 'RESYNC_WAIVER_HEAD=%s\nRESYNC_WAIVER_BASE=%s\n' "$PROOF_HEAD" "$PROOF_BASE" >>"$FX/stdout"
 out="$(run_eval)"
-assert_eq "ELIGIBLE" "$(result_of "$out")" "an exit-0 ELIGIBLE answer passes the kept-set hold"
+assert_eq "NOT ELIGIBLE" "$(result_of "$out")" "a read-only proof cannot authorize a head-only merge"
 assert_contains "$out" "|v0.19.1209|" "the tag is carried through"
 assert_contains "$out" ".loom/scripts/spawn-claude.sh: aaa111" "the record lists each file with its blob SHA"
 assert_contains "$out" ".loom/scripts/guard-foo.sh: bbb222" "the record lists every kept-set file"
-assert_eq "" "$(reason_of "$out")" "an ELIGIBLE answer carries no reason"
-out="$(FAKE_MODE=queue run_eval)"
-assert_eq "NOT ELIGIBLE" "$(result_of "$out")" "queue mode retains the kept-set hold"
-assert_contains "$out" "resync waiver requires verified direct merge mode" "queue refusal explains the hold"
-assert_eq "NOT ELIGIBLE" "$(result_of "$(FAKE_MODE_RC=2 run_eval)")" "an unreadable mode retains the hold"
+assert_contains "$(reason_of "$out")" "cannot enforce the proven base" "a successful content proof explains the protected hold"
 
 echo "--- everything else fails closed ---"
 sed -i.bak '/^RESYNC_WAIVER_BASE=/d' "$FX/stdout"
@@ -126,21 +141,62 @@ assert_not_contains "$(cat "$SRC")" "2>/dev/null) || rc" "the proof's stderr is 
 # see fleet_sync/tests/workspace_resync_waiver.rs.
 
 echo "--- the waiver survives into a fresh Step 3 shell ---"
-WKEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
-WFILE="/tmp/loom-champion/$WKEY/waiver-pr-7"
+# Both shells run in the scratch Git repository. Step 3 receives only the pass
+# token and PR number. Any attempted queue grant or direct write is observable.
+awk '/^```bash$/{b=""; on=1; next} /^```$/{if(on && b~/Attempting to merge PR/){printf "%s",b;exit} on=0} on{b=b $0 "\n"}' "$CHAMPION_MD" > "$WORK/step3.sh"
+mkdir -p .loom/scripts
+cat > .loom/scripts/merge-pr.sh <<'MERGE'
+#!/usr/bin/env bash
+echo "merge $*" >> "$TEST_WRITES"
+MERGE
+chmod +x .loom/scripts/merge-pr.sh
+export TEST_WRITES="$WORK/writes"
+consume() {
+    : > "$TEST_WRITES"
+    PATH="$WORK:$PATH" bash "$WORK/step3.sh" "${2:-7}" "${1:-}" 2>&1
+}
 new_fx
 printf 'RESYNC_WAIVER=ELIGIBLE\nRESYNC_WAIVER_TAG=v1.2.3\nRESYNC_WAIVER_RECORD=a: b\nRESYNC_WAIVER_HEAD=%s\nRESYNC_WAIVER_BASE=%s\n' "$PROOF_HEAD" "$PROOF_BASE" >"$FX/stdout"
-run_eval >/dev/null
-assert_eq "$PROOF_HEAD $PROOF_BASE" "$(cat "$WFILE" 2>/dev/null)" "a granted waiver persists both proven revisions"
-new_fx; printf 'RESYNC_WAIVER=NOT_ELIGIBLE\n' >"$FX/stdout"; echo 1 >"$FX/rc"
-run_eval >/dev/null
-[[ ! -e "$WFILE" ]] && pass "a later refusal clears the persisted waiver" || fail "stale waiver file survived a refusal"
-rm -f "$WFILE"
+waived=$(new_pass)
+ordinary=$(new_pass)
+EVAL_PASS="$waived" run_eval >/dev/null
+pass_dir="$TMPDIR/loom-champion-$CHAMPION_KEY-pr-7.$waived"
+assert_eq "waived $PROOF_HEAD $PROOF_BASE" "$(cat "$pass_dir/decision")" "the waiver decision binds both revisions"
+record_ordinary() {
+    PR_NUMBER=7 CHAMPION_PASS="$1" bash -c 'source "$1"; champion_record_merge_decision ordinary "$2"' _ "$SRC" "$PROOF_HEAD"
+}
+record_ordinary "$ordinary" || fail "ordinary decision producer failed"
+if record_ordinary "$waived" 2>/dev/null; then fail "waiver was overwritten"; else pass "a retry cannot replace a waiver with an ordinary decision"; fi
+out=$(consume "$waived")
+assert_contains "$out" "Kept-set hold applies" "a fresh shell retains the protected hold"
+assert_eq "" "$(cat "$TEST_WRITES")" "waiver reaches neither head-only merge operation"
+out=$(consume "$ordinary")
+assert_contains "$out" "rc=0" "an independent ordinary evaluation can merge"
+assert_eq "$(printf 'forge merge-queue step 7 --approved-sha %s\nmerge 7 --auto --expected-head %s' "$PROOF_HEAD" "$PROOF_HEAD")" "$(cat "$TEST_WRITES")" "both ordinary writes use the evaluated head"
+
+assert_blocked() {
+    local result
+    result=$(consume "$@")
+    assert_contains "$result" "CHAMPION-WAIVER-PROOF-MISSING" "missing or invalid pass record holds (PR ${2:-7}, pass ${1:-absent})"
+    assert_eq "" "$(cat "$TEST_WRITES")" "invalid decision reaches neither merge path"
+}
+assert_blocked
+assert_blocked "$ordinary" 8
+new_fx; echo 1 > "$FX/rc"
+refused=$(new_pass)
+EVAL_PASS="$refused" run_eval >/dev/null
+assert_blocked "$refused"
+assert_eq "waived $PROOF_HEAD $PROOF_BASE" "$(cat "$pass_dir/decision")" "another pass's refusal leaves the first proof intact"
+printf 'waived %s\n' "$PROOF_HEAD" > "$pass_dir/decision"
+assert_blocked "$waived"
+rm "$pass_dir/decision"
+RESYNC_WAIVER_RESULT=ELIGIBLE assert_blocked "$waived"
+touch -t 202001010000 "$TMPDIR/loom-champion-$CHAMPION_KEY-pr-7.$ordinary/head"
+assert_blocked "$ordinary"
 
 echo "--- docs ---"
 assert_doc() { assert_contains "$(cat "$1")" "$2" "$3"; }
 assert_doc "$CHAMPION_MD" "Resync waiver for the kept-set hold (#13096)" "champion-pr-merge.md documents the waiver"
-assert_doc "$CHAMPION_MD" "champion:resync-waiver tag=" "pre-merge comment carries a greppable waiver marker"
 assert_doc "$CHAMPION_MD" "KEPT_SET_PATTERNS\` stays hardcoded" "doc states the floor stays hardcoded"
 assert_doc "$CHAMPION_MD" "compared byte-for-byte like any kept-set file (#13486)" "champion-pr-merge.md documents the tests/ exemption"
 assert_doc "$CHAMPION_REF_MD" "Bump Repo Skills <from> -> <X.Y.Z>" "champion-reference.md documents the Repo Skills variant"
@@ -151,7 +207,6 @@ assert_doc "$CHAMPION_MD" '$RESYNC_WAIVER_REASON` verbatim in the hold bullet' "
 assert_doc "$CHAMPION_MD" "not a resync PR" "the doc names the reason an ineligible title gets (#15867)"
 
 assert_doc "$CHAMPION_MD" "CHAMPION-WAIVER-PROOF-MISSING" "Step 3 holds a granted waiver whose proof is unreadable"
-assert_doc "$CHAMPION_MD" 'waiver-pr-$PR_NUMBER' "Step 3 reloads the persisted waiver across shells"
 
 echo
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed, $TESTS_FAILED failed"

@@ -97,19 +97,22 @@ S
 chmod +x "$TMP"/bin/* "$TMP/.loom/scripts/merge-pr.sh"
 
 EVAL_SHA=2222222222222222222222222222222222222222
+export TMPDIR="$TMP"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/champion-merge-pass.sh"
+PASS_TOKEN=$(cd "$TMP" && PATH="$TMP/bin:$PATH" champion_test_ordinary_pass 42 "$EVAL_SHA")
 run_step3() { # [EXPECTED_HEAD]
   rm -f "$TMP/gh-calls" "$TMP/queue-argv" "$TMP/merge-argv"
   if [[ -n "${1:-}" ]]; then
-    out=$( cd "$TMP" && EXPECTED_HEAD="$1" PATH="$TMP/bin:$PATH" bash "$TMP/step3.sh" 42 2>&1 )
+    out=$( cd "$TMP" && EXPECTED_HEAD="$1" PATH="$TMP/bin:$PATH" bash "$TMP/step3.sh" 42 "$PASS_TOKEN" 2>&1 )
   else
-    out=$( cd "$TMP" && env -u EXPECTED_HEAD PATH="$TMP/bin:$PATH" bash "$TMP/step3.sh" 42 2>&1 )
+    out=$( cd "$TMP" && env -u EXPECTED_HEAD PATH="$TMP/bin:$PATH" bash "$TMP/step3.sh" 42 "$PASS_TOKEN" 2>&1 )
   fi
   MARGV="$(cat "$TMP/merge-argv" 2>/dev/null)"; QARGV="$(cat "$TMP/queue-argv" 2>/dev/null)"
 }
 
 run_step3
-check "batch: merge-pr.sh argv is exactly today's" eval '[[ "$MARGV" == "42 --auto" ]]'
-check "batch: the head comes from Step 3's own read" eval '[[ -s "$TMP/gh-calls" ]] && [[ "$QARGV" == *"--approved-sha 1111111111111111111111111111111111111111"* ]]'
+check "batch: direct merge carries the ordinary decision's evaluated head" eval '[[ "$MARGV" == "42 --auto --expected-head $EVAL_SHA" ]]'
+check "batch: the queue uses the ordinary decision's evaluated head" eval '[[ ! -s "$TMP/gh-calls" ]] && [[ "$QARGV" == *"--approved-sha $EVAL_SHA"* ]]'
 
 run_step3 "$EVAL_SHA"
 check "--pr N: merge-pr.sh gets --expected-head <evaluated sha>" eval '[[ "$MARGV" == "42 --auto --expected-head $EVAL_SHA" ]]'
@@ -143,7 +146,7 @@ check "pin file + the literal pinned SHA: merges pinned" \
 touch -t 202001010000 "$PIN_FILE"
 run_step3
 check "a pin file over 60 minutes old (a crashed step) no longer blocks the batch merge" \
-  eval '[[ "$MARGV" == "42 --auto" ]] && hasnt CHAMPION-PIN-MISSING'
+  eval '[[ "$MARGV" == "42 --auto --expected-head $EVAL_SHA" ]] && hasnt CHAMPION-PIN-MISSING'
 # #11902: the pin records its step's agent process ($PPID); while that runs, a
 # step longer than 60 minutes keeps its backstop (up to 24h).
 sleep 600 & LIVE_PID=$!
@@ -159,11 +162,11 @@ check "the long step's literal pin still merges pinned" \
 printf '%s %s\n' "$EVAL_SHA" "$DEAD_PID" > "$PIN_FILE"; two_hours_ago
 run_step3
 check "a 2h-old pin whose step process is gone (a crashed step) does not block the batch merge" \
-  eval '[[ "$MARGV" == "42 --auto" ]] && hasnt CHAMPION-PIN-MISSING'
+  eval '[[ "$MARGV" == "42 --auto --expected-head $EVAL_SHA" ]] && hasnt CHAMPION-PIN-MISSING'
 printf '%s %s\n' "$EVAL_SHA" "$LIVE_PID" > "$PIN_FILE"; touch -t 202001010000 "$PIN_FILE"
 run_step3
 check "a live process cannot hold a pin past 24h (pid reuse)" \
-  eval '[[ "$MARGV" == "42 --auto" ]] && hasnt CHAMPION-PIN-MISSING'
+  eval '[[ "$MARGV" == "42 --auto --expected-head $EVAL_SHA" ]] && hasnt CHAMPION-PIN-MISSING'
 printf '%s %s\n' "$EVAL_SHA" "$LIVE_PID" > "$PIN_FILE"
 run_step3
 check "a fresh pin with a recorded pid reads the SHA alone" \

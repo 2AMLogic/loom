@@ -30,7 +30,7 @@
 //! | merged & verified | zero or more single-line `LEVEL\tmsg` records (`INFO`, `WARNING`, `SUCCESS`, `MERGED_AT`), then `LOOM-MERGE-EXEC DONE` | `0` |
 //! | terminal refusal or verify failure | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC FAIL\n` followed by verbatim failure bytes | `1` |
 //! | head moved (#5579/#5714) | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC HEAD-MOVED\|<stale>\|<current>\n` followed by verbatim `PR #<N>: <response>` bytes | `3` |
-//! | required status check hold (#12063) or expired base pin | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC HOLD\n` followed by verbatim hold warning | `5` |
+//! | required status check hold (#12063) or unsupported base pin | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC HOLD\n` followed by verbatim hold warning | `5` |
 //! | strict-base update (#17231) | same wire shape as the hold above; the payload is the recovery warning | `5` |
 //! | helper error | prior records, then `LOOM-MERGE-EXEC HELPER-ERROR\|<code>\n` and the diagnostic | helper exit |
 //!
@@ -75,8 +75,10 @@ use serde_json::Value;
 use super::merge_route::{self, Route};
 use super::response;
 use super::strict_base;
-use crate::forge_cmd::{github_commit_sha, github_pr_base_tip, FORGE_CMD_TIMEOUT};
-use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
+/// The supported forge merge operations accept a head SHA but cannot compare
+/// the base SHA at the same write. Reading the base before or after is racy.
+pub const BASE_PIN_UNSUPPORTED: &str =
+    "the forge cannot enforce the proven base at merge time; protected review is required";
 
 pub use super::response::is_required_status_check_response;
 
@@ -180,7 +182,7 @@ pub enum Outcome {
     },
     /// Exit 5: forge refused due to a required status check (#12063 slice 2).
     HeldRequiredCheck { warning: Vec<u8> },
-    /// Exit 5: the caller must prove eligibility against the current base.
+    /// Exit 5: the forge cannot apply the caller's base precondition.
     HeldBase { warning: Vec<u8> },
     /// Exit 5 (#17231): a strict base refused a BEHIND head and the forge
     /// accepted ONE update of the branch. Nothing merged; the head has (or is
@@ -294,9 +296,6 @@ pub trait Host {
     /// Fresh uncached PR read (`forge_get_pr_nocache ... 2>/dev/null || echo '{}'`).
     fn get_pr_nocache(&self, repo: &str, pr_number: &str) -> String;
 
-    /// Read a GitHub API resource without using a cached response.
-    fn get_api_json_nocache(&self, path: &str) -> Result<Value, String>;
-
     /// Update the PR through its base repository. Authorize the head repository
     /// that owns the branch and pin the write to the gated SHA.
     fn update_branch(
@@ -399,52 +398,6 @@ fn hold_warning(pr: &str, response: &[u8]) -> Result<Vec<u8>, HelperError> {
     Ok(warning)
 }
 
-fn base_hold(pr: &str, reason: &str) -> Outcome {
-    Outcome::HeldBase {
-        warning: format!("Merge held for PR #{pr}: {reason}").into_bytes(),
-    }
-}
-
-fn check_base_pin(host: &dyn Host, inputs: &Inputs, pr: &Value, expected: &str) -> Option<Outcome> {
-    let reason = match github_pr_base_tip(&inputs.repo, pr, |path| host.get_api_json_nocache(path))
-    {
-        Ok(actual) if actual == expected => return None,
-        Ok(actual) => format!(
-            "base changed from {expected} to {actual}. Re-evaluate against the current base."
-        ),
-        Err(_) => format!("could not verify the base against {expected}. Retry the base read."),
-    };
-    Some(base_hold(&inputs.pr_number, &reason))
-}
-
-/// `Some(diagnostic)` when the merge commit did not land on `expected`.
-/// Unverifiable counts as a violation: a waiver granted against one base must
-/// not be silently accepted against another.
-fn landed_base_violation(
-    host: &dyn Host,
-    inputs: &Inputs,
-    merged_pr: &Value,
-    expected: &str,
-) -> Option<String> {
-    let pr = &inputs.pr_number;
-    let commit = github_commit_sha(&merged_pr["merge_commit_sha"]).and_then(|sha| {
-        host.get_api_json_nocache(&format!("repos/{}/commits/{sha}", inputs.repo))
-            .ok()
-    });
-    let parent = commit
-        .as_ref()
-        .and_then(|c| github_commit_sha(&c["parents"][0]["sha"]));
-    match parent {
-        Some(actual) if actual == expected => None,
-        Some(actual) => Some(format!(
-            "PR #{pr} merged on {actual} instead of the proven {expected}. Re-evaluate the waiver and revert if the new base pins the merged files."
-        )),
-        None => Some(format!(
-            "PR #{pr} merged but its first parent could not be verified against {expected}. Review the merge manually."
-        )),
-    }
-}
-
 /// Matches `jq -r '.head.sha // empty'`.
 #[must_use]
 pub fn json_head_sha(raw: &str) -> String {
@@ -505,26 +458,15 @@ fn merge_and_verify(
     host: &dyn Host,
     records: &mut Vec<Record>,
 ) -> Result<Outcome, HelperError> {
-    // Only these methods place the base at the first parent of the landed commit.
-    if inputs.expected_base.is_some() && !matches!(inputs.merge_method.as_str(), "squash" | "merge")
-    {
-        return Ok(base_hold(
-            &inputs.pr_number,
-            "verifying the landed base requires squash or merge.",
-        ));
+    if inputs.expected_base.is_some() {
+        return Ok(Outcome::HeldBase {
+            warning: format!("Merge held for PR #{}: {BASE_PIN_UNSUPPORTED}", inputs.pr_number)
+                .into_bytes(),
+        });
     }
     let mut delay = inputs.initial_delay_secs;
 
     for attempt in 1..=inputs.max_retries {
-        // The forge merge endpoint pins the head. Check the base here, as
-        // close to each merge attempt as possible, using an uncached read.
-        if let Some(expected) = &inputs.expected_base {
-            let raw = host.get_pr_nocache(&inputs.repo, &inputs.pr_number);
-            let pr: Value = serde_json::from_str(&raw).unwrap_or_default();
-            if let Some(hold) = check_base_pin(host, inputs, &pr, expected) {
-                return Ok(hold);
-            }
-        }
         let call = host.merge_pr(
             &inputs.repo,
             &inputs.pr_number,
@@ -554,22 +496,7 @@ fn merge_and_verify(
             return Ok(head_moved(inputs, current_sha, &call.response));
         }
 
-        // A forge refusal can detect a base race sooner than the read API.
-        if inputs.expected_base.is_some() && kind == response::MergeResponseKind::BaseModified {
-            return Ok(base_hold(
-                &inputs.pr_number,
-                "the forge reported that the base changed. Re-evaluate against the current base.",
-            ));
-        }
-
         if kind == response::MergeResponseKind::StrictBaseStale {
-            if let Some(hold) = inputs
-                .expected_base
-                .as_deref()
-                .and_then(|expected| check_base_pin(host, inputs, &pr, expected))
-            {
-                return Ok(hold);
-            }
             return Ok(strict_base::recover(inputs, host, &pr, &call.response));
         }
 
@@ -639,18 +566,6 @@ fn merge_and_verify(
                     inputs.pr_number
                 )
                 .into_bytes(),
-            });
-        }
-    }
-
-    // The forge cannot enforce a base condition at merge time, so a base that
-    // advanced between the last read and the write is only observable here:
-    // the squash/merge commit's first parent is the base tip it landed on.
-    if let Some(expected) = &inputs.expected_base {
-        let merged_pr: Value = serde_json::from_str(&verify_json).unwrap_or_default();
-        if let Some(message) = landed_base_violation(host, inputs, &merged_pr, expected) {
-            return Ok(Outcome::Failed {
-                message: message.into_bytes(),
             });
         }
     }
@@ -754,34 +669,6 @@ impl Host for SystemHost {
                 .to_string(),
             _ => "{}".to_string(),
         }
-    }
-
-    fn get_api_json_nocache(&self, path: &str) -> Result<Value, String> {
-        if self.forge_type != "github" {
-            return Err("base-pinned merges require GitHub".to_string());
-        }
-        // `api <path>` must stay the leading arguments so the reader router
-        // classifies this as a routable read. `--no-cache` as the first
-        // argument made `gh-cached` installs unroutable (exit 5). A unique
-        // query string bypasses the wrapper's per-argv cache instead.
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let sep = if path.contains('?') { '&' } else { '?' };
-        let uncached = format!("{path}{sep}loom_nocache={nonce}");
-        let outcome = GhInvocation::new(
-            Operation::new("merge_pr.base_tip"),
-            AccessIntent::Read,
-            GhTarget::None,
-            FORGE_CMD_TIMEOUT,
-        )
-        .program(&self.gh_cmd)
-        .args(["api", uncached.as_str()])
-        .current_dir(&self.repo_root)
-        .reader_only()
-        .run();
-        let output = outcome.ok_output().ok_or("GitHub API read failed")?;
-        serde_json::from_slice(&output.stdout).map_err(|err| err.to_string())
     }
 
     fn update_branch(

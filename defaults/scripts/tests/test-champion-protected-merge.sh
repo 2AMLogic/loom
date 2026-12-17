@@ -35,6 +35,8 @@ source "$TEST_DIR/lib/assert.sh"
 
 SRC="$(mktemp)"
 STUB_DIR="$(mktemp -d)"
+export TMPDIR="$STUB_DIR"
+source "$TEST_DIR/lib/champion-merge-pass.sh"
 trap 'rm -f "$SRC"; rm -rf "$STUB_DIR"' EXIT
 
 for fn in protected_merge_judge_evidence protected_merge_register_watch \
@@ -267,10 +269,11 @@ field() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n1; }
 
 # handoff HEAD_PIN [VAR=value ...]: the real Step 3 block, in a scratch repo with a stub merge-pr.sh.
 handoff() {
-    local pin="$1"; shift
+    local pin="$1" pass; shift
+    pass=$(cd "$WORK" && champion_test_ordinary_pass 7 "$pin")
     : >"$STUB_DIR/log"
     (cd "$WORK" && env STUB_LOG="$STUB_DIR/log" ${pin:+EXPECTED_HEAD="$pin"} "$@" PATH="$STUB_DIR:$PATH" \
-        bash -c "$(cat "$STEP3_SRC")" step3 7)
+        bash -c "$(cat "$STEP3_SRC")" step3 7 "$pass")
 }
 
 out=$(release)
