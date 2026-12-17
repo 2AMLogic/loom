@@ -269,16 +269,8 @@ impl Host for RecordingHost<'_> {
 
 fn run_rust(sc: &Scenario) -> (i32, Vec<u8>, Vec<u8>) {
     let host = RecordingHost::new(sc);
-    let inputs = Inputs {
-        repo: "owner/repo".to_string(),
-        pr_number: "42".to_string(),
-        precondition_sha: "aaaa1111bbbb2222cccc3333dddd4444eeee5555".to_string(),
-        merge_method: "squash".to_string(),
-        max_retries: 3,
-        initial_delay_secs: 5,
-        await_delay_secs: None,
-        verify_retry_delay_secs: 2,
-    };
+    let inputs =
+        Inputs::new("owner/repo", "42", "aaaa1111bbbb2222cccc3333dddd4444eeee5555", "squash");
     let result = execute(&inputs, &host);
 
     // Replay in the exact order the shell wrapper replays them.
@@ -316,6 +308,7 @@ fn run_rust(sc: &Scenario) -> (i32, Vec<u8>, Vec<u8>) {
             host.push_out_bytes(b"\n");
         }
         Outcome::HelperError(err) => host.push_out_bytes(&err.message),
+        Outcome::HeldBase { .. } => panic!("unpinned differential must not hold on a base pin"),
         Outcome::HeldRequiredCheck { warning } | Outcome::StrictBaseUpdated { warning } => {
             host.push_out_bytes(b"warning\t");
             host.push_out_bytes(&warning);
