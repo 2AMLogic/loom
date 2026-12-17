@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-17T06:45:45Z (snapshot; compare against live labels)_
+_Generated: 2026-12-17T08:17:12Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -99,6 +99,8 @@ Issues currently being built (`loom:building`).
 - **#17459**: crew-2 Codex seats refuse private-workspace preparation for 23 repos: borrowing clones with no mirror bind are refused permanently (follow-up to #17218)
 - **#17467**: Champion resync waiver: Repo Skills variant has no path mapping for skills/repo/references/ or the generated .agents tree, so byte-identical files report 'no upstream counterpart'
 - **#17469**: Vendored guard-destructive-generic.sh lacks the tmpfs-scratch-dir category the canonical guard has, so Repo Skills' deferral heal silently drops it
+- **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs
+- **#17473**: Dispatcher probe list is triplicated (dispatcher, resync-installed.sh, install manifest) and already drifted 4 vs 4 vs 3: a stricter dispatcher can leave a repo with zero generic guards
 
 ## PRs Awaiting Review
 
@@ -109,6 +111,8 @@ PRs waiting on Judge (`loom:review-requested`).
 - **#17075**: fix(guard): judge each mv source as a write target in confinement *(held)*
 - **#17148**: fix(guard): judge write operands behind an escaped separator *(held)*
 - **#17468**: fix(resync-waiver): verify Repo Skills references against their shared source
+- **#17474**: guard: forward-port tmpfs-scratch-dir into the vendored guard and add a canonical-superset check
+- **#17475**: resync waiver: read Repo Skills from 2AMLogic/repo and tell an unresolved tag lookup from a missing tag
 
 ## Approved (Awaiting Merge)
 
@@ -254,6 +258,7 @@ Issues carrying `loom:curated`.
 - **#17467**: Champion resync waiver: Repo Skills variant has no path mapping for skills/repo/references/ or the generated .agents tree, so byte-identical files report 'no upstream counterpart' *(curated)*
 - **#17469**: Vendored guard-destructive-generic.sh lacks the tmpfs-scratch-dir category the canonical guard has, so Repo Skills' deferral heal silently drops it *(curated)*
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs *(curated)*
+- **#17473**: Dispatcher probe list is triplicated (dispatcher, resync-installed.sh, install manifest) and already drifted 4 vs 4 vs 3: a stricter dispatcher can leave a repo with zero generic guards *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -278,11 +283,11 @@ _None._
 | Very important | 4 |
 | Important | 23 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 11 |
-| Held, no other bucket | 33 |
-| PRs awaiting review | 5 |
+| In Progress (`loom:building`) | 13 |
+| Held, no other bucket | 34 |
+| PRs awaiting review | 7 |
 | Approved PRs awaiting merge | 5 |
-| Curated | 130 |
+| Curated | 131 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 8 |
 <!-- guide:plan-body:end -->
