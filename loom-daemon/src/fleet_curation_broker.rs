@@ -349,11 +349,17 @@ impl<T: Transport> Broker<T> {
     }
 
     /// Notify one dependent of one just-closed blocker: the broker verifies
-    /// the trigger and the citation, performs the eligible issue's
-    /// `loom:blocked` -> `loom:curated` transition first, and posts the one
-    /// marker comment deduplicated by loom's own
+    /// the trigger and the citation, performs the eligible issue's unpark
+    /// first, and posts the one marker comment deduplicated by loom's own
     /// `<!-- loom:blocker-cleared:#N -->` marker — so a comment posted
     /// locally and one posted here suppress each other.
+    ///
+    /// The request is unchanged by #17441 and names no destination: the
+    /// broker reads the dependent's own labels and routes the unpark by the
+    /// local route's rule — `loom:blocked` goes, and exactly one stage label
+    /// remains. `loom:triage` stays (a `loom:curated` beside it is removed),
+    /// so a park that preceded a finished curation pass returns to Curator;
+    /// with no `loom:triage`, `loom:curated` is restored.
     ///
     /// # Errors
     /// See [`BrokerError`]; nothing was written on any error path.
@@ -458,7 +464,9 @@ pub fn curation_request(repo: &str, number: u32, points: u32) -> (Value, String)
 
 /// The `notify_cleared_blocker` request and its stable idempotency key: one
 /// key per (dependent, closed) pair, so a retried notification replays
-/// instead of double-posting.
+/// instead of double-posting. The scoped operation's shape (#14465); the
+/// unpark's destination is not part of it, because the broker derives that
+/// from the dependent's own labels (#17441).
 #[must_use]
 pub fn notify_request(repo: &str, number: i64, closed: i64) -> (Value, String) {
     let repo = repo.to_ascii_lowercase();

@@ -37,13 +37,15 @@
 //!
 //! It posts one comment per newly-cleared artifact. It edits labels only in the
 //! one carve-out of #13331 ([`unpark_eligible`]): an issue parked by the
-//! Curator whose every blocker has resolved gets `loom:blocked` swapped for
-//! `loom:curated` (never `loom:issue` — promotion stays Champion/human), and
-//! the comment states the transition. A finished split tracker — children
-//! exist and are all closed — also loses the `loom:issue` it still carries
-//! ([`finished_split_children`], #17222): the children carry the code, so the
-//! unpark must not leave it dispatchable. Every other case stays comment-only.
-//! `--dry-run` restores a read-only preview.
+//! Curator whose every blocker has resolved loses `loom:blocked` and is left
+//! with exactly one stage label ([`Destination`], #17441) — `loom:triage` when
+//! it still carries it, so the release returns it to Curator and records no
+//! curation; otherwise `loom:curated` (never `loom:issue` — promotion stays
+//! Champion/human) — and the comment states the transition. A finished split
+//! tracker — children exist and are all closed — also loses the `loom:issue`
+//! it still carries ([`finished_split_children`], #17222): the children carry
+//! the code, so the unpark must not leave it dispatchable. Every other case
+//! stays comment-only. `--dry-run` restores a read-only preview.
 //!
 //! # Idempotency
 //!
@@ -130,8 +132,11 @@ struct Notified {
     cited: Vec<i64>,
     reasons: Vec<String>,
     posted: bool,
-    /// `loom:blocked` was swapped for `loom:curated` (or would be, `--dry-run`).
+    /// `loom:blocked` was removed and the stage label settled (or would be,
+    /// `--dry-run`).
     unparked: bool,
+    /// The one stage label the unpark leaves ([`Destination::of`]).
+    destination: Destination,
     /// On a fleet-route failure, why the broker call did not land.
     why: Option<String>,
 }
@@ -145,7 +150,7 @@ enum WriteOutcome {
     /// reports this already-worded line on stderr and moves on.
     Skipped(String),
     /// The writes ran: `posted` is whether the marker comment is on the
-    /// dependent, `unparked` whether the `loom:blocked` swap happened.
+    /// dependent, `unparked` whether the unpark edit happened.
     Done {
         posted: bool,
         unparked: bool,
@@ -163,7 +168,10 @@ struct Dispatch<'a> {
     reasons: &'a [String],
     evidence: &'a Evidence,
     eligible: bool,
-    had_curated: bool,
+    /// The label edit an eligible unpark makes, read off the dependent's own
+    /// labels ([`UnparkEdit::new`]). The local route runs it; the fleet route
+    /// journals it as what the broker's contract routes the same labels to.
+    edit: UnparkEdit,
     /// Children of a finished split tracker about to be unparked (#17222):
     /// the edit also drops the `loom:issue` the issue carries. Empty when it
     /// is not one.
@@ -187,9 +195,10 @@ impl NotifyClearedBlockersArgs {
     /// no write-scope probe here (it would consult the reader for a
     /// credential that never carries the write); the broker verifies the
     /// repository, the closed trigger and the citation server-side before
-    /// its first mutation, and performs the eligible issue's
-    /// `loom:blocked` -> `loom:curated` transition itself. A broker failure
-    /// is reported per dependent — nothing falls back to a local writer.
+    /// its first mutation, and performs the eligible issue's unpark itself,
+    /// routed on the issue's own stage labels by the same rule as the local
+    /// route (the #14465 contract, #17441). A broker failure is reported per
+    /// dependent — nothing falls back to a local writer.
     pub fn run_fleet<T: Transport>(&self, broker: &Broker<T>) -> Result<()> {
         self.run_routed(Some(broker))
     }
@@ -306,6 +315,7 @@ impl NotifyClearedBlockersArgs {
             } else {
                 Vec::new()
             };
+            let edit = UnparkEdit::new(&g.labels, !split_children.is_empty());
             let (posted, unparked, why) = match self.dispatch_writes(
                 broker,
                 Dispatch {
@@ -315,7 +325,7 @@ impl NotifyClearedBlockersArgs {
                     reasons: &reasons,
                     evidence: &evidence,
                     eligible,
-                    had_curated: g.labels.iter().any(|l| l == "loom:curated"),
+                    edit,
                     split_children,
                     root: &root,
                     repo,
@@ -341,6 +351,7 @@ impl NotifyClearedBlockersArgs {
                 reasons,
                 posted,
                 unparked,
+                destination: edit.destination,
                 why,
             });
         }
@@ -366,15 +377,13 @@ impl NotifyClearedBlockersArgs {
             reasons,
             evidence,
             eligible,
-            had_curated,
+            edit,
             split_children,
             root,
             repo,
             scanned,
             permission,
         } = d;
-        // #17222: a finished split tracker leaves the park without `loom:issue`.
-        let drop_ready = !split_children.is_empty();
         let record = |posted: bool, unparked: bool| {
             use crate::telemetry::trace::journal::forge_output::{
                 record_ambient, record_labels, ForgeOutput,
@@ -386,16 +395,14 @@ impl NotifyClearedBlockersArgs {
                 record_ambient(&ForgeOutput::Comment(item));
             }
             if unparked {
-                let added = if had_curated {
-                    vec![]
-                } else {
-                    vec!["loom:curated".into()]
-                };
-                let mut removed = vec!["loom:blocked".into()];
-                if drop_ready {
-                    removed.push("loom:issue".into());
-                }
-                record_labels(item, added, removed);
+                // The same lists the edit's argv is built from, so the journal
+                // states the actual mutations, whichever stage label the
+                // unpark settled on (#17441).
+                record_labels(
+                    item,
+                    edit.added().into_iter().map(str::to_owned).collect(),
+                    edit.removed().into_iter().map(str::to_owned).collect(),
+                );
             }
         };
         let kind_label = kind.label();
@@ -422,7 +429,7 @@ impl NotifyClearedBlockersArgs {
             };
             // Label first, comment second: the comment is the audit trail and
             // must only claim a transition that actually happened.
-            let unparked = eligible && target.is_none_or(|r| unpark(number, r, root, drop_ready));
+            let unparked = eligible && target.is_none_or(|r| unpark(number, r, root, &edit));
             // Resweep has no marker short-circuit, so a comment posted after a
             // failed unpark would repeat on every run. Report it instead.
             if resweep_skips_comment(self.resweep, self.dry_run, unparked) {
@@ -431,8 +438,14 @@ impl NotifyClearedBlockersArgs {
                 ));
             }
             let posted = target.is_some_and(|r| {
-                let body =
-                    comment_body_for(kind, cited, reasons, unparked, self.resweep, &split_children);
+                let body = comment_body_for(
+                    kind,
+                    cited,
+                    reasons,
+                    unparked.then_some(&edit),
+                    self.resweep,
+                    &split_children,
+                );
                 post_comment(kind, number, &body, r, root)
             });
             record(posted, unparked);
@@ -595,20 +608,28 @@ fn unticked_reason(resolved_refs: &[String], unparsed: usize) -> String {
 /// The close-triggered notification comment. Pure, so the wording is
 /// unit-tested; production code goes through [`comment_body_for`].
 #[cfg(test)]
-fn comment_body(kind: Artifact, cited: &[i64], reasons: &[String], unparked: bool) -> String {
+fn comment_body(
+    kind: Artifact,
+    cited: &[i64],
+    reasons: &[String],
+    unparked: Option<&UnparkEdit>,
+) -> String {
     comment_body_for(kind, cited, reasons, unparked, false, &[])
 }
 
 /// [`comment_body`] with the `--resweep` wording: there is no close event, so
 /// the cited blockers are described as closed, not "just closed".
 ///
+/// `unparked` is the edit an eligible unpark made; `None` leaves the
+/// comment-only advisory. Its destination selects the transition sentence:
+/// `loom:curated` restored, or the issue returned to Curator (#17441).
 /// `split_children` are the children of a finished split tracker whose unpark
 /// also removed `loom:issue` (#17222); empty for every other unpark.
 fn comment_body_for(
     kind: Artifact,
     cited: &[i64],
     reasons: &[String],
-    unparked: bool,
+    unparked: Option<&UnparkEdit>,
     resweep: bool,
     split_children: &[u32],
 ) -> String {
@@ -623,11 +644,29 @@ fn comment_body_for(
     for r in reasons {
         body.push_str(&format!("- {r}\n"));
     }
-    if unparked {
+    if let Some(edit) = unparked {
         body.push_str(
-            "\n**Unparked**: every blocker in this issue's Curator park record has resolved, \
-             so `loom:blocked` was removed and `loom:curated` restored (#13331). ",
+            "\n**Unparked**: every blocker in this issue's Curator park record has resolved, so ",
         );
+        match edit.destination {
+            Destination::Curated => {
+                body.push_str("`loom:blocked` was removed and `loom:curated` restored (#13331). ");
+            }
+            Destination::Triage if edit.had_curated => {
+                body.push_str(
+                    "`loom:blocked` and `loom:curated` were removed. The issue keeps `loom:triage` \
+                     and has returned to Curator, so an outstanding curation pass, a Champion \
+                     send-back included, can finish on a single stage label (#17441). ",
+                );
+            }
+            Destination::Triage => {
+                body.push_str(
+                    "`loom:blocked` was removed. The issue keeps `loom:triage` and has returned \
+                     to Curator: `loom:curated` is not added, because no curation is recorded \
+                     (#17441). ",
+                );
+            }
+        }
         if split_children.is_empty() {
             body.push_str("Promotion to `loom:issue` is unchanged: Champion or a human decides.\n");
         } else {
@@ -684,7 +723,8 @@ fn post_comment(kind: Artifact, number: i64, body: &str, repo: &str, root: &Path
 /// hold); no unticked `## Dependencies` line; and every blocker the artifact
 /// cites, local or cross-repo, resolved (a PR closed unmerged does not count,
 /// see [`resolved`]). `by=` is a self-declared attribute, accepted because the
-/// action only restores `loom:curated` and approves nothing. Pure, so tested.
+/// action only settles the issue on one of its two stage labels
+/// ([`Destination`]) and approves nothing. Pure, so tested.
 fn unpark_eligible(kind: Artifact, labels: &[String], body: &str, ev: &Evidence) -> bool {
     let has = |l: &str| labels.iter().any(|x| x == l);
     if kind != Artifact::Issue
@@ -741,31 +781,105 @@ fn finished_split_children(
     .unwrap_or_default()
 }
 
-/// The argv of the unpark edit (#13331): `loom:blocked` goes and
-/// `loom:curated` returns. A finished split tracker (`drop_ready`, #17222)
-/// also loses the `loom:issue` it carries — the children carry the code, so
-/// the tracker must not stay dispatchable. Pure, so tested.
-fn unpark_args(number: &str, drop_ready: bool) -> Vec<&str> {
-    let mut args = vec!["issue", "edit", number, "--remove-label", "loom:blocked"];
-    if drop_ready {
-        // Asked only where the label is present: removing an absent one can
-        // fail (#11795).
-        args.extend(["--remove-label", "loom:issue"]);
-    }
-    args.extend(["--add-label", "loom:curated"]);
-    args
+/// The one stage label an eligible unpark leaves on the issue (#17441).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    /// The issue still carries `loom:triage`: the park preceded a finished
+    /// curation pass, or Champion sent the issue back. The release returns it
+    /// to Curator and records no curation.
+    Triage,
+    /// No `loom:triage`: the issue was curated before the park, so
+    /// `loom:curated` is what the release restores (#13331).
+    Curated,
 }
 
-/// Swap `loom:blocked` for `loom:curated` ([`unpark_args`]). Returns whether
-/// `gh` reported success.
-fn unpark(number: i64, repo: &str, root: &Path, drop_ready: bool) -> bool {
-    write(
-        number,
-        repo,
-        root,
-        "notify.unpark",
-        &unpark_args(&number.to_string(), drop_ready),
-    )
+impl Destination {
+    /// `loom:triage` wins whenever it is present, `loom:curated` beside it or
+    /// not. Every writer of that label means Curator's turn, and the work
+    /// finder already reads the pair that way; restoring `loom:curated` over
+    /// an unfinished curation is what left both labels on the issue.
+    fn of(labels: &[String]) -> Self {
+        if labels.iter().any(|l| l == "loom:triage") {
+            Self::Triage
+        } else {
+            Self::Curated
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Triage => "loom:triage",
+            Self::Curated => "loom:curated",
+        }
+    }
+}
+
+/// One unpark's label edit: the single source of the `gh` argv
+/// ([`Self::args`]), the comment's transition sentence and the label journal
+/// ([`Self::added`], [`Self::removed`]), so each states what the others do.
+#[derive(Debug, Clone, Copy)]
+struct UnparkEdit {
+    destination: Destination,
+    /// The issue carries `loom:curated` today.
+    had_curated: bool,
+    /// A finished split tracker also loses the `loom:issue` it carries
+    /// (#17222): the children carry the code, so the tracker must not stay
+    /// dispatchable.
+    drop_issue: bool,
+}
+
+impl UnparkEdit {
+    /// The edit an eligible unpark makes on an issue carrying `labels`.
+    fn new(labels: &[String], drop_issue: bool) -> Self {
+        Self {
+            destination: Destination::of(labels),
+            had_curated: labels.iter().any(|l| l == "loom:curated"),
+            drop_issue,
+        }
+    }
+
+    /// The labels the edit adds: `loom:curated` only where the destination is
+    /// the curated one and the label is missing.
+    fn added(&self) -> Vec<&'static str> {
+        match self.destination {
+            Destination::Curated if !self.had_curated => vec!["loom:curated"],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The labels the edit removes, in argv order: `loom:blocked` always; a
+    /// finished split tracker's `loom:issue`; and, on the triage destination,
+    /// a `loom:curated` that would otherwise record a curation that never
+    /// finished. Each is asked only where the label is present: removing an
+    /// absent one can fail (#11795).
+    fn removed(&self) -> Vec<&'static str> {
+        let mut removed = vec!["loom:blocked"];
+        if self.drop_issue {
+            removed.push("loom:issue");
+        }
+        if self.destination == Destination::Triage && self.had_curated {
+            removed.push("loom:curated");
+        }
+        removed
+    }
+
+    /// The argv of the edit: every removal, then every addition.
+    fn args<'a>(&self, number: &'a str) -> Vec<&'a str> {
+        let mut args = vec!["issue", "edit", number];
+        for label in self.removed() {
+            args.extend(["--remove-label", label]);
+        }
+        for label in self.added() {
+            args.extend(["--add-label", label]);
+        }
+        args
+    }
+}
+
+/// Run the unpark edit ([`UnparkEdit::args`]). Returns whether `gh` reported
+/// success.
+fn unpark(number: i64, repo: &str, root: &Path, edit: &UnparkEdit) -> bool {
+    write(number, repo, root, "notify.unpark", &edit.args(&number.to_string()))
 }
 
 /// Stdout: what was notified (or nothing). Stderr: what could not be read or
@@ -804,9 +918,9 @@ fn report(
         };
         let cited: Vec<String> = n.cited.iter().map(|c| format!("#{c}")).collect();
         let unpark = match (n.unparked, dry_run) {
-            (false, _) => "",
-            (true, true) => ", would unpark to loom:curated",
-            (true, false) => ", unparked to loom:curated",
+            (false, _) => String::new(),
+            (true, true) => format!(", would unpark to {}", n.destination.label()),
+            (true, false) => format!(", unparked to {}", n.destination.label()),
         };
         let line = format!(
             "[notify-cleared-blockers] {verb} {} #{} (cites {}{unpark})",

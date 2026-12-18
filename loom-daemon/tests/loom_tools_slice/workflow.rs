@@ -1,9 +1,11 @@
 //! Compare each binary's observable results, including state across retries.
+use super::traced_attempt::run_in_attempt;
 use super::{base, run, DAEMON, TOOLS};
+use loom_daemon::telemetry::trace::TraceAttributes;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Output;
+use std::process::{Command, Output};
 
 #[path = "../support/write_scope_root.rs"]
 mod write_scope_root;
@@ -34,7 +36,7 @@ impl Forge {
         fs::read_to_string(self.root().join(name)).unwrap()
     }
 
-    pub(super) fn call(&self, bin: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
+    fn command(&self, bin: &str, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut cmd = base(bin, self.root(), self.root());
         cmd.env("LOOM_GH_BIN", self.root().join("gh"))
             .env("LOOM_LISTING_CACHE_DIR", self.root().join("etag"))
@@ -42,7 +44,22 @@ impl Forge {
             .env("LOOM_FORGE_TYPE", "github")
             .envs(env.iter().copied())
             .args(args);
-        run(cmd, None)
+        cmd
+    }
+
+    pub(super) fn call(&self, bin: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
+        run(self.command(bin, args, env), None)
+    }
+
+    /// The same invocation inside a traced attempt, whose closing span carries
+    /// the label journal the run emitted.
+    pub(super) fn call_traced(
+        &self,
+        bin: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> (Output, TraceAttributes) {
+        run_in_attempt(&mut self.command(bin, args, env))
     }
 }
 
@@ -385,6 +402,124 @@ fn notification_preview_unpark_failure_and_retry() {
         assert_eq!(f.get("labels"), r#"["loom:curated"]"#);
         assert!(f.get("comments").contains("**Unparked**"));
         vec![dry, failure, ordinary, retry, success]
+    });
+}
+
+/// #17441: an eligible Curator park that still carries `loom:triage` returns
+/// to Curator instead of being marked curated, and a `loom:curated` beside
+/// `loom:triage` does not survive it. A park without `loom:triage` keeps the
+/// #13331 restoration. From either binary, the resulting labels, the notice,
+/// the report and the label journal state the same transition.
+#[test]
+fn notification_unparks_to_exactly_one_stage_label() {
+    for (labels, want, report, journal, notice, unsaid) in [
+        // A pre-curation park: the iapyx#34 shape.
+        (
+            r#"["loom:blocked","loom:triage"]"#,
+            r#"["loom:triage"]"#,
+            "unparked to loom:triage",
+            "12:-loom:blocked",
+            "has returned to Curator",
+            "restored",
+        ),
+        // Both stage labels on input: loom:triage stays, alone.
+        (
+            r#"["loom:blocked","loom:curated","loom:triage"]"#,
+            r#"["loom:triage"]"#,
+            "unparked to loom:triage",
+            "12:-loom:blocked,-loom:curated",
+            "has returned to Curator",
+            "restored",
+        ),
+        // A curated park that kept its label, and one that lost it.
+        (
+            r#"["loom:blocked","loom:curated"]"#,
+            r#"["loom:curated"]"#,
+            "unparked to loom:curated",
+            "12:-loom:blocked",
+            "`loom:curated` restored",
+            "returned to Curator",
+        ),
+        (
+            r#"["loom:blocked"]"#,
+            r#"["loom:curated"]"#,
+            "unparked to loom:curated",
+            "12:+loom:curated,-loom:blocked",
+            "`loom:curated` restored",
+            "returned to Curator",
+        ),
+    ] {
+        compare(|f, bin| {
+            f.set("body", PARK);
+            f.set("labels", labels);
+            let mut preview = NOTIFY.to_vec();
+            preview.push("--dry-run");
+            let dry = f.call(bin, &preview, &[]);
+            let preview = String::from_utf8_lossy(&dry.stdout);
+            assert!(
+                preview.contains(&report.replacen("unparked", "would unpark", 1)),
+                "{labels}: {dry:?}"
+            );
+            assert_eq!(f.get("labels"), labels, "a dry run writes nothing");
+            assert!(f.get("comments").is_empty(), "a dry run posts nothing");
+
+            let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+            assert!(out.status.success(), "{labels}: {out:?}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("notified issue #12") && stdout.contains(report),
+                "{labels}: {stdout}"
+            );
+            assert_eq!(f.get("labels"), want, "the resulting labels of {labels}");
+            let comment = f.get("comments");
+            assert!(comment.contains("**Unparked**"), "{labels}: {comment}");
+            assert!(comment.contains(notice) && !comment.contains(unsaid), "{labels}: {comment}");
+            // No curation is recorded, and no work is promoted.
+            assert!(!comment.contains("loom:points="), "{labels}: {comment}");
+            assert!(
+                comment.contains("Promotion to `loom:issue` is unchanged"),
+                "{labels}: {comment}"
+            );
+            assert_eq!(
+                attrs.get("loom.output.labels").map(String::as_str),
+                Some(journal),
+                "{labels}: the journal states the actual mutations"
+            );
+            vec![dry, out]
+        });
+    }
+}
+
+/// #17441: the routing changed nothing about eligibility. A triage issue
+/// whose Curator park still names an open blocker keeps its hold — and, on the
+/// two-label shape, keeps both stage labels: the notice is the comment-only
+/// advisory and no label moves.
+#[test]
+fn a_parked_triage_issue_with_an_open_blocker_keeps_its_hold() {
+    let labels = r#"["loom:blocked","loom:curated","loom:triage"]"#;
+    compare(|f, bin| {
+        f.set(
+            "body",
+            &format!(
+                "{PARK}\n<!-- loom:park Blocked by: #11 by=curator at=2026-01-01T00:00:00Z -->"
+            ),
+        );
+        f.set("labels", labels);
+        let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("notified issue #12"), "{stdout}");
+        assert!(!stdout.contains("unpark"), "a held park is not unparked: {stdout}");
+        assert_eq!(f.get("labels"), labels, "the hold and both stage labels stay");
+        let comment = f.get("comments");
+        assert!(comment.contains("Re-check whether the block still applies"), "{comment}");
+        assert!(!comment.contains("Unparked"), "{comment}");
+        assert!(
+            !attrs.contains_key("loom.output.labels"),
+            "no label moved: {:?}",
+            attrs.get("loom.output.labels")
+        );
+        vec![out]
     });
 }
 

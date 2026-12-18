@@ -275,6 +275,62 @@ fn fleet_notification_posts_one_marker_comment_per_closed_blocker() {
     }
 }
 
+/// #17441: a park that preceded a finished curation pass returns to Curator on
+/// the fleet route too. The client stays inside the existing scoped operation
+/// — the same four-field request, no destination of its own — because the
+/// broker routes the unpark on the dependent's own labels; the report and the
+/// label journal state the transition that routing makes, and nothing reaches
+/// a `gh` credential.
+#[test]
+fn fleet_notification_returns_a_parked_triage_issue_to_curator() {
+    for bin in BINS {
+        for (labels, journal) in [
+            (r#"["loom:blocked","loom:triage"]"#, "12:-loom:blocked"),
+            (
+                r#"["loom:blocked","loom:triage","loom:curated"]"#,
+                "12:-loom:blocked,-loom:curated",
+            ),
+        ] {
+            let f = Forge::new();
+            let gateway = publish(&f);
+            f.set("body", PARK);
+            f.set("labels", labels);
+            let broker = BrokerFake::start(Arc::new(|path, body| {
+                if path == "/v1/notify_cleared_blocker" {
+                    assert_eq!(
+                        body.as_object().map(|o| o.len()),
+                        Some(4),
+                        "repo, number, closed and idempotency_key, nothing more: {body}"
+                    );
+                    ok_notify(true, false)
+                } else {
+                    (404, r#"{"error":"unknown_op"}"#.to_owned())
+                }
+            }));
+            let env = fleet_env(&gateway, &broker, &[]);
+            let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let (out, attrs) = f.call_traced(bin, NOTIFY, &pairs);
+            assert!(out.status.success(), "{bin}: {out:?}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("notified issue #12") && stdout.contains("unparked to loom:triage"),
+                "{labels}: {stdout}"
+            );
+            assert!(!stdout.contains("loom:curated"), "{labels}: {stdout}");
+            assert_eq!(
+                attrs.get("loom.output.labels").map(String::as_str),
+                Some(journal),
+                "{labels}: the journal states the transition the contract routes to"
+            );
+            assert_eq!(broker.calls().len(), 1, "one call per (dependent, closed)");
+            // Only the broker wrote: no comment and no label reached a gh credential.
+            assert!(f.get("comments").is_empty());
+            assert_eq!(f.get("labels"), labels);
+            no_local_writes(&f);
+        }
+    }
+}
+
 #[test]
 fn fleet_notification_refusal_is_best_effort_and_names_the_reason() {
     for bin in BINS {

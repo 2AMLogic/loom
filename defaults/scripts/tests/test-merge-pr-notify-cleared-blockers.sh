@@ -568,6 +568,89 @@ assert_not_contains "$(read_comment_body 210)" "7:OPEN" \
   "The open parent epic is not listed as a cited blocker (#17442)"
 assert_no_view "T14"
 
+# T15 (#17441): the iapyx#34 shape. A Curator park on an issue that still
+# carries `loom:triage` — curation had not finished when it was parked. The
+# unpark removes `loom:blocked` and leaves `loom:triage` alone: no
+# `loom:curated` is added beside it, and the notice says the issue returned
+# to Curator.
+reset_fixtures
+cat > "$STUB_DIR/issue-list.json" <<'EOF'
+[{"number":211,"title":"Parked before curation finished"}]
+EOF
+cat > "$STUB_DIR/issue-200.json" <<'EOF'
+{"state":"CLOSED"}
+EOF
+cat > "$STUB_DIR/issue-211.json" <<'EOF'
+{"body":"<!-- loom:park Blocked by: #200 by=curator at=2026-12-15T07:00:00Z -->","comments":[],"closedByPullRequestsReferences":[],"labels":["loom:triage"]}
+EOF
+FORGE_CLOSE_TARGETS="200"
+run_notify
+assert_contains "$(read_log)" "issue edit 211 --remove-label loom:blocked --repo owner/repo" \
+  "A pre-curation park is unparked without adding loom:curated (#17441)"
+assert_not_contains "$(read_log)" "--add-label" \
+  "A pre-curation park is left on loom:triage: no loom:curated is added"
+assert_contains "$(read_log)" "issue comment 211" \
+  "The unparked issue is also notified"
+body="$(read_comment_body 211)"
+assert_contains "$body" "Unparked" "The comment records the unpark"
+assert_contains "$body" "has returned to Curator" \
+  "The notice says the issue returned to Curator"
+assert_not_contains "$body" "restored" \
+  "The notice claims no loom:curated restoration"
+assert_not_contains "$body" "loom:points" \
+  "The notice records no curation marker"
+assert_no_view "T15"
+
+# T16 (#17441): the two-label case. The parked issue carries `loom:curated`
+# beside `loom:triage` (a Champion send-back that had not finished).
+# `loom:triage` is the stage label that stays, so the edit also removes
+# `loom:curated` and the outstanding Curator pass can finish.
+reset_fixtures
+cat > "$STUB_DIR/issue-list.json" <<'EOF'
+[{"number":212,"title":"Sent back to Curator, then parked"}]
+EOF
+cat > "$STUB_DIR/issue-200.json" <<'EOF'
+{"state":"CLOSED"}
+EOF
+cat > "$STUB_DIR/issue-212.json" <<'EOF'
+{"body":"<!-- loom:park Blocked by: #200 by=curator at=2026-12-15T07:00:00Z -->","comments":[],"closedByPullRequestsReferences":[],"labels":["loom:triage","loom:curated"]}
+EOF
+FORGE_CLOSE_TARGETS="200"
+run_notify
+assert_contains "$(read_log)" "issue edit 212 --remove-label loom:blocked --remove-label loom:curated --repo owner/repo" \
+  "A two-label park is left on loom:triage alone (#17441)"
+assert_contains "$(read_log)" "issue comment 212" \
+  "The unparked issue is also notified"
+assert_contains "$(read_comment_body 212)" "has returned to Curator" \
+  "The notice says the issue returned to Curator"
+assert_no_view "T16"
+
+# T17 (#17441): the other destination is unchanged. A park on an issue that
+# was curated before it was parked, and still carries `loom:curated`: the
+# label is kept rather than asked for again, and the notice keeps the #13331
+# restoration wording.
+reset_fixtures
+cat > "$STUB_DIR/issue-list.json" <<'EOF'
+[{"number":213,"title":"Curated, then parked"}]
+EOF
+cat > "$STUB_DIR/issue-200.json" <<'EOF'
+{"state":"CLOSED"}
+EOF
+cat > "$STUB_DIR/issue-213.json" <<'EOF'
+{"body":"<!-- loom:park Blocked by: #200 by=curator at=2026-12-15T07:00:00Z -->\n\n<!-- loom:points=3 -->","comments":[],"closedByPullRequestsReferences":[],"labels":["loom:curated"]}
+EOF
+FORGE_CLOSE_TARGETS="200"
+run_notify
+assert_contains "$(read_log)" "issue edit 213 --remove-label loom:blocked --repo owner/repo" \
+  "An already-curated park keeps loom:curated without re-adding it"
+assert_contains "$(read_log)" "issue comment 213" \
+  "The unparked issue is also notified"
+assert_contains "$(read_comment_body 213)" '`loom:curated` restored' \
+  "The notice states the loom:curated restoration"
+assert_not_contains "$(read_comment_body 213)" "returned to Curator" \
+  "A curated park did not return to Curator"
+assert_no_view "T17"
+
 # --- Invariant guard: merge-pr.sh actually wires this pass in at the
 # confirmed-merge choke point, right after the loom:building cleanup ---
 echo ""

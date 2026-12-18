@@ -43,15 +43,28 @@ if args[:2] == ["pr", "list"]:
 if args[:2] in (["issue", "edit"], ["issue", "comment"], ["pr", "comment"]):
     assert args[2] == "12" and args[args.index("--repo") + 1] == repo
     if args[1] == "edit":
-        assert args[3:7] == [
-            "--remove-label",
-            "loom:blocked",
-            "--add-label",
-            "loom:curated",
-        ]
+        # An unpark's label edit (#13331, #17441): loom:blocked always goes,
+        # then the edit settles the issue on one stage label. Applied pair by
+        # pair, so the fixture's labels are the resulting labels.
+        assert args[3:5] == ["--remove-label", "loom:blocked"]
+        names = [n for n in labels() if n != "loom:blocked"]
+        rest = args[5:args.index("--repo")]
+        assert len(rest) % 2 == 0, args
+        for flag, name in zip(rest[::2], rest[1::2]):
+            assert (flag, name) in (
+                ("--remove-label", "loom:issue"),
+                ("--remove-label", "loom:curated"),
+                ("--add-label", "loom:curated"),
+            ), args
+            if flag == "--remove-label":
+                # Asked only where the label is present (#11795).
+                assert name in names, args
+                names.remove(name)
+            else:
+                names.append(name)
         if (root / "fail-edit").exists():
             sys.exit(1)
-        save([n for n in labels() if n != "loom:blocked"] + ["loom:curated"])
+        save(names)
     else:
         with (root / "comments").open("a") as f:
             print(json.dumps(args[args.index("--body") + 1]), file=f)
@@ -130,6 +143,8 @@ if path == f"{prefix}/issues":
     )
 if path == f"{prefix}/issues/10":
     reply({"number": 10, "state": "closed", "labels": []})
+if path == f"{prefix}/issues/11":
+    reply({"number": 11, "state": "open", "labels": []})
 if path == f"{prefix}/issues/12":
     reply(
         {
