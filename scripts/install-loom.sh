@@ -2014,14 +2014,8 @@ if [[ -d ".loom/scripts/lib" ]]; then
   info "Checking that installed lib/*.sh files are not gitignored..."
   IGNORED_LIB_PATHS=$(git check-ignore .loom/scripts/lib/*.sh 2>/dev/null || true)
   if [[ -n "$IGNORED_LIB_PATHS" ]]; then
-    # -v emits "<gitignore>:<line>:<pattern>\t<file>" for each match; on this
-    # already-ignored set the deciding pattern is never a `!` rule (bash 3.2:
-    # no mapfile).
-    IGNORED_LIB_FILE_LIST=()
-    while IFS= read -r _ignored_lib_path; do
-      [[ -n "$_ignored_lib_path" ]] && IGNORED_LIB_FILE_LIST+=("$_ignored_lib_path")
-    done <<<"$IGNORED_LIB_PATHS"
-    IGNORED_LIB_FILES=$(git check-ignore -v -- "${IGNORED_LIB_FILE_LIST[@]}" 2>/dev/null || true)
+    # --stdin decodes the quoted paths emitted by the first check.
+    IGNORED_LIB_FILES=$(git check-ignore -v --stdin 2>/dev/null <<<"$IGNORED_LIB_PATHS" || true)
     # Parse first match to extract gitignore path, line, and pattern for the
     # suggested-fix block. Subsequent matches are still listed verbatim below.
     first_match=$(echo "$IGNORED_LIB_FILES" | head -1)

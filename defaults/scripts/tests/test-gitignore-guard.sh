@@ -135,9 +135,11 @@ printf '%s\n' "$GUARD_BLOCK" >>"$HARNESS_FILE"
 # Helper: run the harness inside a fresh git repo and capture stderr + exit.
 # Optional $2: a command run afterwards in the same repo; its output is
 # prefixed with `__POST__ ` (used to check what `git add -A` really stages).
+# Optional $3: basename of the second lib file.
 run_guard_in_repo() {
     local gitignore_content="$1"
     local post_cmd="${2:-}"
+    local second_lib_name="${3:-forge-helpers.sh}"
     local tmp
     tmp=$(mktemp -d /tmp/loom-gitignore-guard-test.XXXXXX)
     (
@@ -145,9 +147,10 @@ run_guard_in_repo() {
         git init -q .
         git config user.email "test@example.com"
         git config user.name "Test"
+        git config core.quotePath true
         mkdir -p .loom/scripts/lib
         : > .loom/scripts/lib/classify-error.sh
-        : > .loom/scripts/lib/forge-helpers.sh
+        : > ".loom/scripts/lib/$second_lib_name"
         printf '%s\n' "$gitignore_content" > .gitignore
         bash "$HARNESS_FILE" 2>&1
         echo "__EXIT__=$?"
@@ -268,23 +271,24 @@ echo ""
 
 # ---------------------------------------------------------------------------
 # Case 7 (#17481): mixed. `*.sh` ignores every lib file except the one a `!`
-# rule re-includes (classify-error.sh sorts first, so under `-v` its negation
-# line would be picked as the "offender"). Only the truly ignored file may be
-# reported, and the suggested fix must never point at a `!` pattern.
+# rule re-includes. Git quotes the ignored filename, and the guard must still
+# report it with its rule and suggest fixing that rule.
 # ---------------------------------------------------------------------------
-echo "Case 7: mixed ignore + negation -> only truly ignored file reported"
-OUTPUT=$(run_guard_in_repo $'# pad\n*.sh\n!.loom/scripts/lib/classify-error.sh\n' 'git add -A && git ls-files .loom/scripts/lib')
+echo "Case 7: mixed ignore + negation -> Git-quoted ignored file reported"
+OUTPUT=$(run_guard_in_repo $'# pad\n*.sh\n!.loom/scripts/lib/classify-error.sh\n' \
+    'git add -A && git ls-files .loom/scripts/lib' 'café.sh')
 EXIT_CODE=$(printf '%s' "$OUTPUT" | grep -oE '__EXIT__=[0-9]+' | tail -1 | cut -d= -f2)
 OUTPUT_CLEAN=$(printf '%s' "$OUTPUT" | grep -v -e '^__EXIT__=' -e '^__POST__ ')
 POST_OUTPUT=$(printf '%s' "$OUTPUT" | grep '^__POST__ ')
 
-assert_contains "$OUTPUT_CLEAN" ".loom/scripts/lib/forge-helpers.sh" "Case 7: lists truly ignored file"
+QUOTED_PATH='".loom/scripts/lib/caf\303\251.sh"'
+assert_contains "$OUTPUT_CLEAN" "$QUOTED_PATH" "Case 7: lists Git-quoted ignored file"
 assert_contains "$OUTPUT_CLEAN" ".gitignore:2 pattern '*.sh'" "Case 7: shows gitignore:line pattern"
 assert_contains "$OUTPUT_CLEAN" "Suggested fix: remove or narrow the pattern '*.sh' at .gitignore:2." "Case 7: generic narrow guidance"
 assert_not_contains "$OUTPUT_CLEAN" "classify-error.sh" "Case 7: re-included file not reported"
 assert_not_contains "$OUTPUT_CLEAN" "pattern '!." "Case 7: never names a '!' pattern"
 assert_contains "$POST_OUTPUT" "__POST__ .loom/scripts/lib/classify-error.sh" "Case 7: fixture is mixed (git add -A stages classify-error.sh)"
-assert_not_contains "$POST_OUTPUT" "__POST__ .loom/scripts/lib/forge-helpers.sh" "Case 7: fixture is mixed (git add -A skips forge-helpers.sh)"
+assert_not_contains "$POST_OUTPUT" "__POST__ $QUOTED_PATH" "Case 7: fixture is mixed (git add -A skips café.sh)"
 assert_nonzero_exit "$EXIT_CODE" "Case 7: exits non-zero"
 echo ""
 
