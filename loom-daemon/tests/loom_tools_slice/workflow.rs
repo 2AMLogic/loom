@@ -391,6 +391,10 @@ fn notification_preview_unpark_failure_and_retry() {
             String::from_utf8_lossy(&failure.stderr).contains("unpark failed"),
             "{failure:?}"
         );
+        assert_eq!(f.get("labels"), r#"["loom:blocked"]"#);
+        let calls = f.get("calls");
+        assert!(calls.contains("\"--add-label\", \"loom:curated\""), "{calls}");
+        assert!(!calls.contains("\"--remove-label\", \"loom:blocked\""), "{calls}");
         assert!(f.get("comments").is_empty());
         let ordinary = f.call(bin, NOTIFY, &[]);
         let comment = f.get("comments");
@@ -488,6 +492,76 @@ fn notification_unparks_to_exactly_one_stage_label() {
             vec![dry, out]
         });
     }
+}
+
+#[test]
+fn notification_uses_stage_labels_at_the_write_boundary() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:curated","loom:triage"]"#);
+        f.set("labels-during-blocker-read", r#"["loom:blocked","loom:curated"]"#);
+        let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(f.get("labels"), r#"["loom:curated"]"#);
+        assert!(f.get("comments").contains("`loom:curated` restored"));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("unparked to loom:curated"));
+        assert_eq!(attrs.get("loom.output.labels").map(String::as_str), Some("12:-loom:blocked"));
+        vec![out]
+    });
+}
+
+#[test]
+fn notification_leaves_a_new_hold_in_place() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:triage"]"#);
+        let held = r#"["loom:blocked", "loom:operator", "loom:triage"]"#;
+        f.set("labels-during-blocker-read", held);
+        let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(f.get("labels"), held);
+        assert!(f.get("comments").is_empty());
+        assert!(!f.get("calls").contains("\"edit\""));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unpark deferred"));
+        assert!(!attrs.contains_key("loom.output.labels"), "{attrs:?}");
+        vec![out]
+    });
+}
+
+#[test]
+fn notification_keeps_the_hold_when_triage_disappears_during_stage_edit() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:curated","loom:triage"]"#);
+        f.set("triage-removed-during-stage-edit", "");
+        let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(f.get("labels"), r#"["loom:blocked"]"#);
+        assert!(f.get("comments").is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr)
+            .contains("labels changed while settling the stage"));
+        assert!(!attrs.contains_key("loom.output.labels"), "{attrs:?}");
+        vec![out]
+    });
+}
+
+#[test]
+fn notification_requires_a_confirmed_stage_before_claiming_success() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:curated","loom:triage"]"#);
+        f.set("labels-after-edit", "[]");
+        let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(f.get("calls").contains("\"edit\""));
+        assert!(f.get("comments").is_empty());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("unparked"));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("unpark result could not be confirmed")
+        );
+        assert!(!attrs.contains_key("loom.output.labels"), "{attrs:?}");
+        vec![out]
+    });
 }
 
 /// #17441: the routing changed nothing about eligibility. A triage issue

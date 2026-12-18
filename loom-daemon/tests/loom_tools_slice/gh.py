@@ -43,28 +43,32 @@ if args[:2] == ["pr", "list"]:
 if args[:2] in (["issue", "edit"], ["issue", "comment"], ["pr", "comment"]):
     assert args[2] == "12" and args[args.index("--repo") + 1] == repo
     if args[1] == "edit":
-        # An unpark's label edit (#13331, #17441): loom:blocked always goes,
-        # then the edit settles the issue on one stage label. Applied pair by
-        # pair, so the fixture's labels are the resulting labels.
-        assert args[3:5] == ["--remove-label", "loom:blocked"]
-        names = [n for n in labels() if n != "loom:blocked"]
-        rest = args[5:args.index("--repo")]
-        assert len(rest) % 2 == 0, args
-        for flag, name in zip(rest[::2], rest[1::2]):
-            assert (flag, name) in (
-                ("--remove-label", "loom:issue"),
-                ("--remove-label", "loom:curated"),
-                ("--add-label", "loom:curated"),
-            ), args
-            if flag == "--remove-label":
+        if (root / "fail-edit").exists():
+            sys.exit(1)
+        names = labels()
+        edits = args[3:args.index("--repo")]
+        if edits == ["--add-label", "loom:curated"]:
+            assert "loom:blocked" in names, args
+            save(names + ["loom:curated"])
+        elif edits == ["--remove-label", "loom:curated"]:
+            assert {"loom:blocked", "loom:triage", "loom:curated"} <= set(names), args
+            names.remove("loom:curated")
+            if (root / "triage-removed-during-stage-edit").exists():
+                names.remove("loom:triage")
+            save(names)
+        else:
+            assert edits[:2] == ["--remove-label", "loom:blocked"], args
+            assert len(edits) % 2 == 0, args
+            for flag, name in zip(edits[::2], edits[1::2]):
+                assert flag == "--remove-label", args
+                assert name in ("loom:blocked", "loom:issue"), args
                 # Asked only where the label is present (#11795).
                 assert name in names, args
                 names.remove(name)
-            else:
-                names.append(name)
-        if (root / "fail-edit").exists():
-            sys.exit(1)
-        save(names)
+            assert ("loom:curated" in names) != ("loom:triage" in names), args
+            save(names)
+            if (root / "labels-after-edit").exists():
+                save(json.loads((root / "labels-after-edit").read_text()))
     else:
         with (root / "comments").open("a") as f:
             print(json.dumps(args[args.index("--body") + 1]), file=f)
@@ -142,6 +146,8 @@ if path == f"{prefix}/issues":
         else []
     )
 if path == f"{prefix}/issues/10":
+    if (root / "labels-during-blocker-read").exists():
+        save(json.loads((root / "labels-during-blocker-read").read_text()))
     reply({"number": 10, "state": "closed", "labels": []})
 if path == f"{prefix}/issues/11":
     reply({"number": 11, "state": "open", "labels": []})
@@ -149,6 +155,7 @@ if path == f"{prefix}/issues/12":
     reply(
         {
             "number": 12,
+            "state": "open",
             "body": (root / "body").read_text(),
             "user": {"login": "maintainer"},
             "author_association": "OWNER",

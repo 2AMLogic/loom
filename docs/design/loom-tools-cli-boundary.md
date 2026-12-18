@@ -955,12 +955,21 @@ label remains. An issue that still carries `loom:triage` keeps it — a
 `loom:curated` beside it is removed — so a park that preceded a finished
 curation pass, or a Champion send-back, returns to Curator with no points
 label or curation marker; with no `loom:triage`, `loom:curated` is kept when
-present and restored when lost. The notice says which happened. Loom's client
-derives its report and its label journal from the same labels by the same
-rule (`UnparkEdit`), which is what the broker is contracted to apply. The
-eligibility checks, the notification deduplication and the curated
-destination for every other eligible issue are unchanged, and neither route
-promotes work.
+present and restored when lost. The notice says which happened. Locally the
+writer re-reads the open issue before editing and routes on the live
+labels. It confirms the destination before clearing the hold and verifies
+the resulting stage again before posting the unpark notice.
+
+The fleet client uses the writer's optional response field
+`unpark: {destination, added, removed}` for the report and label journal.
+`destination` is `loom:triage` or `loom:curated`, and `added` and `removed`
+list the confirmed label changes. A replay can report its destination but
+does not journal another edit. A legacy response with only `unblocked: true`
+reports the release without a destination or label journal. The server-side
+routing and response are tracked in [2am#9829](https://github.com/2AMLogic/2am/issues/9829).
+
+The same eligibility rules and notification deduplication continue to apply
+on each route. Releasing the hold never promotes work.
 
 Documented divergences from the local writer, all forced by the scoped op
 contract: the broker's comment carries the shared opening line and the

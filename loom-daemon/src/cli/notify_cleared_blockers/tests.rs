@@ -240,30 +240,14 @@ fn an_unpark_leaves_exactly_one_stage_label() {
         (
             vec!["loom:curated", "loom:blocked", "loom:triage"],
             vec!["loom:triage"],
-            vec![
-                "issue",
-                "edit",
-                "12",
-                "--remove-label",
-                "loom:blocked",
-                "--remove-label",
-                "loom:curated",
-            ],
+            only.to_vec(),
             "+ -loom:blocked,loom:curated",
         ),
         // A curated park that lost its label: restored.
         (
             vec!["loom:blocked"],
             vec!["loom:curated"],
-            vec![
-                "issue",
-                "edit",
-                "12",
-                "--remove-label",
-                "loom:blocked",
-                "--add-label",
-                "loom:curated",
-            ],
+            only.to_vec(),
             "+loom:curated -loom:blocked",
         ),
         // A curated park that kept it: nothing is asked of loom:curated.
@@ -282,7 +266,7 @@ fn an_unpark_leaves_exactly_one_stage_label() {
             .collect();
         result.extend(e.added());
         assert_eq!(result, want, "resulting labels of {input:?}");
-        assert_eq!(e.args("12"), argv, "argv for {input:?}");
+        assert_eq!(e.release_args("12"), argv, "release argv for {input:?}");
         assert_eq!(
             format!("+{} -{}", e.added().join(","), e.removed().join(",")),
             journal,
@@ -343,7 +327,7 @@ fn comment_states_the_unpark_transition_only_when_it_happened() {
 #[test]
 fn a_finished_split_tracker_is_unparked_without_the_queue_label() {
     assert_eq!(
-        UnparkEdit::new(&labels(&["loom:issue", "loom:blocked"]), true).args("12"),
+        UnparkEdit::new(&labels(&["loom:issue", "loom:blocked"]), true).release_args("12"),
         vec![
             "issue",
             "edit",
@@ -352,21 +336,11 @@ fn a_finished_split_tracker_is_unparked_without_the_queue_label() {
             "loom:blocked",
             "--remove-label",
             "loom:issue",
-            "--add-label",
-            "loom:curated",
         ]
     );
     assert_eq!(
-        edit(&["loom:blocked"]).args("12"),
-        vec![
-            "issue",
-            "edit",
-            "12",
-            "--remove-label",
-            "loom:blocked",
-            "--add-label",
-            "loom:curated"
-        ]
+        edit(&["loom:blocked"]).release_args("12"),
+        vec!["issue", "edit", "12", "--remove-label", "loom:blocked"]
     );
 
     let split = comment_body_for(
@@ -465,7 +439,13 @@ fn resweep_comment_does_not_say_just_closed() {
 #[test]
 fn unrepresentable_dependent_number_cannot_write() {
     assert!(!post_comment(Artifact::Pr, -1, "body", "acme/repo", Path::new(".")));
-    assert!(!unpark(i64::MAX, "acme/repo", Path::new("."), &edit(&["loom:blocked"])));
+    assert!(!write(
+        i64::MAX,
+        "acme/repo",
+        Path::new("."),
+        "notify.unpark",
+        &edit(&["loom:blocked"]).release_args(&i64::MAX.to_string()),
+    ));
 }
 
 /// #14465: a fleet resweep may only hand the broker numbers the evidence

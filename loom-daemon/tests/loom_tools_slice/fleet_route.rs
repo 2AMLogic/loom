@@ -247,10 +247,7 @@ fn fleet_notification_posts_one_marker_comment_per_closed_blocker() {
         let out = call_fleet(bin, &f, &gateway, &broker, NOTIFY);
         assert!(out.status.success(), "{bin}: {out:?}");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            stdout.contains("notified issue #12") && stdout.contains("unparked to loom:curated"),
-            "{stdout}"
-        );
+        assert!(stdout.contains("notified issue #12 (cites #10, unparked)"), "{stdout}");
 
         let calls = broker.calls();
         assert_eq!(calls.len(), 1, "{calls:?}");
@@ -275,34 +272,62 @@ fn fleet_notification_posts_one_marker_comment_per_closed_blocker() {
     }
 }
 
-/// #17441: a park that preceded a finished curation pass returns to Curator on
-/// the fleet route too. The client stays inside the existing scoped operation
-/// — the same four-field request, no destination of its own — because the
-/// broker routes the unpark on the dependent's own labels; the report and the
-/// label journal state the transition that routing makes, and nothing reaches
-/// a `gh` credential.
 #[test]
-fn fleet_notification_returns_a_parked_triage_issue_to_curator() {
+fn fleet_notification_uses_the_brokers_confirmed_unpark() {
     for bin in BINS {
-        for (labels, journal) in [
-            (r#"["loom:blocked","loom:triage"]"#, "12:-loom:blocked"),
+        for (unpark, replayed, report, journal) in [
+            // Legacy response on a discovery snapshot with both stage labels.
+            (serde_json::Value::Null, false, "unparked)", None),
+            // The labels changed between discovery and the broker's own read.
             (
-                r#"["loom:blocked","loom:triage","loom:curated"]"#,
-                "12:-loom:blocked,-loom:curated",
+                serde_json::json!({
+                    "destination": "loom:curated",
+                    "added": ["loom:curated"],
+                    "removed": ["loom:blocked"]
+                }),
+                false,
+                "unparked to loom:curated)",
+                Some("12:+loom:curated,-loom:blocked"),
+            ),
+            (
+                serde_json::json!({
+                    "destination": "loom:triage",
+                    "added": [],
+                    "removed": ["loom:blocked", "loom:curated"]
+                }),
+                false,
+                "unparked to loom:triage)",
+                Some("12:-loom:blocked,-loom:curated"),
+            ),
+            (
+                serde_json::json!({
+                    "destination": "loom:triage",
+                    "added": [],
+                    "removed": ["loom:blocked", "loom:curated"]
+                }),
+                true,
+                "unparked to loom:triage)",
+                None,
             ),
         ] {
+            let labels = r#"["loom:blocked","loom:triage","loom:curated"]"#;
             let f = Forge::new();
             let gateway = publish(&f);
             f.set("body", PARK);
             f.set("labels", labels);
-            let broker = BrokerFake::start(Arc::new(|path, body| {
+            let broker = BrokerFake::start(Arc::new(move |path, body| {
                 if path == "/v1/notify_cleared_blocker" {
                     assert_eq!(
                         body.as_object().map(|o| o.len()),
                         Some(4),
                         "repo, number, closed and idempotency_key, nothing more: {body}"
                     );
-                    ok_notify(true, false)
+                    let (status, raw) = ok_notify(true, replayed);
+                    let mut response: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                    if !unpark.is_null() {
+                        response["unpark"] = unpark.clone();
+                    }
+                    (status, response.to_string())
                 } else {
                     (404, r#"{"error":"unknown_op"}"#.to_owned())
                 }
@@ -313,14 +338,13 @@ fn fleet_notification_returns_a_parked_triage_issue_to_curator() {
             assert!(out.status.success(), "{bin}: {out:?}");
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(
-                stdout.contains("notified issue #12") && stdout.contains("unparked to loom:triage"),
-                "{labels}: {stdout}"
+                stdout.contains("notified issue #12") && stdout.contains(report),
+                "{report}: {stdout}"
             );
-            assert!(!stdout.contains("loom:curated"), "{labels}: {stdout}");
             assert_eq!(
                 attrs.get("loom.output.labels").map(String::as_str),
-                Some(journal),
-                "{labels}: the journal states the transition the contract routes to"
+                journal,
+                "{report}: the journal uses only the broker's confirmed delta"
             );
             assert_eq!(broker.calls().len(), 1, "one call per (dependent, closed)");
             // Only the broker wrote: no comment and no label reached a gh credential.
