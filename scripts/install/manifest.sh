@@ -503,10 +503,27 @@ _verify_installed_tree() {
   # files it would check were already gone by the time anyone read it. Non-quiet
   # puts the '<file> -> <target>' list into the install log itself, while the
   # tree still exists. On the passing path it costs one extra summary line.
+  #
+  # Only exit status 6 is a link verdict. It is EXIT_DANGLING_LINKS in
+  # verify-install.sh (mirrored here as a literal, since that script cannot be
+  # sourced; test-install-verify-tree-links.sh pins the two together). Every
+  # other status means the checker itself stopped early — an environment error,
+  # or 128 and above when it was killed by a signal, as stock macOS bash 3.2
+  # was (SIGTRAP, malloc corruption) part-way through a large install
+  # (#17482). That used to be reported as dangling links, which sent the reader
+  # after a packaging gap that did not exist.
   info "Checking intra-repo links in installed files..."
-  if ./.loom/scripts/verify-install.sh check-links; then
+  local links_status=0
+  ./.loom/scripts/verify-install.sh check-links || links_status=$?
+  if [[ "$links_status" -eq 0 ]]; then
     success "All intra-repo links resolve"
-  else
+  elif [[ "$links_status" -eq 6 ]]; then
     error "Some intra-repo links in installed files are dangling (listed above, as '<installed file> -> <unresolvable target>'). Re-run with LOOM_INSTALL_KEEP_WORKTREE=1 to keep the install worktree for inspection."
+  else
+    local killed_by=""
+    if [[ "$links_status" -ge 128 ]]; then
+      killed_by=" (killed by signal $((links_status - 128)))"
+    fi
+    error "Link checker failed (exit $links_status): .loom/scripts/verify-install.sh stopped$killed_by before it could check every link. This is a checker failure, not a link result; the checker's own output above says why. Re-run with LOOM_INSTALL_KEEP_WORKTREE=1 to keep the install worktree for inspection."
   fi
 }

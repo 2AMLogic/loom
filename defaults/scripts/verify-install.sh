@@ -186,7 +186,8 @@ ${BOLD}EXIT CODES:${NC}
          files, or a broken managed symlink (missing, repointed, dangling)
     2    Invalid arguments
     3    Manifest not found (verify mode)
-    4    Environment error (not a git repo, no SHA command)
+    4    Environment error (not a git repo, no SHA command, or check-links
+         could not extract the link targets)
     5    Manifest schema outdated (verify mode) — run generate
     6    Dangling intra-repo link(s) found (check-links mode)
 
@@ -584,56 +585,116 @@ collect_tracked_links_nul() {
 # only the intra-repo filesystem path.
 # ----------------------------------------------------------------------------
 
-# Print `file` with fenced code-block lines (the fence markers and everything
-# between them) removed. Same rule as scripts/check-dangling-links.sh's awk
-# pass — a line matching ^[[:space:]]*(```|~~~) toggles fence state — so the
-# source-tree and installed-tree link checkers agree (one mechanism per
-# behaviour). An unterminated fence at EOF treats the rest as fenced. A link
-# inside a fence is an illustrative example: the installer cannot know what a
-# consumer's fenced template illustrates, so it is not resolved (#14134).
-strip_fenced_lines() {
-    awk '
-        /^[[:space:]]*(```|~~~)/ { infence = 1 - infence; next }
-        !infence { print }
-    ' "$1" 2>/dev/null
-}
-
-# Extract every link target referenced by `file`, one per output line.
-# Jq-free (grep/sed/awk only) — this check runs unconditionally at install
-# time, same dependency policy as cmd_generate. Fenced code blocks are skipped
-# for both extraction forms (see strip_fenced_lines).
-extract_link_targets() {
-    local file="$1"
-    {
-        # Markdown links: [text](target) — keep the ()-body only. A trailing
-        # ` "title"` (rare in this repo, but cheap to strip) is dropped too.
-        # `|| true` guards each block independently: under `set -e -o
-        # pipefail` (active script-wide), a file with zero matches for one
-        # extraction form makes that grep exit 1, and pipefail propagates
-        # that non-zero status to the pipeline — which would abort this
-        # function (and skip the *other* extraction block entirely) for any
-        # file that has, say, backtick-only refs but no markdown-style
-        # links. A file legitimately having zero targets of one form is not
-        # an error (#4147).
-        strip_fenced_lines "$file" \
-            | grep -oE '\]\([^)]+\)' \
-            | sed -E 's/^\]\(//; s/\)$//; s/ "[^"]*"$//' \
-            || true
-        # Backtick-only install-rooted paths, e.g. `.loom/docs/build-gate.md`
-        # or `.claude/roles/foo.md#anchor` — never wrapped in [...]().
-        # The path-segment character class deliberately excludes glob (`*`)
-        # and placeholder (`<name>`) characters, e.g. `.loom/roles/*.md` or
-        # `.loom/roles/<name>.md` in prose about the role-file convention —
-        # neither is a literal link target to resolve. Lines whose prose is
-        # instructing the READER to create the file (`Create \`....md\``) are
-        # tutorial placeholders, not packaging references, and are excluded
-        # (see e.g. `.loom-README.md`'s "Create `.loom/roles/my-role.md`:").
-        strip_fenced_lines "$file" \
-            | grep -viE '\bcreate\b' \
-            | grep -oE '`\.(loom|claude|codex|github)/[A-Za-z0-9_./-]+\.md(#[A-Za-z0-9_-]+)?`' \
-            | sed -E 's/^`//; s/`$//' \
-            || true
-    }
+# Append one record per intra-repo link target of the given files to the
+# records file `name`: "<n><TAB><target>", n being the file's 1-based position
+# among the file arguments and target the link target verbatim. Per file the
+# records keep the order the per-file extraction used to print: every
+# markdown link of the file, then every backtick-only path.
+#
+# Jq-free (awk only) — this check runs unconditionally at install time, same
+# dependency policy as cmd_generate.
+#
+# One awk process per batch of files, not one pipeline per file (#17482). The
+# per-file form opened a process substitution per file inside the loop, and
+# bash 3.2.57 (stock macOS) keeps the descriptor of each one open for the rest
+# of the loop: one more per file, until the descriptor limit is hit — at the
+# macOS default of 256, by the 248th file. Past that point the check reads
+# garbage (false dangling links, or a false pass after too few files), and on
+# macOS the shell itself died with SIGTRAP (libmalloc free-block corruption).
+# Extraction now costs a constant number of processes and file descriptors
+# however many files are checked.
+#
+# Operands arrive as "k=<n>" / <file> pairs: an awk operand of the form
+# name=value is an assignment performed when awk reaches it, so k always
+# names the file being read and no path is ever part of a record — a file
+# name containing a newline cannot split one (#16865). Files go in bounded
+# batches so the argument list stays far below every platform's ARG_MAX.
+#
+# Fenced code blocks are skipped for both forms. Same rule as
+# scripts/check-dangling-links.sh's awk pass — a line matching
+# ^[[:space:]]*(```|~~~) toggles fence state — so the source-tree and
+# installed-tree link checkers agree (one mechanism per behaviour). An
+# unterminated fence at EOF treats the rest as fenced. A link inside a fence
+# is an illustrative example: the installer cannot know what a consumer's
+# fenced template illustrates, so it is not resolved (#14134).
+#
+# A file with no target of one extraction form simply yields no record of
+# that form: zero matches is not an error (#4147).
+#
+# Returns non-zero when an awk pass fails. The records file then holds a
+# partial extraction, which the caller must not resolve.
+emit_link_targets() {
+    local records="$1" root="$2"
+    shift 2
+    local files=("$@")
+    local per_batch=200 first=0 i
+    local batch=()
+    while [[ "$first" -lt "${#files[@]}" ]]; do
+        batch=()
+        for (( i = first; i < first + per_batch && i < ${#files[@]}; i++ )); do
+            batch+=("k=$((i + 1))" "$root/${files[i]}")
+        done
+        # C locale: byte-wise extraction whatever the user's locale, so the
+        # result is the same on every host and matches the byte strings the
+        # records loop below reads back.
+        LC_ALL=C awk '
+            BEGIN {
+                # Markdown links: [text](target) — the ()-body only. A
+                # trailing ` "title"` (rare in this repo, but cheap to
+                # strip) is dropped too.
+                title_re = " \"[^\"]*\"$"
+                # Backtick-only install-rooted paths, e.g.
+                # `.loom/docs/build-gate.md` or `.claude/roles/foo.md#anchor`
+                # — never wrapped in [...](). The path-segment character
+                # class deliberately excludes glob (`*`) and placeholder
+                # (`<name>`) characters, e.g. `.loom/roles/*.md` or
+                # `.loom/roles/<name>.md` in prose about the role-file
+                # convention — neither is a literal link target to resolve.
+                backtick_re = "`\\.(loom|claude|codex|github)/[A-Za-z0-9_./-]+\\.md(#[A-Za-z0-9_-]+)?`"
+                # Lines whose prose instructs the READER to create the file
+                # (a "Create" line that names the path, as in the role-file
+                # tutorial of the README) are tutorial placeholders, not
+                # packaging references, and are excluded for the backtick
+                # form: the word "create", any case.
+                create_re = "(^|[^A-Za-z0-9_])create([^A-Za-z0-9_]|$)"
+                backtick_only = ""
+            }
+            # k names the file being read. The previous file is complete:
+            # emit its backtick-only paths after its markdown links.
+            FNR == 1 {
+                infence = 0
+                printf "%s", backtick_only
+                backtick_only = ""
+            }
+            /^[[:space:]]*(```|~~~)/ { infence = 1 - infence; next }
+            infence { next }
+            {
+                # Each ](...) on the line ends at the first ")" after it.
+                rest = $0
+                while ((p = index(rest, "](")) > 0) {
+                    rest = substr(rest, p + 2)
+                    q = index(rest, ")")
+                    if (q == 0) break
+                    if (q > 1) {
+                        target = substr(rest, 1, q - 1)
+                        sub(title_re, "", target)
+                        print k "\t" target
+                    }
+                    rest = substr(rest, q + 1)
+                }
+                if (tolower($0) ~ create_re) next
+                rest = $0
+                while (match(rest, backtick_re)) {
+                    path = substr(rest, RSTART + 1, RLENGTH - 2)
+                    backtick_only = backtick_only k "\t" path "\n"
+                    rest = substr(rest, RSTART + RLENGTH)
+                }
+            }
+            END { printf "%s", backtick_only }
+        ' "${batch[@]}" >> "$records" || return $?
+        first=$i
+    done
+    return 0
 }
 
 # Resolve a single `target` (as found in `source_rel`, a repo-root-relative
@@ -679,25 +740,55 @@ resolve_link_target() {
 }
 
 # Check every intra-repo link in every installed .md file. Prints a summary
-# (unless --quiet) and returns EXIT_OK or EXIT_DANGLING_LINKS.
+# (unless --quiet) and returns EXIT_OK, EXIT_DANGLING_LINKS, or
+# EXIT_ENV_ERROR when the link targets cannot be extracted (no link is
+# reported as dangling or resolved on a failed extraction).
 cmd_check_links() {
     local quiet="${1:-}"
     local root
     root=$(find_repo_root) || return $EXIT_ENV_ERROR
 
+    # The files to check, in collect order. An array rather than a stream so
+    # that each extracted link record can name its file by position
+    # (emit_link_targets).
     local dangling=()
     local checked=0
-    local rel target
+    local md_files=()
+    local rel
     while IFS= read -r -d '' rel; do
         [[ -z "$rel" ]] && continue
         [[ "$rel" == *.md ]] || continue
         [[ -f "$root/$rel" ]] || continue
         checked=$((checked + 1))
-        while IFS= read -r target; do
-            [[ -z "$target" ]] && continue
-            resolve_link_target "$root" "$rel" "$target" || dangling+=("$rel -> $target")
-        done < <(extract_link_targets "$root/$rel")
+        md_files+=("$rel")
     done < <(collect_tracked_files_nul "$root")
+
+    if [[ ${#md_files[@]} -gt 0 ]]; then
+        local records status=0
+        records=$(mktemp "${TMPDIR:-/tmp}/loom-check-links.XXXXXX") || {
+            echo "Error: cannot create a temporary file under ${TMPDIR:-/tmp} for the link check" >&2
+            return $EXIT_ENV_ERROR
+        }
+        emit_link_targets "$records" "$root" "${md_files[@]}" || status=$?
+        if [[ "$status" -eq 0 ]]; then
+            # C locale for `read` (as in emit_sorted_unique_nul): in a
+            # multibyte locale a truncated character ending a line reads as
+            # incomplete, and the newline after it is swallowed into the record.
+            local LC_ALL=C
+            local line idx target
+            while IFS= read -r line; do
+                idx="${line%%$'\t'*}"
+                target="${line#*$'\t'}"
+                resolve_link_target "$root" "${md_files[idx-1]}" "$target" \
+                    || dangling+=("${md_files[idx-1]} -> $target")
+            done < "$records"
+        fi
+        rm -f -- "$records"
+        if [[ "$status" -ne 0 ]]; then
+            echo "Error: could not extract the intra-repo link targets (awk exit $status); no link was checked" >&2
+            return $EXIT_ENV_ERROR
+        fi
+    fi
 
     if [[ ${#dangling[@]} -eq 0 ]]; then
         if [[ "$quiet" != "--quiet" ]]; then
