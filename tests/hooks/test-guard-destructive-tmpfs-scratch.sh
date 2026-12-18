@@ -102,22 +102,24 @@ mkdir -p "$TMPFS_EMPTY_CARGO_HOME"
 
 # run_guard_tmpfs <cmd> <cwd> [ENV=VALUE...]
 # Runs the guard with the fixture mount table plus any extra assignments.
+# Keep the exit status and the stdout verdict independent of diagnostics.
+TMPFS_STDERR="$TMPFS_WORK/hook.stderr"
 run_guard_tmpfs() {
     local cmd="$1" cwd="${2:-$TMPFS_CWD}"
     shift 2
     make_input "$cmd" "$cwd" \
         | env REPO_GUARD_MOUNTS_FILE="$TMPFS_FIXTURE_MOUNTS" \
               CARGO_HOME="$TMPFS_EMPTY_CARGO_HOME" \
-              "$@" "$GUARD" 2>&1 || true
+              "$@" "$GUARD" 2>"$TMPFS_STDERR"
 }
 
 # assert_tmpfs_deny <description> <cmd> [cwd] [ENV=VALUE...]
 assert_tmpfs_deny() {
     local description="$1" cmd="$2" cwd="${3:-$TMPFS_CWD}"
     TOTAL=$((TOTAL + 1))
-    local output
-    output=$(run_guard_tmpfs "$cmd" "$cwd" "${@:4}")
-    if jq -e '.hookSpecificOutput | .permissionDecision == "deny" and
+    local output rc=0
+    output=$(run_guard_tmpfs "$cmd" "$cwd" "${@:4}") || rc=$?
+    if [[ "$rc" == 0 ]] && jq -e '.hookSpecificOutput | .permissionDecision == "deny" and
         (.permissionDecisionReason | test("RAM-backed (tmpfs|ramfs) mount"))' <<< "$output" >/dev/null 2>&1; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
@@ -126,7 +128,8 @@ assert_tmpfs_deny() {
         echo -e "  ${RED}FAIL${NC}: $description"
         echo -e "       Command: $cmd (cwd: $cwd)"
         echo -e "       Expected: deny"
-        echo -e "       Got: $output"
+        echo -e "       Got (exit $rc): $output"
+        cat "$TMPFS_STDERR"
     fi
 }
 
@@ -134,9 +137,9 @@ assert_tmpfs_deny() {
 assert_tmpfs_allow() {
     local description="$1" cmd="$2" cwd="${3:-$TMPFS_CWD}"
     TOTAL=$((TOTAL + 1))
-    local output
-    output=$(run_guard_tmpfs "$cmd" "$cwd" "${@:4}")
-    if ! echo "$output" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
+    local output rc=0
+    output=$(run_guard_tmpfs "$cmd" "$cwd" "${@:4}") || rc=$?
+    if [[ "$rc" == 0 && -z "$output" ]]; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
@@ -144,9 +147,45 @@ assert_tmpfs_allow() {
         echo -e "  ${RED}FAIL${NC}: $description"
         echo -e "       Command: $cmd (cwd: $cwd)"
         echo -e "       Expected: allow (no decision)"
-        echo -e "       Got: $output"
+        echo -e "       Got (exit $rc): $output"
+        cat "$TMPFS_STDERR"
     fi
 }
+
+# Exercise the actual assertion with a hook that either crashes or emits
+# invalid stdout. Neither case can be mistaken for a successful silent allow.
+ASSERTION_HOOK="$TMPFS_WORK/assertion-hook"
+cat > "$ASSERTION_HOOK" <<'STUB'
+#!/usr/bin/env bash
+cat >/dev/null
+case "$FIXTURE_VERDICT" in
+    crash) echo "simulated hook failure" >&2; exit 42 ;;
+    invalid) echo "not JSON"; exit 0 ;;
+    deny) echo '{"hookSpecificOutput":{"permissionDecision":"deny"}}'; exit 0 ;;
+    allow) exit 0 ;;
+esac
+STUB
+chmod +x "$ASSERTION_HOOK"
+for fixture_verdict in crash invalid deny allow; do
+    TOTAL=$((TOTAL + 1))
+    if (
+        GUARD="$ASSERTION_HOOK"
+        PASS=0 FAIL=0 TOTAL=0
+        assert_tmpfs_allow "fixture $fixture_verdict" 'cargo build' "$TMPFS_CWD" "FIXTURE_VERDICT=$fixture_verdict"
+        if [[ "$fixture_verdict" == allow ]]; then
+            [[ "$PASS" == 1 && "$FAIL" == 0 ]]
+        else
+            [[ "$PASS" == 0 && "$FAIL" == 1 ]]
+        fi
+    ) > "$TMPFS_WORK/assertion-result"; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: allow assertion handles $fixture_verdict"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: allow assertion handles $fixture_verdict"
+        cat "$TMPFS_WORK/assertion-result"
+    fi
+done
 
 # make_tmpfs_repo <config-json> — a git repo in the owned fixture root
 # whose .loom/config.json holds the given JSON. Echoes
@@ -442,38 +481,23 @@ assert_tmpfs_allow "an absolute target-dir on the cwd's own RAM mount is exempt"
 
 # Unmeasurable must not deny: no /proc/mounts (macOS, a sandbox that hides
 # it) means NO OPINION. Checked FIRST, before any config is read.
-TOTAL=$((TOTAL + 1))
-_tmpfs_out=$(run_guard_tmpfs "CARGO_TARGET_DIR=/dev/shm/x cargo build" "$TMPFS_CWD" \
-    REPO_GUARD_MOUNTS_FILE="$TMPFS_WORK/no-such-mount-table")
-if ! echo "$_tmpfs_out" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
-    PASS=$((PASS + 1))
-    echo -e "  ${GREEN}PASS${NC}: an absent mount table is silent (no /proc/mounts => no opinion)"
-else
-    FAIL=$((FAIL + 1))
-    echo -e "  ${RED}FAIL${NC}: an absent mount table is silent (no /proc/mounts => no opinion)"
-    echo -e "       Got: $_tmpfs_out"
-fi
+assert_tmpfs_allow "an absent mount table is silent (no /proc/mounts => no opinion)" \
+    "CARGO_TARGET_DIR=/dev/shm/x cargo build" "$TMPFS_CWD" \
+    REPO_GUARD_MOUNTS_FILE="$TMPFS_WORK/no-such-mount-table"
 
-TOTAL=$((TOTAL + 1))
 _tmpfs_unreadable="$TMPFS_WORK/unreadable-mounts"
 printf 'tmpfs /dev/shm tmpfs rw 0 0\n' > "$_tmpfs_unreadable"
 chmod 000 "$_tmpfs_unreadable" 2>/dev/null || true
 if [[ -r "$_tmpfs_unreadable" ]]; then
     # Running as root (or on a filesystem that ignores mode bits): the chmod
     # cannot make the file unreadable, so this case cannot be staged.
+    TOTAL=$((TOTAL + 1))
     PASS=$((PASS + 1))
     echo -e "  ${GREEN}PASS${NC}: an unreadable mount table is silent (SKIPPED: cannot revoke read access here)"
 else
-    _tmpfs_out=$(run_guard_tmpfs "CARGO_TARGET_DIR=/dev/shm/x cargo build" "$TMPFS_CWD" \
-        REPO_GUARD_MOUNTS_FILE="$_tmpfs_unreadable")
-    if ! echo "$_tmpfs_out" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
-        PASS=$((PASS + 1))
-        echo -e "  ${GREEN}PASS${NC}: an unreadable mount table is silent"
-    else
-        FAIL=$((FAIL + 1))
-        echo -e "  ${RED}FAIL${NC}: an unreadable mount table is silent"
-        echo -e "       Got: $_tmpfs_out"
-    fi
+    assert_tmpfs_allow "an unreadable mount table is silent" \
+        "CARGO_TARGET_DIR=/dev/shm/x cargo build" "$TMPFS_CWD" \
+        REPO_GUARD_MOUNTS_FILE="$_tmpfs_unreadable"
 fi
 chmod 644 "$_tmpfs_unreadable" 2>/dev/null || true
 
@@ -878,11 +902,132 @@ assert_tmpfs_deny "a RAM-backed target in a padded CRLF table still denies" \
 assert_tmpfs_deny "a literal config write recognizes a padded CRLF table" \
     "printf '[ build ]\r\ntarget-dir = \"/dev/shm/replacement\"\r\n' > .cargo/config.toml" "$TMPFS_CFG/table"
 
+# Included files have the same precedence as Cargo: later includes win,
+# the containing file overrides its includes, and relative target paths
+# are anchored at the parent of the directory of the supplying file.
+INCLUDE_REPO="$TMPFS_CFG/includes"
+mkdir -p "$INCLUDE_REPO/.cargo/nested" "$INCLUDE_REPO/src"
+printf '[package]\nname = "guard-includes"\nversion = "0.0.0"\n' > "$INCLUDE_REPO/Cargo.toml"
+printf 'fn main() {}\n' > "$INCLUDE_REPO/src/main.rs"
+printf 'tmpfs %s tmpfs rw 0 0\n' "$fixture_mount/cfg/includes/.cargo/nested-ram" >> "$TMPFS_FIXTURE_MOUNTS"
+printf 'build.target-dir = "target"\n' > "$INCLUDE_REPO/.cargo/outputs.toml"
+printf 'build.target-dir = "/dev/shm/included"\n' > "$INCLUDE_REPO/.cargo/ram.toml"
+printf 'build.target-dir = "nested-ram"\n' > "$INCLUDE_REPO/.cargo/nested/outputs.toml"
+printf 'include = ["nested/outputs.toml"]\n' > "$INCLUDE_REPO/.cargo/chain.toml"
+# The second iteration explicitly forces the rolling-upgrade Python path,
+# independent of the binary on PATH. Its stdin includes a UTF-8 BOM.
+for parser in loom-daemon "$TMPFS_WORK/no-daemon"; do
+    printf 'include = ["outputs.toml"]\n' > "$INCLUDE_REPO/.cargo/config.toml"
+    if command -v cargo >/dev/null 2>&1; then
+        metadata=$(cd "$INCLUDE_REPO" && CARGO_HOME="$TMPFS_CFG/home" cargo metadata --offline --no-deps --format-version 1)
+        jq -e --arg target "$INCLUDE_REPO/target" '.target_directory == $target' <<< "$metadata" >/dev/null
+    fi
+    assert_tmpfs_allow "an included project target wins over the RAM-backed Cargo home ($parser)" \
+        'cargo build --offline' "$INCLUDE_REPO" CARGO_HOME="$TMPFS_CFG/home" LOOM_DAEMON_SELF_BIN="$parser"
+
+    printf 'include = ["outputs.toml"]\n' > "$INCLUDE_REPO/.cargo/override.toml"
+    assert_tmpfs_allow "an explicit config file resolves its included disk target ($parser)" \
+        'cargo build --config .cargo/override.toml' "$INCLUDE_REPO" CARGO_HOME="$TMPFS_CFG/home" LOOM_DAEMON_SELF_BIN="$parser"
+    assert_tmpfs_allow "an inline include resolves from the Cargo invocation directory ($parser)" \
+        "cargo build --config 'include = [\".cargo/outputs.toml\"]'" "$INCLUDE_REPO" \
+        CARGO_HOME="$TMPFS_CFG/home" LOOM_DAEMON_SELF_BIN="$parser"
+
+    printf 'include = ["ram.toml", "outputs.toml"]\n' > "$INCLUDE_REPO/.cargo/config.toml"
+    assert_tmpfs_allow "a later include wins over an earlier RAM target ($parser)" \
+        'cargo build' "$INCLUDE_REPO" LOOM_DAEMON_SELF_BIN="$parser"
+
+    printf 'include = ["outputs.toml", "ram.toml"]\n' > "$INCLUDE_REPO/.cargo/config.toml"
+    assert_tmpfs_deny "a later RAM include wins over an earlier disk target ($parser)" \
+        'cargo build' "$INCLUDE_REPO" LOOM_DAEMON_SELF_BIN="$parser"
+
+    printf 'include = ["chain.toml"]\n' > "$INCLUDE_REPO/.cargo/config.toml"
+    if command -v cargo >/dev/null 2>&1; then
+        metadata=$(cd "$INCLUDE_REPO" && CARGO_HOME="$TMPFS_CFG/home" cargo metadata --offline --no-deps --format-version 1)
+        jq -e --arg target "$INCLUDE_REPO/.cargo/nested-ram" '.target_directory == $target' <<< "$metadata" >/dev/null
+    fi
+    assert_tmpfs_deny "a recursive include anchors the target relative to its own file ($parser)" \
+        'cargo build' "$INCLUDE_REPO" LOOM_DAEMON_SELF_BIN="$parser"
+    TOTAL=$((TOTAL + 1))
+    include_message=$(run_guard_tmpfs 'cargo build' "$INCLUDE_REPO" LOOM_DAEMON_SELF_BIN="$parser" \
+        | jq -er '.hookSpecificOutput.permissionDecisionReason' 2>/dev/null) || include_message=""
+    if [[ "$include_message" == *"$INCLUDE_REPO/.cargo/nested/outputs.toml"* ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: the included config deny names the supplying file ($parser)"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: the included config deny names the supplying file ($parser): $include_message"
+    fi
+
+    printf 'include = ["ram.toml"]\n[build]\ntarget-dir = "target"\njobs = 1\n' > "$INCLUDE_REPO/.cargo/config.toml"
+    assert_tmpfs_allow "the containing config overrides an included RAM target ($parser)" \
+        'cargo build' "$INCLUDE_REPO" LOOM_DAEMON_SELF_BIN="$parser"
+
+    printf 'include = [{ path = "not-created.toml", optional = true }, { path = "outputs.toml" }]\n' > "$INCLUDE_REPO/.cargo/config.toml"
+    assert_tmpfs_allow "a missing optional include does not shadow a later project target ($parser)" \
+        'cargo build' "$INCLUDE_REPO" CARGO_HOME="$TMPFS_CFG/home" LOOM_DAEMON_SELF_BIN="$parser"
+
+    printf '\357\273\277[build]\ntarget-dir = "target"\njobs = 1\n' > "$INCLUDE_REPO/.cargo/config.toml"
+    assert_tmpfs_allow "a UTF-8 BOM preserves a disk project target over a RAM home ($parser)" \
+        'cargo build' "$INCLUDE_REPO" CARGO_HOME="$TMPFS_CFG/home" LOOM_DAEMON_SELF_BIN="$parser"
+    printf '\357\273\277build.target-dir = "/dev/shm/bom"\n' > "$INCLUDE_REPO/.cargo/config.toml"
+    assert_tmpfs_deny "a UTF-8 BOM preserves a RAM target ($parser)" \
+        'cargo build' "$INCLUDE_REPO" LOOM_DAEMON_SELF_BIN="$parser"
+
+    printf 'include = ["ram.toml"]\n' > "$INCLUDE_REPO/.cargo/config.toml"
+    assert_tmpfs_allow "an inline include sees the literal replacement of its config ($parser)" \
+        "printf '[build]\\ntarget-dir = \"target\"\\njobs = 1\\n' > .cargo/ram.toml && cargo build --config 'include = [\".cargo/ram.toml\"]'" \
+        "$INCLUDE_REPO" CARGO_HOME="$TMPFS_CFG/home" LOOM_DAEMON_SELF_BIN="$parser"
+    assert_tmpfs_allow "the build sees a multi-key replacement of an included file ($parser)" \
+        "printf '[build]\\ntarget-dir = \"target\"\\njobs = 1\\n' > .cargo/ram.toml && cargo build" \
+        "$INCLUDE_REPO" CARGO_HOME="$TMPFS_CFG/home" LOOM_DAEMON_SELF_BIN="$parser"
+
+    for invalid_include in 'include = ["missing.toml"]' 'include = ["config.toml"]'; do
+        printf '%s\n' "$invalid_include" > "$INCLUDE_REPO/.cargo/config.toml"
+        TOTAL=$((TOTAL + 1))
+        parse_failure=$(run_guard_tmpfs 'cargo build' "$INCLUDE_REPO" LOOM_DAEMON_SELF_BIN="$parser") || parse_failure=""
+        if jq -e '.hookSpecificOutput | .permissionDecision == "deny" and (.permissionDecisionReason | contains("masker-failed"))' \
+            <<< "$parse_failure" >/dev/null 2>&1; then
+            PASS=$((PASS + 1))
+            echo -e "  ${GREEN}PASS${NC}: required include failure remains a parser failure ($parser, $invalid_include)"
+        else
+            FAIL=$((FAIL + 1))
+            echo -e "  ${RED}FAIL${NC}: required include failure remains a parser failure ($parser, $invalid_include): $parse_failure"
+        fi
+    done
+done
+
 # The hook sees the pre-command config. Only a proven full replacement can
 # change the target it checks for a subsequent build.
 repair_config="printf '[build]\ntarget-dir = \"target\"\n' > .cargo/config.toml"
 assert_tmpfs_allow "Cargo sees a literal config replacement before its build" \
     "$repair_config && cargo build --offline" "$TMPFS_CFG/repo"
+for parser in loom-daemon "$TMPFS_WORK/no-daemon"; do
+    assert_tmpfs_allow "Cargo sees the entire multi-key replacement ($parser)" \
+        "printf '[build]\\ntarget-dir = \"target\"\\njobs = 1\\n' > .cargo/config.toml && cargo build --offline" \
+        "$TMPFS_CFG/repo" LOOM_DAEMON_SELF_BIN="$parser"
+    assert_tmpfs_allow "a complete literal inline-table config replaces the RAM target ($parser)" \
+        "printf 'build = { jobs = 1, target-dir = \"target\" }\\n' > .cargo/config.toml && cargo build" \
+        "$TMPFS_CFG/repo" LOOM_DAEMON_SELF_BIN="$parser"
+    assert_tmpfs_allow "a literal document can remove the RAM target altogether ($parser)" \
+        "printf '[build]\\njobs = 1\\n' > .cargo/config.toml && cargo build" \
+        "$TMPFS_CFG/repo" LOOM_DAEMON_SELF_BIN="$parser"
+    assert_tmpfs_deny "a replacement without a target still falls back to Cargo home ($parser)" \
+        "printf '[build]\\njobs = 1\\n' > .cargo/config.toml && cargo build" \
+        "$TMPFS_CFG/repo" CARGO_HOME="$TMPFS_CFG/home" LOOM_DAEMON_SELF_BIN="$parser"
+    assert_tmpfs_allow "printf percent data survives the config preview record ($parser)" \
+        "printf 'build.target-dir = \"%s\"\\n' 'disk%0A' > .cargo/config.toml && cargo build" \
+        "$TMPFS_CFG/repo" LOOM_DAEMON_SELF_BIN="$parser"
+    assert_tmpfs_deny "a complete replacement that selects RAM is still denied ($parser)" \
+        "printf 'build = { jobs = 1, target-dir = \"/dev/shm/replacement\" }\\n' > .cargo/config.toml && cargo build" \
+        "$TMPFS_CFG/ondisk" LOOM_DAEMON_SELF_BIN="$parser"
+done
+mkdir -p "$TMPFS_CFG/link-preview/.cargo"
+ln -s ../new.toml "$TMPFS_CFG/link-preview/.cargo/config.toml"
+for parser in loom-daemon "$TMPFS_WORK/no-daemon"; do
+    assert_tmpfs_allow "a literal replacement creates the target of a dangling config symlink ($parser)" \
+        "$repair_config && cargo build" "$TMPFS_CFG/link-preview" \
+        CARGO_HOME="$TMPFS_CFG/home" LOOM_DAEMON_SELF_BIN="$parser"
+done
 mkdir -p "$TMPFS_CFG/plain/.cargo"
 assert_tmpfs_allow "a new project config can shadow a RAM-backed home before the build" \
     "$repair_config && cargo build --offline" "$TMPFS_CFG/plain" CARGO_HOME="$TMPFS_CFG/home"
@@ -928,17 +1073,9 @@ assert_tmpfs_deny "the cargo invocation is found in a later shell segment too" \
     "cd $TMPFS_CWD && cargo build" "$TMPFS_CWD" CARGO_TARGET_DIR=/dev/shm/x
 
 # Unmeasurable must not deny, unchanged for the ambient shape.
-TOTAL=$((TOTAL + 1))
-_tmpfs_out=$(run_guard_tmpfs "cargo build" "$TMPFS_CWD" \
-    REPO_GUARD_MOUNTS_FILE="$TMPFS_WORK/no-such-mount-table" CARGO_TARGET_DIR=/dev/shm/x)
-if ! echo "$_tmpfs_out" | jq -e '.hookSpecificOutput.permissionDecision' >/dev/null 2>&1; then
-    PASS=$((PASS + 1))
-    echo -e "  ${GREEN}PASS${NC}: an absent mount table is silent for the ambient shape too"
-else
-    FAIL=$((FAIL + 1))
-    echo -e "  ${RED}FAIL${NC}: an absent mount table is silent for the ambient shape too"
-    echo -e "       Got: $_tmpfs_out"
-fi
+assert_tmpfs_allow "an absent mount table is silent for the ambient shape too" \
+    "cargo build" "$TMPFS_CWD" \
+    REPO_GUARD_MOUNTS_FILE="$TMPFS_WORK/no-such-mount-table" CARGO_TARGET_DIR=/dev/shm/x
 
 # The already-in-RAM exemption applies to the ambient shape as well.
 assert_tmpfs_allow "an ambient export under the cwd's own RAM mount is exempt" \
@@ -1067,40 +1204,41 @@ run_dispatch() {
     make_input "$cmd" "$repo" \
         | env LOOM_PROJECT_ROOT="$repo" REPO_GUARD_MOUNTS_FILE="$TMPFS_FIXTURE_MOUNTS" \
               CARGO_HOME="$TMPFS_EMPTY_CARGO_HOME" "$@" \
-              bash "$repo/.loom/hooks/guard-destructive.sh" 2>/dev/null || true
+              bash "$repo/.loom/hooks/guard-destructive.sh" 2>"$TMPFS_STDERR"
 }
 
-# assert_dispatch <verdict: deny|allow> <description> <output> [reason text]
+# assert_dispatch <verdict: deny|allow> <description> <repo> <cmd> <reason text> [ENV=VALUE...]
 # The dispatcher is wired exactly as in a consumer repo, so its verdict is
 # read the way Claude Code reads it: no output at all means allow.
 assert_dispatch() {
-    local want="$1" description="$2" out="$3" reason="${4:-}" got="allow"
+    local want="$1" description="$2" repo="$3" cmd="$4" reason="$5" got="allow" out rc=0
     TOTAL=$((TOTAL + 1))
+    out=$(run_dispatch "$repo" "$cmd" "${@:6}") || rc=$?
     if [[ -n "$out" ]]; then
-        got="$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null)"
-        [[ -n "$got" ]] || got="unparseable"
+        got="$(jq -er '.hookSpecificOutput.permissionDecision' <<< "$out" 2>/dev/null)" || got="unparseable"
     fi
-    if [[ "$got" == "$want" && ( -z "$reason" || "$out" == *"$reason"* ) ]]; then
+    if [[ "$rc" == 0 && "$got" == "$want" && ( -z "$reason" || "$out" == *"$reason"* ) ]]; then
         PASS=$((PASS + 1))
         echo -e "  ${GREEN}PASS${NC}: $description"
     else
         FAIL=$((FAIL + 1))
         echo -e "  ${RED}FAIL${NC}: $description"
         echo -e "       Expected: $want"
-        echo -e "       Got: $out"
+        echo -e "       Got (exit $rc): $out"
+        cat "$TMPFS_STDERR"
     fi
 }
 
 # Standalone-Loom repo: no Repo Skills at all -> the vendored path runs.
 DSP_REPO="$(make_dispatch_repo)"
 assert_dispatch deny "standalone-Loom repo: the tmpfs assignment denies through the dispatcher" \
-    "$(run_dispatch "$DSP_REPO" "$TMPFS_INCIDENT")"
+    "$DSP_REPO" "$TMPFS_INCIDENT" ""
 
 assert_dispatch allow "standalone-Loom repo: a disk-backed assignment stays silent through the dispatcher" \
-    "$(run_dispatch "$DSP_REPO" "CARGO_TARGET_DIR=$DSP_REPO/target cargo build")"
+    "$DSP_REPO" "CARGO_TARGET_DIR=$DSP_REPO/target cargo build" ""
 
 assert_dispatch allow "standalone-Loom repo: the toggle disables the category through the dispatcher" \
-    "$(run_dispatch "$DSP_REPO" "$TMPFS_INCIDENT" REPO_GUARD_TMPFS_SCRATCH=0)"
+    "$DSP_REPO" "$TMPFS_INCIDENT" "" REPO_GUARD_TMPFS_SCRATCH=0
 
 # This synthetic canonical hook passes the version and write-confinement
 # probes and fails probe (c), which requires the search and jq-mask markers.
@@ -1163,7 +1301,7 @@ if [[ -n "${LOOM_GUARD_SUPERSET_CANONICAL:-}" ]]; then
         cp "$LOOM_GUARD_SUPERSET_CANONICAL" "$canonical_dir/guard-destructive.sh"
         copy_quick_install_hooks "$quick_repo"
         assert_dispatch deny "Quick Install ($install_mode) retains the vendored tmpfs guard with pinned Repo Skills" \
-            "$(run_dispatch "$quick_repo" "$TMPFS_INCIDENT")" 'guards.tmpfsScratch:false in .loom/config.json'
+            "$quick_repo" "$TMPFS_INCIDENT" 'guards.tmpfsScratch:false in .loom/config.json'
     done
 fi
 

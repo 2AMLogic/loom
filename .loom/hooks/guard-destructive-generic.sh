@@ -13943,28 +13943,6 @@ function cargo_toml_target(line, fragment,   value) {
     return value
 }
 
-# A replacement can supersede the on-disk value only when the complete
-# payload proves a single literal target. Other TOML constructs still go
-# through the ordinary write scan.
-function cargo_replacement_target(payload,   lines, count, k, line, target) {
-    if (payload ~ /[\\$`]/) return ""
-    cargo_toml_table = cargo_toml_in_build = 0
-    count = split(payload, lines, "\n")
-    for (k = 1; k <= count; k++) {
-        line = lines[k]
-        sub(/\r$/, "", line)
-        if (line ~ /^[ \t]*(#.*)?$/) continue
-        if (line ~ /^[ \t]*\[/ && !cargo_toml_table && target == "") {
-            cargo_toml_target(line, 0)
-            if (!cargo_toml_in_build) return ""
-            continue
-        }
-        if (target != "" || line !~ /=[ \t]*("[^"]*"|\047[^\047]*\047)[ \t]*(#.*)?$/) return ""
-        target = cargo_toml_target(line, 0)
-        if (target == "") return ""
-    }
-    return target
-}
 '
 
 # Decode the literal subset of printf shared by the config write scan and
@@ -19214,61 +19192,141 @@ function cargo_terminal_option(word, before_verb) {
 # in a closer config must not fall through to a lower-priority file.
 _CARGO_TOML_FAILED=3
 _cargo_toml_parse() {
-    local bin="${LOOM_DAEMON_SELF_BIN:-loom-daemon}" rc=0
-    "$bin" guards cargo-target-dir 2>/dev/null || rc=$?
+    local input="$1" bin="${LOOM_DAEMON_SELF_BIN:-loom-daemon}" rc=0
+    shift
+    "$bin" guards cargo-target-dir "$@" <<< "$input" 2>/dev/null || rc=$?
     case "$rc" in
         0) return 0 ;;
         2|126|127) ;;  # older daemon or a shell-only checkout
         *) return "$_CARGO_TOML_FAILED" ;;
     esac
     # Shell-only checkouts and rolling upgrades can use Python's stdlib
-    # parser with the same exit and output contract.
+    # parser with the same exit, include precedence, and output contract.
+    # Read stdin anew: a failed older daemon may have consumed it.
     python3 -I -c '
+import argparse
+import os
+from pathlib import Path
 import sys
 import tomllib
 
-build = tomllib.load(sys.stdin.buffer).get("build")
-if isinstance(build, dict) and "target-dir" in build:
-    path = build["target-dir"]
-    if not isinstance(path, str) or any(c in path for c in "\0\r\n\x1f"):
-        sys.exit(1)
-    print(path or ".")
-' 2>/dev/null || return "$_CARGO_TOML_FAILED"
+def checked(value):
+    if not isinstance(value, str) or any(c in value for c in "\0\r\n\x1f"):
+        raise ValueError("invalid Cargo config path")
+    return value
+
+def read_config(contents):
+    return tomllib.loads(contents.removeprefix("\ufeff"))
+
+def direct_target(config):
+    build = config.get("build")
+    if isinstance(build, dict) and "target-dir" in build:
+        return checked(build["target-dir"]) or "."
+    return None
+
+def document_target(contents, source, directory, base):
+    config = read_config(contents)
+    target = None
+    includes = config.get("include", [])
+    if not isinstance(includes, list):
+        raise ValueError("Cargo config include must be an array")
+    for include in includes:
+        if isinstance(include, str):
+            path, optional = include, False
+        elif isinstance(include, dict):
+            path, optional = include.get("path"), include.get("optional", False)
+        else:
+            raise ValueError("invalid Cargo config include")
+        if not checked(path).endswith(".toml") or not isinstance(optional, bool):
+            raise ValueError("invalid Cargo config include")
+        included = file_target(directory / path, optional)
+        if included is not None:
+            target = included
+    value = direct_target(config)
+    if value is not None:
+        target = base / value, source
+    return target
+
+def file_target(path, optional=False):
+    path = Path(os.path.normpath(path))
+    try:
+        identity = path.resolve(strict=True)
+    except FileNotFoundError:
+        identity = path.resolve()
+        if identity != replacement:
+            if optional:
+                return None
+            raise
+    if identity in active:
+        raise ValueError("Cargo config include cycle")
+    active.add(identity)
+    try:
+        if identity == replacement:
+            contents = replacement_doc
+        else:
+            if not path.is_file():
+                raise ValueError("Cargo config is not a regular file")
+            contents = path.read_bytes().decode("utf-8")
+        return document_target(contents, path, path.parent, path.parent.parent)
+    finally:
+        active.remove(identity)
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--file", type=Path)
+parser.add_argument("--cwd", type=Path)
+parser.add_argument("--replacement-path", type=Path)
+args = parser.parse_args()
+replacement = args.replacement_path
+active = set()
+contents = sys.stdin.buffer.read().decode("utf-8") if not args.file or replacement else ""
+replacement_doc = contents
+if replacement and args.cwd:
+    contents, replacement_doc = contents.split("\x1f", 1)
+if args.file:
+    target = file_target(args.file.absolute())
+elif args.cwd:
+    target = document_target(contents, None, args.cwd, args.cwd)
+else:
+    value = direct_target(read_config(contents))
+    if value is not None:
+        print(value)
+    target = None
+if target is not None:
+    path, source = target
+    print(checked(str(path)) + "\x1f" + checked(str(source or "")))
+' "$@" <<< "$input" 2>/dev/null || return "$_CARGO_TOML_FAILED"
 }
 
 _cargo_config_is_replacement() {
     [[ -n "$2" ]] && [[ "$(tmpfs_physical_path "$1")" == "$2" ]]
 }
 
+# Read a selected file, returning the effective target and the actual
+# supplying file. An included file may also be the literal replacement.
 _cargo_toml_target_dir_value() {
-    local f="$1"
-    if [[ "$f" != - ]] && _cargo_config_is_replacement "$f" "${2:-}"; then
-        printf '%s\n' "$3"
-        return 0
-    fi
-    [[ "$f" == - || -f "$f" ]] || return 1
-    if [[ "$f" == - ]]; then
-        _cargo_toml_parse
+    local f="$1" replacement="${2:-}" document="${3:-}"
+    [[ -f "$f" ]] || _cargo_config_is_replacement "$f" "$replacement" || return 1
+    if [[ -n "$replacement" ]]; then
+        _cargo_toml_parse "$document" --file "$f" --replacement-path "$replacement"
     else
-        _cargo_toml_parse < "$f" 2>/dev/null || return "$_CARGO_TOML_FAILED"
+        _cargo_toml_parse "" --file "$f"
     fi
 }
 
 # Cargo selects one file per directory: legacy config wins if both exist,
-# even when it has no target-dir. Relative paths are based one level above
-# the config directory (the parent of .cargo or of a custom CARGO_HOME).
-# Print "<path><unit separator><config file>" so the tmpfs guard can name the file.
+# even when it has no target-dir. The parser resolves includes and anchors
+# relative targets to the parent of the supplying config's directory.
+# Print "<path><unit separator><config file>" so the guard can name the file.
 _cargo_config_dir_target_dir() {
-    local config_dir="$1" relative_base="$2" f val
-    shift 2
+    local config_dir="$1" f val
+    shift
     f="${config_dir%/}/config"
     if [[ ! -f "$f" ]] && ! _cargo_config_is_replacement "$f" "${1:-}"; then
         f="${f}.toml"
     fi
     val=$(_cargo_toml_target_dir_value "$f" "$@") || return "$?"
     [[ -n "$val" ]] || return 1
-    [[ "$val" == /* ]] || val="${relative_base%/}/$val"
-    printf '%s\037%s' "$val" "$f"
+    printf '%s' "$val"
 }
 
 # Search ancestor .cargo directories, nearest first. Return 1 when none sets
@@ -19278,7 +19336,7 @@ _cargo_config_walk_up_target_dir() {
     shift
     while [[ -n "$dir" ]]; do
         rc=0
-        _cargo_config_dir_target_dir "${dir%/}/.cargo" "$dir" "$@" || rc=$?
+        _cargo_config_dir_target_dir "${dir%/}/.cargo" "$@" || rc=$?
         [[ "$rc" -ne 1 ]] && return "$rc"
         [[ "$dir" == "/" ]] && break
         dir=$(dirname "$dir")
@@ -19289,11 +19347,10 @@ _cargo_config_walk_up_target_dir() {
 # Lowest-precedence fallback: the user-global config in $CARGO_HOME.
 # Same output and status contract as _cargo_config_walk_up_target_dir.
 _cargo_home_config_target_dir() {
-    local base_cwd="$1" home="${2-${CARGO_HOME:-}}" relative_base
+    local base_cwd="$1" home="${2-${CARGO_HOME:-}}"
     home="${home:-$HOME/.cargo}"
     [[ "$home" == /* ]] || home="$base_cwd/$home"
-    relative_base=$(dirname -- "$home") || return 1
-    _cargo_config_dir_target_dir "$home" "$relative_base" "${@:3}"
+    _cargo_config_dir_target_dir "$home" "${@:3}"
 }
 
 # A non-package clean can clear other projects' artifacts when Cargo uses
@@ -19451,12 +19508,12 @@ _mount_entry_for_path() {
 # directory changes and Cargo config paths against the actual filesystem.
 # The unit-separator records carry a kind followed by its operands:
 # cd (mode, directory), assignment (name, value), cargo/cargo-clean (target source,
-# value, origin, Cargo home, preceding replacement file and target, then
+# value, origin, Cargo home, preceding replacement file and encoded document, then
 # any --config arguments), or subshell enter/leave (no operands).
 # =============================================================================
 tmpfs_command_targets() {
     printf '%s' "$1" | _run_awk_prog -v check_builds="$2" -v check_cleans="$3" \
-        -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDWORD_AWK""$_MASKWS_AWK""$_CARGO_OPTIONS_AWK""$_CARGO_TOML_TARGET_AWK""$_CARGO_CONFIG_PRINTF_AWK"'
+        -- "$_QSPLIT_AWK""$_CDEXPAND_AWK""$_CDWORD_AWK""$_MASKWS_AWK""$_CARGO_OPTIONS_AWK""$_CARGO_CONFIG_PRINTF_AWK"'
     function record_value(value) {
         return !index(value, SEP) && !index(value, "\n")
     }
@@ -19511,15 +19568,19 @@ tmpfs_command_targets() {
     # Only use a successful, complete literal replacement for the next
     # command of an AND-list. The ordinary config write scan covers other
     # producers, appends, and conditional or asynchronous writes.
-    function next_cargo_replacement(toks, m,   file, arg, target) {
+    function next_cargo_replacement(toks, m,   file, arg, document) {
         if (redirect_count != 1 || replacement_word == "" || toks[1] != "printf") return
         file = path_value(replacement_word)
         if (file == "") return
         arg = toks[2] == "--" ? 3 : 2
-        target = cargo_replacement_target(config_printf_text(toks, arg, m, 1))
-        if (target == "" || !record_value(target)) return
+        document = config_printf_text(toks, arg, m, 1)
+        if (document == "" || index(document, SEP)) return
+        # Carry the complete literal TOML document in one scan record.
+        # Escape percent before newlines so decoding is unambiguous.
+        gsub(/%/, "%25", document)
+        gsub(/\n/, "%0A", document)
         replacement_file = file
-        replacement_target = target
+        replacement_document = document
     }
     # Cargo aliases and external subcommands can build. Emit potentially
     # destructive cleans separately from build-target writers.
@@ -19573,9 +19634,9 @@ tmpfs_command_targets() {
         if ("CARGO_HOME" in vars) home = vars["CARGO_HOME"]
         else if ((depth, "CARGO_HOME") in exported) home = exported[depth, "CARGO_HOME"]
         if (!record_value(home)) home = unknown_cwd()
-        if (uncertain) replacement_file = replacement_target = ""
+        if (uncertain) replacement_file = replacement_document = ""
         if (record_value(path))
-            print kind SEP name SEP path SEP origin SEP home SEP replacement_file SEP replacement_target configs
+            print kind SEP name SEP path SEP origin SEP home SEP replacement_file SEP replacement_document configs
     }
     function physical_setting(toks, first, last,   k, opt, setting) {
         for (k = first; k <= last; k++) {
@@ -19690,7 +19751,7 @@ tmpfs_command_targets() {
         for (i = 1; i <= n; i++) {
             if (qsplit_op[i] == "\n" && segs[i] ~ /^[ \t]*$/) continue
             if (continuation[i] || testseg[i]) {
-                replacement_file = replacement_target = ""
+                replacement_file = replacement_document = ""
                 continue
             }
             # A newline immediately after a list operator continues the
@@ -19705,11 +19766,11 @@ tmpfs_command_targets() {
             }
             op = qsplit_op[i]
             m = command_words(seg, toks)
-            if (previous_op != "&&" || group_opens) replacement_file = replacement_target = ""
+            if (previous_op != "&&" || group_opens) replacement_file = replacement_document = ""
             for (k = 0; k < group_opens; k++) enter_subshell()
             scoped = (previous_op == "|" && !group_opens) || op == "|" || op == "&"
             if (m) scan_command(toks, m, scoped, op)
-            replacement_file = replacement_target = ""
+            replacement_file = replacement_document = ""
             if (m && !scoped && !group_closes && op == "&&" && previous_op != "||")
                 next_cargo_replacement(toks, m)
             for (k = 0; k < group_closes; k++) leave_subshell()
@@ -19735,17 +19796,31 @@ cargo_effective_target_dir() {
         fi
     fi
     [[ -z "$replacement" ]] || replacement="$(tmpfs_physical_path "$replacement")"
+    replacement_value="${replacement_value//%0A/$'\n'}"
+    replacement_value="${replacement_value//%25/%}"
     # Repeated --config arguments are merged left to right. The last one
     # that sets this key wins, including an explicit config file.
     if [[ "$name" != --target-dir && "$name" != CARGO_TARGET_DIR ]]; then
         local -a configs=("$@")
-        local i arg path anchor config_origin
+        local i arg path config_origin source
         for ((i = ${#configs[@]} - 1; i >= 0; i--)); do
             arg="${configs[i]}"
             rc=0
             case "$arg" in
                 *=*)
-                    hit=$(_cargo_toml_target_dir_value - <<< "$arg") || rc=$?
+                    if [[ "$base" == /* ]]; then
+                        if [[ -n "$replacement" ]]; then
+                            hit=$(_cargo_toml_parse "$arg"$'\037'"$replacement_value" --cwd "$base" \
+                                --replacement-path "$replacement") || rc=$?
+                        else
+                            hit=$(_cargo_toml_parse "$arg" --cwd "$base") || rc=$?
+                        fi
+                    else
+                        # A dynamic cwd can still supply an absolute inline
+                        # target, but cannot locate relative includes.
+                        hit=$(_cargo_toml_parse "$arg") || rc=$?
+                        [[ -z "$hit" ]] || hit+=$'\037'
+                    fi
                     config_origin=""
                     ;;
                 *)
@@ -19755,16 +19830,14 @@ cargo_effective_target_dir() {
                         path="${base%/}/$path"
                     fi
                     hit=$(_cargo_toml_target_dir_value "$path" "$replacement" "$replacement_value") || rc=$?
-                    if [[ -n "$hit" && "$hit" != /* ]]; then
-                        anchor=$(dirname -- "$(dirname -- "$path")")
-                        hit="${anchor%/}/$hit"
-                    fi
                     config_origin="set by --config $path"
                     ;;
             esac
             [[ "$rc" -ne "$_CARGO_TOML_FAILED" ]] || return "$rc"
             if [[ -n "$hit" ]]; then
-                printf '%s\037%s\037%s\n' "build.target-dir" "$hit" "$config_origin"
+                source="${hit#*$'\037'}"
+                [[ -z "$source" ]] || config_origin="set by --config $source"
+                printf '%s\037%s\037%s\n' "build.target-dir" "${hit%%$'\037'*}" "$config_origin"
                 return 0
             fi
         done
