@@ -595,13 +595,14 @@ emit_link_targets() (
 
     # A NUL-delimited operand keeps each relative path and its 1-based index
     # together. xargs bounds each awk invocation by both count and the host's
-    # available argument bytes. No per-file process substitution on Bash 3.2
-    # (it retains the descriptors until the loop ends, #17482).
+    # available argument bytes. The fence pattern uses the caller's locale.
+    # Bash 3.2 retains per-file process substitution descriptors until the
+    # loop ends (#17482).
     local n=0 rel
     for rel in "$@"; do
         n=$((n + 1))
         printf '%s/%s\0' "$n" "$rel"
-    done | LC_ALL=C xargs -0 -n 200 awk '
+    done | xargs -0 -n 200 awk '
         BEGIN {
             for (i = 1; i < ARGC; i++) {
                 slash = index(ARGV[i], "/")

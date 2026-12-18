@@ -268,6 +268,22 @@ else
     echo "SKIP: standalone Create in UTF-8 prose requires an installed UTF-8 locale"
 fi
 
+# Some awks are byte-oriented even in a UTF-8 locale. Exercise the fence rule
+# when the caller's awk treats U+2003 (EM SPACE) as whitespace.
+if [[ -n "$UTF8_LOCALE" ]] && printf '\342\200\203\n' |
+    LC_ALL="$UTF8_LOCALE" awk '$0 !~ /^[[:space:]]$/ { exit 1 }'; then
+    FENCES="$WORKDIR/fences"
+    git init -q "$FENCES" || exit 1
+    mkdir -p "$FENCES/.loom/docs"
+    printf '%s\n' $'    \342\200\203```markdown' '    example text' '    ```' '' \
+        '[Required reference](missing.md)' > "$FENCES/.loom/docs/fences.md"
+    run_checker "$FENCES" LC_ALL="$UTF8_LOCALE"
+    assert_eq 6 "$RC" "a missing link after a UTF-8-indented fence fails the check"
+    assert_contains "$OUT" ".loom/docs/fences.md -> missing.md" "the link after the fence is checked"
+else
+    echo "SKIP: Unicode fence indentation requires a UTF-8 locale and awk support for U+2003"
+fi
+
 # On Linux a 512 KiB stack reduces ARG_MAX to 128 KiB. Exercise both a
 # repeated checkout prefix and a batch whose relative names alone exceed it.
 run_checker_small_stack() {
