@@ -178,6 +178,21 @@ pub fn same_sha(a: &str, b: &str) -> bool {
 /// SHAs are ignored: a verdict on another tree says nothing about this one.
 #[must_use]
 pub fn latest_marker_for(records: &[Value], sha: &str) -> Option<PriorMarker> {
+    latest_marker_record_for(records, sha).map(|(marker, _)| marker)
+}
+
+pub(crate) fn latest_marker_record_for<'a>(
+    records: &'a [Value],
+    sha: &str,
+) -> Option<(PriorMarker, &'a Value)> {
+    latest_marker_record(records, sha, true)
+}
+
+fn latest_marker_record<'a>(
+    records: &'a [Value],
+    sha: &str,
+    include_pending: bool,
+) -> Option<(PriorMarker, &'a Value)> {
     let re = regex::Regex::new(
         r"<!-- loom:verdict-sha sha=([0-9a-f]{7,40}) verdict=(approved|changes-requested) -->",
     )
@@ -195,12 +210,21 @@ pub fn latest_marker_for(records: &[Value], sha: &str) -> Option<PriorMarker> {
         for cap in re.captures_iter(body) {
             if same_sha(&cap[1], sha) {
                 if let Some(verdict) = parse_verdict(&cap[2]) {
-                    latest = Some(PriorMarker {
-                        sha: cap[1].to_string(),
-                        verdict,
-                        created_at,
-                        runtime: independent::attribution(body).map(|a| a.runtime),
-                    });
+                    if !include_pending
+                        && verdict == VerdictKind::Approved
+                        && independent::approval_pending(body)
+                    {
+                        continue;
+                    }
+                    latest = Some((
+                        PriorMarker {
+                            sha: cap[1].to_string(),
+                            verdict,
+                            created_at,
+                            runtime: independent::attribution(body).map(|a| a.runtime),
+                        },
+                        record,
+                    ));
                 }
             }
         }
@@ -974,6 +998,8 @@ pub struct GateInput<'a> {
     pub comments: Option<&'a [Value]>,
     pub labels: Option<&'a [String]>,
     pub overrule: &'a str,
+    /// The writer verified it is resuming the latest approval at this head.
+    pub resuming_approval: bool,
     pub now: DateTime<Utc>,
     pub window_secs: i64,
     /// When this review began, from [`resolve_start`] (#12614, #12714). `None`
@@ -1038,7 +1064,10 @@ pub fn decide(input: &GateInput<'_>) -> Decision {
             return Decision::Refuse(why);
         }
     }
-    let prior = input.comments.and_then(|c| latest_marker_for(c, input.sha));
+    let prior = input
+        .comments
+        .and_then(|c| latest_marker_record(c, input.sha, input.resuming_approval))
+        .map(|(marker, _)| marker);
     let Some(prior) = prior else {
         return Decision::Proceed(format!("no earlier verdict at {}", input.sha));
     };
@@ -1149,20 +1178,13 @@ pub fn label_problems(verdict: VerdictKind, labels: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The single command that repairs a half-applied transition by hand.
+/// Retry a half-applied transition only while the reviewed head and verdict stand.
 #[must_use]
-pub fn repair_command(pr: u64, repo: &str, verdict: VerdictKind) -> String {
-    let (add, remove) = transition(verdict);
-    // A hint printed for a human, not a call: kept out of the forge-call scanner.
-    let gh = "gh";
-    let mut cmd = format!("{gh} pr edit {pr} --repo {repo}");
-    for l in add {
-        cmd.push_str(&format!(" --add-label \"{l}\""));
-    }
-    for l in remove {
-        cmd.push_str(&format!(" --remove-label \"{l}\""));
-    }
-    cmd
+pub fn repair_command(pr: u64, repo: &str, verdict: VerdictKind, sha: &str) -> String {
+    format!(
+        "loom-daemon forge verdict-labels {pr} --repo {repo} --verdict {} --expected-head-sha {sha} --repair",
+        verdict.marker_token()
+    )
 }
 
 /// Label names from a REST `issues/{n}/labels` (or issue object) document.

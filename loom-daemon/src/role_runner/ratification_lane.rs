@@ -1694,6 +1694,7 @@ pub fn run_lane_stats_with(
                         run.contains(&Key::Ee).then_some(ee),
                         run.contains(&Key::Market).then_some(market),
                         target_repo,
+                        &head_sha,
                         &pr_ref,
                         &instructions,
                         runner,
@@ -2663,6 +2664,12 @@ pub struct MarkerFound {
     pub reviewer: Option<String>,
 }
 
+impl MarkerFound {
+    pub(crate) fn on_pr(&self, block_id: &str) -> bool {
+        self.block.as_deref().is_none_or(|block| block == block_id)
+    }
+}
+
 /// Every standalone key marker in `body` outside indented or fenced code
 /// and block quotes (#14834).
 ///
@@ -2736,12 +2743,15 @@ fn wire_key(name: &str) -> Key {
 /// always carries — names exactly this PR. A marker naming another head or
 /// another PR is no marker for this PR. When one comment holds both shapes
 /// for the key, the verdict-carrying one is the marker.
-fn marker_for(body: &str, key: Key, head_sha: &str, block_id: &str) -> Option<MarkerFound> {
-    let mut found = scan_markers(body).into_iter().filter(|m| {
-        m.key == key
-            && m.sha.eq_ignore_ascii_case(head_sha)
-            && m.block.as_deref().is_none_or(|b| b == block_id)
-    });
+pub(crate) fn marker_for(
+    body: &str,
+    key: Key,
+    head_sha: &str,
+    block_id: &str,
+) -> Option<MarkerFound> {
+    let mut found = scan_markers(body)
+        .into_iter()
+        .filter(|m| m.key == key && m.sha.eq_ignore_ascii_case(head_sha) && m.on_pr(block_id));
     let first = found.next()?;
     Some(
         found
@@ -3362,6 +3372,100 @@ mod tests {
             ),
             "{results:?}"
         );
+    }
+
+    /// #17448: the rubric comparison runs through the lane's own instruction
+    /// source on the head selection captured — the central rubric at each
+    /// pin's commit, then the target tree's at the PR's head in the repo
+    /// under review — before each session, and a stale target rubric reaches
+    /// that session's prompt while a tree without one gets the normal prompt.
+    #[test]
+    fn the_rubric_is_compared_at_the_captured_head_before_each_session() {
+        use crate::role_runner::ratification_dispatch::{tree_access_guidance, InstructionSource};
+        use crate::role_runner::{RoleInvocationRunner, RoleTickOutcome};
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct Inputs {
+            blobs: RefCell<Vec<(String, String, String)>>,
+        }
+        impl InstructionSource for Inputs {
+            fn fetch(&self, _pin: &Pin) -> Result<String, String> {
+                Ok("See [`rubric.md`](rubric.md) for the verdict definitions.".into())
+            }
+            fn repo_is_private(&self, _repo: &str) -> Option<bool> {
+                Some(true)
+            }
+            fn blob_sha(
+                &self,
+                repo: &str,
+                commit: &str,
+                path: &str,
+            ) -> Result<Option<String>, String> {
+                self.blobs
+                    .borrow_mut()
+                    .push((repo.into(), commit.into(), path.into()));
+                // The central rubric at each pin; the target tree carries a
+                // different EE rubric and no market one.
+                Ok(match (repo, path) {
+                    ("o/ee", "rubric.md") => Some("1".repeat(40)),
+                    ("o/mk", "rubric.md") => Some("2".repeat(40)),
+                    ("fixture/example", "ratification/ee-key/rubric.md") => Some("3".repeat(40)),
+                    _ => None,
+                })
+            }
+        }
+
+        #[derive(Default)]
+        struct NoSink;
+        impl CommentSink for NoSink {
+            fn post(&self, _pr: u64, _body: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        /// Both sessions succeed; the prompts are kept.
+        #[derive(Default)]
+        struct Prompts(Vec<String>);
+        impl RoleInvocationRunner for Prompts {
+            fn invoke(&mut self, _role: &str, prompt: &str) -> RoleTickOutcome {
+                self.0.push(prompt.to_string());
+                RoleTickOutcome::Success
+            }
+        }
+
+        let mut cfg = enabled();
+        cfg.ee.as_mut().unwrap().commit = SHA.into();
+        cfg.market.as_mut().unwrap().commit = SHA.into();
+        let prs = one_pr("alice", request(), vec![]);
+        let inputs = Inputs::default();
+        let mut runner = Prompts::default();
+        let mut adapter = RunnerRef(&mut runner as &mut dyn RoleInvocationRunner);
+        let _ = run_lane_stats(&cfg, None, "fixture/example", &prs, &inputs, &NoSink, &mut adapter);
+        assert_eq!(
+            inputs.blobs.borrow().as_slice(),
+            [
+                ("o/ee".into(), SHA.into(), "rubric.md".into()),
+                ("fixture/example".into(), SHA.into(), "ratification/ee-key/rubric.md".into()),
+                ("o/mk".into(), SHA.into(), "rubric.md".into()),
+                ("fixture/example".into(), SHA.into(), "ratification/market-key/rubric.md".into()),
+            ]
+        );
+        let [ee, market] = runner.0.as_slice() else {
+            panic!("two sessions: {:?}", runner.0)
+        };
+        for prompt in [ee, market] {
+            assert_eq!(prompt.matches(tree_access_guidance().as_str()).count(), 1, "{prompt}");
+            assert!(prompt.contains("PR: fixture/example#7@") && prompt.contains(SHA), "{prompt}");
+        }
+        assert!(ee.contains("Stale rubric in the PR's tree"), "{ee}");
+        assert!(
+            ee.contains(&format!("`ratification/ee-key/rubric.md` at `{SHA}`"))
+                && ee.contains("`o/ee:rubric.md` at commit"),
+            "{ee}"
+        );
+        assert!(!market.contains("Stale rubric in the PR's tree"), "{market}");
+        assert!(!market.contains("Rubric not verified"), "{market}");
     }
 
     fn file(name: &str, head: &str) -> ChangedFile {

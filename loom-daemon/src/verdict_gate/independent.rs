@@ -31,6 +31,11 @@
 //! (`.loom/docs/comment-trust.md`) are read, and within a comment only the
 //! **last** runtime line counts: the script appends its own after the
 //! caller's body, and refuses a body that already carries one.
+//! With a daemon that supports approval confirmation, the writer first posts
+//! `loom:verdict-runtime-pending`. Arbitration can read that line, but the
+//! proof waits for the writer to promote it after verifying labels and
+//! arbitration. The existing `loom:pr` from a first review is therefore
+//! insufficient evidence for a second approval.
 //!
 //! **Binding (the Judge's round-1 finding on PR #16723).** The runtime line
 //! is written from the reviewing session's own environment, so on its own it
@@ -83,6 +88,20 @@ pub const EXIT_INCOMPLETE: i32 = 10;
 /// The value `post-verdict.sh` writes for a runtime or session it could not
 /// read. Never attributable.
 pub const UNKNOWN: &str = "unknown";
+
+const RUNTIME_MARKER: &str = "<!-- loom:verdict-runtime runtime=";
+const PENDING_RUNTIME_MARKER: &str = "<!-- loom:verdict-runtime-pending runtime=";
+
+/// A posted approval whose labels and arbitration have yet to succeed.
+pub(crate) fn approval_pending(body: &str) -> bool {
+    body.lines()
+        .any(|line| line.starts_with(PENDING_RUNTIME_MARKER))
+}
+
+/// Promote the pending runtime line once the writer has verified the verdict.
+pub(crate) fn confirm_approval(body: &str) -> Option<String> {
+    approval_pending(body).then(|| body.replacen(PENDING_RUNTIME_MARKER, RUNTIME_MARKER, 1))
+}
 
 /// The sweep-id prefix of a daemon-dispatched Judge step
 /// (`step-judge-<pr>-<epoch>`, `sweep_registry::generate_sweep_id`).
@@ -283,10 +302,11 @@ pub fn attribution(body: &str) -> Option<Attribution> {
 /// The runtime and session a comment's attribution names, if any.
 #[must_use]
 pub(super) fn comment_attribution(record: &Value) -> Option<Attribution> {
-    record
-        .get("body")
-        .and_then(Value::as_str)
-        .and_then(attribution)
+    let body = record.get("body")?.as_str()?;
+    match confirm_approval(body) {
+        Some(pending) => attribution(&pending),
+        None => attribution(body),
+    }
 }
 
 /// Whether two runtimes are both known and differ: the only case in which a
@@ -446,7 +466,7 @@ pub fn prove(comments: Option<&[Value]>, live_head: Option<&str>, reviewed: Opti
             superseded_by = Some(id.map_or_else(|| "a comment".to_string(), |i| i.to_string()));
             continue;
         }
-        if approved {
+        if approved && !approval_pending(body) {
             approvals.push((attribution(body), id));
         }
     }
@@ -582,14 +602,14 @@ pub fn with_labels(proof: Proof, labels: Option<&[String]>) -> Proof {
         return Proof::Unread("the PR's labels could not be read".into());
     };
     let has = |l: &str| labels.iter().any(|x| x == l);
-    if has("loom:pr") && !has("loom:changes-requested") {
+    if has("loom:pr") && !has("loom:changes-requested") && !has("loom:review-requested") {
         return Proof::Complete { head, reviews };
     }
     let runtimes = reviews.iter().map(|r| r.runtime.clone()).collect();
     Proof::Incomplete {
         reason: format!(
             "labels-not-approved: approvals from two runtimes stand at {head}, but the PR \
-             does not carry `loom:pr` alone of the verdict labels; awaiting-review"
+             does not carry an exclusive approval; awaiting-review"
         ),
         head,
         runtimes,

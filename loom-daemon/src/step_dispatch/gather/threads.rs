@@ -60,8 +60,8 @@ impl ForgeRepo {
         matches!(self.endpoint, Endpoint::GitHub(_))
     }
 
-    /// A protected review needs the dispatch record that a GitHub PR lease writes.
-    pub(super) fn supports_independent_review(&self) -> bool {
+    /// Protected reviews and Doctor grants rely on exclusive PR leases.
+    pub(super) fn supports_pr_leases(&self) -> bool {
         matches!(self.endpoint, Endpoint::GitHub(_))
     }
 

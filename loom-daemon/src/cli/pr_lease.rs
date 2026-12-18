@@ -693,6 +693,68 @@ pub(super) fn owns_judge_lease(comments: &[serde_json::Value]) -> bool {
     )
 }
 
+/// The dispatcher requires positive lease evidence before it reserves or
+/// cancels a grant. The interactive fence's no-evidence fallback is unsafe here.
+pub(crate) fn doctor_dispatch_owns(gh: &Gh, policy: &TrustPolicy, pr: u32, sweep: &str) -> bool {
+    let Ok(me) = Identity::new(Role::Doctor, published_host(), sweep.to_owned(), None) else {
+        return false;
+    };
+    let rows = gh.read_rows(u64::from(pr), policy);
+    matches!(
+        claim_state(rows.as_deref(), &me, Utc::now(), lease_ttl()),
+        ClaimState::HeldBySelf { .. }
+    )
+}
+
+/// Serialize grant reconciliation with Doctor preclaims on every host. A
+/// reconciliation lease has no claim label, renewal or Doctor pass accounting.
+pub(crate) fn with_doctor_reconciliation_lease<T>(
+    gh: &Gh,
+    pr: u32,
+    policy: &TrustPolicy,
+    reconcile: impl FnOnce() -> T,
+) -> Option<T> {
+    gh.write_repo.as_ref().ok()?;
+    let sweep = format!("doctor-grant-reconcile-{}", uuid::Uuid::new_v4());
+    let step = Some(StepRole::Doctor);
+    let me = Identity::new(Role::Doctor, published_host(), sweep.clone(), step).ok()?;
+    let ctx = Ctx {
+        common: Common {
+            pr: u64::from(pr),
+            role: Role::Doctor,
+            step,
+            watch_pid: None,
+            sweep_id: Some(sweep),
+            runtime: None,
+            workspace: gh.root.clone(),
+        },
+        me,
+        gh: gh.clone(),
+        policy: policy.clone(),
+        ttl: lease_ttl(),
+        now: Utc::now,
+        manage_renewer: false,
+        lease_file: None,
+        step_verify_backoff: STEP_VERIFY_BACKOFF,
+    };
+    let rows = gh.read_rows(u64::from(pr), policy)?;
+    if !matches!(ctx.state_of(Some(&rows)), ClaimState::Free) {
+        return None;
+    }
+    let body = lease_body(&ctx.me, u64::from(pr), None, None);
+    let id = gh.post_detail(u64::from(pr), &body).ok()?;
+    let result = (ctx.verify_claim_order() == Ordering::Won).then(reconcile);
+    let released = format!(
+        "{}\n{}",
+        ctx.me.released_marker_with(""),
+        released_body(&ctx.me, u64::from(pr), false),
+    );
+    if gh.patch(id, &released).is_err() {
+        log::warn!("doctor_grant: reconciliation lease on PR #{pr} could not be released");
+    }
+    result
+}
+
 /// The stderr warning for a Judge claim that resolved to `pr-lease-unknown`
 /// (#13264): `post-verdict.sh` re-checks with `--watch-pid`, resolves a
 /// different identity, and sees the Judge's own lease as a peer's (exit 10).

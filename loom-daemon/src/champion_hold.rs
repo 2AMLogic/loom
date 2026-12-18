@@ -34,6 +34,7 @@
 
 pub mod calibration;
 pub mod classify;
+pub mod doctor_grant;
 pub mod ratification;
 pub mod review_thrash;
 
@@ -465,6 +466,27 @@ pub fn doctor_shape<L: AsRef<str>>(labels: &[L]) -> bool {
         && only_the_blocked_park(labels)
 }
 
+/// [`doctor_shape`] for a PR an operator's cycle grant admits (#17447,
+/// [`doctor_grant`]): the `loom:operator` the Capped-PR Recovery Pass
+/// routed it with (#11905) may stand beside the blocked hold, because the
+/// grant supersedes that routing and the consumption takes the label off
+/// before Doctor's own gate reads it. Every other park still excludes the
+/// PR, and the caller decides whether the operator label is that routing
+/// ([`capped_hold_routed`]) or an independent hold.
+#[must_use]
+pub fn doctor_shape_granted<L: AsRef<str>>(labels: &[L]) -> bool {
+    labels
+        .iter()
+        .any(|l| l.as_ref() == "loom:changes-requested")
+        && crate::work_finder::is_blocked_hold(labels)
+        && !labels.iter().any(|l| {
+            let l = l.as_ref();
+            crate::work_finder::PARK_LABELS.contains(&l)
+                && !crate::work_finder::BLOCKED_HOLD_NAMES.contains(&l)
+                && !crate::work_finder::OPERATOR_HOLD_NAMES.contains(&l)
+        })
+}
+
 /// The label shape of a Champion-held PR that Doctor handed back for review
 /// (#11861): `loom:review-requested` (or Judge's `loom:reviewing` claim)
 /// beside the blocked hold, and no other park. Judge reviews it only when a
@@ -751,6 +773,54 @@ pub(crate) fn superseding_park_since(body: &str, released_at: Option<DateTime<Ut
             _ => i > *hold_pos,
         }
     })
+}
+
+/// A cycle grant can lift the sweep's own park. Independent active parks
+/// still bind, including an undated human park on a PR with no Champion record.
+pub(crate) fn grantable_park(
+    body: &str,
+    champion_hold: bool,
+    released_at: Option<DateTime<Utc>>,
+) -> bool {
+    let records = crate::park_record::parse(body);
+    let mut sweep_cap = false;
+    let last_hold = records
+        .iter()
+        .rposition(is_hold_record)
+        .filter(|_| champion_hold);
+    let hold_at = records
+        .iter()
+        .filter(|r| is_hold_record(r))
+        .filter_map(dated)
+        .max();
+    for (i, park) in records.iter().enumerate() {
+        let when = dated(park);
+        if when
+            .zip(released_at)
+            .is_some_and(|(at, released)| at < released)
+        {
+            continue;
+        }
+        if park.blocker.is_some() || park.transient.is_some() {
+            return false;
+        }
+        if champion_hold && is_hold_record(park) {
+            continue;
+        }
+        if last_hold.is_some_and(|pos| when.zip(hold_at).map_or(i < pos, |(at, hold)| at < hold)) {
+            continue;
+        }
+        if park.by.as_deref() != Some("sweep")
+            || !park
+                .reason
+                .as_deref()
+                .is_some_and(|r| DOCTOR_CAP_REASONS.contains(&r))
+        {
+            return false;
+        }
+        sweep_cap = true;
+    }
+    sweep_cap || champion_hold
 }
 
 /// Whether Judge may review a PR (#11861): [`judge_shape`] labels and a

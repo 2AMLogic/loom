@@ -980,10 +980,17 @@ mod held_at_head {
             (ForgeRepo::github(Path::new("."), slug), Step::Judge),
             (ForgeRepo::gitea(Path::new("."), slug), Step::ChampionHoldReevaluate),
         ] {
-            let (markers, _) =
-                pull_markers(&repo, &rows, &HashMap::new(), 0, &policy.digest(), |_, _| {
+            let (markers, _) = pull_markers(
+                &repo,
+                &rows,
+                &HashMap::new(),
+                0,
+                &policy.digest(),
+                &policy,
+                |_, _| {
                     Some(TrustedComments::filtered(&policy, markers.as_array().unwrap().clone()))
-                });
+                },
+            );
             let pulls = vec![pull_from_row(&rows[0], markers[&5].clone())];
             let items = step_item::classify(&build_inputs(
                 &rows,
@@ -1177,8 +1184,8 @@ mod held_at_head {
     /// #16709: the second-review Judge step stands only at the approved head.
     #[test]
     fn a_second_review_stands_only_at_the_approved_head() {
-        let second = || {
-            let rows = vec![row(5, &["loom:pr", "loom:blocked"], "", true)];
+        let held_judge = |stage: &str| {
+            let rows = vec![row(5, &[stage, "loom:blocked"], "", true)];
             let markers = PullMarkers {
                 champion_hold: true,
                 second_review: Some(step_item::SecondReview {
@@ -1199,19 +1206,26 @@ mod held_at_head {
             assert_eq!(items[0].step(), Some(Step::Judge), "{items:?}");
             items
         };
-        let mut items = second();
+        let mut items = held_judge("loom:pr");
         assert_eq!(second_review_at_head(&mut items, &map(&HEAD[..12])), 0);
         assert_eq!(items[0].step(), Some(Step::Judge));
         assert!(items[0].second_review.is_some());
         // The head moved: back to the Champion row, asking for nothing.
-        let mut items = second();
+        let mut items = held_judge("loom:pr");
         assert_eq!(second_review_at_head(&mut items, &map("fedcba9876543210")), 1);
         assert_eq!(items[0].step(), Some(Step::ChampionHoldReevaluate));
         assert_eq!(items[0].second_review, None);
         // An unknown head fails closed the same way.
-        let mut items = second();
+        let mut items = held_judge("loom:pr");
         assert_eq!(second_review_at_head(&mut items, &HashMap::new()), 1);
         assert_eq!(items[0].step(), Some(Step::ChampionHoldReevaluate));
+
+        // Doctor handed back a new head. The old hold still appears in the
+        // thread, but the explicit review request draws a regular Judge.
+        let mut items = held_judge("loom:review-requested");
+        assert_eq!(second_review_at_head(&mut items, &map("fedcba9876543210")), 0);
+        assert_eq!(items[0].step(), Some(Step::Judge));
+        assert_eq!(items[0].second_review, None);
     }
 
     fn run(
@@ -1278,8 +1292,14 @@ mod held_at_head {
     }
 
     fn draw_ratification(labels: &[&str], comments: &[&str]) -> Verdict {
-        let markers =
-            PullMarkers::from_trusted(&review_records(comments), "example-org/tool-repo", 5);
+        let records = review_records(comments);
+        let mut markers = PullMarkers::from_trusted(&records, "example-org/tool-repo", 5)
+            .with_cycle_grant(
+                &records,
+                &crate::comment_trust::TrustPolicy::default(),
+                "example-org/tool-repo#5",
+            );
+        markers.bind_cycle_grant(Some(HEAD));
         let read = HashMap::from([(5, markers.clone())]);
         let rows = vec![row(5, labels, "", true)];
         let pulls = vec![pull_from_row(&rows[0], markers)];
@@ -1423,6 +1443,90 @@ mod held_at_head {
             let comments: Vec<_> = state.comments.iter().map(String::as_str).collect();
             assert_eq!(&classify(&labels, &comments), class, "{scenario}");
             assert_eq!(draw_ratification(&labels, &comments), next, "{scenario}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ee_rejecting_a_granted_handback_parks_the_next_draw() {
+        use crate::champion_hold::doctor_grant::{consumed_body, handback_body, Grant};
+        use crate::champion_hold::ratification::{decide, Action, Keys, Verdict as Ratification};
+        use crate::champion_hold::DOCTOR_CYCLE_CAP_MARKER;
+        use crate::step_dispatch::doctor_grant::due;
+        let original = "a".repeat(40);
+        let grant = Grant {
+            id: 1,
+            at: 0,
+            by: "maintainer".into(),
+            head: original.clone(),
+            scope: "repair".into(),
+        };
+        let issued = format!("<!-- loom:doctor-cycle-grant head={original} -->\nrepair");
+        let receipt = handback_body(&consumed_body(&grant, false), 1, HEAD).unwrap();
+        let records = review_records(&[&issued, &receipt]);
+        let policy = crate::comment_trust::TrustPolicy::default();
+        let rejection = decide(
+            &Ratification::Hold(vec!["spec/spec.md".into()]),
+            &[],
+            HEAD,
+            Keys {
+                pass: false,
+                request_changes: true,
+            },
+        );
+        let action =
+            rejection.after_grant(records.records(), &policy, HEAD, "example-org/tool-repo#5");
+        assert_eq!(action, Action::Capped);
+        assert_eq!(
+            rejection.after_grant(records.records(), &policy, &original, "example-org/tool-repo#5"),
+            Action::Doctor
+        );
+
+        for scenario in ["ee-before-hold", "ee-after-hold"] {
+            let fixture = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../defaults/scripts/tests/test-champion-ratification-hold.sh"
+            );
+            let output = std::process::Command::new("bash")
+                .args([
+                    fixture,
+                    "--dispatch-fixture",
+                    scenario,
+                    &stamp(&[]),
+                    "",
+                    action.as_str(),
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            #[derive(serde::Deserialize)]
+            struct State {
+                labels: Vec<String>,
+                comments: Vec<String>,
+            }
+            let state: State = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(state.labels, ["loom:blocked", "loom:changes-requested"]);
+            let labels: Vec<_> = state.labels.iter().map(String::as_str).collect();
+            let mut comments = vec![issued.as_str(), receipt.as_str()];
+            comments.extend(state.comments.iter().map(String::as_str));
+            let row = row(5, &labels, "", true);
+            assert!(needs_pull_markers(&row, None), "the gather will read the receipt");
+            let close_due = |comments: &[&str]| {
+                let trusted = review_records(comments);
+                let m = PullMarkers::from_trusted(&trusted, "example-org/tool-repo", 5)
+                    .with_cycle_grant(&trusted, &policy, "example-org/tool-repo#5");
+                due(std::slice::from_ref(&row), &HashMap::from([(5, m)]), &map(HEAD), None)
+            };
+            assert!(close_due(&comments)[0].1.close);
+            let parked = Verdict::Pass(PassReason::Blocked);
+            assert_eq!(draw_ratification(&labels, &comments), parked);
+            comments.push(DOCTOR_CYCLE_CAP_MARKER);
+            assert!(close_due(&comments).is_empty());
+            assert_eq!(draw_ratification(&labels, &comments), parked);
+            let fresh =
+                format!("<!-- loom:doctor-cycle-grant head={HEAD} -->\nrepair the EE finding");
+            comments.push(&fresh);
+            assert_eq!(draw_ratification(&labels, &comments), Verdict::Step(Step::Doctor));
         }
     }
 
@@ -2131,7 +2235,7 @@ mod held_at_head {
         let rows = std::slice::from_ref(row);
         let reads = Cell::new(0);
         let (mut markers, _) =
-            pull_markers(repo, rows, &HashMap::new(), 0, &trust, |row, budget| {
+            pull_markers(repo, rows, &HashMap::new(), 0, &trust, &policy, |row, budget| {
                 let comments = reader
                     .comment_pages(row, budget, |_| {
                         reads.set(reads.get() + 1);
@@ -2806,7 +2910,7 @@ mod held_at_head {
             let reader = thread_reader(&repo, &policy, &trust);
             let calls = std::cell::RefCell::new(Vec::new());
             let (markers, reads) =
-                pull_markers(&repo, &rows, &HashMap::new(), 0, &trust, |row, budget| {
+                pull_markers(&repo, &rows, &HashMap::new(), 0, &trust, &policy, |row, budget| {
                     let comments = reader
                         .comment_pages(row, budget, |page| {
                             let page = page.copied().unwrap_or(1);
@@ -4972,6 +5076,7 @@ fn a_short_comment_page_is_retried_without_another_row_update() {
             &HashMap::new(),
             0,
             &trust,
+            &policy,
             |row, budget| {
                 let records = reader
                     .comment_pages(row, budget, |_| {
@@ -5028,12 +5133,13 @@ fn a_live_thread_establishes_an_explicit_release_when_the_mirror_omits_its_count
         let repo = ForgeRepo::github(Path::new("."), slug);
         let trust = policy.digest();
         let reader = thread_reader(&repo, &policy, &trust);
-        let (markers, _) = pull_markers(&repo, rows, &HashMap::new(), 0, &trust, |r, budget| {
-            let records = reader
-                .comment_pages(r, budget, |_| final_comment_page(thread.as_bytes()))
-                .ok()?;
-            Some(TrustedComments::filtered(&policy, records))
-        });
+        let (markers, _) =
+            pull_markers(&repo, rows, &HashMap::new(), 0, &trust, &policy, |r, budget| {
+                let records = reader
+                    .comment_pages(r, budget, |_| final_comment_page(thread.as_bytes()))
+                    .ok()?;
+                Some(TrustedComments::filtered(&policy, records))
+            });
         let pull = pull_from_row(&rows[0], markers.get(&5).cloned().unwrap_or_default());
         let mut items = step_item::classify(&build_inputs(
             rows,
@@ -5059,6 +5165,107 @@ fn a_live_thread_establishes_an_explicit_release_when_the_mirror_omits_its_count
             assert_eq!(items[0].step(), Some(Step::ChampionHoldReevaluate));
         }
     }
+}
+
+/// #17447: the cycle grant is read with the hold markers, by the same
+/// trust policy, and a failed refresh of the thread never carries one.
+#[test]
+fn a_cycle_grant_is_read_with_the_hold_markers_and_never_off_a_stale_thread() {
+    let slug = "example/cycle-grant-listing";
+    let policy = crate::comment_trust::TrustPolicy::default();
+    let trust = policy.digest();
+    let repo = ForgeRepo::github(Path::new("."), slug);
+    let mut row = row(17447, &["loom:changes-requested", "loom:blocked"], "", true);
+    row.updated_at = Some("2026-12-15T12:00:00Z".into());
+    row.comments = Some(3);
+    let comment = |id: u64, body: &str| {
+        serde_json::json!({
+            "id": id, "user": {"login": "rjwalters", "type": "User"},
+            "author_association": "MEMBER", "body": body, "created_at": "2026-12-15T11:00:00Z"
+        })
+    };
+    let h1 = "1111111111111111111111111111111111111111";
+    let thread = serde_json::json!([
+        comment(1, "<!-- champion:merge-risk-hold -->\nheld"),
+        comment(2, "<!-- loom:doctor-cycle-cap -->\nparked"),
+        comment(3, &format!("<!-- loom:doctor-cycle-grant head={h1} -->\nthe bias relay only")),
+    ])
+    .to_string();
+    let rows = std::slice::from_ref(&row);
+    let reader = thread_reader(&repo, &policy, &trust);
+    let (markers, _) =
+        pull_markers(&repo, rows, &HashMap::new(), 0, &trust, &policy, |r, budget| {
+            let records = reader
+                .comment_pages(r, budget, |_| final_comment_page(thread.as_bytes()))
+                .ok()?;
+            Some(TrustedComments::filtered(&policy, records))
+        });
+    let m = &markers[&17447];
+    assert!(m.champion_hold && m.doctor_cycle_capped && m.explicit_cycle_cap);
+    assert_eq!(
+        m.cycle_grant
+            .as_ref()
+            .map(|g| (g.head.as_str(), g.scope.as_str())),
+        Some((h1, "the bias relay only"))
+    );
+    assert!(m.grant_cycle.is_none() && !m.capped_routed);
+
+    // Bound to the listing's head, as the gather assembles the input.
+    let verdict = |head: Option<&str>| {
+        let mut bound = m.clone();
+        bound.bind_cycle_grant(head);
+        let pull = pull_from_row(&row, bound);
+        step_item::classify(&build_inputs(
+            rows,
+            vec![pull],
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        ))
+        .remove(0)
+    };
+    let it = verdict(Some(h1));
+    assert_eq!(it.verdict, Verdict::Step(Step::Doctor));
+    assert_eq!(it.cycle_grant, m.cycle_grant);
+    let it = verdict(Some("2222222222222222222222222222222222222222"));
+    assert_eq!(it.verdict, Verdict::Pass(PassReason::Blocked));
+    assert!(it.cycle_grant.is_none());
+    let it = verdict(None);
+    assert_eq!(it.verdict, Verdict::Pass(PassReason::Blocked), "no vouched head: fail closed");
+
+    // The same trusted thread on Gitea still shows the cap, but grants
+    // require the exclusive lease supplied by GitHub.
+    let gitea = ForgeRepo::gitea(Path::new("."), slug);
+    let (on_gitea, _) =
+        pull_markers(&gitea, rows, &HashMap::new(), 0, &trust, &policy, |_r, _budget| {
+            let records = serde_json::from_str(&thread).unwrap();
+            Some(TrustedComments::filtered(&policy, records))
+        });
+    let on_gitea = &on_gitea[&17447];
+    assert!(on_gitea.champion_hold && on_gitea.doctor_cycle_capped);
+    assert!(on_gitea.cycle_grant.is_none() && on_gitea.grant_cycle.is_none());
+    let pull = pull_from_row(&row, on_gitea.clone());
+    let classified = step_item::classify(&build_inputs(
+        rows,
+        vec![pull],
+        &IssueFacts::default(),
+        RepoInput::default(),
+        HostInput::default(),
+    ));
+    assert_eq!(classified[0].verdict, Verdict::Pass(PassReason::Blocked));
+
+    // Gitea can retain the standing hold from the same row revision if
+    // the thread refresh fails. GitHub's changed row cannot use that cache.
+    let (markers, _) =
+        pull_markers(&gitea, rows, &HashMap::new(), 0, &trust, &policy, |_r, _budget| None);
+    let stale = &markers[&17447];
+    assert!(stale.champion_hold && stale.hold_thread_stale && stale.doctor_cycle_capped);
+    assert!(stale.cycle_grant.is_none() && stale.grant_cycle.is_none());
+
+    row.updated_at = Some("2026-12-15T12:01:00Z".into());
+    let (markers, _) =
+        pull_markers(&repo, &[row], &HashMap::new(), 0, &trust, &policy, |_r, _budget| None);
+    assert!(markers.is_empty());
 }
 
 #[test]
@@ -5135,7 +5342,7 @@ fn an_open_replaced_orphan_is_skipped_on_budget_exhaustion_and_read_failure() {
     };
 
     let repo = ForgeRepo::github(Path::new("."), slug);
-    let (markers, reads) = pull_markers(&repo, &rows, &full, 0, "trust", |row, budget| {
+    let (markers, reads) = pull_markers(&repo, &rows, &full, 0, "trust", &policy, |row, budget| {
         take_input_read(budget)?;
         let pr = row.number;
         assert_ne!(pr, original, "the original is beyond the first tick's budget");
@@ -5144,7 +5351,7 @@ fn an_open_replaced_orphan_is_skipped_on_budget_exhaustion_and_read_failure() {
     assert_eq!(reads, MAX_MARKER_READS as u64);
     assert_eq!(verdict(markers), Verdict::Pass(PassReason::OrphanStackMarkersUnknown));
 
-    let (markers, reads) = pull_markers(&repo, &rows, &full, 0, "trust", |row, budget| {
+    let (markers, reads) = pull_markers(&repo, &rows, &full, 0, "trust", &policy, |row, budget| {
         take_input_read(budget)?;
         let pr = row.number;
         assert_eq!(pr, original, "the first eight threads are cached");
@@ -5153,7 +5360,7 @@ fn an_open_replaced_orphan_is_skipped_on_budget_exhaustion_and_read_failure() {
     assert_eq!(reads, 1);
     assert_eq!(verdict(markers), Verdict::Pass(PassReason::OrphanStackMarkersUnknown));
 
-    let (markers, reads) = pull_markers(&repo, &rows, &full, 0, "trust", |row, budget| {
+    let (markers, reads) = pull_markers(&repo, &rows, &full, 0, "trust", &policy, |row, budget| {
         take_input_read(budget)?;
         let pr = row.number;
         assert_eq!(pr, original, "a failed read was not cached");
@@ -5211,6 +5418,7 @@ fn a_trust_policy_change_rereads_the_cached_thread_markers_and_reviews() {
             &HashMap::new(),
             0,
             &trust,
+            policy,
             |row, budget| {
                 let records = reader
                     .comment_pages(row, budget, |_| {

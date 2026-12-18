@@ -107,13 +107,18 @@ use crate::forge_merge_queue::status_route::{self, HOST_BROKER_CONTAINMENT_NOTE}
 use crate::observability::ops::dispatch_step::{self, StepDispatch};
 use crate::pr_planning::CiGateReading;
 use crate::runtime_preference::role_draw::RoleDrawRecord;
-use crate::step_dispatch::glm_escalation::{self, Escalation};
+use crate::step_dispatch::{
+    doctor_grant::Reservation,
+    glm_escalation::{self, Escalation},
+};
 use crate::step_role::StepRole;
 use crate::tokens_pool::private_workspace::{containment::Preparer, JobKind};
 
 mod builder_pr_recovery;
 mod builder_rollback;
 pub(crate) mod capture;
+pub(super) mod claude_command;
+pub(crate) use claude_command::UNRESOLVED;
 pub mod draw_claims;
 pub mod ended;
 pub mod launch_gate;
@@ -174,6 +179,12 @@ pub struct StepSpawnRequest {
     /// not run on (those that already approved the head). Empty for every
     /// other step, which leaves the launch unchanged.
     pub exclude_runtimes: Vec<String>,
+    /// #17447: the operator's one-cycle grant a capped PR's Doctor step is
+    /// drawn under. Once the step holds the PR's lease the launch consumes
+    /// it (`step_dispatch::doctor_grant::consume`) — one pass, at the
+    /// granted head — and the session's prompt carries its scope. `None`
+    /// for every other step.
+    pub cycle_grant: Option<crate::champion_hold::doctor_grant::Grant>,
 }
 
 impl StepSpawnRequest {
@@ -192,6 +203,33 @@ impl StepSpawnRequest {
             hold_observation: None,
             inputs: None,
             exclude_runtimes: Vec::new(),
+            cycle_grant: None,
+        }
+    }
+
+    /// Keep the lease until a failed launch has cancelled its receipt. Both
+    /// spawn paths use this boundary, including the unlocked roll recheck.
+    fn launch_claimed<T>(
+        &self,
+        target: Option<&(PathBuf, PathBuf, String)>,
+        lease: Option<&str>,
+        launch: impl FnOnce(Option<uuid::Uuid>) -> std::result::Result<T, StepRefusal>,
+    ) -> std::result::Result<(T, Option<Reservation>), StepRefusal> {
+        match (&self.cycle_grant, lease) {
+            (Some(grant), Some(sweep)) if self.role == StepRole::Doctor => {
+                crate::step_dispatch::doctor_grant::launch(
+                    target,
+                    self.item,
+                    grant,
+                    sweep,
+                    |nonce| launch(Some(nonce)),
+                )
+            }
+            (Some(_), _) => Err(StepRefusal::new(
+                crate::step_dispatch::doctor_grant::REASON_UNVERIFIED,
+                "a cycle grant requires the Doctor lease",
+            )),
+            (None, _) => launch(None).map(|launched| (launched, None)),
         }
     }
 
@@ -328,6 +366,7 @@ impl std::error::Error for StepRefusal {}
 
 /// What a step launches with: its role's resolvers' answer.
 pub(crate) struct StepLaunch {
+    command: claude_command::ClaudeCommand,
     pub(crate) admission: crate::runtime_preference::DispatchAdmission,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
@@ -401,7 +440,147 @@ pub struct PreparedStep {
     /// The captain's grant, when it gave one (#12450).
     assignment: Option<crate::fleet_dispatch::worker::Grant>,
     ci_gate: Option<Box<CiGateReading>>,
+    grant_reservation: Option<Reservation>,
+    grant_refusal: Option<&'static str>,
     _mid_spawn: roll_gate::MidSpawn,
+}
+
+impl PreparedStep {
+    fn poll(&mut self) -> (String, String, Option<&'static str>) {
+        let observed =
+            poll_and_classify_spawned_child(&mut self.child, &self.log_path, &self.header_anchor);
+        if self.grant_reservation.is_some() {
+            let exited = matches!(self.child.try_wait(), Ok(Some(_)));
+            self.grant_refusal = settle_grant_preflight(
+                &mut self.grant_reservation,
+                &self.log_path,
+                &self.header_anchor,
+                exited,
+                false,
+            );
+        }
+        observed
+    }
+}
+
+/// Resolve only evidence from this dispatch. Token selection itself does
+/// not start the CLI. A missing marker or log leaves launch status unknown.
+fn settle_grant_preflight(
+    reservation: &mut Option<Reservation>,
+    log_path: &Path,
+    anchor: &str,
+    exited: bool,
+    launch_rejected: bool,
+) -> Option<&'static str> {
+    let grant = reservation.as_ref()?;
+    let evidence = std::fs::read_to_string(log_path)
+        .ok()
+        .and_then(|log| {
+            // A later line imitating a dispatch header must not hide that
+            // this dispatch already crossed the runtime's start boundary.
+            let dispatch = log
+                .match_indices(crash_signals::DISPATCH_HEADER_MARKER)
+                .find_map(|(index, _)| {
+                    let region = &log[index..];
+                    region
+                        .lines()
+                        .next()?
+                        .split_whitespace()
+                        .any(|part| part == anchor)
+                        .then_some(region)
+                })?;
+            grant_preflight(dispatch, exited, launch_rejected, grant.refusal_nonce)
+        })
+        .or_else(|| (exited && launch_rejected).then_some(Err("spawn_failed")))?;
+    match evidence {
+        Ok(()) => grant.started(),
+        Err(_) => {
+            if let Err(error) = grant.cancel() {
+                log::warn!("doctor_grant: {error}");
+            }
+        }
+    }
+    *reservation = None;
+    evidence.err()
+}
+
+fn grant_preflight(
+    region: &str,
+    exited: bool,
+    launch_rejected: bool,
+    refusal_nonce: uuid::Uuid,
+) -> Option<Result<(), &'static str>> {
+    use crate::session_exec::{
+        CODEX_STARTED_MARKER, CODEX_TRANSPORT_ADMITTED, CODEX_TRANSPORT_REFUSED,
+    };
+
+    // Older adapters also printed this line before starting session-exec.
+    // Only an explicitly direct start or evidence from Codex itself spends
+    // the grant. A launch without decisive evidence stays reserved.
+    const CODEX_ADAPTER_START: &str = "# LOOM_CLI_START runtime=codex";
+    const CODEX_DIRECT_START: &str = "# LOOM_CLI_START runtime=codex transport=direct";
+    let codex_offset = region
+        .match_indices(CODEX_ADAPTER_START)
+        .find(|(offset, _)| *offset == 0 || region.as_bytes()[*offset - 1] == b'\n')
+        .map(|(offset, _)| offset);
+    let before_codex = codex_offset.map_or(region, |offset| &region[..offset]);
+    let transport = region
+        .lines()
+        .find(|line| matches!(*line, CODEX_TRANSPORT_ADMITTED | CODEX_TRANSPORT_REFUSED));
+    let started = before_codex.lines().any(|line| {
+        line.starts_with(crash_signals::CLI_START_MARKER)
+            || line == crash_signals::CLAUDE_CLI_START_MARKER
+    }) || region
+        .lines()
+        .any(|line| matches!(line, CODEX_DIRECT_START | CODEX_STARTED_MARKER))
+        || codex_offset.is_some_and(|offset| {
+            crate::roll_pause::resume::parse_codex_session_id(&region[offset..]).is_some()
+        });
+    if started {
+        return Some(Ok(()));
+    }
+    if exited {
+        if crash_signals::is_no_usable_account_death(before_codex) {
+            return Some(Err("token_selection_failed"));
+        }
+        let worker_refusal = crate::session_exec::worker_refusal_report(refusal_nonce);
+        if launch_rejected
+            || transport == Some(CODEX_TRANSPORT_REFUSED)
+            || (transport == Some(CODEX_TRANSPORT_ADMITTED)
+                && region.lines().any(|line| line == worker_refusal))
+            || before_codex.lines().any(|line| {
+                matches!(line.trim(), "# MCP_PREFLIGHT_FAILED" | "# AUTH_PREFLIGHT_FAILED")
+            })
+        {
+            return Some(Err("spawn_failed"));
+        }
+    }
+    None
+}
+
+/// The prompt for a fresh step. For a granted Doctor step (#17447), attach
+/// the flag to the invocation and preserve the operator's scope below it.
+pub(crate) fn step_prompt(
+    item: u32,
+    role: StepRole,
+    grant: Option<&crate::champion_hold::doctor_grant::Grant>,
+) -> String {
+    let base = role.prompt(item);
+    let Some(grant) = grant else {
+        return base;
+    };
+    let scope = if grant.scope.is_empty() {
+        "Doctor's ordinary scope for this PR's outstanding findings (the operator named no narrower scope)"
+    } else {
+        &grant.scope
+    };
+    format!(
+        "{base} --cycle-grant\n\nOperator cycle grant (#17447) from {by} at {head}. \
+         Verify this exact head at claim. Include `--cycle-grant-id {id}` in the \
+         forge doctor-handback command to record your submitted head. Keep the blocked hold in force.\n\n\
+         Authorized scope\n{scope}",
+        id = grant.id, by = grant.by, head = grant.head,
+    )
 }
 
 fn non_empty(value: String) -> Option<String> {
@@ -520,11 +699,7 @@ impl SweepRegistry {
     /// A [`StepRefusal`] (downcastable) naming why nothing ran.
     pub fn spawn_step(&mut self, request: &StepSpawnRequest) -> Result<DispatchOutcome> {
         let mut prepared = self.begin_step_spawn(request)?;
-        let (token_name, runtime, death) = poll_and_classify_spawned_child(
-            &mut prepared.child,
-            &prepared.log_path,
-            &prepared.header_anchor,
-        );
+        let (token_name, runtime, death) = prepared.poll();
         self.finish_step_spawn(prepared, token_name, runtime, death)
     }
 
@@ -559,7 +734,11 @@ impl SweepRegistry {
         request: &StepSpawnRequest,
     ) -> std::result::Result<PreparedStep, StepRefusal> {
         let (item, role, kind) = (request.item, request.role, request.kind());
-        self.check_role_command(role)?;
+        if role == StepRole::Builder && !self.config.skip_label_flip {
+            self.config
+                .check_builder_worktree()
+                .map_err(|err| StepRefusal::new("install_incompatible", err.to_string()))?;
+        }
         self.roll_gate
             .admit(&kind)
             .map_err(|e| StepRefusal::new("roll_paused", e))?;
@@ -593,7 +772,9 @@ impl SweepRegistry {
         let escalation = (role == StepRole::Builder)
             .then(|| self.builder_escalation(item))
             .flatten();
-        let launch = Self::resolve_step_launch(&self.config, request, escalation.as_ref())?;
+        let launch = Self::resolve_step_launch(&self.config, request, escalation.as_ref());
+        self.note_command_resolution(role, &launch);
+        let launch = launch?;
         // After the launch admission (a busy seat refuses with no forge call),
         // before any lock, claim or session.
         let ci_gate = (role == StepRole::Judge).then(|| {
@@ -630,9 +811,20 @@ impl SweepRegistry {
                 return Err(gated(refusal));
             }
         };
-        let mut prepared = self
-            .spawn_prepared_step(request, &sweep_id, launch, false)
-            .map_err(gated)?;
+        let target = request
+            .cycle_grant
+            .as_ref()
+            .and_then(|_| self.open_pr_listing_target());
+        let spawned = request.launch_claimed(
+            target.as_ref(),
+            claim.as_ref().map(|_| sweep_id.as_str()),
+            |nonce| self.spawn_prepared_step(request, &sweep_id, launch, false, nonce),
+        );
+        let (mut prepared, reservation) = spawned.map_err(|refusal| {
+            self.unwind_step_claim(item, role, &sweep_id, true);
+            gated(refusal)
+        })?;
+        prepared.grant_reservation = reservation;
         prepared.claim = claim;
         prepared.ci_gate = ci_gate;
         Ok(prepared)
@@ -654,39 +846,27 @@ impl SweepRegistry {
         escalation
     }
 
-    /// Refuse a step whose `/loom:<role>` command is not installed in the
-    /// workspace (#12048, the step-dispatch counterpart of #4027/#6440): the
-    /// child would die on `Unknown command` and cool the item down as a failed
-    /// spawn. Runs before any lock or forge write; WARNs once per role until the
-    /// file appears. Hermetic fixtures (`skip_label_flip`) are exempt.
-    fn check_role_command(&mut self, role: StepRole) -> std::result::Result<(), StepRefusal> {
-        if self.config.skip_label_flip {
-            return Ok(());
-        }
-        let name = role.role_name();
-        if !self.config.role_command_missing(role) {
-            self.missing_command_warned.remove(name);
-            if role == StepRole::Builder {
-                self.config
-                    .check_builder_worktree()
-                    .map_err(|err| StepRefusal::new("install_incompatible", err.to_string()))?;
+    fn note_command_resolution(
+        &mut self,
+        role: StepRole,
+        result: &std::result::Result<StepLaunch, StepRefusal>,
+    ) {
+        match result {
+            Err(r)
+                if r.reason == UNRESOLVED
+                    && self.missing_command_warned.insert(role.role_name()) =>
+            {
+                log::warn!("sweep_registry: {r}")
             }
-            return Ok(());
+            Ok(launch) if launch.runtime() == Some("claude") => {
+                self.missing_command_warned.remove(role.role_name());
+            }
+            _ => {}
         }
-        let path = self.config.role_command_path(role);
-        let detail = format!(
-            "workspace {} is missing {} (run `loom-daemon init`)",
-            self.config.workspace_root.display(),
-            path.display()
-        );
-        if self.missing_command_warned.insert(name) {
-            log::warn!("sweep_registry: step refused — {detail}");
-        }
-        Err(StepRefusal::new("workspace_commands_missing", detail))
     }
 
-    /// The claimed step's launch: the stagger and the child. A failed spawn
-    /// undoes the claim. `host_gate` (a concurrent tick's spawn, #12298)
+    /// The claimed step's launch: the stagger and the child. The caller
+    /// unwinds the claim after any grant reservation has been cancelled. `host_gate` (a concurrent tick's spawn, #12298)
     /// also launches through the host-wide gap
     /// ([`launch_gate::HOST_LAUNCH_GATE`]), so children in different repos
     /// launch at least the stagger apart too.
@@ -696,14 +876,13 @@ impl SweepRegistry {
         sweep_id: &str,
         launch: StepLaunch,
         host_gate: bool,
+        refusal_nonce: Option<uuid::Uuid>,
     ) -> std::result::Result<PreparedStep, StepRefusal> {
         let (item, role, kind) = (request.item, request.role, request.kind());
         let sweep_id = sweep_id.to_string();
         self.apply_dispatch_stagger();
         let log_path = self.compute_step_log_path(item, role);
-        // #11913: a preference, never eligibility. Any reason not to resume
-        // runs the step fresh, exactly as before.
-        let resume = self.step_session_resume(item, role, &launch);
+        let resume = launch.command.resume.as_ref();
         let mut request = request.clone();
         request.resumed = resume.is_some();
         let request = &request;
@@ -717,7 +896,9 @@ impl SweepRegistry {
                 None,
                 launch.admission.admitted.as_ref(),
                 launch.selection.as_ref(),
-                resume.as_ref(),
+                resume,
+                Some(&launch.command),
+                request.cycle_grant.as_ref().zip(refusal_nonce),
             )
         };
         let spawned = if host_gate {
@@ -739,35 +920,27 @@ impl SweepRegistry {
                 claim: None,
                 assignment: None,
                 ci_gate: None,
+                grant_reservation: None,
+                grant_refusal: None,
                 _mid_spawn: self.roll_gate.enter(),
             }),
-            Err(e) => {
-                self.unwind_step_claim(item, role, &sweep_id, true);
-                Err(StepRefusal::new("spawn_failed", format!("{e:#}")))
-            }
+            Err(e) => Err(StepRefusal::new("spawn_failed", format!("{e:#}"))),
         }
     }
 
     /// The session this step resumes, when the session ledger (#11913) says
-    /// so; `None` runs it fresh. A fresh step on an item that had a session
-    /// logs the written handoff the ledger composed.
+    /// so; `None` runs it fresh. A fresh ledger decision can carry a handoff
+    /// summary for the log.
     fn step_session_resume(
-        &self,
-        item: u32,
-        role: StepRole,
-        launch: &StepLaunch,
+        root: &Path,
+        request: &StepSpawnRequest,
     ) -> Option<super::resume_handle::RollResumeLaunch> {
         use crate::step_dispatch::session_ledger::{self as ledger, Decision};
-        let root = &self.config.workspace_root;
-        // Only Claude sessions are pinned and ledgered.
-        let admitted = launch
-            .admission
-            .admitted
-            .as_ref()
-            .map(|a| a.runtime.as_str());
-        if admitted.is_some_and(|r| r != "claude") {
+        // The grant's head and scope enter the session through its fresh prompt.
+        if request.cycle_grant.is_some() {
             return None;
         }
+        let (item, role) = (request.item, request.role);
         match ledger::decide_for(root, item, role) {
             Decision::Resume(record) => Some(super::resume_handle::RollResumeLaunch {
                 runtime: record.runtime.clone(),
@@ -900,6 +1073,9 @@ impl SweepRegistry {
                     self.note_label_flip(item);
                     self.yield_finished_builder_lease(item, sweep_id, "spawn_failed");
                 }
+                StepRole::Doctor => {
+                    self.reap_step_leases(sweep_id, crate::pr_lease_reap::REASON_LAUNCH_REJECTED);
+                }
                 _ => self.reap_step_leases(sweep_id, "spawn_failed"),
             }
         }
@@ -932,17 +1108,27 @@ impl SweepRegistry {
             claim,
             assignment,
             ci_gate,
+            grant_reservation,
+            grant_refusal,
             ..
         } = prepared;
         let (item, role) = (request.item, request.role);
-        if immediate_preflight_death == Some("preflight-token-selection-failed") {
+        let refusal_reason = if request.cycle_grant.is_some() {
+            grant_refusal
+        } else {
+            (immediate_preflight_death == Some("preflight-token-selection-failed"))
+                .then_some("token_selection_failed")
+        };
+        if let Some(reason) = refusal_reason {
             self.unwind_step_claim(item, role, &sweep_id, true);
-            self.record_role_tick_pool_exhausted(role.role_name());
+            if reason == "token_selection_failed" {
+                self.record_role_tick_pool_exhausted(role.role_name());
+            }
             let refusal = give_back(
                 assignment.as_ref(),
                 StepRefusal::new(
-                    "token_selection_failed",
-                    format!("no account could be selected; see {}", log_path.display()),
+                    reason,
+                    format!("step preflight refused the launch; see {}", log_path.display()),
                 ),
             );
             self.record_step_dispatch(
@@ -957,6 +1143,10 @@ impl SweepRegistry {
                 launch.escalation.as_ref(),
             );
             return Err(refusal.into());
+        }
+        if let Some(reservation) = grant_reservation {
+            self.pending_doctor_grants
+                .insert(sweep_id.clone(), reservation);
         }
         let pid = child.id();
         crate::runtime_preference::handoff::attach(launch.admission.backstop.take(), pid);
@@ -1074,6 +1264,7 @@ impl SweepRegistry {
                 .and_then(|p| p.draw.as_deref()),
             ci_gate.as_deref(),
             launch.escalation.as_ref(),
+            launch.command.skipped,
         );
         if let Some(grant) = assignment {
             if self.step_ledger.clear_captain(item, role) {
@@ -1129,6 +1320,7 @@ impl SweepRegistry {
             None,
             ci_gate,
             escalation,
+            reason == UNRESOLVED,
         );
     }
 
@@ -1152,6 +1344,7 @@ impl SweepRegistry {
         role_draw: Option<&RoleDrawRecord>,
         ci_gate: Option<&CiGateReading>,
         escalation: Option<&Escalation>,
+        claude_command_skipped: bool,
     ) {
         dispatch_step::record(
             &self.config.workspace_root,
@@ -1174,6 +1367,7 @@ impl SweepRegistry {
                 runtime,
                 effort,
                 role_draw,
+                claude_command_skipped,
                 ci_gate,
                 escalation,
             },
@@ -1266,6 +1460,10 @@ impl SweepRegistry {
             let (model, model_configured, model_fallback) =
                 with_model_fallback(root, kind, role, model);
             return Ok(StepLaunch {
+                command: claude_command::ClaudeCommand {
+                    resume: Self::step_session_resume(root, request),
+                    ..Default::default()
+                },
                 admission: crate::runtime_preference::DispatchAdmission::none(),
                 model,
                 effort,
@@ -1327,13 +1525,19 @@ impl SweepRegistry {
         if broker_target.is_some() {
             containment.bar_containment(HOST_BROKER_CONTAINMENT_NOTE);
         }
+        let mut preparer = claude_command::StepPreparer {
+            config,
+            request,
+            seats: containment,
+            command: Default::default(),
+        };
         let statically = crate::runtime_preference::admit_static(
             root,
             name,
             None,
             None,
             None,
-            &mut containment,
+            &mut preparer,
             &request.exclude_runtimes,
         );
         let logs = root.join(".loom").join("logs");
@@ -1342,11 +1546,17 @@ impl SweepRegistry {
             &logs,
             name,
             Some(&statically),
-            &mut containment,
+            &mut preparer,
             escalation,
             &request.exclude_runtimes,
         )
         .map_err(|outcome| {
+            if preparer.command.skipped {
+                return StepRefusal::new(
+                    UNRESOLVED,
+                    format!("Claude cannot resolve /loom:{name} and no eligible runtime launched"),
+                );
+            }
             if matches!(outcome, crate::role_runner::RoleTickOutcome::PoolExhausted { .. }) {
                 log::info!("sweep_registry: the {name} pool is exhausted; steps refused (#11906)");
             }
@@ -1356,7 +1566,7 @@ impl SweepRegistry {
                 }
                 other => refusal_of(other),
             };
-            let refusal = refusal.with_seat_unavailable(containment.seat_unavailable());
+            let refusal = refusal.with_seat_unavailable(preparer.seats.seat_unavailable());
             let operator_pinned = crate::runtime_preference::operator_pin(name, None).is_some();
             match escalation
                 .filter(|_| glm_escalation::is_codex_wait_unless_pinned(&outcome, operator_pinned))
@@ -1370,12 +1580,12 @@ impl SweepRegistry {
                 None => refusal,
             }
         })?;
-        let selection = containment.take().map(|(selection, _)| selection);
+        let selection = preparer.seats.take().map(|(selection, _)| selection);
         let admitted = match chosen.admitted.map_or(statically, Ok) {
             Ok(admitted) => admitted,
             Err(rejection) => {
                 return Err(launch_refusal(&rejection, broker_target.as_deref())
-                    .with_seat_unavailable(containment.seat_unavailable()));
+                    .with_seat_unavailable(preparer.seats.seat_unavailable()));
             }
         };
         let model = match role {
@@ -1502,6 +1712,7 @@ impl SweepRegistry {
             .and_then(|p| p.escalation.as_deref())
             .cloned();
         Ok(StepLaunch {
+            command: preparer.command,
             admission: crate::runtime_preference::DispatchAdmission {
                 admitted: Some(admitted),
                 backstop: chosen.backstop,

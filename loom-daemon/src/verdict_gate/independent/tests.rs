@@ -347,6 +347,8 @@ fn a_complete_proof_the_labels_do_not_back_is_incomplete() {
     assert!(reason(&q).starts_with("labels-not-approved"), "{q:?}");
     let q = with_labels(p(), Some(&labels(&["loom:pr", "loom:changes-requested"])));
     assert!(reason(&q).starts_with("labels-not-approved"), "{q:?}");
+    let q = with_labels(p(), Some(&labels(&["loom:pr", "loom:review-requested"])));
+    assert!(reason(&q).starts_with("labels-not-approved"), "{q:?}");
     assert!(matches!(with_labels(p(), None), Proof::Unread(_)));
 }
 

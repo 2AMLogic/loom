@@ -301,8 +301,23 @@ pub fn converge(
         .unwrap_or_else(|| Err(anyhow!("no convergence result")))
 }
 
+/// A refusal that belongs to the seat, not to one repository: the batch hands
+/// it to every binding that still needed registering (a retained stale lease,
+/// a failed start), so the reconciler reports it once per seat, not per binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeatRefused(pub(crate) String);
+
+impl std::fmt::Display for SeatRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SeatRefused {}
+
 /// An error a batch hands to several bindings: typed errors the reconciler
-/// matches on survive the copy, anything else keeps its full message.
+/// matches on survive the copy, anything else keeps its full message as a
+/// [`SeatRefused`].
 fn replicate(error: &anyhow::Error) -> anyhow::Error {
     if let Some(absent) = error.downcast_ref::<AccountAbsent>() {
         return (*absent).into();
@@ -316,7 +331,7 @@ fn replicate(error: &anyhow::Error) -> anyhow::Error {
     if let Some(missing) = error.downcast_ref::<ConfiguredSeatMissing>() {
         return missing.clone().into();
     }
-    anyhow!("{error:#}")
+    SeatRefused(format!("{error:#}")).into()
 }
 
 struct StartSeat<'a> {

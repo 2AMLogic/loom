@@ -32,6 +32,7 @@ fn input<'a>(
         comments,
         labels,
         overrule,
+        resuming_approval: false,
         now: now(),
         window_secs: DEFAULT_WINDOW_SECS,
         review_started: Some(now()),
@@ -172,10 +173,11 @@ fn label_transition_is_exclusive() {
 }
 
 #[test]
-fn repair_command_names_every_label() {
-    let cmd = repair_command(10605, "o/r", VerdictKind::Approved);
-    assert!(cmd.starts_with("gh pr edit 10605 --repo o/r --add-label \"loom:pr\""));
-    assert!(cmd.contains("--remove-label \"loom:changes-requested\""));
+fn label_repair_rechecks_the_reviewed_head() {
+    assert_eq!(
+        repair_command(10605, "o/r", VerdictKind::Approved, HEAD),
+        format!("loom-daemon forge verdict-labels 10605 --repo o/r --verdict approved --expected-head-sha {HEAD} --repair")
+    );
 }
 
 #[test]

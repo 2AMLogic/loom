@@ -11259,8 +11259,13 @@ is likewise WARNed once per referencing account, naming the set entry path.
   (`~/.loom/mirrors/<slug>/`) only for the repositories it just added — never a
   sweep over those registered before — and a repository a sibling seat already
   refreshed in the same pass is not fetched again. A bad binding fails alone;
-  an absent account fails every due binding and keeps its early retry. The
-  daemon log's `registered N repositories in one batch` line splits
+  an absent account fails every due binding and keeps its early retry. A
+  refusal the seat hands the whole batch — a stale lease retained because a
+  worker is still alive, a failed start — fails each missing binding the same
+  way and is WARNed **once per seat and pass** (#17464), naming the seat, the
+  affected count and the refusal; a repository-specific failure in that batch
+  keeps its own WARN, and an unchanged refusal retries silently. The daemon
+  log's `registered N repositories in one batch` line splits
   container/primary-prepare time from host-mirror time. No budget knob exists.
 - Removing a binding **deletes nothing**. While the account still has at least
   one binding, any registered repository no binding declares is WARNed once per

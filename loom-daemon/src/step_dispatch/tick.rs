@@ -529,7 +529,9 @@ pub fn disposition_of(reason: &str) -> Qd {
         | "model_runtime_mismatch"
         | "admission_refused" => Qd::HostConstraint,
         "roll_paused" => Qd::DeferredCapacity,
-        "workspace_commands_missing" => Qd::WorkspaceCommandsMissing,
+        "workspace_commands_missing" | crate::sweep_registry::step_spawn::UNRESOLVED => {
+            Qd::WorkspaceCommandsMissing
+        }
         crate::sweep_registry::ALREADY_LANDED_REASON => Qd::AlreadyLanded,
         PASS_MERGE => Qd::LeaseHeld,
         _ => Qd::DispatchError,
@@ -940,6 +942,7 @@ pub(crate) fn run_with_role_holds(
                 .as_ref()
                 .map(|r| r.exclude_runtimes.clone())
                 .unwrap_or_default(),
+            cycle_grant: c.item.cycle_grant.clone(),
         };
         match spawner.spawn(idx, &request) {
             SpawnResult::Spawned => {
@@ -1118,6 +1121,7 @@ pub(crate) fn run_with_role_holds(
                             .as_ref()
                             .map(|r| r.exclude_runtimes.clone())
                             .unwrap_or_default(),
+                        cycle_grant: picked.item.cycle_grant.clone(),
                     },
                     key,
                 });
