@@ -108,6 +108,25 @@
 //! does it free?" is asked against, and a walk that reached no seat marks
 //! every one of them an error, so one alert rule matches it.
 //!
+//! # A maintenance turn for a seat that is never idle (#17486)
+//!
+//! A seat that is re-admitted job after job never qualifies for the pass
+//! above: the lease is held, so every walk skips it `busy` and its volume
+//! only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
+//! **opt-in and bounded** ([`admission_maintenance`]): with
+//! `autonomous.worktreeReaper.scratchReclaim.maintenanceWindowSecs` set, a
+//! job admission that has just taken the seat's lease and proven it running
+//! and idle — the moment between two jobs, when nothing can be preempted —
+//! takes one turn of the same leased, idle-only verb, then admits the job.
+//! The window bounds the whole turn: a verb still running when it elapses is
+//! killed, the turn is `abandoned`, and the job is admitted all the same, so
+//! new work is delayed by no more than the window. A seat takes at most one
+//! turn per `scratchReclaim.minIntervalSecs`, whichever path maintained it,
+//! so back-to-back jobs are not each delayed; the pass above counts as a
+//! turn when it reaches the seat. Stopped seats stay out of reach: the
+//! ruling kept their maintenance operator-triggered, and neither path here
+//! starts a container or touches the volume of one that is down.
+//!
 //! # Ownership vs per-job preparation (#14483)
 //!
 //! Job preparation (merged #14483) owns the **target clone at admission
@@ -126,7 +145,11 @@
 //! seat's account lease is held and the container is proven idle, so no step
 //! session can be live in the volume; the scratch age floor then bounds the
 //! blast radius to entries no recent step wrote. Future-dated mtimes are
-//! never reclaimable ([`crate::scratch_reclaim::is_reclaimable_age`]).
+//! never reclaimable ([`crate::scratch_reclaim::is_reclaimable_age`]). The
+//! admission-time turn (#17486) runs under the same two proofs — the
+//! admission's own lease and idle check — and one abandoned at its window
+//! proves idleness again before the job begins, because the verb whose
+//! client was killed may still be running inside the container.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -1065,11 +1088,16 @@ pub(super) fn endpoint_skip(
     result: anyhow::Result<SeatReclaimOutcome>,
     image: Option<&str>,
 ) -> Result<SeatReclaimOutcome, SeatSkip> {
-    result.map_err(|error| {
-        SeatSkip::EndpointUnusable(match image {
-            Some(image) => format!("{error:#} (session image {image})"),
-            None => format!("{error:#}"),
-        })
+    result.map_err(|error| endpoint_skip_of(error, image))
+}
+
+/// The [`SeatSkip`] a failure to drive the verb maps to (#15968, #17166):
+/// the endpoint's reason, and the `image` the container runs when it is
+/// known. Pure.
+fn endpoint_skip_of(error: anyhow::Error, image: Option<&str>) -> SeatSkip {
+    SeatSkip::EndpointUnusable(match image {
+        Some(image) => format!("{error:#} (session image {image})"),
+        None => format!("{error:#}"),
     })
 }
 
@@ -1100,13 +1128,36 @@ pub struct SeatWalkResult {
 #[must_use]
 pub fn seat_outcome(result: &Result<SeatReclaimOutcome, SeatSkip>) -> &'static str {
     match result {
-        Ok(_) => "reclaimed",
-        Err(SeatSkip::Busy) => "skip(busy)",
-        Err(SeatSkip::Stopped) => "skip(stopped)",
-        Err(SeatSkip::NotIdle) => "skip(not-idle)",
-        Err(SeatSkip::EndpointUnusable(_)) => "skip(image)",
-        Err(SeatSkip::Other(_)) => "error",
+        Ok(_) => crate::observability::ops::reaper::SEAT_OUTCOME_RECLAIMED,
+        Err(skip) => skip_outcome(skip),
     }
+}
+
+/// [`seat_outcome`] for a skipped seat alone: the completion line's class
+/// as its fixed span token. Pure.
+#[must_use]
+fn skip_outcome(skip: &SeatSkip) -> &'static str {
+    match skip {
+        SeatSkip::Busy => "skip(busy)",
+        SeatSkip::Stopped => "skip(stopped)",
+        SeatSkip::NotIdle => "skip(not-idle)",
+        SeatSkip::EndpointUnusable(_) => "skip(image)",
+        SeatSkip::Other(_) => "error",
+    }
+}
+
+/// What one attempt freed, as its span carries it: `(bytes, scratch,
+/// worktrees, trees, clones)`, all zeros for an attempt with no report.
+fn freed(outcome: Option<&SeatReclaimOutcome>) -> (u64, usize, usize, usize, usize) {
+    outcome.map_or((0, 0, 0, 0, 0), |o| {
+        (
+            o.bytes,
+            o.scratch_removed,
+            o.worktrees_removed,
+            o.trees_removed,
+            o.clones_removed,
+        )
+    })
 }
 
 impl SeatWalkResult {
@@ -1120,19 +1171,11 @@ impl SeatWalkResult {
         walk_unreachable: Option<(usize, usize)>,
     ) -> crate::observability::ops::reaper::SeatAttempt<'_> {
         let (bytes, scratch_removed, worktrees_removed, trees_removed, clones_removed) =
-            match &self.result {
-                Ok(outcome) => (
-                    outcome.bytes,
-                    outcome.scratch_removed,
-                    outcome.worktrees_removed,
-                    outcome.trees_removed,
-                    outcome.clones_removed,
-                ),
-                Err(_) => (0, 0, 0, 0, 0),
-            };
+            freed(self.result.as_ref().ok());
         crate::observability::ops::reaper::SeatAttempt {
             account: &self.account,
             outcome: seat_outcome(&self.result),
+            trigger: crate::observability::ops::reaper::SEAT_TRIGGER_WALK,
             image: self.image.as_deref(),
             bytes,
             scratch_removed,
@@ -1637,24 +1680,42 @@ pub enum SeatScheduling {
 /// single-flight tests can gate it on a channel.
 type WalkBody = Arc<dyn Fn(PathBuf) -> SeatReclaimReport + Send + Sync>;
 
+/// The windows the host hands the in-container verb, resolved from the
+/// workspace's configuration: the scratch age floor and both clone windows
+/// from `autonomous.worktreeReaper.scratchReclaim.*`, the post-merge grace
+/// from `autonomous.worktreeReaper.gracePeriodSecs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerbWindows {
+    max_age_secs: i64,
+    clone_max_age_secs: i64,
+    clone_remove_after_secs: i64,
+    grace_secs: i64,
+}
+
+fn verb_windows(workspace: &Path) -> VerbWindows {
+    let config = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
+    let secs = |hours: u64| i64::try_from(hours.saturating_mul(3600)).unwrap_or(i64::MAX);
+    VerbWindows {
+        max_age_secs: secs(crate::scratch_reclaim::resolve_max_age_hours(&config)),
+        clone_max_age_secs: secs(crate::scratch_reclaim::resolve_clone_max_age_hours(&config)),
+        clone_remove_after_secs: secs(crate::scratch_reclaim::resolve_clone_remove_after_hours(
+            &config,
+        )),
+        grace_secs: crate::worktree_reaper::resolve_grace_period(
+            &crate::worktree_reaper::read_worktree_reaper_config(workspace),
+        ),
+    }
+}
+
 /// The production walk body: the sequential seat walk with its existing
 /// lease, running/idle and reporting behavior, on this blocking worker.
 fn run_walk(workspace: &Path) -> SeatReclaimReport {
-    let config = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
-    let max_age_secs =
-        i64::try_from(crate::scratch_reclaim::resolve_max_age_hours(&config).saturating_mul(3600))
-            .unwrap_or(i64::MAX);
-    let clone_max_age_secs = i64::try_from(
-        crate::scratch_reclaim::resolve_clone_max_age_hours(&config).saturating_mul(3600),
-    )
-    .unwrap_or(i64::MAX);
-    let clone_remove_after_secs = i64::try_from(
-        crate::scratch_reclaim::resolve_clone_remove_after_hours(&config).saturating_mul(3600),
-    )
-    .unwrap_or(i64::MAX);
-    let grace_secs = crate::worktree_reaper::resolve_grace_period(
-        &crate::worktree_reaper::read_worktree_reaper_config(workspace),
-    );
+    let VerbWindows {
+        max_age_secs,
+        clone_max_age_secs,
+        clone_remove_after_secs,
+        grace_secs,
+    } = verb_windows(workspace);
     let seats = super::lifecycle::seat_reclaim(
         workspace,
         max_age_secs,
@@ -1904,6 +1965,293 @@ pub fn cooldown_skip(
     min_interval_secs: u64,
 ) -> Option<String> {
     crate::host_wide_cooldown::deferred_reason(last, now, min_interval_secs)
+}
+
+// ============================================================================
+// The admission-time maintenance turn (#17486)
+// ============================================================================
+
+/// When a seat was last maintained (#17486): the durable record in the
+/// seat's state directory that keeps the minimum interval between turns —
+/// at most one per seat per `scratchReclaim.minIntervalSecs`, whichever
+/// path took it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatMaintenance {
+    pub schema_version: u32,
+    /// When the last turn that ran the verb began, in Unix milliseconds.
+    pub last_turn_at_ms: u64,
+    /// That turn's outcome token ([`MaintenanceTurn::token`]).
+    pub last_outcome: String,
+}
+
+/// The record's file, beside `job.json` in the seat's state directory.
+pub(super) const MAINTENANCE: &str = "seat-maintenance.json";
+
+/// What one admission-time maintenance turn did (#17486).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaintenanceTurn {
+    /// `maintenanceWindowSecs` is off (the default): no turn was considered,
+    /// and the admission is exactly what it was before #17486.
+    Off,
+    /// The seat was maintained within `minIntervalSecs` — by a walk or by an
+    /// earlier turn — so back-to-back jobs are not each delayed.
+    Recent,
+    /// The verb ran to a usable report inside the window.
+    Ran(Box<SeatReclaimOutcome>),
+    /// The window elapsed first: the exec was killed and the job admitted
+    /// without a report.
+    Abandoned,
+    /// The verb could not be driven — a session image that predates it, an
+    /// engine that did not answer. Attempted, so not tried again until the
+    /// interval passes.
+    Failed(SeatSkip),
+}
+
+impl MaintenanceTurn {
+    /// The outcome token the record, the log line and the span carry: the
+    /// outcome vocabulary of a walk's seat, plus `abandoned`.
+    #[must_use]
+    pub fn token(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Recent => "skip(recent)",
+            Self::Ran(_) => crate::observability::ops::reaper::SEAT_OUTCOME_RECLAIMED,
+            Self::Abandoned => crate::observability::ops::reaper::SEAT_OUTCOME_ABANDONED,
+            Self::Failed(skip) => skip_outcome(skip),
+        }
+    }
+
+    /// The report of a turn that ran.
+    fn ran(&self) -> Option<&SeatReclaimOutcome> {
+        match self {
+            Self::Ran(outcome) => Some(outcome.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// The turn as the walk's own warning words it (#15968): `Some` for a
+    /// turn whose verb could not be driven, `None` otherwise.
+    fn unusable_warning(&self, account: &str) -> Option<String> {
+        match self {
+            Self::Failed(skip) => SeatReclaimReport {
+                skipped: None,
+                seats: vec![SeatWalkResult {
+                    account: account.to_owned(),
+                    result: Err(skip.clone()),
+                    elapsed: Duration::ZERO,
+                    image: None,
+                }],
+            }
+            .unusable_warning(),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a seat is due a maintenance turn at `now_ms` (#17486). Pure: a
+/// seat with no record is due; a record younger than the interval is not; a
+/// future-dated one (clock skew) reads as fresh, so skew never adds a turn.
+#[must_use]
+pub fn turn_due(last: Option<&SeatMaintenance>, now_ms: u64, min_interval_secs: u64) -> bool {
+    last.is_none_or(|record| {
+        now_ms.saturating_sub(record.last_turn_at_ms) >= min_interval_secs.saturating_mul(1000)
+    })
+}
+
+/// The seat's maintenance record: `None` when there is none or it does not
+/// decode — an unreadable record is no proof of a recent turn.
+pub(super) fn read_maintenance(dir: &Path) -> Option<SeatMaintenance> {
+    serde_json::from_slice(&std::fs::read(dir.join(MAINTENANCE)).ok()?).ok()
+}
+
+/// Record that a turn began at `at_ms` and ended `token`. Never fails the
+/// caller: the record only paces turns, and a seat whose record cannot be
+/// written is one the next admission simply maintains again.
+fn record_maintenance(dir: &Path, at_ms: u64, token: &str) {
+    let record = SeatMaintenance {
+        schema_version: 1,
+        last_turn_at_ms: at_ms,
+        last_outcome: token.to_owned(),
+    };
+    if let Err(error) = super::save(&dir.join(MAINTENANCE), &record) {
+        log::warn!(
+            "private_workspace seat_reclaim: could not record the maintenance turn ({error:#}); \
+             the next admission may take another"
+        );
+    }
+}
+
+/// Record that the periodic walk just maintained this seat (#17486): its
+/// pass counts as the seat's turn for the interval, so a job admitted right
+/// after is not delayed for a second one. Writes nothing while the
+/// maintenance window is off — the record is only ever read when it is on.
+pub(super) fn record_walk_turn(workspace: &Path, dir: &Path) {
+    let scratch = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
+    if crate::scratch_reclaim::resolve_maintenance_window_secs(&scratch).is_none() {
+        return;
+    }
+    record_maintenance(
+        dir,
+        crate::tokens_pool::session_hold::now_unix_ms(),
+        crate::observability::ops::reaper::SEAT_OUTCOME_RECLAIMED,
+    )
+}
+
+/// The maintenance turn a job admission owes the seat (#17486), or why there
+/// is none. Called by an admission that **holds the seat's exclusive lease
+/// and has proven the container running and idle** — the walk's own two
+/// proofs — so the verb runs with no job in the volume and no job is ever
+/// preempted: an admission that finds the lease held never gets here.
+///
+/// [`MaintenanceTurn::Off`] (the default) and [`MaintenanceTurn::Recent`]
+/// exec nothing and report nothing. Otherwise the verb runs with the window
+/// as its whole budget: a turn whose exec was killed by it is
+/// [`MaintenanceTurn::Abandoned`]. Every attempted turn is recorded and
+/// exported as one `loom.seat_reclaim` span with trigger `admission`; a turn
+/// that ran is reported seat by seat exactly as a walk reports one.
+pub(super) fn maintenance_turn(
+    workspace: &Path,
+    config: &super::Config,
+    dir: &Path,
+    state: &serde_json::Value,
+) -> MaintenanceTurn {
+    use crate::observability::ops::reaper;
+
+    let scratch = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
+    let Some(secs) = crate::scratch_reclaim::resolve_maintenance_window_secs(&scratch) else {
+        return MaintenanceTurn::Off;
+    };
+    let started_at_ms = crate::tokens_pool::session_hold::now_unix_ms();
+    let min_interval_secs = crate::scratch_reclaim::resolve_min_interval_secs(&scratch);
+    if !turn_due(read_maintenance(dir).as_ref(), started_at_ms, min_interval_secs) {
+        log::debug!(
+            "private_workspace seat_reclaim: seat {} needs no maintenance turn; maintained within \
+             the last {min_interval_secs}s",
+            config.account,
+        );
+        return MaintenanceTurn::Recent;
+    }
+    let window = Duration::from_secs(secs).min(super::docker::EXEC_TIMEOUT);
+    let VerbWindows {
+        max_age_secs,
+        clone_max_age_secs,
+        clone_remove_after_secs,
+        grace_secs,
+    } = verb_windows(workspace);
+    let auth = super::forge_auth::ExecAuth::resolve(workspace, &config.repository);
+    let started = std::time::Instant::now();
+    let result = super::docker::seat_reclaim(
+        config,
+        max_age_secs,
+        clone_max_age_secs,
+        clone_remove_after_secs,
+        grace_secs,
+        &auth,
+        window,
+    );
+    let elapsed = started.elapsed();
+    let image = state["Config"]["Image"].as_str();
+    let turn = match result {
+        Ok(outcome) => MaintenanceTurn::Ran(Box::new(outcome)),
+        Err(error)
+            if error
+                .downcast_ref::<crate::tokens_pool::docker_cli::DockerTimedOut>()
+                .is_some() =>
+        {
+            MaintenanceTurn::Abandoned
+        }
+        Err(error) => MaintenanceTurn::Failed(endpoint_skip_of(error, image)),
+    };
+    record_maintenance(dir, started_at_ms, turn.token());
+
+    let (bytes, scratch_removed, worktrees_removed, trees_removed, clones_removed) =
+        freed(turn.ran());
+    reaper::publish_seat_reclaim([reaper::SeatAttempt {
+        account: &config.account,
+        outcome: turn.token(),
+        trigger: reaper::SEAT_TRIGGER_ADMISSION,
+        image,
+        bytes,
+        scratch_removed,
+        worktrees_removed,
+        trees_removed,
+        clones_removed,
+        elapsed,
+        walk_unreachable: None,
+    }]);
+    let took = secs_fmt(elapsed);
+    match &turn {
+        MaintenanceTurn::Ran(outcome) => {
+            report_seat(&config.account, outcome, elapsed);
+            log::info!(
+                "private_workspace seat_reclaim: maintenance turn for seat {} ran in {took} \
+                 within the {}s window, before its job admission (#17486)",
+                config.account,
+                window.as_secs(),
+            );
+        }
+        MaintenanceTurn::Abandoned => log::warn!(
+            "private_workspace seat_reclaim: maintenance turn for seat {} abandoned at the {}s \
+             window; its job is admitted without a report — a verb that keeps outlasting the \
+             window wants a larger scratchReclaim.maintenanceWindowSecs (#17486)",
+            config.account,
+            window.as_secs(),
+        ),
+        MaintenanceTurn::Failed(_) => {
+            if let Some(warning) = turn.unusable_warning(&config.account) {
+                log::warn!("{warning}");
+            } else {
+                log::debug!(
+                    "private_workspace seat_reclaim: maintenance turn for seat {} skipped after \
+                     {took} (#17486)",
+                    config.account,
+                );
+            }
+        }
+        MaintenanceTurn::Off | MaintenanceTurn::Recent => unreachable!("no turn was taken"),
+    }
+    turn
+}
+
+/// The admission hook (#17486): the maintenance turn, and what the
+/// admission must do about it. Called after the admission's own running and
+/// idle proof and before it begins its job; the job is admitted right after.
+///
+/// Returns the container state the admission goes on with: `None` keeps the
+/// one it has. An **abandoned** turn returns a fresh inspection, because the
+/// exec's client was killed at the window while the verb inside the container
+/// may outlive it — the seat is inspected and proven idle again, and a verb
+/// still sweeping holds the seat exactly as a surviving worker does
+/// ([`super::AccountBusy`]), so no job is ever begun in a volume the verb is
+/// still reclaiming.
+///
+/// # Errors
+///
+/// [`super::AccountBusy`] when the seat is not running and idle after an
+/// abandoned turn; the inspection's own error when it could not answer.
+pub(super) fn admission_maintenance(
+    workspace: &Path,
+    config: &super::Config,
+    dir: &Path,
+    state: &serde_json::Value,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    use anyhow::Context as _;
+
+    let turn = maintenance_turn(workspace, config, dir, state);
+    if turn != MaintenanceTurn::Abandoned {
+        return Ok(None);
+    }
+    let after = super::docker::inspect(&config.container)?
+        .context("private account session is unavailable (container stopped or missing)")?;
+    super::docker::validate(config, &after)?;
+    if after["State"]["Running"] != true || !super::docker::idle(Some(&after), &config.container)? {
+        return Err(super::AccountBusy(
+            "private account session is busy after its abandoned maintenance turn; workspace \
+             was not claimed",
+        )
+        .into());
+    }
+    Ok(Some(after))
 }
 
 #[cfg(test)]
@@ -3215,6 +3563,7 @@ mod tests {
                 DEFAULT_CLONE_REMOVE_AFTER_SECS,
                 60,
                 &auth,
+                docker::EXEC_TIMEOUT,
             ),
             image,
         )
@@ -3256,6 +3605,7 @@ mod tests {
                 DEFAULT_CLONE_REMOVE_AFTER_SECS,
                 60,
                 &auth,
+                docker::EXEC_TIMEOUT,
             ),
             image,
         )
@@ -3302,7 +3652,18 @@ mod tests {
         );
         let image = Some("example/private-session:0.20.59");
         let drive = || {
-            endpoint_skip(docker::seat_reclaim(&config, 3600, 604_800, 2_592_000, 60, &auth), image)
+            endpoint_skip(
+                docker::seat_reclaim(
+                    &config,
+                    3600,
+                    604_800,
+                    2_592_000,
+                    60,
+                    &auth,
+                    docker::EXEC_TIMEOUT,
+                ),
+                image,
+            )
         };
 
         // 0.20.59, the incident's image: the verb, and neither clone flag
@@ -3422,7 +3783,18 @@ mod tests {
         );
         let image = Some("example/private-session:0.20.70");
         let drive = || {
-            endpoint_skip(docker::seat_reclaim(&config, 3600, 604_800, 2_592_000, 60, &auth), image)
+            endpoint_skip(
+                docker::seat_reclaim(
+                    &config,
+                    3600,
+                    604_800,
+                    2_592_000,
+                    60,
+                    &auth,
+                    docker::EXEC_TIMEOUT,
+                ),
+                image,
+            )
         };
         let rejects = |args: &[String]| {
             assert!(args.iter().any(|arg| arg == "seat-reclaim"), "{args:?}");
@@ -3514,6 +3886,7 @@ mod tests {
                 DEFAULT_CLONE_REMOVE_AFTER_SECS,
                 60,
                 &auth,
+                docker::EXEC_TIMEOUT,
             ),
             Some("example/private-session:0.20.9"),
         )
@@ -5208,5 +5581,416 @@ mod tests {
             "a removal by a walk nobody deferred to resets nothing"
         );
         assert_eq!(ledger_of(&reaper_root), PassLedger::default());
+    }
+
+    // ===================================================================
+    // The admission-time maintenance turn (#17486)
+    // ===================================================================
+
+    /// A seat's state directory and a workspace whose
+    /// `autonomous.worktreeReaper.scratchReclaim.maintenanceWindowSecs` is
+    /// `window`; `None` leaves the setting absent, which is the default.
+    fn maintenance_fixture(window: Option<u64>) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let dir = temp.path().join("state");
+        std::fs::create_dir_all(workspace.join(".loom")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        if let Some(secs) = window {
+            super::super::save(
+                &workspace.join(".loom/config.json"),
+                &serde_json::json!({"autonomous": {"worktreeReaper": {"scratchReclaim": {
+                    "maintenanceWindowSecs": secs,
+                    "minIntervalSecs": 1800
+                }}}}),
+            )
+            .unwrap();
+        }
+        (temp, workspace, dir)
+    }
+
+    const MAINTENANCE_IMAGE: &str = "example/private-session:0.20.146";
+
+    fn maintenance_state() -> serde_json::Value {
+        serde_json::json!({"Id": "a".repeat(64), "Config": {"Image": MAINTENANCE_IMAGE}})
+    }
+
+    /// What an image that knows the verb answers: one scratch entry removed.
+    fn a_report_that_freed_scratch() -> String {
+        serde_json::json!({
+            "protocol": super::super::PROTOCOL,
+            "outcome": {
+                "worktrees_scanned": 0,
+                "worktrees_removed": 0,
+                "worktrees_failed": 0,
+                "preserved": [],
+                "bytes": 512,
+                "scratch_removed": 1,
+                "scratch_scanned": 1,
+                "scratch_bytes": 512,
+            },
+        })
+        .to_string()
+    }
+
+    /// One turn, with the `loom.seat_reclaim` spans and the log lines it
+    /// produced.
+    fn a_turn(
+        workspace: &Path,
+        config: &super::super::Config,
+        dir: &Path,
+        state: &serde_json::Value,
+    ) -> (
+        MaintenanceTurn,
+        Vec<crate::telemetry::trace::SpanRecord>,
+        Vec<(log::Level, String)>,
+    ) {
+        use crate::observability::ops::capture::capture;
+        let mut out = None;
+        let logs = crate::test_log_capture::capture_logs(|| {
+            out = Some(capture(|| maintenance_turn(workspace, config, dir, state)));
+        });
+        let (turn, spans) = out.unwrap();
+        // Only the turn's own span: a turn that ran also publishes the
+        // `reaper.pass` pair a walk publishes for the seat.
+        let spans = spans
+            .spans
+            .into_iter()
+            .filter(|span| span.name == crate::telemetry::trace::SpanName::SeatReclaim)
+            .collect();
+        (turn, spans, logs)
+    }
+
+    /// The environment override of the window, cleared: these tests set it
+    /// through the config tier alone.
+    fn no_window_env() -> crate::env_test_support::EnvGuard {
+        crate::env_test_support::EnvGuard::clear(&[
+            crate::scratch_reclaim::SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS_ENV,
+        ])
+    }
+
+    /// AC #17486: a seat is due a turn once per interval — never sooner, and
+    /// never on a record dated in the future (clock skew reads as fresh).
+    #[test]
+    fn a_seat_is_due_one_turn_per_interval_and_never_on_a_future_record() {
+        let now = 10_000_000;
+        assert!(turn_due(None, now, 1800), "a seat never maintained is due");
+        let record = |at_ms| SeatMaintenance {
+            schema_version: 1,
+            last_turn_at_ms: at_ms,
+            last_outcome: "reclaimed".into(),
+        };
+        assert!(!turn_due(Some(&record(now)), now, 1800));
+        assert!(!turn_due(Some(&record(now - 1_799_000)), now, 1800));
+        assert!(turn_due(Some(&record(now - 1_800_000)), now, 1800));
+        assert!(
+            !turn_due(Some(&record(now + 1)), now, 1800),
+            "a future-dated record is fresh, so skew never adds a turn"
+        );
+
+        // A record that does not decode is no proof of a recent turn.
+        let temp = tempfile::tempdir().unwrap();
+        assert!(read_maintenance(temp.path()).is_none());
+        std::fs::write(temp.path().join(MAINTENANCE), "{not json").unwrap();
+        assert!(read_maintenance(temp.path()).is_none());
+        assert!(turn_due(read_maintenance(temp.path()).as_ref(), now, 1800));
+    }
+
+    /// AC #17486: with the setting absent, an admission is exactly what it
+    /// was — no turn, no Docker call, no record, no span, no log line.
+    #[test]
+    #[serial_test::serial]
+    fn without_the_setting_an_admission_takes_no_turn() {
+        use crate::observability::ops::capture::capture;
+        let _env = no_window_env();
+        let (_temp, workspace, dir) = maintenance_fixture(None);
+        let config = seat_config();
+        let state = maintenance_state();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = std::rc::Rc::clone(&calls);
+        let _fake = super::super::docker::fake::install(Box::new(move |args| {
+            seen.set(seen.get() + 1);
+            anyhow::bail!("no Docker call is expected: {args:?}")
+        }));
+        let logs = crate::test_log_capture::capture_logs(|| {
+            let (turn, spans) =
+                capture(|| admission_maintenance(&workspace, &config, &dir, &state).unwrap());
+            assert_eq!(turn, None, "the admission keeps the state it has");
+            assert!(spans.spans.is_empty(), "{:?}", spans.spans);
+        });
+        assert_eq!(calls.get(), 0);
+        assert!(!dir.join(MAINTENANCE).exists());
+        assert!(
+            logs.iter()
+                .all(|(_, line)| !line.contains("seat_reclaim") && !line.contains("maintenance")),
+            "nothing about a turn is logged: {logs:?}"
+        );
+    }
+
+    /// AC #17486: a due seat gets one turn whose exec carries the window as
+    /// its whole budget; the verb's report is the turn's, the record and the
+    /// span say so, and a second admission inside the interval takes none.
+    #[test]
+    #[serial_test::serial]
+    fn a_due_seat_gets_one_turn_bounded_by_the_window_then_none_until_the_interval_passes() {
+        use crate::observability::ops::capture::capture;
+        use crate::telemetry::trace::{SpanName, SpanStatus};
+        let _env = no_window_env();
+        let (_temp, workspace, dir) = maintenance_fixture(Some(45));
+        let config = seat_config();
+        let state = maintenance_state();
+        let budgets = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = std::rc::Rc::clone(&budgets);
+        let _fake = super::super::docker::fake::install_timed(Box::new(move |args, timeout| {
+            assert!(args.contains(&"seat-reclaim") && args.contains(&"alice"), "{args:?}");
+            seen.borrow_mut().push(timeout);
+            Ok((true, a_report_that_freed_scratch()))
+        }));
+        // One turn, with every span and log line it produced.
+        let turn = |dir: &Path| {
+            let mut out = None;
+            let logs = crate::test_log_capture::capture_logs(|| {
+                out = Some(capture(|| maintenance_turn(&workspace, &config, dir, &state)));
+            });
+            let (turn, spans) = out.unwrap();
+            (turn, spans.spans, logs)
+        };
+        fn seat_spans(
+            spans: &[crate::telemetry::trace::SpanRecord],
+        ) -> Vec<&crate::telemetry::trace::SpanRecord> {
+            spans
+                .iter()
+                .filter(|span| span.name == crate::telemetry::trace::SpanName::SeatReclaim)
+                .collect()
+        }
+
+        let (first, spans, logs) = turn(&dir);
+        assert!(
+            matches!(&first, MaintenanceTurn::Ran(outcome) if outcome.scratch_removed == 1),
+            "{first:?}"
+        );
+        assert_eq!(first.token(), "reclaimed");
+        assert_eq!(*budgets.borrow(), vec![std::time::Duration::from_secs(45)]);
+        let record = read_maintenance(&dir).expect("the turn is recorded");
+        assert_eq!(record.schema_version, 1);
+        assert_eq!(record.last_outcome, "reclaimed");
+        let own = seat_spans(&spans);
+        assert_eq!(own.len(), 1, "one `loom.seat_reclaim` span per attempted turn");
+        let span = own[0];
+        assert_eq!(span.status, SpanStatus::Ok);
+        for (key, want) in [
+            ("loom.seat_reclaim.seat", "alice"),
+            ("loom.seat_reclaim.outcome", "reclaimed"),
+            ("loom.seat_reclaim.trigger", "admission"),
+            ("loom.seat_reclaim.image", MAINTENANCE_IMAGE),
+            ("loom.seat_reclaim.bytes", "512"),
+            ("loom.seat_reclaim.scratch_removed", "1"),
+            ("loom.seat_reclaim.worktrees_removed", "0"),
+            ("loom.seat_reclaim.trees_removed", "0"),
+            ("loom.seat_reclaim.clones_removed", "0"),
+        ] {
+            assert_eq!(span.clone().bounded().attributes[key], want, "{key}");
+        }
+        // What it freed is reported exactly as a walk reports the seat: the
+        // `reaper.pass` pair, the per-item line and the per-seat summary.
+        assert_eq!(spans.len() - own.len(), 2, "the two `reaper.pass` spans of a seat that ran");
+        for pass in spans
+            .iter()
+            .filter(|span| span.name != SpanName::SeatReclaim)
+        {
+            assert_eq!(pass.attributes["loom.reaper.class"], "seat");
+        }
+        assert!(
+            logs.iter().any(|(_, line)| line.contains(
+                "seat alice removed 0 worktree(s), 1 scratch entries, 0 tree(s), 0 clone(s) (512B)"
+            )),
+            "the per-seat summary a walk logs: {logs:?}"
+        );
+        assert!(
+            logs.iter().any(|(level, line)| *level == log::Level::Info
+                && line.contains("maintenance turn for seat alice ran")
+                && line.contains("within the 45s window")),
+            "{logs:?}"
+        );
+
+        // The job right after is not delayed a second time.
+        let (second, spans, logs) = turn(&dir);
+        assert_eq!(second, MaintenanceTurn::Recent);
+        assert_eq!(budgets.borrow().len(), 1, "no second exec");
+        assert!(seat_spans(&spans).is_empty());
+        assert!(logs.iter().all(|(level, _)| *level == log::Level::Debug));
+
+        // Once the record is older than the interval, the seat is due again.
+        let aged = SeatMaintenance {
+            last_turn_at_ms: record.last_turn_at_ms - 1_801_000,
+            ..record
+        };
+        super::super::save(&dir.join(MAINTENANCE), &aged).unwrap();
+        let (third, spans, _) = turn(&dir);
+        assert!(matches!(third, MaintenanceTurn::Ran(_)));
+        assert_eq!(budgets.borrow().len(), 2);
+        assert_eq!(seat_spans(&spans).len(), 1);
+        assert_eq!(
+            read_maintenance(&dir).unwrap().last_outcome,
+            "reclaimed",
+            "the record is replaced, never accumulated"
+        );
+    }
+
+    /// AC #17486: the window is a bounded maximum — a configured window above
+    /// the verb's exec budget waits no longer than one bounded exec.
+    #[test]
+    #[serial_test::serial]
+    fn a_window_above_the_exec_budget_is_clamped_to_it() {
+        let _env = no_window_env();
+        let (_temp, workspace, dir) = maintenance_fixture(Some(86_400));
+        let config = seat_config();
+        let state = maintenance_state();
+        let budget = std::rc::Rc::new(std::cell::RefCell::new(std::time::Duration::ZERO));
+        let seen = std::rc::Rc::clone(&budget);
+        let _fake = super::super::docker::fake::install_timed(Box::new(move |args, timeout| {
+            assert!(args.contains(&"seat-reclaim"), "{args:?}");
+            *seen.borrow_mut() = timeout;
+            Ok((true, a_report_that_freed_scratch()))
+        }));
+        assert!(matches!(
+            maintenance_turn(&workspace, &config, &dir, &state),
+            MaintenanceTurn::Ran(_)
+        ));
+        assert_eq!(
+            *budget.borrow(),
+            std::time::Duration::from_secs(crate::scratch_reclaim::MAX_MAINTENANCE_WINDOW_SECS)
+        );
+        assert_eq!(
+            crate::scratch_reclaim::MAX_MAINTENANCE_WINDOW_SECS,
+            super::super::docker::EXEC_TIMEOUT.as_secs(),
+            "the cap is the verb's own exec budget"
+        );
+    }
+
+    /// AC #17486: a verb that outlasts the window is abandoned — the exec
+    /// carried the window as its budget and was killed there — reported as
+    /// such, and recorded, so the next admission inside the interval is not
+    /// delayed again.
+    #[test]
+    #[serial_test::serial]
+    fn a_turn_that_outlasts_its_window_is_abandoned_and_recorded() {
+        use crate::observability::ops::capture::capture;
+        use crate::telemetry::trace::SpanStatus;
+        let _env = no_window_env();
+        let (_temp, workspace, dir) = maintenance_fixture(Some(30));
+        let config = seat_config();
+        let state = maintenance_state();
+        let budget = std::rc::Rc::new(std::cell::RefCell::new(std::time::Duration::ZERO));
+        let seen = std::rc::Rc::clone(&budget);
+        let _fake = super::super::docker::fake::install_timed(Box::new(move |args, timeout| {
+            assert!(args.contains(&"seat-reclaim"), "{args:?}");
+            *seen.borrow_mut() = timeout;
+            Err(crate::tokens_pool::docker_cli::DockerTimedOut {
+                subcommand: "exec".into(),
+                secs: timeout.as_secs(),
+            }
+            .into())
+        }));
+        let (turn, spans, logs) = a_turn(&workspace, &config, &dir, &state);
+        assert_eq!(turn, MaintenanceTurn::Abandoned);
+        assert_eq!(turn.token(), "abandoned");
+        assert_eq!(*budget.borrow(), std::time::Duration::from_secs(30));
+        let record = read_maintenance(&dir).expect("an abandoned turn is recorded");
+        assert_eq!(record.last_outcome, "abandoned");
+        assert_eq!(spans.len(), 1);
+        let span = &spans[0];
+        assert_eq!(span.status, SpanStatus::Ok, "abandoned is a bounded delay, not an error");
+        let bounded = span.clone().bounded();
+        assert_eq!(bounded.attributes["loom.seat_reclaim.outcome"], "abandoned");
+        assert_eq!(bounded.attributes["loom.seat_reclaim.trigger"], "admission");
+        assert_eq!(bounded.attributes["loom.seat_reclaim.image"], MAINTENANCE_IMAGE);
+        for key in [
+            "loom.seat_reclaim.bytes",
+            "loom.seat_reclaim.scratch_removed",
+            "loom.seat_reclaim.worktrees_removed",
+            "loom.seat_reclaim.trees_removed",
+            "loom.seat_reclaim.clones_removed",
+        ] {
+            assert_eq!(bounded.attributes[key], "0", "{key}: no report arrived");
+        }
+        assert!(
+            logs.iter().any(|(level, line)| *level == log::Level::Warn
+                && line.contains("maintenance turn for seat alice abandoned at the 30s window")),
+            "{logs:?}"
+        );
+
+        let (again, spans) = capture(|| maintenance_turn(&workspace, &config, &dir, &state));
+        assert_eq!(again, MaintenanceTurn::Recent);
+        assert!(spans.spans.is_empty());
+    }
+
+    /// AC #17486: a verb the session image refuses is one failed turn in the
+    /// walk's own skip class — its warning and cure included — recorded like
+    /// any other, so a seat on a stale image is not probed at every
+    /// admission.
+    #[test]
+    #[serial_test::serial]
+    fn a_turn_the_image_refuses_is_recorded_and_not_retried_until_the_interval_passes() {
+        use crate::observability::ops::capture::capture;
+        let _env = no_window_env();
+        let (_temp, workspace, dir) = maintenance_fixture(Some(45));
+        let config = seat_config();
+        let state = maintenance_state();
+        let (_stale, argv) = seat_engine(
+            Some(
+                "loom-daemon 0.19.1313 (commit 2d5fe17, built 2026-04-01T00:00:00Z, source \
+                 2d5fe17 clean)",
+            ),
+            |args| {
+                assert!(args.iter().any(|arg| arg == "seat-reclaim"), "{args:?}");
+                (false, String::new())
+            },
+        );
+        let (turn, spans, logs) = a_turn(&workspace, &config, &dir, &state);
+        assert!(
+            matches!(turn, MaintenanceTurn::Failed(SeatSkip::EndpointUnusable(_))),
+            "{turn:?}"
+        );
+        assert_eq!(turn.token(), "skip(image)");
+        assert_eq!(read_maintenance(&dir).unwrap().last_outcome, "skip(image)");
+        assert_eq!(spans.len(), 1);
+        let bounded = spans[0].clone().bounded();
+        assert_eq!(bounded.attributes["loom.seat_reclaim.outcome"], "skip(image)");
+        assert_eq!(bounded.attributes["loom.seat_reclaim.trigger"], "admission");
+        assert!(
+            logs.iter().any(|(level, line)| *level == log::Level::Warn
+                && line.contains("could not reach 1 seat(s)")
+                && line.contains("[image] alice")
+                && line.contains("update the session image")),
+            "the walk's own warning and cure: {logs:?}"
+        );
+        assert_eq!(argv.borrow().len(), 2, "the verb, then the probe");
+
+        let (again, spans) = capture(|| maintenance_turn(&workspace, &config, &dir, &state));
+        assert_eq!(again, MaintenanceTurn::Recent);
+        assert!(spans.spans.is_empty());
+        assert_eq!(argv.borrow().len(), 2, "no exec for the second admission");
+    }
+
+    /// #17486: the tokens of a turn are the walk's vocabulary plus the two
+    /// the window adds, and no turn ever carries a skip's free text.
+    #[test]
+    fn a_turns_tokens_stay_walk_compatible() {
+        assert_eq!(MaintenanceTurn::Off.token(), "off");
+        assert_eq!(MaintenanceTurn::Recent.token(), "skip(recent)");
+        assert_eq!(MaintenanceTurn::Abandoned.token(), "abandoned");
+        assert_eq!(
+            MaintenanceTurn::Ran(Box::default()).token(),
+            seat_outcome(&Ok(SeatReclaimOutcome::default()))
+        );
+        for skip in [
+            SeatSkip::EndpointUnusable(
+                "private workspace endpoint failed; Docker exec failed".into(),
+            ),
+            SeatSkip::Other("Docker unavailable".into()),
+        ] {
+            assert_eq!(MaintenanceTurn::Failed(skip.clone()).token(), seat_outcome(&Err(skip)));
+        }
     }
 }

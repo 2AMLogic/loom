@@ -1724,6 +1724,11 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     if state["State"]["Running"] != true || !docker::idle(Some(&state), &config.container)? {
         bail!("private session is not running and idle; refuse job admission");
     }
+    // #17486: the seat's maintenance turn, if it is due one, happens here —
+    // after the lease and the idle proof, before the job begins — so the
+    // verb runs between two jobs and this one is admitted right after.
+    let state = super::seat_reclaim::admission_maintenance(workspace, &config, &dir, &state)?
+        .unwrap_or(state);
     let id = state["Id"].as_str().context("container id unavailable")?;
     let mut job = lease::Job {
         owner: args.owner,
@@ -1891,7 +1896,7 @@ fn seat_reclaim_one(
     let auth = forge_auth::ExecAuth::resolve(workspace, &config.repository);
     // The image the container runs rides into the skip (#15968), so the
     // warning names exactly what an operator has to update.
-    super::seat_reclaim::endpoint_skip(
+    let result = super::seat_reclaim::endpoint_skip(
         docker::seat_reclaim(
             config,
             max_age_secs,
@@ -1899,7 +1904,14 @@ fn seat_reclaim_one(
             clone_remove_after_secs,
             grace_secs,
             &auth,
+            docker::EXEC_TIMEOUT,
         ),
         state["Config"]["Image"].as_str(),
-    )
+    );
+    if result.is_ok() {
+        // A walk that reached the seat maintained it (#17486): the record is
+        // what keeps a job admission from taking a second turn right after.
+        super::seat_reclaim::record_walk_turn(workspace, &dir);
+    }
+    result
 }

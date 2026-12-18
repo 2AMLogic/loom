@@ -82,6 +82,12 @@ pub const SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS_ENV: &str =
 /// Env override for the cooldown between passes (seconds).
 pub const SCRATCH_RECLAIM_MIN_INTERVAL_ENV: &str = "LOOM_SCRATCH_RECLAIM_MIN_INTERVAL_SECS";
 
+/// Env override for the admission-time maintenance window of a busy
+/// private-workspace seat (seconds, #17486): the longest a job admission
+/// waits for one reclaim turn before the next job. `0` disables it.
+pub const SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS_ENV: &str =
+    "LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS";
+
 /// Env override for the scratch-**root** pass's dry-run mode (#14952). `1`
 /// plans removals and reports them without deleting; `0` runs live.
 pub const SCRATCH_RECLAIM_DRY_RUN_ENV: &str = "LOOM_SCRATCH_RECLAIM_DRY_RUN";
@@ -110,6 +116,11 @@ pub const DEFAULT_CLONE_REMOVE_AFTER_HOURS: u64 = 30 * 24;
 /// stays below the floor, not to protect a scarce resource.
 pub const DEFAULT_SCRATCH_MIN_INTERVAL_SECS: u64 = 1_800;
 
+/// The longest maintenance window a job admission can be configured to wait
+/// (#17486): the seat verb's own exec budget. A configured window above it is
+/// clamped, so the setting can never hold a job longer than one bounded exec.
+pub const MAX_MAINTENANCE_WINDOW_SECS: u64 = 600;
+
 // ============================================================================
 // Config (.loom/config.json → autonomous.worktreeReaper.scratchReclaim)
 // ============================================================================
@@ -137,6 +148,10 @@ pub struct ScratchReclaimConfig {
     /// `…scratchReclaim.minIntervalSecs` — cooldown between passes (a
     /// zero/invalid value drops to `None`).
     pub min_interval_secs: Option<u64>,
+    /// `…scratchReclaim.maintenanceWindowSecs` — the longest a job admission
+    /// waits for one maintenance turn on a seat the periodic pass keeps
+    /// finding busy (#17486). Absent by default: off. `Some(0)` keeps it off.
+    pub maintenance_window_secs: Option<u64>,
     /// `…scratchReclaim.dryRun` defaults to **true**. The scratch-root
     /// reaper ([`crate::scratch_root_reaper`]) reports eligible roots in
     /// preview mode. An explicit false enables removal. The TMPDIR pass
@@ -169,6 +184,9 @@ pub fn read_scratch_reclaim_config(repo_root: &Path) -> ScratchReclaimConfig {
             .get("minIntervalSecs")
             .and_then(serde_json::Value::as_u64)
             .filter(|&s| s > 0),
+        maintenance_window_secs: block
+            .get("maintenanceWindowSecs")
+            .and_then(serde_json::Value::as_u64),
         dry_run: block.get("dryRun").and_then(serde_json::Value::as_bool),
     }
 }
@@ -225,6 +243,21 @@ pub fn resolve_min_interval_secs(config: &ScratchReclaimConfig) -> u64 {
     crate::env_flag::env_positive(SCRATCH_RECLAIM_MIN_INTERVAL_ENV)
         .or(config.min_interval_secs)
         .unwrap_or(DEFAULT_SCRATCH_MIN_INTERVAL_SECS)
+}
+
+/// Resolve the admission-time maintenance window of a busy private-workspace
+/// seat (seconds, #17486) — precedence **env > config > off**. `None` is the
+/// default and means no job is ever delayed for a turn; a resolved `0` is the
+/// same off switch through either form. A configured window is clamped to
+/// `1..=`[`MAX_MAINTENANCE_WINDOW_SECS`], so it is always a bounded wait.
+#[must_use]
+pub fn resolve_maintenance_window_secs(config: &ScratchReclaimConfig) -> Option<u64> {
+    std::env::var(SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .or(config.maintenance_window_secs)
+        .filter(|&secs| secs > 0)
+        .map(|secs| secs.min(MAX_MAINTENANCE_WINDOW_SECS))
 }
 
 /// Resolve dry-run mode for [`crate::scratch_root_reaper::run_for`].
@@ -650,6 +683,7 @@ mod tests {
             clone_max_age_hours: Some(72),
             clone_remove_after_hours: Some(48),
             min_interval_secs: Some(60),
+            maintenance_window_secs: None,
             dry_run: None,
         };
         assert!(!resolve_enabled(&config));
@@ -715,6 +749,69 @@ mod tests {
         assert_eq!(resolve_clone_remove_after_hours(&defaults), 0);
         std::env::remove_var(SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS_ENV);
         std::env::remove_var(SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS_ENV);
+    }
+
+    /// #17486: the maintenance window is opt-in — absent is off, `0` is off
+    /// through config and env alike — and, once on, a bounded wait: a window
+    /// above the seat verb's exec budget is clamped to it, never refused.
+    #[test]
+    #[serial]
+    fn test_resolve_maintenance_window_is_off_by_default_and_bounded() {
+        let _env = crate::env_test_support::EnvGuard::clear(&[
+            SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS_ENV,
+        ]);
+        let defaults = ScratchReclaimConfig::default();
+        assert_eq!(resolve_maintenance_window_secs(&defaults), None);
+        let off = ScratchReclaimConfig {
+            maintenance_window_secs: Some(0),
+            ..ScratchReclaimConfig::default()
+        };
+        assert_eq!(resolve_maintenance_window_secs(&off), None);
+        let on = ScratchReclaimConfig {
+            maintenance_window_secs: Some(45),
+            ..ScratchReclaimConfig::default()
+        };
+        assert_eq!(resolve_maintenance_window_secs(&on), Some(45));
+        let huge = ScratchReclaimConfig {
+            maintenance_window_secs: Some(86_400),
+            ..ScratchReclaimConfig::default()
+        };
+        assert_eq!(resolve_maintenance_window_secs(&huge), Some(MAX_MAINTENANCE_WINDOW_SECS));
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".loom")).unwrap();
+        for (body, want) in [
+            (r#"{"maintenanceWindowSecs":30}"#, Some(30)),
+            (r#"{"maintenanceWindowSecs":0}"#, None),
+            (r#"{}"#, None),
+        ] {
+            std::fs::write(
+                tmp.path().join(".loom/config.json"),
+                format!(r#"{{"autonomous":{{"worktreeReaper":{{"scratchReclaim":{body}}}}}}}"#),
+            )
+            .unwrap();
+            assert_eq!(
+                resolve_maintenance_window_secs(&read_scratch_reclaim_config(tmp.path())),
+                want,
+                "{body}"
+            );
+        }
+
+        std::env::set_var(SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS_ENV, " 12 ");
+        assert_eq!(resolve_maintenance_window_secs(&on), Some(12));
+        std::env::set_var(SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS_ENV, "0");
+        assert_eq!(
+            resolve_maintenance_window_secs(&on),
+            None,
+            "an env 0 is the off switch over a configured window"
+        );
+        std::env::set_var(SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS_ENV, "junk");
+        assert_eq!(
+            resolve_maintenance_window_secs(&on),
+            Some(45),
+            "an unparseable env value falls through to config"
+        );
+        std::env::remove_var(SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS_ENV);
     }
 
     #[test]

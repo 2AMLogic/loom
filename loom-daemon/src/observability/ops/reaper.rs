@@ -284,8 +284,14 @@ pub struct SeatAttempt<'a> {
     /// The completion line's per-seat class: `reclaimed` (the in-container
     /// verb ran to a usable report, whether or not it freed anything), a
     /// fixed `skip(<class>)` (`skip(image)`, `skip(busy)`, `skip(stopped)`,
-    /// `skip(not-idle)`), or `error`. Never the skip's free-text reason.
+    /// `skip(not-idle)`), `abandoned` (a maintenance turn whose window
+    /// elapsed before the verb answered, #17486), or `error`. Never the
+    /// skip's free-text reason.
     pub outcome: &'a str,
+    /// Who asked for the attempt (#17486): [`SEAT_TRIGGER_WALK`], the
+    /// periodic pass, or [`SEAT_TRIGGER_ADMISSION`], the maintenance turn a
+    /// job admission takes on a seat the pass keeps finding busy.
+    pub trigger: &'a str,
     /// The session image reference the container runs (`Config.Image`) — the
     /// in-container verb's version proxy, since a stock release image is
     /// tagged with the `loom-daemon` version it ships. Absent when the walk
@@ -311,6 +317,21 @@ pub struct SeatAttempt<'a> {
     pub walk_unreachable: Option<(usize, usize)>,
 }
 
+/// `loom.seat_reclaim.trigger` of a periodic seat-reclaim walk's spans
+/// (#17486): the pass that runs on its own cadence, every seat at once.
+pub const SEAT_TRIGGER_WALK: &str = "walk";
+/// `loom.seat_reclaim.trigger` of an admission-time maintenance turn's span
+/// (#17486): the one turn a job admission takes on a busy seat, between two
+/// jobs, when `scratchReclaim.maintenanceWindowSecs` is on.
+pub const SEAT_TRIGGER_ADMISSION: &str = "admission";
+/// `loom.seat_reclaim.outcome` of any attempt whose verb ran to a usable
+/// report, whether or not it freed anything (#17217).
+pub const SEAT_OUTCOME_RECLAIMED: &str = "reclaimed";
+/// `loom.seat_reclaim.outcome` of a maintenance turn abandoned at its window
+/// (#17486): the verb's exec was killed at `maintenanceWindowSecs` and the
+/// job was admitted without its report.
+pub const SEAT_OUTCOME_ABANDONED: &str = "abandoned";
+
 /// The span for one seat attempt `s` on `host`, at `at`: an instant, its own
 /// root, keyed like every derived ID on the facts that name it.
 #[must_use]
@@ -326,6 +347,7 @@ pub fn seat_reclaim_span(s: &SeatAttempt<'_>, host: &str, at: DateTime<Utc>) -> 
     attributes.insert("loom.seat_reclaim.seat".into(), s.account.to_string());
     attributes.insert("loom.seat_reclaim.host".into(), host.to_string());
     attributes.insert("loom.seat_reclaim.outcome".into(), s.outcome.to_string());
+    attributes.insert("loom.seat_reclaim.trigger".into(), s.trigger.to_string());
     if let Some(image) = s.image {
         attributes.insert("loom.seat_reclaim.image".into(), image.to_string());
     }
@@ -665,6 +687,7 @@ mod tests {
         SeatAttempt {
             account,
             outcome,
+            trigger: SEAT_TRIGGER_WALK,
             image: Some("ghcr.io/2amlogic/loom-worker-session:0.20.101"),
             bytes: 4096,
             scratch_removed: 2,
@@ -699,6 +722,7 @@ mod tests {
                 ("loom.seat_reclaim.seat", s.account),
                 ("loom.seat_reclaim.host", "loom-crew-3"),
                 ("loom.seat_reclaim.outcome", s.outcome),
+                ("loom.seat_reclaim.trigger", s.trigger),
                 ("loom.seat_reclaim.image", "ghcr.io/2amlogic/loom-worker-session:0.20.101"),
                 ("loom.seat_reclaim.bytes", "4096"),
                 ("loom.seat_reclaim.scratch_removed", "2"),
@@ -775,6 +799,36 @@ mod tests {
         assert_eq!(bounded.attributes["loom.seat_reclaim.duration_ms"], "12");
         // Unknown is absent, never a placeholder.
         assert!(!bounded.attributes.contains_key("loom.seat_reclaim.image"));
+    }
+
+    /// #17486 AC: a job admission's maintenance turn is told apart from the
+    /// periodic walk by its `trigger`, and a turn abandoned at its window
+    /// carries the one new outcome token — zeros for what it freed, since
+    /// its report never arrived — on an `ok` span: an abandoned turn delayed
+    /// a job by at most the window and is not an error.
+    #[test]
+    fn a_maintenance_turn_names_its_trigger_and_an_abandoned_window() {
+        for (outcome, trigger) in [
+            ("reclaimed", SEAT_TRIGGER_ADMISSION),
+            (SEAT_OUTCOME_ABANDONED, SEAT_TRIGGER_ADMISSION),
+            ("skip(image)", SEAT_TRIGGER_ADMISSION),
+        ] {
+            let s = SeatAttempt {
+                trigger,
+                ..attempt("agent-1", outcome)
+            };
+            let span = seat_reclaim_span(&s, "loom-crew-3", at());
+            assert_eq!(span.status, SpanStatus::Ok);
+            let bounded = span.clone().bounded();
+            assert_eq!(bounded.attributes["loom.seat_reclaim.trigger"], trigger);
+            assert_eq!(bounded.attributes["loom.seat_reclaim.outcome"], outcome);
+            assert!(
+                crate::telemetry::ops::OPS_SPAN_ATTRIBUTE_KEYS
+                    .contains(&"loom.seat_reclaim.trigger"),
+                "the trigger is exportable"
+            );
+        }
+        assert_ne!(SEAT_TRIGGER_ADMISSION, SEAT_TRIGGER_WALK);
     }
 
     /// #17217 AC: a walk that reached no seat, with at least one skip an

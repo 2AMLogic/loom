@@ -1332,6 +1332,12 @@ enum SeatVerb {
 /// else is retried — a verb that answered, an engine that could not be
 /// asked, a probe that read no version, a daemon that already accepts every
 /// flag or one older than the verb itself — and the failure names the daemon.
+///
+/// `budget` bounds the **whole** drive (#17486): every exec gets what remains
+/// of it, so a caller that must not wait longer than a window — a job
+/// admission's maintenance turn — passes that window and reads the typed
+/// [`docker_cli::DockerTimedOut`] as the window elapsing. The periodic pass
+/// passes [`EXEC_TIMEOUT`], the budget each exec used to have on its own.
 pub(super) fn seat_reclaim(
     config: &Config,
     max_age_secs: i64,
@@ -1339,11 +1345,21 @@ pub(super) fn seat_reclaim(
     clone_remove_after_secs: i64,
     grace_secs: i64,
     auth: &forge_auth::ExecAuth,
+    budget: Duration,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome> {
+    let budget = budget.min(EXEC_TIMEOUT);
+    let deadline = std::time::Instant::now() + budget;
+    // What is left of the budget for a later exec; `None` once it is spent.
+    let left = || {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero())
+    };
     let clone_max_age = clone_max_age_secs.to_string();
     let clone_remove_after = clone_remove_after_secs.to_string();
     let windows = [clone_max_age.as_str(), clone_remove_after.as_str()];
-    match exec_seat_reclaim(config, auth, &windows, max_age_secs, grace_secs) {
+    let first = exec_seat_reclaim(config, auth, &windows, max_age_secs, grace_secs, budget);
+    match first {
         SeatVerb::Answered(output) => seat_reclaim_report(&output),
         SeatVerb::Unavailable(error) => Err(error),
         SeatVerb::Rejected => {
@@ -1352,13 +1368,17 @@ pub(super) fn seat_reclaim(
             match known {
                 None => Err(seat_reclaim_rejected(probed.as_ref())),
                 Some(known) => {
-                    let retry = exec_seat_reclaim(
-                        config,
-                        auth,
-                        &windows[..known],
-                        max_age_secs,
-                        grace_secs,
-                    );
+                    let retry = match left() {
+                        Some(left) => exec_seat_reclaim(
+                            config,
+                            auth,
+                            &windows[..known],
+                            max_age_secs,
+                            grace_secs,
+                            left,
+                        ),
+                        None => SeatVerb::Unavailable(spent(budget)),
+                    };
                     let outcome = match retry {
                         SeatVerb::Answered(output) => seat_reclaim_report(&output),
                         SeatVerb::Unavailable(error) => Err(error),
@@ -1386,13 +1406,15 @@ pub(super) fn seat_reclaim(
 }
 
 /// Exec the verb once with `clone_windows`: the value of each of
-/// [`CLONE_FLAG_SINCE`], in that order, as many of them as given.
+/// [`CLONE_FLAG_SINCE`], in that order, as many of them as given, under
+/// `timeout`.
 fn exec_seat_reclaim(
     config: &Config,
     auth: &forge_auth::ExecAuth,
     clone_windows: &[&str],
     max_age_secs: i64,
     grace_secs: i64,
+    timeout: Duration,
 ) -> SeatVerb {
     let scope = format!("LOOM_PRIVATE_REPOSITORY={}", config.repository);
     let max_age = max_age_secs.to_string();
@@ -1415,7 +1437,7 @@ fn exec_seat_reclaim(
         args.extend([*flag, *value]);
     }
     args.extend(["--grace-secs", &grace]);
-    match command_status_env(&args, &auth.child_env(), EXEC_TIMEOUT) {
+    match command_status_env(&args, &auth.child_env(), timeout) {
         Ok((true, output)) => SeatVerb::Answered(output),
         Ok((false, _)) => SeatVerb::Rejected,
         Err(error) => SeatVerb::Unavailable(error.context(
@@ -1423,6 +1445,17 @@ fn exec_seat_reclaim(
              private-workspace protocol",
         )),
     }
+}
+
+/// The failure of a [`seat_reclaim`] drive whose budget ran out before its
+/// next exec could start: the same typed timeout an exec that hit its
+/// deadline reports, so a caller reads one shape for "the window elapsed".
+fn spent(budget: Duration) -> anyhow::Error {
+    docker_cli::DockerTimedOut {
+        subcommand: "exec".into(),
+        secs: budget.as_secs(),
+    }
+    .into()
 }
 
 /// Read the verb's protocol envelope.

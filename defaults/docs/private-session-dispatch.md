@@ -298,7 +298,10 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   together, under the same `scratchReclaim.enabled` gate. The walk's
   completion line names each skipped seat's class
   (`agent-1=1.4s:skip(image)`, never a bare `:skip`): `busy`, `stopped` and
-  `not-idle` are the pass working as designed and stay at `debug`; any other
+  `not-idle` are the pass working as designed and stay at `debug` (a seat
+  that stays `busy` walk after walk is what the
+  [maintenance turn](#a-maintenance-turn-for-a-seat-that-is-never-idle-17486)
+  below is for); any other
   skip — a session image that predates the verb, a protocol mismatch or a
   failed exec (`image`), another error on the way to the verb (`error`) — is
   one `warn` per walk, so at most one per host per cooldown, naming the
@@ -324,6 +327,69 @@ dirty worktree whose tip is published at a merged PR past grace is the
 dividing case: preparation may force-remove it at the next admission of that
 clone, the seat pass preserves and reports it. `.identity` records and the
 no-alternates / private-clone invariants are untouched by both paths.
+
+### A maintenance turn for a seat that is never idle (#17486)
+
+The periodic pass needs the account's exclusive lease and a running, idle
+container, so a seat that is re-admitted job after job never qualifies: every
+walk skips it `busy` (`agent-1=0.0s:skip(busy)`, benign by design) and its
+volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
+**opt-in and bounded**:
+
+```json
+{
+  "autonomous": {
+    "worktreeReaper": {
+      "scratchReclaim": {
+        "maintenanceWindowSecs": 60
+      }
+    }
+  }
+}
+```
+
+- **Off by default.** The setting is absent in every shipped config; with it
+  absent (or `0`) an admission behaves exactly as before — no turn, no exec,
+  no record — and `skip(busy)` stays what it was. Env override
+  `LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS`.
+- **Where the turn runs.** A job admission — the daemon's seat selection and
+  `accounts session job` alike — that has just taken the seat's lease and
+  proven the container running and idle takes **one turn of the same leased,
+  idle-only verb the walk runs**, then begins the job. It is the moment
+  between two jobs: the job in flight holds the lease until it ends, so an
+  admission never preempts it and the verb never enters a volume a job is
+  using. The reclaim gates are the walk's own — clean, published, unlocked,
+  in-volume, past grace — and nothing here calls `prepare`.
+- **Bounded.** The window is the turn's whole budget: a verb still running
+  when it elapses is killed, the turn is reported `abandoned`, and the job is
+  admitted all the same, so new work is delayed by no more than the window.
+  A configured window is clamped to the verb's exec budget (`600`), so it is
+  always a bounded wait. Because the kill reaches the exec's client and not
+  necessarily the verb already inside the container, an abandoned turn
+  inspects the seat and proves it idle again before the job begins; a verb
+  still sweeping holds the seat as `busy`, exactly as a surviving worker
+  does, until it exits.
+- **Paced.** A seat takes at most one turn per `scratchReclaim.minIntervalSecs`
+  (default `1800`, the walk's cooldown), whichever path maintained it: a walk
+  that reached the seat counts as its turn, an attempted turn — ran,
+  abandoned or failed — is recorded in `seat-maintenance.json` beside
+  `job.json` and not retried until the interval passes. Back-to-back jobs are
+  therefore not each delayed, and a seat whose image predates the verb is not
+  probed at every admission.
+- **Stopped seats stay operator-triggered.** Nothing here starts a container,
+  execs into one that is down, or touches its volume: the walk still skips a
+  stopped seat `skip(stopped)` and a present-but-exited one `skip(not-idle)`,
+  an admission of either is refused before any turn, and `accounts session
+  stop`, `start` and `recover` remain the only paths that act on a stopped
+  seat's volume.
+
+Each attempted turn is one `loom.seat_reclaim` span with
+`loom.seat_reclaim.trigger = admission` and the walk's outcome vocabulary —
+`reclaimed` when the verb ran (with the `reaper.pass` pair and per-item
+removal lines a walk publishes for that seat), `skip(image)` or `error` when
+it could not be driven, and `abandoned` at the window — plus one host log
+line (`private_workspace seat_reclaim: maintenance turn for seat …`). With
+the setting off, nothing is exported and nothing is logged.
 
 ### A step's scratch directory (#17174)
 

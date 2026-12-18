@@ -552,6 +552,10 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.seat_reclaim.seat",
     "loom.seat_reclaim.host",
     "loom.seat_reclaim.outcome",
+    // #17486: who asked — `walk`, the periodic pass, or `admission`, the
+    // maintenance turn a job admission takes on a seat the pass keeps
+    // finding busy.
+    "loom.seat_reclaim.trigger",
     "loom.seat_reclaim.image",
     "loom.seat_reclaim.bytes",
     "loom.seat_reclaim.scratch_removed",
