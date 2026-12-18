@@ -3188,10 +3188,11 @@ This is a **detect → fix** pair:
   no longer conflict on `git merge`/`git pull`; the file is fully re-derived by the
   next resync regardless of which side "wins" (#4528). One guard exception
   (#4041): the vendored generic guard `hooks/guard-destructive-generic.sh` is
-  **not** resynced (and any stale copy is removed) in a repo where the canonical
-  Repo Skills guard (`.claude/skills/repo/hooks/guard-destructive.sh`, carrying the
-  rjwalters/repo#29 fix) is installed — the `guard-destructive.sh` dispatcher
-  defers to the canonical guard there.
+  kept through an upgrade whenever the installed and incoming dispatchers
+  differ (#17473). Once they match and the canonical Repo Skills guard
+  (`.claude/skills/repo/hooks/guard-destructive.sh`) passes the running
+  release’s compatibility probes, resync can remove an untracked vendored
+  copy. Git-tracked copies remain in place.
 
 **Out of scope** (resync never touches these — they update by other mechanisms):
 `.loom/config.json` (operator-owned; needs merge-semantics design), `CLAUDE.md`
