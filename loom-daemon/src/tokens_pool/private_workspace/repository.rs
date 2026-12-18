@@ -236,10 +236,12 @@ impl WorkerCommand {
             }
             Self::SeatReclaim(args) => {
                 let lookup = seat_reclaim::github_pr_at_head;
+                let by_number = seat_reclaim::github_pr_by_number;
                 match seat_reclaim::seat_reclaim(
                     Path::new(ROOT),
                     &args,
                     &lookup,
+                    &by_number,
                     chrono::Utc::now(),
                 ) {
                     Ok(outcome) => {

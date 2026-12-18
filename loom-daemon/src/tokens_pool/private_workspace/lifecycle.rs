@@ -1846,7 +1846,8 @@ pub fn seat_reclaim(
 /// One seat's pass; every early return is a typed skip, never an error worth
 /// failing the host pass over. `Busy`, `Stopped` and `NotIdle` are the pass
 /// working as designed; every other step's failure is a seat the pass should
-/// have reached and could not, and the walk reports it at `warn` (#15968).
+/// have reached and could not, and the walk reports it at `warn` (#15968)
+/// with the failing step's token on its span (#17485).
 /// `image` receives the session image reference the container runs, set as
 /// soon as the container is inspected (#17217), so a skip before that point
 /// leaves it `None`.
@@ -1859,31 +1860,33 @@ fn seat_reclaim_one(
     grace_secs: i64,
     image: &mut Option<String>,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome, super::seat_reclaim::SeatSkip> {
-    use super::seat_reclaim::SeatSkip;
-    let dir = state_dir(&config.profile).map_err(|e| SeatSkip::Other(e.to_string()))?;
+    use super::seat_reclaim::{SeatFailure, SeatSkip};
+    let dir = state_dir(&config.profile)
+        .map_err(|e| SeatSkip::failed(SeatFailure::StateDir, e.to_string()))?;
     let lease = lease::Lease::acquire(&dir).map_err(|error| {
         if error.downcast_ref::<AccountBusy>().is_some() {
             SeatSkip::Busy
         } else {
-            SeatSkip::Other(error.to_string())
+            SeatSkip::failed(SeatFailure::Lease, error.to_string())
         }
     })?;
     let state = docker::inspect(&config.container)
-        .map_err(|e| SeatSkip::Other(e.to_string()))?
+        .map_err(|e| SeatSkip::failed(SeatFailure::Inspect, e.to_string()))?
         .ok_or(SeatSkip::Stopped)?;
     *image = state["Config"]["Image"].as_str().map(str::to_owned);
-    docker::validate(config, &state).map_err(|e| SeatSkip::Other(e.to_string()))?;
+    docker::validate(config, &state)
+        .map_err(|e| SeatSkip::failed(SeatFailure::Containment, e.to_string()))?;
     lease
         .recover(config, Some(&state))
-        .map_err(|e| SeatSkip::Other(e.to_string()))?;
+        .map_err(|e| SeatSkip::failed(SeatFailure::Lease, e.to_string()))?;
     if state["State"]["Running"] != true
         || !docker::idle(Some(&state), &config.container)
-            .map_err(|e| SeatSkip::Other(e.to_string()))?
+            .map_err(|e| SeatSkip::failed(SeatFailure::Idle, e.to_string()))?
     {
         return Err(SeatSkip::NotIdle);
     }
     if state["Id"].as_str().is_none() {
-        return Err(SeatSkip::Other("container id unavailable".into()));
+        return Err(SeatSkip::failed(SeatFailure::ContainerIdentity, "container id unavailable"));
     }
     // The credential scope of the account's primary repository, the same
     // context `recover` execs under: the verb's PR probes need a forge
