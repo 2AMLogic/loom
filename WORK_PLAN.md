@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-18T22:01:40Z (snapshot; compare against live labels)_
+_Generated: 2026-12-18T23:19:14Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -17,7 +17,6 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17422**: build(deps): bump the github-actions group across 1 directory with 3 updates *(held: champion critical-file hold)*
 - **#17463**: Recover a borrowing seat clone whose mirror bind is absent *(held: champion merge-risk hold)*
 - **#17475**: resync waiver: read Repo Skills from 2AMLogic/repo and tell an unresolved tag lookup from a missing tag *(held: champion merge-risk hold)*
-- **#17477**: fix(guard): single-source the canonical-guard probe list so the dispatcher, installers and resync cannot drift *(held: champion critical-file hold)*
 - **#17484**: fix: check-links extracts link targets in one pass (bash 3.2 fd exhaustion); installer names a failed checker *(held: champion merge-risk hold)*
 
 ## Very Important
@@ -61,7 +60,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-_None._
+- **#17492**: Ratification lane dispatches no key for a head the gate reports as waiting on both keys
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -103,11 +102,11 @@ Issues currently being built (`loom:building`).
 - **#17467**: Champion resync waiver: Repo Skills variant has no path mapping for skills/repo/references/ or the generated .agents tree, so byte-identical files report 'no upstream counterpart'
 - **#17469**: Vendored guard-destructive-generic.sh lacks the tmpfs-scratch-dir category the canonical guard has, so Repo Skills' deferral heal silently drops it
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs
-- **#17473**: Dispatcher probe list is triplicated (dispatcher, resync-installed.sh, install manifest) and already drifted 4 vs 4 vs 3: a stricter dispatcher can leave a repo with zero generic guards
 - **#17482**: verify-install.sh check-links crashes stock macOS bash 3.2 (SIGTRAP, malloc corruption); installer reports it as dangling links
 - **#17485**: Seat reclaim does not keep up: merged-PR worktrees and idle target/ dirs accumulate in private-clone seat volumes
 - **#17486**: Choose reclaim maintenance policy for persistently busy and stopped Codex seats
 - **#17488**: Codex Judge takes leases on held PRs and never posts a verdict (#17413, #17463)
+- **#17493**: Operator request to run the ratification keys at a PR's current head
 
 ## PRs Awaiting Review
 
@@ -117,7 +116,6 @@ PRs waiting on Judge (`loom:review-requested`).
 - **#16695**: fix: back off transient Z.ai refusals per pool key *(held)*
 - **#17075**: fix(guard): judge each mv source as a write target in confinement *(held)*
 - **#17148**: fix(guard): judge write operands behind an escaped separator *(held)*
-- **#17474**: guard: forward-port tmpfs-scratch-dir into the vendored guard and add a canonical-superset check
 
 ## Approved (Awaiting Merge)
 
@@ -128,7 +126,6 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#17422**: build(deps): bump the github-actions group across 1 directory with 3 updates *(held: champion critical-file hold)*
 - **#17463**: Recover a borrowing seat clone whose mirror bind is absent — closes #17459 *(held: champion merge-risk hold)*
 - **#17475**: resync waiver: read Repo Skills from 2AMLogic/repo and tell an unresolved tag lookup from a missing tag — closes #17470 *(held: champion merge-risk hold)*
-- **#17477**: fix(guard): single-source the canonical-guard probe list so the dispatcher, installers and resync cannot drift — closes #17473 *(held: champion critical-file hold)*
 - **#17484**: fix: check-links extracts link targets in one pass (bash 3.2 fd exhaustion); installer names a failed checker — closes #17482 *(held: champion merge-risk hold)*
 
 ## Proposed
@@ -265,11 +262,12 @@ Issues carrying `loom:curated`.
 - **#17467**: Champion resync waiver: Repo Skills variant has no path mapping for skills/repo/references/ or the generated .agents tree, so byte-identical files report 'no upstream counterpart' *(curated)*
 - **#17469**: Vendored guard-destructive-generic.sh lacks the tmpfs-scratch-dir category the canonical guard has, so Repo Skills' deferral heal silently drops it *(curated)*
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs *(curated)*
-- **#17473**: Dispatcher probe list is triplicated (dispatcher, resync-installed.sh, install manifest) and already drifted 4 vs 4 vs 3: a stricter dispatcher can leave a repo with zero generic guards *(curated)*
 - **#17482**: verify-install.sh check-links crashes stock macOS bash 3.2 (SIGTRAP, malloc corruption); installer reports it as dangling links *(curated)*
 - **#17485**: Seat reclaim does not keep up: merged-PR worktrees and idle target/ dirs accumulate in private-clone seat volumes *(curated)*
 - **#17486**: Choose reclaim maintenance policy for persistently busy and stopped Codex seats *(curated)*
 - **#17488**: Codex Judge takes leases on held PRs and never posts a verdict (#17413, #17463) *(curated)*
+- **#17492**: Ratification lane dispatches no key for a head the gate reports as waiting on both keys *(curated)*
+- **#17493**: Operator request to run the ratification keys at a PR's current head *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -290,15 +288,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 7 |
+| Operator merge-risk holds | 6 |
 | Very important | 4 |
 | Important | 23 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
 | In Progress (`loom:building`) | 18 |
-| Held, no other bucket | 35 |
-| PRs awaiting review | 5 |
-| Approved PRs awaiting merge | 7 |
-| Curated | 135 |
+| Held, no other bucket | 34 |
+| PRs awaiting review | 4 |
+| Approved PRs awaiting merge | 6 |
+| Curated | 136 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 8 |
 <!-- guide:plan-body:end -->

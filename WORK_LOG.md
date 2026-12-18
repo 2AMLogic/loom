@@ -19,6 +19,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-18
 
+- **PR #17477**: fix(guard): single-source the canonical-guard probe list so the dispatcher, installers and resync cannot drift
+- **Issue #17478** (closed): fix(resync): vendored-guard removal uses the installed probe rules, so a release that adds a probe can leave zero generic guards
+- **Issue #17473** (closed): Dispatcher probe list is triplicated (dispatcher, resync-installed.sh, install manifest) and already drifted 4 vs 4 vs 3: a stricter dispatcher can leave a repo with zero generic guards
 - **Issue #17489** (closed): Version Bump on Merge is failing
 - **Issue #17481** (closed): install-loom.sh: gitignore guard treats '!' negation matches from 'git check-ignore -v' as ignored (false-positive abort)
 - **PR #17483**: fix(install): decide the gitignore guard with plain check-ignore, not -v
