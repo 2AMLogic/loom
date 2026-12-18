@@ -21,8 +21,8 @@
 //!    directory with a Cargo cache tag or profile and only Cargo output.
 //!    Anything else — a `.rs` file, a `src/`, a symlink, a stray note —
 //!    fails the proof and the directory is kept as user work. The proof
-//!    stops at cargo-owned namespaces such as `deps/`, `build/`,
-//!    `.fingerprint/` and `incremental/`.
+//!    checks files inside profile and rustdoc directories, and preserves
+//!    unrecognized tool or build-script output.
 //!
 //! Neither answer authorizes removing a worktree by itself. The `pr-<N>`
 //! classifier uses [`has_untracked_user_work`] only to stop proven build
@@ -31,13 +31,15 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::fs::{self, DirEntry};
+use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::{is_build_tree_marker, BUILD_TREE_MARKERS};
+
+#[path = "build_tree_contents.rs"]
+mod contents;
 
 /// Deepest build root discovery reports: `.loom/target-doctor-1` is depth 2.
 const DISCOVERY_MAX_DEPTH: usize = 3;
@@ -52,25 +54,8 @@ const DISCOVERY_SKIP: &[&str] = &[".git", "node_modules", ".venv"];
 const CACHE_TAG: &str = "CACHEDIR.TAG";
 const RUSTDOC_FINGERPRINT: &str = ".rustdoc_fingerprint.json";
 
-/// Regular files cargo writes at a target root.
-const ROOT_FILES: &[&str] = &[
-    CACHE_TAG,
-    ".rustc_info.json",
-    RUSTDOC_FINGERPRINT,
-    ".future-incompat-report.json",
-    ".cargo-lock",
-    ".package-cache",
-];
-
 /// Output directories cargo (or a cargo subcommand) owns at a target root.
-const OPAQUE_ROOT_DIRS: &[&str] = &[
-    "doc",
-    "package",
-    "tmp",
-    "nextest",
-    "criterion",
-    "llvm-cov-target",
-];
+const TOOL_DIRS: &[&str] = &["package", "tmp", "nextest", "criterion", "llvm-cov-target"];
 
 /// Directories inside a profile directory (`debug/`, `release/`, `<custom>/`).
 const PROFILE_SUBDIRS: &[&str] = &[".fingerprint", "build", "deps", "examples", "incremental"];
@@ -179,46 +164,51 @@ pub fn discover_build_roots(worktree: &Path) -> Vec<BuildRoot> {
     found
 }
 
-fn is_executable_file(entry: &DirEntry) -> bool {
-    entry
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
-/// One entry of a profile directory: cargo's own subdirectories, its lock
-/// files, uplifted artifacts by extension, an executable binary, or a
-/// `.dSYM` bundle (a symlink into `deps/` on macOS).
-fn profile_entry_ok(entry: &DirEntry) -> bool {
-    let name = entry.file_name().to_string_lossy().into_owned();
-    let Ok(file_type) = entry.file_type() else {
+/// A profile needs Cargo's fingerprint directory. Every file below it must
+/// also be recognizable compiler output or Cargo metadata.
+fn is_profile_dir(dir: &Path) -> bool {
+    if !fs::symlink_metadata(dir.join(".fingerprint")).is_ok_and(|meta| meta.is_dir()) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
-    if file_type.is_symlink() {
-        return name.ends_with(".dSYM");
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let Ok(ty) = entry.file_type() else {
+            return false;
+        };
+        if ty.is_dir()
+            && !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| PROFILE_SUBDIRS.contains(&name))
+        {
+            return false;
+        }
     }
-    if file_type.is_dir() {
-        return PROFILE_SUBDIRS.contains(&name.as_str()) || name.ends_with(".dSYM");
-    }
-    if !file_type.is_file() {
-        return false;
-    }
-    if PROFILE_FILES.contains(&name.as_str()) {
-        return true;
-    }
-    match Path::new(&name).extension().and_then(|e| e.to_str()) {
-        Some(ext) => PROFILE_FILE_EXTS.contains(&ext),
-        None => is_executable_file(entry),
-    }
+    contents::files_match(dir, contents::profile_file)
 }
 
-/// A cargo profile directory: a real `.fingerprint/` and nothing but
-/// profile-shaped entries.
-fn is_profile_dir(dir: &Path) -> bool {
-    if !fs::symlink_metadata(dir.join(".fingerprint")).is_ok_and(|m| m.is_dir()) {
-        return false;
+fn metadata_field(dir: &Path, name: &str, field: &str) -> bool {
+    let path = dir.join(name);
+    fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+        && fs::read(path).is_ok_and(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+                .is_ok_and(|object| object.get(field).is_some())
+        })
+}
+
+fn root_file(dir: &Path, name: &str) -> bool {
+    match name {
+        CACHE_TAG | ".rustc_info.json" => is_regular_marker(dir, name),
+        RUSTDOC_FINGERPRINT => metadata_field(dir, name, "rustc_vv"),
+        ".future-incompat-report.json" => metadata_field(dir, name, "reports"),
+        ".cargo-lock" | ".package-cache" => {
+            fs::metadata(dir.join(name)).is_ok_and(|m| m.len() == 0)
+        }
+        _ => false,
     }
-    fs::read_dir(dir)
-        .is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| profile_entry_ok(&e))))
 }
 
 /// A target-triple directory can include profiles, docs and Cargo metadata.
@@ -237,8 +227,8 @@ fn is_triple_dir(dir: &Path) -> bool {
         };
         has_cargo_output |= match entry.file_name().to_str() {
             Some(CACHE_TAG) if is_regular_marker(dir, CACHE_TAG) => true,
-            Some(RUSTDOC_FINGERPRINT) if file_type.is_file() => false,
-            Some("doc") if file_type.is_dir() => false,
+            Some(RUSTDOC_FINGERPRINT) if root_file(dir, RUSTDOC_FINGERPRINT) => false,
+            Some("doc") if file_type.is_dir() && contents::rustdoc_dir(&entry.path()) => false,
             Some(CACHE_TAG | RUSTDOC_FINGERPRINT | "doc") => return false,
             _ if file_type.is_dir() && is_profile_dir(&entry.path()) => true,
             _ => return false,
@@ -277,12 +267,16 @@ pub fn prove_build_tree(dir: &Path) -> Result<(), String> {
         let ok = if file_type.is_symlink() {
             false
         } else if file_type.is_file() {
-            ROOT_FILES.contains(&name.as_str())
+            root_file(dir, &name)
         } else if file_type.is_dir() {
             let path = entry.path();
-            OPAQUE_ROOT_DIRS.contains(&name.as_str())
-                || is_profile_dir(&path)
-                || is_triple_dir(&path)
+            match name.as_str() {
+                "doc" => contents::rustdoc_dir(&path),
+                tool if TOOL_DIRS.contains(&tool) => {
+                    fs::read_dir(path).is_ok_and(|mut it| it.next().is_none())
+                }
+                _ => is_profile_dir(&path) || is_triple_dir(&path),
+            }
         } else {
             false
         };
@@ -306,6 +300,48 @@ fn git(worktree: &Path, args: &[&str]) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
+/// Resolve the checkout itself, including the reciprocal registration of a
+/// linked worktree. Git's normal upward search can otherwise select a parent
+/// clone when a nested worktree loses its .git file.
+pub(crate) fn checkout_git_dir(worktree: &Path) -> Option<PathBuf> {
+    let worktree = worktree.canonicalize().ok()?;
+    let dot_git = worktree.join(".git");
+    let marker = dot_git.symlink_metadata().ok()?;
+    let roots = git(
+        &worktree,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+        ],
+    )?;
+    let mut paths = roots.strip_suffix(b"\n")?.split(|&byte| byte == b'\n');
+    let top = Path::new(OsStr::from_bytes(paths.next()?))
+        .canonicalize()
+        .ok()?;
+    let admin = Path::new(OsStr::from_bytes(paths.next()?))
+        .canonicalize()
+        .ok()?;
+    let common = Path::new(OsStr::from_bytes(paths.next()?))
+        .canonicalize()
+        .ok()?;
+    if paths.next().is_some() || top != worktree {
+        return None;
+    }
+    if marker.is_file() {
+        // Git can store this backlink relative to the administration directory.
+        let backlink = fs::read(admin.join("gitdir")).ok()?;
+        let path = Path::new(OsStr::from_bytes(backlink.strip_suffix(b"\n")?));
+        (admin.parent()? == common.join("worktrees")
+            && admin.join(path).canonicalize().ok()? == dot_git)
+            .then_some(admin)
+    } else {
+        (marker.is_dir() && admin == dot_git && common == admin).then_some(admin)
+    }
+}
+
 /// Git's cached-path listing for the fixed-name artifact sweep.
 pub(crate) fn index_tracks_files_under(worktree: &Path, rel: &str) -> Option<bool> {
     git(worktree, &["ls-files", "-z", "--", rel]).map(|paths| !paths.is_empty())
@@ -319,7 +355,9 @@ pub fn tracks_files_under(worktree: &Path, rel: &str) -> Option<bool> {
     // Linked worktrees have their own index, so resolve its path through Git.
     let index = git(worktree, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
     let index = Path::new(OsStr::from_bytes(index.strip_suffix(b"\n")?));
-    if !fs::symlink_metadata(index).ok()?.is_file() {
+    if index != checkout_git_dir(worktree)?.join("index")
+        || !fs::symlink_metadata(index).ok()?.is_file()
+    {
         return None;
     }
     if index_tracks_files_under(worktree, rel)? {

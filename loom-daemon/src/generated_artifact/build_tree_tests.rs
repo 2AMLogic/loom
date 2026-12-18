@@ -3,12 +3,15 @@
 
 use super::*;
 use crate::test_git_helpers::run as git;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
 
 pub(crate) const SIG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
 # This file is a cache directory tag created by cargo.\n\
 # For information about cache directory tags see https://bford.info/cachedir/\n";
 pub(crate) const RUSTC_INFO: &str = r#"{"rustc_fingerprint":123,"outputs":{}}"#;
+
+const RUSTDOC_HTML: &[u8] =
+    br#"<!DOCTYPE html><html><head><meta name="generator" content="rustdoc"></head></html>"#;
 
 pub(crate) fn write(path: &Path, body: &[u8]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -21,17 +24,23 @@ pub(crate) fn write(path: &Path, body: &[u8]) {
 pub(crate) fn cargo_tree(dir: &Path) {
     write(&dir.join("CACHEDIR.TAG"), SIG.as_bytes());
     write(&dir.join(".rustc_info.json"), RUSTC_INFO.as_bytes());
-    write(&dir.join("debug/.fingerprint/x-1/lib-x"), b"fp");
-    write(&dir.join("debug/deps/libx-1.rlib"), &[7u8; 4096]);
-    write(&dir.join("debug/build/x-1/out/generated.rs"), b"pub const X: u8 = 1;");
-    write(&dir.join("debug/incremental/x-1/s-1/dep-graph.bin"), b"g");
+    write(&dir.join("debug/.fingerprint/x-1234567890abcdef/lib-x"), b"1234567890abcdef");
+    let mut archive = vec![7u8; 4096];
+    archive[..8].copy_from_slice(b"!<arch>\n");
+    write(&dir.join("debug/deps/libx-1.rlib"), &archive);
+    fs::create_dir_all(dir.join("debug/build")).unwrap();
+    write(&dir.join("debug/incremental/x-1/s-1/dep-graph.bin"), b"RSIC");
     write(&dir.join("debug/.cargo-lock"), b"");
     write(&dir.join("debug/x.d"), b"x: src/main.rs");
     write(&dir.join("debug/x"), b"\x7fELF");
     fs::set_permissions(dir.join("debug/x"), fs::Permissions::from_mode(0o755)).unwrap();
-    write(&dir.join("x86_64-unknown-linux-gnu/release/.fingerprint/y-1/f"), b"fp");
-    write(&dir.join("x86_64-unknown-linux-gnu/release/deps/liby-1.rmeta"), b"m");
-    write(&dir.join("doc/x/index.html"), b"<html>");
+    write(
+        &dir.join("x86_64-unknown-linux-gnu/release/.fingerprint/y-1234567890abcdef/lib-y"),
+        b"1234567890abcdef",
+    );
+    write(&dir.join("x86_64-unknown-linux-gnu/release/deps/liby-1.rmeta"), b"rust\0");
+    write(&dir.join("doc/crates.js"), br#"window.ALL_CRATES = ["x"];"#);
+    write(&dir.join("doc/x/index.html"), RUSTDOC_HTML);
 }
 
 /// A tagged directory carrying user-authored source beside cargo output.
@@ -176,7 +185,8 @@ fn proof_accepts_cargo_documentation_and_explicit_target_layouts() {
 
     // `cargo doc --target` marks the triple directory and writes docs there.
     write(&triple.join(".rustdoc_fingerprint.json"), rustdoc_fingerprint);
-    write(&triple.join("doc/x/index.html"), b"<html>");
+    write(&triple.join("doc/crates.js"), br#"window.ALL_CRATES = ["x"];"#);
+    write(&triple.join("doc/x/index.html"), RUSTDOC_HTML);
     assert_eq!(prove_build_tree(root), Ok(()));
 
     // A forged or malformed tag is not evidence, even beside a profile.
@@ -184,6 +194,37 @@ fn proof_accepts_cargo_documentation_and_explicit_target_layouts() {
     assert!(prove_build_tree(root)
         .unwrap_err()
         .contains("x86_64-unknown-linux-gnu"));
+}
+
+#[test]
+fn rustdoc_output_is_recognized_and_an_extra_or_edited_asset_keeps_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("target");
+    let source = tmp.path().join("example.rs");
+    let doc = root.join("doc");
+    write(&root.join("CACHEDIR.TAG"), SIG.as_bytes());
+    write(&source, b"pub fn example() {}");
+    let produced = Command::new(std::env::var_os("RUSTDOC").unwrap_or_else(|| "rustdoc".into()))
+        .arg(&source)
+        .arg("-o")
+        .arg(&doc)
+        .output()
+        .unwrap();
+    assert!(produced.status.success(), "{}", String::from_utf8_lossy(&produced.stderr));
+    assert_eq!(prove_build_tree(&root), Ok(()));
+
+    let notes = doc.join("field-notes.md");
+    write(&notes, b"unpublished");
+    assert!(prove_build_tree(&root).is_err());
+    fs::remove_file(notes).unwrap();
+    let asset = fs::read_dir(doc.join("static.files"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    write(&asset, b"unpublished edit to a shipped resource");
+    assert!(prove_build_tree(&root).is_err());
 }
 
 #[test]

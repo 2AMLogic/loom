@@ -320,11 +320,17 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
     `pr-<N>` reaper uses (#11193): the marker (`CACHEDIR.TAG` or
     `.rustc_info.json`) must be a regular file with Cargo-specific content.
     A cache tag needs both the shared signature and Cargo's creator line.
-    The directory must match Cargo's target layout. A stray `.rs` beside a
-    valid tag keeps the tree. A target-triple directory requires its own
-    verified Cargo cache tag or a Cargo profile. The worktree must have a
-    readable index, and both that index and `HEAD` must show no tracked
-    paths under the directory. Discovery stops at nested Git repositories,
+    The check inspects files inside Cargo profiles and rustdoc output. A
+    handwritten file inside `doc/`, a populated build-script `out/`, an
+    unknown rustdoc asset, or a nonempty tool directory such as `package/`
+    keeps the tree and its enclosing checkout, even when Git ignores it.
+    Rustdoc's static resource bundle is verified by a digest over the names
+    and contents shipped by 1.98.1 and 1.99.0. A changed bundle keeps the tree.
+    A target-triple directory requires its own verified Cargo cache tag or a
+    Cargo profile. Git must resolve the listed checkout, its administration
+    directory and its backlink to the same registration. Its index must be
+    readable, and both that index and `HEAD` must show no tracked paths
+    under the directory. Discovery stops at nested Git repositories,
     including submodules. The newest mtime beneath the tree must be past
     the age floor.
     One `reaper.removal` span,
@@ -346,7 +352,8 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
     Before either scratch sweep, the pass lists each recorded clone's Git
     worktrees. It preserves scratch candidates inside, containing, or equal
     to a registered checkout, including locked and detached checkouts. An
-    incomplete inventory stops cleanup and is reported as an inspection error.
+    incomplete inventory, including a missing identity record for an existing
+    primary clone, stops cleanup and is reported as an inspection error.
   - **The uv cache.** With both `cache/` and `cache/uv` real directories
     outside any checkout and `uv` on the image's `PATH`, `uv cache prune --offline --cache-dir cache/uv` runs
     once per pass (bounded at 180s); the freed bytes are the size before
@@ -355,7 +362,10 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
 
   Each class has its own counters on the verb's outcome (`build_trees_*`,
   `pytest_*`, `tmp_pytest_bytes`, `uv_cache_bytes`). Missing counters default
-  to zero for older session images. The seat's byte total counts disk space.
+  to zero for older session images. Build-tree, pytest, scratch, worktree
+  and uv measurements count a file's length once when the removal unlinks
+  its last hard link. An inode still linked outside the removal contributes
+  zero bytes.
   Pytest removals on the container's separate `/tmp` tmpfs contribute only
   to `tmp_pytest_bytes` and the removal records and counts. A tmpfs-only
   cleanup counts as an empty disk pass. The walk's completion line and the
