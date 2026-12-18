@@ -268,6 +268,34 @@ else
     echo "SKIP: standalone Create in UTF-8 prose requires an installed UTF-8 locale"
 fi
 
+# The original backtick matcher uses grep ranges in the caller's collation.
+# C excludes é. In locales such as glibc en_US.UTF-8, [A-Za-z] includes it.
+ACCENTS="$WORKDIR/accents"
+git init -q "$ACCENTS" || exit 1
+mkdir -p "$ACCENTS/.loom/docs"
+printf '%s\n' '{"installed_files":[".loom/docs/guide.md"]}' > "$ACCENTS/.loom/install-metadata.json"
+printf '%s\n' 'Read `.loom/docs/café.md`.' > "$ACCENTS/.loom/docs/guide.md"
+run_checker "$ACCENTS" LC_ALL=C
+assert_pass "$RC" "the C locale excludes the accented backtick path" "$OUT"
+
+collating_locale=""
+while IFS= read -r candidate; do
+    if printf '%s\n' é | LC_ALL="$candidate" grep -qxE '[A-Za-z]'; then
+        collating_locale="$candidate"
+        break
+    fi
+done < <(printf '%s\n' "${LC_ALL:-${LC_COLLATE:-${LANG:-C}}}"; locale -a)
+if [[ -n "$collating_locale" ]]; then
+    run_checker "$ACCENTS" LC_ALL="$collating_locale"
+    assert_eq 6 "$RC" "a missing accented backtick path fails in $collating_locale"
+    assert_contains "$OUT" ".loom/docs/guide.md -> .loom/docs/café.md" "the accented target is named"
+    touch "$ACCENTS/.loom/docs/café.md"
+    run_checker "$ACCENTS" LC_ALL="$collating_locale"
+    assert_pass "$RC" "the accented path resolves once the target exists" "$OUT"
+else
+    echo "SKIP: no installed locale includes é in grep's [A-Za-z] range"
+fi
+
 # Some awks are byte-oriented even in a UTF-8 locale. Exercise the fence rule
 # when the caller's awk treats U+2003 (EM SPACE) as whitespace.
 if [[ -n "$UTF8_LOCALE" ]] && printf '\342\200\203\n' |

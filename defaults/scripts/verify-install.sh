@@ -586,23 +586,18 @@ collect_tracked_links_nul() {
 # only the intra-repo filesystem path.
 # ----------------------------------------------------------------------------
 
-# Emit "<file number><TAB><target>" records in collection order, Markdown
-# links before backtick paths within each file. Filenames stay out of the
-# line-based records so even a newline in a filename is unambiguous (#16865).
-emit_link_targets() (
-    cd -- "$1" || return 1
+# Emit the numeric file ID on its own line, then any unfenced lines that
+# contain the requested delimiter. A candidate always contains punctuation,
+# so it cannot be mistaken for an ID. Filenames never enter this stream.
+emit_link_candidates() {
+    local delimiter="$1" n=0 rel
     shift
-
-    # A NUL-delimited operand keeps each relative path and its 1-based index
-    # together. xargs bounds each awk invocation by both count and the host's
-    # available argument bytes. The fence pattern uses the caller's locale.
-    # Bash 3.2 retains per-file process substitution descriptors until the
-    # loop ends (#17482).
-    local n=0 rel
+    # Keep the 1-based ID with its relative path, even through NUL-delimited
+    # batches split by xargs to fit the host's argument limit.
     for rel in "$@"; do
         n=$((n + 1))
         printf '%s/%s\0' "$n" "$rel"
-    done | xargs -0 -n 200 awk '
+    done | xargs -0 -n 200 awk -v delimiter="$delimiter" '
         BEGIN {
             for (i = 1; i < ARGC; i++) {
                 slash = index(ARGV[i], "/")
@@ -611,55 +606,43 @@ emit_link_targets() (
                 ARGV[i] = file
             }
         }
-        FNR == 1 {
-            infence = 0
-            file_id = file_numbers[FILENAME]
-        }
+        FNR == 1 { infence = 0; print file_numbers[FILENAME] }
         /^[[:space:]]*(```|~~~)/ { infence = 1 - infence; next }
-        infence { next }
-        index($0, "](") { print "M" file_id "\t" $0 }
-        index($0, "`.") { print "B" file_id "\t" $0 }
-    ' | {
-        # Match standalone Create in the caller's locale, even on byte-oriented
-        # awks. The tab before the original line supplies its leading boundary.
-        # Only backtick candidates are exempt, and zero retained lines is OK.
-        grep -aivE '^B.*[^[:alnum:]_]create([^[:alnum:]_]|$)' || [[ $? -eq 1 ]]
-    } | LC_ALL=C awk '
-        {
-            tab = index($0, "\t")
-            file_id = substr($0, 2, tab - 2)
-            rest = substr($0, tab + 1)
-            if (file_id != previous_file) {
-                printf "%s", backticks
-                backticks = ""
-                previous_file = file_id
-            }
-        }
-        /^M/ {
-            # A Markdown target ends at the first closing parenthesis.
-            while ((p = index(rest, "](")) > 0) {
-                rest = substr(rest, p + 2)
-                q = index(rest, ")")
-                if (q == 0) break
-                if (q > 1) {
-                    target = substr(rest, 1, q - 1)
-                    sub(/ "[^"]*"$/, "", target)
-                    print file_id "\t" target
-                }
-                rest = substr(rest, q + 1)
-            }
-            next
-        }
-        {
-            # Literal install-rooted paths only. Globs and placeholders in
-            # prose are outside this character class.
-            while (match(rest, /`\.(loom|claude|codex|github)\/[A-Za-z0-9_.\/-]+\.md(#[A-Za-z0-9_-]+)?`/)) {
-                backticks = backticks file_id "\t" substr(rest, RSTART + 1, RLENGTH - 2) "\n"
-                rest = substr(rest, RSTART + RLENGTH)
-            }
-        }
-        END { printf "%s", backticks }
+        !infence && index($0, delimiter) { print }
     '
+}
+
+# A document can have zero links of either form. Keep actual grep errors.
+grep_link_lines() {
+    local status=0
+    grep "$@" || status=$?
+    [[ $status -le 1 ]] || return "$status"
+}
+
+# Emit "<file number><TAB><target>". Keep grep's native range and word
+# semantics in the caller's locale for both forms, including backtick paths
+# such as `.loom/docs/café.md` in locales where é collates within [A-Za-z].
+emit_link_targets() (
+    cd -- "$1" || return 1
+    shift
+    # Keep file IDs through both matchers. A stable sort groups the results by
+    # file, preserving Markdown links before backtick paths and the original
+    # order within each form.
+    {
+        emit_link_candidates '](' "$@" |
+            grep_link_lines -aoE -e '^[0-9]+$' -e '\]\([^)]+\)' || return $?
+        emit_link_candidates '`.' "$@" |
+            grep_link_lines -aviw create |
+            grep_link_lines -aoE -e '^[0-9]+$' -e '`\.(loom|claude|codex|github)/[A-Za-z0-9_./-]+\.md(#[A-Za-z0-9_-]+)?`'
+    } | LC_ALL=C awk '
+        /^[0-9]+$/ { file_id = $0; next }
+        /^`/ { print file_id "\t" substr($0, 2, length($0) - 2); next }
+        {
+            target = substr($0, 3, length($0) - 3)
+            sub(/ "[^"]*"$/, "", target)
+            print file_id "\t" target
+        }
+    ' | LC_ALL=C sort -s -k1,1n
 )
 
 # Resolve a single `target` (as found in `source_rel`, a repo-root-relative
