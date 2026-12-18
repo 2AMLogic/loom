@@ -14,10 +14,8 @@
 #   1. Exit 0 reports success.
 #   2. Exit 6 keeps the dangling-links message, with the checker's output
 #      (#8270) still in the log.
-#   3. Every other status tried -- 1 through 5, 7, 42, and the signal
-#      statuses 130 and 133 -- fails the step with "Link checker failed (exit
-#      N)", never mentions dangling links, and still shows the checker's
-#      stdout and stderr.
+#   3. Every other status tried, including explicit exits from 128 to 255,
+#      reports "Link checker failed (exit N)" and preserves both streams.
 #   4. The checker runs without --quiet, and `generate` before it is unchanged.
 #   5. The status manifest.sh treats as the dangling-links verdict is the
 #      EXIT_DANGLING_LINKS that verify-install.sh defines (it is mirrored as
@@ -183,10 +181,8 @@ echo ""
 
 # ---------------------------------------------------------------------------
 echo "any other checker exit: a failure to check, not a verdict on the links"
-# 1 drift, 2 bad arguments, 3 no manifest, 4 environment error, 5 schema
-# outdated, 7 an unassigned code, 42 nothing in particular, and the signal
-# statuses 128 + 2 (SIGINT) and 128 + 5 (SIGTRAP, the macOS bash 3.2 crash).
-for status in 1 2 3 4 5 7 42 130 133; do
+# A checker can explicitly return even the values shells use for signals.
+for status in 1 2 3 4 5 7 42 128 130 133 255; do
     run_verify "$status"
     assert_eq "1" "$RC" "exit $status: the step fails"
     assert_contains "$OUT" "error: Link checker failed (exit $status):" "exit $status: named as a checker failure with its status"
@@ -195,11 +191,7 @@ for status in 1 2 3 4 5 7 42 130 133; do
     assert_contains "$OUT" "checker stdout:" "exit $status: the checker's stdout is still in the log"
     assert_contains "$OUT" "checker stderr:" "exit $status: the checker's stderr is still in the log"
     assert_contains "$OUT" "LOOM_INSTALL_KEEP_WORKTREE=1" "exit $status: still says how to keep the tree for inspection"
-    if [[ "$status" -ge 128 ]]; then
-        assert_contains "$OUT" "(killed by signal $((status - 128)))" "exit $status: the signal is named"
-    else
-        assert_not_contains "$OUT" "killed by signal" "exit $status: an ordinary exit is not called a signal"
-    fi
+    assert_not_contains "$OUT" "killed by signal" "exit $status: the checker explicitly exited"
     assert_eq "generate --quiet
 check-links" "$(cat "$CALLS")" "exit $status: the checker was called the same way"
 done

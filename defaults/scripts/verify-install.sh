@@ -377,11 +377,12 @@ emit_sorted_unique_nul() {
         return 0
     fi
     if command -v python3 &>/dev/null; then
-        python3 -c '
+        printf '%s\0' "$@" | python3 -c '
 import sys
-for s in sorted(set(sys.argv[1:])):
-    sys.stdout.buffer.write(s.encode("utf-8", errors="surrogateescape") + b"\x00")
-' "$@"
+paths = sys.stdin.buffer.read().split(b"\0")[:-1]
+for path in sorted(set(paths)):
+    sys.stdout.buffer.write(path + b"\0")
+'
         return 0
     fi
     local nl=$'\n' esc=$'\x0b' item
@@ -585,117 +586,80 @@ collect_tracked_links_nul() {
 # only the intra-repo filesystem path.
 # ----------------------------------------------------------------------------
 
-# Append one record per intra-repo link target of the given files to the
-# records file `name`: "<n><TAB><target>", n being the file's 1-based position
-# among the file arguments and target the link target verbatim. Per file the
-# records keep the order the per-file extraction used to print: every
-# markdown link of the file, then every backtick-only path.
-#
-# Jq-free (awk only) — this check runs unconditionally at install time, same
-# dependency policy as cmd_generate.
-#
-# One awk process per batch of files, not one pipeline per file (#17482). The
-# per-file form opened a process substitution per file inside the loop, and
-# bash 3.2.57 (stock macOS) keeps the descriptor of each one open for the rest
-# of the loop: one more per file, until the descriptor limit is hit — at the
-# macOS default of 256, by the 248th file. Past that point the check reads
-# garbage (false dangling links, or a false pass after too few files), and on
-# macOS the shell itself died with SIGTRAP (libmalloc free-block corruption).
-# Extraction now costs a constant number of processes and file descriptors
-# however many files are checked.
-#
-# Operands arrive as "k=<n>" / <file> pairs: an awk operand of the form
-# name=value is an assignment performed when awk reaches it, so k always
-# names the file being read and no path is ever part of a record — a file
-# name containing a newline cannot split one (#16865). Files go in bounded
-# batches so the argument list stays far below every platform's ARG_MAX.
-#
-# Fenced code blocks are skipped for both forms. Same rule as
-# scripts/check-dangling-links.sh's awk pass — a line matching
-# ^[[:space:]]*(```|~~~) toggles fence state — so the source-tree and
-# installed-tree link checkers agree (one mechanism per behaviour). An
-# unterminated fence at EOF treats the rest as fenced. A link inside a fence
-# is an illustrative example: the installer cannot know what a consumer's
-# fenced template illustrates, so it is not resolved (#14134).
-#
-# A file with no target of one extraction form simply yields no record of
-# that form: zero matches is not an error (#4147).
-#
-# Returns non-zero when an awk pass fails. The records file then holds a
-# partial extraction, which the caller must not resolve.
-emit_link_targets() {
-    local records="$1" root="$2"
-    shift 2
-    local files=("$@")
-    local per_batch=200 first=0 i
-    local batch=()
-    while [[ "$first" -lt "${#files[@]}" ]]; do
-        batch=()
-        for (( i = first; i < first + per_batch && i < ${#files[@]}; i++ )); do
-            batch+=("k=$((i + 1))" "$root/${files[i]}")
-        done
-        # C locale: byte-wise extraction whatever the user's locale, so the
-        # result is the same on every host and matches the byte strings the
-        # records loop below reads back.
-        LC_ALL=C awk '
-            BEGIN {
-                # Markdown links: [text](target) — the ()-body only. A
-                # trailing ` "title"` (rare in this repo, but cheap to
-                # strip) is dropped too.
-                title_re = " \"[^\"]*\"$"
-                # Backtick-only install-rooted paths, e.g.
-                # `.loom/docs/build-gate.md` or `.claude/roles/foo.md#anchor`
-                # — never wrapped in [...](). The path-segment character
-                # class deliberately excludes glob (`*`) and placeholder
-                # (`<name>`) characters, e.g. `.loom/roles/*.md` or
-                # `.loom/roles/<name>.md` in prose about the role-file
-                # convention — neither is a literal link target to resolve.
-                backtick_re = "`\\.(loom|claude|codex|github)/[A-Za-z0-9_./-]+\\.md(#[A-Za-z0-9_-]+)?`"
-                # Lines whose prose instructs the READER to create the file
-                # (a "Create" line that names the path, as in the role-file
-                # tutorial of the README) are tutorial placeholders, not
-                # packaging references, and are excluded for the backtick
-                # form: the word "create", any case.
-                create_re = "(^|[^A-Za-z0-9_])create([^A-Za-z0-9_]|$)"
-                backtick_only = ""
+# Emit "<file number><TAB><target>" records in collection order, Markdown
+# links before backtick paths within each file. Filenames stay out of the
+# line-based records so even a newline in a filename is unambiguous (#16865).
+emit_link_targets() (
+    cd -- "$1" || return 1
+    shift
+
+    # A NUL-delimited operand keeps each relative path and its 1-based index
+    # together. xargs bounds each awk invocation by both count and the host's
+    # available argument bytes. No per-file process substitution on Bash 3.2
+    # (it retains the descriptors until the loop ends, #17482).
+    local n=0 rel
+    for rel in "$@"; do
+        n=$((n + 1))
+        printf '%s/%s\0' "$n" "$rel"
+    done | LC_ALL=C xargs -0 -n 200 awk '
+        BEGIN {
+            for (i = 1; i < ARGC; i++) {
+                slash = index(ARGV[i], "/")
+                file = "./" substr(ARGV[i], slash + 1)
+                file_numbers[file] = substr(ARGV[i], 1, slash - 1)
+                ARGV[i] = file
             }
-            # k names the file being read. The previous file is complete:
-            # emit its backtick-only paths after its markdown links.
-            FNR == 1 {
-                infence = 0
-                printf "%s", backtick_only
-                backtick_only = ""
+        }
+        FNR == 1 {
+            infence = 0
+            file_id = file_numbers[FILENAME]
+        }
+        /^[[:space:]]*(```|~~~)/ { infence = 1 - infence; next }
+        infence { next }
+        index($0, "](") { print "M" file_id "\t" $0 }
+        index($0, "`.") { print "B" file_id "\t" $0 }
+    ' | {
+        # Match standalone Create in the caller's locale, even on byte-oriented
+        # awks. The tab before the original line supplies its leading boundary.
+        # Only backtick candidates are exempt, and zero retained lines is OK.
+        grep -aivE '^B.*[^[:alnum:]_]create([^[:alnum:]_]|$)' || [[ $? -eq 1 ]]
+    } | LC_ALL=C awk '
+        {
+            tab = index($0, "\t")
+            file_id = substr($0, 2, tab - 2)
+            rest = substr($0, tab + 1)
+            if (file_id != previous_file) {
+                printf "%s", backticks
+                backticks = ""
+                previous_file = file_id
             }
-            /^[[:space:]]*(```|~~~)/ { infence = 1 - infence; next }
-            infence { next }
-            {
-                # Each ](...) on the line ends at the first ")" after it.
-                rest = $0
-                while ((p = index(rest, "](")) > 0) {
-                    rest = substr(rest, p + 2)
-                    q = index(rest, ")")
-                    if (q == 0) break
-                    if (q > 1) {
-                        target = substr(rest, 1, q - 1)
-                        sub(title_re, "", target)
-                        print k "\t" target
-                    }
-                    rest = substr(rest, q + 1)
+        }
+        /^M/ {
+            # A Markdown target ends at the first closing parenthesis.
+            while ((p = index(rest, "](")) > 0) {
+                rest = substr(rest, p + 2)
+                q = index(rest, ")")
+                if (q == 0) break
+                if (q > 1) {
+                    target = substr(rest, 1, q - 1)
+                    sub(/ "[^"]*"$/, "", target)
+                    print file_id "\t" target
                 }
-                if (tolower($0) ~ create_re) next
-                rest = $0
-                while (match(rest, backtick_re)) {
-                    path = substr(rest, RSTART + 1, RLENGTH - 2)
-                    backtick_only = backtick_only k "\t" path "\n"
-                    rest = substr(rest, RSTART + RLENGTH)
-                }
+                rest = substr(rest, q + 1)
             }
-            END { printf "%s", backtick_only }
-        ' "${batch[@]}" >> "$records" || return $?
-        first=$i
-    done
-    return 0
-}
+            next
+        }
+        {
+            # Literal install-rooted paths only. Globs and placeholders in
+            # prose are outside this character class.
+            while (match(rest, /`\.(loom|claude|codex|github)\/[A-Za-z0-9_.\/-]+\.md(#[A-Za-z0-9_-]+)?`/)) {
+                backticks = backticks file_id "\t" substr(rest, RSTART + 1, RLENGTH - 2) "\n"
+                rest = substr(rest, RSTART + RLENGTH)
+            }
+        }
+        END { printf "%s", backticks }
+    '
+)
 
 # Resolve a single `target` (as found in `source_rel`, a repo-root-relative
 # path) against `root`. Returns 0 if it resolves, 1 if it's dangling.
@@ -769,7 +733,7 @@ cmd_check_links() {
             echo "Error: cannot create a temporary file under ${TMPDIR:-/tmp} for the link check" >&2
             return $EXIT_ENV_ERROR
         }
-        emit_link_targets "$records" "$root" "${md_files[@]}" || status=$?
+        emit_link_targets "$root" "${md_files[@]}" > "$records" || status=$?
         if [[ "$status" -eq 0 ]]; then
             # C locale for `read` (as in emit_sorted_unique_nul): in a
             # multibyte locale a truncated character ending a line reads as
@@ -785,7 +749,7 @@ cmd_check_links() {
         fi
         rm -f -- "$records"
         if [[ "$status" -ne 0 ]]; then
-            echo "Error: could not extract the intra-repo link targets (awk exit $status); no link was checked" >&2
+            echo "Error: could not extract the intra-repo link targets (exit $status); no link was checked" >&2
             return $EXIT_ENV_ERROR
         fi
     fi

@@ -9,9 +9,8 @@
 # file: at the macOS default of 256 the 248th file exhausted them, after which
 # the check read garbage — on macOS the shell died with SIGTRAP (libmalloc
 # free-block corruption), and the installer reported the crash as "Some
-# intra-repo links in installed files are dangling". Extraction is now one awk
-# pass per batch of files, so neither the descriptors nor the processes it
-# opens grow with the file count.
+# intra-repo links in installed files are dangling". The checker now batches
+# its inputs and keeps a fixed number of descriptors open.
 #
 # Test strategy: seed a temp git repo whose install-metadata.json lists a
 # synthetic 603-file install (601 numbered docs spread over three install
@@ -242,6 +241,70 @@ run_checker_limited() {
 lines_in() {
     wc -l < "$1" | tr -d '[:space:]'
 }
+
+# In a UTF-8 locale the accented letters belong to the adjacent identifier.
+# The same locale treats the punctuation around a tutorial instruction as
+# word boundaries. Only its backtick path is exempt.
+UTF8_LOCALE=$(locale -a | awk 'tolower($0) ~ /utf-?8$/ { print; exit }')
+if [[ -n "$UTF8_LOCALE" ]]; then
+    WORDS="$WORKDIR/words"
+    git init -q "$WORDS" || exit 1
+    mkdir -p "$WORDS/.loom/docs"
+    cat > "$WORDS/.loom/docs/words.md" <<'EOF'
+The `createÉquipe` command reads `.loom/docs/missing.md`.
+The `écreate` command reads `.loom/docs/other.md`.
+EOF
+    run_checker "$WORDS" LC_ALL="$UTF8_LOCALE"
+    assert_eq 6 "$RC" "missing links on UTF-8 lines fail the check"
+    assert_contains "$OUT" ".loom/docs/words.md -> .loom/docs/missing.md" "an accented suffix preserves the backtick link"
+    assert_contains "$OUT" ".loom/docs/words.md -> .loom/docs/other.md" "an accented prefix preserves the backtick link"
+    printf '«CrEaTe» `.loom/docs/tutorial.md`.\n' > "$WORDS/.loom/docs/words.md"
+    run_checker "$WORDS" LC_ALL="$UTF8_LOCALE"
+    assert_pass "$RC" "a file containing only a tutorial instruction passes" "$OUT"
+    printf 'Create `.loom/docs/tutorial.md` using [this template](template.md).\n' > "$WORDS/.loom/docs/words.md"
+    run_checker "$WORDS" LC_ALL="$UTF8_LOCALE"
+    assert_contains "$OUT" ".loom/docs/words.md -> template.md" "the tutorial's Markdown link is still checked"
+else
+    echo "SKIP: standalone Create in UTF-8 prose requires an installed UTF-8 locale"
+fi
+
+# On Linux a 512 KiB stack reduces ARG_MAX to 128 KiB. Exercise both a
+# repeated checkout prefix and a batch whose relative names alone exceed it.
+run_checker_small_stack() {
+    OUT=$(
+        cd "$1" || exit 1
+        if [[ "$OSTYPE" == linux* ]]; then ulimit -s 512 || exit 1; fi
+        bash "$VERIFY_SCRIPT" check-links 2>&1
+    )
+    RC=$?
+}
+
+segment=$(printf '%0225d' 0)
+deep="$segment/$segment/$segment"
+for layout in long-checkout long-operands; do
+    repo="$WORKDIR/$layout"
+    docs=".loom/docs"
+    if [[ "$layout" == long-checkout ]]; then
+        repo="$repo/$deep"
+    else
+        docs="$docs/$deep"
+    fi
+    mkdir -p "$repo/$docs" || exit 1
+    git -C "$repo" init -q || exit 1
+    for ((i = 1; i <= 200; i++)); do
+        printf '[first](1.md)\n' > "$repo/$docs/$i.md" || exit 1
+    done
+    run_checker_small_stack "$repo/$docs"
+    assert_pass "$RC" "$layout fits the host argument limit" "$OUT"
+    assert_contains "$OUT" "(200 file(s) checked)" "$layout checks every file from a subdirectory"
+
+    # The summary counts input files. Break the shared link to prove each
+    # file also made it through extraction, including the final batch.
+    mv "$repo/$docs/1.md" "$repo/$docs/201.md" || exit 1
+    run_checker_small_stack "$repo/$docs"
+    assert_eq 6 "$RC" "$layout reports the missing target"
+    assert_contains "$OUT" "200 dangling link(s) found" "$layout resolves a link from each of the 200 files"
+done
 
 # ---------------------------------------------------------------------------
 echo "Large install: a clean $LARGE_FILES-file tree passes under ulimit -n 64"
