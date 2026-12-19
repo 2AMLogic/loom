@@ -37,6 +37,13 @@ def objects(names):
     return [{"name": name} for name in names]
 
 
+def apply_changes(directory):
+    if directory.is_dir():
+        for change in directory.iterdir():
+            change.replace(root / change.name)
+        directory.rmdir()
+
+
 # Publish the queued fixture change on the first forge call made under the
 # writer's real repository lock. This avoids sleeps or process scheduling races.
 after_lock = root / "after-lock"
@@ -46,9 +53,7 @@ if after_lock.is_dir():
             try:
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
-                for change in after_lock.iterdir():
-                    change.replace(root / change.name)
-                after_lock.rmdir()
+                apply_changes(after_lock)
         break
 
 if args[:2] == ["issue", "list"] and (root / "split-child-state").exists():
@@ -90,6 +95,8 @@ if args[:2] in (["issue", "edit"], ["issue", "comment"], ["pr", "comment"]):
                 save(json.loads((root / "labels-after-edit").read_text()))
             if (root / "lose-release-reply").exists():
                 sys.exit(1)
+        if edits[-1] == "loom:curated":
+            apply_changes(root / "after-stage-edit")
     else:
         if (root / "reject-comment").exists():
             sys.exit(1)

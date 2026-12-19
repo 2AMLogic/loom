@@ -68,7 +68,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::cmd_out::CmdOutcome;
+use crate::dep_recheck::extract::{Input, EPIC_PHASE_LABEL};
 use crate::fleet_curation_broker::{Broker, Transport, UnparkDestination as Destination};
+use crate::forge_listing::RestIssue;
 use crate::gh_invocation::GhTarget;
 use crate::parent_link;
 use crate::script_helpers::{gh_read, gh_write};
@@ -911,13 +913,13 @@ impl UnparkEdit {
     }
 }
 
-fn read_issue(number: i64, repo: &str, root: &Path) -> Result<crate::forge_listing::RestIssue> {
+fn read_issue(number: i64, repo: &str, root: &Path) -> Result<RestIssue> {
     let endpoint = format!("repos/{repo}/issues/{number}");
     let CmdOutcome::Ran(out) = gh_read("notify.issue", &["api", &endpoint], root, false) else {
         anyhow::bail!("issue read unavailable");
     };
     anyhow::ensure!(out.status.success(), "issue read exited {}", out.status);
-    let issue: crate::forge_listing::RestIssue = serde_json::from_slice(&out.stdout)?;
+    let issue: RestIssue = serde_json::from_slice(&out.stdout)?;
     anyhow::ensure!(
         i64::from(issue.number) == number
             && !issue.is_pull_request
@@ -938,56 +940,66 @@ fn unpark_local(repo: &str, d: &Dispatch<'_>, resweep: bool) -> Result<Option<Un
         .context("no state directory for pending unpark notices")?;
     let _lock = store.lock()?;
     let root = d.writer.root;
-    let issue = read_issue(d.number, repo, root).context("unpark deferred")?;
-    anyhow::ensure!(
-        issue.state == "open"
-            && issue.body.as_deref() == Some(d.body)
-            && has_label(&issue.labels, "loom:blocked")
-            && !unpark_protected(&issue.labels),
-        "unpark deferred: the park or its eligibility changed during discovery"
-    );
-    let fleet = crate::forge_identity::FleetLogins::for_root(root);
-    let mut forge = batch::GhStaleBlockedForge::new(root, Some(repo));
-    let (input, evidence) =
-        batch::recheck_issue_blockers(&mut forge, &fleet, issue).context("unpark deferred")?;
-    anyhow::ensure!(
-        unpark_eligible(d.kind, &input.labels, &input.body, &evidence)
-            && classify(&evidence) == classify(d.evidence)
-            && (resweep || !d.cited.iter().any(|n| notify::has_marker(&input, *n))),
-        "unpark deferred: blocker evidence or notification markers changed during discovery"
-    );
-    let split_children = finished_split_children(root, Some(repo), d.number, &input.labels);
-    let eligible_labels = || -> Result<Vec<String>> {
+    let read_park = || -> Result<RestIssue> {
         let issue = read_issue(d.number, repo, root).context("unpark deferred")?;
         anyhow::ensure!(
             issue.state == "open"
                 && issue.body.as_deref() == Some(d.body)
-                && issue
-                    .comments
-                    .is_none_or(|n| n as usize == input.comments.len())
-                && unpark_eligible(d.kind, &issue.labels, d.body, &evidence)
+                && has_label(&issue.labels, "loom:blocked")
+                && !unpark_protected(&issue.labels),
+            "unpark deferred: the park or its eligibility changed"
+        );
+        Ok(issue)
+    };
+    let fleet = crate::forge_identity::FleetLogins::for_root(root);
+    let mut forge = batch::GhStaleBlockedForge::new(root, Some(repo));
+    let mut refresh_blockers = || -> Result<Input> {
+        let (input, evidence) = batch::recheck_issue_blockers(&mut forge, &fleet, read_park()?)
+            .context("unpark deferred")?;
+        anyhow::ensure!(
+            unpark_eligible(d.kind, &input.labels, &input.body, &evidence)
+                && classify(&evidence) == classify(d.evidence)
+                && (resweep || !d.cited.iter().any(|n| notify::has_marker(&input, *n))),
+            "unpark deferred: blocker evidence or notification markers changed"
+        );
+        Ok(input)
+    };
+    let live_labels = |input: &Input| -> Result<Vec<String>> {
+        let issue = read_park()?;
+        anyhow::ensure!(
+            issue
+                .comments
+                .is_none_or(|n| n as usize == input.comments.len())
                 && has_label(&issue.labels, "loom:issue") == has_label(&input.labels, "loom:issue")
-                && has_label(&issue.labels, crate::dep_recheck::extract::EPIC_PHASE_LABEL)
-                    == input.is_epic_phase(),
-            "unpark deferred: the park or its eligibility changed during the write"
+                && has_label(&issue.labels, EPIC_PHASE_LABEL) == input.is_epic_phase(),
+            "unpark deferred: issue labels or comment count changed after reading the evidence"
         );
         Ok(issue.labels)
     };
-    let labels = eligible_labels()?;
-    let edit = UnparkEdit::new(&labels, !split_children.is_empty());
+    let mut input = refresh_blockers()?;
+    let stage_edit = UnparkEdit::new(&live_labels(&input)?, false);
     let number = d.number.to_string();
-    if let Some(flag) = edit.curated_flag() {
+    if let Some(flag) = stage_edit.curated_flag() {
         // Keep the hold while changing the stage. This covers both a failed
         // addition and triage disappearing while the redundant label is removed.
         let args = ["issue", "edit", &number, flag, "loom:curated"];
-        if !write(d.number, repo, d.writer.root, "notify.unpark", &args) {
+        if !write(d.number, repo, root, "notify.unpark", &args) {
             return Ok(None);
         }
-        let labels = eligible_labels()?;
-        if !edit.confirms_stage(&labels) {
-            anyhow::bail!("unpark deferred: labels changed while settling the stage");
-        }
+        // An edited comment or reopened blocker need not change the dependent's
+        // labels, body or comment count. Rebuild the release evidence after
+        // the stage write even when those fields are unchanged.
+        input = refresh_blockers()?;
     }
+    let split_children = finished_split_children(root, Some(repo), d.number, &input.labels);
+    anyhow::ensure!(
+        stage_edit.confirms_stage(&live_labels(&input)?),
+        "unpark deferred: labels changed while settling the stage"
+    );
+    let edit = UnparkEdit {
+        drop_issue: !split_children.is_empty(),
+        ..stage_edit
+    };
     let comment =
         comment_body_for(d.kind, d.cited, d.reasons, Some(&edit), resweep, &split_children);
     let notice = pending::Notice::new(d.cited, edit, d.body, comment);

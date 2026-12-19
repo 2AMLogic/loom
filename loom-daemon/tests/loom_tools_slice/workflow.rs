@@ -593,6 +593,64 @@ fn notification_removes_the_queue_label_only_for_a_currently_finished_split() {
 }
 
 #[test]
+fn notification_rereads_blockers_after_the_stage_edit() {
+    let added_blocker = "\"Blocked by #11\"\n";
+    for (initial, change, value, expected_comments) in [
+        ("", "comments", added_blocker, added_blocker),
+        ("\"Investigating\"\n", "comments", added_blocker, added_blocker),
+        (
+            "",
+            "api-responses",
+            r#"{"issues/10":{"number":10,"state":"open","labels":[]}}"#,
+            "",
+        ),
+    ] {
+        compare(|f, bin| {
+            f.set("body", PARK);
+            f.set("labels", r#"["loom:blocked","loom:triage","loom:curated"]"#);
+            f.set("comments", initial);
+            fs::create_dir(f.root().join("after-stage-edit")).unwrap();
+            f.set(&format!("after-stage-edit/{change}"), value);
+
+            let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(f.get("labels"), r#"["loom:blocked", "loom:triage"]"#, "{change}: {out:?}");
+            assert_eq!(f.get("comments"), expected_comments);
+            assert!(!f
+                .get("calls")
+                .contains(r#""--remove-label", "loom:blocked""#));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("unpark deferred"));
+            assert!(!attrs.contains_key("loom.output.labels"), "{attrs:?}");
+            vec![out]
+        });
+    }
+}
+
+#[test]
+fn notification_rechecks_the_split_after_the_stage_edit() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:curated","loom:issue","loom:triage"]"#);
+        f.set("split-child-state", "CLOSED");
+        fs::create_dir(f.root().join("after-stage-edit")).unwrap();
+        f.set("after-stage-edit/split-child-state", "OPEN");
+
+        let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(f.get("labels"), r#"["loom:issue", "loom:triage"]"#, "{out:?}");
+        let comment = f.get("comments");
+        assert_eq!(comment.lines().count(), 1);
+        assert!(comment.contains("has returned to Curator"));
+        assert!(!comment.contains("children are all closed"));
+        assert_eq!(
+            attrs.get("loom.output.labels").map(String::as_str),
+            Some("12:-loom:blocked,-loom:curated")
+        );
+        vec![out]
+    });
+}
+
+#[test]
 fn notification_leaves_a_new_hold_in_place() {
     compare(|f, bin| {
         f.set("body", PARK);
