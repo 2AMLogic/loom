@@ -2,6 +2,10 @@
 //! Unix exec keeps PID, signal semantics and streaming intact; the daemon remains
 //! responsible for deadlines/process-group teardown. Models are profiles, not adapters.
 pub mod cargo_debuginfo;
+// #16272: the per-launch `systemd-run --user --scope` wrap a native harness
+// (OpenCode, Pi, Kimi) runs in — the Rust counterpart of
+// `defaults/scripts/lib/agent-scope.sh`.
+mod agent_scope;
 mod claim_owned;
 pub(crate) mod claude_ephemeral;
 pub mod containment;
@@ -1484,7 +1488,7 @@ fn run_preflight(
             ))
             .with_stage(LaunchStage::PromptModifier));
         }
-        let mut command = harness
+        let (mut command, agent_scope) = harness
             .command(
                 &options,
                 &selection,
@@ -1520,6 +1524,13 @@ fn run_preflight(
         }
         log = attach_log(&mut command, options.log.as_deref())
             .map_err(|e| e.or_stage(LaunchStage::LogWrite))?;
+        // Named before the launch record, so the log says up front whether
+        // the run that follows is contained.
+        if let Some(decision) = agent_scope.decision() {
+            writeln!(log, "{decision}").map_err(|e| {
+                LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
+            })?;
+        }
         // `credentialAccount` is an account NAME, never key material (#8401).
         // `promptBytes` (#8506) is the expanded prompt's size, so an E2BIG-class
         // failure or a slow launch is diagnosable from the log alone.

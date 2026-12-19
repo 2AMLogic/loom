@@ -40,9 +40,21 @@ pub struct ProcProbe<'a> {
 
 /// Whether `comm` names an agent runtime / its launcher rather than a
 /// leftover child (build tool, `sleep`, a stray `ngspice`).
+///
+/// Every launcher script (`spawn-claude`, `spawn-codex`, `spawn-generic`, …)
+/// and every runtime CLI counts: since #16272 the Codex, tier-3 and native
+/// (OpenCode, Pi, Kimi) launches run in the `loom-agent-*` scopes this
+/// census reads too, so a process of theirs must count as the agent or a
+/// live scope reports `agent_alive=false`. `pi` is matched exactly — a
+/// prefix would claim `ping`, `pip` and every other `pi*` tool.
 #[must_use]
 pub fn is_agent_comm(comm: &str) -> bool {
-    comm.starts_with("claude") || comm.starts_with("spawn-claude") || comm.starts_with("codex")
+    comm.starts_with("spawn-")
+        || comm.starts_with("claude")
+        || comm.starts_with("codex")
+        || comm.starts_with("opencode")
+        || comm.starts_with("kimi")
+        || matches!(comm, "pi" | "aider" | "gemini" | "agy")
 }
 
 fn since(now: SystemTime, t: SystemTime) -> Option<u64> {
@@ -270,6 +282,28 @@ mod tests {
         assert!(!list[0].agent_alive);
         assert_eq!(list[0].oldest_pid, None);
         assert_eq!(list[0].transcript_age_sec, None);
+    }
+
+    #[test]
+    fn every_scoped_runtime_counts_as_the_agent() {
+        // #16272: Codex, tier-3 and native launches run in loom-agent-*
+        // scopes too, so each of theirs must read as a live agent.
+        for comm in [
+            "spawn-codex",
+            "spawn-generic",
+            "codex",
+            "opencode",
+            "kimi",
+            "pi",
+            "aider",
+            "gemini",
+            "agy",
+        ] {
+            assert!(is_agent_comm(comm), "{comm} is an agent");
+        }
+        for comm in ["ngspice", "rustc", "sleep", "ping", "pip", "git"] {
+            assert!(!is_agent_comm(comm), "{comm} is a leftover child");
+        }
     }
 
     #[test]
