@@ -1652,7 +1652,9 @@ pub struct LanePass {
 /// Every decision the pass makes for a key of a PR is one
 /// `ratification_lane.key` span ([`key_span`], #16859): repo, PR, head, key
 /// and outcome — `posted`, `superseded`, a withheld class, or `capped` /
-/// `deferred` for a missing key that was not dispatched.
+/// `deferred` for a missing key that was not dispatched. A dispatched key's
+/// span also carries what its rubric check found (#17499,
+/// [`KEY_RUBRIC`]); a key not dispatched carries none.
 #[allow(clippy::too_many_arguments)]
 pub fn run_lane_stats_with(
     cfg: &Config,
@@ -1729,10 +1731,10 @@ pub fn run_lane_stats_with(
                             .is_some()
                     {
                         pass.capped += 1;
-                        record_key(target_repo, pr, &head_sha, key, OUTCOME_CAPPED);
+                        record_key(target_repo, pr, &head_sha, key, OUTCOME_CAPPED, None);
                     } else if lock(state.memory).deferred(&slot(key), now) {
                         pass.deferred += 1;
-                        record_key(target_repo, pr, &head_sha, key, OUTCOME_DEFERRED);
+                        record_key(target_repo, pr, &head_sha, key, OUTCOME_DEFERRED, None);
                     } else {
                         run.push(key);
                     }
@@ -1790,7 +1792,7 @@ pub fn run_lane_stats_with(
                                 .is_some()
                             {
                                 pass.capped += 1;
-                                record_key(target_repo, pr, &head_sha, *key, OUTCOME_CAPPED);
+                                record_key(target_repo, pr, &head_sha, *key, OUTCOME_CAPPED, None);
                             } else if passed_over {
                                 decided.push((
                                     *key,
@@ -1870,7 +1872,14 @@ pub fn run_lane_stats_with(
                 posts.extend(post_markers(pr, target_repo, &head_sha, &dispatched, &prs, sink));
                 let ended = (state.clock)();
                 for (key, post) in &posts {
-                    record_key(target_repo, pr, &head_sha, *key, post.wire());
+                    record_key(
+                        target_repo,
+                        pr,
+                        &head_sha,
+                        *key,
+                        post.wire(),
+                        dispatched.rubric(*key),
+                    );
                     let KeyPost::Withheld(class, _) = post else {
                         continue;
                     };
@@ -2164,8 +2173,16 @@ fn record_tick(root: &std::path::Path, source: &str, o: &TickOutcome) {
     }
 }
 
-/// Emit one key's outcome span (when spans are exported on this host).
-fn record_key(repo: &str, pr: u64, head_sha: &str, key: Key, outcome: &str) {
+/// Emit one key's outcome span (when spans are exported on this host), with
+/// what that key's rubric check found when a session was dispatched for it.
+fn record_key(
+    repo: &str,
+    pr: u64,
+    head_sha: &str,
+    key: Key,
+    outcome: &str,
+    rubric: Option<&super::ratification_dispatch::RubricFound>,
+) {
     if crate::observability::ops::spans_exported() {
         crate::observability::ops::emit_span(key_span(
             repo,
@@ -2173,6 +2190,7 @@ fn record_key(repo: &str, pr: u64, head_sha: &str, key: Key, outcome: &str) {
             head_sha,
             key,
             outcome,
+            rubric,
             chrono::Utc::now(),
         ));
     }
@@ -2306,11 +2324,27 @@ pub const KEY_REVIEW_KEY: &str = "loom.ratification.key";
 /// What the lane did for that key ([`KeyPost::wire`], or
 /// [`OUTCOME_CAPPED`] / [`OUTCOME_DEFERRED`] for a key not dispatched).
 pub const KEY_OUTCOME: &str = "loom.ratification.outcome";
-/// The per-key span's own attribute keys, on `ratification_lane.key` and on
-/// `ratification_lane.post_failed` ([`post_failed_span`]). They must be
-/// namespaced and registered in `bounded_attributes()`; bare keys are
-/// dropped at export.
-pub const KEY_SPAN_KEYS: [&str; 2] = [KEY_REVIEW_KEY, KEY_OUTCOME];
+/// What the key's rubric check found before its session (#17448, #17499):
+/// `mismatch` | `match` | `absent` | `failed`
+/// ([`super::ratification_dispatch::RubricFound::wire`]). On the span for a
+/// key the pass dispatched only; a `Failed` reason never reaches it.
+pub const KEY_RUBRIC: &str = "loom.ratification.rubric";
+/// The stale rubric's blob SHA in the repo under review, on a `mismatch`.
+pub const KEY_RUBRIC_TARGET_BLOB: &str = "loom.ratification.rubric.target_blob";
+/// The pinned central rubric's blob SHA it was compared with, on a `mismatch`.
+pub const KEY_RUBRIC_CENTRAL_BLOB: &str = "loom.ratification.rubric.central_blob";
+/// The per-key span's own attribute keys, registered in
+/// `bounded_attributes()`; bare keys are dropped at export. The first two
+/// are on `ratification_lane.key` and on `ratification_lane.post_failed`
+/// ([`post_failed_span`]); the three rubric keys are on `ratification_lane.key`
+/// alone, for a dispatched key.
+pub const KEY_SPAN_KEYS: [&str; 5] = [
+    KEY_REVIEW_KEY,
+    KEY_OUTCOME,
+    KEY_RUBRIC,
+    KEY_RUBRIC_TARGET_BLOB,
+    KEY_RUBRIC_CENTRAL_BLOB,
+];
 /// The per-key outcome of a missing key the attempt cap kept from dispatch.
 pub const OUTCOME_CAPPED: &str = "capped";
 /// The per-key outcome of a missing key a backoff kept from dispatch.
@@ -2323,6 +2357,13 @@ pub const OUTCOME_DEFERRED: &str = "deferred";
 /// superseded, capped or withheld for which key. Review text and the
 /// withheld reason stay off the span; the host is the resource attributes
 /// the ops sink stamps on every envelope.
+///
+/// For a key the pass dispatched, `rubric` is what its rubric check found
+/// before the session (#17499): the class always, and on a `mismatch` the
+/// two blob SHAs. A key not dispatched, or one whose pinned instructions
+/// failed closed before the check, passes `None` and carries no rubric
+/// attribute — no class is invented for it. The rubric attributes do not
+/// enter the derived ids.
 #[must_use]
 pub fn key_span(
     repo: &str,
@@ -2330,6 +2371,7 @@ pub fn key_span(
     head_sha: &str,
     key: Key,
     outcome: &str,
+    rubric: Option<&super::ratification_dispatch::RubricFound>,
     at: chrono::DateTime<chrono::Utc>,
 ) -> crate::telemetry::trace::SpanRecord {
     lane_span(
@@ -2339,6 +2381,7 @@ pub fn key_span(
         head_sha,
         key,
         outcome,
+        rubric,
         at,
     )
 }
@@ -2353,7 +2396,8 @@ pub fn key_span(
 /// posted key, any other withheld class, a capped or deferred key and a
 /// reloaded ledger entry emit none. Its payload is the identifiers and the
 /// failure class (`loom.ratification.outcome` is `post_failed`), keyed like
-/// [`key_span`] and always its own root.
+/// [`key_span`] and always its own root. It carries no rubric attribute:
+/// the key span emitted beside it in the same pass carries that key's class.
 #[must_use]
 pub fn post_failed_span(
     repo: &str,
@@ -2369,13 +2413,15 @@ pub fn post_failed_span(
         head_sha,
         key,
         WithheldClass::PostFailed.wire(),
+        None,
         at,
     )
 }
 
 /// The construction behind [`key_span`] and [`post_failed_span`]: an
 /// instant, its own root, named `name` and keyed by repo, PR, head, key,
-/// outcome and the instant.
+/// outcome and the instant. A `rubric` adds its attributes, not its identity.
+#[allow(clippy::too_many_arguments)]
 fn lane_span(
     name: crate::telemetry::trace::SpanName,
     repo: &str,
@@ -2383,8 +2429,10 @@ fn lane_span(
     head_sha: &str,
     key: Key,
     outcome: &str,
+    rubric: Option<&super::ratification_dispatch::RubricFound>,
     at: chrono::DateTime<chrono::Utc>,
 ) -> crate::telemetry::trace::SpanRecord {
+    use super::ratification_dispatch::RubricFound;
     use crate::telemetry::trace::{instant, SpanRecord, SpanStatus, TraceAttributes, TraceContext};
     let pr = pr.to_string();
     let head_sha = head_sha.to_ascii_lowercase();
@@ -2398,6 +2446,17 @@ fn lane_span(
     attributes.insert("loom.head_sha".into(), head_sha);
     attributes.insert(KEY_REVIEW_KEY.into(), key.wire().to_string());
     attributes.insert(KEY_OUTCOME.into(), outcome.to_string());
+    if let Some(found) = rubric {
+        attributes.insert(KEY_RUBRIC.into(), found.wire().to_string());
+        if let RubricFound::Mismatch {
+            target_blob,
+            central_blob,
+        } = found
+        {
+            attributes.insert(KEY_RUBRIC_TARGET_BLOB.into(), target_blob.clone());
+            attributes.insert(KEY_RUBRIC_CENTRAL_BLOB.into(), central_blob.clone());
+        }
+    }
     crate::telemetry::trace::provenance::stamp(&mut attributes);
     SpanRecord {
         context,
