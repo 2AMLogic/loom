@@ -45,13 +45,14 @@ rejection, in **signal units** — items, not envelopes), `trace_unmappable`
 counted when the batch's fate is decided — acknowledged or permanently
 dropped — never per retry), `queue_overflow` (capacity eviction) and
 `capacity_shrink` (front-trim on reopen). Each lost envelope is counted under
-exactly one reason. `queue_overflow` is the one reason not written to the
-ledger per event (#16738). The journal header and each appended operation
-carry the cumulative overflow count. On migration the queue takes that count
-from the legacy ledger. If the legacy ledger cannot be read, the journal
-records new evictions separately until the historical count can be recovered.
-After migration, the journal supplies the entire overflow count and the
-ledger supplies the other reasons. Their sum is `host.export`'s
+exactly one reason. The queue journal checkpoints the cumulative
+`queue_overflow` count on each offer or acknowledgement (#16738). It takes
+its initial count from the legacy ledger. If the ledger is unreadable, new
+evictions accumulate separately until the historical count can be recovered.
+A capacity reduction writes its cumulative `capacity_shrink` count in the
+same journal replacement as the surviving records. Until the first committed
+trim, the ledger supplies any historical shrink count. The ledger also
+supplies exporter-reported losses. Their sum is `host.export`'s
 `dropped_total` and their joined map is `dropped_by_reason` (see
 [telemetry-schema.md](telemetry-schema.md) § `host.export`). Each flush with
 losses logs one WARNING naming the reasons and counts. A held batch (401/403,
@@ -60,21 +61,30 @@ routing, not loss.
 
 Writers sharing a journal serialize updates through its sibling `.lock`
 file. A durable offer syncs the journal file and any pending journal rename
-before it reports success.
+before it reports success. If the configured journal is a file symlink, its
+loss ledger stays beside the configured name. Use that name for migration
+and rollback.
+
+**Upgrading to journal acknowledgements.** Stop the daemon and all standalone
+writers that use its queues, including active workers and scheduled one-shot
+commands. Let in-flight writers exit and replace their binaries before
+resuming them. The new reader can replay bare legacy offers after a checkpoint.
+An older writer can still replace the journal from its own stale view during
+compaction or acknowledgement.
 
 **Rolling back a daemon that writes ack records.** An older reader ignores
 acks and can evict a still-pending bulk record behind an already-sent role
 span. Stop the daemon and any standalone writers, and back up each exporter's
 journal with its sibling `.loss.json` file if present. Include queue-path
 overrides. With the newer binary, run the following command for each existing
-journal, substituting its full path.
+journal, substituting its configured path.
 
 ```sh
 loom-daemon telemetry-queue-rollback /path/to/observability-queue.jsonl
 ```
 
-The command writes the absolute overflow count into the legacy ledger,
-then atomically replaces the journal with its capacity header and pending
+The command restores journal-owned overflow and shrink counts to the legacy
+ledger, then atomically replaces the journal with its capacity header and pending
 envelopes in FIFO order. It can be retried after an interrupted conversion.
 Start the older daemon only after every journal converts successfully.
 

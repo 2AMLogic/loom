@@ -4046,17 +4046,16 @@ join matches only on hosts where both chains resolve to the same string, in
 practice roster hosts where `LOOM_HOST_ID` equals `fleet.hostId`. On any other
 host the SigNoz-to-lease join misses for that host.
 
-**`dropped_total` is durable** (Issue #11527). It is the sum of the
-exporter's non-overflow losses in its on-disk ledger (`observability-queue[.<name>].loss.json` next
-to the queue file) and of the `queue_overflow` count its queue journal carries
-(the cumulative count in the newest journal checkpoint or compacted header, #16738), so it survives a daemon restart instead of resetting to
-0; HTTP 401/403 no longer drop batches (they are held for retry until the
-credential is fixed), and every remaining loss path — permanent status
-refusals, unreadable responses, partial rejection, queue overflow — is
-counted in `dropped_by_reason`. A reader computing "drops in a window" should
-still treat a decrease as a counter reset (take the post-reset value, not a
-negative delta): only a removed or reset ledger file produces one now, but
-the defensive read stays correct for either shape. `dropped_by_reason` is
+**`dropped_total` is durable** (Issue #11527). It sums the journal's
+`queue_overflow` count, its `capacity_shrink` count once a trim has been
+committed, and the remaining reasons in the configured queue's sibling
+`observability-queue[.<name>].loss.json` ledger. The journal replacement
+that trims the FIFO also records the cumulative shrink count. HTTP 401/403
+leave batches queued for retry until the credential is fixed. Permanent status
+refusals, unreadable responses, partial rejection and queue capacity losses
+are counted in `dropped_by_reason`. Resetting the queue or ledger can reduce
+the counters. A reader computing drops in a window should use the post-reset
+value when a counter decreases. `dropped_by_reason` is
 additive (serde-defaulted), so records from before #11527 still parse and no
 `schema_version` bump is needed. The committed query is
 [`defaults/observability/signoz/host-export-queries.sql`](https://github.com/2AMLogic/loom/blob/main/defaults/observability/signoz/host-export-queries.sql):

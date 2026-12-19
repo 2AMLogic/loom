@@ -21,14 +21,12 @@
 //! dispatch decision is made from out of the queue (Issue #13538). Every
 //! loss — capacity eviction, a reopen front-trim, an exporter-reported
 //! rejection — is counted by reason (Issue #11527), so `dropped_total`
-//! survives a restart instead of resetting: the reopen trim and the
-//! exporter's losses in this queue's durable [`super::loss_ledger`], the
-//! capacity evictions in the journal itself (below).
+//! survives a restart. Capacity losses are committed in the journal with
+//! the surviving records. Exporter losses use [`super::loss_ledger`].
 //!
 //! **Peek-then-ack, not pop.** The sender ([`super::sender`]) reads a batch
-//! via [`DurableQueue::peek_batch`] without removing it, attempts the export,
-//! and only calls [`DurableQueue::ack`] on success — a failed export leaves
-//! the batch queued for the next retry rather than losing it.
+//! without removing it and acknowledges the resolved prefix by occurrence ID.
+//! Retriable failures leave the unresolved envelopes queued.
 //!
 //! **Append + compact journal (#11137, #16738).** The journal is a log of
 //! operations since its last rewrite, and every operation appends one line:
@@ -43,17 +41,18 @@
 //! On reopen the last intact checkpoint selects those two suffixes, preserving
 //! their interleaved FIFO order. Each offer repeats this information so a lost
 //! ack cannot make replay evict an unsent bulk record behind an acked span.
-//! Legacy journals replay the original priority eviction rule.
+//! Legacy offers following that checkpoint replay against its surviving FIFO.
 //!
 //! A sibling lock file serializes journal updates across processes. A handle
 //! replays foreign updates before computing its next checkpoint, using file
 //! metadata to avoid reading the journal on the single-writer path.
 
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use uuid::Uuid;
 
 use super::loss_ledger::{LossLedger, REASON_CAPACITY_SHRINK, REASON_QUEUE_OVERFLOW};
 use crate::fs_util::FileLock;
@@ -104,6 +103,10 @@ struct JournalHeader {
     capacity: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     overflow: Option<u64>,
+    /// Absolute loss count, including the old ledger, once the first trim
+    /// is committed together with its surviving records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    capacity_shrink: Option<u64>,
     /// While this is set, checkpoints count only evictions since migration
     /// started. Keep the legacy ledger as the source for historical evictions.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -114,7 +117,36 @@ struct JournalHeader {
 struct JournalOffer<'a> {
     #[serde(flatten)]
     envelope: &'a TelemetryEnvelope,
-    loom_queue_live: Checkpoint,
+    loom_queue_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loom_queue_live: Option<Checkpoint>,
+}
+
+/// A queue occurrence has its own identity, even if another producer offers
+/// the very same envelope. The ID survives compaction but never leaves the spool.
+struct QueueEntry {
+    envelope: TelemetryEnvelope,
+    id: Uuid,
+    /// This handle has accepted the offer but has not written it yet.
+    buffered: bool,
+}
+
+impl QueueEntry {
+    fn new(envelope: TelemetryEnvelope) -> Self {
+        Self {
+            envelope,
+            id: Uuid::new_v4(),
+            buffered: true,
+        }
+    }
+
+    fn journal_offer(&self, checkpoint: Option<Checkpoint>) -> JournalOffer<'_> {
+        JournalOffer {
+            envelope: &self.envelope,
+            loom_queue_id: self.id,
+            loom_queue_live: checkpoint,
+        }
+    }
 }
 
 /// Minimum gap between overflow log lines.
@@ -131,10 +163,10 @@ fn kind_of(record: &TelemetryRecord) -> String {
 
 /// `kind=count` pairs for `items`, most frequent first (spans by name), capped
 /// at the top eight.
-fn kind_histogram(items: &VecDeque<TelemetryEnvelope>) -> String {
+fn kind_histogram(items: &VecDeque<QueueEntry>) -> String {
     let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for item in items {
-        *counts.entry(kind_of(&item.record)).or_default() += 1;
+        *counts.entry(kind_of(&item.envelope.record)).or_default() += 1;
     }
     let mut pairs: Vec<_> = counts.into_iter().collect();
     pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -170,23 +202,20 @@ fn evicted_last(envelope: &TelemetryEnvelope) -> bool {
 /// `None` when the queue is not full. The one eviction rule for both the
 /// live queue ([`DurableQueue::evict_if_full`]) and reopen recovery
 /// ([`replay`]), so the two cannot drift apart.
-fn evict_oldest_bulk(
-    items: &mut VecDeque<TelemetryEnvelope>,
-    capacity: usize,
-) -> Option<TelemetryEnvelope> {
+fn evict_oldest_bulk(items: &mut VecDeque<QueueEntry>, capacity: usize) -> Option<QueueEntry> {
     if items.len() < capacity {
         return None;
     }
     let victim = items
         .iter()
-        .position(|item| !evicted_last(item))
+        .position(|item| !evicted_last(&item.envelope))
         .unwrap_or(0);
     items.remove(victim)
 }
 
 #[derive(Default)]
 struct QueueState {
-    items: VecDeque<TelemetryEnvelope>,
+    items: VecDeque<QueueEntry>,
     /// Envelope lines currently in the file, dead (evicted or acked) ones
     /// included.
     file_lines: usize,
@@ -196,11 +225,15 @@ struct QueueState {
     observed: Option<ObservedJournal>,
     /// A file sync alone cannot make a replacement name durable.
     directory_sync_pending: bool,
-    /// Changes whenever this handle adopts another writer's journal.
-    view_epoch: u64,
+    /// Buffered offers evicted before they could reach any journal.
+    buffered_evictions: u64,
+    /// Some legacy envelopes still need their occurrence IDs persisted.
+    needs_ids: bool,
+    /// A smaller handle may see a trimmed view before a rewrite commits it.
+    pending_trim: usize,
+    capacity_shrink: Option<u64>,
     /// Bulk-backfill offers refused at the backfill limit (#11115).
     deferred_total: u64,
-    head_sequence: u128,
     /// When the last overflow line (with its per-kind histogram) was logged
     /// (#13538), so a burst logs once rather than once per dropped record.
     last_overflow_log: Option<std::time::Instant>,
@@ -217,6 +250,21 @@ struct QueueState {
 }
 
 impl QueueState {
+    fn push_back(&mut self, entry: QueueEntry) {
+        self.protected += usize::from(evicted_last(&entry.envelope));
+        self.items.push_back(entry);
+    }
+
+    fn snapshot(&self, n: usize) -> QueueSnapshot {
+        let (ids, envelopes) = self
+            .items
+            .iter()
+            .take(n)
+            .map(|entry| (entry.id, entry.envelope.clone()))
+            .unzip();
+        QueueSnapshot { ids, envelopes }
+    }
+
     fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
             bulk: self.items.len() - self.protected,
@@ -254,11 +302,9 @@ pub fn backfill_limit(capacity: usize) -> usize {
     capacity - capacity / 4
 }
 
-/// An in-process queue cursor plus immutable payload snapshot. Sequence identity
-/// distinguishes even byte-identical envelopes pushed while an export is in flight.
+/// The exported FIFO prefix and its journal occurrence IDs.
 pub struct QueueSnapshot {
-    start_sequence: u128,
-    view_epoch: u64,
+    ids: Vec<Uuid>,
     pub envelopes: Vec<TelemetryEnvelope>,
 }
 
@@ -267,10 +313,7 @@ pub struct DurableQueue {
     path: PathBuf,
     lock_path: PathBuf,
     capacity: usize,
-    /// Durable, by-reason loss counts (Issue #11527): reopen front-trims and
-    /// exporter-reported losses land here; capacity evictions are carried by
-    /// the journal instead (#16738), and [`Self::dropped_total`] sums both —
-    /// so the count a `host.export` reports survives a restart.
+    /// Exporter-reported losses and historical counts from earlier formats.
     ledger: LossLedger,
     state: Mutex<QueueState>,
 }
@@ -362,10 +405,11 @@ fn journal_stamp(path: &Path) -> io::Result<Option<JournalStamp>> {
 }
 
 /// Prepare a stopped exporter's queue for a daemon predating ack records.
-/// Save the absolute overflow count in the legacy ledger first. Until the
-/// legacy journal replaces the current one, readers ignore that ledger key,
-/// so an interruption can be retried without losing or adding a loss twice.
+/// Save journal-owned counts in the configured path's legacy ledger first.
+/// The journal remains authoritative until its replacement, so conversion
+/// can be retried after an interruption.
 pub fn prepare_rollback(path: &Path) -> io::Result<()> {
+    let ledger = loss_ledger_path(path);
     let path = resolve_journal_path(path.to_path_buf());
     let _lock = FileLock::lock_exclusive(&journal_lock_path(&path))?;
     let loaded = replay(&std::fs::read(&path)?);
@@ -378,7 +422,6 @@ pub fn prepare_rollback(path: &Path) -> io::Result<()> {
         let capacity = loaded
             .header_capacity
             .ok_or_else(|| io::Error::other("missing queue header"))?;
-        let ledger = loss_ledger_path(&path);
         if loaded.legacy_overflow_pending {
             overflow = overflow.saturating_add(super::loss_ledger::read_legacy_overflow(&ledger)?);
             // Make the journal authoritative before replacing the legacy
@@ -386,6 +429,7 @@ pub fn prepare_rollback(path: &Path) -> io::Result<()> {
             let header = JournalHeader {
                 capacity,
                 overflow: Some(overflow),
+                capacity_shrink: loaded.capacity_shrink,
                 legacy_overflow_pending: false,
             };
             persist_to(&path, &loaded.items, header, true)?;
@@ -393,12 +437,13 @@ pub fn prepare_rollback(path: &Path) -> io::Result<()> {
         // Finish any pending finalization from this attempt or an earlier
         // attempt before updating the legacy ledger.
         sync_parent(&path)?;
-        super::loss_ledger::restore_overflow(&ledger, overflow)?;
-        // The ledger rename must survive before the journal can relinquish the count.
-        sync_parent(&path)?;
+        super::loss_ledger::restore_journal_losses(&ledger, overflow, loaded.capacity_shrink)?;
+        // The configured ledger may be in a different directory from the journal target.
+        sync_parent(&ledger)?;
         let header = JournalHeader {
             capacity,
             overflow: None,
+            capacity_shrink: None,
             legacy_overflow_pending: false,
         };
         persist_to(&path, &loaded.items, header, true)?;
@@ -415,7 +460,7 @@ impl DurableQueue {
     /// matching [`crate::sweep_outcomes::read_all`]'s soft-fail contract).
     /// `capacity` is clamped to at least 1. Envelopes trimmed off the front
     /// by a capacity that shrank since the file was last written are recorded
-    /// in the queue's loss ledger as [`REASON_CAPACITY_SHRINK`].
+    /// as [`REASON_CAPACITY_SHRINK`] in the replacement journal's header.
     ///
     /// Dead lines (evicted or acked since the last rewrite) are the journal's
     /// normal state and are replayed away, never rewritten: the file is
@@ -425,10 +470,14 @@ impl DurableQueue {
     /// an append can never glue onto a torn line.
     #[must_use]
     pub fn open(path: PathBuf, capacity: usize) -> Self {
+        // Legacy ledgers are siblings of the configured name, including a
+        // file symlink. Only writers' locks follow the journal to its target.
+        let path = std::path::absolute(&path).unwrap_or(path);
+        let ledger = LossLedger::open(loss_ledger_path(&path));
         let path = resolve_journal_path(path);
         let queue = DurableQueue {
             lock_path: journal_lock_path(&path),
-            ledger: LossLedger::open(loss_ledger_path(&path)),
+            ledger,
             path,
             capacity: capacity.max(1),
             state: Mutex::new(QueueState {
@@ -484,7 +533,9 @@ impl DurableQueue {
     fn push_inner(&self, envelope: TelemetryEnvelope, durable: bool) -> std::io::Result<()> {
         let (mut state, journal) = self.lock_for_update();
         self.evict_if_full(&mut state);
-        self.enqueue_locked(&mut state, &journal, envelope, durable)
+        state.push_back(QueueEntry::new(envelope));
+        let _journal = journal?;
+        self.persist_offer(&mut state, durable)
     }
 
     /// Priority-aware drop-oldest for ordinary producers. Never reached by
@@ -493,13 +544,8 @@ impl DurableQueue {
     /// The victim is chosen by [`evict_oldest_bulk`]: the oldest envelope
     /// that is not a role outcome/usage span ([`evicted_last`]), wherever it
     /// sits; a queue holding nothing else gives up its oldest span, since a
-    /// full queue must always make room (#13538). A victim past the front
-    /// leaves the records an in-flight snapshot exported as a prefix of the
-    /// queue, so [`Self::ack_snapshot`] still drains what was sent — at
-    /// worst a victim beyond that snapshot leaves one exported record
-    /// queued for a duplicate resend, never an omission. The victim's line
-    /// stays in the journal; a reopen undoes the resurrection through
-    /// [`replay`].
+    /// full queue must always make room (#13538). An acknowledgement can
+    /// still identify each surviving occurrence even after a middle eviction.
     ///
     /// The next journal write carries the updated overflow count, avoiding
     /// a separate loss-ledger write and sync for every eviction.
@@ -507,8 +553,10 @@ impl DurableQueue {
         let Some(evicted) = evict_oldest_bulk(&mut state.items, self.capacity) else {
             return;
         };
-        state.head_sequence += 1;
-        state.protected -= usize::from(evicted_last(&evicted));
+        if evicted.buffered {
+            state.buffered_evictions = state.buffered_evictions.saturating_add(1);
+        }
+        state.protected -= usize::from(evicted_last(&evicted.envelope));
         state.overflow = state.overflow.saturating_add(1);
         // One line per burst, naming what fills the queue (#13538): the
         // count is kept for every drop, so per-record lines add only noise.
@@ -522,42 +570,33 @@ impl DurableQueue {
                  non-role first (queue_overflow, dropped_total={}); queued by kind: {}; \
                  evicted: {}",
                 self.capacity,
-                self.ledger.total_with_overflow(state.overflow),
+                self.ledger
+                    .total_with_journal_losses(state.overflow, state.capacity_shrink),
                 kind_histogram(&state.items),
-                kind_of(&evicted.record)
+                kind_of(&evicted.envelope.record)
             );
         }
     }
 
-    /// Append `envelope` and persist, with the caller already holding this
-    /// queue's lock (`state`). Never evicts: callers that need drop-oldest run
-    /// [`Self::evict_if_full`] first under the same lock hold.
-    fn enqueue_locked(
-        &self,
-        state: &mut QueueState,
-        journal: &io::Result<FileLock>,
-        envelope: TelemetryEnvelope,
-        durable: bool,
-    ) -> io::Result<()> {
-        state.protected += usize::from(evicted_last(&envelope));
-        state.items.push_back(envelope);
-        journal
-            .as_ref()
-            .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
+    /// Persist the most recent offer. A replacement includes any older
+    /// buffered offers too, before a durable writer can report success.
+    fn persist_offer(&self, state: &mut QueueState, durable: bool) -> io::Result<()> {
         self.resolve_legacy_overflow(state);
         let compact = state.file_lines >= self.capacity.saturating_mul(2);
         if compact || !state.file_ready {
             return self.rewrite(state, durable);
         }
-        let offer = JournalOffer {
-            envelope: state.items.back().expect("just pushed"),
-            loom_queue_live: state.checkpoint(),
-        };
+        let offer = state
+            .items
+            .back()
+            .expect("just pushed")
+            .journal_offer(Some(state.checkpoint()));
         let mut line = serde_json::to_vec(&offer).inspect_err(|_| {
             state.file_ready = false;
         })?;
         line.push(b'\n');
         let file = self.append(state, &line)?;
+        state.items.back_mut().expect("just appended").buffered = false;
         state.file_lines += 1;
         if durable {
             sync_counted(&file)?;
@@ -580,13 +619,13 @@ impl DurableQueue {
 
     /// Total envelopes (and, for `receiver_rejected`, signal items — see the
     /// reason vocabulary in [`super::loss_ledger`]) lost over this queue's
-    /// lifetime, by every reason. **Durable** (Issue #11527): the on-disk
-    /// loss ledger plus the `queue_overflow` count the journal carries, so it
-    /// survives daemon restarts instead of resetting to 0.
+    /// lifetime, by every reason. The journal supplies committed capacity
+    /// losses and the ledger supplies the remaining reasons (Issue #11527).
     #[must_use]
     pub fn dropped_total(&self) -> u64 {
         let state = self.lock();
-        self.ledger.total_with_overflow(state.overflow)
+        self.ledger
+            .total_with_journal_losses(state.overflow, state.capacity_shrink)
     }
 
     /// The durable by-reason breakdown behind [`Self::dropped_total`], for
@@ -599,6 +638,9 @@ impl DurableQueue {
             reasons.insert(REASON_QUEUE_OVERFLOW.to_string(), state.overflow);
         } else {
             reasons.remove(REASON_QUEUE_OVERFLOW);
+        }
+        if let Some(count) = state.capacity_shrink {
+            reasons.insert(REASON_CAPACITY_SHRINK.to_string(), count);
         }
         reasons
     }
@@ -635,7 +677,9 @@ impl DurableQueue {
             depth: state.items.len() as u64,
             capacity: self.capacity as u64,
             backfill_limit: backfill_limit(self.capacity) as u64,
-            dropped_total: self.ledger.total_with_overflow(state.overflow),
+            dropped_total: self
+                .ledger
+                .total_with_journal_losses(state.overflow, state.capacity_shrink),
             backfill_deferred_total: state.deferred_total,
         }
     }
@@ -667,10 +711,26 @@ impl DurableQueue {
         if !self.backfill_room_locked(&mut state) {
             return Ok(Admission::Deferred);
         }
+        let _journal = journal?;
+        self.enqueue_bounded_locked(&mut state, envelope)?;
+        Ok(Admission::Admitted)
+    }
+
+    /// The backfill cursor owns a refused offer. Do not later replay an
+    /// unwritten offer against a full journal and evict another producer.
+    fn enqueue_bounded_locked(
+        &self,
+        state: &mut QueueState,
+        envelope: TelemetryEnvelope,
+    ) -> io::Result<()> {
         #[cfg(test)]
         tests::run_bounded_admit_probe(self);
-        self.enqueue_locked(&mut state, &journal, envelope, true)?;
-        Ok(Admission::Admitted)
+        state.push_back(QueueEntry::new(envelope));
+        self.persist_offer(state, true).inspect_err(|_| {
+            if let Some(entry) = state.items.pop_back_if(|entry| entry.buffered) {
+                state.protected -= usize::from(evicted_last(&entry.envelope));
+            }
+        })
     }
 
     /// Clone up to `n` envelopes from the front of the queue **without**
@@ -681,51 +741,70 @@ impl DurableQueue {
         self.peek_snapshot(n).envelopes
     }
 
-    /// Snapshot the payload and its sequence cursor under the same lock.
+    /// Best-effort inspection includes offers buffered by this handle.
     #[must_use]
     pub fn peek_snapshot(&self, n: usize) -> QueueSnapshot {
-        let (state, _journal) = self.lock_for_update();
-        QueueSnapshot {
-            start_sequence: state.head_sequence,
-            view_epoch: state.view_epoch,
-            envelopes: state.items.iter().take(n).cloned().collect(),
+        self.try_peek_snapshot(n)
+            .unwrap_or_else(|_| self.lock().snapshot(n))
+    }
+
+    /// A sender needs an authoritative prefix. An unreadable backlog must
+    /// stay pending, and a peer must be able to identify every exported offer.
+    pub(super) fn try_peek_snapshot(&self, n: usize) -> io::Result<QueueSnapshot> {
+        let (mut state, journal) = self.lock_for_update();
+        let _journal = journal?;
+        if state.needs_ids || (!state.file_ready && state.items.iter().any(|e| e.buffered)) {
+            self.resolve_legacy_overflow(&mut state);
+            self.rewrite(&mut state, true)?;
+        }
+        Ok(state.snapshot(n))
+    }
+
+    /// Remove the exported occurrences still at the front. Capacity evictions,
+    /// another ack and a compaction can all happen while the export is in flight.
+    pub fn ack_snapshot(&self, snapshot: &QueueSnapshot, acknowledged: usize) {
+        if let Err(error) = self.try_ack_snapshot(snapshot, acknowledged) {
+            self.warn_io("acknowledge", &error);
         }
     }
 
-    /// Acknowledge only the exported snapshot prefix still present in the FIFO.
-    /// Concurrent capacity drops may advance the head; newly pushed records must
-    /// never be mistaken for records sent before that advance.
-    pub fn ack_snapshot(&self, snapshot: &QueueSnapshot, acknowledged: usize) {
+    pub(super) fn try_ack_snapshot(
+        &self,
+        snapshot: &QueueSnapshot,
+        acknowledged: usize,
+    ) -> io::Result<usize> {
         let acknowledged = acknowledged.min(snapshot.envelopes.len());
         if acknowledged == 0 {
-            return;
+            return Ok(0);
         }
-        let end = snapshot.start_sequence + acknowledged as u128;
         let (mut state, journal) = self.lock_for_update();
-        // Another handle may have removed these exact records. Retry fresh
-        // rather than acknowledging an equally long prefix of other records.
-        if snapshot.view_epoch != state.view_epoch {
-            return;
-        }
-        let count = end
-            .saturating_sub(state.head_sequence)
-            .min(state.items.len() as u128) as usize;
-        self.ack_front(&mut state, count, journal.is_ok());
+        let _journal = journal?;
+        // Eviction and retain preserve order. Walk the two prefixes once,
+        // skipping exported IDs already removed by another writer.
+        let mut ids = snapshot.ids.iter().take(acknowledged);
+        let count = state
+            .items
+            .iter()
+            .take_while(|entry| ids.any(|id| *id == entry.id))
+            .count();
+        self.ack_front(&mut state, count)?;
+        Ok(count)
     }
 
     /// Drop every queued envelope `keep` rejects, wherever it sits, and
-    /// persist. Returns how many were removed. For a single-writer caller
-    /// (the one-shot watchdog, #12831) that has no sender or snapshot in
-    /// flight: it shifts the head sequence like an ack would. The removals
-    /// are no prefix an ack record could name, so the journal is rewritten.
+    /// persist. Returns how many were removed. Arbitrary removals require a
+    /// rewrite, which preserves occurrence IDs for any in-flight export.
     pub fn retain(&self, mut keep: impl FnMut(&TelemetryEnvelope) -> bool) -> usize {
         let (mut state, journal) = self.lock_for_update();
         let before = state.items.len();
-        state.items.retain(|e| keep(e));
+        state.items.retain(|entry| keep(&entry.envelope));
         let removed = before - state.items.len();
         if removed > 0 {
-            state.protected = state.items.iter().filter(|item| evicted_last(item)).count();
-            state.head_sequence += removed as u128;
+            state.protected = state
+                .items
+                .iter()
+                .filter(|item| evicted_last(&item.envelope))
+                .count();
             if journal.is_ok() {
                 self.persist(&mut state);
             }
@@ -741,7 +820,11 @@ impl DurableQueue {
         }
         let (mut state, journal) = self.lock_for_update();
         let n = n.min(state.items.len());
-        self.ack_front(&mut state, n, journal.is_ok());
+        if let Ok(_journal) = journal {
+            if let Err(error) = self.ack_front(&mut state, n) {
+                self.warn_io("acknowledge", &error);
+            }
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, QueueState> {
@@ -778,26 +861,44 @@ impl DurableQueue {
             file.read_to_end(&mut bytes)?;
             let mut loaded = replay(&bytes);
             let observed = ObservedJournal::new(file)?;
-            let shrunk = loaded.items.len().saturating_sub(self.capacity);
-            loaded.items.drain(..shrunk);
-            if shrunk > 0 {
-                self.ledger.record(REASON_CAPACITY_SHRINK, shrunk as u64);
-            }
+            state.pending_trim = loaded.items.len().saturating_sub(self.capacity);
+            loaded.items.drain(..state.pending_trim);
+            state.capacity_shrink = loaded.capacity_shrink;
+            state.needs_ids = loaded.needs_ids;
             state.protected = loaded
                 .items
                 .iter()
-                .filter(|item| evicted_last(item))
+                .filter(|e| evicted_last(&e.envelope))
                 .count();
-            state.items = loaded.items;
+            let previous = std::mem::replace(&mut state.items, loaded.items);
             state.file_lines = loaded.lines;
             state.file_ready = !loaded.corrupt
+                && state.pending_trim == 0
+                && !state.needs_ids
                 && loaded.header_capacity == Some(self.capacity)
                 && loaded.overflow.is_some()
                 && loaded.lines < self.capacity.saturating_mul(2);
-            state.overflow = loaded.overflow.unwrap_or(0);
+            state.overflow = loaded
+                .overflow
+                .unwrap_or(0)
+                .saturating_add(state.buffered_evictions);
             state.legacy_overflow_pending =
                 loaded.overflow.is_none() || loaded.legacy_overflow_pending;
-            state.view_epoch += 1;
+
+            // The disk owns the committed prefix. Reapply only offers whose
+            // writes failed, in local order, against that authoritative queue.
+            let mut buffered = previous
+                .into_iter()
+                .filter(|entry| entry.buffered)
+                .peekable();
+            if buffered.peek().is_some() {
+                let on_disk: HashSet<_> = state.items.iter().map(|entry| entry.id).collect();
+                for entry in buffered.filter(|entry| !on_disk.contains(&entry.id)) {
+                    self.evict_if_full(state);
+                    state.push_back(entry);
+                }
+                state.file_ready = false;
+            }
             state.observed = Some(observed);
         } else {
             // Preserve buffered records when the path is temporarily absent.
@@ -812,7 +913,7 @@ impl DurableQueue {
 
     fn resolve_legacy_overflow(&self, state: &mut QueueState) {
         if state.legacy_overflow_pending {
-            if let Ok(legacy) = self.ledger.legacy_overflow() {
+            if let Ok(legacy) = self.ledger.legacy_count(REASON_QUEUE_OVERFLOW) {
                 state.overflow = state.overflow.saturating_add(legacy);
                 state.legacy_overflow_pending = false;
                 // The delta cannot be appended under a header that still
@@ -824,25 +925,37 @@ impl DurableQueue {
 
     /// Record the removal of a prefix in one append. A zero-record ack
     /// writes nothing. A distrusted journal is rewritten from memory.
-    fn ack_front(&self, state: &mut QueueState, count: usize, can_write: bool) {
+    fn ack_front(&self, state: &mut QueueState, count: usize) -> io::Result<()> {
         if count == 0 {
-            return;
-        }
-        let protected = state.items.drain(..count).filter(evicted_last).count();
-        state.protected -= protected;
-        state.head_sequence += count as u128;
-        if !can_write {
-            return;
+            return Ok(());
         }
         self.resolve_legacy_overflow(state);
-        if !state.file_ready {
-            self.persist(state);
-            return;
+        let protected = state
+            .items
+            .iter()
+            .take(count)
+            .filter(|e| evicted_last(&e.envelope))
+            .count();
+        if state.file_ready {
+            let mut checkpoint = state.checkpoint();
+            checkpoint.protected -= protected;
+            checkpoint.bulk -= count - protected;
+            let record = format!("{}\n", serde_json::json!({ ACK_KEY: checkpoint }));
+            self.append(state, record.as_bytes())?;
+            state.items.drain(..count);
+            state.protected -= protected;
+        } else {
+            let prefix: Vec<_> = state.items.drain(..count).collect();
+            state.protected -= protected;
+            if let Err(error) = self.rewrite(state, false) {
+                for entry in prefix.into_iter().rev() {
+                    state.items.push_front(entry);
+                }
+                state.protected += protected;
+                return Err(error);
+            }
         }
-        let record = format!("{}\n", serde_json::json!({ ACK_KEY: state.checkpoint() }));
-        if let Err(error) = self.append(state, record.as_bytes()) {
-            self.warn_io("append ack", &error);
-        }
+        Ok(())
     }
 
     fn append(&self, state: &mut QueueState, line: &[u8]) -> io::Result<std::fs::File> {
@@ -875,21 +988,38 @@ impl DurableQueue {
     /// Record a replacement immediately after rename, so a directory-sync
     /// failure keeps that sync pending even when the file itself is ready.
     fn rewrite(&self, state: &mut QueueState, durable: bool) -> io::Result<()> {
+        let capacity_shrink = if state.pending_trim == 0 {
+            state.capacity_shrink
+        } else {
+            let baseline = match state.capacity_shrink {
+                Some(count) => count,
+                None => self.ledger.legacy_count(REASON_CAPACITY_SHRINK)?,
+            };
+            Some(baseline.saturating_add(state.pending_trim as u64))
+        };
         let header = JournalHeader {
             capacity: self.capacity,
             overflow: Some(state.overflow),
+            capacity_shrink,
             legacy_overflow_pending: state.legacy_overflow_pending,
         };
-        let (bytes, file) =
+        let (bytes, observed) =
             persist_to(&self.path, &state.items, header, durable).inspect_err(|_| {
                 state.file_ready = false;
             })?;
+        state.capacity_shrink = capacity_shrink;
+        state.pending_trim = 0;
+        state.buffered_evictions = 0;
+        state.needs_ids = false;
+        for entry in &mut state.items {
+            entry.buffered = false;
+        }
         state.file_lines = state.items.len();
         state.file_ready = true;
         state.directory_sync_pending = true;
         state.rewrites += 1;
         state.rewrite_bytes += u64::try_from(bytes).unwrap_or(u64::MAX);
-        state.observed = Some(ObservedJournal::new(file)?);
+        state.observed = Some(observed);
         if durable {
             self.sync_directory(state)?;
         }
@@ -1043,9 +1173,10 @@ impl QueueSink for FanoutQueue {
         }
         locked.sort_by_key(|(index, _, _)| *index);
         for (_, queue, (state, journal)) in &mut locked {
-            #[cfg(test)]
-            tests::run_bounded_admit_probe(queue);
-            queue.enqueue_locked(state, journal, envelope.clone(), true)?;
+            journal
+                .as_ref()
+                .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
+            queue.enqueue_bounded_locked(state, envelope.clone())?;
         }
         Ok(Admission::Admitted)
     }
@@ -1054,7 +1185,9 @@ impl QueueSink for FanoutQueue {
 /// What replay found in a journal.
 #[derive(Default)]
 struct Loaded {
-    items: VecDeque<TelemetryEnvelope>,
+    needs_ids: bool,
+    capacity_shrink: Option<u64>,
+    items: VecDeque<QueueEntry>,
     lines: usize,
     header_capacity: Option<usize>,
     overflow: Option<u64>,
@@ -1065,8 +1198,10 @@ struct Loaded {
 /// Decode each line independently. Even a complete JSON value needs a
 /// terminating newline before either append path can safely reuse the file.
 fn replay(bytes: &[u8]) -> Loaded {
-    #[derive(Deserialize)]
+    #[derive(Default, Deserialize)]
     struct OfferMetadata {
+        #[serde(default)]
+        loom_queue_id: Uuid,
         loom_queue_live: Option<Checkpoint>,
     }
 
@@ -1083,23 +1218,27 @@ fn replay(bytes: &[u8]) -> Loaded {
         ..Loaded::default()
     };
     let mut remaining: Option<Checkpoint> = None;
+    let mut legacy_suffix = VecDeque::new();
     // From the end, take the newest N of each priority directly, even if
     // an earlier ack was damaged. push_front restores their FIFO order.
     for line in bytes
         .rsplit(|&b| b == b'\n')
         .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
     {
-        let newest = remaining.is_none() && loaded.lines == 0;
-        if let Ok(item) = serde_json::from_slice::<TelemetryEnvelope>(line) {
-            if newest {
-                match serde_json::from_slice::<OfferMetadata>(line) {
-                    Ok(meta) => remaining = meta.loom_queue_live,
-                    Err(_) => loaded.corrupt = true,
-                }
-            }
+        if let Ok(envelope) = serde_json::from_slice::<TelemetryEnvelope>(line) {
+            let metadata: OfferMetadata = serde_json::from_slice(line).unwrap_or_else(|_| {
+                loaded.corrupt = true;
+                OfferMetadata::default()
+            });
+            remaining = remaining.or(metadata.loom_queue_live);
+            let item = QueueEntry {
+                envelope,
+                id: metadata.loom_queue_id,
+                buffered: false,
+            };
             loaded.lines += 1;
             if let Some(counts) = &mut remaining {
-                let left = if evicted_last(&item) {
+                let left = if evicted_last(&item.envelope) {
                     &mut counts.protected
                 } else {
                     &mut counts.bulk
@@ -1108,31 +1247,40 @@ fn replay(bytes: &[u8]) -> Loaded {
                     continue;
                 }
                 *left -= 1;
+                loaded.items.push_front(item);
+            } else {
+                legacy_suffix.push_front(item);
             }
-            loaded.items.push_front(item);
         } else {
             match serde_json::from_slice(line) {
                 Ok(Control::Header(header)) => {
                     loaded.header_capacity = Some(header.capacity);
                     loaded.overflow = header.overflow;
+                    loaded.capacity_shrink = header.capacity_shrink;
                     loaded.legacy_overflow_pending = header.legacy_overflow_pending;
                 }
-                Ok(Control::Ack(checkpoint)) if newest => remaining = Some(checkpoint),
-                Ok(Control::Ack(_)) => {}
+                Ok(Control::Ack(checkpoint)) => remaining = remaining.or(Some(checkpoint)),
                 Err(_) => loaded.corrupt = true,
             }
         }
     }
     if let Some(counts) = remaining {
         loaded.overflow = Some(counts.overflow);
-    } else if let Some(capacity) = loaded.header_capacity {
-        // A legacy journal has no checkpoints. Replay its priority eviction
-        // rule if dead lines are present. A compacted snapshot already fits.
-        if loaded.items.len() > capacity {
-            for item in std::mem::take(&mut loaded.items) {
-                evict_oldest_bulk(&mut loaded.items, capacity);
-                loaded.items.push_back(item);
-            }
+    }
+    // A bare offer after the newest checkpoint is an operation on its live
+    // queue. With no checkpoint this also replays legacy journals and compact
+    // snapshots. Only migrated journals own the resulting overflow count.
+    let capacity = loaded.header_capacity.unwrap_or(usize::MAX).max(1);
+    for entry in legacy_suffix {
+        if evict_oldest_bulk(&mut loaded.items, capacity).is_some() {
+            loaded.overflow = loaded.overflow.map(|count| count.saturating_add(1));
+        }
+        loaded.items.push_back(entry);
+    }
+    for entry in &mut loaded.items {
+        if entry.id.is_nil() {
+            entry.id = Uuid::new_v4();
+            loaded.needs_ids = true;
         }
     }
     loaded
@@ -1167,16 +1315,20 @@ fn sync_parent(path: &Path) -> io::Result<()> {
 /// after recording that the rename succeeded.
 fn persist_to(
     path: &Path,
-    items: &VecDeque<TelemetryEnvelope>,
+    items: &VecDeque<QueueEntry>,
     header: JournalHeader,
     sync_file: bool,
-) -> io::Result<(usize, std::fs::File)> {
+) -> io::Result<(usize, ObservedJournal)> {
     std::fs::create_dir_all(journal_parent(path))?;
     let temporary = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
     let mut buffer = serde_json::to_vec(&serde_json::json!({ HEADER_KEY: header }))?;
     buffer.push(b'\n');
     for item in items {
-        serde_json::to_writer(&mut buffer, item)?;
+        if header.overflow.is_some() {
+            serde_json::to_writer(&mut buffer, &item.journal_offer(None))?;
+        } else {
+            serde_json::to_writer(&mut buffer, &item.envelope)?;
+        }
         buffer.push(b'\n');
     }
     let mut file = std::fs::File::create(&temporary)?;
@@ -1184,8 +1336,9 @@ fn persist_to(
     if sync_file {
         sync_counted(&file)?;
     }
+    let observed = ObservedJournal::new(file)?;
     std::fs::rename(temporary, path)?;
-    Ok((buffer.len(), file))
+    Ok((buffer.len(), observed))
 }
 
 #[cfg(test)]
@@ -1494,7 +1647,7 @@ mod tests {
 
     #[test]
     fn kind_histogram_names_what_fills_the_queue() {
-        let items: VecDeque<TelemetryEnvelope> = (1..=3).map(envelope).collect();
+        let items = (1..=3).map(envelope).map(QueueEntry::new).collect();
         assert_eq!(kind_histogram(&items), "sweep.started=3");
         assert_eq!(kind_histogram(&VecDeque::new()), "");
     }
@@ -1884,8 +2037,7 @@ mod tests {
         queue.push(envelope(1));
         let first = queue.journal_rewrite_stats();
         assert_eq!(first.rewrites, 1, "the first enqueue creates the file");
-        let header_len = usize::try_from(first.bytes).unwrap() - (line_of(1).len() + 1);
-        assert_eq!(header_len, header(capacity, 0).len() + 1);
+        assert_eq!(first.bytes, std::fs::metadata(&queue.path).unwrap().len());
         for i in 2..=8 {
             queue.push(envelope(i));
         }
@@ -1895,15 +2047,18 @@ mod tests {
             first,
             "an ordinary ack appends a record; it rewrites nothing"
         );
-        for i in 9..=24 {
+        for i in 9..=17 {
             queue.push(envelope(i));
         }
-        let compacted = (10..=17).fold(header_len, |bytes, i| bytes + line_of(i).len() + 1);
+        let compacted = std::fs::metadata(&queue.path).unwrap().len();
+        for i in 18..=24 {
+            queue.push(envelope(i));
+        }
         assert_eq!(
             queue.journal_rewrite_stats(),
             JournalRewriteStats {
                 rewrites: 2,
-                bytes: first.bytes + u64_of(compacted)
+                bytes: first.bytes + compacted
             },
             "the one compaction wrote the header and the live queue"
         );
@@ -2018,6 +2173,165 @@ mod tests {
     }
 
     #[test]
+    fn legacy_offers_after_a_checkpoint_replay_on_the_live_queue() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let queue = DurableQueue::open(path.clone(), 2);
+        queue
+            .push_durable(span_envelope(SpanName::RoleAttempt))
+            .unwrap();
+        queue.push_durable(envelope(1)).unwrap();
+        queue.ack(1);
+        // A pre-upgrade append has no queue metadata.
+        let append_legacy = |i| {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            writeln!(file, "{}", line_of(i)).unwrap();
+        };
+        append_legacy(2);
+        assert_eq!(issues(&queue), [1, 2]);
+        append_legacy(3);
+        let reopened = DurableQueue::open(path, 2);
+        assert_eq!(issues(&reopened), [2, 3]);
+        assert_eq!(reopened.dropped_total(), 1);
+    }
+
+    #[test]
+    fn recovering_a_lock_merges_buffered_offers_with_foreign_writes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let lock = journal_lock_path(&path);
+        let other = DurableQueue::open(path.clone(), 8);
+        other.push_durable(envelope(1)).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        let queue = DurableQueue::open(path.clone(), 8);
+        queue.push(envelope(3));
+        std::fs::remove_dir(&lock).unwrap();
+        other.push_durable(envelope(2)).unwrap();
+        assert_eq!(issues(&queue), [1, 2, 3]);
+        queue.push_durable(envelope(4)).unwrap();
+        assert_eq!(issues(&DurableQueue::open(path, 8)), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn buffered_capacity_evictions_survive_adopting_a_full_journal() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let lock = journal_lock_path(&path);
+        let writer = DurableQueue::open(path.clone(), 2);
+        writer.push_durable(envelope(0)).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        let queue = DurableQueue::open(path.clone(), 2);
+        assert!(queue.push_bounded(envelope(99)).is_err());
+        for i in 1..=3 {
+            queue.push(envelope(i));
+        }
+        std::fs::remove_dir(lock).unwrap();
+        writer.push_durable(envelope(4)).unwrap();
+        assert_eq!(issues(&queue), [2, 3]);
+        let recovered = DurableQueue::open(path, 2);
+        assert_eq!(issues(&recovered), [2, 3]);
+        assert_eq!(recovered.dropped_total(), 3);
+    }
+
+    #[test]
+    fn snapshot_ack_survives_another_writers_compaction() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let sender = DurableQueue::open(path.clone(), 2);
+        sender
+            .push_durable(span_envelope(SpanName::RoleAttempt))
+            .unwrap();
+        let snapshot = sender.peek_snapshot(1);
+        let writer = DurableQueue::open(path.clone(), 2);
+        for n in 1..=6 {
+            writer.push_durable(envelope(n)).unwrap();
+        }
+        assert!(writer.journal_rewrite_stats().rewrites > 0);
+        sender.ack_snapshot(&snapshot, 1);
+        assert_eq!(issues(&DurableQueue::open(path, 2)), [6]);
+    }
+
+    #[test]
+    fn a_smaller_handle_records_only_committed_capacity_trims() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        std::fs::write(loss_ledger_path(&path), r#"{"capacity_shrink":7}"#).unwrap();
+        let large = DurableQueue::open(path.clone(), 8);
+        let small = DurableQueue::open(path.clone(), 2);
+        for i in 1..=4 {
+            large.push_durable(envelope(i)).unwrap();
+        }
+        assert_eq!(issues(&small), [3, 4]);
+        large.push_durable(envelope(5)).unwrap();
+        assert_eq!(issues(&small), [4, 5]);
+        let reopened = DurableQueue::open(path.clone(), 8);
+        assert_eq!(issues(&reopened), [1, 2, 3, 4, 5]);
+        assert_eq!(reopened.dropped_total(), 7);
+
+        let temp = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+        assert!(small.push_durable(envelope(6)).is_err());
+        assert_eq!(DurableQueue::open(path.clone(), 8).dropped_total(), 7);
+        std::fs::remove_dir(temp).unwrap();
+        small.push_durable(envelope(7)).unwrap();
+        let reopened = DurableQueue::open(path.clone(), 8);
+        assert_eq!(issues(&reopened), [6, 7]);
+        assert_eq!(reopened.dropped_by_reason().get(REASON_CAPACITY_SHRINK), Some(&10));
+        assert_eq!(reopened.dropped_by_reason().get(REASON_QUEUE_OVERFLOW), Some(&2));
+        prepare_rollback(&path).unwrap();
+        prepare_rollback(&path).unwrap();
+        let restored = LossLedger::open(loss_ledger_path(&path)).by_reason();
+        assert_eq!(restored.get(REASON_CAPACITY_SHRINK), Some(&10));
+        assert_eq!(restored.get(REASON_QUEUE_OVERFLOW), Some(&2));
+    }
+
+    #[test]
+    fn a_failed_ack_rewrite_leaves_the_exported_prefix_retryable() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let writer = DurableQueue::open(path.clone(), 8);
+        let sender = DurableQueue::open(path.clone(), 2);
+        for i in 1..=3 {
+            writer.push_durable(envelope(i)).unwrap();
+        }
+        let snapshot = sender.peek_snapshot(1);
+        let temp = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+        assert!(sender.try_ack_snapshot(&snapshot, 1).is_err());
+        assert_eq!(issues(&sender), [2, 3]);
+        assert_eq!(issues(&writer), [1, 2, 3]);
+        std::fs::remove_dir(temp).unwrap();
+        assert_eq!(sender.try_ack_snapshot(&snapshot, 1).unwrap(), 1);
+        assert_eq!(issues(&writer), [3]);
+        assert_eq!(writer.dropped_total(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_journal_keeps_the_configured_loss_ledger_through_rollback() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("spool.jsonl");
+        let alias = dir.path().join("configured.jsonl");
+        std::fs::write(&path, format!("{}\n", line_of(1))).unwrap();
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        let ledger = loss_ledger_path(&alias);
+        std::fs::write(&ledger, r#"{"queue_overflow":7,"status_400":2}"#).unwrap();
+        let queue = DurableQueue::open(alias.clone(), 1);
+        assert_eq!(queue.dropped_total(), 9);
+        queue.push_durable(envelope(2)).unwrap();
+        prepare_rollback(&alias).unwrap();
+        assert_eq!(LossLedger::open(ledger).total(), 10);
+        let upgraded = DurableQueue::open(alias, 1);
+        assert_eq!(issues(&upgraded), [2]);
+        assert_eq!(upgraded.dropped_total(), 10);
+    }
+
+    #[test]
     fn overlapping_handles_keep_both_durable_offers_below_capacity() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("q.jsonl");
@@ -2042,10 +2356,10 @@ mod tests {
         let snapshot = first.peek_snapshot(1);
         let second = DurableQueue::open(path.clone(), 8);
         second.ack(1);
-        second.push_durable(envelope(2)).unwrap();
+        second.push_durable(snapshot.envelopes[0].clone()).unwrap();
 
         first.ack_snapshot(&snapshot, 1);
-        assert_eq!(issues(&DurableQueue::open(path, 8)), [2]);
+        assert_eq!(issues(&DurableQueue::open(path, 8)), [1]);
     }
 
     #[test]

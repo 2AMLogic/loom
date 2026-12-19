@@ -11,19 +11,14 @@
 //! missing file is a fresh start, an unreadable one defers persistence with
 //! a WARN) and rewritten atomically (temp + rename, the same pattern
 //! [`super::queue::persist_to`] uses) on every [`LossLedger::record_losses`]:
-//! a file sync and a directory sync per write. Every reason here is rare — a
-//! refused batch, a trimmed reopen — so a full-file write per event is fine.
+//! a file sync and a directory sync per update for exporter-reported losses.
 //!
-//! [`REASON_QUEUE_OVERFLOW`] is the exception and is no longer written here
-//! (#16738): a queue that sits at capacity evicts once per record, and a
-//! ledger write per eviction was two syncs per record on fleet hosts. The
-//! queue journal carries that count in its header and each checkpoint, and
-//! [`super::queue::DurableQueue::dropped_by_reason`] joins the two. The key
-//! may still sit in a ledger file written before that; a daemon reading a
-//! journal of the current format ignores it.
+//! The journal checkpoints [`REASON_QUEUE_OVERFLOW`] and commits
+//! [`REASON_CAPACITY_SHRINK`] in the same replacement as a capacity trim.
+//! Historical values remain in the ledger for migration. Once the journal
+//! owns a reason its absolute count takes precedence, including on restart.
 //!
-//! `dropped_total` in `host.export` sums the other ledger reasons with that count, so
-//! the counter is durable across restarts, and `dropped_by_reason` carries
+//! `dropped_total` in `host.export` sums both sources and `dropped_by_reason` carries
 //! the joined map. See `defaults/docs/telemetry-schema.md` § `host.export`
 //! for the reader contract.
 
@@ -139,18 +134,14 @@ impl LossLedger {
 
     /// Refresh the legacy baseline before the journal takes ownership.
     /// A failed read leaves the migration pending.
-    pub(super) fn legacy_overflow(&self) -> io::Result<u64> {
+    pub(super) fn legacy_count(&self, reason: &str) -> io::Result<u64> {
         let mut guard = self.lock();
         guard.persisted = read_counts(&self.path)?;
-        let overflow = guard
-            .persisted
-            .get(REASON_QUEUE_OVERFLOW)
-            .copied()
-            .unwrap_or(0);
+        let count = guard.persisted.get(reason).copied().unwrap_or(0);
         if let Err(error) = self.persist_pending(&mut guard) {
             self.warn_write(error);
         }
-        Ok(overflow)
+        Ok(count)
     }
 
     /// Add `count` losses under `reason`, persisting atomically.
@@ -207,16 +198,22 @@ impl LossLedger {
             .fold(0u64, u64::saturating_add)
     }
 
-    /// Include the journal's overflow exactly once. The legacy key must
-    /// remain available if the journal migration needs to be retried.
-    pub(super) fn total_with_overflow(&self, overflow: u64) -> u64 {
+    /// Count each journal-owned reason once, including during migration.
+    pub(super) fn total_with_journal_losses(
+        &self,
+        overflow: u64,
+        capacity_shrink: Option<u64>,
+    ) -> u64 {
         let counts = self.lock();
         counts
             .persisted
             .iter()
             .chain(&counts.pending)
             .filter(|(key, _)| key.as_str() != REASON_QUEUE_OVERFLOW)
-            .fold(overflow, |total, (_, n)| total.saturating_add(*n))
+            .filter(|(key, _)| capacity_shrink.is_none() || key.as_str() != REASON_CAPACITY_SHRINK)
+            .fold(overflow.saturating_add(capacity_shrink.unwrap_or(0)), |total, (_, n)| {
+                total.saturating_add(*n)
+            })
     }
 
     /// A clone of the by-reason counts, for `host.export`'s
@@ -240,14 +237,21 @@ fn persist(path: &std::path::Path, counts: &BTreeMap<String, u64>) -> std::io::R
     crate::fs_util::write_atomic(path, body.as_bytes(), crate::fs_util::AtomicOpts::default())
 }
 
-/// Write the authoritative journal count back for a previous daemon. Refuse
+/// Write authoritative journal counts back for a previous daemon. Refuse
 /// to replace an unreadable ledger, which might hold other loss reasons.
-pub(super) fn restore_overflow(path: &std::path::Path, overflow: u64) -> std::io::Result<()> {
+pub(super) fn restore_journal_losses(
+    path: &Path,
+    overflow: u64,
+    capacity_shrink: Option<u64>,
+) -> io::Result<()> {
     let mut counts = read_counts(path)?;
     if overflow != 0 {
         counts.insert(REASON_QUEUE_OVERFLOW.to_string(), overflow);
     } else {
         counts.remove(REASON_QUEUE_OVERFLOW);
+    }
+    if let Some(shrink) = capacity_shrink {
+        counts.insert(REASON_CAPACITY_SHRINK.to_string(), shrink);
     }
     persist(path, &counts)
 }

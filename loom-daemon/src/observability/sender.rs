@@ -77,15 +77,27 @@ pub async fn try_flush<E: Exporter>(
     batch_size: usize,
     status: &ExportStatus,
 ) -> FlushOutcome {
-    let snapshot = queue.peek_snapshot(batch_size);
+    let snapshot = match queue.try_peek_snapshot(batch_size) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            status.record_failure(&format!("reading export queue: {error}"));
+            return FlushOutcome::Failed;
+        }
+    };
     let batch = &snapshot.envelopes;
     if batch.is_empty() {
         return FlushOutcome::Empty;
     }
     let outcome = exporter.emit_batch_outcome(batch).await;
     let acknowledged = outcome.acknowledged.min(batch.len());
-    queue.ack_snapshot(&snapshot, acknowledged);
-    if !outcome.lost.is_empty() {
+    let removed = match queue.try_ack_snapshot(&snapshot, acknowledged) {
+        Ok(removed) => removed,
+        Err(error) => {
+            status.record_failure(&format!("acknowledging export queue: {error}"));
+            return FlushOutcome::Failed;
+        }
+    };
+    if removed > 0 && !outcome.lost.is_empty() {
         // Fail loud (Issue #11527): every permanently lost envelope is
         // counted durably by reason, and the flush says so — one line naming
         // the reasons and counts, not a silent ack-and-continue.
@@ -353,6 +365,74 @@ mod tests {
         assert!(snapshot.last_success_at.is_none());
         assert_eq!(snapshot.consecutive_failures, 0);
         assert_eq!(snapshot.records_exported, 0);
+    }
+
+    #[tokio::test]
+    async fn unavailable_journal_is_a_failed_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        DurableQueue::open(path.clone(), 8)
+            .push_durable(envelope())
+            .unwrap();
+        let lock = dir.path().join("q.jsonl.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        let queue = DurableQueue::open(path, 8);
+        let exporter = FakeExporter::new(true);
+        let status = status_cell();
+        assert_eq!(try_flush(&queue, &exporter, 1, &status).await, FlushOutcome::Failed);
+        assert_eq!(exporter.call_count.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir(lock).unwrap();
+        assert_eq!(try_flush(&queue, &exporter, 1, &status).await, FlushOutcome::Sent(1));
+    }
+
+    #[tokio::test]
+    async fn foreign_tail_offers_during_rejection_advance_each_acknowledged_record() {
+        use crate::observability::exporter::BatchOutcome;
+
+        struct RejectAndAppend {
+            queue: DurableQueue,
+            attempts: Mutex<Vec<String>>,
+        }
+
+        impl Exporter for RejectAndAppend {
+            async fn emit_batch(&self, _: &[TelemetryEnvelope]) -> Result<(), ExportError> {
+                unreachable!("sender calls emit_batch_outcome")
+            }
+
+            async fn emit_batch_outcome(&self, batch: &[TelemetryEnvelope]) -> BatchOutcome {
+                let mut attempts = self.attempts.lock().unwrap();
+                attempts.push(batch[0].host_id.clone());
+                let mut next = envelope();
+                next.host_id = attempts.len().to_string();
+                self.queue.push_durable(next).unwrap();
+                BatchOutcome {
+                    acknowledged: 1,
+                    lost: [("status_400".into(), 1)].into(),
+                    ..BatchOutcome::default()
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let queue = DurableQueue::open(path.clone(), 16);
+        let mut first = envelope();
+        first.host_id = "0".into();
+        queue.push_durable(first).unwrap();
+        let exporter = RejectAndAppend {
+            queue: DurableQueue::open(path.clone(), 16),
+            attempts: Mutex::new(Vec::new()),
+        };
+        let status = status_cell();
+        for _ in 0..4 {
+            assert_eq!(try_flush(&queue, &exporter, 1, &status).await, FlushOutcome::Sent(1));
+        }
+        assert_eq!(*exporter.attempts.lock().unwrap(), ["0", "1", "2", "3"]);
+        let reopened = DurableQueue::open(path, 16);
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(reopened.peek_batch(1)[0].host_id, "4");
+        assert_eq!(reopened.dropped_by_reason().get("status_400"), Some(&4));
     }
 
     #[tokio::test]
