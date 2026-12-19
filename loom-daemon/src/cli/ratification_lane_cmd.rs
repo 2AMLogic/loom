@@ -320,28 +320,30 @@ pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
     use crate::comment_trust::TrustPolicy;
     use crate::forge_identity::{FleetLogins, Roster};
 
-    let matches_repo = |path: &Path| {
+    let matching_origin = |path: &Path| {
         crate::credential_preflight::nwo_from_git_remote(path)
-            .is_some_and(|origin| origin.eq_ignore_ascii_case(nwo))
+            .filter(|origin| origin.eq_ignore_ascii_case(nwo))
+            .map(|origin| (path.to_path_buf(), origin))
     };
-    let workspace = if matches_repo(root) {
-        Some(root.to_path_buf())
-    } else {
+    let workspace = matching_origin(root).or_else(|| {
         crate::workspace_registry::WorkspaceRegistry::load_default_or_warn(
             "ratification-lane status",
             module_path!(),
         )
         .roots()
-        .into_iter()
-        .find(|path| matches_repo(path))
+        .iter()
+        .find_map(|path| matching_origin(path))
+    });
+    // Use the same origin spelling as the tick. The invoking directory can
+    // still route reads for an unregistered repo, using the default trust rules.
+    let (root, nwo) = workspace
+        .as_ref()
+        .map_or((root, nwo), |(root, origin)| (root.as_path(), origin.as_str()));
+    let policy = if workspace.is_some() {
+        TrustPolicy::for_root(root)
+    } else {
+        TrustPolicy::new(FleetLogins::of(&Roster::default()), None, Vec::new())
     };
-    // The invoking directory can still route reads for an unregistered repo.
-    // Its local trust extensions and attempt ledger belong to its own origin.
-    let root = workspace.as_deref().unwrap_or(root);
-    let policy = workspace.as_deref().map_or_else(
-        || TrustPolicy::new(FleetLogins::of(&Roster::default()), None, Vec::new()),
-        TrustPolicy::for_root,
-    );
     let source = GhPrSource::new(root, nwo, &policy);
     let record = source
         .pr_record(pr)
@@ -350,7 +352,7 @@ pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
         .marker_comments(pr)
         .map_err(|why| anyhow!("{nwo}#{pr}: {why}"))?;
     let path = ledger_path(root);
-    let local = workspace.as_deref().map(|root| LocalLane {
+    let local = workspace.is_some().then(|| LocalLane {
         config: Config::from_effective(&crate::config_resolver::resolve_effective_config(root)),
         ledger: crate::role_runner::ratification_attempts::load(&path),
     });

@@ -161,7 +161,9 @@ const CURRENT_PR: &str = concat!(
 static CLAUSE: LazyLock<Regex> = LazyLock::new(|| {
     let act =
         r"ratif\w*[^.\n]{0,80}\b(merge|merging|merged|approv\w*|operator(?:['’]s)?\s+ratif\w*)\b";
-    let subject = format!(r"(?:\b(?:merge\s+of|merging)\s+{CURRENT_PR}|{CURRENT_PR}['’]s\s+merge)");
+    let subject = format!(
+        r"(?:\b(?:merge\s+of|merging)\s+{CURRENT_PR}|{CURRENT_PR}['’]s\s+merge|\bon\s+merge,?\s+{CURRENT_PR})"
+    );
     compile(&format!(
         r"{act}|{subject}\s+(?:ratifies|will\s+ratify|is\s+the\s+ratification)\b"
     ))
@@ -470,20 +472,27 @@ struct ReviewRequirement {
 }
 
 impl ReviewRequirement {
-    /// Accumulate the paragraph's same-PR evidence. Return whether this
-    /// particular review clause belongs to another PR.
+    /// Accumulate requirements for this PR and identify clauses about another
+    /// PR. Reviews and references such as "when it is merged" can refer back
+    /// to a previously named PR.
     fn observe(&mut self, part: &str) -> bool {
         static PAIR: LazyLock<Regex> = LazyLock::new(|| compile(KEY_REVIEWS));
+        static MERGE_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+            compile(
+                r"\b(?:(?:it|that\s+(?:pr|pull\s+request))\s+(?:merges|(?:is|gets)\s+merged)|its\s+merge)\b",
+            )
+        });
         let own = OWN_PR.is_match(part);
-        if own || OTHER_PR.is_match(part) {
-            self.other_pr = !own;
+        let names_other_pr = !own && OTHER_PR.is_match(part);
+        if own || names_other_pr {
+            self.other_pr = names_other_pr;
         }
         let pair = PAIR.is_match(part);
         if !self.other_pr {
             self.pair |= pair;
             self.own_merge_or_pr |= own || MERGE.is_match(part);
         }
-        self.other_pr && pair
+        names_other_pr || (self.other_pr && (pair || MERGE_REFERENCE.is_match(part)))
     }
 }
 
@@ -495,22 +504,26 @@ fn declares_in_block(
 ) -> bool {
     static COORDINATION: LazyLock<Regex> =
         LazyLock::new(|| compile(r";|,\s*(?:and|while)\s+|\s+\b(?:but|whereas)\s+"));
+    // "When that PR merges" names the future merge. An exception or
+    // prerequisite can leave the current PR's obligation ambiguous.
+    static DEFERRAL_QUALIFIER: LazyLock<Regex> =
+        LazyLock::new(|| compile(r"\b(?:if|unless|provided|except|without)\b"));
     let mut previous = "";
     for sentence in sentences(text) {
-        let mut deferred_reviews = false;
+        let mut deferred = false;
         let mut independent_act = false;
         for part in COORDINATION.split(sentence) {
-            if reviews.observe(part) && !conditional {
-                deferred_reviews = true;
+            if reviews.observe(part) && !conditional && !DEFERRAL_QUALIFIER.is_match(part) {
+                deferred = true;
             } else {
                 independent_act |=
                     merge_act(part.trim(), previous, conditional, reviews.other_pr, status);
             }
         }
-        // An unqualified denial must cover the whole sentence. When some
-        // wording belongs to a future PR's reviews, check the remaining
-        // clauses for a separate declaration about this merge.
-        let holds = if deferred_reviews {
+        // Scope a later PR's ratifying act and reviews to that PR. Check
+        // independent clauses for a declaration about this merge. A complete
+        // denial still needs the whole-sentence check for ambiguous periods.
+        let holds = if deferred && !EXPLICIT_DEFERRAL.is_match(sentence) {
             independent_act
         } else {
             merge_act(sentence, previous, conditional, reviews.other_pr, status)
@@ -530,16 +543,17 @@ fn merge_act(
     other_pr: bool,
     status: &Regex,
 ) -> bool {
-    static RATIFY_WITH_CONSENT: LazyLock<Regex> = LazyLock::new(|| {
+    static RATIFY_WITH_OPERATOR_APPROVAL: LazyLock<Regex> = LazyLock::new(|| {
         compile(concat!(
             r"\b(?:ratifies|ratify)\b[^.\n]{0,80}",
-            r"\b(?:operator['’]s\s+consent|consent\s+of\s+the\s+operator)\b",
+            r"\b(?:operator['’]s\s+(?:consent|sign[- ]off)",
+            r"|(?:consent|sign[- ]off)\s+of\s+the\s+operator)\b",
         ))
     });
-    let consent = !other_pr
-        && RATIFY_WITH_CONSENT.is_match(passage)
+    let operator_approval = !other_pr
+        && RATIFY_WITH_OPERATOR_APPROVAL.is_match(passage)
         && (OWN_PR.is_match(passage) || MERGE.is_match(passage));
-    if !CLAUSE.is_match(passage) && !consent {
+    if !CLAUSE.is_match(passage) && !operator_approval {
         return false;
     }
     if conditional || !EXPLICIT_DEFERRAL.is_match(passage) {

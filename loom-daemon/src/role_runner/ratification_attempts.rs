@@ -216,7 +216,7 @@ impl AttemptRecord {
     fn is(&self, repo: &str, pr: u64, head_sha: &str, key: Key) -> bool {
         self.pr == pr
             && self.key == key.wire()
-            && self.repo == repo
+            && self.repo.eq_ignore_ascii_case(repo)
             && self.head_sha.eq_ignore_ascii_case(head_sha)
     }
 

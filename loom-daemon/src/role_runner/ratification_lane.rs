@@ -3237,7 +3237,11 @@ pub struct MarkerFound {
 
 impl MarkerFound {
     pub(crate) fn on_pr(&self, block_id: &str) -> bool {
-        self.block.as_deref().is_none_or(|block| block == block_id)
+        // GitHub owner and repository names are case-insensitive. The PR
+        // number still has to match the marker exactly.
+        self.block
+            .as_deref()
+            .is_none_or(|block| block.eq_ignore_ascii_case(block_id))
     }
 }
 
@@ -5343,6 +5347,52 @@ cat "${{0%/*}}/$body"
         assert!(from_target.contains("LANE: off"), "{from_target}");
         assert!(from_target.contains("ee: MISSING"), "{from_target}");
         assert_eq!(report(), from_target);
+        assert_eq!(status_from_cwd(caller.path(), Some("O/R"), 7).unwrap(), from_target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_matches_completed_keys_and_attempts_across_repo_casing() {
+        use crate::cli::ratification_lane_cmd::status_from_cwd;
+        use crate::role_runner::ratification_attempts::{AttemptRecord, Ledger};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_status_checkout(root, "o/r");
+        enable_status_lane(root);
+        let comments = json!([{
+            "id": 11, "user": {"login":"ee-reviewer", "type":"User"}, "author_association":"MEMBER",
+            "created_at":"2026-12-18T12:00:00Z", "html_url":"https://example.test/comment/11",
+            "body":format!("<!-- RATIFY-KEY: ee verdict=approve block=O/r#7 sha={SHA} reviewer=ee-session date=2026-12-18 -->")
+        }, {
+            "id": 12, "user": {"login":"market-reviewer", "type":"User"}, "author_association":"MEMBER",
+            "created_at":"2026-12-18T12:01:00Z", "html_url":"https://example.test/comment/12",
+            "body":format!("<!-- RATIFY-KEY: market verdict=competitive block=o/R#7 sha={SHA} reviewer=market-session date=2026-12-18 -->")
+        }]);
+        let mut ledger = Ledger::default();
+        let now = chrono::Utc::now();
+        for (repo, seconds_ago) in ["o/R", "O/r", "O/R"].into_iter().zip(0..) {
+            ledger.record(AttemptRecord {
+                repo: repo.into(),
+                pr: 7,
+                head_sha: SHA.into(),
+                key: "ee".into(),
+                class: "output_missing".into(),
+                at: now - chrono::TimeDelta::seconds(seconds_ago),
+            });
+        }
+        ratification_attempts::save(&ratification_attempts::ledger_path(root), &ledger).unwrap();
+
+        let gh = write_pass_gh(root, &comments.to_string());
+        let _routing = lane_routing(root, gh);
+        let reader = fixture_reader(root);
+        let _store = crate::forge_etag_store::install_test_route(move |_| reader.clone());
+
+        let report = status_from_cwd(root, Some("o/r"), 7).unwrap();
+        assert!(report.contains("GATE: PASS"), "{report}");
+        assert!(report.contains("ee: CAPPED") && report.contains("3/3"), "{report}");
+        assert!(!report.contains("LANE:"), "{report}");
+        assert_eq!(status_from_cwd(root, Some("O/R"), 7).unwrap(), report);
     }
 
     #[cfg(unix)]
@@ -5357,6 +5407,18 @@ cat "${{0%/*}}/$body"
             (
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 deferred,
+                "clear",
+                "LANE: not eligible",
+            ),
+            (
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "Status: Proposed. On merge, this PR ratifies the record with the operator's sign-off.",
+                "eligible",
+                "selection would dispatch: ee, market",
+            ),
+            (
+                "cccccccccccccccccccccccccccccccccccccccc",
+                "Status: Partially Ratified. Ratification is a separate, operator-approved PR that flips this status line. The remaining rows are ratified when that later PR is merged.",
                 "clear",
                 "LANE: not eligible",
             ),

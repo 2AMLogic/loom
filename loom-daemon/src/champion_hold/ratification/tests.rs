@@ -133,6 +133,10 @@ fn the_merge_of_this_pr_can_be_the_subject_of_the_declaration() {
         "The merge of the pull request that carries it will ratify the decision.",
         "After both checks, merging the change ratifies this record with the operator’s consent.",
         "This PR ratifies the decision with the consent of the operator.",
+        "On merge, this PR ratifies the record with the operator's sign-off.",
+        "On merge, this PR ratifies the record with the operator's consent.",
+        "On merge, this PR ratifies the record.",
+        "This PR ratifies the decision with the operator’s sign-off.",
         "The merge of this pull request\nratifies the record.",
         "This PR’s merge will ratify the record.",
     ] {
@@ -144,6 +148,8 @@ fn the_merge_of_this_pr_can_be_the_subject_of_the_declaration() {
     for clause in [
         "The merge of a later PR ratifies the record.",
         "The merge of this PR documents who ratified the record last year.",
+        "On merge, this PR records the operator's sign-off from last year.",
+        "The merge of a later PR ratifies the record with the operator's sign-off.",
         "Merging the PR that carries this record documents who ratified it last year.",
         "The merge of a later PR ratifies the record with the operator's consent.",
         "The board ratifies the annual plan with the operator's consent.",
@@ -152,6 +158,28 @@ fn the_merge_of_this_pr_can_be_the_subject_of_the_declaration() {
             &format!("Status: Proposed\n\n{clause}"),
             &Config::default()
         ));
+    }
+}
+
+#[test]
+fn ratifying_acts_belong_to_the_pr_they_name() {
+    let later = "The remaining rows are ratified when that later PR is merged";
+    let current = "on merge, this PR ratifies the record with the operator's sign-off";
+    for (wording, act) in [
+        (later.to_string(), Action::None),
+        ("The remaining rows are ratified when it is merged".to_string(), Action::None),
+        (format!("{later}, but {current}"), Action::Hold),
+        (format!("{current}, while {later}"), Action::Hold),
+        (format!("{later}. {current}"), Action::Hold),
+        (format!("{later} unless the operator approves the record earlier"), Action::Hold),
+        (format!("{later}, while this PR updates the appendix"), Action::None),
+    ] {
+        let body = format!("Status: Partially Ratified.\n\n{DR_DEFERRAL}. {wording}.");
+        for width in [40, 72, 120] {
+            let body = soft_wrapped(&body, width);
+            let verdict = scan(&[file(PARTIAL_DR, "modified", Some(&body))], &Config::default());
+            assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), act, "{body}");
+        }
     }
 }
 
