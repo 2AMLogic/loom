@@ -7,7 +7,6 @@ use super::{
     LaunchError, Options,
 };
 use std::{
-    ffi::OsString,
     io::{Seek, SeekFrom, Write as _},
     path::PathBuf,
     process::{Command, Stdio},
@@ -69,13 +68,8 @@ impl Harness {
             Self::Kimi => "kimi",
         }
     }
-    /// Build the harness's [`Command`]. `scope_prefix` is the per-launch
-    /// containment wrap the dispatcher decided (`agent_scope::Scope`), or
-    /// `None` on a host without a systemd `--user` manager; it is applied
-    /// HERE, where the `Command` is born, so the prompt pipe and every env
-    /// set below are systemd-run's own and reach the harness unchanged
-    /// (#16272).
-    #[allow(clippy::too_many_arguments)] // one launch shape; each argument is a distinct launch fact
+    /// Build the harness command with its per-launch containment scope. The
+    /// caller logs the scope decision alongside the launch record (#16272).
     pub fn command(
         self,
         options: &Options,
@@ -84,8 +78,7 @@ impl Harness {
         prompt: Option<&str>,
         root: &std::path::Path,
         guarded: bool,
-        scope_prefix: Option<&[OsString]>,
-    ) -> Result<Command, LaunchError> {
+    ) -> Result<(Command, agent_scope::Scope), LaunchError> {
         let bin_key = match self {
             Self::Pi => "LOOM_PI_BIN",
             Self::OpenCode => "LOOM_OPENCODE_BIN",
@@ -95,7 +88,8 @@ impl Harness {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.name().into());
-        let mut command = agent_scope::command_for(scope_prefix, &bin);
+        let scope = agent_scope::Scope::resolve(root, &bin);
+        let mut command = scope.command(&bin);
         // The daemon assigned this unit to this launch. A nested worker needs its own.
         command.env_remove("LOOM_AGENT_SCOPE_UNIT");
         let cwd = std::env::current_dir().map_err(|e| LaunchError::config(e.to_string()))?;
@@ -365,6 +359,6 @@ impl Harness {
             }
         }
         command.env("LOOM_MODEL", &selection.model);
-        Ok(command)
+        Ok((command, scope))
     }
 }

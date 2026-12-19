@@ -22,11 +22,15 @@ This layer adds exactly these things:
 
 | Addition | Detail |
 |---|---|
-| OpenAI Codex CLI | `@openai/codex` installed via npm, pinned to a specific version (`CODEX_VERSION` build arg), version-checked at build time against the runtime-adapter floor — `codex >= 0.146.0` per [`.loom/docs/runtime-adapters.md`](../../.loom/docs/runtime-adapters.md). A pin bump that regresses below the floor fails the build. |
-| Node.js + npm | Codex CLI's only distribution channel is npm, so a Node runtime is a genuine transitive dependency — installed from the official upstream tarball (checksum-verified), not `apt-get install nodejs npm`, which pulls Ubuntu's entire Debian-packaged build-from-source dependency chain for a footprint this image never uses. |
+| OpenAI Codex CLI | Native standalone package installed via OpenAI's official release-verified `install.sh` (`https://releases.openai.com/codex` with GitHub Releases `openai/codex` fallback — no Node.js or `npm`), pinned to `CODEX_VERSION`, unpacked under `/home/loom/.codex/packages/standalone` (outside `/home/loom/.codex-profile`) with `codex` and `codex-code-mode-host` linked into `/home/loom/.local/bin`. Version-checked at build time against both the pinned `CODEX_VERSION` and the runtime-adapter floor — `codex >= 0.146.0` per [`.loom/docs/runtime-adapters.md`](../../.loom/docs/runtime-adapters.md). |
 | tmux-server entrypoint | `tini` (PID 1) → a thin entrypoint script that starts (or resumes) a detached tmux session named `session`, then blocks forever. This is what makes the container *persistent* — see "Entrypoint behavior" below. |
 | `CODEX_HOME` convention | `ENV CODEX_HOME=/home/loom/.codex-profile` — an empty, read-write directory owned by uid `1000` at build time. A per-account Codex profile volume binds over this path at container-start time (Phase 2's session lifecycle); it is never baked with content. |
-| `uv` + `UV_PROJECT_ENVIRONMENT` | Pinned static `uv` binary (multi-arch, from `ghcr.io/astral-sh/uv`) so Judge/Auditor sessions can `uv run pytest` a Python repo; `python3` and `git` already come from loom-worker. `UV_PROJECT_ENVIRONMENT=/tmp/loom-uv-venv` (and `UV_CACHE_DIR=/tmp/loom-uv-cache`) keep uv's venv out of the mounted checkout, whose `.venv` may be a macOS one. `/tmp` is chosen because private-workspace containers run `--read-only --user 1000:1000` with only `/tmp` and the workspace volume writable. The env dir is shared by all projects in the container, so uv recreates it when switching repos. These image defaults serve the non-private shape; a private-workspace seat overrides `UV_CACHE_DIR` (plus `GH_CACHE_DIR` and the Loom state dirs) to `/workspace/cache/*` at container create (#14929) — the seat's 512 MB `/tmp` tmpfs otherwise filled with multi-day caches. Only the per-container venv stays on `/tmp`. |
+| `uv` + `UV_PROJECT_ENVIRONMENT` | Pinned static `uv` binary (multi-arch, from `ghcr.io/astral-sh/uv`) so Judge/Auditor sessions can `uv run pytest` a Python repo; `python3` and `git` already come from loom-worker. `UV_PROJECT_ENVIRONMENT=/tmp/loom-uv-venv` (and `UV_CACHE_DIR=/tmp/loom-uv-cache`) keep uv's venv out of the mounted checkout, whose `.venv` may be a macOS one. `/tmp` is the image default for the non-private host-mounted shape (where `/workspace` is the checkout itself). A private-workspace seat overrides `UV_CACHE_DIR` and `UV_PROJECT_ENVIRONMENT` (`/workspace/cache/uv-venv`, outside `/workspace/repo` and on the same volume as `/workspace/cache/uv` so `uv` hardlinks packages instead of copying 330+ MiB onto `/tmp`), plus `GH_CACHE_DIR` and the Loom state dirs, to `/workspace/cache/*` at container create (#14929) — keeping the seat's 512 MB `/tmp` tmpfs clear; a step's own scratch is pointed at `/workspace/cache/<role>-<issue>.<id>` too, for the same reason (#17174, `defaults/docs/private-session-dispatch.md` → "A step's scratch directory"). |
+
+On the next job admission after a host daemon update, Loom frees the legacy
+`/tmp/loom-uv-venv` under the idle private seat's lease and sets
+`UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv` on the Docker exec. The
+running container can keep using its existing worker binary.
 
 **Zero secrets in this image**, same guarantee as the base image — verified
 by [`test-image.sh`](test-image.sh)'s `docker history` scan (extended with
@@ -153,10 +157,13 @@ ENV CODEX_HOME=/home/loom/.codex-profile
 ```
 
 Empty at build time — a mount point, not baked content, following the same
-pattern the base image already uses for `/home/loom/.loom/tokens`. A
-per-account Codex profile volume (owning that account's `auth.json` refresh
-chain — see ADR-0017 Decision 1) binds over this path at container-start
-time:
+pattern the base image already uses for `/home/loom/.loom/tokens`. The
+standalone Codex package itself lives separately under
+`/home/loom/.codex/packages/standalone` on the immutable rootfs (with symlinks
+in `/home/loom/.local/bin`), so binding a per-account Codex profile volume
+(owning that account's `auth.json` refresh chain — see ADR-0017 Decision 1)
+over `/home/loom/.codex-profile` at container-start time never shadows the
+installed binary:
 
 ```bash
 docker run -d --name codex-session-<account> \
@@ -238,19 +245,15 @@ repository in `autonomous.dockerImageRetention.trackedRepos` so its old
 tags are pruned per `keepLastN`.
 
 **OpenCode seats need the CLI in the derived image (issue #14370).** This
-image installs the Codex CLI and inherits Claude Code from the base; it
-installs **no** OpenCode CLI. `loom-daemon accounts session start <name>
---provider opencode` therefore refuses the stock image, and the plumbing never
-installs the CLI for you. A derived image serving OpenCode seats installs it at
-the version `.loom/docs/guardrail-parity-native.md` records as tested — the
-same pin `docker/native/Dockerfile` and `.github/workflows/harness-pins.yml`
-carry — under the user-owned npm prefix this image sets:
-
-```dockerfile
-FROM ghcr.io/2amlogic/loom-worker-session:<version>
-RUN npm install -g "opencode-ai@<OPENCODE_VERSION>" \
-    && npm cache clean --force && rm -rf /home/loom/.npm
-```
+image installs the native standalone Codex CLI (with no Node.js / `npm`) and
+inherits Claude Code from the base; it installs **no** OpenCode CLI.
+`loom-daemon accounts session start <name> --provider opencode` therefore
+refuses the stock image, and the plumbing never installs the CLI for you. A
+derived image serving OpenCode seats installs Node.js + `npm` (following the
+checksum-verified tarball pattern in `docker/native/Dockerfile`) and
+`opencode-ai@<OPENCODE_VERSION>` at the version
+`.loom/docs/guardrail-parity-native.md` records as tested — the same pin
+`docker/native/Dockerfile` and `.github/workflows/harness-pins.yml` carry.
 
 `start` runs `opencode --version` in a throwaway container from the image and
 refuses a CLI that is missing or outside the guarded range; the container runs

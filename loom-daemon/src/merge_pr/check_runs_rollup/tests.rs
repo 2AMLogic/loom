@@ -285,6 +285,21 @@ mod stranded {
         assert_eq!(rollup(&d).pending, "build");
     }
 
+    /// #17354: a later `skipped` run is no replacement, so the failed run
+    /// stays a verdict-bearing run and still owns its stranded rows.
+    #[test]
+    fn a_failed_run_followed_by_a_skipped_run_still_attributes() {
+        let mut d = doc(vec![row("build", 9, "queued", None)]);
+        let payload = runs_payload(vec![
+            wrun(1, 9, "completed", Some("failure"), "2026-12-10T10:00:00Z"),
+            wrun(2, 10, "completed", Some("skipped"), "2026-12-10T10:00:05Z"),
+        ]);
+        assert_eq!(failed_runs(&payload, SHA).len(), 1);
+        assert_eq!(fail_stranded_rows(&mut d, &payload, SHA), 1);
+        let r = rollup(&d);
+        assert_eq!((r.failing.as_str(), r.pending.as_str()), ("build", ""));
+    }
+
     #[test]
     fn an_unreadable_or_truncated_runs_payload_leaves_rows_pending() {
         let failed = wrun(1, 9, "completed", Some("startup_failure"), "2026-11-18T10:00:00Z");

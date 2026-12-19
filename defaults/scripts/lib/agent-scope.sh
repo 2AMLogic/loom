@@ -19,7 +19,7 @@
 # Source this file (do not exec). It uses the caller's `log_info` /
 # `log_warn`. Defines:
 #
-#   loom_agent_scope_wrap <tag> [-p PROP=VALUE ...]
+#   loom_agent_scope_wrap <tag> <cli> [--claude-limits] [-p PROP=VALUE ...]
 #       Probes this host for a working `systemd-run --user --scope` and, when
 #       it has one, sets LOOM_AGENT_SCOPE_WRAP to the argv prefix a launcher
 #       prepends to its FINAL exec of the CLI — the terminal-exec wrap
@@ -29,16 +29,18 @@
 #       arbitrary parent environment the way a plain `exec` does.
 #
 #       `<tag>` prefixes the log lines (the launcher's own name, e.g.
-#       `spawn-codex`). Every further argument is a `-p PROP=VALUE` the
-#       launcher adds on top of the shared properties: spawn-claude.sh passes
-#       its CPUQuota and optional RuntimeMaxSec, the other launchers pass
-#       none.
+#       `spawn-codex`). `<cli>` is the executable name or path. Claude builds
+#       its scope before choosing its wrapper and passes an empty `<cli>`.
+#       `--claude-limits` retains Claude's OOM group and task limit (#17367).
+#       Claude passes its CPUQuota and optional RuntimeMaxSec as additional
+#       `-p PROP=VALUE` arguments.
 #
 #       Sets:
 #         LOOM_AGENT_SCOPE_WRAP      the argv prefix; EMPTY when this launch
 #                                    gets no scope
 #         LOOM_AGENT_SCOPE_OUTCOME   enforced | unnamed | probe-failed |
-#                                   no-systemd | disabled
+#                                   no-systemd | disabled (empty if the
+#                                   CLI cannot be executed)
 #         LOOM_AGENT_SCOPE_UNIT_NAME the unit name, for `enforced` only
 #
 #       Logs the MemoryMax decision itself (launcher-neutral) and nothing
@@ -55,6 +57,8 @@
 #                            WHOLE scope when the kernel OOM-kills any one
 #                            child (a `git`, a `rustc`). With `continue` only
 #                            the offending command fails and the agent reacts.
+#                            Claude upgrades to kill when MemoryMax is set
+#                            and systemd accepts it (#17367).
 #   <the launcher's own -p arguments>
 #   -p MemoryMax=<n>M        (#11094) `loom-daemon ram-scope-limit` sizes it
 #                            from the per-repo peak history the daemon keeps,
@@ -65,6 +69,7 @@
 #                            requires-daemon: ram-scope-limit optional   #11094 — exit 0 apply, 3 rejected by a systemd probe (memory controller not delegated?), anything else (an older binary, none found) no limit, which is the pre-#11094 behaviour.
 #   -p MemorySwapMax=0       (#16271) a scope at its MemoryMax is killed, not
 #                            swapped; probed on its own and dropped if rejected.
+#   -p TasksMax=<n>        (#17367) daemon-probed task limit for Claude.
 #
 # Naming (issue #6129): `--unit=loom-agent-<pid>-<rand>.scope` under
 # `--slice=loom-agents.slice`, so an operator — and loom-daemon-quiesce.sh —
@@ -119,8 +124,13 @@ loom_agent_scope_report() {
 # shellcheck disable=SC2034
 
 loom_agent_scope_wrap() {
-    local tag="$1"
-    shift
+    local tag="$1" cli="$2"
+    shift 2
+    local claude_limits=0
+    if [[ "${1:-}" == --claude-limits ]]; then
+        claude_limits=1
+        shift
+    fi
     LOOM_AGENT_SCOPE_WRAP=()
     LOOM_AGENT_SCOPE_OUTCOME=""
     LOOM_AGENT_SCOPE_UNIT_NAME=""
@@ -130,15 +140,23 @@ loom_agent_scope_wrap() {
         return 0
     fi
 
+    # systemd-run reports exit 1 when it cannot execute the CLI. Leave
+    # that launch to the caller so a missing CLI or a permission error
+    # retains the shell's normal 127 or 126.
+    if [[ -n "$cli" ]]; then
+        local executable="$cli"
+        if [[ "$cli" != */* ]]; then
+            executable="$(type -P -- "$cli")" || executable=""
+        fi
+        [[ -f "$executable" && -x "$executable" ]] || return 0
+    fi
+
     # shellcheck source=./systemd-user.sh
     source "$_loom_agent_scope_lib_dir/systemd-user.sh"
     if ! command -v is_linux_systemd >/dev/null 2>&1 || ! is_linux_systemd; then
         LOOM_AGENT_SCOPE_OUTCOME="no-systemd"
         return 0
     fi
-
-    local _props=(-p "OOMPolicy=continue")
-    _props+=("$@")
 
     # MemoryMax (#11094): see the header. `requires-daemon: … optional`
     # means any non-0/3 exit leaves the scope unlimited, exactly as before.
@@ -150,6 +168,17 @@ loom_agent_scope_wrap() {
     local _mem_bin _mem_rc=0 _mem_max_mb
     _mem_bin="$(loom_locate_daemon_bin "$_workspace" 2>/dev/null || true)"
     _mem_max_mb="$([[ -n "$_mem_bin" ]] && "$_mem_bin" ram-scope-limit ${_workspace_args[@]+"${_workspace_args[@]}"} --probe)" || _mem_rc=$?
+    local _oom_policy=continue
+    if [[ "$claude_limits" == 1 && "$_mem_rc:$_mem_max_mb" == 0:[0-9]* ]]; then
+        if systemd-run --user --scope --quiet -p "OOMPolicy=kill" -- true >/dev/null 2>&1; then
+            _oom_policy="kill"
+            log_info "$tag: scope OOMPolicy=kill (memory.oom.group=1; whole-scope atomic OOM kill alongside MemoryMax; issue #17367)"
+        else
+            log_warn "$tag: systemd rejected OOMPolicy=kill; falling back to OOMPolicy=continue (issue #17367)"
+        fi
+    fi
+
+    local _props=(-p "OOMPolicy=${_oom_policy}" "$@")
     case "$_mem_rc:$_mem_max_mb" in
         0:[0-9]*) _props+=(-p "MemoryMax=${_mem_max_mb}M")
             log_info "$tag: scope MemoryMax=${_mem_max_mb}M (autonomous.agentMemoryMax=off or LOOM_SWEEP_MEMORY_MAX=0 disables; issue #11094)" ;;
@@ -167,6 +196,15 @@ loom_agent_scope_wrap() {
         _props+=(-p "MemorySwapMax=0")
     else
         log_warn "$tag: systemd rejected MemorySwapMax=0 (no swap accounting, or the memory controller is not delegated); the scope may use swap (issue #16271)"
+    fi
+
+    # requires-daemon: tasks-scope-limit optional   #17367 — an older binary omits TasksMax.
+    local _tasks_max
+    if [[ "$claude_limits" == 1 && -n "$_mem_bin" ]] \
+        && _tasks_max="$("$_mem_bin" tasks-scope-limit --probe)" \
+        && [[ "$_tasks_max" =~ ^[1-9][0-9]*$ ]]; then
+        _props+=(-p "TasksMax=${_tasks_max}")
+        log_info "$tag: scope TasksMax=${_tasks_max} (issue #17367)"
     fi
 
     # oom_score_adj (#16271): the kernel's OOM killer adds it to a process's

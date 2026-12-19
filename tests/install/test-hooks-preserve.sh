@@ -9,9 +9,12 @@
 # skip-unless-force behavior in scripts/install-loom.sh:1099-1116; the previous
 # install.sh implementation did an unconditional cp overwrite.
 #
-# install.sh runs top-level installer logic when sourced, so we extract just the
-# install_hooks_and_cli() function definition and eval it in isolation with stub
-# logging helpers.
+# Load the installer's hook functions in isolation with stub logging helpers.
+#
+# The same function decides whether the vendored generic guard is skippable
+# (#4041). That verdict must match the guard-destructive.sh dispatcher's for
+# every canonical guard, so Test 11 runs every subset of the shared marker list
+# (defaults/hooks/guard-destructive.sh) through both (#17473).
 #
 # Exit code 0 = all tests pass, 1 = failures detected.
 
@@ -19,7 +22,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-INSTALL_SH="$REPO_ROOT/install.sh"
 
 source "$SCRIPT_DIR/lib/assert.sh"
 
@@ -30,24 +32,15 @@ warning() { WARNINGS+="$*"$'\n'; }
 WARNINGS=""
 error()   { echo "error: $*" >&2; return 1; }
 
-# Extract the install_hooks_and_cli() function body from install.sh and define
-# it here. awk grabs from the function header to the first closing brace at
-# column 0.
-_FN_SRC="$(awk '/^install_hooks_and_cli\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$INSTALL_SH")"
-if [[ -z "$_FN_SRC" ]]; then
-  echo -e "${RED}FATAL${NC}: could not extract install_hooks_and_cli() from $INSTALL_SH"
-  exit 1
-fi
-eval "$_FN_SRC"
+source "$SCRIPT_DIR/lib/quick-install-hooks.sh" || exit 1
 
-# install_hooks_and_cli() calls canonical_guard_present() (#4041) — extract and
-# define it too so the isolated function has its dependency in scope.
-_HELPER_SRC="$(awk '/^canonical_guard_present\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$INSTALL_SH")"
-if [[ -z "$_HELPER_SRC" ]]; then
-  echo -e "${RED}FATAL${NC}: could not extract canonical_guard_present() from $INSTALL_SH"
-  exit 1
-fi
-eval "$_HELPER_SRC"
+# Read the shared predicate as install.sh does (#17473).
+# shellcheck source=../../defaults/scripts/lib/guard-probes.sh
+source "$REPO_ROOT/defaults/scripts/lib/guard-probes.sh" || exit 1
+_guard_dispatcher_matches_probes "$REPO_ROOT/defaults/hooks/guard-destructive.sh" || {
+    echo "Dispatcher fixture does not match the shared probe definition" >&2
+    exit 1
+}
 
 # Build a fake loom_root whose defaults/hooks ships a canonical guard hook (the
 # dispatcher stand-in) plus the vendored generic guard (#4041).
@@ -60,17 +53,39 @@ make_loom_root() {
     "$root/defaults/hooks/guard-destructive-generic.sh"
 }
 
-# Install the canonical Repo Skills guard (with ALL THREE markers: the repo#29
-# version marker, the worktree-write-confinement capability marker (#4894), and
-# the --comment|--search / --arg|--argjson search/jq-mask capability markers
-# (#5916)) into a target so canonical_guard_present() returns true for it.
+# A loom_root whose defaults/hooks are the REAL dispatcher and vendored engine,
+# so a target installed from it can be run end to end.
+make_real_loom_root() {
+  local root="$1"
+  mkdir -p "$root/defaults/hooks"
+  cp "$REPO_ROOT/defaults/hooks/guard-destructive.sh" \
+     "$REPO_ROOT/defaults/hooks/guard-destructive-generic.sh" "$root/defaults/hooks/"
+}
+
+# Stage the repo-root resolver beside the per-repo hook (#16397).
+stage_repo_root_helper() {
+  local target="$1"
+  mkdir -p "$target/.loom/scripts/lib"
+  cp "$REPO_ROOT/defaults/scripts/lib/repo-root.sh" "$target/.loom/scripts/lib/"
+}
+
+# Install the canonical Repo Skills guard (carrying EVERY marker in the shared
+# probe list in the dispatcher — generated from the list, so the fixture
+# cannot fall behind a probe added there; #17473) into a target so
+# canonical_guard_present() returns true for it. Any marker named after the
+# target is left out, which makes a build that lacks exactly those.
 install_canonical_repo_skills_guard() {
   local target="$1"
+  shift
+  local marker
   mkdir -p "$target/.claude/skills/repo/hooks"
-  printf '%s\n' '#!/usr/bin/env bash' '# canonical, carries repo#29 fix' \
-    '# implements worktree-write-confinement' \
-    '# masks --comment|--search and --arg|--argjson' > \
-    "$target/.claude/skills/repo/hooks/guard-destructive.sh"
+  {
+    printf '%s\n' '#!/usr/bin/env bash' '# canonical Repo Skills guard'
+    for marker in "${LOOM_CANONICAL_GUARD_MARKERS[@]}"; do
+      [[ " $* " == *" $marker "* ]] || printf '# marker: %s\n' "$marker"
+    done
+    printf '%s\n' 'echo CANON-RAN' 'exit 0'
+  } > "$target/.claude/skills/repo/hooks/guard-destructive.sh"
 }
 
 # Install a canonical guard that carries ONLY the repo#29 version marker, NOT
@@ -284,6 +299,98 @@ WARNINGS=""
 install_hooks_and_cli "$LOOM_ROOT_DIR" "$TARGET_DIR10" false ""
 assert_eq "empty snapshot: no warnings" "" "$WARNINGS"
 rm -rf "$TARGET_DIR9" "$TARGET_DIR10"
+
+# ============================================================================
+# Test 10 (#17473): a canonical guard carrying every marker EXCEPT the
+# `--body @path` one — the three-probe shape install.sh and
+# scripts/install/manifest.sh used to accept on their own private lists — is
+# NOT compatible (the dispatcher's fourth probe fails), so the vendored copy
+# must be installed. Before #17473 canonical_guard_present() answered "present"
+# for exactly this shape and skipped the vendored copy, leaving the dispatcher
+# with neither guard: a fail-open ALLOW with no generic guard at all.
+# ============================================================================
+echo ""
+echo "=== canonical guard with the old installers' three-probe shape: vendored generic installed (#17473) ==="
+
+TARGET_DIR11="$(mktemp -d)"
+install_canonical_repo_skills_guard "$TARGET_DIR11" 'gh-comment-body-literal-at'
+install_hooks_and_cli "$LOOM_ROOT_DIR" "$TARGET_DIR11"
+
+assert_eq "vendored generic installed when the canonical guard lacks the --body @path marker" \
+  "yes" \
+  "$([[ -f "$TARGET_DIR11/.loom/hooks/guard-destructive-generic.sh" ]] && echo yes || echo no)"
+rm -rf "$TARGET_DIR11"
+
+# ============================================================================
+# Test 11 (#17473): the installer's verdict and the dispatcher's agree on EVERY
+# subset of the shared marker list — so this test fails if the dispatcher and
+# this installer site disagree on any marker. For each of the 2^N subsets:
+# install a canonical guard carrying exactly that subset, run the real
+# Quick-Install helper against a loom_root whose hooks are the REAL dispatcher
+# and vendored engine, then run that dispatcher on the installed target with a
+# destructive payload. Exactly one engine must decide: the canonical guard when
+# the subset is complete (the helper skipped the vendored copy), the vendored
+# engine otherwise (the helper installed it). Never none — the zero-engine
+# window this issue is about — and never both.
+# ============================================================================
+echo ""
+echo "=== installer and dispatcher agree on every subset of the shared marker list (#17473) ==="
+
+REAL_ROOT="$(mktemp -d)"
+make_real_loom_root "$REAL_ROOT"
+# Assembled so no literal appears in this file (which would trip a running
+# guard when the file is edited/scanned elsewhere).
+DANGER="rm -r""f /"
+CLEAN_ENV=(env -u LOOM_FORCE_SCOPE -u LOOM_GUARD_OVERRIDE -u LOOM_GUARD_DECISION_LOG \
+              -u LOOM_HOOKS_HOME -u LOOM_WORKTREE_PATH -u LOOM_ROLE \
+              -u LOOM_GUARD_WORKTREE_ISOLATION -u LOOM_PROJECT_ROOT)
+
+# engine_in_target <target> -> canonical | vendored | none | MULTI
+engine_in_target() {
+  local target="$1" out canonical=no vendored=no
+  printf '{"tool_input":{"command":"%s"},"cwd":"%s"}\n' "$DANGER" "$target" > "$REAL_ROOT/payload.json"
+  out="$("${CLEAN_ENV[@]}" LOOM_PROJECT_ROOT="$target" bash "$target/.loom/hooks/guard-destructive.sh" \
+          < "$REAL_ROOT/payload.json" 2>/dev/null || true)"
+  grep -q 'CANON-RAN' <<<"$out" && canonical=yes
+  grep -q '"permissionDecision"[[:space:]]*:[[:space:]]*"deny"' <<<"$out" && vendored=yes
+  if [[ "$canonical" == yes && "$vendored" == yes ]]; then echo MULTI
+  elif [[ "$canonical" == yes ]]; then echo canonical
+  elif [[ "$vendored" == yes ]]; then echo vendored
+  else echo none; fi
+}
+
+N_MARKERS="${#LOOM_CANONICAL_GUARD_MARKERS[@]}"
+PARITY_DIR="$(mktemp -d)"
+matrix_fail=0
+first_failure=""
+mask=0
+while (( mask < (1 << N_MARKERS) )); do
+  omit=()
+  for ((i = 0; i < N_MARKERS; i++)); do
+    if (( (mask & (1 << i)) == 0 )); then omit+=("${LOOM_CANONICAL_GUARD_MARKERS[i]}"); fi
+  done
+  target="$PARITY_DIR/$mask"
+  mkdir -p "$target"
+  install_canonical_repo_skills_guard "$target" ${omit[@]+"${omit[@]}"}
+  stage_repo_root_helper "$target"
+  install_hooks_and_cli "$REAL_ROOT" "$target"
+  engine="$(engine_in_target "$target")"
+  if (( ${#omit[@]} == 0 )); then want=canonical; else want=vendored; fi
+  if [[ "$engine" != "$want" ]]; then
+    matrix_fail=$((matrix_fail + 1))
+    [[ -n "$first_failure" ]] || first_failure="a canonical guard lacking [${omit[*]-}] got '$engine', want '$want'"
+  fi
+  mask=$((mask + 1))
+done
+rm -rf "$PARITY_DIR" "$REAL_ROOT"
+TOTAL=$((TOTAL + 1))
+if [[ "$matrix_fail" -eq 0 ]]; then
+  PASS=$((PASS + 1))
+  echo -e "${GREEN}PASS${NC}: $((1 << N_MARKERS)) marker subsets — installer and dispatcher agree, exactly one engine each"
+else
+  FAIL=$((FAIL + 1))
+  echo -e "${RED}FAIL${NC}: installer and dispatcher disagree on $matrix_fail of $((1 << N_MARKERS)) marker subsets ($first_failure)"
+fi
 
 # ============================================================================
 # Summary

@@ -383,9 +383,9 @@ pub fn run(cmd: &MergeQueueCmd, env: &Env, mode: MergeMode) -> Option<Report> {
 }
 
 /// `group-check`: mode-independent like `authorize-check` (if a ruleset
-/// requires the context, it is enforced). Exit 0 = `success` posted, 1 =
-/// `failure` posted, 6 = `pending` posted, 3 = nothing (or no confirmed
-/// post) — in every non-zero case the merge stays blocked.
+/// requires the context, it is enforced). Confirmed statuses map to exit
+/// codes 0 (success), 1 (failure) and 6 (pending). Exit 3 means the status
+/// is unconfirmed. An earlier success on this group SHA can still satisfy the rule.
 fn group_check_report(env: &Env, commit: &str, repo: Option<&String>) -> Report {
     use super::group_authz::GroupConclusion;
     use super::group_run::{run_group_check, GhContextStates, RunOutcome};

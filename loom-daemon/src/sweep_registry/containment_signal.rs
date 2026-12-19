@@ -116,6 +116,63 @@ pub fn parse_containment_after(contents: &str, header_anchor: &str) -> Containme
     signal
 }
 
+/// The line `loom-daemon sandbox exec` (#17185) writes to stderr before it
+/// execs the harness. Same channel as [`DISPATCH_MODE_LOG_MARKER`]: the
+/// per-sweep log.
+pub const SANDBOX_LOG_MARKER: &str = "# LOOM_SANDBOX status=";
+
+/// What the Landlock launcher reported for one dispatch (#17187, phase 2 of
+/// #17182), read back from the sweep's own log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxSignal {
+    /// `enforced`, `partial` or `unsupported` (the launcher's), or `skipped`
+    /// (the spawn script's: no linked worktree to confine to, so the harness
+    /// was not wrapped). `unsupported` is a kernel without Landlock: the
+    /// harness ran unconfined and the guard tier stayed the only write boundary.
+    pub status: String,
+    /// The launcher's grant-list digest (`ruleset=`), when it printed one.
+    pub ruleset: Option<String>,
+    /// Lines naming `Permission denied` after the marker. Best-effort and
+    /// `None` when the sandbox did not confine (`unsupported`, `skipped`): it counts the
+    /// text the harness wrote to its own log, so a denial the harness did not
+    /// print (a tool result kept in its transcript, a failure a command
+    /// swallowed) is not seen, and a `Permission denied` unrelated to a write
+    /// or to the sandbox is counted.
+    pub denied_writes: Option<usize>,
+}
+
+/// Extract the sandbox signal from log `contents`, anchored like
+/// [`parse_containment_after`] so a rerun's fresh header never reads a stale
+/// marker. The FIRST marker after the header wins. `None` when the header or
+/// the marker is absent (flag off, or a launch that predates it) or the status
+/// token is not one the launcher or spawn script emits: silence is not an
+/// `unsupported`.
+pub fn parse_sandbox_after(contents: &str, header_anchor: &str) -> Option<SandboxSignal> {
+    let region = &contents[contents.rfind(header_anchor)?..];
+    let marker_at = region.find(SANDBOX_LOG_MARKER)?;
+    let after = &region[marker_at + SANDBOX_LOG_MARKER.len()..];
+    let (line, rest) = after.split_once('\n').unwrap_or((after, ""));
+    let mut parts = line.split_whitespace();
+    let status = parts.next()?;
+    if !matches!(status, "enforced" | "partial" | "unsupported" | "skipped") {
+        return None;
+    }
+    let ruleset = parts
+        .find_map(|kv| kv.strip_prefix("ruleset="))
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let denied_writes = matches!(status, "enforced" | "partial").then(|| {
+        rest.lines()
+            .filter(|l| l.contains("Permission denied"))
+            .count()
+    });
+    Some(SandboxSignal {
+        status: status.to_string(),
+        ruleset,
+        denied_writes,
+    })
+}
+
 /// Best-effort, single-read detection from `log_path` — never blocks, never
 /// fails the caller, and never panics on a missing/unreadable file.
 /// `header_anchor` should be `format!("sweep_id={sweep_id}")`, matching the
@@ -257,5 +314,67 @@ mod tests {
         assert_eq!(sig.cpus.as_deref(), Some("4"));
         assert_eq!(sig.memory.as_deref(), Some("2048m"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandbox_marker_parses_each_status() {
+        for status in ["enforced", "partial", "unsupported", "skipped"] {
+            let log = format!(
+                "==== loom-daemon dispatch: sweep_id=s ====\n\
+                 # LOOM_SANDBOX status={status} abi=3 ruleset=abc123\n"
+            );
+            let sig = parse_sandbox_after(&log, "sweep_id=s").unwrap();
+            assert_eq!(sig.status, status);
+            assert_eq!(sig.ruleset.as_deref(), Some("abc123"));
+        }
+    }
+
+    #[test]
+    fn absent_or_unknown_sandbox_marker_is_none() {
+        let none = "==== loom-daemon dispatch: sweep_id=s ====\nnothing\n";
+        assert_eq!(parse_sandbox_after(none, "sweep_id=s"), None);
+        let odd = "==== loom-daemon dispatch: sweep_id=s ====\n# LOOM_SANDBOX status=bogus\n";
+        assert_eq!(parse_sandbox_after(odd, "sweep_id=s"), None);
+        assert_eq!(parse_sandbox_after("# LOOM_SANDBOX status=enforced\n", "sweep_id=s"), None);
+    }
+
+    #[test]
+    fn sandbox_marker_before_the_current_header_is_stale() {
+        let log = "==== loom-daemon dispatch: sweep_id=old ====\n\
+                   # LOOM_SANDBOX status=enforced abi=3 ruleset=a\n\
+                   ==== loom-daemon dispatch: sweep_id=new ====\n";
+        assert_eq!(parse_sandbox_after(log, "sweep_id=new"), None);
+    }
+
+    #[test]
+    fn denied_writes_count_only_when_the_sandbox_confined() {
+        let body = "# LOOM_SANDBOX status=STATUS abi=3 ruleset=r\n\
+                    touch: cannot touch '/etc/x': Permission denied\n\
+                    ok\n\
+                    bash: /opt/y: Permission denied\n";
+        let head = "==== loom-daemon dispatch: sweep_id=s ====\n";
+        let enforced = format!("{head}{}", body.replace("STATUS", "enforced"));
+        assert_eq!(
+            parse_sandbox_after(&enforced, "sweep_id=s")
+                .unwrap()
+                .denied_writes,
+            Some(2)
+        );
+        let unsupported = format!("{head}{}", body.replace("STATUS", "unsupported"));
+        assert_eq!(
+            parse_sandbox_after(&unsupported, "sweep_id=s")
+                .unwrap()
+                .denied_writes,
+            None
+        );
+    }
+
+    #[test]
+    fn a_marker_with_no_trailing_newline_still_parses() {
+        let log =
+            "==== loom-daemon dispatch: sweep_id=s ====\n# LOOM_SANDBOX status=partial ruleset=z";
+        let sig = parse_sandbox_after(log, "sweep_id=s").unwrap();
+        assert_eq!((sig.status.as_str(), sig.ruleset.as_deref()), ("partial", Some("z")));
+        assert_eq!(sig.denied_writes, Some(0));
     }
 }

@@ -420,28 +420,18 @@ pub(crate) fn promotion_author(number: u64, repo: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Whether `slug` is a real GitHub `owner/name`: the shared slug rule plus
-/// GitHub's stricter owner (login) rule. Anything else builds no call, which
-/// keeps the verdict `UNTRUSTED`.
-fn github_slug(slug: &str) -> bool {
-    crate::forge_slug::valid_slug(slug)
-        && slug
-            .split_once('/')
-            .is_some_and(|(owner, _)| crate::forge_bucket_book::valid_owner(owner))
-}
-
 /// The real `owner/name` the issue was read from: `repo` itself when it is
 /// one, else (the `gh` placeholder `{owner}/{repo}`, which only `gh api` REST
 /// paths expand) the repository the fetched `issue` object names in its
 /// `repository_url`. `None` when neither is a valid slug, so no later call is
 /// built from a placeholder.
 fn real_repo(repo: &str, issue: &Value) -> Option<String> {
-    if github_slug(repo) {
+    if crate::forge_slug::valid_github_slug(repo) {
         return Some(repo.to_string());
     }
     let url = issue.get("repository_url").and_then(Value::as_str)?;
     let (_, slug) = url.rsplit_once("/repos/")?;
-    github_slug(slug).then(|| slug.to_string())
+    crate::forge_slug::valid_github_slug(slug).then(|| slug.to_string())
 }
 
 /// The maintainer whose `loom:issue` adoption of issue `number` still stands,
@@ -520,7 +510,7 @@ const BODY_EDITS_QUERY: &str = "query($o:String!,$n:String!,$i:Int!){repository(
 /// `owner/name`: `-f` values reach GraphQL literally, so a placeholder would
 /// name no repository.
 fn body_edits_args(repo: &str, number: u64) -> Option<Vec<String>> {
-    if !github_slug(repo) {
+    if !crate::forge_slug::valid_github_slug(repo) {
         return None;
     }
     let (owner, name) = repo.split_once('/')?;

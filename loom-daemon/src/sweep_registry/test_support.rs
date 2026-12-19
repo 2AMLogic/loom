@@ -193,6 +193,24 @@ exit 0
     (SweepRegistry::new(config), record_log)
 }
 
+/// A fixture registry whose lock a panicked task has left poisoned — the
+/// state a daemon is in after a tick unwinds under the lock (#17313): a
+/// thread panics while holding it, as a real panicking tick would.
+pub(crate) fn poisoned_registry(
+    workspace: &Path,
+) -> std::sync::Arc<std::sync::Mutex<SweepRegistry>> {
+    let (reg, _) = fixture_registry(workspace);
+    let registry = std::sync::Arc::new(std::sync::Mutex::new(reg));
+    let held = std::sync::Arc::clone(&registry);
+    let _ = std::thread::spawn(move || {
+        let _guard = held.lock().unwrap();
+        panic!("poison the registry lock");
+    })
+    .join();
+    assert!(registry.is_poisoned());
+    registry
+}
+
 /// Wait until `path` exists AND contains `needle`. Returns true on
 /// success, false on timeout.
 /// Generous wall-clock budget for waiting on a fixture child that normally

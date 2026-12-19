@@ -61,12 +61,44 @@ pub fn replaced_marker(by: u32) -> String {
 /// (`.loom/docs/comment-trust.md`): a marker from anyone else is prose.
 #[must_use]
 pub fn replaced_by(bodies: &[String]) -> Option<u32> {
-    bodies.iter().rev().find_map(|b| {
-        let rest = &b[b.find(REPLACED_MARKER_PREFIX)? + REPLACED_MARKER_PREFIX.len()..];
-        let rest = rest.trim_start().strip_prefix("by=")?;
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse().ok().filter(|n| *n > 0)
+    newest_marker(bodies, |line| {
+        let number = line
+            .strip_prefix(REPLACED_MARKER_PREFIX)?
+            .strip_prefix(" by=")?
+            .strip_suffix(" -->")?;
+        pr_number(number)
     })
+    .map(|(number, _)| number)
+}
+
+pub(crate) fn pr_number(digits: &str) -> Option<u32> {
+    if !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|n| *n > 0)
+}
+
+/// Scan complete, unquoted marker lines in trusted threads, newest first.
+/// Return the containing comment as well so routing can identify its own verdict.
+pub(crate) fn newest_marker<T>(
+    bodies: &[String],
+    mut parse: impl FnMut(&str) -> Option<T>,
+) -> Option<(T, &str)> {
+    for body in bodies
+        .iter()
+        .rev()
+        .filter(|b| b.contains("<!-- loom:orphan-stack "))
+    {
+        let visible = crate::park_record::blank_block_code(body);
+        for (line, shown) in body.lines().rev().zip(visible.lines().rev()) {
+            if line == shown {
+                if let Some(marker) = parse(line.trim_end()) {
+                    return Some((marker, body));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The branch the replacement for child PR `child_pr` is pushed to. Derived
@@ -87,6 +119,10 @@ pub struct Orphan<'a> {
     /// The flagged child PR and its current head.
     pub child_pr: u32,
     pub child_head: &'a str,
+    /// The child's current base branch and the closed parent's head branch,
+    /// when the caller read them. A base-only retarget moves the child onto a
+    /// different parent without moving its head, so a mismatch refuses.
+    pub bases: Option<(&'a str, &'a str)>,
 }
 
 /// Why no replacement was produced. Every variant means nothing was pushed and
@@ -112,6 +148,9 @@ pub enum Refusal {
     Conflict(Vec<String>),
     /// The remote already has the replacement branch at another commit.
     BranchTaken(String),
+    /// The child's base is no longer the closed parent's head branch: it was
+    /// retargeted, so the old flag no longer describes it.
+    BaseChanged { base: String, parent_branch: String },
 }
 
 /// A failure that is not a verdict on the orphan: nothing was pushed and a
@@ -144,6 +183,7 @@ impl Refusal {
             Self::MergeInRange => "MERGE_IN_RANGE",
             Self::Conflict(_) => "CONFLICT",
             Self::BranchTaken(_) => "BRANCH_TAKEN",
+            Self::BaseChanged { .. } => "BASE_CHANGED",
         }
     }
 
@@ -177,6 +217,13 @@ impl Refusal {
                     .join(", ")
             ),
             Self::BranchTaken(why) => why.clone(),
+            Self::BaseChanged {
+                base,
+                parent_branch,
+            } => format!(
+                "this PR's base is now `{base}`, not the closed parent's branch \
+                 `{parent_branch}`: it was retargeted, so the orphan flag is obsolete"
+            ),
         }
     }
 }
@@ -204,6 +251,15 @@ fn head_readable(repo: &Path, pr: u32, sha: &str, what: &str) -> Result<(), Fail
 /// [`Failure::Refused`] when the boundary is not provably the child's own
 /// commits; [`Failure::Transient`] when a fetch or git read failed.
 pub fn verify(repo: &Path, o: &Orphan<'_>) -> Result<Boundary, Failure> {
+    if let Some((base, parent_branch)) = o.bases {
+        if base != parent_branch {
+            return Err(Refusal::BaseChanged {
+                base: base.to_string(),
+                parent_branch: parent_branch.to_string(),
+            }
+            .into());
+        }
+    }
     for sha in [o.parent_head, o.child_head] {
         if !is_full_sha(sha) {
             return Err(Refusal::BadSha(sha.to_string()).into());

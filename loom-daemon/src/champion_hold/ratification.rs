@@ -402,17 +402,37 @@ pub fn unreadable_candidates(files: &[ChangedFile], cfg: &Config) -> Vec<String>
 /// A PR comment, as the hold reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comment {
+    /// Forge-assigned issue comment ID, when present.
+    pub id: Option<u64>,
     /// The author's login (an App is `x[bot]`).
     pub author: String,
     pub body: String,
+    /// Whether the workspace's trust policy judges the author an
+    /// **operator**: a human account with authority over the repository
+    /// (`comment_trust::TrustPolicy::is_operator`), never an App. Only the
+    /// ratification lane reads it, for the operator's key request (#17493);
+    /// a `Comment` built without a policy says `false`.
+    pub operator: bool,
 }
 
 impl Comment {
     #[must_use]
     pub fn new(author: &str, body: &str) -> Self {
         Comment {
+            id: None,
             author: author.into(),
             body: body.into(),
+            operator: false,
+        }
+    }
+
+    /// A comment whose author the trust policy judged an operator.
+    #[must_use]
+    pub fn by_operator(id: u64, author: &str, body: &str) -> Self {
+        Comment {
+            id: Some(id),
+            operator: true,
+            ..Comment::new(author, body)
         }
     }
 
@@ -420,11 +440,13 @@ impl Comment {
     #[must_use]
     pub fn from_record(v: &Value) -> Option<Self> {
         Some(Comment {
+            id: v.get("id").and_then(Value::as_u64),
             author: v
                 .pointer("/user/login")
                 .and_then(Value::as_str)?
                 .to_string(),
             body: v.get("body").and_then(Value::as_str)?.to_string(),
+            operator: false,
         })
     }
 
@@ -567,6 +589,9 @@ pub enum Action {
     /// `loom:changes-requested` on, `loom:pr` off, one comment linking the ee
     /// review; `loom:blocked` off unless another Champion hold stands.
     Doctor,
+    /// The EE rejection closes a granted Doctor pass at its handback head.
+    /// Keep the park while moving the verdict labels.
+    Capped,
     /// Already routed at this very head (#16715): Doctor owns the next step.
     /// Nothing to write, but the pass stops — never `None`.
     Routed,
@@ -575,6 +600,26 @@ pub enum Action {
 }
 
 impl Action {
+    /// Apply the one-cycle bound after resolving the ordinary key eligibility
+    /// and the installed tick's handoff capability.
+    pub(crate) fn after_grant(
+        self,
+        trusted: &[Value],
+        policy: &crate::comment_trust::TrustPolicy,
+        head: &str,
+        block_id: &str,
+    ) -> Self {
+        if self == Self::Doctor
+            && super::doctor_grant::read(trusted, policy, block_id)
+                .consumed
+                .is_some_and(|c| c.handed_back_at(Some(head)))
+        {
+            Self::Capped
+        } else {
+            self
+        }
+    }
+
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -584,6 +629,7 @@ impl Action {
             Action::Release => "release",
             Action::Keys => "keys",
             Action::Doctor => "doctor",
+            Action::Capped => "capped",
             Action::Routed => "routed",
             Action::Clear => "clear",
         }

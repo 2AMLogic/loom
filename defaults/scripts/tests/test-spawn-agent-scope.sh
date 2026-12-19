@@ -53,6 +53,12 @@ while [[ $# -gt 0 && "$1" != "--" ]]; do
 done
 shift
 if [[ "${STUB_FAIL_PROBES:-}" == 1 && "$1" == true ]]; then exit 1; fi
+# Model systemd-run's own executable lookup failure before it execs.
+target="$1"
+if [[ "$target" != */* ]]; then
+    target="$(type -P -- "$target")" || exit 1
+fi
+[[ -f "$target" && -x "$target" ]] || exit 1
 # Model v258's default for the one variable used by the literal-argv case.
 args=("$@")
 if [[ "${STUB_OLD_SYSTEMD:-0}" == 0 && "$expand" == 1 ]]; then
@@ -104,14 +110,14 @@ last_call() { tail -n1 "$SYSTEMD_RUN_LOG"; }
 generic_headless() {
     reset_logs
     env "${SCRUB[@]}" "$@" WORKSPACE="$WS" LOOM_GENERIC_RUNTIME_NAME=aider \
-        LOOM_GENERIC_CLI_BIN=fake-cli LOOM_GENERIC_PROMPT_FLAG=--message LOOM_SWEEP_NICE=0 \
+        LOOM_GENERIC_CLI_BIN="${GENERIC_CLI_BIN:-fake-cli}" LOOM_GENERIC_PROMPT_FLAG=--message LOOM_SWEEP_NICE=0 \
         LOOM_DAEMON_BIN="$T/bin/loom-daemon" PATH="$T/bin:$PATH" \
         "$SCRIPTS_DIR/spawn-generic.sh" -p "${GENERIC_PROMPT:-hi}" 2>&1
 }
 generic_interactive() {
     reset_logs
     env "${SCRUB[@]}" "$@" WORKSPACE="$WS" LOOM_GENERIC_RUNTIME_NAME=aider \
-        LOOM_GENERIC_CLI_BIN=fake-cli LOOM_SWEEP_NICE=0 \
+        LOOM_GENERIC_CLI_BIN="${GENERIC_CLI_BIN:-fake-cli}" LOOM_SWEEP_NICE=0 \
         LOOM_DAEMON_BIN="$T/bin/loom-daemon" PATH="$T/bin:$PATH" \
         "$SCRIPTS_DIR/spawn-generic.sh" --version 2>&1
 }
@@ -155,6 +161,25 @@ FINAL="$(last_call)"
 if [[ "$FINAL" == *"--slice=loom-agents.slice"* && "$FINAL" == *"-- fake-cli --version" && "$OUT" == *"fake-cli ran"* ]]; then
     ok "interactive: the pid-preserving exec is wrapped the same way"
 else bad "interactive wrap: $FINAL"; fi
+
+# An existing mode-0644 file must get Bash's 126 on both dispatch paths.
+blocked_cli='loom-scope-test-non-executable'
+printf '#!/usr/bin/env bash\nexit 0\n' >"$T/bin/$blocked_cli"
+chmod 644 "$T/bin/$blocked_cli"
+for launch in generic_headless generic_interactive; do
+    for cli in "$blocked_cli" "$T/bin/$blocked_cli"; do
+        rc=0
+        OUT="$(GENERIC_CLI_BIN="$cli" "$launch" LOOM_SYSTEMD_FORCE=1)" || rc=$?
+        if [[ "$rc" == 126 && "$(calls)" == 0 ]]; then
+            ok "$launch: $cli preserves exit 126"
+        else bad "$launch: $cli returned $rc with $(calls) scope calls: $OUT"; fi
+    done
+done
+rc=0
+OUT="$(GENERIC_CLI_BIN=loom-scope-test-missing generic_headless LOOM_SYSTEMD_FORCE=1)" || rc=$?
+if [[ "$rc" == 127 && "$(calls)" == 0 ]]; then
+    ok "a missing CLI preserves exit 127"
+else bad "missing CLI returned $rc with $(calls) scope calls: $OUT"; fi
 
 OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1 LOOM_AGENT_SCOPE_UNIT=loom-agent-step-judge-7-abc.scope)"
 FINAL="$(last_call)"
@@ -213,7 +238,7 @@ mkdir -p "$STAGE/lib"
 cp "$SCRIPTS_DIR/spawn-generic.sh" "$STAGE/spawn-generic.sh"
 cp "$SCRIPTS_DIR/lib/classify-error.sh" "$STAGE/lib/classify-error.sh"
 OUT="$(cd "$STAGE" && env "${SCRUB[@]}" STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1 \
-    LOOM_GENERIC_RUNTIME_NAME=aider LOOM_GENERIC_CLI_BIN=fake-cli LOOM_GENERIC_PROMPT_FLAG=--message \
+    LOOM_GENERIC_RUNTIME_NAME=aider LOOM_GENERIC_CLI_BIN="${GENERIC_CLI_BIN:-fake-cli}" LOOM_GENERIC_PROMPT_FLAG=--message \
     LOOM_SWEEP_NICE=0 PATH="$T/bin:$PATH" bash "$STAGE/spawn-generic.sh" -p hi 2>&1)"
 if [[ "$(calls)" == "0" && "$OUT" == *"lib/agent-scope.sh not found"* && "$OUT" == *"fake-cli ran"* ]]; then
     ok "a missing helper: a warning, the CLI runs unwrapped"
@@ -264,8 +289,8 @@ else bad "codex ram-scope-limit call: $(cat "$DAEMON_LOG")"; fi
 
 # The wrap sits at the head of the fd-3 tee pipeline, so the spawn's exit
 # status must still be codex's own (PIPESTATUS[0]), not systemd-run's.
-codex_run 3 LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0
-if [[ "$SPAWN_RC" == "3" ]]; then ok "codex's own non-zero exit code passes through the wrap"; else bad "exit passthrough: rc=$SPAWN_RC"; fi
+codex_run 1 LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0
+if [[ "$SPAWN_RC" == "1" && "$SPAWN_OUT" == *"final message"* ]]; then ok "codex's own non-zero exit code passes through the wrap"; else bad "exit passthrough: rc=$SPAWN_RC"; fi
 
 codex_run 0
 if [[ "$(calls)" == "0" && "$SPAWN_OUT" == *"final message"* ]]; then

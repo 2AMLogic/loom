@@ -103,6 +103,103 @@ esac
     assert!(!log.contains("type="), "{log}");
 }
 
+#[test]
+fn the_gateway_tier_can_include_direct_reads_for_an_uncovered_owner() {
+    // Publishing a gateway profile changes the process-wide router (#14775).
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "discovery::direct::forge_tests::gateway_tier_two_owner_child",
+            "--ignored",
+            "--format",
+            "pretty",
+            "--color",
+            "never",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{stdout}\n{stderr}"
+    );
+}
+
+#[test]
+#[ignore = "run in a child process by the gateway tier test"]
+fn gateway_tier_two_owner_child() {
+    use crate::env_test_support::EnvGuard;
+    use crate::observability::ops::{capture, forge_calls};
+    use crate::telemetry::ops::{MetricName, MetricValue};
+
+    let dir = tempfile::tempdir().unwrap();
+    let gh = stub(
+        dir.path(),
+        r#"if [ "$1" = "--version" ]; then echo 'gh version 2.102.0'; exit 0; fi
+case "${GH_CONFIG_DIR##*/}:$*" in
+  covered:*repos/covered/discovery/*|direct:*repos/uncovered/discovery/*) ;;
+  *) exit 64 ;;
+esac
+printf 'HTTP/2.0 200 OK\r\n\r\n[]\n'
+"#,
+    );
+    let direct = dir.path().join("direct");
+    std::fs::create_dir(&direct).unwrap();
+    let _env = EnvGuard::set("LOOM_GH_BIN", &gh)
+        .and_set("GH_CONFIG_DIR", Some(direct.as_os_str()))
+        .and_set("LOOM_FORGE_TYPE", Some("github".as_ref()));
+    let key = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    std::fs::write(key.path(), "gp_0123456789abcdef0123456789abcdef").unwrap();
+    let effective = serde_json::json!({"forge": {"gateway": {
+        "origin": "https://gateway.example.invalid",
+        "keyRefs": {"covered": format!("file:{}", key.path().display())},
+    }}});
+    std::fs::create_dir(dir.path().join(".loom")).unwrap();
+    std::fs::write(dir.path().join(".loom/config.json"), effective.to_string()).unwrap();
+    assert_eq!(
+        crate::forge_gateway::refresh(&mut Default::default(), dir.path()),
+        crate::forge_gateway::PassOutcome::Published {
+            owners: vec!["covered".into()],
+            failed: Vec::new(),
+        }
+    );
+
+    let chain = super::super::Chain::for_root(dir.path());
+    let snap = super::super::Discovery::default().begin_tick(chain, chrono::Utc::now());
+    let (points, _) = capture::capture(|| {
+        let _purpose = crate::gh_invocation::purpose::discovery();
+        for slug in ["covered/discovery", "uncovered/discovery"] {
+            let repo = snap
+                .repo(&Target {
+                    slug: slug.into(),
+                    gh_bin: gh.clone(),
+                    root_dir: dir.path().to_path_buf(),
+                })
+                .unwrap();
+            assert_eq!(repo.tier, Tier::Gateway);
+            assert!(repo.pulls.as_ref().is_some_and(Vec::is_empty));
+        }
+        forge_calls::drain_points()
+    });
+    assert_eq!(snap.stats().tier, "gateway");
+    assert_eq!(snap.stats().discovery_forge_reads, 4);
+    for (owner, route) in [("covered", "gateway"), ("uncovered", "direct_read")] {
+        let calls = points.iter().filter_map(|point| match point.value {
+            MetricValue::Int(count)
+                if point.name == MetricName::ForgeCalls
+                    && point.labels["purpose"] == "discovery"
+                    && point.labels["target_owner"] == owner
+                    && point.labels["route"] == route =>
+            {
+                Some(count)
+            }
+            _ => None,
+        });
+        assert_eq!(calls.sum::<i64>(), 2, "{owner}: {points:?}");
+    }
+}
+
 /// A response without an ETag is never a stale cache hit: the second listing
 /// of a forge that sends none re-reads and sees the new body.
 #[test]

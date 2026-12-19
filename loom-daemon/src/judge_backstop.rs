@@ -46,7 +46,8 @@
 //! rewrites the records themselves to `verdict=cleared` — the release for a
 //! hold whose cause (a runtime fault, say) is fixed without touching the PR.
 //! Removing and re-adding the same label leaves the set — and the hold —
-//! unchanged: to force a re-review of an unchanged PR, push, or run the Judge
+//! unchanged unless the operator releases a per-head hold. To force a
+//! re-review of an unchanged PR, push, or run the Judge
 //! with [`DISABLE_ENV`]`=0`. A pass whose head still has a check run in
 //! progress that started within [`PENDING_EXEMPT_HOURS`], or a legacy commit
 //! status pending that long, is not recorded (CI settling changes neither
@@ -97,9 +98,53 @@
 //! line. The label is the hold: no role draws a `loom:operator` PR. The
 //! daemon lifts its own hold when the head moves or when the head's CI state
 //! changes ([`hold_release`]), which buys one more look; time alone never
-//! does, and a human removing the label does too. The count is not reset at
+//! does, and a human removing the label does too. Once the label is gone,
+//! records through that hold's timestamp stop contributing to the windowed
+//! cooldown. They still feed the per-head bound. The count is not reset at
 //! a head except through `backstop-clear`, which rewrites the records inside
 //! `WINDOW_HOURS`; an older record at the same head survives it.
+
+//! ## The independent second review (#17488)
+//!
+//! A protected PR (`loom:pr` + `loom:blocked`, Champion's hold in
+//! `champion:protected-merge state=waiting`) is approved by one runtime and
+//! waits for another's (#16709). A Judge drawn for that second review ends
+//! with the PR in the same label shape whether it approved or not, so the
+//! rule above (`loom:review-requested`, no verdict label) never saw its
+//! passes: one stalled PR took fourteen dispatches in five days and kept
+//! none of them. Now a Judge `release` or `reap` that finds the held shape
+//! asks the two-runtime proof what the pass still owed at the PR's head
+//! (`verdict_gate::independent::second_review_debt`, the probe's
+//! own rule over the trusted comments): a pass that ran and left the review
+//! owing writes the no-verdict record with `review=second` added, and a
+//! reaped one adds `reaped=<reason>` as for any pass. The first runtime's
+//! approval alone never settles it; a bound approval of this very session
+//! does. A pass whose evidence could not be read writes nothing and says so.
+//! The record feeds both holds above as an ordinary one does, so a head
+//! that keeps missing its second review is held from Judge, then held for
+//! the operator with the passes named. A session that never reached the
+//! review — its eligibility probe failed before the claim, say — is reaped
+//! with a reason of its own ([`crate::pr_lease_reap::REASON_PROBE_FAILED`])
+//! and leaves only that reason on the record: nothing counts it.
+//!
+//! ## Unreplaced cancellations (#17037)
+//!
+//! A job that hits its time limit ends its check run `completed`/`cancelled`:
+//! nothing is running, yet `forge wait-checks` has no verdict to settle on
+//! (#14571), so every Judge pass on the head reads `LOOM-CHECKS-TIMEOUT` and
+//! hands back `ci-pending` — `Settled`, hence exempt above — and is re-drawn
+//! (gf180-antifuse#744: ten passes in six hours). A Judge `release` with
+//! `--skip-reason ci-pending` therefore reads the head once more
+//! ([`cancelled_only`]). When only unreplaced cancellations hold it, the pass
+//! spends the head's **one rerun**: the record
+//! `<!-- loom:judge-ci-rerun sha=… runs=… -->` is posted first, then each run
+//! is re-run. A later pass that finds that record and the same cancellations,
+//! with nothing queued or running, parks the PR (`loom:blocked`, a `by=judge`
+//! park record, one note), and a parked PR is drawn by no role. A queued or
+//! running row — a replacement for the cancellation included — changes
+//! nothing: that is the pending handback. A cancellation no run can address
+//! parks at once, and a rerun GitHub refused spends the allowance all the
+//! same and parks too. The actor is `cli/pr_lease.rs`.
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
@@ -504,6 +549,28 @@ pub fn ended_without_verdict<S: AsRef<str>>(open: bool, labels: &[S]) -> bool {
     open && has(REVIEW_LABEL) && !VERDICT_LABELS.iter().any(|v| has(v))
 }
 
+/// The label shape of a protected PR waiting for its independent second
+/// review (#16709): approved, held, and asking for no other review — the
+/// shape the dispatcher draws a Judge for on another runtime, and the one a
+/// second-runtime approval leaves standing. Whether a pass on it still owed
+/// the review is the two-runtime proof's answer
+/// (`verdict_gate::independent::second_review_debt`).
+#[must_use]
+pub fn second_review_pending(open: bool, labels: &[String]) -> bool {
+    open && crate::verdict_gate::independent::approved_hold_labels(labels)
+}
+
+/// Which of a PR's Judge reviews a no-verdict record counts (#17488).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Review {
+    /// A review of a PR asking for one (`loom:review-requested`).
+    #[default]
+    First,
+    /// The independent second review of a protected hold (#16709): the PR
+    /// already carries one runtime's approval and waits for another's.
+    Second,
+}
+
 /// The fields a no-verdict release appends to its marker (leading space).
 #[must_use]
 pub fn released_fields<S: AsRef<str>>(head: &str, labels: &[S]) -> String {
@@ -517,21 +584,66 @@ pub fn refused_fields<S: AsRef<str>>(head: &str, labels: &[S], token: &str) -> S
     format!("{} refused={token}", released_fields(head, labels))
 }
 
-/// The fields the daemon's reap of a terminated Judge appends (#11931): the
-/// no-verdict record plus `reaped=<reason>`. `reason` is reduced to
-/// `[a-z0-9]` so it can never break the marker.
+/// `reason` as a `reaped=` token: `[a-z0-9]` only, so it can never break the
+/// marker; `unknown` when nothing is left.
 #[must_use]
-pub fn reaped_fields<S: AsRef<str>>(head: &str, labels: &[S], reason: &str) -> String {
+pub fn reaped_token(reason: &str) -> String {
     let reason: String = reason
         .chars()
         .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         .collect();
-    let reason = if reason.is_empty() {
-        "unknown"
+    if reason.is_empty() {
+        "unknown".into()
     } else {
-        &reason
-    };
-    format!("{} reaped={reason}", released_fields(head, labels))
+        reason
+    }
+}
+
+/// The fields the daemon's reap of a terminated Judge appends (#11931): the
+/// no-verdict record plus `reaped=<reason>`.
+#[must_use]
+pub fn reaped_fields<S: AsRef<str>>(head: &str, labels: &[S], reason: &str) -> String {
+    format!("{} reaped={}", released_fields(head, labels), reaped_token(reason))
+}
+
+/// The fields a second review's no-verdict record appends (#17488): the
+/// ordinary record with `review=second` added, so every reader can tell the
+/// pass that kept a protected merge waiting from an ordinary one.
+#[must_use]
+pub fn second_review_fields<S: AsRef<str>>(head: &str, labels: &[S]) -> String {
+    format!("{} review=second", released_fields(head, labels))
+}
+
+/// [`refused_fields`] for a second review (#17488).
+#[must_use]
+pub fn second_review_refused_fields<S: AsRef<str>>(
+    head: &str,
+    labels: &[S],
+    token: &str,
+) -> String {
+    format!("{} refused={token} review=second", released_fields(head, labels))
+}
+
+/// [`reaped_fields`] for a second review (#17488).
+#[must_use]
+pub fn second_review_reaped_fields<S: AsRef<str>>(
+    head: &str,
+    labels: &[S],
+    reason: &str,
+) -> String {
+    format!(
+        "{} reaped={} review=second",
+        released_fields(head, labels),
+        reaped_token(reason)
+    )
+}
+
+/// The fields a reap of a second review the session never reached appends
+/// (#17488): the reason alone. No `verdict=none`, so [`parse`] reads no
+/// record and no hold counts it; the PR still says why the lease ended.
+#[must_use]
+pub fn unattempted_fields(reason: &str) -> String {
+    format!(" reaped={}", reaped_token(reason))
 }
 
 /// One no-change record: the head and label digest the pass left behind.
@@ -548,6 +660,9 @@ pub struct NoVerdict {
     /// Whose pass this was. The windowed hold counts [`PassRole::Judge`] only;
     /// the per-head bound ([`no_change_passes`]) counts both.
     pub role: PassRole,
+    /// Which Judge review the pass was (#17488); a Doctor's is always
+    /// [`Review::First`].
+    pub review: Review,
 }
 
 /// Parse a comment body's first line as a no-change release record: a Judge
@@ -579,6 +694,11 @@ pub fn parse(body: &str) -> Option<NoVerdict> {
         refused: field("refused").map(str::to_string),
         reaped: field("reaped").map(str::to_string),
         role,
+        review: if field("review") == Some("second") {
+            Review::Second
+        } else {
+            Review::First
+        },
     })
 }
 
@@ -643,31 +763,47 @@ pub fn reaches_hold(passes: usize, more: usize, limit: usize) -> bool {
 pub struct Pass {
     pub role: PassRole,
     /// `no verdict` (Judge) or `no change` (Doctor), with `reaped=<reason>`
-    /// appended when the role runner ended the pass.
+    /// appended when the role runner ended the pass, and the review named
+    /// when it was a protected hold's second one.
     pub outcome: String,
     pub at: DateTime<Utc>,
+    /// The pass was a protected hold's independent second review (#17488).
+    pub second_review: bool,
 }
 
 impl Pass {
     /// The counted pass a record describes.
     #[must_use]
     pub fn of(at: DateTime<Utc>, record: &NoVerdict) -> Self {
-        Self::now(record.role, record.reaped.as_deref(), at)
+        Self::at(record.role, record.review, record.reaped.as_deref(), at)
     }
 
     /// The pass a release or a reap is writing: `reaped` names why the role
     /// runner ended it, when it did.
     #[must_use]
     pub fn now(role: PassRole, reaped: Option<&str>, at: DateTime<Utc>) -> Self {
+        Self::at(role, Review::First, reaped, at)
+    }
+
+    fn at(role: PassRole, review: Review, reaped: Option<&str>, at: DateTime<Utc>) -> Self {
         let mut outcome = match role {
             PassRole::Judge => "no verdict",
             PassRole::Doctor => "no change",
         }
         .to_string();
+        if role == PassRole::Judge && review == Review::Second {
+            outcome.push_str(" (independent second review)");
+        }
         if let Some(reason) = reaped {
             outcome.push_str(&format!(" (reaped={reason})"));
         }
-        Self { role, outcome, at }
+        let second_review = role == PassRole::Judge && review == Review::Second;
+        Self {
+            role,
+            outcome,
+            at,
+            second_review,
+        }
     }
 }
 
@@ -774,7 +910,98 @@ pub fn hold(
     (best.0 > now).then_some(best)
 }
 
-/// [`hold_until`] over trusted REST comment objects (`body`, `updated_at`).
+type CommentRow<'a> = (u64, DateTime<Utc>, &'a str);
+
+/// The trusted lease and hold rows use the same timestamps and ids as the
+/// full comment thread available to the dispatcher.
+fn lease_comments(
+    rows: &[crate::sweep_registry::step_lease_owner::RoleLeaseRow],
+) -> impl Iterator<Item = CommentRow<'_>> + Clone {
+    rows.iter()
+        .map(|row| (row.id, row.updated_at, row.body.as_str()))
+}
+
+/// Read confirmed daemon Judge misses once per host, dispatch and head,
+/// including records written before release began coalescing lease rows.
+fn release_records<'a>(
+    rows: impl Iterator<Item = CommentRow<'a>>,
+) -> Vec<(u64, DateTime<Utc>, NoVerdict)> {
+    use crate::sweep_registry::step_lease_owner::role_lease_fields;
+    use crate::verdict_gate::independent::JUDGE_STEP_PREFIX;
+
+    let mut records: Vec<_> = rows
+        .filter_map(|(id, at, body)| Some((id, at, parse(body)?, body)))
+        .collect();
+    records.sort_unstable_by_key(|(id, at, _, _)| (*at, *id));
+
+    let mut seen = std::collections::HashSet::new();
+    records
+        .into_iter()
+        .filter_map(|(id, at, record, body)| {
+            if record.role == PassRole::Judge && record.refused.is_none() {
+                if let Some(fields) = role_lease_fields(body) {
+                    if fields.sweep.starts_with(JUDGE_STEP_PREFIX)
+                        && !seen.insert((fields.host, fields.sweep, record.head.clone()))
+                    {
+                        return None;
+                    }
+                }
+            }
+            Some((id, at, record))
+        })
+        .collect()
+}
+
+pub(crate) fn records_from_lease_rows(
+    rows: &[crate::sweep_registry::step_lease_owner::RoleLeaseRow],
+) -> Vec<(DateTime<Utc>, NoVerdict)> {
+    release_records(lease_comments(rows))
+        .into_iter()
+        .map(|(_, at, record)| (at, record))
+        .collect()
+}
+
+fn hold_from_rows<'a, S: AsRef<str>>(
+    rows: impl Iterator<Item = CommentRow<'a>> + Clone,
+    head: &str,
+    labels: &[S],
+    now: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, Option<String>)> {
+    // Once the operator label is gone, the newest hold at this head buys one
+    // more look. Earlier records still count toward the per-head bound; only
+    // the windowed cooldown starts afresh. Use the id to break timestamp ties
+    // when the last pass and the hold were written in the same forge second.
+    let cutoff = if human_hold_in(labels).is_none() {
+        rows.clone()
+            .filter(|(_, _, body)| {
+                parse_hold(body).is_some_and(|hold| {
+                    head.eq_ignore_ascii_case(&hold.head)
+                        && (hold.label_applied || hold.released.is_some())
+                })
+            })
+            .max_by_key(|(id, _, _)| *id)
+            .map(|(id, at, _)| (at, id))
+    } else {
+        None
+    };
+    let records: Vec<_> = release_records(rows)
+        .into_iter()
+        .filter(|(id, at, _)| cutoff.is_none_or(|cutoff| (*at, *id) > cutoff))
+        .map(|(_, at, record)| (at, record))
+        .collect();
+    hold(&records, head, &label_digest(labels), now)
+}
+
+pub(crate) fn hold_from_lease_rows(
+    rows: &[crate::sweep_registry::step_lease_owner::RoleLeaseRow],
+    head: &str,
+    labels: &[String],
+    now: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, Option<String>)> {
+    hold_from_rows(lease_comments(rows), head, labels, now)
+}
+
+/// [`hold_until`] over trusted REST comment objects (`id`, `body`, `updated_at`).
 #[must_use]
 pub fn hold_from_comments(
     comments: &[Value],
@@ -782,15 +1009,13 @@ pub fn hold_from_comments(
     labels: &[&str],
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    let records: Vec<(DateTime<Utc>, NoVerdict)> = comments
-        .iter()
-        .filter_map(|c| {
-            let record = parse(c.get("body")?.as_str()?)?;
-            let when = DateTime::parse_from_rfc3339(c.get("updated_at")?.as_str()?).ok()?;
-            Some((when.with_timezone(&Utc), record))
-        })
-        .collect();
-    hold_until(&records, head, &label_digest(labels), now)
+    let rows = comments.iter().filter_map(|c| {
+        let id = c.get("id").and_then(Value::as_u64).unwrap_or_default();
+        let body = c.get("body")?.as_str()?;
+        let when = DateTime::parse_from_rfc3339(c.get("updated_at")?.as_str()?).ok()?;
+        Some((id, when.with_timezone(&Utc), body))
+    });
+    hold_from_rows(rows, head, labels, now).map(|(until, _)| until)
 }
 
 // ---------------------------------------------------------------------------
@@ -831,6 +1056,8 @@ pub struct Hold {
     pub count: usize,
     /// The role of the pass that made it trip.
     pub role: PassRole,
+    /// The label write succeeded. Older hold comments predate this receipt.
+    pub label_applied: bool,
     /// Set once the hold was lifted (`released=<token>`).
     pub released: Option<String>,
 }
@@ -839,9 +1066,14 @@ pub struct Hold {
 #[must_use]
 pub fn hold_marker(hold: &Hold) -> String {
     let mut line = format!(
-        "{HOLD_PREFIX}head={} ci={} count={} role={}",
+        "{HOLD_PREFIX}head={} ci={}{} count={} role={}",
         hold.head,
         hold.ci,
+        if hold.label_applied {
+            " applied=true"
+        } else {
+            ""
+        },
         hold.count,
         hold.role.as_str()
     );
@@ -885,6 +1117,7 @@ pub fn parse_hold(body: &str) -> Option<Hold> {
         ci: field("ci")?.to_string(),
         count,
         role,
+        label_applied: field("applied") == Some("true"),
         released: field("released").map(str::to_string),
     })
 }
@@ -1088,6 +1321,16 @@ fn hex(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))[..16].to_string()
 }
 
+/// The operator's reason, posted before the label write. The same comment
+/// receives the hold record and evidence when the write succeeds.
+pub(crate) fn hold_reason(hold: &Hold) -> String {
+    format!(
+        "Operator reason: decision — {} review passes at head `{:.12}` changed nothing on this PR. \
+         Requesting an operator decision before another review.",
+        hold.count, hold.head
+    )
+}
+
 /// The comment a trip posts: the operator's reason line first (a
 /// `label-state-machine.md` "Routing to a human" hold), then the hold
 /// record, then the evidence — the count, each pass's role, outcome and
@@ -1095,12 +1338,7 @@ fn hex(text: &str) -> String {
 #[must_use]
 pub fn hold_comment(hold: &Hold, passes: &[Pass], ci: Option<&HeadCi>, limit: usize) -> String {
     let short: String = hold.head.chars().take(12).collect();
-    let mut out = format!(
-        "Operator reason: decision — {} review passes at head `{short}` changed nothing on this \
-         PR; the fleet stopped drawing it and needs a human to unblock it.\n\n{}\n\n",
-        passes.len(),
-        hold_marker(hold)
-    );
+    let mut out = format!("{}\n\n{}\n\n", hold_reason(hold), hold_marker(hold));
     out.push_str(&format!(
         "**Held for the operator (#15967).** {count} review {passes} at head `{short}` ended \
          without a change to this PR, so Judge and Doctor are not drawn for it again until \
@@ -1116,6 +1354,17 @@ pub fn hold_comment(hold: &Hold, passes: &[Pass], ci: Option<&HeadCi>, limit: us
             pass.role.as_str(),
             pass.outcome,
             pass.at.to_rfc3339()
+        ));
+    }
+    if passes.iter().any(|p| p.second_review) {
+        out.push_str(&format!(
+            "\n**Independent second review stalled (#16709).** This PR is held for a protected \
+             merge: head `{short}` carries one runtime's approval and needs another's before it \
+             can merge. The passes above marked *independent second review* were drawn for that \
+             second approval and ended without a verdict, so the merge keeps waiting. Check the \
+             runtime that keeps failing — its session's `loom-daemon`, its provider — before \
+             removing the hold; a bound approval from a second runtime ends the review on its \
+             own.\n"
         ));
     }
     out.push_str(&format!(
@@ -1140,6 +1389,129 @@ pub fn hold_comment(hold: &Hold, passes: &[Pass], ci: Option<&HeadCi>, limit: us
          {DEFAULT_NO_CHANGE_PASSES}; currently {limit}).\n",
     ));
     out
+}
+
+// ---------------------------------------------------------------------------
+// Unreplaced cancellations (#17037)
+// ---------------------------------------------------------------------------
+
+/// First-line prefix of the record a Judge's `ci-pending` release posts as it
+/// spends a head's one rerun ([`rerun_record`]).
+pub const RERUN_PREFIX: &str = "<!-- loom:judge-ci-rerun ";
+
+/// One check run that ended `cancelled` with nothing replacing it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Cancelled {
+    /// The check's name.
+    pub name: String,
+    /// The Actions run the check belongs to, when its URL names one; `None`
+    /// for a check no rerun can address.
+    pub run_id: Option<String>,
+}
+
+/// The unreplaced completed cancellations on a head: `Some` only when every
+/// check-run row in `pages` (one commit's check-run pages, in order) and
+/// every legacy status in `status` is settled, none fails, and a `cancelled`
+/// row names a check that no passing row of the same name replaced. Sorted.
+///
+/// Anything else is `None`: a queued or running row — a replacement for a
+/// cancellation included — is the pending-CI handback; a failing one, the
+/// literal `timed_out` conclusion too, is the red path; and a read that fell
+/// short of the forge's `total_count` could hide either. An unreadable legacy
+/// status (`None`) contributes nothing, as it does for [`ci_state`].
+pub fn cancelled_only(pages: &[Value], status: Option<&Value>) -> Option<Vec<Cancelled>> {
+    if pages.is_empty() {
+        return None;
+    }
+    let mut read = 0usize;
+    let mut passing: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut cancelled: Vec<Cancelled> = Vec::new();
+    for page in pages {
+        for row in page.get("check_runs").and_then(Value::as_array)? {
+            if !crate::merge_pr::check_runs_rollup::is_settled(row) {
+                return None;
+            }
+            let name = crate::forge_wait_checks::verdict::name_of(row);
+            match row.get("conclusion").and_then(Value::as_str) {
+                Some("cancelled") => cancelled.push(Cancelled {
+                    name,
+                    run_id: run_id_of(row),
+                }),
+                Some("success" | "neutral" | "skipped") => {
+                    passing.insert(name);
+                }
+                _ => return None,
+            }
+        }
+        read += check_runs_listed(page);
+    }
+    // A listing short of the forge's own `total_count` — a page that could
+    // not be read, or the page cap — is no answer.
+    let total = pages.last()?.get("total_count").and_then(Value::as_u64)?;
+    if (read as u64) < total {
+        return None;
+    }
+    if let Some(statuses) = status
+        .and_then(|s| s.get("statuses"))
+        .and_then(Value::as_array)
+    {
+        let listed = statuses.len() as u64;
+        if status
+            .and_then(|s| s.get("total_count"))
+            .and_then(Value::as_u64)
+            .is_some_and(|t| t > listed)
+        {
+            return None;
+        }
+        if statuses
+            .iter()
+            .any(|s| s.get("state").and_then(Value::as_str) != Some("success"))
+        {
+            return None;
+        }
+    }
+    cancelled.retain(|c| !passing.contains(&c.name));
+    cancelled.sort();
+    cancelled.dedup();
+    (!cancelled.is_empty()).then_some(cancelled)
+}
+
+/// The Actions run a check-run row belongs to, from its `details_url` or its
+/// `html_url` (`…/actions/runs/<id>/job/<job>`).
+fn run_id_of(row: &Value) -> Option<String> {
+    ["details_url", "html_url"].iter().find_map(|key| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .and_then(crate::forge_wait_checks::verdict::actions_run_id)
+    })
+}
+
+/// The record line a release posts as it spends `head`'s one rerun
+/// ([`RERUN_PREFIX`]): the head, and the runs it asked for (`-` when no run
+/// was addressable).
+#[must_use]
+pub fn rerun_record(head: &str, runs: &[String]) -> String {
+    let runs = if runs.is_empty() {
+        "-".to_string()
+    } else {
+        runs.join(",")
+    };
+    format!("{RERUN_PREFIX}sha={head} runs={runs} -->")
+}
+
+/// Whether a **trusted** comment body is the rerun record for `head`
+/// ([`rerun_record`]). Only the comment's own first line counts.
+#[must_use]
+pub fn rerun_requested(body: &str, head: &str) -> bool {
+    let sha = format!("sha={head}");
+    body.lines().next().is_some_and(|line| {
+        line.strip_prefix(RERUN_PREFIX)
+            .and_then(|rest| rest.trim_end().strip_suffix("-->"))
+            .is_some_and(|rest| {
+                rest.split_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case(&sha))
+            })
+    })
 }
 
 #[cfg(test)]

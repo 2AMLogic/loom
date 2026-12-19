@@ -360,8 +360,10 @@ fn report_session_mount_drift(registry: &crate::workspace_registry::WorkspaceReg
 /// Handle the `workspace` subcommand — mutate/inspect the machine-level
 /// workspace registry (`~/.loom/workspaces.json`) directly on the filesystem.
 /// This runs whether or not the daemon is up; a running daemon re-reads the
-/// same file on its next tick (hot-apply), and its `RegisterWorkspace` /
-/// `DeregisterWorkspace` / `ListWorkspaces` IPC handlers touch the same file.
+/// same file on its next tick (hot-apply). The daemon's IPC socket carries no
+/// workspace-registry request (#16643), and `remove` edits the file only: the
+/// removed repo's pooled sweep registry stays in memory until the daemon
+/// restarts.
 ///
 /// `Add`/`SetWeight`/`Remove`/`Hold`/`Release` are gated by
 /// [`refuse_if_daemon_admin_delegated`] (issue #5345) — `List` is read-only

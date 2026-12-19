@@ -54,7 +54,12 @@ pub(crate) struct Scope {
 impl Scope {
     /// Decide this launch's scope: the `MemoryMax` policy for `root`, and
     /// what this host will actually run.
-    pub(crate) fn resolve(root: &Path) -> Scope {
+    pub(crate) fn resolve(root: &Path, bin: &Path) -> Scope {
+        // Let the normal exec report ENOENT or EACCES. systemd-run turns
+        // either lookup failure into its own exit 1 before the CLI starts.
+        if !resolves_executable(bin) {
+            return Scope::unscoped(None);
+        }
         Scope::resolve_with(
             root,
             nonempty_env("LOOM_SPAWN_CONTAINERIZED").is_some(),
@@ -100,6 +105,18 @@ impl Scope {
         self.decision.as_deref()
     }
 
+    /// Put the scope prefix ahead of the harness binary. The env, cwd, and
+    /// prompt stdin set on this command reach the harness through the
+    /// runner's in-place exec.
+    pub(crate) fn command(&self, bin: &Path) -> Command {
+        let Some([runner, rest @ ..]) = self.prefix() else {
+            return Command::new(bin);
+        };
+        let mut command = Command::new(runner);
+        command.args(rest).arg(bin);
+        command
+    }
+
     fn unscoped(decision: Option<String>) -> Scope {
         Scope {
             prefix: None,
@@ -108,32 +125,27 @@ impl Scope {
     }
 }
 
-/// Build the harness's [`Command`]: `prefix` (which ends in `--`) ahead of
-/// `bin`, or `bin` alone when the launch is unscoped. Everything the caller
-/// sets afterwards — env, cwd, the prompt on stdin — is systemd-run's own and
-/// reaches the harness unchanged, because `--scope` execs in place.
-///
-/// A `bin` that does not resolve is left unwrapped too: `systemd-run` would
-/// report its own exit 1 for the missing executable, hiding the 127 the
-/// launcher's exec failure maps to (a scope has nothing to contain when
-/// nothing launches).
-pub(crate) fn command_for(prefix: Option<&[OsString]>, bin: &Path) -> Command {
-    let Some([runner, rest @ ..]) = prefix.filter(|_| resolves(bin)) else {
-        return Command::new(bin);
+/// Check the given path, or search PATH for a bare name as exec would.
+fn resolves_executable(bin: &Path) -> bool {
+    let executable = |candidate: &Path| {
+        if !crate::fs_util::is_executable(candidate) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{accessat, Access, AtFlags, CWD};
+            accessat(CWD, candidate, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
     };
-    let mut command = Command::new(runner);
-    command.args(rest).arg(bin);
-    command
-}
-
-/// Whether `bin` names an existing file: a path as given, a bare name by
-/// searching `PATH` as `exec` would.
-fn resolves(bin: &Path) -> bool {
-    if bin.components().count() > 1 || bin.is_absolute() {
-        return bin.is_file();
+    if bin.file_name() != Some(bin.as_os_str()) {
+        return executable(bin);
     }
     std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(bin).is_file()))
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| executable(&dir.join(bin))))
 }
 
 /// A host with a user manager: resolve the policy, then probe what systemd
@@ -395,23 +407,28 @@ mod tests {
 
     #[test]
     fn a_missing_bin_is_never_wrapped() {
-        let prefix = systemd_run(&["--user", "--scope", "--unit=u"], &props(None), None);
-        let missing = command_for(Some(&prefix), Path::new("/nonexistent/loom-missing-bin"));
-        assert_eq!(missing.get_program(), "/nonexistent/loom-missing-bin");
-        assert_eq!(missing.get_args().count(), 0);
-        let bare = command_for(Some(&prefix), Path::new("loom-no-such-harness-bin"));
-        assert_eq!(bare.get_program(), "loom-no-such-harness-bin");
+        let workspace = tempfile::tempdir().unwrap();
+        let missing = workspace.path().join("missing-harness");
+        for bin in [missing.as_path(), Path::new("loom-no-such-harness-bin")] {
+            let scope = Scope::resolve(workspace.path(), bin);
+            assert!(scope.prefix().is_none());
+            assert!(scope.decision().is_none());
+            assert_eq!(scope.command(bin).get_program(), bin.as_os_str());
+        }
     }
 
     #[test]
-    fn command_for_prefixes_the_bin_or_stands_it_alone() {
-        let plain = command_for(None, Path::new("opencode"));
+    fn scope_command_prefixes_the_bin_or_stands_it_alone() {
+        let plain = Scope::unscoped(None).command(Path::new("opencode"));
         assert_eq!(plain.get_program(), "opencode");
         assert_eq!(plain.get_args().count(), 0);
 
-        let prefix = systemd_run(&["--user", "--scope", "--unit=u"], &props(None), None);
+        let scope = Scope {
+            prefix: Some(systemd_run(&["--user", "--scope", "--unit=u"], &props(None), None)),
+            decision: None,
+        };
         let exe = std::env::current_exe().unwrap();
-        let wrapped = command_for(Some(&prefix), &exe);
+        let wrapped = scope.command(&exe);
         assert_eq!(wrapped.get_program(), "systemd-run");
         assert_eq!(
             strings(wrapped.get_args()),

@@ -62,6 +62,10 @@ pub enum Commands {
     RuntimeTool(crate::native_tools::ToolArgs),
     /// Serve the guarded native tool surface to an MCP client over stdio.
     NativeMcp(crate::native_tools::mcp::McpArgs),
+    /// Record or inspect non-blocking unattended harness/environment friction (#17334).
+    ReportFriction(crate::report_friction::ReportFrictionArgs),
+    /// Resolve prompt profiles or pre-expand `/loom:<role>` prompts for runtime adapters (#17339).
+    ExpandPrompt(crate::expand_prompt_cli::ExpandPromptArgs),
     /// Initialize a Loom workspace in a target repository
     Init(super::misc_cmds::InitArgs),
 
@@ -845,9 +849,10 @@ pub enum Commands {
         action: ForgeAction,
     },
 
-    /// Read-only ratification-lane inspection (#14834): `ratification-lane
-    /// status <PR>` names the effective ee/market key markers for a PR's
-    /// current head and flags superseded duplicates.
+    /// Ratification-lane inspection and the operator's key request:
+    /// `ratification-lane status <PR>` names the effective ee/market key
+    /// markers for a PR's current head and flags superseded duplicates
+    /// (#14834); `request <PR>` asks the lane to run the keys there (#17493).
     RatificationLane {
         #[command(subcommand)]
         action: super::ratification_lane_cmd::Action,
@@ -1872,15 +1877,14 @@ pub enum TokensAction {
         #[arg(long, value_name = "ROLE", env = "LOOM_ROLE")]
         role: Option<String>,
 
-        /// Select exactly this Claude account (issue #14981): a seat-stored
-        /// session resume only works in the account whose `CLAUDE_CONFIG_DIR`
-        /// holds the transcript. Never a draw: when the account is missing,
+        /// Select exactly this Claude account for a resume or a fresh launch
+        /// whose account was already drawn during admission. When it is missing,
         /// empty, bad-marked or ranked exhausted/blocked the command exits
         /// non-zero (78) and selects nothing. Deliberately NOT env-backed: a
         /// stray exported value must not re-pin `claude-wrapper.sh`'s
         /// post-failure rotation. Claude only; ignored with `--provider codex`
         /// (Codex pins through `LOOM_CODEX_HOME`).
-        #[arg(long, value_name = "ACCOUNT")]
+        #[arg(long, value_name = "ACCOUNT", allow_hyphen_values = true)]
         pin_account: Option<String>,
     },
 
@@ -2357,6 +2361,8 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             verbose,
         } => handle_validate_command(&workspace, &format, strict, verbose),
         Commands::SweepOutcomes(args) => super::sweep_outcomes_cli::dispatch(args),
+        Commands::ReportFriction(args) => crate::report_friction::dispatch(args),
+        Commands::ExpandPrompt(args) => crate::expand_prompt_cli::dispatch(args),
         Commands::FleetConfig(args) => super::fleet_config::dispatch(args),
         Commands::FleetDispatch(args) => args.run().await,
         Commands::Config(args) => super::config_get::dispatch(args),

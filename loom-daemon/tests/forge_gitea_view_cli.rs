@@ -76,6 +76,104 @@ fn refused(out: &Output) {
     );
 }
 
+#[test]
+fn protected_verdict_proof_keeps_gitea_holds_waiting() {
+    let f = fixture();
+    let labels = &["loom:pr", "loom:blocked"];
+    f.stub.route(
+        "/repos/qual/consumer",
+        Reply::json("200 OK", json!({"permissions":{"push":true}})),
+    );
+    for (pr, body) in [(7, "A pull request"), (8, "Closes #42")] {
+        let mut held = pull(pr, "open", labels, HEAD);
+        held["head"]["ref"] = json!("topic");
+        held["body"] = json!(body);
+        f.stub
+            .route(&format!("/issues/{pr}"), Reply::json("200 OK", issue(pr, "open", labels)))
+            .route(&format!("/pulls/{pr}"), Reply::json("200 OK", held))
+            .route(
+                &format!("/issues/{pr}/comments"),
+                Reply {
+                    total_count: Some(1),
+                    ..Reply::json("200 OK", json!([{
+                        "id": 1,
+                        "author_association": "MEMBER",
+                        "body": format!("<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"),
+                    }]))
+                },
+            );
+        let out = f.run(&[
+            "forge",
+            "verdict-proof",
+            &pr.to_string(),
+            "--protected-second-review",
+            "--for-runtime",
+            "codex",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("NOOP") && stdout.contains("label-only-lease"), "{stdout}");
+    }
+    f.assert_gh_unused();
+    assert!(f
+        .stub
+        .requests()
+        .iter()
+        .all(|r| !r.target().ends_with("/issues/42")));
+}
+
+#[test]
+fn verdict_proof_distinguishes_incomplete_and_empty_gitea_threads() {
+    let f = fixture();
+    let labels = &["loom:pr", "loom:blocked"];
+    f.stub.route(
+        "/repos/qual/consumer",
+        Reply::json("200 OK", json!({"permissions":{"push":true}})),
+    );
+    let unread = (1, "UNREAD");
+    let empty = ((0, "not-waiting-protected-hold"), (10, "no-attributed-approval"));
+    for (pr, row_count, endpoint_total, (protected_result, champion_result)) in [
+        (7, 0, Some(1), (unread, unread)),
+        (8, 1, Some(0), empty),
+        (9, 1, None, (unread, unread)),
+        (10, 0, None, empty),
+    ] {
+        let mut issue_row = issue(pr, "open", labels);
+        issue_row["comments"] = json!(row_count);
+        let issue_path = format!("/issues/{pr}");
+        f.stub
+            .route(&issue_path, Reply::json("200 OK", issue_row))
+            .route(&format!("/pulls/{pr}"), Reply::json("200 OK", pull(pr, "open", labels, HEAD)))
+            .route(
+                &format!("/issues/{pr}/comments"),
+                Reply {
+                    total_count: endpoint_total,
+                    ..Reply::json("200 OK", json!([]))
+                },
+            );
+        let pr = pr.to_string();
+        for (protected, (code, reason)) in [(true, protected_result), (false, champion_result)] {
+            let mut args = vec!["forge", "verdict-proof", &pr];
+            if protected {
+                args.extend(["--protected-second-review", "--for-runtime", "codex"]);
+            }
+            let before = f.stub.requests().len();
+            let out = f.run(&args);
+            // The protected probe already read the issue for its labels. A
+            // second read could fail or describe a different revision.
+            let issue_reads = f.stub.requests()[before..]
+                .iter()
+                .filter(|r| r.target().ends_with(&issue_path))
+                .count();
+            assert_eq!(issue_reads, usize::from(protected || endpoint_total.is_none()));
+            assert_eq!(out.status.code(), Some(code), "{out:?}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains(reason), "{stdout}");
+        }
+    }
+    f.assert_gh_unused();
+}
+
 #[cfg(unix)]
 #[test]
 fn pr_view_serves_the_gate_read_from_the_private_repo_with_the_inherited_token() {

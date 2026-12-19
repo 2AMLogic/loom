@@ -1,0 +1,53 @@
+# Fixture: the Actions publisher of the merge-group authorization status, the
+# shape `merge-group-check.yml` had before #16590 made the daemon's writer the
+# only publisher. Eligibility must report it, whatever else is in order.
+name: Merge-queue group check
+
+on:
+  merge_group:
+    types: [checks_requested]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: ['gh-readonly-queue/**']
+
+permissions:
+  statuses: write
+  pull-requests: read
+  checks: read
+  contents: read
+
+concurrency:
+  group: merge-group-check-${{ github.event.merge_group.head_sha || github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  group-check:
+    name: Merge authorization
+    if: >-
+      github.event_name == 'merge_group' ||
+      (github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'merge_group' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out trusted .loom from main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          sparse-checkout: .loom
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install loom-daemon
+        run: install -m 0755 loom-daemon-x86_64-unknown-linux-gnu "$RUNNER_TEMP/loom-daemon"
+
+      - name: Check merge-group authorization
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GROUP_SHA: ${{ github.event.merge_group.head_sha || github.event.workflow_run.head_sha }}
+        run: |
+          "$RUNNER_TEMP/loom-daemon" forge merge-queue group-check \
+            --commit "$GROUP_SHA" --repo "$GH_REPO"
