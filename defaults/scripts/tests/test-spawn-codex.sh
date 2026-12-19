@@ -873,7 +873,7 @@ if [[ -n "\$_stdin" ]]; then echo "MOCK-SAW-STDIN:\$_stdin" >&2; fi
   echo "2,502"
   [[ -n "\${MOCK_ERROR:-}" ]] && echo "\$MOCK_ERROR"
 } >&2
-echo "MOCK-FINAL-MESSAGE"
+echo "\${MOCK_FINAL_MESSAGE:-MOCK-FINAL-MESSAGE}"
 exit "\${MOCK_RC:-0}"
 MOCK
 chmod +x "$MOCK_BIN/codex"
@@ -1303,6 +1303,16 @@ READY_PROFILE="$(mk_hook_profile ready)"
 bash "$PROVISION_SCRIPT" install --codex-home "$READY_PROFILE" \
     --workspace "$LOOM_WORKSPACE" >/dev/null 2>&1
 printf '[hooks.state."%s/hooks.json:pre_tool_use:0:0"]\ntrusted_hash = "deadbeef"\n' "$(cd -P "$READY_PROFILE" && pwd -P)" > "$READY_PROFILE/config.toml"
+
+# A real report may be a standalone line in tool output on stderr. Only the
+# agent's stdout can supply that line to the Champion outcome reader.
+previous_report="CHAMPION-STEP mode=pr item=77 outcome=skipped reason=guard_refused"
+current_report="CHAMPION-STEP mode=pr item=77 outcome=held"
+champion_log="$(run_mock LOOM_ROLE=champion "CODEX_HOME=$READY_PROFILE" "MOCK_ERROR=$previous_report" "MOCK_FINAL_MESSAGE=$current_report" -- -p "hi" 2>&1)"
+assert_contains "champion_report=stdout" "$champion_log" "Champion launch declares stream attribution"
+assert_contains "[codex stderr] $previous_report" "$champion_log" "tool output retains its source"
+assert_eq "1" "$(grep -Fxc "$current_report" <<<"$champion_log")" "the final report is a standalone line"
+assert_eq "0" "$(grep -Fxc "$previous_report" <<<"$champion_log")" "the tool result cannot supply a standalone report"
 
 BARE_PROFILE="$(mk_hook_profile bare)"
 

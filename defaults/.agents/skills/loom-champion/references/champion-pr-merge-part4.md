@@ -24,7 +24,8 @@ resync_waiver_eval() {
   RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_TAG=""; RESYNC_WAIVER_RECORD=""; RESYNC_WAIVER_REASON=""
   errf=$(mktemp)
   out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>"$errf") || rc=$?
-  why=$(grep -m1 . "$errf" 2>/dev/null | head -c 300); rm -f "$errf"
+  why=$(grep -m1 . "$errf" 2>/dev/null | head -c 300)
+  if [ -f "$errf" ]; then rm -- "$errf"; fi
   if [ "$rc" -ne 0 ]; then RESYNC_WAIVER_REASON="waiver proof did not hold (exit $rc)${why:+: $why}"; return 0; fi
   printf '%s\n' "$out" | grep -qx 'RESYNC_WAIVER=ELIGIBLE' || { RESYNC_WAIVER_REASON="no ELIGIBLE answer${why:+: $why}"; return 0; }
   RESYNC_WAIVER_TAG=$(printf '%s\n' "$out" | sed -n 's/^RESYNC_WAIVER_TAG=//p' | head -n1)

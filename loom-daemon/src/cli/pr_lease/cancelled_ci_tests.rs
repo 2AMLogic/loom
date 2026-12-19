@@ -192,7 +192,7 @@ fn only_a_judge_pending_ci_release_spends_the_rerun() {
     let dir = TempDir::new().unwrap();
     pr_with(dir.path(), &[cancelled()]);
     assert_eq!(ctx(dir.path(), on("host-a", "run-1")).claim(), EXIT_HELD);
-    assert_eq!(ctx(dir.path(), on("host-a", "run-1")).reap("timeout"), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), on("host-a", "run-1")).reap("timeout", None, None), EXIT_HELD);
     nothing_spent(dir.path(), "a reap");
 
     // A Doctor's release.

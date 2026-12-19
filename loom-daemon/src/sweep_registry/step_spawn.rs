@@ -1074,9 +1074,15 @@ impl SweepRegistry {
                     self.yield_finished_builder_lease(item, sweep_id, "spawn_failed");
                 }
                 StepRole::Doctor => {
-                    self.reap_step_leases(sweep_id, crate::pr_lease_reap::REASON_LAUNCH_REJECTED);
+                    self.reap_step_leases(
+                        sweep_id,
+                        crate::pr_lease_reap::REASON_LAUNCH_REJECTED,
+                        None,
+                    );
                 }
-                _ => self.reap_step_leases(sweep_id, crate::pr_lease_reap::REASON_SPAWN_FAILED),
+                _ => {
+                    self.reap_step_leases(sweep_id, crate::pr_lease_reap::REASON_SPAWN_FAILED, None)
+                }
             }
         }
         let _ = if role.acts_on_pr() {

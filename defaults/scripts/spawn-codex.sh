@@ -1405,6 +1405,18 @@ fi
 _cli_transport=direct
 [[ "$CODEX_SESSION_EXEC" != "true" ]] || _cli_transport=session-exec
 _cli_start_marker="# LOOM_CLI_START runtime=codex transport=$_cli_transport"
+# The daemon combines both streams in its step log. Codex sends tool transcripts
+# to stderr and its final reply to stdout. Label report-shaped diagnostics before
+# the streams meet, including JSON quoted by a tool. The private stderr capture
+# used for session IDs and failure classification still receives the original.
+if [[ "$HAS_PROMPT" == "true" && "${LOOM_ROLE:-}" == "champion" ]]; then
+    _cli_start_marker+=" champion_report=stdout"
+    # Forward short lines immediately for launch and liveness readers.
+    # The filter never owns the private account lease (dispatch::LEASE_FD).
+    _sed_buffer=-u
+    [[ "$OSTYPE" != darwin* ]] || _sed_buffer=-l
+    exec 2> >(LC_ALL=C exec sed "$_sed_buffer" '/CHAMPION-STEP/s/^/[codex stderr] /' 198>&- >&2)
+fi
 
 # Interactive runs (no prompt) and an explicit LOOM_CODEX_NO_CAPTURE keep a
 # plain pid-preserving `exec`. Note stdin is NOT redirected in the interactive

@@ -450,10 +450,9 @@ pub fn token_value(token: &str) -> &str {
 /// `output` that names this role and target. A line for another role, mode or
 /// target, an unknown class or Champion word, is not this step's. A
 /// `LOOM_STEP_OUTCOME` line without `reason=` reads as [`UNCLASSIFIED`].
-/// The prefix may sit anywhere in the line — a runtime that wraps the
-/// session's output in a JSON text event glues it there (#14168) — and the
-/// role / mode / target / class checks still decide whether a match is this
-/// step's.
+/// The generic prefix may appear inside a runtime wrapper (#14168). A
+/// Champion report must start its own line in plain output or in the
+/// runtime event's assistant text. Mode, target and outcome are then checked.
 ///
 /// Advisory only: [`classify`] decides with the forge post-state.
 #[must_use]
@@ -490,35 +489,123 @@ pub fn parse_champion_line(
     output: &str,
     step: StepRole,
     target: u32,
-) -> Option<(StepOutcome, Option<&str>)> {
-    output.lines().rev().find_map(|line| {
-        let line = line.trim();
-        let at = line.find(CHAMPION_LINE_PREFIX)?;
-        let f = fields(&line[at + CHAMPION_LINE_PREFIX.len()..]);
-        let want_mode = if step.acts_on_pr() { "pr" } else { "issue" };
-        if f.get("mode") != Some(&want_mode) || f.get("item")?.parse::<u32>().ok()? != target {
+) -> Option<(StepOutcome, Option<String>)> {
+    parse_champion_line_worded(output, step, target).map(|(outcome, reason, _)| (outcome, reason))
+}
+
+/// [`parse_champion_line`] beside the outcome word the line wrote, verbatim
+/// (#17033). The fold replaces the word of a stop that names the placement
+/// miss (#16588), so a reader that records what the session itself said — a
+/// released lease's `outcome=` — takes the word from here, not from the fold.
+#[must_use]
+pub(crate) fn parse_champion_line_worded(
+    output: &str,
+    step: StepRole,
+    target: u32,
+) -> Option<(StepOutcome, Option<String>, String)> {
+    // Older Codex adapters interleaved raw tool stdout with the final reply.
+    // Without stream attribution even a standalone report could be a tool echo.
+    if let Some(start) = output
+        .lines()
+        .find(|line| line.starts_with("# LOOM_CLI_START "))
+    {
+        if start
+            .split_whitespace()
+            .any(|field| field == "runtime=codex")
+            && !start
+                .split_whitespace()
+                .any(|field| field == "champion_report=stdout")
+        {
             return None;
         }
-        let reason = f.get("reason").copied();
-        champion_outcome(step.acts_on_pr(), f.get("outcome")?).map(|mut outcome| {
-            if step.acts_on_pr() && outcome.reason == "held" {
-                outcome.evaluated_head = f
-                    .get("head")
-                    .copied()
-                    .filter(|sha| sha.len() == 40 && super::reeval_ladder::valid_sha(sha))
-                    .map(str::to_owned);
+    }
+    output.lines().rev().find_map(|line| {
+        let line = line.trim();
+        if !line.contains(CHAMPION_LINE_PREFIX) {
+            return None;
+        }
+        if line.starts_with('{') {
+            // Tool events can quote an entire earlier report for the same PR.
+            // Inspect only the message field the runtime attributes to the agent.
+            let event = serde_json::from_str(line).ok()?;
+            let text = champion_message(&event)?;
+            return champion_report(text.trim_end().lines().next_back()?, step, target);
+        }
+        champion_report(line, step, target)
+    })
+}
+
+/// The agent's text in supported runtime events. Never descend through tool
+/// input, output, reasoning or an unrecognized envelope looking for a report.
+fn champion_message(event: &serde_json::Value) -> Option<&str> {
+    if event.get("role").is_some_and(|role| role != "assistant") {
+        return None;
+    }
+    match event["type"].as_str() {
+        Some("text") => {
+            let part = event.get("part").unwrap_or(event);
+            if part.get("type").is_some_and(|kind| kind != "text") {
+                return None;
             }
-            // #16588: a stop that names the placement miss carries that
-            // typed token as its reason, so the ledger and the captain
-            // release read `broker_unavailable`, never a bare `skipped`
-            // that climbs the no-progress ladder.
-            let outcome = if is_no_write_stop(&outcome) && reason == Some(BROKER_UNAVAILABLE) {
-                StepOutcome::new(OutcomeClass::Noop, BROKER_UNAVAILABLE)
-            } else {
-                outcome
-            };
-            (outcome, reason)
-        })
+            part["text"].as_str()
+        }
+        Some("message_end" | "assistant") if event["message"]["role"] == "assistant" => event
+            ["message"]["content"]
+            .as_array()?
+            .iter()
+            .rev()
+            .find(|block| block["type"] == "text")?["text"]
+            .as_str(),
+        Some("item.completed") if event["item"]["type"] == "agent_message" => {
+            event["item"]["text"].as_str()
+        }
+        None if event["role"] == "assistant" => event["content"].as_str(),
+        None if event["event"] == "result" && event["result"]["status"] == "SUCCESS" => {
+            event["result"]["response"].as_str()
+        }
+        _ => None,
+    }
+}
+
+/// Parse a standalone report in the agent's own text, including a Markdown code span.
+fn champion_report(
+    line: &str,
+    step: StepRole,
+    target: u32,
+) -> Option<(StepOutcome, Option<String>, String)> {
+    let line = line.trim();
+    let line = line
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .unwrap_or(line);
+    let rest = line
+        .strip_prefix(CHAMPION_LINE_PREFIX)?
+        .strip_prefix(char::is_whitespace)?;
+    let f = fields(rest);
+    let want_mode = if step.acts_on_pr() { "pr" } else { "issue" };
+    if f.get("mode") != Some(&want_mode) || f.get("item")?.parse::<u32>().ok()? != target {
+        return None;
+    }
+    let reason = f.get("reason").copied();
+    let word = *f.get("outcome")?;
+    champion_outcome(step.acts_on_pr(), word).map(|mut outcome| {
+        if step.acts_on_pr() && outcome.reason == "held" {
+            outcome.evaluated_head = f
+                .get("head")
+                .copied()
+                .filter(|sha| sha.len() == 40 && super::reeval_ladder::valid_sha(sha))
+                .map(str::to_owned);
+        }
+        // #16588: a stop that names the placement miss carries that
+        // typed token as its reason, so the ledger and the captain
+        // release read `broker_unavailable`, never a bare `skipped`
+        // that climbs the no-progress ladder.
+        let outcome = if is_no_write_stop(&outcome) && reason == Some(BROKER_UNAVAILABLE) {
+            StepOutcome::new(OutcomeClass::Noop, BROKER_UNAVAILABLE)
+        } else {
+            outcome
+        };
+        (outcome, reason.map(str::to_owned), word.to_owned())
     })
 }
 

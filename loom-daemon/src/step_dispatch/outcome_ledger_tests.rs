@@ -114,11 +114,53 @@ fn a_json_wrapped_outcome_line_parses_like_a_bare_one() {
         parse_outcome_line(step_line, StepRole::Judge, 5),
         Some(out(OutcomeClass::Noop, "ci_pending"))
     );
-    let champion_line = r#"{"text":"CHAMPION-STEP mode=pr item=30 outcome=head-moved"}"#;
+    let champion_line =
+        r#"{"type":"text","text":"CHAMPION-STEP mode=pr item=30 outcome=head-moved"}"#;
     assert_eq!(
         parse_outcome_line(champion_line, StepRole::ChampionMerge, 30),
         Some(out(OutcomeClass::Refused, "head_moved"))
     );
+}
+
+#[test]
+fn champion_reports_use_only_the_agents_message() {
+    use serde_json::json;
+    let parse = |log: &str| parse_outcome_line(log, StepRole::ChampionMerge, 30);
+    let held = "CHAMPION-STEP mode=pr item=30 outcome=held";
+    let reply = format!("Stopped here.\n{held}\n");
+    let quoted = "CHAMPION-STEP mode=pr item=30 outcome=skipped reason=guard_refused";
+    let tool = json!({"type": "tool_result", "output": quoted});
+    for message in [
+        json!({"type":"text", "part":{"type":"text", "text":reply}}),
+        json!({"type":"message_end", "message":{"role":"assistant","content":[{"type":"text","text":reply}]}}),
+        json!({"type":"assistant", "message":{"role":"assistant","content":[{"type":"text","text":reply}]}}),
+        json!({"role":"assistant", "content":reply}),
+        json!({"event":"result", "result":{"status":"SUCCESS", "response":reply}}),
+        json!({"type":"item.completed", "item":{"type":"agent_message", "text":reply}}),
+    ] {
+        assert_eq!(
+            parse(&format!("{tool}\n{message}\n{tool}")),
+            Some(out(OutcomeClass::Noop, "held"))
+        );
+    }
+    for record in [
+        tool,
+        json!({"type":"tool_use", "input":{"text":quoted}}),
+        json!({"type":"text", "text":"Reading the PR", "metadata":quoted}),
+        json!({"type":"message_end","message":{"role":"toolResult","content":[{"type":"text","text":quoted}]}}),
+        json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","input":{"text":quoted}}]}}),
+        json!({"role":"tool","content":quoted}),
+        json!({"type":"item.completed","item":{"type":"command_execution","aggregated_output":quoted}}),
+        json!({"text":quoted}),
+    ] {
+        assert_eq!(parse(&record.to_string()), None, "{record}");
+    }
+    assert_eq!(parse(&format!("Read from a previous review: {quoted}")), None);
+    let legacy = "# LOOM_CLI_START runtime=codex transport=session-exec";
+    assert_eq!(parse(&format!("{legacy}\nexec\n{quoted}")), None);
+    let framed = format!("{legacy} champion_report=stdout\n[codex stderr] {quoted}");
+    assert_eq!(parse(&framed), None);
+    assert_eq!(parse(&format!("{framed}\n{held}")), Some(out(OutcomeClass::Noop, "held")));
 }
 
 // ---------------------------------------------------------- the post-state
