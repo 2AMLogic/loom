@@ -510,6 +510,23 @@ fn notification_uses_stage_labels_at_the_write_boundary() {
     });
 }
 
+/// A blocker that reopens while the writer waits for the lock must defer the
+/// release: the evidence that authorizes it is read again after the wait.
+#[test]
+fn notification_rereads_blockers_after_the_lock_wait() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:triage"]"#);
+        f.set("reopen-blocker-after-first-read", "");
+        let out = f.call(bin, NOTIFY, &[]);
+        assert_eq!(f.get("labels"), r#"["loom:blocked","loom:triage"]"#);
+        assert!(f.get("comments").is_empty());
+        assert!(!f.get("calls").contains("\"edit\""));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unpark deferred"));
+        vec![out]
+    });
+}
+
 #[test]
 fn notification_leaves_a_new_hold_in_place() {
     compare(|f, bin| {

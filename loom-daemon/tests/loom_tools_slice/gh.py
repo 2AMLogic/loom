@@ -154,6 +154,11 @@ if path == f"{prefix}/issues":
 if path == f"{prefix}/issues/10":
     if (root / "labels-during-blocker-read").exists():
         save(json.loads((root / "labels-during-blocker-read").read_text()))
+    if (root / "reopen-blocker-after-first-read").exists():
+        seen = root / "blocker-read-once"
+        if seen.exists():
+            reply({"number": 10, "state": "open", "labels": []})
+        seen.write_text("")
     reply({"number": 10, "state": "closed", "labels": []})
 if path == f"{prefix}/issues/11":
     reply({"number": 11, "state": "open", "labels": []})

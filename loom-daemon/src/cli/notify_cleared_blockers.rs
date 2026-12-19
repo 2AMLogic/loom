@@ -947,6 +947,37 @@ fn read_issue(number: i64, repo: &str, root: &Path) -> Result<LiveIssue> {
     Ok(issue)
 }
 
+/// The evidence with every blocker state read again. Unreadable is an error.
+fn refresh_blockers(ev: &Evidence, repo: &str, root: &Path) -> Result<Evidence> {
+    // The same REST read the gatherer uses; an unreadable blocker is an error.
+    let read = |target: &str, number: i64| -> Result<String> {
+        let endpoint = format!("repos/{target}/issues/{number}");
+        let unread = || format!("unpark deferred: cannot reread blocker {target}#{number}");
+        let CmdOutcome::Ran(out) = gh_read("notify.blocker", &["api", &endpoint], root, false)
+        else {
+            anyhow::bail!(unread());
+        };
+        anyhow::ensure!(out.status.success(), unread());
+        #[derive(serde::Deserialize)]
+        struct State {
+            state: String,
+        }
+        let State { state } = serde_json::from_slice(&out.stdout).with_context(unread)?;
+        Ok(state.to_ascii_uppercase())
+    };
+    let mut fresh = ev.clone();
+    for r in &mut fresh.prose {
+        r.state = read(repo, r.number)?;
+    }
+    for dep in fresh.named.iter_mut().filter(|d| !d.checked) {
+        dep.state = Some(read(dep.repo.as_deref().unwrap_or(repo), dep.number)?);
+    }
+    for r in &mut fresh.remote {
+        r.state = read(&r.repo, r.number)?;
+    }
+    Ok(fresh)
+}
+
 /// Recheck the dependent after the blocker and split reads. A changed body
 /// needs a new discovery pass, since the prior evidence is about the old park.
 /// Route on the live stage labels, then verify the result before posting a
@@ -959,6 +990,9 @@ fn unpark_local(repo: &str, d: &Dispatch<'_>, resweep: bool) -> Result<Option<Un
         .context("no state directory for pending unpark notices")?;
     let split_children = finished_split_children(d.writer.root, Some(repo), d.number, d.labels);
     let _lock = store.lock()?;
+    // The blocker states were read before the lock wait. Reread them now, so a
+    // blocker reopened meanwhile defers the release (fail closed on unreadable).
+    let evidence = &refresh_blockers(d.evidence, repo, d.writer.root)?;
     let eligible_labels = || -> Result<Vec<String>> {
         let issue = read_issue(d.number, repo, d.writer.root).context("unpark deferred")?;
         let labels = issue.label_names();
@@ -966,7 +1000,7 @@ fn unpark_local(repo: &str, d: &Dispatch<'_>, resweep: bool) -> Result<Option<Un
         anyhow::ensure!(
             issue.state == "open"
                 && body == d.body
-                && unpark_eligible(d.kind, &labels, body, d.evidence)
+                && unpark_eligible(d.kind, &labels, body, evidence)
                 && (!has_label(&labels, "loom:issue") || has_label(d.labels, "loom:issue")),
             "unpark deferred: the park or its eligibility changed during discovery"
         );
