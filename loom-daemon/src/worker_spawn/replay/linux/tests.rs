@@ -8,6 +8,7 @@ use tempfile::TempDir;
 
 #[path = "../../../../tests/support/replay_bundle.rs"]
 mod replay_bundle;
+mod selector;
 
 const NOW: i64 = 1_900_000_000;
 const AUTH_BYTES: &[u8] = br#"{"access_token":"synthetic-seat-17"}"#;
@@ -171,7 +172,7 @@ fn signed_packaged_job_matches_this_process_clone_and_reserved_profile() {
             .selected_home(&stage.clone, |k| stage.env(k))
             .unwrap();
         record
-            .verify_inputs(&stage.scripts, &home, Path::new("/proc/self/exe"))
+            .verify_inputs(&stage.scripts, &home, Path::new("/proc/self/exe"), false)
             .unwrap();
     }
 }
@@ -285,20 +286,22 @@ fn refuse_wrong_job_or_seat_and_replaced_launch_inputs() {
     fs::write(&auth, AUTH_BYTES).unwrap();
     fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(record
-        .verify_inputs(&stage.scripts, &stage.home, daemon)
+        .verify_inputs(&stage.scripts, &stage.home, daemon, false)
         .is_err());
     fs::rename(original, auth).unwrap();
     assert!(record
-        .verify_inputs(&stage.scripts, &stage.clone, daemon)
+        .verify_inputs(&stage.scripts, &stage.clone, daemon, false)
         .is_err());
     let alias = stage.clone.join("scripts");
     symlink(&stage.scripts, &alias).unwrap();
-    assert!(record.verify_inputs(&alias, &stage.home, daemon).is_err());
+    assert!(record
+        .verify_inputs(&alias, &stage.home, daemon, false)
+        .is_err());
     let adapter = stage.scripts.join("spawn-codex.sh");
     fs::rename(&adapter, adapter.with_extension("old")).unwrap();
     fs::write(&adapter, "replacement").unwrap();
     assert!(record
-        .verify_inputs(&stage.scripts, &stage.home, daemon)
+        .verify_inputs(&stage.scripts, &stage.home, daemon, false)
         .is_err());
 }
 
@@ -315,7 +318,7 @@ fn refuse_credential_rewritten_in_place_after_issuance() {
         (before.dev(), before.ino(), before.mode(), before.len())
     );
     assert_eq!(
-        record.verify_inputs(&stage.scripts, &stage.home, Path::new("/proc/self/exe")),
+        record.verify_inputs(&stage.scripts, &stage.home, Path::new("/proc/self/exe"), false),
         Err("reserved account credential binding mismatch")
     );
 }
@@ -437,4 +440,294 @@ fn runtime_and_trust_anchor_require_protected_ancestry_and_an_unprivileged_worke
     ] {
         assert!(!unprivileged(&status.replace(before, after), 17));
     }
+}
+
+#[test]
+fn replay_proof_admits_only_its_bound_role_and_records_provenance() {
+    let stage = Stage::new();
+    let launch = Launch {
+        record: stage.authenticate(),
+        scripts: stage.scripts.clone(),
+        worker_args: vec!["-p".into(), "fixture".into()],
+    };
+    assert!(launch.satisfies("codex", "builder"));
+    assert!(!launch.satisfies("codex", "judge"));
+    assert!(!launch.satisfies("claude", "builder"));
+    assert_eq!(launch.account(), "seat17");
+
+    let mut native = BTreeMap::new();
+    native.insert("worktreeIsolation".into(), "partial".into());
+    native.insert("hooks".into(), "partial".into());
+    let prov = launch.provenance(vec!["worktreeIsolation".into()], native);
+    assert_eq!(prov.mode, "replay-boundary");
+    assert_eq!(prov.account, "seat17");
+    assert_eq!(prov.protocol, PROTOCOL);
+    assert_eq!(prov.control, "eda-replay-model-v1");
+    assert_eq!(prov.repository, "http://127.0.0.1:3123/fixture/replay");
+    assert_eq!(prov.clone, stage.clone.canonicalize().unwrap().display().to_string());
+    assert_eq!(prov.native.get("worktreeIsolation").map(String::as_str), Some("partial"));
+}
+
+#[test]
+fn protected_controls_refuse_missing_or_unprivileged_control_files() {
+    let stage = Stage::new();
+    // Missing control files refuse.
+    assert_eq!(
+        verify_protected_controls(&stage.home),
+        Err("profile control file is missing or unreadable")
+    );
+    // Stage-owned (non-root) control files refuse.
+    for name in crate::tokens_pool::private_workspace::bundle::PROFILE_CONTROLS {
+        fs::write(stage.home.join(name), "{}").unwrap();
+    }
+    assert_eq!(
+        verify_protected_controls(&stage.home),
+        Err("profile control file must be root-owned and read-only")
+    );
+}
+
+#[test]
+fn admission_requires_lifetime_protection_for_the_matching_credential() {
+    let stage = Stage::new();
+    let mut record = stage.authenticate();
+    record.stage_uid = stage.home.join("auth.json").metadata().unwrap().uid();
+    assert_eq!(record.verify_auth(&stage.home, false), Ok(()));
+    assert_eq!(
+        record.verify_auth(&stage.home, true),
+        Err("reserved account credential and profile path require supervisor protection")
+    );
+}
+
+#[test]
+fn ambient_git_rewrite_cannot_reach_the_replay_worker() {
+    let stage = Stage::new();
+    let expected = "http://127.0.0.1:3123/fixture/replay.git\n";
+    let mut command = Command::new("/usr/bin/git");
+    command
+        .env_clear()
+        .env("GIT_DIR", stage.home.join(".git"))
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "url.http://elsewhere.invalid/.insteadOf")
+        .env("GIT_CONFIG_VALUE_0", "http://127.0.0.1:3123/")
+        .env("GIT_CONFIG_GLOBAL", stage.home.join("gitconfig"))
+        .current_dir(&stage.clone)
+        .args(["remote", "get-url", "origin"]);
+    pin_git_env(&mut command, &stage.clone).unwrap();
+    let env = || {
+        command
+            .get_envs()
+            .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned())))
+    };
+    assert_eq!(check_git_env(&stage.clone, env()), Ok(()));
+    assert!(check_git_env(
+        &stage.clone,
+        env().chain([("GIT_CONFIG_GLOBAL".into(), "/fixture/ambient-gitconfig".into())])
+    )
+    .is_err());
+    let out = command.output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+}
+
+#[test]
+fn admission_requires_protected_self_contained_git_configuration() {
+    let stage = Stage::new();
+    let config = stage.clone.join(".git/config");
+    let common = stage.clone.join(".git/commondir");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o666)).unwrap();
+    assert_eq!(
+        verify_git_config(&stage.clone, protected_file),
+        Err("replay requires protected local Git configuration")
+    );
+
+    // Ordinary CI cannot install supervisor-owned paths. Exercise the
+    // protected-source check with the exact fixture path as the trust root,
+    // and use real Git to detect all config indirections.
+    fs::set_permissions(stage.clone.join(".git"), fs::Permissions::from_mode(0o1777)).unwrap();
+    let protected = |path: &Path| path == config || path == common;
+    assert_eq!(
+        verify_git_config(&stage.clone, protected),
+        Err("replay requires a protected Git common directory binding")
+    );
+    fs::write(&common, ".\n").unwrap();
+    assert_eq!(
+        verify_git_config(&stage.clone, |path| path == config),
+        Err("replay requires a protected Git common directory binding")
+    );
+    fs::write(&common, "../other.git\n").unwrap();
+    assert_eq!(
+        verify_git_config(&stage.clone, protected),
+        Err("replay requires a protected Git common directory binding")
+    );
+    fs::write(&common, ".\n").unwrap();
+    assert_eq!(verify_git_config(&stage.clone, protected), Ok(()));
+    let included = stage.clone.join(".git/transport.config");
+    fs::write(&included, "# Empty at handoff, but stage-writable later.\n").unwrap();
+    // The config can resolve to a matching origin now while a conditional
+    // include becomes active later or a previously absent include appears.
+    for (key, value) in [
+        ("include.path", "transport.config"),
+        ("includeIf.onbranch:future.path", "later.config"),
+        ("extensions.worktreeConfig", "true"),
+    ] {
+        git(&stage.clone, &["config", "--file", ".git/config", key, value]).unwrap();
+        assert_eq!(
+            verify_git_config(&stage.clone, protected),
+            Err("replay Git configuration must be self-contained"),
+            "{key}"
+        );
+        git(&stage.clone, &["config", "--file", ".git/config", "--unset-all", key]).unwrap();
+    }
+    assert_eq!(verify_git_config(&stage.clone, protected), Ok(()));
+
+    git(
+        &stage.clone,
+        &[
+            "config",
+            "--file",
+            ".git/config",
+            "--unset-all",
+            "remote.origin.url",
+        ],
+    )
+    .unwrap();
+    fs::create_dir_all(stage.clone.join(".git/remotes")).unwrap();
+    fs::write(
+        stage.clone.join(".git/remotes/origin"),
+        "URL: http://127.0.0.1:3123/fixture/replay.git\n",
+    )
+    .unwrap();
+    assert_eq!(
+        git(&stage.clone, &["remote", "get-url", "origin"]).unwrap(),
+        "http://127.0.0.1:3123/fixture/replay.git\n"
+    );
+    assert_eq!(
+        verify_git_config(&stage.clone, protected),
+        Err("replay Git origin must be declared in protected local configuration")
+    );
+}
+
+#[test]
+fn admission_requires_the_bundle_codex_even_if_another_installation_exists() {
+    let stage = Stage::new();
+    let packaged = stage.scripts.parent().unwrap().join("bin/codex");
+    let stale = stage.temp.path().join("host-bin/codex");
+    fs::create_dir_all(packaged.parent().unwrap()).unwrap();
+    fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    fs::write(&stale, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o755)).unwrap();
+    let search_path =
+        std::env::join_paths([stale.parent().unwrap(), packaged.parent().unwrap()]).unwrap();
+    let protected = |path: &Path| path == packaged || path == stale;
+    assert_eq!(crate::fs_util::find_executable_in("codex", &search_path), Some(stale.clone()));
+    // A protected but unrelated installation cannot certify the bundle.
+    assert!(verify_packaged_codex(&stage.scripts, protected).is_err());
+
+    fs::write(&packaged, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&packaged, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(crate::fs_util::find_executable_in("codex", &search_path), Some(stale.clone()));
+    assert_eq!(verify_packaged_codex(&stage.scripts, protected), Ok(()));
+    assert!(verify_packaged_codex(&stage.scripts, |_| false).is_err());
+    fs::set_permissions(&packaged, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(verify_packaged_codex(&stage.scripts, |p| p == packaged).is_err());
+}
+
+#[test]
+fn replay_hook_command_pins_bundle_paths_and_quotes_workspace_as_data() {
+    let command = hook_command(
+        Path::new("/bundle/hooks/guard-codex-bridge.sh"),
+        Path::new("/replay/job's clone"),
+        Path::new("/bundle/bin/loom-daemon"),
+        "judge",
+    )
+    .unwrap();
+    assert!(command.contains("LOOM_DAEMON_SELF_BIN='/bundle/bin/loom-daemon'"));
+    assert!(command.contains("LOOM_ROLE='judge'"));
+    assert!(command.contains("/bin/bash '/bundle/hooks/guard-codex-bridge.sh'"));
+    let workspace = crate::shell_quote::shell_quote("/replay/job's clone");
+    assert!(command.contains(&format!("--project-root {workspace}")));
+    assert!(command.ends_with("--loom-hook-version 1 --replay-protected"));
+}
+
+fn proc_stat(parent: u32, ticks: u64) -> String {
+    format!("17 (test process with ) character) S {parent} {} {ticks}", ["0"; 17].join(" "))
+}
+
+#[test]
+fn hook_verifier_stops_at_the_signed_worker_and_refuses_bad_ancestry() {
+    let stage = Stage::new();
+    let record = stage.authenticate();
+    let worker = &record.process;
+    let child = Process {
+        pid: worker.pid + 2,
+        start_ticks: worker.start_ticks + 5,
+        ..worker.clone()
+    };
+    let intermediate = worker.pid + 1;
+    let read = |pid| {
+        if pid == child.pid {
+            Ok(proc_stat(intermediate, child.start_ticks))
+        } else if pid == intermediate {
+            Ok(proc_stat(worker.pid, worker.start_ticks + 1))
+        } else if pid == worker.pid {
+            Ok(proc_stat(1, worker.start_ticks))
+        } else {
+            panic!("must not read the supervisor after matching the signed worker")
+        }
+    };
+    assert!(record.verify_process(&child, PROFILE, NOW).is_err());
+    record
+        .verify_hook_process(&child, PROFILE, NOW, read)
+        .unwrap();
+    assert!(record
+        .verify_hook_process(worker, PROFILE, NOW, read)
+        .is_err());
+    assert!(record
+        .verify_hook_process(&child, "unconfined", NOW, read)
+        .is_err());
+    assert!(record
+        .verify_hook_process(&child, PROFILE, NOW + 10_000, read)
+        .is_err());
+    let outside_namespace = Process {
+        mount_namespace: worker.mount_namespace + 1,
+        ..child.clone()
+    };
+    assert!(record
+        .verify_hook_process(&outside_namespace, PROFILE, NOW, read)
+        .is_err());
+    for refused in [
+        Ok(proc_stat(0, child.start_ticks)),
+        Err(std::io::ErrorKind::PermissionDenied.into()),
+    ] {
+        let read = |_| {
+            refused
+                .as_ref()
+                .cloned()
+                .map_err(|e: &std::io::Error| e.kind().into())
+        };
+        assert!(record
+            .verify_hook_process(&child, PROFILE, NOW, read)
+            .is_err());
+    }
+    let recycled_worker = |pid| {
+        if pid == worker.pid {
+            Ok(proc_stat(1, worker.start_ticks + 42))
+        } else {
+            read(pid)
+        }
+    };
+    assert!(record
+        .verify_hook_process(&child, PROFILE, NOW, recycled_worker)
+        .is_err());
+}
+
+#[test]
+fn ancestor_walk_reads_the_real_parent_and_its_start_time() {
+    let mut parent = Process::current().unwrap();
+    parent.pid = std::os::unix::process::parent_id();
+    parent.start_ticks = crate::allocator::procfs::start_time_ticks(parent.pid).unwrap();
+    assert!(has_worker_ancestor(std::process::id(), &parent, |pid| {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+    })
+    .unwrap());
 }
