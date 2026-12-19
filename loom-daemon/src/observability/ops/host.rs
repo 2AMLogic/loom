@@ -20,6 +20,7 @@ use crate::telemetry::ops::{MetricName, MetricPoint};
 use crate::tokens_pool::private_workspace::{reader_image, SeatVolumeSamples, SeatVolumeUsage};
 use crate::tokens_pool::session_image;
 use std::path::Path;
+use std::time::Duration;
 
 /// One host resource sample, in bytes. `None` = unmeasurable.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -253,18 +254,34 @@ pub(super) fn seat_volume_points(sample: SeatVolumeUsage) -> Vec<MetricPoint> {
 }
 
 /// Rotate bounded volume reads off the collector and skip a tick if a
-/// preceding walk is still in progress.
-#[derive(Default)]
+/// preceding walk is still in progress. `interval` is the cadence the
+/// collector schedules walks at (#17497); it bounds how long a retained
+/// reading may back the rolling host total, one full rotation.
 pub(crate) struct SeatVolumeSampler {
+    interval: Duration,
     active: Option<tokio::task::JoinHandle<SeatVolumeSamples>>,
 }
 
 impl SeatVolumeSampler {
-    pub(crate) async fn record_if_due(&mut self, workspace_root: &Path) {
+    pub(crate) fn new(interval: Duration) -> Self {
+        SeatVolumeSampler {
+            interval,
+            active: None,
+        }
+    }
+
+    /// Sample one seat unless the preceding walk is still in progress. The
+    /// ops sink is the collector's to resolve: it is process-global state
+    /// this sampler would otherwise look up on every tick.
+    pub(crate) async fn record_if_due(
+        &mut self,
+        sink: Option<super::OpsSink>,
+        workspace_root: &Path,
+    ) {
         if self.active.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
-        let Some(sink) = super::global_ops_sink() else {
+        let Some(sink) = sink else {
             return;
         };
         // The task is finished here, so awaiting it only recovers the rolling samples.
@@ -278,12 +295,93 @@ impl SeatVolumeSampler {
             None => SeatVolumeSamples::default(),
         };
         let workspace_root = workspace_root.to_path_buf();
+        let interval = self.interval;
         self.active = Some(tokio::task::spawn_blocking(move || {
             let config = session_image::read_session_image_config(&workspace_root);
-            if let Some(usage) = samples.sample_configured(config, reader_image) {
+            if let Some(usage) = samples.sample_configured(interval, config, reader_image) {
                 sink.emit_metrics(seat_volume_points(usage));
             }
             samples
         }));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod seat_volume_tests {
+    use super::*;
+    use crate::observability::queue::QueueSink;
+    use crate::telemetry::TelemetryEnvelope;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A root whose session image configuration is refused, so a walk started
+    /// against it returns before its first Docker request.
+    fn unmeasurable_root() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
+        std::fs::write(
+            dir.path().join(".loom").join("config.json"),
+            r#"{"accounts":{"session":{"image":"loom-worker-session:latest"}}}"#,
+        )
+        .unwrap();
+        dir
+    }
+
+    #[derive(Default)]
+    struct CountingQueue(AtomicUsize);
+
+    impl QueueSink for CountingQueue {
+        fn offer(&self, _: TelemetryEnvelope) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn offer_durable(&self, envelope: TelemetryEnvelope) -> std::io::Result<()> {
+            self.offer(envelope);
+            Ok(())
+        }
+    }
+
+    fn active_id(sampler: &SeatVolumeSampler) -> Option<tokio::task::Id> {
+        sampler.active.as_ref().map(tokio::task::JoinHandle::id)
+    }
+
+    /// #17497: a tick that finds a walk still in progress starts no second
+    /// one, and the first tick after a walk has ended starts exactly one new
+    /// walk rather than a burst.
+    #[tokio::test]
+    async fn a_walk_in_progress_keeps_the_tick_from_starting_another() {
+        let root = unmeasurable_root();
+        let queue = Arc::new(CountingQueue::default());
+        let sink = super::super::OpsSink::new(queue.clone(), "host-a");
+        let mut sampler = SeatVolumeSampler::new(Duration::from_secs(900));
+        async fn tick(sampler: &mut SeatVolumeSampler, sink: &super::super::OpsSink, root: &Path) {
+            sampler.record_if_due(Some(sink.clone()), root).await;
+        }
+
+        // Without an ops sink nothing is walked and no task is kept.
+        sampler.record_if_due(None, root.path()).await;
+        assert!(sampler.active.is_none());
+
+        sampler.active = Some(tokio::spawn(std::future::pending::<SeatVolumeSamples>()));
+        let walking = active_id(&sampler);
+        for _ in 0..3 {
+            tick(&mut sampler, &sink, root.path()).await;
+            assert_eq!(active_id(&sampler), walking, "a second walk started");
+        }
+        assert_eq!(queue.0.load(Ordering::Relaxed), 0);
+
+        // Once that walk has ended, the next tick starts exactly one new one.
+        sampler.active.as_mut().unwrap().abort();
+        while !sampler.active.as_ref().unwrap().is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let ended = active_id(&sampler);
+        tick(&mut sampler, &sink, root.path()).await;
+        let next = active_id(&sampler);
+        assert!(next.is_some());
+        assert_ne!(next, ended);
+        sampler.active.take().unwrap().await.unwrap();
+        assert_eq!(queue.0.load(Ordering::Relaxed), 0, "an unmeasurable seat emits no point");
     }
 }

@@ -100,11 +100,23 @@ pub(crate) struct DispatchState {
     trace_context: Option<crate::telemetry::trace::TraceContext>,
 }
 
+/// The collector's periodic cadences, none of them driven by a bus event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cadences {
+    /// `tokens.snapshot` / `host.health` sampling ([`super::SNAPSHOT_INTERVAL`]).
+    pub snapshot: Duration,
+    /// Private workspace volume walks (#17497): one bounded pass per tick,
+    /// missed ticks skipped.
+    pub seat_volume: Duration,
+}
+
 /// Spawn the collector task on the shared daemon runtime. Subscribes to the
 /// frozen `sweep.global.dispatch` / `sweep.issue.*` topics and periodically
-/// (every `snapshot_interval`) samples host-level records. `daemon_started_at`
-/// is used only to compute `host.health`'s `uptime_sec` (approximated as this
-/// task's own uptime — see [`super::spawn_task`]'s doc comment).
+/// samples host-level records: `host.health` every [`Cadences::snapshot`] and
+/// one private workspace volume walk every [`Cadences::seat_volume`].
+/// `daemon_started_at` is used only to compute `host.health`'s `uptime_sec`
+/// (approximated as this task's own uptime — see [`super::spawn_task`]'s doc
+/// comment).
 ///
 /// `queue` is the fan-out sink (Issue #8756): with N exporters configured
 /// this is a [`super::queue::FanoutQueue`] cloning every envelope into each
@@ -120,7 +132,7 @@ pub fn spawn_task(
     queue: Arc<dyn QueueSink>,
     workspace_root: PathBuf,
     host_id: String,
-    snapshot_interval: Duration,
+    cadences: Cadences,
     daemon_started_at: Instant,
     workspace_pool: Arc<WorkspacePool>,
 ) -> tokio::task::JoinHandle<()> {
@@ -130,7 +142,7 @@ pub fn spawn_task(
         queue,
         workspace_root,
         host_id,
-        snapshot_interval,
+        cadences,
         daemon_started_at,
         workspace_pool,
     ))
@@ -141,12 +153,14 @@ async fn run_collector(
     queue: Arc<dyn QueueSink>,
     workspace_root: PathBuf,
     host_id: String,
-    snapshot_interval: Duration,
+    cadences: Cadences,
     daemon_started_at: Instant,
     workspace_pool: Arc<WorkspacePool>,
 ) {
     #[cfg(test)]
     let fixture = tests::SNAPSHOT_FIXTURE.try_with(Arc::clone).ok();
+    #[cfg(test)]
+    let seat_volume_ticks = tests::SEAT_VOLUME_TICKS.try_with(Arc::clone).ok();
     #[cfg(test)]
     let sample_host = fixture.is_none();
     #[cfg(not(test))]
@@ -156,11 +170,10 @@ async fn run_collector(
     let mut identities = identity::Sampler::default();
     let mut identity_timer = tokio::time::interval(Duration::from_secs(5));
     identity_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut snapshot_timer = tokio::time::interval(snapshot_interval);
+    let mut snapshot_timer = tokio::time::interval(cadences.snapshot);
     snapshot_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut seat_volume_sampler = super::ops::host::SeatVolumeSampler::default();
-    let mut seat_volume_timer =
-        tokio::time::interval(crate::tokens_pool::private_workspace::SEAT_VOLUME_SAMPLE_INTERVAL);
+    let mut seat_volume_sampler = super::ops::host::SeatVolumeSampler::new(cadences.seat_volume);
+    let mut seat_volume_timer = tokio::time::interval(cadences.seat_volume);
     seat_volume_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut disposition_sampler = super::ops::disposition::Sampler::default();
     let mut disposition_timer = tokio::time::interval(DISPOSITION_INTERVAL);
@@ -298,7 +311,16 @@ async fn run_collector(
             }
 
             _ = seat_volume_timer.tick(), if sample_host => {
-                seat_volume_sampler.record_if_due(&workspace_root).await;
+                #[cfg(test)]
+                if let Some(ticks) = &seat_volume_ticks {
+                    ticks.0
+                        .lock()
+                        .unwrap()
+                        .push((tokio::time::Instant::now(), cadences.seat_volume));
+                }
+                seat_volume_sampler
+                    .record_if_due(super::ops::global_ops_sink().cloned(), &workspace_root)
+                    .await;
             }
 
             _ = disposition_timer.tick() => {

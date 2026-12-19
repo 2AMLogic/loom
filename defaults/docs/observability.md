@@ -87,6 +87,7 @@ Precedence is **env > config > default**, the same rule every other
 | `queueCapacity` | `LOOM_OBSERVABILITY_QUEUE_CAPACITY` | 2000 |
 | `exporter` | `LOOM_OBSERVABILITY_EXPORTER` | unset ⇒ no exporter; `"otlp"` (§3). The retired `"https"` is skipped with a warning (#12813) |
 | `exporters` | — (config only) | unset ⇒ `exporter` (§3); an `otlp` entry may carry `headers_file` (§3) |
+| `seatVolumeSampleIntervalSecs` | `LOOM_OBSERVABILITY_SEAT_VOLUME_SAMPLE_INTERVAL_SECS` | 900 — seconds between private workspace volume walks; whole seconds 180–86,400 accepted (§3c, #17497) |
 | `claudeCodeTelemetry` | `LOOM_CLAUDE_CODE_TELEMETRY_*` | off — a nested, separately-resolved block (#9215) |
 
 `batchSize` limits the number of queued envelopes considered per flush.
@@ -685,6 +686,63 @@ values) is applied at emit, before the durable queue, and again at export;
 `MetricPoint::label` debug-asserts the key allowlist. Names, kinds and
 labels are listed in
 [`telemetry-schema.md` → `metric.points`](telemetry-schema.md#metricpoints).
+
+**Private workspace volume walks (#14678, #17497).** `loom.host.codex_workspace_volume.used_bytes{account}`
+and `.total_used_bytes` report the allocated bytes of the host's managed seat
+volumes. One **pass** measures **one** seat: it lists the inventory, re-checks
+the identity of every volume that still backs a retained reading, verifies the
+chosen volume's ownership and Docker-managed backing path, and runs `du -skx`
+on that one directory inside a short-lived, read-only, network-less container
+that never pulls an image. The cost is a metadata and directory-tree traversal
+— many small reads and no file data — so a cold walk of a 3 TB network volume
+has been recorded at 33–147 s while a warm one takes seconds. One read is
+capped at 175 s and the whole pass ends within 180 s whatever happens. Passes
+run off the host-health loop and never overlap: a tick that finds the previous
+pass still running is skipped, not queued, and ticks missed while the collector
+was busy are not replayed. The sampler therefore reads for at most 175 s of
+each interval — 19% at the default cadence, where the former fixed
+three-minute cadence allowed up to 97% and let slow walks keep the host's
+disk-busy gauge high for most of each interval.
+
+The cadence is `observability.seatVolumeSampleIntervalSecs`: a whole number of
+seconds from 180 (one pass budget — a faster timer would only tick while a
+pass is still running, and would scan tightly whenever a pass fails at once)
+to 86,400 (one pass a day leaves a many-seat total incomplete for days),
+default 900 (15 min). It resolves **env > config > default** like every other
+`observability.*` key. A whole number of seconds outside that range is named
+in a warning and gives way to the next tier, and a config value that is not a
+whole number at all is dropped when the block is read, so a typo can neither
+stop the walks nor run them back to back. The collector builds its
+timer from the resolved value once at startup, so a change takes effect at the
+next daemon start; the setting is independent of `flushIntervalSecs`, of the
+fixed 5 s host-status sample and of the 5 min `host.health` cadence. Two
+periods follow from it: one **pass** per interval, and one re-measurement of a
+**given seat** per `interval × seats`, because each pass advances one seat. A
+15-seat host therefore needs 15 × 900 s = 3 h 45 min to produce its first
+complete `total_used_bytes` at the default (45 min at the old cadence), and
+that rotation is also the freshness window: the total is emitted only when
+every volume in the latest inventory has a successful reading no older than one
+rotation, and a failed, replaced, removed or unverified volume withholds it
+until that seat is measured again. A per-seat gauge is a point at measurement
+time, not a series renewed every interval; alert on its absence over
+`interval × seats` plus one interval, not over a few minutes.
+
+**Reading `disk_io_busy` during a walk.** `loom.host.disk_io_busy` is the
+share of time the busiest whole disk had at least one request in flight, taken
+from the cumulative I/O-milliseconds field of `/proc/diskstats`, and
+`loom.host.disk_io_busy_ewma_30s` smooths it over 30 s. The sampler's own
+reads count toward it like any other workload's. A metadata walk issues
+thousands of small reads back to back, which keeps a request in flight nearly
+continuously even when each completes in well under a millisecond and
+throughput is a few MB/s, so the gauge reads 0.6–0.8 at low latency. A high
+busy fraction means "I/O in flight most of the time", not "saturated": read it
+alongside `loom.host.disk_read_bytes_per_sec`, the device's own latency and
+the host's I/O pressure-stall `full` line. At the default cadence the EWMA
+rises during a cold walk and decays within roughly two minutes of its end,
+about every 15 minutes, so the daily **median** on an otherwise idle host is
+expected to stay below 0.10 — the #17497 acceptance target, to be confirmed by
+a day of samples on a deployed host. A daily median near 0.8 means something
+else is reading, or the walks are running far more often than configured.
 
 **Queue dwell and starvation (#8856).** Each multi-workspace tick also emits
 `loom.queue.*` from the same per-issue ready-queue rows that `loom-daemon queue`

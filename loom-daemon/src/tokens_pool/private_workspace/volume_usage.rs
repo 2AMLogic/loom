@@ -10,7 +10,10 @@ use crate::tokens_pool::account_registry::validate_name;
 use crate::tokens_pool::session_image::SessionImageConfig;
 use crate::tokens_pool::session_lifecycle::DEFAULT_SESSION_IMAGE;
 
-pub(crate) const SEAT_VOLUME_SAMPLE_INTERVAL: Duration = Duration::from_secs(180);
+/// The bounded budget of one sampling pass (#17497). The cadence between
+/// passes is operator-configurable and is never shorter than this, so a pass
+/// that reads to its budget ends before the next one is due.
+pub(crate) const SEAT_VOLUME_PASS_BUDGET: Duration = Duration::from_secs(180);
 const MAX_READER_CANDIDATES: usize = 4;
 const METADATA_BUDGET: Duration = Duration::from_secs(3);
 // The observed cold scans ran from 32.815 to 147.2 seconds (#14678).
@@ -40,14 +43,18 @@ pub(crate) struct SeatVolumeSamples {
 impl SeatVolumeSamples {
     /// An invalid config suppresses this sample without dropping earlier
     /// readings. The next pass revalidates their identity and freshness.
+    /// `interval` is the cadence passes are scheduled at: a retained reading
+    /// may back the total for one rotation, `interval` per seat.
     pub(crate) fn sample_configured(
         &mut self,
+        interval: Duration,
         config: anyhow::Result<SessionImageConfig>,
         reader: impl FnOnce(Option<&str>, Instant) -> Option<String>,
     ) -> Option<SeatVolumeUsage> {
         self.sample_configured_until(
             config,
-            Instant::now() + SEAT_VOLUME_SAMPLE_INTERVAL,
+            interval,
+            Instant::now() + SEAT_VOLUME_PASS_BUDGET,
             Instant::now,
             reader,
         )
@@ -56,6 +63,7 @@ impl SeatVolumeSamples {
     fn sample_configured_until(
         &mut self,
         config: anyhow::Result<SessionImageConfig>,
+        interval: Duration,
         deadline: Instant,
         clock: impl Fn() -> Instant,
         reader: impl FnOnce(Option<&str>, Instant) -> Option<String>,
@@ -66,12 +74,17 @@ impl SeatVolumeSamples {
             );
             return None;
         };
-        Some(self.sample_until(deadline, clock, || reader(config.image.as_deref(), deadline)))
+        Some(
+            self.sample_until(interval, deadline, clock, || {
+                reader(config.image.as_deref(), deadline)
+            }),
+        )
     }
 
     /// Resolve the verified reader lazily, only when a seat can be measured.
     fn sample_until(
         &mut self,
+        interval: Duration,
         deadline: Instant,
         clock: impl Fn() -> Instant,
         reader_image: impl FnOnce() -> Option<String>,
@@ -135,8 +148,7 @@ impl SeatVolumeSamples {
 
         let now = clock();
         // Budget for a complete roster rotation even when more seats are added.
-        let maximum_age = SEAT_VOLUME_SAMPLE_INTERVAL
-            .saturating_mul(u32::try_from(roster.len()).unwrap_or(u32::MAX));
+        let maximum_age = interval.saturating_mul(u32::try_from(roster.len()).unwrap_or(u32::MAX));
         self.readings
             .retain(|_, (measured, _, _)| now.duration_since(*measured) < maximum_age);
         let total = if inventory_complete && self.readings.len() == roster.len() {
