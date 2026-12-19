@@ -25,7 +25,9 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use crate::fs_util::FileLock;
 
 /// Loss reason: the queue was at capacity and evicted the oldest envelope
 /// ([`super::queue::DurableQueue::push`]'s drop-oldest path). Envelope units.
@@ -128,11 +130,9 @@ impl LossLedger {
     /// Refresh the legacy baseline before the journal takes ownership.
     /// A failed read leaves the migration pending.
     pub(super) fn legacy_counts(&self) -> io::Result<BTreeMap<String, u64>> {
+        self.retry_pending();
         let mut guard = self.lock();
         guard.persisted = read_counts(&self.path)?;
-        if let Err(error) = self.persist_pending(&mut guard) {
-            self.warn_write(error);
-        }
         Ok(guard.persisted.clone())
     }
 
@@ -143,39 +143,59 @@ impl LossLedger {
 
     /// Add every entry of `losses`, then persist once. An unreadable ledger
     /// retains its on-disk data and the in-memory increments can be retried.
-    /// The queue holds its journal lock here to serialize independent writers.
     pub fn record_losses(&self, losses: &BTreeMap<String, u64>) {
-        let mut guard = self.lock();
-        add_counts(&mut guard.pending, losses);
-        self.flush_locked(&mut guard);
-    }
-
-    pub(super) fn flush_pending(&self) {
-        self.flush_locked(&mut self.lock());
-    }
-
-    fn flush_locked(&self, guard: &mut LedgerCounts) {
-        if guard.pending.is_empty() {
-            return;
-        }
-        let result = read_counts(&self.path).and_then(|persisted| {
-            guard.persisted = persisted;
-            self.persist_pending(guard)
-        });
-        if let Err(error) = result {
+        if let Err(error) = self.try_record_losses(losses) {
             self.warn_write(error);
         }
     }
 
-    pub(super) fn defer_losses(&self, losses: &BTreeMap<String, u64>) {
-        if !losses.is_empty() {
-            add_counts(&mut self.lock().pending, losses);
+    fn try_record_losses(&self, losses: &BTreeMap<String, u64>) -> io::Result<()> {
+        {
+            let mut guard = self.lock();
+            add_counts(&mut guard.pending, losses);
+            if guard.pending.is_empty() {
+                return Ok(());
+            }
+        }
+        let lock = FileLock::lock_exclusive(&self.path.with_added_extension("lock"))?;
+        self.persist_pending(lock)
+    }
+
+    /// Once a receiver has answered, its count belongs to this process even
+    /// if shutdown cancels queue settlement. The blocking task owns the
+    /// pending write and never acknowledges any queue entries.
+    pub(super) async fn record_for_sender(
+        self: &Arc<Self>,
+        losses: &BTreeMap<String, u64>,
+    ) -> io::Result<()> {
+        if losses.is_empty() {
+            return Ok(());
+        }
+        let ledger = Arc::clone(self);
+        let losses = losses.clone();
+        tokio::task::spawn_blocking(move || ledger.try_record_losses(&losses)).await?
+    }
+
+    /// An earlier write failure can be retried during a snapshot or migration.
+    /// Neither operation needs to wait for a peer updating the ledger.
+    pub(super) fn retry_pending(&self) {
+        if self.lock().pending.is_empty() {
+            return;
+        }
+        let lock = FileLock::try_lock_exclusive(&self.path.with_added_extension("lock"));
+        if let Err(error) = lock.and_then(|lock| match lock {
+            Some(lock) => self.persist_pending(lock),
+            None => Ok(()),
+        }) {
+            self.warn_write(error);
         }
     }
 
-    fn persist_pending(&self, guard: &mut LedgerCounts) -> io::Result<()> {
+    // The stable sibling lock covers the read, addition and atomic replacement.
+    fn persist_pending(&self, _file_lock: FileLock) -> io::Result<()> {
+        let mut guard = self.lock();
         if !guard.pending.is_empty() {
-            let mut counts = guard.persisted.clone();
+            let mut counts = read_counts(&self.path)?;
             add_counts(&mut counts, &guard.pending);
             persist(&self.path, &counts)?;
             guard.persisted = counts;
@@ -246,6 +266,7 @@ pub(super) fn restore_journal_losses(
     overflow: u64,
     capacity_shrink: Option<u64>,
 ) -> io::Result<()> {
+    let _file_lock = FileLock::lock_exclusive(&path.with_added_extension("lock"))?;
     let mut counts = read_counts(path)?;
     if overflow != 0 {
         counts.insert(REASON_QUEUE_OVERFLOW.to_string(), overflow);
@@ -324,6 +345,36 @@ mod tests {
         let ledger = LossLedger::open(path.clone());
         ledger.record_losses(&BTreeMap::new());
         assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_sender_leaves_its_contended_ledger_write_running() {
+        use std::time::Duration;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.loss.json");
+        let ledger = Arc::new(LossLedger::open(path.clone()));
+        let lock = FileLock::lock_exclusive(&path.with_added_extension("lock")).unwrap();
+        let (release, held) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let _lock = lock;
+            let _ = held.recv_timeout(Duration::from_secs(2));
+        });
+        let losses = BTreeMap::from([(REASON_RECEIVER_REJECTED.to_string(), 1)]);
+        let result =
+            tokio::time::timeout(Duration::from_millis(40), ledger.record_for_sender(&losses))
+                .await;
+        assert!(result.is_err(), "the sender must yield while the ledger is locked");
+        drop(ledger);
+        release.send(()).unwrap();
+        peer.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while read_counts(&path).unwrap() != losses {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the write survives the sender and its handle");
     }
 
     #[test]

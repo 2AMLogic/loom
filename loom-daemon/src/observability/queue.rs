@@ -92,10 +92,9 @@ const HEADER_KEY: &str = "loom_queue_header";
 /// Older daemons ignore ack records. Prepare each stopped queue with
 /// `telemetry-queue-rollback` before running an older daemon.
 const ACK_KEY: &str = "loom_queue_ack";
-/// Amortize sparse compaction across at least this many dead envelope lines.
-/// Compaction is retried at twice the capacity; if it keeps failing, appends
-/// stop (and offers return an error) at this multiple of the capacity.
+/// Bound all records after the header, including a final ack per live offer.
 const HARD_JOURNAL_LINES_FACTOR: usize = 4;
+/// Amortize sparse compaction across at least this many dead envelope lines.
 const MIN_DEAD_LINES: usize = 32;
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);
 
@@ -229,8 +228,11 @@ struct QueueState {
     items: VecDeque<QueueEntry>,
     /// Envelope lines currently in the file, dead (evicted or acked) ones
     /// included.
-    file_lines: usize,
-    /// True once the file exists with a header, so appends need not write one.
+    offer_lines: usize,
+    ack_lines: usize,
+    /// Live offers at the last disk checkpoint, before any local, buffered changes.
+    disk_live: usize,
+    /// The journal can accept a checkpoint. Buffered offers form a private suffix.
     file_ready: bool,
     /// The version we last read or wrote under the sibling lock.
     observed: Option<ObservedJournal>,
@@ -269,6 +271,10 @@ impl QueueState {
 
     fn memory_only(&self) -> bool {
         self.observed.is_none() && self.items.iter().all(|entry| entry.buffered)
+    }
+
+    fn has_buffered_offers(&self) -> bool {
+        self.items.back().is_some_and(|entry| entry.buffered)
     }
 
     fn snapshot(&self, n: usize) -> QueueSnapshot {
@@ -313,7 +319,7 @@ impl QueueState {
                     id: loom_queue_id,
                     buffered: false,
                 });
-                self.file_lines += 1;
+                self.offer_lines += 1;
                 checkpoint
             } else if let Ok(Control::Ack(checkpoint)) = serde_json::from_slice(line) {
                 let Some(remove) = self
@@ -328,6 +334,7 @@ impl QueueState {
                     .drain(..remove)
                     .filter(|e| evicted_last(&e.envelope))
                     .count();
+                self.ack_lines += 1;
                 checkpoint
             } else {
                 return false;
@@ -336,6 +343,7 @@ impl QueueState {
                 return false;
             }
         }
+        self.disk_live = self.items.len();
         true
     }
 
@@ -347,10 +355,14 @@ impl QueueState {
         }
     }
 
+    fn journal_lines(&self) -> usize {
+        self.offer_lines.saturating_add(self.ack_lines)
+    }
+
     fn has_sparse_history(&self) -> bool {
         let live = self.items.len();
         // Pay for copying each survivor with at least three dead lines.
-        self.file_lines.saturating_sub(live) >= MIN_DEAD_LINES.max(live.saturating_mul(3))
+        self.journal_lines().saturating_sub(live) >= MIN_DEAD_LINES.max(live.saturating_mul(3))
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&TelemetryEnvelope) -> bool) -> usize {
@@ -411,7 +423,7 @@ pub struct DurableQueue {
     lock_path: PathBuf,
     capacity: usize,
     /// Exporter-reported losses and historical counts from earlier formats.
-    ledger: LossLedger,
+    ledger: Arc<LossLedger>,
     state: Mutex<QueueState>,
 }
 
@@ -616,7 +628,7 @@ impl DurableQueue {
         let path = resolve_journal_path(path);
         DurableQueue {
             lock_path: journal_lock_path(&path),
-            ledger,
+            ledger: Arc::new(ledger),
             path,
             capacity: capacity.max(1),
             state: Mutex::new(QueueState {
@@ -659,9 +671,12 @@ impl DurableQueue {
             queue.evict_if_full(&mut state);
             state.push_back(QueueEntry::new(envelope));
             queue.persist_offer(&mut state, true)?;
-        } else if removed > 0 {
+        } else if removed > 0 || state.pending_trim > 0 {
             queue.resolve_legacy_losses(&mut state);
-            queue.rewrite(&mut state, false)?;
+            queue.rewrite(&mut state, true)?;
+        } else {
+            // A previous prune may have renamed the journal and failed its directory sync.
+            queue.sync_directory(&mut state)?;
         }
         Ok(())
     }
@@ -749,16 +764,25 @@ impl DurableQueue {
     /// buffered offers too, before a durable writer can report success.
     fn persist_offer(&self, state: &mut QueueState, durable: bool) -> io::Result<()> {
         self.resolve_legacy_losses(state);
-        if !state.file_ready {
+        // An append can commit only its own offer. Earlier buffered entries
+        // must reach disk in the same replacement before reporting success.
+        if !state.file_ready
+            || state
+                .items
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(|entry| entry.buffered)
+        {
             return self.rewrite(state, durable);
         }
-        if state.file_lines >= self.capacity.saturating_mul(2) {
+        // Reserve one ack per survivor so the committed backlog can drain
+        // one record at a time even if every subsequent compaction fails.
+        let room_to_append = state.journal_lines().saturating_add(state.items.len())
+            < self.capacity.saturating_mul(HARD_JOURNAL_LINES_FACTOR);
+        if state.offer_lines >= self.capacity.saturating_mul(2) || !room_to_append {
             match self.rewrite(state, durable) {
-                Err(error)
-                    if state.file_lines
-                        < self.capacity.saturating_mul(HARD_JOURNAL_LINES_FACTOR)
-                        && state.items.back().is_some_and(|entry| entry.buffered) =>
-                {
+                Err(error) if room_to_append && state.has_buffered_offers() => {
                     // The old journal is still appendable. A failed optional
                     // compaction must not strand this offer in memory, but
                     // only up to a hard line bound: past it the error is
@@ -780,7 +804,9 @@ impl DurableQueue {
         line.push(b'\n');
         let file = self.append(state, &line)?;
         state.items.back_mut().expect("just appended").buffered = false;
-        state.file_lines += 1;
+        state.offer_lines += 1;
+        state.disk_live = state.items.len();
+        state.buffered_evictions = 0;
         if durable {
             sync_counted(&file)?;
             self.sync_directory(state)?;
@@ -830,16 +856,7 @@ impl DurableQueue {
 
     /// Record losses by reason in the same ledger used by the sender.
     pub fn record_losses(&self, losses: &std::collections::BTreeMap<String, u64>) {
-        if losses.is_empty() {
-            return;
-        }
-        match FileLock::lock_exclusive(&self.lock_path) {
-            Ok(_journal) => self.ledger.record_losses(losses),
-            Err(error) => {
-                self.ledger.defer_losses(losses);
-                self.warn_io("lock", &error);
-            }
-        }
+        self.ledger.record_losses(losses);
     }
 
     /// Total bulk-backfill offers refused at the backfill limit over this
@@ -946,6 +963,7 @@ impl DurableQueue {
     }
 
     pub(super) async fn sender_snapshot(&self, n: usize) -> io::Result<QueueSnapshot> {
+        self.ledger.retry_pending();
         self.snapshot_with_lock(n, self.sender_lock().await, true)
     }
 
@@ -976,16 +994,15 @@ impl DurableQueue {
         for_export: bool,
     ) -> io::Result<QueueSnapshot> {
         let (mut state, journal) = self.sender_state(journal)?;
-        if for_export && journal.is_some() {
-            self.ledger.flush_pending();
-        }
         let needs_commit = state.needs_ids
             || (for_export && state.pending_trim > 0)
-            || (!state.file_ready && state.items.iter().any(|entry| entry.buffered));
+            || state.has_buffered_offers();
         if journal.is_some() && needs_commit {
             self.resolve_legacy_losses(&mut state);
             if let Err(error) = self.rewrite(&mut state, true) {
-                if !state.memory_only() {
+                // An intact journal can still acknowledge its committed
+                // prefix while this handle drains the private buffered suffix.
+                if !state.memory_only() && !(state.file_ready && state.has_buffered_offers()) {
                     return Err(error);
                 }
                 self.warn_io("persist buffered offers", &error);
@@ -1055,38 +1072,22 @@ impl DurableQueue {
         snapshot: &QueueSnapshot,
         outcome: &super::outcome::BatchOutcome,
     ) -> io::Result<std::collections::BTreeMap<String, u64>> {
-        // The receiver's count belongs to this response. Capture it before
-        // waiting for the lock, even if settlement fails or is cancelled.
+        // Receiver counts belong to the response, independent of which
+        // occurrences we can subsequently remove from the queue.
         let receiver_losses = outcome.receiver_losses();
-        self.ledger.defer_losses(&receiver_losses);
-        if outcome.acknowledged == 0 && receiver_losses.is_empty() {
+        self.ledger.record_for_sender(&receiver_losses).await?;
+        if outcome.acknowledged == 0 {
             return Ok(receiver_losses);
         }
-        let lock = self.sender_lock().await;
-        let (mut state, journal) = match self.sender_state(lock) {
-            Ok(settled) => settled,
-            Err(error) => {
-                // The handle may be dropped after this failure (one-shot
-                // flushes), so hand the receiver's count to the ledger file
-                // now instead of leaving it only in memory. The ledger has
-                // its own file; if that write fails too it stays pending.
-                self.ledger.flush_pending();
-                return Err(error);
-            }
+        let removed = {
+            let (mut state, _journal) = self.sender_state(self.sender_lock().await)?;
+            self.remove_snapshot(&mut state, snapshot, outcome.acknowledged)?
         };
-        let removed = self.remove_snapshot(&mut state, snapshot, outcome.acknowledged);
-        let mut losses = outcome.envelope_loss_counts(|index| {
-            removed
-                .as_ref()
-                .is_ok_and(|indices| indices.binary_search(&index).is_ok())
-        });
-        if journal.is_some() {
-            self.ledger.record_losses(&losses);
-        } else {
-            self.ledger.defer_losses(&losses);
-        }
+        let mut losses =
+            outcome.envelope_loss_counts(|index| removed.binary_search(&index).is_ok());
+        self.ledger.record_for_sender(&losses).await?;
         losses.extend(receiver_losses);
-        removed.map(|_| losses)
+        Ok(losses)
     }
 
     /// Drop every queued envelope `keep` rejects, wherever it sits, and
@@ -1146,11 +1147,9 @@ impl DurableQueue {
 
         if let Some(stamp) = stamp {
             let mut file = std::fs::File::open(&self.path)?;
-            if let Some(previous) = state
-                .observed
-                .as_ref()
-                .filter(|old| state.file_ready && stamp.extends(&old.stamp))
-            {
+            if let Some(previous) = state.observed.as_ref().filter(|old| {
+                state.file_ready && !state.has_buffered_offers() && stamp.extends(&old.stamp)
+            }) {
                 file.seek(io::SeekFrom::Start(previous.stamp.len))?;
                 let tail = read_journal(&mut file)?;
                 if state.apply_tail(&tail, self.capacity) {
@@ -1165,6 +1164,7 @@ impl DurableQueue {
             let bytes = read_journal(&mut file)?;
             let mut loaded = replay(&bytes);
             let observed = ObservedJournal::new(file)?;
+            state.disk_live = loaded.items.len();
             state.pending_trim = loaded.items.len().saturating_sub(self.capacity);
             loaded.items.drain(..state.pending_trim);
             state.capacity_shrink = loaded.capacity_shrink;
@@ -1176,7 +1176,8 @@ impl DurableQueue {
                 .filter(|e| evicted_last(&e.envelope))
                 .count();
             let previous = std::mem::replace(&mut state.items, loaded.items);
-            state.file_lines = loaded.lines;
+            state.offer_lines = loaded.offer_lines;
+            state.ack_lines = loaded.ack_lines;
             state.file_ready = !loaded.corrupt
                 && state.pending_trim == 0
                 && !state.needs_ids
@@ -1201,7 +1202,6 @@ impl DurableQueue {
                     self.evict_if_full(state);
                     state.push_back(entry);
                 }
-                state.file_ready = false;
             }
             state.observed = Some(observed);
         } else {
@@ -1260,8 +1260,28 @@ impl DurableQueue {
             let mut checkpoint = state.checkpoint();
             checkpoint.protected -= protected;
             checkpoint.bulk -= count - protected;
-            let record = format!("{}\n", serde_json::json!({ ACK_KEY: checkpoint }));
-            self.append(state, record.as_bytes())?;
+            // A refused offer lives only in this handle's suffix. Counting it
+            // in an ack would make replay resurrect an older on-disk offer.
+            for entry in state
+                .items
+                .range(count..)
+                .rev()
+                .take_while(|entry| entry.buffered)
+            {
+                if evicted_last(&entry.envelope) {
+                    checkpoint.protected -= 1;
+                } else {
+                    checkpoint.bulk -= 1;
+                }
+            }
+            let disk_live = checkpoint.bulk + checkpoint.protected;
+            if disk_live < state.disk_live {
+                let record = format!("{}\n", serde_json::json!({ ACK_KEY: checkpoint }));
+                self.append(state, record.as_bytes())?;
+                state.ack_lines += 1;
+                state.disk_live = disk_live;
+                state.buffered_evictions = 0;
+            }
             state.items.drain(..count);
             state.protected -= protected;
             if state.has_sparse_history() {
@@ -1347,7 +1367,9 @@ impl DurableQueue {
         for entry in &mut state.items {
             entry.buffered = false;
         }
-        state.file_lines = state.items.len();
+        state.offer_lines = state.items.len();
+        state.ack_lines = 0;
+        state.disk_live = state.items.len();
         state.file_ready = true;
         state.directory_sync_pending = true;
         state.rewrites += 1;
@@ -1522,7 +1544,8 @@ struct Loaded {
     capacity_shrink: Option<u64>,
     legacy_shrink_pending: bool,
     items: VecDeque<QueueEntry>,
-    lines: usize,
+    offer_lines: usize,
+    ack_lines: usize,
     header_capacity: Option<usize>,
     overflow: Option<u64>,
     legacy_overflow_pending: bool,
@@ -1570,7 +1593,7 @@ fn replay(bytes: &[u8]) -> Loaded {
                 id: metadata.loom_queue_id,
                 buffered: false,
             };
-            loaded.lines += 1;
+            loaded.offer_lines += 1;
             if let Some(counts) = &mut remaining {
                 let left = if evicted_last(&item.envelope) {
                     &mut counts.protected
@@ -1594,7 +1617,10 @@ fn replay(bytes: &[u8]) -> Loaded {
                     loaded.legacy_shrink_pending = header.legacy_shrink_pending;
                     loaded.legacy_overflow_pending = header.legacy_overflow_pending;
                 }
-                Ok(Control::Ack(checkpoint)) => remaining = remaining.or(Some(checkpoint)),
+                Ok(Control::Ack(checkpoint)) => {
+                    loaded.ack_lines += 1;
+                    remaining = remaining.or(Some(checkpoint));
+                }
                 Err(_) => loaded.corrupt = true,
             }
         }
@@ -2182,6 +2208,80 @@ mod tests {
         assert_eq!(reopened.dropped_total(), 7);
     }
 
+    fn rejected_log_record() -> crate::observability::exporter::BatchOutcome {
+        use crate::observability::exporter::{BatchOutcome, SignalCounts};
+        BatchOutcome {
+            acknowledged: 1,
+            signals: [(
+                "log_records".into(),
+                SignalCounts {
+                    rejected: 1,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..BatchOutcome::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn receiver_ledger_failure_leaves_the_prefix_retryable() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let queue = DurableQueue::open(path.clone(), 8);
+        queue.push_durable(envelope(1)).unwrap();
+        let batch = queue.sender_snapshot(1).await.unwrap();
+        let ledger = loss_ledger_path(&path);
+        std::fs::create_dir(&ledger).unwrap();
+        assert!(queue
+            .finish_export(&batch, &rejected_log_record())
+            .await
+            .is_err());
+        assert_eq!(issues(&DurableQueue::open(path.clone(), 8)), [1]);
+        std::fs::remove_dir(&ledger).unwrap();
+        assert_eq!(queue.sender_snapshot(1).await.unwrap().ids, batch.ids);
+        assert_eq!(DurableQueue::open(path, 8).dropped_by_reason()["receiver_rejected"], 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_receiver_rejections_survive_failed_journal_settlement() {
+        const SENDERS: usize = 12;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        DurableQueue::open(path.clone(), 8)
+            .push_durable(envelope(1))
+            .unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..SENDERS {
+            let queue = DurableQueue::open(path.clone(), 8);
+            let snapshot = queue.try_peek_snapshot(1).unwrap();
+            handles.push((queue, snapshot));
+        }
+        let lock = journal_lock_path(&path);
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        let start = Arc::new(tokio::sync::Barrier::new(SENDERS));
+        let mut senders = tokio::task::JoinSet::new();
+        for (queue, snapshot) in handles {
+            let start = start.clone();
+            senders.spawn(async move {
+                start.wait().await;
+                assert!(queue
+                    .finish_export(&snapshot, &rejected_log_record())
+                    .await
+                    .is_err());
+            });
+        }
+        while let Some(result) = senders.join_next().await {
+            result.unwrap();
+        }
+        std::fs::remove_dir(lock).unwrap();
+        let reopened = DurableQueue::open(path, 8);
+        assert_eq!(issues(&reopened), [1]);
+        assert_eq!(reopened.dropped_by_reason()["receiver_rejected"], u64_of(SENDERS));
+    }
+
     #[test]
     fn survives_reopen_across_a_simulated_restart() {
         let dir = tempdir().unwrap();
@@ -2365,12 +2465,51 @@ mod tests {
         assert_eq!(issues(&queue), vec![1, 2, 3]);
     }
 
+    #[test]
+    fn failed_compaction_bounds_ack_refill_cycles_and_drains_committed_offers() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let capacity = 8;
+        let queue = DurableQueue::open(path.clone(), capacity);
+        for i in 0..16 {
+            queue.push_durable(envelope(i)).unwrap();
+        }
+        let temporary = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
+        std::fs::create_dir(&temporary).unwrap();
+        let peer = DurableQueue::open(path.clone(), capacity);
+        let mut committed: VecDeque<_> = (8..16).collect();
+        for i in 16..1016 {
+            let batch = queue.peek_snapshot(1);
+            assert_eq!(queue.try_ack_snapshot(&batch, 1).unwrap(), 1);
+            if committed.front() == Some(&(i - 8)) {
+                committed.pop_front();
+            }
+            let before_offer = path.metadata().unwrap().len();
+            queue.push(envelope(i));
+            if path.metadata().unwrap().len() > before_offer {
+                committed.push_back(i);
+            }
+            assert_eq!(committed, issues(&peer), "peer's committed FIFO at offer {i}");
+        }
+        let contents = std::fs::read(&path).unwrap();
+        let lines = contents.iter().filter(|&&byte| byte == b'\n').count();
+        assert!(lines <= 1 + capacity * HARD_JOURNAL_LINES_FACTOR, "{lines} journal lines");
+        assert!(
+            DurableQueue::open(path.clone(), capacity).is_empty(),
+            "committed backlog drained"
+        );
+        assert_eq!(issues(&queue), (1008..1016).collect::<Vec<_>>());
+
+        std::fs::remove_dir(temporary).unwrap();
+        queue.ack(2);
+        queue.push_durable(envelope(1016)).unwrap();
+        assert_eq!(issues(&DurableQueue::open(path, capacity)), (1010..=1016).collect::<Vec<_>>());
+    }
+
     /// A compaction that keeps failing must not let the journal grow without
     /// bound: appends stop at a hard line limit and offers report an error.
-    #[cfg(unix)]
     #[test]
     fn a_persistently_failing_compaction_keeps_the_journal_bounded() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         let path = dir.path().join("q.jsonl");
         let capacity = 8;
@@ -2378,24 +2517,27 @@ mod tests {
         for i in 0..(capacity * 2) as u32 {
             queue.push(envelope(i));
         }
-        let probe = dir.path().join("probe");
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
-        if std::fs::File::create(&probe).is_ok() {
-            // Running as a user that ignores directory permissions.
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-            return;
-        }
+        let temporary = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
+        std::fs::create_dir(temporary).unwrap();
         let mut failures = 0;
         for i in 0..1000u32 {
             if queue.push_durable(envelope(100 + i)).is_err() {
                 failures += 1;
             }
         }
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // A fresh sender can still use each reserved ack slot, even after
+        // the producer exhausted its budget and evicted its local prefix.
+        let sender = DurableQueue::open(path.clone(), capacity);
+        assert_eq!(sender.len(), capacity);
+        for _ in 0..capacity {
+            let snapshot = sender.try_peek_snapshot(1).unwrap();
+            assert_eq!(sender.try_ack_snapshot(&snapshot, 1).unwrap(), 1);
+        }
+        assert!(DurableQueue::open(path.clone(), capacity).is_empty());
         let lines = std::fs::read_to_string(&path).unwrap().lines().count();
         assert!(failures > 0, "offers beyond the bound must return an error");
         assert!(
-            lines <= capacity * HARD_JOURNAL_LINES_FACTOR + 8,
+            lines <= capacity * HARD_JOURNAL_LINES_FACTOR + 1,
             "journal grew to {lines} lines"
         );
     }

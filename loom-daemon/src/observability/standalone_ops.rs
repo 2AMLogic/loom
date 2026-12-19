@@ -623,6 +623,41 @@ mod tests {
         assert!(deliver(&cfg, d.path(), TAG, &record("r", "open"), None, same_rule("r"), T).is_ok());
     }
 
+    #[test]
+    #[serial]
+    fn prune_only_delivery_commits_the_trim_that_removed_a_superseded_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = config(root, &dead_endpoint(), &dead_endpoint());
+        cfg.queue_capacity = Some(2);
+        let path = queue_path(root, TAG, 0);
+        let queue = DurableQueue::open(path.clone(), 8);
+        for rule in ["resolved-rule", "other-a", "other-b"] {
+            queue
+                .push_durable(TelemetryEnvelope::new("h", record(rule, "open")))
+                .unwrap();
+        }
+        let resolve = || {
+            deliver(
+                &cfg,
+                root,
+                TAG,
+                &record("resolved-rule", "resolved"),
+                Some(&[]),
+                same_rule("resolved-rule"),
+                T,
+            )
+        };
+        let temporary = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
+        std::fs::create_dir(&temporary).unwrap();
+        assert!(resolve().is_err(), "a failed trim must leave the watchdog's delivery retryable");
+        assert_eq!(queue.peek_batch(8).len(), 3);
+        std::fs::remove_dir(temporary).unwrap();
+        assert_eq!(resolve().unwrap().delivery(), Delivery::Exported);
+        assert_eq!(queued(root, 0), ["other-a:open", "other-b:open"]);
+        assert_eq!(DurableQueue::open(path, 8).dropped_by_reason()["capacity_shrink"], 1);
+    }
+
     #[cfg(unix)]
     #[test]
     #[serial]

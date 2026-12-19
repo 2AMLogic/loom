@@ -67,11 +67,22 @@ same journal. Replacement or damage triggers full replay. Compaction also
 prunes acknowledged history from sparse journals so short-lived processes
 can reopen them without reading a large backlog of already-sent records.
 A failed compaction can fall back to appending when the journal is intact.
+Before appending an offer, the writer reserves one acknowledgement per
+surviving offer. The offer lines, acknowledgement lines and reservation must
+fit within four times the configured capacity, excluding the header.
+If the offer would exceed this budget and compaction fails, an ordinary
+offer stays buffered and a durable offer reports an error.
+Acknowledging a buffered offer alone consumes no journal space once the
+committed backlog has drained.
 Senders can drain offers held only in memory after a failed first write.
 An unreadable disk backlog stays queued for recovery. A durable offer syncs
 the journal file and any pending rename before it reports success. If the
 configured journal is a file symlink, its loss ledger stays beside the
 configured name. Use that name for migration and rollback.
+
+Each receiver-reported rejection count is written to the loss ledger before
+the sender waits to acknowledge the batch. The ledger's sibling `.loss.json.lock`
+serializes updates from separate senders, including when the journal is busy.
 
 **Upgrading to journal acknowledgements.** Stop the daemon and all standalone
 writers that use its queues, including active workers and scheduled one-shot

@@ -486,9 +486,10 @@ mod tests {
         assert_eq!(status.snapshot().signal_counts["metric_data_points"].rejected, 2);
         std::fs::remove_dir(lock).unwrap();
 
-        // The peer can settle the occurrence while this sender's count is
-        // still deferred. An empty flush must nevertheless persist the count.
+        // The response is already durable. Neither a peer settling its
+        // occurrence nor later empty flushes should charge it a second time.
         let peer = DurableQueue::open(path.clone(), 8);
+        assert_eq!(peer.dropped_by_reason()["receiver_rejected"], 2);
         peer.ack(1);
         let exporter = FakeExporter::new(true);
         for _ in 0..2 {

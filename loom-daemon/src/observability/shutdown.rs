@@ -315,6 +315,7 @@ mod tests {
     #[tokio::test]
     async fn expired_drain_does_not_ack_after_the_peer_releases_its_lock() {
         use super::super::daemon_exit::{build_record, emit_to, ExitCause};
+        use super::super::exporter::{BatchOutcome, SignalCounts};
         use crate::fs_util::FileLock;
         struct HoldDuringAck(std::path::PathBuf, std::sync::mpsc::Sender<FileLock>);
         impl Exporter for HoldDuringAck {
@@ -322,10 +323,24 @@ mod tests {
                 &self,
                 _: &[TelemetryEnvelope],
             ) -> Result<(), super::super::exporter::ExportError> {
+                unreachable!()
+            }
+            async fn emit_batch_outcome(&self, _: &[TelemetryEnvelope]) -> BatchOutcome {
                 self.1
                     .send(FileLock::lock_exclusive(&self.0).unwrap())
                     .unwrap();
-                Ok(())
+                BatchOutcome {
+                    acknowledged: 1,
+                    signals: [(
+                        "log_records".into(),
+                        SignalCounts {
+                            rejected: 1,
+                            ..Default::default()
+                        },
+                    )]
+                    .into(),
+                    ..BatchOutcome::default()
+                }
             }
         }
         let dir = tempfile::tempdir().unwrap();
@@ -345,7 +360,11 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(500));
         release.send(()).unwrap();
         peer.join().unwrap();
-        assert_eq!(DurableQueue::open(path, 5).len(), 1);
+        assert_eq!(status.snapshot().signal_counts["log_records"].rejected, 1);
+        drop(queue);
+        let reopened = DurableQueue::open(path, 5);
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(reopened.dropped_by_reason().get("receiver_rejected"), Some(&1));
     }
 
     #[cfg(unix)]
