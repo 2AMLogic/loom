@@ -12,15 +12,24 @@
 //! the counted attempts in the trailing window from the workspace's attempt
 //! ledger, and `CAPPED until <time>` for a key the lane will not dispatch
 //! again until then. There is no verb to clear it: deleting the ledger file
-//! the block names is the reset.
+//! the block names is the reset. And it prints the operator's key requests
+//! on the thread (#17493): pending, consumed, or ignored and why.
+//!
+//! `loom-daemon ratification-lane request <PR> [--key ee|market]` (#17493)
+//! posts an operator's request for the lane to run the keys at the PR's
+//! current head, from the account this process's `gh` is authenticated as.
+//! The lane honours a request only from an operator — a human account, never
+//! an App — so the verb reads that account first and refuses to post as a
+//! bot, rather than leave a comment the lane ignores.
 //!
 //! The sub-action enum lives here, not in `root.rs`, because that file is
 //! frozen by the file-size ratchet — the same reason `cli::inflight` is
 //! shaped this way.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use clap::Subcommand;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::role_runner::ratification_attempts::{
     key_attempts, ledger_path, Ledger, ATTEMPT_WINDOW_HOURS, MAX_COUNTED_ATTEMPTS_PER_WINDOW,
@@ -62,17 +71,71 @@ pub(crate) enum Action {
         #[arg(long, value_name = "PATH")]
         root: Option<PathBuf>,
     },
+
+    /// Post an operator's request for the lane to run the ratification keys
+    /// at a PR's current head (#17493).
+    ///
+    /// Reads the PR's head and posts one comment whose first line is
+    /// `<!-- loom:ratification-key-request head=<sha> -->` (or with
+    /// `key=<ee|market>`, for one key). On its next tick the lane dispatches
+    /// the named keys that are still missing at that head — on a PR its own
+    /// selection would have passed over — and lifts the attempt cap for one
+    /// dispatch per key; it records the consumption on the PR before the
+    /// sessions launch. A request from anyone but an operator (a human
+    /// account with authority over the repository) is ignored, so the verb
+    /// reads the account it would post as and refuses a bot. `--dry-run`
+    /// prints the comment and posts nothing.
+    Request {
+        /// The PR number.
+        #[arg(value_name = "PR")]
+        pr: u64,
+
+        /// The key to run: `ee` or `market`. Omit it for both.
+        #[arg(long, value_name = "KEY")]
+        key: Option<String>,
+
+        /// The `owner/name` repository. Defaults to the current directory's
+        /// git remote.
+        #[arg(long, value_name = "NWO")]
+        repo: Option<String>,
+
+        /// Workspace root for config and trust resolution. Defaults to the
+        /// current directory.
+        #[arg(long, value_name = "PATH")]
+        root: Option<PathBuf>,
+
+        /// Print the comment to post and post nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 pub(crate) fn handle(action: Action) -> Result<()> {
-    let Action::Status { pr, repo, root } = action;
+    let (root, nwo) = match &action {
+        Action::Status { repo, root, .. } | Action::Request { repo, root, .. } => {
+            resolve(repo.as_deref(), root.as_deref())?
+        }
+    };
+    match action {
+        Action::Status { pr, .. } => {
+            print!("{}", status_report(&root, &nwo, pr)?);
+            Ok(())
+        }
+        Action::Request {
+            pr, key, dry_run, ..
+        } => request(&root, &nwo, pr, key.as_deref(), dry_run),
+    }
+}
+
+/// The workspace root and the `owner/name` repository a verb acts on.
+fn resolve(repo: Option<&str>, root: Option<&Path>) -> Result<(PathBuf, String)> {
     let root = match root {
-        Some(r) => r,
+        Some(r) => r.to_path_buf(),
         None => std::env::current_dir()
             .map_err(|e| anyhow!("could not resolve the working directory: {e}"))?,
     };
     let nwo = match repo {
-        Some(n) => n,
+        Some(n) => n.to_string(),
         None => crate::credential_preflight::nwo_from_git_remote(&root).ok_or_else(|| {
             anyhow!(
                 "could not resolve the repository from {}; pass --repo owner/name",
@@ -80,8 +143,112 @@ pub(crate) fn handle(action: Action) -> Result<()> {
             )
         })?,
     };
-    print!("{}", status_report(&root, &nwo, pr)?);
+    Ok((root, nwo))
+}
+
+/// The keys `request` was asked for: one well-formed `--key`, or both.
+pub(crate) fn requested_keys(key: Option<&str>) -> Result<Vec<Key>, String> {
+    match key {
+        None => Ok(vec![Key::Ee, Key::Market]),
+        Some(name) => crate::role_runner::ratification_request::key_named(name)
+            .map(|key| vec![key])
+            .ok_or_else(|| {
+                format!("--key must be `ee` or `market`, not {name:?}; omit it for both keys")
+            }),
+    }
+}
+
+/// `ratification-lane request <PR>` (#17493).
+fn request(root: &Path, nwo: &str, pr: u64, key: Option<&str>, dry_run: bool) -> Result<()> {
+    let keys = requested_keys(key).map_err(|why| anyhow!("{why}"))?;
+    let policy = crate::comment_trust::TrustPolicy::for_root(root);
+    let source = GhPrSource::new(root, nwo, &policy);
+    let record = source
+        .pr_record(pr)
+        .map_err(|why| anyhow!("{nwo}#{pr}: head could not be read: {why}"))?;
+    let body = crate::role_runner::ratification_request::request_body(&record.head_sha, &keys);
+    if dry_run {
+        println!("{body}\n");
+        println!(
+            "Post it from a human account with authority over {nwo}:\n  \
+             gh pr comment {pr} --repo {nwo} --body-file <file>"
+        );
+        return Ok(());
+    }
+    // The lane honours an operator's request only. Read who would post
+    // before posting, so a fleet App's `gh` leaves no comment the lane
+    // would ignore.
+    let gh = PathBuf::from(crate::gh_invocation::gh_bin());
+    let (login, kind) = posting_account(&gh, root)
+        .map_err(|why| anyhow!("{nwo}#{pr}: the posting account could not be read: {why}"))?;
+    if kind != "User" || crate::comment_trust::is_app_login(&login) {
+        bail!(
+            "not posted: this `gh` is authenticated as `{login}` ({kind}), and the lane honours \
+             an operator's request only — never a bot's, however trusted. Run it under your \
+             own account, or post the request yourself:\n  gh pr comment {pr} --repo {nwo} \
+             --body \"{first}\"",
+            first = body.lines().next().unwrap_or_default(),
+        );
+    }
+    let posted = crate::forge_comment::post_comment(&gh, Some(root), nwo, pr, true, &body)
+        .map_err(|why| anyhow!("{nwo}#{pr}: the request could not be posted: {why}"))?;
+    let url = serde_json::from_str::<serde_json::Value>(&posted)
+        .ok()
+        .and_then(|v| {
+            v.get("html_url")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    println!(
+        "Request posted as @{login} for the {} key{} at {}{}. The lane dispatches it on its \
+         next tick, and `ratification-lane status {pr}` shows it pending, then consumed.",
+        crate::role_runner::ratification_request::keys_wire(&keys),
+        if keys.len() == 1 { "" } else { "s" },
+        record.head_sha,
+        if url.is_empty() {
+            String::new()
+        } else {
+            format!(" ({url})")
+        }
+    );
     Ok(())
+}
+
+/// The account this process's `gh` is authenticated as: `(login, type)`.
+///
+/// `/user` answers for whoever asks, so the read is pinned to the writer
+/// (the credential the post itself carries); a reader App would answer for
+/// itself. It runs under `root`, as the post does, so the account read is
+/// the account that posts.
+fn posting_account(gh: &Path, root: &Path) -> Result<(String, String), String> {
+    use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
+    let inv = GhInvocation::new(
+        Operation::new("api.user"),
+        AccessIntent::Read,
+        GhTarget::None,
+        Duration::from_secs(30),
+    )
+    // Asker-dependent (W4-C): `/user` is whoever asks (#17493).
+    .writer_identity()
+    .program(gh)
+    .current_dir(root)
+    .args(["api", "user", "--jq", "[.login, .type] | @tsv"]);
+    let crate::cmd_out::CmdOutcome::Ran(output) = inv.run() else {
+        return Err("`gh api user` did not run".to_string());
+    };
+    if !output.status.success() {
+        return Err(format!(
+            "`gh api user` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let answer = String::from_utf8_lossy(&output.stdout);
+    let mut fields = answer.trim().split('\t');
+    let (Some(login), Some(kind)) = (fields.next(), fields.next()) else {
+        return Err(format!("`gh api user` answered no login and type: {answer:?}"));
+    };
+    Ok((login.trim().to_string(), kind.trim().to_string()))
 }
 
 /// The whole report for `nwo#pr`: every forge read it needs, then the text.
@@ -97,6 +264,10 @@ pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
         .map_err(|why| anyhow!("{nwo}#{pr}: {why}"))?;
     let status = resolve_status(&record.head_sha, nwo, pr, &comments);
     let gate = evaluate_gate(&status);
+    let requests = crate::role_runner::ratification_request::read(
+        comments.iter().map(|c| (c.operator, c.body.as_str())),
+        &record.head_sha,
+    );
     let path = ledger_path(root);
     let ledger = crate::role_runner::ratification_attempts::load(&path);
     let view = AttemptsView {
@@ -115,9 +286,75 @@ pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
     out.push('\n');
     out.push_str(&verdict_row(&gate, &status));
     out.push('\n');
+    out.push_str(&request_block(&requests, &comments));
+    out.push('\n');
     out.push_str(&attempts_block(ledger.as_ref().map_err(String::as_str), &view));
     out.push('\n');
     Ok(out)
+}
+
+/// The operator's key requests on the thread (#17493): each one with the
+/// key list it names, in the order the lane reads them — pending first (a
+/// request standing at this head), then consumed (the record that spent
+/// it), then the ones that dispatch nothing and why. The lane reads the
+/// same rule ([`crate::role_runner::ratification_request::read`]), so a
+/// request this report calls pending is one the lane honours.
+fn request_block(
+    reading: &crate::role_runner::ratification_request::Reading,
+    comments: &[crate::role_runner::ratification_lane::MarkerComment],
+) -> String {
+    use crate::role_runner::ratification_request::{keys_wire, Reading};
+    if *reading == Reading::default() {
+        return "Operator key requests: none.\n".to_string();
+    }
+    let link = |at: usize| {
+        comments
+            .get(at)
+            .map(|c| c.url.as_str())
+            .unwrap_or("(comment unread)")
+    };
+    let login = |at: usize| {
+        comments
+            .get(at)
+            .map(|c| format!(" @{}", c.author))
+            .unwrap_or_default()
+    };
+    let mut out = String::from("Operator key requests (#17493):\n");
+    for s in &reading.standing {
+        out.push_str(&format!(
+            "  pending{} {} — {}: the lane dispatches {} at this head and lifts the attempt \
+             cap for one dispatch per key\n",
+            login(s.at),
+            link(s.at),
+            keys_wire(&s.keys),
+            if s.keys.len() == 1 { "it" } else { "them" }
+        ));
+    }
+    for c in &reading.consumed {
+        out.push_str(&format!(
+            "  consumed {} — {}{}\n",
+            link(c.at),
+            keys_wire(&c.keys),
+            c.by.as_deref()
+                .map(|by| format!(" (requested by @{by})"))
+                .unwrap_or_default()
+        ));
+    }
+    for (s, head) in &reading.stale {
+        out.push_str(&format!(
+            "  ignored{} {} — it names head {head}, not the current head: dispatches nothing\n",
+            login(s.at),
+            link(s.at)
+        ));
+    }
+    for s in &reading.untrusted {
+        out.push_str(&format!(
+            "  ignored{} {} — its author is not an operator: dispatches nothing\n",
+            login(s.at),
+            link(s.at)
+        ));
+    }
+    out
 }
 
 /// `@login`, or `unknown` when the forge's PR record named no author.
@@ -261,7 +498,7 @@ fn stamp(m: &crate::role_runner::ratification_lane::MarkerLink) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::role_runner::ratification_lane::{Key, MarkerFormat, MarkerLink};
+    use crate::role_runner::ratification_lane::{Key, MarkerComment, MarkerFormat, MarkerLink};
 
     fn link(id: u64, at: &str) -> MarkerLink {
         MarkerLink {
@@ -448,6 +685,118 @@ mod tests {
         assert!(!block.contains("ee:"), "{block}");
     }
 
+    /// A trusted comment as the report reads it: `operator` is what the
+    /// trust policy judged its author.
+    fn note(id: u64, author: &str, operator: bool, body: &str) -> MarkerComment {
+        MarkerComment {
+            id,
+            created_at: at("2026-12-18T10:00:00Z"),
+            url: format!("https://example/pull/7#issuecomment-{id}"),
+            author: author.into(),
+            body: body.into(),
+            operator,
+        }
+    }
+
+    fn requests(comments: &[MarkerComment]) -> crate::role_runner::ratification_request::Reading {
+        crate::role_runner::ratification_request::read(
+            comments.iter().map(|c| (c.operator, c.body.as_str())),
+            HEAD,
+        )
+    }
+
+    #[test]
+    fn request_block_shows_a_request_pending_and_then_consumed() {
+        use crate::role_runner::ratification_request::{consumed_body, request_body, Reading};
+        assert_eq!(request_block(&Reading::default(), &[]), "Operator key requests: none.\n");
+
+        // Pending: the operator's request stands at the current head.
+        let pending = vec![note(
+            1,
+            "alice",
+            true,
+            &request_body(HEAD, &[Key::Ee, Key::Market]),
+        )];
+        assert_eq!(
+            request_block(&requests(&pending), &pending),
+            "Operator key requests (#17493):\n  \
+             pending @alice https://example/pull/7#issuecomment-1 — ee,market: the lane \
+             dispatches them at this head and lifts the attempt cap for one dispatch per key\n"
+        );
+
+        // Consumed: the lane's record follows it, and the request is spent.
+        let consumed = vec![
+            pending[0].clone(),
+            note(2, "loom[bot]", false, &consumed_body(HEAD, &[Key::Ee, Key::Market], "alice")),
+        ];
+        let block = request_block(&requests(&consumed), &consumed);
+        assert_eq!(
+            block,
+            "Operator key requests (#17493):\n  \
+             consumed https://example/pull/7#issuecomment-2 — ee,market (requested by @alice)\n"
+        );
+        assert!(!block.contains("pending"), "{block}");
+    }
+
+    #[test]
+    fn request_block_names_why_a_request_dispatches_nothing() {
+        let stale = "f".repeat(40);
+        let comments = vec![
+            note(
+                1,
+                "alice",
+                true,
+                &format!("<!-- loom:ratification-key-request head={stale} -->"),
+            ),
+            note(
+                2,
+                "loom-fleet-dispatch[bot]",
+                false,
+                &format!("<!-- loom:ratification-key-request head={HEAD} key=ee -->"),
+            ),
+            note(3, "bob", false, "an ordinary trusted comment"),
+        ];
+        let block = request_block(&requests(&comments), &comments);
+        assert!(
+            block.contains(&format!(
+                "  ignored @alice https://example/pull/7#issuecomment-1 — it names head {stale}, \
+                 not the current head: dispatches nothing\n"
+            )),
+            "{block}"
+        );
+        assert!(
+            block.contains(
+                "  ignored @loom-fleet-dispatch[bot] https://example/pull/7#issuecomment-2 — its \
+                 author is not an operator: dispatches nothing\n"
+            ),
+            "{block}"
+        );
+        assert!(!block.contains("issuecomment-3"), "{block}");
+    }
+
+    #[test]
+    fn request_takes_one_well_formed_key_or_both() {
+        use crate::role_runner::ratification_request::request_body;
+        assert_eq!(requested_keys(None), Ok(vec![Key::Ee, Key::Market]));
+        assert_eq!(requested_keys(Some("ee")), Ok(vec![Key::Ee]));
+        assert_eq!(requested_keys(Some("market")), Ok(vec![Key::Market]));
+        for other in ["EE", "both", "", "ee,market"] {
+            assert!(requested_keys(Some(other)).is_err(), "{other:?}: not a key the lane reads");
+        }
+        // The composed comment is the request the lane parses, first line
+        // and all.
+        for (key, expected) in [
+            (None, format!("<!-- loom:ratification-key-request head={HEAD} -->")),
+            (
+                Some("market"),
+                format!("<!-- loom:ratification-key-request head={HEAD} key=market -->"),
+            ),
+        ] {
+            let keys = requested_keys(key).unwrap();
+            assert_eq!(request_body(HEAD, &keys).lines().next(), Some(expected.as_str()));
+        }
+    }
+
     #[test]
     fn documented_invocation_parses_through_the_cli_entry_point() {
         let cli = crate::cli::whole_cli_parse::try_parse_cli(&[
@@ -478,6 +827,48 @@ mod tests {
             with_flags.command,
             Some(crate::cli::Commands::RatificationLane {
                 action: Action::Status { pr: 7, .. }
+            })
+        ));
+
+        let request = crate::cli::whole_cli_parse::try_parse_cli(&[
+            "loom-daemon",
+            "ratification-lane",
+            "request",
+            "98",
+            "--key",
+            "ee",
+            "--repo",
+            "o/r",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            request.command,
+            Some(crate::cli::Commands::RatificationLane {
+                action: Action::Request {
+                    pr: 98,
+                    key: Some(_),
+                    dry_run: true,
+                    ..
+                }
+            })
+        ));
+        let request = crate::cli::whole_cli_parse::try_parse_cli(&[
+            "loom-daemon",
+            "ratification-lane",
+            "request",
+            "98",
+        ])
+        .unwrap();
+        assert!(matches!(
+            request.command,
+            Some(crate::cli::Commands::RatificationLane {
+                action: Action::Request {
+                    pr: 98,
+                    key: None,
+                    dry_run: false,
+                    ..
+                }
             })
         ));
     }

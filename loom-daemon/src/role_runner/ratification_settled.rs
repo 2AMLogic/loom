@@ -18,13 +18,18 @@
 //! base)` under one config is kept in process memory ([`SettledMemo`], inside
 //! [`LaneMemory`]) and answered from there ([`Recall`]):
 //!
-//! - **Clear**: nothing is read for the PR.
+//! - **Clear**: nothing is read for the PR, until its thread moves — an
+//!   operator's key request can select even a Clear PR (#17493), so the
+//!   comment history is read once whenever the listing's `updated_at` says
+//!   something was added to the thread since the last read, and then not
+//!   again until it moves once more.
 //! - **Hold**: the scanned files are kept, so the file list and head content
 //!   are not read again. The comment history still is, on every tick: whether
 //!   a key is missing, capped or backed off changes with time, not with the
 //!   head.
 //! - **Complete**: a Hold whose keys are both marked at this head. Nothing is
-//!   read.
+//!   read, but for the thread-moved read a Clear PR gets (#17493): both keys
+//!   are marked, so a request there can dispatch nothing.
 //!
 //! A new head, a retargeted base or a changed detector config is a different
 //! question and is read from the forge: `pulls/{n}/files` is `base..head`, so
@@ -255,6 +260,9 @@ pub(super) struct Remembered<'a> {
     /// `pr -> (head lowercase, base)` of every PR the listing served this
     /// pass; a blank base is `None`.
     listed: RefCell<HashMap<u64, (String, Option<String>)>>,
+    /// `pr` -> the listing's `updated_at` this pass (`None`: the listing
+    /// showed none), the signal a Clear PR's thread is read on (#17493).
+    updated: RefCell<HashMap<u64, Option<String>>>,
     /// PRs answered from memory with no forge read this pass.
     settled: Cell<usize>,
     /// PRs with at least one forge read this pass.
@@ -276,6 +284,7 @@ impl<'a> Remembered<'a> {
             lane_session,
             clock,
             listed: RefCell::default(),
+            updated: RefCell::default(),
             settled: Cell::new(0),
             read: RefCell::default(),
         }
@@ -322,6 +331,12 @@ impl<'a> Remembered<'a> {
             .filter(|(head, _)| !head.is_empty())
             .cloned()
     }
+
+    /// The listing's `updated_at` for `pr` this pass; `None` when the
+    /// listing showed none.
+    fn updated_at(&self, pr: u64) -> Option<String> {
+        self.updated.borrow().get(&pr).cloned().flatten()
+    }
 }
 
 impl PrSource for Remembered<'_> {
@@ -340,6 +355,9 @@ impl PrSource for Remembered<'_> {
                 ),
             )
         }));
+        self.updated
+            .borrow_mut()
+            .extend(prs.iter().map(|p| (p.number, p.updated_at.clone())));
         prs
     }
 
@@ -357,10 +375,14 @@ impl PrSource for Remembered<'_> {
         };
         let recalled = lock(self.memory).settled.recall(&at, hold, now);
         match recalled {
-            // No file to scan is `Clear` to selection: the PR is passed over
-            // and its comments are not read.
+            // No file to scan is `Clear` to selection: the PR is passed
+            // over. Its comments are read only when its thread moved since
+            // the last read — an operator's request may have landed in it
+            // (#17493) — and then it is a read, not a settled answer.
             Recall::Clear | Recall::Complete => {
-                self.settled.set(self.settled.get() + 1);
+                if !self.thread_moved(pr) {
+                    self.settled.set(self.settled.get() + 1);
+                }
                 return Ok(Vec::new());
             }
             Recall::Hold(files) => return Ok(files),
@@ -378,6 +400,14 @@ impl PrSource for Remembered<'_> {
         self.read.borrow_mut().insert(pr);
         // An `Err` returns here with nothing kept.
         let comments = self.inner.trusted_comments(pr)?;
+        // The thread was read under this pass's listing (#17493): it is read
+        // for a request again once the listing's `updated_at` moves past it.
+        let updated = self.updated_at(pr);
+        if let Some(updated) = updated {
+            lock(self.memory)
+                .thread_read_at
+                .insert((self.repo.to_string(), pr), updated);
+        }
         let Some((head, base)) = self.listed_at(pr) else {
             return Ok(comments);
         };
@@ -407,5 +437,19 @@ impl PrSource for Remembered<'_> {
 
     fn nwo(&self) -> Option<&str> {
         self.inner.nwo()
+    }
+
+    /// The thread moved unless the PR's comments were last read under the
+    /// `updated_at` this pass's listing shows (#17493). A PR never read, or
+    /// a listing without `updated_at`, cannot vouch for its own thread.
+    fn thread_moved(&self, pr: u64) -> bool {
+        let Some(updated) = self.updated_at(pr) else {
+            return true;
+        };
+        let read_at = lock(self.memory)
+            .thread_read_at
+            .get(&(self.repo.to_string(), pr))
+            .cloned();
+        read_at.as_deref() != Some(updated.as_str())
     }
 }

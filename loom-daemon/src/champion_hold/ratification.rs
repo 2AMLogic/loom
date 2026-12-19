@@ -405,6 +405,12 @@ pub struct Comment {
     /// The author's login (an App is `x[bot]`).
     pub author: String,
     pub body: String,
+    /// Whether the workspace's trust policy judges the author an
+    /// **operator**: a human account with authority over the repository
+    /// (`comment_trust::TrustPolicy::is_operator`), never an App. Only the
+    /// ratification lane reads it, for the operator's key request (#17493);
+    /// a `Comment` built without a policy says `false`.
+    pub operator: bool,
 }
 
 impl Comment {
@@ -413,6 +419,16 @@ impl Comment {
         Comment {
             author: author.into(),
             body: body.into(),
+            operator: false,
+        }
+    }
+
+    /// A comment whose author the trust policy judged an operator.
+    #[must_use]
+    pub fn by_operator(author: &str, body: &str) -> Self {
+        Comment {
+            operator: true,
+            ..Comment::new(author, body)
         }
     }
 
@@ -425,6 +441,7 @@ impl Comment {
                 .and_then(Value::as_str)?
                 .to_string(),
             body: v.get("body").and_then(Value::as_str)?.to_string(),
+            operator: false,
         })
     }
 

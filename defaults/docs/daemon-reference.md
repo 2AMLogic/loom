@@ -9282,7 +9282,9 @@ background ratification lane's reads (#15928: `ratification.pr_list`,
 `ratification.pr_files`, `ratification.pr_comments`, `ratification.raw`,
 `ratification.pin_commit` and `ratification.repo_private`, each failing
 closed on a shed — nothing selected, settled or posted — while
-`ratification-lane status` reads the same endpoints as `Gate`), and
+`ratification-lane status` reads the same endpoints as `Gate`, and
+`ratification-lane request` (#17493) reads the PR's head and the posting
+account as `Gate` before its one comment POST), and
 `clean.pr_by_number_rest` / `worktree.issue_state_rest` /
 `worktree.issue_closed_at` on a root without a repo fact; Observability —
 the events
