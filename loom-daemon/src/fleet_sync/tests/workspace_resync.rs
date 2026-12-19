@@ -1394,7 +1394,9 @@ fn a_closed_pull_request_on_a_later_page_prevents_another() {
     refuse_main_only(&fx);
     // A hundred closed PRs from the branch fill the first page; the one that
     // proposed the retained head is behind them.
-    for n in 1..=100 {
+    // An unreadable row on page one must not hide a known match on page two.
+    closed_pr(&fx, 1, &branch, "", "main");
+    for n in 2..=100 {
         closed_pr(&fx, n, &branch, &format!("{n:040x}"), "main");
     }
     closed_pr(&fx, 101, &branch, &retained, "main");
@@ -1417,6 +1419,48 @@ fn a_closed_pull_request_on_a_later_page_prevents_another() {
         fx.forge.calls
     );
     assert_eq!(origin_branch_head(&fx, &branch), retained, "never forced");
+}
+
+#[test]
+fn an_unreadable_closed_pull_request_sha_skips_creation_until_the_sha_is_available() {
+    let fx = Fixture::new(STALE);
+    let branch = format!("chore/loom-resync-v{RUNNING}");
+    let retained = retain_resync_branch(&fx, &branch);
+    refuse_main_only(&fx);
+    closed_pr(&fx, 5, &branch, &retained, "main");
+    let host = Host::new(&fx, "host-a");
+
+    // The last page has only readable nonmatches. An incomplete earlier page
+    // must still prevent creation when the search reaches the end.
+    for n in 6..=105 {
+        closed_pr(&fx, n, &branch, &format!("{n:040x}"), "main");
+    }
+    for head in [
+        json!({"ref": branch}),
+        json!({"ref": branch, "sha": null}),
+        json!({"ref": branch, "sha": ""}),
+        json!({"ref": branch, "sha": &retained[..12]}),
+        json!({"ref": branch, "sha": "z".repeat(40)}),
+        json!({"ref": branch, "sha": "0".repeat(40)}),
+    ] {
+        fx.forge.closed_pulls.borrow_mut()[0].1["head"] = head;
+        let pass = host.pass();
+        assert!(!asked_to_create(&fx), "incomplete history opened a PR: {:?}", fx.forge.writes());
+        let text = reason(only(&pass));
+        assert!(text.contains("#5") && text.contains("head SHA"), "{text}");
+        assert!(host.memory.borrow().backoff.is_empty(), "retry on the next tick");
+        assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
+        host.now.set(host.now.get() + ChronoDuration::seconds(60));
+    }
+
+    fx.forge.closed_pulls.borrow_mut()[0].1["head"]["sha"] = json!(retained);
+    let retry = host.pass();
+    let text = reason(only(&retry));
+    assert!(
+        text.contains("#5") && text.contains(&retained[..12]) && text.contains("was closed"),
+        "{text}"
+    );
+    assert!(!asked_to_create(&fx));
 }
 
 #[test]

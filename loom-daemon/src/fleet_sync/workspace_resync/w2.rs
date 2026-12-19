@@ -510,11 +510,10 @@ impl Step<'_, '_> {
         // again. A history that cannot be read is no answer, so creation
         // waits for a pass that can read it.
         match supersede::closed_for_head(self.claimant, &branch, base, &proposed) {
-            Ok(Some(pr)) => {
+            Ok(Some(number)) => {
                 return Ok(failed(format!(
-                    "PR #{} proposed {} from {branch} and was closed; not opening another for \
+                    "PR #{number} proposed {} from {branch} and was closed; not opening another for \
                      that commit",
-                    pr.number,
                     short(&proposed)
                 )));
             }

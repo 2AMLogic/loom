@@ -13,7 +13,7 @@
 //! ([`closed_for_head`]): a PR that proposed a commit and was closed
 //! adjudicated it, so the same commit is never proposed again (#16556).
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -26,7 +26,7 @@ const TITLE_PREFIX: &str = "chore(loom): resync installed Loom to v";
 const PAGE_SIZE: usize = 100;
 
 /// One pull request as the list endpoint returns it: open or closed.
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize)]
 pub(super) struct Pull {
     pub(super) number: u64,
     pub(super) html_url: Option<String>,
@@ -35,7 +35,7 @@ pub(super) struct Pull {
     body: Option<String>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize)]
 struct Head {
     #[serde(rename = "ref")]
     branch: String,
@@ -45,9 +45,13 @@ struct Head {
 }
 
 impl Pull {
-    /// The commit the PR proposed from its head branch, when the forge says.
-    pub(super) fn head_sha(&self) -> Option<&str> {
-        self.head.sha.as_deref()
+    /// A full, non-null object ID in the same format as the locally read head.
+    fn head_sha(&self, oid_len: usize) -> Option<&str> {
+        self.head.sha.as_deref().filter(|sha| {
+            sha.len() == oid_len
+                && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                && sha.bytes().any(|b| b != b'0')
+        })
     }
 }
 
@@ -77,18 +81,31 @@ pub(super) fn closed_for_head(
     branch: &str,
     base: &str,
     head: &str,
-) -> Result<Option<Pull>> {
+) -> Result<Option<u64>> {
     let owner = claimant.repo.split('/').next().unwrap_or_default();
     let mut page = 1;
+    let mut unreadable = None;
     loop {
         let query = format!(
             "head={owner}:{branch}&state=closed&base={base}&per_page={PAGE_SIZE}&page={page}"
         );
         let pulls = list_pulls(claimant, &query)
             .with_context(|| format!("listing closed PRs for {branch} on page {page}"))?;
-        let found = pulls.iter().find(|pr| pr.head_sha() == Some(head)).cloned();
-        if found.is_some() || pulls.len() < PAGE_SIZE {
-            return Ok(found);
+        for pr in &pulls {
+            let Some(sha) = pr.head_sha(head.len()) else {
+                // Keep searching: a later PR can still establish a match.
+                unreadable.get_or_insert(pr.number);
+                continue;
+            };
+            if sha.eq_ignore_ascii_case(head) {
+                return Ok(Some(pr.number));
+            }
+        }
+        if pulls.len() < PAGE_SIZE {
+            if let Some(number) = unreadable {
+                bail!("closed PR #{number} for {branch} has an unreadable head SHA");
+            }
+            return Ok(None);
         }
         page += 1;
     }
